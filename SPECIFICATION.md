@@ -1,0 +1,826 @@
+# Shiki（式）言語仕様書 / Language Specification
+
+> Express. Compose. Compute. Prove.
+>
+> A language for science, engineering, and verified intelligence.
+
+- 文書バージョン: 0.1.0-draft
+- 状態: 設計仕様・実装前ドラフト（2026-12-09）
+- 対象: Shiki の言語、処理系、標準ライブラリ、公式ツール、相互運用、適合性試験
+- リポジトリ: ks250206/shiki-lang
+
+本書はこれまでの設計合意を統合し、未確定の詳細に実装開始用の既定案を与える。本文の MUST / SHALL は当該機能を提供する版における規範要件、SHOULD は推奨、MAY は任意、TBD は未確定を表す。コード例は新言語の提案構文であり、既存処理系での実行確認を意味しない。v0.1 から全機能を要求するものではない。実装状況は別途 capability manifest で公表し、未実装機能を成功したかのように扱わない。
+
+## 目次
+
+1. [目的・原則](#1-目的原則)
+2. [ソースと構文](#2-ソースと構文)
+3. [型システム](#3-型システム)
+4. [関数・データ・モジュール](#4-関数データモジュール)
+5. [実行意味論とメモリ](#5-実行意味論とメモリ)
+6. [エラー・副作用・並行性](#6-エラー副作用並行性)
+7. [形式検証](#7-形式検証)
+8. [数値・科学・データ](#8-数値科学データ)
+9. [標準ライブラリとAI](#9-標準ライブラリとai)
+10. [コンパイラ・ランタイム・ABI](#10-コンパイラランタイムabi)
+11. [公式ツールとノートブック](#11-公式ツールとノートブック)
+12. [パッケージと配布](#12-パッケージと配布)
+13. [品質・セキュリティ・適合性](#13-品質セキュリティ適合性)
+14. [実装計画と受入条件](#14-実装計画と受入条件)
+15. [保留事項](#15-保留事項)
+16. [統合例](#16-統合例)
+
+## 1. 目的・原則
+
+Shiki は、MoonBit に着想を得た静的型付き・式指向の汎用言語に、Lean 4 / Dafny に着想を得た仕様記述・形式検証、科学技術計算、AI エージェント向けの開発環境を統合する。物質や数学的構造を表現することから、実験装置、Web アプリケーション、分散システムを構築することまでを一つの言語で扱う。
+
+| 柱 | 要件 |
+| --- | --- |
+| Type Native | 強い静的型付け、局所型推論、ADT、合成、網羅性検査 |
+| Proof Native | 契約、型不変条件、停止性、SMT、自動・対話的証明 |
+| AI Native | 機械可読診断、型付き Hole、検証可能な修正、型付き LLM 入出力 |
+| Science Native | 数値型、単位、行列・テンソル、データ処理、GPU |
+| Wasm Native | ポータブルな実行、サンドボックス、WIT による相互運用 |
+
+非目標: Python の構文互換、C++ の機能完全互換、Rust の所有権注釈の強制、Lean の全機能を初版から再実装すること、すべてのプログラムの自動証明、全プラットフォームの完全な API 同一性。AI 出力や統計的な予測を証明と同一視しない。
+
+設計上の優先順位は、健全な意味論 > 明瞭さ > 互換性 > 性能最適化。機能の別名・暗黙変換・特殊構文を無制限に増やさない。一般的な利用では GC を意識せず、純粋な関数を基本にする。性能上必要な領域に限りメモリ配置、局所可変性、アフィン型等を提供する。
+
+名称: Shiki（式）、CLI: `shiki`、拡張子: `.shiki`、マニフェスト: `shiki.toml`、ロック: `shiki.lock`、標準名前空間: `std`（配布パッケージ名 `shiki.std`）、Shiki Compiler / Kernel / Runtime / Notebook / Hub。既存の同名シンタックスハイライターとは無関係。公開前の商標・レジストリ名の調査は TBD。
+
+## 2. ソースと構文
+
+### 2.1 字句規則
+
+- UTF-8、改行 LF を正規化。BOM は読み込み時に許容して出力しない。識別子は Unicode XID_Start / XID_Continue と underscore、NFC 正規化。異種スクリプトや紛らわしい文字を lint。予約語は ASCII 小文字で区別する。
+- コメント: `//` 行コメント、`/* ... */` 入れ子可能、`///` ドキュメント。文字列中ではコメント開始を認識しない。
+- 文の区切り: 括弧外の改行または semicolon。行が文法的に継続を要求する場合は改行を無視する。後置呼び出し等の改行曖昧性を避けるため、formatter が正規形を生成する。ブロック末尾のセミコロンなし式が値。セミコロン付き式は Unit を返す。
+- リテラル: 10/2/8/16 進整数、桁区切り underscore、指数付き浮動小数点、型サフィックス（例 `42i64`, `1.0f32`, `1.0bf16`）、bool、UTF-8 String、Unicode scalar Char、Byte、raw string、バイト列。デフォルト整数 Int、浮動 F64（文脈型がある場合はその型）。範囲外リテラルはエラー。
+- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。補間は後期機能（構文 TBD）。
+- 可視性: private が既定、`pub` を明示。トップレベル実行文は Notebook / REPL に限定。
+- 識別子規約: 型・コンストラクタ UpperCamelCase、値・モジュール snake_case（lint で検査）。
+
+### 2.2 コア文法（簡略 EBNF）
+
+以下は実装に先立つ構文の主要部分。角括弧は型引数として使用し、式内の添字と区別する。完全な字句規則、パターン文法、属性、量化式、改行の扱いは parser grammar と適合性テストで精密化する。これは完全な形式文法ではない。
+
+~~~ebnf
+program       = [ module_decl ], { import_decl | declaration | sep } ;
+module_decl   = "module", path, sep ;
+import_decl   = "import", path, [ "as", ident ], sep ;
+path          = ident, { ".", ident } ;
+declaration   = { attribute }, [ "pub" ],
+                ( fn_decl | struct_decl | enum_decl | type_decl
+                | trait_decl | impl_decl | const_decl | theorem_decl ) ;
+attribute     = "@", ident, [ "(", args, ")" ] ;
+fn_decl       = [ "async" ], "fn", ident, [ generics ],
+                "(", [ params ], ")", [ "->", type ],
+                [ effect_clause ], { contract }, ( block | sep ) ;
+generics      = "[", generic, { ",", generic }, "]" ;
+generic       = ident, [ ":", type ] ;
+params        = param, { ",", param }, [ "," ] ;
+param         = ident, ":", type ;
+effect_clause = "effects", "{", [ path, { ",", path }, [ "|", ident ] ], "}" ;
+contract      = ( "requires" | "ensures" | "decreases" ), expr, sep
+              | "modifies", path, { ",", path }, sep ;
+struct_decl   = "struct", ident, [ generics ], "{",
+                { field | invariant | sep }, "}" ;
+field         = [ "pub" ], ident, ":", type, sep ;
+invariant     = "invariant", expr, sep ;
+enum_decl     = "enum", ident, [ generics ], "{", { variant, sep }, "}" ;
+variant       = ident, [ "(", type, { ",", type }, ")" ] ;
+type_decl     = "type", ident, [ generics ], "=", type,
+                [ "where", expr ], sep
+              | "newtype", ident, [ generics ], "=", type,
+                [ "where", expr ], sep ;
+trait_decl    = "trait", ident, [ generics ], "{", { declaration }, "}" ;
+impl_decl     = "impl", [ generics ], type, [ "for", type ],
+                "{", { declaration }, "}" ;
+const_decl    = "const", ident, [ ":", type ], "=", expr, sep ;
+theorem_decl  = ( "theorem" | "lemma" ), ident, [ generics ],
+                "(", [ params ], ")", ":", expr, "by", proof_block ;
+type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
+              | "(", [ type, { ",", type } ], ")"
+              | "fn", "(", [ type, { ",", type } ], ")", "->", type,
+                [ effect_clause ] ;
+type_arg      = type | const_expr ;
+block         = "{", { statement, sep }, [ expr ], "}" ;
+statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
+              | "ghost", "let", ident, "=", expr
+              | "assert", expr | assignment | expr ;
+expr          = prefix_expr, { infix_op, prefix_expr } ;
+prefix_expr   = { "-" | "!" | "await" }, postfix_expr ;
+postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
+                        | "[", expr, "]" | "?" } ;
+primary       = literal | path | tuple | array | struct_literal | block
+              | if_expr | match_expr | loop_expr | closure | hole ;
+if_expr       = "if", expr, block, [ "else", ( block | if_expr ) ] ;
+match_expr    = "match", expr, "{",
+                { pattern, [ "if", expr ], "=>", expr, sep }, "}" ;
+loop_expr     = "while", expr, { invariant | contract }, block
+              | "for", pattern, "in", expr, { invariant | contract }, block
+              | "loop", block ;
+closure       = "fn", "(", [ params ], ")", [ "->", type ], block ;
+args          = expr, { ",", expr }, [ "," ] ;
+sep           = ";" | NEWLINE | "," ;
+~~~
+
+EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
+
+### 2.3 演算子（優先順位・高→低）
+
+| 優先順位 | 演算子 | 結合 |
+| --- | --- | --- |
+| 15 | 呼び出し、メンバー、添字、後置 ? | 左 |
+| 14 | 単項 - ! await | 右 |
+| 13 | * / % | 左 |
+| 12 | + - | 左 |
+| 11 | << >> | 左 |
+| 10 | & | 左 |
+| 9 | ^ | 左 |
+| 8 | \| | 左 |
+| 7 | < <= > >= | 非結合 |
+| 6 | == != | 非結合 |
+| 5 | && | 左、短絡 |
+| 4 | \|\| | 左、短絡 |
+| 3 | ..< ..= | 非結合 |
+| 2 | \|> | 左 |
+| 1 | = += -= 等 | 文のみ |
+
+`x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
+
+### 2.4 式と制御
+
+if、match、ブロックは式。両分岐の型が一致するか Never から変換可能でなければならない。else がない if は Unit のみ。while / for は Unit、loop は break の値の統一型。return は Never として制御移動。match は順序付きで最初に一致するアームを選ぶ。到達不能アームは診断し、網羅性が証明できない場合はエラー（ガード付きアームは一般に網羅性に寄与しない）。
+
+~~~shiki
+module main
+
+fn classify(x: Int) -> String {
+  match x {
+    0 => "zero",
+    n if n > 0 => "positive",
+    _ => "negative",
+  }
+}
+
+fn main() effects { Console } {
+  let msg = 21 |> classify
+  println(msg)
+}
+~~~
+
+## 3. 型システム
+
+### 3.1 基本型・数値型
+
+| 分類 | 型 |
+| --- | --- |
+| 論理・空 | Bool, Unit, Never |
+| 固定幅整数 | I8/I16/I32/I64/I128, U8/U16/U32/U64/U128 |
+| 数学整数 | Int（既定 I64 相当）, BigInt, Nat（任意精度非負整数） |
+| 浮動小数点 | F16, BF16, F32, F64, BigFloat |
+| 厳密・金融 | Rational, Decimal |
+| 文字・バイト | Char, Byte, String, Bytes |
+| 基本積型 | Tuple, struct |
+| 基本和型 | enum, Option[T], Result[T,E] |
+| 集合・配列 | Array[T], Map[K,V], Set[T], Iterator[T], Stream[T] |
+| 時間・識別 | Date, Timestamp, Duration, UUID |
+| 論理 | Prop, Proof[P]（証明領域）、型レベル Nat |
+
+Int の既定幅はターゲットに依存させない。仕様論理における数学整数 Z と実行 Int を区別する（変換は明示または検証器が範囲を証明）。浮動小数点・機械整数を数学実数・数学整数と同一視しない。Unit は唯一の値 `()` を持つ。Never は値を持たない。
+
+### 3.2 型付け・推論
+
+- 静的・強い・名目的型付け。struct、enum、newtype、trait の識別は宣言に基づく。タプルと関数型は構造的。一般的な構造的サブタイピングやクラス継承は提供しない。
+- 双方向型推論: 式の synthesize と期待型による check。ローカル let は可能な限り推論する。公開関数・公開データの引数と結果型は明示（Unit 省略可）。再帰・高階関数など曖昧な場合は注釈が必要。
+- パラメトリック多相と制約付きジェネリクス。値制限または同等の健全性規則で、可変参照と多相化の不健全な組み合わせを排除。暗黙数値昇格、真偽値への暗黙変換、null、動的 any を禁止。
+- 型エイリアス `type X = T` は透過的、`newtype X = T` は名目的で明示構築・展開が必要。where 付き宣言は refinement 型を表し、生成時に不変条件を確立する。Refinement の暗黙の基底型への忘却は許容し、逆方向には証明または検査が必要。
+- 定数ジェネリクス（Nat, Bool 等）、Phantom Type、Type State、関連型、sealed ADT。依存型は型レベルの値制約・索引型から開始し、完全な依存関数型・依存対は証明層で段階導入する。
+- ユーザー定義 Union は原則 ADT で表現し、暗黙の無タグ union は採用しない。存在型・型消去を明示する trait object は後期機能。
+- 型クラス探索は一貫性（coherence）を保証し、同じ制約に複数の適用候補がある場合はコンパイルエラー。
+- ユーザーが要求した証明不能な型制約は、推測で受理しない。
+
+~~~shiki
+newtype UserId = UUID
+newtype Positive = Int where self > 0
+newtype Probability = Rational where 0 <= self && self <= 1
+
+enum Option[T] {
+  Some(T),
+  None,
+}
+
+enum Result[T, E] {
+  Ok(T),
+  Err(E),
+}
+
+struct Point[T] {
+  x: T,
+  y: T,
+}
+~~~
+
+標準 Option と Result は prelude に入る（上記は概念定義）。Refinement 型の動的な値は、例えば `Positive.try_from(x)` が Result を返す。静的に条件を証明できるなら `Positive(x)` を許可する案とする。証明失敗と条件偽は別の診断。
+
+### 3.3 コレクション
+
+Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械への脱糖を後期に提供。無限ストリームの collect は利用者が有限性を管理する。
+
+## 4. 関数・データ・モジュール
+
+関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは immutable 値を値として捕捉し、可変状態の共有は明示 Cell 等に制限する。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
+
+~~~shiki
+fn map_twice[T](x: T, f: fn(T) -> T) -> T {
+  f(f(x))
+}
+
+trait Additive {
+  fn add(self: Self, other: Self) -> Self
+}
+
+impl Point[F64] {
+  fn norm2(self: Point[F64]) -> F64 {
+    self.x * self.x + self.y * self.y
+  }
+}
+
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let ys = xs.iter().map(fn(x: Int) { x * 2 }).collect()
+  println(ys)
+}
+~~~
+
+- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
+- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型、既定実装を段階導入する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
+- パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
+- import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
+- コンパイル時評価 `comptime`（後期）は純粋・停止性制限付き。型付き・衛生的マクロは AST と型情報の公式 API を使用し、名前捕捉や arbitrary IO を既定禁止。マクロ展開元の source span を追跡する。文字列置換マクロは採用しない。
+
+## 5. 実行意味論とメモリ
+
+### 5.1 評価
+
+先行評価、左から右、call-by-value（値のコピーは観測できなければ省略可能）。純粋な式では同じ入力が同じ値・同じ定義済み failure を与えることを目指す。評価順に依存する副作用は保持する。最適化で例外的な trap、IO、浮動小数点意味論を変更しない。整数除算はゼロ方向への切り捨て、剰余は a = (a / b) * b + a % b を満たす。ゼロ除算や範囲外は下記 failure 規則。文字列の長さ・添字の単位は API 名で区別（byte_len, char_count, grapheme_count）。String に曖昧な整数添字を提供しない。
+
+### 5.2 GC と値・参照セマンティクス
+
+GC を標準採用する。所有権・ライフタイム注釈を通常のプログラムに要求しない。イミュータブル値束縛とオブジェクトの可変性は別概念であるため、次の規則を適用する。
+
+| 対象 | 規則 |
+| --- | --- |
+| 数値、struct、ADT、Array、Map、Set | 値セマンティクス。代入や引数渡しによる観測可能な共有変更なし |
+| let mut | 局所束縛の再代入・値更新。別束縛への波及なし |
+| Ref[T]/Cell[T] | 明示的な共有状態、同一性あり。State effect |
+| Atomic/Mutex/Channel | 並行処理用の明示的共有 |
+| Slice/View | 寿命を GC で保持する読み取り専用ビューが既定 |
+| MutableView | スコープ限定・排他的アクセスを保証するアフィンな借用（後期） |
+| Tensor/Buffer | GC 管理ハンドル＋連続メモリ。CPU/GPU の大領域は専用 allocator |
+| Resource[T] | file/socket/device 等の明示的クローズ、GC finalizer に依存しない |
+
+実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
+
+決定論的リソース管理には `using`/ `defer`（構文確定後）またはスコープ付き API を用いる。解放は正常終了・エラー伝播・キャンセルで実行する。二重 close/use-after-close を防ぐため、リソースに限定してアフィン型（消費は高々一度）を使う。GC と型によるリソース管理は共存する。
+
+### 5.3 数値 failure
+
+固定幅演算のオーバーフローは debug/release で意味を変えない。標準 +,-,* は検査付きで失敗時に trap、`checked_add` は Result または Option、`wrapping_add` / `saturating_add` は明示。verified 関数で通常演算を使う場合はオーバーフローしないことを証明する。NaN は IEEE 754 の比較規則、F16/BF16 は対応する丸めを定義する。fast-math は明示 opt-in とし、厳密証明・再現性との非両立を診断する。未定義動作を safe code に認めない。
+
+## 6. エラー・副作用・並行性
+
+### 6.1 エラー
+
+回復可能なエラーは Result[T,E]、欠損は Option[T]。例外による非局所的な制御フローを廃止する。後置 ? は Result の Err / Option の None を同じ種類の外側の関数へ早期返却。エラー型変換は明示 map_err または唯一の From 制約。エラーと不在を暗黙変換しない。panic/trap はバグ・資源枯渇・検査失敗等の回復不能な failure として区別し、通常の try/catch を設けない。ホスト例外は FFI 境界で Result に翻訳するか、翻訳できない場合 trap。実行時契約違反を通常の成功として扱わない。
+
+### 6.2 Effect System
+
+型判定は概念的に Γ ⊢ e : T ! ε。ε は副作用の集合/行。局所可変値への観測不能な更新は純粋として許容し、外部へ逃げる可変状態は State。公開 API の effect は明示し、内部関数は推論可能。純粋関数の effect は空。上位効果への部分集合関係を許容する。高階関数は引数関数の effect を行変数で多相化（詳細推論は TBD）。
+
+| Effect | 意味 |
+| --- | --- |
+| Console | 端末への IO |
+| FileSystem | ファイル・ディレクトリ |
+| Network | TCP/UDP/HTTP 等 |
+| Clock | 外部時刻 |
+| Random | 外部エントロピー |
+| Process | 子プロセス |
+| Database | 外部 DB |
+| LLM | AI 推論サービス |
+| GPU | 外部デバイス操作 |
+| State | 外部・共有状態の読み書き |
+| Async | 非同期中断・タスク |
+| Unsafe | 検査外操作・未検証 FFI |
+
+~~~shiki
+fn read_text(path: Path) -> Result[String, IOError]
+  effects { FileSystem }
+{
+  std.fs.read_text(path)
+}
+
+async fn get_data(url: Url) -> Result[Response, HttpError]
+  effects { Network, Async }
+{
+  await std.http.get(url)
+}
+~~~
+
+Effect は何をするかを示す静的契約であり権限そのものではない。実行は capability token とホスト policy によって制限する。ファイルは root/path、ネットワークは host/port、プロセスは executable/args 等に限定できる。デフォルト拒否。外部入力は検査し、制約付き型へ変換する。決定論的 seeded RNG は値として扱えば純粋に実装可能。外部 RNG は Random effect。
+
+### 6.3 非同期・並行性
+
+async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn で開始する（関数本体の副作用はその時点で発生）。型注釈の結果 T は await 後の型。Task を無制限に複製して同じ操作を二重実行しない。アフィンな Task/JoinHandle を推奨。構造化並行性を既定とし、親 scope は子タスク終了を待ち、失敗・キャンセル時に子をキャンセルして後始末する。タイムアウト、deadline、Channel、select、Semaphore、Mutex、Atomic、backpressure を提供する。detached task は明示的な権限付き API に限定。
+
+共有可変値へのデータ競合を safe code で禁止し、Send/Sync 相当の trait と検査済み同期プリミティブを用いる。同期メモリモデルは初期版 sequential consistency の Atomics を既定とし、弱い順序は後期 RFC。await を跨ぐ排他借用・lock 保持は静的制限または lint。キャンセルは協調的、任意の瞬間の強制割り込みではない。ブラウザ・WASI の並列機能の有無によりシングルスレッド scheduler にフォールバック可能。デッドロック自由性は一般には保証せず、別の検証対象とする。
+
+## 7. 形式検証
+
+### 7.1 契約
+
+| 構文 | 意味 |
+| --- | --- |
+| requires P | 呼出時に P を成立させる |
+| ensures Q | 正常に戻るとき Q が成立する。result を参照可 |
+| invariant I | 型の安定境界またはループ開始・各反復で I |
+| assert P | そのプログラム点の証明義務 |
+| decreases t | well-founded measure による停止性 |
+| modifies r | 変更できる外部状態の範囲（frame condition） |
+| old(e) | 関数開始時点の e。可変状態の論理スナップショット |
+| ghost | 証明専用、実行結果に影響できない |
+| theorem / lemma | 命題と証明 |
+| forall / exists | 量化式 |
+| by | 明示証明ブロック |
+| assume / axiom | 信頼境界として明示。通常の verified プロファイルで禁止 |
+
+契約式は純粋、well-defined でなければならない。requires は caller の義務・callee の仮定、ensures はその逆。Result を返す関数では Err も正常な戻り値として契約対象、成功時のみの条件は match で表す。trap や divergence が可能な部分正当性証明を total correctness と混同しない。total を宣言する場合は停止性と trap 不在も要求する。invariant は生成・公開操作終了・外部への escape で成立し、内部の一時破壊は外部観測不能であると証明する。loop invariant は初期化・保存・終了条件との関係を検証。modifies に記載のない場所は不変、エイリアスも考慮する。外部状態を読む関数の ensures は環境仮定に依存するため、モデル化と信頼境界を明示する。
+
+~~~shiki
+fn divide(a: Int, b: Int) -> Int
+  requires b != 0
+  requires !(a == Int.MIN && b == -1)
+  ensures result == a / b
+{
+  a / b
+}
+
+fn sum(n: Nat) -> Nat
+  ensures 2 * result == n * (n + 1)
+{
+  let mut total: Nat = 0
+  for i in 0..<n
+    invariant 2 * total == i * (i + 1)
+    decreases n - i
+  {
+    total += i + 1
+  }
+  total
+}
+~~~
+
+### 7.2 検証プロファイル
+
+| プロファイル | 動作 |
+| --- | --- |
+| typed | 通常の型・effect・網羅性検査。実行可能な契約は checked と同様に実行時検査 |
+| checked | 実行可能な契約を挿入し、失敗を ContractViolation trap として報告。動的 refinement の fallible constructor を提供 |
+| verified | 注釈された検証対象の義務がすべて証明され、依存する仮定がポリシーで許可される場合のみ成功 |
+| strict | verified に加え対象モジュールの trap 不在・要求された停止性、未証明依存や unsafe/axiom の禁止を要求 |
+
+開発時に型付き Hole を許しても executable/release では失敗する。証明失敗・unknown・timeout は verified/strict でエラー。SMT の UNSAT は公理・翻訳・solver の信頼度に依存する。verified と kernel-checked は異なる status。証明義務のない通常コードは typed と表示し、プロジェクト全体が形式検証済みと誤表示しない。実行時に評価できない量化・証明式は checked では明示的な未検証状態とし、黙って成立と仮定しない。Refinement の生成は全プロファイルで安全性を保証する（動的検査または静的証明）。契約チェック削除は証明済みで対象意味論に整合する場合のみ。
+
+### 7.3 証明機構・信頼境界
+
+1. Typed IR から Verification IR に SSA/制御フロー、型、effect、メモリ・整数・浮動小数点モデルを保存して lowering。
+2. weakest precondition / symbolic execution による VC（verification condition）生成。呼出契約、loop invariant、alias/frame、境界・overflow の義務を含む。
+3. SMT-LIB 2 を通じて Z3 等の外部 solver を使用。適用可能な理論（整数、bitvector、配列、ADT、浮動小数点）を正確に選択。実数近似は仮定として区別。
+4. 結果は proven / disproven / unknown / timeout / assumed / kernel_checked 等の構造化状態。反例は抽象モデルからの候補であり、実行再現可能性を明記。
+5. 長期的には小さな proof kernel が明示的証明項または外部証明書を独立検査する。証明証明書を検査できない solver 結果は solver-trusted と表示。証明キャッシュの鍵に IR、契約、依存、solver/kernel バージョン、理論、設定を含める。
+
+Lean 風の Prop、Pi/Sigma 型、帰納型、等式、induction/intro/exact/apply/rewrite/simp/omega/auto を段階導入。論理体系は依存型理論（宇宙階層、positivity、停止性検査）を候補とし、具体的 calculus は TBD。証明項の検査を tactic 実行から分離。proof irrelevance と proof erasure は実行領域と証明領域の分離を条件とする。非停止の実行関数を無条件に論理内の全域関数としない。任意 IO・LLM・unsafe を論理上の公理に昇格させない。
+
+~~~shiki
+theorem add_comm(a: Nat, b: Nat): a + b == b + a
+by {
+  induction b
+  simp
+  omega
+}
+~~~
+
+上の tactic 列は構文イメージで、実際の proof goals に対する検証は未実施。
+
+### 7.4 Shiki 自体の形式化
+
+Lean 4 でコアの構文・型判定・小ステップ意味論・effect・契約規則を定義し、progress（定義された failure を含めた精密な定理）/preservation、substitution、effect soundness、VC soundness、proof erasure、選択した最適化の意味保存を証明する。Lean の仕様と Rust 実装の対応は、共通テストベクトル・参照 evaluator・差分テストで検証し、実装同値性の完全証明は別目標。言語仕様の証明だけで生成機械語まで検証済みとは主張しない。
+
+### 7.5 状態機械・時間論理（後期）
+
+Type State で許可される操作順序を型で記述。状態を変更するハンドルはアフィンにして旧ハンドルの再利用を防ぐ。外部装置の故障・通信切断・再起動は Result と状態遷移でモデル化する。TLA+ 的な state machine、temporal logic、Safety/Liveness、deadlock/termination を別層で導入。有限モデル検査と一般的な証明を区別し、fairness の仮定を明示する。ハードウェア安全性には物理的インターロックも必要で、プログラム証明だけでは保証しない。
+
+## 8. 数値・科学・データ
+
+### 8.1 数値計算
+
+整数意味論は §5.3。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
+
+### 8.2 物理量・単位
+
+`Quantity[T, U]` を型レベルの次元付き値として定義。U は SI の質量・長さ・時間・電流・温度・物質量・光度の指数ベクトルと scale、必要に応じて量の kind を持つ。加減算は同じ次元と互換 kind、乗除算は次元指数の加減。単位変換は明示し、Celsius のような affine unit と温度差を区別する。角度・無次元量の区別は kind で検討。単位情報は静的に消去可能だが、I/O で単位メタデータを保持できる。
+
+~~~shiki
+let voltage = Quantity[F64, Volt](3.7)
+let current = Quantity[F64, Ampere](2.0)
+let power: Quantity[F64, Watt] = voltage * current
+~~~
+
+`3.7 V` などのリテラル sugar は将来提案。誤差伝播は統計モデル・相関仮定を宣言し、単純な ± が厳密区間か標準不確かさかを曖昧にしない。
+
+### 8.3 Array / Tensor / GPU
+
+- Vector[T,N]、Matrix[T,M,N]、Tensor[T,Shape]。Shape は型レベル Nat のリスト。動的 shape は existential/dynamic tensor と Result による検査を提供。以下の形状引数の短縮表記は仕様案。
+- DType: 整数、F16/BF16/F32/F64、complex、必要に応じ量子化型。Device: CPU、GPU backend、device id。CPU は contiguous row-major を既定、stride/transpose/view を明示。broadcast は静的計算可能なら型で、そうでなければ実行時検査。reshape は要素数一致を要求。
+- SIMD は Simd[T,N] とターゲット feature dispatch、scalar fallback。CPU BLAS/LAPACK、疎行列 CSR/CSC/COO、FFT、線形代数（分解・固有値・連立方程式）、ODE、最適化（勾配法、焼きなまし、ベイズ最適化等）、統計、補間、曲線フィッティング。
+- 自動微分: forward/reverse、純粋な関数を対象とし、不連続点、custom derivative、stop-gradient の意味を明示。GPU カーネルは制限された subset（GC allocation・任意 IO・動的 trait dispatch 等を禁止）。初期は CPU backend、WebGPU/CUDA/Metal を段階提供。同期、device transfer、in-place aliasing、mixed precision accumulation を明示。
+- 並列 reduction の演算順、FMA、アルゴリズム、backend、seed を記録可能にする。bitwise reproducibility は明示プロファイルで対応し、異種 GPU 間に無条件で保証しない。
+
+~~~shiki
+fn matmul[M: Nat, K: Nat, N: Nat](
+  a: Matrix[F32, M, K],
+  b: Matrix[F32, K, N]
+) -> Matrix[F32, M, N] {
+  std.tensor.matmul(a, b)
+}
+~~~
+
+### 8.4 表形式・信号
+
+DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・型・nullable を表現し、欠損は Option。列選択、filter、join、group_by、aggregate、lazy query、streaming。静的スキーマの列誤りは型エラー、動的データは schema validation。CSV/TSV、Arrow、Parquet、HDF5 等は公式拡張。Arrow / C Data Interface で zero-copy を検討し、owner lifetime と alignment を保証。Plot API は可視化仕様を値として返し、Notebook が描画する。時系列は timestamp、sample period、単位、校正情報を保持できる。波形データに別の汎用配列言語機構を作らない。
+
+## 9. 標準ライブラリとAI
+
+### 9.1 レイヤー
+
+core/prelude は小さく、OS 非依存。std は公式汎用機能、science/AI/SQL/GPU 等の重量級機能は同じ公式エコシステムの feature-gated packages に置ける。API の有無は target capability に基づく。下記名前空間は公開 API の目標であり、すべてが単一バイナリに組み込まれるという意味ではない。
+
+| 名前空間 | 主な機能 |
+| --- | --- |
+| std.core, std.collections, std.iter | Option/Result、Array/Map/Set、iterator/generator |
+| std.text, std.regex, std.bytes | Unicode、正規表現、バイナリ |
+| std.time, std.uuid | Date、UTC Timestamp、Duration、timezone、UUID |
+| std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
+| std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、MD5（互換性専用）、HMAC、CSPRNG、TLS primitives |
+| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム |
+| std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
+| std.async, std.sync | Task、Channel、Cancellation、同期 |
+| std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP、WS クライアント/サーバー |
+| std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
+| std.sql | typed parameters、transaction、SQLite/外部 DB driver |
+| std.math, std.units, std.stats | 数値、単位、統計 |
+| std.tensor, std.simd, std.linalg | Tensor、SIMD、線形代数 |
+| std.optimize, std.signal, std.autodiff | 最適化、FFT、信号処理、微分 |
+| std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |
+| std.proof | 論理、定理、証明 tactic、契約 |
+| std.test, std.log, std.trace | testing、property test、structured log、trace |
+| std.ai, std.mcp | LLM、embedding、tool calling、MCP |
+| std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
+| std.notebook | リアクティブセル、可視化、UI widget |
+| std.ffi | 明示的な外部関数、WIT、handle |
+
+JSON/YAML/TOML の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。派生（derive）で codec を生成できる。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。UUID は RFC 準拠の parse/format、v4/v7 を候補。MD5 はセキュリティ用途を警告。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
+
+### 9.2 AI ネイティブ実行
+
+LLM は確率的な外部サービスとして扱う。モデル・provider・temperature・seed（対応時）・token budget・timeout・retry・rate limit・privacy policy を設定。Chat、streaming、embedding、rerank、structured output、tool calling、ローカル推論、tokenizer、safetensors、モデルメタデータ、quantization をサポート目標とする。自動ツール実行は capability と利用者承認に従う。secret をコード、ログ、診断、prompt に無断で埋め込まない。外部ドキュメントはデータとして扱い、命令や権限に昇格させない。
+
+~~~shiki
+struct MaterialCandidate {
+  composition: String,
+  conductivity: F64,
+  reasoning: String,
+}
+
+async fn suggest(prompt: String)
+  -> Result[MaterialCandidate, LLMError]
+  effects { LLM, Network, Async }
+{
+  await std.ai.generate[MaterialCandidate](prompt)
+}
+~~~
+
+型から JSON Schema / tool schema を導出し、構文・型・refinement をローカルで検査。Result が Ok でも内容の物理的正しさ・新規性・測定結果の真実性は保証しない。safetensors は header/offset/shape/dtype/総サイズを検証し、任意コードを実行しない。モデルの import/pull には hash、license、provenance を保存。ネットワークを使わないローカル推論は Network effect を不要にできる。MCP client/server は型付き関数から tool description を生成できるが、実際の実行許可は別 policy。
+
+## 10. コンパイラ・ランタイム・ABI
+
+### 10.1 パイプライン
+
+~~~text
+.shiki sources
+  -> Lexer / lossless CST / AST
+  -> module resolution / macro expansion (restricted)
+  -> HIR (desugared, resolved)
+  -> Typed HIR (type, trait, effect, refinement checks)
+       |-> Verification IR -> VC -> SMT / Proof Kernel
+       |                         -> status / certificates
+       |-> Execution IR (CFG/SSA, GC metadata, specialization)
+              -> optimize / proof erasure (validated)
+              -> backend
+                   |-> Wasm Core (linear memory / WasmGC)
+                   |-> LLVM IR -> native object -> linker
+                   |-> JavaScript
+                   |-> restricted GPU IR -> WGSL/SPIR-V/etc.
+                   |-> interpreter (reference semantics)
+~~~
+
+Rust stable + Cargo Workspace を処理系の既定にする。LLVM backend、Wasm encoder、solver binding 等は既存ライブラリを評価して採用。LLVM IR はコンパイラ内部のターゲットであり、公開ポータブル ABI ではない。Wasm を第一級の配布実行形式とするが、WASI や Component Model は Core Wasm と別の機能。Native/JS/GPU で対応の違いを capability manifest と診断で明示。GC・async・例外なしの failure・整数意味論の差分を backend が吸収する。複数 backend の semantic equivalence を差分テストする。WasmGC や host API の具体的対応バージョンは実装時に固定し、feature detection と fallback を整備。
+
+~~~text
+shiki-lang/
+  Cargo.toml
+  crates/
+    shiki-syntax/          # CST, lexer, parser, AST
+    shiki-hir/             # desugaring, module resolution
+    shiki-types/           # types, traits, inference
+    shiki-effects/         # effects, resources
+    shiki-ir/              # typed / execution IR
+    shiki-interpreter/
+    shiki-verifier/        # VCs, SMT, certificates
+    shiki-proof-kernel/
+    shiki-codegen-wasm/
+    shiki-codegen-llvm/
+    shiki-codegen-js/
+    shiki-codegen-gpu/
+    shiki-runtime/
+    shiki-gc/
+    shiki-lsp/
+    shiki-fmt/
+    shiki-lint/
+    shiki-pkg/
+    shiki-cli/
+  std/
+  formal/                  # Lean 4 semantics
+  specification/
+  examples/
+  tests/
+    conformance/
+    compile-fail/
+    proof/
+    differential/
+  notebook/
+  playground/
+~~~
+
+最初から空 crate を大量生成する必要はない。v0.1 では必要な最小限の境界のみ作り、依存関係の循環を禁止する。型情報、診断、source map、package graph、incremental cache は CLI と LSP で共有する。
+
+### 10.2 ターゲット
+
+| ターゲット | 対象・制限 |
+| --- | --- |
+| Wasm Core | ブラウザ/サーバー/プラグイン/組込。host imports と capability |
+| WASI / Component | OS 抽象化、WIT、canonical ABI。対応 host に限る |
+| LLVM/native | x86-64, ARM64 を先行、RISC-V 等を順次。独自 GC runtime |
+| JavaScript | Web UI / Node / edge。JS 数値では表現できない整数を BigInt 等で保持 |
+| GPU | カーネル subset、WebGPU/WGSL を先行候補、CUDA/Metal 等は拡張 |
+| Interpreter | REPL・テスト・Notebook・参照 evaluator |
+
+コンパイラ自身の Wasm 化によりブラウザ Playground を目指す。LLVM や solver 等の外部ネイティブ依存はビルド feature で分離し、ブラウザ版で同等の証明ができない場合は表示。Web は必要に応じ worker/sandbox で実行。マイクロコントローラは小さな runtime profile、利用可能なメモリと API の制約を設ける。
+
+### 10.3 ABI・FFI
+
+- C ABI: repr(C) と明示的な固定幅スカラー/ポインタ/長さ。Shiki の内部 GC オブジェクト layout を直接公開しない。handles、pinning、ownership/free 関数、thread affinity を定義。外部ポインタは unsafe の範囲に閉じ、checked wrapper を推奨。
+- Wasm Component Model: WIT の record/variant/list/result/resource 等へ写像。内部型の表現と canonical ABI を分離。Refinement は受信境界で再検査する。例外/host error を Result に変換し、未対応型はコンパイル拒否。
+- JS interop: JS undefined/null を明示 Option に変換、number の精度を検査、Promise を Task に写像。DOM は host bindings。
+- Python、Rust、C# 等との連携は公式 binding generator を後期検討。科学データは Arrow/DLPack 等の既存プロトコルの採用を検討し、ライフタイム・デバイス同期・型を保証する。
+- ABI v1.0 以前は変更可能。バージョンと target を明示し、不整合な module を拒否。FFI を verified code で使用する場合は信頼する仕様と実装の対応が別途必要。
+
+## 11. 公式ツールとノートブック
+
+### 11.1 CLI
+
+| コマンド | 役割 |
+| --- | --- |
+| shiki new / init | project scaffolding |
+| shiki run / build | 実行・成果物生成 |
+| shiki check | 型・effect・基本静的検査 |
+| shiki prove | VC、solver、証明検査と機械可読結果 |
+| shiki test / fuzz / bench | unit/integration/property/fuzz/performance |
+| shiki fmt / lint | 一貫したフォーマット、診断・安全な修正 |
+| shiki doc | API・契約・型・検証状態のドキュメント |
+| shiki repl / notebook | 対話環境、リアクティブ実行 |
+| shiki add / remove / update / publish | パッケージ管理 |
+| shiki lsp / mcp | 公式 LSP、AI 用 API |
+| shiki inspect / explain | CST/AST/HIR/IR、型、effect、証明義務 |
+| shiki profile / debug | profiler、debugger |
+| shiki doctor | toolchain と capability の検査 |
+
+`--target wasm`、`--profile typed|checked|verified|strict`（optimization profile は別フラグ）、`--format json`、`--locked`、`--offline` を共通設計。標準出力と標準エラーを分離し、終了コード（0 成功、1 診断、2 CLI misuse、3 internal error 等）を固定。solver timeout/unknown は検証失敗として区別できる machine status を返す。formatter は単一の公式既定、idempotent、parse/format/parse で意味保持。lint は stable code、severity、suppression の理由を提供。LSP は diagnostics、hover、completion、goto、rename、semantic tokens、code action、inlay hints、signature help、proof goals、counterexamples を段階提供。
+
+### 11.2 AI 向けコンパイラ API
+
+公開 JSON schema のバージョンを持つ診断、Typed AST、semantic diff/patch、source span と symbol id、型付き Hole、証明 Hole、VC と反例、依存 graph、test results、profiling trace。編集用 patch は対象ファイル revision/hash を照合し、競合や型不一致なら拒否。変更後に parse/check/prove/test を実行可能な API を用意する。AI 生成コードは人間が書いたコードと同じ検査を受ける。未実装 Hole・未証明 Hole・assume の release 混入を防ぐ。
+
+~~~json
+{
+  "schemaVersion": 1,
+  "code": "SHK-V001",
+  "severity": "error",
+  "message": "precondition not established",
+  "span": {"file":"src/main.shiki","startByte":64,"endByte":76},
+  "function": "divide",
+  "goal": "b != 0",
+  "knownFacts": ["b >= 0"],
+  "verificationStatus": "disproven",
+  "counterexample": {"b": 0},
+  "suggestedFixes": []
+}
+~~~
+
+AI が証明候補を生成しても proof kernel/solver で検査。エージェント用の API は通常の処理系と同じポリシーを使用し、権限昇格やネットワークは既定拒否。
+
+### 11.3 Notebook / Playground
+
+marimo 風リアクティブ notebook と Lean InfoView 風の proof panel。セルは宣言・式・markdown・可視化を表現し、静的に read/write symbol dependency DAG を構築。セルの変更で依存するセルのみ invalidate/recompute。循環依存・重複定義は診断。純粋なセルは入力・コード・環境 fingerprint によるキャッシュを許容。Effect のあるセルは自動再実行を既定禁止し、明示実行・承認・キャンセル、トランザクションや idempotency の情報を表示。出力に型・単位・shape・証明状態・反例を付与。Notebook は plain-text diff 可能なソース＋セル metadata（具体フォーマット TBD）を canonical とし、計算結果は別キャッシュ。秘密情報を保存しない。Notebook と通常プロジェクトの間で関数・型を共有。
+
+Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を動かすことを目標とする。無限ループ・大量メモリ・外部通信を制限。エディタとコンパイラは同じバージョン。LSP/solver のブラウザ制約は UI に明記する。GitHub Pages 等で配布可能な静的構成を優先（公開設定・UI 技術スタックは未決定）。
+
+## 12. パッケージと配布
+
+Semantic Versioning、workspace、依存解決、lockfile、再現可能ビルド、内容 hash、署名・provenance を設計に含める。source package を基本にし、prebuilt native/Wasm artifact は target・ABI・compiler version・features を記録。registry は namespaced package name（owner/name を候補）。依存は registry/git/path、git は commit pin。build script/macro は既定無権限で実行し、外部 IO を要求する場合は manifest で宣言して明示承認。依存パッケージが要求する effect と capability の一覧を表示し、lock 更新で権限が増える場合は警告。
+
+~~~toml
+[package]
+name = "materials-demo"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+"shiki.std" = "0.1"
+
+[build]
+target = "wasm"
+verification = "checked"
+
+[capabilities]
+console = true
+network = []
+filesystem = []
+process = []
+~~~
+
+マニフェスト構文は案。offline/locked では未固定依存や解決変更を拒否。パッケージのライセンスと SBOM を生成できる。レジストリサービスの設置は初期版の前提にしない。ローカル path/workspace から開始する。
+
+## 13. 品質・セキュリティ・適合性
+
+### 13.1 テスト
+
+- lexer/parser の golden、round-trip、fuzz、誤り回復、UTF-8。
+- compile-pass / compile-fail: 型推論、型エイリアス/名目的型、match、null 禁止、mutability、effect、trait coherence、refinement、ABI。
+- 実行試験: 正常/エラー/overflow/NaN/配列境界/評価順、クロージャ、ADT、GC stress、循環、FFI root、cancel、resource cleanup。
+- 検証試験: 正しい/偽の契約、反例、unknown/timeout、ghost の消去、unsafe/assume の拒否、証明書の改ざん検出、機械整数の境界。solver がない環境を成功扱いしない。
+- property-based / differential: interpreter と Wasm/native/JS の結果・failure・effect trace。数値 backend は誤差条件・再現性条件で比較。
+- 科学: 既知解、単位不一致、shape 不一致、精度・丸め・NaN、統計 seed、FFT、線形代数、信号処理。
+- Notebook: DAG、キャッシュ invalidation、副作用セルの承認、キャンセル、リソース制限。
+- AI: malformed structured output、invariant 違反、tool permission、stale patch、secret redaction、prompt injection による権限逸脱防止。
+
+### 13.2 信頼と安全
+
+safe code で未定義動作・データ競合を許さない。unsafe/extern、axiom/assume、solver-trusted、ホスト API を明示的 TCB（trusted computing base）として報告。証明結果には検証範囲、前提、未検証依存、timeout、コンパイラ・solver の版を付与。プロファイル間のセマンティクス差は文書化。AI を信頼境界に置かない。暗号、外部プロセス、DB、ネットワークには既存の安全な実装を優先し、input validation・TLS 検証・timeouts・least privilege・sandbox を実装。診断とログは機密データを除外できる。
+
+### 13.3 CI・性能
+
+Rust fmt/clippy/test、適合性、compile-fail、wasm validation、backend matrix を各 PR で検査。Lean 4 formal 部分は lake build を独立ジョブ。依存 audit、license/SBOM、fuzz regression、再現可能ビルドを順次追加。ベンチマークは compiler latency、incremental check、runtime、allocation/GC pause、Wasm size、tensor throughput、solver time を計測。性能目標は測定後に baseline と閾値を設定し、未測定の Rust/Julia/Python 比較値を保証しない。
+
+## 14. 実装計画と受入条件
+
+バージョンは計画上のマイルストーンであり、リリース日や実装完了を保証しない。後の機能を考慮した IR と型の設計を早期に行うが、完成した最小の垂直スライスを維持する。
+
+| 版 | 実装範囲 | 受入条件 |
+| --- | --- | --- |
+| 0.1 | Rust workspace、lexer/parser/CST、名前解決、基本型・局所推論、式、関数、struct/enum、match、Option/Result、値束縛、interpreter、CLI | hello、再帰、ADT を実行、型違反と非網羅 match を拒否、golden/compile-fail、基本的 GC 管理または循環のない安全な参照モデル |
+| 0.2 | modules、generics、traits、Array/Map/Set、Iterator、GC の一般化、effect の基礎、formatter、LSP 基礎、ローカル package | 型付き汎用 map、値セマンティクス・GC stress、import、fmt 冪等、effect mismatch の拒否 |
+| 0.3 | execution IR、Wasm codegen/runner、native backend の初期版、GC/ABI、参照実行比較 | 同じ conformance suite を interpreter/Wasm/対応 native で実行、Wasm validation、target 不対応診断 |
+| 0.4 | requires/ensures/invariant/assert/decreases、refinement、VC/SMT、verified status、Lean コア形式化 | 正しい/誤った契約、overflow、timeout、反例、動的 refinement 検査をテスト |
+| 0.5 | 数値・Tensor・単位・科学データ、CPU SIMD、GPU subset | shape・単位不一致を拒否、CPU 参照計算と照合、誤差/seed を記録 |
+| 0.6 | async/await、structured concurrency、HTTP/TCP/WS、RPC、SQL、Process、C/WIT FFI | キャンセル時の解放、権限拒否、型付き RPC/SQL、外部エラーの Result 化 |
+| 0.7 | AI SDK、MCP、Notebook、Playground、型付き Hole、semantic patch、LSP 拡充 | 構造化出力の検査、stale patch 拒否、セル依存再計算、副作用承認 |
+| 0.8 | 依存型証明層、小さな proof kernel、tactics、certificate integration、状態機械 | 証明項の受理/拒否、公理追跡、proof erasure、Lean 形式化の拡充 |
+| 0.9 | パッケージ registry、プロファイラ、ABI/互換性、性能・セキュリティ | locked/offline、SBOM、backend conformance、公開仕様レビュー |
+| 1.0 | 規範文法・意味論・stdlib/ABI・tooling の安定化 | release criteria 全件、互換性 policy、独立した試験報告 |
+
+v0.1 の最初の実装課題:
+1. 文法の最小サブセットをテストから定義し lossless parser を構築。
+2. 型付き AST と resolver、基本型・関数の checker、診断 schema。
+3. 参照 interpreter を実装し、エラー/評価順/整数 semantics を確立。
+4. ADT・網羅性・Result/Option・? を実装。
+5. CLI check/run/test と CI、examples、negative tests。
+6. Shiki core の Lean 4 モデルを小さな型付きラムダ計算から開始（以降の意味論に追従）。
+7. 機能の status を registry に集約し、README の対応表を自動更新。
+
+設計の追加・変更は RFC/ADR と仕様差分・正負テストを一緒に提出する。未実装の std API を placeholder が成功したように返すことは禁止。将来の self-hosting は v1 後の独立目標とし、Rust bootstrapping compiler と互換性試験を維持する。
+
+## 15. 保留事項
+
+以下は設計の方向性は決まっているが実装前に RFC/ADR が必要。選択肢の列挙は採用確定を意味しない。
+
+| 項目 | 既定案 / 残る論点 |
+| --- | --- |
+| Wave | Array に統合、時系列メタデータが必要なら Signal/TimeSeries。元の Wave 定義の確認 |
+| 完全文法 | newline/semicolon、generic call vs index、struct literal vs block、generator/comptime/macro/proof 構文、Unicode 規則 |
+| 型理論 | dependent calculus の表現力、型推論の決定性、const generic の制限 |
+| Effect | row inference、algebraic handlers の採否、polymorphism、capability granularity |
+| GC | tracing/RC 混合、世代/並行方式、FFI pinning、WasmGC と linear memory |
+| Resource | affine/linear type の具体的構文、using/defer、MutableView の排他規則 |
+| 検証 | proof kernel の calculus、solver 証明書形式、信頼 policy、floating-point verification、temporal logic |
+| 整数 | Int/I64 の alias か名目的区別か、Nat の実装 representation |
+| ABI | runtime layout、GC roots、async ABI、WIT/WASI 版、target support matrix |
+| 数値 | Tensor shape 表現、単位 kind、GPU subset、autodiff の制約 |
+| ライブラリ | 公式拡張の実体・依存、SQL schema introspection、GPU/ML backend |
+| パッケージ | registry URL、namespace/edition、依存 solver、署名 |
+| Notebook | cell ファイル形式、front-end stack、ブラウザ solver |
+| ブランド | 既存 Shiki 名との区別、商標・レジストリ名 |
+| 言語仕様の形式化 | Lean 側定義と Rust 実装の対応証明の範囲 |
+
+## 16. 統合例
+
+### 16.1 固体電解質の組成と電荷中性
+
+~~~shiki
+module chemistry.lgps
+
+struct Composition {
+  li: Nat,
+  ge: Nat,
+  p: Nat,
+  s: Nat,
+
+  invariant li + 4 * ge + 5 * p == 2 * s
+}
+
+fn lgps() -> Composition {
+  Composition { li: 10, ge: 1, p: 2, s: 12 }
+}
+
+theorem charge_neutrality(c: Composition):
+  c.li + 4 * c.ge + 5 * c.p == 2 * c.s
+by {
+  auto
+}
+~~~
+
+ここでの電荷中性は Li(+1), Ge(+4), P(+5), S(-2) と仮定した形式酸化数モデルに限る。実材料の安定性、相形成、導電率、欠陥、電子状態は保証しない。任意組成を外部入力から作る際は checked constructor が必要。
+
+### 16.2 計測・EIS の型付きデータと物理量
+
+~~~shiki
+struct EISPoint {
+  frequency: Quantity[F64, Hz],
+  real: Quantity[F64, Ohm],
+  imag: Quantity[F64, Ohm],
+}
+
+fn impedance(p: EISPoint) -> Complex[Quantity[F64, Ohm]] {
+  Complex(p.real, p.imag)
+}
+
+fn resistance(
+  thickness: Quantity[F64, Meter],
+  area: Quantity[F64, SquareMeter],
+  conductivity: Quantity[F64, SiemensPerMeter]
+) -> Quantity[F64, Ohm]
+  requires thickness.is_finite() && thickness.value() > 0.0
+  requires area.is_finite() && area.value() > 0.0
+  requires conductivity.is_finite() && conductivity.value() > 0.0
+{
+  thickness / (conductivity * area)
+}
+~~~
+
+R = l/(σA) は均一なバルク伝導モデル。粒界、界面、void、誘電成分を含まない。入力が有限でも浮動小数点演算の結果が有限とは限らないので、strict では別途 underflow/overflow/分母非ゼロ等の証明が必要になる。
+
+### 16.3 型による操作順序の保証
+
+~~~shiki
+newtype Connected = Unit
+newtype Measuring = Unit
+
+// Device handle はアフィン型として設計（詳細構文 TBD）
+struct Device[State] {
+  handle: DeviceHandle,
+}
+
+fn start_eis(device: Device[Connected])
+  -> Result[Device[Measuring], DeviceError]
+  effects { Network, State }
+{
+  // platform-specific driver; 未実装 Hole
+  ?implementation
+}
+~~~
+
+型検査で未接続状態の Device を渡す誤りを防ぐ。旧ハンドルを再利用できないことはアフィン型規則で別途保証する。実験装置との通信・物理状態・失敗時回復はドライバ契約と実機検証が必要。Hole を含む例は executable ではない。
+
+---
+
+Shiki の設計の中心は、人間が意図・仕様・制約を表現し、AI が実装や証明候補を生成し、言語処理系が決定論的に検査することである。科学、工学、数学、ソフトウェア開発を統一的に記述しながら、証明の範囲と実行時の信頼境界を曖昧にしない。
