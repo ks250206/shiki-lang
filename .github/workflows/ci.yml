@@ -37,5 +37,7 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: docs/package-lock.json
+      - run: rustup target add wasm32-wasip1
       - run: npm ci
       - run: npm run build
+      - run: npm test

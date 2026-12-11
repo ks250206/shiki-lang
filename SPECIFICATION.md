@@ -127,7 +127,7 @@ sep           = ";" | NEWLINE | "," ;
 
 EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
 
-v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。
+v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。複数ファイルの名前解決、公開範囲、メソッド、`[T: Trait]` 制約は [ADR 0003](specification/0003-modules-traits-playground.md) に従う。開発版では `import` を宣言の前にまとめ、実行の起点となるファイルのディレクトリからパスを解決する。
 
 ### 2.3 演算子（優先順位・高→低）
 
@@ -642,6 +642,8 @@ shiki-lang/
 AI が証明候補を生成しても proof kernel/solver で検査。エージェント用の API は通常の処理系と同じポリシーを使用し、権限昇格やネットワークは既定拒否。
 
 ### 11.3 Notebook / Playground
+
+v0.2 開発版では [Starlight ガイドの Playground](docs/src/content/docs/playground.mdx) でブラウザ内の検査と実行を提供する。Rust 製 CLI を Wasm にコンパイルし、入力された Shiki プログラムをインタプリタで評価する。Shiki からの Wasm コード生成は後続の課題とする。
 
 marimo 風リアクティブ notebook と Lean InfoView 風の proof panel。セルは宣言・式・markdown・可視化を表現し、静的に read/write symbol dependency DAG を構築。セルの変更で依存するセルのみ invalidate/recompute。循環依存・重複定義は診断。純粋なセルは入力・コード・環境 fingerprint によるキャッシュを許容。Effect のあるセルは自動再実行を既定禁止し、明示実行・承認・キャンセル、トランザクションや idempotency の情報を表示。出力に型・単位・shape・証明状態・反例を付与。Notebook は plain-text diff 可能なソース＋セル metadata（具体フォーマット TBD）を canonical とし、計算結果は別キャッシュ。秘密情報を保存しない。Notebook と通常プロジェクトの間で関数・型を共有。
 

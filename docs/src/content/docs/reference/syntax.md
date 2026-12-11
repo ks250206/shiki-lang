@@ -16,7 +16,19 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `enum Color { Red, Green, Blue }` | 列挙型 |
 | `@test` | [テスト関数の指定](/guide/contracts/) |
 
-現在は1ファイル単位で検査します。`module` と `pub` は構文として認識しますが、ファイル間の `import` は未対応です。トップレベルの実行文は関数に移してください。
+## 開発版の文法
+
+| 書き方 | 用途 |
+| --- | --- |
+| `import math.geometry as geo` | [別ファイルを読み込む](/next/modules/) |
+| `pub fn square(n: Int) -> Int { n * n }` | 関数を公開する |
+| `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](/next/functions/) |
+| `fn(x: Int) { x * 2 }` | クロージャを作る |
+| `xs.iter().take(2).collect()` | [配列の先頭から最大2つの要素を集める](/next/arrays/) |
+| `trait Area { fn area(self: Self) -> Int }` | [必要なメソッドを宣言する](/next/traits/) |
+| `impl Area for Rect { ... }` | トレイトを実装する |
+| `impl Rect { ... }` | 型固有のメソッドを定義する |
+| `fn measure[T: Area](x: T) -> Int { x.area() }` | 型パラメータに制約を付ける |
 
 ## 式と制御
 

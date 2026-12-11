@@ -12,6 +12,8 @@ Install stable Rust with Cargo and a C toolchain. From the repository root, run
 
 ~~~sh
 cargo run -- run examples/hello.shiki
+cargo run -- run examples/modules/main.shiki
+cargo run -- run examples/traits.shiki
 cargo run -- check examples/tree.shiki
 cargo run -- run examples/factorial.shiki
 cargo run -- test examples/factorial.shiki
@@ -29,15 +31,18 @@ fn main() effects { Console } {
 
 [最初のプログラム](docs/src/content/docs/guide/start.md) · [文法早見表](docs/src/content/docs/reference/syntax.md) · [コマンドと診断](docs/src/content/docs/reference/cli.md)
 
-Astro Starlight のガイドを手元で読むには、Node.js 24 と npm で次のコマンドを実行します。
+[モジュールと公開範囲](docs/src/content/docs/next/modules.md) · [トレイトとメソッド](docs/src/content/docs/next/traits.md)
+
+Astro Starlight のガイドには、ブラウザで型検査と実行ができる Playground が付属します。Rust と Node.js 24、npm を用意して次のコマンドを実行します。
 
 ~~~sh
+rustup target add wasm32-wasip1
 cd docs
 npm ci
 npm run dev
 ~~~
 
-静的サイトは `npm run build` で `docs/dist` に生成されます。掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。
+起動時に表示された URL の `/playground/` を開いてください。静的サイトは `npm run build` で `docs/dist` に生成されます。ビルド後の `npm test` で WebAssembly 版、掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。
 
 ## Design pillars
 
@@ -69,14 +74,14 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.2 development interpreter extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [implementation decisions and limits](specification/0001-interpreter.md) and [examples](examples/).
+The v0.2 development interpreter extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
 <!-- capabilities:start -->
 | Feature | Status | Supported subset |
 | --- | --- | --- |
-| Frontend | partial | Single UTF-8 file, lossless CST, Unicode names, byte spans |
+| Frontend | partial | UTF-8 sources, lossless CST, Unicode names, byte spans |
 | Types | partial | Unit, Never, Bool, Int (I64), F64, Char, String, local inference |
 | Expressions | partial | Blocks, if, while, let mut, assignment, return, pipes, named calls and recursion |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
@@ -86,15 +91,18 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Generics | partial | Inferred function type arguments, pure function types and immutable closures |
 | Array | partial | Homogeneous values, len, get, checked indexing and copy-on-write updates |
 | Iterator | partial | Lazy map, filter and take with collect and fold |
-| Imports, generic data types, traits, Map, Set | planned |  |
-| Wasm, native code generation, SMT proofs, tensors | planned |  |
+| Modules | partial | Local dotted imports and aliases, pub declarations, fields and methods |
+| Traits | partial | Struct and enum methods, explicit impls, one trait bound per type parameter |
+| Playground | partial | In-browser check and run using the interpreter compiled to WebAssembly |
+| Generic data types, Map, Set | planned |  |
+| Wasm and native code generation, SMT proofs, tensors | planned |  |
 <!-- capabilities:end -->
 
 ## CLI
 
-- `shiki check FILE` checks all declarations without executing them. A library file can omit `main`.
+- `shiki check FILE` checks declarations in the entry file and all imported modules. Dotted imports resolve relative to the entry file’s directory. A library file can omit `main`.
 - `shiki run FILE` checks the file and calls the parameterless `main`. Use `println` for output.
-- `shiki test FILE` checks the file and executes parameterless `@test` functions returning Unit in source order. It stops at the first failure.
+- `shiki test FILE` checks the file and executes parameterless `@test` functions returning Unit in entry order, followed by imported modules in dependency order. It stops at the first failure.
 - `shiki doctor --format json` prints [the capability manifest](capabilities.json).
 
 Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.json) on stderr. Source ranges are zero-based, half-open byte offsets in the original UTF-8 file. The CLI reports the first error. Exit codes are 0 for success, 1 for diagnostics and 2 for invalid usage.

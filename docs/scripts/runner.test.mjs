@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { execute } from '../src/runner.mjs'
+
+const module = await WebAssembly.compile(readFileSync('public/shiki.wasm'))
+const source = path => readFileSync('../examples/' + path + '.shiki', 'utf8')
+const main = 'main.shiki'
+const geometry = 'math/geometry.shiki'
+
+test('CLI in Wasm runs the same programs as the host', async () => {
+  for (const [files, stdout] of [
+    [{[main]: source('hello')}, 'Hello, Shiki!\n'],
+    [{[main]: source('traits')}, '42\n'],
+    [{[main]: source('map')}, '[2, 4, 6]\n[false, true, true]\n45\n'],
+    [{[main]: source('modules/main'), [geometry]: source('modules/math/geometry')}, '25\n'],
+    [{[main]: 'fn main() effects { Console } { println("式") }'}, '式\n'],
+  ]) {
+    assert.deepEqual(await execute(module, files, 'run'), {code:0, stdout, stderr:''})
+  }
+})
+
+test('check only, file-specific diagnostics and isolated filesystems', async () => {
+  const files = {[main]:source('modules/main'), [geometry]:source('modules/math/geometry')}
+  assert.deepEqual(await execute(module, files, 'check'), {code:0, stdout:'', stderr:''})
+  files[geometry] = files[geometry].replace('n * n', 'true')
+  const result = await execute(module, files, 'check')
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /math\/geometry.shiki:4:.*SHK-T001/)
+  delete files[geometry]
+  assert.match((await execute(module, files, 'run')).stderr, /SHK-I002/)
+})
+
+test('bounded input and output', async () => {
+  await assert.rejects(execute(module, {[main]: ' '.repeat(65537)}, 'check'), /64 KiB/)
+  await assert.rejects(execute(module, {[main]: 'fn main() effects { Console } { while true { println("0123456789") } }'}, 'run'), /64 KiB/)
+})
