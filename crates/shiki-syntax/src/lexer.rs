@@ -33,7 +33,17 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
         let input = &source[start..];
         let c = input.chars().next().unwrap();
         pos += c.len_utf8();
-        let error = |end, msg| Diagnostic::new("SHK-L001", Span { start, end }, msg);
+        let error = |end, msg| {
+            Diagnostic::new(
+                "SHK-L001",
+                Span {
+                    file: 0,
+                    start,
+                    end,
+                },
+                msg,
+            )
+        };
         let kind = match c {
             '\u{feff}' if start == 0 => Kind::Trivia,
             '\r' | '\n' => {
@@ -115,12 +125,17 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
         }
         tokens.push(Token {
             kind,
-            span: Span { start, end: pos },
+            span: Span {
+                file: 0,
+                start,
+                end: pos,
+            },
         });
     }
     tokens.push(Token {
         kind: Kind::Eof,
         span: Span {
+            file: 0,
             start: pos,
             end: pos,
         },

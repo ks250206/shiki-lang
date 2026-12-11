@@ -28,10 +28,12 @@ impl From<Diagnostic> for Exit {
 
 impl Checked<'_> {
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
-        let sig =
-            self.globals.functions.get("main").ok_or_else(|| {
-                Diagnostic::new("SHK-N001", Span::default(), "missing main function")
-            })?;
+        let sig = self
+            .globals
+            .functions
+            .get("main")
+            .or_else(|| self.globals.functions.get("@::main"))
+            .ok_or_else(|| Diagnostic::new("SHK-N001", Span::default(), "missing main function"))?;
         if !sig.params.is_empty() {
             return Err(Diagnostic::new(
                 "SHK-T002",
@@ -187,6 +189,18 @@ impl Vm<'_> {
 
     fn method(&mut self, base: Value, name: &Name, mut args: Vec<Value>, span: Span) -> Eval {
         let op = name.text.as_str();
+        let owner = match &base {
+            Value::Record(name, ..) => Some(name.as_str()),
+            Value::Variant(tag, ..) => self.globals.variant_owner(tag),
+            _ => None,
+        };
+        if let Some(sig) = owner
+            .and_then(|n| self.globals.methods.get(n))
+            .and_then(|m| m.get(op))
+        {
+            args.insert(0, base);
+            return Ok(self.invoke(sig.function, args)?);
+        }
         Ok(match (&base, op) {
             (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
             (Value::Array(xs, _), "len") => Value::Lit(Literal::Int(xs.len() as i64)),

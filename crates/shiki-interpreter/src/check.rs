@@ -19,12 +19,22 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
     let globals = Globals::collect(program)?;
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
-    for f in &program.functions {
-        let sig = &globals.functions[&f.name.text];
+    let functions = program
+        .functions
+        .iter()
+        .map(|f| &globals.functions[&f.name.text]);
+    let methods = program.impls.iter().flat_map(|i| {
+        i.methods
+            .iter()
+            .map(|m| &globals.methods[&i.target.text][&m.name.text])
+    });
+    for sig in functions.chain(methods) {
+        let f = sig.function;
         let mut checker = Checker {
             globals: &globals,
             result: sig.result.clone(),
             generics: &f.generics,
+            bounds: &f.bounds,
             closures: vec![],
             captures: &mut captures,
             comparisons: vec![],
@@ -52,6 +62,25 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
         checker.locals.pop();
         checker.contract = false;
         checker.expect(&f.body, &sig.result)?;
+        // Function values can be constrained by a later call or annotation.
+        for (ty, bound, span) in &checker.inf.obligations {
+            let ty = checker.inf.resolve(ty);
+            let satisfied = match &ty {
+                Ty::Named(name) => globals.implemented.contains(&(name.clone(), bound.clone())),
+                Ty::Param(param) => f
+                    .bounds
+                    .iter()
+                    .any(|(n, b)| n.text == *param && b.text == *bound),
+                _ => false,
+            };
+            if !satisfied {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    *span,
+                    format!("{ty} does not implement {}", display_name(bound)),
+                ));
+            }
+        }
         for (span, ty) in checker.comparisons {
             let ty = checker.inf.resolve(&ty);
             if !globals.equatable(&ty, &mut HashSet::new()) {
@@ -82,6 +111,7 @@ struct Checker<'a> {
     globals: &'a Globals<'a>,
     result: Ty,
     generics: &'a [Name],
+    bounds: &'a [(Name, Name)],
     closures: Vec<(Span, usize)>,
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
@@ -99,7 +129,7 @@ fn arity(name: &Name, expected: usize, found: usize) -> Fallible<()> {
             name.span,
             format!(
                 "'{}' expects {expected} argument(s), found {found}",
-                name.text
+                display_name(&name.text)
             ),
         ));
     }
@@ -253,7 +283,7 @@ impl Checker<'_> {
             });
         }
         let ty = if let Some(sig) = sig {
-            sig.instantiate(&mut self.inf)
+            sig.instantiate(&mut self.inf, name.span)
         } else {
             let (result, params) = self.globals.constructor(name, &mut self.inf)?;
             Ty::Function(params, Box::new(result))
@@ -282,17 +312,50 @@ impl Checker<'_> {
     }
 
     fn field_type(&self, record: &str, field: &Name) -> Fallible<Ty> {
-        self.globals
-            .records
-            .get(record)
-            .and_then(|s| s.get(&field.text))
-            .cloned()
-            .ok_or_else(|| unknown(field))
+        self.globals.field(record, field).cloned()
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
         use Ty::{Array, Bool, Function, Int, Iterator};
         let ty = self.expr(base)?;
+        let method = match &ty {
+            Ty::Named(record) => {
+                if let Some(sig) = self
+                    .globals
+                    .methods
+                    .get(record)
+                    .and_then(|m| m.get(&name.text))
+                {
+                    if !sig.exported && sig.function.name.span.file != name.span.file {
+                        return Err(Diagnostic::new(
+                            "SHK-N004",
+                            name.span,
+                            format!("method '{}' is private", name.text),
+                        ));
+                    }
+                    Some((sig.method_type(), sig.function.console))
+                } else {
+                    None
+                }
+            }
+            Ty::Param(param) => self
+                .bounds
+                .iter()
+                .find(|(p, _)| p.text == *param)
+                .and_then(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text))
+                .map(|req| (req.for_receiver(&ty), req.console)),
+            _ => None,
+        };
+        if let Some((signature, console)) = method {
+            if console && (!self.console || self.contract) {
+                return Err(Diagnostic::new(
+                    "SHK-E001",
+                    name.span,
+                    "method requires the Console effect in a non-contract context",
+                ));
+            }
+            return self.apply(name, signature, args);
+        }
         // A dotted call on a record applies the value stored in the field.
         if let Ty::Named(record) = &ty {
             return self.apply(name, self.field_type(record, name)?, args);
@@ -420,7 +483,7 @@ impl Checker<'_> {
                             "expected a pure function, found a Console function",
                         ));
                     }
-                    sig.instantiate(&mut self.inf)
+                    sig.instantiate(&mut self.inf, n.span)
                 }
                 Some((ty, _)) => self.inf.resolve(&ty),
                 None if matches!(
@@ -442,6 +505,7 @@ impl Checker<'_> {
                 let ty = self.expr(f)?;
                 self.apply(
                     &Name {
+                        public: false,
                         text: "function".into(),
                         span: f.span,
                     },
@@ -487,7 +551,7 @@ impl Checker<'_> {
                 let mut diverges = false;
                 for (field, value) in fields {
                     unique(&mut seen, field)?;
-                    let expected = record.get(&field.text).ok_or_else(|| unknown(field))?;
+                    let expected = self.globals.field(&n.text, field)?;
                     diverges |= self.expect(value, expected)? == Ty::Never;
                 }
                 if let Some(missing) = record.keys().filter(|k| !seen.contains(*k)).min() {

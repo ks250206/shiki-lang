@@ -1,12 +1,15 @@
 //! Byte spans always refer to the original UTF-8 input, including BOM and CRLF.
 mod lexer;
+mod link;
 mod parser;
+pub use link::load;
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::parse;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Span {
+    pub file: usize,
     pub start: usize,
     pub end: usize,
 }
@@ -77,15 +80,63 @@ impl Cst {
 pub struct Program {
     pub cst: Cst,
     pub module: Option<String>,
+    pub imports: Vec<Import>,
+    pub traits: Vec<Trait>,
+    pub impls: Vec<Impl>,
     pub functions: Vec<Function>,
     pub structs: Vec<Struct>,
     pub enums: Vec<Enum>,
 }
 
+impl Program {
+    pub fn type_names(&self) -> impl Iterator<Item = &Name> {
+        self.structs
+            .iter()
+            .map(|s| &s.name)
+            .chain(self.enums.iter().map(|e| &e.name))
+            .chain(self.traits.iter().map(|t| &t.name))
+    }
+    pub fn value_names(&self) -> impl Iterator<Item = &Name> {
+        self.functions.iter().map(|f| &f.name).chain(
+            self.enums
+                .iter()
+                .flat_map(|e| e.variants.iter().map(|(v, _)| v)),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Name {
+    pub public: bool,
     pub text: String,
     pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Import {
+    pub path: String,
+    pub alias: Name,
+}
+
+#[derive(Debug)]
+pub struct Trait {
+    pub name: Name,
+    pub methods: Vec<Prototype>,
+}
+
+#[derive(Debug)]
+pub struct Impl {
+    pub target: Name,
+    pub interface: Option<Name>,
+    pub methods: Vec<Function>,
+}
+
+#[derive(Debug)]
+pub struct Prototype {
+    pub name: Name,
+    pub params: Vec<(Name, Type)>,
+    pub result: Option<Type>,
+    pub console: bool,
 }
 
 #[derive(Debug)]
@@ -118,6 +169,7 @@ pub struct Function {
     pub name: Name,
     pub test: bool,
     pub generics: Vec<Name>,
+    pub bounds: Vec<(Name, Name)>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub console: bool,

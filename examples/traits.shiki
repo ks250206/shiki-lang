@@ -1,0 +1,22 @@
+trait Area {
+  fn area(self: Self) -> Int
+}
+
+struct Rect { width: Int, height: Int }
+
+impl Area for Rect {
+  fn area(self: Self) -> Int { self.width * self.height }
+}
+
+impl Rect {
+  fn wider(self: Self, n: Int) -> Self {
+    Rect { width: self.width + n, height: self.height }
+  }
+}
+
+fn measure[T: Area](shape: T) -> Int { shape.area() }
+
+fn main() effects { Console } {
+  let r = Rect { width: 5, height: 7 }
+  println(measure(r.wider(1)))
+}

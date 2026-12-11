@@ -26,7 +26,7 @@ pub enum Ty {
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Named(n) | Self::Param(n) => f.write_str(n),
+            Self::Named(n) | Self::Param(n) => f.write_str(&display_name(n)),
             Self::Array(t) => write!(f, "Array[{t}]"),
             Self::Iterator(t) => write!(f, "Iterator[{t}]"),
             Self::Function(params, result) => {
@@ -91,16 +91,19 @@ impl Ty {
 }
 
 #[derive(Default)]
-pub struct Inference(Vec<Option<Ty>>);
+pub struct Inference {
+    variables: Vec<Option<Ty>>,
+    pub obligations: Vec<(Ty, String, Span)>,
+}
 impl Inference {
     pub fn fresh(&mut self) -> Ty {
-        self.0.push(None);
-        Ty::Var(self.0.len() - 1)
+        self.variables.push(None);
+        Ty::Var(self.variables.len() - 1)
     }
 
     pub fn resolve(&self, t: &Ty) -> Ty {
         t.substitute(&|leaf| match leaf {
-            Ty::Var(i) => self.0[*i].as_ref().map(|v| self.resolve(v)),
+            Ty::Var(i) => self.variables[*i].as_ref().map(|v| self.resolve(v)),
             _ => None,
         })
     }
@@ -113,7 +116,7 @@ impl Inference {
         }
         match (&left, &right) {
             (Ty::Var(i), t) | (t, Ty::Var(i)) if !t.any_var(|j| j == *i) => {
-                self.0[*i] = Some(t.clone());
+                self.variables[*i] = Some(t.clone());
                 Ok(())
             }
             (Ty::Option(a), Ty::Option(b))
@@ -140,18 +143,23 @@ impl Inference {
 
 pub struct Signature<'a> {
     pub function: &'a Function,
+    pub exported: bool,
     pub params: Vec<Ty>,
     pub result: Ty,
 }
 
 impl Signature<'_> {
-    pub fn instantiate(&self, inf: &mut Inference) -> Ty {
+    pub fn instantiate(&self, inf: &mut Inference, span: Span) -> Ty {
         let vars: HashMap<_, _> = self
             .function
             .generics
             .iter()
             .map(|n| (&n.text, inf.fresh()))
             .collect();
+        for (param, bound) in &self.function.bounds {
+            inf.obligations
+                .push((vars[&param.text].clone(), bound.text.clone(), span));
+        }
         let ty = Ty::Function(self.params.clone(), Box::new(self.result.clone()));
         ty.substitute(&|leaf| match leaf {
             Ty::Param(n) => Some(vars[n].clone()),
@@ -162,11 +170,21 @@ impl Signature<'_> {
 
 #[derive(Default)]
 pub struct Globals<'a> {
+    pub methods: HashMap<String, HashMap<String, Signature<'a>>>,
+    pub traits: HashMap<String, Interface>,
+    pub implemented: HashSet<(String, String)>,
     pub functions: HashMap<String, Signature<'a>>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub enums: HashMap<String, Vec<String>>,
     variants: HashMap<String, (String, Vec<Ty>)>,
     names: HashSet<String>,
+    pub owners: HashMap<String, usize>,
+    private_fields: HashMap<String, HashSet<String>>,
+}
+
+// Linked symbols carry a module prefix. Diagnostics use the source spelling.
+pub fn display_name(name: &str) -> String {
+    name.strip_prefix("@::").unwrap_or(name).replace("::", ".")
 }
 
 pub fn unique(names: &mut HashSet<String>, name: &Name) -> Fallible<()> {
@@ -176,7 +194,7 @@ pub fn unique(names: &mut HashSet<String>, name: &Name) -> Fallible<()> {
         Err(Diagnostic::new(
             "SHK-N002",
             name.span,
-            format!("duplicate name '{}'", name.text),
+            format!("duplicate name '{}'", display_name(&name.text)),
         ))
     }
 }
@@ -187,12 +205,35 @@ pub fn tag(path: &str) -> &str {
 
 impl<'a> Globals<'a> {
     pub fn collect(program: &'a Program) -> Fallible<Self> {
+        if let Some(i) = program.imports.first() {
+            return Err(Diagnostic::new(
+                "SHK-I002",
+                i.alias.span,
+                "imports require a module loader",
+            ));
+        }
         let mut g = Self::default();
-        for name in [
+        let prelude_types = [
             "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result",
             "Array", "Iterator",
-        ] {
-            g.names.insert(name.into());
+        ];
+        g.names.extend(prelude_types.map(String::from));
+        let prelude_values = ["Some", "None", "Ok", "Err", "println", "print"];
+        // Check before relying on qualified keys so an unused import cannot
+        // change whether a reserved declaration is accepted.
+        for (name, reserved) in program
+            .type_names()
+            .map(|n| (n, &prelude_types[..]))
+            .chain(program.value_names().map(|n| (n, &prelude_values[..])))
+        {
+            let local = name.text.rsplit("::").next().unwrap();
+            if reserved.contains(&local) || local == "Self" {
+                return Err(Diagnostic::new(
+                    "SHK-N002",
+                    name.span,
+                    format!("reserved name '{local}'"),
+                ));
+            }
         }
         for name in program
             .structs
@@ -201,15 +242,20 @@ impl<'a> Globals<'a> {
             .chain(program.enums.iter().map(|e| &e.name))
         {
             unique(&mut g.names, name)?;
+            g.owners.insert(name.text.clone(), name.span.file);
         }
-        let mut values: HashSet<_> = ["Some", "None", "Ok", "Err", "println", "print"]
-            .map(String::from)
-            .into();
+        let mut values = HashSet::new();
         for s in &program.structs {
             let mut fields = HashMap::new();
             let mut seen = HashSet::new();
             for (field, ty) in &s.fields {
                 unique(&mut seen, field)?;
+                if !field.public {
+                    g.private_fields
+                        .entry(s.name.text.clone())
+                        .or_default()
+                        .insert(field.text.clone());
+                }
                 fields.insert(field.text.clone(), g.ty(ty, &[])?);
             }
             g.records.insert(s.name.text.clone(), fields);
@@ -218,7 +264,13 @@ impl<'a> Globals<'a> {
             let mut tags = vec![];
             for (v, fields) in &e.variants {
                 unique(&mut values, v)?;
-                if !v.text.starts_with(char::is_uppercase) {
+                if !v
+                    .text
+                    .rsplit("::")
+                    .next()
+                    .unwrap()
+                    .starts_with(char::is_uppercase)
+                {
                     return Err(Diagnostic::new(
                         "SHK-N003",
                         v.span,
@@ -240,7 +292,10 @@ impl<'a> Globals<'a> {
             let mut generic_names = HashSet::new();
             for n in &f.generics {
                 unique(&mut generic_names, n)?;
-                if g.names.contains(&n.text) || f.test || f.name.text == "main" {
+                if g.names.contains(&n.text)
+                    || f.test
+                    || matches!(f.name.text.as_str(), "main" | "@::main")
+                {
                     return Err(Diagnostic::new(
                         "SHK-T002",
                         n.span,
@@ -248,35 +303,43 @@ impl<'a> Globals<'a> {
                     ));
                 }
             }
-            let mut seen = HashSet::new();
-            let mut params = vec![];
-            for (n, t) in &f.params {
-                unique(&mut seen, n)?;
-                params.push(g.ty(t, &f.generics)?);
-            }
-            let result = f
-                .result
-                .as_ref()
-                .map(|t| g.ty(t, &f.generics))
-                .transpose()?
-                .unwrap_or(Ty::Unit);
-            if f.test && (!params.is_empty() || result != Ty::Unit) {
-                return Err(Diagnostic::new(
-                    "SHK-T002",
-                    f.name.span,
-                    "@test requires a parameterless Unit function",
-                ));
-            }
-            g.functions.insert(
-                f.name.text.clone(),
-                Signature {
-                    function: f,
-                    params,
-                    result,
-                },
-            );
+            g.functions
+                .insert(f.name.text.clone(), g.signature(f, f.name.public)?);
         }
+        g.collect_impls(program)?;
         Ok(g)
+    }
+
+    fn signature(&self, f: &'a Function, exported: bool) -> Fallible<Signature<'a>> {
+        let mut seen = HashSet::new();
+        let mut params = vec![];
+        for (n, t) in &f.params {
+            unique(&mut seen, n)?;
+            params.push(self.ty(t, &f.generics)?);
+        }
+        let result = f
+            .result
+            .as_ref()
+            .map(|t| self.ty(t, &f.generics))
+            .transpose()?
+            .unwrap_or(Ty::Unit);
+        if f.test && (!params.is_empty() || result != Ty::Unit) {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                f.name.span,
+                "@test requires a parameterless Unit function",
+            ));
+        }
+        Ok(Signature {
+            function: f,
+            exported,
+            params,
+            result,
+        })
+    }
+
+    pub fn variant_owner(&self, tag: &str) -> Option<&str> {
+        self.variants.get(tag).map(|v| v.0.as_str())
     }
 
     pub fn ty(&self, syntax: &Type, generics: &[Name]) -> Fallible<Ty> {
@@ -364,11 +427,29 @@ pub fn unknown(name: &Name) -> Diagnostic {
     Diagnostic::new(
         "SHK-N001",
         name.span,
-        format!("unknown name '{}'", name.text),
+        format!("unknown name '{}'", display_name(&name.text)),
     )
 }
 
 impl Globals<'_> {
+    pub fn field(&self, record: &str, field: &Name) -> Fallible<&Ty> {
+        if self.owners.get(record) != Some(&field.span.file)
+            && self
+                .private_fields
+                .get(record)
+                .is_some_and(|fields| fields.contains(&field.text))
+        {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                field.span,
+                format!("field '{}' is private", field.text),
+            ));
+        }
+        self.records
+            .get(record)
+            .and_then(|r| r.get(&field.text))
+            .ok_or_else(|| unknown(field))
+    }
     pub fn variant_count(&self, variant: &str) -> usize {
         match variant {
             "Some" | "None" | "Ok" | "Err" => 2,
@@ -394,5 +475,155 @@ impl Globals<'_> {
             }
             _ => true,
         }
+    }
+}
+
+pub struct Interface {
+    public: bool,
+    pub methods: HashMap<String, Requirement>,
+}
+
+pub struct Requirement {
+    signature: Ty,
+    pub console: bool,
+}
+
+impl Requirement {
+    pub fn for_receiver(&self, receiver: &Ty) -> Ty {
+        self.signature.substitute(&|t| match t {
+            Ty::Param(_) => Some(receiver.clone()),
+            _ => None,
+        })
+    }
+}
+
+impl Signature<'_> {
+    pub fn method_type(&self) -> Ty {
+        Ty::Function(self.params[1..].to_vec(), Box::new(self.result.clone()))
+    }
+}
+
+fn trait_error(n: &Name, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("SHK-T007", n.span, message)
+}
+
+impl<'a> Globals<'a> {
+    fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {
+        let mut names = self.names.clone();
+        for t in &program.traits {
+            unique(&mut names, &t.name)?;
+            let generics = [Name {
+                text: "Self".into(),
+                ..t.name.clone()
+            }];
+            let mut methods = HashMap::new();
+            let mut seen = HashSet::new();
+            for m in &t.methods {
+                unique(&mut seen, &m.name)?;
+                let mut args = vec![];
+                let mut parameters = HashSet::new();
+                for (n, ty) in &m.params {
+                    unique(&mut parameters, n)?;
+                    args.push(self.ty(ty, &generics)?);
+                }
+                if args.first() != Some(&Ty::Param("Self".into())) || m.params[0].0.text != "self" {
+                    return Err(trait_error(&m.name, "first parameter must be self: Self"));
+                }
+                let result = m
+                    .result
+                    .as_ref()
+                    .map(|r| self.ty(r, &generics))
+                    .transpose()?
+                    .unwrap_or(Ty::Unit);
+                methods.insert(
+                    m.name.text.clone(),
+                    Requirement {
+                        signature: Ty::Function(args[1..].to_vec(), Box::new(result)),
+                        console: m.console,
+                    },
+                );
+            }
+            self.traits.insert(
+                t.name.text.clone(),
+                Interface {
+                    public: t.name.public,
+                    methods,
+                },
+            );
+        }
+        for f in &program.functions {
+            for (_, bound) in &f.bounds {
+                if !self.traits.contains_key(&bound.text) {
+                    return Err(unknown(bound));
+                }
+            }
+        }
+
+        for i in &program.impls {
+            let target = &i.target.text;
+            if self.owners.get(target) != Some(&i.target.span.file) {
+                return Err(trait_error(
+                    &i.target,
+                    "impl requires a struct or enum defined in this module",
+                ));
+            }
+            let interface = if let Some(n) = &i.interface {
+                let t = self.traits.get(&n.text).ok_or_else(|| unknown(n))?;
+                if !self.implemented.insert((target.clone(), n.text.clone())) {
+                    return Err(trait_error(n, "duplicate trait implementation"));
+                }
+                Some(t)
+            } else {
+                None
+            };
+            let mut required = interface
+                .into_iter()
+                .flat_map(|t| t.methods.keys())
+                .collect::<std::collections::BTreeSet<_>>();
+            let receiver = Ty::Named(target.clone());
+            for m in &i.methods {
+                let name = &m.name.text;
+                if !m.generics.is_empty() {
+                    return Err(trait_error(&m.name, "generic methods are not supported"));
+                }
+                let sig = self.signature(m, interface.map_or(m.name.public, |t| t.public))?;
+                if sig.params.first() != Some(&receiver) || m.params[0].0.text != "self" {
+                    return Err(trait_error(
+                        &m.name,
+                        "expected self with the implementing type",
+                    ));
+                }
+                if let Some(t) = interface {
+                    let req = t.methods.get(name).ok_or_else(|| {
+                        trait_error(&m.name, format!("method '{name}' is not declared in trait"))
+                    })?;
+                    if sig.method_type() != req.for_receiver(&receiver) || m.console != req.console
+                    {
+                        return Err(trait_error(
+                            &m.name,
+                            format!("method '{name}' must match the trait signature and effects"),
+                        ));
+                    }
+                    required.remove(name);
+                }
+                if self
+                    .records
+                    .get(target)
+                    .is_some_and(|r| r.contains_key(name))
+                    || self
+                        .methods
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(name.clone(), sig)
+                        .is_some()
+                {
+                    return Err(trait_error(&m.name, format!("duplicate member '{name}'")));
+                }
+            }
+            if let Some(name) = required.first() {
+                return Err(trait_error(&i.target, format!("missing method '{name}'")));
+            }
+        }
+        Ok(())
     }
 }

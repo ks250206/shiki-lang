@@ -69,7 +69,7 @@ impl fmt::Display for Value {
                 f.write_str("]")
             }
             Self::Variant(tag, args, _) => {
-                f.write_str(tag)?;
+                f.write_str(tag.rsplit("::").next().unwrap())?;
                 if !args.is_empty() {
                     f.write_str("(")?;
                     for (i, v) in args.iter().enumerate() {
@@ -83,7 +83,7 @@ impl fmt::Display for Value {
                 Ok(())
             }
             Self::Record(name, fields, _) => {
-                write!(f, "{name} {{ ")?;
+                write!(f, "{} {{ ", name.rsplit("::").next().unwrap())?;
                 for (i, (key, value)) in fields.iter().enumerate() {
                     if i != 0 {
                         f.write_str(", ")?;

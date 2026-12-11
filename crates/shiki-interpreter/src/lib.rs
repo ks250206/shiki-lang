@@ -1,4 +1,4 @@
-//! Single-file reference implementation. Execution is only exposed on checked programs.
+//! Shiki reference implementation. Execution is only exposed on checked programs.
 mod check;
 mod coverage;
 mod eval;
