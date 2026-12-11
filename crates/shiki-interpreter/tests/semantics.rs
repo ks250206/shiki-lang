@@ -133,3 +133,26 @@ fn deep_values_trap_before_recursive_drop_overflows() {
         }";
     assert_eq!(run(source).unwrap_err().code, "SHK-R005");
 }
+
+#[test]
+fn eager_operands_propagate_never_but_short_circuits_can_skip_the_rhs() {
+    for expr in [
+        "{ return 42; } + 1",
+        "1 + { return 42; }",
+        "1 == { return 42; }",
+        "{ return 42; } && false",
+        "id({ return 42; })",
+        "if { return 42; } { 1 } else { 2 }",
+    ] {
+        let source = format!(
+            "fn id(n: Int) -> Int {{ n }}
+            fn f() -> Int {{ let x = {expr} }}
+            fn main() {{ assert f() == 42 }}"
+        );
+        run(&source).unwrap();
+    }
+    for expr in ["false && { return 42; }", "true || { return 42; }"] {
+        let source = format!("fn f() -> Int {{ let x = {expr} }} fn main() {{}}");
+        assert_eq!(run(&source).unwrap_err().code, "SHK-T001");
+    }
+}

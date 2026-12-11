@@ -202,8 +202,11 @@ impl Checker<'_> {
         }
         if print {
             arity(name, 1, args.len())?;
-            self.expr(&args[0])?;
-            return Ok(Ty::Unit);
+            return Ok(if self.expr(&args[0])? == Ty::Never {
+                Ty::Never
+            } else {
+                Ty::Unit
+            });
         }
         let (result, params) = if let Some(sig) = sig {
             (sig.result.clone(), sig.params.clone())
@@ -211,10 +214,15 @@ impl Checker<'_> {
             self.globals.constructor(name, &mut self.inf)?
         };
         arity(name, params.len(), args.len())?;
+        let mut diverges = false;
         for (arg, param) in args.iter().zip(params) {
-            self.expect(arg, &param)?;
+            diverges |= self.expect(arg, &param)? == Ty::Never;
         }
-        Ok(self.inf.resolve(&result))
+        Ok(if diverges {
+            Ty::Never
+        } else {
+            self.inf.resolve(&result)
+        })
     }
 
     fn pattern(&mut self, pat: &Pattern, ty: &Ty, names: &mut HashSet<String>) -> Fallible<()> {
@@ -238,22 +246,29 @@ impl Checker<'_> {
     }
 
     fn binary(&mut self, op: &str, left: &Expr, right: &Expr) -> Fallible<Ty> {
+        // A short-circuit can skip the right operand, never the left one.
+        if matches!(op, "&&" | "||") {
+            let lhs = self.expect(left, &Ty::Bool)?;
+            self.expect(right, &Ty::Bool)?;
+            return Ok(lhs);
+        }
         let a = self.expr(left)?;
         let b = self.expr(right)?;
+        let diverges = a == Ty::Never || b == Ty::Never;
         let ty = self.join(a, b, right.span)?;
         if ty == Ty::Never {
             return Ok(ty);
         }
-        match op {
-            "==" | "!=" => Ok(Ty::Bool),
+        let result = match op {
+            "==" | "!=" => Ty::Bool,
             "<" | "<=" | ">" | ">=" if ty.numeric() || matches!(ty, Ty::Char | Ty::String) => {
-                Ok(Ty::Bool)
+                Ty::Bool
             }
-            "&&" | "||" if ty == Ty::Bool => Ok(Ty::Bool),
-            "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => Ok(Ty::Int),
-            "+" | "-" | "*" | "/" | "%" if ty.numeric() => Ok(ty),
-            _ => Err(invalid(left.span, op, &ty)),
-        }
+            "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => Ty::Int,
+            "+" | "-" | "*" | "/" | "%" if ty.numeric() => ty,
+            _ => return Err(invalid(left.span, op, &ty)),
+        };
+        Ok(if diverges { Ty::Never } else { result })
     }
 
     fn expr(&mut self, expr: &Expr) -> Fallible<Ty> {
@@ -288,10 +303,11 @@ impl Checker<'_> {
                     .get(&n.text)
                     .ok_or_else(|| unknown(n))?;
                 let mut seen = HashSet::new();
+                let mut diverges = false;
                 for (field, value) in fields {
                     unique(&mut seen, field)?;
                     let expected = record.get(&field.text).ok_or_else(|| unknown(field))?;
-                    self.expect(value, expected)?;
+                    diverges |= self.expect(value, expected)? == Ty::Never;
                 }
                 if let Some(missing) = record.keys().filter(|k| !seen.contains(*k)).min() {
                     return Err(Diagnostic::new(
@@ -300,7 +316,11 @@ impl Checker<'_> {
                         format!("missing field '{missing}'"),
                     ));
                 }
-                Ty::Named(n.text.clone())
+                if diverges {
+                    Ty::Never
+                } else {
+                    Ty::Named(n.text.clone())
+                }
             }
             Field(base, field) => {
                 let ty = self.expr(base)?;
@@ -324,19 +344,28 @@ impl Checker<'_> {
             Binary(op, l, r) => self.binary(op, l, r)?,
             Block(stmts, tail) => self.block(stmts, tail.as_deref())?,
             If(cond, yes, no) => {
-                self.expect(cond, &Ty::Bool)?;
+                let cond_ty = self.expect(cond, &Ty::Bool)?;
                 let a = self.expr(yes)?;
-                if let Some(no) = no {
+                let result = if let Some(no) = no {
                     let b = self.expr(no)?;
                     self.join(a, b, no.span)?
                 } else {
                     self.join(Ty::Unit, a, yes.span)?
+                };
+                if cond_ty == Ty::Never {
+                    Ty::Never
+                } else {
+                    result
                 }
             }
             While(cond, body) => {
-                self.expect(cond, &Ty::Bool)?;
+                let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.expect(body, &Ty::Unit)?;
-                Ty::Unit
+                if cond_ty == Ty::Never {
+                    Ty::Never
+                } else {
+                    Ty::Unit
+                }
             }
             Match(value, arms) => {
                 let ty = self.expr(value)?;
@@ -352,7 +381,7 @@ impl Checker<'_> {
                     self.locals.pop();
                 }
                 coverage::check(self.globals, arms, span)?;
-                result
+                if ty == Ty::Never { Ty::Never } else { result }
             }
             Try(value) => {
                 let t = self.expr(value)?;
