@@ -1,0 +1,4 @@
+// SHK-T001
+struct X { n: Int }
+struct Y { n: Int }
+fn wrong() -> Y { X { n: 1 } }

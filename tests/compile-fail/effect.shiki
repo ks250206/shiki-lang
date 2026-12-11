@@ -1,0 +1,3 @@
+// SHK-E001
+fn echo() effects { Console } { println(0) }
+fn pure() { echo() }

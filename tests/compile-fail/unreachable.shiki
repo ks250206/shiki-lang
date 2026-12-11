@@ -1,0 +1,9 @@
+// SHK-M002
+fn f(x: Option[Bool]) -> Int {
+  match x {
+    Some(true) => 1
+    Some(false) => 2
+    Some(_) => 3
+    None => 4
+  }
+}

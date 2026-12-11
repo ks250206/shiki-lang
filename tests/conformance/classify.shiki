@@ -1,0 +1,14 @@
+module main
+
+fn classify(x: Int) -> String {
+  match x {
+    0 => "zero",
+    n if n > 0 => "positive",
+    _ => "negative",
+  }
+}
+
+fn main() effects { Console } {
+  let msg = 21 |> classify
+  println(msg)
+}

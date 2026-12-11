@@ -1,0 +1,2 @@
+// SHK-T001
+fn wrong() -> Int { 42; }

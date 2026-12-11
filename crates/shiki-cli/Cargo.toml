@@ -1,0 +1,15 @@
+[package]
+name = "shiki-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+shiki-syntax.workspace = true
+shiki-interpreter.workspace = true
+serde_json = "1"
+
+[[bin]]
+name = "shiki"
+path = "src/main.rs"

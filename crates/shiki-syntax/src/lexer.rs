@@ -1,0 +1,249 @@
+use super::*;
+use unicode_ident::{is_xid_continue, is_xid_start};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Trivia,
+    Newline,
+    Ident,
+    Int,
+    Float,
+    String,
+    Char,
+    Symbol,
+    Eof,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Token {
+    pub span: Span,
+    pub kind: Kind,
+}
+impl Token {
+    pub fn text(self, source: &str) -> &str {
+        &source[self.span.start..self.span.end]
+    }
+}
+
+pub fn lex(source: &str) -> Fallible<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+    while pos < source.len() {
+        let start = pos;
+        let input = &source[start..];
+        let c = input.chars().next().unwrap();
+        pos += c.len_utf8();
+        let error = |end, msg| Diagnostic::new("SHK-L001", Span { start, end }, msg);
+        let kind = match c {
+            '\u{feff}' if start == 0 => Kind::Trivia,
+            '\r' | '\n' => {
+                if input.starts_with("\r\n") {
+                    pos += 1;
+                }
+                Kind::Newline
+            }
+            c if c.is_whitespace() => Kind::Trivia,
+            '/' if input.starts_with("//") => {
+                pos = start + input.find(['\n', '\r']).unwrap_or(input.len());
+                Kind::Trivia
+            }
+            '/' if input.starts_with("/*") => {
+                pos += 1;
+                let mut depth = 1;
+                while depth > 0 {
+                    match source.as_bytes().get(pos..pos + 2) {
+                        Some(b"/*") => {
+                            depth += 1;
+                            pos += 2;
+                        }
+                        Some(b"*/") => {
+                            depth -= 1;
+                            pos += 2;
+                        }
+                        Some(_) => pos += 1,
+                        None => return Err(error(source.len(), "unterminated comment")),
+                    }
+                }
+                Kind::Trivia
+            }
+            '_' => Kind::Ident,
+            c if is_xid_start(c) => Kind::Ident,
+            '0'..='9' => {
+                let (len, kind) = number(input);
+                pos = start + len;
+                kind
+            }
+            '"' | '\'' => {
+                let mut escaped = false;
+                loop {
+                    let Some(next) = source[pos..].chars().next() else {
+                        return Err(error(pos, "unterminated literal"));
+                    };
+                    if matches!(next, '\r' | '\n') {
+                        return Err(error(pos, "newline in literal"));
+                    }
+                    pos += next.len_utf8();
+                    if !escaped && next == c {
+                        break;
+                    }
+                    escaped = !escaped && next == '\\';
+                }
+                if c == '"' { Kind::String } else { Kind::Char }
+            }
+            _ if "()[]{}:;,.+-*/%<>=!|&^?@".contains(c) => {
+                if let Some(op) = [
+                    "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "|>", "+=", "-=", "*=", "/=",
+                    "%=", "<<", ">>",
+                ]
+                .iter()
+                .find(|op| input.starts_with(**op))
+                {
+                    pos = start + op.len();
+                }
+                Kind::Symbol
+            }
+            _ => return Err(error(pos, "unexpected character")),
+        };
+        if kind == Kind::Ident {
+            while let Some(next) = source[pos..]
+                .chars()
+                .next()
+                .filter(|&ch| is_xid_continue(ch))
+            {
+                pos += next.len_utf8();
+            }
+        }
+        tokens.push(Token {
+            kind,
+            span: Span { start, end: pos },
+        });
+    }
+    tokens.push(Token {
+        kind: Kind::Eof,
+        span: Span {
+            start: pos,
+            end: pos,
+        },
+    });
+    Ok(tokens)
+}
+
+fn number(s: &str) -> (usize, Kind) {
+    let bytes = s.as_bytes();
+    let digits = |i: &mut usize| {
+        while bytes
+            .get(*i)
+            .is_some_and(|c| c.is_ascii_digit() || *c == b'_')
+        {
+            *i += 1;
+        }
+    };
+    let mut i = 0;
+    let mut kind = Kind::Int;
+    digits(&mut i);
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        digits(&mut i);
+        kind = Kind::Float;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        digits(&mut i);
+        kind = Kind::Float;
+    }
+    while bytes
+        .get(i)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    {
+        i += 1;
+    }
+    (i, kind)
+}
+
+pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Literal> {
+    let s = token.text(source);
+    let err = || Diagnostic::new("SHK-L002", token.span, "invalid or out-of-range literal");
+    Ok(match token.kind {
+        Kind::String | Kind::Char => {
+            let mut chars = s[1..s.len() - 1].chars();
+            let mut text = String::new();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    text.push(c);
+                    continue;
+                }
+                text.push(match chars.next().ok_or_else(err)? {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    c @ ('\\' | '"' | '\'') => c,
+                    'u' if chars.next() == Some('{') => {
+                        let mut hex = String::new();
+                        loop {
+                            match chars.next() {
+                                Some('}') => break,
+                                Some(d) if d.is_ascii_hexdigit() && hex.len() < 6 => hex.push(d),
+                                _ => return Err(err()),
+                            }
+                        }
+                        u32::from_str_radix(&hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or_else(err)?
+                    }
+                    _ => return Err(err()),
+                });
+            }
+            if token.kind == Kind::Char {
+                let mut it = text.chars();
+                let c = it.next().ok_or_else(err)?;
+                if it.next().is_some() {
+                    return Err(err());
+                }
+                Literal::Char(c)
+            } else {
+                Literal::String(text)
+            }
+        }
+        Kind::Int | Kind::Float => {
+            let (base, digits) = match s.get(..2) {
+                Some("0x") => (16, &s[2..]),
+                Some("0b") => (2, &s[2..]),
+                Some("0o") => (8, &s[2..]),
+                _ => (10, s),
+            };
+            let float = token.kind == Kind::Float;
+            let suffix = if float { "f64" } else { "i64" };
+            let digits = digits.strip_suffix(suffix).unwrap_or(digits);
+            for (i, _) in digits.match_indices('_') {
+                if i == 0
+                    || !digits
+                        .as_bytes()
+                        .get(i + 1)
+                        .is_some_and(|c| (*c as char).is_digit(base))
+                    || !(digits.as_bytes()[i - 1] as char).is_digit(base)
+                {
+                    return Err(err());
+                }
+            }
+            let mut repr = digits.replace('_', "");
+            if negative {
+                repr.insert(0, '-');
+            }
+            if float {
+                let f = repr.parse::<f64>().map_err(|_| err())?;
+                if !f.is_finite() {
+                    return Err(err());
+                }
+                Literal::Float(f)
+            } else {
+                Literal::Int(i64::from_str_radix(&repr, base).map_err(|_| err())?)
+            }
+        }
+        _ => Literal::Bool(s == "true"),
+    })
+}

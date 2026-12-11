@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shiki diagnostic v1",
+  "type": "object",
+  "required": ["schemaVersion", "severity", "code", "message", "span", "suggestedFixes"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "severity": { "const": "error" },
+    "code": { "type": "string", "pattern": "^SHK-[A-Z][0-9]{3}$" },
+    "message": { "type": "string" },
+    "span": {
+      "type": "object",
+      "required": ["file", "startByte", "endByte"],
+      "properties": {
+        "file": { "type": "string" },
+        "startByte": { "type": "integer", "minimum": 0 },
+        "endByte": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "suggestedFixes": { "type": "array", "maxItems": 0 }
+  }
+}

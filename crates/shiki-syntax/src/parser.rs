@@ -1,0 +1,639 @@
+use super::*;
+use unicode_normalization::UnicodeNormalization;
+
+pub fn parse(source: &str) -> Fallible<Program> {
+    let mut p = Parser {
+        source,
+        tokens: lex(source)?,
+        pos: 0,
+        elements: vec![],
+        delimiters: vec![],
+        depth: 0,
+    };
+    p.trivia();
+    p.separators();
+    let module = if p.eat("module") {
+        let mut path = p.name()?.text;
+        while p.eat(".") {
+            path.push('.');
+            path.push_str(&p.name()?.text);
+        }
+        if !p.separators() && !p.at("") {
+            return p.error("expected separator");
+        }
+        Some(path)
+    } else {
+        None
+    };
+    let mut functions = vec![];
+    let mut structs = vec![];
+    let mut enums = vec![];
+    while !p.at("") {
+        let mark = p.mark();
+        let test = p.eat("@");
+        if test {
+            p.expect("test")?;
+            p.nl();
+        }
+        p.eat("pub");
+        if p.eat("fn") {
+            functions.push(p.function(test)?);
+            p.finish(mark, "Function")?;
+        } else if !test && p.eat("struct") {
+            let name = p.name()?;
+            p.open_block()?;
+            let fields = p.members(|p| {
+                p.eat("pub");
+                p.parameter()
+            })?;
+            structs.push(Struct { name, fields });
+            p.finish(mark, "Struct")?;
+        } else if !test && p.eat("enum") {
+            let name = p.name()?;
+            p.open_block()?;
+            let variants = p.members(|p| {
+                let name = p.name()?;
+                let fields = if p.eat("(") {
+                    p.list(")", |p| p.ty())?
+                } else {
+                    vec![]
+                };
+                Ok((name, fields))
+            })?;
+            enums.push(Enum { name, variants });
+            p.finish(mark, "Enum")?;
+        } else {
+            return p.error("expected a function, struct or enum declaration");
+        }
+        p.separators();
+    }
+    Ok(Program {
+        cst: Cst::new("Program", p.elements),
+        module,
+        functions,
+        structs,
+        enums,
+    })
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    elements: Vec<Element>,
+    delimiters: Vec<&'a str>,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn token(&self) -> Token {
+        self.tokens[self.pos]
+    }
+    fn text(&self) -> &'a str {
+        self.token().text(self.source)
+    }
+    fn at(&self, s: &str) -> bool {
+        self.text() == s
+    }
+    fn next_text(&self) -> &'a str {
+        self.tokens[self.pos + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+            .map_or("", |t| t.text(self.source))
+    }
+    fn error<T>(&self, msg: impl Into<String>) -> Fallible<T> {
+        Err(Diagnostic::new("SHK-P001", self.token().span, msg))
+    }
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Fallible<T>) -> Fallible<T> {
+        if self.depth >= 96 {
+            return self.error("syntax nesting limit exceeded");
+        }
+        self.depth += 1;
+        let value = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || f(self));
+        self.depth -= 1;
+        value
+    }
+    // Wrap all tokens and already finished nodes since the checkpoint.
+    fn mark(&self) -> usize {
+        self.elements.len()
+    }
+    fn finish(&mut self, mark: usize, kind: &'static str) -> Fallible<()> {
+        // Left-associated expressions grow the tree without making recursive parser calls.
+        let node = Cst::new(kind, self.elements.split_off(mark));
+        if node.height > 256 {
+            return self.error("syntax tree depth limit exceeded");
+        }
+        self.elements.push(Element::Node(node));
+        Ok(())
+    }
+    fn span(&self, start: usize) -> Span {
+        let end = self.tokens[..self.pos]
+            .iter()
+            .rev()
+            .find(|t| t.kind != Kind::Trivia)
+            .map_or(start, |t| t.span.end);
+        Span { start, end }
+    }
+    fn take(&mut self) {
+        self.elements.push(Element::Token(self.token()));
+        self.pos += 1;
+    }
+    fn trivia(&mut self) {
+        while self.token().kind == Kind::Trivia
+            || (self.token().kind == Kind::Newline
+                && matches!(self.delimiters.last(), Some(&"(" | &"[")))
+        {
+            self.take();
+        }
+    }
+    fn bump(&mut self) -> Token {
+        let token = self.token();
+        match self.text() {
+            "(" | "[" | "{" => self.delimiters.push(self.text()),
+            ")" | "]" | "}" => {
+                self.delimiters.pop();
+            }
+            _ => {}
+        }
+        self.take();
+        self.trivia();
+        token
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        if !self.at(s) {
+            return false;
+        }
+        self.bump();
+        true
+    }
+    fn expect(&mut self, s: &str) -> Fallible<()> {
+        if self.eat(s) {
+            Ok(())
+        } else {
+            self.error(format!("expected '{s}'"))
+        }
+    }
+    fn nl(&mut self) {
+        while self.token().kind == Kind::Newline {
+            self.bump();
+        }
+    }
+    fn separators(&mut self) -> bool {
+        let start = self.pos;
+        while self.token().kind == Kind::Newline || self.at(";") || self.at(",") {
+            self.bump();
+        }
+        start != self.pos
+    }
+    fn list<T>(
+        &mut self,
+        end: &str,
+        mut parse: impl FnMut(&mut Self) -> Fallible<T>,
+    ) -> Fallible<Vec<T>> {
+        let mut items = vec![];
+        while !self.eat(end) {
+            items.push(parse(self)?);
+            if self.eat(end) {
+                break;
+            }
+            self.expect(",")?;
+        }
+        Ok(items)
+    }
+    fn open_block(&mut self) -> Fallible<()> {
+        self.nl();
+        self.expect("{")?;
+        self.separators();
+        Ok(())
+    }
+    fn members<T>(&mut self, mut parse: impl FnMut(&mut Self) -> Fallible<T>) -> Fallible<Vec<T>> {
+        let mut items = vec![];
+        while !self.eat("}") {
+            items.push(parse(self)?);
+            if !self.separators() && !self.at("}") {
+                return self.error("expected separator or '}'");
+            }
+        }
+        Ok(items)
+    }
+    fn name(&mut self) -> Fallible<Name> {
+        if self.token().kind != Kind::Ident
+            || matches!(
+                self.text(),
+                "fn" | "module"
+                    | "pub"
+                    | "import"
+                    | "as"
+                    | "let"
+                    | "mut"
+                    | "if"
+                    | "else"
+                    | "while"
+                    | "loop"
+                    | "for"
+                    | "in"
+                    | "return"
+                    | "break"
+                    | "continue"
+                    | "match"
+                    | "struct"
+                    | "enum"
+                    | "true"
+                    | "false"
+                    | "assert"
+                    | "effects"
+                    | "requires"
+                    | "ensures"
+                    | "type"
+                    | "newtype"
+                    | "trait"
+                    | "impl"
+                    | "const"
+                    | "async"
+                    | "await"
+                    | "null"
+                    | "theorem"
+                    | "lemma"
+                    | "invariant"
+                    | "ghost"
+                    | "where"
+                    | "decreases"
+                    | "modifies"
+                    | "assume"
+                    | "axiom"
+            )
+        {
+            return self.error("expected identifier");
+        }
+        let text = self.text().nfc().collect();
+        Ok(Name {
+            text,
+            span: self.bump().span,
+        })
+    }
+    fn ty(&mut self) -> Fallible<Type> {
+        self.nl();
+        let mark = self.mark();
+        let name = self.name()?;
+        let args = if self.eat("[") {
+            if self.at("]") {
+                return self.error("expected type argument");
+            }
+            self.nested(|p| p.list("]", Self::ty))?
+        } else {
+            vec![]
+        };
+        self.finish(mark, "Type")?;
+        Ok(Type { name, args })
+    }
+    fn parameter(&mut self) -> Fallible<(Name, Type)> {
+        let name = self.name()?;
+        self.expect(":")?;
+        Ok((name, self.ty()?))
+    }
+    fn function(&mut self, test: bool) -> Fallible<Function> {
+        let name = self.name()?;
+        self.expect("(")?;
+        let params = self.list(")", Self::parameter)?;
+        self.nl();
+        let result = if self.eat("->") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        self.nl();
+        let mut console = false;
+        if self.eat("effects") {
+            self.open_block()?;
+            for effect in self.members(Self::name)? {
+                if effect.text != "Console" || console {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        effect.span,
+                        "unsupported or duplicate effect",
+                    ));
+                }
+                console = true;
+            }
+            self.nl();
+        }
+        let mut requires = vec![];
+        let mut ensures = vec![];
+        while self.at("requires") || self.at("ensures") {
+            let pre = self.at("requires");
+            self.bump();
+            let clause = self.expr(0, false)?;
+            if pre {
+                requires.push(clause);
+            } else {
+                ensures.push(clause);
+            }
+            if !self.separators() {
+                return self.error("expected separator after contract");
+            }
+        }
+        let body = self.block()?;
+        Ok(Function {
+            name,
+            test,
+            params,
+            result,
+            console,
+            requires,
+            ensures,
+            body,
+        })
+    }
+    fn block(&mut self) -> Fallible<Expr> {
+        self.nl();
+        let start = self.token().span.start;
+        let mark = self.mark();
+        self.open_block()?;
+        let mut statements = vec![];
+        let mut tail = None;
+        while !self.at("}") {
+            let stmt_mark = self.mark();
+            let stmt = if self.eat("let") {
+                let mutable = self.eat("mut");
+                let name = self.name()?;
+                let annotation = if self.eat(":") {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
+                self.expect("=")?;
+                let value = self.expr(0, true)?;
+                Statement::Let {
+                    mutable,
+                    name,
+                    annotation,
+                    value,
+                }
+            } else if self.eat("assert") {
+                Statement::Assert(self.expr(0, true)?)
+            } else if self.token().kind == Kind::Ident
+                && matches!(self.next_text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=")
+            {
+                let name = self.name()?;
+                let op = self.bump().text(self.source).to_owned();
+                Statement::Assign(name, op, self.expr(0, true)?)
+            } else {
+                let value = self.expr(0, true)?;
+                let before = self.pos;
+                self.nl();
+                if self.at("}") {
+                    tail = Some(Box::new(value));
+                    break;
+                }
+                if self.pos != before {
+                    statements.push(Statement::Discard(value));
+                    self.finish(stmt_mark, "Statement")?;
+                    self.separators();
+                    continue;
+                }
+                Statement::Discard(value)
+            };
+            statements.push(stmt);
+            self.finish(stmt_mark, "Statement")?;
+            if !self.separators() && !self.at("}") {
+                return self.error("expected statement separator");
+            }
+        }
+        self.expect("}")?;
+        self.finish(mark, "Block")?;
+        Ok(Expr {
+            span: self.span(start),
+            kind: ExprKind::Block(statements, tail),
+        })
+    }
+
+    fn expr(&mut self, min: u8, allow_struct: bool) -> Fallible<Expr> {
+        self.nl();
+        self.nested(|p| p.pratt(min, allow_struct))
+    }
+    fn pratt(&mut self, min: u8, allow_struct: bool) -> Fallible<Expr> {
+        use ExprKind::*;
+        let start = self.token().span.start;
+        let mark = self.mark();
+        let kind = match self.text() {
+            "{" => self.block()?.kind,
+            "if" => {
+                self.bump();
+                let cond = self.expr(0, false)?;
+                let yes = self.block()?;
+                let next = self.tokens[self.pos..]
+                    .iter()
+                    .find(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+                    .unwrap();
+                let no = if next.text(self.source) == "else" {
+                    self.nl();
+                    self.bump();
+                    self.nl();
+                    Some(Box::new(if self.at("if") {
+                        self.expr(15, true)?
+                    } else {
+                        self.block()?
+                    }))
+                } else {
+                    None
+                };
+                If(Box::new(cond), Box::new(yes), no)
+            }
+            "while" => {
+                self.bump();
+                While(Box::new(self.expr(0, false)?), Box::new(self.block()?))
+            }
+            "match" => {
+                self.bump();
+                let value = self.expr(0, false)?;
+                self.open_block()?;
+                let arms = self.members(|p| {
+                    let pattern = p.pattern()?;
+                    let guard = if p.eat("if") {
+                        Some(p.expr(0, true)?)
+                    } else {
+                        None
+                    };
+                    p.expect("=>")?;
+                    Ok(Arm {
+                        pattern,
+                        guard,
+                        body: p.expr(0, true)?,
+                    })
+                })?;
+                Match(Box::new(value), arms)
+            }
+            "return" => {
+                self.bump();
+                Return(
+                    if self.token().kind == Kind::Newline || matches!(self.text(), ";" | "}" | ",")
+                    {
+                        None
+                    } else {
+                        Some(Box::new(self.expr(0, true)?))
+                    },
+                )
+            }
+            "(" => {
+                self.bump();
+                if self.eat(")") {
+                    Lit(Literal::Unit)
+                } else {
+                    let inner = self.expr(0, true)?;
+                    self.expect(")")?;
+                    inner.kind
+                }
+            }
+            "-" if self.tokens[self.pos + 1..]
+                .iter()
+                .find(|t| t.kind != Kind::Trivia)
+                .unwrap()
+                .kind
+                == Kind::Int =>
+            {
+                self.bump();
+                Lit(lexer::literal(self.bump(), self.source, true)?)
+            }
+            "-" | "!" => {
+                let op = self.bump().text(self.source);
+                Unary(op.to_string(), Box::new(self.expr(14, allow_struct)?))
+            }
+            _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
+            _ => {
+                let name = self.path()?;
+                if self.eat("(") {
+                    Call(name, self.list(")", |p| p.expr(0, true))?)
+                } else if allow_struct && self.at("{") {
+                    self.open_block()?;
+                    let fields = self.members(|p| {
+                        let field = p.name()?;
+                        p.expect(":")?;
+                        Ok((field, p.expr(0, true)?))
+                    })?;
+                    Struct(name, fields)
+                } else {
+                    Var(name)
+                }
+            }
+        };
+        self.finish(mark, "Primary")?;
+        let mut lhs = Expr {
+            kind,
+            span: self.span(start),
+        };
+        let mut comparison = false;
+        loop {
+            let op = self.text();
+            let prec = match op {
+                "." | "?" => 15,
+                "*" | "/" | "%" => 13,
+                "+" | "-" => 12,
+                "<<" | ">>" => 11,
+                "&" => 10,
+                "^" => 9,
+                "|" => 8,
+                "<" | "<=" | ">" | ">=" => 7,
+                "==" | "!=" => 6,
+                "&&" => 5,
+                "||" => 4,
+                "|>" => 2,
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            if matches!(prec, 6 | 7) {
+                if comparison {
+                    return self.error("chained comparison requires parentheses");
+                }
+                comparison = true;
+            }
+            self.bump();
+            let kind = match op {
+                "." => {
+                    self.nl();
+                    Field(Box::new(lhs), self.name()?)
+                }
+                "?" => Try(Box::new(lhs)),
+                "|>" => {
+                    self.nl();
+                    let name = self.path()?;
+                    let mut args = vec![lhs];
+                    if self.eat("(") {
+                        args.extend(self.list(")", |p| p.expr(0, true))?);
+                    }
+                    Call(name, args)
+                }
+                _ => Binary(
+                    op.into(),
+                    Box::new(lhs),
+                    Box::new(self.expr(
+                        if matches!(prec, 6 | 7) { 8 } else { prec + 1 },
+                        allow_struct,
+                    )?),
+                ),
+            };
+            lhs = Expr {
+                kind,
+                span: self.span(start),
+            };
+            self.finish(mark, "Expression")?;
+        }
+        Ok(lhs)
+    }
+
+    fn path(&mut self) -> Fallible<Name> {
+        let mut name = self.name()?;
+        if name.text.starts_with(char::is_uppercase)
+            && self.at(".")
+            && self.next_text().starts_with(char::is_uppercase)
+        {
+            self.bump();
+            let tag = self.name()?;
+            name.text.push('.');
+            name.text.push_str(&tag.text);
+            name.span.end = tag.span.end;
+        }
+        Ok(name)
+    }
+    fn is_literal(&self) -> bool {
+        matches!(
+            self.token().kind,
+            Kind::Int | Kind::Float | Kind::String | Kind::Char
+        ) || matches!(self.text(), "true" | "false")
+    }
+    fn pattern(&mut self) -> Fallible<Pattern> {
+        let mark = self.mark();
+        let start = self.token().span.start;
+        let kind = if self.eat("_") {
+            PatKind::Wild
+        } else if self.eat("(") {
+            self.expect(")")?;
+            PatKind::Lit(Literal::Unit)
+        } else if self.eat("-") {
+            if self.token().kind != Kind::Int {
+                return self.error("expected integer pattern");
+            }
+            PatKind::Lit(lexer::literal(self.bump(), self.source, true)?)
+        } else if self.is_literal() {
+            if self.token().kind == Kind::Float {
+                return self.error("float patterns are unsupported");
+            }
+            PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
+        } else {
+            let name = self.path()?;
+            if self.eat("(") {
+                PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
+            } else if name.text.starts_with(char::is_uppercase) {
+                PatKind::Variant(name, vec![])
+            } else {
+                PatKind::Bind(name)
+            }
+        };
+        self.finish(mark, "Pattern")?;
+        Ok(Pattern {
+            kind,
+            span: self.span(start),
+        })
+    }
+}

@@ -1,0 +1,418 @@
+use crate::{coverage, types::*};
+use shiki_syntax::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub struct Checked<'a> {
+    pub(crate) globals: Globals<'a>,
+    pub(crate) program: &'a Program,
+    types: BTreeMap<Span, Ty>,
+}
+
+impl Checked<'_> {
+    pub fn type_at(&self, span: Span) -> Option<&Ty> {
+        self.types.get(&span)
+    }
+}
+
+pub fn check(program: &Program) -> Fallible<Checked<'_>> {
+    let globals = Globals::collect(program)?;
+    let mut types = BTreeMap::new();
+    for f in &program.functions {
+        let sig = &globals.functions[&f.name.text];
+        let mut checker = Checker {
+            globals: &globals,
+            result: &sig.result,
+            console: f.console,
+            contract: true,
+            locals: vec![HashMap::new()],
+            inf: Inference::default(),
+            types: BTreeMap::new(),
+        };
+        for ((name, _), ty) in f.params.iter().zip(&sig.params) {
+            checker.bind(name, ty.clone(), false);
+        }
+        for pre in &f.requires {
+            checker.expect(pre, &Ty::Bool)?;
+        }
+        checker.locals.push(HashMap::new());
+        checker
+            .locals
+            .last_mut()
+            .unwrap()
+            .insert("result".into(), (sig.result.clone(), false));
+        for post in &f.ensures {
+            checker.expect(post, &Ty::Bool)?;
+        }
+        checker.locals.pop();
+        checker.contract = false;
+        checker.expect(&f.body, &sig.result)?;
+        for (span, ty) in checker.types {
+            let ty = checker.inf.resolve(&ty);
+            if ty.ambiguous() {
+                return Err(Diagnostic::new(
+                    "SHK-T003",
+                    span,
+                    format!("cannot infer {ty}; add a type annotation"),
+                ));
+            }
+            types.insert(span, ty);
+        }
+    }
+    Ok(Checked {
+        globals,
+        program,
+        types,
+    })
+}
+
+struct Checker<'a> {
+    globals: &'a Globals<'a>,
+    result: &'a Ty,
+    console: bool,
+    contract: bool,
+    locals: Vec<HashMap<String, (Ty, bool)>>,
+    inf: Inference,
+    types: BTreeMap<Span, Ty>,
+}
+
+fn arity(name: &Name, expected: usize, found: usize) -> Fallible<()> {
+    if expected != found {
+        return Err(Diagnostic::new(
+            "SHK-T002",
+            name.span,
+            format!(
+                "'{}' expects {expected} argument(s), found {found}",
+                name.text
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-T001",
+        span,
+        format!("operator '{op}' is not defined for {t}"),
+    )
+}
+
+impl Checker<'_> {
+    fn bind(&mut self, name: &Name, ty: Ty, mutable: bool) {
+        if name.text != "_" {
+            self.locals
+                .last_mut()
+                .unwrap()
+                .insert(name.text.clone(), (ty, mutable));
+        }
+    }
+    fn lookup(&self, name: &Name) -> Option<(Ty, bool)> {
+        self.locals
+            .iter()
+            .rev()
+            .find_map(|s| s.get(&name.text))
+            .cloned()
+    }
+
+    fn expect(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
+        let actual = self.expr(expr)?;
+        if actual != Ty::Never {
+            self.inf.unify(expected, &actual, expr.span)?;
+        }
+        Ok(actual)
+    }
+
+    fn join(&mut self, a: Ty, b: Ty, span: Span) -> Fallible<Ty> {
+        if a == Ty::Never {
+            return Ok(b);
+        }
+        if b != Ty::Never {
+            self.inf.unify(&a, &b, span)?;
+        }
+        Ok(self.inf.resolve(&a))
+    }
+
+    fn block(&mut self, statements: &[Statement], tail: Option<&Expr>) -> Fallible<Ty> {
+        self.locals.push(HashMap::new());
+        let mut diverges = false;
+        for stmt in statements {
+            let ty = match stmt {
+                Statement::Let {
+                    mutable,
+                    name,
+                    annotation,
+                    value,
+                } => {
+                    if let Some(t) = annotation {
+                        let expected = self.globals.ty(t)?;
+                        let actual = self.expect(value, &expected)?;
+                        self.bind(name, expected, *mutable);
+                        actual
+                    } else {
+                        let actual = self.expr(value)?;
+                        self.bind(name, actual.clone(), *mutable);
+                        actual
+                    }
+                }
+                Statement::Assign(name, op, value) => {
+                    let (ty, mutable) = self.lookup(name).ok_or_else(|| unknown(name))?;
+                    if !mutable {
+                        return Err(Diagnostic::new(
+                            "SHK-T004",
+                            name.span,
+                            format!("'{}' is immutable", name.text),
+                        ));
+                    }
+                    let actual = self.expect(value, &ty)?;
+                    if op != "=" && !self.inf.resolve(&ty).numeric() {
+                        return Err(invalid(name.span, op, &ty));
+                    }
+                    actual
+                }
+                Statement::Assert(e) => self.expect(e, &Ty::Bool)?,
+                Statement::Discard(e) => self.expr(e)?,
+            };
+            diverges |= ty == Ty::Never;
+        }
+        let result = if let Some(t) = tail {
+            self.expr(t)?
+        } else {
+            Ty::Unit
+        };
+        self.locals.pop();
+        Ok(if diverges { Ty::Never } else { result })
+    }
+
+    fn call(&mut self, name: &Name, args: &[Expr]) -> Fallible<Ty> {
+        if self.lookup(name).is_some() {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                name.span,
+                "local value is not callable",
+            ));
+        }
+        let print = matches!(name.text.as_str(), "print" | "println");
+        let sig = self.globals.functions.get(&name.text);
+        if (print || sig.is_some_and(|s| s.function.console)) && (!self.console || self.contract) {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                name.span,
+                "call requires the Console effect in a non-contract context",
+            ));
+        }
+        if print {
+            arity(name, 1, args.len())?;
+            return Ok(if self.expr(&args[0])? == Ty::Never {
+                Ty::Never
+            } else {
+                Ty::Unit
+            });
+        }
+        let (result, params) = if let Some(sig) = sig {
+            (sig.result.clone(), sig.params.clone())
+        } else {
+            self.globals.constructor(name, &mut self.inf)?
+        };
+        arity(name, params.len(), args.len())?;
+        let mut diverges = false;
+        for (arg, param) in args.iter().zip(params) {
+            diverges |= self.expect(arg, &param)? == Ty::Never;
+        }
+        Ok(if diverges {
+            Ty::Never
+        } else {
+            self.inf.resolve(&result)
+        })
+    }
+
+    fn pattern(&mut self, pat: &Pattern, ty: &Ty, names: &mut HashSet<String>) -> Fallible<()> {
+        match &pat.kind {
+            PatKind::Wild => {}
+            PatKind::Bind(n) => {
+                unique(names, n)?;
+                self.bind(n, ty.clone(), false);
+            }
+            PatKind::Lit(l) => self.inf.unify(ty, &Ty::of(l), pat.span)?,
+            PatKind::Variant(n, fields) => {
+                let (owner, params) = self.globals.constructor(n, &mut self.inf)?;
+                self.inf.unify(ty, &owner, pat.span)?;
+                arity(n, params.len(), fields.len())?;
+                for (p, t) in fields.iter().zip(params) {
+                    self.pattern(p, &self.inf.resolve(&t), names)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn binary(&mut self, op: &str, left: &Expr, right: &Expr) -> Fallible<Ty> {
+        // A short-circuit can skip the right operand, never the left one.
+        if matches!(op, "&&" | "||") {
+            let lhs = self.expect(left, &Ty::Bool)?;
+            self.expect(right, &Ty::Bool)?;
+            return Ok(lhs);
+        }
+        let a = self.expr(left)?;
+        let b = self.expr(right)?;
+        let diverges = a == Ty::Never || b == Ty::Never;
+        let ty = self.join(a, b, right.span)?;
+        if ty == Ty::Never {
+            return Ok(ty);
+        }
+        let result = match op {
+            "==" | "!=" => Ty::Bool,
+            "<" | "<=" | ">" | ">=" if ty.numeric() || matches!(ty, Ty::Char | Ty::String) => {
+                Ty::Bool
+            }
+            "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => Ty::Int,
+            "+" | "-" | "*" | "/" | "%" if ty.numeric() => ty,
+            _ => return Err(invalid(left.span, op, &ty)),
+        };
+        Ok(if diverges { Ty::Never } else { result })
+    }
+
+    fn expr(&mut self, expr: &Expr) -> Fallible<Ty> {
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.infer(expr))
+    }
+
+    fn infer(&mut self, expr: &Expr) -> Fallible<Ty> {
+        use ExprKind::*;
+        let span = expr.span;
+        let ty = match &expr.kind {
+            Lit(l) => Ty::of(l),
+            Var(n) => match self.lookup(n) {
+                Some((ty, _)) => self.inf.resolve(&ty),
+                None if matches!(
+                    n.text.as_str(),
+                    "Int.MIN" | "Int.MAX" | "I64.MIN" | "I64.MAX"
+                ) =>
+                {
+                    Ty::Int
+                }
+                None => {
+                    let (owner, fields) = self.globals.constructor(n, &mut self.inf)?;
+                    arity(n, fields.len(), 0)?;
+                    owner
+                }
+            },
+            Call(name, args) => self.call(name, args)?,
+            Struct(n, fields) => {
+                let record = self
+                    .globals
+                    .records
+                    .get(&n.text)
+                    .ok_or_else(|| unknown(n))?;
+                let mut seen = HashSet::new();
+                let mut diverges = false;
+                for (field, value) in fields {
+                    unique(&mut seen, field)?;
+                    let expected = record.get(&field.text).ok_or_else(|| unknown(field))?;
+                    diverges |= self.expect(value, expected)? == Ty::Never;
+                }
+                if let Some(missing) = record.keys().filter(|k| !seen.contains(*k)).min() {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        format!("missing field '{missing}'"),
+                    ));
+                }
+                if diverges {
+                    Ty::Never
+                } else {
+                    Ty::Named(n.text.clone())
+                }
+            }
+            Field(base, field) => {
+                let ty = self.expr(base)?;
+                let Ty::Named(name) = ty else {
+                    return Err(invalid(span, ".", &ty));
+                };
+                self.globals
+                    .records
+                    .get(&name)
+                    .and_then(|s| s.get(&field.text))
+                    .cloned()
+                    .ok_or_else(|| unknown(field))?
+            }
+            Unary(op, v) => {
+                let t = self.expr(v)?;
+                if !(t == Ty::Never || op == "-" && t.numeric() || op == "!" && t == Ty::Bool) {
+                    return Err(invalid(span, op, &t));
+                }
+                t
+            }
+            Binary(op, l, r) => self.binary(op, l, r)?,
+            Block(stmts, tail) => self.block(stmts, tail.as_deref())?,
+            If(cond, yes, no) => {
+                let cond_ty = self.expect(cond, &Ty::Bool)?;
+                let a = self.expr(yes)?;
+                let result = if let Some(no) = no {
+                    let b = self.expr(no)?;
+                    self.join(a, b, no.span)?
+                } else {
+                    self.join(Ty::Unit, a, yes.span)?
+                };
+                if cond_ty == Ty::Never {
+                    Ty::Never
+                } else {
+                    result
+                }
+            }
+            While(cond, body) => {
+                let cond_ty = self.expect(cond, &Ty::Bool)?;
+                self.expect(body, &Ty::Unit)?;
+                if cond_ty == Ty::Never {
+                    Ty::Never
+                } else {
+                    Ty::Unit
+                }
+            }
+            Match(value, arms) => {
+                let ty = self.expr(value)?;
+                let mut result = Ty::Never;
+                for arm in arms {
+                    self.locals.push(HashMap::new());
+                    self.pattern(&arm.pattern, &ty, &mut HashSet::new())?;
+                    if let Some(g) = &arm.guard {
+                        self.expect(g, &Ty::Bool)?;
+                    }
+                    let body = self.expr(&arm.body)?;
+                    result = self.join(result, body, arm.body.span)?;
+                    self.locals.pop();
+                }
+                coverage::check(self.globals, arms, span)?;
+                if ty == Ty::Never { Ty::Never } else { result }
+            }
+            Try(value) => {
+                let t = self.expr(value)?;
+                match (&t, self.result) {
+                    (Ty::Option(inner), Ty::Option(_)) if !self.contract => *inner.clone(),
+                    (Ty::Result(inner, err), Ty::Result(_, outer)) if !self.contract => {
+                        self.inf.unify(outer, err, span)?;
+                        *inner.clone()
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T005",
+                            span,
+                            "'?' requires matching Option or Result types in a function body",
+                        ));
+                    }
+                }
+            }
+            Return(value) => {
+                if self.contract {
+                    return Err(Diagnostic::new("SHK-T005", span, "return in contract"));
+                }
+                if let Some(v) = value {
+                    self.expect(v, self.result)?;
+                } else {
+                    self.inf.unify(self.result, &Ty::Unit, span)?;
+                }
+                Ty::Never
+            }
+        };
+        self.types.insert(span, ty.clone());
+        Ok(ty)
+    }
+}

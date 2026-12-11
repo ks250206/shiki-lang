@@ -1,0 +1,12 @@
+fn trace(x: Int) -> Int effects { Console } {
+  println(x)
+  x
+}
+
+fn add(a: Int, b: Int) -> Int { a + b }
+
+fn main() effects { Console } {
+  println(trace(1) |> add(trace(2)))
+  assert true || (1 / 0 == 0)
+  assert !(false && (1 / 0 == 0))
+}

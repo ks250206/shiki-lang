@@ -1,0 +1,15 @@
+fn divide(a: Int, b: Int) -> Result[Int, String] {
+  if b == 0 { Err("division by zero") } else { Ok(a / b) }
+}
+
+fn half_ratio(x: Int, y: Int) -> Result[Int, String] {
+  let ratio = divide(x, y)?
+  Ok(ratio / 2)
+}
+
+fn main() effects { Console } {
+  match half_ratio(84, 1) {
+    Ok(n) => println(n),
+    Err(message) => println(message),
+  }
+}
