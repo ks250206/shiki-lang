@@ -25,6 +25,20 @@ fn main() effects { Console } {
 }
 ~~~
 
+## 日本語ガイド
+
+[最初のプログラム](docs/src/content/docs/guide/start.md) · [文法早見表](docs/src/content/docs/reference/syntax.md) · [コマンドと診断](docs/src/content/docs/reference/cli.md)
+
+Astro Starlight のガイドを手元で読むには、Node.js 24 と npm で次のコマンドを実行します。
+
+~~~sh
+cd docs
+npm ci
+npm run dev
+~~~
+
+静的サイトは `npm run build` で `docs/dist` に生成されます。掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。
+
 ## Design pillars
 
 - **Type Native** — static types, ADTs, traits, immutable-by-default values, GC.
@@ -55,7 +69,9 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.1 development interpreter implements a single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [implementation decisions and limits](specification/0001-interpreter.md) and [examples](examples/).
+The v0.2 development interpreter extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [implementation decisions and limits](specification/0001-interpreter.md) and [examples](examples/).
+
+Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
 <!-- capabilities:start -->
 | Feature | Status | Supported subset |
@@ -67,7 +83,10 @@ The v0.1 development interpreter implements a single-file subset of [the roadmap
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit Console effect |
 | Contracts | runtime only | assert, requires and ensures, including early returns |
 | Tooling | partial | check, run, test, doctor, JSON diagnostics |
-| Imports, user generics, traits, closures, collections | planned |  |
+| Generics | partial | Inferred function type arguments, pure function types and immutable closures |
+| Array | partial | Homogeneous values, len, get, checked indexing and copy-on-write updates |
+| Iterator | partial | Lazy map, filter and take with collect and fold |
+| Imports, generic data types, traits, Map, Set | planned |  |
 | Wasm, native code generation, SMT proofs, tensors | planned |  |
 <!-- capabilities:end -->
 

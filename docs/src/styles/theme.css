@@ -1,0 +1,84 @@
+:root {
+  --sl-font: "Inter", "Hiragino Sans", "Noto Sans CJK JP", sans-serif;
+  --sl-nav-height: 4.35rem;
+  --sl-color-accent: #fc6f55;
+  --sl-color-accent-low: #492721;
+  --sl-color-accent-high: #ffa590;
+  --sl-color-bg: #1d1c1c;
+  --sl-color-bg-nav: #1d1c1c;
+  --sl-color-bg-sidebar: #211f1f;
+  --line: #3f3937;
+  --ink: #fffaf5;
+  --muted: #c9c1bb;
+  --paper: #242221;
+  --red: #ff846e;
+}
+:root[data-theme="light"] {
+  --sl-color-accent: #cf3624;
+  --sl-color-accent-low: #ffebe5;
+  --sl-color-accent-high: #a42a1c;
+  --sl-color-bg: #fffdf9;
+  --sl-color-bg-nav: #fffdf9;
+  --sl-color-bg-sidebar: #fcfaf6;
+  --sl-color-white: #232322;
+  --sl-color-text: #363735;
+  --sl-color-text-invert: white;
+  --sl-color-bg-accent: #cf3624;
+  --line: #e6e1d9;
+  --ink: #23231f;
+  --muted: #60615e;
+  --paper: #fffefa;
+  --red: #cf3624;
+}
+header.header { border-color: var(--line); }
+.site-title { color: var(--ink); gap: .6rem; font: bold 1.6rem/1.2 system-ui; letter-spacing: -.045em; }
+.site-title img { height: 2.1rem; }
+.social-icons a { color: var(--ink); }
+site-search button[data-open-modal] { border-color: var(--line); }
+:root[data-has-hero] { --sl-content-width: 69rem; }
+[data-has-hero] header .header { max-width: 69rem; margin-inline: auto; }
+[data-has-hero] .hero { padding: 2.5rem 0 2rem; grid-template-columns: 1fr 1fr; gap: 0; }
+.hero .hero-html { width: 100%; max-width: 34rem; }
+.hero-html img { width: 100%; height: auto; }
+.hero .stack { gap: 1.7rem; }
+.hero .copy { gap: 1.25rem; }
+.hero h1 { color: var(--ink); font: 700 clamp(2.7rem, 5.3vw, 4.6rem)/1.2 system-ui; letter-spacing: -.065em; }
+.hero h1 span { font: 700 .72em/1.2 var(--sl-font); letter-spacing: -.04em; margin-left: .07em; }
+.hero .tagline { font-size: clamp(1rem, 1.5vw, 1.15rem); color: var(--muted); line-height: 1.95; }
+.hero .actions { gap: .8rem; }
+.hero .sl-link-button { border-radius: .55rem; padding: .76rem 1.34rem; font-size: .98rem; font-weight: 600; }
+.hero .primary { background: #cf3624; color: white; border-color: #cf3624; }
+.hero .primary:hover { background: #ac2517; }
+.hero .secondary { border-color: var(--line); color: var(--ink); background: var(--paper); flex-direction: row-reverse; }
+.hero .secondary:hover { border-color: var(--red); color: var(--red); }
+.chapters { border-top: 1px solid var(--line); padding-top: 2.2rem; }
+.chapters h2 { color: var(--ink); font-size: 1.4rem; margin: 0 0 1.4rem; }
+.topics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1rem; }
+.topics a { display: flex; align-items: center; gap: 1.25rem; border: 1px solid var(--line); padding: 1.45rem 1.6rem; border-radius: .7rem; text-decoration: none; background: var(--paper); }
+.topics svg { color: var(--red); flex: none; }
+.topics strong { display: block; font-size: 1.06rem; color: var(--ink); }
+.topics small { font-size: .91rem; color: var(--muted); }
+.arrow { margin-left: auto; font-size: 1.35rem; color: var(--muted); }
+.topics a:hover { border-color: var(--red); }
+.topics a:hover :is(.arrow,strong) { color: var(--red); }
+.chapters .next { display: inline-block; margin: 1.8rem 0; font-size: .95rem; text-underline-offset: .25rem; }
+.sl-markdown-content { line-height: 1.9; }
+.sl-markdown-content :is(h2,h3) { letter-spacing: -.025em; }
+.sl-markdown-content code:not(pre code) { border-radius: .26rem; }
+.sl-markdown-content table:not(:where(.not-content *)) { font-size: .95em; }
+.sl-markdown-content th { text-align: start; }
+@media (max-width: 65rem) {
+  .topics a { padding: 1.1rem; gap: .8rem; }
+  .topics small { font-size: .83rem; }
+}
+@media (max-width: 49.99rem) {
+  [data-has-hero] .hero { display: flex; flex-direction: column; padding: 0 0 2.2rem; }
+  .hero .hero-html { width: min(80%, 21rem); }
+  .hero .stack { gap: 1.25rem; }
+  .hero .copy { gap: 1rem; }
+  .hero .tagline { font-size: .94rem; }
+  .topics { grid-template-columns: 1fr; gap: .75rem; }
+  .chapters { padding-top: 1.7rem; }
+  .chapters h2 { font-size: 1.18rem; }
+  .hero .sl-link-button { padding: .65rem .94rem; font-size: .92rem; }
+}

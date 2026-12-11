@@ -1,0 +1,48 @@
+---
+title: コマンドと診断
+description: CLI の引数、終了コード、JSON 診断とよくあるエラーの対処方法。
+---
+
+## コマンド早見表
+
+| コマンド | 動作 |
+| --- | --- |
+| `shiki check file.shiki` | ファイル内の宣言をすべて静的に検査 |
+| `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
+| `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |
+| `shiki doctor` | 組み込まれた対応機能の一覧を表示 |
+| `shiki --version` | 処理系のバージョンを表示 |
+| `shiki --help` | コマンドの使い方を表示 |
+
+`run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
+
+## 診断の読み方
+
+`sample.shiki:3:12: error[SHK-T001]: expected Int, found Bool` は、3行目の12文字目で整数が必要なところに真偽値が渡されたという意味です。最初のエラーを修正してからもう一度検査してください。
+
+| 診断コード | 確認すること |
+| --- | --- |
+| `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
+| `SHK-P001` | 括弧、区切り、対応している構文 |
+| `SHK-N001` / `SHK-N002` | 未定義の名前、同名の宣言 |
+| `SHK-T001` | 引数や戻り値の型、末尾のセミコロン |
+| `SHK-T002` | 引数の数、フィールドの不足 |
+| `SHK-T003` | 型推論に必要な注釈。例えば `let x: Option[Int] = None` |
+| `SHK-T004` | 再代入先の `mut` |
+| `SHK-T005` | `?` の内側と外側の型、契約内の制御移動 |
+| `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |
+| `SHK-E001` | `Console` 宣言と呼び出し元 |
+| `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |
+| `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件 |
+| `SHK-R005` | 呼び出しや値の深さの上限 |
+
+## JSON と終了コード
+
+```sh
+shiki check sample.shiki --format json
+shiki doctor --format json
+```
+
+機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
+
+終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。
