@@ -70,6 +70,7 @@ fn compile_fail() {
 fn examples() {
     for (name, expected) in [
         ("hello", "Hello, Shiki!\n"),
+        ("map", "[2, 4, 6]\n[false, true, true]\n45\n"),
         ("tree", "8\n"),
         ("factorial", "3628800\n"),
         ("result", "42\n"),

@@ -14,6 +14,10 @@ pub enum Ty {
     Char,
     String,
     Named(String),
+    Param(String),
+    Array(Box<Ty>),
+    Iterator(Box<Ty>),
+    Function(Vec<Ty>, Box<Ty>),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Var(usize),
@@ -22,7 +26,19 @@ pub enum Ty {
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Named(n) => f.write_str(n),
+            Self::Named(n) | Self::Param(n) => f.write_str(n),
+            Self::Array(t) => write!(f, "Array[{t}]"),
+            Self::Iterator(t) => write!(f, "Iterator[{t}]"),
+            Self::Function(params, result) => {
+                f.write_str("fn(")?;
+                for (i, ty) in params.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{ty}")?;
+                }
+                write!(f, ") -> {result}")
+            }
             Self::Option(t) => write!(f, "Option[{t}]"),
             Self::Result(t, e) => write!(f, "Result[{t}, {e}]"),
             Self::Var(_) => f.write_str("_"),
@@ -45,10 +61,26 @@ impl Ty {
     pub fn numeric(&self) -> bool {
         matches!(self, Self::Int | Self::F64)
     }
+    // Rebuild a type while substituting only the selected leaves. Declared
+    // parameters are rigid inside a body and freshened at each call site.
+    fn substitute(&self, replace: &impl Fn(&Ty) -> Option<Ty>) -> Ty {
+        let sub = |t: &Ty| t.substitute(replace);
+        match self {
+            Self::Array(t) => Self::Array(Box::new(sub(t))),
+            Self::Iterator(t) => Self::Iterator(Box::new(sub(t))),
+            Self::Option(t) => Self::Option(Box::new(sub(t))),
+            Self::Result(t, e) => Self::Result(Box::new(sub(t)), Box::new(sub(e))),
+            Self::Function(params, r) => {
+                Self::Function(params.iter().map(sub).collect(), Box::new(sub(r)))
+            }
+            _ => replace(self).unwrap_or_else(|| self.clone()),
+        }
+    }
     fn any_var(&self, pred: impl Fn(usize) -> bool + Copy) -> bool {
         match self {
             Self::Var(i) => pred(*i),
-            Self::Option(t) => t.any_var(pred),
+            Self::Option(t) | Self::Array(t) | Self::Iterator(t) => t.any_var(pred),
+            Self::Function(p, r) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
             Self::Result(t, e) => t.any_var(pred) || e.any_var(pred),
             _ => false,
         }
@@ -67,12 +99,10 @@ impl Inference {
     }
 
     pub fn resolve(&self, t: &Ty) -> Ty {
-        match t {
-            Ty::Var(i) if self.0[*i].is_some() => self.resolve(self.0[*i].as_ref().unwrap()),
-            Ty::Option(t) => Ty::Option(Box::new(self.resolve(t))),
-            Ty::Result(t, e) => Ty::Result(Box::new(self.resolve(t)), Box::new(self.resolve(e))),
-            _ => t.clone(),
-        }
+        t.substitute(&|leaf| match leaf {
+            Ty::Var(i) => self.0[*i].as_ref().map(|v| self.resolve(v)),
+            _ => None,
+        })
     }
 
     pub fn unify(&mut self, expected: &Ty, actual: &Ty, span: Span) -> Fallible<()> {
@@ -86,7 +116,15 @@ impl Inference {
                 self.0[*i] = Some(t.clone());
                 Ok(())
             }
-            (Ty::Option(a), Ty::Option(b)) => self.unify(a, b, span),
+            (Ty::Option(a), Ty::Option(b))
+            | (Ty::Array(a), Ty::Array(b))
+            | (Ty::Iterator(a), Ty::Iterator(b)) => self.unify(a, b, span),
+            (Ty::Function(a, r), Ty::Function(b, s)) if a.len() == b.len() => {
+                for (x, y) in a.iter().zip(b) {
+                    self.unify(x, y, span)?;
+                }
+                self.unify(r, s, span)
+            }
             (Ty::Result(a, e), Ty::Result(b, f)) => {
                 self.unify(a, b, span)?;
                 self.unify(e, f, span)
@@ -104,6 +142,22 @@ pub struct Signature<'a> {
     pub function: &'a Function,
     pub params: Vec<Ty>,
     pub result: Ty,
+}
+
+impl Signature<'_> {
+    pub fn instantiate(&self, inf: &mut Inference) -> Ty {
+        let vars: HashMap<_, _> = self
+            .function
+            .generics
+            .iter()
+            .map(|n| (&n.text, inf.fresh()))
+            .collect();
+        let ty = Ty::Function(self.params.clone(), Box::new(self.result.clone()));
+        ty.substitute(&|leaf| match leaf {
+            Ty::Param(n) => Some(vars[n].clone()),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -136,6 +190,7 @@ impl<'a> Globals<'a> {
         let mut g = Self::default();
         for name in [
             "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result",
+            "Array", "Iterator",
         ] {
             g.names.insert(name.into());
         }
@@ -155,7 +210,7 @@ impl<'a> Globals<'a> {
             let mut seen = HashSet::new();
             for (field, ty) in &s.fields {
                 unique(&mut seen, field)?;
-                fields.insert(field.text.clone(), g.ty(ty)?);
+                fields.insert(field.text.clone(), g.ty(ty, &[])?);
             }
             g.records.insert(s.name.text.clone(), fields);
         }
@@ -170,7 +225,10 @@ impl<'a> Globals<'a> {
                         "variant name must start with an uppercase letter",
                     ));
                 }
-                let types = fields.iter().map(|t| g.ty(t)).collect::<Fallible<_>>()?;
+                let types = fields
+                    .iter()
+                    .map(|t| g.ty(t, &[]))
+                    .collect::<Fallible<_>>()?;
                 g.variants
                     .insert(v.text.clone(), (e.name.text.clone(), types));
                 tags.push(v.text.clone());
@@ -179,16 +237,27 @@ impl<'a> Globals<'a> {
         }
         for f in &program.functions {
             unique(&mut values, &f.name)?;
+            let mut generic_names = HashSet::new();
+            for n in &f.generics {
+                unique(&mut generic_names, n)?;
+                if g.names.contains(&n.text) || f.test || f.name.text == "main" {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        n.span,
+                        "invalid or shadowed type parameter",
+                    ));
+                }
+            }
             let mut seen = HashSet::new();
             let mut params = vec![];
             for (n, t) in &f.params {
                 unique(&mut seen, n)?;
-                params.push(g.ty(t)?);
+                params.push(g.ty(t, &f.generics)?);
             }
             let result = f
                 .result
                 .as_ref()
-                .map(|t| g.ty(t))
+                .map(|t| g.ty(t, &f.generics))
                 .transpose()?
                 .unwrap_or(Ty::Unit);
             if f.test && (!params.is_empty() || result != Ty::Unit) {
@@ -210,9 +279,22 @@ impl<'a> Globals<'a> {
         Ok(g)
     }
 
-    pub fn ty(&self, syntax: &Type) -> Fallible<Ty> {
-        let name = &syntax.name.text;
-        let span = syntax.name.span;
+    pub fn ty(&self, syntax: &Type, generics: &[Name]) -> Fallible<Ty> {
+        let resolve = |t: &Type| self.ty(t, generics);
+        let (ident, args) = match syntax {
+            Type::Named(n, args) => (n, args),
+            Type::Function(params, r) => {
+                return Ok(Ty::Function(
+                    params.iter().map(resolve).collect::<Fallible<_>>()?,
+                    Box::new(resolve(r)?),
+                ));
+            }
+        };
+        let name = &ident.text;
+        let span = ident.span;
+        if args.is_empty() && generics.iter().any(|g| g.text == *name) {
+            return Ok(Ty::Param(name.clone()));
+        }
         if !self.names.contains(name) {
             return Err(Diagnostic::new(
                 "SHK-N001",
@@ -220,11 +302,12 @@ impl<'a> Globals<'a> {
                 format!("unknown type '{name}'"),
             ));
         }
-        let args = &syntax.args;
         Ok(match (name.as_str(), args.as_slice()) {
-            ("Option", [t]) => Ty::Option(Box::new(self.ty(t)?)),
-            ("Result", [t, e]) => Ty::Result(Box::new(self.ty(t)?), Box::new(self.ty(e)?)),
-            ("Option" | "Result", _) | (_, [_, ..]) => {
+            ("Option", [t]) => Ty::Option(Box::new(resolve(t)?)),
+            ("Result", [t, e]) => Ty::Result(Box::new(resolve(t)?), Box::new(resolve(e)?)),
+            ("Array", [t]) => Ty::Array(Box::new(resolve(t)?)),
+            ("Iterator", [t]) => Ty::Iterator(Box::new(resolve(t)?)),
+            ("Option" | "Result" | "Array" | "Iterator", _) | (_, [_, ..]) => {
                 return Err(Diagnostic::new(
                     "SHK-T002",
                     span,
@@ -290,6 +373,26 @@ impl Globals<'_> {
         match variant {
             "Some" | "None" | "Ok" | "Err" => 2,
             _ => self.enums[&self.variants[variant].0].len(),
+        }
+    }
+}
+
+impl Globals<'_> {
+    pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            Ty::Param(_) | Ty::Iterator(_) | Ty::Function(_, _) => false,
+            Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
+            Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
+            Ty::Named(n) if seen.insert(n.clone()) => {
+                if let Some(fields) = self.records.get(n) {
+                    fields.values().all(|t| self.equatable(t, seen))
+                } else {
+                    self.enums[n]
+                        .iter()
+                        .all(|tag| self.variants[tag].1.iter().all(|t| self.equatable(t, seen)))
+                }
+            }
+            _ => true,
         }
     }
 }

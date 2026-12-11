@@ -274,6 +274,16 @@ impl<'a> Parser<'a> {
     fn ty(&mut self) -> Fallible<Type> {
         self.nl();
         let mark = self.mark();
+        if self.eat("fn") {
+            self.expect("(")?;
+            let ty = self.nested(|p| {
+                let params = p.list(")", Self::ty)?;
+                p.expect("->")?;
+                Ok(Type::Function(params, Box::new(p.ty()?)))
+            })?;
+            self.finish(mark, "FunctionType")?;
+            return Ok(ty);
+        }
         let name = self.name()?;
         let args = if self.eat("[") {
             if self.at("]") {
@@ -284,7 +294,7 @@ impl<'a> Parser<'a> {
             vec![]
         };
         self.finish(mark, "Type")?;
-        Ok(Type { name, args })
+        Ok(Type::Named(name, args))
     }
     fn parameter(&mut self) -> Fallible<(Name, Type)> {
         let name = self.name()?;
@@ -293,6 +303,14 @@ impl<'a> Parser<'a> {
     }
     fn function(&mut self, test: bool) -> Fallible<Function> {
         let name = self.name()?;
+        let generics = if self.eat("[") {
+            if self.at("]") {
+                return self.error("expected type parameter");
+            }
+            self.list("]", Self::name)?
+        } else {
+            vec![]
+        };
         self.expect("(")?;
         let params = self.list(")", Self::parameter)?;
         self.nl();
@@ -336,6 +354,7 @@ impl<'a> Parser<'a> {
         Ok(Function {
             name,
             test,
+            generics,
             params,
             result,
             console,
@@ -371,27 +390,36 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat("assert") {
                 Statement::Assert(self.expr(0, true)?)
-            } else if self.token().kind == Kind::Ident
-                && matches!(self.next_text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=")
-            {
-                let name = self.name()?;
-                let op = self.bump().text(self.source).to_owned();
-                Statement::Assign(name, op, self.expr(0, true)?)
             } else {
                 let value = self.expr(0, true)?;
-                let before = self.pos;
-                self.nl();
-                if self.at("}") {
-                    tail = Some(Box::new(value));
-                    break;
+                if matches!(self.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+                    let (name, index) = match value.kind {
+                        ExprKind::Var(n) => (n, None),
+                        ExprKind::Index(base, idx) => {
+                            let ExprKind::Var(n) = base.kind else {
+                                return self.error("expected array variable");
+                            };
+                            (n, Some(idx))
+                        }
+                        _ => return self.error("expected variable or indexed variable"),
+                    };
+                    let op = self.bump().text(self.source).to_string();
+                    Statement::Assign(name, index, op, self.expr(0, true)?)
+                } else {
+                    let before = self.pos;
+                    self.nl();
+                    if self.at("}") {
+                        tail = Some(Box::new(value));
+                        break;
+                    }
+                    if self.pos != before {
+                        statements.push(Statement::Discard(value));
+                        self.finish(stmt_mark, "Statement")?;
+                        self.separators();
+                        continue;
+                    }
+                    Statement::Discard(value)
                 }
-                if self.pos != before {
-                    statements.push(Statement::Discard(value));
-                    self.finish(stmt_mark, "Statement")?;
-                    self.separators();
-                    continue;
-                }
-                Statement::Discard(value)
             };
             statements.push(stmt);
             self.finish(stmt_mark, "Statement")?;
@@ -417,6 +445,26 @@ impl<'a> Parser<'a> {
         let mark = self.mark();
         let kind = match self.text() {
             "{" => self.block()?.kind,
+            "[" => {
+                self.bump();
+                Array(self.list("]", |p| p.expr(0, true))?)
+            }
+            "fn" => {
+                self.bump();
+                self.expect("(")?;
+                let params = self.list(")", Self::parameter)?;
+                let result = if self.eat("->") {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
+                let body = self.block()?;
+                Closure(std::rc::Rc::new(super::Closure {
+                    params,
+                    result,
+                    body,
+                }))
+            }
             "if" => {
                 self.bump();
                 let cond = self.expr(0, false)?;
@@ -525,7 +573,7 @@ impl<'a> Parser<'a> {
         loop {
             let op = self.text();
             let prec = match op {
-                "." | "?" => 15,
+                "." | "?" | "[" | "(" => 15,
                 "*" | "/" | "%" => 13,
                 "+" | "-" => 12,
                 "<<" | ">>" => 11,
@@ -552,8 +600,19 @@ impl<'a> Parser<'a> {
             let kind = match op {
                 "." => {
                     self.nl();
-                    Field(Box::new(lhs), self.name()?)
+                    let method = self.name()?;
+                    if self.eat("(") {
+                        Method(Box::new(lhs), method, self.list(")", |p| p.expr(0, true))?)
+                    } else {
+                        Field(Box::new(lhs), method)
+                    }
                 }
+                "[" => {
+                    let i = self.expr(0, true)?;
+                    self.expect("]")?;
+                    Index(Box::new(lhs), Box::new(i))
+                }
+                "(" => Apply(Box::new(lhs), self.list(")", |p| p.expr(0, true))?),
                 "?" => Try(Box::new(lhs)),
                 "|>" => {
                     self.nl();

@@ -5,7 +5,7 @@
 > A language for science, engineering, and verified intelligence.
 
 - 文書バージョン: 0.1.0-draft
-- 状態: 設計仕様ドラフト（2026-12-09）。[v0.1 参照実装の対応状況](capabilities.json)・[実装上の選択](specification/0001-interpreter.md) は別途管理。
+- 状態: 設計仕様ドラフト（2026-12-09）。[参照実装の対応状況](capabilities.json)・[実装上の選択](specification/0001-interpreter.md) は別途管理。
 - 対象: Shiki の言語、処理系、標準ライブラリ、公式ツール、相互運用、適合性試験
 - リポジトリ: ks250206/shiki-lang
 
@@ -126,6 +126,8 @@ sep           = ";" | NEWLINE | "," ;
 ~~~
 
 EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
+
+v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。
 
 ### 2.3 演算子（優先順位・高→低）
 

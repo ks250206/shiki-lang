@@ -1,0 +1,2 @@
+// SHK-T001
+fn bad() { let xs = [1].iter().filter(fn(x: Int) { x + 1 }) }

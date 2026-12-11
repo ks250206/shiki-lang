@@ -1,0 +1,19 @@
+fn map_twice[T](x: T, f: fn(T) -> T) -> T {
+  f(f(x))
+}
+
+fn map[T, U](xs: Array[T], f: fn(T) -> U) -> Array[U] {
+  xs.iter().map(f).collect()
+}
+
+fn times(factor: Int) -> fn(Int) -> Int {
+  fn(x: Int) { x * factor }
+}
+
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let ys = xs.iter().map(fn(x: Int) { x * 2 }).collect()
+  println(ys)
+  println(map(xs, fn(x: Int) { x > 1 }))
+  println(map_twice(5, times(3)))
+}

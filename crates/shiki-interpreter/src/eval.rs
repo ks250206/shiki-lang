@@ -1,12 +1,13 @@
 use crate::{
     Checked,
     types::{Globals, tag},
-    value::Value,
+    value::{Pipeline, Stage, Value},
 };
 use shiki_syntax::*;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
+    rc::Rc,
 };
 
 type Scope = HashMap<String, Value>;
@@ -40,6 +41,7 @@ impl Checked<'_> {
         }
         Vm {
             globals: &self.globals,
+            captures: &self.captures,
             out,
             depth: 0,
         }
@@ -52,6 +54,7 @@ impl Checked<'_> {
         for f in self.program.functions.iter().filter(|f| f.test) {
             Vm {
                 globals: &self.globals,
+                captures: &self.captures,
                 out,
                 depth: 0,
             }
@@ -64,6 +67,7 @@ impl Checked<'_> {
 
 struct Vm<'a> {
     globals: &'a Globals<'a>,
+    captures: &'a HashMap<Span, HashSet<String>>,
     out: &'a mut dyn Write,
     depth: usize,
 }
@@ -115,6 +119,116 @@ impl Vm<'_> {
         Ok(())
     }
 
+    fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Eval {
+        match fun {
+            Value::NamedFn(name) => Ok(self.invoke(self.globals.functions[name].function, args)?),
+            Value::Closure(c, captures, _) => {
+                if self.depth >= 512 {
+                    return Err(
+                        Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into(),
+                    );
+                }
+                self.depth += 1;
+                let params = c
+                    .params
+                    .iter()
+                    .map(|(n, _)| n.text.clone())
+                    .zip(args)
+                    .collect();
+                let mut env = vec![(**captures).clone(), params];
+                let result = self.expr(&c.body, &mut env);
+                self.depth -= 1;
+                match result {
+                    Err(Exit::Return(v)) => Ok(v),
+                    other => other,
+                }
+            }
+            _ => unreachable!("checked function"),
+        }
+    }
+
+    // Each traversal owns its counters. Stop before pulling another element
+    // as soon as any take stage has consumed its quota, even before a filter.
+    fn traverse(
+        &mut self,
+        pipeline: &Pipeline,
+        mut fold: Option<(Value, Value)>,
+        span: Span,
+    ) -> Eval {
+        let mut stages = pipeline.stages.clone();
+        let mut output = vec![];
+        'items: for item in pipeline.source.iter() {
+            if stages.iter().any(|s| matches!(s, Stage::Take(0))) {
+                break;
+            }
+            let mut v = item.clone();
+            for stage in &mut stages {
+                match stage {
+                    Stage::Map(f) => v = self.apply(f, vec![v], span)?,
+                    Stage::Filter(f) => {
+                        if !self.apply(f, vec![v.clone()], span)?.truth() {
+                            continue 'items;
+                        }
+                    }
+                    Stage::Take(n) => *n -= 1,
+                }
+            }
+            if let Some((acc, f)) = fold.as_mut() {
+                *acc = self.apply(f, vec![std::mem::replace(acc, UNIT), v], span)?;
+            } else {
+                output.push(v);
+            }
+        }
+        match fold {
+            Some((acc, _)) => Ok(acc),
+            None => Ok(Value::array(output, span)?),
+        }
+    }
+
+    fn method(&mut self, base: Value, name: &Name, mut args: Vec<Value>, span: Span) -> Eval {
+        let op = name.text.as_str();
+        Ok(match (&base, op) {
+            (Value::Array(xs, _), "len") => Value::Lit(Literal::Int(xs.len() as i64)),
+            (Value::Array(xs, _), "get") => {
+                let index = usize::try_from(args[0].integer()).ok();
+                if let Some(v) = index.and_then(|i| xs.get(i)) {
+                    Value::variant("Some", vec![v.clone()], span)?
+                } else {
+                    Value::variant("None", vec![], span)?
+                }
+            }
+            (Value::Array(xs, d), "iter") => Value::Iterator(
+                Rc::new(Pipeline {
+                    source: xs.clone(),
+                    stages: vec![],
+                }),
+                *d,
+            ),
+            (Value::Iterator(p, _), "collect") => return self.traverse(p, None, span),
+            (Value::Iterator(p, _), "fold") => {
+                let f = args.pop().unwrap();
+                return self.traverse(p, Some((args.pop().unwrap(), f)), span);
+            }
+            (Value::Iterator(p, _), _) => {
+                let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
+                let arg = args.pop().unwrap();
+                let stage = match op {
+                    "map" => Stage::Map(arg),
+                    "filter" => Stage::Filter(arg),
+                    "take" => Stage::Take(
+                        usize::try_from(arg.integer())
+                            .map_err(|_| Diagnostic::new("SHK-R007", span, "invalid take count"))?,
+                    ),
+                    _ => unreachable!("checked method"),
+                };
+                let mut next = (**p).clone();
+                next.stages.push(stage);
+                Value::Iterator(Rc::new(next), depth)
+            }
+            _ => unreachable!("checked receiver"),
+        })
+    }
+
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>, env: &mut Env) -> Eval {
         env.push(Scope::new());
         for stmt in stmts {
@@ -125,14 +239,37 @@ impl Vm<'_> {
                         env.last_mut().unwrap().insert(name.text.clone(), v);
                     }
                 }
-                Statement::Assign(name, op, value) => {
-                    let old = lookup(env, name).clone();
+                Statement::Assign(name, index, op, value) => {
+                    let index = if let Some(i) = index {
+                        Some((self.expr(i, env)?.integer(), i.span))
+                    } else {
+                        None
+                    };
+                    let old = lookup(env, name);
+                    let old = if let Some((i, span)) = index {
+                        old.at(i, span)?
+                    } else {
+                        old
+                    }
+                    .clone();
                     let rhs = self.expr(value, env)?;
-                    *lookup(env, name) = if op == "=" {
+                    let new = if op == "=" {
                         rhs
                     } else {
                         old.binary(&op[..1], rhs, name.span)?
                     };
+                    let slot = lookup(env, name);
+                    if let Some((i, span)) = index {
+                        // The RHS may rebind the array to one of a different length.
+                        slot.at(i, span)?;
+                        let Value::Array(xs, depth) = slot else {
+                            unreachable!("checked array")
+                        };
+                        Rc::make_mut(xs)[i as usize] = new;
+                        *depth = Value::depth(xs.iter(), span)?;
+                    } else {
+                        *slot = new;
+                    }
                 }
                 Statement::Assert(test) => {
                     if !self.expr(test, env)?.truth() {
@@ -171,15 +308,66 @@ impl Vm<'_> {
                     match n.text.as_str() {
                         "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
                         "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
+                        name if self.globals.functions.contains_key(name) => {
+                            Value::NamedFn(name.to_owned())
+                        }
                         _ => Value::variant(tag(&n.text), vec![], span)?,
                     }
                 }
             }
-            Call(n, args) => {
+            Array(items) => {
+                let values = items
+                    .iter()
+                    .map(|e| self.expr(e, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Value::array(values, span)?
+            }
+            Index(base, i) => {
+                let array = self.expr(base, env)?;
+                array.at(self.expr(i, env)?.integer(), i.span)?.clone()
+            }
+            Method(base, name, args) => {
+                let receiver = self.expr(base, env)?;
                 let args = args
                     .iter()
                     .map(|arg| self.expr(arg, env))
                     .collect::<Result<Vec<_>, _>>()?;
+                self.method(receiver, name, args, span)?
+            }
+            Closure(c) => {
+                let mut captured = Scope::new();
+                for name in self.captures.get(&span).into_iter().flatten() {
+                    let v = env
+                        .iter()
+                        .rev()
+                        .find_map(|scope| scope.get(name))
+                        .expect("resolved capture");
+                    captured.insert(name.clone(), v.clone());
+                }
+                let depth = Value::depth(captured.values(), span)?;
+                Value::Closure(c.clone(), captured.into(), depth)
+            }
+            Apply(f, args) => {
+                let fun = self.expr(f, env)?;
+                let args = args
+                    .iter()
+                    .map(|arg| self.expr(arg, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.apply(&fun, args, span)?
+            }
+            Call(n, args) => {
+                let local = env
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(&n.text))
+                    .cloned();
+                let args = args
+                    .iter()
+                    .map(|arg| self.expr(arg, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(fun) = local {
+                    return self.apply(&fun, args, span);
+                }
                 match n.text.as_str() {
                     "print" | "println" => {
                         let end = if n.text == "println" { "\n" } else { "" };

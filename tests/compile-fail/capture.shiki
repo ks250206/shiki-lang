@@ -1,0 +1,2 @@
+// SHK-T006
+fn bad() { let mut x = 0; let f = fn() { x } }

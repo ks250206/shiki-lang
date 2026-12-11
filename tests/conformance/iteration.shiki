@@ -1,0 +1,18 @@
+fn inverse(x: Int) -> Int { 10 / x }
+
+fn main() effects { Console } {
+  let mut xs = [1, 2, 0]
+  let snapshot = xs
+  let pipeline = xs.iter().map(inverse).take(2)
+  xs[0] += 2
+  println(xs)
+  println(snapshot)
+  println(pipeline.collect())
+  println(pipeline.filter(fn(x: Int) { x > 8 }).collect())
+  println(pipeline.fold(0, fn(a: Int, b: Int) { a + b }))
+  println(xs.get(-1))
+  println(xs.get(0))
+  assert xs.len() == 3
+  assert xs[0] == 3
+  assert pipeline.take(0).collect() == []
+}
