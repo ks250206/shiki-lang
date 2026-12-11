@@ -1,0 +1,18 @@
+fn positive(n: Int) -> Option[Int] {
+  if n > 0 { Some(n) } else { None }
+}
+fn sum(a: Int, b: Int) -> Option[Int] {
+  let x = positive(a)?
+  Some(x + positive(b)?)
+}
+fn main() effects { Console } {
+  println(sum(20, 22))
+  println(sum(-1, 2))
+  let val: Result[Option[Bool], String] = Ok(Some(false))
+  match val {
+    Ok(Some(true)) => println(1),
+    Ok(Some(false)) => println(2),
+    Ok(None) => println(3),
+    Err(_) => println(4),
+  }
+}

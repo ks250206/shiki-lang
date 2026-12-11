@@ -1,0 +1,11 @@
+[package]
+name = "shiki-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-ident = "1"
+unicode-normalization = "0.1"
+stacker.workspace = true

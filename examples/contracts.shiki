@@ -1,0 +1,11 @@
+fn divide(a: Int, b: Int) -> Int
+  requires b != 0
+  requires !(a == Int.MIN && b == -1)
+  ensures result == a / b
+{
+  a / b
+}
+
+fn main() effects { Console } {
+  println(divide(84, 2))
+}

@@ -4,7 +4,26 @@
 
 A language for science, engineering, and verified intelligence.
 
-Shiki is a proposed statically typed, expression-oriented, general-purpose programming language inspired by MoonBit, Lean 4, Dafny, and scientific computing languages.
+Shiki is an experimental statically typed, expression-oriented, general-purpose programming language inspired by MoonBit, Lean 4, Dafny, and scientific computing languages.
+
+## Try Shiki
+
+Install stable Rust with Cargo and a C toolchain. From the repository root, run
+
+~~~sh
+cargo run -- run examples/hello.shiki
+cargo run -- check examples/tree.shiki
+cargo run -- run examples/factorial.shiki
+cargo run -- test examples/factorial.shiki
+~~~
+
+The first command prints `Hello, Shiki!`. The factorial example prints `3628800` and contains a separate `@test` function. To install the CLI locally, use `cargo install --locked --path crates/shiki-cli`.
+
+~~~shiki
+fn main() effects { Console } {
+  println("Hello, Shiki!")
+}
+~~~
 
 ## Design pillars
 
@@ -20,7 +39,7 @@ Shiki is a proposed statically typed, expression-oriented, general-purpose progr
 
 The specification covers syntax, types, semantics, memory management, effects, concurrency, formal verification, scientific computing, standard libraries, AI integration, compilation, tooling, package management, and implementation milestones.
 
-## Example (proposed syntax)
+## Runtime contracts
 
 ~~~shiki
 fn divide(a: Int, b: Int) -> Int
@@ -32,9 +51,46 @@ fn divide(a: Int, b: Int) -> Int
 }
 ~~~
 
+Run `cargo run -- run examples/contracts.shiki` to call this function. The interpreter checks contracts at runtime. Static checking validates the types of the clauses without proving their truth.
+
 ## Status
 
-**Pre-implementation design draft.** The examples describe intended syntax, not a currently available compiler. Implementation begins with a Rust-based reference interpreter and static type checker. See section 14 of the specification for milestones and acceptance criteria.
+The v0.1 development interpreter implements a single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [implementation decisions and limits](specification/0001-interpreter.md) and [examples](examples/).
+
+<!-- capabilities:start -->
+| Feature | Status | Supported subset |
+| --- | --- | --- |
+| Frontend | partial | Single UTF-8 file, lossless CST, Unicode names, byte spans |
+| Types | partial | Unit, Never, Bool, Int (I64), F64, Char, String, local inference |
+| Expressions | partial | Blocks, if, while, let mut, assignment, return, pipes, named calls and recursion |
+| Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
+| Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit Console effect |
+| Contracts | runtime only | assert, requires and ensures, including early returns |
+| Tooling | partial | check, run, test, doctor, JSON diagnostics |
+| Imports, user generics, traits, closures, collections | planned |  |
+| Wasm, native code generation, SMT proofs, tensors | planned |  |
+<!-- capabilities:end -->
+
+## CLI
+
+- `shiki check FILE` checks all declarations without executing them. A library file can omit `main`.
+- `shiki run FILE` checks the file and calls the parameterless `main`. Use `println` for output.
+- `shiki test FILE` checks the file and executes parameterless `@test` functions returning Unit in source order. It stops at the first failure.
+- `shiki doctor --format json` prints [the capability manifest](capabilities.json).
+
+Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.json) on stderr. Source ranges are zero-based, half-open byte offsets in the original UTF-8 file. The CLI reports the first error. Exit codes are 0 for success, 1 for diagnostics and 2 for invalid usage.
+
+## Development
+
+~~~sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --locked --release
+python3 scripts/update_readme.py
+~~~
+
+Edit `capabilities.json` and regenerate the status table when support changes. CI checks the table and runs the examples, golden outputs and compile-fail fixtures. With Lean installed via elan, `(cd formal && lake build)` checks [a simply typed lambda calculus](formal/Shiki.lean). Its progress theorem covers the model only. Equivalence to the Rust implementation remains open.
 
 Shiki is unrelated to the existing Shiki syntax highlighter.
 

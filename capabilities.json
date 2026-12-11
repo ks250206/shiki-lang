@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.0-dev",
+  "backend": "interpreter",
+  "features": [
+    ["Frontend", "partial", "Single UTF-8 file, lossless CST, Unicode names, byte spans"],
+    ["Types", "partial", "Unit, Never, Bool, Int (I64), F64, Char, String, local inference"],
+    ["Expressions", "partial", "Blocks, if, while, let mut, assignment, return, pipes, named calls and recursion"],
+    ["Data", "partial", "Structs, positional enums, guarded and nested match, Option, Result, ?"],
+    ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit Console effect"],
+    ["Contracts", "runtime only", "assert, requires and ensures, including early returns"],
+    ["Tooling", "partial", "check, run, test, doctor, JSON diagnostics"],
+    ["Imports, user generics, traits, closures, collections", "planned", ""],
+    ["Wasm, native code generation, SMT proofs, tensors", "planned", ""]
+  ]
+}

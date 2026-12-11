@@ -1,0 +1,2 @@
+// SHK-T001
+fn f(x: Result[Int, Bool]) -> Result[Int, String] { Ok(x?) }

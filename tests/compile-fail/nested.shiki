@@ -1,0 +1,8 @@
+// SHK-M001
+enum Pair { Both(Bool, Bool) }
+fn f(x: Pair) -> Int {
+  match x {
+    Both(true, _) => 1
+    Both(_, true) => 2
+  }
+}

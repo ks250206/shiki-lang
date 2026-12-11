@@ -1,0 +1,7 @@
+// SHK-M001
+fn bad(x: Option[Int]) -> Int {
+  match x {
+    Some(n) if n > 0 => n,
+    None => 0,
+  }
+}

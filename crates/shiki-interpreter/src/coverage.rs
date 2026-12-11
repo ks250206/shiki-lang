@@ -1,0 +1,131 @@
+//! Pattern-matrix usefulness. A row is useful if it matches a value that none
+//! of the previous unguarded rows match. A final wildcard checks exhaustiveness.
+use crate::types::{Globals, tag};
+use shiki_syntax::*;
+use std::collections::HashSet;
+
+type Cell<'a> = Option<&'a Pattern>;
+type Row<'a> = Vec<Cell<'a>>;
+
+fn cell(p: &Pattern) -> Cell<'_> {
+    (!matches!(p.kind, PatKind::Wild | PatKind::Bind(_))).then_some(p)
+}
+
+fn same(a: &Pattern, b: &Pattern) -> bool {
+    match (&a.kind, &b.kind) {
+        (PatKind::Lit(x), PatKind::Lit(y)) => x == y,
+        (PatKind::Variant(x, _), PatKind::Variant(y, _)) => tag(&x.text) == tag(&y.text),
+        _ => false,
+    }
+}
+
+fn fields(p: &Pattern) -> &[Pattern] {
+    if let PatKind::Variant(_, args) = &p.kind {
+        args
+    } else {
+        &[]
+    }
+}
+
+// Replace a matching head by its payload patterns. A wildcard covers every payload.
+fn specialize<'a>(row: &Row<'a>, head: &Pattern) -> Option<Row<'a>> {
+    let mut result = match row[0] {
+        Some(p) if same(p, head) => fields(p).iter().map(cell).collect(),
+        Some(_) => return None,
+        None => vec![None; fields(head).len()],
+    };
+    result.extend_from_slice(&row[1..]);
+    Some(result)
+}
+
+fn complete(globals: &Globals, heads: &[&Pattern]) -> bool {
+    let Some(first) = heads.first() else {
+        return false;
+    };
+    match &first.kind {
+        PatKind::Lit(Literal::Bool(_)) => heads.len() == 2,
+        PatKind::Lit(Literal::Unit) => true,
+        PatKind::Variant(n, _) => heads.len() == globals.variant_count(tag(&n.text)),
+        _ => false,
+    }
+}
+
+fn useful(
+    globals: &Globals,
+    matrix: &[Row],
+    query: Row,
+    budget: &mut usize,
+    depth: usize,
+) -> Option<bool> {
+    *budget = budget.checked_sub(1)?;
+    if depth > 256 {
+        return None;
+    }
+    if matrix.is_empty() {
+        return Some(true);
+    }
+    if query.is_empty() || matrix.iter().any(|r| r.iter().all(Option::is_none)) {
+        return Some(false);
+    }
+    let mut heads = vec![];
+    if let Some(p) = query[0] {
+        heads.push(p);
+    } else {
+        // With a missing constructor, only wildcard rows can cover its values.
+        // The same rows also cover their tails for all other constructors.
+        let mut seen = HashSet::new();
+        for p in matrix.iter().filter_map(|r| r[0]) {
+            let key = match &p.kind {
+                PatKind::Variant(n, _) => tag(&n.text),
+                PatKind::Lit(Literal::Bool(true)) => "true",
+                PatKind::Lit(Literal::Bool(false)) => "false",
+                _ => "",
+            };
+            if seen.insert(key) {
+                heads.push(p);
+            }
+        }
+        if !complete(globals, &heads) {
+            let defaults: Vec<_> = matrix
+                .iter()
+                .filter(|r| r[0].is_none())
+                .map(|r| r[1..].to_vec())
+                .collect();
+            return useful(globals, &defaults, query[1..].to_vec(), budget, depth + 1);
+        }
+    }
+    for head in heads {
+        let rows: Vec<_> = matrix.iter().filter_map(|r| specialize(r, head)).collect();
+        if useful(globals, &rows, specialize(&query, head)?, budget, depth + 1)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+pub fn check(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
+    let mut rows = vec![];
+    let mut budget = 100_000;
+    let limit = || Diagnostic::new("SHK-M003", span, "pattern coverage analysis limit exceeded");
+    for arm in arms {
+        let row = vec![cell(&arm.pattern)];
+        if !useful(globals, &rows, row.clone(), &mut budget, 0).ok_or_else(limit)? {
+            return Err(Diagnostic::new(
+                "SHK-M002",
+                arm.pattern.span,
+                "unreachable match arm",
+            ));
+        }
+        if arm.guard.is_none() {
+            rows.push(row);
+        }
+    }
+    if useful(globals, &rows, vec![None], &mut budget, 0).ok_or_else(limit)? {
+        return Err(Diagnostic::new(
+            "SHK-M001",
+            span,
+            "non-exhaustive match; add a missing case or an unguarded wildcard",
+        ));
+    }
+    Ok(())
+}

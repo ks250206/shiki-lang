@@ -1,0 +1,2 @@
+// SHK-T005
+fn f(x: Option[Int]) -> Result[Int, String] { Ok(x?) }

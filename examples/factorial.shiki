@@ -1,0 +1,12 @@
+fn factorial(n: Int) -> Int {
+  if n <= 1 { 1 } else { n * factorial(n - 1) }
+}
+
+@test
+fn factorial_of_zero() {
+  assert factorial(0) == 1
+}
+
+fn main() effects { Console } {
+  println(factorial(10))
+}

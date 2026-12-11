@@ -1,0 +1,2 @@
+// SHK-N002
+fn same(a: Int, a: Int) -> Int { a }

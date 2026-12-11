@@ -1,0 +1,18 @@
+fn next(x: Result[Int, String]) -> Result[Int, String]
+  ensures match x { Ok(n) => result == Ok(n + 1), Err(e) => result == Err(e) }
+{
+  let n = x?
+  Ok(n + 1)
+}
+fn shadow(n: Int) -> Int
+  ensures result == n
+{
+  let old = n
+  let n = 0
+  return old;
+}
+fn main() effects { Console } {
+  println(next(Ok(41)))
+  println(next(Err("failed")))
+  println(shadow(42))
+}

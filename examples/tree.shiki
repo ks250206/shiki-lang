@@ -1,0 +1,19 @@
+struct Point { x: Int, y: Int }
+
+enum Tree {
+  Leaf(Point),
+  Branch(Tree, Tree),
+}
+
+fn sum_x(tree: Tree) -> Int {
+  match tree {
+    Leaf(p) => p.x,
+    Branch(l, r) => sum_x(l) + sum_x(r),
+  }
+}
+
+fn main() effects { Console } {
+  let a = Leaf(Point { x: 3, y: 4 })
+  let b = Leaf(Point { x: 5, y: 7 })
+  println(Branch(a, b) |> sum_x)
+}

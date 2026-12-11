@@ -1,0 +1,5 @@
+// SHK-N001
+fn f() -> Int {
+  let y = { let x = 1; x }
+  x + y
+}

@@ -1,0 +1,135 @@
+use shiki_interpreter::{Ty, check};
+use shiki_syntax::{Fallible, parse};
+
+fn run(source: &str) -> Fallible<String> {
+    let program = parse(source)?;
+    let mut out = vec![];
+    check(&program)?.run(&mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn traps_in_both_build_profiles() {
+    for (expr, code) in [
+        ("Int.MAX + 1", "SHK-R001"),
+        ("Int.MIN - 1", "SHK-R001"),
+        ("Int.MIN / -1", "SHK-R001"),
+        ("Int.MIN % -1", "SHK-R001"),
+        ("-Int.MIN", "SHK-R001"),
+        ("Int.MAX * 2", "SHK-R001"),
+        ("1 << 64", "SHK-R001"),
+        ("1 >> -1", "SHK-R001"),
+        ("42 / 0", "SHK-R002"),
+        ("42 % 0", "SHK-R002"),
+    ] {
+        let source = format!("fn main() {{ let x = {expr} }}");
+        let d = run(&source).unwrap_err();
+        assert_eq!(d.code, code);
+        assert_eq!(&source[d.span.start..d.span.end], expr);
+    }
+    assert_eq!(run("fn main() { main() }").unwrap_err().code, "SHK-R005");
+}
+
+#[test]
+fn checks_contracts_at_function_boundaries() {
+    let source = "fn f(n: Int) -> Int\nrequires n > 0\nensures result > n\n{ n }\n";
+    for (n, msg) in [(0, "precondition failed"), (1, "postcondition failed")] {
+        let program = format!("{source}fn main() {{ f({n}); }}");
+        let d = run(&program).unwrap_err();
+        assert_eq!(d.code, "SHK-R004");
+        assert_eq!(d.message, msg);
+    }
+    let early = "fn f(x: Option[Int]) -> Option[Int]\nensures result != None\n{ Some(x?) }\nfn main() { f(None); }";
+    assert_eq!(run(early).unwrap_err().message, "postcondition failed");
+    let effect = "fn f() effects { Console }\nrequires { println(1); true }\n{}";
+    assert_eq!(run(effect).unwrap_err().code, "SHK-E001");
+}
+
+#[test]
+fn unicode_and_line_endings() {
+    let s = "\u{feff}fn main() effects { Console } {\r\nlet cafe\u{301} = '\\u{5f0f}'\r\nprintln(café)\r\n}";
+    assert_eq!(run(s).unwrap(), "式\n");
+    let bad = "fn f() { let 変数 = 1; 変数 = 2 }";
+    let d = run(bad).unwrap_err();
+    assert_eq!(d.span.start, bad.rfind("変数").unwrap());
+    assert_eq!(&bad[d.span.start..d.span.end], "変数");
+}
+
+#[test]
+fn mutual_recursion_and_value_branches() {
+    let source = r#"
+        fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n-1) } }
+        fn even(n: Int) -> Bool { if n == 0 { return true } ; odd(n-1) }
+        fn main() effects { Console } {
+          println(if even(42) { "even" } else { "odd" })
+        }"#;
+    assert_eq!(run(source).unwrap(), "even\n");
+}
+
+#[test]
+fn nested_patterns_and_guards() {
+    let source = r#"
+        enum Pair { Both(Bool, Bool) }
+        fn classify(p: Pair) -> Int {
+          match p {
+            Both(true, a) if a => 1,
+            Pair.Both(true, _) => 2,
+            Both(false, true) => 3,
+            Both(false, false) => 4,
+          }
+        }
+        fn main() effects { Console } {
+          println(classify(Pair.Both(true, false)))
+          println(classify(Both(false, true)))
+        }"#;
+    assert_eq!(run(source).unwrap(), "2\n3\n");
+}
+
+#[test]
+fn solves_prelude_types_and_rejects_recursive_constraints() {
+    let program =
+        parse("fn f(b: Bool) -> Result[Int, String] { if b { Ok(42) } else { Err(\"no\") } }")
+            .unwrap();
+    let checked = check(&program).unwrap();
+    assert_eq!(
+        checked.type_at(program.functions[0].body.span),
+        Some(&Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)))
+    );
+    assert_eq!(
+        run("fn main() { let mut x = None; x = Some(x) }")
+            .unwrap_err()
+            .code,
+        "SHK-T001"
+    );
+}
+
+#[test]
+fn failed_assertion_fails_test_without_running_main() {
+    let program =
+        parse("@test fn bad() { assert false } fn main() effects { Console } { println(1) }")
+            .unwrap();
+    let mut output = vec![];
+    assert_eq!(
+        check(&program)
+            .unwrap()
+            .tests(&mut output)
+            .unwrap_err()
+            .code,
+        "SHK-R003"
+    );
+    assert!(output.is_empty());
+}
+
+#[test]
+fn deep_values_trap_before_recursive_drop_overflows() {
+    let source = "enum List { End, Next(List) }
+        fn main() {
+          let mut xs = End
+          let mut i = 0
+          while i < 10000 {
+            xs = Next(xs)
+            i += 1
+          }
+        }";
+    assert_eq!(run(source).unwrap_err().code, "SHK-R005");
+}

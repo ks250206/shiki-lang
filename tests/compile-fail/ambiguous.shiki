@@ -1,0 +1,2 @@
+// SHK-T003
+fn wrong() { let x = None }
