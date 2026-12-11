@@ -281,9 +281,22 @@ impl Checker<'_> {
         })
     }
 
+    fn field_type(&self, record: &str, field: &Name) -> Fallible<Ty> {
+        self.globals
+            .records
+            .get(record)
+            .and_then(|s| s.get(&field.text))
+            .cloned()
+            .ok_or_else(|| unknown(field))
+    }
+
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
         use Ty::{Array, Bool, Function, Int, Iterator};
         let ty = self.expr(base)?;
+        // A dotted call on a record applies the value stored in the field.
+        if let Ty::Named(record) = &ty {
+            return self.apply(name, self.field_type(record, name)?, args);
+        }
         let (params, result) = match (&ty, name.text.as_str()) {
             (Array(_), "len") => (vec![], Int),
             (Array(t), "get") => (vec![Int], Ty::Option(t.clone())),
@@ -495,12 +508,7 @@ impl Checker<'_> {
                 let Ty::Named(name) = ty else {
                     return Err(invalid(span, ".", &ty));
                 };
-                self.globals
-                    .records
-                    .get(&name)
-                    .and_then(|s| s.get(&field.text))
-                    .cloned()
-                    .ok_or_else(|| unknown(field))?
+                self.field_type(&name, field)?
             }
             Unary(op, v) => {
                 let t = self.expr(v)?;

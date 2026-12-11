@@ -210,3 +210,20 @@ fn arrays_keep_snapshots_across_many_updates() {
     }")
     .unwrap();
 }
+
+#[test]
+fn direct_field_calls_apply_the_stored_function_once() {
+    let src = "struct Ops { map: fn(Int) -> Int }
+        fn make(n: Int) -> Ops effects { Console } {
+            println(n)
+            Ops { map: fn(x: Int) { x + n } }
+        }
+        fn main() effects { Console } {
+            assert make(2).map(40) == 42
+            let ops = make(1)
+            assert ops.map(1) == (ops.map)(1)
+        }";
+    assert_eq!(run(src).unwrap(), "2\n1\n");
+    let bad = "struct Ops { f: Int } fn main() { let ops = Ops { f: 0 }; ops.f(1) }";
+    assert_eq!(run(bad).unwrap_err().code, "SHK-T001");
+}
