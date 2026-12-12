@@ -21,7 +21,7 @@ export default defineConfig({
       customCss: ['./src/styles/theme.css'],
       expressiveCode: { shiki: { langs: [shiki] } },
       sidebar: [
-        {label: 'はじめに', items: ['guide/why', 'guide/start', 'guide/rc', 'playground', 'guide/tools', 'guide/development', 'guide/lsp', 'guide/build', 'guide/assist']},
+        {label: 'はじめに', items: ['guide/why', 'guide/start', 'guide/rc', 'playground', 'guide/notebook', 'guide/tools', 'guide/development', 'guide/lsp', 'guide/build', 'guide/assist']},
         {label: '基本文法', items: ['guide/values', 'guide/text', 'guide/standard', 'guide/expressions', 'guide/functions', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts', 'guide/checked-records', 'guide/typestate', 'guide/proof', 'guide/kernel', 'guide/strict']},
         {label: '非同期処理と入出力', items: ['guide/async', 'guide/concurrency', 'guide/transfer', 'guide/files', 'guide/data-exchange', 'guide/formats', 'guide/daylight', 'guide/localization']},
         {label: '科学計算', items: ['guide/science', 'guide/linear', 'guide/autodiff', 'guide/tensor-grad', 'guide/neural', 'guide/data-science', 'guide/numerics', 'guide/classification', 'guide/images', 'guide/plot', 'guide/complex', 'guide/fft', 'guide/eis']},

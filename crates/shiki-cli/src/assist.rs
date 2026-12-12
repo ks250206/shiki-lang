@@ -1,4 +1,5 @@
-//! Shared, in-memory compiler tools. MCP never opens paths or evaluates code.
+//! In-memory compiler tools and notebook transport.
+use crate::notebook::{cells, diagnostic, modules, update};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 mod snapshot;
@@ -13,42 +14,9 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, String>;
-fn diagnostic(e: Diagnostic) -> String {
-    format!("{} at byte {}: {}", e.code, e.span.start, e.message)
-}
 fn revision(text: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(text))
 }
-type Modules = BTreeMap<String, String>;
-
-fn modules(msg: &Value) -> Result<Modules> {
-    msg.get("modules")
-        .map(|v| serde_json::from_value(v.clone()).map_err(|_| "invalid modules".to_string()))
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-fn cells(
-    book: &mut Notebook,
-    source: &str,
-    modules: Modules,
-    approved: BTreeSet<String>,
-) -> Result<Value> {
-    let cells=book.update_with_modules(source,modules,&approved).map_err(diagnostic)?.into_iter().map(|c|
-        json!({"name":c.name,"type":c.ty,"dependencies":c.dependencies,"status":c.state,"value":c.value,"stdout":c.output})
-    ).collect::<Vec<_>>();
-    Ok(json!({"schemaVersion":1,"cells":cells}))
-}
-fn update(book: &mut Notebook, msg: &Value) -> Result<Value> {
-    let source = msg["source"].as_str().ok_or("expected source")?;
-    let approved = msg
-        .get("approve")
-        .map(|v| serde_json::from_value(v.clone()).map_err(|_| "invalid approvals"))
-        .transpose()?
-        .unwrap_or_default();
-    cells(book, source, modules(msg)?, approved)
-}
-
 fn mcp(msg: Value, ready: &mut bool) -> Option<Value> {
     let id = msg.get("id")?;
     let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});

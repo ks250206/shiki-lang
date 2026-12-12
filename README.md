@@ -2,7 +2,7 @@
 
 **English** · [日本語](README.ja.md)
 
-[Official guide in Japanese](https://ks250206.github.io/shiki-lang/) · [Why Shiki? (Japanese)](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code and setup](https://ks250206.github.io/shiki-lang/guide/tools/)
+[Official guide in Japanese](https://ks250206.github.io/shiki-lang/) · [Why Shiki? (Japanese)](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [Notebook](https://ks250206.github.io/shiki-lang/playground/?example=notebook) · [VS Code and setup](https://ks250206.github.io/shiki-lang/guide/tools/)
 
 **Express. Compose. Compute. Prove.**
 

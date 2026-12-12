@@ -1,9 +1,8 @@
 //! Each cell is a checked, parameterless function. Edges are resolved symbols, not text matches.
 use super::*;
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeSet;
+#[cfg(not(target_family = "wasm"))]
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Notebook {
@@ -50,6 +49,7 @@ pub struct Cell {
     pub ty: String,
     pub dependencies: BTreeSet<String>,
     pub state: &'static str,
+    pub requires_approval: bool,
     pub output: String,
     pub value: Option<String>,
 }
@@ -191,6 +191,7 @@ impl Notebook {
         let mut values = Scope::new();
         let mut next = HashMap::new();
         let mut changed = BTreeSet::new();
+        #[cfg(not(target_family = "wasm"))]
         let policy = crate::Policy::default();
         for name in order {
             let sig = &checked.globals.functions[&name];
@@ -224,11 +225,13 @@ impl Notebook {
                 let mut vm = Vm {
                     globals: &checked.globals,
                     captures: &checked.captures,
+                    #[cfg(not(target_family = "wasm"))]
                     policy: &policy,
                     cells: Some(&values),
                     depth: 0,
                     measures: vec![],
                     out: &mut out,
+                    #[cfg(not(target_family = "wasm"))]
                     control: crate::host::Control {
                         deadline: Some(Instant::now() + Duration::from_secs(2)),
                         ..Default::default()
@@ -254,6 +257,7 @@ impl Notebook {
                 ty: sig.result.to_string(),
                 dependencies: deps.iter().map(|n| display(n)).collect(),
                 state,
+                requires_approval: !pure,
                 output: String::from_utf8_lossy(&out.0).into_owned(),
                 value: value.map(|v| v.to_string()),
             });

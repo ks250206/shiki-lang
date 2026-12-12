@@ -29,11 +29,9 @@ impl From<Diagnostic> for Exit {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 mod notebook;
 #[cfg(not(target_family = "wasm"))]
 mod tasks;
-#[cfg(not(target_family = "wasm"))]
 pub use notebook::{Cell, Notebook};
 
 #[cfg(not(target_family = "wasm"))]
@@ -139,7 +137,6 @@ impl Checked<'_> {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
             control,
-            #[cfg(not(target_family = "wasm"))]
             cells: None,
             captures: &self.captures,
             out,
@@ -170,7 +167,6 @@ impl Checked<'_> {
                 globals: &self.globals,
                 #[cfg(not(target_family = "wasm"))]
                 control: Default::default(),
-                #[cfg(not(target_family = "wasm"))]
                 cells: None,
                 captures: &self.captures,
                 out,
@@ -189,7 +185,6 @@ impl Checked<'_> {
 struct Vm<'a> {
     #[cfg(not(target_family = "wasm"))]
     control: crate::host::Control,
-    #[cfg(not(target_family = "wasm"))]
     cells: Option<&'a Scope>,
     #[cfg(not(target_family = "wasm"))]
     policy: &'a crate::Policy,
@@ -210,7 +205,6 @@ impl Vm<'_> {
                 "async execution needs the native interpreter",
             ));
         }
-        #[cfg(not(target_family = "wasm"))]
         if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
             return Ok(v.clone());
         }
@@ -787,7 +781,6 @@ impl Session {
             globals: &checked.globals,
             #[cfg(not(target_family = "wasm"))]
             control: Default::default(),
-            #[cfg(not(target_family = "wasm"))]
             cells: None,
             #[cfg(not(target_family = "wasm"))]
             policy: &crate::Policy::default(),

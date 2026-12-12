@@ -237,3 +237,49 @@ test('Why Shiki distinguishes dimension errors from a failing precondition', asy
   assert.equal((await run(zero, 'check')).code, 0)
   assert.match((await run(zero, 'run')).stderr, /SHK-R004/)
 })
+
+test('Notebook reuses pure cells, propagates edits and scopes approval to one update', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const update = await createNotebook(module)
+  const book = {[main]: source('notebook') + '\nfn next() effects { Console } { show() }'}
+  const run = async (...names) => {
+    const response = await update(book, names)
+    assert.equal(response.code, 0, response.stderr)
+    return Object.fromEntries(response.cells.map(c => [c.name,c]))
+  }
+  const first = await run()
+  assert.equal(first.answer.value, '42')
+  assert.deepEqual(first.answer.dependencies, ['base'])
+  assert.equal(first.show.status, 'approval_required')
+  assert.equal(first.next.status, 'blocked')
+  assert.equal(first.next.requiresApproval, true)
+  const approved = await run('show', 'next')
+  assert.equal(approved.answer.status, 'cached')
+  assert.equal(approved.show.stdout, '42\n')
+  assert.equal(approved.next.status, 'computed')
+  book[main] = book[main].replace('20','21')
+  const edited = await run()
+  assert.equal(edited.answer.status, 'computed')
+  assert.equal(edited.answer.value, '44')
+  assert.equal(edited.unrelated.status, 'cached')
+  assert.equal(edited.show.status, 'approval_required')
+  assert.equal(edited.show.stdout, '')
+  assert.match((await update({[main]:'fn x() -> Int { x() }'})).stderr, /cyclic/)
+  assert.equal((await run()).answer.status, 'cached')
+  assert.equal((await (await createNotebook(module))(book)).cells[0].status, 'computed')
+  await assert.rejects(update({[main]:'あ'.repeat(22000)}), /64 KiB/)
+})
+
+test('Notebook tracks module edits and supports interactive figures', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const {readPlot} = await import('../../crates/shiki-cli/src/plot.mjs')
+  const update = await createNotebook(module)
+  const files = {[main]:'import math.values as m\nfn x() -> Int { m.value() }',
+    'math/values.shiki':'pub fn value() -> Int { 4 }'}
+  assert.equal((await update(files)).cells[0].value, '4')
+  assert.equal((await update(files)).cells[0].status, 'cached')
+  files['math/values.shiki'] = 'pub fn value() -> Int { 8 }'
+  assert.equal((await update(files)).cells[0].value, '8')
+  const plot = await update({[main]: source('plot/notebook')})
+  assert.equal(readPlot(plot.cells[0].value).title, '測定値の分布')
+})

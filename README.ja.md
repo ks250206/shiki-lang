@@ -2,7 +2,7 @@
 
 [English](README.md) · **日本語**
 
-[公式ガイド](https://ks250206.github.io/shiki-lang/) · [なぜ Shiki？](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code 拡張](https://ks250206.github.io/shiki-lang/guide/tools/)
+[公式ガイド](https://ks250206.github.io/shiki-lang/) · [なぜ Shiki？](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [Notebook](https://ks250206.github.io/shiki-lang/playground/?example=notebook) · [VS Code 拡張](https://ks250206.github.io/shiki-lang/guide/tools/)
 
 Shiki は科学・工学・検証可能な計算のための、静的型付きで式を中心とする実験的な汎用言語です。MoonBit、Lean 4、Dafny や科学技術計算向け言語を参考にしています。
 

@@ -15,6 +15,7 @@ mod interop;
 mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
+mod notebook;
 #[cfg(not(target_family = "wasm"))]
 mod prove;
 #[cfg(not(target_family = "wasm"))]
