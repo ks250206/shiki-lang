@@ -5,7 +5,7 @@ import subprocess
 
 def docs_only(event, paths):
     return event == "pull_request" and bool(paths) and all(
-        path in {b"README.md", b"SECURITY.md"} or
+        path in {b"README.md", b"README.ja.md", b"SECURITY.md"} or
         (path.startswith(b"docs/src/content/docs/") and path.endswith((b".md", b".mdx")))
         for path in paths
     )

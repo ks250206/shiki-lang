@@ -1,0 +1,167 @@
+# Shiki（式）
+
+[English](README.md) · **日本語**
+
+[公式ガイド](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code 拡張](https://ks250206.github.io/shiki-lang/guide/tools/)
+
+Shiki は科学・工学・検証可能な計算のための、静的型付きで式を中心とする実験的な汎用言語です。MoonBit、Lean 4、Dafny や科学技術計算向け言語を参考にしています。
+
+## まず動かす
+
+[1.16.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+
+~~~shiki
+fn main() effects { Console } {
+  println("Hello, Shiki!")
+}
+~~~
+
+ソースから試すには安定版 Rust、Cargo と C ツールチェーンを用意し、リポジトリのルートで次を実行します。
+
+~~~sh
+cargo run --locked -- run examples/hello.shiki
+cargo run --locked -- run examples/factorial.shiki
+cargo run --locked -- test examples/factorial.shiki
+cargo install --locked --path crates/shiki-cli
+~~~
+
+最初の例は `Hello, Shiki!`、次の例は `3628800` を表示します。3行目は独立した `@test` 関数を実行します。
+
+## 言語の設計
+
+[言語仕様書](SPECIFICATION.md) に沿い、型・証明・AI 連携・科学計算・Wasm の5分野を重視します。既定で値を不変にし、型と次元を検査し、入出力などの副作用を宣言します。[Edition 2026](specification/edition-2026.md) は移植可能なコアを定めます。[互換性の方針](specification/0013-compatibility.md)と[検証結果](https://ks250206.github.io/shiki-lang/reference/compatibility/)を公開しています。
+
+## AI と科学計算
+
+[ロードマップ](https://ks250206.github.io/shiki-lang/reference/roadmap/)に実装範囲と課題をまとめています。表のファイルは `shiki run` に渡せます。
+
+| ガイド | 実行例 |
+| --- | --- |
+| [逆モードで勾配を計算する](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/autodiff/main.shiki` |
+| [行列積を微分する](https://ks250206.github.io/shiki-lang/guide/tensor-grad/) | `examples/tensor_grad.shiki` |
+| [2層ネットワークを学習して再読込する](https://ks250206.github.io/shiki-lang/guide/neural/) | `examples/neural/main.shiki` |
+| [数値積分と常微分方程式](https://ks250206.github.io/shiki-lang/guide/numerics/) | `examples/numerics.shiki` |
+| [回帰と交差検証](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/classification.shiki` |
+| [型付きTOML・YAML変換](https://ks250206.github.io/shiki-lang/guide/formats/) | `examples/formats.shiki` |
+| [夏時間の重複を扱う](https://ks250206.github.io/shiki-lang/guide/daylight/) | `examples/daylight.shiki` |
+| [測定レポートの国際化](https://ks250206.github.io/shiki-lang/guide/localization/) | `examples/localization.shiki` |
+| [画像の読み込み・加工・正規化](https://ks250206.github.io/shiki-lang/guide/images/) | `examples/images.shiki` |
+| [測定値と残差を描く](https://ks250206.github.io/shiki-lang/guide/plot/) | `examples/plot/main.shiki` |
+
+ニューラルネットワークの例では Adam で XOR を学習します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
+
+[単位とテンソル](https://ks250206.github.io/shiki-lang/guide/science/) · [インピーダンス解析](https://ks250206.github.io/shiki-lang/guide/eis/) · [FFT](https://ks250206.github.io/shiki-lang/guide/fft/) · [最小二乗法](https://ks250206.github.io/shiki-lang/guide/linear/) · [型状態](https://ks250206.github.io/shiki-lang/guide/typestate/) · [CSVとJSON](https://ks250206.github.io/shiki-lang/guide/data-exchange/)
+
+## 対応状況
+
+各項目の対象は [Edition 2026](specification/edition-2026.md) と[個別の設計記録](specification/)で定めます。機能名から検査コードを開けます。
+
+- `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
+- `partial` でも記載した範囲は使えます。右端に対応済みとするために残る課題を示します。[判定基準](specification/support.json)は実装・試験とともにレビューし、CI の成功だけで自動昇格させません。
+
+<!-- capabilities:start -->
+| 機能 | 状態 | 利用できる範囲 | 検証済みの内容 / 残る課題 |
+| --- | --- | --- | --- |
+| [構文解析](crates/shiki-syntax/tests/parser.rs) | `partial` | UTF-8・無損失CST・Unicode識別子・バイト位置 | 複数の構文エラーから復帰する |
+| [型](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 基本型・局所型推論 | 未対応のビット幅の数値型を検査する |
+| [Edition 2026](crates/shiki-cli/tests/compatibility.rs) | `partial` | 規範文法・組み込みAPI・互換性検査・旧版の移行 | リリースに向けた独立レビューを終える |
+| [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode文字とバイト数・行・結合・相対パス・数値変換・検査付き整数演算 | Unicodeとオーバーフローの結果を独立計算と照合 |
+| [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック・分岐・反復・再帰・代入・パイプ・制御移動 | 評価順・早期終了・トラップを検査 |
+| [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否を検査 |
+| [実行時処理](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 非循環の共有値・整数演算の検査・明示的な副作用 | 循環参照を含む値の回収を検証する |
+| [型状態](crates/shiki-interpreter/tests/affine.rs) | `partial` | 公称型とアフィンな構造体・分岐をまたぐ移動検査 | 利用者定義のコンテナ内の移動を検査する |
+| [契約](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・構造体の検査 | 総称データの契約を検証する |
+| [静的検証](crates/shiki-cli/tests/proof.rs) | `partial` | Z3で整数・真偽値・添字・呼び出し契約を検証し、反例と時間切れを報告 | 代数的データ型を検証対象に含める |
+| [開発ツール](crates/shiki-cli/tests/tooling.rs) | `partial` | CLI・JSON診断・整形・REPL・LSP・VS Code拡張 | 独立した診断をまとめて報告する |
+| [総称関数](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 型引数推論・純粋な関数型・不変のクロージャ | 関数の型引数を明示できるようにする |
+| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 同種の要素・長さ・境界検査・値更新・追加・部分列・整列・zip | 更新前の値の保持と範囲外の拒否を検査 |
+| [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価・絞り込み・短絡検索・畳み込み・try_fold | 短絡評価・空入力・コールバック型を検査 |
+| [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
+| [トレイト](crates/shiki-interpreter/tests/packages.rs) | `partial` | 構造体と列挙型のメソッド・明示的な実装・型引数ごとに1制約 | 型引数ごとの複数制約を検査する |
+| [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザ内のWasmで整形・型検査・実行 | ブラウザ用の実行例と診断を検査 |
+| [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 整数・真偽値・文字・文字列キーの値更新・検索・反復 | キーの一意性・値の保持・不正なキーを検査 |
+| [パッケージ](crates/shiki-cli/tests/distribution.rs) | `partial` | ローカル・ディレクトリレジストリ・版管理・固定・オフライン・SBOM | リモートレジストリの配布元を検証する |
+| [プロファイル](crates/shiki-cli/tests/distribution.rs) | `partial` | インタプリタの読み込み・検査・実行時間・関数別の時間と回数 | 時間とともにメモリ割り当ても計測する |
+| [総称データ型](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 構造体と列挙型の型引数・タプル・分解束縛 | 総称型へのimplを検査する |
+| [コード生成](crates/shiki-cli/tests/backends.rs) | `partial` | MIR・ホスト実行形式・WASI・Node.js・ABI 3・SHA-256 | 純粋な標準モジュールを3環境で実行する |
+| [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | 型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理 | 往復変換と壊れた入力の拒否を検査 |
+| [科学計算](crates/shiki-cli/tests/science.rs) | `partial` | SI単位付き実数と複素数・接頭辞・形状付きテンソル・行列積・縮約・CSV | BF16などの追加精度を検証する |
+| [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `partial` | F64・配列・形状固定テンソルの1階逆モード・勾配停止 | 2階微分と混合偏微分を検証する |
+| [可視化](crates/shiki-cli/tests/plot.rs) | `partial` | 単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG | 対話表示の拡大と書き出しの検査を自動化する |
+| [画像処理](crates/shiki-cli/tests/images.rs) | `partial` | 上限付きPNG・JPEG・RGB8の切り抜き・リサイズ・灰色化・畳み込み・HWC・権限付きI/O | 純粋な画像処理を3環境で照合する |
+| [データ形式と日時](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | 型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・Clock・日英表示 | 変換と暦計算を3環境で照合する |
+| [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | 全結合層・最適化・補間・積分・常微分方程式・疎行列・単回帰・二値分類 | 複数特徴量と多クラスの学習を検査する |
+| [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPUのF32・F64連立方程式・列ピボット付きQR最小二乗・複数右辺 | 残差・ランク不足・形状エラーを検査 |
+| [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保持する基数2のFFTと逆変換・片側スペクトル・Hann窓 | 直接DFTとの照合と不正な長さの拒否を検査 |
+| [インピーダンス解析](crates/shiki-cli/tests/eis.rs) | `supported` | Nyquist・Bodeデータ・単一RCの推定・複素残差 | 合成スペクトルと不正入力を検査 |
+| [証明カーネル](crates/shiki-cli/tests/kernel.rs) | `partial` | 自然数の等式・タクティクス・公理追跡・証明項の再検査と消去 | より広い依存型の範囲を検証する |
+| [モデル検査](crates/shiki-cli/tests/kernel.rs) | `partial` | 有限グラフの到達可能性・デッドロック・最短反例 | 到達可能性を超える時相的な性質を検査する |
+| [開発支援](crates/shiki-cli/tests/assist.rs) | `partial` | 型付き穴・変更の事前検査・MCP・LSP参照検索・穴の補完 | 複数ファイルにまたがる編集を検査する |
+| [ノートブック](crates/shiki-cli/tests/assist.rs) | `partial` | 関数セルの依存追跡・更新ごとのConsole承認 | インポート先の変更による再計算を検証する |
+| [AI連携](crates/shiki-interpreter/tests/ai.rs) | `partial` | ローカルチャット・整数のJSON Schemaと応答検査 | 整数以外の構造化応答も検査する |
+| [非同期処理](crates/shiki-interpreter/tests/async.rs) | `partial` | ホスト側のawait・ペア実行・期限・協調キャンセル | 3個以上のタスクのキャンセルを検証する |
+| [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `partial` | 引数・標準入出力・ファイル・通信・SQLite・プロセス・C・WITの権限 | 構造化したRPCとSQLの結果を検証する |
+| [計算カーネル](crates/shiki-cli/tests/science.rs) | `partial` | CPUのSSE2とスカラー・GPUのF32加減乗と行列積の順伝播と逆伝播 | 対応機器でF64精度を検査する |
+<!-- capabilities:end -->
+
+## CLI とコード生成
+
+`shiki check FILE` でインポートを含めて型検査し、`shiki run FILE` で引数なしの main を呼び出します。`shiki test FILE` はテストを実行し、最初の失敗で停止します。`shiki doctor --format json` で[対応表の元データ](capabilities.json)を読めます。[診断](specification/diagnostic.schema.json)には元の UTF-8 のバイト位置が入ります。終了コードは成功が 0、診断が 1、使い方の誤りが 2 です。
+
+標準の実行先はインタプリタです。[単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/)では型検査済み関数を Rust に変換し、rustc と LLVM を使います。Wasm には Node.js 24 も用意します。
+
+~~~sh
+rustup target add wasm32-wasip1
+shiki run examples/hello.shiki --target wasm
+shiki build examples/hello.shiki --target native -o hello
+shiki build examples/hello.shiki --target mir -o hello.mir
+~~~
+
+## 検証とホスト連携
+
+- [契約](https://ks250206.github.io/shiki-lang/guide/proof/)は実行時に検査します。Z3 を用意すると `shiki prove examples/verified.shiki` で整数ループの証明を試せます。[検証の前提](specification/0007-verification.md)も確認してください。
+- `shiki kernel examples/equality.shiki` は Z3 なしで自然数の等式を検査します。`shiki model examples/workflow.json` は有限グラフを探索します。
+- [開発支援](https://ks250206.github.io/shiki-lang/guide/assist/)では型付き穴や MCP を利用できます。[非同期処理](https://ks250206.github.io/shiki-lang/guide/async/)ではホストへのアクセスに権限を明示します。
+- `shiki new demo` でアプリ、`shiki new numbers --lib` でライブラリを作成できます。`demo` 内で `shiki add numbers --path ../numbers` を実行すると依存を追加できます。
+
+## 日本語ガイド
+
+[最初のプログラム](https://ks250206.github.io/shiki-lang/guide/start/) · [文法早見表](https://ks250206.github.io/shiki-lang/reference/syntax/) · [コマンドと診断](https://ks250206.github.io/shiki-lang/reference/cli/)
+
+[モジュールと公開範囲](https://ks250206.github.io/shiki-lang/next/modules/) · [トレイトとメソッド](https://ks250206.github.io/shiki-lang/next/traits/) · [Map・Set と for](https://ks250206.github.io/shiki-lang/next/collections/) · [ローカルパッケージ](https://ks250206.github.io/shiki-lang/next/packages/)
+
+[文字列と安全な整数演算](https://ks250206.github.io/shiki-lang/guide/text/) · [互換性と試験結果](https://ks250206.github.io/shiki-lang/reference/compatibility/)
+
+[依存の固定とオフライン実行](https://ks250206.github.io/shiki-lang/guide/distribution/) · [実行時間の測定と ABI](https://ks250206.github.io/shiki-lang/guide/profile/)
+
+[Starlight 公式ガイド](https://ks250206.github.io/shiki-lang/)では、ブラウザでコードを整形・型検査・実行できます。手元で試すなら `shiki repl`、ファイルを整形するなら `shiki fmt hello.shiki` を使います。[VS Code 拡張の設定手順](https://ks250206.github.io/shiki-lang/guide/tools/)も用意しています。
+
+### ガイドをローカルで開く
+
+Rust と Node.js 24、npm を用意して次のコマンドを実行します。
+
+~~~sh
+rustup target add wasm32-wasip1
+cd docs
+npm ci
+npm run dev
+~~~
+
+起動時に表示された URL の `/playground/` を開いてください。静的サイトは `npm run build` で `docs/dist` に生成されます。ビルド後の `npm test` で WebAssembly 版、掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。`main` の CI が通ると、GitHub Actions がガイドと VSIX を GitHub Pages の `/shiki-lang/` に公開します。
+
+## 開発とテスト
+
+~~~sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --locked --release
+cargo test --locked --test backends --test distribution -- --ignored
+cargo test --locked --test proof -- --ignored
+cargo run --locked -- fmt --check examples tests/conformance
+python3 scripts/update_readme.py
+~~~
+
+対応状況を変更する際は `capabilities.json` と `specification/support.json` を更新し、日英両方の表を再生成してください。Lean を導入後に `(cd formal && lake build)` で[形式モデル](formal/Shiki.lean)も検査できます。Rust 実装との同値性は未証明です。
+
+本プロジェクトは同名のシンタックスハイライターとは無関係です。[ライセンス](LICENSE)

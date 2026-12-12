@@ -1,6 +1,8 @@
 # Shiki（式）
 
-[**公式ガイド**](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code 拡張・開発環境](https://ks250206.github.io/shiki-lang/guide/tools/)
+**English** · [日本語](README.ja.md)
+
+[Official guide in Japanese](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code and setup](https://ks250206.github.io/shiki-lang/guide/tools/)
 
 **Express. Compose. Compute. Prove.**
 
@@ -78,30 +80,9 @@ fn main() effects { Console } {
 }
 ~~~
 
-## 日本語ガイド
+## Guide development
 
-[最初のプログラム](https://ks250206.github.io/shiki-lang/guide/start/) · [文法早見表](https://ks250206.github.io/shiki-lang/reference/syntax/) · [コマンドと診断](https://ks250206.github.io/shiki-lang/reference/cli/)
-
-[モジュールと公開範囲](https://ks250206.github.io/shiki-lang/next/modules/) · [トレイトとメソッド](https://ks250206.github.io/shiki-lang/next/traits/) · [Map・Set と for](https://ks250206.github.io/shiki-lang/next/collections/) · [ローカルパッケージ](https://ks250206.github.io/shiki-lang/next/packages/)
-
-[文字列と安全な整数演算](https://ks250206.github.io/shiki-lang/guide/text/) · [互換性と試験結果](https://ks250206.github.io/shiki-lang/reference/compatibility/)
-
-[依存の固定とオフライン実行](https://ks250206.github.io/shiki-lang/guide/distribution/) · [実行時間の測定と ABI](https://ks250206.github.io/shiki-lang/guide/profile/)
-
-[Starlight 公式ガイド](https://ks250206.github.io/shiki-lang/)では、ブラウザでコードを整形・型検査・実行できます。手元で試すなら `shiki repl`、ファイルを整形するなら `shiki fmt hello.shiki` を使います。[VS Code 拡張の設定手順](https://ks250206.github.io/shiki-lang/guide/tools/)も用意しています。
-
-### ガイドをローカルで開く
-
-Rust と Node.js 24、npm を用意して次のコマンドを実行します。
-
-~~~sh
-rustup target add wasm32-wasip1
-cd docs
-npm ci
-npm run dev
-~~~
-
-起動時に表示された URL の `/playground/` を開いてください。静的サイトは `npm run build` で `docs/dist` に生成されます。ビルド後の `npm test` で WebAssembly 版、掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。`main` の CI が通ると、GitHub Actions がガイドと VSIX を GitHub Pages の `/shiki-lang/` に公開します。
+With Rust, Node.js 24 and npm, add the `wasm32-wasip1` target, then run `npm ci` and `npm run dev` in `docs/`. The command `npm run build` generates `docs/dist/`. Run `npm test` after building. CI publishes the guide and extension on GitHub Pages.
 
 ## Design pillars
 
@@ -113,7 +94,7 @@ npm run dev
 
 ## Specification
 
-[**Shiki Language Specification / 言語仕様書**](SPECIFICATION.md)
+[**Shiki Language Specification (Japanese)**](SPECIFICATION.md)
 
 The specification covers syntax, types, semantics, memory management, effects, concurrency, formal verification, scientific computing, standard libraries, AI integration, compilation, tooling, package management, and implementation milestones.
 
@@ -135,53 +116,54 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The current development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The scope of each row follows [Edition 2026](specification/edition-2026.md) and the [design records](specification/). Select a feature to inspect its tests.
 
-Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
+- `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
+- `partial` means the listed subset is available. The last column identifies work still required for support. Each change to these [review criteria](specification/support.json) goes through review with the implementation and tests. Green CI alone never changes a status.
 
 <!-- capabilities:start -->
-| Feature | Status | Supported subset |
-| --- | --- | --- |
-| Frontend | partial | UTF-8 sources, lossless CST, Unicode names, byte spans |
-| Types | partial | Unit, Never, Bool, Int (I64), F64, Char, String, local inference |
-| Edition 2026 | partial | Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration |
-| Text and checked arithmetic | partial | Unicode scalar access and UTF-8 length, lines, join, relative paths, finite F64 parsing, decimal formatting, checked Int operations and Option/Result methods |
-| Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue |
-| Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
-| Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit effects |
-| Typestate | partial | Nominal scalar newtypes and module-owned affine records with branch-aware moves through tuples, Option and Result |
-| Contracts | partial | Runtime assertions, requires, ensures, loop invariants, decreases, scalar refinements and checked record constructors |
-| Verification | partial | Z3 for annotated Int/Bool functions, immutable array bounds, direct call contracts, counterexamples and timeouts |
-| Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
-| Generics | partial | Inferred function type arguments, pure function types and immutable closures |
-| Array | partial | Homogeneous values, len, is_empty, get, first, last, checked indexing, value updates, push, slice, sorted and zip |
-| Iterator | partial | Lazy ranges and pipelines, filter_map, skip/take predicates, short-circuit search, count, reduce, fold and fallible try_fold |
-| Modules | partial | Local dotted imports and aliases, pub declarations, fields and methods |
-| Traits | partial | Struct and enum methods, explicit impls, one trait bound per type parameter |
-| Playground | partial | In-browser formatting, check and run using the interpreter compiled to WebAssembly |
-| Map and Set | partial | Value updates, lookup and iteration with Int, Bool, Char or String keys |
-| Packages | partial | Native CLI scaffolding, path and directory registry dependencies, SemVer, locked/offline and CycloneDX SBOM |
-| Profiling | partial | Interpreter load, check, run and per-function inclusive time and calls |
-| User-defined generic data types | partial | Struct and enum type parameters with inferred constructors, tuple types, projections and pattern bindings |
-| Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records |
-| Data exchange | partial | Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets |
-| Science | partial | Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
-| Automatic differentiation | partial | First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math |
-| Plotting | partial | Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export |
-| Images | partial | Bounded PNG/JPEG codecs, RGB8 crop, nearest-neighbor resize, grayscale, 3x3 convolution and HWC tensor inputs, policy-controlled byte I/O |
-| Data and time | partial | Typed TOML/YAML, pure codec adapters, RFC 3339 milliseconds, bundled IANA zones, Clock effect, Japanese and English localization in the interpreter |
-| Scientific modules | partial | Pure Shiki modules std.nn (dense, dropout, SGD, Adam, checkpoints), std.numeric (interpolation, Simpson, RK4, minimization, CSR), std.ml (univariate regression, binary classification and validation) |
-| Linear algebra | partial | Shape-checked F32/F64 dense square solves and full-column-rank least squares, vector or multiple right-hand sides, column-pivoted QR on CPU |
-| Signal processing | partial | Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window |
-| EIS | partial | Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals |
-| Proof kernel | partial | Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure |
-| Model checking | partial | Finite reachability and deadlock checks with shortest counterexamples |
-| Developer assistance | partial | Typed holes, checked patch previews, stdio MCP, LSP references and Playground hole filling |
-| Notebook | partial | Dependency tracking for function cells with per-update Console approvals |
-| AI | partial | Local chat completions with integer JSON Schema and independent output validation |
-| Async | partial | Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter |
-| Host | partial | CLI arguments, opt-in stdin, stderr, directory-scoped UTF-8 file access and explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT |
-| Kernels | partial | SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply and forward/reverse matmul, seeded error reports |
+| Feature | Status | Available scope | Verified behavior / remaining work |
+| --- | --- | --- | --- |
+| [Frontend](crates/shiki-syntax/tests/parser.rs) | `partial` | UTF-8 sources, lossless CST, Unicode names, byte spans | Recover after multiple syntax errors |
+| [Types](crates/shiki-interpreter/tests/semantics.rs) | `partial` | Unit, Never, Bool, Int (I64), F64, Char, String, local inference | Check the remaining numeric widths |
+| [Edition 2026](crates/shiki-cli/tests/compatibility.rs) | `partial` | Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration | Complete the independent release review |
+| [Text and checked arithmetic](scripts/conformance.py) | `supported` | Unicode scalar access and UTF-8 length, lines, join, relative paths, finite F64 parsing, decimal formatting, checked Int operations and Option/Result methods | Check Unicode and overflow results against independent values |
+| [Expressions](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue | Check evaluation order, early exits and traps |
+| [Data](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Structs, positional enums, guarded and nested match, Option, Result, ? | Exercise nested matches and reject missing cases |
+| [Runtime](crates/shiki-interpreter/tests/semantics.rs) | `partial` | Acyclic shared values, checked Int arithmetic, explicit effects | Verify reclamation of cyclic values |
+| [Typestate](crates/shiki-interpreter/tests/affine.rs) | `partial` | Nominal scalar newtypes and module-owned affine records with branch-aware moves through tuples, Option and Result | Check moves in user-defined containers |
+| [Contracts](crates/shiki-interpreter/tests/semantics.rs) | `partial` | Runtime assertions, requires, ensures, loop invariants, decreases, scalar refinements and checked record constructors | Cover contracts on generic data |
+| [Verification](crates/shiki-cli/tests/proof.rs) | `partial` | Z3 for annotated Int/Bool functions, immutable array bounds, direct call contracts, counterexamples and timeouts | Extend verification to algebraic data |
+| [Tooling](crates/shiki-cli/tests/tooling.rs) | `partial` | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension | Report multiple independent diagnostics |
+| [Generics](crates/shiki-interpreter/tests/semantics.rs) | `partial` | Inferred function type arguments, pure function types and immutable closures | Support explicit function type arguments |
+| [Array](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Homogeneous values, len, is_empty, get, first, last, checked indexing, value updates, push, slice, sorted and zip | Preserve snapshots and reject invalid indexing |
+| [Iterator](crates/shiki-interpreter/tests/iterators.rs) | `supported` | Lazy ranges and pipelines, filter_map, skip/take predicates, short-circuit search, count, reduce, fold and fallible try_fold | Check short circuits, empty inputs and callback types |
+| [Modules](crates/shiki-interpreter/tests/packages.rs) | `supported` | Local dotted imports and aliases, pub declarations, fields and methods | Check imports and reject visibility violations |
+| [Traits](crates/shiki-interpreter/tests/packages.rs) | `partial` | Struct and enum methods, explicit impls, one trait bound per type parameter | Check multiple bounds per parameter |
+| [Playground](docs/scripts/runner.test.mjs) | `supported` | In-browser formatting, check and run using the interpreter compiled to WebAssembly | Run browser examples and check diagnostics |
+| [Map and Set](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Value updates, lookup and iteration with Int, Bool, Char or String keys | Check key uniqueness, snapshots and invalid keys |
+| [Packages](crates/shiki-cli/tests/distribution.rs) | `partial` | Native CLI scaffolding, path and directory registry dependencies, SemVer, locked/offline and CycloneDX SBOM | Verify remote registry provenance |
+| [Profiling](crates/shiki-cli/tests/distribution.rs) | `partial` | Interpreter load, check, run and per-function inclusive time and calls | Report allocations alongside timings |
+| [User-defined generic data types](crates/shiki-interpreter/tests/semantics.rs) | `partial` | Struct and enum type parameters with inferred constructors, tuple types, projections and pattern bindings | Type-check impls on generic types |
+| [Backends](crates/shiki-cli/tests/backends.rs) | `partial` | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records | Run pure standard modules on all three targets |
+| [Data exchange](crates/shiki-interpreter/tests/codecs.rs) | `supported` | Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets | Round-trip valid data and reject malformed inputs |
+| [Science](crates/shiki-cli/tests/science.rs) | `partial` | Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV | Verify additional dtypes such as BF16 |
+| [Automatic differentiation](crates/shiki-interpreter/tests/autodiff.rs) | `partial` | First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math | Verify second derivatives and mixed partials |
+| [Plotting](crates/shiki-cli/tests/plot.rs) | `partial` | Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export | Automate interactive zoom and export checks |
+| [Images](crates/shiki-cli/tests/images.rs) | `partial` | Bounded PNG/JPEG codecs, RGB8 crop, nearest-neighbor resize, grayscale, 3x3 convolution and HWC tensor inputs, policy-controlled byte I/O | Compare pure image operations across targets |
+| [Data and time](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | Typed TOML/YAML, pure codec adapters, RFC 3339 milliseconds, bundled IANA zones, Clock effect, Japanese and English localization in the interpreter | Compare codecs and civil time across targets |
+| [Scientific modules](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | Pure Shiki modules std.nn (dense, dropout, SGD, Adam, checkpoints), std.numeric (interpolation, Simpson, RK4, minimization, CSR), std.ml (univariate regression, binary classification and validation) | Test multiple features and classes |
+| [Linear algebra](crates/shiki-interpreter/tests/linear.rs) | `supported` | Shape-checked F32/F64 dense square solves and full-column-rank least squares, vector or multiple right-hand sides, column-pivoted QR on CPU | Check residuals, rank deficiency and shape errors |
+| [Signal processing](crates/shiki-interpreter/tests/fft.rs) | `supported` | Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window | Compare with direct DFT and reject invalid lengths |
+| [EIS](crates/shiki-cli/tests/eis.rs) | `supported` | Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals | Check synthetic spectra and invalid inputs |
+| [Proof kernel](crates/shiki-cli/tests/kernel.rs) | `partial` | Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure | Validate a broader dependent fragment |
+| [Model checking](crates/shiki-cli/tests/kernel.rs) | `partial` | Finite reachability and deadlock checks with shortest counterexamples | Check temporal properties beyond reachability |
+| [Developer assistance](crates/shiki-cli/tests/assist.rs) | `partial` | Typed holes, checked patch previews, stdio MCP, LSP references and Playground hole filling | Validate edits spanning multiple files |
+| [Notebook](crates/shiki-cli/tests/assist.rs) | `partial` | Dependency tracking for function cells with per-update Console approvals | Verify invalidation across imported modules |
+| [AI](crates/shiki-interpreter/tests/ai.rs) | `partial` | Local chat completions with integer JSON Schema and independent output validation | Check structured schema types beyond integers |
+| [Async](crates/shiki-interpreter/tests/async.rs) | `partial` | Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter | Verify cancellation for larger task groups |
+| [Host](crates/shiki-interpreter/tests/async.rs) | `partial` | CLI arguments, opt-in stdin, stderr, directory-scoped UTF-8 file access and explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT | Validate structured RPC and SQL results |
+| [Kernels](crates/shiki-cli/tests/science.rs) | `partial` | SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply and forward/reverse matmul, seeded error reports | Check F64 precision on supported adapters |
 <!-- capabilities:end -->
 
 ## CLI
@@ -207,7 +189,7 @@ shiki build examples/hello.shiki --target native -o hello
 shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
 
-The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [ビルドと実行](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
+The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [Building and running](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
 
 ## Proof kernel and finite models
 
@@ -223,7 +205,7 @@ Run `shiki run examples/async.shiki` to see the default denial. Then run `shiki 
 
 ## Scientific computing
 
-[単位・テンソル・科学データ](https://ks250206.github.io/shiki-lang/guide/science/) · [ブラウザで試す](https://ks250206.github.io/shiki-lang/playground/?example=science)
+[Units, tensors and scientific data](https://ks250206.github.io/shiki-lang/guide/science/) · [Try in the browser](https://ks250206.github.io/shiki-lang/playground/?example=science)
 
 ~~~sh
 cargo run --locked -- run examples/science.shiki
@@ -270,7 +252,7 @@ cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py
 ~~~
 
-Edit `capabilities.json` and regenerate the status table when support changes. CI checks the table and runs the examples, golden outputs and compile-fail fixtures. With Lean installed via elan, `(cd formal && lake build)` checks [a simply typed lambda calculus](formal/Shiki.lean). The model includes progress, equality derivations, erasure and an invariant theorem for reachable states. Equivalence to the Rust implementation remains open.
+Edit `capabilities.json` and `specification/support.json` together and regenerate both README tables when support changes. CI checks the table and runs the examples, golden outputs and compile-fail fixtures. With Lean installed via elan, `(cd formal && lake build)` checks [a simply typed lambda calculus](formal/Shiki.lean). The model includes progress, equality derivations, erasure and an invariant theorem for reachable states. Equivalence to the Rust implementation remains open.
 
 Shiki is unrelated to the existing Shiki syntax highlighter.
 
