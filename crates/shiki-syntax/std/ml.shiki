@@ -760,26 +760,26 @@ pub fn decode_model(text: String) -> Result[Model, String] {
 }
 
 // Named configuration structs (ADR 0067) to replace consecutive same-type parameters.
+// `k` >= 2 folds, 0 <= `index` < k; shuffles deterministically with `seed` (Park-Miller LCG).
 pub struct FoldOptions {
   pub k: Int,
   pub index: Int,
   pub seed: Int,
-  invariant k >= 2 && index >= 0 && index < k
 }
 
 pub fn fold_with(n: Int, opts: FoldOptions) -> Result[Split, String] {
   fold(n, opts.k, opts.index, opts.seed)
 }
 
+// Gradient-descent training options: `rate > 0`, `steps >= 1`, `tolerance >= 0`.
 pub struct TrainOptions {
   pub rate: F64,
   pub steps: Int,
   pub tolerance: F64,
-  invariant rate.is_finite() && rate > 0.0 && steps >= 1 && tolerance.is_finite() && tolerance >= 0.0
 }
 
-pub fn default_train_options() -> Result[TrainOptions, String] {
-  TrainOptions.try_from(0.1, 200, 0.0)
+pub fn default_train_options() -> TrainOptions {
+  TrainOptions { rate: 0.1, steps: 200, tolerance: 0.0 }
 }
 
 pub fn fit_linear_with(rows: Array[Array[F64]], y: Array[F64], opts: TrainOptions) -> Result[Regressor, String] {

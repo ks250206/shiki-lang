@@ -67,6 +67,7 @@ pub fn split(pattern: String, text: String) -> Result[Array[String], String] {
 }
 
 impl Match {
-  pub fn len(self: Self) -> Int { self.end - self.start }
+  // UTF-8 byte length of the matched span (matching String.byte_len).
+  pub fn byte_len(self: Self) -> Int { self.end - self.start }
   pub fn is_empty(self: Self) -> Bool { self.start == self.end }
 }

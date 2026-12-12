@@ -153,21 +153,27 @@ pub fn for_all_floats(seed: Int, cases: Int, low: F64, high: F64, prop: fn(F64) 
   Ok(())
 }
 
-// Named property-test configuration (ADR 0067) to avoid swapping 4 consecutive Int arguments.
-pub struct PropertyOptions {
+// Named property-test configuration (ADR 0067) to avoid swapping 4 consecutive numeric arguments.
+// Uses std.random (SplitMix64) with `seed`; `cases` in 1..=65536; half-open [low, high) for ints,
+// [low, high) for floats.
+pub struct IntPropertyOptions {
   pub seed: Int,
   pub cases: Int,
-  invariant cases >= 1 && cases <= 10000
+  pub low: Int,
+  pub high: Int,
 }
 
-pub fn default_property_options(seed: Int) -> Result[PropertyOptions, String] {
-  PropertyOptions.try_from(seed, 100)
+pub struct FloatPropertyOptions {
+  pub seed: Int,
+  pub cases: Int,
+  pub low: F64,
+  pub high: F64,
 }
 
-pub fn for_all_ints_with(low: Int, high: Int, opts: PropertyOptions, prop: fn(Int) -> Bool) -> Result[Unit, String] {
-  for_all_ints(opts.seed, opts.cases, low, high, prop)
+pub fn for_all_ints_with(opts: IntPropertyOptions, prop: fn(Int) -> Bool) -> Result[Unit, String] {
+  for_all_ints(opts.seed, opts.cases, opts.low, opts.high, prop)
 }
 
-pub fn for_all_floats_with(low: F64, high: F64, opts: PropertyOptions, prop: fn(F64) -> Bool) -> Result[Unit, String] {
-  for_all_floats(opts.seed, opts.cases, low, high, prop)
+pub fn for_all_floats_with(opts: FloatPropertyOptions, prop: fn(F64) -> Bool) -> Result[Unit, String] {
+  for_all_floats(opts.seed, opts.cases, opts.low, opts.high, prop)
 }

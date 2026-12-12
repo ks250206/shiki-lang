@@ -332,20 +332,21 @@ pub fn generate_sampled(m: Transformer, prompt: String, count: Int, temperature:
   decode(tokens, result)
 }
 
-// Named sampling options (ADR 0067) to replace repeated positional parameters.
+// Named sampling options (ADR 0067). Uses std.random (SplitMix64) with `seed`.
+// `top_k: None` samples over the entire vocabulary; `Some(k)` restricts to top-k tokens (1..=vocab).
 pub struct SampleOptions {
   pub temperature: F64,
-  pub top_k: Int,
+  pub top_k: Option[Int],
   pub seed: Int,
-  invariant temperature.is_finite() && temperature > 0.0 && top_k >= 1
 }
 
-pub fn default_sample_options(seed: Int) -> Result[SampleOptions, String] {
-  SampleOptions.try_from(1.0, 40, seed)
+pub fn default_sample_options(seed: Int) -> SampleOptions {
+  SampleOptions { temperature: 1.0, top_k: None, seed: seed }
 }
 
 pub fn sample_with(scores: Array[F64], opts: SampleOptions) -> Result[Int, String] {
-  sample(scores, opts.temperature, opts.top_k, opts.seed)
+  let k = opts.top_k.unwrap_or(scores.len())
+  sample(scores, opts.temperature, k, opts.seed)
 }
 
 impl Tokenizer {
@@ -371,6 +372,7 @@ impl QuantizedModel {
 impl Transformer {
   pub fn logits(self: Self, ids: Array[Int]) -> Result[Array[F64], String] { transformer_logits(self, ids) }
   pub fn generate_sampled(self: Self, prompt: String, count: Int, opts: SampleOptions) -> Result[String, String] {
-    generate_sampled(self, prompt, count, opts.temperature, opts.top_k, opts.seed)
+    let k = opts.top_k.unwrap_or(self.base.tokens.vocab.len())
+    generate_sampled(self, prompt, count, opts.temperature, k, opts.seed)
   }
 }

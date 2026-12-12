@@ -344,12 +344,20 @@ pub struct CorsOptions {
   pub allow_headers: String,
 }
 
-pub fn default_cors_options() -> CorsOptions {
+// Build CORS options for an explicit allowed origin (no wildcard "*" default).
+pub fn cors_options(allow_origin: String) -> CorsOptions {
   CorsOptions {
-    allow_origin: "*",
+    allow_origin: allow_origin,
     allow_methods: "GET, POST, PUT, DELETE, OPTIONS",
-    allow_headers: "content-type, authorization",
+    allow_headers: "content-type",
   }
+}
+
+fn check_header_value(value: String, label: String) -> Result[Unit, String] {
+  if value.contains("\r") || value.contains("\n") || value.contains("\0") {
+    return Err("invalid control character in " + label)
+  }
+  Ok(())
 }
 
 impl Request {
@@ -372,5 +380,11 @@ impl Response {
   pub fn with_header(self: Self, name: String, value: String) -> Self { with_header(self, name, value) }
   pub fn set_cookie(self: Self, name: String, value: String, max_age: Int) -> Result[Self, String] { set_cookie(self, name, value, max_age) }
   pub fn set_cookie_with(self: Self, name: String, value: String, opts: CookieOptions) -> Result[Self, String] { set_cookie_with(self, name, value, opts) }
-  pub fn with_cors_options(self: Self, opts: CorsOptions) -> Self { with_cors(self, opts.allow_origin, opts.allow_methods, opts.allow_headers) }
+
+  pub fn with_cors_options(self: Self, opts: CorsOptions) -> Result[Self, String] {
+    check_header_value(opts.allow_origin, "allow_origin")?
+    check_header_value(opts.allow_methods, "allow_methods")?
+    check_header_value(opts.allow_headers, "allow_headers")?
+    Ok(with_cors(self, opts.allow_origin, opts.allow_methods, opts.allow_headers))
+  }
 }

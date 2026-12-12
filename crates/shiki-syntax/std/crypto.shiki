@@ -41,16 +41,17 @@ pub fn password_verify(password: Array[Int], salt: Array[Int], digest: Array[Int
 }
 
 // Named parameter structs (ADR 0067) to prevent swapping same-type byte arrays.
+// `length` is in bytes (1..=8160 per RFC 5869).
 pub struct HkdfOptions {
   pub salt: Array[Int],
   pub info: Array[Int],
   pub length: Int,
-  invariant length >= 1
 }
 
-pub struct AeadParams {
+// Reusable AES-256-GCM key and associated data. Keep the 12-byte nonce separate
+// and generate a fresh unique nonce per message; never reuse a nonce with the same key.
+pub struct AeadKey {
   pub key: Array[Int],
-  pub nonce: Array[Int],
   pub aad: Array[Int],
 }
 
@@ -58,10 +59,12 @@ pub fn hkdf_sha256_with(ikm: Array[Int], opts: HkdfOptions) -> Result[Array[Int]
   Crypto.hkdf_sha256(ikm, opts.salt, opts.info, opts.length)
 }
 
-pub fn aes256gcm_seal_with(plaintext: Array[Int], params: AeadParams) -> Result[Array[Int], String] {
-  Crypto.aes256gcm_seal(params.key, params.nonce, params.aad, plaintext)
+// Seal `plaintext` under `aead` with a unique 12-byte `nonce`.
+pub fn aes256gcm_seal_with(plaintext: Array[Int], aead: AeadKey, nonce: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.aes256gcm_seal(aead.key, nonce, aead.aad, plaintext)
 }
 
-pub fn aes256gcm_open_with(ciphertext: Array[Int], params: AeadParams) -> Result[Array[Int], String] {
-  Crypto.aes256gcm_open(params.key, params.nonce, params.aad, ciphertext)
+// Open `ciphertext` under `aead` with the 12-byte `nonce` used to seal it.
+pub fn aes256gcm_open_with(ciphertext: Array[Int], aead: AeadKey, nonce: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.aes256gcm_open(aead.key, nonce, aead.aad, ciphertext)
 }

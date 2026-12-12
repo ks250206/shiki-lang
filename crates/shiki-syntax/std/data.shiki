@@ -577,6 +577,7 @@ pub fn group_mean(df: DataFrame, key: String, measure: String) -> Result[DataFra
   mean(group_by(df, key)?, measure)
 }
 
+// Named CSV parsing options (ADR 0067). `decimal` must be '.' or ',' and differ from `delimiter`.
 pub struct CsvOptions {
   pub delimiter: Char,
   pub decimal: Char,
@@ -586,11 +587,10 @@ pub fn default_csv_options() -> CsvOptions {
   CsvOptions { delimiter: ',', decimal: '.' }
 }
 
-pub fn from_csv(text: String) -> Result[DataFrame, String] {
-  read_csv(text)
-}
-
-pub fn from_csv_with(text: String, opts: CsvOptions) -> Result[DataFrame, String] {
+pub fn read_csv_options(text: String, opts: CsvOptions) -> Result[DataFrame, String] {
+  if (opts.decimal != '.' && opts.decimal != ',') || opts.delimiter == opts.decimal {
+    return Err("invalid CSV delimiter or decimal separator")
+  }
   read_csv_with(text, opts.delimiter, opts.decimal)
 }
 

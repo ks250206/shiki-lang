@@ -373,10 +373,6 @@ pub fn stringify_jsonl(values: Array[Value]) -> String {
   lines.join("\n")
 }
 
-pub fn from_json(text: String) -> Result[Value, String] {
-  parse_json(text)
-}
-
 impl Value {
   pub fn to_json(self: Self) -> String { stringify_json(self) }
   pub fn to_pretty_json(self: Self, indent: Int) -> Result[String, String] { pretty_json(self, indent) }
@@ -395,6 +391,7 @@ impl Value {
     match self { Int(n) => Some(n), _ => None }
   }
 
+  // Returns numeric values as F64; Int values outside ±2^53 round to the nearest F64.
   pub fn as_f64(self: Self) -> Option[F64] {
     match self { Float(x) => Some(x), Int(n) => Some(n.to_f64()), _ => None }
   }

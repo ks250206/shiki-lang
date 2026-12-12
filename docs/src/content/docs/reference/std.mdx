@@ -43,14 +43,14 @@ Ok(e5bc8f)
 
 宣言の先頭に `self: Self` があるメソッドは `value.method(...)` と呼びます。既存のモジュール関数（`image.resize(img, 4, 2)` や `img |> image.resize(4, 2)` のパイプ形式）も互換性のため引き続き使えます。パイプは左の値を先頭に渡すため、`random.shuffle(seed, values)` のようにシードが先頭に来る関数では配列が第2引数です。
 
-次の例では、メソッド連鎖と名前付き構造体 `image.crop_rect` を使い、各段の `?` で失敗を呼び出し元に返します。最後に、幅が 0 のときは `Err` になることを確かめます。
+次の例では、メソッド連鎖と名前付きフィールドの構造体 `image.CropRect` を使い、各段の `?` で失敗を呼び出し元に返します。最後に、幅が 0 のときは `Err` になることを確かめます。
 
 ```shiki
 import std.image
 
 fn main() -> Result[Unit, String] effects { Console } {
   let img = image.rgb(2, 2, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])?
-  let rect = image.crop_rect(0, 0, 2, 1)?
+  let rect = image.CropRect { x: 0, y: 0, width: 2, height: 1 }
   let small = img.to_gray()?.crop_rect(rect)?.resize(4, 2)?
   println((small.width, small.height))
   assert img.resize(0, 2).is_err()

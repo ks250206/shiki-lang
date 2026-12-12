@@ -153,17 +153,12 @@ pub fn nchw(images: Array[Image], grayscale: Bool, limit: Int) -> Result[nn.Batc
   to_nchw(nhwc(images, grayscale, limit)?, limit)
 }
 
-// Named crop rectangle (ADR 0067) to avoid swapping 4 consecutive Int arguments.
+// Named crop rectangle (ADR 0067): top-left origin `(x, y)` and dimensions `(width, height)` in pixels.
 pub struct CropRect {
   pub x: Int,
   pub y: Int,
   pub width: Int,
   pub height: Int,
-  invariant x >= 0 && y >= 0 && width > 0 && height > 0
-}
-
-pub fn crop_rect(x: Int, y: Int, width: Int, height: Int) -> Result[CropRect, String] {
-  CropRect.try_from(x, y, width, height)
 }
 
 impl Image {

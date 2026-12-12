@@ -415,31 +415,34 @@ pub fn subtract_linear_baseline(x: Array[F64], y: Array[F64], left: Int, right: 
 }
 
 // Named options structs (ADR 0067) to replace consecutive same-type parameters.
+// `min_height` is in signal units (default 0.0 filters out negative peaks);
+// `min_width` is measured in sample intervals at half prominence (>= 0);
+// `min_prominence` is in signal units (>= 0).
 pub struct PeakOptions {
   pub min_height: F64,
   pub min_width: F64,
   pub min_prominence: F64,
-  invariant min_height.is_finite() && min_width.is_finite() && min_width >= 0.0 && min_prominence.is_finite() && min_prominence >= 0.0
 }
 
-pub fn default_peak_options() -> Result[PeakOptions, String] {
-  PeakOptions.try_from(0.0, 0.0, 0.0)
+pub fn default_peak_options() -> PeakOptions {
+  PeakOptions { min_height: 0.0, min_width: 0.0, min_prominence: 0.0 }
 }
 
 pub fn find_peaks_with(y: Array[F64], opts: PeakOptions) -> Result[Array[Peak], String] {
   find_peaks(y, opts.min_height, opts.min_width, opts.min_prominence)
 }
 
+// `window`: odd sample count in 3..=255; `degree`: polynomial degree in 0..=8 (< window);
+// `order`: derivative order in 0..=degree; `step`: positive physical sample spacing.
 pub struct SavitzkyGolayOptions {
   pub window: Int,
   pub degree: Int,
   pub order: Int,
   pub step: F64,
-  invariant window >= 3 && window <= 255 && (window % 2) == 1 && degree >= 0 && degree <= 8 && degree < window && order >= 0 && order <= degree && step.is_finite() && step > 0.0
 }
 
-pub fn default_savgol_options() -> Result[SavitzkyGolayOptions, String] {
-  SavitzkyGolayOptions.try_from(5, 2, 0, 1.0)
+pub fn default_savgol_options() -> SavitzkyGolayOptions {
+  SavitzkyGolayOptions { window: 5, degree: 2, order: 0, step: 1.0 }
 }
 
 pub fn savitzky_golay_with(y: Array[F64], opts: SavitzkyGolayOptions) -> Result[Array[F64], String] {
@@ -448,11 +451,9 @@ pub fn savitzky_golay_with(y: Array[F64], opts: SavitzkyGolayOptions) -> Result[
 
 impl[T] TimeSeries[T] {
   pub fn len(self: Self) -> Int { self.values.len() }
-  pub fn is_empty(self: Self) -> Bool { self.values.is_empty() }
   pub fn align(self: Self, timestamps: Array[time.Timestamp]) -> Result[Self, String] { align(self, timestamps) }
 }
 
 impl[T] Signal[T] {
   pub fn len(self: Self) -> Int { self.series.values.len() }
-  pub fn is_empty(self: Self) -> Bool { self.series.values.is_empty() }
 }

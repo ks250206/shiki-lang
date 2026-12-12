@@ -161,13 +161,26 @@ import std.url
 import std.uuid
 import std.time
 import std.serde
+import std.exact
 import std.graph
 import std.http
+import std.cli
 import std.log
-import std.math
-import std.random
-import std.stats
+import std.process
+import std.regex
+import std.i18n
 import std.data
+import std.image
+import std.signal
+import std.plot
+import std.numpy as np
+import std.numeric
+import std.stats
+import std.ai
+import std.ml
+import std.math
+import std.test
+import std.random
 
 fn run() -> Result[String, String] {
   let u = url.parse("https://example.com/a?x=1")?
@@ -176,21 +189,37 @@ fn run() -> Result[String, String] {
   assert id.to_string() == "550e8400-e29b-41d4-a716-446655440000"
   let d = time.from_ymd(2024, 1, 31)?.add_months(1)?
   assert d.to_string() == "2024-02-29"
-  let doc = serde.from_json("{\"k\":7}")?
+  let doc = serde.parse_json("{\"k\":7}")?
   assert doc.get("k").unwrap().as_int() == Some(7)
+  assert exact.interval(1.0, 5.0)?.midpoint() == 3.0
   let g = graph.directed(2)?.add_edge(0, 1, 3.0)?
   assert g.dijkstra(0)?.distance(1)? == Some(3.0)
-  let resp = http.text(200, "ok")?.with_cors_options(http.default_cors_options())
-  assert resp.is_success() && resp.header("access-control-allow-origin") == Some("*")
+  let resp = http.text(200, "ok")?.with_cors_options(http.cors_options("https://example.com"))?
+  assert resp.is_success() && resp.header("access-control-allow-origin") == Some("https://example.com")
+  assert cli.parse_flags(["--v"], [])?.has_flag("v")
   let rec = log.record(log.Info, "svc", "hi", []).with_field("k", "v")
   assert rec.to_json().contains("\"k\":\"v\"")
-  assert math.is_close_with(1.0, 1.0 + 1e-12, math.default_close_options()?)?
-  let dice = random.integers_in(7, 3, random.int_range(1, 6)?)?
-  assert dice.len() == 3
+  assert process.command("sh").with_arg("-c").args == ["-c"]
+  assert regex.find_span("本+", "日本本")?.unwrap().byte_len() == 6
+  assert i18n.locale("ja-JP")?.to_string() == "ja-JP"
+  let df = data.read_csv("k,v\na,1\nb,2\n")?
+  assert df.row_count() == 2
+  let im = image.rgb(2, 2, [255,0,0, 0,255,0, 0,0,255, 255,255,255])?
+  assert im.crop_rect(image.CropRect { x: 0, y: 0, width: 1, height: 1 })?.width == 1
+  assert signal.find_peaks_with([0.0, 2.0, 0.0], signal.default_peak_options())?.len() == 1
+  let ser = plot.line("s", ("x", [0.0, 1.0]), ("y", [1.0, 2.0]))
+  assert ser.to_trace().with_stroke(plot.default_stroke_options()).on_secondary_axis() == plot.secondary(plot.stroke(plot.trace(ser), 0.8, "none", "solid"))
+  let arr = np.array([1.0, 2.0, 3.0, 4.0], [2, 2])?
+  assert arr.slice_range(np.SliceRange { axis: 1, start: 1, stop: -1, step: -1 })?.to_values() == [2.0, 1.0, 4.0, 3.0]
+  assert numeric.rk45_with(fn(t: F64, y: Array[F64]) { [-y[0]] }, 0.0, 1.0, [1.0], numeric.default_ode_options())?.len() == 1
+  assert math.is_close_with(1.0, 1.0 + 1e-12, math.default_close_options())?
+  test.for_all_ints_with(test.IntPropertyOptions { seed: 1, cases: 10, low: 0, high: 5 }, fn(x: Int) { x >= 0 && x < 5 })?
+  let dice = random.integers_in(7, 5, random.IntRange { low: 1, high: 7 })?
+  assert dice.len() == 5
   let reg = stats.linregress([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])?
   assert (reg.predict(4.0)? - 8.0).abs() < 1e-9
-  let df = data.from_csv("k,v\na,1\nb,2\n")?
-  assert df.row_count() == 2
+  assert ai.sample_with([0.1, 2.0], ai.default_sample_options(1))? >= 0
+  assert ml.scaler([1.0, 2.0, 3.0])?.transform(2.0) == 0.0
   Ok(d.to_string() + " " + doc.to_json())
 }
 

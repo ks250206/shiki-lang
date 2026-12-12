@@ -402,43 +402,43 @@ pub fn infer_onnx(model: Onnx, x: Batch) -> Result[Batch, String] {
 }
 
 // Named configuration structs (ADR 0067) to replace consecutive same-type parameters.
+// `beta1`, `beta2` in [0, 1); `epsilon > 0`; decoupled `weight_decay >= 0`.
 pub struct AdamOptions {
   pub beta1: F64,
   pub beta2: F64,
   pub epsilon: F64,
   pub weight_decay: F64,
-  invariant beta1.is_finite() && beta1 >= 0.0 && beta1 < 1.0 && beta2.is_finite() && beta2 >= 0.0 && beta2 < 1.0 && epsilon.is_finite() && epsilon > 0.0 && weight_decay.is_finite() && weight_decay >= 0.0
 }
 
-pub fn default_adam_options() -> Result[AdamOptions, String] {
-  AdamOptions.try_from(0.9, 0.999, 1.0e-8, 0.0)
+pub fn default_adam_options() -> AdamOptions {
+  AdamOptions { beta1: 0.9, beta2: 0.999, epsilon: 1.0e-8, weight_decay: 0.0 }
 }
 
-pub fn adam_options(p: Array[F64], opts: AdamOptions) -> Result[Adam, String] {
+pub fn adamw_with(p: Array[F64], opts: AdamOptions) -> Result[Adam, String] {
   adamw(p, opts.beta1, opts.beta2, opts.epsilon, opts.weight_decay)
 }
 
+// 2D convolution spatial parameters in pixels: `kernel >= 1`, `stride >= 1`, `padding >= 0`.
 pub struct Conv2dOptions {
   pub kernel: Int,
   pub stride: Int,
   pub padding: Int,
-  invariant kernel >= 1 && stride >= 1 && padding >= 0
 }
 
 pub fn conv2d_with(x: Batch, weights: Array[F64], bias: Array[F64], opts: Conv2dOptions) -> Result[Batch, String] {
   conv2d(x, weights, bias, opts.kernel, opts.stride, opts.padding)
 }
 
-pub struct FitOptions {
+// Mini-batch SGD training options. Shuffles batches deterministically with `seed` (Park-Miller LCG).
+pub struct TrainOptions {
   pub batch_size: Int,
   pub epochs: Int,
   pub seed: Int,
   pub rate: F64,
-  invariant batch_size >= 1 && epochs >= 1 && rate.is_finite() && rate > 0.0
 }
 
-pub fn default_fit_options(seed: Int) -> Result[FitOptions, String] {
-  FitOptions.try_from(16, 10, seed, 0.01)
+pub fn default_train_options(seed: Int) -> TrainOptions {
+  TrainOptions { batch_size: 16, epochs: 10, seed: seed, rate: 0.01 }
 }
 
 impl Adam {
@@ -458,7 +458,7 @@ impl Batch {
 impl Model {
   pub fn forward(self: Self, x: Batch) -> Result[Batch, String] { forward(self, x) }
   pub fn backward(self: Self, x: Batch, labels: Array[Int]) -> Result[Gradients, String] { backward(self, x, labels) }
-  pub fn train_with(self: Self, training: Dataset, validation: Dataset, opts: FitOptions) -> Result[Training, String] {
+  pub fn train_with(self: Self, training: Dataset, validation: Dataset, opts: TrainOptions) -> Result[Training, String] {
     train(self, training, validation, opts.batch_size, opts.epochs, opts.seed, opts.rate)
   }
 }

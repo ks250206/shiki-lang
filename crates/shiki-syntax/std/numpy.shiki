@@ -334,22 +334,17 @@ pub fn least_squares(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   array(x, shape)
 }
 
-// Named slice specification (ADR 0067) to avoid swapping 4 consecutive Int arguments.
+// Named slice specification (ADR 0067): `axis` (0-based), `start` (inclusive),
+// `stop` (exclusive; use -1 with negative `step` to include index 0), `step` (nonzero).
 pub struct SliceRange {
   pub axis: Int,
   pub start: Int,
   pub stop: Int,
   pub step: Int,
-  invariant axis >= 0 && step > 0
-}
-
-pub fn slice_range(axis: Int, start: Int, stop: Int, step: Int) -> Result[SliceRange, String] {
-  SliceRange.try_from(axis, start, stop, step)
 }
 
 impl NDArray {
   pub fn ndim(self: Self) -> Int { self.shape.len() }
-  pub fn len(self: Self) -> Int { self.size }
   pub fn is_contiguous(self: Self) -> Bool { contiguous(self) }
   pub fn to_values(self: Self) -> Array[F64] { values(self) }
   pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] { at(self, index) }

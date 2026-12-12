@@ -227,12 +227,14 @@ impl Interval {
     self.high
   }
 
-  pub fn width(self: Self) -> F64 {
-    self.high - self.low
+  pub fn width(self: Self) -> Result[F64, String] {
+    let w = self.high - self.low
+    if !w.is_finite() { return Err("interval width overflow") }
+    Ok(w)
   }
 
   pub fn midpoint(self: Self) -> F64 {
-    0.5 * (self.low + self.high)
+    0.5 * self.low + 0.5 * self.high
   }
 
   pub fn contains(self: Self, x: F64) -> Bool {
