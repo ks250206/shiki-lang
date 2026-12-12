@@ -77,11 +77,11 @@ fn divide(a: Int, b: Int) -> Int
 }
 ~~~
 
-Run `cargo run -- run examples/contracts.shiki` to call this function. The interpreter checks contracts at runtime. Static checking validates the types of the clauses without proving their truth.
+Run `cargo run -- run examples/contracts.shiki` to call this function. The interpreter checks contracts at runtime. By default, `check` validates clause types. With Z3 installed on PATH, `shiki prove examples/verified.shiki` checks the annotated integer loop. Use `shiki prove tests/proof/overflow.shiki --format json` to see a counterexample. See the [verification guide](https://ks250206.github.io/shiki-lang/guide/proof/) and [trust boundary](specification/0007-verification.md).
 
 ## Status
 
-The v0.3 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The v0.4 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -93,7 +93,8 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls and recursion |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit Console effect |
-| Contracts | runtime only | assert, requires and ensures, including early returns |
+| Contracts | partial | Runtime assertions, requires, ensures, loop invariants, decreases and scalar refinements |
+| Verification | partial | Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting |
 | Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
 | Generics | partial | Inferred function type arguments, pure function types and immutable closures |
 | Array | partial | Homogeneous values, len, get, checked indexing and copy-on-write updates |
@@ -105,7 +106,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Packages | partial | Native CLI new, init, add and remove, shiki.toml and local path dependencies |
 | User-defined generic data types | planned |  |
 | Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3 |
-| SMT proofs, tensors | planned |  |
+| Tensors | planned |  |
 <!-- capabilities:end -->
 
 ## CLI
@@ -158,6 +159,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --locked --release
 cargo test --locked --test backends -- --ignored
+cargo test --locked --test proof -- --ignored
 cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py
 ~~~

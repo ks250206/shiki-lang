@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.3.0-dev",
+  "version": "0.4.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -8,7 +8,8 @@
     ["Expressions", "partial", "Blocks, if, while, for, let mut, assignment, return, pipes, named calls and recursion"],
     ["Data", "partial", "Structs, positional enums, guarded and nested match, Option, Result, ?"],
     ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit Console effect"],
-    ["Contracts", "runtime only", "assert, requires and ensures, including early returns"],
+    ["Contracts", "partial", "Runtime assertions, requires, ensures, loop invariants, decreases and scalar refinements"],
+    ["Verification", "partial", "Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting"],
     ["Tooling", "partial", "check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension"],
     ["Generics", "partial", "Inferred function type arguments, pure function types and immutable closures"],
     ["Array", "partial", "Homogeneous values, len, get, checked indexing and copy-on-write updates"],
@@ -20,6 +21,6 @@
     ["Packages", "partial", "Native CLI new, init, add and remove, shiki.toml and local path dependencies"],
     ["User-defined generic data types", "planned", ""],
     ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3"],
-    ["SMT proofs, tensors", "planned", ""]
+    ["Tensors", "planned", ""]
   ]
 }

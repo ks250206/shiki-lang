@@ -344,6 +344,8 @@ async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn 
 
 ### 7.1 契約
 
+v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各要素に対する条件、再帰とループの `decreases`、`newtype T = Int where ...` などの動的検査を提供する。`shiki prove` は純粋な整数・真偽値の関数を対象に、条件分岐・直接再帰・不変条件のある `while` から検証条件を生成する。[ADR 0007](specification/0007-verification.md) の対象外は未証明として扱う。
+
 | 構文 | 意味 |
 | --- | --- |
 | requires P | 呼出時に P を成立させる |

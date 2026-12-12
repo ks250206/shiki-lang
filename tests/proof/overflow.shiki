@@ -1,0 +1,5 @@
+fn next(x: Int) -> Int
+  ensures result > x
+{
+  x + 1
+}

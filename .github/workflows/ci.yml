@@ -18,6 +18,9 @@ jobs:
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo +stable test --workspace --locked
       - run: cargo +stable test --workspace --locked --release
+      - run: sudo apt-get update -qq && sudo apt-get install -y z3
+      - run: cargo +stable test --locked --test proof -- --ignored
+      - run: cargo +stable run --locked -- prove examples/verified.shiki
       - run: cargo +stable test --locked --test backends -- --ignored
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md
