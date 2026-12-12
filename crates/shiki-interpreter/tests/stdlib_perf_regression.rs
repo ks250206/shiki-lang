@@ -126,6 +126,17 @@ fn main() {
   let b4: Boxed = Yaml.decode(y).unwrap()
   assert b4 == b
 
+  // Non-packed array near the 4 MiB YAML output limit must not be falsely rejected by double-counting.
+  let mut near_limit: Array[String] = []
+  let mut i = 0
+  let s17 = "aaaaaaaaaaaaaaaaa"
+  while i < 200000 {
+    near_limit = near_limit.push(s17)
+    i = i + 1
+  }
+  let y_big = Yaml.encode(near_limit).unwrap()
+  assert y_big.len() == 4000000
+
   // CSV with European decimal comma & semicolon delimiter & quoted quotes
   let csv = Csv.encode_with(b.items, ';', ',').unwrap()
   let items2: Array[Item] = Csv.decode_with(csv, ';', ',').unwrap()

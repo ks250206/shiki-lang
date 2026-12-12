@@ -36,11 +36,11 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
     use serde_json::{Map, Number, Value as J};
     Ok(match (shape, value) {
         (Shape::Text, V::Lit(L::String(s))) => {
-            charge(bytes, s.len() + 2)?;
+            charge(bytes, s.len())?;
             J::String(s.clone())
         }
         (Shape::Char, V::Lit(L::Char(c))) => {
-            charge(bytes, c.len_utf8() + 2)?;
+            charge(bytes, c.len_utf8())?;
             J::String(c.to_string())
         }
         (Shape::Bool, V::Lit(L::Bool(b))) => {
@@ -53,14 +53,14 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
         }
         (Shape::Float, V::Tracked(n, _)) => {
             crate::autodiff::unsupported();
-            charge(bytes, 3)?;
+            charge(bytes, 1)?;
             J::Number(
                 Number::from_f64(*n)
                     .ok_or_else(|| "expected finite number or boolean".to_string())?,
             )
         }
         (Shape::Float, V::Lit(L::Float(n))) => {
-            charge(bytes, 3)?;
+            charge(bytes, 1)?;
             J::Number(
                 Number::from_f64(*n)
                     .ok_or_else(|| "expected finite number or boolean".to_string())?,
@@ -74,13 +74,13 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
             }
         },
         (Shape::Array(item), V::Array(values, _)) => {
-            // Each array element takes at least 2 bytes (value + separator) in JSON/TOML/YAML.
-            charge(bytes, values.len().saturating_mul(2).max(2))?;
             let mut out = Vec::with_capacity(values.len());
             match (item.as_ref(), values) {
                 (Shape::Int, crate::array::Buffer::Packed(p))
                     if p.kind == crate::array::Kind::Int =>
                 {
+                    // Each packed int takes at least 1 digit + 1 separator byte.
+                    charge(bytes, values.len().saturating_mul(2).max(2))?;
                     for &w in &p.data {
                         out.push(J::Number((w as i64).into()));
                     }
@@ -88,6 +88,7 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
                 (Shape::Float, crate::array::Buffer::Packed(p))
                     if p.kind == crate::array::Kind::Float =>
                 {
+                    charge(bytes, values.len().saturating_mul(2).max(2))?;
                     for &w in &p.data {
                         let n = f64::from_bits(w);
                         out.push(J::Number(Number::from_f64(n).ok_or_else(|| {
@@ -98,11 +99,14 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
                 (Shape::Bool, crate::array::Buffer::Packed(p))
                     if p.kind == crate::array::Kind::Bool =>
                 {
+                    charge(bytes, values.len().saturating_mul(5).max(2))?;
                     for &w in &p.data {
                         out.push(J::Bool(w != 0));
                     }
                 }
                 _ => {
+                    // Only charge container/separator overhead; elements charge themselves below.
+                    charge(bytes, values.len().saturating_add(1).max(2))?;
                     for v in values.iter() {
                         out.push(to_json_value(item, v, bytes)?);
                     }
@@ -111,7 +115,7 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
             J::Array(out)
         }
         (Shape::Tuple(fields), V::Variant(_, values, _)) => {
-            charge(bytes, 2)?;
+            charge(bytes, fields.len().saturating_add(1).max(2))?;
             let mut out = Vec::with_capacity(fields.len());
             for (s, v) in fields.iter().zip(values.iter()) {
                 out.push(to_json_value(s, v, bytes)?);
@@ -122,14 +126,14 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
             charge(bytes, 2)?;
             let mut map = Map::with_capacity(fields.len());
             for ((k, field), v) in fields.iter().zip(values.values()) {
-                charge(bytes, k.len() + 4)?;
+                charge(bytes, k.len() + 2)?;
                 map.insert(k.clone(), to_json_value(field, v, bytes)?);
             }
             J::Object(map)
         }
         (Shape::Variants(tags), V::Variant(tag, values, _)) => {
             let short_tag = short(tag);
-            charge(bytes, short_tag.len() + 6)?;
+            charge(bytes, short_tag.len() + 2)?;
             let mut arr = Vec::with_capacity(values.len());
             for (s, v) in tags[tag].iter().zip(values.iter()) {
                 arr.push(to_json_value(s, v, bytes)?);
