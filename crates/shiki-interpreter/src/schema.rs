@@ -35,6 +35,11 @@ impl Globals<'_> {
                 Shape::Tuple(args.iter().map(child).collect::<Fallible<_>>()?)
             }
             Ty::Named(name, _) if self.records.contains_key(name) => {
+                if self.guarded(name) {
+                    return Err(error(
+                        "convert a plain record and use try_from to check its invariant",
+                    ));
+                }
                 let mut fields = BTreeMap::new();
                 let mut keys = self.records[name].keys().collect::<Vec<_>>();
                 keys.sort();

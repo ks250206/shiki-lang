@@ -15,6 +15,8 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('complex')}, '1000 Hertz\n5 Ohm\n5 Ohm\n'],
     [{[main]: source('science')}, '7.4 Watt\n[14, 32, 32, 77]\n3.5\n2,4\n6,8\n'],
     [{[main]: source('equality')}, '42\n'],
+    [{[main]: source('neutrality')}, 'true\n(10, 1, 2, 12)\nErr(Composition invariant failed)\n'],
+    [{[main]: source('bounds')}, '13\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],

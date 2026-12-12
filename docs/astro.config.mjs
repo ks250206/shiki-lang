@@ -22,7 +22,7 @@ export default defineConfig({
       expressiveCode: { shiki: { langs: [shiki] } },
       sidebar: [
         {label: 'はじめに', items: ['guide/start', 'guide/rc', 'playground', 'guide/tools', 'guide/build', 'guide/assist']},
-        {label: '基本文法', items: ['guide/values', 'guide/text', 'guide/expressions', 'guide/functions', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts', 'guide/proof', 'guide/kernel']},
+        {label: '基本文法', items: ['guide/values', 'guide/text', 'guide/expressions', 'guide/functions', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts', 'guide/checked-records', 'guide/proof', 'guide/kernel']},
         {label: '非同期処理と入出力', items: ['guide/async', 'guide/files', 'guide/data-exchange']},
         {label: '科学計算', items: ['guide/science', 'guide/complex', 'guide/eis']},
         {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/collections', 'next/modules', 'next/traits', 'next/packages']},

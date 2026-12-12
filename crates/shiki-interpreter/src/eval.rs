@@ -492,7 +492,7 @@ impl Vm<'_> {
                     }
                 }
             }
-            Struct(name, fields) => {
+            Struct(name, fields) | Validated(name, fields) => {
                 let mut values = BTreeMap::new();
                 for (n, e) in fields {
                     values.insert(n.text.clone(), self.expr(e, env)?);

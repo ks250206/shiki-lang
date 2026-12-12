@@ -216,12 +216,29 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
             name.public = public;
             let generics = p.type_parameters()?;
             p.open_block()?;
-            let fields = p.members(|p| {
+            let mut fields = vec![];
+            while !p.at("}") && !p.at("invariant") {
                 let public = p.eat("pub");
                 let (mut field, ty) = p.parameter()?;
                 field.public = public;
-                Ok((field, ty))
-            })?;
+                fields.push((field, ty));
+                if !p.separators() && !p.at("}") {
+                    return p.error("expected field separator");
+                }
+            }
+            if p.eat("invariant") {
+                if !name.text.starts_with(char::is_uppercase)
+                    || !generics.is_empty()
+                    || fields.is_empty()
+                {
+                    return p
+                        .error("an invariant needs a non-generic, uppercase record with fields");
+                }
+                let predicate = p.expr(0, false)?;
+                p.separators();
+                functions.push(checked_record(&name, &fields, predicate));
+            }
+            p.expect("}")?;
             structs.push(Struct {
                 name,
                 generics,
@@ -1278,6 +1295,66 @@ impl<'a> Parser<'a> {
 
 // A private, unspellable field makes it impossible to bypass the predicate with
 // a struct literal. Both backends see ordinary, type-checked constructors.
+// The public constructor follows the same Result convention as newtype.
+// Record literals in user code never receive the Validated node.
+fn checked_record(record: &Name, fields: &[(Name, Type)], predicate: Expr) -> Function {
+    let span = record.span;
+    let named = |s: &str| Name {
+        text: s.into(),
+        span,
+        public: false,
+    };
+    let expr = |kind| Expr { kind, span };
+    let values = fields
+        .iter()
+        .map(|(field, _)| {
+            (
+                field.clone(),
+                Expr {
+                    span: field.span,
+                    kind: ExprKind::Var(field.clone()),
+                },
+            )
+        })
+        .collect();
+    let ok = expr(ExprKind::Call(
+        named("Ok"),
+        vec![expr(ExprKind::Validated(record.clone(), values))],
+    ));
+    let message = expr(ExprKind::Lit(Literal::String(format!(
+        "{} invariant failed",
+        record.text
+    ))));
+    let err = expr(ExprKind::Call(named("Err"), vec![message]));
+    let mut name = record.clone();
+    name.text.push_str("@try_from");
+    let result = Type::Named(
+        named("Result"),
+        vec![
+            Type::Named(record.clone(), vec![]),
+            Type::Named(named("String"), vec![]),
+        ],
+    );
+    Function {
+        name,
+        params: fields.to_vec(),
+        result: Some(result),
+        body: expr(ExprKind::If(
+            Box::new(predicate),
+            Box::new(ok),
+            Some(Box::new(err)),
+        )),
+        test: false,
+        asynchronous: false,
+        effects: Effects::new(),
+        generics: vec![],
+        bounds: vec![],
+        requires: vec![],
+        ensures: vec![],
+        decreases: None,
+    }
+}
+
 fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Impl) {
     let span = name.span;
     let named = |s: &str| Name {
@@ -1296,7 +1373,7 @@ fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Imp
     };
     let ok = expr(ExprKind::Call(
         named("Ok"),
-        vec![expr(ExprKind::Struct(
+        vec![expr(ExprKind::Validated(
             name.clone(),
             vec![(field.clone(), value())],
         ))],

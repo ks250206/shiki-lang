@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.5.0-dev",
+  "version": "1.6.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -10,8 +10,8 @@
     ["Expressions", "partial", "Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue"],
     ["Data", "partial", "Structs, positional enums, guarded and nested match, Option, Result, ?"],
     ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit effects"],
-    ["Contracts", "partial", "Runtime assertions, requires, ensures, loop invariants, decreases and scalar refinements"],
-    ["Verification", "partial", "Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting"],
+    ["Contracts", "partial", "Runtime assertions, requires, ensures, loop invariants, decreases, scalar refinements and checked record constructors"],
+    ["Verification", "partial", "Z3 for annotated Int/Bool functions, immutable array bounds, direct call contracts, counterexamples and timeouts"],
     ["Tooling", "partial", "check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension"],
     ["Generics", "partial", "Inferred function type arguments, pure function types and immutable closures"],
     ["Array", "partial", "Homogeneous values, len, is_empty, get, first, last, checked indexing, value updates, push, slice, sorted and zip"],

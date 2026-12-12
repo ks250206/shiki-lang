@@ -34,7 +34,7 @@ fn annotated(e: &Expr) -> bool {
                     .iter()
                     .any(|a| annotated(&a.body) || a.guard.as_ref().is_some_and(annotated))
         }
-        Struct(_, fields) => fields.iter().any(|(_, v)| annotated(v)),
+        Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| annotated(v)),
         Call(_, a) | Array(a) => a.iter().any(annotated),
         Method(v, _, a) | Apply(v, a) => annotated(v) || a.iter().any(annotated),
         Index(x, y) | Binary(_, x, y) => annotated(x) || annotated(y),
@@ -136,7 +136,7 @@ pub fn run(
             json!({"status":"typed"})
         } else {
             count += 1;
-            match vc::generate(f, checked) {
+            match vc::generate(f, p, checked) {
                 Ok(q) => {
                     let mut result = verify(&q, ms).unwrap_or_else(
                         |e| json!({"status":"unknown","reason":format!("Z3: {e}")}),

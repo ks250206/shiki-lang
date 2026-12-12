@@ -373,7 +373,7 @@ impl Scope<'_> {
                 }
                 self.expr(&mut c.body)?;
             }
-            Struct(n, fields) => {
+            Struct(n, fields) | Validated(n, fields) => {
                 self.resolve(n, "type")?;
                 for (_, v) in fields {
                     self.expr(v)?;

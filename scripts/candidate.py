@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
 SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
-           "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv")
+           "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
+           "examples/bounds.shiki", "examples/neutrality.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -137,6 +138,9 @@ def smoke(work, version, target):
     require(report == json.loads((work / "reports/eis.json").read_bytes()) and len(report["points"]) == 13
             and abs(fit["series_ohm"] - 2) < 1e-10 and abs(fit["parallel_ohm"] - 8) < 1e-10
             and abs(fit["peak_hz"] - 100) < 1e-10 and fit["rms_ohm"] < 1e-10, "EIS fit mismatch")
+    require(cli("run", "examples/bounds.shiki") == "13\n", "wrong bounded access")
+    require(cli("run", "examples/neutrality.shiki") == "true\n(10, 1, 2, 12)\nErr(Composition invariant failed)\n",
+            "wrong checked constructor result")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

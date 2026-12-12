@@ -946,7 +946,17 @@ impl Checker<'_> {
                     _ => return Err(invalid(base.span, "[]", &ty)),
                 }
             }
-            Struct(n, fields) => {
+            Struct(n, _) if self.globals.guarded(&n.text) => {
+                return Err(Diagnostic::new(
+                    "SHK-T012",
+                    n.span,
+                    format!(
+                        "use {}.try_from to validate the fields",
+                        display_name(&n.text)
+                    ),
+                ));
+            }
+            Struct(n, fields) | Validated(n, fields) => {
                 let record = self
                     .globals
                     .records

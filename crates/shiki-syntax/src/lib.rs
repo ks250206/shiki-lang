@@ -148,7 +148,7 @@ pub struct Prototype {
     pub effects: Effects,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Type {
     Numeric(Numeric),
     Named(Name, Vec<Type>),
@@ -218,6 +218,8 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Method(Box<Expr>, Name, Vec<Expr>),
     Struct(Name, Vec<(Name, Expr)>),
+    /// Emitted only in the success branch of a checked constructor.
+    Validated(Name, Vec<(Name, Expr)>),
     Field(Box<Expr>, Name),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),

@@ -108,6 +108,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
     let mut stack = vec![];
     let mut last_comment = false;
     let mut after_statement = false;
+    let mut record = false;
     let mut code = "";
     for token in &tokens {
         let word = token.text(source);
@@ -121,6 +122,12 @@ pub fn format_source(source: &str) -> Fallible<String> {
             _ => {}
         }
         let comment = token.kind == Kind::Trivia;
+        if word == "struct" && stack.is_empty() {
+            record = true;
+        }
+        if word == "}" && stack.len() == 1 {
+            record = false;
+        }
         if matches!(word, "}" | "]" | ")") {
             if stack.pop().unwrap_or(false) && word == "}" {
                 breaks = breaks.max(1);
@@ -134,10 +141,12 @@ pub fn format_source(source: &str) -> Fallible<String> {
         if !formatted.is_empty() {
             if breaks > 0 {
                 formatted.push_str(if breaks > 1 { "\n\n" } else { "\n" });
-                let extra = usize::from(matches!(
-                    word,
-                    "requires" | "ensures" | "invariant" | "decreases" | "."
-                ));
+                let extra = usize::from(
+                    matches!(
+                        word,
+                        "requires" | "ensures" | "invariant" | "decreases" | "."
+                    ) && !(record && stack.len() == 1 && word == "invariant"),
+                );
                 formatted.push_str(&"  ".repeat(stack.len() + extra));
             } else if comment
                 || last_comment

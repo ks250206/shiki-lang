@@ -345,7 +345,7 @@ impl Lower<'_> {
                 n.text,
                 self.args(a)
             ),
-            Struct(n, fields) => {
+            Struct(n, fields) | Validated(n, fields) => {
                 let fs = fields
                     .iter()
                     .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))

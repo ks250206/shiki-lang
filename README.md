@@ -10,7 +10,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.5.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.6.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated values and verifies migration from v0.9 and the v1.0 development build.
 
@@ -104,6 +104,8 @@ fn divide(a: Int, b: Int) -> Int
 
 Run `cargo run -- run examples/contracts.shiki` to call this function. The interpreter checks contracts at runtime. By default, `check` validates clause types. With Z3 installed on PATH, `shiki prove examples/verified.shiki` checks the annotated integer loop. Use `shiki prove tests/proof/overflow.shiki --format json` to see a counterexample. See the [verification guide](https://ks250206.github.io/shiki-lang/guide/proof/) and [trust boundary](specification/0007-verification.md).
 
+[Check a record invariant and prove array bounds](https://ks250206.github.io/shiki-lang/guide/checked-records/) with the bundled `examples/neutrality.shiki` and `examples/bounds.shiki`. Both run without Z3. Static verification requires Z3 on PATH.
+
 ## Status
 
 The current development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
@@ -120,8 +122,8 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit effects |
-| Contracts | partial | Runtime assertions, requires, ensures, loop invariants, decreases and scalar refinements |
-| Verification | partial | Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting |
+| Contracts | partial | Runtime assertions, requires, ensures, loop invariants, decreases, scalar refinements and checked record constructors |
+| Verification | partial | Z3 for annotated Int/Bool functions, immutable array bounds, direct call contracts, counterexamples and timeouts |
 | Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
 | Generics | partial | Inferred function type arguments, pure function types and immutable closures |
 | Array | partial | Homogeneous values, len, is_empty, get, first, last, checked indexing, value updates, push, slice, sorted and zip |
