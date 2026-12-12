@@ -50,7 +50,7 @@ fn metadata(path: &Path, backend: &str) -> Fallible<serde_json::Value> {
 // The v0.9 development compiler introduced schema 1 with ABI 3.
 // An exact match is still the default, including for other prereleases.
 fn supported_compiler(version: &str) -> bool {
-    if ABI_VERSION == 3 && version == "0.9.0-dev" {
+    if ABI_VERSION == 3 && matches!(version, "0.9.0-dev" | "1.0.0-dev") {
         return true;
     }
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();

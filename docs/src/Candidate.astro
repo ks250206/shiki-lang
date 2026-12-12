@@ -1,0 +1,54 @@
+---
+import { existsSync, readFileSync } from 'node:fs'
+import { version } from '../../capabilities.json'
+
+const base = import.meta.env.BASE_URL
+const read = (name: string) => JSON.parse(readFileSync('public/' + name, 'utf8'))
+const audit = existsSync('public/audit.json') ? read('audit.json') : null
+const targets = [
+  ['Linux', 'x86-64', 'x86_64-unknown-linux-gnu'],
+  ['macOS', 'Apple Silicon', 'aarch64-apple-darwin'],
+  ['Windows', 'x86-64', 'x86_64-pc-windows-msvc'],
+]
+const builds = targets.flatMap(([os, cpu, target]) => {
+  const stem = 'downloads/shiki-' + version + '-' + target
+  if (!existsSync('public/' + stem + '.json')) return []
+  const info = read(stem + '.json')
+  if (info.status !== 'passed' || info.version !== version || info.target !== target ||
+      'downloads/' + info.file !== stem + '.zip' || !/^[a-f0-9]{64}$/.test(info.sha256)) {
+    throw new Error('Invalid CLI archive report for ' + target)
+  }
+  return [{os, cpu, info, href: base + stem + '.zip'}]
+})
+---
+{builds.length ? (
+  <section class="candidates not-content" aria-label="試験済みの CLI">
+    {builds.map(({os, cpu, info, href}) => (
+      <article>
+        <header>
+          <strong>{os} <small>{cpu}</small></strong>
+          <a href={href} download>ZIP をダウンロード ↓</a>
+        </header>
+        <footer>
+          <a href={href + '.sha256'} download>SHA-256</a>
+          <span>{(info.bytes / 1048576).toFixed(1)} MiB</span>
+        </footer>
+        <code>{info.sha256}</code>
+      </article>
+    ))}
+  </section>
+) : <p>このビルドには ZIP が含まれていません。<a href="https://ks250206.github.io/shiki-lang/guide/rc/">公式サイトの配布ページを開く</a></p>}
+{audit && <p><a href={base + 'audit.json'}>依存関係の検査結果（JSON）</a>
+  {audit.revision && <> · <a href={'https://github.com/ks250206/shiki-lang/commit/' + audit.revision}>{audit.revision.slice(0, 7)}</a></>}
+</p>}
+<style>
+  .candidates {display: grid; gap: .75rem; margin-block: 1.2rem;}
+  article {background: var(--paper); border:1px solid var(--line); border-radius:.7rem; padding:1rem 1.2rem;}
+  header,footer {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.55rem 1rem;}
+  header {border-bottom:1px solid var(--line);padding-bottom:.75rem;}
+  small {color:var(--muted);font-weight:500;margin-inline-start:.4rem;}
+  header a {background:var(--sl-color-text-accent);color:var(--sl-color-black);padding:.35rem .8rem;border-radius:.4rem;font-weight:600;font-size:.9rem;text-decoration:none;}
+  header a:hover {text-decoration:underline;}
+  footer {font-size:.84rem;margin-top:.7rem;color:var(--muted);}
+  code {display:block;overflow-wrap:anywhere;white-space:normal;font-size:.82rem;user-select:all;color:var(--ink);margin-top:.35rem;}
+</style>

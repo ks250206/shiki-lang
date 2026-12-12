@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 
@@ -43,6 +44,8 @@ test('published compatibility evidence matches the tested revision', () => {
   assert.equal(report.compiler, 'shiki ' + capabilities.version)
   assert.equal(report.compatibility.methodsChecked, Object.keys(baseline.methods).length)
   assert.equal(report.status, 'passed')
+  assert.equal(report.migration.previous, 'shiki 0.9.0-dev')
+  assert.equal(report.developmentMigration.previous, 'shiki 1.0.0-dev')
   assert.equal(report.oracle.valuesPerTarget, 236)
   assert.equal(report.oracle.trapChecks, 6)
   for (const target of ['interpreter', 'native', 'wasm']) {
@@ -50,4 +53,38 @@ test('published compatibility evidence matches the tested revision', () => {
   }
   const page = readFileSync('dist/reference/compatibility/index.html', 'utf8')
   assert.ok(page.includes('conformance.json'))
+})
+
+test('published archives and lockfiles match the tested revision', () => {
+  const revision = process.env.GITHUB_SHA
+  if (!revision && !existsSync('dist/downloads')) return
+  const read = file => JSON.parse(readFileSync(file, 'utf8'))
+  const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex')
+  const audit = read('dist/audit.json')
+  const report = read('dist/conformance.json')
+  const page = readFileSync('dist/guide/rc/index.html', 'utf8')
+  if (revision) assert.equal(audit.revision, revision)
+  for (const file of ['Cargo.lock', 'docs/package-lock.json', 'editors/vscode/package-lock.json']) {
+    const lock = audit.lockfiles[file]
+    assert.equal(lock.sha256, hash('../' + file))
+    assert.equal(lock.vulnerabilities, 0)
+    assert.ok(lock.dependencies > 0)
+  }
+  const linux = 'x86_64-unknown-linux-gnu'
+  const version = read('../capabilities.json').version
+  for (const target of [linux, 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc']) {
+    const stem = 'shiki-' + version + '-' + target
+    const path = 'dist/downloads/' + stem
+    if (!revision && !existsSync(path + '.json')) continue
+    const info = read(path + '.json')
+    if (revision) assert.equal(info.revision, revision)
+    if (target === linux) assert.equal(info.cliSha256, report.cliSha256)
+    assert.equal(info.status, 'passed')
+    assert.equal(info.target, target)
+    assert.equal(info.version, version)
+    assert.equal(info.file, stem + '.zip')
+    assert.equal(info.sha256, hash(path + '.zip'))
+    assert.equal(readFileSync(path + '.zip.sha256', 'utf8'), info.sha256 + '  ' + info.file + '\n')
+    assert.ok(page.includes(info.sha256) && page.includes(info.file + '.sha256'))
+  }
 })

@@ -17,16 +17,16 @@ pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
     if active() {
         return Err("nested GPU session".into());
     }
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok_or("no compatible WebGPU adapter")?;
+            .map_err(|e| format!("no compatible WebGPU adapter: {e}"))?;
     let info = adapter.get_info();
     let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .map_err(|e| e.to_string())?;
     struct Reset;
     impl Drop for Reset {
@@ -72,7 +72,7 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
 }}
 "#
         );
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shiki elementwise"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -85,7 +85,7 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
             compilation_options: Default::default(),
             cache: None,
         });
-        if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(err.to_string());
         }
         use wgpu::BufferUsages as Usage;
@@ -140,7 +140,9 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
         rx.recv()
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;

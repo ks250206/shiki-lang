@@ -308,7 +308,7 @@ fn query(sql: &str, args: &[i64], control: &Control) -> Result<i64> {
         hooks::{AuthAction, AuthContext, Authorization},
         limits::Limit,
     };
-    let db = Connection::open_in_memory()?;
+    let mut db = Connection::open_in_memory()?;
     db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LIMIT as i32)?;
     db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, LIMIT as i32)?;
     db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {

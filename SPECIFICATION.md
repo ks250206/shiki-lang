@@ -13,7 +13,7 @@
 
 ### Edition 2026
 
-v1.0 開発版の移植可能なコアには [規範文法と意味論](specification/edition-2026.md) と [標準 API の型一覧](specification/edition-2026.json) を適用する。本文の設計案と実装に差がある場合、対象範囲ではこの規定を優先する。[互換性方針とリリース条件](specification/0013-compatibility.md) に従い、[公開試験報告](https://ks250206.github.io/shiki-lang/reference/compatibility/) で検査したリビジョンを確認できる。
+v1.0 リリース候補の移植可能なコアには [規範文法と意味論](specification/edition-2026.md) と [標準 API の型一覧](specification/edition-2026.json) を適用する。本文の設計案と実装に差がある場合、対象範囲ではこの規定を優先する。[互換性方針とリリース条件](specification/0013-compatibility.md) に従い、[公開試験報告](https://ks250206.github.io/shiki-lang/reference/compatibility/) で検査したリビジョンを確認できる。[RC1 の検証手順と対象環境](specification/0014-release-candidate.md) も参照。
 
 ## 目次
 

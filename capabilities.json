@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.0.0-dev",
+  "version": "1.0.0-rc.1",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
