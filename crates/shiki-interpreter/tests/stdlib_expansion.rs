@@ -416,3 +416,79 @@ async fn main() effects { Async, FileSystem, Network, Console } {
         .unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), "ok\n");
 }
+
+#[test]
+fn unicode_and_control_characters_round_trip_in_keys_values_and_logs() {
+    verify(
+        r#"
+import std.log
+import std.serde
+fn main() {
+  let text = "\u{0}\u{8}\u{C}\u{1F}😀"
+  let doc = serde.parse_json("{\"\\u0041\":\"\\u0000\\b\\f\\u001F\\uD83D\\uDE00\"}").unwrap()
+  assert serde.get_field(doc, "A") == Some(serde.Text(text))
+  let s = serde.Object([(text, serde.Text(text))])
+  assert serde.parse_json(serde.stringify_json(s)) == Ok(s)
+  assert serde.parse_json(serde.pretty_json(s, 2).unwrap()) == Ok(s)
+  assert serde.parse_json("\"\\uD800\"").is_err()
+  assert serde.parse_json("\"\\uDC00\"").is_err()
+  assert serde.parse_json("\"\\u001x\"").is_err()
+  assert serde.parse_json("\"\\uD800\\u0032\"").is_err()
+  assert serde.parse_json("\"\\u001\"").is_err()
+  assert serde.parse_json("{\"A\":1,\"\\u0041\":0}").is_err()
+  assert serde.parse_json("1e999").is_err()
+  let rec = log.record(log.Info, text, text, [(text, text)])
+  let fields = serde.parse_json(log.format_json(rec)).unwrap()
+  assert serde.get_field(fields, "message") == Some(serde.Text(text))
+  assert serde.get_field(fields, "fields") == Some(s)
+  assert serde.get_path(doc, "/~2").is_err()
+  assert serde.get_path(serde.List([serde.Int(1)]), "/00") == Ok(None)
+}
+"#,
+    );
+}
+
+#[test]
+fn resolution_distinguishes_a_directory_from_a_file() {
+    verify(
+        r#"
+import std.url
+fn main() {
+  let base = url.parse("https://example.com/a/index?q=1#old").unwrap()
+  let sub = url.resolve(base, "sub/?q=2#new").unwrap()
+  assert url.format(sub) == "https://example.com/a/sub/?q=2#new"
+  assert url.resolve(sub, "child").unwrap().path == "/a/sub/child"
+  assert url.resolve(sub, "..").unwrap().path == "/a/"
+  assert url.resolve(base, ".").unwrap().path == "/a/"
+  assert url.resolve(base, "../").unwrap().path == "/"
+  assert url.resolve(base, "/a//b/").unwrap().path == "/a//b/"
+  assert url.resolve(base, "//example.org/sub/").unwrap().host == "example.org"
+  assert url.format(url.resolve(base, "").unwrap()) == "https://example.com/a/index?q=1"
+  assert url.resolve(base, "?next=https://example.org").unwrap().path == "/a/index"
+}
+"#,
+    );
+}
+
+#[test]
+fn checked_number_theory_and_path_reconstruction() {
+    verify(
+        r#"
+import std.math
+import std.graph
+fn main() {
+  assert math.gcd(Int.MIN, 1) == Ok(1)
+  assert math.gcd(Int.MIN, -1) == Ok(1)
+  assert math.gcd(1, Int.MIN) == Ok(1)
+  assert math.gcd(Int.MIN, Int.MIN).is_err()
+  let cycle = graph.ShortestPaths { distances: [Some(0.0),Some(1.0)], predecessors: [None,Some(1)] }
+  let broken = graph.ShortestPaths { distances: [], predecessors: [None] }
+  let bad = graph.ShortestPaths { distances: [Some(0.0),Some(1.0)], predecessors: [None,Some(-1)] }
+  assert graph.reconstruct_path(cycle,0,1).is_err()
+  assert graph.reconstruct_path(broken,0,0).is_err()
+  assert graph.reconstruct_path(bad,0,1).is_err()
+  assert graph.add_edge(graph.directed(2).unwrap(),0,1,0.0/0.0).is_err()
+}
+"#,
+    );
+}

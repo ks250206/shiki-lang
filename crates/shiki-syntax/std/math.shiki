@@ -299,6 +299,7 @@ pub fn gcd(a: Int, b: Int) -> Result[Int, String] {
   let mut x = if a > 0 { -a } else { a }
   let mut y = if b > 0 { -b } else { b }
   while y != 0 {
+    if y == -1 { return Ok(1) }
     let t = x % y
     x = y
     y = t

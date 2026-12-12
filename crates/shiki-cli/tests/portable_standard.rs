@@ -111,6 +111,7 @@ import std.serde
 
 fn run() -> Result[String, String] {
   assert math.gcd(48, 18)? == 6
+  assert math.gcd(Int.MIN, -1)? == 1
   assert path.normalize("/a/b/../c") == "/a/c"
   let gz = compress.gzip_text("shiki-portable-compress")?
   assert compress.gunzip_text(gz)? == "shiki-portable-compress"
@@ -123,6 +124,9 @@ fn run() -> Result[String, String] {
   ])?
   assert graph.topological_sort(g)? == [0, 1, 2]
   let d = time.add_months(time.from_ymd(2024, 1, 31)?, 1)?
+  let escaped = serde.parse_json("\"\\u0000\\uD83D\\uDE00\"")?
+  assert escaped == serde.Text("\u{0}😀")
+  assert serde.parse_json(serde.stringify_json(escaped))? == escaped
   let doc = serde.parse_json("{\"k\":42}")?
   Ok(d.iso + " " + serde.stringify_json(doc))
 }
