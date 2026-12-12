@@ -402,3 +402,45 @@ fn explicit_proof_query_reports_source_goals_and_counterexamples() {
         assert!(report["reason"].is_string());
     }
 }
+
+#[test]
+fn completes_effects_and_handlers_in_incomplete_calls() {
+    let uri = Url::from_file_path(std::env::temp_dir().join("handler.shiki"))
+        .unwrap()
+        .to_string();
+    let text = "effect Price() -> Int\nfn main() {\nPrice.\nHttp.\nRandom.\nClock.\nFs.";
+    let mut requests = vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":text,"version":1}}}),
+    ];
+    for (line, item) in text.lines().enumerate().skip(2) {
+        requests.push(
+            json!({"id":line,"method":"textDocument/completion","params":{
+            "textDocument":{"uri":uri},"position":{"line":line, "character":item.len()}}}),
+        );
+    }
+    requests.push(json!({"id":7,"method":"shutdown","params":null}));
+    requests.push(json!({"method":"exit"}));
+    let answers = session(requests);
+    for (i, name) in [
+        "handle",
+        "handle_request",
+        "handle",
+        "handle",
+        "handle_read_bytes",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let response = answers.iter().find(|r| r["id"] == i + 2).unwrap();
+        assert!(
+            response["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["label"] == *name),
+            "{name}"
+        );
+    }
+}

@@ -12,6 +12,7 @@ pub use lexer::{Kind, Token, lex};
 pub use parser::parse_expression_with_imports;
 pub use parser::{
     EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file, parse_recovering,
+    parse_submission,
 };
 
 mod core_types;
@@ -73,6 +74,7 @@ pub struct Program {
     pub traits: Vec<Trait>,
     pub impls: Vec<Impl>,
     pub functions: Vec<Function>,
+    pub operations: Vec<Prototype>,
     pub proofs: Vec<Theorem>,
     pub structs: Vec<Struct>,
     pub enums: Vec<Enum>,
@@ -88,11 +90,15 @@ impl Program {
             .chain(self.aliases.iter().map(|a| &a.name))
     }
     pub fn value_names(&self) -> impl Iterator<Item = &Name> {
-        self.functions.iter().map(|f| &f.name).chain(
-            self.enums
-                .iter()
-                .flat_map(|e| e.variants.iter().map(|(v, _)| v)),
-        )
+        self.functions
+            .iter()
+            .map(|f| &f.name)
+            .chain(self.operations.iter().map(|op| &op.name))
+            .chain(
+                self.enums
+                    .iter()
+                    .flat_map(|e| e.variants.iter().map(|(v, _)| v)),
+            )
     }
 }
 
@@ -209,7 +215,12 @@ impl std::fmt::Display for EffectRow {
             if index != 0 {
                 write!(f, ", ")?;
             }
-            write!(f, "{label}")?;
+            if label.contains("::") {
+                let visible = label.strip_prefix("@::").unwrap_or(label);
+                f.write_str(&visible.replace("::", "."))?;
+            } else {
+                f.write_str(label)?;
+            }
         }
         if let Some(name) = &self.tail {
             if !self.labels.is_empty() {

@@ -125,7 +125,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [型の拡張](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 透過的な型別名・関連型・Nat による定数次元 | 別名の展開・関連型の解決・行列の次元不一致を検査 |
 | [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.23 ネイティブ解釈で文字列チャネル・select・Mutex・Semaphore・Int の原子操作 | 中止時の資源解放と加算の範囲を検査 |
 | [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | ループバック HTTP/1.1・HTTP/2、TLS 終端、ルーター、ミドルウェア、接続再利用、WebSocket・DNS・TCP | 証明書・接続先の権限・時間切れからの復帰を検査 |
-| [汎用ライブラリ](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.25 正規表現・UUID・SHA-2・バイト列・許可した環境変数の取得 | 既知の値・入力上限・権限拒否を検査 |
+| [汎用ライブラリ](crates/shiki-interpreter/tests/crypto.rs) | `supported` | 正規表現・UUID・バイト列・環境変数・標本抽出・OS 乱数・標準インタプリタの暗号処理 | 既知の値・入力上限・権限拒否を検査 |
 | [高精度数値計算](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 サイズ上限付き多倍長整数・有理数・十進数・外向き丸めの F64 区間 | 負の中間値の丸め・非正規数の包含・ゼロを含む区間の除算を検査 |
 | [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.27 CPU 上の F64 配列・ブロードキャスト・ストライド付き読み取り専用ビュー | 形状変更・負のステップ・不正な形状の組を検査 |
 | [表形式のデータ](crates/shiki-cli/tests/data_science.rs) | `supported` | v1.28 欠損付き Series・即時評価の DataFrame・許可した PyArrow プロセスでの IPC と Parquet | 欠損を含む Arrow と Parquet の実ファイルを往復 |
@@ -136,7 +136,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | v1.34 インタプリタの遅延ジェネレーター、yield、ブロックに対する defer | 再開、短絡、トラップ、中止時の後始末を検査 |
 | [メタプログラミング](crates/shiki-interpreter/tests/comptime.rs) | `supported` | v1.35 Int・Bool の停止制限付き comptime とファイル内の型付きマクロ | 変数の捕捉防止、引数の評価回数、算術と展開の上限を検査 |
 | [汎用の循環参照回収](crates/shiki-interpreter/tests/gc.rs) | `supported` | v1.37 ネイティブの管理ヒープ、循環参照の自動・手動回収、弱参照と FFI 固定 | 到達不能な循環、失効した参照、上限と固定バッファの寿命を検査 |
-| [エフェクトハンドラー](crates/shiki-interpreter/tests/effects.rs) | `supported` | v1.36 コールバックの多相エフェクトと Console の捕捉・出力処理 | エフェクトの推論、入れ子のハンドラー、出力上限を検査 |
+| [エフェクトハンドラー](crates/shiki-interpreter/tests/host_effects.rs) | `supported` | 多相エフェクト、Console の捕捉、独自操作の宣言と特定のホスト操作の差し替え | エフェクトの推論、入れ子のハンドラー、出力上限を検査 |
 | [スレッド安全性](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Send・Sync による並行タスクの引数と結果の検査 | 非公開フィールド、入れ子のタスク、総称制約と移動を検査 |
 | [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | v1.38 Z3 の直接再帰列挙型、線形整数・真偽値の証明項検査と Lean 4 出力 | ソルバーなしの再検査、改変の拒否と Lean での算術証明を確認 |
 | [多倍長浮動小数点](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 2〜4096 ビットの二進浮動小数点、4 種類の丸めと検査付き四則演算 | MPFR の参照値と十進表現を照合し指数の限界を検査 |

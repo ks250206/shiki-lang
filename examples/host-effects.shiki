@@ -1,0 +1,25 @@
+effect Lookup(key: String) -> Result[Int, String]
+
+fn subtotal() -> Result[Int, String] effects { Lookup } {
+  Ok(Lookup("price")? * Lookup("count")?)
+}
+
+fn discount(key: String) -> Result[Int, String] effects { Lookup } {
+  if key == "price" { Ok(7) } else { Lookup(key) }
+}
+
+fn cart() -> Result[Int, String] effects { Lookup } {
+  Lookup.handle(subtotal, discount)
+}
+
+async fn receipt() -> Result[(Int, Int), String] effects { Async, Clock } {
+  let total = Lookup.handle(cart, fn(key: String) {
+      if key == "count" { Ok(3) } else { Err("missing " + key) }
+    })?
+  Ok((total, (await Clock.now_millis())?))
+}
+
+async fn main() effects { Async, Console } {
+  let result = await Clock.handle(receipt(), fn() { Ok(123) }, fn() { Ok(0) }, fn(ms: Int) { Ok(()) })
+  println(result)
+}

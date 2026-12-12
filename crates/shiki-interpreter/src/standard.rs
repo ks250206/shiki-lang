@@ -3,13 +3,18 @@
 mod binary;
 mod calendar;
 mod common;
+#[cfg(not(target_family = "wasm"))]
+mod crypto;
 mod exact;
 mod formats;
 mod inference;
 mod pattern;
+mod random;
 mod raster;
 mod safetensors;
 use crate::{types::Ty, value::Value as V};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use common::array_slice;
 use common::*;
 pub(crate) use common::{BYTE_LIMIT, array, bytes};
 pub use formats::convert;
@@ -30,6 +35,15 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         return None;
     }
     Some(match prefix {
+        "Crypto" => "crypto",
+        "Random"
+            if matches!(
+                member,
+                "uniform" | "integers" | "normal" | "bernoulli" | "sample_indices"
+            ) =>
+        {
+            "random"
+        }
         "Ai" if matches!(member, "logits" | "logits_i8" | "quantize_i8") => "inference",
         "Calendar" => "calendar",
         "Raster" => "raster",
@@ -47,6 +61,22 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let floats = || Array(Box::new(F64));
     let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
     Some(match name {
+        "Random.uniform" => (vec![Int, Int], floats()),
+        "Random.integers" => (vec![Int, Int, Int, Int], Array(Box::new(Int))),
+        "Random.normal" => (vec![Int, Int, F64, F64], floats()),
+        "Random.bernoulli" => (vec![Int, Int, F64], Array(Box::new(Bool))),
+        "Random.sample_indices" => (vec![Int, Int, Int], Array(Box::new(Int))),
+        "Crypto.hmac_sha256" | "Crypto.ed25519_sign" | "Crypto.password_hash" => {
+            (vec![bytes(), bytes()], bytes())
+        }
+        "Crypto.hmac_sha256_verify" | "Crypto.ed25519_verify" | "Crypto.password_verify" => {
+            (vec![bytes(), bytes(), bytes()], Bool)
+        }
+        "Crypto.hkdf_sha256" => (vec![bytes(), bytes(), bytes(), Int], bytes()),
+        "Crypto.aes256gcm_seal" | "Crypto.aes256gcm_open" => {
+            (vec![bytes(), bytes(), bytes(), bytes()], bytes())
+        }
+        "Crypto.ed25519_public" => (vec![bytes()], bytes()),
         "Ai.quantize_i8" => (vec![floats()], Ty::Named(TUPLE.into(), vec![bytes(), F64])),
         "Ai.logits" => (vec![floats(), floats(), Int, Int, bytes()], floats()),
         "Ai.logits_i8" => (
@@ -113,6 +143,15 @@ fn raster_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
 
 pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
     Some(match runtime(name)? {
+        #[cfg(not(target_family = "wasm"))]
+        "crypto" => crypto::call(name, args, span),
+        #[cfg(target_family = "wasm")]
+        "crypto" => Err(shiki_syntax::Diagnostic::new(
+            "SHK-B001",
+            span,
+            "std.crypto requires the native interpreter",
+        )),
+        "random" => random::call(name, args, span),
         "inference" => inference::call(name, args, span),
         "binary" => binary::call(name, args, span),
         "calendar" => calendar::call(name, args, span),

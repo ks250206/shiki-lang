@@ -256,6 +256,18 @@ impl Policy {
                 }
                 .map_err(|d| d.message.into());
             }
+            "Random.bytes" => {
+                if !self.random {
+                    return Err(denied());
+                }
+                let count = usize::try_from(a[0].integer())
+                    .ok()
+                    .filter(|n| *n <= LIMIT)
+                    .ok_or("expected a random byte count of 0..65536")?;
+                let mut data = zeroize::Zeroizing::new(vec![0; count]);
+                getrandom::fill(&mut data).map_err(|_| "OS entropy unavailable")?;
+                return crate::standard::array_slice(&data).map_err(Into::into);
+            }
             "Uuid.v4" => {
                 if !self.random {
                     return Err(denied());

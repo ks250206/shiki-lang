@@ -1,0 +1,41 @@
+module std.crypto
+
+pub fn hmac_sha256(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.hmac_sha256(key, message)
+}
+
+pub fn hmac_sha256_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  Crypto.hmac_sha256_verify(key, message, tag)
+}
+
+pub fn hkdf_sha256(ikm: Array[Int], salt: Array[Int], info: Array[Int], length: Int) -> Result[Array[Int], String] {
+  Crypto.hkdf_sha256(ikm, salt, info, length)
+}
+
+pub fn aes256gcm_seal(key: Array[Int], nonce: Array[Int], aad: Array[Int], plaintext: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.aes256gcm_seal(key, nonce, aad, plaintext)
+}
+
+pub fn aes256gcm_open(key: Array[Int], nonce: Array[Int], aad: Array[Int], ciphertext: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.aes256gcm_open(key, nonce, aad, ciphertext)
+}
+
+pub fn ed25519_public(seed: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.ed25519_public(seed)
+}
+
+pub fn ed25519_sign(seed: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.ed25519_sign(seed, message)
+}
+
+pub fn ed25519_verify(public_key: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
+  Crypto.ed25519_verify(public_key, message, signature)
+}
+
+pub fn password_hash(password: Array[Int], salt: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.password_hash(password, salt)
+}
+
+pub fn password_verify(password: Array[Int], salt: Array[Int], digest: Array[Int]) -> Result[Bool, String] {
+  Crypto.password_verify(password, salt, digest)
+}

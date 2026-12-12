@@ -363,6 +363,7 @@ pub struct Globals<'a> {
     pub methods: HashMap<String, HashMap<String, Signature<'a>>>,
     pub traits: HashMap<String, Interface>,
     implemented: HashMap<(String, String), &'a Impl>,
+    pub operations: HashMap<String, (Span, Ty)>,
     pub functions: HashMap<String, Signature<'a>>,
     pub codecs: HashMap<Span, crate::codec::Shape>,
     pub records: HashMap<String, HashMap<String, Ty>>,
@@ -561,7 +562,42 @@ impl<'a> Globals<'a> {
             g.enums.insert(e.name.text.clone(), tags);
         }
         g.collect_impls(program)?;
+        for op in &program.operations {
+            unique(&mut values, &op.name)?;
+            let mut seen = HashSet::new();
+            let mut params = vec![];
+            for (name, ty) in &op.params {
+                unique(&mut seen, name)?;
+                params.push(g.ty(ty, TypeScope::plain(&[]))?);
+            }
+            let result = op
+                .result
+                .as_ref()
+                .map(|ty| g.ty(ty, TypeScope::plain(&[])))
+                .transpose()?
+                .unwrap_or(Ty::Unit);
+            let effects = EffectRow {
+                labels: Effects::from([op.name.text.clone()]),
+                tail: None,
+            };
+            let ty = Ty::Function(params, Box::new(result), effects);
+            g.operations
+                .insert(op.name.text.clone(), (op.name.span, ty));
+        }
         for f in &program.functions {
+            if (f.test || matches!(f.name.text.as_str(), "main" | "@::main"))
+                && let Some(label) = f
+                    .effects
+                    .labels
+                    .iter()
+                    .find(|s| !EFFECTS.contains(&s.as_str()))
+            {
+                return Err(Diagnostic::new(
+                    "SHK-E001",
+                    f.name.span,
+                    format!("unhandled effect {} at entry point", display_name(label)),
+                ));
+            }
             unique(&mut values, &f.name)?;
             let mut generic_names = HashSet::new();
             for n in &f.generics {

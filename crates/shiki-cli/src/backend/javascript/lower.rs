@@ -7,6 +7,9 @@ use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
+    if let Some(op) = program.operations.first() {
+        return Err(unsupported(op.name.span, "user effect"));
+    }
     let functions = program
         .functions
         .iter()

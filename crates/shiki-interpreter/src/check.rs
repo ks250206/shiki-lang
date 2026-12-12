@@ -1,4 +1,4 @@
-mod effects;
+pub(crate) mod effects;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -199,6 +199,10 @@ fn infer_program<'a>(
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
+    for (span, ty) in globals.operations.values() {
+        types.insert(*span, ty.clone());
+        definitions.insert(*span, *span);
+    }
     let functions = program
         .functions
         .iter()
@@ -671,41 +675,73 @@ impl Checker<'_> {
             return Err(Diagnostic::new(
                 "SHK-E001",
                 span,
-                format!("call requires the {effect} effect outside contracts and pure closures"),
+                format!(
+                    "call requires the {} effect outside contracts and pure closures",
+                    display_name(effect)
+                ),
             ));
         }
         Ok(())
     }
 
+    // Classify the task through any number of handlers. This runs before
+    // scoped_task checks arity, so malformed wrappers must stay diagnostic.
+    fn task_target(mut expr: &Expr) -> &Expr {
+        loop {
+            let args = match &expr.kind {
+                ExprKind::Method(_, _, args) => args,
+                ExprKind::Call(name, args) if effects::substitutions(&name.text).is_some() => args,
+                _ => return expr,
+            };
+            let Some(inner) = args.first() else {
+                return expr;
+            };
+            expr = inner;
+        }
+    }
+
     // Only join/select hand prepared arguments to worker threads. A direct
     // await, timeout or permit alone runs in the calling VM.
-    fn worker(&mut self, expr: &Expr) -> Fallible<Ty> {
-        let guarded = matches!(&expr.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
-        let result = self.task(expr, guarded)?;
-        let mut call = expr;
-        loop {
-            let ExprKind::Call(name, args) = &call.kind else {
-                unreachable!("checked task");
-            };
-            if matches!(name.text.as_str(), "Mutex.with" | "Semaphore.with") {
-                // The gate is statically a synchronized resource. Inspect
-                // the guarded job itself, not the unevaluated task wrapper.
-                call = &args[1];
-                continue;
-            }
-            for arg in args {
-                self.transfers
-                    .push((arg.span, self.types[&arg.span].clone(), true));
-            }
-            break;
+    fn worker(&mut self, expr: &Expr, handlers: &[&str]) -> Fallible<Ty> {
+        let target = Self::task_target(expr);
+        let guarded = matches!(&target.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
+        let result = self.scoped_task(expr, guarded, handlers)?;
+        // scoped_task checks handler captures and the gate. Inspect the
+        // arguments of the actual job, including handlers inside a gate.
+        let job = match &target.kind {
+            ExprKind::Call(_, args) if guarded => Self::task_target(&args[1]),
+            _ => target,
+        };
+        let ExprKind::Call(_, args) = &job.kind else {
+            unreachable!("checked task")
+        };
+        for arg in args {
+            self.transfers
+                .push((arg.span, self.types[&arg.span].clone(), true));
         }
         self.transfers.push((expr.span, result.clone(), false));
         Ok(result)
     }
 
     fn task(&mut self, expr: &Expr, group: bool) -> Fallible<Ty> {
+        self.scoped_task(expr, group, &[])
+    }
+
+    fn scoped_task(&mut self, expr: &Expr, group: bool, handlers: &[&str]) -> Fallible<Ty> {
         use Ty::{Int, String as Str};
         let expected = || Diagnostic::new("SHK-E002", expr.span, "expected a direct async call");
+        if let ExprKind::Method(base, method, args) = &expr.kind {
+            let ty = self.expr(base)?;
+            let Some(op) = self.handler_operation(base, method) else {
+                return Err(expected());
+            };
+            arity(method, 2, args.len())?;
+            let mut nested = handlers.to_vec();
+            nested.push(&op.text);
+            let result = self.scoped_task(&args[0], group, &nested)?;
+            self.task_operation_handler(op, ty, &args[1], handlers)?;
+            return Ok(result);
+        }
         let ExprKind::Call(n, args) = &expr.kind else {
             return Err(expected());
         };
@@ -719,7 +755,7 @@ impl Checker<'_> {
             }
             self.definitions.insert(n.span, sig.function.name.span);
             let ty = self.instantiate_call(n, sig)?;
-            return self.apply_declared(n, ty, args);
+            return self.apply_task(n, ty, args, handlers);
         }
         if !n.type_args.is_empty() {
             return Err(Diagnostic::new(
@@ -727,6 +763,16 @@ impl Checker<'_> {
                 n.span,
                 "host tasks have no explicit type parameters",
             ));
+        }
+        if let Some(operations) = effects::substitutions(&n.text) {
+            arity(n, 1 + operations.len(), args.len())?;
+            let mut nested = handlers.to_vec();
+            nested.push(&n.text);
+            let result = self.scoped_task(&args[0], group, &nested)?;
+            for (operation, arg) in operations.iter().zip(&args[1..]) {
+                self.check_substitution(operation, arg)?;
+            }
+            return Ok(result);
         }
         let ints = || Ty::Array(Box::new(Int));
         let headers = || Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str])));
@@ -740,9 +786,9 @@ impl Checker<'_> {
                         format!("{} expects 2 to {MAX_TASKS} tasks", n.text),
                     ));
                 }
-                let mut t = self.worker(&args[0])?;
+                let mut t = self.worker(&args[0], handlers)?;
                 for arg in &args[1..] {
-                    let next = self.worker(arg)?;
+                    let next = self.worker(arg, handlers)?;
                     t = self.join(t, next, arg.span)?;
                 }
                 return Ok(if n.text == "Task.select" {
@@ -766,12 +812,12 @@ impl Checker<'_> {
                         "Semaphore"
                     }),
                 )?;
-                return Ok(fallible(self.task(&args[1], false)?));
+                return Ok(fallible(self.scoped_task(&args[1], false, handlers)?));
             }
-            "Task.timeout" if group => {
+            "Task.timeout" if group && handlers.is_empty() => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
-                let join = matches!(&args[1].kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
+                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
             "Ai.generate" | "Ai.tool" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {
@@ -947,6 +993,7 @@ impl Checker<'_> {
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
             "Env.get" => ("Environment", vec![Str], Ty::Option(Box::new(Str))),
+            "Random.bytes" => ("Random", vec![Int], ints()),
             "Uuid.v4" => ("Random", vec![], Str),
             "Cli.args" => ("Console", vec![], Ty::Array(Box::new(Str))),
             "Cli.stdin" => ("Console", vec![], Str),
@@ -955,7 +1002,12 @@ impl Checker<'_> {
             "C.abs" | "Wit.apply" => ("Unsafe", vec![Int], Int),
             _ => return Err(expected()),
         };
-        self.require(effect, n.span)?;
+        if !handlers.iter().any(|name| {
+            effects::substitutions(name)
+                .is_some_and(|operations| operations.contains(&n.text.as_str()))
+        }) {
+            self.require(effect, n.span)?;
+        }
         self.apply(n, Ty::pure_fn(params, Box::new(fallible(result))), args)
     }
 
@@ -993,6 +1045,10 @@ impl Checker<'_> {
         }
         if let Some((ty, _)) = local {
             return self.apply(name, ty, args);
+        }
+        if let Some((span, ty)) = self.globals.operations.get(&name.text) {
+            self.definitions.insert(name.span, *span);
+            return self.apply(name, ty.clone(), args);
         }
         if matches!(name.text.as_str(), "Console.capture" | "Console.handle") {
             return self.console_handler(name, args);
@@ -1101,9 +1157,24 @@ impl Checker<'_> {
             .specialize(owner, self.globals.field(record, field)?))
     }
 
+    fn handler_operation<'e>(&self, base: &'e Expr, name: &Name) -> Option<&'e Name> {
+        if name.text == "handle"
+            && let ExprKind::Var(op) = &base.kind
+            && let Some((decl, _)) = self.globals.operations.get(&op.text)
+            && self.definitions.get(&op.span) == Some(decl)
+        {
+            Some(op)
+        } else {
+            None
+        }
+    }
+
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
         use Ty::{Array, Int};
         let ty = self.expr(base)?;
+        if let Some(op) = self.handler_operation(base, name) {
+            return self.operation_handler(op, ty, args);
+        }
         let method = match &ty {
             Ty::Named(record, _) => {
                 if let Some(sig) = self
@@ -1430,6 +1501,10 @@ impl Checker<'_> {
                 ty
             }
             Var(n) => match self.lookup(n)? {
+                None if let Some((span, ty)) = self.globals.operations.get(&n.text) => {
+                    self.definitions.insert(n.span, *span);
+                    ty.clone()
+                }
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
                     if sig.function.asynchronous || sig.function.effects.tail.is_some() {

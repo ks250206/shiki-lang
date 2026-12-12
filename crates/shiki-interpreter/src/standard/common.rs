@@ -44,11 +44,16 @@ pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {
 }
 
 pub(crate) fn array(bytes: Vec<u8>) -> Data<V> {
+    array_slice(&bytes)
+}
+
+// Let callers retain ownership of buffers that must be wiped on return.
+pub(crate) fn array_slice(bytes: &[u8]) -> Data<V> {
     if bytes.len() > BYTE_LIMIT {
         return Err("byte limit exceeded".into());
     }
     V::array(
-        bytes.into_iter().map(|v| int(v.into())).collect(),
+        bytes.iter().map(|&v| int(v.into())).collect(),
         Span::default(),
     )
     .map_err(|e| e.message)

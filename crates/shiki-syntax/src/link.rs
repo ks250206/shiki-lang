@@ -10,6 +10,8 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.http" => Some(include_str!("../std/http.shiki")),
         "std.web" => Some(include_str!("../std/web.shiki")),
         "std.bytes" => Some(include_str!("../std/bytes.shiki")),
+        "std.crypto" => Some(include_str!("../std/crypto.shiki")),
+        "std.random" => Some(include_str!("../std/random.shiki")),
         "std.hash" => Some(include_str!("../std/hash.shiki")),
         "std.uuid" => Some(include_str!("../std/uuid.shiki")),
         "std.regex" => Some(include_str!("../std/regex.shiki")),
@@ -87,6 +89,7 @@ pub fn load_package(
     for dep in loader.files {
         entry.expansions.extend(dep.expansions);
         entry.functions.extend(dep.functions);
+        entry.operations.extend(dep.operations);
         entry.proofs.extend(dep.proofs);
         entry.aliases.extend(dep.aliases);
         entry.structs.extend(dep.structs);
@@ -182,11 +185,16 @@ impl Loader<'_> {
             types,
             traits: p.traits.iter().map(|t| t.name.text.clone()).collect(),
             values,
+            operations: p.operations.iter().map(|op| symbol(&op.name)).collect(),
             locals: vec![],
         };
         scope.link(p)?;
         let mut public = Symbols::new();
-        for (kind, names) in [("type", scope.types), ("value", scope.values)] {
+        for (kind, names) in [
+            ("type", scope.types),
+            ("value", scope.values),
+            ("effect", scope.operations),
+        ] {
             for (name, visible) in names {
                 public.insert(format!("{kind}:{name}"), visible);
             }
@@ -203,6 +211,7 @@ struct Scope<'a> {
     types: Symbols,
     traits: HashSet<String>,
     values: Symbols,
+    operations: Symbols,
     locals: Vec<String>,
 }
 
@@ -258,6 +267,8 @@ impl Scope<'_> {
             } else {
                 let own = if kind == "type" {
                     &self.types
+                } else if kind == "effect" {
+                    &self.operations
                 } else {
                     &self.values
                 };
@@ -278,6 +289,23 @@ impl Scope<'_> {
         Ok(())
     }
 
+    fn row(&self, row: &mut EffectRow, span: Span) -> Fallible<()> {
+        for text in std::mem::take(&mut row.labels) {
+            let mut name = Name {
+                text,
+                span,
+                public: false,
+            };
+            if !EFFECTS.contains(&name.text.as_str()) {
+                self.resolve(&mut name, "effect")?;
+            }
+            if !row.labels.insert(name.text) {
+                return Err(Diagnostic::new("SHK-E001", span, "duplicate effect"));
+            }
+        }
+        Ok(())
+    }
+
     fn ty(&self, t: &mut Type) -> Fallible<()> {
         let args = match t {
             Type::Numeric(_) | Type::Const(..) | Type::Projection(_) => return Ok(()),
@@ -286,7 +314,8 @@ impl Scope<'_> {
                 self.resolve(n, "type")?;
                 args
             }
-            Type::Function(args, r, _) => {
+            Type::Function(args, r, row) => {
+                self.row(row, r.span().unwrap_or_default())?;
                 self.ty(r)?;
                 args
             }
@@ -317,9 +346,19 @@ impl Scope<'_> {
                 }
             }
         }
+        for op in &mut p.operations {
+            self.declare(&mut op.name);
+            for (_, ty) in &mut op.params {
+                self.ty(ty)?;
+            }
+            if let Some(r) = &mut op.result {
+                self.ty(r)?;
+            }
+        }
         for t in &mut p.traits {
             self.declare(&mut t.name);
             for m in &mut t.methods {
+                self.row(&mut m.effects, m.name.span)?;
                 for (_, ty) in &mut m.params {
                     self.ty(ty)?;
                 }
@@ -350,6 +389,7 @@ impl Scope<'_> {
         Ok(())
     }
     fn function(&mut self, f: &mut Function) -> Fallible<()> {
+        self.row(&mut f.effects, f.name.span)?;
         for g in &f.generics {
             if self.types.contains_key(&g.text) {
                 return Err(Diagnostic::new(
@@ -435,6 +475,7 @@ impl Scope<'_> {
             }
             Closure(c) => {
                 let c = std::sync::Arc::get_mut(c).expect("fresh syntax");
+                self.row(&mut c.effects, c.body.span)?;
                 for (n, t) in &mut c.params {
                     self.ty(t)?;
                     self.bind(n)?;

@@ -378,6 +378,8 @@ impl Server {
                 "Https" => &["get", "listen", "connect", "request"],
                 "Http2" => &["connect"],
                 "Http" => &[
+                    "handle",
+                    "handle_request",
                     "get",
                     "serve_once",
                     "connect",
@@ -407,10 +409,32 @@ impl Server {
                 "Rpc" => &["call", "call_int"],
                 "Sql" => &["query", "query_int", "transaction"],
                 "Process" => &["run"],
-                "Clock" => &["now_millis", "monotonic_nanos"],
+                "Console" => &["capture", "handle"],
+                "Clock" => &["handle", "now_millis", "monotonic_nanos"],
                 "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],
                 "Cli" => &["args", "stdin", "stderr"],
                 "Env" => &["get"],
+                "Random" => &[
+                    "handle",
+                    "bytes",
+                    "uniform",
+                    "integers",
+                    "normal",
+                    "bernoulli",
+                    "sample_indices",
+                ],
+                "Crypto" => &[
+                    "hmac_sha256",
+                    "hmac_sha256_verify",
+                    "hkdf_sha256",
+                    "aes256gcm_seal",
+                    "aes256gcm_open",
+                    "ed25519_public",
+                    "ed25519_sign",
+                    "ed25519_verify",
+                    "password_hash",
+                    "password_verify",
+                ],
                 "Uuid" => &["parse", "bytes", "from_bytes", "v4", "v7"],
                 "Regex" => &["is_match", "find", "find_all", "replace_all"],
                 "Bytes" => &[
@@ -423,6 +447,8 @@ impl Server {
                 ],
                 "Hash" => &["sha256", "sha512"],
                 "Fs" => &[
+                    "handle_read",
+                    "handle_read_bytes",
                     "read_text",
                     "write_text",
                     "read_bytes",
@@ -432,6 +458,7 @@ impl Server {
                 ],
                 "C" => &["abs"],
                 "Wit" => &["apply"],
+                name if words.windows(2).any(|p| p == ["effect", name]) => &["handle"],
                 _ => &[],
             };
             for method in methods {
@@ -471,6 +498,7 @@ impl Server {
                 "impl",
                 "import",
                 "pub",
+                "effect",
                 "effects",
                 "assert",
                 "requires",
@@ -485,10 +513,56 @@ impl Server {
                 add(name, 14);
             }
             for name in [
-                "Int", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128",
-                "String", "Bool", "F64", "F32", "F16", "BF16", "Tensor", "Quantity", "Complex",
-                "Char", "Array", "Map", "Set", "Csv", "Json", "Toml", "Yaml", "Clock", "Cli", "Fs",
-                "Iterator", "Option", "Result", "Unit", "Env", "Uuid", "Regex", "Bytes", "Hash",
+                "Int",
+                "I8",
+                "I16",
+                "I32",
+                "I64",
+                "I128",
+                "U8",
+                "U16",
+                "U32",
+                "U64",
+                "U128",
+                "String",
+                "Bool",
+                "F64",
+                "F32",
+                "F16",
+                "BF16",
+                "Tensor",
+                "Quantity",
+                "Complex",
+                "Char",
+                "Array",
+                "Map",
+                "Set",
+                "Csv",
+                "Json",
+                "Toml",
+                "Yaml",
+                "Clock",
+                "Cli",
+                "Fs",
+                "Iterator",
+                "Option",
+                "Result",
+                "Unit",
+                "Env",
+                "Uuid",
+                "Random",
+                "Crypto",
+                "Regex",
+                "Bytes",
+                "Hash",
+                "Console",
+                "Http",
+                "Https",
+                "Http2",
+                "WebSocket",
+                "HttpClient",
+                "HttpServer",
+                "HttpExchange",
             ] {
                 add(name, 7);
             }
@@ -510,7 +584,7 @@ impl Server {
                     "}" if scopes.len() > 1 => {
                         scopes.pop();
                     }
-                    "let" | "for" | "fn" | "struct" | "enum" | "trait" => {
+                    "let" | "for" | "fn" | "effect" | "struct" | "enum" | "trait" => {
                         let mut next = i + 1;
                         if words.get(next) == Some(&"mut") {
                             next += 1;

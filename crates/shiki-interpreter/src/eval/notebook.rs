@@ -109,7 +109,7 @@ impl Notebook {
             .iter()
             .filter_map(|item| {
                 if let Element::Node(node) = item
-                    && matches!(node.kind, "Macro" | "TypeAlias")
+                    && matches!(node.kind, "Macro" | "TypeAlias" | "Effect")
                 {
                     Some(node.text(src))
                 } else {
@@ -249,6 +249,7 @@ impl Notebook {
                     cells: Some(&values),
                     depth: 0,
                     console: vec![],
+                    handlers: vec![],
                     measures: vec![],
                     out: &mut out,
                     #[cfg(not(target_family = "wasm"))]
