@@ -1,0 +1,507 @@
+module std.optimize
+
+import std.random
+
+pub struct RootOptions {
+  pub tol: F64,
+  pub max_iter: Int,
+  invariant tol > 0.0 && max_iter >= 1 && max_iter <= 100000
+}
+
+pub fn default_root_options() -> RootOptions {
+  RootOptions.try_from(1e-12, 200).unwrap()
+}
+
+pub struct RootResult {
+  pub root: F64,
+  pub value: F64,
+  pub iterations: Int,
+  invariant iterations >= 0
+}
+
+pub struct MinimizeOptions {
+  pub tol: F64,
+  pub max_iter: Int,
+  invariant tol > 0.0 && max_iter >= 1 && max_iter <= 50000
+}
+
+pub fn default_minimize_options() -> MinimizeOptions {
+  MinimizeOptions.try_from(1e-8, 500).unwrap()
+}
+
+pub struct OptResult {
+  pub x: Array[F64],
+  pub value: F64,
+  pub iterations: Int,
+  invariant iterations >= 0
+}
+
+pub struct DeOptions {
+  pub population: Int,
+  pub generations: Int,
+  pub mutation: F64,
+  pub crossover: F64,
+  pub seed: Int,
+  invariant population >= 4 && generations >= 1 && mutation > 0.0 && mutation <= 2.0 && crossover >= 0.0 && crossover <= 1.0
+}
+
+pub fn default_de_options(seed: Int) -> DeOptions {
+  DeOptions.try_from(20, 80, 0.7, 0.8, seed).unwrap()
+}
+
+pub struct SimplexSolution {
+  pub x: Array[F64],
+  pub objective: F64,
+  pub iterations: Int,
+  invariant iterations >= 0
+}
+
+// --- 1D Root finding ---
+
+pub fn bisect(f: fn(F64) -> F64, a: F64, b: F64, opts: RootOptions) -> Result[RootResult, String] {
+  if a >= b { return Err("expected bracket a < b") }
+  let mut lo = a
+  let mut hi = b
+  let mut flo = f(lo)
+  let fhi = f(hi)
+  if flo == 0.0 { return RootResult.try_from(lo, flo, 0) }
+  if fhi == 0.0 { return RootResult.try_from(hi, fhi, 0) }
+  if (flo > 0.0 && fhi > 0.0) || (flo < 0.0 && fhi < 0.0) {
+    return Err("root is not bracketed")
+  }
+  for iter in 1..=opts.max_iter {
+    let mid = 0.5 * (lo + hi)
+    let fmid = f(mid)
+    if fmid == 0.0 || 0.5 * (hi - lo) <= opts.tol {
+      return RootResult.try_from(mid, fmid, iter)
+    }
+    if (flo < 0.0 && fmid < 0.0) || (flo > 0.0 && fmid > 0.0) {
+      lo = mid
+      flo = fmid
+    } else {
+      hi = mid
+    }
+  }
+  // Like brent and newton, running out of iterations is not a root.
+  Err("bisect did not converge within max_iter")
+}
+
+// Brent's method combining bisection, secant, and inverse quadratic interpolation.
+pub fn brent(f: fn(F64) -> F64, a0: F64, b0: F64, opts: RootOptions) -> Result[RootResult, String] {
+  if a0 >= b0 { return Err("expected bracket a < b") }
+  let mut a = a0
+  let mut b = b0
+  let mut fa = f(a)
+  let mut fb = f(b)
+  if fa == 0.0 { return RootResult.try_from(a, fa, 0) }
+  if fb == 0.0 { return RootResult.try_from(b, fb, 0) }
+  if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) {
+    return Err("root is not bracketed")
+  }
+  let mut c = a
+  let mut fc = fa
+  let mut d = b - a
+  let mut e = d
+  for iter in 1..=opts.max_iter {
+    if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+      c = a
+      fc = fa
+      d = b - a
+      e = d
+    }
+    if fc.abs() < fb.abs() {
+      a = b
+      b = c
+      c = a
+      fa = fb
+      fb = fc
+      fc = fa
+    }
+    let tol1 = 2.0 * 2.220446049250313e-16 * b.abs() + 0.5 * opts.tol
+    let xm = 0.5 * (c - b)
+    if xm.abs() <= tol1 || fb == 0.0 {
+      return RootResult.try_from(b, fb, iter)
+    }
+    if e.abs() >= tol1 && fa.abs() > fb.abs() {
+      let s = fb / fa
+      let mut p = 0.0
+      let mut q = 1.0
+      if a == c {
+        p = 2.0 * xm * s
+        q = 1.0 - s
+      } else {
+        let q1 = fa / fc
+        let r = fb / fc
+        p = s * (2.0 * xm * q1 * (q1 - r) - (b - a) * (r - 1.0))
+        q = (q1 - 1.0) * (r - 1.0) * (s - 1.0)
+      }
+      if p > 0.0 { q = -q }
+      p = p.abs()
+      let min1 = 3.0 * xm * q - (tol1 * q).abs()
+      let min2 = (e * q).abs()
+      let bound = if min1 < min2 { min1 } else { min2 }
+      if 2.0 * p < bound {
+        e = d
+        d = p / q
+      } else {
+        d = xm
+        e = d
+      }
+    } else {
+      d = xm
+      e = d
+    }
+    a = b
+    fa = fb
+    if d.abs() > tol1 {
+      b += d
+    } else if xm >= 0.0 {
+      b += tol1
+    } else {
+      b -= tol1
+    }
+    fb = f(b)
+  }
+  Err("brent did not converge")
+}
+
+pub fn newton(f: fn(F64) -> F64, df: fn(F64) -> F64, x0: F64, opts: RootOptions) -> Result[RootResult, String] {
+  let mut x = x0
+  for iter in 1..=opts.max_iter {
+    let fx = f(x)
+    if fx.abs() <= opts.tol {
+      return RootResult.try_from(x, fx, iter - 1)
+    }
+    let dfx = df(x)
+    if dfx == 0.0 { return Err("zero derivative in newton") }
+    let next = x - fx / dfx
+    if (next - x).abs() <= opts.tol {
+      return RootResult.try_from(next, f(next), iter)
+    }
+    x = next
+  }
+  Err("newton did not converge")
+}
+
+// --- Multivariate optimization ---
+
+fn vec_dot(a: Array[F64], b: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<a.len() { s += a[i] * b[i] }
+  s
+}
+
+fn vec_norm(a: Array[F64]) -> F64 {
+  vec_dot(a, a).sqrt()
+}
+
+fn vec_add_scaled(a: Array[F64], b: Array[F64], alpha: F64) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for i in 0..<a.len() { out = out.push(a[i] + alpha * b[i]) }
+  out
+}
+
+// BFGS quasi-Newton minimization using Shiki's reverse-mode automatic differentiation.
+pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> Result[OptResult, String] {
+  let n = x0.len()
+  if n == 0 || n > 128 { return Err("BFGS dimension must be in 1..=128") }
+  let mut x = x0
+  let (fx0, g0) = x.value_and_grad(f)?
+  let mut fx = fx0
+  let mut g = g0
+  // Inverse Hessian approximation H initialized to identity.
+  let mut h: Array[Array[F64]] = []
+  for i in 0..<n {
+    let mut row: Array[F64] = []
+    for j in 0..<n { row = row.push(if i == j { 1.0 } else { 0.0 }) }
+    h = h.push(row)
+  }
+  for iter in 1..=opts.max_iter {
+    if vec_norm(g) <= opts.tol {
+      return OptResult.try_from(x, fx, iter - 1)
+    }
+    // Search direction p = -H * g
+    let mut p: Array[F64] = []
+    for i in 0..<n {
+      let mut acc = 0.0
+      for j in 0..<n { acc += h[i][j] * g[j] }
+      p = p.push(-acc)
+    }
+    let mut slope = vec_dot(g, p)
+    if slope >= 0.0 {
+      // Fallback to steepest descent if H loses positive definiteness.
+      p = []
+      for i in 0..<n { p = p.push(-g[i]) }
+      slope = vec_dot(g, p)
+    }
+    // Armijo backtracking line search.
+    let mut alpha = 1.0
+    let mut x_next = vec_add_scaled(x, p, alpha)
+    let mut f_next = f(x_next)
+    let mut ls = 0
+    while f_next > fx + 1e-4 * alpha * slope && ls < 40 {
+      alpha = alpha * 0.5
+      x_next = vec_add_scaled(x, p, alpha)
+      f_next = f(x_next)
+      ls += 1
+    }
+    let (_, g_next) = x_next.value_and_grad(f)?
+    let mut s: Array[F64] = []
+    let mut y: Array[F64] = []
+    for i in 0..<n {
+      s = s.push(x_next[i] - x[i])
+      y = y.push(g_next[i] - g[i])
+    }
+    let sy = vec_dot(s, y)
+    if sy > 1e-14 {
+      let rho = 1.0 / sy
+      let mut hy: Array[F64] = []
+      for i in 0..<n {
+        let mut acc = 0.0
+        for j in 0..<n { acc += h[i][j] * y[j] }
+        hy = hy.push(acc)
+      }
+      let yhy = vec_dot(y, hy)
+      let c1 = (1.0 + rho * yhy) * rho
+      for i in 0..<n {
+        let mut row = h[i]
+        for j in 0..<n {
+          row[j] = row[j] + c1 * s[i] * s[j] - rho * (hy[i] * s[j] + s[i] * hy[j])
+        }
+        h[i] = row
+      }
+    }
+    x = x_next
+    fx = f_next
+    g = g_next
+    if vec_norm(s) <= opts.tol * (1.0 + vec_norm(x)) && vec_norm(g) <= opts.tol {
+      return OptResult.try_from(x, fx, iter)
+    }
+  }
+  Err("bfgs did not converge within max_iter")
+}
+
+// Derivative-free Nelder-Mead simplex minimization.
+pub fn nelder_mead(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> Result[OptResult, String] {
+  let n = x0.len()
+  if n == 0 || n > 32 { return Err("Nelder-Mead dimension must be in 1..=32") }
+  let mut simplex: Array[Array[F64]] = [x0]
+  let mut values: Array[F64] = [f(x0)]
+  for i in 0..<n {
+    let mut pt = x0
+    let delta = if pt[i] == 0.0 { 0.00025 } else { 0.05 * pt[i] }
+    pt[i] = pt[i] + delta
+    simplex = simplex.push(pt)
+    values = values.push(f(pt))
+  }
+  let m = n + 1
+  for iter in 1..=opts.max_iter {
+    // Order indices by objective value (simple selection sort on small m <= 33).
+    for i in 0..<m {
+      let mut best = i
+      for j in (i + 1)..<m {
+        if values[j] < values[best] { best = j }
+      }
+      if best != i {
+        let tv = values[i]
+        values[i] = values[best]
+        values[best] = tv
+        let tp = simplex[i]
+        simplex[i] = simplex[best]
+        simplex[best] = tp
+      }
+    }
+    if (values[m - 1] - values[0]).abs() <= opts.tol {
+      return OptResult.try_from(simplex[0], values[0], iter - 1)
+    }
+    // Centroid of best n vertices.
+    let mut centroid: Array[F64] = []
+    for j in 0..<n {
+      let mut acc = 0.0
+      for i in 0..<n { acc += simplex[i][j] }
+      centroid = centroid.push(acc / n.to_f64())
+    }
+    let worst = simplex[n]
+    let mut xr: Array[F64] = []
+    for j in 0..<n { xr = xr.push(centroid[j] + (centroid[j] - worst[j])) }
+    let fr = f(xr)
+    if fr < values[0] {
+      let mut xe: Array[F64] = []
+      for j in 0..<n { xe = xe.push(centroid[j] + 2.0 * (xr[j] - centroid[j])) }
+      let fe = f(xe)
+      if fe < fr {
+        simplex[n] = xe
+        values[n] = fe
+      } else {
+        simplex[n] = xr
+        values[n] = fr
+      }
+    } else if fr < values[n - 1] {
+      simplex[n] = xr
+      values[n] = fr
+    } else {
+      let mut xc: Array[F64] = []
+      if fr < values[n] {
+        for j in 0..<n { xc = xc.push(centroid[j] + 0.5 * (xr[j] - centroid[j])) }
+      } else {
+        for j in 0..<n { xc = xc.push(centroid[j] + 0.5 * (worst[j] - centroid[j])) }
+      }
+      let fc = f(xc)
+      if fc < values[n] {
+        simplex[n] = xc
+        values[n] = fc
+      } else {
+        let best_pt = simplex[0]
+        for i in 1..<m {
+          let mut shrunk: Array[F64] = []
+          for j in 0..<n { shrunk = shrunk.push(best_pt[j] + 0.5 * (simplex[i][j] - best_pt[j])) }
+          simplex[i] = shrunk
+          values[i] = f(shrunk)
+        }
+      }
+    }
+  }
+  Err("nelder_mead did not converge within max_iter")
+}
+
+// Reproducible global optimization via Differential Evolution (DE/rand/1/bin) using SplitMix64.
+pub fn differential_evolution(f: fn(Array[F64]) -> F64, lower: Array[F64], upper: Array[F64], opts: DeOptions) -> Result[OptResult, String] {
+  let d = lower.len()
+  if d == 0 || d != upper.len() || d > 32 {
+    return Err("bounds must be nonempty equal-length arrays up to 32 dimensions")
+  }
+  for j in 0..<d {
+    if lower[j] >= upper[j] { return Err("expected lower[j] < upper[j]") }
+  }
+  let np = opts.population
+  let init_u = random.uniform(opts.seed, np * d)?
+  let mut pop: Array[Array[F64]] = []
+  let mut vals: Array[F64] = []
+  let mut best_idx = 0
+  for i in 0..<np {
+    let mut ind: Array[F64] = []
+    for j in 0..<d {
+      ind = ind.push(lower[j] + (upper[j] - lower[j]) * init_u[i * d + j])
+    }
+    let v = f(ind)
+    pop = pop.push(ind)
+    vals = vals.push(v)
+    if v < vals[best_idx] { best_idx = i }
+  }
+  for gen in 1..=opts.generations {
+    let step_seed = opts.seed ^ (gen * 1103515245 + 12345)
+    let rands = random.uniform(step_seed, np * (d + 4))?
+    let mut off = 0
+    for i in 0..<np {
+      let mut a = (rands[off] * np.to_f64()).floor().to_int().unwrap_or(0) % np
+      off += 1
+      if a == i { a = (a + 1) % np }
+      let mut b = (rands[off] * np.to_f64()).floor().to_int().unwrap_or(0) % np
+      off += 1
+      while b == i || b == a { b = (b + 1) % np }
+      let mut c = (rands[off] * np.to_f64()).floor().to_int().unwrap_or(0) % np
+      off += 1
+      while c == i || c == a || c == b { c = (c + 1) % np }
+      let j_rand = (rands[off] * d.to_f64()).floor().to_int().unwrap_or(0) % d
+      off += 1
+      let mut trial: Array[F64] = []
+      for j in 0..<d {
+        let u = rands[off]
+        off += 1
+        let cand = if u < opts.crossover || j == j_rand {
+          (pop[a][j] + opts.mutation * (pop[b][j] - pop[c][j])).max(lower[j]).min(upper[j])
+        } else {
+          pop[i][j]
+        }
+        trial = trial.push(cand)
+      }
+      let fv = f(trial)
+      if fv <= vals[i] {
+        pop[i] = trial
+        vals[i] = fv
+        if fv < vals[best_idx] { best_idx = i }
+      }
+    }
+  }
+  OptResult.try_from(pop[best_idx], vals[best_idx], opts.generations)
+}
+
+// Linear programming via primal simplex:
+// minimize c^T x subject to A x <= b, x >= 0 (with b >= 0).
+pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Result[SimplexSolution, String] {
+  let n = c.len()
+  let m = b_ub.len()
+  if n == 0 || m == 0 || a_ub.len() != m {
+    return Err("invalid linear program dimensions")
+  }
+  for i in 0..<m {
+    if a_ub[i].len() != n { return Err("constraint row length mismatch") }
+    if b_ub[i] < 0.0 { return Err("simplex requires non-negative RHS b >= 0") }
+  }
+  let cols = n + m + 1
+  let mut tab: Array[Array[F64]] = []
+  let mut basis: Array[Int] = []
+  for i in 0..<m {
+    let mut row: Array[F64] = []
+    for j in 0..<n { row = row.push(a_ub[i][j]) }
+    for j in 0..<m { row = row.push(if i == j { 1.0 } else { 0.0 }) }
+    row = row.push(b_ub[i])
+    tab = tab.push(row)
+    basis = basis.push(n + i)
+  }
+  let mut obj_row: Array[F64] = []
+  for j in 0..<n { obj_row = obj_row.push(c[j]) }
+  for _ in 0..=m { obj_row = obj_row.push(0.0) }
+  tab = tab.push(obj_row)
+
+  let max_iter = 1000
+  for iter in 1..=max_iter {
+    // Bland's rule: first entering column with negative reduced cost.
+    let mut enter = -1
+    for j in 0..<(n + m) {
+      if tab[m][j] < -1e-12 {
+        enter = j
+        break
+      }
+    }
+    if enter < 0 {
+      let mut x: Array[F64] = []
+      for _ in 0..<n { x = x.push(0.0) }
+      for i in 0..<m {
+        if basis[i] < n {
+          x[basis[i]] = tab[i][cols - 1]
+        }
+      }
+      return SimplexSolution.try_from(x, -tab[m][cols - 1], iter - 1)
+    }
+    let mut leave = -1
+    let mut best_ratio = 0.0
+    for i in 0..<m {
+      let aij = tab[i][enter]
+      if aij > 1e-12 {
+        let ratio = tab[i][cols - 1] / aij
+        if leave < 0 || ratio < best_ratio - 1e-12 {
+          leave = i
+          best_ratio = ratio
+        }
+      }
+    }
+    if leave < 0 { return Err("linear program is unbounded") }
+    let pivot = tab[leave][enter]
+    let mut prow = tab[leave]
+    for j in 0..<cols { prow[j] = prow[j] / pivot }
+    tab[leave] = prow
+    for i in 0..=m {
+      if i != leave {
+        let factor = tab[i][enter]
+        if factor != 0.0 {
+          let mut row = tab[i]
+          for j in 0..<cols { row[j] = row[j] - factor * prow[j] }
+          tab[i] = row
+        }
+      }
+    }
+    basis[leave] = enter
+  }
+  Err("simplex iteration limit exceeded")
+}

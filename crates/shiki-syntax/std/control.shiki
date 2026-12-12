@@ -1,0 +1,202 @@
+module std.control
+
+import std.linalg
+
+// --- Discrete-time PID controller with anti-windup and derivative-on-measurement ---
+
+pub struct PidConfig {
+  pub kp: F64,
+  pub ki: F64,
+  pub kd: F64,
+  pub out_min: F64,
+  pub out_max: F64,
+  invariant kp.is_finite() && ki.is_finite() && kd.is_finite() && out_min.is_finite() && out_max.is_finite() && out_min <= out_max
+}
+
+pub struct PidState {
+  pub config: PidConfig,
+  pub integral: F64,
+  pub prev_measurement: Option[F64],
+}
+
+pub fn pid_config(kp: F64, ki: F64, kd: F64, out_min: F64, out_max: F64) -> Result[PidConfig, String] {
+  PidConfig.try_from(kp, ki, kd, out_min, out_max)
+}
+
+pub fn pid(config: PidConfig) -> PidState {
+  PidState { config: config, integral: 0.0, prev_measurement: None }
+}
+
+impl PidState {
+  pub fn reset(self: Self) -> Self {
+    PidState { config: self.config, integral: 0.0, prev_measurement: None }
+  }
+
+  // Advance by `dt > 0` seconds and return `(control_output, next_state)`.
+  pub fn step(self: Self, setpoint: F64, measurement: F64, dt: F64) -> Result[(F64, Self), String] {
+    if !(dt > 0.0 && dt.is_finite()) { return Err("PID dt must be positive and finite") }
+    if !setpoint.is_finite() || !measurement.is_finite() {
+      return Err("PID setpoint and measurement must be finite")
+    }
+    let err = setpoint - measurement
+    let p_term = self.config.kp * err
+    let d_term = match self.prev_measurement {
+      Some(prev) => -self.config.kd * ((measurement - prev) / dt),
+      None => 0.0,
+    }
+    let cand_integral = self.integral + err * dt
+    let raw = p_term + self.config.ki * cand_integral + d_term
+    if !raw.is_finite() { return Err("PID computation overflowed to non-finite value") }
+    // Conditional integration anti-windup: freeze integral when saturated in same direction as ki*err.
+    let ki_err = self.config.ki * err
+    let saturated_hi = raw > self.config.out_max && ki_err > 0.0
+    let saturated_lo = raw < self.config.out_min && ki_err < 0.0
+    let next_integral = if saturated_hi || saturated_lo { self.integral } else { cand_integral }
+    let unclamped = p_term + self.config.ki * next_integral + d_term
+    let output = unclamped.max(self.config.out_min).min(self.config.out_max)
+    let next_state = PidState {
+      config: self.config,
+      integral: next_integral,
+      prev_measurement: Some(measurement),
+    }
+    Ok((output, next_state))
+  }
+}
+
+// --- Discrete-time linear state-space model: x[k+1] = A x[k] + B u[k], y[k] = C x[k] + D u[k] ---
+
+pub struct StateSpace {
+  pub a: linalg.Matrix,
+  pub b: linalg.Matrix,
+  pub c: linalg.Matrix,
+  pub d: linalg.Matrix,
+}
+
+fn check_finite_vec(v: Array[F64], label: String) -> Result[Unit, String] {
+  for x in v {
+    if !x.is_finite() { return Err(label + " must contain only finite values") }
+  }
+  Ok(())
+}
+
+pub fn state_space(a: linalg.Matrix, b: linalg.Matrix, c: linalg.Matrix, d: linalg.Matrix) -> Result[StateSpace, String] {
+  let nx = a.row_count()
+  if a.col_count() != nx { return Err("A matrix must be square") }
+  if b.row_count() != nx { return Err("B rows must match state dimension") }
+  if c.col_count() != nx { return Err("C cols must match state dimension") }
+  if d.row_count() != c.row_count() || d.col_count() != b.col_count() {
+    return Err("D matrix dimensions mismatch")
+  }
+  Ok(StateSpace { a: a, b: b, c: c, d: d })
+}
+
+fn vec_add(a: Array[F64], b: Array[F64]) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for i in 0..<a.len() { out = out.push(a[i] + b[i]) }
+  out
+}
+
+impl StateSpace {
+  pub fn step(self: Self, x: Array[F64], u: Array[F64]) -> Result[(Array[F64], Array[F64]), String] {
+    check_finite_vec(x, "state vector")?
+    check_finite_vec(u, "input vector")?
+    let x_next = vec_add(self.a.mul_vec(x)?, self.b.mul_vec(u)?)
+    let y = vec_add(self.c.mul_vec(x)?, self.d.mul_vec(u)?)
+    Ok((x_next, y))
+  }
+
+  pub fn simulate(self: Self, x0: Array[F64], inputs: Array[Array[F64]]) -> Result[Array[Array[F64]], String] {
+    let mut x = x0
+    let mut outputs: Array[Array[F64]] = []
+    for u in inputs {
+      let (xn, y) = self.step(x, u)?
+      x = xn
+      outputs = outputs.push(y)
+    }
+    Ok(outputs)
+  }
+}
+
+// --- 1D Scalar Kalman Filter ---
+
+pub struct Kalman1D {
+  pub state: F64,
+  pub variance: F64,
+  pub process_noise: F64,
+  pub measurement_noise: F64,
+  invariant state.is_finite() && variance.is_finite() && process_noise.is_finite() && measurement_noise.is_finite() && variance >= 0.0 && process_noise >= 0.0 && measurement_noise > 0.0
+}
+
+pub fn kalman_1d(initial_state: F64, initial_variance: F64, process_noise: F64, measurement_noise: F64) -> Result[Kalman1D, String] {
+  Kalman1D.try_from(initial_state, initial_variance, process_noise, measurement_noise)
+}
+
+impl Kalman1D {
+  pub fn predict(self: Self, delta: F64) -> Result[Self, String] {
+    if !delta.is_finite() { return Err("Kalman1D predict delta must be finite") }
+    Kalman1D.try_from(self.state + delta, self.variance + self.process_noise, self.process_noise, self.measurement_noise)
+  }
+
+  pub fn update(self: Self, measurement: F64) -> Result[Self, String] {
+    if !measurement.is_finite() { return Err("Kalman1D measurement must be finite") }
+    let gain = self.variance / (self.variance + self.measurement_noise)
+    let next_state = self.state + gain * (measurement - self.state)
+    let omk = 1.0 - gain
+    // Joseph-form scalar covariance update guarantees non-negative variance.
+    let next_var = omk * omk * self.variance + gain * gain * self.measurement_noise
+    Kalman1D.try_from(next_state, next_var.max(0.0), self.process_noise, self.measurement_noise)
+  }
+}
+
+// --- Multivariate Linear Kalman Filter ---
+
+pub struct KalmanFilter {
+  pub x: Array[F64],
+  pub p: linalg.Matrix,
+  pub f: linalg.Matrix,
+  pub h: linalg.Matrix,
+  pub q: linalg.Matrix,
+  pub r: linalg.Matrix,
+}
+
+pub fn kalman_filter(x0: Array[F64], p0: linalg.Matrix, f: linalg.Matrix, h: linalg.Matrix, q: linalg.Matrix, r: linalg.Matrix) -> Result[KalmanFilter, String] {
+  check_finite_vec(x0, "initial state x0")?
+  let nx = x0.len()
+  let nz = h.row_count()
+  if nx == 0 || f.row_count() != nx || f.col_count() != nx { return Err("F matrix dimension mismatch") }
+  if p0.row_count() != nx || p0.col_count() != nx { return Err("P matrix dimension mismatch") }
+  if q.row_count() != nx || q.col_count() != nx { return Err("Q matrix dimension mismatch") }
+  if h.col_count() != nx { return Err("H matrix dimension mismatch") }
+  if r.row_count() != nz || r.col_count() != nz { return Err("R matrix dimension mismatch") }
+  Ok(KalmanFilter { x: x0, p: p0, f: f, h: h, q: q, r: r })
+}
+
+impl KalmanFilter {
+  pub fn predict(self: Self) -> Result[Self, String] {
+    let x_pred = self.f.mul_vec(self.x)?
+    let ft = self.f.transpose()?
+    let p_pred = self.f.matmul(self.p)?.matmul(ft)?.add(self.q)?
+    Ok(KalmanFilter { x: x_pred, p: p_pred, f: self.f, h: self.h, q: self.q, r: self.r })
+  }
+
+  pub fn update(self: Self, z: Array[F64]) -> Result[Self, String] {
+    check_finite_vec(z, "measurement vector")?
+    if z.len() != self.h.row_count() { return Err("measurement vector length mismatch") }
+    let hx = self.h.mul_vec(self.x)?
+    let mut innov: Array[F64] = []
+    for i in 0..<z.len() { innov = innov.push(z[i] - hx[i]) }
+    let ht = self.h.transpose()?
+    let s = self.h.matmul(self.p)?.matmul(ht)?.add(self.r)?
+    let s_inv = linalg.inv(s)?
+    let k = self.p.matmul(ht)?.matmul(s_inv)?
+    let dx = k.mul_vec(innov)?
+    let x_next = vec_add(self.x, dx)
+    // Joseph stabilized covariance update: (I - K H) P (I - K H)^T + K R K^T.
+    let eye = linalg.identity(self.x.len())?
+    let ikh = eye.sub(k.matmul(self.h)?)?
+    let ikh_t = ikh.transpose()?
+    let kt = k.transpose()?
+    let p_next = ikh.matmul(self.p)?.matmul(ikh_t)?.add(k.matmul(self.r)?.matmul(kt)?)?
+    Ok(KalmanFilter { x: x_next, p: p_next, f: self.f, h: self.h, q: self.q, r: self.r })
+  }
+}

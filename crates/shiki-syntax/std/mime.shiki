@@ -1,0 +1,294 @@
+module std.mime
+
+import std.path as path_util
+
+// Pure MIME MediaType parsing, file-extension mapping, and RFC 9110 Accept negotiation.
+
+fn is_tchar(c: Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+fn valid_token(s: String) -> Bool {
+  if s.is_empty() || s.len() > 128 { return false }
+  for c in s.chars().collect() {
+    if !is_tchar(c) { return false }
+  }
+  true
+}
+
+pub struct MediaType {
+  pub kind: String,
+  pub subtype: String,
+  pub params: Array[(String, String)],
+  invariant valid_token(kind) && valid_token(subtype) && (kind != "*" || subtype == "*")
+}
+
+fn split_unquoted(s: String, sep: Char) -> Result[Array[String], String] {
+  let cs = s.chars().collect()
+  let mut parts: Array[String] = []
+  let mut cur = ""
+  let mut in_quotes = false
+  let mut i = 0
+  while i < cs.len() {
+    let c = cs[i]
+    if in_quotes {
+      if c == '\\' {
+        if i + 1 >= cs.len() { return Err("unterminated escape in quoted string") }
+        cur = cur + c.to_string() + cs[i + 1].to_string()
+        i += 2
+        continue
+      }
+      if c == '"' { in_quotes = false }
+      cur = cur + c.to_string()
+    } else {
+      if c == '"' {
+        in_quotes = true
+        cur = cur + c.to_string()
+      } else if c == sep {
+        parts = parts.push(cur)
+        cur = ""
+      } else {
+        cur = cur + c.to_string()
+      }
+    }
+    i += 1
+  }
+  if in_quotes { return Err("unterminated quoted string in media type") }
+  Ok(parts.push(cur))
+}
+
+fn unquote_param(raw: String) -> Result[String, String] {
+  let t = raw.trim()
+  if !t.starts_with("\"") { return Ok(t) }
+  if t.len() < 2 || !t.ends_with("\"") { return Err("unterminated quoted parameter value") }
+  let cs = t.chars().collect()
+  let mut out = ""
+  let mut i = 1
+  while i < cs.len() - 1 {
+    let c = cs[i]
+    if c == '\\' {
+      if i + 1 >= cs.len() - 1 { return Err("unterminated escape in quoted parameter") }
+      out = out + cs[i + 1].to_string()
+      i += 2
+    } else {
+      out = out + c.to_string()
+      i += 1
+    }
+  }
+  Ok(out)
+}
+
+fn format_param_value(v: String) -> String {
+  if valid_token(v) { return v }
+  "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+pub fn parse(header: String) -> Result[MediaType, String] {
+  if header.byte_len() > 4096 { return Err("MediaType header too large") }
+  let parts = split_unquoted(header, ';')?
+  let main = parts[0].trim()
+  let slash = main.find("/").ok_or("expected type/subtype in media type")?
+  let kind = main.substring(0, slash).unwrap_or("").trim().to_lower()
+  let subtype = main.substring(slash + 1, main.len()).unwrap_or("").trim().to_lower()
+  if !valid_token(kind) || !valid_token(subtype) {
+    return Err("invalid media type: " + main)
+  }
+  if kind == "*" && subtype != "*" {
+    return Err("wildcard kind '*' requires wildcard subtype '*'")
+  }
+  let mut params: Array[(String, String)] = []
+  for i in 1..<parts.len() {
+    let seg = parts[i].trim()
+    if seg.is_empty() { continue }
+    let eq = seg.find("=").ok_or("expected key=value parameter in media type")?
+    let k = seg.substring(0, eq).unwrap_or("").trim().to_lower()
+    let v = unquote_param(seg.substring(eq + 1, seg.len()).unwrap_or(""))?
+    if !valid_token(k) { return Err("invalid media type parameter name: " + k) }
+    params = params.push((k, v))
+  }
+  MediaType.try_from(kind, subtype, params)
+}
+
+impl MediaType {
+  pub fn essence(self: Self) -> String {
+    self.kind + "/" + self.subtype
+  }
+
+  pub fn param(self: Self, name: String) -> Option[String] {
+    let target = name.to_lower()
+    for pair in self.params {
+      if pair.0 == target { return Some(pair.1) }
+    }
+    None
+  }
+
+  pub fn charset(self: Self) -> Option[String] {
+    self.param("charset")
+  }
+
+  pub fn to_string(self: Self) -> String {
+    let mut out = self.essence()
+    for pair in self.params {
+      out = out + "; " + pair.0 + "=" + format_param_value(pair.1)
+    }
+    out
+  }
+
+  // Returns true if `self` matches `pattern` (supporting `*/*` and `type/*`).
+  pub fn matches(self: Self, pattern: MediaType) -> Bool {
+    if pattern.kind == "*" && pattern.subtype == "*" { return true }
+    if pattern.kind == self.kind && pattern.subtype == "*" { return true }
+    pattern.kind == self.kind && pattern.subtype == self.subtype
+  }
+}
+
+pub fn from_extension(ext: String) -> Option[String] {
+  let mut e = ext.trim().to_lower()
+  if e.starts_with(".") { e = e.substring(1, e.len()).unwrap_or("") }
+  if e == "html" || e == "htm" { return Some("text/html; charset=utf-8") }
+  if e == "css" { return Some("text/css; charset=utf-8") }
+  if e == "js" || e == "mjs" { return Some("text/javascript; charset=utf-8") }
+  if e == "json" { return Some("application/json") }
+  if e == "jsonl" || e == "ndjson" { return Some("application/x-ndjson") }
+  if e == "xml" { return Some("application/xml") }
+  if e == "svg" { return Some("image/svg+xml") }
+  if e == "txt" || e == "log" || e == "shiki" { return Some("text/plain; charset=utf-8") }
+  if e == "csv" { return Some("text/csv; charset=utf-8") }
+  if e == "tsv" { return Some("text/tab-separated-values; charset=utf-8") }
+  if e == "md" || e == "markdown" { return Some("text/markdown; charset=utf-8") }
+  if e == "toml" { return Some("application/toml") }
+  if e == "yaml" || e == "yml" { return Some("application/yaml") }
+  if e == "ini" || e == "cfg" { return Some("text/plain; charset=utf-8") }
+  if e == "wasm" { return Some("application/wasm") }
+  if e == "pdf" { return Some("application/pdf") }
+  if e == "png" { return Some("image/png") }
+  if e == "jpg" || e == "jpeg" { return Some("image/jpeg") }
+  if e == "gif" { return Some("image/gif") }
+  if e == "webp" { return Some("image/webp") }
+  if e == "avif" { return Some("image/avif") }
+  if e == "ico" { return Some("image/x-icon") }
+  if e == "zip" { return Some("application/zip") }
+  if e == "gz" || e == "gzip" { return Some("application/gzip") }
+  if e == "tar" { return Some("application/x-tar") }
+  if e == "mp3" { return Some("audio/mpeg") }
+  if e == "wav" { return Some("audio/wav") }
+  if e == "ogg" { return Some("audio/ogg") }
+  if e == "mp4" { return Some("video/mp4") }
+  if e == "webm" { return Some("video/webm") }
+  if e == "woff" { return Some("font/woff") }
+  if e == "woff2" { return Some("font/woff2") }
+  if e == "ttf" { return Some("font/ttf") }
+  if e == "otf" { return Some("font/otf") }
+  if e == "bin" || e == "octet-stream" { return Some("application/octet-stream") }
+  None
+}
+
+pub fn from_path(p: String) -> Option[String] {
+  match path_util.extension(p) {
+    Some(ext) => from_extension(ext),
+    None => None,
+  }
+}
+
+// RFC 9110 §12.5.1: a range with media-type parameters is more specific than
+// the bare type, and only matches representations carrying those parameters.
+// "q" is the weight, not a parameter of the range.
+fn range_params(pattern: MediaType) -> Array[(String, String)] {
+  let mut out: Array[(String, String)] = []
+  for pair in pattern.params {
+    if pair.0 != "q" { out = out.push(pair) }
+  }
+  out
+}
+
+fn param_values_equal(name: String, a: String, b: String) -> Bool {
+  if name == "charset" { a.to_lower() == b.to_lower() } else { a == b }
+}
+
+fn range_matches(cand: MediaType, pattern: MediaType) -> Bool {
+  if !cand.matches(pattern) { return false }
+  for pair in range_params(pattern) {
+    match cand.param(pair.0) {
+      Some(v) => { if !param_values_equal(pair.0, v, pair.1) { return false } },
+      None => return false,
+    }
+  }
+  true
+}
+
+fn specificity(pattern: MediaType) -> Int {
+  if pattern.kind == "*" { return 0 }
+  if pattern.subtype == "*" { return 1 }
+  if range_params(pattern).is_empty() { 2 } else { 3 }
+}
+
+fn parse_q_value(qs: String) -> Option[F64] {
+  let norm = if qs.starts_with(".") { "0" + qs } else { qs }
+  match norm.to_f64() {
+    Some(qv) if qv >= 0.0 && qv <= 1.0 && qv.is_finite() => Some(qv),
+    _ => None,
+  }
+}
+
+// Negotiate the best supported media type against an RFC 9110 Accept header.
+// Malformed ranges in the Accept header (such as legacy `*`) are safely ignored.
+pub fn negotiate(accept_header: String, supported: Array[String]) -> Result[Option[String], String] {
+  if supported.is_empty() { return Ok(None) }
+  let mut parsed_supported: Array[(String, MediaType)] = []
+  for s in supported {
+    parsed_supported = parsed_supported.push((s, parse(s)?))
+  }
+  let raw = accept_header.trim()
+  if raw.is_empty() { return Ok(Some(supported[0])) }
+
+  let items = match split_unquoted(raw, ',') {
+    Ok(xs) => xs,
+    Err(_) => return Ok(None),
+  }
+  let mut ranges: Array[(MediaType, F64)] = []
+  for item in items {
+    let trimmed = item.trim()
+    if trimmed.is_empty() { continue }
+    match parse(trimmed) {
+      Ok(mt) => {
+        match mt.param("q") {
+          Some(qs) => {
+            match parse_q_value(qs) {
+              Some(qv) => { ranges = ranges.push((mt, qv)) },
+              None => (),
+            }
+          }
+          None => { ranges = ranges.push((mt, 1.0)) },
+        }
+      }
+      Err(_) => (),
+    }
+  }
+
+  let mut best_name: Option[String] = None
+  let mut best_q = 0.0
+  let mut best_spec = -1
+  for pair in parsed_supported {
+    let cand = pair.1
+    let mut cand_spec = -1
+    let mut cand_q = 0.0
+    for r in ranges {
+      let pat = r.0
+      if range_matches(cand, pat) {
+        let sp = specificity(pat)
+        if sp > cand_spec || (sp == cand_spec && r.1 > cand_q) {
+          cand_spec = sp
+          cand_q = r.1
+        }
+      }
+    }
+    if cand_spec >= 0 && cand_q > 0.0 {
+      if cand_q > best_q || (cand_q == best_q && cand_spec > best_spec) {
+        best_q = cand_q
+        best_spec = cand_spec
+        best_name = Some(pair.0)
+      }
+    }
+  }
+  Ok(best_name)
+}

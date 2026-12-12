@@ -1,0 +1,279 @@
+module std.markdown
+
+import std.html
+
+pub enum Block {
+  Heading(Int, String),
+  Paragraph(String),
+  CodeBlock(String, String),
+  Quote(String),
+  BulletList(Array[String]),
+  OrderedList(Array[String]),
+  ThematicBreak,
+}
+
+fn is_ordered_item(line: String) -> Option[String] {
+  let cs = line.chars().collect()
+  let mut i = 0
+  while i < cs.len() && cs[i] >= '0' && cs[i] <= '9' { i += 1 }
+  if i == 0 || i + 1 >= cs.len() { return None }
+  if cs[i] == '.' && cs[i + 1] == ' ' {
+    Some(line.substring(i + 2, line.len()).unwrap_or("").trim())
+  } else {
+    None
+  }
+}
+
+pub fn parse(source: String) -> Result[Array[Block], String] {
+  if source.byte_len() > 262144 { return Err("Markdown input exceeds 256 KiB") }
+  let lines = source.lines()
+  let mut blocks: Array[Block] = []
+  let mut i = 0
+  while i < lines.len() {
+    let raw = lines[i]
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+      i += 1
+    } else if trimmed.starts_with("```") {
+      let lang = trimmed.substring(3, trimmed.len()).unwrap_or("").trim()
+      i += 1
+      let mut code_lines: Array[String] = []
+      while i < lines.len() && !lines[i].trim().starts_with("```") {
+        code_lines = code_lines.push(lines[i])
+        i += 1
+      }
+      if i < lines.len() { i += 1 }
+      blocks = blocks.push(CodeBlock(lang, code_lines.join("\n")))
+    } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+      blocks = blocks.push(ThematicBreak)
+      i += 1
+    } else if trimmed.starts_with("#") {
+      let cs = trimmed.chars().collect()
+      let mut level = 0
+      while level < cs.len() && level < 6 && cs[level] == '#' { level += 1 }
+      if level < cs.len() && cs[level] == ' ' {
+        let heading = trimmed.substring(level + 1, trimmed.len()).unwrap_or("").trim()
+        blocks = blocks.push(Heading(level, heading))
+        i += 1
+      } else {
+        blocks = blocks.push(Paragraph(trimmed))
+        i += 1
+      }
+    } else if trimmed.starts_with(">") {
+      let mut q_lines: Array[String] = []
+      while i < lines.len() && lines[i].trim().starts_with(">") {
+        let t = lines[i].trim()
+        let content = if t.starts_with("> ") { t.substring(2, t.len()).unwrap_or("") } else { t.substring(1, t.len()).unwrap_or("") }
+        q_lines = q_lines.push(content)
+        i += 1
+      }
+      blocks = blocks.push(Quote(q_lines.join("\n")))
+    } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+      let mut items: Array[String] = []
+      while i < lines.len() && (lines[i].trim().starts_with("- ") || lines[i].trim().starts_with("* ")) {
+        let t = lines[i].trim()
+        items = items.push(t.substring(2, t.len()).unwrap_or("").trim())
+        i += 1
+      }
+      blocks = blocks.push(BulletList(items))
+    } else if is_ordered_item(trimmed).is_some() {
+      let mut items: Array[String] = []
+      while i < lines.len() {
+        match is_ordered_item(lines[i].trim()) {
+          Some(item) => {
+            items = items.push(item)
+            i += 1
+          }
+          None => break,
+        }
+      }
+      blocks = blocks.push(OrderedList(items))
+    } else {
+      let mut p_lines: Array[String] = []
+      while i < lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("```") || t.starts_with("#") || t.starts_with(">") || t.starts_with("- ") || t.starts_with("* ") || t == "---" || is_ordered_item(t).is_some() {
+          break
+        }
+        p_lines = p_lines.push(t)
+        i += 1
+      }
+      blocks = blocks.push(Paragraph(p_lines.join(" ")))
+    }
+  }
+  Ok(blocks)
+}
+
+fn safe_url(raw: String) -> Bool {
+  let u = raw.trim()
+  u.starts_with("https://") || u.starts_with("http://") || (u.starts_with("/") && !u.starts_with("//"))
+}
+
+// Render inline Markdown (`code`, **bold**, *italic*, [text](safe_url)) with HTML escaping.
+// Runs in linear time: a delimiter whose closer is missing is remembered, so
+// later openers of the same kind are not rescanned to the end of the text.
+fn render_inline(text: String) -> String {
+  let cs = text.chars().collect()
+  let n = cs.len()
+  let mut i = 0
+  let mut out = Builder { parts: [], chunk: "" }
+  let mut no_tick = false
+  let mut no_strong = false
+  let mut no_em = false
+  let mut no_link = false
+  while i < n {
+    let c = cs[i]
+    if c == '`' && !no_tick {
+      let close = find_char(cs, i + 1, '`')
+      if close < 0 {
+        no_tick = true
+        out = out.add("`")
+        i += 1
+      } else {
+        out = out.add("<code>" + html.escape(slice_text(cs, i + 1, close)) + "</code>")
+        i = close + 1
+      }
+    } else if c == '*' && i + 1 < n && cs[i + 1] == '*' {
+      let close = if no_strong { -1 } else { find_pair(cs, i + 2, '*', '*') }
+      if close < 0 { no_strong = true }
+      if close <= i + 2 {
+        out = out.add("**")
+        i += 2
+      } else {
+        out = out.add("<strong>" + html.escape(slice_text(cs, i + 2, close)) + "</strong>")
+        i = close + 2
+      }
+    } else if c == '*' {
+      let close = if no_em { -1 } else { find_char(cs, i + 1, '*') }
+      if close < 0 { no_em = true }
+      if close <= i + 1 {
+        out = out.add("*")
+        i += 1
+      } else {
+        out = out.add("<em>" + html.escape(slice_text(cs, i + 1, close)) + "</em>")
+        i = close + 1
+      }
+    } else if c == '[' && !no_link {
+      let mid = find_pair(cs, i + 1, ']', '(')
+      let close = if mid < 0 { -1 } else { find_char(cs, mid + 2, ')') }
+      if close < 0 {
+        no_link = true
+        out = out.add("[")
+        i += 1
+      } else {
+        let label = slice_text(cs, i + 1, mid)
+        let href = slice_text(cs, mid + 2, close)
+        if safe_url(href) {
+          out = out.add("<a href=\"" + html.escape(href) + "\">" + html.escape(label) + "</a>")
+        } else {
+          out = out.add(html.escape(label))
+        }
+        i = close + 1
+      }
+    } else {
+      out = out.add(html.escape(c.to_string()))
+      i += 1
+    }
+  }
+  out.finish()
+}
+
+// Appends in 4 KiB chunks so building the output stays linear: strings and
+// arrays are copied on every concatenation.
+struct Builder {
+  parts: Array[String],
+  chunk: String,
+}
+
+impl Builder {
+  fn add(self: Self, piece: String) -> Builder {
+    if self.chunk.byte_len() < 4096 {
+      Builder { parts: self.parts, chunk: self.chunk + piece }
+    } else {
+      Builder { parts: self.parts.push(self.chunk), chunk: piece }
+    }
+  }
+
+  fn finish(self: Self) -> String {
+    self.parts.push(self.chunk).join("")
+  }
+}
+
+// Char-index slicing without rescanning the whole text (String.substring
+// counts characters from the start on every call).
+fn slice_text(cs: Array[Char], start: Int, end: Int) -> String {
+  let mut b = Builder { parts: [], chunk: "" }
+  let mut i = start
+  while i < end {
+    b = b.add(cs[i].to_string())
+    i += 1
+  }
+  b.finish()
+}
+
+fn find_char(cs: Array[Char], from: Int, c: Char) -> Int {
+  let mut i = from
+  while i < cs.len() {
+    if cs[i] == c { return i }
+    i += 1
+  }
+  -1
+}
+
+fn find_pair(cs: Array[Char], from: Int, a: Char, b: Char) -> Int {
+  let mut i = from
+  while i + 1 < cs.len() {
+    if cs[i] == a && cs[i + 1] == b { return i }
+    i += 1
+  }
+  -1
+}
+
+pub fn to_html(source: String) -> Result[String, String] {
+  let blocks = parse(source)?
+  let mut parts: Array[String] = []
+  for b in blocks {
+    let rendered = match b {
+      Heading(level, text) => "<h" + level.to_string() + ">" + render_inline(text) + "</h" + level.to_string() + ">",
+      Paragraph(text) => "<p>" + render_inline(text) + "</p>",
+      CodeBlock(lang, code) => {
+        if lang.is_empty() {
+          "<pre><code>" + html.escape(code) + "</code></pre>"
+        } else {
+          "<pre><code class=\"language-" + html.escape(lang) + "\">" + html.escape(code) + "</code></pre>"
+        }
+      }
+      Quote(text) => "<blockquote>" + render_inline(text) + "</blockquote>",
+      BulletList(items) => {
+        let mut lis: Array[String] = []
+        for item in items { lis = lis.push("<li>" + render_inline(item) + "</li>") }
+        "<ul>" + lis.join("") + "</ul>"
+      }
+      OrderedList(items) => {
+        let mut lis: Array[String] = []
+        for item in items { lis = lis.push("<li>" + render_inline(item) + "</li>") }
+        "<ol>" + lis.join("") + "</ol>"
+      }
+      ThematicBreak => "<hr>",
+    }
+    parts = parts.push(rendered)
+  }
+  Ok(parts.join("\n"))
+}
+
+pub fn to_plain_text(source: String) -> Result[String, String] {
+  let blocks = parse(source)?
+  let mut parts: Array[String] = []
+  for b in blocks {
+    match b {
+      Heading(_, t) => { parts = parts.push(t) },
+      Paragraph(t) => { parts = parts.push(t) },
+      CodeBlock(_, c) => { parts = parts.push(c) },
+      Quote(t) => { parts = parts.push(t) },
+      BulletList(items) => { for x in items { parts = parts.push(x) } },
+      OrderedList(items) => { for x in items { parts = parts.push(x) } },
+      ThematicBreak => (),
+    }
+  }
+  Ok(parts.join("\n"))
+}

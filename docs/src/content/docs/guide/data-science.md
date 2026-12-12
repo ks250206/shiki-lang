@@ -169,7 +169,7 @@ calls = [
     ["read", "samples.parquet"],
 ]
 with open(sys.argv[1], "x") as f:
-    json.dump({"create_root": ".", "processes": [command + c for c in calls]}, f)
+    json.dump({"files": {"root": ".", "allow": ["create"]}, "processes": [command + c for c in calls]}, f)
 PY
 (
   cd "$work" &&
@@ -180,7 +180,7 @@ PY
 
 出力は `[Some(12), None, Some(18)]` です。`$work` に 2 つのファイルと受け渡し用の JSON が残ります。既存のファイルは上書きしません。再実行するときは新しい作業ディレクトリを使ってください。
 
-この変換は小さな信頼できる表が対象です。ファイルは 4 MiB 以下、読み込んだ表を標準出力に返す JSON は 64 KiB 以下です。作業ディレクトリと `create_root` を一致させてください。外部プロセスは実行ユーザーの権限で動くため、[Shiki のファイル権限](../files/) は Python の操作には適用されません。
+この変換は小さな信頼できる表が対象です。ファイルは 4 MiB 以下、読み込んだ表を標準出力に返す JSON は 64 KiB 以下です。作業ディレクトリと `files` の `root` を一致させてください。外部プロセスは実行ユーザーの権限で動くため、[Shiki のファイル権限](../files/) は Python の操作には適用されません。
 
 ## Safetensors の重みで続きを生成する
 

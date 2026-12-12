@@ -1,0 +1,239 @@
+module std.spectroscopy
+
+import std.math
+
+pub struct Lattice {
+  pub a: F64,
+  pub b: F64,
+  pub c: F64,
+  pub alpha_deg: F64,
+  pub beta_deg: F64,
+  pub gamma_deg: F64,
+  invariant a > 0.0 && b > 0.0 && c > 0.0 && alpha_deg > 0.0 && alpha_deg < 180.0 && beta_deg > 0.0 && beta_deg < 180.0 && gamma_deg > 0.0 && gamma_deg < 180.0
+}
+
+pub struct Reflection {
+  pub h: Int,
+  pub k: Int,
+  pub l: Int,
+  pub d_angstrom: F64,
+  pub two_theta_deg: F64,
+}
+
+pub struct Atom {
+  pub symbol: String,
+  pub x: F64,
+  pub y: F64,
+  pub z: F64,
+}
+
+pub fn cubic_lattice(a: F64) -> Result[Lattice, String] {
+  Lattice.try_from(a, a, a, 90.0, 90.0, 90.0)
+}
+
+pub fn lattice(a: F64, b: F64, c: F64, alpha_deg: F64, beta_deg: F64, gamma_deg: F64) -> Result[Lattice, String] {
+  Lattice.try_from(a, b, c, alpha_deg, beta_deg, gamma_deg)
+}
+
+// --- Spectroscopy peak line shapes (subject x first for readability) ---
+//
+// Every line shape takes its width as the full width at half maximum (FWHM),
+// in the same unit as x, so profiles can be swapped and mixed without
+// converting between sigma, HWHM and FWHM. amplitude is the peak height at
+// center (for Doniach-Sunjic only when alpha = 0).
+
+// Gaussian: amplitude * exp(-4 ln 2 (x - center)^2 / fwhm^2).
+// sigma = fwhm / (2 sqrt(2 ln 2)) ~= fwhm / 2.3548.
+pub fn gaussian(x: F64, amplitude: F64, center: F64, fwhm: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 { return Err("gaussian fwhm must be positive") }
+  let z = (x - center) / fwhm
+  let expo = -4.0 * math.ln2() * z * z
+  Ok(if expo < -745.0 { 0.0 } else { amplitude * expo.exp() })
+}
+
+// Lorentzian: amplitude / (1 + 4 (x - center)^2 / fwhm^2). HWHM = fwhm / 2.
+pub fn lorentzian(x: F64, amplitude: F64, center: F64, fwhm: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 { return Err("lorentzian fwhm must be positive") }
+  let z = 2.0 * (x - center) / fwhm
+  Ok(amplitude / (1.0 + z * z))
+}
+
+// Pseudo-Voigt profile: eta in [0, 1] mixes Lorentzian (eta) and Gaussian
+// (1 - eta) of the same FWHM, so the mixture keeps that FWHM.
+pub fn pseudo_voigt(x: F64, amplitude: F64, center: F64, fwhm: F64, eta: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 || eta < 0.0 || eta > 1.0 {
+    return Err("pseudo_voigt requires fwhm > 0 and eta in 0..=1")
+  }
+  let g = gaussian(x, amplitude, center, fwhm)?
+  let l = lorentzian(x, amplitude, center, fwhm)?
+  Ok(eta * l + (1.0 - eta) * g)
+}
+
+// Asymmetric Doniach-Sunjic line shape commonly used in metallic XPS.
+// fwhm is the FWHM of the underlying Lorentzian (lifetime broadening). With
+// alpha = 0 the result is lorentzian(x, amplitude, center, fwhm); a positive
+// alpha adds a tail on the low-x side (lower kinetic energy) and widens the
+// observed peak. On a binding-energy axis, evaluate at 2 * center - x.
+pub fn doniach_sunjic(x: F64, amplitude: F64, center: F64, fwhm: F64, alpha: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 || alpha < 0.0 || alpha >= 1.0 {
+    return Err("doniach_sunjic requires fwhm > 0 and alpha in 0..<1")
+  }
+  let gamma = 0.5 * fwhm
+  let dx = x - center
+  let r2 = dx * dx + gamma * gamma
+  let phase = 0.5 * math.pi() * alpha + (1.0 - alpha) * (dx / gamma).atan()
+  let num = phase.cos()
+  let den = r2.pow(0.5 * (1.0 - alpha))
+  Ok(amplitude * gamma.pow(1.0 - alpha) * (num / den))
+}
+
+// --- XPS Shirley iterative background subtraction ---
+
+pub fn shirley_background(x: Array[F64], y: Array[F64], max_iter: Int, tol: F64) -> Result[Array[F64], String] {
+  let n = x.len()
+  if n < 3 || n != y.len() || max_iter < 1 || tol <= 0.0 {
+    return Err("invalid Shirley background parameters")
+  }
+  let left = y[0]
+  let right = y[n - 1]
+  let mut bg: Array[F64] = []
+  for _ in 0..<n { bg = bg.push(right) }
+  for _ in 0..<max_iter {
+    // Cumulative trapezoidal integrals of (y - bg) using |dx| so either ascending or descending BE axes work.
+    let mut cum: Array[F64] = [0.0]
+    for i in 1..<n {
+      let dx = (x[i] - x[i - 1]).abs()
+      let area = 0.5 * ((y[i - 1] - bg[i - 1]) + (y[i] - bg[i])) * dx
+      cum = cum.push(cum[i - 1] + area)
+    }
+    let total = cum[n - 1]
+    if total.abs() <= 1e-15 { return Ok(bg) }
+    let mut next_bg: Array[F64] = []
+    let mut max_diff = 0.0
+    for i in 0..<n {
+      let p = right + (left - right) * ((total - cum[i]) / total)
+      let diff = (p - bg[i]).abs()
+      if diff > max_diff { max_diff = diff }
+      next_bg = next_bg.push(p)
+    }
+    bg = next_bg
+    if max_diff <= tol { return Ok(bg) }
+  }
+  Ok(bg)
+}
+
+// --- Crystallography & XRD helpers ---
+
+// General triclinic d-spacing formula (in Angstrom).
+pub fn d_spacing(lat: Lattice, h: Int, k: Int, l: Int) -> Result[F64, String] {
+  if h == 0 && k == 0 && l == 0 { return Err("Miller indices (0, 0, 0) are invalid") }
+  let ca = math.deg_to_rad(lat.alpha_deg).cos()
+  let cb = math.deg_to_rad(lat.beta_deg).cos()
+  let cg = math.deg_to_rad(lat.gamma_deg).cos()
+  let sa = math.deg_to_rad(lat.alpha_deg).sin()
+  let sb = math.deg_to_rad(lat.beta_deg).sin()
+  let sg = math.deg_to_rad(lat.gamma_deg).sin()
+  let vol_factor = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
+  if vol_factor <= 0.0 { return Err("degenerate crystal lattice angles") }
+  let fh = h.to_f64() / lat.a
+  let fk = k.to_f64() / lat.b
+  let fl = l.to_f64() / lat.c
+  let s11 = sa * sa
+  let s22 = sb * sb
+  let s33 = sg * sg
+  let s12 = ca * cb - cg
+  let s23 = cb * cg - ca
+  let s13 = cg * ca - cb
+  let inv_d2 = (s11 * fh * fh + s22 * fk * fk + s33 * fl * fl + 2.0 * s12 * fh * fk + 2.0 * s23 * fk * fl + 2.0 * s13 * fl * fh) / vol_factor
+  if inv_d2 <= 0.0 { return Err("non-positive reciprocal spacing") }
+  Ok(1.0 / inv_d2.sqrt())
+}
+
+// Bragg's law: lambda = 2 d sin(theta) -> returns 2*theta in degrees, or None if unreachable.
+pub fn bragg_two_theta(d_angstrom: F64, wavelength_angstrom: F64) -> Result[Option[F64], String] {
+  if d_angstrom <= 0.0 || wavelength_angstrom <= 0.0 {
+    return Err("d_spacing and wavelength must be positive")
+  }
+  let s = wavelength_angstrom / (2.0 * d_angstrom)
+  if s > 1.0 { return Ok(None) }
+  Ok(Some(2.0 * math.rad_to_deg(s.asin())))
+}
+
+pub fn generate_hkl(lat: Lattice, wavelength_angstrom: F64, max_two_theta_deg: F64, max_index: Int) -> Result[Array[Reflection], String] {
+  if wavelength_angstrom <= 0.0 || max_two_theta_deg <= 0.0 || max_two_theta_deg >= 180.0 || max_index < 1 || max_index > 12 {
+    return Err("invalid hkl generation parameters")
+  }
+  let mut out: Array[Reflection] = []
+  for h in 0..=max_index {
+    for k in (-max_index)..=max_index {
+      for l in (-max_index)..=max_index {
+        let canonical = h > 0 || (h == 0 && k > 0) || (h == 0 && k == 0 && l > 0)
+        if canonical {
+          let d = d_spacing(lat, h, k, l)?
+          match bragg_two_theta(d, wavelength_angstrom)? {
+            Some(tt) if tt <= max_two_theta_deg => {
+              out = out.push(Reflection { h: h, k: k, l: l, d_angstrom: d, two_theta_deg: tt })
+            }
+            _ => (),
+          }
+        }
+      }
+    }
+  }
+  Ok(out.sort_by_key(fn(r: Reflection) { r.two_theta_deg }))
+}
+
+// Standard atomic weights (IUPAC) for common elements in materials science and chemistry.
+pub fn atomic_mass(symbol: String) -> Option[F64] {
+  if symbol == "H" { return Some(1.008) }
+  if symbol == "He" { return Some(4.0026) }
+  if symbol == "Li" { return Some(6.94) }
+  if symbol == "Be" { return Some(9.0122) }
+  if symbol == "B" { return Some(10.81) }
+  if symbol == "C" { return Some(12.011) }
+  if symbol == "N" { return Some(14.007) }
+  if symbol == "O" { return Some(15.999) }
+  if symbol == "F" { return Some(18.998) }
+  if symbol == "Na" { return Some(22.990) }
+  if symbol == "Mg" { return Some(24.305) }
+  if symbol == "Al" { return Some(26.982) }
+  if symbol == "Si" { return Some(28.085) }
+  if symbol == "P" { return Some(30.974) }
+  if symbol == "S" { return Some(32.06) }
+  if symbol == "Cl" { return Some(35.45) }
+  if symbol == "K" { return Some(39.098) }
+  if symbol == "Ca" { return Some(40.078) }
+  if symbol == "Ti" { return Some(47.867) }
+  if symbol == "Cr" { return Some(51.996) }
+  if symbol == "Mn" { return Some(54.938) }
+  if symbol == "Fe" { return Some(55.845) }
+  if symbol == "Co" { return Some(58.933) }
+  if symbol == "Ni" { return Some(58.693) }
+  if symbol == "Cu" { return Some(63.546) }
+  if symbol == "Zn" { return Some(65.38) }
+  if symbol == "Ge" { return Some(72.630) }
+  if symbol == "Ag" { return Some(107.87) }
+  if symbol == "Pt" { return Some(195.08) }
+  if symbol == "Au" { return Some(196.97) }
+  None
+}
+
+// Parse standard XYZ molecular coordinate text.
+pub fn parse_xyz(text: String) -> Result[Array[Atom], String] {
+  let lines = text.lines()
+  if lines.len() < 2 { return Err("XYZ requires at least count and comment lines") }
+  let count = lines[0].trim().to_int().ok_or("invalid XYZ atom count")?
+  if count < 0 || count > 16384 || lines.len() < count + 2 {
+    return Err("XYZ atom count out of range or truncated")
+  }
+  let mut atoms: Array[Atom] = []
+  for i in 0..<count {
+    let parts = lines[i + 2].split_whitespace()
+    if parts.len() < 4 { return Err("invalid XYZ atom line") }
+    let x = parts[1].to_f64().ok_or("invalid XYZ x coordinate")?
+    let y = parts[2].to_f64().ok_or("invalid XYZ y coordinate")?
+    let z = parts[3].to_f64().ok_or("invalid XYZ z coordinate")?
+    atoms = atoms.push(Atom { symbol: parts[0], x: x, y: y, z: z })
+  }
+  Ok(atoms)
+}
