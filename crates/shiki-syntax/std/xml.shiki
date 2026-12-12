@@ -1,0 +1,236 @@
+module std.xml
+
+pub struct Element {
+  pub name: String,
+  pub attrs: Array[(String, String)],
+  pub children: Array[Node],
+}
+
+pub enum Node {
+  El(Element),
+  Text(String),
+}
+
+pub fn escape(s: String) -> String {
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+pub fn unescape(s: String) -> String {
+  s.replace("&apos;", "'").replace("&#39;", "'").replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
+}
+
+impl Element {
+  pub fn attr(self: Self, name: String) -> Option[String] {
+    for pair in self.attrs {
+      if pair.0 == name { return Some(pair.1) }
+    }
+    None
+  }
+
+  pub fn children_named(self: Self, name: String) -> Array[Element] {
+    let mut out: Array[Element] = []
+    for child in self.children {
+      match child {
+        El(el) if el.name == name => { out = out.push(el) },
+        _ => (),
+      }
+    }
+    out
+  }
+
+  pub fn first_child(self: Self, name: String) -> Option[Element] {
+    for child in self.children {
+      match child {
+        El(el) if el.name == name => return Some(el),
+        _ => (),
+      }
+    }
+    None
+  }
+
+  pub fn text_content(self: Self) -> String {
+    let mut out = ""
+    for child in self.children {
+      match child {
+        Text(t) => { out = out + t },
+        El(el) => { out = out + el.text_content() },
+      }
+    }
+    out
+  }
+
+  pub fn to_string(self: Self) -> String {
+    let mut attr_str = ""
+    for pair in self.attrs {
+      attr_str = attr_str + " " + pair.0 + "=\"" + escape(pair.1) + "\""
+    }
+    if self.children.is_empty() {
+      return "<" + self.name + attr_str + "/>"
+    }
+    let mut inner = ""
+    for child in self.children {
+      match child {
+        Text(t) => { inner = inner + escape(t) },
+        El(el) => { inner = inner + el.to_string() },
+      }
+    }
+    "<" + self.name + attr_str + ">" + inner + "</" + self.name + ">"
+  }
+}
+
+fn is_ws(c: Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+fn is_name_char(c: Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':' || c == '.'
+}
+
+// Builds the slice in 4 KiB chunks: appending one character at a time to a
+// single string copies it on every step and is quadratic for long text.
+fn slice_str(cs: Array[Char], start: Int, end: Int) -> String {
+  let mut parts: Array[String] = []
+  let mut chunk = ""
+  for i in start..<end {
+    chunk = chunk + cs[i].to_string()
+    if chunk.byte_len() >= 4096 {
+      parts = parts.push(chunk)
+      chunk = ""
+    }
+  }
+  parts.push(chunk).join("")
+}
+
+fn skip_ws(cs: Array[Char], pos: Int) -> Int {
+  let mut i = pos
+  while i < cs.len() && is_ws(cs[i]) { i += 1 }
+  i
+}
+
+fn starts_at(cs: Array[Char], pos: Int, lit: String) -> Bool {
+  let pat = lit.chars().collect()
+  if pos + pat.len() > cs.len() { return false }
+  for i in 0..<pat.len() {
+    if cs[pos + i] != pat[i] { return false }
+  }
+  true
+}
+
+fn skip_misc(cs: Array[Char], pos: Int) -> Result[Int, String] {
+  let mut i = skip_ws(cs, pos)
+  loop {
+    if starts_at(cs, i, "<!--") {
+      let mut j = i + 4
+      let mut closed = false
+      while j + 2 < cs.len() {
+        if cs[j] == '-' && cs[j + 1] == '-' && cs[j + 2] == '>' {
+          i = skip_ws(cs, j + 3)
+          closed = true
+          break
+        }
+        j += 1
+      }
+      if !closed { return Err("unterminated XML comment") }
+    } else if starts_at(cs, i, "<?") {
+      let mut j = i + 2
+      let mut closed = false
+      while j + 1 < cs.len() {
+        if cs[j] == '?' && cs[j + 1] == '>' {
+          i = skip_ws(cs, j + 2)
+          closed = true
+          break
+        }
+        j += 1
+      }
+      if !closed { return Err("unterminated XML processing instruction") }
+    } else {
+      return Ok(i)
+    }
+  }
+}
+
+fn parse_name(cs: Array[Char], pos: Int) -> Result[(String, Int), String] {
+  let mut end = pos
+  while end < cs.len() && is_name_char(cs[end]) { end += 1 }
+  if end == pos { return Err("expected XML identifier") }
+  Ok((slice_str(cs, pos, end), end))
+}
+
+fn parse_element(cs: Array[Char], start: Int, depth: Int) -> Result[(Element, Int), String] {
+  if depth > 64 { return Err("XML nesting depth exceeded") }
+  if start >= cs.len() || cs[start] != '<' { return Err("expected '<'") }
+  let (name, i0) = parse_name(cs, start + 1)?
+  let mut i = i0
+  let mut attrs: Array[(String, String)] = []
+  loop {
+    i = skip_ws(cs, i)
+    if i >= cs.len() { return Err("unterminated XML start tag") }
+    if cs[i] == '>' {
+      i += 1
+      break
+    }
+    if cs[i] == '/' {
+      if i + 1 >= cs.len() || cs[i + 1] != '>' { return Err("expected '/>'") }
+      return Ok((Element { name: name, attrs: attrs, children: [] }, i + 2))
+    }
+    let (aname, after_name) = parse_name(cs, i)?
+    for existing in attrs {
+      if existing.0 == aname { return Err("duplicate XML attribute: " + aname) }
+    }
+    i = skip_ws(cs, after_name)
+    if i >= cs.len() || cs[i] != '=' { return Err("expected '=' after XML attribute") }
+    i = skip_ws(cs, i + 1)
+    if i >= cs.len() || (cs[i] != '"' && cs[i] != '\'') {
+      return Err("expected quoted XML attribute value")
+    }
+    let quote = cs[i]
+    i += 1
+    let val_start = i
+    while i < cs.len() && cs[i] != quote { i += 1 }
+    if i >= cs.len() { return Err("unterminated XML attribute value") }
+    let val = unescape(slice_str(cs, val_start, i))
+    attrs = attrs.push((aname, val))
+    i += 1
+  }
+  let mut children: Array[Node] = []
+  loop {
+    if i >= cs.len() { return Err("unclosed XML element: " + name) }
+    if starts_at(cs, i, "</") {
+      let (close_name, after_close) = parse_name(cs, i + 2)?
+      if close_name != name { return Err("mismatched XML closing tag: expected </" + name + ">") }
+      let end = skip_ws(cs, after_close)
+      if end >= cs.len() || cs[end] != '>' { return Err("expected '>' in closing tag") }
+      return Ok((Element { name: name, attrs: attrs, children: children }, end + 1))
+    }
+    if starts_at(cs, i, "<!--") || starts_at(cs, i, "<?") {
+      i = skip_misc(cs, i)?
+    } else if starts_at(cs, i, "<![CDATA[") {
+      let body = i + 9
+      let mut j = body
+      while j + 2 < cs.len() && !(cs[j] == ']' && cs[j + 1] == ']' && cs[j + 2] == '>') { j += 1 }
+      if j + 2 >= cs.len() { return Err("unterminated XML CDATA section") }
+      // CDATA content is literal: no entity decoding.
+      children = children.push(Text(slice_str(cs, body, j)))
+      i = j + 3
+    } else if cs[i] == '<' {
+      let (child, next) = parse_element(cs, i, depth + 1)?
+      children = children.push(El(child))
+      i = next
+    } else {
+      let text_start = i
+      while i < cs.len() && cs[i] != '<' { i += 1 }
+      let raw = slice_str(cs, text_start, i)
+      children = children.push(Text(unescape(raw)))
+    }
+  }
+}
+
+pub fn parse(text: String) -> Result[Element, String] {
+  if text.byte_len() > 262144 { return Err("XML input exceeds 256 KiB") }
+  let cs = text.chars().collect()
+  let start = skip_misc(cs, 0)?
+  let (root, after) = parse_element(cs, start, 0)?
+  let end = skip_misc(cs, after)?
+  if end != cs.len() { return Err("trailing content after root XML element") }
+  Ok(root)
+}

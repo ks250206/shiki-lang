@@ -188,7 +188,7 @@ async fn main() effects { Async, FileSystem, Console } {
 ```sh
 mkdir -p input
 printf 'hello' > input/sample.txt
-printf '{"read_root":"input"}' > host.json
+printf '{"files":{"root":"input","allow":["read"]}}' > host.json
 shiki run read.shiki --target js
 shiki run read.shiki --target js --policy host.json
 shiki build read.shiki --target js -o read.mjs
@@ -199,8 +199,8 @@ node read.mjs --policy host.json
 
 | ポリシーのキー | 対象 |
 | --- | --- |
-| `read_root` | `Fs.read_text`、`Fs.read_bytes`、`Fs.list` |
-| `create_root` | `Fs.write_text`、`Fs.write_bytes`、`Fs.create_dir` による新規作成 |
+| `files` | `{"root": "input", "allow": ["read", "create"]}` のように、ファイルを扱うディレクトリと許可。`read` は `Fs.read_text`・`Fs.read_bytes`・`Fs.list`、`create` は `Fs.write_text`・`Fs.write_bytes`・`Fs.create_dir` による新規作成。JS には変更の操作がないので `modify` は効果を持たない |
+| `read_root`、`create_root` | 従来の設定。`files` と同時には指定できない |
 | `file_limit` | ファイルの上限バイト数（1〜67,108,864、既定 4,194,304） |
 | `network` | `["127.0.0.1:8080"]` のように、`Http.get` に許可する数値 IP とポートの組の配列 |
 
@@ -210,7 +210,7 @@ CLI のルートはポリシーファイルの位置が基準です。JS では�
 
 ```js
 import { read } from "./read.mjs";
-console.log(await read("sample.txt", { read_root: "./input" }));
+console.log(await read("sample.txt", { files: { root: "./input", allow: ["read"] } }));
 console.log(await read("sample.txt")); // こちらは Err
 ```
 

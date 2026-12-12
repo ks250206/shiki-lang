@@ -114,7 +114,7 @@ import json, sys
 command = [sys.executable, "-I", sys.argv[2]]
 calls = [["write", "signal.json", "signal.h5"], ["read", "signal.h5"]]
 with open(sys.argv[1], "x") as f:
-    json.dump({"create_root": ".", "processes": [command + c for c in calls]}, f)
+    json.dump({"files": {"root": ".", "allow": ["create"]}, "processes": [command + c for c in calls]}, f)
 PY
 (
   cd "$work" &&
@@ -137,4 +137,4 @@ PY
 
 周期は 10、単位は µV です。`values` は生の値 `[2.0, 6.0, 0.0, 10.0]`、`valid` は `[1, 1, 0, 1]` です。3 番目は有効フラグが 0 なので欠損と分かります。
 
-扱えるのはこの形式の小さな信号です。HDF5 は 4 MiB、受け渡す JSON は 64 KiB が上限です。作業ディレクトリと `create_root` を一致させてください。Python は OS の利用者権限で動き、[Shiki のファイル権限](../files/) の外にあるファイルにもアクセスできます。信頼できる実行環境、スクリプト、ファイルだけを指定してください。
+扱えるのはこの形式の小さな信号です。HDF5 は 4 MiB、受け渡す JSON は 64 KiB が上限です。作業ディレクトリと `files` の `root` を一致させてください。Python は OS の利用者権限で動き、[Shiki のファイル権限](../files/) の外にあるファイルにもアクセスできます。信頼できる実行環境、スクリプト、ファイルだけを指定してください。

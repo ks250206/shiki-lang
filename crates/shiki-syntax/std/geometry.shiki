@@ -1,0 +1,355 @@
+module std.geometry
+
+pub struct Vec2 {
+  pub x: F64,
+  pub y: F64,
+}
+
+pub struct Vec3 {
+  pub x: F64,
+  pub y: F64,
+  pub z: F64,
+}
+
+pub struct Quaternion {
+  pub w: F64,
+  pub x: F64,
+  pub y: F64,
+  pub z: F64,
+}
+
+pub struct BBox2 {
+  pub min: Vec2,
+  pub max: Vec2,
+  invariant min.x <= max.x && min.y <= max.y
+}
+
+pub struct BBox3 {
+  pub min: Vec3,
+  pub max: Vec3,
+  invariant min.x <= max.x && min.y <= max.y && min.z <= max.z
+}
+
+pub fn vec2(x: F64, y: F64) -> Vec2 {
+  Vec2 { x: x, y: y }
+}
+
+pub fn vec3(x: F64, y: F64, z: F64) -> Vec3 {
+  Vec3 { x: x, y: y, z: z }
+}
+
+pub fn bbox2(min: Vec2, max: Vec2) -> Result[BBox2, String] {
+  BBox2.try_from(min, max)
+}
+
+pub fn bbox3(min: Vec3, max: Vec3) -> Result[BBox3, String] {
+  BBox3.try_from(min, max)
+}
+
+impl Vec2 {
+  pub fn add(self: Self, other: Self) -> Self {
+    Vec2 { x: self.x + other.x, y: self.y + other.y }
+  }
+
+  pub fn sub(self: Self, other: Self) -> Self {
+    Vec2 { x: self.x - other.x, y: self.y - other.y }
+  }
+
+  pub fn scale(self: Self, k: F64) -> Self {
+    Vec2 { x: self.x * k, y: self.y * k }
+  }
+
+  pub fn dot(self: Self, other: Self) -> F64 {
+    self.x * other.x + self.y * other.y
+  }
+
+  pub fn cross(self: Self, other: Self) -> F64 {
+    self.x * other.y - self.y * other.x
+  }
+
+  pub fn norm_sq(self: Self) -> F64 {
+    self.x * self.x + self.y * self.y
+  }
+
+  pub fn norm(self: Self) -> F64 {
+    self.x.hypot(self.y)
+  }
+
+  pub fn distance(self: Self, other: Self) -> F64 {
+    self.sub(other).norm()
+  }
+
+  pub fn normalize(self: Self) -> Result[Self, String] {
+    let n = self.norm()
+    if n == 0.0 { return Err("cannot normalize zero vector") }
+    Ok(self.scale(1.0 / n))
+  }
+
+  pub fn rotate(self: Self, radians: F64) -> Self {
+    let c = radians.cos()
+    let s = radians.sin()
+    Vec2 { x: self.x * c - self.y * s, y: self.x * s + self.y * c }
+  }
+}
+
+impl Vec3 {
+  pub fn add(self: Self, other: Self) -> Self {
+    Vec3 { x: self.x + other.x, y: self.y + other.y, z: self.z + other.z }
+  }
+
+  pub fn sub(self: Self, other: Self) -> Self {
+    Vec3 { x: self.x - other.x, y: self.y - other.y, z: self.z - other.z }
+  }
+
+  pub fn scale(self: Self, k: F64) -> Self {
+    Vec3 { x: self.x * k, y: self.y * k, z: self.z * k }
+  }
+
+  pub fn dot(self: Self, other: Self) -> F64 {
+    self.x * other.x + self.y * other.y + self.z * other.z
+  }
+
+  pub fn cross(self: Self, other: Self) -> Self {
+    Vec3 {
+      x: self.y * other.z - self.z * other.y,
+      y: self.z * other.x - self.x * other.z,
+      z: self.x * other.y - self.y * other.x,
+    }
+  }
+
+  pub fn norm_sq(self: Self) -> F64 {
+    self.x * self.x + self.y * self.y + self.z * self.z
+  }
+
+  pub fn norm(self: Self) -> F64 {
+    self.norm_sq().sqrt()
+  }
+
+  pub fn distance(self: Self, other: Self) -> F64 {
+    self.sub(other).norm()
+  }
+
+  pub fn normalize(self: Self) -> Result[Self, String] {
+    let n = self.norm()
+    if n == 0.0 { return Err("cannot normalize zero vector") }
+    Ok(self.scale(1.0 / n))
+  }
+}
+
+pub fn quaternion_from_axis_angle(axis: Vec3, radians: F64) -> Result[Quaternion, String] {
+  let u = axis.normalize()?
+  let half = 0.5 * radians
+  let s = half.sin()
+  Ok(Quaternion { w: half.cos(), x: u.x * s, y: u.y * s, z: u.z * s })
+}
+
+impl Quaternion {
+  pub fn norm(self: Self) -> F64 {
+    (self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+  }
+
+  pub fn normalize(self: Self) -> Result[Self, String] {
+    let n = self.norm()
+    if n == 0.0 { return Err("cannot normalize zero quaternion") }
+    Ok(Quaternion { w: self.w / n, x: self.x / n, y: self.y / n, z: self.z / n })
+  }
+
+  pub fn conjugate(self: Self) -> Self {
+    Quaternion { w: self.w, x: -self.x, y: -self.y, z: -self.z }
+  }
+
+  pub fn mul(self: Self, other: Self) -> Self {
+    Quaternion {
+      w: self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z,
+      x: self.w * other.x + self.x * other.w + self.y * other.z - self.z * other.y,
+      y: self.w * other.y - self.x * other.z + self.y * other.w + self.z * other.x,
+      z: self.w * other.z + self.x * other.y - self.y * other.x + self.z * other.w,
+    }
+  }
+
+  pub fn rotate_vec3(self: Self, v: Vec3) -> Result[Vec3, String] {
+    let q = self.normalize()?
+    let p = Quaternion { w: 0.0, x: v.x, y: v.y, z: v.z }
+    let r = q.mul(p).mul(q.conjugate())
+    Ok(Vec3 { x: r.x, y: r.y, z: r.z })
+  }
+}
+
+impl BBox2 {
+  pub fn contains(self: Self, p: Vec2) -> Bool {
+    p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y
+  }
+
+  pub fn intersects(self: Self, other: Self) -> Bool {
+    self.min.x <= other.max.x && self.max.x >= other.min.x && self.min.y <= other.max.y && self.max.y >= other.min.y
+  }
+}
+
+impl BBox3 {
+  pub fn contains(self: Self, p: Vec3) -> Bool {
+    p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y && p.z >= self.min.z && p.z <= self.max.z
+  }
+
+  pub fn intersects(self: Self, other: Self) -> Bool {
+    self.min.x <= other.max.x && self.max.x >= other.min.x && self.min.y <= other.max.y && self.max.y >= other.min.y && self.min.z <= other.max.z && self.max.z >= other.min.z
+  }
+}
+
+// --- 2D Computational geometry ---
+
+pub fn polygon_area(points: Array[Vec2]) -> Result[F64, String] {
+  if points.len() < 3 { return Err("polygon requires at least 3 vertices") }
+  let mut sum = 0.0
+  let n = points.len()
+  for i in 0..<n {
+    let a = points[i]
+    let b = points[(i + 1) % n]
+    sum += a.cross(b)
+  }
+  Ok(0.5 * sum.abs())
+}
+
+pub fn point_in_polygon(p: Vec2, polygon: Array[Vec2]) -> Result[Bool, String] {
+  if polygon.len() < 3 { return Err("polygon requires at least 3 vertices") }
+  let mut inside = false
+  let n = polygon.len()
+  for i in 0..<n {
+    let a = polygon[i]
+    let b = polygon[(i + 1) % n]
+    if (a.y > p.y) != (b.y > p.y) {
+      let x_cross = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+      if p.x < x_cross { inside = !inside }
+    }
+  }
+  Ok(inside)
+}
+
+fn orient(a: Vec2, b: Vec2, c: Vec2) -> F64 {
+  b.sub(a).cross(c.sub(a))
+}
+
+fn on_segment(a: Vec2, b: Vec2, p: Vec2) -> Bool {
+  p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
+}
+
+pub fn segments_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Bool {
+  let o1 = orient(a1, a2, b1)
+  let o2 = orient(a1, a2, b2)
+  let o3 = orient(b1, b2, a1)
+  let o4 = orient(b1, b2, a2)
+  if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+    return true
+  }
+  if o1 == 0.0 && on_segment(a1, a2, b1) { return true }
+  if o2 == 0.0 && on_segment(a1, a2, b2) { return true }
+  if o3 == 0.0 && on_segment(b1, b2, a1) { return true }
+  if o4 == 0.0 && on_segment(b1, b2, a2) { return true }
+  false
+}
+
+// Andrew's monotone chain convex hull (returns vertices in counter-clockwise order).
+pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
+  if points.len() <= 1 { return points }
+  let sorted = points.sort_by(fn(a: Vec2, b: Vec2) {
+    if a.x < b.x { -1 } else if a.x > b.x { 1 } else if a.y < b.y { -1 } else if a.y > b.y { 1 } else { 0 }
+  })
+  let mut lower: Array[Vec2] = []
+  for p in sorted {
+    while lower.len() >= 2 && orient(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+      lower = lower.slice(0, lower.len() - 1).unwrap_or([])
+    }
+    lower = lower.push(p)
+  }
+  let mut upper: Array[Vec2] = []
+  let mut i = sorted.len() - 1
+  while i >= 0 {
+    let p = sorted[i]
+    while upper.len() >= 2 && orient(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+      upper = upper.slice(0, upper.len() - 1).unwrap_or([])
+    }
+    upper = upper.push(p)
+    i -= 1
+  }
+  let mut hull = lower.slice(0, lower.len() - 1).unwrap_or([])
+  let upper_trim = upper.slice(0, upper.len() - 1).unwrap_or([])
+  for p in upper_trim { hull = hull.push(p) }
+  hull
+}
+
+// --- 3D Spatial hash grid (cell list for neighbor search / MD) ---
+
+pub struct SpatialGrid3D {
+  cell_size: F64,
+  points: Array[Vec3],
+  buckets: Map[String, Array[Int]],
+  invariant cell_size > 0.0
+}
+
+fn cell_key(ix: Int, iy: Int, iz: Int) -> String {
+  ix.to_string() + "," + iy.to_string() + "," + iz.to_string()
+}
+
+fn cell_coord(x: F64, cell_size: F64) -> Result[Int, String] {
+  (x / cell_size).floor().to_int().ok_or("spatial grid coordinate overflow")
+}
+
+pub fn spatial_grid3d(points: Array[Vec3], cell_size: F64) -> Result[SpatialGrid3D, String] {
+  if cell_size <= 0.0 { return Err("cell_size must be positive") }
+  let mut buckets: Map[String, Array[Int]] = Map.new()
+  for i in 0..<points.len() {
+    let p = points[i]
+    let key = cell_key(cell_coord(p.x, cell_size)?, cell_coord(p.y, cell_size)?, cell_coord(p.z, cell_size)?)
+    let cur = buckets.get(key).unwrap_or([])
+    buckets = buckets.insert(key, cur.push(i))
+  }
+  SpatialGrid3D.try_from(cell_size, points, buckets)
+}
+
+impl SpatialGrid3D {
+  pub fn len(self: Self) -> Int {
+    self.points.len()
+  }
+
+  pub fn neighbors_within(self: Self, query: Vec3, radius: F64) -> Result[Array[Int], String] {
+    if radius < 0.0 { return Err("radius must be non-negative") }
+    let span = (radius / self.cell_size).ceil().to_int().ok_or("search radius too large")?
+    if span > 16 { return Err("radius spans too many grid cells; increase cell_size") }
+    let cx = cell_coord(query.x, self.cell_size)?
+    let cy = cell_coord(query.y, self.cell_size)?
+    let cz = cell_coord(query.z, self.cell_size)?
+    let r2 = radius * radius
+    let mut found: Array[Int] = []
+    for dx in (-span)..=span {
+      for dy in (-span)..=span {
+        for dz in (-span)..=span {
+          let key = cell_key(cx + dx, cy + dy, cz + dz)
+          match self.buckets.get(key) {
+            Some(indices) => {
+              for idx in indices {
+                if self.points[idx].sub(query).norm_sq() <= r2 {
+                  found = found.push(idx)
+                }
+              }
+            }
+            None => (),
+          }
+        }
+      }
+    }
+    Ok(found.sorted())
+  }
+}
+
+pub fn nearest_point(points: Array[Vec3], query: Vec3) -> Option[Int] {
+  if points.is_empty() { return None }
+  let mut best_i = 0
+  let mut best_d2 = points[0].sub(query).norm_sq()
+  for i in 1..<points.len() {
+    let d2 = points[i].sub(query).norm_sq()
+    if d2 < best_d2 {
+      best_d2 = d2
+      best_i = i
+    }
+  }
+  Some(best_i)
+}

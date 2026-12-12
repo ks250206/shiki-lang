@@ -198,7 +198,7 @@ pub(super) fn export(
         if !parameters.is_empty() {
             parameters.push_str(", ");
         }
-        parameters.push_str("host?: { readonly read_root?: string, readonly create_root?: string, readonly file_limit?: number, readonly network?: ReadonlyArray<string>, readonly args?: ReadonlyArray<string> }");
+        parameters.push_str("host?: { readonly files?: { readonly root: string, readonly allow: readonly (\"read\" | \"create\" | \"modify\")[] }, readonly read_root?: string, readonly create_root?: string, readonly file_limit?: number, readonly network?: ReadonlyArray<string>, readonly args?: ReadonlyArray<string> }");
     }
     let returns = if asynchronous {
         format!("Promise<{}>", result.output)
