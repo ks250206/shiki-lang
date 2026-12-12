@@ -1,0 +1,217 @@
+module std.semver
+
+// Semantic Versioning 2.0.0 with validated non-negative numeric components.
+pub struct Version {
+  pub major: Int,
+  pub minor: Int,
+  pub patch: Int,
+  pub pre: Option[String],
+  pub build: Option[String],
+  invariant major >= 0 && minor >= 0 && patch >= 0
+}
+
+pub enum ComparatorOp {
+  Exact,
+  Greater,
+  GreaterEq,
+  Less,
+  LessEq,
+  Caret,
+  Tilde,
+}
+
+pub struct Comparator {
+  pub op: ComparatorOp,
+  pub version: Version,
+}
+
+pub struct Requirement {
+  pub comparators: Array[Comparator],
+}
+
+fn parse_nonneg_part(s: String) -> Result[Int, String] {
+  if s.is_empty() || (s.len() > 1 && s.starts_with("0")) {
+    return Err("invalid SemVer numeric identifier")
+  }
+  for c in s.chars().collect() {
+    if !(c >= '0' && c <= '9') { return Err("invalid SemVer numeric identifier") }
+  }
+  let n = s.to_int().ok_or("SemVer number overflow")?
+  if n < 0 { return Err("negative SemVer number") }
+  Ok(n)
+}
+
+fn valid_ident_list(s: String) -> Bool {
+  if s.is_empty() { return false }
+  for part in s.split(".") {
+    if part.is_empty() { return false }
+    for c in part.chars().collect() {
+      let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'
+      if !ok { return false }
+    }
+  }
+  true
+}
+
+pub fn parse(raw: String) -> Result[Version, String] {
+  if raw.byte_len() > 256 { return Err("version string too long") }
+  let mut rest = raw
+  let mut build: Option[String] = None
+  match rest.find("+") {
+    Some(idx) => {
+      let b = rest.substring(idx + 1, rest.len()).unwrap_or("")
+      if !valid_ident_list(b) { return Err("invalid SemVer build metadata") }
+      build = Some(b)
+      rest = rest.substring(0, idx).unwrap_or("")
+    }
+    None => (),
+  }
+  let mut pre: Option[String] = None
+  match rest.find("-") {
+    Some(idx) => {
+      let p = rest.substring(idx + 1, rest.len()).unwrap_or("")
+      if !valid_ident_list(p) { return Err("invalid SemVer prerelease") }
+      pre = Some(p)
+      rest = rest.substring(0, idx).unwrap_or("")
+    }
+    None => (),
+  }
+  let parts = rest.split(".")
+  if parts.len() != 3 { return Err("expected MAJOR.MINOR.PATCH") }
+  let major = parse_nonneg_part(parts[0])?
+  let minor = parse_nonneg_part(parts[1])?
+  let patch = parse_nonneg_part(parts[2])?
+  Version.try_from(major, minor, patch, pre, build)
+}
+
+fn compare_pre(a: Option[String], b: Option[String]) -> Int {
+  match (a, b) {
+    (None, None) => 0,
+    (None, Some(_)) => 1,
+    (Some(_), None) => -1,
+    (Some(sa), Some(sb)) => {
+      let pa = sa.split(".")
+      let pb = sb.split(".")
+      let limit = pa.len().min(pb.len())
+      for i in 0..<limit {
+        let ia = pa[i]
+        let ib = pb[i]
+        if ia != ib {
+          match (ia.to_int(), ib.to_int()) {
+            (Some(na), Some(nb)) => return if na < nb { -1 } else { 1 },
+            (Some(_), None) => return -1,
+            (None, Some(_)) => return 1,
+            (None, None) => return if ia < ib { -1 } else { 1 },
+          }
+        }
+      }
+      if pa.len() < pb.len() { -1 } else if pa.len() > pb.len() { 1 } else { 0 }
+    }
+  }
+}
+
+impl Version {
+  pub fn to_string(self: Self) -> String {
+    let mut s = self.major.to_string() + "." + self.minor.to_string() + "." + self.patch.to_string()
+    match self.pre {
+      Some(p) => { s = s + "-" + p },
+      None => (),
+    }
+    match self.build {
+      Some(b) => { s = s + "+" + b },
+      None => (),
+    }
+    s
+  }
+
+  pub fn is_prerelease(self: Self) -> Bool {
+    self.pre.is_some()
+  }
+
+  pub fn compare(self: Self, other: Self) -> Int {
+    if self.major != other.major { return if self.major < other.major { -1 } else { 1 } }
+    if self.minor != other.minor { return if self.minor < other.minor { -1 } else { 1 } }
+    if self.patch != other.patch { return if self.patch < other.patch { -1 } else { 1 } }
+    compare_pre(self.pre, other.pre)
+  }
+
+  pub fn bump_major(self: Self) -> Result[Self, String] {
+    Self.try_from(self.major + 1, 0, 0, None, None)
+  }
+
+  pub fn bump_minor(self: Self) -> Result[Self, String] {
+    Self.try_from(self.major, self.minor + 1, 0, None, None)
+  }
+
+  pub fn bump_patch(self: Self) -> Result[Self, String] {
+    Self.try_from(self.major, self.minor, self.patch + 1, None, None)
+  }
+
+  pub fn satisfies(self: Self, req: Requirement) -> Bool {
+    matches_req(self, req)
+  }
+}
+
+fn parse_comparator(raw: String) -> Result[Comparator, String] {
+  let s = raw.trim()
+  if s.is_empty() { return Err("empty version comparator") }
+  if s.starts_with(">=") {
+    Ok(Comparator { op: GreaterEq, version: parse(s.substring(2, s.len()).unwrap_or("").trim())? })
+  } else if s.starts_with("<=") {
+    Ok(Comparator { op: LessEq, version: parse(s.substring(2, s.len()).unwrap_or("").trim())? })
+  } else if s.starts_with(">") {
+    Ok(Comparator { op: Greater, version: parse(s.substring(1, s.len()).unwrap_or("").trim())? })
+  } else if s.starts_with("<") {
+    Ok(Comparator { op: Less, version: parse(s.substring(1, s.len()).unwrap_or("").trim())? })
+  } else if s.starts_with("^") {
+    Ok(Comparator { op: Caret, version: parse(s.substring(1, s.len()).unwrap_or("").trim())? })
+  } else if s.starts_with("~") {
+    Ok(Comparator { op: Tilde, version: parse(s.substring(1, s.len()).unwrap_or("").trim())? })
+  } else if s.starts_with("=") {
+    Ok(Comparator { op: Exact, version: parse(s.substring(1, s.len()).unwrap_or("").trim())? })
+  } else {
+    Ok(Comparator { op: Exact, version: parse(s)? })
+  }
+}
+
+pub fn parse_req(raw: String) -> Result[Requirement, String] {
+  let parts = raw.split(",")
+  if parts.is_empty() || parts.len() > 16 { return Err("invalid version requirement") }
+  let mut comps: Array[Comparator] = []
+  for part in parts {
+    comps = comps.push(parse_comparator(part)?)
+  }
+  Ok(Requirement { comparators: comps })
+}
+
+fn matches_comparator(v: Version, c: Comparator) -> Bool {
+  let cmp = v.compare(c.version)
+  match c.op {
+    Exact => cmp == 0,
+    Greater => cmp > 0,
+    GreaterEq => cmp >= 0,
+    Less => cmp < 0,
+    LessEq => cmp <= 0,
+    Tilde => {
+      if cmp < 0 { return false }
+      v.major == c.version.major && v.minor == c.version.minor
+    }
+    Caret => {
+      if cmp < 0 { return false }
+      if c.version.major > 0 {
+        v.major == c.version.major
+      } else if c.version.minor > 0 {
+        v.major == 0 && v.minor == c.version.minor
+      } else {
+        v.major == 0 && v.minor == 0 && v.patch == c.version.patch
+      }
+    }
+  }
+}
+
+pub fn matches_req(v: Version, req: Requirement) -> Bool {
+  for comp in req.comparators {
+    if !matches_comparator(v, comp) { return false }
+  }
+  true
+}

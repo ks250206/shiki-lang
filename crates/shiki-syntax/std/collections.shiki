@@ -1,0 +1,313 @@
+module std.collections
+
+// --- Disjoint Set Union (Union-Find) ---
+
+pub struct UnionFind {
+  parent: Array[Int],
+  rank: Array[Int],
+  components: Int,
+  invariant parent.len() == rank.len() && components >= 0 && components <= parent.len()
+}
+
+pub fn union_find(size: Int) -> Result[UnionFind, String] {
+  if size < 0 || size > 65536 { return Err("union_find size must be in 0..=65536") }
+  let mut parent: Array[Int] = []
+  let mut rank: Array[Int] = []
+  for i in 0..<size {
+    parent = parent.push(i)
+    rank = rank.push(0)
+  }
+  UnionFind.try_from(parent, rank, size)
+}
+
+impl UnionFind {
+  pub fn len(self: Self) -> Int { self.parent.len() }
+  pub fn component_count(self: Self) -> Int { self.components }
+
+  pub fn find(self: Self, x: Int) -> Result[Int, String] {
+    if x < 0 || x >= self.parent.len() { return Err("index out of bounds") }
+    let mut cur = x
+    while self.parent[cur] != cur {
+      cur = self.parent[cur]
+    }
+    Ok(cur)
+  }
+
+  pub fn is_connected(self: Self, a: Int, b: Int) -> Result[Bool, String] {
+    Ok(self.find(a)? == self.find(b)?)
+  }
+
+  pub fn union(self: Self, a: Int, b: Int) -> Result[Self, String] {
+    let ra = self.find(a)?
+    let rb = self.find(b)?
+    if ra == rb { return Ok(self) }
+    let mut parent = self.parent
+    let mut rank = self.rank
+    if rank[ra] < rank[rb] {
+      parent[ra] = rb
+    } else if rank[ra] > rank[rb] {
+      parent[rb] = ra
+    } else {
+      parent[rb] = ra
+      rank[ra] = rank[ra] + 1
+    }
+    Self.try_from(parent, rank, self.components - 1)
+  }
+}
+
+// --- Fixed-capacity BitSet ---
+
+pub struct BitSet {
+  size: Int,
+  words: Array[Int],
+  invariant size >= 0
+}
+
+pub fn bit_set(size: Int) -> Result[BitSet, String] {
+  if size < 0 || size > 65536 { return Err("bit_set size must be in 0..=65536") }
+  let word_count = (size + 59) / 60
+  let mut words: Array[Int] = []
+  for _ in 0..<word_count { words = words.push(0) }
+  BitSet.try_from(size, words)
+}
+
+impl BitSet {
+  pub fn len(self: Self) -> Int { self.size }
+
+  pub fn contains(self: Self, index: Int) -> Result[Bool, String] {
+    if index < 0 || index >= self.size { return Err("bit index out of bounds") }
+    let w = index / 60
+    let b = index % 60
+    Ok(((self.words[w] >> b) & 1) == 1)
+  }
+
+  pub fn insert(self: Self, index: Int) -> Result[Self, String] {
+    if index < 0 || index >= self.size { return Err("bit index out of bounds") }
+    let w = index / 60
+    let b = index % 60
+    let mut words = self.words
+    words[w] = words[w] | (1 << b)
+    Self.try_from(self.size, words)
+  }
+
+  pub fn remove(self: Self, index: Int) -> Result[Self, String] {
+    if index < 0 || index >= self.size { return Err("bit index out of bounds") }
+    let w = index / 60
+    let b = index % 60
+    let mut words = self.words
+    let bit = 1 << b
+    if (words[w] & bit) != 0 {
+      words[w] = words[w] ^ bit
+    }
+    Self.try_from(self.size, words)
+  }
+
+  pub fn count_ones(self: Self) -> Int {
+    let mut count = 0
+    for word in self.words {
+      let mut v = word
+      while v != 0 {
+        v = v & (v - 1)
+        count += 1
+      }
+    }
+    count
+  }
+
+  pub fn union(self: Self, other: Self) -> Result[Self, String] {
+    if self.size != other.size { return Err("bit_set size mismatch") }
+    let mut words: Array[Int] = []
+    for i in 0..<self.words.len() {
+      words = words.push(self.words[i] | other.words[i])
+    }
+    Self.try_from(self.size, words)
+  }
+
+  pub fn intersect(self: Self, other: Self) -> Result[Self, String] {
+    if self.size != other.size { return Err("bit_set size mismatch") }
+    let mut words: Array[Int] = []
+    for i in 0..<self.words.len() {
+      words = words.push(self.words[i] & other.words[i])
+    }
+    Self.try_from(self.size, words)
+  }
+}
+
+// --- Bounded LRU Cache (string keys, most-recently-used at tail) ---
+
+pub struct LruCache[V] {
+  cap: Int,
+  entries: Array[(String, V)],
+  invariant cap > 0 && entries.len() <= cap
+}
+
+pub fn lru_cache[V](capacity: Int) -> Result[LruCache[V], String] {
+  if capacity < 1 || capacity > 4096 { return Err("lru_cache capacity must be in 1..=4096") }
+  LruCache.try_from[V](capacity, [])
+}
+
+impl[V] LruCache[V] {
+  pub fn len(self: Self) -> Int { self.entries.len() }
+  pub fn capacity(self: Self) -> Int { self.cap }
+  pub fn is_empty(self: Self) -> Bool { self.entries.is_empty() }
+
+  pub fn contains_key(self: Self, key: String) -> Bool {
+    for pair in self.entries {
+      if pair.0 == key { return true }
+    }
+    false
+  }
+
+  pub fn peek(self: Self, key: String) -> Option[V] {
+    for pair in self.entries {
+      if pair.0 == key { return Some(pair.1) }
+    }
+    None
+  }
+
+  // Returns (value, updated_cache) promoting key to most-recently-used.
+  pub fn get(self: Self, key: String) -> (Option[V], Self) {
+    let mut found: Option[V] = None
+    let mut next: Array[(String, V)] = []
+    for pair in self.entries {
+      if pair.0 == key {
+        found = Some(pair.1)
+      } else {
+        next = next.push(pair)
+      }
+    }
+    match found {
+      Some(v) => {
+        next = next.push((key, v))
+        (Some(v), Self.try_from[V](self.cap, next).unwrap())
+      }
+      None => (None, self),
+    }
+  }
+
+  pub fn put(self: Self, key: String, value: V) -> Self {
+    let mut next: Array[(String, V)] = []
+    for pair in self.entries {
+      if pair.0 != key { next = next.push(pair) }
+    }
+    next = next.push((key, value))
+    if next.len() > self.cap {
+      next = next.slice(1, next.len()).unwrap_or([])
+    }
+    Self.try_from[V](self.cap, next).unwrap()
+  }
+
+  pub fn remove(self: Self, key: String) -> Self {
+    let mut next: Array[(String, V)] = []
+    for pair in self.entries {
+      if pair.0 != key { next = next.push(pair) }
+    }
+    Self.try_from[V](self.cap, next).unwrap()
+  }
+
+  pub fn keys(self: Self) -> Array[String] {
+    let mut out: Array[String] = []
+    for pair in self.entries { out = out.push(pair.0) }
+    out
+  }
+}
+
+// --- Fixed-capacity RingBuffer (drops oldest item when full) ---
+
+pub struct RingBuffer[T] {
+  cap: Int,
+  items: Deque[T],
+  invariant cap > 0
+}
+
+pub fn ring_buffer[T](capacity: Int) -> Result[RingBuffer[T], String] {
+  if capacity < 1 || capacity > 65536 { return Err("ring_buffer capacity must be in 1..=65536") }
+  RingBuffer.try_from[T](capacity, Deque.new())
+}
+
+impl[T] RingBuffer[T] {
+  pub fn len(self: Self) -> Int { self.items.len() }
+  pub fn capacity(self: Self) -> Int { self.cap }
+  pub fn is_empty(self: Self) -> Bool { self.items.is_empty() }
+  pub fn is_full(self: Self) -> Bool { self.items.len() >= self.cap }
+
+  pub fn push(self: Self, value: T) -> Self {
+    let mut q = self.items
+    if q.len() >= self.cap {
+      match q.pop_front() {
+        Some((_, rest)) => { q = rest },
+        None => (),
+      }
+    }
+    q = q.push_back(value)
+    Self.try_from[T](self.cap, q).unwrap()
+  }
+
+  pub fn pop_front(self: Self) -> Option[(T, Self)] {
+    match self.items.pop_front() {
+      Some((v, rest)) => Some((v, Self.try_from[T](self.cap, rest).unwrap())),
+      None => None,
+    }
+  }
+
+  pub fn to_array(self: Self) -> Array[T] {
+    self.items.iter().collect()
+  }
+}
+
+// --- Prefix Set (Trie-like ordered prefix lookup backed by sorted words) ---
+
+pub struct PrefixSet {
+  words: Array[String],
+}
+
+pub fn prefix_set() -> PrefixSet {
+  PrefixSet { words: [] }
+}
+
+impl PrefixSet {
+  pub fn len(self: Self) -> Int { self.words.len() }
+  pub fn is_empty(self: Self) -> Bool { self.words.is_empty() }
+
+  pub fn insert(self: Self, word: String) -> Self {
+    if self.contains(word) { return self }
+    PrefixSet { words: self.words.push(word).sorted() }
+  }
+
+  pub fn contains(self: Self, word: String) -> Bool {
+    let mut lo = 0
+    let mut hi = self.words.len()
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if self.words[mid] == word { return true }
+      if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
+    }
+    false
+  }
+
+  pub fn has_prefix(self: Self, prefix: String) -> Bool {
+    let mut lo = 0
+    let mut hi = self.words.len()
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if self.words[mid] < prefix { lo = mid + 1 } else { hi = mid }
+    }
+    lo < self.words.len() && self.words[lo].starts_with(prefix)
+  }
+
+  pub fn with_prefix(self: Self, prefix: String) -> Array[String] {
+    let mut lo = 0
+    let mut hi = self.words.len()
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if self.words[mid] < prefix { lo = mid + 1 } else { hi = mid }
+    }
+    let mut out: Array[String] = []
+    let mut i = lo
+    while i < self.words.len() && self.words[i].starts_with(prefix) {
+      out = out.push(self.words[i])
+      i += 1
+    }
+    out
+  }
+}

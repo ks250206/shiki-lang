@@ -1,0 +1,331 @@
+module std.binary
+
+import std.bytes
+import std.serde
+
+// Immutable bounds-checked binary reader cursor.
+pub struct Reader {
+  data: Array[Int],
+  offset: Int,
+  invariant offset >= 0 && offset <= data.len()
+}
+
+// Immutable bounded binary writer buffer.
+pub struct Writer {
+  data: Array[Int],
+}
+
+pub fn reader(data: Array[Int]) -> Result[Reader, String] {
+  Reader.try_from(data, 0)
+}
+
+pub fn writer() -> Writer {
+  Writer { data: [] }
+}
+
+impl Reader {
+  pub fn position(self: Self) -> Int { self.offset }
+  pub fn remaining(self: Self) -> Int { self.data.len() - self.offset }
+  pub fn is_eof(self: Self) -> Bool { self.offset >= self.data.len() }
+
+  pub fn read_bytes(self: Self, n: Int) -> Result[(Array[Int], Self), String] {
+    if n < 0 || self.offset + n > self.data.len() {
+      return Err("unexpected end of binary stream")
+    }
+    let chunk = self.data.slice(self.offset, self.offset + n).ok_or("binary slice out of bounds")?
+    Ok((chunk, Self.try_from(self.data, self.offset + n)?))
+  }
+
+  pub fn read_u8(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(1)?
+    let b = chunk[0]
+    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    Ok((b, next))
+  }
+
+  pub fn read_u16_be(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(2)?
+    Ok((bytes.u16_from_be(chunk)?, next))
+  }
+
+  pub fn read_u16_le(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(2)?
+    Ok((bytes.u16_from_le(chunk)?, next))
+  }
+
+  pub fn read_u32_be(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(4)?
+    Ok((bytes.u32_from_be(chunk)?, next))
+  }
+
+  pub fn read_u32_le(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(4)?
+    Ok((bytes.u32_from_le(chunk)?, next))
+  }
+
+  pub fn read_i32_be(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(4)?
+    Ok((bytes.i32_from_be(chunk)?, next))
+  }
+
+  pub fn read_i32_le(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(4)?
+    Ok((bytes.i32_from_le(chunk)?, next))
+  }
+
+  pub fn read_i64_be(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(8)?
+    Ok((bytes.i64_from_be(chunk)?, next))
+  }
+
+  pub fn read_i64_le(self: Self) -> Result[(Int, Self), String] {
+    let (chunk, next) = self.read_bytes(8)?
+    Ok((bytes.i64_from_le(chunk)?, next))
+  }
+
+  pub fn read_f32_be(self: Self) -> Result[(F64, Self), String] {
+    let (chunk, next) = self.read_bytes(4)?
+    Ok((bytes.f32_from_be(chunk)?, next))
+  }
+
+  pub fn read_f32_le(self: Self) -> Result[(F64, Self), String] {
+    let (chunk, next) = self.read_bytes(4)?
+    Ok((bytes.f32_from_le(chunk)?, next))
+  }
+
+  pub fn read_f64_be(self: Self) -> Result[(F64, Self), String] {
+    let (chunk, next) = self.read_bytes(8)?
+    Ok((bytes.f64_from_be(chunk)?, next))
+  }
+
+  pub fn read_f64_le(self: Self) -> Result[(F64, Self), String] {
+    let (chunk, next) = self.read_bytes(8)?
+    Ok((bytes.f64_from_le(chunk)?, next))
+  }
+
+  pub fn read_utf8(self: Self, n: Int) -> Result[(String, Self), String] {
+    let (chunk, next) = self.read_bytes(n)?
+    Ok((bytes.from_utf8(chunk)?, next))
+  }
+}
+
+impl Writer {
+  pub fn len(self: Self) -> Int { self.data.len() }
+  pub fn to_bytes(self: Self) -> Array[Int] { self.data }
+
+  pub fn write_bytes(self: Self, chunk: Array[Int]) -> Result[Self, String] {
+    if self.data.len() + chunk.len() > 524288 { return Err("binary buffer limit exceeded") }
+    let mut next = self.data
+    for b in chunk {
+      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      next = next.push(b)
+    }
+    Ok(Writer { data: next })
+  }
+
+  pub fn write_u8(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes([v])
+  }
+
+  pub fn write_u16_be(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.u16_to_be(v)?)
+  }
+
+  pub fn write_u16_le(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.u16_to_le(v)?)
+  }
+
+  pub fn write_u32_be(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.u32_to_be(v)?)
+  }
+
+  pub fn write_u32_le(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.u32_to_le(v)?)
+  }
+
+  pub fn write_i32_be(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.i32_to_be(v)?)
+  }
+
+  pub fn write_i32_le(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.i32_to_le(v)?)
+  }
+
+  pub fn write_i64_be(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.i64_to_be(v))
+  }
+
+  pub fn write_i64_le(self: Self, v: Int) -> Result[Self, String] {
+    self.write_bytes(bytes.i64_to_le(v))
+  }
+
+  pub fn write_f32_be(self: Self, v: F64) -> Result[Self, String] {
+    self.write_bytes(bytes.f32_to_be(v)?)
+  }
+
+  pub fn write_f32_le(self: Self, v: F64) -> Result[Self, String] {
+    self.write_bytes(bytes.f32_to_le(v)?)
+  }
+
+  pub fn write_f64_be(self: Self, v: F64) -> Result[Self, String] {
+    self.write_bytes(bytes.f64_to_be(v)?)
+  }
+
+  pub fn write_f64_le(self: Self, v: F64) -> Result[Self, String] {
+    self.write_bytes(bytes.f64_to_le(v)?)
+  }
+
+  pub fn write_utf8(self: Self, s: String) -> Result[Self, String] {
+    self.write_bytes(bytes.utf8(s)?)
+  }
+}
+
+// --- RFC 8949 CBOR encoder / decoder over std.serde.Value ---
+
+fn write_cbor_head(w: Writer, major: Int, n: Int) -> Result[Writer, String] {
+  let prefix = major << 5
+  if n < 0 { return Err("negative CBOR head argument") }
+  if n < 24 {
+    w.write_u8(prefix | n)
+  } else if n < 256 {
+    w.write_u8(prefix | 24)?.write_u8(n)
+  } else if n < 65536 {
+    w.write_u8(prefix | 25)?.write_u16_be(n)
+  } else if n <= 4294967295 {
+    w.write_u8(prefix | 26)?.write_u32_be(n)
+  } else {
+    w.write_u8(prefix | 27)?.write_i64_be(n)
+  }
+}
+
+fn encode_cbor_value(w: Writer, v: serde.Value, depth: Int) -> Result[Writer, String] {
+  if depth > 64 { return Err("CBOR nesting limit exceeded") }
+  match v {
+    serde.Null => w.write_u8(246),
+    serde.Bool(b) => w.write_u8(if b { 245 } else { 244 }),
+    serde.Int(n) => {
+      if n >= 0 {
+        write_cbor_head(w, 0, n)
+      } else {
+        write_cbor_head(w, 1, -1 - n)
+      }
+    }
+    serde.Float(x) => w.write_u8(251)?.write_f64_be(x),
+    serde.Text(s) => {
+      let raw = bytes.utf8(s)?
+      write_cbor_head(w, 3, raw.len())?.write_bytes(raw)
+    }
+    serde.List(items) => {
+      let mut out = write_cbor_head(w, 4, items.len())?
+      for item in items {
+        out = encode_cbor_value(out, item, depth + 1)?
+      }
+      Ok(out)
+    }
+    serde.Object(entries) => {
+      let mut out = write_cbor_head(w, 5, entries.len())?
+      for pair in entries {
+        let key_bytes = bytes.utf8(pair.0)?
+        out = write_cbor_head(out, 3, key_bytes.len())?.write_bytes(key_bytes)?
+        out = encode_cbor_value(out, pair.1, depth + 1)?
+      }
+      Ok(out)
+    }
+  }
+}
+
+pub fn to_cbor(v: serde.Value) -> Result[Array[Int], String] {
+  Ok(encode_cbor_value(writer(), v, 0)?.to_bytes())
+}
+
+fn read_cbor_arg(r: Reader, info: Int) -> Result[(Int, Reader), String] {
+  if info < 24 {
+    Ok((info, r))
+  } else if info == 24 {
+    r.read_u8()
+  } else if info == 25 {
+    r.read_u16_be()
+  } else if info == 26 {
+    r.read_u32_be()
+  } else if info == 27 {
+    let (v, next) = r.read_i64_be()?
+    if v < 0 { return Err("CBOR unsigned integer exceeds signed 64-bit range") }
+    Ok((v, next))
+  } else {
+    Err("unsupported CBOR additional info")
+  }
+}
+
+fn decode_cbor_value(r: Reader, depth: Int) -> Result[(serde.Value, Reader), String] {
+  if depth > 64 { return Err("CBOR nesting limit exceeded") }
+  let (head, r1) = r.read_u8()?
+  let major = head >> 5
+  let info = head & 31
+  if major == 0 {
+    let (n, next) = read_cbor_arg(r1, info)?
+    return Ok((serde.Int(n), next))
+  }
+  if major == 1 {
+    let (n, next) = read_cbor_arg(r1, info)?
+    let val = (-1).checked_sub(n).ok_or("CBOR negative integer overflow")?
+    return Ok((serde.Int(val), next))
+  }
+  if major == 3 {
+    let (len, r2) = read_cbor_arg(r1, info)?
+    let (s, next) = r2.read_utf8(len)?
+    return Ok((serde.Text(s), next))
+  }
+  if major == 4 {
+    let (len, cur0) = read_cbor_arg(r1, info)?
+    let mut cur = cur0
+    if len > 4096 { return Err("CBOR array exceeds 4096 items") }
+    let mut items: Array[serde.Value] = []
+    for _ in 0..<len {
+      let (item, next) = decode_cbor_value(cur, depth + 1)?
+      items = items.push(item)
+      cur = next
+    }
+    return Ok((serde.List(items), cur))
+  }
+  if major == 5 {
+    let (len, cur0) = read_cbor_arg(r1, info)?
+    let mut cur = cur0
+    if len > 1024 { return Err("CBOR map exceeds 1024 entries") }
+    let mut entries: Array[(String, serde.Value)] = []
+    for _ in 0..<len {
+      let (k_val, r_after_k) = decode_cbor_value(cur, depth + 1)?
+      let key = match k_val {
+        serde.Text(s) => s,
+        _ => return Err("CBOR map keys must be text strings"),
+      }
+      for existing in entries {
+        if existing.0 == key { return Err("duplicate CBOR map key: " + key) }
+      }
+      let (val, next) = decode_cbor_value(r_after_k, depth + 1)?
+      entries = entries.push((key, val))
+      cur = next
+    }
+    return Ok((serde.Object(entries), cur))
+  }
+  if major == 7 {
+    if info == 20 { return Ok((serde.Bool(false), r1)) }
+    if info == 21 { return Ok((serde.Bool(true), r1)) }
+    if info == 22 { return Ok((serde.Null, r1)) }
+    if info == 26 {
+      let (x, next) = r1.read_f32_be()?
+      return Ok((serde.Float(x), next))
+    }
+    if info == 27 {
+      let (x, next) = r1.read_f64_be()?
+      return Ok((serde.Float(x), next))
+    }
+  }
+  Err("unsupported CBOR item")
+}
+
+pub fn from_cbor(data: Array[Int]) -> Result[serde.Value, String] {
+  let r = reader(data)?
+  let (val, end) = decode_cbor_value(r, 0)?
+  if !end.is_eof() { return Err("trailing bytes after CBOR value") }
+  Ok(val)
+}

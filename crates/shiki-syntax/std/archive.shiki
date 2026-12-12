@@ -1,0 +1,193 @@
+module std.archive
+
+import std.bytes
+import std.compress
+
+pub struct Entry {
+  pub name: String,
+  pub data: Array[Int],
+  pub mode: Int,
+  pub mtime: Int,
+}
+
+pub struct ExtractOptions {
+  pub max_entries: Int,
+  pub max_total_bytes: Int,
+  invariant max_entries >= 1 && max_entries <= 4096 && max_total_bytes >= 1 && max_total_bytes <= 524288
+}
+
+pub fn default_extract_options() -> ExtractOptions {
+  ExtractOptions.try_from(256, 262144).unwrap()
+}
+
+pub fn entry(name: String, data: Array[Int]) -> Result[Entry, String] {
+  validate_entry_name(name)?
+  Ok(Entry { name: name, data: data, mode: 420, mtime: 0 })
+}
+
+// Reject path traversal, absolute paths, drive letters, backslashes and NULs.
+fn validate_entry_name(name: String) -> Result[Unit, String] {
+  if name.is_empty() || name.byte_len() > 100 {
+    return Err("archive entry name must be 1..=100 UTF-8 bytes")
+  }
+  if name.starts_with("/") || name.contains("\\") || name.contains(":") || name.contains("\u{0}") {
+    return Err("unsafe archive entry path: " + name)
+  }
+  for part in name.split("/") {
+    if part == ".." || part == "." || part.is_empty() {
+      return Err("unsafe archive entry segment: " + name)
+    }
+  }
+  Ok(())
+}
+
+fn octal_bytes(value: Int, width: Int) -> Result[Array[Int], String] {
+  if value < 0 { return Err("negative tar header field") }
+  let mut digits: Array[Int] = []
+  let mut v = value
+  for _ in 0..<(width - 1) {
+    digits = digits.push(48 + (v & 7))
+    v = v >> 3
+  }
+  if v != 0 { return Err("value exceeds tar octal field width") }
+  let mut out = digits.reverse()
+  out = out.push(0)
+  Ok(out)
+}
+
+fn parse_octal(block: Array[Int], start: Int, len: Int) -> Result[Int, String] {
+  let mut acc = 0
+  let mut started = false
+  for i in 0..<len {
+    let b = block[start + i]
+    if b == 0 || b == 32 {
+      if started { break }
+    } else if b >= 48 && b <= 55 {
+      started = true
+      acc = acc.checked_mul(8).ok_or("tar octal overflow")?.checked_add(b - 48).ok_or("tar octal overflow")?
+    } else {
+      return Err("invalid octal digit in tar header")
+    }
+  }
+  Ok(acc)
+}
+
+fn write_at(buf: Array[Int], offset: Int, src: Array[Int]) -> Array[Int] {
+  let mut out = buf
+  for i in 0..<src.len() {
+    out[offset + i] = src[i]
+  }
+  out
+}
+
+fn tar_header(e: Entry) -> Result[Array[Int], String] {
+  validate_entry_name(e.name)?
+  let name_bytes = bytes.utf8(e.name)?
+  if name_bytes.len() > 100 { return Err("tar name exceeds 100 bytes") }
+  let mut hdr: Array[Int] = []
+  for _ in 0..<512 { hdr = hdr.push(0) }
+  hdr = write_at(hdr, 0, name_bytes)
+  hdr = write_at(hdr, 100, octal_bytes(e.mode, 8)?)
+  hdr = write_at(hdr, 108, octal_bytes(0, 8)?)
+  hdr = write_at(hdr, 116, octal_bytes(0, 8)?)
+  hdr = write_at(hdr, 124, octal_bytes(e.data.len(), 12)?)
+  hdr = write_at(hdr, 136, octal_bytes(e.mtime, 12)?)
+  // Fill checksum slot with spaces before computing checksum.
+  for i in 148..<156 { hdr[i] = 32 }
+  // Regular file typeflag '0' (48).
+  hdr[156] = 48
+  // ustar magic "ustar\0" and version "00"
+  hdr = write_at(hdr, 257, [117, 115, 116, 97, 114, 0, 48, 48])
+  let mut sum = 0
+  for b in hdr { sum += b }
+  let mut cksum = octal_bytes(sum, 7)?
+  cksum = cksum.push(32)
+  hdr = write_at(hdr, 148, cksum)
+  Ok(hdr)
+}
+
+// Encode entries into a POSIX ustar TAR byte array.
+pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
+  if entries.len() > 4096 { return Err("too many archive entries") }
+  let mut out: Array[Int] = []
+  for e in entries {
+    let hdr = tar_header(e)?
+    if out.len() + 512 + e.data.len() + 1024 > 524288 {
+      return Err("archive exceeds 512 KiB limit")
+    }
+    for b in hdr { out = out.push(b) }
+    for b in e.data {
+      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      out = out.push(b)
+    }
+    let rem = e.data.len() % 512
+    if rem != 0 {
+      for _ in 0..<(512 - rem) { out = out.push(0) }
+    }
+  }
+  // End-of-archive marker: two 512-byte zero blocks.
+  for _ in 0..<1024 { out = out.push(0) }
+  Ok(out)
+}
+
+fn is_zero_block(data: Array[Int], offset: Int) -> Bool {
+  for i in 0..<512 {
+    if data[offset + i] != 0 { return false }
+  }
+  true
+}
+
+// Decode a POSIX ustar TAR archive with strict checksum, path-traversal, and size guards.
+pub fn from_tar(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], String] {
+  if data.len() < 1024 || data.len() % 512 != 0 {
+    return Err("invalid tar archive length")
+  }
+  let mut pos = 0
+  let mut entries: Array[Entry] = []
+  let mut total_bytes = 0
+  while pos + 512 <= data.len() {
+    if is_zero_block(data, pos) {
+      return Ok(entries)
+    }
+    let hdr = data.slice(pos, pos + 512).ok_or("truncated tar header")?
+    let stored_sum = parse_octal(hdr, 148, 8)?
+    let mut calc_sum = 0
+    for i in 0..<512 {
+      let b = if i >= 148 && i < 156 { 32 } else { hdr[i] }
+      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      calc_sum += b
+    }
+    if stored_sum != calc_sum { return Err("tar header checksum mismatch") }
+    let mut name_end = 0
+    while name_end < 100 && hdr[name_end] != 0 { name_end += 1 }
+    let name = bytes.from_utf8(hdr.slice(0, name_end).ok_or("invalid tar name")?)?
+    validate_entry_name(name)?
+    let mode = parse_octal(hdr, 100, 8)?
+    let size = parse_octal(hdr, 124, 12)?
+    let mtime = parse_octal(hdr, 136, 12)?
+    let typeflag = hdr[156]
+    if typeflag != 0 && typeflag != 48 {
+      return Err("unsupported tar entry type (only regular files are allowed)")
+    }
+    if entries.len() >= opts.max_entries { return Err("archive entry limit exceeded") }
+    total_bytes = total_bytes.checked_add(size).ok_or("archive size overflow")?
+    if total_bytes > opts.max_total_bytes { return Err("archive total size limit exceeded") }
+    pos += 512
+    if pos + size > data.len() { return Err("truncated tar entry payload") }
+    let payload = data.slice(pos, pos + size).ok_or("truncated tar entry payload")?
+    entries = entries.push(Entry { name: name, data: payload, mode: mode, mtime: mtime })
+    let padded = ((size + 511) / 512) * 512
+    pos += padded
+  }
+  Ok(entries)
+}
+
+pub fn to_tar_gz(entries: Array[Entry]) -> Result[Array[Int], String] {
+  compress.gzip_compress(to_tar(entries)?)
+}
+
+pub fn from_tar_gz(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], String] {
+  let raw_limit = (opts.max_total_bytes + opts.max_entries * 512 + 1024).min(524288)
+  let tar_bytes = compress.gzip_decompress_limit(data, raw_limit)?
+  from_tar(tar_bytes, opts)
+}
