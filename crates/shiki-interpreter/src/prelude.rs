@@ -6,6 +6,7 @@ use shiki_syntax::{Dtype, Numeric};
 
 pub const METHODS: &[&str] = &[
     "abs",
+    "add_bias",
     "all",
     "any",
     "byte_len",
@@ -55,6 +56,7 @@ pub const METHODS: &[&str] = &[
     "position",
     "push",
     "reduce",
+    "relu",
     "remove",
     "sin",
     "skip",
@@ -122,6 +124,20 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             );
         }
     }
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let tensor = Ty::Numeric(Numeric::Tensor(dtype, vec![2, 3]));
+        for name in [
+            "grad",
+            "value_and_grad",
+            "stop_gradient",
+            "add_bias",
+            "relu",
+            "tanh",
+        ] {
+            let method = signature(&tensor, name, |_| unreachable!()).unwrap();
+            api.insert(format!("{tensor}.{name}"), method.to_string());
+        }
+    }
     let strings = Array(Box::new(Ty::String));
     api.insert(
         format!("{strings}.join"),
@@ -178,8 +194,16 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::F64, "is_finite") => (vec![], Bool),
         (Ty::F64, "sqrt" | "abs" | "sin" | "cos" | "exp" | "ln" | "tanh" | "stop_gradient")
         | (Int, "to_f64") => (vec![], Ty::F64),
+        (Ty::Numeric(Numeric::Tensor(dt, shape)), "add_bias") if shape.len() == 2 => (
+            vec![Ty::Numeric(Numeric::Tensor(*dt, vec![shape[1]]))],
+            ty.clone(),
+        ),
+        (Ty::Numeric(Numeric::Tensor(..)), "stop_gradient" | "tanh" | "relu") => {
+            (vec![], ty.clone())
+        }
         (_, "grad" | "value_and_grad")
-            if ty == &Ty::F64 || matches!(ty, Array(t) if **t == Ty::F64) =>
+            if matches!(ty, Ty::F64 | Ty::Numeric(Numeric::Tensor(..)))
+                || matches!(ty, Array(t) if **t == Ty::F64) =>
         {
             let loss = Function(vec![ty.clone()], Box::new(Ty::F64));
             let result = if name == "grad" {

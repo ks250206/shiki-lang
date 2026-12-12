@@ -103,11 +103,11 @@ pub(crate) trait Operations: Sized {
         span: Span,
     ) -> Result<Value, Self::Error> {
         Ok(match (&base, op) {
-            (Value::Data(v), _) => v.method(op, &args, span)?,
             (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
             (_, "grad" | "value_and_grad") => {
                 crate::autodiff::differentiate(self, &base, &args[0], op, span)?
             }
+            (Value::Data(v), _) => v.method(op, &args, span)?,
             (Value::Tracked(x, _), "to_fixed" | "to_string") => {
                 crate::autodiff::unsupported();
                 self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?

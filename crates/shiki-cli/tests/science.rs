@@ -175,3 +175,39 @@ fn default_build_rejects_gpu_requests() {
         "SHK-B001"
     );
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
+fn matrix_and_reverse_products_match_cpu_across_workgroups() {
+    for src in [
+        include_str!("../../../examples/tensor_grad.shiki"),
+        r#"fn main() effects { Console } {
+          let v = (0..<34).map(fn(i: Int) { (i % 5).to_f64() }).collect()
+          println(v.grad(fn(p: Array[F64]) {
+            let a = Tensor[F32, 17, 2](p)
+            a.matmul(a.transpose()).sum()
+          }))
+        }"#,
+    ] {
+        let cpu = sample(src, "interpreter");
+        let gpu = sample(src, "gpu");
+        for result in [&cpu, &gpu] {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&result.stdout).contains("Err("));
+        }
+        assert_eq!(cpu.stdout, gpu.stdout);
+    }
+    let out = sample(
+        "fn main(){let a=Tensor[F64,1,1]([1.0]); let b=a.matmul(a)}",
+        "gpu",
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+        "SHK-B001"
+    );
+}

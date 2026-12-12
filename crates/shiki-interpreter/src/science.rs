@@ -1,15 +1,49 @@
 //! Shared scientific runtime. F32 tensors round on construction and after
 //! each operation. Shape, unit and precision survive copies and printing.
-use crate::linear;
+use crate::{autodiff as ad, linear};
 
 use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Numeric, Span};
 use std::sync::Arc;
 
-#[derive(PartialEq)]
+#[derive(Clone)]
 pub struct Data {
     pub spec: Numeric,
     pub values: Vec<f64>,
+    pub nodes: Option<Vec<usize>>,
+}
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec && self.values == other.values
+    }
+}
+
+pub(super) fn transpose<T: Copy>(a: &[T], m: usize, n: usize) -> Vec<T> {
+    let mut out = a.to_vec();
+    for i in 0..m {
+        for j in 0..n {
+            out[j * m + i] = a[i * n + j];
+        }
+    }
+    out
+}
+
+pub(super) fn matmul(a: &[f64], b: &[f64], dims: [usize; 3]) -> Result<Vec<f64>, &'static str> {
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+    if crate::gpu::active() {
+        return crate::gpu::matmul(a, b, dims).map_err(|_| "GPU matrix product failed");
+    }
+    let [m, k, n] = dims;
+    let mut out = vec![0.; m * n];
+    for i in 0..m {
+        for t in 0..k {
+            for j in 0..n {
+                out[i * n + j] += a[i * k + t] * b[t * n + j];
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn round(dtype: Dtype, x: f64) -> f64 {
@@ -19,13 +53,30 @@ pub(crate) fn round(dtype: Dtype, x: f64) -> f64 {
         x
     }
 }
-fn data(spec: Numeric, mut values: Vec<f64>) -> V {
+fn data(spec: Numeric, values: Vec<f64>) -> V {
+    tracked(spec, values, None)
+}
+
+pub(super) fn tracked(spec: Numeric, mut values: Vec<f64>, nodes: Option<Vec<usize>>) -> V {
     if let Numeric::Tensor(Dtype::F32, _) = &spec {
         for x in &mut values {
             *x = round(Dtype::F32, *x);
         }
     }
-    V::Data(Arc::new(Data { spec, values }))
+    if nodes.is_some() {
+        ad::check_tensor(&values);
+    }
+    V::Data(Arc::new(Data {
+        spec,
+        values,
+        nodes,
+    }))
+}
+
+fn elements(spec: Numeric, values: impl Iterator<Item = V>) -> V {
+    let (xs, ids): (Vec<_>, Vec<_>) = values.map(|x| (x.float().unwrap(), ad::node(&x))).unzip();
+    let active = ids.iter().any(|i| *i != ad::CONSTANT);
+    tracked(spec, xs, active.then_some(ids))
 }
 fn float(x: f64) -> V {
     V::Lit(Literal::Float(x))
@@ -89,7 +140,11 @@ pub fn construct(spec: Numeric, input: V, csv: bool, s: Span) -> Fallible<V> {
             if xs.len() != shape.iter().product::<usize>() {
                 return Err(error(s, "tensor element count mismatch"));
             }
-            Ok(data(spec, xs.iter().map(scalar).collect()))
+            if xs.iter().any(|v| matches!(v, V::Tracked(..))) {
+                Ok(elements(spec, xs.iter().cloned()))
+            } else {
+                Ok(data(spec, xs.iter().map(scalar).collect()))
+            }
         }
     }
 }
@@ -174,7 +229,29 @@ fn divide(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
 }
 
 impl Data {
+    fn element(&self, i: usize) -> V {
+        match &self.nodes {
+            Some(nodes) if nodes[i] != ad::CONSTANT => V::Tracked(self.values[i], nodes[i]),
+            _ => float(self.values[i]),
+        }
+    }
+
+    fn tensor_result(&self, op: &str, b: &Data, values: Vec<f64>) -> V {
+        let nodes = (self.nodes.is_some() || b.nodes.is_some()).then(|| {
+            (0..values.len())
+                .map(|i| ad::node(&ad::binary(op, &self.element(i), &b.element(i))))
+                .collect()
+        });
+        tracked(self.spec.clone(), values, nodes)
+    }
+
     pub fn scale(&self, op: &str, k: f64) -> V {
+        if self.nodes.is_some() {
+            return elements(
+                self.spec.clone(),
+                (0..self.values.len()).map(|i| ad::binary(op, &self.element(i), &float(k))),
+            );
+        }
         data(
             self.spec.clone(),
             self.values.iter().map(|x| operation(op, *x, k)).collect(),
@@ -232,9 +309,9 @@ impl Data {
                     }
                     let v = crate::gpu::compute(op, &self.values, &b.values)
                         .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
-                    return Ok(data(self.spec.clone(), v));
+                    return Ok(self.tensor_result(op, b, v));
                 }
-                Ok(data(self.spec.clone(), cpu(op, &self.values, &b.values)))
+                Ok(self.tensor_result(op, b, cpu(op, &self.values, &b.values)))
             }
             _ => Err(error(span, "incompatible scientific values")),
         }
@@ -274,8 +351,33 @@ impl Data {
             });
         };
         let v = &self.values;
+        if self.nodes.is_some() && op == "to_csv" {
+            ad::unsupported();
+        }
         Ok(match op {
-            "data" => V::array(v.iter().copied().map(float).collect(), s)?,
+            "data" => V::array((0..v.len()).map(|i| self.element(i)).collect(), s)?,
+            "stop_gradient" => data(self.spec.clone(), v.clone()),
+            "add_bias" => {
+                let V::Data(b) = &args[0] else { unreachable!() };
+                elements(
+                    self.spec.clone(),
+                    (0..v.len())
+                        .map(|i| ad::binary("+", &self.element(i), &b.element(i % shape[1]))),
+                )
+            }
+            "tanh" | "relu" => elements(
+                self.spec.clone(),
+                (0..v.len()).map(|i| {
+                    let x = self.element(i);
+                    if op == "tanh" {
+                        ad::function(op, &x)
+                    } else if v[i] <= 0. {
+                        float(0.)
+                    } else {
+                        x
+                    }
+                }),
+            ),
             "shape" => V::array(
                 shape
                     .iter()
@@ -284,6 +386,15 @@ impl Data {
                 s,
             )?,
             "sum" | "mean" => {
+                if self.nodes.is_some() {
+                    let total =
+                        (0..v.len()).fold(float(0.), |a, i| ad::binary("+", &a, &self.element(i)));
+                    return Ok(if op == "mean" {
+                        ad::binary("/", &total, &float(v.len() as f64))
+                    } else {
+                        total
+                    });
+                }
                 let sum = v.iter().sum::<f64>();
                 float(if op == "mean" {
                     sum / v.len() as f64
@@ -299,18 +410,20 @@ impl Data {
             ),
             "transpose" => {
                 let (m, n) = (shape[0], shape[1]);
-                let mut out = vec![0.; v.len()];
-                for i in 0..m {
-                    for j in 0..n {
-                        out[j * m + i] = v[i * n + j];
-                    }
-                }
-                data(Numeric::Tensor(*dt, vec![n, m]), out)
+                tracked(
+                    Numeric::Tensor(*dt, vec![n, m]),
+                    transpose(v, m, n),
+                    self.nodes.as_ref().map(|x| transpose(x, m, n)),
+                )
             }
             "matmul" | "solve" | "least_squares" => {
                 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
-                if crate::gpu::active() {
-                    return Err(Diagnostic::new("SHK-B001", s, format!("{op} requires CPU")));
+                if crate::gpu::active() && (op != "matmul" || *dt != Dtype::F32) {
+                    return Err(Diagnostic::new(
+                        "SHK-B001",
+                        s,
+                        format!("{op} with {dt:?} requires CPU"),
+                    ));
                 }
                 let V::Data(rhs) = &args[0] else {
                     unreachable!()
@@ -319,6 +432,9 @@ impl Data {
                     unreachable!()
                 };
                 if op != "matmul" {
+                    if self.nodes.is_some() || rhs.nodes.is_some() {
+                        ad::unsupported();
+                    }
                     let mut out = right.clone();
                     out[0] = shape[1];
                     return match linear::solve(*dt, shape[0], shape[1], v, &rhs.values) {
@@ -327,16 +443,11 @@ impl Data {
                     };
                 }
                 let (m, k, n) = (shape[0], shape[1], right[1]);
-                let mut out = vec![0.; m * n];
-                for i in 0..m {
-                    for t in 0..k {
-                        for j in 0..n {
-                            // Accumulate products in F64, round once to the output dtype.
-                            out[i * n + j] += v[i * k + t] * rhs.values[t * n + j];
-                        }
-                    }
-                }
-                data(Numeric::Tensor(*dt, vec![m, n]), out)
+                let dims = [m, k, n];
+                let out =
+                    matmul(v, &rhs.values, dims).map_err(|e| Diagnostic::new("SHK-B002", s, e))?;
+                let nodes = ad::product(self, rhs, dims);
+                tracked(Numeric::Tensor(*dt, vec![m, n]), out, nodes)
             }
             _ => unreachable!("checked scientific method"),
         })

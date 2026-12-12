@@ -213,8 +213,20 @@
     "String.to_int": "fn() -> Option[Int]",
     "String.trim": "fn() -> String",
     "Tensor[F32, 2, 2].solve": "fn(Tensor[F32, 2]) -> Result[Tensor[F32, 2], String]",
+    "Tensor[F32, 2, 3].add_bias": "fn(Tensor[F32, 3]) -> Tensor[F32, 2, 3]",
+    "Tensor[F32, 2, 3].grad": "fn(fn(Tensor[F32, 2, 3]) -> F64) -> Result[Tensor[F32, 2, 3], String]",
+    "Tensor[F32, 2, 3].relu": "fn() -> Tensor[F32, 2, 3]",
+    "Tensor[F32, 2, 3].stop_gradient": "fn() -> Tensor[F32, 2, 3]",
+    "Tensor[F32, 2, 3].tanh": "fn() -> Tensor[F32, 2, 3]",
+    "Tensor[F32, 2, 3].value_and_grad": "fn(fn(Tensor[F32, 2, 3]) -> F64) -> Result[(F64, Tensor[F32, 2, 3]), String]",
     "Tensor[F32, 3, 2].least_squares": "fn(Tensor[F32, 3, 2]) -> Result[Tensor[F32, 2, 2], String]",
     "Tensor[F64, 2, 2].solve": "fn(Tensor[F64, 2]) -> Result[Tensor[F64, 2], String]",
+    "Tensor[F64, 2, 3].add_bias": "fn(Tensor[F64, 3]) -> Tensor[F64, 2, 3]",
+    "Tensor[F64, 2, 3].grad": "fn(fn(Tensor[F64, 2, 3]) -> F64) -> Result[Tensor[F64, 2, 3], String]",
+    "Tensor[F64, 2, 3].relu": "fn() -> Tensor[F64, 2, 3]",
+    "Tensor[F64, 2, 3].stop_gradient": "fn() -> Tensor[F64, 2, 3]",
+    "Tensor[F64, 2, 3].tanh": "fn() -> Tensor[F64, 2, 3]",
+    "Tensor[F64, 2, 3].value_and_grad": "fn(fn(Tensor[F64, 2, 3]) -> F64) -> Result[(F64, Tensor[F64, 2, 3]), String]",
     "Tensor[F64, 3, 2].least_squares": "fn(Tensor[F64, 3, 2]) -> Result[Tensor[F64, 2, 2], String]"
   }
 }

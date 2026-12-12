@@ -1,0 +1,19 @@
+fn loss(p: Tensor[F32, 2, 3]) -> F64 {
+  let b = Tensor[F32, 3, 2]([1.0, 0.0, 0.0, 1.0, 1.0, 2.0])
+  let bias = Tensor[F32, 2]([1.0, -1.0])
+  let x = p.matmul(b).add_bias(bias)
+  (x * x).mean()
+}
+fn main() effects { Console } {
+  let p = Tensor[F32, 2, 3]([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  match p.value_and_grad(loss) {
+    Ok(pair) => { println(pair.0);
+      println(pair.1.data())
+    },
+    Err(e) => println(e),
+  }
+  println([1.0, 2.0, 3.0, 4.0].grad(fn(a: Array[F64]) {
+        let x = Tensor[F32, 2, 2](a)
+        x.matmul(x.transpose()).sum()
+      }))
+}
