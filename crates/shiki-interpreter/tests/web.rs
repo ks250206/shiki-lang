@@ -755,6 +755,7 @@ fn main() { assert test() == Ok(true) }"#,
 fn static_assets_obey_read_root_and_reject_parent_segments() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("style.css"), b"p{}").unwrap();
+    fs::write(root.path().join("large.png"), vec![0; 65537]).unwrap();
     let config = root.path().join("policy.json");
     fs::write(&config, json!({"read_root":"."}).to_string()).unwrap();
     let policy = Policy::load(config.to_str().unwrap()).unwrap();
@@ -764,6 +765,8 @@ async fn main() effects { Async, FileSystem, Console } {
   for name in ["/../x", "/%2e%2e/x", "/%2Fstyle.css", "/%ff"] {
     assert (await web.static_file(http.request("GET", name))).is_err()
   }
+  let big = await web.static_file(http.request("GET", "/large.png"))
+  if let Ok(large) = big { println(large.status) }
   let reply = await web.static_file(http.request("GET", "/style.css?v=1"))
   match reply {
     Ok(r) => { println(r.headers[0].1); println(r.body) },
@@ -772,7 +775,7 @@ async fn main() effects { Async, FileSystem, Console } {
 }"#;
     assert_eq!(
         run(source, &policy),
-        "text/css; charset=utf-8\n[112, 123, 125]\n"
+        "413\ntext/css; charset=utf-8\n[112, 123, 125]\n"
     );
     assert_eq!(run(source, &Policy::default()), "denied\n");
 }

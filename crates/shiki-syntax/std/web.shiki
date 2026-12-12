@@ -114,6 +114,7 @@ pub async fn static_file(req: http.Request) -> Result[http.Response, String] eff
   }
   let path = names.join("/")
   let data = (await Fs.read_bytes(path))?
+  if data.len() > 65536 { return Ok(http.empty(413)) }
   let headers = [("content-type", media_type(path)), ("x-content-type-options", "nosniff")]
   Ok(http.Response { status: 200, headers: headers, body: if req.method == "HEAD" { [] } else { data } })
 }

@@ -45,6 +45,7 @@ fn portable_hash_regex_and_exact_arithmetic_agree() {
     fs::write(
         dir.path().join("main.shiki"),
         r#"
+import std.url
 import std.bytes
 import std.regex
 import std.hash
@@ -53,6 +54,7 @@ import std.exact
 import std.random
 
 fn run() -> Result[String, String] {
+  assert url.decode(url.encode("式 +")?)? == "式 +"
   assert random.shuffle(0, [101, 102, 103, 104])? == [104, 102, 101, 103]
   assert bytes.from_latin1([128,181])? == "\u{80}µ"
   assert bytes.from_windows1252([128,181])? == "€µ"

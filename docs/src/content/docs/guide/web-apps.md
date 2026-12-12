@@ -48,7 +48,7 @@ fn preview(req: http.Request) -> Result[http.Response, String] {
 
 - `url.encode` と `url.decode` は UTF-8 の成分を変換します。`url.parse_query` は先頭の `?` を除いた文字列を受け取り、同名のパラメーターも順番に保持します。`url.build_query` は空白を `%20` に変換します。
 - `http.form(req, 65536)` は URL エンコード形式と multipart の本文を最大 65536 バイト、256 項目まで解析します。`Part.data` はバイト配列です。テキストなら `bytes.from_utf8` を使います。送信元のファイル名や種類は表示用の情報として扱い、保存先には使いません。
-- `await web.static_file(req)` は GET と HEAD を受け取ります。`FileSystem` と `Async` を宣言し、公開専用のディレクトリだけを `read_root` に指定します。ファイル種別は拡張子から推定します。パスの各成分を復号して検査し、親ディレクトリへの移動を拒否します。
+- `await web.static_file(req)` は GET と HEAD を受け取ります。`FileSystem` と `Async` を宣言し、公開専用のディレクトリだけを `read_root` に指定します。ファイル種別は拡張子から推定します。HTTP 本文の上限は64 KiBです。読み取ったファイルやメモの一覧がこれを超える場合は413を返します。パスの各成分を復号して検査し、親ディレクトリへの移動を拒否します。
 
 ## 署名付き Cookie
 

@@ -10,11 +10,17 @@ fn decode(text: String) -> Result[Note, String] { Json.decode(text) }
 
 async fn listing() -> Result[http.Response, String] effects { Async, Database } {
   let keys = (await eventstore.keys("notes", "", 50))?
+  let mut size = 9
   let mut rows: Array[String] = []
   for key in keys {
     let note = (await eventstore.get("notes", key, decode))?
     if let Some(value) = note {
-      rows = rows.push(html.render("<li>{} · {} · {}</li>", [key, value.title, value.score.to_string()])?)
+      let row = html.render("<li>{} · {} · {}</li>", [key, value.title, value.score.to_string()])?
+      size += row.byte_len()
+      if size > 65536 {
+        return Ok(http.empty(413))
+      }
+      rows = rows.push(row)
     }
   }
   http.html(200, "<ul>" + rows.join("") + "</ul>")
