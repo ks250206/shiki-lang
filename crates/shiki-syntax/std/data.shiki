@@ -163,10 +163,44 @@ pub fn filter(df: DataFrame, mask: Array[Bool]) -> Result[DataFrame, String] {
   frame(df.columns.iter().map(fn(c: Column) { gather(c, indices) }).collect())
 }
 
-// SQL-style inner equijoin on a String key. Nulls never match.
+// A key column always has one dtype. Canonical decimal encoding keeps
+// every Int distinct, including values beyond the precision of F64.
+fn keys(df: DataFrame, name: String) -> Result[Array[Option[String]], String] {
+  match column(df, name)? {
+    Strings(s) => Ok(s.values),
+    Ints(s) => Ok(s.values.iter().map(fn(v: Option[Int]) { match v { Some(x) => Some(x.to_string()), None => None, } }).collect()),
+    _ => Err("expected String or Int key"),
+  }
+}
+
+fn outer_take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
+  let values = indices.iter().map(fn(i: Int) { if i < 0 { None } else { s.values[i] } }).collect()
+  nullable(s.name, values)
+}
+
+fn outer_gather(c: Column, indices: Array[Int]) -> Column {
+  match c {
+    Strings(s) => Strings(outer_take(s, indices)),
+    Ints(s) => Ints(outer_take(s, indices)),
+    Floats(s) => Floats(outer_take(s, indices)),
+    Bools(s) => Bools(outer_take(s, indices)),
+  }
+}
+
 pub fn inner_join(left: DataFrame, right: DataFrame, key: String) -> Result[DataFrame, String] {
-  let a = strings(left, key)?.values
-  let b = strings(right, key)?.values
+  join(left, right, key, false)
+}
+
+pub fn left_join(left: DataFrame, right: DataFrame, key: String) -> Result[DataFrame, String] {
+  join(left, right, key, true)
+}
+
+fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[DataFrame, String] {
+  let a = keys(left, key)?
+  let b = keys(right, key)?
+  if strings(left, key).is_ok() != strings(right, key).is_ok() {
+    return Err("join key type mismatch")
+  }
   let width = left.schema.len() + right.schema.len() - 1
   if width > 64 {
     return Err("too many joined columns")
@@ -191,17 +225,17 @@ pub fn inner_join(left: DataFrame, right: DataFrame, key: String) -> Result[Data
   }
   let mut n = 0
   for value in a {
-    if value.is_some() {
-      n += index.get(value.unwrap_or("")).unwrap_or((-1, 0)).1
-      if n > 65536 / width {
-        return Err("join exceeds 65536 cells")
-      }
+    let matches = if value.is_some() { index.get(value.unwrap_or("")).unwrap_or((-1, 0)).1 } else { 0 }
+    n += if matches == 0 && outer { 1 } else { matches }
+    if n > 65536 / width {
+      return Err("join exceeds 65536 cells")
     }
   }
   let mut li = (0..<n).map(fn(i: Int) { 0 }).collect()
   let mut ri = li
   let mut row = 0
   for i in 0..<a.len() {
+    let before = row
     if a[i].is_some() {
       let mut j = index.get(a[i].unwrap_or("")).unwrap_or((-1, 0)).0
       while j >= 0 {
@@ -211,46 +245,21 @@ pub fn inner_join(left: DataFrame, right: DataFrame, key: String) -> Result[Data
         j = next[j]
       }
     }
+    if outer && before == row {
+      li[row] = i
+      ri[row] = -1
+      row += 1
+    }
   }
   let mut out: Array[Column] = []
   for c in left.columns { out = out.push(gather(c, li)) }
   for i in 0..<right.schema.len() {
-    if right.schema[i].name != key { out = out.push(gather(right.columns[i], ri)) }
-  }
-  frame(out)
-}
-
-// Ignore missing keys and values. Keep the first occurrence order, even
-// when every measurement for a key is missing.
-pub fn group_mean(df: DataFrame, key: String, measure: String) -> Result[DataFrame, String] {
-  let keys = strings(df, key)?.values
-  let values = floats(df, measure)?.values
-  let mut index: Map[String, Int] = Map.new()
-  let mut groups: Array[String] = []
-  let mut means: Array[Option[F64]] = []
-  let mut counts: Array[Int] = []
-  for i in 0..<df.rows {
-    if keys[i].is_some() {
-      let k = keys[i].unwrap_or("")
-      if !index.contains_key(k) {
-        index = index.insert(k, groups.len())
-        groups = groups.push(k)
-        means = means.push(None)
-        counts = counts.push(0)
-      }
-      if values[i].is_some() {
-        let j = index.get(k).ok_or("missing group")?
-        let old = means[j].unwrap_or(0.0)
-        counts[j] += 1
-        let n = counts[j].to_f64()
-        let x = values[i].unwrap_or(0.0)
-        // Opposite signs can overflow the difference even when the mean is finite.
-        let mean = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
-        means[j] = Some(mean)
-      }
+    if right.schema[i].name != key {
+      let c = right.columns[i]
+      out = out.push(if outer { outer_gather(c, ri) } else { gather(c, ri) })
     }
   }
-  frame([Strings(series(key, groups)), Floats(nullable(measure, means))])
+  frame(out)
 }
 
 // The wire representation uses tagged columns with explicit nullability.
@@ -261,4 +270,230 @@ pub fn to_json(df: DataFrame) -> Result[String, String] {
 pub fn from_json(text: String) -> Result[DataFrame, String] {
   let columns: Result[Array[Column], String] = Json.decode(text)
   frame(columns?)
+}
+
+pub enum Cell {
+  TextCell(Option[String]),
+  IntCell(Option[Int]),
+  FloatCell(Option[F64]),
+  BoolCell(Option[Bool]),
+}
+
+pub fn row(df: DataFrame, index: Int) -> Result[Array[Cell], String] {
+  if index < 0 || index >= df.rows {
+    return Err("row out of bounds")
+  }
+  Ok(df.columns.iter().map(fn(c: Column) {
+        match c {
+          Strings(s) => TextCell(s.values[index]),
+          Ints(s) => IntCell(s.values[index]),
+          Floats(s) => FloatCell(s.values[index]),
+          Bools(s) => BoolCell(s.values[index]),
+        }
+      }).collect())
+}
+
+fn ordered(df: DataFrame, indices: Array[Int]) -> Result[DataFrame, String] {
+  frame(df.columns.iter().map(fn(c: Column) { gather(c, indices) }).collect())
+}
+
+pub fn head(df: DataFrame, n: Int) -> Result[DataFrame, String] {
+  if n < 0 {
+    return Err("negative row count")
+  }
+  if n >= df.rows {
+    return Ok(df)
+  }
+  ordered(df, (0..<n).map(fn(i: Int) { i }).collect())
+}
+
+fn before[T](a: Option[T], b: Option[T], descending: Bool, less: fn(T, T) -> Bool) -> Bool {
+  match a {
+    None => false,
+    Some(x) => match b {
+      None => true,
+      Some(y) => if descending { less(y, x) } else { less(x, y) },
+    },
+  }
+}
+
+// Stable bottom-up mergesort of row indices. Compare typed values directly
+// and take the left item on ties. Nulls stay last in either direction.
+fn sorted[T](s: Series[T], descending: Bool, less: fn(T, T) -> Bool) -> Array[Int] {
+  let n = s.values.len()
+  let mut ids = (0..<n).map(fn(i: Int) { i }).collect()
+  let mut scratch = ids
+  let mut size = 1
+  while size < n {
+    let mut start = 0
+    while start < n {
+      let mid = if start + size < n { start + size } else { n }
+      let end = if mid + size < n { mid + size } else { n }
+      let mut i = start
+      let mut j = mid
+      for dst in start..<end {
+        if j < end && (i == mid || before(s.values[ids[j]], s.values[ids[i]], descending, less)) {
+          scratch[dst] = ids[j]
+          j += 1
+        } else {
+          scratch[dst] = ids[i]
+          i += 1
+        }
+      }
+      start = end
+    }
+    let tmp = ids
+    ids = scratch
+    scratch = tmp
+    size *= 2
+  }
+  ids
+}
+
+pub fn sort_by(df: DataFrame, name: String, descending: Bool) -> Result[DataFrame, String] {
+  let ids = match column(df, name)? {
+    Strings(s) => sorted(s, descending, fn(x: String, y: String) { x < y }),
+    Ints(s) => sorted(s, descending, fn(x: Int, y: Int) { x < y }),
+    Floats(s) => sorted(s, descending, fn(x: F64, y: F64) { x < y }),
+    Bools(s) => sorted(s, descending, fn(x: Bool, y: Bool) { !x && y }),
+  }
+  ordered(df, ids)
+}
+
+pub fn with_column(df: DataFrame, c: Column) -> Result[DataFrame, String] {
+  let name = match c {
+    Strings(s) => s.name,
+    Ints(s) => s.name,
+    Floats(s) => s.name,
+    Bools(s) => s.name,
+  }
+  let mut columns = df.columns
+  for i in 0..<columns.len() {
+    if df.schema[i].name == name {
+      columns[i] = c
+      return frame(columns)
+    }
+  }
+  frame(columns.push(c))
+}
+
+pub fn drop(df: DataFrame, name: String) -> Result[DataFrame, String] {
+  let existing = column(df, name)?
+  let names = df.schema.iter().filter(fn(f: Field) { f.name != name }).map(fn(f: Field) { f.name }).collect()
+  select(df, names)
+}
+
+fn named[T](s: Series[T], name: String) -> Series[T] {
+  Series { name: name, nullable: s.nullable, values: s.values }
+}
+
+pub fn rename(df: DataFrame, name: String, replacement: String) -> Result[DataFrame, String] {
+  let mut columns = df.columns
+  for i in 0..<columns.len() {
+    if df.schema[i].name == name {
+      columns[i] = match columns[i] {
+        Strings(s) => Strings(named(s, replacement)),
+        Ints(s) => Ints(named(s, replacement)),
+        Floats(s) => Floats(named(s, replacement)),
+        Bools(s) => Bools(named(s, replacement)),
+      }
+      return frame(columns)
+    }
+  }
+  Err("unknown column: " + name)
+}
+
+pub struct Groups {
+  source: DataFrame,
+  key: Column,
+  buckets: Array[Int],
+  pub size: Int,
+}
+
+pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
+  let raw = keys(df, key)?
+  let mut index: Map[String, Int] = Map.new()
+  let mut first: Array[Int] = []
+  let mut buckets = (0..<df.rows).map(fn(i: Int) { -1 }).collect()
+  for i in 0..<df.rows {
+    if raw[i].is_some() {
+      let k = raw[i].unwrap_or("")
+      if !index.contains_key(k) {
+        if first.len() == 32768 {
+          return Err("aggregate exceeds 65536 cells")
+        }
+        index = index.insert(k, first.len())
+        first = first.push(i)
+      }
+      buckets[i] = index.get(k).ok_or("missing group")?
+    }
+  }
+  let key_column = match column(df, key)? {
+    Strings(s) => Strings(series(key, first.iter().map(fn(i: Int) { s.values[i].unwrap_or("") }).collect())),
+    Ints(s) => Ints(series(key, first.iter().map(fn(i: Int) { s.values[i].unwrap_or(0) }).collect())),
+    _ => return Err("expected String or Int key"),
+  }
+  Ok(Groups { source: df, key: key_column, buckets: buckets, size: first.len() })
+}
+
+enum Aggregate { Sum, Count, Min, Max, Mean }
+
+fn aggregate(g: Groups, name: String, op: Aggregate) -> Result[DataFrame, String] {
+  let c = column(g.source, name)?
+  let mut counts = (0..<g.size).map(fn(i: Int) { 0 }).collect()
+  let mut whole: Array[Option[Int]] = (0..<g.size).map(fn(i: Int) { None }).collect()
+  let mut real: Array[Option[F64]] = (0..<g.size).map(fn(i: Int) { None }).collect()
+  let is_int = match c {
+    Ints(s) => true,
+    Floats(s) => false,
+    _ => return Err("expected Int or F64 measure"),
+  }
+  for i in 0..<g.source.rows {
+    let j = g.buckets[i]
+    if j < 0 { continue }
+    let mut x = 0.0
+    match c {
+      Ints(s) => {
+        if s.values[i].is_none() { continue }
+        let v = s.values[i].unwrap_or(0)
+        if op != Count && op != Mean {
+          let old = whole[j].unwrap_or(v)
+          if op == Sum { whole[j] = Some(whole[j].unwrap_or(0).checked_add(v).ok_or("integer sum overflow")?) }
+          else if (op == Max && v > old) || (op == Min && v < old) { whole[j] = Some(v) }
+          else { whole[j] = Some(old) }
+        }
+        x = v.to_f64()
+      },
+      Floats(s) => {
+        if s.values[i].is_none() { continue }
+        x = s.values[i].unwrap_or(0.0)
+      },
+      _ => return Err("expected numeric measure"),
+    }
+    counts[j] += 1
+    let old = real[j].unwrap_or(x)
+    if op == Mean {
+      let n = counts[j].to_f64()
+      let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
+      real[j] = Some(avg)
+    } else if !is_int && op != Count {
+      if op == Sum { real[j] = Some(real[j].unwrap_or(0.0) + x) }
+      else if (op == Max && x > old) || (op == Min && x < old) { real[j] = Some(x) }
+      else { real[j] = Some(old) }
+    }
+  }
+  let output = if op == Count { Ints(series(name, counts)) }
+  else if is_int && op != Mean { Ints(nullable(name, whole)) }
+  else { Floats(nullable(name, real)) }
+  frame([g.key, output])
+}
+
+pub fn sum(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Sum) }
+pub fn count(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Count) }
+pub fn min(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Min) }
+pub fn max(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Max) }
+pub fn mean(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Mean) }
+
+pub fn group_mean(df: DataFrame, key: String, measure: String) -> Result[DataFrame, String] {
+  mean(group_by(df, key)?, measure)
 }

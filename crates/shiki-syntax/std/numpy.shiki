@@ -204,3 +204,118 @@ pub fn subtract(a: NDArray, b: NDArray) -> Result[NDArray, String] {
 pub fn multiply(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   zip_with(a, b, fn(x: F64, y: F64) { x * y })
 }
+
+fn checked(x: F64) -> Result[F64, String] {
+  if x.is_finite() { Ok(x) } else { Err("non-finite element") }
+}
+
+pub fn map(a: NDArray, f: fn(F64) -> F64) -> Result[NDArray, String] {
+  let mut output = values(a)
+  for i in 0..<a.size { output[i] = checked(f(checked(output[i])?))? }
+  array(output, a.shape)
+}
+
+pub fn exp(a: NDArray) -> Result[NDArray, String] {
+  map(a, fn(x: F64) { x.exp() })
+}
+
+pub fn sqrt(a: NDArray) -> Result[NDArray, String] {
+  map(a, fn(x: F64) { x.sqrt() })
+}
+
+pub fn abs(a: NDArray) -> Result[NDArray, String] {
+  map(a, fn(x: F64) { x.abs() })
+}
+
+pub fn divide(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  let shape = broadcast_shape(a.shape, b.shape)?
+  let x = broadcast_to(a, shape)?
+  let y = broadcast_to(b, shape)?
+  let mut output = values(x)
+  for i in 0..<x.size {
+    let d = checked(read(y, i))?
+    if d == 0.0 {
+      return Err("division by zero")
+    }
+    output[i] = checked(output[i] / d)?
+  }
+  array(output, shape)
+}
+
+// A vector contributes its contracted dimension only. Index each input
+// using the original strides so transposed and reversed operands stay views.
+pub fn matmul(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  let r = a.shape.len()
+  let s = b.shape.len()
+  if r < 1 || r > 2 || s < 1 || s > 2 || a.shape[r - 1] != b.shape[0] {
+    return Err("incompatible matrix dimensions")
+  }
+  let inner = b.shape[0]
+  let cols = b.shape.get(1).unwrap_or(1)
+  let mut shape: Array[Int] = []
+  if r == 2 { shape = shape.push(a.shape[0]) }
+  if s == 2 { shape = shape.push(cols) }
+  let n = count(shape)?
+  let mut output = (0..<n).map(fn(i: Int) { 0.0 }).collect()
+  for idx in 0..<n {
+    let x = a.offset + (idx / cols) * a.strides[0]
+    let y = b.offset + (idx % cols) * b.strides.get(1).unwrap_or(0)
+    let mut v = 0.0
+    for k in 0..<inner {
+      v += a.storage[x + k * a.strides[r - 1]] * b.storage[y + k * b.strides[0]]
+    }
+    output[idx] = checked(v)?
+  }
+  array(output, shape)
+}
+
+enum Reduction { Sum, Mean, Largest, Smallest, Argmax }
+
+fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, String] {
+  let mut shape: Array[Int] = []
+  let mut width = a.size
+  let mut stride = 1
+  if axis.is_some() {
+    let k = axis.unwrap_or(0)
+    let rank = a.shape.len()
+    if k < -rank || k >= rank {
+      return Err("invalid reduction axis")
+    }
+    let d = if k < 0 { k + rank } else { k }
+    width = a.shape[d]
+    for j in 0..<rank {
+      if j != d { shape = shape.push(a.shape[j]) }
+      if j > d && a.size > 0 { stride *= a.shape[j] }
+    }
+  }
+  let n = count(shape)?
+  if width == 0 && n > 0 && op != Sum {
+    return Err("empty reduction")
+  }
+  let mut output = (0..<n).map(fn(i: Int) { 0.0 }).collect()
+  for j in 0..<n {
+    let base = (j / stride) * width * stride + (j % stride)
+    let mut value = 0.0
+    let mut best = 0
+    for k in 0..<width {
+      let x = checked(read(a, base + k * stride))?
+      if op == Sum { value += x }
+      else if op == Mean {
+        let m = (k + 1).to_f64()
+        if (x < 0.0) != (value < 0.0) { value = value * (1.0 - 1.0 / m) + x / m }
+        else { value += (x - value) / m }
+      } else if k == 0 || (op == Smallest && x < value) || (op != Smallest && x > value) {
+        value = x
+        best = k
+      }
+    }
+    output[j] = if op == Argmax { best.to_f64() } else { checked(value)? }
+  }
+  array(output, shape)
+}
+
+pub fn sum(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Sum) }
+pub fn mean(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Mean) }
+pub fn max(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Largest) }
+pub fn min(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Smallest) }
+pub fn argmax(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Argmax) }

@@ -237,3 +237,97 @@ fn verify() -> Result[Bool, String] {{
 fn local_names_still_shadow_the_new_builtin_namespace() {
     run("fn main() { let Safetensors = [1]; assert Safetensors.len() == 1 }");
 }
+
+#[test]
+fn checked_array_math_on_strided_broadcast_and_empty_views() {
+    run(r#"
+import std.numpy as np
+fn verify() -> Result[Unit, String] {
+  let a = np.array([1.0,2.0,3.0,4.0,5.0,6.0],[2,3])?
+  let r = np.slice(a,1,2,-1,-1)?
+  let b = np.broadcast_to(np.array([2.0],[1])?,[3])?
+  assert np.values(np.divide(r,b)?) == [1.5,1.0,0.5,3.0,2.5,2.0]
+  assert np.divide(a,np.array([0.0],[])?).is_err()
+  assert np.divide(a,np.array([9999.0.exp()],[])?).is_err()
+  assert np.divide(a,np.transpose(a)?).is_err()
+  assert np.values(np.matmul(r,np.transpose(a)?)?) == [10.0,28.0,28.0,73.0]
+  assert np.values(np.matmul(r,b)?) == [12.0,30.0]
+  assert np.values(np.matmul(b,np.transpose(r)?)?) == [12.0,30.0]
+  assert np.at(np.matmul(b,b)?,[])? == 12.0
+  assert np.matmul(a,a).is_err() && np.matmul(a,np.array([1.0],[])?).is_err()
+  assert np.values(np.sum(r,Some(0))?) == [9.0,7.0,5.0]
+  assert np.values(np.mean(r,Some(-1))?) == [2.0,5.0]
+  assert np.values(np.max(r,Some(1))?) == [3.0,6.0]
+  assert np.at(np.min(r,None)?,[])? == 1.0
+  assert np.at(np.argmax(r,None)?,[])? == 3.0
+  assert np.values(np.argmax(b,Some(0))?) == [0.0]
+  assert np.sum(a,Some(2)).is_err() && np.max(a,Some(-3)).is_err()
+  let cube = np.broadcast_to(np.reshape(b,[1,3,1])?,[2,3,4])?
+  assert np.sum(cube,Some(1))?.shape == [2,4]
+  assert np.at(np.sum(cube,Some(1))?,[1,2])? == 6.0
+  let neg = np.map(r,fn(x: F64) { -x })?
+  assert np.values(np.abs(neg)?) == np.values(r)
+  assert np.sqrt(neg).is_err() && np.exp(np.array([1000.0],[1])?).is_err()
+  assert np.values(np.sqrt(np.multiply(a,a)?)?) == np.values(a)
+  let z = np.array([],[2,0])?
+  assert np.values(np.matmul(z,np.transpose(z)?)?) == [0.0,0.0,0.0,0.0]
+  assert np.values(np.sum(z,Some(1))?) == [0.0,0.0]
+  assert np.max(z,Some(0))?.size == 0
+  assert np.argmax(z,None).is_err() && np.mean(z,Some(1)).is_err()
+  assert np.sum(np.array([],[65536,0,2])?,Some(1)).is_err()
+  Ok(())
+}
+fn main() { assert verify().is_ok() }
+"#);
+}
+
+#[test]
+fn stable_sort_edit_group_and_nullable_many_to_many_join() {
+    run(r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let k = d.Ints(d.nullable("k", [Some(2), None, Some(1), Some(2), Some(3)]))
+  let v = d.Ints(d.nullable("v", [Some(7), Some(6), Some(2), Some(3), None]))
+  let df = d.frame([k, v])?
+  let sorted = d.sort_by(df, "k", true)?
+  assert d.ints(sorted, "v")?.values == [None, Some(7), Some(3), Some(2), Some(6)]
+  assert d.ints(d.head(d.sort_by(df,"k",false)?,2)?,"v")?.values == [Some(2),Some(7)]
+  assert d.row(df,1)? == [d.IntCell(None),d.IntCell(Some(6))]
+  assert d.row(df,5).is_err() && d.head(df,-1).is_err()
+  assert d.head(df,0)?.rows == 0 && d.head(df,10)? == df
+  let labels = d.Strings(d.series("str",["B","A","A","B","A"]))
+  let tagged = d.with_column(df,labels)?
+  assert d.drop(tagged,"str")? == df && d.drop(df,"none").is_err()
+  assert d.ints(d.sort_by(tagged,"str",false)?,"v")?.values == [Some(6),Some(2),None,Some(7),Some(3)]
+  let updated = d.with_column(tagged,d.Bools(d.series("str",[true,false,true,false,true])))?
+  assert d.bools(d.rename(updated,"str","ok")?,"ok")?.values[0] == Some(true)
+  assert d.rename(updated,"str","v").is_err() && d.rename(df,"k","").is_err()
+  assert d.with_column(df,d.Ints(d.series("new",[2]))).is_err()
+  let g = d.group_by(df,"k")?
+  assert d.ints(d.sum(g,"v")?,"v")?.values == [Some(10),Some(2),None]
+  assert d.ints(d.count(g,"v")?,"v")?.values == [Some(2),Some(1),Some(0)]
+  assert d.ints(d.min(g,"v")?,"v")?.values == [Some(3),Some(2),None]
+  assert d.ints(d.max(g,"v")?,"v")?.values == [Some(7),Some(2),None]
+  assert d.floats(d.mean(g,"v")?,"v")?.values == [Some(5.0),Some(2.0),None]
+  let floats = d.Floats(d.series("v",[1.5,3.5,5.5,6.5,7.5]))
+  let gf = d.group_by(d.with_column(df,floats)?,"k")?
+  assert d.floats(d.sum(gf,"v")?,"v")?.values == [Some(8.0),Some(5.5),Some(7.5)]
+  assert d.floats(d.max(gf,"v")?,"v")?.values[0] == Some(6.5)
+  assert d.floats(d.min(gf,"v")?,"v")?.values[0] == Some(1.5)
+  let other = d.frame([d.Ints(d.nullable("k",[Some(2),None,Some(2)])),d.Strings(d.series("x",["a","b","c"]))])?
+  let joined = d.left_join(df,other,"k")?
+  assert joined.rows == 7 && joined.schema[2].nullable
+  assert d.strings(joined,"x")?.values == [Some("a"),Some("c"),None,None,Some("a"),Some("c"),None]
+  assert d.inner_join(df,other,"k")?.rows == 4
+  assert d.left_join(df,d.head(other,0)?,"k")?.rows == 5
+  let table = d.frame([d.Strings(d.series("k",["2"]))])?
+  assert d.left_join(df,table,"k").is_err()
+  let many = d.frame([d.Ints(d.series("k",(0..<257).map(fn(i: Int) { 1 }).collect()))])?
+  assert d.left_join(many,many,"k").is_err()
+  let big = d.frame([d.Ints(d.series("k",[1,1])),d.Ints(d.series("v",[9223372036854775807,1]))])?
+  assert d.sum(d.group_by(big,"k")?,"v").is_err()
+  Ok(())
+}
+fn main() { assert verify().is_ok() }
+"#);
+}
