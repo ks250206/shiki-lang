@@ -13,7 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
 SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
-           "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki")
+           "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
+           "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -130,6 +131,12 @@ def smoke(work, version, target):
             "wrong measurement report")
     require(cli("run", "examples/complex.shiki") == "1000 Hertz\n5 Ohm\n5 Ohm\n",
             "wrong impedance or bulk resistance")
+    report = json.loads(cli("run", "examples/eis/main.shiki", "--policy", "files.json", "--",
+                            "eis/spectrum.csv", "eis.json", "--fit-rc"))
+    fit = report["fit"]
+    require(report == json.loads((work / "reports/eis.json").read_bytes()) and len(report["points"]) == 13
+            and abs(fit["series_ohm"] - 2) < 1e-10 and abs(fit["parallel_ohm"] - 8) < 1e-10
+            and abs(fit["peak_hz"] - 100) < 1e-10 and fit["rms_ohm"] < 1e-10, "EIS fit mismatch")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

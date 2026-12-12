@@ -64,3 +64,18 @@ test('the Wasm checker rejects an unfinished expression and a false theorem', as
     assert.match(result.stderr, pattern)
   }
 })
+
+test('the EIS guide uses the shipped module with escaped CSV input', async () => {
+  const {spectrumFiles} = await import('../src/spectrum.mjs')
+  const spectrum = source('eis/spectrum')
+  const csv = readFileSync('../examples/eis/spectrum.csv', 'utf8')
+  const run = text => execute(module, spectrumFiles(spectrum, text, true), 'run')
+  const result = await run(csv)
+  assert.equal(result.code, 0, result.stderr)
+  const {points, fit} = JSON.parse(result.stdout)
+  assert.equal(points.length, 13)
+  assert.ok(Math.abs(fit.series_ohm - 2) < 1e-10 && fit.rms_ohm < 1e-10)
+  const invalid = await run(csv.replace('frequency_hz', '"frequency_khz"'))
+  assert.match(invalid.stdout, /unknown CSV header/)
+  assert.throws(() => spectrumFiles(spectrum, '\x00', true))
+})

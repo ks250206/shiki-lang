@@ -1,0 +1,58 @@
+---
+import { readFileSync } from 'node:fs'
+const sample = readFileSync('../examples/eis/spectrum.csv', 'utf8')
+const source = readFileSync('../examples/eis/spectrum.shiki', 'utf8')
+---
+<section class="not-content spectrum" data-source={source} aria-label="インピーダンス解析">
+  <div class="top">
+    <strong>周波数応答</strong>
+    <select id="eis-mode" aria-label="グラフの種類">
+      <option value="nyquist">Nyquist　複素平面</option>
+      <option value="magnitude">Bode　絶対値</option>
+      <option value="phase">Bode　位相</option>
+    </select>
+  </div>
+  <div id="eis-result" hidden>
+    <svg id="eis-chart" viewBox="0 0 560 320" role="img" aria-label="測定点のグラフ"></svg>
+    <input id="eis-index" type="range" aria-label="測定点を選択" min="0" max="12" />
+    <output id="eis-cursor" for="eis-index"></output>
+    <div id="eis-fit"></div>
+  </div>
+  <p role="status" id="eis-status">Shiki を読み込んでいます…</p>
+  <details>
+    <summary>CSV を編集する</summary>
+    <textarea aria-label="EIS 入力 CSV" id="eis-csv" rows="7" spellcheck="false" set:text={sample} />
+    <label><input type="checkbox" id="eis-rc" checked /> 直列抵抗と並列 RC を推定する</label>
+    <div class="buttons">
+      <button id="eis-run" type="button">解析する</button>
+      <button id="eis-reset" type="button">例に戻す</button>
+    </div>
+  </details>
+</section>
+<script>
+  import './spectrum.js'
+</script>
+<style>
+  .spectrum{border:1px solid var(--sl-color-gray-5);border-radius:1rem;padding:clamp(.75rem,3vw,1.35rem);background:var(--sl-color-bg);font-size:.92rem}
+  .spectrum :is(select,button,textarea){font:inherit;color:inherit;border:1px solid var(--sl-color-gray-5);border-radius:.5rem;background:var(--sl-color-bg);padding:.5rem .7rem}
+  .top,.buttons{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}
+  .top{justify-content:space-between}
+  #eis-chart{display:block;width:100%;color:var(--sl-color-gray-2);margin:.5rem auto;touch-action:pan-y}
+  #eis-index{width:100%;accent-color:var(--sl-color-text-accent)}
+  output{display:flex;flex-wrap:wrap;justify-content:center;gap:.15rem .85rem;font-variant-numeric:tabular-nums;text-align:center}
+  #eis-fit{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:.5rem;margin-top:.9rem}
+  #eis-fit :global(div){background:var(--sl-color-bg-sidebar);border-radius:.5rem;padding:.6rem;display:grid;gap:.1rem;font-size:.8rem}
+  #eis-fit :global(strong){font-size:.96rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+  @media(max-width:560px){
+    #eis-fit{grid-template-columns:1fr 1fr}
+    #eis-fit :global(div:last-child){grid-column:span 2}
+  }
+  #eis-status{font-size:.85rem;margin:.85rem 0;color:var(--sl-color-gray-2);overflow-wrap:anywhere}
+  details{border-top:1px solid var(--sl-color-gray-5);padding-top:.8rem}
+  summary,button,select{cursor:pointer}
+  summary{color:var(--sl-color-text-accent);font-weight:600}
+  #eis-csv{display:block;width:100%;margin:.8rem 0;font: .8rem/1.6 var(--sl-font-mono);resize:vertical;white-space:pre}
+  .buttons{margin-top:.8rem}
+  #eis-run{background:var(--sl-color-text-accent);color:var(--sl-color-bg);border-color:transparent;font-weight:600}
+  .buttons button:hover{box-shadow:0 0 0 1px var(--sl-color-text-accent)}
+</style>

@@ -53,7 +53,13 @@ fn supported_compiler(version: &str) -> bool {
     if ABI_VERSION == 3
         && matches!(
             version,
-            "0.9.0-dev" | "1.0.0-dev" | "1.0.0-rc.1" | "1.1.0-dev" | "1.2.0-dev" | "1.3.0-dev"
+            "0.9.0-dev"
+                | "1.0.0-dev"
+                | "1.0.0-rc.1"
+                | "1.1.0-dev"
+                | "1.2.0-dev"
+                | "1.3.0-dev"
+                | "1.4.0-dev"
         )
     {
         return true;
