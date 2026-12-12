@@ -41,6 +41,7 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.nn" => Some(include_str!("../std/nn.shiki")),
         "std.constants" => Some(include_str!("../std/constants.shiki")),
         "std.numeric" => Some(include_str!("../std/numeric.shiki")),
+        "std.stats" => Some(include_str!("../std/stats.shiki")),
         "std.ml" => Some(include_str!("../std/ml.shiki")),
         "std.math" => Some(include_str!("../std/math.shiki")),
         "std.path" => Some(include_str!("../std/path.shiki")),

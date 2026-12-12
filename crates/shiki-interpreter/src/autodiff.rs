@@ -142,6 +142,14 @@ pub(super) fn function(op: &str, v: &V) -> V {
         "exp" => x.exp(),
         "ln" => x.ln(),
         "tanh" => x.tanh(),
+        "tan" => x.tan(),
+        "asin" => x.asin(),
+        "acos" => x.acos(),
+        "atan" => x.atan(),
+        "sinh" => x.sinh(),
+        "cosh" => x.cosh(),
+        "log2" => x.log2(),
+        "log10" => x.log10(),
         _ => unreachable!("checked F64 method"),
     };
     let V::Tracked(_, index) = v else {
@@ -160,6 +168,14 @@ pub(super) fn function(op: &str, v: &V) -> V {
             let t = (-2. * x.abs()).exp();
             4. * t / ((1. + t) * (1. + t))
         }
+        "tan" => 1. + y * y,
+        "asin" => 1. / (1. - x * x).sqrt(),
+        "acos" => -1. / (1. - x * x).sqrt(),
+        "atan" => 1. / (1. + x * x),
+        "sinh" => x.cosh(),
+        "cosh" => x.sinh(),
+        "log2" => 1. / (x * std::f64::consts::LN_2),
+        "log10" => 1. / (x * std::f64::consts::LN_10),
         _ => unreachable!(),
     };
     record(
@@ -172,6 +188,7 @@ pub(super) fn function(op: &str, v: &V) -> V {
             NONE,
         ],
         |dx, _, dy| {
+            // Directional derivative of `partial`, where dy = partial * dx.
             let dp = match op {
                 "sin" | "cos" => -y * dx,
                 "abs" => 0.,
@@ -179,10 +196,52 @@ pub(super) fn function(op: &str, v: &V) -> V {
                 "exp" => dy,
                 "ln" => -dy / x,
                 "tanh" => -2. * y * dy,
+                "tan" => 2. * y * dy,
+                "asin" | "acos" => x * partial * partial * partial * dx,
+                "atan" => -2. * x * partial * partial * dx,
+                "sinh" | "cosh" => y * dx,
+                "log2" | "log10" => -partial * dx / x,
                 _ => unreachable!(),
             };
             [dp, 0.]
         },
+    )
+}
+
+/// `x.powi(n)` with an integer exponent that is never differentiated.
+pub(super) fn powi(v: &V, n: i64) -> V {
+    let x = v.float().unwrap();
+    let y = crate::basics::powi(x, n);
+    let V::Tracked(_, index) = v else {
+        return float(y);
+    };
+    if n == 0 {
+        return float(y);
+    }
+    let k = n as f64;
+    // For negative n, n - 1 and n - 2 need not fit in i64. For positive
+    // powers evaluate the lowered exponents directly, including at x = 0.
+    let (partial, curvature) = if n < 0 {
+        let partial = k * y / x;
+        (partial, (k - 1.) * partial / x)
+    } else if n == 1 {
+        (1., 0.)
+    } else {
+        (
+            k * crate::basics::powi(x, n - 1),
+            k * (k - 1.) * crate::basics::powi(x, n - 2),
+        )
+    };
+    record(
+        y,
+        [
+            Edge {
+                index: *index,
+                partial,
+            },
+            NONE,
+        ],
+        move |dx, _, _| [curvature * dx, 0.],
     )
 }
 
@@ -194,22 +253,15 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         "*" => a * b,
         "/" => a / b,
         "%" => a % b,
-        "**" => a.powf(b),
+        "**" | "pow" => a.powf(b),
+        "atan2" => a.atan2(b),
+        "hypot" => a.hypot(b),
         _ => unreachable!("checked float operator"),
     };
-    if !matches!(lhs, V::Tracked(..)) && !matches!(rhs, V::Tracked(..)) {
+    let (ta, tb) = (matches!(lhs, V::Tracked(..)), matches!(rhs, V::Tracked(..)));
+    if !ta && !tb {
         return float(y);
     }
-    let (da, db) = match op {
-        "+" => (1., 1.),
-        "-" => (1., -1.),
-        "*" => (b, a),
-        "/" => (1. / b, -y / b),
-        _ => {
-            unsupported();
-            return float(y);
-        }
-    };
     let edge = |v: &V, partial| match v {
         V::Tracked(_, index) => Edge {
             index: *index,
@@ -217,10 +269,76 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         },
         _ => NONE,
     };
-    record(y, [edge(lhs, da), edge(rhs, db)], |u, v, dy| match op {
-        "*" => [v, u],
-        "/" => [-(v / b) / b, -(dy + db * v) / b],
-        _ => [0.; 2],
+    if op == "/" {
+        // Differentiate the quotient directionally. Squaring the denominator
+        // can underflow even when both the slope and curvature are finite.
+        let db = -y / b;
+        return record(y, [edge(lhs, 1. / b), edge(rhs, db)], |_, v, dy| {
+            [
+                if ta && tb { -(v / b) / b } else { 0. },
+                if tb { -(dy + db * v) / b } else { 0. },
+            ]
+        });
+    }
+    // First partials, then the symmetric Hessian [[aa, ab], [ab, bb]].
+    // Terms for an untracked operand stay zero, so a constant base or
+    // exponent outside the real domain does not poison the tape.
+    let (da, db, aa, ab, bb) = match op {
+        "+" => (1., 1., 0., 0., 0.),
+        "-" => (1., -1., 0., 0., 0.),
+        "*" => (b, a, 0., 1., 0.),
+        "**" | "pow" => {
+            // Do not evaluate 0 * 0^(-1) for constant powers at the origin.
+            if !tb && b == 0. {
+                return float(y);
+            }
+            if !tb && b == 1. {
+                return lhs.clone();
+            }
+            let lna = if tb { a.ln() } else { 0. };
+            let pa = if ta { b * a.powf(b - 1.) } else { 0. };
+            let aa = if ta {
+                b * (b - 1.) * a.powf(b - 2.)
+            } else {
+                0.
+            };
+            let ab = if ta && tb {
+                a.powf(b - 1.) * (1. + b * lna)
+            } else {
+                0.
+            };
+            (pa, y * lna, aa, ab, y * lna * lna)
+        }
+        "atan2" => {
+            let scale = a.abs().max(b.abs());
+            let (x, z) = (a / scale, b / scale);
+            let r = x * x + z * z;
+            let (da, db) = (z / r / scale, -x / r / scale);
+            (
+                da,
+                db,
+                2. * da * db,
+                (x * x - z * z) / (r * r) / scale / scale,
+                -2. * da * db,
+            )
+        }
+        "hypot" => {
+            let (da, db) = (a / y, b / y);
+            (da, db, db * db / y, -da * db / y, da * da / y)
+        }
+        _ => {
+            unsupported();
+            return float(y);
+        }
+    };
+    let (da, db) = (if ta { da } else { 0. }, if tb { db } else { 0. });
+    let ab = if ta && tb { ab } else { 0. };
+    record(y, [edge(lhs, da), edge(rhs, db)], move |u, v, _| {
+        let (u, v) = (if ta { u } else { 0. }, if tb { v } else { 0. });
+        [
+            if ta { aa * u + ab * v } else { 0. },
+            if tb { ab * u + bb * v } else { 0. },
+        ]
     })
 }
 

@@ -41,6 +41,7 @@ pub fn undirected(nodes: Int) -> Result[Graph, String] {
 }
 
 pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, String] {
+  if !weight.is_finite() { return Err("non-finite edge weight") }
   if from < 0 || from >= g.nodes || to < 0 || to >= g.nodes {
     return Err("graph node index out of bounds")
   }
@@ -191,6 +192,7 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
       for edge in g.adjacency[u] {
         let v = edge.0
         let cand = d + edge.1
+        if !cand.is_finite() { return Err("non-finite path distance") }
         let better = match dist[v] {
           Some(cur) => cand < cur,
           None => true,
@@ -207,6 +209,9 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
 }
 
 pub fn reconstruct_path(paths: ShortestPaths, start: Int, goal: Int) -> Result[Option[Array[Int]], String] {
+  if paths.distances.len() != paths.predecessors.len() {
+    return Err("inconsistent shortest path lengths")
+  }
   if start < 0 || start >= paths.predecessors.len() || goal < 0 || goal >= paths.predecessors.len() {
     return Err("graph node index out of bounds")
   }
@@ -216,6 +221,9 @@ pub fn reconstruct_path(paths: ShortestPaths, start: Int, goal: Int) -> Result[O
   while cur != start {
     match paths.predecessors[cur] {
       Some(p) => {
+        if p < 0 || p >= paths.predecessors.len() || rev.len() >= paths.predecessors.len() {
+          return Err("invalid predecessor chain")
+        }
         rev = rev.push(p)
         cur = p
       }

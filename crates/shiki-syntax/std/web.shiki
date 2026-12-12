@@ -44,22 +44,44 @@ pub async fn respond(item: Incoming, reply: http.Response) -> Result[Unit, Strin
   await Http.respond(item.exchange, reply.status, reply.headers, reply.body)
 }
 
+// Send a reply. If it cannot be sent as written (an invalid status, header or
+// body), answer 500 instead when the client is still waiting. Return the
+// failure so the server can report it without stopping.
+async fn deliver(item: Incoming, reply: http.Response) -> Option[String] effects { Async, Network } {
+  match await respond(item, reply) {
+    Ok(()) => None,
+    Err(message) => {
+      let fallback = await respond(item, http.empty(500))
+      Some(message)
+    },
+  }
+}
+
+// A failing request never stops the server. Each failure is answered with
+// 500 and serving continues. With a positive count, the first failure is
+// returned after that many requests; a count of 0 serves until the server
+// closes.
 pub async fn serve(server: HttpServer, handle: fn(http.Request) -> http.Response, count: Int) -> Result[Unit, String] effects { Async, Network } {
   if count < 0 {
     return Err("invalid request count")
   }
   let mut left = count
+  let mut first: Option[String] = None
   while count == 0 || left > 0 {
     let incoming = (await accept(server))?
     match incoming {
       Some(item) => {
-        (await respond(item, handle(item.request)))?
+        let failure = await deliver(item, handle(item.request))
+        if first.is_none() { first = failure }
         if left > 0 { left -= 1 }
       },
       None => (),
     }
   }
-  Ok(())
+  match first {
+    Some(message) => Err(message),
+    None => Ok(()),
+  }
 }
 
 pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int) -> Result[Unit, String] effects { Async, Network | e } {
@@ -67,23 +89,28 @@ pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> R
     return Err("invalid request count")
   }
   let mut left = count
+  let mut first: Option[String] = None
   while count == 0 || left > 0 {
     let incoming = (await accept(server))?
     match incoming {
       Some(item) => {
-        match await handle(item.request) {
-          Ok(reply) => (await respond(item, reply))?,
+        let failure = match await handle(item.request) {
+          Ok(reply) => await deliver(item, reply),
           Err(message) => {
             let sent = await respond(item, http.empty(500))
-            return Err(message)
+            Some(message)
           },
         }
+        if first.is_none() { first = failure }
         if left > 0 { left -= 1 }
       },
       None => (),
     }
   }
-  Ok(())
+  match first {
+    Some(message) => Err(message),
+    None => Ok(()),
+  }
 }
 
 pub fn media_type(path: String) -> String {

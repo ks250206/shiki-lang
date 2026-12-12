@@ -1,15 +1,16 @@
 module std.test
 
 import std.random
+import std.math
 
 pub fn approx_eq(actual: F64, expected: F64, tol: F64) -> Bool {
-  tol >= 0.0 && (actual - expected).abs() <= tol
+  math.approx_eq(actual, expected, tol).unwrap_or(false)
 }
 
 pub fn array_approx_eq(actual: Array[F64], expected: Array[F64], tol: F64) -> Bool {
-  if tol < 0.0 || actual.len() != expected.len() { return false }
+  if !tol.is_finite() || tol < 0.0 || actual.len() != expected.len() { return false }
   for i in 0..<actual.len() {
-    if (actual[i] - expected[i]).abs() > tol { return false }
+    if !approx_eq(actual[i], expected[i], tol) { return false }
   }
   true
 }
@@ -63,9 +64,7 @@ pub fn assert_eq_str(actual: String, expected: String) -> Result[Unit, String] {
 }
 
 pub fn assert_approx(actual: F64, expected: F64, tol: F64) -> Result[Unit, String] {
-  if tol < 0.0 { return Err("negative tolerance") }
-  let diff = (actual - expected).abs()
-  if diff <= tol {
+  if math.approx_eq(actual, expected, tol)? {
     Ok(())
   } else {
     Err("expected " + expected.to_string() + " +/- " + tol.to_string() + ", got " + actual.to_string())
@@ -73,22 +72,22 @@ pub fn assert_approx(actual: F64, expected: F64, tol: F64) -> Result[Unit, Strin
 }
 
 pub fn assert_rel_approx(actual: F64, expected: F64, rel_tol: F64, abs_tol: F64) -> Result[Unit, String] {
-  if rel_tol < 0.0 || abs_tol < 0.0 { return Err("negative tolerance") }
-  let bound = (rel_tol * actual.abs().max(expected.abs())).max(abs_tol)
-  if (actual - expected).abs() <= bound {
+  if math.is_close(actual, expected, rel_tol, abs_tol)? {
     Ok(())
   } else {
+    let bound = (rel_tol * actual.abs().max(expected.abs())).max(abs_tol)
     Err("expected " + expected.to_string() + " within bound " + bound.to_string() + ", got " + actual.to_string())
   }
 }
 
 pub fn assert_array_approx(actual: Array[F64], expected: Array[F64], tol: F64) -> Result[Unit, String] {
+  if !tol.is_finite() { return Err("non-finite tolerance") }
   if tol < 0.0 { return Err("negative tolerance") }
   if actual.len() != expected.len() {
     return Err("array length mismatch: expected " + expected.len().to_string() + ", got " + actual.len().to_string())
   }
   for i in 0..<actual.len() {
-    if (actual[i] - expected[i]).abs() > tol {
+    if !approx_eq(actual[i], expected[i], tol) {
       return Err("mismatch at index " + i.to_string() + ": expected " + expected[i].to_string() + ", got " + actual[i].to_string())
     }
   }
@@ -143,10 +142,10 @@ pub fn for_all_ints(seed: Int, cases: Int, low: Int, high: Int, prop: fn(Int) ->
 }
 
 pub fn for_all_floats(seed: Int, cases: Int, low: F64, high: F64, prop: fn(F64) -> Bool) -> Result[Unit, String] {
-  if low >= high { return Err("invalid float range") }
+  if !low.is_finite() || !high.is_finite() || low >= high { return Err("invalid float range") }
   let samples = random.uniform(seed, cases)?
   for i in 0..<samples.len() {
-    let x = low + (high - low) * samples[i]
+    let x = math.lerp(low, high, samples[i])
     if !prop(x) {
       return Err("property failed at case " + i.to_string() + " with input " + x.to_string())
     }
