@@ -99,3 +99,15 @@ shiki prove strict.shiki --profile strict --certificate proof.json --format json
 ## 適用範囲
 
 対象は検証器が扱える純粋で型が確定した関数です。ループには不変条件と減少尺度、直接再帰には減少尺度、[相互再帰](../proof/)には減少尺度と事後条件が必要です。矛盾する事前条件、公理、未対応の式、タイムアウト、判定不能があると成功しません。浮動小数点を含む構造体や超越関数は対象外です。実行環境のメモリや呼び出し深さの上限は別途確認してください。
+## F64 の比率の検証
+
+```shiki
+fn soc(remaining: F64, nominal: F64) -> F64
+  requires nominal.is_finite() && nominal > 0.0 && remaining >= 0.0 && remaining <= nominal
+  ensures result >= 0.0 && result <= 1.0
+{ remaining / nominal }
+```
+
+通常の `shiki prove` は、有限で正の分母と、0 以上で分母以下の分子を持つ商について、0〜1 の範囲を使って先に検証します。丸め自体が単調で、両端は IEEE 754 で正確に表せます。区間の全値で成立した場合は `method` に `ieee754-interval` と記録されます。区間内で反例の候補が見つかったときは、元の浮動小数点演算で改めて検証します。
+
+実数近似で有限性の条件を落とすと、無限大同士の除算で NaN になるケースを見逃します。このため実数での近似結果を証明として採用しません。`--profile strict` では、極端に小さい値への丸めなどにも追加の検査があります。時間切れの場合は診断に表示される `--timeout-ms` を使って制限時間を調整できます。

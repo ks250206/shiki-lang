@@ -128,7 +128,11 @@ function display(value) {
     return (map ? "Map{" : "Set{") + iterable(value).map(k =>
       display(k) + (map ? ": " + display(value.get(k)) : "")).join(", ") + "}";
   }
-  if (value.unit !== undefined) return numberText(value.value) + " " + value.unit;
+  if (value.unit !== undefined) {
+    const x = value.value;
+    const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
+    return (exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + " " + value.unit;
+  }
   if (value.dtype) return displayTensor(value);
   if (value.tag) {
     const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);

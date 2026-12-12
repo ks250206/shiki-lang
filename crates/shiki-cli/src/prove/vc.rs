@@ -17,12 +17,32 @@ type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 
 pub struct Query {
     pub smt: String,
+    divisions: Vec<(std::ops::Range<usize>, String)>,
     pub ground: Vec<String>,
     pub dependencies: BTreeSet<String>,
     pub admissible: Option<String>,
     pub inputs: Vec<String>,
     pub constructors: BTreeMap<String, String>,
     pub obligations: Vec<(&'static str, Span)>,
+}
+impl Query {
+    // Retain all IEEE comparisons, special values and rounding semantics.
+    // Only relax the result of division, leaving extra possible values. Thus
+    // UNSAT proves the original property, but a SAT result needs exact replay.
+    pub fn interval_query(&self) -> Option<String> {
+        if self.divisions.is_empty() {
+            return None;
+        }
+        let mut relaxed = String::new();
+        let mut next = 0;
+        for (range, replacement) in &self.divisions {
+            relaxed.push_str(&self.smt[next..range.start]);
+            relaxed.push_str(replacement);
+            next = range.end;
+        }
+        relaxed.push_str(&self.smt[next..]);
+        Some(relaxed)
+    }
 }
 #[derive(Clone)]
 struct ArrayTerm {
@@ -102,6 +122,7 @@ pub fn generate(
         checked,
         query: Query {
             smt: String::new(),
+            divisions: vec![],
             ground: vec![],
             dependencies: BTreeSet::new(),
             admissible: None,
@@ -272,7 +293,27 @@ impl<'a> Vc<'a> {
         let result = if op == "%" {
             self.remainder(a, b)
         } else {
-            self.define(format!("(fp.{operator} RNE {a} {b})"), Sort::F64)
+            let start = self.query.smt.len();
+            let result = self.define(format!("(fp.{operator} RNE {a} {b})"), Sort::F64);
+            if op == "/" && !self.terms {
+                // 0 <= a <= b and finite b > 0 imply a/b in [0,1], including
+                // underflow and signed zero. RNE is monotone and fixes both
+                // endpoints. Never apply this lemma to infinity / infinity.
+                let zero = "(_ +zero 11 53)";
+                let one = "((_ to_fp 11 53) #x3ff0000000000000)";
+                let guard = format!(
+                    "(and {} (fp.gt {b} {zero}) (fp.geq {a} {zero}) (fp.leq {a} {b}))",
+                    finite(b)
+                );
+                let bounds = format!("(and (fp.geq {result} {zero}) (fp.leq {result} {one}))");
+                let decl = format!(
+                    "(declare-const {result} (_ FloatingPoint 11 53))\n(assert (=> {guard} {bounds}))\n"
+                );
+                self.query
+                    .divisions
+                    .push((start..self.query.smt.len(), decl));
+            }
+            result
         };
         if self.strict {
             if matches!(op, "/" | "%") {

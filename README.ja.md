@@ -88,8 +88,8 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
-| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 による分岐内の代入、停止尺度を使う相互再帰の契約、境界と代数的データの検証 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
-| [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI・JSON診断・整形・REPL・LSP・VS Code・複数診断 | 独立した診断をまとめて報告し、既定の動作も保持 |
+| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
+| [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
 | [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 添字検査、値更新、検索、重複除去、窓と分割、連結、反転、キーや比較関数による安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価の zip・chain・flat_map・rev・step_by、短絡検索、数値集計、キーによる最小・最大、fold・try_fold | 短絡評価・空入力・コールバック型を検査 |
@@ -102,7 +102,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
 | [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | MIR、ネイティブ・WASI のジェネレーター、defer と単一スレッドのタスク、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | CSV 列の別名、宣言順、区切りと小数点の指定、列の型推定と JSON 入出力 | 往復変換と壊れた入力の拒否を検査 |
-| [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI単位付き実数と複素数・形状付きCPUテンソル4精度・行列積・縮約・CSV | 16ビット両形式の有限値と丸め境界を検査 |
+| [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI・組立単位、接頭辞と温度の換算、物理定数、複素数、形状検査付き CPU テンソル | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 線形・対数と自動範囲、各段 6 系列、複数段の SVG、対話表示と PNG 保存 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
 | [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
@@ -115,8 +115,8 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [モデル検査](crates/shiki-cli/tests/kernel.rs) | `supported` | 有限グラフの到達可能性・デッドロック・AG・AF・AGAFと反例 | 3状態の全グラフで不動点計算の結果と照合 |
 | [開発支援](crates/shiki-cli/tests/assist.rs) | `supported` | 型付き穴・複数ファイルの変更案の一括検査・MCP・LSP参照検索と補完 | 古い依存先・不正な編集とリンク後の型違反を拒否 |
 | [ノートブック](docs/scripts/runner.test.mjs) | `supported` | CLI・Playground のセル、依存関係とキャッシュ、グラフ、更新ごとの Console 承認 | 依存セルの再計算、結果の再利用と承認の取り消しを確認 |
-| [AI連携](crates/shiki-interpreter/tests/ai.rs) | `supported` | ローカルチャット・型からのJSON Schema生成と応答検査 | 構造化応答・重複キー・型違反を検査 |
-| [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
+| [AI連携](crates/shiki-interpreter/tests/ai.rs) | `supported` | 型付き生成、ローカル HTTP または許可した HTTPS、生成条件、対話履歴、画像入力 | 構造化応答・重複キー・型違反を検査 |
+| [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタープリターで await、スコープ付きタスク、同時実行数を制限する Task.all、期限と協調的な中断 | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
 | [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | ファイル変更、プロセス、通信上限、JSON-RPC、型付き SQL 引数、C 関数宣言と WIT 取り込みの権限指定 | RPC応答・SQLの列名と型・権限拒否を検査 |
 | [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPU・WebGPU の行列積、要素演算、活性化関数、縮約、ソフトマックスと勾配。F32 と機器依存の F64 | F64精度と未対応演算の拒否を検査 |
 | [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | ES モジュール、検査付き BigInt 演算、ジェネレーター、SI 量、テンソル、権限に従う Node.js 入出力とソースマップ | Node.js で結果・トラップ・ソース位置を照合 |

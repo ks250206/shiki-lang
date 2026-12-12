@@ -133,7 +133,14 @@ impl fmt::Display for Value {
                     }
                     Ok(())
                 }
-                shiki_syntax::Numeric::Quantity(unit) => write!(f, "{} {unit}", d.values[0]),
+                shiki_syntax::Numeric::Quantity(unit) => {
+                    let x = d.values[0];
+                    if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
+                        write!(f, "{x:e} {unit}")
+                    } else {
+                        write!(f, "{x} {unit}")
+                    }
+                }
                 ty => write!(f, "{ty} {:?}", d.values),
             },
             Self::Tracked(x, _) => x.fmt(f),
@@ -351,6 +358,11 @@ impl Value {
         use Value::Lit;
         if op == "==" || op == "!=" {
             return Ok(Lit(Bool((self == other) == (op == "=="))));
+        }
+        if op == "**"
+            && let Self::Data(d) = &self
+        {
+            return d.method("powi", &[other], span);
         }
         if let (Self::Data(d), Self::Tracked(x, _)) | (Self::Tracked(x, _), Self::Data(d)) =
             (&self, &other)

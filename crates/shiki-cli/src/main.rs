@@ -813,6 +813,20 @@ fn execute(
             let policy = policy
                 .with_cli(input.args, input.stdin, !json)
                 .map_err(|e| Diagnostic::new("SHK-I005", Span::default(), e))?;
+            #[cfg(not(target_family = "wasm"))]
+            match checked.run_cli(&mut io::stdout().lock(), &policy)? {
+                shiki_interpreter::CliOutcome::Exit(code) => return Ok(ExitCode::from(code)),
+                shiki_interpreter::CliOutcome::Usage(error) => {
+                    if json {
+                        let (path, source) = &sources[error.span.file];
+                        let _ = report(path, source, error, true);
+                    } else {
+                        eprint!("{}", error.message);
+                    }
+                    return Ok(ExitCode::from(2));
+                }
+            }
+            #[cfg(target_family = "wasm")]
             checked.run_with(&mut io::stdout().lock(), &policy)?;
         }
         "test" => {

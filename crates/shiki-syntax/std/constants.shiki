@@ -1,0 +1,30 @@
+module std.constants
+
+// Defining constants of the SI, rounded to F64.
+pub fn k_B() -> Quantity[F64, Joule / Kelvin] {
+  Quantity[F64, Joule / Kelvin](1.380649e-23)
+}
+
+pub fn e() -> Quantity[F64, Coulomb] {
+  Quantity[F64, Coulomb](1.602176634e-19)
+}
+
+pub fn N_A() -> Quantity[F64, One / Mole] {
+  Quantity[F64, One / Mole](6.02214076e23)
+}
+
+pub fn h() -> Quantity[F64, Joule * Second] {
+  Quantity[F64, Joule * Second](6.62607015e-34)
+}
+
+pub fn c() -> Quantity[F64, MeterPerSecond] {
+  Quantity[F64, MeterPerSecond](299792458.0)
+}
+
+pub fn F() -> Quantity[F64, Coulomb / Mole] {
+  e() * N_A()
+}
+
+pub fn R() -> Quantity[F64, Joule / (Mole * Kelvin)] {
+  k_B() * N_A()
+}

@@ -196,6 +196,7 @@ fn infer_program<'a>(
     let mut globals = Globals::collect(program, layout)?;
     let mut runtime = std::collections::BTreeSet::new();
     let mut generator_or_defer = None;
+    let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
     let mut identities = HashMap::new();
     let mut types = BTreeMap::new();
@@ -242,6 +243,7 @@ fn infer_program<'a>(
                 numeric_operands: vec![],
                 transfers: vec![],
                 runtime: &mut runtime,
+                cli_requests: vec![],
                 codecs: vec![],
                 identities: &mut identities,
                 tool_args: HashSet::new(),
@@ -388,6 +390,22 @@ fn infer_program<'a>(
                 globals.storage(&ty, span)?;
                 types.insert(span, ty);
             }
+            for (span, ty) in checker.cli_requests {
+                let command = crate::cli::Command::derive(
+                    program,
+                    &globals,
+                    &checker.inf.resolve(&ty),
+                    span,
+                )?;
+                if command.needs_env && !f.effects.labels.contains("Environment") {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        span,
+                        "CLI env fallback requires the Environment effect",
+                    ));
+                }
+                cli_commands.insert(span, command);
+            }
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
                 let shape = globals.codec(&ty, csv, span)?;
@@ -431,6 +449,7 @@ fn infer_program<'a>(
     if let Some(d) = recover.and_then(Vec::pop) {
         return Err(d);
     }
+    globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.identities = identities;
     Ok(Checked {
@@ -469,6 +488,7 @@ struct Checker<'a> {
     numeric_operands: Vec<(Span, Ty)>,
     transfers: Vec<(Span, Ty, bool)>,
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
+    cli_requests: Vec<(Span, Ty)>,
     codecs: Vec<(Span, Ty, bool)>,
     identities: &'a mut HashMap<Span, Literal>,
     tool_args: HashSet<Span>,
@@ -534,6 +554,21 @@ fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
         span,
         format!("operator '{op}' is not defined for {t}"),
     )
+}
+
+fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
+    let fail = || {
+        Diagnostic::new(
+            "SHK-T010",
+            exponent.span,
+            "quantity power requires a literal integer and dimensions within the signed 16-bit range",
+        )
+    };
+    let ExprKind::Lit(Literal::Int(n)) = exponent.kind else {
+        return Err(fail());
+    };
+    let n = i16::try_from(n).map_err(|_| fail())?;
+    Ok(Ty::Numeric(Numeric::Quantity(dim.pow(n).ok_or_else(fail)?)))
 }
 
 impl Checker<'_> {
@@ -838,6 +873,23 @@ impl Checker<'_> {
             let ty = self.instantiate_call(n, sig)?;
             return self.apply_task(n, ty, args, handlers);
         }
+        if n.text == "Cli.parse" {
+            self.require("Console", n.span)?;
+            arity(n, 0, args.len())?;
+            let ty = match n.type_args.as_slice() {
+                [] => self.inf.fresh(),
+                [ty] => self.globals.argument(ty, false, self.scope)?,
+                _ => {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        n.span,
+                        "Cli.parse expects one result type",
+                    ));
+                }
+            };
+            self.cli_requests.push((n.span, ty.clone()));
+            return Ok(fallible(ty));
+        }
         if n.text.starts_with("Channel.") || n.text.starts_with("Atomic.") || n.text == "Mutex.new"
         {
             return self.shared_task(n, args);
@@ -863,6 +915,31 @@ impl Checker<'_> {
         let headers = || Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str])));
         let response = || Ty::Named(TUPLE.into(), vec![Int, headers(), ints()]);
         let (effect, params, result) = match n.text.as_str() {
+            "Task.all" if group => {
+                arity(n, 3, args.len())?;
+                let Ty::Function(params, result, row) = self.async_argument(&args[2])? else {
+                    unreachable!()
+                };
+                let [item] = params.as_slice() else {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        args[2].span,
+                        "Task.all expects a unary async worker",
+                    ));
+                };
+                // The worker receives each input exactly once. Reuse the callback
+                // check for effect rows, handlers and generic instantiation.
+                let call = Ty::Function(vec![Ty::Array(Box::new(item.clone())), Int], result, row);
+                let result = self.apply_callback_task(n, call, &args[..2], handlers)?;
+                self.transfers.push((args[0].span, item.clone(), true));
+                self.transfers.push((args[2].span, result.clone(), false));
+                self.inf.copy_required.push((
+                    result.clone(),
+                    n.span,
+                    "Task.all collects reusable results",
+                ));
+                return Ok(Ty::Array(Box::new(result)));
+            }
             "Task.join" | "Task.select" if group => {
                 if !(2..=MAX_TASKS).contains(&args.len()) {
                     return Err(Diagnostic::new(
@@ -893,7 +970,7 @@ impl Checker<'_> {
             "Task.timeout" if group && handlers.is_empty() => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
-                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
+                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Task.all" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
             "Sql.query_params" | "Sql.transaction_params" => {
@@ -912,14 +989,31 @@ impl Checker<'_> {
                 self.codecs.push((n.span, pair, false));
                 ("Network", vec![Str, Str, input], data)
             }
-            "Ai.generate" | "Ai.tool" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {
+            "Ai.generate" | "Ai.chat" | "Ai.tool" | "Rpc.call" | "Sql.query"
+            | "Sql.transaction" => {
                 let data = self.inf.fresh();
                 let table = matches!(n.text.as_str(), "Sql.query" | "Sql.transaction");
                 self.codecs.push((n.span, data.clone(), table));
                 match n.text.as_str() {
-                    "Ai.generate" | "Ai.tool" => {
+                    "Ai.generate" | "Ai.chat" | "Ai.tool" => {
                         self.require("LLM", n.span)?;
-                        if n.text == "Ai.tool" {
+                        if n.text == "Ai.chat" {
+                            let messages =
+                                Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str])));
+                            (
+                                "Network",
+                                vec![
+                                    Str,
+                                    messages,
+                                    Str,
+                                    Ty::Array(Box::new(ints())),
+                                    Ty::F64,
+                                    Int,
+                                    Ty::Array(Box::new(Str)),
+                                ],
+                                data,
+                            )
+                        } else if n.text == "Ai.tool" {
                             self.tool_args.insert(n.span);
                             ("Network", vec![Str, Str], data)
                         } else {
@@ -1196,6 +1290,16 @@ impl Checker<'_> {
             "Random.bytes" => ("Random", vec![Int], ints()),
             "Uuid.v4" => ("Random", vec![], Str),
             "Cli.args" => ("Console", vec![], Ty::Array(Box::new(Str))),
+            "Cli.read_line" => ("Console", vec![], Ty::Option(Box::new(Str))),
+            "Cli.is_terminal" => ("Console", vec![Str], Ty::Bool),
+            "Cli.color" => ("Console", vec![Str, Str], Str),
+            "Cli.progress" => ("Console", vec![Int, Int, Str], Ty::Unit),
+            "Cli.exit" => {
+                self.require("Console", n.span)?;
+                arity(n, 1, args.len())?;
+                self.expect(&args[0], &Int)?;
+                return Ok(Ty::Unit);
+            }
             "Cli.stdin" => ("Console", vec![], Str),
             "Cli.stderr" => ("Console", vec![Str], Ty::Unit),
             "Process.spawn" => (
@@ -1574,6 +1678,50 @@ impl Checker<'_> {
             ));
         }
         let (params, result) = match (&ty, name.text.as_str()) {
+            (Ty::Numeric(Numeric::Quantity(dim)), "@to" | "@format_unit") => {
+                let formatted = name.text == "@format_unit";
+                arity(name, if formatted { 4 } else { 2 }, args.len())?;
+                if let ExprKind::Construct(Numeric::Quantity(target), _, _) = args[0].kind
+                    && *dim != target
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-T010",
+                        args[0].span,
+                        format!("cannot convert {dim} to {target}"),
+                    ));
+                }
+                if formatted {
+                    (vec![ty.clone(), Ty::F64, Ty::String, Int], Ty::String)
+                } else {
+                    (vec![ty.clone(), Ty::F64], Ty::F64)
+                }
+            }
+            (Ty::Numeric(Numeric::Quantity(dim)), "sqrt") => {
+                let result = dim.sqrt().ok_or_else(|| {
+                    Diagnostic::new(
+                        "SHK-T010",
+                        name.span,
+                        "quantity sqrt requires even unit exponents",
+                    )
+                })?;
+                (vec![], Ty::Numeric(Numeric::Quantity(result)))
+            }
+            (Ty::Numeric(Numeric::Quantity(dim)), "pow" | "powi") => {
+                arity(name, 1, args.len())?;
+                (vec![Int], quantity_power(*dim, &args[0])?)
+            }
+            (Ty::Numeric(Numeric::Quantity(_)), "min" | "max") => {
+                arity(name, 1, args.len())?;
+                let rhs = self.expr(&args[0])?;
+                if rhs != ty && rhs != Ty::Never {
+                    return Err(Diagnostic::new(
+                        "SHK-T010",
+                        args[0].span,
+                        format!("expected {ty}, found {rhs}"),
+                    ));
+                }
+                return Ok(rhs);
+            }
             (Ty::Numeric(Numeric::Quantity(_)), method)
                 if method == "value"
                     || method.strip_prefix("in_").and_then(si_factor).is_some() =>
@@ -1752,6 +1900,23 @@ impl Checker<'_> {
         }
         let a = self.expr(left)?;
         let b = self.expr(right)?;
+        if let Ty::Numeric(Numeric::Quantity(x)) = &a {
+            if op == "**" {
+                return quantity_power(*x, right);
+            }
+            if matches!(op, "+" | "-")
+                && let Ty::Numeric(Numeric::Quantity(y)) = &b
+            {
+                let dim = x.combine(op, *y).ok_or_else(|| {
+                    Diagnostic::new(
+                        "SHK-T010",
+                        right.span,
+                        format!("incompatible quantities: {x} {op} {y}"),
+                    )
+                })?;
+                return Ok(Ty::Numeric(Numeric::Quantity(dim)));
+            }
+        }
         if matches!(op, "*" | "/") {
             match (&a, &b) {
                 (Ty::Numeric(x), Ty::Numeric(y))

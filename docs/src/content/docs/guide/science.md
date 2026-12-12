@@ -33,7 +33,96 @@ fn main() effects { Console } {
 | 基本単位 | `Kilogram`、`Meter`、`Second`、`Ampere`、`Kelvin`、`Mole`、`Candela` |
 | 組立単位など | `One`、`Hertz`、`Newton`、`Joule`、`Watt`、`Volt`、`Ohm`、`MeterPerSecond` |
 
-物理量の数値は `F64` です。[SI 接頭辞を使った変換](../complex/) ができます。摂氏のように原点が異なる単位は扱えません。
+## 電池の比容量とイオン伝導度
+
+`Quantity[F64, Milli[Ampere]](2.5)` は 2.5 mA を表します。入力時に A に換算するため、`.value()` は `0.0025` を返します。型注釈の `Milli[Ampere]` と `Ampere` は同じ次元で、代入によって値が再度換算されることはありません。
+
+2.5 mA で 2 時間放電した電池の活物質が 0.05 g なら、比容量は 100 mAh/g です。`.to(単位式)` で指定した単位の `F64` を取り出し、`.format_unit(単位式, 有効数字)` で単位記号付きの文字列を作れます。
+
+```shiki title="units.shiki"
+import std.constants as physics
+
+fn main() effects { Console } {
+  let current = Quantity[F64, Milli[Ampere]](2.5)
+  let time = Quantity[F64, Hour](2.0)
+  let mass = Quantity[F64, Gram](0.05)
+  let capacity = current * time / mass
+  println(capacity.to(Milli[Ampere] * Hour / Gram))
+  println(capacity.format_unit(Milli[Ampere] * Hour / Gram, 4))
+
+  let area = Quantity[F64, Centi[Meter]](2.0).powi(2)
+  println((current / area).format_unit(Milli[Ampere] / Centi[Meter] ^ 2, 3))
+  let conductivity = Quantity[F64, SiemensPerMeter](0.12)
+  println(conductivity.format_unit(Milli[Siemens] / Centi[Meter], 3))
+
+  let temperature = Quantity[F64, Celsius](25.0)
+  let energy = physics.k_B() * temperature
+  println(energy)
+  println(energy.format_unit(eV, 5))
+}
+```
+
+```text title="実行結果"
+100
+100.0 mAh/g
+0.625 mA/cm²
+1.20 mS/cm
+4.1164049935e-21 Joule
+0.025693 eV
+```
+
+`capacity.to(Volt)` のように次元の異なる単位を指定すると、実行前に `SHK-T010` になります。単位式では `*` と `/` を左から順に計算します。分母をまとめる場合は `Joule / (Mole * Kelvin)` のように書きます。接頭辞の係数は角括弧全体に一度掛かります。例えば `Centi[Meter] ^ 2` は 10⁻⁴ m²、`Centi[SquareMeter]` は 10⁻² m² です。
+
+| 単位名 | SI への換算 |
+| --- | --- |
+| `Minute`、`Hour`、`Day` | 60 s、3,600 s、86,400 s |
+| `Gram`、`Liter` | 10⁻³ kg、10⁻³ m³ |
+| `ElectronVolt`（`eV`） | 1.602176634 × 10⁻¹⁹ J |
+| `Angstrom`（`Å`） | 10⁻¹⁰ m |
+| `Atmosphere`（`atm`）、`Bar`（`bar`） | 101,325 Pa、100,000 Pa |
+
+接頭辞は `Quecto` から `Quetta` までの SI 接頭辞に対応しています。[以前からの `from_milli` と `in_micro`](../complex/) も使えます。
+
+通常の物理量の表示は SI 単位です。絶対値が 0 より大きく 10⁻⁶ 未満、または 10⁹ 以上の有限値を指数表記にします。`format_unit` の有効数字は 1〜17 桁です。丸めた値の十進指数が −4 未満または有効数字の桁数以上なら指数表記にします。換算には `F64` の丸め誤差があるため、数値を比較するときは許容誤差を決めてください。
+
+## 温度と温度差
+
+`Kelvin`、`Celsius`、`Fahrenheit` は温度を表します。2 つの温度を引くと温度差になり、`DeltaKelvin`、`DeltaCelsius`、`DeltaFahrenheit` に換算できます。温度に温度差を足すと温度に戻ります。
+
+```shiki
+fn main() effects { Console } {
+  let ice = Quantity[F64, Celsius](0.0)
+  let room = Quantity[F64, Celsius](20.0)
+  let rise = room - ice
+  println(room.format_unit(Fahrenheit, 3))
+  println(rise.format_unit(DeltaFahrenheit, 3))
+  println((ice + rise).format_unit(Celsius, 3))
+}
+```
+
+```text title="実行結果"
+68.0 °F
+36.0 Δ°F
+20.0 °C
+```
+
+`ice + room` や `rise.to(Celsius)` は型検査で拒否します。原点が異なる `Celsius` と `Fahrenheit` は単独で使います。積・商や接頭辞には `Kelvin` か温度差の単位を使ってください。物理量の積と商は SI に換算した値で計算し、計算結果の次元が温度だけになる場合は温度差として扱います。
+
+## 物理量の平方根・整数乗と定数
+
+`.abs()` は次元を保ち、`.min(other)` と `.max(other)` は同じ次元・種類の量を比較します。`.sqrt()` は次元の指数を半分にするため、すべての指数が偶数のときに使えます。`area.sqrt()` で面積から長さが求まります。`length.powi(2)`、`length.pow(2)`、`length ** 2` は同じ面積になります。指数は符号付き 16 ビットの整数リテラルで指定します。
+
+`import std.constants as physics` で次の定数を使えます。上の例では `physics.k_B() * temperature` から熱エネルギーを求めています。
+
+| 関数 | 物理定数 | 単位 |
+| --- | --- | --- |
+| `k_B()` | ボルツマン定数 | J/K |
+| `e()` | 電気素量 | C |
+| `N_A()` | アボガドロ定数 | mol⁻¹ |
+| `F()` | ファラデー定数 | C/mol |
+| `R()` | 気体定数 | J/(mol·K) |
+| `h()` | プランク定数 | J·s |
+| `c()` | 真空中の光速 | m/s |
 
 ## 行列の形状と積
 

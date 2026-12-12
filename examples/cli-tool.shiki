@@ -1,0 +1,70 @@
+import std.cli as cli
+
+enum Scale { V, MilliV }
+enum Command { Convert(ConvertArgs), Stats }
+
+/// 電圧を指定した単位に変換する
+struct ConvertArgs {
+  /// 出力の単位
+  @arg(short = "u", long = "unit", default = "MilliV")
+  unit: Scale,
+  /// 同時に処理する件数
+  @arg(short = "j", long = "jobs", default = "2")
+  jobs: Int,
+  /// ボルト単位の測定値
+  @arg(positional)
+  values: Array[F64],
+}
+
+/// 電圧の換算と集計
+@command(name = "voltage", version = "1.0")
+struct Args {
+  /// 処理内容を標準エラーに表示する
+  @arg(short = "v", long = "verbose", count)
+  verbose: Int,
+  @arg(subcommand)
+  command: Command,
+}
+
+async fn millivolts(value: F64) -> F64 effects { Async } {
+  value * 1000.0
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args: Args = (await cli.parse())?
+  match args.command {
+    Convert(options) => {
+      if options.jobs < 1 || options.jobs > 32 {
+        (await cli.stderr("jobs must be 1..32"))?
+        await cli.exit(2)
+      }
+      let values = match options.unit {
+        V => options.values,
+        MilliV => await Task.all(options.values, options.jobs, millivolts),
+      }
+      if args.verbose > 0 {
+        (await cli.stderr(values.len().to_string() + " samples"))?
+      }
+      println(values)
+    },
+    Stats => {
+      let mut total = 0.0
+      let mut count = 0
+      while true {
+        match (await cli.read_line())? {
+          None => break,
+          Some(line) => {
+            let value = line.trim().to_f64().ok_or("expected a voltage")?
+            total = total + value
+            count = count + 1
+          },
+        }
+      }
+      if count == 0 {
+        return Err("empty input")
+      }
+      println(total / count.to_f64())
+    },
+  }
+  Ok(())
+}

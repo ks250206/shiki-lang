@@ -551,7 +551,7 @@ impl Lower<'_> {
             Construct(spec, v, csv) => {
                 let target = match spec {
                     Numeric::Complex(_) => unreachable!("Complex uses a two-argument call"),
-                    Numeric::Quantity(dim) => format!("Numeric::Quantity(Dimension({:?}))", dim.0),
+                    Numeric::Quantity(dim) => format!("Numeric::Quantity({dim:?})"),
                     Numeric::Tensor(dt, shape) => {
                         format!("Numeric::Tensor(Dtype::{dt:?},vec!{shape:?})")
                     }

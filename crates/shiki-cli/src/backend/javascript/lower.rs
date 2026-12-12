@@ -428,6 +428,22 @@ impl Lower<'_> {
             if let Some(factor) = op.strip_prefix("in_").and_then(si_factor) {
                 return Ok(format!("({v}.value / {factor:?})"));
             }
+            if matches!(ty, Some(Ty::Numeric(Numeric::Quantity(_))))
+                && matches!(
+                    op,
+                    "sqrt" | "pow" | "powi" | "min" | "max" | "@to" | "@format_unit"
+                )
+            {
+                let unit = match self.checked.type_at(span) {
+                    Some(Ty::Numeric(Numeric::Quantity(dim))) => quote(&dim.to_string()),
+                    _ => "undefined".into(),
+                };
+                return Ok(format!(
+                    "quantityMethod({v}, {}, [{args}], {}, {unit})",
+                    quote(op),
+                    site(span)
+                ));
+            }
             return match op {
                 "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
                 | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"

@@ -100,6 +100,21 @@ fn error(span: Span, msg: &str) -> Diagnostic {
     Diagnostic::new("SHK-R008", span, msg)
 }
 
+// Use the rounded exponent to choose the notation, including a carry to
+// the next decade. Both formats round the original binary64 value once.
+fn significant(x: f64, digits: usize) -> String {
+    let scientific = format!("{:.*e}", digits - 1, x);
+    let Some((_, exponent)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let e: i32 = exponent.parse().unwrap();
+    if (-4..digits as i32).contains(&e) {
+        format!("{:.*}", (digits as i32 - 1 - e) as usize, x)
+    } else {
+        scientific
+    }
+}
+
 pub fn construct(spec: Numeric, input: V, csv: bool, s: Span) -> Fallible<V> {
     match &spec {
         Numeric::Complex(_) => unreachable!("Complex uses a two-argument call"),
@@ -320,12 +335,9 @@ impl Data {
         match (&self.spec, &b.spec) {
             (Numeric::Complex(_), _) | (_, Numeric::Complex(_)) => self.complex_binary(op, b, span),
             (Numeric::Quantity(a), Numeric::Quantity(rhs)) => {
-                let unit = if op == "+" || op == "-" {
-                    *a
-                } else {
-                    a.combine(op, *rhs)
-                        .ok_or_else(|| error(span, "unit overflow"))?
-                };
+                let unit = a
+                    .combine(op, *rhs)
+                    .ok_or_else(|| error(span, "incompatible units"))?;
                 Ok(data(
                     Numeric::Quantity(unit),
                     vec![operation(op, self.values[0], b.values[0])],
@@ -365,11 +377,46 @@ impl Data {
                 None => float(part),
             });
         }
-        let Numeric::Tensor(dt, shape) = &self.spec else {
+        if let Numeric::Quantity(dim) = self.spec {
             let x = self.values[0];
             return Ok(match op {
                 "value" => float(x),
                 "abs" => data(self.spec.clone(), vec![x.abs()]),
+                "sqrt" => data(Numeric::Quantity(dim.sqrt().unwrap()), vec![x.sqrt()]),
+                "pow" | "powi" => {
+                    let n = args[0].integer();
+                    let unit = dim.pow(n as i16).expect("checked quantity power");
+                    data(Numeric::Quantity(unit), vec![crate::basics::powi(x, n)])
+                }
+                "min" | "max" => {
+                    let V::Data(other) = &args[0] else {
+                        unreachable!()
+                    };
+                    let y = other.values[0];
+                    let choose_y = x.is_nan() || if op == "min" { y < x } else { y > x };
+                    data(self.spec.clone(), vec![if choose_y { y } else { x }])
+                }
+                "@to" | "@format_unit" => {
+                    let V::Data(scale) = &args[0] else {
+                        unreachable!()
+                    };
+                    let value = (x - scalar(&args[1])) / scale.values[0];
+                    if op == "@to" {
+                        float(value)
+                    } else {
+                        let digits = args[3].integer();
+                        if !(1..=17).contains(&digits) {
+                            return Err(Diagnostic::new(
+                                "SHK-R007",
+                                s,
+                                "expected 1..17 significant digits",
+                            ));
+                        }
+                        let number = significant(value, digits as usize);
+                        let symbol = crate::operations::text_arg(&args[2..]);
+                        text(format!("{number} {symbol}"))
+                    }
+                }
                 _ => float(
                     x / op
                         .strip_prefix("in_")
@@ -377,6 +424,9 @@ impl Data {
                         .unwrap(),
                 ),
             });
+        }
+        let Numeric::Tensor(dt, shape) = &self.spec else {
+            unreachable!()
         };
         let v = &self.values;
         if self.nodes.is_some() && op == "to_csv" {

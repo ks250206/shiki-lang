@@ -79,6 +79,12 @@ pub(super) struct Profile {
 #[cfg(not(target_family = "wasm"))]
 pub type Debugger = Arc<dyn Fn(Span, usize, BTreeMap<String, String>) -> bool + Send + Sync>;
 
+#[cfg(not(target_family = "wasm"))]
+pub enum CliOutcome {
+    Exit(u8),
+    Usage(Diagnostic),
+}
+
 impl Checked<'_> {
     /// Stop before an expression. The callback receives an immutable snapshot
     /// of scalar locals and returns false to stop evaluation.
@@ -96,6 +102,26 @@ impl Checked<'_> {
 
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
         self.run_with(out, &Default::default())
+    }
+
+    /// Run a CLI guest with an isolated exit status. An explicit exit
+    /// unwinds pending defers and task scopes without exiting the embedding host.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn run_cli(&self, out: &mut dyn Write, policy: &crate::Policy) -> Fallible<CliOutcome> {
+        let control = crate::host::Control::default();
+        let status = control.cli_status.clone();
+        match self.run_main(out, policy, control) {
+            Ok(()) => Ok(CliOutcome::Exit(0)),
+            Err(error) => match status.get() {
+                Some(&(site, code)) if error.code == "SHK-R011" && site == error.span => {
+                    Ok(match code {
+                        Some(code) => CliOutcome::Exit(code),
+                        None => CliOutcome::Usage(error),
+                    })
+                }
+                _ => Err(error),
+            },
+        }
     }
 
     pub fn run_with(&self, out: &mut dyn Write, policy: &crate::Policy) -> Fallible<()> {

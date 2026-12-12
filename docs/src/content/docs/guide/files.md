@@ -72,7 +72,7 @@ async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { 
 | `Fs.create_dir(path)` | `Unit` | FileSystem と create_root、親は作成済み |
 | `Fs.write_text(path, text)` | `Unit` | FileSystem と create_root、新規作成のみ |
 
-標準入力と `Fs.read_text`・`Fs.write_text` は UTF-8 を使います。標準入力は 4 MiB まで、ファイルの既定の上限は 4 MiB です。入出力の途中で失敗した場合、作成中のファイルが残ることがあります。
+標準入力と `Fs.read_text`・`Fs.write_text` は UTF-8 を使います。`--stdin` を付けた一括読み込みは 4 MiB まで、ファイルの既定の上限は 4 MiB です。大きな標準入力には `--stdin` を付けず、[cli.read_line()](../cli-tools/) で 1 行ずつ読み取れます。入出力の途中で失敗した場合、作成中のファイルが残ることがあります。
 
 パスは `/` 区切りで、絶対パスや `..` は使えません。`"in".join_path("a.txt")`、`"in/a.txt".parent()`、`"in/a.txt".file_name()` はそれぞれ `Some("in/a.txt")`、`Some("in")`、`Some("a.txt")` を返します。これらの文字列操作だけではディスクにアクセスしません。
 

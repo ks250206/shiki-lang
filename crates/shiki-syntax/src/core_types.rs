@@ -136,9 +136,14 @@ pub enum Literal {
     Char(char),
 }
 
-/// SI base dimensions in kg, m, s, A, K, mol, cd order. No implicit scale changes.
+/// Canonical SI dimensions. A temperature reading is an affine point, while
+/// a difference (and the K in a product such as J/K) is a linear quantity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Dimension(pub [i16; 7]);
+pub struct Dimension {
+    /// Exponents in kg, m, s, A, K, mol, cd order.
+    pub exponents: [i16; 7],
+    pub absolute: bool,
+}
 
 const UNITS: &[(&str, [i16; 7])] = &[
     ("One", [0, 0, 0, 0, 0, 0, 0]),
@@ -168,34 +173,66 @@ const UNITS: &[(&str, [i16; 7])] = &[
 ];
 impl Dimension {
     pub fn named(s: &str) -> Option<Self> {
-        UNITS.iter().find(|(n, _)| *n == s).map(|(_, e)| Self(*e))
+        let name = if s == "DeltaKelvin" { "Kelvin" } else { s };
+        UNITS.iter().find(|(n, _)| *n == name).map(|(_, e)| Self {
+            exponents: *e,
+            absolute: s == "Kelvin",
+        })
     }
     pub fn pow(self, n: i16) -> Option<Self> {
         let mut result = self;
-        for e in &mut result.0 {
+        for e in &mut result.exponents {
             *e = e.checked_mul(n)?;
         }
+        result.absolute &= n == 1;
         Some(result)
     }
+    pub fn sqrt(self) -> Option<Self> {
+        self.exponents.iter().all(|e| e % 2 == 0).then(|| Self {
+            exponents: self.exponents.map(|e| e / 2),
+            absolute: false,
+        })
+    }
     pub fn combine(self, op: &str, other: Self) -> Option<Self> {
-        let mut v = self.0;
-        for (a, b) in v.iter_mut().zip(other.0) {
+        if matches!(op, "+" | "-") {
+            if self.exponents != other.exponents {
+                return None;
+            }
+            let absolute = match (self.absolute, op, other.absolute) {
+                (true, "+", true) | (false, "-", true) => return None,
+                (true, "-", true) => false,
+                _ => self.absolute || other.absolute,
+            };
+            return Some(Self { absolute, ..self });
+        }
+        let mut v = self.exponents;
+        for (a, b) in v.iter_mut().zip(other.exponents) {
             *a = match op {
                 "*" => a.checked_add(b)?,
                 "/" => a.checked_sub(b)?,
                 _ => return None,
             };
         }
-        Some(Self(v))
+        Some(Self {
+            exponents: v,
+            absolute: false,
+        })
     }
 }
 impl std::fmt::Display for Dimension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some((name, _)) = UNITS.iter().find(|(_, d)| d == &self.0) {
-            return f.write_str(name);
+        if let Some((name, _)) = UNITS.iter().find(|(_, d)| d == &self.exponents) {
+            return f.write_str(if *name == "Kelvin" && !self.absolute {
+                "DeltaKelvin"
+            } else {
+                name
+            });
         }
         let mut sep = "";
-        for (name, e) in ["kg", "m", "s", "A", "K", "mol", "cd"].iter().zip(self.0) {
+        for (name, e) in ["kg", "m", "s", "A", "K", "mol", "cd"]
+            .iter()
+            .zip(self.exponents)
+        {
             if e != 0 {
                 write!(f, "{sep}{name}^{e}")?;
                 sep = " ";
@@ -268,18 +305,39 @@ pub enum Numeric {
     Complex(Option<Dimension>),
     Tensor(Dtype, Vec<usize>),
 }
-/// SI prefixes on explicit input and output conversions.
-pub fn si_factor(name: &str) -> Option<f64> {
+/// Prefixes for unit expressions and explicit from_* / in_* conversions.
+pub(crate) fn si_prefix(name: &str) -> Option<(f64, &'static str)> {
     Some(match name {
-        "nano" => 1e-9,
-        "micro" => 1e-6,
-        "milli" => 1e-3,
-        "centi" => 1e-2,
-        "kilo" => 1e3,
-        "mega" => 1e6,
-        "giga" => 1e9,
+        "quecto" => (1e-30, "q"),
+        "ronto" => (1e-27, "r"),
+        "yocto" => (1e-24, "y"),
+        "zepto" => (1e-21, "z"),
+        "atto" => (1e-18, "a"),
+        "femto" => (1e-15, "f"),
+        "pico" => (1e-12, "p"),
+        "nano" => (1e-9, "n"),
+        "micro" => (1e-6, "µ"),
+        "milli" => (1e-3, "m"),
+        "centi" => (1e-2, "c"),
+        "deci" => (1e-1, "d"),
+        "deca" => (1e1, "da"),
+        "hecto" => (1e2, "h"),
+        "kilo" => (1e3, "k"),
+        "mega" => (1e6, "M"),
+        "giga" => (1e9, "G"),
+        "tera" => (1e12, "T"),
+        "peta" => (1e15, "P"),
+        "exa" => (1e18, "E"),
+        "zetta" => (1e21, "Z"),
+        "yotta" => (1e24, "Y"),
+        "ronna" => (1e27, "R"),
+        "quetta" => (1e30, "Q"),
         _ => return None,
     })
+}
+
+pub fn si_factor(name: &str) -> Option<f64> {
+    si_prefix(name).map(|(factor, _)| factor)
 }
 
 impl Numeric {
@@ -287,7 +345,10 @@ impl Numeric {
     pub fn product(&self, op: &str, other: &Self) -> Option<Self> {
         let dim = |s: &Self| match s {
             Self::Quantity(d) | Self::Complex(Some(d)) => *d,
-            _ => Dimension([0; 7]),
+            _ => Dimension {
+                exponents: [0; 7],
+                absolute: false,
+            },
         };
         if matches!(self, Self::Tensor(..)) || matches!(other, Self::Tensor(..)) {
             return None;

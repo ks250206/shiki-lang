@@ -1,5 +1,5 @@
 ---
-title: ローカル AI サービスを使う
+title: AI サービスと型付きの生成
 description: 文章をベクトルに変換し、候補を並べ替えます。生成中の文章を少しずつ受け取り、ツールに渡す引数を型と許可リストで検査します。
 ---
 
@@ -58,7 +58,7 @@ permission denied: Ai.tool
 
 ## 使うサービスだけを許可する
 
-接続先はループバックアドレスに限定します。`network` にアドレスとポートの組を登録し、各サービスにも同じ接続先とモデル名を指定します。不要な項目は削除してください。`Ai.generate` 用の `ai` とは別々に設定できます。
+この4つの操作の接続先はループバックアドレスに限定します。`network` にアドレスとポートの組を登録し、各サービスにも同じ接続先とモデル名を指定します。不要な項目は削除してください。`Ai.generate` 用の `ai` とは別々に設定できます。
 
 ```json title="examples/ai-services-policy.json"
 {
@@ -117,3 +117,37 @@ async fn first() -> Result[Option[String], String] effects { Async, Network, LLM
 `Ai.tool("forecast", ...)` は `Result[Forecast, String]` という注釈から、必要なフィールドとその型を決めます。ポリシーの `arguments` には一致する名前と型が必要です。`allowed` を指定すると、返答に含めてよい値も制限できます。この例では `station` は `"Osaka"`、`days` は 1 または 2 に限ります。許可リストは手元で照合します。
 
 モデルに実行権限はありません。検査済みの引数を受け取ったプログラムが、`Ok(args) => preview(args)` と明示した処理を実行します。ここでは引数を表示するだけです。型検査に通っても、返答が事実に合っている保証はありません。
+## HTTPS で型付きの生成を依頼する
+
+`Ai.generate`、`Ai.generate_int`、`Ai.chat` は、ホストが許可した HTTPS の Chat Completions 互換 API を呼び出せます。送信先は `/v1/chat/completions` です。接続先のホスト名とアドレス、モデル、認証に使う環境変数の名前をホスト側のポリシーで指定します。
+
+```json title="provider.json"
+{
+  "network": ["192.0.2.10:443"],
+  "tls": [{"name":"api.example.com","address":"192.0.2.10:443"}],
+  "ai": {
+    "address":"192.0.2.10:443",
+    "tls_name":"api.example.com",
+    "model":"example-model",
+    "api_key_env":"SHIKI_PROVIDER_TOKEN"
+  }
+}
+```
+
+これは説明用の予約アドレスです。利用するプロバイダーの設定に置き換えます。プログラムには `LLM`、`Network`、`Async` を宣言します。ホストは TLS の検証後に環境変数から鍵を読み、認証ヘッダーに設定します。この設定だけでは Shiki コードから環境変数を直接読む権限は得られません。鍵の値はソースやポリシーに書きません。平文 HTTP は従来どおり鍵を使わないループバック接続に限ります。
+
+```shiki
+import std.image
+
+struct Label { name: String, confidence: F64 }
+
+async fn classify(photo: image.Image) -> Result[Label, String] effects { Async, LLM, Network } {
+  let history = [("user", "植物の写真です"), ("assistant", "種名を調べます")]
+  let png = image.png(photo)?
+  await Ai.chat("分類結果を返してください", history, "この花の名前は？", [png], 0.2, 256, ["END"])
+}
+```
+
+引数はシステム指示、履歴、今回の入力、画像、temperature、max_tokens、stop の順です。履歴は `user` と `assistant` のみで最大128件です。画像は PNG または JPEG を最大4枚まで渡せます。画像を省く場合は `[]` を渡してください。Base64 化した画像と出力スキーマを含む要求全体が64 KiB以内に収まるよう、必要に応じて `image.resize` で縮小します。temperature は0〜2、max_tokens は1〜65536、stop は最大4個です。モデル側で構造化出力と指定した入力に対応している必要があります。
+
+外部に送信する内容はプログラムが選びます。応答は JSON Schema の要求に加えて、Shiki 側でも期待した型と一致するか検査します。

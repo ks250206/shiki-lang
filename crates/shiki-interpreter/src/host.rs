@@ -2,6 +2,7 @@
 use crate::{codec::Shape, value::Value};
 mod ai;
 mod c;
+mod cli;
 mod database;
 mod eventstore;
 mod files;
@@ -50,6 +51,8 @@ pub struct Policy {
     random: bool,
     #[serde(skip)]
     input: Option<String>,
+    #[serde(skip)]
+    cli_input: cli::Input,
     #[serde(skip)]
     stderr: bool,
     #[serde(skip)]
@@ -105,6 +108,7 @@ impl<const D: usize, const M: usize> TryFrom<usize> for Bound<D, M> {
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
+    pub cli_status: Arc<OnceLock<(Span, Option<u8>)>>,
     pub host_timeout: Option<Duration>,
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
@@ -243,6 +247,8 @@ impl Policy {
         stderr: bool,
     ) -> std::result::Result<Self, String> {
         self.arguments = args;
+        self.cli_input = cli::Input::default();
+        self.cli_input.enabled = true;
         if stdin {
             self.input = Some(
                 files::read_text(std::io::stdin().lock(), files::TEXT_LIMIT)
@@ -251,6 +257,22 @@ impl Policy {
         }
         self.stderr = stderr;
         Ok(self)
+    }
+
+    // Never include values (even invalid Unicode) in diagnostics.
+    fn environment_value(&self, key: &str) -> Result<Option<String>> {
+        if !self.environment.iter().any(|name| name == key) {
+            return Err("permission denied: Env.get".into());
+        }
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err("invalid environment variable name".into());
+        }
+        match std::env::var(key) {
+            Ok(s) if s.len() <= LIMIT => Ok(Some(s)),
+            Ok(_) => Err("environment value exceeds 64 KiB".into()),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("environment value is not UTF-8".into()),
+        }
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -352,25 +374,16 @@ impl Policy {
                 return web::list(values);
             }
             "Env.get" => {
-                let key = text(&a[0]);
-                if !self.environment.iter().any(|name| name == key) {
-                    return Err(denied());
-                }
-                // Never include values (even invalid Unicode) in diagnostics.
-                if key.is_empty() || key.contains(['=', '\0']) {
-                    return Err("invalid environment variable name".into());
-                }
-                return match std::env::var(key) {
-                    Ok(s) if s.len() <= LIMIT => {
-                        Value::variant("Some", vec![string(s)], Span::default())
-                    }
-                    Ok(_) => return Err("environment value exceeds 64 KiB".into()),
-                    Err(std::env::VarError::NotPresent) => {
-                        Value::variant("None", vec![], Span::default())
-                    }
-                    Err(_) => return Err("environment value is not UTF-8".into()),
-                }
+                let value = self.environment_value(text(&a[0]))?;
+                return Value::variant(
+                    if value.is_some() { "Some" } else { "None" },
+                    value.map(string).into_iter().collect(),
+                    Span::default(),
+                )
                 .map_err(|d| d.message.into());
+            }
+            "Cli.read_line" | "Cli.is_terminal" | "Cli.color" | "Cli.progress" => {
+                return self.cli_io(ctrl, name, a);
             }
             "Random.bytes" => {
                 if !self.random {
@@ -503,12 +516,8 @@ impl Policy {
         if matches!(name, "Ai.embed" | "Ai.rerank" | "Ai.tool") {
             return self.ai_request(name, a, schema).await;
         }
-        if matches!(name, "Ai.generate_int" | "Ai.generate") {
-            let ai = self.ai.as_ref().ok_or_else(denied)?;
-            if !ai.address.ip().is_loopback() || !self.network.contains(&ai.address) {
-                return Err(denied());
-            }
-            return ai.generate(text(&a[0]), schema, self.receive_limit.0).await;
+        if matches!(name, "Ai.generate_int" | "Ai.generate" | "Ai.chat") {
+            return self.generate(name, a, schema).await;
         }
         let addr = text(&a[0]).parse::<SocketAddr>()?;
         if !self.network.contains(&addr) {
@@ -582,7 +591,7 @@ async fn http(
     limit: usize,
 ) -> Result<String> {
     use http_body_util::{BodyExt, Limited};
-    let response = http_response(stream, addr, path, post, false).await?;
+    let response = http_response(stream, addr, path, post, false, None).await?;
     let bytes = Limited::new(response.into_body(), limit)
         .collect()
         .await
@@ -597,6 +606,7 @@ async fn http_response(
     path: &str,
     post: Option<String>,
     events: bool,
+    authorization: Option<hyper::header::HeaderValue>,
 ) -> Result<hyper::Response<hyper::body::Incoming>> {
     use http_body_util::Full;
     use hyper::{Request, body::Bytes, client::conn::http1};
@@ -608,6 +618,9 @@ async fn http_response(
     let mut req = Request::builder()
         .uri(path)
         .header("host", addr.to_string());
+    if let Some(value) = authorization {
+        req = req.header(hyper::header::AUTHORIZATION, value);
+    }
     if events {
         req = req.header("accept", "text/event-stream");
     }
@@ -708,30 +721,8 @@ fn apply(path: &Path, input: i64) -> Result<i64> {
 struct Ai {
     address: SocketAddr,
     model: String,
-}
-impl Ai {
-    async fn generate(&self, prompt: &str, schema: Option<&Shape>, limit: usize) -> Result<Value> {
-        // The provider is an explicitly configured local service. No environment keys,
-        // project files or tools are forwarded. Untrusted replies are data only.
-        let shape = schema.unwrap_or(&Shape::Int);
-        let request = serde_json::json!({
-            "model":self.model, "temperature":0, "max_tokens":if schema.is_some() { 1024 } else { 64 },
-            "messages":[{"role":"user","content":prompt}],
-            "response_format":{"type":"json_schema","json_schema":{
-                "name":if schema.is_some() { "shiki_answer" } else { "integer_answer" },"strict":true,
-                "schema":{"type":"object","properties":{"value":structured::json_schema(shape)},
-                          "required":["value"],"additionalProperties":false}
-            }}
-        });
-        let stream = TcpStream::connect(self.address).await?;
-        let response = http(
-            stream,
-            self.address,
-            "/v1/chat/completions",
-            Some(request.to_string()),
-            limit,
-        )
-        .await?;
-        structured::ai(&response, shape)
-    }
+    #[serde(default)]
+    tls_name: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
 }

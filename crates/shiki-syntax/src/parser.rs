@@ -1,4 +1,5 @@
 use super::*;
+mod units;
 
 pub const EDITION: &str = "2026";
 pub const RESERVED: &[&str] = &[
@@ -322,6 +323,23 @@ fn declarations(
     while !p.at("") {
         p.item(true, |p| {
             let mark = p.mark();
+            let mut cli = CommandAttrs {
+                about: p.documentation(),
+                ..Default::default()
+            };
+            if p.at("@") && p.next_text() == "command" {
+                p.attributes("command", |p, key| {
+                    match key {
+                        "name" => cli.name = Some(p.attribute_value()?),
+                        "version" => cli.version = Some(p.attribute_value()?),
+                        _ => return p.error("unknown @command attribute"),
+                    }
+                    Ok(())
+                })?;
+                if !(p.at("struct") || p.at("pub") && p.next_text() == "struct") {
+                    return p.error("@command expects a struct");
+                }
+            }
             let test = p.eat("@");
             if test {
                 p.expect("test")?;
@@ -444,7 +462,28 @@ fn declarations(
                 let mut fields = vec![];
                 let mut csv_names = std::collections::BTreeMap::new();
                 while !p.at("}") && !p.at("invariant") {
+                    let mut arg = ArgAttrs {
+                        help: p.documentation(),
+                        ..Default::default()
+                    };
                     let mut public = p.eat("pub");
+                    let annotated = p.at("@") && p.next_text() == "arg";
+                    if annotated {
+                        p.attributes("arg", |p, key| {
+                            match key {
+                                "short" => arg.short = Some(p.attribute_value()?),
+                                "long" => arg.long = Some(p.attribute_value()?),
+                                "default" => arg.default = Some(p.attribute_value()?),
+                                "env" => arg.env = Some(p.attribute_value()?),
+                                "positional" => arg.positional = true,
+                                "count" => arg.count = true,
+                                "subcommand" => arg.subcommand = true,
+                                _ => return p.error("unknown @arg attribute"),
+                            }
+                            Ok(())
+                        })?;
+                        public = public || p.eat("pub");
+                    }
                     let alias = if p.eat("@") {
                         p.expect("csv")?;
                         p.expect("(")?;
@@ -463,6 +502,9 @@ fn declarations(
                         None
                     };
                     let (mut field, ty) = p.parameter()?;
+                    if annotated || !arg.help.is_empty() {
+                        cli.args.insert(field.text.clone(), arg);
+                    }
                     if let Some(label) = alias {
                         csv_names.insert(field.text.clone(), label);
                     }
@@ -493,6 +535,7 @@ fn declarations(
                     generics,
                     fields,
                     csv_names,
+                    cli,
                 });
                 p.finish(mark, "Struct")?;
             } else if !test && (p.at("enum") || p.at("affine")) {
@@ -937,6 +980,60 @@ impl<'a> Parser<'a> {
             span: self.bump().span,
         })
     }
+    // Only contiguous full-line doc comments immediately above a declaration.
+    fn documentation(&self) -> String {
+        let mut above = self.tokens[..self.pos].iter().rev().filter(|t| {
+            t.kind != Kind::Trivia
+                || !t
+                    .text(self.source)
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .is_empty()
+        });
+        let mut lines = vec![];
+        if above.next().is_some_and(|t| t.kind == Kind::Newline) {
+            while let Some(text) = above
+                .next()
+                .and_then(|t| t.text(self.source).strip_prefix("///"))
+            {
+                if above.next().is_some_and(|t| t.kind != Kind::Newline) {
+                    break;
+                }
+                lines.push(text.trim());
+            }
+        }
+        lines.reverse();
+        lines.join(" ")
+    }
+    fn attributes(
+        &mut self,
+        name: &str,
+        mut parse: impl FnMut(&mut Self, &str) -> Fallible<()>,
+    ) -> Fallible<()> {
+        self.expect("@")?;
+        self.expect(name)?;
+        self.expect("(")?;
+        let mut seen = std::collections::HashSet::new();
+        self.list(")", |p| {
+            let key = p.name()?;
+            if !seen.insert(key.text.clone()) {
+                return p.error("duplicate attribute");
+            }
+            parse(p, &key.text)
+        })?;
+        self.nl();
+        Ok(())
+    }
+    fn attribute_value(&mut self) -> Fallible<String> {
+        self.expect("=")?;
+        if self.token().kind != Kind::String {
+            return self.error("expected an attribute string");
+        }
+        let Literal::String(value) = lexer::literal(self.bump(), self.source, false)? else {
+            unreachable!()
+        };
+        Ok(value)
+    }
     fn theorem(&mut self) -> Fallible<Theorem> {
         let axiom = self.at("axiom");
         self.bump();
@@ -1056,46 +1153,7 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    fn unit_factor(&mut self) -> Fallible<Dimension> {
-        let mut dim = if self.eat("(") {
-            let unit = self.nested(Self::unit)?;
-            self.expect(")")?;
-            unit
-        } else {
-            let name = self.name()?;
-            Dimension::named(&name.text)
-                .ok_or_else(|| Diagnostic::new("SHK-T010", name.span, "unknown SI unit"))?
-        };
-        if self.eat("^") {
-            let sign = if self.eat("-") { -1 } else { 1 };
-            let span = self.token().span;
-            let overflow =
-                || Diagnostic::new("SHK-T010", span, "expected a signed 16-bit exponent");
-            let n = self
-                .text()
-                .parse::<i32>()
-                .ok()
-                .and_then(|n| n.checked_mul(sign))
-                .and_then(|n| i16::try_from(n).ok())
-                .ok_or_else(overflow)?;
-            self.bump();
-            dim = dim.pow(n).ok_or_else(overflow)?;
-        }
-        Ok(dim)
-    }
-    fn unit(&mut self) -> Fallible<Dimension> {
-        let mut dim = self.unit_factor()?;
-        while matches!(self.text(), "*" | "/") {
-            let token = self.bump();
-            dim = dim
-                .combine(token.text(self.source), self.unit_factor()?)
-                .ok_or_else(|| {
-                    Diagnostic::new("SHK-T010", token.span, "dimension exponent overflow")
-                })?;
-        }
-        Ok(dim)
-    }
-    fn numeric_type(&mut self) -> Fallible<Numeric> {
+    fn numeric_type(&mut self) -> Fallible<(Numeric, f64, f64)> {
         let owner = self.name()?;
         self.expect("[")?;
         let scalar = self.name()?;
@@ -1104,9 +1162,9 @@ impl<'a> Parser<'a> {
             if scalar.text != "F64" {
                 return self.error("quantities require F64");
             }
-            let dim = self.unit()?;
+            let unit = self.unit()?;
             self.expect("]")?;
-            return Ok(Numeric::Quantity(dim));
+            return Ok((Numeric::Quantity(unit.dim), unit.scale, unit.offset));
         }
         let Some(dtype) = Dtype::named(&scalar.text) else {
             return self.error("tensor requires F16, BF16, F32 or F64");
@@ -1123,7 +1181,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect("]")?;
-        Numeric::tensor(dtype, shape, owner.span)
+        Ok((Numeric::tensor(dtype, shape, owner.span)?, 1.0, 0.0))
     }
     fn type_param(&mut self) -> Fallible<TypeParam> {
         let constant = self.eat("const");
@@ -1204,7 +1262,7 @@ impl<'a> Parser<'a> {
             return Ok(Type::Tensor(dtype, dims, span));
         }
         if self.at("Quantity") && self.next_text() == "[" {
-            let ty = self.numeric_type()?;
+            let (ty, _, _) = self.numeric_type()?;
             self.finish(mark, "Type")?;
             return Ok(Type::Numeric(ty));
         }
@@ -1779,8 +1837,7 @@ impl<'a> Parser<'a> {
                 Unary(op.to_string(), Box::new(self.expr(15, allow_struct)?))
             }
             "Tensor" | "Quantity" if self.next_text() == "[" => {
-                let ty = self.numeric_type()?;
-                let mut scale = None;
+                let (ty, mut scale, offset) = self.numeric_type()?;
                 let mut csv = false;
                 if self.eat(".") {
                     let method = self.name()?;
@@ -1794,10 +1851,14 @@ impl<'a> Parser<'a> {
                             .ok_or_else(|| {
                                 Diagnostic::new("SHK-T010", method.span, "unknown SI input prefix")
                             })?;
-                        scale = Some(Expr {
-                            kind: Lit(Literal::Float(factor)),
-                            span: method.span,
-                        });
+                        scale *= factor;
+                        if !scale.is_finite() || scale <= 0.0 || offset != 0.0 {
+                            return Err(Diagnostic::new(
+                                "SHK-T010",
+                                method.span,
+                                "invalid SI input prefix",
+                            ));
+                        }
                     } else {
                         return self.error("expected from_csv");
                     }
@@ -1805,11 +1866,18 @@ impl<'a> Parser<'a> {
                 self.expect("(")?;
                 let mut input = self.expr(0, true)?;
                 self.expect(")")?;
-                if let Some(factor) = scale {
-                    input = Expr {
-                        span: self.span(start),
-                        kind: Binary("*".into(), Box::new(input), Box::new(factor)),
-                    };
+                for (op, factor, identity) in [("*", scale, 1.0), ("+", offset, 0.0)] {
+                    if factor != identity {
+                        let span = self.span(start);
+                        let rhs = Expr {
+                            span,
+                            kind: Lit(Literal::Float(factor)),
+                        };
+                        input = Expr {
+                            span,
+                            kind: Binary(op.into(), Box::new(input), Box::new(rhs)),
+                        };
+                    }
                 }
                 Construct(ty, Box::new(input), csv)
             }
@@ -1884,7 +1952,7 @@ impl<'a> Parser<'a> {
             let kind = match op {
                 "." => {
                     self.nl();
-                    let method = if self.token().kind == Kind::Int
+                    let mut method = if self.token().kind == Kind::Int
                         && self.text().bytes().all(|b| b.is_ascii_digit())
                     {
                         Name {
@@ -1896,7 +1964,8 @@ impl<'a> Parser<'a> {
                         self.name()?
                     };
                     if self.eat("(") {
-                        Method(Box::new(lhs), method, self.list(")", |p| p.expr(0, true))?)
+                        let args = self.method_args(&mut method)?;
+                        Method(Box::new(lhs), method, args)
                     } else {
                         Field(Box::new(lhs), method)
                     }
@@ -2300,6 +2369,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
         csv_names: Default::default(),
+        cli: Default::default(),
     };
     let wrapped = expr(ExprKind::Validated(
         name.clone().into(),

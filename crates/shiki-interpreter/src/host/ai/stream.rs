@@ -71,7 +71,7 @@ impl Streaming {
                 _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
                 response = async {
                     let socket = TcpStream::connect(self.address).await?;
-                    http_response(socket, self.address, CHAT, Some(body), true).await
+                    http_response(socket, self.address, CHAT, Some(body), true, None).await
                 } => response
             }
         })?;

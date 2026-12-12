@@ -235,3 +235,44 @@ fn conditional_patterns_loop_and_power_preserve_source_and_precedence() {
         assert!(parse_expression(src).is_err(), "{src}");
     }
 }
+
+#[test]
+fn command_attributes_keep_adjacent_doc_comments_and_tokens() {
+    let src =
+        "\u{feff}/// 測定\r\n/// コマンド\r\n@command(name = \"measure\")\r\npub struct Options {
+  /// 入力
+  @arg(positional)
+  pub file: String, /// unrelated
+  @arg(short = \"v\", count) pub verbose: Int,
+}";
+    let parsed = parse(src).unwrap();
+    assert_eq!(parsed.cst.text(src), src);
+    let cli = &parsed.structs[0].cli;
+    assert_eq!(cli.name.as_deref(), Some("measure"));
+    assert_eq!(cli.about, "測定 コマンド");
+    assert!(cli.args["file"].positional);
+    assert_eq!(cli.args["file"].help, "入力");
+    assert_eq!(cli.args["verbose"].help, "");
+    assert!(cli.args["verbose"].count);
+    for invalid in [
+        "@command(name = \"tool\") fn main() {}",
+        "struct Args { @arg(unknown) field: Bool }",
+        "struct Args { @arg(short = 1) field: Bool }",
+        "struct Args { @arg(count, count) verbose: Int }",
+    ] {
+        assert_eq!(parse(invalid).unwrap_err().code, "SHK-P001");
+    }
+}
+
+#[test]
+fn cli_intrinsic_follows_the_bundled_module_across_package_boundaries() {
+    let source = "import std.cli as cli\nasync fn main() effects { Async, Console } { let _ = await cli.parse() }";
+    load_package(
+        source,
+        |_, path| (3, path.into()),
+        |_, name, _| Ok(standard_module(name).unwrap().into()),
+    )
+    .unwrap();
+    let shadowed = load(source, |_, _| Ok("module std.cli".into())).unwrap_err();
+    assert_eq!(shadowed.code, "SHK-N001");
+}
