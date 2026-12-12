@@ -10,7 +10,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.8.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.9.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -32,6 +32,8 @@ cargo run --locked -- compat --against specification/edition-2026.json
 [Model a device protocol with affine handles](https://ks250206.github.io/shiki-lang/guide/typestate/) using `examples/typestate/main.shiki`. The simulated device needs no hardware or network access.
 
 [Search and aggregate readings](https://ks250206.github.io/shiki-lang/next/iterator-search/) with lazy iterators in `examples/iterators.shiki`. Compare skipping missing values with stopping on the first error.
+
+[Explore the FFT of a voltage trace](https://ks250206.github.io/shiki-lang/guide/fft/). Run `examples/fft/main.shiki` for a two-tone signal or reuse the module to analyze uniformly sampled data in volts.
 
 ## Try Shiki
 
@@ -143,6 +145,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records |
 | Data exchange | partial | Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets |
 | Science | partial | Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
+| Signal processing | partial | Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window |
 | EIS | partial | Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals |
 | Proof kernel | partial | Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure |
 | Model checking | partial | Finite reachability and deadlock checks with shortest counterexamples |

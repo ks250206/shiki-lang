@@ -1,0 +1,15 @@
+import signal
+
+fn main() effects { Console } {
+  match signal.demo(24.0, 0.5, false) {
+    Ok(report) => {
+      for b in report.bins.iter().filter(fn(b: signal.Bin) { b.amplitude_v > 0.01 }) {
+        let hz = b.frequency_hz.to_fixed(0).unwrap_or("?")
+        let volts = b.amplitude_v.to_fixed(2).unwrap_or("?")
+        println(hz + " Hz  " + volts + " V")
+      }
+      assert report.max_error_v < 1.0e-12
+    },
+    Err(e) => println(e),
+  }
+}

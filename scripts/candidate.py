@@ -17,7 +17,8 @@ SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.sh
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
            "examples/bounds.shiki", "examples/neutrality.shiki",
            "examples/typestate/main.shiki", "examples/typestate/device.shiki",
-           "examples/iterators.shiki")
+           "examples/iterators.shiki",
+           "examples/fft/main.shiki", "examples/fft/signal.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -147,6 +148,8 @@ def smoke(work, version, target):
             "wrong typestate output")
     require(cli("run", "examples/iterators.shiki") == "[12, 18, 24]\nSome(18)\nSome(54)\nErr(invalid reading: missing)\n",
             "wrong iterators output")
+    require(cli("run", "examples/fft/main.shiki") == "8 Hz  1.00 V\n24 Hz  0.50 V\n",
+            "wrong fft output")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

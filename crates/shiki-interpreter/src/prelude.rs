@@ -2,6 +2,7 @@
 //! the same signature resolver. Inference creates a fresh U for each map/fold.
 use crate::Ty;
 use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
+use shiki_syntax::Numeric;
 
 pub const METHODS: &[&str] = &[
     "abs",
@@ -16,9 +17,11 @@ pub const METHODS: &[&str] = &[
     "collect",
     "contains",
     "contains_key",
+    "cos",
     "count",
     "ends_with",
     "enumerate",
+    "fft",
     "file_name",
     "filter",
     "filter_map",
@@ -27,6 +30,7 @@ pub const METHODS: &[&str] = &[
     "first",
     "fold",
     "get",
+    "ifft",
     "insert",
     "is_empty",
     "is_err",
@@ -49,6 +53,7 @@ pub const METHODS: &[&str] = &[
     "push",
     "reduce",
     "remove",
+    "sin",
     "skip",
     "skip_while",
     "slice",
@@ -91,6 +96,14 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             }
         }
     }
+    for element in [Ty::F64, Ty::Numeric(Numeric::Complex(None))] {
+        let array = Array(Box::new(element));
+        for name in ["fft", "ifft"] {
+            if let Some(method) = signature(&array, name, |_| unreachable!()) {
+                api.insert(format!("{array}.{name}"), method.to_string());
+            }
+        }
+    }
     let strings = Array(Box::new(Ty::String));
     api.insert(
         format!("{strings}.join"),
@@ -118,8 +131,18 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String, "to_f64") => (vec![], Ty::Option(Box::new(Ty::F64))),
         (Ty::F64, "to_fixed") => (vec![Int], Ty::Option(Box::new(Ty::String))),
         (Ty::F64, "is_finite") => (vec![], Bool),
-        (Ty::F64, "sqrt" | "abs") | (Int, "to_f64") => (vec![], Ty::F64),
+        (Ty::F64, "sqrt" | "abs" | "sin" | "cos") | (Int, "to_f64") => (vec![], Ty::F64),
         (Int | Bool | Ty::Char | Ty::F64, "to_string") => (vec![], Ty::String),
+        (Array(t), "fft" | "ifft") => {
+            let unit = match t.as_ref() {
+                Ty::Numeric(Numeric::Complex(dim)) => *dim,
+                Ty::Numeric(Numeric::Quantity(dim)) if name == "fft" => Some(*dim),
+                Ty::F64 if name == "fft" => None,
+                _ => return None,
+            };
+            let output = Array(Box::new(Ty::Numeric(Numeric::Complex(unit))));
+            (vec![], Ty::Result(Box::new(output), Box::new(Ty::String)))
+        }
         (Array(t), "join") if **t == Ty::String => (vec![Ty::String], Ty::String),
         (Ty::Option(t), "ok_or") => {
             let error = fresh("U");

@@ -1,0 +1,7 @@
+# ADR 0022 — One-dimensional Fourier transforms
+
+For N samples in increasing time order, `fft` returns all N coefficients in natural order, with the sum of x[n] times exp(−2πi k n/N) at index k. The inverse `ifft` uses the opposite sign and divides by N. Forward inputs are F64, quantities with F64 magnitudes, or their complex counterparts. Inverse inputs must be complex. Both operations preserve the input dimension in the complex output. There is no implicit sample interval, shift, padding, window or single-sided scaling. F64 sine and cosine use radians.
+
+Lengths are powers of two from 1 through 65,536. Invalid lengths, non-finite components and non-finite output produce Err(String). The shared runtime copies the input into a working buffer, permutes by bit reversal and applies iterative radix-2 butterflies. Inverse stages normalize by two. Time is O(N log N), additional storage is O(N). F64 rounding and underflow are possible. Results across targets are compared within tolerance.
+
+The [voltage example](../examples/fft/signal.shiki) assumes uniform real samples and requires at least four points. It reports peak amplitudes, doubling interior bins only. The optional periodic Hann coefficients are (1 − cos(2πn/N))/2 with coherent gain 1/2. The maximum round-trip error includes both complex components and is measured against the windowed samples. This does not estimate spectral density or recover information lost to sampling or windowing.

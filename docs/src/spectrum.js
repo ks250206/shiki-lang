@@ -1,4 +1,4 @@
-import Worker from './playground.worker.js?worker&inline'
+import { runReport } from './analysis-worker.js'
 import { spectrumFiles } from './spectrum.mjs'
 
 const root = document.querySelector('.spectrum')
@@ -9,7 +9,7 @@ const mode = el('mode')
 const sample = el('csv').value
 const fmt = n => Number(n.toPrecision(5)).toString()
 const ink = 'var(--sl-color-text-accent)'
-let points, coords, compilation
+let points, coords
 function svg(tag, attrs, text) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
   for (const [key,value] of Object.entries(attrs)) node.setAttribute(key, value)
@@ -121,28 +121,12 @@ async function analyze() {
   const controls = ['run','reset','rc','csv'].map(el)
   controls.forEach(c => c.disabled = true)
   el('status').textContent = 'Shiki で解析中…'
-  let worker, timer
   try {
     const files = spectrumFiles(root.dataset.source,el('csv').value,el('rc').checked)
-    compilation ??= fetch(import.meta.env.BASE_URL+'shiki.wasm').then(async r => {
-      if (!r.ok) throw new Error('Shiki を読み込めませんでした。')
-      return WebAssembly.compile(await r.arrayBuffer())
-    }).catch(e => { compilation = null; throw e })
-    const module = await compilation
-    const result = await new Promise((resolve,reject) => {
-      worker = new Worker()
-      timer = setTimeout(() => reject(new Error('解析時間が上限を超えました。')), 5000)
-      worker.onmessage = e => resolve(e.data)
-      worker.onerror = () => reject(new Error('解析処理を開始できませんでした。'))
-      worker.postMessage({module, files, mode:'run'})
-    })
-    if (result.code || !result.stdout.startsWith('{')) throw new Error(result.stderr || result.stdout)
-    show(JSON.parse(result.stdout))
+    show(await runReport(files))
   } catch(e) {
     fail(e)
   } finally {
-    clearTimeout(timer)
-    worker?.terminate()
     controls.forEach(c => c.disabled = false)
   }
 }

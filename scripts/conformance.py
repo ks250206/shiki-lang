@@ -1,6 +1,7 @@
 """Black-box Edition 2026 checks. Uses only subprocesses and Python's standard library."""
 
 import argparse
+import cmath
 import hashlib
 import json
 import os
@@ -105,6 +106,35 @@ def check_backends(cli, work):
             "observedSha256": results, "trapChecks": 2 * len(TARGETS)}
 
 
+def fourier(cli, work):
+    """Compare both directions to the definition, independent of butterfly order."""
+    samples = [complex((i * 17) % 11 - 5, (i * 7) % 13 - 6) for i in range(32)]
+    n = len(samples)
+    values = ", ".join(f"Complex({z.real}, {z.imag})" for z in samples)
+    lines = ["fn main() effects { Console } {", f"  let xs = [{values}]"]
+    expected = []
+    for method, sign, scale in [("fft", -1, 1), ("ifft", 1, 1 / n)]:
+        lines.extend([f"  match xs.{method}() {{",
+                      "    Ok(ys) => for y in ys { println(y.real()); println(y.imag()) },",
+                      "    Err(e) => println(e),", "  }"])
+        for k in range(n):
+            expected.append(scale * sum(z * cmath.exp(sign * 2j * cmath.pi * k * j / n)
+                                        for j, z in enumerate(samples)))
+    source = work / "fourier.shiki"
+    source.write_text("\n".join(lines + ["}"]), encoding="utf-8")
+    errors = {}
+    tolerance = 1e-10
+    for target in TARGETS:
+        result = run(cli, "run", source, "--target", target)
+        parts = [float(x) for x in result.stdout.splitlines()]
+        require(len(parts) == 2 * len(expected) and not result.stderr, f"FFT output on {target}")
+        differences = [abs(complex(re, im) - z)
+                       for re, im, z in zip(parts[::2], parts[1::2], expected)]
+        require(all(x <= tolerance for x in differences), f"FFT mismatch on {target}")
+        errors[target] = max(differences)
+    return {"valuesPerTarget": len(expected), "tolerance": tolerance, "maxAbsoluteError": errors}
+
+
 def migrate(cli, previous, work, expected):
     """Use a real older CLI to generate the lock, registry and both build records."""
     version = run(previous, "--version").stdout.decode().strip()
@@ -161,6 +191,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         checks = check_backends(cli, work)
+        fft = fourier(cli, work)
         migration = migrate(cli, args.previous.resolve(), work / "v09", "0.9.0-dev")
         development = args.development.resolve()
         old_snapshot = work / "development.json"
@@ -177,7 +208,7 @@ def main():
         "platform": platform.platform(), "python": platform.python_version(),
         "rustc": run("rustc", "--version").stdout.decode().strip(),
         "node": run("node", "--version").stdout.decode().strip(),
-        "compatibility": comparison, "oracle": checks, "migration": migration,
+        "compatibility": comparison, "oracle": checks, "fourier": fft, "migration": migration,
         "developmentMigration": dev_migration, "developmentCompatibility": legacy,
     }
     print(json.dumps(report, indent=2, sort_keys=True))

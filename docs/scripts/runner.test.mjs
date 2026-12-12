@@ -19,6 +19,7 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('bounds')}, '13\n'],
     [{[main]: source('typestate/main'), 'device.shiki': source('typestate/device')}, 'Ok(70)\nErr(invalid device id)\n'],
     [{[main]: source('iterators')}, '[12, 18, 24]\nSome(18)\nSome(54)\nErr(invalid reading: missing)\n'],
+    [{[main]: source('fft/main'), 'signal.shiki': source('fft/signal')}, '8 Hz  1.00 V\n24 Hz  0.50 V\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],
@@ -82,4 +83,28 @@ test('the EIS guide uses the shipped module with escaped CSV input', async () =>
   const invalid = await run(csv.replace('frequency_hz', '"frequency_khz"'))
   assert.match(invalid.stdout, /unknown CSV header/)
   assert.throws(() => spectrumFiles(spectrum, '\x00', true))
+})
+
+test('FFT guide runs Shiki with a periodic Hann window and calibrated amplitudes', async () => {
+  const {signalFiles} = await import('../src/fft.mjs')
+  const signal = source('fft/signal')
+  const report = async (hz, hann) => {
+    const result = await execute(module, signalFiles(signal, hz, 0.5, hann), 'run')
+    assert.equal(result.code, 0, result.stderr)
+    const data = JSON.parse(result.stdout)
+    assert.equal(data.bins.length, 65)
+    assert.ok(data.max_error_v < 1e-12)
+    return data
+  }
+  for (const hann of [false,true]) {
+    const {bins} = await report(24,hann)
+    assert.equal(bins[8].frequency_hz, 8)
+    assert.ok(Math.abs(bins[8].amplitude_v-1) < 1e-12)
+    assert.ok(Math.abs(bins[24].amplitude_v-0.5) < 1e-12)
+  }
+  const raw = await report(24.5,false)
+  const windowed = await report(24.5,true)
+  assert.ok(raw.bins[32].amplitude_v > 10 * windowed.bins[32].amplitude_v)
+  assert.throws(() => signalFiles(signal, Infinity, 1, true))
+  assert.throws(() => signalFiles(signal, '24', 1, true))
 })
