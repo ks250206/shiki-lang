@@ -1,0 +1,16 @@
+import std.signal as signal
+import std.time as time
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let start = time.parse("2026-01-01T00:00:00Z")?
+  let period = time.Duration { millis: 10 }
+  let c = signal.Calibration { gain: 0.5, offset: -1.0 }
+  let x = signal.sampled(start, period, [Some(2.0), Some(6.0), None, Some(10.0)], "mV", c)?
+  let y = signal.smooth(x, 0.5)?
+  println(signal.calibrated(y)?)
+  let t = x.series.timestamps
+  let sparse = signal.series([t[0], t[3]], [Some(4.0), Some(8.0)], "mV", c)?
+  let reference = signal.regular(signal.align(sparse, t)?, period)?
+  println(signal.subtract(x, reference)?.series.values)
+  Ok(())
+}
