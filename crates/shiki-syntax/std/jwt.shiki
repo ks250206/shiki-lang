@@ -1,0 +1,195 @@
+module std.jwt
+
+import std.bytes
+import std.crypto
+import std.serde
+
+// Only authenticated algorithms are representable; "alg: none" is rejected structurally.
+pub enum Algorithm {
+  Hs256,
+  EdDsa,
+}
+
+pub struct Claims {
+  pub sub: Option[String],
+  pub iss: Option[String],
+  pub aud: Option[String],
+  pub exp: Option[Int],
+  pub iat: Option[Int],
+  pub nbf: Option[Int],
+  pub extra: Array[(String, serde.Value)],
+}
+
+pub struct VerifyOptions {
+  pub now: Int,
+  pub leeway_secs: Int,
+  pub expected_iss: Option[String],
+  pub expected_aud: Option[String],
+  invariant leeway_secs >= 0
+}
+
+pub struct DecodedToken {
+  pub alg: Algorithm,
+  pub claims: Claims,
+}
+
+pub fn empty_claims() -> Claims {
+  Claims { sub: None, iss: None, aud: None, exp: None, iat: None, nbf: None, extra: [] }
+}
+
+pub fn verify_options(now: Int) -> Result[VerifyOptions, String] {
+  VerifyOptions.try_from(now, 0, None, None)
+}
+
+fn alg_name(alg: Algorithm) -> String {
+  match alg {
+    Hs256 => "HS256",
+    EdDsa => "EdDSA",
+  }
+}
+
+fn parse_alg(name: String) -> Result[Algorithm, String] {
+  if name == "HS256" { return Ok(Hs256) }
+  if name == "EdDSA" { return Ok(EdDsa) }
+  Err("unsupported or disallowed JWT algorithm: " + name)
+}
+
+fn encode_claims(c: Claims) -> Result[String, String] {
+  let mut fields: Array[(String, serde.Value)] = []
+  match c.sub { Some(v) => { fields = fields.push(("sub", serde.Text(v))) }, None => () }
+  match c.iss { Some(v) => { fields = fields.push(("iss", serde.Text(v))) }, None => () }
+  match c.aud { Some(v) => { fields = fields.push(("aud", serde.Text(v))) }, None => () }
+  match c.exp { Some(v) => { fields = fields.push(("exp", serde.Int(v))) }, None => () }
+  match c.iat { Some(v) => { fields = fields.push(("iat", serde.Int(v))) }, None => () }
+  match c.nbf { Some(v) => { fields = fields.push(("nbf", serde.Int(v))) }, None => () }
+  for pair in c.extra {
+    if ["sub", "iss", "aud", "exp", "iat", "nbf"].contains(pair.0) {
+      return Err("reserved JWT claim in extra: " + pair.0)
+    }
+    fields = fields.push(pair)
+  }
+  Ok(serde.stringify_json(serde.Object(fields)))
+}
+
+fn parse_claims(val: serde.Value) -> Result[Claims, String] {
+  let entries = match val {
+    serde.Object(es) => es,
+    _ => return Err("JWT payload must be a JSON object"),
+  }
+  let mut sub: Option[String] = None
+  let mut iss: Option[String] = None
+  let mut aud: Option[String] = None
+  let mut exp: Option[Int] = None
+  let mut iat: Option[Int] = None
+  let mut nbf: Option[Int] = None
+  let mut extra: Array[(String, serde.Value)] = []
+  for pair in entries {
+    let k = pair.0
+    let v = pair.1
+    if k == "sub" {
+      match v { serde.Text(s) => { sub = Some(s) }, _ => return Err("JWT sub must be a string") }
+    } else if k == "iss" {
+      match v { serde.Text(s) => { iss = Some(s) }, _ => return Err("JWT iss must be a string") }
+    } else if k == "aud" {
+      match v { serde.Text(s) => { aud = Some(s) }, _ => return Err("JWT aud must be a string") }
+    } else if k == "exp" {
+      match v { serde.Int(n) => { exp = Some(n) }, _ => return Err("JWT exp must be an integer") }
+    } else if k == "iat" {
+      match v { serde.Int(n) => { iat = Some(n) }, _ => return Err("JWT iat must be an integer") }
+    } else if k == "nbf" {
+      match v { serde.Int(n) => { nbf = Some(n) }, _ => return Err("JWT nbf must be an integer") }
+    } else {
+      extra = extra.push(pair)
+    }
+  }
+  Ok(Claims { sub: sub, iss: iss, aud: aud, exp: exp, iat: iat, nbf: nbf, extra: extra })
+}
+
+fn signing_input(alg: Algorithm, claims: Claims) -> Result[String, String] {
+  let header_json = "{\"alg\":\"" + alg_name(alg) + "\",\"typ\":\"JWT\"}"
+  let payload_json = encode_claims(claims)?
+  let h64 = bytes.base64url(bytes.utf8(header_json)?)?
+  let p64 = bytes.base64url(bytes.utf8(payload_json)?)?
+  Ok(h64 + "." + p64)
+}
+
+fn split_token(token: String) -> Result[(String, String, String), String] {
+  if token.byte_len() > 16384 { return Err("JWT token too large") }
+  let parts = token.split(".")
+  if parts.len() != 3 { return Err("expected 3 JWT segments") }
+  Ok((parts[0], parts[1], parts[2]))
+}
+
+// Inspect header and claims without verifying the signature (pure / portable).
+pub fn decode_unverified(token: String) -> Result[DecodedToken, String] {
+  let (h64, p64, _) = split_token(token)?
+  let header_val = serde.parse_json(bytes.from_utf8(bytes.from_base64url(h64)?)?)?
+  let alg_str = match serde.get_field(header_val, "alg") {
+    Some(serde.Text(s)) => s,
+    _ => return Err("missing JWT alg header"),
+  }
+  let alg = parse_alg(alg_str)?
+  let payload_val = serde.parse_json(bytes.from_utf8(bytes.from_base64url(p64)?)?)?
+  let claims = parse_claims(payload_val)?
+  Ok(DecodedToken { alg: alg, claims: claims })
+}
+
+fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String] {
+  match claims.exp {
+    Some(exp) if opts.now - opts.leeway_secs >= exp => return Err("JWT token expired"),
+    _ => (),
+  }
+  match claims.nbf {
+    Some(nbf) if opts.now + opts.leeway_secs < nbf => return Err("JWT token not yet valid"),
+    _ => (),
+  }
+  match opts.expected_iss {
+    Some(want) => {
+      if claims.iss != Some(want) { return Err("JWT issuer mismatch") }
+    }
+    None => (),
+  }
+  match opts.expected_aud {
+    Some(want) => {
+      if claims.aud != Some(want) { return Err("JWT audience mismatch") }
+    }
+    None => (),
+  }
+  Ok(claims)
+}
+
+// HS256 signing and verification (requires native interpreter via std.crypto).
+pub fn sign_hs256(key: Array[Int], claims: Claims) -> Result[String, String] {
+  if key.len() < 32 { return Err("HS256 key must be at least 32 bytes") }
+  let input = signing_input(Hs256, claims)?
+  let sig = crypto.hmac_sha256(key, bytes.utf8(input)?)?
+  Ok(input + "." + bytes.base64url(sig)?)
+}
+
+pub fn verify_hs256(key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
+  if key.len() < 32 { return Err("HS256 key must be at least 32 bytes") }
+  let (h64, p64, s64) = split_token(token)?
+  let decoded = decode_unverified(token)?
+  if decoded.alg != Hs256 { return Err("JWT algorithm mismatch: expected HS256") }
+  let sig = bytes.from_base64url(s64)?
+  let ok = crypto.hmac_sha256_verify(key, bytes.utf8(h64 + "." + p64)?, sig)?
+  if !ok { return Err("invalid JWT signature") }
+  validate_claims(decoded.claims, opts)
+}
+
+// EdDSA (Ed25519) signing and verification (requires native interpreter via std.crypto).
+pub fn sign_ed25519(seed: Array[Int], claims: Claims) -> Result[String, String] {
+  let input = signing_input(EdDsa, claims)?
+  let sig = crypto.ed25519_sign(seed, bytes.utf8(input)?)?
+  Ok(input + "." + bytes.base64url(sig)?)
+}
+
+pub fn verify_ed25519(public_key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
+  let (h64, p64, s64) = split_token(token)?
+  let decoded = decode_unverified(token)?
+  if decoded.alg != EdDsa { return Err("JWT algorithm mismatch: expected EdDSA") }
+  let sig = bytes.from_base64url(s64)?
+  let ok = crypto.ed25519_verify(public_key, bytes.utf8(h64 + "." + p64)?, sig)?
+  if !ok { return Err("invalid JWT signature") }
+  validate_claims(decoded.claims, opts)
+}

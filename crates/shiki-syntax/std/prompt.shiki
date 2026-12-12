@@ -1,0 +1,173 @@
+module std.prompt
+
+import std.serde
+
+pub enum Role {
+  System,
+  User,
+  Assistant,
+  Tool,
+}
+
+pub struct Message {
+  pub role: Role,
+  pub content: String,
+}
+
+pub struct ToolSpec {
+  pub name: String,
+  pub description: String,
+  pub parameters: serde.Value,
+}
+
+pub struct PromptBuilder {
+  messages: Array[Message],
+  tools: Array[ToolSpec],
+}
+
+pub fn builder() -> PromptBuilder {
+  PromptBuilder { messages: [], tools: [] }
+}
+
+pub fn role_name(r: Role) -> String {
+  match r {
+    System => "system",
+    User => "user",
+    Assistant => "assistant",
+    Tool => "tool",
+  }
+}
+
+// Conservative UTF-8 token estimator (~3 bytes per token, minimum 1 for nonempty text).
+pub fn estimate_tokens(text: String) -> Int {
+  let bytes = text.byte_len()
+  if bytes == 0 { 0 } else { (bytes + 2) / 3 }
+}
+
+pub fn tool_spec(name: String, description: String, parameters: serde.Value) -> Result[ToolSpec, String] {
+  if name.is_empty() || name.contains(" ") { return Err("invalid tool name") }
+  Ok(ToolSpec { name: name, description: description, parameters: parameters })
+}
+
+// Build a strict JSON Schema object (additionalProperties: false) for typed tool definitions.
+pub fn schema_object(properties: Array[(String, serde.Value)], required: Array[String]) -> serde.Value {
+  let mut req_vals: Array[serde.Value] = []
+  for r in required { req_vals = req_vals.push(serde.Text(r)) }
+  serde.Object([
+    ("type", serde.Text("object")),
+    ("properties", serde.Object(properties)),
+    ("required", serde.List(req_vals)),
+    ("additionalProperties", serde.Bool(false)),
+  ])
+}
+
+pub fn schema_string(description: String) -> serde.Value {
+  serde.Object([("type", serde.Text("string")), ("description", serde.Text(description))])
+}
+
+pub fn schema_integer(description: String) -> serde.Value {
+  serde.Object([("type", serde.Text("integer")), ("description", serde.Text(description))])
+}
+
+pub fn schema_number(description: String) -> serde.Value {
+  serde.Object([("type", serde.Text("number")), ("description", serde.Text(description))])
+}
+
+pub fn schema_boolean(description: String) -> serde.Value {
+  serde.Object([("type", serde.Text("boolean")), ("description", serde.Text(description))])
+}
+
+impl PromptBuilder {
+  pub fn push(self: Self, role: Role, content: String) -> Self {
+    PromptBuilder {
+      messages: self.messages.push(Message { role: role, content: content }),
+      tools: self.tools,
+    }
+  }
+
+  pub fn system(self: Self, content: String) -> Self { self.push(System, content) }
+  pub fn user(self: Self, content: String) -> Self { self.push(User, content) }
+  pub fn assistant(self: Self, content: String) -> Self { self.push(Assistant, content) }
+  pub fn tool_result(self: Self, content: String) -> Self { self.push(Tool, content) }
+
+  pub fn with_tool(self: Self, spec: ToolSpec) -> Self {
+    PromptBuilder { messages: self.messages, tools: self.tools.push(spec) }
+  }
+
+  pub fn to_messages(self: Self) -> Array[Message] { self.messages }
+  pub fn to_tools(self: Self) -> Array[ToolSpec] { self.tools }
+
+  pub fn estimated_tokens(self: Self) -> Int {
+    let mut total = 0
+    for m in self.messages {
+      total += 4 + estimate_tokens(m.content)
+    }
+    for t in self.tools {
+      total += 8 + estimate_tokens(t.name) + estimate_tokens(t.description) + estimate_tokens(serde.stringify_json(t.parameters))
+    }
+    total
+  }
+
+  // Keep all leading System messages and the newest non-system messages fitting within `max_tokens`.
+  pub fn fit_budget(self: Self, max_tokens: Int) -> Result[Self, String] {
+    if max_tokens <= 0 { return Err("max_tokens must be positive") }
+    let mut system_msgs: Array[Message] = []
+    let mut history: Array[Message] = []
+    let mut budget = max_tokens
+    for t in self.tools {
+      budget -= 8 + estimate_tokens(t.name) + estimate_tokens(t.description) + estimate_tokens(serde.stringify_json(t.parameters))
+    }
+    for m in self.messages {
+      match m.role {
+        System => {
+          system_msgs = system_msgs.push(m)
+          budget -= 4 + estimate_tokens(m.content)
+        }
+        _ => { history = history.push(m) },
+      }
+    }
+    if budget < 0 { return Err("system prompt and tools exceed token budget") }
+    let mut kept_rev: Array[Message] = []
+    let mut i = history.len() - 1
+    while i >= 0 {
+      let cost = 4 + estimate_tokens(history[i].content)
+      if cost <= budget {
+        kept_rev = kept_rev.push(history[i])
+        budget -= cost
+      } else {
+        break
+      }
+      i -= 1
+    }
+    let mut out = system_msgs
+    for m in kept_rev.reverse() { out = out.push(m) }
+    Ok(PromptBuilder { messages: out, tools: self.tools })
+  }
+
+  pub fn to_value(self: Self) -> serde.Value {
+    let mut msgs: Array[serde.Value] = []
+    for m in self.messages {
+      msgs = msgs.push(serde.Object([
+        ("role", serde.Text(role_name(m.role))),
+        ("content", serde.Text(m.content)),
+      ]))
+    }
+    let mut fields: Array[(String, serde.Value)] = [("messages", serde.List(msgs))]
+    if !self.tools.is_empty() {
+      let mut tvals: Array[serde.Value] = []
+      for t in self.tools {
+        tvals = tvals.push(serde.Object([
+          ("name", serde.Text(t.name)),
+          ("description", serde.Text(t.description)),
+          ("inputSchema", t.parameters),
+        ]))
+      }
+      fields = fields.push(("tools", serde.List(tvals)))
+    }
+    serde.Object(fields)
+  }
+
+  pub fn to_json(self: Self) -> String {
+    serde.stringify_json(self.to_value())
+  }
+}

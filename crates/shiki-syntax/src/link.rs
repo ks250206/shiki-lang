@@ -64,6 +64,12 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.archive" => Some(include_str!("../std/archive.shiki")),
         "std.binary" => Some(include_str!("../std/binary.shiki")),
         "std.xml" => Some(include_str!("../std/xml.shiki")),
+        "std.markdown" => Some(include_str!("../std/markdown.shiki")),
+        "std.jwt" => Some(include_str!("../std/jwt.shiki")),
+        "std.template" => Some(include_str!("../std/template.shiki")),
+        "std.retry" => Some(include_str!("../std/retry.shiki")),
+        "std.cron" => Some(include_str!("../std/cron.shiki")),
+        "std.prompt" => Some(include_str!("../std/prompt.shiki")),
         _ => None,
     }
 }
