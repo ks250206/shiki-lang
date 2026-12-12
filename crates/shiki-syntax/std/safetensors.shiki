@@ -1,0 +1,21 @@
+module std.safetensors
+
+import std.numpy as np
+
+pub struct Weight {
+  pub dtype: String,
+  pub tensor: np.NDArray,
+}
+
+pub fn load(bytes: Array[Int], name: String) -> Result[Weight, String] {
+  let (dtype, shape, data) = Safetensors.load(bytes, name)?
+  Ok(Weight { dtype: dtype, tensor: np.array(data, shape)? })
+}
+
+pub fn load_as(bytes: Array[Int], name: String, dtype: String, shape: Array[Int]) -> Result[np.NDArray, String] {
+  let w = load(bytes, name)?
+  if dtype != w.dtype || shape != w.tensor.shape {
+    return Err("unexpected tensor dtype or shape")
+  }
+  Ok(w.tensor)
+}

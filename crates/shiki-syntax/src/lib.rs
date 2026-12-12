@@ -65,6 +65,7 @@ pub struct Program {
     pub cst: Cst,
     pub module: Option<String>,
     pub imports: Vec<Import>,
+    pub aliases: Vec<TypeAlias>,
     pub traits: Vec<Trait>,
     pub impls: Vec<Impl>,
     pub functions: Vec<Function>,
@@ -80,6 +81,7 @@ impl Program {
             .map(|s| &s.name)
             .chain(self.enums.iter().map(|e| &e.name))
             .chain(self.traits.iter().map(|t| &t.name))
+            .chain(self.aliases.iter().map(|a| &a.name))
     }
     pub fn value_names(&self) -> impl Iterator<Item = &Name> {
         self.functions.iter().map(|f| &f.name).chain(
@@ -111,6 +113,7 @@ pub enum ProofType {
     Nat,
     Fin(Vec<Atom>),
     Vector(Vec<Atom>),
+    Matrix(Vec<Atom>, Vec<Atom>),
     Evidence(Equality),
 }
 
@@ -123,6 +126,8 @@ pub enum Atom {
     Var(Name),
     Length(Name),
     Element(Name, Name),
+    Dimension(Name, bool),
+    Cell(Name, Name, Name),
 }
 
 #[derive(Debug)]
@@ -138,18 +143,39 @@ pub struct Import {
     pub alias: Name,
 }
 
+#[derive(Debug, Clone)]
+pub struct TypeParam {
+    pub name: Name,
+    pub constant: bool,
+}
+impl std::ops::Deref for TypeParam {
+    type Target = Name;
+    fn deref(&self) -> &Name {
+        &self.name
+    }
+}
+
+#[derive(Debug)]
+pub struct TypeAlias {
+    pub name: Name,
+    pub generics: Vec<TypeParam>,
+    pub target: Type,
+}
+
 #[derive(Debug)]
 pub struct Trait {
     pub name: Name,
+    pub associated: Vec<Name>,
     pub methods: Vec<Prototype>,
 }
 
 #[derive(Debug)]
 pub struct Impl {
-    pub generics: Vec<Name>,
+    pub generics: Vec<TypeParam>,
     pub bounds: Vec<(Name, Name)>,
     pub target: Name,
     pub interface: Option<Name>,
+    pub associated: Vec<(Name, Type)>,
     pub methods: Vec<Function>,
 }
 
@@ -165,9 +191,22 @@ pub struct Prototype {
 
 #[derive(Debug, Clone)]
 pub enum Type {
+    Const(usize, Span),
+    Tensor(Dtype, Vec<Type>, Span),
+    Projection(Name),
     Numeric(Numeric),
     Named(Name, Vec<Type>),
     Function(Vec<Type>, Box<Type>),
+}
+
+impl Type {
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::Named(n, _) | Self::Projection(n) => Some(n.span),
+            Self::Const(_, s) | Self::Tensor(_, _, s) => Some(*s),
+            Self::Numeric(_) | Self::Function(..) => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -180,7 +219,7 @@ pub struct Closure {
 #[derive(Debug)]
 pub struct Struct {
     pub affine: bool,
-    pub generics: Vec<Name>,
+    pub generics: Vec<TypeParam>,
     pub name: Name,
     pub fields: Vec<(Name, Type)>,
 }
@@ -188,7 +227,7 @@ pub struct Struct {
 #[derive(Debug)]
 pub struct Enum {
     pub affine: bool,
-    pub generics: Vec<Name>,
+    pub generics: Vec<TypeParam>,
     pub name: Name,
     pub variants: Vec<(Name, Vec<Type>)>,
 }
@@ -198,7 +237,7 @@ pub struct Function {
     pub name: Name,
     pub test: bool,
     pub asynchronous: bool,
-    pub generics: Vec<Name>,
+    pub generics: Vec<TypeParam>,
     pub bounds: Vec<(Name, Name)>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,

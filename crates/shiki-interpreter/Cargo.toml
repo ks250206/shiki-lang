@@ -8,6 +8,15 @@ publish.workspace = true
 [dependencies]
 shiki-syntax.workspace = true
 stacker.workspace = true
+regex = "1"
+uuid = "1"
+sha2 = "0.10"
+base64 = "0.23"
+hex = "0.4"
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 toml = "1.1"
 image = {version="0.25.10", default-features=false, features=["png", "jpeg"]}
@@ -18,19 +27,22 @@ serde-saphyr = { version = "3", default-features = false, features = ["serialize
 gpu = ["dep:wgpu", "dep:pollster"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+getrandom = "0.4"
 cap-std = "4.0.3"
 wgpu = { version = "29.0.4", default-features = false, features = ["std", "vulkan", "wgsl", "metal", "dx12"], optional = true }
 pollster = { version = "0.4", optional = true }
-serde = {version = "1", features = ["derive"]}
-tokio = {version = "1", features = ["rt", "time", "net", "process", "io-util", "macros"]}
+tokio = {version = "1", features = ["rt", "time", "net", "process", "io-util", "macros", "sync"]}
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+webpki-roots = "1"
 tokio-tungstenite = {version = "0.28", default-features = false, features = ["handshake"]}
 futures-util = {version = "0.3", features = ["sink"]}
-hyper = {version = "1", features = ["http1", "client"]}
+hyper = {version = "1", features = ["http1", "client", "server"]}
 hyper-util = {version = "0.1", features = ["tokio"]}
 http-body-util = "0.1"
 rusqlite = {version = "0.44", features = ["bundled", "hooks", "limits"]}
 wasmi = "0.46"
 
 [dev-dependencies]
+rcgen = {version="0.14", default-features=false, features=["aws_lc_rs"]}
 tempfile = "3"
 wit-parser = "0.245"

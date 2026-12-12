@@ -1,14 +1,14 @@
 //! Affine values move on every read. User containers opt in explicitly.
 //! Copyable user types and reusable collections cannot hide a handle.
-use crate::types::{Globals, Inference, Ty};
-use shiki_syntax::{Diagnostic, Fallible, Name, Program, Span, TUPLE, Type};
+use crate::types::{Globals, Inference, Ty, TypeScope};
+use shiki_syntax::{Diagnostic, Fallible, Program, Span, TUPLE, TypeParam};
 use std::collections::HashMap;
 
 impl Globals<'_> {
     // Slots used in reusable storage must stay copyable, even when a
     // constructor leaves them empty. Propagate these restrictions backward
     // along parameter forwarding edges, including mutually recursive types.
-    pub(crate) fn collect_copy_slots(&mut self, program: &Program) {
+    pub(crate) fn collect_copy_slots(&mut self, program: &Program) -> Fallible<()> {
         type Slot<'a> = (&'a str, usize);
         #[derive(Clone, Copy)]
         enum Context<'a> {
@@ -25,13 +25,14 @@ impl Globals<'_> {
                 &mut self,
                 g: &Globals<'_>,
                 owner: &'a str,
-                params: &[Name],
-                field: &'a Type,
+                params: &[TypeParam],
+                field: &'a Ty,
                 context: Context<'a>,
             ) {
+                let mut child = |ty: &'a Ty, slot| self.visit(g, owner, params, ty, slot);
                 match field {
-                    Type::Named(n, args) => {
-                        if let Some(i) = params.iter().position(|p| p.text == n.text) {
+                    Ty::Param(n) => {
+                        if let Some(i) = params.iter().position(|p| p.text == *n) {
                             match context {
                                 Context::Move => {}
                                 Context::Copy => self.required.push((owner, i)),
@@ -40,39 +41,63 @@ impl Globals<'_> {
                                 }
                             }
                         }
+                    }
+                    Ty::Named(name, args) => {
                         for (i, arg) in args.iter().enumerate() {
-                            let next = match n.text.as_str() {
-                                TUPLE | "Option" | "Result" => context,
-                                name if g.affine.contains(name) => Context::Forward((name, i)),
-                                _ => Context::Copy,
+                            let next = if name == TUPLE {
+                                context
+                            } else if g.affine.contains(name) {
+                                Context::Forward((name, i))
+                            } else {
+                                Context::Copy
                             };
-                            self.visit(g, owner, params, arg, next);
+                            child(arg, next);
                         }
                     }
-                    Type::Function(args, result) => {
-                        // A pure function can be reused even when its inputs
-                        // move. Its input/output storage must still be legal.
+                    Ty::Function(args, result) => {
                         for arg in args.iter().chain([result.as_ref()]) {
-                            self.visit(g, owner, params, arg, Context::Move);
+                            child(arg, Context::Move);
                         }
                     }
-                    Type::Numeric(_) => {}
+                    Ty::Option(t) => child(t, context),
+                    Ty::Result(t, e) => {
+                        child(t, context);
+                        child(e, context);
+                    }
+                    Ty::Map(_, t) | Ty::Set(t) | Ty::Array(t) | Ty::Iterator(t) => {
+                        child(t, Context::Copy)
+                    }
+                    _ => {}
                 }
+            }
+        }
+        // Visit normalized types so an alias for Option[T] can move T, while
+        // an alias for Array[T] still requires a reusable element.
+        let mut fields = vec![];
+        for s in program.structs.iter().filter(|s| s.affine) {
+            for (_, ty) in &s.fields {
+                fields.push((
+                    &s.name.text,
+                    &s.generics,
+                    self.ty(ty, TypeScope::plain(&s.generics))?,
+                ));
+            }
+        }
+        for e in program.enums.iter().filter(|e| e.affine) {
+            for ty in e.variants.iter().flat_map(|(_, args)| args) {
+                fields.push((
+                    &e.name.text,
+                    &e.generics,
+                    self.ty(ty, TypeScope::plain(&e.generics))?,
+                ));
             }
         }
         let mut uses = Uses {
             required: vec![],
             edges: HashMap::new(),
         };
-        for s in program.structs.iter().filter(|s| s.affine) {
-            for (_, ty) in &s.fields {
-                uses.visit(self, &s.name.text, &s.generics, ty, Context::Move);
-            }
-        }
-        for e in program.enums.iter().filter(|e| e.affine) {
-            for ty in e.variants.iter().flat_map(|(_, args)| args) {
-                uses.visit(self, &e.name.text, &e.generics, ty, Context::Move);
-            }
+        for (name, params, ty) in &fields {
+            uses.visit(self, name, params, ty, Context::Move);
         }
         while let Some((name, index)) = uses.required.pop() {
             if self
@@ -85,6 +110,7 @@ impl Globals<'_> {
                     .extend(uses.edges.remove(&(name, index)).unwrap_or_default());
             }
         }
+        Ok(())
     }
 
     pub(crate) fn check_constructor(&self, owner: &Ty, span: Span) -> Fallible<()> {

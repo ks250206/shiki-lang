@@ -1,0 +1,17 @@
+import std.bytes
+import std.hash
+import std.regex
+import std.uuid
+
+fn report() -> Result[String, String] {
+  let found = regex.find("試料[0-9]+", "試料42 / 試料57")?
+  let label = found.ok_or("試料名がありません")?
+  let digest = hash.sha256(bytes.utf8(label)?)?
+  let raw = bytes.from_hex("01890f3ea1f8752f819542b1706c3478")?
+  let id = uuid.from_bytes(raw)?
+  Ok(uuid.format(id) + " " + digest)
+}
+
+fn main() effects { Console } {
+  println(report())
+}

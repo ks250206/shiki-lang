@@ -1,0 +1,16 @@
+fn next(x: Int) -> Int
+  requires x < Int.MAX
+  ensures result > x
+{
+  x + 1
+}
+
+fn flip(x: F64) -> F64
+  requires x.is_finite()
+  ensures -result == x
+{
+  -x
+}
+
+theorem cell(r: Nat, c: Nat, a: Matrix[Nat, r, c], i: Fin[a.rows()], j: Fin[a.cols()]):
+a[i, j] + a.cols() == c + a[i, j] by { simp }

@@ -1,0 +1,70 @@
+---
+title: CLI で品質と実行を調べる
+description: コードの点検、契約を含む API 文書の生成、ベンチマーク、デバッガー、構文解析のファズテストを試します。
+---
+
+## 測定値の処理を点検する
+
+次の関数は測定器の出力に補正値を足します。`calibrate.shiki` に保存してください。
+
+```shiki title="calibrate.shiki"
+/// 測定値に整数の補正を加える。
+fn correct(x: Int, offset: Int) -> Int
+  requires x >= 0 && offset >= 0
+  requires x <= Int.MAX - offset
+  ensures result >= x
+{
+  x + offset
+}
+
+fn main() effects { Console } {
+  let sample = 40
+  println(correct(sample, 2))
+}
+```
+
+```text title="実行結果"
+42
+```
+
+```sh
+shiki lint calibrate.shiki
+shiki doc calibrate.shiki > api.md
+shiki doc calibrate.shiki --format json
+shiki explain SHK-T001
+```
+
+`lint` はエントリーファイルの未使用引数を `SHK-W001`、整形の差を `SHK-W002` で報告します。試しに本体を `x` に変えると、ここでは契約に `offset` が残っているため未使用にはなりません。契約も外すと警告が出ます。意図的な未使用引数は名前を `_` で始めます。宣言の直前の行で `// shiki-allow SHK-W001 外部の呼び出し規約を維持するため` のように理由を書くと、JSON の `suppressed` で確認できます。
+
+`lint --fix` は整形のみを適用し、型検査後にファイルを書き換えます。警告が残ると終了コードは 1 です。
+
+`doc` は関数とメソッドについて `///` コメント、引数、結果型、副作用、契約を出力します。型検査済みの関数は `typed`、カーネルで検査した定理は `kernel_checked`、公理に依存する定理は `assumed` です。関数の事後条件を確かめるには [prove](../proof/) を使います。
+
+## 途中の値を追う
+
+```sh
+shiki debug calibrate.shiki --interactive --break 11
+shiki debug calibrate.shiki --steps 100 --format json
+```
+
+行番号は 1 から始まります。対話モードで 11 行目に到達すると `sample` の値が表示されます。`s` は次の式、`c` は次の停止位置まで進み、`q` で終了します。行番号を省くと最初の式から確認できます。複合値は `<compound>`、文字列は先頭 120 文字まで表示されます。
+
+JSON では、評価直前のファイル、行、バイト位置、呼び出しの深さ、ローカル変数を 1 行に 1 件ずつ出力します。指定した行だけを記録するには `--break` を併用します。評価ステップが上限を超えると `SHK-D001` で終了します。既定の上限は 10,000 です。
+
+## 実行時間を測る
+
+```sh
+shiki bench calibrate.shiki --iterations 30 --format json
+```
+
+型検査したプログラムを 1 回予備実行し、指定回数だけ `main` を繰り返して、最小値、中央値、最大値をナノ秒で返します。計測範囲はインタプリタでの実行です。読み込みと型検査は計測に含みません。`bench` と `debug` は既定の権限で実行し、プログラムの標準出力を捨てます。ファイルやネットワークの権限は追加しません。
+
+## パーサーに変更を加えたとき
+
+```sh
+shiki fuzz calibrate.shiki --seed 42 --iterations 500 --format json
+```
+
+入力の文字を挿入・削除・置換し、構文エラーから復帰した後も構文木から元の文字列が復元できること、診断の位置が UTF-8 境界に収まることを確認します。変更後のコードは実行しません。構文エラーの件数が `rejected` です。同じ入力とシードで変異を再現できます。
+
+エディターから呼び出す機能は [言語サーバー](../lsp/)、依存関係の更新は [パッケージ配布](../distribution/) を参照してください。

@@ -1,7 +1,9 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::{codec::Shape, value::Value};
 mod files;
+mod network;
 mod structured;
+mod sync;
 use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
@@ -33,11 +35,16 @@ pub struct Policy {
     files: Files,
     #[serde(skip)]
     arguments: Vec<String>,
+    environment: Vec<String>,
+    random: bool,
     #[serde(skip)]
     input: Option<String>,
     #[serde(skip)]
     stderr: bool,
     network: Vec<SocketAddr>,
+    dns: Vec<String>,
+    listen: Vec<SocketAddr>,
+    tls: Vec<network::Endpoint>,
     ai: Option<Ai>,
     processes: Vec<Vec<String>>,
     sqlite: bool,
@@ -48,6 +55,8 @@ pub struct Policy {
 #[derive(Clone, Default)]
 pub(super) struct Control {
     pub profile: Option<crate::eval::Profile>,
+    pub debugger: Option<crate::eval::Debugger>,
+    pub ready: Arc<tokio::sync::Notify>,
     pub groups: Vec<(Arc<AtomicBool>, usize)>,
     pub deadline: Option<Instant>,
 }
@@ -151,6 +160,39 @@ impl Policy {
                 let elapsed = START.get_or_init(Instant::now).elapsed();
                 return Ok(int(elapsed.as_nanos().try_into()?));
             }
+            "Env.get" => {
+                let key = text(&a[0]);
+                if !self.environment.iter().any(|name| name == key) {
+                    return Err(denied());
+                }
+                // Never include values (even invalid Unicode) in diagnostics.
+                if key.is_empty() || key.contains(['=', '\0']) {
+                    return Err("invalid environment variable name".into());
+                }
+                return match std::env::var(key) {
+                    Ok(s) if s.len() <= LIMIT => {
+                        Value::variant("Some", vec![string(s)], Span::default())
+                    }
+                    Ok(_) => return Err("environment value exceeds 64 KiB".into()),
+                    Err(std::env::VarError::NotPresent) => {
+                        Value::variant("None", vec![], Span::default())
+                    }
+                    Err(_) => return Err("environment value is not UTF-8".into()),
+                }
+                .map_err(|d| d.message.into());
+            }
+            "Uuid.v4" => {
+                if !self.random {
+                    return Err(denied());
+                }
+                let mut random = [0; 16];
+                getrandom::fill(&mut random).map_err(|_| "OS entropy unavailable")?;
+                return Ok(string(
+                    uuid::Builder::from_random_bytes(random)
+                        .into_uuid()
+                        .to_string(),
+                ));
+            }
             "Cli.args" => return files::strings(self.arguments.clone()),
             "Cli.stdin" => return self.input.clone().map(string).ok_or_else(denied),
             "Cli.stderr" => {
@@ -220,11 +262,23 @@ impl Policy {
         tokio::select! {
             biased;
             _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
-            result=self.exchange(name,a,schema)=>result
+            result=async {
+                if matches!(name.split_once('.').map(|(p,_)|p), Some("Channel" | "Mutex" | "Semaphore" | "Atomic")) {
+                    ctrl.resource(name,a).await
+                } else {
+                    self.exchange(name,a,schema).await
+                }
+            }=>result
         }
     }
     async fn exchange(&self, name: &str, a: &[Value], schema: Option<&Shape>) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
+        if matches!(
+            name,
+            "Https.get" | "Dns.resolve" | "Tcp.connect" | "Tcp.read" | "Tcp.write" | "Tcp.close"
+        ) {
+            return self.network_op(name, a).await;
+        }
         if name == "Task.sleep" {
             let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
             if ms > 10000 {
@@ -335,8 +389,8 @@ async fn process(path: &str, args: &[&str], ctrl: &Control) -> Result<String> {
 }
 
 async fn http(
-    stream: TcpStream,
-    addr: SocketAddr,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    addr: impl std::fmt::Display,
     path: &str,
     post: Option<String>,
 ) -> Result<String> {

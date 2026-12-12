@@ -1,11 +1,16 @@
 //! Signatures stay in the checker. The evaluator and AOT targets share
 //! the same pure implementations and value/error conversions.
+mod binary;
 mod calendar;
 mod common;
+mod exact;
 mod formats;
-pub(crate) mod raster;
+mod pattern;
+mod raster;
+mod safetensors;
 use crate::{types::Ty, value::Value as V};
 use common::*;
+pub(crate) use common::{BYTE_LIMIT, array, bytes};
 pub use formats::convert;
 use shiki_syntax::{Fallible, Span, TUPLE};
 
@@ -16,13 +21,58 @@ pub fn is_format(name: &str) -> bool {
     )
 }
 
+// Closed set of feature names used by both checking and standalone lowering.
+// Uppercase members are user-defined variants, never builtins.
+pub fn runtime(name: &str) -> Option<&'static str> {
+    let (prefix, member) = name.split_once('.')?;
+    if !member.starts_with(char::is_lowercase) {
+        return None;
+    }
+    Some(match prefix {
+        "Calendar" => "calendar",
+        "Raster" => "raster",
+        "Safetensors" => "safetensors",
+        "Bytes" | "Hash" | "Uuid" => "binary",
+        "Regex" => "pattern",
+        "BigInt" | "Rational" | "Decimal" | "Interval" => "exact",
+        _ => return None,
+    })
+}
+
 pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
-    use Ty::{Int, String as Str};
+    use Ty::{Array, Bool, F64, Int, String as Str};
+    let bytes = || Array(Box::new(Int));
+    let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
     Some(match name {
+        "Regex.is_match" => (vec![Str, Str], Bool),
+        "Regex.find" => (vec![Str, Str], Ty::Option(Box::new(Str))),
+        "Regex.find_all" => (vec![Str, Str], Array(Box::new(Str))),
+        "Regex.replace_all" => (vec![Str, Str, Str], Str),
+        "Bytes.utf8" | "Bytes.from_hex" | "Bytes.from_base64" | "Uuid.bytes" => {
+            (vec![Str], bytes())
+        }
+        "Bytes.from_utf8" | "Bytes.hex" | "Bytes.base64" | "Hash.sha256" | "Hash.sha512"
+        | "Uuid.from_bytes" => (vec![bytes()], Str),
+        "Uuid.v7" => (vec![Int, bytes()], Str),
+        "Uuid.parse" | "BigInt.parse" | "Rational.parse" | "Decimal.parse" => (vec![Str], Str),
+        "BigInt.add" | "BigInt.sub" | "BigInt.mul" | "BigInt.div" | "BigInt.rem"
+        | "Rational.add" | "Rational.sub" | "Rational.mul" | "Rational.div" | "Decimal.add"
+        | "Decimal.sub" | "Decimal.mul" => (vec![Str, Str], Str),
+        "BigInt.compare" | "Rational.compare" | "Decimal.compare" => (vec![Str, Str], Int),
+        "Decimal.round" | "Rational.to_decimal" => (vec![Str, Int, Str], Str),
+        "Decimal.div" => (vec![Str, Str, Int, Str], Str),
+        "Interval.new" => (vec![F64, F64], interval()),
+        "Interval.add" | "Interval.sub" | "Interval.mul" | "Interval.div" => {
+            (vec![F64, F64, F64, F64], interval())
+        }
         "Calendar.date" => (vec![Str], Str),
         "Calendar.parse" => (vec![Str], Int),
         "Calendar.format" => (vec![Int, Str], Str),
         "Calendar.resolve" => (vec![Str, Str], Ty::Array(Box::new(Int))),
+        "Safetensors.load" => (
+            vec![bytes(), Str],
+            Ty::Named(TUPLE.into(), vec![Str, bytes(), Array(Box::new(F64))]),
+        ),
         _ => return raster_signature(name),
     })
 }
@@ -45,11 +95,13 @@ fn raster_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
 }
 
 pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
-    if name.starts_with("Raster.") {
-        return Some(raster::call(name, args, span));
-    }
-    if name.starts_with("Calendar.") {
-        return Some(calendar::call(name, args, span));
-    }
-    None
+    Some(match runtime(name)? {
+        "binary" => binary::call(name, args, span),
+        "calendar" => calendar::call(name, args, span),
+        "raster" => raster::call(name, args, span),
+        "safetensors" => safetensors::call(name, args, span),
+        "pattern" => pattern::call(name, args, span),
+        "exact" => exact::call(name, args, span),
+        _ => unreachable!(),
+    })
 }

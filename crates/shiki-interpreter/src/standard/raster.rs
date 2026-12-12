@@ -1,16 +1,11 @@
 //! Row-major, interleaved 8-bit RGB. Bounds are checked before materializing
 //! either a decoder output buffer or the larger Shiki array of Int values.
-use super::{Data, int};
+use super::{Data, array, bytes, int};
 use crate::value::Value as V;
 use image::{ImageFormat, ImageReader, Limits, RgbImage, imageops};
 use shiki_syntax::{Span, TUPLE};
 use std::io::Cursor;
 
-pub(crate) const BYTE_LIMIT: usize = if cfg!(target_family = "wasm") {
-    65_536
-} else {
-    524_288
-};
 const PIXEL_LIMIT: u32 = if cfg!(target_family = "wasm") {
     4096
 } else {
@@ -29,31 +24,6 @@ fn size(w: u32, h: u32) -> Data<(u32, u32)> {
         ));
     }
     Ok((w, h))
-}
-
-pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {
-    let V::Array(xs, _) = v else { unreachable!() };
-    if xs.len() > BYTE_LIMIT {
-        return Err("byte limit exceeded".into());
-    }
-    xs.iter()
-        .map(|v| {
-            v.integer()
-                .try_into()
-                .map_err(|_| "byte outside 0..255".into())
-        })
-        .collect()
-}
-
-pub(crate) fn array(bytes: Vec<u8>) -> Data<V> {
-    if bytes.len() > BYTE_LIMIT {
-        return Err("byte limit exceeded".into());
-    }
-    V::array(
-        bytes.into_iter().map(|v| int(v.into())).collect(),
-        Span::default(),
-    )
-    .map_err(|e| e.message)
 }
 
 fn pack(image: RgbImage) -> Data<V> {

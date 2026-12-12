@@ -1,0 +1,30 @@
+type Matrix[const R: Nat, const C: Nat] = Tensor[F64, R, C]
+
+trait Source {
+  type Item
+  fn read(self: Self) -> Self.Item
+}
+
+struct Sample[T] { value: T }
+impl[T] Source for Sample[T] {
+  type Item = T
+  fn read(self: Self) -> Self.Item { self.value }
+}
+
+fn read[S: Source](s: S) -> S.Item { s.read() }
+
+fn product[const M: Nat, const K: Nat, const N: Nat](
+  a: Matrix[M, K],
+  b: Matrix[K, N]
+) -> Matrix[M, N] {
+  a.matmul(b)
+}
+
+fn main() effects { Console } {
+  let a = Tensor[F64, 2, 3]([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  let b = Tensor[F64, 3, 1]([1.0, 0.0, 2.0])
+  let col = read(Sample { value: b })
+  let result: Matrix[2, 1] = product(a, col)
+  println(result.data())
+  println(product[2, 3, 1](a, col).shape())
+}

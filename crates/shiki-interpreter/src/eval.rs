@@ -53,7 +53,24 @@ pub(super) struct Profile {
     totals: fn() -> (u64, u64),
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub type Debugger = Arc<dyn Fn(Span, usize, BTreeMap<String, String>) -> bool + Send + Sync>;
+
 impl Checked<'_> {
+    /// Stop before an expression. The callback receives an immutable snapshot
+    /// of scalar locals and returns false to stop evaluation.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn debug(&self, out: &mut dyn Write, debugger: Debugger) -> Fallible<()> {
+        self.run_main(
+            out,
+            &crate::Policy::default(),
+            crate::host::Control {
+                debugger: Some(debugger),
+                ..Default::default()
+            },
+        )
+    }
+
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
         self.run_with(out, &crate::Policy::default())
     }
@@ -423,6 +440,25 @@ impl Vm<'_> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
         }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(debugger) = &self.control.debugger {
+            let mut locals = BTreeMap::new();
+            for (name, value) in env.iter().flatten() {
+                let summary = match value {
+                    Value::Lit(Literal::String(s)) => {
+                        format!("{:?}", s.chars().take(120).collect::<String>())
+                    }
+                    Value::Lit(_) => value.to_string(),
+                    _ => "<compound>".to_string(),
+                };
+                locals.insert(name.clone(), summary);
+            }
+            if !debugger(expr.span, self.depth, locals) {
+                return Err(
+                    Diagnostic::new("SHK-D001", expr.span, "debugger stopped evaluation").into(),
+                );
+            }
+        }
         stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
     }
 
@@ -718,6 +754,7 @@ impl Session {
                 }
                 program.functions.extend(items.functions);
                 program.proofs.extend(items.proofs);
+                program.aliases.extend(items.aliases);
                 program.structs.extend(items.structs);
                 program.enums.extend(items.enums);
                 program.impls.extend(items.impls);

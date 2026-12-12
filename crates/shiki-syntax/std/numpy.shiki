@@ -1,0 +1,206 @@
+module std.numpy
+
+// Immutable element strides. Only this module can construct a view.
+pub struct NDArray {
+  storage: Array[F64],
+  pub shape: Array[Int],
+  pub strides: Array[Int],
+  pub offset: Int,
+  pub size: Int,
+}
+
+fn count(shape: Array[Int]) -> Result[Int, String] {
+  if shape.len() > 16 {
+    return Err("rank exceeds 16")
+  }
+  let mut n = 1
+  for d in shape {
+    if d < 0 || d > 65536 {
+      return Err("invalid dimension")
+    }
+    if d == 0 { n = 0 }
+  }
+  for d in shape {
+    n *= d
+    if n > 65536 {
+      return Err("array exceeds 65536 elements")
+    }
+  }
+  Ok(n)
+}
+
+fn layout(shape: Array[Int], n: Int) -> Array[Int] {
+  let mut strides = shape
+  let mut step = if n == 0 { 0 } else { 1 }
+  for i in 0..<shape.len() {
+    let axis = shape.len() - i - 1
+    strides[axis] = step
+    step *= shape[axis]
+  }
+  strides
+}
+
+pub fn array(values: Array[F64], shape: Array[Int]) -> Result[NDArray, String] {
+  let n = count(shape)?
+  if n != values.len() {
+    return Err("shape does not match data")
+  }
+  Ok(NDArray { storage: values, shape: shape, strides: layout(shape, n), offset: 0, size: n })
+}
+
+pub fn at(a: NDArray, index: Array[Int]) -> Result[F64, String] {
+  if index.len() != a.shape.len() {
+    return Err("index rank mismatch")
+  }
+  let mut pos = a.offset
+  for i in 0..<index.len() {
+    if index[i] < 0 || index[i] >= a.shape[i] {
+      return Err("index out of bounds")
+    }
+    pos += index[i] * a.strides[i]
+  }
+  Ok(a.storage[pos])
+}
+
+fn read(a: NDArray, index: Int) -> F64 {
+  let mut k = index
+  let mut pos = a.offset
+  for i in 0..<a.shape.len() {
+    let axis = a.shape.len() - i - 1
+    pos += (k % a.shape[axis]) * a.strides[axis]
+    k = k / a.shape[axis]
+  }
+  a.storage[pos]
+}
+
+pub fn contiguous(a: NDArray) -> Bool {
+  if a.size == 0 {
+    return true
+  }
+  let strides = layout(a.shape, a.size)
+  for i in 0..<a.shape.len() {
+    if a.shape[i] > 1 && strides[i] != a.strides[i] {
+      return false
+    }
+  }
+  true
+}
+
+pub fn values(a: NDArray) -> Array[F64] {
+  if a.size == a.storage.len() && contiguous(a) {
+    return a.storage
+  }
+  (0..<a.size).map(fn(i: Int) { read(a, i) }).collect()
+}
+
+pub fn reshape(a: NDArray, shape: Array[Int]) -> Result[NDArray, String] {
+  let n = count(shape)?
+  if n != a.size {
+    return Err("reshape changes element count")
+  }
+  if !contiguous(a) {
+    return array(values(a), shape)
+  }
+  Ok(NDArray { storage: a.storage, shape: shape, strides: layout(shape, n), offset: a.offset, size: n })
+}
+
+pub fn permute(a: NDArray, axes: Array[Int]) -> Result[NDArray, String] {
+  if axes.len() != a.shape.len() {
+    return Err("axis count mismatch")
+  }
+  let mut shape: Array[Int] = []
+  let mut strides: Array[Int] = []
+  let mut seen: Set[Int] = Set.new()
+  for axis in axes {
+    if axis < 0 || axis >= axes.len() || seen.contains(axis) {
+      return Err("invalid permutation")
+    }
+    seen = seen.insert(axis)
+    shape = shape.push(a.shape[axis])
+    strides = strides.push(a.strides[axis])
+  }
+  Ok(NDArray { storage: a.storage, shape: shape, strides: strides, offset: a.offset, size: a.size })
+}
+
+pub fn transpose(a: NDArray) -> Result[NDArray, String] {
+  let rank = a.shape.len()
+  permute(a, (0..<rank).map(fn(i: Int) { rank - i - 1 }).collect())
+}
+
+// Explicit half-open bounds. With a negative step, -1 is the exclusive
+// boundary before element zero. No implicit clipping or index wrapping.
+pub fn slice(a: NDArray, axis: Int, start: Int, stop: Int, step: Int) -> Result[NDArray, String] {
+  if axis < 0 || axis >= a.shape.len() || step == 0 || step < -65536 || step > 65536 {
+    return Err("invalid axis or step")
+  }
+  let d = a.shape[axis]
+  let low = if step < 0 { -1 } else { 0 }
+  if start < low || stop < low || start > d + low || stop > d + low {
+    return Err("slice out of bounds")
+  }
+  let mut length = 0
+  if step > 0 && stop > start { length = 1 + (stop - start - 1) / step }
+  if step < 0 && stop < start { length = 1 + (start - stop - 1) / (-step) }
+  let mut shape = a.shape
+  let mut strides = a.strides
+  shape[axis] = length
+  let n = count(shape)?
+  strides[axis] = if n == 0 || length < 2 { 0 } else { step * a.strides[axis] }
+  let offset = if n == 0 { 0 } else { a.offset + start * a.strides[axis] }
+  Ok(NDArray { storage: a.storage, shape: shape, strides: strides, offset: offset, size: n })
+}
+
+pub fn broadcast_to(a: NDArray, shape: Array[Int]) -> Result[NDArray, String] {
+  let n = count(shape)?
+  let extra = shape.len() - a.shape.len()
+  if extra < 0 {
+    return Err("broadcast reduces rank")
+  }
+  let mut strides = shape
+  for i in 0..<shape.len() {
+    if i < extra || a.shape[i - extra] == 1 {
+      strides[i] = 0
+    } else {
+      if a.shape[i - extra] != shape[i] {
+        return Err("incompatible broadcast dimensions")
+      }
+      strides[i] = a.strides[i - extra]
+    }
+  }
+  Ok(NDArray { storage: a.storage, shape: shape, strides: strides, offset: a.offset, size: n })
+}
+
+pub fn broadcast_shape(a: Array[Int], b: Array[Int]) -> Result[Array[Int], String] {
+  let na = count(a)?
+  let nb = count(b)?
+  let mut shape = if a.len() > b.len() { a } else { b }
+  for i in 0..<shape.len() {
+    let x = a.get(i + a.len() - shape.len()).unwrap_or(1)
+    let y = b.get(i + b.len() - shape.len()).unwrap_or(1)
+    if x != y && x != 1 && y != 1 {
+      return Err("incompatible broadcast dimensions")
+    }
+    shape[i] = if x == 1 { y } else { x }
+  }
+  let n = count(shape)?
+  Ok(shape)
+}
+
+pub fn zip_with(a: NDArray, b: NDArray, f: fn(F64, F64) -> F64) -> Result[NDArray, String] {
+  let shape = broadcast_shape(a.shape, b.shape)?
+  let x = broadcast_to(a, shape)?
+  let y = broadcast_to(b, shape)?
+  array((0..<x.size).map(fn(i: Int) { f(read(x, i), read(y, i)) }).collect(), shape)
+}
+
+pub fn add(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  zip_with(a, b, fn(x: F64, y: F64) { x + y })
+}
+
+pub fn subtract(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  zip_with(a, b, fn(x: F64, y: F64) { x - y })
+}
+
+pub fn multiply(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  zip_with(a, b, fn(x: F64, y: F64) { x * y })
+}

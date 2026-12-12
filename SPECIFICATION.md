@@ -776,6 +776,21 @@ v0.1 の最初の実装課題:
 
 設計の追加・変更は RFC/ADR と仕様差分・正負テストを一緒に提出する。未実装の std API を placeholder が成功したように返すことは禁止。将来の self-hosting は v1 後の独立目標とし、Rust bootstrapping compiler と互換性試験を維持する。
 
+### 開発版で追加した実装範囲
+
+v1.19〜1.32 の項目は二つの開発版にまとめた。テストする具体的な型・実行環境・制限は次の設計記録と[対応表](README.ja.md#対応状況)で定める。
+
+| 項目 | 設計記録 |
+| --- | --- |
+| v1.19・1.20 | [JavaScript と TypeScript](specification/0039-javascript.md) |
+| v1.21・1.29 | [Wasm コンポーネントと Python・Rust 連携](specification/0040-interop.md) |
+| v1.22 | [型別名、関連型、定数ジェネリクス](specification/0041-type-system.md) |
+| v1.23・1.24 | [同期と通信](specification/0042-concurrency.md) |
+| v1.25・1.26 | [標準ライブラリと高精度演算](specification/0043-standard.md) |
+| v1.27・1.28・1.30 | [動的配列、データフレームと推論](specification/0044-data-science.md) |
+| v1.31 | [厳格な検証と証明書](specification/0045-proof.md) |
+| v1.32 | [開発環境](specification/0046-developer.md) |
+
 ## 15. 保留事項
 
 以下は設計の方向性は決まっているが実装前に RFC/ADR が必要。選択肢の列挙は採用確定を意味しない。

@@ -1,0 +1,201 @@
+module std.ai
+import std.numpy as np
+
+// Exact Unicode scalar matching, longest token first. IDs are vocabulary indices.
+pub struct Tokenizer {
+  vocab: Array[String],
+  ids: Map[String, Int],
+  longest: Int,
+}
+
+pub fn tokenizer(vocab: Array[String]) -> Result[Tokenizer, String] {
+  if vocab.is_empty() || vocab.len() > 1024 {
+    return Err("expected 1..1024 tokens")
+  }
+  let mut ids: Map[String, Int] = Map.new()
+  let mut longest = 0
+  for i in 0..<vocab.len() {
+    let token = vocab[i]
+    if token.is_empty() || token.len() > 64 || ids.contains_key(token) {
+      return Err("expected unique tokens of 1..64 characters")
+    }
+    ids = ids.insert(token, i)
+    if token.len() > longest { longest = token.len() }
+  }
+  Ok(Tokenizer { vocab: vocab, ids: ids, longest: longest })
+}
+
+pub fn encode(t: Tokenizer, text: String) -> Result[Array[Int], String] {
+  let n = text.len()
+  if n > 4096 {
+    return Err("text exceeds 4096 characters")
+  }
+  let mut start = 0
+  let mut out: Array[Int] = []
+  while start < n {
+    let mut piece = ""
+    let mut id = -1
+    let mut end = start
+    let mut pos = start
+    while pos < n && pos < start + t.longest {
+      piece = piece + text.get(pos).ok_or("invalid position")?.to_string()
+      pos += 1
+      if t.ids.contains_key(piece) {
+        id = t.ids.get(piece).ok_or("unknown token")?
+        end = pos
+      }
+    }
+    if id < 0 {
+      return Err("unknown token at character " + start.to_string())
+    }
+    out = out.push(id)
+    start = end
+  }
+  Ok(out)
+}
+
+pub fn decode(t: Tokenizer, ids: Array[Int]) -> Result[String, String] {
+  if ids.len() > 4096 {
+    return Err("too many tokens")
+  }
+  let mut pieces: Array[String] = []
+  for id in ids {
+    pieces = pieces.push(t.vocab.get(id).ok_or("token ID out of bounds")?)
+  }
+  Ok(pieces.join(""))
+}
+
+fn matrix(a: np.NDArray) -> Bool {
+  a.shape.len() == 2 && a.shape[0] > 0 && a.shape[1] > 0
+}
+
+fn finite(values: Array[F64]) -> Bool {
+  for v in values {
+    if !v.is_finite() {
+      return false
+    }
+  }
+  true
+}
+
+// A single scaled dot-product head. Softmax excludes masked keys entirely.
+pub fn attention(query: np.NDArray, key: np.NDArray, value: np.NDArray, causal: Bool) -> Result[np.NDArray, String] {
+  if !matrix(query) || !matrix(key) || !matrix(value) {
+    return Err("expected nonempty matrices")
+  }
+  let rows = query.shape[0]
+  let cols = key.shape[0]
+  let width = query.shape[1]
+  let outputs = value.shape[1]
+  if key.shape[1] != width || value.shape[0] != cols || (causal && rows != cols) {
+    return Err("attention shape mismatch")
+  }
+  if rows > 128 || cols > 128 || width > 256 || outputs > 256 {
+    return Err("attention exceeds 128 positions or 256 channels")
+  }
+  let q = np.values(query)
+  let k = np.values(key)
+  let v = np.values(value)
+  if !finite(q) || !finite(k) || !finite(v) {
+    return Err("non-finite attention input")
+  }
+  let scale = width.to_f64().sqrt()
+  let mut result = (0..<(rows * outputs)).map(fn(i: Int) { 0.0 }).collect()
+  for i in 0..<rows {
+    let limit = if causal { i + 1 } else { cols }
+    let mut scores = (0..<limit).map(fn(j: Int) { 0.0 }).collect()
+    let mut top = 0.0
+    for j in 0..<limit {
+      let mut dot = 0.0
+      for d in 0..<width { dot += q[i * width + d] * k[j * width + d] }
+      let score = dot / scale
+      if !score.is_finite() {
+        return Err("non-finite attention score")
+      }
+      if j == 0 || score > top { top = score }
+      scores[j] = score
+    }
+    let mut total = 0.0
+    for j in 0..<limit {
+      scores[j] = (scores[j] - top).exp()
+      total += scores[j]
+    }
+    for d in 0..<outputs {
+      let mut y = 0.0
+      for j in 0..<limit { y += (scores[j] / total) * v[j * outputs + d] }
+      if !y.is_finite() {
+        return Err("non-finite attention output")
+      }
+      result[i * outputs + d] = y
+    }
+  }
+  np.array(result, [rows, outputs])
+}
+
+pub struct Model {
+  tokens: Tokenizer,
+  embeddings: Array[F64],
+  projection: Array[F64],
+  width: Int,
+}
+
+pub fn model(t: Tokenizer, embedding: np.NDArray, output: np.NDArray) -> Result[Model, String] {
+  let n = t.vocab.len()
+  if !matrix(embedding) || embedding.shape[0] != n || embedding.shape[1] > 256 || output.shape != [embedding.shape[1], n] {
+    return Err("expected embedding [vocab,width] and output [width,vocab]")
+  }
+  let e = np.values(embedding)
+  let p = np.values(output)
+  if !finite(e) || !finite(p) {
+    return Err("non-finite model weight")
+  }
+  Ok(Model { tokens: t, embeddings: e, projection: p, width: embedding.shape[1] })
+}
+
+// The embedding itself supplies Q, K and V. Project the last causal state.
+pub fn infer(m: Model, ids: Array[Int]) -> Result[Int, String] {
+  if ids.is_empty() || ids.len() > 128 {
+    return Err("expected 1..128 input tokens")
+  }
+  let n = m.tokens.vocab.len()
+  for id in ids {
+    if id < 0 || id >= n {
+      return Err("token ID out of bounds")
+    }
+  }
+  let rows = ids.len()
+  let w = m.width
+  let data = (0..<(rows * w)).map(fn(i: Int) { m.embeddings[ids[i / w] * w + i % w] }).collect()
+  let x = np.array(data, [rows, w])?
+  // The final row may attend to every input. Earlier rows are unnecessary.
+  let last = np.slice(x, 0, rows - 1, rows, 1)?
+  let hidden = np.values(attention(last, x, x, false)?)
+  let mut best = 0
+  let mut top = 0.0
+  for i in 0..<n {
+    let mut score = 0.0
+    for d in 0..<w { score += hidden[d] * m.projection[d * n + i] }
+    if !score.is_finite() {
+      return Err("non-finite logit")
+    }
+    if i == 0 || score > top {
+      best = i
+      top = score
+    }
+  }
+  Ok(best)
+}
+
+pub fn generate(m: Model, prompt: String, count: Int) -> Result[String, String] {
+  let mut context = encode(m.tokens, prompt)?
+  if context.is_empty() || count < 1 || count > 128 || context.len() + count > 129 {
+    return Err("expected a nonempty prompt and at most 128 input positions")
+  }
+  let mut output: Array[Int] = []
+  for i in 0..<count {
+    let id = infer(m, context)?
+    context = context.push(id)
+    output = output.push(id)
+  }
+  decode(m.tokens, output)
+}

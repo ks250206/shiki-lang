@@ -1,0 +1,6 @@
+import std.env
+
+async fn main() effects { Async, Environment, Random, Console } {
+  println(await env.get("SHIKI_MODE"))
+  println(await Uuid.v4())
+}

@@ -173,4 +173,27 @@ theorem safe_reachable {α : Type} {step : α → α → Prop} {start s : α}
   | init => exact init
   | next _ h ih => exact preserve _ _ ih h
 
+-- Logical Matrix[Nat, rows, cols] uses separate Fin bounds for its axes.
+-- The usual row-major projection preserves the total number of cells.
+def cellOffset {rows cols : Nat} (i : Fin rows) (j : Fin cols) : Fin (rows * cols) :=
+  ⟨i.val * cols + j.val, by
+    have step := Nat.mul_le_mul_right cols i.isLt
+    rw [Nat.succ_mul] at step
+    exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left j.isLt _) step⟩
+
+theorem cellOffset_injective {rows cols : Nat} {i k : Fin rows} {j l : Fin cols}
+    (h : cellOffset i j = cellOffset k l) : i = k ∧ j = l := by
+  have eq : i.val * cols + j.val = k.val * cols + l.val := congrArg Fin.val h
+  have row : i.val = k.val := by
+    rcases Nat.lt_trichotomy i.val k.val with lt | same | gt
+    · have bound := Nat.mul_le_mul_right cols lt
+      rw [Nat.succ_mul] at bound
+      omega
+    · exact same
+    · have bound := Nat.mul_le_mul_right cols gt
+      rw [Nat.succ_mul] at bound
+      omega
+  rw [row] at eq
+  exact ⟨Fin.ext row, Fin.ext (Nat.add_left_cancel eq)⟩
+
 end Shiki.Kernel

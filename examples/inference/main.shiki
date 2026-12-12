@@ -1,0 +1,17 @@
+import std.ai as ai
+import std.safetensors as st
+import std.hash as hash
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let weights = (await Fs.read_bytes("tiny.safetensors"))?
+  if hash.sha256(weights)? != "9b1da8b2aa79786b0df733af716211f95a4e90c30d0f264d56cb2dea598810e7" {
+    return Err("unexpected model hash")
+  }
+  let t = ai.tokenizer(["式", "言語", "。", "！"])?
+  let embedding = st.load_as(weights, "embedding", "F32", [4, 2])?
+  let output = st.load_as(weights, "output", "F32", [2, 4])?
+  let m = ai.model(t, embedding, output)?
+  let prompt = "式"
+  println(prompt + ai.generate(m, prompt, 2)?)
+  Ok(())
+}

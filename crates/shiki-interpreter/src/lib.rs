@@ -28,7 +28,7 @@ mod science;
 mod value;
 pub use eval::Session;
 #[cfg(not(target_family = "wasm"))]
-pub use eval::{Cell, FunctionStats, Notebook};
+pub use eval::{Cell, Debugger, FunctionStats, Notebook};
 
 #[cfg(not(target_family = "wasm"))]
 mod backend;

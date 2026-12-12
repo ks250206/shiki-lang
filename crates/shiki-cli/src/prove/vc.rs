@@ -12,6 +12,7 @@ type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 
 pub struct Query {
     pub smt: String,
+    pub admissible: Option<String>,
     pub inputs: Vec<String>,
     pub constructors: BTreeMap<String, String>,
     pub obligations: Vec<(&'static str, Span)>,
@@ -36,6 +37,7 @@ struct Vc<'a> {
     path: String,
     measure: Option<String>,
     in_spec: bool,
+    strict: bool,
 }
 fn integer(n: i64) -> String {
     if n < 0 {
@@ -56,16 +58,26 @@ fn text_literal(value: &str) -> String {
     term
 }
 
+fn finite(v: &str) -> String {
+    format!("(not (or (fp.isNaN {v}) (fp.isInfinite {v})))")
+}
+
 fn bounded(v: &str) -> String {
     format!("(and (<= (- 9223372036854775808) {v}) (<= {v} 9223372036854775807))")
 }
 
-pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Result<Query> {
-    if !f.effects.is_empty() || !f.generics.is_empty() {
+pub fn generate(
+    f: &Function,
+    program: &Program,
+    checked: &Checked<'_>,
+    strict: bool,
+) -> Result<Query> {
+    if f.asynchronous || !f.effects.is_empty() || !f.generics.is_empty() {
         return Err("requires a pure monomorphic function");
     }
     let mut v = Vc {
         f,
+        strict,
         program,
         arrays: BTreeMap::new(),
         data: vec![],
@@ -74,6 +86,7 @@ pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Resul
         checked,
         query: Query {
             smt: String::new(),
+            admissible: None,
             inputs: vec![],
             constructors: BTreeMap::new(),
             obligations: vec![],
@@ -115,6 +128,9 @@ pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Resul
         let t = v.expr(e)?;
         v.assume(&t);
     }
+    if strict && !f.requires.is_empty() {
+        v.query.admissible = Some(format!("{}(assert {})\n(check-sat)\n", v.query.smt, v.path));
+    }
     if let Some(m) = &f.decreases {
         let term = v.expr(m)?;
         v.require(format!("(>= {term} 0)"), m.span, "nonnegative measure");
@@ -130,6 +146,10 @@ pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Resul
     for e in &f.ensures {
         let term = v.expr(e)?;
         v.require(term, e.span, "postcondition");
+    }
+    if strict && v.query.obligations.is_empty() {
+        // Every node was lowered successfully and no operation could trap.
+        v.require("true".into(), f.body.span, "total expression");
     }
     if v.query.obligations.is_empty() {
         return Err("no proof obligations");
@@ -183,6 +203,61 @@ impl<'a> Vc<'a> {
         .unwrap();
         self.query.obligations.push((desc, s));
         self.assume(&term);
+    }
+    // Use IEEE equality (NaN != NaN and -0 == +0), never SMT structural
+    // equality. Nested data containing floats is excluded by data_sort.
+    fn float(&mut self, op: &str, a: &str, b: &str, span: Span) -> Result<String> {
+        let operator = match op {
+            "==" | "!=" => "eq",
+            ">" => "gt",
+            ">=" => "geq",
+            "<" => "lt",
+            "<=" => "leq",
+            "+" => "add",
+            "-" => "sub",
+            "*" => "mul",
+            "/" => "div",
+            _ => return Err("unsupported IEEE 754 operation"),
+        };
+        if !matches!(op, "+" | "-" | "*" | "/") {
+            let predicate = format!("(fp.{operator} {a} {b})");
+            return Ok(self.define(
+                if op == "!=" {
+                    format!("(not {predicate})")
+                } else {
+                    predicate
+                },
+                Sort::Bool,
+            ));
+        }
+        let result = self.define(format!("(fp.{operator} RNE {a} {b})"), Sort::F64);
+        if self.strict {
+            if op == "/" {
+                self.require(
+                    format!("(not (fp.isZero {b}))"),
+                    span,
+                    "floating zero divisor",
+                );
+            }
+            for x in [a, b, &result] {
+                self.require(finite(x), span, "non-finite floating value");
+            }
+            // A zero product/quotient must be exact. For addition and
+            // subtraction all finite inputs are integral multiples of 2^-1074.
+            let exact_zero = match op {
+                "*" => format!("(or (fp.isZero {a}) (fp.isZero {b}))"),
+                "/" => format!("(fp.isZero {a})"),
+                _ => "true".into(),
+            };
+            self.require(
+                format!(
+                    "(and (not (fp.isSubnormal {result})) (=> (fp.isZero {result}) {exact_zero}))"
+                ),
+                span,
+                "floating underflow",
+            );
+        }
+        Ok(result)
     }
     fn arithmetic(&mut self, op: &str, l: &str, r: &str, s: Span) -> Result<String> {
         let value = match op {
@@ -271,6 +346,9 @@ impl<'a> Vc<'a> {
         Ok(result)
     }
     fn loop_vc(&mut self, cond: &Expr, spec: &LoopSpec, body: &Expr) -> Result<String> {
+        if self.strict && spec.decreases.is_none() {
+            return Err("strict verification requires a loop decreases clause");
+        }
         if spec.invariants.is_empty() {
             return Err("while requires a loop invariant");
         }
@@ -444,6 +522,7 @@ impl<'a> Vc<'a> {
         match &e.kind {
             Lit(Literal::Bool(b)) => Ok(b.to_string()),
             Lit(Literal::Int(i)) => Ok(integer(*i)),
+            Lit(Literal::Float(x)) => Ok(format!("((_ to_fp 11 53) #x{:016x})", x.to_bits())),
             Lit(Literal::String(s)) => Ok(text_literal(s)),
             Var(n) => match n.text.as_str() {
                 "Int.MIN" | "I64.MIN" => Ok("(- 9223372036854775808)".into()),
@@ -456,6 +535,9 @@ impl<'a> Vc<'a> {
             Block(stmts, tail) => self.block(stmts, tail.as_deref()),
             Unary(op, x) => {
                 let t = self.expr(x)?;
+                if self.checked.type_at(x.span) == Some(&Ty::F64) && op == "-" {
+                    return Ok(self.define(format!("(fp.neg {t})"), Sort::F64));
+                }
                 if op == "!" {
                     Ok(self.define(format!("(not {t})"), Sort::Bool))
                 } else {
@@ -479,6 +561,9 @@ impl<'a> Vc<'a> {
                     return Ok(self.define(format!("({op} {a} {b})"), Sort::Bool));
                 }
                 let b = self.expr(r)?;
+                if self.checked.type_at(l.span) == Some(&Ty::F64) {
+                    return self.float(op, &a, &b, e.span);
+                }
                 let op = match op.as_str() {
                     "==" => "=",
                     "!=" => "distinct",
@@ -508,6 +593,14 @@ impl<'a> Vc<'a> {
                 } else {
                     Ok(self.define(format!("(= {} 0)", array.len), Sort::Bool))
                 }
+            }
+            Method(base, name, args)
+                if name.text == "is_finite"
+                    && args.is_empty()
+                    && self.checked.type_at(base.span) == Some(&Ty::F64) =>
+            {
+                let t = self.expr(base)?;
+                Ok(self.define(finite(&t), Sort::Bool))
             }
             Struct(_, fields) => self.record(e.span, fields),
             Match(base, arms) => self.alternatives(e.span, base, arms),

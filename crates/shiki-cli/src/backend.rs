@@ -79,6 +79,7 @@ fn supported_compiler(version: &str) -> bool {
                 | "1.16.0-dev"
                 | "1.17.0-dev"
                 | "1.18.0-dev"
+                | "1.21.0-dev"
         )
     {
         return true;
@@ -334,7 +335,7 @@ fn abi_three_includes_preceding_development_builds_only() {
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     // Milestones batched into the same build do not create new ABI records.
     for minor in 0..current.minor {
-        let published = matches!(minor, 0..=18);
+        let published = matches!(minor, 0..=18 | 21);
         assert_eq!(
             supported_compiler(&format!("1.{minor}.0-dev")),
             published,

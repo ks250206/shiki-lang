@@ -199,26 +199,22 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
 /// A full-column-rank M×N system maps M or M×P to N or N×P.
 /// The result never has more elements than the right-hand side.
 pub(crate) fn linear_system(a: &Ty, name: &str, b: &Ty) -> Option<Ty> {
-    let (Ty::Numeric(Numeric::Tensor(dt, shape)), Ty::Numeric(Numeric::Tensor(right_dt, rhs))) =
-        (a, b)
-    else {
-        return None;
-    };
-    let &[m, n] = shape.as_slice() else {
+    let (dt, shape) = a.shape()?;
+    let (right_dt, mut rhs) = b.shape()?;
+    let [m, n] = shape.as_slice() else {
         return None;
     };
     let valid = match name {
         "solve" => m == n,
-        "least_squares" => m >= n,
+        "least_squares" => m == n || matches!((m,n), (Ty::Nat(x),Ty::Nat(y)) if x>=y),
         _ => false,
     };
-    if !valid || dt != right_dt || !matches!(rhs.len(), 1 | 2) || rhs[0] != m {
+    if !valid || dt != right_dt || !matches!(rhs.len(), 1 | 2) || &rhs[0] != m {
         return None;
     }
-    let mut out = rhs.clone();
-    out[0] = n;
+    rhs[0] = n.clone();
     Some(Ty::Result(
-        Box::new(Ty::Numeric(Numeric::Tensor(*dt, out))),
+        Box::new(Ty::tensor(dt, rhs)),
         Box::new(Ty::String),
     ))
 }
@@ -239,16 +235,21 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Fixed(_), "to_int") => (vec![], Ty::Option(Box::new(Int))),
         (Ty::F64, "sqrt" | "abs" | "sin" | "cos" | "exp" | "ln" | "tanh" | "stop_gradient")
         | (Int, "to_f64") => (vec![], Ty::F64),
+        (Ty::Shape(dt, shape), "add_bias") if shape.len() == 2 => {
+            (vec![Ty::tensor(*dt, vec![shape[1].clone()])], ty.clone())
+        }
         (Ty::Numeric(Numeric::Tensor(dt, shape)), "add_bias") if shape.len() == 2 => (
             vec![Ty::Numeric(Numeric::Tensor(*dt, vec![shape[1]]))],
             ty.clone(),
         ),
-        (Ty::Numeric(Numeric::Tensor(..)), "stop_gradient" | "tanh" | "relu") => {
+        (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "stop_gradient" | "tanh" | "relu") => {
             (vec![], ty.clone())
         }
         (_, "grad" | "value_and_grad" | "hvp") | (Ty::F64, "second_derivative")
-            if matches!(ty, Ty::F64 | Ty::Numeric(Numeric::Tensor(..)))
-                || matches!(ty, Array(t) if **t == Ty::F64) =>
+            if matches!(
+                ty,
+                Ty::F64 | Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..)
+            ) || matches!(ty, Array(t) if **t == Ty::F64) =>
         {
             let loss = Function(vec![ty.clone()], Box::new(Ty::F64));
             let result = if name != "value_and_grad" {

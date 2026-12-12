@@ -6,6 +6,8 @@ mod assist;
 mod backend;
 #[cfg(not(target_family = "wasm"))]
 mod compat;
+#[cfg(not(target_family = "wasm"))]
+mod development;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
@@ -93,11 +95,21 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki check [file.shiki|directory] [--all] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
+       shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked
+       shiki <check|prove> [file.shiki|directory] --profile verified|strict
+                 [--emit-certificate | --certificate FILE]
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu|js]
        shiki science [--seed N] [--target cpu|gpu] [--format json]
+       shiki lint [file.shiki|directory] [--fix] [--format json]
+       shiki doc [file.shiki|directory] [--format json]
+       shiki bench [file.shiki|directory] [--iterations N] [--format json]
+       shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
+       shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
+       shiki explain CODE [--format json]
+       shiki update [directory] [--registry DIR]
        shiki new <directory> [--lib]
        shiki init [directory] [--lib]
        shiki add <alias> --path <directory>
@@ -134,8 +146,24 @@ struct RunInput {
     stdin: bool,
 }
 
+#[derive(Default)]
+struct ProofOptions {
+    strict: bool,
+    emit: bool,
+    replay: Option<String>,
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
+    #[cfg(not(target_family = "wasm"))]
+    if args.peek().is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "lint" | "doc" | "bench" | "debug" | "fuzz" | "explain"
+        )
+    }) {
+        return development::command(args);
+    }
     #[cfg(not(target_family = "wasm"))]
     if args
         .peek()
@@ -167,7 +195,8 @@ fn main() -> ExitCode {
     let policy_file: Option<String> = None;
     #[cfg(not(target_family = "wasm"))]
     let mut opts = package::Options::default();
-    let mut verified = false;
+    let mut profile = None;
+    let mut proof = ProofOptions::default();
     let mut all = false;
     let (mut target, mut bindings, mut output) = (None, None, None);
     while let Some(arg) = args.next() {
@@ -225,8 +254,21 @@ fn main() -> ExitCode {
                 timeout = Some(ms);
             }
             "--all" if !all => all = true,
-            "--profile" if !verified && args.next().as_deref() == Some("verified") => {
-                verified = true
+            "--profile" if profile.is_none() => {
+                let Some(value) = args
+                    .next()
+                    .filter(|s| matches!(s.as_str(), "typed" | "checked" | "verified" | "strict"))
+                else {
+                    return usage();
+                };
+                profile = Some(value);
+            }
+            "--emit-certificate" if !proof.emit && proof.replay.is_none() => proof.emit = true,
+            "--certificate" if !proof.emit && proof.replay.is_none() => {
+                let Some(path) = args.next().filter(|p| !p.starts_with('-')) else {
+                    return usage();
+                };
+                proof.replay = Some(path);
             }
             "--target" if target.is_none() => {
                 let Some(t) = args.next() else { return usage() };
@@ -279,6 +321,10 @@ fn main() -> ExitCode {
         return usage();
     }
     #[cfg(not(target_family = "wasm"))]
+    if positional.first().is_some_and(|cmd| cmd == "update") {
+        positional[0] = "lock".into();
+    }
+    #[cfg(not(target_family = "wasm"))]
     let project_only = {
         let flags = opts.offline || opts.locked || opts.registry.is_some();
         if flags
@@ -301,16 +347,34 @@ fn main() -> ExitCode {
         }
         flags
     };
+    // Both typed and checked retain executable contracts. Only the proof
+    // profiles dispatch to the verifier and require a solver for SMT goals.
+    let verified = matches!(profile.as_deref(), Some("strict" | "verified"));
+    proof.strict = profile.as_deref() == Some("strict");
+    if profile.is_some()
+        && !verified
+        && !matches!(
+            positional.first().map(String::as_str),
+            Some("check" | "run" | "test" | "build")
+        )
+    {
+        return usage();
+    }
     if all && (verified || positional.first().is_none_or(|cmd| cmd != "check")) {
         return usage();
     }
     if verified {
-        if positional.first().is_none_or(|c| c != "check") {
+        if positional
+            .first()
+            .is_none_or(|c| c != "check" && c != "prove")
+        {
             return usage();
         }
         positional[0] = "prove".into();
     }
-    if timeout.is_some() && positional.first().is_none_or(|c| c != "prove") {
+    if (timeout.is_some() || proof.emit || proof.replay.is_some())
+        && positional.first().is_none_or(|c| c != "prove")
+    {
         return usage();
     }
     #[cfg(not(target_family = "wasm"))]
@@ -449,7 +513,13 @@ fn main() -> ExitCode {
         &mut sources,
         json,
         (target.as_deref(), bindings.as_deref(), output.as_deref()),
-        (timeout.unwrap_or(5000), policy_file.as_deref(), input, all),
+        (
+            timeout.unwrap_or(5000),
+            policy_file.as_deref(),
+            input,
+            all,
+            proof,
+        ),
     ) {
         Ok(code) => code,
         Err(d) => {
@@ -534,20 +604,17 @@ fn collect_diagnostics(
     }
 }
 
-fn execute(
-    cmd: &str,
-    project: &Project,
-    sources: &mut Vec<(String, String)>,
-    json: bool,
-    (target, bindings, output): (Option<&str>, Option<&str>, Option<&str>),
-    (timeout, policy_file, input, all): (u32, Option<&str>, RunInput, bool),
-) -> Fallible<ExitCode> {
-    #[cfg(not(target_family = "wasm"))]
-    let _recording = (cmd == "profile").then(allocations::start);
-    #[cfg(not(target_family = "wasm"))]
-    let start = allocations::Sample::now();
+fn load(project: &Project, sources: &mut Vec<(String, String)>) -> Fallible<shiki_syntax::Program> {
     let source = fs::read_to_string(&project.entry)
         .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+    load_source(project, sources, source)
+}
+
+fn load_source(
+    project: &Project,
+    sources: &mut Vec<(String, String)>,
+    source: String,
+) -> Fallible<shiki_syntax::Program> {
     let result = shiki_syntax::load_package(
         &source,
         |from, name| project.resolve(from, name),
@@ -560,6 +627,22 @@ fn execute(
         },
     );
     sources[0].1 = source;
+    result
+}
+
+fn execute(
+    cmd: &str,
+    project: &Project,
+    sources: &mut Vec<(String, String)>,
+    json: bool,
+    (target, bindings, output): (Option<&str>, Option<&str>, Option<&str>),
+    (timeout, policy_file, input, all, proof): (u32, Option<&str>, RunInput, bool, ProofOptions),
+) -> Fallible<ExitCode> {
+    #[cfg(not(target_family = "wasm"))]
+    let _recording = (cmd == "profile").then(allocations::start);
+    #[cfg(not(target_family = "wasm"))]
+    let start = allocations::Sample::now();
+    let result = load(project, sources);
     if all {
         let mut status = ExitCode::SUCCESS;
         for d in collect_diagnostics(result, sources) {
@@ -576,14 +659,16 @@ fn execute(
     let checked_at = allocations::Sample::now();
     if cmd == "prove" {
         #[cfg(not(target_family = "wasm"))]
-        return Ok(if prove::run(&program, &checked, timeout, json) {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
+        return Ok(
+            if prove::run(&program, &checked, timeout, json, &proof, sources) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            },
+        );
         #[cfg(target_family = "wasm")]
         {
-            let _ = timeout;
+            let _ = (timeout, proof);
             return Err(Diagnostic::new(
                 "SHK-B001",
                 Span::default(),

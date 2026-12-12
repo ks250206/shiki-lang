@@ -1,0 +1,23 @@
+import std.data as data
+import std.columnar as col
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem, Process } {
+  let args = (await Cli.args())?
+  let python = args.get(0).ok_or("expected Python executable")?
+  let script = args.get(1).ok_or("expected columnar.py path")?
+  let bridge = col.Bridge { python: python, script: script }
+  let samples = data.frame([
+      data.Strings(data.series("station", ["海", "山", "海"])),
+      data.Ints(data.series("id", [1, 2, 3])),
+      data.Floats(data.nullable("temp", [Some(12.0), None, Some(18.0)])),
+      data.Bools(data.series("checked", [true, false, true])),
+    ])?
+  (await col.write(bridge, samples, "first.json", "samples.arrow"))?
+  let from_arrow = (await col.read(bridge, "samples.arrow"))?
+  assert samples == from_arrow
+  (await col.write(bridge, from_arrow, "second.json", "samples.parquet"))?
+  let from_parquet = (await col.read(bridge, "samples.parquet"))?
+  assert samples == from_parquet
+  println(data.floats(from_parquet, "temp")?.values)
+  Ok(())
+}

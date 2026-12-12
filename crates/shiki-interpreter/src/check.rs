@@ -39,6 +39,14 @@ impl Checked<'_> {
         Some((span, definition, ty))
     }
 
+    /// Declaration and use sites, including shadowed locals. Editors can
+    /// compare these pairs after an edit to detect accidental capture.
+    pub fn resolved_bindings(&self) -> impl Iterator<Item = (Span, Span)> + '_ {
+        self.definitions
+            .iter()
+            .map(|(&site, &target)| (site, target))
+    }
+
     pub fn references(&self, decl: Span) -> Vec<Span> {
         let mut refs: Vec<_> = self
             .definitions
@@ -209,7 +217,7 @@ fn infer_program<'a>(
                 definitions: &mut definitions,
                 globals: &globals,
                 result: sig.result.clone(),
-                generics: &f.generics,
+                scope: TypeScope::signature(sig),
                 bounds: &f.bounds,
                 closures: vec![],
                 captures: &mut captures,
@@ -250,6 +258,16 @@ fn infer_program<'a>(
             checker.locals.pop();
             checker.contract = f.name.text.ends_with("@try_from");
             checker.expect(&f.body, &sig.result)?;
+            checker.inf.solve_items(&globals)?;
+            for (param, span) in &checker.inf.constants {
+                if !matches!(checker.inf.resolve(param), Ty::Nat(_) | Ty::ConstParam(_)) {
+                    return Err(Diagnostic::new(
+                        "SHK-T003",
+                        *span,
+                        "cannot infer const argument",
+                    ));
+                }
+            }
             // Function values can be constrained by a later call or annotation.
             for (ty, bound, span) in &checker.inf.obligations {
                 let ty = checker.inf.resolve(ty);
@@ -293,6 +311,7 @@ fn infer_program<'a>(
                         format!("cannot infer {ty}; add a type annotation"),
                     ));
                 }
+                ty.check_shapes(span)?;
                 globals.storage(&ty, span)?;
                 types.insert(span, ty);
             }
@@ -340,7 +359,7 @@ struct Checker<'a> {
     recovery: &'a Recovery,
     globals: &'a Globals<'a>,
     result: Ty,
-    generics: &'a [Name],
+    scope: TypeScope<'a>,
     bounds: &'a [(Name, Name)],
     closures: Vec<(Span, usize)>,
     captures: &'a mut HashMap<Span, HashSet<String>>,
@@ -481,7 +500,7 @@ impl Checker<'_> {
             let ty = match stmt {
                 Statement::Bind(pattern, annotation, value) => {
                     let ty = if let Some(t) = annotation {
-                        let expected = self.globals.ty(t, self.generics)?;
+                        let expected = self.globals.ty(t, self.scope)?;
                         self.expect(value, &expected)?
                     } else {
                         self.expr(value)?
@@ -497,7 +516,7 @@ impl Checker<'_> {
                     value,
                 } => {
                     if let Some(t) = annotation {
-                        let expected = self.globals.ty(t, self.generics)?;
+                        let expected = self.globals.ty(t, self.scope)?;
                         let actual = self.expect(value, &expected)?;
                         self.bind(name, expected, *mutable);
                         actual
@@ -607,26 +626,42 @@ impl Checker<'_> {
         }
         let ints = || Ty::Array(Box::new(Int));
         let (effect, params, result) = match n.text.as_str() {
-            "Task.join" if group => {
+            "Task.join" | "Task.select" if group => {
                 if !(2..=MAX_TASKS).contains(&args.len()) {
                     return Err(Diagnostic::new(
                         "SHK-T002",
                         n.span,
-                        format!("Task.join expects 2 to {MAX_TASKS} tasks"),
+                        format!("{} expects 2 to {MAX_TASKS} tasks", n.text),
                     ));
                 }
-                let mut t = self.task(&args[0], false)?;
+                let guarded = |e: &Expr| matches!(&e.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
+                let mut t = self.task(&args[0], guarded(&args[0]))?;
                 for arg in &args[1..] {
-                    let next = self.task(arg, false)?;
+                    let next = self.task(arg, guarded(arg))?;
                     t = self.join(t, next, arg.span)?;
                 }
-                return Ok(Ty::Array(Box::new(t)));
+                return Ok(if n.text == "Task.select" {
+                    Ty::Named(TUPLE.into(), vec![Int, t])
+                } else {
+                    Ty::Array(Box::new(t))
+                });
+            }
+            "Mutex.with" | "Semaphore.with" if group => {
+                arity(n, 2, args.len())?;
+                self.expect(
+                    &args[0],
+                    &Ty::Resource(if n.text == "Mutex.with" {
+                        "Mutex"
+                    } else {
+                        "Semaphore"
+                    }),
+                )?;
+                return Ok(fallible(self.task(&args[1], false)?));
             }
             "Task.timeout" if group => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
-                let join =
-                    matches!(&args[1].kind, ExprKind::Call(name, _) if name.text == "Task.join");
+                let join = matches!(&args[1].kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
             "Ai.generate" | "Rpc.call" | "Sql.query" => {
@@ -648,6 +683,38 @@ impl Checker<'_> {
             }
             "Clock.now_millis" | "Clock.monotonic_nanos" => ("Clock", vec![], Int),
             "Task.sleep" => ("Clock", vec![Int], Ty::Unit),
+            "Channel.new" => ("Async", vec![Int], Ty::Resource("Channel")),
+            "Channel.send" => ("Async", vec![Ty::Resource("Channel"), Str], Ty::Unit),
+            "Channel.recv" => (
+                "Async",
+                vec![Ty::Resource("Channel")],
+                Ty::Option(Box::new(Str)),
+            ),
+            "Channel.select" => (
+                "Async",
+                vec![Ty::Array(Box::new(Ty::Resource("Channel")))],
+                Ty::Named(TUPLE.into(), vec![Int, Ty::Option(Box::new(Str))]),
+            ),
+            "Channel.close" => ("Async", vec![Ty::Resource("Channel")], Ty::Unit),
+            "Mutex.new" => ("Async", vec![], Ty::Resource("Mutex")),
+            "Semaphore.new" => ("Async", vec![Int], Ty::Resource("Semaphore")),
+            "Atomic.new" => ("Async", vec![Int], Ty::Resource("Atomic")),
+            "Atomic.load" => ("Async", vec![Ty::Resource("Atomic")], Int),
+            "Atomic.fetch_add" => ("Async", vec![Ty::Resource("Atomic"), Int], Int),
+            "Atomic.compare_exchange" => {
+                ("Async", vec![Ty::Resource("Atomic"), Int, Int], Ty::Bool)
+            }
+            "Dns.resolve" => ("Network", vec![Str, Int], Ty::Array(Box::new(Str))),
+            "Https.get" => ("Network", vec![Str, Str, Str], Str),
+            "Http.serve_once" => (
+                "Network",
+                vec![Str, Ty::Function(vec![Str, Str, Str], Box::new(Str))],
+                Ty::Unit,
+            ),
+            "Tcp.connect" => ("Network", vec![Str], Ty::Resource("TcpStream")),
+            "Tcp.read" => ("Network", vec![Ty::Resource("TcpStream"), Int], ints()),
+            "Tcp.write" => ("Network", vec![Ty::Resource("TcpStream"), ints()], Ty::Unit),
+            "Tcp.close" => ("Network", vec![Ty::Resource("TcpStream")], Ty::Unit),
             "Http.get" => ("Network", vec![Str, Str], Str),
             "Tcp.exchange" => ("Network", vec![Str, Str], Str),
             "WebSocket.exchange" => ("Network", vec![Str, Str, Str], Str),
@@ -659,6 +726,8 @@ impl Checker<'_> {
             "Fs.write_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
+            "Env.get" => ("Environment", vec![Str], Ty::Option(Box::new(Str))),
+            "Uuid.v4" => ("Random", vec![], Str),
             "Cli.args" => ("Console", vec![], Ty::Array(Box::new(Str))),
             "Cli.stdin" => ("Console", vec![], Str),
             "Cli.stderr" => ("Console", vec![Str], Ty::Unit),
@@ -685,7 +754,8 @@ impl Checker<'_> {
         let explicit = name
             .type_args
             .iter()
-            .map(|t| self.globals.ty(t, self.generics))
+            .zip(&sig.function.generics)
+            .map(|(t, param)| self.globals.argument(t, param.constant, self.scope))
             .collect::<Fallible<Vec<_>>>()?;
         Ok(sig.instantiate(&mut self.inf, name.span, &explicit))
     }
@@ -705,11 +775,8 @@ impl Checker<'_> {
             return self.apply(name, ty, args);
         }
         if let Some((params, output)) = crate::standard::signature(&name.text) {
-            self.runtime.insert(if name.text.starts_with("Calendar.") {
-                "calendar"
-            } else {
-                "raster"
-            });
+            self.runtime
+                .insert(crate::standard::runtime(&name.text).unwrap());
             let result = Ty::Result(Box::new(output), Box::new(Ty::String));
             return self.apply(name, Ty::Function(params, Box::new(result)), args);
         }
@@ -772,7 +839,7 @@ impl Checker<'_> {
                 return Err(Diagnostic::new(
                     "SHK-E002",
                     name.span,
-                    "consume async calls directly with await or Task.join/timeout",
+                    "consume async calls directly with await or a scoped task operation",
                 ));
             }
             for effect in &sig.function.effects {
@@ -811,11 +878,10 @@ impl Checker<'_> {
         for (arg, param) in args.iter().zip(params) {
             diverges |= self.expect(arg, &param)? == Ty::Never;
         }
-        Ok(if diverges {
-            Ty::Never
-        } else {
-            self.inf.resolve(&result)
-        })
+        self.inf.solve_items(self.globals)?;
+        let result = self.inf.resolve(&result);
+        result.check_shapes(name.span)?;
+        Ok(if diverges { Ty::Never } else { result })
     }
 
     fn field_type(&self, owner: &Ty, field: &Name) -> Fallible<Ty> {
@@ -882,7 +948,7 @@ impl Checker<'_> {
                         format!("ambiguous method '{}' in trait bounds", name.text),
                     ));
                 }
-                first.map(|req| (req.for_receiver(&ty), &req.effects))
+                first.map(|req| (req.for_receiver(&ty, None), &req.effects))
             }
             _ => None,
         };
@@ -898,7 +964,7 @@ impl Checker<'_> {
         {
             return self.apply(name, self.field_type(&ty, name)?, args);
         }
-        if matches!(ty, Ty::Numeric(Numeric::Tensor(..)))
+        if matches!(ty, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..))
             && matches!(name.text.as_str(), "solve" | "least_squares")
         {
             arity(name, 1, args.len())?;
@@ -911,22 +977,20 @@ impl Checker<'_> {
                 )
             });
         }
-        if let Ty::Numeric(Numeric::Tensor(dtype, shape)) = &ty
-            && name.text == "matmul"
+        if name.text == "matmul"
+            && let Some((dtype, shape)) = ty.shape()
         {
             arity(name, 1, args.len())?;
             let other = self.expr(&args[0])?;
-            if let Ty::Numeric(Numeric::Tensor(dt, right)) = &other
+            if let Some((dt, right)) = other.shape()
                 && dtype == dt
                 && shape.len() == 2
                 && right.len() == 2
                 && shape[1] == right[0]
             {
-                return Ok(Ty::Numeric(Numeric::tensor(
-                    *dtype,
-                    vec![shape[0], right[1]],
-                    name.span,
-                )?));
+                let result = Ty::tensor(dtype, vec![shape[0].clone(), right[1].clone()]);
+                result.check_shapes(name.span)?;
+                return Ok(result);
             }
             return Err(Diagnostic::new(
                 "SHK-T009",
@@ -952,9 +1016,18 @@ impl Checker<'_> {
             (Ty::Numeric(Numeric::Complex(_)), "arg") => (vec![], Ty::F64),
             (Ty::Numeric(Numeric::Complex(_)), "conj")
             | (Ty::Numeric(Numeric::Quantity(_)), "abs") => (vec![], ty.clone()),
-            (Ty::Numeric(Numeric::Tensor(..)), "data") => (vec![], Array(Box::new(Ty::F64))),
-            (Ty::Numeric(Numeric::Tensor(..)), "shape") => (vec![], Array(Box::new(Int))),
-            (Ty::Numeric(Numeric::Tensor(..)), "mean" | "sum") => (vec![], Ty::F64),
+            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "data") => {
+                (vec![], Array(Box::new(Ty::F64)))
+            }
+            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "shape") => {
+                (vec![], Array(Box::new(Int)))
+            }
+            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "mean" | "sum") => (vec![], Ty::F64),
+            (Ty::Shape(_, shape), "to_csv") if shape.len() == 2 => (vec![], Ty::String),
+            (Ty::Shape(dt, shape), "transpose") if shape.len() == 2 => (
+                vec![],
+                Ty::tensor(*dt, vec![shape[1].clone(), shape[0].clone()]),
+            ),
             (Ty::Numeric(Numeric::Tensor(_, shape)), "to_csv") if shape.len() == 2 => {
                 (vec![], Ty::String)
             }
@@ -978,12 +1051,12 @@ impl Checker<'_> {
         let mut params = vec![];
         for (name, t) in &c.params {
             unique(&mut names, name)?;
-            let ty = self.globals.ty(t, self.generics)?;
+            let ty = self.globals.ty(t, self.scope)?;
             self.bind(name, ty.clone(), false);
             params.push(ty);
         }
         let expected = match &c.result {
-            Some(t) => self.globals.ty(t, self.generics)?,
+            Some(t) => self.globals.ty(t, self.scope)?,
             None => self.inf.fresh(),
         };
         let result = std::mem::replace(&mut self.result, expected.clone());
@@ -1076,8 +1149,8 @@ impl Checker<'_> {
             "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
             "+" if ty == Ty::String => ty,
-            "+" | "-" if matches!(ty, Ty::Numeric(_)) => ty,
-            "*" | "/" if matches!(ty, Ty::Numeric(Numeric::Tensor(..))) => ty,
+            "+" | "-" if matches!(ty, Ty::Numeric(_) | Ty::Shape(..)) => ty,
+            "*" | "/" if matches!(ty, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..)) => ty,
             "+" | "-" | "*" | "/" | "%" if ty.numeric() => ty,
             _ => return Err(invalid(left.span, op, &ty)),
         };
@@ -1241,7 +1314,7 @@ impl Checker<'_> {
                 } else {
                     self.globals.ty(
                         &Type::Named(n.name.clone(), n.type_args.clone()),
-                        self.generics,
+                        self.scope,
                     )?
                 };
                 for (field, value) in fields {

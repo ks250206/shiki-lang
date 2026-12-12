@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.21.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[1.32.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {
@@ -74,7 +74,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 - `experimental` は試験実装です。API と挙動は変更されることがあります。
 - `partial` は要件の一部を満たし、未達の条件を表に記載した機能です。
 - `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
-- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.18.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.18.0-dev.json) に対象のハッシュを記録しています。
+- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.32.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.32.0-dev.json) に対象のハッシュを記録しています。
 
 <!-- capabilities:start -->
 | 機能 | 状態 | 対象範囲 | 検証内容または残る課題 |
@@ -122,17 +122,17 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.19 ES Modules・BigInt による検査付き整数演算・ソースマップ | Node.js で結果・トラップ・ソース位置を照合 |
 | [TypeScript 連携](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm パッケージ・型宣言・同期コールバック・Promise の公開 | ローカルで導入し利用側を型検査して実行 |
 | [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | v1.21 WIT・純粋関数のコンポーネント・ブラウザ向けライブラリ | Wasmtime と JavaScript で生成物とエラー処理を検査 |
-| [型の拡張](SPECIFICATION.md) | `planned` | v1.22 型エイリアス・関連型・定数ジェネリクス | 型の具体化と次元不一致の拒否を確認 |
-| [並行処理と同期](SPECIFICATION.md) | `planned` | v1.23 チャネル・select・同期プリミティブ | 転送・待機・取り消しを検査 |
-| [Web サーバー](SPECIFICATION.md) | `planned` | v1.24 HTTP サーバー・TLS・DNS・ストリーム | ループバックと接続拒否を検査 |
-| [汎用ライブラリ](SPECIFICATION.md) | `planned` | v1.25 正規表現・UUID・ハッシュ・バイト列・環境変数 | 既知の値と権限拒否を検査 |
-| [高精度数値計算](SPECIFICATION.md) | `planned` | v1.26 多倍長整数・有理数・十進数・区間演算 | 丸めと区間の包含を検査 |
-| [動的形状の配列](SPECIFICATION.md) | `planned` | v1.27 ブロードキャスト・ビュー・ストライド | 各要素と不正な形状の拒否を確認 |
-| [表形式のデータ](SPECIFICATION.md) | `planned` | v1.28 DataFrame・Series・Arrow・Parquet | 他の実装でファイルを往復 |
+| [型の拡張](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 透過的な型別名・関連型・Nat による定数次元 | 別名の展開・関連型の解決・行列の次元不一致を検査 |
+| [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.23 ネイティブ解釈で文字列チャネル・select・Mutex・Semaphore・Int の原子操作 | 中止時の資源解放と加算の範囲を検査 |
+| [Web サーバー](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.24 ループバック HTTP/1.1 の単発待受・HTTPS GET・DNS・TCP ストリーム | 証明書・接続先の権限・時間切れからの復帰を検査 |
+| [汎用ライブラリ](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.25 正規表現・UUID・SHA-2・バイト列・許可した環境変数の取得 | 既知の値・入力上限・権限拒否を検査 |
+| [高精度数値計算](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 サイズ上限付き多倍長整数・有理数・十進数・外向き丸めの F64 区間 | 負の中間値の丸め・非正規数の包含・ゼロを含む区間の除算を検査 |
+| [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.27 CPU 上の F64 配列・ブロードキャスト・ストライド付き読み取り専用ビュー | 形状変更・負のステップ・不正な形状の組を検査 |
+| [表形式のデータ](crates/shiki-cli/tests/data_science.rs) | `supported` | v1.28 欠損付き Series・即時評価の DataFrame・許可した PyArrow プロセスでの IPC と Parquet | 欠損を含む Arrow と Parquet の実ファイルを往復 |
 | [Python・Rust 連携](crates/shiki-cli/tests/interop.rs) | `supported` | v1.29 バインディング生成と固定形状 F32・F64 の CPU DLPack | NumPy・Rust で配置・寿命・要素型を検査 |
-| [AI 推論](SPECIFICATION.md) | `planned` | v1.30 トークン化・Safetensors・Attention・推論 | 小型モデルの結果と不正な重みの拒否を確認 |
-| [厳格な検証](SPECIFICATION.md) | `planned` | v1.31 strict・証明書・依存型・浮動小数点検証 | 反例と証明書の変更を検査 |
-| [開発ツールの拡張](SPECIFICATION.md) | `planned` | v1.32 lint・doc・bench・debug・エディター連携 | CLI の報告と LSP の要求を検査 |
+| [AI 推論](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 最長一致のトークン化・Safetensors・単一ヘッドの因果 Attention・CPU 推論 | 注意重み・推論結果・不正なモデルの拒否を検査 |
+| [厳格な検証](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 純粋な部分言語の strict・Z3 証明書の再検査・行列の証明・IEEE 754 倍精度 | 反例・軸の置換・証明書の改変を検査 |
+| [開発ツールの拡張](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 lint・API 文書・計測・デバッグ・パーサー検査・診断の解説・依存更新・LSP 拡張 | CLI の出力・ステップ実行・依存の更新とエディター操作を検査 |
 | [制御構文の拡張](SPECIFICATION.md) | `planned` | §2 ジェネレーター・yield・defer | 中断時の解放順を定義 |
 | [メタプログラミング](SPECIFICATION.md) | `planned` | §2 コンパイル時評価とマクロ | 展開の上限と副作用の隔離を定義 |
 | [汎用の循環参照回収](SPECIFICATION.md) | `planned` | §5 ランタイムと FFI をまたぐ循環参照 | ルート・固定・解放規則を定義 |

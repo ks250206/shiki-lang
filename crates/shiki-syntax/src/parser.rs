@@ -50,10 +50,12 @@ pub const EFFECTS: &[&str] = &[
     "Clock",
     "Console",
     "Database",
+    "Environment",
     "FileSystem",
     "LLM",
     "Network",
     "Process",
+    "Random",
     "Unsafe",
 ];
 
@@ -209,6 +211,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
     }
     let mut functions = vec![];
     let mut proofs = vec![];
+    let mut aliases = vec![];
     let mut structs = vec![];
     let mut enums = vec![];
     while !p.at("") {
@@ -237,6 +240,17 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
             } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
                 proofs.push(p.theorem()?);
                 p.finish(mark, "Theorem")?;
+            } else if !test && p.eat("type") {
+                let mut name = p.name()?;
+                name.public = public;
+                let generics = p.type_parameters()?;
+                p.expect("=")?;
+                aliases.push(TypeAlias {
+                    name,
+                    generics,
+                    target: p.ty()?,
+                });
+                p.finish(mark, "TypeAlias")?;
             } else if !test && p.eat("newtype") {
                 let mut name = p.name()?;
                 name.public = public;
@@ -330,12 +344,23 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 let mut name = p.name()?;
                 name.public = public;
                 p.open_block()?;
-                let methods = p.members(|p| {
-                    p.expect("fn")?;
-                    let name = p.name()?;
-                    p.prototype(name)
+                let mut methods = vec![];
+                let mut associated = vec![];
+                p.members(|p| {
+                    if p.eat("type") {
+                        associated.push(p.name()?);
+                    } else {
+                        p.expect("fn")?;
+                        let name = p.name()?;
+                        methods.push(p.prototype(name)?);
+                    }
+                    Ok(())
                 })?;
-                traits.push(Trait { name, methods });
+                traits.push(Trait {
+                    name,
+                    methods,
+                    associated,
+                });
                 p.finish(mark, "Trait")?;
             } else if !test && !public && p.eat("impl") {
                 let mut bounds = vec![];
@@ -346,7 +371,14 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 } else {
                     (None, first)
                 };
-                let arguments = p.type_parameters()?;
+                let arguments = if p.eat("[") {
+                    if p.at("]") {
+                        return p.error("expected receiver argument");
+                    }
+                    p.list("]", Parser::name)?
+                } else {
+                    vec![]
+                };
                 if !generics
                     .iter()
                     .map(|n| &n.text)
@@ -361,8 +393,19 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 p.self_type = Some((target.text.clone(), generics.clone()));
                 p.open_block()?;
                 let mut methods = vec![];
+                let mut associated = vec![];
                 while !p.eat("}") {
                     let mark = p.mark();
+                    if p.eat("type") {
+                        let item = p.name()?;
+                        p.expect("=")?;
+                        associated.push((item, p.ty()?));
+                        p.finish(mark, "AssociatedType")?;
+                        if !p.separators() && !p.at("}") {
+                            return p.error("expected separator after associated type");
+                        }
+                        continue;
+                    }
                     let public = p.eat("pub");
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
@@ -385,6 +428,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                     bounds,
                     target,
                     interface,
+                    associated,
                     methods,
                 });
                 p.finish(mark, "Impl")?;
@@ -399,6 +443,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
         imports,
+        aliases,
         traits,
         impls,
         functions,
@@ -412,7 +457,7 @@ struct Parser<'a> {
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
     aliases: std::collections::HashSet<String>,
-    self_type: Option<(String, Vec<Name>)>,
+    self_type: Option<(String, Vec<TypeParam>)>,
     locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
@@ -429,6 +474,7 @@ impl<'a> Parser<'a> {
                 | "async"
                 | "theorem"
                 | "axiom"
+                | "type"
                 | "newtype"
                 | "struct"
                 | "enum"
@@ -654,6 +700,16 @@ impl<'a> Parser<'a> {
                 p.expect(":")?;
                 let ty = if p.eat("Nat") {
                     ProofType::Nat
+                } else if p.at("Matrix") && p.next_text() == "[" {
+                    p.bump();
+                    p.expect("[")?;
+                    p.expect("Nat")?;
+                    p.expect(",")?;
+                    let rows = p.nat_sum()?;
+                    p.expect(",")?;
+                    let cols = p.nat_sum()?;
+                    p.expect("]")?;
+                    ProofType::Matrix(rows, cols)
                 } else if (p.at("Fin") || p.at("Vector")) && p.next_text() == "[" {
                     let vector = p.at("Vector");
                     p.bump();
@@ -725,8 +781,20 @@ impl<'a> Parser<'a> {
                 let name = self.name()?;
                 terms.push(if self.eat("[") {
                     let index = self.name()?;
+                    let atom = if self.eat(",") {
+                        Atom::Cell(name, index, self.name()?)
+                    } else {
+                        Atom::Element(name, index)
+                    };
                     self.expect("]")?;
-                    Atom::Element(name, index)
+                    atom
+                } else if self.at(".") && matches!(self.next_text(), "rows" | "cols") {
+                    self.bump();
+                    let rows = self.at("rows");
+                    self.bump();
+                    self.expect("(")?;
+                    self.expect(")")?;
+                    Atom::Dimension(name, rows)
                 } else if self.eat(".") {
                     self.expect("len")?;
                     self.expect("(")?;
@@ -810,14 +878,23 @@ impl<'a> Parser<'a> {
         self.expect("]")?;
         Numeric::tensor(dtype, shape, owner.span)
     }
-    fn type_parameters(&mut self) -> Fallible<Vec<Name>> {
+    fn type_param(&mut self) -> Fallible<TypeParam> {
+        let constant = self.eat("const");
+        let name = self.name()?;
+        if constant {
+            self.expect(":")?;
+            self.expect("Nat")?;
+        }
+        Ok(TypeParam { name, constant })
+    }
+    fn type_parameters(&mut self) -> Fallible<Vec<TypeParam>> {
         if !self.eat("[") {
             return Ok(vec![]);
         }
         if self.at("]") {
             return self.error("expected a type parameter");
         }
-        self.list("]", Self::name)
+        self.list("]", Self::type_param)
     }
 
     fn tuple(&self, start: usize, len: usize) -> Fallible<Name> {
@@ -840,7 +917,42 @@ impl<'a> Parser<'a> {
             self.finish(mark, "TupleType")?;
             return Ok(Type::Named(self.tuple(start, types.len())?, types));
         }
-        if matches!(self.text(), "Quantity" | "Tensor") && self.next_text() == "[" {
+        if self.token().kind == Kind::Int {
+            let value = self.text().parse::<u32>().map_err(|_| {
+                Diagnostic::new(
+                    "SHK-T002",
+                    self.token().span,
+                    "expected a decimal Nat up to 4294967295",
+                )
+            })?;
+            let span = self.bump().span;
+            self.finish(mark, "NatArgument")?;
+            return Ok(Type::Const(value as usize, span));
+        }
+        if self.at("Tensor") && self.next_text() == "[" {
+            let span = self.bump().span;
+            self.expect("[")?;
+            let scalar = self.name()?;
+            let Some(dtype) = Dtype::named(&scalar.text) else {
+                return self.error("tensor requires F16, BF16, F32 or F64");
+            };
+            self.expect(",")?;
+            let mut dims = vec![];
+            loop {
+                if self.token().kind == Kind::Int {
+                    dims.push(self.nested(Self::ty)?);
+                } else {
+                    dims.push(Type::Named(self.name()?, vec![]));
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect("]")?;
+            self.finish(mark, "Type")?;
+            return Ok(Type::Tensor(dtype, dims, span));
+        }
+        if self.at("Quantity") && self.next_text() == "[" {
             let ty = self.numeric_type()?;
             self.finish(mark, "Type")?;
             return Ok(Type::Numeric(ty));
@@ -856,6 +968,16 @@ impl<'a> Parser<'a> {
             return Ok(ty);
         }
         let mut name = self.path()?;
+        if !name.text.contains('.') && self.eat(".") {
+            let item = self.name()?;
+            name.text.push('.');
+            name.text.push_str(&item.text);
+            name.span.end = item.span.end;
+        }
+        if name.text.contains('.') {
+            self.finish(mark, "Projection")?;
+            return Ok(Type::Projection(name));
+        }
         let args = if name.text == "Self"
             && let Some((target, params)) = &self.self_type
         {
@@ -907,7 +1029,7 @@ impl<'a> Parser<'a> {
             effects,
         })
     }
-    fn generic_parameters(&mut self, bounds: &mut Vec<(Name, Name)>) -> Fallible<Vec<Name>> {
+    fn generic_parameters(&mut self, bounds: &mut Vec<(Name, Name)>) -> Fallible<Vec<TypeParam>> {
         if !self.eat("[") {
             return Ok(vec![]);
         }
@@ -915,10 +1037,10 @@ impl<'a> Parser<'a> {
             return self.error("expected type parameter");
         }
         self.list("]", |p| {
-            let param = p.name()?;
-            if p.eat(":") {
+            let param = p.type_param()?;
+            if !param.constant && p.eat(":") {
                 loop {
-                    bounds.push((param.clone(), p.path()?));
+                    bounds.push((param.name.clone(), p.path()?));
                     if !p.eat("+") {
                         break;
                     }
@@ -1470,7 +1592,28 @@ impl<'a> Parser<'a> {
             return Ok(name);
         }
         if self.at(".")
-            && (matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
+            && (!self.locals.contains(&name.text)
+                && matches!(
+                    name.text.as_str(),
+                    "Channel"
+                        | "Mutex"
+                        | "Semaphore"
+                        | "Atomic"
+                        | "Dns"
+                        | "Https"
+                        | "Env"
+                        | "Uuid"
+                        | "Bytes"
+                        | "Hash"
+                        | "Regex"
+                        | "Safetensors"
+                        | "BigInt"
+                        | "Decimal"
+                        | "Rational"
+                        | "Interval"
+                )
+                && self.next_text().starts_with(char::is_lowercase)
+                || matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")
                 || matches!(
@@ -1568,10 +1711,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn param_types(names: &[Name]) -> Vec<Type> {
+fn param_types(names: &[TypeParam]) -> Vec<Type> {
     names
         .iter()
-        .map(|n| Type::Named(n.clone(), vec![]))
+        .map(|n| Type::Named(n.name.clone(), vec![]))
         .collect()
 }
 
@@ -1581,7 +1724,7 @@ fn param_types(names: &[Name]) -> Vec<Type> {
 // Record literals in user code never receive the Validated node.
 fn checked_record(
     record: &Name,
-    generics: &[Name],
+    generics: &[TypeParam],
     fields: &[(Name, Type)],
     predicate: Expr,
 ) -> Function {
@@ -1723,6 +1866,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
             generics: vec![],
             bounds: vec![],
             interface: None,
+            associated: vec![],
             target: name,
             methods: vec![get],
         },
