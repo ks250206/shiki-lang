@@ -18,8 +18,8 @@ fn main() -> Result[Unit, String] effects { Console } {
   let g = pde.grid2d(n, n, h, h)?
   let square = pde.laplacian2d(g, [zero, zero, zero, zero])?
   let f = pde.sample2d(g, fn(x: F64, y: F64) {
-    2.0 * pi * pi * (pi * x).sin() * (pi * y).sin()
-  })?
+      2.0 * pi * pi * (pi * x).sin() * (pi * y).sin()
+    })?
   let sol = pde.poisson(square, f, 1.0e-11, n * n, sp.Jacobi)?
   let center = pde.index2d(g, mid, mid)?
   println((sol.x[center] - wave[mid] * wave[mid]).abs())

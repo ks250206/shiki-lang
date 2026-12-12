@@ -18,8 +18,8 @@ pub(crate) mod plot;
 mod random;
 mod raster;
 mod safetensors;
-mod webform;
 mod sparse;
+mod webform;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use binary::TextEncoding;

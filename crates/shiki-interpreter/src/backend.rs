@@ -51,7 +51,12 @@ impl Checked<'_> {
         self.runtime
             .iter()
             .copied()
-            .filter(|&name| !matches!(name, "discrete" | "cnn" | "eis" | "inference" | "random" | "crypto" | "webform"))
+            .filter(|&name| {
+                !matches!(
+                    name,
+                    "discrete" | "cnn" | "eis" | "inference" | "random" | "crypto" | "webform"
+                )
+            })
             .collect()
     }
 
