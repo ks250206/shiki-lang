@@ -2,7 +2,7 @@
 //! HTTP values. Connection drivers never store a Shiki closure or a VM.
 use super::{LIMIT, Result, Value, array, int, string, text};
 use hyper::{
-    HeaderMap, Method, Request, Response, Uri,
+    HeaderMap, Request, Response, Uri,
     header::{HOST, HeaderName, HeaderValue},
 };
 use shiki_syntax::{Span, TUPLE};
@@ -101,6 +101,13 @@ fn fields(map: &HeaderMap, body: &[u8]) -> Result<[Value; 2]> {
     ])
 }
 
+fn supported_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+    )
+}
+
 pub(super) fn outgoing(
     authority: &str,
     args: &[Value],
@@ -111,10 +118,7 @@ pub(super) fn outgoing(
         return Err("expected an origin-form HTTP target".into());
     }
     let method = text(&args[0]);
-    if !matches!(
-        method,
-        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-    ) {
+    if !supported_method(method) {
         return Err("unsupported HTTP method".into());
     }
     let target = match scheme {
@@ -139,8 +143,14 @@ pub(super) fn outgoing(
 }
 
 pub(super) fn response_value(response: Response<Vec<u8>>) -> Result<Value> {
+    let status = response.status().as_u16();
+    if !(200..=599).contains(&status)
+        || (matches!(status, 204 | 205 | 304) && !response.body().is_empty())
+    {
+        return Err("invalid HTTP response status or body".into());
+    }
     let [headers, body] = fields(response.headers(), response.body())?;
-    tuple(vec![int(response.status().as_u16().into()), headers, body])
+    tuple(vec![int(status.into()), headers, body])
 }
 
 // Clients and listeners need a reactor which outlives a single await. Only
@@ -498,7 +508,7 @@ async fn dispatch(
         return error(503);
     };
     let (parts, body) = request.into_parts();
-    if parts.method == Method::CONNECT || parts.headers.contains_key("upgrade") {
+    if !supported_method(parts.method.as_str()) || parts.headers.contains_key("upgrade") {
         return error(405);
     }
     if parts.version != hyper::Version::HTTP_2 && parts.uri.authority().is_some() {
