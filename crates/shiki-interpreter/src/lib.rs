@@ -3,6 +3,7 @@ mod affine;
 mod autodiff;
 mod basics;
 mod check;
+mod cli;
 mod codec;
 mod coverage;
 mod cursor;
@@ -37,7 +38,7 @@ mod tensor;
 mod value;
 pub use eval::{Cell, Notebook, Session};
 #[cfg(not(target_family = "wasm"))]
-pub use eval::{Debugger, FunctionStats};
+pub use eval::{CliOutcome, Debugger, FunctionStats};
 
 #[cfg(not(target_family = "wasm"))]
 mod backend;

@@ -20,6 +20,7 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.regex" => Some(include_str!("../std/regex.shiki")),
         "std.process" => Some(include_str!("../std/process.shiki")),
         "std.eventstore" => Some(include_str!("../std/eventstore.shiki")),
+        "std.cli" => Some(include_str!("../std/cli.shiki")),
         "std.env" => Some(include_str!("../std/env.shiki")),
         "std.exact" => Some(include_str!("../std/exact.shiki")),
         "std.time" => Some(include_str!("../std/time.shiki")),
@@ -214,6 +215,14 @@ impl Loader<'_> {
         };
         scope.link(&mut p)?;
         let mut public = Symbols::new();
+        // The concrete return type of cli.parse determines its schema and
+        // whether Environment is required. Export the intrinsic only from the
+        // bundled source, even inside a package with a nonzero package ID.
+        if expected.is_some_and(|(module, _)| module == "std.cli")
+            && Some(source) == standard_module("std.cli")
+        {
+            public.insert("intrinsic:parse".into(), true);
+        }
         for (kind, names) in [
             ("type", scope.types),
             ("value", scope.values),
@@ -278,6 +287,12 @@ impl Scope<'_> {
             if let Some(path) = path {
                 match self.exports[path].get(&format!("{kind}:{name}")) {
                     Some(true) => Ok(qualified(path, name)),
+                    None if kind == "value"
+                        && name == "parse"
+                        && self.exports[path].contains_key("intrinsic:parse") =>
+                    {
+                        Ok("Cli.parse".into())
+                    }
                     Some(false) => Err(Diagnostic::new(
                         "SHK-N004",
                         n.span,

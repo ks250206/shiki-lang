@@ -1,0 +1,29 @@
+module std.cli
+
+pub async fn args() -> Result[Array[String], String] effects { Async, Console } {
+  await Cli.args()
+}
+
+pub async fn read_line() -> Result[Option[String], String] effects { Async, Console } {
+  await Cli.read_line()
+}
+
+pub async fn stderr(text: String) -> Result[Unit, String] effects { Async, Console } {
+  await Cli.stderr(text)
+}
+
+pub async fn is_terminal(stream: String) -> Result[Bool, String] effects { Async, Console } {
+  await Cli.is_terminal(stream)
+}
+
+pub async fn color(text: String, color: String) -> Result[String, String] effects { Async, Console } {
+  await Cli.color(text, color)
+}
+
+pub async fn progress(done: Int, total: Int, label: String) -> Result[Unit, String] effects { Async, Console } {
+  await Cli.progress(done, total, label)
+}
+
+pub async fn exit(code: Int) effects { Async, Console } {
+  await Cli.exit(code)
+}

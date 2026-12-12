@@ -322,6 +322,23 @@ fn declarations(
     while !p.at("") {
         p.item(true, |p| {
             let mark = p.mark();
+            let mut cli = CommandAttrs {
+                about: p.documentation(),
+                ..Default::default()
+            };
+            if p.at("@") && p.next_text() == "command" {
+                p.attributes("command", |p, key| {
+                    match key {
+                        "name" => cli.name = Some(p.attribute_value()?),
+                        "version" => cli.version = Some(p.attribute_value()?),
+                        _ => return p.error("unknown @command attribute"),
+                    }
+                    Ok(())
+                })?;
+                if !(p.at("struct") || p.at("pub") && p.next_text() == "struct") {
+                    return p.error("@command expects a struct");
+                }
+            }
             let test = p.eat("@");
             if test {
                 p.expect("test")?;
@@ -444,7 +461,28 @@ fn declarations(
                 let mut fields = vec![];
                 let mut csv_names = std::collections::BTreeMap::new();
                 while !p.at("}") && !p.at("invariant") {
+                    let mut arg = ArgAttrs {
+                        help: p.documentation(),
+                        ..Default::default()
+                    };
                     let mut public = p.eat("pub");
+                    let annotated = p.at("@") && p.next_text() == "arg";
+                    if annotated {
+                        p.attributes("arg", |p, key| {
+                            match key {
+                                "short" => arg.short = Some(p.attribute_value()?),
+                                "long" => arg.long = Some(p.attribute_value()?),
+                                "default" => arg.default = Some(p.attribute_value()?),
+                                "env" => arg.env = Some(p.attribute_value()?),
+                                "positional" => arg.positional = true,
+                                "count" => arg.count = true,
+                                "subcommand" => arg.subcommand = true,
+                                _ => return p.error("unknown @arg attribute"),
+                            }
+                            Ok(())
+                        })?;
+                        public = public || p.eat("pub");
+                    }
                     let alias = if p.eat("@") {
                         p.expect("csv")?;
                         p.expect("(")?;
@@ -463,6 +501,9 @@ fn declarations(
                         None
                     };
                     let (mut field, ty) = p.parameter()?;
+                    if annotated || !arg.help.is_empty() {
+                        cli.args.insert(field.text.clone(), arg);
+                    }
                     if let Some(label) = alias {
                         csv_names.insert(field.text.clone(), label);
                     }
@@ -493,6 +534,7 @@ fn declarations(
                     generics,
                     fields,
                     csv_names,
+                    cli,
                 });
                 p.finish(mark, "Struct")?;
             } else if !test && (p.at("enum") || p.at("affine")) {
@@ -936,6 +978,60 @@ impl<'a> Parser<'a> {
             text,
             span: self.bump().span,
         })
+    }
+    // Only contiguous full-line doc comments immediately above a declaration.
+    fn documentation(&self) -> String {
+        let mut above = self.tokens[..self.pos].iter().rev().filter(|t| {
+            t.kind != Kind::Trivia
+                || !t
+                    .text(self.source)
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .is_empty()
+        });
+        let mut lines = vec![];
+        if above.next().is_some_and(|t| t.kind == Kind::Newline) {
+            while let Some(text) = above
+                .next()
+                .and_then(|t| t.text(self.source).strip_prefix("///"))
+            {
+                if above.next().is_some_and(|t| t.kind != Kind::Newline) {
+                    break;
+                }
+                lines.push(text.trim());
+            }
+        }
+        lines.reverse();
+        lines.join(" ")
+    }
+    fn attributes(
+        &mut self,
+        name: &str,
+        mut parse: impl FnMut(&mut Self, &str) -> Fallible<()>,
+    ) -> Fallible<()> {
+        self.expect("@")?;
+        self.expect(name)?;
+        self.expect("(")?;
+        let mut seen = std::collections::HashSet::new();
+        self.list(")", |p| {
+            let key = p.name()?;
+            if !seen.insert(key.text.clone()) {
+                return p.error("duplicate attribute");
+            }
+            parse(p, &key.text)
+        })?;
+        self.nl();
+        Ok(())
+    }
+    fn attribute_value(&mut self) -> Fallible<String> {
+        self.expect("=")?;
+        if self.token().kind != Kind::String {
+            return self.error("expected an attribute string");
+        }
+        let Literal::String(value) = lexer::literal(self.bump(), self.source, false)? else {
+            unreachable!()
+        };
+        Ok(value)
     }
     fn theorem(&mut self) -> Fallible<Theorem> {
         let axiom = self.at("axiom");
@@ -2300,6 +2396,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
         csv_names: Default::default(),
+        cli: Default::default(),
     };
     let wrapped = expr(ExprKind::Validated(
         name.clone().into(),

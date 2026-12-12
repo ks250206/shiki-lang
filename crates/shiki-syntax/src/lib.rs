@@ -271,8 +271,29 @@ pub struct Closure {
     pub body: Expr,
 }
 
+#[derive(Debug, Default)]
+pub struct CommandAttrs {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub about: String,
+    pub args: std::collections::BTreeMap<String, ArgAttrs>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArgAttrs {
+    pub short: Option<String>,
+    pub long: Option<String>,
+    pub positional: bool,
+    pub count: bool,
+    pub subcommand: bool,
+    pub default: Option<String>,
+    pub env: Option<String>,
+    pub help: String,
+}
+
 #[derive(Debug)]
 pub struct Struct {
+    pub cli: CommandAttrs,
     pub affine: bool,
     pub generics: Vec<TypeParam>,
     pub name: Name,

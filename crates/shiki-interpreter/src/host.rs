@@ -2,6 +2,7 @@
 use crate::{codec::Shape, value::Value};
 mod ai;
 mod c;
+mod cli;
 mod database;
 mod eventstore;
 mod files;
@@ -50,6 +51,8 @@ pub struct Policy {
     random: bool,
     #[serde(skip)]
     input: Option<String>,
+    #[serde(skip)]
+    cli_input: cli::Input,
     #[serde(skip)]
     stderr: bool,
     #[serde(skip)]
@@ -105,6 +108,7 @@ impl<const D: usize, const M: usize> TryFrom<usize> for Bound<D, M> {
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
+    pub cli_status: Arc<OnceLock<(Span, Option<u8>)>>,
     pub host_timeout: Option<Duration>,
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
@@ -243,6 +247,8 @@ impl Policy {
         stderr: bool,
     ) -> std::result::Result<Self, String> {
         self.arguments = args;
+        self.cli_input = cli::Input::default();
+        self.cli_input.enabled = true;
         if stdin {
             self.input = Some(
                 files::read_text(std::io::stdin().lock(), files::TEXT_LIMIT)
@@ -251,6 +257,22 @@ impl Policy {
         }
         self.stderr = stderr;
         Ok(self)
+    }
+
+    // Never include values (even invalid Unicode) in diagnostics.
+    fn environment_value(&self, key: &str) -> Result<Option<String>> {
+        if !self.environment.iter().any(|name| name == key) {
+            return Err("permission denied: Env.get".into());
+        }
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err("invalid environment variable name".into());
+        }
+        match std::env::var(key) {
+            Ok(s) if s.len() <= LIMIT => Ok(Some(s)),
+            Ok(_) => Err("environment value exceeds 64 KiB".into()),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("environment value is not UTF-8".into()),
+        }
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -352,25 +374,16 @@ impl Policy {
                 return web::list(values);
             }
             "Env.get" => {
-                let key = text(&a[0]);
-                if !self.environment.iter().any(|name| name == key) {
-                    return Err(denied());
-                }
-                // Never include values (even invalid Unicode) in diagnostics.
-                if key.is_empty() || key.contains(['=', '\0']) {
-                    return Err("invalid environment variable name".into());
-                }
-                return match std::env::var(key) {
-                    Ok(s) if s.len() <= LIMIT => {
-                        Value::variant("Some", vec![string(s)], Span::default())
-                    }
-                    Ok(_) => return Err("environment value exceeds 64 KiB".into()),
-                    Err(std::env::VarError::NotPresent) => {
-                        Value::variant("None", vec![], Span::default())
-                    }
-                    Err(_) => return Err("environment value is not UTF-8".into()),
-                }
+                let value = self.environment_value(text(&a[0]))?;
+                return Value::variant(
+                    if value.is_some() { "Some" } else { "None" },
+                    value.map(string).into_iter().collect(),
+                    Span::default(),
+                )
                 .map_err(|d| d.message.into());
+            }
+            "Cli.read_line" | "Cli.is_terminal" | "Cli.color" | "Cli.progress" => {
+                return self.cli_io(ctrl, name, a);
             }
             "Random.bytes" => {
                 if !self.random {

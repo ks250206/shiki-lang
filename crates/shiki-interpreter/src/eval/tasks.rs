@@ -155,6 +155,51 @@ impl Vm<'_> {
                     self.invoke(sig.function, args)?
                 } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {
                     self.substitute(&callee.text, args, t.span)?
+                } else if callee.text == "Cli.parse" {
+                    self.policy.cli_parse(
+                        &self.control,
+                        &self.globals.cli_commands[&callee.span],
+                        self.out,
+                        t.span,
+                    )?
+                } else if callee.text == "Cli.exit" {
+                    let code = u8::try_from(args[0].integer()).map_err(|_| {
+                        Diagnostic::new("SHK-R011", t.span, "exit code must be 0..255")
+                    })?;
+                    return Err(self.control.cli_exit(code, t.span));
+                } else if callee.text == "Task.all" {
+                    let [Value::Array(items, _), limit, Value::NamedFn(worker)] = args.as_slice()
+                    else {
+                        unreachable!("checked Task.all arguments")
+                    };
+                    let limit = usize::try_from(limit.integer())
+                        .ok()
+                        .filter(|n| (1..=crate::check::MAX_TASKS).contains(n))
+                        .ok_or_else(|| {
+                            Diagnostic::new("SHK-R005", t.span, "Task.all limit must be 1..32")
+                        })?;
+                    let mut output = Vec::with_capacity(items.len());
+                    for chunk in items.chunks(limit) {
+                        let tasks = chunk
+                            .iter()
+                            .map(|item| Task {
+                                span: t.span,
+                                job: Job::Call {
+                                    callee: Name {
+                                        text: worker.clone(),
+                                        span: t.span,
+                                        public: false,
+                                    },
+                                    args: vec![item.clone()],
+                                },
+                            })
+                            .collect();
+                        let Value::Array(values, _) = self.group(tasks, false, t.span)? else {
+                            unreachable!()
+                        };
+                        output.extend(values.iter().cloned());
+                    }
+                    Value::array(output, t.span)?
                 } else if callee.text == "Http.serve_once" {
                     // A synchronous pure handler can loop without yielding to
                     // Tokio. Give its VM the same hard deadline as the socket.

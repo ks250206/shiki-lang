@@ -380,6 +380,7 @@ pub struct Globals<'a> {
     implemented: HashMap<(String, String), &'a Impl>,
     pub operations: HashMap<String, (Span, Ty)>,
     pub functions: HashMap<String, Signature<'a>>,
+    pub cli_commands: HashMap<Span, crate::cli::Command>,
     pub codecs: HashMap<Span, crate::codec::Shape>,
     // Keep the typed identity even when a traversal yields no elements.
     pub identities: HashMap<Span, Literal>,

@@ -98,7 +98,7 @@ impl Checker<'_> {
     // A named async function may only enter a callback slot that requires
     // this calling convention. It cannot be stored as a pending task or
     // widened into a synchronous function with the same effect labels.
-    fn async_argument(&mut self, arg: &Expr) -> Fallible<Ty> {
+    pub(super) fn async_argument(&mut self, arg: &Expr) -> Fallible<Ty> {
         let expected = || Diagnostic::new("SHK-E002", arg.span, "expected a named async callback");
         let ExprKind::Var(n) = &arg.kind else {
             return Err(expected());
