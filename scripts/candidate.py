@@ -31,6 +31,7 @@ SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "exa
            "examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
+           "examples/current-ramp.shiki", "examples/instrument-csv.shiki",
            "examples/serial.shiki", "examples/typed-channels.shiki", "examples/tcp-chunks.shiki",
            "examples/wit/labels.shiki", "examples/wit/labels.wit", "examples/wit/labels.wat",
            "examples/wit/main.shiki", "examples/wit/policy.json",
@@ -166,6 +167,8 @@ def smoke(work, version, target):
     cli("check", "examples/portable_async.shiki")
     cli("check", "examples/typed-channels.shiki")
     cli("check", "examples/serial.shiki")
+    cli("check", "examples/instrument-csv.shiki")
+    require(cli("run", "examples/current-ramp.shiki") == "2.00 µA/s\n6.00 µC\n", "incorrect current ramp")
     cli("check", "examples/tcp-chunks.shiki")
     cli("check", "examples/wit/main.shiki")
     require(cli("run", "examples/imported-macro/main.shiki") == "40\n8\n7\n", "wrong public macro output")

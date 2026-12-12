@@ -458,7 +458,14 @@ impl Server {
                 "Process" => &["run", "spawn"],
                 "Console" => &["capture", "handle"],
                 "Clock" => &["handle", "now_millis", "monotonic_nanos"],
-                "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],
+                "Csv" => &[
+                    "encode",
+                    "decode",
+                    "encode_with",
+                    "decode_with",
+                    "encode_sorted",
+                ],
+                "Json" | "Toml" | "Yaml" => &["encode", "decode"],
                 "Cli" => &["args", "stdin", "stderr"],
                 "Env" => &["get", "list"],
                 "Random" => &[

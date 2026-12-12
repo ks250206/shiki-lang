@@ -157,3 +157,42 @@ cat work/finished.txt
 `Ok(11)` は追記後のバイト数です。`Fs.metadata` が返す `FileMetadata` の `size` はバイト数、`modified_ms` は Unix エポックからのミリ秒、`kind` は `"file"`、`"directory"`、`"symlink"`、`"other"` のいずれかです。`Fs.exists` と `Fs.metadata` は末尾のシンボリックリンク自体を調べます。権限がないときの `Fs.exists` は `Err` になります。
 
 `Fs.append_text` は既存の通常ファイル専用です。追記後の合計が `file_limit` 以内かを事前に検査します。`Fs.rename` の両方のパスは同じ `modify_root` 内に限ります。OS によっては移動先の既存ファイルが置き換わるので、専用のディレクトリを使ってください。`(await Fs.remove("finished.txt"))?` で通常ファイルまたは空のディレクトリを 1 件削除できます。再帰削除は行いません。
+
+## 測定値を読み込んで電荷を求める
+
+小さなファイルは `(await Fs.read_bytes("sample.mpt"))?` で読み、`bytes.from_latin1` などで文字列に変換できます。列名が分かっていれば `Csv.decode_with`、列の型も推定する場合は `data.read_csv_with` を使います。[区切りと小数点の指定](../data-exchange/)も参照してください。
+
+この例では、ヘッダーの `µ` を Latin-1 の 181 として読み込みます。タブで区切った 3 行から、直線の傾きと 2 秒間の電荷を求めます。電流を µA、時間を秒で読んでいるため、積分値の単位は µC です。
+
+```shiki title="examples/current-ramp.shiki"
+import std.bytes
+import std.ml
+import std.numeric
+
+struct Reading {
+  @csv("time/s") t: F64,
+  @csv("I/µA") current: F64,
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let header = bytes.from_latin1([116, 105, 109, 101, 47, 115, 9, 73, 47, 181, 65, 10])?
+  let text = header + "0,0\t1,0\n1,0\t3,0\n2,0\t5,0\n"
+  let rows: Array[Reading] = Csv.decode_with(text, '\t', ',')?
+  let times = rows.iter().map(fn(r: Reading) { r.t }).collect()
+  let currents = rows.iter().map(fn(r: Reading) { r.current }).collect()
+  let x = times.iter().map(fn(t: F64) { [t] }).collect()
+  let model = ml.fit_linear_qr(x, currents)?
+  let fit = ml.original_coefficients(model)?
+  println(fit.weights[0].to_fixed(2).unwrap_or("?") + " µA/s")
+  let area = numeric.trapezoid(times, currents)?
+  println(area.to_fixed(2).unwrap_or("?") + " µC")
+  Ok(())
+}
+```
+
+```text title="実行結果"
+2.00 µA/s
+6.00 µC
+```
+
+[シリアルポートで測定器から受信する](../serial/)場合も、1 行の終わりまでバイト列をつなげてから復号すれば、同じ変換処理が使えます。
