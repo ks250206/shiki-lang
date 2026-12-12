@@ -1,0 +1,16 @@
+fn loss(p: Array[F64]) -> F64 {
+  let x = p[0]
+  let y = p[1]
+  x * x * y + y * y
+}
+
+fn main() effects { Console } {
+  let x = 2.0
+  println(x.second_derivative(fn(t: F64) { t * t * t }))
+  let p = [2.0, 3.0]
+  // H = [[6, 4], [4, 2]] at this point.
+  println(p.hvp(loss, [1.0, -1.0]))
+  let a = Tensor[F64, 1, 2](p)
+  let v = Tensor[F64, 1, 2]([1.0, -1.0])
+  println(a.hvp(fn(t: Tensor[F64, 1, 2]) { t.matmul(t.transpose()).sum() }, v))
+}

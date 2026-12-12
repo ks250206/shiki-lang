@@ -29,10 +29,15 @@ pub(super) fn transpose<T: Copy>(a: &[T], m: usize, n: usize) -> Vec<T> {
     out
 }
 
-pub(super) fn matmul(a: &[f64], b: &[f64], dims: [usize; 3]) -> Result<Vec<f64>, &'static str> {
+pub(super) fn matmul(
+    _dtype: Dtype,
+    a: &[f64],
+    b: &[f64],
+    dims: [usize; 3],
+) -> Result<Vec<f64>, &'static str> {
     #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
     if crate::gpu::active() {
-        return crate::gpu::matmul(a, b, dims).map_err(|_| "GPU matrix product failed");
+        return crate::gpu::matmul(_dtype, a, b, dims).map_err(|_| "GPU matrix product failed");
     }
     let [m, k, n] = dims;
     let mut out = vec![0.; m * n];
@@ -300,14 +305,17 @@ impl Data {
             (Numeric::Tensor(..), Numeric::Tensor(..)) if self.spec == b.spec => {
                 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
                 if crate::gpu::active() {
-                    if !matches!(self.spec, Numeric::Tensor(Dtype::F32, _)) || op == "/" {
+                    let Numeric::Tensor(dt, _) = self.spec else {
+                        unreachable!()
+                    };
+                    if !crate::gpu::supports(dt) || op == "/" {
                         return Err(Diagnostic::new(
                             "SHK-B001",
                             span,
-                            "GPU supports F32 tensor +, - and *",
+                            "GPU supports +, - and * (F64 requires SHADER_F64)",
                         ));
                     }
-                    let v = crate::gpu::compute(op, &self.values, &b.values)
+                    let v = crate::gpu::compute(dt, op, &self.values, &b.values)
                         .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
                     return Ok(self.tensor_result(op, b, v));
                 }
@@ -418,11 +426,13 @@ impl Data {
             }
             "matmul" | "solve" | "least_squares" => {
                 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
-                if crate::gpu::active() && (op != "matmul" || *dt != Dtype::F32) {
+                if crate::gpu::active() && (op != "matmul" || !crate::gpu::supports(*dt)) {
                     return Err(Diagnostic::new(
                         "SHK-B001",
                         s,
-                        format!("{op} with {dt:?} requires CPU"),
+                        format!(
+                            "unsupported GPU {op} with {dt:?} (F64 matmul requires SHADER_F64)"
+                        ),
                     ));
                 }
                 let V::Data(rhs) = &args[0] else {
@@ -444,8 +454,8 @@ impl Data {
                 }
                 let (m, k, n) = (shape[0], shape[1], right[1]);
                 let dims = [m, k, n];
-                let out =
-                    matmul(v, &rhs.values, dims).map_err(|e| Diagnostic::new("SHK-B002", s, e))?;
+                let out = matmul(*dt, v, &rhs.values, dims)
+                    .map_err(|e| Diagnostic::new("SHK-B002", s, e))?;
                 let nodes = ad::product(self, rhs, dims);
                 tracked(Numeric::Tensor(*dt, vec![m, n]), out, nodes)
             }

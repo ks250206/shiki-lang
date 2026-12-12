@@ -33,7 +33,27 @@ struct Product {
     dims: [usize; 3],
 }
 
+// Forward-over-reverse. Allocated only for a Hessian-vector product.
+// Tangents are indexed by value, directional partials by operation.
+struct Direction {
+    tangent: Vec<f64>,
+    partials: Vec<[f64; 2]>,
+}
+
+impl Direction {
+    fn get(&self, i: usize) -> f64 {
+        if i == CONSTANT { 0. } else { self.tangent[i] }
+    }
+    fn tensor(&self, a: &Data) -> Vec<f64> {
+        match &a.nodes {
+            Some(ids) => ids.iter().map(|&i| self.get(i)).collect(),
+            None => vec![0.; a.values.len()],
+        }
+    }
+}
+
 struct Tape {
+    direction: Option<Direction>,
     inputs: usize,
     ops: Vec<Op>,
     outputs: usize,
@@ -71,7 +91,11 @@ fn float(x: f64) -> V {
     V::Lit(Literal::Float(x))
 }
 
-fn record(value: f64, edges: [Edge; 2]) -> V {
+fn record(
+    value: f64,
+    edges: [Edge; 2],
+    differentiate: impl FnOnce(f64, f64, f64) -> [f64; 2],
+) -> V {
     ACTIVE.with_borrow_mut(|slot| {
         let tape = slot.as_mut().expect("active derivative");
         if !value.is_finite() {
@@ -85,13 +109,20 @@ fn record(value: f64, edges: [Edge; 2]) -> V {
         }
         let index = tape.inputs + tape.outputs;
         tape.outputs += 1;
+        if let Some(d) = &mut tape.direction {
+            let [a, b] = edges;
+            let (da, db) = (d.get(a.index), d.get(b.index));
+            let dy = a.partial * da + b.partial * db;
+            d.tangent.push(dy);
+            d.partials.push(differentiate(da, db, dy));
+        }
         tape.ops.push(Op::Scalar(edges));
         V::Tracked(value, index)
     })
 }
 
 pub(super) fn unary(y: f64, index: usize, partial: f64) -> V {
-    record(y, [Edge { index, partial }, NONE])
+    record(y, [Edge { index, partial }, NONE], |_, _, _| [0.; 2])
 }
 
 pub(super) fn function(op: &str, v: &V) -> V {
@@ -125,7 +156,28 @@ pub(super) fn function(op: &str, v: &V) -> V {
         }
         _ => unreachable!(),
     };
-    unary(y, *index, partial)
+    record(
+        y,
+        [
+            Edge {
+                index: *index,
+                partial,
+            },
+            NONE,
+        ],
+        |dx, _, dy| {
+            let dp = match op {
+                "sin" | "cos" => -y * dx,
+                "abs" => 0.,
+                "sqrt" => -partial * (dy / y),
+                "exp" => dy,
+                "ln" => -dy / x,
+                "tanh" => -2. * y * dy,
+                _ => unreachable!(),
+            };
+            [dp, 0.]
+        },
+    )
 }
 
 pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
@@ -158,7 +210,11 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         },
         _ => NONE,
     };
-    record(y, [edge(lhs, da), edge(rhs, db)])
+    record(y, [edge(lhs, da), edge(rhs, db)], |u, v, dy| match op {
+        "*" => [v, u],
+        "/" => [-(v / b) / b, -(dy + db * v) / b],
+        _ => [0.; 2],
+    })
 }
 
 pub(super) fn node(v: &V) -> usize {
@@ -191,6 +247,22 @@ pub(super) fn product(a: &Data, b: &Data, dims: [usize; 3]) -> Option<Vec<usize>
         let start = tape.inputs + tape.outputs;
         tape.outputs += count;
         tape.saved += saved;
+        if let Some(d) = &mut tape.direction {
+            // D(AB) = (DA)B + A(DB), without materializing a Jacobian.
+            let Numeric::Tensor(dt, _) = a.spec else {
+                unreachable!()
+            };
+            let left = science::matmul(dt, &d.tensor(a), &b.values, dims);
+            let right = science::matmul(dt, &a.values, &d.tensor(b), dims);
+            match (left, right) {
+                (Ok(u), Ok(v)) => d.tangent.extend(u.into_iter().zip(v).map(|(x, y)| x + y)),
+                (Err(e), _) | (_, Err(e)) => {
+                    tape.error.get_or_insert(e);
+                    return None;
+                }
+            }
+            d.partials.push([0.; 2]);
+        }
         tape.ops.push(Op::Product(Box::new(Product {
             left: a.clone(),
             right: b.clone(),
@@ -212,10 +284,32 @@ fn accumulate(adjoints: &mut [Option<f64>], index: usize, delta: f64) -> Result<
 }
 
 impl Product {
+    fn dtype(&self) -> shiki_syntax::Dtype {
+        let Numeric::Tensor(dt, _) = self.left.spec else {
+            unreachable!()
+        };
+        dt
+    }
+
     fn backward(&self, adjoints: &mut [Option<f64>], start: usize) -> Result<(), &'static str> {
-        let [m, k, n] = self.dims;
+        let [m, _, n] = self.dims;
         let (parents, rest) = adjoints.split_at_mut(start);
-        let incoming = &rest[..m * n];
+        self.pullback(
+            parents,
+            &rest[..m * n],
+            &self.left.values,
+            &self.right.values,
+        )
+    }
+
+    fn pullback(
+        &self,
+        parents: &mut [Option<f64>],
+        incoming: &[Option<f64>],
+        a: &[f64],
+        b: &[f64],
+    ) -> Result<(), &'static str> {
+        let [m, k, n] = self.dims;
         if incoming.iter().all(Option::is_none) {
             return Ok(());
         }
@@ -223,8 +317,8 @@ impl Product {
         // For C = A B, dA = dC Bᵀ, dB = Aᵀ dC. Skip unreachable rows and
         // columns so unrelated singular scalar derivatives stay disconnected.
         if let Some(ids) = &self.left.nodes {
-            let bt = science::transpose(&self.right.values, k, n);
-            let da = science::matmul(&g, &bt, [m, n, k])?;
+            let bt = science::transpose(b, k, n);
+            let da = science::matmul(self.dtype(), &g, &bt, [m, n, k])?;
             for row in 0..m {
                 if incoming[row * n..(row + 1) * n].iter().any(Option::is_some) {
                     for col in 0..k {
@@ -235,8 +329,8 @@ impl Product {
             }
         }
         if let Some(ids) = &self.right.nodes {
-            let at = science::transpose(&self.left.values, m, k);
-            let db = science::matmul(&at, &g, [k, m, n])?;
+            let at = science::transpose(a, m, k);
+            let db = science::matmul(self.dtype(), &at, &g, [k, m, n])?;
             for col in 0..n {
                 if incoming[col..].iter().step_by(n).any(Option::is_some) {
                     for row in 0..k {
@@ -265,11 +359,27 @@ impl Tape {
         // A disconnected sqrt(0) must not pollute an unrelated derivative.
         let mut adjoints = vec![None; self.inputs + self.outputs];
         adjoints[*root] = Some(1.);
+        let mut second = self.direction.as_ref().map(|_| {
+            let mut h = vec![None; adjoints.len()];
+            h[*root] = Some(0.);
+            h
+        });
         let mut end = adjoints.len();
-        for op in self.ops.iter().rev() {
+        for (i, op) in self.ops.iter().enumerate().rev() {
+            let next = end;
             let edges = match op {
                 Op::Product(p) => {
                     end -= p.dims[0] * p.dims[2];
+                    if let (Some(h), Some(d)) = (&mut second, &self.direction) {
+                        // D(G Bᵀ) = (DG) Bᵀ + G (DB)ᵀ, similarly for Aᵀ G.
+                        p.backward(h, end)?;
+                        p.pullback(
+                            &mut h[..end],
+                            &adjoints[end..next],
+                            &d.tensor(&p.left),
+                            &d.tensor(&p.right),
+                        )?;
+                    }
                     p.backward(&mut adjoints, end)?;
                     continue;
                 }
@@ -279,17 +389,21 @@ impl Tape {
             let Some(dy) = adjoints[end] else {
                 continue;
             };
-            for edge in edges {
+            for (j, edge) in edges.iter().enumerate() {
                 if edge.index == CONSTANT {
                     continue;
                 }
                 if !edge.partial.is_finite() {
                     return Err("undefined or non-finite local derivative");
                 }
+                if let (Some(h), Some(d)) = (&mut second, &self.direction) {
+                    let delta = h[end].unwrap_or(0.) * edge.partial + dy * d.partials[i][j];
+                    accumulate(h, edge.index, delta)?;
+                }
                 accumulate(&mut adjoints, edge.index, dy * edge.partial)?;
             }
         }
-        Ok(adjoints[..self.inputs]
+        Ok(second.as_ref().unwrap_or(&adjoints)[..self.inputs]
             .iter()
             .map(|v| v.unwrap_or(0.))
             .collect())
@@ -299,7 +413,7 @@ impl Tape {
 pub(super) fn differentiate<M: Operations>(
     vm: &mut M,
     base: &V,
-    loss: &V,
+    args: &[V],
     op: &str,
     span: Span,
 ) -> Result<V, M::Error> {
@@ -349,7 +463,30 @@ pub(super) fn differentiate<M: Operations>(
             V::Tracked(x, 0)
         }
     };
+    let direction = if op == "hvp" || op == "second_derivative" {
+        let tangent = match args.get(1) {
+            None => vec![1.],
+            Some(V::Data(t)) => t.values.clone(),
+            Some(V::Array(xs, _)) => {
+                if xs.len() != len {
+                    return bad("direction length mismatch");
+                }
+                xs.iter().map(|v| v.float().unwrap()).collect()
+            }
+            Some(x) => vec![x.float().unwrap()],
+        };
+        if !tangent.iter().all(|x| x.is_finite()) {
+            return bad(NONFINITE);
+        }
+        Some(Direction {
+            tangent,
+            partials: vec![],
+        })
+    } else {
+        None
+    };
     ACTIVE.set(Some(Tape {
+        direction,
         inputs: len,
         outputs: 0,
         saved: 0,
@@ -357,7 +494,7 @@ pub(super) fn differentiate<M: Operations>(
         error: None,
     }));
     let _scope = Scope;
-    let output = vm.apply(loss, vec![point], span)?;
+    let output = vm.apply(&args[0], vec![point], span)?;
     let gradient = match ACTIVE.with_borrow(|slot| slot.as_ref().unwrap().backward(&output)) {
         Ok(g) => g,
         Err(error) => return bad(error),
@@ -378,7 +515,7 @@ pub(super) fn differentiate<M: Operations>(
     } else {
         float(gradient[0])
     };
-    let result = if op == "grad" {
+    let result = if op != "value_and_grad" {
         grad
     } else {
         V::variant(TUPLE, vec![float(output.float().unwrap()), grad], span)?

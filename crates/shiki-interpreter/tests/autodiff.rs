@@ -214,3 +214,54 @@ fn tensor_losses_reject_unsupported_paths_and_shapes() {
         assert!(run(&src).is_err(), "{expr}");
     }
 }
+
+#[test]
+fn hessian_products_respect_mixed_partials_and_matrix_sharing() {
+    run(r#"
+        let p = [2.0,3.0]
+        let f = fn(x: Array[F64]) { x[0]*x[0]*x[1] + x[1]*x[1] }
+        assert p.hvp(f,[1.0,0.0]) == Ok([6.0,4.0])
+        assert p.hvp(f,[0.0,1.0]) == Ok([4.0,2.0])
+        assert p.hvp(f,[1.0]).is_err()
+        assert p.hvp(f,[1.0,(-1.0).sqrt()]).is_err()
+        assert 0.0.second_derivative(fn(x:F64){ x.abs() }).is_err()
+        assert 0.0.second_derivative(fn(x:F64){ let unused=x.sqrt(); x*x }) == Ok(2.0)
+        assert 3.0.second_derivative(fn(x:F64){ x*x.stop_gradient() }) == Ok(0.0)
+        assert 1.0.hvp(fn(x:F64){ x*x*x },2.0) == Ok(12.0)
+        let loss = fn(x:Array[F64]) {
+          let t=Tensor[F64,1,2](x)
+          let s=t.matmul(t.transpose()).sum()
+          s*s
+        }
+        assert p.hvp(loss,[1.0,-1.0]) == Ok([36.0,-76.0])
+        let empty:Array[F64]=[]
+        assert empty.hvp(fn(x:Array[F64]){1.0},empty) == Ok([])
+    "#)
+    .unwrap();
+    assert!(run("let a=Tensor[F32,2]([1.0,2.0]); let z=a.hvp(fn(t: Tensor[F32,2]){t.sum()},Tensor[F32,1]([1.0]))").is_err());
+    assert!(run("let z=2.0.hvp(fn(t:F64){ t }, [1.0])").is_err());
+}
+
+#[test]
+fn directional_gradient_agrees_with_independent_centered_differences() {
+    let out = run(r#"
+       let f = fn(p:Array[F64]){
+         let x=p[0]
+         let y=p[1]
+         x.sin()*y.cos() + x.exp()/y + x.sqrt() + y.ln() - (x*y).tanh()
+       }
+       let p = [0.75,1.25]
+       println(p.hvp(f,[2.0,-3.0]).unwrap_or([]))
+       println([0.750002,1.249997].grad(f).unwrap_or([]))
+       println([0.749998,1.250003].grad(f).unwrap_or([]))
+    "#)
+    .unwrap();
+    let rows: Vec<[f64; 2]> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for j in 0..2 {
+        let expected = (rows[1][j] - rows[2][j]) / 2e-6;
+        assert!((rows[0][j] - expected).abs() < 1e-8, "{rows:?}");
+    }
+}

@@ -178,7 +178,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --features gpu --test science -- --include-ignored
+      - run: SHIKI_REQUIRE_GPU_F64=1 cargo test --locked --features gpu --test science -- --include-ignored
       - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 
   core:

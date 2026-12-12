@@ -58,6 +58,7 @@ fn differential_execution() {
     cases.push(root.join("examples/calibration/main.shiki"));
     cases.push(root.join("examples/autodiff/main.shiki"));
     cases.push(root.join("examples/tensor_grad.shiki"));
+    cases.push(root.join("examples/curvature.shiki"));
     cases.push(root.join("examples/neural/main.shiki"));
     cases.push(root.join("examples/numerics.shiki"));
     cases.push(root.join("examples/classification.shiki"));
