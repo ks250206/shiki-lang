@@ -36,22 +36,22 @@ Some(1.50)
 
 `String.to_f64()` は有限の十進数と指数表記を受け付けます。`F64.to_fixed(n)` は有限値かつ小数部 0〜18 桁のときだけ `Some` を返します。`Int.to_f64()` は大きな整数で精度を失う場合があります。`+` で文字列を連結するときは数値を `.to_string()` で変換します。
 
-## 読み取りと作成を個別に許可する
+## ファイルを扱うディレクトリを許可する
 
-`access.json` を展開先に置きます。相対パスの基準はこの設定ファイルの親ディレクトリです。信頼できる設定と専用のディレクトリを使ってください。
+`access.json` を展開先に置きます。`files.root` はプログラムがファイルを扱うディレクトリで、相対パスの基準はこの設定ファイルの親ディレクトリです。すべてのファイル操作はこの 1 つのディレクトリからパスを解決するので、同じ `"output/clean.txt"` は存在の確認・作成・上書き・削除のどれでも同じファイルを指します。`files.allow` には `"read"`（読み取り・一覧・存在確認・情報）、`"create"`（新規作成・ディレクトリ作成）、`"modify"`（追記・上書き・名前変更・削除）から必要なものだけを指定します。信頼できる設定と専用のディレクトリを使ってください。
 
 ```json title="access.json"
-{"read_root":"input","create_root":"output"}
+{"files":{"root":"work","allow":["read","create"]}}
 ```
 
 ```sh
-mkdir input output
-printf 'A\r\nB\r\n' >input/rows.txt
-./shiki run examples/files.shiki --policy access.json -- rows.txt clean.txt
-cat output/clean.txt
+mkdir -p work/input work/output
+printf 'A\r\nB\r\n' >work/input/rows.txt
+./shiki run examples/files.shiki --policy access.json -- input/rows.txt output/clean.txt
+cat work/output/clean.txt
 ```
 
-`--` 以降が `(await Cli.args())?` の配列です。プログラム名や CLI のオプションは入りません。上の例は `input/rows.txt` を読み、改行を LF に揃えて `output/clean.txt` を新規作成し、`2 lines` と表示します。もう一度実行すると既存の出力は保護され、終了コード 1 になります。
+`--` 以降が `(await Cli.args())?` の配列です。プログラム名や CLI のオプションは入りません。上の例は `work/input/rows.txt` を読み、改行を LF に揃えて `work/output/clean.txt` を新規作成し、`2 lines` と表示します。もう一度実行すると既存の出力は保護され、終了コード 1 になります。
 
 ```shiki
 async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { Async, FileSystem } {
@@ -67,10 +67,11 @@ async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { 
 | `Cli.args()` | `Array[String]` | Console |
 | `Cli.stdin()` | `String` | Console と `--stdin` |
 | `Cli.stderr("info")` | `Unit` | Console、通常表示で 1 行出力。JSON 診断時は拒否 |
-| `Fs.read_text(path)` | `String` | FileSystem と read_root、通常ファイルのみ |
-| `Fs.list(".")` | `Array[String]` | FileSystem と read_root、直下の名前を昇順で最大 16,384 件 |
-| `Fs.create_dir(path)` | `Unit` | FileSystem と create_root、親は作成済み |
-| `Fs.write_text(path, text)` | `Unit` | FileSystem と create_root、新規作成のみ |
+| `Fs.read_text(path)` | `String` | FileSystem と `read`、通常ファイルのみ |
+| `Fs.list(".")` | `Array[String]` | FileSystem と `read`、直下の名前を昇順で最大 16,384 件 |
+| `Fs.create_dir(path)` | `Unit` | FileSystem と `create`、親は作成済み |
+| `Fs.write_text(path, text)` | `Unit` | FileSystem と `create`、新規作成のみ |
+| `Fs.replace_text(path, text)` | `Unit` | FileSystem と `modify`。存在しない場合は `create` も必要 |
 
 標準入力と `Fs.read_text`・`Fs.write_text` は UTF-8 を使います。`--stdin` を付けた一括読み込みは 4 MiB まで、ファイルの既定の上限は 4 MiB です。大きな標準入力には `--stdin` を付けず、[cli.read_line()](../cli-tools/) で 1 行ずつ読み取れます。入出力の途中で失敗した場合、作成中のファイルが残ることがあります。
 
@@ -105,7 +106,7 @@ async fn main() effects { Async, FileSystem, Console } {
 ```sh
 mkdir -p input
 printf 'time/s\tI/\265A\r\n0\t1.5\r\n' > input/sample.mpt
-printf '{"read_root":"input"}' > access.json
+printf '{"files":{"root":"input","allow":["read"]}}' > access.json
 shiki run count.shiki --policy access.json
 ```
 
@@ -120,17 +121,17 @@ shiki run count.shiki --policy access.json
 `file_limit` にはバイト単位で 1〜67,108,864 の整数を指定します。既定値は 4,194,304 です。次の設定では、`Fs.read_text` で 16 MiB までの UTF-8 テキストを一括して読めます。
 
 ```json title="access.json"
-{"read_root":"input","file_limit":16777216}
+{"files":{"root":"input","allow":["read"]},"file_limit":16777216}
 ```
 
 `Fs.lines` では、改行を除く各行の変換前のバイト数に上限を適用します。各行が短ければ、既定の設定でも 4 MiB を超えるファイルを処理できます。`Fs.read_bytes` と `Fs.write_bytes` の上限は `file_limit` と 512 KiB の小さい方です。設定を変えても、ディレクトリへのアクセス許可や CSV などの形式ごとの制限は変わりません。
 
 ## 既存のファイルを変更する
 
-ネイティブ CLI の標準インタプリタで、作成済みのログに 1 行を追記してから名前を変更します。`read_root` で存在と情報を調べ、`modify_root` で変更を許可します。両方とも `host.json` からの相対パスです。`create_root` だけでは既存ファイルを変更できません。
+ネイティブ CLI の標準インタプリタで、作成済みのログに 1 行を追記してから名前を変更します。`read` で存在と情報を調べ、`modify` で変更を許可します。`create` だけでは既存ファイルを変更できません。
 
 ```json title="host.json"
-{"read_root":"work","modify_root":"work"}
+{"files":{"root":"work","allow":["read","modify"]}}
 ```
 
 ```shiki title="rotate.shiki"
@@ -156,7 +157,24 @@ cat work/finished.txt
 
 `Ok(11)` は追記後のバイト数です。`Fs.metadata` が返す `FileMetadata` の `size` はバイト数、`modified_ms` は Unix エポックからのミリ秒、`kind` は `"file"`、`"directory"`、`"symlink"`、`"other"` のいずれかです。`Fs.exists` と `Fs.metadata` は末尾のシンボリックリンク自体を調べます。権限がないときの `Fs.exists` は `Err` になります。
 
-`Fs.append_text` は既存の通常ファイル専用です。追記後の合計が `file_limit` 以内かを事前に検査します。`Fs.rename` の両方のパスは同じ `modify_root` 内に限ります。OS によっては移動先の既存ファイルが置き換わるので、専用のディレクトリを使ってください。`(await Fs.remove("finished.txt"))?` で通常ファイルまたは空のディレクトリを 1 件削除できます。再帰削除は行いません。
+`Fs.append_text` は既存の通常ファイル専用です。追記後の合計が `file_limit` 以内かを事前に検査します。`Fs.rename` の両方のパスは同じルート内に限ります。OS によっては移動先の既存ファイルが置き換わるので、専用のディレクトリを使ってください。`(await Fs.remove("finished.txt"))?` で通常ファイルまたは空のディレクトリを 1 件削除できます。再帰削除は行いません。
+
+## 既存のファイルを上書きする
+
+`Fs.replace_text(path, text)` と `Fs.replace_bytes(path, data)` は、同じディレクトリの一時ファイルに書いてから名前を変えて置き換えます。途中で失敗しても元のファイルは残ります。既存のファイルには `modify`、存在しないファイルを作るには `create` も必要です。`Fs.write_text` は従来どおり新規作成だけで、既存のファイルがあれば `Err` になります。出力を上書きしてよい場合だけ `replace_text` を使うと、うっかりした上書きを防げます。
+
+```shiki
+async fn save(path: String, text: String, force: Bool) -> Result[Unit, String] effects { Async, FileSystem } {
+  if force {
+    return await Fs.replace_text(path, text)
+  }
+  await Fs.write_text(path, text)
+}
+```
+
+## 従来の設定
+
+`read_root`、`create_root`、`modify_root` で操作ごとに別のディレクトリを指定する従来の設定も使えます。この場合はパスの基準が操作ごとに異なり、`Fs.replace_text` は `modify_root` にある既存のファイルだけを置き換えます。`files` と従来の 3 つのキーは同時に指定できません。新しい設定には `files` を使ってください（[ADR 0068](https://github.com/ks250206/shiki-lang/blob/main/specification/0068-unified-file-root.md)）。
 
 ## 測定値を読み込んで電荷を求める
 

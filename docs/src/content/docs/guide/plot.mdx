@@ -43,7 +43,7 @@ fn main() effects { Console } {
 
 ```sh
 mkdir figures
-echo '{"create_root":"figures"}' > plot-policy.json
+echo '{"files":{"root":"figures","allow":["create"]}}' > plot-policy.json
 ./shiki run examples/plot/save.shiki --policy plot-policy.json -- measurement.svg
 ```
 

@@ -32,13 +32,13 @@ frequency_hz,real_ohm,imag_ohm
 [配布 ZIP](../rc/) を展開して以下の `access.json` を作ります。入力フォルダと出力フォルダは [ポリシー](../files/) からの相対パスです。
 
 ```json title="access.json"
-{"read_root":"examples/eis","create_root":"reports"}
+{"files":{"root":".","allow":["read","create"]}}
 ```
 
 ```sh
 mkdir reports
-./shiki run examples/eis/main.shiki --policy access.json -- spectrum.csv points.json
-./shiki run examples/eis/main.shiki --policy access.json -- spectrum.csv fitted.json --fit-rc
+./shiki run examples/eis/main.shiki --policy access.json -- examples/eis/spectrum.csv reports/points.json
+./shiki run examples/eis/main.shiki --policy access.json -- examples/eis/spectrum.csv reports/fitted.json --fit-rc
 ```
 
 1 回目は `points` に周波数ごとの値を記録し、`fit` は `null` になります。2 回目は `fit` に推定値と複素残差の二乗平均平方根を追加します。標準入力を読むには `--stdin` を `--` の前に付け、入力ファイル名に `-` を指定します。

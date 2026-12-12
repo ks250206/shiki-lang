@@ -5,8 +5,11 @@ use crate::standard::{self, TextEncoding};
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    path::{Component, Path},
-    sync::{Arc, Mutex},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub(super) const TEXT_LIMIT: usize = 4 * 1024 * 1024;
@@ -17,7 +20,20 @@ pub(super) struct Files {
     read: Option<Dir>,
     create: Option<Dir>,
     modify: Option<Dir>,
+    // Whether every operation resolves paths from the same directory.
+    unified: bool,
 }
+
+/// The `files` policy entry: one root and the operations allowed in it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Grant {
+    root: PathBuf,
+    allow: Vec<String>,
+}
+
+// Distinguishes temporary files of concurrent replacements in one process.
+static REPLACEMENTS: AtomicU64 = AtomicU64::new(0);
 
 fn check_text_size(size: u64, limit: usize) -> Result<()> {
     if size <= limit as u64 {
@@ -122,12 +138,106 @@ impl Files {
             read: read.map(open).transpose()?,
             create: create.map(open).transpose()?,
             modify: modify.map(open).transpose()?,
+            unified: false,
         })
+    }
+
+    /// Open one root and share its handle among the allowed operations, so
+    /// the same relative path names the same file for every call.
+    pub(super) fn unified(base: &Path, grant: &Grant) -> Result<Self> {
+        let mut allowed = [false; 3];
+        for name in &grant.allow {
+            let slot = match name.as_str() {
+                "read" => 0,
+                "create" => 1,
+                "modify" => 2,
+                _ => return Err(format!("unknown file permission '{name}'").into()),
+            };
+            if std::mem::replace(&mut allowed[slot], true) {
+                return Err(format!("duplicate file permission '{name}'").into());
+            }
+        }
+        if grant.allow.is_empty() {
+            return Err("files.allow must name at least one permission".into());
+        }
+        let dir = Dir::open_ambient_dir(base.join(&grant.root), cap_std::ambient_authority())?;
+        let share = |on: bool| -> Result<Option<Dir>> {
+            Ok(if on { Some(dir.try_clone()?) } else { None })
+        };
+        Ok(Self {
+            read: share(allowed[0])?,
+            create: share(allowed[1])?,
+            modify: share(allowed[2])?,
+            unified: true,
+        })
+    }
+
+    // Replace a regular file atomically: write a sibling temporary file and
+    // rename it over the target. A failure leaves the original untouched.
+    fn replace(&self, name: &str, path: &Path, contents: &[u8], limit: usize) -> Result<()> {
+        let denied = || -> Error { format!("permission denied: {name}").into() };
+        let modify = self.modify.as_ref().ok_or_else(denied)?;
+        let file_name = path
+            .file_name()
+            .ok_or("cannot modify the granted root")?
+            .to_str()
+            .ok_or("file name is not UTF-8")?;
+        if contents.len() > limit {
+            return Err(if name == "Fs.replace_text" {
+                check_text_size(contents.len() as u64, limit).unwrap_err()
+            } else {
+                "byte limit exceeded".into()
+            });
+        }
+        match modify.symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err("expected a regular file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Creating through replace needs both grants on the same root.
+                if !self.unified || self.create.is_none() {
+                    return Err(denied());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let serial = REPLACEMENTS.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(
+            ".{file_name}.{}-{serial}.shiki-tmp",
+            std::process::id()
+        ));
+        let written = (|| -> Result<()> {
+            let mut file =
+                modify.open_with(&temporary, OpenOptions::new().write(true).create_new(true))?;
+            file.write_all(contents)?;
+            file.flush()?;
+            file.sync_all()?;
+            modify.rename(&temporary, modify, path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = modify.remove_file(&temporary);
+        }
+        written
     }
 
     pub(super) fn call(&self, name: &str, args: &[Value], limit: usize) -> Result<Value> {
         if matches!(name, "Fs.next" | "Fs.close") {
             return Lines::call(name, &args[0], limit);
+        }
+        if matches!(name, "Fs.replace_text" | "Fs.replace_bytes") {
+            let path = relative(text(&args[0]))?;
+            let contents = if name == "Fs.replace_text" {
+                text(&args[1]).as_bytes().to_vec()
+            } else {
+                standard::bytes(&args[1])?
+            };
+            let limit = if name == "Fs.replace_bytes" {
+                limit.min(standard::BYTE_LIMIT)
+            } else {
+                limit
+            };
+            self.replace(name, path, &contents, limit)?;
+            return Ok(Value::Lit(Literal::Unit));
         }
         let dir = match name {
             "Fs.lines" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
