@@ -31,7 +31,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止 |
 | `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |
 | `shiki profile file.shiki` | [関数別に実行時間を計測](../../guide/profile/) |
-| `shiki abi app.wasm --metadata app.json` | ABI とハッシュを照合。v0.9 からの移行には `--compatible` を追加 |
+| `shiki abi app.wasm --metadata app.json` | ABI とハッシュを照合。v0.9・v1.0 開発版からの移行には `--compatible` を追加 |
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |

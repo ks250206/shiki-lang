@@ -82,10 +82,11 @@ def check_backends(cli, work):
             "observedSha256": results, "trapChecks": 2 * len(TARGETS)}
 
 
-def migrate(cli, previous, work):
+def migrate(cli, previous, work, expected):
     """Use a real older CLI to generate the lock, registry and both build records."""
     version = run(previous, "--version").stdout.decode().strip()
-    require(version == "shiki 0.9.0-dev", version)
+    require(version == f"shiki {expected}", version)
+    work.mkdir()
     app, store, lib = work / "app", work / "store", work / "numbers"
     run(previous, "new", app)
     run(previous, "new", lib, "--lib")
@@ -128,6 +129,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--previous", type=Path, required=True)
+    parser.add_argument("--development", type=Path, required=True)
     args = parser.parse_args()
     cli = args.cli.resolve()
     snapshot = ROOT / "specification/edition-2026.json"
@@ -136,7 +138,13 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         checks = check_backends(cli, work)
-        migration = migrate(cli, args.previous.resolve(), work)
+        migration = migrate(cli, args.previous.resolve(), work / "v09", "0.9.0-dev")
+        development = args.development.resolve()
+        old_snapshot = work / "development.json"
+        old_snapshot.write_bytes(run(development, "compat").stdout)
+        require(json.loads(run(cli, "compat", "--against", old_snapshot).stdout) == comparison,
+                "development snapshot mismatch")
+        dev_migration = migrate(cli, development, work / "dev", "1.0.0-dev")
     report = {
         "schemaVersion": 1, "status": "passed", "kind": "black-box",
         "revision": os.environ.get("GITHUB_SHA"), "runId": os.environ.get("GITHUB_RUN_ID"),
@@ -145,6 +153,7 @@ def main():
         "rustc": run("rustc", "--version").stdout.decode().strip(),
         "node": run("node", "--version").stdout.decode().strip(),
         "compatibility": comparison, "oracle": checks, "migration": migration,
+        "developmentMigration": dev_migration,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
 

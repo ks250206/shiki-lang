@@ -1,0 +1,57 @@
+---
+title: v1.0 RC1 を試す
+description: OS に合う Shiki のリリース候補を選び、SHA-256 を照合して、同梱のサンプルと自分のプロジェクトを動かします。
+---
+
+import Candidate from '../../../Candidate.astro'
+
+`1.0.0-rc.1` は Edition 2026 のリリース候補です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
+
+## CLI を入手する
+
+<Candidate />
+
+Linux は glibc 用、macOS は Apple Silicon 用、Windows は x64 の MSVC 用です。いずれも GPU 機能を含まないビルドです。動作確認した環境は [GitHub Actions の各ジョブ](https://github.com/ks250206/shiki-lang/actions/workflows/ci.yml) で確認できます。
+
+## ダウンロードを検証する
+
+ZIP と対応する `.sha256` を同じ空のフォルダに保存します。Linux と macOS では、そのフォルダで次を実行します。Linux で `shasum` がない場合は `sha256sum -c shiki-*.zip.sha256` でも照合できます。
+
+```sh
+shasum -a 256 -c shiki-*.zip.sha256
+```
+
+Windows の PowerShell では、次のコマンドで表示した値をこのページの SHA-256 と照合します。英字の大文字と小文字は区別しません。
+
+```powershell
+Get-FileHash .\shiki-*.zip -Algorithm SHA256
+```
+
+値が一致しなければ実行を中止してください。チェックサムでダウンロードの破損を検出できます。RC1 にはコード署名がありません。OS が実行を制限する場合や、発行元を自分で確認したい場合は、[ソースからのビルド](../start/)を利用してください。
+
+## サンプルを実行する
+
+ZIP を展開し、`manifest.json` のあるフォルダに移動します。Windows では `./shiki` を `.\shiki.exe` に読み替えます。
+
+```sh
+./shiki --version
+./shiki compat --against specification/edition-2026.json
+./shiki run examples/text.shiki
+./shiki test examples/factorial.shiki
+```
+
+最初に `shiki 1.0.0-rc.1` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+
+```text
+Some(42)
+None
+None
+```
+
+最後に `1 test(s) passed` が表示されます。`run` に `--target native` を追加する場合は [Rust とリンカ](../build/) も必要です。
+
+## 自分のコードで確かめる
+
+[v0.9 または v1.0 開発版からの移行](../../reference/compatibility/)を読み、手元のプロジェクトのコピーで `check`、`test`、`run` を試してください。`manifest.json` にコミット、対象環境、同梱ファイルのハッシュを記録しています。`dependencies.json` に CLI のビルドに使った Rust クレートとそのチェックサムを収録しています。
+
+動作の違いを見つけたら、OS、`shiki --version`、`manifest.json` の `revision`、再現できる最小のコード、期待した出力と実際の出力を添えて [Issue](https://github.com/ks250206/shiki-lang/issues) に報告してください。秘密情報は除いてください。脆弱性の報告は [セキュリティ方針](https://github.com/ks250206/shiki-lang/blob/main/SECURITY.md) に従ってください。

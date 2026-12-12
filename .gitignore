@@ -5,6 +5,9 @@
 /docs/.astro/
 /docs/public/shiki.wasm
 /docs/public/conformance.json
+/docs/public/audit.json
+/docs/public/downloads/
+/scripts/__pycache__/
 /editors/vscode/node_modules/
 /editors/vscode/dist/
 /editors/vscode/*.vsix

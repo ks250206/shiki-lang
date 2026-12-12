@@ -25,31 +25,87 @@ jobs:
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md
 
-  compatibility:
+  audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        with:
+          tool: cargo-audit@0.23.0
+      - run: python3 scripts/audit.py > audit.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiki-audit
+          path: audit.json
+          if-no-files-found: error
+
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: rustup component add rust-docs
+      - run: python -B scripts/test_candidate.py
+      - uses: actions/checkout@v4
+        if: runner.os == 'Linux'
         with:
           ref: 38585943cf43010aec79dac16f9e895d7fc496ab
           path: previous
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: runner.os == 'Linux'
+        with:
+          ref: 3f4bfc5b4f1cee95c893bbdb2e9259bc0009bcd1
+          path: development
+          persist-credentials: false
       - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
         with:
           node-version: 24
-      - run: rustup target add wasm32-wasip1
-      - name: Build the v0.9 baseline and the current CLI
+      - name: Build pinned v0.9 and v1.0 development compilers
+        if: runner.os == 'Linux'
         run: |
-          cargo build --release --locked --manifest-path previous/Cargo.toml --target-dir "$PWD/target"
-          cp target/release/shiki "$RUNNER_TEMP/shiki-previous"
-          cargo build --release --locked
-      - name: Compare independent results and migrate v0.9 artifacts
-        run: python3 scripts/conformance.py --cli target/release/shiki --previous "$RUNNER_TEMP/shiki-previous" > conformance.json
+          rustup target add wasm32-wasip1
+          for baseline in previous development; do
+            cargo build --release --locked --manifest-path "$baseline/Cargo.toml" --target-dir "$PWD/target"
+            cp target/release/shiki "$RUNNER_TEMP/shiki-$baseline"
+          done
+      - run: cargo build --release --locked -p shiki-cli
+      - name: Compare independent results and migrate both development builds
+        if: runner.os == 'Linux'
+        run: >
+          python scripts/conformance.py --cli target/release/shiki
+          --previous "$RUNNER_TEMP/shiki-previous"
+          --development "$RUNNER_TEMP/shiki-development" > conformance.json
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
         with:
           name: shiki-conformance
           path: conformance.json
           if-no-files-found: error
+      - run: python scripts/candidate.py --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiki-cli-${{ matrix.target }}
+          path: target/candidate
+          if-no-files-found: error
+      - if: runner.os != 'Linux'
+        run: cargo check --locked --features gpu
 
   gpu:
     runs-on: ubuntu-latest
@@ -91,7 +147,7 @@ jobs:
           if-no-files-found: error
 
   guide:
-    needs: [editor, compatibility]
+    needs: [editor, candidate, audit]
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
@@ -111,6 +167,15 @@ jobs:
         with:
           name: shiki-conformance
           path: docs/public
+      - uses: actions/download-artifact@v4
+        with:
+          name: shiki-audit
+          path: docs/public
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shiki-cli-*
+          merge-multiple: true
+          path: docs/public/downloads
       - run: npm run build
       - run: npm test
       - uses: actions/download-artifact@v4

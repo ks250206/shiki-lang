@@ -1,0 +1,162 @@
+"""Package the default CLI from a trusted release build. Requires Python 3.11+."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import tomllib
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = "shiki.exe" if os.name == "nt" else "shiki"
+SAMPLES = ("examples/text.shiki", "examples/factorial.shiki")
+BASELINE = "specification/edition-2026.json"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode(obj):
+    return (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
+
+
+def run(*args, cwd=ROOT):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE, cwd=cwd,
+                          encoding="utf-8", timeout=180).stdout
+
+
+def dependencies(target):
+    """Follow the CLI's normal and build edges, omitting test and optional GPU crates."""
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
+                              "--filter-platform", target))
+    packages = {p["id"]: p for p in metadata["packages"]}
+    edges = {n["id"]: n["deps"] for n in metadata["resolve"]["nodes"]}
+    pending = [p for p in metadata["workspace_members"] if packages[p]["name"] == "shiki-cli"]
+    require(len(pending) == 1, "expected one shiki-cli package")
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node not in seen:
+            seen.add(node)
+            pending.extend(d["pkg"] for d in edges[node]
+                           if any(k["kind"] != "dev" for k in d["dep_kinds"]))
+    return [packages[p] for p in sorted(seen) if packages[p]["source"]]
+
+
+def notices(target):
+    rust = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+    checksums = {(p["name"], p["version"], p["source"]): p["checksum"]
+                 for p in lock["package"] if "checksum" in p}
+    inventory, texts = [], []
+    for dep in dependencies(target):
+        name, version = dep["name"], dep["version"]
+        item = {k: dep[k] for k in ("name", "version", "license", "repository", "source")}
+        item["checksum"] = checksums[name, version, dep["source"]]
+        inventory.append(item)
+        directory = Path(dep["manifest_path"]).parent
+        texts.append(f"\n=== {name} {version} ({dep['license']}) ===\n")
+        paths = sorted(p for p in directory.iterdir()
+                       if p.is_file() and p.name.upper().startswith(("LICENSE", "NOTICE", "COPYING")))
+        if not paths:
+            # Some crates declare Apache-2.0 in Cargo.toml but omit the text from the crate.
+            require("Apache-2.0" in dep["license"].replace("/", " OR ").split(" OR "),
+                    f"missing license text for {name}")
+            texts.append(f"{dep['repository']}\nDistributed under Apache-2.0, see Apache-2.0.txt.\n")
+        for path in paths:
+            texts.append(path.read_text(encoding="utf-8"))
+    require(inventory, "empty dependency list")
+    return {
+        "dependencies.json": encode(inventory),
+        "THIRD-PARTY.txt": "\n".join(texts).encode(),
+        "Apache-2.0.txt": (rust / "licenses/Apache-2.0.txt").read_bytes(),
+        "COPYRIGHT-library.html": (rust / "COPYRIGHT-library.html").read_bytes(),
+    }
+
+
+def pack(path, files):
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in sorted(files.items()):
+            entry = zipfile.ZipInfo(f"{path.stem}/{name}")
+            entry.create_system = 3
+            entry.external_attr = (0o100755 if name == EXE else 0o100644) << 16
+            archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def unpack(path, files, work):
+    """Only write known paths and require byte equality to the trusted build inputs."""
+    with zipfile.ZipFile(path) as archive:
+        expected = [f"{path.stem}/{name}" for name in sorted(files)]
+        require(archive.namelist() == expected, "archive member mismatch")
+        for name, member in zip(sorted(files), expected):
+            data = archive.read(member)
+            require(data == files[name], f"content mismatch for {name}")
+            mode = archive.getinfo(member).external_attr >> 16
+            require(mode == (0o100755 if name == EXE else 0o100644), f"wrong mode for {name}")
+            dest = work / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            dest.chmod(mode & 0o777)
+
+
+def smoke(work, version, target):
+    def cli(*args):
+        return run(work / EXE, *args, cwd=work)
+
+    require(cli("--version").strip() == f"shiki {version}", "wrong CLI version")
+    require(json.loads(cli("doctor", "--format=json"))["version"] == version, "doctor mismatch")
+    abi = json.loads(cli("abi"))
+    require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
+    require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
+    cli("check", SAMPLES[0])
+    tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
+                           check=True, capture_output=True, timeout=30)
+    require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")
+    for backend in ("interpreter", "native"):
+        output = cli("run", SAMPLES[0], "--target", backend)
+        require(output == "Some(42)\nNone\nNone\n", f"wrong {backend} result")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--output", type=Path, default=ROOT / "target/candidate")
+    args = parser.parse_args()
+    version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
+    revision = run("git", "rev-parse", "HEAD").strip()
+    require(os.environ.get("GITHUB_SHA", revision) == revision, "unexpected checkout")
+    host = next(s.removeprefix("host: ") for s in run("rustc", "-vV").splitlines()
+                if s.startswith("host: "))
+    require(host == args.target, f"expected {args.target}, got {host}")
+    files = {p: (ROOT / p).read_bytes() for p in (*SAMPLES, BASELINE, "LICENSE")}
+    files[EXE] = (ROOT / "target/release" / EXE).read_bytes()
+    files.update(notices(host))
+    info = {"schemaVersion": 1, "version": version, "target": host, "revision": revision,
+            "rustc": run("rustc", "--version").strip(), "cliSha256": sha(files[EXE])}
+    files["manifest.json"] = encode({**info, "files": {k: sha(v) for k, v in files.items()}})
+    args.output.mkdir(parents=True, exist_ok=True)
+    path = args.output / f"shiki-{version}-{host}.zip"
+    pack(path, files)
+    with tempfile.TemporaryDirectory(prefix="shiki rc ") as tmp:
+        unpack(path, files, Path(tmp))
+        smoke(Path(tmp), version, host)
+    checksum = sha(path.read_bytes())
+    path.with_suffix(".zip.sha256").write_bytes(f"{checksum}  {path.name}\n".encode())
+    path.with_suffix(".json").write_bytes(encode({
+        **info, "file": path.name, "sha256": checksum, "bytes": path.stat().st_size,
+        "status": "passed",
+    }))
+    print(checksum, path.name)
+
+
+if __name__ == "__main__":
+    main()
