@@ -82,8 +82,8 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [構文解析](crates/shiki-syntax/tests/parser.rs) | `supported` | 無損失CST・Unicode識別子・バイト位置・構文エラーからの復帰 | 複数のエラー後も原文と位置を保持 |
 | [型](crates/shiki-interpreter/tests/precision.rs) | `supported` | 局所型推論・符号ありとなしの8〜128ビット整数・F16・BF16・F32・F64 | 整数の境界・丸め・明示的な変換を検査 |
 | [Edition 2026](scripts/edition_review.py) | `supported` | 規範文法・標準API・CLI・ABI 3とv0.9／v1.0開発版からの移行 | 実装に参加していないAIがLinuxとWASIで互換性122件を検査 |
-| [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode文字とバイト数・行・結合・相対パス・数値変換・検査付き整数演算 | Unicodeとオーバーフローの結果を独立計算と照合 |
-| [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック・分岐・反復・再帰・代入・パイプ・制御移動 | 評価順・早期終了・トラップを検査 |
+| [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode 文字列の検索・幅揃え、文字列と数値の書式、検査付き整数演算、有限な F64 の変換、三角関数とべき乗 | Unicodeとオーバーフローの結果を独立計算と照合 |
+| [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック、if let、while let、for、値を返す loop、代入、return、パイプ、再帰、Option・Result の合成 | 評価順・早期終了・トラップを検査 |
 | [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否を検査 |
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
@@ -91,12 +91,12 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 による分岐内の代入、停止尺度を使う相互再帰の契約、境界と代数的データの検証 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI・JSON診断・整形・REPL・LSP・VS Code・複数診断 | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
-| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 同種の要素・長さ・境界検査・値更新・追加・部分列・整列・zip | 更新前の値の保持と範囲外の拒否を検査 |
-| [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価・絞り込み・短絡検索・畳み込み・try_fold | 短絡評価・空入力・コールバック型を検査 |
+| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 添字検査、値更新、検索、重複除去、窓と分割、連結、反転、キーや比較関数による安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
+| [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価の zip・chain・flat_map・rev・step_by、短絡検索、数値集計、キーによる最小・最大、fold・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
 | [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザでの整形・検査・実行とイベントループに制御を返す非同期タスク | ブラウザ用の実行例と診断を検査 |
-| [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 整数・真偽値・文字・文字列キーの値更新・検索・反復 | キーの一意性・値の保持・不正なキーを検査 |
+| [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・Bool・Char・String キーの値更新、検索、反復、Map のキーと値の組の取得 | キーの一意性・値の保持・不正なキーを検査 |
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
