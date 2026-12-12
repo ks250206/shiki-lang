@@ -288,6 +288,15 @@ impl Server {
                 "take",
                 "collect",
                 "fold",
+                "matmul",
+                "transpose",
+                "shape",
+                "data",
+                "sum",
+                "mean",
+                "to_csv",
+                "value",
+                "try_from",
             ] {
                 add(name, 2);
             }
@@ -326,8 +335,8 @@ impl Server {
                 add(name, 14);
             }
             for name in [
-                "Int", "String", "Bool", "F64", "Char", "Array", "Map", "Set", "Iterator",
-                "Option", "Result", "Unit",
+                "Int", "String", "Bool", "F64", "F32", "Tensor", "Quantity", "Char", "Array",
+                "Map", "Set", "Iterator", "Option", "Result", "Unit",
             ] {
                 add(name, 7);
             }

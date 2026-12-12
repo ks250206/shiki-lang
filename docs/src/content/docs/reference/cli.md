@@ -9,6 +9,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | --- | --- |
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
+| `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
@@ -50,6 +51,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-T006` | クロージャが捕捉する可変変数 |
 | `SHK-T007` | トレイトの制約、メソッドの不足や型の違い |
 | `SHK-T008` | 辞書のキー、集合の要素の型 |
+| `SHK-T009` / `SHK-T010` | テンソルの形状・精度と物理量の単位 |
+| `SHK-R008` | 配列の長さとテンソルの要素数 |
 | `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |
 | `SHK-E001` | `Console` 宣言と呼び出し元 |
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |

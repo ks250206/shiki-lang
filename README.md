@@ -81,7 +81,7 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.4 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The v0.5 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -106,7 +106,8 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Packages | partial | Native CLI new, init, add and remove, shiki.toml and local path dependencies |
 | User-defined generic data types | planned |  |
 | Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3 |
-| Tensors | planned |  |
+| Science | partial | F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
+| Kernels | partial | SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply, seeded error reports |
 <!-- capabilities:end -->
 
 ## CLI
@@ -133,6 +134,19 @@ shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
 
 The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [ビルドと実行](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
+
+## Scientific computing
+
+[単位・テンソル・科学データ](https://ks250206.github.io/shiki-lang/guide/science/) · [ブラウザで試す](https://ks250206.github.io/shiki-lang/playground/?example=science)
+
+~~~sh
+cargo run --locked -- run examples/science.shiki
+cargo run --locked -- science --target cpu --seed 42 --format json
+cargo run --locked --features gpu -- run examples/kernel.shiki --target gpu
+cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
+~~~
+
+The last two commands require a WebGPU adapter. The optional backend accelerates F32 tensor addition, subtraction and multiplication. The comparison reports the device, seed and maximum absolute error against a scalar calculation. See [ADR 0008](specification/0008-science.md).
 
 ## Local packages
 
