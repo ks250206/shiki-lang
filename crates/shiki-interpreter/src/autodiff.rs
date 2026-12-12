@@ -219,11 +219,18 @@ pub(super) fn powi(v: &V, n: i64) -> V {
         return float(y);
     }
     let k = n as f64;
-    let partial = k * crate::basics::powi(x, n - 1);
-    let curvature = if n == 1 {
-        0.
+    // For negative n, n - 1 and n - 2 need not fit in i64. For positive
+    // powers evaluate the lowered exponents directly, including at x = 0.
+    let (partial, curvature) = if n < 0 {
+        let partial = k * y / x;
+        (partial, (k - 1.) * partial / x)
+    } else if n == 1 {
+        (1., 0.)
     } else {
-        k * (k - 1.) * crate::basics::powi(x, n - 2)
+        (
+            k * crate::basics::powi(x, n - 1),
+            k * (k - 1.) * crate::basics::powi(x, n - 2),
+        )
     };
     record(
         y,
@@ -255,6 +262,24 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
     if !ta && !tb {
         return float(y);
     }
+    let edge = |v: &V, partial| match v {
+        V::Tracked(_, index) => Edge {
+            index: *index,
+            partial,
+        },
+        _ => NONE,
+    };
+    if op == "/" {
+        // Differentiate the quotient directionally. Squaring the denominator
+        // can underflow even when both the slope and curvature are finite.
+        let db = -y / b;
+        return record(y, [edge(lhs, 1. / b), edge(rhs, db)], |_, v, dy| {
+            [
+                if ta && tb { -(v / b) / b } else { 0. },
+                if tb { -(dy + db * v) / b } else { 0. },
+            ]
+        });
+    }
     // First partials, then the symmetric Hessian [[aa, ab], [ab, bb]].
     // Terms for an untracked operand stay zero, so a constant base or
     // exponent outside the real domain does not poison the tape.
@@ -262,8 +287,14 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         "+" => (1., 1., 0., 0., 0.),
         "-" => (1., -1., 0., 0., 0.),
         "*" => (b, a, 0., 1., 0.),
-        "/" => (1. / b, -y / b, 0., -1. / (b * b), 2. * y / (b * b)),
         "**" | "pow" => {
+            // Do not evaluate 0 * 0^(-1) for constant powers at the origin.
+            if !tb && b == 0. {
+                return float(y);
+            }
+            if !tb && b == 1. {
+                return lhs.clone();
+            }
             let lna = if tb { a.ln() } else { 0. };
             let pa = if ta { b * a.powf(b - 1.) } else { 0. };
             let aa = if ta {
@@ -279,19 +310,21 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
             (pa, y * lna, aa, ab, y * lna * lna)
         }
         "atan2" => {
-            let r = a * a + b * b;
-            let r2 = r * r;
+            let scale = a.abs().max(b.abs());
+            let (x, z) = (a / scale, b / scale);
+            let r = x * x + z * z;
+            let (da, db) = (z / r / scale, -x / r / scale);
             (
-                b / r,
-                -a / r,
-                -2. * a * b / r2,
-                (a * a - b * b) / r2,
-                2. * a * b / r2,
+                da,
+                db,
+                2. * da * db,
+                (x * x - z * z) / (r * r) / scale / scale,
+                -2. * da * db,
             )
         }
         "hypot" => {
-            let h3 = y * y * y;
-            (a / y, b / y, b * b / h3, -a * b / h3, a * a / h3)
+            let (da, db) = (a / y, b / y);
+            (da, db, db * db / y, -da * db / y, da * da / y)
         }
         _ => {
             unsupported();
@@ -299,13 +332,7 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         }
     };
     let (da, db) = (if ta { da } else { 0. }, if tb { db } else { 0. });
-    let edge = |v: &V, partial| match v {
-        V::Tracked(_, index) => Edge {
-            index: *index,
-            partial,
-        },
-        _ => NONE,
-    };
+    let ab = if ta && tb { ab } else { 0. };
     record(y, [edge(lhs, da), edge(rhs, db)], move |u, v, _| {
         let (u, v) = (if ta { u } else { 0. }, if tb { v } else { 0. });
         [

@@ -10,6 +10,25 @@ fn run(body: &str) -> Fallible<String> {
 }
 
 #[test]
+fn powers_and_scaled_derivatives_avoid_spurious_nonfinite_terms() {
+    run(r#"
+        assert 0.0.grad(fn(x:F64) { x.pow(0.0) }) == Ok(0.0)
+        assert 0.0.second_derivative(fn(x:F64) { x ** 0.0 }) == Ok(0.0)
+        assert 0.0.grad(fn(x:F64) { x ** 1.0 }) == Ok(1.0)
+        assert 0.0.second_derivative(fn(x:F64) { x.pow(1.0) }) == Ok(0.0)
+        assert 0.0.second_derivative(fn(x:F64) { x.pow(2.0) }) == Ok(2.0)
+        assert 1.0.grad(fn(x:F64) { x.powi(Int.MIN) }) == Ok(Int.MIN.to_f64())
+        let k = Int.MIN.to_f64()
+        assert (-1.0).second_derivative(fn(x:F64) { x.powi(Int.MIN + 1) }) == Ok(-k*k)
+        assert 1.0.second_derivative(fn(x:F64) { x / 1.0e-200 }) == Ok(0.0)
+        assert 1.0e-200.second_derivative(fn(x:F64) { x.hypot(0.0) }) == Ok(0.0)
+        assert 0.0.grad(fn(x:F64) { x.atan2(1.0e200) }) == Ok(1.0e-200)
+        assert 0.0.grad(fn(x:F64) { x.atan2(0.0) }).is_err()
+    "#)
+    .unwrap();
+}
+
+#[test]
 fn shared_nodes_captures_and_unused_parameters() {
     let out = run(r#"
         let c = 5.0
