@@ -103,6 +103,23 @@ fn useful(
     Some(false)
 }
 
+pub fn irrefutable(globals: &Globals, pattern: &Pattern) -> Fallible<()> {
+    let mut budget = 100_000;
+    match useful(globals, &[vec![cell(pattern)]], vec![None], &mut budget, 0) {
+        Some(false) => Ok(()),
+        Some(true) => Err(Diagnostic::new(
+            "SHK-M001",
+            pattern.span,
+            "for pattern must match every element",
+        )),
+        None => Err(Diagnostic::new(
+            "SHK-M003",
+            pattern.span,
+            "pattern coverage analysis limit exceeded",
+        )),
+    }
+}
+
 pub fn check(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
     let mut rows = vec![];
     let mut budget = 100_000;

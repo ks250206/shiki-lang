@@ -306,7 +306,9 @@ impl Scope<'_> {
             Lit(_) | Return(None) => {}
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
-                self.resolve(n, "value")?;
+                if !matches!(n.text.as_str(), "Map.new" | "Set.new") {
+                    self.resolve(n, "value")?;
+                }
                 for a in args {
                     self.expr(a)?;
                 }
@@ -350,6 +352,11 @@ impl Scope<'_> {
                 if let Some(n) = n {
                     self.expr(n)?;
                 }
+            }
+            For(pattern, items, body) => {
+                self.expr(items)?;
+                self.pattern(pattern)?;
+                self.expr(body)?;
             }
             Match(v, arms) => {
                 self.expr(v)?;

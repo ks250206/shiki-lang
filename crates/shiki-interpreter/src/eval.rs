@@ -1,7 +1,7 @@
 use crate::{
     Checked,
     types::{Globals, tag},
-    value::{Pipeline, Stage, Value},
+    value::{Key, Pipeline, Source, Stage, Value},
 };
 use shiki_syntax::*;
 use std::{
@@ -154,16 +154,14 @@ impl Vm<'_> {
     fn traverse(
         &mut self,
         pipeline: &Pipeline,
-        mut fold: Option<(Value, Value)>,
         span: Span,
-    ) -> Eval {
+        mut consume: impl FnMut(&mut Self, Value) -> Result<(), Exit>,
+    ) -> Result<(), Exit> {
         let mut stages = pipeline.stages.clone();
-        let mut output = vec![];
-        'items: for item in pipeline.source.iter() {
+        'items: for mut v in pipeline.source.iter() {
             if stages.iter().any(|s| matches!(s, Stage::Take(0))) {
                 break;
             }
-            let mut v = item.clone();
             for stage in &mut stages {
                 match stage {
                     Stage::Map(f) => v = self.apply(f, vec![v], span)?,
@@ -175,16 +173,9 @@ impl Vm<'_> {
                     Stage::Take(n) => *n -= 1,
                 }
             }
-            if let Some((acc, f)) = fold.as_mut() {
-                *acc = self.apply(f, vec![std::mem::replace(acc, UNIT), v], span)?;
-            } else {
-                output.push(v);
-            }
+            consume(self, v)?;
         }
-        match fold {
-            Some((acc, _)) => Ok(acc),
-            None => Ok(Value::array(output, span)?),
-        }
+        Ok(())
     }
 
     fn method(&mut self, base: Value, name: &Name, mut args: Vec<Value>, span: Span) -> Eval {
@@ -212,17 +203,66 @@ impl Vm<'_> {
                     Value::variant("None", vec![], span)?
                 }
             }
-            (Value::Array(xs, d), "iter") => Value::Iterator(
-                Rc::new(Pipeline {
-                    source: xs.clone(),
-                    stages: vec![],
-                }),
-                *d,
-            ),
-            (Value::Iterator(p, _), "collect") => return self.traverse(p, None, span),
+            (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
+            (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
+            (Value::Map(m, _), "contains_key") => {
+                Value::Lit(Literal::Bool(m.contains_key(&Key::from_value(&args[0]))))
+            }
+            (Value::Map(m, _), "get") => match m.get(&Key::from_value(&args[0])) {
+                Some(v) => Value::variant("Some", vec![v.clone()], span)?,
+                None => Value::variant("None", vec![], span)?,
+            },
+            (Value::Map(..), "insert" | "remove") => {
+                let Value::Map(mut map, _) = base else {
+                    unreachable!()
+                };
+                let key = Key::from_value(&args[0]);
+                if op == "insert" {
+                    Rc::make_mut(&mut map).insert(key, args.pop().unwrap());
+                } else {
+                    Rc::make_mut(&mut map).remove(&key);
+                }
+                let depth = Value::depth(map.values(), span)?;
+                Value::Map(map, depth)
+            }
+            (Value::Set(s), "contains") => {
+                Value::Lit(Literal::Bool(s.contains(&Key::from_value(&args[0]))))
+            }
+            (Value::Set(_), "insert" | "remove") => {
+                let Value::Set(mut set) = base else {
+                    unreachable!()
+                };
+                let key = Key::from_value(&args[0]);
+                if op == "insert" {
+                    Rc::make_mut(&mut set).insert(key);
+                } else {
+                    Rc::make_mut(&mut set).remove(&key);
+                }
+                Value::Set(set)
+            }
+            (Value::Map(m, d), "values") => {
+                Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
+            }
+            (Value::Array(..) | Value::Set(_), "iter") | (Value::Map(..), "keys") => {
+                let (p, d) = base.pipeline();
+                Value::Iterator(p, d)
+            }
+            (Value::Iterator(p, _), "collect") => {
+                let mut output = vec![];
+                self.traverse(p, span, |_, v| {
+                    output.push(v);
+                    Ok(())
+                })?;
+                Value::array(output, span)?
+            }
             (Value::Iterator(p, _), "fold") => {
                 let f = args.pop().unwrap();
-                return self.traverse(p, Some((args.pop().unwrap(), f)), span);
+                let mut acc = args.pop().unwrap();
+                self.traverse(p, span, |vm, v| {
+                    acc = vm.apply(&f, vec![std::mem::replace(&mut acc, UNIT), v], span)?;
+                    Ok(())
+                })?;
+                acc
             }
             (Value::Iterator(p, _), _) => {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
@@ -384,6 +424,8 @@ impl Vm<'_> {
                     return self.apply(&fun, args, span);
                 }
                 match n.text.as_str() {
+                    "Map.new" => Value::Map(Default::default(), 1),
+                    "Set.new" => Value::Set(Default::default()),
                     "print" | "println" => {
                         let end = if n.text == "println" { "\n" } else { "" };
                         write!(self.out, "{}{end}", args[0])
@@ -431,6 +473,19 @@ impl Vm<'_> {
                 } else {
                     UNIT
                 }
+            }
+            For(pattern, items, body) => {
+                let (pipeline, _) = self.expr(items, env)?.pipeline();
+                self.traverse(&pipeline, span, |vm, item| {
+                    let mut bindings = Scope::new();
+                    let matched = matches_pattern(pattern, &item, &mut bindings);
+                    debug_assert!(matched, "checked irrefutable pattern");
+                    env.push(bindings);
+                    vm.expr(body, env)?;
+                    env.pop();
+                    Ok(())
+                })?;
+                UNIT
             }
             While(cond, body) => {
                 while self.expr(cond, env)?.truth() {

@@ -1,6 +1,6 @@
 use shiki_syntax::{Closure, Diagnostic, Fallible, Literal, Span};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     rc::Rc,
 };
@@ -11,6 +11,8 @@ use std::{
 pub enum Value {
     Lit(Literal),
     Array(Rc<[Value]>, usize),
+    Map(Rc<BTreeMap<Key, Value>>, usize),
+    Set(Rc<BTreeSet<Key>>),
     NamedFn(String),
     Closure(Rc<Closure>, Rc<HashMap<String, Value>>, usize),
     Iterator(Rc<Pipeline>, usize),
@@ -18,9 +20,66 @@ pub enum Value {
     Record(String, Rc<BTreeMap<String, Value>>, usize),
 }
 
+// Only types with total equality are accepted by Ty::check_key.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    Int(i64),
+    Bool(bool),
+    Char(char),
+    String(String),
+}
+
+impl Key {
+    pub fn from_value(value: &Value) -> Self {
+        match value {
+            Value::Lit(Literal::Int(n)) => Self::Int(*n),
+            Value::Lit(Literal::Bool(b)) => Self::Bool(*b),
+            Value::Lit(Literal::Char(c)) => Self::Char(*c),
+            Value::Lit(Literal::String(s)) => Self::String(s.clone()),
+            _ => unreachable!("checked key"),
+        }
+    }
+    fn value(&self) -> Value {
+        Value::Lit(match self {
+            Self::Int(n) => Literal::Int(*n),
+            Self::Bool(b) => Literal::Bool(*b),
+            Self::Char(c) => Literal::Char(*c),
+            Self::String(s) => Literal::String(s.clone()),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub enum Source {
+    Array(Rc<[Value]>),
+    Keys(Rc<BTreeMap<Key, Value>>),
+    Values(Rc<BTreeMap<Key, Value>>),
+    Set(Rc<BTreeSet<Key>>),
+    Range(std::ops::Range<i64>),
+}
+
+impl Source {
+    pub fn iter(&self) -> Box<dyn Iterator<Item = Value> + '_> {
+        match self {
+            Self::Array(a) => Box::new(a.iter().cloned()),
+            Self::Keys(m) => Box::new(m.keys().map(Key::value)),
+            Self::Values(m) => Box::new(m.values().cloned()),
+            Self::Set(s) => Box::new(s.iter().map(Key::value)),
+            Self::Range(r) => Box::new(r.clone().map(|n| Value::Lit(Literal::Int(n)))),
+        }
+    }
+
+    pub fn pipeline(self) -> Rc<Pipeline> {
+        Rc::new(Pipeline {
+            source: self,
+            stages: vec![],
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Pipeline {
-    pub source: Rc<[Value]>,
+    pub source: Source,
     pub stages: Vec<Stage>,
 }
 
@@ -37,6 +96,8 @@ impl PartialEq for Value {
         match (self, other) {
             (Self::Lit(a), Self::Lit(b)) => a == b,
             (Self::Array(a, _), Self::Array(b, _)) => a == b,
+            (Self::Map(a, _), Self::Map(b, _)) => a == b,
+            (Self::Set(a), Self::Set(b)) => a == b,
             (Self::Record(n, a, _), Self::Record(m, b, _)) => n == m && a == b,
             (Self::Variant(n, a, _), Self::Variant(m, b, _)) => n == m && a == b,
             _ => false,
@@ -58,6 +119,26 @@ impl fmt::Display for Value {
             },
             Self::Closure(..) | Self::NamedFn(_) => f.write_str("<function>"),
             Self::Iterator(..) => f.write_str("<iterator>"),
+            Self::Map(m, _) => {
+                f.write_str("Map{")?;
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}: {v}", k.value())?;
+                }
+                f.write_str("}")
+            }
+            Self::Set(s) => {
+                f.write_str("Set{")?;
+                for (i, k) in s.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    k.value().fmt(f)?;
+                }
+                f.write_str("}")
+            }
             Self::Array(xs, _) => {
                 f.write_str("[")?;
                 for (i, v) in xs.iter().enumerate() {
@@ -108,7 +189,8 @@ impl Value {
             .map(|v| match v {
                 Self::Lit(_) | Self::NamedFn(_) => 0,
                 Self::Array(_, d) | Self::Closure(_, _, d) | Self::Iterator(_, d) => *d,
-                Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
+                Self::Set(_) => 1,
+                Self::Map(_, d) | Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
             })
             .max()
             .unwrap_or(0);
@@ -125,6 +207,16 @@ impl Value {
     pub fn array(items: Vec<Value>, span: Span) -> Fallible<Self> {
         let depth = Self::depth(items.iter(), span)?;
         Ok(Self::Array(items.into(), depth))
+    }
+
+    pub fn pipeline(&self) -> (Rc<Pipeline>, usize) {
+        match self {
+            Self::Array(xs, d) => (Source::Array(xs.clone()).pipeline(), *d),
+            Self::Map(map, d) => (Source::Keys(map.clone()).pipeline(), *d),
+            Self::Set(keys) => (Source::Set(keys.clone()).pipeline(), 1),
+            Self::Iterator(p, d) => (p.clone(), *d),
+            _ => unreachable!("checked iterable"),
+        }
     }
 
     pub fn integer(&self) -> i64 {
@@ -204,6 +296,7 @@ impl Value {
                     "/" | "%" if b == 0 => {
                         return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
                     }
+                    "..<" => return Ok(Value::Iterator(Source::Range(a..b).pipeline(), 1)),
                     "+" => a.checked_add(b),
                     "-" => a.checked_sub(b),
                     "*" => a.checked_mul(b),

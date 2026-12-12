@@ -227,3 +227,107 @@ fn direct_field_calls_apply_the_stored_function_once() {
     let bad = "struct Ops { f: Int } fn main() { let ops = Ops { f: 0 }; ops.f(1) }";
     assert_eq!(run(bad).unwrap_err().code, "SHK-T001");
 }
+
+#[test]
+fn collection_updates_are_values_and_keys_are_unique() {
+    run(r#"
+        fn main() {
+          let old = Map.new().insert("a", 1)
+          let new = old.insert("a", 2).insert("b", 3)
+          assert old.get("a") == Some(1)
+          assert old.get("b") == None
+          assert new.get("a") == Some(2)
+          assert new.contains_key("b")
+          assert new.remove("a").len() == 1
+          assert new.remove("absent") == new
+          assert new == Map.new().insert("b", 3).insert("a", 2)
+          let s = Set.new().insert('a').insert('b').insert('a')
+          assert s.len() == 2
+          assert s.remove('b') == Set.new().insert('a')
+          assert s.contains('b')
+          assert Set.new().insert(true).contains(true)
+          assert new.values().fold(0, fn(n: Int, x: Int) { n + x }) == 5
+          assert new.keys().collect().len() == 2
+          assert s.iter().collect().len() == 2
+        }
+    "#)
+    .unwrap();
+}
+
+#[test]
+fn for_uses_a_snapshot_and_fresh_bindings() {
+    run(r#"
+        enum Pair { PairOf(Int, Int) }
+        fn main() {
+          let mut xs = [1,2]
+          let mut sum = 0
+          for i in xs {
+            xs[1] = 99
+            sum += i
+          }
+          assert sum == 3
+          for PairOf(a,b) in [PairOf(2,3)] { sum += a * b }
+          assert sum == 9
+          let mut m = Map.new().insert(1, 5).insert(2, 6)
+          let mut s = Set.new().insert(2).insert(3)
+          for k in m { m = m.remove(k) }
+          for k in s { s = s.remove(k) }
+          assert m.len() == 0 && s.len() == 0
+          let i = 10
+          let mut f = fn() { 0 }
+          for i in 0..<3 { f = fn() { i } }
+          assert i == 10 && f() == 2
+          for _ in 4..<4 { assert false }
+          for _ in 5..<1 { assert false }
+        }
+    "#)
+    .unwrap();
+}
+
+#[test]
+fn ranges_and_for_are_lazy_and_reusable() {
+    run(r#"
+        fn first() -> Int {
+          for n in [2,0].iter().map(fn(x: Int) { 6 / x }) { return n }
+          0
+        }
+        fn main() {
+          assert first() == 3
+          let r = (0..<Int.MAX).take(4).filter(fn(n: Int) { n > 0 })
+          assert r.collect() == [1,2,3]
+          let mut total = 0
+          for n in r { total += n }
+          assert total == 6
+          assert (-2..<2).collect() == [-2,-1,0,1]
+          assert (Int.MAX - 1..<Int.MAX).collect().len() == 1
+        }
+    "#)
+    .unwrap();
+}
+
+#[test]
+fn invalid_keys_and_for_patterns_are_rejected_before_execution() {
+    for (body, code) in [
+        ("let m: Map[F64, Bool] = Map.new()", "SHK-T008"),
+        ("let s = Set.new().insert(1.5)", "SHK-T008"),
+        ("let m = Map.new().insert([1], 0)", "SHK-T008"),
+        ("let m = Map.new()", "SHK-T003"),
+        ("let m = Map.new().insert(1,true).get(false)", "SHK-T001"),
+        ("let s = Set.new().insert(1).insert(true)", "SHK-T001"),
+        (
+            "let m = Map.new().insert(0,fn() { 1 }); assert m == m",
+            "SHK-T001",
+        ),
+        ("for n in 1 { }", "SHK-T001"),
+        ("for n in 0..<true { }", "SHK-T001"),
+        ("for n in [1,2] { n }", "SHK-T001"),
+        ("for Some(n) in [Some(1)] { }", "SHK-M001"),
+        ("for n in [1] {} ; let x = n", "SHK-N001"),
+    ] {
+        assert_eq!(
+            run(&format!("fn main() {{ {body} }}")).unwrap_err().code,
+            code,
+            "{body}"
+        );
+    }
+}
