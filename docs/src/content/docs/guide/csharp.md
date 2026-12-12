@@ -1,0 +1,88 @@
+---
+title: C# から Shiki を呼ぶ
+description: 測定値を補正する Shiki 関数を .NET 8 から呼び出します。配列と文字列の受け渡し、契約違反の扱い、配布するファイルを確認します。
+---
+
+## 測定値を補正する
+
+[ブラウザの例](../interop/)と同じ `examples/interop/calibration.shiki` を使います。次の関数は測定値の配列と、各値から引く補正量を受け取ります。
+
+```shiki
+fn correct(x: F64, bias: F64) -> F64 {
+  x - bias
+}
+
+pub fn calibrate(samples: Array[F64], bias: F64) -> Array[F64] {
+  samples.iter().map(fn(x: F64) { correct(x, bias) }).collect()
+}
+```
+
+リポジトリのルートで、ネイティブ版の `shiki`、安定版の Rust とリンカー、.NET 8 SDK を用意します。次のコマンドで C# のコードと、実行する環境に合わせた共有ライブラリを生成します。
+
+```sh
+mkdir -p out/csharp
+cp examples/interop/csharp/Calibration.csproj examples/interop/csharp/Program.cs out/csharp/
+shiki build examples/interop/calibration.shiki --bindings csharp -o out/csharp/Calibration.cs
+dotnet run --project out/csharp/Calibration.csproj -c Release
+```
+
+```text title="実行結果"
+sample 測定🧪: 1, 2.25
+```
+
+`Calibration.cs` には静的クラス `ShikiCalibration` ができます。公開関数は Shiki と同じ名前で呼び出せます。内部の `correct` は公開されません。
+
+```csharp
+double[] samples = [1.25, 2.5];
+double[] corrected = ShikiCalibration.calibrate(samples, 0.25);
+string label = ShikiCalibration.label("測定🧪");
+```
+
+`corrected` は C# が所有する新しい配列です。呼び出し後に `samples` を書き換えたり、もう一度 `calibrate` を呼び出したりしても、前の結果はそのまま読めます。呼び出し中の入力配列を他のスレッドから変更しないでください。
+
+## 契約違反を処理する
+
+同じファイルの `ratio` には、分母が 0 でないという事前条件があります。違反すると生成クラスの `CallException` に診断コードが入ります。例外を処理した後もライブラリを使えます。
+
+```csharp
+try
+{
+    ShikiCalibration.ratio(1, 0);
+}
+catch (ShikiCalibration.CallException ex) when (ex.Message.Contains("SHK-R004"))
+{
+    Console.WriteLine("分母を確認してください");
+}
+Console.WriteLine(ShikiCalibration.ratio(3, 2)); // 1.5
+```
+
+## 使える型
+
+| Shiki | C# |
+| --- | --- |
+| `Int`、`I64` | `long` |
+| `F32`、`F64` | `float`、`double` |
+| `Bool` | `bool` |
+| `Char` | `System.Text.Rune` |
+| `String` | `string` |
+| `Array[Int]`、`Array[I64]` | `long[]` |
+| `Array[F32]`、`Array[F64]` | `float[]`、`double[]` |
+| `Unit`（戻り値のみ） | `void` |
+
+空の配列や文字列を渡せます。文字列中の `\0` も保持します。`null` は `ArgumentNullException`、対応するペアのないサロゲートは `EncoderFallbackException` になります。
+
+入口のファイルにある、同期的で効果や型引数を持たない `pub fn` が対象です。`Option`、`Result`、テンソル、入れ子の配列など、表にない型を公開すると `SHK-B001` になります。ライブラリには `main` は不要です。
+
+## アプリに組み込む
+
+生成した `.cs` をプロジェクトに加え、同時に生成した `shiki-…` という名前の共有ライブラリを実行ファイルと一緒に配布します。サンプルの `Calibration.csproj` は次の設定でビルド先と発行先にコピーします。
+
+```xml
+<ItemGroup>
+  <Content Include="shiki-*.so;shiki-*.dylib;shiki-*.dll"
+           CopyToOutputDirectory="PreserveNewest"
+           CopyToPublishDirectory="PreserveNewest" />
+</ItemGroup>
+```
+
+`--format json` を付けると、`path` が C# ファイル、`library` が対応する共有ライブラリを示します。実行時は `AppContext.BaseDirectory` にあるファイルの SHA-256 と ABI を検査します。生成した組をそろえ、実行環境の OS と CPU に合わせてビルドしてください。

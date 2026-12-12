@@ -1,0 +1,190 @@
+//! Generate matching C ABI entry points and .NET delegates from one checked
+//! signature. All buffers have element counts, including UTF-8 byte strings.
+use super::*;
+
+struct Binding {
+    public: &'static str,
+    rust: &'static str,
+    wire: &'static str,
+    release: Option<&'static str>,
+}
+
+fn binding(f: &Export<'_>, ty: &Ty, result: bool) -> Fallible<Binding> {
+    let (public, rust, wire, release) = match ty {
+        Ty::Unit if result => ("void", "u8", "byte", None),
+        Ty::Int => ("long", "i64", "long", None),
+        Ty::F64 => ("double", "f64", "double", None),
+        Ty::Narrow(Dtype::F32) => ("float", "f32", "float", None),
+        Ty::Bool => ("bool", "u8", "byte", None),
+        Ty::Char => ("Rune", "u32", "uint", None),
+        Ty::String => ("string", "u8", "byte", Some("FreeBytes")),
+        Ty::Array(t) if **t == Ty::Int => ("long[]", "i64", "long", Some("FreeI64")),
+        Ty::Array(t) if **t == Ty::F64 => ("double[]", "f64", "double", Some("FreeF64")),
+        Ty::Array(t) if **t == Ty::Narrow(Dtype::F32) => {
+            ("float[]", "f32", "float", Some("FreeF32"))
+        }
+        _ => return Err(f.invalid(format!("unsupported C# boundary type {ty}"))),
+    };
+    Ok(Binding {
+        public,
+        rust,
+        wire,
+        release,
+    })
+}
+
+fn export(source: &mut String, module: &mut String, index: usize, f: &Export<'_>) -> Fallible<()> {
+    let mut native = String::new();
+    let mut delegate = String::new();
+    let mut args = Vec::new();
+    let mut invoke = String::new();
+    let mut decode = String::new();
+    let mut prepare = String::new();
+
+    for (i, t) in f.params.iter().enumerate() {
+        let Binding {
+            public,
+            rust,
+            wire,
+            release,
+        } = binding(f, t, false)?;
+        args.push(format!("{public} a{i}"));
+        if release.is_some() {
+            write!(native, "a{i}: *const {rust}, n{i}: usize, ").unwrap();
+            write!(delegate, "[In] {wire}[] a{i}, nuint n{i}, ").unwrap();
+            writeln!(decode, "let a{i} = cs_input(a{i}, n{i})?;").unwrap();
+            writeln!(prepare, "        ArgumentNullException.ThrowIfNull(a{i});").unwrap();
+            if *t == Ty::String {
+                writeln!(prepare, "        byte[] b{i} = Utf8.GetBytes(a{i});").unwrap();
+                write!(invoke, "b{i}, (nuint)b{i}.Length, ").unwrap();
+                writeln!(
+                    decode,
+                    "let a{i} = String::from_utf8(a{i}).map_err(|_| \"invalid UTF-8\")?;"
+                )
+                .unwrap();
+            } else {
+                write!(invoke, "a{i}, (nuint)a{i}.Length, ").unwrap();
+            }
+        } else {
+            write!(native, "a{i}: {rust}, ").unwrap();
+            write!(delegate, "{wire} a{i}, ").unwrap();
+            match t {
+                Ty::Bool => {
+                    write!(invoke, "a{i} ? (byte)1 : (byte)0, ").unwrap();
+                    writeln!(decode, "let a{i} = match a{i} {{ 0 => false, 1 => true, _ => return Err(\"invalid Bool\".into()) }};").unwrap();
+                }
+                Ty::Char => {
+                    write!(invoke, "(uint)a{i}.Value, ").unwrap();
+                    writeln!(
+                        decode,
+                        "let a{i} = char::from_u32(a{i}).ok_or(\"invalid Unicode scalar\")?;"
+                    )
+                    .unwrap();
+                }
+                _ => write!(invoke, "a{i}, ").unwrap(),
+            }
+        }
+    }
+
+    let Binding {
+        public,
+        rust,
+        wire,
+        release,
+    } = binding(f, f.result, true)?;
+    let (out, managed_out, returned) = if let Some(free) = release {
+        let take = format!("Take<{wire}>(result, Marshal.Copy, {free})");
+        let value = if *f.result == Ty::String {
+            format!("Utf8.GetString({take})")
+        } else {
+            take
+        };
+        (format!("CsBuffer<{rust}>"), "Buffer", value)
+    } else {
+        let value = match f.result {
+            Ty::Unit => "",
+            Ty::Char => "new Rune(result)",
+            Ty::Bool => "result != 0",
+            _ => "result",
+        };
+        (rust.into(), wire, value.into())
+    };
+    let encoded = match f.result {
+        Ty::Unit => "0u8",
+        Ty::Bool => "u8::from(result)",
+        Ty::Char => "u32::from(result)",
+        Ty::String => "CsBuffer::new(result.into_bytes())",
+        Ty::Array(_) => "CsBuffer::new(result)",
+        _ => "result",
+    };
+    let symbol = format!("shiki_cs_call_{index}");
+    writeln!(
+        source,
+        r#"
+#[unsafe(no_mangle)]
+unsafe extern "C" fn {symbol}({native}out: *mut {out}) -> *mut c_char {{
+    unsafe {{ foreign(out, || {{
+        {decode}
+        let result: {} = {};
+        Ok({encoded})
+    }}) }}
+}}"#,
+        rust_type(f.result),
+        f.call()
+    )
+    .unwrap();
+    writeln!(
+        module,
+        r#"
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate nint Fn{index}({delegate}out {managed_out} result);
+    private static readonly Fn{index} Call{index} = Bind<Fn{index}>("{symbol}");
+
+    public static {public} @{}({})
+    {{
+{prepare}        Check(Call{index}({invoke}out var result));"#,
+        f.name,
+        args.join(", ")
+    )
+    .unwrap();
+    if !returned.is_empty() {
+        writeln!(module, "        return {returned};").unwrap();
+    }
+    module.push_str("    }\n");
+    Ok(())
+}
+
+fn class_name(path: &Path) -> String {
+    // The prefix also protects C# keywords and file names beginning with digits.
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Api");
+    let mut name = String::from("Shiki");
+    for (i, c) in stem.chars().enumerate() {
+        name.push(if !c.is_ascii_alphanumeric() {
+            '_'
+        } else if i == 0 {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        });
+    }
+    name
+}
+
+pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], path: &Path) -> Fallible<Artifact> {
+    let mut source = library(checked)?;
+    source.push_str(include_str!("native.rs.in"));
+    source.push_str(include_str!("foreign.rs.in"));
+    source.push_str(include_str!("csharp.rs.in"));
+    let mut module = String::from(include_str!("csharp.cs.in"));
+    for (i, f) in api.iter().enumerate() {
+        export(&mut source, &mut module, i, f)?;
+    }
+    module.push_str("}\n");
+    let binary = compile(&source, false)?;
+    let name = binary_name(&binary, std::env::consts::DLL_EXTENSION);
+    let module = module
+        .replace("__LIBRARY__", &name)
+        .replace("__HASH__", &format!("{:x}", Sha256::digest(&binary)))
+        .replace("__CLASS__", &class_name(path));
+    Ok((module.into_bytes(), Some((name, binary))))
+}

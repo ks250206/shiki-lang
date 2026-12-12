@@ -102,7 +102,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
-       shiki build [file.shiki|directory] [--target native] --bindings python|rust [-o FILE]
+       shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu|js]
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]

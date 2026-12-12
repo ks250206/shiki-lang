@@ -79,6 +79,7 @@ fn ffi_type(t: &Ty) -> String {
 }
 
 fn python_ffi(source: &mut String, module: &mut String, api: &[Export<'_>]) {
+    source.push_str(include_str!("foreign.rs.in"));
     source.push_str(include_str!("python.rs.in"));
     for (index, f) in api.iter().enumerate() {
         let symbol = format!("shiki_call_{index}");

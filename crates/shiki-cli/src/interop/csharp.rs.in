@@ -1,0 +1,47 @@
+// Managed inputs are borrowed only until the matching call returns.
+// Copy before invoking Shiki. Never dereference a null empty-array pointer.
+unsafe fn cs_input<T: Copy>(data: *const T, len: usize) -> Result<Vec<T>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if data.is_null() || !data.is_aligned() || len > isize::MAX as usize / std::mem::size_of::<T>() {
+        return Err("invalid managed buffer".into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+}
+
+#[repr(C)]
+struct CsBuffer<T> {
+    data: *mut T,
+    len: usize,
+}
+
+impl<T> CsBuffer<T> {
+    fn new(values: Vec<T>) -> Self {
+        let len = values.len();
+        let data = Box::into_raw(values.into_boxed_slice()).cast();
+        Self { data, len }
+    }
+}
+
+// A boxed slice needs only the pointer and element count to be reclaimed.
+// Each entry accepts its original result exactly once, including empty slices.
+macro_rules! cs_release {
+    ($name:ident, $ty:ty) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(buf: CsBuffer<$ty>) {
+            let raw = std::ptr::slice_from_raw_parts_mut(buf.data, buf.len);
+            drop(unsafe { Box::from_raw(raw) });
+        }
+    };
+}
+cs_release!(shiki_cs_free_bytes, u8);
+cs_release!(shiki_cs_free_i64, i64);
+cs_release!(shiki_cs_free_f32, f32);
+cs_release!(shiki_cs_free_f64, f64);
+
+#[unsafe(no_mangle)]
+extern "C" fn shiki_cs_abi(version: u32, pointer: u32, buffer: u32) -> u8 {
+    u8::from(version == 1 && pointer as usize == std::mem::size_of::<usize>()
+        && buffer as usize == std::mem::size_of::<CsBuffer<u8>>())
+}
