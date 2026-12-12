@@ -555,17 +555,14 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
   if !ssr.is_finite() {
     return Err("non-finite residual at the initial parameters")
   }
-  let mut lambda = -1.0
+  // The step scales lambda by diag(J'J) below. Scaling twice would make
+  // convergence depend on the units of the measurement uncertainties.
+  let mut lambda = 1.0e-3
   let mut iterations = 0
   let mut done = false
   while !done {
     let rows = jacobian(model, x, w, p, free)?
     let (a, g) = normal(rows, x, y, w, model, p)
-    if lambda < 0.0 {
-      let mut top = 0.0
-      for u in 0..<k { top = top.max(a[u][u]) }
-      lambda = 1.0e-3 * if top > 0.0 { top } else { 1.0 }
-    }
     let mut accepted = false
     while !accepted && !done {
       iterations += 1
@@ -616,7 +613,7 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
             ssr = next
             lambda = (lambda / 10.0).max(1.0e-15)
             accepted = true
-            if gain <= options.tolerance * (ssr + options.tolerance) || moved <= options.tolerance {
+            if gain <= options.tolerance * ssr || moved <= options.tolerance {
               done = true
             }
           } else {
@@ -676,7 +673,7 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
       residuals: residuals,
       chi_square: ssr,
       reduced_chi_square: scale,
-      r_squared: if total > 0.0 { 1.0 - plain / total } else { 1.0 },
+      r_squared: if total > 0.0 { 1.0 - plain / total } else if plain == 0.0 { 1.0 } else { 0.0 },
       iterations: iterations,
     })
 }
@@ -749,6 +746,7 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
         (0..<(n + 1)).map(fn(j: Int) { (if i == j { 1.0 } else { 0.0 }) - gamma * width * jac[i][j] }).collect()
       }).collect()
     let mut accepted = false
+    let mut shrink = 0.5
     match solve_dense(m, fz) {
       Err(e) => (),
       Ok(k1) => {
@@ -775,14 +773,14 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
               }
             }
             let factor = if error.is_finite() && error > 0.0 { (0.9 / error.sqrt()).clamp(0.2, 5.0) } else if error == 0.0 { 5.0 } else { 0.2 }
-            h *= if accepted { factor } else { factor.min(0.9) }
+            if accepted { h *= factor } else { shrink = factor.min(0.5) }
           },
         }
       },
     }
-    if !accepted && h.abs() > 0.0 {
-      // A singular stage matrix or a rejected step: shrink and retry.
-      h *= 0.5
+    if !accepted {
+      h *= shrink
+      if t + h == target { return Err("stiff solver step underflow") }
     }
   }
   Err("stiff solver step limit exceeded")
@@ -808,4 +806,3 @@ pub fn stiff_path(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initi
   }
   Ok(out)
 }
-

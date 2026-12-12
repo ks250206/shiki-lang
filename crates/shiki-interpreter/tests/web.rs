@@ -779,3 +779,55 @@ async fn main() effects { Async, FileSystem, Console } {
     );
     assert_eq!(run(source, &Policy::default()), "denied\n");
 }
+
+#[test]
+fn failing_requests_answer_500_without_stopping_the_server() {
+    let addr = address();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("policy.json");
+    fs::write(&file, grants(&addr).to_string()).unwrap();
+    let policy = Policy::load(file.to_str().unwrap()).unwrap();
+    let src = r#"
+import std.http
+import std.web
+import std.bytes
+
+async fn handler(req: http.Request) -> Result[http.Response,String] effects { Async } {
+  if req.path == "/fail" { return Err("rejected " + req.path) }
+  if req.path == "/bad-status" { return Ok(http.empty(42)) }
+  http.text(200, "ok " + req.path)
+}
+fn plain(req: http.Request) -> http.Response {
+  if req.path == "/bad-status" { http.empty(42) } else { http.empty(204) }
+}
+async fn serve_plain(server: HttpServer) -> Result[Unit,String] effects { Async, Network } {
+  await web.serve(server,plain,2)
+}
+async fn client(paths: Array[String]) -> Result[Unit,String] effects { Async, Network, Console } {
+  let mut seen: Array[Int] = []
+  for path in paths {
+    let response = (await web.request("ADDR",http.request("GET",path)))?
+    seen = seen.push(response.status)
+  }
+  println(seen)
+  Ok(())
+}
+async fn main() -> Result[Unit,String] effects { Async, Console, Network } {
+  let server = (await Http.listen("ADDR"))?
+  let first = await Task.join(web.serve_async(server,handler,4),client(["/fail","/ok","/bad-status","/ok"]))
+  println(first)
+  let second = await Task.join(serve_plain(server),client(["/bad-status","/ok"]))
+  println(second)
+  let third = await Task.join(web.serve_async(server,handler,1),client(["/ok"]))
+  println(third)
+  await Http.close(server)
+}
+"#
+    .replace("ADDR", &addr);
+    assert_eq!(
+        run(&src, &policy),
+        "[500, 200, 500, 200]\n[Err(rejected /fail), Ok(())]\n\
+         [500, 204]\n[Err(expected a final HTTP status in 200..599), Ok(())]\n\
+         [200]\n[Ok(()), Ok(())]\n"
+    );
+}

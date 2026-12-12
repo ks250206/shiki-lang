@@ -39,6 +39,39 @@ fn near(actual: Array[F64], expected: Array[F64], tolerance: F64) -> Bool {
 "#;
 
 #[test]
+fn fits_and_statistics_are_stable_across_scales() {
+    verify(
+        r#"
+import std.numeric
+import std.stats
+fn linear(x: F64, p: Array[F64]) -> F64 { x * p[0] }
+fn main() {
+  let x = [0.0, 1.0, 2.0]
+  let o = numeric.fit_options(1)
+  for s in [1.0e-8, 1.0, 1.0e8] {
+    let opt = numeric.FitOptions { lower: o.lower, upper: o.upper, vary: o.vary,
+      sigma: [s, s, s], max_iterations: o.max_iterations, tolerance: o.tolerance }
+    let fit = numeric.curve_fit_with(linear, x, x, [0.0], opt).unwrap()
+    assert (fit.params[0] - 1.0).abs() < 1.0e-9
+  }
+  let constant = numeric.curve_fit(linear, x, [1.0, 1.0, 1.0], [0.0]).unwrap()
+  assert constant.r_squared == 0.0
+  for s in [1.0e100, 1.0e-100] {
+    let v = [s, 2.0*s, 3.0*s]
+    assert stats.pearson(v, v).unwrap().statistic == 1.0
+    assert stats.linregress(v, v).unwrap().r_squared == 1.0
+    assert stats.ttest_ind(v, v, false).unwrap().p_value == 1.0
+  }
+  let line = stats.linregress([1.0,2.0,3.0,4.0,5.0],
+    [100000001.0,199999999.0,300000001.0,399999999.0,500000001.0]).unwrap()
+  assert (line.slope_error - 0.4).abs() < 1.0e-8
+  assert (line.intercept_error - 0.4 * 11.0.sqrt()).abs() < 1.0e-8
+}
+"#,
+    );
+}
+
+#[test]
 fn curve_fit_matches_scipy_parameters_and_standard_errors() {
     verify(&format!(
         r#"{GAUSSIAN}
