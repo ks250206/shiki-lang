@@ -12,6 +12,7 @@ test('CLI in Wasm runs the same programs as the host', async () => {
   for (const [files, stdout] of [
     [{[main]: source('exchange')}, '[{"name":"A","power_w":7.0},{"name":"B","power_w":6.0}]\n'],
     [{[main]: source('readings')}, '(0, x, Some(30))\n(2, z, Some(20))\n(10, 30)\n'],
+    [{[main]: source('complex')}, '1000 Hertz\n5 Ohm\n5 Ohm\n'],
     [{[main]: source('science')}, '7.4 Watt\n[14, 32, 32, 77]\n3.5\n2,4\n6,8\n'],
     [{[main]: source('equality')}, '42\n'],
     [{[main]: source('verified')}, '42\n'],

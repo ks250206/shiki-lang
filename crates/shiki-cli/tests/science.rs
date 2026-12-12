@@ -79,6 +79,44 @@ fn main() effects { Console } {
     );
 }
 #[test]
+fn complex_dimensions_and_constructor_errors_are_static() {
+    for (body, code) in [
+        ("let z = Complex(1, 2)", "SHK-T010"),
+        (
+            "let z = Complex(Quantity[F64, Ohm](1.0), Quantity[F64, Volt](1.0))",
+            "SHK-T010",
+        ),
+        (
+            "let z = Complex(1.0,2.0) + Complex(Quantity[F64, One](1.0),Quantity[F64, One](1.0))",
+            "SHK-T010",
+        ),
+        (
+            "let z = Quantity[F64, Volt](1.0) + Quantity[F64, Ohm](1.0)",
+            "SHK-T010",
+        ),
+        (
+            "let z = Quantity[F64, Meter ^ 32767 * Meter](1.0)",
+            "SHK-T010",
+        ),
+        (
+            "let z = Quantity[F64, Meter ^ 32767](1.0) * Quantity[F64, Meter](1.0)",
+            "SHK-T010",
+        ),
+        ("let z = Quantity[F64, Meter].from_unknown(1.0)", "SHK-T010"),
+        ("let z = Complex(1.0)", "SHK-T002"),
+        ("let z = Complex(1.0, 2.0) < Complex(1.0, 3.0)", "SHK-T001"),
+    ] {
+        let out = sample(&format!("fn main() {{ {body} }}"), "interpreter");
+        assert!(!out.status.success(), "{body}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+            code,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn invalid_sizes_and_units_do_not_reach_a_kernel() {
     for (body, code) in [
         ("let x = Tensor[F64, 2]([1.0])", "SHK-T009"),

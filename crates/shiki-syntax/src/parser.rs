@@ -538,6 +538,45 @@ impl<'a> Parser<'a> {
             }
         }
     }
+    fn unit_factor(&mut self) -> Fallible<Dimension> {
+        let mut dim = if self.eat("(") {
+            let unit = self.nested(Self::unit)?;
+            self.expect(")")?;
+            unit
+        } else {
+            let name = self.name()?;
+            Dimension::named(&name.text)
+                .ok_or_else(|| Diagnostic::new("SHK-T010", name.span, "unknown SI unit"))?
+        };
+        if self.eat("^") {
+            let sign = if self.eat("-") { -1 } else { 1 };
+            let span = self.token().span;
+            let overflow =
+                || Diagnostic::new("SHK-T010", span, "expected a signed 16-bit exponent");
+            let n = self
+                .text()
+                .parse::<i32>()
+                .ok()
+                .and_then(|n| n.checked_mul(sign))
+                .and_then(|n| i16::try_from(n).ok())
+                .ok_or_else(overflow)?;
+            self.bump();
+            dim = dim.pow(n).ok_or_else(overflow)?;
+        }
+        Ok(dim)
+    }
+    fn unit(&mut self) -> Fallible<Dimension> {
+        let mut dim = self.unit_factor()?;
+        while matches!(self.text(), "*" | "/") {
+            let token = self.bump();
+            dim = dim
+                .combine(token.text(self.source), self.unit_factor()?)
+                .ok_or_else(|| {
+                    Diagnostic::new("SHK-T010", token.span, "dimension exponent overflow")
+                })?;
+        }
+        Ok(dim)
+    }
     fn numeric_type(&mut self) -> Fallible<Numeric> {
         let owner = self.name()?;
         self.expect("[")?;
@@ -547,9 +586,7 @@ impl<'a> Parser<'a> {
             if scalar.text != "F64" {
                 return self.error("quantities require F64");
             }
-            let unit = self.name()?;
-            let dim = Dimension::named(&unit.text)
-                .ok_or_else(|| Diagnostic::new("SHK-T010", unit.span, "unknown SI unit"))?;
+            let dim = self.unit()?;
             self.expect("]")?;
             return Ok(Numeric::Quantity(dim));
         }
@@ -984,13 +1021,37 @@ impl<'a> Parser<'a> {
             }
             "Tensor" | "Quantity" if self.next_text() == "[" => {
                 let ty = self.numeric_type()?;
-                let csv = self.eat(".");
-                if csv {
-                    self.expect("from_csv")?;
+                let mut scale = None;
+                let mut csv = false;
+                if self.eat(".") {
+                    let method = self.name()?;
+                    if method.text == "from_csv" {
+                        csv = true;
+                    } else if matches!(ty, Numeric::Quantity(_)) {
+                        let factor = method
+                            .text
+                            .strip_prefix("from_")
+                            .and_then(si_factor)
+                            .ok_or_else(|| {
+                                Diagnostic::new("SHK-T010", method.span, "unknown SI input prefix")
+                            })?;
+                        scale = Some(Expr {
+                            kind: Lit(Literal::Float(factor)),
+                            span: method.span,
+                        });
+                    } else {
+                        return self.error("expected from_csv");
+                    }
                 }
                 self.expect("(")?;
-                let input = self.expr(0, true)?;
+                let mut input = self.expr(0, true)?;
                 self.expect(")")?;
+                if let Some(factor) = scale {
+                    input = Expr {
+                        span: self.span(start),
+                        kind: Binary("*".into(), Box::new(input), Box::new(factor)),
+                    };
+                }
                 Construct(ty, Box::new(input), csv)
             }
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),

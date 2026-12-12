@@ -320,6 +320,15 @@ impl Server {
                 add(name, 2);
             }
             for name in [
+                "real",
+                "imag",
+                "abs",
+                "conj",
+                "arg",
+                "is_finite",
+                "in_milli",
+                "in_micro",
+                "in_kilo",
                 "matmul",
                 "transpose",
                 "shape",
@@ -397,8 +406,9 @@ impl Server {
                 add(name, 14);
             }
             for name in [
-                "Int", "String", "Bool", "F64", "F32", "Tensor", "Quantity", "Char", "Array",
-                "Map", "Set", "Csv", "Json", "Cli", "Fs", "Iterator", "Option", "Result", "Unit",
+                "Int", "String", "Bool", "F64", "F32", "Tensor", "Quantity", "Complex", "Char",
+                "Array", "Map", "Set", "Csv", "Json", "Cli", "Fs", "Iterator", "Option", "Result",
+                "Unit",
             ] {
                 add(name, 7);
             }

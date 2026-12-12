@@ -173,7 +173,7 @@ fn infer_program<'a>(
         }
         for (span, operand) in checker.numeric_operands {
             let ty = checker.inf.resolve(&operand);
-            if !ty.ambiguous() && !ty.numeric() {
+            if !ty.ambiguous() && !ty.negatable() {
                 return Err(invalid(span, "-", &ty));
             }
         }
@@ -518,6 +518,23 @@ impl Checker<'_> {
                 Ty::Set(Box::new(key))
             });
         }
+        if self.globals.complex_constructor(&name.text) {
+            arity(name, 2, args.len())?;
+            let real = self.expr(&args[0])?;
+            let imag = self.expr(&args[1])?;
+            if real == Ty::Never || imag == Ty::Never {
+                return Ok(Ty::Never);
+            }
+            if matches!((&real, &imag), (Ty::Numeric(_), Ty::Numeric(_))) && real != imag {
+                return Err(Diagnostic::new(
+                    "SHK-T010",
+                    name.span,
+                    "Complex components require identical dimensions",
+                ));
+            }
+            let part = self.join(real, imag, name.span)?;
+            return part.complex(name.span);
+        }
         let print = matches!(name.text.as_str(), "print" | "println");
         let sig = self.globals.functions.get(&name.text);
         if print {
@@ -659,7 +676,23 @@ impl Checker<'_> {
             ));
         }
         let (params, result) = match (&ty, name.text.as_str()) {
-            (Ty::Numeric(Numeric::Quantity(_)), "value") => (vec![], Ty::F64),
+            (Ty::Numeric(Numeric::Quantity(_)), method)
+                if method == "value"
+                    || method.strip_prefix("in_").and_then(si_factor).is_some() =>
+            {
+                (vec![], Ty::F64)
+            }
+            (Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_)), "is_finite") => {
+                (vec![], Ty::Bool)
+            }
+            (Ty::Numeric(Numeric::Complex(d)), "real" | "imag" | "abs") => (
+                vec![],
+                d.map(|dim| Ty::Numeric(Numeric::Quantity(dim)))
+                    .unwrap_or(Ty::F64),
+            ),
+            (Ty::Numeric(Numeric::Complex(_)), "arg") => (vec![], Ty::F64),
+            (Ty::Numeric(Numeric::Complex(_)), "conj")
+            | (Ty::Numeric(Numeric::Quantity(_)), "abs") => (vec![], ty.clone()),
             (Ty::Numeric(Numeric::Tensor(..)), "data") => (vec![], Array(Box::new(Ty::F64))),
             (Ty::Numeric(Numeric::Tensor(..)), "shape") => (vec![], Array(Box::new(Int))),
             (Ty::Numeric(Numeric::Tensor(..)), "mean" | "sum") => (vec![], Ty::F64),
@@ -737,29 +770,36 @@ impl Checker<'_> {
         }
         let a = self.expr(left)?;
         let b = self.expr(right)?;
-        if let (Ty::Numeric(x), Ty::Numeric(y)) = (&a, &b) {
-            if let (Numeric::Quantity(left_dim), Numeric::Quantity(right_dim)) = (x, y) {
-                if matches!(op, "*" | "/") {
-                    let result = left_dim.combine(op, *right_dim).ok_or_else(|| {
+        if matches!(op, "*" | "/") {
+            match (&a, &b) {
+                (Ty::Numeric(x), Ty::Numeric(y))
+                    if !matches!(x, Numeric::Tensor(..)) && !matches!(y, Numeric::Tensor(..)) =>
+                {
+                    let result = x.product(op, y).ok_or_else(|| {
                         Diagnostic::new("SHK-T010", right.span, "dimension exponent overflow")
                     })?;
-                    return Ok(Ty::Numeric(Numeric::Quantity(result)));
+                    return Ok(Ty::Numeric(result));
                 }
-                if left_dim != right_dim {
-                    return Err(Diagnostic::new(
-                        "SHK-T010",
-                        right.span,
-                        format!("incompatible dimensions {left_dim} and {right_dim}"),
-                    ));
+                (Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_)), Ty::F64) => return Ok(a),
+                (Ty::F64, Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_))) if op == "*" => {
+                    return Ok(b);
                 }
+                _ => {}
             }
-            if x != y {
-                return Err(Diagnostic::new(
-                    "SHK-T009",
-                    right.span,
-                    format!("shape or dtype mismatch: {x} and {y}"),
-                ));
-            }
+        }
+        if let (Ty::Numeric(x), Ty::Numeric(y)) = (&a, &b)
+            && x != y
+        {
+            let code = if matches!(x, Numeric::Tensor(..)) || matches!(y, Numeric::Tensor(..)) {
+                "SHK-T009"
+            } else {
+                "SHK-T010"
+            };
+            return Err(Diagnostic::new(
+                code,
+                right.span,
+                format!("incompatible numeric types: {x} and {y}"),
+            ));
         }
         let diverges = a == Ty::Never || b == Ty::Never;
         let ty = self.join(a, b, right.span)?;
@@ -959,7 +999,7 @@ impl Checker<'_> {
                 let t = self.expr(v)?;
                 if op == "-" && matches!(t, Ty::Var(_)) {
                     self.numeric_operands.push((span, t.clone()));
-                } else if !(t == Ty::Never || op == "-" && t.numeric()) {
+                } else if !(t == Ty::Never || op == "-" && t.negatable()) {
                     return Err(invalid(span, op, &t));
                 }
                 t

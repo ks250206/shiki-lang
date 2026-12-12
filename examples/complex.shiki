@@ -1,0 +1,36 @@
+struct EISPoint {
+  frequency: Quantity[F64, Hz],
+  real: Quantity[F64, Ohm],
+  imag: Quantity[F64, Ohm],
+}
+
+fn impedance(p: EISPoint) -> Complex[Quantity[F64, Ohm]] {
+  Complex(p.real, p.imag)
+}
+
+fn resistance(
+  thickness: Quantity[F64, Meter],
+  area: Quantity[F64, SquareMeter],
+  conductivity: Quantity[F64, SiemensPerMeter]
+) -> Quantity[F64, Ohm]
+  requires thickness.is_finite() && thickness.value() > 0.0
+  requires area.is_finite() && area.value() > 0.0
+  requires conductivity.is_finite() && conductivity.value() > 0.0
+{
+  thickness / (conductivity * area)
+}
+
+fn main() effects { Console } {
+  let p = EISPoint {
+    frequency: Quantity[F64, Hz].from_kilo(1.0),
+    real: Quantity[F64, Ohm](3.0),
+    imag: Quantity[F64, Ohm](-4.0),
+  }
+  let z = impedance(p)
+  println(p.frequency)
+  println(z.abs())
+  let thickness = Quantity[F64, Meter].from_milli(1.0)
+  let area: Quantity[F64, Meter ^ 2] = Quantity[F64, SquareMeter](0.0001)
+  let sigma = Quantity[F64, Siemens / Meter](2.0)
+  println(resistance(thickness, area, sigma))
+}

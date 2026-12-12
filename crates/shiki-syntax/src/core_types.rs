@@ -51,11 +51,27 @@ const UNITS: &[(&str, [i16; 7])] = &[
     ("Watt", [1, 2, -3, 0, 0, 0, 0]),
     ("Volt", [1, 2, -3, -1, 0, 0, 0]),
     ("Ohm", [1, 2, -3, -2, 0, 0, 0]),
+    ("Hz", [0, 0, -1, 0, 0, 0, 0]),
+    ("Farad", [-1, -2, 4, 2, 0, 0, 0]),
+    ("Siemens", [-1, -2, 3, 2, 0, 0, 0]),
+    ("SiemensPerMeter", [-1, -3, 3, 2, 0, 0, 0]),
+    ("Henry", [1, 2, -2, -2, 0, 0, 0]),
+    ("Coulomb", [0, 0, 1, 1, 0, 0, 0]),
+    ("Pascal", [1, -1, -2, 0, 0, 0, 0]),
+    ("SquareMeter", [0, 2, 0, 0, 0, 0, 0]),
+    ("CubicMeter", [0, 3, 0, 0, 0, 0, 0]),
     ("MeterPerSecond", [0, 1, -1, 0, 0, 0, 0]),
 ];
 impl Dimension {
     pub fn named(s: &str) -> Option<Self> {
         UNITS.iter().find(|(n, _)| *n == s).map(|(_, e)| Self(*e))
+    }
+    pub fn pow(self, n: i16) -> Option<Self> {
+        let mut result = self;
+        for e in &mut result.0 {
+            *e = e.checked_mul(n)?;
+        }
+        Some(result)
     }
     pub fn combine(self, op: &str, other: Self) -> Option<Self> {
         let mut v = self.0;
@@ -93,9 +109,40 @@ pub enum Dtype {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Numeric {
     Quantity(Dimension),
+    Complex(Option<Dimension>),
     Tensor(Dtype, Vec<usize>),
 }
+/// SI prefixes on explicit input and output conversions.
+pub fn si_factor(name: &str) -> Option<f64> {
+    Some(match name {
+        "nano" => 1e-9,
+        "micro" => 1e-6,
+        "milli" => 1e-3,
+        "centi" => 1e-2,
+        "kilo" => 1e3,
+        "mega" => 1e6,
+        "giga" => 1e9,
+        _ => return None,
+    })
+}
+
 impl Numeric {
+    // None inside Complex denotes bare F64, distinct from Quantity[F64,One].
+    pub fn product(&self, op: &str, other: &Self) -> Option<Self> {
+        let dim = |s: &Self| match s {
+            Self::Quantity(d) | Self::Complex(Some(d)) => *d,
+            _ => Dimension([0; 7]),
+        };
+        if matches!(self, Self::Tensor(..)) || matches!(other, Self::Tensor(..)) {
+            return None;
+        }
+        let d = dim(self).combine(op, dim(other))?;
+        Some(match (self, other) {
+            (Self::Quantity(_), Self::Quantity(_)) => Self::Quantity(d),
+            (Self::Complex(None), Self::Complex(None)) => Self::Complex(None),
+            _ => Self::Complex(Some(d)),
+        })
+    }
     pub fn tensor(dtype: Dtype, shape: Vec<usize>, span: Span) -> Fallible<Self> {
         // Bound allocations consistently on wasm32 and 64-bit hosts.
         if shape.is_empty()
@@ -118,6 +165,8 @@ impl Numeric {
 impl std::fmt::Display for Numeric {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Complex(None) => f.write_str("Complex[F64]"),
+            Self::Complex(Some(d)) => write!(f, "Complex[Quantity[F64, {d}]]"),
             Self::Quantity(unit) => write!(f, "Quantity[F64, {unit}]"),
             Self::Tensor(dtype, shape) => {
                 write!(f, "Tensor[{dtype:?}")?;
