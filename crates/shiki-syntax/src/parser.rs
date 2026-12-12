@@ -2,9 +2,22 @@ use super::*;
 use unicode_normalization::UnicodeNormalization;
 
 pub fn parse(source: &str) -> Fallible<Program> {
+    parse_file(source, 0)
+}
+
+pub(crate) fn parse_file(source: &str, file: usize) -> Fallible<Program> {
+    let mut tokens = lex(source).map_err(|mut d| {
+        d.span.file = file;
+        d
+    })?;
+    for token in &mut tokens {
+        token.span.file = file;
+    }
     let mut p = Parser {
         source,
-        tokens: lex(source)?,
+        tokens,
+        aliases: Default::default(),
+        self_type: None,
         pos: 0,
         elements: vec![],
         delimiters: vec![],
@@ -25,6 +38,35 @@ pub fn parse(source: &str) -> Fallible<Program> {
     } else {
         None
     };
+    let mut imports = vec![];
+    let mut traits = vec![];
+    let mut impls = vec![];
+    while p.at("import") {
+        let mark = p.mark();
+        p.bump();
+        let mut alias = p.name()?;
+        let mut path = alias.text.clone();
+        while p.eat(".") {
+            alias = p.name()?;
+            path.push('.');
+            path.push_str(&alias.text);
+        }
+        if p.eat("as") {
+            alias = p.name()?;
+        }
+        if !p.aliases.insert(alias.text.clone()) {
+            return Err(Diagnostic::new(
+                "SHK-N002",
+                alias.span,
+                "duplicate import alias",
+            ));
+        }
+        imports.push(Import { path, alias });
+        if !p.separators() && !p.at("") {
+            return p.error("expected separator after import");
+        }
+        p.finish(mark, "Import")?;
+    }
     let mut functions = vec![];
     let mut structs = vec![];
     let mut enums = vec![];
@@ -35,24 +77,29 @@ pub fn parse(source: &str) -> Fallible<Program> {
             p.expect("test")?;
             p.nl();
         }
-        p.eat("pub");
+        let public = p.eat("pub");
         if p.eat("fn") {
-            functions.push(p.function(test)?);
+            functions.push(p.function(test, public)?);
             p.finish(mark, "Function")?;
         } else if !test && p.eat("struct") {
-            let name = p.name()?;
+            let mut name = p.name()?;
+            name.public = public;
             p.open_block()?;
             let fields = p.members(|p| {
-                p.eat("pub");
-                p.parameter()
+                let public = p.eat("pub");
+                let (mut field, ty) = p.parameter()?;
+                field.public = public;
+                Ok((field, ty))
             })?;
             structs.push(Struct { name, fields });
             p.finish(mark, "Struct")?;
         } else if !test && p.eat("enum") {
-            let name = p.name()?;
+            let mut name = p.name()?;
+            name.public = public;
             p.open_block()?;
             let variants = p.members(|p| {
-                let name = p.name()?;
+                let mut name = p.name()?;
+                name.public = public;
                 let fields = if p.eat("(") {
                     p.list(")", |p| p.ty())?
                 } else {
@@ -62,14 +109,53 @@ pub fn parse(source: &str) -> Fallible<Program> {
             })?;
             enums.push(Enum { name, variants });
             p.finish(mark, "Enum")?;
+        } else if !test && p.eat("trait") {
+            let mut name = p.name()?;
+            name.public = public;
+            p.open_block()?;
+            let methods = p.members(|p| {
+                p.expect("fn")?;
+                let name = p.name()?;
+                p.prototype(name)
+            })?;
+            traits.push(Trait { name, methods });
+            p.finish(mark, "Trait")?;
+        } else if !test && !public && p.eat("impl") {
+            let first = p.path()?;
+            let (interface, target) = if p.eat("for") {
+                (Some(first), p.path()?)
+            } else {
+                (None, first)
+            };
+            p.self_type = Some(target.text.clone());
+            p.open_block()?;
+            let mut methods = vec![];
+            while !p.eat("}") {
+                let mark = p.mark();
+                let public = p.eat("pub");
+                p.expect("fn")?;
+                methods.push(p.function(false, public)?);
+                p.finish(mark, "Method")?;
+                p.separators();
+            }
+            p.self_type = None;
+            impls.push(Impl {
+                target,
+                interface,
+                methods,
+            });
+            p.finish(mark, "Impl")?;
         } else {
-            return p.error("expected a function, struct or enum declaration");
+            return p.error("expected a function, struct, enum, trait or impl declaration");
         }
         p.separators();
     }
     Ok(Program {
         cst: Cst::new("Program", p.elements),
         module,
+        imports,
+        traits,
+        impls,
         functions,
         structs,
         enums,
@@ -78,6 +164,8 @@ pub fn parse(source: &str) -> Fallible<Program> {
 
 struct Parser<'a> {
     source: &'a str,
+    aliases: std::collections::HashSet<String>,
+    self_type: Option<String>,
     tokens: Vec<Token>,
     pos: usize,
     elements: Vec<Element>,
@@ -132,7 +220,11 @@ impl<'a> Parser<'a> {
             .rev()
             .find(|t| t.kind != Kind::Trivia)
             .map_or(start, |t| t.span.end);
-        Span { start, end }
+        Span {
+            file: self.token().span.file,
+            start,
+            end,
+        }
     }
     fn take(&mut self) {
         self.elements.push(Element::Token(self.token()));
@@ -171,6 +263,15 @@ impl<'a> Parser<'a> {
             Ok(())
         } else {
             self.error(format!("expected '{s}'"))
+        }
+    }
+    fn nl_before(&mut self, s: &str) {
+        if self.tokens[self.pos..]
+            .iter()
+            .find(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .is_some_and(|t| t.text(self.source) == s)
+        {
+            self.nl();
         }
     }
     fn nl(&mut self) {
@@ -267,6 +368,7 @@ impl<'a> Parser<'a> {
         }
         let text = self.text().nfc().collect();
         Ok(Name {
+            public: false,
             text,
             span: self.bump().span,
         })
@@ -284,7 +386,12 @@ impl<'a> Parser<'a> {
             self.finish(mark, "FunctionType")?;
             return Ok(ty);
         }
-        let name = self.name()?;
+        let mut name = self.path()?;
+        if name.text == "Self"
+            && let Some(target) = &self.self_type
+        {
+            name.text = target.clone();
+        }
         let args = if self.eat("[") {
             if self.at("]") {
                 return self.error("expected type argument");
@@ -301,25 +408,16 @@ impl<'a> Parser<'a> {
         self.expect(":")?;
         Ok((name, self.ty()?))
     }
-    fn function(&mut self, test: bool) -> Fallible<Function> {
-        let name = self.name()?;
-        let generics = if self.eat("[") {
-            if self.at("]") {
-                return self.error("expected type parameter");
-            }
-            self.list("]", Self::name)?
-        } else {
-            vec![]
-        };
+    fn prototype(&mut self, name: Name) -> Fallible<Prototype> {
         self.expect("(")?;
         let params = self.list(")", Self::parameter)?;
-        self.nl();
+        self.nl_before("->");
         let result = if self.eat("->") {
             Some(self.ty()?)
         } else {
             None
         };
-        self.nl();
+        self.nl_before("effects");
         let mut console = false;
         if self.eat("effects") {
             self.open_block()?;
@@ -333,8 +431,39 @@ impl<'a> Parser<'a> {
                 }
                 console = true;
             }
-            self.nl();
         }
+        Ok(Prototype {
+            name,
+            params,
+            result,
+            console,
+        })
+    }
+    fn function(&mut self, test: bool, public: bool) -> Fallible<Function> {
+        let mut name = self.name()?;
+        name.public = public;
+        let mut bounds = vec![];
+        let generics = if self.eat("[") {
+            if self.at("]") {
+                return self.error("expected type parameter");
+            }
+            self.list("]", |p| {
+                let param = p.name()?;
+                if p.eat(":") {
+                    bounds.push((param.clone(), p.path()?));
+                }
+                Ok(param)
+            })?
+        } else {
+            vec![]
+        };
+        let Prototype {
+            name,
+            params,
+            result,
+            console,
+        } = self.prototype(name)?;
+        self.nl();
         let mut requires = vec![];
         let mut ensures = vec![];
         while self.at("requires") || self.at("ensures") {
@@ -355,6 +484,7 @@ impl<'a> Parser<'a> {
             name,
             test,
             generics,
+            bounds,
             params,
             result,
             console,
@@ -552,6 +682,12 @@ impl<'a> Parser<'a> {
                 if self.eat("(") {
                     Call(name, self.list(")", |p| p.expr(0, true))?)
                 } else if allow_struct && self.at("{") {
+                    let mut name = name;
+                    if name.text == "Self"
+                        && let Some(target) = &self.self_type
+                    {
+                        name.text = target.clone();
+                    }
                     self.open_block()?;
                     let fields = self.members(|p| {
                         let field = p.name()?;
@@ -643,7 +779,18 @@ impl<'a> Parser<'a> {
 
     fn path(&mut self) -> Fallible<Name> {
         let mut name = self.name()?;
-        if name.text.starts_with(char::is_uppercase)
+        if self.aliases.contains(&name.text) && self.eat(".") {
+            let member = self.name()?;
+            name.text.push_str("::");
+            name.text.push_str(&member.text);
+            name.span.end = member.span.end;
+        }
+        if name
+            .text
+            .rsplit("::")
+            .next()
+            .unwrap()
+            .starts_with(char::is_uppercase)
             && self.at(".")
             && self.next_text().starts_with(char::is_uppercase)
         {
@@ -683,7 +830,13 @@ impl<'a> Parser<'a> {
             let name = self.path()?;
             if self.eat("(") {
                 PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
-            } else if name.text.starts_with(char::is_uppercase) {
+            } else if name
+                .text
+                .rsplit("::")
+                .next()
+                .unwrap()
+                .starts_with(char::is_uppercase)
+            {
                 PatKind::Variant(name, vec![])
             } else {
                 PatKind::Bind(name)

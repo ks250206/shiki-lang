@@ -3,7 +3,7 @@
   "version": "0.2.0-dev",
   "backend": "interpreter",
   "features": [
-    ["Frontend", "partial", "Single UTF-8 file, lossless CST, Unicode names, byte spans"],
+    ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
     ["Types", "partial", "Unit, Never, Bool, Int (I64), F64, Char, String, local inference"],
     ["Expressions", "partial", "Blocks, if, while, let mut, assignment, return, pipes, named calls and recursion"],
     ["Data", "partial", "Structs, positional enums, guarded and nested match, Option, Result, ?"],
@@ -13,7 +13,10 @@
     ["Generics", "partial", "Inferred function type arguments, pure function types and immutable closures"],
     ["Array", "partial", "Homogeneous values, len, get, checked indexing and copy-on-write updates"],
     ["Iterator", "partial", "Lazy map, filter and take with collect and fold"],
-    ["Imports, generic data types, traits, Map, Set", "planned", ""],
-    ["Wasm, native code generation, SMT proofs, tensors", "planned", ""]
+    ["Modules", "partial", "Local dotted imports and aliases, pub declarations, fields and methods"],
+    ["Traits", "partial", "Struct and enum methods, explicit impls, one trait bound per type parameter"],
+    ["Playground", "partial", "In-browser check and run using the interpreter compiled to WebAssembly"],
+    ["Generic data types, Map, Set", "planned", ""],
+    ["Wasm and native code generation, SMT proofs, tensors", "planned", ""]
   ]
 }

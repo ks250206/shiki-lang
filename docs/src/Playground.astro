@@ -1,0 +1,118 @@
+---
+import { readFileSync } from 'node:fs'
+const example = (name: string) => readFileSync('../examples/' + name + '.shiki', 'utf8')
+const samples = [
+  ['modules', 'モジュールと距離の計算', 'next/modules', {
+    'main.shiki': example('modules/main'),
+    'math/geometry.shiki': example('modules/math/geometry'),
+  }],
+  ['hello', 'Hello, Shiki!', 'guide/start', {'main.shiki': example('hello')}],
+  ['traits', 'トレイトと面積の計算', 'next/traits', {'main.shiki': example('traits')}],
+  ['map', '配列とイテレータ', 'next/arrays', {'main.shiki': example('map')}],
+  ['contracts', '関数の契約', 'guide/contracts', {'main.shiki': example('contracts')}],
+  ['error', '型エラーの修正', 'reference/cli', {'main.shiki': 'fn main() effects { Console } {\n  // true を整数に変えてみましょう\n  let n: Int = true\n  println(n * 2)\n}\n'}],
+] as const
+---
+<div class="not-content playground" data-samples={JSON.stringify(samples)}>
+  <div class="intro">
+    <span>コードを書き換えて、Shiki を試してみましょう。</span>
+    <a id="lesson" href="/next/modules/">この例の解説を読む ↗</a>
+  </div>
+  <div class="toolbar">
+    <label for="samples">サンプル</label>
+    <select id="samples">{samples.map(([key, title]) => <option value={key}>{title}</option>)}</select>
+    <button id="reset" title="サンプルを元に戻す" aria-label="サンプルを元に戻す">
+      <svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.4 10a9 9 0 1 1 2 8"/></svg>
+    </button>
+    <div class="actions">
+      <button id="check"><svg viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg>型検査</button>
+      <button id="run" title="Ctrl / ⌘ + Enter"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></svg>実行</button>
+      <button id="stop" hidden><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 6h12v12H6z"/></svg>停止</button>
+    </div>
+  </div>
+  <div class="workspace">
+    <section class="code" aria-label="ソースコード">
+      <div class="bar" id="files" aria-label="ファイル"></div>
+      <div id="editor"></div>
+    </section>
+    <section class="output" aria-label="出力">
+      <div class="bar">
+        <svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></svg>
+        <strong>実行結果</strong>
+        <span id="status" role="status">待機中</span>
+      </div>
+      <pre id="output" aria-live="polite"></pre>
+      <button id="jump" hidden></button>
+    </section>
+  </div>
+  <div class="footnote">
+    <span>コードはブラウザ内で処理され、外部に送信されません。</span>
+    <span><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> で実行</span>
+  </div>
+  <details>
+    <summary>実行環境と制限</summary>
+    <p>CLI と同じ開発版の処理系を WebAssembly で実行します。main.shiki とその依存ファイルを型検査します。実行時間は最長 3 秒、Wasm メモリは 64 MiB、ソースと出力はそれぞれ合計 64 KiB までです。LSP と自動証明は未対応です。</p>
+    <p>サンプルを切り替えても編集内容は残ります。ページを再読み込みするとすべて初期状態に戻ります。</p>
+  </details>
+  <noscript>実行には JavaScript と WebAssembly が必要です。</noscript>
+</div>
+
+<script>
+  import './playground.js'
+</script>
+
+<style>
+  :global(html:has(.playground)) { --sl-content-width: 70rem; }
+  :global(main:has(.playground) h1) { font: 700 clamp(2rem, 5vw, 2.9rem)/1.2 system-ui; letter-spacing: -.04em; }
+  :global(main:has(.playground) .content-panel + .content-panel) { border: 0; padding-top: 0; }
+  .playground { color: var(--ink); line-height: 1.6; font-size: .95rem; }
+  .intro, .footnote { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: .5rem; color: var(--muted); }
+  .intro a { color: var(--red); font-weight: 600; text-decoration: none; font-size: .9rem; }
+  .intro a:hover { text-decoration: underline; }
+  .toolbar, .actions, .bar, button { display: flex; align-items: center; gap: .55rem; }
+  .toolbar { margin: 1.65rem 0 .8rem; flex-wrap: wrap; }
+  .toolbar label { font-size: .83rem; color: var(--muted); }
+  .actions { margin-left: auto; }
+  button, select { font: inherit; font-size: .92rem; font-weight: 550; border: 1px solid var(--line); border-radius: .55rem; color: var(--ink); padding: 0 .9rem; cursor: pointer; height: 2.6rem; background: var(--paper); }
+  select { padding-right: .4rem; max-width: 100%; }
+  button { justify-content: center; }
+  button[hidden] { display: none; }
+  button:hover, select:hover { border-color: var(--red); }
+  :disabled { opacity: .55; cursor: wait; }
+  svg { height: 1.1rem; width: 1.1rem; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #reset { padding: 0 .73rem; color: var(--muted); }
+  #run, #stop { min-width: 7.2rem; background: #cf3624; border-color: #cf3624; color: white; }
+  #run:hover, #stop:hover { background: #ad2919; }
+  .workspace { display: grid; grid-template-columns: minmax(0,1.68fr) minmax(0,1fr); border-radius: .85rem; overflow: hidden; box-shadow: 0 5px 16px #30180709; }
+  .code { background: #242730; color: #edeff5; }
+  .bar { height: 3.05rem; padding: 0 1.15rem; font-size: .9rem; border-bottom: 1px solid var(--line); }
+  #files { background: #1a1d24; border: 0; overflow-x: auto; padding: 0; gap: 0; }
+  #files :global(button) { background: transparent; color: #aeb3c1; border: 0; border-top: 2px solid transparent; height: 100%; padding: 0 1.25rem; font: .87rem var(--sl-font-system-mono); cursor: pointer; }
+  #files :global(button[aria-pressed=true]) { background: #242730; border-color: #ff795e; color: #fff; }
+  #files :global(button:hover) { color: white; }
+  #editor :global(.cm-editor) { height: clamp(21rem, 47vh, 32rem); font-size: .95rem; background: transparent; }
+  #editor :global(.cm-scroller) { line-height: 1.72; font-family: var(--sl-font-system-mono); }
+  #editor :global(.cm-content) { padding: 1.15rem 0; }
+  #editor :global(.cm-gutters) { background: transparent; color: #8c92a2; border: none; padding: 0 .6rem; }
+  .output { background: var(--paper); border: 1px solid var(--line); border-radius: 0 .85rem .85rem 0; overflow: auto; }
+  .output svg { color: var(--red); }
+  #status { display: inline-flex; align-items: center; gap: .4rem; margin-left: auto; color: var(--muted); font-size: .78rem; }
+  #status:before { content: ""; width: .46rem; aspect-ratio: 1; background: currentColor; border-radius: 50%; }
+  #status[data-state="success"]:before { background: #22986a; }
+  #status[data-state="error"], #output[data-state="error"] { color: var(--red); }
+  #output { margin: 0; padding: 1.25rem; font: .96rem/1.7 var(--sl-font-system-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 19rem; }
+  #output[data-state="idle"] { font: .9rem/1.7 var(--sl-font); color: var(--muted); }
+  #jump { margin: 0 1rem 1rem; font-size: .82rem; }
+  .footnote, details { font-size: .82rem; margin-top: 1.1rem; color: var(--muted); }
+  kbd { border: 1px solid var(--line); border-radius: .25rem; padding: .08rem .3rem; }
+  summary { cursor: pointer; }
+  @media (max-width: 47rem) {
+    .workspace { grid-template-columns: minmax(0,1fr); }
+    .output { border-radius: 0 0 .85rem .85rem; min-height: 11rem; }
+    #editor :global(.cm-editor) { height: 18rem; font-size: .87rem; }
+    .actions { width: 100%; }
+    .actions button, select { flex: 1; }
+    .toolbar label, .footnote span + span { display: none; }
+    #files :global(button) { padding: 0 .85rem; font-size: .8rem; }
+  }
+</style>

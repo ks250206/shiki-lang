@@ -1,0 +1,54 @@
+---
+title: モジュールと公開範囲
+description: 別のファイルに定義した型や関数を import で読み込み、pub で公開する範囲を選びます。
+---
+
+点の座標から、原点までの距離の二乗を計算します。計算を担当するファイルと結果を表示するファイルに分けてみましょう。
+
+[Playground で2つのファイルを開く](/playground/?example=modules)
+
+## 型と関数を公開する
+
+`main.shiki` と同じディレクトリに `math` フォルダを作り、その中に `geometry.shiki` を保存します。
+
+```shiki title="math/geometry.shiki"
+module math.geometry
+
+pub struct Point { pub x: Int, pub y: Int }
+fn square(n: Int) -> Int { n * n }
+
+pub fn norm2(p: Point) -> Int {
+  square(p.x) + square(p.y)
+}
+```
+
+`pub` を付けた `Point` と `norm2` は外部から使えます。フィールドの公開範囲は型とは別に指定するため、別ファイルで `Point` を組み立てるには `x` と `y` にも `pub` が必要です。`square` はファイル内だけで使います。
+
+## 別名で読み込む
+
+`import` はファイルの先頭にまとめます。`module` を書くときは、その直後に置きます。
+
+```shiki title="main.shiki"
+module main
+import math.geometry as geo
+
+fn main() effects { Console } {
+  let p = geo.Point { x: 3, y: 4 }
+  println(geo.norm2(p))
+}
+```
+
+```text title="実行結果"
+25
+```
+
+`shiki run main.shiki` を実行すると、`3 * 3 + 4 * 4` を計算します。座標を `5` と `12` に変更し、結果が `169` になることを確認してみましょう。
+
+`as geo` はこのファイルで使う別名です。`import math.geometry` とだけ書く場合は、最後の名前を使って `geometry.Point` と `geometry.norm2(p)` と書きます。
+
+## 読み込みの規則
+
+- パスの起点は CLI に渡したファイルのあるディレクトリです。読み込み先のファイルでも起点は変わりません。
+- `module` は省略できます。読み込み先に書くときは、`math.geometry` のようにパスと一致させます。
+- 同じファイルを複数のモジュールが読み込んでも、検査は1回です。互いを読み込む循環は `SHK-I003` になります。
+- `geo.square(3)` のように非公開の名前を参照すると `SHK-N004` になります。公開する必要がある処理だけに `pub` を付けましょう。

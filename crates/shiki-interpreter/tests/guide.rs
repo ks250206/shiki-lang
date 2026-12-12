@@ -1,10 +1,11 @@
-//! Treat each Shiki fence as a standalone file. If it has an output block,
-//! compare the exact bytes, including line endings, with the interpreter.
+//! Named modules in preceding fences are available to later examples on the page.
+//! Compare output blocks byte for byte, including line endings.
 use shiki_interpreter::check;
-use shiki_syntax::parse;
+use shiki_syntax::load;
 use std::{fs, path::Path};
 
 fn verify_page(path: &Path) -> usize {
+    let mut modules = std::collections::HashMap::new();
     let doc = fs::read_to_string(path).unwrap();
     let mut lines = doc.lines().enumerate().peekable();
     let mut count = 0;
@@ -22,10 +23,23 @@ fn verify_page(path: &Path) -> usize {
             source.push_str(s);
             source.push('\n');
         }
-        let program = parse(&source).unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        let program = load(&source, |path, _| {
+            modules
+                .get(path)
+                .cloned()
+                .ok_or(std::io::ErrorKind::NotFound.into())
+        })
+        .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        if let Some(name) = &program.module {
+            modules.insert(name.clone(), source);
+        }
         let checked = check(&program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
         let mut output = vec![];
-        if program.functions.iter().any(|f| f.name.text == "main") {
+        if program
+            .functions
+            .iter()
+            .any(|f| matches!(f.name.text.as_str(), "main" | "@::main"))
+        {
             checked
                 .run(&mut output)
                 .unwrap_or_else(|e| panic!("{location}: {e:?}"));

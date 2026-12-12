@@ -3,6 +3,9 @@ import starlight from '@astrojs/starlight'
 import shiki from './src/grammar.mjs'
 
 export default defineConfig({
+  // The worker is loaded on demand. Discover WASI before the first run
+  // so Vite's optimizer doesn't reload the page and discard user edits.
+  vite: { optimizeDeps: { include: ['@bjorn3/browser_wasi_shim'] } },
   integrations: [
     starlight({
       title: 'Shiki',
@@ -15,9 +18,9 @@ export default defineConfig({
       customCss: ['./src/styles/theme.css'],
       expressiveCode: { shiki: { langs: [shiki] } },
       sidebar: [
-        {label: 'はじめに', items: ['guide/start']},
+        {label: 'はじめに', items: ['guide/start', 'playground']},
         {label: '基本文法', items: ['guide/values', 'guide/expressions', 'guide/functions', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts']},
-        {label: '次期版', items: ['next/functions', 'next/arrays']},
+        {label: '次期版', items: ['next/functions', 'next/arrays', 'next/modules', 'next/traits']},
         {label: 'リファレンス', items: ['reference/syntax', 'reference/cli']},
       ],
     }),

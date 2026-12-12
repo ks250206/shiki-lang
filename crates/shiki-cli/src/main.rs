@@ -46,14 +46,9 @@ fn main() -> ExitCode {
     if !matches!(cmd.as_str(), "run" | "check" | "test") {
         return usage();
     }
-    let mut source = String::new();
-    let result = fs::read_to_string(path)
-        .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))
-        .and_then(|s| {
-            source = s;
-            execute(cmd, &source, json)
-        });
-    if let Err(d) = result {
+    let mut sources = vec![(path.clone(), String::new())];
+    if let Err(d) = execute(cmd, &mut sources, json) {
+        let (path, source) = &sources[d.span.file];
         if json {
             eprintln!(
                 "{}",
@@ -80,8 +75,20 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-fn execute(cmd: &str, source: &str, json: bool) -> Fallible<()> {
-    let program = shiki_syntax::parse(source)?;
+fn execute(cmd: &str, sources: &mut Vec<(String, String)>, json: bool) -> Fallible<()> {
+    let entry = std::path::PathBuf::from(&sources[0].0);
+    let root = entry.parent().unwrap_or(std::path::Path::new("."));
+    let source = fs::read_to_string(&entry)
+        .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+    let result = shiki_syntax::load(&source, |module, id| {
+        let path = root.join(module.replace('.', "/")).with_extension("shiki");
+        let content = fs::read_to_string(&path)?;
+        debug_assert_eq!(id, sources.len());
+        sources.push((path.display().to_string(), content.clone()));
+        Ok(content)
+    });
+    sources[0].1 = source;
+    let program = result?;
     let checked = shiki_interpreter::check(&program)?;
     match cmd {
         "run" => checked.run(&mut io::stdout().lock())?,

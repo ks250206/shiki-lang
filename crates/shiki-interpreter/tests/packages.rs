@@ -1,0 +1,179 @@
+use shiki_interpreter::check;
+use shiki_syntax::{Fallible, load};
+use std::collections::HashSet;
+
+fn run(entry: &str, modules: &[(&str, &str)]) -> Fallible<String> {
+    let mut visited = HashSet::new();
+    let program = load(entry, |path, id| {
+        assert!(visited.insert(path.to_owned()), "loaded {path} twice");
+        assert_eq!(visited.len(), id);
+        modules
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, source)| source.to_string())
+            .ok_or(std::io::ErrorKind::NotFound.into())
+    })?;
+    let mut out = vec![];
+    check(&program)?.run(&mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn diamond_imports_and_closure_scopes() {
+    let entry = "import left\nimport right as r\nfn main() effects { Console } { println(left.go() + r.go()) }";
+    let branch = "import math.common\nfn inc(x: Int) -> Int { x+1 }
+        pub fn go() -> Int {
+          let inc = fn(n: Int) { n * 3 }
+          inc(common.seven())
+        }";
+    assert_eq!(
+        run(
+            entry,
+            &[
+                ("left", branch),
+                ("right", branch),
+                ("math.common", "pub fn seven() -> Int { 7 }")
+            ]
+        )
+        .unwrap(),
+        "42\n"
+    );
+}
+
+#[test]
+fn module_resolution_errors() {
+    let entry = "import a\nfn main() {}";
+    for (a, code) in [
+        ("import a", "SHK-I003"),
+        ("import b", "SHK-I003"),
+        ("module wrong", "SHK-I002"),
+        ("import missing", "SHK-I002"),
+        ("import b\nimport b", "SHK-N002"),
+        ("fn bad() -> Int { true }", "SHK-T001"),
+        ("fn bad() { ¥ }", "SHK-L001"),
+    ] {
+        let err = run(entry, &[("a", a), ("b", "import a")]).unwrap_err();
+        assert_eq!(err.code, code, "{a}: {err:?}");
+        assert_eq!(
+            err.span.file,
+            if a == "module wrong" {
+                0
+            } else if a == "import b" {
+                2
+            } else {
+                1
+            },
+            "{a}"
+        );
+    }
+}
+
+#[test]
+fn private_names_and_members() {
+    let lib = "pub struct Box { n: Int }
+        impl Box { fn hidden(self: Self) -> Int { self.n } }
+        fn private() {}
+        pub fn make() -> Box { Box { n: 42 } }";
+    for expr in [
+        "a.private()",
+        "a.make().n",
+        "a.make().hidden()",
+        "a.Box { n: 1 }",
+    ] {
+        let src = format!("import a\nfn main() {{ {expr}; }}");
+        assert_eq!(
+            run(&src, &[("a", lib)]).unwrap_err().code,
+            "SHK-N004",
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn imported_trait_enum_and_forwarded_bound() {
+    let entry = "import api\nimport shapes as s
+        fn measure[T: api.Area](x: T) -> Int { x.area() }
+        fn forward[U: api.Area](x: U) -> Int { measure(x) }
+        fn main() effects { Console } {
+          let shape: s.Shape = s.Shape.Square(6)
+          println(forward(shape))
+          println(match shape { s.Square(n) => n, s.Empty => 0 })
+        }";
+    let shapes = "import api
+        pub enum Shape { Square(Int), Empty }
+        impl api.Area for Shape {
+          fn area(self: Self) -> Int { match self { Square(n) => n*n, Empty => 0 } }
+        }";
+    let api = "pub trait Area { fn area(self: Self) -> Int }";
+    assert_eq!(
+        run(entry, &[("api", api), ("shapes", shapes)]).unwrap(),
+        "36\n6\n"
+    );
+}
+
+#[test]
+fn method_signatures_and_bounds_are_nominal() {
+    let base = "struct A {} trait T { fn copy(self: Self) -> Self }
+        fn copy[X: T](x: X) -> X { x.copy() }";
+    for bad in [
+        "impl T for A {}",
+        "impl T for A { fn copy(self: Self) -> Bool { false } }",
+        "impl T for A { fn copy(self: Self) -> Self effects { Console } { self } }",
+        "impl T for A { fn copy(x: Self) -> Self { x } }",
+        "impl A { fn copy(self: Self) -> Self { self } } fn main() { copy(A {}); }",
+        "fn main() { let f: fn(Int) -> Int = copy; f(1); }",
+        "fn forward[B](b: B) -> B { copy(b) }",
+        "impl T for A { fn copy(self: Self) -> Self { self } } impl T for A {}",
+        "impl A { fn x(self: Self) {} fn x(self: Self) {} }",
+        "impl T for Int {}",
+    ] {
+        let src = format!("{base} {bad}");
+        assert_eq!(run(&src, &[]).unwrap_err().code, "SHK-T007", "{bad}");
+    }
+}
+
+#[test]
+fn method_bodies_and_effects_are_checked() {
+    for (body, code) in [
+        ("impl S { fn a(self: Self) -> Int { false } }", "SHK-T001"),
+        (
+            "impl S { fn a(self: Self) effects { Console } {} } fn main() { S {}.a() }",
+            "SHK-E001",
+        ),
+        (
+            "trait T { fn a(self: Self) effects { Console } } fn f[X: T](x: X) { x.a() }",
+            "SHK-E001",
+        ),
+    ] {
+        assert_eq!(
+            run(&format!("struct S {{}} {body}"), &[]).unwrap_err().code,
+            code
+        );
+    }
+}
+
+#[test]
+fn public_method_can_construct_self_and_use_private_fields() {
+    let lib = "pub struct Box { n: Int }
+       impl Box {
+         pub fn add(self: Self, other: Self) -> Self { Self { n: self.n + other.n } }
+         pub fn value(self: Self) -> Int { self.n }
+       }
+       pub fn make() -> Box { Box { n: 21 } }";
+    let entry =
+        "import a\nfn main() effects { Console } { println(a.make().add(a.make()).value()) }";
+    assert_eq!(run(entry, &[("a", lib)]).unwrap(), "42\n");
+}
+
+#[test]
+fn imports_do_not_hide_name_conflicts() {
+    for decl in [
+        "struct Int {}",
+        "fn println() {}",
+        "struct a {}",
+        "fn f(a: Int) {}",
+    ] {
+        let entry = format!("import a\n{decl}");
+        assert_eq!(run(&entry, &[("a", "")]).unwrap_err().code, "SHK-N002");
+    }
+}

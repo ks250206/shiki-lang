@@ -1,0 +1,397 @@
+//! Link declared names before checking a package. Source IDs keep identical
+//! byte ranges from different modules distinct, including closure captures.
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+/// The caller supplies UTF-8 files for dotted module paths and records their
+/// assigned IDs for diagnostics. File zero is always the entry point.
+pub fn load(
+    source: &str,
+    mut read: impl FnMut(&str, usize) -> std::io::Result<String>,
+) -> Fallible<Program> {
+    let mut entry = parse(source)?;
+    if entry.imports.is_empty() {
+        return Ok(entry);
+    }
+    let mut loader = Loader {
+        read: &mut read,
+        active: HashSet::new(),
+        exports: HashMap::new(),
+        files: vec![],
+        next_id: 1,
+    };
+    if let Some(n) = &entry.module {
+        loader.active.insert(n.clone());
+    }
+    loader.visit(&mut entry, "@")?;
+    for dep in loader.files {
+        entry.functions.extend(dep.functions);
+        entry.structs.extend(dep.structs);
+        entry.enums.extend(dep.enums);
+        entry.traits.extend(dep.traits);
+        entry.impls.extend(dep.impls);
+    }
+    Ok(entry)
+}
+
+type Symbols = HashMap<String, bool>;
+
+struct Loader<'a, F> {
+    read: &'a mut F,
+    active: HashSet<String>,
+    exports: HashMap<String, Symbols>,
+    files: Vec<Program>,
+    next_id: usize,
+}
+impl<F: FnMut(&str, usize) -> std::io::Result<String>> Loader<'_, F> {
+    fn visit(&mut self, p: &mut Program, path: &str) -> Fallible<()> {
+        let mut aliases = HashMap::new();
+        for import in std::mem::take(&mut p.imports) {
+            let Import { path, alias } = import;
+            if !self.exports.contains_key(&path) {
+                if !self.active.insert(path.clone()) {
+                    return Err(Diagnostic::new(
+                        "SHK-I003",
+                        alias.span,
+                        format!("cyclic import of '{path}'"),
+                    ));
+                }
+                if self.active.len() > 64 {
+                    return Err(Diagnostic::new(
+                        "SHK-I003",
+                        alias.span,
+                        "import depth limit exceeded",
+                    ));
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                let source = (self.read)(&path, id).map_err(|e| {
+                    Diagnostic::new(
+                        "SHK-I002",
+                        alias.span,
+                        format!("cannot import '{path}': {e}"),
+                    )
+                })?;
+                let mut dep = parser::parse_file(&source, id)?;
+                if dep.module.as_ref().is_some_and(|n| *n != path) {
+                    return Err(Diagnostic::new(
+                        "SHK-I002",
+                        alias.span,
+                        format!("module name does not match '{path}'"),
+                    ));
+                }
+                stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.visit(&mut dep, &path))?;
+                self.files.push(dep);
+                self.active.remove(&path);
+            }
+            aliases.insert(alias.text, path);
+        }
+        for n in p.type_names().chain(p.value_names()) {
+            if aliases.contains_key(&n.text) {
+                return Err(Diagnostic::new(
+                    "SHK-N002",
+                    n.span,
+                    "declaration conflicts with import alias",
+                ));
+            }
+        }
+        let symbol = |n: &Name| (n.text.clone(), n.public);
+        let types = p.type_names().map(symbol).collect();
+        let values = p.value_names().map(symbol).collect();
+        let mut scope = Scope {
+            path,
+            aliases,
+            exports: &self.exports,
+            types,
+            values,
+            locals: vec![],
+        };
+        scope.link(p)?;
+        let mut public = Symbols::new();
+        for (kind, names) in [("type", scope.types), ("value", scope.values)] {
+            for (name, visible) in names {
+                public.insert(format!("{kind}:{name}"), visible);
+            }
+        }
+        self.exports.insert(path.into(), public);
+        Ok(())
+    }
+}
+
+struct Scope<'a> {
+    path: &'a str,
+    aliases: HashMap<String, String>,
+    exports: &'a HashMap<String, Symbols>,
+    types: Symbols,
+    values: Symbols,
+    locals: Vec<String>,
+}
+
+fn qualified(path: &str, name: &str) -> String {
+    format!("{}::{name}", path.replace('.', "::"))
+}
+
+impl Scope<'_> {
+    fn declare(&self, n: &mut Name) {
+        n.text = qualified(self.path, &n.text);
+    }
+
+    fn bind(&mut self, n: &Name) -> Fallible<()> {
+        if self.aliases.contains_key(&n.text) {
+            return Err(Diagnostic::new(
+                "SHK-N002",
+                n.span,
+                "binding conflicts with import alias",
+            ));
+        }
+        self.locals.push(n.text.clone());
+        Ok(())
+    }
+
+    fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
+        let (path, raw) = match n.text.split_once("::") {
+            Some((alias, raw)) => (Some(self.aliases[alias].as_str()), raw),
+            None => (None, n.text.as_str()),
+        };
+        let member = |name: &str, kind: &str| -> Fallible<String> {
+            if let Some(path) = path {
+                match self.exports[path].get(&format!("{kind}:{name}")) {
+                    Some(true) => Ok(qualified(path, name)),
+                    Some(false) => Err(Diagnostic::new(
+                        "SHK-N004",
+                        n.span,
+                        format!("'{path}.{name}' is private"),
+                    )),
+                    None => Err(Diagnostic::new(
+                        "SHK-N001",
+                        n.span,
+                        format!("unknown {kind} '{path}.{name}'"),
+                    )),
+                }
+            } else {
+                let own = if kind == "type" {
+                    &self.types
+                } else {
+                    &self.values
+                };
+                Ok(if own.contains_key(name) {
+                    qualified(self.path, name)
+                } else {
+                    name.to_owned()
+                })
+            }
+        };
+        n.text = if let Some((owner, tag)) = raw.split_once('.') {
+            format!("{}.{}", member(owner, "type")?, member(tag, "value")?)
+        } else if path.is_none() && kind == "value" && self.locals.iter().any(|s| s == raw) {
+            return Ok(());
+        } else {
+            member(raw, kind)?
+        };
+        Ok(())
+    }
+
+    fn ty(&self, t: &mut Type) -> Fallible<()> {
+        let args = match t {
+            Type::Named(n, args) => {
+                self.resolve(n, "type")?;
+                args
+            }
+            Type::Function(args, r) => {
+                self.ty(r)?;
+                args
+            }
+        };
+        for t in args {
+            self.ty(t)?;
+        }
+        Ok(())
+    }
+
+    fn link(&mut self, p: &mut Program) -> Fallible<()> {
+        for s in &mut p.structs {
+            self.declare(&mut s.name);
+            for (_, t) in &mut s.fields {
+                self.ty(t)?;
+            }
+        }
+        for e in &mut p.enums {
+            self.declare(&mut e.name);
+            for (v, fields) in &mut e.variants {
+                self.declare(v);
+                for t in fields {
+                    self.ty(t)?;
+                }
+            }
+        }
+        for t in &mut p.traits {
+            self.declare(&mut t.name);
+            for m in &mut t.methods {
+                for (_, ty) in &mut m.params {
+                    self.ty(ty)?;
+                }
+                if let Some(r) = &mut m.result {
+                    self.ty(r)?;
+                }
+            }
+        }
+        for i in &mut p.impls {
+            self.resolve(&mut i.target, "type")?;
+            if let Some(n) = &mut i.interface {
+                self.resolve(n, "type")?;
+            }
+            for m in &mut i.methods {
+                self.function(m)?;
+            }
+        }
+        for f in &mut p.functions {
+            self.declare(&mut f.name);
+            self.function(f)?;
+        }
+        Ok(())
+    }
+    fn function(&mut self, f: &mut Function) -> Fallible<()> {
+        for g in &f.generics {
+            if self.types.contains_key(&g.text) {
+                return Err(Diagnostic::new(
+                    "SHK-N002",
+                    g.span,
+                    "type parameter shadows local type",
+                ));
+            }
+        }
+        for (_, n) in &mut f.bounds {
+            self.resolve(n, "type")?;
+        }
+        for (n, t) in &mut f.params {
+            self.ty(t)?;
+            self.bind(n)?;
+        }
+        if let Some(r) = &mut f.result {
+            self.ty(r)?;
+        }
+        for e in &mut f.requires {
+            self.expr(e)?;
+        }
+        self.locals.push("result".into());
+        for e in &mut f.ensures {
+            self.expr(e)?;
+        }
+        self.locals.pop();
+        self.expr(&mut f.body)?;
+        self.locals.clear();
+        Ok(())
+    }
+    fn pattern(&mut self, p: &mut Pattern) -> Fallible<()> {
+        match &mut p.kind {
+            PatKind::Bind(n) => self.bind(n)?,
+            PatKind::Variant(n, patterns) => {
+                self.resolve(n, "value")?;
+                for p in patterns {
+                    self.pattern(p)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &mut Expr) -> Fallible<()> {
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.visit_expr(e))
+    }
+    fn visit_expr(&mut self, e: &mut Expr) -> Fallible<()> {
+        use ExprKind::*;
+        let base = self.locals.len();
+        match &mut e.kind {
+            Lit(_) | Return(None) => {}
+            Var(n) => self.resolve(n, "value")?,
+            Call(n, args) => {
+                self.resolve(n, "value")?;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            Apply(v, args) | Method(v, _, args) => {
+                self.expr(v)?;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            Array(args) => {
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            Closure(c) => {
+                let c = std::rc::Rc::get_mut(c).expect("fresh syntax");
+                for (n, t) in &mut c.params {
+                    self.ty(t)?;
+                    self.bind(n)?;
+                }
+                if let Some(r) = &mut c.result {
+                    self.ty(r)?;
+                }
+                self.expr(&mut c.body)?;
+            }
+            Struct(n, fields) => {
+                self.resolve(n, "type")?;
+                for (_, v) in fields {
+                    self.expr(v)?;
+                }
+            }
+            Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => self.expr(v)?,
+            Index(a, b) | Binary(_, a, b) | While(a, b) => {
+                self.expr(a)?;
+                self.expr(b)?;
+            }
+            If(c, y, n) => {
+                self.expr(c)?;
+                self.expr(y)?;
+                if let Some(n) = n {
+                    self.expr(n)?;
+                }
+            }
+            Match(v, arms) => {
+                self.expr(v)?;
+                for arm in arms {
+                    self.pattern(&mut arm.pattern)?;
+                    if let Some(g) = &mut arm.guard {
+                        self.expr(g)?;
+                    }
+                    self.expr(&mut arm.body)?;
+                    self.locals.truncate(base);
+                }
+            }
+            Block(stmts, tail) => {
+                for stmt in stmts {
+                    match stmt {
+                        Statement::Let {
+                            name,
+                            annotation,
+                            value,
+                            ..
+                        } => {
+                            if let Some(t) = annotation {
+                                self.ty(t)?;
+                            }
+                            self.expr(value)?;
+                            self.bind(name)?;
+                        }
+                        Statement::Assign(_, index, _, v) => {
+                            if let Some(i) = index {
+                                self.expr(i)?;
+                            }
+                            self.expr(v)?;
+                        }
+                        Statement::Assert(v) | Statement::Discard(v) => self.expr(v)?,
+                    }
+                }
+                if let Some(v) = tail {
+                    self.expr(v)?;
+                }
+            }
+        }
+        self.locals.truncate(base);
+        Ok(())
+    }
+}
