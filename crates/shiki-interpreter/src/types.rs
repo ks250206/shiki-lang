@@ -422,7 +422,11 @@ impl<'a> Globals<'a> {
             }
             ("Array", [t]) => Ty::Array(Box::new(resolve(t)?)),
             ("Iterator", [t]) => Ty::Iterator(Box::new(resolve(t)?)),
-            ("Option" | "Result" | "Array" | "Iterator" | "Map" | "Set", _) | (_, [_, ..]) => {
+            (
+                "Option" | "Result" | "Array" | "Iterator" | "Map" | "Set" | "Tensor" | "Quantity",
+                _,
+            )
+            | (_, [_, ..]) => {
                 return Err(Diagnostic::new(
                     "SHK-T002",
                     span,

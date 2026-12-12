@@ -1,0 +1,2 @@
+// SHK-T002
+fn equal(a: Tensor, b: Tensor) -> Bool { a == b }
