@@ -300,6 +300,9 @@ fn ranges_and_for_are_lazy_and_reusable() {
           assert total == 6
           assert (-2..<2).collect() == [-2,-1,0,1]
           assert (Int.MAX - 1..<Int.MAX).collect().len() == 1
+          assert (Int.MAX - 1..=Int.MAX).collect() == [Int.MAX - 1, Int.MAX]
+          assert (1..=3).collect() == [1,2,3]
+          assert (3..=2).collect().len() == 0
         }
     "#)
     .unwrap();
@@ -319,6 +322,7 @@ fn invalid_keys_and_for_patterns_are_rejected_before_execution() {
             "SHK-T001",
         ),
         ("for n in 1 { }", "SHK-T001"),
+        ("for n in 1..<2..=3 {}", "SHK-P001"),
         ("for n in 0..<true { }", "SHK-T001"),
         ("for n in [1,2] { n }", "SHK-T001"),
         ("for Some(n) in [Some(1)] { }", "SHK-M001"),

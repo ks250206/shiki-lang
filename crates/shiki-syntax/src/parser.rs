@@ -716,6 +716,7 @@ impl<'a> Parser<'a> {
             span: self.span(start),
         };
         let mut comparison = false;
+        let mut range = false;
         loop {
             let op = self.text();
             let prec = match op {
@@ -730,12 +731,18 @@ impl<'a> Parser<'a> {
                 "==" | "!=" => 6,
                 "&&" => 5,
                 "||" => 4,
-                "..<" => 3,
+                "..<" | "..=" => 3,
                 "|>" => 2,
                 _ => break,
             };
             if prec < min {
                 break;
+            }
+            if prec == 3 {
+                if range {
+                    return self.error("chained range requires parentheses");
+                }
+                range = true;
             }
             if matches!(prec, 6 | 7) {
                 if comparison {

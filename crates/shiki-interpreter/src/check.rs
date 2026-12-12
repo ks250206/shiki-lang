@@ -481,7 +481,7 @@ impl Checker<'_> {
             "<" | "<=" | ">" | ">=" if ty.numeric() || matches!(ty, Ty::Char | Ty::String) => {
                 Ty::Bool
             }
-            "..<" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
+            "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => Ty::Int,
             "+" | "-" | "*" | "/" | "%" if ty.numeric() => ty,
             _ => return Err(invalid(left.span, op, &ty)),

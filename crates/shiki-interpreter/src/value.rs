@@ -56,6 +56,7 @@ pub enum Source {
     Values(Rc<BTreeMap<Key, Value>>),
     Set(Rc<BTreeSet<Key>>),
     Range(std::ops::Range<i64>),
+    Inclusive(std::ops::RangeInclusive<i64>),
 }
 
 impl Source {
@@ -66,6 +67,7 @@ impl Source {
             Self::Values(m) => Box::new(m.values().cloned()),
             Self::Set(s) => Box::new(s.iter().map(Key::value)),
             Self::Range(r) => Box::new(r.clone().map(|n| Value::Lit(Literal::Int(n)))),
+            Self::Inclusive(r) => Box::new(r.clone().map(|n| Value::Lit(Literal::Int(n)))),
         }
     }
 
@@ -297,6 +299,7 @@ impl Value {
                         return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
                     }
                     "..<" => return Ok(Value::Iterator(Source::Range(a..b).pipeline(), 1)),
+                    "..=" => return Ok(Value::Iterator(Source::Inclusive(a..=b).pipeline(), 1)),
                     "+" => a.checked_add(b),
                     "-" => a.checked_sub(b),
                     "*" => a.checked_mul(b),
