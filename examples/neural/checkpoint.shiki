@@ -1,0 +1,15 @@
+import xor
+import std.nn as nn
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let args = (await Cli.args())?
+  let path = args.get(0).ok_or("expected weights file")?
+  let (first, saved) = xor.train(42)?
+  (await Fs.write_text(path, saved))?
+  let text = (await Fs.read_text(path))?
+  let trained = nn.decode(saved, [2, 2, 1])?
+  let restored = nn.decode(text, [2, 2, 1])?
+  assert xor.predict(trained) == xor.predict(restored)
+  println(xor.predict(restored).data())
+  Ok(())
+}

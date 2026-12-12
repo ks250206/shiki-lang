@@ -1,0 +1,16 @@
+import xor
+import std.nn as nn
+
+fn example() -> Result[String, String] {
+  let (first, saved) = xor.train(42)?
+  let w = nn.decode(saved, [2, 2, 1])?
+  let last = xor.loss(w)
+  assert last < 0.0001
+  let restored = nn.decode(nn.encode(w, [2, 2, 1])?, [2, 2, 1])?
+  assert xor.predict(w) == xor.predict(restored)
+  Ok(first.to_fixed(5).unwrap_or("?") + " -> " + last.to_fixed(5).unwrap_or("?"))
+}
+
+fn main() effects { Console } {
+  println(example())
+}

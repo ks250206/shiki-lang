@@ -1,0 +1,111 @@
+module std.numeric
+
+fn number(x: F64) -> Result[F64, String] {
+  if !x.is_finite() {
+    return Err("non-finite value")
+  }
+  Ok(x)
+}
+
+pub fn interpolate(x: Array[F64], y: Array[F64], at: F64) -> Result[F64, String] {
+  if x.len() != y.len() || x.len() < 2 || !at.is_finite() {
+    return Err("invalid interpolation inputs")
+  }
+  for i in 0..<x.len() {
+    if !x[i].is_finite() || !y[i].is_finite() || (i > 0 && x[i] <= x[i - 1]) {
+      return Err("expected finite samples with increasing coordinates")
+    }
+  }
+  if at < x[0] || at > x[x.len() - 1] {
+    return Err("outside sample range")
+  }
+  for i in 1..<x.len() {
+    if at <= x[i] {
+      let t = (at - x[i - 1]) / number(x[i] - x[i - 1])?
+      return number((1.0 - t) * y[i - 1] + t * y[i])
+    }
+  }
+  Err("outside sample range")
+}
+
+fn delta(a: F64, b: F64, n: Int) -> Result[F64, String] {
+  if n < 1 || n > 65536 {
+    return Err("expected 1 to 65536 steps")
+  }
+  number((b - a) / n.to_f64())
+}
+
+pub fn simpson(f: fn(F64) -> F64, a: F64, b: F64, n: Int) -> Result[F64, String] {
+  let h = delta(a, b, n)?
+  if n % 2 != 0 {
+    return Err("Simpson requires an even step count")
+  }
+  let mut s = f(a) + f(b)
+  for i in 1..<n {
+    let weight = if i % 2 == 0 { 2.0 } else { 4.0 }
+    s += weight * f(a + h * i.to_f64())
+  }
+  number(s * h / 3.0)
+}
+
+// Scalar y' = f(t,y), returning the endpoint y(b).
+pub fn rk4(f: fn(F64, F64) -> F64, a: F64, b: F64, initial: F64, n: Int) -> Result[F64, String] {
+  let h = delta(a, b, n)?
+  let mut y = number(initial)?
+  for i in 0..<n {
+    let t = a + i.to_f64() * h
+    let k1 = f(t, y)
+    let k2 = f(t + h / 2.0, y + h * k1 / 2.0)
+    let k3 = f(t + h / 2.0, y + h * k2 / 2.0)
+    let k4 = f(t + h, y + h * k3)
+    y = number(y + h * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0)?
+  }
+  Ok(y)
+}
+
+// Golden-section search on a unimodal function.
+pub fn minimize(f: fn(F64) -> F64, a: F64, b: F64, tolerance: F64) -> Result[F64, String] {
+  if !(a < b) || !(tolerance > 0.0) || !tolerance.is_finite() {
+    return Err("invalid interval or tolerance")
+  }
+  let mut lo = a
+  let mut hi = b
+  let ratio = (5.0.sqrt() - 1.0) / 2.0
+  for i in 0..<128 {
+    let width = number(hi - lo)?
+    if width <= tolerance {
+      let center = lo + 0.5 * width
+      let value = number(f(center))?
+      return Ok(center)
+    }
+    let x = hi - ratio * width
+    let y = lo + ratio * width
+    if number(f(x))? <= number(f(y))? { hi = y } else { lo = x }
+  }
+  Err("minimum did not converge")
+}
+
+// Compressed sparse row format. Duplicate entries are summed.
+pub fn csr_mul(offsets: Array[Int], columns: Array[Int], values: Array[F64], x: Array[F64]) -> Result[Array[F64], String] {
+  if offsets.len() < 2 || columns.len() != values.len() || offsets[0] != 0 || offsets[offsets.len() - 1] != values.len() {
+    return Err("invalid CSR lengths")
+  }
+  let mut y: Array[F64] = []
+  for row in 1..<offsets.len() {
+    let start = offsets[row - 1]
+    let end = offsets[row]
+    if end < start || end > values.len() {
+      return Err("invalid CSR offsets")
+    }
+    let mut sum = 0.0
+    for j in start..<end {
+      let col = columns[j]
+      if col < 0 || col >= x.len() {
+        return Err("invalid CSR column")
+      }
+      sum += values[j] * x[col]
+    }
+    y = y.push(number(sum)?)
+  }
+  Ok(y)
+}

@@ -96,7 +96,9 @@ impl Server {
                 let path = project.module_file(package, module);
                 let content = project.read_module(package, module, || self.read(&path))?;
                 debug_assert_eq!(files.len(), id);
-                let location = if project.packages[package].registry {
+                let location = if project.packages[package].registry
+                    || shiki_syntax::standard_module(module) == Some(content.as_str())
+                {
                     use sha2::{Digest, Sha256};
                     format!(
                         "shiki-source:/{:x}.shiki",

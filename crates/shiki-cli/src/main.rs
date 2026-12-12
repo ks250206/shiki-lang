@@ -64,14 +64,16 @@ impl Project {
         module: &str,
         fallback: impl FnOnce() -> io::Result<String>,
     ) -> io::Result<String> {
-        if let Some(sources) = &self.packages[package].snapshot {
+        let result = if let Some(sources) = &self.packages[package].snapshot {
             let key = format!("{}.shiki", module.replace('.', "/"));
-            return sources
+            sources
                 .get(&key)
                 .cloned()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, key));
-        }
-        fallback()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, key))
+        } else {
+            fallback()
+        };
+        shiki_syntax::with_standard_module(module, result)
     }
 
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {

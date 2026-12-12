@@ -1,0 +1,18 @@
+import std.ml as ml
+
+fn evaluate() -> Result[(F64, F64), String] {
+  let x = [-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+  let y = x.iter().map(fn(t: F64) { if t > 0.0 { 1.0 } else { 0.0 } }).collect()
+  let split = ml.split(x.len(), 3, 42)?
+  let train = ml.select(x, split.train)?
+  let line = ml.linear(train, train.iter().map(fn(t: F64) { 2.0 * t - 1.0 }).collect())?
+  for i in split.test {
+    assert (ml.predict(line, x[i]) - (2.0 * x[i] - 1.0)).abs() < 1.0e-10
+  }
+  let scores = ml.cross_validate(x, y, 3, 42, 0.4, 40)?
+  Ok((scores.accuracy, scores.f1))
+}
+
+fn main() effects { Console } {
+  println(evaluate())
+}

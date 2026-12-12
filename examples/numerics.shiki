@@ -1,0 +1,22 @@
+import std.numeric as num
+
+fn check() -> Result[String, String] {
+  let y = num.interpolate([0.0, 1.0, 2.0], [2.0, 3.0, 5.0], 1.5)?
+  assert y == 4.0
+  let area = num.simpson(fn(x: F64) { x * x * x }, 0.0, 2.0, 10)?
+  assert (area - 4.0).abs() < 1.0e-12
+  let x = num.minimize(fn(z: F64) { (z - 2.0) * (z - 2.0) }, -1.0, 4.0, 1.0e-9)?
+  assert (x - 2.0).abs() < 1.0e-8
+  let rate = fn(t: F64, z: F64) { -z }
+  let coarse = num.rk4(rate, 0.0, 1.0, 1.0, 4)?
+  let fine = num.rk4(rate, 0.0, 1.0, 1.0, 16)?
+  let exact = (-1.0).exp()
+  assert (fine - exact).abs() < (coarse - exact).abs() / 100.0
+  let result = num.csr_mul([0, 2, 2, 3], [0, 2, 1], [1.0, 2.0, 3.0], [3.0, 2.0, 1.0])?
+  assert result == [5.0, 0.0, 6.0]
+  Ok(fine.to_fixed(6).unwrap_or("?"))
+}
+
+fn main() effects { Console } {
+  println(check())
+}

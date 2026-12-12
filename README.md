@@ -10,7 +10,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.12.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.13.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -42,6 +42,12 @@ cargo run --locked -- compat --against specification/edition-2026.json
 [Compute gradients in one reverse pass](https://ks250206.github.io/shiki-lang/guide/autodiff/) with `examples/autodiff/main.shiki`. Fit a line to six readings and check the learned coefficients against a QR solve.
 
 [Differentiate matrix products](https://ks250206.github.io/shiki-lang/guide/tensor-grad/) with `examples/tensor_grad.shiki` on CPU or WebGPU.
+
+[Train and reload a two-layer network](https://ks250206.github.io/shiki-lang/guide/neural/) with `examples/neural/main.shiki`.
+
+[Integrate functions and solve an ODE](https://ks250206.github.io/shiki-lang/guide/numerics/) with `examples/numerics.shiki`.
+
+[Fit and cross-validate small models](https://ks250206.github.io/shiki-lang/guide/classification/) with `examples/classification.shiki`.
 
 ## Try Shiki
 
@@ -154,6 +160,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Data exchange | partial | Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets |
 | Science | partial | Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
 | Automatic differentiation | partial | First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math |
+| Scientific modules | partial | Pure Shiki modules std.nn (dense, dropout, SGD, Adam, checkpoints), std.numeric (interpolation, Simpson, RK4, minimization, CSR), std.ml (univariate regression, binary classification and validation) |
 | Linear algebra | partial | Shape-checked F32/F64 dense square solves and full-column-rank least squares, vector or multiple right-hand sides, column-pivoted QR on CPU |
 | Signal processing | partial | Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window |
 | EIS | partial | Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals |

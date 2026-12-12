@@ -4,7 +4,7 @@ pub use format::format_source;
 mod lexer;
 mod link;
 mod parser;
-pub use link::{load, load_package};
+pub use link::{load, load_package, standard_module, with_standard_module};
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file};

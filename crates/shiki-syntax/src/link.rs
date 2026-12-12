@@ -3,6 +3,31 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+/// Provide the pure standard modules only when normal resolution found no
+/// file. Permission and I/O failures still refer to the requested source.
+pub fn standard_module(path: &str) -> Option<&'static str> {
+    match path {
+        "std.nn" => Some(include_str!("../std/nn.shiki")),
+        "std.numeric" => Some(include_str!("../std/numeric.shiki")),
+        "std.ml" => Some(include_str!("../std/ml.shiki")),
+        _ => None,
+    }
+}
+
+pub fn with_standard_module(
+    path: &str,
+    source: std::io::Result<String>,
+) -> std::io::Result<String> {
+    source.or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound
+            && let Some(text) = standard_module(path)
+        {
+            return Ok(text.to_owned());
+        }
+        Err(error)
+    })
+}
+
 /// The caller supplies UTF-8 files for dotted module paths and records their
 /// assigned IDs for diagnostics. File zero is always the entry point.
 pub fn load(
@@ -12,7 +37,7 @@ pub fn load(
     load_package(
         source,
         |_, path| (0, path.into()),
-        |_, path, id| read(path, id),
+        |_, path, id| with_standard_module(path, read(path, id)),
     )
 }
 

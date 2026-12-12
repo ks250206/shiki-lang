@@ -1,0 +1,166 @@
+module std.nn
+
+// Park-Miller sequence. State is explicit, so repeated runs agree.
+pub fn uniform(seed: Int, count: Int) -> Result[Array[F64], String] {
+  if seed <= 0 || seed >= 2147483647 || count < 1 || count > 65536 {
+    return Err("invalid random seed or length")
+  }
+  let mut s = seed
+  let mut values: Array[F64] = []
+  for i in 0..<count {
+    s = (s * 48271) % 2147483647
+    values = values.push(s.to_f64() / 2147483647.0)
+  }
+  Ok(values)
+}
+
+// None selects inference. Some(seed) selects inverted dropout while training.
+pub fn dropout(x: Array[F64], probability: F64, training: Option[Int]) -> Result[Array[F64], String] {
+  if !probability.is_finite() || probability < 0.0 || probability >= 1.0 {
+    return Err("expected dropout probability in [0,1)")
+  }
+  if !finite(x) {
+    return Err("non-finite dropout input")
+  }
+  match training {
+    None => Ok(x),
+    Some(seed) => {
+      let r = uniform(seed, x.len())?
+      let output = (0..<x.len()).map(fn(i: Int) {
+          if r[i] < probability { 0.0 } else { x[i] / (1.0 - probability) }
+        }).collect()
+      if !finite(output) {
+        return Err("non-finite dropout output")
+      }
+      Ok(output)
+    },
+  }
+}
+
+fn finite(v: Array[F64]) -> Bool {
+  for x in v {
+    if !x.is_finite() {
+      return false
+    }
+  }
+  true
+}
+
+pub fn dense(x: Array[F64], weight: Array[F64], bias: Array[F64]) -> Result[Array[F64], String] {
+  if x.len() == 0 || bias.len() == 0 || weight.len() != x.len() * bias.len() {
+    return Err("dense shape mismatch")
+  }
+  let mut y = bias
+  for i in 0..<x.len() {
+    for j in 0..<bias.len() {
+      y[j] += x[i] * weight[i * bias.len() + j]
+    }
+  }
+  if !finite(y) {
+    return Err("non-finite dense output")
+  }
+  Ok(y)
+}
+
+pub fn mse(y: Array[F64], target: Array[F64]) -> Result[F64, String] {
+  if y.len() == 0 || y.len() != target.len() {
+    return Err("loss shape mismatch")
+  }
+  let mut s = 0.0
+  for i in 0..<y.len() {
+    let d = y[i] - target[i]
+    s += d * d
+  }
+  if !s.is_finite() {
+    return Err("non-finite squared error")
+  }
+  Ok(s / y.len().to_f64())
+}
+
+fn valid(p: Array[F64], g: Array[F64], rate: F64) -> Bool {
+  p.len() > 0 && p.len() == g.len() && rate.is_finite() && rate > 0.0 && finite(p) && finite(g)
+}
+
+pub fn sgd(p: Array[F64], g: Array[F64], rate: F64) -> Result[Array[F64], String] {
+  if !valid(p, g, rate) {
+    return Err("invalid SGD input")
+  }
+  let next = (0..<p.len()).map(fn(i: Int) { p[i] - rate * g[i] }).collect()
+  if !finite(next) {
+    return Err("non-finite SGD update")
+  }
+  Ok(next)
+}
+
+pub struct Adam {
+  pub weights: Array[F64],
+  m: Array[F64],
+  v: Array[F64],
+  b1: F64,
+  b2: F64,
+}
+
+pub fn adam(p: Array[F64]) -> Adam {
+  let zero = (0..<p.len()).map(fn(i: Int) { 0.0 }).collect()
+  Adam { weights: p, m: zero, v: zero, b1: 1.0, b2: 1.0 }
+}
+
+pub fn step(state: Adam, g: Array[F64], rate: F64) -> Result[Adam, String] {
+  let mut w = state.weights
+  if !valid(w, g, rate) || state.m.len() != w.len() || state.v.len() != w.len() {
+    return Err("invalid Adam input")
+  }
+  let b1 = state.b1 * 0.9
+  let b2 = state.b2 * 0.999
+  let mut m = state.m
+  let mut v = state.v
+  for i in 0..<w.len() {
+    m[i] = 0.9 * m[i] + 0.1 * g[i]
+    v[i] = 0.999 * v[i] + 0.001 * g[i] * g[i]
+    w[i] -= rate * (m[i] / (1.0 - b1)) / ((v[i] / (1.0 - b2)).sqrt() + 1.0e-8)
+  }
+  if !finite(w) || !finite(v) {
+    return Err("non-finite Adam update")
+  }
+  Ok(Adam { weights: w, m: m, v: v, b1: b1, b2: b2 })
+}
+
+struct Checkpoint {
+  dtype: String,
+  layers: Array[Int],
+  weights: Array[F64],
+}
+
+fn validate(w: Array[F64], layers: Array[Int]) -> Result[Array[F64], String] {
+  if layers.len() < 2 || layers.len() > 256 || !finite(w) {
+    return Err("invalid weights")
+  }
+  let mut count = 0
+  for i in 0..<layers.len() {
+    if layers[i] < 1 || layers[i] > 65536 {
+      return Err("invalid layer size")
+    }
+    if i > 0 { count += (layers[i - 1] + 1) * layers[i] }
+    if count > 65536 {
+      return Err("weight limit exceeded")
+    }
+  }
+  if w.len() != count {
+    return Err("wrong weight count")
+  }
+  Ok(w)
+}
+
+pub fn encode(w: Array[F64], layers: Array[Int]) -> Result[String, String] {
+  let checked = validate(w, layers)?
+  Json.encode(Checkpoint { dtype: "F64", layers: layers, weights: checked })
+}
+
+pub fn decode(text: String, layers: Array[Int]) -> Result[Array[F64], String] {
+  let result: Result[Checkpoint, String] = Json.decode(text)
+  let saved = result?
+  if saved.dtype != "F64" || saved.layers != layers {
+    return Err("incompatible weights")
+  }
+  validate(saved.weights, layers)
+}
