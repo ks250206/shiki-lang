@@ -51,8 +51,10 @@ pub(super) fn powi(mut x: f64, n: i64) -> f64 {
 }
 
 pub(super) fn number(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fallible<V> {
-    if matches!(base, V::Tracked(..)) || args.iter().any(|v| matches!(v, V::Tracked(..))) {
-        crate::autodiff::unsupported();
+    if (matches!(base, V::Tracked(..)) || args.iter().any(|v| matches!(v, V::Tracked(..))))
+        && let Some(value) = tracked(base, x, op, args, span)?
+    {
+        return Ok(value);
     }
     let y = || args[0].float().unwrap();
     Ok(V::Lit(L::Float(match op {
@@ -100,6 +102,46 @@ pub(super) fn number(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fall
         "signum" => x.signum(),
         _ => unreachable!("checked F64 method"),
     })))
+}
+
+// Differentiable F64 methods. Selections forward the chosen operand so its
+// gradient flows unchanged. Step functions have a zero derivative almost
+// everywhere and return a detached value. Conversions to Int stop tracking.
+fn tracked(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fallible<Option<V>> {
+    let pick = |other: bool| Ok(Some(if other { args[0].clone() } else { base.clone() }));
+    match op {
+        "min" => {
+            let y = args[0].float().unwrap();
+            pick(x.is_nan() || y < x)
+        }
+        "max" => {
+            let y = args[0].float().unwrap();
+            pick(x.is_nan() || y > x)
+        }
+        "clamp" => {
+            let (lo, hi) = (args[0].float().unwrap(), args[1].float().unwrap());
+            if lo.is_nan() || hi.is_nan() || lo > hi {
+                return Err(invalid(span, "invalid clamp bounds"));
+            }
+            Ok(Some(if x < lo {
+                args[0].clone()
+            } else if x > hi {
+                args[1].clone()
+            } else {
+                base.clone()
+            }))
+        }
+        "floor" | "ceil" | "round" | "trunc" | "signum" => Ok(None),
+        "powi" => Ok(Some(crate::autodiff::powi(base, args[0].integer()))),
+        "pow" | "atan2" | "hypot" => Ok(Some(crate::autodiff::binary(op, base, &args[0]))),
+        "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "log2" | "log10" => {
+            Ok(Some(crate::autodiff::function(op, base)))
+        }
+        _ => {
+            crate::autodiff::unsupported();
+            Ok(None)
+        }
+    }
 }
 
 fn append(output: &mut String, part: &str) -> Option<()> {
