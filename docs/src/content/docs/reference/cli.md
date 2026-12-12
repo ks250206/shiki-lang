@@ -9,6 +9,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | --- | --- |
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
+| `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
+| `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |
 | `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/) |
 | `shiki init` | 現在のディレクトリを初期化 |
@@ -52,6 +54,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |
 | `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |
+
+`SHK-B001` は未対応のターゲット、`SHK-B002` はツールチェーンの不足やビルド・起動時の失敗を示します。
 
 ## JSON と終了コード
 

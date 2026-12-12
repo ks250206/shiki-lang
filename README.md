@@ -81,7 +81,7 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.2 development interpreter extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The v0.3 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -104,7 +104,8 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Map and Set | partial | Value updates, lookup and iteration with Int, Bool, Char or String keys |
 | Packages | partial | Native CLI new, init, add and remove, shiki.toml and local path dependencies |
 | User-defined generic data types | planned |  |
-| Wasm and native code generation, SMT proofs, tensors | planned |  |
+| Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3 |
+| SMT proofs, tensors | planned |  |
 <!-- capabilities:end -->
 
 ## CLI
@@ -118,6 +119,19 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 - `shiki doctor --format json` prints [the capability manifest](capabilities.json).
 
 Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.json) on stderr. Source ranges are zero-based, half-open byte offsets in the original UTF-8 file. The CLI reports the first error. Exit codes are 0 for success, 1 for diagnostics and 2 for invalid usage.
+
+## Compiled execution
+
+Use a stable Rust toolchain. For Wasm, install Node.js 24 and run `rustup target add wasm32-wasip1`. From the repository root, try
+
+~~~sh
+shiki run examples/hello.shiki --target wasm
+shiki build examples/hello.shiki --target native -o hello
+./hello
+shiki build examples/hello.shiki --target mir -o hello.mir
+~~~
+
+The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [ビルドと実行](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
 
 ## Local packages
 
@@ -143,6 +157,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --locked --release
+cargo test --locked --test backends -- --ignored
 cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py
 ~~~

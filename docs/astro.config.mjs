@@ -21,7 +21,7 @@ export default defineConfig({
       customCss: ['./src/styles/theme.css'],
       expressiveCode: { shiki: { langs: [shiki] } },
       sidebar: [
-        {label: 'はじめに', items: ['guide/start', 'playground', 'guide/tools']},
+        {label: 'はじめに', items: ['guide/start', 'playground', 'guide/tools', 'guide/build']},
         {label: '基本文法', items: ['guide/values', 'guide/expressions', 'guide/functions', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts']},
         {label: '次期版', items: ['next/functions', 'next/arrays', 'next/collections', 'next/modules', 'next/traits', 'next/packages']},
         {label: 'リファレンス', items: ['reference/syntax', 'reference/cli']},

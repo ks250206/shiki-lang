@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.2.0-dev",
+  "version": "0.3.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -19,6 +19,7 @@
     ["Map and Set", "partial", "Value updates, lookup and iteration with Int, Bool, Char or String keys"],
     ["Packages", "partial", "Native CLI new, init, add and remove, shiki.toml and local path dependencies"],
     ["User-defined generic data types", "planned", ""],
-    ["Wasm and native code generation, SMT proofs, tensors", "planned", ""]
+    ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3"],
+    ["SMT proofs, tensors", "planned", ""]
   ]
 }
