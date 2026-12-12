@@ -217,3 +217,115 @@ fn main() effects { Console } { println(run()) }
         assert_eq!(output.stdout, b"Ok(2024-06-03T09:00:00Z 2)\n");
     }
 }
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_tier3_stdlib_modules_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r##"
+import std.bytes
+import std.cache
+import std.color
+import std.control
+import std.diag
+import std.expr
+import std.fsm
+import std.geo
+import std.ini
+import std.interp
+import std.ip
+import std.mime
+import std.otp
+import std.polynomial
+import std.schema
+
+fn run() -> Result[String, String] {
+  // control
+  let cfg = control.pid_config(1.0, 0.5, 0.0, -10.0, 10.0)?
+  let (u, _) = control.pid(cfg).step(2.0, 0.0, 0.5)?
+  assert u > 2.0
+
+  // interp
+  let p = interp.pchip([0.0, 1.0, 2.0], [0.0, 1.0, 2.0])?
+  assert (p.eval(0.5)? - 0.5).abs() < 1e-12
+
+  // polynomial
+  let poly = polynomial.from_coeffs([-6.0, 11.0, -6.0, 1.0])?
+  let roots = polynomial.real_roots(poly, 0.0, 4.0, 32)?
+  assert roots.len() == 3
+
+  // color
+  let hex = color.from_hex("#3366cc")?.to_hex()
+  assert hex == "#3366cc"
+
+  // geo
+  let gh = geo.to_geohash(geo.lat_lon(35.6762, 139.6503)?, 5)?
+  assert gh.len() == 5
+
+  // schema
+  let errs = schema.validate_json("{\"type\":\"integer\",\"minimum\":1}", "42")?
+  assert errs.is_empty()
+
+  // ip
+  let net = ip.parse_cidr4("10.0.0.5/24")?
+  assert net.contains(ip.parse_v4("10.0.0.200")?)
+
+  // otp (SHA-1 & SHA-256 RFC vectors)
+  let sec = bytes.utf8("12345678901234567890")?
+  let code = otp.hotp(sec, 0, 6, otp.Sha1)?
+  assert code == "755224"
+  let sec32 = bytes.utf8("12345678901234567890123456789012")?
+  let opts256 = otp.TotpOptions.try_from(8, 30, 1, otp.Sha256)?
+  let totp256 = otp.totp(sec32, 59, opts256)?
+  assert totp256 == "46119246"
+
+  // mime
+  let best = mime.negotiate("text/html;q=0.5, application/json;q=0.9", ["text/html", "application/json"])?
+  assert best == Some("application/json")
+
+  // cache
+  let c = cache.ttl_cache[Int](2)?.put("k", 7, 100, 0)?
+  assert c.peek("k", 50) == Some(7)
+
+  // ini
+  let doc = ini.parse("[app]\nport = 8080\n")?
+  assert doc.get_int("app", "port")? == Some(8080)
+
+  // expr
+  let neg_sq = expr.parse("-x^2")?.eval([("x", 3.0)])?
+  assert (neg_sq + 9.0).abs() < 1e-12
+  let de = expr.parse("x^2 + 3*x")?.diff("x")?.simplify()
+  assert (de.eval([("x", 4.0)])? - 11.0).abs() < 1e-12
+
+  // fsm
+  let m = fsm.machine("a", ["a", "b"], [fsm.transition("a", "go", "b")])?
+  assert m.step("a", "go")? == "b"
+
+  // diag
+  let sp = diag.span(0, 3)?
+  let rendered = diag.render("foo = 1", diag.error("bad", "t.shiki", sp).with_code("E1"))?
+  assert rendered.contains("^^^")
+
+  Ok(code + " " + totp256 + " " + gh)
+}
+
+fn main() effects { Console } { println(run()) }
+"##,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(755224 46119246 xn76c)\n");
+    }
+}

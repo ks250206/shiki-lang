@@ -1,0 +1,531 @@
+module std.expr
+
+// Pure safe mathematical expression parser, evaluator, symbolic differentiator,
+// and algebraic simplifier.
+// Precedence (lowest to highest):
+//   1. '+' '-' (left-associative)
+//   2. '*' '/' (left-associative)
+//   3. unary '-' '+' (e.g. -x^2 == -(x^2), 2^-x == 2^(-x))
+//   4. '^' (right-associative: 2^3^2 == 2^(3^2))
+//   5. primary: numbers, variables, constants (pi, e), parentheses, and functions
+//      (sin, cos, tan, exp, ln, sqrt, abs).
+
+pub enum Node {
+  Num(F64),
+  Var(String),
+  Neg(Array[Node]),
+  Bin(String, Array[Node]),
+  Call(String, Array[Node]),
+}
+
+pub struct Expr {
+  pub root: Node,
+}
+
+fn node_neg(a: Node) -> Node { Neg([a]) }
+fn node_bin(op: String, a: Node, b: Node) -> Node { Bin(op, [a, b]) }
+fn node_call(name: String, a: Node) -> Node { Call(name, [a]) }
+
+fn is_known_fn(name: String) -> Bool {
+  name == "sin" || name == "cos" || name == "tan" || name == "exp" || name == "ln" || name == "sqrt" || name == "abs"
+}
+
+fn node_count(node: Node, limit: Int) -> Int {
+  if limit <= 0 { return 1 }
+  match node {
+    Num(_) => 1,
+    Var(_) => 1,
+    Neg(args) => 1 + node_count(args[0], limit - 1),
+    Bin(_, args) => {
+      let l = node_count(args[0], limit - 1)
+      if 1 + l > limit { return 1 + l }
+      1 + l + node_count(args[1], limit - 1 - l)
+    }
+    Call(_, args) => 1 + node_count(args[0], limit - 1),
+  }
+}
+
+// --- Tokenizer ---
+
+enum Tok {
+  TNum(F64),
+  TIdent(String),
+  TOp(String),
+  TLParen,
+  TRParen,
+}
+
+fn is_alpha(c: Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_digit(c: Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
+  let mut out = ""
+  for i in start..<end { out = out + cs[i].to_string() }
+  out
+}
+
+fn tokenize(source: String) -> Result[Array[Tok], String] {
+  if source.byte_len() > 8192 { return Err("expression exceeds 8 KiB limit") }
+  let cs = source.chars().collect()
+  let mut toks: Array[Tok] = []
+  let mut i = 0
+  while i < cs.len() {
+    if toks.len() >= 1024 { return Err("expression exceeds max 1024 tokens") }
+    let c = cs[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i += 1
+    } else if c == '(' {
+      toks = toks.push(TLParen)
+      i += 1
+    } else if c == ')' {
+      toks = toks.push(TRParen)
+      i += 1
+    } else if c == '+' || c == '-' || c == '*' || c == '/' || c == '^' {
+      toks = toks.push(TOp(c.to_string()))
+      i += 1
+    } else if is_digit(c) || c == '.' {
+      let start = i
+      while i < cs.len() && (is_digit(cs[i]) || cs[i] == '.') { i += 1 }
+      if i < cs.len() && (cs[i] == 'e' || cs[i] == 'E') {
+        i += 1
+        if i < cs.len() && (cs[i] == '+' || cs[i] == '-') { i += 1 }
+        while i < cs.len() && is_digit(cs[i]) { i += 1 }
+      }
+      let raw = slice_chars(cs, start, i)
+      let v = raw.to_f64().ok_or("invalid number literal: " + raw)?
+      if !v.is_finite() { return Err("non-finite number literal: " + raw) }
+      toks = toks.push(TNum(v))
+    } else if is_alpha(c) {
+      let start = i
+      while i < cs.len() && (is_alpha(cs[i]) || is_digit(cs[i])) { i += 1 }
+      toks = toks.push(TIdent(slice_chars(cs, start, i)))
+    } else {
+      return Err("unexpected character in expression: " + c.to_string())
+    }
+  }
+  Ok(toks)
+}
+
+// --- Recursive-descent parser (depth counts only actual nesting: parens, calls, unary, '^') ---
+
+fn parse_expr_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+  if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
+  let (lhs0, next0) = parse_term_at(toks, pos, depth)?
+  let mut lhs = lhs0
+  let mut cur = next0
+  while cur < toks.len() {
+    match toks[cur] {
+      TOp("+") => {
+        let (rhs, nxt) = parse_term_at(toks, cur + 1, depth)?
+        lhs = node_bin("+", lhs, rhs)
+        cur = nxt
+      }
+      TOp("-") => {
+        let (rhs, nxt) = parse_term_at(toks, cur + 1, depth)?
+        lhs = node_bin("-", lhs, rhs)
+        cur = nxt
+      }
+      _ => break,
+    }
+  }
+  Ok((lhs, cur))
+}
+
+fn parse_term_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+  if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
+  let (lhs0, next0) = parse_unary_at(toks, pos, depth)?
+  let mut lhs = lhs0
+  let mut cur = next0
+  while cur < toks.len() {
+    match toks[cur] {
+      TOp("*") => {
+        let (rhs, nxt) = parse_unary_at(toks, cur + 1, depth)?
+        lhs = node_bin("*", lhs, rhs)
+        cur = nxt
+      }
+      TOp("/") => {
+        let (rhs, nxt) = parse_unary_at(toks, cur + 1, depth)?
+        lhs = node_bin("/", lhs, rhs)
+        cur = nxt
+      }
+      _ => break,
+    }
+  }
+  Ok((lhs, cur))
+}
+
+// Unary binds looser than '^' so `-x^2` parses as `-(x^2)` and `2^-x` parses as `2^(-x)`.
+fn parse_unary_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+  if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
+  if pos >= toks.len() { return Err("unexpected end of expression") }
+  match toks[pos] {
+    TOp("-") => {
+      let (inner, nxt) = parse_unary_at(toks, pos + 1, depth + 1)?
+      Ok((node_neg(inner), nxt))
+    }
+    TOp("+") => parse_unary_at(toks, pos + 1, depth + 1),
+    _ => parse_power_at(toks, pos, depth),
+  }
+}
+
+fn parse_power_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+  if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
+  let (base, cur) = parse_primary_at(toks, pos, depth)?
+  if cur < toks.len() {
+    match toks[cur] {
+      TOp("^") => {
+        let (exp, nxt) = parse_unary_at(toks, cur + 1, depth + 1)?
+        return Ok((node_bin("^", base, exp), nxt))
+      }
+      _ => (),
+    }
+  }
+  Ok((base, cur))
+}
+
+fn parse_primary_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+  if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
+  if pos >= toks.len() { return Err("unexpected end of expression") }
+  match toks[pos] {
+    TNum(v) => Ok((Num(v), pos + 1)),
+    TIdent(name) => {
+      if pos + 1 < toks.len() {
+        match toks[pos + 1] {
+          TLParen => {
+            if !is_known_fn(name) { return Err("unknown function: " + name) }
+            let (arg, after_arg) = parse_expr_at(toks, pos + 2, depth + 1)?
+            if after_arg >= toks.len() { return Err("missing ')' after function argument") }
+            match toks[after_arg] {
+              TRParen => return Ok((node_call(name, arg), after_arg + 1)),
+              _ => return Err("expected ')' after function argument"),
+            }
+          }
+          _ => (),
+        }
+      }
+      Ok((Var(name), pos + 1))
+    }
+    TLParen => {
+      let (inner, after) = parse_expr_at(toks, pos + 1, depth + 1)?
+      if after >= toks.len() { return Err("missing closing ')'") }
+      match toks[after] {
+        TRParen => Ok((inner, after + 1)),
+        _ => Err("expected closing ')'"),
+      }
+    }
+    _ => Err("unexpected token in expression"),
+  }
+}
+
+pub fn parse(source: String) -> Result[Expr, String] {
+  let toks = tokenize(source)?
+  if toks.is_empty() { return Err("empty expression") }
+  let (root, next) = parse_expr_at(toks, 0, 0)?
+  if next != toks.len() { return Err("unexpected trailing tokens in expression") }
+  Ok(Expr { root: root })
+}
+
+// --- Evaluation, differentiation, simplification, formatting ---
+
+fn lookup_var(vars: Array[(String, F64)], name: String) -> Option[F64] {
+  for pair in vars {
+    if pair.0 == name { return Some(pair.1) }
+  }
+  if name == "pi" { return Some(3.141592653589793) }
+  if name == "e" { return Some(2.718281828459045) }
+  None
+}
+
+fn check_finite(v: F64, ctx: String) -> Result[F64, String] {
+  if !v.is_finite() { return Err("non-finite result in " + ctx) }
+  Ok(v)
+}
+
+fn eval_node(node: Node, vars: Array[(String, F64)], depth: Int) -> Result[F64, String] {
+  if depth > 128 { return Err("expression evaluation depth exceeded") }
+  match node {
+    Num(x) => check_finite(x, "number"),
+    Var(name) => {
+      let v = lookup_var(vars, name).ok_or("unbound variable: " + name)?
+      check_finite(v, "variable " + name)
+    }
+    Neg(args) => check_finite(-eval_node(args[0], vars, depth + 1)?, "negation"),
+    Bin(op, args) => {
+      let a = eval_node(args[0], vars, depth + 1)?
+      let b = eval_node(args[1], vars, depth + 1)?
+      if op == "+" { return check_finite(a + b, "addition") }
+      if op == "-" { return check_finite(a - b, "subtraction") }
+      if op == "*" { return check_finite(a * b, "multiplication") }
+      if op == "/" {
+        if b == 0.0 { return Err("division by zero") }
+        return check_finite(a / b, "division")
+      }
+      if op == "^" {
+        return check_finite(a.pow(b), "power")
+      }
+      Err("unknown binary operator: " + op)
+    }
+    Call(name, args) => {
+      let a = eval_node(args[0], vars, depth + 1)?
+      if name == "sin" { return check_finite(a.sin(), "sin") }
+      if name == "cos" { return check_finite(a.cos(), "cos") }
+      if name == "tan" { return check_finite(a.tan(), "tan") }
+      if name == "exp" { return check_finite(a.exp(), "exp") }
+      if name == "ln" {
+        if a <= 0.0 { return Err("ln domain error: input must be positive") }
+        return check_finite(a.ln(), "ln")
+      }
+      if name == "sqrt" {
+        if a < 0.0 { return Err("sqrt domain error: input must be non-negative") }
+        return check_finite(a.sqrt(), "sqrt")
+      }
+      if name == "abs" { return check_finite(a.abs(), "abs") }
+      Err("unknown function: " + name)
+    }
+  }
+}
+
+fn collect_vars_depth(node: Node, acc: Array[String], depth: Int) -> Array[String] {
+  if depth > 128 { return acc }
+  match node {
+    Num(_) => acc,
+    Var(name) => {
+      if name == "pi" || name == "e" || acc.contains(name) { acc } else { acc.push(name) }
+    }
+    Neg(args) => collect_vars_depth(args[0], acc, depth + 1),
+    Bin(_, args) => collect_vars_depth(args[1], collect_vars_depth(args[0], acc, depth + 1), depth + 1),
+    Call(_, args) => collect_vars_depth(args[0], acc, depth + 1),
+  }
+}
+
+fn depends_on(node: Node, v: String, depth: Int) -> Bool {
+  if depth > 128 { return true }
+  match node {
+    Num(_) => false,
+    Var(name) => name == v,
+    Neg(args) => depends_on(args[0], v, depth + 1),
+    Bin(_, args) => depends_on(args[0], v, depth + 1) || depends_on(args[1], v, depth + 1),
+    Call(_, args) => depends_on(args[0], v, depth + 1),
+  }
+}
+
+fn diff_node(node: Node, v: String, depth: Int) -> Result[Node, String] {
+  if depth > 64 { return Err("differentiation nesting depth exceeded") }
+  if !depends_on(node, v, 0) { return Ok(Num(0.0)) }
+  match node {
+    Num(_) => Ok(Num(0.0)),
+    Var(name) => Ok(if name == v { Num(1.0) } else { Num(0.0) }),
+    Neg(args) => Ok(node_neg(diff_node(args[0], v, depth + 1)?)),
+    Bin(op, args) => {
+      let u = args[0]
+      let w = args[1]
+      if op == "+" {
+        return Ok(node_bin("+", diff_node(u, v, depth + 1)?, diff_node(w, v, depth + 1)?))
+      }
+      if op == "-" {
+        return Ok(node_bin("-", diff_node(u, v, depth + 1)?, diff_node(w, v, depth + 1)?))
+      }
+      if op == "*" {
+        let du = diff_node(u, v, depth + 1)?
+        let dw = diff_node(w, v, depth + 1)?
+        return Ok(node_bin("+", node_bin("*", du, w), node_bin("*", u, dw)))
+      }
+      if op == "/" {
+        let du = diff_node(u, v, depth + 1)?
+        let dw = diff_node(w, v, depth + 1)?
+        let num = node_bin("-", node_bin("*", du, w), node_bin("*", u, dw))
+        let den = node_bin("^", w, Num(2.0))
+        return Ok(node_bin("/", num, den))
+      }
+      if op == "^" {
+        let du = diff_node(u, v, depth + 1)?
+        if !depends_on(w, v, 0) {
+          // Constant exponent rule (handles x^-1, x^n without introducing ln(u)).
+          let exp_minus_1 = simplify_node(node_bin("-", w, Num(1.0)), 0)
+          return Ok(node_bin("*", node_bin("*", w, node_bin("^", u, exp_minus_1)), du))
+        }
+        let dw = diff_node(w, v, depth + 1)?
+        let term1 = node_bin("*", dw, node_call("ln", u))
+        let term2 = node_bin("/", node_bin("*", w, du), u)
+        return Ok(node_bin("*", node_bin("^", u, w), node_bin("+", term1, term2)))
+      }
+      Err("cannot differentiate operator: " + op)
+    }
+    Call(name, args) => {
+      let u = args[0]
+      let du = diff_node(u, v, depth + 1)?
+      if name == "sin" { return Ok(node_bin("*", node_call("cos", u), du)) }
+      if name == "cos" { return Ok(node_bin("*", node_neg(node_call("sin", u)), du)) }
+      if name == "tan" {
+        let cos2 = node_bin("^", node_call("cos", u), Num(2.0))
+        return Ok(node_bin("/", du, cos2))
+      }
+      if name == "exp" { return Ok(node_bin("*", node_call("exp", u), du)) }
+      if name == "ln" { return Ok(node_bin("/", du, u)) }
+      if name == "sqrt" {
+        return Ok(node_bin("/", du, node_bin("*", Num(2.0), node_call("sqrt", u))))
+      }
+      Err("cannot symbolically differentiate function: " + name)
+    }
+  }
+}
+
+fn simplify_node(node: Node, depth: Int) -> Node {
+  if depth > 128 { return node }
+  match node {
+    Num(x) => Num(x),
+    Var(s) => Var(s),
+    Neg(args) => {
+      let a = simplify_node(args[0], depth + 1)
+      match a {
+        Num(x) => Num(-x),
+        Neg(inner) => inner[0],
+        _ => node_neg(a),
+      }
+    }
+    Bin(op, args) => {
+      let a = simplify_node(args[0], depth + 1)
+      let b = simplify_node(args[1], depth + 1)
+      match (a, b) {
+        (Num(x), Num(y)) => {
+          if op == "+" && (x + y).is_finite() { return Num(x + y) }
+          if op == "-" && (x - y).is_finite() { return Num(x - y) }
+          if op == "*" && (x * y).is_finite() { return Num(x * y) }
+          if op == "/" && y != 0.0 && (x / y).is_finite() { return Num(x / y) }
+          if op == "^" && x.pow(y).is_finite() { return Num(x.pow(y)) }
+          return node_bin(op, a, b)
+        }
+        _ => (),
+      }
+      if op == "+" {
+        match a { Num(x) if x == 0.0 => return b, _ => () }
+        match b { Num(y) if y == 0.0 => return a, _ => () }
+      } else if op == "-" {
+        match b { Num(y) if y == 0.0 => return a, _ => () }
+        match a { Num(x) if x == 0.0 => return simplify_node(node_neg(b), depth + 1), _ => () }
+      } else if op == "*" {
+        match a {
+          Num(x) if x == 0.0 => return Num(0.0),
+          Num(x) if x == 1.0 => return b,
+          _ => (),
+        }
+        match b {
+          Num(y) if y == 0.0 => return Num(0.0),
+          Num(y) if y == 1.0 => return a,
+          _ => (),
+        }
+      } else if op == "/" {
+        match a { Num(x) if x == 0.0 => return Num(0.0), _ => () }
+        match b { Num(y) if y == 1.0 => return a, _ => () }
+      } else if op == "^" {
+        match b {
+          Num(y) if y == 0.0 => return Num(1.0),
+          Num(y) if y == 1.0 => return a,
+          _ => (),
+        }
+      }
+      node_bin(op, a, b)
+    }
+    Call(name, args) => {
+      let a = simplify_node(args[0], depth + 1)
+      node_call(name, a)
+    }
+  }
+}
+
+fn prec(node: Node) -> Int {
+  match node {
+    Num(_) => 5,
+    Var(_) => 5,
+    Call(_, _) => 5,
+    Bin("^", _) => 4,
+    Neg(_) => 3,
+    Bin("*", _) => 2,
+    Bin("/", _) => 2,
+    Bin("+", _) => 1,
+    Bin("-", _) => 1,
+    _ => 0,
+  }
+}
+
+fn is_negative_num(node: Node) -> Bool {
+  match node {
+    Num(x) => x < 0.0,
+    _ => false,
+  }
+}
+
+fn format_node(node: Node, depth: Int) -> String {
+  if depth > 128 { return "..." }
+  match node {
+    Num(x) => x.to_string(),
+    Var(s) => s,
+    Neg(args) => {
+      let child = args[0]
+      let s = format_node(child, depth + 1)
+      if prec(child) < 3 || is_negative_num(child) { "-(" + s + ")" } else { "-" + s }
+    }
+    Bin(op, args) => {
+      let p = prec(node)
+      let l = args[0]
+      let r = args[1]
+      if op == "^" {
+        // Left operand of right-associative '^' must be wrapped if prec <= 4 or negative literal.
+        let ls = if prec(l) <= 4 || is_negative_num(l) {
+          "(" + format_node(l, depth + 1) + ")"
+        } else {
+          format_node(l, depth + 1)
+        }
+        // Right operand of '^' parses as unary (prec >= 3) without parens.
+        let rs = if prec(r) < 3 {
+          "(" + format_node(r, depth + 1) + ")"
+        } else {
+          format_node(r, depth + 1)
+        }
+        return ls + "^" + rs
+      }
+      let ls = if prec(l) < p { "(" + format_node(l, depth + 1) + ")" } else { format_node(l, depth + 1) }
+      let rs = if prec(r) < p || (op == "-" && prec(r) == p) || (op == "/" && prec(r) == p) {
+        "(" + format_node(r, depth + 1) + ")"
+      } else {
+        format_node(r, depth + 1)
+      }
+      ls + " " + op + " " + rs
+    }
+    Call(name, args) => name + "(" + format_node(args[0], depth + 1) + ")",
+  }
+}
+
+impl Expr {
+  pub fn eval(self: Self, vars: Array[(String, F64)]) -> Result[F64, String] {
+    eval_node(self.root, vars, 0)
+  }
+
+  pub fn diff(self: Self, var_name: String) -> Result[Self, String] {
+    if node_count(self.root, 2048) > 2048 {
+      return Err("expression exceeds max 2048 AST nodes for differentiation")
+    }
+    let raw = diff_node(self.root, var_name, 0)?
+    if node_count(raw, 4096) > 4096 {
+      return Err("differentiated expression exceeds max 4096 AST nodes")
+    }
+    Ok(Expr { root: raw })
+  }
+
+  pub fn simplify(self: Self) -> Self {
+    Expr { root: simplify_node(self.root, 0) }
+  }
+
+  pub fn variables(self: Self) -> Array[String] {
+    collect_vars_depth(self.root, [], 0).sorted()
+  }
+
+  pub fn to_string(self: Self) -> String {
+    format_node(self.root, 0)
+  }
+}
