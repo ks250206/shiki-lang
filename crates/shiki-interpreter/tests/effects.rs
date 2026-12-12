@@ -288,6 +288,7 @@ fn each_effect_is_required_at_the_operation_and_through_an_async_wrapper() {
         ("Environment", r#"await Env.get("MODE")"#, ""),
         ("Random", "await Uuid.v4()", ""),
         ("Process", r#"await Process.run("/bin/echo", ["ok"])"#, ""),
+        ("Serial", r#"await Serial.open("COM1", 9600, 10)"#, ""),
         ("Database", r#"await Sql.query_int("SELECT 1", [])"#, ""),
         ("Unsafe", "await C.abs(1)", ""),
         ("LLM", r#"await Ai.generate_int("question")"#, ", Network"),
