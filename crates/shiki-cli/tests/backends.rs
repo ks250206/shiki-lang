@@ -348,10 +348,50 @@ fn native_lowering_requires_a_closed_checked_program() {
         include_str!("../../../benchmarks/arrays/diffusion.shiki"),
         include_str!("../../../benchmarks/arrays/matmul.shiki"),
         include_str!("../../../benchmarks/arrays/dijkstra.shiki"),
+        include_str!("../../../benchmarks/arrays/md.shiki"),
     ] {
         let (lowered, optimize) = source(workload);
         assert!(optimize && !lowered.contains("mod science"));
     }
+    // Tuples, their destructuring, rounding and precision formats stay direct.
+    let (tuples, optimize) = source(
+        r#"fn pair(n: Int) -> (Array[F64], F64) { ((0..<n).map(fn(i: Int) { i.to_f64() }).collect(), 0.5) }
+        fn main() effects { Console } {
+          let (xs, h) = pair(3)
+          println(format("{:.2f} {}", xs[2].round() + h, xs.len()))
+        }"#,
+    );
+    assert!(optimize && !tuples.contains("mod science"));
+    // `shiki build --explain` names the first construct that leaves the subset.
+    let explain = |input: &str| {
+        let program = shiki_syntax::parse(input).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        checked
+            .explain_native()
+            .unwrap()
+            .map(|(span, why)| (input[span.start..span.end].to_owned(), why))
+    };
+    assert_eq!(
+        explain(include_str!("../../../benchmarks/arrays/md.shiki")),
+        None
+    );
+    assert_eq!(
+        explain("fn main() effects { Console } {\n  for x in [1, 2] { println(x) }\n}"),
+        Some((
+            "for x in [1, 2] { println(x) }".into(),
+            "a for loop that is not over a range".into()
+        ))
+    );
+    assert_eq!(
+        explain("fn main() effects { Console } { println([1, 2]) }"),
+        Some(("println([1, 2])".into(), "the call to 'println'".into()))
+    );
+    assert_eq!(
+        explain(
+            "fn first(xs: Array[Array[Int]]) -> Int { xs[0][0] } fn main() { let _ = first([[1]]) }"
+        ),
+        Some(("xs".into(), "a parameter of type Array[Array[Int]]".into()))
+    );
     for program in [
         "fn positive(n:Int) -> Int requires n>0\n { n } fn main() { let _ = positive(0) }",
         "fn main() { let a = [[1], [2]]; assert a[1][0] == 2 }",
@@ -399,6 +439,28 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
                 println("value " + a[0].to_string() + " original " + before[0].to_string())
             }"#,
             "",
+        ),
+        (
+            r#"fn split(x: Array[F64]) -> (Array[F64], F64, Int) { (x, x[0] + x[1], x.len()) }
+            fn main() effects { Console } {
+                let pair = split([1.25, -2.5])
+                let (first, total, n) = pair
+                let (b, _, _) = pair
+                let mut a = first
+                a[0] = 9.0
+                println(format("{} {} {} {}", a[0], b[0], total, n))
+                let xs = [2.5, -2.5, 0.5, -0.4, 1.0e20]
+                for i in 0..<xs.len() {
+                    let x = xs[i]
+                    println(format("{:.3f} {:.2e} {:.0E} r{} f{} c{} t{}", x, x, x, x.round(), x.floor(), x.ceil(), x.trunc()))
+                }
+                println(format("{{{}}} {} {} {}", "s", true, 'c', 7))
+            }"#,
+            "",
+        ),
+        (
+            "fn main() effects { Console } { println(format(\"{:.2f}\", 0.0 / 0.0)) }",
+            "SHK-R007",
         ),
         (
             "fn main() { let _ = (0..<3).map(fn(i: Int) { 2 / (i - 1) }).collect() }",

@@ -115,6 +115,20 @@ impl Checked<'_> {
         Ok((self.lower_runtime(Some(name))?, false))
     }
 
+    /// Why `lower_native` falls back to the full runtime: `None` when the
+    /// program compiles to the direct subset, otherwise the first construct
+    /// outside it (`shiki build --explain`).
+    pub fn explain_native(&self) -> Fallible<Option<(Span, String)>> {
+        let name = self.entry()?;
+        if let Some(span) = self.generator_or_defer {
+            return Ok(Some((span, "generators and defer".into())));
+        }
+        if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
+            return Ok(Some((f.name.span, "async functions".into())));
+        }
+        Ok(direct::explain(self, name))
+    }
+
     /// Standalone library source, with no command entry or process exits.
     /// The caller supplies a trap boundary and checked foreign adapters.
     pub fn lower_library(&self) -> Fallible<String> {

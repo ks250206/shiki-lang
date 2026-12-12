@@ -3,7 +3,10 @@
 //! Operate only on the checked AST, never on snippets of source or host code.
 use super::*;
 use crate::Ty;
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 fn scalar(ty: &Ty) -> Option<&'static str> {
     Some(match ty {
@@ -20,6 +23,12 @@ fn scalar(ty: &Ty) -> Option<&'static str> {
 fn repr(ty: &Ty) -> Option<String> {
     match ty {
         Ty::Array(item) => Some(format!("Rc<Vec<{}>>", scalar(item)?)),
+        // Tuples of direct values are Rust tuples: returning several values
+        // (an array and a scalar, say) no longer leaves the direct subset.
+        Ty::Named(name, items) if name == TUPLE => {
+            let items = items.iter().map(repr).collect::<Option<Vec<_>>>()?;
+            Some(format!("({},)", items.join(",")))
+        }
         _ => Some(scalar(ty)?.into()),
     }
 }
@@ -32,15 +41,41 @@ struct Direct<'a> {
     checked: &'a Checked<'a>,
     functions: HashMap<&'a str, usize>,
     loops: Cell<bool>,
+    /// The first (innermost) construct outside the direct subset, for
+    /// `shiki build --explain`.
+    reason: RefCell<Option<(Span, String)>>,
+}
+
+impl Direct<'_> {
+    fn miss<T>(&self, span: Span, why: impl Into<String>) -> Option<T> {
+        self.reason
+            .borrow_mut()
+            .get_or_insert_with(|| (span, why.into()));
+        None
+    }
 }
 
 pub(super) fn lower(checked: &Checked<'_>, entry: &str) -> Option<(String, bool)> {
+    lower_or_explain(checked, entry).ok()
+}
+
+/// Why the whole program cannot use the direct subset: the span and a short
+/// description of the first construct that left it.
+pub(super) fn explain(checked: &Checked<'_>, entry: &str) -> Option<(Span, String)> {
+    lower_or_explain(checked, entry).err()
+}
+
+fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool), (Span, String)> {
     let program = checked.program;
-    if !checked.runtime.is_empty() || !program.impls.is_empty() {
-        return None;
+    if let Some(feature) = checked.runtime.iter().next() {
+        return Err((Span::default(), format!("the runtime feature '{feature}'")));
+    }
+    if let Some(imp) = program.impls.first() {
+        return Err((imp.target.span, "impl blocks".into()));
     }
     let direct = Direct {
         checked,
+        reason: RefCell::new(None),
         loops: Cell::new(false),
         functions: program
             .functions
@@ -49,14 +84,23 @@ pub(super) fn lower(checked: &Checked<'_>, entry: &str) -> Option<(String, bool)
             .map(|(i, f)| (f.name.text.as_str(), i))
             .collect(),
     };
+    let fail = |direct: &Direct, span: Span, why: &str| {
+        direct
+            .reason
+            .borrow_mut()
+            .take()
+            .unwrap_or((span, why.into()))
+    };
     let mut code = String::from(include_str!("direct.rs.in"));
     for (i, f) in program.functions.iter().enumerate() {
-        if !f.generics.is_empty()
-            || !f.requires.is_empty()
-            || !f.ensures.is_empty()
-            || f.decreases.is_some()
-        {
-            return None;
+        if !f.generics.is_empty() {
+            return Err((f.name.span, "generic functions".into()));
+        }
+        if !f.requires.is_empty() || !f.ensures.is_empty() || f.decreases.is_some() {
+            return Err((
+                f.name.span,
+                "contracts (requires, ensures, decreases)".into(),
+            ));
         }
         let sig = &checked.globals.functions[&f.name.text];
         write!(code, "fn f{i}(d:usize").unwrap();
@@ -66,25 +110,36 @@ pub(super) fn lower(checked: &Checked<'_>, entry: &str) -> Option<(String, bool)
             } else {
                 local(&n.text)
             };
-            write!(code, ",{id}:{}", repr(ty)?).unwrap();
+            let Some(rust) = repr(ty) else {
+                return Err((n.span, format!("a parameter of type {ty}")));
+            };
+            write!(code, ",{id}:{rust}").unwrap();
         }
+        let Some(result) = repr(&sig.result) else {
+            return Err((f.name.span, format!("the return type {}", sig.result)));
+        };
+        let Some(body) = direct.expr(&f.body) else {
+            return Err(fail(&direct, f.body.span, "the function body"));
+        };
         writeln!(
             code,
-            ")->{}{{enter(d,{}); {} }}",
-            repr(&sig.result)?,
+            ")->{result}{{enter(d,{}); {body} }}",
             location(f.name.span),
-            direct.expr(&f.body)?
         )
         .unwrap();
     }
     writeln!(code, "#[unsafe(no_mangle)] pub extern \"C\" fn shiki_abi_version()->u32{{{}}}\nfn main(){{f{}(0);}}",
         crate::ABI_VERSION, direct.functions[entry]).unwrap();
-    Some((code, direct.loops.get()))
+    Ok((code, direct.loops.get()))
 }
 
 impl Direct<'_> {
     fn expr(&self, e: &Expr) -> Option<String> {
-        stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.expression(e))
+        let code = stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.expression(e));
+        if code.is_none() {
+            return self.miss(e.span, describe(self.checked, e));
+        }
+        code
     }
 
     fn expression(&self, e: &Expr) -> Option<String> {
@@ -115,6 +170,13 @@ impl Direct<'_> {
                     return None;
                 }
                 format!("emit({}, {}, {at})", self.expr(&a[0])?, n.text == "println")
+            }
+            Call(n, a) if n.text == TUPLE => {
+                let items = a.iter().map(|x| self.expr(x)).collect::<Option<Vec<_>>>()?;
+                format!("({},)", items.join(","))
+            }
+            Call(n, a) if n.text == "format" && !self.functions.contains_key("format") => {
+                self.format(a, &at)?
             }
             Call(n, a) => {
                 let mut code = format!("f{}(d+1", self.functions.get(n.text.as_str())?);
@@ -211,6 +273,10 @@ impl Direct<'_> {
                         format!("({}).to_string()", self.expr(a)?)
                     }
                     ("abs", Ty::F64) => format!("({}).abs()", self.expr(a)?),
+                    // Same Rust functions as basics::number in the runtime.
+                    ("round" | "floor" | "ceil" | "trunc", Ty::F64) => {
+                        format!("({}).{}()", self.expr(a)?, name.text)
+                    }
                     ("len", Ty::Array(_)) => {
                         let base = if let Var(n) = &a.kind {
                             local(&n.text)
@@ -262,8 +328,93 @@ impl Direct<'_> {
         ))
     }
 
+    /// `format` with a literal template whose fields are `{}` or a precision
+    /// (`{:.6f}`, `{:.3e}`): the runtime's basics::format, unrolled. Widths
+    /// and other forms keep the full runtime.
+    fn format(&self, args: &[Expr], at: &str) -> Option<String> {
+        let (template, values) = args.split_first()?;
+        let ExprKind::Lit(Literal::String(template)) = &template.kind else {
+            return None;
+        };
+        let mut code = String::from("{let mut s=String::new();");
+        let mut rest = template.as_str();
+        let mut values = values.iter();
+        while let Some(index) = rest.find(['{', '}']) {
+            write!(code, "s.push_str({:?});", &rest[..index]).unwrap();
+            rest = &rest[index..];
+            if rest.starts_with("{{") || rest.starts_with("}}") {
+                write!(code, "s.push_str({:?});", &rest[..1]).unwrap();
+                rest = &rest[2..];
+                continue;
+            }
+            let (item, next) = rest.strip_prefix('{')?.split_once('}')?;
+            rest = next;
+            let value = values.next()?;
+            let ty = self.checked.type_at(value.span)?;
+            let value = self.expr(value)?;
+            if item.is_empty() {
+                if !matches!(ty, Ty::Int | Ty::F64 | Ty::Bool | Ty::Char | Ty::String) {
+                    return None;
+                }
+                write!(code, "s.push_str(&({value}).to_string());").unwrap();
+                continue;
+            }
+            let spec = item.strip_prefix(":.")?;
+            let (digits, mode) = match spec.as_bytes().last()? {
+                b'f' | b'e' | b'E' => (&spec[..spec.len() - 1], spec.as_bytes()[spec.len() - 1]),
+                _ => (spec, b'f'),
+            };
+            let n: usize = digits.parse().ok()?;
+            if ty != &Ty::F64 || n > 18 || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            write!(code, "s.push_str(&fixed({value},{n},{mode},{at}));").unwrap();
+        }
+        if values.next().is_some() {
+            return None;
+        }
+        write!(code, "s.push_str({rest:?});s}}").unwrap();
+        Some(code)
+    }
+
     fn stmt(&self, stmt: &Statement) -> Option<String> {
+        let code = self.statement(stmt);
+        if code.is_none() {
+            let (span, what) = match stmt {
+                Statement::Bind(p, _, _) => (p.span, "this destructuring pattern"),
+                Statement::Let { name, .. } | Statement::Assign(name, ..) => {
+                    (name.span, "this binding")
+                }
+                Statement::Assert(e) | Statement::Discard(e) => (e.span, "this statement"),
+            };
+            return self.miss(span, what);
+        }
+        code
+    }
+
+    fn statement(&self, stmt: &Statement) -> Option<String> {
         Some(match stmt {
+            // `let (a, b) = pair` binds each element; nested or literal
+            // patterns keep the full runtime.
+            Statement::Bind(pattern, _, value) => {
+                let PatKind::Variant(name, fields) = &pattern.kind else {
+                    return None;
+                };
+                if name.text != TUPLE {
+                    return None;
+                }
+                let names = fields
+                    .iter()
+                    .map(|p| match &p.kind {
+                        PatKind::Bind(n) if n.text != "_" => {
+                            Some(format!("mut {}", local(&n.text)))
+                        }
+                        PatKind::Bind(_) | PatKind::Wild => Some("_".into()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                format!("let ({},)={};", names.join(","), self.expr(value)?)
+            }
             Statement::Let { name, value, .. } if name.text == "_" => {
                 format!("let _={};", self.expr(value)?)
             }
@@ -336,7 +487,6 @@ impl Direct<'_> {
                     self.expr(rhs)?
                 )
             }
-            _ => return None,
         })
     }
 }
@@ -391,5 +541,37 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
         (Ty::Bool, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
         | (Ty::F64, "+" | "-" | "*" | "/" | "%") => Some(format!("(({a}) {op} ({b}))")),
         _ => None,
+    }
+}
+
+/// A short description of an expression the direct subset rejected.
+fn describe(checked: &Checked<'_>, e: &Expr) -> String {
+    use ExprKind::*;
+    let ty = checked.type_at(e.span);
+    if let Some(ty) = ty
+        && repr(ty).is_none()
+    {
+        return format!("a value of type {ty}");
+    }
+    match &e.kind {
+        Call(n, _) => format!("the call to '{}'", n.text),
+        Method(base, n, _) => match checked.type_at(base.span) {
+            Some(ty) => format!("the method '{}' on {ty}", n.text),
+            None => format!("the method '{}'", n.text),
+        },
+        For(_, _, spec, _) | While(_, spec, _) if !plain(spec) => {
+            "a loop with invariants or a decreases clause".into()
+        }
+        For(..) => "a for loop that is not over a range".into(),
+        Closure(_) => "a closure outside range.map(...).collect()".into(),
+        Match(..) => "match".into(),
+        Try(_) => "the ? operator".into(),
+        Return(_) | Break(_) | Continue => "early exit (return, break, continue)".into(),
+        Field(..) => "field access".into(),
+        Struct(..) | Validated(..) => "a struct value".into(),
+        Unary(op, _) => format!("the operator '{op}'"),
+        Binary(op, _, _) => format!("the operator '{op}'"),
+        Apply(..) => "a call through a function value".into(),
+        _ => "this expression".into(),
     }
 }

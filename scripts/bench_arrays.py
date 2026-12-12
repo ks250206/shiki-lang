@@ -24,6 +24,8 @@ CASES = {
     "diffusion": ("0.008919700054532733\n", 0.6, 0.25),
     "matmul": ("100624769\n", 0.9, 0.25),
     "dijkstra": ("20846\n", 3.5, 0.4),
+    # ADR 0072: small temporary arrays, a tuple return and short inner loops.
+    "md": ("U/N -3.875693 K/N 0.107106\n", 12, 0.25),
 }
 
 
@@ -122,6 +124,41 @@ def numpy_poisson(n):
     return it, float(u[n // 2, n // 2])
 
 
+def numpy_md(steps=20):
+    """benchmarks/arrays/md.shiki with all pairs at once (NumPy idiom)."""
+    import numpy as np
+
+    n, spacing = 216, 1.2
+    box = 6 * spacing
+    i = np.arange(3 * n)
+    c, k = i // 3, i % 3
+    idx = np.where(k == 0, c % 6, np.where(k == 1, (c // 6) % 6, c // 36))
+    x = ((idx + 0.5) * spacing).reshape(n, 3).astype(float)
+    v = (((i * 37) % 101) / 101.0 - 0.5).reshape(n, 3)
+    upper = np.triu_indices(n, 1)
+
+    def forces(x):
+        d = (x[None, :, :] - x[:, None, :])[upper]
+        d = d - box * np.round(d / box)
+        r2 = (d * d).sum(1)
+        inside = r2 < 6.25
+        s6 = np.where(inside, 1.0 / r2**3, 0.0)
+        g = np.where(inside, 24 * (2 * s6 * s6 - s6) / r2, 0.0)
+        f = np.zeros((n, 3))
+        np.subtract.at(f, upper[0], g[:, None] * d)
+        np.add.at(f, upper[1], g[:, None] * d)
+        return f, (4 * (s6 * s6 - s6))[inside].sum()
+
+    dt = 0.004
+    f, pot = forces(x)
+    for _ in range(steps):
+        v += 0.5 * dt * f
+        x += dt * v
+        f, pot = forces(x)
+        v += 0.5 * dt * f
+    return pot / n, 0.5 * (v * v).sum() / n
+
+
 def reference():
     import numpy as np
 
@@ -135,6 +172,15 @@ def reference():
             if f"iterations {it} center {center}\n" != CASES["poisson"][0]:
                 raise ValueError(f"{fn.__name__}: got {it}, {center}")
         results[fn.__name__] = times
+    times = []
+    for _ in range(3):
+        start = time.perf_counter_ns()
+        pot, kin = numpy_md()
+        times.append(time.perf_counter_ns() - start)
+        # Summation order differs from the scalar loop: compare the rounded output.
+        if f"U/N {pot:.6f} K/N {kin:.6f}\n" != CASES["md"][0]:
+            raise ValueError(f"numpy_md: got {pot}, {kin}")
+    results["numpy_md"] = times
     return results
 
 

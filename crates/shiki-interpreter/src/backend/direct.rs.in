@@ -34,3 +34,15 @@ fn cell<'a,T:Clone>(xs:&'a mut Rc<Vec<T>>,i:i64,at:&str)->&'a mut T {
     let j=offset(i,data.len(),at);
     &mut data[j]
 }
+
+// format's precision fields (basics::field): finite values only.
+fn fixed(x:f64,n:usize,mode:u8,at:&str)->String {
+    if !x.is_finite() {
+        trap(at,"SHK-R007","invalid format, argument count or output length")
+    }
+    match mode {
+        b'e' => format!("{x:.n$e}"),
+        b'E' => format!("{x:.n$E}"),
+        _ => format!("{x:.n$}"),
+    }
+}
