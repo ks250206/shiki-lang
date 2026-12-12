@@ -3,7 +3,7 @@ import { EditorView, keymap, lineNumbers, highlightActiveLine } from '@codemirro
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { bracketMatching, StreamLanguage } from '@codemirror/language'
 import { oneDark } from '@codemirror/theme-one-dark'
-import Worker from './playground.worker.js?worker'
+import Worker from './playground.worker.js?worker&inline'
 
 const language = StreamLanguage.define({
   startState: () => ({comment: 0}),
@@ -65,7 +65,7 @@ function resetOutput() {
 
 function makeState(name, doc) {
   return EditorState.create({doc, extensions: [
-    lineNumbers(), history(), highlightActiveLine(), bracketMatching(), language, oneDark,
+    EditorView.lineWrapping, lineNumbers(), history(), highlightActiveLine(), bracketMatching(), language, oneDark,
     EditorView.contentAttributes.of({'aria-label': name + ' を編集'}),
     keymap.of([
       {key: 'Mod-Enter', run: () => { start('run'); return true }},
