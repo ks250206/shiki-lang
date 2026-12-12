@@ -13,6 +13,7 @@ mod pattern;
 mod random;
 mod raster;
 mod safetensors;
+mod webform;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use binary::TextEncoding;
@@ -55,6 +56,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
             "inference"
         }
         "Eis" if matches!(member, "impedance" | "fit") => "eis",
+        "WebFormat" => "webform",
         "Calendar" => "calendar",
         "Raster" => "raster",
         "Safetensors" => "safetensors",
@@ -71,6 +73,19 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let floats = || Array(Box::new(F64));
     let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
     Some(match name {
+        "WebFormat.encode" | "WebFormat.decode" => (vec![Str], Str),
+        "WebFormat.query" => (
+            vec![Str],
+            Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str]))),
+        ),
+        "WebFormat.form" => (
+            vec![Str, bytes(), Int],
+            Array(Box::new(Ty::Named(
+                TUPLE.into(),
+                vec![Str, Str, Str, bytes()],
+            ))),
+        ),
+        "WebFormat.cookie" => (vec![Str, Str], Str),
         "Eis.impedance" => (
             vec![bytes(), floats(), F64],
             Ty::Named(TUPLE.into(), vec![F64, F64]),
@@ -188,6 +203,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "random" => random::call(name, args, span),
         "eis" => eis::call(name, args, span),
         "inference" => inference::call(name, args, span),
+        "webform" => webform::call(name, args, span),
         "binary" => binary::call(name, args, span),
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),

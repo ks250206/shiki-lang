@@ -511,6 +511,7 @@ impl Server {
                     "capture_named",
                     "split",
                 ],
+                "WebFormat" => &["encode", "decode", "query", "form", "cookie"],
                 "Bytes" => &[
                     "utf8",
                     "from_utf8",
@@ -642,6 +643,7 @@ impl Server {
                 "Crypto",
                 "Regex",
                 "Bytes",
+                "WebFormat",
                 "Hash",
                 "Console",
                 "Http",

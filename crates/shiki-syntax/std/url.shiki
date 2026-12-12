@@ -1,0 +1,26 @@
+module std.url
+
+pub fn encode(component: String) -> Result[String, String] {
+  WebFormat.encode(component)
+}
+
+pub fn decode(component: String) -> Result[String, String] {
+  WebFormat.decode(component)
+}
+
+pub fn parse_query(query: String) -> Result[Array[(String, String)], String] {
+  WebFormat.query(query)
+}
+
+pub fn build_query(fields: Array[(String, String)]) -> Result[String, String] {
+  if fields.len() > 256 { return Err("too many query parameters") }
+  let mut parts: Array[String] = []
+  let mut size = 0
+  for field in fields {
+    let part = encode(field.0)? + "=" + encode(field.1)?
+    size += part.byte_len()
+    if size + parts.len() > 8192 { return Err("query too large") }
+    parts = parts.push(part)
+  }
+  Ok(parts.join("&"))
+}

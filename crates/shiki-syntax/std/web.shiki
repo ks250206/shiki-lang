@@ -1,6 +1,7 @@
 module std.web
 
 import std.http
+import std.url
 
 pub struct Incoming {
   pub exchange: HttpExchange,
@@ -83,4 +84,36 @@ pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> R
     }
   }
   Ok(())
+}
+
+pub fn media_type(path: String) -> String {
+  let name = path.to_lower()
+  if name.ends_with(".html") { return "text/html; charset=utf-8" }
+  if name.ends_with(".css") { return "text/css; charset=utf-8" }
+  if name.ends_with(".js") || name.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+  if name.ends_with(".json") { return "application/json" }
+  if name.ends_with(".txt") { return "text/plain; charset=utf-8" }
+  if name.ends_with(".svg") { return "image/svg+xml" }
+  if name.ends_with(".jpeg") || name.ends_with(".jpg") { return "image/jpeg" }
+  if name.ends_with(".png") { return "image/png" }
+  if name.ends_with(".webp") { return "image/webp" }
+  if name.ends_with(".wasm") { return "application/wasm" }
+  "application/octet-stream"
+}
+
+pub async fn static_file(req: http.Request) -> Result[http.Response, String] effects { Async, FileSystem } {
+  if req.method != "GET" && req.method != "HEAD" { return Ok(http.empty(405)) }
+  if req.path.byte_len() > 8192 || !req.path.starts_with("/") || req.path.contains("#") { return Err("invalid file target") }
+  let mut names: Array[String] = []
+  for part in req.path.split("?")[0].split("/").iter().skip(1) {
+    let name = url.decode(part)?
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains(":") || name.trim() != name || name.ends_with(".") {
+      return Err("invalid file path")
+    }
+    names = names.push(name)
+  }
+  let path = names.join("/")
+  let data = (await Fs.read_bytes(path))?
+  let headers = [("content-type", media_type(path)), ("x-content-type-options", "nosniff")]
+  Ok(http.Response { status: 200, headers: headers, body: if req.method == "HEAD" { [] } else { data } })
 }
