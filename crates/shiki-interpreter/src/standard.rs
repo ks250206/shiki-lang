@@ -44,7 +44,13 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         {
             "random"
         }
-        "Ai" if matches!(member, "logits" | "logits_i8" | "quantize_i8") => "inference",
+        "Ai" if matches!(
+            member,
+            "logits" | "logits_i8" | "quantize_i8" | "multi_head"
+        ) =>
+        {
+            "inference"
+        }
         "Calendar" => "calendar",
         "Raster" => "raster",
         "Safetensors" => "safetensors",
@@ -78,6 +84,10 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         }
         "Crypto.ed25519_public" => (vec![bytes()], bytes()),
         "Ai.quantize_i8" => (vec![floats()], Ty::Named(TUPLE.into(), vec![bytes(), F64])),
+        "Ai.multi_head" => (
+            vec![floats(), floats(), floats(), Int, Int, Int, Ty::Bool],
+            floats(),
+        ),
         "Ai.logits" => (vec![floats(), floats(), Int, Int, bytes()], floats()),
         "Ai.logits_i8" => (
             vec![bytes(), bytes(), Int, Int, bytes(), F64, F64],

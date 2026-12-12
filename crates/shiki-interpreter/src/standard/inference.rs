@@ -1,5 +1,5 @@
-//! One causal attention head, projecting only the last state. The CPU and
-//! GPU paths share the input checks, layout and signed quantization format.
+//! Last-state inference for the original single head and full-sequence attention for projected heads.
+//! The CPU and GPU paths share input checks, layout and signed quantization.
 use super::{Data, int, result};
 use crate::value::Value as V;
 use shiki_syntax::{Fallible, Literal as L, Span, TUPLE};
@@ -246,9 +246,78 @@ fn predict(args: &[V]) -> Data<V> {
 
 pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     let value = match name {
+        "Ai.multi_head" => multi_head(args),
         "Ai.quantize_i8" => quantize(values(&args[0])),
         "Ai.logits" | "Ai.logits_i8" => predict(args),
         _ => unreachable!("checked inference operation"),
     };
     result(value, span)
+}
+
+fn multi_head(args: &[V]) -> Data<V> {
+    let (rows, width, heads) = (args[3].integer(), args[4].integer(), args[5].integer());
+    if !(1..=128).contains(&rows)
+        || !(1..=256).contains(&width)
+        || !(1..=width).contains(&heads)
+        || width % heads != 0
+    {
+        return Err("invalid attention dimensions".into());
+    }
+    let (rows, width, heads) = (rows as usize, width as usize, heads as usize);
+    let causal = args[6].truth();
+    let len = rows * width;
+    let q = Matrix::read(&args[0], len, None)?;
+    let k = Matrix::read(&args[1], len, None)?;
+    let v = Matrix::read(&args[2], len, None)?;
+    let size = width / heads;
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+    if crate::gpu::active() {
+        let mut weights = Vec::new();
+        let (_, a) = q.upload(&mut weights)?;
+        let (_, b) = k.upload(&mut weights)?;
+        let (_, c) = v.upload(&mut weights)?;
+        if (a * b * size as f64).max(c) > f64::from(f32::MAX) / 4.0 {
+            return Err("projected attention may exceed GPU F32 range".into());
+        }
+        let params = [rows as u32, width as u32, heads as u32, u32::from(causal)]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let values = crate::gpu::attention(&weights, &params, len, (rows * heads) as u32)?;
+        return array(values.into_iter().map(float).collect());
+    }
+    let mut out = vec![0.0; len];
+    for row in 0..rows {
+        let count = if causal { row + 1 } else { rows };
+        for head in 0..heads {
+            let base = head * size;
+            let mut scores = Vec::with_capacity(count);
+            let mut high = f64::NEG_INFINITY;
+            for j in 0..count {
+                let x = (base..base + size)
+                    .map(|i| q.at(row * width + i) * k.at(j * width + i))
+                    .sum::<f64>()
+                    / (size as f64).sqrt();
+                if !x.is_finite() {
+                    return Err("non-finite attention score".into());
+                }
+                scores.push(x);
+                high = high.max(x);
+            }
+            let mut total = 0.;
+            for score in &mut scores {
+                *score = (*score - high).exp();
+                total += *score;
+            }
+            for (j, score) in scores.iter().enumerate() {
+                for i in base..base + size {
+                    out[row * width + i] += score / total * v.at(j * width + i);
+                }
+            }
+        }
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err("non-finite attention output".into());
+    }
+    array(out.into_iter().map(float).collect())
 }

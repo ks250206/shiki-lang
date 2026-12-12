@@ -267,3 +267,22 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
         Ok(values)
     }
 }
+
+// Dispatch one workgroup for each (query row, head) pair.
+pub(crate) fn attention(
+    input: &[u8],
+    params: &[u8],
+    n: usize,
+    groups: u32,
+) -> Result<Vec<f64>, String> {
+    DEVICE.with_borrow(|dev| {
+        dev.as_ref().ok_or("no active GPU device")?.run_kernel(
+            include_str!("multi_head.wgsl"),
+            input,
+            params,
+            n,
+            groups,
+            Dtype::F32,
+        )
+    })
+}

@@ -358,6 +358,7 @@ impl Server {
             }
             let methods: &[&str] = match receiver {
                 "Ai" => &[
+                    "multi_head",
                     "generate",
                     "generate_int",
                     "logits",

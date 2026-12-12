@@ -31,7 +31,7 @@
     ["Plotting", "supported", "Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export"],
     ["Images", "supported", "Bounded RGB8 PNG/JPEG, crop, resize, gray, convolution and HWC on three targets. Byte I/O needs host policy"],
     ["Data and time", "supported", "Typed TOML/YAML, millisecond RFC 3339, IANA zones and seven languages. Clock reads require the host"],
-    ["Scientific modules", "supported", "Pure std.nn, std.numeric and std.ml, including multivariate linear regression and multiclass softmax"],
+    ["Scientific modules", "supported", "RK45, splines, multivariate optimization, QR and gradient regression, cross-validation, Adam and AdamW"],
     ["Linear algebra", "supported", "Shape-checked F32/F64 dense square solves and full-column-rank least squares, vector or multiple right-hand sides, column-pivoted QR on CPU"],
     ["Signal processing", "supported", "Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window"],
     ["EIS", "supported", "Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals"],
@@ -54,7 +54,7 @@
     ["Dynamic arrays", "supported", "CPU F64 strided views, broadcasting, division, matrix products, unary maps and axis reductions"],
     ["Tabular data", "supported", "Nullable Series, stable sorting, column edits, grouped aggregates, inner/left joins and PyArrow IPC/Parquet"],
     ["Python and Rust", "supported", "Dataclasses, tagged enums, Rust structs and enums, nested arrays and CPU DLPack for F32/F64 tensors"],
-    ["AI inference", "supported", "v1.30 Greedy tokenizer, safetensors, single-head causal attention and CPU inference"],
+    ["AI inference", "supported", "Safetensors, projected multi-head attention, learned positions and seeded temperature/top-k sampling"],
     ["Strict verification", "supported", "v1.31 Strict verification of the pure subset, replayable Z3 queries, matrix proofs and IEEE binary64"],
     ["Developer tools", "supported", "v1.32 Lint, API docs, bench, debug, parser fuzzing, explain, update and LSP queries"],
     ["Control extensions", "supported", "Resumable generators on interpreter, native, WASI and JS, plus block-scoped defer on interpreter, native and WASI"],
@@ -67,7 +67,7 @@
     ["Signal data", "supported", "v1.40 Millisecond time series, calibrated signals, exact alignment, smoothing and trusted h5py exchange"],
     ["Database transactions", "supported", "v1.41 Named SQLite transactions on an approved file, integer parameters and checked result rows"],
     ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],
-    ["Accelerated inference", "supported", "v1.43 Local attention and projection with dense F32 or packed INT8 weights on WebGPU"],
+    ["Accelerated inference", "supported", "WebGPU F32 multi-head attention and single-head inference with F32 or packed INT8 weights"],
     ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"]
   ]
 }

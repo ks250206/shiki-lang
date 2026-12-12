@@ -107,7 +107,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
 | [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
 | [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・7言語。時計の読み取りはホスト限定 | 変換・暦・タイムゾーンを3環境で照合 |
-| [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | 全結合層・最適化・補間・積分・常微分方程式・疎行列・重回帰・多クラス分類 | 未学習の点の予測・ラベル・確率の和を検査 |
+| [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | RK45、スプライン、多変数最適化、QR・勾配法による回帰、交差検証、Adam・AdamW | 未学習の点の予測・ラベル・確率の和を検査 |
 | [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPUのF32・F64連立方程式・列ピボット付きQR最小二乗・複数右辺 | 残差・ランク不足・形状エラーを検査 |
 | [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保持する基数2のFFTと逆変換・片側スペクトル・Hann窓 | 直接DFTとの照合と不正な長さの拒否を検査 |
 | [インピーダンス解析](crates/shiki-cli/tests/eis.rs) | `supported` | Nyquist・Bodeデータ・単一RCの推定・複素残差 | 合成スペクトルと不正入力を検査 |
@@ -130,7 +130,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | CPU の F64 配列・ストライド付きビュー・ブロードキャスト・除算・行列積・単項演算・軸別集計 | 形状変更・負のステップ・不正な形状の組を検査 |
 | [表形式のデータ](crates/shiki-cli/tests/data_science.rs) | `supported` | 欠損付き Series・安定ソート・列編集・グループ集計・内部結合と左外部結合・PyArrow IPC と Parquet | 欠損を含む Arrow と Parquet の実ファイルを往復 |
 | [Python・Rust 連携](crates/shiki-cli/tests/interop.rs) | `supported` | Python の dataclass・タグ付き列挙型、Rust の構造体・列挙型、入れ子配列と CPU DLPack | NumPy・Rust で配置・寿命・要素型を検査 |
-| [AI 推論](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 最長一致のトークン化・Safetensors・単一ヘッドの因果 Attention・CPU 推論 | 注意重み・推論結果・不正なモデルの拒否を検査 |
+| [AI 推論](crates/shiki-interpreter/tests/data_science.rs) | `supported` | Safetensors、射影付き多頭注意、学習済み位置埋め込み、シード指定の温度・top-k サンプリング | 注意重み・推論結果・不正なモデルの拒否を検査 |
 | [厳格な検証](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 純粋な部分言語の strict・Z3 証明書の再検査・行列の証明・IEEE 754 倍精度 | 反例・軸の置換・証明書の改変を検査 |
 | [開発ツールの拡張](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 lint・API 文書・計測・デバッグ・パーサー検査・診断の解説・依存更新・LSP 拡張 | CLI の出力・ステップ実行・依存の更新とエディター操作を検査 |
 | [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | インタプリタ・ネイティブ・WASI・JS の再開可能なジェネレーターと、インタプリタ・ネイティブ・WASI の defer | 再開、短絡、トラップ、中止時の後始末を検査 |
@@ -143,7 +143,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [信号と時系列](crates/shiki-cli/tests/hdf5.rs) | `supported` | v1.40 ミリ秒時系列、校正、時刻合わせ、平滑化、許可した h5py での HDF5 入出力 | 時刻と欠測を検査し、HDF5 ファイルの往復と不正な構造の拒否を確認 |
 | [データベースのトランザクション](crates/shiki-interpreter/tests/database.rs) | `supported` | v1.41 許可した SQLite ファイルでの名前付きトランザクション、整数引数と型付き結果 | 確定、失敗・中止時の取り消し、引数の数と結果の型を検査 |
 | [AI サービスの拡張](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 許可したローカル接続先での埋め込み、再順位付け、逐次応答と型付きツール要求 | ローカルで応答の逐次受信、引数の型、許可されていない操作の拒否と中止を検査 |
-| [推論の高速化](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | v1.43 WebGPU でのローカル推論、F32 と INT8 量子化重みによる注意計算と射影 | CPU と GPU のスコアと生成結果を比較し、圧縮した重みと不正な形状を検査 |
+| [推論の高速化](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | WebGPU の F32 多頭注意と F32・INT8 重みによる単一ヘッド推論 | CPU と GPU のスコアと生成結果を比較し、圧縮した重みと不正な形状を検査 |
 | [C# 連携](crates/shiki-cli/tests/csharp.rs) | `supported` | .NET 8 向けのレコード・列挙型・配列・Option・Result のバインディング | 生成コードを .NET 8 でコンパイル・実行し、値の受け渡しと契約違反を検査 |
 <!-- capabilities:end -->
 
