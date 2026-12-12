@@ -174,3 +174,14 @@ println(await Rpc.call_int("{addr}", "add", [40,2]))"#
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn cancellation_preserves_left_index_failure() {
+    let src = r#"async fn bad() -> Int effects { Async } { [1][9] }
+async fn busy() -> Int effects { Async } { while true {}; 0 }
+async fn main() effects { Async } { let _ = await Task.join(bad(), busy()) }"#;
+    let program = parse(src).unwrap();
+    let e = check(&program).unwrap().run(&mut vec![]).unwrap_err();
+    assert_eq!(e.code, "SHK-R007");
+    assert_eq!(&src[e.span.start..e.span.end], "9");
+}

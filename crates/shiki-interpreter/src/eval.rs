@@ -300,7 +300,7 @@ impl Vm<'_> {
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         #[cfg(not(target_family = "wasm"))]
         if self.control.cancelled() {
-            return Err(Diagnostic::new("SHK-R007", expr.span, "task cancelled").into());
+            return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
         }
         stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
     }

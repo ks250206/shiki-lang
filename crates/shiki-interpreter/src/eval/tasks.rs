@@ -29,7 +29,7 @@ impl Vm<'_> {
 
     fn start(&mut self, t: Task) -> Fallible<Value> {
         if self.control.cancelled() {
-            return Err(Diagnostic::new("SHK-R007", t.span, "task cancelled"));
+            return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
         if let Some(sig) = self.globals.functions.get(&t.callee) {
             self.invoke(sig.function, t.args)
@@ -73,7 +73,7 @@ impl Vm<'_> {
                 self.depth = depth;
                 self.measures.truncate(measures);
                 self.control.deadline = old;
-                if value.as_ref().is_err_and(|d| d.code != "SHK-R007") || self.control.cancelled() {
+                if value.as_ref().is_err_and(|d| d.code != "SHK-R009") || self.control.cancelled() {
                     return Ok(value?);
                 }
                 let result = if Instant::now() >= end {
@@ -121,7 +121,7 @@ impl Vm<'_> {
             }
             (res, out)
         };
-        let error = || Diagnostic::new("SHK-R007", span, "task worker failed");
+        let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let ((a, first), (b, second)) = std::thread::scope(|s| -> Fallible<_> {
             let worker = std::thread::Builder::new()
                 .spawn_scoped(s, || run(left))
@@ -136,7 +136,7 @@ impl Vm<'_> {
         }
         match (a, b) {
             (Ok(x), Ok(y)) => Value::array(vec![x, y], span),
-            (Err(e), Err(f)) if e.code == "SHK-R007" => Err(f),
+            (Err(e), Err(f)) if e.code == "SHK-R009" => Err(f),
             (Err(e), _) | (_, Err(e)) => Err(e),
         }
     }
