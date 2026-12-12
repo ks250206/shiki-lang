@@ -918,7 +918,7 @@ impl Checker<'_> {
                 vec![Str, Str, Str, headers(), ints()],
                 response(),
             ),
-            "Https.request" => (
+            "Https.request" | "Http3.request" => (
                 "Network",
                 vec![Str, Str, Str, Str, headers(), ints()],
                 response(),

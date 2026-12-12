@@ -1848,6 +1848,7 @@ impl<'a> Parser<'a> {
                         | "Dns"
                         | "Https"
                         | "Http2"
+                        | "Http3"
                         | "Env"
                         | "Uuid"
                         | "Random"

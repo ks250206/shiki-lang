@@ -46,6 +46,7 @@ pub struct Policy {
     #[serde(skip)]
     websocket_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     network: Vec<SocketAddr>,
+    http3: Vec<SocketAddr>,
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
     tls: Vec<network::Endpoint>,
@@ -373,6 +374,9 @@ impl Policy {
             "Https.get" | "Dns.resolve" | "Tcp.connect" | "Tcp.read" | "Tcp.write" | "Tcp.close"
         ) {
             return self.network_op(name, a).await;
+        }
+        if name == "Http3.request" {
+            return self.http3_request(a).await;
         }
         if name == "Task.sleep" {
             let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;

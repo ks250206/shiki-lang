@@ -377,6 +377,7 @@ impl Server {
                 "Dns" => &["resolve"],
                 "Https" => &["get", "listen", "connect", "request"],
                 "Http2" => &["connect"],
+                "Http3" => &["request"],
                 "Http" => &[
                     "handle",
                     "handle_request",
