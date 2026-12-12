@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.4.0-dev",
+  "version": "0.5.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -21,6 +21,7 @@
     ["Packages", "partial", "Native CLI new, init, add and remove, shiki.toml and local path dependencies"],
     ["User-defined generic data types", "planned", ""],
     ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3"],
-    ["Tensors", "planned", ""]
+    ["Science", "partial", "F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
+    ["Kernels", "partial", "SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply, seeded error reports"]
   ]
 }

@@ -446,7 +446,41 @@ impl Checker<'_> {
         if let Ty::Named(record) = &ty {
             return self.apply(name, self.field_type(record, name)?, args);
         }
+        if let Ty::Numeric(Numeric::Tensor(dtype, shape)) = &ty
+            && name.text == "matmul"
+        {
+            arity(name, 1, args.len())?;
+            let other = self.expr(&args[0])?;
+            if let Ty::Numeric(Numeric::Tensor(dt, right)) = &other
+                && dtype == dt
+                && shape.len() == 2
+                && right.len() == 2
+                && shape[1] == right[0]
+            {
+                return Ok(Ty::Numeric(Numeric::tensor(
+                    *dtype,
+                    vec![shape[0], right[1]],
+                    name.span,
+                )?));
+            }
+            return Err(Diagnostic::new(
+                "SHK-T009",
+                name.span,
+                format!("matmul shape or dtype mismatch: {ty} and {other}"),
+            ));
+        }
         let (params, result) = match (&ty, name.text.as_str()) {
+            (Ty::Numeric(Numeric::Quantity(_)), "value") => (vec![], Ty::F64),
+            (Ty::Numeric(Numeric::Tensor(..)), "data") => (vec![], Array(Box::new(Ty::F64))),
+            (Ty::Numeric(Numeric::Tensor(..)), "shape") => (vec![], Array(Box::new(Int))),
+            (Ty::Numeric(Numeric::Tensor(..)), "mean" | "sum") => (vec![], Ty::F64),
+            (Ty::Numeric(Numeric::Tensor(_, shape)), "to_csv") if shape.len() == 2 => {
+                (vec![], Ty::String)
+            }
+            (Ty::Numeric(Numeric::Tensor(dt, shape)), "transpose") if shape.len() == 2 => (
+                vec![],
+                Ty::Numeric(Numeric::Tensor(*dt, vec![shape[1], shape[0]])),
+            ),
             (Array(_) | Map(..) | Set(_), "len") => (vec![], Int),
             (Map(k, v), "insert") => (vec![*k.clone(), *v.clone()], ty.clone()),
             (Map(k, _), "remove") | (Set(k), "remove" | "insert") => (vec![*k.clone()], ty.clone()),
@@ -536,6 +570,30 @@ impl Checker<'_> {
         }
         let a = self.expr(left)?;
         let b = self.expr(right)?;
+        if let (Ty::Numeric(x), Ty::Numeric(y)) = (&a, &b) {
+            if let (Numeric::Quantity(left_dim), Numeric::Quantity(right_dim)) = (x, y) {
+                if matches!(op, "*" | "/") {
+                    let result = left_dim.combine(op, *right_dim).ok_or_else(|| {
+                        Diagnostic::new("SHK-T010", right.span, "dimension exponent overflow")
+                    })?;
+                    return Ok(Ty::Numeric(Numeric::Quantity(result)));
+                }
+                if left_dim != right_dim {
+                    return Err(Diagnostic::new(
+                        "SHK-T010",
+                        right.span,
+                        format!("incompatible dimensions {left_dim} and {right_dim}"),
+                    ));
+                }
+            }
+            if x != y {
+                return Err(Diagnostic::new(
+                    "SHK-T009",
+                    right.span,
+                    format!("shape or dtype mismatch: {x} and {y}"),
+                ));
+            }
+        }
         let diverges = a == Ty::Never || b == Ty::Never;
         let ty = self.join(a, b, right.span)?;
         if ty == Ty::Never {
@@ -551,6 +609,8 @@ impl Checker<'_> {
             }
             "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => Ty::Int,
+            "+" | "-" if matches!(ty, Ty::Numeric(_)) => ty,
+            "*" | "/" if matches!(ty, Ty::Numeric(Numeric::Tensor(..))) => ty,
             "+" | "-" | "*" | "/" | "%" if ty.numeric() => ty,
             _ => return Err(invalid(left.span, op, &ty)),
         };
@@ -565,6 +625,40 @@ impl Checker<'_> {
         use ExprKind::*;
         let span = expr.span;
         let ty = match &expr.kind {
+            Construct(spec, input, csv) => {
+                let output = Ty::Numeric(spec.clone());
+                match spec {
+                    Numeric::Quantity(_) if !csv => {
+                        self.expect(input, &Ty::F64)?;
+                        output
+                    }
+                    Numeric::Tensor(_, shape) if *csv && shape.len() == 2 => {
+                        self.expect(input, &Ty::String)?;
+                        Ty::Result(Box::new(output), Box::new(Ty::String))
+                    }
+                    Numeric::Tensor(_, shape) if !csv => {
+                        let size = shape.iter().product::<usize>();
+                        if let Array(items) = &input.kind
+                            && items.len() != size
+                        {
+                            return Err(Diagnostic::new(
+                                "SHK-T009",
+                                input.span,
+                                format!("expected {size} elements, found {}", items.len()),
+                            ));
+                        }
+                        self.expect(input, &Ty::Array(Box::new(Ty::F64)))?;
+                        output
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T009",
+                            span,
+                            "CSV requires a rank-2 tensor",
+                        ));
+                    }
+                }
+            }
             Lit(l) => Ty::of(l),
             Var(n) => match self.lookup(n)? {
                 None if self.globals.functions.contains_key(&n.text) => {

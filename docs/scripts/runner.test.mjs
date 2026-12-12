@@ -10,6 +10,8 @@ const geometry = 'math/geometry.shiki'
 
 test('CLI in Wasm runs the same programs as the host', async () => {
   for (const [files, stdout] of [
+    [{[main]: source('science')}, '7.4 Watt\n[14, 32, 32, 77]\n3.5\n2,4\n6,8\n'],
+    [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],
     [{[main]: source('traits')}, '42\n'],

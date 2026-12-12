@@ -122,6 +122,7 @@ pub struct Prototype {
 
 #[derive(Debug)]
 pub enum Type {
+    Numeric(Numeric),
     Named(Name, Vec<Type>),
     Function(Vec<Type>, Box<Type>),
 }
@@ -174,6 +175,7 @@ pub struct Expr {
 
 #[derive(Debug)]
 pub enum ExprKind {
+    Construct(Numeric, Box<Expr>, bool),
     Lit(Literal),
     Var(Name),
     Call(Name, Vec<Expr>),

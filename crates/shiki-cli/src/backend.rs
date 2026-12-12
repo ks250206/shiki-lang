@@ -15,6 +15,7 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
     let (code, msg) = rest.split_once("]: ")?;
     let code = [
         "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
+        "SHK-R008",
     ]
     .into_iter()
     .find(|x| *x == code)?;

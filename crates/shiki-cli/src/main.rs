@@ -58,7 +58,8 @@ impl Project {
 const HELP: &str = "Usage: shiki <check|run|test> [file.shiki|directory] [--format json]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki build [file.shiki|directory] [--target wasm|native|mir] [-o FILE]
-       shiki run [file.shiki|directory] [--target interpreter|wasm|native]
+       shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu]
+       shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki new <directory> [--lib]
        shiki init [directory] [--lib]
        shiki add <alias> --path <directory>
@@ -78,10 +79,17 @@ fn main() -> ExitCode {
     let mut positional = vec![];
     let mut json = false;
     let mut timeout = None;
+    let mut seed = None;
     let mut verified = false;
     let (mut target, mut output) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--seed" if seed.is_none() => {
+                let Some(s) = args.next().and_then(|x| x.parse::<u64>().ok()) else {
+                    return usage();
+                };
+                seed = Some(s);
+            }
             "--timeout-ms" if timeout.is_none() => {
                 let Some(ms) = args.next().and_then(|v| v.parse::<u32>().ok()) else {
                     return usage();
@@ -124,6 +132,16 @@ fn main() -> ExitCode {
         positional[0] = "prove".into();
     }
     if timeout.is_some() && positional.first().is_none_or(|c| c != "prove") {
+        return usage();
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if positional == ["science"] && output.is_none() {
+        return match science(target.as_deref().unwrap_or("cpu"), seed.unwrap_or(42), json) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(d) => report("science", "", d, json),
+        };
+    }
+    if seed.is_some() {
         return usage();
     }
     if target.is_some()
@@ -300,6 +318,20 @@ fn execute(
             ));
         }
     }
+    if cmd == "run" && target == Some("gpu") {
+        #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+        {
+            shiki_interpreter::gpu::with_device(|_| checked.run(&mut io::stdout().lock()))
+                .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))??;
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(not(all(feature = "gpu", not(target_family = "wasm"))))]
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "GPU support requires the gpu feature",
+        ));
+    }
     if cmd == "build" || target.is_some_and(|t| t != "interpreter") {
         #[cfg(not(target_family = "wasm"))]
         return backend::compile(
@@ -333,4 +365,45 @@ fn execute(
         _ => {}
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn science(target: &str, seed: u64, json_output: bool) -> Fallible<()> {
+    let err = |msg: String| Diagnostic::new("SHK-B002", Span::default(), msg);
+    let (device, max) = match target {
+        "cpu" => (
+            String::from(if cfg!(target_arch = "x86_64") {
+                "SSE2"
+            } else {
+                "scalar"
+            }),
+            shiki_interpreter::kernel_error(seed).map_err(err)?,
+        ),
+        #[cfg(feature = "gpu")]
+        "gpu" => shiki_interpreter::gpu::with_device(|name| {
+            shiki_interpreter::kernel_error(seed).map(|v| (name.to_string(), v))
+        })
+        .map_err(err)?
+        .map_err(err)?,
+        _ => {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "unsupported science backend or missing gpu feature",
+            ));
+        }
+    };
+    let tolerance = 1e-6;
+    if json_output {
+        println!(
+            "{}",
+            json!({"schemaVersion":1,"backend":target,"device":device,"seed":seed,"dtype":"F32","elements":1027,"operators":["+","-","*"],"reference":"scalar-f32","maxAbsoluteError":max,"tolerance":tolerance,"passed":max<=tolerance})
+        );
+    } else {
+        println!("{device} F32 seed={seed} max_abs_error={max} tolerance={tolerance}");
+    }
+    if max > tolerance {
+        return Err(err("kernel error exceeds tolerance".into()));
+    }
+    Ok(())
 }

@@ -9,6 +9,7 @@ use std::{
 // environments, so the heap is acyclic and Rc can reclaim it deterministically.
 #[derive(Clone)]
 pub enum Value {
+    Data(Rc<crate::science::Data>),
     Lit(Literal),
     Array(Rc<[Value]>, usize),
     Map(Rc<BTreeMap<Key, Value>>, usize),
@@ -97,6 +98,7 @@ impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Lit(a), Self::Lit(b)) => a == b,
+            (Self::Data(a), Self::Data(b)) => a == b,
             (Self::Array(a, _), Self::Array(b, _)) => a == b,
             (Self::Map(a, _), Self::Map(b, _)) => a == b,
             (Self::Set(a), Self::Set(b)) => a == b,
@@ -111,6 +113,10 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use Literal::*;
         match self {
+            Self::Data(d) => match &d.spec {
+                shiki_syntax::Numeric::Quantity(unit) => write!(f, "{} {unit}", d.values[0]),
+                ty => write!(f, "{ty} {:?}", d.values),
+            },
             Self::Lit(l) => match l {
                 Unit => f.write_str("()"),
                 Int(i) => i.fmt(f),
@@ -189,7 +195,7 @@ impl Value {
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
         let depth = 1 + children
             .map(|v| match v {
-                Self::Lit(_) | Self::NamedFn(_) => 0,
+                Self::Lit(_) | Self::NamedFn(_) | Self::Data(_) => 0,
                 Self::Array(_, d) | Self::Closure(_, _, d) | Self::Iterator(_, d) => *d,
                 Self::Set(_) => 1,
                 Self::Map(_, d) | Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
@@ -276,6 +282,9 @@ impl Value {
         use Value::Lit;
         if op == "==" || op == "!=" {
             return Ok(Lit(Bool((self == other) == (op == "=="))));
+        }
+        if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
+            return a.binary(op, b, span);
         }
         if matches!(op, "<" | "<=" | ">" | ">=") {
             let order = match (self, other) {

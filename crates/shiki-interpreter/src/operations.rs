@@ -45,6 +45,7 @@ pub(crate) trait Operations: Sized {
         span: Span,
     ) -> Result<Value, Self::Error> {
         Ok(match (&base, op) {
+            (Value::Data(v), _) => v.method(op, &args, span)?,
             (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
             (Value::Array(xs, _), "len") => Value::Lit(Literal::Int(xs.len() as i64)),
             (Value::Array(xs, _), "get") => {

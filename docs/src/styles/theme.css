@@ -62,6 +62,7 @@ site-search button[data-open-modal] { border-color: var(--line); }
 .topics a:hover { border-color: var(--red); }
 .topics a:hover :is(.arrow,strong) { color: var(--red); }
 .chapters .next { display: inline-block; margin: 1.8rem 0; font-size: .95rem; text-underline-offset: .25rem; }
+main :is(h1,h2,h3) { text-wrap: balance; word-break: auto-phrase; }
 .sl-markdown-content { line-height: 1.9; }
 .sl-markdown-content :is(h2,h3) { letter-spacing: -.025em; }
 .sl-markdown-content code:not(pre code) { border-radius: .26rem; }

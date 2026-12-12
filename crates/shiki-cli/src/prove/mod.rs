@@ -37,7 +37,7 @@ fn annotated(e: &Expr) -> bool {
         Method(v, _, a) | Apply(v, a) => annotated(v) || a.iter().any(annotated),
         Index(x, y) | Binary(_, x, y) => annotated(x) || annotated(y),
         Closure(c) => annotated(&c.body),
-        Unary(_, x) | Field(x, _) | Try(x) | Return(Some(x)) => annotated(x),
+        Construct(_, x, _) | Unary(_, x) | Field(x, _) | Try(x) | Return(Some(x)) => annotated(x),
         Lit(_) | Var(_) | Return(None) => false,
     }
 }

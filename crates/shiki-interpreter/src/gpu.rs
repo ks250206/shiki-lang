@@ -1,0 +1,157 @@
+//! Only three fixed kernels cross the device boundary. No guest code, handles
+//! or host pointers are interpolated into shader text.
+use std::{cell::RefCell, sync::mpsc};
+use wgpu::util::DeviceExt;
+
+struct Context {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+thread_local! {static DEVICE:RefCell<Option<Context>>=const{ RefCell::new(None) };}
+
+pub fn active() -> bool {
+    DEVICE.with_borrow(Option::is_some)
+}
+
+pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
+    if active() {
+        return Err("nested GPU session".into());
+    }
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..Default::default()
+    });
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok_or("no compatible WebGPU adapter")?;
+    let info = adapter.get_info();
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+            .map_err(|e| e.to_string())?;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEVICE.set(None);
+        }
+    }
+    DEVICE.set(Some(Context { device, queue }));
+    let _reset = Reset;
+    Ok(work(&format!(
+        "{} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    )))
+}
+
+pub(crate) fn compute(op: &str, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
+    DEVICE.with_borrow(|dev| {
+        dev.as_ref()
+            .ok_or("no active GPU device")?
+            .dispatch(op, a, b)
+    })
+}
+impl Context {
+    fn dispatch(&self, op: &str, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
+        if a.len() != b.len()
+            || a.is_empty()
+            || a.len() > 1_048_576
+            || !matches!(op, "+" | "-" | "*")
+        {
+            return Err("unsupported GPU dispatch".into());
+        }
+        let device = &self.device;
+        let size = (a.len() * 4) as u64;
+        let src = format!(
+            r#"
+@group(0) @binding(0) var<storage,read> a: array<f32>;
+@group(0) @binding(1) var<storage,read> b: array<f32>;
+@group(0) @binding(2) var<storage,read_write> out: array<f32>;
+@compute @workgroup_size(64)
+fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
+    let i = index.x;
+    if (i < arrayLength(&out)) {{ out[i] = a[i] {op} b[i]; }}
+}}
+"#
+        );
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shiki elementwise"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some("kernel"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+            return Err(err.to_string());
+        }
+        use wgpu::BufferUsages as Usage;
+        let input = |v: &[f64]| {
+            let bytes: Vec<_> = v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect();
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: &bytes,
+                usage: Usage::STORAGE,
+            })
+        };
+        let (left, right) = (input(a), input(b));
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let out = buffer(Usage::STORAGE | Usage::COPY_SRC);
+        let read = buffer(Usage::MAP_READ | Usage::COPY_DST);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: left.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: right.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups((a.len() as u32).div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+        self.queue.submit([encoder.finish()]);
+        let slice = read.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let values = slice
+            .get_mapped_range()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes) as f64)
+            .collect();
+        read.unmap();
+        Ok(values)
+    }
+}

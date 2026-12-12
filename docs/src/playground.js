@@ -34,7 +34,7 @@ const language = StreamLanguage.define({
 
 const completions = completeFromList([
   ...'fn if else return while match let mut struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
-  ...'Int F64 Bool Char String Option Result Array Map Set Unit'.split(' ').map(label => ({label, type: 'type'})),
+  ...'Int F64 F32 Tensor Quantity Volt Ampere Watt Bool Char String Option Result Array Map Set Unit'.split(' ').map(label => ({label, type: 'type'})),
   ...'println Some None Ok Err'.split(' ').map(label => ({label, type: 'function'})),
 ])
 

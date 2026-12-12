@@ -428,9 +428,11 @@ Type State で許可される操作順序を型で記述。状態を変更する
 
 ## 8. 数値・科学・データ
 
+v0.5 開発版は `Quantity[F64, U]`、固定形状の `Tensor[F32, ...]` と `Tensor[F64, ...]`、行列積、集約、数値 CSV を実装する。CPU は x86-64 の SSE2 またはスカラー実装を用いる。オプションの WebGPU 機能では F32 テンソルの要素ごとの加減乗算を提供する。[ADR 0008](specification/0008-science.md) に精度と比較試験を記す。以下には将来の設計も含む。
+
 ### 8.1 数値計算
 
-整数意味論は `5.3。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
+整数意味論は第5.3節に従う。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
 
 ### 8.2 物理量・単位
 

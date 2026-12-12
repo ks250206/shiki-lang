@@ -276,6 +276,9 @@ impl Vm<'_> {
         use ExprKind::*;
         let span = expr.span;
         Ok(match &expr.kind {
+            Construct(ty, v, csv) => {
+                crate::science::construct(ty.clone(), self.expr(v, env)?, *csv, span)?
+            }
             Lit(l) => Value::Lit(l.clone()),
             Var(n) => {
                 if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {

@@ -2,7 +2,7 @@
   "name": "shiki-lang",
   "displayName": "Shiki Language",
   "description": "Diagnostics, types, navigation, completion, syntax highlighting and formatting for Shiki (式).",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "publisher": "ks250206",
   "license": "MIT",
   "private": true,

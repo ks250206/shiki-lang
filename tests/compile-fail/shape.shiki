@@ -1,0 +1,5 @@
+// SHK-T009
+fn main() {
+  let a = Tensor[F32, 1, 2]([1.0, 2.0])
+  let b = a.matmul(a)
+}
