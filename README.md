@@ -37,6 +37,8 @@ cargo run --locked -- compat --against specification/edition-2026.json
 
 [Solve a linear system and fit a calibration line](https://ks250206.github.io/shiki-lang/guide/linear/) with `examples/calibration/main.shiki`. Compare two endpoint measurements with a least-squares fit to all six.
 
+[AI, scientific computing and standard library roadmap](https://ks250206.github.io/shiki-lang/reference/roadmap/) covers the current subset and planned work on autodiff, neural networks, statistics, plotting, image processing, serialization, time and internationalization.
+
 ## Try Shiki
 
 Install stable Rust with Cargo and a C toolchain. From the repository root, run

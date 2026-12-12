@@ -479,6 +479,8 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 ## 9. 標準ライブラリとAI
 
+[開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
+
 ### 9.1 レイヤー
 
 Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
@@ -489,6 +491,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | --- | --- |
 | std.core, std.collections, std.iter | Option/Result、Array/Map/Set、iterator/generator |
 | std.text, std.regex, std.bytes | Unicode、正規表現、バイナリ |
+| std.i18n | ロケール、翻訳リソース、複数形、数値・通貨・日時の表示 |
 | std.time, std.uuid | Date、UTC Timestamp、Duration、timezone、UUID |
 | std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、MD5（互換性専用）、HMAC、CSPRNG、TLS primitives |
@@ -505,6 +508,8 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.proof | 論理、定理、証明 tactic、契約 |
 | std.test, std.log, std.trace | testing、property test、structured log、trace |
 | std.ai, std.mcp | LLM、embedding、tool calling、MCP |
+| std.plot | 単位付き座標軸、静的な図の出力、Notebook と Playground での対話的な可視化 |
+| std.image | 画像の読み書き、色変換、リサイズ、畳み込み、Tensor 変換 |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
 | std.notebook | リアクティブセル、可視化、UI widget |
 | std.ffi | 明示的な外部関数、WIT、handle |
