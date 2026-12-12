@@ -373,7 +373,7 @@ fn main() -> ExitCode {
             }
             ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req))),
             ["remove", alias] => Some(package::edit(alias, None, None)),
-            ["mirror", base, name, version, key] if project_only => {
+            ["mirror", base, name, version, key] => {
                 Some(package::mirror(base, name, version, key, &opts))
             }
             [cmd @ ("publish" | "lock" | "sbom"), rest @ ..]

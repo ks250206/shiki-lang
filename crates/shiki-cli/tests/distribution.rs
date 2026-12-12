@@ -426,7 +426,22 @@ fn signed_remote_mirror_binds_origin_identity_and_content_before_import() {
         });
         let wrong = "00".repeat(32);
         let ok = matches!(case, "valid" | "repeat");
-        let out = mirror(&base, if case == "key" { &wrong } else { &public }, ok);
+        let out = if case == "repeat" {
+            let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir)
+                .env("SHIKI_REGISTRY", "verified")
+                .args(["mirror", &base, "numbers", "0.1.0", &public])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        } else {
+            mirror(&base, if case == "key" { &wrong } else { &public }, ok)
+        };
         if ok {
             let receipt = json_out(out);
             assert_eq!(receipt["registry"], base);
