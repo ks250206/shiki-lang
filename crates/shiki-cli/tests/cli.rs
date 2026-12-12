@@ -78,6 +78,7 @@ fn examples() {
         ("factorial", "3628800\n"),
         ("result", "42\n"),
         ("contracts", "42\n"),
+        ("verified", "42\n"),
     ] {
         let path = format!("examples/{name}.shiki");
         let check = shiki(&["check", &path]);
@@ -104,7 +105,9 @@ fn commands() {
     let manifest: Value = serde_json::from_slice(&doctor.stdout).unwrap();
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
-        shiki(&["prove", "examples/contracts.shiki"]).status.code(),
+        shiki(&["prove", "examples/contracts.shiki", "--timeout-ms", "bad"])
+            .status
+            .code(),
         Some(2)
     );
     assert_eq!(shiki(&["run", "nonexistent.shiki"]).status.code(), Some(1));

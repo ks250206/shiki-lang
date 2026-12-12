@@ -88,6 +88,9 @@ pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fall
         for pre in &f.requires {
             checker.expect(pre, &Ty::Bool)?;
         }
+        if let Some(m) = &f.decreases {
+            checker.expect(m, &Ty::Int)?;
+        }
         checker.locals.push(HashMap::new());
         checker
             .locals
@@ -98,7 +101,7 @@ pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fall
             checker.expect(post, &Ty::Bool)?;
         }
         checker.locals.pop();
-        checker.contract = false;
+        checker.contract = f.name.text.ends_with("@try_from");
         checker.expect(&f.body, &sig.result)?;
         // Function values can be constrained by a later call or annotation.
         for (ty, bound, span) in &checker.inf.obligations {
@@ -275,6 +278,13 @@ impl Checker<'_> {
                     }
                 }
                 Statement::Assign(name, index, op, value) => {
+                    if self.contract {
+                        return Err(Diagnostic::new(
+                            "SHK-T005",
+                            name.span,
+                            "assignment in contract",
+                        ));
+                    }
                     let (ty, mutable) = self.lookup(name)?.ok_or_else(|| unknown(name))?;
                     if !mutable {
                         return Err(Diagnostic::new(
@@ -311,6 +321,18 @@ impl Checker<'_> {
         };
         self.locals.pop();
         Ok(if diverges { Ty::Never } else { result })
+    }
+
+    fn loop_spec(&mut self, spec: &LoopSpec) -> Fallible<()> {
+        let before = std::mem::replace(&mut self.contract, true);
+        for inv in &spec.invariants {
+            self.expect(inv, &Ty::Bool)?;
+        }
+        if let Some(m) = &spec.decreases {
+            self.expect(m, &Ty::Int)?;
+        }
+        self.contract = before;
+        Ok(())
     }
 
     fn call(&mut self, name: &Name, args: &[Expr]) -> Fallible<Ty> {
@@ -670,7 +692,7 @@ impl Checker<'_> {
                     result
                 }
             }
-            For(pattern, items, body) => {
+            For(pattern, items, spec, body) => {
                 let source = self.expr(items)?;
                 let element = match &source {
                     Ty::Array(t) | Ty::Iterator(t) | Ty::Set(t) | Ty::Map(t, _) => t.as_ref(),
@@ -680,6 +702,7 @@ impl Checker<'_> {
                 self.locals.push(HashMap::new());
                 self.pattern(pattern, element, &mut HashSet::new())?;
                 coverage::irrefutable(self.globals, pattern)?;
+                self.loop_spec(spec)?;
                 self.expect(body, &Ty::Unit)?;
                 self.locals.pop();
                 if source == Ty::Never {
@@ -688,8 +711,9 @@ impl Checker<'_> {
                     Ty::Unit
                 }
             }
-            While(cond, body) => {
+            While(cond, spec, body) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
+                self.loop_spec(spec)?;
                 self.expect(body, &Ty::Unit)?;
                 if cond_ty == Ty::Never {
                     Ty::Never

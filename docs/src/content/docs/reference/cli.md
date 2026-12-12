@@ -9,6 +9,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | --- | --- |
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
+| `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |

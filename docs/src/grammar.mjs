@@ -7,7 +7,7 @@ export default {
     { name: 'comment.block', begin: '/\\*', end: '\\*/', patterns: [{include: '$self'}] },
     { name: 'string.quoted.double', begin: '"', end: '"', patterns: [{name: 'constant.character.escape', match: '\\\\.'}] },
     { name: 'string.quoted.single', begin: "'", end: "'", patterns: [{name: 'constant.character.escape', match: '\\\\.'}] },
-    { name: 'keyword.control', match: '\\b(fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures)\\b' },
+    { name: 'keyword.control', match: '\\b(fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\\b' },
     { name: 'constant.language', match: '\\b(true|false|result)\\b|@test' },
     { name: 'constant.numeric', match: '\\b[0-9][a-zA-Z0-9_]*(?:\\.[0-9]+)?' },
     { name: 'entity.name.function', match: '\\b[a-z_][a-z0-9_]*(?=\\s*\\()' },

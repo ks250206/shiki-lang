@@ -156,7 +156,14 @@ pub struct Function {
     pub console: bool,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
+    pub decreases: Option<Expr>,
     pub body: Expr,
+}
+
+#[derive(Debug, Default)]
+pub struct LoopSpec {
+    pub invariants: Vec<Expr>,
+    pub decreases: Option<Expr>,
 }
 
 #[derive(Debug)]
@@ -181,8 +188,8 @@ pub enum ExprKind {
     Binary(String, Box<Expr>, Box<Expr>),
     Block(Vec<Statement>, Option<Box<Expr>>),
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
-    While(Box<Expr>, Box<Expr>),
-    For(Pattern, Box<Expr>, Box<Expr>),
+    While(Box<Expr>, Box<LoopSpec>, Box<Expr>),
+    For(Pattern, Box<Expr>, Box<LoopSpec>, Box<Expr>),
     Match(Box<Expr>, Vec<Arm>),
     Try(Box<Expr>),
     Return(Option<Box<Expr>>),

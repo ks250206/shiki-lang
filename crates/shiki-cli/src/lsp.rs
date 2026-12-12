@@ -296,9 +296,32 @@ impl Server {
             }
         } else {
             for name in [
-                "fn", "let", "mut", "if", "else", "while", "for", "in", "return", "match",
-                "struct", "enum", "trait", "impl", "import", "pub", "effects", "assert",
-                "requires", "ensures", "true", "false",
+                "fn",
+                "let",
+                "mut",
+                "if",
+                "else",
+                "while",
+                "for",
+                "in",
+                "return",
+                "match",
+                "struct",
+                "enum",
+                "trait",
+                "impl",
+                "import",
+                "pub",
+                "effects",
+                "assert",
+                "requires",
+                "ensures",
+                "decreases",
+                "invariant",
+                "newtype",
+                "where",
+                "true",
+                "false",
             ] {
                 add(name, 14);
             }

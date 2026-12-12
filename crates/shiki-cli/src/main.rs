@@ -4,6 +4,8 @@ mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 #[cfg(not(target_family = "wasm"))]
+mod prove;
+#[cfg(not(target_family = "wasm"))]
 mod repl;
 use serde_json::json;
 use shiki_syntax::{Diagnostic, Fallible, Span};
@@ -54,6 +56,7 @@ impl Project {
 }
 
 const HELP: &str = "Usage: shiki <check|run|test> [file.shiki|directory] [--format json]
+       shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki build [file.shiki|directory] [--target wasm|native|mir] [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|wasm|native]
        shiki new <directory> [--lib]
@@ -74,9 +77,20 @@ fn main() -> ExitCode {
     }
     let mut positional = vec![];
     let mut json = false;
+    let mut timeout = None;
+    let mut verified = false;
     let (mut target, mut output) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--timeout-ms" if timeout.is_none() => {
+                let Some(ms) = args.next().and_then(|v| v.parse::<u32>().ok()) else {
+                    return usage();
+                };
+                timeout = Some(ms);
+            }
+            "--profile" if !verified && args.next().as_deref() == Some("verified") => {
+                verified = true
+            }
             "--target" if target.is_none() => {
                 let Some(t) = args.next() else { return usage() };
                 target = Some(t);
@@ -102,6 +116,15 @@ fn main() -> ExitCode {
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),
         }
+    }
+    if verified {
+        if positional.first().is_none_or(|c| c != "check") {
+            return usage();
+        }
+        positional[0] = "prove".into();
+    }
+    if timeout.is_some() && positional.first().is_none_or(|c| c != "prove") {
+        return usage();
     }
     if target.is_some()
         && !matches!(
@@ -159,7 +182,11 @@ fn main() -> ExitCode {
             };
         }
     }
-    let [cmd @ ("check" | "run" | "test" | "build"), rest @ ..] = args.as_slice() else {
+    let [
+        cmd @ ("check" | "run" | "test" | "build" | "prove"),
+        rest @ ..,
+    ] = args.as_slice()
+    else {
         return usage();
     };
     let project = match rest {
@@ -174,18 +201,21 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
-    if let Err(d) = execute(
+    match execute(
         cmd,
         &project,
         &mut sources,
         json,
         target.as_deref(),
         output.as_deref(),
+        timeout.unwrap_or(5000),
     ) {
-        let (path, source) = &sources[d.span.file];
-        return report(path, source, d, json);
+        Ok(code) => code,
+        Err(d) => {
+            let (path, source) = &sources[d.span.file];
+            report(path, source, d, json)
+        }
     }
-    ExitCode::SUCCESS
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -235,7 +265,8 @@ fn execute(
     json: bool,
     target: Option<&str>,
     output: Option<&str>,
-) -> Fallible<()> {
+    timeout: u32,
+) -> Fallible<ExitCode> {
     let source = fs::read_to_string(&project.entry)
         .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
     let result = shiki_syntax::load_package(
@@ -252,6 +283,23 @@ fn execute(
     sources[0].1 = source;
     let program = result?;
     let checked = shiki_interpreter::check(&program)?;
+    if cmd == "prove" {
+        #[cfg(not(target_family = "wasm"))]
+        return Ok(if prove::run(&program, &checked, timeout, json) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = timeout;
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "proof requires native CLI",
+            ));
+        }
+    }
     if cmd == "build" || target.is_some_and(|t| t != "interpreter") {
         #[cfg(not(target_family = "wasm"))]
         return backend::compile(
@@ -260,7 +308,8 @@ fn execute(
             target.unwrap_or("wasm"),
             output,
             &project.entry,
-        );
+        )
+        .map(|_| ExitCode::SUCCESS);
         #[cfg(target_family = "wasm")]
         {
             let _ = output;
@@ -283,5 +332,5 @@ fn execute(
         }
         _ => {}
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

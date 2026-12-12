@@ -27,7 +27,15 @@ fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
         return !matches!(prev, ")" | "]" | "?" | "}")
             && (matches!(
                 prev,
-                "if" | "while" | "in" | "return" | "assert" | "match" | "requires" | "ensures"
+                "if" | "while"
+                    | "in"
+                    | "return"
+                    | "assert"
+                    | "match"
+                    | "requires"
+                    | "ensures"
+                    | "invariant"
+                    | "decreases"
             ) || prev
                 .chars()
                 .last()
@@ -83,6 +91,8 @@ fn unary(prev: &str) -> bool {
             | "assert"
             | "requires"
             | "ensures"
+            | "invariant"
+            | "decreases"
     )
 }
 
@@ -125,7 +135,10 @@ pub fn format_source(source: &str) -> Fallible<String> {
                 if prev != "\u{feff}" {
                     formatted.push_str(if breaks > 1 { "\n\n" } else { "\n" });
                 }
-                let extra = usize::from(matches!(word, "requires" | "ensures" | "."));
+                let extra = usize::from(matches!(
+                    word,
+                    "requires" | "ensures" | "invariant" | "decreases" | "."
+                ));
                 formatted.push_str(&"  ".repeat(stack.len() + extra));
             } else if comment || last_comment || needs_space(prev, word, prefix) {
                 formatted.push(' ');

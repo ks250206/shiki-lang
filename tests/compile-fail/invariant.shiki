@@ -1,0 +1,6 @@
+// SHK-T001
+fn bad() {
+  while true
+    invariant 1
+  {}
+}

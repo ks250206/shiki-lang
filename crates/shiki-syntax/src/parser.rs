@@ -81,6 +81,24 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
         if p.eat("fn") {
             functions.push(p.function(test, public)?);
             p.finish(mark, "Function")?;
+        } else if !test && p.eat("newtype") {
+            let mut name = p.name()?;
+            name.public = public;
+            if !name.text.starts_with(char::is_uppercase) {
+                return p.error("expected uppercase refinement name");
+            }
+            p.expect("=")?;
+            let base = p.name()?;
+            if !matches!(base.text.as_str(), "Int" | "Bool" | "F64") {
+                return p.error("expected Int, F64 or Bool base type");
+            }
+            p.expect("where")?;
+            let predicate = p.expr(0, false)?;
+            let (record, constructor, getter) = refinement(name, base, predicate);
+            structs.push(record);
+            functions.push(constructor);
+            impls.push(getter);
+            p.finish(mark, "Refinement")?;
         } else if !test && p.eat("struct") {
             let mut name = p.name()?;
             name.public = public;
@@ -466,11 +484,17 @@ impl<'a> Parser<'a> {
         self.nl();
         let mut requires = vec![];
         let mut ensures = vec![];
-        while self.at("requires") || self.at("ensures") {
+        let mut decreases = None;
+        while self.at("requires") || self.at("ensures") || self.at("decreases") {
+            let measure = self.at("decreases");
             let pre = self.at("requires");
             self.bump();
             let clause = self.expr(0, false)?;
-            if pre {
+            if measure {
+                if decreases.replace(clause).is_some() {
+                    return self.error("duplicate decreases");
+                }
+            } else if pre {
                 requires.push(clause);
             } else {
                 ensures.push(clause);
@@ -490,9 +514,29 @@ impl<'a> Parser<'a> {
             console,
             requires,
             ensures,
+            decreases,
             body,
         })
     }
+    fn loop_spec(&mut self) -> Fallible<Box<LoopSpec>> {
+        let mut spec = LoopSpec::default();
+        self.nl();
+        while self.at("invariant") || self.at("decreases") {
+            let inv = self.at("invariant");
+            self.bump();
+            let clause = self.expr(0, false)?;
+            if inv {
+                spec.invariants.push(clause);
+            } else if spec.decreases.replace(clause).is_some() {
+                return self.error("duplicate decreases");
+            }
+            if !self.separators() {
+                return self.error("expected separator after loop contract");
+            }
+        }
+        Ok(Box::new(spec))
+    }
+
     fn block(&mut self) -> Fallible<Expr> {
         self.nl();
         let start = self.token().span.start;
@@ -624,12 +668,17 @@ impl<'a> Parser<'a> {
                 For(
                     binding,
                     Box::new(self.expr(0, false)?),
+                    self.loop_spec()?,
                     Box::new(self.block()?),
                 )
             }
             "while" => {
                 self.bump();
-                While(Box::new(self.expr(0, false)?), Box::new(self.block()?))
+                While(
+                    Box::new(self.expr(0, false)?),
+                    self.loop_spec()?,
+                    Box::new(self.block()?),
+                )
             }
             "match" => {
                 self.bump();
@@ -803,6 +852,20 @@ impl<'a> Parser<'a> {
             name.text.push_str(&member.text);
             name.span.end = member.span.end;
         }
+        if name
+            .text
+            .rsplit("::")
+            .next()
+            .unwrap()
+            .starts_with(char::is_uppercase)
+            && self.at(".")
+            && self.next_text() == "try_from"
+        {
+            self.bump();
+            name.span.end = self.bump().span.end;
+            name.text.push_str("@try_from");
+            return Ok(name);
+        }
         if matches!(name.text.as_str(), "Map" | "Set") && self.at(".") && self.next_text() == "new"
         {
             self.bump();
@@ -873,4 +936,80 @@ impl<'a> Parser<'a> {
             span: self.span(start),
         })
     }
+}
+
+// A private, unspellable field makes it impossible to bypass the predicate with
+// a struct literal. Both backends see ordinary, type-checked constructors.
+fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Impl) {
+    let span = name.span;
+    let named = |s: &str| Name {
+        span,
+        text: s.into(),
+        public: false,
+    };
+    let ty = |n: &Name| Type::Named(n.clone(), vec![]);
+    let expr = |kind| Expr { kind, span };
+    let value = || expr(ExprKind::Var(named("self")));
+    let field = named("@inner");
+    let record = Struct {
+        name: name.clone(),
+        fields: vec![(field.clone(), ty(&base))],
+    };
+    let ok = expr(ExprKind::Call(
+        named("Ok"),
+        vec![expr(ExprKind::Struct(
+            name.clone(),
+            vec![(field.clone(), value())],
+        ))],
+    ));
+    let err = expr(ExprKind::Call(
+        named("Err"),
+        vec![expr(ExprKind::Lit(Literal::String(format!(
+            "{} refinement failed",
+            name.text
+        ))))],
+    ));
+    let make = |method: Name, param: Type, result: Type, body: Expr| Function {
+        name: method,
+        params: vec![(named("self"), param)],
+        result: Some(result),
+        body,
+        test: false,
+        console: false,
+        generics: vec![],
+        bounds: vec![],
+        requires: vec![],
+        ensures: vec![],
+        decreases: None,
+    };
+    let mut ctor = name.clone();
+    ctor.text.push_str("@try_from");
+    let result = Type::Named(named("Result"), vec![ty(&name), ty(&named("String"))]);
+    let constructor = make(
+        ctor,
+        ty(&base),
+        result,
+        expr(ExprKind::If(
+            Box::new(predicate),
+            Box::new(ok),
+            Some(Box::new(err)),
+        )),
+    );
+    let mut getter = named("value");
+    getter.public = name.public;
+    let get = make(
+        getter,
+        ty(&name),
+        ty(&base),
+        expr(ExprKind::Field(Box::new(value()), field)),
+    );
+    (
+        record,
+        constructor,
+        Impl {
+            interface: None,
+            target: name,
+            methods: vec![get],
+        },
+    )
 }
