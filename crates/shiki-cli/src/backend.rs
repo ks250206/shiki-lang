@@ -61,6 +61,8 @@ fn supported_compiler(version: &str) -> bool {
                 | "1.3.0-dev"
                 | "1.4.0-dev"
                 | "1.5.0-dev"
+                | "1.6.0-dev"
+                | "1.7.0-dev"
         )
     {
         return true;
@@ -229,4 +231,21 @@ pub fn compile(
         }
     }
     Ok(())
+}
+
+#[test]
+fn abi_three_includes_preceding_development_builds_only() {
+    if ABI_VERSION != 3 {
+        return;
+    }
+    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    for minor in 0..current.minor {
+        assert!(supported_compiler(&format!("1.{minor}.0-dev")));
+    }
+    assert!(!supported_compiler(&format!(
+        "1.{}.0-dev",
+        current.minor + 1
+    )));
+    assert!(!supported_compiler("1.1.0-preview"));
+    assert!(!supported_compiler("1.2.0-dev+unknown"));
 }
