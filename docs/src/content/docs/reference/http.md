@@ -11,13 +11,19 @@ description: HTTP/1.1 と HTTP/2 のサーバーとクライアントを Shiki �
 | --- | --- | --- |
 | 応答・ルーティング | `std.http` の Request・Response、`route`、`route_params`、`query` と `wrap` | 完全一致と [パス変数](../../guide/http-server/)、順序付きクエリ |
 | HTTP クライアント | `std.web` の request・https・send、接続再利用、非 2xx の本文も取得 | ヘッダーと本文は既定で各 64 KiB、自動リダイレクトなし |
-| HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.serve_async`、`web.accept`、`web.respond`、`Http.close` | 既定はループバック限定。[`http_clients`](../../guide/concurrency/) で接続元を指定可能。HTTP 本文のストリーミングは未対応 |
+| HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.serve_async`、`web.serve_concurrent`、`web.accept`、`web.respond`、`Http.close` | 既定はループバック限定。[`http_clients`](../../guide/concurrency/) で接続元を指定可能。HTTP 本文のストリーミングは未対応 |
 | TLS・HTTP/2 | 証明書検証、TLS 終端、ALPN と多重化、`Http2.connect` | 証明書の自動更新とクライアント証明書は未対応 |
 | [WebSocket](../../guide/websocket/) | ws・wss のクライアントとサーバー、テキスト・バイナリの継続送受信 | accept ごとに 1 接続 |
 | [HTTP/3](../../guide/http3/) | 単発の QUIC クライアント `web.http3` | 試作。Cargo の `http3` と個別の UDP 許可が必要 |
 | [WebRTC](../../guide/webrtc/) | DataChannel でテキストとバイナリを往復 | 試作。Cargo の `webrtc` が必要。ループバック限定、メディアは未対応 |
 
 試作機能は標準配布の CLI に含まれません。リポジトリのルートで `cargo build --locked --release -p shiki-cli --features http3,webrtc` を実行すると、両方を有効にした CLI が `target/release` に生成されます。
+
+## 並行処理と本文の上限
+
+[並行サーバー](../../guide/http-server/)では `web.serve_concurrent(server, handler, options)` を使います。`await Http.worker_limit(server)` で現在のタスクから起動できるグループの最大幅を取得できます。`await Http.while_open(server, task)` は指定した非同期呼び出しをサーバーの終了時に中止し、正常時は `Ok(戻り値)`、終了時や並列数超過時は `Err` を返します。いずれも `Async` と `Network` が必要です。
+
+ポリシーの `body_limit`（1 バイト〜1 MiB）は `Http.listen`・`Https.listen` で起動したサーバーの送受信と、HTTP/1.1・2・3 クライアントの要求本文に適用されます。クライアントの応答本文は `receive_limit` で制限します。
 
 ## 単発の GET と待受
 

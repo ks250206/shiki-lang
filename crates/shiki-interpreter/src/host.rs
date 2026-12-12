@@ -14,6 +14,7 @@ mod structured;
 mod sync;
 pub(crate) use sync::Cell;
 mod web;
+pub(crate) use web::server_stop;
 mod webrtc;
 mod websocket;
 pub(crate) mod wit;
@@ -78,6 +79,11 @@ pub struct Policy {
     spawns: Vec<process::Grant>,
     timeout_ms: Bound<10_000, 600_000>,
     receive_limit: Bound<LIMIT, 524_288>,
+    /// HTTP server request and reply bodies, and client request bodies (ADR
+    /// 0069). Bodies are held as Array[Int], 8 bytes per byte, so the cap is
+    /// 1 MiB. Without it the server receives up to receive_limit and sends,
+    /// like the client, up to 64 KiB, as before.
+    body_limit: Option<Bound<LIMIT, 1_048_576>>,
     sqlite: bool,
     event_store: Option<PathBuf>,
     database: Option<database::Database>,
@@ -157,6 +163,14 @@ impl Control {
             outer_deadlines: self.deadlines.len(),
         });
         true
+    }
+
+    pub fn worker_limit(&self) -> usize {
+        self.groups
+            .iter()
+            .fold(crate::check::MAX_TASKS, |remaining, (_, width)| {
+                remaining / width
+            })
     }
 
     pub fn cancelled(&self) -> bool {
@@ -342,6 +356,12 @@ impl Policy {
     ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
+            "Http.worker_limit" => {
+                if server_stop(&a[0]).get().is_some() {
+                    return Err("HTTP server closed".into());
+                }
+                return Ok(int(ctrl.worker_limit() as i64));
+            }
             "Http.request" | "Https.request" | "Http.connect" | "Https.connect"
             | "Http2.connect" | "Http.send" | "Http.protocol" | "Http.disconnect"
             | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {

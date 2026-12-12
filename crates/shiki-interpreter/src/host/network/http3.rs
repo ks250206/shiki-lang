@@ -18,7 +18,9 @@ impl Policy {
             .find(|e| e.address == address && e.name == name)
             .ok_or_else(denied)?;
         #[cfg(feature = "http3")]
-        return endpoint.request_h3(&a[2..], self.receive_limit.0).await;
+        return endpoint
+            .request_h3(&a[2..], self.receive_limit.0, self.send_limit())
+            .await;
         #[cfg(not(feature = "http3"))]
         {
             let _ = endpoint;
@@ -29,7 +31,7 @@ impl Policy {
 
 #[cfg(feature = "http3")]
 impl super::Endpoint {
-    async fn request_h3(&self, args: &[Value], limit: usize) -> Result<Value> {
+    async fn request_h3(&self, args: &[Value], limit: usize, send_limit: usize) -> Result<Value> {
         use crate::host::web;
         use quinn::{ClientConfig, TransportConfig, crypto::rustls::QuicClientConfig};
         use std::{sync::Arc, time::Duration};
@@ -49,7 +51,7 @@ impl super::Endpoint {
         } else {
             format!("{}:{}", self.name, self.address.port())
         };
-        let request = web::outgoing(&authority, args, Some("https"))?;
+        let request = web::limited_outgoing(&authority, args, Some("https"), send_limit)?;
         let mut tls = self.config()?;
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut transport = TransportConfig::default();

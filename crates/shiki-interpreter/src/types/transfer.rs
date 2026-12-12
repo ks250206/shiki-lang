@@ -18,6 +18,10 @@ impl Globals<'_> {
         let mut pending = vec![(ty, false, required)];
         while let Some((current, template, required)) = pending.pop() {
             match current {
+                // An async callback is always a named function: only those are
+                // accepted where one is expected, so it captures nothing and
+                // may be handed to a task (for example a server's handler).
+                Ty::Function(_, _, row) if row.async_callback => {}
                 Ty::Var(_)
                 | Ty::Deque(_)
                 | Ty::BinaryHeap(_)
