@@ -241,6 +241,7 @@ pub struct Function {
     pub name: Name,
     pub test: bool,
     pub asynchronous: bool,
+    pub generator: bool,
     pub generics: Vec<TypeParam>,
     pub bounds: Vec<(Name, Name)>,
     pub params: Vec<(Name, Type)>,
@@ -304,6 +305,7 @@ pub enum ExprKind {
     /// Emitted only in the success branch of a checked constructor.
     Validated(Callee, Vec<(Name, Expr)>),
     Field(Box<Expr>, Name),
+    /// Also used for await and for statement-only `yield` and `defer`.
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Block(Vec<Statement>, Option<Box<Expr>>),

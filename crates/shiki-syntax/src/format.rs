@@ -31,6 +31,7 @@ fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
                     | "while"
                     | "in"
                     | "return"
+                    | "yield"
                     | "assert"
                     | "match"
                     | "requires"
@@ -87,6 +88,7 @@ fn unary(prev: &str) -> bool {
             | "if"
             | "while"
             | "return"
+            | "yield"
             | "in"
             | "match"
             | "assert"
@@ -133,7 +135,12 @@ pub fn format_source(source: &str) -> Fallible<String> {
             if stack.pop().unwrap_or(false) && word == "}" {
                 breaks = breaks.max(1);
             }
-        } else if prev == "{" && matches!(word, "let" | "assert" | "while" | "for" | "return") {
+        } else if prev == "{"
+            && matches!(
+                word,
+                "let" | "assert" | "while" | "for" | "return" | "yield" | "defer"
+            )
+        {
             breaks = breaks.max(1);
         }
         if after_statement && !comment && word != "}" {

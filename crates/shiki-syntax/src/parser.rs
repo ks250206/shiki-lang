@@ -109,6 +109,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         aliases: Default::default(),
         meta: Default::default(),
         self_type: None,
+        in_generator: false,
         locals: vec![],
         pos: 0,
         elements: vec![],
@@ -225,10 +226,15 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
             }
             let public = p.eat("pub");
             let asynchronous = p.eat("async");
-            if asynchronous || p.at("fn") {
+            let generator = !asynchronous && p.eat("generator");
+            if asynchronous || generator || p.at("fn") {
                 p.expect("fn")?;
-                let mut f = p.function(test, public)?;
+                p.in_generator = generator;
+                let parsed = p.function(test, public);
+                p.in_generator = false;
+                let mut f = parsed?;
                 f.asynchronous = asynchronous;
+                f.generator = generator;
                 if asynchronous && !f.effects.contains("Async") {
                     return Err(Diagnostic::new(
                         "SHK-E001",
@@ -471,6 +477,7 @@ struct Parser<'a> {
     aliases: std::collections::HashSet<String>,
     meta: comptime::Context,
     self_type: Option<(String, Vec<TypeParam>)>,
+    in_generator: bool,
     locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
@@ -480,6 +487,26 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn yield_statement(&self) -> bool {
+        if !self.at("yield") {
+            return false;
+        }
+        // Outside a generator preserve ordinary calls, indexing and uses
+        // of "yield" as an identifier, but diagnose unambiguous yield forms.
+        let next = self.tokens[self.pos + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+            .unwrap();
+        match next.kind {
+            Kind::Symbol => {
+                matches!(next.text(self.source), "!" | "{")
+                    || self.in_generator && matches!(next.text(self.source), "(" | "[" | "?" | "-")
+            }
+            Kind::Newline | Kind::Eof => false,
+            _ => true,
+        }
+    }
+
     fn declaration_start(&self) -> bool {
         matches!(
             self.text(),
@@ -499,6 +526,7 @@ impl<'a> Parser<'a> {
                 && self
                     .next_text()
                     .starts_with(|c| c == '_' || unicode_ident::is_xid_start(c))
+            || self.at("generator") && self.next_text() == "fn"
             || self.at("affine") && matches!(self.next_text(), "struct" | "enum")
     }
     // Recovery boundaries are whole declarations and individual statements.
@@ -1115,6 +1143,7 @@ impl<'a> Parser<'a> {
             name,
             test,
             asynchronous: false,
+            generator: false,
             generics,
             bounds,
             params,
@@ -1189,6 +1218,18 @@ impl<'a> Parser<'a> {
                     }
                 } else if p.eat("assert") {
                     Statement::Assert(p.expr(0, true)?)
+                } else if p.at("defer") && p.next_text() == "{" || p.yield_statement() {
+                    let keyword = p.bump();
+                    let op = keyword.text(p.source);
+                    let value = if op == "defer" {
+                        p.nested(Self::block)?
+                    } else {
+                        p.expr(0, true)?
+                    };
+                    Statement::Discard(Expr {
+                        span: p.span(keyword.span.start),
+                        kind: ExprKind::Unary(op.into(), Box::new(value)),
+                    })
                 } else {
                     let value = p.expr(0, true)?;
                     if matches!(p.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
@@ -1811,6 +1852,7 @@ fn checked_record(
         )),
         test: false,
         asynchronous: false,
+        generator: false,
         effects: Effects::new(),
         generics: generics.to_vec(),
         bounds: vec![],
@@ -1849,6 +1891,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         test: false,
         effects: Effects::new(),
         asynchronous: false,
+        generator: false,
         generics: vec![],
         bounds: vec![],
         requires: vec![],

@@ -533,6 +533,9 @@ impl<'a> Vc<'a> {
                 },
             },
             Block(stmts, tail) => self.block(stmts, tail.as_deref()),
+            Unary(op, _) if matches!(op.as_str(), "yield" | "defer") => {
+                Err("unsupported generator or defer statement")
+            }
             Unary(op, x) => {
                 let t = self.expr(x)?;
                 if self.checked.type_at(x.span) == Some(&Ty::F64) && op == "-" {

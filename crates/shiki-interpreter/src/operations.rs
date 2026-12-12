@@ -34,12 +34,37 @@ pub(crate) trait Operations: Sized {
         span: Span,
         mut consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
     ) -> Result<(), Self::Error> {
+        if matches!(pipeline.source, Source::Generator(..)) {
+            return self.traverse_generator(pipeline, span, consume);
+        }
         let mut stages = pipeline.stages.clone();
-        'items: for mut v in pipeline.source.iter() {
-            if stages.iter().any(|s| matches!(s, Stage::Take(0))) {
+        let mut items = pipeline.source.iter();
+        while let Some(v) = self.next_item(&mut stages, span, |_| Ok(items.next()))? {
+            if consume(self, v)? {
                 break;
             }
-            for stage in &mut stages {
+        }
+        Ok(())
+    }
+
+    fn traverse_generator(
+        &mut self,
+        _pipeline: &Pipeline,
+        _span: Span,
+        _consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
+    ) -> Result<(), Self::Error> {
+        unreachable!("generators require the interpreter")
+    }
+
+    fn next_item(
+        &mut self,
+        stages: &mut [Stage],
+        span: Span,
+        mut pull: impl FnMut(&mut Self) -> Result<Option<Value>, Self::Error>,
+    ) -> Result<Option<Value>, Self::Error> {
+        'items: while !stages.iter().any(|s| matches!(s, Stage::Take(0))) {
+            let Some(mut v) = pull(self)? else { break };
+            for stage in stages.iter_mut() {
                 match stage {
                     Stage::Map(f) => v = self.apply(f, vec![v], span)?,
                     Stage::Filter(f) => {
@@ -88,11 +113,9 @@ pub(crate) trait Operations: Sized {
                     }
                 }
             }
-            if consume(self, v)? {
-                break;
-            }
+            return Ok(Some(v));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn builtin(

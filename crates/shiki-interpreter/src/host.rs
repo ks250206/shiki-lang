@@ -59,14 +59,49 @@ pub(super) struct Control {
     pub ready: Arc<tokio::sync::Notify>,
     pub groups: Vec<(Arc<AtomicBool>, usize)>,
     pub deadline: Option<Instant>,
+    pub cleaning: Option<Cleanup>,
 }
+
+#[derive(Clone)]
+pub(super) struct Cleanup {
+    outer_groups: usize,
+    deadline: Option<Instant>,
+    since: Arc<std::sync::OnceLock<Instant>>,
+}
+
 impl Control {
+    /// Give a cleanup up to 250 ms after observing an outer cancellation,
+    /// even if it started before the cancellation. The worker limit and
+    /// timeouts/groups started within cleanup remain in force.
+    pub fn begin_cleanup(&mut self) -> Option<Self> {
+        if self.cleaning.is_some() || self.deadline.is_none() && self.groups.is_empty() {
+            return None;
+        }
+        let previous = self.clone();
+        self.cleaning = Some(Cleanup {
+            outer_groups: self.groups.len(),
+            deadline: self.deadline.take(),
+            since: Default::default(),
+        });
+        Some(previous)
+    }
+
     pub fn cancelled(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
-            || self
-                .groups
-                .iter()
-                .any(|(flag, _)| flag.load(Ordering::Acquire))
+        let expired = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
+        let stopped = |groups: &[(Arc<AtomicBool>, usize)]| {
+            groups.iter().any(|(flag, _)| flag.load(Ordering::Acquire))
+        };
+        let mut groups = self.groups.as_slice();
+        if let Some(cleanup) = &self.cleaning {
+            let (outer, inner) = groups.split_at(cleanup.outer_groups);
+            if (expired(cleanup.deadline) || stopped(outer))
+                && cleanup.since.get_or_init(Instant::now).elapsed() >= Duration::from_millis(250)
+            {
+                return true;
+            }
+            groups = inner;
+        }
+        expired(self.deadline) || stopped(groups)
     }
     async fn interrupt(&self) {
         let limit = tokio::time::Instant::now() + Duration::from_secs(10);

@@ -36,6 +36,13 @@ impl Checked<'_> {
     }
 
     fn require_sync(&self) -> Fallible<()> {
+        if let Some(span) = self.generator_or_defer {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                span,
+                "generators and defer require the interpreter",
+            ));
+        }
         if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
             return Err(Diagnostic::new(
                 "SHK-B001",

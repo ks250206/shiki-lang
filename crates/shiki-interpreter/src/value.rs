@@ -48,7 +48,7 @@ impl Key {
             _ => unreachable!("checked key"),
         }
     }
-    fn value(&self) -> Value {
+    pub(crate) fn value(&self) -> Value {
         Value::Lit(match self {
             Self::Int(n) => Literal::Int(*n),
             Self::Fixed(n) => Literal::Fixed(n.clone()),
@@ -61,6 +61,8 @@ impl Key {
 
 #[derive(Clone)]
 pub enum Source {
+    // A reusable recipe. Only a traversal owns a suspended VM environment.
+    Generator(String, Arc<HashMap<String, Value>>),
     Array(Arc<[Value]>),
     Keys(Arc<BTreeMap<Key, Value>>),
     Values(Arc<BTreeMap<Key, Value>>),
@@ -72,6 +74,7 @@ pub enum Source {
 impl Source {
     pub fn iter(&self) -> Box<dyn Iterator<Item = Value> + '_> {
         match self {
+            Self::Generator(..) => unreachable!("generators need the interpreter"),
             Self::Array(a) => Box::new(a.iter().cloned()),
             Self::Keys(m) => Box::new(m.keys().map(Key::value)),
             Self::Values(m) => Box::new(m.values().cloned()),

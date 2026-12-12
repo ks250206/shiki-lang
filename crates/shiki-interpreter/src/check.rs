@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct Checked<'a> {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) runtime: std::collections::BTreeSet<&'static str>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) generator_or_defer: Option<Span>,
     pub proofs: Vec<crate::kernel::Judgment>,
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
@@ -191,6 +193,7 @@ fn infer_program<'a>(
     let proofs = crate::kernel::verify(program, None)?;
     let mut globals = Globals::collect(program, layout)?;
     let mut runtime = std::collections::BTreeSet::new();
+    let mut generator_or_defer = None;
     let mut codecs = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
@@ -229,6 +232,8 @@ fn infer_program<'a>(
                 holes: vec![],
                 effects: &f.effects,
                 asynchronous: f.asynchronous,
+                generator_or_defer: &mut generator_or_defer,
+                deferred: false,
                 contract: true,
                 in_loop: false,
                 moved: HashSet::new(),
@@ -257,7 +262,37 @@ fn infer_program<'a>(
             }
             checker.locals.pop();
             checker.contract = f.name.text.ends_with("@try_from");
-            checker.expect(&f.body, &sig.result)?;
+            if f.generator {
+                checker.generator_or_defer.get_or_insert(f.name.span);
+                let Ty::Iterator(item) = &sig.result else {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        f.name.span,
+                        "generator fn must declare an Iterator[T] result",
+                    ));
+                };
+                if !f.effects.is_empty() {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        f.name.span,
+                        "reusable generators must be pure",
+                    ));
+                }
+                if f.decreases.is_some() || matches!(f.name.text.as_str(), "main" | "@::main") {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        f.name.span,
+                        "generators cannot be main or declare function decreases",
+                    ));
+                }
+                for ((n, _), ty) in f.params.iter().zip(&sig.params) {
+                    globals.copyable(ty, n.span, "generator arguments must be reusable")?;
+                }
+                checker.result = Ty::Unit;
+                checker.expect_flow(&f.body, &Ty::Unit, Some(item))?;
+            } else {
+                checker.expect(&f.body, &sig.result)?;
+            }
             checker.inf.solve_items(&globals)?;
             for (param, span) in &checker.inf.constants {
                 if !matches!(checker.inf.resolve(param), Ty::Nat(_) | Ty::ConstParam(_)) {
@@ -344,6 +379,8 @@ fn infer_program<'a>(
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
+        #[cfg(not(target_family = "wasm"))]
+        generator_or_defer,
         proofs,
         globals,
         program,
@@ -371,6 +408,8 @@ struct Checker<'a> {
     holes: Vec<Hole>,
     effects: &'a Effects,
     asynchronous: bool,
+    generator_or_defer: &'a mut Option<Span>,
+    deferred: bool,
     contract: bool,
     in_loop: bool,
     // Declaration spans, not names: shadowing creates a new binding.
@@ -471,7 +510,11 @@ impl Checker<'_> {
     }
 
     fn expect(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
-        let actual = self.expr(expr)?;
+        self.expect_flow(expr, expected, None)
+    }
+
+    fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
+        let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
             self.inf.unify(expected, &actual, expr.span)?;
         }
@@ -488,7 +531,12 @@ impl Checker<'_> {
         Ok(self.inf.resolve(&a))
     }
 
-    fn block(&mut self, statements: &[Statement], tail: Option<&Expr>) -> Fallible<Ty> {
+    fn block(
+        &mut self,
+        statements: &[Statement],
+        tail: Option<&Expr>,
+        item: Option<&Ty>,
+    ) -> Fallible<Ty> {
         self.locals.push(HashMap::new());
         let mut diverges = false;
         for stmt in statements {
@@ -559,12 +607,12 @@ impl Checker<'_> {
                     if diverges { Ty::Never } else { actual }
                 }
                 Statement::Assert(e) => self.expect(e, &Ty::Bool)?,
-                Statement::Discard(e) => self.expr(e)?,
+                Statement::Discard(e) => self.flow_expr(e, item)?,
             };
             diverges |= ty == Ty::Never;
         }
         let result = if let Some(t) = tail {
-            self.expr(t)?
+            self.flow_expr(t, item)?
         } else {
             Ty::Unit
         };
@@ -1099,7 +1147,9 @@ impl Checker<'_> {
 
         let contract = std::mem::replace(&mut self.contract, false);
         let outer_loop = std::mem::take(&mut self.in_loop);
+        let deferred = std::mem::take(&mut self.deferred);
         self.expect(&c.body, &expected)?;
+        self.deferred = deferred;
         self.in_loop = outer_loop;
         self.result = result;
 
@@ -1194,10 +1244,16 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, expr: &Expr) -> Fallible<Ty> {
-        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.infer(expr))
+        self.flow_expr(expr, None)
     }
 
-    fn infer(&mut self, expr: &Expr) -> Fallible<Ty> {
+    // Only statement positions have a resumable continuation. Operands,
+    // guards, initializers, contracts and nested closures use expr() above.
+    fn flow_expr(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.infer(expr, item))
+    }
+
+    fn infer(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
         use ExprKind::*;
         let span = expr.span;
         let ty = match &expr.kind {
@@ -1375,6 +1431,32 @@ impl Checker<'_> {
                 let ty = self.expr(base)?;
                 self.field_type(&ty, field)?
             }
+            Unary(op, v) if op == "yield" => {
+                let Some(expected) = item else {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        span,
+                        "yield requires a statement in a generator body",
+                    ));
+                };
+                if self.expect(v, expected)? == Ty::Never {
+                    Ty::Never
+                } else {
+                    Ty::Unit
+                }
+            }
+            Unary(op, v) if op == "defer" => {
+                if self.contract {
+                    return Err(Diagnostic::new("SHK-T005", span, "defer in contract"));
+                }
+                self.generator_or_defer.get_or_insert(span);
+                let outer_loop = std::mem::take(&mut self.in_loop);
+                let deferred = std::mem::replace(&mut self.deferred, true);
+                self.expect(v, &Ty::Unit)?;
+                self.deferred = deferred;
+                self.in_loop = outer_loop;
+                Ty::Unit
+            }
             Unary(op, v) if op == "await" => {
                 if !self.asynchronous {
                     return Err(Diagnostic::new(
@@ -1403,14 +1485,14 @@ impl Checker<'_> {
                 t
             }
             Binary(op, l, r) => self.binary(op, l, r)?,
-            Block(stmts, tail) => self.block(stmts, tail.as_deref())?,
+            Block(stmts, tail) => self.block(stmts, tail.as_deref(), item)?,
             If(cond, yes, no) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 let before = self.moved.clone();
-                let a = self.expr(yes)?;
+                let a = self.flow_expr(yes, item)?;
                 let yes_moves = std::mem::replace(&mut self.moved, before.clone());
                 let (b, site) = if let Some(no) = no {
-                    (self.expr(no)?, no.span)
+                    (self.flow_expr(no, item)?, no.span)
                 } else {
                     (Ty::Unit, yes.span)
                 };
@@ -1451,7 +1533,7 @@ impl Checker<'_> {
                 coverage::irrefutable(self.globals, pattern)?;
                 self.loop_spec(spec)?;
                 let outer_loop = std::mem::replace(&mut self.in_loop, true);
-                self.expect(body, &Ty::Unit)?;
+                self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
                 self.in_loop = outer_loop;
                 self.locals.pop();
@@ -1466,7 +1548,7 @@ impl Checker<'_> {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.loop_spec(spec)?;
                 let outer_loop = std::mem::replace(&mut self.in_loop, true);
-                self.expect(body, &Ty::Unit)?;
+                self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
                 self.in_loop = outer_loop;
                 if cond_ty == Ty::Never {
@@ -1490,7 +1572,7 @@ impl Checker<'_> {
                         self.expect(g, &Ty::Bool)?;
                         self.repeat_base = previous;
                     }
-                    let body = self.expr(&arm.body)?;
+                    let body = self.flow_expr(&arm.body, item)?;
                     if body != Ty::Never {
                         after.extend(self.moved.drain());
                     }
@@ -1500,6 +1582,13 @@ impl Checker<'_> {
                 self.moved = after;
                 coverage::check(self.globals, arms, span)?;
                 if ty == Ty::Never { Ty::Never } else { result }
+            }
+            Try(_) | Return(_) if self.deferred => {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    span,
+                    "cannot return or propagate from defer",
+                ));
             }
             Try(value) => {
                 let t = self.expr(value)?;

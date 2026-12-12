@@ -135,6 +135,9 @@ impl Lower<'_> {
 
     fn function(&mut self, f: &Function, id: &str) -> Fallible<()> {
         let span = f.name.span;
+        if f.generator {
+            return Err(unsupported(span, "generator"));
+        }
         if let Some(effect) = f
             .effects
             .iter()
