@@ -183,7 +183,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Kernels](crates/shiki-cli/tests/science.rs) | `supported` | SSE2 or scalar CPU, optional wgpu add/subtract/multiply and forward/reverse matmul in F32 and device-dependent F64 | Check F64 precision and reject unsupported operations |
 | [JavaScript](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.19 ES modules, checked BigInt arithmetic and source maps | Compare values, traps and source locations on Node.js |
 | [TypeScript](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm packages, declarations, synchronous callbacks and Promise exports | Install locally, type-check and run a consumer |
-| [Wasm interop](crates/shiki-cli/tests/interop.rs) | `supported` | v1.21 WIT, pure components and browser libraries | Exercise Wasmtime and JavaScript WebAssembly imports and traps |
+| [Wasm interop](crates/shiki-cli/tests/interop.rs) | `supported` | WIT records and variants, pure components, browser libraries with nested arrays, Option and Result | Exercise Wasmtime and JavaScript WebAssembly imports and traps |
 | [Type extensions](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 Transparent aliases, associated types and const Nat dimensions | Check alias expansion, projections and matrix dimension mismatches |
 | [Synchronization](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.23 Native text channels, channel and task select, mutex, semaphore and atomic Int | Check cancellation, resource release and checked addition |
 | [Web servers](crates/shiki-interpreter/tests/web.rs) | `supported` | Loopback HTTP/1.1 and HTTP/2, TLS, routing, middleware, reusable clients, WebSocket, DNS and TCP streams | Check certificates, denied addresses and timeout recovery |
@@ -191,7 +191,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Precision arithmetic](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 Bounded BigInt, Rational, Decimal and outward-rounded F64 intervals | Test negative ties, subnormal enclosure and division across zero |
 | [Dynamic arrays](crates/shiki-interpreter/tests/data_science.rs) | `supported` | CPU F64 strided views, broadcasting, division, matrix products, unary maps and axis reductions | Check reshaping, negative steps and invalid shape combinations |
 | [Tabular data](crates/shiki-cli/tests/data_science.rs) | `supported` | Nullable Series, stable sorting, column edits, grouped aggregates, inner/left joins and PyArrow IPC/Parquet | Round-trip Arrow and Parquet data including nulls |
-| [Python and Rust](crates/shiki-cli/tests/interop.rs) | `supported` | v1.29 Generated bindings and CPU DLPack for fixed F32 and F64 tensors | Check NumPy and Rust consumers, layout, lifetime and dtype |
+| [Python and Rust](crates/shiki-cli/tests/interop.rs) | `supported` | Dataclasses, tagged enums, Rust structs and enums, nested arrays and CPU DLPack for F32/F64 tensors | Check NumPy and Rust consumers, layout, lifetime and dtype |
 | [AI inference](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 Greedy tokenizer, safetensors, single-head causal attention and CPU inference | Check attention and predictions, reject invalid weights |
 | [Strict verification](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 Strict verification of the pure subset, replayable Z3 queries, matrix proofs and IEEE binary64 | Verify counterexamples, axis substitution and tampered certificates |
 | [Developer tools](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 Lint, API docs, bench, debug, parser fuzzing, explain, update and LSP queries | Test CLI reports, stepping, lock updates and editor operations |
@@ -206,7 +206,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Database transactions](crates/shiki-interpreter/tests/database.rs) | `supported` | v1.41 Named SQLite transactions on an approved file, integer parameters and checked result rows | Check commits, rollback on errors or cancellation, parameter counts and typed rows |
 | [AI services](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint | Check incremental delivery, typed arguments, denied operations and cancellation on loopback |
 | [Accelerated inference](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | v1.43 Local attention and projection with dense F32 or packed INT8 weights on WebGPU | Compare CPU and GPU logits and generated text and check packed weights and invalid shapes |
-| [C# bindings](crates/shiki-cli/tests/csharp.rs) | `supported` | v1.44 Generate typed C# wrappers for supported exports and load a native shared library in .NET 8 | Compile and run generated bindings with .NET 8 and verify data and contract failures |
+| [C# bindings](crates/shiki-cli/tests/csharp.rs) | `supported` | .NET 8 native bindings with records, tagged variants, arrays, Option and Result | Compile and run generated bindings with .NET 8 and verify data and contract failures |
 <!-- capabilities:end -->
 
 ## CLI
