@@ -71,6 +71,7 @@ jobs:
       - run: cargo +stable run --locked -- check examples/strict.shiki --profile strict
       - run: cargo +stable run --locked -- prove examples/verified.shiki
       - run: cargo +stable run --locked -- prove examples/bounds.shiki
+      - run: cargo +stable run --locked -- prove examples/quantifiers.shiki
       - run: cargo +stable run --locked -- prove examples/neutrality.shiki
       - run: cargo +stable run --locked -- runtime fetch
       - run: cargo +stable test --locked --test backends --test distribution --test portable_standard -- --ignored

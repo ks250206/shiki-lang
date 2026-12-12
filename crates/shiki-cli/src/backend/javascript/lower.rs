@@ -555,6 +555,8 @@ impl Lower<'_> {
                 format!("construct({spec}, {v}, {csv}, {pos})")
             }
             Lit(l) => return literal(l, s),
+            // Ghost: only the verifier reads a quantifier (ADR 0073).
+            Quantifier(..) => return literal(&Literal::Bool(true), s),
             Var(n) => {
                 let name = n.text.as_str();
                 if let Some(id) = self

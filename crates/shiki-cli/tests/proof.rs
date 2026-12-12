@@ -723,3 +723,89 @@ fn quotient_interval_requires_a_finite_positive_divisor_and_keeps_ieee_counterex
     assert_eq!(short["status"], "timeout");
     assert!(short["reason"].as_str().unwrap().contains("--timeout-ms"));
 }
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn quantifiers_for_loops_early_return_and_break_are_verified() {
+    let out = run(
+        include_str!("../../../examples/quantifiers.shiki"),
+        &["prove"],
+        false,
+    );
+    assert!(out.status.success(), "{}", result(&out));
+    for row in result(&out)["functions"].as_array().unwrap() {
+        assert!(
+            matches!(row["status"].as_str(), Some("proven" | "typed")),
+            "{row}"
+        );
+    }
+    for (src, kind) in [
+        // Without sortedness the search invariant is not preserved.
+        (
+            "fn s(a:Array[Int],x:Int)->Int\nrequires a.len()<1000000\nensures result == -1 ==> forall i: Int :: 0<=i && i<a.len() ==> a[i]!=x\n{let mut lo=0\nlet mut hi=a.len()\nwhile lo<hi\ninvariant 0<=lo && lo<=hi && hi<=a.len()\ninvariant forall i: Int :: 0<=i && i<lo ==> a[i]<x\ninvariant forall i: Int :: hi<=i && i<a.len() ==> a[i]>x\ndecreases hi-lo\n{let mid=lo+(hi-lo)/2\nif a[mid]<x {lo=mid+1} else if a[mid]>x {hi=mid} else {return mid}}\n-1}",
+            "invariant preservation",
+        ),
+        // Every value of i must index the array.
+        (
+            "fn f(a:Array[Int])->Bool\nrequires forall i: Int :: a[i]>=0\n{true}",
+            "array bounds",
+        ),
+        (
+            "fn f(n:Int)\nrequires n>=0\n{let mut s=0\nfor i in 0..<n\ninvariant s==i\n{s=0}}",
+            "invariant preservation",
+        ),
+        (
+            "fn f(n:Int)\n{for i in 0..<n\ninvariant i>0\n{}}",
+            "invariant initialization",
+        ),
+        (
+            "fn f(n:Int)->Int\nrequires n>=0\nensures result>0\n{for i in 0..<n {if i==3 {return i-3}}\n1}",
+            "postcondition",
+        ),
+        (
+            "fn f(a:Array[Int])->Int\nensures result==a.len()\n{let mut c=0\nfor i in 0..<a.len()\ninvariant c==i\n{if a[i]<0 {break}\nc+=1}\nc}",
+            "postcondition",
+        ),
+        (
+            "fn f(a:Array[Int])->Int\nrequires a.len()>0\nensures exists i: Int :: 0<=i && i<a.len() && a[i]==result\n{0}",
+            "postcondition",
+        ),
+    ] {
+        let out = run(src, &["prove"], false);
+        assert!(!out.status.success());
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "disproven", "{src} {row}");
+        assert_eq!(row["violations"][0]["kind"], kind, "{src} {row}");
+    }
+    // % keeps its remainder meaning inside a quantifier, and a body that
+    // always returns checks its postcondition at the return.
+    for src in [
+        "fn g(i:Int)->Bool\nensures forall k: Int :: k==5 ==> k%2==1\n{true}",
+        "fn h()->Int\nensures result==1\n{return 1}",
+    ] {
+        let out = run(src, &["prove"], false);
+        assert!(out.status.success(), "{src} {}", result(&out));
+    }
+    let out = run(
+        "fn h()->Int\nensures result==2\n{return 1}",
+        &["prove"],
+        false,
+    );
+    assert_eq!(
+        result(&out)["functions"][0]["violations"][0]["kind"],
+        "postcondition"
+    );
+    // A caller with an early return in its callee uses the callee's contract.
+    let src = "fn pick(n:Int)->Int\nensures result>=0\n{if n<0 {return 0}\nn}\nfn use_it(n:Int)->Int\nensures result>=0\n{pick(n)}";
+    let out = run(src, &["prove"], false);
+    assert!(out.status.success(), "{}", result(&out));
+    let out = run(
+        include_str!("../../../examples/quantifiers.shiki"),
+        &["prove", "--proof-terms"],
+        false,
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("quantifiers are unsupported in proof terms")
+    );
+}

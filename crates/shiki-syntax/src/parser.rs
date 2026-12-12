@@ -83,7 +83,7 @@ operators! {
     6 => "==" | "!=",
     5 => "&&",
     4 => "||",
-    3 => "..<" | "..=",
+    3 => "..<" | "..=" | "==>",
     2 => "|>",
 }
 
@@ -834,6 +834,15 @@ impl<'a> Parser<'a> {
     }
     fn at(&self, s: &str) -> bool {
         self.text() == s
+    }
+    // forall and exists are not reserved: only `forall x:` starts a quantifier.
+    fn quantifier_ahead(&self) -> bool {
+        let mut rest = self.tokens[self.pos + 1..]
+            .iter()
+            .filter(|t| t.kind != Kind::Trivia);
+        matches!(self.text(), "forall" | "exists")
+            && rest.next().is_some_and(|t| t.kind == Kind::Ident)
+            && rest.next().is_some_and(|t| t.text(self.source) == ":")
     }
     fn next_text(&self) -> &'a str {
         self.tokens[self.pos + 1..]
@@ -1652,6 +1661,19 @@ impl<'a> Parser<'a> {
                 }
             }
             "{" => self.block()?.kind,
+            "forall" | "exists" if self.quantifier_ahead() => {
+                let universal = self.bump().text(self.source) == "forall";
+                let name = self.name()?;
+                self.expect(":")?;
+                let ty = self.ty()?;
+                self.expect("::")?;
+                // The body extends as far to the right as possible.
+                let base = self.locals.len();
+                self.locals.push(name.text.clone());
+                let body = self.expr(0, allow_struct)?;
+                self.locals.truncate(base);
+                Quantifier(universal, name, ty, Box::new(body))
+            }
             "[" => {
                 self.bump();
                 Array(self.list("]", |p| p.expr(0, true))?)
@@ -1936,7 +1958,7 @@ impl<'a> Parser<'a> {
             if prec < min {
                 break;
             }
-            if prec == 3 {
+            if prec == 3 && op != "==>" {
                 if range {
                     return self.error("chained range requires parentheses");
                 }
@@ -1977,6 +1999,17 @@ impl<'a> Parser<'a> {
                 }
                 "(" => Apply(Box::new(lhs), self.list(")", |p| p.expr(0, true))?),
                 "?" => Try(Box::new(lhs)),
+                // Implication is right associative; a ==> b means !a || b, so
+                // b is only evaluated (and verified) when a holds (ADR 0073).
+                "==>" => {
+                    let rhs = self.expr(prec, allow_struct)?;
+                    let span = lhs.span;
+                    let negated = Expr {
+                        kind: Unary("!".into(), Box::new(lhs)),
+                        span,
+                    };
+                    Binary("||".into(), Box::new(negated), Box::new(rhs))
+                }
                 "|>" => {
                     self.nl();
                     let name = self.path()?;

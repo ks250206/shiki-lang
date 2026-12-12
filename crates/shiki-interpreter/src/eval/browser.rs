@@ -226,7 +226,7 @@ impl<'a> Vm<'a> {
             let span = expr.span;
             portable::check(span)?;
             Ok(match &expr.kind {
-                Lit(_) | Var(_) | Closure(_) | Continue => self.eval(expr, env)?,
+                Lit(_) | Var(_) | Closure(_) | Continue | Quantifier(..) => self.eval(expr, env)?,
                 Construct(spec, v, csv) => crate::science::construct(
                     spec.clone(),
                     self.suspend(v, env).await?,
