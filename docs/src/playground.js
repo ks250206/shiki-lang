@@ -19,7 +19,7 @@ const language = StreamLanguage.define({
     if (stream.eatSpace()) return null
     if (stream.match('//')) { stream.skipToEnd(); return 'comment' }
     if (stream.match(/^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)/)) return 'string'
-    if (stream.match(/^(?:fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|effects|assert|requires|ensures)\b/)) return 'keyword'
+    if (stream.match(/^(?:fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures)\b/)) return 'keyword'
     if (stream.match(/^(?:true|false|result|self)\b|^@test/)) return 'atom'
     if (stream.match(/^\d[\d_]*(?:\.\d+)?/)) return 'number'
     if (stream.match(/^[\p{ID_Start}_][\p{ID_Continue}]*/u)) {

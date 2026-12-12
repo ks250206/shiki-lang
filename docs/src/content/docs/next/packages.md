@@ -1,0 +1,78 @@
+---
+title: ローカルパッケージ
+description: shiki new と shiki.toml でアプリを作り、隣のディレクトリにあるライブラリを使います。
+---
+
+アプリとライブラリを別々のディレクトリに作ります。この章では、[手元にインストールした CLI](/guide/start/) を使います。開発版の `shiki doctor` で `Packages` が表示されることを確認してください。
+
+## アプリとライブラリを作る
+
+```sh
+shiki new demo
+shiki new numbers --lib
+shiki run demo
+shiki test numbers
+```
+
+`demo` は `Hello, Shiki!` を表示します。`numbers` は整数を2倍にする関数とテストを持ち、`shiki test numbers` を実行すると1件のテストが通ります。
+
+```shiki title="numbers/src/lib.shiki"
+pub fn double(n: Int) -> Int { n * 2 }
+
+@test fn doubles() { assert double(21) == 42 }
+```
+
+既存のディレクトリを使う場合は、その中で `shiki init` を実行します。既存の `src/main.shiki` や `src/lib.shiki` は保持されます。`shiki.toml` がすでにあれば作成を中止します。
+
+## パスで依存先を登録する
+
+```sh
+cd demo
+shiki add numbers --path ../numbers
+```
+
+`demo/shiki.toml` に次の内容が保存されます。`[dependencies]` の左辺が `import` に使う名前です。保存したパスはこのファイルのあるディレクトリが起点です。
+
+```toml title="demo/shiki.toml"
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+numbers = { path = "../numbers" }
+```
+
+## 関数を呼び出す
+
+`demo/src/main.shiki` を次の内容に置き換えます。
+
+```shiki title="demo/src/main.shiki"
+import numbers
+
+fn main() effects { Console } {
+  println(numbers.double(21))
+}
+```
+
+```text title="実行結果"
+42
+```
+
+`demo` にいる状態で以下を実行します。
+
+```sh
+shiki check
+shiki run
+shiki test
+```
+
+ファイルを省略すると、現在のディレクトリから上に向かって最初の `shiki.toml` を探します。`src/main.shiki` があればそこから、なければ `src/lib.shiki` から読み込みます。`test` は読み込んだ依存先のテストも1回ずつ実行します。
+
+## 名前の解決と削除
+
+- `import numbers` は依存先の `src/lib.shiki` を、`import numbers.math` は依存先の `src/math.shiki` を読み込みます。依存名で始まらないパスは自パッケージの `src` から解決します。
+- `shiki run src/main.shiki` のようにファイルを明示すると、[単体ファイルのモジュール規則](/next/modules/) が適用されます。`shiki.toml` の依存を使う場合はファイルを省略するかパッケージのディレクトリを指定します。
+- `shiki remove numbers` はマニフェストの登録を削除します。ライブラリのファイルは残ります。アプリ側の `import` と関数の呼び出しも忘れずに整理してください。
+
+開発版ではパス依存を利用できます。無効なマニフェストや依存の循環は `SHK-I004` で報告されます。レジストリ、Git 依存、ワークスペースとロックファイルは今後の拡張です。

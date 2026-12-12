@@ -30,8 +30,12 @@ fn verify_page(path: &Path) -> usize {
                 .ok_or(std::io::ErrorKind::NotFound.into())
         })
         .unwrap_or_else(|e| panic!("{location}: {e:?}"));
-        if let Some(name) = &program.module {
-            modules.insert(name.clone(), source);
+        // A fence titled "<package>/src/lib.shiki" defines that package's entry point.
+        let library = opener
+            .strip_prefix("```shiki title=\"")
+            .and_then(|s| s.strip_suffix("/src/lib.shiki\""));
+        if let Some(name) = program.module.as_deref().or(library) {
+            modules.insert(name.to_owned(), source);
         }
         let checked = check(&program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
         let mut output = vec![];

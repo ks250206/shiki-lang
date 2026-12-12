@@ -20,6 +20,10 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 
 | 書き方 | 用途 |
 | --- | --- |
+| `Map.new().insert("本", 3)` | [キーと値を対応付ける](/next/collections/) |
+| `Set.new().insert(3)` | 集合を作る |
+| `for i in 0..<n { ... }` | 0 から `n` の手前まで繰り返す |
+| `1..=5` | 1 から 5 を含む整数の範囲 |
 | `import math.geometry as geo` | [別ファイルを読み込む](/next/modules/) |
 | `pub fn square(n: Int) -> Int { n * n }` | 関数を公開する |
 | `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](/next/functions/) |
