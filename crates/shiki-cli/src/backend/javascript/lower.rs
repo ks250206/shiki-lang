@@ -14,7 +14,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         .functions
         .iter()
         .enumerate()
-        .map(|(i, f)| (f.name.text.as_str(), format!("f{i}")))
+        .map(|(i, f)| (f.name.text.as_str(), i))
         .collect();
     let mut methods = HashMap::new();
     for (i, imp) in program.impls.iter().enumerate() {
@@ -47,20 +47,33 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             main: None,
         },
         functions,
+        needed: program
+            .functions
+            .iter()
+            .map(|f| f.name.span.file == 0)
+            .collect(),
+        pending: Vec::new(),
         methods,
         variants,
         locals: HashMap::new(),
         counter: 0,
         current_loop: String::new(),
         inference: false,
+        host: false,
+        bytes: false,
     };
-    for f in &program.functions {
-        let id = lower.functions[f.name.text.as_str()].clone();
+    // Imported modules often provide other APIs requiring unrelated host
+    // effects. Only lower imported functions referenced by emitted code.
+    for (i, f) in program
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.name.span.file == 0)
+    {
+        let id = format!("f{i}");
         lower.function(f, &id)?;
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
-        if f.name.span.file == 0
-            && (name == "main" || f.name.public && !name.ends_with("@try_from"))
-        {
+        if name == "main" || f.name.public && !name.ends_with("@try_from") {
             bindings::export(&mut lower.module, checked, f, &id, name)?;
         }
     }
@@ -70,10 +83,19 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             lower.function(f, &id)?;
         }
     }
+    while let Some(i) = lower.pending.pop() {
+        lower.function(&program.functions[i], &format!("f{i}"))?;
+    }
     // Append the dependency-free CPU implementation only for callers of
     // the local model primitives, after all source-mapped statements.
     if lower.inference {
         lower.module.code.push_str(include_str!("inference.mjs"));
+    }
+    if lower.bytes || lower.host {
+        lower.module.code.push_str(include_str!("bytes.mjs"));
+    }
+    if lower.host {
+        lower.module.code.push_str(include_str!("host.mjs"));
     }
     Ok(lower.module)
 }
@@ -81,13 +103,17 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
 struct Lower<'a> {
     checked: &'a Checked<'a>,
     module: Module,
-    functions: HashMap<&'a str, String>,
+    functions: HashMap<&'a str, usize>,
+    needed: Vec<bool>,
+    pending: Vec<usize>,
     methods: HashMap<(&'a str, &'a str), String>,
     variants: BTreeMap<&'a str, &'a str>,
     locals: HashMap<String, String>,
     counter: usize,
     current_loop: String,
     inference: bool,
+    host: bool,
+    bytes: bool,
 }
 
 // Negative widths are signed, positive widths unsigned.
@@ -111,12 +137,21 @@ fn literal(value: &Literal, span: Span) -> Fallible<String> {
         Literal::String(s) => quote(s),
         Literal::Char(c) => quote(&c.to_string()),
         Literal::Unit => "undefined".into(),
-        Literal::Float(n) if n.is_finite() => format!("{n:?}"),
-        _ => return Err(unsupported(span, "narrow or non-finite literal")),
+        Literal::Float(n) | Literal::Narrow(_, n) if n.is_finite() => format!("{n:?}"),
+        _ => return Err(unsupported(span, "non-finite literal")),
     })
 }
 
 impl Lower<'_> {
+    fn reference(&mut self, name: &str) -> Option<String> {
+        let &i = self.functions.get(name)?;
+        if !self.needed[i] {
+            self.needed[i] = true;
+            self.pending.push(i);
+        }
+        Some(format!("f{i}"))
+    }
+
     fn fresh(&mut self) -> String {
         self.counter += 1;
         format!("v{}", self.counter)
@@ -145,17 +180,15 @@ impl Lower<'_> {
 
     fn function(&mut self, f: &Function, id: &str) -> Fallible<()> {
         let span = f.name.span;
-        if f.generator {
-            return Err(unsupported(span, "generator"));
-        }
-        if let Some(effect) = f
-            .effects
-            .labels
-            .iter()
-            .find(|s| !matches!(s.as_str(), "Async" | "Console"))
-        {
+        if let Some(effect) = f.effects.labels.iter().find(|s| {
+            !matches!(
+                s.as_str(),
+                "Async" | "Console" | "FileSystem" | "Network" | "Clock"
+            )
+        }) {
             return Err(unsupported(span, format!("effect {effect}")));
         }
+        self.host |= bindings::has_host(f);
         self.locals.clear();
         let params = self.params(&f.params);
         let prefix = if f.asynchronous { "async " } else { "" };
@@ -173,7 +206,17 @@ impl Lower<'_> {
                 format!("begin($ctx, {id}, {measure}, {});", site(e.span)),
             );
         }
-        self.body(&f.body)?;
+        if f.generator {
+            // Check contracts now, but create a fresh generator frame on
+            // each traversal. The caller supplies the consuming context.
+            let captures = params.strip_prefix("$parent, ").unwrap_or("");
+            self.module.line(span, format!("const $result = aggregate({{ *iterate($parent) {{ const $ctx = enter($parent, {});", site(span)));
+            self.body(&f.body)?;
+            self.module
+                .line(span, format!("}} }}, [{captures}], {});", site(span)));
+        } else {
+            self.body(&f.body)?;
+        }
         self.locals.insert("result".into(), "$result".into());
         self.guards(&f.ensures, "postcondition")?;
         self.module.line(span, "return $result; }");
@@ -252,14 +295,12 @@ impl Lower<'_> {
                 let mut rhs = self.expr(e)?;
                 if op != "=" {
                     let bits = width(self.checked.type_at(e.span));
-                    rhs = self.temp(
-                        n.span,
-                        format!(
-                            "binary({old}, {}, {rhs}, {bits}, {})",
-                            quote(&op[..1]),
-                            site(n.span)
-                        ),
+                    let code = format!(
+                        "binary({old}, {}, {rhs}, {bits}, {})",
+                        quote(&op[..1]),
+                        site(n.span)
                     );
+                    rhs = self.temp(n.span, self.round(e.span, code));
                 }
                 if let (Some(i), Some(expr)) = (idx, index) {
                     rhs = format!("replace({id}, {i}, {rhs}, {})", site(expr.span));
@@ -291,6 +332,24 @@ impl Lower<'_> {
             .join(", "))
     }
 
+    fn task_function(&mut self, n: &Name) -> Fallible<String> {
+        if let Some(id) = self.reference(&n.text) {
+            return Ok(id);
+        }
+        match n.text.as_str() {
+            "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.write_text" | "Fs.write_bytes"
+            | "Fs.create_dir" | "Http.get" | "Cli.args" | "Task.sleep" => {
+                self.host = true;
+                Ok(format!(
+                    "hostTask.bind(null, {}, {})",
+                    quote(&n.text),
+                    site(n.span)
+                ))
+            }
+            _ => Err(unsupported(n.span, &n.text)),
+        }
+    }
+
     fn task(&mut self, e: &Expr) -> Fallible<String> {
         let ExprKind::Call(n, args) = &e.kind else {
             return Err(unsupported(e.span, "task expression"));
@@ -302,10 +361,7 @@ impl Lower<'_> {
                     return Err(unsupported(arg.span, "task expression"));
                 };
                 let values = self.args(inputs)?;
-                let function = self
-                    .functions
-                    .get(task.text.as_str())
-                    .ok_or_else(|| unsupported(task.span, &task.text))?;
+                let function = self.task_function(task)?;
                 jobs.push(format!("[{function}, [{values}]]"));
             }
             Ok(format!(
@@ -315,10 +371,7 @@ impl Lower<'_> {
             ))
         } else {
             let values = self.args(args)?;
-            let function = self
-                .functions
-                .get(n.text.as_str())
-                .ok_or_else(|| unsupported(n.span, &n.text))?;
+            let function = self.task_function(n)?;
             Ok(format!("await {function}($ctx, {values})"))
         }
     }
@@ -368,7 +421,25 @@ impl Lower<'_> {
                 site(span)
             ));
         }
-        if matches!(ty, Some(Ty::Param(_) | Ty::Numeric(_) | Ty::Narrow(_))) {
+        if matches!(ty, Some(Ty::Numeric(_) | Ty::Shape(..))) {
+            if let Some(factor) = op.strip_prefix("in_").and_then(si_factor) {
+                return Ok(format!("({v}.value / {factor:?})"));
+            }
+            return match op {
+                "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
+                | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"
+                | "tanh" | "stop_gradient" => Ok(format!(
+                    "scientificMethod({v}, {}, [{args}], {})",
+                    quote(op),
+                    site(span)
+                )),
+                _ => Err(unsupported(name.span, format!("method '{op}'"))),
+            };
+        }
+        if let Some(dtype) = Dtype::conversion(op) {
+            return Ok(format!("rounded('{dtype:?}', {v})"));
+        }
+        if matches!(ty, Some(Ty::Param(_))) {
             return Err(unsupported(name.span, format!("method '{op}'")));
         }
         if let Some(target) = Width::conversion(op) {
@@ -387,12 +458,19 @@ impl Lower<'_> {
             | "count" | "position" | "filter_map" | "find" | "reduce" | "try_fold" | "sorted"
             | "lines" | "join_path" | "parent" | "file_name" | "to_fixed" | "starts_with"
             | "ends_with" | "unwrap_or" | "is_none" | "is_some" | "is_ok" | "is_err" | "ok_or"
-            | "map_err" => Ok(format!(
+            | "map_err" | "stop_gradient" | "coordinates" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
             )),
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
+        }
+    }
+
+    fn round(&self, span: Span, code: String) -> String {
+        match self.checked.type_at(span) {
+            Some(Ty::Narrow(dtype)) => format!("rounded('{dtype:?}', {code})"),
+            _ => code,
         }
     }
 
@@ -405,12 +483,21 @@ impl Lower<'_> {
         let s = e.span;
         let pos = site(s);
         let code = match &e.kind {
-            Construct(..) => return Err(unsupported(s, "scientific numeric types")),
+            Construct(spec, input, csv) => {
+                let spec = bindings::scientific(spec, s)?;
+                let v = self.expr(input)?;
+                format!("construct({spec}, {v}, {csv}, {pos})")
+            }
             Lit(l) => return literal(l, s),
             Var(n) => {
                 let name = n.text.as_str();
-                if let Some(id) = self.locals.get(name).or_else(|| self.functions.get(name)) {
-                    id.clone()
+                if let Some(id) = self
+                    .locals
+                    .get(name)
+                    .cloned()
+                    .or_else(|| self.reference(name))
+                {
+                    id
                 } else if matches!(name, "Int.MAX" | "I64.MAX") {
                     return Ok(format!("{}n", i64::MAX));
                 } else if matches!(name, "Int.MIN" | "I64.MIN") {
@@ -436,7 +523,7 @@ impl Lower<'_> {
                 let tag = name.rsplit('.').next().unwrap();
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
-                } else if let Some(id) = self.functions.get(name) {
+                } else if let Some(id) = self.reference(name) {
                     format!("{id}($ctx, {a})")
                 } else if self.variants.contains_key(tag) {
                     format!("variant({}, [{a}], {pos})", quote(tag))
@@ -451,6 +538,11 @@ impl Lower<'_> {
                         "Ai.quantize_i8" | "Ai.logits" | "Ai.logits_i8" => {
                             self.inference = true;
                             format!("localInference({}, [{a}], {pos})", quote(name))
+                        }
+                        "Bytes.utf8" | "Bytes.from_utf8" | "Bytes.hex" | "Bytes.from_hex"
+                        | "Bytes.base64" | "Bytes.from_base64" => {
+                            self.bytes = true;
+                            format!("byteMethod({}, {a}, {pos})", quote(name))
                         }
                         "Map.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" => format!("aggregate(new Set(), [], {pos})"),
@@ -505,6 +597,11 @@ impl Lower<'_> {
                 )
             }
             Field(v, n) => format!("{}.fields[{}]", self.expr(v)?, quote(&n.text)),
+            Unary(op, v) if op == "yield" => {
+                let value = self.expr(v)?;
+                self.module.line(s, format!("yield {value};"));
+                return Ok("undefined".into());
+            }
             Unary(op, v) if op == "await" => self.task(v)?,
             Unary(op, v) if op == "!" => format!("!{}", self.expr(v)?),
             Unary(op, v) if op == "-" => format!(
@@ -529,14 +626,62 @@ impl Lower<'_> {
                 let left = self.expr(l)?;
                 let right = self.expr(r)?;
                 let bits = width(self.checked.type_at(l.span));
-                format!("binary({left}, {}, {right}, {bits}, {pos})", quote(op))
+                let unit =
+                    if let Some(Ty::Numeric(Numeric::Quantity(unit))) = self.checked.type_at(s) {
+                        format!(", {}", quote(&unit.to_string()))
+                    } else {
+                        String::new()
+                    };
+                self.round(
+                    s,
+                    format!(
+                        "binary({left}, {}, {right}, {bits}, {pos}{unit})",
+                        quote(op)
+                    ),
+                )
             }
             Block(stmts, tail) => {
                 let saved = self.locals.clone();
+                let mut cleanups = vec![];
+                let result = self.fresh();
                 for st in stmts {
-                    self.statement(st)?;
+                    if let Statement::Discard(Expr {
+                        kind: Unary(op, body),
+                        ..
+                    }) = st
+                        && op == "defer"
+                    {
+                        if cleanups.is_empty() {
+                            self.module.line(s, format!("let {result};"));
+                        }
+                        let trap = self.fresh();
+                        self.module
+                            .line(body.span, format!("let {trap} = false; try {{"));
+                        cleanups.push((body, self.locals.clone(), trap));
+                    } else {
+                        self.statement(st)?;
+                    }
                 }
-                let result = self.optional(tail.as_deref())?;
+                let value = self.optional(tail.as_deref())?;
+                if cleanups.is_empty() {
+                    self.locals = saved;
+                    return Ok(value);
+                }
+                self.module.line(s, format!("{result} = {value};"));
+                // finally also runs on return, break and IteratorClose.
+                // Preserve the original trap if a cleanup fails as well.
+                for (body, scope, trap) in cleanups.into_iter().rev() {
+                    self.locals = scope;
+                    self.module.line(
+                        body.span,
+                        format!("}} catch (e) {{ {trap} = true; throw e; }} finally {{ try {{"),
+                    );
+                    self.expr(body)?;
+                    self.module.line(
+                        body.span,
+                        format!("}} catch (e) {{ if (!{trap}) throw e; }} }}"),
+                    );
+                }
                 self.locals = saved;
                 return Ok(result);
             }

@@ -1,0 +1,165 @@
+// Match Dtype::round, including ties at the subnormal boundary. F16 and
+// BF16 are rounded once, directly from the original binary64 value.
+function rounded(dtype, x) {
+  if (dtype === "F64" || !Number.isFinite(x)) return x;
+  if (dtype === "F32") return Math.fround(x);
+  const [fraction, limit] = dtype === "F16" ? [10, 15] : [7, 127];
+  const exponent = Number((floatBits(x) >> 52n) & 2047n) - 1023;
+  const unit = 2 ** (Math.max(exponent, 1 - limit) - fraction);
+  const scaled = Math.abs(x) / unit;
+  const floor = Math.floor(scaled);
+  const nearest = scaled - floor === 0.5 ? floor + floor % 2 : Math.round(scaled);
+  const result = nearest * unit;
+  return Math.sign(x) * (result >= 2 ** (limit + 1) ? Infinity : result);
+}
+
+function elementCount(shape) {
+  return shape.reduce((a, b) => a * b, 1);
+}
+function tensor(dtype, shape, values) {
+  return { dtype, shape, data: dtype === "F64" ? values : values.map(x => rounded(dtype, x)) };
+}
+function construct([kind, dtype, shape], input, csv, span) {
+  if (kind === "quantity") return { unit: dtype, value: input };
+  const count = elementCount(shape);
+  if (!csv) {
+    if (input.length !== count) fail(span, "SHK-R008", "tensor element count mismatch");
+    return tensor(dtype, shape, input);
+  }
+  const values = [];
+  const bad = message => variant("Err", [message], span);
+  for (const row of method(null, input, "lines", [], 0, span)) {
+    let cols = 0;
+    for (const field of row.split(",")) {
+      const cell = method(null, field, "trim", [], 0, span);
+      if (/^[+-]?(?:nan|inf(?:inity)?)$/iu.test(cell)) return bad("non-finite numeric cell");
+      if (!/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/u.test(cell))
+        return bad("invalid numeric cell");
+      const x = Number(cell);
+      if (!Number.isFinite(rounded(dtype, x))) return bad("non-finite numeric cell");
+      if (++cols > shape[1]) return bad("wrong column count");
+      values.push(x);
+    }
+    if (cols !== shape[1]) return bad("wrong column count");
+    if (values.length > count) return bad("wrong row count");
+  }
+  if (values.length !== count) return bad("wrong row count");
+  return variant("Ok", [tensor(dtype, shape, values)], span);
+}
+
+function displayTensor({dtype, shape, data}) {
+  // Tensor display uses Rust's Debug form of individual F64 elements.
+  const debug = x => {
+    const size = Math.abs(x);
+    if (Number.isFinite(x) && size && (size < 1e-4 || size >= 1e16))
+      return x.toExponential().replace("e+", "e");
+    return numberText(x) + (Number.isInteger(x) ? ".0" : "");
+  };
+  return "Tensor[" + [dtype, ...shape].join(", ") + "] [" + data.map(debug).join(", ") + "]";
+}
+
+function scientificBinary(a, op, b, unit) {
+  // The checker has already computed the normalized dimension of products.
+  const v = typeof a === "number" ? b : a;
+  const other = v === a ? b : a;
+  if (v.dtype)
+    return tensor(v.dtype, v.shape, v.data.map((x, i) => binary(x, op, other.data?.[i] ?? other)));
+  return { unit: unit ?? v.unit, value: binary(v.value, op, other.value ?? other) };
+}
+function scientificMethod(v, op, [a], span) {
+  if (op === "value") return v.value;
+  if (op === "abs") return { unit: v.unit, value: Math.abs(v.value) };
+  const {dtype, shape, data} = v;
+  if (op === "is_finite") return data ? data.every(Number.isFinite) : Number.isFinite(v.value);
+  const [m, k] = shape;
+  switch (op) {
+    case "shape": return array(shape.map(BigInt), span);
+    case "data": return array(data.slice(), span);
+    case "stop_gradient": return v;
+    case "sum": case "mean": {
+      const sum = data.reduce((x, y) => x + y, -0);
+      return op === "sum" ? sum : sum / data.length;
+    }
+    case "relu": return tensor(dtype, shape, data.map(x => x <= 0 ? 0 : x));
+    case "tanh": return tensor(dtype, shape, data.map(Math.tanh));
+    case "add_bias": return tensor(dtype, shape, data.map((x, i) => x + a.data[i % k]));
+    case "to_csv": {
+      const rows = [];
+      for (let i = 0; i < data.length; i += k)
+        rows.push(data.slice(i, i + k).map(numberText).join(","));
+      return rows.join("\n");
+    }
+    case "transpose":
+      return tensor(dtype, [k, m], data.map((_, i) => data[(i % m) * k + Math.floor(i / m)]));
+    case "matmul": {
+      const n = a.shape[1];
+      if (m * n > 1048576) fail(span, "SHK-T009", "expected 1–8 positive dimensions and at most 1048576 elements");
+      const out = Array(m * n).fill(0);
+      for (let i = 0; i < m; i++)
+        for (let t = 0; t < k; t++)
+          for (let j = 0; j < n; j++) out[i * n + j] += data[i * k + t] * a.data[t * n + j];
+      return tensor(dtype, [m, n], out);
+    }
+    case "solve": case "least_squares": return solve(v, a, span);
+    default: throw new Error("invalid scientific method");
+  }
+}
+
+// Column-pivoted Householder QR with the same rank test and order of
+// operations as the interpreter. Work on copies of the two inputs.
+function solve({dtype, shape: [m, n], data}, rhs, span) {
+  const nonfinite = () => variant("Err", ["non-finite linear system or solution"], span);
+  const deficient = () => variant("Err", ["rank-deficient linear system"], span);
+  if (!data.every(Number.isFinite) || !rhs.data.every(Number.isFinite)) return nonfinite();
+  const max = data.reduce((x, y) => Math.max(x, Math.abs(y)), 0);
+  if (max === 0) return deficient();
+  const scale = max < 2 ** -768 ? 2 ** 256 : max > 2 ** 768 ? 2 ** -256 : 1;
+  const columns = xs => Array.from({length: xs.length / m}, (_, j) =>
+    Array.from({length: m}, (_, i) => xs[i * (xs.length / m) + j] * scale));
+  const a = columns(data), b = columns(rhs.data);
+  if (!b.every(col => col.every(Number.isFinite))) return nonfinite();
+  const order = a.map((_, i) => i);
+  const epsilon = {F16: 2 ** -10, BF16: 2 ** -7, F32: 2 ** -23, F64: Number.EPSILON}[dtype];
+  let largest;
+  for (let k = 0; k < n; k++) {
+    let best = k, size = 0;
+    for (let j = k; j < n; j++) {
+      const col = a[j];
+      let peak = 0, sum = 0;
+      for (let i = k; i < m; i++) peak = Math.max(peak, Math.abs(col[i]));
+      if (peak === 0) continue;
+      for (let i = k; i < m; i++) sum += (col[i] / peak) ** 2;
+      const length = peak * Math.sqrt(sum);
+      if (!Number.isFinite(length)) return nonfinite();
+      if (length > size) { size = length; best = j; }
+    }
+    if (k === 0) largest = size;
+    if (!size || size / largest <= epsilon * m) return deficient();
+    [a[k], a[best]] = [a[best], a[k]];
+    [order[k], order[best]] = [order[best], order[k]];
+    const x = a[k], sign = x[k] < 0 || Object.is(x[k], -0) ? -1 : 1;
+    const c = Math.abs(x[k]) / size;
+    x[k] = -sign * size;
+    for (let i = k + 1; i < m; i++) x[i] = (x[i] / size) * sign / (1 + c);
+    const reflect = y => {
+      let dot = -0;
+      for (let i = k + 1; i < m; i++) dot += x[i] * y[i];
+      const next = -c * y[k] - (1 + c) * dot;
+      for (let i = k + 1; i < m; i++) y[i] = (y[i] - x[i] * y[k]) + x[i] * next;
+      y[k] = next;
+    };
+    for (let j = k + 1; j < n; j++) reflect(a[j]);
+    b.forEach(reflect);
+  }
+  const out = Array(n * b.length);
+  for (let j = 0; j < b.length; j++) {
+    for (let i = n - 1; i >= 0; i--) {
+      let y = b[j][i];
+      for (let t = i + 1; t < n; t++) y -= a[t][i] * out[order[t] * b.length + j];
+      const value = y / a[i][i];
+      if (!Number.isFinite(rounded(dtype, value))) return nonfinite();
+      out[order[i] * b.length + j] = value;
+    }
+  }
+  return variant("Ok", [tensor(dtype, [n, ...rhs.shape.slice(1)], out)], span);
+}

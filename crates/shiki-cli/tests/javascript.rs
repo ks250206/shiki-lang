@@ -113,8 +113,8 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
     for source in [
         "pub fn id[T](x: T) -> T { x }",
         "pub fn samples(x: Map[Int, Int]) -> Int { x.len() }",
-        "fn main() { let x = Tensor[F64, 2]([1.0,2.0]); }",
-        "async fn main() effects { Async, FileSystem } { let text = await Fs.read_text(\"secret\"); }",
+        "fn main() { let x = Complex(1.0,2.0); }",
+        "async fn main() effects { Async, Network } { let x = await Tcp.exchange(\"127.0.0.1:9\", \"\"); }",
         "async fn main() effects { Async } { let t = await Task.timeout(10, main()); }",
         "pub fn then() { }",
     ] {
@@ -211,6 +211,9 @@ fn compare_execution_and_trap_spans() {
         "effects",
         "gpu_inference",
         "iterators",
+        "generator",
+        "science",
+        "numerics",
         "traits",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
@@ -667,4 +670,274 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
         .replace("TERMINAL", terminal);
         compare(&src, None);
     }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn reusable_generator_science_and_standard_modules() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("math.shiki"), r#"import std.bytes
+import std.http
+
+pub generator fn sequence(limit: Int) -> Iterator[Int] requires limit > 0
+{
+  for i in 0..<limit {
+    if i % 2 == 0 { yield i }
+  }
+  assert false
+}
+pub fn distance(v: Quantity[F64, MeterPerSecond], t: Quantity[F64, Second]) -> Quantity[F64, Meter] { v * t }
+pub fn product(a: Tensor[F32, 2, 3]) -> Tensor[F32, 2, 2] { a.matmul(a.transpose()) }
+pub fn first(xs: Iterator[Int]) -> Option[Int] { xs.first() }
+
+fn main() effects {Console} {
+  let s = sequence(9)
+  println(s.take(2).collect())
+  println(first(s))
+  let v = Quantity[F64, MeterPerSecond].from_kilo(1.0)
+  println(distance(v, Quantity[F64,Second](0.5)))
+  println([v,v].coordinates())
+  println((-v).abs().in_milli())
+  let a = Tensor[F32,2,3]([1.0,2.0,3.0,4.0,5.0,6.0])
+  println(product(a))
+  println(a.add_bias(Tensor[F32,3]([-1.0,0.0,1.0])).relu().sum())
+  println(product(a).solve(Tensor[F32,2]([4.0,6.0])))
+  println(a.transpose().least_squares(Tensor[F32,3]([4.0,6.0,1.0])))
+  println(Tensor[F16,2]([1.0022, 0.000001]))
+  println(Tensor[BF16,2]([1.0022, 0.000001]))
+  println(1.1.to_f16() + 1.0.to_f16())
+  println((1.0.to_bf16() - 1.0.to_bf16()).to_f64())
+  println(bytes.from_base64("QUJE"))
+  println(bytes.from_utf8([255]))
+  println(http.text(200, "hello").is_ok())
+}
+"#).unwrap();
+    let expected = success(cli(dir, &["run", "math.shiki"]));
+    assert_eq!(
+        success(cli(dir, &["run", "math.shiki", "--target", "js"])),
+        expected
+    );
+    success(cli(
+        dir,
+        &[
+            "build",
+            "math.shiki",
+            "--target",
+            "js",
+            "--bindings",
+            "typescript",
+            "-o",
+            "math",
+        ],
+    ));
+    let types = fs::read_to_string(dir.join("math/index.d.ts")).unwrap();
+    assert!(types.contains("Iterable<bigint>"));
+    assert!(types.contains("readonly shape: readonly [2,3]"));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {sequence, first, distance, product} from "./math/index.js";
+assert.throws(() => sequence(0), {code: "SHK-R004"});
+const xs = sequence(3);
+for (let i = 0; i < 2; i++) {
+  const cursor = xs[Symbol.iterator]();
+  assert.equal(cursor.next().value, 0n);
+  assert.equal(cursor.next().value, 2n);
+  assert.throws(() => cursor.next(), {code: "SHK-R003"});
+}
+assert.deepEqual(first([4,5]), {tag:"Some", value:4n});
+const speed = {unit:"MeterPerSecond", value:4};
+assert.deepEqual(distance(speed, {unit:"Second", value:3}), {unit:"Meter",value:12});
+assert.throws(() => distance(speed, {unit:"Volt",value:3}), TypeError);
+const a = {dtype:"F32",shape:[2,3],data:[1,2,3,4,5,6]};
+assert.deepEqual(product(a), {dtype:"F32",shape:[2,2],data:[14,32,32,77]});
+assert.throws(() => product({...a, dtype:"F64"}), TypeError);
+assert.throws(() => product({...a, shape:[3,2]}), TypeError);
+assert.throws(() => product({...a, data:[1.2]}), TypeError);
+"#,
+    );
+    for source in [
+        "fn main() { let a = Tensor[F64,2]([1.0]) }",
+        "generator fn bad() -> Iterator[Int] { defer { assert false }; yield 1 }\nfn main() { let x = bad().first() }",
+        "fn main() { defer { assert false }; let n = 1 / 0 }",
+    ] {
+        fs::write(dir.join("bad.shiki"), source).unwrap();
+        let run = |target| {
+            cli(
+                dir,
+                &["run", "bad.shiki", "--target", target, "--format=json"],
+            )
+        };
+        let expected = run("interpreter");
+        assert!(!expected.status.success());
+        let actual = run("js");
+        assert_eq!(
+            actual.stderr,
+            expected.stderr,
+            "{}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24"]
+fn filesystem_grants_are_local_to_the_call_and_cannot_follow_symlinks() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir_all(dir.join("policy/input/sub")).unwrap();
+    fs::write(dir.join("policy/input/sub/a"), "あ").unwrap();
+    fs::write(dir.join("secret"), "secret").unwrap();
+    std::os::unix::fs::symlink("../..", dir.join("policy/input/out")).unwrap();
+    std::os::unix::fs::symlink("../../secret", dir.join("policy/input/link")).unwrap();
+    fs::write(dir.join("policy/host.json"), r#"{"read_root":"input"}"#).unwrap();
+    fs::write(
+        dir.join("files.shiki"),
+        r#"
+pub async fn read(path: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.read_text(path)
+}
+pub async fn save(path: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_text(path, "new")
+}
+async fn main() effects { Async, FileSystem, Console } {
+  println(await Task.join(read("sub/a"), read("../secret")))
+  println(await Fs.read_bytes("sub/a"))
+  println(await Fs.list("sub"))
+  println(await Fs.write_bytes("b", [0,255]))
+  println(await Fs.create_dir("dir"))
+  println(await Cli.args())
+}
+"#,
+    )
+    .unwrap();
+    for policy in [false, true] {
+        let run = |target| {
+            let mut args = vec!["run", "files.shiki", "--target", target];
+            if policy {
+                args.extend(["--policy", "policy/host.json"]);
+            }
+            args.extend(["--", "--policy", "host.json"]);
+            success(cli(dir, &args))
+        };
+        let expected = run("interpreter");
+        assert_eq!(run("js"), expected);
+    }
+    success(cli(
+        dir,
+        &["build", "files.shiki", "--target", "js", "-o", "files.mjs"],
+    ));
+    let out = success(
+        Command::new("node")
+            .current_dir(dir)
+            .args(["files.mjs", "--policy", "policy/host.json", "--", "abc"])
+            .output()
+            .unwrap(),
+    );
+    assert!(out.contains("Ok(あ)"));
+    assert!(out.contains("Ok([abc])"));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {read, save} from "./files.mjs";
+const readOnly = { read_root: "policy/input" }, write = { create_root: "policy/input" };
+const [a,b] = await Promise.all([read("sub/a",readOnly),read("sub/a")]);
+assert.deepEqual(a, {tag:"Ok",value:"あ"});
+assert.equal(b.tag,"Err");
+for (const p of ["../secret", "/etc/passwd", "link", "out/secret"]) {
+  assert.equal((await read(p,readOnly)).tag,"Err");
+}
+assert.equal((await read("sub/a",write)).tag,"Err");
+assert.equal((await save("new",readOnly)).tag,"Err");
+assert.equal((await save("out/escaped",write)).tag,"Err");
+assert.equal((await save("sub/new",write)).tag,"Ok");
+assert.equal((await save("sub/new",write)).tag,"Err");
+assert.equal((await read("sub/new",readOnly)).value,"new");
+"#,
+    );
+    assert!(!dir.join("escaped").exists());
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn fetch_checks_the_socket_before_io_and_does_not_follow_redirects() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("get.shiki"), r#"
+pub async fn get(address: String, path: String) -> Result[String,String] effects { Async, Network } {
+  await Http.get(address, path)
+}
+"#).unwrap();
+    success(cli(
+        dir,
+        &["build", "get.shiki", "--target", "js", "-o", "get.mjs"],
+    ));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import {get} from "./get.mjs";
+const seen = [];
+const server = createServer((req,res) => {
+  seen.push(req.url);
+  if (req.url === "/redirect") res.writeHead(302,{Location:"/escaped"});
+  res.end(req.url === "/large" ? "a".repeat(65537) : "今");
+});
+await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
+try {
+  const addr = "127.0.0.1:" + server.address().port;
+  const options = {network:[addr]};
+  assert.deepEqual(await get(addr, "/"), {tag:"Err",error:"permission denied: Http.get"});
+  assert.equal((await get(addr, "/", {network:["127.0.0.1:1"]})).tag,"Err");
+  assert.equal((await get(addr, "//other", options)).tag,"Err");
+  assert.equal((await get("localhost:80", "/", options)).tag,"Err");
+  await assert.rejects(get(addr,"/",{network:["localhost:80"]}), TypeError);
+  assert.deepEqual(await get(addr, "/ok", options), {tag:"Ok",value:"今"});
+  assert.deepEqual(await get(addr, "/redirect", options), {tag:"Err",error:"HTTP 302"});
+  assert.deepEqual(await get(addr, "/large", options), {tag:"Err",error:"invalid or oversized HTTP body"});
+  assert.deepEqual(seen,["/ok","/redirect","/large"]);
+} finally { server.close(); }
+"#,
+    );
+}
+
+#[test]
+fn imported_helpers_only_require_the_host_operations_they_use() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("helpers.shiki"),
+        r#"
+pub fn increment(n: Int) -> Int { plus(n) }
+fn plus(n: Int) -> Int { n + 1 }
+pub async fn other() -> Result[String,String] effects { Async, Network } {
+  await Tcp.exchange("127.0.0.1:1", "")
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        "import helpers\nfn main() effects { Console } {println(helpers.increment(1))}",
+    )
+    .unwrap();
+    success(cli(dir, &["build", "main.shiki", "--target", "js"]));
+    fs::write(dir.join("main.shiki"),"import helpers\nasync fn main() effects { Async, Network } {let result = await helpers.other()}").unwrap();
+    let out = cli(
+        dir,
+        &["build", "main.shiki", "--target", "js", "--format=json"],
+    );
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "SHK-B001", "{diag}");
+    assert!(
+        diag["span"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("helpers.shiki")
+    );
 }

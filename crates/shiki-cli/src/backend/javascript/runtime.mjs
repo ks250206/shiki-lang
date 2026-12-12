@@ -4,7 +4,7 @@ function fail(span, code, message) {
 }
 function enter(parent, span) {
   if (parent.depth >= 512) fail(span, "SHK-R005", "call depth limit exceeded");
-  return { parent, depth: parent.depth + 1, emit: parent.emit, workers: parent.workers };
+  return { parent, depth: parent.depth + 1, emit: parent.emit, workers: parent.workers, host: parent.host };
 }
 function decrease(value, previous, span) {
   if (value < 0n || (previous !== undefined && value >= previous))
@@ -89,6 +89,8 @@ function compare(a, b) {
 }
 function equal(a, b) {
   if (typeof a !== "object") return a === b;
+  if (a.unit !== undefined) return a.unit === b.unit && a.value === b.value;
+  if (a.dtype) return a.dtype === b.dtype && equal(a.shape, b.shape) && equal(a.data, b.data);
   if (a instanceof Map || a instanceof Set) {
     if (a.size !== b.size) return false;
     for (const key of a.keys()) {
@@ -122,6 +124,8 @@ function display(value) {
     return (map ? "Map{" : "Set{") + iterable(value).map(k =>
       display(k) + (map ? ": " + display(value.get(k)) : "")).join(", ") + "}";
   }
+  if (value.unit !== undefined) return numberText(value.value) + " " + value.unit;
+  if (value.dtype) return displayTensor(value);
   if (value.tag) {
     const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);
     return name + (value.fields.length ? "(" + value.fields.map(display).join(", ") + ")" : "");
@@ -166,11 +170,13 @@ function integer(a, op, b, bits) {
   return wrap(value, bits) === value ? value : null;
 }
 function negate(value, bits, span) {
+  if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
 }
-function binary(a, op, b, bits, span) {
+function binary(a, op, b, bits, span, unit) {
   if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
+  if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") return { [depth]: 1, *[Symbol.iterator]() {
     for (let i = a; op === "..<" ? i < b : i <= b; ++i) yield i;
   }};
@@ -260,6 +266,9 @@ function method(ctx, v, op, args, bits, span) {
       if (typeof v !== "string") return Number(v); // explicit Shiki conversion
       return /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/u.test(v) && Number.isFinite(Number(v))
         ? some(Number(v)) : none();
+    case "coordinates":
+      return variant("@tuple", [v[0]?.unit ?? "", array(v.map(x => x.value ?? x), span)], span);
+    case "stop_gradient": return v;
     case "to_string": return display(v);
     case "is_finite": return Number.isFinite(v);
     case "to_fixed": return Number.isFinite(v) && a >= 0n && a <= 18n ? some(fixed(v, a)) : none();
@@ -391,12 +400,24 @@ function fromJS(type, value) {
   switch (kind) {
     case "Unit": if (value === undefined) return; break;
     case "Bool": if (typeof value === "boolean") return value; break;
-    case "F64": if (typeof value === "number") return value; break;
+    case "F64": case "F32": case "F16": case "BF16":
+      if (typeof value === "number") return rounded(kind, value);
+      break;
     case "Char": case "String":
       if (typeof value === "string" && !/[\uD800-\uDFFF]/u.test(value) &&
           (kind === "String" || Array.from(value).length === 1)) return value;
       break;
-    case "array":
+    case "quantity":
+      if (value?.unit === type[1]) return { unit: type[1], value: fromJS("F64", value.value) };
+      break;
+    case "tensor": {
+      const shape = value?.shape, data = value?.data;
+      if (value?.dtype === type[1] && Array.isArray(shape) && equal(type[2], shape) &&
+          Array.isArray(data) && data.length === elementCount(type[2]))
+        return construct(type, Array.from({length: data.length}, (_, i) => fromJS("F64", data[i])), false, "argument");
+      break;
+    }
+    case "iterator": case "array":
       if (Array.isArray(value))
         return array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
       break;
@@ -424,6 +445,11 @@ function fromJS(type, value) {
 function toJS(type, value) {
   if (!Array.isArray(type)) return value;
   switch (type[0]) {
+    case "quantity": return { unit: value.unit, value: value.value };
+    case "tensor": return { dtype: value.dtype, shape: value.shape.slice(), data: value.data.slice() };
+    case "iterator": return { *[Symbol.iterator]() {
+      for (const item of iterable(value, root())) yield toJS(type[1], item);
+    }};
     case "array": return value.map(x => toJS(type[1], x));
     case "tuple": return type[1].map((t,i) => toJS(t, value.fields[i]));
     case "option": case "result":
@@ -433,11 +459,16 @@ function toJS(type, value) {
     case "function": return expose(value, type.slice(1), false);
   }
 }
-function expose(fn, [params, result], asynchronous) {
-  function call(args) {
+function expose(fn, [params, result], asynchronous, host = false) {
+  function call(args, ctx = root()) {
     if (args.length !== params.length) throw new TypeError("expected " + params.length + " arguments");
-    return fn(root(), ...params.map((t, i) => fromJS(t, args[i])));
+    return fn(ctx, ...params.map((t, i) => fromJS(t, args[i])));
   }
-  if (asynchronous) return async (...args) => toJS(result, await call(await Promise.all(args)));
+  if (asynchronous) return async (...args) => {
+    const options = host && args.length === params.length + 1 ? args.pop() : undefined;
+    const values = await Promise.all(args);
+    if (options === undefined) return toJS(result, await call(values));
+    return withHost(options, async ctx => toJS(result, await call(values, ctx)));
+  };
   return (...args) => toJS(result, call(args));
 }
