@@ -1780,6 +1780,7 @@ impl<'a> Parser<'a> {
                 && matches!(
                     name.text.as_str(),
                     "Channel"
+                        | "Gc"
                         | "Mutex"
                         | "Semaphore"
                         | "Atomic"

@@ -1,0 +1,4 @@
+// SHK-T001
+async fn invalid(handle: GcWeak) effects { Async } {
+  let _ = await Gc.get(handle)
+}

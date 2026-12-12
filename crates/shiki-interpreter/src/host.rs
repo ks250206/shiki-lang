@@ -1,6 +1,7 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::{codec::Shape, value::Value};
 mod files;
+mod gc;
 mod network;
 mod structured;
 mod sync;
@@ -197,6 +198,7 @@ impl Policy {
     ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
+            _ if name.starts_with("Gc.") => return gc::call(name, a),
             "Clock.now_millis" => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
                 return Ok(int(now.as_millis().try_into()?));

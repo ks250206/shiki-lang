@@ -781,6 +781,40 @@ impl Checker<'_> {
             }
             "Clock.now_millis" | "Clock.monotonic_nanos" => ("Clock", vec![], Int),
             "Task.sleep" => ("Clock", vec![Int], Ty::Unit),
+            "Gc.heap" => ("Async", vec![], Ty::Resource("GcHeap")),
+            "Gc.alloc" => (
+                "Async",
+                vec![Ty::Resource("GcHeap"), Str],
+                Ty::Resource("GcRoot"),
+            ),
+            "Gc.get" => ("Async", vec![Ty::Resource("GcRoot")], Str),
+            "Gc.id" => ("Async", vec![Ty::Resource("GcRoot")], Int),
+            "Gc.link" | "Gc.unlink" => (
+                "Async",
+                vec![Ty::Resource("GcRoot"), Ty::Resource("GcRoot")],
+                Ty::Bool,
+            ),
+            "Gc.child" => (
+                "Async",
+                vec![Ty::Resource("GcRoot"), Int],
+                Ty::Option(Box::new(Ty::Resource("GcRoot"))),
+            ),
+            "Gc.weak" => (
+                "Async",
+                vec![Ty::Resource("GcRoot")],
+                Ty::Resource("GcWeak"),
+            ),
+            "Gc.upgrade" => (
+                "Async",
+                vec![Ty::Resource("GcWeak")],
+                Ty::Option(Box::new(Ty::Resource("GcRoot"))),
+            ),
+            "Gc.collect" => ("Async", vec![Ty::Resource("GcHeap")], Int),
+            "Gc.stats" => (
+                "Async",
+                vec![Ty::Resource("GcHeap")],
+                Ty::Named(TUPLE.into(), vec![Int; 4]),
+            ),
             "Channel.new" => ("Async", vec![Int], Ty::Resource("Channel")),
             "Channel.send" => ("Async", vec![Ty::Resource("Channel"), Str], Ty::Unit),
             "Channel.recv" => (

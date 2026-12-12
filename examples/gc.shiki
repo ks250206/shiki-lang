@@ -1,0 +1,33 @@
+struct Sample {
+  label: String
+  count: Int
+}
+
+async fn attach(heap: GcHeap, head: GcRoot) -> Result[GcWeak, String] effects { Async } {
+  let text = Json.encode(Sample { label: "batch", count: 42 })?
+  let a = (await Gc.alloc(heap, text))?
+  let b = (await Gc.alloc(heap, "index"))?
+  (await Gc.link(a, b))?
+  (await Gc.link(b, a))?
+  (await Gc.link(head, a))?
+  await Gc.weak(a)
+}
+
+async fn detach(head: GcRoot) -> Result[Sample, String] effects { Async } {
+  let a = (await Gc.child(head, 0))?.ok_or("missing sample")?
+  (await Gc.unlink(head, a))?
+  Json.decode((await Gc.get(a))?)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let heap = (await Gc.heap())?
+  let head = (await Gc.alloc(heap, "head"))?
+  let weak = (await attach(heap, head))?
+  assert (await Gc.collect(heap))? == 0
+  let sample = (await detach(head))?
+  println((sample.label, sample.count))
+  println((await Gc.collect(heap))?)
+  assert (await Gc.upgrade(weak))?.is_none()
+  println((await Gc.stats(heap))?)
+  Ok(())
+}
