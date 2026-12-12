@@ -595,23 +595,30 @@ impl Vm<'_> {
                     env.last_mut().unwrap().insert(name.text.clone(), v);
                 }
             }
+            Statement::Assign(name, None, op, value)
+                if op == "=" && self.grow_in_place(name, value, env)? => {}
             Statement::Assign(name, index, op, value) => {
                 let index = if let Some(i) = index {
                     Some((self.expr(i, env)?.integer(), i.span))
                 } else {
                     None
                 };
-                let old = lookup(env, name);
-                let old = if let Some((i, span)) = index {
-                    old.at(i, span)?
+                // A plain `=` never reads the old value; cloning it would keep a
+                // second reference alive and force copy-on-write in the RHS.
+                let old = if op == "=" && index.is_none() {
+                    None
                 } else {
-                    old.clone()
+                    let slot = lookup(env, name);
+                    Some(if let Some((i, span)) = index {
+                        slot.at(i, span)?
+                    } else {
+                        slot.clone()
+                    })
                 };
                 let rhs = self.expr(value, env)?;
-                let new = if op == "=" {
-                    rhs
-                } else {
-                    old.binary(&op[..1], rhs, name.span)?
+                let new = match old {
+                    Some(old) if op != "=" => old.binary(&op[..1], rhs, name.span)?,
+                    _ => rhs,
                 };
                 let slot = lookup(env, name);
                 if let Some((i, span)) = index {
@@ -654,6 +661,20 @@ impl Vm<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `xs = xs.push(v)` and friends grow the variable's own storage instead
+    /// of copying the whole array per call (see [`self_growth`]).
+    fn grow_in_place(&mut self, name: &Name, value: &Expr, env: &mut Env) -> Result<bool, Exit> {
+        let Some((op, arg)) = self_growth(name, value) else {
+            return Ok(false);
+        };
+        if !matches!(lookup(env, name), Value::Array(..)) {
+            return Ok(false);
+        }
+        let arg = self.expr(arg, env)?;
+        lookup(env, name).grow_in_place(op, arg, value.span)?;
+        Ok(true)
     }
 
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
@@ -1081,5 +1102,45 @@ impl Session {
         self.scope = env.remove(0);
         self.inputs.push(input.to_owned());
         Ok((result != UNIT).then(|| result.to_string()))
+    }
+}
+
+/// Recognize `name = name.push(arg)` (or concat/extend). The argument is then
+/// evaluated before the receiver, which is unobservable because only
+/// expressions that cannot assign to a local are accepted.
+pub(crate) fn self_growth<'a>(name: &Name, value: &'a Expr) -> Option<(&'static str, &'a Expr)> {
+    let ExprKind::Method(base, method, args) = &value.kind else {
+        return None;
+    };
+    let op = match method.text.as_str() {
+        "push" => "push",
+        "concat" => "concat",
+        "extend" => "extend",
+        _ => return None,
+    };
+    (args.len() == 1
+        && matches!(&base.kind, ExprKind::Var(v) if v.text == name.text)
+        && cannot_assign(&args[0]))
+    .then_some((op, &args[0]))
+}
+
+/// Expressions that cannot change a local variable while they are evaluated:
+/// no blocks, branches or loops (closures cannot capture mutable locals).
+fn cannot_assign(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Closure(_) | ExprKind::Continue => true,
+        ExprKind::Call(_, args) | ExprKind::Array(args) => args.iter().all(cannot_assign),
+        ExprKind::Apply(f, args) | ExprKind::Method(f, _, args) => {
+            cannot_assign(f) && args.iter().all(cannot_assign)
+        }
+        ExprKind::Struct(_, fields) | ExprKind::Validated(_, fields) => {
+            fields.iter().all(|(_, v)| cannot_assign(v))
+        }
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => cannot_assign(a) && cannot_assign(b),
+        ExprKind::Field(a, _)
+        | ExprKind::Unary(_, a)
+        | ExprKind::Construct(_, a, _)
+        | ExprKind::Try(a) => cannot_assign(a),
+        _ => false,
     }
 }
