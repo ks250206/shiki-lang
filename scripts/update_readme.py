@@ -11,8 +11,10 @@ if len(features) != len(criteria) or {row[0] for row in features} != criteria.ke
 
 
 def render(path, japanese):
-    header = ("機能 | 状態 | 利用できる範囲 | 検証済みの内容 / 残る課題" if japanese else
-              "Feature | Status | Available scope | Verified behavior / remaining work")
+    header = ("機能 | 状態 | 利用できる範囲 | 検証済みの内容" if japanese else
+              "Feature | Status | Available scope | Verified behavior")
+    if any(status == "partial" for _, status, _ in features):
+        header += " / 残る課題" if japanese else " / remaining work"
     rows = [f"| {header} |", "| --- | --- | --- | --- |"]
     for name, status, scope in features:
         entry = criteria[name]

@@ -62,14 +62,14 @@ cargo install --locked --path crates/shiki-cli
 各項目の対象は [Edition 2026](specification/edition-2026.md) と[個別の設計記録](specification/)で定めます。機能名から検査コードを開けます。
 
 - `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
-- `partial` でも記載した範囲は使えます。右端に対応済みとするために残る課題を示します。[判定基準](specification/support.json)は実装・試験とともにレビューし、CI の成功だけで自動昇格させません。
+- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.18.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.18.0-dev.json) に対象のハッシュを記録しています。
 
 <!-- capabilities:start -->
-| 機能 | 状態 | 利用できる範囲 | 検証済みの内容 / 残る課題 |
+| 機能 | 状態 | 利用できる範囲 | 検証済みの内容 |
 | --- | --- | --- | --- |
 | [構文解析](crates/shiki-syntax/tests/parser.rs) | `supported` | 無損失CST・Unicode識別子・バイト位置・構文エラーからの復帰 | 複数のエラー後も原文と位置を保持 |
 | [型](crates/shiki-interpreter/tests/precision.rs) | `supported` | 局所型推論・符号ありとなしの8〜128ビット整数・F16・BF16・F32・F64 | 整数の境界・丸め・明示的な変換を検査 |
-| [Edition 2026](crates/shiki-cli/tests/compatibility.rs) | `partial` | 規範文法・組み込みAPI・互換性検査・旧版の移行 | リリースに向けた独立レビューを終える |
+| [Edition 2026](scripts/edition_review.py) | `supported` | 規範文法・標準API・CLI・ABI 3とv0.9／v1.0開発版からの移行 | 実装に参加していないAIがLinuxとWASIで互換性122件を検査 |
 | [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode文字とバイト数・行・結合・相対パス・数値変換・検査付き整数演算 | Unicodeとオーバーフローの結果を独立計算と照合 |
 | [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック・分岐・反復・再帰・代入・パイプ・制御移動 | 評価順・早期終了・トラップを検査 |
 | [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否を検査 |

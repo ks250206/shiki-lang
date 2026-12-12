@@ -139,8 +139,8 @@ def smoke(work, version, target):
     abi = json.loads(cli("abi"))
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
-    cli("check", SAMPLES[0])
-    for example in SAMPLES[2:4]:
+    cli("check", "examples/text.shiki")
+    for example in ("examples/stdin.shiki", "examples/files.shiki"):
         cli("check", example)
     (work / "reports").mkdir()
     (work / "files.json").write_text('{"read_root":"examples","create_root":"reports"}', encoding="utf-8")
@@ -201,11 +201,11 @@ def smoke(work, version, target):
             chart["panels"][1]["y"]["label"] == "残差 (Volt)", "wrong plot output")
     notebook = cli("notebook", "examples/plot/notebook.shiki", "--html")
     require("renderNotebook" in notebook and "histogram" in notebook, "missing notebook plot")
-    tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
+    tests = subprocess.run([work / EXE, "test", "examples/factorial.shiki", "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")
     for backend in ("interpreter", "native"):
-        output = cli("run", SAMPLES[0], "--target", backend)
+        output = cli("run", "examples/text.shiki", "--target", backend)
         require(output == "Some(42)\nNone\nNone\n", f"wrong {backend} result")
 
 

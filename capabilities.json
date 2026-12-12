@@ -5,7 +5,7 @@
   "features": [
     ["Frontend", "supported", "Lossless UTF-8 CST, Unicode names, byte spans and diagnostic recovery"],
     ["Types", "supported", "Local inference, Int (I64), signed and unsigned widths from 8 to 128 bits, F16, BF16, F32 and F64"],
-    ["Edition 2026", "partial", "Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration"],
+    ["Edition 2026", "supported", "Core grammar, prelude signatures, CLI and ABI 3 compatibility, lock and artifact migration from v0.9 and v1.0 dev"],
     ["Text and checked arithmetic", "supported", "Unicode scalar access and UTF-8 length, lines, join, relative paths, finite F64 parsing, decimal formatting, checked Int operations and Option/Result methods"],
     ["Expressions", "supported", "Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue"],
     ["Data", "supported", "Structs, positional enums, guarded and nested match, Option, Result, ?"],

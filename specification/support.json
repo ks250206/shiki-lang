@@ -1,7 +1,7 @@
 {
   "Frontend": {"ja": ["構文解析", "無損失CST・Unicode識別子・バイト位置・構文エラーからの復帰"], "test": "crates/shiki-syntax/tests/parser.rs", "verified": ["Preserve source and spans across multiple errors", "複数のエラー後も原文と位置を保持"]},
   "Types": {"ja": ["型", "局所型推論・符号ありとなしの8〜128ビット整数・F16・BF16・F32・F64"], "test": "crates/shiki-interpreter/tests/precision.rs", "verified": ["Check integer limits, rounding and explicit conversions", "整数の境界・丸め・明示的な変換を検査"]},
-  "Edition 2026": {"ja": ["Edition 2026", "規範文法・組み込みAPI・互換性検査・旧版の移行"], "test": "crates/shiki-cli/tests/compatibility.rs", "remaining": ["Complete the independent release review", "リリースに向けた独立レビューを終える"]},
+  "Edition 2026": {"ja": ["Edition 2026", "規範文法・標準API・CLI・ABI 3とv0.9／v1.0開発版からの移行"], "test": "scripts/edition_review.py", "verified": ["Independent AI reviewer ran 122 Linux and WASI compatibility cases", "実装に参加していないAIがLinuxとWASIで互換性122件を検査"]},
   "Text and checked arithmetic": {"ja": ["文字列と検査付き演算", "Unicode文字とバイト数・行・結合・相対パス・数値変換・検査付き整数演算"], "test": "scripts/conformance.py", "verified": ["Check Unicode and overflow results against independent values", "Unicodeとオーバーフローの結果を独立計算と照合"]},
   "Expressions": {"ja": ["式", "ブロック・分岐・反復・再帰・代入・パイプ・制御移動"], "test": "crates/shiki-interpreter/tests/semantics.rs", "verified": ["Check evaluation order, early exits and traps", "評価順・早期終了・トラップを検査"]},
   "Data": {"ja": ["データ型", "構造体・列挙型・ガードと入れ子のmatch・Option・Result・?"], "test": "crates/shiki-interpreter/tests/semantics.rs", "verified": ["Exercise nested matches and reject missing cases", "入れ子の照合と非網羅パターンの拒否を検査"]},

@@ -124,14 +124,14 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 The scope of each row follows [Edition 2026](specification/edition-2026.md) and the [design records](specification/). Select a feature to inspect its tests.
 
 - `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
-- `partial` means the listed subset is available. The last column identifies work still required for support. Each change to these [review criteria](specification/support.json) goes through review with the implementation and tests. Green CI alone never changes a status.
+- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.18.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.18.0-dev.json) identify the exact binaries tested.
 
 <!-- capabilities:start -->
-| Feature | Status | Available scope | Verified behavior / remaining work |
+| Feature | Status | Available scope | Verified behavior |
 | --- | --- | --- | --- |
 | [Frontend](crates/shiki-syntax/tests/parser.rs) | `supported` | Lossless UTF-8 CST, Unicode names, byte spans and diagnostic recovery | Preserve source and spans across multiple errors |
 | [Types](crates/shiki-interpreter/tests/precision.rs) | `supported` | Local inference, Int (I64), signed and unsigned widths from 8 to 128 bits, F16, BF16, F32 and F64 | Check integer limits, rounding and explicit conversions |
-| [Edition 2026](crates/shiki-cli/tests/compatibility.rs) | `partial` | Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration | Complete the independent release review |
+| [Edition 2026](scripts/edition_review.py) | `supported` | Core grammar, prelude signatures, CLI and ABI 3 compatibility, lock and artifact migration from v0.9 and v1.0 dev | Independent AI reviewer ran 122 Linux and WASI compatibility cases |
 | [Text and checked arithmetic](scripts/conformance.py) | `supported` | Unicode scalar access and UTF-8 length, lines, join, relative paths, finite F64 parsing, decimal formatting, checked Int operations and Option/Result methods | Check Unicode and overflow results against independent values |
 | [Expressions](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue | Check evaluation order, early exits and traps |
 | [Data](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Structs, positional enums, guarded and nested match, Option, Result, ? | Exercise nested matches and reject missing cases |
