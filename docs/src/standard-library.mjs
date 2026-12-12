@@ -25,7 +25,7 @@ const descriptions = {
   image: ['images', 'RGB 画像の切り抜き、拡大縮小、畳み込み、PNG と JPEG への変換。'],
   ml: ['classification', '訓練と評価の分割、標準化、回帰と多クラス分類、元の単位の係数、評価指標とモデル保存。'],
   nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD・Adam・AdamW。uniform はシードから再現できる擬似乱数です。'],
-  numeric: ['numerics', 'スプライン補間、シンプソン積分、適応刻みの常微分方程式、多変数の最小化、範囲と固定パラメーターを指定できる非線形最小二乗（curve_fit）と CSR 形式の疎行列積。'],
+  numeric: ['numerics', 'スプライン補間、シンプソン積分、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲と固定パラメーターを指定できる非線形最小二乗（curve_fit）と CSR 形式の疎行列積。'],
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
   stats: ['numerics', '平均・分散・分位点、t 検定、Pearson・Spearman 相関、誤差付きの単回帰と t 分布・正規分布。p 値は両側です。'],
   sparse: ['pde', 'CSR・COO、帯行列、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
