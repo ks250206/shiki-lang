@@ -169,6 +169,7 @@ impl Console {
 
 pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
+    fn check_cancelled(&self, span: Span) -> Result<(), Self::Error>;
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
 
     // The reference interpreter may grow a small worker stack between nested pulls.

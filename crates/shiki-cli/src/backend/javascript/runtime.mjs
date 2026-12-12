@@ -283,6 +283,13 @@ function iterable(value, ctx) {
   if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(compare);
   return value;
 }
+// Match Cursor::poll: only opening a child input adds a level. Stages
+// such as map and step_by share the same cursor, as does a direct reverse.
+function childCursor(ctx, span) {
+  const cursorDepth = (ctx.cursorDepth ?? 0) + 1;
+  if (cursorDepth >= 512) fail(ctx.cursorSite ?? span, "SHK-R005", "iterator depth limit exceeded");
+  return { ...ctx, cursorDepth };
+}
 function invoke(ctx, fn, span, ...args) {
   // Closures report the call site. Named functions check at their definition.
   if (ctx.depth >= 512 && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
@@ -291,7 +298,7 @@ function invoke(ctx, fn, span, ...args) {
 function reduceNumbers(ctx, values, op, bits, dtype, span) {
   const sum = op === "sum";
   let result = bits ? (sum ? 0n : 1n) : (sum ? 0 : 1);
-  for (const item of iterable(values, ctx)) {
+  for (const item of iterable(values, { ...ctx, cursorSite: span })) {
     result = binary(result, sum ? "+" : "*", item, bits, span);
     if (!bits) result = rounded(dtype, result);
   }
@@ -320,13 +327,15 @@ function stableSort(ctx, values, cmp, span) {
 
 function zipIterator(left, right, span) {
   return aggregate({ *iterate(ctx) {
-    const a = iterable(left, ctx)[Symbol.iterator]();
+    if (right.limit === 0n) return;
+    const nested = childCursor(ctx, span);
+    const a = iterable(left, nested)[Symbol.iterator]();
     let b, failure;
     try {
       for (let i = 0n; right.limit === undefined || i < right.limit; i++) {
         const x = a.next();
         if (x.done) return;
-        b ??= iterable(right, ctx)[Symbol.iterator]();
+        b ??= iterable(right, nested)[Symbol.iterator]();
         const y = b.next();
         if (y.done) return;
         yield variant("@tuple", [x.value, y.value], span);
@@ -550,7 +559,9 @@ function method(ctx, v, op, args, bits, span) {
       backward: Array.isArray(v) ? function*() {
         for (let i = v.length; i > 0;) yield v[--i];
       } : undefined,
-      *iterate() {
+      *iterate(ctx) {
+        // Rust implements entries as a zip of ordered keys and values.
+        if (op === "entries" && v.size) childCursor(ctx, span);
         for (const item of iterable(v))
           yield op === "entries" ? variant("@tuple", [item, v.get(item)], span) :
             op === "values" ? v.get(item) : item;
@@ -558,16 +569,15 @@ function method(ctx, v, op, args, bits, span) {
     };
     case "rev": return aggregate({ limit: v.limit, *iterate(ctx) {
       if (v.backward) yield* v.backward(ctx);
-      else yield* [...iterable(v, ctx)].reverse();
+      else yield* [...iterable(v, childCursor(ctx, span))].reverse();
     }}, [v], span);
     case "chain": return aggregate({ *iterate(ctx) {
-      yield* iterable(v, ctx);
-      yield* iterable(a, ctx);
+      const nested = childCursor(ctx, span);
+      yield* iterable(v, nested);
+      yield* iterable(a, nested);
     }}, [v, a], span);
     case "flat_map": return aggregate({ *iterate(ctx) {
-      const level = (ctx.flatDepth ?? 0) + 1;
-      if (level >= 512) fail(ctx.cursorSite ?? span, "SHK-R005", "iterator depth limit exceeded");
-      const nested = { ...ctx, flatDepth: level };
+      const nested = childCursor(ctx, span);
       for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, span, x), nested);
     }}, [v, a], span);
     case "step_by": {

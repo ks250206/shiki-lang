@@ -111,6 +111,9 @@ fn make_closure(c: Captures, f: Closure, s: Span) -> Fallible<V> {
 struct Engine(usize);
 impl Operations for Engine {
     type Error = Flow;
+    fn check_cancelled(&self, span: Span) -> Result<(), Flow> {
+        Ok(portable::check(span)?)
+    }
     fn apply(&mut self, f: &V, args: Vec<V>, s: Span) -> Eval {
         enter(self.0 + 1, s)?;
         Ok(match f {

@@ -18,7 +18,7 @@ pub(crate) struct Cursor<P> {
 }
 
 enum Input<P> {
-    Items(Box<dyn Iterator<Item = Value>>),
+    Items(Box<dyn Iterator<Item = Value>>, u8),
     Producer(P),
     Pending(Arc<Pipeline>),
     Zip(Box<Cursor<P>>, Box<Cursor<P>>, Option<u128>),
@@ -50,7 +50,7 @@ impl<P> Cursor<P> {
                 .all(|s| matches!(s, Stage::Map(_) | Stage::Filter(_) | Stage::FilterMap(_)))
         {
             return Self {
-                input: Input::Items(owned_items(&source.source, true)),
+                input: Input::Items(owned_items(&source.source, true), 0),
                 stages: source.stages.iter().chain(&p.stages).cloned().collect(),
                 span,
             };
@@ -62,7 +62,7 @@ impl<P> Cursor<P> {
             Source::Chain(a, b) => Input::Chain(Some(child(a)), child(b)),
             Source::FlatMap(a, f) => Input::FlatMap(child(a), f.clone(), None),
             Source::Reverse(p) => Input::Reverse(p.clone()),
-            source => Input::Items(owned_items(source, false)),
+            source => Input::Items(owned_items(source, false), 0),
         };
         Self {
             input,
@@ -107,7 +107,15 @@ impl<P> Cursor<P> {
         }
         let input = &mut self.input;
         vm.next_item(&mut self.stages, span, |vm| match input {
-            Input::Items(items) => Ok(items.next()),
+            Input::Items(items, ticks) => {
+                // A single request can skip billions of raw values without
+                // running any guest expressions or yielding an item.
+                *ticks = ticks.wrapping_add(1);
+                if *ticks == 0 {
+                    vm.check_cancelled(span)?;
+                }
+                Ok(items.next())
+            }
             Input::Producer(producer) => vm.resume(producer, span),
             Input::Zip(left, right, remaining) => {
                 if *remaining == Some(0) {
@@ -160,7 +168,7 @@ impl<P> Cursor<P> {
                 result.and(cursor.close(vm))?;
                 let mut items = Box::new(values.into_iter().rev());
                 let value = items.next();
-                *input = Input::Items(items);
+                *input = Input::Items(items, 0);
                 Ok(value)
             }
             Input::Pending(_) => unreachable!("opened before polling"),

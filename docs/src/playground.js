@@ -166,11 +166,12 @@ function display({code, stdout, stderr, cells, fatal}, mode) {
     return
   }
   if (!code) {
-    message('success', mode === 'run' ? '実行完了' : '型検査完了',
-      mode === 'check' ? '型エラーはありません。' : stdout || '出力はありません。')
     const figure = mode === 'run' && readPlot(stdout)
+    const text = (figure ? '' : stdout || '') + (stderr || '')
+    message('success', mode === 'run' ? '実行完了' : '型検査完了',
+      mode === 'check' ? '型エラーはありません。' : text || '出力はありません。')
     if (figure) {
-      output.hidden = true
+      output.hidden = !text
       renderPlot(byId('chart-output'),figure)
     }
     return

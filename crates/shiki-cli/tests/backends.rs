@@ -547,6 +547,9 @@ async fn fact(n: Int) -> Int effects { Async } {
   if n == 0 { return 1 }
   n * await fact(n - 1)
 }
+async fn skip_range() -> Int effects { Async } {
+  (0..=Int.MAX).step_by(Int.MAX).nth(1).unwrap()
+}
 async fn worker() effects { Async, Clock, Console } {
   defer { let _ = await Task.sleep(1); println("cancelled") }
   while true {}
@@ -554,6 +557,7 @@ async fn worker() effects { Async, Clock, Console } {
 async fn main() effects { Async, Clock, Console } {
   println(await Task.select(Task.sleep(200), Task.sleep(1)))
   println(await Task.timeout(20, worker()))
+  println(await Task.timeout(10, skip_range()))
   for n in [1, 2, 3] {
     defer { println(await fact(n)) }
     if n == 2 { continue }
@@ -561,7 +565,7 @@ async fn main() effects { Async, Clock, Console } {
   }
 }
 "#,
-            "(1, Ok(()))\ncancelled\nErr(timeout)\n6\n1\n2\n120\n6\n",
+            "(1, Ok(()))\ncancelled\nErr(timeout)\nErr(timeout)\n6\n1\n2\n120\n6\n",
             "",
         ),
         (

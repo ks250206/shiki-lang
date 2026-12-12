@@ -372,6 +372,15 @@ impl Vm<'_> {
 
 impl<'a> Operations for Vm<'a> {
     type Error = Exit;
+    fn check_cancelled(&self, span: Span) -> Result<(), Exit> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.cancelled() {
+            return Err(Diagnostic::new("SHK-R009", span, "task cancelled").into());
+        }
+        #[cfg(target_family = "wasm")]
+        crate::portable::check(span)?;
+        Ok(())
+    }
     type Producer = generator::Machine<'a>;
 
     fn on_stack<T>(f: impl FnOnce() -> T) -> T {
@@ -598,9 +607,7 @@ impl Vm<'_> {
 
     #[cfg(not(target_family = "wasm"))]
     fn visit(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
-        if self.control.cancelled() {
-            return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
-        }
+        self.check_cancelled(expr.span)?;
         if let Some(debugger) = &self.control.debugger {
             let mut locals = BTreeMap::new();
             for (name, value) in env.iter().flatten() {
