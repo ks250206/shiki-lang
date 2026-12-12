@@ -25,6 +25,9 @@ SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.sh
            "examples/neural/main.shiki", "examples/neural/xor.shiki", "examples/neural/checkpoint.shiki",
            "examples/numerics.shiki",
            "examples/classification.shiki",
+           "examples/curvature.shiki",
+           "examples/multivariate.shiki",
+           "examples/portable.shiki",
            "examples/formats.shiki",
            "examples/daylight.shiki", "examples/clock.shiki",
            "examples/localization.shiki",
@@ -174,6 +177,12 @@ def smoke(work, version, target):
             "wrong numerics output")
     require(cli("run", "examples/classification.shiki") == "Ok((1, 1))\n",
             "wrong classification output")
+    require(cli("run", "examples/curvature.shiki") == "Ok(12)\nOk([2, 2])\nOk(Tensor[F64, 1, 2] [2.0, -2.0])\n",
+            "wrong curvature output")
+    require(cli("run", "examples/multivariate.shiki") == "Ok((2, [0, 1, 2]))\n",
+            "wrong multivariate output")
+    require(cli("run", "examples/portable.shiki") == "Ok(2026年01月01日 09:00:00+09:00)\n",
+            "wrong portable output")
     require(cli("run", "examples/formats.shiki") == "Ok(A 1.25 V)\n",
             "wrong formats output")
     require(cli("run", "examples/daylight.shiki") == "Ok(3600000)\n",

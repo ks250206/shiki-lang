@@ -54,7 +54,11 @@ fn datetime(s: &str, instant: bool) -> Data<()> {
     Err(bad())
 }
 
-pub(super) fn run(name: &str, a: &[V], span: Span) -> Data<V> {
+pub(crate) fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
+    super::result(run(name, args, span), span)
+}
+
+fn run(name: &str, a: &[V], span: Span) -> Data<V> {
     let err = |e: jiff::Error| e.to_string();
     match name {
         "Calendar.date" => {

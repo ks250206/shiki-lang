@@ -82,20 +82,7 @@ impl Checked<'_> {
                     "raster" => include_str!("standard/raster.rs"),
                     _ => unreachable!(),
                 };
-                writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
-            }
-            if self.runtime.contains("formats") {
-                out.push_str("pub use formats::convert;\n");
-            }
-            for name in ["raster", "calendar"] {
-                if self.runtime.contains(name) {
-                    let args = if name == "calendar" {
-                        "name,a,s"
-                    } else {
-                        "name,a"
-                    };
-                    writeln!(out, "pub fn {name}(name:&str,a:&[crate::V],s:crate::Span)->crate::Fallible<crate::V>{{result({name}::run({args}),s)}}").unwrap();
-                }
+                writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();
             }
             out.push_str("}\n");
         }
@@ -320,7 +307,7 @@ impl Lower<'_> {
                     let shape = schema.source();
                     if crate::standard::is_format(id) {
                         return format!(
-                            "must(standard::convert(&{shape},{id:?},&{args}[0],{s:?}))"
+                            "must(standard::formats::convert(&{shape},{id:?},&{args}[0],{s:?}))"
                         );
                     }
                     return format!("must(({shape}).run({id:?},&{args}[0],{s:?}))");
@@ -331,10 +318,10 @@ impl Lower<'_> {
                         local(id)
                     ),
                     _ if id.starts_with("Calendar.") => {
-                        format!("must(standard::calendar({id:?},&{args},{s:?}))")
+                        format!("must(standard::calendar::call({id:?},&{args},{s:?}))")
                     }
                     _ if id.starts_with("Raster.") => {
-                        format!("must(standard::raster({id:?},&{args},{s:?}))")
+                        format!("must(standard::raster::call({id:?},&{args},{s:?}))")
                     }
                     "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
                     _ if self.checked.globals.complex_constructor(id) => {

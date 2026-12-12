@@ -5,7 +5,7 @@ description: OS に合う Shiki の開発版を選び、SHA-256 を照合して�
 
 import Candidate from '../../../Candidate.astro'
 
-`1.16.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
+`1.17.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
 
 ## CLI を入手する
 
@@ -40,7 +40,7 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 1.16.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 1.17.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)
@@ -69,6 +69,9 @@ None
 | [2 層のネットワークで XOR を学習する](../neural/) | `examples/neural/main.shiki` |
 | [補間・積分・最適化・微分方程式・疎行列](../numerics/) | `examples/numerics.shiki` |
 | [回帰と交差検証](../classification/) | `examples/classification.shiki` |
+| [2階微分とヘッセ行列ベクトル積](../autodiff/) | `examples/curvature.shiki` |
+| [重回帰と多クラス分類](../classification/) | `examples/multivariate.shiki` |
+| [画像・暦・形式変換の単体ビルド](../build/) | `examples/portable.shiki` |
 | [TOML・YAML と型付き変換](../formats/) | `examples/formats.shiki` |
 | [日時と夏時間の境界](../daylight/) | `examples/daylight.shiki` |
 | [日英の測定レポート](../localization/) | `examples/localization.shiki` |

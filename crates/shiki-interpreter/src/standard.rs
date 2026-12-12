@@ -46,10 +46,10 @@ fn raster_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
 
 pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
     if name.starts_with("Raster.") {
-        return Some(result(raster::run(name, args), span));
+        return Some(raster::call(name, args, span));
     }
     if name.starts_with("Calendar.") {
-        return Some(result(calendar::run(name, args, span), span));
+        return Some(calendar::call(name, args, span));
     }
     None
 }

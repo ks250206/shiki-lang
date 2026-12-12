@@ -138,7 +138,11 @@ fn convolve(image: &RgbImage, kernel: &V) -> Data<RgbImage> {
     Ok(output)
 }
 
-pub(super) fn run(name: &str, args: &[V]) -> Data<V> {
+pub(crate) fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
+    super::result(run(name, args), span)
+}
+
+fn run(name: &str, args: &[V]) -> Data<V> {
     if name == "Raster.decode" {
         return pack(decode(bytes(&args[0])?)?);
     }

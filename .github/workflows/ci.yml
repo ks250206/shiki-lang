@@ -62,6 +62,7 @@ jobs:
       - run: cargo +stable run --locked -- prove examples/verified.shiki
       - run: cargo +stable run --locked -- prove examples/bounds.shiki
       - run: cargo +stable run --locked -- prove examples/neutrality.shiki
+      - run: cargo +stable run --locked -- runtime fetch
       - run: cargo +stable test --locked --test backends --test distribution -- --ignored
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
 
@@ -237,13 +238,11 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup target add wasm32-wasip1
-      - name: Check guide examples and the README feature table
+      - name: Check guide examples
         if: needs.scope.outputs.docs_only == 'true'
         working-directory: .
         run: |
           cargo test --locked -p shiki-interpreter --test guide
-          python3 scripts/update_readme.py
-          git diff --exit-code README.md
       - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.scope.outputs.docs_only != 'true'

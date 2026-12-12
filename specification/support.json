@@ -20,14 +20,14 @@
   "Packages": {"ja": ["パッケージ", "ローカル・ディレクトリレジストリ・版管理・固定・オフライン・SBOM"], "test": "crates/shiki-cli/tests/distribution.rs", "remaining": ["Verify remote registry provenance", "リモートレジストリの配布元を検証する"]},
   "Profiling": {"ja": ["プロファイル", "インタプリタの読み込み・検査・実行時間・関数別の時間と回数"], "test": "crates/shiki-cli/tests/distribution.rs", "remaining": ["Report allocations alongside timings", "時間とともにメモリ割り当ても計測する"]},
   "User-defined generic data types": {"ja": ["総称データ型", "構造体と列挙型の型引数・タプル・分解束縛"], "test": "crates/shiki-interpreter/tests/semantics.rs", "remaining": ["Type-check impls on generic types", "総称型へのimplを検査する"]},
-  "Backends": {"ja": ["コード生成", "MIR・ホスト実行形式・WASI・Node.js・ABI 3・SHA-256"], "test": "crates/shiki-cli/tests/backends.rs", "remaining": ["Run pure standard modules on all three targets", "純粋な標準モジュールを3環境で実行する"]},
+  "Backends": {"ja": ["コード生成", "同期的で移植可能なプログラムのMIR・ホスト実行形式・WASI・ABI 3・SHA-256"], "test": "crates/shiki-cli/tests/backends.rs", "verified": ["Compare pure modules on interpreter, native and Wasm", "純粋なモジュールを3環境で照合"]},
   "Data exchange": {"ja": ["データ交換", "型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理"], "test": "crates/shiki-interpreter/tests/codecs.rs", "verified": ["Round-trip valid data and reject malformed inputs", "往復変換と壊れた入力の拒否を検査"]},
   "Science": {"ja": ["科学計算", "SI単位付き実数と複素数・接頭辞・形状付きテンソル・行列積・縮約・CSV"], "test": "crates/shiki-cli/tests/science.rs", "remaining": ["Verify additional dtypes such as BF16", "BF16などの追加精度を検証する"]},
-  "Automatic differentiation": {"ja": ["自動微分", "F64・配列・形状固定テンソルの1階逆モード・勾配停止"], "test": "crates/shiki-interpreter/tests/autodiff.rs", "remaining": ["Verify second derivatives and mixed partials", "2階微分と混合偏微分を検証する"]},
+  "Automatic differentiation": {"ja": ["自動微分", "F64・配列・形状固定テンソルの逆モード・ヘッセ行列ベクトル積・スカラーの2階微分"], "test": "crates/shiki-interpreter/tests/autodiff.rs", "verified": ["Check mixed partials and directional finite differences", "混合偏微分と方向微分を検査"]},
   "Plotting": {"ja": ["可視化", "単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG"], "test": "crates/shiki-cli/tests/plot.rs", "remaining": ["Automate interactive zoom and export checks", "対話表示の拡大と書き出しの検査を自動化する"]},
-  "Images": {"ja": ["画像処理", "上限付きPNG・JPEG・RGB8の切り抜き・リサイズ・灰色化・畳み込み・HWC・権限付きI/O"], "test": "crates/shiki-cli/tests/images.rs", "remaining": ["Compare pure image operations across targets", "純粋な画像処理を3環境で照合する"]},
-  "Data and time": {"ja": ["データ形式と日時", "型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・Clock・日英表示"], "test": "crates/shiki-interpreter/tests/stdlib.rs", "remaining": ["Compare codecs and civil time across targets", "変換と暦計算を3環境で照合する"]},
-  "Scientific modules": {"ja": ["科学計算モジュール", "全結合層・最適化・補間・積分・常微分方程式・疎行列・単回帰・二値分類"], "test": "crates/shiki-interpreter/tests/stdlib.rs", "remaining": ["Test multiple features and classes", "複数特徴量と多クラスの学習を検査する"]},
+  "Images": {"ja": ["画像処理", "上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要"], "test": "crates/shiki-cli/tests/backends.rs", "verified": ["Compare PNG round trips, JPEG sizes and invalid input handling", "PNG往復・JPEG寸法・不正入力を3環境で照合"]},
+  "Data and time": {"ja": ["データ形式と日時", "型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・7言語。時計の読み取りはホスト限定"], "test": "crates/shiki-cli/tests/backends.rs", "verified": ["Compare codecs, dates and zone conversion across targets", "変換・暦・タイムゾーンを3環境で照合"]},
+  "Scientific modules": {"ja": ["科学計算モジュール", "全結合層・最適化・補間・積分・常微分方程式・疎行列・重回帰・多クラス分類"], "test": "crates/shiki-interpreter/tests/stdlib.rs", "verified": ["Check held-out predictions, labels and probability sums", "未学習の点の予測・ラベル・確率の和を検査"]},
   "Linear algebra": {"ja": ["線形代数", "CPUのF32・F64連立方程式・列ピボット付きQR最小二乗・複数右辺"], "test": "crates/shiki-interpreter/tests/linear.rs", "verified": ["Check residuals, rank deficiency and shape errors", "残差・ランク不足・形状エラーを検査"]},
   "Signal processing": {"ja": ["信号処理", "単位を保持する基数2のFFTと逆変換・片側スペクトル・Hann窓"], "test": "crates/shiki-interpreter/tests/fft.rs", "verified": ["Compare with direct DFT and reject invalid lengths", "直接DFTとの照合と不正な長さの拒否を検査"]},
   "EIS": {"ja": ["インピーダンス解析", "Nyquist・Bodeデータ・単一RCの推定・複素残差"], "test": "crates/shiki-cli/tests/eis.rs", "verified": ["Check synthetic spectra and invalid inputs", "合成スペクトルと不正入力を検査"]},
@@ -38,5 +38,5 @@
   "AI": {"ja": ["AI連携", "ローカルチャット・整数のJSON Schemaと応答検査"], "test": "crates/shiki-interpreter/tests/ai.rs", "remaining": ["Check structured schema types beyond integers", "整数以外の構造化応答も検査する"]},
   "Async": {"ja": ["非同期処理", "ホスト側のawait・ペア実行・期限・協調キャンセル"], "test": "crates/shiki-interpreter/tests/async.rs", "remaining": ["Verify cancellation for larger task groups", "3個以上のタスクのキャンセルを検証する"]},
   "Host": {"ja": ["ホスト連携", "引数・標準入出力・ファイル・通信・SQLite・プロセス・C・WITの権限"], "test": "crates/shiki-interpreter/tests/async.rs", "remaining": ["Validate structured RPC and SQL results", "構造化したRPCとSQLの結果を検証する"]},
-  "Kernels": {"ja": ["計算カーネル", "CPUのSSE2とスカラー・GPUのF32加減乗と行列積の順伝播と逆伝播"], "test": "crates/shiki-cli/tests/science.rs", "remaining": ["Check F64 precision on supported adapters", "対応機器でF64精度を検査する"]}
+  "Kernels": {"ja": ["計算カーネル", "CPUのSSE2とスカラー・GPUの加減乗と行列積の順伝播と逆伝播。F64は対応機器のみ"], "test": "crates/shiki-cli/tests/science.rs", "verified": ["Check F64 precision and reject unsupported operations", "F64精度と未対応演算の拒否を検査"]}
 }

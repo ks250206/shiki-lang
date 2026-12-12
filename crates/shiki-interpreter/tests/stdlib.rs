@@ -211,7 +211,7 @@ fn standalone_lowering_and_effect_checks_are_explicit() {
     let checked = check(&program).unwrap();
     assert_eq!(checked.runtime_features(), ["formats"]);
     let lowered = checked.lower().unwrap();
-    assert!(lowered.contains("standard::convert"));
+    assert!(lowered.contains("standard::formats::convert"));
     assert!(!lowered.contains("use jiff") && !lowered.contains("use image"));
     let plain = shiki_syntax::parse("fn main() {}").unwrap();
     assert!(check(&plain).unwrap().runtime_features().is_empty());
