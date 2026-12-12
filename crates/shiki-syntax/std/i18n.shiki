@@ -1,0 +1,87 @@
+module std.i18n
+import std.time as time
+
+pub struct Locale {
+  pub tag: String,
+  pub language: String,
+}
+
+pub struct Message {
+  pub tag: String,
+  pub key: String,
+  pub one: String,
+  pub other: String,
+}
+
+pub fn locale(tag: String) -> Result[Locale, String] {
+  if tag == "ja" || tag == "ja-JP" {
+    return Ok(Locale { tag: tag, language: "ja" })
+  }
+  if tag == "en" || tag == "en-US" || tag == "en-GB" {
+    return Ok(Locale { tag: tag, language: "en" })
+  }
+  Err("unsupported locale")
+}
+
+pub fn translate(resources: Array[Message], loc: Locale, fallback: Locale, key: String, count: Int) -> Result[String, String] {
+  for tag in [loc.tag, loc.language, fallback.tag, fallback.language] {
+    for row in resources {
+      if row.key == key && row.tag == tag {
+        let language = tag.split("-")[0]
+        if language == "en" && (count == 1 || count == -1) {
+          return Ok(row.one)
+        }
+        return Ok(row.other)
+      }
+    }
+  }
+  Err("missing message: " + key)
+}
+
+pub fn number(loc: Locale, value: F64, decimals: Int) -> Result[String, String] {
+  let known = locale(loc.tag)?
+  let parts = value.to_fixed(decimals).ok_or("invalid number or precision")?.split(".")
+  let digits = parts[0]
+  let mut output = ""
+  for i in 0..<digits.len() {
+    if i > 0 && (i > 1 || !digits.starts_with("-")) && (digits.len() - i) % 3 == 0 {
+      output = output + ","
+    }
+    output = output + digits.get(i).ok_or("digit missing")?.to_string()
+  }
+  if parts.len() > 1 { output = output + "." + parts[1] }
+  Ok(output)
+}
+
+pub fn unit(loc: Locale, value: F64, decimals: Int, symbol: String) -> Result[String, String] {
+  let n = number(loc, value, decimals)?
+  Ok(n + " " + symbol)
+}
+
+pub fn currency(loc: Locale, value: F64, code: String) -> Result[String, String] {
+  if code != "JPY" && code != "USD" {
+    return Err("expected USD or JPY")
+  }
+  let digits = if code == "JPY" { 0 } else { 2 }
+  let prefix = if code == "JPY" { "¥" } else { "$" }
+  let sign = if value < 0.0 { "-" } else { "" }
+  let n = number(loc, value.abs(), digits)?
+  Ok(sign + prefix + n)
+}
+
+pub fn datetime(loc: Locale, instant: time.Timestamp, zone: String) -> Result[String, String] {
+  let formatted = time.format(instant, zone)?
+  let fields = formatted.split("T")
+  let ymd = fields[0].split("-")
+  if ymd.len() != 3 {
+    return Err("unsupported calendar year")
+  }
+  let suffix = " " + fields[1]
+  if loc.language == "ja" {
+    return Ok(ymd[0] + "年" + ymd[1] + "月" + ymd[2] + "日" + suffix)
+  }
+  if loc.tag == "en-GB" {
+    return Ok(ymd[2] + "/" + ymd[1] + "/" + ymd[0] + suffix)
+  }
+  Ok(ymd[1] + "/" + ymd[2] + "/" + ymd[0] + suffix)
+}

@@ -110,3 +110,101 @@ fn main() { assert run().unwrap_or(false) }
 "#,
     );
 }
+
+#[test]
+fn structured_formats_check_shapes_limits_and_custom_adapters() {
+    verify(
+        r#"
+import std.serde as serde
+struct Row { id: Int }
+fn toml(s: String) -> Result[Row, String] { Toml.decode(s) }
+fn yaml(s: String) -> Result[Row, String] { Yaml.decode(s) }
+fn encode(x: Int) -> Result[String,String] { Ok("ID=" + x.to_string()) }
+fn extract(row: Row) -> Result[Int,String] { Ok(row.id) }
+fn main() {
+  let row = Row { id: 3 }
+  assert toml("id = 3").unwrap_or(Row { id: 0 }) == row
+  assert yaml("id: 3").unwrap_or(Row { id: 0 }) == row
+  assert toml("id = 3\nid = 4").is_err()
+  assert yaml("id: 3\nid: 4").is_err()
+  assert yaml("id: &ref 3").is_err()
+  assert yaml("id: 1\n---\nid: 2").is_err()
+  assert yaml("id: 1\nextra: 2").is_err()
+  assert yaml("id: \"3\"").is_err()
+  assert yaml("id: .inf").is_err()
+  assert toml("id = true").is_err()
+  assert serde.encode(row,extract,encode).unwrap_or("") == "ID=3"
+}
+"#,
+    );
+}
+
+#[test]
+fn date_ranges_offset_round_trips_and_local_time_disambiguation() {
+    verify(
+        r#"
+import std.time as time
+fn run() -> Result[Bool, String] {
+  assert time.date("2000-02-29").is_ok()
+  assert time.date("1900-02-29").is_err()
+  assert time.date("2024-04-31").is_err()
+  assert time.parse("2024-01-01T12:30:00").is_err()
+  assert time.parse("2024-01-01T12:30:00.1234Z").is_err()
+  assert time.parse("2024-01-01T12:30:60Z").is_err()
+  let t = time.parse("1970-01-01T08:59:59.999+09:00")?
+  assert t.millis == -1
+  assert time.parse(time.format(t,"Asia/Kolkata")?)? == t
+  assert time.format(t,"Invalid/City").is_err()
+  let local = time.resolve("2024-02-29T12:00:00","Asia/Tokyo")?
+  match local {
+    time.Unique(instant) => { assert time.format(instant,"UTC")? == "2024-02-29T03:00:00Z" },
+    _ => return Ok(false),
+  }
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+    verify(
+        include_str!("../../../examples/daylight.shiki")
+            .replace("println(check())", "assert check().unwrap_or(0) == 3600000")
+            .as_str(),
+    );
+}
+
+#[test]
+fn locale_fallback_uses_the_selected_resource_plural_rule() {
+    verify(
+        r#"
+import std.i18n as tr
+fn run() -> Result[Bool,String] {
+  let en = tr.locale("en-GB")?
+  let ja = tr.locale("ja-JP")?
+  let messages = [tr.Message { tag: "en", key: "count", one: "reading", other: "readings" }]
+  assert tr.translate(messages, ja, en, "count", 1)? == "reading"
+  assert tr.translate(messages, en, ja, "count", 0)? == "readings"
+  assert tr.translate(messages, ja, en, "unknown", 1).is_err()
+  assert tr.currency(en,-1250.0,"USD")? == "-$1,250.00"
+  assert tr.currency(ja,1250.0,"JPY")? == "¥1,250"
+  assert tr.number(ja,-123.4,2)? == "-123.40"
+  assert tr.locale("zz-ZZ").is_err()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn standalone_lowering_and_effect_checks_are_explicit() {
+    let program = shiki_syntax::parse("fn main() { let x = Toml.encode(1) }").unwrap();
+    assert_eq!(
+        check(&program).unwrap().lower().unwrap_err().code,
+        "SHK-B001"
+    );
+    let program = shiki_syntax::parse(
+        "async fn main() effects { Async } { let x = await Clock.now_millis() }",
+    )
+    .unwrap();
+    assert_eq!(check(&program).err().unwrap().code, "SHK-E001");
+}

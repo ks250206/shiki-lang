@@ -471,7 +471,13 @@ impl Vm<'_> {
                     return self.apply(&fun, args, span);
                 }
                 if let Some(schema) = self.globals.codecs.get(&n.span) {
+                    if crate::standard::is_format(&n.text) {
+                        return Ok(crate::standard::convert(schema, &n.text, &args[0], span)?);
+                    }
                     return Ok(schema.run(&n.text, &args[0], span)?);
+                }
+                if let Some(result) = crate::standard::call(&n.text, &args, span) {
+                    return Ok(result?);
                 }
                 match n.text.as_str() {
                     id if self.globals.complex_constructor(id) => crate::science::complex(&args),

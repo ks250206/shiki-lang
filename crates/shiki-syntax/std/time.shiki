@@ -1,0 +1,59 @@
+module std.time
+
+pub struct Date {
+  pub iso: String,
+}
+
+pub struct Timestamp {
+  pub millis: Int,
+}
+
+pub struct Duration {
+  pub millis: Int,
+}
+
+pub enum Local {
+  Gap,
+  Unique(Timestamp),
+  Fold(Timestamp, Timestamp),
+}
+
+pub fn date(value: String) -> Result[Date, String] {
+  let d = Calendar.date(value)?
+  Ok(Date { iso: d })
+}
+
+pub fn from_millis(value: Int) -> Result[Timestamp, String] {
+  let valid = Calendar.format(value, "UTC")?
+  Ok(Timestamp { millis: value })
+}
+
+pub fn parse(value: String) -> Result[Timestamp, String] {
+  let n = Calendar.parse(value)?
+  Ok(Timestamp { millis: n })
+}
+
+pub fn format(t: Timestamp, zone: String) -> Result[String, String] {
+  Calendar.format(t.millis, zone)
+}
+
+pub fn elapsed(start: Timestamp, end: Timestamp) -> Result[Duration, String] {
+  let n = end.millis.checked_sub(start.millis).ok_or("duration overflow")?
+  Ok(Duration { millis: n })
+}
+
+pub fn add(t: Timestamp, delta: Duration) -> Result[Timestamp, String] {
+  from_millis(t.millis.checked_add(delta.millis).ok_or("timestamp overflow")?)
+}
+
+pub fn resolve(local: String, zone: String) -> Result[Local, String] {
+  let values = Calendar.resolve(local, zone)?
+  if values.len() == 0 {
+    return Ok(Gap)
+  }
+  let first = from_millis(values[0])?
+  if values.len() == 1 {
+    return Ok(Unique(first))
+  }
+  Ok(Fold(first, from_millis(values[1])?))
+}

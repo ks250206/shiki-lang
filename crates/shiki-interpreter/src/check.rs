@@ -3,6 +3,8 @@ use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub struct Checked<'a> {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) interpreter_only: Option<Span>,
     pub proofs: Vec<crate::kernel::Judgment>,
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
@@ -90,6 +92,7 @@ fn infer_program<'a>(
 ) -> Fallible<Checked<'a>> {
     let proofs = crate::kernel::verify(program, None)?;
     let mut globals = Globals::collect(program, layout)?;
+    let mut interpreter_only = None;
     let mut codecs = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
@@ -120,6 +123,7 @@ fn infer_program<'a>(
             captures: &mut captures,
             comparisons: vec![],
             numeric_operands: vec![],
+            interpreter_only: &mut interpreter_only,
             codecs: vec![],
             keys: vec![],
             holes: vec![],
@@ -215,6 +219,8 @@ fn infer_program<'a>(
     }
     globals.codecs = codecs;
     Ok(Checked {
+        #[cfg(not(target_family = "wasm"))]
+        interpreter_only,
         proofs,
         globals,
         program,
@@ -233,6 +239,7 @@ struct Checker<'a> {
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
     numeric_operands: Vec<(Span, Ty)>,
+    interpreter_only: &'a mut Option<Span>,
     codecs: Vec<(Span, Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
@@ -497,6 +504,7 @@ impl Checker<'_> {
                 self.require("LLM", n.span)?;
                 ("Network", vec![Str], Int)
             }
+            "Clock.now_millis" | "Clock.monotonic_nanos" => ("Clock", vec![], Int),
             "Task.sleep" => ("Clock", vec![Int], Ty::Unit),
             "Http.get" => ("Network", vec![Str, Str], Str),
             "Tcp.exchange" => ("Network", vec![Str, Str], Str),
@@ -522,10 +530,21 @@ impl Checker<'_> {
         if let Some((ty, _)) = self.lookup(name)? {
             return self.apply(name, ty, args);
         }
-        if matches!(
-            name.text.as_str(),
-            "Json.encode" | "Json.decode" | "Csv.encode" | "Csv.decode"
-        ) {
+        if let Some((params, output)) = crate::standard::signature(&name.text) {
+            self.interpreter_only.get_or_insert(name.span);
+            let result = Ty::Result(Box::new(output), Box::new(Ty::String));
+            return self.apply(name, Ty::Function(params, Box::new(result)), args);
+        }
+        let structured = crate::standard::is_format(&name.text);
+        if structured
+            || matches!(
+                name.text.as_str(),
+                "Json.encode" | "Json.decode" | "Csv.encode" | "Csv.decode"
+            )
+        {
+            if structured {
+                self.interpreter_only.get_or_insert(name.span);
+            }
             arity(name, 1, args.len())?;
             let data = self.inf.fresh();
             let encode = name.text.ends_with(".encode");

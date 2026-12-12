@@ -1,0 +1,10 @@
+module std.serde
+
+// Format-specific functions and field adapters are ordinary pure functions.
+pub fn encode[T, W](value: T, adapt: fn(T) -> Result[W, String], write: fn(W) -> Result[String, String]) -> Result[String, String] {
+  write(adapt(value)?)
+}
+
+pub fn decode[T, W](text: String, read: fn(String) -> Result[W, String], adapt: fn(W) -> Result[T, String]) -> Result[T, String] {
+  adapt(read(text)?)
+}

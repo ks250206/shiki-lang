@@ -130,6 +130,15 @@ impl Policy {
     fn invoke(&self, ctrl: &Control, name: &str, a: &[Value]) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
+            "Clock.now_millis" => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                return Ok(int(now.as_millis().try_into()?));
+            }
+            "Clock.monotonic_nanos" => {
+                static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                let elapsed = START.get_or_init(Instant::now).elapsed();
+                return Ok(int(elapsed.as_nanos().try_into()?));
+            }
             "Cli.args" => return files::strings(self.arguments.clone()),
             "Cli.stdin" => return self.input.clone().map(string).ok_or_else(denied),
             "Cli.stderr" => {
