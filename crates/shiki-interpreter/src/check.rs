@@ -52,6 +52,16 @@ impl Checked<'_> {
     pub fn type_at(&self, span: Span) -> Option<&Ty> {
         self.types.get(&span)
     }
+
+    /// Free variables captured at this closure, including values forwarded
+    /// to nested closures. The iteration order is unspecified.
+    pub fn closure_captures(&self, span: Span) -> impl Iterator<Item = &str> {
+        self.captures
+            .get(&span)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
 }
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {

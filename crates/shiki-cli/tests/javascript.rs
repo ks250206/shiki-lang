@@ -304,6 +304,49 @@ fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
 
 #[test]
 #[ignore = "requires Node.js 24"]
+fn closure_capture_depth_matches_the_interpreter_at_construction() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    // A capture-free closure plus 511 snapshots reaches the inclusive limit.
+    // A parameter that shadows the deep value must not capture it.
+    for expression in ["fn() { old() }", "fn() { fn() { old() } }", "[old]"] {
+        let source = r#"fn main() effects { Console } {
+  let mut f = fn() { 0 }
+  for _ in 0..<511 {
+    let old = f
+    f = fn() { old() }
+  }
+  let old = f
+  let unrelated = fn(old: Int) { old }
+  println(unrelated(42))
+  let too_deep = EXPR
+  println("after")
+}"#
+        .replace("EXPR", expression);
+        fs::write(dir.join("capture.shiki"), &source).unwrap();
+        let run = |target| {
+            cli(
+                dir,
+                &["run", "capture.shiki", "--target", target, "--format=json"],
+            )
+        };
+        let expected = run("interpreter");
+        let actual = run("js");
+        let diagnostic: Value = serde_json::from_slice(&expected.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-R005");
+        assert_eq!(
+            diagnostic["span"]["startByte"],
+            source.rfind(expression).unwrap()
+        );
+        assert_eq!(expected.stdout, b"42\n");
+        assert_eq!(actual.status.code(), expected.status.code(), "{expression}");
+        assert_eq!(actual.stdout, expected.stdout, "{expression}");
+        assert_eq!(actual.stderr, expected.stderr, "{expression}");
+    }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
 fn linked_modules_and_unicode_source_maps() {
     let temp = tempdir().unwrap();
     let dir = temp.path();

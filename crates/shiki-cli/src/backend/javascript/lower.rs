@@ -437,15 +437,29 @@ impl Lower<'_> {
                 format!("{fun}($ctx, {values})")
             }
             Closure(c) => {
+                // Resolve captures in the enclosing scope before binding
+                // parameters. Stable ordering keeps builds reproducible.
+                let mut captures = self
+                    .checked
+                    .closure_captures(s)
+                    .map(|name| {
+                        self.locals.get(name).map(String::as_str).ok_or_else(|| {
+                            unsupported(s, format!("missing captured local '{name}'"))
+                        })
+                    })
+                    .collect::<Fallible<Vec<_>>>()?;
+                captures.sort_unstable();
+                let captures = captures.join(", ");
                 let saved = self.locals.clone();
                 let id = self.fresh();
                 let params = self.params(&c.params);
                 self.module
-                    .line(s, format!("const {id} = ({params}) => {{"));
+                    .line(s, format!("const {id} = aggregate(({params}) => {{"));
                 self.module
                     .line(s, format!("const $ctx = enter($parent, {pos});"));
                 self.body(&c.body)?;
-                self.module.line(s, "return $result; };");
+                self.module
+                    .line(s, format!("return $result; }}, [{captures}], {pos});"));
                 self.locals = saved;
                 return Ok(id);
             }
