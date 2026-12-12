@@ -268,6 +268,8 @@ fn decomposition_errors_and_physical_units_follow_solve() {
         assert (uneven.transpose().determinant().unwrap_or(0.0)+1.0).abs()<1.0e-14
         let tiny=Tensor[F64,3,3]([1.0e-200,0.0,0.0,0.0,1.0e-123,0.0,0.0,0.0,1.0e308])
         assert (tiny.determinant().unwrap_or(0.0)-1.0e-15).abs()<1.0e-28
+        let large32=Tensor[F32,2,2]([1.0e20,0.0,0.0,1.0e20])
+        assert (large32.determinant().unwrap_or(0.0)/1.0e40-1.0).abs()<1.0e-6
         let overflow=Tensor[F64,2,2]([1.0e200,0.0,0.0,1.0e200])
         assert overflow.determinant().is_err()
         let small=Tensor[F64,2,2]([2.0e-250,1.0e-250,1.0e-250,2.0e-250])

@@ -177,7 +177,7 @@ pub(super) fn factor(
     }
     if op == "determinant" {
         let value = determinant(values, n);
-        if !crate::science::round(dt, value).is_finite() {
+        if !value.is_finite() {
             return Err(NONFINITE);
         }
         return Ok(Determinant(value));
