@@ -95,12 +95,12 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価・絞り込み・短絡検索・畳み込み・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
-| [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザ内のWasmで整形・型検査・実行 | ブラウザ用の実行例と診断を検査 |
+| [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザでの整形・検査・実行とイベントループに制御を返す非同期タスク | ブラウザ用の実行例と診断を検査 |
 | [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 整数・真偽値・文字・文字列キーの値更新・検索・反復 | キーの一意性・値の保持・不正なキーを検査 |
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
-| [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | 同期的で移植可能なプログラムのMIR・ホスト実行形式・WASI・ABI 3・SHA-256 | 純粋なモジュールを3環境で照合 |
+| [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | MIR、ネイティブ・WASI のジェネレーター、defer と単一スレッドのタスク、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | 型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理 | 往復変換と壊れた入力の拒否を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI単位付き実数と複素数・形状付きCPUテンソル4精度・行列積・縮約・CSV | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | F64・配列・形状固定テンソルの逆モード・ヘッセ行列ベクトル積・スカラーの2階微分 | 混合偏微分と方向微分を検査 |
@@ -119,7 +119,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
 | [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | 引数・標準入出力・ファイル・通信・型付きRPCとSQLiteの結果・プロセス・C・WITの権限 | RPC応答・SQLの列名と型・権限拒否を検査 |
 | [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPUのSSE2とスカラー・GPUの加減乗と行列積の順伝播と逆伝播。F64は対応機器のみ | F64精度と未対応演算の拒否を検査 |
-| [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.19 ES Modules・BigInt による検査付き整数演算・ソースマップ | Node.js で結果・トラップ・ソース位置を照合 |
+| [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | ES モジュール、検査付き BigInt 演算、ジェネレーター、SI 量、テンソル、権限に従う Node.js 入出力とソースマップ | Node.js で結果・トラップ・ソース位置を照合 |
 | [TypeScript 連携](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm パッケージ・型宣言・同期コールバック・Promise の公開 | ローカルで導入し利用側を型検査して実行 |
 | [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | WIT の record・variant、コンポーネント、入れ子の配列・Option・Result とブラウザ連携 | Wasmtime と JavaScript で生成物とエラー処理を検査 |
 | [型の拡張](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 透過的な型別名・関連型・Nat による定数次元 | 別名の展開・関連型の解決・行列の次元不一致を検査 |
@@ -133,7 +133,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [AI 推論](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 最長一致のトークン化・Safetensors・単一ヘッドの因果 Attention・CPU 推論 | 注意重み・推論結果・不正なモデルの拒否を検査 |
 | [厳格な検証](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 純粋な部分言語の strict・Z3 証明書の再検査・行列の証明・IEEE 754 倍精度 | 反例・軸の置換・証明書の改変を検査 |
 | [開発ツールの拡張](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 lint・API 文書・計測・デバッグ・パーサー検査・診断の解説・依存更新・LSP 拡張 | CLI の出力・ステップ実行・依存の更新とエディター操作を検査 |
-| [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | v1.34 インタプリタの遅延ジェネレーター、yield、ブロックに対する defer | 再開、短絡、トラップ、中止時の後始末を検査 |
+| [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | インタプリタ・ネイティブ・WASI・JS の再開可能なジェネレーターと、インタプリタ・ネイティブ・WASI の defer | 再開、短絡、トラップ、中止時の後始末を検査 |
 | [メタプログラミング](crates/shiki-interpreter/tests/comptime.rs) | `supported` | v1.35 Int・Bool の停止制限付き comptime とファイル内の型付きマクロ | 変数の捕捉防止、引数の評価回数、算術と展開の上限を検査 |
 | [汎用の循環参照回収](crates/shiki-interpreter/tests/gc.rs) | `supported` | v1.37 ネイティブの管理ヒープ、循環参照の自動・手動回収、弱参照と FFI 固定 | 到達不能な循環、失効した参照、上限と固定バッファの寿命を検査 |
 | [エフェクトハンドラー](crates/shiki-interpreter/tests/host_effects.rs) | `supported` | 多相エフェクト、Console の捕捉、独自操作の宣言と特定のホスト操作の差し替え | エフェクトの推論、入れ子のハンドラー、出力上限を検査 |
