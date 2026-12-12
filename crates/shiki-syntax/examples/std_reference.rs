@@ -61,6 +61,15 @@ fn describe(module: &str, src: &str) -> Value {
             e.variants.iter().map(|(n, _)| member(n)).collect(),
         ));
     }
+    let info = shiki_syntax::module_info(src).unwrap();
+    for name in info.macros.iter().filter(|n| n.public) {
+        let header = src[name.span.start..].split_once('{').unwrap().0.trim_end();
+        entries.push(entry(
+            name,
+            format!("{}!", name.text),
+            format!("macro {header}"),
+        ));
+    }
     let mut function = |owner: Option<&Name>, f: &Function| {
         if !f.name.public || f.test {
             return;
