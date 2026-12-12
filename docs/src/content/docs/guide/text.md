@@ -83,3 +83,5 @@ true
 - `Array.first()` と `last()` は空の配列で `None` を返します。配列・マップ・集合で `is_empty()` を使えます。
 - `Option` では `is_some()` と `is_none()`、`Result` では `is_ok()` と `is_err()` で状態を確認します。`unwrap_or(x)` の引数は成功時にも評価します。失敗時だけ処理したいときは `match` を使います。
 - `Int` の `checked_add`、`checked_sub`、`checked_mul`、`checked_div`、`checked_rem` は 64 ビットの範囲を超えた場合に `None` を返します。除算・剰余ではゼロ除算と `Int.MIN` を `-1` で割る場合も `None` です。通常の演算子では実行時エラーになります。
+
+部分文字列の抽出、数値の丸め、指数表記、標準エラーへの出力は [数値計算と文字列の書式](../basics-formatting/) で試せます。

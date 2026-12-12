@@ -89,19 +89,18 @@ fn with_console(args: Vec<V>, d: usize, span: Span) -> Eval {
     let frame = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
     Ok(frame.finish(result, span)?)
 }
-fn echo(a: Vec<V>, newline: bool, d: usize, span: Span) -> Eval {
+fn echo(a: Vec<V>, newline: bool, stderr: bool, d: usize, span: Span) -> Eval {
     use std::io::Write;
     if let Some(mut frame) = CONSOLE.with_borrow_mut(|frames| frames.pop()) {
         let result = frame.write(&mut Engine(d), &a[0], newline, span);
         CONSOLE.with_borrow_mut(|frames| frames.push(frame));
         return result;
     }
-    write!(
-        portable::Output,
-        "{}{}",
-        a[0],
-        if newline { "\n" } else { "" }
-    )
+    if stderr {
+        writeln!(std::io::stderr().lock(), "{}", a[0])
+    } else {
+        write!(portable::Output, "{}{}", a[0], if newline { "\n" } else { "" })
+    }
     .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
     Ok(UNIT)
 }

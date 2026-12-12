@@ -64,6 +64,7 @@ pub enum Source {
     // A reusable recipe. Only a traversal owns suspended execution state.
     Generator(String, Arc<HashMap<String, Value>>),
     Array(Arc<[Value]>),
+    Chars(Arc<str>),
     Keys(Arc<BTreeMap<Key, Value>>),
     Values(Arc<BTreeMap<Key, Value>>),
     Set(Arc<BTreeSet<Key>>),
@@ -76,6 +77,7 @@ impl Source {
         match self {
             Self::Generator(..) => unreachable!("generators use a resumable cursor"),
             Self::Array(a) => Box::new(a.iter().cloned()),
+            Self::Chars(s) => Box::new(s.chars().map(|c| Value::Lit(Literal::Char(c)))),
             Self::Keys(m) => Box::new(m.keys().map(Key::value)),
             Self::Values(m) => Box::new(m.values().cloned()),
             Self::Set(s) => Box::new(s.iter().map(Key::value)),

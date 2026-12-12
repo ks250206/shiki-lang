@@ -133,6 +133,7 @@ impl Checked<'_> {
             ("value", include_str!("value.rs")),
             ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
+            ("basics", include_str!("basics.rs")),
             ("science", include_str!("science.rs")),
             ("tensor", include_str!("tensor.rs")),
             ("graph", include_str!("graph.rs")),
@@ -558,6 +559,8 @@ impl Lower<'_> {
             Lit(l) => lit(l),
             Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
             Var(n) => match n.text.as_str() {
+                "F64.PI" => lit(&Literal::Float(std::f64::consts::PI)),
+                "F64.E" => lit(&Literal::Float(std::f64::consts::E)),
                 "Int.MIN" | "I64.MIN" => lit(&Literal::Int(i64::MIN)),
                 "Int.MAX" | "I64.MAX" => lit(&Literal::Int(i64::MAX)),
                 id if let Some(x) = self.checked.globals.fixed_limit(id) => {
@@ -591,7 +594,9 @@ impl Lower<'_> {
                     "Console.capture" | "Console.handle" => {
                         format!("with_console({args},d,{s:?})?")
                     }
-                    "print" | "println" => format!("echo({args},{},d,{s:?})?", id == "println"),
+                    "print" | "println" => {
+                        format!("echo({args},{},false,d,{s:?})?", id == "println")
+                    }
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }
@@ -600,6 +605,8 @@ impl Lower<'_> {
                     _ if self.reference(id) => {
                         format!("call({id:?},{args},d+1)?")
                     }
+                    "format" => format!("basics::format(&{args},{s:?})?"),
+                    "eprintln" => format!("echo({args},true,true,d,{s:?})?"),
                     _ => format!("V::variant({:?},{args},{s:?})?", tag(id)),
                 }
             }

@@ -301,6 +301,16 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "exit.shiki", false);
+    fs::write(
+        dir.join("stderr.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async, Console } {
+          eprintln("0:1:2: error[SHK-R001]: ordinary text")
+          eprintln("before")
+          Err("first line\nsecond line\n")
+        }"#,
+    )
+    .unwrap();
+    compare(dir, "stderr.shiki", false);
     success(cli(dir, &["build", "exit.shiki", "--target", "js"]));
     node(
         dir,

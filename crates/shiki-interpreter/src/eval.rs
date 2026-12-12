@@ -631,15 +631,22 @@ impl Vm<'_> {
                 let frame = self.console.pop().unwrap();
                 frame.finish(result?, span)?
             }
-            "print" | "println" => {
+            "format" if !self.globals.functions.contains_key("format") => {
+                crate::basics::format(&args, span)?
+            }
+            "print" | "println" | "eprintln" if !self.globals.functions.contains_key(&n.text) => {
                 if let Some(mut frame) = self.console.pop() {
-                    let result = frame.write(self, &args[0], n.text == "println", span);
+                    let result = frame.write(self, &args[0], n.text != "print", span);
                     self.console.push(frame);
                     return result;
                 }
-                let end = if n.text == "println" { "\n" } else { "" };
-                write!(self.out, "{}{end}", args[0])
-                    .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+                if n.text == "eprintln" {
+                    writeln!(std::io::stderr().lock(), "{}", args[0])
+                } else {
+                    let end = if n.text == "println" { "\n" } else { "" };
+                    write!(self.out, "{}{end}", args[0])
+                }
+                .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
                 UNIT
             }
             name => {
@@ -665,6 +672,8 @@ impl Vm<'_> {
                     v.clone()
                 } else {
                     match n.text.as_str() {
+                        "F64.PI" => Value::Lit(Literal::Float(std::f64::consts::PI)),
+                        "F64.E" => Value::Lit(Literal::Float(std::f64::consts::E)),
                         "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
                         "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
                         id if let Some(x) = self.globals.fixed_limit(id) => {

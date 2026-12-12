@@ -1330,8 +1330,24 @@ impl Checker<'_> {
             let part = self.join(real, imag, name.span)?;
             return part.complex(name.span);
         }
-        let print = matches!(name.text.as_str(), "print" | "println");
         let sig = self.globals.functions.get(&name.text);
+        // Additive builtins do not reserve names used by existing libraries.
+        if sig.is_none() && name.text == "format" {
+            if args.is_empty() {
+                arity(name, 1, 0)?;
+            }
+            let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
+            for arg in &args[1..] {
+                let ty = self.expr(arg)?;
+                if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
+                    return Err(invalid(arg.span, "format", &ty));
+                }
+                diverges |= ty == Ty::Never;
+            }
+            return Ok(if diverges { Ty::Never } else { Ty::String });
+        }
+        let print = matches!(name.text.as_str(), "print" | "println")
+            || (name.text == "eprintln" && sig.is_none());
         if print {
             self.require("Console", name.span)?;
         }
@@ -1490,6 +1506,19 @@ impl Checker<'_> {
                     name.span,
                     format!("{} incompatible matrix shape: {ty}", name.text),
                 )
+            });
+        }
+        if ty == Ty::String && matches!(name.text.as_str(), "pad_start" | "pad_end") {
+            arity(name, 2, args.len())?;
+            let width = self.expect(&args[0], &Ty::Int)?;
+            let pad = self.expr(&args[1])?;
+            if !matches!(pad, Ty::String | Ty::Char | Ty::Never) {
+                return Err(invalid(name.span, &name.text, &ty));
+            }
+            return Ok(if width == Ty::Never || pad == Ty::Never {
+                Ty::Never
+            } else {
+                Ty::String
             });
         }
         if name.text == "matmul"
@@ -1785,6 +1814,7 @@ impl Checker<'_> {
                 {
                     Ty::Int
                 }
+                None if matches!(n.text.as_str(), "F64.PI" | "F64.E") => Ty::F64,
                 None if let Some(x) = self.globals.fixed_limit(&n.text) => Ty::Fixed(x.width()),
                 None => {
                     let (owner, fields) = self.globals.constructor(n, &mut self.inf, 0)?;

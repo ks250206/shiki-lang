@@ -2029,8 +2029,8 @@ impl<'a> Parser<'a> {
         // parser so field visibility, captures and source spans are preserved.
         if in_expression
             && self.at(".")
-            && matches!(self.next_text(), "MIN" | "MAX")
-            && Width::named(&name.text).is_some()
+            && ((matches!(self.next_text(), "MIN" | "MAX") && Width::named(&name.text).is_some())
+                || (name.text == "F64" && matches!(self.next_text(), "PI" | "E")))
             && self.locals.contains(&name.text)
         {
             return Ok(name);

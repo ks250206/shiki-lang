@@ -4,14 +4,14 @@ use shiki_syntax::{Diagnostic, Dtype, Literal, Span, Width};
 use std::sync::Arc;
 
 const UNIT: Value = Value::Lit(Literal::Unit);
-fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagnostic> {
+pub(super) fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagnostic> {
     match value {
         Some(v) => Value::variant("Some", vec![v], span),
         None => Value::variant("None", vec![], span),
     }
 }
 
-fn text_arg(args: &[Value]) -> &str {
+pub(super) fn text_arg(args: &[Value]) -> &str {
     let Value::Lit(Literal::String(s)) = &args[0] else {
         unreachable!("checked String argument")
     };
@@ -295,6 +295,15 @@ pub(crate) trait Operations: Sized {
                 });
                 optional(text, span)?
             }
+            (Value::Lit(Literal::Int(_) | Literal::Float(_)) | Value::Tracked(..), "format") => {
+                crate::basics::numeric_format(&base, text_arg(&args), span)?
+            }
+            (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), op) => {
+                crate::basics::number(&base, *x, op, &args, span)?
+            }
+            (Value::Lit(Literal::Int(x)), "abs" | "min" | "max" | "pow") => {
+                crate::basics::integer(*x, op, &args, span)?
+            }
             (Value::Lit(Literal::Int(x)), op) => {
                 let y = args[0].integer();
                 let result = match op {
@@ -359,7 +368,8 @@ pub(crate) trait Operations: Sized {
                         .collect(),
                     span,
                 )?,
-                _ => unreachable!("checked String method"),
+                "chars" => Value::Iterator(Source::Chars(Arc::from(s.as_str())).pipeline(), 1),
+                _ => crate::basics::string(s, op, &args, span)?,
             },
             (Value::Variant(tag, fields, _), op) => {
                 let success = matches!(tag.as_str(), "Ok" | "Some");

@@ -377,6 +377,7 @@ impl Server {
                 add(name, 2);
             }
             let methods: &[&str] = match receiver {
+                "F64" => &["PI", "E"],
                 "Ai" => &[
                     "multi_head",
                     "generate",
@@ -663,7 +664,9 @@ impl Server {
             ] {
                 add(name, 7);
             }
-            for name in ["println", "print", "Some", "None", "Ok", "Err"] {
+            for name in [
+                "println", "print", "eprintln", "format", "Some", "None", "Ok", "Err",
+            ] {
                 add(name, 3);
             }
             if let Ok(program) = shiki_syntax::module_info(&self.docs[path].text) {

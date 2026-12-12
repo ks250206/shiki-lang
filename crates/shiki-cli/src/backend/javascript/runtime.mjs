@@ -4,7 +4,7 @@ function fail(span, code, message) {
 }
 function enter(parent, span) {
   if (parent.depth >= 512) fail(span, "SHK-R005", "call depth limit exceeded");
-  return { parent, depth: parent.depth + 1, emit: parent.emit, workers: parent.workers, host: parent.host };
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host };
 }
 function decrease(value, previous, span) {
   if (value < 0n || (previous !== undefined && value >= previous))
@@ -17,8 +17,8 @@ function begin(ctx, fn, value, span) {
   ctx.measure = decrease(value, previous?.measure, span);
   ctx.fn = fn;
 }
-function echo(ctx, value, newline, span) {
-  try { ctx.emit(display(value) + (newline ? "\n" : ""), ctx, span); }
+function echo(ctx, value, newline, span, error = false) {
+  try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value) + (newline ? "\n" : ""), ctx, span); }
   catch (e) {
     if (e.code?.startsWith?.("SHK-")) throw e;
     fail(span, "SHK-R006", e.message);
@@ -27,15 +27,19 @@ function echo(ctx, value, newline, span) {
 function withConsole(ctx, span, body, handler) {
   let output = "", bytes = 0;
   const emit = handler
-    ? (text, from, site) => invoke({ ...from, emit: ctx.emit }, handler, site, text)
+    ? (text, from, site) => invoke({ ...from, emit: ctx.emit, error: ctx.error }, handler, site, text)
     : (text, from, site) => {
         bytes += new TextEncoder().encode(text).length;
         if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
         output += text;
       };
-  const result = invoke({ ...ctx, emit }, body, span);
+  const result = invoke({ ...ctx, emit, error: emit }, body, span);
   return handler ? result : variant("@tuple", [result, output], span);
 }
+let writeError = text => {
+  if (typeof process !== "undefined" && process.stderr?.write) process.stderr.write(text);
+  else console.error(text.replace(/\n$/, ""));
+};
 let writeOutput = text => {
   if (typeof process !== "undefined" && process.stdout?.write) process.stdout.write(text);
   else console.log(text.replace(/\n$/, ""));
@@ -298,6 +302,14 @@ function method(ctx, v, op, args, bits, span) {
         return v.fields[0];
     }
   }
+  if (typeof v === "bigint" || typeof v === "number") {
+    if (op === "min") return Number.isNaN(v) || a < v ? a : v;
+    if (op === "max") return Number.isNaN(v) || a > v ? a : v;
+  }
+  if (op === "find" && typeof v === "string") {
+    const pos = v.indexOf(a);
+    return pos < 0 ? none() : some(BigInt(Array.from(v.slice(0, pos)).length));
+  }
   if (op.startsWith("checked_")) {
     const symbol = { checked_add: "+", checked_sub: "-", checked_mul: "*", checked_div: "/", checked_rem: "%" }[op];
     const result = integer(v, symbol, a, bits);
@@ -310,7 +322,10 @@ function method(ctx, v, op, args, bits, span) {
       const lower = bits < 0 ? -upper - 1n : 0n;
       return v + a > upper ? upper : v + a < lower ? lower : v + a;
     }
-    case "to_int": return convertInteger(v, -64, span);
+    case "to_int":
+      if (typeof v === "number")
+        return v >= -(2 ** 63) && v < 2 ** 63 ? some(BigInt(Math.trunc(v))) : none();
+      return convertInteger(v, -64, span);
     case "to_f64_round": case "to_int_round": return roundedConversion(v, a, span);
     case "to_f64":
       if (typeof v !== "string") return Number(v); // explicit Shiki conversion
@@ -322,7 +337,35 @@ function method(ctx, v, op, args, bits, span) {
     case "to_string": return display(v);
     case "is_finite": return Number.isFinite(v);
     case "to_fixed": return Number.isFinite(v) && a >= 0n && a <= 18n ? some(fixed(v, a)) : none();
-    case "abs": case "sqrt": case "sin": case "cos": case "exp": case "tanh": return Math[op](v);
+    case "abs": return typeof v === "bigint" ? (v < 0n ? negate(v, -64, span) : v) : Math.abs(v);
+    case "floor": case "ceil": case "trunc": case "tan": case "asin": case "acos": case "atan":
+    case "sinh": case "cosh": case "log10": case "log2": return Math[op](v);
+    case "atan2": return Math.atan2(v, a);
+    case "hypot": return Math.hypot(v, a);
+    case "round": {
+      const integral = Math.trunc(v);
+      return Math.abs(v - integral) >= 0.5 ? integral + Math.sign(v) : integral;
+    }
+    case "signum": return Number.isNaN(v) ? NaN : (v < 0 || Object.is(v, -0) ? -1 : 1);
+    case "pow": case "powi": return scalarPower(v, a, span);
+    case "clamp":
+      if (!(a <= b)) fail(span, "SHK-R007", "invalid clamp bounds");
+      return v < a ? a : v > b ? b : v;
+    case "format": {
+      if (typeof v === "number" && !Number.isFinite(v)) return none();
+      const text = formatField(v, a);
+      return text === null ? none() : some(text);
+    }
+    case "chars": return { [depth]: 1, *iterate() { yield* v; } };
+    case "to_lower": return checkedText(v.toLowerCase(), span);
+    case "to_upper": return checkedText(v.toUpperCase(), span);
+    case "replace": case "pad_start": case "pad_end": case "repeat": return sizedString(v, op, a, b, span);
+    case "split_whitespace": return array(v.match(/\P{White_Space}+/gu) ?? [], span);
+    case "substring": {
+      const chars = Array.from(v);
+      return a < 0n || b < a || b > BigInt(chars.length) ? none() : some(chars.slice(Number(a), Number(b)).join(""));
+    }
+    case "sqrt": case "sin": case "cos": case "exp": case "tanh": return Math[op](v);
     case "ln": return Math.log(v);
     case "is_none": case "is_err": return !success;
     case "is_some": case "is_ok": return success;

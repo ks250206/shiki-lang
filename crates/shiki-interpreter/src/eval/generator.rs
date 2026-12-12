@@ -90,6 +90,14 @@ fn owned_items(source: &Source) -> Box<dyn Iterator<Item = Value>> {
     let mut previous = None::<Key>;
     match source.clone() {
         Source::Array(xs) => Box::new((0..xs.len()).map(move |i| xs[i].clone())),
+        Source::Chars(s) => {
+            let mut offset = 0;
+            Box::new(std::iter::from_fn(move || {
+                let ch = s[offset..].chars().next()?;
+                offset += ch.len_utf8();
+                Some(Value::Lit(Literal::Char(ch)))
+            }))
+        }
         Source::Range(range) => Box::new(range.map(|n| Value::Lit(Literal::Int(n)))),
         Source::Inclusive(range) => Box::new(range.map(|n| Value::Lit(Literal::Int(n)))),
         Source::Keys(map) | Source::Values(map) => {

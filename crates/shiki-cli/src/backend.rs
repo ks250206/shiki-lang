@@ -135,6 +135,59 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
     Ok(())
 }
 
+// All three subprocess targets use stderr for both guest output and the
+// terminal trap diagnostic. Forward ordinary lines as they arrive. Keep
+// the last possible diagnostic and its continuation lines (a returned Err
+// may contain embedded newlines). Successful exits lose no guest output.
+fn run_child(command: &mut Command, target: &str) -> Fallible<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| err(format!("cannot start {target} runner: {e}")))?;
+    let mut source = BufReader::new(child.stderr.take().unwrap());
+    let mut output = std::io::stderr().lock();
+    let mut line = Vec::new();
+    let mut pending: Option<Vec<u8>> = None;
+    let result = (|| -> std::io::Result<()> {
+        while source.read_until(b'\n', &mut line)? != 0 {
+            if runtime_error(&String::from_utf8_lossy(&line)).is_some() {
+                if let Some(prev) = pending.replace(std::mem::take(&mut line)) {
+                    output.write_all(&prev)?;
+                }
+            } else if let Some(rest) = &mut pending {
+                rest.extend_from_slice(&line);
+            } else {
+                output.write_all(&line)?;
+            }
+            line.clear();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(io)?;
+    result.map_err(io)?;
+    if let Some(last) = pending {
+        if !status.success()
+            && let Some(d) = runtime_error(&String::from_utf8_lossy(&last))
+        {
+            return Err(d);
+        }
+        output.write_all(&last).map_err(io)?;
+    }
+    if !status.success() {
+        return Err(err(format!(
+            "{target} execution or validation failed ({status})"
+        )));
+    }
+    Ok(())
+}
+
 const RUNNER: &str = r#"
 const {readFileSync}=require('node:fs');
 const {WASI}=require('node:wasi');
@@ -332,19 +385,7 @@ pub fn compile(
         } else {
             Command::new(&binary)
         };
-        let output = runner
-            .stdout(std::process::Stdio::inherit())
-            .output()
-            .map_err(|e| err(format!("cannot start {target} runner: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(runtime_error(&stderr).unwrap_or_else(|| {
-                err(format!(
-                    "{target} execution or validation failed ({}): {stderr}",
-                    output.status
-                ))
-            }));
-        }
+        run_child(&mut runner, target)?;
     }
     if !run {
         let parent = path

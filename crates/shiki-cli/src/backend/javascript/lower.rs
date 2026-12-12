@@ -461,8 +461,12 @@ impl Lower<'_> {
             | "skip_while" | "any" | "all" | "find_map" | "count" | "position" | "filter_map"
             | "find" | "reduce" | "try_fold" | "sorted" | "lines" | "join_path" | "parent"
             | "file_name" | "to_fixed" | "starts_with" | "ends_with" | "unwrap_or" | "is_none"
-            | "is_some" | "is_ok" | "is_err" | "ok_or" | "map_err" | "stop_gradient"
             | "and_then" | "or_else" | "unwrap" | "expect" | "unwrap_or_else" | "ok" | "err"
+            | "is_some" | "is_ok" | "is_err" | "ok_or" | "map_err" | "stop_gradient" | "floor"
+            | "ceil" | "round" | "trunc" | "min" | "max" | "clamp" | "pow" | "powi" | "tan"
+            | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "log10" | "log2" | "hypot"
+            | "signum" | "replace" | "to_lower" | "to_upper" | "chars" | "substring"
+            | "split_whitespace" | "repeat" | "pad_start" | "pad_end" | "format"
             | "coordinates" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
@@ -503,6 +507,10 @@ impl Lower<'_> {
                     .or_else(|| self.reference(name))
                 {
                     id
+                } else if name == "F64.PI" {
+                    return Ok("Math.PI".into());
+                } else if name == "F64.E" {
+                    return Ok("Math.E".into());
                 } else if matches!(name, "Int.MAX" | "I64.MAX") {
                     return Ok(format!("{}n", i64::MAX));
                 } else if matches!(name, "Int.MIN" | "I64.MIN") {
@@ -537,6 +545,8 @@ impl Lower<'_> {
                         "Console.capture" | "Console.handle" => {
                             format!("withConsole($ctx, {pos}, {a})")
                         }
+                        "format" => format!("formatValues([{a}],{pos})"),
+                        "eprintln" => format!("echo($ctx,{a},true,{pos},true)"),
                         "print" | "println" => {
                             format!("echo($ctx, {a}, {}, {pos})", name == "println")
                         }
