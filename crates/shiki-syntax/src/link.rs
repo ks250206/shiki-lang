@@ -602,6 +602,11 @@ impl Scope<'_> {
                 }
                 self.expr(body)?;
             }
+            Quantifier(_, name, ty, body) => {
+                self.ty(ty)?;
+                self.bind(name)?;
+                self.expr(body)?;
+            }
             For(pattern, items, spec, body) => {
                 self.expr(items)?;
                 self.pattern(pattern)?;
