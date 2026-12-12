@@ -242,7 +242,7 @@ impl Lower<'_> {
                         "finish(Engine(d).apply(&{}.clone(),{args},{s:?}))",
                         local(id)
                     ),
-                    "print" | "println" => format!("echo({args},{})", id == "println"),
+                    "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
                     "Map.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" => "V::Set(Default::default())".into(),
                     _ if self.checked.globals.functions.contains_key(id) => {

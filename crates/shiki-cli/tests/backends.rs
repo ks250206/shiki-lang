@@ -90,3 +90,38 @@ fn differential_execution() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "uses /dev/full, rustc and Node.js in CI"]
+fn write_failure_keeps_imported_call_span() {
+    let dir = tempdir().unwrap();
+    let main = dir.path().join("main.shiki");
+    let lib = dir.path().join("io.shiki");
+    fs::write(
+        &main,
+        "import io\nfn main() effects { Console } { io.emit() }",
+    )
+    .unwrap();
+    let source = "pub fn emit() effects { Console } { println(42) }";
+    fs::write(&lib, source).unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .arg("run")
+            .arg(&main)
+            .args(["--target", target, "--format", "json"])
+            .stdout(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{target}");
+        let diag: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(diag["code"], "SHK-R006", "{target}: {diag}");
+        assert_eq!(diag["span"]["file"], lib.to_str().unwrap());
+        assert_eq!(diag["span"]["startByte"], source.find("println").unwrap());
+    }
+}
