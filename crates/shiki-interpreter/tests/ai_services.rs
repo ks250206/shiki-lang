@@ -383,11 +383,11 @@ fn guest_observes_each_token_before_the_server_sends_more() {
         let second = event(json!({"content":"です"}), Value::Null)
             .replace(r#""choices":["#, "\"choices\":[\ndata: ");
         let stop = event(json!({}), json!("stop"));
-        send_chunk(
-            &mut stream,
-            format!("{second}{stop}data: [DONE]\n\n").as_bytes(),
-        );
-        send_chunk(&mut stream, &[]);
+        // The guest can close as soon as it sees [DONE]. Send the HTTP
+        // terminator in the same write as the final event.
+        let last = format!("{second}{stop}data: [DONE]\n\n");
+        let tail = format!("{:x}\r\n{last}\r\n0\r\n\r\n", last.len());
+        stream.write_all(tail.as_bytes()).unwrap();
     });
     let source = r#"
         async fn main() -> Result[Unit,String] effects { Async, LLM, Network, Console } {
