@@ -1,0 +1,2 @@
+// SHK-T001
+fn bad() { let xs = [0, true] }

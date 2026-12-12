@@ -1,2 +1,5 @@
 /target/
 /formal/.lake/
+/docs/node_modules/
+/docs/dist/
+/docs/.astro/

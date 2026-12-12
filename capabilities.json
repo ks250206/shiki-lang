@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.1.0-dev",
+  "version": "0.2.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "Single UTF-8 file, lossless CST, Unicode names, byte spans"],
@@ -10,7 +10,10 @@
     ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit Console effect"],
     ["Contracts", "runtime only", "assert, requires and ensures, including early returns"],
     ["Tooling", "partial", "check, run, test, doctor, JSON diagnostics"],
-    ["Imports, user generics, traits, closures, collections", "planned", ""],
+    ["Generics", "partial", "Inferred function type arguments, pure function types and immutable closures"],
+    ["Array", "partial", "Homogeneous values, len, get, checked indexing and copy-on-write updates"],
+    ["Iterator", "partial", "Lazy map, filter and take with collect and fold"],
+    ["Imports, generic data types, traits, Map, Set", "planned", ""],
     ["Wasm, native code generation, SMT proofs, tensors", "planned", ""]
   ]
 }

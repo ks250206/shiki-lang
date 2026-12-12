@@ -1,0 +1,3 @@
+// SHK-E001
+fn log(n: Int) effects { Console } { println(n) }
+fn bad() effects { Console } { let xs = [42].iter().map(log) }

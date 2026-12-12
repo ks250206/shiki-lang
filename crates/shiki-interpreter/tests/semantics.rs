@@ -156,3 +156,74 @@ fn eager_operands_propagate_never_but_short_circuits_can_skip_the_rhs() {
         assert_eq!(run(&source).unwrap_err().code, "SHK-T001");
     }
 }
+
+#[test]
+fn indices_check_bounds_including_after_rhs_rebinds_the_array() {
+    for body in [
+        "let a = [1][-1]",
+        "let mut a = [1]; a[1] = 0",
+        "let mut a = [1]; a[0] = { a = []; 1 }",
+        "let xs = [1].iter().take(-1)",
+    ] {
+        assert_eq!(
+            run(&format!("fn main() {{ {body} }}")).unwrap_err().code,
+            "SHK-R007"
+        );
+    }
+}
+
+#[test]
+fn closures_capture_only_free_values_and_return_to_their_own_caller() {
+    let src = r#"
+      fn make(x: Int) -> fn(Int) -> fn(Int) -> Int {
+        fn(y: Int) { fn(z: Int) { return x + y + z } }
+      }
+      fn id[T](x: T) -> T { x }
+      fn main() {
+        let x = 2
+        let f = make(x)
+        let x = 4
+        assert f(10)(30) == 42
+        assert id(x) == 4
+        assert id("hello") == "hello"
+        let empty: Array[Int] = []
+        assert empty.iter().fold(0, fn(x: Int, y: Int) { x + y }) == 0
+        let opt = fn(a: Option[Int]) -> Option[Int] { Some(a? + 1) }
+        assert opt(None) == None
+        assert opt(Some(41)) == Some(42)
+      }"#;
+    run(src).unwrap();
+}
+
+#[test]
+fn arrays_keep_snapshots_across_many_updates() {
+    run("fn main() {
+        let mut xs = [1, 2, 3]
+        let mut i = 0
+        while i < 5000 {
+            let old = xs
+            xs[0] += 1
+            assert old[0] == i + 1
+            i += 1
+        }
+        assert xs[0] == 5001
+    }")
+    .unwrap();
+}
+
+#[test]
+fn direct_field_calls_apply_the_stored_function_once() {
+    let src = "struct Ops { map: fn(Int) -> Int }
+        fn make(n: Int) -> Ops effects { Console } {
+            println(n)
+            Ops { map: fn(x: Int) { x + n } }
+        }
+        fn main() effects { Console } {
+            assert make(2).map(40) == 42
+            let ops = make(1)
+            assert ops.map(1) == (ops.map)(1)
+        }";
+    assert_eq!(run(src).unwrap(), "2\n1\n");
+    let bad = "struct Ops { f: Int } fn main() { let ops = Ops { f: 0 }; ops.f(1) }";
+    assert_eq!(run(bad).unwrap_err().code, "SHK-T001");
+}

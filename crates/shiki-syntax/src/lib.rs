@@ -89,9 +89,16 @@ pub struct Name {
 }
 
 #[derive(Debug)]
-pub struct Type {
-    pub name: Name,
-    pub args: Vec<Type>,
+pub enum Type {
+    Named(Name, Vec<Type>),
+    Function(Vec<Type>, Box<Type>),
+}
+
+#[derive(Debug)]
+pub struct Closure {
+    pub params: Vec<(Name, Type)>,
+    pub result: Option<Type>,
+    pub body: Expr,
 }
 
 #[derive(Debug)]
@@ -110,6 +117,7 @@ pub struct Enum {
 pub struct Function {
     pub name: Name,
     pub test: bool,
+    pub generics: Vec<Name>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub console: bool,
@@ -139,6 +147,11 @@ pub enum ExprKind {
     Lit(Literal),
     Var(Name),
     Call(Name, Vec<Expr>),
+    Apply(Box<Expr>, Vec<Expr>),
+    Closure(std::rc::Rc<Closure>),
+    Array(Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
+    Method(Box<Expr>, Name, Vec<Expr>),
     Struct(Name, Vec<(Name, Expr)>),
     Field(Box<Expr>, Name),
     Unary(String, Box<Expr>),
@@ -159,7 +172,7 @@ pub enum Statement {
         annotation: Option<Type>,
         value: Expr,
     },
-    Assign(Name, String, Expr),
+    Assign(Name, Option<Box<Expr>>, String, Expr),
     Assert(Expr),
     Discard(Expr),
 }

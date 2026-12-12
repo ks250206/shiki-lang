@@ -1,0 +1,25 @@
+import { defineConfig } from 'astro/config'
+import starlight from '@astrojs/starlight'
+import shiki from './src/grammar.mjs'
+
+export default defineConfig({
+  integrations: [
+    starlight({
+      title: 'Shiki',
+      description: 'プログラミング言語 Shiki（式）の公式日本語ガイド',
+      defaultLocale: 'root',
+      locales: { root: { label: '日本語', lang: 'ja' } },
+      favicon: '/mark.svg',
+      logo: { src: './public/mark.svg', alt: '' },
+      social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/ks250206/shiki-lang' }],
+      customCss: ['./src/styles/theme.css'],
+      expressiveCode: { shiki: { langs: [shiki] } },
+      sidebar: [
+        {label: 'はじめに', items: ['guide/start']},
+        {label: '基本文法', items: ['guide/values', 'guide/expressions', 'guide/functions', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts']},
+        {label: '次期版', items: ['next/functions', 'next/arrays']},
+        {label: 'リファレンス', items: ['reference/syntax', 'reference/cli']},
+      ],
+    }),
+  ],
+})
