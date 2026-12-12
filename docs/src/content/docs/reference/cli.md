@@ -10,6 +10,10 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki run app.shiki --policy host.json` | [外部操作に必要な権限を指定](../../guide/async/) |
+| `shiki inspect file.shiki` | [型付き Hole とリビジョンを確認](../../guide/assist/) |
+| `shiki patch file.shiki edit.json` | 式を補って再検査し、変更後のソースを標準出力に表示 |
+| `shiki notebook file.shiki` | 関数をセルとして依存順に計算 |
+| `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
@@ -55,6 +59,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-T009` / `SHK-T010` | テンソルの形状・精度と物理量の単位 |
 | `SHK-R008` | 配列の長さとテンソルの要素数 |
 | `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |
+| `SHK-H001` / `SHK-H002` | 未実装の式・パッチの対象やリビジョン |
+| `SHK-N005` | セルの循環参照や未対応の宣言 |
 | `SHK-E001` | `effects` 宣言と呼び出し元 |
 | `SHK-E002` | 非同期関数と `await` の使い方 |
 | `SHK-I005` | 実行ポリシーの形式・パス |

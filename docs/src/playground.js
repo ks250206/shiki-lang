@@ -20,7 +20,7 @@ const language = StreamLanguage.define({
     if (stream.eatSpace()) return null
     if (stream.match('//')) { stream.skipToEnd(); return 'comment' }
     if (stream.match(/^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)/)) return 'string'
-    if (stream.match(/^(?:fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
+    if (stream.match(/^(?:async|await|fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
     if (stream.match(/^(?:true|false|result|self)\b|^@test/)) return 'atom'
     if (stream.match(/^\d[\d_]*(?:\.\d+)?/)) return 'number'
     if (stream.match(/^[\p{ID_Start}_][\p{ID_Continue}]*/u)) {
@@ -33,7 +33,7 @@ const language = StreamLanguage.define({
 })
 
 const completions = completeFromList([
-  ...'fn if else return while match let mut struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
+  ...'async await fn if else return while match let mut struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
   ...'Int F64 F32 Tensor Quantity Volt Ampere Watt Bool Char String Option Result Array Map Set Unit'.split(' ').map(label => ({label, type: 'type'})),
   ...'println Some None Ok Err'.split(' ').map(label => ({label, type: 'function'})),
 ])
@@ -54,6 +54,7 @@ function message(state, label, text) {
   status.textContent = label
   output.textContent = text
   jump.hidden = true
+  byId('fill-hole').hidden = true
 }
 
 function finish() {
@@ -136,6 +137,29 @@ function display({code, stdout, stderr}, mode) {
   const [, name, line, column] = match
   jump.textContent = name + ' の ' + line + ' 行目へ →'
   jump.hidden = false
+  const hole = /error\[SHK-H001\]: unfilled hole (\?\S+) expects (.+)/.exec(stderr)
+  if (hole) {
+    const form = byId('fill-hole')
+    const input = byId('replacement')
+    const snapshot = project.get(name).doc
+    const row = snapshot.line(Number(line))
+    const from = row.from + [...row.text].slice(0, Number(column) - 1).join('').length
+    const to = from + hole[1].length
+    if (snapshot.sliceString(from, to) === hole[1]) {
+      byId('expected').textContent = hole[1] + ' に必要な型は ' + hole[2] + ' です'
+      input.value = ''
+      form.hidden = false
+      form.onsubmit = event => {
+        event.preventDefault()
+        const expr = input.value.trim()
+        if (!expr || form.hidden) return
+        openFile(name)
+        if (view.state.doc !== snapshot) return
+        view.dispatch({changes: {from, to, insert: '(' + expr + ')'}})
+        start('check')
+      }
+    }
+  }
   jump.onclick = () => {
     openFile(name)
     const row = view.state.doc.line(Number(line))

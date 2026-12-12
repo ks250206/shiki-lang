@@ -13,6 +13,7 @@ const samples = [
   ['contracts', '関数の契約', 'guide/contracts', {'main.shiki': example('contracts')}],
   ['verified', 'ループ不変条件と停止性', 'guide/proof', {'main.shiki': example('verified')}],
   ['science', '物理量・行列積・CSV', 'guide/science', {'main.shiki': example('science')}],
+  ['holes', '型を手掛かりに式を埋める', 'guide/assist', {'main.shiki': 'fn twice(n: Int) -> Int { n * ?factor }\n\nfn main() effects { Console } {\n  println(twice(21))\n}\n'}],
   ['error', '型エラーの修正', 'reference/cli', {'main.shiki': 'fn main() effects { Console } {\n  // true を整数に変えてみましょう\n  let n: Int = true\n  println(n * 2)\n}\n'}],
 ] as const
 ---
@@ -47,6 +48,11 @@ const samples = [
       </div>
       <pre id="output" aria-live="polite"></pre>
       <button id="jump" hidden></button>
+      <form id="fill-hole" hidden>
+        <label for="replacement" id="expected"></label>
+        <input id="replacement" required placeholder="補う式を入力" autocomplete="off" />
+        <button type="submit">式を入れて型検査</button>
+      </form>
     </section>
   </div>
   <div class="footnote">
@@ -107,6 +113,10 @@ const samples = [
   #status[data-state="error"], #output[data-state="error"] { color: var(--red); }
   #output { margin: 0; padding: 1.25rem; font: .96rem/1.7 var(--sl-font-system-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 19rem; }
   #output[data-state="idle"] { font: .9rem/1.7 var(--sl-font); color: var(--muted); }
+  #fill-hole:not([hidden]) { display: grid; gap: .7rem; margin: 0 1rem 1rem; }
+  #fill-hole label { font-weight: 600; }
+  #fill-hole input { font: .92rem var(--sl-font-system-mono); color: var(--ink); background: var(--paper); padding: .6rem; border: 1px solid var(--line); border-radius: .5rem; width: 100%; }
+  #fill-hole button { background: #cf3624; color: white; }
   #jump { margin: 0 1rem 1rem; font-size: .82rem; }
   .footnote, details { font-size: .82rem; margin-top: 1.1rem; color: var(--muted); }
   kbd { border: 1px solid var(--line); border-radius: .25rem; padding: .08rem .3rem; }

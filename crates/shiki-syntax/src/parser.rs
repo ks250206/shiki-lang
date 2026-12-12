@@ -5,7 +5,7 @@ pub fn parse(source: &str) -> Fallible<Program> {
     parse_file(source, 0)
 }
 
-pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
+fn parser(source: &str, file: usize) -> Fallible<Parser<'_>> {
     let mut tokens = lex(source).map_err(|mut d| {
         d.span.file = file;
         d
@@ -24,6 +24,21 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
         depth: 0,
     };
     p.trivia();
+    Ok(p)
+}
+
+pub fn parse_expression(source: &str) -> Fallible<Expr> {
+    let mut p = parser(source, 0)?;
+    let expr = p.expr(0, true)?;
+    p.nl();
+    if !p.at("") {
+        return p.error("expected a single replacement expression");
+    }
+    Ok(expr)
+}
+
+pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
+    let mut p = parser(source, file)?;
     p.separators();
     let module = if p.eat("module") {
         let mut path = p.name()?.text;
@@ -492,7 +507,14 @@ impl<'a> Parser<'a> {
             for effect in self.members(Self::name)? {
                 if !matches!(
                     effect.text.as_str(),
-                    "Console" | "Network" | "Process" | "Database" | "Unsafe" | "Async" | "Clock"
+                    "Console"
+                        | "Network"
+                        | "Process"
+                        | "Database"
+                        | "Unsafe"
+                        | "Async"
+                        | "Clock"
+                        | "LLM"
                 ) || !effects.insert(effect.text)
                 {
                     return Err(Diagnostic::new(
@@ -672,6 +694,13 @@ impl<'a> Parser<'a> {
         let start = self.token().span.start;
         let mark = self.mark();
         let kind = match self.text() {
+            "?" => {
+                self.bump();
+                let mut hole = self.name()?;
+                hole.text.insert(0, '?');
+                hole.span.start = start;
+                Var(hole)
+            }
             "{" => self.block()?.kind,
             "[" => {
                 self.bump();
@@ -935,7 +964,16 @@ impl<'a> Parser<'a> {
             && (matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
                 || matches!(
                     name.text.as_str(),
-                    "Task" | "Tcp" | "Http" | "WebSocket" | "Rpc" | "Sql" | "Process" | "C" | "Wit"
+                    "Task"
+                        | "Tcp"
+                        | "Http"
+                        | "WebSocket"
+                        | "Rpc"
+                        | "Sql"
+                        | "Process"
+                        | "C"
+                        | "Wit"
+                        | "Ai"
                 ) && self.next_text().starts_with(char::is_lowercase))
         {
             self.bump();

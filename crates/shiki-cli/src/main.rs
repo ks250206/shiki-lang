@@ -1,4 +1,6 @@
 #[cfg(not(target_family = "wasm"))]
+mod assist;
+#[cfg(not(target_family = "wasm"))]
 mod backend;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
@@ -66,6 +68,10 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
        shiki add <alias> --path <directory>
        shiki remove <alias>
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
+       shiki inspect FILE [--format json]
+       shiki patch FILE PATCH.json
+       shiki notebook FILE [--approve NAME ...] | notebook --stdio
+       shiki mcp [--stdio]
        shiki lsp
        shiki repl
        shiki doctor [--format json]
@@ -74,6 +80,13 @@ const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
+    #[cfg(not(target_family = "wasm"))]
+    if args
+        .peek()
+        .is_some_and(|arg| matches!(arg.as_str(), "inspect" | "patch" | "notebook" | "mcp"))
+    {
+        return assist::command(&args.collect::<Vec<_>>());
+    }
     if args.peek().is_some_and(|arg| arg == "fmt") {
         return fmt::command(&args.skip(1).collect::<Vec<_>>());
     }

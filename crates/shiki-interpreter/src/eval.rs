@@ -28,7 +28,11 @@ impl From<Diagnostic> for Exit {
 }
 
 #[cfg(not(target_family = "wasm"))]
+mod notebook;
+#[cfg(not(target_family = "wasm"))]
 mod tasks;
+#[cfg(not(target_family = "wasm"))]
+pub use notebook::{Cell, Notebook};
 
 impl Checked<'_> {
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
@@ -55,6 +59,8 @@ impl Checked<'_> {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
             control: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            cells: None,
             captures: &self.captures,
             out,
             #[cfg(not(target_family = "wasm"))]
@@ -73,6 +79,8 @@ impl Checked<'_> {
                 globals: &self.globals,
                 #[cfg(not(target_family = "wasm"))]
                 control: Default::default(),
+                #[cfg(not(target_family = "wasm"))]
+                cells: None,
                 captures: &self.captures,
                 out,
                 #[cfg(not(target_family = "wasm"))]
@@ -91,6 +99,8 @@ struct Vm<'a> {
     #[cfg(not(target_family = "wasm"))]
     control: crate::host::Control,
     #[cfg(not(target_family = "wasm"))]
+    cells: Option<&'a Scope>,
+    #[cfg(not(target_family = "wasm"))]
     policy: &'a crate::Policy,
     globals: &'a Globals<'a>,
     captures: &'a HashMap<Span, HashSet<String>>,
@@ -108,6 +118,10 @@ impl Vm<'_> {
                 f.name.span,
                 "async execution needs the native interpreter",
             ));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
+            return Ok(v.clone());
         }
         if self.depth >= 512 {
             return Err(Diagnostic::new(
@@ -606,6 +620,8 @@ impl Session {
             globals: &checked.globals,
             #[cfg(not(target_family = "wasm"))]
             control: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            cells: None,
             #[cfg(not(target_family = "wasm"))]
             policy: &crate::Policy::default(),
             captures: &checked.captures,

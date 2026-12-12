@@ -36,6 +36,16 @@ impl Checked<'_> {
         Some((span, definition, ty))
     }
 
+    pub fn references(&self, decl: Span) -> Vec<Span> {
+        let mut refs: Vec<_> = self
+            .definitions
+            .iter()
+            .filter_map(|(site, target)| (*target == decl && *site != decl).then_some(*site))
+            .collect();
+        refs.sort_unstable();
+        refs
+    }
+
     pub fn type_at(&self, span: Span) -> Option<&Ty> {
         self.types.get(&span)
     }
@@ -46,6 +56,37 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
 }
 
 pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fallible<Checked<'_>> {
+    let mut holes = vec![];
+    let result = infer_program(program, layout, &mut holes)?;
+    if let Some(hole) = holes.first() {
+        return Err(Diagnostic::new(
+            "SHK-H001",
+            hole.span,
+            format!("unfilled hole ?{} expects {}", hole.name, hole.ty),
+        ));
+    }
+    Ok(result)
+}
+
+#[derive(Debug)]
+pub struct Hole {
+    pub name: String,
+    pub span: Span,
+    pub ty: Ty,
+}
+
+/// Incomplete programs never escape this API as executable Checked values.
+pub fn inspect(program: &Program) -> Fallible<Vec<Hole>> {
+    let mut holes = vec![];
+    infer_program(program, ModuleLayout::ByFile, &mut holes)?;
+    Ok(holes)
+}
+
+fn infer_program<'a>(
+    program: &'a Program,
+    layout: ModuleLayout,
+    holes: &mut Vec<Hole>,
+) -> Fallible<Checked<'a>> {
     let globals = Globals::collect(program, layout)?;
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
@@ -76,6 +117,7 @@ pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fall
             captures: &mut captures,
             comparisons: vec![],
             keys: vec![],
+            holes: vec![],
             effects: &f.effects,
             asynchronous: f.asynchronous,
             contract: true,
@@ -123,6 +165,10 @@ pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fall
                 ));
             }
         }
+        for mut hole in checker.holes {
+            hole.ty = checker.inf.resolve(&hole.ty);
+            holes.push(hole);
+        }
         for (span, key) in checker.keys {
             let key = checker.inf.resolve(&key);
             if !key.ambiguous() {
@@ -165,6 +211,7 @@ struct Checker<'a> {
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
     keys: Vec<(Span, Ty)>,
+    holes: Vec<Hole>,
     effects: &'a Effects,
     asynchronous: bool,
     contract: bool,
@@ -383,6 +430,10 @@ impl Checker<'_> {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
                 return Ok(fallible(self.task(&args[1], false)?));
+            }
+            "Ai.generate_int" => {
+                self.require("LLM", n.span)?;
+                ("Network", vec![Str], Int)
             }
             "Task.sleep" => ("Clock", vec![Int], Ty::Unit),
             "Http.get" => ("Network", vec![Str, Str], Str),
@@ -727,6 +778,15 @@ impl Checker<'_> {
                 }
             }
             Lit(l) => Ty::of(l),
+            Var(n) if n.text.starts_with('?') => {
+                let ty = self.inf.fresh();
+                self.holes.push(Hole {
+                    name: n.text[1..].to_owned(),
+                    span: n.span,
+                    ty: ty.clone(),
+                });
+                ty
+            }
             Var(n) => match self.lookup(n)? {
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
