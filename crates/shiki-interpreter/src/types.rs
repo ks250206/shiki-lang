@@ -520,6 +520,11 @@ impl<'a> Globals<'a> {
             ),
         ] {
             g.parameters.insert(name.into(), vec![]);
+            // Host records have no source declaration or column aliases.
+            // Preserve their previous lexicographic CSV order.
+            let mut columns: Vec<_> = fields.iter().map(|&(key, _)| (key, key)).collect();
+            columns.sort_unstable();
+            g.csv_fields.insert(name.into(), columns);
             g.records.insert(
                 name.into(),
                 fields

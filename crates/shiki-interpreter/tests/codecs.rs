@@ -216,3 +216,13 @@ fn main() -> Result[Unit,String] {
 "#,
     );
 }
+
+#[test]
+fn csv_host_records_keep_their_canonical_column_names_and_order() {
+    run(r#"fn main() {
+  let files: Result[Array[FileMetadata], String] = Csv.decode("size,kind,modified_ms\n123,file,456\n")
+  let processes: Result[Array[ProcessOutput], String] = Csv.decode("stdout,stderr,code\nok,error,0\n")
+  assert Csv.encode(files.unwrap_or([])) == Ok("kind,modified_ms,size\r\nfile,456,123\r\n")
+  assert Csv.encode(processes.unwrap_or([])) == Ok("code,stderr,stdout\r\n0,error,ok\r\n")
+}"#).unwrap();
+}
