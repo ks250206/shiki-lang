@@ -1,5 +1,6 @@
 use shiki_syntax::*;
 mod extensions;
+mod transfer;
 use extensions::Projection;
 pub(crate) use extensions::TypeScope;
 use std::{
@@ -951,6 +952,12 @@ impl<'a> Globals<'a> {
             if !visited.insert((std::ptr::from_ref(ty), required)) {
                 continue;
             }
+            if transfer::MARKERS.contains(&required) {
+                if !self.transfer(ty, required, available) {
+                    return false;
+                }
+                continue;
+            }
             match ty {
                 Ty::Param(param) => {
                     if !available
@@ -982,7 +989,23 @@ impl<'a> Globals<'a> {
 
     fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {
         let mut names = self.names.clone();
+        for name in transfer::MARKERS {
+            self.traits.insert(
+                name.into(),
+                Interface {
+                    public: true,
+                    items: HashSet::new(),
+                    methods: HashMap::new(),
+                },
+            );
+        }
         for t in &program.traits {
+            if transfer::MARKERS.contains(&t.name.text.rsplit("::").next().unwrap()) {
+                return Err(trait_error(
+                    &t.name,
+                    "Send and Sync are compiler-defined traits",
+                ));
+            }
             unique(&mut names, &t.name)?;
             let generics = [TypeParam {
                 name: Name {
@@ -1067,6 +1090,12 @@ impl<'a> Globals<'a> {
                 ));
             }
             let interface = if let Some(n) = &i.interface {
+                if transfer::MARKERS.contains(&n.text.as_str()) {
+                    return Err(trait_error(
+                        n,
+                        "Send and Sync are derived from fields and cannot be implemented explicitly",
+                    ));
+                }
                 let t = self.traits.get(&n.text).ok_or_else(|| unknown(n))?;
                 if self
                     .implemented

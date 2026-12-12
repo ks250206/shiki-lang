@@ -226,3 +226,14 @@ test('the first guide example rejects addition across dimensions', async () => {
   assert.equal(result.code, 1)
   assert.match(result.stderr, /Volt|Ampere|dimension/)
 })
+
+test('Why Shiki distinguishes dimension errors from a failing precondition', async () => {
+  const text = source('resistance')
+  const run = (input, command) => execute(module, {[main]: input}, command)
+  assert.deepEqual(await run(text, 'run'), {code: 0, stdout: '2.5 Ohm\n', stderr: ''})
+  const swapped = text.replace('resistance(v, i)', 'resistance(i, v)')
+  assert.match((await run(swapped, 'check')).stderr, /SHK-T001.*Volt.*Ampere/)
+  const zero = text.replace('Ampere](2.0)', 'Ampere](0.0)')
+  assert.equal((await run(zero, 'check')).code, 0)
+  assert.match((await run(zero, 'run')).stderr, /SHK-R004/)
+})

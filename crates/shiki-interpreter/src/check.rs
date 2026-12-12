@@ -595,7 +595,39 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Tasks are affine by construction. Only these three sites can consume a call.
+    // Only join/select hand prepared arguments to worker threads. A direct
+    // await, timeout or permit alone runs in the calling VM.
+    fn worker(&mut self, expr: &Expr) -> Fallible<Ty> {
+        let guarded = matches!(&expr.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
+        let result = self.task(expr, guarded)?;
+        let mut call = expr;
+        loop {
+            let ExprKind::Call(name, args) = &call.kind else {
+                unreachable!("checked task");
+            };
+            if matches!(name.text.as_str(), "Mutex.with" | "Semaphore.with") {
+                // The gate is statically a synchronized resource. Inspect
+                // the guarded job itself, not the unevaluated task wrapper.
+                call = &args[1];
+                continue;
+            }
+            for arg in args {
+                let ty = self.types[&arg.span].clone();
+                self.inf
+                    .obligations
+                    .push((ty.clone(), "Send".into(), arg.span));
+                if !self.globals.is_affine(&self.inf.resolve(&ty)) {
+                    self.inf.obligations.push((ty, "Sync".into(), arg.span));
+                }
+            }
+            break;
+        }
+        self.inf
+            .obligations
+            .push((result.clone(), "Send".into(), expr.span));
+        Ok(result)
+    }
+
     fn task(&mut self, expr: &Expr, group: bool) -> Fallible<Ty> {
         use Ty::{Int, String as Str};
         let expected = || Diagnostic::new("SHK-E002", expr.span, "expected a direct async call");
@@ -634,15 +666,19 @@ impl Checker<'_> {
                         format!("{} expects 2 to {MAX_TASKS} tasks", n.text),
                     ));
                 }
-                let guarded = |e: &Expr| matches!(&e.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
-                let mut t = self.task(&args[0], guarded(&args[0]))?;
+                let mut t = self.worker(&args[0])?;
                 for arg in &args[1..] {
-                    let next = self.task(arg, guarded(arg))?;
+                    let next = self.worker(arg)?;
                     t = self.join(t, next, arg.span)?;
                 }
                 return Ok(if n.text == "Task.select" {
                     Ty::Named(TUPLE.into(), vec![Int, t])
                 } else {
+                    self.inf.copy_required.push((
+                        t.clone(),
+                        n.span,
+                        "Task.join collects reusable results",
+                    ));
                     Ty::Array(Box::new(t))
                 });
             }

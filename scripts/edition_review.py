@@ -447,11 +447,15 @@ def artifact(cli, version, backend, old):
                       ('features',['x']),('sha256','0'*64),('target','invalid'),('backend','mir')]:
         source(record,json.dumps({**metadata,key:value}))
         run('abi',name,'--metadata','record.json','--compatible',cwd=base,status=1)
-    if not old and version in {'1.18.0-dev', '1.32.0-dev'}:
+    if not old and re.fullmatch(r'1\.\d+\.0-dev',version):
+        minor = int(version.split('.')[1])
         # Synthetic metadata tests the acceptance rule, not artifact provenance.
         for release, status in [('1.0.0-rc.1',0),('1.17.0-dev',0),('1.17.0',0),
                                 ('1.18.0',int(version == '1.18.0-dev')),('1.19.0-dev',1),
-                                ('1.32.0',1),('1.33.0-dev',1),('0.9.0',1),('2.0.0',1)]:
+                                ('1.32.0',int(minor <= 32)),('1.33.0-dev',1),
+                                *[(f'1.{v}.0-dev',0) for v in (21,32,36,40) if v < minor],
+                                (f'1.{minor}.0',1),(f'1.{minor+1}.0-dev',1),
+                                ('0.9.0',1),('2.0.0',1)]:
             source(record,json.dumps({**metadata,'compilerVersion':release}))
             run('abi',name,'--metadata','record.json',cwd=base,status=1)
             run('abi',name,'--metadata','record.json','--compatible',cwd=base,status=status)

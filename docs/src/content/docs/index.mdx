@@ -8,16 +8,16 @@ hero:
   image:
     html: '<img src="./crane.svg" width="540" height="375" alt="" />'
   actions:
+    - text: なぜ Shiki？
+      link: ./guide/why/
+      icon: right-arrow
     - text: はじめる
       link: ./guide/start/
-      icon: right-arrow
+      icon: open-book
+      variant: secondary
     - text: Playground
       link: ./playground/
       icon: rocket
-      variant: secondary
-    - text: 文法早見表
-      link: ./reference/syntax/
-      icon: open-book
       variant: secondary
 ---
 import Chapters from '../../Chapters.astro'
@@ -34,5 +34,7 @@ import power from '../../../../examples/power.shiki?raw'
   </div>
   <Code code={power.trimEnd()} lang="shiki" title="power.shiki" />
 </section>
+
+[文法早見表を開く](./reference/syntax/)
 
 <Chapters />

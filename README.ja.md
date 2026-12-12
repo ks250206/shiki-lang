@@ -2,13 +2,13 @@
 
 [English](README.md) · **日本語**
 
-[公式ガイド](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code 拡張](https://ks250206.github.io/shiki-lang/guide/tools/)
+[公式ガイド](https://ks250206.github.io/shiki-lang/) · [なぜ Shiki？](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code 拡張](https://ks250206.github.io/shiki-lang/guide/tools/)
 
 Shiki は科学・工学・検証可能な計算のための、静的型付きで式を中心とする実験的な汎用言語です。MoonBit、Lean 4、Dafny や科学技術計算向け言語を参考にしています。
 
 ## まず動かす
 
-[1.32.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[1.36.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {
