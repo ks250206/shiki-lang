@@ -1,0 +1,680 @@
+module std.xps
+
+// X-ray photoelectron spectra on a binding-energy axis (ADR 0070): reading
+// VAMAS and CSV text, backgrounds, singlet and doublet peak models, curve
+// fitting, quantification and a fit plot. Every function is pure; the caller
+// reads files with its own FileSystem permission and passes the text.
+
+import std.math
+import std.numeric
+import std.plot
+import std.spectroscopy as spec
+
+// A spectrum: binding energies in eV (strictly increasing or strictly
+// decreasing), finite counts of the same length and a label such as "C 1s".
+// Build it with Spectrum.try_from(energy, counts, label).
+pub struct Spectrum {
+  pub energy: Array[F64],
+  pub counts: Array[F64],
+  pub label: String,
+  invariant valid_axis(energy, counts)
+}
+
+fn all_finite(xs: Array[F64]) -> Bool {
+  xs.iter().all(fn(x: F64) { x.is_finite() })
+}
+
+fn monotonic(xs: Array[F64]) -> Bool {
+  let n = xs.len()
+  if n < 2 { return false }
+  let rising = xs[1] > xs[0]
+  for i in 1..<n {
+    if rising && !(xs[i] > xs[i - 1]) { return false }
+    if !rising && !(xs[i] < xs[i - 1]) { return false }
+  }
+  true
+}
+
+fn valid_axis(energy: Array[F64], counts: Array[F64]) -> Bool {
+  energy.len() >= 2 && energy.len() <= 65536 && energy.len() == counts.len() && all_finite(energy) && all_finite(counts) && monotonic(energy)
+}
+
+impl Spectrum {
+  pub fn len(self: Self) -> Int { self.energy.len() }
+
+  // Charge correction: every binding energy moves by delta eV.
+  pub fn shift(self: Self, delta: F64) -> Result[Spectrum, String] {
+    if !delta.is_finite() { return Err("shift must be finite") }
+    let moved = self.energy.iter().map(fn(e: F64) { e + delta }).collect()
+    Spectrum.try_from(moved, self.counts, self.label)
+  }
+
+  // The points with low <= energy <= high, in the original order.
+  pub fn crop(self: Self, low: F64, high: F64) -> Result[Spectrum, String] {
+    if !(low < high) || !low.is_finite() || !high.is_finite() {
+      return Err("crop requires finite low < high")
+    }
+    let energy = self.energy
+    let keep = (0..<energy.len()).filter(fn(i: Int) { energy[i] >= low && energy[i] <= high }).collect()
+    if keep.len() < 2 { return Err("crop leaves fewer than 2 points") }
+    let counts = self.counts
+    Spectrum.try_from(keep.iter().map(fn(i: Int) { energy[i] }).collect(), keep.iter().map(fn(i: Int) { counts[i] }).collect(), self.label)
+  }
+}
+
+// The first spectrum with this label, if any.
+pub fn find(spectra: Array[Spectrum], label: String) -> Option[Spectrum] {
+  for s in spectra {
+    if s.label == label { return Some(s) }
+  }
+  None
+}
+
+// --- Reading ---
+
+// Two numeric columns, binding energy and counts, separated by commas, tabs,
+// semicolons or spaces (the first of these found on each line). Blank lines and lines starting with # are skipped; one header
+// line before the data is allowed and its second column becomes the label.
+pub fn from_csv(text: String) -> Result[Spectrum, String] {
+  if text.len() > 16777216 { return Err("CSV text exceeds 16 MiB") }
+  let mut label = ""
+  let mut energy: Array[F64] = []
+  let mut counts: Array[F64] = []
+  let mut row = 0
+  for raw in text.lines() {
+    row += 1
+    let line = raw.trim()
+    if line.is_empty() || line.starts_with("#") { continue }
+    let parts = if line.contains(",") { line.split(",") } else if line.contains("\t") { line.split("\t") } else if line.contains(";") { line.split(";") } else { line.split_whitespace() }
+    let fields = parts.iter().map(fn(f: String) { f.trim() }).collect()
+    if fields.len() < 2 { return Err("line " + row.to_string() + ": expected two columns") }
+    match (fields[0].to_f64(), fields[1].to_f64()) {
+      (Some(e), Some(c)) => {
+        if energy.len() >= 65536 { return Err("CSV has more than 65536 points") }
+        energy = energy.push(e)
+        counts = counts.push(c)
+      },
+      _ => {
+        if !energy.is_empty() || !label.is_empty() {
+          return Err("line " + row.to_string() + ": expected numbers")
+        }
+        label = fields[1]
+        if label.is_empty() { label = " " }
+      },
+    }
+  }
+  Spectrum.try_from(energy, counts, label.trim())
+}
+
+fn line_at(lines: Array[String], i: Int) -> Result[String, String] {
+  if i >= lines.len() { return Err("VAMAS text ends early at line " + (i + 1).to_string()) }
+  Ok(lines[i].trim())
+}
+
+fn int_at(lines: Array[String], i: Int) -> Result[Int, String] {
+  let text = line_at(lines, i)?
+  match text.to_int() {
+    Some(n) => if n < 0 || n > 16777216 { Err("VAMAS count out of range at line " + (i + 1).to_string()) } else { Ok(n) },
+    None => Err("VAMAS expects an integer at line " + (i + 1).to_string()),
+  }
+}
+
+fn f64_at(lines: Array[String], i: Int) -> Result[F64, String] {
+  let text = line_at(lines, i)?
+  match text.to_f64() {
+    Some(x) => if x.is_finite() { Ok(x) } else { Err("VAMAS expects a finite number at line " + (i + 1).to_string()) },
+    None => Err("VAMAS expects a number at line " + (i + 1).to_string()),
+  }
+}
+
+fn sputter_technique(technique: String) -> Bool {
+  ["FABMS", "FABMS energy spec", "ISS", "SIMS", "SIMS energy spec", "SNMS", "SNMS energy spec"].contains(technique)
+}
+
+// ISO 14976 VAMAS text in the NORM or SDP experiment mode with REGULAR scans
+// and an empty parameter inclusion list. Each block becomes one spectrum of
+// its first corresponding variable, labelled "<species> <transition>" (or by
+// the block identifier). Blocks recorded in kinetic energy are converted to
+// binding energy as source energy - kinetic energy - analyser work function.
+pub fn from_vamas(text: String) -> Result[Array[Spectrum], String] {
+  if text.len() > 67108864 { return Err("VAMAS text exceeds 64 MiB") }
+  let lines = text.lines()
+  if !line_at(lines, 0)?.contains("VAMAS") { return Err("not a VAMAS file") }
+  let mut i = 5
+  i += int_at(lines, i)? + 1
+  let mode = line_at(lines, i)?
+  let scan = line_at(lines, i + 1)?
+  i += 2
+  if mode != "NORM" && mode != "SDP" {
+    return Err("unsupported VAMAS experiment mode " + mode)
+  }
+  if scan != "REGULAR" { return Err("unsupported VAMAS scan mode " + scan) }
+  i += 1
+  let variables = int_at(lines, i)?
+  i += 1 + 2 * variables
+  // Entries of the inclusion list say which block parameters are omitted.
+  if line_at(lines, i)? != "0" { return Err("VAMAS parameter inclusion lists are not supported") }
+  i += 1
+  i += int_at(lines, i)? + 1
+  let future_experiment = int_at(lines, i)?
+  let future_block = int_at(lines, i + 1)?
+  i += 2 + future_experiment
+  let blocks = int_at(lines, i)?
+  i += 1
+  if blocks > 4096 { return Err("VAMAS has more than 4096 blocks") }
+  let mut spectra: Array[Spectrum] = []
+  for _ in 0..<blocks {
+    let block = line_at(lines, i)?
+    i += 9
+    i += int_at(lines, i)? + 1
+    let technique = line_at(lines, i)?
+    i += 1 + variables + 1
+    if mode == "SDP" || sputter_technique(technique) { i += 3 }
+    let source_energy = f64_at(lines, i)?
+    i += 4 + 2 + 2
+    if technique == "AES diff" { i += 1 }
+    i += 1
+    let work_function = f64_at(lines, i)?
+    i += 1 + 1 + 2 + 2
+    let species = line_at(lines, i)?
+    let transition = line_at(lines, i + 1)?
+    i += 3
+    let abscissa = line_at(lines, i)?.to_lower()
+    let start = f64_at(lines, i + 2)?
+    let step = f64_at(lines, i + 3)?
+    i += 4
+    let columns = int_at(lines, i)?
+    if columns < 1 { return Err("VAMAS block " + block + " has no corresponding variables") }
+    i += 1 + 2 * columns + 4
+    if mode == "SDP" && ["AES diff", "AES dir", "EDX", "ELS", "UPS", "XPS", "XRF"].contains(technique) { i += 7 }
+    i += 3
+    i += 3 * int_at(lines, i)? + 1
+    i += future_block
+    let total = int_at(lines, i)?
+    i += 1 + 2 * columns
+    if total % columns != 0 || total / columns < 2 || total / columns > 65536 {
+      return Err("VAMAS block " + block + " has an invalid number of ordinate values")
+    }
+    if i + total > lines.len() { return Err("VAMAS block " + block + " is truncated") }
+    let first = i
+    let points = total / columns
+    let values = (0..<points).map(fn(j: Int) { lines[first + j * columns].trim().to_f64() }).collect()
+    if values.iter().any(fn(v: Option[F64]) { v.is_none() }) {
+      return Err("VAMAS block " + block + " has a non-numeric ordinate")
+    }
+    i += total
+    let kinetic = abscissa.starts_with("kinetic")
+    if !kinetic && !abscissa.starts_with("binding") {
+      return Err("VAMAS block " + block + " has an unsupported abscissa " + abscissa)
+    }
+    let energy = (0..<points).map(fn(j: Int) {
+      let x = start + j.to_f64() * step
+      if kinetic { source_energy - x - work_function } else { x }
+    }).collect()
+    let name = (species + " " + transition).trim()
+    let label = if name.is_empty() { block } else { name }
+    let counts = values.iter().map(fn(v: Option[F64]) { v.unwrap_or(0.0) }).collect()
+    spectra = spectra.push(Spectrum.try_from(energy, counts, label).map_err(fn(e: String) { "VAMAS block " + block + ": " + e })?)
+  }
+  Ok(spectra)
+}
+
+// --- Backgrounds (same length and order as the spectrum) ---
+
+pub struct ShirleyOptions {
+  pub max_iterations: Int,
+  pub tolerance: F64,
+}
+
+pub fn shirley_options() -> ShirleyOptions {
+  ShirleyOptions { max_iterations: 50, tolerance: 1.0e-6 }
+}
+
+// Iterative Shirley background between the two end points.
+pub fn shirley(s: Spectrum, options: ShirleyOptions) -> Result[Array[F64], String] {
+  spec.shirley_background(s.energy, s.counts, options.max_iterations, options.tolerance)
+}
+
+// Tougaard's universal cross section K(T) = b T / (c + T^2)^2 in eV^2. With
+// match_end, b is scaled so the background meets the counts at the high
+// binding-energy end.
+pub struct TougaardOptions {
+  pub b: F64,
+  pub c: F64,
+  pub match_end: Bool,
+}
+
+pub fn tougaard_options() -> TougaardOptions {
+  TougaardOptions { b: 2866.0, c: 1643.0, match_end: false }
+}
+
+// One-step Tougaard background: the counts at the low binding-energy end plus
+// the integral of K(E - E') (j(E') - j_low) over lower binding energies E',
+// by the trapezoid rule. Up to 4096 points (the cost grows as n^2).
+pub fn tougaard(s: Spectrum, options: TougaardOptions) -> Result[Array[F64], String] {
+  let n = s.len()
+  if n > 4096 { return Err("tougaard supports up to 4096 points") }
+  if !(options.b > 0.0) || !(options.c > 0.0) || !options.b.is_finite() || !options.c.is_finite() {
+    return Err("tougaard requires finite b > 0 and c > 0")
+  }
+  let rising = s.energy[1] > s.energy[0]
+  let order = (0..<n).map(fn(k: Int) { if rising { k } else { n - 1 - k } }).collect()
+  let e = order.iter().map(fn(k: Int) { s.energy[k] }).collect()
+  let y = order.iter().map(fn(k: Int) { s.counts[k] }).collect()
+  let low = y[0]
+  let b = options.b
+  let c = options.c
+  let kernel = fn(t: F64) { b * t / ((c + t * t) * (c + t * t)) }
+  let loss = (0..<n).map(fn(i: Int) {
+    let mut sum = 0.0
+    for k in 0..<i {
+      let left = kernel(e[i] - e[k]) * (y[k] - low)
+      let right = kernel(e[i] - e[k + 1]) * (y[k + 1] - low)
+      sum += 0.5 * (left + right) * (e[k + 1] - e[k])
+    }
+    sum
+  }).collect()
+  let scale = if options.match_end && loss[n - 1] != 0.0 { (y[n - 1] - low) / loss[n - 1] } else { 1.0 }
+  let sorted = loss.iter().map(fn(v: F64) { low + scale * v }).collect()
+  Ok(order.iter().map(fn(k: Int) { sorted[k] }).collect())
+}
+
+// A straight line through the first and last points.
+pub fn linear_background(s: Spectrum) -> Array[F64] {
+  let n = s.len()
+  let e0 = s.energy[0]
+  let y0 = s.counts[0]
+  let slope = (s.counts[n - 1] - y0) / (s.energy[n - 1] - e0)
+  s.energy.iter().map(fn(e: F64) { y0 + slope * (e - e0) }).collect()
+}
+
+// --- Peak models ---
+
+// Line shapes, all specified by FWHM and area. Sum is the pseudo-Voigt
+// (eta = Lorentzian fraction, 0..=1), Product the Gaussian-Lorentzian product
+// GL(m) (0..=1), Tail the Doniach-Sunjic shape with asymmetry alpha (0..<1)
+// whose tail extends to higher binding energy; its tail is not integrable, so
+// its area is counted within 10 FWHM of the center.
+pub enum Shape {
+  Sum(F64),
+  Product(F64),
+  Tail(F64),
+}
+
+// A peak or its initial guess: center (eV), FWHM (eV), area (counts eV).
+pub struct Component {
+  pub center: F64,
+  pub fwhm: F64,
+  pub area: F64,
+  pub shape: Shape,
+}
+
+// Two spin-orbit lines of the same shape and FWHM. main is the line of higher
+// j; the partner lies splitting eV higher in binding energy with ratio times
+// its area. vary_splitting and vary_ratio free them in the fit.
+pub struct Doublet {
+  pub main: Component,
+  pub splitting: F64,
+  pub ratio: F64,
+  pub vary_splitting: Bool,
+  pub vary_ratio: Bool,
+}
+
+// p (2:1), d (3:2) and f (4:3) doublets with fixed splitting and ratio.
+pub fn p_doublet(main: Component, splitting: F64) -> Doublet {
+  Doublet { main: main, splitting: splitting, ratio: 0.5, vary_splitting: false, vary_ratio: false }
+}
+
+pub fn d_doublet(main: Component, splitting: F64) -> Doublet {
+  Doublet { main: main, splitting: splitting, ratio: 2.0 / 3.0, vary_splitting: false, vary_ratio: false }
+}
+
+pub fn f_doublet(main: Component, splitting: F64) -> Doublet {
+  Doublet { main: main, splitting: splitting, ratio: 0.75, vary_splitting: false, vary_ratio: false }
+}
+
+pub enum Peak {
+  Single(Component),
+  Pair(Doublet),
+}
+
+fn simpson(f: fn(F64) -> F64, a: F64, b: F64, intervals: Int) -> F64 {
+  let h = (b - a) / intervals.to_f64()
+  let mut sum = f(a) + f(b)
+  for k in 1..<intervals {
+    let w = if k % 2 == 1 { 4.0 } else { 2.0 }
+    sum += w * f(a + k.to_f64() * h)
+  }
+  sum * h / 3.0
+}
+
+// Area of the unit-height shape with FWHM 1.
+fn unit_area(shape: Shape) -> Result[F64, String] {
+  let gauss = (math.pi() / (4.0 * math.ln2())).sqrt()
+  match shape {
+    Sum(eta) => {
+      if !(eta >= 0.0 && eta <= 1.0) { return Err("pseudo-Voigt eta must be in 0..=1") }
+      Ok(eta * math.pi() / 2.0 + (1.0 - eta) * gauss)
+    },
+    Product(m) => {
+      if !(m >= 0.0 && m <= 1.0) { return Err("GL product mix must be in 0..=1") }
+      if m == 0.0 { return Ok(gauss) }
+      // u = tan(t) / (2 sqrt(m)) turns the Lorentzian factor into dt.
+      let root = m.sqrt()
+      let a = 4.0 * math.ln2() * (1.0 - m)
+      let half = 0.5 * math.pi()
+      let f = fn(t: F64) {
+        if t.abs() >= half { return 0.0 }
+        let u = t.sin() / t.cos() / (2.0 * root)
+        let expo = -a * u * u
+        if a == 0.0 { 1.0 } else if expo < -745.0 { 0.0 } else { expo.exp() }
+      }
+      Ok(simpson(f, -half, half, 2000) / (2.0 * root))
+    },
+    Tail(alpha) => {
+      if !(alpha >= 0.0 && alpha < 1.0) { return Err("Doniach-Sunjic alpha must be in 0..<1") }
+      let f = fn(u: F64) { spec.doniach_sunjic(u, 1.0, 0.0, 1.0, alpha).unwrap_or(0.0) }
+      Ok(simpson(f, -10.0, 10.0, 8000))
+    },
+  }
+}
+
+// Height-1 shape value at binding energy x.
+fn shape_at(shape: Shape, x: F64, center: F64, fwhm: F64) -> F64 {
+  let value = match shape {
+    Sum(eta) => spec.pseudo_voigt(x, 1.0, center, fwhm, eta),
+    Product(m) => spec.gl_product(x, 1.0, center, fwhm, m),
+    // The tail of the kinetic-energy shape points to higher binding energy.
+    Tail(alpha) => spec.doniach_sunjic(2.0 * center - x, 1.0, center, fwhm, alpha),
+  }
+  value.unwrap_or(0.0)
+}
+
+fn check_component(c: Component) -> Result[F64, String] {
+  if !c.center.is_finite() || !(c.fwhm > 0.0) || !c.fwhm.is_finite() || !(c.area >= 0.0) || !c.area.is_finite() {
+    return Err("components need a finite center, fwhm > 0 and area >= 0")
+  }
+  unit_area(c.shape)
+}
+
+// --- Fitting ---
+
+pub struct FitOptions {
+  // Fit only the points with low <= energy <= high.
+  pub range: Option[(F64, F64)],
+  // Give every peak the same FWHM.
+  pub link_fwhm: Bool,
+  pub max_iterations: Int,
+}
+
+pub fn fit_options() -> FitOptions {
+  FitOptions { range: None, link_fwhm: false, max_iterations: 200 }
+}
+
+pub struct Estimate {
+  pub value: F64,
+  // One standard error; 0 for a fixed parameter.
+  pub error: F64,
+}
+
+// A fitted peak. For a doublet, area is that of the main line.
+pub struct FittedPeak {
+  pub center: Estimate,
+  pub fwhm: Estimate,
+  pub area: Estimate,
+  pub splitting: Option[Estimate],
+  pub ratio: Option[Estimate],
+}
+
+pub struct XpsFit {
+  pub peaks: Array[FittedPeak],
+  // The fitted points, with their background, one curve per line (two per
+  // doublet, without background), the envelope (background plus all lines)
+  // and counts - envelope.
+  pub energy: Array[F64],
+  pub counts: Array[F64],
+  pub background: Array[F64],
+  pub curves: Array[Array[F64]],
+  pub envelope: Array[F64],
+  pub residuals: Array[F64],
+  pub r_squared: F64,
+  pub reduced_chi_square: F64,
+}
+
+// Parameter indices of each peak (-1 when the peak has no such parameter).
+struct Layout {
+  shapes: Array[Shape],
+  norms: Array[F64],
+  centers: Array[Int],
+  widths: Array[Int],
+  areas: Array[Int],
+  splittings: Array[Int],
+  ratios: Array[Int],
+}
+
+// One curve per line: (peak, partner?) pairs evaluated at x.
+fn line_value(layout: Layout, p: Array[F64], peak: Int, partner: Bool, x: F64) -> F64 {
+  let fwhm = p[layout.widths[peak]]
+  let mut center = p[layout.centers[peak]]
+  let mut area = p[layout.areas[peak]]
+  if partner {
+    center += p[layout.splittings[peak]]
+    area *= p[layout.ratios[peak]]
+  }
+  area / (fwhm * layout.norms[peak]) * shape_at(layout.shapes[peak], x, center, fwhm)
+}
+
+fn model_at(layout: Layout, x: F64, p: Array[F64]) -> F64 {
+  let mut sum = 0.0
+  for k in 0..<layout.shapes.len() {
+    sum += line_value(layout, p, k, false, x)
+    if layout.splittings[k] >= 0 { sum += line_value(layout, p, k, true, x) }
+  }
+  sum
+}
+
+fn estimate(values: Array[F64], errors: Array[F64], i: Int) -> Estimate {
+  Estimate { value: values[i], error: errors[i] }
+}
+
+// Fit the peaks to counts - background. background has the spectrum's length
+// (from shirley, tougaard or linear_background). Centers stay within the
+// fitted range, FWHMs between half the point spacing and the range width.
+pub fn fit(s: Spectrum, background: Array[F64], peaks: Array[Peak], options: FitOptions) -> Result[XpsFit, String] {
+  if background.len() != s.len() || !all_finite(background) {
+    return Err("background must be finite and match the spectrum length")
+  }
+  if peaks.is_empty() || peaks.len() > 12 { return Err("expected 1 to 12 peaks") }
+  if options.max_iterations < 1 || options.max_iterations > 100000 {
+    return Err("max_iterations must be in 1..=100000")
+  }
+  let all = s.energy
+  let picked = match options.range {
+    Some((low, high)) => {
+      if !(low < high) { return Err("fit range requires low < high") }
+      (0..<all.len()).filter(fn(i: Int) { all[i] >= low && all[i] <= high }).collect()
+    },
+    None => (0..<all.len()).collect(),
+  }
+  if picked.len() < 3 { return Err("fit range holds fewer than 3 points") }
+  let energy = picked.iter().map(fn(i: Int) { s.energy[i] }).collect()
+  let counts = picked.iter().map(fn(i: Int) { s.counts[i] }).collect()
+  let base = picked.iter().map(fn(i: Int) { background[i] }).collect()
+  let signal = (0..<energy.len()).map(fn(i: Int) { counts[i] - base[i] }).collect()
+  let n = energy.len()
+  let low = energy[0].min(energy[n - 1])
+  let high = energy[0].max(energy[n - 1])
+  let span = high - low
+  let mut spacing = span
+  for i in 1..<n { spacing = spacing.min((energy[i] - energy[i - 1]).abs()) }
+  let narrow = 0.5 * spacing
+
+  let mut initial: Array[F64] = []
+  let mut lower: Array[F64] = []
+  let mut upper: Array[F64] = []
+  let mut vary: Array[Bool] = []
+  let mut shapes: Array[Shape] = []
+  let mut norms: Array[F64] = []
+  let mut centers: Array[Int] = []
+  let mut widths: Array[Int] = []
+  let mut areas: Array[Int] = []
+  let mut splittings: Array[Int] = []
+  let mut ratios: Array[Int] = []
+  let mut shared = -1
+  for peak in peaks {
+    let (main, pair) = match peak {
+      Single(c) => (c, None),
+      Pair(d) => (d.main, Some(d)),
+    }
+    norms = norms.push(check_component(main)?)
+    shapes = shapes.push(main.shape)
+    centers = centers.push(initial.len())
+    initial = initial.push(main.center.max(low).min(high))
+    lower = lower.push(low)
+    upper = upper.push(high)
+    vary = vary.push(true)
+    if options.link_fwhm && shared >= 0 {
+      widths = widths.push(shared)
+    } else {
+      widths = widths.push(initial.len())
+      if options.link_fwhm { shared = initial.len() }
+      initial = initial.push(main.fwhm.max(narrow).min(span))
+      lower = lower.push(narrow)
+      upper = upper.push(span)
+      vary = vary.push(true)
+    }
+    areas = areas.push(initial.len())
+    initial = initial.push(main.area)
+    lower = lower.push(0.0)
+    upper = upper.push(1.0e308)
+    vary = vary.push(true)
+    match pair {
+      Some(d) => {
+        if !(d.splitting > 0.0) || !d.splitting.is_finite() || !(d.ratio > 0.0) || !d.ratio.is_finite() {
+          return Err("doublets need splitting > 0 and ratio > 0")
+        }
+        splittings = splittings.push(initial.len())
+        initial = initial.push(d.splitting)
+        lower = lower.push(d.splitting.min(1.0e-6))
+        upper = upper.push(d.splitting.max(span))
+        vary = vary.push(d.vary_splitting)
+        ratios = ratios.push(initial.len())
+        initial = initial.push(d.ratio)
+        lower = lower.push(d.ratio.min(1.0e-3))
+        upper = upper.push(d.ratio.max(1.0e3))
+        vary = vary.push(d.vary_ratio)
+      },
+      None => {
+        splittings = splittings.push(-1)
+        ratios = ratios.push(-1)
+      },
+    }
+  }
+  let layout = Layout { shapes: shapes, norms: norms, centers: centers, widths: widths, areas: areas, splittings: splittings, ratios: ratios }
+  let settings = numeric.FitOptions { lower: lower, upper: upper, vary: vary, sigma: [], max_iterations: options.max_iterations, tolerance: 1.0e-10 }
+  let result = numeric.curve_fit_with(fn(x: F64, p: Array[F64]) { model_at(layout, x, p) }, energy, signal, initial, settings)?
+  let p = result.params
+  let errors = result.errors
+  let mut fitted: Array[FittedPeak] = []
+  let mut curves: Array[Array[F64]] = []
+  for k in 0..<peaks.len() {
+    let doublet = layout.splittings[k] >= 0
+    fitted = fitted.push(FittedPeak {
+      center: estimate(p, errors, layout.centers[k]),
+      fwhm: estimate(p, errors, layout.widths[k]),
+      area: estimate(p, errors, layout.areas[k]),
+      splitting: if doublet { Some(estimate(p, errors, layout.splittings[k])) } else { None },
+      ratio: if doublet { Some(estimate(p, errors, layout.ratios[k])) } else { None },
+    })
+    curves = curves.push(energy.iter().map(fn(x: F64) { line_value(layout, p, k, false, x) }).collect())
+    if doublet {
+      curves = curves.push(energy.iter().map(fn(x: F64) { line_value(layout, p, k, true, x) }).collect())
+    }
+  }
+  let envelope = (0..<n).map(fn(i: Int) { base[i] + model_at(layout, energy[i], p) }).collect()
+  Ok(XpsFit {
+    peaks: fitted,
+    energy: energy,
+    counts: counts,
+    background: base,
+    curves: curves,
+    residuals: (0..<n).map(fn(i: Int) { counts[i] - envelope[i] }).collect(),
+    envelope: envelope,
+    r_squared: result.r_squared,
+    reduced_chi_square: result.reduced_chi_square,
+  })
+}
+
+// --- Quantification ---
+
+// A peak area and the relative sensitivity factor of its line.
+pub struct Intensity {
+  pub area: F64,
+  pub sensitivity: F64,
+}
+
+// Atomic fractions (area / sensitivity, normalised to sum 1), in input order.
+pub fn quantify(lines: Array[Intensity]) -> Result[Array[F64], String] {
+  if lines.is_empty() { return Err("expected at least one line") }
+  for l in lines {
+    if !(l.area >= 0.0) || !l.area.is_finite() || !(l.sensitivity > 0.0) || !l.sensitivity.is_finite() {
+      return Err("areas must be finite and >= 0, sensitivities finite and > 0")
+    }
+  }
+  let scaled = lines.iter().map(fn(l: Intensity) { l.area / l.sensitivity }).collect()
+  let mut sum = 0.0
+  for v in scaled { sum += v }
+  if !(sum > 0.0) { return Err("total area is zero") }
+  let total = sum
+  Ok(scaled.iter().map(fn(v: F64) { v / total }).collect())
+}
+
+// --- Plot ---
+
+fn thin(xs: Array[F64], stride: Int) -> Array[F64] {
+  (0..<((xs.len() + stride - 1) / stride)).map(fn(i: Int) { xs[i * stride] }).collect()
+}
+
+fn bounds(series: Array[Array[F64]]) -> (F64, F64) {
+  let mut lo = series[0][0]
+  let mut hi = lo
+  for ys in series {
+    for y in ys {
+      lo = lo.min(y)
+      hi = hi.max(y)
+    }
+  }
+  let pad = if hi > lo { 0.05 * (hi - lo) } else { 1.0 }
+  (lo - pad, hi + pad)
+}
+
+// SVG of the fit: counts, background, each line on top of the background and
+// the envelope above, residuals below, binding energy decreasing to the
+// right. Up to 8 line curves are drawn; long spectra are thinned to 1024
+// points.
+pub fn plot_fit(s: Spectrum, result: XpsFit) -> Result[String, String] {
+  let n = result.energy.len()
+  if n < 2 { return Err("fit has fewer than 2 points") }
+  let stride = (n + 1023) / 1024
+  let x = thin(result.energy, stride)
+  let unit = "eV"
+  let mut series = [plot.scatter("counts", (unit, x), ("", thin(result.counts, stride))), plot.line("background", (unit, x), ("", thin(result.background, stride)))]
+  let mut shown = [thin(result.counts, stride)]
+  let base = result.background
+  for k in 0..<result.curves.len().min(8) {
+    let curve = result.curves[k]
+    let lifted = (0..<n).map(fn(i: Int) { curve[i] + base[i] }).collect()
+    series = series.push(plot.line("line " + (k + 1).to_string(), (unit, x), ("", thin(lifted, stride))))
+  }
+  series = series.push(plot.line("envelope", (unit, x), ("", thin(result.envelope, stride))))
+  shown = shown.push(thin(result.envelope, stride))
+  shown = shown.push(thin(result.background, stride))
+  let left = result.energy[0].max(result.energy[n - 1])
+  let right = result.energy[0].min(result.energy[n - 1])
+  let (ylo, yhi) = bounds(shown)
+  let top = plot.panel(plot.Axis { label: "Binding energy", low: left, high: right, intervals: 5 }, plot.Axis { label: "Counts", low: ylo, high: yhi, intervals: 4 }, series)?
+  let rest = thin(result.residuals, stride)
+  let (rlo, rhi) = bounds([rest, [0.0]])
+  let bottom = plot.panel(plot.Axis { label: "Binding energy", low: left, high: right, intervals: 5 }, plot.Axis { label: "Residual", low: rlo, high: rhi, intervals: 2 }, [plot.line("residual", (unit, x), ("", rest))])?
+  plot.svg(s.label, [top, bottom])
+}
