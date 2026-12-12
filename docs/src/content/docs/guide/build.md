@@ -1,6 +1,6 @@
 ---
 title: ビルドと実行
-description: 同じ Shiki プログラムをインタプリタ、WebAssembly、ネイティブで実行します。
+description: 同じ Shiki プログラムをインタプリタ、WebAssembly、ネイティブ、JavaScript で実行します。
 ---
 
 [CLI をインストール](../start/)したら、次のコードを `square.shiki` に保存します。
@@ -17,7 +17,7 @@ fn main() effects { Console } {
 49
 ```
 
-## 3つの方法で実行する
+## 4つの方法で実行する
 
 `shiki run` は標準でインタプリタを使用します。ネイティブ実行には安定版の Rust とリンカー、Wasm 実行にはさらに Node.js 24 と Rust の WASI ターゲットが必要です。
 
@@ -26,9 +26,12 @@ rustup target add wasm32-wasip1
 shiki run square.shiki
 shiki run square.shiki --target native
 shiki run square.shiki --target wasm
+shiki run square.shiki --target js
 ```
 
 どのコマンドも `49` を出力します。コンパイルする場合も、整数のオーバーフローや契約違反は実行時に検査します。
+
+JavaScript を実行する場合は Node.js 24.2 以降を使います。ライブラリを作る場合は [ES Modules と TypeScript の型宣言](../javascript/) や [ブラウザ向け Wasm と他言語連携](../interop/) を参照してください。
 
 ## 成果物を保存する
 

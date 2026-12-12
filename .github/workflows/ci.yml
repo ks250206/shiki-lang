@@ -59,11 +59,13 @@ jobs:
       - run: cargo +stable test --workspace --locked
       - run: sudo apt-get update -qq && sudo apt-get install -y z3
       - run: cargo +stable test --locked --test proof -- --ignored
+      - run: cargo +stable test --locked --test lsp explicit_proof_query
+      - run: cargo +stable run --locked -- check examples/strict.shiki --profile strict
       - run: cargo +stable run --locked -- prove examples/verified.shiki
       - run: cargo +stable run --locked -- prove examples/bounds.shiki
       - run: cargo +stable run --locked -- prove examples/neutrality.shiki
       - run: cargo +stable run --locked -- runtime fetch
-      - run: cargo +stable test --locked --test backends --test distribution -- --ignored
+      - run: cargo +stable test --locked --test backends --test distribution --test portable_standard -- --ignored
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
 
   interop:
@@ -85,13 +87,18 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           python3 -m venv "$RUNNER_TEMP/consumers"
-          "$RUNNER_TEMP/consumers/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 wasmtime==51.0.0
+          "$RUNNER_TEMP/consumers/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 wasmtime==51.0.0 pyarrow==26.0.1
           echo "$RUNNER_TEMP/consumers/bin" >> "$GITHUB_PATH"
           echo "SHIKI_PYTHON=$RUNNER_TEMP/consumers/bin/python" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-audit typescript@5.9.3
           echo "$RUNNER_TEMP/ts/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Exercise JavaScript, TypeScript, WIT, components, DLPack
-        run: cargo test --locked -p shiki-cli --test javascript --test interop -- --ignored
+      - name: Exercise JavaScript, TypeScript, WIT, components, DLPack and columnar files
+        run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science -- --ignored
+      - name: Exercise both web library formats in Chromium
+        working-directory: docs
+        run: |
+          npm ci --no-audit
+          node --test scripts/interop.test.mjs
 
   audit:
     runs-on: ubuntu-latest

@@ -1,0 +1,7 @@
+fn respond(method: String, path: String, body: String) -> String {
+  if path == "/echo" { body } else { method + " " + path }
+}
+
+async fn main() effects { Async, Network, Console } {
+  println(await Http.serve_once("127.0.0.1:8080", respond))
+}

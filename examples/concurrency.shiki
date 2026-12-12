@@ -1,0 +1,19 @@
+async fn send(out: Channel) -> Result[Unit, String] effects { Async } {
+  (await Channel.send(out, "A"))?
+  (await Channel.send(out, "B"))?
+  await Channel.close(out)
+}
+
+async fn receive(input: Channel) -> Result[Unit, String] effects { Async, Console } {
+  println((await Channel.recv(input))?)
+  println((await Channel.recv(input))?)
+  println((await Channel.recv(input))?)
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let queue = (await Channel.new(1))?
+  let jobs = await Task.join(send(queue), receive(queue))
+  jobs[0]?
+  jobs[1]
+}

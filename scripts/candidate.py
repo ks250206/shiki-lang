@@ -16,6 +16,11 @@ SAMPLES = ("examples/javascript/readings.shiki", "examples/javascript/use.mjs",
            "examples/interop/calibration.shiki", "examples/interop/reading.shiki",
            "examples/interop/tensor.shiki", "examples/interop/run_component.py",
            "examples/interop/run_browser.mjs", "examples/interop/run_python.py", "examples/interop/run_rust.rs",
+           "examples/type_system.shiki", "examples/strict.shiki", "examples/concurrency.shiki",
+           "examples/http-server.shiki", "examples/loopback.json",
+           "examples/standard.shiki", "examples/exact.shiki", "examples/environment.shiki",
+           "examples/ndarray.shiki", "examples/dataframe.shiki", "examples/columnar.shiki", "scripts/columnar.py",
+           "examples/inference/main.shiki", "examples/inference/tiny.safetensors", "examples/inference/policy.json",
            "examples/power.shiki", "examples/precision.shiki", "examples/cycles.shiki",
            "examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
@@ -196,6 +201,12 @@ def smoke(work, version, target):
             "wrong localization output")
     require(cli("run", "examples/images.shiki") == "Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n",
             "wrong images output")
+    require(cli("run", "examples/exact.shiki") == "Ok(340282366920938463463374607431768211456 0.333333 6.65)\n", "wrong exact arithmetic")
+    require(cli("run", "examples/type_system.shiki") == "[7, 16]\n[2, 1]\n", "wrong generic product")
+    require(cli("run", "examples/ndarray.shiki") == "[-1, 3]\n[3, 2]\n[13, 26, 12, 25, 11, 24]\n", "wrong strided view")
+    require(cli("run", "examples/dataframe.shiki") == "[Some(海), Some(山)]\n[Some(15), None]\n", "wrong dataframe")
+    require(json.loads(cli("doc", "examples/strict.shiki", "--format=json"))["theorems"][0]["status"] == "kernel_checked",
+            "missing dependent proof")
     require(cli("run", "examples/power.shiki") == "10 Watt\n", "wrong power")
     require(cli("run", "examples/precision.shiki") == "None\n255\n[2, 4]\n", "wrong precision")
     require(cli("run", "examples/cycles.shiki") == "Ok([A, B])\nOk([A, B, C, D])\nOk([])\nErr(graph index out of range)\n",

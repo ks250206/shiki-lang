@@ -17,6 +17,10 @@ pub enum Value {
     Map(Arc<BTreeMap<Key, Value>>, usize),
     Set(Arc<BTreeSet<Key>>),
     NamedFn(String),
+    // Shared host resources cannot contain Shiki values, so they cannot
+    // introduce back edges into a closure or retain an interpreter.
+    #[cfg(not(target_family = "wasm"))]
+    Handle(&'static str, Arc<dyn std::any::Any + Send + Sync>),
     Closure(Arc<Closure>, Arc<HashMap<String, Value>>, usize),
     Iterator(Arc<Pipeline>, usize),
     Variant(String, Arc<[Value]>, usize),
@@ -145,6 +149,8 @@ impl fmt::Display for Value {
                 String(s) => s.fmt(f),
                 Char(c) => c.fmt(f),
             },
+            #[cfg(not(target_family = "wasm"))]
+            Self::Handle(name, _) => write!(f, "<{name}>"),
             Self::Closure(..) | Self::NamedFn(_) => f.write_str("<function>"),
             Self::Iterator(..) => f.write_str("<iterator>"),
             Self::Map(m, _) => {
@@ -219,6 +225,8 @@ impl Value {
             .map(|v| match v {
                 Self::Lit(_) | Self::Tracked(..) | Self::NamedFn(_) | Self::Data(_) => 0,
                 Self::Array(_, d) | Self::Closure(_, _, d) | Self::Iterator(_, d) => *d,
+                #[cfg(not(target_family = "wasm"))]
+                Self::Handle(..) => 0,
                 Self::Set(_) => 1,
                 Self::Map(_, d) | Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
             })

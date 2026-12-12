@@ -50,6 +50,7 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
         json!({"id":7,"method":"textDocument/references","params":params("x==")}),
         json!({"id":3,"method":"textDocument/hover","params":params("x==")}),
         json!({"id":4,"method":"textDocument/completion","params":params("twice")}),
+        json!({"id":8,"method":"textDocument/signatureHelp","params":params("2)")}),
         json!({"id":5,"method":"textDocument/formatting","params":{"textDocument":{"uri":main}}}),
         json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main,"version":2},"contentChanges":[{"range":{"start":pos("2)"),"end":pos(");")},"text":"true"}]}}),
         json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main,"version":1},"contentChanges":[{"text":text}]}}),
@@ -64,6 +65,7 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
     assert_eq!(result(2)["range"]["start"]["character"], 7);
     assert_eq!(result(3)["contents"]["value"], "x: Int");
     assert_eq!(result(4), &json!([{"label":"twice","kind":3}]));
+    assert_eq!(result(8)["signatures"][0]["label"], "twice(n: Int) -> Int");
     assert!(
         result(5)[0]["newText"]
             .as_str()
@@ -171,4 +173,232 @@ fn publishes_independent_errors_with_utf16_ranges_and_clears_the_batch() {
     assert_eq!(batches[1][1]["code"], "SHK-T001");
     assert_eq!(batches[1][1]["range"]["start"]["line"], 1);
     assert_eq!(batches[2], &json!([]));
+}
+
+fn editor_session(source: &str, versioned: bool, requests: Vec<(&str, Value)>) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = Url::from_file_path(dir.path().join("edit.shiki"))
+        .unwrap()
+        .to_string();
+    let mut messages = vec![
+        json!({"id":0,"method":"initialize","params":{"capabilities":{"workspace":{"workspaceEdit":{"documentChanges":versioned}}}}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":source,"version":6}}}),
+    ];
+    let n = requests.len();
+    for (i, (method, mut params)) in requests.into_iter().enumerate() {
+        params["textDocument"] = json!({"uri":uri});
+        messages.push(json!({"id":i+1,"method":method,"params":params}));
+    }
+    messages.push(json!({"id":n+1,"method":"shutdown","params":null}));
+    messages.push(json!({"method":"exit"}));
+    let responses = session(messages);
+    assert!(!dir.path().join("edit.shiki").exists());
+    (0..=n)
+        .map(|i| {
+            let r = responses.iter().find(|r| r["id"] == i).unwrap();
+            assert!(r["error"].is_null(), "{r}");
+            r["result"].clone()
+        })
+        .collect()
+}
+
+fn loc(source: &str, needle: &str) -> Value {
+    let (head, _) = source.split_once(needle).unwrap();
+    json!({"line":head.matches('\n').count(),"character":head.rsplit('\n').next().unwrap().encode_utf16().count()})
+}
+
+#[test]
+fn rename_checks_identity_in_both_directions_and_preserves_shadowing() {
+    let src = r#"fn add(n:Int)->Int {
+  let note="🍎 x"; let x=n
+  let y=7
+  let f=fn(z:Int){x+z}
+  let t={let x=3; x}
+  f(y)+t+x
+}"#;
+    let pos = loc(src, "x+z");
+    let rename = |name: &str| {
+        (
+            "textDocument/rename",
+            json!({"position":pos,"newName":name}),
+        )
+    };
+    let result = editor_session(
+        src,
+        true,
+        vec![
+            ("textDocument/prepareRename", json!({"position":pos})),
+            rename("測定値"),
+            rename("z"),
+            rename("y"),
+            rename("let"),
+            rename("a b"),
+            rename("_"),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"add("),"newName":"sum"}),
+            ),
+        ],
+    );
+    assert_eq!(
+        result[0]["capabilities"]["renameProvider"]["prepareProvider"],
+        true
+    );
+    assert_eq!(result[1]["placeholder"], "x");
+    let patch = &result[2]["documentChanges"][0];
+    assert_eq!(patch["textDocument"]["version"], 6);
+    let edits = patch["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 3);
+    for (edit, needle) in edits.iter().zip(["x=n", "x+z", "x\n}"]) {
+        assert_eq!(edit["newText"], "測定値");
+        assert_eq!(edit["range"]["start"], loc(src, needle));
+    }
+    for rejected in &result[3..] {
+        assert!(rejected.is_null(), "{rejected}");
+    }
+    // Even a new declaration that captures an unrelated outer reference fails.
+    let src = "fn main(){let a=1;let b=2;assert a+b==3}";
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"b=2"),"newName":"a"}),
+            ),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"b=2"),"newName":"index"}),
+            ),
+        ],
+    );
+    assert!(result[1].is_null());
+    assert_eq!(
+        result[2]["changes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn signature_help_tracks_nested_arguments_and_works_while_typing() {
+    let src = r#"fn pair[A,B](a:A,b:B)->(A,B){(a,b)}
+fn times(a:Int,b:Int)->Int{a*b}
+fn main(){let x=pair[String,Int]("x,y",times(2, 3))}"#;
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/signatureHelp",
+                json!({"position":loc(src,"times(2")}),
+            ),
+            (
+                "textDocument/signatureHelp",
+                json!({"position":loc(src,"3))")}),
+            ),
+            (
+                "textDocument/signatureHelp",
+                json!({"position":loc(src,"let x")}),
+            ),
+        ],
+    );
+    assert_eq!(
+        result[0]["capabilities"]["signatureHelpProvider"]["triggerCharacters"],
+        json!(["(", ","])
+    );
+    assert_eq!(result[1]["activeParameter"], 1);
+    assert_eq!(result[1]["signatures"][0]["parameters"][1]["label"], "b: B");
+    assert_eq!(result[2]["activeParameter"], 1);
+    assert_eq!(
+        result[2]["signatures"][0]["label"],
+        "times(a: Int, b: Int) -> Int"
+    );
+    assert!(result[3].is_null());
+    let method = "struct X { n: Int }\nimpl X { fn plus(self: Self, b: Int) -> Int { self.n + b } }\nfn main(){let x = X { n: 1 }.plus(2)}";
+    let result = editor_session(
+        method,
+        false,
+        vec![(
+            "textDocument/signatureHelp",
+            json!({"position":loc(method,"2)")}),
+        )],
+    );
+    assert_eq!(result[1]["signatures"][0]["label"], "plus(b: Int) -> Int");
+    let incomplete = "fn add(a:Int,b:Int)->Int{a+b}\nfn main(){let x=add([1,2][0], ";
+    let result = editor_session(
+        incomplete,
+        false,
+        vec![(
+            "textDocument/signatureHelp",
+            json!({"position":{"line":1,"character":1000}}),
+        )],
+    );
+    assert_eq!(result[1]["activeParameter"], 1);
+    assert_eq!(
+        result[1]["signatures"][0]["parameters"][0]["label"],
+        "a: Int"
+    );
+}
+
+#[test]
+fn inlay_hints_use_inferred_types_and_requested_utf16_range() {
+    let src = "fn main(){let s=\"🍎\";let mut n=3;let xs=[n];let fixed:Int=3;let q=false}";
+    let result = editor_session(
+        src,
+        false,
+        vec![(
+            "textDocument/inlayHint",
+            json!({"range":{"start":loc(src,"mut n"),"end":loc(src,"q=false")}}),
+        )],
+    );
+    assert_eq!(result[0]["capabilities"]["inlayHintProvider"], true);
+    assert_eq!(result[1].as_array().unwrap().len(), 2);
+    assert_eq!(result[1][0]["label"], ": Int");
+    assert_eq!(result[1][0]["position"], loc(src, "=3;let xs"));
+    assert_eq!(result[1][1]["label"], ": Array[Int]");
+}
+
+#[test]
+fn explicit_proof_query_reports_source_goals_and_counterexamples() {
+    let src = "fn bad(x:Int)->Int\n  ensures result > x\n{ x }";
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            ("shiki/proof", json!({"position":loc(src,"result")})),
+            ("shiki/proof", json!({"position":loc(src,"fn bad")})),
+        ],
+    );
+    let report = &result[1];
+    assert_eq!(report["function"], "bad");
+    assert_eq!(result[2]["function"], "bad");
+    assert_eq!(report["goals"][0]["expression"], "result > x");
+    assert_eq!(report["goals"][0]["range"]["start"], loc(src, "result"));
+    if Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert_eq!(report["status"], "disproven", "{report}");
+        assert!(report["counterexample"]["model"].is_string());
+        assert!(report["violations"][0]["position"]["line"].is_number());
+        assert!(
+            report["violations"][0]["uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("file:")
+        );
+    } else {
+        assert_eq!(report["status"], "unknown", "{report}");
+        assert!(report["reason"].is_string());
+    }
 }

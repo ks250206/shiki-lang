@@ -1,0 +1,26 @@
+module std.uuid
+
+pub struct UUID {
+  canonical: String,
+}
+
+pub fn parse(text: String) -> Result[UUID, String] {
+  Ok(UUID { canonical: Uuid.parse(text)? })
+}
+
+pub fn format(id: UUID) -> String {
+  id.canonical
+}
+
+pub fn bytes(id: UUID) -> Result[Array[Int], String] {
+  Uuid.bytes(id.canonical)
+}
+
+pub fn from_bytes(data: Array[Int]) -> Result[UUID, String] {
+  Ok(UUID { canonical: Uuid.from_bytes(data)? })
+}
+
+// The caller supplies time and entropy so this constructor stays pure.
+pub fn v7(millis: Int, random: Array[Int]) -> Result[UUID, String] {
+  Ok(UUID { canonical: Uuid.v7(millis, random)? })
+}

@@ -1,0 +1,12 @@
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let stations = data.Strings(data.series("station", ["海", "山", "海", "山"]))
+  let values = data.Floats(data.nullable("temp", [Some(12.0), None, Some(18.0), Some(20.0)]))
+  let df = data.frame([stations, values])?
+  let selected = data.filter(df, [true, true, true, false])?
+  let means = data.group_mean(selected, "station", "temp")?
+  println(data.strings(means, "station")?.values)
+  println(data.floats(means, "temp")?.values)
+  Ok(())
+}

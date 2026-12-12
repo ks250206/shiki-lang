@@ -448,11 +448,14 @@ impl Data {
                     };
                 }
                 let (m, k, n) = (shape[0], shape[1], right[1]);
+                // A const-generic product may be an intermediate whose full
+                // size only becomes known after type argument substitution.
+                let result = Numeric::tensor(*dt, vec![m, n], s)?;
                 let dims = [m, k, n];
                 let out = matmul(*dt, v, &rhs.values, dims)
                     .map_err(|e| Diagnostic::new("SHK-B002", s, e))?;
                 let nodes = ad::product(self, rhs, dims);
-                tracked(Numeric::Tensor(*dt, vec![m, n]), out, nodes)
+                tracked(result, out, nodes)
             }
             _ => unreachable!("checked scientific method"),
         })

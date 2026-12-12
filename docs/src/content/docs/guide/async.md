@@ -30,6 +30,8 @@ Err(permission denied: Sql.query_int)
 
 タスクは `await square(4)` のように直接待つか、`Task.join` や `Task.timeout` に直接渡します。変数への保存や再利用はできません。`Result` を `?` で伝播するときは `(await fetch())?` と書きます。
 
+複数のタスクのうち最初に完了したものを選ぶ方法や、タスク間でデータを受け渡す方法は [チャネル・同期とネットワーク](../concurrency/) を参照してください。
+
 ## 実行時の権限を渡す
 
 `effects` は関数が行う操作の宣言です。外部アクセスは実行者が JSON ファイルで許可します。次を `local.json` に保存します。

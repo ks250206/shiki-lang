@@ -12,6 +12,11 @@ test('CLI in Wasm runs the same programs as the host', async () => {
   for (const [files, stdout] of [
     [{[main]: source('cycles')}, 'Ok([A, B])\nOk([A, B, C, D])\nOk([])\nErr(graph index out of range)\n'],
     [{[main]: source('precision')}, 'None\n255\n[2, 4]\n'],
+    [{[main]: source('standard')}, 'Ok(01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a)\n'],
+    [{[main]: source('exact')}, 'Ok(340282366920938463463374607431768211456 0.333333 6.65)\n'],
+    [{[main]: source('type_system')}, '[7, 16]\n[2, 1]\n'],
+    [{[main]: source('ndarray')}, '[-1, 3]\n[3, 2]\n[13, 26, 12, 25, 11, 24]\n'],
+    [{[main]: source('dataframe')}, '[Some(海), Some(山)]\n[Some(15), None]\n'],
     [{[main]: source('power')}, '10 Watt\n'],
     [{[main]: source('exchange')}, '[{"name":"A","power_w":7.0},{"name":"B","power_w":6.0}]\n'],
     [{[main]: source('readings')}, '(0, x, Some(30))\n(2, z, Some(20))\n(10, 30)\n'],
@@ -46,6 +51,18 @@ test('CLI in Wasm runs the same programs as the host', async () => {
   ]) {
     assert.deepEqual(await execute(module, files, 'run'), {code:0, stdout, stderr:''})
   }
+})
+
+test('matrix theorem and strict contracts can be checked without running a main', async () => {
+  const files = {[main]: source('strict')}
+  assert.deepEqual(await execute(module, files, 'check'), {code:0, stdout:'', stderr:''})
+})
+
+test('Playground refuses the two native environment and entropy operations', async () => {
+  const result = await execute(module, {[main]: source('environment')}, 'run')
+  assert.equal(result.code, 1)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /SHK-B001/)
 })
 
 test('check only, file-specific diagnostics and isolated filesystems', async () => {

@@ -1,0 +1,264 @@
+module std.data
+
+pub struct Series[T] {
+  pub name: String,
+  pub nullable: Bool,
+  pub values: Array[Option[T]],
+}
+
+pub fn series[T](name: String, values: Array[T]) -> Series[T] {
+  Series { name: name, nullable: false, values: values.iter().map(fn(x: T) { Some(x) }).collect() }
+}
+
+pub fn nullable[T](name: String, values: Array[Option[T]]) -> Series[T] {
+  Series { name: name, nullable: true, values: values }
+}
+
+pub enum Column {
+  Strings(Series[String]),
+  Ints(Series[Int]),
+  Floats(Series[F64]),
+  Bools(Series[Bool]),
+}
+
+pub struct Field {
+  pub name: String,
+  pub dtype: String,
+  pub nullable: Bool,
+}
+
+pub struct DataFrame {
+  columns: Array[Column],
+  pub schema: Array[Field],
+  pub rows: Int,
+}
+
+fn field[T](s: Series[T], dtype: String, n: Int) -> Result[Field, String] {
+  if s.name.is_empty() || s.name.byte_len() > 256 {
+    return Err("invalid column name")
+  }
+  if s.values.len() != n {
+    return Err("column length mismatch: " + s.name)
+  }
+  if !s.nullable {
+    for v in s.values {
+      if v.is_none() {
+        return Err("null in required column: " + s.name)
+      }
+    }
+  }
+  Ok(Field { name: s.name, dtype: dtype, nullable: s.nullable })
+}
+
+pub fn frame(columns: Array[Column]) -> Result[DataFrame, String] {
+  if columns.is_empty() || columns.len() > 64 {
+    return Err("expected 1..64 columns")
+  }
+  let n = match columns[0] {
+    Strings(s) => s.values.len(),
+    Ints(s) => s.values.len(),
+    Floats(s) => s.values.len(),
+    Bools(s) => s.values.len(),
+  }
+  if n > 65536 / columns.len() {
+    return Err("table exceeds 65536 cells")
+  }
+  let mut names: Set[String] = Set.new()
+  let mut fields: Array[Field] = []
+  for c in columns {
+    let f = match c {
+      Strings(s) => field(s, "String", n)?,
+      Ints(s) => field(s, "Int", n)?,
+      Floats(s) => {
+        for v in s.values {
+          if !v.unwrap_or(0.0).is_finite() {
+            return Err("non-finite value: " + s.name)
+          }
+        }
+        field(s, "F64", n)?
+      },
+      Bools(s) => field(s, "Bool", n)?,
+    }
+    if names.contains(f.name) {
+      return Err("duplicate column: " + f.name)
+    }
+    names = names.insert(f.name)
+    fields = fields.push(f)
+  }
+  Ok(DataFrame { columns: columns, schema: fields, rows: n })
+}
+
+pub fn validate(df: DataFrame, schema: Array[Field]) -> Result[DataFrame, String] {
+  if df.schema != schema {
+    return Err("schema mismatch")
+  }
+  Ok(df)
+}
+
+pub fn column(df: DataFrame, name: String) -> Result[Column, String] {
+  for i in 0..<df.schema.len() {
+    if df.schema[i].name == name {
+      return Ok(df.columns[i])
+    }
+  }
+  Err("unknown column: " + name)
+}
+
+pub fn strings(df: DataFrame, name: String) -> Result[Series[String], String] {
+  match column(df, name)? {
+    Strings(s) => Ok(s),
+    _ => Err("expected String column: " + name),
+  }
+}
+
+pub fn floats(df: DataFrame, name: String) -> Result[Series[F64], String] {
+  match column(df, name)? {
+    Floats(s) => Ok(s),
+    _ => Err("expected F64 column: " + name),
+  }
+}
+
+pub fn ints(df: DataFrame, name: String) -> Result[Series[Int], String] {
+  match column(df, name)? {
+    Ints(s) => Ok(s),
+    _ => Err("expected Int column: " + name),
+  }
+}
+
+pub fn bools(df: DataFrame, name: String) -> Result[Series[Bool], String] {
+  match column(df, name)? {
+    Bools(s) => Ok(s),
+    _ => Err("expected Bool column: " + name),
+  }
+}
+
+pub fn select(df: DataFrame, names: Array[String]) -> Result[DataFrame, String] {
+  if names.len() > df.schema.len() {
+    return Err("too many selected columns")
+  }
+  let mut columns: Array[Column] = []
+  for name in names { columns = columns.push(column(df, name)?) }
+  frame(columns)
+}
+
+fn take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
+  let values = indices.iter().map(fn(i: Int) { s.values[i] }).collect()
+  Series { name: s.name, nullable: s.nullable, values: values }
+}
+
+fn gather(c: Column, indices: Array[Int]) -> Column {
+  match c {
+    Strings(s) => Strings(take(s, indices)),
+    Ints(s) => Ints(take(s, indices)),
+    Floats(s) => Floats(take(s, indices)),
+    Bools(s) => Bools(take(s, indices)),
+  }
+}
+
+pub fn filter(df: DataFrame, mask: Array[Bool]) -> Result[DataFrame, String] {
+  if mask.len() != df.rows {
+    return Err("filter length mismatch")
+  }
+  let indices = (0..<df.rows).filter(fn(i: Int) { mask[i] }).collect()
+  frame(df.columns.iter().map(fn(c: Column) { gather(c, indices) }).collect())
+}
+
+// SQL-style inner equijoin on a String key. Nulls never match.
+pub fn inner_join(left: DataFrame, right: DataFrame, key: String) -> Result[DataFrame, String] {
+  let a = strings(left, key)?.values
+  let b = strings(right, key)?.values
+  let width = left.schema.len() + right.schema.len() - 1
+  if width > 64 {
+    return Err("too many joined columns")
+  }
+  for f in right.schema {
+    if f.name != key && column(left, f.name).is_ok() {
+      return Err("duplicate column: " + f.name)
+    }
+  }
+  // Build a chain per key in reverse order. Compute the output size before
+  // materializing the row indices, even for many-to-many joins.
+  let mut index: Map[String, (Int, Int)] = Map.new()
+  let mut next = (0..<b.len()).map(fn(i: Int) { -1 }).collect()
+  for j in 0..<b.len() {
+    let i = b.len() - j - 1
+    if b[i].is_some() {
+      let k = b[i].unwrap_or("")
+      let (head, size) = index.get(k).unwrap_or((-1, 0))
+      next[i] = head
+      index = index.insert(k, (i, size + 1))
+    }
+  }
+  let mut n = 0
+  for value in a {
+    if value.is_some() {
+      n += index.get(value.unwrap_or("")).unwrap_or((-1, 0)).1
+      if n > 65536 / width {
+        return Err("join exceeds 65536 cells")
+      }
+    }
+  }
+  let mut li = (0..<n).map(fn(i: Int) { 0 }).collect()
+  let mut ri = li
+  let mut row = 0
+  for i in 0..<a.len() {
+    if a[i].is_some() {
+      let mut j = index.get(a[i].unwrap_or("")).unwrap_or((-1, 0)).0
+      while j >= 0 {
+        li[row] = i
+        ri[row] = j
+        row += 1
+        j = next[j]
+      }
+    }
+  }
+  let mut out: Array[Column] = []
+  for c in left.columns { out = out.push(gather(c, li)) }
+  for i in 0..<right.schema.len() {
+    if right.schema[i].name != key { out = out.push(gather(right.columns[i], ri)) }
+  }
+  frame(out)
+}
+
+// Ignore missing keys and values. Keep the first occurrence order, even
+// when every measurement for a key is missing.
+pub fn group_mean(df: DataFrame, key: String, measure: String) -> Result[DataFrame, String] {
+  let keys = strings(df, key)?.values
+  let values = floats(df, measure)?.values
+  let mut index: Map[String, Int] = Map.new()
+  let mut groups: Array[String] = []
+  let mut means: Array[Option[F64]] = []
+  let mut counts: Array[Int] = []
+  for i in 0..<df.rows {
+    if keys[i].is_some() {
+      let k = keys[i].unwrap_or("")
+      if !index.contains_key(k) {
+        index = index.insert(k, groups.len())
+        groups = groups.push(k)
+        means = means.push(None)
+        counts = counts.push(0)
+      }
+      if values[i].is_some() {
+        let j = index.get(k).ok_or("missing group")?
+        let old = means[j].unwrap_or(0.0)
+        counts[j] += 1
+        let n = counts[j].to_f64()
+        let x = values[i].unwrap_or(0.0)
+        // Opposite signs can overflow the difference even when the mean is finite.
+        let mean = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
+        means[j] = Some(mean)
+      }
+    }
+  }
+  frame([Strings(series(key, groups)), Floats(nullable(measure, means))])
+}
+
+// The wire representation uses tagged columns with explicit nullability.
+pub fn to_json(df: DataFrame) -> Result[String, String] {
+  Json.encode(df.columns)
+}
+
+pub fn from_json(text: String) -> Result[DataFrame, String] {
+  let columns: Result[Array[Column], String] = Json.decode(text)
+  frame(columns?)
+}

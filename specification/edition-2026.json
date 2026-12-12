@@ -53,10 +53,12 @@
     "Clock",
     "Console",
     "Database",
+    "Environment",
     "FileSystem",
     "LLM",
     "Network",
     "Process",
+    "Random",
     "Unsafe"
   ],
   "operators": {

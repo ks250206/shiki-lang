@@ -7,6 +7,7 @@ pub(super) enum Sort {
     Int,
     Bool,
     Text,
+    F64,
     Data(usize),
 }
 
@@ -16,13 +17,14 @@ impl Sort {
             Self::Int => "Int".into(),
             Self::Bool => "Bool".into(),
             Self::Text => "String".into(),
+            Self::F64 => "(_ FloatingPoint 11 53)".into(),
             Self::Data(i) => format!("D{i}"),
         }
     }
     pub(super) fn domain(self, value: &str) -> Option<String> {
         match self {
             Self::Int => Some(bounded(value)),
-            Self::Bool | Self::Text => None,
+            Self::Bool | Self::Text | Self::F64 => None,
             Self::Data(i) => Some(format!("(valid{i} {value})")),
         }
     }
@@ -43,6 +45,7 @@ impl Vc<'_> {
     fn data_sort(&mut self, ty: &Ty, depth: usize) -> Result<Sort> {
         match ty {
             Ty::Int => return Ok(Sort::Int),
+            Ty::F64 if depth == 0 => return Ok(Sort::F64),
             Ty::Bool => return Ok(Sort::Bool),
             Ty::String => return Ok(Sort::Text),
             _ => {}

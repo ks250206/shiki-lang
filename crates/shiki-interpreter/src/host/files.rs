@@ -1,7 +1,7 @@
 //! Open roots relative to the trusted policy. Guest paths are resolved by
 //! cap-std from those directory handles, including during symlink traversal.
 use super::{Error, Literal, Result, Span, Value, string, text};
-use crate::standard::raster;
+use crate::standard;
 use cap_std::fs::{Dir, OpenOptions};
 use std::{
     io::{Read, Write},
@@ -72,14 +72,14 @@ impl Files {
                 }
                 if name == "Fs.read_bytes" {
                     let mut bytes = Vec::new();
-                    file.take(raster::BYTE_LIMIT as u64 + 1)
+                    file.take(standard::BYTE_LIMIT as u64 + 1)
                         .read_to_end(&mut bytes)?;
-                    return raster::array(bytes).map_err(Into::into);
+                    return standard::array(bytes).map_err(Into::into);
                 }
                 return read_text(file).map(string);
             }
             "Fs.write_bytes" => {
-                let contents = raster::bytes(&args[1])?;
+                let contents = standard::bytes(&args[1])?;
                 let mut file =
                     dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
                 file.write_all(&contents)?;

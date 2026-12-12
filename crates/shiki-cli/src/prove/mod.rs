@@ -2,6 +2,7 @@
 //! timed-out or unsupported query as a proof.
 mod vc;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use shiki_syntax::{Expr, ExprKind, Program, Statement};
 use std::{
     fs,
@@ -85,6 +86,22 @@ fn solve(script: &str, start: Instant, limit: Duration) -> io::Result<Option<Str
 fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     let start = Instant::now();
     let run = |s: &str| solve(s, start, Duration::from_millis(ms.into()));
+    if let Some(pre) = &q.admissible {
+        match run(pre)?.as_deref().map(str::trim) {
+            Some("sat") => (),
+            Some("unsat") => {
+                return Ok(
+                    json!({"status":"inconsistent","reason":"no input satisfies the preconditions"}),
+                );
+            }
+            None => return Ok(json!({"status":"timeout"})),
+            _ => {
+                return Ok(
+                    json!({"status":"unknown","reason":"could not establish a legal input"}),
+                );
+            }
+        }
+    }
     let Some(output) = run(&q.smt)? else {
         return Ok(json!({"status":"timeout"}));
     };
@@ -114,12 +131,35 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
         _ => Ok(json!({"status":"unknown","reason":"invalid solver response"})),
     }
 }
+/// On-demand editor query. Callers supply an already checked document.
+pub fn function(
+    f: &shiki_syntax::Function,
+    p: &Program,
+    checked: &shiki_interpreter::Checked<'_>,
+    ms: u32,
+) -> Value {
+    match vc::generate(f, p, checked, false) {
+        Ok(q) => {
+            let mut result = verify(&q, ms)
+                .unwrap_or_else(|e| json!({"status":"unknown","reason":format!("Z3: {e}")}));
+            result["obligations"] = json!(q.obligations.len());
+            result
+        }
+        Err(reason) => json!({"status":"unknown","reason":reason}),
+    }
+}
+
 pub fn run(
     p: &Program,
     checked: &shiki_interpreter::Checked<'_>,
     ms: u32,
     json_output: bool,
+    options: &crate::ProofOptions,
+    sources: &[(String, String)],
 ) -> bool {
+    let strict = options.strict;
+    let certificate = options.emit || options.replay.is_some();
+    let mut queries = vec![];
     let mut rows = vec![];
     let mut count = 0;
     let mut success = true;
@@ -128,7 +168,8 @@ pub fn run(
         .iter()
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
-        let selected = !f.requires.is_empty()
+        let selected = strict
+            || !f.requires.is_empty()
             || !f.ensures.is_empty()
             || f.decreases.is_some()
             || annotated(&f.body);
@@ -136,15 +177,23 @@ pub fn run(
             json!({"status":"typed"})
         } else {
             count += 1;
-            match vc::generate(f, p, checked) {
-                Ok(q) => {
-                    let mut result = verify(&q, ms).unwrap_or_else(
-                        |e| json!({"status":"unknown","reason":format!("Z3: {e}")}),
-                    );
-                    result["obligations"] = json!(q.obligations.len());
-                    result
+            if !strict && !certificate {
+                function(f, p, checked, ms)
+            } else {
+                match vc::generate(f, p, checked, strict) {
+                    Ok(q) => {
+                        let mut result = verify(&q, ms).unwrap_or_else(
+                            |e| json!({"status":"unknown","reason":format!("Z3: {e}")}),
+                        );
+                        if certificate {
+                            queries.push(json!({"name":f.name.text,"file":f.name.span.file,
+                            "preconditions":q.admissible, "smtlib":q.smt}));
+                        }
+                        result["obligations"] = json!(q.obligations.len());
+                        result
+                    }
+                    Err(reason) => json!({"status":"unknown","reason":reason}),
                 }
-                Err(reason) => json!({"status":"unknown","reason":reason}),
             }
         };
         row["function"] = json!(f.name.text);
@@ -166,17 +215,81 @@ pub fn run(
     } else {
         "unverified"
     };
-    if json_output {
-        let mut report = json!({"schemaVersion":1,"status":status,"scope":"annotated functions","trust":"solver-trusted","solver":"Z3","functions":rows});
+    let ok = success && !assumed && (count != 0 || !proofs.is_empty());
+    let scope = if strict {
+        "all loaded functions and logical declarations"
+    } else {
+        "annotated functions"
+    };
+    // Certificates are reproducible proof obligations. Regenerate them from
+    // checked sources on replay. Never execute text supplied in the file.
+    if certificate && ok {
+        let solver = if count == 0 {
+            None
+        } else {
+            let Some(version) = Command::new("z3")
+                .arg("-version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .filter(|s| !s.trim().is_empty())
+            else {
+                eprintln!("SHK-K002 cannot identify the solver");
+                return false;
+            };
+            Some(version.trim().to_owned())
+        };
+        let hashes = sources
+            .iter()
+            .map(|(_, s)| format!("sha256:{:x}", Sha256::digest(s.as_bytes())))
+            .collect::<Vec<_>>();
+        let terms = proofs
+            .iter()
+            .map(|p| json!({"name":p.name,"file":p.file,"rules":p.rules}))
+            .collect::<Vec<_>>();
+        let expected = json!({"schemaVersion":1,"compiler":env!("CARGO_PKG_VERSION"),
+            "profile":if strict {"strict"}else{"verified"},"solver":solver,
+            "trust":if count==0 {"kernel"}else{"solver-trusted"},
+            "sources":hashes,"queries":queries,"theorems":terms});
+        if options.emit {
+            println!("{expected}");
+            return true;
+        }
+        if let Some(path) = &options.replay
+            && fs::read_to_string(path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .as_ref()
+                != Some(&expected)
+        {
+            eprintln!("SHK-K002 proof certificate mismatch");
+            return false;
+        }
+    }
+    if json_output || options.emit {
+        let mut report = json!({"schemaVersion":1,"status":status,"scope":scope,"trust":"solver-trusted","solver":"Z3","functions":rows});
         if !proofs.is_empty() {
             report["theorems"] = crate::logic::report(proofs);
-            report["scope"] = json!("logical declarations and annotated functions");
+            if !strict {
+                report["scope"] = json!("logical declarations and annotated functions");
+            }
             if count == 0 {
                 report["solver"] = Value::Null;
                 report["trust"] = json!(if assumed { "assumed" } else { "kernel" });
             }
         }
-        println!("{report}");
+        if strict {
+            report["profile"] = json!("strict");
+        }
+        if options.replay.is_some() {
+            report["certificateReplayed"] = json!(ok);
+        }
+        if options.emit {
+            eprintln!("{report}");
+        } else {
+            println!("{report}");
+        }
     } else {
         for row in rows {
             println!(
@@ -199,8 +312,8 @@ pub fn run(
             }
         }
         if count != 0 || proofs.is_empty() {
-            println!("{status} ({count} annotated functions, solver-trusted)");
+            println!("{status} ({count} functions, {scope}, solver-trusted)");
         }
     }
-    success && !assumed && (count != 0 || !proofs.is_empty())
+    ok
 }

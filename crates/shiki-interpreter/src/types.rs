@@ -1,4 +1,7 @@
 use shiki_syntax::*;
+mod extensions;
+use extensions::Projection;
+pub(crate) use extensions::TypeScope;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -6,7 +9,12 @@ use std::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
+    Nat(usize),
+    ConstParam(String),
+    Shape(Dtype, Vec<Ty>),
+    Projection(String, String, String),
     Numeric(Numeric),
+    Resource(&'static str),
     Unit,
     Never,
     Int,
@@ -31,7 +39,18 @@ pub enum Ty {
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Nat(n) => write!(f, "{n}"),
+            Self::ConstParam(n) => f.write_str(n),
+            Self::Projection(owner, _, item) => write!(f, "{owner}.{item}"),
+            Self::Shape(dtype, dims) => {
+                write!(f, "Tensor[{dtype:?}")?;
+                for d in dims {
+                    write!(f, ", {d}")?;
+                }
+                write!(f, "]")
+            }
             Self::Numeric(n) => n.fmt(f),
+            Self::Resource(name) => f.write_str(name),
             Self::Fixed(w) => write!(f, "{w:?}"),
             Self::Narrow(d) => write!(f, "{d:?}"),
             Self::Param(n) => f.write_str(&display_name(n)),
@@ -135,9 +154,10 @@ impl Ty {
     }
     // Rebuild a type while substituting only the selected leaves. Declared
     // parameters are rigid inside a body and freshened at each call site.
-    fn substitute(&self, replace: &impl Fn(&Ty) -> Option<Ty>) -> Ty {
-        let sub = |t: &Ty| t.substitute(replace);
+    fn substitute(&self, replace: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
+        let mut sub = |t: &Ty| t.substitute(replace);
         match self {
+            Self::Shape(dt, dims) => Self::tensor(*dt, dims.iter().map(sub).collect()),
             Self::Named(n, args) => Self::Named(n.clone(), args.iter().map(sub).collect()),
             Self::Map(k, v) => Self::Map(Box::new(sub(k)), Box::new(sub(v))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
@@ -146,14 +166,14 @@ impl Ty {
             Self::Option(t) => Self::Option(Box::new(sub(t))),
             Self::Result(t, e) => Self::Result(Box::new(sub(t)), Box::new(sub(e))),
             Self::Function(params, r) => {
-                Self::Function(params.iter().map(sub).collect(), Box::new(sub(r)))
+                Self::Function(params.iter().map(&mut sub).collect(), Box::new(sub(r)))
             }
             _ => replace(self).unwrap_or_else(|| self.clone()),
         }
     }
     fn any_var(&self, pred: impl Fn(usize) -> bool + Copy) -> bool {
         match self {
-            Self::Named(_, args) => args.iter().any(|t| t.any_var(pred)),
+            Self::Shape(_, args) | Self::Named(_, args) => args.iter().any(|t| t.any_var(pred)),
             Self::Var(i) => pred(*i),
             Self::Set(t) | Self::Option(t) | Self::Array(t) | Self::Iterator(t) => t.any_var(pred),
             Self::Function(p, r) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
@@ -170,6 +190,8 @@ impl Ty {
 pub struct Inference {
     pub copy_required: Vec<(Ty, Span, &'static str)>,
     variables: Vec<Option<Ty>>,
+    projections: Vec<Projection>,
+    pub constants: Vec<(Ty, Span)>,
     pub obligations: Vec<(Ty, String, Span)>,
 }
 impl Inference {
@@ -179,7 +201,7 @@ impl Inference {
     }
 
     pub fn resolve(&self, t: &Ty) -> Ty {
-        t.substitute(&|leaf| match leaf {
+        t.substitute(&mut |leaf| match leaf {
             Ty::Var(i) => self.variables[*i].as_ref().map(|v| self.resolve(v)),
             _ => None,
         })
@@ -189,6 +211,21 @@ impl Inference {
         let left = self.resolve(expected);
         let right = self.resolve(actual);
         if left == right {
+            return Ok(());
+        }
+        if (matches!(left, Ty::Shape(..)) || matches!(right, Ty::Shape(..)))
+            && let (Some((dt, a)), Some((other, b))) = (left.shape(), right.shape())
+        {
+            if dt != other || a.len() != b.len() {
+                return Err(Diagnostic::new(
+                    "SHK-T009",
+                    span,
+                    format!("expected {left}, found {right}"),
+                ));
+            }
+            for (x, y) in a.iter().zip(&b) {
+                self.unify(x, y, span)?;
+            }
             return Ok(());
         }
         match (&left, &right) {
@@ -226,6 +263,7 @@ impl Inference {
 }
 
 pub struct Signature<'a> {
+    items: HashMap<String, Ty>,
     pub function: &'a Function,
     pub exported: bool,
     pub params: Vec<Ty>,
@@ -248,6 +286,10 @@ impl Signature<'_> {
             })
             .collect();
         for param in &self.function.generics {
+            if param.constant {
+                inf.constants.push((vars[&param.text].clone(), span));
+                continue;
+            }
             inf.copy_required.push((
                 vars[&param.text].clone(),
                 span,
@@ -259,8 +301,19 @@ impl Signature<'_> {
                 .push((vars[&param.text].clone(), bound.text.clone(), span));
         }
         let ty = Ty::Function(self.params.clone(), Box::new(self.result.clone()));
-        ty.substitute(&|leaf| match leaf {
-            Ty::Param(n) => Some(vars[n].clone()),
+        ty.substitute(&mut |leaf| match leaf {
+            Ty::Param(n) | Ty::ConstParam(n) => Some(vars[n].clone()),
+            Ty::Projection(owner, interface, item) => {
+                let output = inf.fresh();
+                inf.projections.push(Projection {
+                    owner: vars[owner].clone(),
+                    interface: interface.clone(),
+                    item: item.clone(),
+                    output: output.clone(),
+                    span,
+                });
+                Some(output)
+            }
             _ => None,
         })
     }
@@ -295,6 +348,9 @@ pub struct Globals<'a> {
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub enums: HashMap<String, Vec<String>>,
     parameters: HashMap<String, Vec<String>>,
+    const_slots: HashMap<String, Vec<bool>>,
+    aliases: HashMap<String, Ty>,
+    associated: HashMap<(String, String), HashMap<String, Ty>>,
     pub(crate) variants: HashMap<String, (String, Vec<Ty>)>,
     names: HashSet<String>,
     layout: ModuleLayout,
@@ -369,11 +425,15 @@ impl<'a> Globals<'a> {
             unique(&mut g.names, name)?;
             g.owners.insert(name.text.clone(), layout.module(name.span));
         }
+        for alias in &program.aliases {
+            unique(&mut g.names, &alias.name)?;
+        }
         for (name, params) in program
             .structs
             .iter()
             .map(|s| (&s.name, &s.generics))
             .chain(program.enums.iter().map(|e| (&e.name, &e.generics)))
+            .chain(program.aliases.iter().map(|a| (&a.name, &a.generics)))
         {
             let mut seen = HashSet::new();
             for param in params {
@@ -393,6 +453,10 @@ impl<'a> Globals<'a> {
                     ));
                 }
             }
+            g.const_slots.insert(
+                name.text.clone(),
+                params.iter().map(|p| p.constant).collect(),
+            );
             g.parameters.insert(
                 name.text.clone(),
                 params.iter().map(|p| p.text.clone()).collect(),
@@ -412,7 +476,11 @@ impl<'a> Globals<'a> {
                 .filter(|e| e.affine)
                 .map(|e| e.name.text.clone()),
         );
-        g.collect_copy_slots(program);
+        g.collect_aliases(program)?;
+        g.collect_copy_slots(program)?;
+        for alias in &program.aliases {
+            g.storage(&g.aliases[&alias.name.text], alias.name.span)?;
+        }
         let mut values = HashSet::new();
         for s in &program.structs {
             let mut fields = HashMap::new();
@@ -425,7 +493,7 @@ impl<'a> Globals<'a> {
                         .or_default()
                         .insert(field.text.clone());
                 }
-                let ty = g.ty(ty, &s.generics)?;
+                let ty = g.ty(ty, TypeScope::plain(&s.generics))?;
                 if field.text == "@inner" && matches!(ty, Ty::Named(..)) {
                     return Err(Diagnostic::new(
                         "SHK-T002",
@@ -459,7 +527,7 @@ impl<'a> Globals<'a> {
                 }
                 let types: Vec<Ty> = fields
                     .iter()
-                    .map(|t| g.ty(t, &e.generics))
+                    .map(|t| g.ty(t, TypeScope::plain(&e.generics)))
                     .collect::<Fallible<_>>()?;
                 if !e.affine {
                     for ty in &types {
@@ -472,6 +540,7 @@ impl<'a> Globals<'a> {
             }
             g.enums.insert(e.name.text.clone(), tags);
         }
+        g.collect_impls(program)?;
         for f in &program.functions {
             unique(&mut values, &f.name)?;
             let mut generic_names = HashSet::new();
@@ -488,24 +557,35 @@ impl<'a> Globals<'a> {
                     ));
                 }
             }
-            g.functions
-                .insert(f.name.text.clone(), g.signature(f, f.name.public)?);
+            g.functions.insert(
+                f.name.text.clone(),
+                g.signature(f, f.name.public, HashMap::new())?,
+            );
         }
-        g.collect_impls(program)?;
         Ok(g)
     }
 
-    fn signature(&self, f: &'a Function, exported: bool) -> Fallible<Signature<'a>> {
+    fn signature(
+        &self,
+        f: &'a Function,
+        exported: bool,
+        items: HashMap<String, Ty>,
+    ) -> Fallible<Signature<'a>> {
+        let scope = TypeScope {
+            params: &f.generics,
+            bounds: &f.bounds,
+            items: Some(&items),
+        };
         let mut seen = HashSet::new();
         let mut params = vec![];
         for (n, t) in &f.params {
             unique(&mut seen, n)?;
-            params.push(self.ty(t, &f.generics)?);
+            params.push(self.ty(t, scope)?);
         }
         let result = f
             .result
             .as_ref()
-            .map(|t| self.ty(t, &f.generics))
+            .map(|t| self.ty(t, scope))
             .transpose()?
             .unwrap_or(Ty::Unit);
         if f.test && (!params.is_empty() || result != Ty::Unit) {
@@ -516,6 +596,7 @@ impl<'a> Globals<'a> {
             ));
         }
         Ok(Signature {
+            items,
             function: f,
             exported,
             params,
@@ -547,18 +628,34 @@ impl<'a> Globals<'a> {
         self.variants.get(tag).map(|v| v.0.as_str())
     }
 
-    pub fn ty(&self, syntax: &Type, generics: &[Name]) -> Fallible<Ty> {
-        let ty = self.lower_type(syntax, generics)?;
-        if let Type::Named(n, _) = syntax {
-            self.storage(&ty, n.span)?;
+    pub fn ty(&self, syntax: &Type, scope: TypeScope<'_>) -> Fallible<Ty> {
+        let ty = self.lower_type(syntax, scope)?;
+        if let Some(span) = syntax.span() {
+            ty.check_shapes(span)?;
+            self.storage(&ty, span)?;
         }
         Ok(ty)
     }
 
-    fn lower_type(&self, syntax: &Type, generics: &[Name]) -> Fallible<Ty> {
-        let resolve = |t: &Type| self.ty(t, generics);
+    fn lower_type(&self, syntax: &Type, scope: TypeScope<'_>) -> Fallible<Ty> {
+        let resolve = |t: &Type| self.ty(t, scope);
         let (ident, args) = match syntax {
             Type::Numeric(n) => return Ok(Ty::Numeric(n.clone())),
+            Type::Const(_, span) => {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    *span,
+                    "expected a type, found Nat",
+                ));
+            }
+            Type::Tensor(dt, dims, _) => {
+                let shape = dims
+                    .iter()
+                    .map(|arg| self.argument(arg, true, scope))
+                    .collect::<Fallible<_>>()?;
+                return Ok(Ty::tensor(*dt, shape));
+            }
+            Type::Projection(n) => return self.projection(n, scope),
             Type::Named(n, args) => (n, args),
             Type::Function(params, r) => {
                 return Ok(Ty::Function(
@@ -569,19 +666,36 @@ impl<'a> Globals<'a> {
         };
         let name = &ident.text;
         let span = ident.span;
-        if args.is_empty() && generics.iter().any(|g| g.text == *name) {
+        if args.is_empty()
+            && let Some(g) = scope.params.iter().find(|g| g.text == *name)
+        {
+            if g.constant {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    span,
+                    "const parameter is not a type",
+                ));
+            }
             return Ok(Ty::Param(name.clone()));
         }
-        if name == TUPLE
-            || self
-                .parameters
-                .get(name)
-                .is_some_and(|params| params.len() == args.len())
-        {
+        if name == TUPLE {
             return Ok(Ty::Named(
                 name.clone(),
                 args.iter().map(resolve).collect::<Fallible<_>>()?,
             ));
+        }
+        if let Some(slots) = self.const_slots.get(name)
+            && slots.len() == args.len()
+        {
+            let arguments = args
+                .iter()
+                .zip(slots)
+                .map(|(arg, constant)| self.argument(arg, *constant, scope))
+                .collect::<Fallible<Vec<_>>>()?;
+            if let Some(target) = self.aliases.get(name) {
+                return self.expand_alias(ident, &arguments, target);
+            }
+            return Ok(Ty::Named(name.clone(), arguments));
         }
         if name == "Complex" && !self.names.contains(name) {
             let [part] = args.as_slice() else {
@@ -595,6 +709,13 @@ impl<'a> Globals<'a> {
         }
         if !self.names.contains(name) {
             if args.is_empty() {
+                // User declarations and type parameters retain precedence.
+                if let Some(resource) = ["Channel", "Mutex", "Semaphore", "Atomic", "TcpStream"]
+                    .into_iter()
+                    .find(|r| r == name)
+                {
+                    return Ok(Ty::Resource(resource));
+                }
                 if let Some(w) = Width::named(name) {
                     return Ok(Ty::Fixed(w));
                 }
@@ -663,8 +784,10 @@ impl<'a> Globals<'a> {
             unreachable!()
         };
         let params = &self.parameters[name];
-        field.substitute(&|ty| match ty {
-            Ty::Param(p) => params.iter().position(|n| n == p).map(|i| args[i].clone()),
+        field.substitute(&mut |ty| match ty {
+            Ty::Param(p) | Ty::ConstParam(p) => {
+                params.iter().position(|n| n == p).map(|i| args[i].clone())
+            }
             _ => None,
         })
     }
@@ -758,8 +881,8 @@ impl Globals<'_> {
 impl Globals<'_> {
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
-            Ty::Param(_) => !seen.is_empty(),
-            Ty::Iterator(_) | Ty::Function(_, _) => false,
+            Ty::Projection(..) | Ty::Param(_) => !seen.is_empty(),
+            Ty::Resource(_) | Ty::Iterator(_) | Ty::Function(_, _) => false,
             Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
             Ty::Named(n, args) => {
@@ -785,6 +908,7 @@ impl Globals<'_> {
 }
 
 pub struct Interface {
+    items: HashSet<String>,
     public: bool,
     pub methods: HashMap<String, Requirement>,
 }
@@ -795,9 +919,13 @@ pub struct Requirement {
 }
 
 impl Requirement {
-    pub fn for_receiver(&self, receiver: &Ty) -> Ty {
-        self.signature.substitute(&|t| match t {
+    pub fn for_receiver(&self, receiver: &Ty, items: Option<&HashMap<String, Ty>>) -> Ty {
+        self.signature.substitute(&mut |t| match t {
             Ty::Param(_) => Some(receiver.clone()),
+            Ty::Projection(_, interface, item) => match receiver {
+                Ty::Param(n) => Some(Ty::Projection(n.clone(), interface.clone(), item.clone())),
+                _ => Some(items.unwrap()[item].clone()),
+            },
             _ => None,
         })
     }
@@ -856,10 +984,27 @@ impl<'a> Globals<'a> {
         let mut names = self.names.clone();
         for t in &program.traits {
             unique(&mut names, &t.name)?;
-            let generics = [Name {
-                text: "Self".into(),
-                ..t.name.clone()
+            let generics = [TypeParam {
+                name: Name {
+                    text: "Self".into(),
+                    ..t.name.clone()
+                },
+                constant: false,
             }];
+            let mut items = HashSet::new();
+            let mut placeholders = HashMap::new();
+            for item in &t.associated {
+                unique(&mut items, item)?;
+                placeholders.insert(
+                    item.text.clone(),
+                    Ty::Projection("Self".into(), t.name.text.clone(), item.text.clone()),
+                );
+            }
+            let scope = TypeScope {
+                params: &generics,
+                bounds: &[],
+                items: Some(&placeholders),
+            };
             let mut methods = HashMap::new();
             let mut seen = HashSet::new();
             for m in &t.methods {
@@ -868,7 +1013,7 @@ impl<'a> Globals<'a> {
                 let mut parameters = HashSet::new();
                 for (n, ty) in &m.params {
                     unique(&mut parameters, n)?;
-                    args.push(self.ty(ty, &generics)?);
+                    args.push(self.ty(ty, scope)?);
                 }
                 if args.first() != Some(&Ty::Param("Self".into())) || m.params[0].0.text != "self" {
                     return Err(trait_error(&m.name, "first parameter must be self: Self"));
@@ -876,7 +1021,7 @@ impl<'a> Globals<'a> {
                 let result = m
                     .result
                     .as_ref()
-                    .map(|r| self.ty(r, &generics))
+                    .map(|r| self.ty(r, scope))
                     .transpose()?
                     .unwrap_or(Ty::Unit);
                 methods.insert(
@@ -890,6 +1035,7 @@ impl<'a> Globals<'a> {
             self.traits.insert(
                 t.name.text.clone(),
                 Interface {
+                    items,
                     public: t.name.public,
                     methods,
                 },
@@ -937,7 +1083,11 @@ impl<'a> Globals<'a> {
                 .into_iter()
                 .flat_map(|t| t.methods.keys())
                 .collect::<std::collections::BTreeSet<_>>();
-            if self.parameters[target].len() != i.generics.len() {
+            if !self.const_slots[target]
+                .iter()
+                .copied()
+                .eq(i.generics.iter().map(|p| p.constant))
+            {
                 return Err(trait_error(
                     &i.target,
                     "impl must bind all receiver type parameters",
@@ -950,16 +1100,49 @@ impl<'a> Globals<'a> {
                     return Err(trait_error(param, "invalid or shadowed impl parameter"));
                 }
             }
+            let mut items = HashMap::new();
+            for (item, binding) in &i.associated {
+                if !interface.is_some_and(|t| t.items.contains(&item.text)) {
+                    return Err(trait_error(item, "unknown associated type"));
+                }
+                let ty = self.ty(binding, TypeScope::plain(&i.generics))?;
+                self.copyable(&ty, item.span, "associated types must be copyable")?;
+                if items.insert(item.text.clone(), ty).is_some() {
+                    return Err(trait_error(item, "duplicate associated type binding"));
+                }
+            }
+            if let Some(t) = interface
+                && let Some(missing) = t.items.iter().filter(|s| !items.contains_key(*s)).min()
+            {
+                return Err(trait_error(
+                    &i.target,
+                    format!("missing associated type '{missing}'"),
+                ));
+            }
+            if let Some(n) = &i.interface {
+                self.associated
+                    .insert((target.clone(), n.text.clone()), items.clone());
+            }
             let receiver = Ty::Named(
                 target.clone(),
                 i.generics
                     .iter()
-                    .map(|n| Ty::Param(n.text.clone()))
+                    .map(|n| {
+                        if n.constant {
+                            Ty::ConstParam(n.text.clone())
+                        } else {
+                            Ty::Param(n.text.clone())
+                        }
+                    })
                     .collect(),
             );
             for m in &i.methods {
                 let name = &m.name.text;
-                let sig = self.signature(m, interface.map_or(m.name.public, |t| t.public))?;
+                let sig = self.signature(
+                    m,
+                    interface.map_or(m.name.public, |t| t.public),
+                    items.clone(),
+                )?;
                 if sig.params.first() != Some(&receiver) || m.params[0].0.text != "self" {
                     return Err(trait_error(
                         &m.name,
@@ -970,7 +1153,8 @@ impl<'a> Globals<'a> {
                     let req = t.methods.get(name).ok_or_else(|| {
                         trait_error(&m.name, format!("method '{name}' is not declared in trait"))
                     })?;
-                    if sig.method_type() != req.for_receiver(&receiver) || m.effects != req.effects
+                    if sig.method_type() != req.for_receiver(&receiver, Some(&items))
+                        || m.effects != req.effects
                     {
                         return Err(trait_error(
                             &m.name,

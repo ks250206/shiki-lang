@@ -11,11 +11,13 @@ use std::{
     process::ExitCode,
 };
 use url::Url;
+mod editor;
 
 #[derive(Default)]
 struct Server {
     docs: BTreeMap<PathBuf, Document>,
     published: BTreeSet<String>,
+    versioned_edits: bool,
 }
 struct Document {
     text: String,
@@ -75,8 +77,10 @@ impl Server {
         Ok(Project::file(entry.to_str().expect("UTF-8 file URI")))
     }
     fn program(&self, entry: &Path, files: &mut Sources) -> Fallible<Program> {
-        let source = &self.docs[entry].text;
-        files.push((uri(entry), source.clone()));
+        self.program_source(entry, &self.docs[entry].text, files)
+    }
+    fn program_source(&self, entry: &Path, source: &str, files: &mut Sources) -> Fallible<Program> {
+        files.push((uri(entry), source.to_owned()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
                 "SHK-I004",
@@ -231,13 +235,27 @@ impl Server {
                 json!([{"range":range(text,all),"newText":new}])
             });
         }
+        if method == "textDocument/inlayHint" {
+            let program = self.program(&path, &mut vec![]).ok()?;
+            let checked = shiki_interpreter::check(&program).ok()?;
+            return editor::hints(text, &checked, &p["range"]);
+        }
         let cursor = offset(text, &p["position"])?;
+        if method == "textDocument/signatureHelp" {
+            return self.signature_help(&path, text, cursor);
+        }
         if method == "textDocument/completion" {
             return Some(self.complete(&path, &text[..cursor]));
         }
         let mut files = vec![];
         let program = self.program(&path, &mut files).ok()?;
         let checked = shiki_interpreter::check(&program).ok()?;
+        if method == "shiki/proof" {
+            return editor::proof(&files, &program, &checked, cursor);
+        }
+        if matches!(method, "textDocument/rename" | "textDocument/prepareRename") {
+            return self.rename(&path, &program, &checked, cursor, method, p);
+        }
         let (span, decl, ty) = checked.symbol_at(0, cursor)?;
         if method == "textDocument/references" {
             let target = decl?;
@@ -340,15 +358,33 @@ impl Server {
             }
             let methods: &[&str] = match receiver {
                 "Ai" => &["generate", "generate_int"],
-                "Task" => &["join", "sleep", "timeout"],
-                "Http" => &["get"],
-                "Tcp" | "WebSocket" => &["exchange"],
+                "Task" => &["join", "select", "sleep", "timeout"],
+                "Channel" => &["new", "send", "recv", "select", "close"],
+                "Atomic" => &["new", "load", "compare_exchange", "fetch_add"],
+                "Mutex" | "Semaphore" => &["new", "with"],
+                "Dns" => &["resolve"],
+                "Https" => &["get"],
+                "Http" => &["get", "serve_once"],
+                "Tcp" => &["exchange", "connect", "read", "write", "close"],
+                "WebSocket" => &["exchange"],
                 "Rpc" => &["call", "call_int"],
                 "Sql" => &["query", "query_int"],
                 "Process" => &["run"],
                 "Clock" => &["now_millis", "monotonic_nanos"],
                 "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],
                 "Cli" => &["args", "stdin", "stderr"],
+                "Env" => &["get"],
+                "Uuid" => &["parse", "bytes", "from_bytes", "v4", "v7"],
+                "Regex" => &["is_match", "find", "find_all", "replace_all"],
+                "Bytes" => &[
+                    "utf8",
+                    "from_utf8",
+                    "hex",
+                    "from_hex",
+                    "base64",
+                    "from_base64",
+                ],
+                "Hash" => &["sha256", "sha512"],
                 "Fs" => &[
                     "read_text",
                     "write_text",
@@ -415,7 +451,7 @@ impl Server {
                 "Int", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128",
                 "String", "Bool", "F64", "F32", "F16", "BF16", "Tensor", "Quantity", "Complex",
                 "Char", "Array", "Map", "Set", "Csv", "Json", "Toml", "Yaml", "Clock", "Cli", "Fs",
-                "Iterator", "Option", "Result", "Unit",
+                "Iterator", "Option", "Result", "Unit", "Env", "Uuid", "Regex", "Bytes", "Hash",
             ] {
                 add(name, 7);
             }
@@ -472,20 +508,34 @@ fn protocol() -> io::Result<()> {
             Message::Request(req) => {
                 let method = req.method.as_str();
                 let response = match method {
-                    "initialize" => Response::new_ok(
-                        req.id,
-                        json!({
-                            "capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2,"save":true},
-                            "referencesProvider":true,"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]},"documentFormattingProvider":true},
-                            "serverInfo":{"name":"shiki","version":env!("CARGO_PKG_VERSION")}
-                        }),
-                    ),
+                    "initialize" => {
+                        state.versioned_edits = req.params["capabilities"]["workspace"]["workspaceEdit"]
+                            ["documentChanges"]
+                            == true;
+                        Response::new_ok(
+                            req.id,
+                            json!({
+                                "capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2,"save":true},
+                                "renameProvider":{"prepareProvider":true},
+                                "signatureHelpProvider":{"triggerCharacters":["(",","]},
+                                "inlayHintProvider":true,
+                                "experimental":{"shikiProof":true},
+                                "referencesProvider":true,"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]},"documentFormattingProvider":true},
+                                "serverInfo":{"name":"shiki","version":env!("CARGO_PKG_VERSION")}
+                            }),
+                        )
+                    }
                     "shutdown" => {
                         shutdown = true;
                         Response::new_ok(req.id, Value::Null)
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
                     "shiki/source"
+                    | "shiki/proof"
+                    | "textDocument/prepareRename"
+                    | "textDocument/rename"
+                    | "textDocument/inlayHint"
+                    | "textDocument/signatureHelp"
                     | "textDocument/hover"
                     | "textDocument/references"
                     | "textDocument/definition"

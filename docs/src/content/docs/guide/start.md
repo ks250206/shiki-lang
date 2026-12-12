@@ -70,5 +70,5 @@ fn main() effects { Console } {
 最後の式が関数の戻り値です。`area(2.0)` の引数を `2` に変えると、`F64` が必要な場所に `Int` を渡したというエラーを確認できます。
 
 :::tip[このガイドの対象]
-このガイドは開発版を対象にしています。手元の CLI の対応範囲は `shiki doctor` で、公開ビルドの試験結果は [Edition 2026 の互換性](../../reference/compatibility/) で確認できます。
+このガイドは開発版を対象にしています。手元の CLI の対応範囲は `shiki doctor` と[対応表](../../reference/status/)で、公開ビルドの試験結果は [Edition 2026 の互換性](../../reference/compatibility/) で確認できます。
 :::

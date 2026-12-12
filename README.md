@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.21.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.32.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -136,7 +136,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 - `experimental` identifies trial implementations whose APIs and behavior may change.
 - `partial` identifies implemented subsets with outstanding acceptance criteria.
 - `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
-- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.18.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.18.0-dev.json) identify the exact binaries tested.
+- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.32.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.32.0-dev.json) identify the exact binaries tested.
 
 <!-- capabilities:start -->
 | Feature | Status | Scope | Evidence or remaining work |
@@ -184,17 +184,17 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [JavaScript](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.19 ES modules, checked BigInt arithmetic and source maps | Compare values, traps and source locations on Node.js |
 | [TypeScript](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm packages, declarations, synchronous callbacks and Promise exports | Install locally, type-check and run a consumer |
 | [Wasm interop](crates/shiki-cli/tests/interop.rs) | `supported` | v1.21 WIT, pure components and browser libraries | Exercise Wasmtime and JavaScript WebAssembly imports and traps |
-| [Type extensions](SPECIFICATION.md) | `planned` | v1.22 Type aliases, associated types and const generics | Check specialization and reject dimension mismatches |
-| [Synchronization](SPECIFICATION.md) | `planned` | v1.23 Channels, selection and synchronization primitives | Check transfer, waiting and cancellation |
-| [Web servers](SPECIFICATION.md) | `planned` | v1.24 HTTP serving, TLS, DNS and streams | Test loopback and denied destinations |
-| [System utilities](SPECIFICATION.md) | `planned` | v1.25 Regex, UUID, hashes, bytes and environment | Check reference vectors and permission denial |
-| [Precision arithmetic](SPECIFICATION.md) | `planned` | v1.26 BigInt, Rational, Decimal and intervals | Verify rounding and enclosing bounds |
-| [Dynamic arrays](SPECIFICATION.md) | `planned` | v1.27 Broadcasting, views and strides | Compare element values and reject invalid shapes |
-| [Tabular data](SPECIFICATION.md) | `planned` | v1.28 DataFrame, Series, Arrow and Parquet | Round-trip files with another implementation |
+| [Type extensions](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 Transparent aliases, associated types and const Nat dimensions | Check alias expansion, projections and matrix dimension mismatches |
+| [Synchronization](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.23 Native text channels, channel and task select, mutex, semaphore and atomic Int | Check cancellation, resource release and checked addition |
+| [Web servers](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.24 Loopback HTTP/1.1 serve-once, HTTPS GET, DNS and TCP streams | Check certificates, denied addresses and timeout recovery |
+| [System utilities](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.25 Regex, UUID, SHA-2, bytes and allowlisted native environment access | Check reference vectors, input limits and denied host grants |
+| [Precision arithmetic](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 Bounded BigInt, Rational, Decimal and outward-rounded F64 intervals | Test negative ties, subnormal enclosure and division across zero |
+| [Dynamic arrays](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.27 CPU F64 arrays with broadcasting and read-only strided views | Check reshaping, negative steps and invalid shape combinations |
+| [Tabular data](crates/shiki-cli/tests/data_science.rs) | `supported` | v1.28 Nullable Series, eager DataFrame and PyArrow IPC/Parquet via a permitted process | Round-trip Arrow and Parquet data including nulls |
 | [Python and Rust](crates/shiki-cli/tests/interop.rs) | `supported` | v1.29 Generated bindings and CPU DLPack for fixed F32 and F64 tensors | Check NumPy and Rust consumers, layout, lifetime and dtype |
-| [AI inference](SPECIFICATION.md) | `planned` | v1.30 Tokenizer, safetensors, attention and inference | Compare small-model results and reject invalid weights |
-| [Strict verification](SPECIFICATION.md) | `planned` | v1.31 Strict checks, certificates, dependent types and floating point | Check counterexamples and certificate changes |
-| [Developer tools](SPECIFICATION.md) | `planned` | v1.32 Lint, doc, bench, debug and editor operations | Test CLI reports and LSP requests |
+| [AI inference](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 Greedy tokenizer, safetensors, single-head causal attention and CPU inference | Check attention and predictions, reject invalid weights |
+| [Strict verification](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 Strict verification of the pure subset, replayable Z3 queries, matrix proofs and IEEE binary64 | Verify counterexamples, axis substitution and tampered certificates |
+| [Developer tools](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 Lint, API docs, bench, debug, parser fuzzing, explain, update and LSP queries | Test CLI reports, stepping, lock updates and editor operations |
 | [Control extensions](SPECIFICATION.md) | `planned` | §2 Generators, yield and defer | Specify unwinding and cleanup order |
 | [Metaprogramming](SPECIFICATION.md) | `planned` | §2 Compile-time evaluation and macros | Bound expansion and isolate compile-time effects |
 | [Tracing GC](SPECIFICATION.md) | `planned` | §5 Managed cycles across runtime and FFI | Specify roots, pinning and reclamation |

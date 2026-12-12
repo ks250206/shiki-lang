@@ -1,0 +1,342 @@
+//! All queries use the same project loader and open-buffer overlays as
+//! diagnostics. Only an explicit shiki/proof request may invoke the solver.
+use super::*;
+use shiki_interpreter::{Checked, Ty};
+use shiki_syntax::{Function, RESERVED, Token};
+
+fn tokens(text: &str) -> Option<Vec<Token>> {
+    Some(
+        lex(text)
+            .ok()?
+            .into_iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
+            .collect(),
+    )
+}
+
+fn functions(program: &Program) -> impl Iterator<Item = &Function> {
+    program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .filter(|f| f.body.span.end > f.name.span.end)
+}
+
+fn valid_identifier(name: &str) -> bool {
+    let Ok(tokens) = lex(name) else { return false };
+    let [ident, _] = tokens.as_slice() else {
+        return false;
+    };
+    ident.kind == Kind::Ident
+        && ident.text(name) == name
+        && !matches!(name, "_" | "self" | "Self" | "result")
+        && !RESERVED.contains(&name)
+}
+
+impl Server {
+    pub(super) fn rename(
+        &self,
+        path: &Path,
+        program: &Program,
+        checked: &Checked<'_>,
+        cursor: usize,
+        method: &str,
+        params: &Value,
+    ) -> Option<Value> {
+        let doc = &self.docs[path];
+        let text = &doc.text;
+        let (site, decl, _) = checked.symbol_at(0, cursor)?;
+        let decl = decl?;
+        let local = functions(program).any(|f| {
+            f.name.span.file == 0 && f.name.span.end <= decl.start && decl.end <= f.body.span.end
+        });
+        if decl.file != 0 || !local || !valid_identifier(text.get(decl.start..decl.end)?) {
+            return None;
+        }
+        if method == "textDocument/prepareRename" {
+            return Some(
+                json!({"range":range(text,site),"placeholder":&text[site.start..site.end]}),
+            );
+        }
+        let replacement = params["newName"].as_str()?;
+        if !valid_identifier(replacement) {
+            return None;
+        }
+
+        // Map byte endpoints into the new source. Rechecking only the type
+        // would miss a capture by an unrelated binding of the very same type.
+        let mut sites = checked.references(decl);
+        sites.push(decl);
+        sites.sort_unstable();
+        let mut edits = vec![];
+        let mut new = String::new();
+        let mut previous = 0;
+        let mut shifts = vec![(0, 0)];
+        for site in &sites {
+            if site.file != 0 {
+                return None;
+            }
+            new.push_str(text.get(previous..site.start)?);
+            new.push_str(replacement);
+            previous = site.end;
+            shifts.push((previous, new.len()));
+            edits.push(json!({"range":range(text,*site),"newText":replacement}));
+        }
+        new.push_str(&text[previous..]);
+        let map = |pos| {
+            let i = shifts.partition_point(|&(old, _)| old <= pos);
+            let (old, updated) = shifts[i - 1];
+            updated + (pos - old)
+        };
+        let shift = |mut s: Span| {
+            if s.file == 0 {
+                s.start = map(s.start);
+                s.end = map(s.end);
+            }
+            s
+        };
+        let candidate = self.program_source(path, &new, &mut vec![]).ok()?;
+        let after = shiki_interpreter::check(&candidate).ok()?;
+        let original = checked
+            .resolved_bindings()
+            .map(|(s, d)| (shift(s), shift(d)))
+            .collect::<BTreeMap<_, _>>();
+        if original != after.resolved_bindings().collect() {
+            return None;
+        }
+        let url = params["textDocument"]["uri"].as_str()?;
+        Some(if self.versioned_edits {
+            json!({"documentChanges":[{"textDocument":{"uri":url,"version":doc.version},"edits":edits}]})
+        } else {
+            json!({"changes":{(url):edits}})
+        })
+    }
+}
+
+pub(super) fn hints(text: &str, checked: &Checked<'_>, requested: &Value) -> Option<Value> {
+    let start = offset(text, &requested["start"])?;
+    let end = offset(text, &requested["end"])?;
+    let tokens = tokens(text)?;
+    let mut hints = vec![];
+    for (i, token) in tokens.iter().enumerate() {
+        if token.text(text) != "let" {
+            continue;
+        }
+        let mut index = i + 1;
+        if tokens.get(index)?.text(text) == "mut" {
+            index += 1;
+        }
+        let name = *tokens.get(index)?;
+        if name.kind != Kind::Ident
+            || !(start..end).contains(&name.span.end)
+            || tokens.get(index + 1)?.text(text) != "="
+        {
+            continue;
+        }
+        if let Some(ty) = checked.type_at(name.span) {
+            hints.push(
+                json!({"kind":1,"position":position(text,name.span.end),"label":format!(": {ty}")}),
+            );
+        }
+    }
+    Some(Value::Array(hints))
+}
+
+// A stack of lexical delimiters distinguishes the outer argument separator
+// from commas in strings, comments, records, arrays and nested calls.
+fn active_call(prefix: &str) -> Option<(Token, usize)> {
+    let words = tokens(prefix)?;
+    let mut stack = Vec::new();
+    for (i, token) in words.iter().enumerate() {
+        match token.text(prefix) {
+            "(" | "[" | "{" => stack.push((i, 0usize)),
+            ")" | "]" | "}" => {
+                stack.pop()?;
+            }
+            "," => {
+                if let Some((_, arg)) = stack.last_mut() {
+                    *arg += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (open, arg) in stack.into_iter().rev() {
+        if words[open].text(prefix) != "(" || open == 0 {
+            continue;
+        }
+        let mut j = open - 1;
+        if words[j].text(prefix) == "]" {
+            let mut depth = 1;
+            while depth > 0 {
+                j = j.checked_sub(1)?;
+                match words[j].text(prefix) {
+                    "]" => depth += 1,
+                    "[" => depth -= 1,
+                    _ => {}
+                }
+            }
+            j = j.checked_sub(1)?;
+        }
+        if words[j].kind == Kind::Ident
+            && !RESERVED.contains(&words[j].text(prefix))
+            && (j == 0 || words[j - 1].text(prefix) != "fn")
+        {
+            return Some((words[j], arg));
+        }
+    }
+    None
+}
+
+fn help(
+    f: &Function,
+    checked: &Checked<'_>,
+    source: &str,
+    index: usize,
+    method: bool,
+) -> Option<Value> {
+    let Ty::Function(params, ret) = checked.type_at(f.name.span)? else {
+        return None;
+    };
+    let head = source
+        .get(f.name.span.start..f.body.span.start)?
+        .split_once('(')?
+        .0
+        .trim();
+    let labels: Vec<_> = f
+        .params
+        .iter()
+        .zip(params)
+        .skip(usize::from(method))
+        .map(|((n, _), ty)| format!("{}: {ty}", n.text))
+        .collect();
+    let mut label = format!("{head}({}) -> {ret}", labels.join(", "));
+    if !f.effects.is_empty() {
+        label.push_str(&format!(
+            " effects {{ {} }}",
+            f.effects.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let parameters = labels
+        .iter()
+        .map(|label| json!({"label":label}))
+        .collect::<Vec<_>>();
+    let mut result =
+        json!({"signatures":[{"label":label,"parameters":parameters}],"activeSignature":0});
+    if !labels.is_empty() {
+        result["activeParameter"] = json!(index.min(labels.len() - 1));
+    }
+    Some(result)
+}
+
+impl Server {
+    pub(super) fn signature_help(&self, path: &Path, text: &str, cursor: usize) -> Option<Value> {
+        let prefix = &text[..cursor];
+        let (name, index) = active_call(prefix)?;
+        let mut files = vec![];
+        if let Ok(program) = self.program(path, &mut files)
+            && let Ok(checked) = shiki_interpreter::check(&program)
+        {
+            let (_, decl, _) = checked.symbol_at(0, name.span.start)?;
+            let target = decl?;
+            let f = functions(&program).find(|f| f.name.span == target)?;
+            let method = program
+                .impls
+                .iter()
+                .flat_map(|i| &i.methods)
+                .any(|m| m.name.span == target);
+            return help(f, &checked, &files[target.file].1, index, method);
+        }
+
+        // A trailing comma and missing delimiters are normal while typing.
+        // Resolve earlier declarations only, without guessing the types of
+        // an incomplete receiver or a closure with the same local name.
+        let words = tokens(prefix)?;
+        let mut depth = 0;
+        let mut start = None;
+        for (i, t) in words.iter().enumerate() {
+            match t.text(prefix) {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                "fn" if depth == 0 => start = Some(i),
+                _ => {}
+            }
+        }
+        let mut start = start?;
+        while start > 0
+            && matches!(
+                words[start - 1].text(prefix),
+                "pub" | "async" | "@" | "test"
+            )
+        {
+            start -= 1;
+        }
+        let spelling = name.identifier(prefix)?;
+        let at = words.iter().position(|w| w.span == name.span)?;
+        if (at > 0 && words[at - 1].text(prefix) == ".")
+            || words
+                .get(start..at)?
+                .iter()
+                .any(|w| w.identifier(prefix).as_ref() == Some(&spelling))
+        {
+            return None;
+        }
+        let mut files = vec![];
+        let program = self
+            .program_source(path, &prefix[..words[start].span.start], &mut files)
+            .ok()?;
+        let checked = shiki_interpreter::check(&program).ok()?;
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.span.file == 0 && f.name.text.trim_start_matches("@::") == spelling)?;
+        help(f, &checked, text, index, false)
+    }
+}
+
+pub(super) fn proof(
+    files: &Sources,
+    program: &Program,
+    checked: &Checked<'_>,
+    cursor: usize,
+) -> Option<Value> {
+    let text = &files[0].1;
+    let words = tokens(text)?;
+    let f = functions(program).find(|f| {
+        if f.name.span.file != 0 || cursor > f.body.span.end {
+            return false;
+        }
+        let before = words.partition_point(|t| t.span.start < f.name.span.start);
+        let Some(keyword) = before.checked_sub(1).and_then(|i| words.get(i)) else {
+            return false;
+        };
+        keyword.text(text) == "fn" && keyword.span.start <= cursor
+    })?;
+    let mut goals = vec![];
+    for (kind, expressions) in [
+        ("requires", f.requires.as_slice()),
+        ("ensures", f.ensures.as_slice()),
+        ("decreases", f.decreases.as_slice()),
+    ] {
+        for e in expressions {
+            goals.push(json!({
+                "kind": kind,
+                "expression": &text[e.span.start..e.span.end],
+                "range": range(text, e.span)
+            }));
+        }
+    }
+    let mut report = crate::prove::function(f, program, checked, 1000);
+    report["function"] = json!(&text[f.name.span.start..f.name.span.end]);
+    report["goals"] = Value::Array(goals);
+    if let Some(violations) = report.get_mut("violations").and_then(Value::as_array_mut) {
+        for failure in violations {
+            let file = usize::try_from(failure["file"].as_u64()?).ok()?;
+            let at = usize::try_from(failure["startByte"].as_u64()?).ok()?;
+            let (uri, src) = files.get(file)?;
+            failure["uri"] = json!(uri);
+            failure["position"] = position(src, at);
+        }
+    }
+    Some(report)
+}

@@ -1,0 +1,176 @@
+module std.exact
+
+pub enum Rounding {
+  HalfEven,
+  TowardZero,
+  Floor,
+  Ceil,
+}
+
+fn mode(rounding: Rounding) -> String {
+  match rounding {
+    HalfEven => "half_even",
+    TowardZero => "toward_zero",
+    Floor => "floor",
+    Ceil => "ceil",
+  }
+}
+
+pub struct BigInt {
+  canonical: String,
+}
+
+pub fn bigint(text: String) -> Result[BigInt, String] {
+  Ok(BigInt { canonical: BigInt.parse(text)? })
+}
+
+impl BigInt {
+  pub fn format(self: Self) -> String {
+    self.canonical
+  }
+
+  pub fn compare(self: Self, other: Self) -> Result[Int, String] {
+    BigInt.compare(self.canonical, other.canonical)
+  }
+
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.add(self.canonical, other.canonical)? })
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.sub(self.canonical, other.canonical)? })
+  }
+
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.mul(self.canonical, other.canonical)? })
+  }
+
+  pub fn div(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.div(self.canonical, other.canonical)? })
+  }
+
+  pub fn rem(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.rem(self.canonical, other.canonical)? })
+  }
+}
+
+pub struct Rational {
+  canonical: String,
+}
+
+pub fn rational(text: String) -> Result[Rational, String] {
+  Ok(Rational { canonical: Rational.parse(text)? })
+}
+
+impl Rational {
+  pub fn format(self: Self) -> String {
+    self.canonical
+  }
+
+  pub fn compare(self: Self, other: Self) -> Result[Int, String] {
+    Rational.compare(self.canonical, other.canonical)
+  }
+
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: Rational.add(self.canonical, other.canonical)? })
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: Rational.sub(self.canonical, other.canonical)? })
+  }
+
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: Rational.mul(self.canonical, other.canonical)? })
+  }
+
+  pub fn div(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: Rational.div(self.canonical, other.canonical)? })
+  }
+
+  pub fn to_decimal(self: Self, scale: Int, rounding: Rounding) -> Result[Decimal, String] {
+    Ok(Decimal { canonical: Rational.to_decimal(self.canonical, scale, mode(rounding))? })
+  }
+}
+
+pub struct Decimal {
+  canonical: String,
+}
+
+pub fn decimal(text: String) -> Result[Decimal, String] {
+  Ok(Decimal { canonical: Decimal.parse(text)? })
+}
+
+impl Decimal {
+  pub fn format(self: Self) -> String {
+    self.canonical
+  }
+
+  pub fn compare(self: Self, other: Self) -> Result[Int, String] {
+    Decimal.compare(self.canonical, other.canonical)
+  }
+
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: Decimal.add(self.canonical, other.canonical)? })
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: Decimal.sub(self.canonical, other.canonical)? })
+  }
+
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: Decimal.mul(self.canonical, other.canonical)? })
+  }
+
+  pub fn div(self: Self, other: Self, scale: Int, rounding: Rounding) -> Result[Self, String] {
+    let value = Decimal.div(self.canonical, other.canonical, scale, mode(rounding))?
+    Ok(Self { canonical: value })
+  }
+
+  pub fn round(self: Self, scale: Int, rounding: Rounding) -> Result[Self, String] {
+    Ok(Self { canonical: Decimal.round(self.canonical, scale, mode(rounding))? })
+  }
+}
+
+pub struct Interval {
+  low: F64,
+  high: F64,
+}
+
+fn unpack(pair: Result[(F64, F64), String]) -> Result[Interval, String] {
+  let (low, high) = pair?
+  Ok(Interval { low: low, high: high })
+}
+
+pub fn interval(low: F64, high: F64) -> Result[Interval, String] {
+  unpack(Interval.new(low, high))
+}
+
+impl Interval {
+  pub fn lower(self: Self) -> F64 {
+    self.low
+  }
+
+  pub fn upper(self: Self) -> F64 {
+    self.high
+  }
+
+  pub fn contains(self: Self, x: F64) -> Bool {
+    self.low <= x && x <= self.high
+  }
+
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    unpack(Interval.add(self.low, self.high, other.low, other.high))
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    unpack(Interval.sub(self.low, self.high, other.low, other.high))
+  }
+
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    unpack(Interval.mul(self.low, self.high, other.low, other.high))
+  }
+
+  pub fn div(self: Self, other: Self) -> Result[Self, String] {
+    unpack(Interval.div(self.low, self.high, other.low, other.high))
+  }
+}

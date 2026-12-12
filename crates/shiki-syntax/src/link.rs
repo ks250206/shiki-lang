@@ -3,14 +3,25 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-/// Provide the pure standard modules only when normal resolution found no
+/// Provide the standard modules only when normal resolution found no
 /// file. Permission and I/O failures still refer to the requested source.
 pub fn standard_module(path: &str) -> Option<&'static str> {
     match path {
+        "std.bytes" => Some(include_str!("../std/bytes.shiki")),
+        "std.hash" => Some(include_str!("../std/hash.shiki")),
+        "std.uuid" => Some(include_str!("../std/uuid.shiki")),
+        "std.regex" => Some(include_str!("../std/regex.shiki")),
+        "std.env" => Some(include_str!("../std/env.shiki")),
+        "std.exact" => Some(include_str!("../std/exact.shiki")),
         "std.time" => Some(include_str!("../std/time.shiki")),
         "std.i18n" => Some(include_str!("../std/i18n.shiki")),
         "std.serde" => Some(include_str!("../std/serde.shiki")),
         "std.image" => Some(include_str!("../std/image.shiki")),
+        "std.numpy" => Some(include_str!("../std/numpy.shiki")),
+        "std.data" => Some(include_str!("../std/data.shiki")),
+        "std.columnar" => Some(include_str!("../std/columnar.shiki")),
+        "std.ai" => Some(include_str!("../std/ai.shiki")),
+        "std.safetensors" => Some(include_str!("../std/safetensors.shiki")),
         "std.plot" => Some(include_str!("../std/plot.shiki")),
         "std.nn" => Some(include_str!("../std/nn.shiki")),
         "std.numeric" => Some(include_str!("../std/numeric.shiki")),
@@ -72,6 +83,7 @@ pub fn load_package(
     for dep in loader.files {
         entry.functions.extend(dep.functions);
         entry.proofs.extend(dep.proofs);
+        entry.aliases.extend(dep.aliases);
         entry.structs.extend(dep.structs);
         entry.enums.extend(dep.enums);
         entry.traits.extend(dep.traits);
@@ -253,7 +265,8 @@ impl Scope<'_> {
 
     fn ty(&self, t: &mut Type) -> Fallible<()> {
         let args = match t {
-            Type::Numeric(_) => return Ok(()),
+            Type::Numeric(_) | Type::Const(..) | Type::Projection(_) => return Ok(()),
+            Type::Tensor(_, dims, _) => dims,
             Type::Named(n, args) => {
                 self.resolve(n, "type")?;
                 args
@@ -270,6 +283,10 @@ impl Scope<'_> {
     }
 
     fn link(&mut self, p: &mut Program) -> Fallible<()> {
+        for a in &mut p.aliases {
+            self.declare(&mut a.name);
+            self.ty(&mut a.target)?;
+        }
         for s in &mut p.structs {
             self.declare(&mut s.name);
             for (_, t) in &mut s.fields {
@@ -303,6 +320,9 @@ impl Scope<'_> {
             }
             if let Some(n) = &mut i.interface {
                 self.resolve(n, "type")?;
+            }
+            for (_, ty) in &mut i.associated {
+                self.ty(ty)?;
             }
             for m in &mut i.methods {
                 self.function(m)?;

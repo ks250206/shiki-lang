@@ -105,7 +105,11 @@ impl Checked<'_> {
                 let body = match *name {
                     "formats" => include_str!("standard/formats.rs"),
                     "calendar" => include_str!("standard/calendar.rs"),
+                    "binary" => include_str!("standard/binary.rs"),
+                    "pattern" => include_str!("standard/pattern.rs"),
+                    "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),
+                    "safetensors" => include_str!("standard/safetensors.rs"),
                     _ => unreachable!(),
                 };
                 writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();
@@ -365,11 +369,8 @@ impl Lower<'_> {
                         "finish(Engine(d).apply(&{}.clone(),{args},{s:?}))",
                         local(id)
                     ),
-                    _ if id.starts_with("Calendar.") => {
-                        format!("must(standard::calendar::call({id:?},&{args},{s:?}))")
-                    }
-                    _ if id.starts_with("Raster.") => {
-                        format!("must(standard::raster::call({id:?},&{args},{s:?}))")
+                    _ if let Some(runtime) = crate::standard::runtime(id) => {
+                        format!("must(standard::{runtime}::call({id:?},&{args},{s:?}))")
                     }
                     "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
                     _ if self.checked.globals.complex_constructor(id) => {

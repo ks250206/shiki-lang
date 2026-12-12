@@ -1,7 +1,7 @@
 //! A task owns its arguments, never a reference to the caller's mutable environment.
 use super::*;
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -12,7 +12,8 @@ struct Task {
 
 enum Job {
     Call { callee: Name, args: Vec<Value> },
-    Join(Vec<Task>),
+    Group { tasks: Vec<Task>, select: bool },
+    Guarded(Value, Box<Task>),
 }
 
 impl Vm<'_> {
@@ -20,12 +21,17 @@ impl Vm<'_> {
         let ExprKind::Call(n, args) = &expr.kind else {
             unreachable!("checked task")
         };
-        let job = if n.text == "Task.join" {
-            Job::Join(
-                args.iter()
+        let job = if matches!(n.text.as_str(), "Task.join" | "Task.select") {
+            Job::Group {
+                tasks: args
+                    .iter()
                     .map(|e| self.prepare(e, env))
                     .collect::<Result<_, _>>()?,
-            )
+                select: n.text == "Task.select",
+            }
+        } else if matches!(n.text.as_str(), "Mutex.with" | "Semaphore.with") {
+            let gate = self.expr(&args[0], env)?;
+            Job::Guarded(gate, Box::new(self.prepare(&args[1], env)?))
         } else {
             let callee: &Name = n;
             Job::Call {
@@ -47,10 +53,47 @@ impl Vm<'_> {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
         let value = match t.job {
-            Job::Join(tasks) => self.join(tasks, t.span)?,
+            Job::Group { tasks, select } => self.group(tasks, select, t.span)?,
+            Job::Guarded(gate, task) => {
+                let result = match self.control.acquire(&gate) {
+                    Ok(_permit) => Ok(self.start(*task)?),
+                    Err(message) => Err(message),
+                };
+                crate::host::outcome(result, t.span)?
+            }
             Job::Call { callee, args } => {
                 if let Some(sig) = self.globals.functions.get(&callee.text) {
                     self.invoke(sig.function, args)?
+                } else if callee.text == "Http.serve_once" {
+                    // A synchronous pure handler can loop without yielding to
+                    // Tokio. Give its VM the same hard deadline as the socket.
+                    let old = self.control.deadline;
+                    let end = Instant::now() + Duration::from_secs(10);
+                    self.control.deadline = Some(old.map_or(end, |d| d.min(end)));
+                    let depth = self.depth;
+                    let measures = self.measures.len();
+                    let control = self.control.clone();
+                    let policy = self.policy;
+                    let mut trap = None;
+                    let response = policy.serve(&control, &args[0], |request| {
+                        match self.apply(&args[1], request, t.span) {
+                            Ok(Value::Lit(Literal::String(body))) => Ok(body),
+                            Err(Exit::Trap(err)) => {
+                                trap = Some(err);
+                                Err(())
+                            }
+                            _ => unreachable!("checked HTTP handler"),
+                        }
+                    });
+                    self.depth = depth;
+                    self.measures.truncate(measures);
+                    self.control.deadline = old;
+                    if let Some(error) = trap
+                        && (error.code != "SHK-R009" || self.control.cancelled())
+                    {
+                        return Err(error);
+                    }
+                    crate::host::outcome(response, t.span)?
                 } else {
                     let schema = self.globals.codecs.get(&callee.span);
                     let result = self.policy.call(&self.control, &callee.text, &args, schema);
@@ -113,7 +156,7 @@ impl Vm<'_> {
         }
     }
 
-    fn join(&mut self, mut tasks: Vec<Task>, span: Span) -> Fallible<Value> {
+    fn group(&mut self, mut tasks: Vec<Task>, select: bool, span: Span) -> Fallible<Value> {
         // A binary tree used to be limited to depth five. Bound the product
         // instead, so wider groups cannot multiply the old 32-worker limit.
         let width = tasks.len();
@@ -136,7 +179,8 @@ impl Vm<'_> {
             (self.globals, self.captures, self.policy, self.depth);
         let measures = &self.measures;
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
-        let run = |t| {
+        let winner = AtomicUsize::new(usize::MAX);
+        let run = |i, t| {
             let mut out = vec![];
             let mut vm = Vm {
                 globals,
@@ -150,7 +194,15 @@ impl Vm<'_> {
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.start(t)))
                 .unwrap_or_else(|_| Err(error()));
-            if res.is_err() {
+            if select {
+                // Publish exactly one winner before cancelling its siblings.
+                if winner
+                    .compare_exchange(usize::MAX, i, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    stop.store(true, Ordering::Release);
+                }
+            } else if res.is_err() {
                 stop.store(true, Ordering::Release);
             }
             (res, out)
@@ -158,9 +210,9 @@ impl Vm<'_> {
         let jobs = std::thread::scope(|s| -> Fallible<_> {
             let last = tasks.pop().expect("checked join arity");
             let mut children = Vec::with_capacity(width - 1);
-            for task in tasks {
+            for (i, task) in tasks.into_iter().enumerate() {
                 let worker = std::thread::Builder::new()
-                    .spawn_scoped(s, || run(task))
+                    .spawn_scoped(s, move || run(i, task))
                     .map_err(|_| {
                         // The scope will still wait for already-started children.
                         stop.store(true, Ordering::Release);
@@ -168,7 +220,7 @@ impl Vm<'_> {
                     })?;
                 children.push(worker);
             }
-            let current = run(last);
+            let current = run(width - 1, last);
             let mut results = Vec::with_capacity(width);
             for child in children {
                 results.push(child.join().map_err(|_| error())?);
@@ -178,12 +230,15 @@ impl Vm<'_> {
         })?;
         let mut values = Vec::with_capacity(width);
         let mut failure: Option<Diagnostic> = None;
-        for (result, bytes) in jobs {
+        let first = winner.load(Ordering::Acquire);
+        for (i, (result, bytes)) in jobs.into_iter().enumerate() {
             self.out
                 .write_all(&bytes)
                 .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
             match result {
-                Ok(value) => values.push(value),
+                Ok(value) if !select || i == first => values.push(value),
+                Ok(_) => {}
+                Err(e) if select && i != first && e.code == "SHK-R009" => {}
                 // A sibling observing cancellation must never hide the cause.
                 Err(e) if failure.as_ref().is_none_or(|d| d.code == "SHK-R009") => {
                     failure = Some(e)
@@ -193,6 +248,10 @@ impl Vm<'_> {
         }
         match failure {
             Some(e) => Err(e),
+            None if select => {
+                values.insert(0, Value::Lit(Literal::Int(first as i64)));
+                Value::variant(TUPLE, values, span)
+            }
             None => Value::array(values, span),
         }
     }

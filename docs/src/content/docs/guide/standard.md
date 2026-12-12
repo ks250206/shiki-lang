@@ -1,0 +1,153 @@
+---
+title: 正規表現・バイト列と高精度の数値計算
+description: 試料名を検索してハッシュを求め、UUID を読み書きします。大きな整数、有理数、十進数の丸め、区間演算、環境変数の権限も扱います。
+---
+
+## 試料名を検索して保存用の識別子を作る
+
+[Playground で開く](../../playground/?example=standard)と、正規表現に一致した最初の試料名「試料42」の UTF-8 バイト列から SHA-256 を計算できます。左側の UUID は別に受け取った 16 バイトの識別子です。「42」を「43」に変更して、どの部分が変わるか比べてみましょう。
+
+```shiki title="examples/standard.shiki"
+import std.bytes
+import std.hash
+import std.regex
+import std.uuid
+
+fn report() -> Result[String, String] {
+  let found = regex.find("試料[0-9]+", "試料42 / 試料57")?
+  let label = found.ok_or("試料名がありません")?
+  let digest = hash.sha256(bytes.utf8(label)?)?
+  let raw = bytes.from_hex("01890f3ea1f8752f819542b1706c3478")?
+  let id = uuid.from_bytes(raw)?
+  Ok(uuid.format(id) + " " + digest)
+}
+
+fn main() effects { Console } {
+  println(report())
+}
+```
+
+```text title="実行結果"
+Ok(01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a)
+```
+
+この例では `ok_or` で試料名が見つからないときのメッセージを指定しました。`regex.find` の戻り値も直接確認してみましょう。`Ok(None)` は一致がないこと、`Err` は正規表現の誤りや上限超過を表します。
+
+```shiki
+import std.regex
+
+fn main() effects { Console } {
+  println(regex.find("試料[0-9]+", "記録なし"))
+  println(regex.find("試料[0-9]+", "試料57 を再測定"))
+  println(regex.replace_all("[0-9]+", "試料57", "X"))
+}
+```
+
+```text title="実行結果"
+Ok(None)
+Ok(Some(試料57))
+Ok(試料X)
+```
+
+- `regex.is_match` は一致の有無、`regex.find_all` は重なりのない一致を順番に返します。`replace_all` は置換文字列をそのまま使います。パターンは UTF-8 で 1,024 バイト、対象と置換結果はそれぞれ 64 KiB、全件検索と置換は 1,024 件までです。
+- `std.bytes` では `utf8` と `from_utf8`、`hex` と `from_hex`、`base64` と `from_base64` が対になります。バイト列は [画像](../images/)や `Fs.read_bytes` と同じ `Array[Int]` です。0〜255 の範囲外の値、不正な UTF-8 や Base64 は `Err` になります。
+- `hash.sha256` と `hash.sha512` は小文字の 16 進文字列を返します。表示上同じ文字でも、元のバイト列が異なるとハッシュが変わります。
+- `uuid.parse` と `uuid.format` はハイフン付きの文字列、`uuid.from_bytes` と `uuid.bytes` は 16 バイトの配列を扱います。`uuid.v7(millis, random)` には Unix 時刻のミリ秒と 10 バイトの乱数を渡します。同じ引数なら同じ UUID になります。
+
+## 桁と丸め方を決める
+
+大きな整数や金額は文字列から読み込みます。次の例では、2 の 64 乗をさらに 2 乗し、3 分の 1 を小数点以下 6 桁で表示し、19.95 を 3 人で等分します。[Playground で計算する](../../playground/?example=exact)か、`shiki run examples/exact.shiki` で試せます。
+
+```shiki title="examples/exact.shiki"
+import std.exact
+
+fn calculate() -> Result[String, String] {
+  let n = exact.bigint("18446744073709551616")?
+  let square = n.mul(n)?
+  let part = exact.rational("1/3")?
+  let price = exact.decimal("19.95")?
+  let third = price.div(exact.decimal("3")?, 2, exact.HalfEven)?
+  let bounds = exact.interval(1.0, 1.0)?.div(exact.interval(3.0, 3.0)?)?
+  assert bounds.lower() < bounds.upper()
+  assert bounds.contains(1.0 / 3.0)
+  Ok(square.format() + " " + part.to_decimal(6, exact.HalfEven)?.format() + " " + third.format())
+}
+
+fn main() effects { Console } {
+  println(calculate())
+}
+```
+
+```text title="実行結果"
+Ok(340282366920938463463374607431768211456 0.333333 6.65)
+```
+
+`std.exact` の 4 種類の値は、それぞれ同じ型どうしで `add`、`sub`、`mul`、`div` が使えます。演算と読み込みは `Result` を返します。
+
+| 型 | 用途と注意点 |
+| --- | --- |
+| `BigInt` | 多倍長整数です。除算は 0 方向に丸めます。`rem` が返す余りの符号は割られる数と同じです。 |
+| `Rational` | 有理数を約分して保持します。`"4/-6"` は `"-2/3"` になります。分母 0 はエラーです。 |
+| `Decimal` | 加減算は大きい方の小数桁数、乗算は桁数の和を保持します。除算と `round` では桁数と丸め方を指定します。 |
+| `Interval` | 有限な `F64` を両端とする閉区間です。下端を低い側、上端を高い側へ必要に応じて丸めます。0 を含む区間で割るとエラーです。 |
+
+`BigInt`、`Rational`、`Decimal` の入力と表示結果は、それぞれ符号や区切りを含めて 4,096 バイトまでです。`compare` は数値の大小を −1、0、1 で返します。十進数の `1.0` と `1.00` は `compare` で等しく、`==` では桁数が異なるため別の値です。小数桁数は 0〜1,024 です。
+
+### ちょうど中間の値
+
+`HalfEven` は最も近い値を選び、ちょうど中間なら最後の桁が偶数の方へ丸めます。`TowardZero` は 0 方向、`Floor` は負の無限大方向、`Ceil` は正の無限大方向です。
+
+```shiki
+import std.exact as e
+
+fn amounts() -> Result[String, String] {
+  let rate = e.rational("-1/8")?
+  let near = rate.to_decimal(2, e.HalfEven)?
+  let low = rate.to_decimal(2, e.Floor)?
+  Ok(near.format() + " " + low.format())
+}
+
+fn main() effects { Console } {
+  println(amounts())
+}
+```
+
+```text title="実行結果"
+Ok(-0.12 -0.13)
+```
+
+### 区間の端を読む
+
+`bounds.lower()` と `bounds.upper()` は下端と上端を返します。3 分の 1 は `F64` で正確に表せないので、上の例では 2 つの異なる値に挟まれます。区間の計算が保証するのは、渡した `F64` の値から出発したときの範囲です。測定誤差を含める場合は、最初からその幅を含む区間を渡してください。
+
+これらの純粋な計算は [単体ビルド](../build/)でも実行できます。初回に `shiki runtime fetch` で依存ライブラリを用意してください。
+
+## 環境変数と乱数を許可する
+
+次の例はローカルの CLI で実行します。`env.get` は指定した変数を読み、`Uuid.v4()` は OS の乱数から UUID 文字列を生成します。[非同期関数](../async/)に効果を宣言しても、既定の実行権限ではどちらも拒否されます。
+
+```shiki title="examples/environment.shiki"
+import std.env
+
+async fn main() effects { Async, Environment, Random, Console } {
+  println(await env.get("SHIKI_MODE"))
+  println(await Uuid.v4())
+}
+```
+
+```text title="実行結果"
+Err(permission denied: Env.get)
+Err(permission denied: Uuid.v4)
+```
+
+以下の内容を `policy.json` に保存します。プログラムに読ませる変数だけを `environment` に列挙します。
+
+```json
+{"environment":["SHIKI_MODE"],"random":true}
+```
+
+```sh
+SHIKI_MODE=demo shiki run examples/environment.shiki --policy policy.json
+```
+
+最初の行は `Ok(Some(demo))`、次の行は生成した UUID を含む `Ok` になります。許可した変数が未設定なら `Ok(None)` です。環境変数の値はプログラムから表示できるため、機密情報を含む変数を例に使わないでください。

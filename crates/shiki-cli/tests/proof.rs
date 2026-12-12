@@ -254,3 +254,153 @@ fn unsupported_and_recursive_payloads_never_verify() {
         assert!(!row["reason"].as_str().unwrap().contains("Z3"));
     }
 }
+
+#[test]
+fn strict_checks_unannotated_functions_and_requires_progress() {
+    for (src, reason) in [
+        ("fn main() effects { Console } { println(1) }", "pure"),
+        (
+            "fn forever() { while true\ninvariant true\n{} }",
+            "decreases",
+        ),
+        ("fn next(x:Int) -> Int { x + 1 }", "Z3"),
+    ] {
+        let out = run(src, &["check", "--profile", "strict"], true);
+        assert!(!out.status.success());
+        let res = result(&out);
+        assert_eq!(res["status"], "unverified");
+        assert!(
+            res["functions"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{res}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn strict_proves_ieee_operations_and_rejects_unreachable_contracts_and_traps() {
+    let strict = ["prove", "--profile", "strict"];
+    for good in [
+        "fn ident(x:Int)->Int {x}",
+        "fn sign(x:F64)->F64\nrequires x.is_finite()\nensures result==x\n{-(-x)}",
+        "fn zero()->Bool\nensures result\n{ -0.0 == 0.0 }",
+        "fn round()->F64\nensures result!=0.3\n{0.1+0.2}",
+    ] {
+        let out = run(good, &strict, false);
+        assert!(out.status.success(), "{:?}", result(&out));
+        assert_eq!(result(&out)["profile"], "strict");
+    }
+    for (src, reason) in [
+        ("fn next(x:Int) -> Int {x+1}", "overflow"),
+        ("fn f(x:F64)->F64\nensures result==x\n{x}", "postcondition"),
+        ("fn f()->F64 {1.0/0.0}", "floating zero divisor"),
+        (
+            "fn main(){while 1.0/0.0 < 0.0\ninvariant true\ndecreases 0\n{}}",
+            "floating zero divisor",
+        ),
+        ("fn f()->F64 {1e308 * 2.0}", "non-finite floating value"),
+        ("fn f()->F64 {1e-300 * 1e-300}", "floating underflow"),
+    ] {
+        let out = run(src, &strict, false);
+        assert!(!out.status.success());
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["violations"][0]["kind"], reason, "{row}");
+    }
+    let out = run("fn f(x:Int)->Int\nrequires x>x\n{x+1}", &strict, false);
+    assert!(!out.status.success());
+    assert_eq!(result(&out)["functions"][0]["status"], "inconsistent");
+    let out = run(
+        "fn f()->Bool\nensures result\n{let n=0.0/0.0\nn!=n}",
+        &["prove"],
+        false,
+    );
+    assert!(out.status.success(), "{:?}", result(&out));
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn certificates_recompute_the_solver_obligations_and_bind_every_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("main.shiki");
+    let dep = dir.path().join("dep.shiki");
+    let cert = dir.path().join("proof.json");
+    fs::write(
+        &dep,
+        "pub fn twice(x:Int)->Int\nrequires x>=0 && x<=100\n{x+x}",
+    )
+    .unwrap();
+    fs::write(&src, "import dep\nfn go()->Int { dep.twice(21) }").unwrap();
+    let solve = |arg: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        cmd.arg("prove")
+            .arg(&src)
+            .args(["--profile", "strict", arg]);
+        if arg == "--certificate" {
+            cmd.arg(&cert);
+        }
+        cmd.output().unwrap()
+    };
+    let out = solve("--emit-certificate");
+    assert!(out.status.success(), "{out:?}");
+    let mut value = result(&out);
+    assert_eq!(value["trust"], "solver-trusted");
+    assert_eq!(value["sources"].as_array().unwrap().len(), 2);
+    fs::write(&cert, &out.stdout).unwrap();
+    assert!(solve("--certificate").status.success());
+    value["queries"][0]["smtlib"] = Value::from("(check-sat)");
+    fs::write(&cert, value.to_string()).unwrap();
+    assert!(!solve("--certificate").status.success());
+    fs::write(&cert, &out.stdout).unwrap();
+    fs::write(&dep, format!("{}\n", fs::read_to_string(&dep).unwrap())).unwrap();
+    assert!(!solve("--certificate").status.success());
+}
+
+#[test]
+fn dependent_matrix_bounds_follow_each_axis_and_survive_substitution() {
+    let source = include_str!("../../../examples/strict.shiki");
+    let apply =
+        "theorem useCell(x: Matrix[Nat, 2, 3], p: Fin[2], q: Fin[3]): x[p,q] == x[p,q] by { simp }";
+    let good = format!(
+        "{source}\n{apply}\ntheorem again(n:Nat, m:Nat, a:Matrix[Nat,n,m],i:Fin[n],j:Fin[m]): a[i,j]+m==m+a[i,j] by {{apply cell(n,m,a,i,j)}}"
+    );
+    let out = run(&good, &["check"], true);
+    assert!(out.status.success(), "{out:?}");
+    for bad in [
+        apply.replace("Fin[3]", "Fin[2]"),
+        apply.replace("p,q", "q,p"),
+        apply.replace("== x[p,q]", "== x[p,p]"),
+    ] {
+        let out = run(&bad, &["check"], true);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("SHK-K001"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_profiles_keep_runtime_checks_and_cannot_bypass_proof_dispatch() {
+    for profile in ["typed", "checked"] {
+        let src = "fn fail(x:Int)\nrequires x>0\n{}\nfn main(){fail(0)}";
+        assert!(
+            run(src, &["check", "--profile", profile], true)
+                .status
+                .success()
+        );
+        let out = run(src, &["run", "--profile", profile], true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+            "SHK-R004"
+        );
+        for args in [
+            vec!["prove", "--profile", profile],
+            vec!["check", "--profile", profile, "--profile", "strict"],
+        ] {
+            assert_eq!(run(src, &args, true).status.code(), Some(2));
+        }
+    }
+}

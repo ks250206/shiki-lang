@@ -1,0 +1,13 @@
+import std.numpy as np
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let x = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])?
+  let t = np.transpose(x)?
+  let reversed = np.slice(t, 0, 2, -1, -1)?
+  let bias = np.array([10.0, 20.0], [2])?
+  let y = np.add(reversed, bias)?
+  println(reversed.strides)
+  println(y.shape)
+  println(np.values(y))
+  Ok(())
+}

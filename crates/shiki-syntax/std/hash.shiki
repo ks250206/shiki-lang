@@ -1,0 +1,9 @@
+module std.hash
+
+pub fn sha256(data: Array[Int]) -> Result[String, String] {
+  Hash.sha256(data)
+}
+
+pub fn sha512(data: Array[Int]) -> Result[String, String] {
+  Hash.sha512(data)
+}

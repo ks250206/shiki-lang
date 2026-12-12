@@ -5,7 +5,7 @@ description: OS に合う Shiki の開発版を選び、SHA-256 を照合して�
 
 import Candidate from '../../../Candidate.astro'
 
-`1.21.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
+`1.32.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
 
 ## CLI を入手する
 
@@ -40,7 +40,7 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 1.21.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 1.32.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)
@@ -58,7 +58,7 @@ None
 
 ### 目的別の実行例
 
-`./shiki run` に続けて下のファイル名を指定します。Windows では `.\shiki.exe run` を使います。
+`./shiki run` に続けて下のファイル名を指定します。Windows では `.\shiki.exe run` を使います。ライブラリの生成、外部アクセスや証明が必要な例はリンク先の手順で実行してください。
 
 | 公式ガイド | 同梱ファイル |
 | --- | --- |
@@ -79,6 +79,13 @@ None
 | [日英の測定レポート](../localization/) | `examples/localization.shiki` |
 | [画像をテンソルに変換する例](../images/) | `examples/images.shiki` |
 | [測定結果をグラフにする例](../plot/) | `examples/plot/main.shiki` |
+| [JavaScript と型宣言](../javascript/) | `examples/javascript/readings.shiki` |
+| [Wasm・Python・Rust 連携](../interop/) | `examples/interop/` |
+| [定数ジェネリクス](../type-system/) | `examples/type_system.shiki` |
+| [チャネルとローカルサーバー](../concurrency/) | `examples/concurrency.shiki`・`examples/http-server.shiki` |
+| [汎用ライブラリと高精度演算](../standard/) | `examples/standard.shiki`・`examples/exact.shiki` |
+| [動的形状・表形式・推論](../data-science/) | `examples/ndarray.shiki`・`examples/dataframe.shiki`・`examples/inference/` |
+| [全関数の検証](../strict/) | `examples/strict.shiki` |
 
 ## 自分のコードで確かめる
 

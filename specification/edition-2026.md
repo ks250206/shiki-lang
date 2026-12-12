@@ -24,15 +24,17 @@ ref        = id [ "." id ]
 decl       = [ "@" "test" ] [ "pub" ] function
            | [ "pub" ] [ "affine" ] "struct" id [ typeParams ] "{" members(field) [ "invariant" expr { sep } ] "}"
            | [ "pub" ] [ "affine" ] "enum" id [ typeParams ] "{" members(variant) "}"
-           | [ "pub" ] "trait" id "{" members(proto) "}"
-           | "impl" [ "[" nonempty(generic) "]" ] ref [ "for" ref ] [typeParams] "{" { [ "pub" ] function [sep] } "}"
+           | [ "pub" ] "type" id [ typeParams ] "=" type
+           | [ "pub" ] "trait" id "{" members(proto | "type" id) "}"
+           | "impl" [ "[" nonempty(generic) "]" ] ref [ "for" ref ] [ "[" nonempty(id) "]" ] "{" { [ "pub" ] function [sep] | "type" id "=" type [sep] } "}"
            | [ "pub" ] "newtype" id "=" scalar [ "where" expr ]
-typeParams = "[" nonempty(id) "]"
+typeParams = "[" nonempty(id | constParam) "]"
+constParam = "const" id ":" "Nat"
 field      = [ "pub" ] parameter
 variant    = id [ "(" list(type) ")" ]
 function   = "fn" id [ "[" nonempty(generic) "]" ] signature { contract sep } block
-generic    = id [ ":" ref { "+" ref } ]
-typeArgs   = "[" nonempty(type) "]"
+generic    = constParam | id [ ":" ref { "+" ref } ]
+typeArgs   = "[" nonempty(type | decimal) "]"
 proto      = "fn" id signature
 signature  = "(" list(parameter) ")" [ "->" type ] [ "effects" "{" members(id) "}" ]
 parameter  = id ":" type
@@ -40,7 +42,7 @@ tuple(X)   = "(" X "," nonempty(X) ")"
 unit       = factor { ("*" | "/") factor }
 factor     = (id | "(" unit ")") [ "^" [ "-" ] decimal ]
 quantity   = "Quantity" "[" "F64" "," unit "]"
-type       = quantity | tuple(type) | ref [ "[" nonempty(type) "]" ] | "fn" "(" list(type) ")" "->" type
+type       = quantity | tuple(type) | ref [ typeArgs ] | "fn" "(" list(type) ")" "->" type
 scalar     = "Unit" | "Int" | "I64" | "Bool" | "F64" | "Char" | "String"
            | "I8" | "I16" | "I32" | "I128" | "U8" | "U16" | "U32" | "U64" | "U128"
            | "F16" | "BF16" | "F32"
@@ -83,6 +85,8 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 関数の型引数を明示するときはすべてを宣言順に指定する。`f[T](x)` の `f` が局所束縛なら、`f[T]` は添字アクセスである。制約を `+` で並べるとすべてを要求する。同じ制約の重複と、同名のメソッドが複数の制約から見える呼び出しは拒否する。
 
 `impl[T] R[T]` と `impl[T] Trait for R[T]` は、実装の型パラメータを対象型の引数に過不足なく宣言順に用いる。メソッドの `Self` は型引数を含む受け手の型を表す。`impl` の型パラメータに付けた制約は、直接呼び出しとトレイトを介した呼び出しの両方で検査する。構造体の不変条件を検査する `R.try_from[T]` も構造体と同じ型パラメータを持つ。詳細は [ADR 0031](0031-generics.md) に従う。
+
+`type Alias = T` は透過的な型別名を宣言する。トレイトで `type Item` を宣言したら実装で対応する型を一度だけ指定する。`Self.Item` は実装の関連型、`S.Item` は `S` の制約が一意に指定する関連型を参照する。`const N: Nat` は型の中で使う非負整数で、テンソルの次元にも使用できる。推論と展開の上限は [ADR 0041](0041-type-system.md) に従う。
 
 ## 型と実行
 

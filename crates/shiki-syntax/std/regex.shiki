@@ -1,0 +1,17 @@
+module std.regex
+
+pub fn is_match(pattern: String, text: String) -> Result[Bool, String] {
+  Regex.is_match(pattern, text)
+}
+
+pub fn find(pattern: String, text: String) -> Result[Option[String], String] {
+  Regex.find(pattern, text)
+}
+
+pub fn find_all(pattern: String, text: String) -> Result[Array[String], String] {
+  Regex.find_all(pattern, text)
+}
+
+pub fn replace_all(pattern: String, text: String, replacement: String) -> Result[String, String] {
+  Regex.replace_all(pattern, text, replacement)
+}

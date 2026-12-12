@@ -62,12 +62,14 @@ struct Sum {
 enum Variable {
     Nat(String),
     Element(String, String),
+    Cell(String, String, String),
 }
 #[derive(Clone, PartialEq, Eq)]
 enum Sort {
     Nat,
     Fin(Sum),
     Vector(Sum),
+    Matrix(Sum, Sum),
 }
 #[derive(Clone)]
 struct Binding {
@@ -105,14 +107,37 @@ fn normalize(atoms: &[Atom], vars: &Variables, span: Span) -> Fallible<Sum> {
                     1,
                 )?;
             }
-            Atom::Length(n) => {
-                let Sort::Vector(size) = &variable(vars, n)?.sort else {
-                    return Err(invalid(n.span, "len requires a logical vector"));
+            Atom::Length(n) | Atom::Dimension(n, _) => {
+                let size = match (atom, &variable(vars, n)?.sort) {
+                    (Atom::Length(_), Sort::Vector(size)) => size,
+                    (Atom::Dimension(_, true), Sort::Matrix(rows, _)) => rows,
+                    (Atom::Dimension(_, false), Sort::Matrix(_, cols)) => cols,
+                    _ => {
+                        return Err(invalid(
+                            n.span,
+                            "expected a matching vector or matrix dimension",
+                        ));
+                    }
                 };
                 add(&mut sum.constant, size.constant)?;
                 for (var, count) in &size.coefficients {
                     add(sum.coefficients.entry(var.clone()).or_default(), *count)?;
                 }
+            }
+            Atom::Cell(n, i, j) => {
+                let matrix = variable(vars, n)?;
+                let Sort::Matrix(rows, cols) = &matrix.sort else {
+                    return Err(invalid(n.span, "expected a logical matrix"));
+                };
+                let row = variable(vars, i)?;
+                let col = variable(vars, j)?;
+                for (idx, bound, span) in [(row, rows, i.span), (col, cols, j.span)] {
+                    if !matches!(&idx.sort, Sort::Fin(size) if size == bound) {
+                        return Err(invalid(span, "Fin bound must match the matrix axis"));
+                    }
+                }
+                let key = Variable::Cell(matrix.name.clone(), row.name.clone(), col.name.clone());
+                add(sum.coefficients.entry(key).or_default(), 1)?;
             }
             Atom::Element(n, i) => {
                 let v = variable(vars, n)?;
@@ -134,6 +159,10 @@ fn normalize(atoms: &[Atom], vars: &Variables, span: Span) -> Fallible<Sum> {
 fn sort(ty: &ProofType, vars: &Variables, span: Span) -> Fallible<Sort> {
     match ty {
         ProofType::Nat => Ok(Sort::Nat),
+        ProofType::Matrix(rows, cols) => Ok(Sort::Matrix(
+            normalize(rows, vars, span)?,
+            normalize(cols, vars, span)?,
+        )),
         ProofType::Fin(size) => Ok(Sort::Fin(normalize(size, vars, span)?)),
         ProofType::Vector(size) => Ok(Sort::Vector(normalize(size, vars, span)?)),
         ProofType::Evidence(_) => Err(invalid(span, "expected a logical value")),

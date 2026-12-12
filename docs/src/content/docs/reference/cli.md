@@ -20,6 +20,14 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki notebook file.shiki --html` | [対話型の図](../../guide/plot/) を含む自己完結した HTML を標準出力に書く |
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
+| `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
+| `shiki lint file.shiki` / `--fix` | [未使用引数と整形を検査し、指定時に整形](../../guide/development/) |
+| `shiki doc file.shiki` | API と契約を Markdown または JSON に出力 |
+| `shiki bench file.shiki --iterations 30` | 実行時間の最小値・中央値・最大値を計測 |
+| `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示 |
+| `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
+| `shiki explain SHK-T001` | 診断への対処を確認 |
+| `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
 | `shiki runtime fetch` | [単体ビルド用に固定された依存を事前取得](../../guide/build/) |
 | `shiki build lib.shiki --target js --bindings typescript -o pkg` | [ES Modules と型宣言を含む npm パッケージを生成](../../guide/javascript/) |

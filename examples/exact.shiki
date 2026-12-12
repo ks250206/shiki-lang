@@ -1,0 +1,17 @@
+import std.exact
+
+fn calculate() -> Result[String, String] {
+  let n = exact.bigint("18446744073709551616")?
+  let square = n.mul(n)?
+  let part = exact.rational("1/3")?
+  let price = exact.decimal("19.95")?
+  let third = price.div(exact.decimal("3")?, 2, exact.HalfEven)?
+  let bounds = exact.interval(1.0, 1.0)?.div(exact.interval(3.0, 3.0)?)?
+  assert bounds.lower() < bounds.upper()
+  assert bounds.contains(1.0 / 3.0)
+  Ok(square.format() + " " + part.to_decimal(6, exact.HalfEven)?.format() + " " + third.format())
+}
+
+fn main() effects { Console } {
+  println(calculate())
+}

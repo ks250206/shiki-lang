@@ -1,0 +1,291 @@
+//! Type aliases, associated type obligations and symbolic tensor shapes.
+//! These exist during checking only. The value representation is unchanged.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(crate) struct TypeScope<'a> {
+    pub params: &'a [TypeParam],
+    pub bounds: &'a [(Name, Name)],
+    pub items: Option<&'a HashMap<String, Ty>>,
+}
+impl<'a> TypeScope<'a> {
+    pub fn plain(params: &'a [TypeParam]) -> Self {
+        Self {
+            params,
+            bounds: &[],
+            items: None,
+        }
+    }
+    pub fn signature(sig: &'a Signature<'_>) -> Self {
+        Self {
+            params: &sig.function.generics,
+            bounds: &sig.function.bounds,
+            items: Some(&sig.items),
+        }
+    }
+}
+
+impl Ty {
+    pub fn tensor(dtype: Dtype, dims: Vec<Ty>) -> Ty {
+        let concrete: Option<Vec<_>> = dims
+            .iter()
+            .map(|d| match d {
+                Ty::Nat(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        match concrete {
+            Some(shape) => Ty::Numeric(Numeric::Tensor(dtype, shape)),
+            None => Ty::Shape(dtype, dims),
+        }
+    }
+
+    pub fn shape(&self) -> Option<(Dtype, Vec<Ty>)> {
+        match self {
+            Ty::Shape(dtype, dims) => Some((*dtype, dims.clone())),
+            Ty::Numeric(Numeric::Tensor(dtype, dims)) => {
+                Some((*dtype, dims.iter().copied().map(Ty::Nat).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    // Reject impossible shapes even when only some dimensions are known.
+    pub fn check_shapes(&self, span: Span) -> Fallible<()> {
+        let check = |t: &Self| t.check_shapes(span);
+        match self {
+            Ty::Shape(dtype, dims) => {
+                let minimum = dims
+                    .iter()
+                    .map(|d| if let Ty::Nat(n) = d { *n } else { 1 })
+                    .collect();
+                Numeric::tensor(*dtype, minimum, span)?;
+            }
+            Ty::Numeric(Numeric::Tensor(dtype, dims)) => {
+                Numeric::tensor(*dtype, dims.clone(), span)?;
+            }
+            Ty::Named(_, args) => args.iter().try_for_each(check)?,
+            Ty::Array(t) | Ty::Option(t) | Ty::Iterator(t) | Ty::Set(t) => check(t)?,
+            Ty::Result(a, b) | Ty::Map(a, b) => {
+                check(a)?;
+                check(b)?;
+            }
+            Ty::Function(args, ret) => {
+                args.iter().try_for_each(check)?;
+                check(ret)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+// The owner of a projection may become known through a later argument or a
+// function type annotation. Keep its equality as an obligation until then.
+pub(super) struct Projection {
+    pub owner: Ty,
+    pub interface: String,
+    pub item: String,
+    pub output: Ty,
+    pub span: Span,
+}
+
+impl Inference {
+    pub fn solve_items(&mut self, g: &Globals<'_>) -> Fallible<()> {
+        if self.projections.is_empty() {
+            return Ok(());
+        }
+        loop {
+            let before = self.projections.len();
+            for p in std::mem::take(&mut self.projections) {
+                let owner = self.resolve(&p.owner);
+                let item = match &owner {
+                    Ty::Var(_) => {
+                        self.projections.push(p);
+                        continue;
+                    }
+                    Ty::Param(param) => Ty::Projection(param.clone(), p.interface, p.item),
+                    Ty::Named(record, args) => {
+                        let key = (record.clone(), p.interface);
+                        let Some(binding) =
+                            g.associated.get(&key).and_then(|items| items.get(&p.item))
+                        else {
+                            return Err(Diagnostic::new(
+                                "SHK-T007",
+                                p.span,
+                                format!("no associated type {} for {owner}", p.item),
+                            ));
+                        };
+                        let vars = &g.implemented[&key].generics;
+                        binding.substitute(&mut |t| match t {
+                            Ty::Param(n) | Ty::ConstParam(n) => vars
+                                .iter()
+                                .position(|p| p.text == *n)
+                                .map(|i| args[i].clone()),
+                            _ => None,
+                        })
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            p.span,
+                            format!("expected a trait implementation for {owner}"),
+                        ));
+                    }
+                };
+                self.unify(&p.output, &item, p.span)?;
+            }
+            if self.projections.is_empty() || self.projections.len() == before {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Globals<'_> {
+    pub fn argument(&self, arg: &Type, constant: bool, scope: TypeScope<'_>) -> Fallible<Ty> {
+        if !constant {
+            return self.ty(arg, scope);
+        }
+        match arg {
+            Type::Const(n, _) => Ok(Ty::Nat(*n)),
+            Type::Named(n, args)
+                if args.is_empty()
+                    && scope.params.iter().any(|p| p.constant && p.text == n.text) =>
+            {
+                Ok(Ty::ConstParam(n.text.clone()))
+            }
+            _ => Err(Diagnostic::new(
+                "SHK-T002",
+                arg.span().unwrap_or_default(),
+                "expected a decimal Nat or a const parameter",
+            )),
+        }
+    }
+
+    pub(super) fn projection(&self, path: &Name, scope: TypeScope<'_>) -> Fallible<Ty> {
+        let (owner, item) = path.text.split_once('.').unwrap();
+        if owner == "Self" {
+            return scope
+                .items
+                .and_then(|s| s.get(item))
+                .cloned()
+                .ok_or_else(|| trait_error(path, "associated type is not declared here"));
+        }
+        let mut candidates = scope.bounds.iter().filter(|(p, b)| {
+            p.text == owner
+                && self
+                    .traits
+                    .get(&b.text)
+                    .is_some_and(|t| t.items.contains(item))
+        });
+        let Some((_, bound)) = candidates.next() else {
+            return Err(trait_error(
+                path,
+                "associated type requires a matching trait bound",
+            ));
+        };
+        if candidates.next().is_some() {
+            return Err(trait_error(path, "ambiguous associated type"));
+        }
+        Ok(Ty::Projection(
+            owner.into(),
+            bound.text.clone(),
+            item.into(),
+        ))
+    }
+
+    pub(super) fn collect_aliases(&mut self, program: &Program) -> Fallible<()> {
+        fn dependencies<'a>(ty: &'a Type, deps: &mut Vec<&'a str>) {
+            match ty {
+                Type::Named(name, args) => {
+                    deps.push(&name.text);
+                    for t in args {
+                        dependencies(t, deps);
+                    }
+                }
+                Type::Function(args, result) => {
+                    for t in args {
+                        dependencies(t, deps);
+                    }
+                    dependencies(result, deps);
+                }
+                _ => {}
+            }
+        }
+        fn visit(
+            g: &mut Globals<'_>,
+            alias: &TypeAlias,
+            map: &HashMap<&str, &TypeAlias>,
+            active: &mut HashSet<String>,
+        ) -> Fallible<()> {
+            if g.aliases.contains_key(&alias.name.text) {
+                return Ok(());
+            }
+            if active.len() >= 64 || !active.insert(alias.name.text.clone()) {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    alias.name.span,
+                    "cyclic or deeply nested type alias",
+                ));
+            }
+            let mut deps = vec![];
+            dependencies(&alias.target, &mut deps);
+            for dep in deps {
+                if let Some(inner) = map.get(dep) {
+                    visit(g, inner, map, active)?;
+                }
+            }
+            let target = g.ty(&alias.target, TypeScope::plain(&alias.generics))?;
+            active.remove(&alias.name.text);
+            g.aliases.insert(alias.name.text.clone(), target);
+            Ok(())
+        }
+        let map = program
+            .aliases
+            .iter()
+            .map(|a| (a.name.text.as_str(), a))
+            .collect();
+        for alias in &program.aliases {
+            visit(self, alias, &map, &mut HashSet::new())?;
+        }
+        Ok(())
+    }
+
+    // Bound expansion before cloning. A small chain of aliases such as
+    // A[T] = (T,T), B[T] = A[A[T]] must not create exponential trees.
+    pub(super) fn expand_alias(&self, name: &Name, args: &[Ty], target: &Ty) -> Fallible<Ty> {
+        fn fits(ty: &Ty, params: &[String], args: &[Ty], budget: &mut usize, depth: usize) -> bool {
+            if *budget == 0 || depth > 96 {
+                return false;
+            }
+            *budget -= 1;
+            let mut child = |t: &Ty| fits(t, params, args, budget, depth + 1);
+            match ty {
+                Ty::Param(n) | Ty::ConstParam(n) => params
+                    .iter()
+                    .position(|p| p == n)
+                    .is_none_or(|i| fits(&args[i], &[], &[], budget, depth + 1)),
+                Ty::Shape(_, fields) | Ty::Named(_, fields) => fields.iter().all(child),
+                Ty::Array(t) | Ty::Iterator(t) | Ty::Option(t) | Ty::Set(t) => child(t),
+                Ty::Map(a, b) | Ty::Result(a, b) => child(a) && child(b),
+                Ty::Function(parameters, result) => child(result) && parameters.iter().all(child),
+                _ => true,
+            }
+        }
+        let params = &self.parameters[&name.text];
+        if !fits(target, params, args, &mut 4096, 0) {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                name.span,
+                "type alias expansion limit exceeded",
+            ));
+        }
+        Ok(target.substitute(&mut |leaf| match leaf {
+            Ty::Param(n) | Ty::ConstParam(n) => {
+                params.iter().position(|p| p == n).map(|i| args[i].clone())
+            }
+            _ => None,
+        }))
+    }
+}
