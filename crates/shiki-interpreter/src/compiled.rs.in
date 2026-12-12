@@ -44,10 +44,7 @@ fn enter(d: usize, s: Span) {
     }
 }
 fn field(v: V, k: &str) -> V {
-    let V::Record(_, map, _) = v else {
-        unreachable!()
-    };
-    map[k].clone()
+    v.field(k)
 }
 fn update(v: &mut V, i: i64, x: V, s: Span) {
     must(v.at(i, s));

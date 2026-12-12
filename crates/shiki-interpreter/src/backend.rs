@@ -195,6 +195,12 @@ impl Lower<'_> {
     }
     fn stmt(&mut self, s: &Statement) -> String {
         match s {
+            Statement::Bind(p, _, value) => {
+                let rhs = self.expr(value);
+                let mut bindings = String::new();
+                self.pattern(p, "&unpacked", &mut bindings);
+                format!("let unpacked={rhs};{bindings}")
+            }
             Statement::Let { name, value, .. } => {
                 let rhs = self.expr(value);
                 format!("let mut {}={rhs};", self.bind(name))
@@ -364,6 +370,8 @@ impl Lower<'_> {
                 self.expr(y),
                 self.opt(n.as_deref())
             ),
+            Break => "{break 'iteration true;UNIT}".into(),
+            Continue => "{break 'iteration false;UNIT}".into(),
             While(c, spec, b) => {
                 let mut inv = String::new();
                 for e in &spec.invariants {
@@ -376,7 +384,7 @@ impl Lower<'_> {
                     after = format!("decrease(({mval}).integer(),Some(old),{:?});", m.span);
                 }
                 format!(
-                    "{{{inv}while ({}).truth(){{{before}let _={};{inv}{after}}} UNIT}}",
+                    "{{{inv}while ({}).truth(){{{before}let stop='iteration:{{let _={};false}};if stop{{break;}}{inv}{after}}} UNIT}}",
                     self.expr(c),
                     self.expr(b)
                 )
@@ -401,7 +409,7 @@ impl Lower<'_> {
                 let body = self.expr(b);
                 self.locals = saved;
                 format!(
-                    "{{let mut prev:Option<i64>=None;let (p,_)=({items}).pipeline();Engine(d).traverse(&p,{s:?},|_,item|{{{bind}let _={body};Ok(())}})?;UNIT}}"
+                    "{{let mut prev:Option<i64>=None;let (p,_)=({items}).pipeline();Engine(d).traverse(&p,{s:?},|_,item|{{{bind}let stop='iteration:{{let _={body};false}};Ok(stop)}})?;UNIT}}"
                 )
             }
             Match(v, arms) => {

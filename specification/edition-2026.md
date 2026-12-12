@@ -22,11 +22,12 @@ path       = id { "." id }
 import     = "import" path [ "as" id ]
 ref        = id [ "." id ]
 decl       = [ "@" "test" ] [ "pub" ] function
-           | [ "pub" ] "struct" id "{" members(field) "}"
-           | [ "pub" ] "enum" id "{" members(variant) "}"
+           | [ "pub" ] "struct" id [ typeParams ] "{" members(field) "}"
+           | [ "pub" ] "enum" id [ typeParams ] "{" members(variant) "}"
            | [ "pub" ] "trait" id "{" members(proto) "}"
            | "impl" ref [ "for" ref ] "{" { [ "pub" ] function [sep] } "}"
            | [ "pub" ] "newtype" id "=" scalar "where" expr
+typeParams = "[" nonempty(id) "]"
 field      = [ "pub" ] parameter
 variant    = id [ "(" list(type) ")" ]
 function   = "fn" id [ "[" nonempty(generic) "]" ] signature { contract sep } block
@@ -34,18 +35,20 @@ generic    = id [ ":" ref ]
 proto      = "fn" id signature
 signature  = "(" list(parameter) ")" [ "->" type ] [ "effects" "{" members(id) "}" ]
 parameter  = id ":" type
-type       = ref [ "[" nonempty(type) "]" ] | "fn" "(" list(type) ")" "->" type
+tuple(X)   = "(" X "," nonempty(X) ")"
+type       = tuple(type) | ref [ "[" nonempty(type) "]" ] | "fn" "(" list(type) ")" "->" type
 scalar     = "Int" | "Bool" | "F64"
 contract   = ( "requires" | "ensures" | "decreases" ) expr
 block      = "{" members(statement) "}"
-statement  = "let" [ "mut" ] id [ ":" type ] "=" expr
+statement  = "let" tuple(pattern) [ ":" type ] "=" expr
+           | "let" [ "mut" ] id [ ":" type ] "=" expr
            | "assert" expr | id [ "[" expr "]" ] assign expr | expr
 assign     = "=" | "+=" | "-=" | "*=" | "/=" | "%="
 expr       = prefix { postfix | binary prefix | "|>" ref [ arguments ] }
 prefix     = { "-" | "!" } primary
-postfix    = arguments | "[" expr "]" | "." id | "?"
+postfix    = "." decimalIndex | arguments | "[" expr "]" | "." id | "?"
 arguments  = "(" list(expr) ")"
-primary    = literal | ref | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
+primary    = tuple(expr) | "break" | "continue" | literal | ref | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
            | ref "{" members(initializer) "}" | block
            | "fn" "(" list(parameter) ")" [ "->" type ] block
            | "if" expr block [ "else" ( block | conditional ) ]
@@ -55,13 +58,19 @@ primary    = literal | ref | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
 initializer = id ":" expr
 loopSpec    = ( "invariant" | "decreases" ) expr
 arm         = pattern [ "if" expr ] "=>" expr
-pattern     = "_" | id | "()" | patternLiteral | ref [ "." id ] [ "(" list(pattern) ")" ]
+pattern     = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ] [ "(" list(pattern) ")" ]
 ~~~
 
 - `module` と `import` は次の項目の前に `sep` が必要。`ref` の先頭が import 別名のときは次の名前をそのモジュールで解決する。型のコンストラクタや `Map.new`、`Set.new`、`T.try_from` は修飾名として解決し、それ以外のドットはフィールドまたはメソッドを選ぶ。
 - `conditional` は `if` から始まる同じ規則。条件、ループの対象、契約、`match` の対象の最上位で構造体を構築するときは丸括弧で囲む。`literal` は文字、文字列、数値、`true`、`false`。`patternLiteral` は浮動小数点以外のリテラルで、整数には負号を許す。大文字で始まるパターン名はコンストラクタとして扱う。
 - `binary` は [演算子表](edition-2026.json) の優先度 3 から 13。大きい値ほど強く、後置は 15、単項は 14、パイプは 2。負号の直後の整数は一つの符号付き値として扱う。二項演算は左結合。比較同士と範囲同士の連鎖は括弧を必要とする。`a |> f(b)` は `f(a, b)` に展開する。
 - 丸括弧、角括弧の直下の改行は空白。二項演算子の直後など式を必要とする場所では改行を許す。`return` の直後が区切りなら値は Unit。ブロック末尾の式は直後が改行だけでもブロックの値となる。末尾のセミコロンやコンマは値を破棄する。末尾に値がなければ Unit。
+
+## v1.1 の総称型と反復
+
+構造体・列挙型の型引数は宣言時の順序を保ち、構築のたびに新しく推論する。フィールドと列挙子の引数に同じ型引数を代入する。引数の個数と型の一致を検査し、決定できない場合は型注釈を求める。型引数付きの型に対する impl は未対応。タプルは 2 要素以上で、位置、要素数、各要素の型を照合する。decimalIndex は 0 始まりの十進整数。let と for のパターンは必ず成功する必要がある。
+
+break は最も内側のループを直ちに抜け、continue は次の反復へ進む。while の continue では不変条件と減少量を通常の反復終了と同様に検査する。関数・クロージャ境界を越える移動と契約内の移動は拒否する。配列の push、zip、sorted は新しい値を返す。zip は短い方で止まり、slice(start, end) は半開区間が無効なら None。sorted は基本スカラーの昇順で、F64 は total_cmp の全順序。Iterator.enumerate は 0 始まりで、走査ごとに番号を初期化する。
 
 ## 型と実行
 

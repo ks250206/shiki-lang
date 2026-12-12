@@ -206,6 +206,7 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
         } else if !test && p.eat("struct") {
             let mut name = p.name()?;
             name.public = public;
+            let generics = p.type_parameters()?;
             p.open_block()?;
             let fields = p.members(|p| {
                 let public = p.eat("pub");
@@ -213,11 +214,16 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
                 field.public = public;
                 Ok((field, ty))
             })?;
-            structs.push(Struct { name, fields });
+            structs.push(Struct {
+                name,
+                generics,
+                fields,
+            });
             p.finish(mark, "Struct")?;
         } else if !test && p.eat("enum") {
             let mut name = p.name()?;
             name.public = public;
+            let generics = p.type_parameters()?;
             p.open_block()?;
             let variants = p.members(|p| {
                 let mut name = p.name()?;
@@ -229,7 +235,11 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
                 };
                 Ok((name, fields))
             })?;
-            enums.push(Enum { name, variants });
+            enums.push(Enum {
+                name,
+                generics,
+                variants,
+            });
             p.finish(mark, "Enum")?;
         } else if !test && p.eat("trait") {
             let mut name = p.name()?;
@@ -554,9 +564,36 @@ impl<'a> Parser<'a> {
         self.expect("]")?;
         Numeric::tensor(dtype, shape, owner.span)
     }
+    fn type_parameters(&mut self) -> Fallible<Vec<Name>> {
+        if !self.eat("[") {
+            return Ok(vec![]);
+        }
+        if self.at("]") {
+            return self.error("expected a type parameter");
+        }
+        self.list("]", Self::name)
+    }
+
+    fn tuple(&self, start: usize, len: usize) -> Fallible<Name> {
+        if len < 2 {
+            return self.error("expected at least two tuple elements");
+        }
+        Ok(Name {
+            text: TUPLE.into(),
+            public: false,
+            span: self.span(start),
+        })
+    }
+
     fn ty(&mut self) -> Fallible<Type> {
         self.nl();
         let mark = self.mark();
+        let start = self.token().span.start;
+        if self.eat("(") {
+            let types = self.nested(|p| p.list(")", Self::ty))?;
+            self.finish(mark, "TupleType")?;
+            return Ok(Type::Named(self.tuple(start, types.len())?, types));
+        }
         if matches!(self.text(), "Quantity" | "Tensor") && self.next_text() == "[" {
             let ty = self.numeric_type()?;
             self.finish(mark, "Type")?;
@@ -716,7 +753,16 @@ impl<'a> Parser<'a> {
             let stmt_mark = self.mark();
             let stmt = if self.eat("let") {
                 let mutable = self.eat("mut");
-                let name = self.name()?;
+                let pattern = if !mutable && self.at("(") {
+                    Some(self.pattern()?)
+                } else {
+                    None
+                };
+                let name = if pattern.is_none() {
+                    Some(self.name()?)
+                } else {
+                    None
+                };
                 let annotation = if self.eat(":") {
                     Some(self.ty()?)
                 } else {
@@ -724,11 +770,15 @@ impl<'a> Parser<'a> {
                 };
                 self.expect("=")?;
                 let value = self.expr(0, true)?;
-                Statement::Let {
-                    mutable,
-                    name,
-                    annotation,
-                    value,
+                if let Some(pattern) = pattern {
+                    Statement::Bind(pattern, annotation, value)
+                } else {
+                    Statement::Let {
+                        mutable,
+                        name: name.unwrap(),
+                        annotation,
+                        value,
+                    }
                 }
             } else if self.eat("assert") {
                 Statement::Assert(self.expr(0, true)?)
@@ -836,6 +886,14 @@ impl<'a> Parser<'a> {
                 };
                 If(Box::new(cond), Box::new(yes), no)
             }
+            "break" => {
+                self.bump();
+                Break
+            }
+            "continue" => {
+                self.bump();
+                Continue
+            }
             "for" => {
                 self.bump();
                 let binding = self.pattern()?;
@@ -892,8 +950,14 @@ impl<'a> Parser<'a> {
                     Lit(Literal::Unit)
                 } else {
                     let inner = self.expr(0, true)?;
-                    self.expect(")")?;
-                    inner.kind
+                    if self.eat(",") {
+                        let mut items = vec![inner];
+                        items.extend(self.list(")", |p| p.expr(0, true))?);
+                        Call(self.tuple(start, items.len())?, items)
+                    } else {
+                        self.expect(")")?;
+                        inner.kind
+                    }
                 }
             }
             "-" if self.tokens[self.pos + 1..]
@@ -974,7 +1038,17 @@ impl<'a> Parser<'a> {
             let kind = match op {
                 "." => {
                     self.nl();
-                    let method = self.name()?;
+                    let method = if self.token().kind == Kind::Int
+                        && self.text().bytes().all(|b| b.is_ascii_digit())
+                    {
+                        Name {
+                            text: self.text().into(),
+                            public: false,
+                            span: self.bump().span,
+                        }
+                    } else {
+                        self.name()?
+                    };
                     if self.eat("(") {
                         Method(Box::new(lhs), method, self.list(")", |p| p.expr(0, true))?)
                     } else {
@@ -1089,8 +1163,12 @@ impl<'a> Parser<'a> {
         let kind = if self.eat("_") {
             PatKind::Wild
         } else if self.eat("(") {
-            self.expect(")")?;
-            PatKind::Lit(Literal::Unit)
+            if self.eat(")") {
+                PatKind::Lit(Literal::Unit)
+            } else {
+                let fields = self.nested(|p| p.list(")", Self::pattern))?;
+                PatKind::Variant(self.tuple(start, fields.len())?, fields)
+            }
         } else if self.eat("-") {
             if self.token().kind != Kind::Int {
                 return self.error("expected integer pattern");
@@ -1139,6 +1217,7 @@ fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Imp
     let value = || expr(ExprKind::Var(named("self")));
     let field = named("@inner");
     let record = Struct {
+        generics: vec![],
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
     };

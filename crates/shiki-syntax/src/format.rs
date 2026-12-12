@@ -24,7 +24,10 @@ fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
         return !matches!(prev, ")" | "]" | "?" | "}")
             && (matches!(
                 prev,
-                "if" | "while"
+                "let"
+                    | "for"
+                    | "if"
+                    | "while"
                     | "in"
                     | "return"
                     | "assert"

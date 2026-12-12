@@ -14,6 +14,7 @@ pub const METHODS: &[&str] = &[
     "contains",
     "contains_key",
     "ends_with",
+    "enumerate",
     "filter",
     "first",
     "fold",
@@ -29,7 +30,10 @@ pub const METHODS: &[&str] = &[
     "last",
     "len",
     "map",
+    "push",
     "remove",
+    "slice",
+    "sorted",
     "split",
     "starts_with",
     "take",
@@ -37,6 +41,7 @@ pub const METHODS: &[&str] = &[
     "trim",
     "unwrap_or",
     "values",
+    "zip",
 ];
 
 pub fn signatures() -> std::collections::BTreeMap<String, String> {
@@ -58,6 +63,15 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             }
         }
     }
+    for element in [Int, Ty::F64, Ty::Char, Ty::Bool, Ty::String] {
+        let array = Array(Box::new(element));
+        api.insert(
+            format!("{array}.sorted"),
+            signature(&array, "sorted", || unreachable!())
+                .unwrap()
+                .to_string(),
+        );
+    }
     api
 }
 
@@ -77,6 +91,28 @@ pub(crate) fn signature(ty: &Ty, name: &str, fresh: impl FnOnce() -> Ty) -> Opti
         }
         (Ty::Option(t) | Ty::Result(t, _), "unwrap_or") => (vec![*t.clone()], *t.clone()),
         (Ty::String | Array(_) | Map(..) | Set(_), "is_empty") => (vec![], Bool),
+        (Array(t), "push") => (vec![*t.clone()], ty.clone()),
+        (Array(_), "slice") => (vec![Int, Int], Ty::Option(Box::new(ty.clone()))),
+        (Array(t), "sorted") if matches!(**t, Int | Ty::F64 | Ty::Char | Bool | Ty::String) => {
+            (vec![], ty.clone())
+        }
+        (Array(t), "zip") => {
+            let u = fresh();
+            (
+                vec![Array(Box::new(u.clone()))],
+                Array(Box::new(Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![*t.clone(), u],
+                ))),
+            )
+        }
+        (Iterator(t), "enumerate") => (
+            vec![],
+            Iterator(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![Int, *t.clone()],
+            ))),
+        ),
         (Array(t), "first" | "last") => (vec![], Ty::Option(t.clone())),
         (Array(_) | Map(..) | Set(_), "len") => (vec![], Int),
         (Map(k, v), "insert") => (vec![*k.clone(), *v.clone()], ty.clone()),

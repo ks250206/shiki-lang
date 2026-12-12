@@ -337,7 +337,7 @@ impl Scope<'_> {
         use ExprKind::*;
         let base = self.locals.len();
         match &mut e.kind {
-            Lit(_) | Return(None) => {}
+            Break | Continue | Lit(_) | Return(None) => {}
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
                 if !n
@@ -422,6 +422,13 @@ impl Scope<'_> {
             Block(stmts, tail) => {
                 for stmt in stmts {
                     match stmt {
+                        Statement::Bind(pattern, annotation, value) => {
+                            if let Some(t) = annotation {
+                                self.ty(t)?;
+                            }
+                            self.expr(value)?;
+                            self.pattern(pattern)?;
+                        }
                         Statement::Let {
                             name,
                             annotation,

@@ -142,7 +142,9 @@ def main():
         development = args.development.resolve()
         old_snapshot = work / "development.json"
         old_snapshot.write_bytes(run(development, "compat").stdout)
-        require(json.loads(run(cli, "compat", "--against", old_snapshot).stdout) == comparison,
+        legacy = json.loads(run(cli, "compat", "--against", old_snapshot).stdout)
+        require(legacy["compatible"] and legacy["edition"] == comparison["edition"]
+                and legacy["methodsChecked"] == len(json.loads(old_snapshot.read_bytes())["methods"]),
                 "development snapshot mismatch")
         dev_migration = migrate(cli, development, work / "dev", "1.0.0-dev")
     report = {
@@ -153,7 +155,7 @@ def main():
         "rustc": run("rustc", "--version").stdout.decode().strip(),
         "node": run("node", "--version").stdout.decode().strip(),
         "compatibility": comparison, "oracle": checks, "migration": migration,
-        "developmentMigration": dev_migration,
+        "developmentMigration": dev_migration, "developmentCompatibility": legacy,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
 

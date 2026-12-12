@@ -1,0 +1,28 @@
+struct Reading[T] {
+  label: String,
+  value: T,
+}
+
+enum Sample[T] {
+  Valid(Reading[T]),
+  Missing,
+}
+
+fn extract[T](s: Sample[T]) -> Option[T] {
+  match s {
+    Valid(r) => Some(r.value),
+    Missing => None,
+  }
+}
+
+fn main() effects { Console } {
+  let data = [30, 10].push(20)
+  let names = ["x", "y", "z"]
+  for (i, (name, value)) in names.zip(data).iter().enumerate() {
+    if value < 20 { continue }
+    let sample = Valid(Reading { label: name, value: value })
+    println((i, name, extract(sample)))
+  }
+  let (low, high): (Int, Int) = (data.sorted()[0], data.sorted()[2])
+  println((low, high))
+}

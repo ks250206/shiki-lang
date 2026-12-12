@@ -31,6 +31,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `1..=5` | 1 から 5 を含む整数の範囲 |
 | `import math.geometry as geo` | [別ファイルを読み込む](../../next/modules/) |
 | `pub fn square(n: Int) -> Int { n * n }` | 関数を公開する |
+| `struct Box[T] { value: T }` | [総称データ型](../../next/generic-data/) |
+| `let (x, y) = (1, true)` | タプルの分解 |
+| `break`、`continue` | ループの終了と次の反復 |
 | `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](../../next/functions/) |
 | `fn(x: Int) { x * 2 }` | クロージャを作る |
 | `xs.iter().take(2).collect()` | [配列の先頭から最大2つの要素を集める](../../next/arrays/) |

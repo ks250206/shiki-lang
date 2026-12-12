@@ -46,6 +46,7 @@ test('published compatibility evidence matches the tested revision', () => {
   assert.equal(report.status, 'passed')
   assert.equal(report.migration.previous, 'shiki 0.9.0-dev')
   assert.equal(report.developmentMigration.previous, 'shiki 1.0.0-dev')
+  assert.equal(report.developmentCompatibility.methodsChecked, 46)
   assert.equal(report.oracle.valuesPerTarget, 236)
   assert.equal(report.oracle.trapChecks, 6)
   for (const target of ['interpreter', 'native', 'wasm']) {

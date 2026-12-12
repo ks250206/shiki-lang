@@ -124,6 +124,7 @@ fn infer_program<'a>(
             effects: &f.effects,
             asynchronous: f.asynchronous,
             contract: true,
+            in_loop: false,
             locals: vec![HashMap::new()],
             inf: Inference::default(),
             types: BTreeMap::new(),
@@ -153,7 +154,7 @@ fn infer_program<'a>(
         for (ty, bound, span) in &checker.inf.obligations {
             let ty = checker.inf.resolve(ty);
             let satisfied = match &ty {
-                Ty::Named(name) => globals.implemented.contains(&(name.clone(), bound.clone())),
+                Ty::Named(name, _) => globals.implemented.contains(&(name.clone(), bound.clone())),
                 Ty::Param(param) => f
                     .bounds
                     .iter()
@@ -226,6 +227,7 @@ struct Checker<'a> {
     effects: &'a Effects,
     asynchronous: bool,
     contract: bool,
+    in_loop: bool,
     definitions: &'a mut HashMap<Span, Span>,
     locals: Vec<HashMap<String, (Ty, bool, Span)>>,
     inf: Inference,
@@ -320,6 +322,17 @@ impl Checker<'_> {
         let mut diverges = false;
         for stmt in statements {
             let ty = match stmt {
+                Statement::Bind(pattern, annotation, value) => {
+                    let ty = if let Some(t) = annotation {
+                        let expected = self.globals.ty(t, self.generics)?;
+                        self.expect(value, &expected)?
+                    } else {
+                        self.expr(value)?
+                    };
+                    self.pattern(pattern, &ty, &mut HashSet::new())?;
+                    coverage::irrefutable(self.globals, pattern)?;
+                    ty
+                }
                 Statement::Let {
                     mutable,
                     name,
@@ -503,7 +516,7 @@ impl Checker<'_> {
             self.definitions.insert(name.span, sig.function.name.span);
             sig.instantiate(&mut self.inf, name.span)
         } else {
-            let (result, params) = self.globals.constructor(name, &mut self.inf)?;
+            let (result, params) = self.globals.constructor(name, &mut self.inf, args.len())?;
             Ty::Function(params, Box::new(result))
         };
         self.apply(name, ty, args)
@@ -529,15 +542,29 @@ impl Checker<'_> {
         })
     }
 
-    fn field_type(&self, record: &str, field: &Name) -> Fallible<Ty> {
-        self.globals.field(record, field).cloned()
+    fn field_type(&self, owner: &Ty, field: &Name) -> Fallible<Ty> {
+        let Ty::Named(record, args) = owner else {
+            return Err(invalid(field.span, ".", owner));
+        };
+        if record == TUPLE {
+            return field
+                .text
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| args.get(i))
+                .cloned()
+                .ok_or_else(|| unknown(field));
+        }
+        Ok(self
+            .globals
+            .specialize(owner, self.globals.field(record, field)?))
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
         use Ty::{Array, Function, Int};
         let ty = self.expr(base)?;
         let method = match &ty {
-            Ty::Named(record) => {
+            Ty::Named(record, _) => {
                 if let Some(sig) = self
                     .globals
                     .methods
@@ -572,8 +599,10 @@ impl Checker<'_> {
             return self.apply(name, signature, args);
         }
         // A dotted call on a record applies the value stored in the field.
-        if let Ty::Named(record) = &ty {
-            return self.apply(name, self.field_type(record, name)?, args);
+        if let Ty::Named(record, _) = &ty
+            && record != TUPLE
+        {
+            return self.apply(name, self.field_type(&ty, name)?, args);
         }
         if let Ty::Numeric(Numeric::Tensor(dtype, shape)) = &ty
             && name.text == "matmul"
@@ -637,7 +666,9 @@ impl Checker<'_> {
         let result = std::mem::replace(&mut self.result, expected.clone());
 
         let contract = std::mem::replace(&mut self.contract, false);
+        let outer_loop = std::mem::take(&mut self.in_loop);
         self.expect(&c.body, &expected)?;
+        self.in_loop = outer_loop;
         self.result = result;
 
         self.contract = contract;
@@ -655,7 +686,7 @@ impl Checker<'_> {
             }
             PatKind::Lit(l) => self.inf.unify(ty, &Ty::of(l), pat.span)?,
             PatKind::Variant(n, fields) => {
-                let (owner, params) = self.globals.constructor(n, &mut self.inf)?;
+                let (owner, params) = self.globals.constructor(n, &mut self.inf, fields.len())?;
                 self.inf.unify(ty, &owner, pat.span)?;
                 arity(n, params.len(), fields.len())?;
                 for (p, t) in fields.iter().zip(params) {
@@ -796,7 +827,7 @@ impl Checker<'_> {
                     Ty::Int
                 }
                 None => {
-                    let (owner, fields) = self.globals.constructor(n, &mut self.inf)?;
+                    let (owner, fields) = self.globals.constructor(n, &mut self.inf, 0)?;
                     arity(n, fields.len(), 0)?;
                     owner
                 }
@@ -851,10 +882,11 @@ impl Checker<'_> {
                     .ok_or_else(|| unknown(n))?;
                 let mut seen = HashSet::new();
                 let mut diverges = false;
+                let owner = self.globals.instantiate(&n.text, &mut self.inf);
                 for (field, value) in fields {
                     unique(&mut seen, field)?;
-                    let expected = self.globals.field(&n.text, field)?;
-                    diverges |= self.expect(value, expected)? == Ty::Never;
+                    let expected = self.field_type(&owner, field)?;
+                    diverges |= self.expect(value, &expected)? == Ty::Never;
                 }
                 if let Some(missing) = record.keys().filter(|k| !seen.contains(*k)).min() {
                     return Err(Diagnostic::new(
@@ -866,15 +898,12 @@ impl Checker<'_> {
                 if diverges {
                     Ty::Never
                 } else {
-                    Ty::Named(n.text.clone())
+                    self.inf.resolve(&owner)
                 }
             }
             Field(base, field) => {
                 let ty = self.expr(base)?;
-                let Ty::Named(name) = ty else {
-                    return Err(invalid(span, ".", &ty));
-                };
-                self.field_type(&name, field)?
+                self.field_type(&ty, field)?
             }
             Unary(op, v) if op == "await" => {
                 if !self.asynchronous {
@@ -920,6 +949,16 @@ impl Checker<'_> {
                     result
                 }
             }
+            Break | Continue => {
+                if self.contract || !self.in_loop {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        span,
+                        "break and continue require a loop body outside contracts",
+                    ));
+                }
+                Ty::Never
+            }
             For(pattern, items, spec, body) => {
                 let source = self.expr(items)?;
                 let element = match &source {
@@ -931,7 +970,9 @@ impl Checker<'_> {
                 self.pattern(pattern, element, &mut HashSet::new())?;
                 coverage::irrefutable(self.globals, pattern)?;
                 self.loop_spec(spec)?;
+                let outer_loop = std::mem::replace(&mut self.in_loop, true);
                 self.expect(body, &Ty::Unit)?;
+                self.in_loop = outer_loop;
                 self.locals.pop();
                 if source == Ty::Never {
                     Ty::Never
@@ -942,7 +983,9 @@ impl Checker<'_> {
             While(cond, spec, body) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.loop_spec(spec)?;
+                let outer_loop = std::mem::replace(&mut self.in_loop, true);
                 self.expect(body, &Ty::Unit)?;
+                self.in_loop = outer_loop;
                 if cond_ty == Ty::Never {
                     Ty::Never
                 } else {

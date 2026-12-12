@@ -17,6 +17,8 @@ type Eval = Result<Value, Exit>;
 const UNIT: Value = Value::Lit(Literal::Unit);
 
 enum Exit {
+    Break,
+    Continue,
     Return(Value),
     Trap(Diagnostic),
 }
@@ -196,6 +198,7 @@ impl Vm<'_> {
         }
         let value = match self.expr(&f.body, &mut env) {
             Ok(v) | Err(Exit::Return(v)) => v,
+            Err(Exit::Break | Exit::Continue) => unreachable!("checked loop control"),
             Err(Exit::Trap(e)) => return Err(e),
         };
         // Early exits bypass block cleanup. Postconditions see only parameters and result.
@@ -226,7 +229,7 @@ impl Vm<'_> {
         let value = match self.expr(expr, env) {
             Ok(v) => v.integer(),
             Err(Exit::Trap(d)) => return Err(d),
-            Err(Exit::Return(_)) => unreachable!("checked contract"),
+            Err(_) => unreachable!("checked contract"),
         };
         if value < 0 || previous.is_some_and(|n| value >= n) {
             return Err(Diagnostic::new("SHK-R004", expr.span, "decreases failed"));
@@ -316,6 +319,10 @@ impl Vm<'_> {
     fn statements(&mut self, stmts: &[Statement], env: &mut Env) -> Result<(), Exit> {
         for stmt in stmts {
             match stmt {
+                Statement::Bind(p, _, value) => {
+                    let v = self.expr(value, env)?;
+                    assert!(matches_pattern(p, &v, env.last_mut().unwrap()));
+                }
                 Statement::Let { name, value, .. } => {
                     let v = self.expr(value, env)?;
                     if name.text != "_" {
@@ -477,12 +484,7 @@ impl Vm<'_> {
                 }
                 Value::record(&name.text, values, span)?
             }
-            Field(base, n) => {
-                let Value::Record(_, fields, _) = self.expr(base, env)? else {
-                    unreachable!("checked field")
-                };
-                fields[&n.text].clone()
-            }
+            Field(base, n) => self.expr(base, env)?.field(&n.text),
             #[cfg(not(target_family = "wasm"))]
             Unary(op, v) if op == "await" => self.await_task(v, env)?,
             Unary(op, v) => self.expr(v, env)?.unary(op, span)?,
@@ -505,7 +507,10 @@ impl Vm<'_> {
                     UNIT
                 }
             }
+            Break => return Err(Exit::Break),
+            Continue => return Err(Exit::Continue),
             For(pattern, items, spec, body) => {
+                let outer = env.len();
                 let mut prev = None;
                 let (pipeline, _) = self.expr(items, env)?.pipeline();
                 self.traverse(&pipeline, span, |vm, item| {
@@ -517,9 +522,13 @@ impl Vm<'_> {
                     if let Some(m) = &spec.decreases {
                         prev = Some(vm.measure(m, env, prev)?);
                     }
-                    vm.expr(body, env)?;
-                    env.pop();
-                    Ok(())
+                    let result = vm.expr(body, env);
+                    env.truncate(outer);
+                    match result {
+                        Ok(_) | Err(Exit::Continue) => Ok(false),
+                        Err(Exit::Break) => Ok(true),
+                        Err(exit) => Err(exit),
+                    }
                 })?;
                 UNIT
             }
@@ -531,7 +540,14 @@ impl Vm<'_> {
                     } else {
                         None
                     };
-                    self.expr(body, env)?;
+                    let outer = env.len();
+                    let result = self.expr(body, env);
+                    env.truncate(outer);
+                    match result {
+                        Ok(_) | Err(Exit::Continue) => {}
+                        Err(Exit::Break) => break,
+                        Err(exit) => return Err(exit),
+                    }
                     self.contract(&spec.invariants, env, "invariant")?;
                     if let Some(m) = &spec.decreases {
                         self.measure(m, env, before)?;
@@ -702,7 +718,7 @@ impl Session {
         let result = match eval {
             Ok(v) => v,
             Err(Exit::Trap(d)) => return Err(d),
-            Err(Exit::Return(_)) => {
+            Err(Exit::Return(_) | Exit::Break | Exit::Continue) => {
                 return Err(Diagnostic::new(
                     "SHK-T005",
                     Span::default(),
