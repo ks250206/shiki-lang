@@ -17,6 +17,11 @@ pub async fn https(name: String, address: String, req: http.Request) -> Result[h
   Ok(http.Response { status: status, headers: headers, body: body })
 }
 
+pub async fn http3(name: String, address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let (status, headers, body) = (await Http3.request(name, address, req.method, req.path, req.headers, req.body))?
+  Ok(http.Response { status: status, headers: headers, body: body })
+}
+
 pub async fn send(client: HttpClient, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
   let (status, headers, body) = (await Http.send(client, req.method, req.path, req.headers, req.body))?
   Ok(http.Response { status: status, headers: headers, body: body })

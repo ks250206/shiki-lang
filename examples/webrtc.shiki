@@ -1,0 +1,6 @@
+async fn main() effects { Async, Network, Console } {
+  let a = "127.0.0.1:49020"
+  let b = "127.0.0.1:49021"
+  println(await WebRtc.loopback(a, b, ["温度 23.5", "測定終了"]))
+  println(await WebRtc.loopback_bytes(a, b, [[0, 128, 255], [42]]))
+}

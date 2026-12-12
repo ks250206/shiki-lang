@@ -1,0 +1,5 @@
+async fn main() effects { Async, Network, Console } {
+  let headers = [("x-sample", "first"), ("x-sample", "second")]
+  let result = await Http3.request("sensor.test", "127.0.0.1:4433", "POST", "/samples?n=2", headers, [0, 128, 255])
+  println(result)
+}

@@ -4,7 +4,7 @@ import edition from '../../specification/edition-2026.json' with {type:'json'}
 
 const descriptions = {
   http: ['http-server', 'HTTP の要求・応答、JSON、バイナリ本文、ルーティングとミドルウェアを純粋な関数で扱います。'],
-  web: ['http-server', 'HTTP/1.1 と HTTP/2 のクライアント、継続的な待受と応答送信。実行には CLI と通信許可が必要です。'],
+  web: ['http-server', 'HTTP/1.1 と HTTP/2 のクライアント、継続的な待受と応答送信。実行には CLI と通信許可が必要です。web.http3 は http3 機能を有効にした試作版で使えます。'],
   ai: ['gpu-inference', '語彙を使った分割、注意機構、量子化モデルとテキスト生成。'],
   bytes: ['standard', 'UTF-8、16 進数、Base64 とバイト列の相互変換。各バイトは 0〜255 の Int です。'],
   columnar: ['data-science', 'Arrow と Parquet の読み書き。CLI で Python と PyArrow を起動する許可が必要です。'],

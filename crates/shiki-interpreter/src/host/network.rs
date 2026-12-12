@@ -1,6 +1,8 @@
 //! Explicit DNS, authenticated HTTPS, stream I/O and a single loopback request.
 //! Resolving a name never authorizes an address. TLS connects to an exact
 //! granted numeric address, with a separately granted certificate identity.
+mod http3;
+
 use super::{
     Control, Error, LIMIT, Policy, Result, Value, array, files, http, int, string, sync::handle,
     text,

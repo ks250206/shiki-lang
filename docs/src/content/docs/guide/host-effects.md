@@ -7,6 +7,8 @@ description: 価格の問い合わせを型付きの操作として定義し、�
 
 合計金額を計算する関数を、商品の値段をどこから取得するか決めずに書いてみます。`effect` の後ろに操作名、引数、戻り値を宣言します。`Price` を呼ぶ関数の `effects` にも同じ名前を入れます。
 
+[Playground で価格を変更して試す](../../playground/?example=price)
+
 ```shiki
 effect Price(item: String) -> Result[Int, String]
 

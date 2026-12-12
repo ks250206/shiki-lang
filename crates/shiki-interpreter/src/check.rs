@@ -918,7 +918,7 @@ impl Checker<'_> {
                 vec![Str, Str, Str, headers(), ints()],
                 response(),
             ),
-            "Https.request" => (
+            "Https.request" | "Http3.request" => (
                 "Network",
                 vec![Str, Str, Str, Str, headers(), ints()],
                 response(),
@@ -984,6 +984,15 @@ impl Checker<'_> {
                 )
             }
             "WebSocket.close" => ("Network", vec![Ty::Resource("WebSocket")], Ty::Unit),
+            "WebRtc.loopback" | "WebRtc.loopback_bytes" => {
+                let frame = if n.text == "WebRtc.loopback" {
+                    Str
+                } else {
+                    ints()
+                };
+                let batch = Ty::Array(Box::new(frame));
+                ("Network", vec![Str, Str, batch.clone()], batch)
+            }
             "Rpc.call_int" => ("Network", vec![Str, Str, ints()], Int),
             "Sql.query_int" => ("Database", vec![Str, ints()], Int),
             "Fs.read_bytes" => ("FileSystem", vec![Str], ints()),

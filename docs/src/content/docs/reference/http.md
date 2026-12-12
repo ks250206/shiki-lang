@@ -14,7 +14,10 @@ description: HTTP/1.1 と HTTP/2 のサーバーとクライアントを Shiki �
 | HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.accept`、`web.respond`、`Http.close` | ループバック限定。ストリーミングは未対応 |
 | TLS・HTTP/2 | 証明書検証、TLS 終端、ALPN と多重化、`Http2.connect` | 証明書の自動更新とクライアント証明書は未対応 |
 | [WebSocket](../../guide/websocket/) | ws・wss のクライアントとサーバー、テキスト・バイナリの継続送受信 | accept ごとに 1 接続 |
-| HTTP/3・WebRTC | 標準ビルドには含まれません | |
+| [HTTP/3](../../guide/http3/) | 単発の QUIC クライアント `web.http3` | 試作。Cargo の `http3` と個別の UDP 許可が必要 |
+| [WebRTC](../../guide/webrtc/) | DataChannel でテキストとバイナリを往復 | 試作。Cargo の `webrtc` が必要。ループバック限定、メディアは未対応 |
+
+試作機能は標準配布の CLI に含まれません。リポジトリのルートで `cargo build --locked --release -p shiki-cli --features http3,webrtc` を実行すると、両方を有効にした CLI が `target/release` に生成されます。
 
 ## 単発の GET と待受
 

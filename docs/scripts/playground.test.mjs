@@ -153,6 +153,18 @@ test('standard library search, public declarations and deep links', async t => {
     assert.equal(await matches.count(),1)
     await input.fill('WebSocket')
     assert.ok(await page.locator('a[data-terms][href="../http/"]').isVisible())
+    for (const query of ['WebSocket.send_binary', 'Http2.connect', 'Http3.request', 'WebRtc.loopback']) {
+      await input.fill(query)
+      assert.ok(await page.locator('a[data-terms][href="../http/"]').isVisible())
+    }
+    for (const query of ['Random.bytes', 'Http.handle_request', 'Fs.handle_read']) {
+      await input.fill(query)
+      assert.ok(await page.locator('a[data-terms][href="../effects/"]').isVisible())
+    }
+    for (const name of ['std.http.route', 'std.web.http3', 'std.random.sample', 'std.crypto.ed25519_sign']) {
+      await input.fill(name)
+      assert.ok(await page.locator('[data-api="' + name + '"]').isVisible())
+    }
     await input.fill('no_such_method')
     assert.equal(await matches.count(),0)
     assert.match(await page.locator('.catalog [role=status]').textContent(), /該当する標準モジュール/)

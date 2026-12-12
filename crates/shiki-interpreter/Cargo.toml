@@ -24,12 +24,18 @@ jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundl
 serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"] }
 
 [features]
+http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn"]
+webrtc = ["dep:str0m"]
 gpu = ["dep:wgpu", "dep:pollster"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom = "0.4"
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 zeroize = "1.9"
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+str0m = {version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true}
 cap-std = "4.0.3"
 wgpu = { version = "29.0.4", default-features = false, features = ["std", "vulkan", "wgsl", "metal", "dx12"], optional = true }
 pollster = { version = "0.4", optional = true }

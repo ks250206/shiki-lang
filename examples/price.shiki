@@ -1,0 +1,14 @@
+effect Price(item: String) -> Result[Int, String]
+
+fn total() -> Result[Int, String] effects { Price } {
+  Ok(Price("tea")? + Price("cake")?)
+}
+
+fn menu(item: String) -> Result[Int, String] {
+  if item == "tea" { Ok(300) } else { Ok(450) }
+}
+
+fn main() effects { Console } {
+  println(Price.handle(total, menu))
+  println(Price.handle(total, fn(item: String) { Err("売り切れ " + item) }))
+}

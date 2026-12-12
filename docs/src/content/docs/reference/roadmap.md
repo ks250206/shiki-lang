@@ -29,6 +29,9 @@ description: v1.44 開発版で動く機能と、機械学習、可視化、画�
 | 1.42 | [ローカル AI サービスの利用](../../guide/ai-services/) |
 | 1.43 | [INT8 量子化と GPU 推論](../../guide/gpu-inference/) |
 | 1.44 | [C# と .NET 8 からの呼び出し](../../guide/csharp/) |
+| 標準ライブラリ | [HTTP サーバーとクライアント、TLS、HTTP/2](../../guide/http-server/)・[WebSocket](../../guide/websocket/)・[乱数と暗号](../../guide/crypto/) |
+| エフェクト | [独自の操作、同期と非同期のハンドラー、ホスト操作の差し替え](../../guide/host-effects/) |
+| 個別に有効化する試作 | [HTTP/3 クライアント](../../guide/http3/)・[WebRTC のデータチャネル](../../guide/webrtc/) |
 
 v1.18 では、[固定幅整数と小さい浮動小数点型](../../guide/values/)、[複数の制約を持つ総称実装](../../next/traits/)、[代数的データ型の静的検証](../../guide/proof/)、[長さ付きベクトルの証明と時相条件](../../guide/kernel/) が使えます。
 
