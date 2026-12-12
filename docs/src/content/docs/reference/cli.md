@@ -70,6 +70,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-T008` | 辞書のキー、集合の要素の型 |
 | `SHK-T009` / `SHK-T010` | テンソルの形状・精度と物理量の単位 |
 | `SHK-T011` | [CSV または JSON](../../guide/data-exchange/) で扱えない型。具体的な型と各フィールドを確認 |
+| `SHK-T013` | [アフィン型の値](../../guide/typestate/) の再使用、複製可能な場所への保存 |
 | `SHK-T012` | 不変条件のある構造体は [型名.try_from](../../guide/checked-records/) で作成 |
 | `SHK-R008` | 配列の長さとテンソルの要素数 |
 | `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |

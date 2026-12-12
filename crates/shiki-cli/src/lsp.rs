@@ -386,6 +386,7 @@ impl Server {
                 "in",
                 "return",
                 "match",
+                "affine",
                 "struct",
                 "enum",
                 "trait",

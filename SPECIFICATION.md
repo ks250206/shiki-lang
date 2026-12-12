@@ -833,6 +833,8 @@ R = l/(σA) は均一なバルク伝導モデル。粒界、界面、void、誘�
 
 ### 16.3 型による操作順序の保証
 
+v1.7 開発版では [模擬デバイスの実行例](examples/typestate/main.shiki) で状態ごとの操作と旧ハンドルの再使用を静的に検査する。`affine struct` の構築と移動の規則は [ADR 0020](specification/0020-affine.md) に従う。以下は将来の実機ドライバを想定した設計例。
+
 ~~~shiki
 newtype Connected = Unit
 newtype Measuring = Unit

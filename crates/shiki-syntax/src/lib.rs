@@ -164,6 +164,7 @@ pub struct Closure {
 
 #[derive(Debug)]
 pub struct Struct {
+    pub affine: bool,
     pub generics: Vec<Name>,
     pub name: Name,
     pub fields: Vec<(Name, Type)>,

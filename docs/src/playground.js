@@ -20,7 +20,7 @@ const language = StreamLanguage.define({
     if (stream.eatSpace()) return null
     if (stream.match('//')) { stream.skipToEnd(); return 'comment' }
     if (stream.match(/^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)/)) return 'string'
-    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|fn|if|else|return|break|continue|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
+    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|fn|if|else|return|break|continue|while|match|let|mut|affine(?=\s+struct\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
     if (stream.match(/^(?:true|false|result|self)\b|^@test/)) return 'atom'
     if (stream.match(/^\d[\d_]*(?:\.\d+)?/)) return 'number'
     if (stream.match(/^[\p{ID_Start}_][\p{ID_Continue}]*/u)) {
@@ -33,7 +33,7 @@ const language = StreamLanguage.define({
 })
 
 const completions = completeFromList([
-  ...'theorem axiom by exact apply trans rfl symm simp async await fn if else return break continue while match let mut struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
+  ...'theorem axiom by exact apply trans rfl symm simp async await fn if else return break continue while match let mut affine struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
   ...'Int F64 F32 Tensor Quantity Complex Ohm Hertz Volt Ampere Watt Bool Char String Option Result Array Map Set Unit Csv Json'.split(' ').map(label => ({label, type: 'type'})),
   ...'println Some None Ok Err'.split(' ').map(label => ({label, type: 'function'})),
 ])

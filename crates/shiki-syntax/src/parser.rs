@@ -197,21 +197,29 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
             let mut name = p.name()?;
             name.public = public;
             if !name.text.starts_with(char::is_uppercase) {
-                return p.error("expected uppercase refinement name");
+                return p.error("expected uppercase newtype name");
             }
             p.expect("=")?;
             let base = p.name()?;
-            if !matches!(base.text.as_str(), "Int" | "Bool" | "F64") {
-                return p.error("expected Int, F64 or Bool base type");
+            if !matches!(
+                base.text.as_str(),
+                "Int" | "I64" | "Bool" | "F64" | "Unit" | "Char" | "String"
+            ) {
+                return p.error("expected a scalar or Unit base type");
             }
-            p.expect("where")?;
-            let predicate = p.expr(0, false)?;
-            let (record, constructor, getter) = refinement(name, base, predicate);
+            let predicate = if p.eat("where") {
+                Some(p.expr(0, false)?)
+            } else {
+                None
+            };
+            let (record, constructor, getter) = newtype(name, base, predicate);
             structs.push(record);
             functions.push(constructor);
             impls.push(getter);
-            p.finish(mark, "Refinement")?;
-        } else if !test && p.eat("struct") {
+            p.finish(mark, "Newtype")?;
+        } else if !test && (p.at("struct") || p.at("affine")) {
+            let affine = p.eat("affine");
+            p.expect("struct")?;
             let mut name = p.name()?;
             name.public = public;
             let generics = p.type_parameters()?;
@@ -227,6 +235,9 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
                 }
             }
             if p.eat("invariant") {
+                if affine {
+                    return p.error("affine records cannot declare an invariant");
+                }
                 if !name.text.starts_with(char::is_uppercase)
                     || !generics.is_empty()
                     || fields.is_empty()
@@ -240,6 +251,7 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
             }
             p.expect("}")?;
             structs.push(Struct {
+                affine,
                 name,
                 generics,
                 fields,
@@ -1355,7 +1367,7 @@ fn checked_record(record: &Name, fields: &[(Name, Type)], predicate: Expr) -> Fu
     }
 }
 
-fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Impl) {
+fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function, Impl) {
     let span = name.span;
     let named = |s: &str| Name {
         span,
@@ -1367,23 +1379,14 @@ fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Imp
     let value = || expr(ExprKind::Var(named("self")));
     let field = named("@inner");
     let record = Struct {
+        affine: false,
         generics: vec![],
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
     };
-    let ok = expr(ExprKind::Call(
-        named("Ok"),
-        vec![expr(ExprKind::Validated(
-            name.clone(),
-            vec![(field.clone(), value())],
-        ))],
-    ));
-    let err = expr(ExprKind::Call(
-        named("Err"),
-        vec![expr(ExprKind::Lit(Literal::String(format!(
-            "{} refinement failed",
-            name.text
-        ))))],
+    let wrapped = expr(ExprKind::Validated(
+        name.clone(),
+        vec![(field.clone(), value())],
     ));
     let make = |method: Name, param: Type, result: Type, body: Expr| Function {
         name: method,
@@ -1399,19 +1402,31 @@ fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Imp
         ensures: vec![],
         decreases: None,
     };
-    let mut ctor = name.clone();
-    ctor.text.push_str("@try_from");
-    let result = Type::Named(named("Result"), vec![ty(&name), ty(&named("String"))]);
-    let constructor = make(
-        ctor,
-        ty(&base),
-        result,
-        expr(ExprKind::If(
-            Box::new(predicate),
-            Box::new(ok),
-            Some(Box::new(err)),
-        )),
-    );
+    let constructor = if let Some(predicate) = predicate {
+        let mut ctor = name.clone();
+        ctor.text.push_str("@try_from");
+        let result = Type::Named(named("Result"), vec![ty(&name), ty(&named("String"))]);
+        let ok = expr(ExprKind::Call(named("Ok"), vec![wrapped]));
+        let err = expr(ExprKind::Call(
+            named("Err"),
+            vec![expr(ExprKind::Lit(Literal::String(format!(
+                "{} refinement failed",
+                name.text
+            ))))],
+        ));
+        make(
+            ctor,
+            ty(&base),
+            result,
+            expr(ExprKind::If(
+                Box::new(predicate),
+                Box::new(ok),
+                Some(Box::new(err)),
+            )),
+        )
+    } else {
+        make(name.clone(), ty(&base), ty(&name), wrapped)
+    };
     let mut getter = named("value");
     getter.public = name.public;
     let get = make(

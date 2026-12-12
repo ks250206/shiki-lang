@@ -22,11 +22,11 @@ path       = id { "." id }
 import     = "import" path [ "as" id ]
 ref        = id [ "." id ]
 decl       = [ "@" "test" ] [ "pub" ] function
-           | [ "pub" ] "struct" id [ typeParams ] "{" members(field) [ "invariant" expr { sep } ] "}"
+           | [ "pub" ] [ "affine" ] "struct" id [ typeParams ] "{" members(field) [ "invariant" expr { sep } ] "}"
            | [ "pub" ] "enum" id [ typeParams ] "{" members(variant) "}"
            | [ "pub" ] "trait" id "{" members(proto) "}"
            | "impl" ref [ "for" ref ] "{" { [ "pub" ] function [sep] } "}"
-           | [ "pub" ] "newtype" id "=" scalar "where" expr
+           | [ "pub" ] "newtype" id "=" scalar [ "where" expr ]
 typeParams = "[" nonempty(id) "]"
 field      = [ "pub" ] parameter
 variant    = id [ "(" list(type) ")" ]
@@ -40,7 +40,7 @@ unit       = factor { ("*" | "/") factor }
 factor     = (id | "(" unit ")") [ "^" [ "-" ] decimal ]
 quantity   = "Quantity" "[" "F64" "," unit "]"
 type       = quantity | tuple(type) | ref [ "[" nonempty(type) "]" ] | "fn" "(" list(type) ")" "->" type
-scalar     = "Int" | "Bool" | "F64"
+scalar     = "Unit" | "Int" | "I64" | "Bool" | "F64" | "Char" | "String"
 contract   = ( "requires" | "ensures" | "decreases" ) expr
 block      = "{" members(statement) "}"
 statement  = "let" tuple(pattern) [ ":" type ] "=" expr
@@ -85,3 +85,9 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 6. [標準メソッド一覧](edition-2026.json) の `T`、`U`、`E`、`K`、`V` は型変数。`unwrap_or` は通常の呼び出しと同じく引数を必ず評価する。`checked_` 系は整数のオーバーフローとゼロ除算を `None` に変換する。`String.to_int` は省略可能な先頭の符号と 1 個以上の ASCII 十進数字だけを受理し、失敗時は `None`。`trim` は両端の Unicode 空白を除去する。`len` と `get` はスカラー値単位、`byte_len` は UTF-8 のバイト数。`split` は区切りの一致を左から重ならないように消費し、空要素を残す。空の区切りは先頭、スカラー間、末尾で一致する。
 
 診断の規定は [JSON スキーマ](diagnostic.schema.json)、互換性の適用条件は [ADR 0013](0013-compatibility.md) に従う。
+
+## 名前付きの基本型とアフィン構造体
+
+`where` を持たない大文字始まりの `newtype X = T` は `X(value)` で構築し、`.value()` で基底値を取り出す。`where` があれば従来どおり `X.try_from(value)` を使う。
+
+`affine` は `struct` の前でのみ修飾子になる。定義元のモジュール内でのみ構築でき、不変条件は併用できない。束縛の読み出しは値全体を消費する。タプル、Option、Result は要素のアフィン性を引き継ぐ。分岐、繰り返しと格納の規則は [ADR 0020](0020-affine.md) に従う。

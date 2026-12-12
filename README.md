@@ -10,7 +10,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.6.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.7.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated values and verifies migration from v0.9 and the v1.0 development build.
 
@@ -28,6 +28,8 @@ cargo run --locked -- compat --against specification/edition-2026.json
 [Complex numbers and SI units](https://ks250206.github.io/shiki-lang/guide/complex/) covers impedance and resistance using the executable example from specification §16.2.
 
 [Explore an impedance spectrum](https://ks250206.github.io/shiki-lang/guide/eis/) with the bundled Shiki module. View Nyquist and Bode plots and estimate a single parallel RC branch in series with a resistor.
+
+[Model a device protocol with affine handles](https://ks250206.github.io/shiki-lang/guide/typestate/) using `examples/typestate/main.shiki`. The simulated device needs no hardware or network access.
 
 ## Try Shiki
 
@@ -122,6 +124,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit effects |
+| Typestate | partial | Nominal scalar newtypes and module-owned affine records with branch-aware moves through tuples, Option and Result |
 | Contracts | partial | Runtime assertions, requires, ensures, loop invariants, decreases, scalar refinements and checked record constructors |
 | Verification | partial | Z3 for annotated Int/Bool functions, immutable array bounds, direct call contracts, counterexamples and timeouts |
 | Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
