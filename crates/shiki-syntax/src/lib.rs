@@ -1,4 +1,6 @@
 //! Byte spans always refer to the original UTF-8 input, including BOM and CRLF.
+mod comptime;
+pub use comptime::MacroExpansion;
 mod format;
 pub use format::format_source;
 mod lexer;
@@ -65,6 +67,8 @@ pub struct Program {
     pub cst: Cst,
     pub module: Option<String>,
     pub imports: Vec<Import>,
+    /// Source applications, including those folded away by comptime.
+    pub expansions: Vec<MacroExpansion>,
     pub aliases: Vec<TypeAlias>,
     pub traits: Vec<Trait>,
     pub impls: Vec<Impl>,

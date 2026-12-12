@@ -16,6 +16,7 @@ fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
             current,
             ")" | "]" | "." | "," | ";" | ":" | "?" | "..<" | "..="
         )
+        || (current == "!" && !unary(prev))
         || (prev == "{" && current == "}")
     {
         return false;

@@ -107,6 +107,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         source,
         tokens,
         aliases: Default::default(),
+        meta: Default::default(),
         self_type: None,
         locals: vec![],
         pos: 0,
@@ -237,6 +238,16 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 }
                 functions.push(f);
                 p.finish(mark, "Function")?;
+            } else if !test && !public && p.eat("macro") {
+                let name = p.name()?;
+                let signature = p.prototype(name)?;
+                let base = p.locals.len();
+                p.locals
+                    .extend(signature.params.iter().map(|(n, _)| n.text.clone()));
+                let body = p.block()?;
+                p.locals.truncate(base);
+                p.meta.define(signature, &body)?;
+                p.finish(mark, "Macro")?;
             } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
                 proofs.push(p.theorem()?);
                 p.finish(mark, "Theorem")?;
@@ -443,6 +454,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
         imports,
+        expansions: std::mem::take(&mut p.meta.expansions),
         aliases,
         traits,
         impls,
@@ -457,6 +469,7 @@ struct Parser<'a> {
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
     aliases: std::collections::HashSet<String>,
+    meta: comptime::Context,
     self_type: Option<(String, Vec<TypeParam>)>,
     locals: Vec<String>,
     tokens: Vec<Token>,
@@ -482,6 +495,10 @@ impl<'a> Parser<'a> {
                 | "impl"
                 | "import"
         ) || self.at("fn") && self.next_text() != "("
+            || self.at("macro")
+                && self
+                    .next_text()
+                    .starts_with(|c| c == '_' || unicode_ident::is_xid_start(c))
             || self.at("affine") && matches!(self.next_text(), "struct" | "enum")
     }
     // Recovery boundaries are whole declarations and individual statements.
@@ -1236,6 +1253,14 @@ impl<'a> Parser<'a> {
                 hole.span.start = start;
                 Var(hole)
             }
+            "comptime"
+                if self.next_text() == "{"
+                    && (allow_struct || !self.locals.iter().any(|n| n == "comptime")) =>
+            {
+                self.bump();
+                let body = self.block()?;
+                Lit(comptime::evaluate(&body)?)
+            }
             "{" => self.block()?.kind,
             "[" => {
                 self.bump();
@@ -1415,7 +1440,11 @@ impl<'a> Parser<'a> {
             _ => {
                 let name = self.qualified_name(true)?;
                 let type_args = self.call_types(&name);
-                if self.eat("(") {
+                if self.eat("!") {
+                    self.expect("(")?;
+                    let args = self.list(")", |p| p.expr(0, true))?;
+                    self.meta.expand(name, args, self.span(start))?
+                } else if self.eat("(") {
                     Call(
                         Callee { name, type_args },
                         self.list(")", |p| p.expr(0, true))?,

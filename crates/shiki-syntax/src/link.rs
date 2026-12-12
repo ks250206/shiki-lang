@@ -81,6 +81,7 @@ pub fn load_package(
     }
     loader.visit(&mut entry, 0, "@")?;
     for dep in loader.files {
+        entry.expansions.extend(dep.expansions);
         entry.functions.extend(dep.functions);
         entry.proofs.extend(dep.proofs);
         entry.aliases.extend(dep.aliases);
