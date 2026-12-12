@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.7.0-dev",
+  "version": "1.8.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -16,7 +16,7 @@
     ["Tooling", "partial", "check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension"],
     ["Generics", "partial", "Inferred function type arguments, pure function types and immutable closures"],
     ["Array", "partial", "Homogeneous values, len, is_empty, get, first, last, checked indexing, value updates, push, slice, sorted and zip"],
-    ["Iterator", "partial", "Lazy integer ranges (..<, ..=), map, filter, enumerate and take with collect, fold and for"],
+    ["Iterator", "partial", "Lazy ranges and pipelines, filter_map, skip/take predicates, short-circuit search, count, reduce, fold and fallible try_fold"],
     ["Modules", "partial", "Local dotted imports and aliases, pub declarations, fields and methods"],
     ["Traits", "partial", "Struct and enum methods, explicit impls, one trait bound per type parameter"],
     ["Playground", "partial", "In-browser formatting, check and run using the interpreter compiled to WebAssembly"],

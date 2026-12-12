@@ -16,7 +16,8 @@ SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.sh
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
            "examples/bounds.shiki", "examples/neutrality.shiki",
-           "examples/typestate/main.shiki", "examples/typestate/device.shiki")
+           "examples/typestate/main.shiki", "examples/typestate/device.shiki",
+           "examples/iterators.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -144,6 +145,8 @@ def smoke(work, version, target):
             "wrong checked constructor result")
     require(cli("run", "examples/typestate/main.shiki") == "Ok(70)\nErr(invalid device id)\n",
             "wrong typestate output")
+    require(cli("run", "examples/iterators.shiki") == "[12, 18, 24]\nSome(18)\nSome(54)\nErr(invalid reading: missing)\n",
+            "wrong iterators output")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

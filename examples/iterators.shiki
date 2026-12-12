@@ -1,0 +1,18 @@
+fn parse_value(line: String) -> Option[Int] {
+  line.trim().to_int()
+}
+
+fn add(total: Int, line: String) -> Result[Int, String] {
+  let n = parse_value(line).ok_or("invalid reading: " + line)?
+  total.checked_add(n).ok_or("sum overflow")
+}
+
+fn main() effects { Console } {
+  let lines = "reading\n12\nmissing\n18\n24\nEND\n99".lines()
+  let rows = lines.iter().skip(1).take_while(fn(s: String) { s != "END" })
+  let values = rows.filter_map(parse_value)
+  println(values.collect())
+  println(values.find(fn(n: Int) { n >= 15 }))
+  println(values.reduce(fn(a: Int, b: Int) { a + b }))
+  println(rows.try_fold(0, add))
+}

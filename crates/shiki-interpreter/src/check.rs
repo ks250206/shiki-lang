@@ -734,7 +734,7 @@ impl Checker<'_> {
                 Ty::Numeric(Numeric::Tensor(*dt, vec![shape[1], shape[0]])),
             ),
             _ => {
-                let signature = crate::prelude::signature(&ty, &name.text, || self.inf.fresh())
+                let signature = crate::prelude::signature(&ty, &name.text, |_| self.inf.fresh())
                     .ok_or_else(|| invalid(name.span, &name.text, &ty))?;
                 return self.apply(name, signature, args);
             }

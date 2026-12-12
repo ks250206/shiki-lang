@@ -5,7 +5,7 @@ description: OS に合う Shiki の開発版を選び、SHA-256 を照合して�
 
 import Candidate from '../../../Candidate.astro'
 
-`1.7.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
+`1.8.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
 
 ## CLI を入手する
 
@@ -40,7 +40,7 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 1.7.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 1.8.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)
@@ -55,6 +55,8 @@ None
 [構造体の不変条件と配列境界を検査する例](../checked-records/) は、実行と静的検証の両方で試せます。
 
 [型で操作順序を検査する例](../typestate/) は `./shiki run examples/typestate/main.shiki` で動きます。
+
+[イテレータで検索・集約する例](../../next/iterator-search/) は `./shiki run examples/iterators.shiki` で試せます。
 
 ## 自分のコードで確かめる
 
