@@ -1,0 +1,231 @@
+module std.uncertain
+
+import std.random
+
+// GUM-style measurement value with standard uncertainty (1-sigma).
+// Distinct from std.exact.Interval (worst-case enclosure).
+pub struct Uncertain {
+  pub value: F64,
+  pub sigma: F64,
+  invariant sigma >= 0.0
+}
+
+pub fn new(value: F64, sigma: F64) -> Result[Uncertain, String] {
+  if !value.is_finite() || !sigma.is_finite() || sigma < 0.0 {
+    return Err("uncertainty sigma must be finite and non-negative")
+  }
+  Uncertain.try_from(value, sigma)
+}
+
+pub fn exact(value: F64) -> Result[Uncertain, String] {
+  new(value, 0.0)
+}
+
+pub fn from_samples(xs: Array[F64]) -> Result[Uncertain, String] {
+  if xs.len() < 2 { return Err("from_samples requires at least 2 observations") }
+  let n = xs.len().to_f64()
+  let mut sum = 0.0
+  for x in xs { sum += x }
+  let mean = sum / n
+  let mut ss = 0.0
+  for x in xs {
+    let d = x - mean
+    ss += d * d
+  }
+  let sem = (ss / ((n - 1.0) * n)).sqrt()
+  Uncertain.try_from(mean, sem)
+}
+
+impl Uncertain {
+  pub fn relative(self: Self) -> Result[F64, String] {
+    if self.value == 0.0 { return Err("relative uncertainty undefined for zero value") }
+    Ok(self.sigma / self.value.abs())
+  }
+
+  pub fn interval(self: Self, coverage_k: F64) -> Result[(F64, F64), String] {
+    if coverage_k < 0.0 { return Err("coverage factor must be non-negative") }
+    let half = coverage_k * self.sigma
+    Ok((self.value - half, self.value + half))
+  }
+
+  pub fn z_score(self: Self, reference: F64) -> Result[F64, String] {
+    if self.sigma == 0.0 { return Err("z_score undefined for zero uncertainty") }
+    Ok((self.value - reference) / self.sigma)
+  }
+
+  pub fn is_compatible(self: Self, other: Self, coverage_k: F64) -> Result[Bool, String] {
+    if coverage_k < 0.0 { return Err("coverage factor must be non-negative") }
+    let combined = self.sigma.hypot(other.sigma)
+    Ok((self.value - other.value).abs() <= coverage_k * combined)
+  }
+
+  pub fn neg(self: Self) -> Result[Self, String] {
+    Uncertain.try_from(-self.value, self.sigma)
+  }
+
+  pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
+    Uncertain.try_from(self.value * factor, self.sigma * factor.abs())
+  }
+
+  // Independent (uncorrelated) first-order GUM propagation.
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    Uncertain.try_from(self.value + other.value, self.sigma.hypot(other.sigma))
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    Uncertain.try_from(self.value - other.value, self.sigma.hypot(other.sigma))
+  }
+
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    let val = self.value * other.value
+    let s = (other.value * self.sigma).hypot(self.value * other.sigma)
+    Uncertain.try_from(val, s)
+  }
+
+  pub fn div(self: Self, other: Self) -> Result[Self, String] {
+    if other.value == 0.0 { return Err("division by zero") }
+    let val = self.value / other.value
+    let da = 1.0 / other.value
+    let db = -self.value / (other.value * other.value)
+    let s = (da * self.sigma).hypot(db * other.sigma)
+    Uncertain.try_from(val, s)
+  }
+
+  pub fn pow(self: Self, exponent: F64) -> Result[Self, String] {
+    if self.value < 0.0 && exponent.floor() != exponent {
+      return Err("fractional power of negative value")
+    }
+    if self.value == 0.0 && exponent <= 0.0 {
+      return Err("zero to non-positive power")
+    }
+    let val = self.value.pow(exponent)
+    let deriv = if exponent == 0.0 { 0.0 } else { exponent * self.value.pow(exponent - 1.0) }
+    Uncertain.try_from(val, (deriv * self.sigma).abs())
+  }
+
+  pub fn sqrt(self: Self) -> Result[Self, String] {
+    if self.value < 0.0 { return Err("sqrt of negative value") }
+    if self.value == 0.0 && self.sigma > 0.0 {
+      return Err("derivative of sqrt is singular at zero")
+    }
+    let val = self.value.sqrt()
+    let s = if val == 0.0 { 0.0 } else { self.sigma / (2.0 * val) }
+    Uncertain.try_from(val, s)
+  }
+
+  pub fn exp(self: Self) -> Result[Self, String] {
+    if self.value > 709.0 { return Err("exp overflow") }
+    let val = self.value.exp()
+    Uncertain.try_from(val, (val * self.sigma).abs())
+  }
+
+  pub fn ln(self: Self) -> Result[Self, String] {
+    if self.value <= 0.0 { return Err("ln requires positive value") }
+    Uncertain.try_from(self.value.ln(), self.sigma / self.value)
+  }
+
+  pub fn sin(self: Self) -> Result[Self, String] {
+    Uncertain.try_from(self.value.sin(), (self.value.cos() * self.sigma).abs())
+  }
+
+  pub fn cos(self: Self) -> Result[Self, String] {
+    Uncertain.try_from(self.value.cos(), (self.value.sin() * self.sigma).abs())
+  }
+
+  pub fn to_string(self: Self) -> String {
+    self.value.to_string() + " ± " + self.sigma.to_string()
+  }
+}
+
+fn check_rho(rho: F64) -> Result[F64, String] {
+  if rho < -1.0 || rho > 1.0 { return Err("correlation coefficient must be in -1..=1") }
+  Ok(rho)
+}
+
+pub fn add_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain, String] {
+  let r = check_rho(rho)?
+  let v = a.sigma * a.sigma + b.sigma * b.sigma + 2.0 * r * a.sigma * b.sigma
+  Uncertain.try_from(a.value + b.value, v.max(0.0).sqrt())
+}
+
+pub fn sub_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain, String] {
+  let r = check_rho(rho)?
+  let v = a.sigma * a.sigma + b.sigma * b.sigma - 2.0 * r * a.sigma * b.sigma
+  Uncertain.try_from(a.value - b.value, v.max(0.0).sqrt())
+}
+
+pub fn mul_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain, String] {
+  let r = check_rho(rho)?
+  let da = b.value
+  let db = a.value
+  let v = (da * a.sigma) * (da * a.sigma) + (db * b.sigma) * (db * b.sigma) + 2.0 * r * da * db * a.sigma * b.sigma
+  Uncertain.try_from(a.value * b.value, v.max(0.0).sqrt())
+}
+
+pub fn div_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain, String] {
+  if b.value == 0.0 { return Err("division by zero") }
+  let r = check_rho(rho)?
+  let da = 1.0 / b.value
+  let db = -a.value / (b.value * b.value)
+  let v = (da * a.sigma) * (da * a.sigma) + (db * b.sigma) * (db * b.sigma) + 2.0 * r * da * db * a.sigma * b.sigma
+  Uncertain.try_from(a.value / b.value, v.max(0.0).sqrt())
+}
+
+// Inverse-variance weighted mean for independent measurements.
+pub fn weighted_mean(items: Array[Uncertain]) -> Result[Uncertain, String] {
+  if items.is_empty() { return Err("expected nonempty measurements") }
+  let mut w_sum = 0.0
+  let mut wx_sum = 0.0
+  for item in items {
+    if item.sigma <= 0.0 { return Err("weighted_mean requires positive uncertainties") }
+    let w = 1.0 / (item.sigma * item.sigma)
+    w_sum += w
+    wx_sum += w * item.value
+  }
+  Uncertain.try_from(wx_sum / w_sum, (1.0 / w_sum).sqrt())
+}
+
+// First-order independent error propagation using automatic differentiation.
+pub fn propagate(f: fn(Array[F64]) -> F64, inputs: Array[Uncertain]) -> Result[Uncertain, String] {
+  if inputs.is_empty() { return Err("expected nonempty inputs") }
+  let mut xs: Array[F64] = []
+  for item in inputs {
+    xs = xs.push(item.value)
+  }
+  let (val, grad) = xs.value_and_grad(f)?
+  let mut var_sum = 0.0
+  for i in 0..<inputs.len() {
+    let term = grad[i] * inputs[i].sigma
+    var_sum += term * term
+  }
+  Uncertain.try_from(val, var_sum.sqrt())
+}
+
+// Reproducible Monte Carlo propagation using SplitMix64 (std.random.normal).
+pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Array[Uncertain]) -> Result[Uncertain, String] {
+  if inputs.is_empty() { return Err("expected nonempty inputs") }
+  if samples < 2 || samples > 65536 { return Err("samples must be in 2..=65536") }
+  let mut draws: Array[Array[F64]] = []
+  for i in 0..<inputs.len() {
+    let item = inputs[i]
+    if item.sigma == 0.0 {
+      draws = draws.push((0..<samples).map(fn(k: Int) { item.value }).collect())
+    } else {
+      let stream_seed = seed ^ ((i + 1) * 2654435761)
+      draws = draws.push(random.normal(stream_seed, samples, item.value, item.sigma)?)
+    }
+  }
+  // Welford's update: no array of all outputs (push copies it every time),
+  // and no cancellation in sum-of-squares.
+  let columns = draws
+  let mut mean = 0.0
+  let mut m2 = 0.0
+  for k in 0..<samples {
+    let point = (0..<inputs.len()).map(fn(i: Int) { columns[i][k] }).collect()
+    let y = f(point)
+    let delta = y - mean
+    mean += delta / (k + 1).to_f64()
+    m2 += delta * (y - mean)
+  }
+  Uncertain.try_from(mean, (m2 / (samples - 1).to_f64()).sqrt())
+}

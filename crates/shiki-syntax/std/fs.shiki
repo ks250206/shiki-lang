@@ -34,6 +34,16 @@ pub async fn append_text(p: String, content: String) -> Result[Unit, String] eff
   await Fs.append_text(p, content)
 }
 
+// Overwrite a file atomically (ADR 0068). An existing file needs the modify
+// permission; creating a missing one also needs create on the same root.
+pub async fn replace_text(p: String, content: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.replace_text(p, content)
+}
+
+pub async fn replace_bytes(p: String, data: Array[Int]) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.replace_bytes(p, data)
+}
+
 pub async fn read_bytes(p: String) -> Result[Array[Int], String] effects { Async, FileSystem } {
   await Fs.read_bytes(p)
 }

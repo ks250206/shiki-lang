@@ -1,0 +1,511 @@
+module std.linalg
+
+// Dense row-major matrix with validated dimensions.
+pub struct Matrix {
+  rows: Int,
+  cols: Int,
+  data: Array[F64],
+  invariant rows > 0 && cols > 0 && data.len() == rows * cols
+}
+
+pub struct LuFactor {
+  pub l: Matrix,
+  pub u: Matrix,
+  pub pivots: Array[Int],
+  pub sign: F64,
+}
+
+pub struct QrFactor {
+  pub q: Matrix,
+  pub r: Matrix,
+}
+
+pub struct Eigen {
+  pub values: Array[F64],
+  pub vectors: Matrix,
+  pub iterations: Int,
+  invariant iterations >= 0
+}
+
+pub fn from_flat(rows: Int, cols: Int, data: Array[F64]) -> Result[Matrix, String] {
+  if rows <= 0 || cols <= 0 || rows * cols > 65536 || data.len() != rows * cols {
+    return Err("invalid matrix dimensions")
+  }
+  Matrix.try_from(rows, cols, data)
+}
+
+pub fn from_rows(rows: Array[Array[F64]]) -> Result[Matrix, String] {
+  if rows.is_empty() || rows[0].is_empty() { return Err("expected nonempty matrix") }
+  let r = rows.len()
+  let c = rows[0].len()
+  if r * c > 65536 { return Err("matrix exceeds 65536 elements") }
+  let mut flat: Array[F64] = []
+  for row in rows {
+    if row.len() != c { return Err("ragged matrix rows") }
+    for x in row { flat = flat.push(x) }
+  }
+  Matrix.try_from(r, c, flat)
+}
+
+pub fn zeros(rows: Int, cols: Int) -> Result[Matrix, String] {
+  if rows <= 0 || cols <= 0 || rows * cols > 65536 {
+    return Err("invalid matrix dimensions")
+  }
+  let mut data: Array[F64] = []
+  for _ in 0..<(rows * cols) { data = data.push(0.0) }
+  Matrix.try_from(rows, cols, data)
+}
+
+pub fn identity(n: Int) -> Result[Matrix, String] {
+  if n <= 0 || n * n > 65536 { return Err("invalid identity size") }
+  let mut data: Array[F64] = []
+  for i in 0..<n {
+    for j in 0..<n { data = data.push(if i == j { 1.0 } else { 0.0 }) }
+  }
+  Matrix.try_from(n, n, data)
+}
+
+pub fn diagonal(diag: Array[F64]) -> Result[Matrix, String] {
+  let n = diag.len()
+  if n == 0 || n * n > 65536 { return Err("invalid diagonal size") }
+  let mut data: Array[F64] = []
+  for i in 0..<n {
+    for j in 0..<n { data = data.push(if i == j { diag[i] } else { 0.0 }) }
+  }
+  Matrix.try_from(n, n, data)
+}
+
+impl Matrix {
+  pub fn row_count(self: Self) -> Int { self.rows }
+  pub fn col_count(self: Self) -> Int { self.cols }
+
+  pub fn get(self: Self, r: Int, c: Int) -> Option[F64] {
+    if r < 0 || r >= self.rows || c < 0 || c >= self.cols {
+      None
+    } else {
+      Some(self.data[r * self.cols + c])
+    }
+  }
+
+  pub fn to_rows(self: Self) -> Array[Array[F64]] {
+    let mut out: Array[Array[F64]] = []
+    for i in 0..<self.rows {
+      let mut row: Array[F64] = []
+      for j in 0..<self.cols {
+        row = row.push(self.data[i * self.cols + j])
+      }
+      out = out.push(row)
+    }
+    out
+  }
+
+  pub fn transpose(self: Self) -> Result[Self, String] {
+    let mut out: Array[F64] = []
+    for j in 0..<self.cols {
+      for i in 0..<self.rows {
+        out = out.push(self.data[i * self.cols + j])
+      }
+    }
+    Matrix.try_from(self.cols, self.rows, out)
+  }
+
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    if self.rows != other.rows || self.cols != other.cols {
+      return Err("matrix shape mismatch")
+    }
+    let mut out: Array[F64] = []
+    for i in 0..<self.data.len() { out = out.push(self.data[i] + other.data[i]) }
+    Matrix.try_from(self.rows, self.cols, out)
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    if self.rows != other.rows || self.cols != other.cols {
+      return Err("matrix shape mismatch")
+    }
+    let mut out: Array[F64] = []
+    for i in 0..<self.data.len() { out = out.push(self.data[i] - other.data[i]) }
+    Matrix.try_from(self.rows, self.cols, out)
+  }
+
+  pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
+    let mut out: Array[F64] = []
+    for x in self.data { out = out.push(x * factor) }
+    Matrix.try_from(self.rows, self.cols, out)
+  }
+
+  pub fn matmul(self: Self, other: Self) -> Result[Self, String] {
+    if self.cols != other.rows { return Err("inner matrix dimensions must match") }
+    let mut out: Array[F64] = []
+    for i in 0..<self.rows {
+      for j in 0..<other.cols {
+        let mut s = 0.0
+        for k in 0..<self.cols {
+          s += self.data[i * self.cols + k] * other.data[k * other.cols + j]
+        }
+        out = out.push(s)
+      }
+    }
+    Matrix.try_from(self.rows, other.cols, out)
+  }
+
+  pub fn mul_vec(self: Self, v: Array[F64]) -> Result[Array[F64], String] {
+    if self.cols != v.len() { return Err("matrix-vector dimension mismatch") }
+    let mut out: Array[F64] = []
+    for i in 0..<self.rows {
+      let mut s = 0.0
+      for j in 0..<self.cols { s += self.data[i * self.cols + j] * v[j] }
+      out = out.push(s)
+    }
+    Ok(out)
+  }
+
+  pub fn trace(self: Self) -> Result[F64, String] {
+    if self.rows != self.cols { return Err("trace requires a square matrix") }
+    let mut s = 0.0
+    for i in 0..<self.rows { s += self.data[i * self.cols + i] }
+    Ok(s)
+  }
+
+  pub fn frobenius_norm(self: Self) -> F64 {
+    let mut s = 0.0
+    for x in self.data { s += x * x }
+    s.sqrt()
+  }
+}
+
+// Partial-pivoting LU factorization (P * A = L * U).
+pub fn lu(a: Matrix) -> Result[LuFactor, String] {
+  if a.rows != a.cols { return Err("LU requires a square matrix") }
+  let n = a.rows
+  let mut u = a.data
+  // Singularity is judged relative to the matrix scale, so the result does
+  // not depend on the unit the entries are measured in.
+  let tiny = max_abs(a.data) * n.to_f64() * 1e-15
+  let mut l: Array[F64] = []
+  for i in 0..<n {
+    for j in 0..<n { l = l.push(if i == j { 1.0 } else { 0.0 }) }
+  }
+  let mut pivots: Array[Int] = []
+  for i in 0..<n { pivots = pivots.push(i) }
+  let mut sign = 1.0
+  for k in 0..<n {
+    let mut piv = k
+    let mut max_val = u[k * n + k].abs()
+    for i in (k + 1)..<n {
+      let v = u[i * n + k].abs()
+      if v > max_val {
+        max_val = v
+        piv = i
+      }
+    }
+    if max_val <= tiny || max_val == 0.0 { return Err("matrix is singular") }
+    if piv != k {
+      sign = -sign
+      let tp = pivots[k]
+      pivots[k] = pivots[piv]
+      pivots[piv] = tp
+      for j in 0..<n {
+        let tu = u[k * n + j]
+        u[k * n + j] = u[piv * n + j]
+        u[piv * n + j] = tu
+      }
+      for j in 0..<k {
+        let tl = l[k * n + j]
+        l[k * n + j] = l[piv * n + j]
+        l[piv * n + j] = tl
+      }
+    }
+    for i in (k + 1)..<n {
+      let factor = u[i * n + k] / u[k * n + k]
+      l[i * n + k] = factor
+      u[i * n + k] = 0.0
+      for j in (k + 1)..<n {
+        u[i * n + j] = u[i * n + j] - factor * u[k * n + j]
+      }
+    }
+  }
+  Ok(LuFactor {
+    l: Matrix.try_from(n, n, l)?,
+    u: Matrix.try_from(n, n, u)?,
+    pivots: pivots,
+    sign: sign,
+  })
+}
+
+pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
+  let n = f.l.rows
+  if f.l.cols != n || f.u.rows != n || f.u.cols != n || f.pivots.len() != n {
+    return Err("inconsistent LU factor dimensions")
+  }
+  for p in f.pivots {
+    if p < 0 || p >= n { return Err("LU pivot out of range") }
+  }
+  if b.len() != n { return Err("RHS length mismatch") }
+  let mut y: Array[F64] = []
+  for i in 0..<n {
+    let mut sum = b[f.pivots[i]]
+    for j in 0..<i { sum -= f.l.data[i * n + j] * y[j] }
+    y = y.push(sum)
+  }
+  let mut x: Array[F64] = []
+  for _ in 0..<n { x = x.push(0.0) }
+  let mut i = n - 1
+  while i >= 0 {
+    let mut sum = y[i]
+    for j in (i + 1)..<n { sum -= f.u.data[i * n + j] * x[j] }
+    let diag = f.u.data[i * n + i]
+    if diag == 0.0 { return Err("matrix is singular") }
+    x[i] = sum / diag
+    i -= 1
+  }
+  Ok(x)
+}
+
+pub fn solve(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
+  lu_solve(lu(a)?, b)
+}
+
+// The determinant of a singular square matrix is 0.0, not an error.
+pub fn det(a: Matrix) -> Result[F64, String] {
+  if a.rows != a.cols { return Err("det requires a square matrix") }
+  let f = match lu(a) {
+    Ok(f) => f,
+    Err(message) => {
+      if message == "matrix is singular" { return Ok(0.0) }
+      return Err(message)
+    },
+  }
+  let n = f.u.rows
+  let mut prod = f.sign
+  for i in 0..<n { prod = prod * f.u.data[i * n + i] }
+  Ok(prod)
+}
+
+pub fn inv(a: Matrix) -> Result[Matrix, String] {
+  let f = lu(a)?
+  let n = a.rows
+  let mut cols: Array[Array[F64]] = []
+  for j in 0..<n {
+    let mut e: Array[F64] = []
+    for i in 0..<n { e = e.push(if i == j { 1.0 } else { 0.0 }) }
+    cols = cols.push(lu_solve(f, e)?)
+  }
+  let mut data: Array[F64] = []
+  for i in 0..<n {
+    for j in 0..<n { data = data.push(cols[j][i]) }
+  }
+  Matrix.try_from(n, n, data)
+}
+
+// Cholesky factorization A = L * L^T for symmetric positive-definite matrices.
+pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
+  if a.rows != a.cols { return Err("Cholesky requires a square matrix") }
+  let n = a.rows
+  let mut l: Array[F64] = []
+  for _ in 0..<(n * n) { l = l.push(0.0) }
+  for i in 0..<n {
+    for j in 0..=i {
+      if !nearly_equal(a.data[i * n + j], a.data[j * n + i]) {
+        return Err("Cholesky requires a symmetric matrix")
+      }
+      let mut sum = a.data[i * n + j]
+      for k in 0..<j { sum -= l[i * n + k] * l[j * n + k] }
+      if i == j {
+        if sum <= 0.0 { return Err("matrix is not positive definite") }
+        l[i * n + j] = sum.sqrt()
+      } else {
+        l[i * n + j] = sum / l[j * n + j]
+      }
+    }
+  }
+  Matrix.try_from(n, n, l)
+}
+
+// Thin Householder QR factorization for m >= n matrices.
+pub fn qr(a: Matrix) -> Result[QrFactor, String] {
+  let m = a.rows
+  let n = a.cols
+  if m < n { return Err("QR requires rows >= cols") }
+  let mut r = a.data
+  let mut q_mat = identity(m)?.data
+  for k in 0..<n {
+    let mut norm2 = 0.0
+    for i in k..<m {
+      let v = r[i * n + k]
+      norm2 += v * v
+    }
+    let norm = norm2.sqrt()
+    if norm > 0.0 {
+      let sign = if r[k * n + k] >= 0.0 { 1.0 } else { -1.0 }
+      let u0 = r[k * n + k] + sign * norm
+      let mut v: Array[F64] = []
+      for _ in 0..<k { v = v.push(0.0) }
+      v = v.push(1.0)
+      let mut vnorm2 = 1.0
+      for i in (k + 1)..<m {
+        let vi = r[i * n + k] / u0
+        v = v.push(vi)
+        vnorm2 += vi * vi
+      }
+      let beta = 2.0 / vnorm2
+      for j in k..<n {
+        let mut dot = 0.0
+        for i in k..<m { dot += v[i] * r[i * n + j] }
+        for i in k..<m { r[i * n + j] = r[i * n + j] - beta * v[i] * dot }
+      }
+      for i in 0..<m {
+        let mut dot = 0.0
+        for j in k..<m { dot += q_mat[i * m + j] * v[j] }
+        for j in k..<m { q_mat[i * m + j] = q_mat[i * m + j] - beta * dot * v[j] }
+      }
+    }
+  }
+  let mut q_thin: Array[F64] = []
+  for i in 0..<m {
+    for j in 0..<n { q_thin = q_thin.push(q_mat[i * m + j]) }
+  }
+  let mut r_thin: Array[F64] = []
+  for i in 0..<n {
+    for j in 0..<n { r_thin = r_thin.push(r[i * n + j]) }
+  }
+  Ok(QrFactor {
+    q: Matrix.try_from(m, n, q_thin)?,
+    r: Matrix.try_from(n, n, r_thin)?,
+  })
+}
+
+pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
+  if a.rows != b.len() { return Err("RHS length mismatch") }
+  let f = qr(a)?
+  let qt = f.q.transpose()?
+  let rhs = qt.mul_vec(b)?
+  let n = a.cols
+  let tiny = max_abs(a.data) * a.rows.to_f64() * 1e-15
+  let mut x: Array[F64] = []
+  for _ in 0..<n { x = x.push(0.0) }
+  let mut i = n - 1
+  while i >= 0 {
+    let mut sum = rhs[i]
+    for j in (i + 1)..<n { sum -= f.r.data[i * n + j] * x[j] }
+    let diag = f.r.data[i * n + i]
+    if diag.abs() <= tiny || diag == 0.0 { return Err("rank-deficient matrix in least_squares") }
+    x[i] = sum / diag
+    i -= 1
+  }
+  Ok(x)
+}
+
+// Cyclic Jacobi eigenvalue decomposition for real symmetric matrices.
+// Eigenvalues are returned in descending order with matching eigenvector columns.
+pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String] {
+  if a.rows != a.cols { return Err("jacobi_eigen requires a square matrix") }
+  if max_iter < 1 || tol <= 0.0 { return Err("invalid Jacobi parameters") }
+  let n = a.rows
+  for i in 0..<n {
+    for j in (i + 1)..<n {
+      if !nearly_equal(a.data[i * n + j], a.data[j * n + i]) {
+        return Err("jacobi_eigen requires a symmetric matrix")
+      }
+    }
+  }
+  let mut d = a.data
+  let mut v = identity(n)?.data
+  let mut used = 0
+  for iter in 1..=max_iter {
+    used = iter
+    let mut p = 0
+    let mut q = 1
+    let mut max_off = 0.0
+    for i in 0..<n {
+      for j in (i + 1)..<n {
+        let val = d[i * n + j].abs()
+        if val > max_off {
+          max_off = val
+          p = i
+          q = j
+        }
+      }
+    }
+    if max_off <= tol { break }
+    let app = d[p * n + p]
+    let aqq = d[q * n + q]
+    let apq = d[p * n + q]
+    let tau = (aqq - app) / (2.0 * apq)
+    let t = if tau >= 0.0 {
+      1.0 / (tau + (1.0 + tau * tau).sqrt())
+    } else {
+      -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+    }
+    let c = 1.0 / (1.0 + t * t).sqrt()
+    let s = t * c
+    for i in 0..<n {
+      if i != p && i != q {
+        let dip = d[i * n + p]
+        let diq = d[i * n + q]
+        let nip = c * dip - s * diq
+        let niq = s * dip + c * diq
+        d[i * n + p] = nip
+        d[p * n + i] = nip
+        d[i * n + q] = niq
+        d[q * n + i] = niq
+      }
+    }
+    d[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
+    d[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
+    d[p * n + q] = 0.0
+    d[q * n + p] = 0.0
+    for i in 0..<n {
+      let vip = v[i * n + p]
+      let viq = v[i * n + q]
+      v[i * n + p] = c * vip - s * viq
+      v[i * n + q] = s * vip + c * viq
+    }
+  }
+  // Running out of iterations is an error, not a finished decomposition.
+  if off_diagonal_max(d, n) > tol {
+    return Err("jacobi_eigen did not converge within max_iter")
+  }
+  let mut vals: Array[F64] = []
+  let mut order: Array[Int] = []
+  for i in 0..<n {
+    vals = vals.push(d[i * n + i])
+    order = order.push(i)
+  }
+  // Sort eigenvalues descending.
+  for i in 0..<n {
+    let mut best = i
+    for j in (i + 1)..<n {
+      if vals[order[j]] > vals[order[best]] { best = j }
+    }
+    let tmp = order[i]
+    order[i] = order[best]
+    order[best] = tmp
+  }
+  let mut sorted_vals: Array[F64] = []
+  for i in 0..<n { sorted_vals = sorted_vals.push(vals[order[i]]) }
+  let mut sorted_vecs: Array[F64] = []
+  for r in 0..<n {
+    for c in 0..<n { sorted_vecs = sorted_vecs.push(v[r * n + order[c]]) }
+  }
+  Eigen.try_from(sorted_vals, Matrix.try_from(n, n, sorted_vecs)?, used)
+}
+
+fn max_abs(xs: Array[F64]) -> F64 {
+  let mut m = 0.0
+  for x in xs { m = m.max(x.abs()) }
+  m
+}
+
+// Symmetry check that scales with the entries (relative 1e-10, absolute
+// 1e-300 near zero).
+fn nearly_equal(a: F64, b: F64) -> Bool {
+  (a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1e-290)
+}
+
+fn off_diagonal_max(d: Array[F64], n: Int) -> F64 {
+  let mut m = 0.0
+  for i in 0..<n {
+    for j in (i + 1)..<n { m = m.max(d[i * n + j].abs()) }
+  }
+  m
+}

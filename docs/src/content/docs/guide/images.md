@@ -40,7 +40,7 @@ PNG は全画素の一致、不可逆圧縮の JPEG は寸法を確認してい�
 
 ## 座標、色、形状
 
-- `crop(image, x, y, width, height)` の原点は左上です。画像からはみ出すと `Err` です。`resize` は最近傍を選びます。
+- `crop(image, x, y, width, height)` の原点は左上です。画像からはみ出すと `Err` です。新しいコードでは ADR 0067 に沿った名前付き構造体 `img.crop_rect(image.CropRect { x: 0, y: 0, width: 2, height: 1 })?` とメソッド形式（`img.resize(w, h)?`、`img.to_gray()?`、`img.to_png()?`、`img.to_jpeg()?`）を推奨します。`resize` は最近傍を選びます。
 - `gray` は 0.2126 R + 0.7152 G + 0.0722 B を丸めて RGB に入れます。例では赤が 54、緑が 182 です。
 - `convolve` は 3 行 3 列のカーネルを縦横に反転して適用し、画像の外側を 0 とします。結果は四捨五入して 0〜255 に制限します。例の中央だけが 1 のカーネルは元の色を保ちます。
 - `normalized` は**高さ、幅**を検査してから、値を 255 で割ります。テンソルは高さ、幅、チャンネルの順です。[学習](../neural/) に渡す前の処理に使います。
@@ -78,12 +78,12 @@ NCHW は枚数・チャンネル数・高さ・幅、NHWC は枚数・高さ・�
 
 ## ファイルを読む
 
-CLI では入力を `photos` に置き、書き込み先を分けます。
+CLI では入力を `photos` に置き、書き込み先を `thumbnails` に分けます。許可するルートは両方を含む現在のディレクトリです。
 
 ```sh
 mkdir thumbnails
-echo '{"read_root":"photos","create_root":"thumbnails"}' > images-policy.json
-./shiki run examples/thumbnail.shiki --policy images-policy.json -- sample.jpg small.png
+echo '{"files":{"root":".","allow":["read","create"]}}' > images-policy.json
+./shiki run examples/thumbnail.shiki --policy images-policy.json -- photos/sample.jpg thumbnails/small.png
 ```
 
 `Fs.read_bytes` と `Fs.write_bytes` は Async と FileSystem を要求します。保存するのは 32 × 32 のグレースケール PNG です。既存ファイルは上書きしません。

@@ -28,3 +28,14 @@ pub fn sample[T](seed: Int, values: Array[T], count: Int) -> Result[Array[T], St
 pub fn shuffle[T](seed: Int, values: Array[T]) -> Result[Array[T], String] {
   sample(seed, values, values.len())
 }
+
+// Named half-open integer range [low, high) (low inclusive, high exclusive; requires low < high).
+// Uses SplitMix64 with any 64-bit `seed` (ADR 0059); not suitable for cryptographic use.
+pub struct IntRange {
+  pub low: Int,
+  pub high: Int,
+}
+
+pub fn integers_in(seed: Int, count: Int, range: IntRange) -> Result[Array[Int], String] {
+  integers(seed, count, range.low, range.high)
+}

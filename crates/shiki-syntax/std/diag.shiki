@@ -1,0 +1,235 @@
+module std.diag
+
+import std.text
+
+// Pure source-span tracking and compiler/linter-style diagnostic snippet renderer.
+// Offsets are Unicode character indices into the source string.
+
+pub struct Span {
+  pub start: Int,
+  pub end: Int,
+  invariant start >= 0 && end >= start
+}
+
+pub struct Location {
+  pub line: Int,
+  pub col: Int,
+  invariant line >= 1 && col >= 1
+}
+
+pub enum Severity {
+  Error,
+  Warning,
+  Note,
+}
+
+pub struct Diagnostic {
+  pub severity: Severity,
+  pub code: Option[String],
+  pub message: String,
+  pub filename: String,
+  pub span: Span,
+  pub label: Option[String],
+  pub help: Option[String],
+}
+
+pub fn span(start: Int, end: Int) -> Result[Span, String] {
+  Span.try_from(start, end)
+}
+
+pub fn error(message: String, filename: String, s: Span) -> Diagnostic {
+  Diagnostic {
+    severity: Error,
+    code: None,
+    message: message,
+    filename: filename,
+    span: s,
+    label: None,
+    help: None,
+  }
+}
+
+pub fn warning(message: String, filename: String, s: Span) -> Diagnostic {
+  Diagnostic {
+    severity: Warning,
+    code: None,
+    message: message,
+    filename: filename,
+    span: s,
+    label: None,
+    help: None,
+  }
+}
+
+pub fn note(message: String, filename: String, s: Span) -> Diagnostic {
+  Diagnostic {
+    severity: Note,
+    code: None,
+    message: message,
+    filename: filename,
+    span: s,
+    label: None,
+    help: None,
+  }
+}
+
+impl Diagnostic {
+  pub fn with_code(self: Self, code: String) -> Self {
+    Diagnostic {
+      severity: self.severity,
+      code: Some(code),
+      message: self.message,
+      filename: self.filename,
+      span: self.span,
+      label: self.label,
+      help: self.help,
+    }
+  }
+
+  pub fn with_label(self: Self, label: String) -> Self {
+    Diagnostic {
+      severity: self.severity,
+      code: self.code,
+      message: self.message,
+      filename: self.filename,
+      span: self.span,
+      label: Some(label),
+      help: self.help,
+    }
+  }
+
+  pub fn with_help(self: Self, help: String) -> Self {
+    Diagnostic {
+      severity: self.severity,
+      code: self.code,
+      message: self.message,
+      filename: self.filename,
+      span: self.span,
+      label: self.label,
+      help: Some(help),
+    }
+  }
+}
+
+impl Span {
+  pub fn len(self: Self) -> Int { self.end - self.start }
+  pub fn is_empty(self: Self) -> Bool { self.start == self.end }
+
+  pub fn merge(self: Self, other: Self) -> Span {
+    let lo = if self.start < other.start { self.start } else { other.start }
+    let hi = if self.end > other.end { self.end } else { other.end }
+    Span.try_from(lo, hi).unwrap()
+  }
+
+  pub fn slice(self: Self, source: String) -> Option[String] {
+    if self.end > source.len() { return None }
+    source.substring(self.start, self.end)
+  }
+}
+
+// Compute 1-based (line, col) for a character offset in `source`.
+pub fn line_col(source: String, offset: Int) -> Result[Location, String] {
+  let cs = source.chars().collect()
+  if offset < 0 || offset > cs.len() {
+    return Err("span offset out of bounds for source length " + cs.len().to_string())
+  }
+  let mut line = 1
+  let mut col = 1
+  for i in 0..<offset {
+    if cs[i] == '\n' {
+      line += 1
+      col = 1
+    } else {
+      col += 1
+    }
+  }
+  Location.try_from(line, col)
+}
+
+fn severity_name(sev: Severity) -> String {
+  match sev {
+    Error => "error",
+    Warning => "warning",
+    Note => "note",
+  }
+}
+
+fn line_text(source: String, target_line: Int) -> String {
+  let lines = source.split("\n")
+  if target_line < 1 || target_line > lines.len() { return "" }
+  let raw = lines[target_line - 1]
+  if raw.ends_with("\r") { raw.substring(0, raw.len() - 1).unwrap_or("") } else { raw }
+}
+
+// Build caret underline prefix preserving tabs and East Asian display widths.
+fn build_underline_prefix(src_line: String, start_col_0: Int) -> String {
+  let cs = src_line.chars().collect()
+  let mut prefix = ""
+  let limit = start_col_0.min(cs.len())
+  for i in 0..<limit {
+    let c = cs[i]
+    if c == '\t' {
+      prefix = prefix + "\t"
+    } else {
+      let w = text.display_width(c.to_string()).max(1)
+      prefix = prefix + " ".repeat(w)
+    }
+  }
+  if start_col_0 > cs.len() {
+    prefix = prefix + " ".repeat(start_col_0 - cs.len())
+  }
+  prefix
+}
+
+fn build_caret_width(src_line: String, start_col_0: Int, end_col_0: Int) -> Int {
+  let cs = src_line.chars().collect()
+  if end_col_0 <= start_col_0 || start_col_0 >= cs.len() { return 1 }
+  let hi = end_col_0.min(cs.len())
+  let mut w = 0
+  for i in start_col_0..<hi {
+    let c = cs[i]
+    w += if c == '\t' { 1 } else { text.display_width(c.to_string()).max(1) }
+  }
+  w.max(1)
+}
+
+// Render a human-readable diagnostic snippet with line numbers and aligned caret underline.
+pub fn render(source: String, diag: Diagnostic) -> Result[String, String] {
+  let start_loc = line_col(source, diag.span.start)?
+  let end_loc = line_col(source, diag.span.end)?
+  let sev = severity_name(diag.severity)
+  let header_prefix = match diag.code {
+    Some(c) => sev + "[" + c + "]",
+    None => sev,
+  }
+  let header = header_prefix + ": " + diag.message
+  let num_str = start_loc.line.to_string()
+  let gutter = " ".repeat(num_str.len())
+  let loc_line = gutter + "--> " + diag.filename + ":" + start_loc.line.to_string() + ":" + start_loc.col.to_string()
+  let src_line = line_text(source, start_loc.line)
+  let start_col_0 = start_loc.col - 1
+  let end_col_0 = if end_loc.line == start_loc.line {
+    end_loc.col - 1
+  } else {
+    src_line.len()
+  }
+  let prefix = build_underline_prefix(src_line, start_col_0)
+  let caret_len = build_caret_width(src_line, start_col_0, end_col_0)
+  let label_suffix = match diag.label {
+    Some(lbl) => " " + lbl,
+    None => "",
+  }
+  let underline = prefix + "^".repeat(caret_len) + label_suffix
+  let mut out = [
+    header,
+    loc_line,
+    gutter + " |",
+    num_str + " | " + src_line,
+    gutter + " | " + underline,
+  ]
+  match diag.help {
+    Some(h) => { out = out.push(gutter + " = help: " + h) },
+    None => (),
+  }
+  Ok(out.join("\n"))
+}

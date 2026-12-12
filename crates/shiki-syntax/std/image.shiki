@@ -152,3 +152,28 @@ pub fn to_nhwc(x: nn.Batch) -> Result[NHWC, String] {
 pub fn nchw(images: Array[Image], grayscale: Bool, limit: Int) -> Result[nn.Batch, String] {
   to_nchw(nhwc(images, grayscale, limit)?, limit)
 }
+
+// Named crop rectangle (ADR 0067): top-left origin `(x, y)` and dimensions `(width, height)` in pixels.
+pub struct CropRect {
+  pub x: Int,
+  pub y: Int,
+  pub width: Int,
+  pub height: Int,
+}
+
+impl Image {
+  pub fn to_png(self: Self) -> Result[Array[Int], String] { png(self) }
+  pub fn to_jpeg(self: Self) -> Result[Array[Int], String] { jpeg(self) }
+  pub fn crop_rect(self: Self, rect: CropRect) -> Result[Self, String] { crop(self, rect.x, rect.y, rect.width, rect.height) }
+  pub fn resize(self: Self, width: Int, height: Int) -> Result[Self, String] { resize(self, width, height) }
+  pub fn to_gray(self: Self) -> Result[Self, String] { gray(self) }
+  pub fn to_gray1(self: Self) -> Result[GrayImage, String] { gray1(self) }
+  pub fn convolve(self: Self, kernel: Array[F64]) -> Result[Self, String] { convolve(self, kernel) }
+  pub fn flip_horizontal(self: Self) -> Result[Self, String] { flip_horizontal(self) }
+  pub fn flip_vertical(self: Self) -> Result[Self, String] { flip_vertical(self) }
+  pub fn rotate90(self: Self) -> Result[Self, String] { rotate90(self) }
+}
+
+impl NHWC {
+  pub fn to_nchw(self: Self, limit: Int) -> Result[nn.Batch, String] { to_nchw(self, limit) }
+}

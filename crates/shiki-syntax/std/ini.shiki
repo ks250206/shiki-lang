@@ -1,0 +1,287 @@
+module std.ini
+
+// Pure INI / .cfg configuration file parser and serializer.
+// Supports [section] headers, root ("" section) keys, key = value or key : value,
+// ';' and '#' comments, quoted values with escapes, UTF-8 BOM, and safe round-trip serialization.
+
+pub struct IniDoc {
+  entries: Array[(String, Array[(String, String)])],
+}
+
+pub fn empty() -> IniDoc {
+  IniDoc { entries: [] }
+}
+
+fn valid_ini_section(name: String) -> Bool {
+  if name.is_empty() { return true }
+  if name != name.trim() { return false }
+  !name.contains("]") && !name.contains("\n") && !name.contains("\r")
+}
+
+fn valid_ini_key(key: String) -> Bool {
+  if key.is_empty() || key != key.trim() { return false }
+  if key.contains("=") || key.contains(":") || key.contains("\n") || key.contains("\r") {
+    return false
+  }
+  if key.starts_with("[") || key.starts_with(";") || key.starts_with("#") {
+    return false
+  }
+  true
+}
+
+// Single-pass left-to-right escape decoder for double-quoted INI values.
+fn unquote_value(raw: String) -> Result[String, String] {
+  let s = raw.trim()
+  if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+    let cs = s.chars().collect()
+    let mut out = ""
+    let mut i = 1
+    while i < cs.len() - 1 {
+      let c = cs[i]
+      if c == '\\' {
+        if i + 1 >= cs.len() - 1 { return Err("unterminated escape sequence in INI value") }
+        let esc = cs[i + 1]
+        if esc == '\\' { out = out + "\\" }
+        else if esc == '"' { out = out + "\"" }
+        else if esc == 'n' { out = out + "\n" }
+        else if esc == 'r' { out = out + "\r" }
+        else if esc == 't' { out = out + "\t" }
+        else { out = out + "\\" + esc.to_string() }
+        i += 2
+      } else {
+        out = out + c.to_string()
+        i += 1
+      }
+    }
+    return Ok(out)
+  }
+  if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+    return Ok(s.substring(1, s.len() - 1).unwrap_or(""))
+  }
+  Ok(s)
+}
+
+fn strip_inline_comment(raw: String) -> String {
+  let cs = raw.chars().collect()
+  let mut in_single = false
+  let mut in_double = false
+  let mut i = 0
+  while i < cs.len() {
+    let c = cs[i]
+    if in_double {
+      if c == '\\' {
+        i += 2
+        continue
+      }
+      if c == '"' { in_double = false }
+    } else if in_single {
+      if c == '\'' { in_single = false }
+    } else {
+      if c == '"' {
+        in_double = true
+      } else if c == '\'' {
+        in_single = true
+      } else if c == ';' || c == '#' {
+        if i == 0 || cs[i - 1] == ' ' || cs[i - 1] == '\t' {
+          return raw.substring(0, i).unwrap_or("").trim()
+        }
+      }
+    }
+    i += 1
+  }
+  raw.trim()
+}
+
+fn upsert_kv(kvs: Array[(String, String)], key: String, val: String) -> Array[(String, String)] {
+  let mut out: Array[(String, String)] = []
+  let mut found = false
+  for pair in kvs {
+    if pair.0 == key {
+      found = true
+      out = out.push((key, val))
+    } else {
+      out = out.push(pair)
+    }
+  }
+  if !found { out = out.push((key, val)) }
+  out
+}
+
+fn upsert_entry(entries: Array[(String, Array[(String, String)])], section: String, key: String, val: String) -> Array[(String, Array[(String, String)])] {
+  let mut out: Array[(String, Array[(String, String)])] = []
+  let mut found_sec = false
+  for sec in entries {
+    if sec.0 == section {
+      found_sec = true
+      out = out.push((sec.0, upsert_kv(sec.1, key, val)))
+    } else {
+      out = out.push(sec)
+    }
+  }
+  if !found_sec {
+    out = out.push((section, [(key, val)]))
+  }
+  out
+}
+
+fn merge_section_batch(entries: Array[(String, Array[(String, String)])], section: String, batch: Array[(String, String)], create_if_empty: Bool) -> Array[(String, Array[(String, String)])] {
+  if batch.is_empty() && !create_if_empty { return entries }
+  let mut out: Array[(String, Array[(String, String)])] = []
+  let mut found = false
+  for sec in entries {
+    if sec.0 == section {
+      found = true
+      let mut merged = sec.1
+      for pair in batch {
+        merged = upsert_kv(merged, pair.0, pair.1)
+      }
+      out = out.push((sec.0, merged))
+    } else {
+      out = out.push(sec)
+    }
+  }
+  if !found {
+    // Deduplicate keys within batch (last wins) while preserving first-seen order.
+    let mut deduped: Array[(String, String)] = []
+    for pair in batch {
+      deduped = upsert_kv(deduped, pair.0, pair.1)
+    }
+    out = out.push((section, deduped))
+  }
+  out
+}
+
+pub fn parse(text: String) -> Result[IniDoc, String] {
+  if text.byte_len() > 262144 { return Err("INI input exceeds 256 KiB") }
+  let src = if text.starts_with("\u{FEFF}") { text.substring(1, text.len()).unwrap_or("") } else { text }
+  let mut entries: Array[(String, Array[(String, String)])] = []
+  let mut current_section = ""
+  let mut current_explicit = false
+  let mut current_kvs: Array[(String, String)] = []
+  let mut line_no = 0
+  for raw_line in src.lines() {
+    line_no += 1
+    let line = raw_line.trim()
+    if line.is_empty() || line.starts_with(";") || line.starts_with("#") {
+      continue
+    }
+    if line.starts_with("[") {
+      let close = line.find("]").ok_or("unterminated section header at line " + line_no.to_string())?
+      let name = line.substring(1, close).unwrap_or("").trim()
+      if name.is_empty() { return Err("empty section name at line " + line_no.to_string()) }
+      let tail = strip_inline_comment(line.substring(close + 1, line.len()).unwrap_or(""))
+      if !tail.is_empty() { return Err("unexpected trailing text after section header at line " + line_no.to_string()) }
+      entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
+      current_section = name
+      current_explicit = true
+      current_kvs = []
+      continue
+    }
+    let eq_opt = line.find("=")
+    let colon_opt = line.find(":")
+    let sep = match (eq_opt, colon_opt) {
+      (Some(a), Some(b)) => if a < b { a } else { b },
+      (Some(a), None) => a,
+      (None, Some(b)) => b,
+      (None, None) => return Err("expected key=value at line " + line_no.to_string()),
+    }
+    let key = line.substring(0, sep).unwrap_or("").trim()
+    if key.is_empty() { return Err("empty key at line " + line_no.to_string()) }
+    let raw_val = strip_inline_comment(line.substring(sep + 1, line.len()).unwrap_or(""))
+    let val = unquote_value(raw_val)?
+    current_kvs = current_kvs.push((key, val))
+  }
+  entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
+  Ok(IniDoc { entries: entries })
+}
+
+fn format_ini_value(v: String) -> String {
+  let needs_quote = v.contains("\\") || v.contains("\"") || v.contains("'") || v.contains("\n") || v.contains("\r") || v.contains("\t") || v.contains(";") || v.contains("#") || v.starts_with(" ") || v.ends_with(" ")
+  if needs_quote {
+    let esc = v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return "\"" + esc + "\""
+  }
+  v
+}
+
+impl IniDoc {
+  pub fn sections(self: Self) -> Array[String] {
+    let mut out: Array[String] = []
+    for sec in self.entries {
+      out = out.push(sec.0)
+    }
+    out
+  }
+
+  pub fn section(self: Self, name: String) -> Option[Array[(String, String)]] {
+    for sec in self.entries {
+      if sec.0 == name { return Some(sec.1) }
+    }
+    None
+  }
+
+  pub fn get(self: Self, section: String, key: String) -> Option[String] {
+    match self.section(section) {
+      Some(kvs) => {
+        for pair in kvs {
+          if pair.0 == key { return Some(pair.1) }
+        }
+        None
+      }
+      None => None,
+    }
+  }
+
+  pub fn get_int(self: Self, section: String, key: String) -> Result[Option[Int], String] {
+    match self.get(section, key) {
+      None => Ok(None),
+      Some(s) => Ok(Some(s.to_int().ok_or("INI value for '" + key + "' is not an integer")?)),
+    }
+  }
+
+  pub fn get_bool(self: Self, section: String, key: String) -> Result[Option[Bool], String] {
+    match self.get(section, key) {
+      None => Ok(None),
+      Some(s) => {
+        let low = s.to_lower()
+        if low == "true" || low == "yes" || low == "1" || low == "on" { return Ok(Some(true)) }
+        if low == "false" || low == "no" || low == "0" || low == "off" { return Ok(Some(false)) }
+        Err("INI value for '" + key + "' is not a boolean")
+      }
+    }
+  }
+
+  pub fn set(self: Self, section: String, key: String, value: String) -> Result[Self, String] {
+    if !valid_ini_section(section) {
+      return Err("invalid INI section name: " + section)
+    }
+    if !valid_ini_key(key) {
+      return Err("invalid INI key name: " + key)
+    }
+    Ok(IniDoc { entries: upsert_entry(self.entries, section, key, value) })
+  }
+
+  // Always emits the root ("") section first so root keys round-trip reliably.
+  pub fn to_string(self: Self) -> String {
+    let mut blocks: Array[String] = []
+    for sec in self.entries {
+      if sec.0.is_empty() && !sec.1.is_empty() {
+        let mut lines: Array[String] = []
+        for pair in sec.1 {
+          lines = lines.push(pair.0 + " = " + format_ini_value(pair.1))
+        }
+        blocks = blocks.push(lines.join("\n"))
+      }
+    }
+    for sec in self.entries {
+      if !sec.0.is_empty() {
+        let mut lines: Array[String] = ["[" + sec.0 + "]"]
+        for pair in sec.1 {
+          lines = lines.push(pair.0 + " = " + format_ini_value(pair.1))
+        }
+        blocks = blocks.push(lines.join("\n"))
+      }
+    }
+    blocks.join("\n\n")
+  }
+}

@@ -24,7 +24,7 @@ description: 12 種類の組み込みエフェクトを型検査と実行権限�
 | `Clock` | `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` | 追加指定は不要 |
 | `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |
 | `Environment` | `Env.get`、`Env.list` | `environment` に変数名を列挙 |
-| `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove` | [読み取りの read_root、作成の create_root、変更の modify_root](../../guide/files/) |
+| `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove` | [`files` の `root` と許可（`read`・`create`・`modify`）](../../guide/files/) |
 | `Network` | `Http.get`、`Https.get`、`Http.serve_once` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen` |
 | `Database` | `Sql.query_params`、`Sql.transaction_params` | インメモリの `sqlite` または [永続データベースの database](../../guide/database/) |
 | `Process` | `Process.run`、`Process.spawn` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定 |
