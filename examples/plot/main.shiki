@@ -1,0 +1,10 @@
+import chart
+import std.plot as plot
+
+fn render() -> Result[String, String] {
+  plot.show("電流と電圧の関係", chart.panels()?)
+}
+
+fn main() effects { Console } {
+  println(render().unwrap_or("invalid chart"))
+}

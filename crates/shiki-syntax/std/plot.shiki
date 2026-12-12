@@ -1,0 +1,219 @@
+module std.plot
+
+pub struct Series {
+  name: String,
+  kind: String,
+  x: Array[F64],
+  y: Array[F64],
+  x_unit: String,
+  y_unit: String,
+}
+
+fn series(kind: String, name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
+  Series { name: name, kind: kind, x: x.1, y: y.1, x_unit: x.0, y_unit: y.0 }
+}
+
+pub fn line(name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
+  series("line", name, x, y)
+}
+
+pub fn scatter(name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
+  series("scatter", name, x, y)
+}
+
+pub fn bar(name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
+  series("bar", name, x, y)
+}
+
+pub fn histogram(name: String, data: (String, Array[F64]), bins: Int) -> Result[Series, String] {
+  let values = data.1
+  if bins < 1 || bins > 32 || values.is_empty() || values.len() > 65536 {
+    return Err("expected 1..32 bins and 1..65536 samples")
+  }
+  let mut lo = values[0]
+  let mut hi = values[0]
+  for v in values {
+    if !v.is_finite() {
+      return Err("non-finite sample")
+    }
+    if v < lo { lo = v }
+    if v > hi { hi = v }
+  }
+  let width = (hi - lo) / bins.to_f64()
+  if width <= 0.0 || !width.is_finite() {
+    return Err("expected a finite positive bin width")
+  }
+  let start = lo
+  let centers = (0..<bins).map(fn(i: Int) { start + (i.to_f64() + 0.5) * width }).collect()
+  let mut counts = (0..<bins).map(fn(i: Int) { 0.0 }).collect()
+  for v in values {
+    let mut i = 0
+    while i < bins - 1 && v >= lo + (i + 1).to_f64() * width { i += 1 }
+    counts[i] += 1.0
+  }
+  Ok(series("histogram", name, (data.0, centers), ("", counts)))
+}
+
+pub struct Axis {
+  pub label: String,
+  pub low: F64,
+  pub high: F64,
+  pub intervals: Int,
+}
+
+pub struct Panel {
+  x: Axis,
+  y: Axis,
+  series: Array[Series],
+}
+
+struct Figure {
+  shiki_plot: Int,
+  title: String,
+  panels: Array[Panel],
+}
+
+fn with_unit(a: Axis, unit: String) -> Axis {
+  let suffix = if unit.is_empty() { "" } else { " (" + unit + ")" }
+  Axis { label: a.label + suffix, low: a.low, high: a.high, intervals: a.intervals }
+}
+
+pub fn panel(x: Axis, y: Axis, data: Array[Series]) -> Result[Panel, String] {
+  if !valid(x) || !valid(y) || data.len() < 1 || data.len() > 3 {
+    return Err("expected valid axes and one to three series")
+  }
+  let first = data[0]
+  for s in data {
+    if s.x_unit != first.x_unit || s.y_unit != first.y_unit {
+      return Err("incompatible axis units")
+    }
+    if s.x.len() != s.y.len() || s.x.is_empty() || s.x.len() > 200 {
+      return Err("expected 1 to 200 paired coordinates")
+    }
+    if s.name.len() > 64 || s.x_unit.len() > 80 || s.y_unit.len() > 80 {
+      return Err("series label too long")
+    }
+    if (s.kind == "bar" || s.kind == "histogram") && (y.low > 0.0 || y.high < 0.0) {
+      return Err("bar axis must contain zero")
+    }
+    for i in 0..<s.x.len() {
+      if !s.x[i].is_finite() || !s.y[i].is_finite() || s.x[i] < x.low || s.x[i] > x.high || s.y[i] < y.low || s.y[i] > y.high {
+        return Err("coordinate outside axis limits")
+      }
+    }
+  }
+  Ok(Panel { x: with_unit(x, first.x_unit), y: with_unit(y, first.y_unit), series: data })
+}
+
+fn figure(title: String, panels: Array[Panel]) -> Result[Figure, String] {
+  if title.len() > 128 || panels.is_empty() || panels.len() > 4 {
+    return Err("expected a short title and one to four panels")
+  }
+  Ok(Figure { shiki_plot: 1, title: title, panels: panels })
+}
+
+pub fn show(title: String, panels: Array[Panel]) -> Result[String, String] {
+  Json.encode(figure(title, panels)?)
+}
+
+fn label(s: String) -> String {
+  s.split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;")
+}
+
+fn number(x: F64) -> String {
+  x.to_fixed(3).unwrap_or("?")
+}
+
+fn valid(a: Axis) -> Bool {
+  a.label.len() <= 80 && a.low.is_finite() && a.high.is_finite() && a.low < a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
+}
+
+fn position(a: Axis, value: F64) -> F64 {
+  (value - a.low) / (a.high - a.low)
+}
+
+fn ticks(a: Axis, vertical: Bool) -> String {
+  (0..=a.intervals).map(fn(i: Int) {
+      let u = i.to_f64() / a.intervals.to_f64()
+      let digits = if a.high - a.low < 0.1 { 3 } else { 1 }
+      let t = (a.low + (a.high - a.low) * u).to_fixed(digits).unwrap_or("?")
+      if vertical {
+        let k = 244.0 - 186.0 * u
+        let y = number(k)
+        "<path d='M78 " + y + "H770' stroke='#dedfdc'/><text x='58' y='" + number(k + 5.0) + "' text-anchor='end'>" + t + "</text>"
+      } else {
+        let x = number(94.0 + 652.0 * u)
+        "<text x='" + x + "' y='270' text-anchor='middle'>" + t + "</text>"
+      }
+    }).collect().join("")
+}
+
+fn render(p: Panel, index: Int) -> Result[String, String] {
+  if !valid(p.x) || !valid(p.y) || p.series.len() < 1 || p.series.len() > 3 {
+    return Err("expected valid axes and one to three series")
+  }
+  let palette = ["#137578", "#c64a23", "#25364b"]
+  let count = p.series.iter().filter(fn(s: Series) { (s.kind == "bar" || s.kind == "histogram") }).count()
+  let mut bar_index = 0
+  let mut svg = "<g transform='translate(0 " + (70 + index * 310).to_string() + ")'>"
+  svg = svg + "<text x='32' y='27' font-size='17' font-weight='700'>" + label(p.y.label) + "</text>"
+  svg = svg + ticks(p.y, true) + ticks(p.x, false)
+  svg = svg + "<text x='420' y='296' text-anchor='middle'>" + label(p.x.label) + "</text>"
+  for (j, s) in p.series.iter().enumerate() {
+    if s.x.is_empty() || s.x.len() != s.y.len() || s.x.len() > 200 {
+      return Err("expected 1 to 200 paired coordinates")
+    }
+    if (s.kind == "bar" || s.kind == "histogram") && (p.y.low > 0.0 || p.y.high < 0.0) {
+      return Err("bar axis must contain zero")
+    }
+    let color = palette[j]
+    let id = index.to_string() + "-" + j.to_string()
+    let anchor = (389 + j * 132).to_string()
+    svg = svg + "<g class='legend' data-key='" + id + "' transform='translate(" + anchor + " 22)' fill='" + color + "'><circle r='5'/><text x='12' y='5' font-weight='600'>" + label(s.name) + "</text></g>"
+    let mut points: Array[String] = []
+    let mut marks: Array[String] = []
+    for i in 0..<s.x.len() {
+      let x = position(p.x, s.x[i])
+      let y = position(p.y, s.y[i])
+      if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 {
+        return Err("coordinate outside axis limits")
+      }
+      let px = 94.0 + 652.0 * x
+      let py = 244.0 - 186.0 * y
+      let title = "<title>" + label(s.name) + "  ·  " + number(s.x[i]) + "  /  " + number(s.y[i]) + "</title>"
+      if (s.kind == "bar" || s.kind == "histogram") {
+        let base = 244.0 - 186.0 * position(p.y, 0.0)
+        let step = if s.kind == "histogram" && s.x.len() > 1 {
+          652.0 * (s.x[1] - s.x[0]) / (p.x.high - p.x.low)
+        } else { 16.0 }
+        let width = if step > 1.0 { step - 1.0 } else { step }
+        let left = px + (bar_index.to_f64() - count.to_f64() / 2.0) * step
+        let top = if py < base { py } else { base }
+        marks = marks.push("<rect x='" + number(left) + "' y='" + number(top) + "' width='" + number(width) + "' rx='2' height='" + number((py - base).abs()) + "'>" + title + "</rect>")
+      } else {
+        points = points.push(number(px) + "," + number(py))
+        let radius = if s.kind == "line" { "3.5" } else { "5.5" }
+        marks = marks.push("<circle cx='" + number(px) + "' cy='" + number(py) + "' r='" + radius + "' stroke='white' stroke-width='1.2'>" + title + "</circle>")
+      }
+    }
+    svg = svg + "<g class='series' id='data-" + id + "' fill='" + color + "'>"
+    if s.kind == "line" {
+      let dash = if j == 0 { "8 6" } else { "none" }
+      svg = svg + "<polyline fill='none' stroke='" + color + "' stroke-width='2.5' stroke-dasharray='" + dash + "' points='" + points.join(" ") + "'/>"
+    }
+    if (s.kind == "bar" || s.kind == "histogram") { bar_index = bar_index + 1 }
+    svg = svg + marks.join("") + "</g>"
+  }
+  Ok(svg + "</g>")
+}
+
+pub fn svg(title: String, panels: Array[Panel]) -> Result[String, String] {
+  let chart = figure(title, panels)?
+  let h = (90 + 310 * panels.len()).to_string()
+  let mut out = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 " + h + "' width='800' height='" + h + "' fill='#263548' font-family='system-ui,sans-serif' font-size='14'>"
+  out = out + "<title>" + label(chart.title) + "</title><rect width='100%' height='100%' fill='#fffefa'/><text x='32' y='47' font-size='24' font-weight='700'>" + label(chart.title) + "</text>"
+  for (i, p) in panels.iter().enumerate() {
+    out = out + render(p, i)?
+  }
+  Ok(out + "</svg>")
+}

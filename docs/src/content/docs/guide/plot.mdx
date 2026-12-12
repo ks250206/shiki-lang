@@ -1,0 +1,57 @@
+---
+title: 測定結果をグラフにする
+description: 物理量から軸の単位を取り出し、測定点と推定直線、残差を同じ図に描きます。SVG と PNG の保存や Notebook での表示も試します。
+---
+
+import MeasurementPlot from '../../../MeasurementPlot.astro'
+
+上段の点は電圧の測定値、線は [最小二乗法](../linear/) で求めた直線です。下段は測定値から推定値を引いた残差です。最初の点を選ぶと、電流 0 A で測定値は 0.12 V、残差は 0.02 V と読めます。
+
+<MeasurementPlot />
+
+[Playground で図のコードを開く](../../playground/?example=plot)
+
+## 同じデータを複数の系列に使う
+
+この図は `examples/plot/chart.shiki` をブラウザで実行した結果です。電流を `Quantity[F64, Ampere]`、電圧を `Quantity[F64, Volt]` で扱います。`coordinates()` は**単位名と数値配列**を返すので、軸に同じ単位を二度書かずに済みます。裸の F64 の配列では単位名は空文字列です。
+
+```shiki
+import std.plot as plot
+fn main() effects { Console } {
+  let i = [Quantity[F64, Ampere](0.0), Quantity[F64, Ampere](0.01)]
+  let v = [Quantity[F64, Volt](0.12), Quantity[F64, Volt](0.58)]
+  let x = plot.Axis { label: "電流", low: 0.0, high: 0.05, intervals: 5 }
+  let y = plot.Axis { label: "電圧", low: 0.0, high: 1.0, intervals: 2 }
+  let points = plot.scatter("測定値", i.coordinates(), v.coordinates())
+  match plot.panel(x, y, [points]) {
+    Ok(panel) => println(plot.show("電流と電圧", [panel]).unwrap_or("error")),
+    Err(e) => println(e),
+  }
+}
+```
+
+- `plot.line` は入力順に点を結び、`plot.scatter` は点だけを描きます。`plot.bar` の縦軸には 0 を含めます。
+- `plot.histogram("標本", values.coordinates(), 4)` は最小値から最大値までを 4 等分します。各区間は左端を含み、最後の区間だけ右端も含みます。区間数は 1〜32 で、すべて同じ値のときは `Err` です。
+- 1 枚の図に最大 4 段、各段に最大 3 系列、各系列に最大 200 点を指定できます。座標数の不一致、範囲外、非有限値、同じ軸に異なる単位の系列を置く場合は `Err` です。
+
+## 操作と保存
+
+凡例で系列を切り替え、点や棒にカーソルを合わせるかタップすると値が表示されます。拡大後はドラッグや矢印キーで移動できます。「PNG に保存」は表示中の範囲と系列を画像にします。
+
+`plot.show` は表示用の JSON、`plot.svg` は SVG 文字列を純粋な関数として返します。CLI で SVG を保存するには出力先を許可します。
+
+```sh
+mkdir figures
+echo '{"create_root":"figures"}' > plot-policy.json
+./shiki run examples/plot/save.shiki --policy plot-policy.json -- measurement.svg
+```
+
+`save.shiki` は同じ `chart.panels()` を使い、`Fs.write_text` で新しいファイルに保存します。
+
+## Notebook から開く
+
+```sh
+./shiki notebook examples/plot/notebook.shiki --html > histogram.html
+```
+
+保存した HTML を開けば、ネット接続なしでヒストグラムを操作できます。度数は左から 2、5、2、2 です。[Notebook](../assist/) では `std.plot` の同梱版だけを読み込めます。セルは `plot.show` の結果を取り出して文字列として返します。通常の JSON 出力と Console の承認規則は変わりません。

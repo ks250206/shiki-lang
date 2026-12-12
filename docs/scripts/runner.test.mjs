@@ -164,3 +164,23 @@ test('reverse mode learns a calibration line and exposes unstable rates', async 
   }
   for (const bad of [NaN, '0.3', 0, 1.5]) assert.throws(() => trainingFiles(train, bad))
 })
+
+test('one plot definition carries measured points, residuals and units', async () => {
+  const {readPlot} = await import('../../crates/shiki-cli/src/plot.mjs')
+  const run = await execute(module, {[main]:source('plot/main'), 'chart.shiki':source('plot/chart')}, 'run')
+  assert.equal(run.code, 0, run.stderr)
+  const figure = readPlot(run.stdout)
+  const [top,bottom] = figure.panels
+  assert.equal(top.x.label, '電流 (Ampere)')
+  assert.equal(bottom.y.label, '残差 (Volt)')
+  assert.deepEqual(top.series[1].y, [0.12,0.58,1.1,1.6,2.08,2.62])
+  for (const [i,value] of bottom.series[0].y.entries()) {
+    assert.ok(Math.abs(value - (top.series[1].y[i]-top.series[0].y[i])) < 1e-12)
+  }
+  assert.equal(readPlot('<svg>'),null)
+  top.series[1].y_unit='Second'
+  assert.equal(readPlot(JSON.stringify(figure)),null)
+  top.series[1].y_unit='Volt'
+  top.series[1].x.pop()
+  assert.equal(readPlot(JSON.stringify(figure)),null)
+})

@@ -37,7 +37,7 @@ impl Notebook {
         use crate::Ty;
         let problem = |s, m| Diagnostic::new("SHK-N005", s, m);
         let program = parse(src)?;
-        if !program.imports.is_empty()
+        if program.imports.iter().any(|i| i.path != "std.plot")
             || !program.structs.is_empty()
             || !program.enums.is_empty()
             || !program.traits.is_empty()
@@ -49,8 +49,18 @@ impl Notebook {
                 "notebooks support up to 128 function cells only",
             ));
         }
+        let count = program.functions.len();
+        // Notebook inputs have no filesystem access. Only the embedded plotting
+        // module is allowed, and only entry functions form cells and cache keys.
+        let linked = !program.imports.is_empty();
+        let program = if linked {
+            shiki_syntax::load(src, |_, _| Err(std::io::ErrorKind::NotFound.into()))?
+        } else {
+            program
+        };
         let checked = crate::check(&program)?;
-        let funcs = &program.functions;
+        let funcs = &program.functions[..count];
+        let display = |name: &str| name.strip_prefix("@::").unwrap_or(name).to_owned();
         let mut pending = BTreeMap::new();
         let mut edges = HashMap::new();
         for f in funcs {
@@ -79,17 +89,19 @@ impl Notebook {
             let deps = funcs
                 .iter()
                 .filter(|g| {
-                    checked
-                        .references(g.name.span)
-                        .iter()
-                        .any(|s| s.start >= f.name.span.start && s.end <= f.body.span.end)
+                    checked.references(g.name.span).iter().any(|s| {
+                        s.file == 0 && s.start >= f.name.span.start && s.end <= f.body.span.end
+                    })
                 })
                 .map(|g| g.name.text.clone())
                 .collect::<BTreeSet<_>>();
             pending.insert(name.clone(), deps.clone());
             edges.insert(name.clone(), deps);
         }
-        if approved.iter().any(|n| !pending.contains_key(n)) {
+        if approved
+            .iter()
+            .any(|n| !pending.keys().any(|key| display(key) == *n))
+        {
             return Err(problem(Span::default(), "unknown cell approval"));
         }
         // Reject cycles before running even approved effects.
@@ -123,7 +135,7 @@ impl Notebook {
             let pure = f.effects.is_empty();
             let (state, value) = if deps.iter().any(|n| !values.contains_key(n)) {
                 ("blocked", None)
-            } else if !pure && !approved.contains(&name) {
+            } else if !pure && !approved.contains(&display(&name)) {
                 ("approval_required", None)
             } else if let Some((_, v)) = cached {
                 ("cached", Some(v.clone()))
@@ -151,9 +163,9 @@ impl Notebook {
                 }
             }
             rows.push(Cell {
-                name,
+                name: display(&name),
                 ty: sig.result.to_string(),
-                dependencies: deps,
+                dependencies: deps.iter().map(|n| display(n)).collect(),
                 state,
                 output: String::from_utf8_lossy(&out.0).into_owned(),
                 value: value.map(|v| v.to_string()),

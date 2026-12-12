@@ -108,7 +108,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki model MACHINE.json
        shiki inspect FILE [--format json]
        shiki patch FILE PATCH.json
-       shiki notebook FILE [--approve NAME ...] | notebook --stdio
+       shiki notebook FILE [--html] [--approve NAME ...] | notebook --stdio
        shiki mcp [--stdio]
        shiki lsp
        shiki repl

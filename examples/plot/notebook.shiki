@@ -1,0 +1,14 @@
+import std.plot as plot
+
+fn counts() -> String {
+  let data = [1.0, 1.5, 2.0, 2.1, 2.4, 2.5, 2.7, 3.0, 3.4, 4.0, 5.0]
+  let x = plot.Axis { label: "測定値", low: 1.0, high: 5.0, intervals: 4 }
+  let y = plot.Axis { label: "度数", low: 0.0, high: 6.0, intervals: 3 }
+  match plot.histogram("標本", data.coordinates(), 4) {
+    Ok(series) => match plot.panel(x, y, [series]) {
+      Ok(panel) => plot.show("測定値の分布", [panel]).unwrap_or("invalid figure"),
+      Err(e) => e,
+    },
+    Err(e) => e,
+  }
+}

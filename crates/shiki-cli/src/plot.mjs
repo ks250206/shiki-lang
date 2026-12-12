@@ -1,0 +1,247 @@
+// Shared by Playground and the offline Notebook export. Inputs are numeric
+// series and plain text only. No HTML, SVG markup or user-supplied URLs.
+const colors = ['#126b70', '#c04c25', '#5843a3']
+const kinds = ['line', 'scatter', 'bar', 'histogram']
+const label = s => typeof s === 'string' && s.length <= 512
+const axis = a => a && label(a.label) && Number.isInteger(a.intervals) &&
+  a.intervals >= 1 && a.intervals <= 12 && Number.isFinite(a.high - a.low) &&
+  Number.isFinite(a.low) && Number.isFinite(a.high) && a.low < a.high
+
+export function readPlot(text) {
+  if (typeof text !== 'string' || text.length > 131072 || !text.includes('"shiki_plot"')) return null
+  try {
+    const f = JSON.parse(text)
+    if (f?.shiki_plot !== 1 || !label(f.title) || !Array.isArray(f.panels) ||
+        !f.panels.length || f.panels.length > 4) return null
+    for (const p of f.panels) {
+      if (!axis(p.x) || !axis(p.y) || !Array.isArray(p.series) ||
+          !p.series.length || p.series.length > 3) return null
+      for (const s of p.series) {
+        if (!label(s.name) || !kinds.includes(s.kind) || !Array.isArray(s.x) || !Array.isArray(s.y) ||
+            s.x.length !== s.y.length || !s.x.length || s.x.length > 200) return null
+        for (const k of ['x','y']) {
+          const unit = k + '_unit'
+          if (!label(s[unit]) || s[unit] !== p.series[0][unit] ||
+              s[k].some(v => !Number.isFinite(v) || v < p[k].low || v > p[k].high)) return null
+        }
+        if (isBar(s) && (p.y.low > 0 || p.y.high < 0)) return null
+      }
+    }
+    return f
+  } catch { return null }
+}
+
+function isBar(s) { return s.kind === 'bar' || s.kind === 'histogram' }
+function node(parent, tag, text, css) {
+  const el = document.createElement(tag)
+  if (text !== null) el.textContent = text
+  if (css) el.style.cssText = css
+  parent.append(el)
+  return el
+}
+function svg(parent, tag, attrs = {}, text = '') {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag)
+  for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value)
+  if (text) el.textContent = text
+  parent.append(el)
+  return el
+}
+const format = n => Number(n.toPrecision(6)).toString()
+const clamp = (n, min, max) => Math.max(min, Math.min(n,max))
+function button(parent, text, run) {
+  const b = node(parent,'button',text,'background:white;color:#163c43;border:1px solid #b8ccc9;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer;min-height:32px')
+  b.type = 'button'
+  b.onclick = run
+  return b
+}
+const row = 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;line-height:1.4'
+const ink = '#203746'
+
+export function renderPlot(parent, fig) {
+  const box = node(parent,'section',null,'padding:12px;background:#fffefa;color:#203746;font:15px/1.5 system-ui,sans-serif;overflow-wrap:anywhere')
+  box.className = 'shiki-figure'
+  node(box,'strong',fig.title,'display:block;font-size:19px;margin:0 0 10px')
+  const nav = node(box,'div',null,row)
+  let zoom = 1, offsetX = 0, offsetY = 0
+  const views = []
+  const redraw = () => {
+    const limit = (zoom - 1) / 2
+    offsetX = clamp(offsetX,-limit,limit)
+    offsetY = clamp(offsetY,-limit,limit)
+    scale.textContent = Math.round(100 * zoom) + '%'
+    for (const view of views) view.draw()
+  }
+  const change = factor => {
+    const old = zoom
+    zoom = clamp(zoom * factor,1,16)
+    offsetX *= zoom / old
+    offsetY *= zoom / old
+    redraw()
+  }
+  button(nav,'−',()=>change(0.5)).setAttribute('aria-label','縮小')
+  const scale = node(nav,'output','100%','min-width:4em;text-align:center')
+  button(nav,'＋',()=>change(2)).setAttribute('aria-label','拡大')
+  button(nav,'リセット',()=>{ zoom = 1; redraw() })
+  const save = button(nav,'PNG に保存',()=>download(fig,views,save))
+  const readout = node(box,'output','点や棒を選んで値を確認。拡大後はドラッグか矢印キーで移動できます。','display:block;background:#e2f1ef;padding:8px 10px;border-radius:6px;margin:10px 0;font-size:13px;color:#16585a')
+  readout.setAttribute('aria-live','polite')
+  for (const panel of fig.panels) {
+    const legend = node(box,'div',null,row)
+    const visible = panel.series.map(()=>true)
+    const chart = svg(box,'svg',{viewBox:'0 0 580 302',width:'100%',tabindex:0,'aria-label':panel.y.label + ' / ' + panel.x.label})
+    chart.style.cssText = 'display:block;width:100%;height:auto;touch-action:pan-y;user-select:none;overflow:hidden;font:15px system-ui,sans-serif'
+    const show = (s,i) => {
+      readout.textContent = s.name + '　' + panel.x.label + ' ' + format(s.x[i]) + '　' + panel.y.label + ' ' + format(s.y[i])
+    }
+    let width, W, H
+    function draw() {
+      const compact = chart.getBoundingClientRect().width < 440
+      width = compact ? 340 : 580
+      const X = compact ? 51 : 71, Y = compact ? 32 : 40
+      W = width - X - (compact ? 21 : 26)
+      H = compact ? 150 : 201
+      chart.setAttribute('viewBox', '0 0 '+width+' '+(Y+H+61))
+      chart.style.fontSize = compact ? '14px' : '15px'
+      chart.replaceChildren()
+      chart.style.touchAction = zoom === 1 ? 'pan-y' : 'none'
+      chart.style.cursor = zoom > 1 ? 'grab' : 'default'
+      const txt = (x,y,t,anchor='middle') => svg(chart,'text',{x,y,fill:ink,'text-anchor':anchor},t)
+      txt(12,23,panel.y.label,'start').setAttribute('font-weight','600')
+      txt(X + W/2,Y+H+51,panel.x.label)
+      for (const k of ['x','y']) {
+        const a = panel[k]
+        const horizontal = k === 'x'
+        const offset = horizontal ? offsetX : -offsetY
+        for (let i=0; i<=a.intervals; i++) {
+          const u=i/a.intervals
+          const v = a.low + (a.high - a.low) * clamp((u - 0.5 - offset)/zoom + 0.5,0,1)
+          const x=X+W*u, y=Y+H*(1-u)
+          const line = horizontal ? {x1:x,y1:Y,x2:x,y2:Y+H} : {x1:X,y1:y,x2:X+W,y2:y}
+          svg(chart,'line',{...line,stroke:'#dce4e4'})
+          const digit = Math.abs(v) < (a.high-a.low)*1e-12 ? '0' : format(v)
+          const stride = Math.ceil(a.intervals / (horizontal ? (compact ? 5 : 8) : 8))
+          if (i !== a.intervals && (i % stride || a.intervals-i < stride)) continue
+          if (horizontal) txt(x,Y+H+21,digit)
+          else txt(X-9,y+5,digit,'end')
+        }
+      }
+      const plot = svg(chart,'svg',{x:X-8,y:Y-7,width:W+16,height:H+14,overflow:'hidden'})
+      const pos = (a,v) => ((v-a.low)/(a.high-a.low)-0.5)*zoom + 0.5
+      const px = v=>8 + W*(pos(panel.x,v)+offsetX)
+      const py = v=>7 + H*(1-pos(panel.y,v)+offsetY)
+      const bars = panel.series.filter(isBar)
+      panel.series.forEach((s,j)=>{
+        if (!visible[j]) return
+        const c=colors[j]
+        if (s.kind==='line') svg(plot,'polyline',{points:s.x.map((v,i)=>px(v)+','+py(s.y[i])).join(' '),stroke:c,'stroke-width':2.6,fill:'none'})
+        s.x.forEach((v,i)=>{
+          const x=px(v), y=py(s.y[i])
+          let point
+          if (isBar(s)) {
+            const step=s.kind==='histogram' ? (s.x.length>1 ? px(s.x[1])-px(s.x[0]) : W*zoom) : 16
+            const w = Math.max(1,step/bars.length)
+            const left = x + w * (bars.indexOf(s) - bars.length/2)
+            point=svg(plot,'rect',{x:left,y:Math.min(y,py(0)),width:Math.max(1,w-1),height:Math.max(1,Math.abs(y-py(0))),fill:c,rx:1})
+          } else point=svg(plot,'circle',{cx:x,cy:y,r:s.kind==='line'?4:6,fill:c,stroke:'white','stroke-width':1.5})
+          point.setAttribute('tabindex','0')
+          point.setAttribute('aria-label',s.name+' '+format(v)+' / '+format(s.y[i]))
+          point.style.cursor='crosshair'
+          point.onpointerenter=point.onfocus=point.onclick=()=>show(s,i)
+        })
+      })
+    }
+    panel.series.forEach((s,i)=>{
+      const b=button(legend,'● '+s.name,()=>{
+        visible[i]=!visible[i]
+        b.style.opacity=visible[i]?'1':'.55'
+        b.setAttribute('aria-pressed',String(visible[i]))
+        draw()
+      })
+      b.setAttribute('aria-pressed','true')
+      b.style.color=colors[i]
+    })
+    let drag
+    chart.onpointerdown=e=>{
+      if (zoom===1 || e.button!==0) return
+      drag={x:e.clientX,y:e.clientY,ox:offsetX,oy:offsetY}
+      chart.setPointerCapture(e.pointerId)
+    }
+    chart.onpointermove=e=>{
+      if (!drag) return
+      const ratio = width/chart.getBoundingClientRect().width
+      offsetX=drag.ox+(e.clientX-drag.x)*ratio/W
+      offsetY=drag.oy+(e.clientY-drag.y)*ratio/H
+      redraw()
+    }
+    chart.onlostpointercapture=chart.onpointerup=chart.onpointercancel=()=>{drag=null}
+    chart.onkeydown=e=>{
+      const dir = {ArrowLeft:[1,0],ArrowRight:[-1,0],ArrowUp:[0,1],ArrowDown:[0,-1]}[e.key]
+      if (!dir || zoom===1) return
+      e.preventDefault()
+      offsetX+=dir[0]*0.1
+      offsetY+=dir[1]*0.1
+      redraw()
+    }
+    views.push({draw,chart,visible})
+  }
+  redraw()
+  if (typeof ResizeObserver !== 'undefined') {
+    let width = box.clientWidth
+    const observer = new ResizeObserver(()=>{
+      if (!box.isConnected) { observer.disconnect(); return }
+      if (box.clientWidth === width) return
+      width = box.clientWidth
+      redraw()
+    })
+    observer.observe(box)
+  }
+}
+
+function download(fig,views,save) {
+  const root=document.createElementNS('http://www.w3.org/2000/svg','svg')
+  const height=52+views.length*344
+  root.setAttribute('viewBox','0 0 580 '+height)
+  root.setAttribute('width','1160')
+  root.setAttribute('height',height*2)
+  svg(root,'rect',{width:580,height,fill:'#fffefa'})
+  svg(root,'text',{x:14,y:32,fill:ink,'font-size':20,'font-family':'sans-serif'},fig.title)
+  views.forEach(({chart,visible},index)=>{
+    const y=52+index*344
+    fig.panels[index].series.forEach((s,i)=>{
+      if (visible[i]) svg(root,'text',{x:14+184*i,y:y+15,fill:colors[i],'font-size':14,'font-family':'sans-serif'},'● '+s.name)
+    })
+    const copy=chart.cloneNode(true)
+    copy.style.removeProperty('width')
+    copy.style.removeProperty('height')
+    copy.setAttribute('width',580)
+    copy.setAttribute('height',302)
+    copy.setAttribute('y',y+24)
+    root.append(copy)
+  })
+  const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(root)],{type:'image/svg+xml'}))
+  const img=new Image()
+  img.onload=()=>{
+    URL.revokeObjectURL(url)
+    const canvas=document.createElement('canvas')
+    canvas.width=1160
+    canvas.height=height*2
+    canvas.getContext('2d').drawImage(img,0,0)
+    const a=document.createElement('a')
+    a.href=canvas.toDataURL('image/png')
+    a.download='shiki.png'
+    a.click()
+  }
+  img.onerror=()=>{ URL.revokeObjectURL(url); save.textContent='PNG 出力エラー' }
+  img.src=url
+}
+
+export function renderNotebook(parent,book) {
+  for (const cell of book.cells) {
+    const section=node(parent,'section',null,'margin-bottom:24px')
+    node(section,'h2',cell.name + ' · ' + cell.status,'font-size:16px')
+    const fig=readPlot(cell.value)
+    if (fig) renderPlot(section,fig)
+    else if (cell.value!==null) node(section,'pre',cell.value,'white-space:pre-wrap;overflow-wrap:anywhere')
+    if (cell.stdout) node(section,'pre',cell.stdout,'white-space:pre-wrap;overflow-wrap:anywhere')
+  }
+}

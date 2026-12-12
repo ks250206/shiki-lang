@@ -157,16 +157,28 @@ fn run(args: &[&str]) -> Result<()> {
         ["notebook", "--stdio"] => serve(false)?,
         ["notebook", file, flags @ ..] => {
             let mut approved = BTreeSet::new();
+            let html = flags.first() == Some(&"--html");
+            let flags = if html { &flags[1..] } else { flags };
             for pair in flags.chunks(2) {
                 let ["--approve", name] = pair else {
                     return Err("expected --approve NAME".into());
                 };
                 approved.insert(name.to_string());
             }
-            println!(
-                "{}",
-                cells(&mut Notebook::default(), &read(file)?, approved)?
-            );
+            let output = cells(&mut Notebook::default(), &read(file)?, approved)?;
+            if html {
+                let data = output.to_string().replace('<', r"\u003c");
+                println!(
+                    r#"<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Shiki Notebook</title><main id="book" style="max-width:940px;margin:auto;padding:16px;font:16px system-ui"><h1>Shiki Notebook</h1></main><script type="module">
+{}
+renderNotebook(document.getElementById("book"),{});
+</script></html>"#,
+                    include_str!("plot.mjs"),
+                    data
+                );
+            } else {
+                println!("{output}");
+            }
         }
         ["inspect", file] | ["inspect", file, "--format", "json"] => {
             println!("{}", describe(&read(file)?)?)
