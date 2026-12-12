@@ -113,3 +113,15 @@ fn invalidation_follows_symbols_and_approval_is_per_update() {
     assert!(rows[4]["error"].is_string());
     assert_eq!(cell(5, "b")["status"], "blocked");
 }
+
+#[test]
+fn unary_holes_use_operator_and_result_constraints() {
+    let src = "fn neg()->Bool { !?condition } fn sign()->Int { -?value }";
+    let formatted = shiki_syntax::format_source(src).unwrap();
+    let p = shiki_syntax::parse(&formatted).unwrap();
+    let holes = shiki_interpreter::inspect(&p).unwrap();
+    assert_eq!(holes[0].ty, shiki_interpreter::Ty::Bool);
+    assert_eq!(holes[1].ty, shiki_interpreter::Ty::Int);
+    let bad = shiki_syntax::parse("fn bad()->Bool { -?flag }").unwrap();
+    assert!(shiki_interpreter::inspect(&bad).is_err());
+}

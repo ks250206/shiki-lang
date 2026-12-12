@@ -116,6 +116,7 @@ fn infer_program<'a>(
             closures: vec![],
             captures: &mut captures,
             comparisons: vec![],
+            numeric_operands: vec![],
             keys: vec![],
             holes: vec![],
             effects: &f.effects,
@@ -165,6 +166,12 @@ fn infer_program<'a>(
                 ));
             }
         }
+        for (span, operand) in checker.numeric_operands {
+            let ty = checker.inf.resolve(&operand);
+            if !ty.ambiguous() && !ty.numeric() {
+                return Err(invalid(span, "-", &ty));
+            }
+        }
         for mut hole in checker.holes {
             hole.ty = checker.inf.resolve(&hole.ty);
             holes.push(hole);
@@ -210,6 +217,7 @@ struct Checker<'a> {
     closures: Vec<(Span, usize)>,
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
+    numeric_operands: Vec<(Span, Ty)>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
     effects: &'a Effects,
@@ -900,9 +908,18 @@ impl Checker<'_> {
                 self.require("Async", span)?;
                 self.task(v, true)?
             }
+            Unary(op, v) if op == "!" => {
+                if self.expect(v, &Ty::Bool)? == Ty::Never {
+                    Ty::Never
+                } else {
+                    Ty::Bool
+                }
+            }
             Unary(op, v) => {
                 let t = self.expr(v)?;
-                if !(t == Ty::Never || op == "-" && t.numeric() || op == "!" && t == Ty::Bool) {
+                if op == "-" && matches!(t, Ty::Var(_)) {
+                    self.numeric_operands.push((span, t.clone()));
+                } else if !(t == Ty::Never || op == "-" && t.numeric()) {
                     return Err(invalid(span, op, &t));
                 }
                 t
