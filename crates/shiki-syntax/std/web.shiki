@@ -1,0 +1,57 @@
+module std.web
+
+import std.http
+
+pub struct Incoming {
+  pub exchange: HttpExchange,
+  pub request: http.Request,
+}
+
+pub async fn request(address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let (status, headers, body) = (await Http.request(address, req.method, req.path, req.headers, req.body))?
+  Ok(http.Response { status: status, headers: headers, body: body })
+}
+
+pub async fn https(name: String, address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let (status, headers, body) = (await Https.request(name, address, req.method, req.path, req.headers, req.body))?
+  Ok(http.Response { status: status, headers: headers, body: body })
+}
+
+pub async fn send(client: HttpClient, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let (status, headers, body) = (await Http.send(client, req.method, req.path, req.headers, req.body))?
+  Ok(http.Response { status: status, headers: headers, body: body })
+}
+
+pub async fn accept(server: HttpServer) -> Result[Option[Incoming], String] effects { Async, Network } {
+  let value = (await Http.accept(server))?
+  match value {
+    None => Ok(None),
+    Some(parts) => {
+      let (exchange, method, path, headers, body) = parts
+      let req = http.Request { method: method, path: path, headers: headers, body: body }
+      Ok(Some(Incoming { exchange: exchange, request: req }))
+    },
+  }
+}
+
+pub async fn respond(item: Incoming, reply: http.Response) -> Result[Unit, String] effects { Async, Network } {
+  await Http.respond(item.exchange, reply.status, reply.headers, reply.body)
+}
+
+pub async fn serve(server: HttpServer, handle: fn(http.Request) -> http.Response, count: Int) -> Result[Unit, String] effects { Async, Network } {
+  if count < 0 {
+    return Err("invalid request count")
+  }
+  let mut left = count
+  while count == 0 || left > 0 {
+    let incoming = (await accept(server))?
+    match incoming {
+      Some(item) => {
+        (await respond(item, handle(item.request)))?
+        if left > 0 { left -= 1 }
+      },
+      None => (),
+    }
+  }
+  Ok(())
+}

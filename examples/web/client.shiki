@@ -1,0 +1,15 @@
+import std.http
+import std.web
+import std.bytes
+
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  let client = (await Http.connect("127.0.0.1:18081"))?
+  let response = (await web.send(client, http.request("GET", "/items?n=2")))?
+  println(response.status)
+  println(http.header_values(response.headers, "X-Example"))
+  println(bytes.from_utf8(response.body)?)
+  let other = (await web.send(client, http.request("GET", "/missing")))?
+  println(other.status)
+  println(bytes.from_utf8(other.body)?)
+  await Http.disconnect(client)
+}

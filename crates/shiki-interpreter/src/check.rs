@@ -729,6 +729,8 @@ impl Checker<'_> {
             ));
         }
         let ints = || Ty::Array(Box::new(Int));
+        let headers = || Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str])));
+        let response = || Ty::Named(TUPLE.into(), vec![Int, headers(), ints()]);
         let (effect, params, result) = match n.text.as_str() {
             "Task.join" | "Task.select" if group => {
                 if !(2..=MAX_TASKS).contains(&args.len()) {
@@ -865,6 +867,42 @@ impl Checker<'_> {
             "Atomic.compare_exchange" => {
                 ("Async", vec![Ty::Resource("Atomic"), Int, Int], Ty::Bool)
             }
+            "Http.request" => (
+                "Network",
+                vec![Str, Str, Str, headers(), ints()],
+                response(),
+            ),
+            "Https.request" => (
+                "Network",
+                vec![Str, Str, Str, Str, headers(), ints()],
+                response(),
+            ),
+            "Http.connect" => ("Network", vec![Str], Ty::Resource("HttpClient")),
+            "Https.connect" | "Http2.connect" => {
+                ("Network", vec![Str, Str], Ty::Resource("HttpClient"))
+            }
+            "Http.protocol" => ("Network", vec![Ty::Resource("HttpClient")], Str),
+            "Http.disconnect" => ("Network", vec![Ty::Resource("HttpClient")], Ty::Unit),
+            "Http.send" => (
+                "Network",
+                vec![Ty::Resource("HttpClient"), Str, Str, headers(), ints()],
+                response(),
+            ),
+            "Http.listen" | "Https.listen" => ("Network", vec![Str], Ty::Resource("HttpServer")),
+            "Http.accept" => (
+                "Network",
+                vec![Ty::Resource("HttpServer")],
+                Ty::Option(Box::new(Ty::Named(
+                    TUPLE.into(),
+                    vec![Ty::Resource("HttpExchange"), Str, Str, headers(), ints()],
+                ))),
+            ),
+            "Http.respond" => (
+                "Network",
+                vec![Ty::Resource("HttpExchange"), Int, headers(), ints()],
+                Ty::Unit,
+            ),
+            "Http.close" => ("Network", vec![Ty::Resource("HttpServer")], Ty::Unit),
             "Dns.resolve" => ("Network", vec![Str, Int], Ty::Array(Box::new(Str))),
             "Https.get" => ("Network", vec![Str, Str, Str], Str),
             "Http.serve_once" => (

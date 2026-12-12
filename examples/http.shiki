@@ -1,0 +1,29 @@
+import std.http
+import std.bytes
+
+fn missing(req: http.Request) -> http.Response {
+  http.json(404, "{\"error\":\"missing\"}").unwrap_or(http.empty(500))
+}
+
+fn ok(req: http.Request) -> http.Response {
+  http.text(200, req.path).unwrap_or(http.empty(500))
+}
+
+fn stamp(req: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+  http.with_header(next(req), "x-example", "shiki")
+}
+
+fn app(req: http.Request) -> http.Response {
+  let route = http.route("GET", "/items", ok, missing)
+  let handler = http.wrap(route, stamp)
+  handler(req)
+}
+
+fn main() effects { Console } {
+  let reply = app(http.request("GET", "/items?n=2"))
+  assert reply.status == 200
+  assert http.header_values(reply.headers, "X-Example") == ["shiki"]
+  let error = app(http.request("GET", "/absent"))
+  println(error.status)
+  println(bytes.from_utf8(error.body))
+}

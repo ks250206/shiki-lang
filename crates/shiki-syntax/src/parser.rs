@@ -1786,6 +1786,7 @@ impl<'a> Parser<'a> {
                         | "Atomic"
                         | "Dns"
                         | "Https"
+                        | "Http2"
                         | "Env"
                         | "Uuid"
                         | "Bytes"

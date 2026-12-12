@@ -1,0 +1,99 @@
+---
+title: HTTP の応答、サーバーとクライアント
+description: 純粋な関数でルーティングとミドルウェアをテストし、同じ関数を HTTP/1.1 と HTTP/2 で使います。
+---
+
+## 通信せずに応答を確かめる
+
+`std.http` の `Request` と `Response` は普通の値です。次の `app` は `GET /items` にだけ 200 を返します。`route` はメソッドと最初の `?` より前のパスを完全一致で比較し、ハンドラーにはクエリを含む元のパスを渡します。`wrap` に渡すミドルウェアは、次のハンドラーを呼ぶ前に要求を調べたり、呼ばずに応答を返したり、応答に共通ヘッダーを追加したりできます。
+
+```shiki title="examples/http.shiki"
+import std.http
+import std.bytes
+
+fn missing(req: http.Request) -> http.Response {
+  http.json(404, "{\"error\":\"missing\"}").unwrap_or(http.empty(500))
+}
+
+fn ok(req: http.Request) -> http.Response {
+  http.text(200, req.path).unwrap_or(http.empty(500))
+}
+
+fn stamp(req: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+  http.with_header(next(req), "x-example", "shiki")
+}
+
+fn app(req: http.Request) -> http.Response {
+  let route = http.route("GET", "/items", ok, missing)
+  let handler = http.wrap(route, stamp)
+  handler(req)
+}
+
+fn main() effects { Console } {
+  let reply = app(http.request("GET", "/items?n=2"))
+  assert reply.status == 200
+  assert http.header_values(reply.headers, "X-Example") == ["shiki"]
+  let error = app(http.request("GET", "/absent"))
+  println(error.status)
+  println(bytes.from_utf8(error.body))
+}
+```
+
+```text title="実行結果"
+404
+Ok({"error":"missing"})
+```
+
+`http.json` は JSON 文字列に Content-Type を付けます。値の変換は `std.json` で行います。同じ名前のヘッダーは `Array[(String, String)]` に繰り返し追加でき、`header_values` は名前の大文字と小文字を区別せず全件を返します。本文は `Array[Int]` です。画像などのバイナリもそのまま渡せます。
+
+## 同じ関数でサーバーを動かす
+
+標準インタプリタで `std.web` を使います。通信する関数には `effects { Async, Network }` とポリシーによる許可が必要です。リポジトリのルートで[サーバー](https://github.com/ks250206/shiki-lang/blob/main/examples/web/server.shiki)を起動します。
+
+```sh
+shiki run examples/web/server.shiki --policy examples/web/server.json
+```
+
+別の端末から[クライアント](https://github.com/ks250206/shiki-lang/blob/main/examples/web/client.shiki)を実行します。`Http.connect` で開いた接続を `web.send` で 2 回使い、`Http.disconnect` で閉じます。
+
+```sh
+shiki run examples/web/client.shiki --policy examples/web/client.json
+```
+
+```text title="クライアントの出力"
+200
+[shiki]
+/items?n=2
+404
+{"error":"missing"}
+```
+
+- `await web.serve(server, app, 2)` は 2 件処理すると戻ります。第 3 引数を `0` にすると待受を継続します。ハンドラーは順に実行されます。
+- 要求ごとに非同期の処理を挟むときは `await web.accept(server)` を繰り返します。1 秒間要求がなければ `Ok(None)`、`Ok(Some(item))` なら `item.request` を読み、10 秒以内に `await web.respond(item, reply)` で一度だけ応答します。終了時は `await Http.close(server)` が新規接続の受付を止め、進行中の接続を最大 2 秒待ちます。
+- 単発の送信には `await web.request(address, req)` または `await web.https(name, address, req)` が使えます。受信できた 404 や 500 も `Ok` の中の `status` で区別します。接続や変換の失敗は `Err` です。
+
+## TLS を終端して HTTP/2 で接続する
+
+サーバー側で `Http.listen` を `Https.listen("127.0.0.1:8443")` に替え、次のようにポリシーを指定します。証明書と PKCS#8 秘密鍵はポリシーファイルからの相対パスで、それぞれ DER 形式です。中間証明書が必要なら `intermediates` にリーフに近い順でパスを指定します。鍵はホストが起動時に読み込みます。
+
+```json
+{
+  "listen": ["127.0.0.1:8443"],
+  "tls_listen": [{
+    "address": "127.0.0.1:8443",
+    "certificate": "server.der",
+    "key": "server.pk8",
+    "intermediates": []
+  }]
+}
+```
+
+クライアント側は [`network` と `tls` を設定](../concurrency/)し、証明書の名前と接続先を指定します。`Https.connect(name, address)` は ALPN で HTTP/2 または HTTP/1.1 を選びます。`Http2.connect(name, address)` は HTTP/2 で接続できる場合だけ成功します。同じ HTTP/2 接続で複数の `web.send` を並行して実行できます。
+
+## 送受信の範囲
+
+- GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS を扱います。クライアントのパスは `/` から始め、フラグメントを含めません。リダイレクトは自動で追いません。
+- ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体と本文はそれぞれ 64 KiB までです。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
+- 待受はループバックの指定したポートに限ります。サーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、処理中 64 件、受信キュー 32 件が上限です。
+
+[通信 API の対応表](../../reference/http/)・[WebSocket](../websocket/)

@@ -7,6 +7,7 @@ mod gc;
 mod network;
 mod structured;
 mod sync;
+mod web;
 use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
@@ -45,6 +46,7 @@ pub struct Policy {
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
     tls: Vec<network::Endpoint>,
+    tls_listen: Vec<network::Identity>,
     ai: Option<Ai>,
     ai_embed: Option<Ai>,
     ai_rerank: Option<Ai>,
@@ -165,6 +167,9 @@ impl Policy {
         if let Some(db) = &mut policy.database {
             db.resolve(base).map_err(|e| e.to_string())?;
         }
+        for identity in &mut policy.tls_listen {
+            identity.resolve(base).map_err(|e| e.to_string())?;
+        }
         policy.files = Files::open(
             base,
             policy.read_root.as_deref(),
@@ -208,6 +213,11 @@ impl Policy {
     ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
+            "Http.request" | "Https.request" | "Http.connect" | "Https.connect"
+            | "Http2.connect" | "Http.send" | "Http.protocol" | "Http.disconnect"
+            | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {
+                return self.web_call(ctrl, name, a);
+            }
             _ if name.starts_with("Gc.") => return gc::call(name, a),
             "Ai.stream" | "Ai.next" | "Ai.cancel" => return self.stream_op(ctrl, name, a),
             "Clock.now_millis" => {
