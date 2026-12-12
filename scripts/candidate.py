@@ -195,8 +195,6 @@ def smoke(work, version, target):
     require(cli("run", "examples/complex.shiki") == "1000 Hertz\n5 Ohm\n5 Ohm\n",
             "wrong impedance or bulk resistance")
     report = json.loads(cli("run", "examples/eis/main.shiki", "--policy", "files.json", "--",
-           "examples/eis/nonlinear.shiki", "examples/imported-macro/main.shiki", "examples/imported-macro/packing.shiki",
-           "examples/interop/observations.shiki", "examples/portable_async.shiki",
                             "eis/spectrum.csv", "eis.json", "--fit-rc"))
     fit = report["fit"]
     require(report == json.loads((work / "reports/eis.json").read_bytes()) and len(report["points"]) == 13
