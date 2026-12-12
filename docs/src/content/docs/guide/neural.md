@@ -43,7 +43,7 @@ Ok([1.5, 3.5])
 
 ```sh
 mkdir weights
-echo '{"read_root":"weights","create_root":"weights"}' > weights-policy.json
+echo '{"files":{"root":"weights","allow":["read","create"]}}' > weights-policy.json
 ./shiki run examples/neural/checkpoint.shiki --policy weights-policy.json -- xor.json
 ```
 

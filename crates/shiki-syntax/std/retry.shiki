@@ -1,0 +1,148 @@
+module std.retry
+
+import std.random
+
+// Exponential backoff configuration with reproducible SplitMix64 jitter.
+pub struct BackoffOptions {
+  pub max_attempts: Int,
+  pub base_ms: Int,
+  pub max_ms: Int,
+  pub seed: Int,
+  invariant max_attempts >= 1 && max_attempts <= 64 && base_ms >= 0 && max_ms >= base_ms
+}
+
+pub fn default_backoff_options(seed: Int) -> BackoffOptions {
+  BackoffOptions.try_from(4, 100, 10000, seed).unwrap()
+}
+
+pub fn backoff_options(max_attempts: Int, base_ms: Int, max_ms: Int, seed: Int) -> Result[BackoffOptions, String] {
+  BackoffOptions.try_from(max_attempts, base_ms, max_ms, seed)
+}
+
+// Compute delay (in milliseconds) before retry `attempt` (0-indexed: 0 = before 2nd try).
+pub fn delay_ms(opts: BackoffOptions, attempt: Int) -> Result[Int, String] {
+  if attempt < 0 || attempt >= opts.max_attempts { return Err("attempt out of range") }
+  let shift = if attempt > 20 { 20 } else { attempt }
+  let raw = opts.base_ms.checked_mul(1 << shift).unwrap_or(opts.max_ms)
+  let cap = if raw > opts.max_ms { opts.max_ms } else { raw }
+  if cap == 0 { return Ok(0) }
+  let u = random.uniform(opts.seed ^ (attempt * 2654435761 + 1), 1)?[0]
+  // Full jitter in [cap / 2, cap].
+  let half = cap / 2
+  let jitter = ((cap - half).to_f64() * u).floor().to_int().unwrap_or(0)
+  Ok(half + jitter)
+}
+
+pub fn schedule(opts: BackoffOptions) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  for attempt in 0..<(opts.max_attempts - 1) {
+    out = out.push(delay_ms(opts, attempt)?)
+  }
+  Ok(out)
+}
+
+// Run an async fallible operation with bounded exponential backoff retries.
+pub async fn run_async[T](opts: BackoffOptions, op: async fn(Int) -> Result[T, String] effects { Async | e }) -> Result[T, String] effects { Async, Clock | e } {
+  let mut last_err = "no attempts executed"
+  for attempt in 0..<opts.max_attempts {
+    match await op(attempt) {
+      Ok(val) => return Ok(val),
+      Err(msg) => {
+        last_err = msg
+        if attempt + 1 < opts.max_attempts {
+          let wait = delay_ms(opts, attempt)?
+          if wait > 0 {
+            let _ = (await Task.sleep(wait))?
+          }
+        }
+      }
+    }
+  }
+  Err(last_err)
+}
+
+// --- Immutable Token Bucket rate limiter ---
+
+pub struct TokenBucket {
+  capacity: F64,
+  refill_per_sec: F64,
+  tokens: F64,
+  last_ms: Int,
+  invariant capacity > 0.0 && refill_per_sec >= 0.0 && tokens >= 0.0 && tokens <= capacity
+}
+
+pub fn token_bucket(capacity: F64, refill_per_sec: F64, now_ms: Int) -> Result[TokenBucket, String] {
+  TokenBucket.try_from(capacity, refill_per_sec, capacity, now_ms)
+}
+
+impl TokenBucket {
+  pub fn available(self: Self, now_ms: Int) -> F64 {
+    let elapsed_ms = if now_ms > self.last_ms { now_ms - self.last_ms } else { 0 }
+    let refilled = self.tokens + (elapsed_ms.to_f64() / 1000.0) * self.refill_per_sec
+    if refilled > self.capacity { self.capacity } else { refilled }
+  }
+
+  pub fn allow(self: Self, cost: F64, now_ms: Int) -> Result[(Bool, Self), String] {
+    if cost < 0.0 { return Err("token cost must be non-negative") }
+    let avail = self.available(now_ms)
+    let next_time = if now_ms > self.last_ms { now_ms } else { self.last_ms }
+    if avail >= cost {
+      let next = TokenBucket.try_from(self.capacity, self.refill_per_sec, avail - cost, next_time)?
+      Ok((true, next))
+    } else {
+      let next = TokenBucket.try_from(self.capacity, self.refill_per_sec, avail, next_time)?
+      Ok((false, next))
+    }
+  }
+}
+
+// --- Pure Circuit Breaker state machine ---
+
+pub enum CircuitState {
+  Closed,
+  Open(Int),
+  HalfOpen,
+}
+
+pub struct CircuitBreaker {
+  pub failure_threshold: Int,
+  pub cooldown_ms: Int,
+  pub failures: Int,
+  pub state: CircuitState,
+  invariant failure_threshold >= 1 && cooldown_ms >= 0 && failures >= 0
+}
+
+pub fn circuit_breaker(failure_threshold: Int, cooldown_ms: Int) -> Result[CircuitBreaker, String] {
+  CircuitBreaker.try_from(failure_threshold, cooldown_ms, 0, Closed)
+}
+
+impl CircuitBreaker {
+  pub fn is_allowed(self: Self, now_ms: Int) -> Bool {
+    match self.state {
+      Closed => true,
+      HalfOpen => true,
+      Open(until_ms) => now_ms >= until_ms,
+    }
+  }
+
+  pub fn record_success(self: Self) -> Result[Self, String] {
+    CircuitBreaker.try_from(self.failure_threshold, self.cooldown_ms, 0, Closed)
+  }
+
+  pub fn record_failure(self: Self, now_ms: Int) -> Result[Self, String] {
+    let next_failures = self.failures + 1
+    if next_failures >= self.failure_threshold {
+      let until_ms = now_ms.checked_add(self.cooldown_ms).ok_or("circuit breaker cooldown overflow")?
+      CircuitBreaker.try_from(self.failure_threshold, self.cooldown_ms, next_failures, Open(until_ms))
+    } else {
+      CircuitBreaker.try_from(self.failure_threshold, self.cooldown_ms, next_failures, Closed)
+    }
+  }
+
+  pub fn probe(self: Self, now_ms: Int) -> Result[Self, String] {
+    match self.state {
+      Open(until_ms) if now_ms >= until_ms => CircuitBreaker.try_from(self.failure_threshold, self.cooldown_ms, self.failures, HalfOpen),
+      _ => Ok(self),
+    }
+  }
+}

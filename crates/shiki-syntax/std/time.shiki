@@ -205,3 +205,33 @@ pub async fn now() -> Result[Timestamp, String] effects { Async, Clock } {
 pub async fn monotonic_nanos() -> Result[Int, String] effects { Async, Clock } {
   await Clock.monotonic_nanos()
 }
+
+impl Duration {
+  pub fn to_millis(self: Self) -> Int { self.millis }
+  pub fn is_zero(self: Self) -> Bool { self.millis == 0 }
+  pub fn is_negative(self: Self) -> Bool { self.millis < 0 }
+  pub fn add(self: Self, other: Self) -> Result[Self, String] { duration_add(self, other) }
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] { duration_sub(self, other) }
+}
+
+impl Date {
+  pub fn to_string(self: Self) -> String { self.iso }
+  pub fn parts(self: Self) -> Result[DateParts, String] { date_parts(self) }
+  pub fn add_days(self: Self, delta_days: Int) -> Result[Self, String] { add_days(self, delta_days) }
+  pub fn sub_days(self: Self, delta_days: Int) -> Result[Self, String] { sub_days(self, delta_days) }
+  pub fn days_until(self: Self, end: Self) -> Result[Int, String] { days_between(self, end) }
+  pub fn add_months(self: Self, months: Int) -> Result[Self, String] { add_months(self, months) }
+  pub fn add_years(self: Self, years: Int) -> Result[Self, String] { add_years(self, years) }
+  pub fn weekday(self: Self) -> Result[Int, String] { weekday(self) }
+  pub fn at_midnight(self: Self, zone: String) -> Result[Local, String] { at_midnight(self, zone) }
+}
+
+impl Timestamp {
+  pub fn add(self: Self, delta: Duration) -> Result[Self, String] { add(self, delta) }
+  pub fn sub(self: Self, delta: Duration) -> Result[Self, String] { sub(self, delta) }
+  pub fn elapsed(self: Self, end: Self) -> Result[Duration, String] { elapsed(self, end) }
+  pub fn format(self: Self, zone: String) -> Result[String, String] { format(self, zone) }
+  pub fn format_millis(self: Self, zone: String) -> Result[String, String] { format_millis(self, zone) }
+  pub fn parts_in_zone(self: Self, zone: String) -> Result[DateTimeParts, String] { parts_in_zone(self, zone) }
+  pub fn to_date(self: Self, zone: String) -> Result[Date, String] { to_date(self, zone) }
+}

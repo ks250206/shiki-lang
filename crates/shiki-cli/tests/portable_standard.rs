@@ -111,6 +111,7 @@ import std.serde
 
 fn run() -> Result[String, String] {
   assert math.gcd(48, 18)? == 6
+  assert math.gcd(Int.MIN, -1)? == 1
   assert path.normalize("/a/b/../c") == "/a/c"
   let gz = compress.gzip_text("shiki-portable-compress")?
   assert compress.gunzip_text(gz)? == "shiki-portable-compress"
@@ -123,6 +124,9 @@ fn run() -> Result[String, String] {
   ])?
   assert graph.topological_sort(g)? == [0, 1, 2]
   let d = time.add_months(time.from_ymd(2024, 1, 31)?, 1)?
+  let escaped = serde.parse_json("\"\\u0000\\uD83D\\uDE00\"")?
+  assert escaped == serde.Text("\u{0}😀")
+  assert serde.parse_json(serde.stringify_json(escaped))? == escaped
   let doc = serde.parse_json("{\"k\":42}")?
   Ok(d.iso + " " + serde.stringify_json(doc))
 }
@@ -143,5 +147,281 @@ fn main() effects { Console } { println(run()) }
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":42})\n");
+    }
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_tier2_stdlib_modules_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.uncertain
+import std.optimize
+import std.geometry as geo
+import std.dsp
+import std.linalg
+import std.spectroscopy as spec
+import std.text
+import std.collections as col
+import std.semver
+import std.archive
+import std.binary
+import std.bytes
+import std.serde
+import std.xml
+import std.markdown as md
+import std.template as tpl
+import std.retry
+import std.cron
+import std.time
+import std.prompt
+
+fn run() -> Result[String, String] {
+  let r = uncertain.new(5.0, 0.1)?.div(uncertain.new(2.0, 0.05)?)?
+  assert (r.value - 2.5).abs() < 1e-12
+  let root = optimize.brent(fn(x: F64) { x * x - 4.0 }, 0.0, 5.0, optimize.default_root_options())?
+  assert (root.root - 2.0).abs() < 1e-9
+  assert geo.vec2(3.0, 4.0).norm() == 5.0
+  assert dsp.convolve([1.0, 2.0], [3.0, 4.0])? == [3.0, 10.0, 8.0]
+  assert linalg.det(linalg.from_rows([[4.0, 2.0], [2.0, 3.0]])?)? == 8.0
+  assert spec.atomic_mass("Si") == Some(28.085)
+  assert text.to_snake_case("HTTPStatus") == "http_status"
+  assert col.union_find(3)?.union(0, 2)?.component_count() == 2
+  assert semver.parse("1.2.3")?.satisfies(semver.parse_req("^1.0.0")?)
+  let tgz = archive.to_tar_gz([archive.entry("a.txt", bytes.utf8("hi")?)?])?
+  assert archive.from_tar_gz(tgz, archive.default_extract_options())?.len() == 1
+  let cbor = binary.to_cbor(serde.Int(99))?
+  assert binary.from_cbor(cbor)? == serde.Int(99)
+  assert xml.parse("<x>ok</x>")?.text_content() == "ok"
+  assert md.to_html("**hi**")? == "<p><strong>hi</strong></p>"
+  assert tpl.render_html("{{ a }}", serde.Object([("a", serde.Text("ok"))]))? == "ok"
+  assert retry.schedule(retry.default_backoff_options(1))?.len() == 3
+  let next = cron.parse("0 9 * * *")?.next_after(time.parse("2024-06-03T08:00:00Z")?, "UTC", 2)?.unwrap()
+  let p = prompt.builder().system("s").user("u").fit_budget(100)?
+  Ok(time.format(next, "UTC")? + " " + p.to_messages().len().to_string())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(2024-06-03T09:00:00Z 2)\n");
+    }
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_tier3_stdlib_modules_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r##"
+import std.bytes
+import std.cache
+import std.color
+import std.control
+import std.diag
+import std.expr
+import std.fsm
+import std.geo
+import std.ini
+import std.interp
+import std.ip
+import std.mime
+import std.otp
+import std.polynomial
+import std.schema
+
+fn run() -> Result[String, String] {
+  // control
+  let cfg = control.pid_config(1.0, 0.5, 0.0, -10.0, 10.0)?
+  let (u, _) = control.pid(cfg).step(2.0, 0.0, 0.5)?
+  assert u > 2.0
+
+  // interp
+  let p = interp.pchip([0.0, 1.0, 2.0], [0.0, 1.0, 2.0])?
+  assert (p.eval(0.5)? - 0.5).abs() < 1e-12
+
+  // polynomial
+  let poly = polynomial.from_coeffs([-6.0, 11.0, -6.0, 1.0])?
+  let roots = polynomial.real_roots(poly, 0.0, 4.0, 32)?
+  assert roots.len() == 3
+
+  // color
+  let hex = color.from_hex("#3366cc")?.to_hex()
+  assert hex == "#3366cc"
+
+  // geo
+  let gh = geo.to_geohash(geo.lat_lon(35.6762, 139.6503)?, 5)?
+  assert gh.len() == 5
+
+  // schema
+  let errs = schema.validate_json("{\"type\":\"integer\",\"minimum\":1}", "42")?
+  assert errs.is_empty()
+
+  // ip
+  let net = ip.parse_cidr4("10.0.0.5/24")?
+  assert net.contains(ip.parse_v4("10.0.0.200")?)
+
+  // otp (SHA-1 & SHA-256 RFC vectors)
+  let sec = bytes.utf8("12345678901234567890")?
+  let code = otp.hotp(sec, 0, 6, otp.Sha1)?
+  assert code == "755224"
+  let sec32 = bytes.utf8("12345678901234567890123456789012")?
+  let opts256 = otp.TotpOptions.try_from(8, 30, 1, otp.Sha256)?
+  let totp256 = otp.totp(sec32, 59, opts256)?
+  assert totp256 == "46119246"
+
+  // mime
+  let best = mime.negotiate("text/html;q=0.5, application/json;q=0.9", ["text/html", "application/json"])?
+  assert best == Some("application/json")
+
+  // cache
+  let c = cache.ttl_cache[Int](2)?.put("k", 7, 100, 0)?
+  assert c.peek("k", 50) == Some(7)
+
+  // ini
+  let doc = ini.parse("[app]\nport = 8080\n")?
+  assert doc.get_int("app", "port")? == Some(8080)
+
+  // expr
+  let neg_sq = expr.parse("-x^2")?.eval([("x", 3.0)])?
+  assert (neg_sq + 9.0).abs() < 1e-12
+  let de = expr.parse("x^2 + 3*x")?.diff("x")?.simplify()
+  assert (de.eval([("x", 4.0)])? - 11.0).abs() < 1e-12
+
+  // fsm
+  let m = fsm.machine("a", ["a", "b"], [fsm.transition("a", "go", "b")])?
+  assert m.step("a", "go")? == "b"
+
+  // diag
+  let sp = diag.span(0, 3)?
+  let rendered = diag.render("foo = 1", diag.error("bad", "t.shiki", sp).with_code("E1"))?
+  assert rendered.contains("^^^")
+
+  Ok(code + " " + totp256 + " " + gh)
+}
+
+fn main() effects { Console } { println(run()) }
+"##,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(755224 46119246 xn76c)\n");
+    }
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_adr0067_conformance_agrees() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.url
+import std.uuid
+import std.time
+import std.serde
+import std.exact
+import std.graph
+import std.http
+import std.cli
+import std.log
+import std.process
+import std.regex
+import std.i18n
+import std.data
+import std.image
+import std.signal
+import std.plot
+import std.numpy as np
+import std.numeric
+import std.stats
+import std.ai
+import std.ml
+import std.math
+import std.test
+import std.random
+
+fn run() -> Result[String, String] {
+  let u = url.parse("https://example.com/a?x=1")?
+  assert u.origin() == "https://example.com"
+  let id = uuid.parse("550e8400-e29b-41d4-a716-446655440000")?
+  assert id.to_string() == "550e8400-e29b-41d4-a716-446655440000"
+  let d = time.from_ymd(2024, 1, 31)?.add_months(1)?
+  assert d.to_string() == "2024-02-29"
+  let doc = serde.parse_json("{\"k\":7}")?
+  assert doc.get("k").unwrap().as_int() == Some(7)
+  assert exact.interval(1.0, 5.0)?.midpoint() == 3.0
+  let g = graph.directed(2)?.add_edge(0, 1, 3.0)?
+  assert g.dijkstra(0)?.distance(1)? == Some(3.0)
+  let resp = http.text(200, "ok")?.with_cors_options(http.cors_options("https://example.com"))?
+  assert resp.is_success() && resp.header("access-control-allow-origin") == Some("https://example.com")
+  assert cli.parse_flags(["--v"], [])?.has_flag("v")
+  let rec = log.record(log.Info, "svc", "hi", []).with_field("k", "v")
+  assert rec.to_json().contains("\"k\":\"v\"")
+  assert process.command("sh").with_arg("-c").args == ["-c"]
+  assert regex.find_span("本+", "日本本")?.unwrap().byte_len() == 6
+  assert i18n.locale("ja-JP")?.to_string() == "ja-JP"
+  let df = data.read_csv("k,v\na,1\nb,2\n")?
+  assert df.row_count() == 2
+  let im = image.rgb(2, 2, [255,0,0, 0,255,0, 0,0,255, 255,255,255])?
+  assert im.crop_rect(image.CropRect { x: 0, y: 0, width: 1, height: 1 })?.width == 1
+  assert signal.find_peaks_with([0.0, 2.0, 0.0], signal.default_peak_options())?.len() == 1
+  let ser = plot.line("s", ("x", [0.0, 1.0]), ("y", [1.0, 2.0]))
+  assert ser.to_trace().with_stroke(plot.default_stroke_options()).on_secondary_axis() == plot.secondary(plot.stroke(plot.trace(ser), 0.8, "none", "solid"))
+  let arr = np.array([1.0, 2.0, 3.0, 4.0], [2, 2])?
+  assert arr.slice_range(np.SliceRange { axis: 1, start: 1, stop: -1, step: -1 })?.to_values() == [2.0, 1.0, 4.0, 3.0]
+  assert numeric.rk45_with(fn(t: F64, y: Array[F64]) { [-y[0]] }, 0.0, 1.0, [1.0], numeric.default_ode_options())?.len() == 1
+  assert math.is_close_with(1.0, 1.0 + 1e-12, math.default_close_options())?
+  test.for_all_ints_with(test.IntPropertyOptions { seed: 1, cases: 10, low: 0, high: 5 }, fn(x: Int) { x >= 0 && x < 5 })?
+  let dice = random.integers_in(7, 5, random.IntRange { low: 1, high: 7 })?
+  assert dice.len() == 5
+  let reg = stats.linregress([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])?
+  assert (reg.predict(4.0)? - 8.0).abs() < 1e-9
+  assert ai.sample_with([0.1, 2.0], ai.default_sample_options(1))? >= 0
+  assert ml.scaler([1.0, 2.0, 3.0])?.transform(2.0) == 0.0
+  Ok(d.to_string() + " " + doc.to_json())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":7})\n");
     }
 }

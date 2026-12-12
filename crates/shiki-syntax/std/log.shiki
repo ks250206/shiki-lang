@@ -1,4 +1,5 @@
 module std.log
+import std.serde
 
 pub enum Level {
   Debug,
@@ -50,7 +51,8 @@ pub fn record(level: Level, target: String, message: String, fields: Array[(Stri
 }
 
 fn escape_value(text: String) -> String {
-  text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+  let quoted = serde.stringify_json(serde.Text(text))
+  quoted.substring(1, quoted.len() - 1).unwrap()
 }
 
 pub fn format_text(rec: Record) -> String {
@@ -120,4 +122,18 @@ pub fn warn(target: String, message: String) effects { Console } {
 
 pub fn error(target: String, message: String) effects { Console } {
   println(format_text(record(Error, target, message, [])))
+}
+
+impl Level {
+  pub fn to_string(self: Self) -> String { level_name(self) }
+  pub fn rank(self: Self) -> Int { level_rank(self) }
+  pub fn is_enabled(self: Self, minimum: Level) -> Bool { should_log(self, minimum) }
+}
+
+impl Record {
+  pub fn with_field(self: Self, key: String, value: String) -> Self {
+    Record { level: self.level, target: self.target, message: self.message, fields: self.fields.push((key, value)) }
+  }
+  pub fn to_text(self: Self) -> String { format_text(self) }
+  pub fn to_json(self: Self) -> String { format_json(self) }
 }

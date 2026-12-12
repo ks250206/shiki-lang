@@ -55,7 +55,7 @@ Ok(試料X)
 - `std.bytes` では `utf8` と `from_utf8`、`hex` と `from_hex`、`base64` と `from_base64` が対になります。バイト列は [画像](../images/)や `Fs.read_bytes` と同じ `Array[Int]` です。0〜255 の範囲外の値、不正な UTF-8 や Base64 は `Err` になります。
 - Latin-1、Windows-1252、Shift_JIS のバイト列は、それぞれ `bytes.from_latin1`、`bytes.from_windows1252`、`bytes.from_shift_jis` で変換します。例えば `bytes.from_latin1([181, 65])` は `Ok("µA")`、`bytes.from_windows1252([128])` は `Ok("€")`、`bytes.from_shift_jis([147, 250, 150, 123])` は `Ok("日本")` です。Latin-1 では 128 は制御文字です。不完全な Shift_JIS は `Err` になります。大きなファイルは [行単位で読み取れます](../files/)。
 - `hash.sha256` と `hash.sha512` は小文字の 16 進文字列を返します。表示上同じ文字でも、元のバイト列が異なるとハッシュが変わります。
-- `uuid.parse` と `uuid.format` はハイフン付きの文字列、`uuid.from_bytes` と `uuid.bytes` は 16 バイトの配列を扱います。`uuid.v7(millis, random)` には Unix 時刻のミリ秒と 10 バイトの乱数を渡します。同じ引数なら同じ UUID になります。
+- `uuid.parse` と `uuid.format` はハイフン付きの文字列、`uuid.from_bytes` と `uuid.bytes` は 16 バイトの配列を扱います。値に対するメソッド `id.to_string()`、`id.to_bytes()?` でも同じ結果を得られます。`uuid.v7(millis, random)` には Unix 時刻のミリ秒と 10 バイトの乱数を渡します。同じ引数なら同じ UUID になります。
 
 ## 桁と丸め方を決める
 

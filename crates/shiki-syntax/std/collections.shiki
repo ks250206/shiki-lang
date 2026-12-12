@@ -26,9 +26,17 @@ impl UnionFind {
 
   pub fn find(self: Self, x: Int) -> Result[Int, String] {
     if x < 0 || x >= self.parent.len() { return Err("index out of bounds") }
+    // A parent chain longer than the set can only come from a malformed
+    // UnionFind.try_from (a cycle or an out-of-range parent).
     let mut cur = x
+    let mut steps = 0
     while self.parent[cur] != cur {
-      cur = self.parent[cur]
+      let next = self.parent[cur]
+      steps += 1
+      if next < 0 || next >= self.parent.len() || steps > self.parent.len() {
+        return Err("corrupt union-find parent chain")
+      }
+      cur = next
     }
     Ok(cur)
   }
@@ -51,7 +59,7 @@ impl UnionFind {
       parent[rb] = ra
       rank[ra] = rank[ra] + 1
     }
-    Self.try_from(parent, rank, self.components - 1)
+    UnionFind.try_from(parent, rank, self.components - 1)
   }
 }
 
@@ -60,7 +68,7 @@ impl UnionFind {
 pub struct BitSet {
   size: Int,
   words: Array[Int],
-  invariant size >= 0
+  invariant size >= 0 && words.len() == (size + 59) / 60
 }
 
 pub fn bit_set(size: Int) -> Result[BitSet, String] {
@@ -87,7 +95,7 @@ impl BitSet {
     let b = index % 60
     let mut words = self.words
     words[w] = words[w] | (1 << b)
-    Self.try_from(self.size, words)
+    BitSet.try_from(self.size, words)
   }
 
   pub fn remove(self: Self, index: Int) -> Result[Self, String] {
@@ -99,7 +107,7 @@ impl BitSet {
     if (words[w] & bit) != 0 {
       words[w] = words[w] ^ bit
     }
-    Self.try_from(self.size, words)
+    BitSet.try_from(self.size, words)
   }
 
   pub fn count_ones(self: Self) -> Int {
@@ -120,7 +128,7 @@ impl BitSet {
     for i in 0..<self.words.len() {
       words = words.push(self.words[i] | other.words[i])
     }
-    Self.try_from(self.size, words)
+    BitSet.try_from(self.size, words)
   }
 
   pub fn intersect(self: Self, other: Self) -> Result[Self, String] {
@@ -129,7 +137,7 @@ impl BitSet {
     for i in 0..<self.words.len() {
       words = words.push(self.words[i] & other.words[i])
     }
-    Self.try_from(self.size, words)
+    BitSet.try_from(self.size, words)
   }
 }
 
@@ -179,7 +187,7 @@ impl[V] LruCache[V] {
     match found {
       Some(v) => {
         next = next.push((key, v))
-        (Some(v), Self.try_from[V](self.cap, next).unwrap())
+        (Some(v), LruCache.try_from[V](self.cap, next).unwrap())
       }
       None => (None, self),
     }
@@ -194,7 +202,7 @@ impl[V] LruCache[V] {
     if next.len() > self.cap {
       next = next.slice(1, next.len()).unwrap_or([])
     }
-    Self.try_from[V](self.cap, next).unwrap()
+    LruCache.try_from[V](self.cap, next).unwrap()
   }
 
   pub fn remove(self: Self, key: String) -> Self {
@@ -202,7 +210,7 @@ impl[V] LruCache[V] {
     for pair in self.entries {
       if pair.0 != key { next = next.push(pair) }
     }
-    Self.try_from[V](self.cap, next).unwrap()
+    LruCache.try_from[V](self.cap, next).unwrap()
   }
 
   pub fn keys(self: Self) -> Array[String] {
@@ -217,7 +225,7 @@ impl[V] LruCache[V] {
 pub struct RingBuffer[T] {
   cap: Int,
   items: Deque[T],
-  invariant cap > 0
+  invariant cap > 0 && items.len() <= cap
 }
 
 pub fn ring_buffer[T](capacity: Int) -> Result[RingBuffer[T], String] {
@@ -240,12 +248,12 @@ impl[T] RingBuffer[T] {
       }
     }
     q = q.push_back(value)
-    Self.try_from[T](self.cap, q).unwrap()
+    RingBuffer.try_from[T](self.cap, q).unwrap()
   }
 
   pub fn pop_front(self: Self) -> Option[(T, Self)] {
     match self.items.pop_front() {
-      Some((v, rest)) => Some((v, Self.try_from[T](self.cap, rest).unwrap())),
+      Some((v, rest)) => Some((v, RingBuffer.try_from[T](self.cap, rest).unwrap())),
       None => None,
     }
   }

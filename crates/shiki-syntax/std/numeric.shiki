@@ -213,28 +213,47 @@ pub fn rk45(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array
     let last = h.abs() >= (b - t).abs()
     if last { h = b - t }
     if t + h == t {
-      return Err("RK45 step underflow")
+      return Err("RK45 step underflow; the problem may be stiff, try numeric.stiff")
     }
     let mut k: Array[Array[F64]] = []
     let mut next = y
+    // A trial step that overshoots into non-finite values is rejected like
+    // one with a large error, so the step shrinks instead of failing.
+    let mut finite = true
     for j in 0..<7 {
-      next = stage(y, h, k, weights[j])?
-      let slope = f(number(t + times[j] * h)?, next)
-      if slope.len() != y.len() {
-        return Err("derivative dimension mismatch")
-      }
-      for v in slope { if !v.is_finite() {
-          return Err("non-finite derivative")
+      if finite {
+        match stage(y, h, k, weights[j]) {
+          Ok(point) => {
+            next = point
+            let slope = f(number(t + times[j] * h)?, next)
+            if slope.len() != y.len() {
+              return Err("derivative dimension mismatch")
+            }
+            for v in slope {
+              if !v.is_finite() {
+                if j == 0 { return Err("non-finite derivative") }
+                finite = false
+              }
+            }
+            k = k.push(slope)
+          },
+          Err(e) => { finite = false },
         }
       }
-      k = k.push(slope)
     }
-    let coarse = stage(y, h, k, low)?
-    let mut error = 0.0
-    for i in 0..<y.len() {
-      let scale = if y[i].abs() > next[i].abs() { y[i].abs() } else { next[i].abs() }
-      let ratio = number((next[i] - coarse[i]).abs() / number(atol + rtol * scale)?)?
-      if ratio > error { error = ratio }
+    let mut error = 1.0e300
+    if finite {
+      match stage(y, h, k, low) {
+        Ok(coarse) => {
+          error = 0.0
+          for i in 0..<y.len() {
+            let scale = if y[i].abs() > next[i].abs() { y[i].abs() } else { next[i].abs() }
+            let ratio = (next[i] - coarse[i]).abs() / number(atol + rtol * scale)?
+            if !ratio.is_finite() { error = 1.0e300 } else if ratio > error { error = ratio }
+          }
+        },
+        Err(e) => (),
+      }
     }
     if error <= 1.0 {
       t += h
@@ -245,7 +264,7 @@ pub fn rk45(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array
       if error < 0.03125 { h *= 2.0 }
     } else { h *= 0.5 }
   }
-  Err("RK45 step limit exceeded")
+  Err("RK45 step limit exceeded; the problem may be stiff, try numeric.stiff")
 }
 
 pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64, steps: Int) -> Result[Array[F64], String] {
@@ -353,4 +372,459 @@ pub fn gradient(x: Array[F64], y: Array[F64]) -> Result[Array[F64], String] {
     slope = next
   }
   Ok(out)
+}
+
+// Nonlinear least squares for y ≈ model(x, p) (Levenberg–Marquardt).
+// The Jacobian comes from reverse-mode differentiation of the model at each
+// point, so the model may use any differentiable F64 operation.
+pub struct FitOptions {
+  pub lower: Array[F64],
+  pub upper: Array[F64],
+  pub vary: Array[Bool],
+  pub sigma: Array[F64],
+  pub max_iterations: Int,
+  pub tolerance: F64,
+}
+
+pub struct CurveFit {
+  pub params: Array[F64],
+  pub errors: Array[F64],
+  pub covariance: Array[Array[F64]],
+  pub residuals: Array[F64],
+  pub chi_square: F64,
+  pub reduced_chi_square: F64,
+  pub r_squared: F64,
+  pub iterations: Int,
+}
+
+// Unbounded, all parameters free, unit weights.
+pub fn fit_options(count: Int) -> FitOptions {
+  FitOptions {
+    lower: (0..<count).map(fn(i: Int) { -1.0e308 }).collect(),
+    upper: (0..<count).map(fn(i: Int) { 1.0e308 }).collect(),
+    vary: (0..<count).map(fn(i: Int) { true }).collect(),
+    sigma: [],
+    max_iterations: 200,
+    tolerance: 1.0e-10,
+  }
+}
+
+pub fn curve_fit(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], initial: Array[F64]) -> Result[CurveFit, String] {
+  curve_fit_with(model, x, y, initial, fit_options(initial.len()))
+}
+
+// Solve the symmetric system a·z = b by Gaussian elimination with partial
+// pivoting. Returns Err for a singular matrix.
+fn solve_dense(a: Array[Array[F64]], b: Array[F64]) -> Result[Array[F64], String] {
+  let n = b.len()
+  let mut m = a
+  let mut v = b
+  for col in 0..<n {
+    let mut pivot = col
+    for r in (col + 1)..<n {
+      if m[r][col].abs() > m[pivot][col].abs() { pivot = r }
+    }
+    if m[pivot][col] == 0.0 || !m[pivot][col].is_finite() {
+      return Err("singular normal matrix")
+    }
+    if pivot != col {
+      let row = m[col]
+      m[col] = m[pivot]
+      m[pivot] = row
+      let t = v[col]
+      v[col] = v[pivot]
+      v[pivot] = t
+    }
+    for r in (col + 1)..<n {
+      let f = m[r][col] / m[col][col]
+      if f != 0.0 {
+        let mut row = m[r]
+        for c in col..<n { row[c] -= f * m[col][c] }
+        m[r] = row
+        v[r] -= f * v[col]
+      }
+    }
+  }
+  let mut z = v
+  for k in 0..<n {
+    let r = n - 1 - k
+    let mut s = v[r]
+    for c in (r + 1)..<n { s -= m[r][c] * z[c] }
+    z[r] = s / m[r][r]
+  }
+  for value in z {
+    if !value.is_finite() {
+      return Err("singular normal matrix")
+    }
+  }
+  Ok(z)
+}
+
+fn clip(p: Array[F64], options: FitOptions) -> Array[F64] {
+  (0..<p.len()).map(fn(i: Int) { p[i].clamp(options.lower[i], options.upper[i]) }).collect()
+}
+
+fn weighted_ssr(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], w: Array[F64], p: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<x.len() {
+    let r = (y[i] - model(x[i], p)) / w[i]
+    s += r * r
+  }
+  s
+}
+
+// Rows of the weighted Jacobian restricted to the free parameters.
+fn jacobian(model: fn(F64, Array[F64]) -> F64, x: Array[F64], w: Array[F64], p: Array[F64], free: Array[Int]) -> Result[Array[Array[F64]], String] {
+  let mut rows: Array[Array[F64]] = []
+  for i in 0..<x.len() {
+    let xi = x[i]
+    let g = p.grad(fn(q: Array[F64]) { model(xi, q) })?
+    rows = rows.push(free.iter().map(fn(j: Int) { g[j] / w[i] }).collect())
+  }
+  Ok(rows)
+}
+
+fn normal(rows: Array[Array[F64]], x: Array[F64], y: Array[F64], w: Array[F64], model: fn(F64, Array[F64]) -> F64, p: Array[F64]) -> (Array[Array[F64]], Array[F64]) {
+  let k = if rows.is_empty() { 0 } else { rows[0].len() }
+  let mut a = (0..<k).map(fn(i: Int) { (0..<k).map(fn(j: Int) { 0.0 }).collect() }).collect()
+  let mut g = (0..<k).map(fn(i: Int) { 0.0 }).collect()
+  for i in 0..<rows.len() {
+    let r = (y[i] - model(x[i], p)) / w[i]
+    let row = rows[i]
+    for u in 0..<k {
+      g[u] += row[u] * r
+      let mut line = a[u]
+      for v in u..<k { line[v] += row[u] * row[v] }
+      a[u] = line
+    }
+  }
+  for u in 0..<k {
+    for v in 0..<u {
+      let mut line = a[u]
+      line[v] = a[v][u]
+      a[u] = line
+    }
+  }
+  (a, g)
+}
+
+pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], initial: Array[F64], options: FitOptions) -> Result[CurveFit, String] {
+  let n = x.len()
+  let count = initial.len()
+  if n == 0 || n != y.len() || n > 65536 {
+    return Err("expected 1 to 65536 paired samples")
+  }
+  if count == 0 || count > 64 {
+    return Err("expected 1 to 64 parameters")
+  }
+  if options.lower.len() != count || options.upper.len() != count || options.vary.len() != count {
+    return Err("bounds and vary must match the parameter count")
+  }
+  if !options.sigma.is_empty() && options.sigma.len() != n {
+    return Err("sigma must be empty or match the sample count")
+  }
+  if options.max_iterations < 1 || options.max_iterations > 100000 || !(options.tolerance > 0.0) || !options.tolerance.is_finite() {
+    return Err("invalid iteration limit or tolerance")
+  }
+  for i in 0..<n {
+    if !x[i].is_finite() || !y[i].is_finite() {
+      return Err("non-finite sample")
+    }
+  }
+  for i in 0..<count {
+    if !initial[i].is_finite() || !(options.lower[i] <= options.upper[i]) {
+      return Err("invalid initial value or bounds")
+    }
+  }
+  let w = if options.sigma.is_empty() { (0..<n).map(fn(i: Int) { 1.0 }).collect() } else { options.sigma }
+  for s in w {
+    if !(s > 0.0) || !s.is_finite() {
+      return Err("sigma must be positive and finite")
+    }
+  }
+  let free = (0..<count).filter(fn(i: Int) { options.vary[i] }).collect()
+  let k = free.len()
+  if k == 0 {
+    return Err("no free parameters")
+  }
+  if n <= k {
+    return Err("expected more samples than free parameters")
+  }
+  let mut p = clip(initial, options)
+  let mut ssr = weighted_ssr(model, x, y, w, p)
+  if !ssr.is_finite() {
+    return Err("non-finite residual at the initial parameters")
+  }
+  // The step scales lambda by diag(J'J) below. Scaling twice would make
+  // convergence depend on the units of the measurement uncertainties.
+  let mut lambda = 1.0e-3
+  let mut iterations = 0
+  let mut done = false
+  while !done {
+    let rows = jacobian(model, x, w, p, free)?
+    let (a, g) = normal(rows, x, y, w, model, p)
+    let mut accepted = false
+    while !accepted && !done {
+      iterations += 1
+      if iterations > options.max_iterations {
+        return Err("fit did not converge within " + options.max_iterations.to_string() + " iterations")
+      }
+      // Marquardt scaling: damp each direction by its own curvature.
+      // A parameter on a bound whose descent direction points outward is
+      // held for this step, so the others still reach their optimum.
+      let mut damped = a
+      let mut rhs = g
+      for u in 0..<k {
+        let j = free[u]
+        let held = (p[j] <= options.lower[j] && g[u] < 0.0) || (p[j] >= options.upper[j] && g[u] > 0.0)
+        let mut line = damped[u]
+        if held {
+          line = (0..<k).map(fn(v: Int) { 0.0 }).collect()
+          line[u] = 1.0
+          rhs[u] = 0.0
+          for v in 0..<k {
+            if v != u {
+              let mut other = damped[v]
+              other[u] = 0.0
+              damped[v] = other
+            }
+          }
+        } else {
+          line[u] = a[u][u] + lambda * if a[u][u] > 0.0 { a[u][u] } else { 1.0 }
+        }
+        damped[u] = line
+      }
+      let step = solve_dense(damped, rhs)
+      match step {
+        Err(e) => { lambda *= 10.0 },
+        Ok(delta) => {
+          let mut trial = p
+          for u in 0..<k { trial[free[u]] = p[free[u]] + delta[u] }
+          trial = clip(trial, options)
+          let next = weighted_ssr(model, x, y, w, trial)
+          if next.is_finite() && next <= ssr {
+            let mut moved = 0.0
+            for u in 0..<k {
+              let j = free[u]
+              moved = moved.max((trial[j] - p[j]).abs() / (p[j].abs() + options.tolerance))
+            }
+            let gain = ssr - next
+            p = trial
+            ssr = next
+            lambda = (lambda / 10.0).max(1.0e-15)
+            accepted = true
+            if gain <= options.tolerance * ssr || moved <= options.tolerance {
+              done = true
+            }
+          } else {
+            lambda *= 10.0
+          }
+        },
+      }
+      if !accepted && lambda > 1.0e16 {
+        // No downhill step remains at machine precision: a stationary point.
+        done = true
+      }
+    }
+  }
+  let rows = jacobian(model, x, w, p, free)?
+  let (a, g) = normal(rows, x, y, w, model, p)
+  let dof = (n - k).to_f64()
+  let scale = ssr / dof
+  // Columns of the inverse normal matrix give the covariance of free parameters.
+  let mut covariance = (0..<count).map(fn(i: Int) { (0..<count).map(fn(j: Int) { 0.0 }).collect() }).collect()
+  for u in 0..<k {
+    let unit = (0..<k).map(fn(i: Int) { if i == u { 1.0 } else { 0.0 } }).collect()
+    let column = solve_dense(a, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
+    for v in 0..<k {
+      let mut line = covariance[free[v]]
+      line[free[u]] = column[v] * scale
+      covariance[free[v]] = line
+    }
+  }
+  // Rounding in the column solves leaves a tiny asymmetry; average it out.
+  for i in 0..<count {
+    for j in 0..<i {
+      let average = 0.5 * (covariance[i][j] + covariance[j][i])
+      let mut row = covariance[i]
+      row[j] = average
+      covariance[i] = row
+      let mut col = covariance[j]
+      col[i] = average
+      covariance[j] = col
+    }
+  }
+  let cov = covariance
+  let best = p
+  let errors = (0..<count).map(fn(i: Int) { cov[i][i].max(0.0).sqrt() }).collect()
+  let residuals = (0..<n).map(fn(i: Int) { y[i] - model(x[i], best) }).collect()
+  let mut mean = 0.0
+  for i in 0..<n { mean += (y[i] - mean) / (i + 1).to_f64() }
+  let mut total = 0.0
+  let mut plain = 0.0
+  for i in 0..<n {
+    total += (y[i] - mean) * (y[i] - mean)
+    plain += residuals[i] * residuals[i]
+  }
+  Ok(CurveFit {
+      params: best,
+      errors: errors,
+      covariance: cov,
+      residuals: residuals,
+      chi_square: ssr,
+      reduced_chi_square: scale,
+      r_squared: if total > 0.0 { 1.0 - plain / total } else if plain == 0.0 { 1.0 } else { 0.0 },
+      iterations: iterations,
+    })
+}
+
+// Stiff initial value problems y' = f(t, y) with the two-stage, L-stable
+// Rosenbrock method ROS2 (γ = 1 + 1/√2). Time is appended as an extra state
+// with t' = 1, so the Jacobian from automatic differentiation also covers an
+// explicit time dependence. The embedded first-order solution controls the
+// step. Each step solves two dense linear systems of size n + 1.
+fn augmented(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Array[F64], String] {
+  let n = z.len() - 1
+  let slope = f(z[n], z.slice(0, n).unwrap_or([]))
+  if slope.len() != n { return Err("derivative dimension mismatch") }
+  Ok(slope.push(1.0))
+}
+
+fn stiff_jacobian(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Array[Array[F64]], String] {
+  let n = z.len() - 1
+  let mut rows: Array[Array[F64]] = []
+  for i in 0..<n {
+    rows = rows.push(z.grad(fn(q: Array[F64]) { f(q[n], q.slice(0, n).unwrap_or([]))[i] })?)
+  }
+  // The time row of an autonomous t' = 1 is zero.
+  Ok(rows.push((0..<(n + 1)).map(fn(j: Int) { 0.0 }).collect()))
+}
+
+pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], atol: F64, rtol: F64) -> Result[Array[F64], String] {
+  let n = initial.len()
+  if n == 0 || n > 256 || !a.is_finite() || !b.is_finite() || !atol.is_finite() || atol <= 0.0 || !rtol.is_finite() || rtol < 0.0 {
+    return Err("invalid stiff solver input")
+  }
+  for value in initial { if !value.is_finite() {
+      return Err("invalid initial value")
+    }
+  }
+  if a == b {
+    return Ok(initial)
+  }
+  let gamma = 1.0 + 1.0 / 2.0.sqrt()
+  let direction = if b > a { 1.0 } else { -1.0 }
+  let mut z = initial.push(a)
+  let first = augmented(f, z)?
+  // Start from a step that changes each component by about its tolerance.
+  let mut rate = 0.0
+  for i in 0..<n {
+    if !first[i].is_finite() { return Err("non-finite derivative") }
+    let scale = number(atol + rtol * initial[i].abs())?
+    rate = rate.max(first[i].abs() / scale)
+  }
+  let span = number(b - a)?.abs()
+  let mut h = direction * if rate > 0.0 { (0.5 / rate).min(span) } else { span }.max(span * 1.0e-12)
+  // At an epoch-sized time the heuristic can be smaller than one ULP.
+  // Enlarge only the initial guess. A rejected minimum step must still fail.
+  if h == 0.0 { h = b - a }
+  while a + h == a { h *= 2.0 }
+  for step in 0..<200000 {
+    let t = z[n]
+    let target = if h.abs() >= (b - t).abs() { b } else { t + h }
+    if target == t {
+      return Err("stiff solver step underflow")
+    }
+    // Integrate over exactly the elapsed time represented by the endpoints.
+    h = target - t
+    let here = z
+    let width = h
+    let fz = augmented(f, here)?
+    let jac = stiff_jacobian(f, here)?
+    // M = I - γ h J
+    let m = (0..<(n + 1)).map(fn(i: Int) {
+        (0..<(n + 1)).map(fn(j: Int) { (if i == j { 1.0 } else { 0.0 }) - gamma * width * jac[i][j] }).collect()
+      }).collect()
+    let mut accepted = false
+    let mut shrink = 0.5
+    match solve_dense(m, fz) {
+      Err(e) => (),
+      Ok(k1) => {
+        let mid = (0..<n).map(fn(i: Int) { here[i] + width * k1[i] }).collect().push(target)
+        let f2 = augmented(f, mid)?
+        let rhs = (0..<(n + 1)).map(fn(i: Int) { f2[i] - 2.0 * k1[i] }).collect()
+        match solve_dense(m, rhs) {
+          Err(e) => (),
+          Ok(k2) => {
+            let next = (0..<n).map(fn(i: Int) { here[i] + width * (1.5 * k1[i] + 0.5 * k2[i]) }).collect().push(target)
+            let mut error = 0.0
+            for i in 0..<n {
+              let scale = number(atol + rtol * z[i].abs().max(next[i].abs()))?
+              let e = 0.5 * h * (k1[i] + k2[i]) / scale
+              error += e * e
+            }
+            error = (error / n.to_f64()).sqrt()
+            let finite = next.iter().all(fn(v: F64) { v.is_finite() })
+            if finite && error.is_finite() && error <= 1.0 {
+              z = next
+              accepted = true
+              if target == b {
+                return Ok(z.slice(0, n).unwrap_or([]))
+              }
+            }
+            let factor = if error.is_finite() && error > 0.0 { (0.9 / error.sqrt()).clamp(0.2, 5.0) } else if error == 0.0 { 5.0 } else { 0.2 }
+            if accepted { h *= factor } else { shrink = factor.min(0.5) }
+          },
+        }
+      },
+    }
+    if !accepted {
+      h *= shrink
+      if t + h == target { return Err("stiff solver step underflow") }
+    }
+  }
+  Err("stiff solver step limit exceeded")
+}
+
+// Integrate through increasing (or decreasing) output times and return the
+// state at each of them; times[0] is the initial time.
+pub fn stiff_path(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initial: Array[F64], atol: F64, rtol: F64) -> Result[Array[Array[F64]], String] {
+  if times.len() < 2 || times.len() > 65536 {
+    return Err("expected 2 to 65536 output times")
+  }
+  let ascending = times[1] > times[0]
+  for i in 1..<times.len() {
+    if !times[i - 1].is_finite() || !times[i].is_finite() || times[i] == times[i - 1] || (times[i] > times[i - 1]) != ascending {
+      return Err("output times must be strictly monotonic")
+    }
+  }
+  let mut out = [initial]
+  let mut y = initial
+  for i in 1..<times.len() {
+    y = stiff(f, times[i - 1], times[i], y, atol, rtol)?
+    out = out.push(y)
+  }
+  Ok(out)
+}
+
+// Named ODE tolerance options (ADR 0067) to prevent swapping `atol` (> 0) and `rtol` (>= 0).
+pub struct OdeOptions {
+  pub atol: F64,
+  pub rtol: F64,
+}
+
+pub fn default_ode_options() -> OdeOptions {
+  OdeOptions { atol: 1.0e-8, rtol: 1.0e-6 }
+}
+
+pub fn rk45_with(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], opts: OdeOptions) -> Result[Array[F64], String] {
+  rk45(f, a, b, initial, opts.atol, opts.rtol)
+}
+
+pub fn stiff_with(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], opts: OdeOptions) -> Result[Array[F64], String] {
+  stiff(f, a, b, initial, opts.atol, opts.rtol)
+}
+
+pub fn stiff_path_with(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initial: Array[F64], opts: OdeOptions) -> Result[Array[Array[F64]], String] {
+  stiff_path(f, times, initial, opts.atol, opts.rtol)
 }

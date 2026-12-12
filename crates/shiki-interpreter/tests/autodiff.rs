@@ -10,6 +10,25 @@ fn run(body: &str) -> Fallible<String> {
 }
 
 #[test]
+fn powers_and_scaled_derivatives_avoid_spurious_nonfinite_terms() {
+    run(r#"
+        assert 0.0.grad(fn(x:F64) { x.pow(0.0) }) == Ok(0.0)
+        assert 0.0.second_derivative(fn(x:F64) { x ** 0.0 }) == Ok(0.0)
+        assert 0.0.grad(fn(x:F64) { x ** 1.0 }) == Ok(1.0)
+        assert 0.0.second_derivative(fn(x:F64) { x.pow(1.0) }) == Ok(0.0)
+        assert 0.0.second_derivative(fn(x:F64) { x.pow(2.0) }) == Ok(2.0)
+        assert 1.0.grad(fn(x:F64) { x.powi(Int.MIN) }) == Ok(Int.MIN.to_f64())
+        let k = Int.MIN.to_f64()
+        assert (-1.0).second_derivative(fn(x:F64) { x.powi(Int.MIN + 1) }) == Ok(-k*k)
+        assert 1.0.second_derivative(fn(x:F64) { x / 1.0e-200 }) == Ok(0.0)
+        assert 1.0e-200.second_derivative(fn(x:F64) { x.hypot(0.0) }) == Ok(0.0)
+        assert 0.0.grad(fn(x:F64) { x.atan2(1.0e200) }) == Ok(1.0e-200)
+        assert 0.0.grad(fn(x:F64) { x.atan2(0.0) }).is_err()
+    "#)
+    .unwrap();
+}
+
+#[test]
 fn shared_nodes_captures_and_unused_parameters() {
     let out = run(r#"
         let c = 5.0
@@ -70,6 +89,83 @@ fn arithmetic_and_smooth_functions_match_centered_differences() {
         );
         assert_eq!(run(&src).unwrap(), "", "{expr}");
     }
+}
+
+#[test]
+fn library_math_functions_match_centered_differences() {
+    // First and second derivatives of the F64 methods added for fitting.
+    for expr in [
+        "x.tan()",
+        "x.asin()",
+        "x.acos()",
+        "x.atan()",
+        "x.sinh()",
+        "x.cosh()",
+        "x.log2()",
+        "x.log10()",
+        "x.powi(3)",
+        "x.powi(-2)",
+        "x.powi(1) + x.powi(0)",
+        "x.pow(2.5)",
+        "(2.0).pow(x)",
+        "x.pow(x)",
+        "x ** 2.5",
+        "x.atan2(1.2)",
+        "(1.2).atan2(x)",
+        "(x * x).atan2(x + 1.0)",
+        "x.hypot(1.7)",
+        "(2.0 * x).hypot(x * x)",
+        "(x * x).max(0.05) + (x * 3.0).min(2.0)",
+        "(x * 3.0).clamp(0.0, 1.0) + x.clamp(0.5, 2.0)",
+        "x * x + x.floor() + x.round() + x.signum()",
+        "(x * x + 1.0) / (x + 2.0)",
+    ] {
+        let src = format!(
+            r#"
+          let f = fn(x: F64) {{ {expr} }}
+          for x in [0.2, 0.7, 0.9] {{
+            let h = 1.0e-5
+            let slope = (f(x + h) - f(x - h)) / (2.0 * h)
+            let bend = (f(x + h) - 2.0 * f(x) + f(x - h)) / (h * h)
+            match x.value_and_grad(f) {{
+              Ok(pair) => {{
+                assert pair.0 == f(x)
+                assert (pair.1 - slope).abs() < 1.0e-6 * (1.0 + slope.abs())
+              }},
+              Err(e) => println(e),
+            }}
+            match x.second_derivative(f) {{
+              Ok(d2) => {{ assert (d2 - bend).abs() < 1.0e-3 * (1.0 + bend.abs()) }},
+              Err(e) => println(e),
+            }}
+          }}
+        "#
+        );
+        assert_eq!(run(&src).unwrap(), "", "{expr}");
+    }
+}
+
+#[test]
+fn binary_library_functions_have_symmetric_mixed_partials() {
+    let out = run(r#"
+        let f = fn(p: Array[F64]) { p[0].pow(p[1]) + p[0].atan2(p[1]) + p[0].hypot(p[1]) }
+        let h = 1.0e-4
+        let a = 1.3
+        let b = 0.7
+        let ab = (f([a + h, b + h]) - f([a + h, b - h]) - f([a - h, b + h]) + f([a - h, b - h])) / (4.0 * h * h)
+        let aa = (f([a + h, b]) - 2.0 * f([a, b]) + f([a - h, b])) / (h * h)
+        let bb = (f([a, b + h]) - 2.0 * f([a, b]) + f([a, b - h])) / (h * h)
+        let row0 = [a, b].hvp(f, [1.0, 0.0]).unwrap()
+        let row1 = [a, b].hvp(f, [0.0, 1.0]).unwrap()
+        assert row0[1] == row1[0]
+        assert (row0[0] - aa).abs() < 1.0e-5 && (row0[1] - ab).abs() < 1.0e-5 && (row1[1] - bb).abs() < 1.0e-5
+        // A negative constant base with a constant exponent stays finite.
+        println((-2.0).grad(fn(x: F64) { x.pow(2.0) }))
+        // A tracked exponent of a negative base has no real derivative.
+        println(1.0.grad(fn(x: F64) { (-2.0).pow(x) }).is_err())
+        println(0.5.grad(fn(x: F64) { x.to_int().unwrap_or(0).to_f64() }).is_err())
+    "#);
+    assert_eq!(out.unwrap(), "Ok(-4)\ntrue\ntrue\n");
 }
 
 #[test]

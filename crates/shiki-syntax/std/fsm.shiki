@@ -1,0 +1,197 @@
+module std.fsm
+
+// Pure deterministic finite state machine (FSM) with structural validation,
+// transition execution, reachability/deadlock analysis, and safe Mermaid export.
+
+pub struct Transition {
+  pub from: String,
+  pub event: String,
+  pub to: String,
+}
+
+fn valid_label(s: String) -> Bool {
+  !s.is_empty() && !s.contains("\n") && !s.contains("\r")
+}
+
+fn valid_machine(initial: String, states: Array[String], transitions: Array[Transition]) -> Bool {
+  if states.is_empty() || states.len() > 1024 || transitions.len() > 8192 { return false }
+  let mut state_set: Set[String] = Set.new()
+  for s in states {
+    if !valid_label(s) || state_set.contains(s) { return false }
+    state_set = state_set.insert(s)
+  }
+  if !state_set.contains(initial) { return false }
+  let mut seen_edges: Set[String] = Set.new()
+  for t in transitions {
+    if !state_set.contains(t.from) || !state_set.contains(t.to) || !valid_label(t.event) {
+      return false
+    }
+    let edge_key = t.from.len().to_string() + ":" + t.from + ":" + t.event
+    if seen_edges.contains(edge_key) { return false }
+    seen_edges = seen_edges.insert(edge_key)
+  }
+  true
+}
+
+pub struct Machine {
+  pub initial: String,
+  pub states: Array[String],
+  pub transitions: Array[Transition],
+  invariant valid_machine(initial, states, transitions)
+}
+
+pub fn transition(from: String, event: String, to: String) -> Transition {
+  Transition { from: from, event: event, to: to }
+}
+
+pub fn machine(initial: String, states: Array[String], transitions: Array[Transition]) -> Result[Machine, String] {
+  if states.is_empty() { return Err("FSM must have at least one state") }
+  if states.len() > 1024 { return Err("FSM exceeds max 1024 states") }
+  if transitions.len() > 8192 { return Err("FSM exceeds max 8192 transitions") }
+  let mut state_set: Set[String] = Set.new()
+  for s in states {
+    if !valid_label(s) { return Err("FSM state name must be non-empty and single-line") }
+    if state_set.contains(s) { return Err("duplicate FSM state: " + s) }
+    state_set = state_set.insert(s)
+  }
+  if !state_set.contains(initial) {
+    return Err("FSM initial state '" + initial + "' is not in states")
+  }
+  let mut seen_edges: Set[String] = Set.new()
+  for t in transitions {
+    if !state_set.contains(t.from) {
+      return Err("transition source state '" + t.from + "' is not in states")
+    }
+    if !state_set.contains(t.to) {
+      return Err("transition target state '" + t.to + "' is not in states")
+    }
+    if !valid_label(t.event) {
+      return Err("transition event name must be non-empty and single-line")
+    }
+    let edge_key = t.from.len().to_string() + ":" + t.from + ":" + t.event
+    if seen_edges.contains(edge_key) {
+      return Err("non-deterministic transition: (" + t.from + ", " + t.event + ")")
+    }
+    seen_edges = seen_edges.insert(edge_key)
+  }
+  Machine.try_from(initial, states, transitions)
+}
+
+
+fn state_index(states: Array[String], name: String) -> Int {
+  for i in 0..<states.len() {
+    if states[i] == name { return i }
+  }
+  0
+}
+
+// Every state gets its index as its Mermaid id and its name as the label, so
+// a generated id can never collide with another state's own name.
+fn mermaid_id(states: Array[String], name: String) -> String {
+  "s" + state_index(states, name).to_string()
+}
+
+impl Machine {
+  pub fn step(self: Self, state: String, event: String) -> Result[String, String] {
+    if !self.states.contains(state) {
+      return Err("unknown FSM state: " + state)
+    }
+    for t in self.transitions {
+      if t.from == state && t.event == event {
+        return Ok(t.to)
+      }
+    }
+    Err("no transition from '" + state + "' on event '" + event + "'")
+  }
+
+  pub fn can_trigger(self: Self, state: String, event: String) -> Bool {
+    for t in self.transitions {
+      if t.from == state && t.event == event { return true }
+    }
+    false
+  }
+
+  pub fn available_events(self: Self, state: String) -> Array[String] {
+    let mut out: Array[String] = []
+    for t in self.transitions {
+      if t.from == state { out = out.push(t.event) }
+    }
+    out
+  }
+
+  // Execute a sequence of events from `initial`, returning the trace of visited states.
+  pub fn run(self: Self, events: Array[String]) -> Result[Array[String], String] {
+    let mut cur = self.initial
+    let mut trace = [cur]
+    for ev in events {
+      cur = self.step(cur, ev)?
+      trace = trace.push(cur)
+    }
+    Ok(trace)
+  }
+
+  pub fn reachable_states(self: Self) -> Array[String] {
+    let mut visited = [self.initial]
+    let mut seen = Set.new().insert(self.initial)
+    let mut q = Deque.new().push_back(self.initial)
+    while let Some((cur, rest)) = q.pop_front() {
+      q = rest
+      for t in self.transitions {
+        if t.from == cur && !seen.contains(t.to) {
+          seen = seen.insert(t.to)
+          visited = visited.push(t.to)
+          q = q.push_back(t.to)
+        }
+      }
+    }
+    visited
+  }
+
+  pub fn unreachable_states(self: Self) -> Array[String] {
+    let reach = self.reachable_states()
+    let mut out: Array[String] = []
+    for s in self.states {
+      if !reach.contains(s) { out = out.push(s) }
+    }
+    out
+  }
+
+  // All states with no outgoing transitions (including unreachable ones).
+  pub fn terminal_states(self: Self) -> Array[String] {
+    let mut out: Array[String] = []
+    for s in self.states {
+      if self.available_events(s).is_empty() {
+        out = out.push(s)
+      }
+    }
+    out
+  }
+
+  // Reachable states with no outgoing transitions.
+  pub fn deadlock_states(self: Self) -> Array[String] {
+    let reach = self.reachable_states()
+    let mut out: Array[String] = []
+    for s in reach {
+      if self.available_events(s).is_empty() {
+        out = out.push(s)
+      }
+    }
+    out
+  }
+
+  pub fn to_mermaid(self: Self) -> String {
+    let mut lines = ["stateDiagram-v2"]
+    for s in self.states {
+      let safe = s.replace("\"", "'")
+      lines = lines.push("  state \"" + safe + "\" as " + mermaid_id(self.states, s))
+    }
+    lines = lines.push("  [*] --> " + mermaid_id(self.states, self.initial))
+    for t in self.transitions {
+      let from_id = mermaid_id(self.states, t.from)
+      let to_id = mermaid_id(self.states, t.to)
+      let safe_ev = t.event.replace(":", " - ")
+      lines = lines.push("  " + from_id + " --> " + to_id + ": " + safe_ev)
+    }
+    lines.join("\n")
+  }
+}

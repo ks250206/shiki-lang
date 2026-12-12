@@ -342,6 +342,43 @@ fn main() { assert run().unwrap_or(false) }
 }
 
 #[test]
+fn reversed_axes_mirror_positions_in_svg_and_publication() {
+    verify(
+        r#"
+import std.plot as plot
+fn run() -> Result[Bool,String] {
+  // XPS convention: binding energy decreases to the right.
+  let be = plot.Axis { label:"BE", low:805.0, high:775.0, intervals:6 }
+  let forward = plot.Axis { label:"BE", low:775.0, high:805.0, intervals:6 }
+  let y = plot.Axis { label:"I", low:0.0, high:10.0, intervals:2 }
+  let data = plot.scatter("s", ("eV", [780.0]), ("", [5.0]))
+  let reversed = plot.svg("r", [plot.panel(be, y, [data])?])?
+  let normal = plot.svg("n", [plot.panel(forward, y, [data])?])?
+  // 780 eV sits at 25/30 of the width when reversed and 5/30 otherwise.
+  assert reversed.contains("cx='637.333'") && normal.contains("cx='202.667'")
+  assert reversed.split(">805.0<")[0].len() < reversed.split(">775.0<")[0].len()
+  // Coordinates are checked against the axis range in either direction.
+  assert plot.panel(be, y, [plot.scatter("out", ("eV", [770.0]), ("", [1.0]))]).is_err()
+  assert plot.panel(plot.Axis { label:"x", low:1.0, high:1.0, intervals:1 }, y, [data]).is_err()
+  // Bins drawn on a reversed axis keep a positive SVG width.
+  let h = plot.histogram("h", ("eV", [776.0, 780.0, 781.0, 790.0]), 2)?
+  let bins = plot.svg("h", [plot.panel(be, y, [h])?])?
+  assert !bins.contains("width='-") && bins.contains("<rect")
+  // A reversed logarithmic axis is accepted.
+  let decades = plot.Axis { label:"f", low:1.0e5, high:1.0e-2, intervals:7 }
+  assert plot.panel_scaled(decades, y, [plot.line("z", ("Hz", [1.0, 10.0]), ("", [1.0, 2.0]))], true, false).is_ok()
+  // The publication renderer mirrors the same axis.
+  let tile = plot.tile(plot.axes(be, y, [plot.trace(data)]))
+  let scene = plot.publication("r", plot.nature(), [tile])?
+  assert scene.split("[[\"805\"")[0].len() < scene.split("[[\"775\"")[0].len()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
 fn multivariate_models_check_columns_labels_and_shifted_probabilities() {
     verify(
         r#"

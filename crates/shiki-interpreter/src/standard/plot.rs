@@ -326,13 +326,14 @@ impl Axis {
     fn valid(&self, log: bool) -> bool {
         label(&self.label)
             && self.label.chars().count() <= 80
-            && self.low < self.high
+            && self.low != self.high
             && (self.high - self.low).is_finite()
             && (1..=12).contains(&self.intervals)
-            && (!log || self.low > 0.0 && self.low.ln() < self.high.ln())
+            && (!log || self.low > 0.0 && self.high > 0.0 && self.low.ln() != self.high.ln())
     }
+    // `low` maps to 0 and `high` to 1, so `low > high` reverses the axis.
     fn pos(&self, value: f64, log: bool) -> Data<f64> {
-        if !(self.low..=self.high).contains(&value) {
+        if !(self.low.min(self.high)..=self.low.max(self.high)).contains(&value) {
             return Err("coordinate outside axis limits".into());
         }
         Ok(if log {

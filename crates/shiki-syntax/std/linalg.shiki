@@ -106,7 +106,7 @@ impl Matrix {
         out = out.push(self.data[i * self.cols + j])
       }
     }
-    Self.try_from(self.cols, self.rows, out)
+    Matrix.try_from(self.cols, self.rows, out)
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
@@ -115,7 +115,7 @@ impl Matrix {
     }
     let mut out: Array[F64] = []
     for i in 0..<self.data.len() { out = out.push(self.data[i] + other.data[i]) }
-    Self.try_from(self.rows, self.cols, out)
+    Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
@@ -124,13 +124,13 @@ impl Matrix {
     }
     let mut out: Array[F64] = []
     for i in 0..<self.data.len() { out = out.push(self.data[i] - other.data[i]) }
-    Self.try_from(self.rows, self.cols, out)
+    Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
     let mut out: Array[F64] = []
     for x in self.data { out = out.push(x * factor) }
-    Self.try_from(self.rows, self.cols, out)
+    Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn matmul(self: Self, other: Self) -> Result[Self, String] {
@@ -145,7 +145,7 @@ impl Matrix {
         out = out.push(s)
       }
     }
-    Self.try_from(self.rows, other.cols, out)
+    Matrix.try_from(self.rows, other.cols, out)
   }
 
   pub fn mul_vec(self: Self, v: Array[F64]) -> Result[Array[F64], String] {
@@ -178,6 +178,9 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
   if a.rows != a.cols { return Err("LU requires a square matrix") }
   let n = a.rows
   let mut u = a.data
+  // Singularity is judged relative to the matrix scale, so the result does
+  // not depend on the unit the entries are measured in.
+  let tiny = max_abs(a.data) * n.to_f64() * 1e-15
   let mut l: Array[F64] = []
   for i in 0..<n {
     for j in 0..<n { l = l.push(if i == j { 1.0 } else { 0.0 }) }
@@ -195,7 +198,7 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
         piv = i
       }
     }
-    if max_val <= 1e-15 { return Err("matrix is singular") }
+    if max_val <= tiny || max_val == 0.0 { return Err("matrix is singular") }
     if piv != k {
       sign = -sign
       let tp = pivots[k]
@@ -231,6 +234,12 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
 
 pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
   let n = f.l.rows
+  if f.l.cols != n || f.u.rows != n || f.u.cols != n || f.pivots.len() != n {
+    return Err("inconsistent LU factor dimensions")
+  }
+  for p in f.pivots {
+    if p < 0 || p >= n { return Err("LU pivot out of range") }
+  }
   if b.len() != n { return Err("RHS length mismatch") }
   let mut y: Array[F64] = []
   for i in 0..<n {
@@ -245,7 +254,7 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
     let mut sum = y[i]
     for j in (i + 1)..<n { sum -= f.u.data[i * n + j] * x[j] }
     let diag = f.u.data[i * n + i]
-    if diag.abs() <= 1e-15 { return Err("matrix is singular") }
+    if diag == 0.0 { return Err("matrix is singular") }
     x[i] = sum / diag
     i -= 1
   }
@@ -256,8 +265,16 @@ pub fn solve(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   lu_solve(lu(a)?, b)
 }
 
+// The determinant of a singular square matrix is 0.0, not an error.
 pub fn det(a: Matrix) -> Result[F64, String] {
-  let f = lu(a)?
+  if a.rows != a.cols { return Err("det requires a square matrix") }
+  let f = match lu(a) {
+    Ok(f) => f,
+    Err(message) => {
+      if message == "matrix is singular" { return Ok(0.0) }
+      return Err(message)
+    },
+  }
   let n = f.u.rows
   let mut prod = f.sign
   for i in 0..<n { prod = prod * f.u.data[i * n + i] }
@@ -288,7 +305,7 @@ pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
   for _ in 0..<(n * n) { l = l.push(0.0) }
   for i in 0..<n {
     for j in 0..=i {
-      if (a.data[i * n + j] - a.data[j * n + i]).abs() > 1e-10 {
+      if !nearly_equal(a.data[i * n + j], a.data[j * n + i]) {
         return Err("Cholesky requires a symmetric matrix")
       }
       let mut sum = a.data[i * n + j]
@@ -363,6 +380,7 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   let qt = f.q.transpose()?
   let rhs = qt.mul_vec(b)?
   let n = a.cols
+  let tiny = max_abs(a.data) * a.rows.to_f64() * 1e-15
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
   let mut i = n - 1
@@ -370,7 +388,7 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     let mut sum = rhs[i]
     for j in (i + 1)..<n { sum -= f.r.data[i * n + j] * x[j] }
     let diag = f.r.data[i * n + i]
-    if diag.abs() <= 1e-15 { return Err("rank-deficient matrix in least_squares") }
+    if diag.abs() <= tiny || diag == 0.0 { return Err("rank-deficient matrix in least_squares") }
     x[i] = sum / diag
     i -= 1
   }
@@ -385,7 +403,7 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
   let n = a.rows
   for i in 0..<n {
     for j in (i + 1)..<n {
-      if (a.data[i * n + j] - a.data[j * n + i]).abs() > 1e-10 {
+      if !nearly_equal(a.data[i * n + j], a.data[j * n + i]) {
         return Err("jacobi_eigen requires a symmetric matrix")
       }
     }
@@ -443,6 +461,10 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
       v[i * n + q] = s * vip + c * viq
     }
   }
+  // Running out of iterations is an error, not a finished decomposition.
+  if off_diagonal_max(d, n) > tol {
+    return Err("jacobi_eigen did not converge within max_iter")
+  }
   let mut vals: Array[F64] = []
   let mut order: Array[Int] = []
   for i in 0..<n {
@@ -466,4 +488,24 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
     for c in 0..<n { sorted_vecs = sorted_vecs.push(v[r * n + order[c]]) }
   }
   Eigen.try_from(sorted_vals, Matrix.try_from(n, n, sorted_vecs)?, used)
+}
+
+fn max_abs(xs: Array[F64]) -> F64 {
+  let mut m = 0.0
+  for x in xs { m = m.max(x.abs()) }
+  m
+}
+
+// Symmetry check that scales with the entries (relative 1e-10, absolute
+// 1e-300 near zero).
+fn nearly_equal(a: F64, b: F64) -> Bool {
+  (a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1e-290)
+}
+
+fn off_diagonal_max(d: Array[F64], n: Int) -> F64 {
+  let mut m = 0.0
+  for i in 0..<n {
+    for j in (i + 1)..<n { m = m.max(d[i * n + j].abs()) }
+  }
+  m
 }

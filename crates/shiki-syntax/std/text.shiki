@@ -179,16 +179,18 @@ pub fn levenshtein(a: String, b: String) -> Result[Int, String] {
   let m = ac.len()
   let n = bc.len()
   if m * n > 262144 { return Err("levenshtein input too large") }
-  let mut prev: Array[Int] = []
-  for j in 0..=n { prev = prev.push(j) }
+  // Rows are allocated once and filled by index: push copies the array, which
+  // made a 1 x 262144 input cost n^2 element copies.
+  let mut prev: Array[Int] = (0..=n).map(fn(j: Int) { j }).collect()
   for i in 1..=m {
-    let mut cur: Array[Int] = [i]
+    let mut cur: Array[Int] = (0..=n).map(fn(j: Int) { 0 }).collect()
+    cur[0] = i
     for j in 1..=n {
       let cost = if ac[i - 1] == bc[j - 1] { 0 } else { 1 }
       let del = prev[j] + 1
       let ins = cur[j - 1] + 1
       let sub = prev[j - 1] + cost
-      cur = cur.push(del.min(ins).min(sub))
+      cur[j] = del.min(ins).min(sub)
     }
     prev = cur
   }

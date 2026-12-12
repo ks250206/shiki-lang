@@ -136,3 +136,8 @@ pub fn format_table(headers: Array[String], rows: Array[Array[String]]) -> Resul
   }
   Ok(lines.join("\n"))
 }
+
+impl ParsedFlags {
+  pub fn has_flag(self: Self, name: String) -> Bool { has_flag(self, name) }
+  pub fn option(self: Self, name: String) -> Option[String] { option_value(self, name) }
+}

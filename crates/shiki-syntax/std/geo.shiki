@@ -1,0 +1,189 @@
+module std.geo
+
+import std.math
+import std.serde
+
+// Mean spherical Earth model using the WGS84 mean radius (6371.0088 km).
+pub fn earth_radius_km() -> F64 { 6371.0088 }
+
+pub struct LatLon {
+  pub lat: F64,
+  pub lon: F64,
+  invariant lat.is_finite() && lon.is_finite() && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0
+}
+
+pub struct GeohashBox {
+  pub center: LatLon,
+  pub lat_error: F64,
+  pub lon_error: F64,
+  invariant lat_error.is_finite() && lon_error.is_finite() && lat_error >= 0.0 && lon_error >= 0.0
+}
+
+pub fn lat_lon(lat: F64, lon: F64) -> Result[LatLon, String] {
+  LatLon.try_from(lat, lon)
+}
+
+fn normalize_lon(lon: F64) -> F64 {
+  let mut x = lon
+  while x > 180.0 { x -= 360.0 }
+  while x < -180.0 { x += 360.0 }
+  x
+}
+
+fn geohash_alphabet() -> String { "0123456789bcdefghjkmnpqrstuvwxyz" }
+
+fn encode_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
+  if precision < 1 || precision > 12 { return Err("geohash precision must be in 1..=12") }
+  let alpha = geohash_alphabet()
+  let mut lat_lo = -90.0
+  let mut lat_hi = 90.0
+  let mut lon_lo = -180.0
+  let mut lon_hi = 180.0
+  let mut is_lon = true
+  let mut bit = 0
+  let mut ch = 0
+  let mut out = ""
+  while out.len() < precision {
+    if is_lon {
+      let mid = 0.5 * (lon_lo + lon_hi)
+      if pos.lon >= mid {
+        ch = (ch << 1) | 1
+        lon_lo = mid
+      } else {
+        ch = ch << 1
+        lon_hi = mid
+      }
+    } else {
+      let mid = 0.5 * (lat_lo + lat_hi)
+      if pos.lat >= mid {
+        ch = (ch << 1) | 1
+        lat_lo = mid
+      } else {
+        ch = ch << 1
+        lat_hi = mid
+      }
+    }
+    is_lon = !is_lon
+    bit += 1
+    if bit == 5 {
+      out = out + alpha.substring(ch, ch + 1).unwrap_or("0")
+      bit = 0
+      ch = 0
+    }
+  }
+  Ok(out)
+}
+
+impl LatLon {
+  // Great-circle distance in kilometers (Haversine formula).
+  pub fn distance_km(self: Self, other: Self) -> F64 {
+    let lat1 = math.deg_to_rad(self.lat)
+    let lat2 = math.deg_to_rad(other.lat)
+    let dlat = lat2 - lat1
+    let dlon = math.deg_to_rad(other.lon - self.lon)
+    let s1 = (0.5 * dlat).sin()
+    let s2 = (0.5 * dlon).sin()
+    let a = (s1 * s1 + lat1.cos() * lat2.cos() * s2 * s2).max(0.0).min(1.0)
+    2.0 * earth_radius_km() * a.sqrt().asin()
+  }
+
+  // Initial compass bearing in degrees [0, 360).
+  pub fn bearing_deg(self: Self, other: Self) -> F64 {
+    let lat1 = math.deg_to_rad(self.lat)
+    let lat2 = math.deg_to_rad(other.lat)
+    let dlon = math.deg_to_rad(other.lon - self.lon)
+    let y = dlon.sin() * lat2.cos()
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos()
+    let deg = math.rad_to_deg(y.atan2(x))
+    let wrapped = deg - 360.0 * (deg / 360.0).floor()
+    if wrapped >= 360.0 || wrapped < 0.0 { 0.0 } else { wrapped }
+  }
+
+  // Destination point given initial bearing (degrees) and distance (km).
+  pub fn destination(self: Self, bearing_deg: F64, distance_km: F64) -> Result[Self, String] {
+    if !(bearing_deg.is_finite() && distance_km >= 0.0 && distance_km.is_finite()) {
+      return Err("bearing_deg must be finite and distance_km must be finite and non-negative")
+    }
+    let ang = distance_km / earth_radius_km()
+    let brng = math.deg_to_rad(bearing_deg)
+    let lat1 = math.deg_to_rad(self.lat)
+    let lon1 = math.deg_to_rad(self.lon)
+    let sin_lat2 = (lat1.sin() * ang.cos() + lat1.cos() * ang.sin() * brng.cos()).max(-1.0).min(1.0)
+    let lat2 = sin_lat2.asin()
+    let lon2 = lon1 + (brng.sin() * ang.sin() * lat1.cos()).atan2(ang.cos() - lat1.sin() * sin_lat2)
+    LatLon.try_from(math.rad_to_deg(lat2).max(-90.0).min(90.0), normalize_lon(math.rad_to_deg(lon2)))
+  }
+
+  pub fn to_geohash(self: Self, precision: Int) -> Result[String, String] {
+    encode_geohash(self, precision)
+  }
+
+  pub fn to_geojson(self: Self) -> serde.Value {
+    serde.Object([
+      ("type", serde.Text("Point")),
+      ("coordinates", serde.List([serde.Float(self.lon), serde.Float(self.lat)])),
+    ])
+  }
+}
+
+pub fn from_geojson_point(v: serde.Value) -> Result[LatLon, String] {
+  match serde.get_field(v, "type") {
+    Some(serde.Text("Point")) => (),
+    _ => return Err("expected GeoJSON Point"),
+  }
+  let coords = match serde.get_field(v, "coordinates") {
+    Some(serde.List(xs)) if xs.len() >= 2 => xs,
+    _ => return Err("expected [lon, lat] coordinates array"),
+  }
+  let as_f64 = fn(item: serde.Value) -> Result[F64, String] {
+    match item {
+      serde.Float(f) => Ok(f),
+      serde.Int(n) => Ok(n.to_f64()),
+      _ => Err("coordinate must be numeric"),
+    }
+  }
+  let lon = as_f64(coords[0])?
+  let lat = as_f64(coords[1])?
+  LatLon.try_from(lat, lon)
+}
+
+// Module-level wrapper kept alongside LatLon.to_geohash for pipe ergonomics.
+pub fn to_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
+  encode_geohash(pos, precision)
+}
+
+fn ascii_lower_char(c: Char) -> Option[String] {
+  if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') { return Some(c.to_string()) }
+  if c >= 'A' && c <= 'Z' { return Some(c.to_string().to_lower()) }
+  None
+}
+
+pub fn from_geohash(hash: String) -> Result[GeohashBox, String] {
+  if hash.is_empty() || hash.len() > 12 {
+    return Err("geohash length must be in 1..=12")
+  }
+  let alpha = geohash_alphabet()
+  let mut lat_lo = -90.0
+  let mut lat_hi = 90.0
+  let mut lon_lo = -180.0
+  let mut lon_hi = 180.0
+  let mut is_lon = true
+  for c in hash.chars().collect() {
+    let lc = ascii_lower_char(c).ok_or("invalid geohash character")?
+    let idx = alpha.find(lc).ok_or("invalid geohash character")?
+    let mut mask = 16
+    while mask > 0 {
+      if is_lon {
+        let mid = 0.5 * (lon_lo + lon_hi)
+        if (idx & mask) != 0 { lon_lo = mid } else { lon_hi = mid }
+      } else {
+        let mid = 0.5 * (lat_lo + lat_hi)
+        if (idx & mask) != 0 { lat_lo = mid } else { lat_hi = mid }
+      }
+      is_lon = !is_lon
+      mask = mask >> 1
+    }
+  }
+  let center = LatLon.try_from(0.5 * (lat_lo + lat_hi), 0.5 * (lon_lo + lon_hi))?
+  GeohashBox.try_from(center, 0.5 * (lat_hi - lat_lo), 0.5 * (lon_hi - lon_lo))
+}

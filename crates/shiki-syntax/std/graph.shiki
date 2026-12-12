@@ -41,6 +41,7 @@ pub fn undirected(nodes: Int) -> Result[Graph, String] {
 }
 
 pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, String] {
+  if !weight.is_finite() { return Err("non-finite edge weight") }
   if from < 0 || from >= g.nodes || to < 0 || to >= g.nodes {
     return Err("graph node index out of bounds")
   }
@@ -191,6 +192,7 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
       for edge in g.adjacency[u] {
         let v = edge.0
         let cand = d + edge.1
+        if !cand.is_finite() { return Err("non-finite path distance") }
         let better = match dist[v] {
           Some(cur) => cand < cur,
           None => true,
@@ -207,6 +209,9 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
 }
 
 pub fn reconstruct_path(paths: ShortestPaths, start: Int, goal: Int) -> Result[Option[Array[Int]], String] {
+  if paths.distances.len() != paths.predecessors.len() {
+    return Err("inconsistent shortest path lengths")
+  }
   if start < 0 || start >= paths.predecessors.len() || goal < 0 || goal >= paths.predecessors.len() {
     return Err("graph node index out of bounds")
   }
@@ -216,6 +221,9 @@ pub fn reconstruct_path(paths: ShortestPaths, start: Int, goal: Int) -> Result[O
   while cur != start {
     match paths.predecessors[cur] {
       Some(p) => {
+        if p < 0 || p >= paths.predecessors.len() || rev.len() >= paths.predecessors.len() {
+          return Err("invalid predecessor chain")
+        }
         rev = rev.push(p)
         cur = p
       }
@@ -356,4 +364,30 @@ pub fn mst_kruskal(g: Graph) -> Result[Array[Edge], String] {
     }
   }
   Ok(tree)
+}
+
+impl Graph {
+  pub fn node_count(self: Self) -> Int { self.nodes }
+  pub fn is_directed(self: Self) -> Bool { self.directed }
+  pub fn add_edge(self: Self, from: Int, to: Int, weight: F64) -> Result[Self, String] { add_edge(self, from, to, weight) }
+  pub fn neighbors(self: Self, node: Int) -> Result[Array[(Int, F64)], String] { neighbors(self, node) }
+  pub fn bfs(self: Self, start: Int) -> Result[Array[Int], String] { bfs(self, start) }
+  pub fn dfs(self: Self, start: Int) -> Result[Array[Int], String] { dfs(self, start) }
+  pub fn shortest_path(self: Self, start: Int, goal: Int) -> Result[Option[Array[Int]], String] { shortest_path(self, start, goal) }
+  pub fn dijkstra(self: Self, start: Int) -> Result[ShortestPaths, String] { dijkstra(self, start) }
+  pub fn topological_sort(self: Self) -> Result[Array[Int], String] { topological_sort(self) }
+  pub fn has_cycle(self: Self) -> Bool { has_cycle(self) }
+  pub fn connected_components(self: Self) -> Array[Array[Int]] { connected_components(self) }
+  pub fn mst_kruskal(self: Self) -> Result[Array[Edge], String] { mst_kruskal(self) }
+}
+
+impl ShortestPaths {
+  pub fn distance(self: Self, goal: Int) -> Result[Option[F64], String] {
+    if goal < 0 || goal >= self.distances.len() { return Err("graph node index out of bounds") }
+    Ok(self.distances[goal])
+  }
+
+  pub fn reconstruct_path(self: Self, start: Int, goal: Int) -> Result[Option[Array[Int]], String] {
+    reconstruct_path(self, start, goal)
+  }
 }

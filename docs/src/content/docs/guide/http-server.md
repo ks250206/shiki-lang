@@ -46,7 +46,7 @@ fn main() effects { Console } {
 Ok({"error":"missing"})
 ```
 
-`http.json` は JSON 文字列に Content-Type を付けます。値の変換は `std.json` で行います。同じ名前のヘッダーは `Array[(String, String)]` に繰り返し追加でき、`header_values` は名前の大文字と小文字を区別せず全件を返します。本文は `Array[Int]` です。画像などのバイナリもそのまま渡せます。
+`http.json` は JSON 文字列に Content-Type を付けます。値の変換は `std.serde`（`serde.parse_json`・`val.to_json()`）や `Json` で行います。同じ名前のヘッダーは `Array[(String, String)]` に繰り返し追加でき、`reply.header("x-example")` や `reply.header_values("X-Example")` で大文字・小文字を区別せず取得できます。新しいコードでは `req.with_header(...)` や `reply.with_header(...).with_cors_options(http.cors_options("https://example.com"))?` のメソッド形式を推奨します。本文は `Array[Int]` です。画像などのバイナリもそのまま渡せます。
 
 ## 同じ関数でサーバーを動かす
 
@@ -70,7 +70,7 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 {"error":"missing"}
 ```
 
-- `await web.serve(server, app, 2)` は 2 件処理すると戻ります。第 3 引数を `0` にすると待受を継続します。ハンドラーは順に実行されます。
+- `await web.serve(server, app, 2)` は 2 件処理すると戻ります。第 3 引数を `0` にすると待受を継続します。ハンドラーは順に実行されます。送信できない応答は 500 に置き換え、待受を止めません。
 - 要求ごとに非同期の処理を挟むときは `await web.accept(server)` を繰り返します。1 秒間要求がなければ `Ok(None)`、`Ok(Some(item))` なら `item.request` を読み、10 秒以内に `await web.respond(item, reply)` で一度だけ応答します。終了時は `await Http.close(server)` が新規接続の受付を止め、進行中の接続を最大 2 秒待ちます。
 - 単発の送信には `await web.request(address, req)` または `await web.https(name, address, req)` が使えます。受信できた 404 や 500 も `Ok` の中の `status` で区別します。接続や変換の失敗は `Err` です。
 
@@ -130,7 +130,7 @@ async fn main() effects { Async, Console, Network, FileSystem } {
 `message` の戻り値は `Result[http.Response, String]` です。`web.serve_async` を呼び出す側にもハンドラーの効果が必要です。この例では待受用の `Network` に加え、読み取り用の `FileSystem` を宣言します。実行時には両方を個別に許可します。
 
 ```json title="message.json"
-{"listen":["127.0.0.1:8080"], "read_root":"content"}
+{"listen":["127.0.0.1:8080"], "files":{"root":"content","allow":["read"]}}
 ```
 
 ```sh
@@ -141,7 +141,7 @@ shiki run message.shiki --policy message.json
 
 別の端末から `curl http://127.0.0.1:8080/message` で読み取ると `hello` が返り、サーバーは 1 件の処理を終えて終了します。件数に `0` を指定すると待受を続けます。負の件数は受信前に拒否します。
 
-ハンドラーが `Err` を返した場合は、クライアントには本文が空の HTTP 500 を返すよう試み、呼び出し側には元の `Err` を返して終了します。エラーの詳細を要求元に送りません。待受を続けたい場合は、ハンドラー内で失敗を処理して `Ok(http.empty(503))` などを返します。
+ハンドラーが `Err` を返した場合は、クライアントには本文が空の HTTP 500 を返し、待受を続けます。エラーの詳細を要求元に送りません。不正なステータスや、204 なのに本文があるなど送信できない応答も、500 に置き換えて待受を続けます。第 3 引数に件数を指定した場合は、その件数を処理し終えたときに最初のエラーを `Err` で返します。`0` を指定すると、失敗があってもサーバーを閉じるまで待受を続けます。
 
 ## パス変数とクエリを受け取る
 

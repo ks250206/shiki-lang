@@ -156,7 +156,7 @@ pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: B
       return Err("series label too long")
     }
     if s.kind == "histogram" {
-      if s.edges[0] < x.low || s.edges[s.x.len()] > x.high {
+      if !inside(x, s.edges[0]) || !inside(x, s.edges[s.x.len()]) {
         return Err("histogram outside axis limits")
       }
       if !bins.is_empty() && bins != s.edges {
@@ -164,11 +164,11 @@ pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: B
       }
       bins = s.edges
     }
-    if (s.kind == "bar" || s.kind == "histogram") && (y.low > 0.0 || y.high < 0.0) {
+    if (s.kind == "bar" || s.kind == "histogram") && !inside(y, 0.0) {
       return Err("bar axis must contain zero")
     }
     for i in 0..<s.x.len() {
-      if !s.x[i].is_finite() || !s.y[i].is_finite() || s.x[i] < x.low || s.x[i] > x.high || s.y[i] < y.low || s.y[i] > y.high {
+      if !s.x[i].is_finite() || !s.y[i].is_finite() || !inside(x, s.x[i]) || !inside(y, s.y[i]) {
         return Err("coordinate outside axis limits")
       }
     }
@@ -205,11 +205,20 @@ fn display(v: F64, digits: Int, log: Bool) -> String {
   v.to_fixed(digits).unwrap_or("?")
 }
 
+// An axis runs from low on the left (or bottom) to high. A low above high
+// reverses the axis, as for XPS binding energies.
 fn valid(a: Axis, log: Bool) -> Bool {
-  if log && (a.low <= 0.0 || a.high.ln() <= a.low.ln()) {
+  if log && (a.low <= 0.0 || a.high <= 0.0 || a.high.ln() == a.low.ln()) {
     return false
   }
-  a.label.len() <= 80 && a.low.is_finite() && a.high.is_finite() && a.low < a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
+  a.label.len() <= 80 && a.low.is_finite() && a.high.is_finite() && a.low != a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
+}
+
+fn least(a: Axis) -> F64 { a.low.min(a.high) }
+fn most(a: Axis) -> F64 { a.low.max(a.high) }
+
+fn inside(a: Axis, v: F64) -> Bool {
+  v >= least(a) && v <= most(a)
 }
 
 fn position(a: Axis, value: F64, log: Bool) -> F64 {
@@ -222,7 +231,7 @@ fn position(a: Axis, value: F64, log: Bool) -> F64 {
 fn ticks(a: Axis, vertical: Bool, log: Bool) -> String {
   (0..=a.intervals).map(fn(i: Int) {
       let u = i.to_f64() / a.intervals.to_f64()
-      let digits = if a.high - a.low < 0.1 { 3 } else { 1 }
+      let digits = if (a.high - a.low).abs() < 0.1 { 3 } else { 1 }
       let v = if i == 0 { a.low } else if i == a.intervals { a.high } else if log { (a.low.ln() + (a.high.ln() - a.low.ln()) * u).exp() } else { a.low + (a.high - a.low) * u }
       let t = display(v, digits, log)
       if vertical {
@@ -253,7 +262,7 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
     if s.x.is_empty() || s.x.len() != s.y.len() || s.x.len() > 1024 {
       return Err("expected 1 to 1024 paired coordinates")
     }
-    if (s.kind == "bar" || s.kind == "histogram") && (p.y.low > 0.0 || p.y.high < 0.0) {
+    if (s.kind == "bar" || s.kind == "histogram") && !inside(p.y, 0.0) {
       return Err("bar axis must contain zero")
     }
     let color = palette[j]
@@ -284,6 +293,8 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
           (px - 8.0 + bar_index.to_f64() * step, step - 1.0)
         }
         let top = if py < base { py } else { base }
+        // A reversed x axis gives bins a negative extent; SVG needs a positive width.
+        let (left, width) = if width < 0.0 { (left + width, -width) } else { (left, width) }
         marks = marks.push("<rect x='" + number(left) + "' y='" + number(top) + "' width='" + number(width) + "' rx='2' height='" + number((py - base).abs()) + "'>" + title + "</rect>")
       } else {
         points = points.push(number(px) + "," + number(py))
@@ -440,4 +451,35 @@ pub fn publication(title: String, style: Style, panels: Array[Tile]) -> Result[S
 
 pub fn to_svg(figure_json: String) -> Result[String, String] {
   Plot.to_svg(figure_json)
+}
+
+pub struct StrokeOptions {
+  pub width_pt: F64,
+  pub marker: String,
+  pub dash: String,
+}
+
+pub fn default_stroke_options() -> StrokeOptions {
+  StrokeOptions { width_pt: 0.8, marker: "none", dash: "solid" }
+}
+
+impl Style {
+  pub fn with_layout(self: Self, palette: Array[String], legend: String, inward: Bool, minor: Int) -> Self {
+    layout(self, palette, legend, inward, minor)
+  }
+}
+
+impl Series {
+  pub fn to_trace(self: Self) -> Trace { trace(self) }
+  pub fn to_error_bars(self: Self, lower: Array[F64], upper: Array[F64]) -> Trace { error_bars(self, lower, upper) }
+  pub fn to_band(self: Self, lower: Array[F64], upper: Array[F64]) -> Trace { band(self, lower, upper) }
+}
+
+impl Trace {
+  pub fn with_stroke(self: Self, opts: StrokeOptions) -> Self { stroke(self, opts.width_pt, opts.marker, opts.dash) }
+  pub fn on_secondary_axis(self: Self) -> Self { secondary(self) }
+}
+
+impl Axes {
+  pub fn to_tile(self: Self) -> Tile { tile(self) }
 }

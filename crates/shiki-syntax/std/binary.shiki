@@ -33,7 +33,7 @@ impl Reader {
       return Err("unexpected end of binary stream")
     }
     let chunk = self.data.slice(self.offset, self.offset + n).ok_or("binary slice out of bounds")?
-    Ok((chunk, Self.try_from(self.data, self.offset + n)?))
+    Ok((chunk, Reader.try_from(self.data, self.offset + n)?))
   }
 
   pub fn read_u8(self: Self) -> Result[(Int, Self), String] {
@@ -115,12 +115,11 @@ impl Writer {
 
   pub fn write_bytes(self: Self, chunk: Array[Int]) -> Result[Self, String] {
     if self.data.len() + chunk.len() > 524288 { return Err("binary buffer limit exceeded") }
-    let mut next = self.data
     for b in chunk {
       if b < 0 || b > 255 { return Err("byte outside 0..255") }
-      next = next.push(b)
     }
-    Ok(Writer { data: next })
+    // One concat per chunk: pushing byte by byte copied the buffer each time.
+    Ok(Writer { data: self.data.concat(chunk) })
   }
 
   pub fn write_u8(self: Self, v: Int) -> Result[Self, String] {

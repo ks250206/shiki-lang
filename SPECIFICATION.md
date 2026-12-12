@@ -495,6 +495,8 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 ## 9. 標準ライブラリとAI
 
+新しい公開 API の設計と既存 API の移行をレビューする際は、[ADR 0067・標準 API の設計規約](specification/0067-stdlib-api.md)を参照する。既存の宣言と挙動には各機能の仕様と[互換性方針](specification/0013-compatibility.md)を適用する。
+
 [開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
 
 v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。
