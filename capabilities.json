@@ -48,7 +48,7 @@
     ["Wasm interop", "supported", "WIT records and variants, pure components, browser libraries with nested arrays, Option and Result"],
     ["Type extensions", "supported", "v1.22 Transparent aliases, associated types and const Nat dimensions"],
     ["Synchronization", "supported", "Send-constrained typed channels and select, value mutexes, semaphores and Int, Bool or F64 atomics"],
-    ["Web servers", "supported", "HTTP/1.1 and HTTP/2 with TLS, client CIDR grants, path and query parameters, async handlers and TCP/WebSocket streams"],
+    ["Web servers", "supported", "HTTP/1.1 and HTTP/2 with TLS, client grants, async handlers, forms, escaped HTML, signed cookies, static files and WebSockets"],
     ["System utilities", "supported", "Regex, UUID, Latin-1, Windows-1252 and Shift_JIS decoding, file line streams, environment, seeded and OS randomness, cryptography"],
     ["Precision arithmetic", "supported", "v1.26 Bounded BigInt, Rational, Decimal and outward-rounded F64 intervals"],
     ["Dynamic arrays", "supported", "CPU F64 strided views, broadcasting, division, matrix products, unary maps and axis reductions"],
@@ -65,7 +65,7 @@
     ["Extended proof models", "supported", "Recursive enums, independent linear Int/Bool and closed IEEE witnesses, Lean 4 export and solver-checked symbolic IEEE operations"],
     ["BigFloat", "supported", "v1.39 Binary precision from 2 to 4096 bits, four rounding modes and checked arithmetic"],
     ["Signal data", "supported", "Time series, Savitzky\u2013Golay filters, peaks, baselines, HDF5 exchange and policy-scoped serial ports"],
-    ["Database transactions", "supported", "Typed SQLite parameters, nulls, blobs, mixed-statement transactions and checked result rows"],
+    ["Database transactions", "supported", "Typed SQLite transactions, append-only versioned events, snapshots, ordered subscriptions, projections and document storage"],
     ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],
     ["Accelerated inference", "supported", "WebGPU F32 multi-head attention and single-head inference with F32 or packed INT8 weights"],
     ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"]

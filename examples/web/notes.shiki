@@ -21,7 +21,9 @@ async fn listing() -> Result[http.Response, String] effects { Async, Database } 
 }
 
 async fn route(req: http.Request) -> Result[http.Response, String] effects { Async, Database } {
-  if req.method == "GET" && req.path == "/notes" { return await listing() }
+  if req.method == "GET" && req.path == "/notes" {
+    return await listing()
+  }
   let fields = http.path_params("/notes/{id}", req)?.ok_or("unknown path")?
   let id = fields[0].1
   if req.method == "DELETE" {
@@ -30,12 +32,20 @@ async fn route(req: http.Request) -> Result[http.Response, String] effects { Asy
   }
   let previous = (await eventstore.get("notes", id, decode))?
   if req.method == "GET" {
-    if let Some(note) = previous { return http.json(200, encode(note)?) }
+    if let Some(note) = previous {
+      return http.json(200, encode(note)?)
+    }
     return Ok(http.empty(404))
   }
-  if req.method != "PUT" && req.method != "POST" { return Ok(http.empty(405)) }
-  if req.method == "POST" && previous.is_some() { return Ok(http.empty(409)) }
-  if req.method == "PUT" && previous.is_none() { return Ok(http.empty(404)) }
+  if req.method != "PUT" && req.method != "POST" {
+    return Ok(http.empty(405))
+  }
+  if req.method == "POST" && previous.is_some() {
+    return Ok(http.empty(409))
+  }
+  if req.method == "PUT" && previous.is_none() {
+    return Ok(http.empty(404))
+  }
   let value = http.decode_json(req, decode)?
   (await eventstore.put("notes", id, value, encode))?
   Ok(http.empty(if req.method == "POST" { 201 } else { 204 }))
@@ -48,6 +58,8 @@ async fn handle(req: http.Request) -> Result[http.Response, String] effects { As
 
 async fn main() -> Result[Unit, String] effects { Async, Database, Network } {
   let server = (await Http.listen("127.0.0.1:18081"))?
-  defer { let _ = await Http.close(server) }
+  defer {
+    let _ = await Http.close(server)
+  }
   await web.serve_async(server, handle, 0)
 }
