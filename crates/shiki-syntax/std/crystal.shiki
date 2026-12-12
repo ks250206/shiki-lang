@@ -1,0 +1,1161 @@
+module std.crystal
+
+// Crystal structures (ADR 0071): symmetry operations, CIF reading, expansion
+// of the asymmetric unit, interatomic distances, reflection lists with
+// space-group extinctions and multiplicities, structure factors and powder
+// patterns. Lattices and d-spacings come from std.spectroscopy. Every
+// function is pure; read CIF files with your own FileSystem permission.
+
+import std.math
+import std.spectroscopy as spec
+
+pub struct Vec3 {
+  pub x: F64,
+  pub y: F64,
+  pub z: F64,
+}
+
+fn add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn finite(p: Vec3) -> Bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+
+// Reduce to [0, 1).
+fn wrap(t: F64) -> F64 {
+  let r = t - t.floor()
+  if r >= 1.0 - 1.0e-12 { 0.0 } else { r }
+}
+
+fn wrap3(p: Vec3) -> Vec3 { Vec3 { x: wrap(p.x), y: wrap(p.y), z: wrap(p.z) } }
+
+fn in_unit(t: F64) -> Bool { t >= 0.0 && t < 1.0 }
+
+// --- Symmetry operations ---
+
+// x' = R x + t on fractional coordinates. rotation is the 3x3 matrix in
+// row-major order with determinant +1 or -1; translation is reduced to [0, 1).
+pub struct Operation {
+  pub rotation: Array[Int],
+  pub translation: Vec3,
+  invariant valid_rotation(rotation) && in_unit(translation.x) && in_unit(translation.y) && in_unit(translation.z)
+}
+
+fn det(r: Array[Int]) -> Int {
+  r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6])
+}
+
+fn valid_rotation(r: Array[Int]) -> Bool {
+  r.len() == 9 && r.iter().all(fn(v: Int) { v >= -4 && v <= 4 }) && (det(r) == 1 || det(r) == -1)
+}
+
+fn row(r: Array[Int], i: Int, p: Vec3) -> F64 {
+  r[3 * i].to_f64() * p.x + r[3 * i + 1].to_f64() * p.y + r[3 * i + 2].to_f64() * p.z
+}
+
+fn rotate(r: Array[Int], p: Vec3) -> Vec3 { Vec3 { x: row(r, 0, p), y: row(r, 1, p), z: row(r, 2, p) } }
+
+fn fraction(t: F64) -> String {
+  if t == 0.0 { return "0" }
+  for d in 1..=48 {
+    let n = (t * d.to_f64()).round()
+    if (t * d.to_f64() - n).abs() < 1.0e-6 {
+      return if d == 1 { n.to_int().unwrap_or(0).to_string() } else { n.to_int().unwrap_or(0).to_string() + "/" + d.to_string() }
+    }
+  }
+  t.to_string()
+}
+
+impl Operation {
+  // R p + t (not reduced to the unit cell).
+  pub fn apply(self: Self, p: Vec3) -> Vec3 { add(rotate(self.rotation, p), self.translation) }
+
+  // self after other: (R1 R2, R1 t2 + t1), translation reduced to [0, 1).
+  pub fn compose(self: Self, other: Operation) -> Operation {
+    let a = self.rotation
+    let b = other.rotation
+    let r = (0..<9).map(fn(k: Int) {
+      let i = k / 3
+      let j = k % 3
+      a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j]
+    }).collect()
+    // A product of unimodular integer matrices stays unimodular, and wrap
+    // keeps the translation in [0, 1), so try_from cannot fail here.
+    Operation.try_from(r, wrap3(self.apply(other.translation))).unwrap()
+  }
+
+  // The operation in the CIF notation, for example "-y,x-y,z+1/3".
+  pub fn to_xyz(self: Self) -> String {
+    let t = [self.translation.x, self.translation.y, self.translation.z]
+    let r = self.rotation
+    (0..<3).map(fn(i: Int) {
+      let mut s = ""
+      for j in 0..<3 {
+        let c = r[3 * i + j]
+        let v = ["x", "y", "z"][j]
+        if c != 0 {
+          let sign = if c < 0 { "-" } else if s.is_empty() { "" } else { "+" }
+          let size = if c.abs() == 1 { "" } else { c.abs().to_string() }
+          s = s + sign + size + v
+        }
+      }
+      if t[i] != 0.0 { s = s + "+" + fraction(t[i]) }
+      if s.is_empty() { "0" } else { s }
+    }).collect().join(",")
+  }
+}
+
+fn same_operation(a: Operation, b: Operation) -> Bool {
+  if a.rotation != b.rotation { return false }
+  let d = sub(a.translation, b.translation)
+  let near = fn(v: F64) { (v - v.round()).abs() < 1.0e-6 }
+  near(d.x) && near(d.y) && near(d.z)
+}
+
+pub fn identity() -> Operation {
+  Operation.try_from([1, 0, 0, 0, 1, 0, 0, 0, 1], Vec3 { x: 0.0, y: 0.0, z: 0.0 }).unwrap()
+}
+
+fn parse_number(text: String) -> Option[F64] {
+  match text.find("/") {
+    Some(i) => {
+      let n = text.substring(0, i).unwrap_or("").to_f64()?
+      let d = text.substring(i + 1, text.len()).unwrap_or("").to_f64()?
+      if d == 0.0 { None } else { Some(n / d) }
+    },
+    None => text.to_f64(),
+  }
+}
+
+// One coordinate expression such as "x-y", "-z+1/2" or "1/4+x".
+fn parse_component(text: String) -> Result[(Array[Int], F64), String] {
+  let cs = text.to_lower().replace(" ", "").chars().collect()
+  if cs.is_empty() { return Err("empty coordinate in symmetry operation") }
+  let mut coeffs = [0, 0, 0]
+  let mut shift = 0.0
+  let mut i = 0
+  while i < cs.len() {
+    let mut sign = 1
+    if cs[i] == '+' || cs[i] == '-' {
+      if cs[i] == '-' { sign = -1 }
+      i += 1
+    }
+    if i >= cs.len() { return Err("dangling sign in symmetry operation " + text) }
+    let c = cs[i]
+    if c == 'x' || c == 'y' || c == 'z' {
+      let j = if c == 'x' { 0 } else if c == 'y' { 1 } else { 2 }
+      coeffs[j] = coeffs[j] + sign
+      i += 1
+    } else {
+      let start = i
+      while i < cs.len() && ((cs[i] >= '0' && cs[i] <= '9') || cs[i] == '.' || cs[i] == '/') { i += 1 }
+      if i == start { return Err("unexpected character in symmetry operation " + text) }
+      let mut digits = ""
+      for k in start..<i { digits = digits + cs[k].to_string() }
+      match parse_number(digits) {
+        Some(v) => { shift += sign.to_f64() * v },
+        None => { return Err("invalid number in symmetry operation " + text) },
+      }
+    }
+  }
+  if coeffs.iter().any(fn(v: Int) { v < -1 || v > 1 }) {
+    return Err("repeated coordinate in symmetry operation " + text)
+  }
+  Ok((coeffs, shift))
+}
+
+// Parse "x,y,z"-style operations (also with quotes or spaces), as written in
+// CIF files and International Tables.
+pub fn parse_operation(text: String) -> Result[Operation, String] {
+  let cleaned = text.trim().replace("'", "").replace("\"", "")
+  let parts = cleaned.split(",")
+  if parts.len() != 3 { return Err("symmetry operation needs three comma-separated parts: " + text) }
+  let mut r: Array[Int] = []
+  let mut t: Array[F64] = []
+  for p in parts {
+    let (c, s) = parse_component(p)?
+    r = r.concat(c)
+    t = t.push(s)
+  }
+  Operation.try_from(r, wrap3(Vec3 { x: t[0], y: t[1], z: t[2] })).map_err(fn(e: String) { "symmetry operation " + text + " is not invertible" })
+}
+
+// The group generated by these operations (identity first), or Err when it
+// exceeds 192 operations (not a space group in a conventional cell).
+fn close_group(generators: Array[Operation]) -> Result[Array[Operation], String] {
+  let mut group = [identity()]
+  let mut frontier = [identity()]
+  while !frontier.is_empty() {
+    let mut next: Array[Operation] = []
+    for g in frontier {
+      for gen in generators {
+        let h = gen.compose(g)
+        let known = group
+        if !known.iter().any(fn(o: Operation) { same_operation(o, h) }) {
+          group = group.push(h)
+          next = next.push(h)
+          if group.len() > 192 { return Err("symmetry operations generate more than 192 operations") }
+        }
+      }
+    }
+    frontier = next
+  }
+  Ok(group)
+}
+
+fn normalize_symbol(symbol: String) -> String {
+  let base = match symbol.find(":") {
+    Some(i) => symbol.substring(0, i).unwrap_or(""),
+    None => symbol,
+  }
+  base.replace(" ", "").replace("_", "").replace("'", "").replace("\"", "")
+}
+
+// The general position of a space group in the standard setting of
+// International Tables A (origin choice 2, hexagonal axes for R groups),
+// looked up by its number ("225"), short symbol ("Fm-3m", "P 21/c") or full
+// symbol ("P 1 21/c 1"). None for an unknown symbol.
+pub fn space_group(symbol: String) -> Option[Array[Operation]] {
+  let wanted = normalize_symbol(symbol)
+  if wanted.is_empty() { return None }
+  for entry in group_table() {
+    let (number, short, full, generators) = entry
+    if wanted == number.to_string() || wanted == normalize_symbol(short) || wanted == normalize_symbol(full) {
+      let ops = if generators.is_empty() { [] } else { generators.split(";").iter().map(fn(g: String) { parse_operation(g) }).collect() }
+      let mut parsed: Array[Operation] = []
+      for o in ops {
+        match o {
+          Ok(op) => { parsed = parsed.push(op) },
+          Err(_) => { return None },
+        }
+      }
+      return close_group(parsed).ok()
+    }
+  }
+  None
+}
+
+// --- Sites and structures ---
+
+// An atom of the asymmetric unit: fractional position, occupancy in (0, 1]
+// and isotropic displacement B (Angstrom^2, B = 8 pi^2 U).
+pub struct Site {
+  pub label: String,
+  pub element: String,
+  pub position: Vec3,
+  pub occupancy: F64,
+  pub b_iso: F64,
+  invariant !label.is_empty() && !element.is_empty() && finite(position) && occupancy > 0.0 && occupancy <= 1.0 && b_iso >= 0.0 && b_iso.is_finite()
+}
+
+pub struct Structure {
+  pub lattice: spec.Lattice,
+  pub sites: Array[Site],
+  pub operations: Array[Operation],
+  pub space_group: String,
+  invariant sites.len() >= 1 && sites.len() <= 1024 && operations.len() >= 1 && operations.len() <= 192
+}
+
+fn metric(l: spec.Lattice) -> Array[F64] {
+  let ca = math.deg_to_rad(l.alpha_deg).cos()
+  let cb = math.deg_to_rad(l.beta_deg).cos()
+  let cg = math.deg_to_rad(l.gamma_deg).cos()
+  let sg = math.deg_to_rad(l.gamma_deg).sin()
+  let v = (1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg).max(0.0).sqrt()
+  // a along x, b in the xy plane.
+  [l.a, l.b * cg, l.c * cb, 0.0, l.b * sg, l.c * (ca - cb * cg) / sg, 0.0, 0.0, l.c * v / sg]
+}
+
+fn cartesian(m: Array[F64], p: Vec3) -> Vec3 {
+  Vec3 { x: m[0] * p.x + m[1] * p.y + m[2] * p.z, y: m[4] * p.y + m[5] * p.z, z: m[8] * p.z }
+}
+
+fn norm(p: Vec3) -> F64 { (p.x * p.x + p.y * p.y + p.z * p.z).sqrt() }
+
+// Shortest distance between two fractional positions over lattice translations
+// of -1..1 after reducing the difference to [-0.5, 0.5).
+fn periodic_distance(m: Array[F64], a: Vec3, b: Vec3) -> F64 {
+  let d = sub(a, b)
+  let r = Vec3 { x: d.x - d.x.round(), y: d.y - d.y.round(), z: d.z - d.z.round() }
+  let mut best = norm(cartesian(m, r))
+  for i in -1..=1 {
+    for j in -1..=1 {
+      for k in -1..=1 {
+        best = best.min(norm(cartesian(m, Vec3 { x: r.x + i.to_f64(), y: r.y + j.to_f64(), z: r.z + k.to_f64() })))
+      }
+    }
+  }
+  best
+}
+
+impl Structure {
+  // Unit-cell volume in Angstrom^3.
+  pub fn volume(self: Self) -> F64 {
+    let m = metric(self.lattice)
+    m[0] * m[4] * m[8]
+  }
+
+  // Fractional to Cartesian coordinates (Angstrom): a along x, b in the xy plane.
+  pub fn to_cartesian(self: Self, p: Vec3) -> Vec3 { cartesian(metric(self.lattice), p) }
+
+  // Unit-cell content in Hill order, occupancy weighted, e.g. "Cl4Na4".
+  pub fn formula(self: Self) -> String {
+    let atoms = expand_with(self, 0.01)
+    let elements = atoms.iter().map(fn(a: Atom) { a.element }).collect().sorted()
+    let mut names: Array[String] = []
+    for e in elements {
+      if names.is_empty() || names[names.len() - 1] != e { names = names.push(e) }
+    }
+    let carbon = names.contains("C")
+    let order = names.sort_by_key(fn(e: String) {
+      if carbon && e == "C" { 0 } else if carbon && e == "H" { 1 } else { 2 }
+    })
+    order.iter().map(fn(e: String) {
+      let mut count = 0.0
+      for a in atoms {
+        if a.element == e { count += a.occupancy }
+      }
+      let whole = (count - count.round()).abs() < 1.0e-6
+      let text = if whole { count.round().to_int().unwrap_or(0).to_string() } else { count.to_fixed(3).unwrap_or("?") }
+      e + if text == "1" { "" } else { text }
+    }).collect().join("")
+  }
+}
+
+// --- Expansion and distances ---
+
+pub struct ExpandOptions {
+  // Two images of a site closer than this (Angstrom) are the same atom.
+  pub tolerance: F64,
+}
+
+pub fn expand_options() -> ExpandOptions {
+  ExpandOptions { tolerance: 0.01 }
+}
+
+// An atom in the unit cell, with its fractional position reduced to [0, 1).
+pub struct Atom {
+  pub label: String,
+  pub element: String,
+  pub position: Vec3,
+  pub occupancy: F64,
+  pub b_iso: F64,
+}
+
+fn expand_with(s: Structure, tolerance: F64) -> Array[Atom] {
+  let m = metric(s.lattice)
+  let mut atoms: Array[Atom] = []
+  for site in s.sites {
+    let mut seen: Array[Vec3] = []
+    for op in s.operations {
+      let p = wrap3(op.apply(site.position))
+      let known = seen
+      if !known.iter().any(fn(q: Vec3) { periodic_distance(m, p, q) < tolerance }) {
+        seen = seen.push(p)
+        atoms = atoms.push(Atom { label: site.label, element: site.element, position: p, occupancy: site.occupancy, b_iso: site.b_iso })
+      }
+    }
+  }
+  atoms
+}
+
+// Every atom of the unit cell: each site under every operation, without
+// duplicates within options.tolerance.
+pub fn expand(s: Structure, options: ExpandOptions) -> Result[Array[Atom], String] {
+  if !(options.tolerance > 0.0) || options.tolerance > 1.0 { return Err("tolerance must be in (0, 1] Angstrom") }
+  Ok(expand_with(s, options.tolerance))
+}
+
+pub struct Neighbor {
+  pub label: String,
+  pub element: String,
+  pub distance: F64,
+  // Fractional position, possibly outside the unit cell.
+  pub position: Vec3,
+}
+
+// Atoms within cutoff (Angstrom, up to 12) of the site with this label, over
+// periodic images, nearest first.
+pub fn neighbors(s: Structure, label: String, cutoff: F64) -> Result[Array[Neighbor], String] {
+  if !(cutoff > 0.0) || cutoff > 12.0 { return Err("cutoff must be in (0, 12] Angstrom") }
+  let mut center: Option[Vec3] = None
+  for site in s.sites {
+    if center.is_none() && site.label == label { center = Some(site.position) }
+  }
+  let origin = center.ok_or("no site labelled " + label)?
+  let m = metric(s.lattice)
+  let reach = fn(h: Int, k: Int, l: Int) { (cutoff / spec.d_spacing(s.lattice, h, k, l).unwrap_or(1.0)).ceil().to_int().unwrap_or(0) + 1 }
+  let na = reach(1, 0, 0)
+  let nb = reach(0, 1, 0)
+  let nc = reach(0, 0, 1)
+  let mut found: Array[Neighbor] = []
+  for a in expand_with(s, 0.01) {
+    for i in -na..=na {
+      for j in -nb..=nb {
+        for k in -nc..=nc {
+          let p = Vec3 { x: a.position.x + i.to_f64(), y: a.position.y + j.to_f64(), z: a.position.z + k.to_f64() }
+          let d = norm(cartesian(m, sub(p, origin)))
+          if d > 1.0e-6 && d <= cutoff {
+            if found.len() >= 10000 { return Err("more than 10000 neighbors within the cutoff") }
+            found = found.push(Neighbor { label: a.label, element: a.element, distance: d, position: p })
+          }
+        }
+      }
+    }
+  }
+  // Stable sorts: by label, then by distance.
+  Ok(found.sort_by_key(fn(n: Neighbor) { n.label }).sort_by_key(fn(n: Neighbor) { n.distance }))
+}
+
+// --- Diffraction ---
+
+pub struct DiffractionOptions {
+  // X-ray wavelength (Angstrom) and the largest 2 theta (degrees, < 180).
+  pub wavelength: F64,
+  pub max_two_theta: F64,
+}
+
+// Cu K-alpha1 (1.5406 Angstrom) up to 90 degrees.
+pub fn diffraction_options() -> DiffractionOptions {
+  DiffractionOptions { wavelength: 1.5406, max_two_theta: 90.0 }
+}
+
+// One reflection class: the representative hkl (largest in lexicographic
+// order among its equivalents), d (Angstrom), 2 theta (degrees) and the number
+// of equivalent hkl including Friedel pairs.
+pub struct Reflection {
+  pub h: Int,
+  pub k: Int,
+  pub l: Int,
+  pub d: F64,
+  pub two_theta: F64,
+  pub multiplicity: Int,
+}
+
+// h R for the row vector h.
+fn turn(h: Array[Int], r: Array[Int]) -> Array[Int] {
+  (0..<3).map(fn(j: Int) { h[0] * r[j] + h[1] * r[3 + j] + h[2] * r[6 + j] }).collect()
+}
+
+fn absent(h: Array[Int], ops: Array[Operation]) -> Bool {
+  for op in ops {
+    if turn(h, op.rotation) == h {
+      let phase = h[0].to_f64() * op.translation.x + h[1].to_f64() * op.translation.y + h[2].to_f64() * op.translation.z
+      if (phase - phase.round()).abs() > 1.0e-6 { return true }
+    }
+  }
+  false
+}
+
+fn greater(a: Array[Int], b: Array[Int]) -> Bool {
+  a[0] > b[0] || (a[0] == b[0] && (a[1] > b[1] || (a[1] == b[1] && a[2] > b[2])))
+}
+
+// Reflections up to options.max_two_theta that the space group allows,
+// strongest d first (increasing 2 theta). Systematic absences come from the
+// operations; extinctions caused by special positions remain and show up as
+// a zero structure factor.
+pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Reflection], String] {
+  if !(options.wavelength > 0.0) || !options.wavelength.is_finite() || !(options.max_two_theta > 0.0) || !(options.max_two_theta < 180.0) {
+    return Err("wavelength must be positive and max_two_theta in (0, 180) degrees")
+  }
+  let d_min = options.wavelength / (2.0 * math.deg_to_rad(0.5 * options.max_two_theta).sin())
+  let lat = s.lattice
+  let hm = (lat.a / d_min).floor().to_int().unwrap_or(0)
+  let km = (lat.b / d_min).floor().to_int().unwrap_or(0)
+  let lm = (lat.c / d_min).floor().to_int().unwrap_or(0)
+  if (hm + 1) * (2 * km + 1) * (2 * lm + 1) > 200000 {
+    return Err("too many hkl to enumerate; lower max_two_theta")
+  }
+  let mut out: Array[Reflection] = []
+  for h in 0..=hm {
+    for k in -km..=km {
+      for l in -lm..=lm {
+        let canonical = h > 0 || (h == 0 && k > 0) || (h == 0 && k == 0 && l > 0)
+        if canonical {
+          let d = spec.d_spacing(lat, h, k, l)?
+          if d >= d_min - 1.0e-12 {
+            let v = [h, k, l]
+            if !absent(v, s.operations) {
+              let mut orbit: Array[Array[Int]] = []
+              let mut top = true
+              for op in s.operations {
+                let u = turn(v, op.rotation)
+                let w = u.iter().map(fn(x: Int) { -x }).collect()
+                for e in [u, w] {
+                  if greater(e, v) { top = false }
+                  if !orbit.contains(e) { orbit = orbit.push(e) }
+                }
+              }
+              if top {
+                match spec.bragg_two_theta(d, options.wavelength)? {
+                  Some(tt) => { out = out.push(Reflection { h: h, k: k, l: l, d: d, two_theta: tt, multiplicity: orbit.len() }) },
+                  None => (),
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(out.sort_by_key(fn(r: Reflection) { r.two_theta }))
+}
+
+// Neutral-atom X-ray scattering factor f0 (electrons) at s = sin(theta) /
+// lambda (1/Angstrom, 0 to 6).
+pub fn scattering_factor(element: String, s: F64) -> Result[F64, String] {
+  if !(s >= 0.0) || s > 6.0 { return Err("s = sin(theta)/lambda must be in [0, 6]") }
+  for entry in scattering_table() {
+    let (symbol, c) = entry
+    if symbol == element {
+      let s2 = s * s
+      let mut f = c[10]
+      for i in 0..<5 { f += c[i] * (-c[5 + i] * s2).exp() }
+      return Ok(f)
+    }
+  }
+  Err("no scattering factor for element " + element)
+}
+
+pub struct Amplitude {
+  pub re: F64,
+  pub im: F64,
+}
+
+impl Amplitude {
+  // |F|^2
+  pub fn intensity(self: Self) -> F64 { self.re * self.re + self.im * self.im }
+}
+
+fn amplitude(atoms: Array[Atom], factors: Array[(String, F64)], h: Int, k: Int, l: Int, s: F64) -> Amplitude {
+  let mut re = 0.0
+  let mut im = 0.0
+  for a in atoms {
+    let mut f = 0.0
+    for pair in factors {
+      if pair.0 == a.element { f = pair.1 }
+    }
+    let weight = a.occupancy * f * (-a.b_iso * s * s).exp()
+    let phase = 2.0 * math.pi() * (h.to_f64() * a.position.x + k.to_f64() * a.position.y + l.to_f64() * a.position.z)
+    re += weight * phase.cos()
+    im += weight * phase.sin()
+  }
+  Amplitude { re: re, im: im }
+}
+
+fn factors_at(atoms: Array[Atom], s: F64) -> Result[Array[(String, F64)], String] {
+  let mut out: Array[(String, F64)] = []
+  for a in atoms {
+    if !out.iter().any(fn(p: (String, F64)) { p.0 == a.element }) {
+      out = out.push((a.element, scattering_factor(a.element, s)?))
+    }
+  }
+  Ok(out)
+}
+
+// F(hkl) = sum over the unit cell of occupancy f0(s) exp(-B s^2) exp(2 pi i h.r)
+// with s = 1 / (2 d). h, k, l follow spectroscopy.d_spacing.
+pub fn structure_factor(s: Structure, h: Int, k: Int, l: Int) -> Result[Amplitude, String] {
+  let atoms = expand_with(s, 0.01)
+  let q = if h == 0 && k == 0 && l == 0 { 0.0 } else { 0.5 / spec.d_spacing(s.lattice, h, k, l)? }
+  if q > 6.0 { return Err("reflection beyond s = 6 1/Angstrom") }
+  Ok(amplitude(atoms, factors_at(atoms, q)?, h, k, l, q))
+}
+
+pub struct PatternPeak {
+  pub reflection: Reflection,
+  pub f_squared: F64,
+  // Lorentz-polarization factor (1 + cos^2 2theta) / (sin^2 theta cos theta).
+  pub lorentz_polarization: F64,
+  // multiplicity |F|^2 LP, scaled so the strongest peak is 100.
+  pub intensity: F64,
+}
+
+// Powder-pattern peak positions and relative intensities for unpolarized
+// X-rays. Reflections weaker than 1e-6 of the strongest are left out.
+pub fn pattern(s: Structure, options: DiffractionOptions) -> Result[Array[PatternPeak], String] {
+  let atoms = expand_with(s, 0.01)
+  let mut raw: Array[PatternPeak] = []
+  for r in reflections(s, options)? {
+    let q = 0.5 / r.d
+    if q > 6.0 { return Err("reflection beyond s = 6 1/Angstrom; lower max_two_theta") }
+    let f2 = amplitude(atoms, factors_at(atoms, q)?, r.h, r.k, r.l, q).intensity()
+    let theta = math.deg_to_rad(0.5 * r.two_theta)
+    let c2 = (2.0 * theta).cos()
+    let lp = (1.0 + c2 * c2) / (theta.sin() * theta.sin() * theta.cos())
+    raw = raw.push(PatternPeak { reflection: r, f_squared: f2, lorentz_polarization: lp, intensity: r.multiplicity.to_f64() * f2 * lp })
+  }
+  let mut top = 0.0
+  for p in raw { top = top.max(p.intensity) }
+  if !(top > 0.0) { return Ok([]) }
+  let strongest = top
+  Ok(raw.iter().filter(fn(p: PatternPeak) { p.intensity >= 1.0e-6 * strongest }).map(fn(p: PatternPeak) {
+    PatternPeak { reflection: p.reflection, f_squared: p.f_squared, lorentz_polarization: p.lorentz_polarization, intensity: p.intensity / strongest * 100.0 }
+  }).collect())
+}
+
+// --- CIF ---
+
+// A number with its standard uncertainty: "5.4321(3)" is 5.4321 and 0.0003.
+pub struct Measurement {
+  pub value: F64,
+  pub uncertainty: F64,
+}
+
+pub fn parse_measurement(text: String) -> Option[Measurement] {
+  let t = text.trim()
+  match t.find("(") {
+    None => t.to_f64().map(fn(v: F64) { Measurement { value: v, uncertainty: 0.0 } }),
+    Some(i) => {
+      if !t.ends_with(")") { return None }
+      let number = t.substring(0, i)?
+      let digits = t.substring(i + 1, t.len() - 1)?
+      let value = number.to_f64()?
+      let u = digits.to_int()?
+      if u < 0 || number.contains("e") || number.contains("E") { return None }
+      let decimals = match number.find(".") {
+        Some(p) => number.len() - p - 1,
+        None => 0,
+      }
+      Some(Measurement { value: value, uncertainty: u.to_f64() / (10.0).pow(decimals.to_f64()) })
+    },
+  }
+}
+
+// A CIF token and whether it was quoted (quoted text is never a tag).
+fn tokenize(text: String) -> Result[Array[(String, Bool)], String] {
+  let lines = text.lines()
+  let mut tokens: Array[(String, Bool)] = []
+  let mut i = 0
+  while i < lines.len() {
+    let line = lines[i]
+    if line.starts_with(";") {
+      let mut field = line.substring(1, line.len()).unwrap_or("")
+      i += 1
+      while i < lines.len() && !lines[i].starts_with(";") {
+        field = field + "\n" + lines[i]
+        i += 1
+      }
+      if i >= lines.len() { return Err("unterminated CIF text field") }
+      tokens = tokens.push((field.trim(), true))
+      i += 1
+    } else {
+      let cs = line.chars().collect()
+      let mut p = 0
+      while p < cs.len() {
+        if cs[p] == ' ' || cs[p] == '\t' || cs[p] == '\r' {
+          p += 1
+        } else if cs[p] == '#' {
+          p = cs.len()
+        } else if cs[p].to_string() == "'" || cs[p].to_string() == "\"" {
+          let q = cs[p]
+          let mut e = p + 1
+          while e < cs.len() && !(cs[e] == q && (e + 1 == cs.len() || cs[e + 1] == ' ' || cs[e + 1] == '\t' || cs[e + 1] == '\r')) { e += 1 }
+          if e >= cs.len() { return Err("unterminated quoted CIF value on line " + (i + 1).to_string()) }
+          let mut word = ""
+          for k in (p + 1)..<e { word = word + cs[k].to_string() }
+          tokens = tokens.push((word, true))
+          p = e + 1
+        } else {
+          let mut e = p
+          let mut word = ""
+          while e < cs.len() && cs[e] != ' ' && cs[e] != '\t' && cs[e] != '\r' {
+            word = word + cs[e].to_string()
+            e += 1
+          }
+          tokens = tokens.push((word, false))
+          p = e
+        }
+      }
+      i += 1
+    }
+    if tokens.len() > 1000000 { return Err("CIF has more than 1000000 values") }
+  }
+  Ok(tokens)
+}
+
+struct Loop {
+  tags: Array[String],
+  rows: Array[Array[String]],
+}
+
+fn is_keyword(t: (String, Bool)) -> Bool {
+  let w = t.0.to_lower()
+  !t.1 && (w.starts_with("_") || w == "loop_" || w.starts_with("data_") || w.starts_with("save_") || w == "global_" || w == "stop_")
+}
+
+fn item(items: Array[(String, String)], tag: String) -> Option[String] {
+  for pair in items {
+    if pair.0 == tag { return Some(pair.1) }
+  }
+  None
+}
+
+fn column(lp: Loop, tag: String) -> Option[Array[String]] {
+  let i = lp.tags.index_of(tag)?
+  Some(lp.rows.iter().map(fn(r: Array[String]) { r[i] }).collect())
+}
+
+fn find_loop(loops: Array[Loop], tag: String) -> Option[Loop] {
+  for lp in loops {
+    if lp.tags.contains(tag) { return Some(lp) }
+  }
+  None
+}
+
+fn element_of(text: String) -> String {
+  let cs = text.trim().chars().collect()
+  if cs.is_empty() || !((cs[0] >= 'A' && cs[0] <= 'Z') || (cs[0] >= 'a' && cs[0] <= 'z')) { return "" }
+  let first = cs[0].to_string().to_upper()
+  if cs.len() > 1 && cs[1] >= 'a' && cs[1] <= 'z' { first + cs[1].to_string() } else { first }
+}
+
+fn number_of(text: String, what: String) -> Result[F64, String] {
+  match parse_measurement(text) {
+    Some(m) => if m.value.is_finite() { Ok(m.value) } else { Err("CIF " + what + " is not finite") },
+    None => Err("CIF " + what + " is not a number: " + text),
+  }
+}
+
+// The first data block of a CIF 1.1 file: cell, _atom_site_* loop and the
+// symmetry operations (_space_group_symop_operation_xyz or the older
+// _symmetry_equiv_pos_as_xyz). Without operations the space group is looked
+// up from its H-M symbol or IT number in the standard setting.
+pub fn from_cif(text: String) -> Result[Structure, String] {
+  if text.len() > 16777216 { return Err("CIF text exceeds 16 MiB") }
+  let tokens = tokenize(text)?
+  let mut start = 0
+  while start < tokens.len() && !(!tokens[start].1 && tokens[start].0.to_lower().starts_with("data_")) { start += 1 }
+  if start >= tokens.len() { return Err("CIF has no data block") }
+  let mut items: Array[(String, String)] = []
+  let mut loops: Array[Loop] = []
+  let mut i = start + 1
+  while i < tokens.len() && !(!tokens[i].1 && tokens[i].0.to_lower().starts_with("data_")) {
+    let t = tokens[i]
+    let word = t.0.to_lower()
+    if !t.1 && word == "loop_" {
+      i += 1
+      let mut tags: Array[String] = []
+      while i < tokens.len() && !tokens[i].1 && tokens[i].0.starts_with("_") {
+        tags = tags.push(tokens[i].0.to_lower())
+        i += 1
+      }
+      if tags.is_empty() { return Err("CIF loop_ without tags") }
+      let mut values: Array[String] = []
+      while i < tokens.len() && !is_keyword(tokens[i]) {
+        values = values.push(tokens[i].0)
+        i += 1
+      }
+      if values.len() % tags.len() != 0 { return Err("CIF loop of " + tags[0] + " has an incomplete row") }
+      let width = tags.len()
+      let all = values
+      let rows = (0..<(all.len() / width)).map(fn(r: Int) { all.slice(r * width, r * width + width).unwrap_or([]) }).collect()
+      loops = loops.push(Loop { tags: tags, rows: rows })
+    } else if !t.1 && word.starts_with("_") {
+      if i + 1 >= tokens.len() || is_keyword(tokens[i + 1]) { return Err("CIF tag " + t.0 + " has no value") }
+      items = items.push((word, tokens[i + 1].0))
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  let fields = items
+  let cell = fn(tag: String) { item(fields, tag).ok_or("CIF lacks " + tag) }
+  let lattice = spec.lattice(
+    number_of(cell("_cell_length_a")?, "_cell_length_a")?,
+    number_of(cell("_cell_length_b")?, "_cell_length_b")?,
+    number_of(cell("_cell_length_c")?, "_cell_length_c")?,
+    number_of(cell("_cell_angle_alpha")?, "_cell_angle_alpha")?,
+    number_of(cell("_cell_angle_beta")?, "_cell_angle_beta")?,
+    number_of(cell("_cell_angle_gamma")?, "_cell_angle_gamma")?
+  )?
+  let atoms = find_loop(loops, "_atom_site_fract_x").ok_or("CIF lacks an _atom_site_fract_x loop")?
+  let labels = column(atoms, "_atom_site_label").ok_or("CIF lacks _atom_site_label")?
+  let xs = column(atoms, "_atom_site_fract_x").ok_or("CIF lacks _atom_site_fract_x")?
+  let ys = column(atoms, "_atom_site_fract_y").ok_or("CIF lacks _atom_site_fract_y")?
+  let zs = column(atoms, "_atom_site_fract_z").ok_or("CIF lacks _atom_site_fract_z")?
+  let types = column(atoms, "_atom_site_type_symbol")
+  let occupancies = column(atoms, "_atom_site_occupancy")
+  let bs = column(atoms, "_atom_site_b_iso_or_equiv")
+  let us = column(atoms, "_atom_site_u_iso_or_equiv")
+  let mut sites: Array[Site] = []
+  for r in 0..<labels.len() {
+    let label = labels[r]
+    let element = element_of(match types { Some(t) => t[r], None => label })
+    let occupancy = match occupancies {
+      Some(o) => if o[r] == "?" || o[r] == "." { 1.0 } else { number_of(o[r], "occupancy of " + label)? },
+      None => 1.0,
+    }
+    let b = match (bs, us) {
+      (Some(v), _) if v[r] != "?" && v[r] != "." => number_of(v[r], "B of " + label)?,
+      (_, Some(v)) if v[r] != "?" && v[r] != "." => 8.0 * math.pi() * math.pi() * number_of(v[r], "U of " + label)?,
+      _ => 0.0,
+    }
+    let position = Vec3 { x: number_of(xs[r], "x of " + label)?, y: number_of(ys[r], "y of " + label)?, z: number_of(zs[r], "z of " + label)? }
+    sites = sites.push(Site.try_from(label, element, position, occupancy, b).map_err(fn(e: String) { "CIF site " + label + ": " + e })?)
+  }
+  let names = ["_space_group_name_h-m_alt", "_symmetry_space_group_name_h-m", "_space_group_it_number", "_symmetry_int_tables_number"]
+  let mut symbol = ""
+  for n in names {
+    if symbol.is_empty() {
+      match item(items, n) {
+        Some(v) if v != "?" && v != "." => { symbol = v },
+        _ => (),
+      }
+    }
+  }
+  let listed = match find_loop(loops, "_space_group_symop_operation_xyz") {
+    Some(lp) => column(lp, "_space_group_symop_operation_xyz"),
+    None => match find_loop(loops, "_symmetry_equiv_pos_as_xyz") {
+      Some(lp) => column(lp, "_symmetry_equiv_pos_as_xyz"),
+      None => None,
+    },
+  }
+  let operations = match listed {
+    Some(texts) => {
+      let mut ops: Array[Operation] = []
+      for t in texts { ops = ops.push(parse_operation(t)?) }
+      if ops.is_empty() || ops.len() > 192 { return Err("CIF lists 0 or more than 192 symmetry operations") }
+      ops
+    },
+    None => space_group(symbol).ok_or("CIF has no symmetry operations and an unknown space group " + symbol)?,
+  }
+  Structure.try_from(lattice, sites, operations, symbol.trim())
+}
+
+// --- Tables ---
+
+// Generated from spglib 2.8 (standard settings: origin choice 2, hexagonal axes for R).
+// (IT number, short symbol, full symbol, generators of the general position)
+fn group_table() -> Array[(Int, String, String, String)] {
+  [
+    (1, "P1", "P 1", ""),
+    (2, "P-1", "P -1", "-x,-y,-z"),
+    (3, "P2", "P 1 2 1", "-x,y,-z"),
+    (4, "P2_1", "P 1 2_1 1", "-x,y+1/2,-z"),
+    (5, "C2", "C 1 2 1", "-x,y,-z;x+1/2,y+1/2,z"),
+    (6, "Pm", "P 1 m 1", "x,-y,z"),
+    (7, "Pc", "P 1 c 1", "x,-y,z+1/2"),
+    (8, "Cm", "C 1 m 1", "x,-y,z;x+1/2,y+1/2,z"),
+    (9, "Cc", "C 1 c 1", "x,-y,z+1/2;x+1/2,y+1/2,z"),
+    (10, "P2/m", "P 1 2/m 1", "-x,-y,-z;-x,y,-z"),
+    (11, "P2_1/m", "P 1 2_1/m 1", "-x,-y,-z;-x,y+1/2,-z"),
+    (12, "C2/m", "C 1 2/m 1", "-x,-y,-z;-x,y,-z;x+1/2,y+1/2,z"),
+    (13, "P2/c", "P 1 2/c 1", "-x,-y,-z;-x,y,-z+1/2"),
+    (14, "P2_1/c", "P 1 2_1/c 1", "-x,-y,-z;-x,y+1/2,-z+1/2"),
+    (15, "C2/c", "C 1 2/c 1", "-x,-y,-z;-x,y,-z+1/2;x+1/2,y+1/2,z"),
+    (16, "P222", "P 2 2 2", "-x,-y,z;x,-y,-z"),
+    (17, "P222_1", "P 2 2 2_1", "-x,-y,z+1/2;x,-y,-z"),
+    (18, "P2_12_12", "P 2_1 2_1 2", "-x,-y,z;x+1/2,-y+1/2,-z"),
+    (19, "P2_12_12_1", "P 2_1 2_1 2_1", "-x+1/2,-y,z+1/2;x+1/2,-y+1/2,-z"),
+    (20, "C222_1", "C 2 2 2_1", "-x,-y,z+1/2;x,-y,-z;x+1/2,y+1/2,z"),
+    (21, "C222", "C 2 2 2", "-x,-y,z;x,-y,-z;x+1/2,y+1/2,z"),
+    (22, "F222", "F 2 2 2", "-x,-y,z;x,-y,-z;x,y+1/2,z+1/2;x+1/2,y,z+1/2"),
+    (23, "I222", "I 2 2 2", "-x,-y,z;x,-y,-z;x+1/2,y+1/2,z+1/2"),
+    (24, "I2_12_12_1", "I 2_1 2_1 2_1", "-x,-y+1/2,z;x,-y,-z+1/2;x+1/2,y+1/2,z+1/2"),
+    (25, "Pmm2", "P m m 2", "-x,-y,z;-x,y,z"),
+    (26, "Pmc2_1", "P m c 2_1", "-x,-y,z+1/2;-x,y,z"),
+    (27, "Pcc2", "P c c 2", "-x,-y,z;-x,y,z+1/2"),
+    (28, "Pma2", "P m a 2", "-x,-y,z;-x+1/2,y,z"),
+    (29, "Pca2_1", "P c a 2_1", "-x,-y,z+1/2;-x+1/2,y,z+1/2"),
+    (30, "Pnc2", "P n c 2", "-x,-y,z;-x,y+1/2,z+1/2"),
+    (31, "Pmn2_1", "P m n 2_1", "-x+1/2,-y,z+1/2;-x,y,z"),
+    (32, "Pba2", "P b a 2", "-x,-y,z;-x+1/2,y+1/2,z"),
+    (33, "Pna2_1", "P n a 2_1", "-x,-y,z+1/2;-x+1/2,y+1/2,z+1/2"),
+    (34, "Pnn2", "P n n 2", "-x,-y,z;-x+1/2,y+1/2,z+1/2"),
+    (35, "Cmm2", "C m m 2", "-x,-y,z;-x,y,z;x+1/2,y+1/2,z"),
+    (36, "Cmc2_1", "C m c 2_1", "-x,-y,z+1/2;-x,y,z;x+1/2,y+1/2,z"),
+    (37, "Ccc2", "C c c 2", "-x,-y,z;-x,y,z+1/2;x+1/2,y+1/2,z"),
+    (38, "Amm2", "A m m 2", "-x,-y,z;-x,y,z;x,y+1/2,z+1/2"),
+    (39, "Aem2", "A e m 2", "-x,-y,z;-x,y+1/2,z;x,y+1/2,z+1/2"),
+    (40, "Ama2", "A m a 2", "-x,-y,z;-x+1/2,y,z;x,y+1/2,z+1/2"),
+    (41, "Aea2", "A e a 2", "-x,-y,z;-x+1/2,y+1/2,z;x,y+1/2,z+1/2"),
+    (42, "Fmm2", "F m m 2", "-x,-y,z;-x,y,z;x,y+1/2,z+1/2;x+1/2,y,z+1/2"),
+    (43, "Fdd2", "F d d 2", "-x,-y,z;-x+1/4,y+3/4,z+3/4"),
+    (44, "Imm2", "I m m 2", "-x,-y,z;-x,y,z;x+1/2,y+1/2,z+1/2"),
+    (45, "Iba2", "I b a 2", "-x,-y,z;-x,y,z+1/2;x+1/2,y+1/2,z+1/2"),
+    (46, "Ima2", "I m a 2", "-x,-y,z;-x+1/2,y,z;x+1/2,y+1/2,z+1/2"),
+    (47, "Pmmm", "P 2/m 2/m 2/m", "-x,-y,-z;-x,-y,z;x,-y,-z"),
+    (48, "Pnnn", "P 2/n 2/n 2/n", "-x,-y,-z;-x+1/2,-y+1/2,z;x,-y+1/2,-z+1/2"),
+    (49, "Pccm", "P 2/c 2/c 2/m", "-x,-y,-z;-x,-y,z;x,-y,-z+1/2"),
+    (50, "Pban", "P 2/b 2/a 2/n", "-x,-y,-z;-x+1/2,-y+1/2,z;x,-y+1/2,-z"),
+    (51, "Pmma", "P 2_1/m 2/m 2/a", "-x,-y,-z;-x+1/2,-y,z;x+1/2,-y,-z"),
+    (52, "Pnna", "P 2/n 2_1/n 2/a", "-x,-y,-z;-x+1/2,-y,z;x,-y+1/2,-z+1/2"),
+    (53, "Pmna", "P 2/m 2/n 2_1/a", "-x,-y,-z;-x+1/2,-y,z+1/2;x,-y,-z"),
+    (54, "Pcca", "P 2_1/c 2/c 2/a", "-x,-y,-z;-x+1/2,-y,z;x+1/2,-y,-z+1/2"),
+    (55, "Pbam", "P 2_1/b 2_1/a 2/m", "-x,-y,-z;-x,-y,z;x+1/2,-y+1/2,-z"),
+    (56, "Pccn", "P 2_1/c 2_1/c 2/n", "-x,-y,-z;-x+1/2,-y+1/2,z;x+1/2,-y,-z+1/2"),
+    (57, "Pbcm", "P 2/b 2_1/c 2_1/m", "-x,-y,-z;-x,-y,z+1/2;x,-y+1/2,-z"),
+    (58, "Pnnm", "P 2_1/n 2_1/n 2/m", "-x,-y,-z;-x,-y,z;x+1/2,-y+1/2,-z+1/2"),
+    (59, "Pmmn", "P 2_1/m 2_1/m 2/n", "-x,-y,-z;-x+1/2,-y+1/2,z;x+1/2,-y,-z"),
+    (60, "Pbcn", "P 2_1/b 2/c 2_1/n", "-x,-y,-z;-x+1/2,-y+1/2,z+1/2;x+1/2,-y+1/2,-z"),
+    (61, "Pbca", "P 2_1/b 2_1/c 2_1/a", "-x,-y,-z;-x+1/2,-y,z+1/2;x+1/2,-y+1/2,-z"),
+    (62, "Pnma", "P 2_1/n 2_1/m 2_1/a", "-x,-y,-z;-x+1/2,-y,z+1/2;x+1/2,-y+1/2,-z+1/2"),
+    (63, "Cmcm", "C 2/m 2/c 2_1/m", "-x,-y,-z;-x,-y,z+1/2;x,-y,-z;x+1/2,y+1/2,z"),
+    (64, "Cmce", "C 2/m 2/c 2_1/e", "-x,-y,-z;-x+1/2,-y,z+1/2;x,-y,-z;x+1/2,y+1/2,z"),
+    (65, "Cmmm", "C 2/m 2/m 2/m", "-x,-y,-z;-x,-y,z;x,-y,-z;x+1/2,y+1/2,z"),
+    (66, "Cccm", "C 2/c 2/c 2/m", "-x,-y,-z;-x,-y,z;x,-y,-z+1/2;x+1/2,y+1/2,z"),
+    (67, "Cmme", "C 2/m 2/m 2/e", "-x,-y,-z;-x+1/2,-y,z;x,-y,-z;x+1/2,y+1/2,z"),
+    (68, "Ccce", "C 2/c 2/c 2/e", "-x,-y,-z;-x+1/2,-y,z;x+1/2,-y,-z+1/2;x+1/2,y+1/2,z"),
+    (69, "Fmmm", "F 2/m 2/m 2/m", "-x,-y,-z;-x,-y,z;x,-y,-z;x,y+1/2,z+1/2;x+1/2,y,z+1/2"),
+    (70, "Fddd", "F 2/d 2/d 2/d", "-x,-y,-z;-x+1/4,-y+1/4,z;x,-y+1/4,-z+1/4"),
+    (71, "Immm", "I 2/m 2/m 2/m", "-x,-y,-z;-x,-y,z;x,-y,-z;x+1/2,y+1/2,z+1/2"),
+    (72, "Ibam", "I 2/b 2/a 2/m", "-x,-y,-z;-x,-y,z;x,-y,-z+1/2;x+1/2,y+1/2,z+1/2"),
+    (73, "Ibca", "I 2/b 2/c 2/a", "-x,-y,-z;-x,-y+1/2,z;x,-y,-z+1/2;x+1/2,y+1/2,z+1/2"),
+    (74, "Imma", "I 2/m 2/m 2/a", "-x,-y,-z;-x,-y+1/2,z;x,-y,-z;x+1/2,y+1/2,z+1/2"),
+    (75, "P4", "P 4", "-y,x,z"),
+    (76, "P4_1", "P 4_1", "-y,x,z+1/4"),
+    (77, "P4_2", "P 4_2", "-y,x,z+1/2"),
+    (78, "P4_3", "P 4_3", "-y,x,z+3/4"),
+    (79, "I4", "I 4", "-y,x,z;x+1/2,y+1/2,z+1/2"),
+    (80, "I4_1", "I 4_1", "-y,x+1/2,z+1/4;x+1/2,y+1/2,z+1/2"),
+    (81, "P-4", "P -4", "y,-x,-z"),
+    (82, "I-4", "I -4", "y,-x,-z;x+1/2,y+1/2,z+1/2"),
+    (83, "P4/m", "P 4/m", "-x,-y,-z;-y,x,z"),
+    (84, "P4_2/m", "P 4_2/m", "-x,-y,-z;-y,x,z+1/2"),
+    (85, "P4/n", "P 4/n", "-x,-y,-z;-y+1/2,x,z"),
+    (86, "P4_2/n", "P 4_2/n", "-x,-y,-z;-y,x+1/2,z+1/2"),
+    (87, "I4/m", "I 4/m", "-x,-y,-z;-y,x,z;x+1/2,y+1/2,z+1/2"),
+    (88, "I4_1/a", "I 4_1/a", "-x,-y,-z;-y+3/4,x+1/4,z+1/4"),
+    (89, "P422", "P 4 2 2", "-y,x,z;x,-y,-z"),
+    (90, "P42_12", "P 4 2_1 2", "-y+1/2,x+1/2,z;x+1/2,-y+1/2,-z"),
+    (91, "P4_122", "P 4_1 2 2", "-y,x,z+1/4;x,-y,-z+1/2"),
+    (92, "P4_12_12", "P 4_1 2_1 2", "-y+1/2,x+1/2,z+1/4;x+1/2,-y+1/2,-z+3/4"),
+    (93, "P4_222", "P 4_2 2 2", "-y,x,z+1/2;x,-y,-z"),
+    (94, "P4_22_12", "P 4_2 2_1 2", "-y+1/2,x+1/2,z+1/2;x+1/2,-y+1/2,-z+1/2"),
+    (95, "P4_322", "P 4_3 2 2", "-y,x,z+3/4;x,-y,-z+1/2"),
+    (96, "P4_32_12", "P 4_3 2_1 2", "-y+1/2,x+1/2,z+3/4;x+1/2,-y+1/2,-z+1/4"),
+    (97, "I422", "I 4 2 2", "-y,x,z;x,-y,-z;x+1/2,y+1/2,z+1/2"),
+    (98, "I4_122", "I 4_1 2 2", "-y,x+1/2,z+1/4;x,-y+1/2,-z+1/4;x+1/2,y+1/2,z+1/2"),
+    (99, "P4mm", "P 4 m m", "-y,x,z;-x,y,z"),
+    (100, "P4bm", "P 4 b m", "-y,x,z;-x+1/2,y+1/2,z"),
+    (101, "P4_2cm", "P 4_2 c m", "-y,x,z+1/2;-x,y,z+1/2"),
+    (102, "P4_2nm", "P 4_2 n m", "-y+1/2,x+1/2,z+1/2;-x+1/2,y+1/2,z+1/2"),
+    (103, "P4cc", "P 4 c c", "-y,x,z;-x,y,z+1/2"),
+    (104, "P4nc", "P 4 n c", "-y,x,z;-x+1/2,y+1/2,z+1/2"),
+    (105, "P4_2mc", "P 4_2 m c", "-y,x,z+1/2;-x,y,z"),
+    (106, "P4_2bc", "P 4_2 b c", "-y,x,z+1/2;-x+1/2,y+1/2,z"),
+    (107, "I4mm", "I 4 m m", "-y,x,z;-x,y,z;x+1/2,y+1/2,z+1/2"),
+    (108, "I4cm", "I 4 c m", "-y,x,z;-x,y,z+1/2;x+1/2,y+1/2,z+1/2"),
+    (109, "I4_1md", "I 4_1 m d", "-y,x+1/2,z+1/4;-x,y,z"),
+    (110, "I4_1cd", "I 4_1 c d", "-y,x+1/2,z+1/4;-x,y,z+1/2"),
+    (111, "P-42m", "P -4 2 m", "y,-x,-z;x,-y,-z"),
+    (112, "P-42c", "P -4 2 c", "y,-x,-z;x,-y,-z+1/2"),
+    (113, "P-42_1m", "P -4 2_1 m", "y,-x,-z;x+1/2,-y+1/2,-z"),
+    (114, "P-42_1c", "P -4 2_1 c", "y,-x,-z;x+1/2,-y+1/2,-z+1/2"),
+    (115, "P-4m2", "P -4 m 2", "y,-x,-z;-x,y,z"),
+    (116, "P-4c2", "P -4 c 2", "y,-x,-z;-x,y,z+1/2"),
+    (117, "P-4b2", "P -4 b 2", "y,-x,-z;-x+1/2,y+1/2,z"),
+    (118, "P-4n2", "P -4 n 2", "y,-x,-z;-x+1/2,y+1/2,z+1/2"),
+    (119, "I-4m2", "I -4 m 2", "y,-x,-z;-x,y,z;x+1/2,y+1/2,z+1/2"),
+    (120, "I-4c2", "I -4 c 2", "y,-x,-z;-x,y,z+1/2;x+1/2,y+1/2,z+1/2"),
+    (121, "I-42m", "I -4 2 m", "y,-x,-z;x,-y,-z;x+1/2,y+1/2,z+1/2"),
+    (122, "I-42d", "I -4 2 d", "y,-x,-z;x,-y+1/2,-z+1/4"),
+    (123, "P4/mmm", "P 4/m 2/m 2/m", "-x,-y,-z;-y,x,z;x,-y,-z"),
+    (124, "P4/mcc", "P 4/m 2/c 2/c", "-x,-y,-z;-y,x,z;x,-y,-z+1/2"),
+    (125, "P4/nbm", "P 4/n 2/b 2/m", "-x,-y,-z;-y+1/2,x,z;x,-y+1/2,-z"),
+    (126, "P4/nnc", "P 4/n 2/n 2/c", "-x,-y,-z;-y+1/2,x,z;x,-y+1/2,-z+1/2"),
+    (127, "P4/mbm", "P 4/m 2_1/b m", "-x,-y,-z;-y,x,z;x+1/2,-y+1/2,-z"),
+    (128, "P4/mnc", "P 4/m 2_1/n c", "-x,-y,-z;-y,x,z;x+1/2,-y+1/2,-z+1/2"),
+    (129, "P4/nmm", "P 4/n 2_1/m m", "-x,-y,-z;-y+1/2,x,z;x+1/2,-y,-z"),
+    (130, "P4/ncc", "P 4/n 2_1/c c", "-x,-y,-z;-y+1/2,x,z;x+1/2,-y,-z+1/2"),
+    (131, "P4_2/mmc", "P 4_2/m 2/m 2/c", "-x,-y,-z;-y,x,z+1/2;x,-y,-z"),
+    (132, "P4_2/mcm", "P 4_2/m 2/c 2/m", "-x,-y,-z;-y,x,z+1/2;x,-y,-z+1/2"),
+    (133, "P4_2/nbc", "P 4_2/n 2/b 2/c", "-x,-y,-z;-y+1/2,x,z+1/2;x,-y+1/2,-z"),
+    (134, "P4_2/nnm", "P 4_2/n 2/n 2/m", "-x,-y,-z;-y+1/2,x,z+1/2;x,-y+1/2,-z+1/2"),
+    (135, "P4_2/mbc", "P 4_2/m 2_1/b 2/c", "-x,-y,-z;-y,x,z+1/2;x+1/2,-y+1/2,-z"),
+    (136, "P4_2/mnm", "P 4_2/m 2_1/n 2/m", "-x,-y,-z;-y+1/2,x+1/2,z+1/2;x+1/2,-y+1/2,-z+1/2"),
+    (137, "P4_2/nmc", "P 4_2/n 2_1/m 2/c", "-x,-y,-z;-y+1/2,x,z+1/2;x+1/2,-y,-z"),
+    (138, "P4_2/ncm", "P 4_2/n 2_1/c 2/m", "-x,-y,-z;-y+1/2,x,z+1/2;x+1/2,-y,-z+1/2"),
+    (139, "I4/mmm", "I 4/m 2/m 2/m", "-x,-y,-z;-y,x,z;x,-y,-z;x+1/2,y+1/2,z+1/2"),
+    (140, "I4/mcm", "I 4/m 2/c 2/m", "-x,-y,-z;-y,x,z;x,-y,-z+1/2;x+1/2,y+1/2,z+1/2"),
+    (141, "I4_1/amd", "I 4_1/a 2/m 2/d", "-x,-y,-z;-y+1/4,x+3/4,z+1/4;x,-y,-z"),
+    (142, "I4_1/acd", "I 4_1/a 2/c 2/d", "-x,-y,-z;-y+1/4,x+3/4,z+1/4;x,-y,-z+1/2"),
+    (143, "P3", "P 3", "-y,x-y,z"),
+    (144, "P3_1", "P 3_1", "-y,x-y,z+1/3"),
+    (145, "P3_2", "P 3_2", "-y,x-y,z+2/3"),
+    (146, "R3", "R 3", "-y,x-y,z;x+2/3,y+1/3,z+1/3"),
+    (147, "P-3", "P -3", "-x,-y,-z;-y,x-y,z"),
+    (148, "R-3", "R -3", "-x,-y,-z;-y,x-y,z;x+2/3,y+1/3,z+1/3"),
+    (149, "P312", "P 3 1 2", "-y,x-y,z;-y,-x,-z"),
+    (150, "P321", "P 3 2 1", "-y,x-y,z;y,x,-z"),
+    (151, "P3_112", "P 3_1 1 2", "-y,x-y,z+1/3;-y,-x,-z+2/3"),
+    (152, "P3_121", "P 3_1 2 1", "-y,x-y,z+1/3;y,x,-z"),
+    (153, "P3_212", "P 3_2 1 2", "-y,x-y,z+2/3;-y,-x,-z+1/3"),
+    (154, "P3_221", "P 3_2 2 1", "-y,x-y,z+2/3;y,x,-z"),
+    (155, "R32", "R 3 2", "-y,x-y,z;y,x,-z;x+2/3,y+1/3,z+1/3"),
+    (156, "P3m1", "P 3 m 1", "-y,x-y,z;-y,-x,z"),
+    (157, "P31m", "P 3 1 m", "-y,x-y,z;y,x,z"),
+    (158, "P3c1", "P 3 c 1", "-y,x-y,z;-y,-x,z+1/2"),
+    (159, "P31c", "P 3 1 c", "-y,x-y,z;y,x,z+1/2"),
+    (160, "R3m", "R 3 m", "-y,x-y,z;-y,-x,z;x+2/3,y+1/3,z+1/3"),
+    (161, "R3c", "R 3 c", "-y,x-y,z;-y,-x,z+1/2;x+2/3,y+1/3,z+1/3"),
+    (162, "P-31m", "P -3 1 2/m", "-x,-y,-z;-y,x-y,z;-y,-x,-z"),
+    (163, "P-31c", "P -3 1 2/c", "-x,-y,-z;-y,x-y,z;-y,-x,-z+1/2"),
+    (164, "P-3m1", "P -3 2/m 1", "-x,-y,-z;-y,x-y,z;y,x,-z"),
+    (165, "P-3c1", "P -3 2/c 1", "-x,-y,-z;-y,x-y,z;y,x,-z+1/2"),
+    (166, "R-3m", "R -3 2/m", "-x,-y,-z;-y,x-y,z;y,x,-z;x+2/3,y+1/3,z+1/3"),
+    (167, "R-3c", "R -3 2/c", "-x,-y,-z;-y,x-y,z;y,x,-z+1/2;x+2/3,y+1/3,z+1/3"),
+    (168, "P6", "P 6", "x-y,x,z"),
+    (169, "P6_1", "P 6_1", "x-y,x,z+1/6"),
+    (170, "P6_5", "P 6_5", "x-y,x,z+5/6"),
+    (171, "P6_2", "P 6_2", "x-y,x,z+1/3"),
+    (172, "P6_4", "P 6_4", "x-y,x,z+2/3"),
+    (173, "P6_3", "P 6_3", "x-y,x,z+1/2"),
+    (174, "P-6", "P -6", "-x+y,-x,-z"),
+    (175, "P6/m", "P 6/m", "-x,-y,-z;x-y,x,z"),
+    (176, "P6_3/m", "P 6_3/m", "-x,-y,-z;x-y,x,z+1/2"),
+    (177, "P622", "P 6 2 2", "x-y,x,z;-y,-x,-z"),
+    (178, "P6_122", "P 6_1 2 2", "x-y,x,z+1/6;-y,-x,-z+5/6"),
+    (179, "P6_522", "P 6_5 2 2", "x-y,x,z+5/6;-y,-x,-z+1/6"),
+    (180, "P6_222", "P 6_2 2 2", "x-y,x,z+1/3;-y,-x,-z+2/3"),
+    (181, "P6_422", "P 6_4 2 2", "x-y,x,z+2/3;-y,-x,-z+1/3"),
+    (182, "P6_322", "P 6_3 2 2", "x-y,x,z+1/2;-y,-x,-z+1/2"),
+    (183, "P6mm", "P 6 m m", "x-y,x,z;y,x,z"),
+    (184, "P6cc", "P 6 c c", "x-y,x,z;y,x,z+1/2"),
+    (185, "P6_3cm", "P 6_3 c m", "x-y,x,z+1/2;y,x,z"),
+    (186, "P6_3mc", "P 6_3 m c", "x-y,x,z+1/2;y,x,z+1/2"),
+    (187, "P-6m2", "P -6 m 2", "-x+y,-x,-z;-y,-x,-z"),
+    (188, "P-6c2", "P -6 c 2", "-x+y,-x,-z+1/2;-y,-x,-z"),
+    (189, "P-62m", "P -6 2 m", "-x+y,-x,-z;y,x,z"),
+    (190, "P-62c", "P -6 2 c", "-x+y,-x,-z+1/2;y,x,z+1/2"),
+    (191, "P6/mmm", "P 6/m 2/m 2/m", "-x,-y,-z;x-y,x,z;-y,-x,-z"),
+    (192, "P6/mcc", "P 6/m 2/c 2/c", "-x,-y,-z;x-y,x,z;-y,-x,-z+1/2"),
+    (193, "P6_3/mcm", "P 6_3/m 2/c 2/m", "-x,-y,-z;x-y,x,z+1/2;-y,-x,-z"),
+    (194, "P6_3/mmc", "P 6_3/m 2/m 2/c", "-x,-y,-z;x-y,x,z+1/2;-y,-x,-z+1/2"),
+    (195, "P23", "P 2 3", "-x,-y,z;x,-y,-z;z,x,y"),
+    (196, "F23", "F 2 3", "-x,-y,z;x,-y,-z;z,x,y;x,y+1/2,z+1/2"),
+    (197, "I23", "I 2 3", "-x,-y,z;x,-y,-z;z,x,y;x+1/2,y+1/2,z+1/2"),
+    (198, "P2_13", "P 2_1 3", "-x+1/2,-y,z+1/2;x+1/2,-y+1/2,-z;z,x,y"),
+    (199, "I2_13", "I 2_1 3", "-x,-y+1/2,z;x,-y,-z+1/2;z,x,y"),
+    (200, "Pm-3", "P 2/m -3", "-x,-y,-z;-x,-y,z;x,-y,-z;z,x,y"),
+    (201, "Pn-3", "P 2/n -3", "-x,-y,-z;-x+1/2,-y+1/2,z;x,-y+1/2,-z+1/2;z,x,y"),
+    (202, "Fm-3", "F 2/m -3", "-x,-y,-z;-x,-y,z;x,-y,-z;z,x,y;x,y+1/2,z+1/2"),
+    (203, "Fd-3", "F 2/d -3", "-x,-y,-z;-x+1/4,-y+1/4,z;x,-y+1/4,-z+1/4;z,x,y"),
+    (204, "Im-3", "I 2/m -3", "-x,-y,-z;-x,-y,z;x,-y,-z;z,x,y;x+1/2,y+1/2,z+1/2"),
+    (205, "Pa-3", "P 2_1/a -3", "-x,-y,-z;-x+1/2,-y,z+1/2;x+1/2,-y+1/2,-z;z,x,y"),
+    (206, "Ia-3", "I 2_1/a -3", "-x,-y,-z;-x,-y+1/2,z;x,-y,-z+1/2;z,x,y"),
+    (207, "P432", "P 4 3 2", "-y,x,z;x,-y,-z;z,x,y"),
+    (208, "P4_232", "P 4_2 3 2", "-y+1/2,x+1/2,z+1/2;x,-y,-z;z,x,y"),
+    (209, "F432", "F 4 3 2", "-y,x,z;x,-y,-z;z,x,y;x,y+1/2,z+1/2"),
+    (210, "F4_132", "F 4_1 3 2", "-y+1/4,x+1/4,z+1/4;x,-y,-z;z,x,y"),
+    (211, "I432", "I 4 3 2", "-y,x,z;x,-y,-z;z,x,y;x+1/2,y+1/2,z+1/2"),
+    (212, "P4_332", "P 4_3 3 2", "-y+3/4,x+1/4,z+3/4;x+1/2,-y+1/2,-z;z,x,y"),
+    (213, "P4_132", "P 4_1 3 2", "-y+1/4,x+3/4,z+1/4;x+1/2,-y+1/2,-z;z,x,y"),
+    (214, "I4_132", "I 4_1 3 2", "-y+1/4,x+3/4,z+1/4;x,-y,-z+1/2;z,x,y"),
+    (215, "P-43m", "P -4 3 m", "y,-x,-z;x,-y,-z;z,x,y"),
+    (216, "F-43m", "F -4 3 m", "y,-x,-z;x,-y,-z;z,x,y;x,y+1/2,z+1/2"),
+    (217, "I-43m", "I -4 3 m", "y,-x,-z;x,-y,-z;z,x,y;x+1/2,y+1/2,z+1/2"),
+    (218, "P-43n", "P -4 3 n", "y+1/2,-x+1/2,-z+1/2;x,-y,-z;z,x,y"),
+    (219, "F-43c", "F -4 3 c", "y+1/2,-x,-z;x,-y,-z;z,x,y"),
+    (220, "I-43d", "I -4 3 d", "y+1/4,-x+3/4,-z+1/4;x,-y,-z+1/2;z,x,y"),
+    (221, "Pm-3m", "P 4/m -3 2/m", "-x,-y,-z;-y,x,z;x,-y,-z;z,x,y"),
+    (222, "Pn-3n", "P 4/n -3 2/n", "-x,-y,-z;-y+1/2,x,z;x,-y+1/2,-z+1/2;z,x,y"),
+    (223, "Pm-3n", "P 4_2/m -3 2/n", "-x,-y,-z;-y+1/2,x+1/2,z+1/2;x,-y,-z;z,x,y"),
+    (224, "Pn-3m", "P 4_2/n -3 2/m", "-x,-y,-z;-y,x+1/2,z+1/2;x,-y+1/2,-z+1/2;z,x,y"),
+    (225, "Fm-3m", "F 4/m -3 2/m", "-x,-y,-z;-y,x,z;x,-y,-z;z,x,y;x,y+1/2,z+1/2"),
+    (226, "Fm-3c", "F 4/m -3 2/c", "-x,-y,-z;-y+1/2,x,z;x,-y,-z;z,x,y"),
+    (227, "Fd-3m", "F 4_1/d -3 2/m", "-x,-y,-z;-y,x+1/4,z+1/4;x,-y+1/4,-z+1/4;z,x,y"),
+    (228, "Fd-3c", "F 4_1/d -3 2/c", "-x,-y,-z;-y+1/2,x+1/4,z+1/4;x,-y+1/4,-z+1/4;z,x,y"),
+    (229, "Im-3m", "I 4/m -3 2/m", "-x,-y,-z;-y,x,z;x,-y,-z;z,x,y;x+1/2,y+1/2,z+1/2"),
+    (230, "Ia-3d", "I 4_1/a -3 2/d", "-x,-y,-z;-y+1/4,x+3/4,z+1/4;x,-y,-z+1/2;z,x,y"),
+  ]
+}
+
+// Waasmaier & Kirfel (1995), Acta Cryst. A51, 416: f0(s) = sum a_i exp(-b_i s^2) + c,
+// s = sin(theta) / lambda in 1/Angstrom, neutral atoms H to U (via periodictable 2.1).
+fn scattering_table() -> Array[(String, Array[F64])] {
+  [
+    ("H", [0.413048, 0.294953, 0.187491, 0.080701, 0.023736, 15.569946, 32.398468, 5.711404, 61.889874, 1.334118, 4.9e-05]),
+    ("He", [0.732354, 0.753896, 0.283819, 0.190003, 0.039139, 11.553918, 4.595831, 1.546299, 26.463964, 0.377523, 0.000487]),
+    ("Li", [0.974637, 0.158472, 0.811855, 0.262416, 0.790108, 4.334946, 0.342451, 97.102966, 201.363831, 1.409234, 0.002542]),
+    ("Be", [1.533712, 0.638283, 0.601052, 0.106139, 1.118414, 42.662079, 0.59542, 99.106499, 0.15134, 1.843093, 0.002511]),
+    ("B", [2.085185, 1.06458, 1.062788, 0.140515, 0.641784, 23.494068, 1.137894, 61.238976, 0.114886, 0.399036, 0.003823]),
+    ("C", [2.657506, 1.078079, 1.490909, -4.24107, 0.713791, 14.780758, 0.776775, 42.086842, -0.000294, 0.239535, 4.297983]),
+    ("N", [11.89378, 3.277479, 1.858092, 0.858927, 0.912985, 0.000158, 10.232723, 30.34469, 0.656065, 0.217287, -11.804902]),
+    ("O", [2.960427, 2.508818, 0.637853, 0.722838, 1.142756, 14.182259, 5.936858, 0.112726, 34.958481, 0.39024, 0.027014]),
+    ("F", [3.511943, 2.772244, 0.678385, 0.915159, 1.089261, 10.687859, 4.380466, 0.093982, 27.255203, 0.313066, 0.032557]),
+    ("Ne", [4.183749, 2.905726, 0.520513, 1.135641, 1.228065, 8.175457, 3.252536, 0.063295, 21.81391, 0.224952, 0.025576]),
+    ("Na", [4.910127, 3.081783, 1.262067, 1.098938, 0.560991, 3.281434, 9.119178, 0.102763, 132.013947, 0.405878, 0.079712]),
+    ("Mg", [4.708971, 1.194814, 1.558157, 1.170413, 3.239403, 4.875207, 108.506081, 0.111516, 48.292408, 1.928171, 0.126842]),
+    ("Al", [4.730796, 2.313951, 1.54198, 1.117564, 3.154754, 3.628931, 43.051167, 0.09596, 108.932388, 1.555918, 0.139509]),
+    ("Si", [5.275329, 3.191038, 1.511514, 1.356849, 2.519114, 2.631338, 33.730728, 0.081119, 86.288643, 1.170087, 0.145073]),
+    ("P", [1.950541, 4.14693, 1.49456, 1.522042, 5.729711, 0.908139, 27.044952, 0.07128, 67.520187, 1.981173, 0.155233]),
+    ("S", [6.372157, 5.154568, 1.473732, 1.635073, 1.209372, 1.514347, 22.092527, 0.061373, 55.445175, 0.646925, 0.154722]),
+    ("Cl", [1.446071, 6.870609, 6.151801, 1.750347, 0.634168, 0.052357, 1.193165, 18.343416, 46.398396, 0.401005, 0.146773]),
+    ("Ar", [7.188004, 6.638454, 0.45418, 1.929593, 1.523654, 0.956221, 15.339877, 15.339862, 39.043823, 0.062409, 0.265954]),
+    ("K", [8.163991, 7.146945, 1.07014, 0.877316, 1.486434, 12.816323, 0.808945, 210.327011, 39.597652, 0.052821, 0.253614]),
+    ("Ca", [8.593655, 1.477324, 1.436254, 1.182839, 7.113258, 10.460644, 0.041891, 81.390381, 169.847839, 0.688098, 0.196255]),
+    ("Sc", [1.476566, 1.487278, 1.600187, 9.177463, 7.09975, 53.131023, 0.035325, 137.319489, 9.098031, 0.602102, 0.157765]),
+    ("Ti", [9.818524, 1.522646, 1.703101, 1.768774, 7.082555, 8.001879, 0.029763, 39.885422, 120.157997, 0.532405, 0.102473]),
+    ("V", [10.473575, 1.547881, 1.986381, 1.865616, 7.05625, 7.08194, 0.02604, 31.909672, 108.022842, 0.474882, 0.067744]),
+    ("Cr", [11.007069, 1.555477, 2.985293, 1.347855, 7.034779, 6.366281, 0.023987, 23.244839, 105.774498, 0.429369, 0.06551]),
+    ("Mn", [11.709542, 1.733414, 2.673141, 2.023368, 7.00318, 5.59712, 0.0178, 21.78842, 89.517914, 0.383054, -0.147293]),
+    ("Fe", [12.311098, 1.876623, 3.066177, 2.070451, 6.975185, 5.009415, 0.014461, 18.74304, 82.767876, 0.346506, -0.304931]),
+    ("Co", [12.91451, 2.481908, 3.466894, 2.106351, 6.960892, 4.507138, 0.009126, 16.438129, 76.98732, 0.314418, -0.936572]),
+    ("Ni", [13.521865, 6.947285, 3.866028, 2.1359, 4.284731, 4.077277, 0.286763, 14.622634, 71.96608, 0.004437, -2.762697]),
+    ("Cu", [14.014192, 4.784577, 5.056806, 1.457971, 6.932996, 3.73828, 0.003744, 13.034982, 72.554794, 0.265666, -3.254477]),
+    ("Zn", [14.741002, 6.907748, 4.642337, 2.191766, 38.424042, 3.388232, 0.243315, 11.903689, 63.31213, 0.000397, -36.915829]),
+    ("Ga", [15.758946, 6.841123, 4.121016, 2.714681, 2.395246, 3.121754, 0.226057, 12.482196, 66.203621, 0.007238, -0.847395]),
+    ("Ge", [16.540613, 1.5679, 3.727829, 3.345098, 6.785079, 2.866618, 0.012198, 13.432163, 58.866047, 0.210974, 0.018726]),
+    ("As", [17.025642, 4.503441, 3.715904, 3.9372, 6.790175, 2.597739, 0.003012, 14.272119, 50.437996, 0.193015, -2.984117]),
+    ("Se", [17.354071, 4.653248, 4.259489, 4.136455, 6.749163, 2.349787, 0.00255, 15.57946, 45.181202, 0.177432, -3.160982]),
+    ("Br", [17.55057, 5.411882, 3.93718, 3.880645, 6.707793, 2.119226, 16.557184, 0.002481, 42.164009, 0.162121, -2.492088]),
+    ("Kr", [17.655279, 6.848105, 4.171004, 3.44676, 6.6852, 1.908231, 16.606236, 0.001598, 39.917473, 0.146896, -2.810592]),
+    ("Rb", [8.123134, 2.138042, 6.761702, 1.156051, 17.679546, 15.142385, 33.542667, 0.129372, 224.132507, 1.713368, 1.139548]),
+    ("Sr", [17.730219, 9.795867, 6.099763, 2.620025, 0.600053, 1.56306, 14.310868, 0.120574, 135.771317, 0.120574, 1.140251]),
+    ("Y", [17.79204, 10.253252, 5.714949, 3.170516, 0.918251, 1.429691, 13.132816, 0.112173, 108.197029, 0.112173, 1.131787]),
+    ("Zr", [17.859772, 10.911038, 5.821115, 3.512513, 0.746965, 1.310692, 12.319285, 0.104353, 91.777542, 0.104353, 1.124859]),
+    ("Nb", [17.958399, 12.063054, 5.007015, 3.287667, 1.531019, 1.21159, 12.246687, 0.098615, 75.011948, 0.098615, 1.123452]),
+    ("Mo", [6.236218, 17.987711, 12.973127, 3.451426, 0.210899, 0.09078, 1.10831, 11.46872, 66.684151, 0.09078, 1.10877]),
+    ("Tc", [17.840963, 3.428236, 1.373012, 12.947364, 6.335469, 1.005729, 41.901382, 119.320541, 9.781542, 0.083391, 1.074784]),
+    ("Ru", [6.271624, 17.906738, 14.123269, 3.746008, 0.908235, 0.07704, 0.928222, 9.555345, 35.86068, 123.552246, 1.043992]),
+    ("Rh", [6.216648, 17.919739, 3.854252, 0.840326, 15.173498, 0.070789, 0.856121, 33.889484, 121.686691, 9.029517, 0.995452]),
+    ("Pd", [6.121511, 4.784063, 16.631683, 4.318258, 13.246773, 0.062549, 0.784031, 8.751391, 34.489983, 0.784031, 0.883099]),
+    ("Ag", [6.073874, 17.155437, 4.173344, 0.852238, 17.988686, 0.055333, 7.896512, 28.443739, 110.376106, 0.716809, 0.756603]),
+    ("Cd", [6.080986, 18.019468, 4.018197, 1.30351, 17.974669, 0.04899, 7.273646, 29.119284, 95.831207, 0.661231, 0.603504]),
+    ("In", [6.196477, 18.816183, 4.050479, 1.638929, 17.962912, 0.042072, 6.695665, 31.00979, 103.284348, 0.610714, 0.333097]),
+    ("Sn", [19.325171, 6.281571, 4.498866, 1.856934, 17.917318, 6.118104, 0.036915, 32.529045, 95.037186, 0.565651, 0.119024]),
+    ("Sb", [5.394956, 6.54957, 19.650681, 1.82782, 17.867832, 33.326523, 0.030974, 5.564929, 87.130966, 0.523992, -0.290506]),
+    ("Te", [6.660302, 6.940756, 19.847015, 1.557175, 17.802427, 33.031654, 0.02575, 5.065547, 84.101616, 0.48766, -0.806668]),
+    ("I", [19.884502, 6.736593, 8.110516, 1.170953, 17.548716, 4.628591, 0.027754, 31.849096, 84.406387, 0.46355, -0.448811]),
+    ("Xe", [19.97892, 11.774945, 9.332182, 1.244749, 17.737501, 4.143356, 0.010142, 28.7962, 75.280685, 0.413616, -6.065902]),
+    ("Cs", [17.418674, 8.314444, 10.323193, 1.383834, 19.876251, 0.399828, 0.016872, 25.605827, 233.339676, 3.826915, -2.322802]),
+    ("Ba", [19.747343, 17.368477, 10.465718, 2.592602, 11.003653, 3.481823, 0.371224, 21.226641, 173.834274, 0.010719, -5.183497]),
+    ("La", [19.966019, 27.329655, 11.018425, 3.086696, 17.335455, 3.197408, 0.003446, 19.955492, 141.381973, 0.341817, -21.745489]),
+    ("Ce", [17.355122, 43.988499, 20.54665, 3.13067, 11.353665, 0.328369, 0.002047, 3.088196, 134.907654, 18.83296, -38.386017]),
+    ("Pr", [21.551311, 17.16173, 11.903859, 2.679103, 9.564197, 2.995675, 0.312491, 17.716705, 152.192825, 0.010468, -3.871068]),
+    ("Nd", [17.331244, 62.783924, 12.160097, 2.663483, 22.23995, 0.300269, 0.00132, 17.026001, 148.748993, 2.910268, -57.189842]),
+    ("Pm", [17.286388, 51.560162, 12.478557, 2.675515, 22.960947, 0.28662, 0.00155, 16.223755, 143.984512, 2.79648, -45.973682]),
+    ("Sm", [23.700363, 23.072214, 12.777782, 2.684217, 17.204367, 2.689539, 0.003491, 15.495437, 139.862473, 0.274536, -17.452166]),
+    ("Eu", [17.186195, 37.156837, 13.103387, 2.707246, 24.419271, 0.261678, 0.001995, 14.78736, 134.816299, 2.581883, -31.586687]),
+    ("Gd", [24.898117, 17.104952, 13.222581, 3.266152, 48.995213, 2.435028, 0.246961, 13.996325, 110.863091, 0.001383, -43.505684]),
+    ("Tb", [25.910013, 32.344139, 13.765117, 2.751404, 17.064405, 2.373912, 0.002034, 13.481969, 125.83651, 0.236916, -26.851971]),
+    ("Dy", [26.671785, 88.687576, 14.065445, 2.768497, 17.067781, 2.282593, 0.000665, 12.92023, 121.937187, 0.225531, -83.279831]),
+    ("Ho", [27.15019, 16.999819, 14.059334, 3.386979, 46.546471, 2.16966, 0.215414, 12.213148, 100.506783, 0.001211, -41.165253]),
+    ("Er", [28.174887, 82.493271, 14.624002, 2.802756, 17.018515, 2.120995, 0.00064, 11.915256, 114.529938, 0.207519, -77.135223]),
+    ("Tm", [28.925894, 76.173798, 14.904704, 2.814812, 16.998117, 2.046203, 0.000656, 11.465375, 111.41198, 0.199376, -70.839813]),
+    ("Yb", [29.67676, 65.624069, 15.160854, 2.830288, 16.99785, 1.97763, 0.00072, 11.044622, 108.139153, 0.19211, -60.313812]),
+    ("Lu", [30.122866, 15.099346, 56.314899, 3.54098, 16.943729, 1.88309, 10.342764, 0.00078, 89.55925, 0.183849, -51.049416]),
+    ("Hf", [30.617033, 15.145351, 54.933548, 4.096253, 16.896156, 1.795613, 9.934469, 0.000739, 76.189705, 0.175914, -49.719837]),
+    ("Ta", [31.066359, 15.341823, 49.278297, 4.577665, 16.828321, 1.708732, 9.618455, 0.00076, 66.346199, 0.168002, -44.119026]),
+    ("W", [31.5079, 15.682498, 37.960129, 4.885509, 16.792112, 1.629485, 9.446448, 0.000898, 59.980675, 0.160798, -32.864574]),
+    ("Re", [31.888456, 16.117104, 42.390297, 5.211669, 16.767591, 1.549238, 9.233474, 0.000689, 54.516373, 0.152815, -37.412682]),
+    ("Os", [32.210297, 16.67844, 48.559906, 5.455839, 16.735533, 1.473531, 9.049695, 0.000519, 50.210201, 0.145771, -43.677956]),
+    ("Ir", [32.004436, 1.975454, 17.070105, 15.939454, 5.990003, 1.353767, 81.014175, 0.128093, 7.661196, 26.659403, 4.018893]),
+    ("Pt", [31.273891, 18.44544, 17.063745, 5.555933, 1.57527, 1.316992, 8.797154, 0.124741, 40.177994, 1.316997, 4.050394]),
+    ("Au", [16.77739, 19.317156, 32.979683, 5.595453, 10.576854, 0.122737, 8.62157, 1.256902, 38.00882, 0.000601, -6.279078]),
+    ("Hg", [16.83989, 20.023823, 28.428564, 5.881564, 4.714706, 0.115905, 8.256927, 1.19525, 39.247227, 1.19525, 4.076478]),
+    ("Tl", [16.630795, 19.386616, 32.808571, 1.747191, 6.356862, 0.110704, 7.181401, 1.11973, 90.660263, 26.014978, 4.066939]),
+    ("Pb", [16.419567, 32.73859, 6.530247, 2.342742, 19.916475, 0.105499, 1.055049, 25.02589, 80.906593, 6.664449, 4.049824]),
+    ("Bi", [16.282274, 32.725136, 6.678302, 2.69475, 20.576559, 0.10118, 1.002287, 25.714146, 77.057549, 6.291882, 4.040914]),
+    ("Po", [16.289164, 32.807171, 21.095163, 2.505901, 7.254589, 0.098121, 0.966265, 6.046622, 76.598068, 28.096128, 4.046556]),
+    ("At", [16.011461, 32.615547, 8.113899, 2.884082, 21.377867, 0.092639, 0.904416, 26.543257, 68.372963, 5.499512, 3.995684]),
+    ("Rn", [16.070229, 32.641106, 21.489658, 2.299218, 9.480184, 0.090437, 0.876409, 5.239687, 69.188477, 27.632641, 4.020977]),
+    ("Fr", [16.007385, 32.66383, 21.594351, 1.598497, 11.121192, 0.087031, 0.840187, 4.954467, 199.805801, 26.905106, 4.003472]),
+    ("Ra", [32.56369, 21.396671, 11.298093, 2.834688, 15.914965, 0.80198, 4.590666, 22.758972, 160.404388, 0.083544, 3.981773]),
+    ("Ac", [15.914053, 32.535042, 21.553976, 11.433394, 3.612409, 0.080511, 0.770669, 4.352206, 21.381622, 130.500748, 3.939212]),
+    ("Th", [15.784024, 32.454899, 21.849222, 4.239077, 11.736191, 0.077067, 0.735137, 4.097976, 109.464111, 20.512138, 3.922533]),
+    ("Pa", [32.740208, 21.973675, 12.957398, 3.683832, 15.744058, 0.709545, 4.050881, 19.231543, 117.255005, 0.07404, 3.886066]),
+    ("U", [15.679275, 32.824306, 13.660459, 3.687261, 22.279434, 0.071206, 0.681177, 18.236156, 112.500038, 3.930325, 3.854444]),
+  ]
+}
