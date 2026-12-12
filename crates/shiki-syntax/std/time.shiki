@@ -57,3 +57,29 @@ pub fn resolve(local: String, zone: String) -> Result[Local, String] {
   }
   Ok(Fold(first, from_millis(values[1])?))
 }
+
+pub fn to_date(t: Timestamp, zone: String) -> Result[Date, String] {
+  date(format(t, zone)?.split("T")[0])
+}
+
+pub fn at_midnight(d: Date, zone: String) -> Result[Local, String] {
+  resolve(date(d.iso)?.iso + "T00:00:00", zone)
+}
+
+fn utc_midnight(d: Date) -> Result[Timestamp, String] {
+  parse(date(d.iso)?.iso + "T00:00:00Z")
+}
+
+pub fn add_days(d: Date, days: Int) -> Result[Date, String] {
+  let delta = days.checked_mul(86400000).ok_or("day count overflow")?
+  to_date(add(utc_midnight(d)?, Duration { millis: delta })?, "UTC")
+}
+
+pub fn sub_days(d: Date, days: Int) -> Result[Date, String] {
+  add_days(d, 0.checked_sub(days).ok_or("day count overflow")?)
+}
+
+pub fn weekday(d: Date) -> Result[Int, String] {
+  let days = utc_midnight(d)?.millis / 86400000
+  Ok(((days + 3) % 7 + 7) % 7 + 1)
+}

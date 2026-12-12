@@ -104,9 +104,9 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | 型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理 | 往復変換と壊れた入力の拒否を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI単位付き実数と複素数・形状付きCPUテンソル4精度・行列積・縮約・CSV | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | F64・配列・形状固定テンソルの逆モード・ヘッセ行列ベクトル積・スカラーの2階微分 | 混合偏微分と方向微分を検査 |
-| [可視化](docs/scripts/plot.test.mjs) | `supported` | 単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
+| [可視化](docs/scripts/plot.test.mjs) | `supported` | 線形・対数と自動範囲、各段 6 系列、複数段の SVG、対話表示と PNG 保存 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
 | [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
-| [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・7言語。時計の読み取りはホスト限定 | 変換・暦・タイムゾーンを3環境で照合 |
+| [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付き TOML・YAML、RFC 3339、IANA 地域の暦日計算、CLDR の整数の複数形と 13 言語の表示 | 変換・暦・タイムゾーンを3環境で照合 |
 | [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | RK45、スプライン、多変数最適化、QR・勾配法による回帰、交差検証、Adam・AdamW | 未学習の点の予測・ラベル・確率の和を検査 |
 | [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPUのF32・F64連立方程式・列ピボット付きQR最小二乗・複数右辺 | 残差・ランク不足・形状エラーを検査 |
 | [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保持する基数2のFFTと逆変換・片側スペクトル・Hann窓 | 直接DFTとの照合と不正な長さの拒否を検査 |

@@ -50,3 +50,9 @@ Ok(3600000)
 `shiki run examples/clock.shiki` は `Clock.now_millis()` で UTC の現在時刻、`Clock.monotonic_nanos()` の差で処理時間を表示します。どちらも [await](../async/) と `effects { Async, Clock }` が必要です。単調時計の原点はプロセス内の最初の読み取りで、他のプロセスや保存した日時との比較には使えません。
 
 この例は CLI と Playground のほか、[単体の native・Wasm](../build/) でも実行できます。時計の読み取りやファイル操作はホスト側のインタプリタで扱います。
+
+## 暦日を動かす
+
+`time.add_days(time.date("2024-02-28")?, 1)?` は 2 月 29 日です。`time.sub_days(d, 1)?` で前日に戻ります。`time.weekday(d)?` は月曜を 1、日曜を 7 とします。
+
+`time.to_date(t, "Asia/Tokyo")?` で時点から現地の暦日を求めます。逆向きの `time.at_midnight(d, zone)?` は `Local` を返します。現地の午前 0 時が存在しない日や、同じ時刻が二度ある日は `Gap` と `Fold` を処理してください。

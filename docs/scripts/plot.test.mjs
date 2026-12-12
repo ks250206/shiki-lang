@@ -59,3 +59,38 @@ test('zoom, pan, reset, legend and two-panel PNG in Chromium', async () => {
     await browser.close()
   }
 })
+
+test('auto log axes preserve geometric spacing on zoom and reject invalid scales', async () => {
+  const wasm = await WebAssembly.compile(readFileSync('public/shiki.wasm'))
+  const result = await execute(wasm, {'main.shiki': `
+import std.plot as plot
+fn chart() -> Result[String, String] {
+  let s = plot.line("x", ("s",[1.0,10.0,100.0]), ("V",[0.1,1.0,10.0]))
+  let p = plot.auto_panel("t","u",[s,s,s,s,s,s],true,true)?
+  plot.show("log",[p])
+}
+fn main() effects { Console } { println(chart().unwrap_or("")) }
+`}, 'run')
+  assert.equal(result.code, 0, result.stderr)
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding: 'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  try {
+    const page = await browser.newPage()
+    const renderer = readFileSync('../crates/shiki-cli/src/plot.mjs', 'utf8')
+    await page.addScriptTag({type:'module', content: renderer + '\nwindow.draw = s => renderPlot(document.body, readPlot(s)); window.check = readPlot'})
+    await page.evaluate(text => window.draw(text), result.stdout)
+    assert.equal(await page.locator('[aria-pressed]').count(), 6)
+    const coords = () => page.locator('circle').evaluateAll(nodes => nodes.slice(0,3).map(n=>+n.getAttribute('cx')))
+    const [a,b,c] = await coords()
+    assert.ok(Math.abs(a+c-2*b) < 1e-8)
+    await page.getByRole('button', {name:'拡大',exact:true}).click()
+    const [d,e,f] = await coords()
+    assert.ok(d<a && f>c && Math.abs(e-b)<1e-8)
+    const invalid = JSON.parse(result.stdout)
+    invalid.panels[0].x.low = 0
+    assert.equal(await page.evaluate(x=>window.check(JSON.stringify(x)),invalid), null)
+  } finally {
+    await browser.close()
+  }
+})

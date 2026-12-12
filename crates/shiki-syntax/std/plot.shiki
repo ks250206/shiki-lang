@@ -75,6 +75,8 @@ pub struct Panel {
   x: Axis,
   y: Axis,
   series: Array[Series],
+  log_x: Bool,
+  log_y: Bool,
 }
 
 struct Figure {
@@ -89,8 +91,51 @@ fn with_unit(a: Axis, unit: String) -> Axis {
 }
 
 pub fn panel(x: Axis, y: Axis, data: Array[Series]) -> Result[Panel, String] {
-  if !valid(x) || !valid(y) || data.len() < 1 || data.len() > 3 {
-    return Err("expected valid axes and one to three series")
+  panel_scaled(x, y, data, false, false)
+}
+
+fn extent(label: String, data: Array[Series], horizontal: Bool, log: Bool) -> Result[Axis, String] {
+  let mut lo = 0.0
+  let mut hi = 0.0
+  let mut first = true
+  for s in data {
+    let bins = s.kind == "histogram"
+    let values = if horizontal { if bins { s.edges } else { s.x } } else { s.y }
+    if values.is_empty() || values.len() > 1024 { return Err("expected 1 to 1024 coordinates") }
+    for v in values {
+      if !v.is_finite() || (log && v <= 0.0) { return Err("invalid coordinate for axis") }
+      if first || v < lo { lo = v }
+      if first || v > hi { hi = v }
+      first = false
+    }
+    if !horizontal && (s.kind == "bar" || bins) {
+      if lo > 0.0 { lo = 0.0 }
+      if hi < 0.0 { hi = 0.0 }
+    }
+  }
+  if lo == hi {
+    if log {
+      lo = lo / 2.0
+      hi = hi * 2.0
+    } else {
+      let pad = if lo.abs() > 1.0 { lo.abs() * 0.05 } else { 1.0 }
+      lo -= pad
+      hi += pad
+    }
+  }
+  Ok(Axis { label: label, low: lo, high: hi, intervals: 4 })
+}
+
+pub fn auto_panel(x: String, y: String, data: Array[Series], log_x: Bool, log_y: Bool) -> Result[Panel, String] {
+  if data.len() < 1 || data.len() > 6 { return Err("expected one to six series") }
+  let a = extent(x, data, true, log_x)?
+  let b = extent(y, data, false, log_y)?
+  panel_scaled(a, b, data, log_x, log_y)
+}
+
+pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: Bool) -> Result[Panel, String] {
+  if !valid(x, log_x) || !valid(y, log_y) || data.len() < 1 || data.len() > 6 {
+    return Err("expected valid axes and one to six series")
   }
   let first = data[0]
   let mut bins: Array[F64] = []
@@ -98,8 +143,8 @@ pub fn panel(x: Axis, y: Axis, data: Array[Series]) -> Result[Panel, String] {
     if s.x_unit != first.x_unit || s.y_unit != first.y_unit {
       return Err("incompatible axis units")
     }
-    if s.x.len() != s.y.len() || s.x.is_empty() || s.x.len() > 200 {
-      return Err("expected 1 to 200 paired coordinates")
+    if s.x.len() != s.y.len() || s.x.is_empty() || s.x.len() > 1024 {
+      return Err("expected 1 to 1024 paired coordinates")
     }
     if s.name.len() > 64 || s.x_unit.len() > 80 || s.y_unit.len() > 80 {
       return Err("series label too long")
@@ -122,7 +167,7 @@ pub fn panel(x: Axis, y: Axis, data: Array[Series]) -> Result[Panel, String] {
       }
     }
   }
-  Ok(Panel { x: with_unit(x, first.x_unit), y: with_unit(y, first.y_unit), series: data })
+  Ok(Panel { x: with_unit(x, first.x_unit), y: with_unit(y, first.y_unit), series: data, log_x: log_x, log_y: log_y })
 }
 
 fn figure(title: String, panels: Array[Panel]) -> Result[Figure, String] {
@@ -144,19 +189,22 @@ fn number(x: F64) -> String {
   x.to_fixed(3).unwrap_or("?")
 }
 
-fn valid(a: Axis) -> Bool {
+fn valid(a: Axis, log: Bool) -> Bool {
+  if log && (a.low <= 0.0 || a.high.ln() <= a.low.ln()) { return false }
   a.label.len() <= 80 && a.low.is_finite() && a.high.is_finite() && a.low < a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
 }
 
-fn position(a: Axis, value: F64) -> F64 {
+fn position(a: Axis, value: F64, log: Bool) -> F64 {
+  if log { return (value.ln() - a.low.ln()) / (a.high.ln() - a.low.ln()) }
   (value - a.low) / (a.high - a.low)
 }
 
-fn ticks(a: Axis, vertical: Bool) -> String {
+fn ticks(a: Axis, vertical: Bool, log: Bool) -> String {
   (0..=a.intervals).map(fn(i: Int) {
       let u = i.to_f64() / a.intervals.to_f64()
       let digits = if a.high - a.low < 0.1 { 3 } else { 1 }
-      let t = (a.low + (a.high - a.low) * u).to_fixed(digits).unwrap_or("?")
+      let v = if i == 0 { a.low } else if i == a.intervals { a.high } else if log { (a.low.ln() + (a.high.ln() - a.low.ln()) * u).exp() } else { a.low + (a.high - a.low) * u }
+      let t = if log && v < 0.01 { v.to_string() } else { v.to_fixed(digits).unwrap_or("?") }
       if vertical {
         let k = 244.0 - 186.0 * u
         let y = number(k)
@@ -169,34 +217,35 @@ fn ticks(a: Axis, vertical: Bool) -> String {
 }
 
 fn render(p: Panel, index: Int) -> Result[String, String] {
-  if !valid(p.x) || !valid(p.y) || p.series.len() < 1 || p.series.len() > 3 {
-    return Err("expected valid axes and one to three series")
+  if !valid(p.x, p.log_x) || !valid(p.y, p.log_y) || p.series.len() < 1 || p.series.len() > 6 {
+    return Err("expected valid axes and one to six series")
   }
-  let palette = ["#137578", "#c64a23", "#25364b"]
+  let palette = ["#137578", "#c64a23", "#25364b", "#884599", "#8b6606", "#3266b1"]
   let histograms = p.series.iter().filter(fn(s: Series) { s.kind == "histogram" }).count()
   let bars = p.series.iter().filter(fn(s: Series) { s.kind == "bar" }).count()
   let mut bin_index = 0
   let mut bar_index = 0
   let mut svg = "<g transform='translate(0 " + (70 + index * 310).to_string() + ")'>"
   svg = svg + "<text x='32' y='27' font-size='17' font-weight='700'>" + label(p.y.label) + "</text>"
-  svg = svg + ticks(p.y, true) + ticks(p.x, false)
+  svg = svg + ticks(p.y, true, p.log_y) + ticks(p.x, false, p.log_x)
   svg = svg + "<text x='420' y='296' text-anchor='middle'>" + label(p.x.label) + "</text>"
   for (j, s) in p.series.iter().enumerate() {
-    if s.x.is_empty() || s.x.len() != s.y.len() || s.x.len() > 200 {
-      return Err("expected 1 to 200 paired coordinates")
+    if s.x.is_empty() || s.x.len() != s.y.len() || s.x.len() > 1024 {
+      return Err("expected 1 to 1024 paired coordinates")
     }
     if (s.kind == "bar" || s.kind == "histogram") && (p.y.low > 0.0 || p.y.high < 0.0) {
       return Err("bar axis must contain zero")
     }
     let color = palette[j]
     let id = index.to_string() + "-" + j.to_string()
-    let anchor = (389 + j * 132).to_string()
-    svg = svg + "<g class='legend' data-key='" + id + "' transform='translate(" + anchor + " 22)' fill='" + color + "'><circle r='5'/><text x='12' y='5' font-weight='600'>" + label(s.name) + "</text></g>"
+    let anchor = (389 + j % 3 * 132).to_string()
+    let row = (18 + j / 3 * 21).to_string()
+    svg = svg + "<g class='legend' data-key='" + id + "' transform='translate(" + anchor + " " + row + ")' fill='" + color + "'><circle r='5'/><text x='12' y='5' font-weight='600'>" + label(s.name) + "</text></g>"
     let mut points: Array[String] = []
     let mut marks: Array[String] = []
     for i in 0..<s.x.len() {
-      let x = position(p.x, s.x[i])
-      let y = position(p.y, s.y[i])
+      let x = position(p.x, s.x[i], p.log_x)
+      let y = position(p.y, s.y[i], p.log_y)
       if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 {
         return Err("coordinate outside axis limits")
       }
@@ -204,10 +253,10 @@ fn render(p: Panel, index: Int) -> Result[String, String] {
       let py = 244.0 - 186.0 * y
       let title = "<title>" + label(s.name) + "  ·  " + number(s.x[i]) + "  /  " + number(s.y[i]) + "</title>"
       if (s.kind == "bar" || s.kind == "histogram") {
-        let base = 244.0 - 186.0 * position(p.y, 0.0)
+        let base = 244.0 - 186.0 * position(p.y, 0.0, false)
         let (left, width) = if s.kind == "histogram" {
-          let lo = position(p.x, s.edges[i])
-          let hi = position(p.x, s.edges[i + 1])
+          let lo = position(p.x, s.edges[i], p.log_x)
+          let hi = position(p.x, s.edges[i + 1], p.log_x)
           let step = 652.0 * (hi - lo) / histograms.to_f64()
           (94.0 + 652.0 * lo + bin_index.to_f64() * step, step)
         } else {

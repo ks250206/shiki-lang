@@ -460,3 +460,74 @@ fn main() { assert test().is_ok() }
 "#,
     );
 }
+
+#[test]
+fn cldr_integer_categories_and_calendar_boundaries() {
+    verify(
+        r#"
+import std.i18n as tr
+import std.time as time
+fn run() -> Result[Bool,String] {
+  let ru = tr.locale("ru-RU")?
+  let ar = tr.locale("ar-EG")?
+  assert tr.plural_category(ru,0)? == "many"
+  assert tr.plural_category(ru,111)? == "many"
+  assert tr.plural_category(ru,-121)? == "one"
+  assert tr.plural_category(ru,102)? == "few"
+  assert tr.plural_category(tr.locale("fr")?,1000000)? == "many"
+  let rows = [tr.PluralMessage {tag:"ar",key:"n",zero:"0",one:"1",two:"2",few:"3",many:"4",other:"5"}]
+  let counts = [0,1,2,7,11,101]
+  for i in 0..<6 {
+    assert tr.translate_plural(rows,ru,ar,"n",counts[i])? == i.to_string()
+  }
+  let t = time.parse("2024-02-29T20:03:05.123Z")?
+  assert tr.datetime(tr.locale("en-US")?,t,"UTC")? == "02/29/2024 8:03:05.123 PM Z"
+  assert tr.datetime(tr.locale("en-GB")?,t,"UTC")? == "29/02/2024 20:03:05.123Z"
+  assert tr.datetime(tr.locale("en")?,time.parse("2024-03-01T00:00:00Z")?,"UTC")? == "03/01/2024 12:00:00 AM Z"
+  let d = time.to_date(t,"Asia/Tokyo")?
+  assert d.iso == "2024-03-01"
+  let leap = time.sub_days(d,1)?
+  assert leap.iso == "2024-02-29" && time.weekday(leap)? == 4
+  assert time.add_days(time.date("2024-02-28")?,2)? == d
+  assert time.weekday(time.date("1969-12-28")?)? == 7
+  assert time.add_days(time.date("1900-02-28")?,1)?.iso == "1900-03-01"
+  assert time.add_days(time.date("9999-12-31")?,1).is_err()
+  assert time.sub_days(d,Int.MIN).is_err()
+  assert time.at_midnight(d,"Asia/Tokyo")? == time.Unique(time.parse("2024-02-29T15:00:00Z")?)
+  assert time.at_midnight(time.date("2011-12-30")?,"Pacific/Apia")? == time.Gap
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn automatic_scales_and_logarithmic_svg() {
+    verify(
+        r#"
+import std.plot as p
+fn run() -> Result[Bool,String] {
+  let x = ("s", [1.0,10.0,100.0])
+  let s = p.line("test", x, ("V",[0.1,1.0,10.0]))
+  let chart = p.auto_panel("t","V",[s],true,true)?
+  let svg = p.svg("log",[chart])?
+  assert svg.contains("420.000,151.000")
+  assert p.show("log",[chart])?.contains("\"log_x\":true")
+  let constant = p.bar("const", x, ("V",[1.0,1.0,1.0]))
+  assert p.auto_panel("t","V",[constant],true,false).is_ok()
+  assert p.auto_panel("t","V",[constant],false,true).is_err()
+  let y = p.line("bad",x,("V",[0.0,1.0,2.0]))
+  assert p.auto_panel("t","V",[y],false,true).is_err()
+  let a = (0..<1024).map(fn(i: Int){ i.to_f64() }).collect()
+  let long = p.scatter("long",("",a),("",a))
+  assert p.auto_panel("x","y",[long],false,false).is_ok()
+  assert p.auto_panel("x","y",[s,s,s,s,s,s,s],true,false).is_err()
+  let more = a.push(0.0)
+  assert p.auto_panel("x","y",[p.scatter("bad",("",more),("",more))],false,false).is_err()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
