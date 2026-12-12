@@ -117,8 +117,9 @@ prefix_expr   = { "-" | "!" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
                         | "[", expr, "]" | "?" } ;
 primary       = literal | path | tuple | array | struct_literal | block
-              | if_expr | match_expr | loop_expr | closure | hole
+              | if_expr | match_expr | loop_expr | closure | hole | quantifier
               | "break", [ expr ] | "continue" | "return", [ expr ] ;
+quantifier    = ( "forall" | "exists" ), ident, ":", type, "::", expr ;
 condition     = [ "let", pattern, "=" ], expr ;
 if_expr       = "if", condition, block, [ "else", ( block | if_expr ) ] ;
 match_expr    = "match", expr, "{",
@@ -152,8 +153,11 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 | 5 | && | 左、短絡 |
 | 4 | \|\| | 左、短絡 |
 | 3 | ..< ..= | 非結合 |
+| 3 | ==>（含意、`!a \|\| b`） | 右、短絡 |
 | 2 | \|> | 左 |
 | 1 | = += -= 等 | 文のみ |
+
+`forall x: T :: e` と `exists x: T :: e`（`T` は `Int` か `Bool`）は契約、ループ不変条件、`assert` の中だけで使える検証用の式で、本体は右へできるだけ長く取る。`forall` と `exists` は予約語ではなく、この形の場合だけ量化子になる。実行時には評価せず真とする（[ADR 0073](specification/0073-quantifiers-and-loops.md)）。
 
 `x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
