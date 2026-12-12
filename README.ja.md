@@ -103,13 +103,13 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | MIR、ネイティブ・WASI のジェネレーター、defer と単一スレッドのタスク、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | 型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理 | 往復変換と壊れた入力の拒否を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI単位付き実数と複素数・形状付きCPUテンソル4精度・行列積・縮約・CSV | 16ビット両形式の有限値と丸め境界を検査 |
-| [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | F64・配列・形状固定テンソルの逆モード・ヘッセ行列ベクトル積・スカラーの2階微分 | 混合偏微分と方向微分を検査 |
+| [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 線形・対数と自動範囲、各段 6 系列、複数段の SVG、対話表示と PNG 保存 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
 | [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
 | [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付き TOML・YAML、RFC 3339、IANA 地域の暦日計算、CLDR の整数の複数形と 13 言語の表示 | 変換・暦・タイムゾーンを3環境で照合 |
 | [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | RK45、スプライン、多変数最適化、QR・勾配法による回帰、交差検証、Adam・AdamW | 未学習の点の予測・ラベル・確率の和を検査 |
-| [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPUのF32・F64連立方程式・列ピボット付きQR最小二乗・複数右辺 | 残差・ランク不足・形状エラーを検査 |
-| [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保持する基数2のFFTと逆変換・片側スペクトル・Hann窓 | 直接DFTとの照合と不正な長さの拒否を検査 |
+| [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPU の F32・F64 連立方程式、QR 最小二乗、逆行列、行列式、LU・コレスキー分解、対称固有値問題と薄い SVD | 残差・ランク不足・形状エラーを検査 |
+| [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保つ長さ 1〜65,536 の FFT と逆変換、実数の片側変換と 4 種類の窓関数 | 直接DFTとの照合と不正な長さの拒否を検査 |
 | [インピーダンス解析](crates/shiki-cli/tests/eis.rs) | `supported` | Nyquist・Bodeデータ・単一RCの推定・複素残差 | 合成スペクトルと不正入力を検査 |
 | [証明カーネル](crates/shiki-cli/tests/kernel.rs) | `supported` | 自然数の等式・長さ付きベクトルと有限添字・タクティクス・公理追跡・証明項の再検査と消去 | 依存する引数の代入と不正な証明項の拒否を検査 |
 | [モデル検査](crates/shiki-cli/tests/kernel.rs) | `supported` | 有限グラフの到達可能性・デッドロック・AG・AF・AGAFと反例 | 3状態の全グラフで不動点計算の結果と照合 |
@@ -118,7 +118,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [AI連携](crates/shiki-interpreter/tests/ai.rs) | `supported` | ローカルチャット・型からのJSON Schema生成と応答検査 | 構造化応答・重複キー・型違反を検査 |
 | [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
 | [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | 引数・標準入出力・ファイル・通信・型付きRPCとSQLiteの結果・プロセス・C・WITの権限 | RPC応答・SQLの列名と型・権限拒否を検査 |
-| [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPUのSSE2とスカラー・GPUの加減乗と行列積の順伝播と逆伝播。F64は対応機器のみ | F64精度と未対応演算の拒否を検査 |
+| [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPU・WebGPU の行列積、要素演算、活性化関数、縮約、ソフトマックスと勾配。F32 と機器依存の F64 | F64精度と未対応演算の拒否を検査 |
 | [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | ES モジュール、検査付き BigInt 演算、ジェネレーター、SI 量、テンソル、権限に従う Node.js 入出力とソースマップ | Node.js で結果・トラップ・ソース位置を照合 |
 | [TypeScript 連携](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm パッケージ・型宣言・同期コールバック・Promise の公開 | ローカルで導入し利用側を型検査して実行 |
 | [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | WIT の record・variant、コンポーネント、入れ子の配列・Option・Result とブラウザ連携 | Wasmtime と JavaScript で生成物とエラー処理を検査 |
