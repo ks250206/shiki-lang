@@ -78,8 +78,19 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
             p.nl();
         }
         let public = p.eat("pub");
-        if p.eat("fn") {
-            functions.push(p.function(test, public)?);
+        let asynchronous = p.eat("async");
+        if asynchronous || p.at("fn") {
+            p.expect("fn")?;
+            let mut f = p.function(test, public)?;
+            f.asynchronous = asynchronous;
+            if asynchronous && !f.effects.contains("Async") {
+                return Err(Diagnostic::new(
+                    "SHK-E001",
+                    f.name.span,
+                    "async fn requires the Async effect",
+                ));
+            }
+            functions.push(f);
             p.finish(mark, "Function")?;
         } else if !test && p.eat("newtype") {
             let mut name = p.name()?;
@@ -475,25 +486,28 @@ impl<'a> Parser<'a> {
             None
         };
         self.nl_before("effects");
-        let mut console = false;
+        let mut effects = Effects::new();
         if self.eat("effects") {
             self.open_block()?;
             for effect in self.members(Self::name)? {
-                if effect.text != "Console" || console {
+                if !matches!(
+                    effect.text.as_str(),
+                    "Console" | "Network" | "Process" | "Database" | "Unsafe" | "Async" | "Clock"
+                ) || !effects.insert(effect.text)
+                {
                     return Err(Diagnostic::new(
                         "SHK-E001",
                         effect.span,
                         "unsupported or duplicate effect",
                     ));
                 }
-                console = true;
             }
         }
         Ok(Prototype {
             name,
             params,
             result,
-            console,
+            effects,
         })
     }
     fn function(&mut self, test: bool, public: bool) -> Fallible<Function> {
@@ -518,7 +532,7 @@ impl<'a> Parser<'a> {
             name,
             params,
             result,
-            console,
+            effects,
         } = self.prototype(name)?;
         self.nl();
         let mut requires = vec![];
@@ -546,11 +560,12 @@ impl<'a> Parser<'a> {
         Ok(Function {
             name,
             test,
+            asynchronous: false,
             generics,
             bounds,
             params,
             result,
-            console,
+            effects,
             requires,
             ensures,
             decreases,
@@ -672,7 +687,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 let body = self.block()?;
-                Closure(std::rc::Rc::new(super::Closure {
+                Closure(std::sync::Arc::new(super::Closure {
                     params,
                     result,
                     body,
@@ -770,7 +785,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Lit(lexer::literal(self.bump(), self.source, true)?)
             }
-            "-" | "!" => {
+            "-" | "!" | "await" => {
                 let op = self.bump().text(self.source);
                 Unary(op.to_string(), Box::new(self.expr(14, allow_struct)?))
             }
@@ -916,11 +931,18 @@ impl<'a> Parser<'a> {
             name.text.push_str("@try_from");
             return Ok(name);
         }
-        if matches!(name.text.as_str(), "Map" | "Set") && self.at(".") && self.next_text() == "new"
+        if self.at(".")
+            && (matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
+                || matches!(
+                    name.text.as_str(),
+                    "Task" | "Tcp" | "Http" | "WebSocket" | "Rpc" | "Sql" | "Process" | "C" | "Wit"
+                ) && self.next_text().starts_with(char::is_lowercase))
         {
             self.bump();
-            name.span.end = self.bump().span.end;
-            name.text.push_str(".new");
+            let method = self.name()?;
+            name.span.end = method.span.end;
+            name.text.push('.');
+            name.text.push_str(&method.text);
             return Ok(name);
         }
         if name
@@ -1025,7 +1047,8 @@ fn refinement(name: Name, base: Name, predicate: Expr) -> (Struct, Function, Imp
         result: Some(result),
         body,
         test: false,
-        console: false,
+        effects: Effects::new(),
+        asynchronous: false,
         generics: vec![],
         bounds: vec![],
         requires: vec![],

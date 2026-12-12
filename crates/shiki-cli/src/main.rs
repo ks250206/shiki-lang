@@ -55,7 +55,8 @@ impl Project {
     }
 }
 
-const HELP: &str = "Usage: shiki <check|run|test> [file.shiki|directory] [--format json]
+const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
+       shiki <check|run|test> [file.shiki|directory] [--format json]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki build [file.shiki|directory] [--target wasm|native|mir] [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu]
@@ -80,10 +81,21 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut timeout = None;
     let mut seed = None;
+    #[cfg(not(target_family = "wasm"))]
+    let mut policy_file: Option<String> = None;
+    #[cfg(target_family = "wasm")]
+    let policy_file: Option<String> = None;
     let mut verified = false;
     let (mut target, mut output) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            #[cfg(not(target_family = "wasm"))]
+            "--policy" if policy_file.is_none() => {
+                let Some(file) = args.next() else {
+                    return usage();
+                };
+                policy_file = Some(file);
+            }
             "--seed" if seed.is_none() => {
                 let Some(s) = args.next().and_then(|x| x.parse::<u64>().ok()) else {
                     return usage();
@@ -124,6 +136,12 @@ fn main() -> ExitCode {
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),
         }
+    }
+    if policy_file.is_some()
+        && (positional.first().is_none_or(|c| c != "run")
+            || !matches!(target.as_deref(), None | Some("interpreter")))
+    {
+        return usage();
     }
     if verified {
         if positional.first().is_none_or(|c| c != "check") {
@@ -226,7 +244,7 @@ fn main() -> ExitCode {
         json,
         target.as_deref(),
         output.as_deref(),
-        timeout.unwrap_or(5000),
+        (timeout.unwrap_or(5000), policy_file.as_deref()),
     ) {
         Ok(code) => code,
         Err(d) => {
@@ -283,7 +301,7 @@ fn execute(
     json: bool,
     target: Option<&str>,
     output: Option<&str>,
-    timeout: u32,
+    (timeout, policy_file): (u32, Option<&str>),
 ) -> Fallible<ExitCode> {
     let source = fs::read_to_string(&project.entry)
         .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
@@ -353,7 +371,20 @@ fn execute(
         }
     }
     match cmd {
-        "run" => checked.run(&mut io::stdout().lock())?,
+        "run" => {
+            #[cfg(not(target_family = "wasm"))]
+            let policy = match policy_file {
+                Some(p) => shiki_interpreter::Policy::load(p)
+                    .map_err(|e| Diagnostic::new("SHK-I005", Span::default(), e))?,
+                None => Default::default(),
+            };
+            #[cfg(target_family = "wasm")]
+            let policy = {
+                let _ = policy_file;
+                shiki_interpreter::Policy::default()
+            };
+            checked.run_with(&mut io::stdout().lock(), &policy)?;
+        }
         "test" => {
             let count = checked.tests(&mut io::stdout().lock())?;
             if json {

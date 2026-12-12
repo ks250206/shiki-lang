@@ -1,0 +1,2 @@
+// SHK-T001
+async fn main() effects { Async, Database } { let _ = await Sql.query_int("SELECT ?1", ["two"]) }

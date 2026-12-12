@@ -300,12 +300,28 @@ impl Server {
             ] {
                 add(name, 2);
             }
+            let methods: &[&str] = match receiver {
+                "Task" => &["join", "sleep", "timeout"],
+                "Http" => &["get"],
+                "Tcp" | "WebSocket" => &["exchange"],
+                "Rpc" => &["call_int"],
+                "Sql" => &["query_int"],
+                "Process" => &["run"],
+                "C" => &["abs"],
+                "Wit" => &["apply"],
+                _ => &[],
+            };
+            for method in methods {
+                add(method, 2);
+            }
             if matches!(receiver, "Map" | "Set") {
                 add("new", 2);
             }
         } else {
             for name in [
                 "fn",
+                "async",
+                "await",
                 "let",
                 "mut",
                 "if",

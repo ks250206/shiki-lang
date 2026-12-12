@@ -1,0 +1,4 @@
+package shiki:scalar@0.6.0;
+world scalar {
+  export apply: func(value: s64) -> s64;
+}

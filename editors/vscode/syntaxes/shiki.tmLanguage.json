@@ -40,7 +40,7 @@
     },
     {
       "name": "keyword.control",
-      "match": "\\b(fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\\b"
+      "match": "\\b(async|await|fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\\b"
     },
     {
       "name": "constant.language",

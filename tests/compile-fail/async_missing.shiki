@@ -1,0 +1,3 @@
+// SHK-E002
+async fn foo() effects { Async } {}
+async fn main() effects { Async } { foo() }

@@ -81,7 +81,7 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.5 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The v0.6 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -92,7 +92,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Types | partial | Unit, Never, Bool, Int (I64), F64, Char, String, local inference |
 | Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls and recursion |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
-| Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit Console effect |
+| Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit effects |
 | Contracts | partial | Runtime assertions, requires, ensures, loop invariants, decreases and scalar refinements |
 | Verification | partial | Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting |
 | Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
@@ -107,6 +107,8 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | User-defined generic data types | planned |  |
 | Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3 |
 | Science | partial | F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
+| Async | partial | Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter |
+| Host | partial | Explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT |
 | Kernels | partial | SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply, seeded error reports |
 <!-- capabilities:end -->
 
@@ -134,6 +136,10 @@ shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
 
 The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [ビルドと実行](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
+
+## Async and host access
+
+Run `shiki run examples/async.shiki` to see the default denial. Then run `shiki run examples/async.shiki --policy examples/host.json` from the repository root to authorize the in-memory query. Read the [async guide](https://ks250206.github.io/shiki-lang/guide/async/) and [ADR 0009](specification/0009-host.md) before granting access.
 
 ## Scientific computing
 

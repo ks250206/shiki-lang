@@ -2,23 +2,23 @@ use shiki_syntax::{Closure, Diagnostic, Fallible, Literal, Span};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
-    rc::Rc,
+    sync::Arc,
 };
 
 // Values can share immutable subtrees. There are no back references to mutable
-// environments, so the heap is acyclic and Rc can reclaim it deterministically.
+// environments, so the heap is acyclic and Arc can reclaim it deterministically.
 #[derive(Clone)]
 pub enum Value {
-    Data(Rc<crate::science::Data>),
+    Data(Arc<crate::science::Data>),
     Lit(Literal),
-    Array(Rc<[Value]>, usize),
-    Map(Rc<BTreeMap<Key, Value>>, usize),
-    Set(Rc<BTreeSet<Key>>),
+    Array(Arc<[Value]>, usize),
+    Map(Arc<BTreeMap<Key, Value>>, usize),
+    Set(Arc<BTreeSet<Key>>),
     NamedFn(String),
-    Closure(Rc<Closure>, Rc<HashMap<String, Value>>, usize),
-    Iterator(Rc<Pipeline>, usize),
-    Variant(String, Rc<[Value]>, usize),
-    Record(String, Rc<BTreeMap<String, Value>>, usize),
+    Closure(Arc<Closure>, Arc<HashMap<String, Value>>, usize),
+    Iterator(Arc<Pipeline>, usize),
+    Variant(String, Arc<[Value]>, usize),
+    Record(String, Arc<BTreeMap<String, Value>>, usize),
 }
 
 // Only types with total equality are accepted by Ty::check_key.
@@ -52,10 +52,10 @@ impl Key {
 
 #[derive(Clone)]
 pub enum Source {
-    Array(Rc<[Value]>),
-    Keys(Rc<BTreeMap<Key, Value>>),
-    Values(Rc<BTreeMap<Key, Value>>),
-    Set(Rc<BTreeSet<Key>>),
+    Array(Arc<[Value]>),
+    Keys(Arc<BTreeMap<Key, Value>>),
+    Values(Arc<BTreeMap<Key, Value>>),
+    Set(Arc<BTreeSet<Key>>),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
 }
@@ -72,8 +72,8 @@ impl Source {
         }
     }
 
-    pub fn pipeline(self) -> Rc<Pipeline> {
-        Rc::new(Pipeline {
+    pub fn pipeline(self) -> Arc<Pipeline> {
+        Arc::new(Pipeline {
             source: self,
             stages: vec![],
         })
@@ -217,7 +217,7 @@ impl Value {
         Ok(Self::Array(items.into(), depth))
     }
 
-    pub fn pipeline(&self) -> (Rc<Pipeline>, usize) {
+    pub fn pipeline(&self) -> (Arc<Pipeline>, usize) {
         match self {
             Self::Array(xs, d) => (Source::Array(xs.clone()).pipeline(), *d),
             Self::Map(map, d) => (Source::Keys(map.clone()).pipeline(), *d),
