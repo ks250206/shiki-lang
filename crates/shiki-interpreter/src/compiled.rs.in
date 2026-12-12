@@ -4,9 +4,12 @@ use std::{collections::HashMap, sync::Arc};
 use value::Value as V;
 const UNIT: V = V::Lit(Literal::Unit);
 type Captures = HashMap<String, V>;
-pub struct Closure(fn(&Captures, Vec<V>, usize) -> V);
+pub struct Closure(fn(&Captures, Vec<V>, usize) -> Fallible<V>);
+type Eval = Result<V, Flow>;
 enum Flow {
     Return(V),
+    Break,
+    Continue,
     Trap(Diagnostic),
 }
 impl From<Diagnostic> for Flow {
@@ -14,33 +17,49 @@ impl From<Diagnostic> for Flow {
         Flow::Trap(d)
     }
 }
+// Only program and foreign boundaries may exit. In particular, panic=abort
+// builds must propagate ordinary Shiki traps through all cleanup scopes.
 fn must<T>(r: Fallible<T>) -> T {
     match r {
         Ok(v) => v,
         Err(d) => fail(d),
     }
 }
-fn finish(r: Result<V, Flow>) -> V {
+fn finish(r: Eval) -> Fallible<V> {
     match r {
-        Ok(v) | Err(Flow::Return(v)) => v,
-        Err(Flow::Trap(d)) => fail(d),
+        Ok(v) | Err(Flow::Return(v)) => Ok(v),
+        Err(Flow::Trap(d)) => Err(d),
+        Err(Flow::Break | Flow::Continue) => unreachable!("checked loop control"),
     }
 }
-fn guard(v: V, code: &'static str, msg: &str, s: Span) {
-    if !v.truth() {
-        fail(Diagnostic::new(code, s, msg));
+fn cleaned(result: Eval, cleanup: Eval) -> Eval {
+    match (result, cleanup) {
+        (original @ Err(Flow::Trap(_)), _) | (original, Ok(_)) => original,
+        (_, Err(error)) => Err(error),
     }
 }
-fn enter(d: usize, s: Span) {
+fn stop(result: Eval) -> Result<bool, Flow> {
+    match result {
+        Ok(_) | Err(Flow::Continue) => Ok(false),
+        Err(Flow::Break) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+fn guard(v: V, code: &'static str, msg: &str, s: Span) -> Fallible<()> {
+    if v.truth() {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(code, s, msg))
+    }
+}
+fn enter(d: usize, s: Span) -> Fallible<()> {
     if d >= 512 {
-        fail(Diagnostic::new("SHK-R005", s, "call depth limit exceeded"));
+        return Err(Diagnostic::new("SHK-R005", s, "call depth limit exceeded"));
     }
+    portable::check(s)
 }
 fn field(v: V, k: &str) -> V {
     v.field(k)
-}
-fn update(v: &mut V, i: i64, x: V, s: Span) {
-    must(v.replace_item(i, x, s));
 }
 fn variant(v: &V, n: &str) -> bool {
     matches!(v,V::Variant(t,_,_) if t==n)
@@ -54,8 +73,7 @@ fn part(v: &V, i: usize) -> &V {
 thread_local! {
     static CONSOLE: std::cell::RefCell<Vec<operations::Console>> = const { std::cell::RefCell::new(vec![]) };
 }
-fn with_console(args: Vec<V>, d: usize, span: Span) -> V {
-    // A library boundary can catch unwinding traps and run another call.
+fn with_console(args: Vec<V>, d: usize, span: Span) -> Eval {
     struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -67,61 +85,154 @@ fn with_console(args: Vec<V>, d: usize, span: Span) -> V {
         frames.push(operations::Console::new(&args));
         outer
     });
-    let result = finish(Engine(d).apply(&args[0], vec![], span));
+    let result = Engine(d).apply(&args[0], vec![], span)?;
     let frame = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
-    must(frame.finish(result, span))
+    Ok(frame.finish(result, span)?)
 }
-fn echo(a: Vec<V>, newline: bool, d: usize, span: Span) -> V {
+fn echo(a: Vec<V>, newline: bool, d: usize, span: Span) -> Eval {
     use std::io::Write;
     if let Some(mut frame) = CONSOLE.with_borrow_mut(|frames| frames.pop()) {
         let result = frame.write(&mut Engine(d), &a[0], newline, span);
         CONSOLE.with_borrow_mut(|frames| frames.push(frame));
-        return finish(result);
+        return result;
     }
-    if let Err(e) = write!(
-        std::io::stdout().lock(),
+    write!(
+        portable::Output,
         "{}{}",
         a[0],
         if newline { "\n" } else { "" }
-    ) {
-        fail(Diagnostic::new("SHK-R006", span, e.to_string()));
-    }
-    UNIT
+    )
+    .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+    Ok(UNIT)
 }
-fn make_closure(c: Captures, f: Closure, s: Span) -> V {
-    let dep = must(V::depth(c.values(), s));
-    V::Closure(Arc::new(f), Arc::new(c), dep)
+fn make_closure(c: Captures, f: Closure, s: Span) -> Fallible<V> {
+    let dep = V::depth(c.values(), s)?;
+    Ok(V::Closure(Arc::new(f), Arc::new(c), dep))
 }
 struct Engine(usize);
 impl Operations for Engine {
     type Error = Flow;
-    fn apply(&mut self, f: &V, args: Vec<V>, s: Span) -> Result<V, Flow> {
-        enter(self.0 + 1, s);
+    fn apply(&mut self, f: &V, args: Vec<V>, s: Span) -> Eval {
+        enter(self.0 + 1, s)?;
         Ok(match f {
-            V::NamedFn(name) => dispatch(name, args, self.0 + 1),
-            V::Closure(f, c, _) => (f.0)(c, args, self.0 + 1),
+            V::NamedFn(name) => call(name, args, self.0 + 1)?,
+            V::Closure(f, c, _) => (f.0)(c, args, self.0 + 1)?,
             _ => unreachable!(),
         })
     }
+
+    fn traverse_generator(
+        &mut self,
+        pipeline: &value::Pipeline,
+        span: Span,
+        mut consume: impl FnMut(&mut Self, V) -> Result<bool, Flow>,
+    ) -> Result<(), Flow> {
+        let mut cursor = Cursor::new(pipeline, self.0, span);
+        let result = (|| {
+            while let Some(item) = cursor.next()? {
+                if consume(self, item)? {
+                    break;
+                }
+            }
+            Ok(UNIT)
+        })();
+        cleaned(result, cursor.close()).map(|_| ())
+    }
 }
 
-thread_local! {
-    static MEASURES: std::cell::RefCell<Vec<(&'static str,i64)>> = const { std::cell::RefCell::new(vec![]) };
+// A producer is an ordinary compiler-generated Rust future. Its only pending
+// point is emit(). A short-circuiting consumer resumes it once in closing mode
+// to propagate an early return through active defers and nested cursors.
+#[derive(Clone, Default)]
+struct Emitter {
+    item: std::rc::Rc<std::cell::RefCell<Option<V>>>,
+    closing: std::rc::Rc<std::cell::Cell<bool>>,
 }
-fn decrease(value: i64, previous: Option<i64>, s: Span) -> i64 {
-    if value < 0 || previous.is_some_and(|n| value >= n) {
-        fail(Diagnostic::new("SHK-R004", s, "decreases failed"))
+impl Emitter {
+    async fn emit(&self, value: V) -> Eval {
+        let mut item = Some(value);
+        std::future::poll_fn(|_| {
+            use std::task::Poll;
+            if self.closing.get() {
+                Poll::Ready(Err(Flow::Return(UNIT)))
+            } else if let Some(v) = item.take() {
+                self.item.replace(Some(v));
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(UNIT))
+            }
+        })
+        .await
     }
-    value
 }
-fn begin(name: &'static str, value: i64, s: Span) {
-    MEASURES.with_borrow_mut(|ms| {
-        let prev = ms.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v);
-        ms.push((name, decrease(value, prev, s)));
-    });
+enum Input<'a> {
+    Items(Box<dyn Iterator<Item = V> + 'a>),
+    Producer(Emitter, portable::Job<'static>, bool),
 }
-fn end() {
-    MEASURES.with_borrow_mut(|ms| {
-        ms.pop();
-    });
+struct Cursor<'a> {
+    input: Input<'a>,
+    engine: Engine,
+    stages: Vec<value::Stage>,
+    span: Span,
+}
+impl<'a> Cursor<'a> {
+    fn new(p: &'a value::Pipeline, depth: usize, span: Span) -> Self {
+        let input = match &p.source {
+            value::Source::Generator(name, args) => {
+                let sink = Emitter::default();
+                let job = producer(name, args.clone(), depth + 1, sink.clone(), span);
+                Input::Producer(sink, job, false)
+            }
+            source => Input::Items(source.iter()),
+        };
+        Self {
+            input,
+            engine: Engine(depth),
+            stages: p.stages.clone(),
+            span,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<V>, Flow> {
+        use std::task::{Context, Poll, Waker};
+        let input = &mut self.input;
+        self.engine
+            .next_item(&mut self.stages, self.span, |_| match input {
+                Input::Items(items) => Ok(items.next()),
+                Input::Producer(sink, job, suspended) => {
+                    *suspended = false;
+                    match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                        Poll::Ready(value) => {
+                            value?;
+                            Ok(None)
+                        }
+                        Poll::Pending => {
+                            *suspended = true;
+                            Ok(sink.item.take())
+                        }
+                    }
+                }
+            })
+    }
+
+    fn close(self) -> Eval {
+        if let Input::Producer(sink, mut job, true) = self.input {
+            sink.closing.set(true);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match job.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(value) => {
+                    value?;
+                }
+                std::task::Poll::Pending => unreachable!("yield while closing"),
+            }
+        }
+        Ok(UNIT)
+    }
+}
+
+fn decrease(value: i64, previous: Option<i64>, s: Span) -> Fallible<i64> {
+    if value < 0 || previous.is_some_and(|n| value >= n) {
+        return Err(Diagnostic::new("SHK-R004", s, "decreases failed"));
+    }
+    Ok(value)
 }

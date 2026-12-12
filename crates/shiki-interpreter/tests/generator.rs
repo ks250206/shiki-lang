@@ -296,7 +296,7 @@ fn ill_typed_generators_and_escaping_cleanups_are_rejected() {
 }
 
 #[test]
-fn formatting_round_trips_and_unsupported_targets_fail_before_lowering() {
+fn formatting_round_trips_and_standalone_lowering() {
     let source = include_str!("../../../examples/generator.shiki");
     let formatted = shiki_syntax::format_source(source).unwrap();
     assert_eq!(formatted, source);
@@ -304,7 +304,11 @@ fn formatting_round_trips_and_unsupported_targets_fail_before_lowering() {
     assert_eq!(run(&formatted), run(source));
     for source in [source, "fn main() { defer {} }"] {
         let p = parse(source).unwrap();
-        assert_eq!(check(&p).unwrap().lower().unwrap_err().code, "SHK-B001");
+        let checked = check(&p).unwrap();
+        assert!(checked.runtime_features().is_empty());
+        let lowered = checked.lower().unwrap();
+        assert!(lowered.contains("portable::cleanup()"));
+        assert!(!lowered.contains("struct Vm"));
     }
 }
 

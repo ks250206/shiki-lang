@@ -16,6 +16,8 @@ mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 mod notebook;
+#[cfg(target_family = "wasm")]
+mod playground;
 #[cfg(not(target_family = "wasm"))]
 mod prove;
 #[cfg(not(target_family = "wasm"))]
@@ -772,7 +774,7 @@ fn execute(
             #[cfg(target_family = "wasm")]
             let policy = {
                 let _ = (policy_file, input);
-                shiki_interpreter::Policy::default()
+                shiki_interpreter::Policy
             };
             #[cfg(not(target_family = "wasm"))]
             if cmd == "profile" {

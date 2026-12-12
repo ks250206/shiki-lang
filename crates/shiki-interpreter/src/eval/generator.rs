@@ -23,7 +23,7 @@ pub(super) fn traverse<'a>(
     cleaned(result, cursor.close(vm))
 }
 
-struct Cursor<'a> {
+pub(super) struct Cursor<'a> {
     input: Input<'a>,
     stages: Vec<Stage>,
     span: Span,
@@ -35,7 +35,7 @@ enum Input<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(vm: &Vm<'a>, pipeline: &Pipeline, span: Span) -> Self {
+    pub(super) fn new(vm: &Vm<'a>, pipeline: &Pipeline, span: Span) -> Self {
         let input = match &pipeline.source {
             Source::Generator(name, params) => {
                 let f = vm.globals.functions[name].function;
@@ -53,7 +53,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn next(&mut self, vm: &mut Vm<'a>) -> Result<Option<Value>, Exit> {
+    pub(super) fn next(&mut self, vm: &mut Vm<'a>) -> Result<Option<Value>, Exit> {
         vm.next_item(&mut self.stages, self.span, |vm| match &mut self.input {
             Input::Items(items) => Ok(items.next()),
             Input::Generator(machine) => {
@@ -74,7 +74,7 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    fn close(self, vm: &mut Vm<'a>) -> Result<(), Exit> {
+    pub(super) fn close(self, vm: &mut Vm<'a>) -> Result<(), Exit> {
         if let Input::Generator(mut machine) = self.input {
             stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || {
                 machine.unwind(vm, Exit::Return(UNIT))
@@ -201,6 +201,8 @@ impl<'a> Machine<'a> {
             Frame::Expr(e) => {
                 #[cfg(not(target_family = "wasm"))]
                 vm.visit(e, &self.env)?;
+                #[cfg(target_family = "wasm")]
+                crate::portable::check(e.span)?;
                 match &e.kind {
                     Unary(op, value) if op == "yield" => {
                         return vm.expr(value, &mut self.env).map(Some);

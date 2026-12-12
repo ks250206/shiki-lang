@@ -11,6 +11,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_family = "wasm")]
+mod browser;
 mod generator;
 
 type Scope = HashMap<String, Value>;
@@ -93,7 +95,7 @@ impl Checked<'_> {
     }
 
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
-        self.run_with(out, &crate::Policy::default())
+        self.run_with(out, &Default::default())
     }
 
     pub fn run_with(&self, out: &mut dyn Write, policy: &crate::Policy) -> Fallible<()> {
@@ -156,6 +158,10 @@ impl Checked<'_> {
                 "main must take no arguments",
             ));
         }
+        #[cfg(target_family = "wasm")]
+        if sig.function.asynchronous {
+            return crate::portable::run_with(self.run_playground(), out, sig.function.name.span);
+        }
         let value = Vm {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
@@ -171,18 +177,7 @@ impl Checked<'_> {
             measures: vec![],
         }
         .invoke(sig.function, vec![])?;
-        if sig.function.asynchronous
-            && matches!(&sig.result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
-            && let Value::Variant(tag, fields, _) = value
-            && tag == "Err"
-        {
-            return Err(Diagnostic::new(
-                "SHK-R011",
-                sig.function.name.span,
-                fields[0].to_string(),
-            ));
-        }
-        Ok(())
+        check_main_result(sig.function, &sig.result, value)
     }
 
     pub fn tests(&self, out: &mut dyn Write) -> Fallible<usize> {
@@ -207,6 +202,21 @@ impl Checked<'_> {
         }
         Ok(count)
     }
+}
+
+fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible<()> {
+    if f.asynchronous
+        && matches!(result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
+        && let Value::Variant(tag, fields, _) = value
+        && tag == "Err"
+    {
+        return Err(Diagnostic::new(
+            "SHK-R011",
+            f.name.span,
+            fields[0].to_string(),
+        ));
+    }
+    Ok(())
 }
 
 struct Vm<'a> {
@@ -238,11 +248,7 @@ impl Vm<'_> {
     fn invoke_body(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         #[cfg(target_family = "wasm")]
         if f.asynchronous {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                f.name.span,
-                "async execution needs the native interpreter",
-            ));
+            return crate::portable::block_on(self.invoke_async(f, args));
         }
         if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
             return Ok(v.clone());
@@ -260,25 +266,7 @@ impl Vm<'_> {
             .profile
             .as_ref()
             .map(|stats| (std::time::Instant::now(), (stats.totals)()));
-        self.depth += 1;
-        let params = f
-            .params
-            .iter()
-            .map(|(n, _)| n.text.clone())
-            .zip(args)
-            .collect();
-        let mut env = vec![params];
-        self.contract(&f.requires, &mut env, "precondition")?;
-        if let Some(m) = &f.decreases {
-            let previous = self
-                .measures
-                .iter()
-                .rev()
-                .find(|(s, _)| *s == f.name.span)
-                .map(|(_, v)| *v);
-            let value = self.measure(m, &mut env, previous)?;
-            self.measures.push((f.name.span, value));
-        }
+        let mut env = self.parameters(f, args)?;
         let value = if f.generator {
             let depth = Value::depth(env[0].values(), f.name.span)?;
             let source =
@@ -291,12 +279,7 @@ impl Vm<'_> {
                 Err(Exit::Trap(e)) => return Err(e),
             }
         };
-        // Postconditions see only parameters and result.
-        if !f.ensures.is_empty() {
-            env.truncate(1);
-            env[0].insert("result".into(), value.clone());
-            self.contract(&f.ensures, &mut env, "postcondition")?;
-        }
+        self.postconditions(f, &mut env, &value)?;
         #[cfg(not(target_family = "wasm"))]
         if let (Some((start, (prev_count, prev_bytes))), Some(stats)) =
             (start, &self.control.profile)
@@ -318,6 +301,38 @@ impl Vm<'_> {
                 .saturating_add(bytes.wrapping_sub(prev_bytes));
         }
         Ok(value)
+    }
+
+    fn parameters(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Env> {
+        self.depth += 1;
+        let params = f
+            .params
+            .iter()
+            .map(|(n, _)| n.text.clone())
+            .zip(args)
+            .collect();
+        let mut env = vec![params];
+        self.contract(&f.requires, &mut env, "precondition")?;
+        if let Some(m) = &f.decreases {
+            let previous = self
+                .measures
+                .iter()
+                .rev()
+                .find(|(s, _)| *s == f.name.span)
+                .map(|(_, v)| *v);
+            let value = self.measure(m, &mut env, previous)?;
+            self.measures.push((f.name.span, value));
+        }
+        Ok(env)
+    }
+    fn postconditions(&mut self, f: &Function, env: &mut Env, value: &Value) -> Fallible<()> {
+        // Postconditions see only parameters and result.
+        if !f.ensures.is_empty() {
+            env.truncate(1);
+            env[0].insert("result".into(), value.clone());
+            self.contract(&f.ensures, env, "postcondition")?;
+        }
+        Ok(())
     }
 
     fn measure(&mut self, expr: &Expr, env: &mut Env, previous: Option<i64>) -> Fallible<i64> {
@@ -490,6 +505,8 @@ impl Vm<'_> {
     fn cleanup(&mut self, body: &Expr, env: &mut Env) -> Result<(), Exit> {
         #[cfg(not(target_family = "wasm"))]
         let entered = self.control.begin_cleanup();
+        #[cfg(target_family = "wasm")]
+        let _grace = crate::portable::cleanup();
         let result = self.expr(body, env).map(|_| ());
         #[cfg(not(target_family = "wasm"))]
         if entered {
@@ -577,7 +594,56 @@ impl Vm<'_> {
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         #[cfg(not(target_family = "wasm"))]
         self.visit(expr, env)?;
+        #[cfg(target_family = "wasm")]
+        crate::portable::check(expr.span)?;
         stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
+    }
+
+    fn call(&mut self, n: &Name, local: Option<Value>, args: Vec<Value>, span: Span) -> Eval {
+        if let Some(fun) = local {
+            return self.apply(&fun, args, span);
+        }
+        if self.globals.operations.contains_key(&n.text) {
+            return self.perform(&n.text, args, span);
+        }
+        if let Some(schema) = self.globals.codecs.get(&n.span) {
+            if crate::standard::is_format(&n.text) {
+                return Ok(crate::standard::convert(schema, &n.text, &args[0], span)?);
+            }
+            return Ok(schema.run(&n.text, &args[0], span)?);
+        }
+        if let Some(result) = crate::standard::call(&n.text, &args, span) {
+            return Ok(result?);
+        }
+        Ok(match n.text.as_str() {
+            id if self.globals.complex_constructor(id) => crate::science::complex(&args),
+            "Map.new" => Value::Map(Default::default(), 1),
+            "Set.new" => Value::Set(Default::default()),
+            "Console.capture" | "Console.handle" => {
+                self.console.push(Console::new(&args));
+                let result = self.apply(&args[0], vec![], span);
+                let frame = self.console.pop().unwrap();
+                frame.finish(result?, span)?
+            }
+            "print" | "println" => {
+                if let Some(mut frame) = self.console.pop() {
+                    let result = frame.write(self, &args[0], n.text == "println", span);
+                    self.console.push(frame);
+                    return result;
+                }
+                let end = if n.text == "println" { "\n" } else { "" };
+                write!(self.out, "{}{end}", args[0])
+                    .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+                UNIT
+            }
+            name => {
+                if let Some(sig) = self.globals.functions.get(name) {
+                    self.invoke(sig.function, args)?
+                } else {
+                    Value::variant(tag(name), args, span)?
+                }
+            }
+        })
     }
 
     fn eval(&mut self, expr: &Expr, env: &mut Env) -> Eval {
@@ -657,50 +723,7 @@ impl Vm<'_> {
                     .iter()
                     .map(|arg| self.expr(arg, env))
                     .collect::<Result<Vec<_>, _>>()?;
-                if let Some(fun) = local {
-                    return self.apply(&fun, args, span);
-                }
-                if self.globals.operations.contains_key(&n.text) {
-                    return self.perform(&n.text, args, span);
-                }
-                if let Some(schema) = self.globals.codecs.get(&n.span) {
-                    if crate::standard::is_format(&n.text) {
-                        return Ok(crate::standard::convert(schema, &n.text, &args[0], span)?);
-                    }
-                    return Ok(schema.run(&n.text, &args[0], span)?);
-                }
-                if let Some(result) = crate::standard::call(&n.text, &args, span) {
-                    return Ok(result?);
-                }
-                match n.text.as_str() {
-                    id if self.globals.complex_constructor(id) => crate::science::complex(&args),
-                    "Map.new" => Value::Map(Default::default(), 1),
-                    "Set.new" => Value::Set(Default::default()),
-                    "Console.capture" | "Console.handle" => {
-                        self.console.push(Console::new(&args));
-                        let result = self.apply(&args[0], vec![], span);
-                        let frame = self.console.pop().unwrap();
-                        frame.finish(result?, span)?
-                    }
-                    "print" | "println" => {
-                        if let Some(mut frame) = self.console.pop() {
-                            let result = frame.write(self, &args[0], n.text == "println", span);
-                            self.console.push(frame);
-                            return result;
-                        }
-                        let end = if n.text == "println" { "\n" } else { "" };
-                        write!(self.out, "{}{end}", args[0])
-                            .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
-                        UNIT
-                    }
-                    name => {
-                        if let Some(sig) = self.globals.functions.get(name) {
-                            self.invoke(sig.function, args)?
-                        } else {
-                            Value::variant(tag(name), args, span)?
-                        }
-                    }
-                }
+                self.call(n, local, args, span)?
             }
             Struct(name, fields) | Validated(name, fields) => {
                 let mut values = BTreeMap::new();

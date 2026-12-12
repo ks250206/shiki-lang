@@ -109,14 +109,13 @@ pub(crate) trait Operations: Sized {
         Ok(())
     }
 
+    // Each execution engine owns its resumable frames and close protocol.
     fn traverse_generator(
         &mut self,
-        _pipeline: &Pipeline,
-        _span: Span,
-        _consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
-    ) -> Result<(), Self::Error> {
-        unreachable!("generators require the interpreter")
-    }
+        pipeline: &Pipeline,
+        span: Span,
+        consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
+    ) -> Result<(), Self::Error>;
 
     fn next_item(
         &mut self,

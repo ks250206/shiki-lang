@@ -61,6 +61,62 @@ test('CLI in Wasm runs the same programs as the host', async () => {
   }
 })
 
+test('async waits return control to the event loop and resume without replaying output', async () => {
+  let turns = 0
+  const timer = setInterval(() => ++turns, 1)
+  try {
+    const result = await execute(module, {[main]:source('portable_async')}, 'run')
+    assert.deepEqual(result, {code:0, stdout:'4\n5\n[16, 25]\nErr(timeout)\n', stderr:''})
+    assert.ok(turns > 0, 'the event loop must be free while the guest sleeps')
+  } finally {
+    clearInterval(timer)
+  }
+})
+
+test('async recursion, short-circuit evaluation, cancellation and generator scopes', async () => {
+  const result = await execute(module, {
+    'calc.shiki': `module calc
+pub async fn fact(n: Int) -> Int effects { Async } {
+  if n == 0 { return 1 }
+  n * await fact(n - 1)
+}`,
+    [main]: `import calc
+generator fn values() -> Iterator[Int] { yield 1; yield 2; assert false }
+async fn worker() effects { Async, Clock, Console } {
+  defer { let _ = await Task.sleep(1); println("closed") }
+  while true {}
+}
+async fn main() effects { Async, Clock, Console } {
+  let result = await Task.select(Task.sleep(1000), Task.sleep(1))
+  println(result)
+  println(await Task.timeout(30, worker()))
+  let mut total = 0
+  for n in values().take(2) {
+    defer { println(await calc.fact(n)) }
+    total += await calc.fact(n + 1)
+  }
+  println(total)
+  assert true || (await calc.fact(-1)) == 0
+}`,
+  }, 'run')
+  assert.deepEqual(result, {code:0, stdout:'(1, Ok(()))\nclosed\nErr(timeout)\n1\n2\n8\n', stderr:''})
+})
+
+test('async main failures and privileged operations retain source locations', async () => {
+  const failed = await execute(module, {[main]: `async fn main() -> Result[Unit, String] effects { Async, Console } {
+  defer { println("closed") }
+  Err("portable failure")
+}`}, 'run')
+  assert.equal(failed.code, 1)
+  assert.equal(failed.stdout, 'closed\n')
+  assert.match(failed.stderr, /main.shiki:1:10:.*SHK-R011.*portable failure/)
+  const unsupported = await execute(module, {[main]: `async fn main() effects { Async, Random } {
+  let _ = await Random.bytes(1)
+}`}, 'run')
+  assert.equal(unsupported.code, 1)
+  assert.match(unsupported.stderr, /main.shiki:2:17:.*SHK-B001.*Random.bytes/)
+})
+
 test('matrix theorem and strict contracts can be checked without running a main', async () => {
   const files = {[main]: source('strict')}
   assert.deepEqual(await execute(module, files, 'check'), {code:0, stdout:'', stderr:''})
@@ -87,6 +143,19 @@ test('check only, file-specific diagnostics and isolated filesystems', async () 
 test('bounded input and output', async () => {
   await assert.rejects(execute(module, {[main]: ' '.repeat(65537)}, 'check'), /64 KiB/)
   await assert.rejects(execute(module, {[main]: 'fn main() effects { Console } { while true { println("0123456789") } }'}, 'run'), /64 KiB/)
+})
+
+test('the 64 KiB output budget also bounds a suspended task before its join', async () => {
+  const program = `async fn loud() effects { Async, Console } {
+  let text = "${'a'.repeat(40000)}"
+  println(text)
+  println(text)
+}
+async fn main() effects { Async, Console } { let _ = await Task.join(loud(), loud()) }`
+  const result = await execute(module, {[main]:program}, 'run')
+  assert.equal(result.code, 1)
+  assert.equal(result.stdout.length, 40001)
+  assert.match(result.stderr, /SHK-R006.*64 KiB/)
 })
 
 test('format only the selected file, even if the entry point has a syntax error', async () => {

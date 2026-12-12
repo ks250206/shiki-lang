@@ -30,7 +30,22 @@ export async function execute(module, files, mode, target = 'main.shiki') {
     new OpenFile(new File([])), stream(0), stream(1), new PreopenDirectory('.', root.contents),
   ], {debug: false})
   const instance = await WebAssembly.instantiate(module, {wasi_snapshot_preview1: wasi.wasiImport})
-  const code = wasi.start(instance)
+  let code
+  if (mode === 'run' && instance.exports.shiki_run_poll) {
+    // Attach the same virtual files and bounded streams as the CLI. Timers
+    // return control to the worker instead of blocking in WASI poll_oneoff.
+    wasi.initialize(instance)
+    for (;;) {
+      const delay = instance.exports.shiki_run_poll()
+      if (delay < 0) {
+        code = delay === -1 ? 0 : 1
+        break
+      }
+      await new Promise(resolve => setTimeout(resolve, delay))
+    }
+  } else {
+    code = wasi.start(instance)
+  }
   const [stdout, stderr] = await Promise.all(output.map(parts => new Blob(parts).text()))
   return {code, stdout, stderr}
 }
