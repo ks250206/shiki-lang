@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.4.0-dev",
+  "version": "1.5.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -26,6 +26,7 @@
     ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records"],
     ["Data exchange", "partial", "Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets"],
     ["Science", "partial", "Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
+    ["EIS", "partial", "Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals"],
     ["Proof kernel", "partial", "Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure"],
     ["Model checking", "partial", "Finite reachability and deadlock checks with shortest counterexamples"],
     ["Developer assistance", "partial", "Typed holes, checked patch previews, stdio MCP, LSP references and Playground hole filling"],
