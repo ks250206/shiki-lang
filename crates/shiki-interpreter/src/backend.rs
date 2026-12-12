@@ -1,5 +1,6 @@
 //! Lower checked Shiki to structured Rust, then use rustc's MIR and LLVM.
 //! Only compiler-generated identifiers and escaped literal tokens enter the output.
+mod direct;
 use crate::{Checked, types::tag};
 use shiki_syntax::*;
 use std::{collections::HashSet, fmt::Write};
@@ -58,8 +59,7 @@ impl Checked<'_> {
         Ok(())
     }
 
-    /// Produce a standalone compilation unit with the versioned runtime ABI.
-    pub fn lower(&self) -> Fallible<String> {
+    fn entry(&self) -> Fallible<&str> {
         self.require_sync()?;
         let main = self
             .globals
@@ -74,7 +74,20 @@ impl Checked<'_> {
                 "main must take no arguments",
             ));
         }
-        Ok(self.lower_runtime(Some(&main.function.name.text)))
+        Ok(&main.function.name.text)
+    }
+
+    /// Produce a standalone compilation unit with the versioned runtime ABI.
+    pub fn lower(&self) -> Fallible<String> {
+        Ok(self.lower_runtime(Some(self.entry()?)))
+    }
+
+    /// Use Rust scalars for a closed subset. The entry point and every
+    /// function have already passed the same checks as the full backend.
+    /// The flag requests LLVM optimization only for direct units with loops.
+    pub fn lower_native(&self) -> Fallible<(String, bool)> {
+        let name = self.entry()?;
+        Ok(direct::lower(self, name).unwrap_or_else(|| (self.lower_runtime(Some(name)), false)))
     }
 
     /// Standalone library source, with no command entry or process exits.

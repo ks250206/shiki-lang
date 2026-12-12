@@ -495,13 +495,7 @@ impl Vm<'_> {
                 };
                 let slot = lookup(env, name);
                 if let Some((i, span)) = index {
-                    // The RHS may rebind the array to one of a different length.
-                    slot.at(i, span)?;
-                    let Value::Array(xs, depth) = slot else {
-                        unreachable!("checked array")
-                    };
-                    Arc::make_mut(xs)[i as usize] = new;
-                    *depth = Value::depth(xs.iter(), span)?;
+                    slot.replace_item(i, new, span)?;
                 } else {
                     *slot = new;
                 }

@@ -31,7 +31,7 @@ fn directory() -> Option<PathBuf> {
 }
 
 impl Record {
-    pub(super) fn new(source: &str) -> Option<Self> {
+    pub(super) fn new(source: &str, optimization: &str) -> Option<Self> {
         let dir = directory()?;
         let version = Command::new("rustc").arg("-vV").output().ok()?;
         if !version.status.success() {
@@ -48,6 +48,7 @@ impl Record {
         for arg in RUSTC_FLAGS {
             add(arg.as_bytes());
         }
+        add(optimization.as_bytes());
         add(&version.stdout);
         for name in [
             "PATH",

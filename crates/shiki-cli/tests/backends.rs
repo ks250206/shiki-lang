@@ -323,3 +323,117 @@ fn concurrent_native_builds_publish_complete_records_and_executables() {
         assert_eq!(out.stdout, b"17\n");
     }
 }
+
+#[test]
+fn native_lowering_requires_a_closed_checked_program() {
+    let source = |input: &str| {
+        let program = shiki_syntax::parse(input).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        checked.lower_native().unwrap()
+    };
+    let (small, optimize) = source(include_str!("../../../examples/hello.shiki"));
+    assert!(!optimize);
+    assert!(small.contains("shiki_abi_version"));
+    assert!(!small.contains("mod autodiff"));
+    assert!(!small.contains("mod science"));
+    let (arrays, optimize) = source(
+        "fn main() { let mut a = [1,2]; for i in 0..<a.len() { a[i] += 1 }; assert a[0] == 2 }",
+    );
+    assert!(optimize && arrays.contains("Rc::make_mut"));
+    for program in [
+        "fn positive(n:Int) -> Int requires n>0\n { n } fn main() { let _ = positive(0) }",
+        "fn main() { let a = [[1], [2]]; assert a[1][0] == 2 }",
+        "fn main() { let mut x = 3; while x > 0 invariant x >= 0\n { x -= 1 } }",
+        "fn main() effects { Console } { println([1,2]) }",
+    ] {
+        let (fallback, optimize) = source(program);
+        assert!(fallback.contains("mod science") && !optimize, "{program}");
+    }
+}
+
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn native_scalars_preserve_checks_spans_order_and_array_copies() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("direct.shiki");
+    for (source, code) in [
+        (
+            r#"
+        fn sum(x: Int) -> Int { if x <= 0 { 0 } else { x + sum(x - 1) } }
+        fn main() effects { Console } {
+          let mut a = [1,2,3]
+          let b = a
+          for i in 0..=2 { a[i] += sum(i) }
+          assert b[2] == 3 && a[2] == 6
+          let mut n = 0
+          while n < 3 { println(a[n]); n += 1 }
+          a[0] += { a = [20,30]; 2 }
+          println(a[0])
+          println(a[{ a = [77]; 1 }])
+          assert (0.0/0.0) != (0.0/0.0)
+          print("式{}"); println(-0.0)
+          assert true || (1 / 0 == 0)
+        }"#,
+            "",
+        ),
+        ("fn main() { assert false }", "SHK-R003"),
+        ("fn main() { let _ = Int.MAX + 1 }", "SHK-R001"),
+        ("fn main() { let _ = -Int.MIN }", "SHK-R001"),
+        ("fn main() { let _ = Int.MIN % -1 }", "SHK-R001"),
+        ("fn main() { let _ = 1 / 0 }", "SHK-R002"),
+        ("fn main() { let _ = [1][-1] }", "SHK-R007"),
+        (
+            "fn main() effects { Console } { let mut a = [1]; a[2] = { println(3); 1 } }",
+            "SHK-R007",
+        ),
+        (
+            "fn main() { let mut a = [1,2]; a[1] = { a = [3]; 10 } }",
+            "SHK-R007",
+        ),
+        (
+            "fn f() -> Int { f() } fn main() { let _ = f() }",
+            "SHK-R005",
+        ),
+        (
+            "fn f(n: Int) -> Int requires n > 0\n { n } fn main() { let _ = f(0) }",
+            "SHK-R004",
+        ),
+    ] {
+        fs::write(&file, source).unwrap();
+        let run = |target| {
+            cli(&[
+                "run",
+                file.to_str().unwrap(),
+                "--target",
+                target,
+                "--format",
+                "json",
+            ])
+        };
+        let reference = run("interpreter");
+        let actual = run("native");
+        assert_eq!(
+            reference.status.success(),
+            code.is_empty(),
+            "{source}: {reference:?}"
+        );
+        if !code.is_empty() {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&reference.stderr).unwrap()["code"],
+                code,
+                "{source}"
+            );
+        }
+        assert_eq!(
+            actual.status.code(),
+            reference.status.code(),
+            "{source}: {actual:?}"
+        );
+        assert_eq!(actual.stdout, reference.stdout, "{source}");
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stderr),
+            String::from_utf8_lossy(&reference.stderr),
+            "{source}"
+        );
+    }
+}
