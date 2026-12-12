@@ -1,0 +1,75 @@
+# Shiki Edition 2026 の規範文法と意味論
+
+本書では 1.0 開発版で互換性を検査する移植可能なコアを定義する。[機械可読の表](edition-2026.json) の予約語、演算子、組み込みの型と値の名前、標準メソッドの型も本規定に含む。非同期・ホスト API、数値テンソル、証明言語、対話的な Hole は個別の ADR に従う拡張である。[全体の設計案](../SPECIFICATION.md) にのみ登場する構文を有効とはみなさない。
+
+## 字句
+
+入力は UTF-8。先頭の BOM は受理し、整形結果から除く。LF、CRLF、CR はそれぞれ一つの改行である。診断は元のバイト列の先頭を 0 とする半開区間を使う。行コメント `//` は改行直前まで、入れ子にできる `/* */` は閉じ記号まで空白として扱う。ブロックコメント内部の改行は文の区切りを生成しない。
+
+識別子は `_` または Unicode XID_Start に、ゼロ個以上の XID_Continue を続ける。識別子を NFC で比較し、大文字と小文字を区別する。`reserved` にある単語は識別子にできない。文字列の内容は正規化しない。
+
+整数は 10 進数、または `0b`、`0o`、`0x` に続く 2、8、16 進数。`i64` 接尾辞を許す。浮動小数点数は 10 進の整数部の後に小数部または指数部を必要とし、`f64` 接尾辞を許す。小数点直後には数字、指数記号 `e` または `E` の直後には任意の符号と数字が必要。数字の間に 1 個の `_` を置ける。範囲外の整数と有限値にならない浮動小数点リテラルはエラー。負号を伴う整数リテラルは符号を含めて範囲を検査する。
+
+文字列は二重引用符、文字は単一引用符で囲む。生の改行は禁止。`\n`、`\r`、`\t`、`\0`、`\\`、`\"`、`\'`、`\u{...}` を使える。Unicode エスケープは 1 から 6 桁の 16 進数でスカラー値を表す。文字リテラルは展開後にちょうど 1 個のスカラー値を含む。
+
+## 構文
+
+`[ X ]` は省略可能、`{ X }` は 0 回以上の繰り返し。`list(X)` は末尾コンマを許すコンマ区切りの 0 個以上の X、`nonempty(X)` は同じ形式で 1 個以上。`members(X)` は区切りを先頭と末尾にも許す `sep` 区切りの 0 個以上の X を表す。`sep` は 1 個以上の改行、セミコロン、コンマ。識別子を `id` と書く。
+
+~~~ebnf
+file       = [sep] [ "module" path [sep] ] { import [sep] } { decl [sep] } EOF
+path       = id { "." id }
+import     = "import" path [ "as" id ]
+ref        = id [ "." id ]
+decl       = [ "@" "test" ] [ "pub" ] function
+           | [ "pub" ] "struct" id "{" members(field) "}"
+           | [ "pub" ] "enum" id "{" members(variant) "}"
+           | [ "pub" ] "trait" id "{" members(proto) "}"
+           | "impl" ref [ "for" ref ] "{" { [ "pub" ] function [sep] } "}"
+           | [ "pub" ] "newtype" id "=" scalar "where" expr
+field      = [ "pub" ] parameter
+variant    = id [ "(" list(type) ")" ]
+function   = "fn" id [ "[" nonempty(generic) "]" ] signature { contract sep } block
+generic    = id [ ":" ref ]
+proto      = "fn" id signature
+signature  = "(" list(parameter) ")" [ "->" type ] [ "effects" "{" members(id) "}" ]
+parameter  = id ":" type
+type       = ref [ "[" nonempty(type) "]" ] | "fn" "(" list(type) ")" "->" type
+scalar     = "Int" | "Bool" | "F64"
+contract   = ( "requires" | "ensures" | "decreases" ) expr
+block      = "{" members(statement) "}"
+statement  = "let" [ "mut" ] id [ ":" type ] "=" expr
+           | "assert" expr | id [ "[" expr "]" ] assign expr | expr
+assign     = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+expr       = prefix { postfix | binary prefix | "|>" ref [ arguments ] }
+prefix     = { "-" | "!" } primary
+postfix    = arguments | "[" expr "]" | "." id | "?"
+arguments  = "(" list(expr) ")"
+primary    = literal | ref | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
+           | ref "{" members(initializer) "}" | block
+           | "fn" "(" list(parameter) ")" [ "->" type ] block
+           | "if" expr block [ "else" ( block | conditional ) ]
+           | "while" expr { loopSpec sep } block
+           | "for" pattern "in" expr { loopSpec sep } block
+           | "match" expr "{" members(arm) "}" | "return" [expr]
+initializer = id ":" expr
+loopSpec    = ( "invariant" | "decreases" ) expr
+arm         = pattern [ "if" expr ] "=>" expr
+pattern     = "_" | id | "()" | patternLiteral | ref [ "." id ] [ "(" list(pattern) ")" ]
+~~~
+
+- `module` と `import` は次の項目の前に `sep` が必要。`ref` の先頭が import 別名のときは次の名前をそのモジュールで解決する。型のコンストラクタや `Map.new`、`Set.new`、`T.try_from` は修飾名として解決し、それ以外のドットはフィールドまたはメソッドを選ぶ。
+- `conditional` は `if` から始まる同じ規則。条件、ループの対象、契約、`match` の対象の最上位で構造体を構築するときは丸括弧で囲む。`literal` は文字、文字列、数値、`true`、`false`。`patternLiteral` は浮動小数点以外のリテラルで、整数には負号を許す。大文字で始まるパターン名はコンストラクタとして扱う。
+- `binary` は [演算子表](edition-2026.json) の優先度 3 から 13。大きい値ほど強く、後置は 15、単項は 14、パイプは 2。負号の直後の整数は一つの符号付き値として扱う。二項演算は左結合。比較同士と範囲同士の連鎖は括弧を必要とする。`a |> f(b)` は `f(a, b)` に展開する。
+- 丸括弧、角括弧の直下の改行は空白。二項演算子の直後など式を必要とする場所では改行を許す。`return` の直後が区切りなら値は Unit。ブロック末尾の式は直後が改行だけでもブロックの値となる。末尾のセミコロンやコンマは値を破棄する。末尾に値がなければ Unit。
+
+## 型と実行
+
+1. モジュール内の宣言を本体より先に解決する。公開には `pub` が必要で、構造体フィールドの可視性は個別に決まる。循環 import はエラー。関数引数は型を明示し、名前付き関数の省略された戻り型は Unit。型引数は呼び出しごとに推論する。曖昧な式は注釈で確定する。束縛は既定で不変。再代入には `let mut` が必要で、コピーした配列やコレクションの観測結果は変わらない。
+2. エントリは引数なしの `main`。受け手、引数、演算のオペランドを左から評価する。`&&` と `||` は短絡し、`if` は選択した枝だけを評価する。`match` は上から最初にパターンとガードが成立した枝を選び、ガードのある枝を網羅性の根拠にしない。`for` は失敗しないパターンを必要とする。
+3. `Int` と `I64` は同じ符号付き 64 ビット整数。加減乗除、単項負号、剰余で表現できない結果は `SHK-R001`。除算は 0 方向に切り捨て、剰余の符号は被除数に従う。`Int.MIN` と `-1` の除算・剰余はともにオーバーフロー。ゼロ除算は `SHK-R002`。シフト数は 0 から 63 まで、左シフトは上位ビットを捨て、右シフトは符号拡張する。`F64` への暗黙変換はない。浮動小数点比較は IEEE 754 に従う。
+4. `?` は `Some`、`Ok` の中身を返す。`None`、`Err` は同じ種類の戻り型を持つ関数から早期に戻る。エラー型は一致が必要。`requires` は本体の前、`ensures` は早期返却を含む正常終了時に引数と `result` を使って検査する。偽の `assert` は `SHK-R003`、契約違反は `SHK-R004`。`print` と `println` は Console 効果を要する。後者は末尾に LF を一つ加える。
+5. `Array` は 0 始まり。範囲外の添字は `SHK-R007`、`get` は `None`。`Map` と `Set` のキーは Int、Bool、Char、String。辞書と集合はキーの昇順に反復する。`..<` は終端を含まず、`..=` は含む。降順の範囲は空。`map`、`filter`、`take` は遅延評価し、走査ごとにカウンタを初期化する。
+6. [標準メソッド一覧](edition-2026.json) の `T`、`U`、`E`、`K`、`V` は型変数。`unwrap_or` は通常の呼び出しと同じく引数を必ず評価する。`checked_` 系は整数のオーバーフローとゼロ除算を `None` に変換する。`String.to_int` は省略可能な先頭の符号と 1 個以上の ASCII 十進数字だけを受理し、失敗時は `None`。`trim` は両端の Unicode 空白を除去する。`len` と `get` はスカラー値単位、`byte_len` は UTF-8 のバイト数。`split` は区切りの一致を左から重ならないように消費し、空要素を残す。空の区切りは先頭、スカラー間、末尾で一致する。
+
+診断の規定は [JSON スキーマ](diagnostic.schema.json)、互換性の適用条件は [ADR 0013](0013-compatibility.md) に従う。

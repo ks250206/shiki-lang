@@ -2,6 +2,8 @@
 mod assist;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
+#[cfg(not(target_family = "wasm"))]
+mod compat;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod logic;
@@ -96,7 +98,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
        shiki lock [directory] [--registry DIR]
        shiki sbom [directory] [--offline]
        shiki profile [file.shiki|directory] [--policy FILE]
-       shiki abi [artifact --metadata FILE]
+       shiki abi [artifact --metadata FILE [--compatible]]
+       shiki compat [--against FILE] [--format json]
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
        shiki kernel FILE [--emit-certificate | --certificate JSON]
@@ -109,6 +112,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
        shiki repl
        shiki doctor [--format json]
        shiki --version";
+const DIAGNOSTIC_SCHEMA: u32 = 1;
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
 fn main() -> ExitCode {
@@ -161,7 +165,11 @@ fn main() -> ExitCode {
                 positional.push(arg)
             }
             #[cfg(not(target_family = "wasm"))]
-            "--metadata" if positional.first().is_some_and(|cmd| cmd == "abi") => {
+            "--against" if positional.first().is_some_and(|cmd| cmd == "compat") => {
+                positional.push(arg)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--metadata" | "--compatible" if positional.first().is_some_and(|cmd| cmd == "abi") => {
                 positional.push(arg)
             }
             #[cfg(not(target_family = "wasm"))]
@@ -295,6 +303,17 @@ fn main() -> ExitCode {
     let args = positional.iter().map(String::as_str).collect::<Vec<_>>();
     #[cfg(not(target_family = "wasm"))]
     {
+        if let ["compat", rest @ ..] = args.as_slice() {
+            let baseline = match rest {
+                [] => None,
+                ["--against", file] if !file.starts_with('-') => Some(*file),
+                _ => return usage(),
+            };
+            return match compat::run(baseline.map(Path::new)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(d) => report(baseline.unwrap_or("compat"), "", d, json),
+            };
+        }
         if let ["abi", rest @ ..] = args.as_slice() {
             return match backend::abi(rest) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -402,7 +421,7 @@ fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
         eprintln!(
             "{}",
             json!({
-                "schemaVersion":1,"code":d.code,"severity":"error","message":d.message,
+                "schemaVersion":DIAGNOSTIC_SCHEMA,"code":d.code,"severity":"error","message":d.message,
                 "span":{"file":path,"startByte":d.span.start,"endByte":d.span.end},
                 "suggestedFixes":[]
             })

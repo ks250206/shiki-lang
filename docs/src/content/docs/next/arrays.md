@@ -3,10 +3,6 @@ title: 配列とイテレータ
 description: Array の値セマンティクスと map、filter、take、fold の遅延評価。
 ---
 
-:::note[次期版 · v0.2 開発中]
-`shiki doctor` で `Array` と `Iterator` の対応を確認してから試してください。
-:::
-
 ## 配列の作成と更新
 
 `Array[T]` は同じ型の値を並べたものです。添字は0から始まります。空の配列は `let xs: Array[Int] = []` のように要素型を指定できます。

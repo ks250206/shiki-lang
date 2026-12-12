@@ -7,7 +7,7 @@ mod parser;
 pub use link::{load, load_package};
 
 pub use lexer::{Kind, Token, lex};
-pub use parser::{parse, parse_expression, parse_file};
+pub use parser::{EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file};
 
 mod core_types;
 pub use core_types::*;

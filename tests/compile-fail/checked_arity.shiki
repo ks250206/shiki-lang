@@ -1,0 +1,2 @@
+// SHK-T002
+fn main() { let value = 42.checked_add() }

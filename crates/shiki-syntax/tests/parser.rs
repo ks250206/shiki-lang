@@ -67,3 +67,51 @@ fn bounds_tree_depth_across_parenthesized_chains() {
     let nested = format!("{}(){}", "if true { ".repeat(120), " }".repeat(120));
     assert!(parse(&format!("fn main() {{ {nested} }}")).is_err());
 }
+
+#[test]
+fn edition_line_endings_reserved_words_and_unicode() {
+    for word in RESERVED {
+        assert!(parse(&format!("fn {word}() {{}}")).is_err());
+        assert!(parse(&format!("fn {word}_() {{}}")).is_ok());
+    }
+    for sep in ["\n", "\r\n", "\r"] {
+        let input = format!("\u{feff}fn café() -> Int {{{sep}  1 +{sep}  2{sep}}}{sep}");
+        let program = parse(&input).unwrap();
+        assert_eq!(program.cst.text(&input), input);
+        let formatted = format_source(&input).unwrap();
+        assert!(!formatted.starts_with('\u{feff}'));
+        assert!(!formatted.contains('\r'));
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+        assert_eq!(parse(&formatted).unwrap().functions[0].name.text, "café");
+    }
+}
+
+#[test]
+fn edition_numeric_and_unicode_boundaries() {
+    for bad in [
+        "0b2",
+        "0x_1",
+        "3__4",
+        "1_e2",
+        "1e_9",
+        "1e400",
+        "9223372036854775808",
+        "-9223372036854775809",
+        r#"'\u{d800}'"#,
+        r#""\u{110000}""#,
+    ] {
+        let d = parse_expression(bad).unwrap_err();
+        assert_eq!(d.code, "SHK-L002", "{bad}");
+        assert!(bad.get(d.span.start..d.span.end).is_some());
+    }
+    for good in [
+        "0x7fff_ffff_ffff_ffff",
+        "-9223372036854775808i64",
+        "1.2e-3f64",
+        "0o77",
+        "0b1010",
+        r#"'\u{10ffff}'"#,
+    ] {
+        parse_expression(good).unwrap();
+    }
+}

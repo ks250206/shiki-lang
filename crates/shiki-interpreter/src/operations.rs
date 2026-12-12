@@ -4,6 +4,20 @@ use shiki_syntax::{Diagnostic, Literal, Span};
 use std::sync::Arc;
 
 const UNIT: Value = Value::Lit(Literal::Unit);
+fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagnostic> {
+    match value {
+        Some(v) => Value::variant("Some", vec![v], span),
+        None => Value::variant("None", vec![], span),
+    }
+}
+
+fn text_arg(args: &[Value]) -> &str {
+    let Value::Lit(Literal::String(s)) = &args[0] else {
+        unreachable!("checked String argument")
+    };
+    s
+}
+
 pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
@@ -47,14 +61,63 @@ pub(crate) trait Operations: Sized {
         Ok(match (&base, op) {
             (Value::Data(v), _) => v.method(op, &args, span)?,
             (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
+            (Value::Lit(Literal::Int(x)), op) => {
+                let y = args[0].integer();
+                let result = match op {
+                    "checked_add" => x.checked_add(y),
+                    "checked_sub" => x.checked_sub(y),
+                    "checked_mul" => x.checked_mul(y),
+                    "checked_div" => x.checked_div(y),
+                    "checked_rem" => x.checked_rem(y),
+                    _ => unreachable!("checked Int method"),
+                };
+                optional(result.map(|v| Value::Lit(Literal::Int(v))), span)?
+            }
+            (Value::Lit(Literal::String(s)), op) => match op {
+                "len" => Value::Lit(Literal::Int(s.chars().count() as i64)),
+                "byte_len" => Value::Lit(Literal::Int(s.len() as i64)),
+                "is_empty" => Value::Lit(Literal::Bool(s.is_empty())),
+                "get" => {
+                    let ch = usize::try_from(args[0].integer())
+                        .ok()
+                        .and_then(|i| s.chars().nth(i));
+                    optional(ch.map(|v| Value::Lit(Literal::Char(v))), span)?
+                }
+                "to_int" => optional(
+                    s.parse::<i64>().ok().map(|v| Value::Lit(Literal::Int(v))),
+                    span,
+                )?,
+                "contains" => Value::Lit(Literal::Bool(s.contains(text_arg(&args)))),
+                "starts_with" => Value::Lit(Literal::Bool(s.starts_with(text_arg(&args)))),
+                "ends_with" => Value::Lit(Literal::Bool(s.ends_with(text_arg(&args)))),
+                "trim" => Value::Lit(Literal::String(s.trim().into())),
+                "split" => Value::array(
+                    s.split(text_arg(&args))
+                        .map(|v| Value::Lit(Literal::String(v.into())))
+                        .collect(),
+                    span,
+                )?,
+                _ => unreachable!("checked String method"),
+            },
+            (Value::Variant(tag, fields, _), op) => {
+                let success = matches!(tag.as_str(), "Ok" | "Some");
+                match op {
+                    "is_some" | "is_ok" => Value::Lit(Literal::Bool(success)),
+                    "is_none" | "is_err" => Value::Lit(Literal::Bool(!success)),
+                    "unwrap_or" if success => fields[0].clone(),
+                    "unwrap_or" => args.pop().unwrap(),
+                    _ => unreachable!("checked variant method"),
+                }
+            }
+            (Value::Array(xs, _), "is_empty") => Value::Lit(Literal::Bool(xs.is_empty())),
+            (Value::Map(m, _), "is_empty") => Value::Lit(Literal::Bool(m.is_empty())),
+            (Value::Set(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
+            (Value::Array(xs, _), "first") => optional(xs.first().cloned(), span)?,
+            (Value::Array(xs, _), "last") => optional(xs.last().cloned(), span)?,
             (Value::Array(xs, _), "len") => Value::Lit(Literal::Int(xs.len() as i64)),
             (Value::Array(xs, _), "get") => {
                 let index = usize::try_from(args[0].integer()).ok();
-                if let Some(v) = index.and_then(|i| xs.get(i)) {
-                    Value::variant("Some", vec![v.clone()], span)?
-                } else {
-                    Value::variant("None", vec![], span)?
-                }
+                optional(index.and_then(|i| xs.get(i)).cloned(), span)?
             }
             (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
             (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),

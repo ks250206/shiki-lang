@@ -47,6 +47,17 @@ fn metadata(path: &Path, backend: &str) -> Fallible<serde_json::Value> {
     )
 }
 
+// The v0.9 development compiler introduced schema 1 with ABI 3.
+// An exact match is still the default, including for other prereleases.
+fn supported_compiler(version: &str) -> bool {
+    if ABI_VERSION == 3 && version == "0.9.0-dev" {
+        return true;
+    }
+    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    semver::Version::parse(version)
+        .is_ok_and(|v| v.major == current.major && v.pre.is_empty() && v <= current)
+}
+
 /// Compare a trusted build record without loading or executing the artifact.
 pub fn abi(args: &[&str]) -> Fallible<()> {
     let record = match args {
@@ -54,7 +65,7 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
             json!({"schemaVersion":1,"abiVersion":ABI_VERSION,"compilerVersion":env!("CARGO_PKG_VERSION"),
             "targets":{"native":HOST,"wasm":WASI},"wasmExports":["_start","shiki_abi_version"]})
         }
-        [artifact, "--metadata", path] => {
+        [artifact, "--metadata", path] | [artifact, "--metadata", path, "--compatible"] => {
             use std::io::Read;
             let file = fs::File::open(path).map_err(io)?;
             let info = file.metadata().map_err(io)?;
@@ -67,13 +78,23 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
                 Some(b @ ("native" | "wasm")) => b,
                 _ => return Err(err("expected native or wasm metadata")),
             };
-            let actual = metadata(Path::new(artifact), backend)?;
+            let mut actual = metadata(Path::new(artifact), backend)?;
+            if args.len() == 4
+                && let Some(version) = expected["compilerVersion"].as_str()
+                && supported_compiler(version)
+            {
+                actual["compilerVersion"] = json!(version);
+            }
             if actual != expected {
                 return Err(err("incompatible build metadata or SHA-256 mismatch"));
             }
             actual
         }
-        _ => return Err(err("expected shiki abi [artifact --metadata FILE]")),
+        _ => {
+            return Err(err(
+                "expected shiki abi [artifact --metadata FILE [--compatible]]",
+            ));
+        }
     };
     println!("{record}");
     Ok(())

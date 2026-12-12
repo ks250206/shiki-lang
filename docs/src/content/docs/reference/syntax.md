@@ -16,6 +16,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `enum Color { Red, Green, Blue }` | 列挙型 |
 | `@test` | [テスト関数の指定](../../guide/contracts/) |
 
+文字列の `len()` は Unicode スカラー値の数、`byte_len()` は UTF-8 のバイト数です。[文字列処理と安全な整数演算](../../guide/text/)と [Edition 2026 の互換性](../compatibility/)も参照してください。
+
 ## 開発版の文法
 
 | 書き方 | 用途 |

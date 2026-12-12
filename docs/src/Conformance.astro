@@ -1,0 +1,37 @@
+---
+import { existsSync, readFileSync } from 'node:fs'
+
+const file = 'public/conformance.json'
+const report = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null
+const repo = 'https://github.com/ks250206/shiki-lang'
+if (report && (report.status !== 'passed' || report.compatibility?.compatible !== true ||
+    ['interpreter', 'native', 'wasm'].some(target =>
+      report.oracle.observedSha256[target] !== report.oracle.expectedSha256))) {
+  throw new Error('Invalid conformance report')
+}
+---
+{report ? (
+  <section class="results not-content" aria-label="適合性試験の結果">
+    <header><strong>{report.compiler}</strong><span>試験通過</span></header>
+    <dl>
+      <div><dt>標準メソッド</dt><dd>{report.compatibility.methodsChecked} 件</dd></div>
+      <div><dt>各実行方式での照合</dt><dd>{report.oracle.valuesPerTarget} 件</dd></div>
+      <div><dt>異常終了の検査</dt><dd>{report.oracle.trapChecks} 件</dd></div>
+    </dl>
+    <footer>
+      <a href={import.meta.env.BASE_URL + 'conformance.json'}>試験報告 JSON</a>
+      {report.revision && <a href={repo + '/commit/' + report.revision}>{report.revision.slice(0, 7)}</a>}
+      {report.runId && <a href={repo + '/actions/runs/' + report.runId}>GitHub Actions ↗</a>}
+    </footer>
+  </section>
+) : <p>このビルドには試験報告が含まれていません。<a href="https://ks250206.github.io/shiki-lang/reference/compatibility/">公開版の結果を確認する</a></p>}
+<style>
+  .results { margin-block: 1.25rem; background:var(--paper); border:1px solid var(--line); border-radius:.65rem; padding:1rem 1.25rem; }
+  .results header, .results footer, .results dl {display:flex; align-items:center; flex-wrap:wrap; gap:.65rem 1.5rem;}
+  .results header {justify-content:space-between; font-size:1rem;}
+  .results header span {color:var(--sl-color-green-high);font-size:.86rem;}
+  .results dl {margin:1rem 0; padding:1rem 0; border-block:1px solid var(--line);justify-content:space-between;}
+  .results dt {font-size:.83rem;color:var(--muted);}
+  .results dd {font-size:1.35rem; margin:0; font-weight:650; color:var(--ink);}
+  .results footer {font-size:.87rem;}
+</style>

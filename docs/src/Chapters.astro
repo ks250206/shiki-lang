@@ -1,6 +1,7 @@
 ---
 const chapters = [
   ['基本文法', '値と型、式、演算子、関数の書き方', 'guide/values', 'M7 6 2 12l5 6m10-12 5 6-5 6M14 3l-4 18'],
+  ['文字列と数値', 'Unicode、数値変換、失敗を扱う', 'guide/text', 'M3 5h12M9 5v14M5 19h8M14 19l4-10 4 10M16 16h4'],
   ['データと分岐', '構造体と列挙型、パターンマッチ', 'guide/data', 'M12 3 2 8l10 5 10-5-10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5'],
   ['エラーと契約', 'Option、Result、事前条件とテスト', 'guide/errors', 'M12 2 3 6v5q0 7 9 11 9-4 9-11V6l-9-4ZM8 12l3 3 5-6'],
   ['静的検証', '不変条件、停止性、Z3 で反例を探す', 'guide/proof', 'M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 8h8M8 13l3 3 5-5'],
@@ -11,6 +12,7 @@ const chapters = [
   ['パッケージ', 'アプリの作成とローカル依存', 'next/packages', 'M3 7l9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5M12 12v10M8 5l9 5'],
   ['配布と再現', 'レジストリ、依存の固定、SBOM', 'guide/distribution', 'M4 11V5h16v6M4 16v3h16v-3M12 9v7m-3-3 3 3 3-3'],
   ['性能と互換性', '実行時間の測定と ABI の照合', 'guide/profile', 'M3 18a10 10 0 1 1 18 0M12 14l5-6M5 12h2M12 5v2M17 12h2'],
+  ['互換性と試験結果', 'Edition 2026 の仕様と移行手順', 'reference/compatibility', 'M4 4h16v16H4zM7 12l3 3 7-7'],
   ['コマンドと診断', 'CLI の使い方、エラーコードの一覧', 'reference/cli', 'M3 4h18v16H3zM7 9l3 3-3 3m6 0h4'],
 ]
 ---
@@ -25,5 +27,5 @@ const chapters = [
       </a>
     ))}
   </div>
-  <a class="next" href={import.meta.env.BASE_URL + 'next/collections/'}>次期版の文法　Map・Set と for ループを試す →</a>
+  <a class="next" href={import.meta.env.BASE_URL + 'next/collections/'}>Map・Set と for ループを試す →</a>
 </section>

@@ -11,6 +11,10 @@
 
 本書はこれまでの設計合意を統合し、未確定の詳細に実装開始用の既定案を与える。本文の MUST / SHALL は当該機能を提供する版における規範要件、SHOULD は推奨、MAY は任意、TBD は未確定を表す。コード例は新言語の提案構文であり、既存処理系での実行確認を意味しない。v0.1 から全機能を要求するものではない。実装状況は別途 capability manifest で公表し、未実装機能を成功したかのように扱わない。
 
+### Edition 2026
+
+v1.0 開発版の移植可能なコアには [規範文法と意味論](specification/edition-2026.md) と [標準 API の型一覧](specification/edition-2026.json) を適用する。本文の設計案と実装に差がある場合、対象範囲ではこの規定を優先する。[互換性方針とリリース条件](specification/0013-compatibility.md) に従い、[公開試験報告](https://ks250206.github.io/shiki-lang/reference/compatibility/) で検査したリビジョンを確認できる。
+
 ## 目次
 
 1. [目的・原則](#1-目的原則)
@@ -474,6 +478,8 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 ## 9. 標準ライブラリとAI
 
 ### 9.1 レイヤー
+
+Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
 
 core/prelude は小さく、OS 非依存。std は公式汎用機能、science/AI/SQL/GPU 等の重量級機能は同じ公式エコシステムの feature-gated packages に置ける。API の有無は target capability に基づく。下記名前空間は公開 API の目標であり、すべてが単一バイナリに組み込まれるという意味ではない。
 

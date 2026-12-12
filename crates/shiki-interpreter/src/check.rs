@@ -534,7 +534,7 @@ impl Checker<'_> {
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
-        use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
+        use Ty::{Array, Function, Int};
         let ty = self.expr(base)?;
         let method = match &ty {
             Ty::Named(record) => {
@@ -610,35 +610,11 @@ impl Checker<'_> {
                 vec![],
                 Ty::Numeric(Numeric::Tensor(*dt, vec![shape[1], shape[0]])),
             ),
-            (Array(_) | Map(..) | Set(_), "len") => (vec![], Int),
-            (Map(k, v), "insert") => (vec![*k.clone(), *v.clone()], ty.clone()),
-            (Map(k, _), "remove") | (Set(k), "remove" | "insert") => (vec![*k.clone()], ty.clone()),
-            (Map(k, _), "contains_key") | (Set(k), "contains") => (vec![*k.clone()], Bool),
-            (Map(k, v), "get") => (vec![*k.clone()], Ty::Option(v.clone())),
-            (Map(k, _), "keys") | (Set(k), "iter") => (vec![], Iterator(k.clone())),
-            (Map(_, v), "values") => (vec![], Iterator(v.clone())),
-            (Array(t), "get") => (vec![Int], Ty::Option(t.clone())),
-            (Array(t), "iter") => (vec![], Iterator(t.clone())),
-            (Iterator(t), "collect") => (vec![], Array(t.clone())),
-            (Iterator(t), "map") => {
-                let u = Box::new(self.inf.fresh());
-                (vec![Function(vec![*t.clone()], u.clone())], Iterator(u))
+            _ => {
+                let signature = crate::prelude::signature(&ty, &name.text, || self.inf.fresh())
+                    .ok_or_else(|| invalid(name.span, &name.text, &ty))?;
+                return self.apply(name, signature, args);
             }
-            (Iterator(t), "filter") => {
-                (vec![Function(vec![*t.clone()], Box::new(Bool))], ty.clone())
-            }
-            (Iterator(_), "take") => (vec![Int], ty.clone()),
-            (Iterator(t), "fold") => {
-                let acc = self.inf.fresh();
-                (
-                    vec![
-                        acc.clone(),
-                        Function(vec![acc.clone(), *t.clone()], Box::new(acc.clone())),
-                    ],
-                    acc,
-                )
-            }
-            _ => return Err(invalid(name.span, &name.text, &ty)),
         };
         self.apply(name, Function(params, Box::new(result)), args)
     }

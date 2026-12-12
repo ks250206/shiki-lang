@@ -1,6 +1,80 @@
 use super::*;
 use unicode_normalization::UnicodeNormalization;
 
+pub const EDITION: &str = "2026";
+pub const RESERVED: &[&str] = &[
+    "as",
+    "assert",
+    "assume",
+    "async",
+    "await",
+    "axiom",
+    "break",
+    "const",
+    "continue",
+    "decreases",
+    "effects",
+    "else",
+    "ensures",
+    "enum",
+    "false",
+    "fn",
+    "for",
+    "ghost",
+    "if",
+    "impl",
+    "import",
+    "in",
+    "invariant",
+    "lemma",
+    "let",
+    "loop",
+    "match",
+    "modifies",
+    "module",
+    "mut",
+    "newtype",
+    "null",
+    "pub",
+    "requires",
+    "return",
+    "struct",
+    "theorem",
+    "trait",
+    "true",
+    "type",
+    "where",
+    "while",
+];
+pub const EFFECTS: &[&str] = &[
+    "Async", "Clock", "Console", "Database", "LLM", "Network", "Process", "Unsafe",
+];
+
+// Keep the public precedence table and the Pratt parser in sync.
+macro_rules! operators {
+    ($($power:literal => $($op:literal)|+),+ $(,)?) => {
+        pub const OPERATORS: &[(&str,u8)] = &[$($(($op,$power),)+)+];
+        fn binding_power(op:&str)->Option<u8>{
+            match op { $($($op)|+ => Some($power),)+ _=>None }
+        }
+    }
+}
+operators! {
+    15 => "." | "?" | "[" | "(",
+    13 => "*" | "/" | "%",
+    12 => "+" | "-",
+    11 => "<<" | ">>",
+    10 => "&",
+    9 => "^",
+    8 => "|",
+    7 => "<" | "<=" | ">" | ">=",
+    6 => "==" | "!=",
+    5 => "&&",
+    4 => "||",
+    3 => "..<" | "..=",
+    2 => "|>",
+}
+
 pub fn parse(source: &str) -> Fallible<Program> {
     parse_file(source, 0)
 }
@@ -367,52 +441,7 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
     fn name(&mut self) -> Fallible<Name> {
-        if self.token().kind != Kind::Ident
-            || matches!(
-                self.text(),
-                "fn" | "module"
-                    | "pub"
-                    | "import"
-                    | "as"
-                    | "let"
-                    | "mut"
-                    | "if"
-                    | "else"
-                    | "while"
-                    | "loop"
-                    | "for"
-                    | "in"
-                    | "return"
-                    | "break"
-                    | "continue"
-                    | "match"
-                    | "struct"
-                    | "enum"
-                    | "true"
-                    | "false"
-                    | "assert"
-                    | "effects"
-                    | "requires"
-                    | "ensures"
-                    | "type"
-                    | "newtype"
-                    | "trait"
-                    | "impl"
-                    | "const"
-                    | "async"
-                    | "await"
-                    | "null"
-                    | "theorem"
-                    | "lemma"
-                    | "invariant"
-                    | "ghost"
-                    | "where"
-                    | "decreases"
-                    | "modifies"
-                    | "assume"
-                    | "axiom"
-            )
-        {
+        if self.token().kind != Kind::Ident || RESERVED.contains(&self.text()) {
             return self.error("expected identifier");
         }
         let text = self.text().nfc().collect();
@@ -579,18 +608,7 @@ impl<'a> Parser<'a> {
         if self.eat("effects") {
             self.open_block()?;
             for effect in self.members(Self::name)? {
-                if !matches!(
-                    effect.text.as_str(),
-                    "Console"
-                        | "Network"
-                        | "Process"
-                        | "Database"
-                        | "Unsafe"
-                        | "Async"
-                        | "Clock"
-                        | "LLM"
-                ) || !effects.insert(effect.text)
-                {
+                if !EFFECTS.contains(&effect.text.as_str()) || !effects.insert(effect.text) {
                     return Err(Diagnostic::new(
                         "SHK-E001",
                         effect.span,
@@ -936,22 +954,7 @@ impl<'a> Parser<'a> {
         let mut range = false;
         loop {
             let op = self.text();
-            let prec = match op {
-                "." | "?" | "[" | "(" => 15,
-                "*" | "/" | "%" => 13,
-                "+" | "-" => 12,
-                "<<" | ">>" => 11,
-                "&" => 10,
-                "^" => 9,
-                "|" => 8,
-                "<" | "<=" | ">" | ">=" => 7,
-                "==" | "!=" => 6,
-                "&&" => 5,
-                "||" => 4,
-                "..<" | "..=" => 3,
-                "|>" => 2,
-                _ => break,
-            };
+            let Some(prec) = binding_power(op) else { break };
             if prec < min {
                 break;
             }

@@ -3,7 +3,7 @@
 mod bundle;
 mod graph;
 use super::Project;
-pub use graph::{Options, open, resolve};
+pub use graph::{LOCK_SCHEMA, Options, open, resolve};
 use semver::Version;
 use semver::VersionReq;
 use std::{
@@ -93,8 +93,9 @@ pub fn scaffold(dir: &Path, init: bool, library: bool) -> Result<()> {
         fs::create_dir(&path).map_err(|e| error(dir, e))?;
     }
     let manifest = path.join(MANIFEST);
+    let edition = shiki_syntax::EDITION;
     let text = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n"
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n[dependencies]\n"
     );
     create_file(&manifest, &text)?;
     let src = path.join("src");
@@ -150,7 +151,7 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
         .ok_or_else(|| invalid("missing package.version"))?;
     Version::parse(version).map_err(|e| error(file, format!("invalid package.version: {e}")))?;
     if let Some(edition) = package.get("edition")
-        && edition.as_str() != Some("2026")
+        && edition.as_str() != Some(shiki_syntax::EDITION)
     {
         return Err(invalid("unsupported package.edition (expected 2026)"));
     }
