@@ -235,7 +235,12 @@ pub fn real_roots(p: Polynomial, low: F64, high: F64, samples: Int) -> Result[Ar
   if !(low.is_finite() && high.is_finite() && low < high) || samples < 2 || samples > 4096 {
     return Err("invalid real_roots search range")
   }
-  real_roots_depth(p, low, high, samples, 0)
+  // The residual thresholds are absolute, so scale the polynomial to a unit
+  // largest coefficient first: multiplying p by a constant keeps its roots.
+  let mut biggest = 0.0
+  for c in p.coeffs { biggest = biggest.max(c.abs()) }
+  if biggest == 0.0 { return Err("the zero polynomial has no isolated roots") }
+  real_roots_depth(p.scale(1.0 / biggest)?, low, high, samples, 0)
 }
 
 // Durand-Kerner simultaneous iteration returning all complex roots as `(re, im)` pairs.

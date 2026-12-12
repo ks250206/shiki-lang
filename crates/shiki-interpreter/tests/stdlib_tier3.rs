@@ -698,7 +698,11 @@ fn main() {
   assert m.terminal_states() == ["done", "orphan"]
   let diagram = m.to_mermaid()
   assert diagram.contains("stateDiagram-v2")
-  assert diagram.contains("idle --> running: start")
+  assert diagram.contains("state \"idle\" as s0")
+  assert diagram.contains("s0 --> s1: start")
+  // A generated id never collides with another state's own name.
+  let clash = fsm.machine("Wait Auth", ["Wait Auth", "s0"], [fsm.transition("Wait Auth", "go", "s0")]).unwrap()
+  assert clash.to_mermaid().contains("s0 --> s1: go")
 
   // Safe Mermaid aliasing for state names with spaces; newlines rejected.
   let spaced = fsm.machine(
@@ -777,6 +781,9 @@ import std.expr
 import std.schema
 import std.serde
 import std.color
+import std.polynomial
+import std.interp
+import std.mime
 import std.test
 
 fn chain(n: Int, op: String) -> String {
@@ -806,6 +813,28 @@ fn main() {
   assert test.approx_eq(v.r, 0.1276, 1e-4) && test.approx_eq(v.g, 0.5669, 1e-4) && test.approx_eq(v.b, 0.5506, 1e-4)
   let p = color.plasma(0.25).unwrap()
   assert test.approx_eq(p.r, 0.4949, 1e-4) && test.approx_eq(p.g, 0.0120, 1e-4)
+
+  // Integer bounds compare exactly beyond 2^53.
+  assert !schema.validate_json("{\"maximum\":9007199254740992}", "9007199254740993").unwrap().is_empty()
+  assert schema.validate_json("{\"exclusiveMinimum\":9007199254740992}", "9007199254740993").unwrap().is_empty()
+
+  // Scaling a polynomial does not change its roots.
+  let tiny = polynomial.from_coeffs([1e-13, 0.0, 1e-13]).unwrap()
+  assert polynomial.real_roots(tiny, -1.0, 1.0, 2).unwrap() == []
+  let scaled = polynomial.from_coeffs([-2e-12, 0.0, 1e-12]).unwrap()
+  let roots = polynomial.real_roots(scaled, -2.0, 2.0, 64).unwrap()
+  assert roots.len() == 2 && test.approx_eq(roots[1], 2.0.sqrt(), 1e-9)
+
+  // Bicubic interpolation keeps a linear field linear on a nonuniform grid.
+  let xs = [0.0, 1.0, 3.0, 4.0]
+  let g = interp.grid2d(xs, [0.0, 1.0, 2.0], xs.concat(xs).concat(xs)).unwrap()
+  assert test.approx_eq(g.eval_bicubic(1.5, 0.5).unwrap(), 1.5, 1e-12)
+  assert test.approx_eq(g.eval_bicubic(3.5, 2.0).unwrap(), 3.5, 1e-12)
+
+  // Accept ranges with parameters only match those parameters.
+  assert mime.negotiate("text/html;level=1", ["text/html;level=2"]).unwrap() == None
+  assert mime.negotiate("text/html;level=1, text/html;q=0.5", ["text/html;level=2", "text/html;level=1"]).unwrap() == Some("text/html;level=1")
+  assert mime.negotiate("text/plain;charset=UTF-8", ["text/plain; charset=utf-8"]).unwrap() == Some("text/plain; charset=utf-8")
 }
 "##,
     );

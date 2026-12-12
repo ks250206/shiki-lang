@@ -77,14 +77,6 @@ pub fn machine(initial: String, states: Array[String], transitions: Array[Transi
   Machine.try_from(initial, states, transitions)
 }
 
-fn is_mermaid_ident(s: String) -> Bool {
-  if s.is_empty() { return false }
-  for c in s.chars().collect() {
-    let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-    if !ok { return false }
-  }
-  true
-}
 
 fn state_index(states: Array[String], name: String) -> Int {
   for i in 0..<states.len() {
@@ -93,8 +85,10 @@ fn state_index(states: Array[String], name: String) -> Int {
   0
 }
 
+// Every state gets its index as its Mermaid id and its name as the label, so
+// a generated id can never collide with another state's own name.
 fn mermaid_id(states: Array[String], name: String) -> String {
-  if is_mermaid_ident(name) { name } else { "s" + state_index(states, name).to_string() }
+  "s" + state_index(states, name).to_string()
 }
 
 impl Machine {
@@ -188,11 +182,8 @@ impl Machine {
   pub fn to_mermaid(self: Self) -> String {
     let mut lines = ["stateDiagram-v2"]
     for s in self.states {
-      if !is_mermaid_ident(s) {
-        let alias = mermaid_id(self.states, s)
-        let safe = s.replace("\"", "'")
-        lines = lines.push("  state \"" + safe + "\" as " + alias)
-      }
+      let safe = s.replace("\"", "'")
+      lines = lines.push("  state \"" + safe + "\" as " + mermaid_id(self.states, s))
     }
     lines = lines.push("  [*] --> " + mermaid_id(self.states, self.initial))
     for t in self.transitions {

@@ -186,10 +186,21 @@ pub fn grid2d(xs: Array[F64], ys: Array[F64], zs: Array[F64]) -> Result[Grid2D, 
   Grid2D.try_from(xs, ys, zs)
 }
 
-fn catmull_rom(p0: F64, p1: F64, p2: F64, p3: F64, t: F64) -> F64 {
+// Cubic Hermite on [c[i], c[i + 1]] with finite-difference tangents taken
+// over the actual neighbor spacing (one-sided at the grid edges). On a
+// uniform grid this is Catmull-Rom; on a nonuniform grid a linear field stays
+// linear.
+fn hermite_at(c: Array[F64], v: Array[F64], i: Int, t: F64) -> F64 {
+  let n = c.len()
+  let h = c[i + 1] - c[i]
+  let slope = fn(k: Int) {
+    let lo = (k - 1).max(0)
+    let hi = (k + 1).min(n - 1)
+    (v[hi] - v[lo]) / (c[hi] - c[lo])
+  }
   let t2 = t * t
   let t3 = t2 * t
-  0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+  (2.0 * t3 - 3.0 * t2 + 1.0) * v[i] + (t3 - 2.0 * t2 + t) * h * slope(i) + (-2.0 * t3 + 3.0 * t2) * v[i + 1] + (t3 - t2) * h * slope(i + 1)
 }
 
 impl Grid2D {
@@ -212,24 +223,21 @@ impl Grid2D {
     let ix = find_interval(self.xs, x)?
     let iy = find_interval(self.ys, y)?
     let nx = self.xs.len()
-    let ny = self.ys.len()
     let tx = (x - self.xs[ix]) / (self.xs[ix + 1] - self.xs[ix])
     let ty = (y - self.ys[iy]) / (self.ys[iy + 1] - self.ys[iy])
-    let clamp_x = fn(k: Int) { k.max(0).min(nx - 1) }
-    let clamp_y = fn(k: Int) { k.max(0).min(ny - 1) }
-    let mut row_vals: Array[F64] = []
-    for dy in (-1)..=2 {
-      let ry = clamp_y(iy + dy)
-      let p0 = self.zs[ry * nx + clamp_x(ix - 1)]
-      let p1 = self.zs[ry * nx + clamp_x(ix)]
-      let p2 = self.zs[ry * nx + clamp_x(ix + 1)]
-      let p3 = self.zs[ry * nx + clamp_x(ix + 2)]
-      row_vals = row_vals.push(catmull_rom(p0, p1, p2, p3, tx))
-    }
-    Ok(catmull_rom(row_vals[0], row_vals[1], row_vals[2], row_vals[3], ty))
+    // Only the 4 x 4 neighborhood enters the tangents at the cell corners.
+    let x0 = (ix - 1).max(0)
+    let x1 = (ix + 2).min(nx - 1)
+    let y0 = (iy - 1).max(0)
+    let y1 = (iy + 2).min(self.ys.len() - 1)
+    let sub_xs = self.xs.slice(x0, x1 + 1).unwrap()
+    let sub_ys = self.ys.slice(y0, y1 + 1).unwrap()
+    let column = (y0..=y1).map(fn(r: Int) {
+      hermite_at(sub_xs, self.zs.slice(r * nx + x0, r * nx + x1 + 1).unwrap(), ix - x0, tx)
+    }).collect()
+    Ok(hermite_at(sub_ys, column, iy - y0, ty))
   }
 }
-
 // --- Chebyshev Polynomial Approximation on [a, b] ---
 
 pub struct Chebyshev {

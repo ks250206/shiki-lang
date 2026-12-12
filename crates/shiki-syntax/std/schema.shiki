@@ -78,6 +78,19 @@ fn as_number(v: serde.Value) -> Option[F64] {
   }
 }
 
+// Compare two JSON numbers: -1, 0 or 1. Two integers compare exactly, since
+// F64 cannot tell 2^53 from 2^53 + 1.
+fn compare_numbers(a: serde.Value, b: serde.Value) -> Option[Int] {
+  match (a, b) {
+    (serde.Int(x), serde.Int(y)) => Some(if x < y { -1 } else if x > y { 1 } else { 0 }),
+    _ => {
+      let x = as_number(a)?
+      let y = as_number(b)?
+      Some(if x < y { -1 } else if x > y { 1 } else { 0 })
+    },
+  }
+}
+
 fn as_nonneg_int(v: serde.Value, keyword: String) -> Result[Int, String] {
   match v {
     serde.Int(n) if n >= 0 => Ok(n),
@@ -239,28 +252,28 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
       match serde.get_field(schema, "minimum") {
         Some(v) => {
           let m = as_number(v).ok_or("minimum must be a number")?
-          if num < m { errs = push_err(errs, path, "number " + num.to_string() + " < minimum " + m.to_string()) }
+          if compare_numbers(instance, v).unwrap_or(0) < 0 { errs = push_err(errs, path, "number " + num.to_string() + " < minimum " + m.to_string()) }
         }
         None => (),
       }
       match serde.get_field(schema, "maximum") {
         Some(v) => {
           let m = as_number(v).ok_or("maximum must be a number")?
-          if num > m { errs = push_err(errs, path, "number " + num.to_string() + " > maximum " + m.to_string()) }
+          if compare_numbers(instance, v).unwrap_or(0) > 0 { errs = push_err(errs, path, "number " + num.to_string() + " > maximum " + m.to_string()) }
         }
         None => (),
       }
       match serde.get_field(schema, "exclusiveMinimum") {
         Some(v) => {
           let m = as_number(v).ok_or("exclusiveMinimum must be a number")?
-          if num <= m { errs = push_err(errs, path, "number " + num.to_string() + " <= exclusiveMinimum " + m.to_string()) }
+          if compare_numbers(instance, v).unwrap_or(0) <= 0 { errs = push_err(errs, path, "number " + num.to_string() + " <= exclusiveMinimum " + m.to_string()) }
         }
         None => (),
       }
       match serde.get_field(schema, "exclusiveMaximum") {
         Some(v) => {
           let m = as_number(v).ok_or("exclusiveMaximum must be a number")?
-          if num >= m { errs = push_err(errs, path, "number " + num.to_string() + " >= exclusiveMaximum " + m.to_string()) }
+          if compare_numbers(instance, v).unwrap_or(0) >= 0 { errs = push_err(errs, path, "number " + num.to_string() + " >= exclusiveMaximum " + m.to_string()) }
         }
         None => (),
       }

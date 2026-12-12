@@ -190,10 +190,36 @@ pub fn from_path(p: String) -> Option[String] {
   }
 }
 
+// RFC 9110 §12.5.1: a range with media-type parameters is more specific than
+// the bare type, and only matches representations carrying those parameters.
+// "q" is the weight, not a parameter of the range.
+fn range_params(pattern: MediaType) -> Array[(String, String)] {
+  let mut out: Array[(String, String)] = []
+  for pair in pattern.params {
+    if pair.0 != "q" { out = out.push(pair) }
+  }
+  out
+}
+
+fn param_values_equal(name: String, a: String, b: String) -> Bool {
+  if name == "charset" { a.to_lower() == b.to_lower() } else { a == b }
+}
+
+fn range_matches(cand: MediaType, pattern: MediaType) -> Bool {
+  if !cand.matches(pattern) { return false }
+  for pair in range_params(pattern) {
+    match cand.param(pair.0) {
+      Some(v) => { if !param_values_equal(pair.0, v, pair.1) { return false } },
+      None => return false,
+    }
+  }
+  true
+}
+
 fn specificity(pattern: MediaType) -> Int {
   if pattern.kind == "*" { return 0 }
   if pattern.subtype == "*" { return 1 }
-  2
+  if range_params(pattern).is_empty() { 2 } else { 3 }
 }
 
 fn parse_q_value(qs: String) -> Option[F64] {
@@ -248,7 +274,7 @@ pub fn negotiate(accept_header: String, supported: Array[String]) -> Result[Opti
     let mut cand_q = 0.0
     for r in ranges {
       let pat = r.0
-      if cand.matches(pat) {
+      if range_matches(cand, pat) {
         let sp = specificity(pat)
         if sp > cand_spec || (sp == cand_spec && r.1 > cand_q) {
           cand_spec = sp
