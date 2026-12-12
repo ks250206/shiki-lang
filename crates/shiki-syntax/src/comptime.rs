@@ -201,9 +201,13 @@ impl<'a> Validator<'a> {
 }
 
 impl Context {
+    pub fn contains(&self, name: &str) -> bool {
+        self.macros.contains_key(name)
+    }
+
     pub fn define(&mut self, signature: Prototype, body: &Expr) -> Fallible<()> {
         let name = &signature.name;
-        if self.macros.contains_key(&name.text) {
+        if self.contains(&name.text) {
             return Err(Diagnostic::new("SHK-N002", name.span, "duplicate macro"));
         }
         if !signature.effects.is_empty() {

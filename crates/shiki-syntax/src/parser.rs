@@ -102,11 +102,29 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     for token in &mut tokens {
         token.span.file = file;
     }
+    // Empty literals lack a field name and colon. Notice empty record
+    // declarations even when they follow their users. A record with
+    // fields must not take precedence over an empty cleanup block.
+    let mut contextual_records = std::collections::HashSet::new();
+    let mut words = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+        .map(|t| t.text(source));
+    while let Some(word) = words.next() {
+        if word == "struct"
+            && let Some(name @ ("comptime" | "defer" | "yield")) = words.next()
+            && words.any(|w| w == "{")
+            && words.find(|&w| !matches!(w, "," | ";")) == Some("}")
+        {
+            contextual_records.insert(name);
+        }
+    }
     let mut p = Parser {
         diagnostics,
         source,
         tokens,
         aliases: Default::default(),
+        contextual_records,
         meta: Default::default(),
         self_type: None,
         in_generator: false,
@@ -483,6 +501,7 @@ struct Parser<'a> {
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
     aliases: std::collections::HashSet<String>,
+    contextual_records: std::collections::HashSet<&'a str>,
     meta: comptime::Context,
     self_type: Option<(String, Vec<TypeParam>)>,
     in_generator: bool,
@@ -495,21 +514,45 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn keyword_block(&self) -> bool {
+        let mut rest = self.tokens[self.pos + 1..]
+            .iter()
+            .filter(|t| t.kind != Kind::Trivia);
+        if rest.next().is_none_or(|t| t.text(self.source) != "{") {
+            return false;
+        }
+        // A leading field name and colon can only start a record literal.
+        let first =
+            rest.find(|t| t.kind != Kind::Newline && !matches!(t.text(self.source), "," | ";"));
+        match first {
+            Some(t) if t.text(self.source) == "}" => !self.contextual_records.contains(self.text()),
+            Some(t) if t.kind == Kind::Ident => {
+                rest.next().is_none_or(|t| t.text(self.source) != ":")
+            }
+            _ => true,
+        }
+    }
+
     fn yield_statement(&self) -> bool {
         if !self.at("yield") {
             return false;
         }
         // Outside a generator preserve ordinary calls, indexing and uses
         // of "yield" as an identifier, but diagnose unambiguous yield forms.
-        let next = self.tokens[self.pos + 1..]
+        let mut rest = self.tokens[self.pos + 1..]
             .iter()
-            .find(|t| t.kind != Kind::Trivia)
-            .unwrap();
+            .filter(|t| t.kind != Kind::Trivia);
+        let next = rest.next().unwrap();
         match next.kind {
-            Kind::Symbol => {
-                matches!(next.text(self.source), "!" | "{")
-                    || self.in_generator && matches!(next.text(self.source), "(" | "[" | "?" | "-")
-            }
+            Kind::Symbol => match next.text(self.source) {
+                "{" => self.keyword_block(),
+                "!" => {
+                    !(self.meta.contains("yield")
+                        && rest.next().is_some_and(|t| t.text(self.source) == "("))
+                }
+                "(" | "[" | "?" | "-" => self.in_generator,
+                _ => false,
+            },
             Kind::Newline | Kind::Eof => false,
             _ => true,
         }
@@ -1287,7 +1330,7 @@ impl<'a> Parser<'a> {
                     }
                 } else if p.eat("assert") {
                     Statement::Assert(p.expr(0, true)?)
-                } else if p.at("defer") && p.next_text() == "{" || p.yield_statement() {
+                } else if (p.at("defer") && p.keyword_block()) || p.yield_statement() {
                     let keyword = p.bump();
                     let op = keyword.text(p.source);
                     let value = if op == "defer" {
@@ -1364,7 +1407,7 @@ impl<'a> Parser<'a> {
                 Var(hole)
             }
             "comptime"
-                if self.next_text() == "{"
+                if self.keyword_block()
                     && (allow_struct || !self.locals.iter().any(|n| n == "comptime")) =>
             {
                 self.bump();

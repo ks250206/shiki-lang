@@ -406,3 +406,50 @@ fn group_stop_is_shared_by_cleanup_and_an_inner_timeout_is_still_enforced() {
         }"#;
     assert_eq!(run(source), "Err(timeout)\nfinishing\n(1, ())\n");
 }
+
+#[test]
+fn marker_words_do_not_steal_record_literals_or_macro_calls() {
+    let src = r#"
+        struct comptime { n: Int }
+        struct defer { n: Int }
+        struct yield { n: Int }
+        macro yield(x: Int) -> Int { x + 2 }
+        fn ordinary(yield: Int) -> Int { yield + 1 }
+        fn m() -> Int { yield!(5) }
+        generator fn flags() -> Iterator[Bool] {
+            yield !false
+            yield { true }
+        }
+        fn main() effects { Console } {
+            yield { n: 1 };
+            defer { n: 1 };
+            defer {}
+            println(comptime { n: 1 }.n)
+            println({ yield { /* field */
+              n: 2 }.n })
+            println({ defer { n /* comment */ : 3 }.n })
+            println(comptime { let n = 3; n + 1 })
+            println(ordinary(4))
+            println(m())
+            println(flags().collect())
+            defer { println(8) }
+        }
+    "#;
+    let expected = "1\n2\n3\n4\n5\n7\n[true, true]\n8\n";
+    assert_eq!(run(src), expected);
+    let formatted = shiki_syntax::format_source(src).unwrap();
+    assert_eq!(run(&formatted), expected);
+    let (cst, errors) = shiki_syntax::parse_recovering(src, 0);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(cst.text(src), src);
+}
+
+#[test]
+fn empty_record_literals_can_precede_their_declarations() {
+    for word in ["comptime", "defer", "yield"] {
+        let src = format!(
+            "fn make() -> {word} {{ {word} {{}} }} struct {word} {{}} fn main() {{ make(); }}"
+        );
+        assert_eq!(run(&src), "");
+    }
+}
