@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.40.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[1.44.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {

@@ -83,6 +83,9 @@ jobs:
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '8.0.x'
       - name: Prepare binding consumers
         run: |
           rustup target add wasm32-unknown-unknown
@@ -92,8 +95,8 @@ jobs:
           echo "SHIKI_PYTHON=$RUNNER_TEMP/consumers/bin/python" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-audit typescript@5.9.3
           echo "$RUNNER_TEMP/ts/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Exercise JavaScript, TypeScript, WIT, components, DLPack and columnar files
-        run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 -- --ignored
+      - name: Exercise C#, JavaScript, TypeScript, WIT, components, DLPack and columnar files
+        run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 --test csharp -- --ignored
       - name: Exercise both web library formats in Chromium
         working-directory: docs
         run: |
@@ -213,7 +216,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-      - run: SHIKI_REQUIRE_GPU_F64=1 cargo test --locked --features gpu --test science -- --include-ignored
+      - run: SHIKI_REQUIRE_GPU_F64=1 cargo test --locked --features gpu --test science --test gpu_inference -- --include-ignored
       - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 
   core:
