@@ -1,0 +1,17 @@
+---
+title: 機能ごとの対応状況
+description: 利用できる範囲と検査コード、仕様書の計画を同じ一覧で確認します。
+---
+
+import Support from '../../../Support.astro'
+
+`shiki doctor` と日英の README で使っている対応表です。機能名から検査コードや仕様書を開けます。
+
+- **planned** は仕様書の計画と設計候補です。現行版では利用できません。
+- **experimental** は試験実装です。API や挙動が変わる可能性があります。
+- **partial** は受入条件の一部を満たしています。右端に残る課題を示します。
+- **supported** は記載の範囲で仕様を定め、正常系と境界値または異常系を検査し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
+
+版番号は開発の区切りを示します。§ は[言語仕様書](https://github.com/ks250206/shiki-lang/blob/main/SPECIFICATION.md)の章番号です。設計候補の採用や公開時期は未定です。
+
+<Support />

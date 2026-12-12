@@ -748,6 +748,8 @@ Rust fmt/clippy/test、適合性、compile-fail、wasm validation、backend matr
 
 バージョンは計画上のマイルストーンであり、リリース日や実装完了を保証しない。後の機能を考慮した IR と型の設計を早期に行うが、完成した最小の垂直スライスを維持する。
 
+開発版の各機能の範囲と受入条件は[対応表](README.ja.md#対応状況)で管理する。planned は未実装の設計項目、experimental は試験実装、partial は受入条件の一部を満たす実装、supported は記載範囲の仕様・正常系と異常系または境界値の試験・対象 CI が揃った実装とする。
+
 | 版 | 実装範囲 | 受入条件 |
 | --- | --- | --- |
 | 0.1 | Rust workspace、lexer/parser/CST、名前解決、基本型・局所推論、式、関数、struct/enum、match、Option/Result、値束縛、interpreter、CLI | hello、再帰、ADT を実行、型違反と非網羅 match を拒否、golden/compile-fail、基本的 GC 管理または循環のない安全な参照モデル |

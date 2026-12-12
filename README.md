@@ -121,13 +121,16 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The scope of each row follows [Edition 2026](specification/edition-2026.md) and the [design records](specification/). Select a feature to inspect its tests.
+The scope of each row follows [Edition 2026](specification/edition-2026.md) and the [design records](specification/). Select a feature for tests or design goals. The [guide](https://ks250206.github.io/shiki-lang/reference/status/) uses the same data.
 
+- `planned` identifies design goals and proposals unavailable in this build.
+- `experimental` identifies trial implementations whose APIs and behavior may change.
+- `partial` identifies implemented subsets with outstanding acceptance criteria.
 - `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
 - [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.18.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.18.0-dev.json) identify the exact binaries tested.
 
 <!-- capabilities:start -->
-| Feature | Status | Available scope | Verified behavior |
+| Feature | Status | Scope | Evidence or remaining work |
 | --- | --- | --- | --- |
 | [Frontend](crates/shiki-syntax/tests/parser.rs) | `supported` | Lossless UTF-8 CST, Unicode names, byte spans and diagnostic recovery | Preserve source and spans across multiple errors |
 | [Types](crates/shiki-interpreter/tests/precision.rs) | `supported` | Local inference, Int (I64), signed and unsigned widths from 8 to 128 bits, F16, BF16, F32 and F64 | Check integer limits, rounding and explicit conversions |
@@ -169,6 +172,32 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Async](crates/shiki-interpreter/tests/async.rs) | `supported` | Native interpreter await, scoped pairs, groups of 2–32 tasks, deadlines and cooperative cancellation | Check ordered results and cancellation on timeout and task failure |
 | [Host](crates/shiki-interpreter/tests/async.rs) | `supported` | Explicit policies for input, files, networking, typed JSON-RPC and SQLite results, processes, C and scalar WIT | Validate RPC payloads, SQL column names, types and access denial |
 | [Kernels](crates/shiki-cli/tests/science.rs) | `supported` | SSE2 or scalar CPU, optional wgpu add/subtract/multiply and forward/reverse matmul in F32 and device-dependent F64 | Check F64 precision and reject unsupported operations |
+| [JavaScript](SPECIFICATION.md) | `planned` | v1.19 ES modules, BigInt and source maps | Compare generated code with the interpreter |
+| [TypeScript](SPECIFICATION.md) | `planned` | v1.20 Declarations, JS imports and exports, promises and npm | Type-check and run a consumer of a generated package |
+| [Wasm interop](SPECIFICATION.md) | `planned` | v1.21 WIT, components and browser libraries | Instantiate artifacts and validate the value boundary |
+| [Type extensions](SPECIFICATION.md) | `planned` | v1.22 Type aliases, associated types and const generics | Check specialization and reject dimension mismatches |
+| [Synchronization](SPECIFICATION.md) | `planned` | v1.23 Channels, selection and synchronization primitives | Check transfer, waiting and cancellation |
+| [Web servers](SPECIFICATION.md) | `planned` | v1.24 HTTP serving, TLS, DNS and streams | Test loopback and denied destinations |
+| [System utilities](SPECIFICATION.md) | `planned` | v1.25 Regex, UUID, hashes, bytes and environment | Check reference vectors and permission denial |
+| [Precision arithmetic](SPECIFICATION.md) | `planned` | v1.26 BigInt, Rational, Decimal and intervals | Verify rounding and enclosing bounds |
+| [Dynamic arrays](SPECIFICATION.md) | `planned` | v1.27 Broadcasting, views and strides | Compare element values and reject invalid shapes |
+| [Tabular data](SPECIFICATION.md) | `planned` | v1.28 DataFrame, Series, Arrow and Parquet | Round-trip files with another implementation |
+| [Python and Rust](SPECIFICATION.md) | `planned` | v1.29 Generated bindings and DLPack | Run generated bindings and check tensor metadata |
+| [AI inference](SPECIFICATION.md) | `planned` | v1.30 Tokenizer, safetensors, attention and inference | Compare small-model results and reject invalid weights |
+| [Strict verification](SPECIFICATION.md) | `planned` | v1.31 Strict checks, certificates, dependent types and floating point | Check counterexamples and certificate changes |
+| [Developer tools](SPECIFICATION.md) | `planned` | v1.32 Lint, doc, bench, debug and editor operations | Test CLI reports and LSP requests |
+| [Control extensions](SPECIFICATION.md) | `planned` | §2 Generators, yield and defer | Specify unwinding and cleanup order |
+| [Metaprogramming](SPECIFICATION.md) | `planned` | §2 Compile-time evaluation and macros | Bound expansion and isolate compile-time effects |
+| [Tracing GC](SPECIFICATION.md) | `planned` | §5 Managed cycles across runtime and FFI | Specify roots, pinning and reclamation |
+| [Effect handlers](SPECIFICATION.md) | `planned` | §6 Polymorphic effects and handlers | Specify inference and handler scope |
+| [Thread safety](SPECIFICATION.md) | `planned` | §6 Send and Sync constraints | Check transfer and sharing across threads |
+| [Extended proof models](SPECIFICATION.md) | `planned` | §7 Recursive ADTs, independent SMT certificates and Lean correspondence | Prove the translation and validate proof terms |
+| [BigFloat](SPECIFICATION.md) | `planned` | §8 Explicit precision and rounding modes | Verify results against a high-precision reference |
+| [Signal data](SPECIFICATION.md) | `planned` | §8 Sample times, missing values and HDF5 | Specify alignment and format compatibility |
+| [Database transactions](SPECIFICATION.md) | `planned` | §9 External databases and transactions | Check rollback, timeouts and permissions |
+| [AI services](SPECIFICATION.md) | `planned` | §9 Embeddings, reranking, streaming and tool calls | Separate host permissions and validate incremental replies |
+| [Accelerated inference](SPECIFICATION.md) | `planned` | §9 Quantized weights and GPU inference | Measure deviation from CPU inference |
+| [C# bindings](SPECIFICATION.md) | `planned` | §10 Generated managed bindings | Specify ownership and run ABI checks |
 <!-- capabilities:end -->
 
 ## CLI

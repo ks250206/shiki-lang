@@ -59,13 +59,16 @@ cargo install --locked --path crates/shiki-cli
 
 ## 対応状況
 
-各項目の対象は [Edition 2026](specification/edition-2026.md) と[個別の設計記録](specification/)で定めます。機能名から検査コードを開けます。
+各項目の対象は [Edition 2026](specification/edition-2026.md) と[個別の設計記録](specification/)で定めます。[公式ガイドの対応表](https://ks250206.github.io/shiki-lang/reference/status/)にも同じ内容を掲載します。機能名から検査コードや計画の根拠を開けます。
 
+- `planned` は仕様書にある計画や設計候補です。現行版では利用できません。
+- `experimental` は試験実装です。API と挙動は変更されることがあります。
+- `partial` は要件の一部を満たし、未達の条件を表に記載した機能です。
 - `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
 - [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.18.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.18.0-dev.json) に対象のハッシュを記録しています。
 
 <!-- capabilities:start -->
-| 機能 | 状態 | 利用できる範囲 | 検証済みの内容 |
+| 機能 | 状態 | 対象範囲 | 検証内容または残る課題 |
 | --- | --- | --- | --- |
 | [構文解析](crates/shiki-syntax/tests/parser.rs) | `supported` | 無損失CST・Unicode識別子・バイト位置・構文エラーからの復帰 | 複数のエラー後も原文と位置を保持 |
 | [型](crates/shiki-interpreter/tests/precision.rs) | `supported` | 局所型推論・符号ありとなしの8〜128ビット整数・F16・BF16・F32・F64 | 整数の境界・丸め・明示的な変換を検査 |
@@ -107,6 +110,32 @@ cargo install --locked --path crates/shiki-cli
 | [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
 | [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | 引数・標準入出力・ファイル・通信・型付きRPCとSQLiteの結果・プロセス・C・WITの権限 | RPC応答・SQLの列名と型・権限拒否を検査 |
 | [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPUのSSE2とスカラー・GPUの加減乗と行列積の順伝播と逆伝播。F64は対応機器のみ | F64精度と未対応演算の拒否を検査 |
+| [JavaScript 出力](SPECIFICATION.md) | `planned` | v1.19 ES Modules・BigInt・ソースマップ | 生成コードを参照実行と照合 |
+| [TypeScript 連携](SPECIFICATION.md) | `planned` | v1.20 型宣言・双方向の JS 呼び出し・Promise・npm | 生成パッケージの利用側を型検査して実行 |
+| [Wasm 連携](SPECIFICATION.md) | `planned` | v1.21 WIT・コンポーネント・ブラウザ向けライブラリ | 成果物を読み込んで値の受け渡しを確認 |
+| [型の拡張](SPECIFICATION.md) | `planned` | v1.22 型エイリアス・関連型・定数ジェネリクス | 型の具体化と次元不一致の拒否を確認 |
+| [並行処理と同期](SPECIFICATION.md) | `planned` | v1.23 チャネル・select・同期プリミティブ | 転送・待機・取り消しを検査 |
+| [Web サーバー](SPECIFICATION.md) | `planned` | v1.24 HTTP サーバー・TLS・DNS・ストリーム | ループバックと接続拒否を検査 |
+| [汎用ライブラリ](SPECIFICATION.md) | `planned` | v1.25 正規表現・UUID・ハッシュ・バイト列・環境変数 | 既知の値と権限拒否を検査 |
+| [高精度数値計算](SPECIFICATION.md) | `planned` | v1.26 多倍長整数・有理数・十進数・区間演算 | 丸めと区間の包含を検査 |
+| [動的形状の配列](SPECIFICATION.md) | `planned` | v1.27 ブロードキャスト・ビュー・ストライド | 各要素と不正な形状の拒否を確認 |
+| [表形式のデータ](SPECIFICATION.md) | `planned` | v1.28 DataFrame・Series・Arrow・Parquet | 他の実装でファイルを往復 |
+| [Python・Rust 連携](SPECIFICATION.md) | `planned` | v1.29 バインディング生成と DLPack | 生成物を実行してテンソルの属性を検査 |
+| [AI 推論](SPECIFICATION.md) | `planned` | v1.30 トークン化・Safetensors・Attention・推論 | 小型モデルの結果と不正な重みの拒否を確認 |
+| [厳格な検証](SPECIFICATION.md) | `planned` | v1.31 strict・証明書・依存型・浮動小数点検証 | 反例と証明書の変更を検査 |
+| [開発ツールの拡張](SPECIFICATION.md) | `planned` | v1.32 lint・doc・bench・debug・エディター連携 | CLI の報告と LSP の要求を検査 |
+| [制御構文の拡張](SPECIFICATION.md) | `planned` | §2 ジェネレーター・yield・defer | 中断時の解放順を定義 |
+| [メタプログラミング](SPECIFICATION.md) | `planned` | §2 コンパイル時評価とマクロ | 展開の上限と副作用の隔離を定義 |
+| [汎用の循環参照回収](SPECIFICATION.md) | `planned` | §5 ランタイムと FFI をまたぐ循環参照 | ルート・固定・解放規則を定義 |
+| [エフェクトハンドラー](SPECIFICATION.md) | `planned` | §6 多相エフェクトとハンドラー | 推論とハンドラーの範囲を定義 |
+| [スレッド安全性](SPECIFICATION.md) | `planned` | §6 Send・Sync の制約 | スレッド間の移動と共有を検査 |
+| [証明モデルの拡張](SPECIFICATION.md) | `planned` | §7 再帰 ADT・SMT 証明項の独立検査・Lean 対応 | 変換の健全性と証明項を検査 |
+| [多倍長浮動小数点](SPECIFICATION.md) | `planned` | §8 精度と丸めモードの指定 | 高精度の参照値と照合 |
+| [信号と時系列](SPECIFICATION.md) | `planned` | §8 標本時刻・欠損値・HDF5 | 整列規則と形式互換性を定義 |
+| [データベースのトランザクション](SPECIFICATION.md) | `planned` | §9 外部 DB とトランザクション | ロールバック・時間切れ・権限を検査 |
+| [AI サービスの拡張](SPECIFICATION.md) | `planned` | §9 埋め込み・再順位付け・ストリーミング・ツール呼び出し | 権限を分離し逐次応答を検査 |
+| [推論の高速化](SPECIFICATION.md) | `planned` | §9 量子化した重みと GPU 推論 | CPU 推論との差を計測 |
+| [C# 連携](SPECIFICATION.md) | `planned` | §10 マネージドバインディング生成 | 所有権を定義して ABI を照合 |
 <!-- capabilities:end -->
 
 ## CLI とコード生成
