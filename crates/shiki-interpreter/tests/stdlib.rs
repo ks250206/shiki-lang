@@ -208,8 +208,19 @@ fn main() { assert run().unwrap_or(false) }
 #[test]
 fn standalone_lowering_and_effect_checks_are_explicit() {
     let program = shiki_syntax::parse("fn main() { let x = Toml.encode(1) }").unwrap();
+    let checked = check(&program).unwrap();
+    assert_eq!(checked.runtime_features(), ["formats"]);
+    let lowered = checked.lower().unwrap();
+    assert!(lowered.contains("standard::convert"));
+    assert!(!lowered.contains("use jiff") && !lowered.contains("use image"));
+    let plain = shiki_syntax::parse("fn main() {}").unwrap();
+    assert!(check(&plain).unwrap().runtime_features().is_empty());
+    let asynchronous = shiki_syntax::parse(
+        "async fn main() effects { Async, Clock } { let x = await Clock.now_millis() }",
+    )
+    .unwrap();
     assert_eq!(
-        check(&program).unwrap().lower().unwrap_err().code,
+        check(&asynchronous).unwrap().lower().unwrap_err().code,
         "SHK-B001"
     );
     let program = shiki_syntax::parse(
@@ -323,6 +334,67 @@ fn run() -> Result[Bool,String] {
   assert plot.panel(a,a,[one,two]).is_err()
   let narrow = plot.Axis { label:"x", low:1.5, high:2.5, intervals:2 }
   assert plot.panel(narrow,a,[one]).is_err()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn multivariate_models_check_columns_labels_and_shifted_probabilities() {
+    verify(
+        r#"
+import std.ml as ml
+fn run() -> Result[Bool,String] {
+  let x = [[-1.0,-1.0],[-1.0,1.0],[1.0,-1.0],[1.0,1.0]]
+  let y = [2.0,-4.0,6.0,0.0]
+  let m = ml.fit_linear(x,y,0.5,3)?
+  assert (ml.predict_linear(m,[2.0,3.0])? + 4.0).abs() < 1.0e-10
+  assert ml.predict_linear(m,[0.0]).is_err()
+  assert ml.fit_linear([[1.0],[2.0,3.0]],[1.0,2.0],0.1,3).is_err()
+  assert ml.fit_linear([[1.0],[1.0]],[1.0,2.0],0.1,3).is_err()
+  assert ml.fit_linear(x,y,(-1.0).sqrt(),2).is_err()
+  assert ml.fit_softmax(x,[0,1,2,-1],3,0.5,2).is_err()
+  assert ml.fit_softmax(x,[0,1,1,1],3,0.5,2).is_err()
+  let c = ml.fit_softmax(x,[0,1,2,2],3,0.5,10)?
+  assert ml.probabilities(c,[]).is_err()
+  assert ml.probabilities(c,[0.0,(-1.0).sqrt()]).is_err()
+  let p = ml.probabilities(c,[1.0e5,0.0])?
+  assert p[2] > 0.999 && (p[0]+p[1]+p[2]-1.0).abs() < 1.0e-12
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn regional_numbers_dates_currencies_and_fallback_plural_forms() {
+    verify(
+        r#"
+import std.i18n as tr
+import std.time as time
+fn run() -> Result[Bool,String] {
+  let fr = tr.locale("fr-FR")?
+  let de = tr.locale("de-DE")?
+  let es = tr.locale("es-ES")?
+  let ko = tr.locale("ko-KR")?
+  let zh = tr.locale("zh-CN")?
+  assert tr.currency(fr,12345.5,"EUR")? == "12\u{202f}345,50\u{a0}€"
+  assert tr.currency(de,-1234.5,"EUR")? == "-1.234,50\u{a0}€"
+  assert tr.number(es,-1234.5,1)? == "-1234,5"
+  assert tr.number(es,12345.5,1)? == "12.345,5"
+  assert tr.currency(ko,1200.0,"KRW")? == "₩1,200"
+  assert tr.currency(zh,10.0,"CNY")? == "CN¥10.00"
+  let t = time.parse("2024-02-29T20:00:00Z")?
+  assert tr.datetime(de,t,"UTC")?.starts_with("29.02.2024")
+  assert tr.datetime(ko,t,"Asia/Seoul")?.starts_with("2024년 03월 01일")
+  assert tr.datetime(zh,t,"Asia/Shanghai")?.starts_with("2024年03月01日")
+  let messages = [tr.Message {tag:"fr",key:"n",one:"un",other:"plusieurs"},tr.Message {tag:"de",key:"n",one:"eins",other:"mehrere"}]
+  assert tr.translate(messages,ko,fr,"n",0)? == "un"
+  assert tr.translate(messages,de,fr,"n",0)? == "mehrere"
+  assert tr.translate(messages,de,fr,"n",-1)? == "eins"
   Ok(true)
 }
 fn main() { assert run().unwrap_or(false) }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub struct Checked<'a> {
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) interpreter_only: Option<Span>,
+    pub(crate) runtime: std::collections::BTreeSet<&'static str>,
     pub proofs: Vec<crate::kernel::Judgment>,
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
@@ -92,7 +92,7 @@ fn infer_program<'a>(
 ) -> Fallible<Checked<'a>> {
     let proofs = crate::kernel::verify(program, None)?;
     let mut globals = Globals::collect(program, layout)?;
-    let mut interpreter_only = None;
+    let mut runtime = std::collections::BTreeSet::new();
     let mut codecs = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
@@ -123,7 +123,7 @@ fn infer_program<'a>(
             captures: &mut captures,
             comparisons: vec![],
             numeric_operands: vec![],
-            interpreter_only: &mut interpreter_only,
+            runtime: &mut runtime,
             codecs: vec![],
             keys: vec![],
             holes: vec![],
@@ -220,7 +220,7 @@ fn infer_program<'a>(
     globals.codecs = codecs;
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
-        interpreter_only,
+        runtime,
         proofs,
         globals,
         program,
@@ -239,7 +239,7 @@ struct Checker<'a> {
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
     numeric_operands: Vec<(Span, Ty)>,
-    interpreter_only: &'a mut Option<Span>,
+    runtime: &'a mut std::collections::BTreeSet<&'static str>,
     codecs: Vec<(Span, Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
@@ -533,7 +533,11 @@ impl Checker<'_> {
             return self.apply(name, ty, args);
         }
         if let Some((params, output)) = crate::standard::signature(&name.text) {
-            self.interpreter_only.get_or_insert(name.span);
+            self.runtime.insert(if name.text.starts_with("Calendar.") {
+                "calendar"
+            } else {
+                "raster"
+            });
             let result = Ty::Result(Box::new(output), Box::new(Ty::String));
             return self.apply(name, Ty::Function(params, Box::new(result)), args);
         }
@@ -545,7 +549,7 @@ impl Checker<'_> {
             )
         {
             if structured {
-                self.interpreter_only.get_or_insert(name.span);
+                self.runtime.insert("formats");
             }
             arity(name, 1, args.len())?;
             let data = self.inf.fresh();

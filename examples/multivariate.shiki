@@ -1,0 +1,22 @@
+import std.ml as ml
+
+fn evaluate() -> Result[(F64, Array[Int]), String] {
+  // y = 2x - 3z + 1. The four training points form a square.
+  let x = [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]
+  let model = ml.fit_linear(x, [2.0, -4.0, 6.0, 0.0], 0.5, 4)?
+  let value = ml.predict_linear(model, [2.0, 1.0])?
+  assert (value - 2.0).abs() < 1.0e-10
+
+  let train = [[-3.0, -2.0], [-2.0, -3.0], [2.0, -3.0], [3.0, -2.0], [-1.0, 3.0], [1.0, 3.0]]
+  let classifier = ml.fit_softmax(train, [0, 0, 1, 1, 2, 2], 3, 0.4, 20)?
+  let mut predictions: Array[Int] = []
+  for row in [[-4.0, -1.0], [4.0, -1.0], [0.0, 4.0]] {
+    predictions = predictions.push(ml.classify(classifier, row)?)
+  }
+  assert predictions == [0, 1, 2]
+  Ok((value, predictions))
+}
+
+fn main() effects { Console } {
+  println(evaluate())
+}

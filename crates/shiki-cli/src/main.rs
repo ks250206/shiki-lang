@@ -100,6 +100,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki lock [directory] [--registry DIR]
        shiki sbom [directory] [--offline]
        shiki profile [file.shiki|directory] [--policy FILE]
+       shiki runtime fetch
        shiki abi [artifact --metadata FILE [--compatible]]
        shiki compat [--against FILE] [--format json]
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
@@ -342,6 +343,12 @@ fn main() -> ExitCode {
             return match compat::run(baseline.map(Path::new)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(d) => report(baseline.unwrap_or("compat"), "", d, json),
+            };
+        }
+        if args == ["runtime", "fetch"] {
+            return match backend::fetch_runtime() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(d) => report("runtime", "", d, json),
             };
         }
         if let ["abi", rest @ ..] = args.as_slice() {

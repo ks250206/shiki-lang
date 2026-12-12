@@ -1,0 +1,30 @@
+# Embedded, isolated build manifest for pure dependency-backed operations.
+[workspace]
+
+[package]
+name = "shiki-program"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "program"
+path = "program.rs"
+
+[profile.dev]
+panic = "abort"
+debug = 0
+strip = "symbols"
+incremental = false
+
+[features]
+formats = ["dep:serde_json", "dep:toml", "dep:serde-saphyr"]
+calendar = ["dep:jiff"]
+raster = ["dep:image"]
+
+[dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"], optional = true }
+toml = { version = "1.1", optional = true }
+serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }

@@ -1,0 +1,29 @@
+import std.image as img
+import std.time as time
+import std.i18n as tr
+
+struct Settings { width: Int, zone: String }
+
+fn process() -> Result[String, String] {
+  let input: Result[Settings, String] = Toml.decode("width = 2\nzone = \"Asia/Tokyo\"\n")
+  let settings = input?
+  let saved = Yaml.encode(settings)?
+  let restored: Result[Settings, String] = Yaml.decode(saved)
+  assert restored? == settings
+  let invalid: Result[Settings, String] = Yaml.decode("width: wrong")
+  assert invalid.is_err()
+  let source = img.rgb(settings.width, 1, [255, 0, 0, 0, 255, 0])?
+  let png = img.png(source)?
+  let mono = img.gray(img.decode(png)?)?
+  assert mono.pixels == [54, 54, 54, 182, 182, 182]
+  let photo = img.decode(img.jpeg(source)?)?
+  assert photo.width == 2 && photo.height == 1
+  assert img.decode([1, 2, 3]).is_err()
+  let t = time.parse("2026-01-01T00:00:00Z")?
+  assert time.date("2025-02-29").is_err()
+  tr.datetime(tr.locale("ja-JP")?, t, settings.zone)
+}
+
+fn main() effects { Console } {
+  println(process())
+}
