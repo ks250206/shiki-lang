@@ -69,6 +69,20 @@ pub fn pseudo_voigt(x: F64, amplitude: F64, center: F64, fwhm: F64, eta: F64) ->
   Ok(eta * l + (1.0 - eta) * g)
 }
 
+// Gaussian-Lorentzian product GL(m) used in XPS fitting (CasaXPS GL(m) with
+// m = mix): amplitude * exp(-4 ln 2 (1 - mix) z^2) / (1 + 4 mix z^2), with
+// z = (x - center) / fwhm. mix = 0 is gaussian and mix = 1 is lorentzian; in
+// between the width at half height is slightly below fwhm.
+pub fn gl_product(x: F64, amplitude: F64, center: F64, fwhm: F64, mix: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 || mix < 0.0 || mix > 1.0 {
+    return Err("gl_product requires fwhm > 0 and mix in 0..=1")
+  }
+  let z = (x - center) / fwhm
+  let expo = -4.0 * math.ln2() * (1.0 - mix) * z * z
+  let g = if expo < -745.0 { 0.0 } else { expo.exp() }
+  Ok(amplitude * g / (1.0 + 4.0 * mix * z * z))
+}
+
 // Asymmetric Doniach-Sunjic line shape commonly used in metallic XPS.
 // fwhm is the FWHM of the underlying Lorentzian (lifetime broadening). With
 // alpha = 0 the result is lorentzian(x, amplitude, center, fwhm); a positive
