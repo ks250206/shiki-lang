@@ -5,7 +5,9 @@ const kinds = ['line', 'scatter', 'bar', 'histogram']
 const label = s => typeof s === 'string' && s.length <= 512
 const axis = a => a && label(a.label) && Number.isInteger(a.intervals) &&
   a.intervals >= 1 && a.intervals <= 12 && Number.isFinite(a.high - a.low) &&
-  Number.isFinite(a.low) && Number.isFinite(a.high) && a.low < a.high
+  Number.isFinite(a.low) && Number.isFinite(a.high) && a.low !== a.high
+// low maps to the left or bottom edge; low > high reverses the axis.
+const inside = (a, v) => v >= Math.min(a.low, a.high) && v <= Math.max(a.low, a.high)
 
 export function readPlot(text) {
   if (typeof text !== 'string' || text.length > 2097152 || !text.includes('"shiki_plot"')) return null
@@ -21,7 +23,7 @@ export function readPlot(text) {
         const log = p['log_' + k]
         if (log !== undefined && typeof log !== 'boolean') return null
         const a = p[k]
-        if (log && (!(a.low > 0) || Math.log(a.high) <= Math.log(a.low))) return null
+        if (log && (!(a.low > 0) || !(a.high > 0) || Math.log(a.high) === Math.log(a.low))) return null
       }
       let bins
       for (const s of p.series) {
@@ -30,17 +32,17 @@ export function readPlot(text) {
         for (const k of ['x','y']) {
           const unit = k + '_unit'
           if (!label(s[unit]) || s[unit] !== p.series[0][unit] ||
-              s[k].some(v => !Number.isFinite(v) || v < p[k].low || v > p[k].high)) return null
+              s[k].some(v => !Number.isFinite(v) || !inside(p[k], v))) return null
         }
         if (s.kind === 'histogram') {
           const e = s.edges
           if (!Array.isArray(e) || e.length !== s.x.length + 1 || e.length > 33 ||
-              e.some((v,i) => !Number.isFinite(v) || v < p.x.low || v > p.x.high ||
+              e.some((v,i) => !Number.isFinite(v) || !inside(p.x, v) ||
                   (i && v <= e[i-1]) || (bins && v !== bins[i])) ||
               (bins && e.length !== bins.length)) return null
           bins = e
         }
-        if (isBar(s) && (p.y.low > 0 || p.y.high < 0)) return null
+        if (isBar(s) && !inside(p.y, 0)) return null
       }
     }
     return f
@@ -167,7 +169,8 @@ export function renderPlot(parent, fig) {
             const start = hist ? px(s.edges[i]) : x-8
             const step = (hist ? px(s.edges[i+1])-start : 16) / group.length
             const left = start + group.indexOf(s)*step
-            point=svg(plot,'rect',{x:left,y:Math.min(y,py(0)),width:hist ? step : step-1,height:Math.max(1,Math.abs(y-py(0))),fill:c,rx:1})
+            const width = hist ? Math.abs(step) : step-1
+            point=svg(plot,'rect',{x:hist && step < 0 ? left+step : left,y:Math.min(y,py(0)),width,height:Math.max(1,Math.abs(y-py(0))),fill:c,rx:1})
           } else point=svg(plot,'circle',{cx:x,cy:y,r:s.kind==='line'?4:6,fill:c,stroke:'white','stroke-width':1.5})
           point.setAttribute('tabindex','0')
           point.setAttribute('aria-label',s.name+' '+format(v)+' / '+format(s.y[i]))

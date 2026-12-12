@@ -132,3 +132,34 @@ test('publication displays a physical page, styled uncertainty and math labels w
     await browser.close()
   }
 })
+
+test('reversed axes place low on the left and keep bins visible', async () => {
+  const panel = (low, high) => JSON.stringify({shiki_plot: 1, title: 'Co 2p', panels: [{
+    x: {label: 'Binding energy (eV)', low, high, intervals: 6},
+    y: {label: 'Intensity', low: 0, high: 10, intervals: 2},
+    series: [
+      {name: 'peaks', kind: 'scatter', x: [780, 795], y: [8, 4], x_unit: 'eV', y_unit: '', edges: []},
+      {name: 'bins', kind: 'histogram', x: [778, 790], y: [3, 5], x_unit: 'eV', y_unit: '', edges: [776, 780, 800]},
+    ],
+  }]})
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding: 'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  try {
+    const page = await browser.newPage()
+    const renderer = readFileSync('../crates/shiki-cli/src/plot.mjs', 'utf8')
+    await page.addScriptTag({type: 'module', content: renderer + '\nwindow.draw = s => renderPlot(document.body, readPlot(s)); window.check = readPlot'})
+    assert.notEqual(await page.evaluate(s => window.check(s), panel(805, 775)), null)
+    assert.equal(await page.evaluate(s => window.check(s), panel(805, 805)), null)
+    assert.equal(await page.evaluate(s => window.check(s), panel(790, 775)), null)
+    await page.evaluate(s => window.draw(s), panel(805, 775))
+    const [high, low] = await page.locator('circle').evaluateAll(nodes => nodes.map(n => +n.getAttribute('cx')))
+    // 780 eV lies right of 795 eV when binding energy decreases to the right.
+    assert.ok(high > low)
+    const widths = await page.locator('rect[rx="1"]').evaluateAll(nodes => nodes.map(n => +n.getAttribute('width')))
+    assert.equal(widths.length, 2)
+    assert.ok(widths.every(w => w > 0))
+  } finally {
+    await browser.close()
+  }
+})
