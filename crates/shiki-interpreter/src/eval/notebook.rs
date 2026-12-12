@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct Notebook {
     cache: HashMap<String, Cached>,
+    definitions: Vec<String>,
     modules: BTreeMap<String, String>,
 }
 
@@ -100,6 +101,23 @@ impl Notebook {
                 "notebooks support up to 128 function cells only",
             ));
         }
+        // Top-level type aliases and macros can alter a cell's value or
+        // result type without changing its text (including folded macros).
+        let definitions: Vec<_> = program
+            .cst
+            .children
+            .iter()
+            .filter_map(|item| {
+                if let Element::Node(node) = item
+                    && matches!(node.kind, "Macro" | "TypeAlias")
+                {
+                    Some(node.text(src))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let same_definitions = self.definitions == definitions;
         let count = program.functions.len();
         // Keep alias bindings in the cache key: "import b as m" can replace
         // "import a as m" without changing the text of m.calculate().
@@ -207,7 +225,8 @@ impl Notebook {
                 .map(|(alias, path)| (alias.clone(), path.clone()))
                 .collect::<BTreeMap<_, _>>();
             let cached = self.cache.get(&name).filter(|old| {
-                old.source == source
+                same_definitions
+                    && old.source == source
                     && old.aliases == aliases
                     && !aliases.values().any(|path| dirty.contains(path))
                     && deps.is_disjoint(&changed)
@@ -263,6 +282,7 @@ impl Notebook {
                 value: value.map(|v| v.to_string()),
             });
         }
+        self.definitions = definitions;
         self.modules = modules;
         self.cache = next;
         Ok(rows)

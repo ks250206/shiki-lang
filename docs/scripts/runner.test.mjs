@@ -14,6 +14,9 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('precision')}, 'None\n255\n[2, 4]\n'],
     [{[main]: source('standard')}, 'Ok(01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a)\n'],
     [{[main]: source('exact')}, 'Ok(340282366920938463463374607431768211456 0.333333 6.65)\n'],
+    [{[main]: source('generator')}, '[1, 4, 9, 16, 25]\nSome(1)\ndone\n'],
+    [{[main]: source('comptime')}, '40\n12\n9\n'],
+    [{[main]: source('effects')}, 'step 40\nstep 41\n42\n'],
     [{[main]: source('type_system')}, '[7, 16]\n[2, 1]\n'],
     [{[main]: source('ndarray')}, '[-1, 3]\n[3, 2]\n[13, 26, 12, 25, 11, 24]\n'],
     [{[main]: source('dataframe')}, '[Some(海), Some(山)]\n[Some(15), None]\n'],
@@ -282,4 +285,12 @@ test('Notebook tracks module edits and supports interactive figures', async () =
   assert.equal((await update(files)).cells[0].value, '8')
   const plot = await update({[main]: source('plot/notebook')})
   assert.equal(readPlot(plot.cells[0].value).title, '測定値の分布')
+})
+
+test('Notebook includes compile-time definitions in the cache key', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const update = await createNotebook(module)
+  const text = 'macro value(n: Int) -> Int { n + 3 }\nfn x() -> Int { comptime { value!(2) } }'
+  assert.equal((await update({[main]: text})).cells[0].value, '5')
+  assert.equal((await update({[main]: text.replace('+ 3', '+ 8')})).cells[0].value, '10')
 })

@@ -114,7 +114,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [証明カーネル](crates/shiki-cli/tests/kernel.rs) | `supported` | 自然数の等式・長さ付きベクトルと有限添字・タクティクス・公理追跡・証明項の再検査と消去 | 依存する引数の代入と不正な証明項の拒否を検査 |
 | [モデル検査](crates/shiki-cli/tests/kernel.rs) | `supported` | 有限グラフの到達可能性・デッドロック・AG・AF・AGAFと反例 | 3状態の全グラフで不動点計算の結果と照合 |
 | [開発支援](crates/shiki-cli/tests/assist.rs) | `supported` | 型付き穴・複数ファイルの変更案の一括検査・MCP・LSP参照検索と補完 | 古い依存先・不正な編集とリンク後の型違反を拒否 |
-| [ノートブック](crates/shiki-cli/tests/assist.rs) | `supported` | 関数セルとインポートの依存追跡・更新ごとのConsole承認 | 依存するセルだけを再計算し無関係なセルを再利用 |
+| [ノートブック](docs/scripts/runner.test.mjs) | `supported` | CLI・Playground のセル、依存関係とキャッシュ、グラフ、更新ごとの Console 承認 | 依存セルの再計算、結果の再利用と承認の取り消しを確認 |
 | [AI連携](crates/shiki-interpreter/tests/ai.rs) | `supported` | ローカルチャット・型からのJSON Schema生成と応答検査 | 構造化応答・重複キー・型違反を検査 |
 | [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
 | [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | 引数・標準入出力・ファイル・通信・型付きRPCとSQLiteの結果・プロセス・C・WITの権限 | RPC応答・SQLの列名と型・権限拒否を検査 |
@@ -133,11 +133,11 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [AI 推論](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 最長一致のトークン化・Safetensors・単一ヘッドの因果 Attention・CPU 推論 | 注意重み・推論結果・不正なモデルの拒否を検査 |
 | [厳格な検証](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 純粋な部分言語の strict・Z3 証明書の再検査・行列の証明・IEEE 754 倍精度 | 反例・軸の置換・証明書の改変を検査 |
 | [開発ツールの拡張](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 lint・API 文書・計測・デバッグ・パーサー検査・診断の解説・依存更新・LSP 拡張 | CLI の出力・ステップ実行・依存の更新とエディター操作を検査 |
-| [制御構文の拡張](SPECIFICATION.md) | `planned` | §2 ジェネレーター・yield・defer | 中断時の解放順を定義 |
-| [メタプログラミング](SPECIFICATION.md) | `planned` | §2 コンパイル時評価とマクロ | 展開の上限と副作用の隔離を定義 |
+| [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | v1.34 インタプリタの遅延ジェネレーター、yield、ブロックに対する defer | 再開、短絡、トラップ、中止時の後始末を検査 |
+| [メタプログラミング](crates/shiki-interpreter/tests/comptime.rs) | `supported` | v1.35 Int・Bool の停止制限付き comptime とファイル内の型付きマクロ | 変数の捕捉防止、引数の評価回数、算術と展開の上限を検査 |
 | [汎用の循環参照回収](SPECIFICATION.md) | `planned` | §5 ランタイムと FFI をまたぐ循環参照 | ルート・固定・解放規則を定義 |
-| [エフェクトハンドラー](SPECIFICATION.md) | `planned` | §6 多相エフェクトとハンドラー | 推論とハンドラーの範囲を定義 |
-| [スレッド安全性](SPECIFICATION.md) | `planned` | §6 Send・Sync の制約 | スレッド間の移動と共有を検査 |
+| [エフェクトハンドラー](crates/shiki-interpreter/tests/effects.rs) | `supported` | v1.36 コールバックの多相エフェクトと Console の捕捉・出力処理 | エフェクトの推論、入れ子のハンドラー、出力上限を検査 |
+| [スレッド安全性](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Send・Sync による並行タスクの引数と結果の検査 | 非公開フィールド、入れ子のタスク、総称制約と移動を検査 |
 | [証明モデルの拡張](SPECIFICATION.md) | `planned` | §7 再帰 ADT・SMT 証明項の独立検査・Lean 対応 | 変換の健全性と証明項を検査 |
 | [多倍長浮動小数点](SPECIFICATION.md) | `planned` | §8 精度と丸めモードの指定 | 高精度の参照値と照合 |
 | [信号と時系列](SPECIFICATION.md) | `planned` | §8 標本時刻・欠損値・HDF5 | 整列規則と形式互換性を定義 |
