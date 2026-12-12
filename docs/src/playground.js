@@ -26,9 +26,10 @@ const language = StreamLanguage.define({
     if (stream.eatSpace()) return null
     if (stream.match('//')) { stream.skipToEnd(); return 'comment' }
     if (stream.match(/^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)/)) return 'string'
-    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|generator|yield|defer|comptime|macro|fn|type|const|if|else|return|break|continue|while|match|let|mut|affine(?=\s+(?:struct|enum)\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effect(?=\s+[A-Z]\w*\s*\()|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
+    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|generator|yield|defer|comptime|macro|fn|type|const|if|else|return|break|continue|while|loop|match|let|mut|affine(?=\s+(?:struct|enum)\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effect(?=\s+[A-Z]\w*\s*\()|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
     if (stream.match(/^(?:true|false|result|self)\b|^@test/)) return 'atom'
     if (stream.match(/^(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)(?:[iu](?:8|16|32|64|128)|bf16|f(?:16|32|64))?/)) return 'number'
+    if (stream.match(/^(?:\*\*|[-+*\/%=|&<>!?^])/)) return 'operator'
     if (stream.match(/^[\p{ID_Start}_][\p{ID_Continue}]*/u)) {
       if (/^[A-Z]/.test(stream.current())) return 'typeName'
       return stream.peek() === '(' ? 'variableName.function' : 'variableName'
@@ -165,11 +166,12 @@ function display({code, stdout, stderr, cells, fatal}, mode) {
     return
   }
   if (!code) {
-    message('success', mode === 'run' ? '実行完了' : '型検査完了',
-      mode === 'check' ? '型エラーはありません。' : stdout || '出力はありません。')
     const figure = mode === 'run' && readPlot(stdout)
+    const text = (figure ? '' : stdout || '') + (stderr || '')
+    message('success', mode === 'run' ? '実行完了' : '型検査完了',
+      mode === 'check' ? '型エラーはありません。' : text || '出力はありません。')
     if (figure) {
-      output.hidden = true
+      output.hidden = !text
       renderPlot(byId('chart-output'),figure)
     }
     return

@@ -156,6 +156,10 @@ impl Ty {
             }
         })))
     }
+    pub(crate) fn ordered(&self) -> bool {
+        self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String)
+    }
+
     pub fn numeric(&self) -> bool {
         matches!(
             self,
@@ -377,6 +381,8 @@ pub struct Globals<'a> {
     pub operations: HashMap<String, (Span, Ty)>,
     pub functions: HashMap<String, Signature<'a>>,
     pub codecs: HashMap<Span, crate::codec::Shape>,
+    // Keep the typed identity even when a traversal yields no elements.
+    pub identities: HashMap<Span, Literal>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
     pub enums: HashMap<String, Vec<String>>,

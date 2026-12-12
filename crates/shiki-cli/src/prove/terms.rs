@@ -188,7 +188,13 @@ fn verify(
             continue;
         }
         let context = |reason: &str| format!("in {}: {reason}", f.name.text);
-        let vc = vc::generate(f, p, checked, options.strict, true).map_err(context)?;
+        let vc = vc::generate(f, p, checked, options.strict, true).map_err(|error| {
+            let s = error.span;
+            context(&format!(
+                "{} at file {} bytes {}..{}",
+                error.reason, s.file, s.start, s.end
+            ))
+        })?;
         let obligations = vc.obligations.len();
         let term = supplied
             .as_mut()

@@ -50,6 +50,17 @@ fn baseline_comparison_is_directional_and_fails_closed() {
         command(&["compat", "--against", path.to_str().unwrap()], exit)
     };
     let mut base = command(&["compat"], 0);
+    let mut older = base.clone();
+    assert_eq!(
+        older["operators"].as_object_mut().unwrap().remove("**"),
+        Some(json!(14))
+    );
+    assert_eq!(check(&older, 0)["compatible"], true);
+    older["operators"]["**"] = json!(13);
+    assert_eq!(check(&older, 1)["code"], "SHK-B003");
+    older["operators"]["**"] = json!(14);
+    older["operators"].as_object_mut().unwrap().remove("*");
+    assert_eq!(check(&older, 1)["code"], "SHK-B003");
     assert_eq!(check(&base, 0)["compatible"], true);
     base["methods"]
         .as_object_mut()

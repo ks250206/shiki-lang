@@ -126,7 +126,9 @@ pub fn check(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
     let limit = || Diagnostic::new("SHK-M003", span, "pattern coverage analysis limit exceeded");
     for arm in arms {
         let row = vec![cell(&arm.pattern)];
-        if !useful(globals, &rows, row.clone(), &mut budget, 0).ok_or_else(limit)? {
+        if !arm.implicit
+            && !useful(globals, &rows, row.clone(), &mut budget, 0).ok_or_else(limit)?
+        {
             return Err(Diagnostic::new(
                 "SHK-M002",
                 arm.pattern.span,

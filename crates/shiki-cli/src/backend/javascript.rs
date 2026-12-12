@@ -3,7 +3,7 @@
 mod bindings;
 mod lower;
 
-use super::{err, io, runtime_error};
+use super::{err, io, run_child};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use shiki_interpreter::Checked;
@@ -12,6 +12,7 @@ use std::{fs, path::Path, process::Command};
 
 const RUNTIME: &str = concat!(
     include_str!("javascript/runtime.mjs"),
+    include_str!("javascript/basics.mjs"),
     include_str!("javascript/science.mjs")
 );
 
@@ -118,6 +119,7 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
         r#"{}
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
+writeError = text => writeFileSync(2, text);
 try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
 "#,
         module.code
@@ -128,19 +130,7 @@ try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
     if let Some(path) = policy {
         node.args(["--policy", path]);
     }
-    let result = node
-        .arg("--")
-        .args(args)
-        .stdout(std::process::Stdio::inherit())
-        .output()
-        .map_err(|e| err(format!("cannot start js runner: {e}")))?;
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        return Err(
-            runtime_error(&stderr).unwrap_or_else(|| err(format!("js execution failed: {stderr}")))
-        );
-    }
-    Ok(())
+    run_child(node.arg("--").args(args), "js")
 }
 
 fn package_name(input: &Path) -> String {

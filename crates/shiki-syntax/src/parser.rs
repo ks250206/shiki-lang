@@ -71,6 +71,7 @@ macro_rules! operators {
 }
 operators! {
     15 => "." | "?" | "[" | "(",
+    14 => "**",
     13 => "*" | "/" | "%",
     12 => "+" | "-",
     11 => "<<" | ">>",
@@ -1620,9 +1621,15 @@ impl<'a> Parser<'a> {
                 }))
             }
             "if" => {
-                self.bump();
+                let keyword = self.bump().span;
+                let binding = self.let_condition()?;
                 let cond = self.expr(0, false)?;
+                let base = self.locals.len();
+                if let Some(pattern) = &binding {
+                    self.bind_pattern(pattern);
+                }
                 let yes = self.block()?;
+                self.locals.truncate(base);
                 let next = self.tokens[self.pos..]
                     .iter()
                     .find(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
@@ -1639,11 +1646,19 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                If(Box::new(cond), Box::new(yes), no)
+                if let Some(pattern) = binding {
+                    let fallback = no.map(|expr| *expr).unwrap_or(Expr {
+                        kind: Lit(Literal::Unit),
+                        span: keyword,
+                    });
+                    Self::let_match(cond, pattern, yes, fallback)
+                } else {
+                    If(Box::new(cond), Box::new(yes), no)
+                }
             }
             "break" => {
                 self.bump();
-                Break
+                Break(self.exit_value()?)
             }
             "continue" => {
                 self.bump();
@@ -1661,13 +1676,48 @@ impl<'a> Parser<'a> {
                 self.locals.truncate(base);
                 For(binding, Box::new(items), spec, Box::new(body))
             }
-            "while" => {
-                self.bump();
+            "loop" => {
+                let keyword = self.bump().span;
+                let mut spec = self.loop_spec()?;
+                spec.form = LoopForm::Loop;
                 While(
-                    Box::new(self.expr(0, false)?),
-                    self.loop_spec()?,
+                    Box::new(Expr {
+                        kind: Lit(Literal::Bool(true)),
+                        span: keyword,
+                    }),
+                    spec,
                     Box::new(self.block()?),
                 )
+            }
+            "while" => {
+                let keyword = self.bump().span;
+                let let_span = self.token().span;
+                let binding = self.let_condition()?;
+                let value = self.expr(0, false)?;
+                let mut spec = self.loop_spec()?;
+                if let Some(pattern) = binding {
+                    spec.form = LoopForm::WhileLet;
+                    let base = self.locals.len();
+                    self.bind_pattern(&pattern);
+                    let body = self.block()?;
+                    self.locals.truncate(base);
+                    let span = self.span(pattern.span.start);
+                    let fallback = Expr {
+                        kind: Break(None),
+                        span: let_span,
+                    };
+                    let choice = Self::let_match(value, pattern, body, fallback);
+                    While(
+                        Box::new(Expr {
+                            kind: Lit(Literal::Bool(true)),
+                            span: keyword,
+                        }),
+                        spec,
+                        Box::new(Expr { kind: choice, span }),
+                    )
+                } else {
+                    While(Box::new(value), spec, Box::new(self.block()?))
+                }
             }
             "match" => {
                 self.bump();
@@ -1686,6 +1736,7 @@ impl<'a> Parser<'a> {
                     let body = p.expr(0, true)?;
                     p.locals.truncate(base);
                     Ok(Arm {
+                        implicit: false,
                         pattern,
                         guard,
                         body,
@@ -1695,14 +1746,7 @@ impl<'a> Parser<'a> {
             }
             "return" => {
                 self.bump();
-                Return(
-                    if self.token().kind == Kind::Newline || matches!(self.text(), ";" | "}" | ",")
-                    {
-                        None
-                    } else {
-                        Some(Box::new(self.expr(0, true)?))
-                    },
-                )
+                Return(self.exit_value()?)
             }
             "(" => {
                 self.bump();
@@ -1732,7 +1776,7 @@ impl<'a> Parser<'a> {
             }
             "-" | "!" | "await" => {
                 let op = self.bump().text(self.source);
-                Unary(op.to_string(), Box::new(self.expr(14, allow_struct)?))
+                Unary(op.to_string(), Box::new(self.expr(15, allow_struct)?))
             }
             "Tensor" | "Quantity" if self.next_text() == "[" => {
                 let ty = self.numeric_type()?;
@@ -1878,7 +1922,13 @@ impl<'a> Parser<'a> {
                     op.into(),
                     Box::new(lhs),
                     Box::new(self.expr(
-                        if matches!(prec, 6 | 7) { 8 } else { prec + 1 },
+                        if op == "**" {
+                            prec
+                        } else if matches!(prec, 6 | 7) {
+                            8
+                        } else {
+                            prec + 1
+                        },
                         allow_struct,
                     )?),
                 ),
@@ -1890,6 +1940,49 @@ impl<'a> Parser<'a> {
             self.finish(mark, "Expression")?;
         }
         Ok(lhs)
+    }
+
+    fn exit_value(&mut self) -> Fallible<Option<Box<Expr>>> {
+        if matches!(self.token().kind, Kind::Newline | Kind::Eof)
+            || matches!(self.text(), ";" | "}" | "," | ")" | "]")
+        {
+            Ok(None)
+        } else {
+            Ok(Some(Box::new(self.expr(0, true)?)))
+        }
+    }
+
+    fn let_condition(&mut self) -> Fallible<Option<Pattern>> {
+        if !self.eat("let") {
+            return Ok(None);
+        }
+        let pattern = self.pattern()?;
+        self.expect("=")?;
+        Ok(Some(pattern))
+    }
+
+    fn let_match(value: Expr, pattern: Pattern, yes: Expr, no: Expr) -> ExprKind {
+        let fallback = Pattern {
+            span: no.span,
+            kind: PatKind::Wild,
+        };
+        ExprKind::Match(
+            Box::new(value),
+            vec![
+                Arm {
+                    implicit: false,
+                    pattern,
+                    guard: None,
+                    body: yes,
+                },
+                Arm {
+                    implicit: true,
+                    pattern: fallback,
+                    guard: None,
+                    body: no,
+                },
+            ],
+        )
     }
 
     fn bind_pattern(&mut self, pattern: &Pattern) {
@@ -1936,8 +2029,8 @@ impl<'a> Parser<'a> {
         // parser so field visibility, captures and source spans are preserved.
         if in_expression
             && self.at(".")
-            && matches!(self.next_text(), "MIN" | "MAX")
-            && Width::named(&name.text).is_some()
+            && ((matches!(self.next_text(), "MIN" | "MAX") && Width::named(&name.text).is_some())
+                || (name.text == "F64" && matches!(self.next_text(), "PI" | "E")))
             && self.locals.contains(&name.text)
         {
             return Ok(name);

@@ -1,0 +1,40 @@
+fn measured(n: Int) -> Option[Int] effects { Console } {
+  println(n)
+  if n > 0 { Some(n) } else { None }
+}
+
+fn main() effects { Console } {
+  let missing: Option[Int] = None
+  let good: Result[Int, String] = Ok(4)
+  let bad: Result[Int, String] = Err("bad")
+  let offset = 1
+  let next = Some(2).map(fn(x: Int) { x + offset })
+  println(next.and_then(fn(x: Int) { Some(x ** 2) }).unwrap())
+  println(next.filter(fn(x: Int) { x > 9 }))
+  println(missing.or_else(fn() { Some(7) }).expect("required"))
+  println(next.unwrap_or_else(fn() { 1 / 0 }))
+  println(missing.unwrap_or_else(fn() { 8 }))
+  println(good.map(fn(x: Int) { x ** 2 }).unwrap())
+  println(good.and_then(fn(x: Int) { Ok(x + 1) }).ok())
+  println(bad.map(fn(x: Int) { x / 0 }).err())
+  println(bad.unwrap_or_else(fn(e: String) { e.len() }))
+  println(good.expect("value"))
+  if let Some(v) = measured(3) { println(v) }
+  println(if let Ok(v) = bad { v } else if let Some(v) = next { v } else { 0 })
+  let mut i = 2
+  while let Some(n) = measured(i) {
+    i -= 1
+    if n == 2 { continue }
+    println(n)
+  }
+  let answer = loop {
+    defer { println("cleanup") }
+    let n = loop { break 2 ** 3 ** 2 }
+    break n + 1
+  }
+  println(answer)
+  println(2.0 ** 3.0)
+  println(2 ^ 3)
+  println((-2) ** 63)
+  println((-1) ** Int.MAX)
+}

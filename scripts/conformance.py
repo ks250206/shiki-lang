@@ -107,6 +107,76 @@ def check_backends(cli, work):
             "observedSha256": results, "trapChecks": 2 * len(TARGETS)}
 
 
+def scalar_text(cli, work):
+    """Exercise the portable scalar and text extensions, including JavaScript."""
+    source = work / "scalar-text.shiki"
+    source.write_text(r'''fn main() effects { Console } {
+  println([(-2.7).floor(), (-2.7).ceil(), (-2.7).trunc(), (-0.5).round(), 0.5.round()])
+  println([(-2.7).to_int(), Int.MAX.to_f64().to_int(), (1.0 / 0.0).to_int()])
+  println([(-2).pow(63), (-2).abs(), (-2).min(3), (-2).max(3)])
+  println([2.0.powi(-3), 9.0.pow(0.5), (-0.0).signum(), 4.0.hypot(3.0)])
+  let nan = (-1.0).sqrt()
+  println([nan.min(2.0), 1.0.max(nan), 3.0.clamp(0.0, 2.0)])
+  assert !nan.to_int().is_some() && !nan.signum().is_finite()
+  assert (1.0.atan2(-1.0) - F64.PI * 0.75).abs() < 1.0e-14
+  assert (1.0.atan().tan() - 1.0).abs() < 1.0e-14
+  assert (0.5.asin() + 0.5.acos() - F64.PI / 2.0).abs() < 1.0e-14
+  assert (1.0.sinh() + 1.0.cosh() - F64.E).abs() < 1.0e-14
+  assert 100.0.log10() == 2.0 && 8.0.log2() == 3.0
+  println("🍎式ABC".substring(1, 4))
+  println("🍎式ABC".find("A"))
+  println("🍎式".chars().collect())
+  println("🍎式".chars().rev().collect())
+  assert "a🚀".chars().map(fn(c: Char) { assert c != 'a'; c }).rev().first() == Some('🚀')
+  println([3, 5].iter().max().map(fn(v: Int) { v.min(4) ** 2 }).unwrap())
+  println("　a  b　".split_whitespace())
+  println("Straße".to_upper() + "É".to_lower())
+  println("🍎式".replace("", "|"))
+  println("a".repeat(2).pad_start(4, '🍎').pad_end(6, "式"))
+  println("".substring(0, 0))
+  println(format("{{v = {:8.2e}}} {}", 0.0125, true))
+  println([3.125.format("5.2"), 9.99.format(".1E"), 5.0e-324.format(".3e")])
+  let (_, captured) = Console.capture(fn() effects { Console } { eprintln("inside") })
+  print(captured)
+  eprintln("注意")
+}
+''', encoding="utf-8")
+    expected = """[-3, -2, -2, -1, 1]
+[Some(-2), None, None]
+[-9223372036854775808, 2, -2, 3]
+[0.125, 3, -1, 5]
+[2, 1, 2]
+Some(式AB)
+Some(2)
+[🍎, 式]
+[式, 🍎]
+16
+[a, b]
+STRASSEé
+|🍎|式|
+🍎🍎aa式式
+Some()
+{v =  1.25e-2} true
+[Some( 3.12), Some(1.0E1), Some(4.941e-324)]
+inside
+""".encode()
+    targets = [*TARGETS, "js"]
+    observed = {}
+    for target in targets:
+        result = run(cli, "run", source, "--target", target)
+        require(result.stdout == expected and result.stderr == "注意\n".encode(),
+                f"scalar/text output on {target}: {result.stdout!r}, {result.stderr!r}")
+        observed[target] = digest(result.stdout)
+    source.write_text('fn main() effects { Console } { eprintln("before"); println(Int.MIN.abs()) }')
+    for target in targets:
+        result = run(cli, "run", source, "--target", target, "--format=json", status=1)
+        line, _, diagnostic = result.stderr.partition(b"\n")
+        require(not result.stdout and line == b"before" and json.loads(diagnostic)["code"] == "SHK-R001",
+                f"stderr before checked overflow on {target}: {result.stderr!r}")
+    return {"expectedSha256": digest(expected), "observedSha256": observed,
+            "stderrAndTrapChecks": len(targets)}
+
+
 def fourier(cli, work):
     """Compare both directions to the definition, independent of butterfly order."""
     samples = [complex((i * 17) % 11 - 5, (i * 7) % 13 - 6) for i in range(32)]
@@ -290,6 +360,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         checks = check_backends(cli, work)
+        text_math = scalar_text(cli, work)
         fft = fourier(cli, work)
         linear = linear_systems(cli, work)
         grad = gradients(cli, work)
@@ -309,7 +380,7 @@ def main():
         "platform": platform.platform(), "python": platform.python_version(),
         "rustc": run("rustc", "--version").stdout.decode().strip(),
         "node": run("node", "--version").stdout.decode().strip(),
-        "compatibility": comparison, "oracle": checks, "fourier": fft,
+        "compatibility": comparison, "oracle": checks, "scalarText": text_math, "fourier": fft,
         "gradients": grad, "linearSystems": linear, "migration": migration,
         "developmentMigration": dev_migration, "developmentCompatibility": legacy,
     }

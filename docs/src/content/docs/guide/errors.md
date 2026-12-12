@@ -57,4 +57,38 @@ fn main() effects { Console } {
 division by zero
 ```
 
-`Option` と `Result` は暗黙変換されません。`None` に失敗理由を付けたいときは `match` で分岐し、自分で `Err` を作ります。実行時のゼロ除算や契約違反は `?` では捕捉できません。
+`Option` と `Result` は暗黙変換されません。`None` に失敗理由を付けたいときは `value.ok_or("missing")` と書けます。実行時のゼロ除算や契約違反は `?` では捕捉できません。
+
+## 成功した値をつなぐ
+
+`map` は成功時に中身を変換します。次の関数も `Option` や `Result` を返す場合は `and_then` でつなぐと、入れ子を避けられます。どちらも `None` や `Err` のときはコールバックを呼びません。
+
+```shiki
+fn main() effects { Console } {
+  let columns = ["21", "?"]
+  let count = columns.get(0).and_then(fn(s: String) { s.to_int() })
+  let valid = count.filter(fn(n: Int) { n > 0 })
+  println(valid.map(fn(n: Int) { n * 2 }))
+  let missing = columns.get(1).and_then(fn(s: String) { s.to_int() })
+  println(missing.or_else(fn() { Some(7) }))
+  println(missing.unwrap_or_else(fn() { 0 }))
+
+  let result: Result[Int, String] = missing.ok_or("unknown")
+  println(result.map(fn(n: Int) { n + 1 }).ok())
+  println(result.err())
+  println(result.unwrap_or_else(fn(reason: String) { reason.len() }))
+}
+```
+
+```text title="実行結果"
+Some(42)
+Some(7)
+0
+None
+Some(unknown)
+7
+```
+
+コールバックには純粋な関数を渡します。`Option.filter` は条件を満たす値だけを残します。判定に使った値を再び返すので、アフィン型には使えません。`Option.or_else` は欠損時に代わりの `Option` を計算します。`Result.ok()` は成功値、`Result.err()` は失敗理由を `Option` にします。
+
+`unwrap_or(default)` は常に `default` を評価します。`unwrap_or_else` なら欠損や失敗のときだけ代替値を計算します。`unwrap()` と `expect("説明")` は成功値を取り出します。欠損や失敗があると `SHK-R003` で実行を停止し、`expect` では指定した説明が表示されます。

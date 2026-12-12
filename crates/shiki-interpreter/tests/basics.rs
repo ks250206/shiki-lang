@@ -1,0 +1,153 @@
+use shiki_interpreter::check;
+use shiki_syntax::{Fallible, parse};
+
+fn program(src: &str) -> Fallible<String> {
+    let module = parse(src)?;
+    let mut out = vec![];
+    check(&module)?.run(&mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+fn run(body: &str) -> Fallible<String> {
+    program(&format!("fn main() effects {{ Console }} {{\n{body}\n}}"))
+}
+
+#[test]
+fn floating_rounding_nearest_ties_away_and_fallible_truncation() {
+    run(r#"
+      assert (-2.7).floor() == -3.0 && (-2.7).ceil() == -2.0
+      assert (-2.7).trunc() == -2.0 && (-2.7).to_int() == Some(-2)
+      assert 0.5.round() == 1.0 && (-0.5).round() == -1.0
+      assert 2.5.round() == 3.0 && (-2.5).round() == -3.0
+      assert 0.49999999999999994.round() == 0.0
+      assert (-0.1).round().signum() == -1.0 && 0.0.signum() == 1.0
+      assert Int.MIN.to_f64().to_int() == Some(Int.MIN)
+      assert Int.MAX.to_f64().to_int() == None
+      assert (-1.0e25).to_int() == None
+      let nan=(-1.0).sqrt()
+      let inf=1.0/0.0
+      assert nan.to_int().is_none() && inf.to_int().is_none()
+      assert nan.min(2.0)==2.0 && 0.0.max(nan)==0.0
+      assert !nan.clamp(-1.0,1.0).is_finite()
+      assert inf.clamp(0.0,1.0)==1.0
+      assert !nan.signum().is_finite()
+      assert (-0.0).max(0.0).signum()== -1.0
+    "#)
+    .unwrap();
+}
+
+#[test]
+fn scalar_math_handles_boundaries_and_large_exponents() {
+    run(r#"
+      assert (-5).abs()==5 && Int.MIN.min(1)==Int.MIN && Int.MAX.max(-1)==Int.MAX
+      assert (-2).pow(63)==Int.MIN && 0.pow(0)==1
+      assert (-1).pow(Int.MAX)== -1 && 0.pow(Int.MAX)==0
+      assert 2.0.powi(-3)==0.125 && (-1.0).powi(Int.MIN)==1.0
+      assert (-1.0).powi(Int.MAX)== -1.0
+      assert 9.0.pow(0.5)==3.0
+      assert !(-1.0).pow(0.5).is_finite()
+      assert 3.0.hypot(4.0)==5.0 && 1.0e300.hypot(1.0e300).is_finite()
+      assert 1024.0.log2()==10.0 && 100.0.log10()==2.0
+      assert (F64.E.ln()-1.0).abs()<1.0e-14
+      assert (1.0.atan2(-1.0)-3.0*F64.PI/4.0).abs()<1.0e-14
+      assert (1.0.atan().tan()-1.0).abs()<1.0e-14
+      assert (0.5.asin()+0.5.acos()-F64.PI/2.0).abs()<1.0e-14
+      assert (1.0.cosh()+1.0.sinh()-F64.E).abs()<1.0e-14
+      assert !2.0.asin().is_finite()
+      assert 1.0.grad(fn(x:F64){2.0.pow(x)}).is_err()
+    "#)
+    .unwrap();
+}
+
+#[test]
+fn string_indices_padding_and_replacements_count_unicode_scalars() {
+    run(r#"
+       let s="式🍎á"
+       assert s.chars().collect()==['式','🍎','a','́']
+       assert s.chars().skip(1).take(1).collect()==['🍎']
+       assert s.substring(1,3)==Some("🍎a")
+       assert s.substring(4,4)==Some("")
+       assert s.substring(-1,1).is_none() && s.substring(2,1).is_none()
+       assert s.substring(0,Int.MAX).is_none()
+       assert s.find("á")==Some(2) && s.find("🍎")==Some(1) && s.find("x")==None
+       assert "".find("")==Some(0) && "".substring(0,0)==Some("")
+       assert "".chars().count()==0 && "".split_whitespace().len()==0
+       assert "".replace("","!")== "!" && "a🍎".replace("","|")=="|a|🍎|"
+       assert "aaa".replace("aa","$&")=="$&a"
+       assert "Straße".to_upper()=="STRASSE" && "ÉCOLE".to_lower()=="école"
+       assert "　a  b　式 ".split_whitespace()==["a","b","式"]
+       assert "食".repeat(0)=="" && "🍎".repeat(2)=="🍎🍎"
+       assert "🍎".pad_start(3,'式')=="式式🍎"
+       assert "🍎".pad_end(4,"αβ")=="🍎αβα"
+       assert "食".pad_end(4,"")=="食" && "食".pad_start(0,"a")=="食"
+    "#)
+    .unwrap();
+}
+
+#[test]
+fn formatting_is_ties_to_even_and_console_handlers_intercept_stderr() {
+    let output = run(r#"
+       assert format("{{}}")=="{}"
+       assert format("{{{} = {:8.2e}}}", "v", 0.0125)=="{v =  1.25e-2}"
+       assert format("{:3}: {} {:5.2f} {}", "式", true, 3.125, '🍎')=="  式: true  3.12 🍎"
+       assert (-0.0).format(".2e")==Some("-0.00e0")
+       assert 9.99.format(".1E")==Some("1.0E1")
+       assert 0.125.format(".2")==Some("0.12")
+       assert 5.0e-324.format(".3e")==Some("4.941e-324")
+       assert 1.0e300.format(".3e")==Some("1.000e300")
+       assert 42.format("4")==Some("  42")
+       assert 1.0.format(".19").is_none() && 1.0.format("-2").is_none()
+       assert 1.0.format("1048577").is_none() && (1.0/0.0).format("8").is_none()
+       let (_, text)=Console.capture(fn() effects { Console } { print("a"); eprintln("b") })
+       print(text)
+    "#)
+    .unwrap();
+    assert_eq!(output, "ab\n");
+    let source = r#"
+        fn format(x:Int)->Int{x+1}
+        fn eprintln(x:Int)->Int{x+1}
+        fn main(){assert eprintln(format(1))==3}
+    "#;
+    program(source).unwrap();
+}
+
+#[test]
+fn failures_have_checked_diagnostics() {
+    for (expr, code) in [
+        ("Int.MIN.abs()", "SHK-R001"),
+        ("2.pow(63)", "SHK-R001"),
+        ("Int.MIN.pow(2)", "SHK-R001"),
+        ("2.pow(-1)", "SHK-R007"),
+        ("0.0.clamp(2.0,1.0)", "SHK-R007"),
+        ("0.0.clamp((-1.0).sqrt(),1.0)", "SHK-R007"),
+        (r#""x".repeat(-1)"#, "SHK-R007"),
+        (r#""x".repeat(Int.MAX)"#, "SHK-R007"),
+        (r#""🍎".repeat(262145)"#, "SHK-R007"),
+        (r#""".pad_end(1048577,"a")"#, "SHK-R007"),
+        (r#"format("{")"#, "SHK-R007"),
+        (r#"format("{}",1,2)"#, "SHK-R007"),
+        (r#"format("{:.1}",true)"#, "SHK-R007"),
+        (r#"format("{}",[1])"#, "SHK-T001"),
+        ("format()", "SHK-T002"),
+        ("1.0.pow(2)", "SHK-T001"),
+        (r#""a".pad_end(2,0)"#, "SHK-T001"),
+        ("eprintln(1)", "SHK-E001"),
+    ] {
+        let src = format!("fn main() {{ let x={expr} }}");
+        assert_eq!(program(&src).unwrap_err().code, code, "{expr}");
+    }
+}
+
+#[test]
+fn constants_leave_local_record_fields_accessible() {
+    program(
+        r#"
+        struct Inputs { PI: Int, E: Int }
+        fn main() {
+          assert F64.PI > 3.0 && F64.E > 2.0
+          let F64 = Inputs { PI: 1, E: 2 }
+          assert F64.PI + F64.E == 3
+        }
+    "#,
+    )
+    .unwrap();
+}

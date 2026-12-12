@@ -71,7 +71,7 @@ true
 | 削除 | `remove(key)` | `remove(item)` |
 | 存在の検査 | `contains_key(key)` | `contains(item)` |
 | 件数 | `len()` | `len()` |
-| イテレータ | `keys()`、`values()` | `iter()` |
+| イテレータ | `keys()`、`values()`、`entries()` | `iter()` |
 
 キーと集合の要素には [固定幅整数](../../guide/values/)（`Int` を含む）、`Bool`、`Char`、`String` が使えます。`Map` の値には配列や構造体も指定できます。
 
@@ -96,6 +96,21 @@ fn main() effects { Console } {
 4
 ```
 
-`for` は開始時に走査対象を一度だけ評価します。配列・集合では要素を、辞書ではキーを取り出します。値だけ使う場合は `for v in counts.values()` と書きます。辞書と集合の走査順には依存しないでください。
+`for` は開始時に走査対象を一度だけ評価します。配列・集合では要素を、辞書ではキーを取り出します。値だけ使う場合は `for v in counts.values()` と書きます。キーと値を同時に使う場合は `entries()` を呼びます。キーの昇順で組を受け取れます。
+
+```shiki
+fn main() effects { Console } {
+  let counts: Map[String, Int] = Map.new()
+  let totals = counts.insert("Na", 3).insert("Li", 1)
+  for (name, n) in totals.entries() {
+    println((name, n))
+  }
+}
+```
+
+```text title="実行結果"
+(Li, 1)
+(Na, 3)
+```
 
 ループ変数は本体の中だけで使えます。すべての要素に一致するパターンが必要です。`Option` の配列から `Some` だけを処理する場合は、ループ内で [match](../../guide/match/) を使います。

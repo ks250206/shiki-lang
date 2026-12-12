@@ -449,6 +449,20 @@ impl Lower<'_> {
             let bits = width(Some(&Ty::Fixed(target)));
             return Ok(format!("convertInteger({v}, {bits}, {})", site(span)));
         }
+        if let Some(Ty::Iterator(item)) = ty
+            && matches!(op, "sum" | "product")
+        {
+            let bits = width(Some(item));
+            let dtype = match **item {
+                Ty::Narrow(dt) => format!("{dt:?}"),
+                _ => "F64".to_owned(),
+            };
+            return Ok(format!(
+                "reduceNumbers($ctx, {v}, {}, {bits}, '{dtype}', {})",
+                quote(op),
+                site(span)
+            ));
+        }
         let bits = width(ty);
         match op {
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
@@ -461,12 +475,21 @@ impl Lower<'_> {
             | "skip_while" | "any" | "all" | "find_map" | "count" | "position" | "filter_map"
             | "find" | "reduce" | "try_fold" | "sorted" | "lines" | "join_path" | "parent"
             | "file_name" | "to_fixed" | "starts_with" | "ends_with" | "unwrap_or" | "is_none"
-            | "is_some" | "is_ok" | "is_err" | "ok_or" | "map_err" | "stop_gradient"
-            | "coordinates" => Ok(format!(
-                "method($ctx, {v}, {}, [{args}], {bits}, {})",
-                quote(op),
-                site(span)
-            )),
+            | "and_then" | "or_else" | "unwrap" | "expect" | "unwrap_or_else" | "ok" | "err"
+            | "is_some" | "is_ok" | "is_err" | "ok_or" | "map_err" | "stop_gradient" | "floor"
+            | "ceil" | "round" | "trunc" | "min" | "max" | "clamp" | "pow" | "powi" | "tan"
+            | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "log10" | "log2" | "hypot"
+            | "signum" | "replace" | "to_lower" | "to_upper" | "chars" | "substring"
+            | "split_whitespace" | "repeat" | "pad_start" | "pad_end" | "format"
+            | "coordinates" | "sort_by" | "sort_by_key" | "index_of" | "dedup" | "unique"
+            | "windows" | "chunks" | "concat" | "extend" | "reverse" | "entries" | "nth"
+            | "min_by_key" | "max_by_key" | "rev" | "chain" | "flat_map" | "step_by" => {
+                Ok(format!(
+                    "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                    quote(op),
+                    site(span)
+                ))
+            }
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
         }
     }
@@ -502,6 +525,10 @@ impl Lower<'_> {
                     .or_else(|| self.reference(name))
                 {
                     id
+                } else if name == "F64.PI" {
+                    return Ok("Math.PI".into());
+                } else if name == "F64.E" {
+                    return Ok("Math.E".into());
                 } else if matches!(name, "Int.MAX" | "I64.MAX") {
                     return Ok(format!("{}n", i64::MAX));
                 } else if matches!(name, "Int.MIN" | "I64.MIN") {
@@ -536,6 +563,8 @@ impl Lower<'_> {
                         "Console.capture" | "Console.handle" => {
                             format!("withConsole($ctx, {pos}, {a})")
                         }
+                        "format" => format!("formatValues([{a}],{pos})"),
+                        "eprintln" => format!("echo($ctx,{a},true,{pos},true)"),
                         "print" | "println" => {
                             format!("echo($ctx, {a}, {}, {pos})", name == "println")
                         }
@@ -746,8 +775,13 @@ impl Lower<'_> {
                     .line(s, format!("$result = {value}; break $exit;"));
                 return Ok("undefined".into());
             }
-            Break | Continue => {
-                let target = if matches!(e.kind, Break) {
+            Break(_) | Continue => {
+                if let Break(Some(value)) = &e.kind {
+                    let output = self.expr(value)?;
+                    self.module
+                        .line(s, format!("out{} = {output};", self.current_loop));
+                }
+                let target = if matches!(e.kind, Break(_)) {
                     "loop"
                 } else {
                     "step"
@@ -759,6 +793,9 @@ impl Lower<'_> {
             While(cond, spec, body) => {
                 let id = self.fresh();
                 self.guards(&spec.invariants, "invariant")?;
+                if spec.form == LoopForm::Loop {
+                    self.module.line(s, format!("let out{id};"));
+                }
                 self.module.line(s, format!("loop{id}: while (true) {{"));
                 let check = self.expr(cond)?;
                 self.module.line(s, format!("if (!{check}) break;"));
@@ -782,7 +819,11 @@ impl Lower<'_> {
                     );
                 }
                 self.module.line(s, "}");
-                return Ok("undefined".into());
+                return Ok(if spec.form == LoopForm::Loop {
+                    format!("out{id}")
+                } else {
+                    "undefined".into()
+                });
             }
             For(pat, items, spec, body) => {
                 let id = self.fresh();

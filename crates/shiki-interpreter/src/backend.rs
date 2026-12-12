@@ -131,8 +131,10 @@ impl Checked<'_> {
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
             ("value", include_str!("value.rs")),
+            ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
+            ("basics", include_str!("basics.rs")),
             ("science", include_str!("science.rs")),
             ("tensor", include_str!("tensor.rs")),
             ("graph", include_str!("graph.rs")),
@@ -558,6 +560,8 @@ impl Lower<'_> {
             Lit(l) => lit(l),
             Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
             Var(n) => match n.text.as_str() {
+                "F64.PI" => lit(&Literal::Float(std::f64::consts::PI)),
+                "F64.E" => lit(&Literal::Float(std::f64::consts::E)),
                 "Int.MIN" | "I64.MIN" => lit(&Literal::Int(i64::MIN)),
                 "Int.MAX" | "I64.MAX" => lit(&Literal::Int(i64::MAX)),
                 id if let Some(x) = self.checked.globals.fixed_limit(id) => {
@@ -591,7 +595,9 @@ impl Lower<'_> {
                     "Console.capture" | "Console.handle" => {
                         format!("with_console({args},d,{s:?})?")
                     }
-                    "print" | "println" => format!("echo({args},{},d,{s:?})?", id == "println"),
+                    "print" | "println" => {
+                        format!("echo({args},{},false,d,{s:?})?", id == "println")
+                    }
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }
@@ -600,6 +606,8 @@ impl Lower<'_> {
                     _ if self.reference(id) => {
                         format!("call({id:?},{args},d+1)?")
                     }
+                    "format" => format!("basics::format(&{args},{s:?})?"),
+                    "eprintln" => format!("echo({args},true,true,d,{s:?})?"),
                     _ => format!("V::variant({:?},{args},{s:?})?", tag(id)),
                 }
             }
@@ -646,7 +654,11 @@ impl Lower<'_> {
                 "method({},{:?},{},d,{s:?})?",
                 self.expr(v),
                 n.text,
-                self.args(a)
+                if let Some(identity) = self.checked.globals.identities.get(&n.span) {
+                    format!("vec![{}]", lit(identity))
+                } else {
+                    self.args(a)
+                }
             ),
             Struct(n, fields) | Validated(n, fields) => {
                 let fs = fields
@@ -703,7 +715,10 @@ impl Lower<'_> {
                 self.expr(y),
                 self.opt(n.as_deref())
             ),
-            Break => "{return Err(Flow::Break);UNIT}".into(),
+            Break(v) => format!(
+                "{{return Err(Flow::Break({}));UNIT}}",
+                self.opt(v.as_deref())
+            ),
             Continue => "{return Err(Flow::Continue);UNIT}".into(),
             While(c, spec, b) => {
                 let mut inv = String::new();
@@ -720,6 +735,11 @@ impl Lower<'_> {
                 let body = self.expr(b);
                 let body = self.region(&body);
                 let check = self.checkpoint(s);
+                if spec.form == LoopForm::Loop {
+                    return format!(
+                        "{{{inv}loop{{{check}{before}match {body}{{Err(Flow::Break(value))=>break value,Ok(_)|Err(Flow::Continue)=>{{}},Err(e)=>return Err(e)}}{inv}{after}}}}}"
+                    );
+                }
                 format!(
                     "{{{inv}while ({condition}).truth(){{{check}{before}if stop({body})?{{break;}}{inv}{after}}} UNIT}}"
                 )

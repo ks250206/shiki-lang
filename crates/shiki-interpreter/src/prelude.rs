@@ -6,24 +6,41 @@ use shiki_syntax::{Dtype, Numeric, Width};
 
 pub const METHODS: &[&str] = &[
     "abs",
+    "acos",
     "add_bias",
     "all",
+    "and_then",
     "any",
+    "asin",
+    "atan",
+    "atan2",
     "byte_len",
+    "ceil",
+    "chain",
+    "chars",
     "checked_add",
     "checked_div",
     "checked_mul",
     "checked_rem",
     "checked_sub",
+    "chunks",
+    "clamp",
     "collect",
+    "concat",
     "contains",
-    "coordinates",
     "contains_key",
+    "coordinates",
     "cos",
+    "cosh",
     "count",
+    "dedup",
     "ends_with",
+    "entries",
     "enumerate",
+    "err",
     "exp",
+    "expect",
+    "extend",
     "fft",
     "file_name",
     "filter",
@@ -31,11 +48,16 @@ pub const METHODS: &[&str] = &[
     "find",
     "find_map",
     "first",
+    "flat_map",
+    "floor",
     "fold",
+    "format",
     "get",
     "grad",
     "hvp",
+    "hypot",
     "ifft",
+    "index_of",
     "insert",
     "is_empty",
     "is_err",
@@ -51,29 +73,57 @@ pub const METHODS: &[&str] = &[
     "len",
     "lines",
     "ln",
+    "log10",
+    "log2",
     "map",
     "map_err",
+    "max",
+    "max_by_key",
+    "min",
+    "min_by_key",
+    "nth",
+    "ok",
     "ok_or",
+    "or_else",
+    "pad_end",
+    "pad_start",
     "parent",
     "position",
+    "pow",
+    "powi",
+    "product",
     "push",
+    "reachable",
     "reduce",
     "relu",
     "remove",
+    "repeat",
+    "replace",
+    "rev",
+    "reverse",
+    "round",
     "saturating_add",
     "second_derivative",
+    "signum",
     "sin",
+    "sinh",
     "skip",
     "skip_while",
     "slice",
-    "reachable",
+    "sort_by",
+    "sort_by_key",
     "sorted",
     "split",
+    "split_whitespace",
     "sqrt",
     "starts_with",
+    "step_by",
     "stop_gradient",
+    "substring",
+    "sum",
     "take",
     "take_while",
+    "tan",
     "tanh",
     "to_bf16",
     "to_f16",
@@ -81,23 +131,30 @@ pub const METHODS: &[&str] = &[
     "to_f64",
     "to_f64_round",
     "to_fixed",
-    "to_i8",
+    "to_i128",
     "to_i16",
     "to_i32",
-    "to_i128",
+    "to_i8",
     "to_int",
     "to_int_round",
+    "to_lower",
     "to_string",
-    "to_u8",
+    "to_u128",
     "to_u16",
     "to_u32",
     "to_u64",
-    "to_u128",
+    "to_u8",
+    "to_upper",
     "trim",
+    "trunc",
     "try_fold",
+    "unique",
+    "unwrap",
     "unwrap_or",
+    "unwrap_or_else",
     "value_and_grad",
     "values",
+    "windows",
     "wrapping_add",
     "zip",
 ];
@@ -105,6 +162,9 @@ pub const METHODS: &[&str] = &[
 pub fn signatures() -> std::collections::BTreeMap<String, String> {
     let param = |s: &str| Box::new(Ty::Param(s.into()));
     let mut api = std::collections::BTreeMap::new();
+    for constant in ["F64.PI", "F64.E"] {
+        api.insert(constant.into(), "F64".into());
+    }
     let widths = || {
         Width::ALL
             .iter()
@@ -187,6 +247,12 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         .into_iter()
         .chain(widths())
     {
+        let iter = Iterator(Box::new(element.clone()));
+        for op in ["min", "max", "sum", "product"] {
+            if let Some(method) = signature(&iter, op, |_| unreachable!()) {
+                api.insert(format!("{iter}.{op}"), method.to_string());
+            }
+        }
         let array = Array(Box::new(element));
         api.insert(
             format!("{array}.sorted"),
@@ -255,6 +321,26 @@ pub(crate) fn factorization(a: &Ty, name: &str) -> Option<Ty> {
 
 pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) -> Option<Ty> {
     let (params, result) = match (ty, name) {
+        (Int, "abs") => (vec![], Int),
+        (Int, "min" | "max" | "pow") => (vec![Int], Int),
+        (Ty::F64, "to_int") => (vec![], Ty::Option(Box::new(Int))),
+        (
+            Ty::F64,
+            "floor" | "ceil" | "round" | "trunc" | "tan" | "asin" | "acos" | "atan" | "sinh"
+            | "cosh" | "log2" | "log10" | "signum",
+        ) => (vec![], Ty::F64),
+        (Ty::F64, "min" | "max" | "pow" | "atan2" | "hypot") => (vec![Ty::F64], Ty::F64),
+        (Ty::F64, "clamp") => (vec![Ty::F64, Ty::F64], Ty::F64),
+        (Ty::F64, "powi") => (vec![Int], Ty::F64),
+        (Int | Ty::F64, "format") => (vec![Ty::String], Ty::Option(Box::new(Ty::String))),
+        (Ty::String, "to_upper" | "to_lower") => (vec![], Ty::String),
+        (Ty::String, "chars") => (vec![], Iterator(Box::new(Ty::Char))),
+        (Ty::String, "split_whitespace") => (vec![], Array(Box::new(Ty::String))),
+        (Ty::String, "replace") => (vec![Ty::String, Ty::String], Ty::String),
+        (Ty::String, "substring") => (vec![Int, Int], Ty::Option(Box::new(Ty::String))),
+        (Ty::String, "repeat") => (vec![Int], Ty::String),
+        (Ty::String, "pad_start" | "pad_end") => (vec![Int, Ty::String], Ty::String),
+        (Ty::String, "find") => (vec![Ty::String], Ty::Option(Box::new(Int))),
         (Int, "to_f64_round") => (vec![Ty::String], Ty::F64),
         (Ty::F64, "to_int_round") => (vec![Ty::String], Int),
         (Ty::String, "lines") => (vec![], Array(Box::new(Ty::String))),
@@ -340,6 +426,34 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             (vec![], Ty::Result(Box::new(output), Box::new(Ty::String)))
         }
         (Array(t), "join") if **t == Ty::String => (vec![Ty::String], Ty::String),
+        (Ty::Option(t) | Ty::Result(t, _), "map" | "and_then") => {
+            let output = Box::new(fresh("U"));
+            let container = match ty {
+                Ty::Result(_, err) => Ty::Result(output.clone(), err.clone()),
+                _ => Ty::Option(output.clone()),
+            };
+            let callback_result = if name == "and_then" {
+                Box::new(container.clone())
+            } else {
+                output
+            };
+            (
+                vec![Ty::pure_fn(vec![*t.clone()], callback_result)],
+                container,
+            )
+        }
+        (Ty::Option(t), "filter") => (
+            vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))],
+            ty.clone(),
+        ),
+        (Ty::Option(_), "or_else") => (vec![Ty::pure_fn(vec![], Box::new(ty.clone()))], ty.clone()),
+        (Ty::Option(t), "unwrap_or_else") => (vec![Ty::pure_fn(vec![], t.clone())], *t.clone()),
+        (Ty::Result(t, err), "unwrap_or_else") => {
+            (vec![Ty::pure_fn(vec![*err.clone()], t.clone())], *t.clone())
+        }
+        (Ty::Result(t, _), "ok") | (Ty::Result(_, t), "err") => (vec![], Ty::Option(t.clone())),
+        (Ty::Option(t) | Ty::Result(t, _), "unwrap") => (vec![], *t.clone()),
+        (Ty::Option(t) | Ty::Result(t, _), "expect") => (vec![Ty::String], *t.clone()),
         (Ty::Option(t), "ok_or") => {
             let error = fresh("U");
             (vec![error.clone()], Ty::Result(t.clone(), Box::new(error)))
@@ -369,9 +483,25 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String | Array(_) | Map(..) | Set(_), "is_empty") => (vec![], Bool),
         (Array(t), "push") => (vec![*t.clone()], ty.clone()),
         (Array(_), "slice") => (vec![Int, Int], Ty::Option(Box::new(ty.clone()))),
-        (Array(t), "sorted") if t.numeric() || matches!(**t, Ty::Char | Bool | Ty::String) => {
-            (vec![], ty.clone())
+        (Array(t), "sorted") if t.ordered() => (vec![], ty.clone()),
+        (Array(t), "sort_by_key") | (Iterator(t), "min_by_key" | "max_by_key") => {
+            let key = Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")));
+            let output = if name == "sort_by_key" {
+                ty.clone()
+            } else {
+                Ty::Option(t.clone())
+            };
+            (vec![key], output)
         }
+        (Array(t), "sort_by") => (
+            vec![Ty::pure_fn(vec![*t.clone(), *t.clone()], Box::new(Int))],
+            ty.clone(),
+        ),
+        (Array(t), "contains") => (vec![*t.clone()], Bool),
+        (Array(t), "index_of") => (vec![*t.clone()], Ty::Option(Box::new(Int))),
+        (Array(_), "dedup" | "unique" | "reverse") => (vec![], ty.clone()),
+        (Array(_), "windows" | "chunks") => (vec![Int], Array(Box::new(ty.clone()))),
+        (Array(_), "concat" | "extend") => (vec![ty.clone()], ty.clone()),
         (Array(_), "reachable") => {
             let indices = Array(Box::new(Int));
             (
@@ -389,6 +519,29 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 ))),
             )
         }
+        (Iterator(t), "sum" | "product") if t.numeric() => (vec![], *t.clone()),
+        (Iterator(t), "min" | "max") if t.ordered() => (vec![], Ty::Option(t.clone())),
+        (Iterator(t), "nth") => (vec![Int], Ty::Option(t.clone())),
+        (Iterator(_), "chain") => (vec![ty.clone()], ty.clone()),
+        (Iterator(_), "rev") => (vec![], ty.clone()),
+        (Iterator(_), "step_by") => (vec![Int], ty.clone()),
+        (Iterator(t), "zip") => {
+            let u = fresh("U");
+            (
+                vec![Iterator(Box::new(u.clone()))],
+                Iterator(Box::new(Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![*t.clone(), u],
+                ))),
+            )
+        }
+        (Iterator(t), "flat_map") => {
+            let output = Iterator(Box::new(fresh("U")));
+            (
+                vec![Ty::pure_fn(vec![*t.clone()], Box::new(output.clone()))],
+                output,
+            )
+        }
         (Iterator(t), "enumerate") => (
             vec![],
             Iterator(Box::new(Ty::Named(
@@ -403,6 +556,13 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Map(k, _), "contains_key") | (Set(k), "contains") => (vec![*k.clone()], Bool),
         (Map(k, v), "get") => (vec![*k.clone()], Ty::Option(v.clone())),
         (Map(k, _), "keys") | (Set(k), "iter") => (vec![], Iterator(k.clone())),
+        (Map(k, v), "entries") => (
+            vec![],
+            Iterator(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![*k.clone(), *v.clone()],
+            ))),
+        ),
         (Map(_, v), "values") => (vec![], Iterator(v.clone())),
         (Array(t), "get") => (vec![Int], Ty::Option(t.clone())),
         (Array(t), "iter") => (vec![], Iterator(t.clone())),

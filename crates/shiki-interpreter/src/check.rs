@@ -197,6 +197,7 @@ fn infer_program<'a>(
     let mut runtime = std::collections::BTreeSet::new();
     let mut generator_or_defer = None;
     let mut codecs = HashMap::new();
+    let mut identities = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
@@ -242,6 +243,7 @@ fn infer_program<'a>(
                 transfers: vec![],
                 runtime: &mut runtime,
                 codecs: vec![],
+                identities: &mut identities,
                 tool_args: HashSet::new(),
                 sql_inputs: HashMap::new(),
                 keys: vec![],
@@ -251,7 +253,7 @@ fn infer_program<'a>(
                 generator_or_defer: &mut generator_or_defer,
                 deferred: false,
                 contract: true,
-                in_loop: false,
+                in_loop: LoopTarget::Outside,
                 moved: HashSet::new(),
                 repeat_base: 0,
                 locals: vec![HashMap::new()],
@@ -430,6 +432,7 @@ fn infer_program<'a>(
         return Err(d);
     }
     globals.codecs = codecs;
+    globals.identities = identities;
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
@@ -446,6 +449,14 @@ fn infer_program<'a>(
 
 pub(crate) const MAX_TASKS: usize = 32;
 
+#[derive(Default)]
+enum LoopTarget {
+    #[default]
+    Outside,
+    Unit,
+    Value(Ty),
+}
+
 struct Checker<'a> {
     recovery: &'a Recovery,
     globals: &'a Globals<'a>,
@@ -459,6 +470,7 @@ struct Checker<'a> {
     transfers: Vec<(Span, Ty, bool)>,
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     codecs: Vec<(Span, Ty, bool)>,
+    identities: &'a mut HashMap<Span, Literal>,
     tool_args: HashSet<Span>,
     sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
@@ -468,7 +480,7 @@ struct Checker<'a> {
     generator_or_defer: &'a mut Option<Span>,
     deferred: bool,
     contract: bool,
-    in_loop: bool,
+    in_loop: LoopTarget,
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
     repeat_base: usize,
@@ -1322,8 +1334,24 @@ impl Checker<'_> {
             let part = self.join(real, imag, name.span)?;
             return part.complex(name.span);
         }
-        let print = matches!(name.text.as_str(), "print" | "println");
         let sig = self.globals.functions.get(&name.text);
+        // Additive builtins do not reserve names used by existing libraries.
+        if sig.is_none() && name.text == "format" {
+            if args.is_empty() {
+                arity(name, 1, 0)?;
+            }
+            let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
+            for arg in &args[1..] {
+                let ty = self.expr(arg)?;
+                if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
+                    return Err(invalid(arg.span, "format", &ty));
+                }
+                diverges |= ty == Ty::Never;
+            }
+            return Ok(if diverges { Ty::Never } else { Ty::String });
+        }
+        let print = matches!(name.text.as_str(), "print" | "println")
+            || (name.text == "eprintln" && sig.is_none());
         if print {
             self.require("Console", name.span)?;
         }
@@ -1439,6 +1467,17 @@ impl Checker<'_> {
         if let Some(signature) = method {
             return self.apply_declared(name, signature, args);
         }
+        // filter both passes the payload to the predicate and can return
+        // it unchanged. A moving callback would duplicate an affine handle.
+        if let Ty::Option(t) = &ty
+            && name.text == "filter"
+        {
+            self.inf.copy_required.push((
+                *t.clone(),
+                name.span,
+                "Option.filter requires a reusable payload",
+            ));
+        }
         // A dotted call on a record applies the value stored in the field.
         if let Ty::Named(record, _) = &ty
             && record != TUPLE
@@ -1471,6 +1510,19 @@ impl Checker<'_> {
                     name.span,
                     format!("{} incompatible matrix shape: {ty}", name.text),
                 )
+            });
+        }
+        if ty == Ty::String && matches!(name.text.as_str(), "pad_start" | "pad_end") {
+            arity(name, 2, args.len())?;
+            let width = self.expect(&args[0], &Ty::Int)?;
+            let pad = self.expr(&args[1])?;
+            if !matches!(pad, Ty::String | Ty::Char | Ty::Never) {
+                return Err(invalid(name.span, &name.text, &ty));
+            }
+            return Ok(if width == Ty::Never || pad == Ty::Never {
+                Ty::Never
+            } else {
+                Ty::String
             });
         }
         if name.text == "matmul"
@@ -1543,9 +1595,55 @@ impl Checker<'_> {
                 Ty::Numeric(Numeric::Tensor(*dt, vec![shape[1], shape[0]])),
             ),
             _ => {
-                let signature = crate::prelude::signature(&ty, &name.text, |_| self.inf.fresh())
-                    .ok_or_else(|| invalid(name.span, &name.text, &ty))?;
-                return self.apply(name, signature, args);
+                // flat_map accepts either kind of finite or lazy sequence.
+                // Check the callback once, then select its element type.
+                if name.text == "flat_map"
+                    && let Ty::Iterator(t) = &ty
+                {
+                    let sequence = self.inf.fresh();
+                    let callback = Ty::pure_fn(vec![*t.clone()], Box::new(sequence.clone()));
+                    let result =
+                        self.apply(name, Ty::pure_fn(vec![callback], Box::new(sequence)), args)?;
+                    return match result {
+                        Ty::Array(element) | Ty::Iterator(element) => Ok(Ty::Iterator(element)),
+                        Ty::Never => Ok(Ty::Never),
+                        other => Err(invalid(name.span, &name.text, &other)),
+                    };
+                }
+                let mut order_key = None;
+                let signature = crate::prelude::signature(&ty, &name.text, |param| {
+                    let fresh = self.inf.fresh();
+                    if param == "K" {
+                        order_key = Some(fresh.clone());
+                    }
+                    fresh
+                })
+                .ok_or_else(|| invalid(name.span, &name.text, &ty))?;
+                let result = self.apply(name, signature, args)?;
+                if let Some(key) = order_key {
+                    let key = self.inf.resolve(&key);
+                    if !key.ordered() {
+                        return Err(invalid(name.span, &name.text, &key));
+                    }
+                }
+                match (&ty, name.text.as_str()) {
+                    (Array(t), "dedup" | "unique" | "contains" | "index_of") => {
+                        self.comparisons.push((name.span, *t.clone()));
+                    }
+                    (Ty::Iterator(t), "sum" | "product") => {
+                        let n = i64::from(name.text == "product");
+                        let identity = match **t {
+                            Ty::F64 => Literal::Float(n as f64),
+                            Ty::Fixed(w) => Literal::Fixed(Box::new(w.from_int(n).unwrap())),
+                            Ty::Narrow(dt) => Literal::Narrow(dt, n as f64),
+                            Ty::Int => Literal::Int(n),
+                            _ => unreachable!("checked numeric iterator"),
+                        };
+                        self.identities.insert(name.span, identity);
+                    }
+                    _ => {}
+                }
+                return Ok(result);
             }
         };
         self.apply(name, Ty::pure_fn(params, Box::new(result)), args)
@@ -1673,6 +1771,7 @@ impl Checker<'_> {
             }
             "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
+            "**" if matches!(ty, Ty::Int | Ty::F64) => ty,
             "+" if ty == Ty::String => ty,
             "+" | "-" if matches!(ty, Ty::Numeric(_) | Ty::Shape(..)) => ty,
             "*" | "/" if matches!(ty, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..)) => ty,
@@ -1765,6 +1864,7 @@ impl Checker<'_> {
                 {
                     Ty::Int
                 }
+                None if matches!(n.text.as_str(), "F64.PI" | "F64.E") => Ty::F64,
                 None if let Some(x) = self.globals.fixed_limit(&n.text) => Ty::Fixed(x.width()),
                 None => {
                     let (owner, fields) = self.globals.constructor(n, &mut self.inf, 0)?;
@@ -1953,13 +2053,30 @@ impl Checker<'_> {
                     result
                 }
             }
-            Break | Continue => {
-                if self.contract || !self.in_loop {
+            Break(_) | Continue => {
+                if self.contract || matches!(self.in_loop, LoopTarget::Outside) {
                     return Err(Diagnostic::new(
                         "SHK-T005",
                         span,
                         "break and continue require a loop body outside contracts",
                     ));
+                }
+                if let Break(value) = &expr.kind {
+                    if matches!(self.in_loop, LoopTarget::Unit) && value.is_some() {
+                        return Err(Diagnostic::new(
+                            "SHK-T005",
+                            span,
+                            "only loop accepts a break value",
+                        ));
+                    }
+                    let ty = match value {
+                        Some(v) => self.expr(v)?,
+                        None => Ty::Unit,
+                    };
+                    if let LoopTarget::Value(previous) = &self.in_loop {
+                        let joined = self.join(previous.clone(), ty, span)?;
+                        self.in_loop = LoopTarget::Value(joined);
+                    }
                 }
                 Ty::Never
             }
@@ -1975,7 +2092,7 @@ impl Checker<'_> {
                 self.pattern(pattern, element, &mut HashSet::new())?;
                 coverage::irrefutable(self.globals, pattern)?;
                 self.loop_spec(spec)?;
-                let outer_loop = std::mem::replace(&mut self.in_loop, true);
+                let outer_loop = std::mem::replace(&mut self.in_loop, LoopTarget::Unit);
                 self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
                 self.in_loop = outer_loop;
@@ -1990,14 +2107,18 @@ impl Checker<'_> {
                 let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.loop_spec(spec)?;
-                let outer_loop = std::mem::replace(&mut self.in_loop, true);
+                let target = if spec.form == LoopForm::Loop {
+                    LoopTarget::Value(Ty::Never)
+                } else {
+                    LoopTarget::Unit
+                };
+                let outer_loop = std::mem::replace(&mut self.in_loop, target);
                 self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
-                self.in_loop = outer_loop;
-                if cond_ty == Ty::Never {
-                    Ty::Never
-                } else {
-                    Ty::Unit
+                match std::mem::replace(&mut self.in_loop, outer_loop) {
+                    _ if cond_ty == Ty::Never => Ty::Never,
+                    LoopTarget::Value(result) => result,
+                    _ => Ty::Unit,
                 }
             }
             Match(value, arms) => {

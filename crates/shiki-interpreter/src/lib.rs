@@ -1,9 +1,11 @@
 //! Shiki reference implementation. Execution is only exposed on checked programs.
 mod affine;
 mod autodiff;
+mod basics;
 mod check;
 mod codec;
 mod coverage;
+mod cursor;
 mod eval;
 #[cfg(not(target_family = "wasm"))]
 pub mod gc;

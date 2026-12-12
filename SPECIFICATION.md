@@ -117,13 +117,15 @@ prefix_expr   = { "-" | "!" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
                         | "[", expr, "]" | "?" } ;
 primary       = literal | path | tuple | array | struct_literal | block
-              | if_expr | match_expr | loop_expr | closure | hole ;
-if_expr       = "if", expr, block, [ "else", ( block | if_expr ) ] ;
+              | if_expr | match_expr | loop_expr | closure | hole
+              | "break", [ expr ] | "continue" | "return", [ expr ] ;
+condition     = [ "let", pattern, "=" ], expr ;
+if_expr       = "if", condition, block, [ "else", ( block | if_expr ) ] ;
 match_expr    = "match", expr, "{",
                 { pattern, [ "if", expr ], "=>", expr, sep }, "}" ;
-loop_expr     = "while", expr, { invariant | contract }, block
+loop_expr     = "while", condition, { invariant | contract }, block
               | "for", pattern, "in", expr, { invariant | contract }, block
-              | "loop", block ;
+              | "loop", { invariant | contract }, block ;
 closure       = "fn", "(", [ params ], ")", [ "->", type ], block ;
 args          = expr, { ",", expr }, [ "," ] ;
 sep           = ";" | NEWLINE | "," ;
@@ -138,7 +140,7 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 | 優先順位 | 演算子 | 結合 |
 | --- | --- | --- |
 | 15 | 呼び出し、メンバー、添字、後置 ? | 左 |
-| 14 | 単項 - ! await | 右 |
+| 14 | 単項 - ! await、続いてべき乗 `**` | 右 |
 | 13 | * / % | 左 |
 | 12 | + - | 左 |
 | 11 | << >> | 左 |
@@ -155,9 +157,15 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 `x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
+`**` は同じ型の `Int` 同士または `F64` 同士に使える。単項の後で、乗除の前に右結合する。`-2 ** 2` は `(-2) ** 2`、`2 ** 3 ** 2` は `2 ** (3 ** 2)`。整数の指数は非負で、負なら `SHK-R007`、結果が範囲外なら `SHK-R001`。ゼロのゼロ乗は 1。`F64` は負の指数や小数の指数も受け取る。`^` は引き続きビット XOR。
+
 ### 2.4 式と制御
 
 if、match、ブロックは式。両分岐の型が一致するか Never から変換可能でなければならない。else がない if は Unit のみ。while / for は Unit、loop は break の値の統一型。return は Never として制御移動。match は順序付きで最初に一致するアームを選ぶ。到達不能アームは診断し、網羅性が証明できない場合はエラー（ガード付きアームは一般に網羅性に寄与しない）。
+
+`if let PAT = EXPR` は値を一度評価して `PAT` と照合する。束縛は成功したブロックでのみ有効。失敗時には `else` を選び、省略時には `Unit` を返す。`while let` は反復ごとに再評価し、不一致で終了する。通常の `match` と同じ移動検査を行い、反復による外側のアフィン値の重複消費は認めない。
+
+`break` は最内のループを抜ける。`break expr` は `loop` だけに使え、`expr` はクリーンアップより前に一度評価する。値のない `break` は `Unit`、脱出しない `loop` は `Never`。選択された関数を静的に検証するとき、`if let` は `match` と同様に扱う。`while let`、`loop`、`**` と下記の追加メソッドは検証対象外で、`unknown` と式の位置を返す。
 
 ~~~shiki
 module main
@@ -302,6 +310,8 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 ### 6.1 エラー
 
 回復可能なエラーは Result[T,E]、欠損は Option[T]。例外による非局所的な制御フローを廃止する。後置 ? は Result の Err / Option の None を同じ種類の外側の関数へ早期返却。エラー型変換は明示 map_err または唯一の From 制約。エラーと不在を暗黙変換しない。panic/trap はバグ・資源枯渇・検査失敗等の回復不能な failure として区別し、通常の try/catch を設けない。ホスト例外は FFI 境界で Result に翻訳するか、翻訳できない場合 trap。実行時契約違反を通常の成功として扱わない。
+
+`Option` と `Result` の `map` は成功値に純粋な関数を適用し、`and_then` は同種の型を返す関数を適用する。`Option.filter` は再利用可能な成功値を判定し、`or_else` は欠損時に代わりの `Option` を作る。`Result.ok()` と `err()` は対応する側の値を `Option` として取り出す。`unwrap_or_else` は欠損・失敗時だけ既定値を計算する。`unwrap()` と `expect(message)` は欠損・失敗時に `SHK-R003` のトラップを起こす。[Edition 2026 の型表](specification/edition-2026.json)に各メソッドの型を定める。
 
 ### 6.2 Effect System
 

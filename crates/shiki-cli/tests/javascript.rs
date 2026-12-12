@@ -185,11 +185,13 @@ fn compare_execution_and_trap_spans() {
     };
     for fixture in [
         "contracts",
+        "branching",
         "classify",
         "option",
         "order",
         "prelude",
         "iteration",
+        "iterator-collections",
         "refinements",
         "values",
         "tuples",
@@ -211,6 +213,7 @@ fn compare_execution_and_trap_spans() {
         "effects",
         "gpu_inference",
         "iterators",
+        "ordered_data",
         "generator",
         "science",
         "numerics",
@@ -300,6 +303,16 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "exit.shiki", false);
+    fs::write(
+        dir.join("stderr.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async, Console } {
+          eprintln("0:1:2: error[SHK-R001]: ordinary text")
+          eprintln("before")
+          Err("first line\nsecond line\n")
+        }"#,
+    )
+    .unwrap();
+    compare(dir, "stderr.shiki", false);
     success(cli(dir, &["build", "exit.shiki", "--target", "js"]));
     node(
         dir,
@@ -338,6 +351,42 @@ fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
         .unwrap();
         compare(dir, "traps.shiki", false);
     }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn nested_collection_branches_share_the_interpreter_cursor_limit() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    // Each callback creates a fresh recipe, so construction depth stays low.
+    // The chain and flat_map add two active inputs per pull. Stage adapters
+    // share the cursor, and take(0) must not open any children.
+    let source = r#"
+fn nested(n: Int) -> Iterator[Int] {
+  if n == 0 { [0].iter() } else {
+    [n - 1].iter().flat_map(nested).chain(0..<0)
+  }
+}
+fn main() effects { Console } {
+  assert nested(300).take(0).first().is_none()
+  println(nested(255).step_by(1).map(fn(x: Int) { x + 1 }).first())
+  println(nested(256).first())
+}"#;
+    fs::write(dir.join("branches.shiki"), source).unwrap();
+    let run = |target| {
+        cli(
+            dir,
+            &["run", "branches.shiki", "--target", target, "--format=json"],
+        )
+    };
+    let expected = run("interpreter");
+    let actual = run("js");
+    assert_eq!(expected.stdout, b"Some(1)\n");
+    let diagnostic: Value = serde_json::from_slice(&expected.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "SHK-R005");
+    assert_eq!(actual.status.code(), expected.status.code());
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
 }
 
 #[test]
@@ -436,6 +485,7 @@ pub fn nested(x: Option[Option[Int]]) -> Option[Option[Int]] { x }
 pub fn converter(x: Int) -> fn(Int) -> Int { fn(y: Int) { x + y } }
 pub fn translate(x: Result[Int, String]) -> Result[Int, String] { Ok(x? + 2) }
 pub fn pair(x: (String, Char)) -> (String, Char) { x }
+pub fn zipped(xs: Iterator[Int]) -> Iterator[(Int,Int)] { xs.zip(4..=6) }
 pub fn snapshot(xs: Array[Int], hook: fn(Array[Int]) -> Int) -> Int {
   let n = hook(xs)
   n + xs[0]
@@ -474,6 +524,7 @@ assert.deepEqual(lib.translate(err("x")), err("x"));
 assert.deepEqual(lib.translate(ok(40)), ok(42n));
 assert.throws(() => lib.translate({tag:"Err",value:"x"}), TypeError);
 assert.deepEqual(lib.pair(["読み","🍎"]),["読み","🍎"]);
+assert.deepEqual([...lib.zipped([1,2])], [[1n,4n],[2n,5n]]);
 assert.throws(() => lib.pair(["a","ab"]), TypeError);
 assert.throws(() => lib.pair(["\uD800","a"]), TypeError);
 assert.equal(lib.converter(40)(2),42n);

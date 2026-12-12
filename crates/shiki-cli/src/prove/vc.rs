@@ -30,7 +30,13 @@ struct ArrayTerm {
     len: String,
     sort: Sort,
 }
+pub struct Unsupported {
+    pub reason: &'static str,
+    pub span: Span,
+}
+
 struct Vc<'a> {
+    failure: Option<Span>,
     f: &'a Function,
     program: &'a Program,
     arrays: BTreeMap<String, ArrayTerm>,
@@ -81,11 +87,9 @@ pub fn generate(
     checked: &Checked<'_>,
     strict: bool,
     terms: bool,
-) -> Result<Query> {
-    if f.asynchronous || !f.effects.is_empty() || !f.generics.is_empty() {
-        return Err("requires a pure monomorphic function");
-    }
+) -> std::result::Result<Query, Unsupported> {
     let mut v = Vc {
+        failure: None,
         f,
         strict,
         terms,
@@ -111,6 +115,18 @@ pub fn generate(
         measure: None,
         in_spec: true,
     };
+    build(&mut v).map_err(|reason| Unsupported {
+        reason,
+        span: v.failure.unwrap_or(f.name.span),
+    })?;
+    Ok(v.query)
+}
+
+fn build(v: &mut Vc<'_>) -> Result<()> {
+    let (f, checked, strict) = (v.f, v.checked, v.strict);
+    if f.asynchronous || !f.effects.is_empty() || !f.generics.is_empty() {
+        return Err("requires a pure monomorphic function");
+    }
     for (n, _) in &f.params {
         if let Some(Ty::Array(element)) = checked.type_at(n.span) {
             let sort = match element.as_ref() {
@@ -176,7 +192,7 @@ pub fn generate(
         write!(v.query.smt, " bad{i}").unwrap();
     }
     v.query.smt.push_str("))\n(check-sat)\n");
-    Ok(v.query)
+    Ok(())
 }
 impl<'a> Vc<'a> {
     fn result_sort(&mut self, span: Span) -> Result<Sort> {
@@ -604,11 +620,19 @@ impl<'a> Vc<'a> {
     }
 
     fn expr(&mut self, e: &Expr) -> Result<String> {
+        self.translate(e).inspect_err(|_| {
+            // Keep the innermost unsupported expression, including when a
+            // caller has inlined a function from another file.
+            self.failure.get_or_insert(e.span);
+        })
+    }
+    fn translate(&mut self, e: &Expr) -> Result<String> {
         use ExprKind::*;
         if self.id > 20000 {
             return Err("verification term limit");
         }
         match &e.kind {
+            Lit(Literal::Unit) => Ok("true".into()),
             Lit(Literal::Bool(b)) => Ok(b.to_string()),
             Lit(Literal::Int(i)) => Ok(integer(*i)),
             Lit(Literal::Float(x)) => Ok(ground::literal(*x)),
@@ -647,6 +671,7 @@ impl<'a> Vc<'a> {
                     self.arithmetic("-", "0", &t, e.span)
                 }
             }
+            Binary(op, _, _) if op == "**" => Err("unsupported exponentiation"),
             Binary(op, l, r) => {
                 if self.checked.type_at(l.span) == Some(&Ty::String)
                     && !matches!(op.as_str(), "==" | "!=")
@@ -686,7 +711,28 @@ impl<'a> Vc<'a> {
                 let sort = self.result_sort(e.span)?;
                 Ok(self.define(format!("(ite {test} {a} {b})"), sort))
             }
+            While(_, spec, _) if spec.form == LoopForm::Loop => Err("unsupported loop expression"),
+            While(_, spec, _) if spec.form == LoopForm::WhileLet => Err("unsupported while let"),
             While(c, spec, b) if !self.in_spec => self.loop_vc(c, spec, b),
+            Method(base, name, _)
+                if matches!(
+                    self.checked.type_at(base.span),
+                    Some(Ty::Option(_) | Ty::Result(..))
+                ) && matches!(
+                    name.text.as_str(),
+                    "map"
+                        | "and_then"
+                        | "filter"
+                        | "or_else"
+                        | "unwrap_or_else"
+                        | "ok"
+                        | "err"
+                        | "unwrap"
+                        | "expect"
+                ) =>
+            {
+                Err("unsupported Option or Result operation")
+            }
             Method(base, name, args)
                 if args.is_empty() && matches!(name.text.as_str(), "len" | "is_empty") =>
             {

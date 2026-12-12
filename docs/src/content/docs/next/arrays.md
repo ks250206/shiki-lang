@@ -26,6 +26,33 @@ None
 
 `xs.len()` は要素数を返します。`xs[i]` の範囲外アクセスは実行時エラー `SHK-R007` になります。添字が有効か分からないときは `xs.get(i)` で `Option[T]` を受け取れます。
 
+## 探す、重複を取り除く、区切る
+
+`contains` は値が含まれているかを調べます。`index_of` は最初の位置を `Some` で返し、見つからないと `None` を返します。`dedup` は連続した重複をまとめ、`unique` は離れて現れる重複も除いて最初の値を残します。
+
+```shiki
+fn main() effects { Console } {
+  let xs = [3, 3, 1, 3, 2]
+  println((xs.contains(1), xs.index_of(3), xs.index_of(9)))
+  println((xs.dedup(), xs.unique()))
+  println(xs.windows(2))
+  println(xs.chunks(2))
+  println(xs.reverse().concat([0]).extend([7, 8]))
+}
+```
+
+```text title="実行結果"
+(true, Some(0), None)
+([3, 1, 3, 2], [3, 1, 2])
+[[3, 3], [3, 1], [1, 3], [3, 2]]
+[[3, 3], [1, 3], [2]]
+[2, 3, 1, 3, 3, 0, 7, 8]
+```
+
+`windows(n)` は1要素ずつ開始位置をずらして長さ `n` の部分配列を作ります。要素が足りなければ結果は空です。出力の要素数は部分配列の長さの合計で 1,048,576 までです。`chunks(n)` は重ならないように区切り、末尾の短い部分も残します。どちらも `n` は1以上です。
+
+`reverse` は逆順の配列を、`concat` と `extend` は後ろに別の配列を連結した配列を返します。元の値は変わりません。
+
 ## 遅延評価
 
 `iter()` はその時点の配列を基にイテレータを作ります。`map` と `filter` は変換や絞り込みを登録し、`collect` や `fold` で必要な要素だけを順に処理します。

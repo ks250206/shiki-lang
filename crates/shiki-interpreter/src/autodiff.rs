@@ -194,6 +194,7 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         "*" => a * b,
         "/" => a / b,
         "%" => a % b,
+        "**" => a.powf(b),
         _ => unreachable!("checked float operator"),
     };
     if !matches!(lhs, V::Tracked(..)) && !matches!(rhs, V::Tracked(..)) {

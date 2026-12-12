@@ -21,7 +21,7 @@ type Eval = Result<Value, Exit>;
 const UNIT: Value = Value::Lit(Literal::Unit);
 
 enum Exit {
-    Break,
+    Break(Value),
     Continue,
     Return(Value),
     Trap(Diagnostic),
@@ -280,7 +280,7 @@ impl Vm<'_> {
         } else {
             match self.expr(&f.body, &mut env) {
                 Ok(v) | Err(Exit::Return(v)) => v,
-                Err(Exit::Break | Exit::Continue) => unreachable!("checked loop control"),
+                Err(Exit::Break(_) | Exit::Continue) => unreachable!("checked loop control"),
                 Err(Exit::Trap(e)) => return Err(e),
             }
         };
@@ -370,10 +370,42 @@ impl Vm<'_> {
     }
 }
 
-impl Operations for Vm<'_> {
+impl<'a> Operations for Vm<'a> {
     type Error = Exit;
+    fn check_cancelled(&self, span: Span) -> Result<(), Exit> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.cancelled() {
+            return Err(Diagnostic::new("SHK-R009", span, "task cancelled").into());
+        }
+        #[cfg(target_family = "wasm")]
+        crate::portable::check(span)?;
+        Ok(())
+    }
+    type Producer = generator::Machine<'a>;
 
-    fn traverse_generator(
+    fn on_stack<T>(f: impl FnOnce() -> T) -> T {
+        stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, f)
+    }
+
+    fn producer(&self, name: &str, args: &Arc<Scope>, _: Span) -> Self::Producer {
+        generator::Machine::new(self.globals.functions[name].function, (**args).clone())
+    }
+
+    fn resume(&mut self, machine: &mut Self::Producer, span: Span) -> Result<Option<Value>, Exit> {
+        if self.depth >= 512 {
+            return Err(Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into());
+        }
+        self.depth += 1;
+        let result = stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || machine.resume(self));
+        self.depth -= 1;
+        result
+    }
+
+    fn close(&mut self, machine: Self::Producer) -> Result<(), Exit> {
+        machine.close(self)
+    }
+
+    fn traverse(
         &mut self,
         pipeline: &crate::value::Pipeline,
         span: Span,
@@ -458,6 +490,9 @@ impl Vm<'_> {
         {
             args.insert(0, base);
             return Ok(self.invoke(sig.function, args)?);
+        }
+        if let Some(identity) = self.globals.identities.get(&name.span) {
+            args.push(Value::Lit(identity.clone()));
         }
         self.builtin(base, op, args, span)
     }
@@ -572,9 +607,7 @@ impl Vm<'_> {
 
     #[cfg(not(target_family = "wasm"))]
     fn visit(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
-        if self.control.cancelled() {
-            return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
-        }
+        self.check_cancelled(expr.span)?;
         if let Some(debugger) = &self.control.debugger {
             let mut locals = BTreeMap::new();
             for (name, value) in env.iter().flatten() {
@@ -631,15 +664,22 @@ impl Vm<'_> {
                 let frame = self.console.pop().unwrap();
                 frame.finish(result?, span)?
             }
-            "print" | "println" => {
+            "format" if !self.globals.functions.contains_key("format") => {
+                crate::basics::format(&args, span)?
+            }
+            "print" | "println" | "eprintln" if !self.globals.functions.contains_key(&n.text) => {
                 if let Some(mut frame) = self.console.pop() {
-                    let result = frame.write(self, &args[0], n.text == "println", span);
+                    let result = frame.write(self, &args[0], n.text != "print", span);
                     self.console.push(frame);
                     return result;
                 }
-                let end = if n.text == "println" { "\n" } else { "" };
-                write!(self.out, "{}{end}", args[0])
-                    .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+                if n.text == "eprintln" {
+                    writeln!(std::io::stderr().lock(), "{}", args[0])
+                } else {
+                    let end = if n.text == "println" { "\n" } else { "" };
+                    write!(self.out, "{}{end}", args[0])
+                }
+                .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
                 UNIT
             }
             name => {
@@ -665,6 +705,8 @@ impl Vm<'_> {
                     v.clone()
                 } else {
                     match n.text.as_str() {
+                        "F64.PI" => Value::Lit(Literal::Float(std::f64::consts::PI)),
+                        "F64.E" => Value::Lit(Literal::Float(std::f64::consts::E)),
                         "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
                         "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
                         id if let Some(x) = self.globals.fixed_limit(id) => {
@@ -761,7 +803,14 @@ impl Vm<'_> {
                     UNIT
                 }
             }
-            Break => return Err(Exit::Break),
+            Break(v) => {
+                let result = if let Some(v) = v {
+                    self.expr(v, env)?
+                } else {
+                    UNIT
+                };
+                return Err(Exit::Break(result));
+            }
             Continue => return Err(Exit::Continue),
             For(pattern, items, spec, body) => {
                 let outer = env.len();
@@ -780,7 +829,7 @@ impl Vm<'_> {
                     env.truncate(outer);
                     match result {
                         Ok(_) | Err(Exit::Continue) => Ok(false),
-                        Err(Exit::Break) => Ok(true),
+                        Err(Exit::Break(_)) => Ok(true),
                         Err(exit) => Err(exit),
                     }
                 })?;
@@ -799,7 +848,7 @@ impl Vm<'_> {
                     env.truncate(outer);
                     match result {
                         Ok(_) | Err(Exit::Continue) => {}
-                        Err(Exit::Break) => break,
+                        Err(Exit::Break(v)) => return Ok(v),
                         Err(exit) => return Err(exit),
                     }
                     self.contract(&spec.invariants, env, "invariant")?;
@@ -976,7 +1025,7 @@ impl Session {
         let result = match eval {
             Ok(v) => v,
             Err(Exit::Trap(d)) => return Err(d),
-            Err(Exit::Return(_) | Exit::Break | Exit::Continue) => {
+            Err(Exit::Return(_) | Exit::Break(_) | Exit::Continue) => {
                 return Err(Diagnostic::new(
                     "SHK-T005",
                     Span::default(),

@@ -40,7 +40,7 @@
     },
     {
       "name": "keyword.control",
-      "match": "\\b(theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|generator|yield|defer|comptime|macro|fn|if|else|return|break|continue|while|match|let|mut|affine(?=\\s+(?:struct|enum)\\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effect(?=\\s+[A-Z]\\w*\\s*\\()|effects|assert|requires|ensures|decreases|invariant|newtype|where)\\b"
+      "match": "\\b(theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|generator|yield|defer|comptime|macro|fn|if|else|return|break|continue|while|loop|match|let|mut|affine(?=\\s+(?:struct|enum)\\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effect(?=\\s+[A-Z]\\w*\\s*\\()|effects|assert|requires|ensures|decreases|invariant|newtype|where)\\b"
     },
     {
       "name": "constant.language",
@@ -60,7 +60,7 @@
     },
     {
       "name": "keyword.operator",
-      "match": "[-+*/%=|&<>!?]+"
+      "match": "[-+*/%=|&<>!?^]+"
     }
   ]
 }

@@ -308,8 +308,19 @@ pub struct Function {
     pub body: Expr,
 }
 
+/// All three forms use the same checked loop body and cleanup path.
+/// Only an unconditional `loop` can produce a value via `break expr`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum LoopForm {
+    #[default]
+    Ordinary,
+    WhileLet,
+    Loop,
+}
+
 #[derive(Debug, Default)]
 pub struct LoopSpec {
+    pub form: LoopForm,
     pub invariants: Vec<Expr>,
     pub decreases: Option<Expr>,
 }
@@ -345,7 +356,7 @@ impl std::ops::Deref for Callee {
 
 #[derive(Debug)]
 pub enum ExprKind {
-    Break,
+    Break(Option<Box<Expr>>),
     Continue,
     Construct(Numeric, Box<Expr>, bool),
     Lit(Literal),
@@ -388,6 +399,8 @@ pub enum Statement {
 
 #[derive(Debug)]
 pub struct Arm {
+    /// The implicit failure path of if let / while let can be unreachable.
+    pub implicit: bool,
     pub pattern: Pattern,
     pub guard: Option<Expr>,
     pub body: Expr,

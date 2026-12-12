@@ -196,3 +196,42 @@ fn recovered_cst_keeps_successful_files_unchanged_and_bounds_depth() {
     assert_eq!(tree.text(&src), src);
     assert_eq!(errors.len(), 2, "{errors:?}");
 }
+
+#[test]
+fn conditional_patterns_loop_and_power_preserve_source_and_precedence() {
+    let src = include_str!("../../../tests/conformance/branching.shiki");
+    assert_eq!(parse(src).unwrap().cst.text(src), src);
+    let (tree, diagnostics) = parse_recovering(src, 7);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(tree.text(src), src);
+    let formatted = format_source(src).unwrap();
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    let power = parse_expression("5 * -2 ** 3 ** 2 + 1").unwrap();
+    let ExprKind::Binary(plus, product, _) = power.kind else {
+        panic!()
+    };
+    let ExprKind::Binary(times, _, lhs) = product.kind else {
+        panic!()
+    };
+    let ExprKind::Binary(pow, base, rhs) = lhs.kind else {
+        panic!()
+    };
+    assert_eq!(
+        (plus.as_str(), times.as_str(), pow.as_str()),
+        ("+", "*", "**")
+    );
+    assert!(matches!(base.kind, ExprKind::Lit(Literal::Int(-2))));
+    assert!(matches!(rhs.kind, ExprKind::Binary(op,_,_) if op == "**"));
+    let compact = "fn f(){loop{break(2.0**-3.0)}}";
+    let formatted = format_source(compact).unwrap();
+    assert!(formatted.contains("break (2.0 ** -3.0)"), "{formatted}");
+    for src in [
+        "if let Some(x) y {}",
+        "while let = x {}",
+        "loop 42",
+        "2 **",
+        "a *** b",
+    ] {
+        assert!(parse_expression(src).is_err(), "{src}");
+    }
+}

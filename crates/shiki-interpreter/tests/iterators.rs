@@ -125,3 +125,244 @@ fn callback_shapes_and_counts_are_checked() {
         );
     }
 }
+
+fn program(src: &str) -> Fallible<String> {
+    let source = parse(src)?;
+    let mut out = Vec::new();
+    check(&source)?.run(&mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn stable_sorts_and_first_extreme_keep_the_original_rows() {
+    let output = program(
+        r#"
+        struct Sample { id: String, v: F64 }
+        fn key(r: Sample) -> F64 { r.v }
+        fn label(r: Sample) -> String { r.id }
+        fn cmp(a: Sample, b: Sample) -> Int {
+            if a.v < b.v { -30 } else if a.v > b.v { 7 } else { 0 }
+        }
+        fn main() effects { Console } {
+            let items = [Sample {id:"A",v:2.0}, Sample {id:"B",v:1.0},
+                         Sample {id:"C",v:2.0}, Sample {id:"D",v:1.0}]
+            println(items.sort_by_key(key).iter().map(label).collect())
+            println(items.sort_by(cmp).iter().map(label).collect())
+            println(items.iter().map(label).collect())
+            assert items.iter().max_by_key(key) == Some(items[0])
+            assert items.iter().min_by_key(key) == Some(items[1])
+            assert items.sort_by(fn(a: Sample,b: Sample) { 0 }) == items
+            let none: Array[Sample] = []
+            assert none.sort_by_key(key) == none && none.sort_by(cmp) == none
+            assert none.iter().min_by_key(key).is_none() && none.iter().max_by_key(key).is_none()
+        }
+    "#,
+    )
+    .unwrap();
+    assert_eq!(output, "[B, D, A, C]\n[B, D, A, C]\n[A, B, C, D]\n");
+}
+
+#[test]
+fn nan_sorts_last_for_either_sign_and_never_equals_itself() {
+    let out = run(r#"
+        let nan = 0.0 / 0.0
+        let xs = [-nan, 1.0, 0.0, -0.0, nan, -2.0]
+        println(xs.sorted())
+        println(xs.iter().min())
+        println(xs.iter().max())
+        let indices = [0,1,2,3,4,5]
+        println(indices.sort_by_key(fn(i: Int) { xs[i] }))
+        println(indices.iter().max_by_key(fn(i: Int) { xs[i] }))
+        println(xs.unique())
+        assert !xs.contains(nan) && xs.index_of(nan).is_none()
+        assert xs.index_of(-0.0) == Some(2)
+    "#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "[-2, -0, 0, 1, NaN, NaN]\nSome(-2)\nSome(NaN)\n[5, 3, 2, 1, 0, 4]\nSome(0)\n[NaN, 1, 0, NaN, -2]\n"
+    );
+}
+
+#[test]
+fn typed_numeric_identities_and_checked_reductions() {
+    let out = run(r#"
+        let it = (1..<1)
+        let floats: Array[F64] = []
+        let narrow: Array[F32] = []
+        let bytes: Array[U8] = []
+        assert floats.iter().sum() + 0.25 == 0.25
+        assert floats.iter().product() * 2.5 == 2.5
+        assert narrow.iter().sum() == 0.0f32
+        assert bytes.iter().product() == 1u8
+        println((it.sum(), it.product(), it.min(), it.max(), it.nth(0)))
+        println(((1..=5).sum(), (1..=5).product(), [1.25,2.0].iter().product()))
+        println((["z","a"].iter().min(), [false,true].iter().max()))
+        assert [16777216.0f32, 1.0f32, -16777216.0f32].iter().sum() == 0.0f32
+    "#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "(0, 1, None, None, None)\n(15, 120, 2.5)\n(Some(a), Some(true))\n"
+    );
+    for body in ["[Int.MAX,1].iter().sum()", "[128u8,2u8].iter().product()"] {
+        assert_eq!(
+            run(&format!("let _ = {body}")).unwrap_err().code,
+            "SHK-R001"
+        );
+    }
+}
+
+#[test]
+fn lazy_branches_resume_only_on_demand_and_are_reusable() {
+    let output = run(r#"
+        let bad = [0].iter().map(reciprocal)
+        let first = [2,3].iter().map(reciprocal)
+        assert first.chain(bad).nth(1) == Some(4)
+        assert bad.zip((1..<1)).count() == 0
+        assert bad.zip((1..=5).take(0)).first().is_none()
+        assert [3,0].iter().map(reciprocal).zip(first.take(1)).count() == 1
+        assert bad.rev().take(0).count() == 0
+        assert [0,2].iter().map(reciprocal).rev().first() == Some(6)
+        let combined = (1..=Int.MAX).flat_map(fn(n: Int) { [n,n+10].iter() })
+        println(combined.take(5).collect())
+        println(combined.step_by(2).take(4).collect())
+        println(combined.take(3).rev().collect())
+        println(first.flat_map(fn(n: Int) { [n,0].iter().map(reciprocal) }).first())
+        println((0..<3).flat_map(fn(n: Int) { (0..<n) }).collect())
+        println(first.flat_map(fn(n: Int) { [n,n] }).collect())
+        assert (0..=3).step_by(Int.MAX).count() == 1
+        assert first.nth(Int.MAX).is_none()
+    "#)
+    .unwrap();
+    assert_eq!(
+        output,
+        "[1, 11, 2, 12, 3]\n[1, 2, 3, 4]\n[2, 11, 1]\nSome(2)\n[0, 0, 1]\n[6, 6, 4, 4]\n"
+    );
+}
+
+#[test]
+fn short_circuit_closes_both_nested_generators() {
+    for expression in [
+        "checked(1).zip(checked(2)).first()",
+        "checked(1).flat_map(checked).first()",
+    ] {
+        let code = format!(
+            r#"
+            generator fn checked(n: Int) -> Iterator[Int] {{
+                defer {{ assert n != 2 }}
+                yield n + 1
+                assert false
+            }}
+            fn main() {{ let _ = {expression} }}
+        "#
+        );
+        let err = program(&code).unwrap_err();
+        assert_eq!(err.code, "SHK-R003");
+        assert!(err.span.start < code.find("yield").unwrap(), "{err:?}");
+    }
+}
+
+#[test]
+fn array_operations_are_structural_and_map_entries_follow_keys() {
+    let out = run(r#"
+        let xs = [[1],[1],[2],[1]]
+        assert xs.contains([2]) && xs.index_of([1]) == Some(0)
+        assert xs.index_of([8]).is_none()
+        assert xs.dedup() == [[1],[2],[1]] && xs.unique() == [[1],[2]]
+        let empty: Array[Int] = []
+        assert empty.chunks(2).is_empty() && empty.windows(1).is_empty()
+        assert empty.iter().zip(empty.iter()).collect().is_empty()
+        let ns = [1,2,3,4,5]
+        println(ns.windows(3))
+        println(ns.chunks(2))
+        println(ns.reverse().concat([6]).extend([7]))
+        assert ns.chunks(Int.MAX) == [ns] && ns.windows(Int.MAX).is_empty()
+        let m: Map[String,Int] = Map.new()
+        assert m.entries().first().is_none()
+        let data = m.insert("c",3).insert("a",1).insert("b",2)
+        for (k,v) in data.entries() { println((k,v)) }
+        for key in data { print(key) }
+    "#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "[[1, 2, 3], [2, 3, 4], [3, 4, 5]]\n[[1, 2], [3, 4], [5]]\n[5, 4, 3, 2, 1, 6, 7]\n(a, 1)\n(b, 2)\n(c, 3)\nabc"
+    );
+}
+
+#[test]
+fn invalid_key_types_counts_and_comparator_traps_are_diagnostics() {
+    for call in [
+        "[1].sort_by_key(fn(x: Int) { [x] })",
+        "[1].sort_by(positive)",
+        "[1].iter().max_by_key(fn(x: Int) { Some(x) })",
+        "[true].iter().sum()",
+        "[[1]].iter().min()",
+        "[add].unique()",
+        "[positive].contains(positive)",
+        "[1].iter().chain([true].iter())",
+        "[1].iter().flat_map(positive)",
+    ] {
+        assert_eq!(
+            run(&format!("let _ = {call}")).unwrap_err().code,
+            "SHK-T001",
+            "{call}"
+        );
+    }
+    for call in [
+        "chunks(-1)",
+        "chunks(0)",
+        "windows(0)",
+        "iter().step_by(0)",
+        "iter().step_by(-1)",
+        "iter().nth(-1)",
+    ] {
+        assert_eq!(
+            run(&format!("let _ = [1].{call}")).unwrap_err().code,
+            "SHK-R007",
+            "{call}"
+        );
+    }
+    for call in [
+        "sort_by_key(reciprocal)",
+        "sort_by(fn(a:Int,b:Int) { a / b })",
+    ] {
+        assert_eq!(
+            run(&format!("let _ = [1,0].{call}")).unwrap_err().code,
+            "SHK-R002"
+        );
+    }
+}
+
+#[test]
+fn conformance_fixture_covers_the_portable_iterator_surface() {
+    assert_eq!(
+        program(include_str!(
+            "../../../tests/conformance/iterator-collections.shiki"
+        ))
+        .unwrap(),
+        include_str!("../../../tests/conformance/iterator-collections.stdout")
+    );
+}
+
+#[test]
+fn deep_chains_are_bounded_even_when_a_callback_builds_fresh_recipes() {
+    assert_eq!(
+        run(r#"
+        let mut xs = [1].iter()
+        for i in 0..<500 { xs = xs.chain(0..<0) }
+        println(xs.first())
+    "#)
+        .unwrap(),
+        "Some(1)\n"
+    );
+    let error = program(
+        r#"
+        fn nested(n: Int) -> Iterator[Int] { [n].iter().flat_map(nested) }
+        fn main() { let _ = nested(1).first() }
+    "#,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "SHK-R005");
+}

@@ -101,6 +101,8 @@ impl Direct<'_> {
             Lit(Literal::Char(c)) => format!("{c:?}"),
             Lit(Literal::String(s)) => format!("{s:?}"),
             Var(n) => match n.text.as_str() {
+                "F64.PI" => "std::f64::consts::PI".into(),
+                "F64.E" => "std::f64::consts::E".into(),
                 "Int.MIN" | "I64.MIN" => "i64::MIN".into(),
                 "Int.MAX" | "I64.MAX" => "i64::MAX".into(),
                 _ => format!("{}.clone()", local(&n.text)),

@@ -89,9 +89,56 @@ Some([10, 20])
 [30, 10, 20]
 ```
 
-- `push` は末尾に追加した配列を返し、`sorted` は昇順の配列を返します。元の配列は変わりません。整列対象は `Int`、`F64`、`Bool`、`Char`、`String` です。
+- `push` は末尾に追加した配列を返し、`sorted` は昇順の配列を返します。元の配列は変わりません。整列対象は整数、浮動小数点数、`Bool`、`Char`、`String` です。
 - `slice(start, end)` は終端を含みません。範囲外や逆順なら `None` です。
 - `zip` は短い方の長さで止まります。`enumerate` は走査ごとに 0 から番号を付けます。
 - `continue` は次の反復へ進み、`break` は最も内側のループを抜けます。`while` の `continue` でも不変条件と減少量が検査されます。
+
+## 電流の大きさで試料を並べる
+
+構造体を並べるには、`sort_by_key` に比較する値を取り出す関数を渡します。次の例では試料 a と c の電流が等しいので、入力と同じく a が先です。最大の試料だけが必要な場合は、`max_by_key` で一度走査すれば求められます。
+
+```shiki title="examples/ordered_data.shiki"
+struct Point { sample: String, current: F64 }
+
+fn current(point: Point) -> F64 { point.current }
+
+fn main() effects { Console } {
+  let points = [
+    Point { sample: "a", current: 2.5 },
+    Point { sample: "b", current: 1.0 },
+    Point { sample: "c", current: 2.5 },
+  ]
+  let ranked = points.sort_by_key(current)
+  println(ranked.iter().map(fn(p: Point) { p.sample }).collect())
+  println(points.iter().max_by_key(current))
+  let readings = points.iter().map(current)
+  println(readings.sum())
+  println(readings.zip(readings.skip(1)).collect())
+}
+```
+
+```text title="実行結果"
+[b, a, c]
+Some(Point { current: 2.5, sample: a })
+6
+[(2.5, 1), (1, 2.5)]
+```
+
+`sort_by` には2要素を比較する関数を渡せます。戻り値は、左を先にするなら負の整数、同順位なら0、右を先にするなら正の整数です。
+
+```shiki
+fn main() effects { Console } {
+  let names = ["Li", "O", "Na", "Fe"]
+  let by_length = names.sort_by(fn(a: String, b: String) { a.len() - b.len() })
+  println(by_length)
+}
+```
+
+```text title="実行結果"
+[O, Li, Na, Fe]
+```
+
+`sorted`、`sort_by_key` ともに浮動小数点の NaN を末尾にまとめます。NaN 同士は入力順を保ち、負のゼロは正のゼロより先に並びます。`sort_by` の場合は比較関数で順序を決めてください。
 
 [実行例のソース](https://github.com/ks250206/shiki-lang/blob/main/examples/readings.shiki)

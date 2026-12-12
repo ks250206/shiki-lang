@@ -350,6 +350,9 @@ def structural(baseline,now):
                 require(now[key].get(name)==sig,(key,name,sig,now[key].get(name)))
         elif key=='effects':
             require(set(baseline[key])<=set(now[key]),key)
+        elif key=='operators':
+            # Only ** at precedence 14 may be absent in earlier snapshots.
+            require(now[key]=={'**':14, **baseline[key]},key)
         else:
             require(now[key]==baseline[key],key)
     source('baseline.json',json.dumps(baseline))

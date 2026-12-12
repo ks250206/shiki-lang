@@ -14,7 +14,7 @@ The compiler version, source edition, artifact ABI and data formats evolve separ
 
 A patch may correct a defect relative to the specification. If a fix rejects previously accepted code, document the reason and a migration example. A minor version may add compatible features. Removing or changing a stable API requires a major release and a documented migration. Experimental surfaces are identified by the [feature manifest](../capabilities.json) and the scope of the core specification. Async host capabilities, science accelerators, proof tools, notebook and AI APIs keep their own limits.
 
-`shiki compat > baseline.json` records a snapshot from the running parser, checker and runtime. `shiki compat --against baseline.json` requires the same edition, schemas, name sets, operators and ABI, plus every recorded method with its original type. The comparison is directional. A shorter previous list can be compatible. Use a trusted, reviewed baseline. This check covers structural changes. Changes to behavior require conformance tests.
+`shiki compat > baseline.json` records a snapshot from the running parser, checker and runtime. `shiki compat --against baseline.json` requires the same edition, schemas, name sets, operators and ABI, plus every recorded method with its original type. An older snapshot can omit the new `**` token at precedence 14. Adjacent stars could not form a valid expression before the addition. The check still rejects any change to an existing operator or its precedence. The comparison is directional. A shorter previous list can be compatible. Use a trusted, reviewed baseline. This check covers structural changes. Changes to behavior require conformance tests.
 
 ## Migrating from v0.9 and the v1.0 development build
 
