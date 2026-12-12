@@ -170,7 +170,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::TcpStream, sync::Mutex, task::AbortHandle};
 
@@ -414,7 +414,12 @@ struct Pending {
     reply: oneshot::Sender<Reply>,
 }
 
+pub(crate) fn server_stop(server: &Value) -> Arc<OnceLock<Instant>> {
+    handle::<Server>(server).stop.clone()
+}
+
 struct Server {
+    stop: Arc<OnceLock<Instant>>,
     queue: Mutex<mpsc::Receiver<Pending>>,
     shutdown: watch::Sender<bool>,
     driver: Mutex<Option<JoinHandle<()>>>,
@@ -465,6 +470,7 @@ impl Server {
             .await;
         });
         Ok(Self {
+            stop: Arc::default(),
             queue: Mutex::new(rx),
             shutdown,
             driver: Mutex::new(Some(driver)),
@@ -513,6 +519,7 @@ impl Server {
     }
 
     async fn close(&self) {
+        self.stop.get_or_init(Instant::now);
         self.shutdown.send_replace(true);
         if let Some(driver) = self.driver.lock().await.take() {
             let _ = driver.await;

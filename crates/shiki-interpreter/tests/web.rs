@@ -992,3 +992,68 @@ async fn main() effects { Async, FileSystem, Console } {
 }"#;
     assert_eq!(run(source, &policy), "413\n(200, 65537)\n413\ntrue\n");
 }
+
+#[test]
+fn closing_a_nested_server_cancels_active_handlers_and_restores_the_caller() {
+    let addr = address();
+    let src = r#"
+import std.http
+import std.web
+
+async fn slow(req: http.Request) -> Result[http.Response, String] effects { Async, Clock, Console } {
+  println("started")
+  defer { println("stopped") }
+  (await Task.sleep(30000))?
+  http.text(200, "too late")
+}
+async fn client() -> Result[Unit, String] effects { Async, Network } {
+  let _ = await web.request("ADDR", http.request("GET", "/"))
+  Ok(())
+}
+async fn close_after(server: HttpServer) -> Result[Unit, String] effects { Async, Network, Clock } {
+  (await Task.sleep(500))?
+  await Http.close(server)
+}
+async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
+  let server = (await Http.listen("ADDR"))?
+  let opts = web.ServeOptions { count: 0, limit: 32 }
+  let results = (await Task.timeout(5000, Task.join(web.serve_concurrent(server, slow, opts), client(), close_after(server))))?
+  println(results)
+  println(await web.serve_concurrent(server, slow, opts))
+  Ok(())
+}"#.replace("ADDR", &addr);
+    let policy = serde_json::from_value(grants(&addr)).unwrap();
+    assert_eq!(
+        run(&src, &policy),
+        "started\nstopped\n[Err(HTTP server closed), Ok(()), Ok(())]\nErr(HTTP server closed)\n"
+    );
+}
+
+#[test]
+fn handler_worker_exhaustion_returns_an_error_without_a_vm_trap() {
+    let addr = address();
+    let src = r#"
+import std.http
+import std.web
+
+async fn busy(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+  let _ = await Task.join(Task.sleep(1), Task.sleep(1))
+  http.text(200, "ok")
+}
+async fn client() -> Result[Unit, String] effects { Async, Network } {
+  let _ = await web.request("ADDR", http.request("GET", "/"))
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
+  let server = (await Http.listen("ADDR"))?
+  let opts = web.ServeOptions { count: 0, limit: 32 }
+  let results = (await Task.timeout(5000, Task.join(web.serve_concurrent(server, busy, opts), client())))?
+  println(results)
+  await Http.close(server)
+}"#.replace("ADDR", &addr);
+    let policy = serde_json::from_value(grants(&addr)).unwrap();
+    assert_eq!(
+        run(&src, &policy),
+        "[Err(join worker limit exceeded), Ok(())]\n"
+    );
+}

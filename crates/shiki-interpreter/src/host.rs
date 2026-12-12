@@ -14,6 +14,7 @@ mod structured;
 mod sync;
 pub(crate) use sync::Cell;
 mod web;
+pub(crate) use web::server_stop;
 mod webrtc;
 mod websocket;
 pub(crate) mod wit;
@@ -162,6 +163,14 @@ impl Control {
             outer_deadlines: self.deadlines.len(),
         });
         true
+    }
+
+    pub fn worker_limit(&self) -> usize {
+        self.groups
+            .iter()
+            .fold(crate::check::MAX_TASKS, |remaining, (_, width)| {
+                remaining / width
+            })
     }
 
     pub fn cancelled(&self) -> bool {
@@ -347,6 +356,12 @@ impl Policy {
     ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
+            "Http.worker_limit" => {
+                if server_stop(&a[0]).get().is_some() {
+                    return Err("HTTP server closed".into());
+                }
+                return Ok(int(ctrl.worker_limit() as i64));
+            }
             "Http.request" | "Https.request" | "Http.connect" | "Https.connect"
             | "Http2.connect" | "Http.send" | "Http.protocol" | "Http.disconnect"
             | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {

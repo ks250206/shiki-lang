@@ -155,9 +155,9 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
   Ok(first)
 }
 
-// Start n lanes as a balanced tree of Task.join, so every lane runs at once.
+// Split only while the enclosing task groups leave room for both children.
 async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
-  if n <= 1 {
+  if n <= 1 || (await Http.worker_limit(server))? < 2 {
     return await lane(server, handle, count, claimed)
   }
   let half = n / 2
@@ -179,7 +179,9 @@ pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request)
     return Err("invalid serve options: count must be >= 0 and limit in 1..32")
   }
   let claimed = (await Atomic.new(0))?
-  match (await lanes(server, handle, options.count, claimed, options.limit))? {
+  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  let result = (await Http.while_open(server, lanes(server, handle, options.count, claimed, n)))?
+  match result? {
     Some(message) => Err(message),
     None => Ok(()),
   }

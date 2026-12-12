@@ -1002,6 +1002,13 @@ impl Checker<'_> {
             "Mutex.with" | "Semaphore.with" if group => {
                 return self.guarded_task(n, args, handlers);
             }
+            "Http.worker_limit" => ("Network", vec![Ty::Resource("HttpServer")], Int),
+            "Http.while_open" if group && handlers.is_empty() => {
+                arity(n, 2, args.len())?;
+                self.require("Network", n.span)?;
+                self.expect(&args[0], &Ty::Resource("HttpServer"))?;
+                return Ok(fallible(self.task(&args[1], false)?));
+            }
             "Task.timeout" if group && handlers.is_empty() => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;

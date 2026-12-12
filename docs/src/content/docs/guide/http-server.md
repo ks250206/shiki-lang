@@ -166,6 +166,8 @@ async fn serve() -> Result[Unit, String] effects { Async, Network, Clock } {
 `/slow` の処理中に `curl http://127.0.0.1:8080/fast` を送ると、すぐに `done /fast` が返ります。
 
 - `web.serve_options()` は既定値（`count` 0、`limit` 8）を返します。`limit` は 1〜32、`count` は 0 以上です。範囲外なら受信前に `Err` を返します。
+- 外側の `Task.join` や `Task.select` が使うワーカーも合計 32 個の上限に含まれます。外側が 2 並列なら、`limit` が 32 でもサーバー側は最大 16 並列です。ハンドラー内でさらにタスクを並行実行する場合は、その分も見込んで `limit` を小さくしてください。ワーカーの上限を超えると `serve_concurrent` は `Err` を返します。
+- 別のタスクで `Http.close(server)` を実行すると、待受中のタスクと処理中のハンドラーの両方が中止され、`serve_concurrent` は `Err("HTTP server closed")` を返します。
 - 空いたハンドラーが次の要求を受け取ります。失敗の扱いは `serve_async` と同じで、500 を返して待受を続け、件数を指定した場合は最初のエラーを返します。
 - ハンドラーは同時に動くので、共有する状態は `Mutex`・`Channel`・イベントストアで扱います。ハンドラーには名前付きの `async fn` を渡します。
 

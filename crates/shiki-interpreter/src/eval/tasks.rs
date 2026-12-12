@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WORKER_LIMIT: &str = "join worker limit exceeded";
+
 struct Task {
     job: Job,
     span: Span,
@@ -246,6 +248,34 @@ impl Vm<'_> {
 
     pub(super) fn await_task(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         if let ExprKind::Call(n, args) = &expr.kind
+            && n.text == "Http.while_open"
+        {
+            let server = self.expr(&args[0], env)?;
+            let stop = crate::host::server_stop(&server);
+            let task = self.prepare(&args[1], env)?;
+            // A width-one cancellation scope is shared by all nested workers.
+            // Unlike Task.select it does not consume an extra worker.
+            let depth = self.depth;
+            let measures = self.measures.len();
+            self.control.groups.push((stop.clone(), 1));
+            let result = self.start(task);
+            self.control.groups.pop();
+            self.depth = depth;
+            self.measures.truncate(measures);
+            let result = match result {
+                Err(e)
+                    if e.code == "SHK-R009"
+                        && stop.get().is_some()
+                        && !self.control.cancelled() =>
+                {
+                    Err("HTTP server closed".into())
+                }
+                Err(e) if e.code == "SHK-R005" && e.message == WORKER_LIMIT => Err(e.message),
+                other => Ok(other?),
+            };
+            return Ok(crate::host::outcome(result, expr.span)?);
+        }
+        if let ExprKind::Call(n, args) = &expr.kind
             && n.text == "Task.timeout"
         {
             let ms = self.expr(&args[0], env)?.integer();
@@ -290,17 +320,8 @@ impl Vm<'_> {
         // A binary tree used to be limited to depth five. Bound the product
         // instead, so wider groups cannot multiply the old 32-worker limit.
         let width = tasks.len();
-        let workers = self
-            .control
-            .groups
-            .iter()
-            .fold(width, |n, (_, size)| n * size);
-        if workers > crate::check::MAX_TASKS {
-            return Err(Diagnostic::new(
-                "SHK-R005",
-                span,
-                "join worker limit exceeded",
-            ));
+        if width > self.control.worker_limit() {
+            return Err(Diagnostic::new("SHK-R005", span, WORKER_LIMIT));
         }
         let stop = Arc::new(OnceLock::new());
         let mut control = self.control.clone();

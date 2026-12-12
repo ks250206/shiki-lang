@@ -138,6 +138,19 @@ mod enabled {
     }
 
     #[test]
+    fn configured_body_limit_applies_before_quic_connection() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut grants = policy(addr);
+        grants["body_limit"] = json!(2);
+        assert_eq!(
+            run(&request(addr), grants),
+            "Err(HTTP body exceeds 2 bytes)\n"
+        );
+        assert_quiet(&socket);
+    }
+
+    #[test]
     fn timeout_releases_local_udp_port() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
