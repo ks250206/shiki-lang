@@ -1,4 +1,5 @@
 pub mod javascript;
+mod native_cache;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -186,27 +187,27 @@ pub fn fetch_runtime() -> Fallible<()> {
     Ok(())
 }
 
+const RUSTC_FLAGS: [&str; 4] = [
+    "--edition=2024",
+    "-Cpanic=abort",
+    "-Cdebuginfo=0",
+    "-Cstrip=symbols",
+];
+
 fn compile_program(
-    checked: &Checked<'_>,
+    code: &str,
+    features: &[&str],
     dir: &Path,
     target: &str,
     suffix: &str,
 ) -> Fallible<std::path::PathBuf> {
     let source = dir.join("program.rs");
     let mut binary = dir.join("program").with_extension(suffix);
-    fs::write(&source, checked.lower()?).map_err(io)?;
+    fs::write(&source, code).map_err(io)?;
     let triple = if target == "wasm" { WASI } else { HOST };
-    let features = checked.runtime_features();
     let mut compiler = if features.is_empty() {
         let mut rustc = Command::new("rustc");
-        rustc.args([
-            "--edition=2024",
-            "-Cpanic=abort",
-            "-Cdebuginfo=0",
-            "-Cstrip=symbols",
-            "--target",
-            triple,
-        ]);
+        rustc.args(RUSTC_FLAGS).args(["--target", triple]);
         rustc.arg(&source).arg("-o").arg(&binary);
         if target == "mir" {
             rustc.arg("--emit=mir");
@@ -281,8 +282,32 @@ pub fn compile(
             ));
         }
     };
+    let code = checked.lower()?;
+    let features = checked.runtime_features();
+    let path = output.map_or_else(|| input.with_extension(suffix), Into::into);
+    if !run
+        && (path == input
+            || path.extension().is_some_and(|ext| ext == "shiki")
+            || path.is_symlink())
+    {
+        return Err(err("refusing to overwrite source or symlink"));
+    }
+    // Never bypass an offline Cargo build, WASI validation, or a fresh run.
+    let cache = if !run && target == "native" && features.is_empty() {
+        native_cache::Record::new(&code)
+    } else {
+        None
+    };
+    if let Some(record) = cache.as_ref().and_then(|c| c.hit(&path)) {
+        if json {
+            println!("{record}");
+        } else {
+            println!("{}", path.display());
+        }
+        return Ok(());
+    }
     let dir = tempfile::tempdir().map_err(io)?;
-    let binary = compile_program(checked, dir.path(), target, suffix)?;
+    let binary = compile_program(&code, &features, dir.path(), target, suffix)?;
     if run || target == "wasm" {
         let mut runner = if target == "wasm" {
             let mut node = Command::new("node");
@@ -309,11 +334,6 @@ pub fn compile(
         }
     }
     if !run {
-        let path = output.map_or_else(|| input.with_extension(suffix), Into::into);
-        if path == input || path.extension().is_some_and(|ext| ext == "shiki") || path.is_symlink()
-        {
-            return Err(err("refusing to overwrite source or symlink"));
-        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -321,8 +341,19 @@ pub fn compile(
         let tmp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
         fs::copy(&binary, tmp.path()).map_err(io)?;
         tmp.persist(&path).map_err(|e| io(e.error))?;
+        // Hash our private binary, not the destination another build can replace.
+        let record = if json || cache.is_some() {
+            Some(metadata(&binary, target))
+        } else {
+            None
+        };
+        if let (Some(cache), Some(Ok(value))) = (cache, &record)
+            && let Some(sha) = value["sha256"].as_str()
+        {
+            let _ = cache.save(sha);
+        }
         if json {
-            println!("{}", metadata(&binary, target)?);
+            println!("{}", record.unwrap()?);
         } else {
             println!("{}", path.display());
         }
