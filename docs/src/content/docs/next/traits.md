@@ -63,4 +63,63 @@ impl Area for Square {
 
 - メソッド名、引数と戻り値の型、`effects` を宣言に合わせます。実装の不足や重複、同じ型のフィールドとメソッドの名前の重複はエラーです。
 - 開発版では `struct` または `enum` を定義したモジュールに `impl` を書きます。固有メソッドの公開には `pub fn` を使います。トレイトのメソッドは `trait` の公開範囲に従います。
-- 型パラメータごとに1つの制約を指定できます。関連型、既定の実装、型パラメータを持つメソッドは今後の拡張です。
+- 関連型、既定の実装、メソッド固有の追加の型パラメータは今後の拡張です。
+
+## 複数の制約を使う
+
+`+` でつないだトレイトは、すべて実装する必要があります。ここでは要素の型にかかわらず、同じ方法で測定名と件数を取得します。
+
+```shiki
+trait Named { fn name(self: Self) -> String }
+trait Counted { fn count(self: Self) -> Int }
+struct Series[T] { label: String, values: Array[T] }
+
+impl[T] Named for Series[T] {
+  fn name(self: Self) -> String { self.label }
+}
+impl[T] Counted for Series[T] {
+  fn count(self: Self) -> Int { self.values.len() }
+}
+
+fn summary[S: Named + Counted](s: S) -> (String, Int) {
+  (s.name(), s.count())
+}
+
+fn main() effects { Console } {
+  let data = Series { label: "室温", values: [22.5, 23.0] }
+  println(summary[Series[F64]](data))
+}
+```
+
+```text title="実行結果"
+(室温, 2)
+```
+
+`Counted` を実装しない型を渡すと `SHK-T007` になります。制約の重複や、複数の制約が提供する同名のメソッドを呼ぶ場合もエラーです。
+
+## 受け手の型引数に制約を付ける
+
+`impl[T: Counted] Counted for Group[T]` は、中身の `T` が `Counted` を実装するときだけ、外側の `Group[T]` も件数を返せるという宣言です。グループを重ねたときも、一番内側まで制約を検査します。
+
+```shiki
+trait Counted { fn count(self: Self) -> Int }
+struct Samples { xs: Array[Int] }
+struct Group[T] { item: T }
+
+impl Counted for Samples {
+  fn count(self: Self) -> Int { self.xs.len() }
+}
+impl[T: Counted] Counted for Group[T] {
+  fn count(self: Self) -> Int { self.item.count() }
+}
+fn count[T: Counted](x: T) -> Int { x.count() }
+
+fn main() effects { Console } {
+  let data = Samples { xs: [3, 5, 7] }
+  println(count(Group { item: Group { item: data } }))
+}
+```
+
+```text title="実行結果"
+3
+```

@@ -216,10 +216,17 @@ async fn main() effects { Async, Console } {
     );
     let rows = report["functions"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
+    for phase in ["load", "check", "run"] {
+        let measured = &report["allocations"][phase];
+        assert!(measured["count"].as_u64().unwrap() > 0);
+        assert!(measured["bytes"].as_u64().unwrap() >= measured["count"].as_u64().unwrap());
+    }
     for (name, calls) in [("rec", 6), ("work", 2), ("main", 1)] {
         let row = rows.iter().find(|r| r["name"] == name).unwrap();
         assert_eq!(row["calls"], calls);
         assert!(row["inclusiveNs"].is_u64());
+        assert!(row["intervalAllocations"]["count"].as_u64().unwrap() > 0);
+        assert!(row["intervalAllocations"]["bytes"].as_u64().unwrap() > 0);
     }
 }
 
@@ -459,4 +466,26 @@ fn signed_remote_mirror_binds_origin_identity_and_content_before_import() {
     run(&app, &["lock", "--registry", "../verified"]);
     fs::remove_dir_all(dir.join("verified")).unwrap();
     assert_eq!(run(&app, &["run", "--offline"]).stdout, b"42\n");
+}
+
+#[test]
+fn profile_counts_more_allocation_traffic_for_a_loop_and_rejects_incomplete_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("main.shiki");
+    let profile = |end| {
+        fs::write(&file,format!("fn step(n:Int)->Int {{ n+1 }} fn main() {{ let mut n=0\n while n < {end} {{ n=step(n) }} }}")).unwrap();
+        json_out(run(dir, &["profile", "main.shiki"]))
+    };
+    let once = profile(1);
+    let repeated = profile(128);
+    for key in ["count", "bytes"] {
+        let measure = |report: &Value| report["allocations"]["run"][key].as_u64().unwrap();
+        assert!(measure(&repeated) > measure(&once));
+    }
+    for src in ["fn main() { assert false }", "fn main() { let n:Int=true }"] {
+        fs::write(&file, src).unwrap();
+        let out = invoke(dir, &["profile", "main.shiki"], false);
+        assert!(out.stdout.is_empty());
+    }
 }

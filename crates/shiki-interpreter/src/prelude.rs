@@ -2,7 +2,7 @@
 //! the same signature resolver. Inference creates a fresh U for each map/fold.
 use crate::Ty;
 use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
-use shiki_syntax::{Dtype, Numeric};
+use shiki_syntax::{Dtype, Numeric, Width};
 
 pub const METHODS: &[&str] = &[
     "abs",
@@ -60,11 +60,13 @@ pub const METHODS: &[&str] = &[
     "reduce",
     "relu",
     "remove",
+    "saturating_add",
     "second_derivative",
     "sin",
     "skip",
     "skip_while",
     "slice",
+    "reachable",
     "sorted",
     "split",
     "sqrt",
@@ -73,21 +75,41 @@ pub const METHODS: &[&str] = &[
     "take",
     "take_while",
     "tanh",
+    "to_bf16",
+    "to_f16",
+    "to_f32",
     "to_f64",
     "to_fixed",
+    "to_i8",
+    "to_i16",
+    "to_i32",
+    "to_i128",
     "to_int",
     "to_string",
+    "to_u8",
+    "to_u16",
+    "to_u32",
+    "to_u64",
+    "to_u128",
     "trim",
     "try_fold",
     "unwrap_or",
     "value_and_grad",
     "values",
+    "wrapping_add",
     "zip",
 ];
 
 pub fn signatures() -> std::collections::BTreeMap<String, String> {
     let param = |s: &str| Box::new(Ty::Param(s.into()));
     let mut api = std::collections::BTreeMap::new();
+    let widths = || {
+        Width::ALL
+            .iter()
+            .copied()
+            .map(Ty::Fixed)
+            .chain([Dtype::F16, Dtype::BF16, Dtype::F32].map(Ty::Narrow))
+    };
     for ty in [
         Int,
         Ty::String,
@@ -100,7 +122,10 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         Map(param("K"), param("V")),
         Set(param("K")),
         Iterator(param("T")),
-    ] {
+    ]
+    .into_iter()
+    .chain(widths())
+    {
         for name in METHODS {
             if let Some(method) = signature(&ty, name, |n| Ty::Param(n.into())) {
                 api.insert(format!("{ty}.{name}"), method.to_string());
@@ -123,7 +148,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         }
     }
     // Shape-dependent overloads use a concrete vector and multi-column RHS.
-    for dt in [Dtype::F32, Dtype::F64] {
+    for dt in Dtype::ALL {
         for (name, rows, rhs) in [("solve", 2, vec![2]), ("least_squares", 3, vec![3, 2])] {
             let a = Ty::Numeric(Numeric::Tensor(dt, vec![rows, 2]));
             let b = Ty::Numeric(Numeric::Tensor(dt, rhs));
@@ -134,7 +159,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             );
         }
     }
-    for dtype in [Dtype::F32, Dtype::F64] {
+    for dtype in Dtype::ALL {
         let tensor = Ty::Numeric(Numeric::Tensor(dtype, vec![2, 3]));
         for name in [
             "grad",
@@ -156,7 +181,10 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             .unwrap()
             .to_string(),
     );
-    for element in [Int, Ty::F64, Ty::Char, Ty::Bool, Ty::String] {
+    for element in [Int, Ty::F64, Ty::Char, Ty::Bool, Ty::String]
+        .into_iter()
+        .chain(widths())
+    {
         let array = Array(Box::new(element));
         api.insert(
             format!("{array}.sorted"),
@@ -202,7 +230,13 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String, "join_path") => (vec![Ty::String], Ty::Option(Box::new(Ty::String))),
         (Ty::String, "to_f64") => (vec![], Ty::Option(Box::new(Ty::F64))),
         (Ty::F64, "to_fixed") => (vec![Int], Ty::Option(Box::new(Ty::String))),
-        (Ty::F64, "is_finite") => (vec![], Bool),
+        (Ty::Narrow(_) | Ty::F64, "is_finite") => (vec![], Bool),
+        (Ty::Narrow(_) | Ty::Fixed(_), "to_f64") => (vec![], Ty::F64),
+        (Ty::F64, op) if let Some(dt) = Dtype::conversion(op) => (vec![], Ty::Narrow(dt)),
+        (Int | Ty::String, op) if let Some(w) = Width::conversion(op) => {
+            (vec![], Ty::Option(Box::new(Ty::Fixed(w))))
+        }
+        (Ty::Fixed(_), "to_int") => (vec![], Ty::Option(Box::new(Int))),
         (Ty::F64, "sqrt" | "abs" | "sin" | "cos" | "exp" | "ln" | "tanh" | "stop_gradient")
         | (Int, "to_f64") => (vec![], Ty::F64),
         (Ty::Numeric(Numeric::Tensor(dt, shape)), "add_bias") if shape.len() == 2 => (
@@ -231,7 +265,9 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 Ty::Result(Box::new(result), Box::new(Ty::String)),
             )
         }
-        (Int | Bool | Ty::Char | Ty::F64, "to_string") => (vec![], Ty::String),
+        (Int | Ty::Fixed(_) | Ty::Narrow(_) | Bool | Ty::Char | Ty::F64, "to_string") => {
+            (vec![], Ty::String)
+        }
         (Array(t), "coordinates")
             if matches!(t.as_ref(), Ty::F64 | Ty::Numeric(Numeric::Quantity(_))) =>
         {
@@ -271,9 +307,11 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String, "trim") => (vec![], Ty::String),
         (Ty::String, "split") => (vec![Ty::String], Array(Box::new(Ty::String))),
         (Ty::String, "to_int") => (vec![], Ty::Option(Box::new(Int))),
-        (Int, "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem") => {
-            (vec![Int], Ty::Option(Box::new(Int)))
-        }
+        (
+            Int | Ty::Fixed(_),
+            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem",
+        ) => (vec![ty.clone()], Ty::Option(Box::new(ty.clone()))),
+        (Int | Ty::Fixed(_), "wrapping_add" | "saturating_add") => (vec![ty.clone()], ty.clone()),
         (Ty::Option(_), "is_some" | "is_none") | (Ty::Result(..), "is_ok" | "is_err") => {
             (vec![], Bool)
         }
@@ -281,8 +319,15 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String | Array(_) | Map(..) | Set(_), "is_empty") => (vec![], Bool),
         (Array(t), "push") => (vec![*t.clone()], ty.clone()),
         (Array(_), "slice") => (vec![Int, Int], Ty::Option(Box::new(ty.clone()))),
-        (Array(t), "sorted") if matches!(**t, Int | Ty::F64 | Ty::Char | Bool | Ty::String) => {
+        (Array(t), "sorted") if t.numeric() || matches!(**t, Ty::Char | Bool | Ty::String) => {
             (vec![], ty.clone())
+        }
+        (Array(_), "reachable") => {
+            let indices = Array(Box::new(Int));
+            (
+                vec![Array(Box::new(indices.clone())), indices],
+                Ty::Result(Box::new(ty.clone()), Box::new(Ty::String)),
+            )
         }
         (Array(t), "zip") => {
             let u = fresh("U");

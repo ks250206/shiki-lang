@@ -8,14 +8,15 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | コマンド | 動作 |
 | --- | --- |
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
+| `shiki check file.shiki --all` | [独立した複数のエラーをまとめて報告](../../guide/tools/#複数の誤りをまとめて調べる) |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki run file.shiki --stdin -- ARG...` | [標準入力とプログラム用の引数を渡す](../../guide/files/) |
 | `shiki run app.shiki --policy host.json` | [外部操作に必要な権限を指定](../../guide/async/) |
-| `shiki kernel file.shiki` | [自然数の等式と公理への依存を検査](../../guide/kernel/) |
-| `shiki model file.json` | 有限状態機械の到達可能な禁止状態・行き止まりを調べる |
+| `shiki kernel file.shiki` | [自然数・添字付きベクトルの等式と公理への依存を検査](../../guide/kernel/) |
+| `shiki model file.json` | [有限状態機械の禁止状態・行き止まり・時相条件を検査](../../guide/kernel/) |
 | `shiki inspect file.shiki` | [型付き Hole とリビジョンを確認](../../guide/assist/) |
-| `shiki patch file.shiki edit.json` | 式を補って再検査し、変更後のソースを標準出力に表示 |
-| `shiki notebook file.shiki` | 関数をセルとして依存順に計算 |
+| `shiki patch file.shiki edit.json` | 1つ以上のファイルの Hole を補い、全体を再検査して変更案を表示 |
+| `shiki notebook file.shiki [--modules modules.json]` | 指定したモジュールを読み、関数をセルとして依存順に計算 |
 | `shiki notebook file.shiki --html` | [対話型の図](../../guide/plot/) を含む自己完結した HTML を標準出力に書く |
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
@@ -34,7 +35,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |
 | `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止 |
 | `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |
-| `shiki profile file.shiki` | [関数別に実行時間を計測](../../guide/profile/) |
+| `shiki profile file.shiki` | [実行時間とヒープの割り当てを計測](../../guide/profile/) |
 | `shiki abi app.wasm --metadata app.json` | ABI とハッシュを照合。v0.9・v1.0 開発版からの移行には `--compatible` を追加 |
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
@@ -78,7 +79,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-R008` | 配列の長さとテンソルの要素数 |
 | `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |
 | `SHK-K001` / `SHK-K002` | 証明規則と証明書の対応 |
-| `SHK-M001` | 状態名と遷移先の宣言 |
+| `SHK-M001` | 状態名、遷移先、時相条件の宣言 |
 | `SHK-H001` / `SHK-H002` | 未実装の式・パッチの対象やリビジョン |
 | `SHK-N005` | セルの循環参照や未対応の宣言 |
 | `SHK-E001` | `effects` 宣言と呼び出し元 |
@@ -99,9 +100,10 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 ```sh
 shiki check sample.shiki --format json
+shiki check sample.shiki --all --format json
 shiki doctor --format json
 ```
 
-機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
+`--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 
 終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。

@@ -6,9 +6,13 @@ use std::{
 };
 
 struct Task {
-    callee: String,
-    args: Vec<Value>,
+    job: Job,
     span: Span,
+}
+
+enum Job {
+    Call { callee: Name, args: Vec<Value> },
+    Join(Vec<Task>),
 }
 
 impl Vm<'_> {
@@ -16,13 +20,24 @@ impl Vm<'_> {
         let ExprKind::Call(n, args) = &expr.kind else {
             unreachable!("checked task")
         };
-        let args = args
-            .iter()
-            .map(|e| self.expr(e, env))
-            .collect::<Result<_, _>>()?;
+        let job = if n.text == "Task.join" {
+            Job::Join(
+                args.iter()
+                    .map(|e| self.prepare(e, env))
+                    .collect::<Result<_, _>>()?,
+            )
+        } else {
+            let callee: &Name = n;
+            Job::Call {
+                callee: callee.clone(),
+                args: args
+                    .iter()
+                    .map(|e| self.expr(e, env))
+                    .collect::<Result<_, _>>()?,
+            }
+        };
         Ok(Task {
-            callee: n.text.clone(),
-            args,
+            job,
             span: expr.span,
         })
     }
@@ -31,11 +46,17 @@ impl Vm<'_> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
-        let value = if let Some(sig) = self.globals.functions.get(&t.callee) {
-            self.invoke(sig.function, t.args)?
-        } else {
-            let result = self.policy.call(&self.control, &t.callee, &t.args);
-            crate::host::outcome(result, t.span)?
+        let value = match t.job {
+            Job::Join(tasks) => self.join(tasks, t.span)?,
+            Job::Call { callee, args } => {
+                if let Some(sig) = self.globals.functions.get(&callee.text) {
+                    self.invoke(sig.function, args)?
+                } else {
+                    let schema = self.globals.codecs.get(&callee.span);
+                    let result = self.policy.call(&self.control, &callee.text, &args, schema);
+                    crate::host::outcome(result, t.span)?
+                }
+            }
         };
         // A suspended operation can finish because its enclosing scope was
         // cancelled. Don't hand its host error back to a cancelled continuation.
@@ -50,11 +71,6 @@ impl Vm<'_> {
             unreachable!("checked task")
         };
         match n.text.as_str() {
-            "Task.join" => {
-                let left = self.prepare(&args[0], env)?;
-                let right = self.prepare(&args[1], env)?;
-                Ok(self.join(left, right, expr.span)?)
-            }
             "Task.timeout" => {
                 let ms = self.expr(&args[0], env)?.integer();
                 let task = self.prepare(&args[1], env)?;
@@ -97,20 +113,29 @@ impl Vm<'_> {
         }
     }
 
-    fn join(&mut self, left: Task, right: Task, span: Span) -> Fallible<Value> {
-        if self.control.groups.len() >= 5 {
+    fn join(&mut self, mut tasks: Vec<Task>, span: Span) -> Fallible<Value> {
+        // A binary tree used to be limited to depth five. Bound the product
+        // instead, so wider groups cannot multiply the old 32-worker limit.
+        let width = tasks.len();
+        let workers = self
+            .control
+            .groups
+            .iter()
+            .fold(width, |n, (_, size)| n * size);
+        if workers > crate::check::MAX_TASKS {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 span,
-                "join nesting limit exceeded",
+                "join worker limit exceeded",
             ));
         }
         let stop = Arc::new(AtomicBool::new(false));
         let mut control = self.control.clone();
-        control.groups.push(stop.clone());
+        control.groups.push((stop.clone(), width));
         let (globals, captures, policy, depth) =
             (self.globals, self.captures, self.policy, self.depth);
         let measures = &self.measures;
+        let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let run = |t| {
             let mut out = vec![];
             let mut vm = Vm {
@@ -123,29 +148,52 @@ impl Vm<'_> {
                 cells: None,
                 out: &mut out,
             };
-            let res = vm.start(t);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.start(t)))
+                .unwrap_or_else(|_| Err(error()));
             if res.is_err() {
                 stop.store(true, Ordering::Release);
             }
             (res, out)
         };
-        let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
-        let ((a, first), (b, second)) = std::thread::scope(|s| -> Fallible<_> {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(s, || run(left))
-                .map_err(|_| error())?;
-            let b = run(right);
-            Ok((worker.join().map_err(|_| error())?, b))
+        let jobs = std::thread::scope(|s| -> Fallible<_> {
+            let last = tasks.pop().expect("checked join arity");
+            let mut children = Vec::with_capacity(width - 1);
+            for task in tasks {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(s, || run(task))
+                    .map_err(|_| {
+                        // The scope will still wait for already-started children.
+                        stop.store(true, Ordering::Release);
+                        error()
+                    })?;
+                children.push(worker);
+            }
+            let current = run(last);
+            let mut results = Vec::with_capacity(width);
+            for child in children {
+                results.push(child.join().map_err(|_| error())?);
+            }
+            results.push(current);
+            Ok(results)
         })?;
-        for bytes in [first, second] {
+        let mut values = Vec::with_capacity(width);
+        let mut failure: Option<Diagnostic> = None;
+        for (result, bytes) in jobs {
             self.out
                 .write_all(&bytes)
                 .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+            match result {
+                Ok(value) => values.push(value),
+                // A sibling observing cancellation must never hide the cause.
+                Err(e) if failure.as_ref().is_none_or(|d| d.code == "SHK-R009") => {
+                    failure = Some(e)
+                }
+                Err(_) => {}
+            }
         }
-        match (a, b) {
-            (Ok(x), Ok(y)) => Value::array(vec![x, y], span),
-            (Err(e), Err(f)) if e.code == "SHK-R009" => Err(f),
-            (Err(e), _) | (_, Err(e)) => Err(e),
+        match failure {
+            Some(e) => Err(e),
+            None => Value::array(values, span),
         }
     }
 }

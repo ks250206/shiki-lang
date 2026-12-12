@@ -115,3 +115,84 @@ fn edition_numeric_and_unicode_boundaries() {
         parse_expression(good).unwrap();
     }
 }
+
+#[test]
+fn recovery_preserves_bytes_and_resynchronizes_at_statements_and_declarations() {
+    let src = "\u{feff}// 測定\r\nfn broken() { let = 1; let x = ; let y = 7 }\r\n\
+               fn bad(x: ) { }\r\nfn ok() { let a = 1 }\r\nfn last() { let z = $ }";
+    let (tree, errors) = parse_recovering(src, 42);
+    assert_eq!(tree.text(src), src);
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    let spans: Vec<_> = errors
+        .iter()
+        .map(|d| {
+            assert_eq!(d.span.file, 42);
+            (d.code, &src[d.span.start..d.span.end])
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("SHK-P001", "="),
+            ("SHK-P001", ";"),
+            ("SHK-P001", ")"),
+            ("SHK-L001", "$")
+        ]
+    );
+    let functions = tree
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            Element::Node(n) if n.kind == "Function" => Some(n.text(src)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 3);
+    assert!(functions[1].starts_with("fn ok"));
+    assert!(parse(src).is_err());
+    assert!(format_source(src).is_err());
+}
+
+#[test]
+fn recovery_consumes_truncated_and_malformed_input_without_panicking() {
+    let src = "module .\r\nimport .\nfn a() { let s = \"あ\n let y = ; }\n\
+               fn f() { foo(\n let z = ;\nfn g() { let t = ; }\n/* 終";
+    for end in src.char_indices().map(|(i, _)| i).chain([src.len()]) {
+        let prefix = &src[..end];
+        let (tree, errors) = parse_recovering(prefix, 3);
+        assert_eq!(tree.text(prefix), prefix);
+        assert_eq!(
+            errors.is_empty(),
+            parse(prefix).is_ok(),
+            "{prefix:?}: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.span.file == 3 && prefix.get(e.span.start..e.span.end).is_some())
+        );
+        assert!(errors.windows(2).all(|pair| pair[0].span < pair[1].span));
+    }
+    let (_, errors) = parse_recovering(src, 3);
+    assert!(errors.len() >= 7, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.span.start == src.rfind(';').unwrap())
+    );
+}
+
+#[test]
+fn recovered_cst_keeps_successful_files_unchanged_and_bounds_depth() {
+    let good = include_str!("../../../examples/tree.shiki");
+    let (tree, errors) = parse_recovering(good, 0);
+    assert!(errors.is_empty());
+    assert_eq!(tree.text(good), good);
+    let src = format!(
+        "fn too_big() {{ 1{} }}\nfn f() {{ let b = ; }}",
+        "+1".repeat(1000)
+    );
+    let (tree, errors) = parse_recovering(&src, 0);
+    assert_eq!(tree.text(&src), src);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}

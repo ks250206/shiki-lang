@@ -10,6 +10,8 @@ pub enum Ty {
     Unit,
     Never,
     Int,
+    Fixed(Width),
+    Narrow(Dtype),
     F64,
     Bool,
     Char,
@@ -30,6 +32,8 @@ impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Numeric(n) => n.fmt(f),
+            Self::Fixed(w) => write!(f, "{w:?}"),
+            Self::Narrow(d) => write!(f, "{d:?}"),
             Self::Param(n) => f.write_str(&display_name(n)),
             Self::Named(n, args) => {
                 if args.is_empty() {
@@ -76,6 +80,8 @@ impl Ty {
         match value {
             Literal::Unit => Self::Unit,
             Literal::Int(_) => Self::Int,
+            Literal::Fixed(n) => Self::Fixed(n.width()),
+            Literal::Narrow(d, _) => Self::Narrow(*d),
             Literal::Float(_) => Self::F64,
             Literal::Bool(_) => Self::Bool,
             Literal::Char(_) => Self::Char,
@@ -83,17 +89,25 @@ impl Ty {
         }
     }
     pub fn check_key(&self, span: Span) -> Fallible<()> {
-        if matches!(self, Self::Int | Self::Bool | Self::Char | Self::String) {
+        if matches!(
+            self,
+            Self::Int | Self::Fixed(_) | Self::Bool | Self::Char | Self::String
+        ) {
             Ok(())
         } else {
             Err(Diagnostic::new(
                 "SHK-T008",
                 span,
-                format!("expected Int, Bool, Char or String as collection key, found {self}"),
+                format!(
+                    "expected an integer, Bool, Char or String as collection key, found {self}"
+                ),
             ))
         }
     }
     pub fn negatable(&self) -> bool {
+        if let Self::Fixed(width) = self {
+            return matches!(width, Width::I8 | Width::I16 | Width::I32 | Width::I128);
+        }
         self.numeric()
             || matches!(
                 self,
@@ -114,7 +128,10 @@ impl Ty {
         })))
     }
     pub fn numeric(&self) -> bool {
-        matches!(self, Self::Int | Self::F64)
+        matches!(
+            self,
+            Self::Int | Self::Fixed(_) | Self::Narrow(_) | Self::F64
+        )
     }
     // Rebuild a type while substituting only the selected leaves. Declared
     // parameters are rigid inside a body and freshened at each call site.
@@ -216,12 +233,19 @@ pub struct Signature<'a> {
 }
 
 impl Signature<'_> {
-    pub fn instantiate(&self, inf: &mut Inference, span: Span) -> Ty {
+    pub fn instantiate(&self, inf: &mut Inference, span: Span, explicit: &[Ty]) -> Ty {
+        debug_assert!(explicit.is_empty() || explicit.len() == self.function.generics.len());
         let vars: HashMap<_, _> = self
             .function
             .generics
             .iter()
-            .map(|n| (&n.text, inf.fresh()))
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    &n.text,
+                    explicit.get(i).cloned().unwrap_or_else(|| inf.fresh()),
+                )
+            })
             .collect();
         for param in &self.function.generics {
             inf.copy_required.push((
@@ -262,9 +286,10 @@ impl ModuleLayout {
 #[derive(Default)]
 pub struct Globals<'a> {
     pub affine: HashSet<String>,
+    pub copy_slots: HashMap<String, HashSet<usize>>,
     pub methods: HashMap<String, HashMap<String, Signature<'a>>>,
     pub traits: HashMap<String, Interface>,
-    pub implemented: HashSet<(String, String)>,
+    implemented: HashMap<(String, String), &'a Impl>,
     pub functions: HashMap<String, Signature<'a>>,
     pub codecs: HashMap<Span, crate::codec::Shape>,
     pub records: HashMap<String, HashMap<String, Ty>>,
@@ -380,6 +405,14 @@ impl<'a> Globals<'a> {
                 .filter(|s| s.affine)
                 .map(|s| s.name.text.clone()),
         );
+        g.affine.extend(
+            program
+                .enums
+                .iter()
+                .filter(|e| e.affine)
+                .map(|e| e.name.text.clone()),
+        );
+        g.collect_copy_slots(program);
         let mut values = HashSet::new();
         for s in &program.structs {
             let mut fields = HashMap::new();
@@ -393,6 +426,13 @@ impl<'a> Globals<'a> {
                         .insert(field.text.clone());
                 }
                 let ty = g.ty(ty, &s.generics)?;
+                if field.text == "@inner" && matches!(ty, Ty::Named(..)) {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        field.span,
+                        "newtype requires a scalar base",
+                    ));
+                }
                 if !s.affine {
                     g.copyable(&ty, field.span, "use an affine struct to store this field")?;
                 }
@@ -421,8 +461,10 @@ impl<'a> Globals<'a> {
                     .iter()
                     .map(|t| g.ty(t, &e.generics))
                     .collect::<Fallible<_>>()?;
-                for ty in &types {
-                    g.copyable(ty, v.span, "enum payloads must be copyable")?;
+                if !e.affine {
+                    for ty in &types {
+                        g.copyable(ty, v.span, "use an affine enum to store this payload")?;
+                    }
                 }
                 g.variants
                     .insert(v.text.clone(), (e.name.text.clone(), types));
@@ -490,6 +532,14 @@ impl<'a> Globals<'a> {
                 .get(record)
                 .is_some_and(|fields| !fields.contains_key("@inner"))
     }
+    // These names are contextual. Existing user declarations keep precedence.
+    pub fn fixed_limit(&self, path: &str) -> Option<Fixed> {
+        let (owner, member) = path.split_once('.')?;
+        if self.names.contains(owner) {
+            return None;
+        }
+        Width::named(owner)?.limit(member)
+    }
     pub fn complex_constructor(&self, name: &str) -> bool {
         name == "Complex" && !self.variants.contains_key(name) && !self.functions.contains_key(name)
     }
@@ -544,6 +594,14 @@ impl<'a> Globals<'a> {
             return resolve(part)?.complex(span);
         }
         if !self.names.contains(name) {
+            if args.is_empty() {
+                if let Some(w) = Width::named(name) {
+                    return Ok(Ty::Fixed(w));
+                }
+                if let Some(d) = Dtype::named(name) {
+                    return Ok(Ty::Narrow(d));
+                }
+            }
             return Err(Diagnostic::new(
                 "SHK-N001",
                 span,
@@ -756,6 +814,44 @@ fn trait_error(n: &Name, message: impl Into<String>) -> Diagnostic {
 }
 
 impl<'a> Globals<'a> {
+    // Impl bounds always descend into a proper argument of the receiver.
+    // Deduplicate requirements at a type node when several paths imply them.
+    pub fn implements(&self, ty: &Ty, bound: &str, available: &[(Name, Name)]) -> bool {
+        let mut pending = vec![(ty, bound)];
+        let mut visited = HashSet::new();
+        while let Some((ty, required)) = pending.pop() {
+            if !visited.insert((std::ptr::from_ref(ty), required)) {
+                continue;
+            }
+            match ty {
+                Ty::Param(param) => {
+                    if !available
+                        .iter()
+                        .any(|(p, b)| p.text == *param && b.text == required)
+                    {
+                        return false;
+                    }
+                }
+                Ty::Named(name, args) => {
+                    let Some(imp) = self.implemented.get(&(name.clone(), required.to_owned()))
+                    else {
+                        return false;
+                    };
+                    for (param, needed) in &imp.bounds {
+                        let i = imp
+                            .generics
+                            .iter()
+                            .position(|p| p.text == param.text)
+                            .expect("bound references a declared parameter");
+                        pending.push((&args[i], &needed.text));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {
         let mut names = self.names.clone();
         for t in &program.traits {
@@ -799,10 +895,19 @@ impl<'a> Globals<'a> {
                 },
             );
         }
-        for f in &program.functions {
-            for (_, bound) in &f.bounds {
+        for constraints in program
+            .functions
+            .iter()
+            .map(|f| &f.bounds)
+            .chain(program.impls.iter().map(|i| &i.bounds))
+        {
+            let mut bounds = HashSet::new();
+            for (parameter, bound) in constraints {
                 if !self.traits.contains_key(&bound.text) {
                     return Err(unknown(bound));
+                }
+                if !bounds.insert((&parameter.text, &bound.text)) {
+                    return Err(trait_error(bound, "duplicate trait bound"));
                 }
             }
         }
@@ -817,7 +922,11 @@ impl<'a> Globals<'a> {
             }
             let interface = if let Some(n) = &i.interface {
                 let t = self.traits.get(&n.text).ok_or_else(|| unknown(n))?;
-                if !self.implemented.insert((target.clone(), n.text.clone())) {
+                if self
+                    .implemented
+                    .insert((target.clone(), n.text.clone()), i)
+                    .is_some()
+                {
                     return Err(trait_error(n, "duplicate trait implementation"));
                 }
                 Some(t)
@@ -828,18 +937,28 @@ impl<'a> Globals<'a> {
                 .into_iter()
                 .flat_map(|t| t.methods.keys())
                 .collect::<std::collections::BTreeSet<_>>();
-            if !self.parameters[target].is_empty() {
+            if self.parameters[target].len() != i.generics.len() {
                 return Err(trait_error(
                     &i.target,
-                    "use a generic function for a parameterized receiver",
+                    "impl must bind all receiver type parameters",
                 ));
             }
-            let receiver = Ty::Named(target.clone(), vec![]);
+            let mut params = HashSet::new();
+            for param in &i.generics {
+                unique(&mut params, param)?;
+                if param.text == "Self" || names.contains(&param.text) {
+                    return Err(trait_error(param, "invalid or shadowed impl parameter"));
+                }
+            }
+            let receiver = Ty::Named(
+                target.clone(),
+                i.generics
+                    .iter()
+                    .map(|n| Ty::Param(n.text.clone()))
+                    .collect(),
+            );
             for m in &i.methods {
                 let name = &m.name.text;
-                if !m.generics.is_empty() {
-                    return Err(trait_error(&m.name, "generic methods are not supported"));
-                }
                 let sig = self.signature(m, interface.map_or(m.name.public, |t| t.public))?;
                 if sig.params.first() != Some(&receiver) || m.params[0].0.text != "self" {
                     return Err(trait_error(

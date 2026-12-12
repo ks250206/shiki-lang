@@ -8,7 +8,7 @@
 
 識別子は `_` または Unicode XID_Start に、ゼロ個以上の XID_Continue を続ける。識別子を NFC で比較し、大文字と小文字を区別する。`reserved` にある単語は識別子にできない。文字列の内容は正規化しない。
 
-整数は 10 進数、または `0b`、`0o`、`0x` に続く 2、8、16 進数。`i64` 接尾辞を許す。浮動小数点数は 10 進の整数部の後に小数部または指数部を必要とし、`f64` 接尾辞を許す。小数点直後には数字、指数記号 `e` または `E` の直後には任意の符号と数字が必要。数字の間に 1 個の `_` を置ける。範囲外の整数と有限値にならない浮動小数点リテラルはエラー。負号を伴う整数リテラルは符号を含めて範囲を検査する。
+整数は 10 進数、または `0b`、`0o`、`0x` に続く 2、8、16 進数。接尾辞は `i` または `u` に `8`、`16`、`32`、`64`、`128` のいずれかを続ける。省略時は `Int`。浮動小数点数は 10 進の整数部の後に小数部または指数部を必要とし、`f16`、`bf16`、`f32`、`f64` 接尾辞を許す。省略時は `F64`。小数点直後には数字、指数記号 `e` または `E` の直後には任意の符号と数字が必要。数字の間に 1 個の `_` を置ける。範囲外の整数と有限値にならない浮動小数点リテラルはエラー。負号を伴う整数リテラルは符号を含めて範囲を検査する。
 
 文字列は二重引用符、文字は単一引用符で囲む。生の改行は禁止。`\n`、`\r`、`\t`、`\0`、`\\`、`\"`、`\'`、`\u{...}` を使える。Unicode エスケープは 1 から 6 桁の 16 進数でスカラー値を表す。文字リテラルは展開後にちょうど 1 個のスカラー値を含む。
 
@@ -23,15 +23,16 @@ import     = "import" path [ "as" id ]
 ref        = id [ "." id ]
 decl       = [ "@" "test" ] [ "pub" ] function
            | [ "pub" ] [ "affine" ] "struct" id [ typeParams ] "{" members(field) [ "invariant" expr { sep } ] "}"
-           | [ "pub" ] "enum" id [ typeParams ] "{" members(variant) "}"
+           | [ "pub" ] [ "affine" ] "enum" id [ typeParams ] "{" members(variant) "}"
            | [ "pub" ] "trait" id "{" members(proto) "}"
-           | "impl" ref [ "for" ref ] "{" { [ "pub" ] function [sep] } "}"
+           | "impl" [ "[" nonempty(generic) "]" ] ref [ "for" ref ] [typeParams] "{" { [ "pub" ] function [sep] } "}"
            | [ "pub" ] "newtype" id "=" scalar [ "where" expr ]
 typeParams = "[" nonempty(id) "]"
 field      = [ "pub" ] parameter
 variant    = id [ "(" list(type) ")" ]
 function   = "fn" id [ "[" nonempty(generic) "]" ] signature { contract sep } block
-generic    = id [ ":" ref ]
+generic    = id [ ":" ref { "+" ref } ]
+typeArgs   = "[" nonempty(type) "]"
 proto      = "fn" id signature
 signature  = "(" list(parameter) ")" [ "->" type ] [ "effects" "{" members(id) "}" ]
 parameter  = id ":" type
@@ -41,17 +42,19 @@ factor     = (id | "(" unit ")") [ "^" [ "-" ] decimal ]
 quantity   = "Quantity" "[" "F64" "," unit "]"
 type       = quantity | tuple(type) | ref [ "[" nonempty(type) "]" ] | "fn" "(" list(type) ")" "->" type
 scalar     = "Unit" | "Int" | "I64" | "Bool" | "F64" | "Char" | "String"
+           | "I8" | "I16" | "I32" | "I128" | "U8" | "U16" | "U32" | "U64" | "U128"
+           | "F16" | "BF16" | "F32"
 contract   = ( "requires" | "ensures" | "decreases" ) expr
 block      = "{" members(statement) "}"
 statement  = "let" tuple(pattern) [ ":" type ] "=" expr
            | "let" [ "mut" ] id [ ":" type ] "=" expr
            | "assert" expr | id [ "[" expr "]" ] assign expr | expr
 assign     = "=" | "+=" | "-=" | "*=" | "/=" | "%="
-expr       = prefix { postfix | binary prefix | "|>" ref [ arguments ] }
+expr       = prefix { postfix | binary prefix | "|>" ref [ [typeArgs] arguments ] }
 prefix     = { "-" | "!" } primary
 postfix    = "." decimalIndex | arguments | "[" expr "]" | "." id | "?"
 arguments  = "(" list(expr) ")"
-primary    = tuple(expr) | "break" | "continue" | literal | ref | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
+primary    = tuple(expr) | "break" | "continue" | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
            | ref "{" members(initializer) "}" | block
            | "fn" "(" list(parameter) ")" [ "->" type ] block
            | "if" expr block [ "else" ( block | conditional ) ]
@@ -71,17 +74,23 @@ pattern     = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ]
 
 ## v1.1 の総称型と反復
 
-構造体・列挙型の型引数は宣言時の順序を保ち、構築のたびに新しく推論する。フィールドと列挙子の引数に同じ型引数を代入する。引数の個数と型の一致を検査し、決定できない場合は型注釈を求める。型引数付きの型に対する impl は未対応。タプルは 2 要素以上で、位置、要素数、各要素の型を照合する。decimalIndex は 0 始まりの十進整数。let と for のパターンは必ず成功する必要がある。
+構造体・列挙型の型引数は宣言時の順序を保ち、構築のたびに新しく推論する。フィールドと列挙子の引数に同じ型引数を代入する。引数の個数と型の一致を検査し、決定できない場合は型注釈を求める。タプルは 2 要素以上で、位置、要素数、各要素の型を照合する。decimalIndex は 0 始まりの十進整数。let と for のパターンは必ず成功する必要がある。
 
 break は最も内側のループを直ちに抜け、continue は次の反復へ進む。while の continue では不変条件と減少量を通常の反復終了と同様に検査する。関数・クロージャ境界を越える移動と契約内の移動は拒否する。配列の push、zip、sorted は新しい値を返す。zip は短い方で止まり、slice(start, end) は半開区間が無効なら None。sorted は基本スカラーの昇順で、F64 は total_cmp の全順序。Iterator.enumerate は 0 始まりで、走査ごとに番号を初期化する。
+
+## 型引数を指定する呼び出しと実装
+
+関数の型引数を明示するときはすべてを宣言順に指定する。`f[T](x)` の `f` が局所束縛なら、`f[T]` は添字アクセスである。制約を `+` で並べるとすべてを要求する。同じ制約の重複と、同名のメソッドが複数の制約から見える呼び出しは拒否する。
+
+`impl[T] R[T]` と `impl[T] Trait for R[T]` は、実装の型パラメータを対象型の引数に過不足なく宣言順に用いる。メソッドの `Self` は型引数を含む受け手の型を表す。`impl` の型パラメータに付けた制約は、直接呼び出しとトレイトを介した呼び出しの両方で検査する。構造体の不変条件を検査する `R.try_from[T]` も構造体と同じ型パラメータを持つ。詳細は [ADR 0031](0031-generics.md) に従う。
 
 ## 型と実行
 
 1. モジュール内の宣言を本体より先に解決する。公開には `pub` が必要で、構造体フィールドの可視性は個別に決まる。循環 import はエラー。関数引数は型を明示し、名前付き関数の省略された戻り型は Unit。型引数は呼び出しごとに推論する。曖昧な式は注釈で確定する。束縛は既定で不変。再代入には `let mut` が必要で、コピーした配列やコレクションの観測結果は変わらない。
 2. エントリは引数なしの `main`。受け手、引数、演算のオペランドを左から評価する。`&&` と `||` は短絡し、`if` は選択した枝だけを評価する。`match` は上から最初にパターンとガードが成立した枝を選び、ガードのある枝を網羅性の根拠にしない。`for` は失敗しないパターンを必要とする。
-3. `Int` と `I64` は同じ符号付き 64 ビット整数。加減乗除、単項負号、剰余で表現できない結果は `SHK-R001`。除算は 0 方向に切り捨て、剰余の符号は被除数に従う。`Int.MIN` と `-1` の除算・剰余はともにオーバーフロー。ゼロ除算は `SHK-R002`。シフト数は 0 から 63 まで、左シフトは上位ビットを捨て、右シフトは符号拡張する。`F64` への暗黙変換はない。浮動小数点比較は IEEE 754 に従う。
+3. `Int` と `I64` は同じ符号付き 64 ビット整数。加減乗除、単項負号、剰余で表現できない結果は `SHK-R001`。除算は 0 方向に切り捨て、剰余の符号は被除数に従う。`Int.MIN` と `-1` の除算・剰余はともにオーバーフロー。ゼロ除算は `SHK-R002`。シフト数は 0 以上ビット幅未満、左シフトは上位ビットを捨て、右シフトは符号付きなら符号拡張、符号なしなら 0 拡張する。幅ごとの境界と丸めは [ADR 0032](0032-precision.md) に従う。`F64` への暗黙変換はない。浮動小数点比較は IEEE 754 に従う。
 4. `?` は `Some`、`Ok` の中身を返す。`None`、`Err` は同じ種類の戻り型を持つ関数から早期に戻る。エラー型は一致が必要。`requires` は本体の前、`ensures` は早期返却を含む正常終了時に引数と `result` を使って検査する。偽の `assert` は `SHK-R003`、契約違反は `SHK-R004`。`print` と `println` は Console 効果を要する。後者は末尾に LF を一つ加える。
-5. `Array` は 0 始まり。範囲外の添字は `SHK-R007`、`get` は `None`。`Map` と `Set` のキーは Int、Bool、Char、String。辞書と集合はキーの昇順に反復する。`..<` は終端を含まず、`..=` は含む。降順の範囲は空。`map`、`filter`、`take` は遅延評価し、走査ごとにカウンタを初期化する。
+5. `Array` は 0 始まり。範囲外の添字は `SHK-R007`、`get` は `None`。`Map` と `Set` のキーは固定幅整数（Int を含む）、Bool、Char、String。辞書と集合はキーの昇順に反復する。`..<` は終端を含まず、`..=` は含む。降順の範囲は空。`map`、`filter`、`take` は遅延評価し、走査ごとにカウンタを初期化する。
 6. [標準メソッド一覧](edition-2026.json) の `T`、`U`、`E`、`K`、`V` は型変数。`unwrap_or` は通常の呼び出しと同じく引数を必ず評価する。`checked_` 系は整数のオーバーフローとゼロ除算を `None` に変換する。`String.to_int` は省略可能な先頭の符号と 1 個以上の ASCII 十進数字だけを受理し、失敗時は `None`。`trim` は両端の Unicode 空白を除去する。`len` と `get` はスカラー値単位、`byte_len` は UTF-8 のバイト数。`split` は区切りの一致を左から重ならないように消費し、空要素を残す。空の区切りは先頭、スカラー間、末尾で一致する。
 
 診断の規定は [JSON スキーマ](diagnostic.schema.json)、互換性の適用条件は [ADR 0013](0013-compatibility.md) に従う。
@@ -90,7 +99,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 `where` を持たない大文字始まりの `newtype X = T` は `X(value)` で構築し、`.value()` で基底値を取り出す。`where` があれば従来どおり `X.try_from(value)` を使う。
 
-`affine` は `struct` の前でのみ修飾子になる。定義元のモジュール内でのみ構築でき、不変条件は併用できない。束縛の読み出しは値全体を消費する。タプル、Option、Result は要素のアフィン性を引き継ぐ。分岐、繰り返しと格納の規則は [ADR 0020](0020-affine.md) に従う。
+`affine` は `struct` と `enum` の前でのみ修飾子になる。定義元のモジュール内でのみ構築でき、不変条件は併用できない。束縛の読み出しは値全体を消費する。タプル、Option、Result は要素のアフィン性を引き継ぐ。分岐と繰り返しは [ADR 0020](0020-affine.md) に従う。アフィンな総称コンテナの型引数は、複製可能な格納先に到達しない場合に限りアフィンな値を受け入れる。格納先の規則と独立診断の範囲は [ADR 0036](0036-diagnostics.md) に従う。
 
 ## イテレータの検索と集約
 

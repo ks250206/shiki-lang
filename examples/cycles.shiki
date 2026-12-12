@@ -1,0 +1,8 @@
+fn main() effects { Console } {
+  let labels = ["A", "B", "C", "D"]
+  let links = [[1], [0], [3], [2]]
+  println(labels.reachable(links, [1]))
+  println(labels.reachable(links, [3, 0, 0]))
+  println(labels.reachable(links, []))
+  println(labels.reachable(links, [4]))
+}

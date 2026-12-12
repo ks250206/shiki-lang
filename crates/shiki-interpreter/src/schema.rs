@@ -10,7 +10,7 @@ impl Globals<'_> {
             return Err(Diagnostic::new(
                 "SHK-T011",
                 span,
-                "CSV expects Array[Row] with nonempty scalar or optional scalar fields",
+                "CSV and SQL expect Array[Row] with nonempty scalar or optional scalar fields",
             ));
         }
         Ok(shape)
@@ -34,10 +34,10 @@ impl Globals<'_> {
             Ty::Named(name, args) if name == TUPLE => {
                 Shape::Tuple(args.iter().map(child).collect::<Fallible<_>>()?)
             }
+            Ty::Named(name, _) if self.affine.contains(name) => {
+                return Err(error("affine values cannot be serialized or decoded"));
+            }
             Ty::Named(name, _) if self.records.contains_key(name) => {
-                if self.affine.contains(name) {
-                    return Err(error("affine records cannot be serialized or decoded"));
-                }
                 if self.guarded(name) {
                     return Err(error(
                         "convert a plain record and use try_from to check its invariant",
@@ -160,5 +160,64 @@ impl Shape {
             Self::Variants(v) => format!("Variants({})", map(v, |fields| list(fields))),
         };
         format!("codec::Shape::{body}")
+    }
+}
+
+impl crate::Checked<'_> {
+    /// Concrete constructor payloads for the verifier. As with the data
+    /// codecs, bound even phantom type arguments before specialization.
+    pub fn enum_variants(&self, ty: &Ty) -> Option<Vec<(String, Vec<Ty>)>> {
+        let Ty::Named(name, args) = ty else {
+            return None;
+        };
+        let decl = self.program.enums.iter().find(|d| &d.name.text == name)?;
+        if self.globals.affine.contains(name)
+            || decl.generics.len() != args.len()
+            || !bounded(ty, &mut 2048)
+        {
+            return None;
+        }
+        let mut remaining = 2048;
+        let mut variants = vec![];
+        for tag in self.globals.enums.get(name)? {
+            let mut fields = vec![];
+            for field in &self.globals.variants.get(tag)?.1 {
+                let concrete = self.globals.specialize(ty, field);
+                if !bounded(&concrete, &mut remaining) {
+                    return None;
+                }
+                fields.push(concrete);
+            }
+            variants.push((tag.clone(), fields));
+        }
+        Some(variants)
+    }
+
+    /// Plain record components in declaration order. Invariant-bearing
+    /// records need a separate encoding for their constructor checks.
+    pub fn record_fields(&self, ty: &Ty) -> Option<Vec<(String, Ty)>> {
+        let Ty::Named(name, args) = ty else {
+            return None;
+        };
+        let decl = self.program.structs.iter().find(|d| &d.name.text == name)?;
+        if self.globals.affine.contains(name)
+            || self.globals.guarded(name)
+            || decl.generics.len() != args.len()
+            || !bounded(ty, &mut 2048)
+        {
+            return None;
+        }
+        let mut remaining = 2048;
+        let mut fields = vec![];
+        for (field, _) in &decl.fields {
+            let ty = self
+                .globals
+                .specialize(ty, self.globals.records.get(name)?.get(&field.text)?);
+            if field.text.starts_with('@') || !bounded(&ty, &mut remaining) {
+                return None;
+            }
+            fields.push((field.text.clone(), ty));
+        }
+        Some(fields)
     }
 }

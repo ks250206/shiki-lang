@@ -1,28 +1,32 @@
-//! Symbolic execution over checked Int/Bool terms. Each obligation asks for
+//! Symbolic execution over checked scalar and algebraic terms. Each obligation asks for
 //! a *reachable violation*. Arithmetic uses mathematical Int plus explicit
 //! machine bounds. Unknown constructs never become unconstrained successes.
+mod adt;
+use adt::{Data, Sort};
 use shiki_interpreter::{Checked, Ty};
 use shiki_syntax::*;
 use std::{collections::BTreeMap, fmt::Write};
 
 type Result<T> = std::result::Result<T, &'static str>;
-type Env = BTreeMap<String, (String, bool, bool)>; // SSA term, Bool sort, mutable
+type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 
 pub struct Query {
     pub smt: String,
     pub inputs: Vec<String>,
+    pub constructors: BTreeMap<String, String>,
     pub obligations: Vec<(&'static str, Span)>,
 }
 #[derive(Clone)]
 struct ArrayTerm {
     storage: String,
     len: String,
-    boolean: bool,
+    sort: Sort,
 }
 struct Vc<'a> {
     f: &'a Function,
     program: &'a Program,
     arrays: BTreeMap<String, ArrayTerm>,
+    data: Vec<Data>,
     callers: Vec<&'a Function>,
     calls: usize,
     checked: &'a Checked<'a>,
@@ -33,6 +37,25 @@ struct Vc<'a> {
     measure: Option<String>,
     in_spec: bool,
 }
+fn integer(n: i64) -> String {
+    if n < 0 {
+        format!("(- {})", n.unsigned_abs())
+    } else {
+        n.to_string()
+    }
+}
+
+// UTF-8 hex is injective and never contains SMT escapes. Only equality,
+// disequality and patterns can observe a string in the verification subset.
+fn text_literal(value: &str) -> String {
+    let mut term = String::from("\"");
+    for b in value.as_bytes() {
+        write!(term, "{b:02x}").unwrap();
+    }
+    term.push('"');
+    term
+}
+
 fn bounded(v: &str) -> String {
     format!("(and (<= (- 9223372036854775808) {v}) (<= {v} 9223372036854775807))")
 }
@@ -45,12 +68,14 @@ pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Resul
         f,
         program,
         arrays: BTreeMap::new(),
+        data: vec![],
         callers: vec![],
         calls: 0,
         checked,
         query: Query {
             smt: String::new(),
             inputs: vec![],
+            constructors: BTreeMap::new(),
             obligations: vec![],
         },
         id: 0,
@@ -61,32 +86,30 @@ pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Resul
     };
     for (n, _) in &f.params {
         if let Some(Ty::Array(element)) = checked.type_at(n.span) {
-            let boolean = match element.as_ref() {
-                Ty::Int => false,
-                Ty::Bool => true,
+            let sort = match element.as_ref() {
+                Ty::Int => Sort::Int,
+                Ty::Bool => Sort::Bool,
                 _ => return Err("only immutable Int/Bool array parameters are supported"),
             };
-            let len = v.fresh(false);
+            let len = v.fresh(Sort::Int);
             v.assume(&format!("(>= {len} 0)"));
             v.query.inputs.push(format!("{}.len={len}", n.text));
             let storage = format!("a{}", v.id);
             v.id += 1;
-            let sort = if boolean { "Bool" } else { "Int" };
-            writeln!(v.query.smt, "(declare-const {storage} (Array Int {sort}))").unwrap();
-            v.arrays.insert(
-                n.text.clone(),
-                ArrayTerm {
-                    storage,
-                    len,
-                    boolean,
-                },
-            );
+            writeln!(
+                v.query.smt,
+                "(declare-const {storage} (Array Int {}))",
+                sort.name()
+            )
+            .unwrap();
+            v.arrays
+                .insert(n.text.clone(), ArrayTerm { storage, len, sort });
             continue;
         }
-        let boolean = v.boolean(n.span)?;
-        let term = v.fresh(boolean);
+        let sort = v.sort(n.span)?;
+        let term = v.fresh(sort);
         v.query.inputs.push(format!("{}={term}", n.text));
-        v.env.insert(n.text.clone(), (term, boolean, false));
+        v.env.insert(n.text.clone(), (term, sort, false));
     }
     for e in &f.requires {
         let t = v.expr(e)?;
@@ -102,7 +125,8 @@ pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Resul
     let result = v.expr(&f.body)?;
     v.in_spec = true;
     v.env = params;
-    v.env.insert("result".into(), (result, false, false));
+    let sort = v.result_sort(f.body.span)?;
+    v.env.insert("result".into(), (result, sort, false));
     for e in &f.ensures {
         let term = v.expr(e)?;
         v.require(term, e.span, "postcondition");
@@ -118,40 +142,36 @@ pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Resul
     Ok(v.query)
 }
 impl<'a> Vc<'a> {
-    fn boolean(&self, s: Span) -> Result<bool> {
-        match self.checked.type_at(s) {
-            Some(Ty::Bool) => Ok(true),
-            Some(Ty::Int) => Ok(false),
-            _ => Err("expected Int or Bool"),
+    fn result_sort(&mut self, span: Span) -> Result<Sort> {
+        // An empty block returns the unique Unit value, encoded as true.
+        if self.checked.type_at(span) == Some(&Ty::Unit) {
+            Ok(Sort::Bool)
+        } else {
+            self.sort(span)
         }
     }
-    fn fresh(&mut self, boolean: bool) -> String {
+    fn fresh(&mut self, sort: Sort) -> String {
         let term = format!("v{}", self.id);
         self.id += 1;
-        writeln!(
-            self.query.smt,
-            "(declare-const {term} {})",
-            if boolean { "Bool" } else { "Int" }
-        )
-        .unwrap();
-        if !boolean {
-            writeln!(self.query.smt, "(assert {})", bounded(&term)).unwrap();
+        writeln!(self.query.smt, "(declare-const {term} {})", sort.name()).unwrap();
+        if let Some(test) = sort.domain(&term) {
+            writeln!(self.query.smt, "(assert {test})").unwrap();
         }
         term
     }
-    fn define(&mut self, expr: String, boolean: bool) -> String {
+    fn define(&mut self, expr: String, sort: Sort) -> String {
         let term = format!("v{}", self.id);
         self.id += 1;
         writeln!(
             self.query.smt,
             "(define-fun {term} () {} {expr})",
-            if boolean { "Bool" } else { "Int" }
+            sort.name()
         )
         .unwrap();
         term
     }
     fn assume(&mut self, t: &str) {
-        self.path = self.define(format!("(and {} {t})", self.path), true);
+        self.path = self.define(format!("(and {} {t})", self.path), Sort::Bool);
     }
     fn require(&mut self, term: String, s: Span, desc: &'static str) {
         let index = self.query.obligations.len();
@@ -172,7 +192,7 @@ impl<'a> Vc<'a> {
                 // SMT div rounds down for positive divisors. Shiki truncates toward zero.
                 let q = self.define(
                     format!("(* (ite (= (< {l} 0) (< {r} 0)) 1 (- 1)) (div (abs {l}) (abs {r})))"),
-                    false,
+                    Sort::Int,
                 );
                 if op == "%" {
                     self.require(bounded(&q), s, "overflow");
@@ -183,7 +203,7 @@ impl<'a> Vc<'a> {
             }
             _ => return Err("unsupported arithmetic"),
         };
-        let t = self.define(value, false);
+        let t = self.define(value, Sort::Int);
         self.require(bounded(&t), s, "overflow");
         Ok(t)
     }
@@ -197,13 +217,14 @@ impl<'a> Vc<'a> {
         }
         // A recursive result is constrained by its contract only on the
         // branch where it was called. Keep that implication across the join.
-        self.path = self.define(format!("(and {old} (=> {path} {}))", self.path), true);
+        self.path = self.define(format!("(and {old} (=> {path} {}))", self.path), Sort::Bool);
         Ok(value)
     }
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>) -> Result<String> {
         let outer = self.env.clone();
         for st in stmts {
             match st {
+                Statement::Bind(pattern, _, value) => self.destructure(pattern, value)?,
                 Statement::Let {
                     name,
                     value,
@@ -216,16 +237,17 @@ impl<'a> Vc<'a> {
                         {
                             return Err("shadowing in verification scope");
                         }
-                        self.env.insert(
-                            name.text.clone(),
-                            (term, self.boolean(value.span)?, *mutable),
-                        );
+                        let sort = self.sort(value.span)?;
+                        self.env.insert(name.text.clone(), (term, sort, *mutable));
                     }
                 }
                 Statement::Assign(n, None, op, rhs) if !self.in_spec => {
                     let (old, b, m) = self.env.get(&n.text).cloned().ok_or("unbound assignment")?;
                     let mut new = self.expr(rhs)?;
                     if op != "=" {
+                        if b != Sort::Int {
+                            return Err("compound assignments require Int");
+                        }
                         new = self.arithmetic(&op[..1], &old, &new, n.span)?;
                     }
                     self.env.insert(n.text.clone(), (new, b, m));
@@ -258,10 +280,10 @@ impl<'a> Vc<'a> {
             self.require(t, inv.span, "invariant initialization");
         }
         // Havoc every mutable binding, preserving outer assumptions about the old SSA names.
-        for (key, (_, boolean, mutable)) in self.env.clone() {
+        for (key, (_, sort, mutable)) in self.env.clone() {
             if mutable {
-                let t = self.fresh(boolean);
-                self.env.insert(key, (t, boolean, true));
+                let t = self.fresh(sort);
+                self.env.insert(key, (t, sort, true));
             }
         }
         for inv in &spec.invariants {
@@ -302,6 +324,11 @@ impl<'a> Vc<'a> {
         let ExprKind::Var(name) = &e.kind else {
             return Err("array access requires an immutable array parameter");
         };
+        if !matches!(self.checked.type_at(e.span), Some(Ty::Array(_)))
+            || self.env.contains_key(&name.text)
+        {
+            return Err("expected an unshadowed array parameter");
+        }
         self.arrays
             .get(&name.text)
             .cloned()
@@ -321,13 +348,10 @@ impl<'a> Vc<'a> {
             || !callee.effects.is_empty()
             || callee.asynchronous
             || callee.decreases.is_some()
-            || !matches!(
-                self.checked.type_at(site),
-                Some(Ty::Bool | Ty::Int | Ty::Unit)
-            )
         {
-            return Err("expected a nonrecursive pure call returning Int, Bool or Unit");
+            return Err("expected a nonrecursive pure call");
         }
+        let output = self.result_sort(site)?;
         if self.callers.len() >= 16 || self.calls >= 128 {
             return Err("verification call limit");
         }
@@ -342,7 +366,7 @@ impl<'a> Vc<'a> {
                 arrays.insert(param.text.clone(), self.array(arg)?);
             } else {
                 let term = self.expr(arg)?;
-                next.insert(param.text.clone(), (term, self.boolean(param.span)?, false));
+                next.insert(param.text.clone(), (term, self.sort(param.span)?, false));
             }
         }
         let outer = std::mem::replace(&mut self.env, next);
@@ -361,7 +385,7 @@ impl<'a> Vc<'a> {
         self.in_spec = true;
         self.env = initial;
         self.env
-            .insert("result".into(), (result.clone(), false, false));
+            .insert("result".into(), (result.clone(), output, false));
         for post in &callee.ensures {
             let term = self.expr(post)?;
             self.require(term, post.span, "callee postcondition");
@@ -383,7 +407,7 @@ impl<'a> Vc<'a> {
         let mut next = Env::new();
         for ((param, _), arg) in f.params.iter().zip(args) {
             let value = self.expr(arg)?;
-            next.insert(param.text.clone(), (value, self.boolean(arg.span)?, false));
+            next.insert(param.text.clone(), (value, self.sort(arg.span)?, false));
         }
         let caller = std::mem::replace(&mut self.env, next);
         self.in_spec = true;
@@ -400,10 +424,10 @@ impl<'a> Vc<'a> {
             s,
             "recursive decreases",
         );
-        let boolean = self.boolean(s)?;
-        let result = self.fresh(boolean);
+        let sort = self.sort(s)?;
+        let result = self.fresh(sort);
         self.env
-            .insert("result".into(), (result.clone(), boolean, false));
+            .insert("result".into(), (result.clone(), sort, false));
         for post in &f.ensures {
             let t = self.expr(post)?;
             self.assume(&t);
@@ -419,30 +443,31 @@ impl<'a> Vc<'a> {
         }
         match &e.kind {
             Lit(Literal::Bool(b)) => Ok(b.to_string()),
-            Lit(Literal::Int(i)) => Ok(if *i < 0 {
-                format!("(- {})", i.unsigned_abs())
-            } else {
-                i.to_string()
-            }),
+            Lit(Literal::Int(i)) => Ok(integer(*i)),
+            Lit(Literal::String(s)) => Ok(text_literal(s)),
             Var(n) => match n.text.as_str() {
                 "Int.MIN" | "I64.MIN" => Ok("(- 9223372036854775808)".into()),
                 "Int.MAX" | "I64.MAX" => Ok("9223372036854775807".into()),
-                _ => self
-                    .env
-                    .get(&n.text)
-                    .map(|x| x.0.clone())
-                    .ok_or("unsupported reference"),
+                _ => match self.env.get(&n.text) {
+                    Some(entry) => Ok(entry.0.clone()),
+                    None => self.construct(e.span, n, &[]),
+                },
             },
             Block(stmts, tail) => self.block(stmts, tail.as_deref()),
             Unary(op, x) => {
                 let t = self.expr(x)?;
                 if op == "!" {
-                    Ok(self.define(format!("(not {t})"), true))
+                    Ok(self.define(format!("(not {t})"), Sort::Bool))
                 } else {
                     self.arithmetic("-", "0", &t, e.span)
                 }
             }
             Binary(op, l, r) => {
+                if self.checked.type_at(l.span) == Some(&Ty::String)
+                    && !matches!(op.as_str(), "==" | "!=")
+                {
+                    return Err("strings only support equality in the verifier");
+                }
                 let a = self.expr(l)?;
                 if op == "&&" || op == "||" {
                     let (guard, op) = if op == "&&" {
@@ -451,7 +476,7 @@ impl<'a> Vc<'a> {
                         (format!("(not {a})"), "or")
                     };
                     let b = self.branch(r, &guard)?;
-                    return Ok(self.define(format!("({op} {a} {b})"), true));
+                    return Ok(self.define(format!("({op} {a} {b})"), Sort::Bool));
                 }
                 let b = self.expr(r)?;
                 let op = match op.as_str() {
@@ -460,7 +485,7 @@ impl<'a> Vc<'a> {
                     "<" | "<=" | ">" | ">=" => op.as_str(),
                     _ => return self.arithmetic(op, &a, &b, e.span),
                 };
-                Ok(self.define(format!("({op} {a} {b})"), true))
+                Ok(self.define(format!("({op} {a} {b})"), Sort::Bool))
             }
             If(c, y, n) => {
                 let test = self.expr(c)?;
@@ -470,8 +495,8 @@ impl<'a> Vc<'a> {
                 } else {
                     "true".into()
                 };
-                let boolean = matches!(self.checked.type_at(e.span), Some(Ty::Bool | Ty::Unit));
-                Ok(self.define(format!("(ite {test} {a} {b})"), boolean))
+                let sort = self.result_sort(e.span)?;
+                Ok(self.define(format!("(ite {test} {a} {b})"), sort))
             }
             While(c, spec, b) if !self.in_spec => self.loop_vc(c, spec, b),
             Method(base, name, args)
@@ -481,9 +506,16 @@ impl<'a> Vc<'a> {
                 if name.text == "len" {
                     Ok(array.len)
                 } else {
-                    Ok(self.define(format!("(= {} 0)", array.len), true))
+                    Ok(self.define(format!("(= {} 0)", array.len), Sort::Bool))
                 }
             }
+            Struct(_, fields) => self.record(e.span, fields),
+            Match(base, arms) => self.alternatives(e.span, base, arms),
+            Field(base, name) => self.projection(base, name),
+            Method(base, name, args) if name.text == "unwrap_or" && args.len() == 1 => {
+                self.unwrap_or(base, &args[0])
+            }
+            Method(base, name, args) if args.is_empty() => self.inspect_tag(base, &name.text),
             Index(base, index) => {
                 let array = self.array(base)?;
                 let i = self.expr(index)?;
@@ -492,8 +524,8 @@ impl<'a> Vc<'a> {
                     index.span,
                     "array bounds",
                 );
-                let value = self.define(format!("(select {} {i})", array.storage), array.boolean);
-                if !array.boolean {
+                let value = self.define(format!("(select {} {i})", array.storage), array.sort);
+                if array.sort == Sort::Int {
                     self.assume(&bounded(&value));
                 }
                 Ok(value)
@@ -509,8 +541,11 @@ impl<'a> Vc<'a> {
             {
                 self.recurse(args, e.span)
             }
-            Call(n, args) => self.invoke(n, args, e.span),
-            _ => Err("outside the supported Int/Bool verification subset"),
+            Call(n, args) if self.program.functions.iter().any(|f| f.name.text == n.text) => {
+                self.invoke(n, args, e.span)
+            }
+            Call(n, args) => self.construct(e.span, n, args),
+            _ => Err("outside the supported verification subset"),
         }
     }
 }

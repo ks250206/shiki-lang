@@ -298,6 +298,9 @@ impl Scope<'_> {
         }
         for i in &mut p.impls {
             self.resolve(&mut i.target, "type")?;
+            for (_, bound) in &mut i.bounds {
+                self.resolve(bound, "type")?;
+            }
             if let Some(n) = &mut i.interface {
                 self.resolve(n, "type")?;
             }
@@ -375,7 +378,10 @@ impl Scope<'_> {
                     .split_once('.')
                     .is_some_and(|(_, member)| member.starts_with(char::is_lowercase))
                 {
-                    self.resolve(n, "value")?;
+                    self.resolve(&mut n.name, "value")?;
+                }
+                for ty in &mut n.type_args {
+                    self.ty(ty)?;
                 }
                 for a in args {
                     self.expr(a)?;
@@ -404,7 +410,10 @@ impl Scope<'_> {
                 self.expr(&mut c.body)?;
             }
             Struct(n, fields) | Validated(n, fields) => {
-                self.resolve(n, "type")?;
+                self.resolve(&mut n.name, "type")?;
+                for ty in &mut n.type_args {
+                    self.ty(ty)?;
+                }
                 for (_, v) in fields {
                     self.expr(v)?;
                 }

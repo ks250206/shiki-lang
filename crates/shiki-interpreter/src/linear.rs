@@ -52,6 +52,8 @@ pub(super) fn solve(
         return Err(NONFINITE);
     }
     let eps = match dtype {
+        Dtype::F16 => 1. / 1024.,
+        Dtype::BF16 => 1. / 128.,
         Dtype::F32 => f64::from(f32::EPSILON),
         Dtype::F64 => f64::EPSILON,
     };

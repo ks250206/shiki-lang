@@ -33,7 +33,33 @@ Some(22.5)
 None
 ```
 
-構築時に型引数を推論します。`Missing` 単独では型が決まらないので `Sample[Int]` と書きます。総称型の操作は `extract` のような関数にまとめます。型引数のある型への `impl` は未対応です。
+構築時に型引数を推論します。`Missing` 単独では型が決まらないので `Sample[Int]` と書きます。同じ呼び出しを `extract[Int](Missing)` とも書けます。
+
+## 総称型にメソッドを定義する
+
+`impl[T] Reading[T]` の最初の `[T]` で、実装の中で使う型パラメータを宣言します。`Self` は型引数を含む `Reading[T]` です。例ではラベルを付け替えても、観測値は同じ型を保ちます。
+
+```shiki
+struct Reading[T] { label: String, value: T }
+impl[T] Reading[T] {
+  fn rename(self: Self, label: String) -> Self {
+    Self { label: label, value: self.value }
+  }
+  fn read(self: Self) -> T { self.value }
+}
+
+fn main() effects { Console } {
+  let a = Reading { label: "温度", value: 22.5 }
+  let b = Reading { label: "状態", value: "正常" }
+  println((a.rename("室温").read(), b.read()))
+}
+```
+
+```text title="実行結果"
+(22.5, 正常)
+```
+
+列挙型にも同じ形式で定義できます。型パラメータは受け手の宣言順にすべて並べます。具体的な型だけを対象にする特殊化や、メソッド固有の追加の型パラメータには対応していません。
 
 ## 配列を組にする
 

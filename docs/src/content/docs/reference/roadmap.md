@@ -1,11 +1,15 @@
 ---
 title: AI・科学計算と標準ライブラリの開発計画
-description: v1.17 開発版で動く機能と、機械学習、可視化、画像、データ変換、日時、国際化の今後の課題を整理します。
+description: v1.18 開発版で動く機能と、機械学習、可視化、画像、データ変換、日時、国際化の今後の課題を整理します。
 ---
 
 ## 今どこまで動くか
 
-v1.17 では [2 階微分とヘッセ行列ベクトル積](../../guide/autodiff/)、[重回帰と多クラス分類](../../guide/classification/)、[画像・日時・型付き変換を使った単体ビルド](../../guide/build/) を追加しました。[対応表](https://github.com/ks250206/shiki-lang/blob/main/README.ja.md#対応状況)から検査コードと残る課題を確認できます。
+v1.18 では、[固定幅整数と小さい浮動小数点型](../../guide/values/)、[複数の制約を持つ総称実装](../../next/traits/)、[代数的データ型の静的検証](../../guide/proof/)、[長さ付きベクトルの証明と時相条件](../../guide/kernel/) が使えます。
+
+[型付きの AI 応答と複数ファイルの変更検査](../../guide/assist/)、[タスクグループと型付きの外部応答](../../guide/async/)、[署名付きの配布物の取得](../../guide/distribution/)、[メモリ割り当ての計測](../../guide/profile/) も追加しました。
+
+v1.17 では [2 階微分とヘッセ行列ベクトル積](../../guide/autodiff/)、[重回帰と多クラス分類](../../guide/classification/)、[画像・日時・型付き変換を使った単体ビルド](../../guide/build/) を追加しました。[対応表](https://github.com/ks250206/shiki-lang/blob/main/README.ja.md#対応状況)から対応範囲と検査コードを確認できます。
 
 Shiki には [Tensor と行列積](../../guide/science/)、[連立方程式と最小二乗法](../../guide/linear/)、[FFT](../../guide/fft/) があります。[逆モード自動微分](../../guide/autodiff/) で純粋な関数の勾配を計算できます。[2 層のニューラルネットワーク](../../guide/neural/) を学習し、重みを保存して再利用できます。
 

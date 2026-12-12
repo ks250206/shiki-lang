@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
+SAMPLES = ("examples/power.shiki", "examples/precision.shiki", "examples/cycles.shiki",
+           "examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
            "examples/bounds.shiki", "examples/neutrality.shiki",
@@ -138,8 +139,8 @@ def smoke(work, version, target):
     abi = json.loads(cli("abi"))
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
-    cli("check", SAMPLES[0])
-    for example in SAMPLES[2:4]:
+    cli("check", "examples/text.shiki")
+    for example in ("examples/stdin.shiki", "examples/files.shiki"):
         cli("check", example)
     (work / "reports").mkdir()
     (work / "files.json").write_text('{"read_root":"examples","create_root":"reports"}', encoding="utf-8")
@@ -191,16 +192,20 @@ def smoke(work, version, target):
             "wrong localization output")
     require(cli("run", "examples/images.shiki") == "Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n",
             "wrong images output")
+    require(cli("run", "examples/power.shiki") == "10 Watt\n", "wrong power")
+    require(cli("run", "examples/precision.shiki") == "None\n255\n[2, 4]\n", "wrong precision")
+    require(cli("run", "examples/cycles.shiki") == "Ok([A, B])\nOk([A, B, C, D])\nOk([])\nErr(graph index out of range)\n",
+            "wrong reachability")
     chart = json.loads(cli("run", "examples/plot/main.shiki"))
     require(chart["shiki_plot"] == 1 and len(chart["panels"]) == 2 and
             chart["panels"][1]["y"]["label"] == "残差 (Volt)", "wrong plot output")
     notebook = cli("notebook", "examples/plot/notebook.shiki", "--html")
     require("renderNotebook" in notebook and "histogram" in notebook, "missing notebook plot")
-    tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
+    tests = subprocess.run([work / EXE, "test", "examples/factorial.shiki", "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")
     for backend in ("interpreter", "native"):
-        output = cli("run", SAMPLES[0], "--target", backend)
+        output = cli("run", "examples/text.shiki", "--target", backend)
         require(output == "Some(42)\nNone\nNone\n", f"wrong {backend} result")
 
 

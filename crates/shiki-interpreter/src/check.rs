@@ -60,13 +60,9 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
 
 pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fallible<Checked<'_>> {
     let mut holes = vec![];
-    let result = infer_program(program, layout, &mut holes)?;
+    let result = infer_program(program, layout, &mut holes, None)?;
     if let Some(hole) = holes.first() {
-        return Err(Diagnostic::new(
-            "SHK-H001",
-            hole.span,
-            format!("unfilled hole ?{} expects {}", hole.name, hole.ty),
-        ));
+        return Err(hole_error(hole));
     }
     Ok(result)
 }
@@ -81,14 +77,98 @@ pub struct Hole {
 /// Incomplete programs never escape this API as executable Checked values.
 pub fn inspect(program: &Program) -> Fallible<Vec<Hole>> {
     let mut holes = vec![];
-    infer_program(program, ModuleLayout::ByFile, &mut holes)?;
+    infer_program(program, ModuleLayout::ByFile, &mut holes, None)?;
     Ok(holes)
+}
+
+fn hole_error(hole: &Hole) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-H001",
+        hole.span,
+        format!("unfilled hole ?{} expects {}", hole.name, hole.ty),
+    )
+}
+
+/// Collect errors without exposing a partially checked program. Signature,
+/// linkage and proof failures block the dependent phase.
+pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
+    let mut errors = vec![];
+    let mut holes = vec![];
+    if let Err(d) = infer_program(program, ModuleLayout::ByFile, &mut holes, Some(&mut errors)) {
+        errors.push(d);
+    }
+    errors.extend(holes.iter().map(hole_error));
+    errors.sort_by_key(|d| d.span);
+    errors
+}
+
+// A failed statement may have changed inference variables, moved handles or
+// entered a nested scope. Recheck its function with a fresh checker instead
+// of attempting to continue using any of that state.
+#[derive(Default)]
+struct Recovery {
+    skipped: HashSet<Span>,
+    omitted: HashSet<String>,
+}
+
+impl Recovery {
+    fn span(stmt: &Statement) -> Span {
+        let (first, value) = match stmt {
+            Statement::Bind(p, _, value) => (p.span, value),
+            Statement::Let { name, value, .. } | Statement::Assign(name, _, _, value) => {
+                (name.span, value)
+            }
+            Statement::Discard(e) | Statement::Assert(e) => (e.span, e),
+        };
+        Span {
+            end: value.span.end,
+            ..first
+        }
+    }
+
+    fn skip(&mut self, body: &Expr, error: Span) -> bool {
+        let ExprKind::Block(statements, _) = &body.kind else {
+            return false;
+        };
+        // Bound repeated work for an editor buffer with many errors.
+        if self.skipped.len() >= 16 {
+            return false;
+        }
+        for stmt in statements {
+            let span = Self::span(stmt);
+            if span.file == error.file && error.start >= span.start && error.end <= span.end {
+                if let Statement::Let { name, .. } = stmt {
+                    self.omitted.insert(unknown(name).message);
+                }
+                if let Statement::Bind(p, ..) = stmt {
+                    self.omit_pattern(p);
+                }
+                return self.skipped.insert(span);
+            }
+        }
+        false
+    }
+
+    fn omit_pattern(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatKind::Bind(n) => {
+                self.omitted.insert(unknown(n).message);
+            }
+            PatKind::Variant(_, args) => {
+                for p in args {
+                    self.omit_pattern(p);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn infer_program<'a>(
     program: &'a Program,
     layout: ModuleLayout,
     holes: &mut Vec<Hole>,
+    mut recover: Option<&mut Vec<Diagnostic>>,
 ) -> Fallible<Checked<'a>> {
     let proofs = crate::kernel::verify(program, None)?;
     let mut globals = Globals::collect(program, layout)?;
@@ -113,109 +193,123 @@ fn infer_program<'a>(
             Ty::Function(sig.params.clone(), Box::new(sig.result.clone())),
         );
         definitions.insert(f.name.span, f.name.span);
-        let mut checker = Checker {
-            definitions: &mut definitions,
-            globals: &globals,
-            result: sig.result.clone(),
-            generics: &f.generics,
-            bounds: &f.bounds,
-            closures: vec![],
-            captures: &mut captures,
-            comparisons: vec![],
-            numeric_operands: vec![],
-            runtime: &mut runtime,
-            codecs: vec![],
-            keys: vec![],
-            holes: vec![],
-            effects: &f.effects,
-            asynchronous: f.asynchronous,
-            contract: true,
-            in_loop: false,
-            moved: HashSet::new(),
-            repeat_base: 0,
-            locals: vec![HashMap::new()],
-            inf: Inference::default(),
-            types: BTreeMap::new(),
-        };
-        for ((name, _), ty) in f.params.iter().zip(&sig.params) {
-            checker.bind(name, ty.clone(), false);
-        }
-        for pre in &f.requires {
-            checker.expect(pre, &Ty::Bool)?;
-        }
-        if let Some(m) = &f.decreases {
-            checker.expect(m, &Ty::Int)?;
-        }
-        checker.locals.push(HashMap::new());
-        checker
-            .locals
-            .last_mut()
-            .unwrap()
-            .insert("result".into(), (sig.result.clone(), false, f.name.span));
-        for post in &f.ensures {
-            checker.expect(post, &Ty::Bool)?;
-        }
-        checker.locals.pop();
-        checker.contract = f.name.text.ends_with("@try_from");
-        checker.expect(&f.body, &sig.result)?;
-        // Function values can be constrained by a later call or annotation.
-        for (ty, bound, span) in &checker.inf.obligations {
-            let ty = checker.inf.resolve(ty);
-            let satisfied = match &ty {
-                Ty::Named(name, _) => globals.implemented.contains(&(name.clone(), bound.clone())),
-                Ty::Param(param) => f
-                    .bounds
-                    .iter()
-                    .any(|(n, b)| n.text == *param && b.text == *bound),
-                _ => false,
+        let mut body = |recovery: &Recovery, holes: &mut Vec<Hole>| -> Fallible<()> {
+            let mut checker = Checker {
+                recovery,
+                definitions: &mut definitions,
+                globals: &globals,
+                result: sig.result.clone(),
+                generics: &f.generics,
+                bounds: &f.bounds,
+                closures: vec![],
+                captures: &mut captures,
+                comparisons: vec![],
+                numeric_operands: vec![],
+                runtime: &mut runtime,
+                codecs: vec![],
+                keys: vec![],
+                holes: vec![],
+                effects: &f.effects,
+                asynchronous: f.asynchronous,
+                contract: true,
+                in_loop: false,
+                moved: HashSet::new(),
+                repeat_base: 0,
+                locals: vec![HashMap::new()],
+                inf: Inference::default(),
+                types: BTreeMap::new(),
             };
-            if !satisfied {
-                return Err(Diagnostic::new(
-                    "SHK-T007",
-                    *span,
-                    format!("{ty} does not implement {}", display_name(bound)),
-                ));
+            for ((name, _), ty) in f.params.iter().zip(&sig.params) {
+                checker.bind(name, ty.clone(), false);
+            }
+            for pre in &f.requires {
+                checker.expect(pre, &Ty::Bool)?;
+            }
+            if let Some(m) = &f.decreases {
+                checker.expect(m, &Ty::Int)?;
+            }
+            checker.locals.push(HashMap::new());
+            checker
+                .locals
+                .last_mut()
+                .unwrap()
+                .insert("result".into(), (sig.result.clone(), false, f.name.span));
+            for post in &f.ensures {
+                checker.expect(post, &Ty::Bool)?;
+            }
+            checker.locals.pop();
+            checker.contract = f.name.text.ends_with("@try_from");
+            checker.expect(&f.body, &sig.result)?;
+            // Function values can be constrained by a later call or annotation.
+            for (ty, bound, span) in &checker.inf.obligations {
+                let ty = checker.inf.resolve(ty);
+                if !globals.implements(&ty, bound, &f.bounds) {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        *span,
+                        format!("{ty} does not implement {}", display_name(bound)),
+                    ));
+                }
+            }
+            for (span, operand) in checker.numeric_operands {
+                let ty = checker.inf.resolve(&operand);
+                if !ty.ambiguous() && !ty.negatable() {
+                    return Err(invalid(span, "-", &ty));
+                }
+            }
+            for mut hole in checker.holes {
+                hole.ty = checker.inf.resolve(&hole.ty);
+                holes.push(hole);
+            }
+            for (span, key) in checker.keys {
+                let key = checker.inf.resolve(&key);
+                if !key.ambiguous() {
+                    key.check_key(span)?;
+                }
+            }
+            for (span, ty) in checker.comparisons {
+                let ty = checker.inf.resolve(&ty);
+                if !globals.equatable(&ty, &mut HashSet::new()) {
+                    return Err(invalid(span, "equality", &ty));
+                }
+            }
+            checker.inf.check_moves(&globals)?;
+            for (span, ty) in checker.types {
+                let ty = checker.inf.resolve(&ty);
+                if ty.ambiguous() {
+                    return Err(Diagnostic::new(
+                        "SHK-T003",
+                        span,
+                        format!("cannot infer {ty}; add a type annotation"),
+                    ));
+                }
+                globals.storage(&ty, span)?;
+                types.insert(span, ty);
+            }
+            for (span, ty, csv) in checker.codecs {
+                let ty = checker.inf.resolve(&ty);
+                codecs.insert(span, globals.codec(&ty, csv, span)?);
+            }
+            Ok(())
+        };
+        let mut recovery = Recovery::default();
+        let previous = holes.len();
+        while let Err(d) = body(&recovery, holes) {
+            let Some(errors) = recover.as_deref_mut() else {
+                return Err(d);
+            };
+            holes.truncate(previous);
+            let span = d.span;
+            if d.code != "SHK-N001" || !recovery.omitted.contains(&d.message) {
+                errors.push(d);
+            }
+            if !recovery.skip(&f.body, span) {
+                break;
             }
         }
-        for (span, operand) in checker.numeric_operands {
-            let ty = checker.inf.resolve(&operand);
-            if !ty.ambiguous() && !ty.negatable() {
-                return Err(invalid(span, "-", &ty));
-            }
-        }
-        for mut hole in checker.holes {
-            hole.ty = checker.inf.resolve(&hole.ty);
-            holes.push(hole);
-        }
-        for (span, key) in checker.keys {
-            let key = checker.inf.resolve(&key);
-            if !key.ambiguous() {
-                key.check_key(span)?;
-            }
-        }
-        for (span, ty) in checker.comparisons {
-            let ty = checker.inf.resolve(&ty);
-            if !globals.equatable(&ty, &mut HashSet::new()) {
-                return Err(invalid(span, "equality", &ty));
-            }
-        }
-        checker.inf.check_moves(&globals)?;
-        for (span, ty) in checker.types {
-            let ty = checker.inf.resolve(&ty);
-            if ty.ambiguous() {
-                return Err(Diagnostic::new(
-                    "SHK-T003",
-                    span,
-                    format!("cannot infer {ty}; add a type annotation"),
-                ));
-            }
-            globals.storage(&ty, span)?;
-            types.insert(span, ty);
-        }
-        for (span, ty, csv) in checker.codecs {
-            let ty = checker.inf.resolve(&ty);
-            codecs.insert(span, globals.codec(&ty, csv, span)?);
-        }
+    }
+    if let Some(d) = recover.and_then(Vec::pop) {
+        return Err(d);
     }
     globals.codecs = codecs;
     Ok(Checked {
@@ -230,7 +324,10 @@ fn infer_program<'a>(
     })
 }
 
+pub(crate) const MAX_TASKS: usize = 32;
+
 struct Checker<'a> {
+    recovery: &'a Recovery,
     globals: &'a Globals<'a>,
     result: Ty,
     generics: &'a [Name],
@@ -366,6 +463,11 @@ impl Checker<'_> {
         self.locals.push(HashMap::new());
         let mut diverges = false;
         for stmt in statements {
+            if !self.recovery.skipped.is_empty()
+                && self.recovery.skipped.contains(&Recovery::span(stmt))
+            {
+                continue;
+            }
             let ty = match stmt {
                 Statement::Bind(pattern, annotation, value) => {
                     let ty = if let Some(t) = annotation {
@@ -483,22 +585,52 @@ impl Checker<'_> {
                 self.require(effect, n.span)?;
             }
             self.definitions.insert(n.span, sig.function.name.span);
-            let ty = sig.instantiate(&mut self.inf, n.span);
+            let ty = self.instantiate_call(n, sig)?;
             return self.apply(n, ty, args);
+        }
+        if !n.type_args.is_empty() {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                n.span,
+                "host tasks have no explicit type parameters",
+            ));
         }
         let ints = || Ty::Array(Box::new(Int));
         let (effect, params, result) = match n.text.as_str() {
             "Task.join" if group => {
-                arity(n, 2, args.len())?;
-                let a = self.task(&args[0], false)?;
-                let b = self.task(&args[1], false)?;
-                let t = self.join(a, b, n.span)?;
+                if !(2..=MAX_TASKS).contains(&args.len()) {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        n.span,
+                        format!("Task.join expects 2 to {MAX_TASKS} tasks"),
+                    ));
+                }
+                let mut t = self.task(&args[0], false)?;
+                for arg in &args[1..] {
+                    let next = self.task(arg, false)?;
+                    t = self.join(t, next, arg.span)?;
+                }
                 return Ok(Ty::Array(Box::new(t)));
             }
             "Task.timeout" if group => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
-                return Ok(fallible(self.task(&args[1], false)?));
+                let join =
+                    matches!(&args[1].kind, ExprKind::Call(name, _) if name.text == "Task.join");
+                return Ok(fallible(self.task(&args[1], join)?));
+            }
+            "Ai.generate" | "Rpc.call" | "Sql.query" => {
+                let data = self.inf.fresh();
+                let table = n.text == "Sql.query";
+                self.codecs.push((n.span, data.clone(), table));
+                match n.text.as_str() {
+                    "Ai.generate" => {
+                        self.require("LLM", n.span)?;
+                        ("Network", vec![Str], data)
+                    }
+                    "Rpc.call" => ("Network", vec![Str, Str, ints()], data),
+                    _ => ("Database", vec![Str, ints()], data),
+                }
             }
             "Ai.generate_int" => {
                 self.require("LLM", n.span)?;
@@ -528,8 +660,38 @@ impl Checker<'_> {
         self.apply(n, Ty::Function(params, Box::new(fallible(result))), args)
     }
 
-    fn call(&mut self, name: &Name, args: &[Expr]) -> Fallible<Ty> {
-        if let Some((ty, _)) = self.lookup(name)? {
+    fn instantiate_call(&mut self, name: &Callee, sig: &Signature<'_>) -> Fallible<Ty> {
+        let count = sig.function.generics.len();
+        if !name.type_args.is_empty() && name.type_args.len() != count {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                name.span,
+                format!(
+                    "expected {count} type arguments, found {}",
+                    name.type_args.len()
+                ),
+            ));
+        }
+        let explicit = name
+            .type_args
+            .iter()
+            .map(|t| self.globals.ty(t, self.generics))
+            .collect::<Fallible<Vec<_>>>()?;
+        Ok(sig.instantiate(&mut self.inf, name.span, &explicit))
+    }
+
+    fn call(&mut self, name: &Callee, args: &[Expr]) -> Fallible<Ty> {
+        let local = self.lookup(name)?;
+        if !name.type_args.is_empty()
+            && (local.is_some() || !self.globals.functions.contains_key(&name.text))
+        {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                name.span,
+                "type arguments require a declared generic function",
+            ));
+        }
+        if let Some((ty, _)) = local {
             return self.apply(name, ty, args);
         }
         if let Some((params, output)) = crate::standard::signature(&name.text) {
@@ -617,9 +779,10 @@ impl Checker<'_> {
         }
         let ty = if let Some(sig) = sig {
             self.definitions.insert(name.span, sig.function.name.span);
-            sig.instantiate(&mut self.inf, name.span)
+            self.instantiate_call(name, sig)?
         } else {
             let (result, params) = self.globals.constructor(name, &mut self.inf, args.len())?;
+            self.globals.check_constructor(&result, name.span)?;
             Ty::Function(params, Box::new(result))
         };
         self.apply(name, ty, args)
@@ -682,17 +845,35 @@ impl Checker<'_> {
                         ));
                     }
                     self.definitions.insert(name.span, sig.function.name.span);
-                    Some((sig.method_type(), &sig.function.effects))
+                    // Instantiate the impl once per call and constrain all of
+                    // its parameters by the receiver, including phantom types.
+                    let Ty::Function(mut params, result) =
+                        sig.instantiate(&mut self.inf, name.span, &[])
+                    else {
+                        unreachable!()
+                    };
+                    self.inf.unify(&params.remove(0), &ty, base.span)?;
+                    Some((Ty::Function(params, result), &sig.function.effects))
                 } else {
                     None
                 }
             }
-            Ty::Param(param) => self
-                .bounds
-                .iter()
-                .find(|(p, _)| p.text == *param)
-                .and_then(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text))
-                .map(|req| (req.for_receiver(&ty), &req.effects)),
+            Ty::Param(param) => {
+                let mut candidates = self
+                    .bounds
+                    .iter()
+                    .filter(|(p, _)| p.text == *param)
+                    .filter_map(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text));
+                let first = candidates.next();
+                if candidates.next().is_some() {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        name.span,
+                        format!("ambiguous method '{}' in trait bounds", name.text),
+                    ));
+                }
+                first.map(|req| (req.for_receiver(&ty), &req.effects))
+            }
             _ => None,
         };
         if let Some((signature, effects)) = method {
@@ -883,7 +1064,7 @@ impl Checker<'_> {
                 Ty::Bool
             }
             "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
-            "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => Ty::Int,
+            "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
             "+" if ty == Ty::String => ty,
             "+" | "-" if matches!(ty, Ty::Numeric(_)) => ty,
             "*" | "/" if matches!(ty, Ty::Numeric(Numeric::Tensor(..))) => ty,
@@ -956,7 +1137,7 @@ impl Checker<'_> {
                         ));
                     }
                     self.definitions.insert(n.span, sig.function.name.span);
-                    sig.instantiate(&mut self.inf, n.span)
+                    sig.instantiate(&mut self.inf, n.span, &[])
                 }
                 Some((ty, _)) => self.inf.resolve(&ty),
                 None if matches!(
@@ -966,8 +1147,10 @@ impl Checker<'_> {
                 {
                     Ty::Int
                 }
+                None if let Some(x) = self.globals.fixed_limit(&n.text) => Ty::Fixed(x.width()),
                 None => {
                     let (owner, fields) = self.globals.constructor(n, &mut self.inf, 0)?;
+                    self.globals.check_constructor(&owner, n.span)?;
                     arity(n, fields.len(), 0)?;
                     owner
                 }
@@ -1041,7 +1224,16 @@ impl Checker<'_> {
                     .ok_or_else(|| unknown(n))?;
                 let mut seen = HashSet::new();
                 let mut diverges = false;
-                let owner = self.globals.instantiate(&n.text, &mut self.inf);
+                // Self literals and checked constructors carry their full,
+                // rigid arguments. Ordinary literals infer fresh arguments.
+                let owner = if n.type_args.is_empty() {
+                    self.globals.instantiate(&n.text, &mut self.inf)
+                } else {
+                    self.globals.ty(
+                        &Type::Named(n.name.clone(), n.type_args.clone()),
+                        self.generics,
+                    )?
+                };
                 for (field, value) in fields {
                     unique(&mut seen, field)?;
                     let expected = self.field_type(&owner, field)?;

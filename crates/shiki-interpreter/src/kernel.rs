@@ -1,6 +1,6 @@
 //! A small, terminating equality kernel. No runtime evaluation or solver calls.
-//! Binders form a telescope: a proof parameter may depend on preceding Nat values.
-use shiki_syntax::{Atom, Diagnostic, Equality, Fallible, Program, Span, Theorem};
+//! Binders form a telescope over naturals, finite indices, vectors and evidence.
+use shiki_syntax::{Atom, Diagnostic, Equality, Fallible, Name, Program, ProofType, Span, Theorem};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
@@ -56,27 +56,88 @@ fn elaborate(t: &Theorem) -> Fallible<Vec<Rule>> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Sum {
     constant: u64,
-    coefficients: BTreeMap<String, u64>,
+    coefficients: BTreeMap<Variable, u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Variable {
+    Nat(String),
+    Element(String, String),
+}
+#[derive(Clone, PartialEq, Eq)]
+enum Sort {
+    Nat,
+    Fin(Sum),
+    Vector(Sum),
+}
+#[derive(Clone)]
+struct Binding {
+    name: String,
+    sort: Sort,
 }
 type Eqn = (Sum, Sum);
-type Variables = BTreeMap<String, String>;
+type Variables = BTreeMap<String, Binding>;
+
+fn variable<'a>(vars: &'a Variables, n: &Name) -> Fallible<&'a Binding> {
+    vars.get(&n.text)
+        .ok_or_else(|| invalid(n.span, format!("unbound logical variable '{}'", n.text)))
+}
+
 fn normalize(atoms: &[Atom], vars: &Variables, span: Span) -> Fallible<Sum> {
-    let mut sum = Sum::default();
-    for atom in atoms {
-        let (slot, n) = match atom {
-            Atom::Nat(n) => (&mut sum.constant, *n),
-            Atom::Var(n) => {
-                let var = vars.get(&n.text).ok_or_else(|| {
-                    invalid(n.span, format!("expected a bound Nat, found '{}'", n.text))
-                })?;
-                (sum.coefficients.entry(var.clone()).or_default(), 1)
-            }
-        };
+    let add = |slot: &mut u64, n: u64| -> Fallible<()> {
         *slot = slot
             .checked_add(n)
             .ok_or_else(|| invalid(span, "natural expression exceeds the kernel limit"))?;
+        Ok(())
+    };
+    let mut sum = Sum::default();
+    for atom in atoms {
+        match atom {
+            Atom::Nat(n) => add(&mut sum.constant, *n)?,
+            Atom::Var(n) => {
+                let v = variable(vars, n)?;
+                if v.sort != Sort::Nat {
+                    return Err(invalid(n.span, "expected a Nat variable"));
+                }
+                add(
+                    sum.coefficients
+                        .entry(Variable::Nat(v.name.clone()))
+                        .or_default(),
+                    1,
+                )?;
+            }
+            Atom::Length(n) => {
+                let Sort::Vector(size) = &variable(vars, n)?.sort else {
+                    return Err(invalid(n.span, "len requires a logical vector"));
+                };
+                add(&mut sum.constant, size.constant)?;
+                for (var, count) in &size.coefficients {
+                    add(sum.coefficients.entry(var.clone()).or_default(), *count)?;
+                }
+            }
+            Atom::Element(n, i) => {
+                let v = variable(vars, n)?;
+                let idx = variable(vars, i)?;
+                let (Sort::Vector(size), Sort::Fin(bound)) = (&v.sort, &idx.sort) else {
+                    return Err(invalid(i.span, "expected a logical vector and a Fin index"));
+                };
+                if size != bound {
+                    return Err(invalid(i.span, "Fin bound must equal the vector length"));
+                }
+                let key = Variable::Element(v.name.clone(), idx.name.clone());
+                add(sum.coefficients.entry(key).or_default(), 1)?;
+            }
+        }
     }
     Ok(sum)
+}
+
+fn sort(ty: &ProofType, vars: &Variables, span: Span) -> Fallible<Sort> {
+    match ty {
+        ProofType::Nat => Ok(Sort::Nat),
+        ProofType::Fin(size) => Ok(Sort::Fin(normalize(size, vars, span)?)),
+        ProofType::Vector(size) => Ok(Sort::Vector(normalize(size, vars, span)?)),
+        ProofType::Evidence(_) => Err(invalid(span, "expected a logical value")),
+    }
 }
 fn equality(goal: &Equality, vars: &Variables, span: Span) -> Fallible<Eqn> {
     Ok((
@@ -98,11 +159,18 @@ impl Context {
             if ctx.vars.contains_key(&n.text) || ctx.evidence.contains_key(&n.text) {
                 return Err(invalid(n.span, "duplicate proof binder"));
             }
-            if let Some(eq) = premise {
+            if let ProofType::Evidence(eq) = premise {
                 ctx.evidence
                     .insert(n.text.clone(), equality(eq, &ctx.vars, n.span)?);
             } else {
-                ctx.vars.insert(n.text.clone(), n.text.clone());
+                let sort = sort(premise, &ctx.vars, n.span)?;
+                ctx.vars.insert(
+                    n.text.clone(),
+                    Binding {
+                        name: n.text.clone(),
+                        sort,
+                    },
+                );
             }
         }
         Ok(ctx)
@@ -130,7 +198,7 @@ impl Context {
         }
         let mut vars = Variables::new();
         for ((formal, premise), actual) in decl.binders.iter().zip(args) {
-            if let Some(eq) = premise {
+            if let ProofType::Evidence(eq) = premise {
                 let obligation = equality(eq, &vars, span)?;
                 if self.evidence.get(actual) != Some(&obligation) {
                     return Err(invalid(
@@ -142,7 +210,13 @@ impl Context {
                 let arg = self
                     .vars
                     .get(actual)
-                    .ok_or_else(|| invalid(span, "expected a Nat argument"))?;
+                    .ok_or_else(|| invalid(span, "expected a logical value argument"))?;
+                if arg.sort != sort(premise, &vars, span)? {
+                    return Err(invalid(
+                        span,
+                        format!("'{actual}' has the wrong dependent type"),
+                    ));
+                }
                 vars.insert(formal.text.clone(), arg.clone());
             }
         }

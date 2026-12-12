@@ -1,0 +1,23 @@
+trait Named { fn label(self: Self) -> String }
+trait Counted { fn count(self: Self) -> Int }
+struct Batch[T] {
+  name: String,
+  items: Array[T],
+  invariant !items.is_empty()
+}
+impl[T] Named for Batch[T] {
+  fn label(self: Self) -> String { self.name }
+}
+impl[T] Counted for Batch[T] {
+  fn count(self: Self) -> Int { self.items.len() }
+}
+fn summary[X: Named + Counted](x: X) -> (String, Int) {
+  (x.label(), x.count())
+}
+fn main() effects { Console } {
+  match Batch.try_from[Int]("測定", [3, 5, 8]) {
+    Ok(xs) => println(summary[Batch[Int]](xs)),
+    Err(e) => println(e),
+  }
+  println(Batch.try_from[String]("空", []))
+}

@@ -107,7 +107,7 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
             let failures=q.obligations.iter().enumerate().filter(|(i,_)|values.contains(&format!("(bad{i} true)")))
                 .map(|(_, (kind,span))|json!({"kind":kind,"file":span.file,"startByte":span.start})).collect::<Vec<_>>();
             Ok(
-                json!({"status":"disproven","violations":failures,"counterexample":{"parameters":q.inputs,"model":values[4..].trim()}}),
+                json!({"status":"disproven","violations":failures,"counterexample":{"parameters":q.inputs,"constructors":q.constructors,"model":values[4..].trim()}}),
             )
         }
         "unknown" => Ok(json!({"status":"unknown","reason":"solver returned unknown"})),

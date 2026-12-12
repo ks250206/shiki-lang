@@ -15,6 +15,8 @@ fn lit(l: &Literal) -> String {
     let value = match l {
         Literal::Unit => "Unit".to_string(),
         Literal::Int(i) => format!("Int({i})"),
+        Literal::Fixed(i) => format!("Fixed(Box::new(Fixed::{i:?}))"),
+        Literal::Narrow(dt, f) => format!("Narrow(Dtype::{dt:?},f64::from_bits({}))", f.to_bits()),
         Literal::Bool(b) => format!("Bool({b})"),
         Literal::Float(f) => format!("Float(f64::from_bits({}))", f.to_bits()),
         Literal::String(s) => format!("String({s:?}.into())"),
@@ -63,6 +65,7 @@ impl Checked<'_> {
             ("value", include_str!("value.rs")),
             ("autodiff", include_str!("autodiff.rs")),
             ("science", include_str!("science.rs")),
+            ("graph", include_str!("graph.rs")),
             ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),
         ] {
@@ -295,6 +298,9 @@ impl Lower<'_> {
             Var(n) => match n.text.as_str() {
                 "Int.MIN" | "I64.MIN" => lit(&Literal::Int(i64::MIN)),
                 "Int.MAX" | "I64.MAX" => lit(&Literal::Int(i64::MAX)),
+                id if let Some(x) = self.checked.globals.fixed_limit(id) => {
+                    lit(&Literal::Fixed(Box::new(x)))
+                }
                 id if self.checked.globals.functions.contains_key(id) => {
                     format!("V::NamedFn({id:?}.into())")
                 }

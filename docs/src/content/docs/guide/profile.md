@@ -1,6 +1,6 @@
 ---
-title: 実行時間の測定と ABI
-description: profile の JSON を読み、時間のかかる関数を絞り込みます。ビルドした実行ファイルの互換性も調べます。
+title: 実行時間・メモリ割り当てと ABI
+description: profile の JSON を読み、実行時間やメモリ割り当ての多い関数を絞り込みます。ビルドした実行ファイルの互換性も調べます。
 ---
 
 ## どこに時間がかかるか調べる
@@ -37,6 +37,12 @@ shiki profile count.shiki --format json > profile.json
 | `functions[].calls` | 正常に完了した呼び出しの数。`file` と `startByte` で宣言位置を識別します。 |
 
 時間の単位はナノ秒です。`main` の時間には `step` の時間が含まれます。再帰や並行タスクでも時間が重なるため、行を合計すると `runNs` を超えることがあります。`inclusiveNs` を `calls` で割ると、1 回あたりの平均が分かります。
+
+## ヒープへの割り当てを調べる
+
+`allocations.load`、`allocations.check`、`allocations.run` はそれぞれ読み込み・検査・実行中の集計です。`count` が割り当てに成功した回数、`bytes` が要求したバイト数の合計です。たとえば実行中の負荷を調べたいときは、ループの回数を変えて `allocations.run` の値を比較します。
+
+`functions[].intervalAllocations` は各関数の呼び出し中の `count` と `bytes` の合計です。CLI プロセス全体で Rust が確保したヒープを数えるため、同時に動いていた別のタスクや測定自体による割り当ても含みます。再割り当てでは新しい要求サイズを加算し、解放時には差し引きません。ピーク時の使用量や GPU メモリは測定しません。
 
 測定自体にも処理時間がかかります。修正前後の比較には同じ入力、同じ環境で通常の `run` も複数回実行してください。`profile` は手元の CLI のインタプリタ専用です。`--policy` で許可した外部操作は実際に行われます。
 

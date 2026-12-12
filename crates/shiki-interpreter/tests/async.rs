@@ -204,3 +204,236 @@ async fn main() effects { Async, Console, Clock } {
         assert_eq!(String::from_utf8(output).unwrap(), "Err(timeout)\n");
     }
 }
+
+#[path = "support/http.rs"]
+mod http;
+
+fn program(src: &str, grants: serde_json::Value) -> String {
+    let p = parse(src).unwrap();
+    let checked = check(&p).unwrap();
+    let mut out = vec![];
+    checked
+        .run_with(&mut out, &serde_json::from_value(grants).unwrap())
+        .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn structured_rpc_checks_ids_shape_duplicates_and_nested_values() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let src = format!(
+        r#"
+struct Packet {{ samples: Array[Int], label: String }}
+async fn main() effects {{ Async, Network, Console }} {{
+    let p: Result[Packet, String] = await Rpc.call("{addr}", "samples", [4])
+    println(p)
+}}
+"#
+    );
+    assert_eq!(
+        program(&src, json!({})),
+        "Err(permission denied: Rpc.call)\n"
+    );
+    let valid = r#"{"jsonrpc":"2.0","id":1,"result":{"samples":[4,7],"label":"V"}}"#;
+    let replies = vec![
+        valid.into(),
+        valid.replace("2.0", "1.0"),
+        valid.replace(":1,", ":2,"),
+        valid.replace(":1,", r#":1,"error":null,"#),
+        valid.replace(":1,", r#":2,"id":1,"#),
+        valid.replace("[4,7]", r#"[4,"7"]"#),
+        valid.replace(r#","label":"V""#, ""),
+        valid.replace(r#""V""#, r#""V","unit":42"#),
+        valid.replace(r#""V""#, r#""V","\u006cabel":"V""#),
+    ];
+    let count = replies.len();
+    let worker = http::serve(listener, replies, |path, req| {
+        assert_eq!(path, "POST / HTTP/1.1");
+        assert_eq!(
+            req,
+            &json!({"jsonrpc":"2.0","id":1,"method":"samples","params":[4]})
+        );
+    });
+    let grants = json!({"network":[addr]});
+    assert_eq!(
+        program(&src, grants.clone()),
+        "Ok(Packet { label: V, samples: [4, 7] })\n"
+    );
+    for _ in 1..count {
+        let s = program(&src, grants.clone());
+        assert!(s.starts_with("Err("), "{s}");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn structured_sql_checks_all_names_even_without_rows_and_rejects_the_whole_bad_batch() {
+    let sql = |query: &str, granted: bool| {
+        let src = format!(
+            r#"
+struct Row {{ id: Int, label: Char, voltage: F64, live: Bool, memo: Option[String] }}
+async fn main() effects {{ Async, Database, Console }} {{
+    let rows: Result[Array[Row], String] = await Sql.query("{query}", [42])
+    println(rows)
+}}
+"#
+        );
+        program(&src, json!({"sqlite":granted}))
+    };
+    let base = "SELECT 1 AS live, '電' AS label, ?1 AS id, NULL AS memo, 0.25 AS voltage";
+    assert_eq!(sql(base, false), "Err(permission denied: Sql.query)\n");
+    assert_eq!(sql(&format!("{base} WHERE 0"), true), "Ok([])\n");
+    assert_eq!(
+        sql(&format!("{base} UNION ALL SELECT 0,'V',7,'ok',5.0"), true),
+        "Ok([Row { id: 42, label: 電, live: true, memo: None, voltage: 0.25 }, Row { id: 7, label: V, live: false, memo: Some(ok), voltage: 5 }])\n"
+    );
+    for query in [
+        format!("{base}, 2 AS id WHERE 0"),
+        format!("{base}, 0 AS extra"),
+        base.replace(", NULL AS memo", ""),
+        base.replace("'電'", "'ab'"),
+        base.replace("1 AS live", "2 AS live"),
+        base.replace("0.25", "1e400"),
+        base.replace("0.25", "7"),
+        base.replace("NULL", "x'88'"),
+        format!("{base} UNION ALL SELECT 0,'b',NULL,NULL,2.0"),
+        format!("{base} UNION ALL SELECT 0,'b','4',NULL,2.0"),
+        format!("{base}; SELECT ?1"),
+        "ATTACH ':memory:' AS other".into(),
+    ] {
+        let out = sql(&query, true);
+        assert!(out.starts_with("Err("), "{query} -> {out}");
+    }
+}
+
+#[test]
+fn host_output_types_are_checked_even_without_permissions() {
+    for (src, code) in [
+        (
+            r#"async fn f() -> Result[Array[Int],String] effects { Async, Database } { await Sql.query("",[]) }"#,
+            "SHK-T011",
+        ),
+        (
+            r#"struct Row { x: Array[String] }
+            async fn f() -> Result[Array[Row],String] effects { Async, Database } { await Sql.query("",[]) }"#,
+            "SHK-T011",
+        ),
+        (
+            r#"async fn f() -> Result[Option[Option[Bool]],String] effects { Async, Network } { await Rpc.call("","",[]) }"#,
+            "SHK-T011",
+        ),
+        (
+            r#"async fn f() -> Result[Bool,String] effects { Async } { await Rpc.call("","",[]) }"#,
+            "SHK-E001",
+        ),
+    ] {
+        let p = parse(src).unwrap();
+        assert_eq!(check(&p).err().unwrap().code, code, "{src}");
+    }
+}
+
+#[test]
+fn join_in_argument_order_and_on_timeout_cancel_every_member() {
+    let s = program(
+        r#"
+fn log(n: Int) -> Int effects { Console } { println(n); n }
+async fn run(n: Int) -> Int effects { Async, Clock, Console } {
+  let _ = await Task.sleep(n)
+  println(n + 1)
+  n
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.join(run(log(40)),run(log(20)),run(log(0)),run(log(10))))
+  println(await Task.timeout(50,Task.join(run(5000),run(5000),run(5000))))
+  println(await Task.join(Task.sleep(-1),Task.sleep(0),Task.sleep(1)))
+}"#,
+        json!({}),
+    );
+    assert_eq!(
+        s,
+        "40\n20\n0\n10\n41\n21\n1\n11\n[40, 20, 0, 10]\nErr(timeout)\n[Err(negative duration), Ok(()), Ok(())]\n"
+    );
+}
+
+#[test]
+fn group_traps_cancel_earlier_and_later_tasks_and_keep_the_original_span() {
+    let start = Instant::now();
+    for tasks in [
+        "bad(),wait(),wait()",
+        "wait(),bad(),wait(),wait()",
+        "wait(),wait(),bad()",
+    ] {
+        let src = format!(
+            r#"
+async fn bad() -> Int effects {{ Async }} {{ [0][9] }}
+async fn wait() -> Int effects {{ Async, Clock, Console }} {{
+   let _ = await Task.sleep(5000)
+   println(999)
+   0
+}}
+async fn main() effects {{ Async, Console, Clock }} {{
+  println(await Task.timeout(4000, Task.join({tasks})))
+}}"#
+        );
+        let p = parse(&src).unwrap();
+        let mut out = vec![];
+        let err = check(&p).unwrap().run(&mut out).unwrap_err();
+        assert_eq!(err.code, "SHK-R007");
+        assert_eq!(&src[err.span.start..err.span.end], "9");
+        assert!(out.is_empty());
+    }
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn join_has_homogeneous_results_and_bounded_fanout() {
+    for (calls, code) in [
+        ("work()".into(), "SHK-T002"),
+        (["work()"; 33].join(","), "SHK-T002"),
+        ("work(),work(),other()".into(), "SHK-T001"),
+    ] {
+        let p = parse(&format!(
+            r#"
+async fn work() -> Int effects {{ Async }} {{ 1 }}
+async fn other() -> Bool effects {{ Async }} {{ true }}
+async fn f() effects {{ Async }} {{ let _ = await Task.join({calls}) }}
+"#
+        ))
+        .unwrap();
+        assert_eq!(check(&p).err().unwrap().code, code);
+    }
+    let six = ["leaf()"; 6].join(",");
+    let p = parse(&format!(
+        r#"
+async fn leaf() -> Int effects {{ Async }} {{ 1 }}
+async fn branch() -> Array[Int] effects {{ Async }} {{ await Task.join({six}) }}
+async fn main() effects {{ Async }} {{ let _ = await Task.join({}) }}
+"#,
+        six.replace("leaf", "branch")
+    ))
+    .unwrap();
+    assert_eq!(
+        check(&p).unwrap().run(&mut vec![]).unwrap_err().code,
+        "SHK-R005"
+    );
+}
+
+#[test]
+fn sql_caps_the_aggregate_across_individually_small_rows() {
+    let src = format!(
+        r#"
+struct Row {{ text: String }}
+async fn main() effects {{ Async, Database, Console }} {{
+    let data: Result[Array[Row],String] = await Sql.query(
+        "SELECT '{}' AS text FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4)", []
+    )
+    println(data)
+}}"#,
+        "x".repeat(17000)
+    );
+    assert_eq!(
+        program(&src, json!({"sqlite":true})),
+        "Err(SQL result exceeds 64 KiB)\n"
+    );
+}

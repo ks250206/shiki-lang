@@ -490,6 +490,8 @@ v1.15 開発版の画像とファイルのバイト列操作は [ADR 0028](speci
 
 v1.16 開発版の物理量と図の表示・保存は [ADR 0029](specification/0029-plot.md) に従う。
 
+v1.18 開発版では [総称実装と契約](specification/0031-generics.md)、[整数幅と低精度の演算](specification/0032-precision.md)、[型付き外部応答とタスクグループ](specification/0033-host.md)、[複数ファイルの検査と計測](specification/0034-tools.md)、[代数的データ・依存型・時相条件の検証](specification/0035-verification.md)、[構文回復・複数診断と所有権](specification/0036-diagnostics.md)、[署名付きの取得](specification/0037-mirror.md)、[循環グラフの一時ヒープ](specification/0038-graph-lifetime.md) の範囲を実装する。各設計記録に対象と制限を示す。
+
 v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い、2階微分、対応GPUでの倍精度、重回帰と多クラス分類、7言語への表示切替、形式変換・日時・画像処理の単体ビルドを提供する。
 
 ### 9.1 レイヤー

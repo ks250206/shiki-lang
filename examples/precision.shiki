@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  let channel: U8 = 250u8
+  println(channel.checked_add(10u8))
+  println(channel.saturating_add(10u8))
+  let samples = Tensor[BF16, 2]([1.003, 2.003])
+  println((samples + samples).data())
+}

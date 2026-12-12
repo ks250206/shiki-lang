@@ -7,7 +7,43 @@ use std::{
 
 #[derive(Default)]
 pub struct Notebook {
-    cache: HashMap<String, (String, Value)>,
+    cache: HashMap<String, Cached>,
+    modules: BTreeMap<String, String>,
+}
+
+struct Cached {
+    source: String,
+    aliases: BTreeMap<String, String>,
+    value: Value,
+}
+
+fn changed_modules(
+    previous: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+    loaded: &BTreeSet<String>,
+) -> Fallible<BTreeSet<String>> {
+    // Follow reverse import edges once. Comparing only the text of the module
+    // called directly by a cell would miss changes in its own dependencies.
+    let mut clients = BTreeMap::<String, Vec<&String>>::new();
+    let mut dirty = Vec::new();
+    for name in loaded {
+        let source = &current[name];
+        if previous.get(name) != Some(source) {
+            dirty.push(name);
+        }
+        for import in parse(source)?.imports {
+            clients.entry(import.path).or_default().push(name);
+        }
+    }
+    let mut changed = BTreeSet::new();
+    while let Some(name) = dirty.pop() {
+        if changed.insert(name.clone())
+            && let Some(users) = clients.get(name)
+        {
+            dirty.extend(users);
+        }
+    }
+    Ok(changed)
 }
 pub struct Cell {
     pub name: String,
@@ -34,11 +70,26 @@ impl Write for Output {
 
 impl Notebook {
     pub fn update(&mut self, src: &str, approved: &BTreeSet<String>) -> Fallible<Vec<Cell>> {
+        self.update_with_modules(src, BTreeMap::new(), approved)
+    }
+
+    /// Explicit module snapshots only. The notebook never opens a path.
+    pub fn update_with_modules(
+        &mut self,
+        src: &str,
+        modules: BTreeMap<String, String>,
+        approved: &BTreeSet<String>,
+    ) -> Fallible<Vec<Cell>> {
         use crate::Ty;
         let problem = |s, m| Diagnostic::new("SHK-N005", s, m);
         let program = parse(src)?;
-        if program.imports.iter().any(|i| i.path != "std.plot")
-            || !program.structs.is_empty()
+        if modules.len() > 128 || modules.keys().any(|name| name.starts_with("std.")) {
+            return Err(problem(
+                Span::default(),
+                "expected up to 128 non-standard modules",
+            ));
+        }
+        if !program.structs.is_empty()
             || !program.enums.is_empty()
             || !program.traits.is_empty()
             || !program.impls.is_empty()
@@ -50,15 +101,32 @@ impl Notebook {
             ));
         }
         let count = program.functions.len();
-        // Notebook inputs have no filesystem access. Only the embedded plotting
-        // module is allowed, and only entry functions form cells and cache keys.
-        let linked = !program.imports.is_empty();
-        let program = if linked {
-            shiki_syntax::load(src, |_, _| Err(std::io::ErrorKind::NotFound.into()))?
-        } else {
+        // Keep alias bindings in the cache key: "import b as m" can replace
+        // "import a as m" without changing the text of m.calculate().
+        let imports = program
+            .imports
+            .iter()
+            .map(|i| (i.alias.text.clone(), i.path.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut loaded = BTreeSet::new();
+        let program = if imports.is_empty() {
             program
+        } else {
+            shiki_syntax::load_package(
+                src,
+                |_, path| (0, path.to_owned()),
+                |_, path, _| {
+                    if path == "std.plot" {
+                        return Ok(standard_module(path).unwrap().to_owned());
+                    }
+                    let text = modules.get(path).ok_or(std::io::ErrorKind::NotFound)?;
+                    loaded.insert(path.to_owned());
+                    Ok(text.clone())
+                },
+            )?
         };
         let checked = crate::check(&program)?;
+        let dirty = changed_modules(&self.modules, &modules, &loaded)?;
         let funcs = &program.functions[..count];
         let display = |name: &str| name.strip_prefix("@::").unwrap_or(name).to_owned();
         let mut pending = BTreeMap::new();
@@ -74,6 +142,8 @@ impl Notebook {
                     result,
                     Ty::Int
                         | Ty::Unit
+                        | Ty::Fixed(_)
+                        | Ty::Narrow(_)
                         | Ty::F64
                         | Ty::String
                         | Ty::Char
@@ -127,18 +197,28 @@ impl Notebook {
             let f = sig.function;
             let source = &src[f.name.span.start..f.body.span.end];
             let deps = edges.remove(&name).unwrap();
-            let cached = self
-                .cache
-                .get(&name)
-                .filter(|(s, _)| s == source && deps.is_disjoint(&changed));
+            // Alias identifiers cannot be shadowed. Conservatively include
+            // type names and constructors too, ignoring comments and strings.
+            let aliases = lex(source)?
+                .into_iter()
+                .filter_map(|token| token.identifier(source))
+                .filter_map(|name| imports.get_key_value(&name))
+                .map(|(alias, path)| (alias.clone(), path.clone()))
+                .collect::<BTreeMap<_, _>>();
+            let cached = self.cache.get(&name).filter(|old| {
+                old.source == source
+                    && old.aliases == aliases
+                    && !aliases.values().any(|path| dirty.contains(path))
+                    && deps.is_disjoint(&changed)
+            });
             let mut out = Output(vec![]);
             let pure = f.effects.is_empty();
             let (state, value) = if deps.iter().any(|n| !values.contains_key(n)) {
                 ("blocked", None)
             } else if !pure && !approved.contains(&display(&name)) {
                 ("approval_required", None)
-            } else if let Some((_, v)) = cached {
-                ("cached", Some(v.clone()))
+            } else if let Some(old) = cached {
+                ("cached", Some(old.value.clone()))
             } else {
                 changed.insert(name.clone());
                 let mut vm = Vm {
@@ -159,7 +239,14 @@ impl Notebook {
             if let Some(v) = &value {
                 values.insert(name.clone(), v.clone());
                 if pure {
-                    next.insert(name.clone(), (source.to_owned(), v.clone()));
+                    next.insert(
+                        name.clone(),
+                        Cached {
+                            source: source.to_owned(),
+                            aliases,
+                            value: v.clone(),
+                        },
+                    );
                 }
             }
             rows.push(Cell {
@@ -171,6 +258,7 @@ impl Notebook {
                 value: value.map(|v| v.to_string()),
             });
         }
+        self.modules = modules;
         self.cache = next;
         Ok(rows)
     }

@@ -64,7 +64,39 @@ fn next(x: Int) -> Int
 | `timeout` | 制限時間を超過。`--timeout-ms 5000` で関数ごとに設定可能 |
 | `typed` | 型検査のみ。証明対象外 |
 
-対象は純粋な `Int` と `Bool` の式、条件分岐、`assert`、不変条件を指定した `while`、停止性の尺度を指定した直接再帰などです。[不変配列の添字と純粋関数の直接呼び出し](../checked-records/)も検査できます。浮動小数点演算、間接呼び出しは対象外です。静的検証に成功した後も実行時検査を行います。
+対象には純粋な `Int` と `Bool` の式、条件分岐、`assert`、不変条件を指定した `while`、停止性の尺度を指定した直接再帰などが含まれます。[不変配列の添字と純粋関数の直接呼び出し](../checked-records/)も検査できます。浮動小数点演算、間接呼び出しは対象外です。静的検証に成功した後も実行時検査を行います。
+
+## 列挙型の各分岐を検証する
+
+欠測と異常値を 0 に置き換え、正常な値だけを返す関数です。次の例を `reading.shiki` に保存します。
+
+```shiki title="reading.shiki"
+enum Reading[T] {
+  Measured(T),
+  Missing,
+}
+
+fn nonnegative(r: Reading[Int]) -> Int
+  ensures result >= 0
+{
+  match r {
+    Measured(n) if n > 0 => n,
+    _ => 0,
+  }
+}
+
+fn main() effects { Console } {
+  println(nonnegative(Measured(-3)))
+}
+```
+
+```text title="実行結果"
+0
+```
+
+`shiki prove reading.shiki --format json` で契約を検証できます。`if n > 0` を削ると負の測定値が反例になります。`counterexample.constructors` でモデル内の記号と列挙子の対応を確認できます。
+
+検証器は上から順にパターンを調べ、一致した場合だけガードの式を検査します。`Option`、`Result`、タプル、通常の構造体、型引数が確定した列挙型を組み合わせられます。文字列は等値比較とパターンに使えます。再帰的な型、アフィンな型、不変条件付きの構造体の直接の検証は対象外で、判定は `unknown` になります。
 
 ## 条件を満たす値だけを作る
 

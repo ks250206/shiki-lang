@@ -7,7 +7,10 @@ mod parser;
 pub use link::{load, load_package, standard_module, with_standard_module};
 
 pub use lexer::{Kind, Token, lex};
-pub use parser::{EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file};
+pub use parser::parse_expression_with_imports;
+pub use parser::{
+    EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file, parse_recovering,
+};
 
 mod core_types;
 pub use core_types::*;
@@ -98,9 +101,17 @@ pub struct Name {
 #[derive(Debug)]
 pub struct Theorem {
     pub name: Name,
-    pub binders: Vec<(Name, Option<Equality>)>,
+    pub binders: Vec<(Name, ProofType)>,
     pub goal: Equality,
     pub script: Option<Vec<Tactic>>,
+}
+
+#[derive(Debug)]
+pub enum ProofType {
+    Nat,
+    Fin(Vec<Atom>),
+    Vector(Vec<Atom>),
+    Evidence(Equality),
 }
 
 #[derive(Debug)]
@@ -110,6 +121,8 @@ pub struct Equality(pub Vec<Atom>, pub Vec<Atom>);
 pub enum Atom {
     Nat(u64),
     Var(Name),
+    Length(Name),
+    Element(Name, Name),
 }
 
 #[derive(Debug)]
@@ -133,6 +146,8 @@ pub struct Trait {
 
 #[derive(Debug)]
 pub struct Impl {
+    pub generics: Vec<Name>,
+    pub bounds: Vec<(Name, Name)>,
     pub target: Name,
     pub interface: Option<Name>,
     pub methods: Vec<Function>,
@@ -172,6 +187,7 @@ pub struct Struct {
 
 #[derive(Debug)]
 pub struct Enum {
+    pub affine: bool,
     pub generics: Vec<Name>,
     pub name: Name,
     pub variants: Vec<(Name, Vec<Type>)>,
@@ -205,6 +221,29 @@ pub struct Expr {
     pub kind: ExprKind,
 }
 
+/// Named calls and constructors erase their type arguments after checking.
+#[derive(Debug)]
+pub struct Callee {
+    pub name: Name,
+    pub type_args: Vec<Type>,
+}
+
+impl From<Name> for Callee {
+    fn from(name: Name) -> Self {
+        Self {
+            name,
+            type_args: vec![],
+        }
+    }
+}
+
+impl std::ops::Deref for Callee {
+    type Target = Name;
+    fn deref(&self) -> &Name {
+        &self.name
+    }
+}
+
 #[derive(Debug)]
 pub enum ExprKind {
     Break,
@@ -212,15 +251,15 @@ pub enum ExprKind {
     Construct(Numeric, Box<Expr>, bool),
     Lit(Literal),
     Var(Name),
-    Call(Name, Vec<Expr>),
+    Call(Callee, Vec<Expr>),
     Apply(Box<Expr>, Vec<Expr>),
     Closure(std::sync::Arc<Closure>),
     Array(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Method(Box<Expr>, Name, Vec<Expr>),
-    Struct(Name, Vec<(Name, Expr)>),
+    Struct(Callee, Vec<(Name, Expr)>),
     /// Emitted only in the success branch of a checked constructor.
-    Validated(Name, Vec<(Name, Expr)>),
+    Validated(Callee, Vec<(Name, Expr)>),
     Field(Box<Expr>, Name),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),

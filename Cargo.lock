@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-cli"
-version = "1.17.0-dev"
+version = "1.18.0-dev"
 dependencies = [
  "aws-lc-rs",
  "lsp-server",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-interpreter"
-version = "1.17.0-dev"
+version = "1.18.0-dev"
 dependencies = [
  "cap-std",
  "futures-util",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-syntax"
-version = "1.17.0-dev"
+version = "1.18.0-dev"
 dependencies = [
  "stacker",
  "unicode-ident",

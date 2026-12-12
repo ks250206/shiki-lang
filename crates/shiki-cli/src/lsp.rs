@@ -37,18 +37,13 @@ fn uri(path: &Path) -> String {
 
 // The language uses byte spans. LSP's default character count is UTF-16.
 fn position(text: &str, byte: usize) -> Value {
-    let prefix = &text[..byte];
-    json!({"line":prefix.bytes().filter(|b|*b==b'\n').count(),
-        "character":prefix.rsplit('\n').next().unwrap().encode_utf16().count()})
+    let (line, prefix) = crate::line_prefix(text, byte);
+    json!({"line":line,"character":prefix.encode_utf16().count()})
 }
 fn offset(text: &str, position: &Value) -> Option<usize> {
     let line = usize::try_from(position["line"].as_u64()?).ok()?;
     let column = usize::try_from(position["character"].as_u64()?).ok()?;
-    let start = if line == 0 {
-        0
-    } else {
-        text.match_indices('\n').nth(line - 1)?.0 + 1
-    };
+    let start = crate::line_starts(text).nth(line)?;
     let row = text[start..].split(['\r', '\n']).next()?;
     let mut n = 0;
     for (i, c) in row.char_indices() {
@@ -119,10 +114,8 @@ impl Server {
             versions.insert(uri(path), doc.version);
             messages.entry(uri(path)).or_default();
             let mut files = vec![];
-            let result = self
-                .program(path, &mut files)
-                .and_then(|p| shiki_interpreter::check(&p).map(|_| ()));
-            if let Err(d) = result {
+            let result = self.program(path, &mut files);
+            for d in crate::collect_diagnostics(result, &files) {
                 let (file, source) = &files[d.span.file];
                 let list = messages.entry(file.clone()).or_default();
                 let item = json!({"source":"Shiki","severity":1,"code":d.code,"message":d.message,"range":range(source,d.span)});
@@ -346,12 +339,12 @@ impl Server {
                 add(name, 2);
             }
             let methods: &[&str] = match receiver {
-                "Ai" => &["generate_int"],
+                "Ai" => &["generate", "generate_int"],
                 "Task" => &["join", "sleep", "timeout"],
                 "Http" => &["get"],
                 "Tcp" | "WebSocket" => &["exchange"],
-                "Rpc" => &["call_int"],
-                "Sql" => &["query_int"],
+                "Rpc" => &["call", "call_int"],
+                "Sql" => &["query", "query_int"],
                 "Process" => &["run"],
                 "Clock" => &["now_millis", "monotonic_nanos"],
                 "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],
@@ -419,8 +412,9 @@ impl Server {
                 add(name, 14);
             }
             for name in [
-                "Int", "String", "Bool", "F64", "F32", "Tensor", "Quantity", "Complex", "Char",
-                "Array", "Map", "Set", "Csv", "Json", "Toml", "Yaml", "Clock", "Cli", "Fs",
+                "Int", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128",
+                "String", "Bool", "F64", "F32", "F16", "BF16", "Tensor", "Quantity", "Complex",
+                "Char", "Array", "Map", "Set", "Csv", "Json", "Toml", "Yaml", "Clock", "Cli", "Fs",
                 "Iterator", "Option", "Result", "Unit",
             ] {
                 add(name, 7);

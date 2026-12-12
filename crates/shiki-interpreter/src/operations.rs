@@ -1,6 +1,6 @@
 //! Common operations for the reference evaluator and ahead-of-time runtime.
 use crate::value::{Key, Pipeline, Source, Stage, Value};
-use shiki_syntax::{Diagnostic, Literal, Span};
+use shiki_syntax::{Diagnostic, Dtype, Literal, Span, Width};
 use std::sync::Arc;
 
 const UNIT: Value = Value::Lit(Literal::Unit);
@@ -114,6 +114,45 @@ pub(crate) trait Operations: Sized {
             }
             (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
             (Value::Lit(Literal::Int(x)), "to_f64") => Value::Lit(Literal::Float(*x as f64)),
+            (Value::Lit(Literal::Int(_) | Literal::String(_)), op)
+                if let Some(w) = Width::conversion(op) =>
+            {
+                let n = match &base {
+                    Value::Lit(Literal::Int(x)) => w.from_int(*x),
+                    Value::Lit(Literal::String(s)) => w.parse(s, 10),
+                    _ => unreachable!(),
+                };
+                optional(n.map(|x| Value::Lit(Literal::Fixed(Box::new(x)))), span)?
+            }
+            (Value::Lit(Literal::Fixed(x)), "to_int") => {
+                optional(x.to_int().map(|v| Value::Lit(Literal::Int(v))), span)?
+            }
+            (Value::Lit(Literal::Fixed(x)), "to_f64") => Value::Lit(Literal::Float(x.to_f64())),
+            (Value::Lit(Literal::Fixed(x)), op) => {
+                let Value::Lit(Literal::Fixed(y)) = &args[0] else {
+                    unreachable!()
+                };
+                let value = x
+                    .binary(op, **y)
+                    .map(|n| Value::Lit(Literal::Fixed(Box::new(n))));
+                if op.starts_with("checked_") {
+                    optional(value, span)?
+                } else {
+                    value.expect("wrapping and saturating operations are total")
+                }
+            }
+            (Value::Lit(Literal::Narrow(_, x)), "to_f64") => Value::Lit(Literal::Float(*x)),
+            (Value::Lit(Literal::Narrow(_, x)), "is_finite") => {
+                Value::Lit(Literal::Bool(x.is_finite()))
+            }
+            (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), op)
+                if let Some(dtype) = Dtype::conversion(op) =>
+            {
+                if matches!(base, Value::Tracked(..)) {
+                    crate::autodiff::unsupported();
+                }
+                Value::Lit(Literal::Narrow(dtype, dtype.round(*x)))
+            }
             (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), "is_finite") => {
                 Value::Lit(Literal::Bool(x.is_finite()))
             }
@@ -158,6 +197,8 @@ pub(crate) trait Operations: Sized {
             (Value::Lit(Literal::Int(x)), op) => {
                 let y = args[0].integer();
                 let result = match op {
+                    "wrapping_add" => return Ok(Value::Lit(Literal::Int(x.wrapping_add(y)))),
+                    "saturating_add" => return Ok(Value::Lit(Literal::Int(x.saturating_add(y)))),
                     "checked_add" => x.checked_add(y),
                     "checked_sub" => x.checked_sub(y),
                     "checked_mul" => x.checked_mul(y),
@@ -266,6 +307,7 @@ pub(crate) trait Operations: Sized {
                     span,
                 )?
             }
+            (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, &args, span)?,
             (Value::Array(xs, _), "zip") => {
                 let Value::Array(ys, _) = &args[0] else {
                     unreachable!()
@@ -282,6 +324,9 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "sorted") => {
                 let mut items = xs.to_vec();
                 items.sort_by(|a, b| match (a, b) {
+                    (Value::Lit(Literal::Narrow(_, x)), Value::Lit(Literal::Narrow(_, y))) => {
+                        x.total_cmp(y)
+                    }
                     (x, y) if x.float().is_some() => {
                         x.float().unwrap().total_cmp(&y.float().unwrap())
                     }

@@ -20,8 +20,9 @@ pub mod prelude;
 pub use types::{PRELUDE_TYPES, PRELUDE_VALUES};
 mod types;
 
-pub use check::{Checked, Hole, check, inspect};
+pub use check::{Checked, Hole, check, diagnostics, inspect};
 pub use types::Ty;
+mod graph;
 mod linear;
 mod science;
 mod value;
