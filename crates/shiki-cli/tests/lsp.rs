@@ -47,6 +47,7 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
         json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":lib,"text":"pub fn twice(n:Int)->Int{n*2}\nfn hidden(){}","version":1}}}),
         json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":text,"version":1}}}),
         json!({"id":2,"method":"textDocument/definition","params":params("twice")}),
+        json!({"id":7,"method":"textDocument/references","params":params("x==")}),
         json!({"id":3,"method":"textDocument/hover","params":params("x==")}),
         json!({"id":4,"method":"textDocument/completion","params":params("twice")}),
         json!({"id":5,"method":"textDocument/formatting","params":{"textDocument":{"uri":main}}}),
@@ -58,6 +59,7 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
     ]);
     let result = |id: i32| &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
     assert_eq!(result(1)["capabilities"]["textDocumentSync"]["change"], 2);
+    assert_eq!(result(7)[0]["range"]["start"], pos("x=="));
     assert_eq!(result(2)["uri"], lib);
     assert_eq!(result(2)["range"]["start"]["character"], 7);
     assert_eq!(result(3)["contents"]["value"], "x: Int");

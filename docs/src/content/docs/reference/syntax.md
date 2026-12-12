@@ -55,6 +55,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | --- | --- |
 | `Option[T]` | `Some(value)` または `None` |
 | `Result[T, E]` | `Ok(value)` または `Err(error)` |
+| `?name` | [式に必要な型を調べる](../../guide/assist/) |
 | `value?` | [欠損や失敗を呼び出し元に伝える](../../guide/errors/) |
 | `requires x > 0` | 引数の条件を検査する |
 | `ensures result >= 0` | 戻り値の条件を検査する |

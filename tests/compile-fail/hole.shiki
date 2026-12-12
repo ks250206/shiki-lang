@@ -1,0 +1,2 @@
+// SHK-H001
+fn double(n: Int) -> Int { n * ?factor }

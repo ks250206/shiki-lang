@@ -25,6 +25,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     network: Vec<SocketAddr>,
+    ai: Option<Ai>,
     processes: Vec<Vec<String>>,
     sqlite: bool,
     c_abs: bool,
@@ -154,6 +155,13 @@ impl Policy {
             }
             tokio::time::sleep(Duration::from_millis(ms)).await;
             return Ok(Value::Lit(Literal::Unit));
+        }
+        if name == "Ai.generate_int" {
+            let ai = self.ai.as_ref().ok_or_else(denied)?;
+            if !ai.address.ip().is_loopback() || !self.network.contains(&ai.address) {
+                return Err(denied());
+            }
+            return ai.generate(text(&a[0])).await.map(int);
         }
         let addr = text(&a[0]).parse::<SocketAddr>()?;
         if !self.network.contains(&addr) {
@@ -355,4 +363,55 @@ fn apply(path: &Path, input: i64) -> Result<i64> {
         .ensure_no_start(&mut store)?;
     let f = instance.get_typed_func::<i64, i64>(&store, "apply")?;
     Ok(f.call(&mut store, input)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ai {
+    address: SocketAddr,
+    model: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    value: i64,
+}
+impl Ai {
+    async fn generate(&self, prompt: &str) -> Result<i64> {
+        // The provider is an explicitly configured local service. No environment keys,
+        // project files or tools are forwarded. Untrusted replies are data only.
+        let request = serde_json::json!({
+            "model":self.model, "temperature":0, "max_tokens":64,
+            "messages":[{"role":"user","content":prompt}],
+            "response_format":{"type":"json_schema","json_schema":{
+                "name":"integer_answer","strict":true,
+                "schema":{"type":"object","properties":{"value":{"type":"integer","minimum":i64::MIN,"maximum":i64::MAX}},
+                          "required":["value"],"additionalProperties":false}
+            }}
+        });
+        let stream = TcpStream::connect(self.address).await?;
+        let response = http(
+            stream,
+            self.address,
+            "/v1/chat/completions",
+            Some(request.to_string()),
+        )
+        .await?;
+        let msg: serde_json::Value =
+            serde_json::from_str(&response).map_err(|_| "invalid AI response")?;
+        let choice = &msg["choices"][0];
+        if choice["finish_reason"] != "stop"
+            || choice["message"]
+                .get("tool_calls")
+                .is_some_and(|v| !v.is_null())
+        {
+            return Err("incomplete or unsupported AI response".into());
+        }
+        let json = choice["message"]["content"]
+            .as_str()
+            .ok_or("missing AI content")?;
+        serde_json::from_str::<Answer>(json)
+            .map(|a| a.value)
+            .map_err(|_| "invalid AI output, expected an integer value".into())
+    }
 }

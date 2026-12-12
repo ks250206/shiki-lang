@@ -217,6 +217,21 @@ impl Server {
         let program = self.program(&path, &mut files).ok()?;
         let checked = shiki_interpreter::check(&program).ok()?;
         let (span, decl, ty) = checked.symbol_at(0, cursor)?;
+        if method == "textDocument/references" {
+            let target = decl?;
+            let mut refs = checked.references(target);
+            if p["context"]["includeDeclaration"] == true {
+                refs.insert(0, target);
+            }
+            return Some(Value::Array(
+                refs.into_iter()
+                    .map(|s| {
+                        let (path, src) = &files[s.file];
+                        json!({"uri":uri(path),"range":range(src,s)})
+                    })
+                    .collect(),
+            ));
+        }
         if method == "textDocument/definition" {
             let target = decl?;
             let (file, source) = &files[target.file];
@@ -301,6 +316,7 @@ impl Server {
                 add(name, 2);
             }
             let methods: &[&str] = match receiver {
+                "Ai" => &["generate_int"],
                 "Task" => &["join", "sleep", "timeout"],
                 "Http" => &["get"],
                 "Tcp" | "WebSocket" => &["exchange"],
@@ -413,7 +429,7 @@ fn protocol() -> io::Result<()> {
                         req.id,
                         json!({
                             "capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2,"save":true},
-                            "hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]},"documentFormattingProvider":true},
+                            "referencesProvider":true,"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]},"documentFormattingProvider":true},
                             "serverInfo":{"name":"shiki","version":env!("CARGO_PKG_VERSION")}
                         }),
                     ),
@@ -423,6 +439,7 @@ fn protocol() -> io::Result<()> {
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
                     "textDocument/hover"
+                    | "textDocument/references"
                     | "textDocument/definition"
                     | "textDocument/formatting"
                     | "textDocument/completion" => Response::new_ok(

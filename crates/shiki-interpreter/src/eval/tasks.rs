@@ -113,6 +113,7 @@ impl Vm<'_> {
                 depth,
                 measures: measures.clone(),
                 control: control.clone(),
+                cells: None,
                 out: &mut out,
             };
             let res = vm.start(t);

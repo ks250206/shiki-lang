@@ -1,0 +1,4 @@
+fn base() -> Int { 20 }
+fn answer() -> Int { base() * 2 + 2 }
+fn unrelated() -> Int { 7 }
+fn show() effects { Console } { println(answer()) }

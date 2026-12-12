@@ -12,11 +12,13 @@ pub struct Policy;
 mod operations;
 mod types;
 
-pub use check::{Checked, check};
+pub use check::{Checked, Hole, check, inspect};
 pub use types::Ty;
 mod science;
 mod value;
 pub use eval::Session;
+#[cfg(not(target_family = "wasm"))]
+pub use eval::{Cell, Notebook};
 
 #[cfg(not(target_family = "wasm"))]
 mod backend;

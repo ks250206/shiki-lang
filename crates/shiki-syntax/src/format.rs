@@ -140,7 +140,11 @@ pub fn format_source(source: &str) -> Fallible<String> {
                     "requires" | "ensures" | "invariant" | "decreases" | "."
                 ));
                 formatted.push_str(&"  ".repeat(stack.len() + extra));
-            } else if comment || last_comment || needs_space(prev, word, prefix) {
+            } else if comment
+                || last_comment
+                || (word == "?" && unary(code))
+                || needs_space(prev, word, prefix)
+            {
                 formatted.push(' ');
             }
         }
@@ -154,7 +158,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
         }
         if !comment {
             after_statement = word == ";";
-            prefix = word == "!" || (word == "-" && (unary(code) || breaks > 0));
+            prefix = word == "!" || (matches!(word, "-" | "?") && (unary(code) || breaks > 0));
             code = word;
         }
         formatted.push_str(word);
