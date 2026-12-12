@@ -1994,6 +1994,7 @@ dependencies = [
 name = "shiki-interpreter"
 version = "1.44.0-dev"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "cap-std",
  "futures-util",
@@ -2027,6 +2028,7 @@ dependencies = [
  "webpki-roots",
  "wgpu",
  "wit-parser",
+ "zeroize",
 ]
 
 [[package]]

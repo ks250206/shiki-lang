@@ -50,8 +50,10 @@ import std.regex
 import std.hash
 import std.uuid
 import std.exact
+import std.random
 
 fn run() -> Result[String, String] {
+  assert random.shuffle(0, [101, 102, 103, 104])? == [104, 102, 101, 103]
   let match_text = regex.find("[a-z]+", "式abc")?.unwrap_or("")
   let hash_text = hash.sha256(bytes.utf8(match_text)?)?
   let id = uuid.v7(0, [0,0,0,0,0,0,0,0,0,0])?

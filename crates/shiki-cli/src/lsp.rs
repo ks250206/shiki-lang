@@ -411,6 +411,26 @@ impl Server {
                 "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],
                 "Cli" => &["args", "stdin", "stderr"],
                 "Env" => &["get"],
+                "Random" => &[
+                    "bytes",
+                    "uniform",
+                    "integers",
+                    "normal",
+                    "bernoulli",
+                    "sample_indices",
+                ],
+                "Crypto" => &[
+                    "hmac_sha256",
+                    "hmac_sha256_verify",
+                    "hkdf_sha256",
+                    "aes256gcm_seal",
+                    "aes256gcm_open",
+                    "ed25519_public",
+                    "ed25519_sign",
+                    "ed25519_verify",
+                    "password_hash",
+                    "password_verify",
+                ],
                 "Uuid" => &["parse", "bytes", "from_bytes", "v4", "v7"],
                 "Regex" => &["is_match", "find", "find_all", "replace_all"],
                 "Bytes" => &[
@@ -488,7 +508,8 @@ impl Server {
                 "Int", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128",
                 "String", "Bool", "F64", "F32", "F16", "BF16", "Tensor", "Quantity", "Complex",
                 "Char", "Array", "Map", "Set", "Csv", "Json", "Toml", "Yaml", "Clock", "Cli", "Fs",
-                "Iterator", "Option", "Result", "Unit", "Env", "Uuid", "Regex", "Bytes", "Hash",
+                "Iterator", "Option", "Result", "Unit", "Env", "Uuid", "Random", "Crypto", "Regex",
+                "Bytes", "Hash",
             ] {
                 add(name, 7);
             }

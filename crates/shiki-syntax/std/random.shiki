@@ -1,0 +1,30 @@
+module std.random
+
+pub fn uniform(seed: Int, count: Int) -> Result[Array[F64], String] {
+  Random.uniform(seed, count)
+}
+
+pub fn integers(seed: Int, count: Int, low: Int, high: Int) -> Result[Array[Int], String] {
+  Random.integers(seed, count, low, high)
+}
+
+pub fn normal(seed: Int, count: Int, mean: F64, deviation: F64) -> Result[Array[F64], String] {
+  Random.normal(seed, count, mean, deviation)
+}
+
+pub fn bernoulli(seed: Int, count: Int, probability: F64) -> Result[Array[Bool], String] {
+  Random.bernoulli(seed, count, probability)
+}
+
+pub fn sample_indices(seed: Int, size: Int, count: Int) -> Result[Array[Int], String] {
+  Random.sample_indices(seed, size, count)
+}
+
+pub fn sample[T](seed: Int, values: Array[T], count: Int) -> Result[Array[T], String] {
+  let indices = sample_indices(seed, values.len(), count)?
+  Ok(indices.iter().map(fn(i: Int) { values[i] }).collect())
+}
+
+pub fn shuffle[T](seed: Int, values: Array[T]) -> Result[Array[T], String] {
+  sample(seed, values, values.len())
+}

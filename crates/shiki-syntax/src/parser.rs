@@ -1789,6 +1789,8 @@ impl<'a> Parser<'a> {
                         | "Http2"
                         | "Env"
                         | "Uuid"
+                        | "Random"
+                        | "Crypto"
                         | "Bytes"
                         | "Hash"
                         | "Regex"

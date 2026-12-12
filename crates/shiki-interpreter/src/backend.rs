@@ -33,15 +33,22 @@ struct Lower<'a> {
 impl Checked<'_> {
     /// Only these closed, compiler-selected runtime features need Cargo.
     pub fn runtime_features(&self) -> Vec<&'static str> {
-        // The standalone inference module only uses the Rust standard library.
+        // Only modules with external standalone dependencies need Cargo features.
         self.runtime
             .iter()
             .copied()
-            .filter(|&name| name != "inference")
+            .filter(|&name| !matches!(name, "inference" | "random" | "crypto"))
             .collect()
     }
 
     fn require_sync(&self) -> Fallible<()> {
+        if self.runtime.contains("crypto") {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "std.crypto requires the native interpreter",
+            ));
+        }
         if let Some(span) = self.generator_or_defer {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -136,6 +143,7 @@ impl Checked<'_> {
                     "raster" => include_str!("standard/raster.rs"),
                     "safetensors" => include_str!("standard/safetensors.rs"),
                     "inference" => include_str!("standard/inference.rs"),
+                    "random" => include_str!("standard/random.rs"),
                     _ => unreachable!(),
                 };
                 writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();

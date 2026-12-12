@@ -947,6 +947,7 @@ impl Checker<'_> {
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
             "Env.get" => ("Environment", vec![Str], Ty::Option(Box::new(Str))),
+            "Random.bytes" => ("Random", vec![Int], ints()),
             "Uuid.v4" => ("Random", vec![], Str),
             "Cli.args" => ("Console", vec![], Ty::Array(Box::new(Str))),
             "Cli.stdin" => ("Console", vec![], Str),

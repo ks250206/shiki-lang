@@ -10,6 +10,8 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.http" => Some(include_str!("../std/http.shiki")),
         "std.web" => Some(include_str!("../std/web.shiki")),
         "std.bytes" => Some(include_str!("../std/bytes.shiki")),
+        "std.crypto" => Some(include_str!("../std/crypto.shiki")),
+        "std.random" => Some(include_str!("../std/random.shiki")),
         "std.hash" => Some(include_str!("../std/hash.shiki")),
         "std.uuid" => Some(include_str!("../std/uuid.shiki")),
         "std.regex" => Some(include_str!("../std/regex.shiki")),
