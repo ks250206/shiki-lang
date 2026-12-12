@@ -5,7 +5,7 @@ description: Rust と Cargo で Shiki をビルドし、最初のファイルを
 
 Shiki（式）は、式を組み合わせてプログラムを書く静的型付き言語です。まずは文字列を表示し、数値を計算する関数を追加してみましょう。
 
-[Playground で最初のプログラムを開く](/playground/?example=hello)と、ブラウザだけで実行できます。
+[Playground で最初のプログラムを開く](../../playground/?example=hello)と、ブラウザだけで実行できます。
 
 ## 処理系を用意する
 
@@ -19,6 +19,8 @@ shiki --version
 ```
 
 インストールせずに試す場合は、リポジトリのルートで `shiki` を `cargo run --` に置き換えてください。例えば `cargo run -- run examples/hello.shiki` で同梱のサンプルを実行できます。
+
+エディタで型を調べたり保存時に整形したりするには、[VS Code と開発ツール](../tools/)を設定します。
 
 ## 文字を表示する
 

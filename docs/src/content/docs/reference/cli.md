@@ -10,11 +10,16 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |
-| `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](/next/packages/) |
+| `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/) |
 | `shiki init` | 現在のディレクトリを初期化 |
 | `shiki add numbers --path ../numbers` | ローカル依存を登録 |
 | `shiki remove numbers` | ローカル依存の登録を削除 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
+| `shiki fmt file.shiki` | ファイルを整形して上書き |
+| `shiki fmt --check src` | ファイルを変更せず、整形が必要なら終了コード 1 |
+| `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
+| `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
+| `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
 | `shiki doctor` | 組み込まれた対応機能の一覧を表示 |
 | `shiki --version` | 処理系のバージョンを表示 |
 | `shiki --help` | コマンドの使い方を表示 |
@@ -28,6 +33,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | 診断コード | 確認すること |
 | --- | --- |
 | `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
+| `SHK-F001` | 整形でトークンが変化するため処理を停止。元のコードを確認 |
 | `SHK-P001` | 括弧、区切り、対応している構文 |
 | `SHK-N001` / `SHK-N002` | 未定義の名前、同名の宣言 |
 | `SHK-N004` | 名前、フィールド、メソッドの公開範囲 |

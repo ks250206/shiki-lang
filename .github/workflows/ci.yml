@@ -1,5 +1,5 @@
 name: Shiki
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
@@ -48,6 +48,9 @@ jobs:
           if-no-files-found: error
 
   guide:
+    needs: editor
+    env:
+      SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -63,3 +66,29 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - uses: actions/download-artifact@v4
+        with:
+          name: shiki-vscode
+          path: docs/dist
+      - run: node --test scripts/links.test.mjs
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: docs/dist
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [rust, core, guide]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

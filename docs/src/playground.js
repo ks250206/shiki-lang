@@ -2,6 +2,7 @@ import { EditorState } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, highlightActiveLine } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { bracketMatching, StreamLanguage } from '@codemirror/language'
+import { autocompletion, closeBrackets, closeBracketsKeymap, completeFromList } from '@codemirror/autocomplete'
 import { oneDark } from '@codemirror/theme-one-dark'
 import Worker from './playground.worker.js?worker&inline'
 
@@ -31,6 +32,12 @@ const language = StreamLanguage.define({
   },
 })
 
+const completions = completeFromList([
+  ...'fn if else return while match let mut struct enum module pub import as trait impl for in effects assert requires ensures true false'.split(' ').map(label => ({label, type: 'keyword'})),
+  ...'Int F64 Bool Char String Option Result Array Map Set Unit'.split(' ').map(label => ({label, type: 'type'})),
+  ...'println Some None Ok Err'.split(' ').map(label => ({label, type: 'function'})),
+])
+
 const byId = id => document.getElementById(id)
 const samples = JSON.parse(document.querySelector('.playground').dataset.samples)
 const select = byId('samples')
@@ -54,7 +61,7 @@ function finish() {
   clearTimeout(active.timer)
   active.worker?.terminate()
   active = null
-  byId('run').hidden = byId('check').disabled = false
+  byId('run').hidden = byId('check').disabled = byId('fmt').disabled = false
   byId('stop').hidden = true
 }
 
@@ -66,10 +73,12 @@ function resetOutput() {
 function makeState(name, doc) {
   return EditorState.create({doc, extensions: [
     EditorView.lineWrapping, lineNumbers(), history(), highlightActiveLine(), bracketMatching(), language, oneDark,
+    closeBrackets(), autocompletion({override: [completions]}),
     EditorView.contentAttributes.of({'aria-label': name + ' を編集'}),
     keymap.of([
       {key: 'Mod-Enter', run: () => { start('run'); return true }},
-      ...defaultKeymap, ...historyKeymap, indentWithTab,
+      {key: 'Shift-Alt-f', run: () => { start('fmt'); return true }},
+      ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab,
     ]),
     EditorView.updateListener.of(update => {
       if (update.docChanged) resetOutput()
@@ -78,6 +87,7 @@ function makeState(name, doc) {
 }
 
 function openFile(name) {
+  if (active?.mode === 'fmt' && name !== path) resetOutput()
   if (path) project.set(path, view.state)
   path = name
   view.setState(project.get(path))
@@ -90,7 +100,7 @@ function choose(key) {
   path = undefined
   const [id, , lesson, files] = samples.find(([id]) => id === key) ?? samples[0]
   select.value = id
-  byId('lesson').href = '/' + lesson + '/'
+  byId('lesson').href = import.meta.env.BASE_URL + lesson + '/'
   if (!projects.has(id)) {
     projects.set(id, new Map(Object.entries(files).map(([name, doc]) => [name, makeState(name, doc)])))
   }
@@ -107,6 +117,14 @@ function choose(key) {
 
 function display({code, stdout, stderr}, mode) {
   finish()
+  if (!code && mode === 'fmt') {
+    if (view.state.doc.toString() !== stdout) {
+      view.dispatch({changes: {from: 0, to: view.state.doc.length, insert: stdout}, userEvent: 'format'})
+    }
+    message('success', '整形完了', path + ' を整形しました。')
+    view.focus()
+    return
+  }
   if (!code) {
     message('success', mode === 'run' ? '実行完了' : '型検査完了',
       mode === 'check' ? '型エラーはありません。' : stdout || '出力はありません。')
@@ -129,12 +147,12 @@ function display({code, stdout, stderr}, mode) {
 
 async function start(mode) {
   if (active) return
-  const task = active = {}
-  byId('run').hidden = byId('check').disabled = true
+  const task = active = {mode}
+  byId('run').hidden = byId('check').disabled = byId('fmt').disabled = true
   byId('stop').hidden = false
-  message('busy', mode === 'check' ? '型検査中' : '実行中', '')
+  message('busy', mode === 'fmt' ? '整形中' : mode === 'check' ? '型検査中' : '実行中', '')
   try {
-    compilation ??= fetch('/shiki.wasm').then(async response => {
+    compilation ??= fetch(import.meta.env.BASE_URL + 'shiki.wasm').then(async response => {
       if (!response.ok) throw new Error('Wasm load failed')
       return WebAssembly.compile(await response.arrayBuffer())
     })
@@ -150,7 +168,7 @@ async function start(mode) {
     task.timer = setTimeout(() => {
       if (active === task) display({code:1, stderr:'実行時間が 3 秒を超えたため停止しました。'}, mode)
     }, 3000)
-    task.worker.postMessage({module, files, mode})
+    task.worker.postMessage({module, files, mode, target: path})
   } catch {
     compilation = null
     if (active === task) display({code:1, stderr:'WebAssembly を読み込めませんでした。再試行してください。'}, mode)
@@ -170,6 +188,7 @@ byId('reset').onclick = () => {
   choose(select.value)
 }
 byId('run').onclick = () => start('run')
+byId('fmt').onclick = () => start('fmt')
 byId('check').onclick = () => start('check')
 byId('stop').onclick = () => {
   finish()

@@ -5,7 +5,7 @@ description: trait と impl でメソッドの仕様と実装を定義し、型�
 
 長方形や正方形のように、計算方法が異なる図形を同じ関数で扱うには、必要な操作を `trait` で宣言します。
 
-[Playground で面積の例を実行する](/playground/?example=traits)
+[Playground で面積の例を実行する](../../playground/?example=traits)
 
 ## 面積を求める
 

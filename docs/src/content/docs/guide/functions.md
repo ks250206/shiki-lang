@@ -23,7 +23,7 @@ fn main() effects { Console } {
 7
 ```
 
-`if` は式です。条件には `Bool` が必要で、値を返す両分岐の型は一致させます。`else` のない `if` は `Unit` を返します。上の例の `requires` は符号を反転できない最小値を除く[事前条件](/guide/contracts/)です。
+`if` は式です。条件には `Bool` が必要で、値を返す両分岐の型は一致させます。`else` のない `if` は `Unit` を返します。上の例の `requires` は符号を反転できない最小値を除く[事前条件](../../guide/contracts/)です。
 
 ## 再帰と早期リターン
 
