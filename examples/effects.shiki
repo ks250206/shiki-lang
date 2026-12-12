@@ -1,0 +1,25 @@
+fn twice[T](f: fn(T) -> T effects { | e }, x: T) -> T effects { | e } {
+  f(f(x))
+}
+
+fn step(n: Int) -> Int effects { Console } {
+  println(n)
+  n + 1
+}
+
+fn transcript() -> (Int, String) {
+  let prefix = "step "
+  let run = fn() effects { Console } { twice(step, 40) }
+  let write = fn(text: String) effects { Console } {
+    print(prefix)
+    print(text)
+  }
+  Console.capture(fn() effects { Console } { Console.handle(run, write) })
+}
+
+fn main() effects { Console } {
+  assert twice(fn(x: Int) { x + 1 }, 0) == 2
+  let (result, text) = transcript()
+  print(text)
+  println(result)
+}

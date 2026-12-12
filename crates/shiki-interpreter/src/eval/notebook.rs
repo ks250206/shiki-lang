@@ -1,13 +1,13 @@
 //! Each cell is a checked, parameterless function. Edges are resolved symbols, not text matches.
 use super::*;
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeSet;
+#[cfg(not(target_family = "wasm"))]
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Notebook {
     cache: HashMap<String, Cached>,
+    definitions: Vec<String>,
     modules: BTreeMap<String, String>,
 }
 
@@ -50,6 +50,7 @@ pub struct Cell {
     pub ty: String,
     pub dependencies: BTreeSet<String>,
     pub state: &'static str,
+    pub requires_approval: bool,
     pub output: String,
     pub value: Option<String>,
 }
@@ -100,6 +101,23 @@ impl Notebook {
                 "notebooks support up to 128 function cells only",
             ));
         }
+        // Top-level type aliases and macros can alter a cell's value or
+        // result type without changing its text (including folded macros).
+        let definitions: Vec<_> = program
+            .cst
+            .children
+            .iter()
+            .filter_map(|item| {
+                if let Element::Node(node) = item
+                    && matches!(node.kind, "Macro" | "TypeAlias")
+                {
+                    Some(node.text(src))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let same_definitions = self.definitions == definitions;
         let count = program.functions.len();
         // Keep alias bindings in the cache key: "import b as m" can replace
         // "import a as m" without changing the text of m.calculate().
@@ -137,7 +155,7 @@ impl Notebook {
             if f.test
                 || !f.params.is_empty()
                 || !f.generics.is_empty()
-                || f.effects.iter().any(|e| e != "Console")
+                || f.effects.labels.iter().any(|e| e != "Console")
                 || !matches!(
                     result,
                     Ty::Int
@@ -191,6 +209,7 @@ impl Notebook {
         let mut values = Scope::new();
         let mut next = HashMap::new();
         let mut changed = BTreeSet::new();
+        #[cfg(not(target_family = "wasm"))]
         let policy = crate::Policy::default();
         for name in order {
             let sig = &checked.globals.functions[&name];
@@ -206,7 +225,8 @@ impl Notebook {
                 .map(|(alias, path)| (alias.clone(), path.clone()))
                 .collect::<BTreeMap<_, _>>();
             let cached = self.cache.get(&name).filter(|old| {
-                old.source == source
+                same_definitions
+                    && old.source == source
                     && old.aliases == aliases
                     && !aliases.values().any(|path| dirty.contains(path))
                     && deps.is_disjoint(&changed)
@@ -224,13 +244,18 @@ impl Notebook {
                 let mut vm = Vm {
                     globals: &checked.globals,
                     captures: &checked.captures,
+                    #[cfg(not(target_family = "wasm"))]
                     policy: &policy,
                     cells: Some(&values),
                     depth: 0,
+                    console: vec![],
                     measures: vec![],
                     out: &mut out,
+                    #[cfg(not(target_family = "wasm"))]
                     control: crate::host::Control {
-                        deadline: Some(Instant::now() + Duration::from_secs(2)),
+                        deadlines: vec![crate::host::Deadline::new(
+                            Instant::now() + Duration::from_secs(2),
+                        )],
                         ..Default::default()
                     },
                 };
@@ -254,10 +279,12 @@ impl Notebook {
                 ty: sig.result.to_string(),
                 dependencies: deps.iter().map(|n| display(n)).collect(),
                 state,
+                requires_approval: !pure,
                 output: String::from_utf8_lossy(&out.0).into_owned(),
                 value: value.map(|v| v.to_string()),
             });
         }
+        self.definitions = definitions;
         self.modules = modules;
         self.cache = next;
         Ok(rows)

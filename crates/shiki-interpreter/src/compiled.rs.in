@@ -56,8 +56,33 @@ fn part(v: &V, i: usize) -> &V {
     };
     &xs[i]
 }
-fn echo(a: Vec<V>, newline: bool, span: Span) -> V {
+thread_local! {
+    static CONSOLE: std::cell::RefCell<Vec<operations::Console>> = const { std::cell::RefCell::new(vec![]) };
+}
+fn with_console(args: Vec<V>, d: usize, span: Span) -> V {
+    // A library boundary can catch unwinding traps and run another call.
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONSOLE.with_borrow_mut(|frames| frames.truncate(self.0));
+        }
+    }
+    let _restore = CONSOLE.with_borrow_mut(|frames| {
+        let outer = Restore(frames.len());
+        frames.push(operations::Console::new(&args));
+        outer
+    });
+    let result = finish(Engine(d).apply(&args[0], vec![], span));
+    let frame = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
+    must(frame.finish(result, span))
+}
+fn echo(a: Vec<V>, newline: bool, d: usize, span: Span) -> V {
     use std::io::Write;
+    if let Some(mut frame) = CONSOLE.with_borrow_mut(|frames| frames.pop()) {
+        let result = frame.write(&mut Engine(d), &a[0], newline, span);
+        CONSOLE.with_borrow_mut(|frames| frames.push(frame));
+        return finish(result);
+    }
     if let Err(e) = write!(
         std::io::stdout().lock(),
         "{}{}",

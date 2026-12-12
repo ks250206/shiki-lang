@@ -93,6 +93,10 @@ fn invalidation_follows_symbols_and_approval_is_per_update() {
             json!({"source":"fn a()->Int { b() } fn b()->Int { a() }"}),
             json!({"source":"fn a() {} fn a() {}"}),
             json!({"source":"fn a() effects { Console } { println(1) } fn b() effects { Console } { a() }","approve":["b"]}),
+            json!({"source": "fn show() effects { Console } { println(42) }
+                fn prior() -> String { Console.capture(show).1 }
+                fn local() -> String { Console.capture(fn() effects { Console } { println(42) }).1 }",
+                "approve":["show"]}),
         ],
     );
     let cell = |i: usize, name: &str| {
@@ -112,6 +116,9 @@ fn invalidation_follows_symbols_and_approval_is_per_update() {
     assert!(rows[3]["error"].as_str().unwrap().contains("cyclic"));
     assert!(rows[4]["error"].is_string());
     assert_eq!(cell(5, "b")["status"], "blocked");
+    assert_eq!(cell(6, "show")["stdout"], "42\n");
+    assert_eq!(cell(6, "prior")["value"], "");
+    assert_eq!(cell(6, "local")["value"], "42\n");
 }
 
 #[test]

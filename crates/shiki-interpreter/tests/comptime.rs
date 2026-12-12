@@ -1,0 +1,262 @@
+use shiki_interpreter::check;
+use shiki_syntax::{
+    ExprKind, Literal, Type, format_source, load, parse, parse_expression, parse_recovering,
+};
+
+fn run(src: &str) -> String {
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let mut output = vec![];
+    check(&program).unwrap().run(&mut output).unwrap();
+    String::from_utf8(output).unwrap()
+}
+
+fn reject(src: &str, code: &str) {
+    let err = parse(src).and_then(|p| check(&p).map(drop)).unwrap_err();
+    assert_eq!(err.code, code, "{src}: {err:?}");
+}
+
+#[test]
+fn example_formats_and_expands_without_runtime_helpers() {
+    let src = include_str!("../../../examples/comptime.shiki");
+    assert_eq!(format_source(src).unwrap(), src);
+    assert_eq!(run(src), "40\n12\n9\n");
+    let program = parse(src).unwrap();
+    assert_eq!(program.functions.len(), 1);
+    assert_eq!(program.expansions.len(), 2);
+    for origin in &program.expansions {
+        assert_eq!(origin.definition.name.text, "round_up");
+        assert!(matches!(&origin.definition.result, Some(Type::Named(n, _)) if n.text == "Int"));
+    }
+    let lowered = check(&program).unwrap().lower().unwrap();
+    assert!(!lowered.contains("round_up"));
+}
+
+#[test]
+fn comptime_folds_before_checking_and_preserves_short_circuit() {
+    for (body, expected) in [
+        (
+            "let x: Int = 7; { let x = x - 1; x * x } + x",
+            Literal::Int(43),
+        ),
+        ("let x = -7; x / 3 + x % 3", Literal::Int(-3)),
+        (
+            "if !false && 2 <= 3 { 42 } else { 1 / 0 }",
+            Literal::Int(42),
+        ),
+        ("false && (1 / 0 == 0)", Literal::Bool(false)),
+        ("true || (1 / 0 == 0)", Literal::Bool(true)),
+        ("(64 >> 2) | (1 << 3)", Literal::Int(24)),
+        ("(false != true) == (4 > 3)", Literal::Bool(true)),
+    ] {
+        let src = format!("comptime {{ {body} }}");
+        let expr = parse_expression(&src).unwrap();
+        assert_eq!(&src[expr.span.start..expr.span.end], src);
+        assert!(
+            matches!(expr.kind, ExprKind::Lit(v) if v == expected),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn contextual_keywords_leave_ordinary_names_and_calls_intact() {
+    let src = "
+        fn macro(comptime: Bool) -> Int { if comptime { 1 } else { 0 } }
+        macro macro(x: Int) -> Int { x + 1 }
+        fn main() effects { Console } {
+            let macro = macro(true)
+            println(macro!(macro))
+        }";
+    let formatted = format_source(src).unwrap();
+    assert_eq!(run(&formatted), "2\n");
+    assert!(parse_recovering(src, 0).1.is_empty());
+}
+
+#[test]
+fn hygienic_slots_shadow_only_inside_the_template() {
+    let src = "
+        macro add(x: Int, y: Int) -> Int { let x = x * 2; let tmp = x + y; tmp }
+        macro both(x: Int) -> Int { add!(x, x) + add!(x, x) }
+        macro choose(flag: Bool, x: Int) -> Int { if flag { both!(x) } else { x } }
+        fn main() effects { Console } {
+            let x = 5
+            let tmp = 7
+            println(add!(tmp, x))
+            println(add!(x, add!(tmp, x)))
+            println(choose!(true, x))
+            println(comptime { choose!(true, 4) })
+            println((x, tmp))
+        }";
+    assert_eq!(run(src), "19\n29\n30\n24\n(5, 7)\n");
+}
+
+#[test]
+fn runtime_arguments_are_evaluated_left_to_right_once_even_if_unused() {
+    let src = "
+        macro twice(x: Int, y: Int) -> Int { x + x }
+        fn trace(n: Int) -> Int effects { Console } { println(n); n }
+        fn main() effects { Console } { println(twice!(trace(3), trace(7))) }";
+    assert_eq!(run(src), "3\n7\n6\n");
+    reject(
+        &src.replace(
+            "main() effects { Console } { println(twice!(trace(3), trace(7))) }",
+            "main() { twice!(trace(3), trace(7)); }",
+        ),
+        "SHK-E001",
+    );
+    reject(
+        &src.replace(
+            "twice!(trace(3), trace(7))",
+            "comptime { twice!(trace(3), trace(7)) }",
+        ),
+        "SHK-C001",
+    );
+}
+
+#[test]
+fn no_implicit_capture_io_or_unbounded_work_even_in_dead_code() {
+    for body in [
+        "x",
+        "let _ = 2; _",
+        "if true { 1 } else { println(7) }",
+        "false && read()",
+        "Fs.read_text(\"example.txt\")",
+        "while true {}",
+        "for i in 0..<9 { }; 4",
+        "let mut n = 0; n += 1; n",
+        "let a = fn() { 0 }; a()",
+        "return 1",
+        "[4][0]",
+    ] {
+        reject(
+            &format!(
+                "fn f(x: Int) -> Int effects {{ Console, FileSystem }} {{ comptime {{ {body} }} }}"
+            ),
+            "SHK-C001",
+        );
+        reject(&format!("macro bad() -> Int {{ {body} }}"), "SHK-C001");
+    }
+    reject("macro m() -> Int effects { Console } { 1 }", "SHK-C001");
+    reject("macro m() -> Int { m!() }", "SHK-N001");
+    reject(
+        "macro m() -> Bool { true } macro m() -> Int { 0 }",
+        "SHK-N002",
+    );
+}
+
+#[test]
+fn typing_happens_for_unused_definitions_and_every_argument() {
+    for src in [
+        "macro m(x: Int) -> Bool { x }",
+        "macro m(x: Bool) -> Int { x + 1 }",
+        "macro m(x: Int) -> Int { let y: Bool = x; 0 }",
+        "macro m(x: Int) -> Int { 0 } fn f() -> Int { m!(false) }",
+        "macro m(x: Int) -> Int { 0 } fn f() -> Int { comptime { m!(false) } }",
+        "fn f() -> Int { comptime { if true { 0 } else { false } } }",
+        "fn f() -> Bool { comptime { false && 1 } }",
+    ] {
+        reject(src, "SHK-T001");
+    }
+    reject("macro m(x: Int, x: Int) -> Int { x }", "SHK-N002");
+    reject(
+        "macro m(x: Int) -> Int { x } fn f() -> Int { m!() }",
+        "SHK-T002",
+    );
+}
+
+#[test]
+fn arithmetic_traps_are_diagnostics_with_source_spans() {
+    for body in [
+        "9223372036854775807 + 1",
+        "-9223372036854775808 / -1",
+        "-9223372036854775808 % -1",
+        "-(-9223372036854775808)",
+        "42 / 0",
+        "1 << -1",
+        "1 >> 64",
+    ] {
+        let src = format!("fn f() -> Int {{ comptime {{ {body} }} }}");
+        let err = parse(&src).unwrap_err();
+        assert_eq!(err.code, "SHK-C003", "{err:?}");
+        assert_eq!(&src[err.span.start..err.span.end], body);
+        let (tree, diagnostics) = parse_recovering(&src, 4);
+        assert_eq!(tree.text(&src), src);
+        assert_eq!(diagnostics[0].span.file, 4);
+    }
+}
+
+#[test]
+fn linked_origins_keep_definition_application_and_argument_distinct() {
+    let src = "import math\nfn main() { math.f(0); }";
+    let lib =
+        "// 割り算\r\nmacro inv(x: Int) -> Int { 1 / x }\r\npub fn f(n: Int) -> Int { inv!(n) }";
+    let program = load(src, |_, _| Ok(lib.into())).unwrap();
+    let origin = &program.expansions[0];
+    let decl = origin.definition.name.span;
+    assert_eq!((origin.call.file, decl.file), (1, 1));
+    assert_eq!(&lib[origin.call.start..origin.call.end], "inv!(n)");
+    assert_eq!(&lib[decl.start..decl.end], "inv");
+    let err = check(&program).unwrap().run(&mut vec![]).unwrap_err();
+    assert_eq!(err.code, "SHK-R002");
+    assert_eq!(&lib[err.span.start..err.span.end], "1 / x");
+    let bad = lib.replace("inv!(n)", "inv!(false)");
+    let program = load(src, |_, _| Ok(bad.clone())).unwrap();
+    let err = check(&program).err().unwrap();
+    assert_eq!((err.code, err.span.file), ("SHK-T001", 1));
+    assert_eq!(&bad[err.span.start..err.span.end], "false");
+}
+
+#[test]
+fn depth_and_size_limits_include_materialized_templates() {
+    // Root block, 62 binary expressions and a literal on the longest path.
+    let src = format!("comptime {{ {}1 }}", "1 + ".repeat(62));
+    assert!(matches!(
+        parse_expression(&src).unwrap().kind,
+        ExprKind::Lit(Literal::Int(63))
+    ));
+    reject(
+        &format!("fn f() -> Int {{ comptime {{ {}1 }} }}", "1 + ".repeat(65)),
+        "SHK-C002",
+    );
+    reject(
+        &format!("macro m() -> Int {{ {}0 }}", "let n = 1; ".repeat(4095)),
+        "SHK-C002",
+    );
+    let mut src = "macro m0() -> Int { 0 }\n".to_string();
+    for i in 0..12 {
+        src.push_str(&format!(
+            "macro m{}() -> Int {{ m{i}!() + m{i}!() }}\n",
+            i + 1
+        ));
+    }
+    reject(&src, "SHK-C002");
+    // Each call is small enough by itself, but copies consume a file-wide budget.
+    let src = format!(
+        "macro big() -> Int {{ {}0 }} fn f() {{ {} }}",
+        "let n = 1; ".repeat(2048),
+        "big!(); ".repeat(33)
+    );
+    reject(&src, "SHK-C002");
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn nested_comptime_can_start_near_the_parser_stack_limit() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for count in 0..89 {
+                let src = format!(
+                    "fn f() -> Int {{ {}comptime {{ {}1 }}{} }}",
+                    "(".repeat(count),
+                    "1 + ".repeat(62),
+                    ")".repeat(count)
+                );
+                parse(&src).unwrap();
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -1,0 +1,3 @@
+// SHK-E001
+fn read() effects { Console, FileSystem } { print("reading") }
+fn pure() { Console.capture(read); }

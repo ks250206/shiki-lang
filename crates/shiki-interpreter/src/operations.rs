@@ -22,6 +22,68 @@ fn relative_path(s: &str) -> bool {
     !s.contains(['\\', ':', '\0']) && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// The interpreter and compiled runtime both remove the active frame
+/// before invoking a user handler. Forwarded writes see the outer frame.
+pub(crate) enum Console {
+    Capture(String),
+    Handle(Value),
+}
+
+impl Console {
+    pub(crate) fn new(args: &[Value]) -> Self {
+        match args.get(1) {
+            Some(handler) => Self::Handle(handler.clone()),
+            None => Self::Capture(String::new()),
+        }
+    }
+
+    pub(crate) fn write<M: Operations>(
+        &mut self,
+        machine: &mut M,
+        value: &Value,
+        newline: bool,
+        span: Span,
+    ) -> Result<Value, M::Error> {
+        let end = if newline { "\n" } else { "" };
+        match self {
+            Self::Capture(buffer) => {
+                // Stream formatting so even a deeply shared collection need
+                // not be rendered in full before enforcing the byte limit.
+                use std::fmt::{self, Write};
+                struct Bounded<'a>(&'a mut String);
+                impl Write for Bounded<'_> {
+                    fn write_str(&mut self, text: &str) -> fmt::Result {
+                        if self.0.len() + text.len() > 65_536 {
+                            return Err(fmt::Error);
+                        }
+                        self.0.push_str(text);
+                        Ok(())
+                    }
+                }
+                write!(Bounded(buffer), "{value}{end}").map_err(|_| {
+                    Diagnostic::new("SHK-R006", span, "Console.capture exceeds 64 KiB")
+                })?;
+                Ok(UNIT)
+            }
+            Self::Handle(handler) => {
+                let text = format!("{value}{end}");
+                machine.apply(handler, vec![Value::Lit(Literal::String(text))], span)
+            }
+        }
+    }
+
+    pub(crate) fn finish(self, value: Value, span: Span) -> Result<Value, Diagnostic> {
+        match self {
+            Self::Capture(text) => Value::variant(
+                shiki_syntax::TUPLE,
+                vec![value, Value::Lit(Literal::String(text))],
+                span,
+            ),
+            Self::Handle(_) => Ok(value),
+        }
+    }
+}
+
 pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
@@ -34,12 +96,37 @@ pub(crate) trait Operations: Sized {
         span: Span,
         mut consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
     ) -> Result<(), Self::Error> {
+        if matches!(pipeline.source, Source::Generator(..)) {
+            return self.traverse_generator(pipeline, span, consume);
+        }
         let mut stages = pipeline.stages.clone();
-        'items: for mut v in pipeline.source.iter() {
-            if stages.iter().any(|s| matches!(s, Stage::Take(0))) {
+        let mut items = pipeline.source.iter();
+        while let Some(v) = self.next_item(&mut stages, span, |_| Ok(items.next()))? {
+            if consume(self, v)? {
                 break;
             }
-            for stage in &mut stages {
+        }
+        Ok(())
+    }
+
+    fn traverse_generator(
+        &mut self,
+        _pipeline: &Pipeline,
+        _span: Span,
+        _consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
+    ) -> Result<(), Self::Error> {
+        unreachable!("generators require the interpreter")
+    }
+
+    fn next_item(
+        &mut self,
+        stages: &mut [Stage],
+        span: Span,
+        mut pull: impl FnMut(&mut Self) -> Result<Option<Value>, Self::Error>,
+    ) -> Result<Option<Value>, Self::Error> {
+        'items: while !stages.iter().any(|s| matches!(s, Stage::Take(0))) {
+            let Some(mut v) = pull(self)? else { break };
+            for stage in stages.iter_mut() {
                 match stage {
                     Stage::Map(f) => v = self.apply(f, vec![v], span)?,
                     Stage::Filter(f) => {
@@ -88,11 +175,9 @@ pub(crate) trait Operations: Sized {
                     }
                 }
             }
-            if consume(self, v)? {
-                break;
-            }
+            return Ok(Some(v));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn builtin(

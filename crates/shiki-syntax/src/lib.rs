@@ -1,4 +1,6 @@
 //! Byte spans always refer to the original UTF-8 input, including BOM and CRLF.
+mod comptime;
+pub use comptime::MacroExpansion;
 mod format;
 pub use format::format_source;
 mod lexer;
@@ -65,6 +67,8 @@ pub struct Program {
     pub cst: Cst,
     pub module: Option<String>,
     pub imports: Vec<Import>,
+    /// Source applications, including those folded away by comptime.
+    pub expansions: Vec<MacroExpansion>,
     pub aliases: Vec<TypeAlias>,
     pub traits: Vec<Trait>,
     pub impls: Vec<Impl>,
@@ -181,12 +185,48 @@ pub struct Impl {
 
 pub type Effects = std::collections::BTreeSet<String>;
 
+/// A tail is bound by the direct callback parameters of a declaration.
+/// Keep it separate from concrete labels used in package permission reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectRow {
+    pub labels: Effects,
+    pub tail: Option<String>,
+}
+
+impl EffectRow {
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.tail.is_none()
+    }
+}
+
+impl std::fmt::Display for EffectRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            return Ok(());
+        }
+        write!(f, " effects {{ ")?;
+        for (index, label) in self.labels.iter().enumerate() {
+            if index != 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{label}")?;
+        }
+        if let Some(name) = &self.tail {
+            if !self.labels.is_empty() {
+                write!(f, " ")?;
+            }
+            write!(f, "| {name}")?;
+        }
+        write!(f, " }}")
+    }
+}
+
 #[derive(Debug)]
 pub struct Prototype {
     pub name: Name,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
-    pub effects: Effects,
+    pub effects: EffectRow,
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +236,7 @@ pub enum Type {
     Projection(Name),
     Numeric(Numeric),
     Named(Name, Vec<Type>),
-    Function(Vec<Type>, Box<Type>),
+    Function(Vec<Type>, Box<Type>, EffectRow),
 }
 
 impl Type {
@@ -211,6 +251,7 @@ impl Type {
 
 #[derive(Debug)]
 pub struct Closure {
+    pub effects: EffectRow,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub body: Expr,
@@ -237,11 +278,12 @@ pub struct Function {
     pub name: Name,
     pub test: bool,
     pub asynchronous: bool,
+    pub generator: bool,
     pub generics: Vec<TypeParam>,
     pub bounds: Vec<(Name, Name)>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
-    pub effects: Effects,
+    pub effects: EffectRow,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub decreases: Option<Expr>,
@@ -300,6 +342,7 @@ pub enum ExprKind {
     /// Emitted only in the success branch of a checked constructor.
     Validated(Callee, Vec<(Name, Expr)>),
     Field(Box<Expr>, Name),
+    /// Also used for await and for statement-only `yield` and `defer`.
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Block(Vec<Statement>, Option<Box<Expr>>),

@@ -6,7 +6,10 @@ const samples = [
     'main.shiki': example('modules/main'),
     'math/geometry.shiki': example('modules/math/geometry'),
   }],
+  ['notebook', 'Notebook · セルと再計算', 'guide/notebook', {'main.shiki': example('notebook')}],
+  ['notebook-plot', 'Notebook · ヒストグラム', 'guide/notebook', {'main.shiki': example('plot/notebook')}],
   ['hello', 'Hello, Shiki!', 'guide/start', {'main.shiki': example('hello')}],
+  ['resistance', '電圧と電流から抵抗を求める', 'guide/why', {'main.shiki': example('resistance')}],
   ['power', '電圧と電流から電力を求める', 'guide/start', {'main.shiki': example('power')}],
   ['cycles', '循環するグラフと到達可能性', 'next/arrays', {'main.shiki': example('cycles')}],
   ['precision', '整数の上限と BF16 の丸め', 'guide/values', {'main.shiki': example('precision')}],
@@ -17,6 +20,9 @@ const samples = [
   ['dataframe', '欠損値を含む表のグループ集計', 'guide/data-science', {'main.shiki': example('dataframe')}],
   ['readings', '総称データ型とタプル', 'next/generic-data', {'main.shiki': example('readings')}],
   ['traits', 'トレイトと面積の計算', 'next/traits', {'main.shiki': example('traits')}],
+  ['generator', '必要な数だけ平方数を取り出す', 'guide/generator', {'main.shiki': example('generator')}],
+  ['comptime', 'コンパイル時に計算する', 'guide/comptime', {'main.shiki': example('comptime')}],
+  ['effects', 'Console の出力を受け取る', 'guide/effects', {'main.shiki': example('effects')}],
   ['type_system', '関連型と行列の形状', 'guide/type-system', {'main.shiki': example('type_system')}],
   ['map', '配列とイテレータ', 'next/arrays', {'main.shiki': example('map')}],
   ['collections', 'Map・Set と色の集計', 'next/collections', {'main.shiki': example('collections')}],
@@ -70,7 +76,10 @@ const samples = [
 ---
 <div class="not-content playground" data-samples={JSON.stringify(samples)}>
   <div class="intro">
-    <span>コードを書き換えて、Shiki を試してみましょう。</span>
+    <div class="modes" role="group" aria-label="実行形式">
+      <button id="program-mode" aria-pressed="true">プログラム</button>
+      <button id="book-mode" aria-pressed="false">Notebook</button>
+    </div>
     <a id="lesson" href={import.meta.env.BASE_URL + 'next/modules/'}>この例の解説を読む ↗</a>
   </div>
   <div class="toolbar">
@@ -82,10 +91,11 @@ const samples = [
     <div class="actions">
       <button id="fmt" title="Shift + Alt + F"><svg viewBox="0 0 24 24"><path d="M3 5h18M7 10h10M7 15h13M3 20h12"/></svg>整形</button>
       <button id="check"><svg viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg>型検査</button>
-      <button id="run" title="Ctrl / ⌘ + Enter"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></svg>実行</button>
+      <button id="run" title="Ctrl / ⌘ + Enter"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></svg><span id="run-label">実行</span></button>
       <button id="stop" hidden><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 6h12v12H6z"/></svg>停止</button>
     </div>
   </div>
+  <p id="book-help" hidden>引数のない関数が 1 つのセルです。編集後に「再計算」を押すと、変更のない結果は再利用されます。<a href={import.meta.env.BASE_URL + 'guide/notebook/'}>Notebook の使い方</a></p>
   <div class="workspace">
     <section class="code" aria-label="ソースコード">
       <div class="bar" id="files" aria-label="ファイル"></div>
@@ -97,6 +107,7 @@ const samples = [
         <strong>実行結果</strong>
         <span id="status" role="status">待機中</span>
       </div>
+      <div id="book-output" aria-live="polite"></div>
       <div id="chart-output"></div>
       <pre id="output" aria-live="polite"></pre>
       <button id="jump" hidden></button>
@@ -133,7 +144,23 @@ const samples = [
   .intro a { color: var(--red); font-weight: 600; text-decoration: none; font-size: .9rem; }
   .intro a:hover { text-decoration: underline; }
   .toolbar, .actions, .bar, button { display: flex; align-items: center; gap: .55rem; }
-  .toolbar { margin: 1.65rem 0 .8rem; flex-wrap: wrap; }
+  .modes { display: inline-flex; padding: .22rem; border: 1px solid var(--line); border-radius: .7rem; background: var(--paper); }
+  .modes button { height: 2.1rem; border: none; color: var(--muted); }
+  .modes button[aria-pressed=true] { background: var(--ink); color: var(--paper); }
+  .modes button:not([aria-pressed=true]):hover { color: var(--red); }
+  #book-help { font-size: .9rem; color: var(--muted); margin: .7rem 0 1rem; }
+  #book-output:not(:empty) { padding: 0 1rem 1rem; max-height: clamp(21rem, 47vh, 32rem); overflow-y: auto; }
+  #book-output :global(.cell) { padding: .8rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  #book-output :global(.cell-heading) { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: .3rem; }
+  #book-output :global(.cell-heading strong) { font: 600 .94rem var(--sl-font-system-mono); }
+  #book-output :global(small) { display: block; color: var(--muted); font-size: .8rem; }
+  #book-output :global([data-status=computed] .cell-heading small) { color: var(--sl-color-green-high); }
+  #book-output :global(.cell pre) { white-space: pre-wrap; font: .95rem/1.5 var(--sl-font-system-mono); margin: .3rem 0; }
+  #book-output :global(label) { display: flex; gap: .4rem; font-size: .85rem; margin-top: .4rem; cursor: pointer; }
+  #book-output :global(button.approve) { font: 550 .88rem var(--sl-font); background: var(--paper); color: var(--ink); border: 1px solid var(--line); padding: .5rem .8rem; border-radius: .4rem; margin-top: .8rem; cursor: pointer; }
+  #book-output :global(button.approve:hover) { border-color: var(--red); }
+  #book-output :global(button.approve:disabled) { cursor: default; opacity: .55; }
+  .toolbar { margin: 1.15rem 0 .8rem; flex-wrap: wrap; }
   .toolbar label { font-size: .83rem; color: var(--muted); }
   .actions { margin-left: auto; }
   button, select { font: inherit; font-size: .92rem; font-weight: 550; border: 1px solid var(--line); border-radius: .55rem; color: var(--ink); padding: 0 .9rem; cursor: pointer; height: 2.6rem; background: var(--paper); }

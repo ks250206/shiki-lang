@@ -21,7 +21,7 @@ const language = StreamLanguage.define({
     if (stream.eatSpace()) return null
     if (stream.match('//')) { stream.skipToEnd(); return 'comment' }
     if (stream.match(/^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)/)) return 'string'
-    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|fn|type|const|if|else|return|break|continue|while|match|let|mut|affine(?=\s+(?:struct|enum)\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
+    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|generator|yield|defer|comptime|macro|fn|type|const|if|else|return|break|continue|while|match|let|mut|affine(?=\s+(?:struct|enum)\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
     if (stream.match(/^(?:true|false|result|self)\b|^@test/)) return 'atom'
     if (stream.match(/^(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)(?:[iu](?:8|16|32|64|128)|bf16|f(?:16|32|64))?/)) return 'number'
     if (stream.match(/^[\p{ID_Start}_][\p{ID_Continue}]*/u)) {
@@ -34,8 +34,8 @@ const language = StreamLanguage.define({
 })
 
 const completions = completeFromList([
-  ...'theorem axiom by exact apply trans rfl symm simp async await fn type const if else return break continue while match let mut affine struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
-  ...'Int I8 I16 I32 I64 I128 U8 U16 U32 U64 U128 F16 BF16 F32 F64 Tensor Quantity Complex Ohm Hertz Volt Ampere Watt Bool Char String Option Result Array Map Set Unit Csv Json Regex Bytes Uuid Hash BigInt Rational Decimal Interval'.split(' ').map(label => ({label, type: 'type'})),
+  ...'theorem axiom by exact apply trans rfl symm simp async await generator yield defer comptime macro fn type const if else return break continue while match let mut affine struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
+  ...'Int I8 I16 I32 I64 I128 U8 U16 U32 U64 U128 F16 BF16 F32 F64 Tensor Quantity Complex Ohm Hertz Volt Ampere Watt Bool Char String Send Sync Option Result Array Map Set Unit Csv Json Regex Bytes Uuid Hash BigInt Rational Decimal Interval'.split(' ').map(label => ({label, type: 'type'})),
   ...'println Some None Ok Err'.split(' ').map(label => ({label, type: 'function'})),
 ])
 
@@ -47,23 +47,31 @@ const status = byId('status')
 const output = byId('output')
 const jump = byId('jump')
 const projects = new Map()
-let project, path, active, compilation
+let project, path, active, compilation, notebookWorker, notebookMode
 const view = new EditorView({parent: byId('editor')})
 
 function message(state, label, text) {
   status.dataset.state = output.dataset.state = state
   status.textContent = label
   byId('chart-output').replaceChildren()
+  byId('book-output').replaceChildren()
   output.hidden = false
   output.textContent = text
   jump.hidden = true
   byId('fill-hole').hidden = true
 }
 
-function finish() {
+function closeNotebook() {
+  notebookWorker?.terminate()
+  notebookWorker = null
+}
+
+function finish(keepNotebook = false) {
   if (!active) return
   clearTimeout(active.timer)
-  active.worker?.terminate()
+  if (active.worker && active.worker === notebookWorker) {
+    if (!keepNotebook) closeNotebook()
+  } else active.worker?.terminate()
   active = null
   byId('run').hidden = byId('check').disabled = byId('fmt').disabled = false
   byId('stop').hidden = true
@@ -71,7 +79,7 @@ function finish() {
 
 function resetOutput() {
   finish()
-  message('idle', '待機中', '「実行」を押すと、ここに結果が表示されます。')
+  message('idle', '待機中', notebookMode ? '「再計算」を押すと、セルごとに結果を表示します。' : '「実行」を押すと、ここに結果が表示されます。')
 }
 
 function makeState(name, doc) {
@@ -98,8 +106,18 @@ function openFile(name) {
   for (const button of tabs.children) button.setAttribute('aria-pressed', String(button.textContent === path))
 }
 
-function choose(key) {
+function setMode(book) {
+  notebookMode = book
+  byId('program-mode').setAttribute('aria-pressed', String(!book))
+  byId('book-mode').setAttribute('aria-pressed', String(book))
+  byId('run-label').textContent = book ? '再計算' : '実行'
+  byId('book-help').hidden = !book
   resetOutput()
+  closeNotebook()
+}
+
+function choose(key) {
+  setMode(key === 'notebook' || key === 'notebook-plot')
   if (path) project.set(path, view.state)
   path = undefined
   const [id, , lesson, files] = samples.find(([id]) => id === key) ?? samples[0]
@@ -119,8 +137,14 @@ function choose(key) {
   openFile('main.shiki')
 }
 
-function display({code, stdout, stderr}, mode) {
-  finish()
+function display({code, stdout, stderr, cells, fatal}, mode) {
+  finish(mode === 'notebook' && !fatal)
+  if (cells) {
+    message('success', cells.length + ' セル', '引数のない関数を追加してください。')
+    output.hidden = cells.length > 0
+    showCells(cells)
+    return
+  }
   if (!code && mode === 'fmt') {
     if (view.state.doc.toString() !== stdout) {
       view.dispatch({changes: {from: 0, to: view.state.doc.length, insert: stdout}, userEvent: 'format'})
@@ -177,8 +201,9 @@ function display({code, stdout, stderr}, mode) {
   }
 }
 
-async function start(mode) {
+async function start(mode, approve = []) {
   if (active) return
+  if (notebookMode && mode === 'run') mode = 'notebook'
   const task = active = {mode}
   byId('run').hidden = byId('check').disabled = byId('fmt').disabled = true
   byId('stop').hidden = false
@@ -192,21 +217,34 @@ async function start(mode) {
     if (active !== task) return
     project.set(path, view.state)
     const files = Object.fromEntries([...project].map(([name, state]) => [name, state.doc.toString()]))
-    task.worker = new Worker()
+    task.worker = mode === 'notebook' ? (notebookWorker ??= new Worker()) : new Worker()
     task.worker.onmessage = e => { if (active === task) display(e.data, mode) }
     task.worker.onerror = () => {
-      if (active === task) display({code:1, stderr:'実行環境の起動に失敗しました。'}, mode)
+      if (active === task) display({code:1, fatal: true, stderr:'実行環境の起動に失敗しました。'}, mode)
     }
     task.timer = setTimeout(() => {
-      if (active === task) display({code:1, stderr:'実行時間が 3 秒を超えたため停止しました。'}, mode)
+      if (active === task) display({code:1, fatal: true, stderr:'実行時間が 3 秒を超えたため停止しました。'}, mode)
     }, 3000)
-    task.worker.postMessage({module, files, mode, target: path})
+    task.worker.postMessage({module, files, mode, target: path, approve})
   } catch {
     compilation = null
-    if (active === task) display({code:1, stderr:'WebAssembly を読み込めませんでした。再試行してください。'}, mode)
+    if (active === task) display({code:1, fatal: true, stderr:'WebAssembly を読み込めませんでした。再試行してください。'}, mode)
   }
 }
 
+byId('program-mode').onclick = () => {
+  if (notebookMode) setMode(false)
+}
+byId('book-mode').onclick = () => {
+  if (notebookMode) return
+  // Open a working example from the untouched initial project. In any
+  // other project, switch how the current source is evaluated in place.
+  if (select.value === samples[0][0] && [...project].every(([name, state]) =>
+    samples[0][3][name] === (name === path ? view.state : state).doc.toString())) {
+    select.value = 'notebook'
+    select.onchange()
+  } else setMode(true)
+}
 select.onchange = () => {
   window.history.replaceState(null, '', '?example=' + select.value)
   choose(select.value)
@@ -227,3 +265,47 @@ byId('stop').onclick = () => {
   message('idle', '停止', '実行を停止しました。')
 }
 choose(new URLSearchParams(location.search).get('example'))
+
+function showCells(cells) {
+  const host = byId('book-output')
+  const labels = {computed: '計算済み', cached: '再利用', approval_required: '承認待ち', blocked: '依存先の承認待ち'}
+  const approvals = []
+  const add = (parent, tag, text) => {
+    const node = document.createElement(tag)
+    if (text != null) node.textContent = text
+    parent.append(node)
+    return node
+  }
+  for (const cell of cells) {
+    const row = add(host, 'section')
+    row.className = 'cell'
+    row.dataset.status = cell.status
+    row.dataset.cell = cell.name
+    const title = add(row, 'div')
+    title.className = 'cell-heading'
+    add(title, 'strong', cell.name + ' · ' + cell.type)
+    add(title, 'small', labels[cell.status])
+    if (cell.dependencies.length) add(row, 'small', '参照先　' + cell.dependencies.join('、'))
+    const figure = readPlot(cell.value)
+    if (figure) renderPlot(row, figure)
+    else if (cell.value !== null && cell.type !== 'Unit') add(row, 'pre', cell.value)
+    if (cell.stdout) add(row, 'pre', cell.stdout)
+    if (cell.requiresApproval) {
+      const label = add(row, 'label')
+      const box = add(label, 'input')
+      box.type = 'checkbox'
+      box.value = cell.name
+      label.append(cell.name + ' の Console 出力を今回だけ許可')
+      approvals.push(box)
+    }
+  }
+  if (approvals.length) {
+    const button = add(host, 'button', '選択したセルを許可して再計算')
+    button.className = 'approve'
+    button.disabled = true
+    for (const box of approvals) box.onchange = () => {
+      button.disabled = !approvals.some(b => b.checked)
+    }
+    button.onclick = () => start('run', approvals.filter(b => b.checked).map(b => b.value))
+  }
+}

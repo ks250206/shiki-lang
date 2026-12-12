@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/javascript/readings.shiki", "examples/javascript/use.mjs",
+SAMPLES = ("examples/generator.shiki", "examples/comptime.shiki", "examples/effects.shiki",
+           "examples/javascript/readings.shiki", "examples/javascript/use.mjs",
            "examples/interop/calibration.shiki", "examples/interop/reading.shiki",
            "examples/interop/tensor.shiki", "examples/interop/run_component.py",
            "examples/interop/run_browser.mjs", "examples/interop/run_python.py", "examples/interop/run_rust.rs",
@@ -21,7 +22,7 @@ SAMPLES = ("examples/javascript/readings.shiki", "examples/javascript/use.mjs",
            "examples/standard.shiki", "examples/exact.shiki", "examples/environment.shiki",
            "examples/ndarray.shiki", "examples/dataframe.shiki", "examples/columnar.shiki", "scripts/columnar.py",
            "examples/inference/main.shiki", "examples/inference/tiny.safetensors", "examples/inference/policy.json",
-           "examples/power.shiki", "examples/precision.shiki", "examples/cycles.shiki",
+           "examples/notebook.shiki", "examples/power.shiki", "examples/resistance.shiki", "examples/transfer.shiki", "examples/precision.shiki", "examples/cycles.shiki",
            "examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
@@ -149,6 +150,16 @@ def smoke(work, version, target):
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
     cli("check", "examples/text.shiki")
+    for example, expected in [
+        ("resistance", "2.5 Ohm\n"),
+        ("transfer", "5000\n3300\n"),
+        ("generator", "[1, 4, 9, 16, 25]\nSome(1)\ndone\n"),
+        ("comptime", "40\n12\n9\n"),
+        ("effects", "step 40\nstep 41\n42\n"),
+    ]:
+        require(cli("run", f"examples/{example}.shiki") == expected, f"incorrect {example} result")
+    cells = json.loads(cli("notebook", "examples/notebook.shiki", "--approve", "show"))["cells"]
+    require(any(c["name"] == "show" and c["stdout"] == "42\n" for c in cells), "wrong notebook output")
     for example in ("examples/stdin.shiki", "examples/files.shiki"):
         cli("check", example)
     (work / "reports").mkdir()

@@ -26,9 +26,9 @@ mod graph;
 mod linear;
 mod science;
 mod value;
-pub use eval::Session;
+pub use eval::{Cell, Notebook, Session};
 #[cfg(not(target_family = "wasm"))]
-pub use eval::{Cell, Debugger, FunctionStats, Notebook};
+pub use eval::{Debugger, FunctionStats};
 
 #[cfg(not(target_family = "wasm"))]
 mod backend;

@@ -1,6 +1,6 @@
 use crate::{
     Checked,
-    operations::Operations,
+    operations::{Console, Operations},
     types::{Globals, tag},
     value::Value,
 };
@@ -10,6 +10,8 @@ use std::{
     io::Write,
     sync::Arc,
 };
+
+mod generator;
 
 type Scope = HashMap<String, Value>;
 type Env = Vec<Scope>;
@@ -23,17 +25,36 @@ enum Exit {
     Trap(Diagnostic),
 }
 
+// All registered cleanups run. A trap already in flight has precedence,
+// otherwise the first cleanup trap supersedes normal or early completion.
+fn cleaned<T>(result: Result<T, Exit>, cleanup: Result<(), Exit>) -> Result<T, Exit> {
+    match (result, cleanup) {
+        (original @ Err(Exit::Trap(_)), _) | (original, Ok(())) => original,
+        (_, Err(error)) => Err(error),
+    }
+}
+
+fn deferred(stmt: &Statement) -> Option<&Expr> {
+    if let Statement::Discard(Expr {
+        kind: ExprKind::Unary(op, body),
+        ..
+    }) = stmt
+        && op == "defer"
+    {
+        return Some(body);
+    }
+    None
+}
+
 impl From<Diagnostic> for Exit {
     fn from(error: Diagnostic) -> Self {
         Self::Trap(error)
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 mod notebook;
 #[cfg(not(target_family = "wasm"))]
 mod tasks;
-#[cfg(not(target_family = "wasm"))]
 pub use notebook::{Cell, Notebook};
 
 #[cfg(not(target_family = "wasm"))]
@@ -139,13 +160,13 @@ impl Checked<'_> {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
             control,
-            #[cfg(not(target_family = "wasm"))]
             cells: None,
             captures: &self.captures,
             out,
             #[cfg(not(target_family = "wasm"))]
             policy,
             depth: 0,
+            console: vec![],
             measures: vec![],
         }
         .invoke(sig.function, vec![])?;
@@ -170,13 +191,13 @@ impl Checked<'_> {
                 globals: &self.globals,
                 #[cfg(not(target_family = "wasm"))]
                 control: Default::default(),
-                #[cfg(not(target_family = "wasm"))]
                 cells: None,
                 captures: &self.captures,
                 out,
                 #[cfg(not(target_family = "wasm"))]
                 policy: &crate::Policy::default(),
                 depth: 0,
+                console: vec![],
                 measures: vec![],
             }
             .invoke(f, vec![])?;
@@ -189,7 +210,6 @@ impl Checked<'_> {
 struct Vm<'a> {
     #[cfg(not(target_family = "wasm"))]
     control: crate::host::Control,
-    #[cfg(not(target_family = "wasm"))]
     cells: Option<&'a Scope>,
     #[cfg(not(target_family = "wasm"))]
     policy: &'a crate::Policy,
@@ -198,10 +218,21 @@ struct Vm<'a> {
     out: &'a mut dyn Write,
     depth: usize,
     measures: Vec<(Span, i64)>,
+    console: Vec<Console>,
 }
 
 impl Vm<'_> {
     fn invoke(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+        // A caller can still run deferred code after a callee traps.
+        let depth = self.depth;
+        let measures = self.measures.len();
+        let result = self.invoke_body(f, args);
+        self.depth = depth;
+        self.measures.truncate(measures);
+        result
+    }
+
+    fn invoke_body(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         #[cfg(target_family = "wasm")]
         if f.asynchronous {
             return Err(Diagnostic::new(
@@ -210,7 +241,6 @@ impl Vm<'_> {
                 "async execution needs the native interpreter",
             ));
         }
-        #[cfg(not(target_family = "wasm"))]
         if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
             return Ok(v.clone());
         }
@@ -246,12 +276,19 @@ impl Vm<'_> {
             let value = self.measure(m, &mut env, previous)?;
             self.measures.push((f.name.span, value));
         }
-        let value = match self.expr(&f.body, &mut env) {
-            Ok(v) | Err(Exit::Return(v)) => v,
-            Err(Exit::Break | Exit::Continue) => unreachable!("checked loop control"),
-            Err(Exit::Trap(e)) => return Err(e),
+        let value = if f.generator {
+            let depth = Value::depth(env[0].values(), f.name.span)?;
+            let source =
+                crate::value::Source::Generator(f.name.text.clone(), Arc::new(env[0].clone()));
+            Value::Iterator(source.pipeline(), depth)
+        } else {
+            match self.expr(&f.body, &mut env) {
+                Ok(v) | Err(Exit::Return(v)) => v,
+                Err(Exit::Break | Exit::Continue) => unreachable!("checked loop control"),
+                Err(Exit::Trap(e)) => return Err(e),
+            }
         };
-        // Early exits bypass block cleanup. Postconditions see only parameters and result.
+        // Postconditions see only parameters and result.
         if !f.ensures.is_empty() {
             env.truncate(1);
             env[0].insert("result".into(), value.clone());
@@ -277,10 +314,6 @@ impl Vm<'_> {
                 .allocated_bytes
                 .saturating_add(bytes.wrapping_sub(prev_bytes));
         }
-        if f.decreases.is_some() {
-            self.measures.pop();
-        }
-        self.depth -= 1;
         Ok(value)
     }
 
@@ -316,6 +349,16 @@ impl Vm<'_> {
 
 impl Operations for Vm<'_> {
     type Error = Exit;
+
+    fn traverse_generator(
+        &mut self,
+        pipeline: &crate::value::Pipeline,
+        span: Span,
+        consume: impl FnMut(&mut Self, Value) -> Result<bool, Exit>,
+    ) -> Result<(), Exit> {
+        generator::traverse(self, pipeline, span, consume)
+    }
+
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Eval {
         match fun {
             Value::NamedFn(name) => Ok(self.invoke(self.globals.functions[name].function, args)?),
@@ -365,82 +408,121 @@ impl Vm<'_> {
 
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>, env: &mut Env) -> Eval {
         env.push(Scope::new());
-        self.statements(stmts, env)?;
-        let value = if let Some(t) = tail {
-            self.expr(t, env)?
-        } else {
-            UNIT
-        };
+        let result = self.region(stmts, tail, env, false);
         env.pop();
-        Ok(value)
+        result
     }
 
-    fn statements(&mut self, stmts: &[Statement], env: &mut Env) -> Result<(), Exit> {
-        for stmt in stmts {
-            match stmt {
-                Statement::Bind(p, _, value) => {
-                    let v = self.expr(value, env)?;
-                    assert!(matches_pattern(p, &v, env.last_mut().unwrap()));
+    fn region(
+        &mut self,
+        stmts: &[Statement],
+        tail: Option<&Expr>,
+        env: &mut Env,
+        repl: bool,
+    ) -> Eval {
+        let base = env.len();
+        let mut stack = Vec::new();
+        let mut result = (|| {
+            for stmt in stmts {
+                if let Some(body) = deferred(stmt) {
+                    stack.push(body);
+                    // A later declaration may shadow a name used by cleanup.
+                    // Assignments to the original binding remain visible.
+                    env.push(Scope::new());
+                } else {
+                    self.statement(stmt, env)?;
                 }
-                Statement::Let { name, value, .. } => {
-                    let v = self.expr(value, env)?;
-                    if name.text != "_" {
-                        env.last_mut().unwrap().insert(name.text.clone(), v);
-                    }
+            }
+            tail.map_or(Ok(UNIT), |t| self.expr(t, env))
+        })();
+        env.truncate(base + stack.len());
+        let mut saved = Vec::new();
+        for body in stack.into_iter().rev() {
+            let newer = env.pop().unwrap();
+            if repl {
+                saved.push(newer);
+            }
+            result = cleaned(result, self.cleanup(body, env));
+        }
+        // A REPL submission commits all bindings, including those after defer.
+        for scope in saved.into_iter().rev() {
+            env.last_mut().unwrap().extend(scope);
+        }
+        result
+    }
+
+    fn cleanup(&mut self, body: &Expr, env: &mut Env) -> Result<(), Exit> {
+        #[cfg(not(target_family = "wasm"))]
+        let entered = self.control.begin_cleanup();
+        let result = self.expr(body, env).map(|_| ());
+        #[cfg(not(target_family = "wasm"))]
+        if entered {
+            self.control.cleaning = None;
+        }
+        result
+    }
+
+    fn statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
+        match stmt {
+            Statement::Bind(p, _, value) => {
+                let v = self.expr(value, env)?;
+                assert!(matches_pattern(p, &v, env.last_mut().unwrap()));
+            }
+            Statement::Let { name, value, .. } => {
+                let v = self.expr(value, env)?;
+                if name.text != "_" {
+                    env.last_mut().unwrap().insert(name.text.clone(), v);
                 }
-                Statement::Assign(name, index, op, value) => {
-                    let index = if let Some(i) = index {
-                        Some((self.expr(i, env)?.integer(), i.span))
-                    } else {
-                        None
+            }
+            Statement::Assign(name, index, op, value) => {
+                let index = if let Some(i) = index {
+                    Some((self.expr(i, env)?.integer(), i.span))
+                } else {
+                    None
+                };
+                let old = lookup(env, name);
+                let old = if let Some((i, span)) = index {
+                    old.at(i, span)?
+                } else {
+                    old
+                }
+                .clone();
+                let rhs = self.expr(value, env)?;
+                let new = if op == "=" {
+                    rhs
+                } else {
+                    old.binary(&op[..1], rhs, name.span)?
+                };
+                let slot = lookup(env, name);
+                if let Some((i, span)) = index {
+                    // The RHS may rebind the array to one of a different length.
+                    slot.at(i, span)?;
+                    let Value::Array(xs, depth) = slot else {
+                        unreachable!("checked array")
                     };
-                    let old = lookup(env, name);
-                    let old = if let Some((i, span)) = index {
-                        old.at(i, span)?
-                    } else {
-                        old
-                    }
-                    .clone();
-                    let rhs = self.expr(value, env)?;
-                    let new = if op == "=" {
-                        rhs
-                    } else {
-                        old.binary(&op[..1], rhs, name.span)?
-                    };
-                    let slot = lookup(env, name);
-                    if let Some((i, span)) = index {
-                        // The RHS may rebind the array to one of a different length.
-                        slot.at(i, span)?;
-                        let Value::Array(xs, depth) = slot else {
-                            unreachable!("checked array")
-                        };
-                        Arc::make_mut(xs)[i as usize] = new;
-                        *depth = Value::depth(xs.iter(), span)?;
-                    } else {
-                        *slot = new;
-                    }
+                    Arc::make_mut(xs)[i as usize] = new;
+                    *depth = Value::depth(xs.iter(), span)?;
+                } else {
+                    *slot = new;
                 }
-                Statement::Assert(test) => {
-                    if !self.expr(test, env)?.truth() {
-                        return Err(
-                            Diagnostic::new("SHK-R003", test.span, "assertion failed").into()
-                        );
-                    }
+            }
+            Statement::Assert(test) => {
+                if !self.expr(test, env)?.truth() {
+                    return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
                 }
-                Statement::Discard(e) => {
-                    self.expr(e, env)?;
-                }
+            }
+            Statement::Discard(e) => {
+                self.expr(e, env)?;
             }
         }
         Ok(())
     }
 
-    fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
-        #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(target_family = "wasm"))]
+    fn visit(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
         }
-        #[cfg(not(target_family = "wasm"))]
         if let Some(debugger) = &self.control.debugger {
             let mut locals = BTreeMap::new();
             for (name, value) in env.iter().flatten() {
@@ -459,6 +541,12 @@ impl Vm<'_> {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
+        #[cfg(not(target_family = "wasm"))]
+        self.visit(expr, env)?;
         stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
     }
 
@@ -553,7 +641,18 @@ impl Vm<'_> {
                     id if self.globals.complex_constructor(id) => crate::science::complex(&args),
                     "Map.new" => Value::Map(Default::default(), 1),
                     "Set.new" => Value::Set(Default::default()),
+                    "Console.capture" | "Console.handle" => {
+                        self.console.push(Console::new(&args));
+                        let result = self.apply(&args[0], vec![], span);
+                        let frame = self.console.pop().unwrap();
+                        frame.finish(result?, span)?
+                    }
                     "print" | "println" => {
+                        if let Some(mut frame) = self.console.pop() {
+                            let result = frame.write(self, &args[0], n.text == "println", span);
+                            self.console.push(frame);
+                            return result;
+                        }
                         let end = if n.text == "println" { "\n" } else { "" };
                         write!(self.out, "{}{end}", args[0])
                             .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
@@ -787,26 +886,23 @@ impl Session {
             globals: &checked.globals,
             #[cfg(not(target_family = "wasm"))]
             control: Default::default(),
-            #[cfg(not(target_family = "wasm"))]
             cells: None,
             #[cfg(not(target_family = "wasm"))]
             policy: &crate::Policy::default(),
             captures: &checked.captures,
             out,
             depth: 0,
+            console: vec![],
             measures: vec![],
         };
-        let eval = (|| -> Eval {
-            let new = &stmts[start..];
-            if let (Some(_), Some((Statement::Discard(last), rest))) = (tail_span, new.split_last())
-            {
-                vm.statements(rest, &mut env)?;
-                vm.expr(last, &mut env)
-            } else {
-                vm.statements(new, &mut env)?;
-                Ok(UNIT)
-            }
-        })();
+        let new = &stmts[start..];
+        let eval = if let (Some(_), Some((Statement::Discard(last), rest))) =
+            (tail_span, new.split_last())
+        {
+            vm.region(rest, Some(last), &mut env, true)
+        } else {
+            vm.region(new, None, &mut env, true)
+        };
         let result = match eval {
             Ok(v) => v,
             Err(Exit::Trap(d)) => return Err(d),

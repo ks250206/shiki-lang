@@ -1,0 +1,13 @@
+struct Reading { millivolts: Int }
+
+async fn echo[T](x: T) -> T effects { Async } { x }
+
+async fn pair[T: Send + Sync](a: T, b: T) -> Array[T] effects { Async } {
+  await Task.join(echo(a), echo(b))
+}
+
+async fn main() effects { Async, Console } {
+  let readings = await pair(Reading { millivolts: 5000 }, Reading { millivolts: 3300 })
+  println(readings[0].millivolts)
+  println(readings[1].millivolts)
+}

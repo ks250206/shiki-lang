@@ -73,6 +73,8 @@ pub fn scale(n:Int)->Int { n * ?factor }
 
 ## Notebook で依存するセルを再計算する
 
+[ブラウザで同じ例を開く](../../playground/?example=notebook)と、[Notebook の操作](../notebook/)を試せます。
+
 引数を取らない関数を1つのセルとします。セル名の重複や循環参照はエラーです。返せる値はスカラー、単位付き数、テンソル、`Unit` です。
 
 ```shiki title="examples/notebook.shiki"

@@ -81,6 +81,7 @@ pub fn load_package(
     }
     loader.visit(&mut entry, 0, "@")?;
     for dep in loader.files {
+        entry.expansions.extend(dep.expansions);
         entry.functions.extend(dep.functions);
         entry.proofs.extend(dep.proofs);
         entry.aliases.extend(dep.aliases);
@@ -175,6 +176,7 @@ impl Loader<'_> {
             aliases,
             exports: &self.exports,
             types,
+            traits: p.traits.iter().map(|t| t.name.text.clone()).collect(),
             values,
             locals: vec![],
         };
@@ -195,6 +197,7 @@ struct Scope<'a> {
     aliases: HashMap<String, String>,
     exports: &'a HashMap<String, Symbols>,
     types: Symbols,
+    traits: HashSet<String>,
     values: Symbols,
     locals: Vec<String>,
 }
@@ -218,6 +221,14 @@ impl Scope<'_> {
         }
         self.locals.push(n.text.clone());
         Ok(())
+    }
+
+    fn resolve_trait(&self, n: &mut Name) -> Fallible<()> {
+        // Only a trait declaration shadows a built-in marker in a bound.
+        if matches!(n.text.as_str(), "Send" | "Sync") && !self.traits.contains(&n.text) {
+            return Ok(());
+        }
+        self.resolve(n, "type")
     }
 
     fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
@@ -271,7 +282,7 @@ impl Scope<'_> {
                 self.resolve(n, "type")?;
                 args
             }
-            Type::Function(args, r) => {
+            Type::Function(args, r, _) => {
                 self.ty(r)?;
                 args
             }
@@ -316,10 +327,10 @@ impl Scope<'_> {
         for i in &mut p.impls {
             self.resolve(&mut i.target, "type")?;
             for (_, bound) in &mut i.bounds {
-                self.resolve(bound, "type")?;
+                self.resolve_trait(bound)?;
             }
             if let Some(n) = &mut i.interface {
-                self.resolve(n, "type")?;
+                self.resolve_trait(n)?;
             }
             for (_, ty) in &mut i.associated {
                 self.ty(ty)?;
@@ -345,7 +356,7 @@ impl Scope<'_> {
             }
         }
         for (_, n) in &mut f.bounds {
-            self.resolve(n, "type")?;
+            self.resolve_trait(n)?;
         }
         for (n, t) in &mut f.params {
             self.ty(t)?;

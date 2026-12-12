@@ -102,12 +102,32 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     for token in &mut tokens {
         token.span.file = file;
     }
+    // Empty literals lack a field name and colon. Notice empty record
+    // declarations even when they follow their users. A record with
+    // fields must not take precedence over an empty cleanup block.
+    let mut contextual_records = std::collections::HashSet::new();
+    let mut words = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+        .map(|t| t.text(source));
+    while let Some(word) = words.next() {
+        if word == "struct"
+            && let Some(name @ ("comptime" | "defer" | "yield")) = words.next()
+            && words.any(|w| w == "{")
+            && words.find(|&w| !matches!(w, "," | ";")) == Some("}")
+        {
+            contextual_records.insert(name);
+        }
+    }
     let mut p = Parser {
         diagnostics,
         source,
         tokens,
         aliases: Default::default(),
+        contextual_records,
+        meta: Default::default(),
         self_type: None,
+        in_generator: false,
         locals: vec![],
         pos: 0,
         elements: vec![],
@@ -224,11 +244,16 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
             }
             let public = p.eat("pub");
             let asynchronous = p.eat("async");
-            if asynchronous || p.at("fn") {
+            let generator = !asynchronous && p.eat("generator");
+            if asynchronous || generator || p.at("fn") {
                 p.expect("fn")?;
-                let mut f = p.function(test, public)?;
+                p.in_generator = generator;
+                let parsed = p.function(test, public);
+                p.in_generator = false;
+                let mut f = parsed?;
                 f.asynchronous = asynchronous;
-                if asynchronous && !f.effects.contains("Async") {
+                f.generator = generator;
+                if asynchronous && !f.effects.labels.contains("Async") {
                     return Err(Diagnostic::new(
                         "SHK-E001",
                         f.name.span,
@@ -237,6 +262,16 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 }
                 functions.push(f);
                 p.finish(mark, "Function")?;
+            } else if !test && !public && p.eat("macro") {
+                let name = p.name()?;
+                let signature = p.prototype(name)?;
+                let base = p.locals.len();
+                p.locals
+                    .extend(signature.params.iter().map(|(n, _)| n.text.clone()));
+                let body = p.block()?;
+                p.locals.truncate(base);
+                p.meta.define(signature, &body)?;
+                p.finish(mark, "Macro")?;
             } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
                 proofs.push(p.theorem()?);
                 p.finish(mark, "Theorem")?;
@@ -443,6 +478,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
         imports,
+        expansions: std::mem::take(&mut p.meta.expansions),
         aliases,
         traits,
         impls,
@@ -453,11 +489,22 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
     })
 }
 
+#[derive(PartialEq)]
+enum TypePosition {
+    Value,
+    Callback,
+    // An effect clause after a bare function result belongs to its owner.
+    Result,
+}
+
 struct Parser<'a> {
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
     aliases: std::collections::HashSet<String>,
+    contextual_records: std::collections::HashSet<&'a str>,
+    meta: comptime::Context,
     self_type: Option<(String, Vec<TypeParam>)>,
+    in_generator: bool,
     locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
@@ -467,6 +514,50 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn keyword_block(&self) -> bool {
+        let mut rest = self.tokens[self.pos + 1..]
+            .iter()
+            .filter(|t| t.kind != Kind::Trivia);
+        if rest.next().is_none_or(|t| t.text(self.source) != "{") {
+            return false;
+        }
+        // A leading field name and colon can only start a record literal.
+        let first =
+            rest.find(|t| t.kind != Kind::Newline && !matches!(t.text(self.source), "," | ";"));
+        match first {
+            Some(t) if t.text(self.source) == "}" => !self.contextual_records.contains(self.text()),
+            Some(t) if t.kind == Kind::Ident => {
+                rest.next().is_none_or(|t| t.text(self.source) != ":")
+            }
+            _ => true,
+        }
+    }
+
+    fn yield_statement(&self) -> bool {
+        if !self.at("yield") {
+            return false;
+        }
+        // Outside a generator preserve ordinary calls, indexing and uses
+        // of "yield" as an identifier, but diagnose unambiguous yield forms.
+        let mut rest = self.tokens[self.pos + 1..]
+            .iter()
+            .filter(|t| t.kind != Kind::Trivia);
+        let next = rest.next().unwrap();
+        match next.kind {
+            Kind::Symbol => match next.text(self.source) {
+                "{" => self.keyword_block(),
+                "!" => {
+                    !(self.meta.contains("yield")
+                        && rest.next().is_some_and(|t| t.text(self.source) == "("))
+                }
+                "(" | "[" | "?" | "-" => self.in_generator,
+                _ => false,
+            },
+            Kind::Newline | Kind::Eof => false,
+            _ => true,
+        }
+    }
+
     fn declaration_start(&self) -> bool {
         matches!(
             self.text(),
@@ -482,6 +573,11 @@ impl<'a> Parser<'a> {
                 | "impl"
                 | "import"
         ) || self.at("fn") && self.next_text() != "("
+            || self.at("macro")
+                && self
+                    .next_text()
+                    .starts_with(|c| c == '_' || unicode_ident::is_xid_start(c))
+            || self.at("generator") && self.next_text() == "fn"
             || self.at("affine") && matches!(self.next_text(), "struct" | "enum")
     }
     // Recovery boundaries are whole declarations and individual statements.
@@ -909,6 +1005,10 @@ impl<'a> Parser<'a> {
     }
 
     fn ty(&mut self) -> Fallible<Type> {
+        self.type_at(TypePosition::Value)
+    }
+
+    fn type_at(&mut self, position: TypePosition) -> Fallible<Type> {
         self.nl();
         let mark = self.mark();
         let start = self.token().span.start;
@@ -962,7 +1062,13 @@ impl<'a> Parser<'a> {
             let ty = self.nested(|p| {
                 let params = p.list(")", Self::ty)?;
                 p.expect("->")?;
-                Ok(Type::Function(params, Box::new(p.ty()?)))
+                let result = p.type_at(TypePosition::Result)?;
+                let row = if position == TypePosition::Result {
+                    EffectRow::default()
+                } else {
+                    p.effect_row(position == TypePosition::Callback)?
+                };
+                Ok(Type::Function(params, Box::new(result), row))
             })?;
             self.finish(mark, "FunctionType")?;
             return Ok(ty);
@@ -999,28 +1105,79 @@ impl<'a> Parser<'a> {
         self.expect(":")?;
         Ok((name, self.ty()?))
     }
+    fn effect_row(&mut self, allow_tail: bool) -> Fallible<EffectRow> {
+        self.nl_before("effects");
+        let mut row = EffectRow::default();
+        if !self.eat("effects") {
+            return Ok(row);
+        }
+        self.open_block()?;
+        while !self.eat("}") {
+            if self.eat("|") {
+                self.nl();
+                let tail = self.name()?;
+                if !allow_tail || EFFECTS.contains(&tail.text.as_str()) {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        tail.span,
+                        "expected a fresh effect row variable on a callback or its declaration",
+                    ));
+                }
+                row.tail = Some(tail.text);
+                self.nl();
+                self.expect("}")?;
+                break;
+            }
+            let effect = self.name()?;
+            if !EFFECTS.contains(&effect.text.as_str()) || !row.labels.insert(effect.text) {
+                return Err(Diagnostic::new(
+                    "SHK-E001",
+                    effect.span,
+                    "unsupported or duplicate effect",
+                ));
+            }
+            if !self.separators() && !self.at("}") && !self.at("|") {
+                return self.error("expected effect separator, '|' or '}'");
+            }
+        }
+        Ok(row)
+    }
+
     fn prototype(&mut self, name: Name) -> Fallible<Prototype> {
         self.expect("(")?;
-        let params = self.list(")", Self::parameter)?;
+        let params = self.list(")", |p| {
+            let name = p.name()?;
+            p.expect(":")?;
+            Ok((name, p.type_at(TypePosition::Callback)?))
+        })?;
         self.nl_before("->");
         let result = if self.eat("->") {
-            Some(self.ty()?)
+            Some(self.type_at(TypePosition::Result)?)
         } else {
             None
         };
-        self.nl_before("effects");
-        let mut effects = Effects::new();
-        if self.eat("effects") {
-            self.open_block()?;
-            for effect in self.members(Self::name)? {
-                if !EFFECTS.contains(&effect.text.as_str()) || !effects.insert(effect.text) {
+        let effects = self.effect_row(true)?;
+        let mut bound = false;
+        for (param, ty) in &params {
+            if let Type::Function(_, _, row) = ty
+                && let Some(tail) = &row.tail
+            {
+                if effects.tail.as_ref() != Some(tail) {
                     return Err(Diagnostic::new(
                         "SHK-E001",
-                        effect.span,
-                        "unsupported or duplicate effect",
+                        param.span,
+                        format!("callback row '| {tail}' must match the function effect row"),
                     ));
                 }
+                bound = true;
             }
+        }
+        if effects.tail.is_some() && !bound {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                name.span,
+                "unbound effect row: expected a matching callback parameter",
+            ));
         }
         Ok(Prototype {
             name,
@@ -1098,6 +1255,7 @@ impl<'a> Parser<'a> {
             name,
             test,
             asynchronous: false,
+            generator: false,
             generics,
             bounds,
             params,
@@ -1172,6 +1330,18 @@ impl<'a> Parser<'a> {
                     }
                 } else if p.eat("assert") {
                     Statement::Assert(p.expr(0, true)?)
+                } else if (p.at("defer") && p.keyword_block()) || p.yield_statement() {
+                    let keyword = p.bump();
+                    let op = keyword.text(p.source);
+                    let value = if op == "defer" {
+                        p.nested(Self::block)?
+                    } else {
+                        p.expr(0, true)?
+                    };
+                    Statement::Discard(Expr {
+                        span: p.span(keyword.span.start),
+                        kind: ExprKind::Unary(op.into(), Box::new(value)),
+                    })
                 } else {
                     let value = p.expr(0, true)?;
                     if matches!(p.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
@@ -1236,6 +1406,14 @@ impl<'a> Parser<'a> {
                 hole.span.start = start;
                 Var(hole)
             }
+            "comptime"
+                if self.keyword_block()
+                    && (allow_struct || !self.locals.iter().any(|n| n == "comptime")) =>
+            {
+                self.bump();
+                let body = self.block()?;
+                Lit(comptime::evaluate(&body)?)
+            }
             "{" => self.block()?.kind,
             "[" => {
                 self.bump();
@@ -1246,16 +1424,18 @@ impl<'a> Parser<'a> {
                 self.expect("(")?;
                 let params = self.list(")", Self::parameter)?;
                 let result = if self.eat("->") {
-                    Some(self.ty()?)
+                    Some(self.type_at(TypePosition::Result)?)
                 } else {
                     None
                 };
+                let effects = self.effect_row(true)?;
                 let base = self.locals.len();
                 self.locals
                     .extend(params.iter().map(|(n, _)| n.text.clone()));
                 let body = self.block()?;
                 self.locals.truncate(base);
                 Closure(std::sync::Arc::new(super::Closure {
+                    effects,
                     params,
                     result,
                     body,
@@ -1415,7 +1595,11 @@ impl<'a> Parser<'a> {
             _ => {
                 let name = self.qualified_name(true)?;
                 let type_args = self.call_types(&name);
-                if self.eat("(") {
+                if self.eat("!") {
+                    self.expect("(")?;
+                    let args = self.list(")", |p| p.expr(0, true))?;
+                    self.meta.expand(name, args, self.span(start))?
+                } else if self.eat("(") {
                     Call(
                         Callee { name, type_args },
                         self.list(")", |p| p.expr(0, true))?,
@@ -1613,6 +1797,9 @@ impl<'a> Parser<'a> {
                         | "Interval"
                 )
                 && self.next_text().starts_with(char::is_lowercase)
+                || name.text == "Console"
+                    && !self.locals.contains(&name.text)
+                    && matches!(self.next_text(), "capture" | "handle")
                 || matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")
@@ -1782,7 +1969,8 @@ fn checked_record(
         )),
         test: false,
         asynchronous: false,
-        effects: Effects::new(),
+        generator: false,
+        effects: EffectRow::default(),
         generics: generics.to_vec(),
         bounds: vec![],
         requires: vec![],
@@ -1818,8 +2006,9 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         result: Some(result),
         body,
         test: false,
-        effects: Effects::new(),
+        effects: EffectRow::default(),
         asynchronous: false,
+        generator: false,
         generics: vec![],
         bounds: vec![],
         requires: vec![],

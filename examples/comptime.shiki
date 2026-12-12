@@ -1,0 +1,12 @@
+macro round_up(n: Int, step: Int) -> Int {
+  let remainder = n % step
+  if remainder == 0 { n } else { n + step - remainder }
+}
+
+fn main() effects { Console } {
+  let capacity = comptime { round_up!(37, 8) }
+  let remainder = 9
+  println(capacity)
+  println(round_up!(remainder, 4))
+  println(remainder)
+}

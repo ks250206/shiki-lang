@@ -132,7 +132,7 @@ impl Bundle {
                 .iter()
                 .chain(ast.impls.iter().flat_map(|i| &i.methods))
             {
-                effects.extend(f.effects.iter().cloned());
+                effects.extend(f.effects.labels.iter().cloned());
             }
         }
         Ok(effects)

@@ -11,10 +11,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -57,16 +54,65 @@ pub(super) struct Control {
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
     pub ready: Arc<tokio::sync::Notify>,
-    pub groups: Vec<(Arc<AtomicBool>, usize)>,
-    pub deadline: Option<Instant>,
+    pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,
+    pub deadlines: Vec<Deadline>,
+    pub cleaning: Option<Cleanup>,
 }
+
+// Cancellation belongs to the timeout or task group, not to any particular
+// defer. Workers and host callbacks observe the same first cancellation.
+#[derive(Clone)]
+pub(super) struct Deadline {
+    end: Instant,
+    since: Arc<OnceLock<Instant>>,
+}
+
+impl Deadline {
+    pub fn new(end: Instant) -> Self {
+        Self {
+            end,
+            since: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Cleanup {
+    outer_groups: usize,
+    outer_deadlines: usize,
+}
+
 impl Control {
+    /// Shield only scopes already active on entry. Nested cleanups share
+    /// this boundary, and deadlines created inside it still interrupt.
+    pub fn begin_cleanup(&mut self) -> bool {
+        if self.cleaning.is_some() || self.deadlines.is_empty() && self.groups.is_empty() {
+            return false;
+        }
+        self.cleaning = Some(Cleanup {
+            outer_groups: self.groups.len(),
+            outer_deadlines: self.deadlines.len(),
+        });
+        true
+    }
+
     pub fn cancelled(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
-            || self
-                .groups
-                .iter()
-                .any(|(flag, _)| flag.load(Ordering::Acquire))
+        const GRACE: Duration = Duration::from_millis(250);
+        self.deadlines.iter().enumerate().any(|(i, deadline)| {
+            if Instant::now() < deadline.end {
+                return false;
+            }
+            let since = deadline.since.get_or_init(Instant::now);
+            self.cleaning
+                .as_ref()
+                .is_none_or(|c| i >= c.outer_deadlines)
+                || since.elapsed() >= GRACE
+        }) || self.groups.iter().enumerate().any(|(i, (stop, _))| {
+            stop.get().is_some_and(|since| {
+                self.cleaning.as_ref().is_none_or(|c| i >= c.outer_groups)
+                    || since.elapsed() >= GRACE
+            })
+        })
     }
     async fn interrupt(&self) {
         let limit = tokio::time::Instant::now() + Duration::from_secs(10);

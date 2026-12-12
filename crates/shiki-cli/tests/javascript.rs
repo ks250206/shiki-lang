@@ -208,6 +208,7 @@ fn compare_execution_and_trap_spans() {
         "tree",
         "neutrality",
         "javascript/readings",
+        "effects",
         "iterators",
         "traits",
     ] {

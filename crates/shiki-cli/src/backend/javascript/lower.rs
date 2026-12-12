@@ -135,8 +135,12 @@ impl Lower<'_> {
 
     fn function(&mut self, f: &Function, id: &str) -> Fallible<()> {
         let span = f.name.span;
+        if f.generator {
+            return Err(unsupported(span, "generator"));
+        }
         if let Some(effect) = f
             .effects
+            .labels
             .iter()
             .find(|s| !matches!(s.as_str(), "Async" | "Console"))
         {
@@ -428,6 +432,9 @@ impl Lower<'_> {
                     format!("variant({}, [{a}], {pos})", quote(tag))
                 } else {
                     match name {
+                        "Console.capture" | "Console.handle" => {
+                            format!("withConsole($ctx, {pos}, {a})")
+                        }
                         "print" | "println" => {
                             format!("echo($ctx, {a}, {}, {pos})", name == "println")
                         }

@@ -1,7 +1,11 @@
 //! A task owns its arguments, never a reference to the caller's mutable environment.
 use super::*;
+use crate::host::Deadline;
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -67,9 +71,8 @@ impl Vm<'_> {
                 } else if callee.text == "Http.serve_once" {
                     // A synchronous pure handler can loop without yielding to
                     // Tokio. Give its VM the same hard deadline as the socket.
-                    let old = self.control.deadline;
                     let end = Instant::now() + Duration::from_secs(10);
-                    self.control.deadline = Some(old.map_or(end, |d| d.min(end)));
+                    self.control.deadlines.push(Deadline::new(end));
                     let depth = self.depth;
                     let measures = self.measures.len();
                     let control = self.control.clone();
@@ -87,7 +90,7 @@ impl Vm<'_> {
                     });
                     self.depth = depth;
                     self.measures.truncate(measures);
-                    self.control.deadline = old;
+                    self.control.deadlines.pop();
                     if let Some(error) = trap
                         && (error.code != "SHK-R009" || self.control.cancelled())
                     {
@@ -130,14 +133,13 @@ impl Vm<'_> {
                         expr.span,
                     )?);
                 };
-                let old = self.control.deadline;
-                self.control.deadline = Some(old.map_or(end, |d| d.min(end)));
+                self.control.deadlines.push(Deadline::new(end));
                 let depth = self.depth;
                 let measures = self.measures.len();
                 let value = self.start(task);
                 self.depth = depth;
                 self.measures.truncate(measures);
-                self.control.deadline = old;
+                self.control.deadlines.pop();
                 let result = match value {
                     // Only the deadline installed by this scope becomes Err(timeout).
                     Err(e) if e.code != "SHK-R009" => return Err(e.into()),
@@ -172,7 +174,7 @@ impl Vm<'_> {
                 "join worker limit exceeded",
             ));
         }
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(OnceLock::new());
         let mut control = self.control.clone();
         control.groups.push((stop.clone(), width));
         let (globals, captures, policy, depth) =
@@ -187,6 +189,7 @@ impl Vm<'_> {
                 captures,
                 policy,
                 depth,
+                console: vec![],
                 measures: measures.clone(),
                 control: control.clone(),
                 cells: None,
@@ -200,10 +203,10 @@ impl Vm<'_> {
                     .compare_exchange(usize::MAX, i, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    stop.store(true, Ordering::Release);
+                    stop.get_or_init(Instant::now);
                 }
             } else if res.is_err() {
-                stop.store(true, Ordering::Release);
+                stop.get_or_init(Instant::now);
             }
             (res, out)
         };
@@ -215,7 +218,7 @@ impl Vm<'_> {
                     .spawn_scoped(s, move || run(i, task))
                     .map_err(|_| {
                         // The scope will still wait for already-started children.
-                        stop.store(true, Ordering::Release);
+                        stop.get_or_init(Instant::now);
                         error()
                     })?;
                 children.push(worker);

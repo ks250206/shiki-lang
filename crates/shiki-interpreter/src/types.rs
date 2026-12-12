@@ -1,5 +1,6 @@
 use shiki_syntax::*;
 mod extensions;
+mod transfer;
 use extensions::Projection;
 pub(crate) use extensions::TypeScope;
 use std::{
@@ -30,7 +31,7 @@ pub enum Ty {
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
     Iterator(Box<Ty>),
-    Function(Vec<Ty>, Box<Ty>),
+    Function(Vec<Ty>, Box<Ty>, EffectRow),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Var(usize),
@@ -76,7 +77,7 @@ impl fmt::Display for Ty {
             Self::Set(t) => write!(f, "Set[{t}]"),
             Self::Array(t) => write!(f, "Array[{t}]"),
             Self::Iterator(t) => write!(f, "Iterator[{t}]"),
-            Self::Function(params, result) => {
+            Self::Function(params, result, row) => {
                 f.write_str("fn(")?;
                 for (i, ty) in params.iter().enumerate() {
                     if i > 0 {
@@ -84,7 +85,7 @@ impl fmt::Display for Ty {
                     }
                     write!(f, "{ty}")?;
                 }
-                write!(f, ") -> {result}")
+                write!(f, ") -> {result}{row}")
             }
             Self::Option(t) => write!(f, "Option[{t}]"),
             Self::Result(t, e) => write!(f, "Result[{t}, {e}]"),
@@ -95,6 +96,10 @@ impl fmt::Display for Ty {
 }
 
 impl Ty {
+    pub(crate) fn pure_fn(params: Vec<Ty>, result: Box<Ty>) -> Ty {
+        Ty::Function(params, result, EffectRow::default())
+    }
+
     pub fn of(value: &Literal) -> Self {
         match value {
             Literal::Unit => Self::Unit,
@@ -165,9 +170,11 @@ impl Ty {
             Self::Iterator(t) => Self::Iterator(Box::new(sub(t))),
             Self::Option(t) => Self::Option(Box::new(sub(t))),
             Self::Result(t, e) => Self::Result(Box::new(sub(t)), Box::new(sub(e))),
-            Self::Function(params, r) => {
-                Self::Function(params.iter().map(&mut sub).collect(), Box::new(sub(r)))
-            }
+            Self::Function(params, r, row) => Self::Function(
+                params.iter().map(&mut sub).collect(),
+                Box::new(sub(r)),
+                row.clone(),
+            ),
             _ => replace(self).unwrap_or_else(|| self.clone()),
         }
     }
@@ -176,7 +183,7 @@ impl Ty {
             Self::Shape(_, args) | Self::Named(_, args) => args.iter().any(|t| t.any_var(pred)),
             Self::Var(i) => pred(*i),
             Self::Set(t) | Self::Option(t) | Self::Array(t) | Self::Iterator(t) => t.any_var(pred),
-            Self::Function(p, r) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
+            Self::Function(p, r, _) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
             Self::Result(t, e) | Self::Map(t, e) => t.any_var(pred) || e.any_var(pred),
             _ => false,
         }
@@ -243,7 +250,16 @@ impl Inference {
                 }
                 Ok(())
             }
-            (Ty::Function(a, r), Ty::Function(b, s)) if a.len() == b.len() => {
+            (Ty::Function(a, r, e), Ty::Function(b, s, f)) if a.len() == b.len() => {
+                // Storage and higher-order arguments are invariant. Only a
+                // direct callback argument may widen its declared effects.
+                if e != f {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        span,
+                        format!("expected {left}, found {right}"),
+                    ));
+                }
                 for (x, y) in a.iter().zip(b) {
                     self.unify(x, y, span)?;
                 }
@@ -300,7 +316,11 @@ impl Signature<'_> {
             inf.obligations
                 .push((vars[&param.text].clone(), bound.text.clone(), span));
         }
-        let ty = Ty::Function(self.params.clone(), Box::new(self.result.clone()));
+        let ty = Ty::Function(
+            self.params.clone(),
+            Box::new(self.result.clone()),
+            self.function.effects.clone(),
+        );
         ty.substitute(&mut |leaf| match leaf {
             Ty::Param(n) | Ty::ConstParam(n) => Some(vars[n].clone()),
             Ty::Projection(owner, interface, item) => {
@@ -657,10 +677,11 @@ impl<'a> Globals<'a> {
             }
             Type::Projection(n) => return self.projection(n, scope),
             Type::Named(n, args) => (n, args),
-            Type::Function(params, r) => {
+            Type::Function(params, r, row) => {
                 return Ok(Ty::Function(
                     params.iter().map(resolve).collect::<Fallible<_>>()?,
                     Box::new(resolve(r)?),
+                    row.clone(),
                 ));
             }
         };
@@ -882,7 +903,7 @@ impl Globals<'_> {
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Projection(..) | Ty::Param(_) => !seen.is_empty(),
-            Ty::Resource(_) | Ty::Iterator(_) | Ty::Function(_, _) => false,
+            Ty::Resource(_) | Ty::Iterator(_) | Ty::Function(..) => false,
             Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
             Ty::Named(n, args) => {
@@ -908,6 +929,7 @@ impl Globals<'_> {
 }
 
 pub struct Interface {
+    intrinsic: bool,
     items: HashSet<String>,
     public: bool,
     pub methods: HashMap<String, Requirement>,
@@ -915,7 +937,6 @@ pub struct Interface {
 
 pub struct Requirement {
     signature: Ty,
-    pub effects: Effects,
 }
 
 impl Requirement {
@@ -932,8 +953,23 @@ impl Requirement {
 }
 
 impl Signature<'_> {
-    pub fn method_type(&self) -> Ty {
-        Ty::Function(self.params[1..].to_vec(), Box::new(self.result.clone()))
+    fn matches_requirement(&self, expected: Ty) -> bool {
+        let Ty::Function(mut params, result, mut row) = expected else {
+            unreachable!("method signature")
+        };
+        // The name of a bound tail is local to the declaration. Align it
+        // before comparing the otherwise invariant method signatures.
+        if row.tail.is_some() && self.function.effects.tail.is_some() {
+            for param in &mut params {
+                if let Ty::Function(_, _, callback) = param
+                    && callback.tail == row.tail
+                {
+                    callback.tail.clone_from(&self.function.effects.tail);
+                }
+            }
+            row.tail.clone_from(&self.function.effects.tail);
+        }
+        self.params[1..] == params && self.result == *result && self.function.effects == row
     }
 }
 
@@ -949,6 +985,12 @@ impl<'a> Globals<'a> {
         let mut visited = HashSet::new();
         while let Some((ty, required)) = pending.pop() {
             if !visited.insert((std::ptr::from_ref(ty), required)) {
+                continue;
+            }
+            if self.intrinsic(required) {
+                if !self.transfer(ty, required, available) {
+                    return false;
+                }
                 continue;
             }
             match ty {
@@ -982,6 +1024,17 @@ impl<'a> Globals<'a> {
 
     fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {
         let mut names = self.names.clone();
+        for name in transfer::MARKERS {
+            self.traits.insert(
+                name.into(),
+                Interface {
+                    intrinsic: true,
+                    public: true,
+                    items: HashSet::new(),
+                    methods: HashMap::new(),
+                },
+            );
+        }
         for t in &program.traits {
             unique(&mut names, &t.name)?;
             let generics = [TypeParam {
@@ -1027,14 +1080,18 @@ impl<'a> Globals<'a> {
                 methods.insert(
                     m.name.text.clone(),
                     Requirement {
-                        signature: Ty::Function(args[1..].to_vec(), Box::new(result)),
-                        effects: m.effects.clone(),
+                        signature: Ty::Function(
+                            args[1..].to_vec(),
+                            Box::new(result),
+                            m.effects.clone(),
+                        ),
                     },
                 );
             }
             self.traits.insert(
                 t.name.text.clone(),
                 Interface {
+                    intrinsic: false,
                     items,
                     public: t.name.public,
                     methods,
@@ -1067,6 +1124,12 @@ impl<'a> Globals<'a> {
                 ));
             }
             let interface = if let Some(n) = &i.interface {
+                if self.intrinsic(&n.text) {
+                    return Err(trait_error(
+                        n,
+                        "Send and Sync are derived from fields and cannot be implemented explicitly",
+                    ));
+                }
                 let t = self.traits.get(&n.text).ok_or_else(|| unknown(n))?;
                 if self
                     .implemented
@@ -1153,9 +1216,7 @@ impl<'a> Globals<'a> {
                     let req = t.methods.get(name).ok_or_else(|| {
                         trait_error(&m.name, format!("method '{name}' is not declared in trait"))
                     })?;
-                    if sig.method_type() != req.for_receiver(&receiver, Some(&items))
-                        || m.effects != req.effects
-                    {
+                    if !sig.matches_requirement(req.for_receiver(&receiver, Some(&items))) {
                         return Err(trait_error(
                             &m.name,
                             format!("method '{name}' must match the trait signature and effects"),

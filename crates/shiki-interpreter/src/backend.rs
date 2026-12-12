@@ -36,6 +36,13 @@ impl Checked<'_> {
     }
 
     fn require_sync(&self) -> Fallible<()> {
+        if let Some(span) = self.generator_or_defer {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                span,
+                "generators and defer require the interpreter",
+            ));
+        }
         if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -372,7 +379,8 @@ impl Lower<'_> {
                     _ if let Some(runtime) = crate::standard::runtime(id) => {
                         format!("must(standard::{runtime}::call({id:?},&{args},{s:?}))")
                     }
-                    "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
+                    "Console.capture" | "Console.handle" => format!("with_console({args},d,{s:?})"),
+                    "print" | "println" => format!("echo({args},{},d,{s:?})", id == "println"),
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }

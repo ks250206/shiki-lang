@@ -2,7 +2,7 @@
 
 **English** · [日本語](README.ja.md)
 
-[Official guide in Japanese](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code and setup](https://ks250206.github.io/shiki-lang/guide/tools/)
+[Official guide in Japanese](https://ks250206.github.io/shiki-lang/) · [Why Shiki? (Japanese)](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [Notebook](https://ks250206.github.io/shiki-lang/playground/?example=notebook) · [VS Code and setup](https://ks250206.github.io/shiki-lang/guide/tools/)
 
 **Express. Compose. Compute. Prove.**
 
@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.32.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.36.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -176,7 +176,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Proof kernel](crates/shiki-cli/tests/kernel.rs) | `supported` | Dependent Nat equality, Vector and Fin indexing, tactics, axiom tracking, replay and erasure | Check dependent substitution and reject forged certificates |
 | [Model checking](crates/shiki-cli/tests/kernel.rs) | `supported` | Finite reachability, deadlocks and universal AG, AF and AGAF with counterexample paths | Compare three-state graphs with a fixed-point oracle |
 | [Developer assistance](crates/shiki-cli/tests/assist.rs) | `supported` | Typed holes, multi-file patch previews, MCP, references and completions | Reject stale modules, invalid edits and ill-typed linked candidates |
-| [Notebook](crates/shiki-cli/tests/assist.rs) | `supported` | Function cells, imported module snapshots and per-update Console approvals | Recompute dependents of changed imports and reuse unrelated cells |
+| [Notebook](docs/scripts/runner.test.mjs) | `supported` | CLI and Playground cells, dependency caching, plots and per-update Console approval | Recompute dependent cells, reuse unchanged values and clear approvals |
 | [AI](crates/shiki-interpreter/tests/ai.rs) | `supported` | Local chat and schema-constrained typed data with separate response validation | Check structured responses, duplicate keys and invalid types |
 | [Async](crates/shiki-interpreter/tests/async.rs) | `supported` | Native interpreter await, scoped pairs, groups of 2–32 tasks, deadlines and cooperative cancellation | Check ordered results and cancellation on timeout and task failure |
 | [Host](crates/shiki-interpreter/tests/async.rs) | `supported` | Explicit policies for input, files, networking, typed JSON-RPC and SQLite results, processes, C and scalar WIT | Validate RPC payloads, SQL column names, types and access denial |
@@ -195,11 +195,11 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [AI inference](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 Greedy tokenizer, safetensors, single-head causal attention and CPU inference | Check attention and predictions, reject invalid weights |
 | [Strict verification](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 Strict verification of the pure subset, replayable Z3 queries, matrix proofs and IEEE binary64 | Verify counterexamples, axis substitution and tampered certificates |
 | [Developer tools](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 Lint, API docs, bench, debug, parser fuzzing, explain, update and LSP queries | Test CLI reports, stepping, lock updates and editor operations |
-| [Control extensions](SPECIFICATION.md) | `planned` | §2 Generators, yield and defer | Specify unwinding and cleanup order |
-| [Metaprogramming](SPECIFICATION.md) | `planned` | §2 Compile-time evaluation and macros | Bound expansion and isolate compile-time effects |
+| [Control extensions](crates/shiki-interpreter/tests/generator.rs) | `supported` | v1.34 Pure resumable generators, yield and block-scoped defer in the interpreter | Exercise resumption, early exit, traps and cancellation cleanup |
+| [Metaprogramming](crates/shiki-interpreter/tests/comptime.rs) | `supported` | v1.35 Bounded Int and Bool comptime expressions and typed file-local AST macros | Check hygiene, single evaluation, overflow and expansion limits |
 | [Tracing GC](SPECIFICATION.md) | `planned` | §5 Managed cycles across runtime and FFI | Specify roots, pinning and reclamation |
-| [Effect handlers](SPECIFICATION.md) | `planned` | §6 Polymorphic effects and handlers | Specify inference and handler scope |
-| [Thread safety](SPECIFICATION.md) | `planned` | §6 Send and Sync constraints | Check transfer and sharing across threads |
+| [Effect handlers](crates/shiki-interpreter/tests/effects.rs) | `supported` | v1.36 Rank-one callback rows and scoped Console capture and write handlers | Check inferred effects, nested forwarding and output limits |
+| [Thread safety](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Structural Send and Sync bounds for worker arguments and results | Check private fields, nested jobs, conditional bounds and affine moves |
 | [Extended proof models](SPECIFICATION.md) | `planned` | §7 Recursive ADTs, independent SMT certificates and Lean correspondence | Prove the translation and validate proof terms |
 | [BigFloat](SPECIFICATION.md) | `planned` | §8 Explicit precision and rounding modes | Verify results against a high-precision reference |
 | [Signal data](SPECIFICATION.md) | `planned` | §8 Sample times, missing values and HDF5 | Specify alignment and format compatibility |

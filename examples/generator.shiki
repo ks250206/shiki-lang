@@ -1,0 +1,14 @@
+generator fn squares() -> Iterator[Int] {
+  let mut n = 1
+  while true {
+    yield n * n
+    n += 1
+  }
+}
+
+fn main() effects { Console } {
+  defer { println("done") }
+  let series = squares()
+  println(series.take(5).collect())
+  println(series.first())
+}

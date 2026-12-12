@@ -14,6 +14,9 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('precision')}, 'None\n255\n[2, 4]\n'],
     [{[main]: source('standard')}, 'Ok(01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a)\n'],
     [{[main]: source('exact')}, 'Ok(340282366920938463463374607431768211456 0.333333 6.65)\n'],
+    [{[main]: source('generator')}, '[1, 4, 9, 16, 25]\nSome(1)\ndone\n'],
+    [{[main]: source('comptime')}, '40\n12\n9\n'],
+    [{[main]: source('effects')}, 'step 40\nstep 41\n42\n'],
     [{[main]: source('type_system')}, '[7, 16]\n[2, 1]\n'],
     [{[main]: source('ndarray')}, '[-1, 3]\n[3, 2]\n[13, 26, 12, 25, 11, 24]\n'],
     [{[main]: source('dataframe')}, '[Some(海), Some(山)]\n[Some(15), None]\n'],
@@ -225,4 +228,69 @@ test('the first guide example rejects addition across dimensions', async () => {
   const result = await execute(module, {[main]: text}, 'check')
   assert.equal(result.code, 1)
   assert.match(result.stderr, /Volt|Ampere|dimension/)
+})
+
+test('Why Shiki distinguishes dimension errors from a failing precondition', async () => {
+  const text = source('resistance')
+  const run = (input, command) => execute(module, {[main]: input}, command)
+  assert.deepEqual(await run(text, 'run'), {code: 0, stdout: '2.5 Ohm\n', stderr: ''})
+  const swapped = text.replace('resistance(v, i)', 'resistance(i, v)')
+  assert.match((await run(swapped, 'check')).stderr, /SHK-T001.*Volt.*Ampere/)
+  const zero = text.replace('Ampere](2.0)', 'Ampere](0.0)')
+  assert.equal((await run(zero, 'check')).code, 0)
+  assert.match((await run(zero, 'run')).stderr, /SHK-R004/)
+})
+
+test('Notebook reuses pure cells, propagates edits and scopes approval to one update', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const update = await createNotebook(module)
+  const book = {[main]: source('notebook') + '\nfn next() effects { Console } { show() }'}
+  const run = async (...names) => {
+    const response = await update(book, names)
+    assert.equal(response.code, 0, response.stderr)
+    return Object.fromEntries(response.cells.map(c => [c.name,c]))
+  }
+  const first = await run()
+  assert.equal(first.answer.value, '42')
+  assert.deepEqual(first.answer.dependencies, ['base'])
+  assert.equal(first.show.status, 'approval_required')
+  assert.equal(first.next.status, 'blocked')
+  assert.equal(first.next.requiresApproval, true)
+  const approved = await run('show', 'next')
+  assert.equal(approved.answer.status, 'cached')
+  assert.equal(approved.show.stdout, '42\n')
+  assert.equal(approved.next.status, 'computed')
+  book[main] = book[main].replace('20','21')
+  const edited = await run()
+  assert.equal(edited.answer.status, 'computed')
+  assert.equal(edited.answer.value, '44')
+  assert.equal(edited.unrelated.status, 'cached')
+  assert.equal(edited.show.status, 'approval_required')
+  assert.equal(edited.show.stdout, '')
+  assert.match((await update({[main]:'fn x() -> Int { x() }'})).stderr, /cyclic/)
+  assert.equal((await run()).answer.status, 'cached')
+  assert.equal((await (await createNotebook(module))(book)).cells[0].status, 'computed')
+  await assert.rejects(update({[main]:'あ'.repeat(22000)}), /64 KiB/)
+})
+
+test('Notebook tracks module edits and supports interactive figures', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const {readPlot} = await import('../../crates/shiki-cli/src/plot.mjs')
+  const update = await createNotebook(module)
+  const files = {[main]:'import math.values as m\nfn x() -> Int { m.value() }',
+    'math/values.shiki':'pub fn value() -> Int { 4 }'}
+  assert.equal((await update(files)).cells[0].value, '4')
+  assert.equal((await update(files)).cells[0].status, 'cached')
+  files['math/values.shiki'] = 'pub fn value() -> Int { 8 }'
+  assert.equal((await update(files)).cells[0].value, '8')
+  const plot = await update({[main]: source('plot/notebook')})
+  assert.equal(readPlot(plot.cells[0].value).title, '測定値の分布')
+})
+
+test('Notebook includes compile-time definitions in the cache key', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const update = await createNotebook(module)
+  const text = 'macro value(n: Int) -> Int { n + 3 }\nfn x() -> Int { comptime { value!(2) } }'
+  assert.equal((await update({[main]: text})).cells[0].value, '5')
+  assert.equal((await update({[main]: text.replace('+ 3', '+ 8')})).cells[0].value, '10')
 })

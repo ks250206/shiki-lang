@@ -1,3 +1,4 @@
+mod effects;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -5,6 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct Checked<'a> {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) runtime: std::collections::BTreeSet<&'static str>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) generator_or_defer: Option<Span>,
     pub proofs: Vec<crate::kernel::Judgment>,
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
@@ -191,6 +194,7 @@ fn infer_program<'a>(
     let proofs = crate::kernel::verify(program, None)?;
     let mut globals = Globals::collect(program, layout)?;
     let mut runtime = std::collections::BTreeSet::new();
+    let mut generator_or_defer = None;
     let mut codecs = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
@@ -208,7 +212,11 @@ fn infer_program<'a>(
         let f = sig.function;
         types.insert(
             f.name.span,
-            Ty::Function(sig.params.clone(), Box::new(sig.result.clone())),
+            Ty::Function(
+                sig.params.clone(),
+                Box::new(sig.result.clone()),
+                f.effects.clone(),
+            ),
         );
         definitions.insert(f.name.span, f.name.span);
         let mut body = |recovery: &Recovery, holes: &mut Vec<Hole>| -> Fallible<()> {
@@ -223,12 +231,15 @@ fn infer_program<'a>(
                 captures: &mut captures,
                 comparisons: vec![],
                 numeric_operands: vec![],
+                transfers: vec![],
                 runtime: &mut runtime,
                 codecs: vec![],
                 keys: vec![],
                 holes: vec![],
-                effects: &f.effects,
+                effects: f.effects.clone(),
                 asynchronous: f.asynchronous,
+                generator_or_defer: &mut generator_or_defer,
+                deferred: false,
                 contract: true,
                 in_loop: false,
                 moved: HashSet::new(),
@@ -257,7 +268,37 @@ fn infer_program<'a>(
             }
             checker.locals.pop();
             checker.contract = f.name.text.ends_with("@try_from");
-            checker.expect(&f.body, &sig.result)?;
+            if f.generator {
+                checker.generator_or_defer.get_or_insert(f.name.span);
+                let Ty::Iterator(item) = &sig.result else {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        f.name.span,
+                        "generator fn must declare an Iterator[T] result",
+                    ));
+                };
+                if !f.effects.is_empty() {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        f.name.span,
+                        "reusable generators must be pure",
+                    ));
+                }
+                if f.decreases.is_some() || matches!(f.name.text.as_str(), "main" | "@::main") {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        f.name.span,
+                        "generators cannot be main or declare function decreases",
+                    ));
+                }
+                for ((n, _), ty) in f.params.iter().zip(&sig.params) {
+                    globals.copyable(ty, n.span, "generator arguments must be reusable")?;
+                }
+                checker.result = Ty::Unit;
+                checker.expect_flow(&f.body, &Ty::Unit, Some(item))?;
+            } else {
+                checker.expect(&f.body, &sig.result)?;
+            }
             checker.inf.solve_items(&globals)?;
             for (param, span) in &checker.inf.constants {
                 if !matches!(checker.inf.resolve(param), Ty::Nat(_) | Ty::ConstParam(_)) {
@@ -277,6 +318,23 @@ fn infer_program<'a>(
                         *span,
                         format!("{ty} does not implement {}", display_name(bound)),
                     ));
+                }
+            }
+            // Worker safety is intrinsic even if a source trait shadows Send or Sync.
+            for (span, raw, argument) in checker.transfers {
+                let ty = checker.inf.resolve(&raw);
+                let shared = argument && !globals.is_affine(&ty);
+                for marker in ["Send", "Sync"]
+                    .into_iter()
+                    .take(if shared { 2 } else { 1 })
+                {
+                    if !globals.transfer(&ty, marker, &f.bounds) {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            span,
+                            format!("{ty} does not implement {marker}"),
+                        ));
+                    }
                 }
             }
             for (span, operand) in checker.numeric_operands {
@@ -344,6 +402,8 @@ fn infer_program<'a>(
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
+        #[cfg(not(target_family = "wasm"))]
+        generator_or_defer,
         proofs,
         globals,
         program,
@@ -365,12 +425,15 @@ struct Checker<'a> {
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
     numeric_operands: Vec<(Span, Ty)>,
+    transfers: Vec<(Span, Ty, bool)>,
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     codecs: Vec<(Span, Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
-    effects: &'a Effects,
+    effects: EffectRow,
     asynchronous: bool,
+    generator_or_defer: &'a mut Option<Span>,
+    deferred: bool,
     contract: bool,
     in_loop: bool,
     // Declaration spans, not names: shadowing creates a new binding.
@@ -471,7 +534,11 @@ impl Checker<'_> {
     }
 
     fn expect(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
-        let actual = self.expr(expr)?;
+        self.expect_flow(expr, expected, None)
+    }
+
+    fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
+        let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
             self.inf.unify(expected, &actual, expr.span)?;
         }
@@ -488,7 +555,12 @@ impl Checker<'_> {
         Ok(self.inf.resolve(&a))
     }
 
-    fn block(&mut self, statements: &[Statement], tail: Option<&Expr>) -> Fallible<Ty> {
+    fn block(
+        &mut self,
+        statements: &[Statement],
+        tail: Option<&Expr>,
+        item: Option<&Ty>,
+    ) -> Fallible<Ty> {
         self.locals.push(HashMap::new());
         let mut diverges = false;
         for stmt in statements {
@@ -559,12 +631,12 @@ impl Checker<'_> {
                     if diverges { Ty::Never } else { actual }
                 }
                 Statement::Assert(e) => self.expect(e, &Ty::Bool)?,
-                Statement::Discard(e) => self.expr(e)?,
+                Statement::Discard(e) => self.flow_expr(e, item)?,
             };
             diverges |= ty == Ty::Never;
         }
         let result = if let Some(t) = tail {
-            self.expr(t)?
+            self.flow_expr(t, item)?
         } else {
             Ty::Unit
         };
@@ -585,7 +657,7 @@ impl Checker<'_> {
     }
 
     fn require(&self, effect: &str, span: Span) -> Fallible<()> {
-        if self.contract || !self.closures.is_empty() || !self.effects.contains(effect) {
+        if self.contract || !self.effects.labels.contains(effect) {
             return Err(Diagnostic::new(
                 "SHK-E001",
                 span,
@@ -595,7 +667,32 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Tasks are affine by construction. Only these three sites can consume a call.
+    // Only join/select hand prepared arguments to worker threads. A direct
+    // await, timeout or permit alone runs in the calling VM.
+    fn worker(&mut self, expr: &Expr) -> Fallible<Ty> {
+        let guarded = matches!(&expr.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
+        let result = self.task(expr, guarded)?;
+        let mut call = expr;
+        loop {
+            let ExprKind::Call(name, args) = &call.kind else {
+                unreachable!("checked task");
+            };
+            if matches!(name.text.as_str(), "Mutex.with" | "Semaphore.with") {
+                // The gate is statically a synchronized resource. Inspect
+                // the guarded job itself, not the unevaluated task wrapper.
+                call = &args[1];
+                continue;
+            }
+            for arg in args {
+                self.transfers
+                    .push((arg.span, self.types[&arg.span].clone(), true));
+            }
+            break;
+        }
+        self.transfers.push((expr.span, result.clone(), false));
+        Ok(result)
+    }
+
     fn task(&mut self, expr: &Expr, group: bool) -> Fallible<Ty> {
         use Ty::{Int, String as Str};
         let expected = || Diagnostic::new("SHK-E002", expr.span, "expected a direct async call");
@@ -610,12 +707,9 @@ impl Checker<'_> {
             if !sig.function.asynchronous {
                 return Err(expected());
             }
-            for effect in &sig.function.effects {
-                self.require(effect, n.span)?;
-            }
             self.definitions.insert(n.span, sig.function.name.span);
             let ty = self.instantiate_call(n, sig)?;
-            return self.apply(n, ty, args);
+            return self.apply_declared(n, ty, args);
         }
         if !n.type_args.is_empty() {
             return Err(Diagnostic::new(
@@ -634,15 +728,19 @@ impl Checker<'_> {
                         format!("{} expects 2 to {MAX_TASKS} tasks", n.text),
                     ));
                 }
-                let guarded = |e: &Expr| matches!(&e.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
-                let mut t = self.task(&args[0], guarded(&args[0]))?;
+                let mut t = self.worker(&args[0])?;
                 for arg in &args[1..] {
-                    let next = self.task(arg, guarded(arg))?;
+                    let next = self.worker(arg)?;
                     t = self.join(t, next, arg.span)?;
                 }
                 return Ok(if n.text == "Task.select" {
                     Ty::Named(TUPLE.into(), vec![Int, t])
                 } else {
+                    self.inf.copy_required.push((
+                        t.clone(),
+                        n.span,
+                        "Task.join collects reusable results",
+                    ));
                     Ty::Array(Box::new(t))
                 });
             }
@@ -708,7 +806,7 @@ impl Checker<'_> {
             "Https.get" => ("Network", vec![Str, Str, Str], Str),
             "Http.serve_once" => (
                 "Network",
-                vec![Str, Ty::Function(vec![Str, Str, Str], Box::new(Str))],
+                vec![Str, Ty::pure_fn(vec![Str, Str, Str], Box::new(Str))],
                 Ty::Unit,
             ),
             "Tcp.connect" => ("Network", vec![Str], Ty::Resource("TcpStream")),
@@ -736,7 +834,7 @@ impl Checker<'_> {
             _ => return Err(expected()),
         };
         self.require(effect, n.span)?;
-        self.apply(n, Ty::Function(params, Box::new(fallible(result))), args)
+        self.apply(n, Ty::pure_fn(params, Box::new(fallible(result))), args)
     }
 
     fn instantiate_call(&mut self, name: &Callee, sig: &Signature<'_>) -> Fallible<Ty> {
@@ -774,11 +872,14 @@ impl Checker<'_> {
         if let Some((ty, _)) = local {
             return self.apply(name, ty, args);
         }
+        if matches!(name.text.as_str(), "Console.capture" | "Console.handle") {
+            return self.console_handler(name, args);
+        }
         if let Some((params, output)) = crate::standard::signature(&name.text) {
             self.runtime
                 .insert(crate::standard::runtime(&name.text).unwrap());
             let result = Ty::Result(Box::new(output), Box::new(Ty::String));
-            return self.apply(name, Ty::Function(params, Box::new(result)), args);
+            return self.apply(name, Ty::pure_fn(params, Box::new(result)), args);
         }
         let structured = crate::standard::is_format(&name.text);
         if structured
@@ -834,17 +935,12 @@ impl Checker<'_> {
         if print {
             self.require("Console", name.span)?;
         }
-        if let Some(sig) = sig {
-            if sig.function.asynchronous {
-                return Err(Diagnostic::new(
-                    "SHK-E002",
-                    name.span,
-                    "consume async calls directly with await or a scoped task operation",
-                ));
-            }
-            for effect in &sig.function.effects {
-                self.require(effect, name.span)?;
-            }
+        if sig.is_some_and(|sig| sig.function.asynchronous) {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                name.span,
+                "consume async calls directly with await or a scoped task operation",
+            ));
         }
         if print {
             arity(name, 1, args.len())?;
@@ -860,28 +956,9 @@ impl Checker<'_> {
         } else {
             let (result, params) = self.globals.constructor(name, &mut self.inf, args.len())?;
             self.globals.check_constructor(&result, name.span)?;
-            Ty::Function(params, Box::new(result))
+            Ty::pure_fn(params, Box::new(result))
         };
-        self.apply(name, ty, args)
-    }
-
-    fn apply(&mut self, name: &Name, ty: Ty, args: &[Expr]) -> Fallible<Ty> {
-        let Ty::Function(params, result) = ty else {
-            return Err(Diagnostic::new(
-                "SHK-T001",
-                name.span,
-                format!("{ty} is not callable"),
-            ));
-        };
-        arity(name, params.len(), args.len())?;
-        let mut diverges = false;
-        for (arg, param) in args.iter().zip(params) {
-            diverges |= self.expect(arg, &param)? == Ty::Never;
-        }
-        self.inf.solve_items(self.globals)?;
-        let result = self.inf.resolve(&result);
-        result.check_shapes(name.span)?;
-        Ok(if diverges { Ty::Never } else { result })
+        self.apply_declared(name, ty, args)
     }
 
     fn field_type(&self, owner: &Ty, field: &Name) -> Fallible<Ty> {
@@ -903,7 +980,7 @@ impl Checker<'_> {
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
-        use Ty::{Array, Function, Int};
+        use Ty::{Array, Int};
         let ty = self.expr(base)?;
         let method = match &ty {
             Ty::Named(record, _) => {
@@ -923,13 +1000,13 @@ impl Checker<'_> {
                     self.definitions.insert(name.span, sig.function.name.span);
                     // Instantiate the impl once per call and constrain all of
                     // its parameters by the receiver, including phantom types.
-                    let Ty::Function(mut params, result) =
+                    let Ty::Function(mut params, result, row) =
                         sig.instantiate(&mut self.inf, name.span, &[])
                     else {
                         unreachable!()
                     };
                     self.inf.unify(&params.remove(0), &ty, base.span)?;
-                    Some((Ty::Function(params, result), &sig.function.effects))
+                    Some(Ty::Function(params, result, row))
                 } else {
                     None
                 }
@@ -948,15 +1025,12 @@ impl Checker<'_> {
                         format!("ambiguous method '{}' in trait bounds", name.text),
                     ));
                 }
-                first.map(|req| (req.for_receiver(&ty, None), &req.effects))
+                first.map(|req| req.for_receiver(&ty, None))
             }
             _ => None,
         };
-        if let Some((signature, effects)) = method {
-            for effect in effects {
-                self.require(effect, name.span)?;
-            }
-            return self.apply(name, signature, args);
+        if let Some(signature) = method {
+            return self.apply_declared(name, signature, args);
         }
         // A dotted call on a record applies the value stored in the field.
         if let Ty::Named(record, _) = &ty
@@ -1041,10 +1115,18 @@ impl Checker<'_> {
                 return self.apply(name, signature, args);
             }
         };
-        self.apply(name, Function(params, Box::new(result)), args)
+        self.apply(name, Ty::pure_fn(params, Box::new(result)), args)
     }
 
     fn closure(&mut self, span: Span, c: &Closure) -> Fallible<Ty> {
+        // A closure may forward the enclosing variable, never bind a new one.
+        if c.effects.tail.is_some() && c.effects.tail != self.effects.tail {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                span,
+                "closure uses an unbound effect row",
+            ));
+        }
         self.closures.push((span, self.locals.len()));
         self.locals.push(HashMap::new());
         let mut names = HashSet::new();
@@ -1063,14 +1145,24 @@ impl Checker<'_> {
 
         let contract = std::mem::replace(&mut self.contract, false);
         let outer_loop = std::mem::take(&mut self.in_loop);
+        let deferred = std::mem::take(&mut self.deferred);
+        let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
+        let outer_async = std::mem::take(&mut self.asynchronous);
         self.expect(&c.body, &expected)?;
+        self.asynchronous = outer_async;
+        self.effects = outer_effects;
+        self.deferred = deferred;
         self.in_loop = outer_loop;
         self.result = result;
 
         self.contract = contract;
         self.locals.pop();
         self.closures.pop();
-        Ok(Ty::Function(params, Box::new(self.inf.resolve(&expected))))
+        Ok(Ty::Function(
+            params,
+            Box::new(self.inf.resolve(&expected)),
+            c.effects.clone(),
+        ))
     }
 
     fn pattern(&mut self, pat: &Pattern, ty: &Ty, names: &mut HashSet<String>) -> Fallible<()> {
@@ -1158,10 +1250,16 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, expr: &Expr) -> Fallible<Ty> {
-        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.infer(expr))
+        self.flow_expr(expr, None)
     }
 
-    fn infer(&mut self, expr: &Expr) -> Fallible<Ty> {
+    // Only statement positions have a resumable continuation. Operands,
+    // guards, initializers, contracts and nested closures use expr() above.
+    fn flow_expr(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.infer(expr, item))
+    }
+
+    fn infer(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
         use ExprKind::*;
         let span = expr.span;
         let ty = match &expr.kind {
@@ -1212,11 +1310,11 @@ impl Checker<'_> {
             Var(n) => match self.lookup(n)? {
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
-                    if !sig.function.effects.is_empty() {
+                    if sig.function.asynchronous || sig.function.effects.tail.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-E001",
                             n.span,
-                            "expected a pure function, found an effectful function",
+                            "async and effect-polymorphic functions require direct calls",
                         ));
                     }
                     self.definitions.insert(n.span, sig.function.name.span);
@@ -1339,6 +1437,32 @@ impl Checker<'_> {
                 let ty = self.expr(base)?;
                 self.field_type(&ty, field)?
             }
+            Unary(op, v) if op == "yield" => {
+                let Some(expected) = item else {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        span,
+                        "yield requires a statement in a generator body",
+                    ));
+                };
+                if self.expect(v, expected)? == Ty::Never {
+                    Ty::Never
+                } else {
+                    Ty::Unit
+                }
+            }
+            Unary(op, v) if op == "defer" => {
+                if self.contract {
+                    return Err(Diagnostic::new("SHK-T005", span, "defer in contract"));
+                }
+                self.generator_or_defer.get_or_insert(span);
+                let outer_loop = std::mem::take(&mut self.in_loop);
+                let deferred = std::mem::replace(&mut self.deferred, true);
+                self.expect(v, &Ty::Unit)?;
+                self.deferred = deferred;
+                self.in_loop = outer_loop;
+                Ty::Unit
+            }
             Unary(op, v) if op == "await" => {
                 if !self.asynchronous {
                     return Err(Diagnostic::new(
@@ -1367,14 +1491,14 @@ impl Checker<'_> {
                 t
             }
             Binary(op, l, r) => self.binary(op, l, r)?,
-            Block(stmts, tail) => self.block(stmts, tail.as_deref())?,
+            Block(stmts, tail) => self.block(stmts, tail.as_deref(), item)?,
             If(cond, yes, no) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 let before = self.moved.clone();
-                let a = self.expr(yes)?;
+                let a = self.flow_expr(yes, item)?;
                 let yes_moves = std::mem::replace(&mut self.moved, before.clone());
                 let (b, site) = if let Some(no) = no {
-                    (self.expr(no)?, no.span)
+                    (self.flow_expr(no, item)?, no.span)
                 } else {
                     (Ty::Unit, yes.span)
                 };
@@ -1415,7 +1539,7 @@ impl Checker<'_> {
                 coverage::irrefutable(self.globals, pattern)?;
                 self.loop_spec(spec)?;
                 let outer_loop = std::mem::replace(&mut self.in_loop, true);
-                self.expect(body, &Ty::Unit)?;
+                self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
                 self.in_loop = outer_loop;
                 self.locals.pop();
@@ -1430,7 +1554,7 @@ impl Checker<'_> {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.loop_spec(spec)?;
                 let outer_loop = std::mem::replace(&mut self.in_loop, true);
-                self.expect(body, &Ty::Unit)?;
+                self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
                 self.in_loop = outer_loop;
                 if cond_ty == Ty::Never {
@@ -1454,7 +1578,7 @@ impl Checker<'_> {
                         self.expect(g, &Ty::Bool)?;
                         self.repeat_base = previous;
                     }
-                    let body = self.expr(&arm.body)?;
+                    let body = self.flow_expr(&arm.body, item)?;
                     if body != Ty::Never {
                         after.extend(self.moved.drain());
                     }
@@ -1464,6 +1588,13 @@ impl Checker<'_> {
                 self.moved = after;
                 coverage::check(self.globals, arms, span)?;
                 if ty == Ty::Never { Ty::Never } else { result }
+            }
+            Try(_) | Return(_) if self.deferred => {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    span,
+                    "cannot return or propagate from defer",
+                ));
             }
             Try(value) => {
                 let t = self.expr(value)?;

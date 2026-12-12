@@ -78,7 +78,7 @@ fn exports<'a>(program: &'a Program, checked: &'a Checked<'_>) -> Fallible<Vec<E
         if !f.name.public || f.name.span.file != 0 || f.test {
             continue;
         }
-        let Some(Ty::Function(params, result)) = checked.type_at(f.name.span) else {
+        let Some(Ty::Function(params, result, _)) = checked.type_at(f.name.span) else {
             return Err(unsupported(
                 f.name.span,
                 "missing checked function signature",

@@ -1,0 +1,11 @@
+fn resistance(voltage: Quantity[F64, Volt], current: Quantity[F64, Ampere]) -> Quantity[F64, Ohm]
+  requires current.value() != 0.0
+{
+  voltage / current
+}
+
+fn main() effects { Console } {
+  let v = Quantity[F64, Volt](5.0)
+  let i = Quantity[F64, Ampere](2.0)
+  println(resistance(v, i))
+}

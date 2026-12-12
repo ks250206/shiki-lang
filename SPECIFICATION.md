@@ -234,7 +234,7 @@ struct Point[T] {
 
 v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを生成する。`insert` と `remove` は更新後の値を返す。キーは `Int`、`Bool`、`Char`、`String` に限定する。`for` は一度だけ評価した配列、集合、辞書のキー、イテレータを順に走査する。整数範囲 `a..<b` と `a..=b` は、それぞれ上端を除外、包含する `Iterator[Int]` である。詳細は [ADR 0004](specification/0004-collections-packages.md) に従う。
 
-Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械への脱糖を後期に提供。無限ストリームの collect は利用者が有限性を管理する。
+Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械で遅延走査を行う（0048）。無限ストリームの collect は利用者が有限性を管理する。
 
 ## 4. 関数・データ・モジュール
 
@@ -266,7 +266,7 @@ fn main() effects { Console } {
 - メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型、既定実装を段階導入する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
 - import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
-- コンパイル時評価 `comptime`（後期）は純粋・停止性制限付き。型付き・衛生的マクロは AST と型情報の公式 API を使用し、名前捕捉や arbitrary IO を既定禁止。マクロ展開元の source span を追跡する。文字列置換マクロは採用しない。
+- コンパイル時評価 `comptime`（0049）は純粋・停止性制限付き。型付き・衛生的マクロは AST と型情報の公式 API を使用し、名前捕捉や arbitrary IO を既定禁止。マクロ展開元の source span を追跡する。文字列置換マクロは採用しない。
 
 ## 5. 実行意味論とメモリ
 
@@ -291,7 +291,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 
 実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
 
-決定論的リソース管理には `using`/ `defer`（構文確定後）またはスコープ付き API を用いる。解放は正常終了・エラー伝播・キャンセルで実行する。二重 close/use-after-close を防ぐため、リソースに限定してアフィン型（消費は高々一度）を使う。GC と型によるリソース管理は共存する。
+決定論的リソース管理には `using`/ `defer`（0048）またはスコープ付き API を用いる。解放は正常終了・エラー伝播・キャンセルで実行する。二重 close/use-after-close を防ぐため、リソースに限定してアフィン型（消費は高々一度）を使う。GC と型によるリソース管理は共存する。
 
 ### 5.3 数値 failure
 
@@ -778,7 +778,7 @@ v0.1 の最初の実装課題:
 
 ### 開発版で追加した実装範囲
 
-v1.19〜1.32 の項目は二つの開発版にまとめた。テストする具体的な型・実行環境・制限は次の設計記録と[対応表](README.ja.md#対応状況)で定める。
+v1.19 以降の機能は、関連する項目をまとめて開発版に収録する。テストする具体的な型・実行環境・制限は次の設計記録と[対応表](README.ja.md#対応状況)で定める。
 
 | 項目 | 設計記録 |
 | --- | --- |
@@ -790,6 +790,10 @@ v1.19〜1.32 の項目は二つの開発版にまとめた。テストする具�
 | v1.27・1.28・1.30 | [動的配列、データフレームと推論](specification/0044-data-science.md) |
 | v1.31 | [厳格な検証と証明書](specification/0045-proof.md) |
 | v1.32 | [開発環境](specification/0046-developer.md) |
+| v1.33 | [スレッド間の移動と共有](specification/0047-transfer.md) |
+| v1.34 | [ジェネレーターと後始末](specification/0048-generators.md) |
+| v1.35 | [コンパイル時評価と型付きマクロ](specification/0049-comptime.md) |
+| v1.36 | [多相エフェクトとハンドラー](specification/0050-effects.md) |
 
 ## 15. 保留事項
 
@@ -798,9 +802,9 @@ v1.19〜1.32 の項目は二つの開発版にまとめた。テストする具�
 | 項目 | 既定案 / 残る論点 |
 | --- | --- |
 | Wave | Array に統合、時系列メタデータが必要なら Signal/TimeSeries。元の Wave 定義の確認 |
-| 完全文法 | newline/semicolon、generic call vs index、struct literal vs block、generator/comptime/macro/proof 構文、Unicode 規則 |
+| 完全文法 | newline/semicolon、generic call vs index、struct literal vs block、各出力先での generator と proof の対応、Unicode 規則 |
 | 型理論 | dependent calculus の表現力、型推論の決定性、const generic の制限 |
-| Effect | row inference、algebraic handlers の採否、polymorphism、capability granularity |
+| Effect | 高階の行多相、利用者定義の演算と継続、権限の粒度 |
 | GC | tracing/RC 混合、世代/並行方式、FFI pinning、WasmGC と linear memory |
 | Resource | affine/linear type の具体的構文、using/defer、MutableView の排他規則 |
 | 検証 | proof kernel の calculus、solver 証明書形式、信頼 policy、floating-point verification、temporal logic |

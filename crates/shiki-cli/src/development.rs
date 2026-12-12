@@ -104,6 +104,11 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-L001" | "SHK-L002" => "Check literal ranges, delimiters and escape sequences.",
         "SHK-F001" => "The formatter could not preserve the token stream. Check the syntax.",
         "SHK-P001" => "Check delimiters, separators and the syntax of the enclosing declaration.",
+        "SHK-C001" => "Use closed, pure Int or Bool expressions and immutable local bindings.",
+        "SHK-C002" => {
+            "Reduce the size or nesting of compile-time expressions and macro expansions."
+        }
+        "SHK-C003" => "Check compile-time division, shift counts and Int overflow.",
         "SHK-N001" => "Check the declaration, spelling, qualification and imports for the name.",
         "SHK-N002" => "Rename the duplicate declaration or binding.",
         "SHK-N004" => "Check the public visibility of the referenced item.",
@@ -284,7 +289,7 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
                     .join("\n")
             );
         }
-        items.push(json!({"name":name,"signature":signature,"type":ty,"effects":f.effects,"documentation":comments.join("\n"),
+        items.push(json!({"name":name,"signature":signature,"type":ty,"effects":f.effects.labels, "effectRow": f.effects.tail,"documentation":comments.join("\n"),
              "requires":f.requires.iter().map(expr).collect::<Vec<_>>(),"ensures":f.ensures.iter().map(expr).collect::<Vec<_>>(),
              "decreases":f.decreases.as_ref().map(expr),"status":"typed"}));
     }

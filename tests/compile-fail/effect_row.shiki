@@ -1,0 +1,4 @@
+// SHK-E001
+fn apply(f: fn() -> Unit effects { | e }) effects { | e } { f() }
+fn log() effects { Console } { println(1) }
+fn pure() { apply(log) }
