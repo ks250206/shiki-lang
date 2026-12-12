@@ -131,16 +131,35 @@ impl Machine {
   }
 
   pub fn reachable_states(self: Self) -> Array[String] {
-    let mut visited = [self.initial]
-    let mut seen = Set.new().insert(self.initial)
-    let mut q = Deque.new().push_back(self.initial)
-    while let Some((cur, rest)) = q.pop_front() {
-      q = rest
-      for t in self.transitions {
-        if t.from == cur && !seen.contains(t.to) {
-          seen = seen.insert(t.to)
-          visited = visited.push(t.to)
-          q = q.push_back(t.to)
+    let n = self.states.len()
+    let mut id_map: Map[String, Int] = Map.new()
+    for i in 0..<n { id_map = id_map.insert(self.states[i], i) }
+    let mut adj: Array[Array[Int]] = []
+    let mut seen: Array[Bool] = []
+    for _ in 0..<n {
+      adj = adj.push([])
+      seen = seen.push(false)
+    }
+    for t in self.transitions {
+      let u = id_map.get(t.from).unwrap_or(0)
+      let v = id_map.get(t.to).unwrap_or(0)
+      let mut row = adj[u]
+      row = row.push(v)
+      adj[u] = row
+    }
+    let start = id_map.get(self.initial).unwrap_or(0)
+    seen[start] = true
+    let mut q: Array[Int] = [start]
+    let mut visited: Array[String] = [self.initial]
+    let mut head = 0
+    while head < q.len() {
+      let cur = q[head]
+      head += 1
+      for nxt in adj[cur] {
+        if !seen[nxt] {
+          seen[nxt] = true
+          visited = visited.push(self.states[nxt])
+          q = q.push(nxt)
         }
       }
     }
@@ -148,19 +167,21 @@ impl Machine {
   }
 
   pub fn unreachable_states(self: Self) -> Array[String] {
-    let reach = self.reachable_states()
+    let reach_set = self.reachable_states().iter().to_sorted_set()
     let mut out: Array[String] = []
     for s in self.states {
-      if !reach.contains(s) { out = out.push(s) }
+      if !reach_set.contains(s) { out = out.push(s) }
     }
     out
   }
 
   // All states with no outgoing transitions (including unreachable ones).
   pub fn terminal_states(self: Self) -> Array[String] {
+    let mut has_out: Set[String] = Set.new()
+    for t in self.transitions { has_out = has_out.insert(t.from) }
     let mut out: Array[String] = []
     for s in self.states {
-      if self.available_events(s).is_empty() {
+      if !has_out.contains(s) {
         out = out.push(s)
       }
     }
@@ -170,9 +191,11 @@ impl Machine {
   // Reachable states with no outgoing transitions.
   pub fn deadlock_states(self: Self) -> Array[String] {
     let reach = self.reachable_states()
+    let mut has_out: Set[String] = Set.new()
+    for t in self.transitions { has_out = has_out.insert(t.from) }
     let mut out: Array[String] = []
     for s in reach {
-      if self.available_events(s).is_empty() {
+      if !has_out.contains(s) {
         out = out.push(s)
       }
     }
@@ -180,15 +203,19 @@ impl Machine {
   }
 
   pub fn to_mermaid(self: Self) -> String {
+    let mut id_map: Map[String, String] = Map.new()
     let mut lines = ["stateDiagram-v2"]
-    for s in self.states {
+    for i in 0..<self.states.len() {
+      let s = self.states[i]
+      let mid = "s" + i.to_string()
+      id_map = id_map.insert(s, mid)
       let safe = s.replace("\"", "'")
-      lines = lines.push("  state \"" + safe + "\" as " + mermaid_id(self.states, s))
+      lines = lines.push("  state \"" + safe + "\" as " + mid)
     }
-    lines = lines.push("  [*] --> " + mermaid_id(self.states, self.initial))
+    lines = lines.push("  [*] --> " + id_map.get(self.initial).unwrap_or("s0"))
     for t in self.transitions {
-      let from_id = mermaid_id(self.states, t.from)
-      let to_id = mermaid_id(self.states, t.to)
+      let from_id = id_map.get(t.from).unwrap_or("s0")
+      let to_id = id_map.get(t.to).unwrap_or("s0")
       let safe_ev = t.event.replace(":", " - ")
       lines = lines.push("  " + from_id + " --> " + to_id + ": " + safe_ev)
     }

@@ -1,0 +1,445 @@
+use serde_json::json;
+use shiki_interpreter::{Policy, check};
+use shiki_syntax::load;
+use std::io::ErrorKind;
+
+fn verify(source: &str) {
+    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let mut output = vec![];
+    let policy: Policy = serde_json::from_value(json!({})).unwrap();
+    check(&program)
+        .unwrap()
+        .run_with(&mut output, &policy)
+        .unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "");
+}
+
+#[test]
+fn in_place_mutations_preserve_snapshots_and_depth_limits() {
+    verify(
+        r#"
+fn main() {
+  // Map snapshot isolation across in-place insert and remove.
+  let mut m: Map[String, Int] = Map.new()
+  for i in 0..<80 { m = m.insert("k" + i.to_string(), i) }
+  let snap_m = m
+  m = m.insert("k0", 999)
+  m = m.remove("k1")
+  m = m.insert("k80", 80)
+  assert snap_m.len() == 80
+  assert snap_m.get("k0") == Some(0)
+  assert snap_m.get("k1") == Some(1)
+  assert snap_m.get("k80") == None
+  assert m.len() == 80
+  assert m.get("k0") == Some(999)
+  assert m.get("k1") == None
+  assert m.get("k80") == Some(80)
+
+  // Set snapshot isolation across in-place insert and remove.
+  let mut s: Set[Int] = Set.new()
+  for i in 0..<80 { s = s.insert(i) }
+  let snap_s = s
+  s = s.remove(0)
+  s = s.insert(100)
+  assert snap_s.contains(0)
+  assert !snap_s.contains(100)
+  assert !s.contains(0)
+  assert s.contains(100)
+
+  // String self-concatenation snapshot isolation.
+  let mut text = ""
+  for i in 0..<100 { text = text + "ab" }
+  let snap_text = text
+  text = text + "Z"
+  assert snap_text.len() == 200
+  assert text.len() == 201
+  assert snap_text != text
+
+  // Deque and BinaryHeap Braun tree CoW snapshot isolation.
+  let mut q: Deque[Int] = Deque.new()
+  for i in 0..<40 { q = q.push_back(i) }
+  for i in 0..<10 { q = q.push_front(-1 - i) }
+  let snap_q = q
+  q = q.push_back(999)
+  q = q.push_front(-999)
+  assert snap_q.len() == 50
+  assert snap_q.front() == Some(-10)
+  assert snap_q.back() == Some(39)
+  assert q.len() == 52
+  assert q.front() == Some(-999)
+  assert q.back() == Some(999)
+
+  let mut h: BinaryHeap[Int] = BinaryHeap.min()
+  for i in 0..<40 { h = h.push(40 - i) }
+  let snap_h = h
+  h = h.push(-5)
+  assert snap_h.peek() == Some(1)
+  assert h.peek() == Some(-5)
+
+  // Array nested replacement preserves value semantics and depth updates.
+  let mut nested: Array[Array[Int]] = [[1, 2], [3, 4]]
+  let snap_nested = nested
+  nested[0] = [99]
+  assert snap_nested[0] == [1, 2]
+  assert nested[0] == [99]
+}
+"#,
+    );
+}
+
+#[test]
+fn lazy_chunked_map_and_set_ranges_and_exact_counts() {
+    verify(
+        r#"
+fn main() {
+  // Cross multiple 64-item BTree cursor chunks (63, 64, 65, 130).
+  let mut m: Map[Int, Int] = Map.new()
+  let mut s: Set[Int] = Set.new()
+  for i in 0..<130 {
+    m = m.insert(i, i * 10)
+    s = s.insert(i)
+  }
+  assert m.keys().count() == 130
+  assert m.values().count() == 130
+  assert m.entries().count() == 130
+  assert s.iter().count() == 130
+
+  let ks = m.keys().collect()
+  let vs = m.values().collect()
+  let es = m.entries().collect()
+  assert ks.len() == 130
+  assert ks[0] == 0 && ks[63] == 63 && ks[64] == 64 && ks[129] == 129
+  assert vs[64] == 640 && vs[129] == 1290
+  assert es[64] == (64, 640) && es[129] == (129, 1290)
+
+  // Half-open and inclusive ranges across chunk boundaries, empty, singleton, and early take.
+  let r1 = m.range(10, 90).collect()
+  assert r1.len() == 80
+  assert r1[0] == (10, 100) && r1[79] == (89, 890)
+  let r2 = m.range_inclusive(10, 90).collect()
+  assert r2.len() == 81
+  assert r2[0] == (10, 100) && r2[80] == (90, 900)
+  assert m.range(50, 50).collect().is_empty()
+  assert m.range(60, 50).collect().is_empty()
+  assert m.range_inclusive(50, 50).collect() == [(50, 500)]
+  assert m.range_inclusive(60, 50).collect().is_empty()
+  assert m.range(0, 130).take(5).collect().len() == 5
+
+  let sr1 = s.range(10, 90).collect()
+  assert sr1.len() == 80 && sr1[0] == 10 && sr1[79] == 89
+  let sr2 = s.range_inclusive(10, 90).collect()
+  assert sr2.len() == 81 && sr2[0] == 10 && sr2[80] == 90
+  assert s.range(50, 50).collect().is_empty()
+  assert s.range_inclusive(50, 50).collect() == [50]
+  assert s.range_inclusive(60, 50).collect().is_empty()
+
+  // Exact upper boundary (i64::MAX) in range_inclusive must terminate cleanly.
+  let max_i = 9223372036854775807
+  let mut sm: Set[Int] = Set.new()
+  sm = sm.insert(max_i - 1)
+  sm = sm.insert(max_i)
+  assert sm.range_inclusive(max_i - 1, max_i).collect() == [max_i - 1, max_i]
+  let mut mm: Map[Int, Int] = Map.new()
+  mm = mm.insert(max_i, 7)
+  assert mm.range_inclusive(max_i, max_i).collect() == [(max_i, 7)]
+
+  // O(1) exact count parity on ranges and iterator pipelines.
+  assert (0..<1000).count() == 1000
+  assert (0..=1000).count() == 1001
+  assert (5..<5).count() == 0
+  assert (5..=4).count() == 0
+  assert (max_i..=max_i).count() == 1
+  assert (0..<100).skip(25).take(30).count() == 30
+  assert (0..<100).map(fn(x: Int) { x * 2 }).count() == 100
+  assert (0..<100).filter(fn(x: Int) { x % 2 == 0 }).count() == 50
+  assert (0..<10).zip(0..<4).count() == 4
+  assert (0..<10).chain(0..<7).count() == 17
+}
+"#,
+    );
+}
+
+#[test]
+fn packed_array_fast_paths_and_numeric_vm_edge_cases() {
+    verify(
+        r#"
+fn main() {
+  // Packed Int array ops
+  let ints = [5, 2, 2, 9, 1, 5, 3]
+  assert ints.slice(1, 5).unwrap() == [2, 2, 9, 1]
+  assert ints.sorted() == [1, 2, 2, 3, 5, 5, 9]
+  assert ints.contains(9)
+  assert !ints.contains(42)
+  assert ints.index_of(2) == Some(1)
+  assert ints.index_of(42) == None
+  assert ints.dedup() == [5, 2, 9, 1, 5, 3]
+  assert ints.unique() == [5, 2, 9, 1, 3]
+  assert ints.reverse() == [3, 5, 1, 9, 2, 2, 5]
+  assert ints.windows(3).len() == 5
+  assert ints.chunks(3).len() == 3
+
+  // Packed F64 array ops including -0.0 and NaN
+  let nan = 0.0 / 0.0
+  let fs = [3.0, -0.0, 0.0, nan, 1.0, 1.0]
+  assert fs.contains(0.0)
+  assert fs.contains(-0.0)
+  assert !fs.contains(nan)
+  assert fs.index_of(0.0) == Some(1)
+  assert fs.index_of(nan) == None
+  assert fs.dedup().len() == 4
+  let sorted_fs = fs.sorted()
+  assert sorted_fs[0] == -0.0 && sorted_fs[4] == 3.0 && !sorted_fs[5].is_finite()
+
+  // Expanded numeric VM: ..= with i64::MAX, break/continue, if expr, bitwise, math, push.
+  let max_i = 9223372036854775807
+  let mut steps = 0
+  for i in (max_i - 2)..=max_i {
+    steps += 1
+  }
+  assert steps == 3
+
+  let mut acc: Array[Int] = []
+  let mut bits = 0
+  for i in 0..=20 {
+    if i % 2 == 1 { continue }
+    if i > 14 { break }
+    let v = if i % 4 == 0 { i | 1 } else { i ^ 3 }
+    bits = bits + (v & 15)
+    acc = acc.push(v)
+  }
+  assert acc == [1, 1, 5, 5, 9, 9, 13, 13]
+  assert bits == 56
+
+  let mut sum_f = 0.0
+  let mut out_f: Array[F64] = []
+  for i in 1..=10 {
+    let x = i.to_f64() * 0.25
+    let y = (x.sin().abs() + x.cos().abs() + x.sqrt() + x.exp().ln() + x.tanh()).floor().min(10.0).max(0.0)
+    sum_f += y
+    out_f = out_f.push(y)
+  }
+  assert out_f.len() == 10
+  assert sum_f > 0.0 && sum_f.is_finite()
+}
+"#,
+    );
+}
+
+#[test]
+fn pure_shiki_deep_optimizations_edge_cases() {
+    verify(
+        r#"
+import std.data
+import std.linalg
+import std.dsp
+import std.ml
+import std.schema
+import std.serde
+import std.geometry
+import std.graph
+import std.interp
+import std.expr
+import std.cron
+import std.time
+import std.collections as col
+import std.image
+import std.numpy as np
+import std.optimize
+import std.plot
+import std.xml
+import std.markdown as md
+import std.template as tpl
+
+fn main() {
+  // std.data: single-pass CSV inference (large int > 2^53 stays Int, mixed stays String),
+  // stable sort_by with nulls and Int.MIN, inner & left joins.
+  let min_i = -9223372036854775807 - 1
+  let df = data.frame([
+    data.Ints(data.nullable("id", [Some(10), None, Some(min_i), Some(10), Some(5)])),
+    data.Strings(data.nullable("tag", [Some("a"), Some("n"), Some("m"), Some("b"), Some("c")])),
+    data.Bools(data.nullable("flag", [Some(true), None, Some(false), Some(true), Some(false)])),
+  ]).unwrap()
+  let asc = data.sort_by(df, "id", false).unwrap()
+  assert data.ints(asc, "id").unwrap().values == [Some(min_i), Some(5), Some(10), Some(10), None]
+  assert data.strings(asc, "tag").unwrap().values == [Some("m"), Some("c"), Some("a"), Some("b"), Some("n")]
+  let desc = data.sort_by(df, "id", true).unwrap()
+  assert data.ints(desc, "id").unwrap().values == [Some(10), Some(10), Some(5), Some(min_i), None]
+  assert data.strings(desc, "tag").unwrap().values == [Some("a"), Some("b"), Some("c"), Some("m"), Some("n")]
+  let b_asc = data.sort_by(df, "flag", false).unwrap()
+  assert data.bools(b_asc, "flag").unwrap().values == [Some(false), Some(false), Some(true), Some(true), None]
+  assert data.strings(b_asc, "tag").unwrap().values == [Some("m"), Some("c"), Some("a"), Some("b"), Some("n")]
+
+  // std.linalg: thin QR on tall matrix, native inv & solve & least_squares, jacobi_eigen 1x1 and 5x5.
+  let tall = linalg.from_rows([
+    [1.0, 2.0],
+    [3.0, 4.0],
+    [5.0, 6.0],
+    [7.0, 9.0],
+  ]).unwrap()
+  let qrf = linalg.qr(tall).unwrap()
+  assert qrf.q.row_count() == 4 && qrf.q.col_count() == 2
+  assert qrf.r.row_count() == 2 && qrf.r.col_count() == 2
+  let recon = qrf.q.matmul(qrf.r).unwrap()
+  for r in 0..<4 {
+    for c in 0..<2 {
+      assert (recon.get(r, c).unwrap() - tall.get(r, c).unwrap()).abs() < 1e-12
+    }
+  }
+  let sq = linalg.from_rows([[4.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0]]).unwrap()
+  let inv_sq = linalg.inv(sq).unwrap()
+  let prod = sq.matmul(inv_sq).unwrap()
+  for r in 0..<3 {
+    for c in 0..<3 {
+      let target = if r == c { 1.0 } else { 0.0 }
+      assert (prod.get(r, c).unwrap() - target).abs() < 1e-12
+    }
+  }
+  let eig1 = linalg.jacobi_eigen(linalg.from_rows([[7.5]]).unwrap(), 10, 1e-12).unwrap()
+  assert eig1.values == [7.5]
+
+  // std.dsp: FFT convolution (>= 32) matches naive convolution, sliding median_filter matches direct.
+  let mut a: Array[F64] = []
+  let mut b: Array[F64] = []
+  for i in 0..<40 {
+    a = a.push((i.to_f64() * 0.3).sin())
+    b = b.push((i.to_f64() * 0.2).cos())
+  }
+  let conv = dsp.convolve(a, b).unwrap()
+  assert conv.len() == 79
+  for k in 0..<79 {
+    let mut ref_v = 0.0
+    for i in 0..<40 {
+      let j = k - i
+      if j >= 0 && j < 40 { ref_v += a[i] * b[j] }
+    }
+    assert (conv[k] - ref_v).abs() < 1e-11
+  }
+  let sig = [5.0, 1.0, 5.0, 2.0, 9.0, 2.0, 2.0, 8.0, 3.0, 4.0, 1.0, 1.0]
+  let med = dsp.median_filter(sig, 5).unwrap()
+  for i in 0..<sig.len() {
+    let mut win: Array[F64] = []
+    for k in -2..=2 {
+      win = win.push(sig[(i + k).max(0).min(sig.len() - 1)])
+    }
+    assert med[i] == win.sorted()[2]
+  }
+
+  // std.schema: uniqueItems fast paths (> 8 strings, > 8 ints) and mixed Int(1) == Float(1.0).
+  let s_unique = serde.parse_json("{\"type\":\"array\",\"uniqueItems\":true}").unwrap()
+  let ok_strs = serde.parse_json("[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\"]").unwrap()
+  let dup_strs = serde.parse_json("[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"a\"]").unwrap()
+  let dup_mixed = serde.parse_json("[1,2,3,4,5,6,7,8,9,1.0]").unwrap()
+  assert schema.is_valid(s_unique, ok_strs).unwrap()
+  assert !schema.is_valid(s_unique, dup_strs).unwrap()
+  assert !schema.is_valid(s_unique, dup_mixed).unwrap()
+
+  // std.ml: analytical gradient models converge and reject invalid inputs cleanly.
+  let log_m = ml.logistic([1.0, 2.0, 3.0, 10.0, 11.0, 12.0], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 0.5, 200).unwrap()
+  assert ml.probability(log_m, 1.0) < 0.2
+  assert ml.probability(log_m, 12.0) > 0.8
+  let reg_m = ml.fit_linear_tol([[1.0, 2.0], [2.0, 1.0], [3.0, 4.0], [4.0, 3.0]], [5.0, 4.0, 11.0, 10.0], 0.1, 500, 1e-9).unwrap()
+  assert (ml.predict_linear(reg_m, [3.0, 4.0]).unwrap() - 11.0).abs() < 1e-4
+
+  // std.geometry: convex_hull & spatial_grid3d with negative coordinates.
+  let hull = geometry.convex_hull([
+    geometry.vec2(0.0, 0.0), geometry.vec2(2.0, 0.0), geometry.vec2(1.0, 0.0),
+    geometry.vec2(2.0, 2.0), geometry.vec2(0.0, 2.0), geometry.vec2(1.0, 1.0),
+  ])
+  assert hull.len() == 4
+  let grid = geometry.spatial_grid3d([
+    geometry.vec3(-1.5, -0.5, 0.2), geometry.vec3(-1.2, -0.3, 0.4), geometry.vec3(5.0, 5.0, 5.0),
+  ], 1.0).unwrap()
+  assert grid.neighbors_within(geometry.vec3(-1.4, -0.4, 0.3), 1.0).unwrap().len() == 2
+
+  // std.interp: Grid2D bicubic on linear field stays exact; Chebyshev recurrence matches sin.
+  let g2 = interp.grid2d([0.0, 1.0, 3.0, 4.0], [0.0, 2.0, 5.0], [
+    0.0, 1.0, 3.0, 4.0,
+    4.0, 5.0, 7.0, 8.0,
+    10.0, 11.0, 13.0, 14.0,
+  ]).unwrap()
+  assert (g2.eval_bicubic(2.2, 3.1).unwrap() - (2.2 + 2.0 * 3.1)).abs() < 1e-12
+  let cheb = interp.chebyshev_fit(fn(x: F64) { x.sin() }, -1.0, 1.0, 12).unwrap()
+  assert (cheb.eval(0.5).unwrap() - 0.5.sin()).abs() < 1e-10
+
+  // std.expr: O(N) differentiation on wide tree.
+  let ex = expr.parse("sin(x^2) + cos(y) * x^3").unwrap()
+  let dex = ex.diff("x").unwrap().simplify()
+  let v = dex.eval([("x", 1.5), ("y", 0.5)]).unwrap()
+  let expected = 2.0 * 1.5 * (1.5 * 1.5).cos() + 0.5.cos() * 3.0 * 1.5 * 1.5
+  assert (v - expected).abs() < 1e-10
+
+  // std.cron: direct minute check in next_after.
+  let ce = cron.parse("15,45 9 * * *").unwrap()
+  let ts0 = time.parse("2026-06-01T09:16:00Z").unwrap()
+  let nxt = ce.next_after(ts0, "UTC", 2).unwrap().unwrap()
+  assert time.format(nxt, "UTC").unwrap() == "2026-06-01T09:45:00Z"
+
+  // std.collections: LruCache in-place shift order.
+  let mut lru = col.lru_cache[Int](3).unwrap()
+  lru = lru.put("a", 1).put("b", 2).put("c", 3)
+  let (got, lru2) = lru.get("a")
+  assert got == Some(1)
+  assert lru2.keys() == ["b", "c", "a"]
+  let lru3 = lru2.put("d", 4)
+  assert lru3.keys() == ["c", "a", "d"]
+
+  // std.image & std.numpy & std.optimize & std.xml & std.markdown & std.template & std.plot.
+  let im = image.rgb(2, 2, [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]).unwrap()
+  assert im.flip_horizontal().unwrap().flip_horizontal().unwrap().pixels == im.pixels
+  assert im.flip_vertical().unwrap().flip_vertical().unwrap().pixels == im.pixels
+  assert im.rotate90().unwrap().rotate90().unwrap().rotate90().unwrap().rotate90().unwrap().pixels == im.pixels
+  let na = np.array([1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap()
+  let nb = np.array([5.0, 6.0, 7.0, 8.0], [2, 2]).unwrap()
+  assert np.values(np.add(na, nb).unwrap()) == [6.0, 8.0, 10.0, 12.0]
+  assert np.values(np.matmul(na, nb).unwrap()) == [19.0, 22.0, 43.0, 50.0]
+  let sol = optimize.simplex([-3.0, -2.0], [[1.0, 1.0], [2.0, 1.0]], [4.0, 5.0]).unwrap()
+  assert (sol.objective - (-9.0)).abs() < 1e-9
+  let xdoc = xml.parse("<root a=\"1&amp;2\">日本語<![CDATA[<raw>]]></root>").unwrap()
+  assert xdoc.attr("a") == Some("1&2")
+  assert xdoc.text_content() == "日本語<raw>"
+  assert md.to_html("**日本語** `a<b`").unwrap() == "<p><strong>日本語</strong> <code>a&lt;b</code></p>"
+  assert tpl.render_text("Hi {{ name }}!", serde.Object([("name", serde.Text("世界"))])).unwrap() == "Hi 世界!"
+  let hist = plot.histogram("h", ("x", [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]), 5).unwrap()
+  let p = plot.auto_panel("x", "count", [hist], false, false).unwrap()
+  assert plot.svg("t", [p]).unwrap().contains("<rect")
+}
+"#,
+    );
+}
+
+#[test]
+fn pure_shiki_and_zero_dep_modules_keep_runtime_features_empty() {
+    let source = r#"
+import std.ai
+import std.serde
+import std.xml
+import std.markdown
+import std.template
+import std.expr
+import std.crystal
+import std.linalg
+import std.numeric
+import std.ml
+
+fn main() {
+  let _ = serde.parse_json("{\"a\":1}").unwrap()
+  let _ = xml.parse("<r/>").unwrap()
+  let _ = markdown.to_html("**hi**").unwrap()
+  let _ = template.render_text("{{ a }}", serde.Object([("a", serde.Int(1))])).unwrap()
+  let _ = expr.parse("x + 1").unwrap()
+  let _ = linalg.solve(linalg.identity(2).unwrap(), [1.0, 2.0]).unwrap()
+  let _ = ml.fit_linear_qr([[1.0], [2.0], [3.0]], [2.0, 4.0, 6.0]).unwrap()
+  let _ = numeric.rk4(fn(_t: F64, y: F64) { y }, 0.0, 1.0, 1.0, 4).unwrap()
+  let tok = ai.tokenizer(["a", "b"]).unwrap()
+  let _ = ai.encode(tok, "ab").unwrap()
+  let _ = crystal.from_cif("data_t\n_cell_length_a 5.0\n_cell_length_b 5.0\n_cell_length_c 5.0\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n_space_group_IT_number 1\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\nSi1 Si 0 0 0\n").unwrap()
+}
+"#;
+    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let checked = check(&program).unwrap();
+    assert!(
+        checked.runtime_features().is_empty(),
+        "unexpected runtime features: {:?}",
+        checked.runtime_features()
+    );
+}

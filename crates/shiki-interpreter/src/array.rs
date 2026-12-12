@@ -13,6 +13,7 @@ pub enum Kind {
     Int,
     Float,
     Bool,
+    Char,
 }
 
 impl Kind {
@@ -21,6 +22,7 @@ impl Kind {
             Value::Lit(Literal::Int(x)) => Some((Self::Int, *x as u64)),
             Value::Lit(Literal::Float(x)) => Some((Self::Float, x.to_bits())),
             Value::Lit(Literal::Bool(x)) => Some((Self::Bool, u64::from(*x))),
+            Value::Lit(Literal::Char(c)) => Some((Self::Char, u64::from(*c as u32))),
             _ => None,
         }
     }
@@ -29,6 +31,7 @@ impl Kind {
             Self::Int => Literal::Int(word as i64),
             Self::Float => Literal::Float(f64::from_bits(word)),
             Self::Bool => Literal::Bool(word != 0),
+            Self::Char => Literal::Char(char::from_u32(word as u32).expect("packed char")),
         })
     }
 }
@@ -57,6 +60,14 @@ impl Packed {
             values.view.take();
         }
         values.data[index] = word;
+    }
+
+    #[inline]
+    pub fn push_word(&mut self, word: u64) {
+        if self.view.get().is_some() {
+            self.view.take();
+        }
+        self.data.push(word);
     }
 }
 
@@ -90,6 +101,16 @@ impl From<Vec<Value>> for Buffer {
 }
 
 impl Buffer {
+    pub fn packed(kind: Kind, data: Vec<u64>) -> Self {
+        if data.is_empty() {
+            return Self::Values(Arc::new(Vec::new()));
+        }
+        Self::Packed(Arc::new(Packed {
+            kind,
+            data,
+            view: OnceLock::new(),
+        }))
+    }
     pub fn len(&self) -> usize {
         match self {
             Self::Packed(x) => x.data.len(),
@@ -105,6 +126,7 @@ impl Buffer {
             Self::Values(x) => x[index].clone(),
         }
     }
+    #[cfg(test)]
     pub fn set(&mut self, index: usize, item: Value) {
         if let Self::Packed(xs) = self {
             if let Some((kind, word)) = Kind::scalar(&item)
@@ -121,12 +143,35 @@ impl Buffer {
         };
         Arc::make_mut(xs)[index] = item;
     }
+    pub fn replace(&mut self, index: usize, item: Value) -> Value {
+        if let Self::Packed(xs) = self {
+            let old = xs.kind.value(xs.data[index]);
+            if let Some((kind, word)) = Kind::scalar(&item)
+                && kind == xs.kind
+            {
+                Packed::write(xs, index, word);
+                return old;
+            }
+            let mut values = self.to_vec();
+            values[index] = item;
+            *self = Self::Values(Arc::new(values));
+            return old;
+        }
+        let Self::Values(xs) = self else {
+            unreachable!()
+        };
+        std::mem::replace(&mut Arc::make_mut(xs)[index], item)
+    }
 }
 
 impl Buffer {
     /// Append in place when this buffer is the only owner of its storage;
     /// otherwise the shared storage is copied once (copy on write).
     pub fn push(&mut self, item: Value) {
+        self.push_with_capacity(item, 0);
+    }
+
+    pub fn push_with_capacity(&mut self, item: Value, cap: usize) {
         match self {
             Self::Packed(xs) => {
                 if let Some((kind, word)) = Kind::scalar(&item)
@@ -142,7 +187,21 @@ impl Buffer {
                 *self = Self::Values(Arc::new(values));
             }
             // An empty array has no element kind yet: the first item decides.
-            Self::Values(xs) if xs.is_empty() => *self = Self::from(vec![item]),
+            Self::Values(xs) if xs.is_empty() => {
+                if let Some((kind, word)) = Kind::scalar(&item) {
+                    let mut data = Vec::with_capacity(cap.max(1));
+                    data.push(word);
+                    *self = Self::Packed(Arc::new(Packed {
+                        kind,
+                        data,
+                        view: OnceLock::new(),
+                    }));
+                } else {
+                    let mut values = Vec::with_capacity(cap.max(1));
+                    values.push(item);
+                    *self = Self::Values(Arc::new(values));
+                }
+            }
             Self::Values(xs) => Arc::make_mut(xs).push(item),
         }
     }
@@ -165,11 +224,25 @@ impl Buffer {
             return;
         }
         if let Self::Values(xs) = self {
-            Arc::make_mut(xs).extend(other.iter().cloned());
+            let dst = Arc::make_mut(xs);
+            match other {
+                Self::Values(ys) => dst.extend(ys.iter().cloned()),
+                Self::Packed(ys) => {
+                    dst.reserve(ys.data.len());
+                    dst.extend(ys.data.iter().map(|&w| ys.kind.value(w)));
+                }
+            }
             return;
         }
-        let mut values = self.to_vec();
-        values.extend(other.iter().cloned());
+        let mut values = Vec::with_capacity(self.len() + other.len());
+        match &*self {
+            Self::Packed(xs) => values.extend(xs.data.iter().map(|&w| xs.kind.value(w))),
+            Self::Values(xs) => values.extend(xs.iter().cloned()),
+        }
+        match other {
+            Self::Packed(ys) => values.extend(ys.data.iter().map(|&w| ys.kind.value(w))),
+            Self::Values(ys) => values.extend(ys.iter().cloned()),
+        }
         *self = Self::from(values);
     }
 }

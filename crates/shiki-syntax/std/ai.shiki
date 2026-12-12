@@ -31,19 +31,48 @@ pub fn encode(t: Tokenizer, text: String) -> Result[Array[Int], String] {
   if n > 4096 {
     return Err("text exceeds 4096 characters")
   }
-  let mut start = 0
   let mut out: Array[Int] = []
+  if n == text.byte_len() {
+    let mut start = 0
+    while start < n {
+      let max_end = if start + t.longest < n { start + t.longest } else { n }
+      let mut end = max_end
+      let mut found = -1
+      while end > start {
+        let piece = text.substring(start, end).unwrap_or("")
+        match t.ids.get(piece) {
+          Some(id) => {
+            found = id
+            break
+          },
+          None => { end -= 1 },
+        }
+      }
+      if found < 0 {
+        return Err("unknown token at character " + start.to_string())
+      }
+      out = out.push(found)
+      start = end
+    }
+    return Ok(out)
+  }
+  let cs = text.chars().collect()
+  let mut start = 0
   while start < n {
     let mut piece = ""
     let mut id = -1
     let mut end = start
     let mut pos = start
-    while pos < n && pos < start + t.longest {
-      piece = piece + text.get(pos).ok_or("invalid position")?.to_string()
+    let limit = if start + t.longest < n { start + t.longest } else { n }
+    while pos < limit {
+      piece = piece + cs[pos].to_string()
       pos += 1
-      if t.ids.contains_key(piece) {
-        id = t.ids.get(piece).ok_or("unknown token")?
-        end = pos
+      match t.ids.get(piece) {
+        Some(v) => {
+          id = v
+          end = pos
+        },
+        None => (),
       }
     }
     if id < 0 {
@@ -100,11 +129,17 @@ pub fn attention(query: np.NDArray, key: np.NDArray, value: np.NDArray, causal: 
   if !finite(q) || !finite(k) || !finite(v) {
     return Err("non-finite attention input")
   }
+  if rows == cols && width == outputs {
+    let out = Ai.multi_head(q, k, v, rows, width, 1, causal)?
+    return np.array(out, [rows, outputs])
+  }
   let scale = width.to_f64().sqrt()
-  let mut result = (0..<(rows * outputs)).map(fn(i: Int) { 0.0 }).collect()
+  let mut result: Array[F64] = []
+  for _ in 0..<(rows * outputs) { result = result.push(0.0) }
+  let mut scores: Array[F64] = []
+  for _ in 0..<cols { scores = scores.push(0.0) }
   for i in 0..<rows {
     let limit = if causal { i + 1 } else { cols }
-    let mut scores = (0..<limit).map(fn(j: Int) { 0.0 }).collect()
     let mut top = 0.0
     for j in 0..<limit {
       let mut dot = 0.0
@@ -118,12 +153,16 @@ pub fn attention(query: np.NDArray, key: np.NDArray, value: np.NDArray, causal: 
     }
     let mut total = 0.0
     for j in 0..<limit {
-      scores[j] = (scores[j] - top).exp()
-      total += scores[j]
+      let e = (scores[j] - top).exp()
+      scores[j] = e
+      total += e
+    }
+    for j in 0..<limit {
+      scores[j] = scores[j] / total
     }
     for d in 0..<outputs {
       let mut y = 0.0
-      for j in 0..<limit { y += (scores[j] / total) * v[j * outputs + d] }
+      for j in 0..<limit { y += scores[j] * v[j * outputs + d] }
       if !y.is_finite() {
         return Err("non-finite attention output")
       }

@@ -100,21 +100,26 @@ impl Matrix {
   }
 
   pub fn transpose(self: Self) -> Result[Self, String] {
+    let r = self.rows
+    let c = self.cols
+    let ad = self.data
     let mut out: Array[F64] = []
-    for j in 0..<self.cols {
-      for i in 0..<self.rows {
-        out = out.push(self.data[i * self.cols + j])
+    for j in 0..<c {
+      for i in 0..<r {
+        out = out.push(ad[i * c + j])
       }
     }
-    Matrix.try_from(self.cols, self.rows, out)
+    Matrix.try_from(c, r, out)
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
     if self.rows != other.rows || self.cols != other.cols {
       return Err("matrix shape mismatch")
     }
+    let ad = self.data
+    let bd = other.data
     let mut out: Array[F64] = []
-    for i in 0..<self.data.len() { out = out.push(self.data[i] + other.data[i]) }
+    for i in 0..<ad.len() { out = out.push(ad[i] + bd[i]) }
     Matrix.try_from(self.rows, self.cols, out)
   }
 
@@ -122,38 +127,55 @@ impl Matrix {
     if self.rows != other.rows || self.cols != other.cols {
       return Err("matrix shape mismatch")
     }
+    let ad = self.data
+    let bd = other.data
     let mut out: Array[F64] = []
-    for i in 0..<self.data.len() { out = out.push(self.data[i] - other.data[i]) }
+    for i in 0..<ad.len() { out = out.push(ad[i] - bd[i]) }
     Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
+    let ad = self.data
     let mut out: Array[F64] = []
-    for x in self.data { out = out.push(x * factor) }
+    for i in 0..<ad.len() { out = out.push(ad[i] * factor) }
     Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn matmul(self: Self, other: Self) -> Result[Self, String] {
     if self.cols != other.rows { return Err("inner matrix dimensions must match") }
+    let m = self.rows
+    let p = self.cols
+    let q = other.cols
+    let ad = self.data
+    let bd = other.data
     let mut out: Array[F64] = []
-    for i in 0..<self.rows {
-      for j in 0..<other.cols {
-        let mut s = 0.0
-        for k in 0..<self.cols {
-          s += self.data[i * self.cols + k] * other.data[k * other.cols + j]
+    for _ in 0..<(m * q) { out = out.push(0.0) }
+    for i in 0..<m {
+      let i_p = i * p
+      let i_q = i * q
+      for k in 0..<p {
+        let aik = ad[i_p + k]
+        if aik != 0.0 {
+          let k_q = k * q
+          for j in 0..<q {
+            out[i_q + j] += aik * bd[k_q + j]
+          }
         }
-        out = out.push(s)
       }
     }
-    Matrix.try_from(self.rows, other.cols, out)
+    Matrix.try_from(m, q, out)
   }
 
   pub fn mul_vec(self: Self, v: Array[F64]) -> Result[Array[F64], String] {
     if self.cols != v.len() { return Err("matrix-vector dimension mismatch") }
+    let r = self.rows
+    let c = self.cols
+    let ad = self.data
     let mut out: Array[F64] = []
-    for i in 0..<self.rows {
+    for i in 0..<r {
+      let row = i * c
       let mut s = 0.0
-      for j in 0..<self.cols { s += self.data[i * self.cols + j] * v[j] }
+      for j in 0..<c { s += ad[row + j] * v[j] }
       out = out.push(s)
     }
     Ok(out)
@@ -237,23 +259,29 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
   if f.l.cols != n || f.u.rows != n || f.u.cols != n || f.pivots.len() != n {
     return Err("inconsistent LU factor dimensions")
   }
-  for p in f.pivots {
+  let piv = f.pivots
+  for i in 0..<n {
+    let p = piv[i]
     if p < 0 || p >= n { return Err("LU pivot out of range") }
   }
   if b.len() != n { return Err("RHS length mismatch") }
+  let ld = f.l.data
+  let ud = f.u.data
   let mut y: Array[F64] = []
   for i in 0..<n {
-    let mut sum = b[f.pivots[i]]
-    for j in 0..<i { sum -= f.l.data[i * n + j] * y[j] }
+    let row = i * n
+    let mut sum = b[piv[i]]
+    for j in 0..<i { sum -= ld[row + j] * y[j] }
     y = y.push(sum)
   }
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
   let mut i = n - 1
   while i >= 0 {
+    let row = i * n
     let mut sum = y[i]
-    for j in (i + 1)..<n { sum -= f.u.data[i * n + j] * x[j] }
-    let diag = f.u.data[i * n + i]
+    for j in (i + 1)..<n { sum -= ud[row + j] * x[j] }
+    let diag = ud[row + i]
     if diag == 0.0 { return Err("matrix is singular") }
     x[i] = sum / diag
     i -= 1
@@ -262,7 +290,12 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
 }
 
 pub fn solve(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
-  lu_solve(lu(a)?, b)
+  if a.rows != a.cols { return Err("LU requires a square matrix") }
+  let n = a.rows
+  if b.len() != n { return Err("RHS length mismatch") }
+  Linear.solve([n, n], a.data, [n], b).map_err(fn(e: String) {
+    if e == "rank-deficient linear system" { "matrix is singular" } else { e }
+  })
 }
 
 // The determinant of a singular square matrix is 0.0, not an error.
@@ -282,18 +315,15 @@ pub fn det(a: Matrix) -> Result[F64, String] {
 }
 
 pub fn inv(a: Matrix) -> Result[Matrix, String] {
-  let f = lu(a)?
+  if a.rows != a.cols { return Err("LU requires a square matrix") }
   let n = a.rows
-  let mut cols: Array[Array[F64]] = []
-  for j in 0..<n {
-    let mut e: Array[F64] = []
-    for i in 0..<n { e = e.push(if i == j { 1.0 } else { 0.0 }) }
-    cols = cols.push(lu_solve(f, e)?)
-  }
-  let mut data: Array[F64] = []
+  let mut eye: Array[F64] = []
   for i in 0..<n {
-    for j in 0..<n { data = data.push(cols[j][i]) }
+    for j in 0..<n { eye = eye.push(if i == j { 1.0 } else { 0.0 }) }
   }
+  let data = Linear.solve([n, n], a.data, [n, n], eye).map_err(fn(e: String) {
+    if e == "rank-deficient linear system" { "matrix is singular" } else { e }
+  })?
   Matrix.try_from(n, n, data)
 }
 
@@ -301,33 +331,41 @@ pub fn inv(a: Matrix) -> Result[Matrix, String] {
 pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
   if a.rows != a.cols { return Err("Cholesky requires a square matrix") }
   let n = a.rows
+  let ad = a.data
+  for i in 0..<n {
+    for j in 0..<i {
+      if !nearly_equal(ad[i * n + j], ad[j * n + i]) {
+        return Err("Cholesky requires a symmetric matrix")
+      }
+    }
+  }
   let mut l: Array[F64] = []
   for _ in 0..<(n * n) { l = l.push(0.0) }
   for i in 0..<n {
+    let row_i = i * n
     for j in 0..=i {
-      if !nearly_equal(a.data[i * n + j], a.data[j * n + i]) {
-        return Err("Cholesky requires a symmetric matrix")
-      }
-      let mut sum = a.data[i * n + j]
-      for k in 0..<j { sum -= l[i * n + k] * l[j * n + k] }
+      let row_j = j * n
+      let mut sum = ad[row_i + j]
+      for k in 0..<j { sum -= l[row_i + k] * l[row_j + k] }
       if i == j {
         if sum <= 0.0 { return Err("matrix is not positive definite") }
-        l[i * n + j] = sum.sqrt()
+        l[row_i + j] = sum.sqrt()
       } else {
-        l[i * n + j] = sum / l[j * n + j]
+        l[row_i + j] = sum / l[row_j + j]
       }
     }
   }
   Matrix.try_from(n, n, l)
 }
 
-// Thin Householder QR factorization for m >= n matrices.
+// Thin Householder QR factorization for m >= n matrices in O(m*n^2) time and O(m*n) space.
 pub fn qr(a: Matrix) -> Result[QrFactor, String] {
   let m = a.rows
   let n = a.cols
   if m < n { return Err("QR requires rows >= cols") }
   let mut r = a.data
-  let mut q_mat = identity(m)?.data
+  let mut betas: Array[F64] = []
+  for _ in 0..<n { betas = betas.push(0.0) }
   for k in 0..<n {
     let mut norm2 = 0.0
     for i in k..<m {
@@ -336,37 +374,48 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
     }
     let norm = norm2.sqrt()
     if norm > 0.0 {
-      let sign = if r[k * n + k] >= 0.0 { 1.0 } else { -1.0 }
-      let u0 = r[k * n + k] + sign * norm
-      let mut v: Array[F64] = []
-      for _ in 0..<k { v = v.push(0.0) }
-      v = v.push(1.0)
+      let rk = r[k * n + k]
+      let sign = if rk >= 0.0 { 1.0 } else { -1.0 }
+      let u0 = rk + sign * norm
       let mut vnorm2 = 1.0
       for i in (k + 1)..<m {
         let vi = r[i * n + k] / u0
-        v = v.push(vi)
+        r[i * n + k] = vi
         vnorm2 += vi * vi
       }
       let beta = 2.0 / vnorm2
-      for j in k..<n {
-        let mut dot = 0.0
-        for i in k..<m { dot += v[i] * r[i * n + j] }
-        for i in k..<m { r[i * n + j] = r[i * n + j] - beta * v[i] * dot }
-      }
-      for i in 0..<m {
-        let mut dot = 0.0
-        for j in k..<m { dot += q_mat[i * m + j] * v[j] }
-        for j in k..<m { q_mat[i * m + j] = q_mat[i * m + j] - beta * dot * v[j] }
+      betas[k] = beta
+      r[k * n + k] = -sign * norm
+      for j in (k + 1)..<n {
+        let mut dot = r[k * n + j]
+        for i in (k + 1)..<m { dot += r[i * n + k] * r[i * n + j] }
+        let scale = beta * dot
+        r[k * n + j] -= scale
+        for i in (k + 1)..<m { r[i * n + j] -= scale * r[i * n + k] }
       }
     }
   }
+  // Accumulate thin Q (m x n) backward from stored Householder reflectors.
   let mut q_thin: Array[F64] = []
   for i in 0..<m {
-    for j in 0..<n { q_thin = q_thin.push(q_mat[i * m + j]) }
+    for j in 0..<n { q_thin = q_thin.push(if i == j { 1.0 } else { 0.0 }) }
+  }
+  for step in 0..<n {
+    let k = n - 1 - step
+    let beta = betas[k]
+    if beta != 0.0 {
+      for j in k..<n {
+        let mut dot = q_thin[k * n + j]
+        for i in (k + 1)..<m { dot += r[i * n + k] * q_thin[i * n + j] }
+        let scale = beta * dot
+        q_thin[k * n + j] -= scale
+        for i in (k + 1)..<m { q_thin[i * n + j] -= scale * r[i * n + k] }
+      }
+    }
   }
   let mut r_thin: Array[F64] = []
   for i in 0..<n {
-    for j in 0..<n { r_thin = r_thin.push(r[i * n + j]) }
+    for j in 0..<n { r_thin = r_thin.push(if j >= i { r[i * n + j] } else { 0.0 }) }
   }
   Ok(QrFactor {
     q: Matrix.try_from(m, n, q_thin)?,
@@ -376,23 +425,10 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
 
 pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if a.rows != b.len() { return Err("RHS length mismatch") }
-  let f = qr(a)?
-  let qt = f.q.transpose()?
-  let rhs = qt.mul_vec(b)?
-  let n = a.cols
-  let tiny = max_abs(a.data) * a.rows.to_f64() * 1e-15
-  let mut x: Array[F64] = []
-  for _ in 0..<n { x = x.push(0.0) }
-  let mut i = n - 1
-  while i >= 0 {
-    let mut sum = rhs[i]
-    for j in (i + 1)..<n { sum -= f.r.data[i * n + j] * x[j] }
-    let diag = f.r.data[i * n + i]
-    if diag.abs() <= tiny || diag == 0.0 { return Err("rank-deficient matrix in least_squares") }
-    x[i] = sum / diag
-    i -= 1
-  }
-  Ok(x)
+  if a.rows < a.cols { return Err("QR requires rows >= cols") }
+  Linear.least_squares([a.rows, a.cols], a.data, [a.rows], b).map_err(fn(e: String) {
+    if e == "rank-deficient linear system" { "rank-deficient matrix in least_squares" } else { e }
+  })
 }
 
 // Cyclic Jacobi eigenvalue decomposition for real symmetric matrices.
@@ -401,35 +437,57 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
   if a.rows != a.cols { return Err("jacobi_eigen requires a square matrix") }
   if max_iter < 1 || tol <= 0.0 { return Err("invalid Jacobi parameters") }
   let n = a.rows
+  let ad = a.data
   for i in 0..<n {
     for j in (i + 1)..<n {
-      if !nearly_equal(a.data[i * n + j], a.data[j * n + i]) {
+      if !nearly_equal(ad[i * n + j], ad[j * n + i]) {
         return Err("jacobi_eigen requires a symmetric matrix")
       }
     }
   }
-  let mut d = a.data
+  let mut d = ad
   let mut v = identity(n)?.data
+  // Track the largest upper-triangular off-diagonal entry per row so each
+  // pivot search is O(n) instead of O(n^2).
+  let mut row_max: Array[F64] = []
+  let mut row_col: Array[Int] = []
+  for i in 0..<n {
+    let mut mx = 0.0
+    let mut mc = i + 1
+    let row = i * n
+    for j in (i + 1)..<n {
+      let val = d[row + j].abs()
+      if val > mx {
+        mx = val
+        mc = j
+      }
+    }
+    row_max = row_max.push(mx)
+    row_col = row_col.push(mc)
+  }
   let mut used = 0
+  let mut converged = false
   for iter in 1..=max_iter {
     used = iter
     let mut p = 0
     let mut q = 1
     let mut max_off = 0.0
-    for i in 0..<n {
-      for j in (i + 1)..<n {
-        let val = d[i * n + j].abs()
-        if val > max_off {
-          max_off = val
-          p = i
-          q = j
-        }
+    for i in 0..<(n - 1) {
+      if row_max[i] > max_off {
+        max_off = row_max[i]
+        p = i
+        q = row_col[i]
       }
     }
-    if max_off <= tol { break }
-    let app = d[p * n + p]
-    let aqq = d[q * n + q]
-    let apq = d[p * n + q]
+    if max_off <= tol {
+      converged = true
+      break
+    }
+    let pn = p * n
+    let qn = q * n
+    let app = d[pn + p]
+    let aqq = d[qn + q]
+    let apq = d[pn + q]
     let tau = (aqq - app) / (2.0 * apq)
     let t = if tau >= 0.0 {
       1.0 / (tau + (1.0 + tau * tau).sqrt())
@@ -440,29 +498,74 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
     let s = t * c
     for i in 0..<n {
       if i != p && i != q {
-        let dip = d[i * n + p]
-        let diq = d[i * n + q]
+        let in_ = i * n
+        let dip = d[in_ + p]
+        let diq = d[in_ + q]
         let nip = c * dip - s * diq
         let niq = s * dip + c * diq
-        d[i * n + p] = nip
-        d[p * n + i] = nip
-        d[i * n + q] = niq
-        d[q * n + i] = niq
+        d[in_ + p] = nip
+        d[pn + i] = nip
+        d[in_ + q] = niq
+        d[qn + i] = niq
       }
     }
-    d[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
-    d[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
-    d[p * n + q] = 0.0
-    d[q * n + p] = 0.0
+    d[pn + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
+    d[qn + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
+    d[pn + q] = 0.0
+    d[qn + p] = 0.0
     for i in 0..<n {
-      let vip = v[i * n + p]
-      let viq = v[i * n + q]
-      v[i * n + p] = c * vip - s * viq
-      v[i * n + q] = s * vip + c * viq
+      let in_ = i * n
+      let vip = v[in_ + p]
+      let viq = v[in_ + q]
+      v[in_ + p] = c * vip - s * viq
+      v[in_ + q] = s * vip + c * viq
+    }
+    // Update cached row maxima for affected rows (p, q, and rows < q).
+    for i in 0..<q {
+      let row = i * n
+      if i == p || row_col[i] == p || row_col[i] == q {
+        let mut mx = 0.0
+        let mut mc = i + 1
+        for j in (i + 1)..<n {
+          let val = d[row + j].abs()
+          if val > mx {
+            mx = val
+            mc = j
+          }
+        }
+        row_max[i] = mx
+        row_col[i] = mc
+      } else {
+        if i < p {
+          let vp = d[row + p].abs()
+          if vp > row_max[i] {
+            row_max[i] = vp
+            row_col[i] = p
+          }
+        }
+        let vq = d[row + q].abs()
+        if vq > row_max[i] {
+          row_max[i] = vq
+          row_col[i] = q
+        }
+      }
+    }
+    if q < n - 1 {
+      let mut mx = 0.0
+      let mut mc = q + 1
+      for j in (q + 1)..<n {
+        let val = d[qn + j].abs()
+        if val > mx {
+          mx = val
+          mc = j
+        }
+      }
+      row_max[q] = mx
+      row_col[q] = mc
     }
   }
   // Running out of iterations is an error, not a finished decomposition.
-  if off_diagonal_max(d, n) > tol {
+  if !converged && off_diagonal_max(d, n) > tol {
     return Err("jacobi_eigen did not converge within max_iter")
   }
   let mut vals: Array[F64] = []

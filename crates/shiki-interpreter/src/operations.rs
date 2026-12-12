@@ -1,7 +1,12 @@
 //! Common operations for the reference evaluator and ahead-of-time runtime.
+use crate::array::{Buffer, Kind};
 use crate::value::{Key, Pipeline, Source, Stage, Value};
 use shiki_syntax::{Diagnostic, Dtype, Literal, Span, Width};
-use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 const UNIT: Value = Value::Lit(Literal::Unit);
 pub(super) fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagnostic> {
@@ -22,20 +27,26 @@ fn relative_path(s: &str) -> bool {
     !s.contains(['\\', ':', '\0']) && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+#[inline]
+fn cmp_f64(x: f64, y: f64) -> Ordering {
+    if x.is_nan() || y.is_nan() {
+        x.is_nan().cmp(&y.is_nan())
+    } else {
+        x.total_cmp(&y)
+    }
+}
+
 // Floating-point NaN signs and payloads are not portable across targets.
 // Group all NaNs last; total_cmp retains -0 before +0 for finite values.
 pub(super) fn order(a: &Value, b: &Value) -> Ordering {
-    let floats = |x: f64, y: f64| {
-        if x.is_nan() || y.is_nan() {
-            x.is_nan().cmp(&y.is_nan())
-        } else {
-            x.total_cmp(&y)
-        }
-    };
     match (a, b) {
-        (Value::Lit(Literal::Narrow(_, x)), Value::Lit(Literal::Narrow(_, y))) => floats(*x, *y),
+        (Value::Lit(Literal::Int(x)), Value::Lit(Literal::Int(y))) => x.cmp(y),
+        (Value::Lit(Literal::Bool(x)), Value::Lit(Literal::Bool(y))) => x.cmp(y),
+        (Value::Lit(Literal::Char(x)), Value::Lit(Literal::Char(y))) => x.cmp(y),
+        (Value::Lit(Literal::Fixed(x)), Value::Lit(Literal::Fixed(y))) => x.cmp(y),
+        (Value::Lit(Literal::Narrow(_, x)), Value::Lit(Literal::Narrow(_, y))) => cmp_f64(*x, *y),
         (Value::Lit(Literal::String(x)), Value::Lit(Literal::String(y))) => x.cmp(y),
-        (x, y) if x.float().is_some() => floats(x.float().unwrap(), y.float().unwrap()),
+        (x, y) if x.float().is_some() => cmp_f64(x.float().unwrap(), y.float().unwrap()),
         _ => Key::from_value(a).cmp(&Key::from_value(b)),
     }
 }
@@ -70,6 +81,71 @@ fn sort_by<E>(
         width *= 2;
     }
     Ok(order.into_iter().map(|i| xs[i].clone()).collect())
+}
+
+pub(crate) fn string_method(
+    s: &str,
+    op: &str,
+    args: &[Value],
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    Ok(match op {
+        "to_string" => Value::Lit(Literal::String(s.to_owned())),
+        "len" => Value::Lit(Literal::Int(crate::basics::char_count(s) as i64)),
+        "byte_len" => Value::Lit(Literal::Int(s.len() as i64)),
+        "is_empty" => Value::Lit(Literal::Bool(s.is_empty())),
+        "get" => {
+            let ch = usize::try_from(args[0].integer()).ok().and_then(|i| {
+                let bytes = s.as_bytes();
+                if i < bytes.len() && bytes[..=i].is_ascii() {
+                    Some(bytes[i] as char)
+                } else {
+                    s.chars().nth(i)
+                }
+            });
+            optional(ch.map(|v| Value::Lit(Literal::Char(v))), span)?
+        }
+        "lines" => Value::array(
+            s.lines()
+                .map(|line| Value::Lit(Literal::String(line.into())))
+                .collect(),
+            span,
+        )?,
+        "to_f64" => optional(
+            s.parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .map(|x| Value::Lit(Literal::Float(x))),
+            span,
+        )?,
+        "file_name" | "parent" | "join_path" => {
+            let result = match op {
+                "file_name" if relative_path(s) => s.rsplit('/').next().map(String::from),
+                "parent" if relative_path(s) => s.rsplit_once('/').map(|(parent, _)| parent.into()),
+                "join_path" if relative_path(s) && relative_path(text_arg(args)) => {
+                    Some(format!("{s}/{}", text_arg(args)))
+                }
+                _ => None,
+            };
+            optional(result.map(|s| Value::Lit(Literal::String(s))), span)?
+        }
+        "to_int" => optional(
+            s.parse::<i64>().ok().map(|v| Value::Lit(Literal::Int(v))),
+            span,
+        )?,
+        "contains" => Value::Lit(Literal::Bool(s.contains(text_arg(args)))),
+        "starts_with" => Value::Lit(Literal::Bool(s.starts_with(text_arg(args)))),
+        "ends_with" => Value::Lit(Literal::Bool(s.ends_with(text_arg(args)))),
+        "trim" => Value::Lit(Literal::String(s.trim().into())),
+        "split" => Value::array(
+            s.split(text_arg(args))
+                .map(|v| Value::Lit(Literal::String(v.into())))
+                .collect(),
+            span,
+        )?,
+        "chars" => Value::Iterator(Source::Chars(Arc::from(s)).pipeline(), 1),
+        _ => crate::basics::string(s, op, args, span)?,
+    })
 }
 
 fn count_arg(arg: &Value, op: &str, span: Span, positive: bool) -> Result<u64, Diagnostic> {
@@ -205,6 +281,9 @@ pub(crate) trait Operations: Sized {
         span: Span,
         mut pull: impl FnMut(&mut Self) -> Result<Option<Value>, Self::Error>,
     ) -> Result<Option<Value>, Self::Error> {
+        if stages.is_empty() {
+            return pull(self);
+        }
         'items: while !stages.iter().any(|s| matches!(s, Stage::Take(0))) {
             let Some(mut v) = pull(self)? else { break };
             for stage in stages.iter_mut() {
@@ -407,59 +486,7 @@ pub(crate) trait Operations: Sized {
                 };
                 optional(result.map(|v| Value::Lit(Literal::Int(v))), span)?
             }
-            (Value::Lit(Literal::String(s)), op) => match op {
-                "len" => Value::Lit(Literal::Int(s.chars().count() as i64)),
-                "byte_len" => Value::Lit(Literal::Int(s.len() as i64)),
-                "is_empty" => Value::Lit(Literal::Bool(s.is_empty())),
-                "get" => {
-                    let ch = usize::try_from(args[0].integer())
-                        .ok()
-                        .and_then(|i| s.chars().nth(i));
-                    optional(ch.map(|v| Value::Lit(Literal::Char(v))), span)?
-                }
-                "lines" => Value::array(
-                    s.lines()
-                        .map(|line| Value::Lit(Literal::String(line.into())))
-                        .collect(),
-                    span,
-                )?,
-                "to_f64" => optional(
-                    s.parse::<f64>()
-                        .ok()
-                        .filter(|x| x.is_finite())
-                        .map(|x| Value::Lit(Literal::Float(x))),
-                    span,
-                )?,
-                "file_name" | "parent" | "join_path" => {
-                    let result = match op {
-                        "file_name" if relative_path(s) => s.rsplit('/').next().map(String::from),
-                        "parent" if relative_path(s) => {
-                            s.rsplit_once('/').map(|(parent, _)| parent.into())
-                        }
-                        "join_path" if relative_path(s) && relative_path(text_arg(&args)) => {
-                            Some(format!("{s}/{}", text_arg(&args)))
-                        }
-                        _ => None,
-                    };
-                    optional(result.map(|s| Value::Lit(Literal::String(s))), span)?
-                }
-                "to_int" => optional(
-                    s.parse::<i64>().ok().map(|v| Value::Lit(Literal::Int(v))),
-                    span,
-                )?,
-                "contains" => Value::Lit(Literal::Bool(s.contains(text_arg(&args)))),
-                "starts_with" => Value::Lit(Literal::Bool(s.starts_with(text_arg(&args)))),
-                "ends_with" => Value::Lit(Literal::Bool(s.ends_with(text_arg(&args)))),
-                "trim" => Value::Lit(Literal::String(s.trim().into())),
-                "split" => Value::array(
-                    s.split(text_arg(&args))
-                        .map(|v| Value::Lit(Literal::String(v.into())))
-                        .collect(),
-                    span,
-                )?,
-                "chars" => Value::Iterator(Source::Chars(Arc::from(s.as_str())).pipeline(), 1),
-                _ => crate::basics::string(s, op, &args, span)?,
-            },
+            (Value::Lit(Literal::String(s)), op) => string_method(s, op, &args, span)?,
             (Value::Variant(tag, fields, _), op) => {
                 let success = matches!(tag.as_str(), "Ok" | "Some");
                 match op {
@@ -505,10 +532,21 @@ pub(crate) trait Operations: Sized {
             (Value::Map(m, _), "is_empty") => Value::Lit(Literal::Bool(m.is_empty())),
             (Value::Set(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
             (Value::Array(xs, _), "join") => {
-                let mut out = String::new();
+                let sep = text_arg(&args);
+                let mut cap = if xs.len() > 1 {
+                    sep.len().saturating_mul(xs.len() - 1)
+                } else {
+                    0
+                };
+                for x in xs.iter() {
+                    if let Value::Lit(Literal::String(s)) = x {
+                        cap = cap.saturating_add(s.len());
+                    }
+                }
+                let mut out = String::with_capacity(cap);
                 for (i, x) in xs.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(text_arg(&args));
+                        out.push_str(sep);
                     }
                     if let Value::Lit(Literal::String(s)) = x {
                         out.push_str(s);
@@ -527,41 +565,67 @@ pub(crate) trait Operations: Sized {
             }
             (Value::Array(xs, _), "slice") => {
                 let index = |n: usize| usize::try_from(args[n].integer()).ok();
-                let slice = index(0)
-                    .zip(index(1))
-                    .and_then(|(start, end)| xs.get(start..end));
-                optional(
-                    slice.map(|s| Value::array(s.to_vec(), span)).transpose()?,
-                    span,
-                )?
+                let sliced = match (index(0).zip(index(1)), xs) {
+                    (Some((start, end)), Buffer::Packed(p)) => p
+                        .data
+                        .get(start..end)
+                        .map(|s| Value::Array(Buffer::packed(p.kind, s.to_vec()), 1)),
+                    (Some((start, end)), _) => xs
+                        .get(start..end)
+                        .map(|s| Value::array(s.to_vec(), span))
+                        .transpose()?,
+                    (None, _) => None,
+                };
+                optional(sliced, span)?
             }
             (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, &args, span)?,
             (Value::Array(xs, _), "zip") => {
                 let Value::Array(ys, _) = &args[0] else {
                     unreachable!()
                 };
-                let pairs = xs
-                    .iter()
-                    .zip(ys.iter())
-                    .map(|(x, y)| {
-                        Value::variant(shiki_syntax::TUPLE, vec![x.clone(), y.clone()], span)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let n = xs.len().min(ys.len());
+                let mut pairs = Vec::with_capacity(n);
+                for i in 0..n {
+                    pairs.push(Value::variant(
+                        shiki_syntax::TUPLE,
+                        vec![xs.item(i), ys.item(i)],
+                        span,
+                    )?);
+                }
                 Value::array(pairs, span)?
             }
-            (Value::Array(xs, _), "sorted") => {
-                let mut items = xs.to_vec();
-                items.sort_by(order);
-                Value::array(items, span)?
-            }
+            (Value::Array(xs, _), "sorted") => match xs {
+                Buffer::Packed(p) => {
+                    let mut data = p.data.clone();
+                    match p.kind {
+                        Kind::Int => data.sort_unstable_by_key(|&w| w as i64),
+                        Kind::Char => data.sort_unstable(),
+                        Kind::Bool => {
+                            let zeros = data.iter().filter(|&&w| w == 0).count();
+                            data[..zeros].fill(0);
+                            data[zeros..].fill(1);
+                        }
+                        Kind::Float => {
+                            data.sort_by(|&a, &b| cmp_f64(f64::from_bits(a), f64::from_bits(b)));
+                        }
+                    }
+                    Value::Array(Buffer::packed(p.kind, data), 1)
+                }
+                _ => {
+                    let mut items = xs.to_vec();
+                    items.sort_by(order);
+                    Value::array(items, span)?
+                }
+            },
             (Value::Array(xs, _), "sort_by_key") => {
                 let mut pairs = Vec::with_capacity(xs.len());
-                for item in xs.iter() {
+                for i in 0..xs.len() {
+                    let item = xs.item(i);
                     let key = self.apply(&args[0], vec![item.clone()], span)?;
                     pairs.push((key, item));
                 }
                 pairs.sort_by(|(a, _), (b, _)| order(a, b));
-                Value::array(pairs.into_iter().map(|(_, x)| x.clone()).collect(), span)?
+                Value::array(pairs.into_iter().map(|(_, x)| x).collect(), span)?
             }
             (Value::Array(xs, _), "sort_by") => {
                 let items = sort_by(xs, |a, b| {
@@ -570,22 +634,109 @@ pub(crate) trait Operations: Sized {
                 })?;
                 Value::array(items, span)?
             }
-            (Value::Array(xs, _), "contains") => Value::Lit(Literal::Bool(xs.contains(&args[0]))),
-            (Value::Array(xs, _), "index_of") => optional(
-                xs.iter()
-                    .position(|v| v == &args[0])
-                    .map(|i| Value::Lit(Literal::Int(i as i64))),
-                span,
-            )?,
-            (Value::Array(xs, _), "dedup") => {
-                let mut items = xs.to_vec();
-                items.dedup();
-                Value::array(items, span)?
+            (Value::Array(xs, _), "contains" | "index_of") => {
+                let pos = match xs {
+                    Buffer::Packed(p) => match p.kind {
+                        Kind::Int => match &args[0] {
+                            Value::Lit(Literal::Int(target)) => {
+                                let w = *target as u64;
+                                p.data.iter().position(|&x| x == w)
+                            }
+                            _ => None,
+                        },
+                        Kind::Bool => match &args[0] {
+                            Value::Lit(Literal::Bool(target)) => {
+                                let w = u64::from(*target);
+                                p.data.iter().position(|&x| x == w)
+                            }
+                            _ => None,
+                        },
+                        Kind::Char => match &args[0] {
+                            Value::Lit(Literal::Char(target)) => {
+                                let w = u64::from(*target as u32);
+                                p.data.iter().position(|&x| x == w)
+                            }
+                            _ => None,
+                        },
+                        Kind::Float => match args[0].float() {
+                            Some(target) if !target.is_nan() => {
+                                p.data.iter().position(|&x| f64::from_bits(x) == target)
+                            }
+                            _ => None,
+                        },
+                    },
+                    _ => xs.iter().position(|v| v == &args[0]),
+                };
+                if op == "contains" {
+                    Value::Lit(Literal::Bool(pos.is_some()))
+                } else {
+                    optional(pos.map(|i| Value::Lit(Literal::Int(i as i64))), span)?
+                }
             }
-            (Value::Array(xs, _), "unique") => Value::array(unique(xs), span)?,
-            (Value::Array(xs, _), "reverse") => {
-                Value::array(xs.iter().rev().cloned().collect(), span)?
-            }
+            (Value::Array(xs, _), "dedup") => match xs {
+                Buffer::Packed(p) => {
+                    let mut data = p.data.clone();
+                    match p.kind {
+                        Kind::Int | Kind::Bool | Kind::Char => data.dedup(),
+                        Kind::Float => {
+                            data.dedup_by(|a, b| f64::from_bits(*a) == f64::from_bits(*b));
+                        }
+                    }
+                    Value::Array(Buffer::packed(p.kind, data), 1)
+                }
+                _ => {
+                    let mut items = xs.to_vec();
+                    items.dedup();
+                    Value::array(items, span)?
+                }
+            },
+            (Value::Array(xs, _), "unique") => match xs {
+                Buffer::Packed(p) => {
+                    let mut out = Vec::with_capacity(p.data.len().min(1024));
+                    match p.kind {
+                        Kind::Int | Kind::Char => {
+                            let mut seen = HashSet::with_capacity(p.data.len().min(4096));
+                            for &w in &p.data {
+                                if seen.insert(w) {
+                                    out.push(w);
+                                }
+                            }
+                        }
+                        Kind::Bool => {
+                            let mut seen = [false; 2];
+                            for &w in &p.data {
+                                let idx = usize::from(w != 0);
+                                if !seen[idx] {
+                                    seen[idx] = true;
+                                    out.push(w);
+                                }
+                            }
+                        }
+                        Kind::Float => {
+                            let mut seen = HashSet::with_capacity(p.data.len().min(4096));
+                            for &w in &p.data {
+                                let n = f64::from_bits(w);
+                                if n.is_nan() || seen.insert(if n == 0.0 { 0 } else { w }) {
+                                    out.push(w);
+                                }
+                            }
+                        }
+                    }
+                    Value::Array(Buffer::packed(p.kind, out), 1)
+                }
+                _ => Value::array(unique(xs), span)?,
+            },
+            (Value::Array(xs, d), "reverse") => match xs {
+                Buffer::Packed(p) => {
+                    let mut data = p.data.clone();
+                    data.reverse();
+                    Value::Array(Buffer::packed(p.kind, data), 1)
+                }
+                _ => Value::Array(
+                    Buffer::from(xs.iter().rev().cloned().collect::<Vec<_>>()),
+                    *d,
+                ),
+            },
             (Value::Array(xs, d), "concat" | "extend") => {
                 let Value::Array(ys, e) = &args[0] else {
                     unreachable!()
@@ -597,21 +748,42 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "windows" | "chunks") => {
                 let width =
                     usize::try_from(count_arg(&args[0], op, span, true)?).unwrap_or(usize::MAX);
-                let wrap = |s: &[Value]| Value::array(s.to_vec(), span);
-                let parts = if op == "windows" {
-                    if (xs.len() + 1).saturating_sub(width).saturating_mul(width) > 1_048_576 {
-                        return Err(Diagnostic::new(
-                            "SHK-R005",
-                            span,
-                            "window output exceeds element limit",
-                        )
-                        .into());
+                if op == "windows"
+                    && (xs.len() + 1).saturating_sub(width).saturating_mul(width) > 1_048_576
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-R005",
+                        span,
+                        "window output exceeds element limit",
+                    )
+                    .into());
+                }
+                match xs {
+                    Buffer::Packed(p) => {
+                        let parts: Vec<Value> = if op == "windows" {
+                            p.data
+                                .windows(width)
+                                .map(|s| Value::Array(Buffer::packed(p.kind, s.to_vec()), 1))
+                                .collect()
+                        } else {
+                            p.data
+                                .chunks(width)
+                                .map(|s| Value::Array(Buffer::packed(p.kind, s.to_vec()), 1))
+                                .collect()
+                        };
+                        let depth = if parts.is_empty() { 1 } else { 2 };
+                        Value::Array(Buffer::Values(Arc::new(parts)), depth)
                     }
-                    xs.windows(width).map(wrap).collect::<Result<Vec<_>, _>>()?
-                } else {
-                    xs.chunks(width).map(wrap).collect::<Result<Vec<_>, _>>()?
-                };
-                Value::array(parts, span)?
+                    _ => {
+                        let wrap = |s: &[Value]| Value::array(s.to_vec(), span);
+                        let parts = if op == "windows" {
+                            xs.windows(width).map(wrap).collect::<Result<Vec<_>, _>>()?
+                        } else {
+                            xs.chunks(width).map(wrap).collect::<Result<Vec<_>, _>>()?
+                        };
+                        Value::array(parts, span)?
+                    }
+                }
             }
             (Value::Array(xs, _), "first") => optional((!xs.is_empty()).then(|| xs.item(0)), span)?,
             (Value::Array(xs, _), "last") => {
@@ -646,76 +818,74 @@ pub(crate) trait Operations: Sized {
             )?,
             (Value::Map(..) | Value::Set(_), "range" | "range_inclusive") => {
                 use std::ops::Bound::*;
-                let start = Key::from_value(&args[0]);
-                let end = Key::from_value(&args[1]);
-                let mut items = vec![];
-                if start <= end {
-                    let bounds = (
-                        Included(start),
-                        if op == "range" {
-                            Excluded(end)
-                        } else {
-                            Included(end)
-                        },
-                    );
-                    match &base {
-                        Value::Map(m, _) => {
-                            for (key, value) in m.range(bounds) {
-                                items.push(Value::variant(
-                                    shiki_syntax::TUPLE,
-                                    vec![key.value(), value.clone()],
-                                    span,
-                                )?);
-                            }
-                        }
-                        Value::Set(s) => items.extend(s.range(bounds).map(Key::value)),
+                let end = Key::into_key(args.pop().unwrap());
+                let start = Key::into_key(args.pop().unwrap());
+                let non_empty = if op == "range" {
+                    start < end
+                } else {
+                    start <= end
+                };
+                if !non_empty {
+                    Value::Iterator(
+                        Source::Array(Buffer::Values(Arc::new(vec![]))).pipeline(),
+                        1,
+                    )
+                } else {
+                    let end_bound = if op == "range" {
+                        Excluded(end)
+                    } else {
+                        Included(end)
+                    };
+                    match base {
+                        Value::Map(m, d) => Value::Iterator(
+                            Source::MapRange(m, Included(start), end_bound).pipeline(),
+                            d,
+                        ),
+                        Value::Set(s) => Value::Iterator(
+                            Source::SetRange(s, Included(start), end_bound).pipeline(),
+                            1,
+                        ),
                         _ => unreachable!(),
                     }
                 }
-                let depth = Value::depth(items.iter(), span)?;
-                Value::Iterator(Source::Array(items.into()).pipeline(), depth)
             }
             (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
             (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
             (Value::Map(m, _), "contains_key") => {
-                Value::Lit(Literal::Bool(m.contains_key(&Key::from_value(&args[0]))))
+                let key = Key::into_key(args.pop().unwrap());
+                Value::Lit(Literal::Bool(m.contains_key(&key)))
             }
-            (Value::Map(m, _), "get") => match m.get(&Key::from_value(&args[0])) {
-                Some(v) => Value::variant("Some", vec![v.clone()], span)?,
-                None => Value::variant("None", vec![], span)?,
-            },
-            (Value::Map(..), "insert" | "remove") => {
-                let Value::Map(mut map, _) = base else {
-                    unreachable!()
-                };
-                let key = Key::from_value(&args[0]);
-                if op == "insert" {
-                    Arc::make_mut(&mut map).insert(key, args.pop().unwrap());
-                } else {
-                    Arc::make_mut(&mut map).remove(&key);
+            (Value::Map(m, _), "get") => {
+                let key = Key::into_key(args.pop().unwrap());
+                match m.get(&key) {
+                    Some(v) => Value::variant("Some", vec![v.clone()], span)?,
+                    None => Value::variant("None", vec![], span)?,
                 }
-                let depth = Value::depth(map.values(), span)?;
-                Value::Map(map, depth)
+            }
+            (Value::Map(..), "insert" | "remove") => {
+                let mut out = base;
+                if op == "insert" {
+                    let val = args.pop().unwrap();
+                    let key = args.pop().unwrap();
+                    out.map_insert_in_place(key, val, span)?;
+                } else {
+                    let key = args.pop().unwrap();
+                    out.map_remove_in_place(key, span)?;
+                }
+                out
             }
             (Value::Set(s), "contains") => {
-                Value::Lit(Literal::Bool(s.contains(&Key::from_value(&args[0]))))
+                let key = Key::into_key(args.pop().unwrap());
+                Value::Lit(Literal::Bool(s.contains(&key)))
             }
             (Value::Set(_), "insert" | "remove") => {
-                let Value::Set(mut set) = base else {
-                    unreachable!()
-                };
-                let key = Key::from_value(&args[0]);
-                if op == "insert" {
-                    Arc::make_mut(&mut set).insert(key);
-                } else {
-                    Arc::make_mut(&mut set).remove(&key);
-                }
-                Value::Set(set)
+                let mut out = base;
+                let key = args.pop().unwrap();
+                out.set_mutate_in_place(op, key);
+                out
             }
             (Value::Map(m, d), "entries" | "iter") => {
-                let keys = Source::Keys(m.clone()).pipeline();
-                let vals = Source::Values(m.clone()).pipeline();
-                Value::Iterator(Source::Zip(keys, vals).pipeline(), *d)
+                Value::Iterator(Source::Entries(m.clone()).pipeline(), *d)
             }
             (Value::Map(m, d), "values") => {
                 Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
@@ -728,21 +898,29 @@ pub(crate) trait Operations: Sized {
             (Value::Iterator(p, _), "to_sorted_set") => {
                 let mut set = BTreeSet::new();
                 self.traverse(p, span, |_, v| {
-                    set.insert(Key::from_value(&v));
+                    set.insert(Key::into_key(v));
                     Ok(false)
                 })?;
                 Value::Set(Arc::new(set))
             }
             (Value::Iterator(p, _), "to_sorted_map") => {
                 let mut map = std::collections::BTreeMap::new();
+                let mut depth = 1usize;
+                let mut overwritten = false;
                 self.traverse(p, span, |_, v| {
                     let Value::Variant(_, fields, _) = v else {
                         unreachable!()
                     };
-                    map.insert(Key::from_value(&fields[0]), fields[1].clone());
+                    let val = fields[1].clone();
+                    depth = depth.max(Value::depth(std::iter::once(&val), span)?);
+                    if map.insert(Key::from_value(&fields[0]), val).is_some() {
+                        overwritten = true;
+                    }
                     Ok(false)
                 })?;
-                let depth = Value::depth(map.values(), span)?;
+                if overwritten && depth > 1 {
+                    depth = Value::depth(map.values(), span)?;
+                }
                 Value::Map(Arc::new(map), depth)
             }
             (
@@ -752,18 +930,32 @@ pub(crate) trait Operations: Sized {
             ) => {
                 let mut queue = crate::queue::Queue::empty(op, &args, span)?;
                 self.traverse(p, span, |vm, v| {
-                    queue = queue.push(vm, v, false, span)?;
+                    queue.push_in_place(vm, v, false, span)?;
                     Ok(false)
                 })?;
                 queue.value()
             }
-            (Value::Iterator(p, _), "collect") => {
-                let mut output = vec![];
+            (Value::Iterator(p, d), "collect") => {
+                if p.stages.is_empty() {
+                    if let Source::Chars(s) = &p.source {
+                        let data: Vec<u64> = s.chars().map(|c| u64::from(c as u32)).collect();
+                        return Ok(Value::Array(Buffer::packed(Kind::Char, data), 1));
+                    }
+                    if let Source::Array(xs) = &p.source {
+                        return Ok(Value::Array(xs.clone(), *d));
+                    }
+                }
+                let hint = crate::cursor::upper_bound(p)
+                    .map(|n| n.min(65_536) as usize)
+                    .unwrap_or(0);
+                let mut buf = Buffer::Values(Arc::new(Vec::new()));
+                let mut depth = 1usize;
                 self.traverse(p, span, |_, v| {
-                    output.push(v);
+                    depth = depth.max(Value::depth(std::iter::once(&v), span)?);
+                    buf.push_with_capacity(v, hint);
                     Ok(false)
                 })?;
-                Value::array(output, span)?
+                Value::Array(buf, depth)
             }
             (Value::Iterator(p, _), "sum" | "product") => {
                 let mut acc = args.pop().expect("typed identity");
@@ -838,6 +1030,14 @@ pub(crate) trait Operations: Sized {
                 result
             }
             (Value::Iterator(p, _), "find" | "position" | "count") => {
+                if op == "count"
+                    && let Some(n) = crate::cursor::exact_len(p)
+                {
+                    let count = i64::try_from(n).map_err(|_| {
+                        Diagnostic::new("SHK-R001", span, "iterator count overflow")
+                    })?;
+                    return Ok(Value::Lit(Literal::Int(count)));
+                }
                 let mut index = 0_i64;
                 let mut found = None;
                 self.traverse(p, span, |vm, v| {

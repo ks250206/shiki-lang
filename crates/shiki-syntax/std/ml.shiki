@@ -9,7 +9,8 @@ fn shuffle(n: Int, seed: Int) -> Result[Array[Int], String] {
   if n < 2 || n > 65536 || seed < 1 || seed >= 2147483647 {
     return Err("invalid dataset length or seed")
   }
-  let mut indices = (0..<n).map(fn(i: Int) { i }).collect()
+  let mut indices: Array[Int] = []
+  for i in 0..<n { indices = indices.push(i) }
   let mut s = seed
   for i in 0..<(n - 1) {
     s = (s * 48271) % 2147483647
@@ -135,30 +136,42 @@ pub fn logistic(x: Array[F64], y: Array[F64], rate: F64, steps: Int) -> Result[M
     return Err("invalid logistic parameters")
   }
   let s = scaler(x)?
-  for label in y {
-    if !binary(label) {
+  let n = y.len()
+  for i in 0..<n {
+    if !binary(y[i]) {
       return Err("expected binary labels")
     }
   }
-  let z = x.iter().map(fn(v: F64) { transform(s, v) }).collect()
-  let loss = fn(p: Array[F64]) {
-    let mut total = 0.0
-    for i in 0..<y.len() {
-      let t = p[0] * z[i] + p[1]
-      let softplus = if t > 0.0 { t + (1.0 + (-t).exp()).ln() } else { (1.0 + t.exp()).ln() }
-      total += softplus - y[i] * t
+  let mean = s.mean
+  let inv_scale = 1.0 / s.scale
+  let mut z: Array[F64] = []
+  for i in 0..<n { z = z.push((x[i] - mean) * inv_scale) }
+  let inv_n = 1.0 / n.to_f64()
+  let mut p0 = 0.0
+  let mut p1 = 0.0
+  for _ in 0..<steps {
+    let mut g0 = 0.0
+    let mut g1 = 0.0
+    for i in 0..<n {
+      let zi = z[i]
+      let t = p0 * zi + p1
+      let prob = if t >= 0.0 {
+        1.0 / (1.0 + (-t).exp())
+      } else {
+        let e = t.exp()
+        e / (1.0 + e)
+      }
+      let diff = prob - y[i]
+      g0 += diff * zi
+      g1 += diff
     }
-    total / y.len().to_f64()
+    p0 -= rate * g0 * inv_n
+    p1 -= rate * g1 * inv_n
   }
-  let mut p = [0.0, 0.0]
-  for i in 0..<steps {
-    let g = p.grad(loss)?
-    p = [p[0] - rate * g[0], p[1] - rate * g[1]]
-  }
-  if !p[0].is_finite() || !p[1].is_finite() {
+  if !p0.is_finite() || !p1.is_finite() {
     return Err("non-finite model")
   }
-  Ok(Model { scaler: s, slope: p[0], intercept: p[1] })
+  Ok(Model { scaler: s, slope: p0, intercept: p1 })
 }
 
 pub struct Scores {
@@ -232,11 +245,18 @@ fn fit_columns(rows: Array[Array[F64]], limit: Int, classification: Bool) -> Res
   let mut scales: Array[Scaler] = []
   let mut constants: Array[Int] = []
   for j in 0..<width {
-    let col = rows.iter().map(fn(row: Array[F64]) { row[j] }).collect()
-    if classification && col[0].is_finite() && col.iter().all(fn(x: F64) { x == col[0] }) {
+    let mut col: Array[F64] = []
+    let first = rows[0][j]
+    let mut all_const = classification && first.is_finite()
+    for i in 0..<rows.len() {
+      let v = rows[i][j]
+      col = col.push(v)
+      if all_const && v != first { all_const = false }
+    }
+    if all_const {
       // A zero training coordinate contributes no gradient to its weights.
       constants = constants.push(j)
-      scales = scales.push(Scaler { mean: col[0], scale: 1.0 })
+      scales = scales.push(Scaler { mean: first, scale: 1.0 })
     } else {
       scales = scales.push(scaler(col)?)
     }
@@ -304,16 +324,47 @@ pub fn fit_linear_tol(rows: Array[Array[F64]], y: Array[F64], rate: F64, steps: 
     return Err("sample count mismatch")
   }
   let scales = columns(rows)?
-  let x = design(rows, scales)?
-  let loss = fn(w: Array[F64]) {
-    let mut total = 0.0
-    for i in 0..<x.len() {
-      let error = dot(x[i], w, 0) - y[i]
-      total += error * error
-    }
-    total / x.len().to_f64()
+  let d = scales.len() + 1
+  if !rate.is_finite() || rate <= 0.0 || steps < 1 || steps > 10000 || d > 65536 || !tolerance.is_finite() || tolerance < 0.0 {
+    return Err("invalid optimization parameters")
   }
-  let w = minimize(loss, scales.len() + 1, rate, steps, tolerance)?
+  let x = design(rows, scales)?
+  let n = x.len()
+  let mut xf: Array[F64] = []
+  for i in 0..<n {
+    let row = x[i]
+    for j in 0..<d { xf = xf.push(row[j]) }
+  }
+  let mut w: Array[F64] = []
+  let mut g: Array[F64] = []
+  for _ in 0..<d {
+    w = w.push(0.0)
+    g = g.push(0.0)
+  }
+  let scale_g = 2.0 / n.to_f64()
+  for _ in 0..<steps {
+    for j in 0..<d { g[j] = 0.0 }
+    for i in 0..<n {
+      let base = i * d
+      let mut pred = 0.0
+      for j in 0..<d { pred += xf[base + j] * w[j] }
+      let err = pred - y[i]
+      for j in 0..<d { g[j] += err * xf[base + j] }
+    }
+    let mut converged = tolerance > 0.0
+    for j in 0..<d {
+      let gj = g[j] * scale_g
+      g[j] = gj
+      if converged && !(gj.abs() <= tolerance) { converged = false }
+    }
+    if converged { break }
+    for j in 0..<d {
+      w[j] -= rate * g[j]
+      if !w[j].is_finite() {
+        return Err("non-finite weight")
+      }
+    }
+  }
   Ok(Regressor { scales: scales, weights: w })
 }
 
@@ -335,13 +386,20 @@ pub struct Classifier {
 // Subtract the maximum before exponentiating. The common shift cancels
 // from the loss and probabilities, including when scores are tied.
 fn logits(x: Array[F64], w: Array[F64], classes: Int) -> Array[F64] {
-  let raw = (0..<classes).map(fn(k: Int) { dot(x, w, k) }).collect()
-  let mut high = raw[0]
-  for score in raw {
-    if score > high { high = score }
+  let d = x.len()
+  let mut raw: Array[F64] = []
+  let mut high = 0.0
+  for k in 0..<classes {
+    let start = k * d
+    let mut s = 0.0
+    for j in 0..<d { s += x[j] * w[start + j] }
+    if k == 0 || s > high { high = s }
+    raw = raw.push(s)
   }
   let shift = high.stop_gradient()
-  raw.iter().map(fn(v: F64) { v - shift }).collect()
+  let mut out: Array[F64] = []
+  for k in 0..<classes { out = out.push(raw[k] - shift) }
+  out
 }
 
 fn normalizer(z: Array[F64]) -> F64 {
@@ -366,18 +424,20 @@ fn fit_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rat
   if rows.len() != labels.len() || classes < 2 || classes > rows.len() || classes > 65536 {
     return Err("invalid class or sample count")
   }
-  let mut seen = (0..<classes).map(fn(i: Int) { false }).collect()
+  let mut seen: Array[Bool] = []
+  for _ in 0..<classes { seen = seen.push(false) }
   for k in labels {
     if k < 0 || k >= classes {
       return Err("label outside class range")
     }
     seen[k] = true
   }
-  if seen.iter().any(fn(present: Bool) { !present }) {
-    return Err("missing training class")
+  for present in seen {
+    if !present { return Err("missing training class") }
   }
   let (scales, constants) = fit_columns(rows, limit, true)?
-  if classes > 65536 / (scales.len() + 1) {
+  let d = scales.len() + 1
+  if classes > 65536 / d {
     return Err("too many classifier weights")
   }
   let x = design(rows, scales)?
@@ -385,15 +445,65 @@ fn fit_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rat
     let weights = Cnn.softmax_fit(limit, x, labels, classes, rate, steps)?
     return Ok(Classifier { scales: scales, weights: weights, classes: classes, constant_features: constants })
   }
-  let loss = fn(w: Array[F64]) {
-    let mut total = 0.0
-    for i in 0..<x.len() {
-      let z = logits(x[i], w, classes)
-      total += normalizer(z).ln() - z[labels[i]]
-    }
-    total / x.len().to_f64()
+  let count = d * classes
+  if !rate.is_finite() || rate <= 0.0 || steps < 1 || steps > 10000 || count > 65536 || !tolerance.is_finite() || tolerance < 0.0 {
+    return Err("invalid optimization parameters")
   }
-  let w = minimize(loss, (scales.len() + 1) * classes, rate, steps, tolerance)?
+  let n = x.len()
+  let mut xf: Array[F64] = []
+  for i in 0..<n {
+    let row = x[i]
+    for j in 0..<d { xf = xf.push(row[j]) }
+  }
+  let mut w: Array[F64] = []
+  let mut g: Array[F64] = []
+  for _ in 0..<count {
+    w = w.push(0.0)
+    g = g.push(0.0)
+  }
+  let mut scores_buf: Array[F64] = []
+  for _ in 0..<classes { scores_buf = scores_buf.push(0.0) }
+  let inv_n = 1.0 / n.to_f64()
+  for _ in 0..<steps {
+    for p in 0..<count { g[p] = 0.0 }
+    for i in 0..<n {
+      let base = i * d
+      let yi = labels[i]
+      let mut high = 0.0
+      for k in 0..<classes {
+        let wbase = k * d
+        let mut s = 0.0
+        for j in 0..<d { s += xf[base + j] * w[wbase + j] }
+        scores_buf[k] = s
+        if k == 0 || s > high { high = s }
+      }
+      let mut total = 0.0
+      for k in 0..<classes {
+        let e = (scores_buf[k] - high).exp()
+        scores_buf[k] = e
+        total += e
+      }
+      let inv_total = 1.0 / total
+      for k in 0..<classes {
+        let coeff = scores_buf[k] * inv_total - (if k == yi { 1.0 } else { 0.0 })
+        let wbase = k * d
+        for j in 0..<d { g[wbase + j] += coeff * xf[base + j] }
+      }
+    }
+    let mut converged = tolerance > 0.0
+    for p in 0..<count {
+      let gp = g[p] * inv_n
+      g[p] = gp
+      if converged && !(gp.abs() <= tolerance) { converged = false }
+    }
+    if converged { break }
+    for p in 0..<count {
+      w[p] -= rate * g[p]
+      if !w[p].is_finite() {
+        return Err("non-finite weight")
+      }
+    }
+  }
   Ok(Classifier { scales: scales, weights: w, classes: classes, constant_features: constants })
 }
 
@@ -416,8 +526,8 @@ pub fn classify(model: Classifier, row: Array[F64]) -> Result[Int, String] {
   Ok(best)
 }
 
-// Householder QR on the standardized dynamic design, including intercept.
-// Apply every reflector to the target as well. Never form X^T X.
+// Householder QR on the standardized dynamic design, including intercept,
+// delegated to the native column-pivoted QR least-squares solver.
 pub fn fit_linear_qr(rows: Array[Array[F64]], y: Array[F64]) -> Result[Regressor, String] {
   if rows.len() != y.len() {
     return Err("sample count mismatch")
@@ -428,48 +538,22 @@ pub fn fit_linear_qr(rows: Array[Array[F64]], y: Array[F64]) -> Result[Regressor
   if n < d || n > 65536 / d {
     return Err("invalid QR dimensions")
   }
-  let x = design(rows, scales)?
-  let mut a = (0..<(n * d)).map(fn(i: Int) { x[i % n][i / n] }).collect()
-  let mut rhs = y
-  for v in y { if !v.is_finite() {
+  for v in y {
+    if !v.is_finite() {
       return Err("non-finite target")
     }
   }
-  let mut reflection = y
-  for k in 0..<d {
-    let mut norm = 0.0
-    for i in k..<n {
-      let v = a[k * n + i]
-      norm += v * v
-    }
-    norm = norm.sqrt()
-    if !norm.is_finite() || norm <= 2.220446049250313e-16 * n.to_f64() * n.to_f64().sqrt() {
-      return Err("rank deficient design")
-    }
-    let sign = if a[k * n + k] >= 0.0 { 1.0 } else { -1.0 }
-    let first = a[k * n + k] + sign * norm
-    let beta = sign * first / norm
-    for i in k..<n { reflection[i] = if i == k { 1.0 } else { a[k * n + i] / first } }
-    for j in (k + 1)..<(d + 1) {
-      let mut dot = 0.0
-      for i in k..<n {
-        let v = if j == d { rhs[i] } else { a[j * n + i] }
-        dot += v * reflection[i]
-      }
-      for i in k..<n {
-        let change = beta * dot * reflection[i]
-        if j == d { rhs[i] -= change } else { a[j * n + i] -= change }
-      }
-    }
-    a[k * n + k] = -sign * norm
+  let x = design(rows, scales)?
+  let mut a: Array[F64] = []
+  for i in 0..<n {
+    let row = x[i]
+    for j in 0..<d { a = a.push(row[j]) }
   }
-  let mut w = (0..<d).map(fn(j: Int) { 0.0 }).collect()
-  for k in 0..<d {
-    let i = d - k - 1
-    let mut v = rhs[i]
-    for j in (i + 1)..<d { v -= a[j * n + i] * w[j] }
-    w[i] = v / a[i * n + i]
-    if !w[i].is_finite() {
+  let w = Linear.least_squares([n, d], a, [n], y).map_err(fn(e: String) {
+    if e == "rank-deficient linear system" { "rank deficient design" } else { e }
+  })?
+  for wi in w {
+    if !wi.is_finite() {
       return Err("non-finite QR solution")
     }
   }

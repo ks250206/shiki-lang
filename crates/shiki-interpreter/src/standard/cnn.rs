@@ -307,7 +307,8 @@ fn cross_entropy(logits: &[f64], labels: &[usize], classes: usize) -> Data<(f64,
     {
         return Err("invalid labels or logits".into());
     }
-    let mut gradient = softmax(logits, classes);
+    let inv_n = 1.0 / labels.len() as f64;
+    let mut gradient = vec![0.; logits.len()];
     let mut loss = 0.;
     for ((row, g), &target) in logits
         .chunks_exact(classes)
@@ -315,14 +316,24 @@ fn cross_entropy(logits: &[f64], labels: &[usize], classes: usize) -> Data<(f64,
         .zip(labels)
     {
         let top = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        loss += (top - row[target]) + row.iter().map(|z| (z - top).exp()).sum::<f64>().ln();
+        let mut sum = 0.;
+        for (dst, &z) in g.iter_mut().zip(row) {
+            let e = (z - top).exp();
+            *dst = e;
+            sum += e;
+        }
+        loss += (top - row[target]) + sum.ln();
+        let inv_sum = 1.0 / sum;
+        for v in g.iter_mut() {
+            *v *= inv_sum;
+        }
         g[target] -= 1.;
-        for v in g {
-            *v /= labels.len() as f64;
+        for v in g.iter_mut() {
+            *v *= inv_n;
         }
     }
     finite(&[loss])?;
-    Ok((loss / labels.len() as f64, gradient))
+    Ok((loss * inv_n, gradient))
 }
 
 impl Stage {
@@ -372,14 +383,19 @@ impl Stage {
         ];
         let tile = MAX / fan.max(channels);
         let mut back = back;
+        let kernel_t = back.is_some().then(|| transpose(kernel, channels, fan));
+        let mut patches = Vec::new();
+        let mut delta = Vec::new();
         for start in (0..sites).step_by(tile) {
             let end = (start + tile).min(sites);
             let columns = end - start;
-            let mut patches = vec![0.; fan * columns];
+            patches.clear();
+            patches.resize(fan * columns, 0.);
             self.patches(start..end, |a, b| patches[b] = x[a]);
             let index = |c: usize, site: usize| (site / area * channels + c) * area + site % area;
             if let Some((dy, dw)) = back.as_mut() {
-                let mut delta = vec![0.; channels * columns];
+                delta.clear();
+                delta.resize(channels * columns, 0.);
                 for c in 0..channels {
                     for site in start..end {
                         let g = dy[index(c, site)];
@@ -398,7 +414,7 @@ impl Stage {
                 }
                 let dx = matmul(
                     Dtype::F32,
-                    &transpose(kernel, channels, fan),
+                    kernel_t.as_deref().unwrap(),
                     &delta,
                     [fan, channels, columns],
                 )?;
@@ -507,13 +523,20 @@ impl Stage {
                 } else {
                     (w[2 * a..3 * a].to_vec(), w[3 * a..].to_vec())
                 };
-                x.iter()
-                    .enumerate()
-                    .map(|(i, z)| {
-                        let j = i / self.input.area() % a;
-                        w[j] * (z - mean[j]) / (var[j] + 1e-5).sqrt() + w[a + j]
-                    })
-                    .collect()
+                let area = self.input.area();
+                let inv_std: Vec<f64> = var.iter().map(|v| (v + 1e-5).sqrt()).collect();
+                let mut out = Vec::with_capacity(x.len());
+                for (plane_idx, plane) in x.chunks_exact(area).enumerate() {
+                    let j = plane_idx % a;
+                    let m = mean[j];
+                    let gamma = w[j];
+                    let beta = w[a + j];
+                    let denom = inv_std[j];
+                    for &z in plane {
+                        out.push(gamma * (z - m) / denom + beta);
+                    }
+                }
+                out
             }
         })
     }
@@ -564,17 +587,39 @@ impl Stage {
             BatchNorm => {
                 let (mean, var) = self.moments(x);
                 let count = (x.len() / a) as f64;
+                let area = self.input.area();
                 let inv: Vec<_> = var.iter().map(|v| 1. / (v + 1e-5).sqrt()).collect();
                 let mut grad = x.to_vec();
-                for (i, z) in grad.iter_mut().enumerate() {
-                    let j = i / self.input.area() % a;
-                    *z = (*z - mean[j]) * inv[j];
-                    dw[j] += dy[i] * *z;
-                    dw[a + j] += dy[i];
+                for (plane_idx, (g_plane, dy_plane)) in grad
+                    .chunks_exact_mut(area)
+                    .zip(dy.chunks_exact(area))
+                    .enumerate()
+                {
+                    let j = plane_idx % a;
+                    let m = mean[j];
+                    let iv = inv[j];
+                    let mut sum_dw = 0.;
+                    let mut sum_db = 0.;
+                    for (z, &g) in g_plane.iter_mut().zip(dy_plane) {
+                        *z = (*z - m) * iv;
+                        sum_dw += g * *z;
+                        sum_db += g;
+                    }
+                    dw[j] += sum_dw;
+                    dw[a + j] += sum_db;
                 }
-                for (i, z) in grad.iter_mut().enumerate() {
-                    let j = i / self.input.area() % a;
-                    *z = w[j] * inv[j] * (dy[i] - (dw[a + j] + *z * dw[j]) / count);
+                for (plane_idx, (g_plane, dy_plane)) in grad
+                    .chunks_exact_mut(area)
+                    .zip(dy.chunks_exact(area))
+                    .enumerate()
+                {
+                    let j = plane_idx % a;
+                    let scale = w[j] * inv[j];
+                    let dj = dw[j];
+                    let db = dw[a + j];
+                    for (z, &g) in g_plane.iter_mut().zip(dy_plane) {
+                        *z = scale * (g - (db + *z * dj) / count);
+                    }
                 }
                 grad
             }
@@ -645,14 +690,16 @@ impl Plan {
             return Err("CNN training work limit exceeded".into());
         }
         let mut order: Vec<_> = (0..n).collect();
-        let mut losses = Vec::new();
-        let mut scores = Vec::new();
+        let mut losses = Vec::with_capacity(epochs);
+        let mut scores = Vec::with_capacity(epochs);
+        let mut data = Vec::with_capacity(batch.min(n) * d);
+        let mut labels = Vec::with_capacity(batch.min(n));
         for _ in 0..epochs {
             rng.shuffle(&mut order);
             let mut total = 0.;
             for rows in order.chunks(batch) {
-                let mut data = Vec::with_capacity(rows.len() * d);
-                let mut labels = Vec::with_capacity(rows.len());
+                data.clear();
+                labels.clear();
                 for &i in rows {
                     data.extend_from_slice(&train.values[i * d..(i + 1) * d]);
                     labels.push(train.labels[i]);
@@ -705,25 +752,60 @@ fn scalar(v: &V) -> Data<f64> {
     }
 }
 fn floats(v: &V, limit: usize) -> Data<Vec<f64>> {
-    values(v, limit)?.iter().map(scalar).collect()
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
+    if xs.len() > limit {
+        return Err("CNN element limit exceeded".into());
+    }
+    match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Float => {
+            let mut res = Vec::with_capacity(p.data.len());
+            for &w in &p.data {
+                let x = f64::from_bits(w);
+                if !x.is_finite() {
+                    return Err(
+                        "expected finite untracked data; use nn.backward for gradients".into(),
+                    );
+                }
+                res.push(x);
+            }
+            Ok(res)
+        }
+        _ => xs.iter().map(scalar).collect(),
+    }
 }
 fn indices(v: &V, limit: usize) -> Data<Vec<usize>> {
-    values(v, limit)?
-        .iter()
-        .map(|v| usize::try_from(v.integer()).map_err(|_| "invalid CNN index".into()))
-        .collect()
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
+    if xs.len() > limit {
+        return Err("CNN element limit exceeded".into());
+    }
+    match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+            let mut res = Vec::with_capacity(p.data.len());
+            for &w in &p.data {
+                res.push(usize::try_from(w as i64).map_err(|_| "invalid CNN index")?);
+            }
+            Ok(res)
+        }
+        _ => xs
+            .iter()
+            .map(|v| usize::try_from(v.integer()).map_err(|_| "invalid CNN index".into()))
+            .collect(),
+    }
 }
 fn float(v: f64) -> V {
     V::Lit(L::Float(v))
 }
-fn array(values: Vec<V>) -> Data<V> {
-    V::array(values, Span::default()).map_err(|e| e.message)
-}
 fn out(values: Vec<f64>) -> Data<V> {
-    array(values.into_iter().map(float).collect())
+    Ok(V::packed_floats(values))
 }
 fn ints(values: Vec<usize>) -> Data<V> {
-    array(values.into_iter().map(|x| int(x as i64)).collect())
+    Ok(V::packed_ints(
+        values.into_iter().map(|x| x as i64).collect(),
+    ))
 }
 fn tuple(values: Vec<V>) -> Data<V> {
     V::variant(TUPLE, values, Span::default()).map_err(|e| e.message)

@@ -129,41 +129,68 @@ fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Col
   let mut integers = true
   let mut floats = true
   let mut booleans = true
+  let mut int_vals: Array[Option[Int]] = []
+  let mut float_vals: Array[Option[F64]] = []
+  let mut bool_vals: Array[Option[Bool]] = []
   for value in values {
-    if value.is_none() {
-      missing = true
-    } else {
-      present = true
-      let text = value.unwrap_or("")
-      if booleans && text != "true" && text != "false" { booleans = false }
-      if integers || floats {
-        match text.to_int() {
-          Some(n) => {
-            // Avoid rounding large integral identifiers in mixed columns.
-            if floats && (n > 9007199254740992 || n < -9007199254740992) { floats = false }
-          },
-          None => {
-            integers = false
-            if floats {
-              let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
-              if !fraction || csv_float(text, decimal).is_none() { floats = false }
-            }
-          },
+    match value {
+      None => {
+        missing = true
+        if integers { int_vals = int_vals.push(None) }
+        if floats { float_vals = float_vals.push(None) }
+        if booleans { bool_vals = bool_vals.push(None) }
+      },
+      Some(text) => {
+        present = true
+        if booleans {
+          if text == "true" {
+            bool_vals = bool_vals.push(Some(true))
+          } else if text == "false" {
+            bool_vals = bool_vals.push(Some(false))
+          } else {
+            booleans = false
+          }
         }
-      }
+        if integers || floats {
+          match text.to_int() {
+            Some(n) => {
+              if integers { int_vals = int_vals.push(Some(n)) }
+              // Avoid rounding large integral identifiers in mixed columns.
+              if floats {
+                if n > 9007199254740992 || n < -9007199254740992 {
+                  floats = false
+                } else {
+                  float_vals = float_vals.push(Some(n.to_f64()))
+                }
+              }
+            },
+            None => {
+              integers = false
+              if floats {
+                let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
+                if !fraction {
+                  floats = false
+                } else {
+                  match csv_float(text, decimal) {
+                    Some(x) => { float_vals = float_vals.push(Some(x)) },
+                    None => { floats = false },
+                  }
+                }
+              }
+            },
+          }
+        }
+      },
     }
   }
   if present && integers {
-    let xs = values.iter().map(fn(v: Option[String]) { match v { Some(s) => s.to_int(), None => None, } }).collect()
-    return Ints(Series { name: name, nullable: missing, values: xs })
+    return Ints(Series { name: name, nullable: missing, values: int_vals })
   }
   if present && floats {
-    let xs = values.iter().map(fn(v: Option[String]) { match v { Some(s) => csv_float(s, decimal), None => None, } }).collect()
-    return Floats(Series { name: name, nullable: missing, values: xs })
+    return Floats(Series { name: name, nullable: missing, values: float_vals })
   }
   if present && booleans {
-    let xs = values.iter().map(fn(v: Option[String]) { match v { Some(s) => Some(s == "true"), None => None, } }).collect()
-    return Bools(Series { name: name, nullable: missing, values: xs })
+    return Bools(Series { name: name, nullable: missing, values: bool_vals })
   }
   Strings(Series { name: name, nullable: missing, values: values })
 }
@@ -222,7 +249,8 @@ pub fn select(df: DataFrame, names: Array[String]) -> Result[DataFrame, String] 
 }
 
 fn take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
-  let values = indices.iter().map(fn(i: Int) { s.values[i] }).collect()
+  let mut values: Array[Option[T]] = []
+  for i in indices { values = values.push(s.values[i]) }
   Series { name: s.name, nullable: s.nullable, values: values }
 }
 
@@ -239,8 +267,13 @@ pub fn filter(df: DataFrame, mask: Array[Bool]) -> Result[DataFrame, String] {
   if mask.len() != df.rows {
     return Err("filter length mismatch")
   }
-  let indices = (0..<df.rows).filter(fn(i: Int) { mask[i] }).collect()
-  frame(df.columns.iter().map(fn(c: Column) { gather(c, indices) }).collect())
+  let mut indices: Array[Int] = []
+  for i in 0..<df.rows {
+    if mask[i] { indices = indices.push(i) }
+  }
+  let mut cols: Array[Column] = []
+  for c in df.columns { cols = cols.push(gather(c, indices)) }
+  frame(cols)
 }
 
 // A key column always has one dtype. Canonical decimal encoding keeps
@@ -248,13 +281,23 @@ pub fn filter(df: DataFrame, mask: Array[Bool]) -> Result[DataFrame, String] {
 fn keys(df: DataFrame, name: String) -> Result[Array[Option[String]], String] {
   match column(df, name)? {
     Strings(s) => Ok(s.values),
-    Ints(s) => Ok(s.values.iter().map(fn(v: Option[Int]) { match v { Some(x) => Some(x.to_string()), None => None, } }).collect()),
+    Ints(s) => {
+      let mut out: Array[Option[String]] = []
+      for v in s.values {
+        match v {
+          Some(x) => { out = out.push(Some(x.to_string())) },
+          None => { out = out.push(None) },
+        }
+      }
+      Ok(out)
+    },
     _ => Err("expected String or Int key"),
   }
 }
 
 fn outer_take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
-  let values = indices.iter().map(fn(i: Int) { if i < 0 { None } else { s.values[i] } }).collect()
+  let mut values: Array[Option[T]] = []
+  for i in indices { values = values.push(if i < 0 { None } else { s.values[i] }) }
   nullable(s.name, values)
 }
 
@@ -293,42 +336,48 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
   // Build a chain per key in reverse order. Compute the output size before
   // materializing the row indices, even for many-to-many joins.
   let mut index: Map[String, (Int, Int)] = Map.new()
-  let mut next = (0..<b.len()).map(fn(i: Int) { -1 }).collect()
+  let mut next: Array[Int] = []
+  for _ in 0..<b.len() { next = next.push(-1) }
   for j in 0..<b.len() {
     let i = b.len() - j - 1
-    if b[i].is_some() {
-      let k = b[i].unwrap_or("")
-      let (head, size) = index.get(k).unwrap_or((-1, 0))
-      next[i] = head
-      index = index.insert(k, (i, size + 1))
+    match b[i] {
+      Some(k) => {
+        let (head, size) = index.get(k).unwrap_or((-1, 0))
+        next[i] = head
+        index = index.insert(k, (i, size + 1))
+      },
+      None => (),
     }
   }
   let mut n = 0
   for value in a {
-    let matches = if value.is_some() { index.get(value.unwrap_or("")).unwrap_or((-1, 0)).1 } else { 0 }
+    let matches = match value {
+      Some(k) => index.get(k).unwrap_or((-1, 0)).1,
+      None => 0,
+    }
     n += if matches == 0 && outer { 1 } else { matches }
     if n > 65536 / width {
       return Err("join exceeds 65536 cells")
     }
   }
-  let mut li = (0..<n).map(fn(i: Int) { 0 }).collect()
-  let mut ri = li
-  let mut row = 0
+  let mut li: Array[Int] = []
+  let mut ri: Array[Int] = []
   for i in 0..<a.len() {
-    let before = row
-    if a[i].is_some() {
-      let mut j = index.get(a[i].unwrap_or("")).unwrap_or((-1, 0)).0
-      while j >= 0 {
-        li[row] = i
-        ri[row] = j
-        row += 1
-        j = next[j]
-      }
+    let before = li.len()
+    match a[i] {
+      Some(k) => {
+        let mut j = index.get(k).unwrap_or((-1, 0)).0
+        while j >= 0 {
+          li = li.push(i)
+          ri = ri.push(j)
+          j = next[j]
+        }
+      },
+      None => (),
     }
-    if outer && before == row {
-      li[row] = i
-      ri[row] = -1
-      row += 1
+    if outer && before == li.len() {
+      li = li.push(i)
+      ri = ri.push(-1)
     }
   }
   let mut out: Array[Column] = []
@@ -374,7 +423,9 @@ pub fn row(df: DataFrame, index: Int) -> Result[Array[Cell], String] {
 }
 
 fn ordered(df: DataFrame, indices: Array[Int]) -> Result[DataFrame, String] {
-  frame(df.columns.iter().map(fn(c: Column) { gather(c, indices) }).collect())
+  let mut cols: Array[Column] = []
+  for c in df.columns { cols = cols.push(gather(c, indices)) }
+  frame(cols)
 }
 
 pub fn head(df: DataFrame, n: Int) -> Result[DataFrame, String] {
@@ -384,58 +435,67 @@ pub fn head(df: DataFrame, n: Int) -> Result[DataFrame, String] {
   if n >= df.rows {
     return Ok(df)
   }
-  ordered(df, (0..<n).map(fn(i: Int) { i }).collect())
+  let mut ids: Array[Int] = []
+  for i in 0..<n { ids = ids.push(i) }
+  ordered(df, ids)
 }
 
-fn before[T](a: Option[T], b: Option[T], descending: Bool, less: fn(T, T) -> Bool) -> Bool {
-  match a {
-    None => false,
-    Some(x) => match b {
-      None => true,
-      Some(y) => if descending { less(y, x) } else { less(x, y) },
-    },
+fn sorted_strings(s: Series[String], descending: Bool) -> Array[Int] {
+  let mut present: Array[Int] = []
+  let mut nulls: Array[Int] = []
+  for i in 0..<s.values.len() {
+    if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
   }
+  if descending { present = present.reverse() }
+  present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or("") })
+  if descending { present = present.reverse() }
+  present.concat(nulls)
 }
 
-// Stable bottom-up mergesort of row indices. Compare typed values directly
-// and take the left item on ties. Nulls stay last in either direction.
-fn sorted[T](s: Series[T], descending: Bool, less: fn(T, T) -> Bool) -> Array[Int] {
-  let n = s.values.len()
-  let mut ids = (0..<n).map(fn(i: Int) { i }).collect()
-  let mut scratch = ids
-  let mut size = 1
-  while size < n {
-    let mut start = 0
-    while start < n {
-      let mid = if start + size < n { start + size } else { n }
-      let end = if mid + size < n { mid + size } else { n }
-      let mut i = start
-      let mut j = mid
-      for dst in start..<end {
-        if j < end && (i == mid || before(s.values[ids[j]], s.values[ids[i]], descending, less)) {
-          scratch[dst] = ids[j]
-          j += 1
-        } else {
-          scratch[dst] = ids[i]
-          i += 1
-        }
-      }
-      start = end
+fn sorted_ints(s: Series[Int], descending: Bool) -> Array[Int] {
+  let mut present: Array[Int] = []
+  let mut nulls: Array[Int] = []
+  for i in 0..<s.values.len() {
+    if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+  }
+  if descending { present = present.reverse() }
+  present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0) })
+  if descending { present = present.reverse() }
+  present.concat(nulls)
+}
+
+fn sorted_floats(s: Series[F64], descending: Bool) -> Array[Int] {
+  let mut present: Array[Int] = []
+  let mut nulls: Array[Int] = []
+  for i in 0..<s.values.len() {
+    if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+  }
+  if descending { present = present.reverse() }
+  present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0.0) })
+  if descending { present = present.reverse() }
+  present.concat(nulls)
+}
+
+fn sorted_bools(s: Series[Bool], descending: Bool) -> Array[Int] {
+  let mut falses: Array[Int] = []
+  let mut trues: Array[Int] = []
+  let mut nulls: Array[Int] = []
+  for i in 0..<s.values.len() {
+    match s.values[i] {
+      Some(true) => { trues = trues.push(i) },
+      Some(false) => { falses = falses.push(i) },
+      None => { nulls = nulls.push(i) },
     }
-    let tmp = ids
-    ids = scratch
-    scratch = tmp
-    size *= 2
   }
-  ids
+  if descending { trues.concat(falses).concat(nulls) } else { falses.concat(trues).concat(nulls) }
 }
 
 pub fn sort_by(df: DataFrame, name: String, descending: Bool) -> Result[DataFrame, String] {
   let ids = match column(df, name)? {
-    Strings(s) => sorted(s, descending, fn(x: String, y: String) { x < y }),
-    Ints(s) => sorted(s, descending, fn(x: Int, y: Int) { x < y }),
-    Floats(s) => sorted(s, descending, fn(x: F64, y: F64) { x < y }),
-    Bools(s) => sorted(s, descending, fn(x: Bool, y: Bool) { !x && y }),
+    Strings(s) => sorted_strings(s, descending),
+    Ints(s) => sorted_ints(s, descending),
+    Floats(s) => sorted_floats(s, descending),
+    Bools(s) => sorted_bools(s, descending),
   }
   ordered(df, ids)
 }

@@ -338,15 +338,57 @@ pub struct Atom {
   pub b_iso: F64,
 }
 
+fn periodic_distance_sq(m: Array[F64], a: Vec3, b: Vec3) -> F64 {
+  let dx = a.x - b.x
+  let dy = a.y - b.y
+  let dz = a.z - b.z
+  let rx = dx - dx.round()
+  let ry = dy - dy.round()
+  let rz = dz - dz.round()
+  let m0 = m[0]
+  let m1 = m[1]
+  let m2 = m[2]
+  let m4 = m[4]
+  let m5 = m[5]
+  let m8 = m[8]
+  let cx0 = m0 * rx + m1 * ry + m2 * rz
+  let cy0 = m4 * ry + m5 * rz
+  let cz0 = m8 * rz
+  let mut best = cx0 * cx0 + cy0 * cy0 + cz0 * cz0
+  for i in -1..=1 {
+    let px = rx + i.to_f64()
+    for j in -1..=1 {
+      let py = ry + j.to_f64()
+      for k in -1..=1 {
+        if i == 0 && j == 0 && k == 0 { continue }
+        let pz = rz + k.to_f64()
+        let cx = m0 * px + m1 * py + m2 * pz
+        let cy = m4 * py + m5 * pz
+        let cz = m8 * pz
+        let d2 = cx * cx + cy * cy + cz * cz
+        if d2 < best { best = d2 }
+      }
+    }
+  }
+  best
+}
+
 fn expand_with(s: Structure, tolerance: F64) -> Array[Atom] {
   let m = metric(s.lattice)
+  let tol2 = tolerance * tolerance
   let mut atoms: Array[Atom] = []
   for site in s.sites {
     let mut seen: Array[Vec3] = []
     for op in s.operations {
       let p = wrap3(op.apply(site.position))
-      let known = seen
-      if !known.iter().any(fn(q: Vec3) { periodic_distance(m, p, q) < tolerance }) {
+      let mut dup = false
+      for q in seen {
+        if periodic_distance_sq(m, p, q) < tol2 {
+          dup = true
+          break
+        }
+      }
+      if !dup {
         seen = seen.push(p)
         atoms = atoms.push(Atom { label: site.label, element: site.element, position: p, occupancy: site.occupancy, b_iso: site.b_iso })
       }
@@ -467,34 +509,138 @@ pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Re
   if hm >= 200000 || km >= 200000 || lm >= 200000 || (hm + 1) * (2 * km + 1) * (2 * lm + 1) > 200000 {
     return Err("too many hkl to enumerate; lower max_two_theta")
   }
+  // Precompute reciprocal metric coefficients once (matches spectroscopy.d_spacing).
+  let ca = math.deg_to_rad(lat.alpha_deg).cos()
+  let cb = math.deg_to_rad(lat.beta_deg).cos()
+  let cg = math.deg_to_rad(lat.gamma_deg).cos()
+  let sa = math.deg_to_rad(lat.alpha_deg).sin()
+  let sb = math.deg_to_rad(lat.beta_deg).sin()
+  let sg = math.deg_to_rad(lat.gamma_deg).sin()
+  let vol_factor = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
+  if vol_factor <= 0.0 { return Err("degenerate crystal lattice angles") }
+  let s11 = sa * sa
+  let s22 = sb * sb
+  let s33 = sg * sg
+  let s12 = ca * cb - cg
+  let s23 = cb * cg - ca
+  let s13 = cg * ca - cb
+
+  // Pre-flatten all space-group operations (for systematic absences) and deduplicate
+  // point-group rotations (at most 48 vs up to 192 ops) for orbit checks.
+  let mut all_r: Array[Int] = []
+  let mut all_tx: Array[F64] = []
+  let mut all_ty: Array[F64] = []
+  let mut all_tz: Array[F64] = []
+  let mut uniq_r: Array[Int] = []
+  let mut uniq_count = 0
+  let num_ops = s.operations.len()
+  for op in s.operations {
+    let r = op.rotation
+    for idx in 0..<9 { all_r = all_r.push(r[idx]) }
+    all_tx = all_tx.push(op.translation.x)
+    all_ty = all_ty.push(op.translation.y)
+    all_tz = all_tz.push(op.translation.z)
+    let mut dup_rot = false
+    for u in 0..<uniq_count {
+      let base = u * 9
+      if uniq_r[base] == r[0] && uniq_r[base + 1] == r[1] && uniq_r[base + 2] == r[2] && uniq_r[base + 3] == r[3] && uniq_r[base + 4] == r[4] && uniq_r[base + 5] == r[5] && uniq_r[base + 6] == r[6] && uniq_r[base + 7] == r[7] && uniq_r[base + 8] == r[8] {
+        dup_rot = true
+        break
+      }
+    }
+    if !dup_rot {
+      for idx in 0..<9 { uniq_r = uniq_r.push(r[idx]) }
+      uniq_count += 1
+    }
+  }
+
+  let d_thresh = d_min - 1.0e-12
   let mut out: Array[Reflection] = []
   for h in 0..=hm {
+    let fh = h.to_f64() / lat.a
+    let h_f = h.to_f64()
     for k in -km..=km {
+      let fk = k.to_f64() / lat.b
+      let k_f = k.to_f64()
       for l in -lm..=lm {
         let canonical = h > 0 || (h == 0 && k > 0) || (h == 0 && k == 0 && l > 0)
-        if canonical {
-          let d = spec.d_spacing(lat, h, k, l)?
-          if d >= d_min - 1.0e-12 {
-            let v = [h, k, l]
-            if !absent(v, s.operations) {
-              let mut orbit: Array[Array[Int]] = []
-              let mut top = true
-              for op in s.operations {
-                let u = turn(v, op.rotation)
-                let w = u.iter().map(fn(x: Int) { -x }).collect()
-                for e in [u, w] {
-                  if greater(e, v) { top = false }
-                  if !orbit.contains(e) { orbit = orbit.push(e) }
-                }
-              }
-              if top {
-                match spec.bragg_two_theta(d, options.wavelength)? {
-                  Some(tt) => { out = out.push(Reflection { h: h, k: k, l: l, d: d, two_theta: tt, multiplicity: orbit.len() }) },
-                  None => (),
-                }
-              }
+        if !canonical { continue }
+        let fl = l.to_f64() / lat.c
+        let inv_d2 = (s11 * fh * fh + s22 * fk * fk + s33 * fl * fl + 2.0 * s12 * fh * fk + 2.0 * s23 * fk * fl + 2.0 * s13 * fl * fh) / vol_factor
+        if inv_d2 <= 0.0 { return Err("non-positive reciprocal spacing") }
+        let d = 1.0 / inv_d2.sqrt()
+        if d < d_thresh { continue }
+
+        // Fast-reject non-canonical orbit representatives before absence/orbit counting.
+        let mut top = true
+        for u in 0..<uniq_count {
+          let b = u * 9
+          let uh = h * uniq_r[b] + k * uniq_r[b + 3] + l * uniq_r[b + 6]
+          let uk = h * uniq_r[b + 1] + k * uniq_r[b + 4] + l * uniq_r[b + 7]
+          let ul = h * uniq_r[b + 2] + k * uniq_r[b + 5] + l * uniq_r[b + 8]
+          if uh > h || (uh == h && (uk > k || (uk == k && ul > l))) {
+            top = false
+            break
+          }
+          let wh = -uh
+          let wk = -uk
+          let wl = -ul
+          if wh > h || (wh == h && (wk > k || (wk == k && wl > l))) {
+            top = false
+            break
+          }
+        }
+        if !top { continue }
+
+        // Check systematic absence over all space-group operations.
+        let l_f = l.to_f64()
+        let mut is_absent = false
+        for o in 0..<num_ops {
+          let b = o * 9
+          if h * all_r[b] + k * all_r[b + 3] + l * all_r[b + 6] == h && h * all_r[b + 1] + k * all_r[b + 4] + l * all_r[b + 7] == k && h * all_r[b + 2] + k * all_r[b + 5] + l * all_r[b + 8] == l {
+            let phase = h_f * all_tx[o] + k_f * all_ty[o] + l_f * all_tz[o]
+            if (phase - phase.round()).abs() > 1.0e-6 {
+              is_absent = true
+              break
             }
           }
+        }
+        if is_absent { continue }
+
+        // Count unique orbit members (including Friedel pairs) for this surviving representative.
+        let mut oh: Array[Int] = []
+        let mut ok: Array[Int] = []
+        let mut ol: Array[Int] = []
+        for u in 0..<uniq_count {
+          let b = u * 9
+          let uh = h * uniq_r[b] + k * uniq_r[b + 3] + l * uniq_r[b + 6]
+          let uk = h * uniq_r[b + 1] + k * uniq_r[b + 4] + l * uniq_r[b + 7]
+          let ul = h * uniq_r[b + 2] + k * uniq_r[b + 5] + l * uniq_r[b + 8]
+          let mut seen_u = false
+          for idx in 0..<oh.len() {
+            if oh[idx] == uh && ok[idx] == uk && ol[idx] == ul { seen_u = true; break }
+          }
+          if !seen_u {
+            oh = oh.push(uh)
+            ok = ok.push(uk)
+            ol = ol.push(ul)
+          }
+          let wh = -uh
+          let wk = -uk
+          let wl = -ul
+          let mut seen_w = false
+          for idx in 0..<oh.len() {
+            if oh[idx] == wh && ok[idx] == wk && ol[idx] == wl { seen_w = true; break }
+          }
+          if !seen_w {
+            oh = oh.push(wh)
+            ok = ok.push(wk)
+            ol = ol.push(wl)
+          }
+        }
+        match spec.bragg_two_theta(d, options.wavelength)? {
+          Some(tt) => { out = out.push(Reflection { h: h, k: k, l: l, d: d, two_theta: tt, multiplicity: oh.len() }) },
+          None => (),
         }
       }
     }
@@ -576,23 +722,76 @@ pub struct PatternPeak {
 // X-rays. Reflections weaker than 1e-6 of the strongest are left out.
 pub fn pattern(s: Structure, options: DiffractionOptions) -> Result[Array[PatternPeak], String] {
   let atoms = expand_with(s, 0.01)
+  let refs = reflections(s, options)?
+  if refs.is_empty() { return Ok([]) }
+  // Resolve Waasmaier-Kirfel coefficients once per unique element instead of per reflection.
+  let table = scattering_table()
+  let mut elem_names: Array[String] = []
+  let mut elem_coeffs: Array[Array[F64]] = []
+  let mut atom_elem: Array[Int] = []
+  for a in atoms {
+    let mut found = -1
+    for idx in 0..<elem_names.len() {
+      if elem_names[idx] == a.element { found = idx; break }
+    }
+    if found < 0 {
+      let mut coeff: Option[Array[F64]] = None
+      for entry in table {
+        if entry.0 == a.element { coeff = Some(entry.1); break }
+      }
+      let c = coeff.ok_or("no scattering factor for element " + a.element)?
+      found = elem_names.len()
+      elem_names = elem_names.push(a.element)
+      elem_coeffs = elem_coeffs.push(c)
+    }
+    atom_elem = atom_elem.push(found)
+  }
+  let num_elems = elem_names.len()
+  let num_atoms = atoms.len()
+  let two_pi = 2.0 * math.pi()
   let mut raw: Array[PatternPeak] = []
-  for r in reflections(s, options)? {
+  for r in refs {
     let q = 0.5 / r.d
     if q > 6.0 { return Err("reflection beyond s = 6 1/Angstrom; lower max_two_theta") }
-    let f2 = amplitude(atoms, factors_at(atoms, q)?, r.h, r.k, r.l, q).intensity()
+    let s2 = q * q
+    let mut f_vals: Array[F64] = []
+    for e_idx in 0..<num_elems {
+      let c = elem_coeffs[e_idx]
+      let mut f = c[10]
+      for i in 0..<5 { f += c[i] * (-c[5 + i] * s2).exp() }
+      f_vals = f_vals.push(f)
+    }
+    let hf = r.h.to_f64()
+    let kf = r.k.to_f64()
+    let lf = r.l.to_f64()
+    let mut re = 0.0
+    let mut im = 0.0
+    for ai in 0..<num_atoms {
+      let a = atoms[ai]
+      let weight = a.occupancy * f_vals[atom_elem[ai]] * (-a.b_iso * s2).exp()
+      let phase = two_pi * (hf * a.position.x + kf * a.position.y + lf * a.position.z)
+      re += weight * phase.cos()
+      im += weight * phase.sin()
+    }
+    let f2 = re * re + im * im
     let theta = math.deg_to_rad(0.5 * r.two_theta)
     let c2 = (2.0 * theta).cos()
-    let lp = (1.0 + c2 * c2) / (theta.sin() * theta.sin() * theta.cos())
+    let st = theta.sin()
+    let lp = (1.0 + c2 * c2) / (st * st * theta.cos())
     raw = raw.push(PatternPeak { reflection: r, f_squared: f2, lorentz_polarization: lp, intensity: r.multiplicity.to_f64() * f2 * lp })
   }
   let mut top = 0.0
   for p in raw { top = top.max(p.intensity) }
   if !(top > 0.0) { return Ok([]) }
   let strongest = top
-  Ok(raw.iter().filter(fn(p: PatternPeak) { p.intensity >= 1.0e-6 * strongest }).map(fn(p: PatternPeak) {
-    PatternPeak { reflection: p.reflection, f_squared: p.f_squared, lorentz_polarization: p.lorentz_polarization, intensity: p.intensity / strongest * 100.0 }
-  }).collect())
+  let cutoff = 1.0e-6 * strongest
+  let mut out: Array[PatternPeak] = []
+  for p in raw {
+    if p.intensity >= cutoff {
+      out = out.push(PatternPeak { reflection: p.reflection, f_squared: p.f_squared, lorentz_polarization: p.lorentz_polarization, intensity: p.intensity / strongest * 100.0 })
+    }
+  }
+  Ok(out)
 }
 
 // --- CIF ---
@@ -631,38 +830,53 @@ fn tokenize(text: String) -> Result[Array[(String, Bool)], String] {
   while i < lines.len() {
     let line = lines[i]
     if line.starts_with(";") {
-      let mut field = line.substring(1, line.len()).unwrap_or("")
+      let mut parts: Array[String] = [line.substring(1, line.len()).unwrap_or("")]
       i += 1
       while i < lines.len() && !lines[i].starts_with(";") {
-        field = field + "\n" + lines[i]
+        parts = parts.push(lines[i])
         i += 1
       }
       if i >= lines.len() { return Err("unterminated CIF text field") }
-      tokens = tokens.push((field.trim(), true))
+      tokens = tokens.push((parts.join("\n").trim(), true))
       i += 1
     } else {
+      let is_ascii = line.len() == line.byte_len()
       let cs = line.chars().collect()
+      let n = cs.len()
       let mut p = 0
-      while p < cs.len() {
-        if cs[p] == ' ' || cs[p] == '\t' || cs[p] == '\r' {
+      while p < n {
+        let ch = cs[p]
+        if ch == ' ' || ch == '\t' || ch == '\r' {
           p += 1
-        } else if cs[p] == '#' {
-          p = cs.len()
-        } else if cs[p].to_string() == "'" || cs[p].to_string() == "\"" {
-          let q = cs[p]
+        } else if ch == '#' {
+          p = n
+        } else if ch == '\'' || ch == '"' {
+          let q = ch
           let mut e = p + 1
-          while e < cs.len() && !(cs[e] == q && (e + 1 == cs.len() || cs[e + 1] == ' ' || cs[e + 1] == '\t' || cs[e + 1] == '\r')) { e += 1 }
-          if e >= cs.len() { return Err("unterminated quoted CIF value on line " + (i + 1).to_string()) }
-          let mut word = ""
-          for k in (p + 1)..<e { word = word + cs[k].to_string() }
+          while e < n && !(cs[e] == q && (e + 1 == n || cs[e + 1] == ' ' || cs[e + 1] == '\t' || cs[e + 1] == '\r')) { e += 1 }
+          if e >= n { return Err("unterminated quoted CIF value on line " + (i + 1).to_string()) }
+          let word = if p + 1 >= e {
+            ""
+          } else if is_ascii {
+            line.substring(p + 1, e).unwrap_or("")
+          } else {
+            let mut s = ""
+            for k in (p + 1)..<e { s = s + cs[k].to_string() }
+            s
+          }
           tokens = tokens.push((word, true))
           p = e + 1
         } else {
           let mut e = p
-          let mut word = ""
-          while e < cs.len() && cs[e] != ' ' && cs[e] != '\t' && cs[e] != '\r' {
-            word = word + cs[e].to_string()
+          while e < n && cs[e] != ' ' && cs[e] != '\t' && cs[e] != '\r' {
             e += 1
+          }
+          let word = if is_ascii {
+            line.substring(p, e).unwrap_or("")
+          } else {
+            let mut s = ""
+            for k in p..<e { s = s + cs[k].to_string() }
+            s
           }
           tokens = tokens.push((word, false))
           p = e

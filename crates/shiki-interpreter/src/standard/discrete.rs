@@ -78,19 +78,16 @@ fn values(v: &V, max: usize) -> Data<Vec<f64>> {
 fn float(v: f64) -> V {
     V::Lit(L::Float(v))
 }
-fn array(xs: impl Iterator<Item = V>) -> Data<V> {
-    V::array(xs.collect(), Span::default()).map_err(|d| d.message)
-}
 fn vector(xs: Vec<f64>) -> Data<V> {
-    array(xs.into_iter().map(float))
+    Ok(V::packed_floats(xs))
 }
 fn tuple(fields: Vec<V>) -> Data<V> {
     V::variant(TUPLE, fields, Span::default()).map_err(|d| d.message)
 }
 fn fields(a: Matrix) -> Data<Vec<V>> {
     Ok(vec![
-        array(a.offsets.into_iter().map(|i| int(i as i64)))?,
-        array(a.columns.into_iter().map(|i| int(i as i64)))?,
+        V::packed_ints(a.offsets.into_iter().map(|i| i as i64).collect()),
+        V::packed_ints(a.columns.into_iter().map(|i| i as i64).collect()),
         vector(a.values)?,
     ])
 }

@@ -81,28 +81,41 @@ impl Matrix {
         if columns.len() != values.len() {
             return Err("sparse value count mismatch".into());
         }
-        let mut buckets = vec![vec![]; rows];
+        let mut a = Self::new(cols);
         if coo {
             if indices.len() != columns.len() {
                 return Err("COO length mismatch".into());
             }
+            let mut counts = vec![0usize; rows];
+            for &i in indices {
+                *counts.get_mut(i).ok_or("row outside sparse matrix")? += 1;
+            }
+            let mut starts = Vec::with_capacity(rows + 1);
+            let mut total = 0usize;
+            for &c in &counts {
+                starts.push(total);
+                total += c;
+            }
+            starts.push(total);
+            let mut flat = vec![(0usize, 0.0f64); total];
+            let mut pos = starts[..rows].to_vec();
             for ((&i, &j), &v) in indices.iter().zip(columns).zip(values) {
-                buckets
-                    .get_mut(i)
-                    .ok_or("row outside sparse matrix")?
-                    .push((j, v));
+                flat[pos[i]] = (j, v);
+                pos[i] += 1;
+            }
+            for i in 0..rows {
+                a.push(&mut flat[starts[i]..starts[i + 1]])?;
             }
         } else {
             validate(rows, cols, indices, columns, values)?;
-            for (i, row) in buckets.iter_mut().enumerate() {
+            let mut row = Vec::new();
+            for i in 0..rows {
+                row.clear();
                 for k in indices[i]..indices[i + 1] {
                     row.push((columns[k], values[k]));
                 }
+                a.push(&mut row)?;
             }
-        }
-        let mut a = Self::new(cols);
-        for mut row in buckets {
-            a.push(&mut row)?;
         }
         Ok(a)
     }
@@ -146,7 +159,11 @@ impl Matrix {
     fn symmetric(&self) -> Data<()> {
         for i in 0..self.rows() {
             for k in self.row(i) {
-                let (x, y) = (self.values[k], self.entry(self.columns[k], i));
+                let j = self.columns[k];
+                if j == i {
+                    continue;
+                }
+                let (x, y) = (self.values[k], self.entry(j, i));
                 if (x - y).abs() > 1e-12 * x.abs().max(y.abs()) {
                     return Err("expected symmetric matrix".into());
                 }
@@ -243,8 +260,13 @@ pub(super) enum Method {
 enum Preconditioner {
     Identity,
     Jacobi(Vec<f64>),
-    // IC(0) keeps exactly the original strictly lower sparsity pattern.
-    Cholesky(Vec<Vec<(usize, f64)>>, Vec<f64>),
+    // Flat CSR IC(0) keeps exactly the original strictly lower sparsity pattern.
+    Cholesky {
+        offsets: Vec<usize>,
+        cols: Vec<usize>,
+        vals: Vec<f64>,
+        diag: Vec<f64>,
+    },
 }
 
 impl Preconditioner {
@@ -274,10 +296,14 @@ impl Preconditioner {
                 if method == Method::MeanZeroCg {
                     diag[0] = finite(2. * diag[0])?;
                 }
-                let mut lower: Vec<Vec<(usize, f64)>> = Vec::with_capacity(a.cols);
+                let est = a.values.len() / 2 + 1;
+                let mut offsets = Vec::with_capacity(a.cols + 1);
+                offsets.push(0);
+                let mut cols = Vec::with_capacity(est);
+                let mut vals = Vec::with_capacity(est);
                 let mut work = 0;
                 for i in 0..a.cols {
-                    let mut row: Vec<(usize, f64)> = vec![];
+                    let row_start = cols.len();
                     let mut d = diag[i];
                     for k in a.row(i) {
                         let j = a.columns[k];
@@ -285,16 +311,20 @@ impl Preconditioner {
                             break;
                         }
                         let mut v = a.values[k];
-                        let prev = &lower[j];
-                        work += row.len() + prev.len();
+                        let prev_start = offsets[j];
+                        let prev_end = offsets[j + 1];
+                        let row_len = cols.len() - row_start;
+                        let prev_len = prev_end - prev_start;
+                        work += row_len + prev_len;
                         if work > WORK {
                             return Err("IC(0) work limit exceeded".into());
                         }
-                        let (mut p, mut q) = (0, 0);
-                        while p < row.len() && q < prev.len() {
-                            let (l, r) = (row[p].0, prev[q].0);
+                        let (mut p, mut q) = (row_start, prev_start);
+                        let row_end = cols.len();
+                        while p < row_end && q < prev_end {
+                            let (l, r) = (cols[p], cols[q]);
                             if l == r {
-                                v -= row[p].1 * prev[q].1;
+                                v -= vals[p] * vals[q];
                             }
                             if l <= r {
                                 p += 1;
@@ -305,15 +335,21 @@ impl Preconditioner {
                         }
                         v = finite(v / diag[j])?;
                         d -= v * v;
-                        row.push((j, v));
+                        cols.push(j);
+                        vals.push(v);
                     }
                     if d <= 0. {
                         return Err("nonpositive incomplete Cholesky pivot".into());
                     }
                     diag[i] = finite(d.sqrt())?;
-                    lower.push(row);
+                    offsets.push(cols.len());
                 }
-                Ok(Self::Cholesky(lower, diag))
+                Ok(Self::Cholesky {
+                    offsets,
+                    cols,
+                    vals,
+                    diag,
+                })
             }
             _ => Err("unknown preconditioner".into()),
         }
@@ -326,18 +362,24 @@ impl Preconditioner {
                     *x = finite(y / t)?;
                 }
             }
-            Self::Cholesky(l, d) => {
+            Self::Cholesky {
+                offsets,
+                cols,
+                vals,
+                diag,
+            } => {
                 for i in 0..r.len() {
                     let mut x = r[i];
-                    for &(j, a) in &l[i] {
-                        x -= a * z[j];
+                    for k in offsets[i]..offsets[i + 1] {
+                        x -= vals[k] * z[cols[k]];
                     }
-                    z[i] = finite(x / d[i])?;
+                    z[i] = finite(x / diag[i])?;
                 }
                 for i in (0..r.len()).rev() {
-                    z[i] = finite(z[i] / d[i])?;
-                    for &(j, a) in &l[i] {
-                        z[j] -= a * z[i];
+                    let zi = finite(z[i] / diag[i])?;
+                    z[i] = zi;
+                    for k in offsets[i]..offsets[i + 1] {
+                        z[cols[k]] -= vals[k] * zi;
                     }
                 }
             }
@@ -497,12 +539,31 @@ impl Solver {
                 return Err("nonpositive CG curvature".into());
             }
             let alpha = finite(rho / curvature)?;
+            let mut r_sq = 0.0;
+            let mut x_acc = 0.0;
             for i in 0..n {
-                x[i] = finite(x[i] + alpha * p[i])?;
-                r[i] = finite(r[i] - alpha * ap[i])?;
+                let xi = x[i] + alpha * p[i];
+                let ri = r[i] - alpha * ap[i];
+                x[i] = xi;
+                r[i] = ri;
+                x_acc += xi;
+                r_sq += ri * ri;
             }
+            if !x_acc.is_finite() {
+                for &xi in &x {
+                    finite(xi)?;
+                }
+            }
+            let r_norm = if r_sq.is_finite() && r_sq > 1e-280 && r_sq < 1e280 {
+                r_sq.sqrt()
+            } else {
+                for &ri in &r {
+                    finite(ri)?;
+                }
+                norm(&r)?
+            };
             previous = Some(rho);
-            if norm(&r)? / length <= self.tolerance {
+            if r_norm / length <= self.tolerance {
                 if self.method == Method::MeanZeroCg {
                     project(&mut x)?;
                 }

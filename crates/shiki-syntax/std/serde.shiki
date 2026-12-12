@@ -71,42 +71,39 @@ pub enum Value {
   Object(Array[(String, Value)]),
 }
 
-fn skip_ws(cs: Array[Char], pos: Int) -> Int {
+fn skip_ws_chars(cs: Array[Char], pos: Int) -> Int {
+  let n = cs.len()
   let mut i = pos
-  while i < cs.len() && (cs[i] == ' ' || cs[i] == '\t' || cs[i] == '\n' || cs[i] == '\r') {
+  while i < n && (cs[i] == ' ' || cs[i] == '\t' || cs[i] == '\n' || cs[i] == '\r') {
     i += 1
   }
   i
 }
 
-fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
-  if start >= end { return "" }
-  cs.slice(start, end).unwrap().iter().map(fn(c: Char) { c.to_string() }).collect().join("")
-}
-
-fn parse_string_at(cs: Array[Char], start: Int) -> Result[(String, Int), String] {
-  if start >= cs.len() || cs[start] != '"' {
+fn parse_string_at(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int) -> Result[(String, Int), String] {
+  let n = cs.len()
+  if start >= n || cs[start] != '"' {
     return Err("expected opening quote")
   }
-  // Fast path: unescaped strings without control chars slice directly from `cs` in O(len).
+  // Fast path: unescaped strings without control chars slice directly in O(len).
   // Escaped strings delegate to the typed codec for RFC 8259 & UTF-16 surrogate validation.
   let mut i = start + 1
   let mut has_escape = false
-  while i < cs.len() {
-    let ch = cs[i]
-    if ch == '"' {
+  while i < n {
+    let c = cs[i]
+    if c == '"' {
       if !has_escape {
-        return Ok((slice_chars(cs, start + 1, i), i + 1))
+        return Ok((slice(start + 1, i), i + 1))
       }
-      let text: String = Json.decode(slice_chars(cs, start, i + 1))?
+      let text: String = Json.decode(slice(start, i + 1))?
       return Ok((text, i + 1))
     }
-    if ch == '\\' {
+    if c == '\\' {
       has_escape = true
       i += 2
       continue
     }
-    if ch < ' ' {
+    if c < ' ' {
       has_escape = true
     }
     i += 1
@@ -114,7 +111,7 @@ fn parse_string_at(cs: Array[Char], start: Int) -> Result[(String, Int), String]
   Err("unterminated JSON string")
 }
 
-fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int), String] {
+fn parse_value_at(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int), String] {
   if depth > 64 { return Err("JSON nesting limit exceeded") }
   let n = cs.len()
   let mut i = start
@@ -140,7 +137,7 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
     return Err("invalid literal")
   }
   if c == '"' {
-    let (s, next) = parse_string_at(cs, i)?
+    let (s, next) = parse_string_at(slice, cs, i)?
     return Ok((Text(s), next))
   }
   if c == '[' {
@@ -149,14 +146,14 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
     if cur < n && cs[cur] == ']' {
       return Ok((List([]), cur + 1))
     }
-    let mut items: Deque[Value] = Deque.new()
+    let mut items: Array[Value] = []
     loop {
-      let (item, next) = parse_value_at(cs, cur, depth + 1)?
-      items = items.push_back(item)
+      let (item, next) = parse_value_at(slice, cs, cur, depth + 1)?
+      items = items.push(item)
       cur = next
       while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
       if cur >= n { return Err("unterminated JSON array") }
-      if cs[cur] == ']' { return Ok((List(items.iter().collect()), cur + 1)) }
+      if cs[cur] == ']' { return Ok((List(items), cur + 1)) }
       if cs[cur] != ',' { return Err("expected ',' or ']' in JSON array") }
       cur += 1
     }
@@ -167,20 +164,19 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
     if cur < n && cs[cur] == '}' {
       return Ok((Object([]), cur + 1))
     }
-    let mut entries_q: Deque[(String, Value)] = Deque.new()
+    let mut entries: Array[(String, Value)] = []
     loop {
       while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
-      let (key, after_key) = parse_string_at(cs, cur)?
+      let (key, after_key) = parse_string_at(slice, cs, cur)?
       cur = after_key
       while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
       if cur >= n || cs[cur] != ':' { return Err("expected ':' after object key") }
-      let (val, next) = parse_value_at(cs, cur + 1, depth + 1)?
-      entries_q = entries_q.push_back((key, val))
+      let (val, next) = parse_value_at(slice, cs, cur + 1, depth + 1)?
+      entries = entries.push((key, val))
       cur = next
       while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
       if cur >= n { return Err("unterminated JSON object") }
       if cs[cur] == '}' {
-        let entries = entries_q.iter().collect()
         let m = entries.len()
         if m <= 8 {
           for b in 1..<m {
@@ -190,13 +186,10 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
             }
           }
         } else {
-          let unique = entries.iter().map(fn(p: (String, Value)) { p.0 }).to_sorted_set().len()
-          if unique != m {
-            let mut seen: Set[String] = Set.new()
-            for p in entries {
-              if seen.contains(p.0) { return Err("duplicate JSON object key: " + p.0) }
-              seen = seen.insert(p.0)
-            }
+          let mut seen: Set[String] = Set.new()
+          for p in entries {
+            if seen.contains(p.0) { return Err("duplicate JSON object key: " + p.0) }
+            seen = seen.insert(p.0)
           }
         }
         return Ok((Object(entries), cur + 1))
@@ -209,47 +202,47 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
     let mut end = i
     if cs[end] == '-' {
       end += 1
-      if end >= cs.len() || !(cs[end] >= '0' && cs[end] <= '9') {
+      if end >= n || !(cs[end] >= '0' && cs[end] <= '9') {
         return Err("invalid JSON number")
       }
     }
     if cs[end] == '0' {
       end += 1
-      if end < cs.len() && cs[end] >= '0' && cs[end] <= '9' {
+      if end < n && cs[end] >= '0' && cs[end] <= '9' {
         return Err("leading zero in JSON number")
       }
     } else {
-      while end < cs.len() && cs[end] >= '0' && cs[end] <= '9' {
+      while end < n && cs[end] >= '0' && cs[end] <= '9' {
         end += 1
       }
     }
     let mut is_float = false
-    if end < cs.len() && cs[end] == '.' {
+    if end < n && cs[end] == '.' {
       is_float = true
       end += 1
-      if end >= cs.len() || !(cs[end] >= '0' && cs[end] <= '9') {
+      if end >= n || !(cs[end] >= '0' && cs[end] <= '9') {
         return Err("invalid fractional JSON number")
       }
-      while end < cs.len() && cs[end] >= '0' && cs[end] <= '9' {
+      while end < n && cs[end] >= '0' && cs[end] <= '9' {
         end += 1
       }
     }
-    if end < cs.len() && (cs[end] == 'e' || cs[end] == 'E') {
+    if end < n && (cs[end] == 'e' || cs[end] == 'E') {
       is_float = true
       end += 1
-      if end < cs.len() && (cs[end] == '+' || cs[end] == '-') {
+      if end < n && (cs[end] == '+' || cs[end] == '-') {
         end += 1
       }
-      if end >= cs.len() || !(cs[end] >= '0' && cs[end] <= '9') {
+      if end >= n || !(cs[end] >= '0' && cs[end] <= '9') {
         return Err("invalid exponent in JSON number")
       }
-      while end < cs.len() && cs[end] >= '0' && cs[end] <= '9' {
+      while end < n && cs[end] >= '0' && cs[end] <= '9' {
         end += 1
       }
     }
-    let token = slice_chars(cs, i, end)
+    let token = slice(i, end)
     if !is_float {
-      if let Some(n) = token.to_int() { return Ok((Int(n), end)) }
+      if let Some(num) = token.to_int() { return Ok((Int(num), end)) }
     }
     let f = token.to_f64().ok_or("invalid JSON number")?
     if !f.is_finite() { return Err("non-finite JSON number") }
@@ -260,9 +253,21 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
 
 pub fn parse_json(text: String) -> Result[Value, String] {
   if text.byte_len() > 262144 { return Err("JSON input exceeds 256 KiB") }
+  let is_ascii = text.len() == text.byte_len()
   let cs = text.chars().collect()
-  let (val, next) = parse_value_at(cs, 0, 0)?
-  let end = skip_ws(cs, next)
+  // Capture `text` once inside an Arc-shared closure so recursive parse calls
+  // never clone the full input String.
+  let slice = if is_ascii {
+    fn(a: Int, b: Int) { if a >= b { "" } else { text.substring(a, b).unwrap_or("") } }
+  } else {
+    fn(a: Int, b: Int) {
+      let mut out = ""
+      for k in a..<b { out = out + cs[k].to_string() }
+      out
+    }
+  }
+  let (val, next) = parse_value_at(slice, cs, 0, 0)?
+  let end = skip_ws_chars(cs, next)
   if end != cs.len() { return Err("trailing characters after JSON value") }
   Ok(val)
 }
@@ -296,27 +301,35 @@ fn render_json(v: Value, indent: Int, level: Int) -> String {
     List(items) => {
       if items.is_empty() { return "[]" }
       if indent <= 0 {
-        let parts = items.iter().map(fn(item: Value) { render_json(item, 0, 0) }).collect()
+        let mut parts: Array[String] = []
+        for item in items {
+          parts = parts.push(render_json(item, 0, 0))
+        }
         return "[" + parts.join(",") + "]"
       }
       let pad = " ".repeat(indent * (level + 1))
       let close_pad = " ".repeat(indent * level)
-      let parts = items.iter().map(fn(item: Value) { pad + render_json(item, indent, level + 1) }).collect()
+      let mut parts: Array[String] = []
+      for item in items {
+        parts = parts.push(pad + render_json(item, indent, level + 1))
+      }
       "[\n" + parts.join(",\n") + "\n" + close_pad + "]"
     }
     Object(entries) => {
       if entries.is_empty() { return "{}" }
       if indent <= 0 {
-        let parts = entries.iter().map(fn(pair: (String, Value)) {
-          quote_json_string(pair.0) + ":" + render_json(pair.1, 0, 0)
-        }).collect()
+        let mut parts: Array[String] = []
+        for pair in entries {
+          parts = parts.push(quote_json_string(pair.0) + ":" + render_json(pair.1, 0, 0))
+        }
         return "{" + parts.join(",") + "}"
       }
       let pad = " ".repeat(indent * (level + 1))
       let close_pad = " ".repeat(indent * level)
-      let parts = entries.iter().map(fn(pair: (String, Value)) {
-        pad + quote_json_string(pair.0) + ": " + render_json(pair.1, indent, level + 1)
-      }).collect()
+      let mut parts: Array[String] = []
+      for pair in entries {
+        parts = parts.push(pad + quote_json_string(pair.0) + ": " + render_json(pair.1, indent, level + 1))
+      }
       "{\n" + parts.join(",\n") + "\n" + close_pad + "}"
     }
   }
@@ -379,18 +392,22 @@ pub fn get_path(root: Value, pointer: String) -> Result[Option[Value], String] {
 }
 
 pub fn parse_jsonl(text: String) -> Result[Array[Value], String] {
-  let mut out: Deque[Value] = Deque.new()
+  let mut out: Array[Value] = []
   for raw in text.lines() {
     let line = raw.trim()
     if !line.is_empty() {
-      out = out.push_back(parse_json(line)?)
+      out = out.push(parse_json(line)?)
     }
   }
-  Ok(out.iter().collect())
+  Ok(out)
 }
 
 pub fn stringify_jsonl(values: Array[Value]) -> String {
-  values.iter().map(fn(v: Value) { stringify_json(v) }).collect().join("\n")
+  let mut parts: Array[String] = []
+  for v in values {
+    parts = parts.push(stringify_json(v))
+  }
+  parts.join("\n")
 }
 
 impl Value {

@@ -209,29 +209,36 @@ pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> 
   let (fx0, g0) = x.value_and_grad(f)?
   let mut fx = fx0
   let mut g = g0
-  // Inverse Hessian approximation H initialized to identity.
-  let mut h: Array[Array[F64]] = []
+  // Flat inverse Hessian approximation H (n x n) initialized to identity.
+  let mut h: Array[F64] = []
   for i in 0..<n {
-    let mut row: Array[F64] = []
-    for j in 0..<n { row = row.push(if i == j { 1.0 } else { 0.0 }) }
-    h = h.push(row)
+    for j in 0..<n { h = h.push(if i == j { 1.0 } else { 0.0 }) }
+  }
+  let mut p: Array[F64] = []
+  let mut s: Array[F64] = []
+  let mut y: Array[F64] = []
+  let mut hy: Array[F64] = []
+  for _ in 0..<n {
+    p = p.push(0.0)
+    s = s.push(0.0)
+    y = y.push(0.0)
+    hy = hy.push(0.0)
   }
   for iter in 1..=opts.max_iter {
     if vec_norm(g) <= opts.tol {
       return OptResult.try_from(x, fx, iter - 1)
     }
     // Search direction p = -H * g
-    let mut p: Array[F64] = []
     for i in 0..<n {
+      let row = i * n
       let mut acc = 0.0
-      for j in 0..<n { acc += h[i][j] * g[j] }
-      p = p.push(-acc)
+      for j in 0..<n { acc += h[row + j] * g[j] }
+      p[i] = -acc
     }
     let mut slope = vec_dot(g, p)
     if slope >= 0.0 {
       // Fallback to steepest descent if H loses positive definiteness.
-      p = []
-      for i in 0..<n { p = p.push(-g[i]) }
+      for i in 0..<n { p[i] = -g[i] }
       slope = vec_dot(g, p)
     }
     // Armijo backtracking line search.
@@ -246,29 +253,28 @@ pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> 
       ls += 1
     }
     let (_, g_next) = x_next.value_and_grad(f)?
-    let mut s: Array[F64] = []
-    let mut y: Array[F64] = []
     for i in 0..<n {
-      s = s.push(x_next[i] - x[i])
-      y = y.push(g_next[i] - g[i])
+      s[i] = x_next[i] - x[i]
+      y[i] = g_next[i] - g[i]
     }
     let sy = vec_dot(s, y)
     if sy > 1e-14 {
       let rho = 1.0 / sy
-      let mut hy: Array[F64] = []
       for i in 0..<n {
+        let row = i * n
         let mut acc = 0.0
-        for j in 0..<n { acc += h[i][j] * y[j] }
-        hy = hy.push(acc)
+        for j in 0..<n { acc += h[row + j] * y[j] }
+        hy[i] = acc
       }
       let yhy = vec_dot(y, hy)
       let c1 = (1.0 + rho * yhy) * rho
       for i in 0..<n {
-        let mut row = h[i]
+        let row = i * n
+        let si = s[i]
+        let hyi = hy[i]
         for j in 0..<n {
-          row[j] = row[j] + c1 * s[i] * s[j] - rho * (hy[i] * s[j] + s[i] * hy[j])
+          h[row + j] += c1 * si * s[j] - rho * (hyi * s[j] + si * hy[j])
         }
-        h[i] = row
       }
     }
     x = x_next
@@ -439,27 +445,26 @@ pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Resu
     if b_ub[i] < 0.0 { return Err("simplex requires non-negative RHS b >= 0") }
   }
   let cols = n + m + 1
-  let mut tab: Array[Array[F64]] = []
+  let mut tab: Array[F64] = []
   let mut basis: Array[Int] = []
   for i in 0..<m {
-    let mut row: Array[F64] = []
-    for j in 0..<n { row = row.push(a_ub[i][j]) }
-    for j in 0..<m { row = row.push(if i == j { 1.0 } else { 0.0 }) }
-    row = row.push(b_ub[i])
-    tab = tab.push(row)
+    let row = a_ub[i]
+    for j in 0..<n { tab = tab.push(row[j]) }
+    for j in 0..<m { tab = tab.push(if i == j { 1.0 } else { 0.0 }) }
+    tab = tab.push(b_ub[i])
     basis = basis.push(n + i)
   }
-  let mut obj_row: Array[F64] = []
-  for j in 0..<n { obj_row = obj_row.push(c[j]) }
-  for _ in 0..=m { obj_row = obj_row.push(0.0) }
-  tab = tab.push(obj_row)
+  for j in 0..<n { tab = tab.push(c[j]) }
+  for _ in 0..=m { tab = tab.push(0.0) }
 
+  let obj_base = m * cols
+  let rhs_col = cols - 1
   let max_iter = 1000
   for iter in 1..=max_iter {
     // Bland's rule: first entering column with negative reduced cost.
     let mut enter = -1
     for j in 0..<(n + m) {
-      if tab[m][j] < -1e-12 {
+      if tab[obj_base + j] < -1e-12 {
         enter = j
         break
       }
@@ -469,17 +474,17 @@ pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Resu
       for _ in 0..<n { x = x.push(0.0) }
       for i in 0..<m {
         if basis[i] < n {
-          x[basis[i]] = tab[i][cols - 1]
+          x[basis[i]] = tab[i * cols + rhs_col]
         }
       }
-      return SimplexSolution.try_from(x, -tab[m][cols - 1], iter - 1)
+      return SimplexSolution.try_from(x, -tab[obj_base + rhs_col], iter - 1)
     }
     let mut leave = -1
     let mut best_ratio = 0.0
     for i in 0..<m {
-      let aij = tab[i][enter]
+      let aij = tab[i * cols + enter]
       if aij > 1e-12 {
-        let ratio = tab[i][cols - 1] / aij
+        let ratio = tab[i * cols + rhs_col] / aij
         if leave < 0 || ratio < best_ratio - 1e-12 {
           leave = i
           best_ratio = ratio
@@ -487,17 +492,15 @@ pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Resu
       }
     }
     if leave < 0 { return Err("linear program is unbounded") }
-    let pivot = tab[leave][enter]
-    let mut prow = tab[leave]
-    for j in 0..<cols { prow[j] = prow[j] / pivot }
-    tab[leave] = prow
+    let pbase = leave * cols
+    let inv_pivot = 1.0 / tab[pbase + enter]
+    for j in 0..<cols { tab[pbase + j] *= inv_pivot }
     for i in 0..=m {
       if i != leave {
-        let factor = tab[i][enter]
+        let rbase = i * cols
+        let factor = tab[rbase + enter]
         if factor != 0.0 {
-          let mut row = tab[i]
-          for j in 0..<cols { row[j] = row[j] - factor * prow[j] }
-          tab[i] = row
+          for j in 0..<cols { tab[rbase + j] -= factor * tab[pbase + j] }
         }
       }
     }

@@ -26,9 +26,12 @@ pub fn dropout(x: Array[F64], probability: F64, training: Option[Int]) -> Result
     None => Ok(x),
     Some(seed) => {
       let r = uniform(seed, x.len())?
-      let output = (0..<x.len()).map(fn(i: Int) {
-          if r[i] < probability { 0.0 } else { x[i] / (1.0 - probability) }
-        }).collect()
+      let keep = 1.0 - probability
+      let n = x.len()
+      let mut output: Array[F64] = []
+      for i in 0..<n {
+        output = output.push(if r[i] < probability { 0.0 } else { x[i] / keep })
+      }
       if !finite(output) {
         return Err("non-finite dropout output")
       }
@@ -85,7 +88,9 @@ pub fn sgd(p: Array[F64], g: Array[F64], rate: F64) -> Result[Array[F64], String
   if !valid(p, g, rate) {
     return Err("invalid SGD input")
   }
-  let next = (0..<p.len()).map(fn(i: Int) { p[i] - rate * g[i] }).collect()
+  let n = p.len()
+  let mut next: Array[F64] = []
+  for i in 0..<n { next = next.push(p[i] - rate * g[i]) }
   if !finite(next) {
     return Err("non-finite SGD update")
   }
@@ -120,32 +125,42 @@ pub fn adamw(p: Array[F64], beta1: F64, beta2: F64, epsilon: F64, decay: F64) ->
 }
 
 fn init(p: Array[F64], beta1: F64, beta2: F64, epsilon: F64, decay: F64) -> Adam {
-  let zero = (0..<p.len()).map(fn(i: Int) { 0.0 }).collect()
+  let mut zero: Array[F64] = []
+  for _ in 0..<p.len() { zero = zero.push(0.0) }
   Adam { weights: p, m: zero, v: zero, b1: 1.0, b2: 1.0, beta1: beta1, beta2: beta2, epsilon: epsilon, decay: decay }
 }
 
 pub fn step(state: Adam, g: Array[F64], rate: F64) -> Result[Adam, String] {
   let mut w = state.weights
-  if !valid(w, g, rate) || state.m.len() != w.len() || state.v.len() != w.len() {
+  let n = w.len()
+  if !valid(w, g, rate) || state.m.len() != n || state.v.len() != n {
     return Err("invalid Adam input")
   }
-  let b1 = state.b1 * state.beta1
-  let b2 = state.b2 * state.beta2
+  let beta1 = state.beta1
+  let beta2 = state.beta2
+  let eps = state.epsilon
+  let b1 = state.b1 * beta1
+  let b2 = state.b2 * beta2
   // Preserve the original default coefficients bit for bit.
-  let a = if state.beta1 == 0.9 { 0.1 } else { 1.0 - state.beta1 }
-  let b = if state.beta2 == 0.999 { 0.001 } else { 1.0 - state.beta2 }
+  let a = if beta1 == 0.9 { 0.1 } else { 1.0 - beta1 }
+  let b = if beta2 == 0.999 { 0.001 } else { 1.0 - beta2 }
+  let denom1 = 1.0 - b1
+  let denom2 = 1.0 - b2
+  let decay_mul = 1.0 - rate * state.decay
   let mut m = state.m
   let mut v = state.v
-  for i in 0..<w.len() {
-    m[i] = state.beta1 * m[i] + a * g[i]
-    v[i] = state.beta2 * v[i] + b * g[i] * g[i]
-    w[i] *= 1.0 - rate * state.decay
-    w[i] -= rate * (m[i] / (1.0 - b1)) / ((v[i] / (1.0 - b2)).sqrt() + state.epsilon)
+  for i in 0..<n {
+    let gi = g[i]
+    let mi = beta1 * m[i] + a * gi
+    let vi = beta2 * v[i] + b * gi * gi
+    m[i] = mi
+    v[i] = vi
+    w[i] = w[i] * decay_mul - rate * (mi / denom1) / ((vi / denom2).sqrt() + eps)
   }
   if !finite(w) || !finite(v) {
     return Err("non-finite Adam update")
   }
-  Ok(Adam { weights: w, m: m, v: v, b1: b1, b2: b2, beta1: state.beta1, beta2: state.beta2, epsilon: state.epsilon, decay: state.decay })
+  Ok(Adam { weights: w, m: m, v: v, b1: b1, b2: b2, beta1: beta1, beta2: beta2, epsilon: eps, decay: state.decay })
 }
 
 struct Checkpoint {

@@ -90,12 +90,12 @@ impl Circuit {
             .all(|(&x, &alpha)| x.is_finite() && x > 0.0 && (!alpha || x <= 1.0))
     }
 
-    fn response(&self, p: &[f64], frequency: f64) -> Data<Response> {
+    fn response(&self, p: &[f64], frequency: f64, stack: &mut Vec<Response>) -> Data<Response> {
         let omega = TAU * frequency;
         if !omega.is_finite() || omega <= 0.0 {
             return Err("expected positive finite frequency".into());
         }
-        let mut stack = Vec::<Response>::with_capacity(p.len());
+        stack.clear();
         let mut index = 0;
         for &op in &self.ops {
             let mut out = Response::default();
@@ -140,9 +140,11 @@ impl Circuit {
                     // d(AB/(A+B)) = (B/(A+B))²dA + (A/(A+B))²dB.
                     let u = b.z.ratio(sum);
                     let v = a.z.ratio(sum);
+                    let u2 = u * u;
+                    let v2 = v * v;
                     out.z = a.z * u;
                     for i in 0..index {
-                        out.dz[i] = u * u * a.dz[i] + v * v * b.dz[i];
+                        out.dz[i] = u2 * a.dz[i] + v2 * b.dz[i];
                     }
                 }
             }
@@ -176,8 +178,9 @@ impl System {
         let mut cost = 0.0;
         let mut residuals = Vec::with_capacity(rows.len());
         let n = p.len();
+        let mut stack = Vec::with_capacity(n);
         for row in rows {
-            let response = circuit.response(p, row.frequency)?;
+            let response = circuit.response(p, row.frequency, &mut stack)?;
             let residual = row.z - response.z;
             residuals.push(residual);
             cost += row.weight * residual.dot(residual);
@@ -333,19 +336,46 @@ fn float(x: f64) -> V {
     V::Lit(Literal::Float(x))
 }
 fn array(values: impl Iterator<Item = f64>) -> Data<V> {
-    V::array(values.map(float).collect(), Span::default()).map_err(|d| d.message)
+    Ok(V::packed_floats(values.collect()))
 }
 fn tuple(values: Vec<V>) -> Data<V> {
     V::variant(TUPLE, values, Span::default()).map_err(|d| d.message)
 }
-fn values(v: &V, max: usize) -> Data<&[V]> {
-    let V::Array(values, _) = v else {
+fn floats(v: &V, max: usize) -> Data<Vec<f64>> {
+    let V::Array(xs, _) = v else {
         unreachable!("checked impedance array")
     };
-    if values.len() > max {
+    if xs.len() > max {
         return Err("impedance input limit exceeded".into());
     }
-    Ok(values)
+    match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Float => {
+            let mut out = Vec::with_capacity(p.data.len());
+            for &w in &p.data {
+                let x = f64::from_bits(w);
+                if !x.is_finite() {
+                    return Err("expected finite, untracked impedance data".into());
+                }
+                out.push(x);
+            }
+            Ok(out)
+        }
+        _ => xs.iter().map(finite).collect(),
+    }
+}
+fn ints(v: &V, max: usize) -> Data<Vec<i64>> {
+    let V::Array(xs, _) = v else {
+        unreachable!("checked impedance array")
+    };
+    if xs.len() > max {
+        return Err("impedance input limit exceeded".into());
+    }
+    match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+            Ok(p.data.iter().map(|&w| w as i64).collect())
+        }
+        _ => Ok(xs.iter().map(V::integer).collect()),
+    }
 }
 fn finite(v: &V) -> Data<f64> {
     match v {
@@ -354,35 +384,30 @@ fn finite(v: &V) -> Data<f64> {
     }
 }
 fn run(args: &[V]) -> Data<V> {
-    let ops = values(&args[0], MAX * 2 - 1)?
-        .iter()
-        .map(V::integer)
-        .collect();
-    let p = values(&args[1], MAX)?
-        .iter()
-        .map(finite)
-        .collect::<Data<Vec<_>>>()?;
+    let ops = ints(&args[0], MAX * 2 - 1)?;
+    let p = floats(&args[1], MAX)?;
     let circuit = Circuit::new(ops, &p)?;
     if args.len() == 3 {
-        let z = circuit.response(&p, finite(&args[2])?)?.z;
+        let mut stack = Vec::with_capacity(p.len());
+        let z = circuit.response(&p, finite(&args[2])?, &mut stack)?.z;
         return tuple(vec![float(z.0), float(z.1)]);
     }
-    let f = values(&args[2], LIMIT)?;
-    let x = values(&args[3], LIMIT)?;
-    let y = values(&args[4], LIMIT)?;
-    let w = values(&args[5], LIMIT)?;
+    let f = floats(&args[2], LIMIT)?;
+    let x = floats(&args[3], LIMIT)?;
+    let y = floats(&args[4], LIMIT)?;
+    let w = floats(&args[5], LIMIT)?;
     if f.len() != x.len() || f.len() != y.len() || f.len() != w.len() {
         return Err("impedance input length mismatch".into());
     }
     let mut rows = Vec::with_capacity(f.len());
     for i in 0..f.len() {
-        let weight = finite(&w[i])?;
+        let weight = w[i];
         if weight <= 0.0 {
             return Err("expected positive impedance weights".into());
         }
         rows.push(Measurement {
-            frequency: finite(&f[i])?,
-            z: Z(finite(&x[i])?, finite(&y[i])?),
+            frequency: f[i],
+            z: Z(x[i], y[i]),
             weight,
         });
     }

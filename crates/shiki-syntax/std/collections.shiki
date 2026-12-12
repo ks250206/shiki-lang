@@ -11,8 +11,12 @@ pub struct UnionFind {
 
 pub fn union_find(size: Int) -> Result[UnionFind, String] {
   if size < 0 || size > 65536 { return Err("union_find size must be in 0..=65536") }
-  let parent = (0..<size).collect()
-  let rank = (0..<size).map(fn(idx: Int) { 0 }).collect()
+  let mut parent: Array[Int] = []
+  let mut rank: Array[Int] = []
+  for i in 0..<size {
+    parent = parent.push(i)
+    rank = rank.push(0)
+  }
   UnionFind.try_from(parent, rank, size)
 }
 
@@ -70,7 +74,8 @@ pub struct BitSet {
 pub fn bit_set(size: Int) -> Result[BitSet, String] {
   if size < 0 || size > 65536 { return Err("bit_set size must be in 0..=65536") }
   let word_count = (size + 59) / 60
-  let words = (0..<word_count).map(fn(idx: Int) { 0 }).collect()
+  let mut words: Array[Int] = []
+  for _ in 0..<word_count { words = words.push(0) }
   BitSet.try_from(size, words)
 }
 
@@ -106,9 +111,11 @@ impl BitSet {
   }
 
   pub fn count_ones(self: Self) -> Int {
+    let ws = self.words
+    let n = ws.len()
     let mut count = 0
-    for word in self.words {
-      let mut v = word
+    for i in 0..<n {
+      let mut v = ws[i]
       while v != 0 {
         v = v & (v - 1)
         count += 1
@@ -121,7 +128,9 @@ impl BitSet {
     if self.size != other.size { return Err("bit_set size mismatch") }
     let a = self.words
     let b = other.words
-    let words = (0..<a.len()).map(fn(i: Int) { a[i] | b[i] }).collect()
+    let n = a.len()
+    let mut words: Array[Int] = []
+    for i in 0..<n { words = words.push(a[i] | b[i]) }
     BitSet.try_from(self.size, words)
   }
 
@@ -129,7 +138,9 @@ impl BitSet {
     if self.size != other.size { return Err("bit_set size mismatch") }
     let a = self.words
     let b = other.words
-    let words = (0..<a.len()).map(fn(i: Int) { a[i] & b[i] }).collect()
+    let n = a.len()
+    let mut words: Array[Int] = []
+    for i in 0..<n { words = words.push(a[i] & b[i]) }
     BitSet.try_from(self.size, words)
   }
 }
@@ -179,9 +190,9 @@ impl[V] LruCache[V] {
     if idx < 0 { return (None, self) }
     let v = self.entries[idx].1
     if idx == n - 1 { return (Some(v), self) }
-    let before = self.entries.slice(0, idx).unwrap_or([])
-    let after = self.entries.slice(idx + 1, n).unwrap_or([])
-    let next = before.concat(after).push((key, v))
+    let mut next = self.entries
+    for i in idx..<(n - 1) { next[i] = next[i + 1] }
+    next[n - 1] = (key, v)
     (Some(v), LruCache.try_from[V](self.cap, next).unwrap())
   }
 
@@ -195,18 +206,16 @@ impl[V] LruCache[V] {
       }
     }
     if idx >= 0 {
-      if idx == n - 1 {
-        let mut next = self.entries
-        next[idx] = (key, value)
-        return LruCache.try_from[V](self.cap, next).unwrap()
-      }
-      let before = self.entries.slice(0, idx).unwrap_or([])
-      let after = self.entries.slice(idx + 1, n).unwrap_or([])
-      let next = before.concat(after).push((key, value))
+      let mut next = self.entries
+      for i in idx..<(n - 1) { next[i] = next[i + 1] }
+      next[n - 1] = (key, value)
       return LruCache.try_from[V](self.cap, next).unwrap()
     }
     let next = if n >= self.cap {
-      self.entries.slice(1, n).unwrap_or([]).push((key, value))
+      let mut shifted = self.entries
+      for i in 0..<(n - 1) { shifted[i] = shifted[i + 1] }
+      shifted[n - 1] = (key, value)
+      shifted
     } else {
       self.entries.push((key, value))
     }
@@ -229,7 +238,9 @@ impl[V] LruCache[V] {
   }
 
   pub fn keys(self: Self) -> Array[String] {
-    self.entries.iter().map(fn(pair: (String, V)) { pair.0 }).collect()
+    let mut out: Array[String] = []
+    for pair in self.entries { out = out.push(pair.0) }
+    out
   }
 }
 

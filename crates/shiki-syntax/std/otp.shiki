@@ -47,18 +47,27 @@ fn b32_alphabet() -> Array[String] {
   ]
 }
 
+fn b32_byte_alphabet() -> Array[Int] {
+  [
+    65, 66, 67, 68, 69, 70, 71, 72,
+    73, 74, 75, 76, 77, 78, 79, 80,
+    81, 82, 83, 84, 85, 86, 87, 88,
+    89, 90, 50, 51, 52, 53, 54, 55,
+  ]
+}
+
 // Strict ASCII-only RFC 4648 Base32 lookup (no Unicode case-folding).
-fn b32_val(c: Char) -> Option[Int] {
-  if c >= 'A' && c <= 'Z' { return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".find(c.to_string()) }
-  if c >= 'a' && c <= 'z' { return "abcdefghijklmnopqrstuvwxyz".find(c.to_string()) }
-  if c >= '2' && c <= '7' { return "234567".find(c.to_string()).map(fn(i: Int) { 26 + i }) }
-  None
+fn b32_byte_val(b: Int) -> Int {
+  if b >= 65 && b <= 90 { return b - 65 }
+  if b >= 97 && b <= 122 { return b - 97 }
+  if b >= 50 && b <= 55 { return b - 24 }
+  -1
 }
 
 pub fn to_base32_unpadded(data: Array[Int]) -> Result[String, String] {
   if data.len() > 65536 { return Err("Base32 input exceeds 64 KiB") }
-  let alpha = b32_alphabet()
-  let mut out = ""
+  let alpha = b32_byte_alphabet()
+  let mut out: Array[Int] = []
   let mut buf = 0
   let mut bits = 0
   for b in data {
@@ -67,13 +76,13 @@ pub fn to_base32_unpadded(data: Array[Int]) -> Result[String, String] {
     bits += 8
     while bits >= 5 {
       bits -= 5
-      out = out + alpha[(buf >> bits) & 31]
+      out = out.push(alpha[(buf >> bits) & 31])
     }
   }
   if bits > 0 {
-    out = out + alpha[(buf << (5 - bits)) & 31]
+    out = out.push(alpha[(buf << (5 - bits)) & 31])
   }
-  Ok(out)
+  Bytes.from_utf8(out)
 }
 
 // RFC 4648 Base32 with standard '=' padding to a multiple of 8 characters.
@@ -86,33 +95,49 @@ pub fn to_base32(data: Array[Int]) -> Result[String, String] {
 
 pub fn from_base32(text: String) -> Result[Array[Int], String] {
   if text.byte_len() > 131072 { return Err("Base32 input too large") }
-  let mut cleaned: Array[Char] = []
+  let bs = Bytes.utf8(text)?
+  let mut vals: Array[Int] = []
   let mut pad_count = 0
-  for c in text.chars().collect() {
-    if c == ' ' || c == '-' || c == '\t' || c == '\n' || c == '\r' {
+  let mut has_bad = false
+  for b in bs {
+    if b == 32 || b == 45 || b == 9 || b == 10 || b == 13 {
       continue
     }
-    if c == '=' {
+    if b == 61 {
       pad_count += 1
       continue
     }
     if pad_count > 0 {
       return Err("unexpected Base32 character after '=' padding")
     }
-    cleaned = cleaned.push(c)
+    let v = b32_byte_val(b)
+    if v < 0 {
+      has_bad = true
+    }
+    vals = vals.push(v)
   }
-  let rem = cleaned.len() % 8
+  let rem = vals.len() % 8
   if rem == 1 || rem == 3 || rem == 6 {
     return Err("invalid Base32 encoded length")
   }
-  if pad_count > 0 && ((cleaned.len() + pad_count) % 8 != 0) {
+  if pad_count > 0 && ((vals.len() + pad_count) % 8 != 0) {
     return Err("invalid Base32 padding length")
+  }
+  if has_bad {
+    for c in text.chars() {
+      if c == ' ' || c == '-' || c == '\t' || c == '\n' || c == '\r' || c == '=' {
+        continue
+      }
+      let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')
+      if !ok {
+        return Err("invalid Base32 character: " + c.to_string())
+      }
+    }
   }
   let mut out: Array[Int] = []
   let mut buf = 0
   let mut bits = 0
-  for c in cleaned {
-    let v = b32_val(c).ok_or("invalid Base32 character: " + c.to_string())?
+  for v in vals {
     buf = ((buf << 5) | v) & 65535
     bits += 5
     if bits >= 8 {

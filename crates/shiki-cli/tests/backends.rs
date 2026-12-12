@@ -377,8 +377,12 @@ fn native_lowering_requires_a_closed_checked_program() {
     );
     assert_eq!(
         explain("fn main() effects { Console } {\n  for x in [1, 2] { println(x) }\n}"),
+        None
+    );
+    assert_eq!(
+        explain("fn main() effects { Console } {\n  for x in \"ab\".chars() { println(x) }\n}"),
         Some((
-            "for x in [1, 2] { println(x) }".into(),
+            "for x in \"ab\".chars() { println(x) }".into(),
             "a for loop that is not over a range".into()
         ))
     );

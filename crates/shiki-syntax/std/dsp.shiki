@@ -83,13 +83,20 @@ pub fn butterworth_bandpass(center_hz: F64, sample_rate_hz: F64, q: F64) -> Resu
 
 // Direct Form II transposed biquad filter (subject first for pipe compatibility).
 pub fn filter_iir(signal: Array[F64], bq: Biquad) -> Array[F64] {
+  let b0 = bq.b0
+  let b1 = bq.b1
+  let b2 = bq.b2
+  let a1 = bq.a1
+  let a2 = bq.a2
+  let n = signal.len()
   let mut z1 = 0.0
   let mut z2 = 0.0
   let mut out: Array[F64] = []
-  for x in signal {
-    let y = bq.b0 * x + z1
-    z1 = bq.b1 * x - bq.a1 * y + z2
-    z2 = bq.b2 * x - bq.a2 * y
+  for i in 0..<n {
+    let x = signal[i]
+    let y = b0 * x + z1
+    z1 = b1 * x - a1 * y + z2
+    z2 = b2 * x - a2 * y
     out = out.push(y)
   }
   out
@@ -103,14 +110,47 @@ pub fn filtfilt(signal: Array[F64], bq: Biquad) -> Array[F64] {
 }
 
 pub fn convolve(a: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
-  if a.is_empty() || b.is_empty() { return Err("convolve requires nonempty arrays") }
-  let out_len = a.len() + b.len() - 1
+  let na = a.len()
+  let nb = b.len()
+  if na == 0 || nb == 0 { return Err("convolve requires nonempty arrays") }
+  let out_len = na + nb - 1
   if out_len > 65536 { return Err("convolution output exceeds 65536 elements") }
+  if na >= 32 && nb >= 32 {
+    let mut n_fft = 1
+    while n_fft < out_len { n_fft *= 2 }
+    if n_fft <= 65536 {
+      let mut pa = a
+      for _ in na..<n_fft { pa = pa.push(0.0) }
+      let mut pb = b
+      for _ in nb..<n_fft { pb = pb.push(0.0) }
+      match pa.fft() {
+        Ok(fa) => match pb.fft() {
+          Ok(fb) => {
+            let mut prod: Array[Complex[F64]] = []
+            for i in 0..<n_fft { prod = prod.push(fa[i] * fb[i]) }
+            match prod.ifft() {
+              Ok(inv) => {
+                let mut out: Array[F64] = []
+                for i in 0..<out_len { out = out.push(inv[i].real()) }
+                return Ok(out)
+              },
+              Err(_e) => (),
+            }
+          },
+          Err(_e) => (),
+        },
+        Err(_e) => (),
+      }
+    }
+  }
   let mut out: Array[F64] = []
   for _ in 0..<out_len { out = out.push(0.0) }
-  for i in 0..<a.len() {
-    for j in 0..<b.len() {
-      out[i + j] = out[i + j] + a[i] * b[j]
+  for i in 0..<na {
+    let ai = a[i]
+    if ai != 0.0 {
+      for j in 0..<nb {
+        out[i + j] += ai * b[j]
+      }
     }
   }
   Ok(out)
@@ -138,49 +178,111 @@ pub fn median_filter(signal: Array[F64], window: Int) -> Result[Array[F64], Stri
   if window <= 0 || window % 2 == 0 || window > 1025 {
     return Err("median_filter requires an odd window size in 1..=1025")
   }
-  if signal.is_empty() { return Ok([]) }
-  let half = window / 2
   let n = signal.len()
-  let mut out: Array[F64] = []
+  if n == 0 { return Ok([]) }
+  if window == 1 { return Ok(signal) }
+  let half = window / 2
+  // Check for NaN once; finite signals use an O(n * window) sliding sorted buffer.
+  let mut has_nan = false
   for i in 0..<n {
-    let mut buf: Array[F64] = []
-    for k in (-half)..=half {
-      let idx = (i + k).max(0).min(n - 1)
-      buf = buf.push(signal[idx])
+    if signal[i] != signal[i] {
+      has_nan = true
+      break
     }
-    let ordered = buf.sorted()
-    out = out.push(ordered[half])
+  }
+  if has_nan {
+    let mut out: Array[F64] = []
+    for i in 0..<n {
+      let mut buf: Array[F64] = []
+      for k in (-half)..=half {
+        let idx = (i + k).max(0).min(n - 1)
+        buf = buf.push(signal[idx])
+      }
+      out = out.push(buf.sorted()[half])
+    }
+    return Ok(out)
+  }
+  let mut buf: Array[F64] = []
+  for k in (-half)..=half {
+    let idx = if k < 0 { 0 } else if k >= n { n - 1 } else { k }
+    buf = buf.push(signal[idx])
+  }
+  buf = buf.sorted()
+  let mut out: Array[F64] = [buf[half]]
+  for i in 1..<n {
+    let old_idx = i - 1 - half
+    let old_v = signal[if old_idx < 0 { 0 } else { old_idx }]
+    let new_idx = i + half
+    let new_v = signal[if new_idx >= n { n - 1 } else { new_idx }]
+    if old_v != new_v {
+      // Locate old_v via binary search in the sorted window.
+      let mut lo = 0
+      let mut hi = window - 1
+      while lo < hi {
+        let mid = (lo + hi) / 2
+        if buf[mid] < old_v { lo = mid + 1 } else { hi = mid }
+      }
+      let pos = lo
+      if new_v > old_v {
+        let mut j = pos
+        while j + 1 < window && buf[j + 1] < new_v {
+          buf[j] = buf[j + 1]
+          j += 1
+        }
+        buf[j] = new_v
+      } else {
+        let mut j = pos
+        while j > 0 && buf[j - 1] > new_v {
+          buf[j] = buf[j - 1]
+          j -= 1
+        }
+        buf[j] = new_v
+      }
+    }
+    out = out.push(buf[half])
   }
   Ok(out)
 }
 
 pub fn hann_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
-  let denom = (n - 1).to_f64()
+  let step = math.tau() / (n - 1).to_f64()
   let mut out: Array[F64] = []
-  for i in 0..<n {
-    out = out.push(0.5 * (1.0 - (math.tau() * i.to_f64() / denom).cos()))
+  for _ in 0..<n { out = out.push(0.0) }
+  let mid = (n + 1) / 2
+  for i in 0..<mid {
+    let v = 0.5 * (1.0 - (step * i.to_f64()).cos())
+    out[i] = v
+    out[n - 1 - i] = v
   }
   Ok(out)
 }
 
 pub fn hamming_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
-  let denom = (n - 1).to_f64()
+  let step = math.tau() / (n - 1).to_f64()
   let mut out: Array[F64] = []
-  for i in 0..<n {
-    out = out.push(0.54 - 0.46 * (math.tau() * i.to_f64() / denom).cos())
+  for _ in 0..<n { out = out.push(0.0) }
+  let mid = (n + 1) / 2
+  for i in 0..<mid {
+    let v = 0.54 - 0.46 * (step * i.to_f64()).cos()
+    out[i] = v
+    out[n - 1 - i] = v
   }
   Ok(out)
 }
 
 pub fn blackman_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
-  let denom = (n - 1).to_f64()
+  let step = math.tau() / (n - 1).to_f64()
   let mut out: Array[F64] = []
-  for i in 0..<n {
-    let a = math.tau() * i.to_f64() / denom
-    out = out.push(0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos())
+  for _ in 0..<n { out = out.push(0.0) }
+  let mid = (n + 1) / 2
+  for i in 0..<mid {
+    let a = step * i.to_f64()
+    let v = 0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos()
+    out[i] = v
+    out[n - 1 - i] = v
   }
   Ok(out)
 }
@@ -189,53 +291,67 @@ pub fn blackman_window(n: Int) -> Result[Array[F64], String] {
 pub fn welch_psd(signal: Array[F64], sample_rate_hz: F64, opts: WelchOptions) -> Result[Spectrum, String] {
   if sample_rate_hz <= 0.0 { return Err("sample_rate_hz must be positive") }
   let seg = opts.segment_len
-  if signal.len() < seg { return Err("signal shorter than segment_len") }
+  let n = signal.len()
+  if n < seg { return Err("signal shorter than segment_len") }
   let step = seg - opts.overlap
   let win = hann_window(seg)?
   let mut win_norm = 0.0
-  for w in win { win_norm += w * w }
+  for i in 0..<seg {
+    let w = win[i]
+    win_norm += w * w
+  }
+  let inv_norm = 1.0 / (sample_rate_hz * win_norm)
   let bins = seg / 2 + 1
+  let last_bin = bins - 1
+  let even_seg = seg % 2 == 0
   let mut acc: Array[F64] = []
   for _ in 0..<bins { acc = acc.push(0.0) }
+  let mut frame: Array[F64] = []
+  for _ in 0..<seg { frame = frame.push(0.0) }
   let mut start = 0
   let mut count = 0
-  while start + seg <= signal.len() {
-    let mut frame: Array[F64] = []
+  while start + seg <= n {
     for i in 0..<seg {
-      frame = frame.push(signal[start + i] * win[i])
+      frame[i] = signal[start + i] * win[i]
     }
     let coeffs = frame.rfft()?
     for k in 0..<bins {
-      let mag = coeffs[k].abs()
-      let p = (mag * mag) / (sample_rate_hz * win_norm)
-      let scale = if k == 0 || (seg % 2 == 0 && k == bins - 1) { 1.0 } else { 2.0 }
-      acc[k] = acc[k] + scale * p
+      let c = coeffs[k]
+      let re = c.real()
+      let im = c.imag()
+      let p = (re * re + im * im) * inv_norm
+      let scale = if k == 0 || (even_seg && k == last_bin) { 1.0 } else { 2.0 }
+      acc[k] += scale * p
     }
     count += 1
     start += step
   }
+  let df = sample_rate_hz / seg.to_f64()
+  let inv_count = 1.0 / count.to_f64()
   let mut freqs: Array[F64] = []
   let mut power: Array[F64] = []
   for k in 0..<bins {
-    freqs = freqs.push(sample_rate_hz * k.to_f64() / seg.to_f64())
-    power = power.push(acc[k] / count.to_f64())
+    freqs = freqs.push(df * k.to_f64())
+    power = power.push(acc[k] * inv_count)
   }
   Spectrum.try_from(freqs, power)
 }
 
 // Short-Time Fourier Transform magnitude spectrogram (frames x frequency bins).
 pub fn stft_magnitude(signal: Array[F64], segment_len: Int, hop: Int) -> Result[Array[Array[F64]], String] {
-  if segment_len < 4 || hop < 1 || signal.len() < segment_len {
+  let n = signal.len()
+  if segment_len < 4 || hop < 1 || n < segment_len {
     return Err("invalid STFT parameters")
   }
   let win = hann_window(segment_len)?
   let bins = segment_len / 2 + 1
+  let mut frame: Array[F64] = []
+  for _ in 0..<segment_len { frame = frame.push(0.0) }
   let mut frames: Array[Array[F64]] = []
   let mut start = 0
-  while start + segment_len <= signal.len() {
-    let mut frame: Array[F64] = []
+  while start + segment_len <= n {
     for i in 0..<segment_len {
-      frame = frame.push(signal[start + i] * win[i])
+      frame[i] = signal[start + i] * win[i]
     }
     let coeffs = frame.rfft()?
     let mut mags: Array[F64] = []
