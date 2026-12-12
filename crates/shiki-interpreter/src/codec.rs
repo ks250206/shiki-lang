@@ -151,21 +151,10 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| format!("expected '{token}'"))
     }
     fn hex(&mut self) -> Data<u32> {
-        let bytes = self.rest.as_bytes();
-        if bytes.len() < 4 {
-            return Err("unexpected end of input".into());
+        let mut n = 0;
+        for _ in 0..4 {
+            n = n * 16 + self.next()?.to_digit(16).ok_or("invalid unicode escape")?;
         }
-        let mut n = 0u32;
-        for &b in &bytes[..4] {
-            let d = match b {
-                b'0'..=b'9' => (b - b'0') as u32,
-                b'a'..=b'f' => (b - b'a' + 10) as u32,
-                b'A'..=b'F' => (b - b'A' + 10) as u32,
-                _ => return Err("invalid unicode escape".into()),
-            };
-            n = n * 16 + d;
-        }
-        self.rest = &self.rest[4..];
         Ok(n)
     }
     fn quoted_cow(&mut self) -> Data<Cow<'a, str>> {
@@ -225,7 +214,7 @@ impl<'a> Reader<'a> {
                 }
             }
             if b < 0x20 {
-                self.rest = &self.rest[i..];
+                self.rest = &self.rest[i + 1..];
                 return Err("unescaped control character".into());
             }
             i += 1;
@@ -473,7 +462,9 @@ impl Shape {
             (Self::Array(item), V::Array(values, _)) => {
                 out.push('[');
                 match (item.as_ref(), values) {
-                    (Self::Int, crate::array::Buffer::Packed(p)) => {
+                    (Self::Int, crate::array::Buffer::Packed(p))
+                        if p.kind == crate::array::Kind::Int =>
+                    {
                         for (i, &w) in p.data.iter().enumerate() {
                             if i > 0 {
                                 out.push(',');
@@ -497,7 +488,9 @@ impl Shape {
                             limit(out)?;
                         }
                     }
-                    (Self::Bool, crate::array::Buffer::Packed(p)) => {
+                    (Self::Bool, crate::array::Buffer::Packed(p))
+                        if p.kind == crate::array::Kind::Bool =>
+                    {
                         for (i, &w) in p.data.iter().enumerate() {
                             if i > 0 {
                                 out.push(',');
@@ -863,7 +856,9 @@ impl Shape {
         }
         out.push_str("\r\n");
         let mut scratch = String::with_capacity(32);
-        let direct_scalar = decimal == '.' && !matches!(delimiter, '.' | '-' | '+' | 'e' | 'E');
+        let direct_scalar = decimal == '.'
+            && !delimiter.is_ascii_alphanumeric()
+            && !matches!(delimiter, '.' | '-' | '+');
         for row in rows.iter() {
             let V::Record(_, values, _) = row else {
                 unreachable!()

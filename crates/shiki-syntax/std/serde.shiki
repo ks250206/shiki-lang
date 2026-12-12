@@ -107,7 +107,7 @@ fn parse_string_at(cs: Array[Char], start: Int) -> Result[(String, Int), String]
       continue
     }
     if ch < ' ' {
-      return Err("unescaped control character in JSON string")
+      has_escape = true
     }
     i += 1
   }
@@ -183,10 +183,10 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
         let entries = entries_q.iter().collect()
         let m = entries.len()
         if m <= 8 {
-          for a in 0..<m {
-            let ka = entries[a].0
-            for b in (a + 1)..<m {
-              if entries[b].0 == ka { return Err("duplicate JSON object key: " + ka) }
+          for b in 1..<m {
+            let kb = entries[b].0
+            for a in 0..<b {
+              if entries[a].0 == kb { return Err("duplicate JSON object key: " + kb) }
             }
           }
         } else {

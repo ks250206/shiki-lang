@@ -24,31 +24,63 @@ fn variant(name: &str, fields: Vec<V>) -> Data<V> {
     V::variant(name, fields, Span::default()).map_err(|d| d.message)
 }
 
-fn to_json_value(shape: &Shape, value: &V) -> Data<serde_json::Value> {
+fn charge(bytes: &mut usize, add: usize) -> Data<()> {
+    *bytes = bytes.saturating_add(add);
+    if *bytes > MAX_BYTES {
+        return Err("output exceeds 4 MiB".into());
+    }
+    Ok(())
+}
+
+fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json::Value> {
     use serde_json::{Map, Number, Value as J};
     Ok(match (shape, value) {
-        (Shape::Text, V::Lit(L::String(s))) => J::String(s.clone()),
-        (Shape::Char, V::Lit(L::Char(c))) => J::String(c.to_string()),
-        (Shape::Bool, V::Lit(L::Bool(b))) => J::Bool(*b),
-        (Shape::Int, V::Lit(L::Int(n))) => J::Number((*n).into()),
+        (Shape::Text, V::Lit(L::String(s))) => {
+            charge(bytes, s.len() + 2)?;
+            J::String(s.clone())
+        }
+        (Shape::Char, V::Lit(L::Char(c))) => {
+            charge(bytes, c.len_utf8() + 2)?;
+            J::String(c.to_string())
+        }
+        (Shape::Bool, V::Lit(L::Bool(b))) => {
+            charge(bytes, if *b { 4 } else { 5 })?;
+            J::Bool(*b)
+        }
+        (Shape::Int, V::Lit(L::Int(n))) => {
+            charge(bytes, if *n < 0 { 2 } else { 1 })?;
+            J::Number((*n).into())
+        }
         (Shape::Float, V::Tracked(n, _)) => {
             crate::autodiff::unsupported();
+            charge(bytes, 3)?;
             J::Number(
                 Number::from_f64(*n)
                     .ok_or_else(|| "expected finite number or boolean".to_string())?,
             )
         }
-        (Shape::Float, V::Lit(L::Float(n))) => J::Number(
-            Number::from_f64(*n).ok_or_else(|| "expected finite number or boolean".to_string())?,
-        ),
+        (Shape::Float, V::Lit(L::Float(n))) => {
+            charge(bytes, 3)?;
+            J::Number(
+                Number::from_f64(*n)
+                    .ok_or_else(|| "expected finite number or boolean".to_string())?,
+            )
+        }
         (Shape::Maybe(inner), V::Variant(_, fields, _)) => match fields.first() {
-            Some(v) => to_json_value(inner, v)?,
-            None => J::Null,
+            Some(v) => to_json_value(inner, v, bytes)?,
+            None => {
+                charge(bytes, 4)?;
+                J::Null
+            }
         },
         (Shape::Array(item), V::Array(values, _)) => {
+            // Each array element takes at least 2 bytes (value + separator) in JSON/TOML/YAML.
+            charge(bytes, values.len().saturating_mul(2).max(2))?;
             let mut out = Vec::with_capacity(values.len());
             match (item.as_ref(), values) {
-                (Shape::Int, crate::array::Buffer::Packed(p)) => {
+                (Shape::Int, crate::array::Buffer::Packed(p))
+                    if p.kind == crate::array::Kind::Int =>
+                {
                     for &w in &p.data {
                         out.push(J::Number((w as i64).into()));
                     }
@@ -63,40 +95,47 @@ fn to_json_value(shape: &Shape, value: &V) -> Data<serde_json::Value> {
                         })?));
                     }
                 }
-                (Shape::Bool, crate::array::Buffer::Packed(p)) => {
+                (Shape::Bool, crate::array::Buffer::Packed(p))
+                    if p.kind == crate::array::Kind::Bool =>
+                {
                     for &w in &p.data {
                         out.push(J::Bool(w != 0));
                     }
                 }
                 _ => {
                     for v in values.iter() {
-                        out.push(to_json_value(item, v)?);
+                        out.push(to_json_value(item, v, bytes)?);
                     }
                 }
             }
             J::Array(out)
         }
         (Shape::Tuple(fields), V::Variant(_, values, _)) => {
+            charge(bytes, 2)?;
             let mut out = Vec::with_capacity(fields.len());
             for (s, v) in fields.iter().zip(values.iter()) {
-                out.push(to_json_value(s, v)?);
+                out.push(to_json_value(s, v, bytes)?);
             }
             J::Array(out)
         }
         (Shape::Record(_, fields), V::Record(_, values, _)) => {
+            charge(bytes, 2)?;
             let mut map = Map::with_capacity(fields.len());
             for ((k, field), v) in fields.iter().zip(values.values()) {
-                map.insert(k.clone(), to_json_value(field, v)?);
+                charge(bytes, k.len() + 4)?;
+                map.insert(k.clone(), to_json_value(field, v, bytes)?);
             }
             J::Object(map)
         }
         (Shape::Variants(tags), V::Variant(tag, values, _)) => {
+            let short_tag = short(tag);
+            charge(bytes, short_tag.len() + 6)?;
             let mut arr = Vec::with_capacity(values.len());
             for (s, v) in tags[tag].iter().zip(values.iter()) {
-                arr.push(to_json_value(s, v)?);
+                arr.push(to_json_value(s, v, bytes)?);
             }
             let mut map = Map::with_capacity(1);
-            map.insert(short(tag).to_owned(), J::Array(arr));
+            map.insert(short_tag.to_owned(), J::Array(arr));
             J::Object(map)
         }
         _ => return Err("expected finite number or boolean".into()),
@@ -214,6 +253,10 @@ fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usi
 }
 
 fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) -> Data<V> {
+    if let Shape::Maybe(inner) = shape {
+        count(remaining)?;
+        return variant("Some", vec![from_toml_table(inner, table, remaining)?]);
+    }
     count(remaining)?;
     match shape {
         Shape::Record(name, fields) => {
@@ -254,11 +297,6 @@ fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) ->
                 out.push(from_toml_value(f, x, remaining)?);
             }
             variant(tag, out)
-        }
-        Shape::Maybe(inner) => {
-            // Re-credit count since Shape::Maybe wraps a nested table.
-            *remaining += 1;
-            variant("Some", vec![from_toml_table(inner, table, remaining)?])
         }
         _ => Err("expected TOML table".into()),
     }
@@ -363,12 +401,27 @@ fn decode_direct(shape: &Shape, raw: &str, yaml: bool) -> Data<V> {
         from_json_value(shape, &value, &mut remaining)
     } else {
         let doc: toml::Table = toml::from_str(raw).map_err(|e| format!("TOML: {}", e.message()))?;
+        // Reject non-finite floats and native datetimes before shape validation
+        // to preserve exact TOML error precedence.
+        let mut pending = doc.values().collect::<Vec<_>>();
+        while let Some(item) = pending.pop() {
+            match item {
+                toml::Value::Float(n) if !n.is_finite() => {
+                    return Err("TOML: non-finite number".into());
+                }
+                toml::Value::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                toml::Value::Array(xs) => pending.extend(xs),
+                toml::Value::Table(row) => pending.extend(row.values()),
+                _ => {}
+            }
+        }
         from_toml_table(shape, &doc, &mut remaining)
     }
 }
 
 fn encode_direct(shape: &Shape, input: &V, yaml: bool) -> Data<V> {
-    let value = to_json_value(shape, input)?;
+    let mut est_bytes = 0usize;
+    let value = to_json_value(shape, input, &mut est_bytes)?;
     let out = if yaml {
         serde_saphyr::to_string(&value).map_err(|e| e.to_string())?
     } else {

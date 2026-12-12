@@ -36,7 +36,7 @@ pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(xs.len());
     match xs {
-        crate::array::Buffer::Packed(p) => {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
             for &w in &p.data {
                 if w > 255 {
                     return Err("byte outside 0..255".into());
@@ -44,8 +44,8 @@ pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {
                 out.push(w as u8);
             }
         }
-        crate::array::Buffer::Values(vs) => {
-            for v in vs.iter() {
+        _ => {
+            for v in xs.iter() {
                 out.push(v.integer().try_into().map_err(|_| "byte outside 0..255")?);
             }
         }
@@ -62,7 +62,7 @@ pub(crate) fn fixed_bytes<const N: usize>(v: &V, len_err: &str) -> Data<[u8; N]>
     }
     let mut out = [0u8; N];
     match xs {
-        crate::array::Buffer::Packed(p) => {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
             for (dst, &w) in out.iter_mut().zip(&p.data) {
                 if w > 255 {
                     return Err("byte outside 0..255".into());
@@ -70,8 +70,8 @@ pub(crate) fn fixed_bytes<const N: usize>(v: &V, len_err: &str) -> Data<[u8; N]>
                 *dst = w as u8;
             }
         }
-        crate::array::Buffer::Values(vs) => {
-            for (dst, v) in out.iter_mut().zip(vs.iter()) {
+        _ => {
+            for (dst, v) in out.iter_mut().zip(xs.iter()) {
                 *dst = v.integer().try_into().map_err(|_| "byte outside 0..255")?;
             }
         }

@@ -201,10 +201,10 @@ fn parse_element(cs: Array[Char], start: Int, depth: Int) -> Result[(Element, In
   let na = attrs.len()
   if na > 1 {
     if na <= 8 {
-      for a in 0..<na {
-        let ka = attrs[a].0
-        for b in (a + 1)..<na {
-          if attrs[b].0 == ka { return Err("duplicate XML attribute: " + ka) }
+      for b in 1..<na {
+        let kb = attrs[b].0
+        for a in 0..<b {
+          if attrs[a].0 == kb { return Err("duplicate XML attribute: " + kb) }
         }
       }
     } else {

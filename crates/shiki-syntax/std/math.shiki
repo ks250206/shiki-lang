@@ -364,9 +364,17 @@ pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String]
   if count == 0 { return Ok([]) }
   if count == 1 { return Ok([start]) }
   let denom = (count - 1).to_f64()
-  let span = stop - start
+  let opposite = (start < 0.0) != (stop < 0.0)
+  let span = if opposite { 0.0 } else { stop - start }
   let last = count - 1
-  Ok((0..<count).map(fn(i: Int) { if i == last { stop } else { start + span * (i.to_f64() / denom) } }).collect())
+  Ok((0..<count).map(fn(i: Int) {
+    if i == last {
+      stop
+    } else {
+      let t = i.to_f64() / denom
+      if opposite { (1.0 - t) * start + t * stop } else { start + span * t }
+    }
+  }).collect())
 }
 
 pub fn logspace(start_exp: F64, stop_exp: F64, count: Int) -> Result[Array[F64], String] {
@@ -378,10 +386,16 @@ pub fn logspace(start_exp: F64, stop_exp: F64, count: Int) -> Result[Array[F64],
   if count == 0 { return Ok([]) }
   if count == 1 { return Ok([(10.0).pow(start_exp)]) }
   let denom = (count - 1).to_f64()
-  let span = stop_exp - start_exp
+  let opposite = (start_exp < 0.0) != (stop_exp < 0.0)
+  let span = if opposite { 0.0 } else { stop_exp - start_exp }
   let last = count - 1
   Ok((0..<count).map(fn(i: Int) {
-    let e_val = if i == last { stop_exp } else { start_exp + span * (i.to_f64() / denom) }
+    let e_val = if i == last {
+      stop_exp
+    } else {
+      let t = i.to_f64() / denom
+      if opposite { (1.0 - t) * start_exp + t * stop_exp } else { start_exp + span * t }
+    }
     (10.0).pow(e_val)
   }).collect())
 }

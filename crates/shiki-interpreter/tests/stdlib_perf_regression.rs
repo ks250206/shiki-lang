@@ -43,11 +43,16 @@ fn main() {
   assert "abc".pad_start(2, "0") == "abc"
   assert "abc".pad_start(5, "") == "abc"
 
-  // format width/precision/padding with Unicode & numbers
+  // format width/precision/padding with Unicode & numbers (including large width L1)
   assert format("{:6.2f}|{:4}|{}", 3.14159, "あ", true) == "  3.14|   あ|true"
   assert format("{{{:0}}}", 42) == "{42}"
   assert (3.14159).format("6.2f").unwrap() == "  3.14"
   assert (3.14159).format("bad").is_none()
+  let wide = format("{:100000}", "x")
+  assert wide.len() == 100000 && wide.ends_with("x")
+  // High-bit (> 2^32) substring indices must return None (WASM usize safety H2)
+  assert ascii.substring(0, 4294967299).is_none()
+  assert jp.substring(4294967296, 4294967298).is_none()
 }
 "#,
     );
@@ -126,6 +131,26 @@ fn main() {
   let items2: Array[Item] = Csv.decode_with(csv, ';', ',').unwrap()
   assert items2 == b.items
 
+  // CSV with alphanumeric delimiters ('1', 't') must still quote colliding numbers/bools (H1)
+  let csv_digit = Csv.encode_with(b.items, '1', '.').unwrap()
+  let items_digit: Array[Item] = Csv.decode_with(csv_digit, '1', '.').unwrap()
+  assert items_digit == b.items
+  let csv_alpha = Csv.encode_with(b.items, 't', '.').unwrap()
+  let items_alpha: Array[Item] = Csv.decode_with(csv_alpha, 't', '.').unwrap()
+  assert items_alpha == b.items
+
+  // JSON error byte offsets & invalid unicode escape parity (M4)
+  let bad_ctrl: Result[Item, String] = Json.decode("{\"id\":1,\"name\":\"a\nb\",\"ratio\":1.0,\"note\":null,\"ch\":\"x\"}")
+  match bad_ctrl {
+    Err(msg) => { assert msg.contains("JSON byte 18") && msg.contains("unescaped control character") }
+    Ok(_) => { assert false }
+  }
+  let bad_uni: Result[Item, String] = Json.decode("{\"name\":\"a\\u1x")
+  match bad_uni {
+    Err(msg) => { assert msg.contains("invalid unicode escape") }
+    Ok(_) => { assert false }
+  }
+
   // WebFormat encode/decode fast paths & multipart boundary search
   assert WebFormat.encode("abc-._~123").unwrap() == "abc-._~123"
   assert WebFormat.encode("a b+c%d").unwrap() == "a%20b%2Bc%25d"
@@ -197,8 +222,17 @@ import std.xml
 import std.text
 import std.data
 import std.graph
+import std.math
 
 fn main() {
+  // C1: linspace & logspace opposite-sign overflow guard & bit-for-bit lerp parity
+  let wide_lin = math.linspace(-1.0e308, 1.0e308, 3).unwrap()
+  assert wide_lin == [-1.0e308, 0.0, 1.0e308]
+  let rev_lin = math.linspace(1.7e308, -1.7e308, 5).unwrap()
+  assert rev_lin[0] == 1.7e308 && rev_lin[2] == 0.0 && rev_lin[4] == -1.7e308
+  for v in rev_lin { assert v.is_finite() }
+  assert math.linspace(-0.3, 0.7, 11).unwrap()[1] == -0.2
+  assert math.logspace(-1.0, 1.0, 6).unwrap()[1] == (10.0).pow(math.lerp(-1.0, 1.0, 0.2))
   // KMP index_of with repetitive prefix pattern
   let hay = [1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 3]
   let pat = [1, 1, 1, 1, 1, 3]
@@ -229,11 +263,25 @@ fn main() {
   let ps = collections.prefix_set().insert("car").insert("cat").insert("apple").insert("cap").insert("cat")
   assert ps.len() == 4 && ps.with_prefix("ca") == ["cap", "car", "cat"]
 
-  // JSON & XML duplicate key detection for both <= 8 and > 8 keys
-  assert serde.parse_json("{\"a\":1,\"b\":2,\"a\":3}").is_err()
+  // JSON & XML duplicate key detection in scan order for both <= 8 and > 8 keys (M3)
+  match serde.parse_json("{\"x\":1,\"y\":2,\"y\":3,\"x\":4}") {
+    Err(msg) => { assert msg == "duplicate JSON object key: y" }
+    Ok(_) => { assert false }
+  }
   let dup10 = "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k2\":9}"
-  assert serde.parse_json(dup10).is_err()
+  match serde.parse_json(dup10) {
+    Err(msg) => { assert msg == "duplicate JSON object key: k2" }
+    Ok(_) => { assert false }
+  }
+  match xml.parse("<e x=\"1\" y=\"2\" y=\"3\" x=\"4\"/>") {
+    Err(msg) => { assert msg == "duplicate XML attribute: y" }
+    Ok(_) => { assert false }
+  }
   assert xml.parse("<e a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\" h=\"8\" i=\"9\" c=\"0\"/>").is_err()
+  match serde.parse_json("\"a\nb\"") {
+    Err(msg) => { assert msg.contains("unescaped control character") }
+    Ok(_) => { assert false }
+  }
 
   // DataFrame group_by preserves first-seen group order & skips nulls
   let df = data.frame([

@@ -20,7 +20,7 @@ fn input_with_extra(v: &V, min: usize, max: usize, extra: usize) -> Data<Zeroizi
     }
     let mut data = Zeroizing::new(Vec::with_capacity(xs.len() + extra));
     match xs {
-        crate::array::Buffer::Packed(p) => {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
             for &w in &p.data {
                 if w > 255 {
                     return Err("byte outside 0..255".into());
@@ -28,8 +28,8 @@ fn input_with_extra(v: &V, min: usize, max: usize, extra: usize) -> Data<Zeroizi
                 data.push(w as u8);
             }
         }
-        crate::array::Buffer::Values(vs) => {
-            for x in vs.iter() {
+        _ => {
+            for x in xs.iter() {
                 data.push(u8::try_from(x.integer()).map_err(|_| "byte outside 0..255")?);
             }
         }
@@ -41,28 +41,29 @@ fn input(v: &V, min: usize, max: usize) -> Data<Zeroizing<Vec<u8>>> {
     input_with_extra(v, min, max, 0)
 }
 
-fn input_fixed<const N: usize>(v: &V) -> Data<Zeroizing<[u8; N]>> {
+// Fill a caller-owned Zeroizing<[u8; N]> in place so secret bytes are never
+// moved across stack frames by value.
+fn fill_fixed<const N: usize>(v: &V, dst: &mut [u8; N]) -> Data<()> {
     let V::Array(xs, _) = v else { unreachable!() };
     if xs.len() != N {
         return Err("invalid cryptographic input length".into());
     }
-    let mut data = Zeroizing::new([0u8; N]);
     match xs {
-        crate::array::Buffer::Packed(p) => {
-            for (dst, &w) in data.iter_mut().zip(&p.data) {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+            for (slot, &w) in dst.iter_mut().zip(&p.data) {
                 if w > 255 {
                     return Err("byte outside 0..255".into());
                 }
-                *dst = w as u8;
+                *slot = w as u8;
             }
         }
-        crate::array::Buffer::Values(vs) => {
-            for (dst, x) in data.iter_mut().zip(vs.iter()) {
-                *dst = u8::try_from(x.integer()).map_err(|_| "byte outside 0..255")?;
+        _ => {
+            for (slot, x) in dst.iter_mut().zip(xs.iter()) {
+                *slot = u8::try_from(x.integer()).map_err(|_| "byte outside 0..255")?;
             }
         }
     }
-    Ok(data)
+    Ok(())
 }
 
 struct OutputLen(usize);
@@ -74,8 +75,10 @@ impl hkdf::KeyType for OutputLen {
 }
 
 fn aes_gcm(seal: bool, a: &[V]) -> Data<V> {
-    let key = input_fixed::<32>(&a[0])?;
-    let nonce = input_fixed::<12>(&a[1])?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    fill_fixed(&a[0], &mut key)?;
+    let mut nonce = Zeroizing::new([0u8; 12]);
+    fill_fixed(&a[1], &mut nonce)?;
     let aad = input(&a[2], 0, LIMIT)?;
     let key = aead::LessSafeKey::new(
         aead::UnboundKey::new(&aead::AES_256_GCM, &*key).map_err(|_| "invalid AES key")?,
@@ -106,7 +109,8 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
             if name == "Crypto.hmac_sha256" {
                 output(hmac::sign(&key, &msg).as_ref())
             } else {
-                let tag = input_fixed::<32>(&a[2])?;
+                let mut tag = Zeroizing::new([0u8; 32]);
+                fill_fixed(&a[2], &mut tag)?;
                 Ok(V::Lit(L::Bool(hmac::verify(&key, &msg, &*tag).is_ok())))
             }
         }
@@ -128,7 +132,8 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
         "Crypto.aes256gcm_seal" => aes_gcm(true, a),
         "Crypto.aes256gcm_open" => aes_gcm(false, a),
         "Crypto.ed25519_public" | "Crypto.ed25519_sign" => {
-            let seed = input_fixed::<32>(&a[0])?;
+            let mut seed = Zeroizing::new([0u8; 32]);
+            fill_fixed(&a[0], &mut seed)?;
             let pair = signature::Ed25519KeyPair::from_seed_unchecked(&*seed)
                 .map_err(|_| "invalid Ed25519 seed")?;
             if name == "Crypto.ed25519_public" {
@@ -143,15 +148,18 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
             }
         }
         "Crypto.ed25519_verify" => {
-            let public = input_fixed::<32>(&a[0])?;
+            let mut public = Zeroizing::new([0u8; 32]);
+            fill_fixed(&a[0], &mut public)?;
             let msg = input(&a[1], 0, LIMIT)?;
-            let sig = input_fixed::<64>(&a[2])?;
+            let mut sig = Zeroizing::new([0u8; 64]);
+            fill_fixed(&a[2], &mut sig)?;
             let key = signature::UnparsedPublicKey::new(&signature::ED25519, public.as_slice());
             Ok(V::Lit(L::Bool(key.verify(&msg, &*sig).is_ok())))
         }
         "Crypto.password_hash" | "Crypto.password_verify" => {
             let password = input(&a[0], 1, 1024)?;
-            let salt = input_fixed::<16>(&a[1])?;
+            let mut salt = Zeroizing::new([0u8; 16]);
+            fill_fixed(&a[1], &mut salt)?;
             let rounds = NonZeroU32::new(600_000).unwrap();
             let alg = pbkdf2::PBKDF2_HMAC_SHA256;
             if name == "Crypto.password_hash" {
@@ -159,7 +167,8 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
                 pbkdf2::derive(alg, rounds, &*salt, &password, &mut *out);
                 output(&*out)
             } else {
-                let digest = input_fixed::<32>(&a[2])?;
+                let mut digest = Zeroizing::new([0u8; 32]);
+                fill_fixed(&a[2], &mut digest)?;
                 let valid = pbkdf2::verify(alg, rounds, &*salt, &password, &*digest).is_ok();
                 Ok(V::Lit(L::Bool(valid)))
             }

@@ -40,13 +40,13 @@ fn indices(v: &V, max: usize) -> Data<Vec<usize>> {
     }
     let mut out = Vec::with_capacity(xs.len());
     match xs {
-        crate::array::Buffer::Packed(p) => {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
             for &w in &p.data {
                 out.push(usize::try_from(w as i64).map_err(|_| "invalid size or index")?);
             }
         }
-        crate::array::Buffer::Values(vs) => {
-            for x in vs.iter() {
+        _ => {
+            for x in xs.iter() {
                 out.push(index(x)?);
             }
         }

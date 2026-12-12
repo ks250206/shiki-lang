@@ -228,15 +228,7 @@ fn write_field(value: &V, spec: &str, out: &mut String) -> Option<()> {
             if pad > LIMIT - out.len() {
                 return None;
             }
-            const SPACES: &str = "                                                                ";
-            let mut rem = pad;
-            let mut pos = start_len;
-            while rem > 0 {
-                let take = rem.min(SPACES.len());
-                out.insert_str(pos, &SPACES[..take]);
-                pos += take;
-                rem -= take;
-            }
+            out.insert_str(start_len, &" ".repeat(pad));
         }
     }
     Some(())
@@ -292,12 +284,14 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
             );
         }
         "substring" => {
-            let start = args[0].integer();
-            let end = args[1].integer();
-            if start < 0 || end < start {
+            let start_i = args[0].integer();
+            let end_i = args[1].integer();
+            if start_i < 0 || end_i < start_i {
                 return optional(None, span);
             }
-            let (start, end) = (start as usize, end as usize);
+            let (Ok(start), Ok(end)) = (usize::try_from(start_i), usize::try_from(end_i)) else {
+                return optional(None, span);
+            };
             if end <= s.len() && s.as_bytes()[..end].is_ascii() {
                 return optional(Some(text(s[start..end].to_owned())), span);
             }

@@ -404,6 +404,11 @@ fn run() -> Result[String, String] {
   assert (reg.predict(4.0)? - 8.0).abs() < 1e-9
   assert ai.sample_with([0.1, 2.0], ai.default_sample_options(1))? >= 0
   assert ml.scaler([1.0, 2.0, 3.0])?.transform(2.0) == 0.0
+  // Regression guards across all 3 targets (including wasm32 32-bit usize):
+  assert "abcdef".substring(0, 4294967299).is_none()
+  assert "日本語".substring(4294967296, 4294967298).is_none()
+  assert "日本語".substring(3, 3) == Some("")
+  assert math.linspace(-1.0e308, 1.0e308, 3)? == [-1.0e308, 0.0, 1.0e308]
   Ok(d.to_string() + " " + doc.to_json())
 }
 
