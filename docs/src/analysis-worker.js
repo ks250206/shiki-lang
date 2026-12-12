@@ -1,14 +1,9 @@
 import Worker from './playground.worker.js?worker&inline'
-
-let compilation
+import { loadCompiler } from './compiler.mjs'
 
 // Share compiled code, never guest state, between runs of a guide example.
 export async function runReport(files) {
-  compilation ??= fetch(import.meta.env.BASE_URL+'shiki.wasm').then(async r => {
-    if (!r.ok) throw new Error('Shiki を読み込めませんでした。')
-    return WebAssembly.compile(await r.arrayBuffer())
-  }).catch(e => { compilation = null; throw e })
-  const module = await compilation
+  const module = await loadCompiler()
   const worker = new Worker()
   let timer
   try {

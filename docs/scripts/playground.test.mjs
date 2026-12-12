@@ -19,6 +19,8 @@ test('Notebook mode handles edits, approvals, charts and switching back to a pro
   for (const width of [390, 1280]) {
     const page = await browser.newPage({viewport:{width, height:920}})
     const errors = []
+    let fetches = 0, rejectNext = false
+    page.on('request', r => { if (r.url() === base + 'shiki.wasm') fetches++ })
     page.on('pageerror', e => errors.push(e.message))
     page.setDefaultTimeout(10000)
     await page.route('**/*', route => {
@@ -27,6 +29,10 @@ test('Notebook mode handles edits, approvals, charts and switching back to a pro
       let file = url.pathname.slice(path.length)
       if (!file || file.endsWith('/')) file += 'index.html'
       if (!built.has(file)) return route.abort()
+      if (file === 'shiki.wasm' && rejectNext) {
+        rejectNext = false
+        return route.fulfill({status:503, body:''})
+      }
       return route.fulfill({body:readFileSync('dist/' + file), contentType:types[extname(file)] || 'application/octet-stream'})
     })
     await page.goto(base)
@@ -60,8 +66,48 @@ test('Notebook mode handles edits, approvals, charts and switching back to a pro
     assert.equal(await results.locator('output').first().textContent(), '200%')
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     await page.selectOption('#samples','resistance')
+    const starts = []
+    page.on('worker', worker => starts.push(worker))
     await calculate()
     await page.locator('#output').getByText('2.5 Ohm').waitFor()
+    // Reuse the worker, but never guest memory, in-memory files or output.
+    const worker = starts[0]
+    assert.ok(worker)
+    const replace = async text => {
+      await editor.click()
+      await page.keyboard.press('Control+a')
+      await page.keyboard.insertText(text)
+    }
+    await replace('fn main() effects { Console } { println("after edit") }')
+    await calculate()
+    await page.locator('#output').getByText('after edit', {exact:true}).waitFor()
+    assert.equal(starts.length, 1)
+    await replace('fn main() { let n: Int = true }')
+    await calculate()
+    await page.locator('#output').getByText(/SHK-T001/).waitFor()
+    assert.equal(starts.length, 1)
+    await replace('fn main() { while true {} }')
+    await calculate()
+    // Termination and the next worker's first reply can arrive in either order.
+    const closed = worker.waitForEvent('close', {timeout:15000})
+    await page.locator('#stop').click()
+    await replace('fn main() effects { Console } { println(81) }')
+    await calculate()
+    await page.locator('#output').getByText('81', {exact:true}).waitFor()
+    await closed
+    assert.equal(starts.length, 2)
+    assert.equal(fetches, 1)
+    if (width === 1280) {
+      // A failed speculative request must not permanently cache a rejection.
+      rejectNext = true
+      const failed = page.waitForResponse(r => r.url() === base + 'shiki.wasm' && r.status() === 503)
+      await page.goto(base + 'playground/?example=hello')
+      await failed
+      await editor.waitFor()
+      await calculate()
+      await page.locator('#output').getByText('Hello, Shiki!', {exact:true}).waitFor()
+      assert.equal(fetches, 3)
+    }
     assert.deepEqual(errors,[])
     await page.close()
   }

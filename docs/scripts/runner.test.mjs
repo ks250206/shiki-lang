@@ -296,3 +296,15 @@ test('Notebook includes compile-time definitions in the cache key', async () => 
   assert.equal((await update({[main]: text})).cells[0].value, '5')
   assert.equal((await update({[main]: text.replace('+ 3', '+ 8')})).cells[0].value, '10')
 })
+
+test('compiler streams Wasm and accepts a generic static file response without refetching', async () => {
+  const {compileResponse} = await import('../src/compiler.mjs')
+  const bytes = Uint8Array.of(0,97,115,109,1,0,0,0)
+  for (const type of ['application/wasm', 'application/octet-stream']) {
+    const response = new Response(bytes, {headers:{'Content-Type':type}})
+    if (type === 'application/wasm') response.arrayBuffer = () => assert.fail('expected streaming')
+    assert.ok(await compileResponse(response) instanceof WebAssembly.Module)
+    assert.ok(response.bodyUsed)
+  }
+  await assert.rejects(compileResponse(new Response(null, {status:503})), /読み込めません/)
+})

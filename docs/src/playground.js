@@ -6,6 +6,11 @@ import { bracketMatching, StreamLanguage } from '@codemirror/language'
 import { autocompletion, closeBrackets, closeBracketsKeymap, completeFromList } from '@codemirror/autocomplete'
 import { oneDark } from '@codemirror/theme-one-dark'
 import Worker from './playground.worker.js?worker&inline'
+import {loadCompiler} from './compiler.mjs'
+
+// Overlap the download and compilation with editor setup and reading time.
+// A failed speculative load is retried by the next explicit action.
+if (!navigator.connection?.saveData) loadCompiler().catch(() => {})
 
 const language = StreamLanguage.define({
   startState: () => ({comment: 0}),
@@ -47,7 +52,7 @@ const status = byId('status')
 const output = byId('output')
 const jump = byId('jump')
 const projects = new Map()
-let project, path, active, compilation, notebookWorker, notebookMode
+let project, path, active, programWorker, notebookWorker, notebookMode
 const view = new EditorView({parent: byId('editor')})
 
 function message(state, label, text) {
@@ -66,12 +71,16 @@ function closeNotebook() {
   notebookWorker = null
 }
 
-function finish(keepNotebook = false) {
+function finish(keepWorker = false) {
   if (!active) return
   clearTimeout(active.timer)
-  if (active.worker && active.worker === notebookWorker) {
-    if (!keepNotebook) closeNotebook()
-  } else active.worker?.terminate()
+  if (active.worker && !keepWorker) {
+    if (active.worker === notebookWorker) closeNotebook()
+    else {
+      active.worker.terminate()
+      programWorker = null
+    }
+  }
   active = null
   byId('run').hidden = byId('check').disabled = byId('fmt').disabled = false
   byId('stop').hidden = true
@@ -114,6 +123,8 @@ function setMode(book) {
   byId('book-help').hidden = !book
   resetOutput()
   closeNotebook()
+  programWorker?.terminate()
+  programWorker = null
 }
 
 function choose(key) {
@@ -138,7 +149,7 @@ function choose(key) {
 }
 
 function display({code, stdout, stderr, cells, fatal}, mode) {
-  finish(mode === 'notebook' && !fatal)
+  finish(!fatal)
   if (cells) {
     message('success', cells.length + ' セル', '引数のない関数を追加してください。')
     output.hidden = cells.length > 0
@@ -209,15 +220,11 @@ async function start(mode, approve = []) {
   byId('stop').hidden = false
   message('busy', mode === 'fmt' ? '整形中' : mode === 'check' ? '型検査中' : '実行中', '')
   try {
-    compilation ??= fetch(import.meta.env.BASE_URL + 'shiki.wasm').then(async response => {
-      if (!response.ok) throw new Error('Wasm load failed')
-      return WebAssembly.compile(await response.arrayBuffer())
-    })
-    const module = await compilation
+    const module = await loadCompiler()
     if (active !== task) return
     project.set(path, view.state)
     const files = Object.fromEntries([...project].map(([name, state]) => [name, state.doc.toString()]))
-    task.worker = mode === 'notebook' ? (notebookWorker ??= new Worker()) : new Worker()
+    task.worker = mode === 'notebook' ? (notebookWorker ??= new Worker()) : (programWorker ??= new Worker())
     task.worker.onmessage = e => { if (active === task) display(e.data, mode) }
     task.worker.onerror = () => {
       if (active === task) display({code:1, fatal: true, stderr:'実行環境の起動に失敗しました。'}, mode)
@@ -227,7 +234,6 @@ async function start(mode, approve = []) {
     }, 3000)
     task.worker.postMessage({module, files, mode, target: path, approve})
   } catch {
-    compilation = null
     if (active === task) display({code:1, fatal: true, stderr:'WebAssembly を読み込めませんでした。再試行してください。'}, mode)
   }
 }
