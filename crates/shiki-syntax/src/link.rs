@@ -302,6 +302,9 @@ impl Scope<'_> {
         for e in &mut f.requires {
             self.expr(e)?;
         }
+        if let Some(m) = &mut f.decreases {
+            self.expr(m)?;
+        }
         self.locals.push("result".into());
         for e in &mut f.ensures {
             self.expr(e)?;
@@ -371,7 +374,7 @@ impl Scope<'_> {
                 }
             }
             Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => self.expr(v)?,
-            Index(a, b) | Binary(_, a, b) | While(a, b) => {
+            Index(a, b) | Binary(_, a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
@@ -382,9 +385,19 @@ impl Scope<'_> {
                     self.expr(n)?;
                 }
             }
-            For(pattern, items, body) => {
+            While(cond, spec, body) => {
+                self.expr(cond)?;
+                for clause in spec.invariants.iter_mut().chain(&mut spec.decreases) {
+                    self.expr(clause)?;
+                }
+                self.expr(body)?;
+            }
+            For(pattern, items, spec, body) => {
                 self.expr(items)?;
                 self.pattern(pattern)?;
+                for clause in spec.invariants.iter_mut().chain(&mut spec.decreases) {
+                    self.expr(clause)?;
+                }
                 self.expr(body)?;
             }
             Match(v, arms) => {

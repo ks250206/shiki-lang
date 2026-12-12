@@ -1,0 +1,30 @@
+newtype Positive = Int where self > 0
+fn count(n: Int) -> Int
+  requires n >= 0
+  ensures result == n
+{
+  let mut i = 0
+  while i < n
+    invariant i >= 0 && i <= n
+    decreases n - i
+  {
+    i += 1
+  }
+  i
+}
+fn main() effects { Console } {
+  println(count(42))
+  println(down(7))
+  println(Positive.try_from(-1))
+  match Positive.try_from(2) {
+    Ok(p) => println(p.value()),
+    Err(msg) => println(msg),
+  }
+}
+
+fn down(n: Int) -> Int
+  requires n >= 0
+  decreases n
+{
+  if n == 0 { 0 } else { down(n - 1) }
+}

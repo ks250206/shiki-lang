@@ -47,6 +47,7 @@ impl Checked<'_> {
             captures: &self.captures,
             out,
             depth: 0,
+            measures: vec![],
         }
         .invoke(sig.function, vec![])?;
         Ok(())
@@ -60,6 +61,7 @@ impl Checked<'_> {
                 captures: &self.captures,
                 out,
                 depth: 0,
+                measures: vec![],
             }
             .invoke(f, vec![])?;
             count += 1;
@@ -73,6 +75,7 @@ struct Vm<'a> {
     captures: &'a HashMap<Span, HashSet<String>>,
     out: &'a mut dyn Write,
     depth: usize,
+    measures: Vec<(Span, i64)>,
 }
 
 impl Vm<'_> {
@@ -93,6 +96,16 @@ impl Vm<'_> {
             .collect();
         let mut env = vec![params];
         self.contract(&f.requires, &mut env, "precondition")?;
+        if let Some(m) = &f.decreases {
+            let previous = self
+                .measures
+                .iter()
+                .rev()
+                .find(|(s, _)| *s == f.name.span)
+                .map(|(_, v)| *v);
+            let value = self.measure(m, &mut env, previous)?;
+            self.measures.push((f.name.span, value));
+        }
         let value = match self.expr(&f.body, &mut env) {
             Ok(v) | Err(Exit::Return(v)) => v,
             Err(Exit::Trap(e)) => return Err(e),
@@ -101,7 +114,22 @@ impl Vm<'_> {
         env.truncate(1);
         env[0].insert("result".into(), value.clone());
         self.contract(&f.ensures, &mut env, "postcondition")?;
+        if f.decreases.is_some() {
+            self.measures.pop();
+        }
         self.depth -= 1;
+        Ok(value)
+    }
+
+    fn measure(&mut self, expr: &Expr, env: &mut Env, previous: Option<i64>) -> Fallible<i64> {
+        let value = match self.expr(expr, env) {
+            Ok(v) => v.integer(),
+            Err(Exit::Trap(d)) => return Err(d),
+            Err(Exit::Return(_)) => unreachable!("checked contract"),
+        };
+        if value < 0 || previous.is_some_and(|n| value >= n) {
+            return Err(Diagnostic::new("SHK-R004", expr.span, "decreases failed"));
+        }
         Ok(value)
     }
 
@@ -367,22 +395,37 @@ impl Vm<'_> {
                     UNIT
                 }
             }
-            For(pattern, items, body) => {
+            For(pattern, items, spec, body) => {
+                let mut prev = None;
                 let (pipeline, _) = self.expr(items, env)?.pipeline();
                 self.traverse(&pipeline, span, |vm, item| {
                     let mut bindings = Scope::new();
                     let matched = matches_pattern(pattern, &item, &mut bindings);
                     debug_assert!(matched, "checked irrefutable pattern");
                     env.push(bindings);
+                    vm.contract(&spec.invariants, env, "invariant")?;
+                    if let Some(m) = &spec.decreases {
+                        prev = Some(vm.measure(m, env, prev)?);
+                    }
                     vm.expr(body, env)?;
                     env.pop();
                     Ok(())
                 })?;
                 UNIT
             }
-            While(cond, body) => {
+            While(cond, spec, body) => {
+                self.contract(&spec.invariants, env, "invariant")?;
                 while self.expr(cond, env)?.truth() {
+                    let before = if let Some(m) = &spec.decreases {
+                        Some(self.measure(m, env, None)?)
+                    } else {
+                        None
+                    };
                     self.expr(body, env)?;
+                    self.contract(&spec.invariants, env, "invariant")?;
+                    if let Some(m) = &spec.decreases {
+                        self.measure(m, env, before)?;
+                    }
                 }
                 UNIT
             }
@@ -526,6 +569,7 @@ impl Session {
             captures: &checked.captures,
             out,
             depth: 0,
+            measures: vec![],
         };
         let eval = (|| -> Eval {
             let new = &stmts[start..];

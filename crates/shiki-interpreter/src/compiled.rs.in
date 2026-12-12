@@ -94,3 +94,24 @@ impl Operations for Engine {
         })
     }
 }
+
+thread_local! {
+    static MEASURES: std::cell::RefCell<Vec<(&'static str,i64)>> = const { std::cell::RefCell::new(vec![]) };
+}
+fn decrease(value: i64, previous: Option<i64>, s: Span) -> i64 {
+    if value < 0 || previous.is_some_and(|n| value >= n) {
+        fail(Diagnostic::new("SHK-R004", s, "decreases failed"))
+    }
+    value
+}
+fn begin(name: &'static str, value: i64, s: Span) {
+    MEASURES.with_borrow_mut(|ms| {
+        let prev = ms.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        ms.push((name, decrease(value, prev, s)));
+    });
+}
+fn end() {
+    MEASURES.with_borrow_mut(|ms| {
+        ms.pop();
+    });
+}

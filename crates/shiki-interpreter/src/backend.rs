@@ -119,6 +119,15 @@ impl Lower<'_> {
         for e in &f.requires {
             self.contract(out, e, "precondition")
         }
+        if let Some(m) = &f.decreases {
+            writeln!(
+                out,
+                "begin({id:?},finish((||->Result<V,Flow>{{Ok({})}})()).integer(),{:?});",
+                self.expr(m),
+                m.span
+            )
+            .unwrap();
+        }
         writeln!(
             out,
             "let answer=finish((|| ->Result<V,Flow>{{ Ok({}) }})());",
@@ -129,6 +138,9 @@ impl Lower<'_> {
         writeln!(out, "let {}=answer.clone();", local("result")).unwrap();
         for e in &f.ensures {
             self.contract(out, e, "postcondition")
+        }
+        if f.decreases.is_some() {
+            out.push_str("end();");
         }
         writeln!(out, "answer}}").unwrap();
     }
@@ -330,20 +342,44 @@ impl Lower<'_> {
                 self.expr(y),
                 self.opt(n.as_deref())
             ),
-            While(c, b) => format!(
-                "{{while ({}).truth(){{let _={};}} UNIT}}",
-                self.expr(c),
-                self.expr(b)
-            ),
-            For(p, items, b) => {
+            While(c, spec, b) => {
+                let mut inv = String::new();
+                for e in &spec.invariants {
+                    self.contract(&mut inv, e, "invariant");
+                }
+                let (mut before, mut after) = (String::new(), String::new());
+                if let Some(m) = &spec.decreases {
+                    let mval = self.expr(m);
+                    before = format!("let old=decrease(({mval}).integer(),None,{:?});", m.span);
+                    after = format!("decrease(({mval}).integer(),Some(old),{:?});", m.span);
+                }
+                format!(
+                    "{{{inv}while ({}).truth(){{{before}let _={};{inv}{after}}} UNIT}}",
+                    self.expr(c),
+                    self.expr(b)
+                )
+            }
+            For(p, items, spec, b) => {
                 let items = self.expr(items);
                 let saved = self.locals.clone();
                 let mut bind = String::new();
                 self.pattern(p, "&item", &mut bind);
+                for e in &spec.invariants {
+                    self.contract(&mut bind, e, "invariant");
+                }
+                if let Some(m) = &spec.decreases {
+                    write!(
+                        bind,
+                        "prev=Some(decrease(({}).integer(),prev,{:?}));",
+                        self.expr(m),
+                        m.span
+                    )
+                    .unwrap();
+                }
                 let body = self.expr(b);
                 self.locals = saved;
                 format!(
-                    "{{let (p,_)=({items}).pipeline();Engine(d).traverse(&p,{s:?},|_,item|{{{bind}let _={body};Ok(())}})?;UNIT}}"
+                    "{{let mut prev:Option<i64>=None;let (p,_)=({items}).pipeline();Engine(d).traverse(&p,{s:?},|_,item|{{{bind}let _={body};Ok(())}})?;UNIT}}"
                 )
             }
             Match(v, arms) => {

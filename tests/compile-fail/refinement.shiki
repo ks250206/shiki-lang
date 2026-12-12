@@ -1,0 +1,3 @@
+// SHK-T002
+newtype Positive = Int where self > 0
+fn bad() -> Positive { Positive {} }
