@@ -1,0 +1,311 @@
+module std.polynomial
+
+import std.linalg
+import std.math
+import std.optimize
+
+fn valid_poly_coeffs(cs: Array[F64]) -> Bool {
+  if cs.is_empty() || cs.len() > 256 { return false }
+  for c in cs {
+    if !c.is_finite() { return false }
+  }
+  cs.len() == 1 || cs[cs.len() - 1] != 0.0
+}
+
+// Univariate polynomial p(x) = c[0] + c[1]*x + ... + c[d]*x^d (ascending powers).
+pub struct Polynomial {
+  coeffs: Array[F64],
+  invariant valid_poly_coeffs(coeffs)
+}
+
+fn trim_coeffs(cs: Array[F64]) -> Array[F64] {
+  let mut end = cs.len()
+  while end > 1 && cs[end - 1] == 0.0 {
+    end -= 1
+  }
+  if end == 0 { [0.0] } else { cs.slice(0, end).unwrap_or([0.0]) }
+}
+
+pub fn from_coeffs(coeffs: Array[F64]) -> Result[Polynomial, String] {
+  if coeffs.is_empty() || coeffs.len() > 256 {
+    return Err("polynomial requires 1..=256 coefficients")
+  }
+  for c in coeffs {
+    if !c.is_finite() { return Err("polynomial coefficients must be finite") }
+  }
+  Polynomial.try_from(trim_coeffs(coeffs))
+}
+
+pub fn constant(c: F64) -> Result[Polynomial, String] {
+  if !c.is_finite() { return Err("polynomial constant must be finite") }
+  Polynomial.try_from([c])
+}
+
+pub fn fit(xs: Array[F64], ys: Array[F64], degree: Int) -> Result[Polynomial, String] {
+  if degree < 0 || degree > 20 { return Err("polynomial fit degree must be in 0..=20") }
+  if xs.len() != ys.len() || xs.len() < degree + 1 {
+    return Err("polynomial fit requires at least degree + 1 paired points")
+  }
+  for i in 0..<xs.len() {
+    if !xs[i].is_finite() || !ys[i].is_finite() {
+      return Err("polynomial fit points must be finite")
+    }
+  }
+  let mut rows: Array[Array[F64]] = []
+  for x in xs {
+    let mut row: Array[F64] = []
+    let mut xp = 1.0
+    for _ in 0..=degree {
+      row = row.push(xp)
+      xp = xp * x
+    }
+    rows = rows.push(row)
+  }
+  let a = linalg.from_rows(rows)?
+  let coeffs = linalg.least_squares(a, ys)?
+  from_coeffs(coeffs)
+}
+
+impl Polynomial {
+  pub fn degree(self: Self) -> Int { self.coeffs.len() - 1 }
+  pub fn to_coeffs(self: Self) -> Array[F64] { self.coeffs }
+
+  // Horner's method evaluation.
+  pub fn eval(self: Self, x: F64) -> F64 {
+    let mut acc = 0.0
+    let mut i = self.coeffs.len() - 1
+    while i >= 0 {
+      acc = acc * x + self.coeffs[i]
+      i -= 1
+    }
+    acc
+  }
+
+  pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
+    if !factor.is_finite() { return Err("scale factor must be finite") }
+    let mut out: Array[F64] = []
+    for c in self.coeffs { out = out.push(c * factor) }
+    Polynomial.try_from(trim_coeffs(out))
+  }
+
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    let n = self.coeffs.len().max(other.coeffs.len())
+    let mut out: Array[F64] = []
+    for i in 0..<n {
+      let a = if i < self.coeffs.len() { self.coeffs[i] } else { 0.0 }
+      let b = if i < other.coeffs.len() { other.coeffs[i] } else { 0.0 }
+      out = out.push(a + b)
+    }
+    Polynomial.try_from(trim_coeffs(out))
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    let n = self.coeffs.len().max(other.coeffs.len())
+    let mut out: Array[F64] = []
+    for i in 0..<n {
+      let a = if i < self.coeffs.len() { self.coeffs[i] } else { 0.0 }
+      let b = if i < other.coeffs.len() { other.coeffs[i] } else { 0.0 }
+      out = out.push(a - b)
+    }
+    Polynomial.try_from(trim_coeffs(out))
+  }
+
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    let n = self.coeffs.len() + other.coeffs.len() - 1
+    if n > 256 { return Err("polynomial product exceeds degree limit") }
+    let mut out: Array[F64] = []
+    for _ in 0..<n { out = out.push(0.0) }
+    for i in 0..<self.coeffs.len() {
+      for j in 0..<other.coeffs.len() {
+        out[i + j] = out[i + j] + self.coeffs[i] * other.coeffs[j]
+      }
+    }
+    Polynomial.try_from(trim_coeffs(out))
+  }
+
+  // Euclidean polynomial division returning `(quotient, remainder)`.
+  pub fn divmod(self: Self, divisor: Self) -> Result[(Self, Self), String] {
+    let d_deg = divisor.degree()
+    let lead = divisor.coeffs[d_deg]
+    if lead == 0.0 || !lead.is_finite() { return Err("polynomial division by zero") }
+    let mut rem = self.coeffs
+    if rem.len() < divisor.coeffs.len() {
+      return Ok((Polynomial.try_from([0.0])?, self))
+    }
+    let q_len = rem.len() - divisor.coeffs.len() + 1
+    let mut q: Array[F64] = []
+    for _ in 0..<q_len { q = q.push(0.0) }
+    let mut k = q_len - 1
+    while k >= 0 {
+      let coeff = rem[k + d_deg] / lead
+      q[k] = coeff
+      for j in 0..=d_deg {
+        rem[k + j] = rem[k + j] - coeff * divisor.coeffs[j]
+      }
+      k -= 1
+    }
+    let rem_trunc = if d_deg == 0 { [0.0] } else { rem.slice(0, d_deg).unwrap_or([0.0]) }
+    Ok((Polynomial.try_from(trim_coeffs(q))?, Polynomial.try_from(trim_coeffs(rem_trunc))?))
+  }
+
+  pub fn deriv(self: Self) -> Result[Self, String] {
+    if self.coeffs.len() == 1 { return Polynomial.try_from([0.0]) }
+    let mut out: Array[F64] = []
+    for i in 1..<self.coeffs.len() {
+      out = out.push(self.coeffs[i] * i.to_f64())
+    }
+    Polynomial.try_from(trim_coeffs(out))
+  }
+
+  pub fn integrate(self: Self, constant_term: F64) -> Result[Self, String] {
+    if !constant_term.is_finite() { return Err("integration constant must be finite") }
+    if self.coeffs.len() >= 256 { return Err("polynomial integral exceeds degree limit") }
+    let mut out: Array[F64] = [constant_term]
+    for i in 0..<self.coeffs.len() {
+      out = out.push(self.coeffs[i] / (i + 1).to_f64())
+    }
+    Polynomial.try_from(trim_coeffs(out))
+  }
+}
+
+fn push_unique_root(roots: Array[F64], candidate: F64, tol: F64) -> Array[F64] {
+  for r in roots {
+    if (r - candidate).abs() <= tol { return roots }
+  }
+  roots.push(candidate)
+}
+
+fn sort_f64(xs: Array[F64]) -> Array[F64] {
+  let mut arr = xs
+  let n = arr.len()
+  for i in 0..<n {
+    let mut j = i + 1
+    while j < n {
+      if arr[j] < arr[i] {
+        let tmp = arr[i]
+        arr[i] = arr[j]
+        arr[j] = tmp
+      }
+      j += 1
+    }
+  }
+  arr
+}
+
+fn real_roots_depth(p: Polynomial, low: F64, high: F64, samples: Int, depth: Int) -> Result[Array[F64], String] {
+  let d = p.degree()
+  if d == 0 { return Ok([]) }
+  if d == 1 {
+    let r = -p.coeffs[0] / p.coeffs[1]
+    if r >= low && r <= high { return Ok([r]) }
+    return Ok([])
+  }
+  let opts = optimize.default_root_options()
+  let step = (high - low) / samples.to_f64()
+  let mut roots: Array[F64] = []
+  let mut prev_x = low
+  let mut prev_y = p.eval(prev_x)
+  if prev_y.abs() <= 1e-12 { roots = push_unique_root(roots, prev_x, 1e-7) }
+  for i in 1..=samples {
+    let x = if i == samples { high } else { low + i.to_f64() * step }
+    let y = p.eval(x)
+    if y.abs() <= 1e-12 {
+      roots = push_unique_root(roots, x, 1e-7)
+    } else if (prev_y < 0.0 && y > 0.0) || (prev_y > 0.0 && y < 0.0) {
+      let r = optimize.brent(fn(t: F64) { p.eval(t) }, prev_x, x, opts)?
+      roots = push_unique_root(roots, r.root, 1e-7)
+    }
+    prev_x = x
+    prev_y = y
+  }
+  // Check critical points (roots of p') to also catch even-multiplicity tangent roots like (x-1)^2.
+  if depth < 16 {
+    let crit = real_roots_depth(p.deriv()?, low, high, samples, depth + 1)?
+    for xc in crit {
+      if p.eval(xc).abs() <= 1e-9 {
+        roots = push_unique_root(roots, xc, 1e-6)
+      }
+    }
+  }
+  Ok(sort_f64(roots))
+}
+
+// Find real roots on [low, high] by sign-change bracketing + Brent's method + derivative critical points.
+pub fn real_roots(p: Polynomial, low: F64, high: F64, samples: Int) -> Result[Array[F64], String] {
+  if !(low.is_finite() && high.is_finite() && low < high) || samples < 2 || samples > 4096 {
+    return Err("invalid real_roots search range")
+  }
+  // The residual thresholds are absolute, so scale the polynomial to a unit
+  // largest coefficient first: multiplying p by a constant keeps its roots.
+  let mut biggest = 0.0
+  for c in p.coeffs { biggest = biggest.max(c.abs()) }
+  if biggest == 0.0 { return Err("the zero polynomial has no isolated roots") }
+  real_roots_depth(p.scale(1.0 / biggest)?, low, high, samples, 0)
+}
+
+// Durand-Kerner simultaneous iteration returning all complex roots as `(re, im)` pairs.
+pub fn complex_roots(p: Polynomial, max_iter: Int, tol: F64) -> Result[Array[(F64, F64)], String] {
+  let d = p.degree()
+  if d == 0 { return Ok([]) }
+  if max_iter < 1 || max_iter > 100000 || !(tol > 0.0 && tol.is_finite()) {
+    return Err("invalid root solver parameters")
+  }
+  let lead = p.coeffs[d]
+  if lead == 0.0 || !lead.is_finite() { return Err("polynomial leading coefficient must be non-zero and finite") }
+  let mut monic: Array[F64] = []
+  for c in p.coeffs { monic = monic.push(c / lead) }
+  // Initial guesses on an asymmetric circle (Cauchy bound).
+  let mut max_c = 0.0
+  for i in 0..<d {
+    if monic[i].abs() > max_c { max_c = monic[i].abs() }
+  }
+  let radius = 1.0 + max_c
+  let mut roots: Array[(F64, F64)] = []
+  for k in 0..<d {
+    let angle = math.tau() * k.to_f64() / d.to_f64() + 0.123456
+    roots = roots.push((radius * angle.cos(), radius * angle.sin()))
+  }
+  for _ in 0..<max_iter {
+    let mut max_step = 0.0
+    let mut next_roots = roots
+    for i in 0..<d {
+      let zr = roots[i].0
+      let zi = roots[i].1
+      // Evaluate monic polynomial at z = (zr, zi)
+      let mut pr = monic[d]
+      let mut pi = 0.0
+      let mut k = d - 1
+      while k >= 0 {
+        let nr = pr * zr - pi * zi + monic[k]
+        let ni = pr * zi + pi * zr
+        pr = nr
+        pi = ni
+        k -= 1
+      }
+      // Denominator product_{j != i} (z_i - z_j)
+      let mut dr = 1.0
+      let mut di = 0.0
+      for j in 0..<d {
+        if j != i {
+          let xr = zr - roots[j].0
+          let xi = zi - roots[j].1
+          let ndr = dr * xr - di * xi
+          let ndi = dr * xi + di * xr
+          dr = ndr
+          di = ndi
+        }
+      }
+      let denom = dr * dr + di * di
+      if !(denom > 1e-30 && denom.is_finite()) { return Err("coincident or non-finite root iterate in Durand-Kerner") }
+      let qr = (pr * dr + pi * di) / denom
+      let qi = (pi * dr - pr * di) / denom
+      let step = qr.hypot(qi)
+      if !step.is_finite() { return Err("non-finite step in Durand-Kerner") }
+      if step > max_step { max_step = step }
+      next_roots[i] = (zr - qr, zi - qi)
+    }
+    roots = next_roots
+    if max_step <= tol { return Ok(roots) }
+  }
+  Err("Durand-Kerner did not converge within max_iter")
+}

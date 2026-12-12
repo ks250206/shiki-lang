@@ -1,0 +1,343 @@
+module std.ip
+
+// Pure IPv4 / IPv6 address and CIDR subnet parsing, classification, and membership.
+
+fn ipv4_mask(prefix_len: Int) -> Int {
+  if prefix_len == 0 { return 0 }
+  let shift = 32 - prefix_len
+  (4294967295 >> shift) << shift
+}
+
+fn valid_v6_segments(segs: Array[Int]) -> Bool {
+  if segs.len() != 8 { return false }
+  for s in segs {
+    if s < 0 || s > 65535 { return false }
+  }
+  true
+}
+
+fn mask_v6_segments(segs: Array[Int], prefix_len: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<8 {
+    let bit_start = i * 16
+    if prefix_len <= bit_start {
+      out = out.push(0)
+    } else if prefix_len >= bit_start + 16 {
+      out = out.push(segs[i])
+    } else {
+      let keep = prefix_len - bit_start
+      let shift = 16 - keep
+      let mask = (65535 >> shift) << shift
+      out = out.push(segs[i] & mask)
+    }
+  }
+  out
+}
+
+fn v6_is_masked(segs: Array[Int], prefix_len: Int) -> Bool {
+  if prefix_len < 0 || prefix_len > 128 || !valid_v6_segments(segs) { return false }
+  let masked = mask_v6_segments(segs, prefix_len)
+  for i in 0..<8 {
+    if segs[i] != masked[i] { return false }
+  }
+  true
+}
+
+pub struct Ipv4 {
+  pub a: Int,
+  pub b: Int,
+  pub c: Int,
+  pub d: Int,
+  invariant a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255
+}
+
+pub struct Ipv6 {
+  pub segments: Array[Int],
+  invariant valid_v6_segments(segments)
+}
+
+pub struct Cidr4 {
+  pub network: Ipv4,
+  pub prefix_len: Int,
+  invariant prefix_len >= 0 && prefix_len <= 32 && (((network.a << 24) | (network.b << 16) | (network.c << 8) | network.d) & ipv4_mask(prefix_len)) == ((network.a << 24) | (network.b << 16) | (network.c << 8) | network.d)
+}
+
+pub struct Cidr6 {
+  pub network: Ipv6,
+  pub prefix_len: Int,
+  invariant prefix_len >= 0 && prefix_len <= 128 && v6_is_masked(network.segments, prefix_len)
+}
+
+pub fn ipv4(a: Int, b: Int, c: Int, d: Int) -> Result[Ipv4, String] {
+  Ipv4.try_from(a, b, c, d)
+}
+
+pub fn from_u32(value: Int) -> Result[Ipv4, String] {
+  if value < 0 || value > 4294967295 {
+    return Err("IPv4 u32 value out of range 0..=4294967295")
+  }
+  Ipv4.try_from((value >> 24) & 255, (value >> 16) & 255, (value >> 8) & 255, value & 255)
+}
+
+fn parse_strict_uint(s: String, max_val: Int, label: String) -> Result[Int, String] {
+  if s.is_empty() || s.len() > 3 { return Err("invalid " + label + ": " + s) }
+  if s.len() > 1 && s.starts_with("0") { return Err("leading zero in " + label + ": " + s) }
+  for c in s.chars().collect() {
+    if !(c >= '0' && c <= '9') { return Err("invalid " + label + ": " + s) }
+  }
+  let n = s.to_int().ok_or("invalid " + label + ": " + s)?
+  if n < 0 || n > max_val { return Err(label + " out of range: " + s) }
+  Ok(n)
+}
+
+pub fn parse_v4(text: String) -> Result[Ipv4, String] {
+  let parts = text.trim().split(".")
+  if parts.len() != 4 { return Err("expected 4 octets in IPv4 address") }
+  let a = parse_strict_uint(parts[0], 255, "IPv4 octet")?
+  let b = parse_strict_uint(parts[1], 255, "IPv4 octet")?
+  let c = parse_strict_uint(parts[2], 255, "IPv4 octet")?
+  let d = parse_strict_uint(parts[3], 255, "IPv4 octet")?
+  Ipv4.try_from(a, b, c, d)
+}
+
+impl Ipv4 {
+  pub fn to_u32(self: Self) -> Int {
+    (self.a << 24) | (self.b << 16) | (self.c << 8) | self.d
+  }
+
+  pub fn to_string(self: Self) -> String {
+    self.a.to_string() + "." + self.b.to_string() + "." + self.c.to_string() + "." + self.d.to_string()
+  }
+
+  pub fn is_loopback(self: Self) -> Bool { self.a == 127 }
+
+  pub fn is_private(self: Self) -> Bool {
+    self.a == 10 || (self.a == 172 && self.b >= 16 && self.b <= 31) || (self.a == 192 && self.b == 168)
+  }
+
+  pub fn is_link_local(self: Self) -> Bool { self.a == 169 && self.b == 254 }
+  pub fn is_multicast(self: Self) -> Bool { self.a >= 224 && self.a <= 239 }
+  pub fn is_unspecified(self: Self) -> Bool { self.a == 0 && self.b == 0 && self.c == 0 && self.d == 0 }
+  pub fn is_broadcast(self: Self) -> Bool { self.a == 255 && self.b == 255 && self.c == 255 && self.d == 255 }
+}
+
+pub fn cidr4(addr: Ipv4, prefix_len: Int) -> Result[Cidr4, String] {
+  if prefix_len < 0 || prefix_len > 32 { return Err("IPv4 CIDR prefix must be in 0..=32") }
+  let masked = addr.to_u32() & ipv4_mask(prefix_len)
+  let net = from_u32(masked)?
+  Cidr4.try_from(net, prefix_len)
+}
+
+pub fn parse_cidr4(text: String) -> Result[Cidr4, String] {
+  let parts = text.trim().split("/")
+  if parts.len() != 2 { return Err("expected addr/prefix in IPv4 CIDR") }
+  let addr = parse_v4(parts[0])?
+  let p = parse_strict_uint(parts[1], 32, "IPv4 prefix length")?
+  cidr4(addr, p)
+}
+
+impl Cidr4 {
+  pub fn netmask(self: Self) -> Ipv4 {
+    from_u32(ipv4_mask(self.prefix_len)).unwrap()
+  }
+
+  pub fn network_address(self: Self) -> Ipv4 { self.network }
+
+  pub fn broadcast_address(self: Self) -> Ipv4 {
+    let mask = ipv4_mask(self.prefix_len)
+    let host_bits = 4294967295 ^ mask
+    from_u32(self.network.to_u32() | host_bits).unwrap()
+  }
+
+  // Total number of IPv4 addresses in the CIDR block (2^(32 - prefix_len)).
+  pub fn address_count(self: Self) -> Int {
+    if self.prefix_len == 0 { return 4294967296 }
+    1 << (32 - self.prefix_len)
+  }
+
+  pub fn contains(self: Self, ip: Ipv4) -> Bool {
+    let mask = ipv4_mask(self.prefix_len)
+    (ip.to_u32() & mask) == self.network.to_u32()
+  }
+
+  pub fn to_string(self: Self) -> String {
+    self.network.to_string() + "/" + self.prefix_len.to_string()
+  }
+}
+
+// --- IPv6 and CIDR6 ---
+
+fn hex_val(c: Char) -> Option[Int] {
+  if c >= '0' && c <= '9' { return "0123456789".find(c.to_string()) }
+  if c >= 'a' && c <= 'f' { return "abcdef".find(c.to_string()).map(fn(i: Int) { 10 + i }) }
+  if c >= 'A' && c <= 'F' { return "ABCDEF".find(c.to_string()).map(fn(i: Int) { 10 + i }) }
+  None
+}
+
+fn parse_hextet(s: String) -> Result[Int, String] {
+  if s.is_empty() || s.len() > 4 { return Err("invalid IPv6 hextet: " + s) }
+  let mut val = 0
+  for c in s.chars().collect() {
+    let d = hex_val(c).ok_or("invalid hex digit in IPv6 hextet: " + s)?
+    val = (val << 4) | d
+  }
+  Ok(val)
+}
+
+fn parse_hextet_group(raw: String, allow_embedded_v4: Bool) -> Result[Array[Int], String] {
+  if raw.is_empty() { return Ok([]) }
+  let parts = raw.split(":")
+  let mut out: Array[Int] = []
+  for i in 0..<parts.len() {
+    let part = parts[i]
+    if allow_embedded_v4 && i == parts.len() - 1 && part.contains(".") {
+      let v4 = parse_v4(part)?
+      out = out.push((v4.a << 8) | v4.b)
+      out = out.push((v4.c << 8) | v4.d)
+    } else {
+      out = out.push(parse_hextet(part)?)
+    }
+  }
+  Ok(out)
+}
+
+fn hex_digit(n: Int) -> String {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+  digits[n & 15]
+}
+
+fn format_hextet(v: Int, pad: Bool) -> String {
+  let h3 = hex_digit((v >> 12) & 15)
+  let h2 = hex_digit((v >> 8) & 15)
+  let h1 = hex_digit((v >> 4) & 15)
+  let h0 = hex_digit(v & 15)
+  if pad { return h3 + h2 + h1 + h0 }
+  if v >= 4096 { return h3 + h2 + h1 + h0 }
+  if v >= 256 { return h2 + h1 + h0 }
+  if v >= 16 { return h1 + h0 }
+  h0
+}
+
+pub fn ipv6(segments: Array[Int]) -> Result[Ipv6, String] {
+  if !valid_v6_segments(segments) { return Err("IPv6 requires 8 hextets in 0..=65535") }
+  Ipv6.try_from(segments)
+}
+
+// Supports RFC 4291 compressed and IPv4-embedded IPv6 forms (e.g. ::ffff:192.0.2.1).
+pub fn parse_v6(text: String) -> Result[Ipv6, String] {
+  let raw = text.trim()
+  if raw.is_empty() || raw.len() > 45 { return Err("invalid IPv6 address") }
+  let parts = raw.split("::")
+  if parts.len() > 2 { return Err("multiple '::' compressions in IPv6 address") }
+  if parts.len() == 1 {
+    let segs = parse_hextet_group(raw, true)?
+    if segs.len() != 8 { return Err("expected 8 hextets in uncompressed IPv6 address") }
+    return ipv6(segs)
+  }
+  let left = parse_hextet_group(parts[0], false)?
+  let right = parse_hextet_group(parts[1], true)?
+  let missing = 8 - left.len() - right.len()
+  if missing < 1 { return Err("too many hextets in compressed IPv6 address") }
+  let mut segs = left
+  for _ in 0..<missing { segs = segs.push(0) }
+  for r in right { segs = segs.push(r) }
+  ipv6(segs)
+}
+
+impl Ipv6 {
+  pub fn to_expanded_string(self: Self) -> String {
+    let mut parts: Array[String] = []
+    for s in self.segments { parts = parts.push(format_hextet(s, true)) }
+    parts.join(":")
+  }
+
+  // Returns Some(Ipv4) for IPv4-mapped IPv6 addresses (::ffff:0:0/96).
+  pub fn to_ipv4_mapped(self: Self) -> Option[Ipv4] {
+    if self.segments[0] == 0 && self.segments[1] == 0 && self.segments[2] == 0 && self.segments[3] == 0 && self.segments[4] == 0 && self.segments[5] == 65535 {
+      let a = (self.segments[6] >> 8) & 255
+      let b = self.segments[6] & 255
+      let c = (self.segments[7] >> 8) & 255
+      let d = self.segments[7] & 255
+      return Some(Ipv4.try_from(a, b, c, d).unwrap())
+    }
+    None
+  }
+
+  // RFC 5952 canonical compressed IPv6 representation (including §5 mixed form for ::ffff:0:0/96).
+  pub fn to_string(self: Self) -> String {
+    match self.to_ipv4_mapped() {
+      Some(v4) => return "::ffff:" + v4.to_string(),
+      None => (),
+    }
+    let mut best_start = -1
+    let mut best_len = 0
+    let mut i = 0
+    while i < 8 {
+      if self.segments[i] == 0 {
+        let start = i
+        while i < 8 && self.segments[i] == 0 { i += 1 }
+        let run = i - start
+        if run >= 2 && run > best_len {
+          best_start = start
+          best_len = run
+        }
+      } else {
+        i += 1
+      }
+    }
+    if best_start < 0 {
+      let mut parts: Array[String] = []
+      for s in self.segments { parts = parts.push(format_hextet(s, false)) }
+      return parts.join(":")
+    }
+    let mut left: Array[String] = []
+    for k in 0..<best_start { left = left.push(format_hextet(self.segments[k], false)) }
+    let mut right: Array[String] = []
+    for k in (best_start + best_len)..<8 { right = right.push(format_hextet(self.segments[k], false)) }
+    left.join(":") + "::" + right.join(":")
+  }
+
+  pub fn is_unspecified(self: Self) -> Bool {
+    for s in self.segments { if s != 0 { return false } }
+    true
+  }
+
+  pub fn is_loopback(self: Self) -> Bool {
+    for i in 0..<7 { if self.segments[i] != 0 { return false } }
+    self.segments[7] == 1
+  }
+
+  pub fn is_unique_local(self: Self) -> Bool { (self.segments[0] & 65024) == 64512 }
+  pub fn is_link_local(self: Self) -> Bool { (self.segments[0] & 65472) == 65152 }
+  pub fn is_multicast(self: Self) -> Bool { (self.segments[0] & 65280) == 65280 }
+}
+
+pub fn cidr6(addr: Ipv6, prefix_len: Int) -> Result[Cidr6, String] {
+  if prefix_len < 0 || prefix_len > 128 { return Err("IPv6 CIDR prefix must be in 0..=128") }
+  let net = ipv6(mask_v6_segments(addr.segments, prefix_len))?
+  Cidr6.try_from(net, prefix_len)
+}
+
+pub fn parse_cidr6(text: String) -> Result[Cidr6, String] {
+  let parts = text.trim().split("/")
+  if parts.len() != 2 { return Err("expected addr/prefix in IPv6 CIDR") }
+  let addr = parse_v6(parts[0])?
+  let p = parse_strict_uint(parts[1], 128, "IPv6 prefix length")?
+  cidr6(addr, p)
+}
+
+impl Cidr6 {
+  pub fn network_address(self: Self) -> Ipv6 { self.network }
+
+  pub fn contains(self: Self, ip: Ipv6) -> Bool {
+    let masked = mask_v6_segments(ip.segments, self.prefix_len)
+    for i in 0..<8 {
+      if masked[i] != self.network.segments[i] { return false }
+    }
+    true
+  }
+
+  pub fn to_string(self: Self) -> String {
+    self.network.to_string() + "/" + self.prefix_len.to_string()
+  }
+}

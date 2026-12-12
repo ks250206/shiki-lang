@@ -758,3 +758,61 @@ pub fn decode_model(text: String) -> Result[Model, String] {
   let s = load(text, "single")?
   Ok(Model { scaler: s.scales[0], slope: s.weights[0], intercept: s.weights[1] })
 }
+
+// Named configuration structs (ADR 0067) to replace consecutive same-type parameters.
+// `k` >= 2 folds, 0 <= `index` < k; shuffles deterministically with `seed` (Park-Miller LCG).
+pub struct FoldOptions {
+  pub k: Int,
+  pub index: Int,
+  pub seed: Int,
+}
+
+pub fn fold_with(n: Int, opts: FoldOptions) -> Result[Split, String] {
+  fold(n, opts.k, opts.index, opts.seed)
+}
+
+// Gradient-descent training options: `rate > 0`, `steps >= 1`, `tolerance >= 0`.
+pub struct TrainOptions {
+  pub rate: F64,
+  pub steps: Int,
+  pub tolerance: F64,
+}
+
+pub fn default_train_options() -> TrainOptions {
+  TrainOptions { rate: 0.1, steps: 200, tolerance: 0.0 }
+}
+
+pub fn fit_linear_with(rows: Array[Array[F64]], y: Array[F64], opts: TrainOptions) -> Result[Regressor, String] {
+  fit_linear_tol(rows, y, opts.rate, opts.steps, opts.tolerance)
+}
+
+pub fn fit_softmax_with(rows: Array[Array[F64]], labels: Array[Int], classes: Int, opts: TrainOptions) -> Result[Classifier, String] {
+  fit_softmax_tol(rows, labels, classes, opts.rate, opts.steps, opts.tolerance)
+}
+
+impl Scaler {
+  pub fn transform(self: Self, x: F64) -> F64 { transform(self, x) }
+}
+
+impl Model {
+  pub fn predict(self: Self, x: F64) -> F64 { predict(self, x) }
+  pub fn probability(self: Self, x: F64) -> F64 { probability(self, x) }
+  pub fn to_json(self: Self) -> Result[String, String] { encode_model(self) }
+}
+
+impl Regressor {
+  pub fn predict(self: Self, row: Array[F64]) -> Result[F64, String] { predict_linear(self, row) }
+  pub fn feature_scales(self: Self) -> Array[Scaler] { regressor_scales(self) }
+  pub fn coefficients(self: Self) -> Coefficients { coefficients(self) }
+  pub fn original_coefficients(self: Self) -> Result[Coefficients, String] { original_coefficients(self) }
+  pub fn to_json(self: Self) -> Result[String, String] { encode_regressor(self) }
+}
+
+impl Classifier {
+  pub fn probabilities(self: Self, row: Array[F64]) -> Result[Array[F64], String] { probabilities(self, row) }
+  pub fn classify(self: Self, row: Array[F64]) -> Result[Int, String] { classify(self, row) }
+  pub fn feature_scales(self: Self) -> Array[Scaler] { classifier_scales(self) }
+  pub fn class_coefficients(self: Self, k: Int) -> Result[Coefficients, String] { class_coefficients(self, k) }
+  pub fn original_class_coefficients(self: Self, k: Int) -> Result[Coefficients, String] { original_class_coefficients(self, k) }
+  pub fn to_json(self: Self) -> Result[String, String] { encode_classifier(self) }
+}

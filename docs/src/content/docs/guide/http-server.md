@@ -46,7 +46,7 @@ fn main() effects { Console } {
 Ok({"error":"missing"})
 ```
 
-`http.json` は JSON 文字列に Content-Type を付けます。値の変換は `std.json` で行います。同じ名前のヘッダーは `Array[(String, String)]` に繰り返し追加でき、`header_values` は名前の大文字と小文字を区別せず全件を返します。本文は `Array[Int]` です。画像などのバイナリもそのまま渡せます。
+`http.json` は JSON 文字列に Content-Type を付けます。値の変換は `std.serde`（`serde.parse_json`・`val.to_json()`）や `Json` で行います。同じ名前のヘッダーは `Array[(String, String)]` に繰り返し追加でき、`reply.header("x-example")` や `reply.header_values("X-Example")` で大文字・小文字を区別せず取得できます。新しいコードでは `req.with_header(...)` や `reply.with_header(...).with_cors_options(http.cors_options("https://example.com"))?` のメソッド形式を推奨します。本文は `Array[Int]` です。画像などのバイナリもそのまま渡せます。
 
 ## 同じ関数でサーバーを動かす
 
@@ -130,7 +130,7 @@ async fn main() effects { Async, Console, Network, FileSystem } {
 `message` の戻り値は `Result[http.Response, String]` です。`web.serve_async` を呼び出す側にもハンドラーの効果が必要です。この例では待受用の `Network` に加え、読み取り用の `FileSystem` を宣言します。実行時には両方を個別に許可します。
 
 ```json title="message.json"
-{"listen":["127.0.0.1:8080"], "read_root":"content"}
+{"listen":["127.0.0.1:8080"], "files":{"root":"content","allow":["read"]}}
 ```
 
 ```sh
