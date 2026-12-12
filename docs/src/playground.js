@@ -26,7 +26,7 @@ const language = StreamLanguage.define({
     if (stream.eatSpace()) return null
     if (stream.match('//')) { stream.skipToEnd(); return 'comment' }
     if (stream.match(/^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)/)) return 'string'
-    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|generator|yield|defer|comptime|macro|fn|type|const|if|else|return|break|continue|while|match|let|mut|affine(?=\s+(?:struct|enum)\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
+    if (stream.match(/^(?:theorem|axiom|by|exact|apply|trans|rfl|symm|simp|async|await|generator|yield|defer|comptime|macro|fn|type|const|if|else|return|break|continue|while|match|let|mut|affine(?=\s+(?:struct|enum)\b)|struct|enum|module|pub|import|as|trait|impl|for|in|effect(?=\s+[A-Z]\w*\s*\()|effects|assert|requires|ensures|decreases|invariant|newtype|where)\b/)) return 'keyword'
     if (stream.match(/^(?:true|false|result|self)\b|^@test/)) return 'atom'
     if (stream.match(/^(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)(?:[iu](?:8|16|32|64|128)|bf16|f(?:16|32|64))?/)) return 'number'
     if (stream.match(/^[\p{ID_Start}_][\p{ID_Continue}]*/u)) {
@@ -39,7 +39,7 @@ const language = StreamLanguage.define({
 })
 
 const completions = completeFromList([
-  ...'theorem axiom by exact apply trans rfl symm simp async await generator yield defer comptime macro fn type const if else return break continue while match let mut affine struct enum module pub import as trait impl for in effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
+  ...'theorem axiom by exact apply trans rfl symm simp async await generator yield defer comptime macro fn type const if else return break continue while match let mut affine struct enum module pub import as trait impl for in effect effects assert requires ensures decreases invariant newtype where true false'.split(' ').map(label => ({label, type: 'keyword'})),
   ...'Int I8 I16 I32 I64 I128 U8 U16 U32 U64 U128 F16 BF16 F32 F64 Tensor Quantity Complex Ohm Hertz Volt Ampere Watt Bool Char String Send Sync Option Result Array Map Set Unit Csv Json Regex Bytes Uuid Hash BigInt Rational Decimal Interval'.split(' ').map(label => ({label, type: 'type'})),
   ...'println Some None Ok Err'.split(' ').map(label => ({label, type: 'function'})),
 ])

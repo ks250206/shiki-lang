@@ -7,6 +7,8 @@ description: シードから抽出結果を再現し、OS 乱数で作った鍵�
 
 4 台のセンサーから 2 台を選んで試験します。`std.random` の関数は、呼び出すたびに渡したシードから擬似乱数を作ります。0 を指定すると、次の例では 4 台目と 2 台目をこの順に選びます。
 
+[Playground でシードを変更して試す](../../playground/?example=sampling)
+
 ```shiki
 import std.random
 

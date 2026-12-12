@@ -7,6 +7,8 @@ description: 純粋な関数でルーティングとミドルウェアをテス�
 
 `std.http` の `Request` と `Response` は普通の値です。次の `app` は `GET /items` にだけ 200 を返します。`route` はメソッドと最初の `?` より前のパスを完全一致で比較し、ハンドラーにはクエリを含む元のパスを渡します。`wrap` に渡すミドルウェアは、次のハンドラーを呼ぶ前に要求を調べたり、呼ばずに応答を返したり、応答に共通ヘッダーを追加したりできます。
 
+[Playground で通信なしでテストする](../../playground/?example=http)
+
 ```shiki title="examples/http.shiki"
 import std.http
 import std.bytes
