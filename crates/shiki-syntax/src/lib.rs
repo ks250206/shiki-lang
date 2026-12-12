@@ -402,6 +402,10 @@ pub enum ExprKind {
     Match(Box<Expr>, Vec<Arm>),
     Try(Box<Expr>),
     Return(Option<Box<Expr>>),
+    /// `forall x: T :: body` (true) or `exists x: T :: body` (false), allowed
+    /// only in contracts, invariants and assertions. Ghost: verification
+    /// reads it, execution treats it as true (ADR 0073).
+    Quantifier(bool, Name, Type, Box<Expr>),
 }
 
 #[derive(Debug)]
