@@ -1,0 +1,15 @@
+{
+  "database": {
+    "path": "measurements.sqlite3",
+    "transactions": {
+      "record_pair": [
+        "INSERT INTO readings(channel, value) VALUES (?1, ?2)",
+        "INSERT INTO readings(channel, value) VALUES (?1, ?2)",
+        "SELECT channel, count(*) AS samples, avg(value) AS mean FROM readings WHERE channel = ?1 GROUP BY channel"
+      ],
+      "summary": [
+        "SELECT channel, count(*) AS samples, avg(value) AS mean FROM readings WHERE channel = ?1 GROUP BY channel"
+      ]
+    }
+  }
+}

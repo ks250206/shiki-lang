@@ -1,0 +1,15 @@
+struct Summary {
+  channel: Int,
+  samples: Int,
+  mean: F64,
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+  let result: Result[Array[Summary], String] = await Sql.transaction("record_pair", [[7, 12], [7, 18], [7]])
+  for row in result? {
+    println(row.channel)
+    println(row.samples)
+    println(row.mean)
+  }
+  Ok(())
+}

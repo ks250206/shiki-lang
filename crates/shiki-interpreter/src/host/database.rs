@@ -1,0 +1,215 @@
+//! One policy-owned SQLite file. Guests choose a complete approved plan and
+//! supply only positional integer values. No path or SQL comes from the guest.
+use super::{Control, Deadline, LIMIT, Result, Shape, Value, array, ints, structured};
+use rusqlite::{
+    Connection, OpenFlags, PrepFlags, TransactionBehavior,
+    config::DbConfig,
+    hooks::{AuthAction, AuthContext, Authorization},
+    limits::Limit,
+    params_from_iter,
+};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Database {
+    path: PathBuf,
+    transactions: BTreeMap<String, Vec<String>>,
+}
+
+impl Database {
+    pub(super) fn resolve(&mut self, base: &Path) -> Result<()> {
+        self.path = std::path::absolute(base.join(&self.path))?;
+        Ok(())
+    }
+
+    fn open(&self, read_only: bool, control: &Control) -> Result<Connection> {
+        if !self.path.is_absolute() || !self.path.symlink_metadata()?.is_file() {
+            return Err("expected an existing regular SQLite database".into());
+        }
+        let mode = if read_only {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
+        // Do not inherit rusqlite's URI parsing or create-if-missing defaults.
+        let flags = mode
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+        // Resolve aliases such as macOS /var in the trusted parent directory,
+        // leaving the final component for SQLite's no-follow check.
+        let parent = self.path.parent().ok_or("missing database directory")?;
+        let file = self.path.file_name().ok_or("missing database filename")?;
+        let mut db = Connection::open_with_flags(parent.canonicalize()?.join(file), flags)?;
+        interruptible(&mut db, control)?;
+        if read_only {
+            db.pragma_update(None, "query_only", true)?;
+        }
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
+        db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LIMIT as i32)?;
+        db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, LIMIT as i32)?;
+        db.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 256)?;
+        db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        Ok(db)
+    }
+
+    pub(super) fn run(
+        &self,
+        control: &Control,
+        name: &str,
+        params: &[Value],
+        shape: &Shape,
+    ) -> Result<Value> {
+        let plan = self
+            .transactions
+            .get(name)
+            .ok_or("permission denied: Sql.transaction")?;
+        if !(1..=32).contains(&plan.len())
+            || plan.iter().map(String::len).sum::<usize>() > LIMIT
+            || params.len() != plan.len()
+            || params.iter().any(|v| array(v).len() > 256)
+        {
+            return Err("invalid transaction plan or parameter count".into());
+        }
+
+        let mut bounded = control.clone();
+        let limit = Instant::now() + Duration::from_secs(10);
+        bounded.deadlines.push(Deadline::new(limit));
+        let read_only = plan.len() == 1;
+        let mut db = self
+            .open(read_only, &bounded)
+            .map_err(|_| "cannot open approved SQLite database")?;
+
+        // Only rusqlite may issue BEGIN/COMMIT/ROLLBACK. Restore that permission
+        // before propagating any error, so Transaction::drop can roll back.
+        let host = Arc::new(AtomicBool::new(true));
+        let guard = host.clone();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Transaction { .. }) {
+                if guard.load(Ordering::Relaxed) {
+                    return Authorization::Allow;
+                }
+                return Authorization::Deny;
+            }
+            authorize(ctx, read_only)
+        }))?;
+        let behavior = if read_only {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        };
+        let tx = db
+            .transaction_with_behavior(behavior)
+            .map_err(|_| "cannot start SQLite transaction")?;
+        host.store(false, Ordering::Relaxed);
+        let result = execute(&tx, plan, params, shape, &bounded);
+        host.store(true, Ordering::Relaxed);
+        // SQLite diagnostics can contain schema text. Preserve our typed
+        // validation errors without returning the driver's SQL details.
+        let rows = result.map_err(|e| {
+            if e.is::<rusqlite::Error>() {
+                "SQLite transaction statement failed".into()
+            } else {
+                e
+            }
+        })?;
+        if bounded.cancelled() {
+            return Err("SQL transaction cancelled".into());
+        }
+        tx.commit().map_err(|_| "SQLite commit failed")?;
+        Ok(rows)
+    }
+}
+
+fn interruptible(db: &mut Connection, control: &Control) -> Result<()> {
+    // SQLite does not call the VM progress hook while waiting for a lock.
+    let busy = control.clone();
+    db.busy_handler(Some(move |_| {
+        if busy.cancelled() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        !busy.cancelled()
+    }))?;
+    let progress = control.clone();
+    let mut remaining = 1000;
+    db.progress_handler(
+        1000,
+        Some(move || {
+            remaining -= 1;
+            remaining <= 0 || progress.cancelled()
+        }),
+    )?;
+    let commit = control.clone();
+    db.commit_hook(Some(move || commit.cancelled()))?;
+    Ok(())
+}
+
+fn authorize(ctx: AuthContext<'_>, read_only: bool) -> Authorization {
+    if ctx.accessor.is_some() || ctx.database_name.is_some_and(|db| db != "main") {
+        return Authorization::Deny;
+    }
+    match ctx.action {
+        AuthAction::Select | AuthAction::Read { .. } => Authorization::Allow,
+        AuthAction::Function {
+            function_name: "sum" | "min" | "max" | "count" | "avg" | "abs" | "coalesce",
+        } => Authorization::Allow,
+        AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }
+            if !read_only =>
+        {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
+}
+
+fn execute(
+    db: &Connection,
+    plan: &[String],
+    params: &[Value],
+    shape: &Shape,
+    control: &Control,
+) -> Result<Value> {
+    for (index, (sql, values)) in plan.iter().zip(params).enumerate() {
+        if control.cancelled() {
+            return Err("SQL transaction cancelled".into());
+        }
+        let mut stmt = db
+            .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)
+            .map_err(|_| "invalid or disallowed transaction statement")?;
+        let args = ints(values);
+        if stmt.is_explain() != 0
+            || stmt.parameter_count() != args.len()
+            || (1..=args.len()).any(|i| stmt.parameter_name(i).is_some_and(|s| !s.starts_with('?')))
+        {
+            return Err("expected positional SQL parameters matching the statement".into());
+        }
+        if index + 1 == plan.len() {
+            if !stmt.readonly() || stmt.column_count() == 0 {
+                return Err("expected a final read-only query".into());
+            }
+            // Check names, nullability, scalar types and the aggregate 64 KiB
+            // budget before committing, even after an otherwise valid write.
+            return structured::rows(&mut stmt, &args, shape, control);
+        }
+        if stmt.readonly() || stmt.column_count() != 0 {
+            return Err("expected a modifying statement without RETURNING".into());
+        }
+        if stmt.execute(params_from_iter(args))? != 1 {
+            return Err("expected each statement to change exactly one row".into());
+        }
+    }
+    unreachable!("validated nonempty plan")
+}

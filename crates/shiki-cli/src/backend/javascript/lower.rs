@@ -49,6 +49,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         locals: HashMap::new(),
         counter: 0,
         current_loop: String::new(),
+        inference: false,
     };
     for f in &program.functions {
         let id = lower.functions[f.name.text.as_str()].clone();
@@ -66,6 +67,11 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             lower.function(f, &id)?;
         }
     }
+    // Append the dependency-free CPU implementation only for callers of
+    // the local model primitives, after all source-mapped statements.
+    if lower.inference {
+        lower.module.code.push_str(include_str!("inference.mjs"));
+    }
     Ok(lower.module)
 }
 
@@ -78,6 +84,7 @@ struct Lower<'a> {
     locals: HashMap<String, String>,
     counter: usize,
     current_loop: String,
+    inference: bool,
 }
 
 // Negative widths are signed, positive widths unsigned.
@@ -437,6 +444,10 @@ impl Lower<'_> {
                         }
                         "print" | "println" => {
                             format!("echo($ctx, {a}, {}, {pos})", name == "println")
+                        }
+                        "Ai.quantize_i8" | "Ai.logits" | "Ai.logits_i8" => {
+                            self.inference = true;
+                            format!("localInference({}, [{a}], {pos})", quote(name))
                         }
                         "Map.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" => format!("aggregate(new Set(), [], {pos})"),

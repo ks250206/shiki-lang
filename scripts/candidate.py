@@ -12,7 +12,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/bigfloat.shiki", "examples/timeseries.shiki", "examples/hdf5.shiki", "scripts/hdf5.py",
+SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "examples/database/schema.sql",
+           "examples/ai-services.shiki", "examples/ai-services-policy.json", "examples/gpu_inference.shiki",
+           "examples/interop/csharp/Calibration.csproj", "examples/interop/csharp/Program.cs",
+           "examples/bigfloat.shiki", "examples/timeseries.shiki", "examples/hdf5.shiki", "scripts/hdf5.py",
            "examples/gc.shiki", "examples/recursive-adt.shiki", "examples/proof-terms.shiki",
            "examples/generator.shiki", "examples/comptime.shiki", "examples/effects.shiki",
            "examples/javascript/readings.shiki", "examples/javascript/use.mjs",
@@ -152,12 +155,15 @@ def smoke(work, version, target):
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
     cli("check", "examples/text.shiki")
+    cli("check", "examples/database/main.shiki")
+    cli("check", "examples/ai-services.shiki")
     cli("check", "examples/hdf5.shiki")
     cli("check", "examples/recursive-adt.shiki")
     require(json.loads(cli("prove", "examples/proof-terms.shiki", "--profile", "strict",
                            "--proof-terms", "--format", "json"))["status"] == "kernel_checked",
             "linear proof-term check failed")
     for example, expected in [
+        ("gpu_inference", "16\n式言語。\n式言語。\n"),
         ("gc", "(batch, 42)\n2\n(1, 0, 4, 2)\n"),
         ("bigfloat", "Ok(0)\nOk(1)\n"),
         ("timeseries", "[Some(0), Some(1), None, Some(4)]\n[Some(-1), None, None, Some(1)]\n"),

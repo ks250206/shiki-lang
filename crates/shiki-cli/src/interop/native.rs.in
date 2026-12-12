@@ -1,5 +1,5 @@
 // Unwind only to the nearest library entry. The generated crate must use
-// panic=unwind, and no unwind may cross the Python C interface.
+// panic=unwind, and no unwind may cross a foreign C interface.
 #[cfg(panic = "abort")]
 compile_error!("Shiki bindings require -Cpanic=unwind");
 

@@ -1,0 +1,18 @@
+use std::ffi::{CString, c_char};
+
+unsafe fn foreign<T>(out: *mut T, call: impl FnOnce() -> Result<T, String>) -> *mut c_char {
+    match boundary(call) {
+        Ok(result) => {
+            unsafe { out.write(result) };
+            std::ptr::null_mut()
+        }
+        Err(message) => CString::new(message.replace('\0', "\\0"))
+            .unwrap()
+            .into_raw(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn shiki_free_error(message: *mut c_char) {
+    drop(unsafe { CString::from_raw(message) })
+}

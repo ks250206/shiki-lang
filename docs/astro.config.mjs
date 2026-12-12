@@ -23,10 +23,10 @@ export default defineConfig({
       sidebar: [
         {label: 'はじめに', items: ['guide/why', 'guide/start', 'guide/rc', 'playground', 'guide/notebook', 'guide/tools', 'guide/development', 'guide/lsp', 'guide/build', 'guide/assist']},
         {label: '基本文法', items: ['guide/values', 'guide/text', 'guide/standard', 'guide/expressions', 'guide/functions', 'guide/generator', 'guide/comptime', 'guide/effects', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts', 'guide/checked-records', 'guide/typestate', 'guide/proof', 'guide/kernel', 'guide/strict', 'guide/proof-terms']},
-        {label: '非同期処理と入出力', items: ['guide/async', 'guide/concurrency', 'guide/transfer', 'guide/gc', 'guide/files', 'guide/data-exchange', 'guide/formats', 'guide/daylight', 'guide/localization']},
-        {label: '科学計算', items: ['guide/science', 'guide/bigfloat', 'guide/timeseries', 'guide/linear', 'guide/autodiff', 'guide/tensor-grad', 'guide/neural', 'guide/data-science', 'guide/numerics', 'guide/classification', 'guide/images', 'guide/plot', 'guide/complex', 'guide/fft', 'guide/eis']},
+        {label: '非同期処理と入出力', items: ['guide/async', 'guide/concurrency', 'guide/transfer', 'guide/gc', 'guide/files', 'guide/data-exchange', 'guide/database', 'guide/formats', 'guide/daylight', 'guide/localization']},
+        {label: '科学計算', items: ['guide/science', 'guide/bigfloat', 'guide/timeseries', 'guide/linear', 'guide/autodiff', 'guide/tensor-grad', 'guide/neural', 'guide/gpu-inference', 'guide/ai-services', 'guide/data-science', 'guide/numerics', 'guide/classification', 'guide/images', 'guide/plot', 'guide/complex', 'guide/fft', 'guide/eis']},
         {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/iterator-search', 'next/collections', 'next/modules', 'next/traits', 'guide/type-system', 'next/packages']},
-        {label: '他言語との連携', items: ['guide/javascript', 'guide/interop']},
+        {label: '他言語との連携', items: ['guide/javascript', 'guide/interop', 'guide/csharp']},
         {label: '配布と性能', items: ['guide/distribution', 'guide/profile']},
         {label: 'リファレンス', items: ['reference/syntax', 'reference/cli', 'reference/compatibility', 'reference/status', 'reference/roadmap']},
       ],

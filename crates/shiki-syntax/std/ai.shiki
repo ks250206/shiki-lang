@@ -153,49 +153,75 @@ pub fn model(t: Tokenizer, embedding: np.NDArray, output: np.NDArray) -> Result[
 }
 
 // The embedding itself supplies Q, K and V. Project the last causal state.
-pub fn infer(m: Model, ids: Array[Int]) -> Result[Int, String] {
-  if ids.is_empty() || ids.len() > 128 {
-    return Err("expected 1..128 input tokens")
-  }
-  let n = m.tokens.vocab.len()
-  for id in ids {
-    if id < 0 || id >= n {
-      return Err("token ID out of bounds")
-    }
-  }
-  let rows = ids.len()
-  let w = m.width
-  let data = (0..<(rows * w)).map(fn(i: Int) { m.embeddings[ids[i / w] * w + i % w] }).collect()
-  let x = np.array(data, [rows, w])?
-  // The final row may attend to every input. Earlier rows are unnecessary.
-  let last = np.slice(x, 0, rows - 1, rows, 1)?
-  let hidden = np.values(attention(last, x, x, false)?)
-  let mut best = 0
-  let mut top = 0.0
-  for i in 0..<n {
-    let mut score = 0.0
-    for d in 0..<w { score += hidden[d] * m.projection[d * n + i] }
-    if !score.is_finite() {
-      return Err("non-finite logit")
-    }
-    if i == 0 || score > top {
-      best = i
-      top = score
-    }
-  }
-  Ok(best)
+pub fn logits(m: Model, ids: Array[Int]) -> Result[Array[F64], String] {
+  Ai.logits(m.embeddings, m.projection, m.tokens.vocab.len(), m.width, ids)
 }
 
-pub fn generate(m: Model, prompt: String, count: Int) -> Result[String, String] {
-  let mut context = encode(m.tokens, prompt)?
+// Each word stores four signed 8-bit weights, low byte first.
+pub struct QuantizedModel {
+  tokens: Tokenizer,
+  embeddings: Array[Int],
+  projection: Array[Int],
+  width: Int,
+  pub embedding_scale: F64,
+  pub projection_scale: F64,
+}
+
+pub fn quantize(m: Model) -> Result[QuantizedModel, String] {
+  let (e, es) = Ai.quantize_i8(m.embeddings)?
+  let (p, ps) = Ai.quantize_i8(m.projection)?
+  Ok(QuantizedModel {
+      tokens: m.tokens,
+      embeddings: e,
+      projection: p,
+      width: m.width,
+      embedding_scale: es,
+      projection_scale: ps,
+    })
+}
+
+pub fn packed_bytes(m: QuantizedModel) -> Int {
+  4 * (m.embeddings.len() + m.projection.len())
+}
+
+pub fn quantized_logits(m: QuantizedModel, ids: Array[Int]) -> Result[Array[F64], String] {
+  Ai.logits_i8(m.embeddings, m.projection, m.tokens.vocab.len(), m.width, ids, m.embedding_scale, m.projection_scale)
+}
+
+fn argmax(scores: Array[F64]) -> Int {
+  let mut best = 0
+  for i in 1..<scores.len() {
+    if scores[i] > scores[best] { best = i }
+  }
+  best
+}
+
+pub fn infer(m: Model, ids: Array[Int]) -> Result[Int, String] {
+  Ok(argmax(logits(m, ids)?))
+}
+
+pub fn infer_quantized(m: QuantizedModel, ids: Array[Int]) -> Result[Int, String] {
+  Ok(argmax(quantized_logits(m, ids)?))
+}
+
+fn generate_with(tokens: Tokenizer, prompt: String, count: Int, predict: fn(Array[Int]) -> Result[Int, String]) -> Result[String, String] {
+  let mut context = encode(tokens, prompt)?
   if context.is_empty() || count < 1 || count > 128 || context.len() + count > 129 {
     return Err("expected a nonempty prompt and at most 128 input positions")
   }
   let mut output: Array[Int] = []
   for i in 0..<count {
-    let id = infer(m, context)?
+    let id = predict(context)?
     context = context.push(id)
     output = output.push(id)
   }
-  decode(m.tokens, output)
+  decode(tokens, output)
+}
+
+pub fn generate(m: Model, prompt: String, count: Int) -> Result[String, String] {
+  generate_with(m.tokens, prompt, count, fn(ids: Array[Int]) { infer(m, ids) })
+}
+
+pub fn generate_quantized(m: QuantizedModel, prompt: String, count: Int) -> Result[String, String] {
+  generate_with(m.tokens, prompt, count, fn(ids: Array[Int]) { infer_quantized(m, ids) })
 }

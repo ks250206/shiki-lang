@@ -357,7 +357,19 @@ impl Server {
                 add(name, 2);
             }
             let methods: &[&str] = match receiver {
-                "Ai" => &["generate", "generate_int"],
+                "Ai" => &[
+                    "generate",
+                    "generate_int",
+                    "logits",
+                    "logits_i8",
+                    "quantize_i8",
+                    "embed",
+                    "rerank",
+                    "stream",
+                    "next",
+                    "cancel",
+                    "tool",
+                ],
                 "Task" => &["join", "select", "sleep", "timeout"],
                 "Channel" => &["new", "send", "recv", "select", "close"],
                 "Atomic" => &["new", "load", "compare_exchange", "fetch_add"],
@@ -368,7 +380,7 @@ impl Server {
                 "Tcp" => &["exchange", "connect", "read", "write", "close"],
                 "WebSocket" => &["exchange"],
                 "Rpc" => &["call", "call_int"],
-                "Sql" => &["query", "query_int"],
+                "Sql" => &["query", "query_int", "transaction"],
                 "Process" => &["run"],
                 "Clock" => &["now_millis", "monotonic_nanos"],
                 "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],

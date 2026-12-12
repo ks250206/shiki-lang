@@ -5,6 +5,7 @@ mod calendar;
 mod common;
 mod exact;
 mod formats;
+mod inference;
 mod pattern;
 mod raster;
 mod safetensors;
@@ -29,6 +30,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         return None;
     }
     Some(match prefix {
+        "Ai" if matches!(member, "logits" | "logits_i8" | "quantize_i8") => "inference",
         "Calendar" => "calendar",
         "Raster" => "raster",
         "Safetensors" => "safetensors",
@@ -42,8 +44,15 @@ pub fn runtime(name: &str) -> Option<&'static str> {
 pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     use Ty::{Array, Bool, F64, Int, String as Str};
     let bytes = || Array(Box::new(Int));
+    let floats = || Array(Box::new(F64));
     let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
     Some(match name {
+        "Ai.quantize_i8" => (vec![floats()], Ty::Named(TUPLE.into(), vec![bytes(), F64])),
+        "Ai.logits" => (vec![floats(), floats(), Int, Int, bytes()], floats()),
+        "Ai.logits_i8" => (
+            vec![bytes(), bytes(), Int, Int, bytes(), F64, F64],
+            floats(),
+        ),
         "Regex.is_match" => (vec![Str, Str], Bool),
         "Regex.find" => (vec![Str, Str], Ty::Option(Box::new(Str))),
         "Regex.find_all" => (vec![Str, Str], Array(Box::new(Str))),
@@ -104,6 +113,7 @@ fn raster_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
 
 pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
     Some(match runtime(name)? {
+        "inference" => inference::call(name, args, span),
         "binary" => binary::call(name, args, span),
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),

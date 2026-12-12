@@ -10,6 +10,7 @@ use std::{
     path::Path,
     process::Command,
 };
+mod csharp;
 mod native;
 mod wasm;
 
@@ -188,6 +189,7 @@ pub fn build(
         ("browser", None) => "mjs",
         ("native", Some("python")) => "py",
         ("native", Some("rust")) => "rs",
+        ("native", Some("csharp")) => "cs",
         _ => {
             return Err(unsupported(
                 Span::default(),
@@ -203,10 +205,10 @@ pub fn build(
         return Err(error("expected a file path for library output"));
     }
     let api = exports(program, checked)?;
-    let (bytes, sidecar) = if let Some(language) = bindings {
-        native::build(checked, &api, language == "python")?
-    } else {
-        wasm::build(checked, &api, target)?
+    let (bytes, sidecar) = match bindings {
+        Some("csharp") => csharp::build(checked, &api, &path)?,
+        Some(language) => native::build(checked, &api, language == "python")?,
+        None => wasm::build(checked, &api, target)?,
     };
     // Content-addressed sidecars let an existing loader keep using its matching
     // binary until the replacement loader has been completely written.

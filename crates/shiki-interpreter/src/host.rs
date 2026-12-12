@@ -1,5 +1,7 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::{codec::Shape, value::Value};
+mod ai;
+mod database;
 mod files;
 mod gc;
 mod network;
@@ -44,8 +46,13 @@ pub struct Policy {
     listen: Vec<SocketAddr>,
     tls: Vec<network::Endpoint>,
     ai: Option<Ai>,
+    ai_embed: Option<Ai>,
+    ai_rerank: Option<Ai>,
+    ai_stream: Option<ai::Streaming>,
+    ai_tools: Option<ai::Tools>,
     processes: Vec<Vec<String>>,
     sqlite: bool,
+    database: Option<database::Database>,
     c_abs: bool,
     wit: Option<PathBuf>,
 }
@@ -155,6 +162,9 @@ impl Policy {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let mut policy: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let base = Path::new(path).parent().unwrap_or(Path::new("."));
+        if let Some(db) = &mut policy.database {
+            db.resolve(base).map_err(|e| e.to_string())?;
+        }
         policy.files = Files::open(
             base,
             policy.read_root.as_deref(),
@@ -199,6 +209,7 @@ impl Policy {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
             _ if name.starts_with("Gc.") => return gc::call(name, a),
+            "Ai.stream" | "Ai.next" | "Ai.cancel" => return self.stream_op(ctrl, name, a),
             "Clock.now_millis" => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
                 return Ok(int(now.as_millis().try_into()?));
@@ -254,6 +265,14 @@ impl Policy {
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
             | "Fs.create_dir" | "Fs.list" => {
                 return self.files.call(name, a);
+            }
+            "Sql.transaction" => {
+                return self.database.as_ref().ok_or_else(denied)?.run(
+                    ctrl,
+                    text(&a[0]),
+                    array(&a[1]),
+                    schema.expect("checked transaction result"),
+                );
             }
             "Sql.query_int" | "Sql.query" => {
                 if !self.sqlite {
@@ -334,6 +353,9 @@ impl Policy {
             }
             tokio::time::sleep(Duration::from_millis(ms)).await;
             return Ok(Value::Lit(Literal::Unit));
+        }
+        if matches!(name, "Ai.embed" | "Ai.rerank" | "Ai.tool") {
+            return self.ai_request(name, a, schema).await;
         }
         if matches!(name, "Ai.generate_int" | "Ai.generate") {
             let ai = self.ai.as_ref().ok_or_else(denied)?;
@@ -442,7 +464,24 @@ async fn http(
     path: &str,
     post: Option<String>,
 ) -> Result<String> {
-    use http_body_util::{BodyExt, Full, Limited};
+    use http_body_util::{BodyExt, Limited};
+    let response = http_response(stream, addr, path, post, false).await?;
+    let bytes = Limited::new(response.into_body(), LIMIT)
+        .collect()
+        .await
+        .map_err(|_| "invalid or oversized HTTP body")?
+        .to_bytes();
+    Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+async fn http_response(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    addr: impl std::fmt::Display,
+    path: &str,
+    post: Option<String>,
+    events: bool,
+) -> Result<hyper::Response<hyper::body::Incoming>> {
+    use http_body_util::Full;
     use hyper::{Request, body::Bytes, client::conn::http1};
     if !path.starts_with('/') {
         return Err("expected absolute path".into());
@@ -452,6 +491,9 @@ async fn http(
     let mut req = Request::builder()
         .uri(path)
         .header("host", addr.to_string());
+    if events {
+        req = req.header("accept", "text/event-stream");
+    }
     if let Some(body) = &post {
         if body.len() > LIMIT {
             return Err("request exceeds 64 KiB".into());
@@ -466,12 +508,7 @@ async fn http(
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()).into());
     }
-    let bytes = Limited::new(response.into_body(), LIMIT)
-        .collect()
-        .await
-        .map_err(|_| "invalid or oversized HTTP body")?
-        .to_bytes();
-    Ok(String::from_utf8(bytes.to_vec())?)
+    Ok(response)
 }
 
 fn query(sql: &str, args: &[i64], control: &Control, schema: Option<&Shape>) -> Result<Value> {
