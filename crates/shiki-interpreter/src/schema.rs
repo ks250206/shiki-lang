@@ -103,6 +103,12 @@ fn bounded(ty: &Ty, budget: &mut usize) -> bool {
 }
 
 impl Shape {
+    pub(crate) fn tool_arguments(&self) -> bool {
+        matches!(self, Self::Record(_, fields)
+            if fields.len() <= 64 && fields.values().all(|t|
+                matches!(t, Self::Int | Self::Float | Self::Text | Self::Char | Self::Bool)))
+    }
+
     fn is_table(&self) -> bool {
         let Self::Array(row) = self else {
             return false;

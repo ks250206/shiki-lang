@@ -1,0 +1,119 @@
+---
+title: ローカル AI サービスを使う
+description: 文章をベクトルに変換し、候補を並べ替えます。生成中の文章を少しずつ受け取り、ツールに渡す引数を型と許可リストで検査します。
+---
+
+[型を指定した文章生成](../assist/) に続いて、ローカルの HTTP サービスを CLI のインタプリタから呼び出します。どの操作にも `Async`、`Network`、`LLM` が必要です。表示には `Console` も使います。
+
+## 4 種類の操作を試す
+
+`shiki run examples/ai-services.shiki` を実行してください。最初はモデルを起動せず、権限の設定も省いて、どの操作が拒否されるか確認できます。
+
+```shiki title="examples/ai-services.shiki"
+struct Forecast {
+  station: String,
+  days: Int,
+}
+
+fn preview(args: Forecast) effects { Console } {
+  println(args.station)
+  println(args.days)
+}
+
+async fn answer() -> Result[Unit, String] effects { Async, Network, LLM, Console } {
+  let stream = (await Ai.stream("Describe rain in one sentence."))?
+  while true {
+    match (await Ai.next(stream))? {
+      Some(part) => print(part),
+      None => break,
+    }
+  }
+  println("")
+  Ok(())
+}
+
+async fn main() effects { Async, Network, LLM, Console } {
+  match await Ai.embed("rain") {
+    Ok(vector) => println(vector.len()),
+    Err(reason) => println(reason),
+  }
+  println(await Ai.rerank("rain", ["sunshine", "umbrella"]))
+  println(await answer())
+  let proposal: Result[Forecast, String] = await Ai.tool("forecast", "Osaka, two days")
+  match proposal {
+    Ok(args) => preview(args),
+    Err(reason) => println(reason),
+  }
+}
+```
+
+```text title="実行結果"
+permission denied: Ai.embed
+Err(permission denied: Ai.rerank)
+Err(permission denied: Ai.stream)
+permission denied: Ai.tool
+```
+
+`Ai.embed` は 1 件の文章を `Array[F64]` に変換します。この例ではベクトルの次元数を表示します。`Ai.rerank` は検索語と候補の配列を受け取り、関連度の高い順に「元の位置とスコア」の組を返します。例えば `Ok([(1, 0.9), (0, 0.1)])` なら、先頭が 0 なので 1 位の候補は `"umbrella"` です。
+
+## 使うサービスだけを許可する
+
+接続先はループバックアドレスに限定します。`network` にアドレスとポートの組を登録し、各サービスにも同じ接続先とモデル名を指定します。不要な項目は削除してください。`Ai.generate` 用の `ai` とは別々に設定できます。
+
+```json title="examples/ai-services-policy.json"
+{
+  "network": ["127.0.0.1:8080"],
+  "ai_embed": { "address": "127.0.0.1:8080", "model": "local-embedding" },
+  "ai_rerank": { "address": "127.0.0.1:8080", "model": "local-reranker" },
+  "ai_stream": { "address": "127.0.0.1:8080", "model": "local-chat" },
+  "ai_tools": {
+    "address": "127.0.0.1:8080",
+    "model": "local-chat",
+    "tools": [
+      {
+        "name": "forecast",
+        "arguments": [
+          { "name": "station", "type": "String", "allowed": ["Osaka"] },
+          { "name": "days", "type": "Int", "allowed": [1, 2] }
+        ]
+      }
+    ]
+  }
+}
+```
+
+手元のサーバーに合わせてモデル名とポートを変更し、次のコマンドで実行します。サーバーが対応している形式は下の表で確認できます。
+
+```sh
+shiki run examples/ai-services.shiki --policy examples/ai-services-policy.json
+```
+
+| 操作 | HTTP POST の送信先 | 受け取る形式 |
+| --- | --- | --- |
+| `Ai.embed` | `/v1/embeddings` | `data[0].embedding` に 1〜8192 個の有限な数値 |
+| `Ai.rerank` | `/v1/rerank` | `results` の各要素に `index` と `relevance_score` |
+| `Ai.stream` | `/v1/chat/completions` | Server-Sent Events の `delta.content` |
+| `Ai.tool` | `/v1/chat/completions` | `message.tool_calls` に指定した関数の呼び出し候補 1 件 |
+
+各リクエストと応答の本文はそれぞれ 64 KiB までです。ストリーミングではイベント全体の合計に上限がかかります。送信する文字列は明示的に渡してください。環境変数やプロジェクト内のファイルは自動で追加されません。
+
+## 文章を少しずつ読む
+
+`Ai.stream` が返す `AiStream` を `Ai.next` に渡すたびに、次のテキスト片が `Ok(Some(...))` として届きます。正常に最後まで読めたら `Ok(None)` です。途中で読み取りを終える場合は、次のように `Ai.cancel` を呼べます。
+
+```shiki
+async fn first() -> Result[Option[String], String] effects { Async, Network, LLM } {
+  let stream = (await Ai.stream("Describe rain."))?
+  let part = await Ai.next(stream)
+  let _ = await Ai.cancel(stream)
+  part
+}
+```
+
+同じハンドルを複数の変数に入れても、読み取り位置と中止の状態は共有されます。一度に読めるタスクは 1 つです。受信中に [タイムアウト](../async/) が発生すると接続を閉じます。途中まで届いた文章は表示できますが、完了前に途切れた応答は `Err` になります。
+
+## ツールの引数を確認する
+
+`Ai.tool("forecast", ...)` は `Result[Forecast, String]` という注釈から、必要なフィールドとその型を決めます。ポリシーの `arguments` には一致する名前と型が必要です。`allowed` を指定すると、返答に含めてよい値も制限できます。この例では `station` は `"Osaka"`、`days` は 1 または 2 に限ります。許可リストは手元で照合します。
+
+モデルに実行権限はありません。検査済みの引数を受け取ったプログラムが、`Ok(args) => preview(args)` と明示した処理を実行します。ここでは引数を表示するだけです。型検査に通っても、返答が事実に合っている保証はありません。

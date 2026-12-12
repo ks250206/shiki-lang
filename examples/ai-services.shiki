@@ -1,0 +1,35 @@
+struct Forecast {
+  station: String,
+  days: Int,
+}
+
+fn preview(args: Forecast) effects { Console } {
+  println(args.station)
+  println(args.days)
+}
+
+async fn answer() -> Result[Unit, String] effects { Async, Network, LLM, Console } {
+  let stream = (await Ai.stream("Describe rain in one sentence."))?
+  while true {
+    match (await Ai.next(stream))? {
+      Some(part) => print(part),
+      None => break,
+    }
+  }
+  println("")
+  Ok(())
+}
+
+async fn main() effects { Async, Network, LLM, Console } {
+  match await Ai.embed("rain") {
+    Ok(vector) => println(vector.len()),
+    Err(reason) => println(reason),
+  }
+  println(await Ai.rerank("rain", ["sunshine", "umbrella"]))
+  println(await answer())
+  let proposal: Result[Forecast, String] = await Ai.tool("forecast", "Osaka, two days")
+  match proposal {
+    Ok(args) => preview(args),
+    Err(reason) => println(reason),
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "network": ["127.0.0.1:8080"],
+  "ai_embed": { "address": "127.0.0.1:8080", "model": "local-embedding" },
+  "ai_rerank": { "address": "127.0.0.1:8080", "model": "local-reranker" },
+  "ai_stream": { "address": "127.0.0.1:8080", "model": "local-chat" },
+  "ai_tools": {
+    "address": "127.0.0.1:8080",
+    "model": "local-chat",
+    "tools": [
+      {
+        "name": "forecast",
+        "arguments": [
+          { "name": "station", "type": "String", "allowed": ["Osaka"] },
+          { "name": "days", "type": "Int", "allowed": [1, 2] }
+        ]
+      }
+    ]
+  }
+}

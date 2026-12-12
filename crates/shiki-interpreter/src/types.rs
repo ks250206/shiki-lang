@@ -740,6 +740,7 @@ impl<'a> Globals<'a> {
                     "GcHeap",
                     "GcRoot",
                     "GcWeak",
+                    "AiStream",
                 ]
                 .into_iter()
                 .find(|r| r == name)

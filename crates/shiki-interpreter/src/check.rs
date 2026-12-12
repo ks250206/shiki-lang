@@ -234,6 +234,7 @@ fn infer_program<'a>(
                 transfers: vec![],
                 runtime: &mut runtime,
                 codecs: vec![],
+                tool_args: HashSet::new(),
                 keys: vec![],
                 holes: vec![],
                 effects: f.effects.clone(),
@@ -375,7 +376,15 @@ fn infer_program<'a>(
             }
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
-                codecs.insert(span, globals.codec(&ty, csv, span)?);
+                let shape = globals.codec(&ty, csv, span)?;
+                if checker.tool_args.contains(&span) && !shape.tool_arguments() {
+                    return Err(Diagnostic::new(
+                        "SHK-T011",
+                        span,
+                        "Ai.tool expects a plain record with at most 64 scalar argument fields",
+                    ));
+                }
+                codecs.insert(span, shape);
             }
             Ok(())
         };
@@ -428,6 +437,7 @@ struct Checker<'a> {
     transfers: Vec<(Span, Ty, bool)>,
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     codecs: Vec<(Span, Ty, bool)>,
+    tool_args: HashSet<Span>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
     effects: EffectRow,
@@ -762,23 +772,41 @@ impl Checker<'_> {
                 let join = matches!(&args[1].kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
-            "Ai.generate" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {
+            "Ai.generate" | "Ai.tool" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {
                 let data = self.inf.fresh();
                 let table = matches!(n.text.as_str(), "Sql.query" | "Sql.transaction");
                 self.codecs.push((n.span, data.clone(), table));
                 match n.text.as_str() {
-                    "Ai.generate" => {
+                    "Ai.generate" | "Ai.tool" => {
                         self.require("LLM", n.span)?;
-                        ("Network", vec![Str], data)
+                        if n.text == "Ai.tool" {
+                            self.tool_args.insert(n.span);
+                            ("Network", vec![Str, Str], data)
+                        } else {
+                            ("Network", vec![Str], data)
+                        }
                     }
                     "Rpc.call" => ("Network", vec![Str, Str, ints()], data),
                     "Sql.transaction" => ("Database", vec![Str, Ty::Array(Box::new(ints()))], data),
                     _ => ("Database", vec![Str, ints()], data),
                 }
             }
-            "Ai.generate_int" => {
+            op @ ("Ai.generate_int" | "Ai.embed" | "Ai.rerank" | "Ai.stream" | "Ai.next"
+            | "Ai.cancel") => {
                 self.require("LLM", n.span)?;
-                ("Network", vec![Str], Int)
+                let stream = Ty::Resource("AiStream");
+                let (args, result) = match op {
+                    "Ai.embed" => (vec![Str], Ty::Array(Box::new(Ty::F64))),
+                    "Ai.rerank" => (
+                        vec![Str, Ty::Array(Box::new(Str))],
+                        Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Int, Ty::F64]))),
+                    ),
+                    "Ai.stream" => (vec![Str], stream),
+                    "Ai.next" => (vec![stream], Ty::Option(Box::new(Str))),
+                    "Ai.cancel" => (vec![stream], Ty::Unit),
+                    _ => (vec![Str], Int),
+                };
+                ("Network", args, result)
             }
             "Clock.now_millis" | "Clock.monotonic_nanos" => ("Clock", vec![], Int),
             "Task.sleep" => ("Clock", vec![Int], Ty::Unit),
