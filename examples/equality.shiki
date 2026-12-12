@@ -1,0 +1,19 @@
+theorem add_zero(n: Nat): n + 0 == n by { simp }
+
+theorem flip(x: Nat, y: Nat, h: x == y): y == x by {
+  symm
+  exact h
+}
+
+theorem reverse(a: Nat, b: Nat, evidence: a == b): b == a by {
+  apply flip(a, b, evidence)
+}
+
+theorem chain(a: Nat, b: Nat, c: Nat, first: a == b, second: b == c): a == c by {
+  trans first
+  exact second
+}
+
+fn main() effects { Console } {
+  println(42)
+}

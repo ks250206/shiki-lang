@@ -1,0 +1,3 @@
+// SHK-K001
+theorem via(a: Nat, b: Nat, h: a == b): b == a by { symm; exact h }
+theorem wrong(x: Nat, y: Nat, h: x == y): x == y by { apply via(y, x, h) }

@@ -4,6 +4,7 @@ mod coverage;
 mod eval;
 #[cfg(not(target_family = "wasm"))]
 mod host;
+pub mod kernel;
 #[cfg(not(target_family = "wasm"))]
 pub use host::Policy;
 #[cfg(target_family = "wasm")]

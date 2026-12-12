@@ -13,6 +13,7 @@ const samples = [
   ['contracts', '関数の契約', 'guide/contracts', {'main.shiki': example('contracts')}],
   ['verified', 'ループ不変条件と停止性', 'guide/proof', {'main.shiki': example('verified')}],
   ['science', '物理量・行列積・CSV', 'guide/science', {'main.shiki': example('science')}],
+  ['kernel', '自然数の等式と証明', 'guide/kernel', {'main.shiki': example('equality')}],
   ['holes', '型を手掛かりに式を埋める', 'guide/assist', {'main.shiki': 'fn twice(n: Int) -> Int { n * ?factor }\n\nfn main() effects { Console } {\n  println(twice(21))\n}\n'}],
   ['error', '型エラーの修正', 'reference/cli', {'main.shiki': 'fn main() effects { Console } {\n  // true を整数に変えてみましょう\n  let n: Int = true\n  println(n * 2)\n}\n'}],
 ] as const
@@ -61,7 +62,7 @@ const samples = [
   </div>
   <details>
     <summary>実行環境と制限</summary>
-    <p>CLI と同じ開発版の処理系を WebAssembly で実行します。main.shiki とその依存ファイルを型検査します。実行時間は最長 3 秒、Wasm メモリは 64 MiB、ソースと出力はそれぞれ合計 64 KiB までです。LSP と自動証明は未対応です。</p>
+    <p>CLI と同じ開発版の処理系を WebAssembly で実行します。main.shiki とその依存ファイルを型検査します。実行時間は最長 3 秒、Wasm メモリは 64 MiB、ソースと出力はそれぞれ合計 64 KiB までです。自然数の等式の証明を検査できます。LSP と Z3 による検証にはローカルの CLI が必要です。</p>
     <p>「整形」（Shift + Alt + F）は開いているファイルにだけ適用されます。Ctrl / ⌘ + Z で元に戻せます。Ctrl + Space でキーワードや組み込み型の候補を表示します。</p>
     <p>サンプルを切り替えても編集内容は残ります。ページを再読み込みするとすべて初期状態に戻ります。</p>
   </details>

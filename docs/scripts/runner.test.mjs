@@ -11,6 +11,7 @@ const geometry = 'math/geometry.shiki'
 test('CLI in Wasm runs the same programs as the host', async () => {
   for (const [files, stdout] of [
     [{[main]: source('science')}, '7.4 Watt\n[14, 32, 32, 77]\n3.5\n2,4\n6,8\n'],
+    [{[main]: source('equality')}, '42\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],
@@ -48,4 +49,15 @@ test('format only the selected file, even if the entry point has a syntax error'
   assert.equal(failure.code, 1)
   assert.equal(failure.stdout, '')
   assert.match(failure.stderr, /main\.shiki:1:.*SHK-P001/)
+})
+
+test('the Wasm checker rejects an unfinished expression and a false theorem', async () => {
+  for (const [src, pattern] of [
+    ['fn f()->Bool { !?condition }', /SHK-H001.*expects Bool/],
+    ['theorem bad: 0 == 1 by { simp }', /SHK-K001/],
+  ]) {
+    const result = await execute(module, {[main]:src}, 'check')
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, pattern)
+  }
 })

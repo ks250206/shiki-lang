@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.7.0-dev",
+  "version": "0.8.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -22,6 +22,8 @@
     ["User-defined generic data types", "planned", ""],
     ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3"],
     ["Science", "partial", "F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
+    ["Proof kernel", "partial", "Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure"],
+    ["Model checking", "partial", "Finite reachability and deadlock checks with shortest counterexamples"],
     ["Developer assistance", "partial", "Typed holes, checked patch previews, stdio MCP, LSP references and Playground hole filling"],
     ["Notebook", "partial", "Dependency tracking for function cells with per-update Console approvals"],
     ["AI", "partial", "Local chat completions with integer JSON Schema and independent output validation"],

@@ -588,6 +588,7 @@ impl Session {
                     ));
                 }
                 program.functions.extend(items.functions);
+                program.proofs.extend(items.proofs);
                 program.structs.extend(items.structs);
                 program.enums.extend(items.enums);
                 program.impls.extend(items.impls);

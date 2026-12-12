@@ -1,0 +1,2 @@
+// SHK-K001
+theorem wrong(x: Nat): x == x + 1 by { rfl }

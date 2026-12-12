@@ -20,6 +20,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 
 | 書き方 | 用途 |
 | --- | --- |
+| `async fn f() effects { Async } {}` | [非同期関数を定義する](../../guide/async/) |
+| `await Task.join(f(), g())` | 2つの処理の完了を待つ |
+| `theorem same(n: Nat): n == n by { rfl }` | [論理宣言と証明](../../guide/kernel/) |
 | `Map.new().insert("本", 3)` | [キーと値を対応付ける](../../next/collections/) |
 | `Set.new().insert(3)` | 集合を作る |
 | `for i in 0..<n { ... }` | 0 から `n` の手前まで繰り返す |

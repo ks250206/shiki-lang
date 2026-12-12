@@ -151,7 +151,13 @@ pub fn run(
         }
         rows.push(row);
     }
-    let status = if count == 0 {
+    let proofs = &checked.proofs;
+    let assumed = proofs.iter().any(|p| !p.assumptions.is_empty());
+    let status = if assumed {
+        "unverified"
+    } else if count == 0 && !proofs.is_empty() {
+        "kernel_checked"
+    } else if count == 0 {
         "typed"
     } else if success {
         "verified"
@@ -159,10 +165,16 @@ pub fn run(
         "unverified"
     };
     if json_output {
-        println!(
-            "{}",
-            json!({"schemaVersion":1,"status":status,"scope":"annotated functions","trust":"solver-trusted","solver":"Z3","functions":rows})
-        );
+        let mut report = json!({"schemaVersion":1,"status":status,"scope":"annotated functions","trust":"solver-trusted","solver":"Z3","functions":rows});
+        if !proofs.is_empty() {
+            report["theorems"] = crate::logic::report(proofs);
+            report["scope"] = json!("logical declarations and annotated functions");
+            if count == 0 {
+                report["solver"] = Value::Null;
+                report["trust"] = json!(if assumed { "assumed" } else { "kernel" });
+            }
+        }
+        println!("{report}");
     } else {
         for row in rows {
             println!(
@@ -177,7 +189,16 @@ pub fn run(
                 println!("  {} {model}", row["violations"]);
             }
         }
-        println!("{status} ({count} annotated functions, solver-trusted)");
+        for p in proofs {
+            if p.assumptions.is_empty() {
+                println!("{}: kernel_checked", p.name);
+            } else {
+                println!("{}: assumed {:?}", p.name, p.assumptions);
+            }
+        }
+        if count != 0 || proofs.is_empty() {
+            println!("{status} ({count} annotated functions, solver-trusted)");
+        }
     }
-    success && count != 0
+    success && !assumed && (count != 0 || !proofs.is_empty())
 }

@@ -1,0 +1,9 @@
+# 0011 — Equality kernel, proof replay and explicit finite models
+
+The initial dependent fragment is a telescope of Nat parameters and equality evidence indexed by earlier parameters. The result is a proposition equating sums of nonnegative literals and variables. Nat is a logical sort only. Terms refer to local evidence and prior declarations in the same source file. There is no recursion or reference to executable functions in the logic.
+
+The elaborator lowers tactics to a flat sequence of proof constructors. The kernel type checks this sequence. Flip uses symmetry. Cut instantiates evidence and checks the intermediate term. Use checks all dependent premises after substitution and closes a matching equality. Convert compares normalized commutative sums with checked coefficients and constants. A representation overflow rejects the goal. No solver, machine integer wrapping or host execution enters conversion. Empty and trailing proof steps are rejected.
+
+Axiom dependencies are propagated transitively and reported as assumed. The verified profile and certificate export reject axioms. A single-file certificate contains only a schema version, source SHA-256 and a proof spine per declaration. Replay performs structural checks and validates every spine against the source declarations. A certificate does not authenticate its author. Proof declarations are separate from runtime bindings and are erased before backend lowering. SMT obligations and kernel judgments have distinct reports.
+
+The model command performs breadth-first search on a declared finite graph. It reports a shortest path to a reachable forbidden state or nonterminal deadlock. It makes no liveness or fairness claim. The Lean model proves structural soundness conditional on conversion, erasure for a declaration language and a reachability invariant. Rust implementation equivalence and a proof of the Rust normalizer remain open.

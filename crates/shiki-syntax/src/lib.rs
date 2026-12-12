@@ -65,6 +65,7 @@ pub struct Program {
     pub traits: Vec<Trait>,
     pub impls: Vec<Impl>,
     pub functions: Vec<Function>,
+    pub proofs: Vec<Theorem>,
     pub structs: Vec<Struct>,
     pub enums: Vec<Enum>,
 }
@@ -91,6 +92,31 @@ pub struct Name {
     pub public: bool,
     pub text: String,
     pub span: Span,
+}
+
+/// The logic has a separate namespace and no runtime expressions.
+#[derive(Debug)]
+pub struct Theorem {
+    pub name: Name,
+    pub binders: Vec<(Name, Option<Equality>)>,
+    pub goal: Equality,
+    pub script: Option<Vec<Tactic>>,
+}
+
+#[derive(Debug)]
+pub struct Equality(pub Vec<Atom>, pub Vec<Atom>);
+
+#[derive(Debug)]
+pub enum Atom {
+    Nat(u64),
+    Var(Name),
+}
+
+#[derive(Debug)]
+pub struct Tactic {
+    pub op: Name,
+    pub target: Option<Name>,
+    pub args: Vec<Name>,
 }
 
 #[derive(Debug)]

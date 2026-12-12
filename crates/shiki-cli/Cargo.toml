@@ -20,6 +20,7 @@ pathdiff = "0.2.3"
 semver = "1.0.28"
 tempfile = "3"
 sha2 = "0.10"
+serde = {version="1",features=["derive"]}
 toml_edit = "0.25.21"
 url = "2"
 
