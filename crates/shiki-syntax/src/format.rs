@@ -1,6 +1,6 @@
 //! Formatting preserves the spelling of every token, including comments.
 //! Existing line breaks can terminate statements, so never join two lines.
-use super::{Diagnostic, Fallible, Kind, Span, Token, lex, parse};
+use super::{Diagnostic, Fallible, Kind, Span, Token, lex, module_info};
 
 fn significant<'a>(tokens: &'a [Token], source: &'a str) -> impl Iterator<Item = &'a str> {
     tokens
@@ -101,7 +101,7 @@ fn unary(prev: &str) -> bool {
 
 /// The same formatter is used by the native CLI, language server and WASI.
 pub fn format_source(source: &str) -> Fallible<String> {
-    parse(source)?;
+    module_info(source)?;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let tokens = lex(source)?;
     let mut formatted = String::new();
@@ -194,6 +194,6 @@ pub fn format_source(source: &str) -> Fallible<String> {
             "formatting would change tokens",
         ));
     }
-    parse(&formatted)?;
+    module_info(&formatted)?;
     Ok(formatted)
 }

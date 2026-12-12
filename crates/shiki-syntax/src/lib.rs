@@ -9,11 +9,11 @@ mod parser;
 pub use link::{load, load_package, standard_module, with_standard_module};
 
 pub use lexer::{Kind, Token, lex};
-pub use parser::parse_expression_with_imports;
 pub use parser::{
-    EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file, parse_recovering,
-    parse_submission,
+    EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file, parse_imports,
+    parse_recovering, parse_submission,
 };
+pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
 
 mod core_types;
 pub use core_types::*;

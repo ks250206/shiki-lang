@@ -325,3 +325,78 @@ impl std::fmt::Display for Numeric {
 
 // Internal constructor shared by tuple expressions, patterns and types.
 pub const TUPLE: &str = "@tuple";
+
+/// IEEE 754 rounding directions, shared by the evaluator and the portable
+/// runtime. The spelling is also the corresponding SMT-LIB constant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rounding {
+    Rne,
+    Rna,
+    Rtp,
+    Rtn,
+    Rtz,
+}
+
+impl Rounding {
+    pub const MODES: [(&'static str, Self); 5] = [
+        ("RNE", Self::Rne),
+        ("RNA", Self::Rna),
+        ("RTP", Self::Rtp),
+        ("RTN", Self::Rtn),
+        ("RTZ", Self::Rtz),
+    ];
+
+    pub fn parse(mode: &str, span: Span) -> Fallible<Self> {
+        Self::MODES
+            .into_iter()
+            .find(|(name, _)| *name == mode)
+            .map(|(_, value)| value)
+            .ok_or_else(|| {
+                Diagnostic::new("SHK-R004", span, "expected an IEEE 754 rounding direction")
+            })
+    }
+
+    pub fn to_int(self, value: f64, span: Span) -> Fallible<i64> {
+        let rounded = match self {
+            Self::Rne => value.round_ties_even(),
+            Self::Rna => value.round(),
+            Self::Rtp => value.ceil(),
+            Self::Rtn => value.floor(),
+            Self::Rtz => value.trunc(),
+        };
+        // i64::MAX rounds up to 2^63 in binary64. That endpoint is excluded.
+        if (i64::MIN as f64..-(i64::MIN as f64)).contains(&rounded) {
+            Ok(rounded as i64)
+        } else {
+            Err(Diagnostic::new(
+                "SHK-R001",
+                span,
+                "rounded value outside the Int range",
+            ))
+        }
+    }
+
+    pub fn to_f64(self, value: i64) -> f64 {
+        let nearest = value as f64;
+        // Compare as i128: a cast to i64 would saturate at the upper end.
+        let n = i128::from(value);
+        let r = nearest as i128;
+        if r == n || self == Self::Rne {
+            return nearest;
+        }
+        let other = if r < n {
+            nearest.next_up()
+        } else {
+            nearest.next_down()
+        };
+        let a = other as i128;
+        let adjust = match self {
+            Self::Rne => false,
+            Self::Rna => a.abs() > r.abs() && (n - r).abs() == (n - a).abs(),
+            Self::Rtp => r < n,
+            Self::Rtn => r > n,
+            Self::Rtz => r.abs() > n.abs(),
+        };
+        if adjust { other } else { nearest }
+    }
+}

@@ -1,0 +1,252 @@
+module std.eis
+
+pub struct Row { pub frequency_hz: F64, pub real_ohm: F64, pub imag_ohm: F64 }
+
+pub struct Point {
+  pub frequency_hz: F64,
+  pub real_ohm: F64,
+  pub imag_ohm: F64,
+  pub nyquist_y_ohm: F64,
+  pub magnitude_ohm: F64,
+  pub phase_deg: F64,
+}
+
+pub struct Fit {
+  pub series_ohm: F64,
+  pub parallel_ohm: F64,
+  pub capacitance_f: F64,
+  pub peak_hz: F64,
+  pub rms_ohm: F64,
+}
+
+pub struct Spectrum { pub points: Array[Point], pub fit: Option[Fit] }
+
+fn measured(r: Row) -> Complex[Quantity[F64, Ohm]] {
+  Complex(Quantity[F64, Ohm](r.real_ohm), Quantity[F64, Ohm](r.imag_ohm))
+}
+
+fn plot_point(r: Row) -> Point {
+  let z = measured(r)
+  Point {
+    frequency_hz: r.frequency_hz,
+    real_ohm: z.real().value(),
+    imag_ohm: z.imag().value(),
+    nyquist_y_ohm: -z.imag().value(),
+    magnitude_ohm: z.abs().value(),
+    phase_deg: z.arg() * (180.0 / 3.141592653589793),
+  }
+}
+
+// For Rs + Rp / (1 + j f/fp), real = Rs + fp * (-imag/f).
+// Fit that line by centered least squares, then estimate Rp by averaging.
+pub fn fit_rc(rows: Array[Row]) -> Result[Fit, String] {
+  if rows.len() < 3 {
+    return Err("RC fit requires at least three frequencies")
+  }
+  validate(rows)?
+  let n = rows.len().to_f64()
+  let mut sum_x = 0.0
+  let mut sum_u = 0.0
+  for r in rows {
+    sum_x = sum_x + r.real_ohm
+    sum_u = sum_u - r.imag_ohm / r.frequency_hz
+  }
+  let x = sum_x / n
+  let u = sum_u / n
+  let mut cov = 0.0
+  let mut variance = 0.0
+  for r in rows {
+    let du = -r.imag_ohm / r.frequency_hz - u
+    cov = cov + (r.real_ohm - x) * du
+    variance = variance + du * du
+  }
+  if !variance.is_finite() || variance <= 0.0 {
+    return Err("degenerate RC spectrum")
+  }
+  let peak = cov / variance
+  if !peak.is_finite() || peak <= 0.0 {
+    return Err("invalid RC peak frequency")
+  }
+  let series = x - peak * u
+  if !series.is_finite() || series < 0.0 {
+    return Err("invalid series resistance")
+  }
+  let mut sum_r = 0.0
+  for r in rows {
+    sum_r = sum_r + (r.real_ohm - series - r.imag_ohm * (r.frequency_hz / peak))
+  }
+  let rp = Quantity[F64, Ohm](sum_r / n)
+  if !rp.is_finite() || rp.value() <= 0.0 {
+    return Err("invalid parallel resistance")
+  }
+  let f = Quantity[F64, Hz](peak)
+  let tau: Quantity[F64, Second] = Quantity[F64, One](1.0) / (6.283185307179586 * f)
+  let c: Quantity[F64, Farad] = tau / rp
+  if !c.is_finite() || c.value() <= 0.0 {
+    return Err("invalid capacitance")
+  }
+  let offset = Complex(Quantity[F64, Ohm](series), Quantity[F64, Ohm](0.0))
+  let mut error = 0.0
+  for r in rows {
+    let model = offset + rp / Complex(1.0, r.frequency_hz / peak)
+    let delta = (measured(r) - model).abs().value()
+    error = error + delta * delta
+  }
+  let rms = (error / n).sqrt()
+  if !rms.is_finite() {
+    return Err("non-finite model residual")
+  }
+  Ok(Fit { series_ohm: series, parallel_ohm: rp.value(), capacitance_f: c.value(), peak_hz: peak, rms_ohm: rms })
+}
+
+fn validate(rows: Array[Row]) -> Result[Unit, String] {
+  if rows.is_empty() {
+    return Err("empty spectrum")
+  }
+  let mut previous = 0.0
+  let mut increasing = false
+  for (i, r) in rows.iter().enumerate() {
+    let context = "CSV record " + (i + 2).to_string() + ": "
+    let f = r.frequency_hz
+    if !f.is_finite() || f <= 0.0 {
+      return Err(context + "frequency must be positive")
+    }
+    if i == 1 { increasing = f > previous }
+    if i > 0 && (f == previous || (f > previous) != increasing) {
+      return Err(context + "expected strictly monotonic frequencies")
+    }
+    let norm = measured(r).abs()
+    if !norm.is_finite() || norm.value() == 0.0 {
+      return Err(context + "expected finite nonzero magnitude")
+    }
+    previous = f
+  }
+  Ok(())
+}
+
+pub fn point(row: Row) -> Result[Point, String] {
+  validate([row])?
+  Ok(plot_point(row))
+}
+
+pub fn analyze(text: String, estimate: Bool) -> Result[Spectrum, String] {
+  let rows: Array[Row] = Csv.decode(text)?
+  validate(rows)?
+  let fit = if estimate { Some(fit_rc(rows)?) } else { None }
+  Ok(Spectrum { points: rows.iter().map(plot_point).collect(), fit: fit })
+}
+
+pub fn report(text: String, estimate: Bool) -> Result[String, String] {
+  Json.encode(analyze(text, estimate)?)
+}
+
+// Q and sigma are referenced to an angular frequency of 1 rad/s.
+// Q is the magnitude of admittance there. Sigma is Re(Z) there.
+pub enum Circuit {
+  R(Quantity[F64, Ohm]),
+  C(Quantity[F64, Farad]),
+  L(Quantity[F64, Henry]),
+  Cpe(Quantity[F64, Siemens], Quantity[F64, One]),
+  Warburg(Quantity[F64, Ohm]),
+  Series(Circuit, Circuit),
+  Parallel(Circuit, Circuit),
+}
+
+pub enum Weighting {
+  Uniform,
+  Modulus,
+  Coefficients(Array[F64]),
+}
+
+pub struct Estimate {
+  pub parameters: Circuit,
+  pub standard_errors: Circuit,
+  pub residuals: Array[Complex[Quantity[F64, Ohm]]],
+  pub rms: Quantity[F64, Ohm],
+  pub iterations: Int,
+}
+
+// Postfix traversal keeps each independently fitted element in source order.
+struct Plan { ops: Array[Int], values: Array[F64] }
+
+fn join(a: Circuit, b: Circuit, op: Int) -> Result[Plan, String] {
+  let left = plan(a)?
+  let right = plan(b)?
+  if left.values.len() + right.values.len() > 16 {
+    return Err("expected at most 16 circuit parameters")
+  }
+  let mut ops = left.ops
+  let mut values = left.values
+  for code in right.ops { ops = ops.push(code) }
+  for x in right.values { values = values.push(x) }
+  Ok(Plan { ops: ops.push(op), values: values })
+}
+
+fn plan(circuit: Circuit) -> Result[Plan, String] {
+  match circuit {
+    R(r) => Ok(Plan { ops: [0], values: [r.value()] }),
+    C(c) => Ok(Plan { ops: [1], values: [c.value()] }),
+    L(l) => Ok(Plan { ops: [2], values: [l.value()] }),
+    Cpe(q, alpha) => Ok(Plan { ops: [3], values: [q.value(), alpha.value()] }),
+    Warburg(w) => Ok(Plan { ops: [4], values: [w.value()] }),
+    Series(a, b) => join(a, b, 5),
+    Parallel(a, b) => join(a, b, 6),
+  }
+}
+
+// Restore the original topology and units for estimates and standard errors.
+fn restore(circuit: Circuit, values: Array[F64], i: Int) -> (Circuit, Int) {
+  match circuit {
+    R(_) => (R(Quantity[F64, Ohm](values[i])), i + 1),
+    C(_) => (C(Quantity[F64, Farad](values[i])), i + 1),
+    L(_) => (L(Quantity[F64, Henry](values[i])), i + 1),
+    Cpe(_, _) => (Cpe(Quantity[F64, Siemens](values[i]), Quantity[F64, One](values[i + 1])), i + 2),
+    Warburg(_) => (Warburg(Quantity[F64, Ohm](values[i])), i + 1),
+    Series(a, b) => {
+      let (left, j) = restore(a, values, i)
+      let (right, k) = restore(b, values, j)
+      (Series(left, right), k)
+    },
+    Parallel(a, b) => {
+      let (left, j) = restore(a, values, i)
+      let (right, k) = restore(b, values, j)
+      (Parallel(left, right), k)
+    },
+  }
+}
+
+pub fn impedance(circuit: Circuit, frequency: Quantity[F64, Hz]) -> Result[Complex[Quantity[F64, Ohm]], String] {
+  let p = plan(circuit)?
+  let (re, im) = Eis.impedance(p.ops, p.values, frequency.value())?
+  Ok(Complex(Quantity[F64, Ohm](re), Quantity[F64, Ohm](im)))
+}
+
+pub fn fit(initial: Circuit, rows: Array[Row], weighting: Weighting) -> Result[Estimate, String] {
+  if rows.len() > 4096 {
+    return Err("expected at most 4096 impedance measurements")
+  }
+  validate(rows)?
+  let p = plan(initial)?
+  let weights = match weighting {
+    Uniform => rows.iter().map(fn(r: Row) { 1.0 }).collect(),
+    Modulus => rows.iter().map(fn(r: Row) {
+        let m = measured(r).abs().value()
+        1.0 / (m * m)
+      }).collect(),
+    Coefficients(w) => w,
+  }
+  let f = rows.iter().map(fn(r: Row) { r.frequency_hz }).collect()
+  let x = rows.iter().map(fn(r: Row) { r.real_ohm }).collect()
+  let y = rows.iter().map(fn(r: Row) { r.imag_ohm }).collect()
+  let (values, errors, re, im, rms, count) = Eis.fit(p.ops, p.values, f, x, y, weights)?
+  let residuals = (0..<rows.len()).map(fn(i: Int) {
+      Complex(Quantity[F64, Ohm](re[i]), Quantity[F64, Ohm](im[i]))
+    }).collect()
+  Ok(Estimate {
+      parameters: restore(initial, values, 0).0,
+      standard_errors: restore(initial, errors, 0).0,
+      residuals: residuals,
+      rms: Quantity[F64, Ohm](rms),
+      iterations: count,
+    })
+}

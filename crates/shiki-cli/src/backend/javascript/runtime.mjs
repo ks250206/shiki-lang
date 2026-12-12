@@ -208,6 +208,30 @@ function floatBits(value) {
   view.setFloat64(0, value);
   return view.getBigUint64(0);
 }
+function roundedConversion(v, mode, span) {
+  if (!["RNE", "RNA", "RTP", "RTN", "RTZ"].includes(mode))
+    fail(span, "SHK-R004", "expected an IEEE 754 rounding direction");
+  if (typeof v === "bigint") {
+    const magnitude = v < 0n ? -v : v;
+    const nearest = Number(magnitude), n = BigInt(nearest);
+    if (n === magnitude || mode === "RNE") return Number(v);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setBigUint64(0, floatBits(nearest) + (n < magnitude ? 1n : -1n));
+    const other = view.getFloat64(0);
+    const move = mode === "RNA" ? n < magnitude && n + BigInt(other) === 2n * magnitude
+      : (mode === (v < 0n ? "RTN" : "RTP")) === (n < magnitude);
+    const result = move ? other : nearest;
+    return v < 0n ? -result : result;
+  }
+  if (!Number.isFinite(v) || v < -(2 ** 63) || v >= 2 ** 63)
+    fail(span, "SHK-R001", "rounded value outside the Int range");
+  const t = Math.trunc(v), fraction = Math.abs(v - t);
+  if (mode === "RTZ") return BigInt(t);
+  if (mode === "RTP") return BigInt(Math.ceil(v));
+  if (mode === "RTN") return BigInt(Math.floor(v));
+  const increment = fraction > 0.5 || (fraction === 0.5 && (mode === "RNA" || t % 2 !== 0));
+  return BigInt(increment ? t + Math.sign(v) : t);
+}
 function fixed(value, places) {
   const bits = floatBits(value);
   const exponent = (bits >> 52n) & 2047n;
@@ -262,6 +286,7 @@ function method(ctx, v, op, args, bits, span) {
       return v + a > upper ? upper : v + a < lower ? lower : v + a;
     }
     case "to_int": return convertInteger(v, -64, span);
+    case "to_f64_round": case "to_int_round": return roundedConversion(v, a, span);
     case "to_f64":
       if (typeof v !== "string") return Number(v); // explicit Shiki conversion
       return /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/u.test(v) && Number.isFinite(Number(v))

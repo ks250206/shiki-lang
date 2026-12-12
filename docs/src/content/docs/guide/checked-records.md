@@ -115,4 +115,4 @@ fn main() effects { Console } {
 
 `shiki prove examples/bounds.shiki` は、呼び出す側が `read_at` の事前条件を満たすこと、関数本体の添字が有効なこと、事後条件が成立することを確認します。`last_sample` の事前条件を外すと `callee precondition` の反例が得られます。
 
-静的検証にはローカル CLI と PATH 上の Z3 が必要です。対象は不変の `Array[Int]` と `Array[Bool]` の引数、`len()`、`is_empty()`、添字、純粋な単相関数の直接呼び出しです。配列の更新、浮動小数点、間接呼び出し、相互再帰などは対象外で、未対応の検証は `unknown` です。`typed` は型検査のみを表します。[検証の範囲と停止性](../proof/) も確認してください。
+静的検証にはローカル CLI と PATH 上の Z3 が必要です。対象は不変の `Array[Int]` と `Array[Bool]` の引数、`len()`、`is_empty()`、添字、純粋な単相関数の直接呼び出しです。配列の更新、浮動小数点の配列、間接呼び出しなどは対象外で、未対応の検証は `unknown` です。`typed` は型検査のみを表します。[検証の範囲と停止性](../proof/) も確認してください。

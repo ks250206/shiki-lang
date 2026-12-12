@@ -452,3 +452,211 @@ fn recursive_enums_use_finite_values_and_check_nested_payloads() {
         assert_eq!(row["counterexample"]["constructors"]["c0_1"], "Cons");
     }
 }
+
+const MUTUAL: &str = include_str!("../../../examples/mutual-contracts.shiki");
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn mutable_joins_keep_side_effects_only_on_the_paths_that_execute_them() {
+    for source in [
+        MUTUAL,
+        "fn f(b:Bool)->Int\nensures result==if b {1} else {0}\n{let mut n=0; if b {n+=1}; n}",
+        "fn f(b:Bool)->Int\nensures result==if b {2} else {3}\n{let mut n=0; let x=b && {n=2; true}; let y=b || {n=3; false}; n}",
+        "fn f(b:Bool)->Int\nensures result==if b {3} else {2}\n{let mut n=0; match b {true if {n=1;false}=>{n=99},_=>{n+=2}}; n}",
+        "fn f(x:Option[Int])->Int\nensures result==if x.is_some() {2} else {3}\n{let mut n=2; match x {Some(n)=>{},None=>{n=3}}; n}",
+        "fn f(b:Bool,x:Int)->Int\nensures result==if b {x} else {1}\n{let mut n=0; if b {n=x} else {n+=1}; n}",
+    ] {
+        let out = run(source, &["prove", "--profile", "strict"], false);
+        assert!(out.status.success(), "{source}: {out:?}");
+    }
+    for (source, kind) in [
+        (
+            "fn bad(b:Bool)->Int\nensures result>=0\n{let mut x=0; if b {x= -1}; x}",
+            "postcondition",
+        ),
+        (
+            "fn bad(b:Bool)->Int\nensures result==0\n{let mut x=0; match b {true=>{x=1},_=>{}}; x}",
+            "postcondition",
+        ),
+        (
+            "fn bad(b:Bool)->Int\nensures result==1\n{let mut x=0; if b {x=Int.MAX}; x+=1; x}",
+            "overflow",
+        ),
+    ] {
+        let out = run(source, &["prove"], false);
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "disproven", "{row}");
+        assert!(
+            row["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["kind"] == kind)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn mutual_induction_checks_decrease_preconditions_and_the_other_body() {
+    for (src, kind) in [
+        (
+            MUTUAL.replacen("count_b(n - 1)", "count_b(n)", 1),
+            "recursive decreases",
+        ),
+        (
+            MUTUAL.replacen("count_b(n - 1)", "count_b(n - 2)", 1),
+            "recursive precondition",
+        ),
+    ] {
+        let out = run(&src, &["prove"], false);
+        let report = result(&out);
+        let rows = &report["functions"];
+        assert_eq!(rows[0]["violations"][0]["kind"], kind, "{report}");
+        assert_eq!(rows[1]["status"], "unknown");
+        assert_eq!(rows[1]["dependency"], "count_a");
+    }
+    let wrong = MUTUAL.replace("count_a(n - 1) + 1", "count_a(n - 1)");
+    let out = run(&wrong, &["prove", "--profile", "strict"], false);
+    let report = result(&out);
+    assert_eq!(report["functions"][1]["status"], "disproven", "{report}");
+    assert_eq!(report["functions"][0]["status"], "unknown");
+    assert!(
+        !run(&wrong, &["prove", "--proof-terms"], true)
+            .status
+            .success()
+    );
+    for bad in [
+        MUTUAL.replacen("decreases n", "", 1),
+        MUTUAL.replacen("ensures result == n", "", 1),
+        MUTUAL.replacen("ensures result == n", "ensures result == count_b(n)", 1),
+    ] {
+        let out = run(&bad, &["prove"], true);
+        assert!(!out.status.success());
+        for row in &result(&out)["functions"].as_array().unwrap()[..2] {
+            assert_eq!(row["status"], "unknown", "{row}");
+            assert!(!row["reason"].as_str().unwrap().contains("Z3"));
+        }
+    }
+}
+
+const IEEE: &str = include_str!("../../../examples/ieee-rounding.shiki");
+
+#[test]
+fn explicit_rounding_preserves_runtime_semantics_and_rejects_invalid_modes() {
+    let src =
+        format!("{IEEE}\nfn main() {{ assert root()==3.0; assert rounded(); assert remainder() }}");
+    let out = run(&src, &["run"], true);
+    assert!(out.status.success(), "{out:?}");
+    for (expr, code) in [
+        ("1.to_f64_round(\"invalid\")", "SHK-R004"),
+        ("(0.0 / 0.0).to_int_round(\"RTZ\")", "SHK-R001"),
+        ("Int.MAX.to_f64().to_int_round(\"RTN\")", "SHK-R001"),
+    ] {
+        let out = run(&format!("fn main() {{ let x = {expr} }}"), &["run"], true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+            code
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn ieee_square_root_remainder_and_conversions_have_counterexamples() {
+    for (src, kind) in [
+        ("fn f()->F64{ (-1.0).sqrt() }", "negative square root"),
+        ("fn f()->F64 { 1.0 % 0.0 }", "floating zero divisor"),
+        (
+            "fn f()->Int { 9223372036854775808.0.to_int_round(\"RTZ\") }",
+            "floating conversion out of range",
+        ),
+        (
+            "fn f()->F64 { 1.to_f64_round(\"bogus\") }",
+            "invalid rounding mode",
+        ),
+        (
+            "fn f()->Int\nensures result==3\n{ 2.5.to_int_round(\"RNE\") }",
+            "postcondition",
+        ),
+    ] {
+        let out = run(src, &["prove", "--profile", "strict"], false);
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "disproven", "{row}");
+        assert_eq!(row["violations"][0]["kind"], kind, "{row}");
+    }
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn strict_recursive_and_ieee_certificates_are_recomputed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strict.json");
+    let src = format!("{MUTUAL}\n{IEEE}");
+    let out = run(
+        &src,
+        &["prove", "--profile", "strict", "--emit-certificate"],
+        false,
+    );
+    assert!(out.status.success(), "{out:?}");
+    fs::write(&path, &out.stdout).unwrap();
+    let replay = |s: &str| {
+        run(
+            s,
+            &[
+                "prove",
+                "--profile",
+                "strict",
+                "--certificate",
+                path.to_str().unwrap(),
+            ],
+            false,
+        )
+    };
+    let verified = replay(&src);
+    assert!(verified.status.success(), "{verified:?}");
+    assert_eq!(result(&verified)["certificateReplayed"], true);
+    assert!(
+        !replay(&src.replace("count_a(n - 1) + 1", "count_a(n - 1)"))
+            .status
+            .success()
+    );
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn symbolic_float_inputs_are_constrained_before_conversion() {
+    let src = r#"
+        fn root(x:F64) -> F64
+        requires x == 16.0
+        ensures result == 4.0
+        { x.sqrt() }
+
+        fn cast(n:Int) -> F64
+        requires n == 9007199254740993
+        ensures result == 9007199254740994.0
+        { n.to_f64_round("RNA") }
+
+        fn bits(n:F64) -> Int
+        requires n == -3.5
+        ensures result == -4
+        { n.to_int_round("RNE") }
+    "#;
+    let out = run(
+        src,
+        &["prove", "--profile", "strict", "--timeout-ms", "10000"],
+        false,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let bad = run(
+        &src.replace("16.0", "-1.0"),
+        &["prove", "--profile", "strict", "--timeout-ms", "10000"],
+        false,
+    );
+    let report = result(&bad);
+    assert_eq!(
+        report["functions"][0]["violations"][0]["kind"],
+        "negative square root"
+    );
+    assert!(report["functions"][0]["counterexample"]["model"].is_string());
+}

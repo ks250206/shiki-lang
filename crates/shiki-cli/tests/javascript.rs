@@ -261,6 +261,26 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "scalars.shiki", true);
+    let ieee = include_str!("../../../examples/ieee-rounding.shiki");
+    fs::write(
+        dir.join("rounded.shiki"),
+        format!(
+            "{ieee}\nfn main() {{ assert rounded(); assert remainder(); assert root() == 3.0 }}"
+        ),
+    )
+    .unwrap();
+    compare(dir, "rounded.shiki", true);
+    for expr in [
+        "1.to_f64_round(\"bad\")",
+        "Int.MAX.to_f64().to_int_round(\"RTZ\")",
+    ] {
+        fs::write(
+            dir.join("invalid.shiki"),
+            format!("fn main() {{ let n = {expr} }}"),
+        )
+        .unwrap();
+        compare(dir, "invalid.shiki", false);
+    }
     fs::write(
         dir.join("packed.shiki"),
         r#"

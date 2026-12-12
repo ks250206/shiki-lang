@@ -1,0 +1,20 @@
+import std.eis as eis
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let initial = eis.Series(
+    eis.R(Quantity[F64, Ohm](1.7)),
+    eis.Parallel(eis.R(Quantity[F64, Ohm](7.0)), eis.C(Quantity[F64, Farad](0.0003)))
+  )
+  let rows = [
+    eis.Row { frequency_hz: 10.0, real_ohm: 9.92079207920792, imag_ohm: -0.792079207920792 },
+    eis.Row { frequency_hz: 100.0, real_ohm: 6.0, imag_ohm: -4.0 },
+    eis.Row { frequency_hz: 1000.0, real_ohm: 2.07920792079208, imag_ohm: -0.792079207920792 },
+  ]
+  let estimate = eis.fit(initial, rows, eis.Uniform)?
+  println(estimate.parameters)
+  println(estimate.standard_errors)
+  println(estimate.rms)
+  let z = eis.impedance(estimate.parameters, Quantity[F64, Hz](100.0))?
+  println(z)
+  Ok(())
+}

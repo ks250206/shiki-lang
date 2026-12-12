@@ -2,16 +2,23 @@
 //! a *reachable violation*. Arithmetic uses mathematical Int plus explicit
 //! machine bounds. Unknown constructs never become unconstrained successes.
 mod adt;
+mod ground;
+mod ieee;
 use adt::{Data, Sort};
 use shiki_interpreter::{Checked, Ty};
 use shiki_syntax::*;
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 type Result<T> = std::result::Result<T, &'static str>;
 type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 
 pub struct Query {
     pub smt: String,
+    pub ground: Vec<String>,
+    pub dependencies: BTreeSet<String>,
     pub admissible: Option<String>,
     pub inputs: Vec<String>,
     pub constructors: BTreeMap<String, String>,
@@ -30,6 +37,7 @@ struct Vc<'a> {
     data: Vec<Data>,
     callers: Vec<&'a Function>,
     calls: usize,
+    edges: BTreeMap<String, BTreeSet<String>>,
     checked: &'a Checked<'a>,
     query: Query,
     id: usize,
@@ -38,6 +46,7 @@ struct Vc<'a> {
     measure: Option<String>,
     in_spec: bool,
     strict: bool,
+    terms: bool,
 }
 fn integer(n: i64) -> String {
     if n < 0 {
@@ -71,6 +80,7 @@ pub fn generate(
     program: &Program,
     checked: &Checked<'_>,
     strict: bool,
+    terms: bool,
 ) -> Result<Query> {
     if f.asynchronous || !f.effects.is_empty() || !f.generics.is_empty() {
         return Err("requires a pure monomorphic function");
@@ -78,14 +88,18 @@ pub fn generate(
     let mut v = Vc {
         f,
         strict,
+        terms,
         program,
         arrays: BTreeMap::new(),
         data: vec![],
         callers: vec![],
         calls: 0,
+        edges: BTreeMap::new(),
         checked,
         query: Query {
             smt: String::new(),
+            ground: vec![],
+            dependencies: BTreeSet::new(),
             admissible: None,
             inputs: vec![],
             constructors: BTreeMap::new(),
@@ -147,6 +161,9 @@ pub fn generate(
         let term = v.expr(e)?;
         v.require(term, e.span, "postcondition");
     }
+    if v.query.ground.len() > 256 {
+        return Err("closed IEEE evidence limit");
+    }
     if strict && v.query.obligations.is_empty() {
         // Every node was lowered successfully and no operation could trap.
         v.require("true".into(), f.body.span, "total expression");
@@ -207,6 +224,11 @@ impl<'a> Vc<'a> {
     // Use IEEE equality (NaN != NaN and -0 == +0), never SMT structural
     // equality. Nested data containing floats is excluded by data_sort.
     fn float(&mut self, op: &str, a: &str, b: &str, span: Span) -> Result<String> {
+        if self.terms
+            && let Some(value) = self.ground_binary(op, a, b)
+        {
+            return Ok(value);
+        }
         let operator = match op {
             "==" | "!=" => "eq",
             ">" => "gt",
@@ -217,9 +239,10 @@ impl<'a> Vc<'a> {
             "-" => "sub",
             "*" => "mul",
             "/" => "div",
+            "%" => "rem",
             _ => return Err("unsupported IEEE 754 operation"),
         };
-        if !matches!(op, "+" | "-" | "*" | "/") {
+        if !matches!(op, "+" | "-" | "*" | "/" | "%") {
             let predicate = format!("(fp.{operator} {a} {b})");
             return Ok(self.define(
                 if op == "!=" {
@@ -230,9 +253,13 @@ impl<'a> Vc<'a> {
                 Sort::Bool,
             ));
         }
-        let result = self.define(format!("(fp.{operator} RNE {a} {b})"), Sort::F64);
+        let result = if op == "%" {
+            self.remainder(a, b)
+        } else {
+            self.define(format!("(fp.{operator} RNE {a} {b})"), Sort::F64)
+        };
         if self.strict {
-            if op == "/" {
+            if matches!(op, "/" | "%") {
                 self.require(
                     format!("(not (fp.isZero {b}))"),
                     span,
@@ -286,13 +313,27 @@ impl<'a> Vc<'a> {
         let before = self.env.clone();
         let old = self.path.clone();
         self.assume(path);
+        let active = self.path.clone();
         let value = self.expr(e)?;
-        if self.env != before {
-            return Err("branch mutation is unsupported");
+        // Merge *only* mutable bindings that were visible before this arm.
+        // Later guards and the fallback arm see these guarded updates, so
+        // side effects in a failed guard survive into the following arm.
+        for (name, (old, sort, mutable)) in before {
+            if mutable {
+                let now = &self.env[&name].0;
+                if *now != old {
+                    let joined = self.define(format!("(ite {path} {now} {old})"), sort);
+                    self.env.insert(name, (joined, sort, true));
+                }
+            }
         }
         // A recursive result is constrained by its contract only on the
         // branch where it was called. Keep that implication across the join.
-        self.path = self.define(format!("(and {old} (=> {path} {}))", self.path), Sort::Bool);
+        self.path = if self.path == active {
+            old
+        } else {
+            self.define(format!("(and {old} (=> {path} {}))", self.path), Sort::Bool)
+        };
         Ok(value)
     }
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>) -> Result<String> {
@@ -320,10 +361,11 @@ impl<'a> Vc<'a> {
                     let (old, b, m) = self.env.get(&n.text).cloned().ok_or("unbound assignment")?;
                     let mut new = self.expr(rhs)?;
                     if op != "=" {
-                        if b != Sort::Int {
-                            return Err("compound assignments require Int");
-                        }
-                        new = self.arithmetic(&op[..1], &old, &new, n.span)?;
+                        new = match b {
+                            Sort::Int => self.arithmetic(&op[..1], &old, &new, n.span)?,
+                            Sort::F64 => self.float(&op[..1], &old, &new, n.span)?,
+                            _ => return Err("compound assignments require Int or F64"),
+                        };
                     }
                     self.env.insert(n.text.clone(), (new, b, m));
                 }
@@ -413,8 +455,44 @@ impl<'a> Vc<'a> {
             .ok_or("unsupported array reference")
     }
 
-    // Inline direct, nonrecursive calls. Require the preconditions at the
-    // call site, check the actual body, and verify all claimed postconditions.
+    // An edge caller -> callee belongs to a recursive component exactly
+    // when callee can reach caller. Include contracts, guards and nested
+    // statements so that recursion through a specification cannot escape.
+    fn reaches(&mut self, callee: &Function) -> bool {
+        let mut todo = vec![callee.name.text.clone()];
+        let mut seen = BTreeSet::new();
+        while let Some(name) = todo.pop() {
+            if name == self.f.name.text {
+                return true;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let edges = self.edges.entry(name.clone()).or_insert_with(|| {
+                let mut targets = BTreeSet::new();
+                if let Some(f) = self.program.functions.iter().find(|f| f.name.text == name) {
+                    for e in f
+                        .requires
+                        .iter()
+                        .chain(&f.ensures)
+                        .chain(&f.decreases)
+                        .chain([&f.body])
+                    {
+                        super::any_expr(e, &mut |node| {
+                            if let ExprKind::Call(n, _) = &node.kind {
+                                targets.insert(n.text.clone());
+                            }
+                            false
+                        });
+                    }
+                }
+                targets
+            });
+            todo.extend(edges.iter().cloned());
+        }
+        false
+    }
+
     fn invoke(&mut self, name: &Name, args: &[Expr], site: Span) -> Result<String> {
         let callee = self
             .program
@@ -425,18 +503,33 @@ impl<'a> Vc<'a> {
         if !callee.generics.is_empty()
             || !callee.effects.is_empty()
             || callee.asynchronous
-            || callee.decreases.is_some()
+            || callee.generator
+            || self.env.contains_key(&name.text)
         {
-            return Err("expected a nonrecursive pure call");
+            return Err("expected a direct pure call");
         }
         let output = self.result_sort(site)?;
-        if self.callers.len() >= 16 || self.calls >= 128 {
+        let direct = std::ptr::eq(self.f, callee);
+        let recursive = direct || callee.decreases.is_some() && self.reaches(callee);
+        if recursive {
+            if self.in_spec {
+                return Err("recursive calls in contracts are unsupported");
+            }
+            if self.measure.is_none() || callee.decreases.is_none() {
+                return Err("recursive call requires decreases");
+            }
+            if !direct && (self.f.ensures.is_empty() || callee.ensures.is_empty()) {
+                return Err("mutually recursive calls require postconditions");
+            }
+        } else if self.callers.iter().any(|f| std::ptr::eq(*f, callee)) {
+            return Err("each recursive function requires decreases");
+        } else if self.callers.len() >= 16 || self.calls >= 128 {
             return Err("verification call limit");
+        } else {
+            self.calls += 1;
         }
-        if std::ptr::eq(self.f, callee) || self.callers.iter().any(|f| std::ptr::eq(*f, callee)) {
-            return Err("cyclic calls are unsupported");
-        }
-        self.calls += 1;
+        // Arguments can mutate the caller. Evaluate them in order before
+        // switching to an environment containing only the callee's parameters.
         let mut next = Env::new();
         let mut arrays = BTreeMap::new();
         for ((param, _), arg) in callee.params.iter().zip(args) {
@@ -455,18 +548,52 @@ impl<'a> Vc<'a> {
         self.f = callee;
         for pre in &callee.requires {
             let term = self.expr(pre)?;
-            self.require(term, site, "callee precondition");
+            self.require(
+                term,
+                site,
+                if recursive {
+                    "recursive precondition"
+                } else {
+                    "callee precondition"
+                },
+            );
         }
-        let initial = self.env.clone();
-        self.in_spec = false;
-        let result = self.expr(&callee.body)?;
-        self.in_spec = true;
-        self.env = initial;
+        if let Some(m) = &callee.decreases {
+            let next = self.expr(m)?;
+            if recursive {
+                let prev = caller_measure
+                    .as_ref()
+                    .ok_or("recursive call requires decreases")?;
+                self.require(
+                    format!("(and (>= {next} 0) (< {next} {prev}))"),
+                    site,
+                    "recursive decreases",
+                );
+            } else {
+                self.require(format!("(>= {next} 0)"), site, "nonnegative measure");
+            }
+            self.measure = Some(next);
+        }
+        let result = if recursive {
+            self.query.dependencies.insert(callee.name.text.clone());
+            self.fresh(output)
+        } else {
+            let initial = self.env.clone();
+            self.in_spec = false;
+            let result = self.expr(&callee.body)?;
+            self.in_spec = true;
+            self.env = initial;
+            result
+        };
         self.env
             .insert("result".into(), (result.clone(), output, false));
         for post in &callee.ensures {
             let term = self.expr(post)?;
-            self.require(term, post.span, "callee postcondition");
+            if recursive {
+                self.assume(&term);
+            } else {
+                self.require(term, post.span, "callee postcondition");
+            }
         }
         self.env = outer;
         self.arrays = outer_arrays;
@@ -476,44 +603,6 @@ impl<'a> Vc<'a> {
         Ok(result)
     }
 
-    fn recurse(&mut self, args: &[Expr], s: Span) -> Result<String> {
-        let f = self.f;
-        let measure = f
-            .decreases
-            .as_ref()
-            .ok_or("recursive call requires decreases")?;
-        let mut next = Env::new();
-        for ((param, _), arg) in f.params.iter().zip(args) {
-            let value = self.expr(arg)?;
-            next.insert(param.text.clone(), (value, self.sort(arg.span)?, false));
-        }
-        let caller = std::mem::replace(&mut self.env, next);
-        self.in_spec = true;
-        for pre in &f.requires {
-            let t = self.expr(pre)?;
-            self.require(t, s, "recursive precondition");
-        }
-        let m = self.expr(measure)?;
-        self.require(
-            format!(
-                "(and (>= {m} 0) (< {m} {}))",
-                self.measure.as_ref().unwrap()
-            ),
-            s,
-            "recursive decreases",
-        );
-        let sort = self.sort(s)?;
-        let result = self.fresh(sort);
-        self.env
-            .insert("result".into(), (result.clone(), sort, false));
-        for post in &f.ensures {
-            let t = self.expr(post)?;
-            self.assume(&t);
-        }
-        self.env = caller;
-        self.in_spec = false;
-        Ok(result)
-    }
     fn expr(&mut self, e: &Expr) -> Result<String> {
         use ExprKind::*;
         if self.id > 20000 {
@@ -522,7 +611,7 @@ impl<'a> Vc<'a> {
         match &e.kind {
             Lit(Literal::Bool(b)) => Ok(b.to_string()),
             Lit(Literal::Int(i)) => Ok(integer(*i)),
-            Lit(Literal::Float(x)) => Ok(format!("((_ to_fp 11 53) #x{:016x})", x.to_bits())),
+            Lit(Literal::Float(x)) => Ok(ground::literal(*x)),
             Lit(Literal::String(s)) => Ok(text_literal(s)),
             Var(n) => match n.text.as_str() {
                 "Int.MIN" | "I64.MIN" => Ok("(- 9223372036854775808)".into()),
@@ -539,7 +628,18 @@ impl<'a> Vc<'a> {
             Unary(op, x) => {
                 let t = self.expr(x)?;
                 if self.checked.type_at(x.span) == Some(&Ty::F64) && op == "-" {
+                    if self.terms
+                        && let Some(value) = self.ground_unary("-", &t, &[])
+                    {
+                        return Ok(value);
+                    }
                     return Ok(self.define(format!("(fp.neg {t})"), Sort::F64));
+                }
+                if self.terms
+                    && op == "-"
+                    && let Some(n) = ground::signed(&t).and_then(i64::checked_neg)
+                {
+                    return Ok(integer(n));
                 }
                 if op == "!" {
                     Ok(self.define(format!("(not {t})"), Sort::Bool))
@@ -598,12 +698,9 @@ impl<'a> Vc<'a> {
                 }
             }
             Method(base, name, args)
-                if name.text == "is_finite"
-                    && args.is_empty()
-                    && self.checked.type_at(base.span) == Some(&Ty::F64) =>
+                if matches!(self.checked.type_at(base.span), Some(Ty::Int | Ty::F64)) =>
             {
-                let t = self.expr(base)?;
-                Ok(self.define(finite(&t), Sort::Bool))
+                self.numeric_method(base, &name.text, args, e.span)
             }
             Struct(_, fields) => self.record(e.span, fields),
             Match(base, arms) => self.alternatives(e.span, base, arms),
@@ -625,17 +722,6 @@ impl<'a> Vc<'a> {
                     self.assume(&bounded(&value));
                 }
                 Ok(value)
-            }
-            Call(n, args)
-                if !self.in_spec
-                    && n.text == self.f.name.text
-                    && self
-                        .program
-                        .functions
-                        .iter()
-                        .any(|f| std::ptr::eq(f, self.f)) =>
-            {
-                self.recurse(args, e.span)
             }
             Call(n, args) if self.program.functions.iter().any(|f| f.name.text == n.text) => {
                 self.invoke(n, args, e.span)

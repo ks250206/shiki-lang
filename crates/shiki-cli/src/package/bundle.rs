@@ -125,21 +125,13 @@ impl Bundle {
             {
                 return Err(error(file, format!("invalid module path {key:?}")));
             }
-            let ast = shiki_syntax::parse(text)
+            let info = shiki_syntax::module_info(text)
                 .map_err(|d| error(file, format!("{key}: {}", d.message)))?;
-            for f in ast
-                .functions
-                .iter()
-                .chain(ast.impls.iter().flat_map(|i| &i.methods))
-            {
-                effects.extend(
-                    f.effects
-                        .labels
-                        .iter()
-                        .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str()))
-                        .cloned(),
-                );
-            }
+            effects.extend(
+                info.effects
+                    .into_iter()
+                    .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str())),
+            );
         }
         Ok(effects)
     }

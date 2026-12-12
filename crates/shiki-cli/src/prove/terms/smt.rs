@@ -65,6 +65,17 @@ pub struct Query {
 
 impl Formula {
     fn node(&mut self, node: Node) -> usize {
+        // Guards for literal patterns often compare a Boolean to true or
+        // false. Simplify the negation before expanding those equalities.
+        if let Node::Not(i) = node {
+            match &self.nodes[i] {
+                Node::Not(inner) => return *inner,
+                Node::Le(r) if r.scalar() => {
+                    return self.le(Row::number(i128::from(r.constant <= 0)));
+                }
+                _ => {}
+            }
+        }
         // Avoid splitting on purely administrative path joins such as
         // true ∧ (p → (true ∧ p)).
         if let Node::And(a, b) | Node::Or(a, b) = node {
@@ -318,6 +329,12 @@ impl Formula {
         while let Some((mut stack, mut seen, mut branch)) = work.pop() {
             while let Some((i, positive)) = stack.pop() {
                 budget = budget.checked_sub(1).ok_or(LIMIT)?;
+                // Identical DAG nodes of opposite polarity make this case
+                // false, regardless of later choices. Encode false as 1 ≤ 0.
+                if seen.contains(&(i, !positive)) {
+                    branch.push(Row::number(1));
+                    break;
+                }
                 if !seen.insert((i, positive)) {
                     continue;
                 }

@@ -31,6 +31,8 @@ SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "exa
            "examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
+           "examples/eis/nonlinear.shiki", "examples/imported-macro/main.shiki", "examples/imported-macro/packing.shiki",
+           "examples/interop/observations.shiki", "examples/portable_async.shiki",
            "examples/bounds.shiki", "examples/neutrality.shiki",
            "examples/typestate/main.shiki", "examples/typestate/device.shiki",
            "examples/iterators.shiki",
@@ -156,6 +158,10 @@ def smoke(work, version, target):
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
     cli("check", "examples/text.shiki")
+    cli("check", "examples/eis/nonlinear.shiki")
+    cli("check", "examples/interop/observations.shiki")
+    cli("check", "examples/portable_async.shiki")
+    require(cli("run", "examples/imported-macro/main.shiki") == "40\n8\n7\n", "wrong public macro output")
     cli("check", "examples/database/main.shiki")
     cli("check", "examples/ai-services.shiki")
     cli("check", "examples/hdf5.shiki")

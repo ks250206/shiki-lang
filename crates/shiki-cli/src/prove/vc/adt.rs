@@ -322,7 +322,7 @@ impl Vc<'_> {
         let mut pending = String::from("true");
         let mut choices = vec![];
         for arm in arms {
-            let outer = self.env.clone();
+            let mut outer = self.env.clone();
             let test = self.pattern(&arm.pattern, &value, input, "true")?;
             let mut take = self.define(format!("(and {pending} {test})"), Sort::Bool);
             if let Some(g) = &arm.guard {
@@ -330,6 +330,14 @@ impl Vc<'_> {
                 take = self.define(format!("(and {take} {guard})"), Sort::Bool);
             }
             let body = self.branch(&arm.body, &take)?;
+            // Pattern binders are immutable, possibly shadowing a mutable
+            // outer name. Discard binders but keep writes to outer slots.
+            for (name, binding) in &mut outer {
+                let current = &self.env[name];
+                if current.2 {
+                    binding.0.clone_from(&current.0);
+                }
+            }
             self.env = outer;
             pending = self.define(format!("(and {pending} (not {take}))"), Sort::Bool);
             choices.push((take, body));

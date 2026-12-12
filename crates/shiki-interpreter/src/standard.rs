@@ -5,6 +5,7 @@ mod calendar;
 mod common;
 #[cfg(not(target_family = "wasm"))]
 mod crypto;
+mod eis;
 mod exact;
 mod formats;
 mod inference;
@@ -51,6 +52,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         {
             "inference"
         }
+        "Eis" if matches!(member, "impedance" | "fit") => "eis",
         "Calendar" => "calendar",
         "Raster" => "raster",
         "Safetensors" => "safetensors",
@@ -67,6 +69,17 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let floats = || Array(Box::new(F64));
     let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
     Some(match name {
+        "Eis.impedance" => (
+            vec![bytes(), floats(), F64],
+            Ty::Named(TUPLE.into(), vec![F64, F64]),
+        ),
+        "Eis.fit" => (
+            vec![bytes(), floats(), floats(), floats(), floats(), floats()],
+            Ty::Named(
+                TUPLE.into(),
+                vec![floats(), floats(), floats(), floats(), F64, Int],
+            ),
+        ),
         "Random.uniform" => (vec![Int, Int], floats()),
         "Random.integers" => (vec![Int, Int, Int, Int], Array(Box::new(Int))),
         "Random.normal" => (vec![Int, Int, F64, F64], floats()),
@@ -162,6 +175,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
             "std.crypto requires the native interpreter",
         )),
         "random" => random::call(name, args, span),
+        "eis" => eis::call(name, args, span),
         "inference" => inference::call(name, args, span),
         "binary" => binary::call(name, args, span),
         "calendar" => calendar::call(name, args, span),
