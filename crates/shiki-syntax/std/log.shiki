@@ -123,3 +123,17 @@ pub fn warn(target: String, message: String) effects { Console } {
 pub fn error(target: String, message: String) effects { Console } {
   println(format_text(record(Error, target, message, [])))
 }
+
+impl Level {
+  pub fn to_string(self: Self) -> String { level_name(self) }
+  pub fn rank(self: Self) -> Int { level_rank(self) }
+  pub fn is_enabled(self: Self, minimum: Level) -> Bool { should_log(self, minimum) }
+}
+
+impl Record {
+  pub fn with_field(self: Self, key: String, value: String) -> Self {
+    Record { level: self.level, target: self.target, message: self.message, fields: self.fields.push((key, value)) }
+  }
+  pub fn to_text(self: Self) -> String { format_text(self) }
+  pub fn to_json(self: Self) -> String { format_json(self) }
+}

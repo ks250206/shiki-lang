@@ -120,3 +120,75 @@ pub fn explicit_steps(op: Operator, u: Array[F64], k: F64, dt: F64, steps: Int) 
 pub fn crank_nicolson_steps(op: Operator, u: Array[F64], k: F64, dt: F64, steps: Int, tol: F64, max_iter: Int, pc: sp.Preconditioner) -> Result[Array[F64], String] {
   Linear.evolve(sp.parts(op.matrix), op.load, u, k, dt, steps, true, tol, max_iter, sp.preconditioner_code(pc))
 }
+
+// Named configuration structs (ADR 0067) to replace long same-type positional lists.
+// Cell counts `nx, ny, nz >= 1`; physical grid spacings `hx, hy, hz > 0` in matching length units.
+pub struct Grid3DConfig {
+  pub nx: Int,
+  pub ny: Int,
+  pub nz: Int,
+  pub hx: F64,
+  pub hy: F64,
+  pub hz: F64,
+}
+
+pub fn grid3d_with(cfg: Grid3DConfig) -> Result[Grid3D, String] {
+  grid3d(cfg.nx, cfg.ny, cfg.nz, cfg.hx, cfg.hy, cfg.hz)
+}
+
+// Explicit Euler evolution parameters: `diffusivity` (length^2 / time), `dt > 0` (time), `steps >= 0`.
+pub struct ExplicitOptions {
+  pub diffusivity: F64,
+  pub dt: F64,
+  pub steps: Int,
+}
+
+// Crank-Nicolson evolution parameters: `diffusivity` (length^2 / time), `dt > 0` (time),
+// `steps >= 0`, linear solver `tol` in (0, 1) and `max_iter` in 1..=1_000_000.
+pub struct TimeStepOptions {
+  pub diffusivity: F64,
+  pub dt: F64,
+  pub steps: Int,
+  pub tol: F64,
+  pub max_iter: Int,
+  pub preconditioner: sp.Preconditioner,
+}
+
+pub fn default_time_step_options() -> TimeStepOptions {
+  TimeStepOptions {
+    diffusivity: 1.0,
+    dt: 0.01,
+    steps: 1,
+    tol: 1.0e-10,
+    max_iter: 1000,
+    preconditioner: sp.Jacobi,
+  }
+}
+
+pub fn crank_nicolson_with(op: Operator, u: Array[F64], opts: TimeStepOptions) -> Result[Array[F64], String] {
+  crank_nicolson_steps(op, u, opts.diffusivity, opts.dt, opts.steps, opts.tol, opts.max_iter, opts.preconditioner)
+}
+
+impl Grid2D {
+  pub fn index(self: Self, x: Int, y: Int) -> Result[Int, String] { index2d(self, x, y) }
+  pub fn sample(self: Self, f: fn(F64, F64) -> F64) -> Result[Array[F64], String] { sample2d(self, f) }
+  pub fn laplacian(self: Self, faces: Array[Boundary]) -> Result[Operator, String] { laplacian2d(self, faces) }
+}
+
+impl Grid3D {
+  pub fn index(self: Self, x: Int, y: Int, z: Int) -> Result[Int, String] { index3d(self, x, y, z) }
+  pub fn sample(self: Self, f: fn(F64, F64, F64) -> F64) -> Result[Array[F64], String] { sample3d(self, f) }
+  pub fn laplacian(self: Self, faces: Array[Boundary]) -> Result[Operator, String] { laplacian3d(self, faces) }
+}
+
+impl Operator {
+  pub fn solve_poisson(self: Self, f: Array[F64], opts: sp.SolveOptions) -> Result[sp.Solution, String] {
+    poisson(self, f, opts.tol, opts.max_iter, opts.preconditioner)
+  }
+  pub fn explicit_steps_with(self: Self, u: Array[F64], opts: ExplicitOptions) -> Result[Array[F64], String] {
+    explicit_steps(self, u, opts.diffusivity, opts.dt, opts.steps)
+  }
+  pub fn crank_nicolson(self: Self, u: Array[F64], opts: TimeStepOptions) -> Result[Array[F64], String] {
+    crank_nicolson_with(self, u, opts)
+  }
+}

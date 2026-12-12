@@ -806,3 +806,25 @@ pub fn stiff_path(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initi
   }
   Ok(out)
 }
+
+// Named ODE tolerance options (ADR 0067) to prevent swapping `atol` (> 0) and `rtol` (>= 0).
+pub struct OdeOptions {
+  pub atol: F64,
+  pub rtol: F64,
+}
+
+pub fn default_ode_options() -> OdeOptions {
+  OdeOptions { atol: 1.0e-8, rtol: 1.0e-6 }
+}
+
+pub fn rk45_with(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], opts: OdeOptions) -> Result[Array[F64], String] {
+  rk45(f, a, b, initial, opts.atol, opts.rtol)
+}
+
+pub fn stiff_with(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], opts: OdeOptions) -> Result[Array[F64], String] {
+  stiff(f, a, b, initial, opts.atol, opts.rtol)
+}
+
+pub fn stiff_path_with(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initial: Array[F64], opts: OdeOptions) -> Result[Array[Array[F64]], String] {
+  stiff_path(f, times, initial, opts.atol, opts.rtol)
+}

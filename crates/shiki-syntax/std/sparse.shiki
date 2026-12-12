@@ -60,3 +60,50 @@ pub fn tridiagonal(lower: Array[F64], diagonal: Array[F64], upper: Array[F64], b
 pub fn banded(lower: Int, upper: Int, bands: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
   Linear.banded(lower, upper, bands, b)
 }
+
+// Named iterative solver options (ADR 0067): `tol` in (0, 1), `max_iter` in 1..=1_000_000.
+pub struct SolveOptions {
+  pub tol: F64,
+  pub max_iter: Int,
+  pub preconditioner: Preconditioner,
+}
+
+pub fn default_solve_options() -> SolveOptions {
+  SolveOptions { tol: 1.0e-10, max_iter: 1000, preconditioner: Jacobi }
+}
+
+pub fn cg_with(a: CSR, b: Array[F64], opts: SolveOptions) -> Result[Solution, String] {
+  cg(a, b, opts.tol, opts.max_iter, opts.preconditioner)
+}
+
+pub fn bicgstab_with(a: CSR, b: Array[F64], opts: SolveOptions) -> Result[Solution, String] {
+  bicgstab(a, b, opts.tol, opts.max_iter, opts.preconditioner)
+}
+
+// Named tridiagonal matrix bands (ADR 0067) to prevent swapping lower/diagonal/upper arrays.
+// `diagonal` has length `n >= 1`; `lower` and `upper` each have length `n - 1`.
+pub struct Tridiagonal {
+  pub lower: Array[F64],
+  pub diagonal: Array[F64],
+  pub upper: Array[F64],
+}
+
+pub fn tridiagonal_solve(mat: Tridiagonal, b: Array[F64]) -> Result[Array[F64], String] {
+  tridiagonal(mat.lower, mat.diagonal, mat.upper, b)
+}
+
+impl CSR {
+  pub fn row_count(self: Self) -> Int { self.rows }
+  pub fn col_count(self: Self) -> Int { self.cols }
+  pub fn nnz(self: Self) -> Int { self.values.len() }
+  pub fn mul_vec(self: Self, x: Array[F64]) -> Result[Array[F64], String] { mul(self, x) }
+}
+
+impl Solution {
+  pub fn is_within_tolerance(self: Self, tol: F64) -> Result[Bool, String] {
+    if !(tol.is_finite() && tol >= 0.0) {
+      return Err("tolerance must be finite and non-negative")
+    }
+    Ok(self.relative_residual <= tol)
+  }
+}

@@ -53,3 +53,11 @@ pub async fn checked(path: String, argv: Array[String]) -> Result[String, String
     Err(message) => Err(message),
   }
 }
+
+impl Command {
+  pub fn with_arg(self: Self, value: String) -> Self { arg(self, value) }
+  pub fn with_args(self: Self, values: Array[String]) -> Self { args(self, values) }
+  pub fn with_stdin(self: Self, input: String) -> Self { with_stdin(self, input) }
+  pub fn with_env(self: Self, key: String, value: String) -> Self { with_env(self, key, value) }
+  pub fn with_cwd(self: Self, dir: String) -> Self { with_cwd(self, dir) }
+}
