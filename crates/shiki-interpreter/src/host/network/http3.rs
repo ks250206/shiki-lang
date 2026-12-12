@@ -49,7 +49,7 @@ impl super::Endpoint {
         } else {
             format!("{}:{}", self.name, self.address.port())
         };
-        let request = web::outgoing(&authority, args, Some("https"))?;
+        let request = web::limited_outgoing(&authority, args, Some("https"), crate::host::LIMIT)?;
         let mut tls = self.config()?;
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut transport = TransportConfig::default();

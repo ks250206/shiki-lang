@@ -279,5 +279,6 @@ async fn main() effects { Async, Process, Console } {
 | --- | --- | --- |
 | `timeout_ms` | 10000 | 1〜600000 ミリ秒 |
 | `receive_limit` | 65536 | 1〜524288 バイト |
+| `body_limit` | なし | 1〜1048576 バイト |
 
-`receive_limit` は TCP の読み取り、HTTP 本文、WebSocket メッセージ、子プロセスの標準出力と標準エラーに個別に適用します。超過やタイムアウトは `Err` になり、子プロセスは停止して終了を待ちます。`Task.timeout` による短い期限も引き続き有効です。HTTP ヘッダーや送信データ、ファイルの上限は別です。
+`receive_limit` は TCP の読み取り、HTTP 本文、WebSocket メッセージ、子プロセスの標準出力と標準エラーに個別に適用します。超過やタイムアウトは `Err` になり、子プロセスは停止して終了を待ちます。`Task.timeout` による短い期限も引き続き有効です。HTTP ヘッダーや送信データ、ファイルの上限は別です。`body_limit` を指定すると、HTTP サーバーの受信と送信、HTTP クライアントの送信の本文はこの上限になります（[HTTP サーバー](../http-server/)）。

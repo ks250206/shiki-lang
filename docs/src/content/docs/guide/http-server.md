@@ -95,7 +95,7 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 ## 送受信の範囲
 
 - GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS を扱います。クライアントのパスは `/` から始め、フラグメントを含めません。リダイレクトは自動で追いません。
-- ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体と送信本文はそれぞれ 64 KiB までです。受信本文の上限は `receive_limit`（既定 64 KiB）です。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
+- ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体は 64 KiB までです。本文の上限はポリシーの `body_limit`（1 バイト〜1 MiB）で決まり、サーバーの受信と送信、クライアントの送信に使います。指定しない場合、サーバーの受信本文は `receive_limit`（既定 64 KiB）、送信本文は 64 KiB です。上限を超える要求は 413、送信できない大きさの応答は 500 になります。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
 - `listen` だけを指定した場合の待受はループバックに限ります。ほかの端末から接続するには [`http_clients` で接続元の範囲を指定](../concurrency/)します。サーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、処理中 64 件、受信キュー 32 件が上限です。
 
 [通信 API の対応表](../../reference/http/)・[WebSocket](../websocket/)
@@ -142,6 +142,32 @@ shiki run message.shiki --policy message.json
 別の端末から `curl http://127.0.0.1:8080/message` で読み取ると `hello` が返り、サーバーは 1 件の処理を終えて終了します。件数に `0` を指定すると待受を続けます。負の件数は受信前に拒否します。
 
 ハンドラーが `Err` を返した場合は、クライアントには本文が空の HTTP 500 を返し、待受を続けます。エラーの詳細を要求元に送りません。不正なステータスや、204 なのに本文があるなど送信できない応答も、500 に置き換えて待受を続けます。第 3 引数に件数を指定した場合は、その件数を処理し終えたときに最初のエラーを `Err` で返します。`0` を指定すると、失敗があってもサーバーを閉じるまで待受を続けます。
+
+## 複数の要求を同時に処理する
+
+`web.serve_async` は要求を 1 件ずつ処理するので、時間のかかる要求があると後から来た要求も待たされます。`web.serve_concurrent` は最大 `limit` 個のハンドラーを同時に実行します。
+
+```shiki
+import std.http
+import std.web
+
+async fn slow(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+  if req.path == "/slow" { (await Task.sleep(2000))? }
+  http.text(200, "done " + req.path)
+}
+
+async fn serve() -> Result[Unit, String] effects { Async, Network, Clock } {
+  let server = (await Http.listen("127.0.0.1:8080"))?
+  let options = web.ServeOptions { count: 0, limit: 4 }
+  await web.serve_concurrent(server, slow, options)
+}
+```
+
+`/slow` の処理中に `curl http://127.0.0.1:8080/fast` を送ると、すぐに `done /fast` が返ります。
+
+- `web.serve_options()` は既定値（`count` 0、`limit` 8）を返します。`limit` は 1〜32、`count` は 0 以上です。範囲外なら受信前に `Err` を返します。
+- 空いたハンドラーが次の要求を受け取ります。失敗の扱いは `serve_async` と同じで、500 を返して待受を続け、件数を指定した場合は最初のエラーを返します。
+- ハンドラーは同時に動くので、共有する状態は `Mutex`・`Channel`・イベントストアで扱います。ハンドラーには名前付きの `async fn` を渡します。
 
 ## パス変数とクエリを受け取る
 
