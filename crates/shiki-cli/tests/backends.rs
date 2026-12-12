@@ -193,3 +193,133 @@ fn missing_dependencies_give_an_offline_diagnostic() {
             .contains("shiki runtime fetch")
     );
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires rustc and a POSIX shell (run in CI)"]
+fn native_rebuild_checks_the_import_compiler_flags_and_actual_binary() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let exe = root.join("out");
+    let cache = root.join("cache");
+    let lib = root.join("data.shiki");
+    let wrapper = root.join("rustc");
+    let log = root.join("calls");
+    fs::write(
+        root.join("main.shiki"),
+        "import data\nfn main() effects { Console } { println(data.answer()) }",
+    )
+    .unwrap();
+    fs::write(&lib, "pub fn answer() -> Int { 41 }").unwrap();
+    // Count real compilations, not version probes or filesystem timestamps.
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+export PATH="$ORIGINAL_PATH"
+if test "$1" = "-vV"; then
+    echo "$COMPILER_TAG"
+else
+    echo compile >> calls
+fi
+exec rustc "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let build = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        cmd.current_dir(root)
+            .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
+            .env("PATH", root)
+            .env("SHIKI_BUILD_CACHE", &cache)
+            .args([
+                "build",
+                "main.shiki",
+                "--target",
+                "native",
+                "-o",
+                "out",
+                "--format",
+                "json",
+            ]);
+        cmd
+    };
+    let success = |mut cmd: Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let count = || fs::read_to_string(&log).unwrap().lines().count();
+    let first = success(build());
+    assert_eq!(success(build()), first);
+    assert_eq!(count(), 1);
+    fs::write(&lib, "pub fn answer() -> Int { 42 }").unwrap();
+    let next = success(build());
+    assert_ne!(first["sha256"], next["sha256"]);
+    assert_eq!(count(), 2);
+    assert_eq!(Command::new(&exe).output().unwrap().stdout, b"42\n");
+
+    fs::write(&exe, "changed").unwrap();
+    success(build());
+    assert_eq!(count(), 3);
+    let mut changed = build();
+    changed.env("COMPILER_TAG", "next");
+    success(changed);
+    let mut changed = build();
+    changed.env("RUSTFLAGS", "-Copt-level=1");
+    success(changed);
+    assert_eq!(count(), 5);
+    let mut bypass = build();
+    bypass.env("SHIKI_BUILD_CACHE", "off");
+    success(bypass);
+    assert_eq!(count(), 6);
+    fs::write(&lib, "pub fn answer() -> Int { true }").unwrap();
+    assert!(!build().output().unwrap().status.success());
+    assert_eq!(count(), 6);
+    fs::write(&lib, "pub fn answer() -> Int { 42 }").unwrap();
+    fs::rename(&exe, root.join("saved")).unwrap();
+    symlink("saved", &exe).unwrap();
+    assert!(!build().output().unwrap().status.success());
+}
+
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn concurrent_native_builds_publish_complete_records_and_executables() {
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("index");
+    let source = dir.path().join("input.shiki");
+    fs::write(&source, "fn main() effects { Console } { println(17) }").unwrap();
+    let build = |i: usize| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        cmd.env("SHIKI_BUILD_CACHE", &cache)
+            .arg("build")
+            .arg(&source)
+            .args(["--target", "native", "-o"])
+            .arg(dir.path().join(format!("out{i}.exe")));
+        cmd
+    };
+    std::thread::scope(|s| {
+        for i in 0..3 {
+            let mut cmd = build(i);
+            s.spawn(move || assert!(cmd.output().unwrap().status.success()));
+        }
+    });
+    let mut files = fs::read_dir(cache.join("native-v1")).unwrap();
+    let record = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    assert_eq!(fs::read(&record).unwrap().len(), 96);
+    fs::write(&record, b"truncated").unwrap();
+    assert!(build(0).output().unwrap().status.success());
+    assert_eq!(fs::read(&record).unwrap().len(), 96);
+    for i in 0..3 {
+        let out = Command::new(dir.path().join(format!("out{i}.exe")))
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, b"17\n");
+    }
+}
