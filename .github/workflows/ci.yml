@@ -1,11 +1,46 @@
 name: Shiki
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: shiki-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+      - run: python3 -B scripts/test_ci_scope.py
+      - id: scope
+        run: python3 scripts/ci_scope.py >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo +stable test --workspace --locked --release
+
   rust:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -14,10 +49,13 @@ jobs:
         with:
           node-version: 24
       - run: rustup target add wasm32-wasip1 --toolchain stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo +stable test --workspace --locked
-      - run: cargo +stable test --workspace --locked --release
       - run: sudo apt-get update -qq && sudo apt-get install -y z3
       - run: cargo +stable test --locked --test proof -- --ignored
       - run: cargo +stable run --locked -- prove examples/verified.shiki
@@ -45,6 +83,8 @@ jobs:
           if-no-files-found: error
 
   candidate:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +101,10 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -105,19 +149,41 @@ jobs:
           name: shiki-cli-${{ matrix.target }}
           path: target/candidate
           if-no-files-found: error
-      - if: runner.os != 'Linux'
-        run: cargo check --locked --features gpu
+
+  gpu-check:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --locked --features gpu
 
   gpu:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --features gpu --test science -- --include-ignored
       - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 
   core:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -148,7 +214,11 @@ jobs:
           if-no-files-found: error
 
   guide:
-    needs: [editor, candidate, audit]
+    needs: [scope, editor, candidate, audit]
+    if: >-
+      !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
+      && needs.audit.result == 'success'
+      && (needs.candidate.result == 'success' || needs.scope.outputs.docs_only == 'true')
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
@@ -162,9 +232,21 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: docs/package-lock.json
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup target add wasm32-wasip1
+      - name: Check guide examples and the README feature table
+        if: needs.scope.outputs.docs_only == 'true'
+        working-directory: .
+        run: |
+          cargo test --locked -p shiki-interpreter --test guide
+          python3 scripts/update_readme.py
+          git diff --exit-code README.md
       - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.scope.outputs.docs_only != 'true'
         with:
           name: shiki-conformance
           path: docs/public
@@ -173,6 +255,7 @@ jobs:
           name: shiki-audit
           path: docs/public
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.scope.outputs.docs_only != 'true'
         with:
           pattern: shiki-cli-*
           merge-multiple: true
@@ -184,6 +267,9 @@ jobs:
           name: shiki-vscode
           path: docs/dist
       - run: node --test scripts/links.test.mjs
+        if: needs.scope.outputs.docs_only != 'true'
+      - run: node --test --test-name-pattern="Pages links" scripts/links.test.mjs
+        if: needs.scope.outputs.docs_only == 'true'
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
@@ -191,7 +277,7 @@ jobs:
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [rust, core, guide, gpu]
+    needs: [rust, release, core, guide, gpu, gpu-check]
     runs-on: ubuntu-latest
     permissions:
       pages: write
