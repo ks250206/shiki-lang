@@ -28,3 +28,18 @@ pub fn sample[T](seed: Int, values: Array[T], count: Int) -> Result[Array[T], St
 pub fn shuffle[T](seed: Int, values: Array[T]) -> Result[Array[T], String] {
   sample(seed, values, values.len())
 }
+
+// Named inclusive integer range [low, high] (ADR 0067) to avoid swapping 4 Int arguments.
+pub struct IntRange {
+  pub low: Int,
+  pub high: Int,
+  invariant low <= high
+}
+
+pub fn int_range(low: Int, high: Int) -> Result[IntRange, String] {
+  IntRange.try_from(low, high)
+}
+
+pub fn integers_in(seed: Int, count: Int, range: IntRange) -> Result[Array[Int], String] {
+  integers(seed, count, range.low, range.high)
+}

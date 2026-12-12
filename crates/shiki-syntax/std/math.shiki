@@ -383,3 +383,18 @@ pub fn logspace(start_exp: F64, stop_exp: F64, count: Int) -> Result[Array[F64],
   }
   Ok(out)
 }
+
+// Named tolerance options (ADR 0067) to prevent swapping rel_tol and abs_tol.
+pub struct CloseOptions {
+  pub rel_tol: F64,
+  pub abs_tol: F64,
+  invariant rel_tol.is_finite() && rel_tol >= 0.0 && abs_tol.is_finite() && abs_tol >= 0.0
+}
+
+pub fn default_close_options() -> Result[CloseOptions, String] {
+  CloseOptions.try_from(1.0e-9, 0.0)
+}
+
+pub fn is_close_with(a: F64, b: F64, opts: CloseOptions) -> Result[Bool, String] {
+  is_close(a, b, opts.rel_tol, opts.abs_tol)
+}

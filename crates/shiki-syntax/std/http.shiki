@@ -337,3 +337,40 @@ pub fn status_text(status: Int) -> String {
   if status == 503 { return "Service Unavailable" }
   "Unknown"
 }
+
+pub struct CorsOptions {
+  pub allow_origin: String,
+  pub allow_methods: String,
+  pub allow_headers: String,
+}
+
+pub fn default_cors_options() -> CorsOptions {
+  CorsOptions {
+    allow_origin: "*",
+    allow_methods: "GET, POST, PUT, DELETE, OPTIONS",
+    allow_headers: "content-type, authorization",
+  }
+}
+
+impl Request {
+  pub fn header(self: Self, name: String) -> Option[String] { header(self.headers, name) }
+  pub fn header_values(self: Self, name: String) -> Array[String] { header_values(self.headers, name) }
+  pub fn query(self: Self) -> Result[Array[(String, String)], String] { query(self) }
+  pub fn cookies(self: Self) -> Result[Array[(String, String)], String] { cookies(self) }
+  pub fn json_body(self: Self) -> Result[String, String] { json_body(self) }
+  pub fn form(self: Self, limit: Int) -> Result[Array[Part], String] { form(self, limit) }
+  pub fn with_header(self: Self, name: String, value: String) -> Self { with_request_header(self, name, value) }
+  pub fn with_body(self: Self, body: Array[Int]) -> Self { with_body(self, body) }
+  pub fn with_text_body(self: Self, value: String) -> Result[Self, String] { with_text_body(self, value) }
+  pub fn with_json_body(self: Self, encoded: String) -> Result[Self, String] { with_json_body(self, encoded) }
+}
+
+impl Response {
+  pub fn header(self: Self, name: String) -> Option[String] { header(self.headers, name) }
+  pub fn header_values(self: Self, name: String) -> Array[String] { header_values(self.headers, name) }
+  pub fn is_success(self: Self) -> Bool { self.status >= 200 && self.status < 300 }
+  pub fn with_header(self: Self, name: String, value: String) -> Self { with_header(self, name, value) }
+  pub fn set_cookie(self: Self, name: String, value: String, max_age: Int) -> Result[Self, String] { set_cookie(self, name, value, max_age) }
+  pub fn set_cookie_with(self: Self, name: String, value: String, opts: CookieOptions) -> Result[Self, String] { set_cookie_with(self, name, value, opts) }
+  pub fn with_cors_options(self: Self, opts: CorsOptions) -> Self { with_cors(self, opts.allow_origin, opts.allow_methods, opts.allow_headers) }
+}

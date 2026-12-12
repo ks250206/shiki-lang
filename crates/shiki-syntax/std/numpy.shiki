@@ -333,3 +333,30 @@ pub fn least_squares(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   shape[0] = a.shape[1]
   array(x, shape)
 }
+
+// Named slice specification (ADR 0067) to avoid swapping 4 consecutive Int arguments.
+pub struct SliceRange {
+  pub axis: Int,
+  pub start: Int,
+  pub stop: Int,
+  pub step: Int,
+  invariant axis >= 0 && step > 0
+}
+
+pub fn slice_range(axis: Int, start: Int, stop: Int, step: Int) -> Result[SliceRange, String] {
+  SliceRange.try_from(axis, start, stop, step)
+}
+
+impl NDArray {
+  pub fn ndim(self: Self) -> Int { self.shape.len() }
+  pub fn len(self: Self) -> Int { self.size }
+  pub fn is_contiguous(self: Self) -> Bool { contiguous(self) }
+  pub fn to_values(self: Self) -> Array[F64] { values(self) }
+  pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] { at(self, index) }
+  pub fn reshape(self: Self, shape: Array[Int]) -> Result[Self, String] { reshape(self, shape) }
+  pub fn permute(self: Self, axes: Array[Int]) -> Result[Self, String] { permute(self, axes) }
+  pub fn transpose(self: Self) -> Result[Self, String] { transpose(self) }
+  pub fn slice_range(self: Self, range: SliceRange) -> Result[Self, String] { slice(self, range.axis, range.start, range.stop, range.step) }
+  pub fn broadcast_to(self: Self, shape: Array[Int]) -> Result[Self, String] { broadcast_to(self, shape) }
+  pub fn map(self: Self, f: fn(F64) -> F64) -> Result[Self, String] { map(self, f) }
+}

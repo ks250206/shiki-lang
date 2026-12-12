@@ -149,3 +149,66 @@ fn main() effects { Console } { println(run()) }
         assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":42})\n");
     }
 }
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_adr0067_conformance_agrees() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.url
+import std.uuid
+import std.time
+import std.serde
+import std.graph
+import std.http
+import std.log
+import std.math
+import std.random
+import std.stats
+import std.data
+
+fn run() -> Result[String, String] {
+  let u = url.parse("https://example.com/a?x=1")?
+  assert u.origin() == "https://example.com"
+  let id = uuid.parse("550e8400-e29b-41d4-a716-446655440000")?
+  assert id.to_string() == "550e8400-e29b-41d4-a716-446655440000"
+  let d = time.from_ymd(2024, 1, 31)?.add_months(1)?
+  assert d.to_string() == "2024-02-29"
+  let doc = serde.from_json("{\"k\":7}")?
+  assert doc.get("k").unwrap().as_int() == Some(7)
+  let g = graph.directed(2)?.add_edge(0, 1, 3.0)?
+  assert g.dijkstra(0)?.distance(1)? == Some(3.0)
+  let resp = http.text(200, "ok")?.with_cors_options(http.default_cors_options())
+  assert resp.is_success() && resp.header("access-control-allow-origin") == Some("*")
+  let rec = log.record(log.Info, "svc", "hi", []).with_field("k", "v")
+  assert rec.to_json().contains("\"k\":\"v\"")
+  assert math.is_close_with(1.0, 1.0 + 1e-12, math.default_close_options()?)?
+  let dice = random.integers_in(7, 3, random.int_range(1, 6)?)?
+  assert dice.len() == 3
+  let reg = stats.linregress([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])?
+  assert (reg.predict(4.0)? - 8.0).abs() < 1e-9
+  let df = data.from_csv("k,v\na,1\nb,2\n")?
+  assert df.row_count() == 2
+  Ok(d.to_string() + " " + doc.to_json())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":7})\n");
+    }
+}

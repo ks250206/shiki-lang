@@ -365,3 +365,21 @@ pub fn linregress(x: Array[F64], y: Array[F64]) -> Result[Regression, String] {
       p_value: p,
     })
 }
+
+impl Test {
+  pub fn is_significant(self: Self, alpha: F64) -> Result[Bool, String] {
+    if !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0) {
+      return Err("alpha must be finite and in (0, 1)")
+    }
+    Ok(self.p_value < alpha)
+  }
+}
+
+impl Regression {
+  pub fn predict(self: Self, x: F64) -> Result[F64, String] {
+    if !x.is_finite() { return Err("non-finite x") }
+    let y = self.slope * x + self.intercept
+    if !y.is_finite() { return Err("non-finite prediction") }
+    Ok(y)
+  }
+}

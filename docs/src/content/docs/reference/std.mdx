@@ -39,23 +39,21 @@ Ok(e5bc8f)
 
 ## 関数とメソッドを見分ける
 
-宣言の先頭に `self: Self` があるメソッドは `value.method(...)` と呼びます。
-モジュール関数の `image.resize(img, 4, 2)` は、画像を第1引数に取るので
-[`img |> image.resize(4, 2)`](../../guide/expressions/) とも書けます。
-パイプは左の値を先頭に渡します。`random.shuffle(seed, values)` のようにシードが先頭に来る関数では、配列は第2引数です。
+[標準 API の設計規約（ADR 0067）](https://github.com/ks250206/shiki-lang/blob/main/specification/0067-stdlib-api.md)に沿い、値の構築・復元はモジュール関数、値に固有の操作は `impl` メソッド、同じ型の引数が続く設定は名前付きフィールドの構造体（`CropRect`、`PeakOptions`、`OdeOptions`、`SolveOptions`、`CorsOptions` など）で提供します。
 
-次の例では、各段の `?` で失敗を呼び出し元に返します。最後に、幅が 0 のときは `Err` になることを確かめます。
+宣言の先頭に `self: Self` があるメソッドは `value.method(...)` と呼びます。既存のモジュール関数（`image.resize(img, 4, 2)` や `img |> image.resize(4, 2)` のパイプ形式）も互換性のため引き続き使えます。パイプは左の値を先頭に渡すため、`random.shuffle(seed, values)` のようにシードが先頭に来る関数では配列が第2引数です。
+
+次の例では、メソッド連鎖と名前付き構造体 `image.crop_rect` を使い、各段の `?` で失敗を呼び出し元に返します。最後に、幅が 0 のときは `Err` になることを確かめます。
 
 ```shiki
 import std.image
 
 fn main() -> Result[Unit, String] effects { Console } {
-  let img = image.rgb(1, 1, [255, 0, 0])?
-  let small = (img
-    |> image.gray()?
-    |> image.resize(4, 2)?)
+  let img = image.rgb(2, 2, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])?
+  let rect = image.crop_rect(0, 0, 2, 1)?
+  let small = img.to_gray()?.crop_rect(rect)?.resize(4, 2)?
   println((small.width, small.height))
-  assert image.resize(img, 0, 2).is_err()
+  assert img.resize(0, 2).is_err()
   Ok(())
 }
 ```
@@ -64,7 +62,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 (4, 2)
 ```
 
-自分の型で使う場合は[トレイトとメソッド](../../next/traits/)を、標準ライブラリに API を追加する場合は[標準 API の設計規約](https://github.com/ks250206/shiki-lang/blob/main/specification/0067-stdlib-api.md)を参照してください。
+自分の型でメソッドを定義する場合は[トレイトとメソッド](../../next/traits/)を、標準ライブラリに API を追加する場合は[標準 API の設計規約](https://github.com/ks250206/shiki-lang/blob/main/specification/0067-stdlib-api.md)を参照してください。
 
 ## 入出力と実行環境
 

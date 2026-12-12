@@ -372,3 +372,42 @@ pub fn stringify_jsonl(values: Array[Value]) -> String {
   }
   lines.join("\n")
 }
+
+pub fn from_json(text: String) -> Result[Value, String] {
+  parse_json(text)
+}
+
+impl Value {
+  pub fn to_json(self: Self) -> String { stringify_json(self) }
+  pub fn to_pretty_json(self: Self, indent: Int) -> Result[String, String] { pretty_json(self, indent) }
+  pub fn get(self: Self, key: String) -> Option[Value] { get_field(self, key) }
+  pub fn get_path(self: Self, pointer: String) -> Result[Option[Value], String] { get_path(self, pointer) }
+
+  pub fn is_null(self: Self) -> Bool {
+    match self { Null => true, _ => false }
+  }
+
+  pub fn as_bool(self: Self) -> Option[Bool] {
+    match self { Bool(b) => Some(b), _ => None }
+  }
+
+  pub fn as_int(self: Self) -> Option[Int] {
+    match self { Int(n) => Some(n), _ => None }
+  }
+
+  pub fn as_f64(self: Self) -> Option[F64] {
+    match self { Float(x) => Some(x), Int(n) => Some(n.to_f64()), _ => None }
+  }
+
+  pub fn as_string(self: Self) -> Option[String] {
+    match self { Text(s) => Some(s), _ => None }
+  }
+
+  pub fn as_array(self: Self) -> Option[Array[Value]] {
+    match self { List(xs) => Some(xs), _ => None }
+  }
+
+  pub fn as_object(self: Self) -> Option[Array[(String, Value)]] {
+    match self { Object(es) => Some(es), _ => None }
+  }
+}

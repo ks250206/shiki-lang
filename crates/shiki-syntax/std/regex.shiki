@@ -65,3 +65,8 @@ pub fn captures_all(pattern: String, text: String) -> Result[Array[Array[Option[
 pub fn split(pattern: String, text: String) -> Result[Array[String], String] {
   Regex.split(pattern, text)
 }
+
+impl Match {
+  pub fn len(self: Self) -> Int { self.end - self.start }
+  pub fn is_empty(self: Self) -> Bool { self.start == self.end }
+}

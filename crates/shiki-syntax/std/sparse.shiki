@@ -60,3 +60,36 @@ pub fn tridiagonal(lower: Array[F64], diagonal: Array[F64], upper: Array[F64], b
 pub fn banded(lower: Int, upper: Int, bands: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
   Linear.banded(lower, upper, bands, b)
 }
+
+// Named iterative solver options (ADR 0067).
+pub struct SolveOptions {
+  pub tol: F64,
+  pub max_iter: Int,
+  pub preconditioner: Preconditioner,
+  invariant tol.is_finite() && tol > 0.0 && max_iter >= 1
+}
+
+pub fn default_solve_options() -> Result[SolveOptions, String] {
+  SolveOptions.try_from(1.0e-10, 1000, Jacobi)
+}
+
+pub fn cg_with(a: CSR, b: Array[F64], opts: SolveOptions) -> Result[Solution, String] {
+  cg(a, b, opts.tol, opts.max_iter, opts.preconditioner)
+}
+
+pub fn bicgstab_with(a: CSR, b: Array[F64], opts: SolveOptions) -> Result[Solution, String] {
+  bicgstab(a, b, opts.tol, opts.max_iter, opts.preconditioner)
+}
+
+impl CSR {
+  pub fn row_count(self: Self) -> Int { self.rows }
+  pub fn col_count(self: Self) -> Int { self.cols }
+  pub fn nnz(self: Self) -> Int { self.values.len() }
+  pub fn mul_vec(self: Self, x: Array[F64]) -> Result[Array[F64], String] { mul(self, x) }
+}
+
+impl Solution {
+  pub fn is_within_tolerance(self: Self, tol: F64) -> Bool {
+    tol.is_finite() && tol >= 0.0 && self.relative_residual <= tol
+  }
+}

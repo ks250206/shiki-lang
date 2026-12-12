@@ -233,3 +233,11 @@ pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
     fragment: fragment,
   })
 }
+
+impl Url {
+  pub fn origin(self: Self) -> String { origin(self) }
+  pub fn to_string(self: Self) -> String { format(self) }
+  pub fn query_params(self: Self) -> Result[Array[(String, String)], String] { query_params(self) }
+  pub fn with_query(self: Self, fields: Array[(String, String)]) -> Result[Self, String] { with_query(self, fields) }
+  pub fn resolve(self: Self, relative: String) -> Result[Self, String] { resolve(self, relative) }
+}

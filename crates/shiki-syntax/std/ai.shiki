@@ -331,3 +331,46 @@ pub fn generate_sampled(m: Transformer, prompt: String, count: Int, temperature:
   }
   decode(tokens, result)
 }
+
+// Named sampling options (ADR 0067) to replace repeated positional parameters.
+pub struct SampleOptions {
+  pub temperature: F64,
+  pub top_k: Int,
+  pub seed: Int,
+  invariant temperature.is_finite() && temperature > 0.0 && top_k >= 1
+}
+
+pub fn default_sample_options(seed: Int) -> Result[SampleOptions, String] {
+  SampleOptions.try_from(1.0, 40, seed)
+}
+
+pub fn sample_with(scores: Array[F64], opts: SampleOptions) -> Result[Int, String] {
+  sample(scores, opts.temperature, opts.top_k, opts.seed)
+}
+
+impl Tokenizer {
+  pub fn vocab_size(self: Self) -> Int { self.vocab.len() }
+  pub fn encode(self: Self, text: String) -> Result[Array[Int], String] { encode(self, text) }
+  pub fn decode(self: Self, ids: Array[Int]) -> Result[String, String] { decode(self, ids) }
+}
+
+impl Model {
+  pub fn logits(self: Self, ids: Array[Int]) -> Result[Array[F64], String] { logits(self, ids) }
+  pub fn infer(self: Self, ids: Array[Int]) -> Result[Int, String] { infer(self, ids) }
+  pub fn generate(self: Self, prompt: String, count: Int) -> Result[String, String] { generate(self, prompt, count) }
+  pub fn quantize(self: Self) -> Result[QuantizedModel, String] { quantize(self) }
+}
+
+impl QuantizedModel {
+  pub fn packed_bytes(self: Self) -> Int { packed_bytes(self) }
+  pub fn logits(self: Self, ids: Array[Int]) -> Result[Array[F64], String] { quantized_logits(self, ids) }
+  pub fn infer(self: Self, ids: Array[Int]) -> Result[Int, String] { infer_quantized(self, ids) }
+  pub fn generate(self: Self, prompt: String, count: Int) -> Result[String, String] { generate_quantized(self, prompt, count) }
+}
+
+impl Transformer {
+  pub fn logits(self: Self, ids: Array[Int]) -> Result[Array[F64], String] { transformer_logits(self, ids) }
+  pub fn generate_sampled(self: Self, prompt: String, count: Int, opts: SampleOptions) -> Result[String, String] {
+    generate_sampled(self, prompt, count, opts.temperature, opts.top_k, opts.seed)
+  }
+}

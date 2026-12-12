@@ -79,6 +79,8 @@ fn main() -> Result[Unit, String] effects { Console } {
 7.52
 ```
 
+同型の数値引数が並ぶ `savitzky_golay` と `find_peaks` には、ADR 0067 に沿った名前付き設定構造体を使う `sig.savitzky_golay_with(corrected, sig.SavitzkyGolayOptions.try_from(9, 3, 0, 0.1)?)?` と `sig.find_peaks_with(smoothed, sig.PeakOptions.try_from(1.0, 10.0, 2.0)?)?` も用意しています。
+
 ピーク位置は 0 秒、幅は約 2.36 秒、測定区間全体の積分は約 7.52 mC です。複数のピークから 1 つの面積を求める場合は、対象の区間を切り出してから[台形積分](../numerics/)に渡します。
 
 ### ベースラインを決める

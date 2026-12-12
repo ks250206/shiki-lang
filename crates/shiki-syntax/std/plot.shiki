@@ -452,3 +452,24 @@ pub fn publication(title: String, style: Style, panels: Array[Tile]) -> Result[S
 pub fn to_svg(figure_json: String) -> Result[String, String] {
   Plot.to_svg(figure_json)
 }
+
+impl Style {
+  pub fn with_layout(self: Self, palette: Array[String], legend: String, inward: Bool, minor: Int) -> Self {
+    layout(self, palette, legend, inward, minor)
+  }
+}
+
+impl Series {
+  pub fn to_trace(self: Self) -> Trace { trace(self) }
+  pub fn with_error_bars(self: Self, lower: Array[F64], upper: Array[F64]) -> Trace { error_bars(self, lower, upper) }
+  pub fn with_band(self: Self, lower: Array[F64], upper: Array[F64]) -> Trace { band(self, lower, upper) }
+}
+
+impl Trace {
+  pub fn with_stroke(self: Self, width_pt: F64, marker: String, dash: String) -> Self { stroke(self, width_pt, marker, dash) }
+  pub fn as_secondary(self: Self) -> Self { secondary(self) }
+}
+
+impl Axes {
+  pub fn to_tile(self: Self) -> Tile { tile(self) }
+}

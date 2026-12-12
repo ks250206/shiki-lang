@@ -400,3 +400,73 @@ pub fn infer_onnx(model: Onnx, x: Batch) -> Result[Batch, String] {
   }
   apply(model.input, model.codes, model.weights, model.limit, x)
 }
+
+// Named configuration structs (ADR 0067) to replace consecutive same-type parameters.
+pub struct AdamOptions {
+  pub beta1: F64,
+  pub beta2: F64,
+  pub epsilon: F64,
+  pub weight_decay: F64,
+  invariant beta1.is_finite() && beta1 >= 0.0 && beta1 < 1.0 && beta2.is_finite() && beta2 >= 0.0 && beta2 < 1.0 && epsilon.is_finite() && epsilon > 0.0 && weight_decay.is_finite() && weight_decay >= 0.0
+}
+
+pub fn default_adam_options() -> Result[AdamOptions, String] {
+  AdamOptions.try_from(0.9, 0.999, 1.0e-8, 0.0)
+}
+
+pub fn adam_options(p: Array[F64], opts: AdamOptions) -> Result[Adam, String] {
+  adamw(p, opts.beta1, opts.beta2, opts.epsilon, opts.weight_decay)
+}
+
+pub struct Conv2dOptions {
+  pub kernel: Int,
+  pub stride: Int,
+  pub padding: Int,
+  invariant kernel >= 1 && stride >= 1 && padding >= 0
+}
+
+pub fn conv2d_with(x: Batch, weights: Array[F64], bias: Array[F64], opts: Conv2dOptions) -> Result[Batch, String] {
+  conv2d(x, weights, bias, opts.kernel, opts.stride, opts.padding)
+}
+
+pub struct FitOptions {
+  pub batch_size: Int,
+  pub epochs: Int,
+  pub seed: Int,
+  pub rate: F64,
+  invariant batch_size >= 1 && epochs >= 1 && rate.is_finite() && rate > 0.0
+}
+
+pub fn default_fit_options(seed: Int) -> Result[FitOptions, String] {
+  FitOptions.try_from(16, 10, seed, 0.01)
+}
+
+impl Adam {
+  pub fn step(self: Self, g: Array[F64], rate: F64) -> Result[Self, String] { step(self, g, rate) }
+}
+
+impl Batch {
+  pub fn flatten(self: Self) -> Result[Self, String] { flatten(self) }
+  pub fn relu(self: Self) -> Result[Self, String] { relu(self) }
+  pub fn sigmoid(self: Self) -> Result[Self, String] { sigmoid(self) }
+  pub fn tanh(self: Self) -> Result[Self, String] { tanh(self) }
+  pub fn softmax(self: Self) -> Result[Self, String] { softmax(self) }
+  pub fn max_pool2d(self: Self, window: Int, stride: Int) -> Result[Self, String] { max_pool2d(self, window, stride) }
+  pub fn avg_pool2d(self: Self, window: Int, stride: Int) -> Result[Self, String] { avg_pool2d(self, window, stride) }
+}
+
+impl Model {
+  pub fn forward(self: Self, x: Batch) -> Result[Batch, String] { forward(self, x) }
+  pub fn backward(self: Self, x: Batch, labels: Array[Int]) -> Result[Gradients, String] { backward(self, x, labels) }
+  pub fn train_with(self: Self, training: Dataset, validation: Dataset, opts: FitOptions) -> Result[Training, String] {
+    train(self, training, validation, opts.batch_size, opts.epochs, opts.seed, opts.rate)
+  }
+}
+
+impl Dataset {
+  pub fn select(self: Self, indices: Array[Int]) -> Result[Self, String] { select(self, indices) }
+}
+
+impl Onnx {
+  pub fn infer(self: Self, x: Batch) -> Result[Batch, String] { infer_onnx(self, x) }
+}

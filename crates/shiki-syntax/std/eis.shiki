@@ -250,3 +250,13 @@ pub fn fit(initial: Circuit, rows: Array[Row], weighting: Weighting) -> Result[E
       iterations: count,
     })
 }
+
+impl Circuit {
+  pub fn impedance(self: Self, frequency: Quantity[F64, Hz]) -> Result[Complex[Quantity[F64, Ohm]], String] {
+    impedance(self, frequency)
+  }
+
+  pub fn fit(self: Self, rows: Array[Row], weighting: Weighting) -> Result[Estimate, String] {
+    fit(self, rows, weighting)
+  }
+}

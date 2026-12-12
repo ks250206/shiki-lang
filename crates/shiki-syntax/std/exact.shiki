@@ -29,6 +29,10 @@ impl BigInt {
     self.canonical
   }
 
+  pub fn to_string(self: Self) -> String {
+    self.canonical
+  }
+
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
     BigInt.compare(self.canonical, other.canonical)
   }
@@ -64,6 +68,10 @@ pub fn rational(text: String) -> Result[Rational, String] {
 
 impl Rational {
   pub fn format(self: Self) -> String {
+    self.canonical
+  }
+
+  pub fn to_string(self: Self) -> String {
     self.canonical
   }
 
@@ -109,6 +117,10 @@ pub fn bigfloat(text: String, bits: Int, rounding: Rounding) -> Result[BigFloat,
 
 impl BigFloat {
   pub fn format(self: Self) -> String {
+    self.canonical
+  }
+
+  pub fn to_string(self: Self) -> String {
     self.canonical
   }
 
@@ -162,6 +174,10 @@ impl Decimal {
     self.canonical
   }
 
+  pub fn to_string(self: Self) -> String {
+    self.canonical
+  }
+
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
     Decimal.compare(self.canonical, other.canonical)
   }
@@ -209,6 +225,14 @@ impl Interval {
 
   pub fn upper(self: Self) -> F64 {
     self.high
+  }
+
+  pub fn width(self: Self) -> F64 {
+    self.high - self.low
+  }
+
+  pub fn midpoint(self: Self) -> F64 {
+    0.5 * (self.low + self.high)
   }
 
   pub fn contains(self: Self, x: F64) -> Bool {
