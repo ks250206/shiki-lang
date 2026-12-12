@@ -112,6 +112,19 @@ with copy("bad-value.h5") as f:
 with copy("bad-type.h5") as f:
     del f["values"]
     f["values"] = [0, 1]
+with copy("bad-precision.h5") as f:
+    del f["valid"]
+    t = h5py.h5t.STD_U8LE.copy()
+    t.set_precision(1)
+    h5py.h5d.create(f.id, b"valid", t, h5py.h5s.create_simple((2,)))
+    f["valid"][:] = [0, 1]
+with copy("bad-period.h5") as f:
+    import numpy as np
+    del f.attrs["period_ms"]
+    t = h5py.h5t.STD_I64LE.copy()
+    t.set_precision(48)
+    a = h5py.h5a.create(f.id, b"period_ms", t, h5py.h5s.create(h5py.h5s.SCALAR))
+    a.write(np.array(20, dtype="<i8"))
 with copy("bad-shape.h5") as f:
     del f["values"]
     f["values"] = [0.0]
@@ -142,6 +155,8 @@ with copy("external.h5") as f:
         "bad-value.h5",
         "bad-type.h5",
         "bad-shape.h5",
+        "bad-precision.h5",
+        "bad-period.h5",
         "external.h5",
         "signal.json",
     ] {

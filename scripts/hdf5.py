@@ -20,6 +20,8 @@ import numpy as np
 
 FILE_LIMIT = 4 * 1024 * 1024
 PIPE_LIMIT = 65536
+# NumPy reports the storage width even for a custom, lower-precision type.
+FILE_TYPES = {"<i8": h5py.h5t.STD_I64LE, "<f8": h5py.h5t.IEEE_F64LE, "u1": h5py.h5t.STD_U8LE}
 DATASETS = {"timestamps_ms": "<i8", "values": "<f8", "valid": "u1"}
 ATTRS = {"shiki_signal": "<i8", "period_ms": "<i8", "gain": "<f8", "offset": "<f8"}
 
@@ -117,7 +119,8 @@ def read(source):
                 "expected Shiki signal schema")
         for name, dtype in ATTRS.items():
             attr = f.attrs.get_id(name)
-            require(attr.shape == () and attr.dtype == np.dtype(dtype)
+            require(attr.shape == () and attr.get_type() == FILE_TYPES[dtype]
+                    and attr.dtype == np.dtype(dtype)
                     and not attr.dtype.metadata, "invalid numeric attribute")
         unit = f.attrs.get_id("unit")
         encoding = h5py.check_string_dtype(unit.dtype)
@@ -131,7 +134,8 @@ def read(source):
                     "expected a hard link")
             data = f[name]
             require(isinstance(data, h5py.Dataset) and data.ndim == 1
-                    and 1 <= len(data) <= 65536 and data.dtype == np.dtype(dtype)
+                    and 1 <= len(data) <= 65536 and data.id.get_type() == FILE_TYPES[dtype]
+                    and data.dtype == np.dtype(dtype)
                     and not data.dtype.metadata, "invalid signal dataset")
             layout = data.id.get_create_plist()
             require(layout.get_layout() == h5py.h5d.CONTIGUOUS
