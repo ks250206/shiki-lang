@@ -127,8 +127,8 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | ループバック HTTP/1.1・HTTP/2、TLS 終端、ルーター、ミドルウェア、接続再利用、WebSocket・DNS・TCP | 証明書・接続先の権限・時間切れからの復帰を検査 |
 | [汎用ライブラリ](crates/shiki-interpreter/tests/crypto.rs) | `supported` | 正規表現・UUID・バイト列・環境変数・標本抽出・OS 乱数・標準インタプリタの暗号処理 | 既知の値・入力上限・権限拒否を検査 |
 | [高精度数値計算](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 サイズ上限付き多倍長整数・有理数・十進数・外向き丸めの F64 区間 | 負の中間値の丸め・非正規数の包含・ゼロを含む区間の除算を検査 |
-| [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.27 CPU 上の F64 配列・ブロードキャスト・ストライド付き読み取り専用ビュー | 形状変更・負のステップ・不正な形状の組を検査 |
-| [表形式のデータ](crates/shiki-cli/tests/data_science.rs) | `supported` | v1.28 欠損付き Series・即時評価の DataFrame・許可した PyArrow プロセスでの IPC と Parquet | 欠損を含む Arrow と Parquet の実ファイルを往復 |
+| [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | CPU の F64 配列・ストライド付きビュー・ブロードキャスト・除算・行列積・単項演算・軸別集計 | 形状変更・負のステップ・不正な形状の組を検査 |
+| [表形式のデータ](crates/shiki-cli/tests/data_science.rs) | `supported` | 欠損付き Series・安定ソート・列編集・グループ集計・内部結合と左外部結合・PyArrow IPC と Parquet | 欠損を含む Arrow と Parquet の実ファイルを往復 |
 | [Python・Rust 連携](crates/shiki-cli/tests/interop.rs) | `supported` | v1.29 バインディング生成と固定形状 F32・F64 の CPU DLPack | NumPy・Rust で配置・寿命・要素型を検査 |
 | [AI 推論](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.30 最長一致のトークン化・Safetensors・単一ヘッドの因果 Attention・CPU 推論 | 注意重み・推論結果・不正なモデルの拒否を検査 |
 | [厳格な検証](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 純粋な部分言語の strict・Z3 証明書の再検査・行列の証明・IEEE 754 倍精度 | 反例・軸の置換・証明書の改変を検査 |

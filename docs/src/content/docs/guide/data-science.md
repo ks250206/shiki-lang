@@ -36,6 +36,33 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 `np.at(y, [1, 0])?` は 12、`np.values(y)` は行優先の `[13, 26, 12, 25, 11, 24]` です。`np.reshape(y, [6])?` で 1 次元にできます。要素数の変更や範囲外の添字は `Err` になります。`std.numpy` は実行時に形状を検査する CPU 用の F64 配列です。最大 16 軸、65,536 要素です。固定形状と微分を使う場合は [Tensor と勾配](../tensor-grad/) も参照してください。
 
+### 行列積と軸ごとの集計
+
+```shiki
+import std.numpy as np
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let a = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])?
+  let r = np.slice(a, 1, 2, -1, -1)?
+  let w = np.array([2.0, 0.0, 1.0], [3])?
+  println(np.values(np.matmul(r, w)?))
+  println(np.values(np.mean(r, Some(1))?))
+  println(np.at(np.argmax(r, None)?, [])?)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[7, 16]
+[2, 5]
+3
+```
+
+- `matmul` はベクトル同士ならスカラー、行列とベクトルならベクトル、行列同士なら行列を返します。長さが合わない場合は `Err` です。
+- `sum`、`mean`、`max`、`min`、`argmax` の第 2 引数は、全体なら `None`、最後の軸なら `Some(-1)` です。指定した軸は結果の形状から取り除きます。`argmax` は同じ最大値のうち最初の位置を 0 始まりの F64 で返します。全体なら行優先で数えます。
+- 長さ 0 の列の合計は 0、それ以外の集計は `Err` です。集計結果自体が 0 件なら空配列です。
+- `divide` はブロードキャストに対応します。`map` には純粋関数を渡します。`exp`、`sqrt`、`abs` も要素ごとに適用します。0 除算や非有限値が生じた場合は `Err` です。
+
 ## 欠損のある観測値を集計する
 
 [表の例を実行](../../playground/?example=dataframe)して、観測地点ごとの平均を求めます。`Series[T]` の各要素は `Option[T]` です。`series` は必須の列、`nullable` は欠損を許す列を作ります。
@@ -60,6 +87,32 @@ fn main() -> Result[Unit, String] effects { Console } {
 - `data.frame` は列名の重複、行数の不一致、必須列の欠損、非有限値を拒否します。上限は 64 列、合計 65,536 セルです。
 - `df.schema` に列名、型、欠損の可否が順番に入ります。`data.validate(df, expected)?` で期待するスキーマと比較できます。
 - `data.select(df, ["temp", "station"])?` は指定順に列を取り出します。`data.inner_join(left, right, "station")?` は文字列キーが同じ行をすべて組み合わせ、欠損キーは除外します。
+
+### 順序を保ちながら集計する
+
+```shiki
+import std.data as d
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let key = d.Ints(d.series("station", [2, 1, 2]))
+  let v = d.Floats(d.nullable("temp", [Some(12.0), None, Some(18.0)]))
+  let df = d.sort_by(d.frame([key, v])?, "station", false)?
+  let groups = d.group_by(df, "station")?
+  println(d.ints(d.count(groups, "temp")?, "temp")?.values)
+  println(d.floats(d.mean(groups, "temp")?, "temp")?.values)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[Some(0), Some(2)]
+[None, Some(15)]
+```
+
+- `sort_by(df, name, descending)` は同値の行の順序を保ち、欠損を昇順・降順とも末尾に置きます。`head(df, n)` は先頭から最大 n 行、`row(df, i)` は 0 始まりの i 行目を列順の `Array[Cell]` で返します。
+- `with_column(df, column)` は同名列を置き換え、新しい名前なら末尾に追加します。`drop(df, name)` は列の削除、`rename(df, name, replacement)` は名前の変更です。最後の列の削除や重複する名前への変更はできません。
+- `group_by` と `inner_join`、`left_join` のキーは String または Int です。結合する左右の型を揃えます。重複は左の各行について右の順に全件を返し、欠損キーは一致しません。左外部結合では該当のない左の行も残し、右側の追加列を欠損可能にします。
+- 集計はキーが現れた順で、欠損キーと欠損値を除きます。Int と F64 に対し `sum`、`min`、`max` は元の型、`mean` は F64、`count` は Int です。値が全件欠損なら件数は 0、ほかは `None` です。整数の合計が範囲を超えれば `Err` です。
 
 ## Arrow IPC と Parquet で受け渡す
 
