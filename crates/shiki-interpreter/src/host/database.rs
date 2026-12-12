@@ -1,6 +1,7 @@
 //! One policy-owned SQLite file. Guests choose a complete approved plan and
-//! supply only positional integer values. No path or SQL comes from the guest.
-use super::{Control, Deadline, LIMIT, Result, Shape, Value, array, ints, structured};
+//! supply only typed positional values. No path or SQL comes from the guest.
+use super::{Control, Deadline, LIMIT, Result, Shape, Value, array, structured};
+use rusqlite::types::Value as Sql;
 use rusqlite::{
     Connection, OpenFlags, PrepFlags, TransactionBehavior,
     config::DbConfig,
@@ -9,6 +10,7 @@ use rusqlite::{
     params_from_iter,
 };
 use serde::Deserialize;
+use shiki_syntax::{Literal, TUPLE};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -69,21 +71,37 @@ impl Database {
         &self,
         control: &Control,
         name: &str,
-        params: &[Value],
+        params: &Value,
+        typed: bool,
         shape: &Shape,
     ) -> Result<Value> {
         let plan = self
             .transactions
             .get(name)
             .ok_or("permission denied: Sql.transaction")?;
+        let statements = if !typed {
+            array(params)
+        } else if plan.len() == 1 {
+            std::slice::from_ref(params)
+        } else if let Value::Variant(tag, fields, _) = params
+            && tag == TUPLE
+        {
+            fields
+        } else {
+            return Err("expected a parameter tuple for the transaction".into());
+        };
         if !(1..=32).contains(&plan.len())
             || plan.iter().map(String::len).sum::<usize>() > LIMIT
-            || params.len() != plan.len()
-            || params.iter().any(|v| array(v).len() > 256)
+            || statements.len() != plan.len()
+            || !typed && statements.iter().any(|v| array(v).len() > 256)
         {
             return Err("invalid transaction plan or parameter count".into());
         }
 
+        let params = statements
+            .iter()
+            .map(|args| parameters(args, typed))
+            .collect::<Result<Vec<_>>>()?;
         let mut bounded = control.clone();
         let limit = Instant::now() + Duration::from_secs(10);
         bounded.deadlines.push(Deadline::new(limit));
@@ -114,7 +132,7 @@ impl Database {
             .transaction_with_behavior(behavior)
             .map_err(|_| "cannot start SQLite transaction")?;
         host.store(false, Ordering::Relaxed);
-        let result = execute(&tx, plan, params, shape, &bounded);
+        let result = execute(&tx, plan, &params, shape, &bounded);
         host.store(true, Ordering::Relaxed);
         // SQLite diagnostics can contain schema text. Preserve our typed
         // validation errors without returning the driver's SQL details.
@@ -178,18 +196,17 @@ fn authorize(ctx: AuthContext<'_>, read_only: bool) -> Authorization {
 fn execute(
     db: &Connection,
     plan: &[String],
-    params: &[Value],
+    params: &[Vec<Sql>],
     shape: &Shape,
     control: &Control,
 ) -> Result<Value> {
-    for (index, (sql, values)) in plan.iter().zip(params).enumerate() {
+    for (index, (sql, args)) in plan.iter().zip(params).enumerate() {
         if control.cancelled() {
             return Err("SQL transaction cancelled".into());
         }
         let mut stmt = db
             .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)
             .map_err(|_| "invalid or disallowed transaction statement")?;
-        let args = ints(values);
         if stmt.is_explain() != 0
             || stmt.parameter_count() != args.len()
             || (1..=args.len()).any(|i| stmt.parameter_name(i).is_some_and(|s| !s.starts_with('?')))
@@ -202,7 +219,7 @@ fn execute(
             }
             // Check names, nullability, scalar types and the aggregate 64 KiB
             // budget before committing, even after an otherwise valid write.
-            return structured::rows(&mut stmt, &args, shape, control);
+            return structured::rows(&mut stmt, args, shape, control);
         }
         if stmt.readonly() || stmt.column_count() != 0 {
             return Err("expected a modifying statement without RETURNING".into());
@@ -212,4 +229,45 @@ fn execute(
         }
     }
     unreachable!("validated nonempty plan")
+}
+
+pub(super) fn parameters(input: &Value, typed: bool) -> Result<Vec<Sql>> {
+    let values = match input {
+        _ if !typed => array(input),
+        Value::Lit(Literal::Unit) => &[],
+        Value::Variant(tag, items, _) if tag == TUPLE => items.as_ref(),
+        _ => std::slice::from_ref(input),
+    };
+    if typed && values.len() > 256 {
+        return Err("too many SQL parameters".into());
+    }
+    let mut remaining = LIMIT;
+    values
+        .iter()
+        .map(|v| {
+            let v = match v {
+                Value::Variant(tag, _, _) if tag == "None" => return Ok(Sql::Null),
+                Value::Variant(tag, items, _) if tag == "Some" => &items[0],
+                _ => v,
+            };
+            let charge = match v {
+                Value::Lit(Literal::String(s)) => s.len(),
+                Value::Array(items, _) => items.len(),
+                _ => 8,
+            };
+            if typed {
+                remaining = remaining
+                    .checked_sub(charge)
+                    .ok_or("SQL parameters exceed 64 KiB")?;
+            }
+            Ok(match v {
+                Value::Lit(Literal::Int(i)) => Sql::Integer(*i),
+                Value::Lit(Literal::Bool(b)) => Sql::Integer(i64::from(*b)),
+                Value::Lit(Literal::Float(f)) if f.is_finite() => Sql::Real(*f),
+                Value::Lit(Literal::String(s)) => Sql::Text(s.clone()),
+                Value::Array(..) => Sql::Blob(crate::standard::bytes(v)?),
+                _ => return Err("invalid SQL parameter, expected finite value".into()),
+            })
+        })
+        .collect()
 }

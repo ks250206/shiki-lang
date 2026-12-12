@@ -239,6 +239,7 @@ fn infer_program<'a>(
                 runtime: &mut runtime,
                 codecs: vec![],
                 tool_args: HashSet::new(),
+                sql_inputs: HashMap::new(),
                 keys: vec![],
                 holes: vec![],
                 effects: f.effects.clone(),
@@ -273,7 +274,9 @@ fn infer_program<'a>(
             }
             checker.locals.pop();
             checker.contract = f.name.text.ends_with("@try_from");
-            if f.generator {
+            if f.extern_c {
+                check_c_import(sig)?;
+            } else if f.generator {
                 checker.generator_or_defer.get_or_insert(f.name.span);
                 let Ty::Iterator(item) = &sig.result else {
                     return Err(Diagnostic::new(
@@ -381,6 +384,16 @@ fn infer_program<'a>(
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
                 let shape = globals.codec(&ty, csv, span)?;
+                if let Some((input, transaction)) = checker.sql_inputs.get(&span) {
+                    let input = checker.inf.resolve(input);
+                    if !sql_input(&input, *transaction) || !shape.is_table(true) {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            span,
+                            "SQL expects typed positional parameters and Array[Row] with scalar, byte array or optional fields",
+                        ));
+                    }
+                }
                 if checker.tool_args.contains(&span) && !shape.tool_arguments() {
                     return Err(Diagnostic::new(
                         "SHK-T011",
@@ -442,6 +455,7 @@ struct Checker<'a> {
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     codecs: Vec<(Span, Ty, bool)>,
     tool_args: HashSet<Span>,
+    sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
     effects: EffectRow,
@@ -457,6 +471,30 @@ struct Checker<'a> {
     locals: Vec<HashMap<String, (Ty, bool, Span)>>,
     inf: Inference,
     types: BTreeMap<Span, Ty>,
+}
+
+// A single value binds one parameter, Unit binds none. Each statement
+// in a named transaction can use a distinct tuple of positional parameters.
+fn sql_input(ty: &Ty, transaction: bool) -> bool {
+    fn scalar(t: &Ty) -> bool {
+        let t = if let Ty::Option(item) = t {
+            item.as_ref()
+        } else {
+            t
+        };
+        matches!(t, Ty::Int | Ty::F64 | Ty::Bool | Ty::String)
+            || matches!(t, Ty::Array(item) if **item == Ty::Int)
+    }
+    match ty {
+        Ty::Named(tag, items) if tag == TUPLE => {
+            if transaction {
+                items.iter().all(|item| sql_input(item, false))
+            } else {
+                items.iter().all(scalar)
+            }
+        }
+        _ => matches!(ty, Ty::Unit) || scalar(ty),
+    }
 }
 
 fn arity(name: &Name, expected: usize, found: usize) -> Fallible<()> {
@@ -716,6 +754,16 @@ impl Checker<'_> {
             unreachable!("checked task")
         };
         for arg in args {
+            // Named async callbacks have no captures. Ordinary function
+            // values may close over non-transferable resources.
+            if matches!(&self.types[&arg.span], Ty::Function(_,_,row) if row.async_callback)
+                && let ExprKind::Var(n) = &arg.kind
+                && self.globals.functions.get(&n.text).is_some_and(|sig| {
+                    self.definitions.get(&n.span) == Some(&sig.function.name.span)
+                })
+            {
+                continue;
+            }
             self.transfers
                 .push((arg.span, self.types[&arg.span].clone(), true));
         }
@@ -745,7 +793,12 @@ impl Checker<'_> {
         let ExprKind::Call(n, args) = &expr.kind else {
             return Err(expected());
         };
-        if self.lookup(n)?.is_some() {
+        if let Some((ty, _)) = self.lookup(n)? {
+            if n.type_args.is_empty()
+                && matches!(&ty, Ty::Function(_, _, row) if row.async_callback)
+            {
+                return self.apply_callback_task(n, ty, args, handlers);
+            }
             return Err(expected());
         }
         let fallible = |ty| Ty::Result(Box::new(ty), Box::new(Str));
@@ -819,6 +872,22 @@ impl Checker<'_> {
                 self.expect(&args[0], &Int)?;
                 let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
+            }
+            "Sql.query_params" | "Sql.transaction_params" => {
+                let data = self.inf.fresh();
+                let input = self.inf.fresh();
+                self.sql_inputs
+                    .insert(n.span, (input.clone(), n.text == "Sql.transaction_params"));
+                self.codecs.push((n.span, data.clone(), false));
+                ("Database", vec![Str, input], data)
+            }
+            "Rpc.call_json" => {
+                let input = self.inf.fresh();
+                let data = self.inf.fresh();
+                // Keep input and response schemas together at the call site.
+                let pair = Ty::Named(TUPLE.into(), vec![input.clone(), data.clone()]);
+                self.codecs.push((n.span, pair, false));
+                ("Network", vec![Str, Str, input], data)
             }
             "Ai.generate" | "Ai.tool" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {
                 let data = self.inf.fresh();
@@ -958,7 +1027,47 @@ impl Checker<'_> {
             ),
             "Tcp.connect" => ("Network", vec![Str], Ty::Resource("TcpStream")),
             "Tcp.read" => ("Network", vec![Ty::Resource("TcpStream"), Int], ints()),
-            "Tcp.write" => ("Network", vec![Ty::Resource("TcpStream"), ints()], Ty::Unit),
+            "Tcp.send" | "WebSocket.send" => {
+                arity(n, 2, args.len())?;
+                self.require("Network", n.span)?;
+                let socket = if n.text == "Tcp.send" {
+                    "TcpStream"
+                } else {
+                    "WebSocket"
+                };
+                self.expect(&args[0], &Ty::Resource(socket))?;
+                let data = self.expr(&args[1])?;
+                if self.inf.resolve(&data) != Str {
+                    self.inf.unify(&ints(), &data, args[1].span)?;
+                }
+                return Ok(fallible(Ty::Unit));
+            }
+            "Tcp.send_text" => ("Network", vec![Ty::Resource("TcpStream"), Str], Ty::Unit),
+            "Tcp.chunks" => (
+                "Network",
+                vec![Ty::Resource("TcpStream"), Int],
+                Ty::Resource("TcpChunks"),
+            ),
+            "Tcp.next" => (
+                "Network",
+                vec![Ty::Resource("TcpChunks")],
+                Ty::Option(Box::new(ints())),
+            ),
+            "Tcp.recv" | "Tcp.recv_binary" | "Tcp.recv_text" => {
+                let mut params = vec![Ty::Resource("TcpStream")];
+                if args.len() != 1 {
+                    params.push(Int);
+                }
+                let data = if n.text == "Tcp.recv_text" {
+                    Str
+                } else {
+                    ints()
+                };
+                ("Network", params, Ty::Option(Box::new(data)))
+            }
+            "Tcp.write" | "Tcp.send_binary" => {
+                ("Network", vec![Ty::Resource("TcpStream"), ints()], Ty::Unit)
+            }
             "Tcp.close" => ("Network", vec![Ty::Resource("TcpStream")], Ty::Unit),
             "Http.get" => ("Network", vec![Str, Str], Str),
             "Tcp.exchange" => ("Network", vec![Str, Str], Str),
@@ -971,7 +1080,15 @@ impl Checker<'_> {
             "WebSocket.send_binary" => {
                 ("Network", vec![Ty::Resource("WebSocket"), ints()], Ty::Unit)
             }
-            op @ ("WebSocket.recv" | "WebSocket.recv_text" | "WebSocket.recv_binary") => {
+            "WebSocket.messages" => (
+                "Network",
+                vec![Ty::Resource("WebSocket")],
+                Ty::Resource("WebSocketMessages"),
+            ),
+            op @ ("WebSocket.recv"
+            | "WebSocket.recv_text"
+            | "WebSocket.recv_binary"
+            | "WebSocket.next") => {
                 let payload = match op {
                     "WebSocket.recv_text" => Str,
                     "WebSocket.recv_binary" => ints(),
@@ -979,7 +1096,11 @@ impl Checker<'_> {
                 };
                 (
                     "Network",
-                    vec![Ty::Resource("WebSocket")],
+                    vec![Ty::Resource(if op == "WebSocket.next" {
+                        "WebSocketMessages"
+                    } else {
+                        "WebSocket"
+                    })],
                     Ty::Option(Box::new(payload)),
                 )
             }
@@ -997,17 +1118,62 @@ impl Checker<'_> {
             "Sql.query_int" => ("Database", vec![Str, ints()], Int),
             "Fs.read_bytes" => ("FileSystem", vec![Str], ints()),
             "Fs.write_bytes" => ("FileSystem", vec![Str, ints()], Ty::Unit),
+            "Fs.remove" => ("FileSystem", vec![Str], Ty::Unit),
+            "Fs.rename" | "Fs.append_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
+            "Fs.exists" => ("FileSystem", vec![Str], Ty::Bool),
+            "Fs.metadata" => (
+                "FileSystem",
+                vec![Str],
+                Ty::Named(FILE_METADATA.into(), vec![]),
+            ),
             "Fs.read_text" => ("FileSystem", vec![Str], Str),
             "Fs.write_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
             "Env.get" => ("Environment", vec![Str], Ty::Option(Box::new(Str))),
+            "Env.list" => (
+                "Environment",
+                vec![],
+                Ty::Array(Box::new(Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![Str, Str],
+                ))),
+            ),
             "Random.bytes" => ("Random", vec![Int], ints()),
             "Uuid.v4" => ("Random", vec![], Str),
             "Cli.args" => ("Console", vec![], Ty::Array(Box::new(Str))),
             "Cli.stdin" => ("Console", vec![], Str),
             "Cli.stderr" => ("Console", vec![Str], Ty::Unit),
+            "Process.spawn" => (
+                "Process",
+                vec![Str, Ty::Array(Box::new(Str)), Str, headers(), Str],
+                Ty::Named(PROCESS_OUTPUT.into(), vec![]),
+            ),
             "Process.run" => ("Process", vec![Str, Ty::Array(Box::new(Str))], Str),
+            "Wit.call" | "Wit.call_unit" => {
+                if !(2..=66).contains(&args.len()) {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        n.span,
+                        "expected WIT world, function and up to 64 arguments",
+                    ));
+                }
+                let mut params = vec![Str, Str];
+                let mut fields = (2..args.len())
+                    .map(|_| self.inf.fresh())
+                    .collect::<Vec<_>>();
+                params.extend(fields.iter().cloned());
+                let result = if n.text == "Wit.call_unit" {
+                    Ty::Unit
+                } else {
+                    let result = self.inf.fresh();
+                    fields.push(result.clone());
+                    result
+                };
+                self.codecs
+                    .push((n.span, Ty::Named(TUPLE.into(), fields), false));
+                ("Unsafe", params, result)
+            }
             "C.abs" | "Wit.apply" => ("Unsafe", vec![Int], Int),
             _ => return Err(expected()),
         };
@@ -1860,4 +2026,31 @@ impl Checker<'_> {
         self.types.insert(span, ty.clone());
         Ok(ty)
     }
+}
+
+fn check_c_import(signature: &Signature<'_>) -> Fallible<()> {
+    fn scalar(ty: &Ty) -> bool {
+        matches!(ty, Ty::Int | Ty::Narrow(Dtype::F32) | Ty::F64 | Ty::Bool)
+    }
+    let f = signature.function;
+    let name = f.name.text.rsplit("::").next().unwrap();
+    if name == "main"
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || !f.asynchronous
+        || !f.effects.labels.contains("Unsafe")
+        || !f.effects.labels.contains("Async")
+        || signature.params.len() > 2
+        || !signature
+            .params
+            .iter()
+            .all(|p| scalar(p) || matches!(p, Ty::Array(t) if scalar(t)))
+        || !matches!(&signature.result, Ty::Result(t,e) if scalar(t) && **e == Ty::String)
+    {
+        return Err(Diagnostic::new(
+            "SHK-T011",
+            f.name.span,
+            "extern C expects an ASCII name, up to two Int, Bool, F32, F64 or array parameters and a scalar return",
+        ));
+    }
+    Ok(())
 }

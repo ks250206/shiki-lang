@@ -23,7 +23,7 @@ description: 11 種類の組み込みエフェクトを型検査と実行権限�
 | `Console` | `print`、`println`、`Cli.stdin` | 標準出力に追加指定は不要。標準入力には `--stdin` |
 | `Clock` | `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` | 追加指定は不要 |
 | `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |
-| `Environment` | `Env.get` | `environment` に変数名を列挙 |
+| `Environment` | `Env.get`、`Env.list` | `environment` に変数名を列挙 |
 | `FileSystem` | `Fs.read_text`、`Fs.write_bytes` | [読み取り用の read_root と作成用の create_root](../../guide/files/) |
 | `Network` | `Http.get`、`Https.get`、`Http.serve_once` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen` |
 | `Database` | `Sql.query`、`Sql.transaction` | インメモリの `sqlite` または [永続データベースの database](../../guide/database/) |

@@ -13,7 +13,7 @@ pub mod kernel;
 mod schema;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
-pub use host::Policy;
+pub use host::{Policy, wit::wit_bindings};
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 pub struct Policy;

@@ -24,3 +24,8 @@ pub fn from_bytes(data: Array[Int]) -> Result[UUID, String] {
 pub fn v7(millis: Int, random: Array[Int]) -> Result[UUID, String] {
   Ok(UUID { canonical: Uuid.v7(millis, random)? })
 }
+
+pub async fn v4() -> Result[UUID, String] effects { Async, Random } {
+  let value = await Uuid.v4()
+  parse(value?)
+}

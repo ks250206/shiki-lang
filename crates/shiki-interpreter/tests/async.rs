@@ -437,3 +437,385 @@ async fn main() effects {{ Async, Database, Console }} {{
         "Err(SQL result exceeds 64 KiB)\n"
     );
 }
+
+#[test]
+fn file_queries_and_mutations_require_their_own_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("sample"), "ab").unwrap();
+    std::fs::write(tmp.path().join("outside"), "secret").unwrap();
+    let run = |body: &str, grant: serde_json::Value| {
+        let policy = tmp.path().join("host.json");
+        std::fs::write(&policy, grant.to_string()).unwrap();
+        let policy = Policy::load(policy.to_str().unwrap()).unwrap();
+        let program = parse(&format!(
+            "async fn main() effects {{ Async, Console, FileSystem }} {{\n{body}\n}}"
+        ))
+        .unwrap();
+        let mut out = vec![];
+        check(&program)
+            .unwrap()
+            .run_with(&mut out, &policy)
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let actions = r#"println(await Fs.append_text("sample", "人"))
+println(await Fs.rename("sample", "copy"))
+println(await Fs.remove("copy"))"#;
+    let denied = run(actions, json!({"read_root":"data","create_root":"data"}));
+    assert_eq!(denied.matches("Err(permission denied:").count(), 3);
+    assert_eq!(std::fs::read_to_string(root.join("sample")).unwrap(), "ab");
+    let queries = r#"println(await Fs.exists("sample"))
+println(await Fs.exists("missing"))
+let stat: Result[FileMetadata, String] = await Fs.metadata("sample")
+match stat { Ok(m) => println((m.kind,m.size,m.modified_ms > 0)), Err(e) => println(e) }"#;
+    assert_eq!(
+        run(queries, json!({"read_root":"data"})),
+        "Ok(true)\nOk(false)\n(file, 2, true)\n"
+    );
+    assert_eq!(
+        run(queries, json!({"modify_root":"data"}))
+            .matches("permission denied")
+            .count(),
+        3
+    );
+    let bad = run(
+        r#"println(await Fs.remove("../outside"))
+println(await Fs.rename("sample","../escaped"))
+println(await Fs.append_text("../outside","x"))
+println(await Fs.append_text("absent","x"))
+println(await Fs.exists("../outside"))
+println(await Fs.metadata("../outside"))
+println(await Fs.remove("."))
+println(await Fs.rename("sample","."))"#,
+        json!({"modify_root":"data","read_root":"data"}),
+    );
+    assert_eq!(bad.matches("Err(").count(), 8, "{bad}");
+    assert!(!tmp.path().join("escaped").exists());
+    assert!(!root.join("absent").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("..", root.join("escape")).unwrap();
+        let bad = run(
+            r#"println(await Fs.append_text("escape/outside","x"))
+println(await Fs.rename("sample","escape/escaped"))
+println(await Fs.remove("escape/outside"))
+println(await Fs.metadata("escape/outside"))"#,
+            json!({"modify_root":"data","read_root":"data"}),
+        );
+        assert_eq!(bad.matches("Err(").count(), 4, "{bad}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("outside")).unwrap(),
+        "secret"
+    );
+    let grant = json!({"modify_root":"data","read_root":"data"});
+    assert_eq!(
+        run(
+            r#"println(await Fs.append_text("sample","人"))
+println(await Fs.rename("sample","copy"))
+println(await Fs.read_text("copy"))
+println(await Fs.remove("copy"))
+println(await Fs.exists("copy"))"#,
+            grant
+        ),
+        "Ok(())\nOk(())\nOk(ab人)\nOk(())\nOk(false)\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn spawn_checks_all_options_and_keeps_nonzero_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let script = r#"read line; printf "%s" "$line/$LABEL"; pwd >&2; exit 7"#;
+    let argv = json!(["/bin/sh", "-c", script]);
+    let body = format!(
+        r#"let result: Result[ProcessOutput,String] = await Process.spawn("/bin/sh", ["-c",{}], "input\n", [("LABEL","ok")], {})
+match result {{
+  Ok(output) => println((output.code, output.stdout, output.stderr.trim())),
+  Err(e) => println(e),
+}}"#,
+        json!(script),
+        json!(cwd)
+    );
+    let grant = json!({"argv":argv,"stdin":true,"cwd":cwd,"env":{"LABEL":"ok"}});
+    let policy = json!({"spawns":[grant]});
+    assert_eq!(
+        run(&body, policy.clone()),
+        format!("(7, input/ok, {})\n", cwd.display())
+    );
+    assert_eq!(
+        run(&body, json!({"processes":[argv]})),
+        "permission denied: Process.spawn\n"
+    );
+    for denied in [
+        json!({"argv":argv,"cwd":cwd,"env":{"LABEL":"ok"}}),
+        json!({"argv":argv,"cwd":cwd,"stdin":true,"env":{"LABEL":"wrong"}}),
+        json!({"argv":argv,"stdin":true,"env":{"LABEL":"ok"}}),
+        json!({"argv":["/bin/sh","-c","exit 0"],"cwd":cwd,"stdin":true,"env":{"LABEL":"ok"}}),
+    ] {
+        assert_eq!(
+            run(&body, json!({"spawns":[denied]})),
+            "permission denied: Process.spawn\n"
+        );
+    }
+    let old = format!(
+        r#"println(await Process.run("/bin/sh", ["-c",{}]))"#,
+        json!(script)
+    );
+    assert_eq!(run(&old, policy), "Err(permission denied: Process.run)\n");
+    assert_eq!(
+        run(&old, json!({"processes":[argv]})),
+        "Err(nonzero exit status)\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn process_limits_drain_both_streams_and_timeout() {
+    let command = |script: &str, limit: usize| {
+        run(
+            &format!(
+                r#"let result = await Process.spawn("/bin/sh",["-c",{}],"",[],"")
+match result {{ Ok(x) => println((x.stdout.byte_len(),x.stderr.byte_len())), Err(e) => println(e) }}"#,
+                json!(script)
+            ),
+            json!({"timeout_ms":5000,"receive_limit":limit,"spawns":[{"argv":["/bin/sh","-c",script]}]}),
+        )
+    };
+    assert_eq!(command("printf 12345 >&2", 4), "output exceeds 4 bytes\n");
+    assert_eq!(command("printf 12345", 4), "output exceeds 4 bytes\n");
+    assert_eq!(
+        command("printf '%080000d' 1 >&2; printf '%080000d' 1", 80000),
+        "(80000, 80000)\n"
+    );
+    let policy = json!({"timeout_ms":25,"spawns":[{"argv":["/bin/sleep","3"]}]});
+    let now = Instant::now();
+    assert_eq!(
+        run(
+            r#"println(await Process.spawn("/bin/sleep",["3"],"",[],""))"#,
+            policy
+        ),
+        "Err(timeout or cancellation)\n"
+    );
+    assert!(now.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn network_limits_bound_the_incoming_body_and_wait() {
+    for invalid in [
+        json!({"receive_limit":0}),
+        json!({"receive_limit":524289}),
+        json!({"timeout_ms":0}),
+        json!({"timeout_ms":600001}),
+        json!({"spawns":[{"argv":[],"unknown":true}]}),
+    ] {
+        assert!(serde_json::from_value::<Policy>(invalid).is_err());
+    }
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        stream.write_all(b"12345").unwrap();
+    });
+    let body = format!(r#"println(await Tcp.exchange("{addr}",""))"#);
+    assert_eq!(
+        run(&body, json!({"network":[addr],"receive_limit":4})),
+        "Err(output exceeds 4 bytes)\n"
+    );
+    worker.join().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let body = format!(r#"println(await Http.get("{addr}","/"))"#);
+    let now = Instant::now();
+    assert_eq!(
+        run(&body, json!({"network":[addr],"timeout_ms":25})),
+        "Err(timeout or cancellation)\n"
+    );
+    assert!(now.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+#[cfg(unix)]
+fn bridge_uses_the_new_grant_without_retrying_nonzero_commands() {
+    let source = r#"import std.process
+async fn main() effects { Async, Process, Console } {
+    println(await process.checked("/bin/echo", ["ok"]))
+    println(await process.checked("/bin/false", []))
+}"#;
+    let program =
+        shiki_syntax::load(source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let checked = check(&program).unwrap();
+    for grant in [
+        json!({"processes":[["/bin/echo","ok"],["/bin/false"]]}),
+        json!({"spawns":[{"argv":["/bin/echo","ok"]},{"argv":["/bin/false"]}]}),
+    ] {
+        let policy: Policy = serde_json::from_value(grant).unwrap();
+        let mut out = vec![];
+        checked.run_with(&mut out, &policy).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Ok(ok\n)\nErr(nonzero exit status)\n"
+        );
+    }
+}
+
+#[test]
+fn rpc_call_json_uses_checked_input_and_output_schemas() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let src = format!(
+        r#"
+struct Request {{ station: String, values: Array[F64], enabled: Bool, note: Option[Int] }}
+async fn main() effects {{ Async, Network, Console }} {{
+    let row = Request {{ station:"北", values:[1.25,2.5], enabled:true, note:None }}
+    let answer: Result[String,String] = await Rpc.call_json("{addr}", "submit", row)
+    println(answer)
+}}
+"#
+    );
+    assert_eq!(
+        program(&src, json!({})),
+        "Err(permission denied: Rpc.call_json)\n"
+    );
+    let grants = json!({"network":[addr]});
+    assert!(program(&src.replace("1.25", "(-1.0).sqrt()"), grants.clone()).starts_with("Err("));
+    let valid = r#"{"jsonrpc":"2.0","id":1,"result":"ok"}"#;
+    let worker = http::serve(
+        listener,
+        vec![valid.into(), valid.replace("\"ok\"", "42"), valid.into()],
+        |path, req| {
+            assert_eq!(path, "POST / HTTP/1.1");
+            let expected = if req["method"] == "scalar" {
+                json!(["北"])
+            } else {
+                json!({"station":"北","values":[1.25,2.5],"enabled":true,"note":null})
+            };
+            assert_eq!(req["params"], expected);
+        },
+    );
+    assert_eq!(program(&src, grants.clone()), "Ok(ok)\n");
+    assert!(program(&src, grants.clone()).starts_with("Err("));
+    assert_eq!(
+        program(
+            &src.replace("\"submit\", row", "\"scalar\", row.station"),
+            grants
+        ),
+        "Ok(ok)\n"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn c_imports_require_matching_types_and_unsafe_effects() {
+    let src = r#"extern "C" fn twice(n: Int) -> Int effects { Unsafe }
+async fn main() effects { Async, Unsafe, Console } {
+  println(await twice(21))
+}"#;
+    let formatted = shiki_syntax::format_source(src).unwrap();
+    assert_eq!(
+        program(&formatted, json!({"c_abs":true})),
+        "Err(permission denied: C.twice)\n"
+    );
+    assert!(parse(&src.replace("effects { Unsafe }", "effects { Console }")).is_err());
+    for bad in [
+        src.replace("n: Int", "n: String"),
+        src.replace("-> Int", "-> Array[Int]"),
+        src.replace("twice(21)", "twice(false)"),
+        src.replace("Async, Unsafe, Console", "Async, Console"),
+    ] {
+        let p = parse(&bad).unwrap();
+        assert!(check(&p).is_err(), "{bad}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn allowlisted_c_symbols_receive_borrowed_arrays_and_exact_scalar_abis() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("fixture.c"),
+        r#"
+#include <stdint.h>
+#include <stddef.h>
+int64_t twice(int64_t x) { return 2*x; }
+double total(const double *xs, size_t n, double bias) {
+    for(size_t i=0; i<n; ++i) bias += xs[i];
+    return bias;
+}
+float scale(float k, const float *xs, size_t n) { return n ? k*xs[n-1] : 0; }
+uint8_t flip(uint8_t b) { return !b; }
+uint8_t bad_bool(void) { return 2; }
+int64_t selected(const int64_t *xs,size_t n,const uint8_t *flags,size_t m) {
+    int64_t sum=0;
+    for(size_t i=0; i<n && i<m; i++) if(flags[i]) sum+=xs[i];
+    return sum;
+}"#,
+    )
+    .unwrap();
+    let lib = format!("fixture.{}", std::env::consts::DLL_EXTENSION);
+    assert!(
+        std::process::Command::new("cc")
+            .current_dir(dir)
+            .args(["-shared", "-fPIC", "fixture.c", "-o", &lib])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let grant =
+        |params: &[&str], result: &str| json!({"library":lib,"params":params,"result":result});
+    let grants = json!({"c_functions":{
+        "twice":grant(&["Int"],"Int"),
+        "total":grant(&["Array[F64]","F64"],"F64"),
+        "scale":grant(&["F32","Array[F32]"],"F32"),
+        "flip":grant(&["Bool"],"Bool"),
+        "bad_bool":grant(&[],"Bool"),
+        "selected":grant(&["Array[Int]","Array[Bool]"],"Int")
+    }});
+    let path = dir.join("host.json");
+    fs::write(&path, grants.to_string()).unwrap();
+    let policy = Policy::load(path.to_str().unwrap()).unwrap();
+    let source = r#"
+extern "C" fn twice(n: Int) -> Int effects { Unsafe }
+extern "C" fn total(xs: Array[F64], bias: F64) -> F64 effects { Unsafe }
+extern "C" fn scale(k: F32, xs: Array[F32]) -> F32 effects { Unsafe }
+extern "C" fn flip(b: Bool) -> Bool effects { Unsafe }
+extern "C" fn selected(xs: Array[Int], flags: Array[Bool]) -> Int effects { Unsafe }
+extern "C" fn bad_bool() -> Bool effects { Unsafe }
+extern "C" fn unknown() -> Int effects { Unsafe }
+async fn main() effects { Async, Unsafe, Console } {
+    assert (await twice(21)) == Ok(42)
+    assert (await total([1.5, 2.0], 0.25)) == Ok(3.75)
+    assert (await total([], 1.5)) == Ok(1.5)
+    assert (await scale(2.0f32, [1.5f32, 2.5f32])) == Ok(5.0f32)
+    assert (await selected([10,20,32], [true,false,true])) == Ok(42)
+    assert (await flip(false)) == Ok(true)
+    assert (await bad_bool()).is_err()
+    println(await unknown())
+}"#;
+    let run = |src: &str| {
+        let p = shiki_syntax::load(src, |_, _| unreachable!()).unwrap();
+        let mut out = Vec::new();
+        check(&p).unwrap().run_with(&mut out, &policy).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(run(source), "Err(permission denied: C.unknown)\n");
+    for decl in ["twice(n: F64) -> Int", "twice(n: Int) -> F64"] {
+        let input = if decl.contains("n: F64") { "1.0" } else { "1" };
+        let src = format!(
+            r#"extern "C" fn {decl} effects {{ Unsafe }}
+async fn main() effects {{ Async, Unsafe, Console }} {{ println(await twice({input})) }}"#
+        );
+        assert_eq!(
+            run(&src),
+            "Err(C signature does not match the host grant)\n"
+        );
+    }
+}
+
+#[path = "async/wit.rs"]
+mod wit;

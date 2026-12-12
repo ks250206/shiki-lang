@@ -10,8 +10,8 @@ description: HTTP/1.1 と HTTP/2 のサーバーとクライアントを Shiki �
 | 用途 | 利用できる操作 | 制限 |
 | --- | --- | --- |
 | 応答・ルーティング | `std.http` の Request・Response、`route` と `wrap` | メソッドとパスの完全一致 |
-| HTTP クライアント | `std.web` の request・https・send、接続再利用、非 2xx の本文も取得 | ヘッダーと本文は各 64 KiB、自動リダイレクトなし |
-| HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.accept`、`web.respond`、`Http.close` | ループバック限定。ストリーミングは未対応 |
+| HTTP クライアント | `std.web` の request・https・send、接続再利用、非 2xx の本文も取得 | ヘッダーと本文は既定で各 64 KiB、自動リダイレクトなし |
+| HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.accept`、`web.respond`、`Http.close` | 既定はループバック限定。[`http_clients`](../../guide/concurrency/) で接続元を指定可能。HTTP 本文のストリーミングは未対応 |
 | TLS・HTTP/2 | 証明書検証、TLS 終端、ALPN と多重化、`Http2.connect` | 証明書の自動更新とクライアント証明書は未対応 |
 | [WebSocket](../../guide/websocket/) | ws・wss のクライアントとサーバー、テキスト・バイナリの継続送受信 | accept ごとに 1 接続 |
 | [HTTP/3](../../guide/http3/) | 単発の QUIC クライアント `web.http3` | 試作。Cargo の `http3` と個別の UDP 許可が必要 |
@@ -89,8 +89,16 @@ shiki run client.shiki --policy client.json
 | `Https.get(name, address, path)` | 証明書を検証した相手からの本文 | `tls` の名前と接続先の組、`network` |
 | `Dns.resolve(name, port)` | 許可された接続先だけの `Array[String]` | `dns`、`network` |
 | `WebSocket.exchange(address, path, message)` | 最初のテキスト返信 | `network` |
+| `WebSocket.connect(address, path)` | `WebSocket` | `network` |
+| `WebSocket.send(socket, data)`、`WebSocket.close(socket)` | `Unit` | 許可済みの接続 |
+| `WebSocket.messages(socket)` | `WebSocketMessages` | 許可済みの接続 |
+| `WebSocket.recv(socket)`、`WebSocket.next(messages)` | `Option[(String, Array[Int])]` | 許可済みの接続 |
 | `Tcp.exchange(address, message)` | 送信側を閉じてから EOF まで読んだ文字列 | `network` |
 | `Tcp.connect(address)` | `TcpStream` | `network` |
+| `Tcp.send(stream, data)` | `Unit`。文字列またはバイト列を送信 | 許可済みの接続 |
+| `Tcp.chunks(stream, n)` | `TcpChunks` | 許可済みの接続 |
+| `Tcp.recv(stream, n)`、`Tcp.next(chunks)` | `Option[Array[Int]]`。最大 `n` バイト | 許可済みの接続 |
+| `Tcp.recv_text(stream, n)` | `Option[String]`。最大 `n` バイトの UTF-8 | 許可済みの接続 |
 | `Tcp.read(stream, n)` | 最大 `n` バイトの `Array[Int]`。空なら EOF | 許可済みの接続 |
 | `Tcp.write(stream, bytes)`、`Tcp.close(stream)` | `Unit` | 許可済みの接続 |
 

@@ -297,3 +297,90 @@ fn malformed_plans_and_triggered_statements_do_not_modify_the_file() {
         .unwrap();
     assert_eq!(entries, 0);
 }
+
+#[test]
+fn typed_parameters_preserve_blobs_null_and_mixed_statement_orders() {
+    let dir = seed();
+    open(dir.path()).execute_batch(
+        "CREATE TABLE samples(id INTEGER PRIMARY KEY, name TEXT, volts REAL, active INTEGER, memo TEXT, payload BLOB) STRICT"
+    ).unwrap();
+    let insert = "INSERT INTO samples VALUES (?1,?2,?3,?4,?5,?6)";
+    let augment = "UPDATE samples SET volts=volts+?1 WHERE id=?2";
+    let read = "SELECT name,volts,active,memo,payload FROM samples WHERE id=?1";
+    let grants = policy(
+        dir.path(),
+        json!({
+            "save": [insert,augment,read],
+            "read": [read],
+            "bad": [insert,augment,"SELECT name,volts,active,memo,name AS payload FROM samples WHERE id=?1"]
+        }),
+    );
+    let src = r#"
+struct Sample { name: String, volts: F64, active: Bool, memo: Option[String], payload: Array[Int] }
+async fn main() effects { Async, Database, Console } {
+    let missing: Option[String] = None
+    let values = (3,"東'λ",1.5,true,missing,[0,127,255])
+    let args = (values,(0.25,3),3)
+    let answer: Result[Array[Sample],String] = await Sql.transaction_params("save",args)
+    println(answer)
+}"#;
+    assert_eq!(
+        run(src, &Policy::default()),
+        "Err(permission denied: Sql.transaction_params)\n"
+    );
+    assert!(run(&src.replace("\"save\"", "\"bad\""), &grants).starts_with("Err("));
+    assert_eq!(
+        open(dir.path())
+            .query_row("SELECT count(*) FROM samples", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let expected = "Ok([Sample { active: true, memo: None, name: 東'λ, payload: [0, 127, 255], volts: 1.75 }])\n";
+    assert_eq!(run(src, &grants), expected);
+    assert_eq!(
+        run(&src.replace("\"save\",args", "\"read\",3"), &grants),
+        expected
+    );
+    assert_eq!(
+        open(dir.path())
+            .query_row("SELECT payload FROM samples", [], |r| r
+                .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        [0, 127, 255]
+    );
+}
+
+#[test]
+fn query_params_rejects_bad_cells_and_non_scalar_shapes() {
+    let policy = serde_json::from_value(json!({"sqlite":true})).unwrap();
+    let src = r#"
+struct Sample { active: Bool, memo: Option[String], payload: Option[Array[Int]], volts: F64 }
+async fn main() effects { Async, Database, Console } {
+    let row: Result[Array[Sample],String] = await Sql.query_params(
+        "SELECT ?1 AS active,?2 AS memo,?3 AS payload,?4 AS volts",
+        (true, Some("a'b"), Some([0,255]), 2.5))
+    println(row)
+}"#;
+    assert_eq!(
+        run(src, &policy),
+        "Ok([Sample { active: true, memo: Some(a'b), payload: Some([0, 255]), volts: 2.5 }])\n"
+    );
+    assert_eq!(
+        run(src, &Policy::default()),
+        "Err(permission denied: Sql.query_params)\n"
+    );
+    for bad in [
+        src.replace("0,255", "0,256"),
+        src.replace("2.5", "(-1.0).sqrt()"),
+        src.replace("Some([0,255])", "Some(\"text\")"),
+    ] {
+        assert!(run(&bad, &policy).starts_with("Err("));
+    }
+    for bad in [
+        src.replace("0,255", "true,false"),
+        src.replace("Array[Int]", "Array[String]"),
+    ] {
+        let program = parse(&bad).unwrap();
+        assert_eq!(check(&program).err().unwrap().code, "SHK-T011");
+    }
+}

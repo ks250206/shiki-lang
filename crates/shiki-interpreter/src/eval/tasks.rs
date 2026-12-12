@@ -57,9 +57,14 @@ impl Vm<'_> {
             let gate = self.expr(&args[0], env)?;
             Job::Guarded(gate, Box::new(self.prepare(&args[1], env)?))
         } else {
-            let callee: &Name = n;
+            let mut callee = n.name.clone();
+            if let Some(Value::NamedFn(target)) =
+                env.iter().rev().find_map(|scope| scope.get(&n.text))
+            {
+                callee.text = target.clone();
+            }
             Job::Call {
-                callee: callee.clone(),
+                callee,
                 args: args
                     .iter()
                     .map(|e| self.expr(e, env))
@@ -129,7 +134,7 @@ impl Vm<'_> {
                 } else if callee.text == "Http.serve_once" {
                     // A synchronous pure handler can loop without yielding to
                     // Tokio. Give its VM the same hard deadline as the socket.
-                    let end = Instant::now() + Duration::from_secs(10);
+                    let end = Instant::now() + self.policy.timeout();
                     self.control.deadlines.push(Deadline::new(end));
                     let depth = self.depth;
                     let measures = self.measures.len();

@@ -22,6 +22,8 @@ mod playground;
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
+#[cfg(not(target_family = "wasm"))]
+mod wit_bindings;
 use serde_json::json;
 use shiki_syntax::{Diagnostic, Fallible, Span};
 use std::{
@@ -103,6 +105,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
                  [--proof-terms] [--emit-certificate | --certificate FILE]
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
+       shiki wit-bindings FILE.wit [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu|js]
@@ -161,6 +164,10 @@ struct ProofOptions {
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
+    #[cfg(not(target_family = "wasm"))]
+    if args.peek().is_some_and(|arg| arg == "wit-bindings") {
+        return wit_bindings::command(&args.skip(1).collect::<Vec<_>>());
+    }
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|a| {
         matches!(

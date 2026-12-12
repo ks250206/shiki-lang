@@ -30,6 +30,7 @@ gpu = ["dep:wgpu", "dep:pollster"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom = "0.4"
+ipnet = "2.12"
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 zeroize = "1.9"
 h3 = { version = "0.0.9", optional = true }
@@ -49,8 +50,10 @@ hyper-util = {version = "0.1", features = ["tokio"]}
 http-body-util = "0.1"
 rusqlite = {version = "0.44", features = ["bundled", "hooks", "limits"]}
 wasmi = "0.46"
+libloading = "0.8"
+wit-parser = "0.245"
+wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
 
 [dev-dependencies]
 rcgen = {version="0.14", default-features=false, features=["aws_lc_rs"]}
 tempfile = "3"
-wit-parser = "0.245"

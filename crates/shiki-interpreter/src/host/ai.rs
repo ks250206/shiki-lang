@@ -61,10 +61,10 @@ fn request_body(body: Json) -> Result<String> {
     Ok(body)
 }
 
-async fn post(addr: SocketAddr, path: &str, body: Json) -> Result<String> {
+async fn post(addr: SocketAddr, path: &str, body: Json, limit: usize) -> Result<String> {
     let body = request_body(body)?;
     let socket = TcpStream::connect(addr).await?;
-    http(socket, addr, path, Some(body)).await
+    http(socket, addr, path, Some(body), limit).await
 }
 
 impl Policy {
@@ -92,7 +92,15 @@ impl Policy {
                 self.ai_grant(name, service.address, &service.model)?;
                 let body = json!({"model":service.model,"input":input(&args[0])?,
                                   "encoding_format":"float"});
-                embedding(&post(service.address, "/v1/embeddings", body).await?)
+                embedding(
+                    &post(
+                        service.address,
+                        "/v1/embeddings",
+                        body,
+                        self.receive_limit.0,
+                    )
+                    .await?,
+                )
             }
             "Ai.rerank" => {
                 let service = self.ai_rerank.as_ref().ok_or_else(|| denied(name))?;
@@ -109,7 +117,7 @@ impl Policy {
                 let body = json!({"model":service.model,"query":query,"documents":docs,
                                   "top_n":docs.len(),"return_documents":false});
                 ranking(
-                    &post(service.address, "/v1/rerank", body).await?,
+                    &post(service.address, "/v1/rerank", body, self.receive_limit.0).await?,
                     docs.len(),
                 )
             }
@@ -128,7 +136,7 @@ impl Policy {
                     "parallel_tool_calls":false
                 });
                 arguments(
-                    &post(service.address, CHAT, body).await?,
+                    &post(service.address, CHAT, body, self.receive_limit.0).await?,
                     tool,
                     shape,
                     rules,

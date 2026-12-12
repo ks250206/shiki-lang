@@ -78,6 +78,9 @@ impl fmt::Display for Ty {
             Self::Array(t) => write!(f, "Array[{t}]"),
             Self::Iterator(t) => write!(f, "Iterator[{t}]"),
             Self::Function(params, result, row) => {
+                if row.async_callback {
+                    f.write_str("async ")?;
+                }
                 f.write_str("fn(")?;
                 for (i, ty) in params.iter().enumerate() {
                     if i > 0 {
@@ -380,7 +383,11 @@ pub struct Globals<'a> {
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
+pub(crate) const PROCESS_OUTPUT: &str = "@host::ProcessOutput";
+pub(crate) const FILE_METADATA: &str = "@host::FileMetadata";
+
 pub fn display_name(name: &str) -> String {
+    let name = name.strip_prefix("@host::").unwrap_or(name);
     name.strip_prefix("@::").unwrap_or(name).replace("::", ".")
 }
 
@@ -483,6 +490,35 @@ impl<'a> Globals<'a> {
                 params.iter().map(|p| p.text.clone()).collect(),
             );
         }
+        // Contextual result types live outside the user namespace. A local
+        // type with the same spelling cannot change the host ABI.
+        for (name, fields) in [
+            (
+                PROCESS_OUTPUT,
+                [
+                    ("code", Ty::Int),
+                    ("stdout", Ty::String),
+                    ("stderr", Ty::String),
+                ],
+            ),
+            (
+                FILE_METADATA,
+                [
+                    ("size", Ty::Int),
+                    ("modified_ms", Ty::Int),
+                    ("kind", Ty::String),
+                ],
+            ),
+        ] {
+            g.parameters.insert(name.into(), vec![]);
+            g.records.insert(
+                name.into(),
+                fields
+                    .into_iter()
+                    .map(|(key, ty)| (key.into(), ty))
+                    .collect(),
+            );
+        }
         g.affine.extend(
             program
                 .structs
@@ -577,6 +613,7 @@ impl<'a> Globals<'a> {
                 .transpose()?
                 .unwrap_or(Ty::Unit);
             let effects = EffectRow {
+                async_callback: false,
                 labels: Effects::from([op.name.text.clone()]),
                 tail: None,
             };
@@ -767,16 +804,24 @@ impl<'a> Globals<'a> {
         if !self.names.contains(name) {
             if args.is_empty() {
                 // User declarations and type parameters retain precedence.
+                if let Some(record) = [PROCESS_OUTPUT, FILE_METADATA]
+                    .into_iter()
+                    .find(|record| display_name(record) == *name)
+                {
+                    return Ok(Ty::Named(record.into(), vec![]));
+                }
                 if let Some(resource) = [
                     "Channel",
                     "Mutex",
                     "Semaphore",
                     "Atomic",
                     "TcpStream",
+                    "TcpChunks",
                     "HttpClient",
                     "HttpServer",
                     "HttpExchange",
                     "WebSocket",
+                    "WebSocketMessages",
                     "GcHeap",
                     "GcRoot",
                     "GcWeak",

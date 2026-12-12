@@ -195,6 +195,9 @@ pub type Effects = std::collections::BTreeSet<String>;
 /// Keep it separate from concrete labels used in package permission reports.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectRow {
+    /// An async callback must be invoked as a task, even after row widening.
+    /// This is part of the calling convention, not a dischargeable label.
+    pub async_callback: bool,
     pub labels: Effects,
     pub tail: Option<String>,
 }
@@ -289,6 +292,8 @@ pub struct Function {
     pub name: Name,
     pub test: bool,
     pub asynchronous: bool,
+    /// A host-authorized C declaration has no Shiki implementation.
+    pub extern_c: bool,
     pub generator: bool,
     pub generics: Vec<TypeParam>,
     pub bounds: Vec<(Name, Name)>,

@@ -33,9 +33,17 @@ fn route_and_middleware_without_network() {
     );
 }
 
-fn exercise(is_tls: bool) {
+fn exercise(is_tls: bool, explicit_clients: bool) {
     let addr = address();
     let mut rules = grants(&addr);
+    let bind = if explicit_clients {
+        let bind = addr.replace("127.0.0.1", "0.0.0.0");
+        rules["listen"] = json!([bind]);
+        rules["http_clients"] = json!([{"address":bind,"allow":["127.0.0.1/32"]}]);
+        bind
+    } else {
+        addr.clone()
+    };
     let dir = tempfile::tempdir().unwrap();
     if is_tls {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -43,7 +51,7 @@ fn exercise(is_tls: bool) {
         fs::write(dir.path().join("key.der"), cert.signing_key.serialize_der()).unwrap();
         rules["tls"] =
             json!([{"address":addr,"name":"localhost","ca_der":cert.cert.der().as_ref()}]);
-        rules["tls_listen"] = json!([{"address":addr,"certificate":"cert.der","key":"key.der"}]);
+        rules["tls_listen"] = json!([{"address":bind,"certificate":"cert.der","key":"key.der"}]);
     }
     let file = dir.path().join("policy.json");
     fs::write(&file, rules.to_string()).unwrap();
@@ -82,7 +90,7 @@ async fn client() -> Result[Unit, String] effects { Async, Network } {
 }
 
 async fn main() effects { Async, Network, Console } {
-  let listening = await LISTEN("ADDR")
+  let listening = await LISTEN("BIND")
   match listening {
     Err(message) => println(message),
     Ok(server) => {
@@ -94,7 +102,7 @@ async fn main() effects { Async, Network, Console } {
   }
 }
 "#.replace("OPEN",if is_tls {r#"Http2.connect("localhost","ADDR")"#}else{r#"Http.connect("ADDR")"#})
-.replace("LISTEN",if is_tls {"Https.listen"}else{"Http.listen"})
+.replace("BIND",&bind).replace("LISTEN",if is_tls {"Https.listen"}else{"Http.listen"})
 .replace("PROTOCOL",if is_tls {"HTTP/2"}else{"HTTP/1.1"}).replace("ADDR",&addr);
     assert_eq!(run(&src, &policy), "[Ok(()), Ok(())]\nOk(())\n");
     TcpListener::bind(addr).unwrap();
@@ -102,11 +110,11 @@ async fn main() effects { Async, Network, Console } {
 
 #[test]
 fn keep_alive_and_repeated_headers() {
-    exercise(false);
+    exercise(false, false);
 }
 #[test]
 fn tls_termination_http2_and_multiplexing() {
-    exercise(true);
+    exercise(true, false);
 }
 
 #[test]
@@ -161,4 +169,515 @@ fn invalid_response_can_be_corrected_but_not_sent_twice() {
         run(&src, &serde_json::from_value(grants(&addr)).unwrap()),
         "[Ok(()), Ok(())]\n"
     );
+}
+
+// Every peer accepts exactly one connection. A reconnect for each operation
+// or a leaked socket cannot make these round trips pass.
+fn stream_case(body: &str, peer: impl FnOnce(std::net::TcpStream) + Send + 'static) -> String {
+    stream_case_with_timeout(1500, body, peer)
+}
+
+fn stream_case_with_timeout(
+    timeout_ms: u32,
+    body: &str,
+    peer: impl FnOnce(std::net::TcpStream) + Send + 'static,
+) -> String {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let socket = server.accept().unwrap().0;
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        peer(socket)
+    });
+    let src = format!(
+        r#"
+        async fn main() -> Result[Unit,String] effects {{ Async, Network, Console }} {{
+            let addr = "{addr}"
+            {body}
+            Ok(())
+        }}
+    "#
+    );
+    let policy = serde_json::from_value(
+        json!({"network":[addr], "receive_limit": 32, "timeout_ms": timeout_ms}),
+    )
+    .unwrap();
+    let output = run(&src, &policy);
+    worker.join().unwrap();
+    output
+}
+
+#[test]
+fn tcp_round_trips_share_one_utf8_and_byte_cursor() {
+    use std::io::{Read, Write};
+    let output = stream_case(
+        r#"
+        let s = (await Tcp.connect(addr))?
+        defer { let _ = await Tcp.close(s) }
+        assert (await Tcp.chunks(s,0)).is_err()
+        assert (await Tcp.recv(s,33)).is_err()
+        assert (await Tcp.send(s, [256])).is_err()
+        let chunks: TcpChunks = (await Tcp.chunks(s,1))?
+        (await Tcp.send(s, "式"))?
+        assert (await Tcp.recv_text(s,1)).is_err()
+        println(await Tcp.recv_text(s,4))
+        (await Tcp.send(s,[0,255]))?
+        println(await Tcp.next(chunks))
+        println(await Tcp.recv(s,1))
+        (await Tcp.send_text(s,"x"))?
+        assert (await Tcp.recv_text(s,1)).is_err()
+        println(await Tcp.next(chunks))
+        println(await Tcp.recv_binary(s))
+        println(await Tcp.next(chunks))
+        println(await Tcp.next(chunks))
+        (await Tcp.close(s))?
+        assert (await Tcp.next(chunks)).is_err()
+    "#,
+        |mut socket| {
+            let mut request = [0u8; 3];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(&request, "式".as_bytes());
+            socket.write_all("🍵".as_bytes()).unwrap();
+            socket.read_exact(&mut request[..2]).unwrap();
+            assert_eq!(&request[..2], &[0, 255]);
+            socket.write_all(&[255, 0]).unwrap();
+            socket.read_exact(&mut request[..1]).unwrap();
+            assert_eq!(request[0], b'x');
+            socket.write_all("é".as_bytes()).unwrap();
+        },
+    );
+    assert_eq!(
+        output,
+        "Ok(Some(🍵))\nOk(Some([255]))\nOk(Some([0]))\nOk(Some([195]))\nOk(Some([169]))\nOk(None)\nOk(None)\n"
+    );
+}
+
+#[test]
+fn websocket_iterator_observes_frames_and_stable_eof() {
+    use tokio_tungstenite::tungstenite::{Message, accept};
+    let output = stream_case(
+        r#"
+        let ws = (await WebSocket.connect(addr, "/"))?
+        let frames: WebSocketMessages = (await WebSocket.messages(ws))?
+        assert (await WebSocket.send(ws, [-1])).is_err()
+        (await WebSocket.send(ws, "é"))?
+        println(await WebSocket.next(frames))
+        (await WebSocket.send(ws, [0,255]))?
+        println(await WebSocket.next(frames))
+        (await WebSocket.send_text(ws, "last"))?
+        println(await WebSocket.recv_text(ws))
+        println(await WebSocket.next(frames))
+        println(await WebSocket.next(frames))
+        assert (await WebSocket.send(ws, "closed")).is_err()
+        (await WebSocket.close(ws))?
+    "#,
+        |socket| {
+            let mut ws = accept(socket).unwrap();
+            for expected in [
+                Message::text("é"),
+                Message::binary(vec![0, 255]),
+                Message::text("last"),
+            ] {
+                assert_eq!(ws.read().unwrap(), expected);
+                ws.send(expected).unwrap();
+            }
+            ws.close(None).unwrap();
+            let _ = ws.read();
+        },
+    );
+    assert_eq!(
+        output,
+        "Ok(Some((text, [195, 169])))\nOk(Some((binary, [0, 255])))\nOk(Some(last))\nOk(None)\nOk(None)\n"
+    );
+}
+
+fn expect_disconnect(mut socket: std::net::TcpStream) {
+    use std::io::{ErrorKind, Read};
+    match socket.read(&mut [0; 1]) {
+        Ok(0) => (),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) => {}
+        result => panic!("peer did not observe disconnect: {result:?}"),
+    }
+}
+
+#[test]
+fn iterator_timeout_closes_every_alias_and_the_remote_socket() {
+    let output = stream_case(
+        r#"
+        let s = (await Tcp.connect(addr))?
+        let chunks = (await Tcp.chunks(s,1))?
+        println(await Task.timeout(50,Tcp.next(chunks)))
+        println(await Tcp.send(s,"after"))
+        println(await Tcp.next(chunks))
+    "#,
+        expect_disconnect,
+    );
+    assert_eq!(
+        output,
+        "Err(timeout)\nErr(stream closed)\nErr(stream closed)\n"
+    );
+    let output = stream_case(
+        r#"
+        let s = (await WebSocket.connect(addr,"/"))?
+        let frames = (await WebSocket.messages(s))?
+        println(await Task.timeout(50,WebSocket.next(frames)))
+        println(await WebSocket.send(s,"after"))
+        println(await WebSocket.next(frames))
+    "#,
+        |socket| {
+            let socket = tokio_tungstenite::tungstenite::accept(socket).unwrap();
+            expect_disconnect(socket.into_inner());
+        },
+    );
+    assert_eq!(
+        output,
+        "Err(timeout)\nErr(WebSocket closed)\nErr(WebSocket closed)\n"
+    );
+}
+
+#[test]
+fn selecting_busy_receiver_cancels_and_closes_the_blocked_iterator() {
+    let output = stream_case(
+        r#"
+        let s = (await Tcp.connect(addr))?
+        let chunks = (await Tcp.chunks(s,1))?
+        println(await Task.select(Tcp.next(chunks), Tcp.next(chunks)))
+        println(await Tcp.recv(s))
+    "#,
+        expect_disconnect,
+    );
+    assert!(
+        output.ends_with(", Err(TCP reader busy))\nErr(stream closed)\n"),
+        "{output}"
+    );
+    let output = stream_case(
+        r#"
+        let s = (await WebSocket.connect(addr,"/"))?
+        let frames = (await WebSocket.messages(s))?
+        println(await Task.select(WebSocket.next(frames), WebSocket.next(frames)))
+        println(await WebSocket.recv(s))
+    "#,
+        |socket| {
+            let socket = tokio_tungstenite::tungstenite::accept(socket).unwrap();
+            expect_disconnect(socket.into_inner());
+        },
+    );
+    assert!(
+        output.ends_with(", Err(WebSocket busy))\nErr(WebSocket closed)\n"),
+        "{output}"
+    );
+}
+
+#[test]
+fn stream_calls_require_network_and_check_the_payload_and_cursor_type() {
+    for (effects, call, code) in [
+        ("Async", "Tcp.next(chunks)", "SHK-E001"),
+        ("Async", "WebSocket.send(ws, [1])", "SHK-E001"),
+        ("Async, Network", "WebSocket.next(chunks)", "SHK-T001"),
+        ("Async, Network", "Tcp.send(s, true)", "SHK-T001"),
+        ("Async, Network", "WebSocket.send(ws, [false])", "SHK-T001"),
+    ] {
+        let p = shiki_syntax::parse(&format!(
+            "async fn use_socket(s: TcpStream, ws: WebSocket, chunks: TcpChunks) effects {{ {effects} }} {{ let _ = await {call} }}"
+        )).unwrap();
+        assert_eq!(check(&p).err().unwrap().code, code, "{call}");
+    }
+}
+
+#[test]
+fn http_clients_permits_an_explicit_listener_for_plain_and_tls() {
+    exercise(false, true);
+    exercise(true, true);
+}
+
+#[test]
+fn http_clients_must_match_both_the_listener_and_the_incoming_address() {
+    let addr = address();
+    let bind = addr.replace("127.0.0.1", "0.0.0.0");
+    let src = r#"async fn main() effects { Async, Network, Console } {
+        println(await Http.listen("BIND"))
+        println(await WebSocket.accept("BIND","/"))
+    }"#
+    .replace("BIND", &bind);
+    for policy in [
+        json!({"listen":[bind]}),
+        json!({"http_clients":[{"address":bind,"allow":["127.0.0.0/8"]}]}),
+        json!({"listen":[bind],"http_clients":[{"address":addr,"allow":["127.0.0.0/8"]}]}),
+    ] {
+        assert_eq!(
+            run(&src, &serde_json::from_value(policy).unwrap()),
+            "Err(permission denied: Http.listen)\nErr(permission denied: WebSocket.accept)\n"
+        );
+    }
+    // The actual TCP peer is 127.0.0.1. Even a forged forwarding header
+    // cannot make it match the configured documentation-only subnet.
+    let policy = json!({
+        "network":[addr],"listen":[bind],"timeout_ms":1500,
+        "http_clients":[{"address":bind,"allow":["192.0.2.0/24"]}]
+    });
+    let src = r#"
+        async fn main() -> Result[Unit,String] effects { Async, Network, Console } {
+            let s = (await Http.listen("BIND"))?
+            println(await WebSocket.accept("BIND","/"))
+            let reply = await Http.request("ADDR","GET","/",[("X-Forwarded-For","192.0.2.10")],[])
+            println(reply.is_err())
+            println(await Task.timeout(50,Http.accept(s)))
+            await Http.close(s)
+        }
+    "#
+    .replace("BIND", &bind)
+    .replace("ADDR", &addr);
+    assert_eq!(
+        run(&src, &serde_json::from_value(policy).unwrap()),
+        "Err(permission denied: WebSocket.accept)\ntrue\nErr(timeout)\n"
+    );
+}
+
+#[test]
+fn one_shot_server_rejects_unlisted_clients_before_the_handler() {
+    use std::time::{Duration, Instant};
+    let addr = address();
+    let client = addr.clone();
+    let worker = std::thread::spawn(move || {
+        let start = Instant::now();
+        loop {
+            if let Ok(socket) = std::net::TcpStream::connect(&client) {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                expect_disconnect(socket);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    });
+    let policy =
+        json!({"listen":[addr],"http_clients":[{"address":addr,"allow":["2001:db8::/32"]}]});
+    let source =
+        include_str!("../../../examples/http-server.shiki").replace("127.0.0.1:8080", &addr);
+    assert_eq!(
+        run(&source, &serde_json::from_value(policy).unwrap()),
+        "Err(permission denied: HTTP client)\n"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn malformed_empty_and_duplicate_client_grants_are_not_silently_widened() {
+    let addr = "127.0.0.1:8080";
+    let rule = json!({"address":addr,"allow":["192.0.2.0/24"]});
+    for grants in [
+        json!([rule, rule]),
+        json!([{"address":addr,"allow":[]}]),
+        json!([{"address":addr,"allow":["192.0.2.3/24"]}]),
+        json!([{"address":addr,"allow":["127.0.0.1"]}]),
+        json!([{"address":addr,"allow":["::/129"]}]),
+        json!([{"address":"0.0.0.0:0","allow":["127.0.0.0/8"]}]),
+    ] {
+        assert!(
+            serde_json::from_value::<Policy>(json!({"http_clients":grants})).is_err(),
+            "{grants}"
+        );
+    }
+}
+
+#[test]
+fn tcp_chapter_example_counts_multiple_chunks_until_eof() {
+    use std::io::{Read, Write};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut socket = server.accept().unwrap().0;
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let mut buf = vec![0; request.len()];
+        socket.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, request);
+        let header = b"HTTP/1.1 200 OK\r\nContent-Length: 2049\r\n\r\n";
+        socket.write_all(header).unwrap();
+        socket.write_all(&[42; 2049]).unwrap();
+        header.len() + 2049
+    });
+    let source = include_str!("../../../examples/tcp-chunks.shiki")
+        .replace("127.0.0.1:8080", &addr.to_string());
+    let policy = serde_json::from_value(json!({"network":[addr]})).unwrap();
+    let output = run(&source, &policy);
+    assert_eq!(output, format!("Ok({})\n", worker.join().unwrap()));
+}
+
+#[test]
+fn incomplete_utf8_is_bounded_by_both_eof_and_the_host_deadline() {
+    use std::io::Write;
+    for eof in [false, true] {
+        let output = stream_case_with_timeout(
+            200,
+            r#"
+            let s = (await Tcp.connect(addr))?
+            println((await Tcp.recv_text(s)).is_err())
+            println(await Tcp.recv(s))
+        "#,
+            move |mut socket| {
+                socket.write_all(&[0xf0, 0x9f]).unwrap();
+                if eof {
+                    socket.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+                expect_disconnect(socket);
+            },
+        );
+        assert_eq!(output, "true\nErr(stream closed)\n");
+    }
+}
+
+#[test]
+fn async_handler_runs_under_the_serving_policy_and_returns_one_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("message.txt"), "shiki").unwrap();
+    for allow_file in [true, false] {
+        let addr = address();
+        let mut grant = grants(&addr);
+        if allow_file {
+            grant["read_root"] = json!(".");
+        }
+        let file = dir.path().join("policy.json");
+        fs::write(&file, grant.to_string()).unwrap();
+        let policy = Policy::load(file.to_str().unwrap()).unwrap();
+        let src = r#"
+import std.http
+import std.web
+import std.bytes
+
+async fn handler(req: http.Request) -> Result[http.Response,String] effects { Async, FileSystem } {
+  assert req.path == "/message"
+  let value = (await Fs.read_text("message.txt"))?
+  http.text(200, value)
+}
+async fn client() -> Result[Unit,String] effects { Async, Network, Console } {
+  let response = (await web.request("ADDR",http.request("GET","/message")))?
+  println((response.status,bytes.from_utf8(response.body)?))
+  Ok(())
+}
+async fn main() -> Result[Unit,String] effects { Async, Console, Network, FileSystem } {
+  let server = (await Http.listen("ADDR"))?
+  assert (await web.serve_async(server,handler,-1)) == Err("invalid request count")
+  let pair = await Task.join(web.serve_async(server,handler,1),client())
+  println(pair)
+  await Http.close(server)
+}
+"#
+        .replace("ADDR", &addr);
+        let expected = if allow_file {
+            "(200, shiki)\n[Ok(()), Ok(())]\n"
+        } else {
+            "(500, )\n[Err(permission denied: Fs.read_text), Ok(())]\n"
+        };
+        assert_eq!(run(&src, &policy), expected);
+    }
+}
+
+#[test]
+fn async_callbacks_retain_residual_effects_and_require_await() {
+    let source = r#"
+import std.http
+import std.web
+async fn handler(req: http.Request) -> Result[http.Response,String] effects { Async, FileSystem } {
+  http.text(200,(await Fs.read_text("item"))?)
+}
+async fn run(server: HttpServer) -> Result[Unit,String] effects { Async, Network } {
+  await web.serve_async(server,handler,1)
+}
+"#;
+    let reject = |src: &str, code: &str| {
+        let program = load(src, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+        let error = check(&program).err().expect("must reject invalid handler");
+        assert_eq!(error.code, code, "{error:?}");
+    };
+    reject(source, "SHK-E001");
+    reject(
+        &source
+            .replace("async fn handler", "fn handler")
+            .replace("(await Fs.read_text(\"item\"))?", "\"local\""),
+        "SHK-E002",
+    );
+    reject(
+        "async fn call(f: async fn(Int) -> Int effects { Async }) -> Int effects { Async } { f(1) }",
+        "SHK-E002",
+    );
+    reject(
+        "async fn call(f: async fn(Int) -> Int effects { Async }) -> Int effects { Async } { let alias = f; alias(1) }",
+        "SHK-E002",
+    );
+    reject(
+        "async fn call(f: async fn(Int) -> Int effects { Async }) -> Int effects { Async } { await f(true) }",
+        "SHK-T001",
+    );
+    reject(
+        "fn use_sync(f: fn(Int) -> Int effects { Async }) -> Int effects { Async } { f(1) }\nasync fn call(f: async fn(Int) -> Int effects { Async }) -> Int effects { Async } { use_sync(f) }",
+        "SHK-E002",
+    );
+    assert_eq!(
+        shiki_syntax::parse("async fn call(f: async fn(Int) -> Int) effects { Async } {}")
+            .err()
+            .unwrap()
+            .code,
+        "SHK-E001"
+    );
+}
+
+#[test]
+fn forwarded_async_callbacks_keep_their_effect_row_and_cancellation_scope() {
+    let source = r#"
+async fn apply(f: async fn(Int) -> Int effects { Async | e }, x: Int) -> Int effects { Async | e } {
+  await f(x)
+}
+async fn forward(f: async fn(Int) -> Int effects { Async | e }, x: Int) -> Int effects { Async | e } {
+  await apply(f,x)
+}
+async fn delayed(x: Int) -> Int effects { Async, Clock } {
+  let result = await Task.sleep(x)
+  x + 1
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await forward(delayed,0))
+  println(await Task.timeout(5,forward(delayed,1000)))
+}
+"#;
+    assert_eq!(run(source, &Policy::default()), "1\nErr(timeout)\n");
+}
+
+#[test]
+fn parameter_routes_and_queries_preserve_order_and_decoding_boundaries() {
+    let source = r#"
+import std.http
+fn hit(req: http.Request, params: Array[(String, String)]) -> http.Response {
+  assert params == [("group","a+b"),("id","式/1")]
+  http.empty(200)
+}
+fn miss(req: http.Request) -> http.Response { http.empty(404) }
+fn exercise() -> Result[Bool,String] {
+  let route = http.route_params("GET","/{group}/items/{id}",hit,miss)
+  let req = http.request("GET","/a+b/items/%E5%BC%8F%2F1?tag=a+b&tag=%2B&k=a=b?&flag")
+  assert route(req).status == 200
+  assert http.query(req)? == [("tag","a b"),("tag","+"),("k","a=b?"),("flag","")]
+  assert route(http.request("GET","/a/items/")).status == 404
+  assert route(http.request("GET","/a/items/%q3")).status == 400
+  assert route(http.request("POST",req.path)).status == 404
+  assert http.path_params("/{id}/items/{id}",req).is_err()
+  assert http.path_params("/{x",req).is_err()
+  assert http.query(http.request("GET","/?x=%ef")).is_err()
+  assert http.query(http.request("GET","/?x=%")).is_err()
+  assert http.query(http.request("GET","/"))?.is_empty()
+  Ok(true)
+}
+fn main() { assert exercise().unwrap_or(false) }
+"#;
+    assert_eq!(run(source, &Policy::default()), "");
 }

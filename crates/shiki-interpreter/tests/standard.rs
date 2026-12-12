@@ -302,3 +302,74 @@ fn main() {
     assert!(checked.runtime_features().is_empty());
     assert!(!checked.lower().unwrap().contains("standard::binary::call"));
 }
+
+#[test]
+fn regex_groups_split_and_field_adapters_distinguish_missing_and_invalid() {
+    verify(
+        r#"
+import std.regex
+import std.serde
+fn run() -> Result[Bool,String] {
+  let p = "(?P<name>試料)([0-9]+)?"
+  assert regex.capture(p,"試料42",0)? == Some("試料42")
+  assert regex.capture_named(p,"試料42","name")? == Some("試料")
+  assert regex.capture(p,"試料42",2)? == Some("42")
+  assert regex.capture(p,"試料",2)? == None
+  assert regex.capture(p,"none",1)? == None
+  assert regex.capture(p,"none",-1).is_err()
+  assert regex.capture(p,"none",3).is_err()
+  assert regex.capture_named(p,"試料","unknown").is_err()
+  assert regex.split("[,;]","a,,試料;")? == ["a","","試料",""]
+  assert regex.split("(","bad").is_err()
+  let fields = [("id", 7), ("x", 0)]
+  let mapped = serde.rename(fields,"id","sensor")?
+  assert mapped == [("sensor",7),("x",0)]
+  assert serde.with_default(mapped,"x",2)? == mapped
+  assert serde.with_default(mapped,"y",2)? == mapped.push(("y",2))
+  assert serde.rename(fields,"id","x").is_err()
+  assert serde.rename(fields,"missing","new").is_err()
+  assert serde.with_default(fields.push(("id",8)),"id",0).is_err()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn standard_host_wrappers_require_explicit_environment_and_random_grants() {
+    let source = r#"
+import std.env
+import std.uuid
+async fn main() effects { Async, Environment, Random, Console } {
+  let items = await env.list()
+  let id = await uuid.v4()
+  println(items.is_ok())
+  println(id.is_ok())
+  if items.is_ok() {
+    let pairs = items.unwrap_or([])
+    assert pairs.len() == 1
+    assert pairs[0].0 == "CARGO_PKG_NAME"
+  }
+  match id {
+    Ok(x) => println(uuid.format(x)),
+    Err(e) => println("denied"),
+  }
+}
+"#;
+    assert_eq!(run(source, json!({})).unwrap(), "false\nfalse\ndenied\n");
+    let out = run(
+        source,
+        json!({"environment":["CARGO_PKG_NAME","CARGO_PKG_NAME","SHIKI_MISSING_56"],"random":true}),
+    )
+    .unwrap();
+    let id = out.strip_prefix("true\ntrue\n").unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(id.trim()).unwrap().get_version_num(),
+        4
+    );
+    assert_eq!(
+        run(source, json!({"environment":["bad=name"]})).unwrap(),
+        "false\nfalse\ndenied\n"
+    );
+}

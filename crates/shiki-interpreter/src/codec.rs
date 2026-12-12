@@ -378,7 +378,7 @@ fn write_fields(shapes: &[Shape], values: &[V], out: &mut String) -> Data<()> {
 }
 
 impl Shape {
-    fn write_json(&self, value: &V, out: &mut String) -> Data<()> {
+    pub(crate) fn write_json(&self, value: &V, out: &mut String) -> Data<()> {
         match (self, value) {
             (Self::Text, V::Lit(L::String(s))) => quote(s, out)?,
             (Self::Char, V::Lit(L::Char(c))) => quote(&c.to_string(), out)?,

@@ -104,7 +104,7 @@ Ok(3)
 
 ## ローカルで1件だけ HTTP に応答する
 
-次のサーバーはループバックで1件の HTTP/1.1 リクエストを受け付け、応答後に終了します。ハンドラーはメソッド、クエリを含むパス、本文を受け取る純粋な関数です。本文は UTF-8 の文字列で、送受信とも64 KiBまでです。
+次のサーバーはループバックで1件の HTTP/1.1 リクエストを受け付け、応答後に終了します。ハンドラーはメソッド、クエリを含むパス、本文を受け取る純粋な関数です。本文は UTF-8 の文字列で、既定では送受信とも64 KiBまでです。
 
 ```shiki title="examples/http-server.shiki"
 fn respond(method: String, path: String, body: String) -> String {
@@ -132,7 +132,24 @@ shiki run examples/http-server.shiki --policy examples/loopback.json
 curl --data 'hello' http://127.0.0.1:8080/echo
 ```
 
-GET と POST を受け付けます。待受は `listen` に明示したループバックのアドレスとポートに限ります。同じコンピューター上のほかのプロセスも接続できる点に注意してください。
+GET と POST を受け付けます。`listen` だけを指定した場合はループバックでしか待ち受けられません。同じコンピューター上のほかのプロセスも接続できる点に注意してください。
+
+## HTTP の接続元を限定する
+
+LAN 内の端末から接続を受け付けるには、待受先と許可する接続元を分けて指定します。たとえば、サーバーのアドレスが `192.0.2.10` で、同じサブネットの端末だけに応答する場合は次のように `host.json` を設定します。例のアドレスは実際の値に置き換えてください。
+
+```json
+{
+  "listen": ["192.0.2.10:8080"],
+  "http_clients": [
+    {"address": "192.0.2.10:8080", "allow": ["192.0.2.0/24"]}
+  ]
+}
+```
+
+- `Http.serve_once`、`Http.listen`、`Https.listen` に渡すアドレスは、ポートも含めて `listen` と `http_clients` の `address` に一致させます。HTTPS ではさらに [TLS の設定](../http-server/) が必要です。
+- `allow` には IPv4 または IPv6 の CIDR を列挙します。端末1台だけなら `192.0.2.25/32` や `2001:db8::25/128` のように指定します。指定した範囲にループバックは自動で追加されません。
+- 判定に使うのは直接接続した相手の IP アドレスです。リバースプロキシ経由ならプロキシのアドレスになります。転送ヘッダーは判定に使いません。WebSocket の待受と外向きの通信にはこの許可は適用されません。
 
 ## DNS・HTTPS・TCP を使う
 
@@ -148,4 +165,43 @@ GET と POST を受け付けます。待受は `listen` に明示したループ
 
 - `await Dns.resolve("localhost", 8443)` は OS の名前解決を使い、`network` にも含まれる接続先を `Array[String]` で返します。許可先が1つもなければ `Err` です。
 - `await Https.get("localhost", "127.0.0.1:8443", "/")` は指定したアドレスに直接接続し、証明書の信頼性とホスト名を検証します。信頼の起点は既定で WebPKI の公開ルートです。開発用の独自 CA を使う場合は `tls` の項目に `ca_der` としてその CA 証明書の DER バイト配列を指定します。その接続では指定した CA だけを信頼します。リダイレクトは追いません。
-- `await Tcp.connect(addr)` は `network` にある接続先との平文 TCP ストリームを返します。`await Tcp.write(stream, [65, 66])` はバイト列を送り、`await Tcp.read(stream, 1024)` は最大1024バイトを受け取ります。空の配列は入力の終わりです。1回の読み書きは64 KiBまでで、書き込み途中の中止では一部だけ届くことがあります。`await Tcp.close(stream)` は共有している全員の接続を閉じます。
+- `await Tcp.connect(addr)` は `network` で許可された宛先に平文で接続し、`TcpStream` を返します。接続を閉じるまで何度でも送受信できます。
+
+## TCP を少しずつ読み取る
+
+先ほどの1件だけ応答するサーバーを起動し直し、もう一方の端末で次の例を実行します。クライアント用の `client.json` に `{"network":["127.0.0.1:8080"]}` を保存してください。
+
+```sh
+shiki run examples/tcp-chunks.shiki --policy client.json
+```
+
+`Tcp.chunks` は非同期イテレーター `TcpChunks` を作ります。`Tcp.next` を呼ぶたびに最大1024バイトを読み取り、相手が送信を終えると `Ok(None)` を返します。この例では HTTP ヘッダーも含めて受信バイト数を数えます。
+
+```shiki title="examples/tcp-chunks.shiki"
+async fn download(addr: String) -> Result[Int, String] effects { Async, Network } {
+  let socket = (await Tcp.connect(addr))?
+  defer {
+    let _ = await Tcp.close(socket)
+  }
+  let chunks = (await Tcp.chunks(socket, 1024))?
+  (await Tcp.send(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+  let mut total = 0
+  while true {
+    match (await Tcp.next(chunks))? {
+      Some(data) => { total += data.len() },
+      None => break,
+    }
+  }
+  Ok(total)
+}
+
+async fn main() effects { Async, Network, Console } {
+  println(await download("127.0.0.1:8080"))
+}
+```
+
+`Tcp.send` には UTF-8 で送る文字列か、0〜255 の整数の配列を渡します。送信は1回64 KiBまでです。直接受信する場合は `Tcp.recv(socket, n)` を使います。`Tcp.recv_text(socket, n)` は UTF-8 の文字の途中で区切らないように読み取ります。`n` は最大バイト数です。省略するとポリシーの `receive_limit`（既定64 KiB）になります。日本語や絵文字を読む場合は4以上にしてください。
+
+TCP の1回の送信が、受信側で複数回に分かれたり、他の送信とまとまったりします。メッセージの区切りが必要なら、長さや区切り文字を決めるか、[WebSocket](../websocket/) を使います。
+
+`Tcp.close` は接続を共有するすべての変数とイテレーターに作用します。送信や `recv`、`recv_text`、`next` の途中で期限切れや中止が起きた場合も接続が閉じます。送信済みの部分は取り消せません。従来の `Tcp.read(socket, n)` は EOF で空の配列を返し、待機がタイムアウトしても同じ接続で読み直せます。

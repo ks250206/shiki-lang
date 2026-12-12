@@ -154,3 +154,16 @@ SHIKI_MODE=demo shiki run examples/environment.shiki --policy policy.json
 ```
 
 最初の行は `Ok(Some(demo))`、次の行は生成した UUID を含む `Ok` になります。許可した変数が未設定なら `Ok(None)` です。環境変数の値はプログラムから表示できるため、機密情報を含む変数を例に使わないでください。
+
+## グループに付けた名前で取り出す
+
+`regex.capture_named("(?P<id>[0-9]+)", "試料42", "id")?` は `Some("42")` です。`regex.capture(pattern, text, 0)?` は最初の一致全体、1 以降は左から数えたグループです。省略可能な部分がなければ `None`、番号や名前が存在しなければ `Err` です。`regex.split("[,;]", "x,,y;")?` は空欄を保ちます。区切りは 1,024 回までです。
+
+## 許可した環境変数と UUID v4
+
+`await env.list()` で取得できるのは、ポリシーに列挙した変数のうち設定済みの名前と値だけです。名前順で重複を除き、合計 64 KiB を上限とします。権限が空なら拒否されます。`await uuid.v4()` はホストの乱数を使い、成功時は `uuid.UUID` を返します。`Async` に加え、前者は `Environment`、後者は `Random` の効果を宣言してください。
+
+## Web とデータ変換
+
+- [HTTP サーバー](../http-server/) の `http.route_params` はパス変数を受け取り、`http.query` はクエリを順序付きの組に分けます。`web.serve_async` では権限付きの入出力が使えます。
+- [型付き変換](../formats/) の `serde.rename` と `serde.with_default` は名前と値の組に対する純粋な変換です。

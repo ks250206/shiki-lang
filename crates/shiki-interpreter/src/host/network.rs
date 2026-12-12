@@ -1,20 +1,18 @@
-//! Explicit DNS, authenticated HTTPS, stream I/O and a single loopback request.
+//! Explicit DNS, authenticated HTTPS, stream I/O and single-request HTTP.
 //! Resolving a name never authorizes an address. TLS connects to an exact
 //! granted numeric address, with a separately granted certificate identity.
 mod http3;
+mod tcp;
 
-use super::{
-    Control, Error, LIMIT, Policy, Result, Value, array, files, http, int, string, sync::handle,
-    text,
-};
+use super::{Control, Error, LIMIT, Policy, Result, Value, files, http, string, text};
 use serde::Deserialize;
-use shiki_syntax::{Literal, Span};
+use shiki_syntax::Literal;
 use std::{
     cell::{Cell, RefCell},
-    io::{ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr},
-    sync::{Arc, Mutex},
-    time::Duration,
+    collections::HashMap,
+    io::Read,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{
@@ -59,7 +57,7 @@ impl Endpoint {
         Ok(config)
     }
 
-    async fn get(&self, path: &str) -> Result<Value> {
+    async fn get(&self, path: &str, limit: usize) -> Result<Value> {
         let id = dns_name(&self.name)?;
         if !path.starts_with('/') || path.len() > LIMIT {
             return Err("invalid HTTPS path".into());
@@ -74,67 +72,7 @@ impl Endpoint {
         } else {
             format!("{}:{}", self.name, self.address.port())
         };
-        http(stream, host, path, None).await.map(string)
-    }
-}
-
-// Store a nonblocking OS socket, independent of the short-lived reactor of
-// any one task. Never hold the state lock across an await.
-struct Stream(Mutex<Option<std::net::TcpStream>>);
-
-impl Stream {
-    async fn io(&self, op: &str, args: &[Value]) -> Result<Value> {
-        let unit = Value::Lit(Literal::Unit);
-        let mut socket = {
-            let mut state = self.0.lock().unwrap();
-            if op == "Tcp.close" {
-                if let Some(s) = state.take() {
-                    let _ = s.shutdown(Shutdown::Both);
-                }
-                return Ok(unit);
-            }
-            state.as_ref().ok_or("stream closed")?.try_clone()?
-        };
-        let pause = || tokio::time::sleep(Duration::from_millis(3));
-        if op == "Tcp.read" {
-            let n = usize::try_from(args[1].integer())
-                .ok()
-                .filter(|n| (1..=LIMIT).contains(n))
-                .ok_or("expected a read size of 1..65536")?;
-            let mut bytes = vec![0; n];
-            loop {
-                match socket.read(&mut bytes) {
-                    Ok(n) => {
-                        return Value::array(
-                            bytes[..n].iter().map(|v| int(i64::from(*v))).collect(),
-                            Span::default(),
-                        )
-                        .map_err(|d| d.message.into());
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => pause().await,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        let values = array(&args[1]);
-        if values.len() > LIMIT {
-            return Err("write exceeds 64 KiB".into());
-        }
-        let bytes = values
-            .iter()
-            .map(|v| u8::try_from(v.integer()))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| "expected bytes in 0..255")?;
-        let mut remaining = bytes.as_slice();
-        while !remaining.is_empty() {
-            match socket.write(remaining) {
-                Ok(0) => return Err("stream closed".into()),
-                Ok(n) => remaining = &remaining[n..],
-                Err(e) if e.kind() == ErrorKind::WouldBlock => pause().await,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(unit)
+        http(stream, host, path, None, limit).await.map(string)
     }
 }
 
@@ -173,21 +111,9 @@ impl Policy {
                     .iter()
                     .find(|e| e.address == addr && e.name == name)
                     .ok_or_else(denied)?
-                    .get(text(&args[2]))
+                    .get(text(&args[2]), self.receive_limit.0)
                     .await
             }
-            "Tcp.connect" => {
-                let addr = text(&args[0]).parse::<SocketAddr>()?;
-                if !self.network.contains(&addr) {
-                    return Err(denied());
-                }
-                let stream = TcpStream::connect(addr).await?.into_std()?;
-                Ok(Value::Handle(
-                    "TcpStream",
-                    Arc::new(Stream(Mutex::new(Some(stream)))),
-                ))
-            }
-            "Tcp.read" | "Tcp.write" | "Tcp.close" => handle::<Stream>(&args[0]).io(op, args).await,
             _ => unreachable!("checked network operation"),
         }
     }
@@ -201,9 +127,13 @@ impl Policy {
         let addr = text(addr)
             .parse::<SocketAddr>()
             .map_err(|e| e.to_string())?;
-        if !addr.ip().is_loopback() || addr.port() == 0 || !self.listen.contains(&addr) {
-            return Err("permission denied: Http.serve_once".into());
-        }
+        let peers = self
+            .http_peers(addr)
+            .ok_or("permission denied: Http.serve_once")?;
+        let ctrl = Control {
+            host_timeout: Some(self.timeout()),
+            ..ctrl.clone()
+        };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -212,7 +142,7 @@ impl Policy {
                 tokio::select! {
                     biased;
                     _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
-                    result=serve_once(addr,handler)=>result.map_err(|e| e.to_string())
+                    result=serve_once(addr,peers,handler,self.receive_limit.0)=>result.map_err(|e| e.to_string())
                 }
             })
     }
@@ -220,7 +150,9 @@ impl Policy {
 
 async fn serve_once(
     addr: SocketAddr,
+    peers: Peers,
     handler: impl FnMut(Vec<Value>) -> std::result::Result<String, ()>,
+    limit: usize,
 ) -> Result<Value> {
     use http_body_util::{BodyExt, Full, Limited};
     use hyper::{
@@ -232,8 +164,8 @@ async fn serve_once(
     let listener = TcpListener::bind(addr).await?;
     let (socket, peer) = listener.accept().await?;
     drop(listener);
-    if !peer.ip().is_loopback() {
-        return Err("expected loopback peer".into());
+    if !peers.allows(peer.ip()) {
+        return Err("permission denied: HTTP client".into());
     }
     let handler = RefCell::new(handler);
     let served = Cell::new(false);
@@ -252,7 +184,7 @@ async fn serve_once(
         }
         let method = request.method().to_string();
         let path = request.uri().to_string();
-        let Ok(body) = Limited::new(request.into_body(), LIMIT).collect().await else {
+        let Ok(body) = Limited::new(request.into_body(), limit).collect().await else {
             return reply(413, "invalid or oversized body".into());
         };
         let Ok(body) = String::from_utf8(body.to_bytes().to_vec()) else {
@@ -326,9 +258,7 @@ impl Identity {
 
 impl Policy {
     pub(super) fn tls_listener_allowed(&self, addr: SocketAddr) -> bool {
-        addr.ip().is_loopback()
-            && addr.port() != 0
-            && self.listen.contains(&addr)
+        self.http_peers(addr).is_some()
             && self
                 .tls_listen
                 .iter()
@@ -389,5 +319,106 @@ impl Policy {
         Ok(TlsConnector::from(Arc::new(config))
             .connect(id, stream)
             .await?)
+    }
+}
+
+// An inbound grant is scoped to exactly one HTTP listener. Neither another
+// port nor a WebSocket or outbound connection inherits its permissions.
+#[derive(Default, Deserialize)]
+#[serde(try_from = "Vec<ClientRule>")]
+pub(super) struct HttpClients(HashMap<SocketAddr, Arc<[ipnet::IpNet]>>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientRule {
+    address: SocketAddr,
+    allow: Vec<String>,
+}
+
+impl TryFrom<Vec<ClientRule>> for HttpClients {
+    type Error = &'static str;
+
+    fn try_from(rules: Vec<ClientRule>) -> std::result::Result<Self, Self::Error> {
+        let mut grants = HashMap::new();
+        for rule in rules {
+            if rule.address.port() == 0 || rule.allow.is_empty() {
+                return Err("http_clients requires a nonzero port and at least one CIDR");
+            }
+            let ranges = rule
+                .allow
+                .iter()
+                .map(|s| {
+                    let range = s
+                        .parse::<ipnet::IpNet>()
+                        .map_err(|_| "invalid http_clients CIDR")?;
+                    if range != range.trunc() {
+                        return Err("http_clients must use a network address without host bits");
+                    }
+                    Ok(range)
+                })
+                .collect::<std::result::Result<Vec<_>, Self::Error>>()?;
+            if grants.insert(rule.address, ranges.into()).is_some() {
+                return Err("duplicate http_clients listener");
+            }
+        }
+        Ok(Self(grants))
+    }
+}
+
+pub(super) struct Peers(Option<Arc<[ipnet::IpNet]>>);
+
+impl Peers {
+    pub(super) fn allows(&self, peer: IpAddr) -> bool {
+        // A dual-stack listener can see IPv4 clients as ::ffff:a.b.c.d.
+        let peer = peer.to_canonical();
+        match &self.0 {
+            Some(ranges) => ranges.iter().any(|range| range.contains(&peer)),
+            None => peer.is_loopback(),
+        }
+    }
+}
+
+impl Policy {
+    pub(super) fn http_peers(&self, address: SocketAddr) -> Option<Peers> {
+        if address.port() == 0 || !self.listen.contains(&address) {
+            return None;
+        }
+        let ranges = self.http_clients.0.get(&address);
+        if ranges.is_none() && !address.ip().is_loopback() {
+            return None;
+        }
+        Some(Peers(ranges.cloned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_peers_match_ipv4_mapped_and_ipv6_addresses_without_crossing_families() {
+        let local = "127.0.0.1:8080";
+        let bind = "[::]:8080";
+        let policy: Policy = serde_json::from_value(serde_json::json!({
+            "listen":[local, bind],
+            "http_clients":[{"address":bind,"allow":["192.0.2.0/24","2001:db8:abcd::/48"]}]
+        }))
+        .unwrap();
+        let defaults = policy.http_peers(local.parse().unwrap()).unwrap();
+        assert!(defaults.allows("127.0.0.2".parse().unwrap()));
+        assert!(!defaults.allows("192.0.2.7".parse().unwrap()));
+        let explicit = policy.http_peers(bind.parse().unwrap()).unwrap();
+        for addr in ["192.0.2.7", "::ffff:192.0.2.7", "2001:db8:abcd:1::2"] {
+            assert!(explicit.allows(addr.parse().unwrap()), "{addr}");
+        }
+        for addr in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:192.0.3.1",
+            "192.0.3.7",
+            "2001:db8:abce::1",
+        ] {
+            assert!(!explicit.allows(addr.parse().unwrap()), "{addr}");
+        }
     }
 }

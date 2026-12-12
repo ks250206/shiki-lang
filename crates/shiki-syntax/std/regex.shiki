@@ -15,3 +15,15 @@ pub fn find_all(pattern: String, text: String) -> Result[Array[String], String] 
 pub fn replace_all(pattern: String, text: String, replacement: String) -> Result[String, String] {
   Regex.replace_all(pattern, text, replacement)
 }
+
+pub fn capture(pattern: String, text: String, group: Int) -> Result[Option[String], String] {
+  Regex.capture(pattern, text, group)
+}
+
+pub fn capture_named(pattern: String, text: String, name: String) -> Result[Option[String], String] {
+  Regex.capture_named(pattern, text, name)
+}
+
+pub fn split(pattern: String, text: String) -> Result[Array[String], String] {
+  Regex.split(pattern, text)
+}

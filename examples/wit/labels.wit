@@ -1,0 +1,11 @@
+package samples:labels;
+
+world service {
+  record label {
+    text: string,
+    count: s64,
+  }
+
+  export make-label: func(text: string, count: s64) -> label;
+  export caption: func(item: label) -> string;
+}

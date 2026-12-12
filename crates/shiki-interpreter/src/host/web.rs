@@ -7,11 +7,11 @@ use hyper::{
 };
 use shiki_syntax::{Span, TUPLE};
 
-fn tuple(items: Vec<Value>) -> Result<Value> {
+pub(super) fn tuple(items: Vec<Value>) -> Result<Value> {
     Ok(Value::variant(TUPLE, items, Span::default()).map_err(|e| e.message)?)
 }
 
-fn list(items: Vec<Value>) -> Result<Value> {
+pub(super) fn list(items: Vec<Value>) -> Result<Value> {
     Ok(Value::array(items, Span::default()).map_err(|e| e.message)?)
 }
 
@@ -83,9 +83,8 @@ fn validate_headers(map: &HeaderMap) -> Result<()> {
 
 fn fields(map: &HeaderMap, body: &[u8]) -> Result<[Value; 2]> {
     validate_headers(map)?;
-    if body.len() > LIMIT {
-        return Err("HTTP body exceeds 64 KiB".into());
-    }
+    // The transport bounded the body while streaming it, using the
+    // invocation's receive_limit. The header budget remains independent.
     let headers = map
         .iter()
         .map(|(k, v)| {
@@ -172,7 +171,6 @@ use std::{
 };
 use tokio::{net::TcpStream, sync::Mutex, task::AbortHandle};
 
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
 type Body = Full<Bytes>;
 type Reply = Response<Body>;
 
@@ -224,7 +222,7 @@ impl Client {
         })
     }
 
-    async fn send(&self, args: &[Value]) -> Result<Value> {
+    async fn send(&self, args: &[Value], limit: usize) -> Result<Value> {
         if self.closed.load(Ordering::Acquire) {
             return Err("HTTP client closed".into());
         }
@@ -244,7 +242,7 @@ impl Client {
             }
         };
         let (parts, body) = response.into_parts();
-        let body = Limited::new(body, LIMIT)
+        let body = Limited::new(body, limit)
             .collect()
             .await
             .map_err(|_| "invalid or oversized HTTP response")?
@@ -304,13 +302,17 @@ impl Policy {
             "Http.request" | "Https.request" => {
                 let client = self.web_connect(op, args).await?;
                 let offset = if op == "Http.request" { 1 } else { 2 };
-                client.send(&args[offset..]).await
+                client.send(&args[offset..], self.receive_limit.0).await
             }
             "Http.connect" | "Https.connect" | "Http2.connect" => Ok(Value::Handle(
                 "HttpClient",
                 Arc::new(self.web_connect(op, args).await?),
             )),
-            "Http.send" => handle::<Client>(&args[0]).send(&args[1..]).await,
+            "Http.send" => {
+                handle::<Client>(&args[0])
+                    .send(&args[1..], self.receive_limit.0)
+                    .await
+            }
             "Http.protocol" => Ok(string(
                 match handle::<Client>(&args[0]).sender {
                     Sender::One(_) => "HTTP/1.1",
@@ -326,18 +328,17 @@ impl Policy {
             }
             "Http.listen" | "Https.listen" => {
                 let address = text(&args[0]).parse::<SocketAddr>()?;
-                if !self.listen.contains(&address)
-                    || !address.ip().is_loopback()
-                    || address.port() == 0
-                {
-                    return Err(format!("permission denied: {op}").into());
-                }
+                let peers = self
+                    .http_peers(address)
+                    .ok_or_else(|| format!("permission denied: {op}"))?;
                 let tls = if op == "Https.listen" {
                     Some(self.tls_acceptor(address, true)?)
                 } else {
                     None
                 };
-                let server = Server::listen(address, tls).await?;
+                let server =
+                    Server::listen(address, peers, tls, self.receive_limit.0, self.timeout())
+                        .await?;
                 Ok(Value::Handle("HttpServer", Arc::new(server)))
             }
             "Http.accept" => handle::<Server>(&args[0]).accept().await,
@@ -404,7 +405,13 @@ struct Server {
 }
 
 impl Server {
-    async fn listen(addr: SocketAddr, tls: Option<TlsAcceptor>) -> Result<Self> {
+    async fn listen(
+        addr: SocketAddr,
+        peers: super::network::Peers,
+        tls: Option<TlsAcceptor>,
+        limit: usize,
+        deadline: Duration,
+    ) -> Result<Self> {
         let socket = TcpListener::bind(addr).await?;
         let (tx, rx) = mpsc::channel(32);
         let (shutdown, mut stop) = watch::channel(false);
@@ -418,15 +425,15 @@ impl Server {
                     Some(_)=clients.join_next()=>{},
                     incoming=socket.accept(), if clients.len()<32=>{
                         let Ok((stream,peer))=incoming else {break};
-                        if !peer.ip().is_loopback() {continue;}
+                        if !peers.allows(peer.ip()) {continue;}
                         let (tx,done,slots,tls)=(tx.clone(),stop.clone(),slots.clone(),tls.clone());
                         clients.spawn(async move {
                             if let Some(tls)=tls {
-                                let Ok(Ok(stream))=timeout(IO_TIMEOUT,tls.accept(stream)).await else {return};
+                                let Ok(Ok(stream))=timeout(deadline,tls.accept(stream)).await else {return};
                                 let h2=stream.get_ref().1.alpn_protocol()==Some(b"h2");
-                                serve(stream,h2,tx,done,slots).await;
+                                serve(stream,h2,tx,done,slots,limit,deadline).await;
                             }else{
-                                serve(stream,false,tx,done,slots).await;
+                                serve(stream,false,tx,done,slots,limit,deadline).await;
                             }
                         });
                     }
@@ -503,6 +510,7 @@ async fn dispatch(
     request: Request<Incoming>,
     tx: mpsc::Sender<Pending>,
     slots: Arc<Semaphore>,
+    limit: usize,
 ) -> Reply {
     let Ok(_permit) = slots.try_acquire() else {
         return error(503);
@@ -523,7 +531,7 @@ async fn dispatch(
     {
         return error(400);
     }
-    let Ok(bytes) = Limited::new(body, LIMIT).collect().await else {
+    let Ok(bytes) = Limited::new(body, limit).collect().await else {
         return error(413);
     };
     let (reply, wait) = oneshot::channel();
@@ -546,15 +554,17 @@ async fn serve<T>(
     tx: mpsc::Sender<Pending>,
     mut stop: watch::Receiver<bool>,
     slots: Arc<Semaphore>,
+    limit: usize,
+    deadline: Duration,
 ) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use hyper::server::conn::{http1, http2};
     let service = hyper::service::service_fn(move |req| {
-        let event = dispatch(req, tx.clone(), slots.clone());
+        let event = dispatch(req, tx.clone(), slots.clone(), limit);
         async move {
             Ok::<_, std::convert::Infallible>(
-                timeout(IO_TIMEOUT, event)
+                timeout(deadline, event)
                     .await
                     .unwrap_or_else(|_| error(504)),
             )
@@ -574,7 +584,7 @@ async fn serve<T>(
     } else {
         let conn = http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(IO_TIMEOUT)
+            .header_read_timeout(deadline)
             .max_buf_size(LIMIT)
             .serve_connection(io, service);
         tokio::pin!(conn);

@@ -112,6 +112,18 @@ Err(timeout)
 
 成功時は `Ok` の中に結果の配列が入ります。子タスクの関数内からさらに `Task.join` を呼ぶときは、経路に沿ったタスク数の積が32以下になるようにします。
 
+## 同じ接続から何度も受け取る
+
+[TCP](../concurrency/) の `Tcp.chunks(socket, n)` や [WebSocket](../websocket/) の `WebSocket.messages(socket)` で受信用のイテレーターを作れます。1件ずつ待つので、受信した値を処理してから次の値を要求できます。
+
+```shiki
+async fn read_chunk(chunks: TcpChunks) -> Result[Option[Array[Int]], String] effects { Async, Network } {
+  (await Task.timeout(500, Tcp.next(chunks)))?
+}
+```
+
+`Ok(Some(bytes))` は受信したデータ、`Ok(None)` は相手の送信終了、`Err` は失敗です。上の例の500ミリ秒は1回の読み取りの期限です。通信中の `next` が期限切れや `Task.select` で中止されると、元の接続を共有しているタスクもその接続を使えなくなります。
+
 ## SQL と RPC の結果を構造体で受け取る
 
 戻り値の型を書くと、処理系が受信したデータをその型に照らして検査します。次の例はどちらも同じ `Reading` 型を使います。権限を渡さずに実行したときは、どちらも `Err` になります。
@@ -140,6 +152,59 @@ Err(permission denied: Rpc.call)
 - SQLite の整数は `Int`、実数は有限な `F64`、テキストは `String` か1文字の `Char` に対応します。`Bool` は整数の0か1だけを受け取ります。`NULL` を受け取る列は `Option` で包みます。
 - `Rpc.call` は JSON-RPC 2.0 の応答の `result` を [JSON の変換規則](../data-exchange/) に従って検査します。例えば `{"jsonrpc":"2.0","id":1,"result":{"label":"A","voltage":2.5}}` は上の `Reading` に変換できます。
 
+## JSON-RPC に名前付き引数を送る
+
+`Rpc.call_json` は [JSON 変換](../data-exchange/) に対応した値を受け付けます。構造体は名前付き引数、配列やタプルは位置引数になります。JSON の値が真偽値や文字列などの単一値なら、1要素の配列で送ります。送信前に非有限の数値を拒否し、リクエスト全体を 64 KiB に制限します。
+
+```shiki
+struct Query { station: String, values: Array[F64], note: Option[String] }
+
+async fn submit() -> Result[String, String] effects { Async, Network } {
+  let q = Query { station: "北", values: [1.25, 2.5], note: None }
+  await Rpc.call_json("127.0.0.1:8080", "submit", q)
+}
+```
+
+この例の `params` は `{"station":"北","values":[1.25,2.5],"note":null}` です。結果は `String` として検査し、型が違う場合は `Err` になります。
+
+## C 関数を宣言する
+
+`extern "C" fn` に C 側の戻り値と `Unsafe` 効果を書きます。呼び出し側は `Async` と `Unsafe` を宣言し、`await` で `Result[T, String]` を受け取ります。次の例を `total.shiki` に保存します。
+
+```shiki
+extern "C" fn total(xs: Array[F64], bias: F64) -> F64 effects { Unsafe }
+
+async fn main() effects { Async, Unsafe, Console } {
+  println(await total([1.5, 2.0], 0.25))
+}
+```
+
+Linux での例です。次を `total.c` として保存し、`cc -shared -fPIC total.c -o total.so` で共有ライブラリを作ります。
+
+```c
+#include <stddef.h>
+
+double total(const double *xs, size_t n, double bias) {
+    for (size_t i = 0; i < n; ++i) bias += xs[i];
+    return bias;
+}
+```
+
+同じディレクトリに次の `policy.json` を置きます。関数名、引数の型と順番、戻り値の型が一致したときだけ、ホストが指定した共有ライブラリを読み込みます。`shiki run total.shiki --policy policy.json` の結果は `Ok(3.75)` です。
+
+```json
+{
+  "c_functions": {
+    "total": { "library": "total.so", "params": ["Array[F64]", "F64"], "result": "F64" }
+  }
+}
+```
+
+- 引数は0〜2個です。`Int` と `I64`（ポリシーでは `Int`）は `int64_t`、`F64` は `double`、`F32` は `float`、`Bool` は0か1の `uint8_t` に対応します。戻り値はこれらのスカラーです。
+- 引数には上記の各型の1次元配列も使えます。C 側では読み取り専用の先頭ポインターと `size_t` の要素数をこの順で受け取ります。上限は65,536要素です。長さ0のときはポインターを読み出さず、呼び出し終了後まで保持しないでください。
+- ホストは共有ライブラリと依存先、配置場所、実際の C シグネチャを管理します。Shiki は C 側の宣言を検証できません。ライブラリは全入力と並行実行を安全に扱い、呼び出し元に制御を返す必要があります。ネイティブコードは同じプロセスの権限で実行され、実行中の C 関数は期限を過ぎても強制停止できません。
+- 相対パスはポリシーファイルのあるディレクトリを基準に解決します。Rust 側で直接ポリシーをデシリアライズするときは絶対パスを指定します。
+
 ## 外部操作の一覧
 
 すべて `Async` と次の表の effect が必要です。成功値を `Ok` で、拒否や外部エラーを `Err(String)` で返します。
@@ -148,18 +213,71 @@ Err(permission denied: Rpc.call)
 | --- | --- | --- |
 | [`Ai.generate(prompt)`、`Ai.generate_int(prompt)`](../assist/) | LLM・Network | `ai`・`network` |
 | `Http.get(addr, "/")` | Network | `network` |
-| `Tcp.exchange(addr, "ping")` | Network | `network` |
-| `WebSocket.exchange(addr, "/", "hello")` | Network | `network` |
+| `Tcp.exchange(addr, "ping")`、`Tcp.connect(addr)` | Network | `network` |
+| `WebSocket.exchange(addr, "/", "hello")`、`WebSocket.connect(addr, "/")` | Network | `network` |
+| `Http.listen(addr)`、`Http.serve_once(addr, handler)` | Network | `listen`、ループバック以外ではさらに `http_clients` |
 | `Rpc.call(addr, "read", [1])` | Network | `network` |
+| `Rpc.call_json(addr, "submit", q)` | Network | `network` |
 | `Rpc.call_int(addr, "add", [40, 2])` | Network | `network` |
 | `Sql.query("SELECT ?1 AS id", [42])` | Database | `sqlite` |
 | `Sql.query_int("SELECT ?1", [42])` | Database | `sqlite` |
+| [`Sql.query_params`](../database/) | Database | `sqlite` |
+| [`Sql.transaction`・`Sql.transaction_params`](../database/) | Database | `database` |
 | `Process.run("/bin/echo", ["hello"])` | Process | `processes` |
+| `Process.spawn(path, args, stdin, env, cwd)` | Process | `spawns` |
 | `C.abs(-42)` | Unsafe | `c_abs` |
+| `extern "C" fn` の呼び出し | Unsafe | `c_functions` |
+| [`Wit.call`・`Wit.call_unit`](../wit/) | Unsafe | `wit_modules` |
 | `Wit.apply(21)` | Unsafe | `wit` |
 
-通信先は `"network": ["127.0.0.1:8080"]` のように IP アドレスとポートを組にして指定します。平文の HTTP/1.1、TCP、WebSocket クライアントを使います。RPC は `/` 宛ての JSON-RPC 2.0 で、整数配列を送ります。`Rpc.call_int` は整数1個、`Rpc.call` は指定した型の値を受け取ります。通信や子プロセスは最長10秒、受信は64 KiBまでです。
+通信先は `"network": ["127.0.0.1:8080"]` のように IP アドレスとポートを組にして指定します。平文の HTTP/1.1、TCP、WebSocket クライアントを使います。RPC は `/` 宛ての JSON-RPC 2.0 です。従来の `Rpc.call` と `Rpc.call_int` は整数配列を送ります。`Rpc.call_int` は整数1個、`Rpc.call` は指定した型の値を受け取ります。通信や子プロセスの既定の待ち時間は 10 秒、受信は 64 KiB までです。
 
 `"processes": [["/bin/echo", "hello"]]` は実行ファイルの絶対パスと引数が一致した場合だけ起動を許可します。シェルは自動起動しません。許可したプログラム自体は OS の権限で動くため、信頼できるものだけ指定してください。
 
-`examples/host.json` には `C.abs` の許可と、[サンプルの WIT 定義](https://github.com/ks250206/shiki-lang/blob/main/examples/apply.wit) に対応する `examples/apply.wat` の指定もあります。リポジトリのルートから実行してください。受け渡せるのは符号付き64ビット整数1個です。
+`examples/host.json` には `C.abs` の許可と、[サンプルの WIT 定義](https://github.com/ks250206/shiki-lang/blob/main/examples/apply.wit) に対応する `examples/apply.wat` の指定もあります。リポジトリのルートから実行してください。`Wit.apply` は符号付き64ビット整数1個を受け渡します。複数引数・文字列・構造体の受け渡しは [WIT の型付き連携](../wit/) を参照してください。
+
+## 終了コードと標準エラーを受け取る
+
+ネイティブ CLI の標準インタプリタで `Process.spawn` を使います。次は Unix 系 OS の `/usr/bin/grep` に標準入力を渡し、該当する行がない場合の終了コード 1 を確認する例です。
+
+```json title="host.json"
+{
+  "spawns": [{
+    "argv": ["/usr/bin/grep", "blue"],
+    "stdin": true,
+    "env": {"LC_ALL": "C"},
+    "cwd": "/tmp"
+  }],
+  "timeout_ms": 2000,
+  "receive_limit": 8192
+}
+```
+
+```shiki title="search.shiki"
+async fn main() effects { Async, Process, Console } {
+  let result: Result[ProcessOutput, String] = await Process.spawn(
+    "/usr/bin/grep", ["blue"], "red\n", [("LC_ALL", "C")], "/tmp"
+  )
+  match result {
+    Ok(output) => println((output.code, output.stdout, output.stderr)),
+    Err(message) => println(message),
+  }
+}
+```
+
+`shiki run search.shiki --policy host.json` は `(1, , )` を表示します。終了コードが 0 以外でも、正常に終了コードを受け取れれば `Ok` です。`Process.run` は従来どおり、成功時は標準出力の文字列、終了コードが 0 以外なら `Err` を返します。
+
+- `spawns` には実行ファイルの絶対パスに続けて全引数を `argv` に書きます。引数の順序、環境変数の名前と値、作業ディレクトリがすべて一致した場合だけ起動できます。`processes` と `spawns` は独立した許可です。
+- 親の環境変数は渡しません。空の環境には `[]`、現在の作業ディレクトリには `""` を渡し、設定では `env` と `cwd` を省けます。指定する作業ディレクトリは絶対パスです。
+- `stdin: true` で最大 64 KiB の任意の文字列を入力できます。省略すると空文字だけを受け付けます。入力を命令として実行するプログラムには任意入力を許可しないでください。
+
+### 実行時間と受信量を調整する
+
+`host.json` の最上位に指定します。上限を変更しても操作の許可は増えません。
+
+| キー | 既定値 | 指定範囲 |
+| --- | --- | --- |
+| `timeout_ms` | 10000 | 1〜600000 ミリ秒 |
+| `receive_limit` | 65536 | 1〜524288 バイト |
+
+`receive_limit` は TCP の読み取り、HTTP 本文、WebSocket メッセージ、子プロセスの標準出力と標準エラーに個別に適用します。超過やタイムアウトは `Err` になり、子プロセスは停止して終了を待ちます。`Task.timeout` による短い期限も引き続き有効です。HTTP ヘッダーや送信データ、ファイルの上限は別です。

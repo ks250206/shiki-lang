@@ -333,6 +333,9 @@ impl Lower<'_> {
     }
 
     fn task_function(&mut self, n: &Name) -> Fallible<String> {
+        if let Some(id) = self.locals.get(&n.text) {
+            return Ok(self.temp(n.span, id.clone()));
+        }
         if let Some(id) = self.reference(&n.text) {
             return Ok(id);
         }
@@ -360,8 +363,8 @@ impl Lower<'_> {
                 let ExprKind::Call(task, inputs) = &arg.kind else {
                     return Err(unsupported(arg.span, "task expression"));
                 };
-                let values = self.args(inputs)?;
                 let function = self.task_function(task)?;
+                let values = self.args(inputs)?;
                 jobs.push(format!("[{function}, [{values}]]"));
             }
             Ok(format!(
@@ -370,8 +373,8 @@ impl Lower<'_> {
                 site(e.span)
             ))
         } else {
-            let values = self.args(args)?;
             let function = self.task_function(n)?;
+            let values = self.args(args)?;
             Ok(format!("await {function}($ctx, {values})"))
         }
     }

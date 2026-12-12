@@ -28,14 +28,14 @@ trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
 type Socket = WebSocketStream<Box<dyn Transport>>;
 
-fn config() -> Option<WebSocketConfig> {
+fn config(limit: usize) -> Option<WebSocketConfig> {
     Some(
         WebSocketConfig::default()
             .read_buffer_size(8192)
             .write_buffer_size(0)
             .max_write_buffer_size(2 * LIMIT)
-            .max_message_size(Some(LIMIT))
-            .max_frame_size(Some(LIMIT)),
+            .max_message_size(Some(limit))
+            .max_frame_size(Some(limit)),
     )
 }
 
@@ -51,12 +51,12 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-async fn connect(stream: Box<dyn Transport>, uri: String) -> Result<Socket> {
-    let (socket, _) = client_async_with_config(uri, stream, config()).await?;
+async fn connect(stream: Box<dyn Transport>, uri: String, limit: usize) -> Result<Socket> {
+    let (socket, _) = client_async_with_config(uri, stream, config(limit)).await?;
     Ok(socket)
 }
 
-async fn accept(stream: Box<dyn Transport>, path: &str) -> Result<Socket> {
+async fn accept(stream: Box<dyn Transport>, path: &str, limit: usize) -> Result<Socket> {
     let check = |request: &Request, response: Response| {
         let uri = request.uri();
         if uri.authority().is_some() || uri.path_and_query().map(|p| p.as_str()) != Some(path) {
@@ -66,7 +66,7 @@ async fn accept(stream: Box<dyn Transport>, path: &str) -> Result<Socket> {
         }
         Ok(response)
     };
-    Ok(accept_hdr_async_with_config(stream, check, config()).await?)
+    Ok(accept_hdr_async_with_config(stream, check, config(limit)).await?)
 }
 
 // The protocol implementation reassembles fragments, validates text and
@@ -92,11 +92,12 @@ pub(super) async fn exchange(
     addr: SocketAddr,
     path: &str,
     data: &str,
+    limit: usize,
 ) -> Result<Value> {
     if !path.starts_with('/') || data.len() > LIMIT {
         return Err("invalid WS input".into());
     }
-    let mut socket = connect(Box::new(stream), format!("ws://{addr}{path}")).await?;
+    let mut socket = connect(Box::new(stream), format!("ws://{addr}{path}"), limit).await?;
     socket.send(Message::text(data.to_owned())).await?;
     if let Some(Message::Text(text)) = receive(&mut socket).await? {
         let _ = socket.close(None).await;
@@ -111,8 +112,15 @@ struct Session {
     _slot: OwnedSemaphorePermit,
 }
 
+struct State {
+    session: Option<Session>,
+    // Repeated iterator reads observe a clean peer close as EOF. Local close
+    // and interrupted or failed I/O remain errors for every reader.
+    eof: bool,
+}
+
 struct Connection {
-    state: Mutex<Option<Session>>,
+    state: Mutex<State>,
     cancel: Notify,
 }
 
@@ -144,17 +152,40 @@ impl Policy {
             return Ok(Value::Handle(
                 "WebSocket",
                 Arc::new(Connection {
-                    state: Mutex::new(Some(Session {
-                        socket,
-                        runtime,
-                        _slot: slot,
-                    })),
+                    state: Mutex::new(State {
+                        session: Some(Session {
+                            socket,
+                            runtime,
+                            _slot: slot,
+                        }),
+                        eof: false,
+                    }),
                     cancel: Notify::new(),
                 }),
             ));
         }
         let connection = handle::<Connection>(&args[0]);
+        let op = match op {
+            "WebSocket.send" if matches!(args[1], Value::Lit(Literal::String(_))) => {
+                "WebSocket.send_text"
+            }
+            "WebSocket.send" => "WebSocket.send_binary",
+            other => other,
+        };
         match op {
+            "WebSocket.messages" => {
+                if connection
+                    .state
+                    .try_lock()
+                    .map_err(|_| "WebSocket busy")?
+                    .session
+                    .is_none()
+                {
+                    return Err("WebSocket closed".into());
+                }
+                // The cursor shares protocol state with direct receive calls.
+                Ok(Value::Handle("WebSocketMessages", connection))
+            }
             "WebSocket.close" => connection.close(ctrl),
             "WebSocket.send_text" => {
                 let data = text(&args[1]);
@@ -201,7 +232,7 @@ impl Policy {
             } else {
                 Box::new(socket)
             };
-            return accept(stream, path).await;
+            return accept(stream, path, self.receive_limit.0).await;
         }
         if addr.port() == 0 || !self.network.contains(&addr) {
             return Err(denied());
@@ -210,10 +241,15 @@ impl Policy {
             let host = text(&args[0]);
             let stream = self.tls_connect(host, addr).await?;
             let uri = format!("wss://{host}:{}{path}", addr.port());
-            connect(Box::new(stream), uri).await
+            connect(Box::new(stream), uri, self.receive_limit.0).await
         } else {
             let stream = TcpStream::connect(addr).await?;
-            connect(Box::new(stream), format!("ws://{addr}{path}")).await
+            connect(
+                Box::new(stream),
+                format!("ws://{addr}{path}"),
+                self.receive_limit.0,
+            )
+            .await
         }
     }
 }
@@ -223,7 +259,10 @@ impl Connection {
         // A single operation owns the whole protocol state. Busy aliases
         // fail immediately. A blocked receive can still be closed by a peer.
         let mut state = self.state.try_lock().map_err(|_| "WebSocket busy")?;
-        let session = state.as_mut().ok_or("WebSocket closed")?;
+        if op == "WebSocket.next" && state.eof {
+            return variant("None", vec![]);
+        }
+        let session = state.session.as_mut().ok_or("WebSocket closed")?;
         let result = session.runtime.block_on(async {
             tokio::select! {
                 biased;
@@ -243,12 +282,13 @@ impl Connection {
             // A cancelled send can have transmitted a prefix of a frame.
             // Never resume this session after an interrupted I/O operation.
             Err(error) => {
-                *state = None;
+                state.session = None;
                 return Err(error);
             }
             Ok(None) if op.starts_with("WebSocket.send_") => return Ok(Value::Lit(Literal::Unit)),
             Ok(None) => {
-                *state = None;
+                state.eof = true;
+                state.session = None;
                 return variant("None", vec![]);
             }
             Ok(Some(msg)) => msg,
@@ -257,7 +297,10 @@ impl Connection {
         let value = match (op, message) {
             ("WebSocket.recv_text", Message::Text(s)) => string(s.to_string()),
             ("WebSocket.recv_binary", Message::Binary(b)) => crate::standard::array(b.to_vec())?,
-            ("WebSocket.recv", msg @ (Message::Text(_) | Message::Binary(_))) => {
+            (
+                "WebSocket.recv" | "WebSocket.next",
+                msg @ (Message::Text(_) | Message::Binary(_)),
+            ) => {
                 let kind = if msg.is_text() { "text" } else { "binary" };
                 variant(
                     TUPLE,
@@ -278,6 +321,7 @@ impl Connection {
             .state
             .lock()
             .map_err(|_| "WebSocket unavailable")?
+            .session
             .take();
         if let Some(mut session) = session {
             session.runtime.block_on(async {

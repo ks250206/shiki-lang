@@ -1,0 +1,8 @@
+import labels
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  let item = (await labels.make_label("測定", 42))?
+  println((await labels.caption(item))?)
+  println(item.count)
+  Ok(())
+}
