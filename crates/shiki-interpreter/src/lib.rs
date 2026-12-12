@@ -9,6 +9,7 @@ mod eval;
 mod host;
 pub mod kernel;
 mod schema;
+mod standard;
 #[cfg(not(target_family = "wasm"))]
 pub use host::Policy;
 #[cfg(target_family = "wasm")]

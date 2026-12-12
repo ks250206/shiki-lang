@@ -1,0 +1,29 @@
+import std.serde as serde
+
+struct Wire { sensor_id: String, millivolts: Int, label: Option[String] }
+struct Reading { id: String, volts: F64, label: String }
+
+fn read(text: String) -> Result[Wire, String] { Toml.decode(text) }
+
+fn normalize(w: Wire) -> Result[Reading, String] {
+  if w.millivolts < 0 {
+    return Err("negative voltage")
+  }
+  Ok(Reading { id: w.sensor_id, volts: w.millivolts.to_f64() / 1000.0, label: w.label.unwrap_or("V") })
+}
+
+fn convert() -> Result[String, String] {
+  let row = serde.decode("sensor_id = \"A\"\nmillivolts = 1250\n", read, normalize)?
+  let yaml = Yaml.encode(row)?
+  let parsed: Result[Reading, String] = Yaml.decode(yaml)
+  let copy = parsed?
+  assert row == copy
+  let toml = Toml.encode(row)?
+  let saved: Result[Reading, String] = Toml.decode(toml)
+  assert row == saved?
+  Ok(row.id + " " + row.volts.to_string() + " " + row.label)
+}
+
+fn main() effects { Console } {
+  println(convert())
+}

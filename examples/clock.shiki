@@ -1,0 +1,11 @@
+import std.time as time
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Clock } {
+  let start = (await Clock.monotonic_nanos())?
+  let now = time.from_millis((await Clock.now_millis())?)?
+  println(time.format(now, "UTC")?)
+  let end = (await Clock.monotonic_nanos())?
+  assert end >= start
+  println((end - start).to_string() + " ns")
+  Ok(())
+}

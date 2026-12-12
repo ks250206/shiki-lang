@@ -1,0 +1,25 @@
+import std.time as time
+import std.i18n as tr
+
+struct Reading { volts: F64, at: String }
+
+fn report(row: Reading, language: String) -> Result[String, String] {
+  let loc = tr.locale(language)?
+  let fallback = tr.locale("en")?
+  let messages = [
+    tr.Message { tag: "ja", key: "count", one: "件", other: "件" },
+    tr.Message { tag: "en", key: "count", one: " reading", other: " readings" },
+  ]
+  let label = tr.translate(messages, loc, fallback, "count", 2)?
+  let volts = tr.unit(loc, row.volts, 2, "V")?
+  let when = tr.datetime(loc, time.parse(row.at)?, "Asia/Tokyo")?
+  Ok(when + "  2" + label + "  " + volts)
+}
+
+fn main() effects { Console } {
+  let row = Reading { volts: 1234.5, at: "2024-02-29T03:00:00Z" }
+  let raw = Json.encode(row)
+  println(report(row, "ja-JP"))
+  println(report(row, "en-US"))
+  assert raw == Json.encode(row)
+}

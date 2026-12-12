@@ -30,6 +30,13 @@ struct Lower<'a> {
 impl Checked<'_> {
     /// Produce a standalone compilation unit with the versioned runtime ABI.
     pub fn lower(&self) -> Fallible<String> {
+        if let Some(span) = self.interpreter_only {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                span,
+                "this standard library operation requires the interpreter",
+            ));
+        }
         if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
             return Err(Diagnostic::new(
                 "SHK-B001",

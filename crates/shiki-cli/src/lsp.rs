@@ -353,7 +353,8 @@ impl Server {
                 "Rpc" => &["call_int"],
                 "Sql" => &["query_int"],
                 "Process" => &["run"],
-                "Csv" | "Json" => &["encode", "decode"],
+                "Clock" => &["now_millis", "monotonic_nanos"],
+                "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],
                 "Cli" => &["args", "stdin", "stderr"],
                 "Fs" => &["read_text", "write_text", "list", "create_dir"],
                 "C" => &["abs"],
@@ -412,8 +413,8 @@ impl Server {
             }
             for name in [
                 "Int", "String", "Bool", "F64", "F32", "Tensor", "Quantity", "Complex", "Char",
-                "Array", "Map", "Set", "Csv", "Json", "Cli", "Fs", "Iterator", "Option", "Result",
-                "Unit",
+                "Array", "Map", "Set", "Csv", "Json", "Toml", "Yaml", "Clock", "Cli", "Fs",
+                "Iterator", "Option", "Result", "Unit",
             ] {
                 add(name, 7);
             }

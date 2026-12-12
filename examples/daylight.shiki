@@ -1,0 +1,23 @@
+import std.time as time
+
+fn check() -> Result[Int, String] {
+  let zone = "America/New_York"
+  let spring = time.resolve("2024-03-10T02:30:00", zone)?
+  match spring {
+    time.Gap => {},
+    _ => return Err("expected a gap"),
+  }
+  let fall = time.resolve("2024-11-03T01:30:00", zone)?
+  match fall {
+    time.Fold(a, b) => {
+      let d = time.elapsed(a, b)?
+      assert time.add(a, d)? == b
+      Ok(d.millis)
+    },
+    _ => Err("expected a fold"),
+  }
+}
+
+fn main() effects { Console } {
+  println(check())
+}
