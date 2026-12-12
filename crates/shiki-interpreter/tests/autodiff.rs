@@ -265,3 +265,23 @@ fn directional_gradient_agrees_with_independent_centered_differences() {
         assert!((rows[0][j] - expected).abs() < 1e-8, "{rows:?}");
     }
 }
+
+#[test]
+fn unreachable_singular_tangents_do_not_enter_dense_hessian_products() {
+    run(r#"
+        let f = fn(x: F64) {
+          let a = Tensor[F64,1,1]([x + 1.0])
+          let b = Tensor[F64,1,2]([x,x.sqrt()])
+          a.matmul(b).data()[0] + b.transpose().matmul(a).data()[0]
+        }
+        assert 0.0.grad(f) == Ok(2.0)
+        assert 0.0.second_derivative(f) == Ok(4.0)
+        let reachable = fn(x: F64) {
+          let b = Tensor[F64,1,2]([x,x.sqrt()])
+          let y = Tensor[F64,1,1]([x+1.0]).matmul(b).data()
+          y[0] + 0.0 * y[1]
+        }
+        assert 0.0.second_derivative(reachable).is_err()
+    "#)
+    .unwrap();
+}

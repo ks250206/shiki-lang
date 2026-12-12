@@ -238,6 +238,9 @@ pub(super) fn product(a: &Data, b: &Data, dims: [usize; 3]) -> Option<Vec<usize>
     }
     ACTIVE.with_borrow_mut(|slot| {
         let tape = slot.as_mut().unwrap();
+        if tape.error.is_some() {
+            return None;
+        }
         let count = dims[0] * dims[2];
         let saved = a.values.len() + b.values.len();
         if tape.outputs + count > MAX_OPS || tape.saved + saved > 1_048_576 {
@@ -300,6 +303,36 @@ impl Product {
             &self.left.values,
             &self.right.values,
         )
+    }
+
+    fn directional_pullback(
+        &self,
+        parents: &mut [Option<f64>],
+        incoming: &[Option<f64>],
+        d: &Direction,
+    ) -> Result<(), &'static str> {
+        if incoming.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        // An unused row or column can contain a singular tangent such as
+        // D sqrt(0). Zero it before the dense multiply to avoid 0 * infinity.
+        // Some(0) still denotes a reachable path and must not be masked.
+        let [_, k, n] = self.dims;
+        let mut a = d.tensor(&self.left);
+        let mut b = d.tensor(&self.right);
+        for (row, values) in incoming.chunks_exact(n).enumerate() {
+            if values.iter().all(Option::is_none) {
+                a[row * k..(row + 1) * k].fill(0.);
+            }
+        }
+        for col in 0..n {
+            if incoming[col..].iter().step_by(n).all(Option::is_none) {
+                for value in b[col..].iter_mut().step_by(n) {
+                    *value = 0.;
+                }
+            }
+        }
+        self.pullback(parents, incoming, &a, &b)
     }
 
     fn pullback(
@@ -373,12 +406,7 @@ impl Tape {
                     if let (Some(h), Some(d)) = (&mut second, &self.direction) {
                         // D(G Bᵀ) = (DG) Bᵀ + G (DB)ᵀ, similarly for Aᵀ G.
                         p.backward(h, end)?;
-                        p.pullback(
-                            &mut h[..end],
-                            &adjoints[end..next],
-                            &d.tensor(&p.left),
-                            &d.tensor(&p.right),
-                        )?;
+                        p.directional_pullback(&mut h[..end], &adjoints[end..next], d)?;
                     }
                     p.backward(&mut adjoints, end)?;
                     continue;
