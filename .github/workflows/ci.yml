@@ -25,6 +25,32 @@ jobs:
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md
 
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 38585943cf43010aec79dac16f9e895d7fc496ab
+          path: previous
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: rustup target add wasm32-wasip1
+      - name: Build the v0.9 baseline and the current CLI
+        run: |
+          cargo build --release --locked --manifest-path previous/Cargo.toml --target-dir "$PWD/target"
+          cp target/release/shiki "$RUNNER_TEMP/shiki-previous"
+          cargo build --release --locked
+      - name: Compare independent results and migrate v0.9 artifacts
+        run: python3 scripts/conformance.py --cli target/release/shiki --previous "$RUNNER_TEMP/shiki-previous" > conformance.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiki-conformance
+          path: conformance.json
+          if-no-files-found: error
+
   gpu:
     runs-on: ubuntu-latest
     steps:
@@ -65,7 +91,7 @@ jobs:
           if-no-files-found: error
 
   guide:
-    needs: editor
+    needs: [editor, compatibility]
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
@@ -81,6 +107,10 @@ jobs:
           cache-dependency-path: docs/package-lock.json
       - run: rustup target add wasm32-wasip1
       - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: shiki-conformance
+          path: docs/public
       - run: npm run build
       - run: npm test
       - uses: actions/download-artifact@v4

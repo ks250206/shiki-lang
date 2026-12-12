@@ -1,0 +1,46 @@
+---
+title: Edition 2026 の互換性と試験結果
+description: v0.9 から移行する方法、言語の変更を検出する方法、実行方式ごとの適合性試験の結果を確認します。
+---
+
+import Conformance from '../../../Conformance.astro'
+
+Edition はソースコードに適用する言語規則の版です。処理系の版は `shiki --version` で確認できます。現在の `1.0.0-dev` は開発版で、安定版の公開前に互換性の範囲を検証しています。
+
+## 公開ビルドの試験結果
+
+<Conformance />
+
+Python で整数演算と Unicode 文字列の期待値を計算し、インタプリタ・ネイティブ・Wasm の出力をそれぞれ照合します。整数のオーバーフローとゼロ除算では、直前までの出力とエラーのバイト位置を確認します。v0.9 の CLI が作ったロックと成果物も検査します。
+
+これは実装の内部 API を利用しないプロジェクトの自動試験です。第三者による監査や全機能の動作保証は含みません。
+
+## v0.9 から移行する
+
+まず信頼できる `shiki.lock` を手元に用意し、[依存](../../guide/distribution/)のキャッシュを復元します。ここではプロジェクトの隣に `store` があるとします。
+
+```sh
+shiki --version
+shiki check --locked --registry ../store
+shiki test --offline
+shiki run --offline
+```
+
+v0.9 で使っていた `edition = "2026"` とロック形式 1 を引き継げます。既存の ABI 3 の実行ファイルと信頼できるビルド記録を照合したい場合は、次のコマンドを使います。
+
+```sh
+shiki abi app.wasm --metadata app.json --compatible
+```
+
+通常の照合はコンパイラの版まで一致することを求めます。`--compatible` を指定すると `0.9.0-dev` の記録も受け入れます。ターゲット、ABI、機能一覧、SHA-256 は引き続き照合します。詳細は [ビルド記録](../../guide/profile/) を参照してください。
+
+## プロジェクトの基準を保存する
+
+```sh
+shiki compat > edition.json
+shiki compat --against edition.json
+```
+
+最初のコマンドは更新前の `1.0.0-dev` 以降で実行し、`edition.json` を保存します。次のコマンドを更新後の CLI で実行します。既存メソッドの削除や型変更、予約語や優先順位の変更を検出すると `SHK-B003` と終了コード `1` を返します。メソッドの追加は許容します。アプリの動作は別途 `shiki test` で確認してください。
+
+[規範文法・意味論](https://github.com/ks250206/shiki-lang/blob/main/specification/edition-2026.md) と [互換性ポリシー](https://github.com/ks250206/shiki-lang/blob/main/specification/0013-compatibility.md) に適用範囲を記載しています。

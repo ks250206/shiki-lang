@@ -1,0 +1,2 @@
+// SHK-T001
+fn main() { let value = Some(1).unwrap_or(false) }

@@ -1,0 +1,153 @@
+"""Black-box Edition 2026 checks. Uses only subprocesses and Python's standard library."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import random
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SEED = 2026
+TARGETS = ["interpreter", "native", "wasm"]
+MIN, MAX = -(2**63), 2**63 - 1
+
+
+def require(ok, detail):
+    if not ok:
+        raise RuntimeError(detail)
+
+
+def run(*args, status=0):
+    result = subprocess.run(args, capture_output=True, timeout=90)
+    require(result.returncode == status,
+            f"{args} returned {result.returncode}, expected {status}\n{result.stderr.decode(errors='replace')}")
+    return result
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def oracle():
+    """Python integers have no width limit. Convert out-of-range results to None."""
+    rng = random.Random(SEED)
+    pairs = [(MIN, -1), (MIN, 0), (MAX, 1), (MAX, -1), (0, 0), (-5, 2), (5, -2)]
+    pairs.extend((rng.randint(MIN, MAX), rng.randint(-8, 8)) for _ in range(33))
+    lines, expected = [], []
+    for x, y in pairs:
+        # Shiki division truncates towards zero. Avoid using a float quotient.
+        q = (abs(x) // abs(y)) * (-1 if x * y < 0 else 1) if y else None
+        r = x - q * y if q is not None and q != MAX + 1 else None
+        for name, value in zip(["add", "sub", "mul", "div", "rem"], [x+y, x-y, x*y, q, r]):
+            lines.append(f"  println(({x}).checked_{name}({y}))")
+            expected.append(f"Some({value})" if value is not None and MIN <= value <= MAX else "None")
+    for text in ["", "式", "🍎", "e\u0301", "👩‍💻", "a🧪日本語"]:
+        literal = json.dumps(text, ensure_ascii=False)
+        lines.extend([f"  println({literal}.len())", f"  println({literal}.byte_len())"])
+        expected.extend([str(len(text)), str(len(text.encode()))])
+        for i in [-1, 0, len(text)-1, len(text)]:
+            lines.append(f"  println({literal}.get({i}))")
+            expected.append(f"Some({text[i]})" if 0 <= i < len(text) else "None")
+    program = "fn main() effects { Console } {\n" + "\n".join(lines) + "\n}\n"
+    return program.encode(), ("\n".join(expected) + "\n").encode()
+
+
+def check_backends(cli, work):
+    source = work / "oracle.shiki"
+    program, expected = oracle()
+    source.write_bytes(program)
+    results = {}
+    for target in TARGETS:
+        out = run(cli, "run", source, "--target", target)
+        require(out.stdout == expected and not out.stderr, f"oracle mismatch on {target}")
+        results[target] = digest(out.stdout)
+
+    for expr, code in [("Int.MAX + 1", "SHK-R001"), ("1 / 0", "SHK-R002")]:
+        prefix = '\ufefffn main() effects { Console } {\r\n  println("式")\r\n  println('
+        source.write_bytes((prefix + expr + ")\r\n}\r\n").encode())
+        for target in TARGETS:
+            out = run(cli, "run", source, "--target", target, "--format=json", status=1)
+            d = json.loads(out.stderr)
+            require(out.stdout == "式\n".encode(), f"{target}: effect order")
+            require(d["schemaVersion"] == 1 and d["code"] == code and d["severity"] == "error"
+                    and d["suggestedFixes"] == [] and d["message"], f"{target}: {d}")
+            require(d["span"] == {"file": str(source), "startByte": len(prefix.encode()),
+                                  "endByte": len((prefix + expr).encode())}, f"{target}: {d}")
+    return {"seed": SEED, "valuesPerTarget": len(expected.splitlines()),
+            "programSha256": digest(program), "expectedSha256": digest(expected),
+            "observedSha256": results, "trapChecks": 2 * len(TARGETS)}
+
+
+def migrate(cli, previous, work):
+    """Use a real older CLI to generate the lock, registry and both build records."""
+    version = run(previous, "--version").stdout.decode().strip()
+    require(version == "shiki 0.9.0-dev", version)
+    app, store, lib = work / "app", work / "store", work / "numbers"
+    run(previous, "new", app)
+    run(previous, "new", lib, "--lib")
+    run(previous, "publish", lib, "--registry", store)
+    with (app / "shiki.toml").open("a", encoding="utf-8") as manifest:
+        manifest.write('numbers = "^0.1"\n')
+    (app / "src/main.shiki").write_text(
+        'import numbers\nfn main() effects { Console } { println(numbers.double(21)) }\n',
+        encoding="utf-8")
+    run(previous, "lock", app, "--registry", store)
+    lock = (app / "shiki.lock").read_bytes()
+    store.rename(work / "unavailable")
+    for tool in [previous, cli]:
+        require(run(tool, "run", app, "--offline").stdout == b"42\n", "offline execution")
+    require((app / "shiki.lock").read_bytes() == lock, "lock was rewritten")
+    artifacts = {}
+    for target in ["native", "wasm"]:
+        binary, record = work / target, work / (target + ".json")
+        metadata = run(previous, "build", app, "--offline", "--target", target,
+                       "-o", binary, "--format=json").stdout
+        record.write_bytes(metadata)
+        info = json.loads(metadata)
+        require(info["sha256"] == digest(binary.read_bytes()) and info["abiVersion"] == 3, info)
+        verify = [cli, "abi", binary, "--metadata", record]
+        run(*verify, status=1)
+        require(json.loads(run(*verify, "--compatible").stdout) == info, target)
+        for key, value in [("abiVersion", 4), ("target", "unknown"), ("features", ["experimental"]),
+                           ("compilerVersion", "2.0.0"), ("compilerVersion", "1.0.0-unknown")]:
+            record.write_text(json.dumps({**info, key: value}), encoding="utf-8")
+            run(*verify, "--compatible", status=1)
+        record.write_bytes(metadata)
+        with binary.open("ab") as f:
+            f.write(b"\0")
+        run(*verify, "--compatible", status=1)
+        artifacts[target] = info["sha256"]
+    return {"previous": version, "lockSha256": digest(lock), "artifacts": artifacts}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cli", type=Path, required=True)
+    parser.add_argument("--previous", type=Path, required=True)
+    args = parser.parse_args()
+    cli = args.cli.resolve()
+    snapshot = ROOT / "specification/edition-2026.json"
+    comparison = json.loads(run(cli, "compat", "--against", snapshot).stdout)
+    require(comparison["compatible"] and comparison["edition"] == "2026", comparison)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        checks = check_backends(cli, work)
+        migration = migrate(cli, args.previous.resolve(), work)
+    report = {
+        "schemaVersion": 1, "status": "passed", "kind": "black-box",
+        "revision": os.environ.get("GITHUB_SHA"), "runId": os.environ.get("GITHUB_RUN_ID"),
+        "compiler": run(cli, "--version").stdout.decode().strip(), "cliSha256": digest(cli.read_bytes()),
+        "platform": platform.platform(), "python": platform.python_version(),
+        "rustc": run("rustc", "--version").stdout.decode().strip(),
+        "node": run("node", "--version").stdout.decode().strip(),
+        "compatibility": comparison, "oracle": checks, "migration": migration,
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

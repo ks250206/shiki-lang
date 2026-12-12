@@ -15,6 +15,8 @@ use std::{
 };
 use toml_edit::DocumentMut;
 
+pub const LOCK_SCHEMA: u32 = 1;
+
 #[derive(Default)]
 pub struct Options {
     pub registry: Option<PathBuf>,
@@ -55,7 +57,7 @@ impl Lock {
     fn read(path: &Path) -> Result<Self> {
         let lock: Self =
             serde_json::from_slice(&bundle::read(path, LIMIT)?).map_err(|e| error(path, e))?;
-        if lock.schema_version != 1
+        if lock.schema_version != LOCK_SCHEMA
             || lock.abi_version != shiki_interpreter::ABI_VERSION
             || lock.packages.is_empty()
         {
@@ -160,7 +162,7 @@ impl<'a> Graph<'a> {
             ids: HashMap::new(),
             active: HashSet::new(),
             next: Lock {
-                schema_version: 1,
+                schema_version: LOCK_SCHEMA,
                 abi_version: shiki_interpreter::ABI_VERSION,
                 packages: vec![],
             },

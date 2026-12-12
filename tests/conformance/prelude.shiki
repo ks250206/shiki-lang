@@ -1,0 +1,42 @@
+fn fallback() -> Int effects { Console } {
+  print("fallback ")
+  9
+}
+
+fn main() effects { Console } {
+  let text = " 式🍎e\u{301} ".trim()
+  assert text.len() == 4
+  assert text.byte_len() == 10
+  assert text.get(1) == Some('🍎')
+  assert text.get(-1).is_none()
+  assert text.get(4).is_none()
+  assert text.starts_with("式") && text.contains("🍎") && text.ends_with("\u{301}")
+  assert "".is_empty()
+  assert "a,,b,".split(",") == ["a", "", "b", ""]
+  assert "式".split("") == ["", "式", ""]
+  assert "+42".to_int().unwrap_or(0) == 42
+  assert "1_0".to_int().is_none()
+  assert "9223372036854775808".to_int().is_none()
+  assert "-9223372036854775808".to_int() == Some(Int.MIN)
+  assert Int.MAX.checked_add(1).is_none()
+  assert Int.MIN.checked_sub(1).is_none()
+  assert Int.MIN.checked_mul(-1).is_none()
+  assert Int.MIN.checked_div(-1).is_none()
+  assert Int.MIN.checked_rem(-1).is_none()
+  assert 5.checked_div(0).is_none()
+  assert 3.checked_rem(0).is_none()
+  assert (-5).checked_div(2) == Some(-2)
+  assert (-5).checked_rem(2) == Some(-1)
+  let empty: Array[Int] = []
+  let map: Map[String, Int] = Map.new()
+  let set: Set[Char] = Set.new()
+  assert empty.is_empty() && map.is_empty() && set.is_empty()
+  assert empty.first().is_none() && empty.last().is_none()
+  assert [1, 2].first().is_some() && [1, 2].last() == Some(2)
+  let ok: Result[Int, String] = Ok(42)
+  let err: Result[Int, String] = Err("oops")
+  assert ok.is_ok() && !ok.is_err() && err.is_err() && !err.is_ok()
+  assert err.unwrap_or(9) == 9
+  println(ok.unwrap_or(fallback()))
+  println(text.get(1))
+}

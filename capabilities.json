@@ -1,10 +1,12 @@
 {
   "schemaVersion": 1,
-  "version": "0.9.0-dev",
+  "version": "1.0.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
     ["Types", "partial", "Unit, Never, Bool, Int (I64), F64, Char, String, local inference"],
+    ["Edition 2026", "partial", "Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration"],
+    ["Text and checked arithmetic", "partial", "Unicode scalar access and UTF-8 length, split, trim, decimal parsing, checked Int operations and Option/Result methods"],
     ["Expressions", "partial", "Blocks, if, while, for, let mut, assignment, return, pipes, named calls and recursion"],
     ["Data", "partial", "Structs, positional enums, guarded and nested match, Option, Result, ?"],
     ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit effects"],
@@ -12,7 +14,7 @@
     ["Verification", "partial", "Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting"],
     ["Tooling", "partial", "check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension"],
     ["Generics", "partial", "Inferred function type arguments, pure function types and immutable closures"],
-    ["Array", "partial", "Homogeneous values, len, get, checked indexing and copy-on-write updates"],
+    ["Array", "partial", "Homogeneous values, len, is_empty, get, first, last, checked indexing and copy-on-write updates"],
     ["Iterator", "partial", "Lazy integer ranges (..<, ..=), map, filter and take with collect, fold and for"],
     ["Modules", "partial", "Local dotted imports and aliases, pub declarations, fields and methods"],
     ["Traits", "partial", "Struct and enum methods, explicit impls, one trait bound per type parameter"],

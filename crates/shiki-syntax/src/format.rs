@@ -11,10 +11,7 @@ fn significant<'a>(tokens: &'a [Token], source: &'a str) -> impl Iterator<Item =
 
 fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
     if prefix
-        || matches!(
-            prev,
-            "" | "(" | "[" | "." | "@" | "..<" | "..=" | "\u{feff}"
-        )
+        || matches!(prev, "" | "(" | "[" | "." | "@" | "..<" | "..=")
         || matches!(
             current,
             ")" | "]" | "." | "," | ";" | ":" | "?" | "..<" | "..="
@@ -99,6 +96,7 @@ fn unary(prev: &str) -> bool {
 /// The same formatter is used by the native CLI, language server and WASI.
 pub fn format_source(source: &str) -> Fallible<String> {
     parse(source)?;
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let tokens = lex(source)?;
     let mut formatted = String::new();
     let mut prev = "";
@@ -119,7 +117,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
             Kind::Trivia if word.trim().is_empty() => continue,
             _ => {}
         }
-        let comment = token.kind == Kind::Trivia && word != "\u{feff}";
+        let comment = token.kind == Kind::Trivia;
         if matches!(word, "}" | "]" | ")") {
             if stack.pop().unwrap_or(false) && word == "}" {
                 breaks = breaks.max(1);
@@ -132,9 +130,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
         }
         if !formatted.is_empty() {
             if breaks > 0 {
-                if prev != "\u{feff}" {
-                    formatted.push_str(if breaks > 1 { "\n\n" } else { "\n" });
-                }
+                formatted.push_str(if breaks > 1 { "\n\n" } else { "\n" });
                 let extra = usize::from(matches!(
                     word,
                     "requires" | "ensures" | "invariant" | "decreases" | "."

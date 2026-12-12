@@ -4,6 +4,7 @@
 /docs/dist/
 /docs/.astro/
 /docs/public/shiki.wasm
+/docs/public/conformance.json
 /editors/vscode/node_modules/
 /editors/vscode/dist/
 /editors/vscode/*.vsix

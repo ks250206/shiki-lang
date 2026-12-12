@@ -316,21 +316,10 @@ impl Server {
                     }
                 }
             }
+            for name in shiki_interpreter::prelude::METHODS {
+                add(name, 2);
+            }
             for name in [
-                "len",
-                "get",
-                "iter",
-                "insert",
-                "remove",
-                "keys",
-                "values",
-                "contains",
-                "contains_key",
-                "map",
-                "filter",
-                "take",
-                "collect",
-                "fold",
                 "matmul",
                 "transpose",
                 "shape",

@@ -8,6 +8,15 @@ A language for science, engineering, and verified intelligence.
 
 Shiki is an experimental statically typed, expression-oriented, general-purpose programming language inspired by MoonBit, Lean 4, Dafny, and scientific computing languages.
 
+## Edition 2026
+
+The current compiler is **1.0.0-dev**. See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated values and verifies migration from v0.9.
+
+~~~sh
+cargo run --locked -- run examples/text.shiki
+cargo run --locked -- compat --against specification/edition-2026.json
+~~~
+
 ## Try Shiki
 
 Install stable Rust with Cargo and a C toolchain. From the repository root, run
@@ -36,6 +45,8 @@ fn main() effects { Console } {
 
 [モジュールと公開範囲](https://ks250206.github.io/shiki-lang/next/modules/) · [トレイトとメソッド](https://ks250206.github.io/shiki-lang/next/traits/) · [Map・Set と for](https://ks250206.github.io/shiki-lang/next/collections/) · [ローカルパッケージ](https://ks250206.github.io/shiki-lang/next/packages/)
 
+[文字列と安全な整数演算](https://ks250206.github.io/shiki-lang/guide/text/) · [互換性と試験結果](https://ks250206.github.io/shiki-lang/reference/compatibility/)
+
 [依存の固定とオフライン実行](https://ks250206.github.io/shiki-lang/guide/distribution/) · [実行時間の測定と ABI](https://ks250206.github.io/shiki-lang/guide/profile/)
 
 [Starlight 公式ガイド](https://ks250206.github.io/shiki-lang/)では、ブラウザでコードを整形・型検査・実行できます。手元で試すなら `shiki repl`、ファイルを整形するなら `shiki fmt hello.shiki` を使います。[VS Code 拡張の設定手順](https://ks250206.github.io/shiki-lang/guide/tools/)も用意しています。
@@ -59,7 +70,7 @@ npm run dev
 - **Proof Native** — contracts, refinement types, SMT-based verification, and a proof kernel.
 - **AI Native** — typed LLM interfaces, structured compiler diagnostics, proof holes, and agent-friendly tools.
 - **Science Native** — tensors, SIMD, BF16, physical units, numerical methods, and scientific data.
-- **Wasm Native** — portable execution with native, JavaScript, and GPU backends planned.
+- **Wasm Native** — portable execution with validated WASI modules, native builds and optional GPU kernels.
 
 ## Specification
 
@@ -83,7 +94,7 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.9 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The v1.0 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -92,6 +103,8 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | --- | --- | --- |
 | Frontend | partial | UTF-8 sources, lossless CST, Unicode names, byte spans |
 | Types | partial | Unit, Never, Bool, Int (I64), F64, Char, String, local inference |
+| Edition 2026 | partial | Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration |
+| Text and checked arithmetic | partial | Unicode scalar access and UTF-8 length, split, trim, decimal parsing, checked Int operations and Option/Result methods |
 | Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls and recursion |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit effects |
@@ -99,7 +112,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Verification | partial | Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting |
 | Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
 | Generics | partial | Inferred function type arguments, pure function types and immutable closures |
-| Array | partial | Homogeneous values, len, get, checked indexing and copy-on-write updates |
+| Array | partial | Homogeneous values, len, is_empty, get, first, last, checked indexing and copy-on-write updates |
 | Iterator | partial | Lazy integer ranges (..<, ..=), map, filter and take with collect, fold and for |
 | Modules | partial | Local dotted imports and aliases, pub declarations, fields and methods |
 | Traits | partial | Struct and enum methods, explicit impls, one trait bound per type parameter |
@@ -200,7 +213,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --locked --release
-cargo test --locked --test backends -- --ignored
+cargo test --locked --test backends --test distribution -- --ignored
 cargo test --locked --test proof -- --ignored
 cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py

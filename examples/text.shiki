@@ -1,0 +1,14 @@
+fn total(line: String) -> Option[Int] {
+  let mut sum = 0
+  for part in line.split(",") {
+    let amount = part.trim().to_int()?
+    sum = sum.checked_add(amount)?
+  }
+  Some(sum)
+}
+
+fn main() effects { Console } {
+  println(total("12, 20, 10"))
+  println(total("12, ?, 10"))
+  println(total("9223372036854775807, 1"))
+}

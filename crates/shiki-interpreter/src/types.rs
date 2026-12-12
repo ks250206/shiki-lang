@@ -237,6 +237,12 @@ pub fn unique(names: &mut HashSet<String>, name: &Name) -> Fallible<()> {
     }
 }
 
+pub const PRELUDE_TYPES: &[&str] = &[
+    "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result", "Array",
+    "Iterator", "Map", "Set", "Tensor", "Quantity",
+];
+pub const PRELUDE_VALUES: &[&str] = &["Some", "None", "Ok", "Err", "println", "print"];
+
 pub fn tag(path: &str) -> &str {
     path.rsplit('.').next().unwrap()
 }
@@ -254,18 +260,14 @@ impl<'a> Globals<'a> {
             layout,
             ..Self::default()
         };
-        let prelude_types = [
-            "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result",
-            "Array", "Iterator", "Map", "Set", "Tensor", "Quantity",
-        ];
-        g.names.extend(prelude_types.map(String::from));
-        let prelude_values = ["Some", "None", "Ok", "Err", "println", "print"];
+        g.names
+            .extend(PRELUDE_TYPES.iter().copied().map(String::from));
         // Check before relying on qualified keys so an unused import cannot
         // change whether a reserved declaration is accepted.
         for (name, reserved) in program
             .type_names()
-            .map(|n| (n, &prelude_types[..]))
-            .chain(program.value_names().map(|n| (n, &prelude_values[..])))
+            .map(|n| (n, PRELUDE_TYPES))
+            .chain(program.value_names().map(|n| (n, PRELUDE_VALUES)))
         {
             let local = name.text.rsplit("::").next().unwrap();
             if reserved.contains(&local) || local == "Self" {
