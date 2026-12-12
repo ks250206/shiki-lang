@@ -1864,6 +1864,9 @@ impl<'a> Parser<'a> {
                         | "Interval"
                 )
                 && self.next_text().starts_with(char::is_lowercase)
+                || name.text == "WebRtc"
+                    && !self.locals.contains(&name.text)
+                    && matches!(self.next_text(), "loopback" | "loopback_bytes")
                 || name.text == "Console"
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "capture" | "handle")

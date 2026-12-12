@@ -32,4 +32,5 @@ wit-bindgen-rust = "0.54"
 
 [features]
 http3 = ["shiki-interpreter/http3"]
+webrtc = ["shiki-interpreter/webrtc"]
 gpu = ["shiki-interpreter/gpu"]

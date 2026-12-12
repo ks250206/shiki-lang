@@ -407,6 +407,7 @@ impl Server {
                     "recv_binary",
                     "close",
                 ],
+                "WebRtc" => &["loopback", "loopback_bytes"],
                 "Rpc" => &["call", "call_int"],
                 "Sql" => &["query", "query_int", "transaction"],
                 "Process" => &["run"],
