@@ -582,6 +582,8 @@ impl Lower<'_> {
                 format!("science::construct({target},{},{csv},{s:?})?", self.expr(v))
             }
             Lit(l) => lit(l),
+            // Ghost: only the verifier reads a quantifier (ADR 0073).
+            Quantifier(..) => lit(&Literal::Bool(true)),
             Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
             Var(n) => match n.text.as_str() {
                 "F64.PI" => lit(&Literal::Float(std::f64::consts::PI)),

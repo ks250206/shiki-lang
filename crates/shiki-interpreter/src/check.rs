@@ -258,6 +258,8 @@ fn infer_program<'a>(
                 generator_or_defer: &mut generator_or_defer,
                 deferred: false,
                 contract: true,
+                asserting: false,
+                record_invariant: f.name.text.ends_with("@try_from"),
                 in_loop: LoopTarget::Outside,
                 moved: HashSet::new(),
                 repeat_base: 0,
@@ -524,6 +526,10 @@ struct Checker<'a> {
     generator_or_defer: &'a mut Option<Span>,
     deferred: bool,
     contract: bool,
+    // Quantifiers are ghost: allowed in contracts, loop invariants and
+    // assertions, never in record invariants, which validate at run time.
+    asserting: bool,
+    record_invariant: bool,
     in_loop: LoopTarget,
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
@@ -758,7 +764,12 @@ impl Checker<'_> {
                     }
                     if diverges { Ty::Never } else { actual }
                 }
-                Statement::Assert(e) => self.expect(e, &Ty::Bool)?,
+                Statement::Assert(e) => {
+                    let before = std::mem::replace(&mut self.asserting, true);
+                    let checked = self.expect(e, &Ty::Bool);
+                    self.asserting = before;
+                    checked?
+                }
                 Statement::Discard(e) => self.flow_expr(e, item)?,
             };
             diverges |= ty == Ty::Never;
@@ -2422,6 +2433,29 @@ impl Checker<'_> {
                         ));
                     }
                 }
+            }
+            Quantifier(_, name, annotation, body) => {
+                if !(self.contract || self.asserting) || self.record_invariant {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        span,
+                        "forall and exists are ghost expressions: use them only in requires, ensures, loop invariants and assert",
+                    ));
+                }
+                let bound = self.globals.ty(annotation, self.scope)?;
+                if !matches!(bound, Ty::Int | Ty::Bool) {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        name.span,
+                        "quantified variables must be Int or Bool",
+                    ));
+                }
+                self.locals.push(HashMap::new());
+                self.bind(name, bound, false);
+                let body_ty = self.expect(body, &Ty::Bool);
+                self.locals.pop();
+                body_ty?;
+                Ty::Bool
             }
             Return(value) => {
                 if self.contract {

@@ -55,6 +55,8 @@ fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     // operator and precedence mandatory (including an existing ** entry).
     let mut operators = old.operators.clone();
     operators.entry("**".to_owned()).or_insert(14);
+    // Likewise `==` directly followed by `>` never parsed: implication (ADR 0073).
+    operators.entry("==>".to_owned()).or_insert(3);
     // Adding a reserved name can break an otherwise unchanged source file.
     for (key, same) in [
         ("schemaVersion", old.schema_version == new.schema_version),

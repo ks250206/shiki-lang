@@ -54,6 +54,13 @@ pub struct Unsupported {
     pub reason: &'static str,
     pub span: Span,
 }
+/// A quantifier being translated: its SMT variable, and the obligations and
+/// trigger terms met in its body (closed over the variable afterwards).
+struct Frame {
+    var: String,
+    obligations: Vec<(&'static str, Span, String, String)>,
+    patterns: Vec<String>,
+}
 
 struct Vc<'a> {
     failure: Option<Span>,
@@ -73,6 +80,17 @@ struct Vc<'a> {
     in_spec: bool,
     strict: bool,
     terms: bool,
+    // Parameters, for postconditions at an early return.
+    params: Env,
+    // Open quantifiers, innermost last; terms inside are inlined.
+    frames: Vec<Frame>,
+    // Environments and paths at each break of the enclosing loops.
+    breaks: Vec<Vec<(Env, String)>>,
+    // A quantifier was translated: Z3 cannot evaluate quantified
+    // definitions in a model, so later obligations become constants that
+    // imply their violation. Some obligation must hold (final assert), and a
+    // true one is a real violation; an equation would be eliminated again.
+    quantified: bool,
 }
 fn integer(n: i64) -> String {
     if n < 0 {
@@ -135,6 +153,10 @@ pub fn generate(
         path: "true".into(),
         measure: None,
         in_spec: true,
+        params: Env::new(),
+        frames: vec![],
+        breaks: vec![],
+        quantified: false,
     };
     build(&mut v).map_err(|reason| Unsupported {
         reason,
@@ -188,15 +210,19 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
         v.measure = Some(term);
     }
     let params = v.env.clone();
+    v.params = params.clone();
     v.in_spec = false;
     let result = v.expr(&f.body)?;
     v.in_spec = true;
     v.env = params;
-    let sort = v.result_sort(f.body.span)?;
-    v.env.insert("result".into(), (result, sort, false));
-    for e in &f.ensures {
-        let term = v.expr(e)?;
-        v.require(term, e.span, "postcondition");
+    // A body that always returns early has checked its postconditions there.
+    if checked.type_at(f.body.span) != Some(&Ty::Never) {
+        let sort = v.result_sort(f.body.span)?;
+        v.env.insert("result".into(), (result, sort, false));
+        for e in &f.ensures {
+            let term = v.expr(e)?;
+            v.require(term, e.span, "postcondition");
+        }
     }
     if v.query.ground.len() > 256 {
         return Err("closed IEEE evidence limit");
@@ -234,6 +260,11 @@ impl<'a> Vc<'a> {
         term
     }
     fn define(&mut self, expr: String, sort: Sort) -> String {
+        // Inside a quantifier a term may mention the bound variable, so it
+        // cannot become a global definition.
+        if !self.frames.is_empty() {
+            return expr;
+        }
         let term = format!("v{}", self.id);
         self.id += 1;
         writeln!(
@@ -248,12 +279,27 @@ impl<'a> Vc<'a> {
         self.path = self.define(format!("(and {} {t})", self.path), Sort::Bool);
     }
     fn require(&mut self, term: String, s: Span, desc: &'static str) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame
+                .obligations
+                .push((desc, s, self.path.clone(), term.clone()));
+            self.assume(&term);
+            return;
+        }
         let index = self.query.obligations.len();
-        writeln!(
-            self.query.smt,
-            "(define-fun bad{index} () Bool (and {} (not {term})))",
-            self.path
-        )
+        if self.quantified {
+            writeln!(
+                self.query.smt,
+                "(declare-const bad{index} Bool)\n(assert (=> bad{index} (and {} (not {term}))))",
+                self.path
+            )
+        } else {
+            writeln!(
+                self.query.smt,
+                "(define-fun bad{index} () Bool (and {} (not {term})))",
+                self.path
+            )
+        }
         .unwrap();
         self.query.obligations.push((desc, s));
         self.assume(&term);
@@ -353,7 +399,7 @@ impl<'a> Vc<'a> {
                     format!("(* (ite (= (< {l} 0) (< {r} 0)) 1 (- 1)) (div (abs {l}) (abs {r})))"),
                     Sort::Int,
                 );
-                if op == "%" {
+                if op == "%" && self.frames.is_empty() {
                     self.require(bounded(&q), s, "overflow");
                     format!("(- {l} (* {r} {q}))")
                 } else {
@@ -363,7 +409,10 @@ impl<'a> Vc<'a> {
             _ => return Err("unsupported arithmetic"),
         };
         let t = self.define(value, Sort::Int);
-        self.require(bounded(&t), s, "overflow");
+        // Quantified bodies are ghost: their arithmetic is mathematical.
+        if self.frames.is_empty() {
+            self.require(bounded(&t), s, "overflow");
+        }
         Ok(t)
     }
     fn branch(&mut self, e: &Expr, path: &str) -> Result<String> {
@@ -478,7 +527,10 @@ impl<'a> Vc<'a> {
             None
         };
         self.in_spec = false;
-        self.expr(body)?;
+        self.breaks.push(vec![]);
+        let body = self.expr(body);
+        let breaks = self.breaks.pop().unwrap_or_default();
+        body?;
         self.in_spec = true;
         for inv in &spec.invariants {
             let t = self.expr(inv)?;
@@ -494,8 +546,291 @@ impl<'a> Vc<'a> {
         }
         (self.env, self.path) = head;
         self.assume(&format!("(not {test})"));
+        self.exits(breaks);
         self.in_spec = false;
         Ok("true".into())
+    }
+
+    // After a loop: the normal exit (current state) or any break.
+    fn exits(&mut self, breaks: Vec<(Env, String)>) {
+        if breaks.is_empty() {
+            return;
+        }
+        let mut paths = vec![self.path.clone()];
+        paths.extend(breaks.iter().map(|(_, p)| p.clone()));
+        for (name, (now, sort, mutable)) in self.env.clone() {
+            if !mutable {
+                continue;
+            }
+            let mut value = now;
+            for (env, path) in &breaks {
+                if let Some((then, _, _)) = env.get(&name)
+                    && *then != value
+                {
+                    value = self.define(format!("(ite {path} {then} {value})"), sort);
+                }
+            }
+            self.env.insert(name, (value, sort, true));
+        }
+        self.path = self.define(format!("(or {})", paths.join(" ")), Sort::Bool);
+    }
+
+    // Bind the loop pattern to the index k (ranges) or to a[k] and k (arrays).
+    fn bind_loop(&mut self, pattern: &Pattern, k: &str, array: Option<&ArrayTerm>) -> Result<()> {
+        let bind = |v: &mut Self, p: &Pattern, term: String, sort: Sort| -> Result<()> {
+            match &p.kind {
+                PatKind::Wild => Ok(()),
+                PatKind::Bind(n) => {
+                    if v.env.contains_key(&n.text) || v.arrays.contains_key(&n.text) {
+                        return Err("shadowing in verification scope");
+                    }
+                    v.env.insert(n.text.clone(), (term, sort, false));
+                    Ok(())
+                }
+                _ => Err("unsupported for loop pattern"),
+            }
+        };
+        match array {
+            None => bind(self, pattern, k.to_string(), Sort::Int),
+            Some(a) => {
+                let element = self.define(format!("(select {} {k})", a.storage), a.sort);
+                match &pattern.kind {
+                    PatKind::Variant(n, items) if n.text == TUPLE && items.len() == 2 => {
+                        bind(self, &items[0], k.to_string(), Sort::Int)?;
+                        bind(self, &items[1], element, a.sort)
+                    }
+                    _ => bind(self, pattern, element, a.sort),
+                }
+            }
+        }
+    }
+
+    fn unbind_loop(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatKind::Bind(n) => {
+                self.env.remove(&n.text);
+            }
+            PatKind::Variant(_, items) => {
+                for p in items {
+                    self.unbind_loop(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // for over lo..<hi, lo..=hi, an array parameter, a.iter() or
+    // a.iter().enumerate(). The invariant holds at the start of every
+    // iteration and once more after the last one, with the loop variable (or
+    // the index of enumerate) equal to the count of finished iterations.
+    fn for_vc(
+        &mut self,
+        pattern: &Pattern,
+        items: &Expr,
+        spec: &LoopSpec,
+        body: &Expr,
+    ) -> Result<String> {
+        use ExprKind::*;
+        let (lo, hi, array) = match &items.kind {
+            Binary(op, l, r) if op == "..<" || op == "..=" => {
+                let lo = self.expr(l)?;
+                let hi = self.expr(r)?;
+                let hi = if op == "..=" {
+                    format!("(+ {hi} 1)")
+                } else {
+                    hi
+                };
+                (lo, self.define(hi, Sort::Int), None)
+            }
+            Method(base, name, args) if name.text == "enumerate" && args.is_empty() => {
+                let Method(inner, iter, none) = &base.kind else {
+                    return Err("unsupported for loop source");
+                };
+                if iter.text != "iter" || !none.is_empty() {
+                    return Err("unsupported for loop source");
+                }
+                let a = self.array(inner)?;
+                ("0".to_string(), a.len.clone(), Some(a))
+            }
+            Method(base, name, args) if name.text == "iter" && args.is_empty() => {
+                let a = self.array(base)?;
+                ("0".to_string(), a.len.clone(), Some(a))
+            }
+            Var(_) => {
+                let a = self.array(items)?;
+                ("0".to_string(), a.len.clone(), Some(a))
+            }
+            _ => return Err("unsupported for loop source"),
+        };
+        if array.is_none() && !matches!(pattern.kind, PatKind::Bind(_) | PatKind::Wild) {
+            return Err("unsupported for loop pattern");
+        }
+        let guard = self.define(format!("(< {lo} {hi})"), Sort::Bool);
+        let before = self.env.clone();
+        let outer = self.path.clone();
+        self.assume(&guard);
+        let active = self.path.clone();
+        self.in_spec = true;
+        self.bind_loop(pattern, &lo, array.as_ref())?;
+        for inv in &spec.invariants {
+            let t = self.expr(inv)?;
+            self.require(t, inv.span, "invariant initialization");
+        }
+        self.unbind_loop(pattern);
+        for (key, (_, sort, mutable)) in self.env.clone() {
+            if mutable {
+                let t = self.fresh(sort);
+                self.env.insert(key, (t, sort, true));
+            }
+        }
+        let k = self.fresh(Sort::Int);
+        self.assume(&format!("(and (<= {lo} {k}) (<= {k} {hi}))"));
+        self.bind_loop(pattern, &k, array.as_ref())?;
+        for inv in &spec.invariants {
+            let t = self.expr(inv)?;
+            self.assume(&t);
+        }
+        self.unbind_loop(pattern);
+        let head = (self.env.clone(), self.path.clone());
+        self.assume(&format!("(< {k} {hi})"));
+        self.bind_loop(pattern, &k, array.as_ref())?;
+        if let Some(a) = &array
+            && a.sort == Sort::Int
+        {
+            let element = format!("(select {} {k})", a.storage);
+            self.assume(&bounded(&element));
+        }
+        let prev = if let Some(m) = &spec.decreases {
+            let t = self.expr(m)?;
+            self.require(format!("(>= {t} 0)"), m.span, "nonnegative measure");
+            Some(t)
+        } else {
+            None
+        };
+        self.in_spec = false;
+        self.breaks.push(vec![]);
+        let done = self.expr(body);
+        let breaks = self.breaks.pop().unwrap_or_default();
+        done?;
+        self.in_spec = true;
+        self.unbind_loop(pattern);
+        let next = self.define(format!("(+ {k} 1)"), Sort::Int);
+        self.bind_loop(pattern, &next, array.as_ref())?;
+        for inv in &spec.invariants {
+            let t = self.expr(inv)?;
+            self.require(t, inv.span, "invariant preservation");
+        }
+        if let (Some(m), Some(prev)) = (&spec.decreases, prev) {
+            // The measure is compared at the start of the next iteration.
+            let t = self.expr(m)?;
+            self.require(
+                format!("(=> (< {next} {hi}) (and (>= {t} 0) (< {t} {prev})))"),
+                m.span,
+                "loop decreases",
+            );
+        }
+        self.unbind_loop(pattern);
+        (self.env, self.path) = head;
+        self.assume(&format!("(= {k} {hi})"));
+        self.exits(breaks);
+        // Without iterations the loop changes nothing.
+        for (name, (old, sort, mutable)) in before {
+            if mutable {
+                let now = self.env[&name].0.clone();
+                if now != old {
+                    let joined = self.define(format!("(ite {guard} {now} {old})"), sort);
+                    self.env.insert(name, (joined, sort, true));
+                }
+            }
+        }
+        self.path = if self.path == active {
+            outer
+        } else {
+            self.define(
+                format!("(and {outer} (=> {guard} {}))", self.path),
+                Sort::Bool,
+            )
+        };
+        self.in_spec = false;
+        Ok("true".into())
+    }
+
+    // `return v`: the postconditions must hold here; later code on this
+    // path is unreachable.
+    fn early_return(&mut self, value: Option<&Expr>) -> Result<String> {
+        if !self.callers.is_empty() {
+            return Err("early return in an inlined call");
+        }
+        let v = match value {
+            Some(x) => self.expr(x)?,
+            None => "true".into(),
+        };
+        let f = self.f;
+        let saved = std::mem::replace(&mut self.env, self.params.clone());
+        let sort = self.result_sort(f.body.span)?;
+        self.env.insert("result".into(), (v, sort, false));
+        let was = std::mem::replace(&mut self.in_spec, true);
+        for e in &f.ensures {
+            let term = self.expr(e)?;
+            self.require(term, e.span, "postcondition");
+        }
+        self.in_spec = was;
+        self.env = saved;
+        self.assume("false");
+        Ok("true".into())
+    }
+
+    fn quantifier(
+        &mut self,
+        universal: bool,
+        name: &Name,
+        ty: &Type,
+        body: &Expr,
+    ) -> Result<String> {
+        if self.terms {
+            return Err("quantifiers are unsupported in proof terms");
+        }
+        let sort = match ty {
+            Type::Named(n, args) if args.is_empty() && n.text == "Int" => Sort::Int,
+            Type::Named(n, args) if args.is_empty() && n.text == "Bool" => Sort::Bool,
+            _ => return Err("quantified variables must be Int or Bool"),
+        };
+        if self.env.contains_key(&name.text) || self.arrays.contains_key(&name.text) {
+            return Err("shadowing in verification scope");
+        }
+        self.quantified = true;
+        let var = format!("q{}", self.id);
+        self.id += 1;
+        let outer = std::mem::replace(&mut self.path, "true".into());
+        self.frames.push(Frame {
+            var: var.clone(),
+            obligations: vec![],
+            patterns: vec![],
+        });
+        self.env
+            .insert(name.text.clone(), (var.clone(), sort, false));
+        let inner = self.expr(body);
+        self.env.remove(&name.text);
+        let frame = self.frames.pop().expect("open quantifier");
+        self.path = outer;
+        let inner = inner?;
+        let binder = format!("(({var} {}))", sort.name());
+        // Operations in the body (array bounds, division) must be defined
+        // for every value of the variable that reaches them.
+        for (desc, span, path, term) in frame.obligations {
+            self.require(format!("(forall {binder} (=> {path} {term}))"), span, desc);
+        }
+        let mut triggers = String::new();
+        for p in &frame.patterns {
+            write!(triggers, " :pattern ({p})").unwrap();
+        }
+        let annotated = if triggers.is_empty() {
+            inner
+        } else {
+            format!("(! {inner}{triggers})")
+        };
+        let q = if universal { "forall" } else { "exists" };
+        Ok(self.define(format!("({q} {binder} {annotated})"), Sort::Bool))
     }
     fn array(&self, e: &Expr) -> Result<ArrayTerm> {
         let ExprKind::Var(name) = &e.kind else {
@@ -565,7 +900,13 @@ impl<'a> Vc<'a> {
         {
             return Err("expected a direct pure call");
         }
+        if !self.frames.is_empty() {
+            return Err("calls inside quantifiers are unsupported");
+        }
         let output = self.result_sort(site)?;
+        // A callee with an early return is used through its contract; it is
+        // verified on its own.
+        let early = super::any_expr(&callee.body, &mut |n| matches!(n.kind, ExprKind::Return(_)));
         let direct = std::ptr::eq(self.f, callee);
         let recursive = direct || callee.decreases.is_some() && self.reaches(callee);
         if recursive {
@@ -631,7 +972,7 @@ impl<'a> Vc<'a> {
             }
             self.measure = Some(next);
         }
-        let result = if recursive {
+        let result = if recursive || early {
             self.query.dependencies.insert(callee.name.text.clone());
             self.fresh(output)
         } else {
@@ -646,7 +987,7 @@ impl<'a> Vc<'a> {
             .insert("result".into(), (result.clone(), output, false));
         for post in &callee.ensures {
             let term = self.expr(post)?;
-            if recursive {
+            if recursive || early {
                 self.assume(&term);
             } else {
                 self.require(term, post.span, "callee postcondition");
@@ -749,12 +1090,34 @@ impl<'a> Vc<'a> {
                 } else {
                     "true".into()
                 };
+                // A branch that returns or breaks has no value.
+                let never = |x: &Expr| self.checked.type_at(x.span) == Some(&Ty::Never);
+                match (never(y), n.as_deref().is_some_and(never)) {
+                    (true, true) => return Ok("true".into()),
+                    (true, false) => return Ok(b),
+                    (false, true) => return Ok(a),
+                    _ => {}
+                }
                 let sort = self.result_sort(e.span)?;
                 Ok(self.define(format!("(ite {test} {a} {b})"), sort))
             }
             While(_, spec, _) if spec.form == LoopForm::Loop => Err("unsupported loop expression"),
             While(_, spec, _) if spec.form == LoopForm::WhileLet => Err("unsupported while let"),
             While(c, spec, b) if !self.in_spec => self.loop_vc(c, spec, b),
+            For(pattern, items, spec, b) if !self.in_spec && self.frames.is_empty() => {
+                self.for_vc(pattern, items, spec, b)
+            }
+            Return(value) if !self.in_spec => self.early_return(value.as_deref()),
+            Break(None) if !self.in_spec => {
+                let state = (self.env.clone(), self.path.clone());
+                self.breaks
+                    .last_mut()
+                    .ok_or("break outside a verified loop")?
+                    .push(state);
+                self.assume("false");
+                Ok("true".into())
+            }
+            Quantifier(universal, name, ty, body) => self.quantifier(*universal, name, ty, body),
             Method(base, name, _)
                 if matches!(
                     self.checked.type_at(base.span),
@@ -799,6 +1162,14 @@ impl<'a> Vc<'a> {
             Index(base, index) => {
                 let array = self.array(base)?;
                 let i = self.expr(index)?;
+                if let Some(frame) = self.frames.last_mut()
+                    && i == frame.var
+                {
+                    let trigger = format!("(select {} {i})", array.storage);
+                    if !frame.patterns.contains(&trigger) {
+                        frame.patterns.push(trigger);
+                    }
+                }
                 self.require(
                     format!("(and (<= 0 {i}) (< {i} {}))", array.len),
                     index.span,

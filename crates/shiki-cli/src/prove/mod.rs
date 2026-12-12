@@ -48,6 +48,7 @@ fn any_expr(e: &Expr, predicate: &mut impl FnMut(&Expr) -> bool) -> bool {
         Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
         Index(x, y) | Binary(_, x, y) => visit(x) || visit(y),
         Closure(c) => visit(&c.body),
+        Quantifier(_, _, _, body) => visit(body),
         Construct(_, x, _)
         | Unary(_, x)
         | Field(x, _)
