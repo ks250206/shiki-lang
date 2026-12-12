@@ -28,6 +28,7 @@ impl Token {
 pub fn lex(source: &str) -> Fallible<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut pos = 0;
+    let mut after_dot = false;
     while pos < source.len() {
         let start = pos;
         let input = &source[start..];
@@ -78,6 +79,14 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
             }
             '_' => Kind::Ident,
             c if is_xid_start(c) => Kind::Ident,
+            // A positional field consumes one decimal index. The next dot
+            // starts another projection, even in the absence of whitespace.
+            '0'..='9' if after_dot => {
+                while source.as_bytes().get(pos).is_some_and(u8::is_ascii_digit) {
+                    pos += 1;
+                }
+                Kind::Int
+            }
             '0'..='9' => {
                 let (len, kind) = number(input);
                 pos = start + len;
@@ -122,6 +131,9 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
             {
                 pos += next.len_utf8();
             }
+        }
+        if !matches!(kind, Kind::Trivia | Kind::Newline) {
+            after_dot = &source[start..pos] == ".";
         }
         tokens.push(Token {
             kind,
