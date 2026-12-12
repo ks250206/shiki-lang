@@ -97,6 +97,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki add <alias> --version <requirement>
        shiki remove <alias>
        shiki publish [directory] --registry DIR
+       shiki mirror URL NAME VERSION ED25519_HEX --registry DIR
        shiki lock [directory] [--registry DIR]
        shiki sbom [directory] [--offline]
        shiki profile [file.shiki|directory] [--policy FILE]
@@ -269,7 +270,7 @@ fn main() -> ExitCode {
             )
             && !(matches!(
                 positional.first().map(String::as_str),
-                Some("lock" | "publish")
+                Some("lock" | "publish" | "mirror")
             ) && !opts.locked
                 && !opts.offline)
         {
@@ -372,6 +373,9 @@ fn main() -> ExitCode {
             }
             ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req))),
             ["remove", alias] => Some(package::edit(alias, None, None)),
+            ["mirror", base, name, version, key] => {
+                Some(package::mirror(base, name, version, key, &opts))
+            }
             [cmd @ ("publish" | "lock" | "sbom"), rest @ ..]
                 if rest.len() <= 1 && !rest.iter().any(|s| s.starts_with('-')) =>
             {

@@ -288,3 +288,175 @@ fn main() { assert [2.0,3.0,4.0].value_and_grad(loss) == Ok((22.0, [3.0,2.0,8.0]
         1
     );
 }
+
+#[test]
+fn signed_remote_mirror_binds_origin_identity_and_content_before_import() {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    let temp = fixture();
+    let dir = temp.path();
+    let original = fs::read(dir.join("store/numbers/0.1.0.json")).unwrap();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+    let public = key
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let target = dir.join("verified/numbers/0.1.0.json");
+    let mirror = |base: &str, key: &str, ok| {
+        invoke(
+            dir,
+            &[
+                "mirror",
+                base,
+                "numbers",
+                "0.1.0",
+                key,
+                "--registry",
+                "verified",
+            ],
+            ok,
+        )
+    };
+    for bad in [
+        "http://example.org/",
+        "https://example.org",
+        "https://user@example.org/",
+        "https://example.org/?q",
+        "file:///tmp/",
+    ] {
+        mirror(bad, &public, false);
+    }
+    mirror("https://example.org/", "invalid", false);
+    invoke(
+        dir,
+        &[
+            "mirror",
+            "https://example.org/",
+            "numbers",
+            "0.1.0",
+            &public,
+            "--registry",
+            "verified",
+            "--offline",
+        ],
+        false,
+    );
+    for case in [
+        "redirect",
+        "short",
+        "origin",
+        "key",
+        "digest",
+        "identity",
+        "valid",
+        "repeat",
+        "overwrite",
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let signed_base = if case == "origin" {
+            "https://example.org/"
+        } else {
+            &base
+        };
+        let content = String::from_utf8(original.clone()).unwrap();
+        let bytes = match case {
+            "identity" => content.replace("numbers", "invalid").into_bytes(),
+            "overwrite" => content.replace("n * 2", "n * 3").into_bytes(),
+            _ => original.clone(),
+        };
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(if case == "digest" { &[][..] } else { &bytes })
+        );
+        let sig = key
+            .sign(format!("shiki-mirror-v1\n{signed_base}\nnumbers\n0.1.0\n{hash}\n").as_bytes());
+        let server = std::thread::spawn(move || {
+            for (ext, body) in [("sig", sig.as_ref()), ("json", &bytes[..])] {
+                listener.set_nonblocking(true).unwrap();
+                let start = std::time::Instant::now();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed().as_secs() < 15 =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("registry fixture {case} expected {ext}: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("GET /v1/numbers/0.1.0.{ext} HTTP/1.1")
+                );
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                if case == "redirect" {
+                    write!(stream,"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    break;
+                }
+                let body = if case == "short" { &body[..63] } else { body };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+                if case == "short" {
+                    break;
+                }
+            }
+        });
+        let wrong = "00".repeat(32);
+        let ok = matches!(case, "valid" | "repeat");
+        let out = if case == "repeat" {
+            let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir)
+                .env("SHIKI_REGISTRY", "verified")
+                .args(["mirror", &base, "numbers", "0.1.0", &public])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        } else {
+            mirror(&base, if case == "key" { &wrong } else { &public }, ok)
+        };
+        if ok {
+            let receipt = json_out(out);
+            assert_eq!(receipt["registry"], base);
+            assert_eq!(receipt["sha256"], hash);
+            assert_eq!(receipt["ed25519"], public);
+        }
+        if ok || case == "overwrite" {
+            assert_eq!(fs::read(&target).unwrap(), original);
+        } else {
+            assert!(!target.exists());
+        }
+        server.join().unwrap();
+    }
+    let app = dir.join("app");
+    run(&app, &["lock", "--registry", "../verified"]);
+    fs::remove_dir_all(dir.join("verified")).unwrap();
+    assert_eq!(run(&app, &["run", "--offline"]).stdout, b"42\n");
+}
