@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.18.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.21.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -119,6 +119,15 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 [Check a record invariant and prove array bounds](https://ks250206.github.io/shiki-lang/guide/checked-records/) with the bundled `examples/neutrality.shiki` and `examples/bounds.shiki`. Both run without Z3. Static verification requires Z3 on PATH.
 
+## Call Shiki from other languages
+
+Generate [JavaScript and TypeScript](https://ks250206.github.io/shiki-lang/guide/javascript/) packages with ES modules, source maps and declarations. The [interop guide](https://ks250206.github.io/shiki-lang/guide/interop/) covers WIT, Wasm components, browser libraries and CPU tensor exchange for Python and Rust.
+
+~~~sh
+shiki build examples/javascript/readings.shiki --target js --bindings typescript -o readings
+shiki build examples/interop/reading.shiki --target wit -o reading.wit
+~~~
+
 ## Status
 
 The scope of each row follows [Edition 2026](specification/edition-2026.md) and the [design records](specification/). Select a feature for tests or design goals. The [guide](https://ks250206.github.io/shiki-lang/reference/status/) uses the same data.
@@ -172,9 +181,9 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Async](crates/shiki-interpreter/tests/async.rs) | `supported` | Native interpreter await, scoped pairs, groups of 2–32 tasks, deadlines and cooperative cancellation | Check ordered results and cancellation on timeout and task failure |
 | [Host](crates/shiki-interpreter/tests/async.rs) | `supported` | Explicit policies for input, files, networking, typed JSON-RPC and SQLite results, processes, C and scalar WIT | Validate RPC payloads, SQL column names, types and access denial |
 | [Kernels](crates/shiki-cli/tests/science.rs) | `supported` | SSE2 or scalar CPU, optional wgpu add/subtract/multiply and forward/reverse matmul in F32 and device-dependent F64 | Check F64 precision and reject unsupported operations |
-| [JavaScript](SPECIFICATION.md) | `planned` | v1.19 ES modules, BigInt and source maps | Compare generated code with the interpreter |
-| [TypeScript](SPECIFICATION.md) | `planned` | v1.20 Declarations, JS imports and exports, promises and npm | Type-check and run a consumer of a generated package |
-| [Wasm interop](SPECIFICATION.md) | `planned` | v1.21 WIT, components and browser libraries | Instantiate artifacts and validate the value boundary |
+| [JavaScript](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.19 ES modules, checked BigInt arithmetic and source maps | Compare values, traps and source locations on Node.js |
+| [TypeScript](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm packages, declarations, synchronous callbacks and Promise exports | Install locally, type-check and run a consumer |
+| [Wasm interop](crates/shiki-cli/tests/interop.rs) | `supported` | v1.21 WIT, pure components and browser libraries | Exercise Wasmtime and JavaScript WebAssembly imports and traps |
 | [Type extensions](SPECIFICATION.md) | `planned` | v1.22 Type aliases, associated types and const generics | Check specialization and reject dimension mismatches |
 | [Synchronization](SPECIFICATION.md) | `planned` | v1.23 Channels, selection and synchronization primitives | Check transfer, waiting and cancellation |
 | [Web servers](SPECIFICATION.md) | `planned` | v1.24 HTTP serving, TLS, DNS and streams | Test loopback and denied destinations |
@@ -182,7 +191,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Precision arithmetic](SPECIFICATION.md) | `planned` | v1.26 BigInt, Rational, Decimal and intervals | Verify rounding and enclosing bounds |
 | [Dynamic arrays](SPECIFICATION.md) | `planned` | v1.27 Broadcasting, views and strides | Compare element values and reject invalid shapes |
 | [Tabular data](SPECIFICATION.md) | `planned` | v1.28 DataFrame, Series, Arrow and Parquet | Round-trip files with another implementation |
-| [Python and Rust](SPECIFICATION.md) | `planned` | v1.29 Generated bindings and DLPack | Run generated bindings and check tensor metadata |
+| [Python and Rust](crates/shiki-cli/tests/interop.rs) | `supported` | v1.29 Generated bindings and CPU DLPack for fixed F32 and F64 tensors | Check NumPy and Rust consumers, layout, lifetime and dtype |
 | [AI inference](SPECIFICATION.md) | `planned` | v1.30 Tokenizer, safetensors, attention and inference | Compare small-model results and reject invalid weights |
 | [Strict verification](SPECIFICATION.md) | `planned` | v1.31 Strict checks, certificates, dependent types and floating point | Check counterexamples and certificate changes |
 | [Developer tools](SPECIFICATION.md) | `planned` | v1.32 Lint, doc, bench, debug and editor operations | Test CLI reports and LSP requests |

@@ -1,0 +1,24 @@
+pub fn adjust(value: Int, offset: Int) -> Int {
+  value + offset
+}
+
+pub fn calibrate(value: Option[Int], correction: fn(Int) -> Int) -> Result[Int, String] {
+  let sample = value.ok_or("missing reading")?
+  Ok(correction(sample))
+}
+
+async fn square(value: Int) -> Int effects { Async } {
+  value * value
+}
+
+pub async fn energy(x: Int, y: Int) -> Int effects { Async }
+  requires x >= 0 && y >= 0
+  ensures result >= 0
+{
+  let terms = await Task.join(square(x), square(y))
+  terms[0] + terms[1]
+}
+
+async fn main() effects { Async, Console } {
+  println(await energy(3, 4))
+}

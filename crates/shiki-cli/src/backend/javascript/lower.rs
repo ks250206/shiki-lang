@@ -1,0 +1,646 @@
+//! Lower to statements and fresh temporaries in evaluation order. In
+//! particular, an argument is captured before evaluating the next argument.
+//! All early returns branch through the function's postconditions.
+use super::*;
+use shiki_interpreter::Ty;
+use shiki_syntax::*;
+use std::collections::{BTreeMap, HashMap};
+
+pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
+    let functions = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.text.as_str(), format!("f{i}")))
+        .collect();
+    let mut methods = HashMap::new();
+    for (i, imp) in program.impls.iter().enumerate() {
+        for (j, f) in imp.methods.iter().enumerate() {
+            methods.insert(
+                (imp.target.text.as_str(), f.name.text.as_str()),
+                format!("m{i}_{j}"),
+            );
+        }
+    }
+    let mut variants = BTreeMap::from([
+        ("Some", "Option"),
+        ("None", "Option"),
+        ("Ok", "Result"),
+        ("Err", "Result"),
+        (TUPLE, TUPLE),
+    ]);
+    for e in &program.enums {
+        for (v, _) in &e.variants {
+            variants.insert(v.text.rsplit('.').next().unwrap(), &e.name.text);
+        }
+    }
+    let mut lower = Lower {
+        checked,
+        module: Module {
+            code: RUNTIME.to_owned(),
+            positions: vec![],
+            declarations: bindings::TYPES.into(),
+            exports: vec![],
+            main: None,
+        },
+        functions,
+        methods,
+        variants,
+        locals: HashMap::new(),
+        counter: 0,
+        current_loop: String::new(),
+    };
+    for f in &program.functions {
+        let id = lower.functions[f.name.text.as_str()].clone();
+        lower.function(f, &id)?;
+        let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
+        if f.name.span.file == 0
+            && (name == "main" || f.name.public && !name.ends_with("@try_from"))
+        {
+            bindings::export(&mut lower.module, checked, f, &id, name)?;
+        }
+    }
+    for imp in &program.impls {
+        for f in &imp.methods {
+            let id = lower.methods[&(imp.target.text.as_str(), f.name.text.as_str())].clone();
+            lower.function(f, &id)?;
+        }
+    }
+    Ok(lower.module)
+}
+
+struct Lower<'a> {
+    checked: &'a Checked<'a>,
+    module: Module,
+    functions: HashMap<&'a str, String>,
+    methods: HashMap<(&'a str, &'a str), String>,
+    variants: BTreeMap<&'a str, &'a str>,
+    locals: HashMap<String, String>,
+    counter: usize,
+    current_loop: String,
+}
+
+// Negative widths are signed, positive widths unsigned.
+pub(super) fn width(ty: Option<&Ty>) -> i32 {
+    match ty {
+        Some(Ty::Int) => -64,
+        Some(Ty::Fixed(w)) => {
+            let suffix = w.suffix();
+            let bits: i32 = suffix[1..].parse().unwrap();
+            if suffix.starts_with('i') { -bits } else { bits }
+        }
+        _ => 0,
+    }
+}
+
+fn literal(value: &Literal, span: Span) -> Fallible<String> {
+    Ok(match value {
+        Literal::Int(n) => format!("{n}n"),
+        Literal::Fixed(n) => format!("{n}n"),
+        Literal::Bool(b) => b.to_string(),
+        Literal::String(s) => quote(s),
+        Literal::Char(c) => quote(&c.to_string()),
+        Literal::Unit => "undefined".into(),
+        Literal::Float(n) if n.is_finite() => format!("{n:?}"),
+        _ => return Err(unsupported(span, "narrow or non-finite literal")),
+    })
+}
+
+impl Lower<'_> {
+    fn fresh(&mut self) -> String {
+        self.counter += 1;
+        format!("v{}", self.counter)
+    }
+
+    fn bind(&mut self, name: &Name) -> String {
+        let id = self.fresh();
+        if name.text != "_" {
+            self.locals.insert(name.text.clone(), id.clone());
+        }
+        id
+    }
+
+    fn temp(&mut self, span: Span, value: impl std::fmt::Display) -> String {
+        let id = self.fresh();
+        self.module.line(span, format!("const {id} = {value};"));
+        id
+    }
+
+    fn params(&mut self, params: &[(Name, Type)]) -> String {
+        std::iter::once("$parent".into())
+            .chain(params.iter().map(|(n, _)| self.bind(n)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn function(&mut self, f: &Function, id: &str) -> Fallible<()> {
+        let span = f.name.span;
+        if let Some(effect) = f
+            .effects
+            .iter()
+            .find(|s| !matches!(s.as_str(), "Async" | "Console"))
+        {
+            return Err(unsupported(span, format!("effect {effect}")));
+        }
+        self.locals.clear();
+        let params = self.params(&f.params);
+        let prefix = if f.asynchronous { "async " } else { "" };
+        self.module
+            .line(span, format!("{prefix}function {id}({params}) {{"));
+        self.module.line(
+            span,
+            format!("const $ctx = enter($parent, {});", site(span)),
+        );
+        self.guards(&f.requires, "precondition")?;
+        if let Some(e) = &f.decreases {
+            let measure = self.expr(e)?;
+            self.module.line(
+                e.span,
+                format!("begin($ctx, {id}, {measure}, {});", site(e.span)),
+            );
+        }
+        self.body(&f.body)?;
+        self.locals.insert("result".into(), "$result".into());
+        self.guards(&f.ensures, "postcondition")?;
+        self.module.line(span, "return $result; }");
+        Ok(())
+    }
+
+    fn body(&mut self, body: &Expr) -> Fallible<()> {
+        self.module.line(body.span, "let $result; $exit: {");
+        let result = self.expr(body)?;
+        self.module
+            .line(body.span, format!("$result = {result}; }}"));
+        Ok(())
+    }
+
+    fn guards(&mut self, expressions: &[Expr], kind: &str) -> Fallible<()> {
+        for e in expressions {
+            let value = self.expr(e)?;
+            self.module.line(
+                e.span,
+                format!(
+                    "if (!{value}) fail({}, 'SHK-R004', '{kind} failed');",
+                    site(e.span)
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    fn pattern(&mut self, pat: &Pattern, value: &str) -> Fallible<String> {
+        Ok(match &pat.kind {
+            PatKind::Wild => "true".into(),
+            PatKind::Bind(n) => {
+                self.locals.insert(n.text.clone(), value.into());
+                "true".into()
+            }
+            PatKind::Lit(l) => format!("{value} === {}", literal(l, pat.span)?),
+            PatKind::Variant(n, fields) => {
+                let mut tests = vec![format!(
+                    "{value}.tag === {}",
+                    quote(n.text.rsplit('.').next().unwrap())
+                )];
+                for (i, part) in fields.iter().enumerate() {
+                    tests.push(self.pattern(part, &format!("{value}.fields[{i}]"))?);
+                }
+                tests.join(" && ")
+            }
+        })
+    }
+
+    fn statement(&mut self, st: &Statement) -> Fallible<()> {
+        match st {
+            Statement::Bind(p, _, e) => {
+                let value = self.expr(e)?;
+                let var = self.temp(e.span, value);
+                self.pattern(p, &var)?;
+            }
+            Statement::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let rhs = self.expr(value)?;
+                let id = self.bind(name);
+                let kind = if *mutable { "let" } else { "const" };
+                self.module.line(name.span, format!("{kind} {id} = {rhs};"));
+            }
+            Statement::Assign(n, index, op, e) => {
+                let id = self.locals[&n.text].clone();
+                let idx = index.as_deref().map(|i| self.expr(i)).transpose()?;
+                let old = if let (Some(i), Some(idx)) = (index, &idx) {
+                    self.temp(i.span, format!("at({id}, {idx}, {})", site(i.span)))
+                } else {
+                    self.temp(n.span, &id)
+                };
+                let mut rhs = self.expr(e)?;
+                if op != "=" {
+                    let bits = width(self.checked.type_at(e.span));
+                    rhs = self.temp(
+                        n.span,
+                        format!(
+                            "binary({old}, {}, {rhs}, {bits}, {})",
+                            quote(&op[..1]),
+                            site(n.span)
+                        ),
+                    );
+                }
+                if let (Some(i), Some(expr)) = (idx, index) {
+                    rhs = format!("replace({id}, {i}, {rhs}, {})", site(expr.span));
+                }
+                self.module.line(n.span, format!("{id} = {rhs};"));
+            }
+            Statement::Assert(e) => {
+                let value = self.expr(e)?;
+                self.module.line(
+                    e.span,
+                    format!(
+                        "if (!{value}) fail({}, 'SHK-R003', 'assertion failed');",
+                        site(e.span)
+                    ),
+                );
+            }
+            Statement::Discard(e) => {
+                self.expr(e)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn args(&mut self, args: &[Expr]) -> Fallible<String> {
+        Ok(args
+            .iter()
+            .map(|v| self.expr(v))
+            .collect::<Fallible<Vec<_>>>()?
+            .join(", "))
+    }
+
+    fn task(&mut self, e: &Expr) -> Fallible<String> {
+        let ExprKind::Call(n, args) = &e.kind else {
+            return Err(unsupported(e.span, "task expression"));
+        };
+        if n.text == "Task.join" {
+            let mut jobs = vec![];
+            for arg in args {
+                let ExprKind::Call(task, inputs) = &arg.kind else {
+                    return Err(unsupported(arg.span, "task expression"));
+                };
+                let values = self.args(inputs)?;
+                let function = self
+                    .functions
+                    .get(task.text.as_str())
+                    .ok_or_else(|| unsupported(task.span, &task.text))?;
+                jobs.push(format!("[{function}, [{values}]]"));
+            }
+            Ok(format!(
+                "await join($ctx, [{}], {})",
+                jobs.join(", "),
+                site(e.span)
+            ))
+        } else {
+            let values = self.args(args)?;
+            let function = self
+                .functions
+                .get(n.text.as_str())
+                .ok_or_else(|| unsupported(n.span, &n.text))?;
+            Ok(format!("await {function}($ctx, {values})"))
+        }
+    }
+
+    fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
+        let v = self.expr(base)?;
+        let args = self.args(args)?;
+        let op = name.text.as_str();
+        let ty = self.checked.type_at(base.span);
+        if let Some(Ty::Named(owner, _)) = ty
+            && let Some(id) = self.methods.get(&(owner.as_str(), op))
+        {
+            return Ok(format!("{id}($ctx, {v}, {args})"));
+        }
+        // Calls through trait bounds retain the runtime owner. Build the
+        // dispatch table in stable order and use compiler-generated IDs.
+        if let Some(Ty::Param(_)) = ty {
+            let mut cases = BTreeMap::new();
+            for (&(owner, method), id) in &self.methods {
+                if method == op {
+                    // Record type names and enum constructor names are in
+                    // different namespaces and can have the same spelling.
+                    cases.insert(format!("record:{owner}"), id);
+                    for (&tag, &name) in &self.variants {
+                        if name == owner {
+                            cases.insert(format!("variant:{tag}"), id);
+                        }
+                    }
+                }
+            }
+            if !cases.is_empty() {
+                let fields = cases
+                    .iter()
+                    .map(|(key, id)| format!("[{}]: {id}", quote(key)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Ok(format!(
+                    "({{{fields}}})[{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name]($ctx, {v}, {args})"
+                ));
+            }
+        }
+        if let Some(Ty::Named(_, _)) = ty {
+            // A checked call without a nominal method invokes a function field.
+            return Ok(format!(
+                "invoke($ctx, {v}.fields[{}], {}, {args})",
+                quote(op),
+                site(span)
+            ));
+        }
+        if matches!(ty, Some(Ty::Param(_) | Ty::Numeric(_) | Ty::Narrow(_))) {
+            return Err(unsupported(name.span, format!("method '{op}'")));
+        }
+        if let Some(target) = Width::conversion(op) {
+            let bits = width(Some(&Ty::Fixed(target)));
+            return Ok(format!("convertInteger({v}, {bits}, {})", site(span)));
+        }
+        let bits = width(ty);
+        match op {
+            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
+            | "saturating_add" | "wrapping_add" | "to_int" | "to_string" | "to_f64"
+            | "is_finite" | "abs" | "sqrt" | "sin" | "cos" | "exp" | "tanh" | "ln" | "len"
+            | "is_empty" | "get" | "first" | "last" | "join" | "push" | "slice" | "zip"
+            | "insert" | "remove" | "contains_key" | "contains" | "keys" | "values" | "iter"
+            | "map" | "filter" | "take" | "collect" | "fold" | "enumerate" | "trim" | "split"
+            | "byte_len" | "skip" | "take_while" | "skip_while" | "any" | "all" | "find_map"
+            | "count" | "position" | "filter_map" | "find" | "reduce" | "try_fold" | "sorted"
+            | "lines" | "join_path" | "parent" | "file_name" | "to_fixed" | "starts_with"
+            | "ends_with" | "unwrap_or" | "is_none" | "is_some" | "is_ok" | "is_err" | "ok_or"
+            | "map_err" => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
+            _ => Err(unsupported(name.span, format!("method '{op}'"))),
+        }
+    }
+
+    fn optional(&mut self, e: Option<&Expr>) -> Fallible<String> {
+        e.map_or_else(|| Ok("undefined".into()), |x| self.expr(x))
+    }
+
+    fn expr(&mut self, e: &Expr) -> Fallible<String> {
+        use ExprKind::*;
+        let s = e.span;
+        let pos = site(s);
+        let code = match &e.kind {
+            Construct(..) => return Err(unsupported(s, "scientific numeric types")),
+            Lit(l) => return literal(l, s),
+            Var(n) => {
+                let name = n.text.as_str();
+                if let Some(id) = self.locals.get(name).or_else(|| self.functions.get(name)) {
+                    id.clone()
+                } else if matches!(name, "Int.MAX" | "I64.MAX") {
+                    return Ok(format!("{}n", i64::MAX));
+                } else if matches!(name, "Int.MIN" | "I64.MIN") {
+                    return Ok(format!("{}n", i64::MIN));
+                } else if let Some(Ty::Fixed(width)) = self.checked.type_at(s)
+                    && let Some((_, limit)) = name.split_once('.')
+                    && let Some(fixed) = width.limit(limit)
+                {
+                    return Ok(format!("{fixed}n"));
+                } else if self.variants.contains_key(name.rsplit('.').next().unwrap()) {
+                    format!(
+                        "variant({}, [], {pos})",
+                        quote(name.rsplit('.').next().unwrap())
+                    )
+                } else {
+                    return Err(unsupported(s, name));
+                }
+            }
+            Call(n, args) => {
+                let name = n.text.as_str();
+                let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
+                let a = self.args(args)?;
+                let tag = name.rsplit('.').next().unwrap();
+                if let Some(id) = local {
+                    format!("invoke($ctx, {id}, {pos}, {a})")
+                } else if let Some(id) = self.functions.get(name) {
+                    format!("{id}($ctx, {a})")
+                } else if self.variants.contains_key(tag) {
+                    format!("variant({}, [{a}], {pos})", quote(tag))
+                } else {
+                    match name {
+                        "print" | "println" => {
+                            format!("echo($ctx, {a}, {}, {pos})", name == "println")
+                        }
+                        "Map.new" => format!("aggregate(new Map(), [], {pos})"),
+                        "Set.new" => format!("aggregate(new Set(), [], {pos})"),
+                        _ => return Err(unsupported(s, name)),
+                    }
+                }
+            }
+            Apply(f, args) => {
+                let fun = self.expr(f)?;
+                let values = self.args(args)?;
+                format!("invoke($ctx, {fun}, {pos}, {values})")
+            }
+            Closure(c) => {
+                // Resolve captures in the enclosing scope before binding
+                // parameters. Stable ordering keeps builds reproducible.
+                let mut captures = self
+                    .checked
+                    .closure_captures(s)
+                    .map(|name| {
+                        self.locals.get(name).map(String::as_str).ok_or_else(|| {
+                            unsupported(s, format!("missing captured local '{name}'"))
+                        })
+                    })
+                    .collect::<Fallible<Vec<_>>>()?;
+                captures.sort_unstable();
+                let captures = captures.join(", ");
+                let saved = self.locals.clone();
+                let id = self.fresh();
+                let params = self.params(&c.params);
+                self.module
+                    .line(s, format!("const {id} = aggregate(({params}) => {{"));
+                self.module
+                    .line(s, format!("const $ctx = enter($parent, {pos});"));
+                self.body(&c.body)?;
+                self.module
+                    .line(s, format!("return $result; }}, [{captures}], {pos});"));
+                self.locals = saved;
+                return Ok(id);
+            }
+            Array(values) => format!("array([{}], {pos})", self.args(values)?),
+            Index(v, i) => format!("at({}, {}, {})", self.expr(v)?, self.expr(i)?, site(i.span)),
+            Method(v, n, args) => self.method(v, n, args, s)?,
+            Struct(n, fields) | Validated(n, fields) => {
+                let mut parts = vec![];
+                for (field, expr) in fields {
+                    parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
+                }
+                format!(
+                    "record({}, {{{}}}, {pos})",
+                    quote(&n.text),
+                    parts.join(", ")
+                )
+            }
+            Field(v, n) => format!("{}.fields[{}]", self.expr(v)?, quote(&n.text)),
+            Unary(op, v) if op == "await" => self.task(v)?,
+            Unary(op, v) if op == "!" => format!("!{}", self.expr(v)?),
+            Unary(op, v) if op == "-" => format!(
+                "negate({}, {}, {pos})",
+                self.expr(v)?,
+                width(self.checked.type_at(s))
+            ),
+            Unary(op, _) => return Err(unsupported(s, op)),
+            Binary(op, l, r) if op == "&&" || op == "||" => {
+                let left = self.expr(l)?;
+                let result = self.fresh();
+                let prefix = if op == "||" { "!" } else { "" };
+                self.module.line(
+                    s,
+                    format!("let {result} = {left}; if ({prefix}{result}) {{"),
+                );
+                let right = self.expr(r)?;
+                self.module.line(s, format!("{result} = {right}; }}"));
+                return Ok(result);
+            }
+            Binary(op, l, r) => {
+                let left = self.expr(l)?;
+                let right = self.expr(r)?;
+                let bits = width(self.checked.type_at(l.span));
+                format!("binary({left}, {}, {right}, {bits}, {pos})", quote(op))
+            }
+            Block(stmts, tail) => {
+                let saved = self.locals.clone();
+                for st in stmts {
+                    self.statement(st)?;
+                }
+                let result = self.optional(tail.as_deref())?;
+                self.locals = saved;
+                return Ok(result);
+            }
+            If(cond, yes, no) => {
+                let test = self.expr(cond)?;
+                let result = self.fresh();
+                self.module.line(s, format!("let {result}; if ({test}) {{"));
+                let a = self.expr(yes)?;
+                self.module.line(s, format!("{result} = {a}; }} else {{"));
+                let b = self.optional(no.as_deref())?;
+                self.module.line(s, format!("{result} = {b}; }}"));
+                return Ok(result);
+            }
+            Match(v, arms) => {
+                let value = self.expr(v)?;
+                let var = self.temp(s, value);
+                let result = self.fresh();
+                self.module
+                    .line(s, format!("let {result}; choice{result}: {{"));
+                for arm in arms {
+                    let saved = self.locals.clone();
+                    let test = self.pattern(&arm.pattern, &var)?;
+                    self.module
+                        .line(arm.pattern.span, format!("if ({test}) {{"));
+                    if let Some(g) = &arm.guard {
+                        let check = self.expr(g)?;
+                        self.module.line(g.span, format!("if ({check}) {{"));
+                    }
+                    let value = self.expr(&arm.body)?;
+                    self.module.line(
+                        arm.body.span,
+                        format!("{result} = {value}; break choice{result}; }}"),
+                    );
+                    if arm.guard.is_some() {
+                        self.module.line(s, "}");
+                    }
+                    self.locals = saved;
+                }
+                self.module
+                    .line(s, "throw new Error('invalid checked match'); }");
+                return Ok(result);
+            }
+            Try(v) => {
+                let value = self.expr(v)?;
+                self.module.line(s,format!("if ({value}.tag === 'Err' || {value}.tag === 'None') {{ $result = {value}; break $exit; }}"));
+                format!("{value}.fields[0]")
+            }
+            Return(v) => {
+                let value = self.optional(v.as_deref())?;
+                self.module
+                    .line(s, format!("$result = {value}; break $exit;"));
+                return Ok("undefined".into());
+            }
+            Break | Continue => {
+                let target = if matches!(e.kind, Break) {
+                    "loop"
+                } else {
+                    "step"
+                };
+                self.module
+                    .line(s, format!("break {target}{};", self.current_loop));
+                return Ok("undefined".into());
+            }
+            While(cond, spec, body) => {
+                let id = self.fresh();
+                self.guards(&spec.invariants, "invariant")?;
+                self.module.line(s, format!("loop{id}: while (true) {{"));
+                let check = self.expr(cond)?;
+                self.module.line(s, format!("if (!{check}) break;"));
+                if let Some(m) = &spec.decreases {
+                    let value = self.expr(m)?;
+                    self.module.line(
+                        m.span,
+                        format!(
+                            "const before{id} = decrease({value}, undefined, {});",
+                            site(m.span)
+                        ),
+                    );
+                }
+                self.loop_body(&id, body)?;
+                self.guards(&spec.invariants, "invariant")?;
+                if let Some(m) = &spec.decreases {
+                    let value = self.expr(m)?;
+                    self.module.line(
+                        m.span,
+                        format!("decrease({value}, before{id}, {});", site(m.span)),
+                    );
+                }
+                self.module.line(s, "}");
+                return Ok("undefined".into());
+            }
+            For(pat, items, spec, body) => {
+                let id = self.fresh();
+                let values = self.expr(items)?;
+                let saved = self.locals.clone();
+                self.module.line(
+                    s,
+                    format!(
+                        "let prev{id}; loop{id}: for (const item{id} of iterable({values}, $ctx)) {{"
+                    ),
+                );
+                self.pattern(pat, &format!("item{id}"))?;
+                self.guards(&spec.invariants, "invariant")?;
+                if let Some(m) = &spec.decreases {
+                    let value = self.expr(m)?;
+                    self.module.line(
+                        m.span,
+                        format!("prev{id} = decrease({value}, prev{id}, {});", site(m.span)),
+                    );
+                }
+                self.loop_body(&id, body)?;
+                self.module.line(s, "}");
+                self.locals = saved;
+                return Ok("undefined".into());
+            }
+        };
+        Ok(self.temp(s, code))
+    }
+
+    fn loop_body(&mut self, id: &str, body: &Expr) -> Fallible<()> {
+        let saved = std::mem::replace(&mut self.current_loop, id.into());
+        self.module.line(body.span, format!("step{id}: {{"));
+        self.expr(body)?;
+        self.module.line(body.span, "}");
+        self.current_loop = saved;
+        Ok(())
+    }
+}

@@ -35,8 +35,7 @@ impl Checked<'_> {
         self.runtime.iter().copied().collect()
     }
 
-    /// Produce a standalone compilation unit with the versioned runtime ABI.
-    pub fn lower(&self) -> Fallible<String> {
+    fn require_sync(&self) -> Fallible<()> {
         if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -44,6 +43,12 @@ impl Checked<'_> {
                 "async functions require the interpreter",
             ));
         }
+        Ok(())
+    }
+
+    /// Produce a standalone compilation unit with the versioned runtime ABI.
+    pub fn lower(&self) -> Fallible<String> {
+        self.require_sync()?;
         let main = self
             .globals
             .functions
@@ -57,6 +62,24 @@ impl Checked<'_> {
                 "main must take no arguments",
             ));
         }
+        Ok(self.lower_runtime(Some(&main.function.name.text)))
+    }
+
+    /// Standalone library source, with no command entry or process exits.
+    /// The caller supplies a trap boundary and checked foreign adapters.
+    pub fn lower_library(&self) -> Fallible<String> {
+        self.require_sync()?;
+        if !self.runtime.is_empty() {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "library exports require a standalone runtime without Cargo features",
+            ));
+        }
+        Ok(self.lower_runtime(None))
+    }
+
+    fn lower_runtime(&self, main: Option<&str>) -> String {
         let mut out = String::from(
             "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
         );
@@ -124,9 +147,28 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->V{{
  let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},_=>"" }};
  match (owner,n){{ {methods} _=>finish(Engine(d).builtin(v,n,a,s)) }}
 }}
-#[unsafe(no_mangle)] pub extern "C" fn shiki_abi_version()->u32{{{}}}
-fn main(){{dispatch({:?},vec![],0);}}"#,crate::ABI_VERSION, main.function.name.text).unwrap();
-        Ok(out)
+"#).unwrap();
+        let Some(main) = main else { return out };
+        out.push_str(
+            r#"
+fn fail(d: Diagnostic) -> ! {
+    eprintln!(
+        "{}:{}:{}: error[{}]: {}",
+        d.span.file, d.span.start, d.span.end, d.code, d.message
+    );
+    std::process::exit(1)
+}
+"#,
+        );
+        writeln!(
+            out,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn shiki_abi_version()->u32{{{}}}
+fn main(){{dispatch({:?},vec![],0);}}"#,
+            crate::ABI_VERSION,
+            main
+        )
+        .unwrap();
+        out
     }
 }
 impl Lower<'_> {

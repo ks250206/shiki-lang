@@ -631,6 +631,8 @@ v0.3 開発版は、型検査済みの関数から Rust を生成し、rustc の
 
 ### 10.3 ABI・FFI
 
+[ADR 0039](specification/0039-javascript.md) は JavaScript 出力、ES Modules、ソースマップ、TypeScript 宣言、コールバックと Promise を定める。[ADR 0040](specification/0040-interop.md) は WIT、Component Model、ブラウザ向けライブラリと Python・Rust の CPU DLPack 境界を定める。対象外の型や副作用はビルド時に拒否する。
+
 - C ABI: repr(C) と明示的な固定幅スカラー/ポインタ/長さ。Shiki の内部 GC オブジェクト layout を直接公開しない。handles、pinning、ownership/free 関数、thread affinity を定義。外部ポインタは unsafe の範囲に閉じ、checked wrapper を推奨。
 - Wasm Component Model: WIT の record/variant/list/result/resource 等へ写像。内部型の表現と canonical ABI を分離。Refinement は受信境界で再検査する。例外/host error を Result に変換し、未対応型はコンパイル拒否。
 - JS interop: JS undefined/null を明示 Option に変換、number の精度を検査、Promise を Task に写像。DOM は host bindings。

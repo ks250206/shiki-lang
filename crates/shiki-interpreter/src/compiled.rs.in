@@ -14,13 +14,6 @@ impl From<Diagnostic> for Flow {
         Flow::Trap(d)
     }
 }
-fn fail(d: Diagnostic) -> ! {
-    eprintln!(
-        "{}:{}:{}: error[{}]: {}",
-        d.span.file, d.span.start, d.span.end, d.code, d.message
-    );
-    std::process::exit(1)
-}
 fn must<T>(r: Fallible<T>) -> T {
     match r {
         Ok(v) => v,

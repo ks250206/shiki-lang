@@ -1,0 +1,25 @@
+fn correct(x: F64, bias: F64) -> F64 {
+  x - bias
+}
+
+pub fn calibrate(samples: Array[F64], bias: F64) -> Array[F64] {
+  samples.iter().map(fn(x: F64) { correct(x, bias) }).collect()
+}
+
+pub fn label(name: String) -> String {
+  "sample " + name
+}
+
+pub fn combine(left: Int, right: Int) -> Int {
+  left + right
+}
+
+pub fn positive(x: Int) -> Bool {
+  x > 0
+}
+
+pub fn ratio(x: F64, y: F64) -> F64
+  requires y != 0.0
+{
+  x / y
+}

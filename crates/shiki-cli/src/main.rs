@@ -8,6 +8,8 @@ mod backend;
 mod compat;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
+mod interop;
+#[cfg(not(target_family = "wasm"))]
 mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
@@ -91,8 +93,10 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki check [file.shiki|directory] [--all] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
-       shiki build [file.shiki|directory] [--target wasm|native|mir] [-o FILE]
-       shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu]
+       shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
+       shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
+       shiki build [file.shiki|directory] [--target native] --bindings python|rust [-o FILE]
+       shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu|js]
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki new <directory> [--lib]
        shiki init [directory] [--lib]
@@ -165,7 +169,7 @@ fn main() -> ExitCode {
     let mut opts = package::Options::default();
     let mut verified = false;
     let mut all = false;
-    let (mut target, mut output) = (None, None);
+    let (mut target, mut bindings, mut output) = (None, None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             #[cfg(not(target_family = "wasm"))]
@@ -228,6 +232,12 @@ fn main() -> ExitCode {
                 let Some(t) = args.next() else { return usage() };
                 target = Some(t);
             }
+            "--bindings" if bindings.is_none() => {
+                let Some(b) = args.next().filter(|b| !b.is_empty() && !b.starts_with('-')) else {
+                    return usage();
+                };
+                bindings = Some(b);
+            }
             "-o" if output.is_none() => {
                 let Some(o) = args.next() else { return usage() };
                 output = Some(o);
@@ -255,6 +265,9 @@ fn main() -> ExitCode {
         && (positional.first().is_none_or(|cmd| cmd != "run")
             || !matches!(target.as_deref(), None | Some("interpreter")))
     {
+        return usage();
+    }
+    if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage();
     }
     if policy_file.is_some()
@@ -435,8 +448,7 @@ fn main() -> ExitCode {
         &project,
         &mut sources,
         json,
-        target.as_deref(),
-        output.as_deref(),
+        (target.as_deref(), bindings.as_deref(), output.as_deref()),
         (timeout.unwrap_or(5000), policy_file.as_deref(), input, all),
     ) {
         Ok(code) => code,
@@ -527,8 +539,7 @@ fn execute(
     project: &Project,
     sources: &mut Vec<(String, String)>,
     json: bool,
-    target: Option<&str>,
-    output: Option<&str>,
+    (target, bindings, output): (Option<&str>, Option<&str>, Option<&str>),
     (timeout, policy_file, input, all): (u32, Option<&str>, RunInput, bool),
 ) -> Fallible<ExitCode> {
     #[cfg(not(target_family = "wasm"))]
@@ -596,6 +607,47 @@ fn execute(
     }
     if cmd == "build" || target.is_some_and(|t| t != "interpreter") {
         #[cfg(not(target_family = "wasm"))]
+        if target == Some("js") {
+            use backend::javascript::{self, Mode};
+            let mode = match (cmd, bindings) {
+                ("run", None) => Mode::Run,
+                ("build", None) => Mode::Module,
+                ("build", Some("typescript")) => Mode::Package,
+                _ => {
+                    return Err(Diagnostic::new(
+                        "SHK-B001",
+                        Span::default(),
+                        "the js target supports --bindings typescript only",
+                    ));
+                }
+            };
+            return javascript::compile(
+                &program,
+                &checked,
+                sources,
+                &project.entry,
+                output,
+                mode,
+                json,
+            )
+            .map(|_| ExitCode::SUCCESS);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if cmd == "build"
+            && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
+        {
+            return interop::build(
+                &program,
+                &checked,
+                &project.entry,
+                target.unwrap_or("native"),
+                bindings,
+                output,
+                json,
+            )
+            .map(|_| ExitCode::SUCCESS);
+        }
+        #[cfg(not(target_family = "wasm"))]
         return backend::compile(
             &checked,
             cmd == "run",
@@ -607,7 +659,7 @@ fn execute(
         .map(|_| ExitCode::SUCCESS);
         #[cfg(target_family = "wasm")]
         {
-            let _ = output;
+            let _ = (bindings, output);
             return Err(Diagnostic::new(
                 "SHK-B001",
                 Span::default(),

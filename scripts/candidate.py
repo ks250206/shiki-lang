@@ -12,7 +12,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/power.shiki", "examples/precision.shiki", "examples/cycles.shiki",
+SAMPLES = ("examples/javascript/readings.shiki", "examples/javascript/use.mjs",
+           "examples/interop/calibration.shiki", "examples/interop/reading.shiki",
+           "examples/interop/tensor.shiki", "examples/interop/run_component.py",
+           "examples/interop/run_browser.mjs", "examples/interop/run_python.py", "examples/interop/run_rust.rs",
+           "examples/power.shiki", "examples/precision.shiki", "examples/cycles.shiki",
            "examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",

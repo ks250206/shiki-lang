@@ -1,0 +1,428 @@
+// Shiki ESM runtime. No ambient host imports or dynamic evaluation.
+function fail(span, code, message) {
+  throw Object.assign(new Error(span + ": error[" + code + "]: " + message), { code, span });
+}
+function enter(parent, span) {
+  if (parent.depth >= 512) fail(span, "SHK-R005", "call depth limit exceeded");
+  return { parent, depth: parent.depth + 1, emit: parent.emit, workers: parent.workers };
+}
+function decrease(value, previous, span) {
+  if (value < 0n || (previous !== undefined && value >= previous))
+    fail(span, "SHK-R004", "decreases failed");
+  return value;
+}
+function begin(ctx, fn, value, span) {
+  let previous = ctx.parent;
+  while (previous && previous.fn !== fn) previous = previous.parent;
+  ctx.measure = decrease(value, previous?.measure, span);
+  ctx.fn = fn;
+}
+function echo(ctx, value, newline, span) {
+  try { ctx.emit(display(value) + (newline ? "\n" : "")); }
+  catch (e) { fail(span, "SHK-R006", e.message); }
+}
+let writeOutput = text => {
+  if (typeof process !== "undefined" && process.stdout?.write) process.stdout.write(text);
+  else console.log(text.replace(/\n$/, ""));
+};
+function root() { return { depth: 0, workers: 1, emit: writeOutput }; }
+// Jobs receive snapshots of all arguments. Buffer their Console output so
+// that completion order cannot reorder observable writes.
+async function join(ctx, jobs, span) {
+  const workers = jobs.length * ctx.workers;
+  if (workers > 32) fail(span, "SHK-R005", "join worker limit exceeded");
+  const buffers = jobs.map(() => "");
+  const settled = await Promise.allSettled(jobs.map(([fn, args], i) =>
+    fn({ ...ctx, workers, emit: text => { buffers[i] += text; } }, ...args)));
+  buffers.forEach(text => { if (text) echo(ctx, text, false, span); });
+  const failure = settled.find(task => task.status === "rejected");
+  if (failure) throw failure.reason;
+  return array(settled.map(task => task.value), span);
+}
+
+const depth = Symbol("depth");
+function aggregate(value, parts, span) {
+  let max = 0;
+  for (const part of parts) max = Math.max(max, part?.[depth] ?? 0);
+  if (max >= 512) fail(span, "SHK-R005", "value depth limit exceeded");
+  value[depth] = max + 1;
+  return value;
+}
+function array(values, span) { return aggregate(values, values, span); }
+function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
+function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
+function at(values, index, span) {
+  if (index < 0n || index >= BigInt(values.length))
+    fail(span, "SHK-R007", "index " + index + " out of bounds for length " + values.length);
+  return values[index];
+}
+function replace(values, index, value, span) {
+  at(values, index, span);
+  const copy = values.slice();
+  copy[index] = value;
+  return array(copy, span);
+}
+function compare(a, b) {
+  if (typeof a === "string") {
+    const left = Array.from(a), right = Array.from(b);
+    for (let i = 0; i < Math.min(left.length, right.length); i++) {
+      if (left[i] !== right[i]) return left[i].codePointAt(0) - right[i].codePointAt(0);
+    }
+    return left.length - right.length;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function equal(a, b) {
+  if (typeof a !== "object") return a === b;
+  if (a instanceof Map || a instanceof Set) {
+    if (a.size !== b.size) return false;
+    for (const key of a.keys()) {
+      if (!b.has(key) || (a instanceof Map && !equal(a.get(key), b.get(key)))) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(a)) return a.length === b.length && a.every((x, i) => equal(x, b[i]));
+  return a.tag === b.tag && a.name === b.name &&
+    Object.keys(a.fields).every(k => equal(a.fields[k], b.fields[k]));
+}
+function numberText(value) {
+  if (Object.is(value, -0)) return "-0";
+  if (value === Infinity) return "inf";
+  if (value === -Infinity) return "-inf";
+  const [mantissa, exponent] = String(Math.abs(value)).split("e");
+  if (!exponent) return String(value);
+  const digits = mantissa.replace(".", "");
+  const point = 1 + Number(exponent);
+  return (value < 0 ? "-" : "") + (point <= 0 ? "0." + "0".repeat(-point) + digits :
+    point >= digits.length ? digits.padEnd(point, "0") : digits.slice(0, point) + "." + digits.slice(point));
+}
+function display(value) {
+  if (value === undefined) return "()";
+  if (typeof value === "function") return "<function>";
+  if (typeof value === "number") return numberText(value);
+  if (typeof value !== "object") return String(value);
+  if (Array.isArray(value)) return "[" + value.map(display).join(", ") + "]";
+  if (value instanceof Map || value instanceof Set) {
+    const map = value instanceof Map;
+    return (map ? "Map{" : "Set{") + iterable(value).map(k =>
+      display(k) + (map ? ": " + display(value.get(k)) : "")).join(", ") + "}";
+  }
+  if (value.tag) {
+    const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);
+    return name + (value.fields.length ? "(" + value.fields.map(display).join(", ") + ")" : "");
+  }
+  if (value.name) return value.name.split("::").at(-1) + " { " +
+    Object.keys(value.fields).sort(compare).map(k => k + ": " + display(value.fields[k])).join(", ") + " }";
+  return "<iterator>";
+}
+
+// The sign of bits denotes signedness. Checked shifts discard shifted-out
+// bits but reject counts outside the declared width, just as checked_shl.
+function wrap(value, bits) {
+  return bits < 0 ? BigInt.asIntN(-bits, value) : BigInt.asUintN(bits, value);
+}
+function convertInteger(value, bits, span) {
+  if (typeof value === "string") {
+    const digits = bits < 0 ? /^[+-]?[0-9]+$/u : /^\+?[0-9]+$/u;
+    if (!digits.test(value) || value.replace(/^[+-]?0*/u, "").length > 39)
+      return variant("None", [], span);
+    value = BigInt(value);
+  }
+  return wrap(value, bits) === value ? variant("Some", [value], span) : variant("None", [], span);
+}
+function integer(a, op, b, bits) {
+  let value;
+  switch (op) {
+    case "+": value = a + b; break;
+    case "-": value = a - b; break;
+    case "*": value = a * b; break;
+    case "/": case "%":
+      if (b === 0n || (b === -1n && wrap(-a, bits) !== -a)) return null;
+      value = op === "/" ? a / b : a % b;
+      break;
+    case "<<": case ">>":
+      if (b < 0n || b >= BigInt(Math.abs(bits))) return null;
+      return wrap(op === "<<" ? a << b : a >> b, bits);
+    case "&": return a & b;
+    case "|": return a | b;
+    case "^": return a ^ b;
+    default: throw new Error("invalid integer operation");
+  }
+  return wrap(value, bits) === value ? value : null;
+}
+function negate(value, bits, span) {
+  if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
+  return -value;
+}
+function binary(a, op, b, bits, span) {
+  if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
+  if (op === "..<" || op === "..=") return { [depth]: 1, *[Symbol.iterator]() {
+    for (let i = a; op === "..<" ? i < b : i <= b; ++i) yield i;
+  }};
+  if (["<", ">", "<=", ">="].includes(op)) {
+    if (Number.isNaN(a) || Number.isNaN(b)) return false;
+    const c = compare(a, b);
+    return op === "<" ? c < 0 : op === ">" ? c > 0 : op === "<=" ? c <= 0 : c >= 0;
+  }
+  if (bits) {
+    if ((op === "/" || op === "%") && b === 0n) fail(span, "SHK-R002", "division by zero");
+    const result = integer(a, op, b, bits);
+    if (result === null) fail(span, "SHK-R001", "integer overflow");
+    return result;
+  }
+  switch (op) {
+    case "+": return a + b;
+    case "-": return a - b;
+    case "*": return a * b;
+    case "/": return a / b;
+    case "%": return a % b;
+    default: throw new Error("invalid operation");
+  }
+}
+
+// Use the binary64 significand for ties-to-even decimal rounding. The
+// built-in toFixed rounds halfway cases differently and can print exponents.
+function floatBits(value) {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, value);
+  return view.getBigUint64(0);
+}
+function fixed(value, places) {
+  const bits = floatBits(value);
+  const exponent = (bits >> 52n) & 2047n;
+  const significand = bits & ((1n << 52n) - 1n);
+  const scaled = (exponent ? significand + (1n << 52n) : significand) * (10n ** places);
+  const shift = (exponent || 1n) - 1075n;
+  let rounded = scaled << shift;
+  if (shift < 0n) {
+    const remainder = scaled - (rounded << -shift);
+    const halfway = 1n << (-shift - 1n);
+    if (remainder > halfway || (remainder === halfway && rounded % 2n)) rounded++;
+  }
+  const n = Number(places);
+  const digits = String(rounded).padStart(n + 1, "0");
+  return (bits >> 63n ? "-" : "") + (n ? digits.slice(0, -n) + "." + digits.slice(-n) : digits);
+}
+function sortable(value) {
+  if (typeof value !== "number") return value;
+  const bits = floatBits(value);
+  return bits >> 63n ? ~bits : bits;
+}
+function relativePath(s) {
+  return !/[\\:\0]/u.test(s) && s.split("/").every(part => part !== "" && part !== "." && part !== "..");
+}
+// Lazy callbacks execute in the consuming task and stack frame. A stored
+// pipeline can outlive the call that constructed it and be traversed again.
+function iterable(value, ctx) {
+  if (value.iterate) return value.iterate(ctx);
+  if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(compare);
+  return value;
+}
+function invoke(ctx, fn, span, ...args) {
+  // Closures report the call site. Named functions check at their definition.
+  if (ctx.depth >= 512 && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
+  return fn(ctx, ...args);
+}
+function method(ctx, v, op, args, bits, span) {
+  const [a, b] = args;
+  const some = x => variant("Some", [x], span);
+  const none = () => variant("None", [], span);
+  const success = v?.tag === "Ok" || v?.tag === "Some";
+  if (op.startsWith("checked_")) {
+    const symbol = { checked_add: "+", checked_sub: "-", checked_mul: "*", checked_div: "/", checked_rem: "%" }[op];
+    const result = integer(v, symbol, a, bits);
+    return result === null ? none() : some(result);
+  }
+  switch (op) {
+    case "wrapping_add": return wrap(v + a, bits);
+    case "saturating_add": {
+      const upper = (1n << BigInt(bits < 0 ? -bits - 1 : bits)) - 1n;
+      const lower = bits < 0 ? -upper - 1n : 0n;
+      return v + a > upper ? upper : v + a < lower ? lower : v + a;
+    }
+    case "to_int": return convertInteger(v, -64, span);
+    case "to_f64":
+      if (typeof v !== "string") return Number(v); // explicit Shiki conversion
+      return /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/u.test(v) && Number.isFinite(Number(v))
+        ? some(Number(v)) : none();
+    case "to_string": return display(v);
+    case "is_finite": return Number.isFinite(v);
+    case "to_fixed": return Number.isFinite(v) && a >= 0n && a <= 18n ? some(fixed(v, a)) : none();
+    case "abs": case "sqrt": case "sin": case "cos": case "exp": case "tanh": return Math[op](v);
+    case "ln": return Math.log(v);
+    case "is_none": case "is_err": return !success;
+    case "is_some": case "is_ok": return success;
+    case "unwrap_or": return success ? v.fields[0] : a;
+    case "ok_or": return success ? variant("Ok", v.fields, span) : variant("Err", [a], span);
+    case "map_err": return success ? v : variant("Err", [invoke(ctx, a, span, v.fields[0])], span);
+    case "len": return BigInt(typeof v === "string" ? Array.from(v).length : v.length ?? v.size);
+    case "is_empty": return (v.length ?? v.size) === 0;
+    case "get": {
+      if (v instanceof Map) return v.has(a) ? some(v.get(a)) : none();
+      const items = typeof v === "string" ? Array.from(v) : v;
+      return a < 0n || a >= BigInt(items.length) ? none() : some(items[a]);
+    }
+    case "contains_key": return v.has(a);
+    case "contains": return v instanceof Set ? v.has(a) : v.includes(a);
+    case "starts_with": return v.startsWith(a);
+    case "ends_with": return v.endsWith(a);
+    case "byte_len": return BigInt(new TextEncoder().encode(v).length);
+    case "trim": return v.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    case "lines": {
+      const parts = v.split(/\r?\n/u);
+      if (parts.at(-1) === "") parts.pop();
+      return array(parts, span);
+    }
+    case "join_path": return relativePath(v) && relativePath(a) ? some(v + "/" + a) : none();
+    case "file_name": return relativePath(v) ? some(v.split("/").at(-1)) : none();
+    case "parent": return relativePath(v) && v.includes("/") ? some(v.slice(0, v.lastIndexOf("/"))) : none();
+    case "split": return array(a === "" ? ["", ...v, ""] : v.split(a), span);
+    case "insert": case "remove": {
+      const copy = v instanceof Map ? new Map(v) : new Set(v);
+      if (op === "remove") copy.delete(a);
+      else if (copy instanceof Map) copy.set(a, b);
+      else copy.add(a);
+      return aggregate(copy, copy.values(), span);
+    }
+    case "join": return v.join(a);
+    case "sorted": return array(v.slice().sort((x, y) => compare(sortable(x), sortable(y))), span);
+    case "push": return array([...v, a], span);
+    case "slice": return a < 0n || a > b || b > BigInt(v.length) ? none() :
+      some(array(v.slice(Number(a), Number(b)), span));
+    case "zip": return array(v.slice(0, a.length).map((x, i) => variant("@tuple", [x, a[i]], span)), span);
+    case "first": case "last": case "reduce": {
+      let result, found = false;
+      for (const x of iterable(v, ctx)) {
+        result = op === "reduce" && found ? invoke(ctx, a, span, result, x) : x;
+        found = true;
+        if (op === "first") break;
+      }
+      // Only the selected value is wrapped. Earlier elements may be deeper.
+      return found ? some(result) : none();
+    }
+    case "iter": case "keys": case "values": return { [depth]: v[depth], *iterate() {
+      for (const item of iterable(v)) yield op === "values" ? v.get(item) : item;
+    }};
+    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+      const pipeline = aggregate({ *iterate(ctx) {
+        let index = 0n, skipping = true;
+        if (op === "take" && a === 0n) return;
+        for (const x of iterable(v, ctx)) {
+          if (op === "map") yield invoke(ctx, a, span, x);
+          else if (op === "filter") { if (invoke(ctx, a, span, x)) yield x; }
+          else if (op === "filter_map") {
+            const item = invoke(ctx, a, span, x);
+            if (item.tag === "Some") yield item.fields[0];
+          } else if (op === "take_while") { if (!invoke(ctx, a, span, x)) return; yield x; }
+          else if (op === "skip_while") {
+            if (skipping && invoke(ctx, a, span, x)) continue;
+            skipping = false;
+            yield x;
+          } else if (op === "skip") { if (++index > a) yield x; }
+          else if (op === "enumerate") yield variant("@tuple", [index++, x], span);
+          else { yield x; if (++index >= a) return; }
+        }
+      }}, [v, a], span);
+      if ((op === "take" || op === "skip") && a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+      return pipeline;
+    }
+    case "any": case "all":
+      for (const x of iterable(v, ctx)) if (invoke(ctx, a, span, x) === (op === "any")) return op === "any";
+      return op === "all";
+    case "find_map":
+      for (const x of iterable(v, ctx)) {
+        const item = invoke(ctx, a, span, x);
+        if (item.tag === "Some") return item;
+      }
+      return none();
+    case "find": case "position": case "count": {
+      let index = 0n;
+      for (const x of iterable(v, ctx)) {
+        if (op !== "count" && invoke(ctx, a, span, x)) return some(op === "position" ? index : x);
+        if (op !== "find" && ++index > 9223372036854775807n) fail(span, "SHK-R001", "iterator count overflow");
+      }
+      return op === "count" ? index : none();
+    }
+    case "collect": return array([...iterable(v, ctx)], span);
+    case "fold": case "try_fold": {
+      let acc = a;
+      for (const x of iterable(v, ctx)) {
+        acc = invoke(ctx, b, span, acc, x);
+        if (op === "try_fold") {
+          if (acc.tag === "Err") return acc;
+          acc = acc.fields[0];
+        }
+      }
+      return op === "try_fold" ? variant("Ok", [acc], span) : acc;
+    }
+    default: throw new Error("invalid method");
+  }
+}
+
+// The sole import mechanism is a typed callback passed to a public function.
+// Data and callbacks are copied/wrapped in both directions. Internal tagged
+// values, array buffers and the call context never escape to JavaScript.
+function fromJS(type, value) {
+  if (typeof type === "number") {
+    if (typeof value === "number") {
+      if (!Number.isSafeInteger(value)) throw new RangeError("expected a safe integer or bigint");
+      value = BigInt(value);
+    }
+    if (typeof value !== "bigint") throw new TypeError("expected bigint or safe integer");
+    if (wrap(value, type) !== value) throw new RangeError("integer outside Shiki width");
+    return value;
+  }
+  const kind = Array.isArray(type) ? type[0] : type;
+  switch (kind) {
+    case "Unit": if (value === undefined) return; break;
+    case "Bool": if (typeof value === "boolean") return value; break;
+    case "F64": if (typeof value === "number") return value; break;
+    case "Char": case "String":
+      if (typeof value === "string" && !/[\uD800-\uDFFF]/u.test(value) &&
+          (kind === "String" || Array.from(value).length === 1)) return value;
+      break;
+    case "array":
+      if (Array.isArray(value))
+        return array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
+      break;
+    case "tuple":
+      if (Array.isArray(value) && value.length === type[1].length)
+        return variant("@tuple", type[1].map((t,i) => fromJS(t, value[i])), "argument");
+      break;
+    case "option":
+      if (value == null || value.tag === "None") return variant("None", [], "argument");
+      if (value.tag === "Some" && Object.hasOwn(value, "value"))
+        return variant("Some", [fromJS(type[1], value.value)], "argument");
+      break;
+    case "result":
+      if (value?.tag === "Ok" && Object.hasOwn(value, "value"))
+        return variant("Ok", [fromJS(type[1], value.value)], "argument");
+      if (value?.tag === "Err" && Object.hasOwn(value, "error"))
+        return variant("Err", [fromJS(type[2], value.error)], "argument");
+      break;
+    case "function":
+      if (typeof value === "function")
+        return (_, ...args) => fromJS(type[2], value(...type[1].map((t,i) => toJS(t, args[i]))));
+  }
+  throw new TypeError("invalid Shiki " + kind);
+}
+function toJS(type, value) {
+  if (!Array.isArray(type)) return value;
+  switch (type[0]) {
+    case "array": return value.map(x => toJS(type[1], x));
+    case "tuple": return type[1].map((t,i) => toJS(t, value.fields[i]));
+    case "option": case "result":
+      if (value.tag === "None") return {tag: "None"};
+      if (value.tag === "Err") return {tag: "Err", error: toJS(type[2], value.fields[0])};
+      return {tag: value.tag, value: toJS(type[1], value.fields[0])};
+    case "function": return expose(value, type.slice(1), false);
+  }
+}
+function expose(fn, [params, result], asynchronous) {
+  function call(args) {
+    if (args.length !== params.length) throw new TypeError("expected " + params.length + " arguments");
+    return fn(root(), ...params.map((t, i) => fromJS(t, args[i])));
+  }
+  if (asynchronous) return async (...args) => toJS(result, await call(await Promise.all(args)));
+  return (...args) => toJS(result, call(args));
+}

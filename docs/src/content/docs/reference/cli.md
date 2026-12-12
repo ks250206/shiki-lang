@@ -22,6 +22,11 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
 | `shiki runtime fetch` | [単体ビルド用に固定された依存を事前取得](../../guide/build/) |
+| `shiki build lib.shiki --target js --bindings typescript -o pkg` | [ES Modules と型宣言を含む npm パッケージを生成](../../guide/javascript/) |
+| `shiki run file.shiki --target js` | 生成した JavaScript を Node.js で実行 |
+| `shiki build lib.shiki --target component` | [WIT と Wasm コンポーネントを生成](../../guide/interop/) |
+| `shiki build lib.shiki --target browser` | ブラウザ向けライブラリを生成 |
+| `shiki build lib.shiki --bindings python` / `--bindings rust` | 検査済み関数と CPU テンソルのライブラリを生成 |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |
