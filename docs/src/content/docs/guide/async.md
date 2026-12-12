@@ -3,11 +3,46 @@ title: 非同期処理と外部アクセス
 description: async 関数を並行実行し、期限を設定します。必要な権限だけを実行時に渡して SQLite や通信を使います。
 ---
 
-[CLI](../start/) の標準インタプリタで試します。コンパイル先の Wasm・ネイティブとブラウザの Playground は、非同期処理の実行に対応していません。
+[Playground で非同期処理を試す](../../playground/?example=portable-async)
 
-## 2つの計算を待つ
+## 実行先を変えて同じ計算を試す
 
-`async fn` の戻り値の型は、`await` で待った後の値の型です。次の例では、2つの計算を並行して実行し、両方が終わってから合計を問い合わせます。
+`async fn` は `await` で待つと宣言した型の値を返します。次の例では、2 個のタスクを開始してから、両方の結果を受け取ります。2 番目のタスクの待ち時間を短くしても、`Task.join` は出力と結果を引数の順に並べます。最後の行では 100 ミリ秒の待機に 5 ミリ秒の期限を設けます。
+
+```shiki title="examples/portable_async.shiki"
+async fn square(n: Int, delay: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(n) }
+  let _ = await Task.sleep(delay)
+  n * n
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let squares = await Task.join(square(4, 20), square(5, 1))
+  println(squares)
+  println(await Task.timeout(5, Task.sleep(100)))
+}
+```
+
+```text title="実行結果"
+4
+5
+[16, 25]
+Err(timeout)
+```
+
+リポジトリのルートから、[実行先](../build/) を切り替えて確かめられます。
+
+```sh
+shiki run examples/portable_async.shiki
+shiki run examples/portable_async.shiki --target native
+shiki run examples/portable_async.shiki --target wasm
+```
+
+ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.select`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos` が使えます。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
+
+## CLI でデータベースを使う
+
+次の例は [CLI](../start/) の標準インタプリタで実行します。ファイル、データベース、ネットワークなどの外部アクセスはネイティブと WASI の生成コードや Playground では利用できません。未対応の操作には、呼び出し位置を示す `SHK-B001` が出ます。
 
 ```shiki title="examples/async.shiki"
 async fn square(n: Int) -> Int effects { Async } {

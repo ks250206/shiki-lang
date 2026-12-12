@@ -5,7 +5,7 @@ description: yield で必要な分だけ値を作り、defer でブロックを�
 
 ## 必要な分だけ二乗を計算する
 
-1 から順に整数を二乗して、最初の 5 個だけを表示します。リポジトリのルートで `shiki run examples/generator.shiki` を実行してください。ジェネレータと `defer` はインタプリタで使えます。
+1 から順に整数を二乗して、最初の 5 個だけを表示します。リポジトリのルートで `shiki run examples/generator.shiki` を実行してください。[Playground](../../playground/?example=generator) でも試せます。コマンドの末尾に `--target native` または `--target wasm` を付けると、同じ例をコンパイルして実行できます。
 
 ```shiki title="examples/generator.shiki"
 generator fn squares() -> Iterator[Int] {

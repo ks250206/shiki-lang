@@ -219,10 +219,8 @@ fn standalone_lowering_and_effect_checks_are_explicit() {
         "async fn main() effects { Async, Clock } { let x = await Clock.now_millis() }",
     )
     .unwrap();
-    assert_eq!(
-        check(&asynchronous).unwrap().lower().unwrap_err().code,
-        "SHK-B001"
-    );
+    let lowered = check(&asynchronous).unwrap().lower().unwrap();
+    assert!(lowered.contains("portable::clock(\"Clock.now_millis\""));
     let program = shiki_syntax::parse(
         "async fn main() effects { Async } { let x = await Clock.now_millis() }",
     )

@@ -61,7 +61,7 @@ impl Key {
 
 #[derive(Clone)]
 pub enum Source {
-    // A reusable recipe. Only a traversal owns a suspended VM environment.
+    // A reusable recipe. Only a traversal owns suspended execution state.
     Generator(String, Arc<HashMap<String, Value>>),
     Array(Arc<[Value]>),
     Keys(Arc<BTreeMap<Key, Value>>),
@@ -74,7 +74,7 @@ pub enum Source {
 impl Source {
     pub fn iter(&self) -> Box<dyn Iterator<Item = Value> + '_> {
         match self {
-            Self::Generator(..) => unreachable!("generators need the interpreter"),
+            Self::Generator(..) => unreachable!("generators use a resumable cursor"),
             Self::Array(a) => Box::new(a.iter().cloned()),
             Self::Keys(m) => Box::new(m.keys().map(Key::value)),
             Self::Values(m) => Box::new(m.values().cloned()),

@@ -10,7 +10,7 @@ fn boundary<T>(call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
         Ok(result) => result,
         Err(trap) => {
-            MEASURES.with_borrow_mut(|ms| ms.clear());
+            // The per-call measure guard unwinds with the generated frame.
             Err(match trap.downcast::<Diagnostic>() {
                 Ok(d) => format!("{}: {}", d.code, d.message),
                 Err(_) => "internal Shiki runtime failure".into(),

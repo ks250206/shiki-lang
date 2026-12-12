@@ -18,6 +18,10 @@ pub use host::Policy;
 #[derive(Default)]
 pub struct Policy;
 mod operations;
+#[cfg(target_family = "wasm")]
+mod portable;
+#[cfg(target_family = "wasm")]
+pub use portable::poll_playground;
 pub mod prelude;
 pub use types::{PRELUDE_TYPES, PRELUDE_VALUES};
 mod types;

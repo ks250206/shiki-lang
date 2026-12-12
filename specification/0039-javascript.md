@@ -20,7 +20,10 @@ The [binding generator](../crates/shiki-cli/src/backend/javascript/bindings.rs) 
 | Shiki | Host to Shiki | Shiki to host |
 | --- | --- | --- |
 | `Int`, `I64`, fixed integers | In-range `bigint` or safe integral `number` | `bigint` |
-| `F64`, `Bool` | `number`, `boolean` | Same |
+| `F64`, `F32`, `F16`, `BF16`, `Bool` | `number`, `boolean` | Same, rounded to the target precision |
+| `Iterator[T]` | Array checked recursively | Replayable `Iterable<T>` |
+| `Quantity` | Checked `{unit, value}` with canonical SI unit | Fresh object |
+| `Tensor` | Checked `{dtype, shape, data}` with row-major numeric array | Fresh object and arrays |
 | `String`, `Char` | Well-formed UTF-16, one scalar for `Char` | `string` |
 | `Unit` | `undefined` | `undefined` |
 | Array, tuple | Arrays checked recursively, exact tuple arity | Fresh arrays |
@@ -28,12 +31,20 @@ The [binding generator](../crates/shiki-cli/src/backend/javascript/bindings.rs) 
 | `Result[T,E]` | Tagged value | `{tag:"Ok",value}` or `{tag:"Err",error}` |
 | `fn(A) -> B` | Explicit synchronous callback | Checked callable wrapper |
 
-A callback argument grants access to that function for the call and any returned closures capturing it. Arguments and returns cross the same checked boundary in opposite directions. Callbacks are trusted to respect their declared purity. A host exception propagates to the host. Use `Result` for recoverable failures. The emitted library imports no JS modules and has no DOM or filesystem bindings. The runtime does not sandbox user-supplied JS.
+A callback argument grants access to that function for the call and any returned closures capturing it. Arguments and returns cross the same checked boundary in opposite directions. Callbacks are trusted to respect their declared purity. A host exception propagates to the host. Use `Result` for recoverable failures. The emitted library has no static imports. The runtime does not sandbox user-supplied JS.
 
 An exported `async fn` accepts a value or a promise-like value at each argument. It resolves these dependencies together before checking and invoking the function, and returns a `Promise`. An input rejection or Shiki trap rejects it. Shiki `await` and `Task.join` accept direct Shiki async calls. Join evaluates arguments first, preserves result and buffered Console order and enforces the 32-task group product. The implementation uses the JS event loop, waits for all jobs and reports the first failure in input order. It does not provide parallel CPU workers, sibling cancellation or timeouts.
 
+## Iteration, scientific values and hosts
+
+A generator call checks contracts and builds a reusable recipe. Each traversal creates a fresh ES generator with its own mutable locals. Iterator close, early return, ordinary completion and traps run pending `defer` blocks in reverse order. The original trap takes precedence over cleanup errors.
+
+The checked program supplies canonical product units. Tensor operations use binary64 intermediates and round on storage, including direct ties-to-even conversion for F16 and BF16. The interpreter shape bounds apply. Dense linear systems use column-pivoted QR.
+
+The [host adapter](../crates/shiki-cli/src/backend/javascript/host.mjs) grants no ambient file or network access. A host-enabled async export takes optional per-call options. Direct execution and the CLI accept `--policy FILE` with `read_root`, `create_root` (relative to the policy file) and `network` (numeric IP and port pairs), followed by optional `-- ARG...`. The Node Linux adapter opens directory descriptors for the invocation, resolves guest components under `/proc/self/fd` with no symlink following and uses exclusive creation. File operations support `read_text`, `read_bytes`, `list`, `write_text`, `write_bytes` and `create_dir`. Limits are 4 MiB of text, 512 KiB of bytes or 16384 entries. `Http.get` uses trusted host fetch, checks the exact origin, omits credentials, disables redirects and bounds the response to 64 KiB and 10 seconds. Unavailable grants produce `Err`. No policy is embedded at build time.
+
 ## Scope and checks
 
-Supported internals include scalar operations, records, variants, pattern matching, closures, arrays, maps, sets, ranges and selected iterator and text methods. Effects are limited to `Console` and `Async`. Unsupported features fail at build time with `SHK-B001`, including scientific tensors, privileged host tasks, generic exports, nonportable public types and an exported `then` (which would interfere with dynamic import). Module and package I/O or runner failures use `SHK-B002`.
+Supported internals include scalar operations, records, variants, pattern matching, closures, arrays, maps, sets, ranges and selected iterator and text methods. Effects include `Console`, `Async`, `Clock` for sleep, and the listed file and network operations. Unsupported features fail at build time with `SHK-B001`, including complex numbers, automatic differentiation, unlisted host tasks, generic exports, nonportable public types and an exported `then` (which would interfere with dynamic import). Module and package I/O or runner failures use `SHK-B002`.
 
 [Integration tests](../crates/shiki-cli/tests/javascript.rs) compare interpreter output and diagnostics, decode linked Unicode source maps with Node, exercise callbacks and promised arguments and run a strict TypeScript consumer after offline installation from an npm tarball. With Node 24.2+, npm and `tsc` on PATH, run `cargo test --locked --test javascript -- --include-ignored`.

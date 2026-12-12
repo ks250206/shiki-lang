@@ -28,6 +28,15 @@ fn lit(l: &Literal) -> String {
 struct Lower<'a> {
     checked: &'a Checked<'a>,
     locals: HashSet<String>,
+    mode: Mode,
+    unsupported: Option<Diagnostic>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Sync,
+    Task,
+    Producer,
 }
 
 impl Checked<'_> {
@@ -41,7 +50,7 @@ impl Checked<'_> {
             .collect()
     }
 
-    fn require_sync(&self) -> Fallible<()> {
+    fn require_portable(&self) -> Fallible<()> {
         if self.runtime.contains("crypto") {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -56,25 +65,11 @@ impl Checked<'_> {
                 "user effects require the interpreter",
             ));
         }
-        if let Some(span) = self.generator_or_defer {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                span,
-                "generators and defer require the interpreter",
-            ));
-        }
-        if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                f.name.span,
-                "async functions require the interpreter",
-            ));
-        }
         Ok(())
     }
 
     fn entry(&self) -> Fallible<&str> {
-        self.require_sync()?;
+        self.require_portable()?;
         let main = self
             .globals
             .functions
@@ -93,7 +88,7 @@ impl Checked<'_> {
 
     /// Produce a standalone compilation unit with the versioned runtime ABI.
     pub fn lower(&self) -> Fallible<String> {
-        Ok(self.lower_runtime(Some(self.entry()?)))
+        self.lower_runtime(Some(self.entry()?))
     }
 
     /// Use Rust scalars for a closed subset. The entry point and every
@@ -101,13 +96,19 @@ impl Checked<'_> {
     /// The flag requests LLVM optimization only for direct units with loops.
     pub fn lower_native(&self) -> Fallible<(String, bool)> {
         let name = self.entry()?;
-        Ok(direct::lower(self, name).unwrap_or_else(|| (self.lower_runtime(Some(name)), false)))
+        if self.generator_or_defer.is_none()
+            && !self.program.functions.iter().any(|f| f.asynchronous)
+            && let Some(code) = direct::lower(self, name)
+        {
+            return Ok(code);
+        }
+        Ok((self.lower_runtime(Some(name))?, false))
     }
 
     /// Standalone library source, with no command entry or process exits.
     /// The caller supplies a trap boundary and checked foreign adapters.
     pub fn lower_library(&self) -> Fallible<String> {
-        self.require_sync()?;
+        self.require_portable()?;
         if !self.runtime_features().is_empty() {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -115,16 +116,17 @@ impl Checked<'_> {
                 "library exports require a standalone runtime without Cargo features",
             ));
         }
-        Ok(self.lower_runtime(None))
+        self.lower_runtime(None)
     }
 
-    fn lower_runtime(&self, main: Option<&str>) -> String {
+    fn lower_runtime(&self, main: Option<&str>) -> Fallible<String> {
         let mut out = String::from(
             "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
         );
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
             ("value", include_str!("value.rs")),
+            ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
             ("science", include_str!("science.rs")),
             ("graph", include_str!("graph.rs")),
@@ -159,14 +161,31 @@ impl Checked<'_> {
         }
         out.push_str(include_str!("compiled.rs.in"));
         let mut funcs = String::new();
+        let mut tasks = String::new();
+        let mut producers = String::new();
         let mut methods = String::new();
         let mut owners = String::new();
         let mut lower = Lower {
             checked: self,
             locals: HashSet::new(),
+            mode: Mode::Sync,
+            unsupported: None,
         };
         for (i, f) in self.program.functions.iter().enumerate() {
-            writeln!(funcs, "{:?}=>f{i}(a,d),", f.name.text).unwrap();
+            if f.asynchronous {
+                writeln!(tasks, "{:?}=>Box::pin(f{i}(a,d)),", f.name.text).unwrap();
+            } else {
+                writeln!(funcs, "{:?}=>f{i}(a,d),", f.name.text).unwrap();
+            }
+            if f.generator {
+                writeln!(
+                    producers,
+                    "{:?}=>Box::pin(gen{i}(args,d,sink,s)),",
+                    f.name.text
+                )
+                .unwrap();
+                lower.producer(&mut out, i, f);
+            }
             lower.function(&mut out, &format!("f{i}"), f);
         }
         for e in &self.program.enums {
@@ -179,21 +198,29 @@ impl Checked<'_> {
                 let id = format!("m{i}_{j}");
                 writeln!(
                     methods,
-                    "({:?},{:?})=>{{a.insert(0,v);return {id}(a,d+1)}},",
+                    "({:?},{:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},",
                     imp.target.text, f.name.text
                 )
                 .unwrap();
                 lower.function(&mut out, &id, f);
             }
         }
+        if let Some(error) = lower.unsupported {
+            return Err(error);
+        }
         writeln!(out,r#"
-fn dispatch(n:&str,a:Vec<V>,d:usize)->V{{match n{{ {funcs} _=>unreachable!() }} }}
-fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->V{{
+fn dispatch(n:&str,a:Vec<V>,d:usize)->V{{must(call(n,a,d))}}
+fn call(n:&str,a:Vec<V>,d:usize)->Fallible<V>{{match n{{ {funcs} _=>unreachable!() }} }}
+fn task(n:&str,a:Vec<V>,d:usize)->portable::Job<'static>{{match n{{ {tasks} _=>unreachable!() }} }}
+fn producer(n:&str,args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->portable::Job<'static>{{
+ match n{{ {producers} _=>unreachable!() }}
+}}
+fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
  let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},_=>"" }};
- match (owner,n){{ {methods} _=>finish(Engine(d).builtin(v,n,a,s)) }}
+ match (owner,n){{ {methods} _=>Engine(d).builtin(v,n,a,s) }}
 }}
 "#).unwrap();
-        let Some(main) = main else { return out };
+        let Some(main) = main else { return Ok(out) };
         out.push_str(
             r#"
 fn fail(d: Diagnostic) -> ! {
@@ -207,13 +234,26 @@ fn fail(d: Diagnostic) -> ! {
         );
         writeln!(
             out,
-            r#"#[unsafe(no_mangle)] pub extern "C" fn shiki_abi_version()->u32{{{}}}
-fn main(){{dispatch({:?},vec![],0);}}"#,
-            crate::ABI_VERSION,
-            main
+            r#"#[unsafe(no_mangle)] pub extern "C" fn shiki_abi_version()->u32{{{}}}"#,
+            crate::ABI_VERSION
         )
         .unwrap();
-        out
+        let sig = &self.globals.functions[main];
+        if sig.function.asynchronous {
+            writeln!(
+                out,
+                "fn main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
+            )
+            .unwrap();
+            if matches!(&sig.result, crate::Ty::Result(t,e) if **t==crate::Ty::Unit && **e==crate::Ty::String)
+            {
+                writeln!(out, r#"if variant(&value,"Err"){{fail(Diagnostic::new("SHK-R011",{:?},part(&value,0).to_string()))}}"#, sig.function.name.span).unwrap();
+            }
+            out.push_str("}\n");
+        } else {
+            writeln!(out, "fn main(){{dispatch({main:?},vec![],0);}}").unwrap();
+        }
+        Ok(out)
     }
 }
 impl Lower<'_> {
@@ -230,11 +270,37 @@ impl Lower<'_> {
         }
         s
     }
+    // A region catches non-local exits without catching Rust panics. Its
+    // lexical locals end before any previously registered cleanup is run.
+    fn region(&self, value: &str) -> String {
+        match self.mode {
+            Mode::Sync => format!("(||->Eval{{Ok({value})}})()"),
+            Mode::Task | Mode::Producer => format!("(async{{Ok::<V,Flow>({value})}}).await"),
+        }
+    }
+
+    fn producer(&mut self, out: &mut String, i: usize, f: &Function) {
+        self.mode = Mode::Producer;
+        self.locals.clear();
+        writeln!(out, "async fn gen{i}(args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->Fallible<V>{{enter(d,s)?;").unwrap();
+        for (n, _) in &f.params {
+            writeln!(out, "let {}=args[{:?}].clone();", self.bind(n), n.text).unwrap();
+        }
+        let body = self.expr(&f.body);
+        writeln!(out, "finish({})}}", self.region(&body)).unwrap();
+    }
+
     fn function(&mut self, out: &mut String, id: &str, f: &Function) {
         self.locals.clear();
+        self.mode = if f.asynchronous {
+            Mode::Task
+        } else {
+            Mode::Sync
+        };
+        let prefix = if f.asynchronous { "async " } else { "" };
         writeln!(
             out,
-            "fn {id}(args:Vec<V>,d:usize)->V{{enter(d,{:?});{}",
+            "{prefix}fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{enter(d,{:?})?;{}",
             f.name.span,
             self.params(&f.params)
         )
@@ -243,20 +309,25 @@ impl Lower<'_> {
             self.contract(out, e, "precondition")
         }
         if let Some(m) = &f.decreases {
+            let value = self.expr(m);
             writeln!(
                 out,
-                "begin({id:?},finish((||->Result<V,Flow>{{Ok({})}})()).integer(),{:?});",
-                self.expr(m),
+                "let _measure=portable::begin({id:?},finish({})?.integer(),{:?})?;",
+                self.region(&value),
                 m.span
             )
             .unwrap();
         }
-        writeln!(
-            out,
-            "let answer=finish((|| ->Result<V,Flow>{{ Ok({}) }})());",
-            self.expr(&f.body)
-        )
-        .unwrap();
+        if f.generator {
+            let mut cap = String::new();
+            for (i, (n, _)) in f.params.iter().enumerate() {
+                write!(cap, "({:?}.into(),args[{i}].clone()),", n.text).unwrap();
+            }
+            writeln!(out, "let cap=Captures::from([{cap}]);let depth=V::depth(cap.values(),{:?})?;let answer=V::Iterator(value::Source::Generator({:?}.into(),Arc::new(cap)).pipeline(),depth);", f.name.span, f.name.text).unwrap();
+        } else {
+            let body = self.expr(&f.body);
+            writeln!(out, "let answer=finish({})?;", self.region(&body)).unwrap();
+        }
         if !f.ensures.is_empty() {
             self.locals.insert("result".into());
             writeln!(out, "let {}=answer.clone();", local("result")).unwrap();
@@ -264,19 +335,67 @@ impl Lower<'_> {
         for e in &f.ensures {
             self.contract(out, e, "postcondition")
         }
-        if f.decreases.is_some() {
-            out.push_str("end();");
-        }
-        writeln!(out, "answer}}").unwrap();
+        writeln!(out, "Ok(answer)}}").unwrap();
     }
+
     fn contract(&mut self, out: &mut String, e: &Expr, kind: &str) {
+        let expr = self.expr(e);
         writeln!(
             out,
-            "guard(finish((||->Result<V,Flow>{{Ok({})}})()),\"SHK-R004\",\"{kind} failed\",{:?});",
-            self.expr(e),
+            "guard(finish({})?,\"SHK-R004\",\"{kind} failed\",{:?})?;",
+            self.region(&expr),
             e.span
         )
         .unwrap()
+    }
+
+    fn task(&mut self, e: &Expr) -> String {
+        let span = e.span;
+        if let ExprKind::Call(n, args) = &e.kind {
+            let name = n.text.as_str();
+            return match name {
+                "Task.join" | "Task.select" => {
+                    let children = args
+                        .iter()
+                        .map(|a| self.task(a))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        "portable::group(vec![{children}],{},{span:?})",
+                        name == "Task.select"
+                    )
+                }
+                "Task.timeout" => format!(
+                    "portable::timeout(({}).integer(),{},{span:?})",
+                    self.expr(&args[0]),
+                    self.task(&args[1])
+                ),
+                "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
+                    format!("portable::clock({name:?},{},{span:?})", self.args(args))
+                }
+                _ if self.checked.globals.functions.contains_key(name) => {
+                    format!("task({name:?},{},d+1)", self.args(args))
+                }
+                _ => {
+                    self.unsupported.get_or_insert_with(|| {
+                        Diagnostic::new(
+                            "SHK-B001",
+                            n.span,
+                            format!("{name} requires the native interpreter"),
+                        )
+                    });
+                    String::new()
+                }
+            };
+        }
+        self.unsupported.get_or_insert_with(|| {
+            Diagnostic::new(
+                "SHK-B001",
+                span,
+                "task handlers require the native interpreter",
+            )
+        });
+        String::new()
     }
     fn args(&mut self, args: &[Expr]) -> String {
         format!(
@@ -322,7 +441,7 @@ impl Lower<'_> {
             }
             Statement::Discard(e) => format!("let _={};", self.expr(e)),
             Statement::Assert(e) => format!(
-                "guard({},\"SHK-R003\",\"assertion failed\",{:?});",
+                "guard({},\"SHK-R003\",\"assertion failed\",{:?})?;",
                 self.expr(e),
                 e.span
             ),
@@ -332,7 +451,7 @@ impl Lower<'_> {
                 if let Some(i) = index {
                     write!(
                         body,
-                        "let idx=({}).integer();let old=must({id}.at(idx,{:?})).clone();",
+                        "let idx=({}).integer();let old={id}.at(idx,{:?})?.clone();",
                         self.expr(i),
                         i.span
                     )
@@ -344,14 +463,14 @@ impl Lower<'_> {
                 if op != "=" {
                     write!(
                         body,
-                        "let rhs=must(old.binary({:?},rhs,{:?}));",
+                        "let rhs=old.binary({:?},rhs,{:?})?;",
                         &op[..1],
                         n.span
                     )
                     .unwrap();
                 }
                 if let Some(i) = index {
-                    write!(body, "update(&mut {id},idx,rhs,{:?});", i.span).unwrap();
+                    write!(body, "{id}.replace_item(idx,rhs,{:?})?;", i.span).unwrap();
                 } else {
                     write!(body, "{id}=rhs;").unwrap();
                 }
@@ -360,6 +479,14 @@ impl Lower<'_> {
             }
         }
     }
+    fn checkpoint(&self, span: Span) -> String {
+        if self.mode == Mode::Task {
+            format!("portable::checkpoint({span:?}).await?;")
+        } else {
+            format!("portable::check({span:?})?;")
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> String {
         stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.expression(e))
     }
@@ -375,10 +502,7 @@ impl Lower<'_> {
                         format!("Numeric::Tensor(Dtype::{dt:?},vec!{shape:?})")
                     }
                 };
-                format!(
-                    "must(science::construct({target},{},{csv},{s:?}))",
-                    self.expr(v)
-                )
+                format!("science::construct({target},{},{csv},{s:?})?", self.expr(v))
             }
             Lit(l) => lit(l),
             Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
@@ -391,7 +515,7 @@ impl Lower<'_> {
                 id if self.checked.globals.functions.contains_key(id) => {
                     format!("V::NamedFn({id:?}.into())")
                 }
-                id => format!("must(V::variant({:?},vec![],{s:?}))", tag(id)),
+                id => format!("V::variant({:?},vec![],{s:?})?", tag(id)),
             },
             Call(n, a) => {
                 let args = self.args(a);
@@ -400,34 +524,35 @@ impl Lower<'_> {
                     let shape = schema.source();
                     if crate::standard::is_format(id) {
                         return format!(
-                            "must(standard::formats::convert(&{shape},{id:?},&{args}[0],{s:?}))"
+                            "standard::formats::convert(&{shape},{id:?},&{args}[0],{s:?})?"
                         );
                     }
-                    return format!("must(({shape}).run({id:?},&{args}[0],{s:?}))");
+                    return format!("({shape}).run({id:?},&{args}[0],{s:?})?");
                 }
                 match id {
-                    _ if self.locals.contains(id) => format!(
-                        "finish(Engine(d).apply(&{}.clone(),{args},{s:?}))",
-                        local(id)
-                    ),
-                    _ if let Some(runtime) = crate::standard::runtime(id) => {
-                        format!("must(standard::{runtime}::call({id:?},&{args},{s:?}))")
+                    _ if self.locals.contains(id) => {
+                        format!("Engine(d).apply(&{}.clone(),{args},{s:?})?", local(id))
                     }
-                    "Console.capture" | "Console.handle" => format!("with_console({args},d,{s:?})"),
-                    "print" | "println" => format!("echo({args},{},d,{s:?})", id == "println"),
+                    _ if let Some(runtime) = crate::standard::runtime(id) => {
+                        format!("standard::{runtime}::call({id:?},&{args},{s:?})?")
+                    }
+                    "Console.capture" | "Console.handle" => {
+                        format!("with_console({args},d,{s:?})?")
+                    }
+                    "print" | "println" => format!("echo({args},{},d,{s:?})?", id == "println"),
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }
                     "Map.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" => "V::Set(Default::default())".into(),
                     _ if self.checked.globals.functions.contains_key(id) => {
-                        format!("dispatch({id:?},{args},d+1)")
+                        format!("call({id:?},{args},d+1)?")
                     }
-                    _ => format!("must(V::variant({:?},{args},{s:?}))", tag(id)),
+                    _ => format!("V::variant({:?},{args},{s:?})?", tag(id)),
                 }
             }
             Apply(f, a) => format!(
-                "finish(Engine(d).apply(&({}),{},{s:?}))",
+                "Engine(d).apply(&({}),{},{s:?})?",
                 self.expr(f),
                 self.args(a)
             ),
@@ -450,21 +575,23 @@ impl Lower<'_> {
                     write!(reads, "let {id}=cap[{n:?}].clone();").unwrap();
                 }
                 let params = self.params(&c.params);
+                let mode = std::mem::replace(&mut self.mode, Mode::Sync);
                 let body = self.expr(&c.body);
+                self.mode = mode;
                 self.locals = saved;
                 format!(
-                    "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}}),{s:?})"
+                    "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}}),{s:?})?"
                 )
             }
-            Array(items) => format!("must(V::array({},{s:?}))", self.args(items)),
+            Array(items) => format!("V::array({},{s:?})?", self.args(items)),
             Index(a, i) => format!(
-                "must(({}).at(({}).integer(),{:?})).clone()",
+                "({}).at(({}).integer(),{:?})?.clone()",
                 self.expr(a),
                 self.expr(i),
                 i.span
             ),
             Method(v, n, a) => format!(
-                "method({},{:?},{},d,{s:?})",
+                "method({},{:?},{},d,{s:?})?",
                 self.expr(v),
                 n.text,
                 self.args(a)
@@ -475,27 +602,46 @@ impl Lower<'_> {
                     .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
                     .collect::<Vec<_>>()
                     .join(",");
-                format!("must(V::record({:?},[{fs}].into(),{s:?}))", n.text)
+                format!("V::record({:?},[{fs}].into(),{s:?})?", n.text)
             }
             Field(v, n) => format!("field({},{:?})", self.expr(v), n.text),
-            Unary(op, x) => format!("must(({}).unary({op:?},{s:?}))", self.expr(x)),
+            Unary(op, x) if op == "yield" => format!("sink.emit({}).await?", self.expr(x)),
+            Unary(op, x) if op == "await" => format!("({}).await?", self.task(x)),
+            Unary(op, x) => format!("({}).unary({op:?},{s:?})?", self.expr(x)),
             Binary(op, l, r) if op == "&&" || op == "||" => format!(
                 "V::Lit(Literal::Bool(({}).truth(){op}({}).truth()))",
                 self.expr(l),
                 self.expr(r)
             ),
-            Binary(op, l, r) => format!(
-                "must(({}).binary({op:?},{},{s:?}))",
-                self.expr(l),
-                self.expr(r)
-            ),
+            Binary(op, l, r) => {
+                format!("({}).binary({op:?},{},{s:?})?", self.expr(l), self.expr(r))
+            }
             Block(stmts, tail) => {
                 let saved = self.locals.clone();
                 let mut code = String::from("{\n");
+                let mut defers = Vec::new();
                 for st in stmts {
-                    writeln!(code, "{}", self.stmt(st)).unwrap();
+                    if let Statement::Discard(Expr {
+                        kind: Unary(op, body),
+                        ..
+                    }) = st
+                        && op == "defer"
+                    {
+                        // Compile each suffix in a nested lexical region. This
+                        // keeps shadowing and mutation visible to the right defer.
+                        let cleanup = self.expr(body);
+                        defers.push((code, self.region(&cleanup), body.span));
+                        code = String::from("{\n");
+                    } else {
+                        writeln!(code, "{}", self.stmt(st)).unwrap();
+                    }
                 }
                 write!(code, "{}}}", self.opt(tail.as_deref())).unwrap();
+                for (mut prefix, cleanup, span) in defers.into_iter().rev() {
+                    let rest = self.region(&code);
+                    write!(prefix, "let pending={rest};let cleanup={{let _grace=portable::cleanup();match portable::check({span:?}){{Ok(())=>{cleanup},Err(e)=>Err(e.into())}}}};cleaned(pending,cleanup)?}}").unwrap();
+                    code = prefix;
+                }
                 self.locals = saved;
                 code
             }
@@ -505,8 +651,8 @@ impl Lower<'_> {
                 self.expr(y),
                 self.opt(n.as_deref())
             ),
-            Break => "{break 'iteration true;UNIT}".into(),
-            Continue => "{break 'iteration false;UNIT}".into(),
+            Break => "{return Err(Flow::Break);UNIT}".into(),
+            Continue => "{return Err(Flow::Continue);UNIT}".into(),
             While(c, spec, b) => {
                 let mut inv = String::new();
                 for e in &spec.invariants {
@@ -515,13 +661,15 @@ impl Lower<'_> {
                 let (mut before, mut after) = (String::new(), String::new());
                 if let Some(m) = &spec.decreases {
                     let mval = self.expr(m);
-                    before = format!("let old=decrease(({mval}).integer(),None,{:?});", m.span);
-                    after = format!("decrease(({mval}).integer(),Some(old),{:?});", m.span);
+                    before = format!("let old=decrease(({mval}).integer(),None,{:?})?;", m.span);
+                    after = format!("decrease(({mval}).integer(),Some(old),{:?})?;", m.span);
                 }
+                let condition = self.expr(c);
+                let body = self.expr(b);
+                let body = self.region(&body);
+                let check = self.checkpoint(s);
                 format!(
-                    "{{{inv}while ({}).truth(){{{before}let stop='iteration:{{let _={};false}};if stop{{break;}}{inv}{after}}} UNIT}}",
-                    self.expr(c),
-                    self.expr(b)
+                    "{{{inv}while ({condition}).truth(){{{check}{before}if stop({body})?{{break;}}{inv}{after}}} UNIT}}"
                 )
             }
             For(p, items, spec, b) => {
@@ -535,16 +683,19 @@ impl Lower<'_> {
                 if let Some(m) = &spec.decreases {
                     write!(
                         bind,
-                        "prev=Some(decrease(({}).integer(),prev,{:?}));",
+                        "prev=Some(decrease(({}).integer(),prev,{:?})?);",
                         self.expr(m),
                         m.span
                     )
                     .unwrap();
                 }
                 let body = self.expr(b);
+                let body = self.region(&body);
                 self.locals = saved;
+                let check = self.checkpoint(s);
+                let run=self.region(&format!("{{let mut prev:Option<i64>=None;while let Some(item)=cursor.next()?{{{check}{bind}if stop({body})?{{break;}}}}UNIT}}"));
                 format!(
-                    "{{let mut prev:Option<i64>=None;let (p,_)=({items}).pipeline();Engine(d).traverse(&p,{s:?},|_,item|{{{bind}let stop='iteration:{{let _={body};false}};Ok(stop)}})?;UNIT}}"
+                    "{{let (p,_)=({items}).pipeline();let mut cursor=Cursor::new(&p,d,{s:?});let pending={run}; cleaned(pending,cursor.close())?}}"
                 )
             }
             Match(v, arms) => {

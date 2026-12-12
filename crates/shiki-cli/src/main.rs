@@ -16,6 +16,8 @@ mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 mod notebook;
+#[cfg(target_family = "wasm")]
+mod playground;
 #[cfg(not(target_family = "wasm"))]
 mod prove;
 #[cfg(not(target_family = "wasm"))]
@@ -207,7 +209,7 @@ fn main() -> ExitCode {
         match arg.as_str() {
             #[cfg(not(target_family = "wasm"))]
             "--" if positional.first().is_some_and(|cmd| cmd == "run")
-                && matches!(target.as_deref(), None | Some("interpreter")) =>
+                && matches!(target.as_deref(), None | Some("interpreter" | "js")) =>
             {
                 input.args = args.collect();
                 break;
@@ -322,7 +324,7 @@ fn main() -> ExitCode {
         && (positional
             .first()
             .is_none_or(|c| c != "run" && c != "profile")
-            || !matches!(target.as_deref(), None | Some("interpreter")))
+            || !matches!(target.as_deref(), None | Some("interpreter" | "js")))
     {
         return usage();
     }
@@ -704,7 +706,7 @@ fn execute(
         if target == Some("js") {
             use backend::javascript::{self, Mode};
             let mode = match (cmd, bindings) {
-                ("run", None) => Mode::Run,
+                ("run", None) => Mode::Run(policy_file, &input.args),
                 ("build", None) => Mode::Module,
                 ("build", Some("typescript")) => Mode::Package,
                 _ => {
@@ -772,7 +774,7 @@ fn execute(
             #[cfg(target_family = "wasm")]
             let policy = {
                 let _ = (policy_file, input);
-                shiki_interpreter::Policy::default()
+                shiki_interpreter::Policy
             };
             #[cfg(not(target_family = "wasm"))]
             if cmd == "profile" {

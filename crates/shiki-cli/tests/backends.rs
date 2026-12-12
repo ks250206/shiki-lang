@@ -50,6 +50,8 @@ fn differential_execution() {
     cases.push(root.join("examples/traits.shiki"));
     cases.push(root.join("examples/type_system.shiki"));
     cases.push(root.join("examples/effects.shiki"));
+    cases.push(root.join("examples/generator.shiki"));
+    cases.push(root.join("examples/portable_async.shiki"));
     cases.push(root.join("examples/collections.shiki"));
     cases.push(root.join("examples/cycles.shiki"));
     cases.push(root.join("examples/science.shiki"));
@@ -435,5 +437,172 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
             String::from_utf8_lossy(&reference.stderr),
             "{source}"
         );
+    }
+}
+
+#[test]
+fn unsupported_host_task_preserves_the_operation_span() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    let src = r#"async fn main() effects { Async, Environment } {
+  let value = await Env.get("UNAVAILABLE")
+}"#;
+    fs::write(&path, src).unwrap();
+    for target in ["native", "wasm"] {
+        let out = cli(&[
+            "run",
+            path.to_str().unwrap(),
+            "--target",
+            target,
+            "--format",
+            "json",
+        ]);
+        assert!(!out.status.success());
+        let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001");
+        assert_eq!(d["span"]["startByte"], src.find("Env.get").unwrap());
+        assert!(d["message"].as_str().unwrap().contains("Env.get"));
+    }
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn suspended_control_flow_matches_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    let fixtures = [
+        (
+            r#"
+generator fn repeat[T](n: T) -> Iterator[T] {
+  while true { yield n }
+}
+generator fn rows() -> Iterator[Int] {
+  let mut total = 0
+  for (i, n) in repeat(5).enumerate().skip(1).take(6) {
+    defer { total += i }
+    if i == 2 { continue }
+    if i == 4 { break }
+    match Some(n + i) {
+      Some(v) if v > 6 => { yield v; yield total },
+      Some(v) => { yield -v },
+      None => { return }
+    }
+  }
+  yield total
+}
+generator fn once() -> Iterator[Int] { yield 9; assert false }
+fn main() effects { Console } {
+  let it = rows()
+  println(it.collect())
+  println(it.first())
+  println(once().take(0).collect())
+  println(once().first())
+}
+"#,
+            "[-6, 8, 3, 10]\nSome(-6)\n[]\nSome(9)\n",
+            "",
+        ),
+        (
+            r#"
+generator fn partial() -> Iterator[Int] {
+  let mut done = false
+  defer { assert done }
+  yield 42
+  done = true
+}
+fn main() effects { Console } {
+  defer { println("closed") }
+  println(partial().first())
+}
+"#,
+            "closed\n",
+            "SHK-R003",
+        ),
+        (
+            r#"
+fn fail() { let _ = 1 / 0 }
+fn test(x: Option[Int]) -> Option[Int] effects { Console } {
+  let mut n = 1
+  defer { println(n) }
+  n += 1
+  defer { n += 1; println("inner") }
+  let n = 42
+  defer { println(n) }
+  Some(x?)
+}
+fn main() effects { Console } {
+  println(test(None))
+  defer { println("outer") }
+  defer { assert false }
+  fail()
+}
+"#,
+            "42\ninner\n3\nNone\nouter\n",
+            "SHK-R002",
+        ),
+        (
+            r#"
+async fn fact(n: Int) -> Int effects { Async } {
+  if n == 0 { return 1 }
+  n * await fact(n - 1)
+}
+async fn worker() effects { Async, Clock, Console } {
+  defer { let _ = await Task.sleep(1); println("cancelled") }
+  while true {}
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.select(Task.sleep(200), Task.sleep(1)))
+  println(await Task.timeout(20, worker()))
+  for n in [1, 2, 3] {
+    defer { println(await fact(n)) }
+    if n == 2 { continue }
+    println(await fact(n + 2))
+  }
+}
+"#,
+            "(1, Ok(()))\ncancelled\nErr(timeout)\n6\n1\n2\n120\n6\n",
+            "",
+        ),
+        (
+            r#"
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  defer { println("closed") }
+  Err("portable failure")
+}
+"#,
+            "closed\n",
+            "SHK-R011",
+        ),
+    ];
+    for (source, expected, error) in fixtures {
+        fs::write(&path, source).unwrap();
+        let run = |target| {
+            cli(&[
+                "run",
+                path.to_str().unwrap(),
+                "--target",
+                target,
+                "--format",
+                "json",
+            ])
+        };
+        let reference = run("interpreter");
+        assert_eq!(reference.stdout, expected.as_bytes(), "{reference:?}");
+        assert_eq!(
+            reference.status.success(),
+            error.is_empty(),
+            "{reference:?}"
+        );
+        assert!(String::from_utf8_lossy(&reference.stderr).contains(error));
+        for target in ["native", "wasm"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target}: {out:?}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target}");
+            assert_eq!(out.stderr, reference.stderr, "{target}");
+        }
     }
 }

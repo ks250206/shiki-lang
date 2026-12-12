@@ -1,0 +1,182 @@
+// Hosts grant rights for one invocation only. Importing a module never
+// inspects process.argv and no capability is stored on an exported function.
+async function cliHost() {
+  if (typeof process === "undefined") return {};
+  const argv = process.argv.slice(2);
+  const options = {};
+  if (argv[0] === "--policy") {
+    const file = argv[1];
+    if (!file) throw new TypeError("missing policy file");
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    const policy = JSON.parse(utf8(await fs.readFile(file)));
+    if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw new TypeError("invalid policy");
+    for (const [key, value] of Object.entries(policy)) {
+      if (key === "read_root" || key === "create_root") {
+        options[key] = path.resolve(path.dirname(file), value);
+      } else if (key === "network") options.network = value;
+      else throw new TypeError("unsupported JS policy field: " + key);
+    }
+    argv.splice(0, 2);
+  }
+  if (argv.length && argv.shift() !== "--") throw new TypeError("expected -- before arguments");
+  options.args = argv;
+  return options;
+}
+
+// No DNS names, abbreviated IPv4, octal components, credentials or protocol
+// selection. Normalize equivalent IPv6 spellings and default port 80.
+function httpOrigin(address) {
+  if (typeof address !== "string") return;
+  const match = /^((?:[0-9]{1,3}\.){3}[0-9]{1,3}|\[[\da-f:]+\]):([1-9][0-9]{0,4})$/iu.exec(address);
+  if (!match || Number(match[2]) > 65535) return;
+  if (match[1][0] !== "[" && match[1].split(".").some(x => Number(x) > 255 || String(Number(x)) !== x))
+    return;
+  try { return new URL("http://" + address).origin; } catch { return; }
+}
+
+async function withHost(options, run) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("invalid host options");
+  const host = { args: [], network: new Set() };
+  const roots = [];
+  for (const [key, value] of Object.entries(options)) {
+    switch (key) {
+      case "args": host.args = fromJS(["array", "String"], value); break;
+      case "network":
+        for (const addr of fromJS(["array", "String"], value)) {
+          const origin = httpOrigin(addr);
+          if (!origin) throw new TypeError("expected numeric IP:port");
+          host.network.add(origin);
+        }
+        break;
+      case "read_root": case "create_root":
+        roots.push([key, fromJS("String", value)]);
+        break;
+      default: throw new TypeError("invalid host option: " + key);
+    }
+  }
+  const opened = [];
+  try {
+    if (roots.length) {
+      if (typeof process === "undefined" || process.platform !== "linux")
+        throw new Error("FileSystem requires Node.js on Linux with /proc/self/fd");
+      host.fs = await import("node:fs/promises");
+      const c = host.fs.constants;
+      for (const [key, path] of roots) {
+        const dir = await host.fs.open(path, c.O_RDONLY | c.O_DIRECTORY);
+        opened.push(dir);
+        host[key] = dir;
+      }
+    }
+    return await run({ ...root(), host });
+  } finally {
+    await Promise.all(opened.map(dir => dir.close()));
+  }
+}
+
+async function httpGet(host, address, path) {
+  const origin = httpOrigin(address);
+  if (!origin || !host?.network.has(origin)) throw new Error("permission denied: Http.get");
+  if (new TextEncoder().encode(path).length > 65536) throw new Error("input exceeds 64 KiB");
+  if (!path.startsWith("/") || path.startsWith("//") || /[\\#\u0000-\u0020\u007f]/u.test(path))
+    throw new Error("expected absolute path");
+  const url = new URL(origin + path);
+  if (url.origin !== origin || url.username || url.password) throw new Error("permission denied: Http.get");
+  const response = await fetch(url, {
+    redirect: "manual", credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error("HTTP " + response.status);
+  }
+  if (!response.body) return "";
+  const bytes = new Uint8Array(65536);
+  let used = 0;
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return utf8(bytes.subarray(0, used));
+      if (used + value.length > bytes.length) throw new Error("invalid or oversized HTTP body");
+      bytes.set(value, used);
+      used += value.length;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+// Resolve each guest component through a pinned directory descriptor. Never
+// perform a check followed by a second lookup through a mutable ancestor.
+async function fileOp(host, op, raw, value, span) {
+  const read = op === "Fs.read_text" || op === "Fs.read_bytes" || op === "Fs.list";
+  let dir = read ? host?.read_root : host?.create_root;
+  if (!dir) throw new Error("permission denied: " + op);
+  const names = raw.split("/");
+  if (!raw || raw[0] === "/" || /[\\:\0]/u.test(raw) || names.includes(".."))
+    throw new Error("expected a relative path inside the granted directory");
+  const parts = names.filter(x => x && x !== ".");
+  const leaf = op === "Fs.list" ? undefined : parts.pop();
+  if (!leaf && op !== "Fs.list") throw new Error("expected a regular file");
+  const { fs } = host, c = fs.constants;
+  const base = () => "/proc/self/fd/" + dir.fd;
+  const opened = [];
+  try {
+    for (const part of parts) {
+      dir = await fs.open(base() + "/" + part, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW);
+      opened.push(dir);
+    }
+    if (op === "Fs.list") {
+      const items = [];
+      for await (const entry of await fs.opendir(base(), { encoding: "buffer" })) {
+        if (items.length >= 16384) throw new Error("directory exceeds 16384 entries");
+        items.push(utf8(entry.name));
+      }
+      return array(items.sort(compare), span);
+    }
+    const path = base() + "/" + leaf;
+    if (op === "Fs.create_dir") return await fs.mkdir(path);
+    const text = op.endsWith("_text");
+    const limit = text ? 4194304 : byteLimit;
+    const tooLarge = () => new Error(text ? "text exceeds 4 MiB" : "byte limit exceeded");
+    if (read) {
+      const file = await fs.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK);
+      opened.push(file);
+      const stat = await file.stat();
+      if (!stat.isFile()) throw new Error("expected a regular file");
+      if (stat.size > limit) throw tooLarge();
+      const bytes = new Uint8Array(limit + 1);
+      let size = 0;
+      while (size <= limit) {
+        const { bytesRead } = await file.read(bytes, size, bytes.length - size);
+        if (!bytesRead) return text ? utf8(bytes.subarray(0, size)) : byteArray(bytes.subarray(0, size), span);
+        size += bytesRead;
+      }
+      throw tooLarge();
+    }
+    const bytes = text ? new TextEncoder().encode(value) : checkedBytes(value);
+    if (bytes.length > limit) throw tooLarge();
+    const file = await fs.open(path, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW);
+    opened.push(file);
+    await file.writeFile(bytes);
+  } finally {
+    await Promise.all(opened.map(file => file.close()));
+  }
+}
+
+async function hostTask(op, span, ctx, ...args) {
+  let value;
+  try {
+    if (op === "Http.get") value = await httpGet(ctx.host, args[0], args[1]);
+    else if (op === "Cli.args") value = ctx.host?.args ?? array([], span);
+    else if (op === "Task.sleep") {
+      if (args[0] < 0n) throw new Error("negative duration");
+      if (args[0] > 10000n) throw new Error("duration exceeds 10 seconds");
+      await new Promise(resolve => setTimeout(resolve, Number(args[0])));
+    } else value = await fileOp(ctx.host, op, args[0], args[1], span);
+  } catch (e) {
+    // Do not leak host paths or file descriptor names in guest-visible errors.
+    return variant("Err", [e.code ? String(e.code) : e.message], span);
+  }
+  return variant("Ok", [value], span);
+}

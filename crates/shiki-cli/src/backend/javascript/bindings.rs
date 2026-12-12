@@ -3,7 +3,7 @@
 use super::*;
 use serde_json::Value;
 use shiki_interpreter::Ty;
-use shiki_syntax::{Function, TUPLE};
+use shiki_syntax::{Function, Numeric, TUPLE};
 use std::fmt::Write;
 
 pub(super) const TYPES: &str = r#"export type Option<T> = { readonly tag: "None" } | { readonly tag: "Some", readonly value: T };
@@ -31,6 +31,22 @@ fn params(args: &[Binding], input: bool, promise: bool) -> String {
         .join(", ")
 }
 
+pub(super) fn scientific(spec: &Numeric, span: Span) -> Fallible<Value> {
+    match spec {
+        Numeric::Quantity(unit) => Ok(json!(["quantity", unit.to_string()])),
+        Numeric::Tensor(dtype, shape) => Ok(json!(["tensor", format!("{dtype:?}"), shape])),
+        Numeric::Complex(_) => Err(unsupported(span, "complex numbers")),
+    }
+}
+
+pub(super) fn has_host(f: &Function) -> bool {
+    f.asynchronous
+        && f.effects.labels.iter().any(|s| {
+            matches!(s.as_str(), "FileSystem" | "Network")
+                || s == "Console" && matches!(f.name.text.as_str(), "main" | "@::main")
+        })
+}
+
 fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
     let scalar = |shape: &str, ty: &str| Binding {
         shape: json!(shape),
@@ -43,11 +59,37 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
         Ty::Char => scalar("Char", "string"),
         Ty::Bool => scalar("Bool", "boolean"),
         Ty::F64 => scalar("F64", "number"),
+        Ty::Narrow(dtype) => scalar(&format!("{dtype:?}"), "number"),
         Ty::Int | Ty::Fixed(_) => Binding {
             shape: json!(lower::width(Some(ty))),
             input: "bigint | number".into(),
             output: "bigint".into(),
         },
+        Ty::Numeric(spec) => {
+            let shape = scientific(spec, span)?;
+            let ty = match spec {
+                Numeric::Quantity(_) => {
+                    format!("{{ readonly unit: {}, readonly value: number }}", shape[1])
+                }
+                _ => format!(
+                    "{{ readonly dtype: {}, readonly shape: readonly {}, readonly data: ReadonlyArray<number> }}",
+                    shape[1], shape[2]
+                ),
+            };
+            Binding {
+                shape,
+                input: ty.clone(),
+                output: ty,
+            }
+        }
+        Ty::Iterator(elem) => {
+            let elem = binding(elem, span)?;
+            Binding {
+                shape: json!(["iterator", elem.shape]),
+                input: format!("ReadonlyArray<{}>", elem.input),
+                output: format!("Iterable<{}>", elem.output),
+            }
+        }
         Ty::Array(elem) => {
             let elem = binding(elem, span)?;
             Binding {
@@ -150,7 +192,14 @@ pub(super) fn export(
     let api = format!("$api{}", module.exports.len());
     let signature = json!([shapes, result.shape]);
     let asynchronous = f.asynchronous;
-    let parameters = params(&args, true, asynchronous);
+    let mut parameters = params(&args, true, asynchronous);
+    let host = has_host(f);
+    if host {
+        if !parameters.is_empty() {
+            parameters.push_str(", ");
+        }
+        parameters.push_str("host?: { readonly read_root?: string, readonly create_root?: string, readonly network?: ReadonlyArray<string>, readonly args?: ReadonlyArray<string> }");
+    }
     let returns = if asynchronous {
         format!("Promise<{}>", result.output)
     } else {
@@ -159,7 +208,7 @@ pub(super) fn export(
     let alias = quote(name);
     module.line(
         span,
-        format!("const {api} = expose({id}, {signature}, {asynchronous});"),
+        format!("const {api} = expose({id}, {signature}, {asynchronous}, {host});"),
     );
     module.line(span, format!("export {{ {api} as {alias} }};"));
     writeln!(
@@ -171,13 +220,14 @@ pub(super) fn export(
     if name == "main" {
         // Only execution treats an async Result[Unit, String] error as
         // process failure. Imported functions return the ordinary result.
+        let options = if host { "await cliHost()" } else { "" };
         module.main = Some(if exit_status {
             format!(
-                "const status = await {api}(); if (status.tag === 'Err') fail({}, 'SHK-R011', status.error);",
+                "const status = await {api}({options}); if (status.tag === 'Err') fail({}, 'SHK-R011', status.error);",
                 site(span)
             )
         } else {
-            format!("await {api}();")
+            format!("await {api}({options});")
         });
     }
     Ok(())

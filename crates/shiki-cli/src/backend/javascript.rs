@@ -10,11 +10,14 @@ use shiki_interpreter::Checked;
 use shiki_syntax::{Diagnostic, Fallible, Program, Span};
 use std::{fs, path::Path, process::Command};
 
-const RUNTIME: &str = include_str!("javascript/runtime.mjs");
+const RUNTIME: &str = concat!(
+    include_str!("javascript/runtime.mjs"),
+    include_str!("javascript/science.mjs")
+);
 
 #[derive(PartialEq)]
-pub enum Mode {
-    Run,
+pub enum Mode<'a> {
+    Run(Option<&'a str>, &'a [String]),
     Module,
     Package,
 }
@@ -102,7 +105,7 @@ fn vlq(out: &mut String, delta: i64) {
     }
 }
 
-fn run(module: &Module) -> Fallible<()> {
+fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
     let main = module
         .main
         .as_deref()
@@ -120,8 +123,14 @@ try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
         module.code
     );
     fs::write(&path, program).map_err(io)?;
-    let result = Command::new("node")
-        .arg(path)
+    let mut node = Command::new("node");
+    node.arg(path);
+    if let Some(path) = policy {
+        node.args(["--policy", path]);
+    }
+    let result = node
+        .arg("--")
+        .args(args)
         .stdout(std::process::Stdio::inherit())
         .output()
         .map_err(|e| err(format!("cannot start js runner: {e}")))?;
@@ -180,12 +189,12 @@ pub fn compile(
     sources: &[(String, String)],
     input: &Path,
     output: Option<&str>,
-    mode: Mode,
+    mode: Mode<'_>,
     json: bool,
 ) -> Fallible<()> {
     let mut module = lower::generate(program, checked)?;
-    if mode == Mode::Run {
-        return run(&module);
+    if let Mode::Run(policy, args) = mode {
+        return run(&module, policy, args);
     }
     if module.exports.is_empty() {
         return Err(unsupported(

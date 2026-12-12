@@ -86,7 +86,10 @@ console.log(await energy(Promise.resolve(3n), 4n));
 | Shiki | JavaScript から渡せる値 | 受け取る値 |
 | --- | --- | --- |
 | `Int` と固定幅整数 | 型の範囲内の `bigint` または安全な整数の `number` | `bigint` |
-| `F64` / `Bool` | `number` / `boolean` | 同じ型 |
+| `F64`・`F32`・`F16`・`BF16` / `Bool` | `number` / `boolean` | 同じ型 |
+| `Iterator[T]` | 要素の型が一致する配列 | `Iterable<T>` |
+| `Quantity` | `{ unit, value }` | 同じ形式 |
+| `Tensor` | `{ dtype, shape, data }` | 同じ形式のコピー |
 | `String` / `Char` | 有効な文字列 / Unicode スカラー値 1 個 | `string` |
 | `Unit` | `undefined` | `undefined` |
 | 配列、タプル | 各要素の型が一致する配列 | 新しい配列 |
@@ -121,8 +124,97 @@ npm pack ./readings --ignore-scripts
 
 `node client.mjs` は `42n` を表示します。`npm pack` はローカルで配布できる `shiki-readings-0.0.0.tgz` を作ります。生成時の設定は `private: true` です。
 
+## 必要なぶんだけ値を取り出す
+
+`generator fn` は、値が必要になったときに `yield` まで計算します。次の例では同じ列から最初の 3 個を取り出し、もう一度先頭を読みます。最後の `defer` はブロックを抜けるときに実行されます。
+
+```shiki title="series.shiki"
+pub generator fn squares() -> Iterator[Int] {
+  let mut n = 1
+  while true {
+    yield n * n
+    n += 1
+  }
+}
+
+fn main() effects { Console } {
+  defer { println("done") }
+  let values = squares()
+  println(values.take(3).collect())
+  println(values.first())
+}
+```
+
+`shiki run series.shiki --target js` で `[1, 4, 9]`、`Some(1)`、`done` と表示されます。JavaScript でも `for (const n of squares())` で先頭から繰り返し読み取れます。この例は無限列なので、必要な値を読んだら `break` します。
+
+## 単位付きの値と行列を受け渡す
+
+```shiki title="science.shiki"
+pub fn distance(v: Quantity[F64, MeterPerSecond], t: Quantity[F64, Second]) -> Quantity[F64, Meter] {
+  v * t
+}
+
+pub fn product(a: Tensor[F32, 2, 3]) -> Tensor[F32, 2, 2] {
+  a.matmul(a.transpose())
+}
+```
+
+`shiki build science.shiki --target js -o science.mjs` で変換します。入力の単位、要素型、形状、要素数が宣言と異なると、関数に入る前に `TypeError` になります。
+
+```js
+import { distance, product } from "./science.mjs";
+console.log(distance({ unit: "MeterPerSecond", value: 4 }, { unit: "Second", value: 3 }));
+// { unit: 'Meter', value: 12 }
+console.log(product({ dtype: "F32", shape: [2, 3], data: [1, 2, 3, 4, 5, 6] }).data);
+// [14, 32, 32, 77]
+```
+
+`Tensor` は行優先で最大 1,048,576 要素です。四則演算、転置、行列積、合計や平均、CSV 入出力、連立一次方程式と最小二乗法を CPU で実行します。結果を格納するときに宣言した要素型に丸めます。
+
+## ホストへのアクセスを許可する
+
+`FileSystem` と `Network` は、エフェクトの宣言に加え、実行時の許可が必要です。次の例は Linux 上の Node.js で、許可されたディレクトリからテキストを読みます。
+
+```shiki title="read.shiki"
+pub async fn read(path: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.read_text(path)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await read("sample.txt"))
+}
+```
+
+```sh
+mkdir -p input
+printf 'hello' > input/sample.txt
+printf '{"read_root":"input"}' > host.json
+shiki run read.shiki --target js
+shiki run read.shiki --target js --policy host.json
+shiki build read.shiki --target js -o read.mjs
+node read.mjs --policy host.json
+```
+
+許可なしでは `Err(permission denied: Fs.read_text)`、許可すると `Ok(hello)` が返ります。`--` の後に渡した引数は `await Cli.args()` で読めます。
+
+| ポリシーのキー | 対象 |
+| --- | --- |
+| `read_root` | `Fs.read_text`、`Fs.read_bytes`、`Fs.list` |
+| `create_root` | `Fs.write_text`、`Fs.write_bytes`、`Fs.create_dir` による新規作成 |
+| `network` | `["127.0.0.1:8080"]` のように、`Http.get` に許可する数値 IP とポートの組の配列 |
+
+CLI のルートはポリシーファイルの位置が基準です。JS では上表のキーだけを受け付けます。ファイル操作は Linux の `/proc/self/fd` を使い、絶対パス、親ディレクトリ、シンボリックリンクの経由、既存ファイルの上書きを拒否します。テキストは 4 MiB、バイト列は 512 KiB までです。`Http.get` はホストの `fetch` を使い、リダイレクトをたどりません。応答本文は 64 KiB、待ち時間は 10 秒までです。ブラウザ側の接続制限も適用されます。
+
+インポートして使うときは、公開非同期関数の最後にその呼び出しに限った許可を渡します。ルートの基準は Node.js の作業ディレクトリです。インポート時にポリシーを読み込むことはありません。
+
+```js
+import { read } from "./read.mjs";
+console.log(await read("sample.txt", { read_root: "./input" }));
+console.log(await read("sample.txt")); // こちらは Err
+```
+
 ## 対応範囲
 
-整数・`F64`・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`Console`、Shiki の非同期関数への `await` と `Task.join` が使えます。`Task.join` は JavaScript のイベントループ上で動きます。タイムアウトや失敗時の他のタスクの中断には対応していません。
+整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`、`std.http` のデータ操作、`Console`、`await`、`Task.sleep` と `Task.join` が使えます。`Task.join` は JavaScript のイベントループ上で動きます。`Task.timeout` と失敗時の他のタスクの中断には対応していません。
 
-公開関数の引数と戻り値には表の型と同期関数を組み合わせます。ジェネリック関数を公開するには、具体的な型を指定した `pub fn` から呼び出します。テンソル演算、ファイルやネットワークを使うホスト機能、未対応のメソッドなどが含まれていると、ビルド時に `SHK-B001` が表示されます。[実行先の選び方](../build/)も参照してください。
+公開関数の引数と戻り値には表の型と同期関数を組み合わせます。ジェネリック関数を公開するには、具体的な型を指定した `pub fn` から呼び出します。複素数や自動微分、TCP ソケットなど未対応の機能には、ビルド時に位置付きの `SHK-B001` が表示されます。[実行先の選び方](../build/)も参照してください。

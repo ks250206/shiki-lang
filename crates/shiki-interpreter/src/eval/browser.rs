@@ -1,0 +1,369 @@
+//! Only async functions need frames on the Wasm heap. Ordinary calls, methods,
+//! closures, contracts, generators and operations still use the synchronous VM.
+use super::*;
+use crate::portable::{self, Job, Output};
+use std::{future::Future, pin::Pin};
+
+type Suspended<'a, T> = Pin<Box<dyn Future<Output = Result<T, Exit>> + 'a>>;
+
+impl Checked<'_> {
+    /// Run in a browser worker. The caller polls until completion, scheduling
+    /// the requested timer between polls. No external host policy is installed.
+    pub async fn run_playground(&self) -> Fallible<()> {
+        let Some(sig) = self
+            .globals
+            .functions
+            .get("main")
+            .or_else(|| self.globals.functions.get("@::main"))
+        else {
+            return self.run(&mut Output);
+        };
+        if !sig.function.asynchronous || !sig.params.is_empty() {
+            return self.run(&mut Output);
+        }
+        let value = Vm {
+            globals: &self.globals,
+            cells: None,
+            captures: &self.captures,
+            out: &mut Output,
+            depth: 0,
+            console: vec![],
+            handlers: vec![],
+            measures: vec![],
+        }
+        .invoke_async(sig.function, vec![])
+        .await?;
+        check_main_result(sig.function, &sig.result, value)
+    }
+}
+
+impl<'a> Vm<'a> {
+    pub(super) async fn invoke_async(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+        portable::check(f.name.span)?;
+        if self.depth >= 512 {
+            return Err(Diagnostic::new(
+                "SHK-R005",
+                f.name.span,
+                "call depth limit exceeded",
+            ));
+        }
+        let mut env = self.parameters(f, args)?;
+        let value = match self.suspend(&f.body, &mut env).await {
+            Ok(v) | Err(Exit::Return(v)) => v,
+            Err(Exit::Trap(e)) => return Err(e),
+            _ => unreachable!("checked loop control"),
+        };
+        self.postconditions(f, &mut env, &value)?;
+        Ok(value)
+    }
+
+    // Evaluate arguments in the caller before making any group member runnable.
+    // Each child owns its context, including the recursion and decreases limits.
+    fn prepare<'b>(&'b mut self, expr: &'b Expr, env: &'b mut Env) -> Suspended<'b, Job<'a>> {
+        Box::pin(async move {
+            let span = expr.span;
+            let ExprKind::Call(name, args) = &expr.kind else {
+                return Err(Diagnostic::new(
+                    "SHK-B001",
+                    span,
+                    "task handlers require the native interpreter",
+                )
+                .into());
+            };
+            let job: Job<'a> = match name.text.as_str() {
+                "Task.join" | "Task.select" => {
+                    let mut jobs = vec![];
+                    for arg in args {
+                        jobs.push(self.prepare(arg, env).await?);
+                    }
+                    portable::group(jobs, name.text == "Task.select", span)
+                }
+                "Task.timeout" => {
+                    let ms = self.suspend(&args[0], env).await?.integer();
+                    portable::timeout(ms, self.prepare(&args[1], env).await?, span)
+                }
+                "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
+                    portable::clock(&name.text, self.arguments(args, env).await?, span)
+                }
+                _ => {
+                    let Some(sig) = self.globals.functions.get(&name.text) else {
+                        return Err(Diagnostic::new(
+                            "SHK-B001",
+                            name.span,
+                            format!("{} requires the native interpreter", name.text),
+                        )
+                        .into());
+                    };
+                    let f = sig.function;
+                    let args = self.arguments(args, env).await?;
+                    let (globals, captures, depth) = (self.globals, self.captures, self.depth);
+                    let measures = self.measures.clone();
+                    Box::pin(async move {
+                        Vm {
+                            globals,
+                            captures,
+                            depth,
+                            measures,
+                            cells: None,
+                            out: &mut Output,
+                            console: vec![],
+                            handlers: vec![],
+                        }
+                        .invoke_async(f, args)
+                        .await
+                    })
+                }
+            };
+            Ok(job)
+        })
+    }
+
+    async fn arguments(&mut self, args: &[Expr], env: &mut Env) -> Result<Vec<Value>, Exit> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.suspend(arg, env).await?);
+        }
+        Ok(values)
+    }
+
+    async fn async_statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
+        match stmt {
+            Statement::Bind(p, _, value) => {
+                let v = self.suspend(value, env).await?;
+                assert!(matches_pattern(p, &v, env.last_mut().unwrap()));
+            }
+            Statement::Let { name, value, .. } => {
+                let v = self.suspend(value, env).await?;
+                if name.text != "_" {
+                    env.last_mut().unwrap().insert(name.text.clone(), v);
+                }
+            }
+            Statement::Assign(name, index, op, value) => {
+                let index = if let Some(i) = index {
+                    Some((self.suspend(i, env).await?.integer(), i.span))
+                } else {
+                    None
+                };
+                let old = lookup(env, name);
+                let old = if let Some((i, span)) = index {
+                    old.at(i, span)?
+                } else {
+                    old
+                }
+                .clone();
+                let rhs = self.suspend(value, env).await?;
+                let new = if op == "=" {
+                    rhs
+                } else {
+                    old.binary(&op[..1], rhs, name.span)?
+                };
+                let slot = lookup(env, name);
+                if let Some((i, span)) = index {
+                    slot.replace_item(i, new, span)?;
+                } else {
+                    *slot = new;
+                }
+            }
+            Statement::Assert(test) => {
+                if !self.suspend(test, env).await?.truth() {
+                    return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
+                }
+            }
+            Statement::Discard(e) => {
+                self.suspend(e, env).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn async_block(
+        &mut self,
+        stmts: &[Statement],
+        tail: Option<&Expr>,
+        env: &mut Env,
+    ) -> Eval {
+        let base = env.len();
+        env.push(Scope::new());
+        let mut stack = vec![];
+        let mut result = async {
+            for stmt in stmts {
+                if let Some(body) = deferred(stmt) {
+                    stack.push((env.len(), body));
+                    env.push(Scope::new());
+                } else {
+                    self.async_statement(stmt, env).await?;
+                }
+            }
+            if let Some(t) = tail {
+                self.suspend(t, env).await
+            } else {
+                Ok(UNIT)
+            }
+        }
+        .await;
+        for (level, body) in stack.into_iter().rev() {
+            env.truncate(level);
+            let _grace = portable::cleanup();
+            result = cleaned(result, self.suspend(body, env).await.map(|_| ()));
+        }
+        env.truncate(base);
+        result
+    }
+
+    fn suspend<'b>(&'b mut self, expr: &'b Expr, env: &'b mut Env) -> Suspended<'b, Value> {
+        Box::pin(async move {
+            use ExprKind::*;
+            let span = expr.span;
+            portable::check(span)?;
+            Ok(match &expr.kind {
+                Lit(_) | Var(_) | Closure(_) | Break | Continue => self.eval(expr, env)?,
+                Construct(spec, v, csv) => crate::science::construct(
+                    spec.clone(),
+                    self.suspend(v, env).await?,
+                    *csv,
+                    span,
+                )?,
+                Call(name, args) => {
+                    let local = env.iter().rev().find_map(|s| s.get(&name.text)).cloned();
+                    let args = self.arguments(args, env).await?;
+                    self.call(name, local, args, span)?
+                }
+                Apply(f, args) => {
+                    let fun = self.suspend(f, env).await?;
+                    let args = self.arguments(args, env).await?;
+                    self.apply(&fun, args, span)?
+                }
+                Method(base, n, args) => {
+                    let receiver = self.suspend(base, env).await?;
+                    let args = self.arguments(args, env).await?;
+                    self.method(receiver, n, args, span)?
+                }
+                Array(items) => Value::array(self.arguments(items, env).await?, span)?,
+                Index(base, i) => {
+                    let a = self.suspend(base, env).await?;
+                    a.at(self.suspend(i, env).await?.integer(), i.span)?.clone()
+                }
+                Struct(n, fields) | Validated(n, fields) => {
+                    let mut values = BTreeMap::new();
+                    for (name, e) in fields {
+                        values.insert(name.text.clone(), self.suspend(e, env).await?);
+                    }
+                    Value::record(&n.text, values, span)?
+                }
+                Field(base, n) => self.suspend(base, env).await?.field(&n.text),
+                Unary(op, v) if op == "await" => {
+                    let task = self.prepare(v, env).await?;
+                    task.await?
+                }
+                Unary(op, v) => self.suspend(v, env).await?.unary(op, span)?,
+                Binary(op, l, r) => {
+                    let left = self.suspend(l, env).await?;
+                    match op.as_str() {
+                        "&&" if !left.truth() => left,
+                        "||" if left.truth() => left,
+                        "&&" | "||" => self.suspend(r, env).await?,
+                        _ => left.binary(op, self.suspend(r, env).await?, span)?,
+                    }
+                }
+                Block(stmts, tail) => self.async_block(stmts, tail.as_deref(), env).await?,
+                If(cond, yes, no) => {
+                    if self.suspend(cond, env).await?.truth() {
+                        self.suspend(yes, env).await?
+                    } else if let Some(no) = no {
+                        self.suspend(no, env).await?
+                    } else {
+                        UNIT
+                    }
+                }
+                Match(value, arms) => {
+                    let v = self.suspend(value, env).await?;
+                    for arm in arms {
+                        let mut bindings = Scope::new();
+                        if !matches_pattern(&arm.pattern, &v, &mut bindings) {
+                            continue;
+                        }
+                        env.push(bindings);
+                        if let Some(g) = &arm.guard
+                            && !self.suspend(g, env).await?.truth()
+                        {
+                            env.pop();
+                            continue;
+                        }
+                        let result = self.suspend(&arm.body, env).await;
+                        env.pop();
+                        return result;
+                    }
+                    unreachable!("checked match")
+                }
+                While(cond, spec, body) => {
+                    self.contract(&spec.invariants, env, "invariant")?;
+                    while self.suspend(cond, env).await?.truth() {
+                        portable::checkpoint(span).await?;
+                        let old = spec
+                            .decreases
+                            .as_ref()
+                            .map(|m| self.measure(m, env, None))
+                            .transpose()?;
+                        match self.suspend(body, env).await {
+                            Ok(_) | Err(Exit::Continue) => {}
+                            Err(Exit::Break) => break,
+                            Err(exit) => return Err(exit),
+                        }
+                        self.contract(&spec.invariants, env, "invariant")?;
+                        if let Some(m) = &spec.decreases {
+                            self.measure(m, env, old)?;
+                        }
+                    }
+                    UNIT
+                }
+                For(pattern, items, spec, body) => {
+                    let (p, _) = self.suspend(items, env).await?.pipeline();
+                    let mut cursor = generator::Cursor::new(self, &p, span);
+                    let base = env.len();
+                    let result = async {
+                        let mut previous = None;
+                        while let Some(item) = cursor.next(self)? {
+                            portable::checkpoint(span).await?;
+                            let mut bindings = Scope::new();
+                            assert!(matches_pattern(pattern, &item, &mut bindings));
+                            env.push(bindings);
+                            self.contract(&spec.invariants, env, "invariant")?;
+                            if let Some(m) = &spec.decreases {
+                                previous = Some(self.measure(m, env, previous)?);
+                            }
+                            let result = self.suspend(body, env).await;
+                            env.truncate(base);
+                            match result {
+                                Ok(_) | Err(Exit::Continue) => {}
+                                Err(Exit::Break) => break,
+                                Err(exit) => return Err(exit),
+                            }
+                        }
+                        Ok(UNIT)
+                    }
+                    .await;
+                    env.truncate(base);
+                    cleaned(result, cursor.close(self))?
+                }
+                Try(value) => {
+                    let v = self.suspend(value, env).await?;
+                    let Value::Variant(name, fields, _) = &v else {
+                        unreachable!("checked '?'")
+                    };
+                    if matches!(name.as_str(), "Err" | "None") {
+                        return Err(Exit::Return(v));
+                    }
+                    fields[0].clone()
+                }
+                Return(e) => {
+                    let v = if let Some(e) = e {
+                        self.suspend(e, env).await?
+                    } else {
+                        UNIT
+                    };
+                    return Err(Exit::Return(v));
+                }
+            })
+        })
+    }
+}

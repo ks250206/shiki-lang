@@ -1,0 +1,11 @@
+async fn square(n: Int, delay: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(n) }
+  let _ = await Task.sleep(delay)
+  n * n
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let squares = await Task.join(square(4, 20), square(5, 1))
+  println(squares)
+  println(await Task.timeout(5, Task.sleep(100)))
+}
