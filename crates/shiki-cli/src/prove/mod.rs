@@ -89,6 +89,9 @@ fn solve(script: &str, start: Instant, limit: Duration) -> io::Result<Option<Str
         .spawn()?;
     loop {
         if let Some(status) = child.try_wait()? {
+            if start.elapsed() >= limit {
+                return Ok(None);
+            }
             let mut data = String::new();
             fs::File::open(out.path())?
                 .take(1024 * 1024)
@@ -114,7 +117,7 @@ fn unsupported(error: vc::Unsupported) -> Value {
 
 fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     let timeout = || {
-        if q.smt.contains("(_ FloatingPoint 11 53)") {
+        if q.smt.contains("(_ FloatingPoint 11 53)") || q.smt.contains("(_ to_fp 11 53)") {
             json!({"status":"timeout","reason": format!("IEEE 754 verification exceeded {ms} ms. Increase --timeout-ms (for example --timeout-ms {}).",ms.saturating_mul(4).max(1000))})
         } else {
             json!({"status":"timeout"})
@@ -147,7 +150,7 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
         && solve(
             &query,
             start,
-            start.elapsed() + (left / 4).min(Duration::from_millis(500)),
+            budget - left + (left / 4).min(Duration::from_millis(500)),
         )?
         .as_deref()
         .map(str::trim)

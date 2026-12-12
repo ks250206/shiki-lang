@@ -715,6 +715,11 @@ fn quotient_interval_requires_a_finite_positive_divisor_and_keeps_ieee_counterex
     assert_eq!(bad["status"], "disproven", "{bad}");
     assert!(bad["counterexample"].is_object());
     let short = row(&["prove", "--timeout-ms", "0"], soc);
+    let closed = row(
+        &["prove", "--timeout-ms", "0"],
+        "fn f()->Bool\nensures result\n{1.0<2.0}",
+    );
+    assert!(closed["reason"].as_str().unwrap().contains("--timeout-ms"));
     assert_eq!(short["status"], "timeout");
     assert!(short["reason"].as_str().unwrap().contains("--timeout-ms"));
 }
