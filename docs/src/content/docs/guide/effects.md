@@ -1,0 +1,87 @@
+---
+title: 多相エフェクトとハンドラー
+description: コールバックのエフェクトを呼び出し元に伝え、出力を文字列として検査したり、書き込みごとに加工したりします。
+---
+
+## コールバックに合わせてエフェクトを決める
+
+同じ関数を 2 回呼ぶ `twice` を考えます。数値に 1 を足すだけなら純粋に計算できます。途中の値を表示する関数を渡したときは、呼び出し元にも `Console` が必要です。
+
+```shiki
+fn twice[T](f: fn(T) -> T effects { | e }, x: T) -> T effects { | e } {
+  f(f(x))
+}
+
+fn answer() -> Int {
+  twice(fn(n: Int) { n + 1 }, 40)
+}
+
+fn step(n: Int) -> Int effects { Console } {
+  println(n)
+  n + 1
+}
+
+fn main() effects { Console } {
+  assert answer() == twice(step, 40)
+}
+```
+
+```text title="実行結果"
+40
+41
+```
+
+`e` はエフェクトの集合を表す**行変数**です。引数と関数の宣言に同じ変数を書くと、呼び出しごとに `e` が決まります。`answer` では空集合、`twice(step, 40)` では `{ Console }` です。複数の引数に同じ行変数を付けると、それぞれが必要とするエフェクトの和集合になります。
+
+関数自身も出力する場合は `effects { Console | e }` と書きます。これで、純粋な関数を渡しても `Console` が残ります。エフェクトを省いた関数型やクロージャは純粋です。`step` を `fn(Int) -> Int` に代入したり、純粋な `Iterator.map` のコールバックとして渡したりすると `SHK-E001` になります。
+
+## 画面に出さずに出力を検査する
+
+`Console.capture` に引数のない関数を渡すと、その関数の戻り値と出力の組が得られます。関数内から呼んだ別の関数による出力も含まれます。
+
+```shiki
+fn report() -> Int effects { Console } {
+  print("件数 ")
+  println(3)
+  3
+}
+
+fn main() {
+  let (count, text) = Console.capture(report)
+  assert count == 3
+  assert text == "件数 3\n"
+}
+```
+
+`main` の外に出る出力はないので、`Console` の宣言は不要です。`report()` と書くと、引数を評価する段階で実行されてしまいます。ここでは関数そのものを `report` と書いて渡します。1 回の捕捉で保存できる量は UTF-8 で 64 KiB までです。
+
+## 書き込みごとに処理を変える
+
+`Console.handle(body, write)` は `body` の実行中に `print` や `println` が呼ばれるたびに、出力文字列を `write` に渡します。`println` の文字列には末尾の改行も入ります。
+
+```shiki
+fn main() effects { Console } {
+  let body = fn() effects { Console } {
+    println("開始")
+    println("完了")
+    42
+  }
+  let write = fn(text: String) effects { Console } {
+    print("[計測] " + text)
+  }
+  let n = Console.handle(body, write)
+  println(n)
+}
+```
+
+```text title="実行結果"
+[計測] 開始
+[計測] 完了
+42
+```
+
+`write` 自身の出力は、ひとつ外側のハンドラーに届きます。外側にハンドラーがなければ通常の出力先に届くので、この例の `main` には `Console` が必要です。`body` が終了した後の `println(n)` は元の出力先を使います。
+
+捕捉できるのは同期関数の `Console` です。`FileSystem` や `Network` などは呼び出し側に残り、外部操作には引き続きホストの許可が必要です。
+
+[2 つのハンドラーを組み合わせた例](https://github.com/ks250206/shiki-lang/blob/main/examples/effects.shiki)は `shiki run examples/effects.shiki` で実行できます。

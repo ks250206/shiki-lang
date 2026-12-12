@@ -137,7 +137,7 @@ impl Notebook {
             if f.test
                 || !f.params.is_empty()
                 || !f.generics.is_empty()
-                || f.effects.iter().any(|e| e != "Console")
+                || f.effects.labels.iter().any(|e| e != "Console")
                 || !matches!(
                     result,
                     Ty::Int
@@ -229,6 +229,7 @@ impl Notebook {
                     policy: &policy,
                     cells: Some(&values),
                     depth: 0,
+                    console: vec![],
                     measures: vec![],
                     out: &mut out,
                     #[cfg(not(target_family = "wasm"))]

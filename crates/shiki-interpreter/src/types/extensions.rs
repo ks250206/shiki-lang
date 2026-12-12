@@ -70,7 +70,7 @@ impl Ty {
                 check(a)?;
                 check(b)?;
             }
-            Ty::Function(args, ret) => {
+            Ty::Function(args, ret, _) => {
                 args.iter().try_for_each(check)?;
                 check(ret)?;
             }
@@ -204,7 +204,7 @@ impl Globals<'_> {
                         dependencies(t, deps);
                     }
                 }
-                Type::Function(args, result) => {
+                Type::Function(args, result, _) => {
                     for t in args {
                         dependencies(t, deps);
                     }
@@ -269,7 +269,9 @@ impl Globals<'_> {
                 Ty::Shape(_, fields) | Ty::Named(_, fields) => fields.iter().all(child),
                 Ty::Array(t) | Ty::Iterator(t) | Ty::Option(t) | Ty::Set(t) => child(t),
                 Ty::Map(a, b) | Ty::Result(a, b) => child(a) && child(b),
-                Ty::Function(parameters, result) => child(result) && parameters.iter().all(child),
+                Ty::Function(parameters, result, _) => {
+                    child(result) && parameters.iter().all(child)
+                }
                 _ => true,
             }
         }

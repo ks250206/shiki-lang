@@ -92,7 +92,7 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
                 output: tuple(false),
             }
         }
-        Ty::Function(parts, result) => {
+        Ty::Function(parts, result, row) if row.is_empty() => {
             let args = parts
                 .iter()
                 .map(|t| binding(t, span))
@@ -136,7 +136,7 @@ pub(super) fn export(
             "main must take no arguments",
         ));
     }
-    let Some(Ty::Function(parts, result)) = checked.type_at(span) else {
+    let Some(Ty::Function(parts, result, _)) = checked.type_at(span) else {
         return Err(unsupported(span, "missing export signature"));
     };
     let args = parts

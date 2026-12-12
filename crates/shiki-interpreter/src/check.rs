@@ -1,3 +1,4 @@
+mod effects;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -211,7 +212,11 @@ fn infer_program<'a>(
         let f = sig.function;
         types.insert(
             f.name.span,
-            Ty::Function(sig.params.clone(), Box::new(sig.result.clone())),
+            Ty::Function(
+                sig.params.clone(),
+                Box::new(sig.result.clone()),
+                f.effects.clone(),
+            ),
         );
         definitions.insert(f.name.span, f.name.span);
         let mut body = |recovery: &Recovery, holes: &mut Vec<Hole>| -> Fallible<()> {
@@ -230,7 +235,7 @@ fn infer_program<'a>(
                 codecs: vec![],
                 keys: vec![],
                 holes: vec![],
-                effects: &f.effects,
+                effects: f.effects.clone(),
                 asynchronous: f.asynchronous,
                 generator_or_defer: &mut generator_or_defer,
                 deferred: false,
@@ -406,7 +411,7 @@ struct Checker<'a> {
     codecs: Vec<(Span, Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
-    effects: &'a Effects,
+    effects: EffectRow,
     asynchronous: bool,
     generator_or_defer: &'a mut Option<Span>,
     deferred: bool,
@@ -633,7 +638,7 @@ impl Checker<'_> {
     }
 
     fn require(&self, effect: &str, span: Span) -> Fallible<()> {
-        if self.contract || !self.closures.is_empty() || !self.effects.contains(effect) {
+        if self.contract || !self.effects.labels.contains(effect) {
             return Err(Diagnostic::new(
                 "SHK-E001",
                 span,
@@ -690,12 +695,9 @@ impl Checker<'_> {
             if !sig.function.asynchronous {
                 return Err(expected());
             }
-            for effect in &sig.function.effects {
-                self.require(effect, n.span)?;
-            }
             self.definitions.insert(n.span, sig.function.name.span);
             let ty = self.instantiate_call(n, sig)?;
-            return self.apply(n, ty, args);
+            return self.apply_declared(n, ty, args);
         }
         if !n.type_args.is_empty() {
             return Err(Diagnostic::new(
@@ -792,7 +794,7 @@ impl Checker<'_> {
             "Https.get" => ("Network", vec![Str, Str, Str], Str),
             "Http.serve_once" => (
                 "Network",
-                vec![Str, Ty::Function(vec![Str, Str, Str], Box::new(Str))],
+                vec![Str, Ty::pure_fn(vec![Str, Str, Str], Box::new(Str))],
                 Ty::Unit,
             ),
             "Tcp.connect" => ("Network", vec![Str], Ty::Resource("TcpStream")),
@@ -820,7 +822,7 @@ impl Checker<'_> {
             _ => return Err(expected()),
         };
         self.require(effect, n.span)?;
-        self.apply(n, Ty::Function(params, Box::new(fallible(result))), args)
+        self.apply(n, Ty::pure_fn(params, Box::new(fallible(result))), args)
     }
 
     fn instantiate_call(&mut self, name: &Callee, sig: &Signature<'_>) -> Fallible<Ty> {
@@ -858,11 +860,14 @@ impl Checker<'_> {
         if let Some((ty, _)) = local {
             return self.apply(name, ty, args);
         }
+        if matches!(name.text.as_str(), "Console.capture" | "Console.handle") {
+            return self.console_handler(name, args);
+        }
         if let Some((params, output)) = crate::standard::signature(&name.text) {
             self.runtime
                 .insert(crate::standard::runtime(&name.text).unwrap());
             let result = Ty::Result(Box::new(output), Box::new(Ty::String));
-            return self.apply(name, Ty::Function(params, Box::new(result)), args);
+            return self.apply(name, Ty::pure_fn(params, Box::new(result)), args);
         }
         let structured = crate::standard::is_format(&name.text);
         if structured
@@ -918,17 +923,12 @@ impl Checker<'_> {
         if print {
             self.require("Console", name.span)?;
         }
-        if let Some(sig) = sig {
-            if sig.function.asynchronous {
-                return Err(Diagnostic::new(
-                    "SHK-E002",
-                    name.span,
-                    "consume async calls directly with await or a scoped task operation",
-                ));
-            }
-            for effect in &sig.function.effects {
-                self.require(effect, name.span)?;
-            }
+        if sig.is_some_and(|sig| sig.function.asynchronous) {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                name.span,
+                "consume async calls directly with await or a scoped task operation",
+            ));
         }
         if print {
             arity(name, 1, args.len())?;
@@ -944,28 +944,9 @@ impl Checker<'_> {
         } else {
             let (result, params) = self.globals.constructor(name, &mut self.inf, args.len())?;
             self.globals.check_constructor(&result, name.span)?;
-            Ty::Function(params, Box::new(result))
+            Ty::pure_fn(params, Box::new(result))
         };
-        self.apply(name, ty, args)
-    }
-
-    fn apply(&mut self, name: &Name, ty: Ty, args: &[Expr]) -> Fallible<Ty> {
-        let Ty::Function(params, result) = ty else {
-            return Err(Diagnostic::new(
-                "SHK-T001",
-                name.span,
-                format!("{ty} is not callable"),
-            ));
-        };
-        arity(name, params.len(), args.len())?;
-        let mut diverges = false;
-        for (arg, param) in args.iter().zip(params) {
-            diverges |= self.expect(arg, &param)? == Ty::Never;
-        }
-        self.inf.solve_items(self.globals)?;
-        let result = self.inf.resolve(&result);
-        result.check_shapes(name.span)?;
-        Ok(if diverges { Ty::Never } else { result })
+        self.apply_declared(name, ty, args)
     }
 
     fn field_type(&self, owner: &Ty, field: &Name) -> Fallible<Ty> {
@@ -987,7 +968,7 @@ impl Checker<'_> {
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
-        use Ty::{Array, Function, Int};
+        use Ty::{Array, Int};
         let ty = self.expr(base)?;
         let method = match &ty {
             Ty::Named(record, _) => {
@@ -1007,13 +988,13 @@ impl Checker<'_> {
                     self.definitions.insert(name.span, sig.function.name.span);
                     // Instantiate the impl once per call and constrain all of
                     // its parameters by the receiver, including phantom types.
-                    let Ty::Function(mut params, result) =
+                    let Ty::Function(mut params, result, row) =
                         sig.instantiate(&mut self.inf, name.span, &[])
                     else {
                         unreachable!()
                     };
                     self.inf.unify(&params.remove(0), &ty, base.span)?;
-                    Some((Ty::Function(params, result), &sig.function.effects))
+                    Some(Ty::Function(params, result, row))
                 } else {
                     None
                 }
@@ -1032,15 +1013,12 @@ impl Checker<'_> {
                         format!("ambiguous method '{}' in trait bounds", name.text),
                     ));
                 }
-                first.map(|req| (req.for_receiver(&ty, None), &req.effects))
+                first.map(|req| req.for_receiver(&ty, None))
             }
             _ => None,
         };
-        if let Some((signature, effects)) = method {
-            for effect in effects {
-                self.require(effect, name.span)?;
-            }
-            return self.apply(name, signature, args);
+        if let Some(signature) = method {
+            return self.apply_declared(name, signature, args);
         }
         // A dotted call on a record applies the value stored in the field.
         if let Ty::Named(record, _) = &ty
@@ -1125,10 +1103,18 @@ impl Checker<'_> {
                 return self.apply(name, signature, args);
             }
         };
-        self.apply(name, Function(params, Box::new(result)), args)
+        self.apply(name, Ty::pure_fn(params, Box::new(result)), args)
     }
 
     fn closure(&mut self, span: Span, c: &Closure) -> Fallible<Ty> {
+        // A closure may forward the enclosing variable, never bind a new one.
+        if c.effects.tail.is_some() && c.effects.tail != self.effects.tail {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                span,
+                "closure uses an unbound effect row",
+            ));
+        }
         self.closures.push((span, self.locals.len()));
         self.locals.push(HashMap::new());
         let mut names = HashSet::new();
@@ -1148,7 +1134,11 @@ impl Checker<'_> {
         let contract = std::mem::replace(&mut self.contract, false);
         let outer_loop = std::mem::take(&mut self.in_loop);
         let deferred = std::mem::take(&mut self.deferred);
+        let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
+        let outer_async = std::mem::take(&mut self.asynchronous);
         self.expect(&c.body, &expected)?;
+        self.asynchronous = outer_async;
+        self.effects = outer_effects;
         self.deferred = deferred;
         self.in_loop = outer_loop;
         self.result = result;
@@ -1156,7 +1146,11 @@ impl Checker<'_> {
         self.contract = contract;
         self.locals.pop();
         self.closures.pop();
-        Ok(Ty::Function(params, Box::new(self.inf.resolve(&expected))))
+        Ok(Ty::Function(
+            params,
+            Box::new(self.inf.resolve(&expected)),
+            c.effects.clone(),
+        ))
     }
 
     fn pattern(&mut self, pat: &Pattern, ty: &Ty, names: &mut HashSet<String>) -> Fallible<()> {
@@ -1304,11 +1298,11 @@ impl Checker<'_> {
             Var(n) => match self.lookup(n)? {
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
-                    if !sig.function.effects.is_empty() {
+                    if sig.function.asynchronous || sig.function.effects.tail.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-E001",
                             n.span,
-                            "expected a pure function, found an effectful function",
+                            "async and effect-polymorphic functions require direct calls",
                         ));
                     }
                     self.definitions.insert(n.span, sig.function.name.span);

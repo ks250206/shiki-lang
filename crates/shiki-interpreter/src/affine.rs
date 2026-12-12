@@ -54,7 +54,7 @@ impl Globals<'_> {
                             child(arg, next);
                         }
                     }
-                    Ty::Function(args, result) => {
+                    Ty::Function(args, result, _) => {
                         for arg in args.iter().chain([result.as_ref()]) {
                             child(arg, Context::Move);
                         }
@@ -174,7 +174,7 @@ impl Globals<'_> {
             }
             Ty::Named(_, args) => args.iter().try_for_each(reusable),
             Ty::Array(t) | Ty::Iterator(t) | Ty::Set(t) | Ty::Map(_, t) => reusable(t),
-            Ty::Function(params, r) => {
+            Ty::Function(params, r, _) => {
                 for p in params {
                     self.storage(p, span)?;
                 }

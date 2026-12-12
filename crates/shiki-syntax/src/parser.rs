@@ -235,7 +235,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 let mut f = parsed?;
                 f.asynchronous = asynchronous;
                 f.generator = generator;
-                if asynchronous && !f.effects.contains("Async") {
+                if asynchronous && !f.effects.labels.contains("Async") {
                     return Err(Diagnostic::new(
                         "SHK-E001",
                         f.name.span,
@@ -469,6 +469,14 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
         structs,
         enums,
     })
+}
+
+#[derive(PartialEq)]
+enum TypePosition {
+    Value,
+    Callback,
+    // An effect clause after a bare function result belongs to its owner.
+    Result,
 }
 
 struct Parser<'a> {
@@ -954,6 +962,10 @@ impl<'a> Parser<'a> {
     }
 
     fn ty(&mut self) -> Fallible<Type> {
+        self.type_at(TypePosition::Value)
+    }
+
+    fn type_at(&mut self, position: TypePosition) -> Fallible<Type> {
         self.nl();
         let mark = self.mark();
         let start = self.token().span.start;
@@ -1007,7 +1019,13 @@ impl<'a> Parser<'a> {
             let ty = self.nested(|p| {
                 let params = p.list(")", Self::ty)?;
                 p.expect("->")?;
-                Ok(Type::Function(params, Box::new(p.ty()?)))
+                let result = p.type_at(TypePosition::Result)?;
+                let row = if position == TypePosition::Result {
+                    EffectRow::default()
+                } else {
+                    p.effect_row(position == TypePosition::Callback)?
+                };
+                Ok(Type::Function(params, Box::new(result), row))
             })?;
             self.finish(mark, "FunctionType")?;
             return Ok(ty);
@@ -1044,28 +1062,79 @@ impl<'a> Parser<'a> {
         self.expect(":")?;
         Ok((name, self.ty()?))
     }
+    fn effect_row(&mut self, allow_tail: bool) -> Fallible<EffectRow> {
+        self.nl_before("effects");
+        let mut row = EffectRow::default();
+        if !self.eat("effects") {
+            return Ok(row);
+        }
+        self.open_block()?;
+        while !self.eat("}") {
+            if self.eat("|") {
+                self.nl();
+                let tail = self.name()?;
+                if !allow_tail || EFFECTS.contains(&tail.text.as_str()) {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        tail.span,
+                        "expected a fresh effect row variable on a callback or its declaration",
+                    ));
+                }
+                row.tail = Some(tail.text);
+                self.nl();
+                self.expect("}")?;
+                break;
+            }
+            let effect = self.name()?;
+            if !EFFECTS.contains(&effect.text.as_str()) || !row.labels.insert(effect.text) {
+                return Err(Diagnostic::new(
+                    "SHK-E001",
+                    effect.span,
+                    "unsupported or duplicate effect",
+                ));
+            }
+            if !self.separators() && !self.at("}") && !self.at("|") {
+                return self.error("expected effect separator, '|' or '}'");
+            }
+        }
+        Ok(row)
+    }
+
     fn prototype(&mut self, name: Name) -> Fallible<Prototype> {
         self.expect("(")?;
-        let params = self.list(")", Self::parameter)?;
+        let params = self.list(")", |p| {
+            let name = p.name()?;
+            p.expect(":")?;
+            Ok((name, p.type_at(TypePosition::Callback)?))
+        })?;
         self.nl_before("->");
         let result = if self.eat("->") {
-            Some(self.ty()?)
+            Some(self.type_at(TypePosition::Result)?)
         } else {
             None
         };
-        self.nl_before("effects");
-        let mut effects = Effects::new();
-        if self.eat("effects") {
-            self.open_block()?;
-            for effect in self.members(Self::name)? {
-                if !EFFECTS.contains(&effect.text.as_str()) || !effects.insert(effect.text) {
+        let effects = self.effect_row(true)?;
+        let mut bound = false;
+        for (param, ty) in &params {
+            if let Type::Function(_, _, row) = ty
+                && let Some(tail) = &row.tail
+            {
+                if effects.tail.as_ref() != Some(tail) {
                     return Err(Diagnostic::new(
                         "SHK-E001",
-                        effect.span,
-                        "unsupported or duplicate effect",
+                        param.span,
+                        format!("callback row '| {tail}' must match the function effect row"),
                     ));
                 }
+                bound = true;
             }
+        }
+        if effects.tail.is_some() && !bound {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                name.span,
+                "unbound effect row: expected a matching callback parameter",
+            ));
         }
         Ok(Prototype {
             name,
@@ -1312,16 +1381,18 @@ impl<'a> Parser<'a> {
                 self.expect("(")?;
                 let params = self.list(")", Self::parameter)?;
                 let result = if self.eat("->") {
-                    Some(self.ty()?)
+                    Some(self.type_at(TypePosition::Result)?)
                 } else {
                     None
                 };
+                let effects = self.effect_row(true)?;
                 let base = self.locals.len();
                 self.locals
                     .extend(params.iter().map(|(n, _)| n.text.clone()));
                 let body = self.block()?;
                 self.locals.truncate(base);
                 Closure(std::sync::Arc::new(super::Closure {
+                    effects,
                     params,
                     result,
                     body,
@@ -1683,6 +1754,9 @@ impl<'a> Parser<'a> {
                         | "Interval"
                 )
                 && self.next_text().starts_with(char::is_lowercase)
+                || name.text == "Console"
+                    && !self.locals.contains(&name.text)
+                    && matches!(self.next_text(), "capture" | "handle")
                 || matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")
@@ -1853,7 +1927,7 @@ fn checked_record(
         test: false,
         asynchronous: false,
         generator: false,
-        effects: Effects::new(),
+        effects: EffectRow::default(),
         generics: generics.to_vec(),
         bounds: vec![],
         requires: vec![],
@@ -1889,7 +1963,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         result: Some(result),
         body,
         test: false,
-        effects: Effects::new(),
+        effects: EffectRow::default(),
         asynchronous: false,
         generator: false,
         generics: vec![],

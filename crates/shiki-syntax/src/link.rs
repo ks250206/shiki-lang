@@ -272,7 +272,7 @@ impl Scope<'_> {
                 self.resolve(n, "type")?;
                 args
             }
-            Type::Function(args, r) => {
+            Type::Function(args, r, _) => {
                 self.ty(r)?;
                 args
             }

@@ -18,8 +18,23 @@ function begin(ctx, fn, value, span) {
   ctx.fn = fn;
 }
 function echo(ctx, value, newline, span) {
-  try { ctx.emit(display(value) + (newline ? "\n" : "")); }
-  catch (e) { fail(span, "SHK-R006", e.message); }
+  try { ctx.emit(display(value) + (newline ? "\n" : ""), ctx, span); }
+  catch (e) {
+    if (e.code?.startsWith?.("SHK-")) throw e;
+    fail(span, "SHK-R006", e.message);
+  }
+}
+function withConsole(ctx, span, body, handler) {
+  let output = "", bytes = 0;
+  const emit = handler
+    ? (text, from, site) => invoke({ ...from, emit: ctx.emit }, handler, site, text)
+    : (text, from, site) => {
+        bytes += new TextEncoder().encode(text).length;
+        if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
+        output += text;
+      };
+  const result = invoke({ ...ctx, emit }, body, span);
+  return handler ? result : variant("@tuple", [result, output], span);
 }
 let writeOutput = text => {
   if (typeof process !== "undefined" && process.stdout?.write) process.stdout.write(text);

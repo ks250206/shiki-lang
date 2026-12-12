@@ -1,6 +1,6 @@
 use crate::{
     Checked,
-    operations::Operations,
+    operations::{Console, Operations},
     types::{Globals, tag},
     value::Value,
 };
@@ -166,6 +166,7 @@ impl Checked<'_> {
             #[cfg(not(target_family = "wasm"))]
             policy,
             depth: 0,
+            console: vec![],
             measures: vec![],
         }
         .invoke(sig.function, vec![])?;
@@ -196,6 +197,7 @@ impl Checked<'_> {
                 #[cfg(not(target_family = "wasm"))]
                 policy: &crate::Policy::default(),
                 depth: 0,
+                console: vec![],
                 measures: vec![],
             }
             .invoke(f, vec![])?;
@@ -216,6 +218,7 @@ struct Vm<'a> {
     out: &'a mut dyn Write,
     depth: usize,
     measures: Vec<(Span, i64)>,
+    console: Vec<Console>,
 }
 
 impl Vm<'_> {
@@ -638,7 +641,18 @@ impl Vm<'_> {
                     id if self.globals.complex_constructor(id) => crate::science::complex(&args),
                     "Map.new" => Value::Map(Default::default(), 1),
                     "Set.new" => Value::Set(Default::default()),
+                    "Console.capture" | "Console.handle" => {
+                        self.console.push(Console::new(&args));
+                        let result = self.apply(&args[0], vec![], span);
+                        let frame = self.console.pop().unwrap();
+                        frame.finish(result?, span)?
+                    }
                     "print" | "println" => {
+                        if let Some(mut frame) = self.console.pop() {
+                            let result = frame.write(self, &args[0], n.text == "println", span);
+                            self.console.push(frame);
+                            return result;
+                        }
                         let end = if n.text == "println" { "\n" } else { "" };
                         write!(self.out, "{}{end}", args[0])
                             .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
@@ -878,6 +892,7 @@ impl Session {
             captures: &checked.captures,
             out,
             depth: 0,
+            console: vec![],
             measures: vec![],
         };
         let new = &stmts[start..];

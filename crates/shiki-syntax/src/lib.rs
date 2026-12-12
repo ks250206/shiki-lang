@@ -185,12 +185,48 @@ pub struct Impl {
 
 pub type Effects = std::collections::BTreeSet<String>;
 
+/// A tail is bound by the direct callback parameters of a declaration.
+/// Keep it separate from concrete labels used in package permission reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectRow {
+    pub labels: Effects,
+    pub tail: Option<String>,
+}
+
+impl EffectRow {
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.tail.is_none()
+    }
+}
+
+impl std::fmt::Display for EffectRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            return Ok(());
+        }
+        write!(f, " effects {{ ")?;
+        for (index, label) in self.labels.iter().enumerate() {
+            if index != 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{label}")?;
+        }
+        if let Some(name) = &self.tail {
+            if !self.labels.is_empty() {
+                write!(f, " ")?;
+            }
+            write!(f, "| {name}")?;
+        }
+        write!(f, " }}")
+    }
+}
+
 #[derive(Debug)]
 pub struct Prototype {
     pub name: Name,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
-    pub effects: Effects,
+    pub effects: EffectRow,
 }
 
 #[derive(Debug, Clone)]
@@ -200,7 +236,7 @@ pub enum Type {
     Projection(Name),
     Numeric(Numeric),
     Named(Name, Vec<Type>),
-    Function(Vec<Type>, Box<Type>),
+    Function(Vec<Type>, Box<Type>, EffectRow),
 }
 
 impl Type {
@@ -215,6 +251,7 @@ impl Type {
 
 #[derive(Debug)]
 pub struct Closure {
+    pub effects: EffectRow,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub body: Expr,
@@ -246,7 +283,7 @@ pub struct Function {
     pub bounds: Vec<(Name, Name)>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
-    pub effects: Effects,
+    pub effects: EffectRow,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub decreases: Option<Expr>,

@@ -1,7 +1,7 @@
 //! Portable receiver methods. Type checking and compatibility snapshots use
 //! the same signature resolver. Inference creates a fresh U for each map/fold.
 use crate::Ty;
-use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
+use Ty::{Array, Bool, Int, Iterator, Map, Set};
 use shiki_syntax::{Dtype, Numeric, Width};
 
 pub const METHODS: &[&str] = &[
@@ -155,7 +155,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             let result = linear_system(&a, name, &b).unwrap();
             api.insert(
                 format!("{a}.{name}"),
-                Function(vec![b], Box::new(result)).to_string(),
+                Ty::pure_fn(vec![b], Box::new(result)).to_string(),
             );
         }
     }
@@ -251,7 +251,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 Ty::F64 | Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..)
             ) || matches!(ty, Array(t) if **t == Ty::F64) =>
         {
-            let loss = Function(vec![ty.clone()], Box::new(Ty::F64));
+            let loss = Ty::pure_fn(vec![ty.clone()], Box::new(Ty::F64));
             let result = if name != "value_and_grad" {
                 ty.clone()
             } else {
@@ -298,7 +298,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Result(t, e), "map_err") => {
             let error = Box::new(fresh("U"));
             (
-                vec![Function(vec![*e.clone()], error.clone())],
+                vec![Ty::pure_fn(vec![*e.clone()], error.clone())],
                 Ty::Result(t.clone(), error),
             )
         }
@@ -360,11 +360,11 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Iterator(t), "collect") => (vec![], Array(t.clone())),
         (Iterator(t), "map") => {
             let u = Box::new(fresh("U"));
-            (vec![Function(vec![*t.clone()], u.clone())], Iterator(u))
+            (vec![Ty::pure_fn(vec![*t.clone()], u.clone())], Iterator(u))
         }
         (Iterator(t), "filter_map" | "find_map") => {
             let u = Box::new(fresh("U"));
-            let callback = Function(vec![*t.clone()], Box::new(Ty::Option(u.clone())));
+            let callback = Ty::pure_fn(vec![*t.clone()], Box::new(Ty::Option(u.clone())));
             (
                 vec![callback],
                 if name == "find_map" {
@@ -380,12 +380,12 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 "position" => Ty::Option(Box::new(Int)),
                 _ => Bool,
             };
-            (vec![Function(vec![*t.clone()], Box::new(Bool))], result)
+            (vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))], result)
         }
         (Iterator(t), "first" | "last") => (vec![], Ty::Option(t.clone())),
         (Iterator(_), "count") => (vec![], Int),
         (Iterator(t), "reduce") => (
-            vec![Function(vec![*t.clone(), *t.clone()], t.clone())],
+            vec![Ty::pure_fn(vec![*t.clone(), *t.clone()], t.clone())],
             Ty::Option(t.clone()),
         ),
         (Iterator(t), "try_fold") => {
@@ -394,26 +394,27 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             (
                 vec![
                     acc.clone(),
-                    Function(vec![acc, *t.clone()], Box::new(result.clone())),
+                    Ty::pure_fn(vec![acc, *t.clone()], Box::new(result.clone())),
                 ],
                 result,
             )
         }
-        (Iterator(t), "filter" | "skip_while" | "take_while") => {
-            (vec![Function(vec![*t.clone()], Box::new(Bool))], ty.clone())
-        }
+        (Iterator(t), "filter" | "skip_while" | "take_while") => (
+            vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))],
+            ty.clone(),
+        ),
         (Iterator(_), "take" | "skip") => (vec![Int], ty.clone()),
         (Iterator(t), "fold") => {
             let acc = fresh("U");
             (
                 vec![
                     acc.clone(),
-                    Function(vec![acc.clone(), *t.clone()], Box::new(acc.clone())),
+                    Ty::pure_fn(vec![acc.clone(), *t.clone()], Box::new(acc.clone())),
                 ],
                 acc,
             )
         }
         _ => return None,
     };
-    Some(Function(params, Box::new(result)))
+    Some(Ty::pure_fn(params, Box::new(result)))
 }

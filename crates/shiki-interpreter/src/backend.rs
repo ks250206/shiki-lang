@@ -379,7 +379,8 @@ impl Lower<'_> {
                     _ if let Some(runtime) = crate::standard::runtime(id) => {
                         format!("must(standard::{runtime}::call({id:?},&{args},{s:?}))")
                     }
-                    "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
+                    "Console.capture" | "Console.handle" => format!("with_console({args},d,{s:?})"),
+                    "print" | "println" => format!("echo({args},{},d,{s:?})", id == "println"),
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }

@@ -187,6 +187,7 @@ impl Vm<'_> {
                 captures,
                 policy,
                 depth,
+                console: vec![],
                 measures: measures.clone(),
                 control: control.clone(),
                 cells: None,

@@ -195,7 +195,7 @@ fn help(
     index: usize,
     method: bool,
 ) -> Option<Value> {
-    let Ty::Function(params, ret) = checked.type_at(f.name.span)? else {
+    let Ty::Function(params, ret, _) = checked.type_at(f.name.span)? else {
         return None;
     };
     let head = source
@@ -210,13 +210,7 @@ fn help(
         .skip(usize::from(method))
         .map(|((n, _), ty)| format!("{}: {ty}", n.text))
         .collect();
-    let mut label = format!("{head}({}) -> {ret}", labels.join(", "));
-    if !f.effects.is_empty() {
-        label.push_str(&format!(
-            " effects {{ {} }}",
-            f.effects.iter().cloned().collect::<Vec<_>>().join(", ")
-        ));
-    }
+    let label = format!("{head}({}) -> {ret}{}", labels.join(", "), f.effects);
     let parameters = labels
         .iter()
         .map(|label| json!({"label":label}))

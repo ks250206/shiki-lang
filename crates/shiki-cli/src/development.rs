@@ -289,7 +289,7 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
                     .join("\n")
             );
         }
-        items.push(json!({"name":name,"signature":signature,"type":ty,"effects":f.effects,"documentation":comments.join("\n"),
+        items.push(json!({"name":name,"signature":signature,"type":ty,"effects":f.effects.labels, "effectRow": f.effects.tail,"documentation":comments.join("\n"),
              "requires":f.requires.iter().map(expr).collect::<Vec<_>>(),"ensures":f.ensures.iter().map(expr).collect::<Vec<_>>(),
              "decreases":f.decreases.as_ref().map(expr),"status":"typed"}));
     }
