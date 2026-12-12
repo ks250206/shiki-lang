@@ -55,7 +55,7 @@ impl Globals<'_> {
                 // host handles stay local until audited for cross-thread use.
                 Ty::Resource(
                     "Channel" | "Atomic" | "Semaphore" | "Mutex" | "TcpStream" | "AiStream"
-                    | "HttpClient" | "HttpServer" | "HttpExchange",
+                    | "HttpClient" | "HttpServer" | "HttpExchange" | "WebSocket",
                 ) => {}
                 Ty::Resource(_) => return false,
                 Ty::Param(_)

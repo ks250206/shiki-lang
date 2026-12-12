@@ -740,6 +740,7 @@ impl<'a> Globals<'a> {
                     "HttpClient",
                     "HttpServer",
                     "HttpExchange",
+                    "WebSocket",
                     "GcHeap",
                     "GcRoot",
                     "GcWeak",

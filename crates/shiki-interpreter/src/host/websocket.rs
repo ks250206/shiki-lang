@@ -1,0 +1,297 @@
+//! A live WebSocket owns its reactor, TLS state and partially read frames.
+//! Nothing runs between guest operations. Dropping the last alias releases
+//! the socket and its quota slot even without an explicit close.
+use super::{Control, Error, LIMIT, Policy, Result, Value, array, string, sync::handle, text};
+use futures_util::{SinkExt, StreamExt};
+use shiki_syntax::{Literal, Span, TUPLE};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+    runtime::Runtime,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+};
+use tokio_tungstenite::{
+    WebSocketStream, accept_hdr_async_with_config, client_async_with_config,
+    tungstenite::{
+        Message,
+        handshake::server::{ErrorResponse, Request, Response},
+        http::StatusCode,
+        protocol::WebSocketConfig,
+    },
+};
+
+trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+type Socket = WebSocketStream<Box<dyn Transport>>;
+
+fn config() -> Option<WebSocketConfig> {
+    Some(
+        WebSocketConfig::default()
+            .read_buffer_size(8192)
+            .write_buffer_size(0)
+            .max_write_buffer_size(2 * LIMIT)
+            .max_message_size(Some(LIMIT))
+            .max_frame_size(Some(LIMIT)),
+    )
+}
+
+fn validate_path(path: &str) -> Result<()> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.len() > LIMIT
+        || path.contains(['#', '\\'])
+        || !path.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("invalid WebSocket path".into());
+    }
+    Ok(())
+}
+
+async fn connect(stream: Box<dyn Transport>, uri: String) -> Result<Socket> {
+    let (socket, _) = client_async_with_config(uri, stream, config()).await?;
+    Ok(socket)
+}
+
+async fn accept(stream: Box<dyn Transport>, path: &str) -> Result<Socket> {
+    let check = |request: &Request, response: Response| {
+        let uri = request.uri();
+        if uri.authority().is_some() || uri.path_and_query().map(|p| p.as_str()) != Some(path) {
+            let mut error = ErrorResponse::new(None);
+            *error.status_mut() = StatusCode::NOT_FOUND;
+            return Err(error);
+        }
+        Ok(response)
+    };
+    Ok(accept_hdr_async_with_config(stream, check, config()).await?)
+}
+
+// The protocol implementation reassembles fragments, validates text and
+// queues automatic control replies. Flush them before awaiting more data.
+async fn receive(socket: &mut Socket) -> Result<Option<Message>> {
+    loop {
+        match socket.next().await.transpose()? {
+            Some(Message::Ping(_)) => socket.flush().await?,
+            Some(Message::Pong(_)) => (),
+            Some(Message::Close(_)) | None => {
+                let _ = socket.flush().await;
+                return Ok(None);
+            }
+            Some(message) => return Ok(Some(message)),
+        }
+        // Keep the host deadline observable even with buffered control frames.
+        tokio::task::yield_now().await;
+    }
+}
+
+pub(super) async fn exchange(
+    stream: TcpStream,
+    addr: SocketAddr,
+    path: &str,
+    data: &str,
+) -> Result<Value> {
+    if !path.starts_with('/') || data.len() > LIMIT {
+        return Err("invalid WS input".into());
+    }
+    let mut socket = connect(Box::new(stream), format!("ws://{addr}{path}")).await?;
+    socket.send(Message::text(data.to_owned())).await?;
+    if let Some(Message::Text(text)) = receive(&mut socket).await? {
+        let _ = socket.close(None).await;
+        return Ok(string(text.to_string()));
+    }
+    Err("expected WebSocket text".into())
+}
+
+struct Session {
+    socket: Socket,
+    runtime: Runtime,
+    _slot: OwnedSemaphorePermit,
+}
+
+struct Connection {
+    state: Mutex<Option<Session>>,
+    cancel: Notify,
+}
+
+impl Policy {
+    pub(super) fn websocket_op(&self, ctrl: &Control, op: &str, args: &[Value]) -> Result<Value> {
+        if matches!(
+            op,
+            "WebSocket.connect"
+                | "WebSocket.connect_tls"
+                | "WebSocket.accept"
+                | "WebSocket.accept_tls"
+        ) {
+            let slot = self
+                .websocket_slots
+                .get_or_init(|| Arc::new(Semaphore::new(crate::check::MAX_TASKS)))
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| "WebSocket connection limit exceeded")?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let socket = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+                    opened = self.open_websocket(op, args) => opened,
+                }
+            })?;
+            return Ok(Value::Handle(
+                "WebSocket",
+                Arc::new(Connection {
+                    state: Mutex::new(Some(Session {
+                        socket,
+                        runtime,
+                        _slot: slot,
+                    })),
+                    cancel: Notify::new(),
+                }),
+            ));
+        }
+        let connection = handle::<Connection>(&args[0]);
+        match op {
+            "WebSocket.close" => connection.close(ctrl),
+            "WebSocket.send_text" => {
+                let data = text(&args[1]);
+                if data.len() > LIMIT {
+                    return Err("WebSocket text exceeds 64 KiB".into());
+                }
+                connection.io(ctrl, op, Some(Message::text(data.to_owned())))
+            }
+            "WebSocket.send_binary" => {
+                if array(&args[1]).len() > LIMIT {
+                    return Err("WebSocket payload exceeds 64 KiB".into());
+                }
+                let data = crate::standard::bytes(&args[1])?;
+                connection.io(ctrl, op, Some(Message::binary(data)))
+            }
+            _ => connection.io(ctrl, op, None),
+        }
+    }
+
+    async fn open_websocket(&self, op: &str, args: &[Value]) -> Result<Socket> {
+        let denied = || -> Error { format!("permission denied: {op}").into() };
+        let tls_client = op == "WebSocket.connect_tls";
+        let offset = usize::from(tls_client);
+        let addr = text(&args[offset]).parse::<SocketAddr>()?;
+        let path = text(&args[offset + 1]);
+        validate_path(path)?;
+        if matches!(op, "WebSocket.accept" | "WebSocket.accept_tls") {
+            let secure = op == "WebSocket.accept_tls";
+            if !addr.ip().is_loopback()
+                || addr.port() == 0
+                || !self.listen.contains(&addr)
+                || secure && !self.tls_listener_allowed(addr)
+            {
+                return Err(denied());
+            }
+            let listener = TcpListener::bind(addr).await?;
+            let (socket, peer) = listener.accept().await?;
+            drop(listener);
+            if !peer.ip().is_loopback() {
+                return Err(denied());
+            }
+            let stream: Box<dyn Transport> = if secure {
+                Box::new(self.tls_accept(addr, socket).await?)
+            } else {
+                Box::new(socket)
+            };
+            return accept(stream, path).await;
+        }
+        if addr.port() == 0 || !self.network.contains(&addr) {
+            return Err(denied());
+        }
+        if tls_client {
+            let host = text(&args[0]);
+            let stream = self.tls_connect(host, addr).await?;
+            let uri = format!("wss://{host}:{}{path}", addr.port());
+            connect(Box::new(stream), uri).await
+        } else {
+            let stream = TcpStream::connect(addr).await?;
+            connect(Box::new(stream), format!("ws://{addr}{path}")).await
+        }
+    }
+}
+
+impl Connection {
+    fn io(&self, ctrl: &Control, op: &str, outgoing: Option<Message>) -> Result<Value> {
+        // A single operation owns the whole protocol state. Busy aliases
+        // fail immediately. A blocked receive can still be closed by a peer.
+        let mut state = self.state.try_lock().map_err(|_| "WebSocket busy")?;
+        let session = state.as_mut().ok_or("WebSocket closed")?;
+        let result = session.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.cancel.notified() => Err("WebSocket closed".into()),
+                _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+                result = async {
+                    if let Some(message) = outgoing {
+                        session.socket.send(message).await?;
+                        Ok(None)
+                    } else {
+                        receive(&mut session.socket).await
+                    }
+                } => result,
+            }
+        });
+        let message = match result {
+            // A cancelled send can have transmitted a prefix of a frame.
+            // Never resume this session after an interrupted I/O operation.
+            Err(error) => {
+                *state = None;
+                return Err(error);
+            }
+            Ok(None) if op.starts_with("WebSocket.send_") => return Ok(Value::Lit(Literal::Unit)),
+            Ok(None) => {
+                *state = None;
+                return variant("None", vec![]);
+            }
+            Ok(Some(msg)) => msg,
+        };
+        drop(state);
+        let value = match (op, message) {
+            ("WebSocket.recv_text", Message::Text(s)) => string(s.to_string()),
+            ("WebSocket.recv_binary", Message::Binary(b)) => crate::standard::array(b.to_vec())?,
+            ("WebSocket.recv", msg @ (Message::Text(_) | Message::Binary(_))) => {
+                let kind = if msg.is_text() { "text" } else { "binary" };
+                variant(
+                    TUPLE,
+                    vec![
+                        string(kind.into()),
+                        crate::standard::array(msg.into_data().to_vec())?,
+                    ],
+                )?
+            }
+            _ => return Err("unexpected WebSocket message type".into()),
+        };
+        variant("Some", vec![value])
+    }
+
+    fn close(&self, ctrl: &Control) -> Result<Value> {
+        self.cancel.notify_one();
+        let session = self
+            .state
+            .lock()
+            .map_err(|_| "WebSocket unavailable")?
+            .take();
+        if let Some(mut session) = session {
+            session.runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = ctrl.interrupt() => Err::<(), Error>("timeout or cancellation".into()),
+                    result = session.socket.close(None) => result.map_err(Into::into),
+                }
+            })?;
+        }
+        Ok(Value::Lit(Literal::Unit))
+    }
+}
+
+fn variant(tag: &str, values: Vec<Value>) -> Result<Value> {
+    Value::variant(tag, values, Span::default()).map_err(|d| d.message.into())
+}

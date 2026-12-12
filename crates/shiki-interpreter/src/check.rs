@@ -917,6 +917,27 @@ impl Checker<'_> {
             "Http.get" => ("Network", vec![Str, Str], Str),
             "Tcp.exchange" => ("Network", vec![Str, Str], Str),
             "WebSocket.exchange" => ("Network", vec![Str, Str, Str], Str),
+            "WebSocket.connect" | "WebSocket.accept" | "WebSocket.accept_tls" => {
+                ("Network", vec![Str, Str], Ty::Resource("WebSocket"))
+            }
+            "WebSocket.connect_tls" => ("Network", vec![Str, Str, Str], Ty::Resource("WebSocket")),
+            "WebSocket.send_text" => ("Network", vec![Ty::Resource("WebSocket"), Str], Ty::Unit),
+            "WebSocket.send_binary" => {
+                ("Network", vec![Ty::Resource("WebSocket"), ints()], Ty::Unit)
+            }
+            op @ ("WebSocket.recv" | "WebSocket.recv_text" | "WebSocket.recv_binary") => {
+                let payload = match op {
+                    "WebSocket.recv_text" => Str,
+                    "WebSocket.recv_binary" => ints(),
+                    _ => Ty::Named(TUPLE.into(), vec![Str, ints()]),
+                };
+                (
+                    "Network",
+                    vec![Ty::Resource("WebSocket")],
+                    Ty::Option(Box::new(payload)),
+                )
+            }
+            "WebSocket.close" => ("Network", vec![Ty::Resource("WebSocket")], Ty::Unit),
             "Rpc.call_int" => ("Network", vec![Str, Str, ints()], Int),
             "Sql.query_int" => ("Database", vec![Str, ints()], Int),
             "Fs.read_bytes" => ("FileSystem", vec![Str], ints()),
