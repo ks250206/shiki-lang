@@ -831,3 +831,164 @@ async fn main() -> Result[Unit,String] effects { Async, Console, Network } {
          [200]\n[Ok(()), Ok(())]\n"
     );
 }
+
+// ADR 0069: concurrent handlers, a limit on how many run at once, and the
+// body_limit policy for request and reply bodies.
+#[test]
+fn concurrent_serving_answers_fast_requests_first_and_respects_the_limit() {
+    let addr = address();
+    let policy = serde_json::from_value(grants(&addr)).unwrap();
+    let src = r#"
+import std.http
+import std.web
+
+async fn handler(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+  if req.path == "/slow" { (await Task.sleep(800))? }
+  if req.path == "/wait" { (await Task.sleep(200))? }
+  if req.path == "/fail" { return Err("rejected") }
+  http.text(200, "ok " + req.path)
+}
+// Prints the path, status and the order in which the answer arrived (worker
+// output appears in argument order, so the counter shows the timing).
+async fn get(path: String, delay: Int, order: Atomic[Int]) -> Result[Unit, String] effects { Async, Network, Console, Clock } {
+  (await Task.sleep(delay))?
+  let response = (await web.request("ADDR", http.request("GET", path)))?
+  let place = (await Atomic.fetch_add(order, 1))?
+  let shown = if path == "/wait" { "" } else { " " + place.to_string() }
+  println(path + " " + response.status.to_string() + shown)
+  Ok(())
+}
+async fn wait_all() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
+  let start = (await Clock.monotonic_nanos())?
+  let o = (await Atomic.new(0))?
+  let done = await Task.join(get("/wait", 0, o), get("/wait", 0, o), get("/wait", 0, o), get("/wait", 0, o), get("/wait", 0, o), get("/wait", 0, o))
+  for r in done { r? }
+  let elapsed = ((await Clock.monotonic_nanos())? - start) / 1000000
+  println(elapsed >= 550)
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Network, Clock } {
+  let server = (await Http.listen("ADDR"))?
+  let order = (await Atomic.new(0))?
+  // The fast request arrives later but is answered first; a failure is a 500
+  // and the other handlers keep running.
+  println(await Task.join(
+    web.serve_concurrent(server, handler, web.ServeOptions { count: 3, limit: 4 }),
+    get("/slow", 0, order), get("/fast", 150, order), get("/fail", 300, order)))
+  // Six 200 ms requests with two handlers take at least three rounds.
+  println(await Task.join(web.serve_concurrent(server, handler, web.ServeOptions { count: 6, limit: 2 }), wait_all()))
+  println(web.serve_options().limit)
+  println((await web.serve_concurrent(server, handler, web.ServeOptions { count: 1, limit: 33 })).is_err())
+  await Http.close(server)
+}
+"#
+    .replace("ADDR", &addr);
+    assert_eq!(
+        run(&src, &policy),
+        "/slow 200 2\n/fast 200 0\n/fail 500 1\n[Err(rejected), Ok(()), Ok(()), Ok(())]\n\
+         /wait 200\n/wait 200\n/wait 200\n/wait 200\n/wait 200\n/wait 200\ntrue\n[Ok(()), Ok(())]\n8\ntrue\n"
+    );
+}
+
+/// Send one raw HTTP/1.1 request once the server listens; returns the status.
+fn raw_status(addr: &str, path: &str, body: usize) -> u16 {
+    use std::io::{Read, Write};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut stream = loop {
+        match std::net::TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {body}\r\nconnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    // The server may answer 413 before reading the whole body.
+    let _ = stream.write_all(&vec![b'a'; body]);
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    reply[9..12].parse().unwrap()
+}
+
+#[test]
+fn body_limit_bounds_request_and_reply_bodies() {
+    let src = r#"
+import std.http
+import std.web
+
+async fn echo(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  if req.path == "/big" { return Ok(http.Response { status: 200, headers: [], body: (0..<(LIMIT + 1)).map(fn(i: Int) { 66 }).collect() }) }
+  http.text(200, req.body.len().to_string())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let server = (await Http.listen("ADDR"))?
+  // The client refuses a body over the limit before connecting.
+  let body = (0..<(LIMIT + 1)).map(fn(i: Int) { 65 }).collect()
+  println((await web.request("ADDR", http.Request { method: "POST", path: "/", headers: [], body: body })).is_err())
+  // The 413 is answered by the host and does not count as a request.
+  println(await web.serve_async(server, echo, 2))
+  await Http.close(server)
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("policy.json");
+    // Exactly the limit passes and one byte more is 413; a reply over the
+    // limit cannot be sent, so the client gets a 500 and serving reports it.
+    for (extra, limit) in [(json!({"body_limit":100000}), 100000), (json!({}), 65536)] {
+        let addr = address();
+        let mut grant = grants(&addr);
+        grant
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        fs::write(&file, grant.to_string()).unwrap();
+        let policy = Policy::load(file.to_str().unwrap()).unwrap();
+        let program = src
+            .replace("LIMIT", &limit.to_string())
+            .replace("ADDR", &addr);
+        let client = std::thread::spawn({
+            let addr = addr.clone();
+            move || {
+                [
+                    raw_status(&addr, "/", limit),
+                    raw_status(&addr, "/", limit + 1),
+                    raw_status(&addr, "/big", 0),
+                ]
+            }
+        });
+        let out = run(&program, &policy);
+        assert_eq!(client.join().unwrap(), [200, 413, 500]);
+        assert_eq!(out, format!("true\nErr(HTTP body exceeds {limit} bytes)\n"));
+    }
+    for bad in [json!({"body_limit":0}), json!({"body_limit":1048577})] {
+        fs::write(&file, bad.to_string()).unwrap();
+        assert!(Policy::load(file.to_str().unwrap()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn static_file_limit_serves_files_up_to_the_given_size() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("large.png"), vec![0; 65537]).unwrap();
+    let config = root.path().join("policy.json");
+    fs::write(
+        &config,
+        json!({"files":{"root":".","allow":["read"]}}).to_string(),
+    )
+    .unwrap();
+    let policy = Policy::load(config.to_str().unwrap()).unwrap();
+    let source = r#"import std.http
+import std.web
+async fn main() effects { Async, FileSystem, Console } {
+  let req = http.request("GET", "/large.png")
+  match await web.static_file(req) { Ok(r) => println(r.status), Err(e) => println(e) }
+  match await web.static_file_limit(req, 100000) { Ok(r) => println((r.status, r.body.len())), Err(e) => println(e) }
+  match await web.static_file_limit(req, 65536) { Ok(r) => println(r.status), Err(e) => println(e) }
+  println((await web.static_file_limit(req, 0)).is_err())
+}"#;
+    assert_eq!(run(source, &policy), "413\n(200, 65537)\n413\ntrue\n");
+}

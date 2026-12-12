@@ -113,6 +113,78 @@ pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> R
   }
 }
 
+// Settings for serve_concurrent (ADR 0069). count is the number of requests
+// to serve (0 serves until the server closes); limit is how many handlers may
+// run at the same time (1..32, the task limit of one structured group).
+pub struct ServeOptions {
+  pub count: Int,
+  pub limit: Int,
+}
+
+pub fn serve_options() -> ServeOptions {
+  ServeOptions { count: 0, limit: 8 }
+}
+
+// One lane: claim a request slot, then accept, handle and answer one request,
+// until the budget is spent. Several lanes share the server's queue.
+async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let mut first: Option[String] = None
+  while true {
+    if count > 0 {
+      let slot = (await Atomic.fetch_add(claimed, 1))?
+      if slot >= count { return Ok(first) }
+    }
+    let mut served = false
+    while !served {
+      match (await accept(server))? {
+        Some(item) => {
+          let failure = match await handle(item.request) {
+            Ok(reply) => await deliver(item, reply),
+            Err(message) => {
+              let sent = await respond(item, http.empty(500))
+              Some(message)
+            },
+          }
+          if first.is_none() { first = failure }
+          served = true
+        },
+        None => (),
+      }
+    }
+  }
+  Ok(first)
+}
+
+// Start n lanes as a balanced tree of Task.join, so every lane runs at once.
+async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
+  if n <= 1 {
+    return await lane(server, handle, count, claimed)
+  }
+  let half = n / 2
+  let both = await Task.join(lanes(server, handle, count, claimed, half), lanes(server, handle, count, claimed, n - half))
+  let mut first: Option[String] = None
+  for result in both {
+    let found = result?
+    if first.is_none() { first = found }
+  }
+  Ok(first)
+}
+
+// Serve requests with up to options.limit handlers running concurrently. A
+// slow request no longer delays the others. Failures are answered with 500 and
+// serving continues; with a positive count, a failure is returned after that
+// many requests.
+pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions) -> Result[Unit, String] effects { Async, Network | e } {
+  if options.count < 0 || options.limit < 1 || options.limit > 32 {
+    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
+  }
+  let claimed = (await Atomic.new(0))?
+  match (await lanes(server, handle, options.count, claimed, options.limit))? {
+    Some(message) => Err(message),
+    None => Ok(()),
+  }
+}
+
 pub fn media_type(path: String) -> String {
   let name = path.to_lower()
   if name.ends_with(".html") { return "text/html; charset=utf-8" }
@@ -129,6 +201,13 @@ pub fn media_type(path: String) -> String {
 }
 
 pub async fn static_file(req: http.Request) -> Result[http.Response, String] effects { Async, FileSystem } {
+  await static_file_limit(req, 65536)
+}
+
+// Like static_file, with files up to max_bytes (1..1048576). Use the server's
+// body_limit: a larger reply could not be sent and becomes a 500.
+pub async fn static_file_limit(req: http.Request, max_bytes: Int) -> Result[http.Response, String] effects { Async, FileSystem } {
+  if max_bytes < 1 || max_bytes > 1048576 { return Err("max_bytes must be in 1..1048576") }
   if req.method != "GET" && req.method != "HEAD" { return Ok(http.empty(405)) }
   if req.path.byte_len() > 8192 || !req.path.starts_with("/") || req.path.contains("#") { return Err("invalid file target") }
   let mut names: Array[String] = []
@@ -141,7 +220,7 @@ pub async fn static_file(req: http.Request) -> Result[http.Response, String] eff
   }
   let path = names.join("/")
   let data = (await Fs.read_bytes(path))?
-  if data.len() > 65536 { return Ok(http.empty(413)) }
+  if data.len() > max_bytes { return Ok(http.empty(413)) }
   let headers = [("content-type", media_type(path)), ("x-content-type-options", "nosniff")]
   Ok(http.Response { status: 200, headers: headers, body: if req.method == "HEAD" { [] } else { data } })
 }

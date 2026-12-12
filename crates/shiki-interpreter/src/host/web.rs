@@ -15,10 +15,10 @@ pub(super) fn list(items: Vec<Value>) -> Result<Value> {
     Ok(Value::array(items, Span::default()).map_err(|e| e.message)?)
 }
 
-fn payload(input: &Value) -> Result<Vec<u8>> {
+fn limited_payload(input: &Value, limit: usize) -> Result<Vec<u8>> {
     let input = array(input);
-    if input.len() > LIMIT {
-        return Err("HTTP body exceeds 64 KiB".into());
+    if input.len() > limit {
+        return Err(format!("HTTP body exceeds {limit} bytes").into());
     }
     input
         .iter()
@@ -107,10 +107,13 @@ fn supported_method(method: &str) -> bool {
     )
 }
 
-pub(super) fn outgoing(
+/// An outgoing request whose body may be up to `limit` bytes: the policy's
+/// body_limit when it is set (ADR 0069), otherwise 64 KiB.
+pub(super) fn limited_outgoing(
     authority: &str,
     args: &[Value],
     scheme: Option<&str>,
+    limit: usize,
 ) -> Result<Request<Vec<u8>>> {
     let path = text(&args[1]);
     if !path.starts_with('/') || path.contains('#') || path.len() > LIMIT {
@@ -131,7 +134,7 @@ pub(super) fn outgoing(
     let mut request = Request::builder()
         .method(method)
         .uri(target)
-        .body(payload(&args[3])?)?;
+        .body(limited_payload(&args[3], limit)?)?;
     *request.headers_mut() = headers(&args[2])?;
     if scheme.is_none() {
         request
@@ -222,12 +225,12 @@ impl Client {
         })
     }
 
-    async fn send(&self, args: &[Value], limit: usize) -> Result<Value> {
+    async fn send(&self, args: &[Value], limit: usize, send_limit: usize) -> Result<Value> {
         if self.closed.load(Ordering::Acquire) {
             return Err("HTTP client closed".into());
         }
         let h2 = matches!(self.sender, Sender::Two(_));
-        let req = outgoing(&self.authority, args, h2.then_some("https"))?
+        let req = limited_outgoing(&self.authority, args, h2.then_some("https"), send_limit)?
             .map(|v| Full::new(Bytes::from(v)));
         let response = match &self.sender {
             Sender::One(lock) => {
@@ -296,13 +299,20 @@ impl Policy {
         })
     }
 
+    /// Largest request body this policy sends: body_limit, or 64 KiB.
+    pub(super) fn send_limit(&self) -> usize {
+        self.body_limit.as_ref().map_or(LIMIT, |b| b.0)
+    }
+
     async fn web_op(&self, op: &str, args: &[Value]) -> Result<Value> {
         let unit = Value::Lit(shiki_syntax::Literal::Unit);
         match op {
             "Http.request" | "Https.request" => {
                 let client = self.web_connect(op, args).await?;
                 let offset = if op == "Http.request" { 1 } else { 2 };
-                client.send(&args[offset..], self.receive_limit.0).await
+                client
+                    .send(&args[offset..], self.receive_limit.0, self.send_limit())
+                    .await
             }
             "Http.connect" | "Https.connect" | "Http2.connect" => Ok(Value::Handle(
                 "HttpClient",
@@ -310,7 +320,7 @@ impl Policy {
             )),
             "Http.send" => {
                 handle::<Client>(&args[0])
-                    .send(&args[1..], self.receive_limit.0)
+                    .send(&args[1..], self.receive_limit.0, self.send_limit())
                     .await
             }
             "Http.protocol" => Ok(string(
@@ -336,9 +346,14 @@ impl Policy {
                 } else {
                     None
                 };
-                let server =
-                    Server::listen(address, peers, tls, self.receive_limit.0, self.timeout())
-                        .await?;
+                // body_limit bounds both directions; without it requests keep
+                // receive_limit and replies the fixed 64 KiB, as before.
+                let (limit, reply_limit) = match &self.body_limit {
+                    Some(b) => (b.0, b.0),
+                    None => (self.receive_limit.0, LIMIT),
+                };
+                let mut server = Server::listen(address, peers, tls, limit, self.timeout()).await?;
+                server.reply_limit = reply_limit;
                 Ok(Value::Handle("HttpServer", Arc::new(server)))
             }
             "Http.accept" => handle::<Server>(&args[0]).accept().await,
@@ -364,7 +379,8 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-struct Exchange(std::sync::Mutex<Option<oneshot::Sender<Reply>>>);
+/// One request's reply channel and the server's body limit.
+struct Exchange(std::sync::Mutex<Option<oneshot::Sender<Reply>>>, usize);
 
 impl Exchange {
     fn respond(&self, args: &[Value]) -> Result<()> {
@@ -372,7 +388,7 @@ impl Exchange {
         if !(200..=599).contains(&status) {
             return Err("expected a final HTTP status in 200..599".into());
         }
-        let bytes = payload(&args[2])?;
+        let bytes = limited_payload(&args[2], self.1)?;
         if matches!(status, 204 | 205 | 304) && !bytes.is_empty() {
             return Err("status requires an empty body".into());
         }
@@ -402,6 +418,7 @@ struct Server {
     queue: Mutex<mpsc::Receiver<Pending>>,
     shutdown: watch::Sender<bool>,
     driver: Mutex<Option<JoinHandle<()>>>,
+    reply_limit: usize,
 }
 
 impl Server {
@@ -451,6 +468,7 @@ impl Server {
             queue: Mutex::new(rx),
             shutdown,
             driver: Mutex::new(Some(driver)),
+            reply_limit: LIMIT,
         })
     }
 
@@ -476,7 +494,10 @@ impl Server {
             let [headers, body] = fields(&pending.headers, &pending.body)?;
             let exchange = Value::Handle(
                 "HttpExchange",
-                Arc::new(Exchange(std::sync::Mutex::new(Some(pending.reply)))),
+                Arc::new(Exchange(
+                    std::sync::Mutex::new(Some(pending.reply)),
+                    self.reply_limit,
+                )),
             );
             let request = tuple(vec![
                 exchange,

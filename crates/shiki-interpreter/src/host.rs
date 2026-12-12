@@ -78,6 +78,11 @@ pub struct Policy {
     spawns: Vec<process::Grant>,
     timeout_ms: Bound<10_000, 600_000>,
     receive_limit: Bound<LIMIT, 524_288>,
+    /// HTTP server request and reply bodies, and client request bodies (ADR
+    /// 0069). Bodies are held as Array[Int], 8 bytes per byte, so the cap is
+    /// 1 MiB. Without it the server receives up to receive_limit and sends,
+    /// like the client, up to 64 KiB, as before.
+    body_limit: Option<Bound<LIMIT, 1_048_576>>,
     sqlite: bool,
     event_store: Option<PathBuf>,
     database: Option<database::Database>,
