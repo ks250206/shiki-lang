@@ -6,7 +6,11 @@ use super::*;
 pub(super) const MARKERS: [&str; 2] = ["Send", "Sync"];
 
 impl Globals<'_> {
-    pub(super) fn transfer(&self, ty: &Ty, required: &str, bounds: &[(Name, Name)]) -> bool {
+    pub(super) fn intrinsic(&self, name: &str) -> bool {
+        self.traits.get(name).is_some_and(|t| t.intrinsic)
+    }
+
+    pub(crate) fn transfer(&self, ty: &Ty, required: &str, bounds: &[(Name, Name)]) -> bool {
         let mut definitions = HashSet::new();
         // In a field template the formal parameters are covered by the
         // arguments checked at the application site. In the caller they
@@ -18,9 +22,10 @@ impl Globals<'_> {
                     return false;
                 }
                 Ty::Param(p) if !template => {
-                    if !bounds
-                        .iter()
-                        .any(|(param, bound)| param.text == *p && bound.text == required)
+                    if !self.intrinsic(required)
+                        || !bounds
+                            .iter()
+                            .any(|(param, bound)| param.text == *p && bound.text == required)
                     {
                         return false;
                     }

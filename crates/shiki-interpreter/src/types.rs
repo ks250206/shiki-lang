@@ -929,6 +929,7 @@ impl Globals<'_> {
 }
 
 pub struct Interface {
+    intrinsic: bool,
     items: HashSet<String>,
     public: bool,
     pub methods: HashMap<String, Requirement>,
@@ -986,7 +987,7 @@ impl<'a> Globals<'a> {
             if !visited.insert((std::ptr::from_ref(ty), required)) {
                 continue;
             }
-            if transfer::MARKERS.contains(&required) {
+            if self.intrinsic(required) {
                 if !self.transfer(ty, required, available) {
                     return false;
                 }
@@ -1027,6 +1028,7 @@ impl<'a> Globals<'a> {
             self.traits.insert(
                 name.into(),
                 Interface {
+                    intrinsic: true,
                     public: true,
                     items: HashSet::new(),
                     methods: HashMap::new(),
@@ -1034,12 +1036,6 @@ impl<'a> Globals<'a> {
             );
         }
         for t in &program.traits {
-            if transfer::MARKERS.contains(&t.name.text.rsplit("::").next().unwrap()) {
-                return Err(trait_error(
-                    &t.name,
-                    "Send and Sync are compiler-defined traits",
-                ));
-            }
             unique(&mut names, &t.name)?;
             let generics = [TypeParam {
                 name: Name {
@@ -1095,6 +1091,7 @@ impl<'a> Globals<'a> {
             self.traits.insert(
                 t.name.text.clone(),
                 Interface {
+                    intrinsic: false,
                     items,
                     public: t.name.public,
                     methods,
@@ -1127,7 +1124,7 @@ impl<'a> Globals<'a> {
                 ));
             }
             let interface = if let Some(n) = &i.interface {
-                if transfer::MARKERS.contains(&n.text.as_str()) {
+                if self.intrinsic(&n.text) {
                     return Err(trait_error(
                         n,
                         "Send and Sync are derived from fields and cannot be implemented explicitly",

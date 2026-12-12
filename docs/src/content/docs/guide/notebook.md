@@ -25,6 +25,20 @@ fn show() effects { Console } { println(answer()) }
 
 `show` の「Console 出力を今回だけ許可」にチェックを入れ、「選択したセルを許可して再計算」を押してください。`44` と表示されます。次の実行では再び承認が必要です。承認待ちのセルを参照するセルも、依存先の承認を待ちます。
 
+## 出力を別の計算に使う
+
+別のセルを呼び出すと、そのセルの**戻り値**が使われます。出力は元のセルにだけ表示されます。たとえば上の `show` を `Console.capture(show)` に渡すと、承認後も捕捉した文字列は空です。`show` がすでに表示した内容を再出力しないためです。
+
+表示用の文字列も計算結果にしたいときは、同じセル内で[クロージャの出力を捕捉](../effects/)します。次の 2 セルだけで試すと、`42` と改行を含む文字列が得られます。
+
+```shiki title="transcript.shiki"
+fn answer() -> Int { 42 }
+
+fn transcript() -> String {
+  Console.capture(fn() effects { Console } { println(answer()) }).1
+}
+```
+
 ## 測定値をグラフにする
 
 [ヒストグラムの Notebook](../../playground/?example=notebook-plot) で「再計算」を押します。`data` の数値を変更して、棒の高さがどう変わるか見てみましょう。[グラフ](../plot/)はセルの中で操作できます。

@@ -231,6 +231,7 @@ fn infer_program<'a>(
                 captures: &mut captures,
                 comparisons: vec![],
                 numeric_operands: vec![],
+                transfers: vec![],
                 runtime: &mut runtime,
                 codecs: vec![],
                 keys: vec![],
@@ -317,6 +318,23 @@ fn infer_program<'a>(
                         *span,
                         format!("{ty} does not implement {}", display_name(bound)),
                     ));
+                }
+            }
+            // Worker safety is intrinsic even if a source trait shadows Send or Sync.
+            for (span, raw, argument) in checker.transfers {
+                let ty = checker.inf.resolve(&raw);
+                let shared = argument && !globals.is_affine(&ty);
+                for marker in ["Send", "Sync"]
+                    .into_iter()
+                    .take(if shared { 2 } else { 1 })
+                {
+                    if !globals.transfer(&ty, marker, &f.bounds) {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            span,
+                            format!("{ty} does not implement {marker}"),
+                        ));
+                    }
                 }
             }
             for (span, operand) in checker.numeric_operands {
@@ -407,6 +425,7 @@ struct Checker<'a> {
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
     numeric_operands: Vec<(Span, Ty)>,
+    transfers: Vec<(Span, Ty, bool)>,
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     codecs: Vec<(Span, Ty, bool)>,
     keys: Vec<(Span, Ty)>,
@@ -665,19 +684,12 @@ impl Checker<'_> {
                 continue;
             }
             for arg in args {
-                let ty = self.types[&arg.span].clone();
-                self.inf
-                    .obligations
-                    .push((ty.clone(), "Send".into(), arg.span));
-                if !self.globals.is_affine(&self.inf.resolve(&ty)) {
-                    self.inf.obligations.push((ty, "Sync".into(), arg.span));
-                }
+                self.transfers
+                    .push((arg.span, self.types[&arg.span].clone(), true));
             }
             break;
         }
-        self.inf
-            .obligations
-            .push((result.clone(), "Send".into(), expr.span));
+        self.transfers.push((expr.span, result.clone(), false));
         Ok(result)
     }
 

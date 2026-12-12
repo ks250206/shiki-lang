@@ -41,7 +41,7 @@ fn checks_nested_types_and_cannot_be_forged() {
         "struct Bad { f: fn(Int) -> Int } impl Send for Bad {}",
         "Send",
     );
-    reject("trait Sync {}", "Sync");
+
     for ty in [
         "Hidden",
         "Result[Int, Hidden]",
@@ -117,4 +117,29 @@ fn affine_arguments_move_once_and_cannot_be_collected_into_arrays() {
             .contains("moved")
     );
     assert!(run(&format!("{prefix} async fn main() effects {{ Async }} {{ let _ = await Task.join(issue(),issue()) }}")).unwrap_err().message.contains("affine"));
+}
+
+#[test]
+fn existing_trait_names_do_not_override_worker_safety() {
+    let src = "trait Send {} trait Sync {} struct Bad { f: fn() -> Int }
+               impl Send for Bad {} impl Sync for Bad {}
+               fn ordinary[T: Send + Sync](x:T) {}
+               fn use_it(x:Bad) { ordinary(x) }";
+    check(&parse(src).unwrap()).unwrap();
+    let workers = "async fn work(x:Bad) effects { Async } {}
+        async fn use_workers(x:Bad) effects { Async } { let _ = await Task.join(work(x),work(x)) }";
+    reject(&format!("{src} {workers}"), "Send");
+    reject(
+        &format!(
+            "{src} async fn work[T](x:T) effects {{ Async }} {{}}
+        async fn use_workers[T:Send + Sync](x:T) effects {{ Async }} {{
+            let _ = await Task.join(work(x),work(x)) }}"
+        ),
+        "Send",
+    );
+    let namesake = "struct Send { field:Int } fn enforce[T:Send](x:T) {} fn main() { enforce(1) }";
+    for code in [src, namesake] {
+        check(&parse(code).unwrap()).unwrap();
+        check(&load(&format!("import data\n{code}"), |_, _| Ok(String::new())).unwrap()).unwrap();
+    }
 }
