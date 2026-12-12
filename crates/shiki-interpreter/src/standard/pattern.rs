@@ -2,10 +2,43 @@
 //! is literal, so untrusted text cannot be interpreted as capture references.
 use super::{Data, int, string, text};
 use crate::value::Value as V;
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use shiki_syntax::{Fallible, Literal, Span, TUPLE};
+use std::cell::RefCell;
 
 const LIMIT: usize = 65536;
+const CACHE_CAPACITY: usize = 64;
+
+thread_local! {
+    static REGEX_CACHE: RefCell<Vec<(String, Regex)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn compile_cached(pattern: &str) -> Data<Regex> {
+    if let Some(found) = REGEX_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        let pos = entries.iter().position(|(p, _)| p == pattern)?;
+        let entry = entries.remove(pos);
+        let regex = entry.1.clone();
+        entries.push(entry);
+        Some(regex)
+    }) {
+        return Ok(found);
+    }
+    let regex = RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .nest_limit(64)
+        .build()
+        .map_err(|_| "invalid or oversized regex")?;
+    REGEX_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if entries.len() >= CACHE_CAPACITY {
+            entries.remove(0);
+        }
+        entries.push((pattern.to_owned(), regex.clone()));
+    });
+    Ok(regex)
+}
 
 pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args, span), span)
@@ -33,12 +66,7 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
     if pattern.len() > 1024 || subject.len() > LIMIT || replacement.len() > LIMIT {
         return Err("regex input limit exceeded".into());
     }
-    let regex = RegexBuilder::new(pattern)
-        .size_limit(1 << 20)
-        .dfa_size_limit(1 << 20)
-        .nest_limit(64)
-        .build()
-        .map_err(|_| "invalid or oversized regex")?;
+    let regex = compile_cached(pattern)?;
     let tuple = |fields: Vec<V>| V::variant(TUPLE, fields, span).map_err(|d| d.message);
     let capture_group = |caps: regex::Captures<'_>| -> Data<V> {
         let mut items = Vec::with_capacity(caps.len());
@@ -139,7 +167,12 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
                     .ok_or("unknown capture group name")?,
                 _ => 0,
             };
-            let found = match regex.captures(subject).and_then(|c| c.get(index)) {
+            let matched = if index == 0 {
+                regex.find(subject)
+            } else {
+                regex.captures(subject).and_then(|c| c.get(index))
+            };
+            let found = match matched {
                 Some(m) => V::variant("Some", vec![string(m.as_str().into())], span),
                 None => V::variant("None", vec![], span),
             };
@@ -148,7 +181,11 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
         _ => (),
     }
     let mut matches = vec![];
-    let mut output = String::new();
+    let mut output = if name == "Regex.find_all" {
+        String::new()
+    } else {
+        String::with_capacity(subject.len().min(LIMIT))
+    };
     let mut start = 0;
     for (i, m) in regex.find_iter(subject).enumerate() {
         if i >= 1024 {

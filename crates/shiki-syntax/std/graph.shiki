@@ -28,16 +28,14 @@ pub struct ShortestPaths {
 
 pub fn directed(nodes: Int) -> Result[Graph, String] {
   if nodes < 0 || nodes > 65536 { return Err("invalid graph node count") }
-  let mut adj: Array[Array[(Int, F64)]] = []
-  for _ in 0..<nodes {
-    adj = adj.push([])
-  }
+  let adj: Array[Array[(Int, F64)]] = (0..<nodes).map(fn(idx: Int) { [] }).collect()
   Graph.try_from(nodes, true, adj)
 }
 
 pub fn undirected(nodes: Int) -> Result[Graph, String] {
-  let g = directed(nodes)?
-  Graph.try_from(g.nodes, false, g.adjacency)
+  if nodes < 0 || nodes > 65536 { return Err("invalid graph node count") }
+  let adj: Array[Array[(Int, F64)]] = (0..<nodes).map(fn(idx: Int) { [] }).collect()
+  Graph.try_from(nodes, false, adj)
 }
 
 pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, String] {
@@ -54,11 +52,20 @@ pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, Stri
 }
 
 pub fn from_edges(nodes: Int, is_directed: Bool, edges: Array[Edge]) -> Result[Graph, String] {
-  let mut g = if is_directed { directed(nodes)? } else { undirected(nodes)? }
+  if nodes < 0 || nodes > 65536 { return Err("invalid graph node count") }
+  let mut buckets: Array[Deque[(Int, F64)]] = (0..<nodes).map(fn(idx: Int) { Deque.new() }).collect()
   for e in edges {
-    g = add_edge(g, e.from, e.to, e.weight)?
+    if !e.weight.is_finite() { return Err("non-finite edge weight") }
+    if e.from < 0 || e.from >= nodes || e.to < 0 || e.to >= nodes {
+      return Err("graph node index out of bounds")
+    }
+    buckets[e.from] = buckets[e.from].push_back((e.to, e.weight))
+    if !is_directed && e.from != e.to {
+      buckets[e.to] = buckets[e.to].push_back((e.from, e.weight))
+    }
   }
-  Ok(g)
+  let adj = buckets.iter().map(fn(q: Deque[(Int, F64)]) { q.iter().collect() }).collect()
+  Graph.try_from(nodes, is_directed, adj)
 }
 
 pub fn neighbors(g: Graph, node: Int) -> Result[Array[(Int, F64)], String] {
@@ -68,16 +75,13 @@ pub fn neighbors(g: Graph, node: Int) -> Result[Array[(Int, F64)], String] {
 
 pub fn bfs(g: Graph, start: Int) -> Result[Array[Int], String] {
   if start < 0 || start >= g.nodes { return Err("graph node index out of bounds") }
-  let mut visited: Array[Bool] = []
-  for _ in 0..<g.nodes {
-    visited = visited.push(false)
-  }
+  let mut visited = (0..<g.nodes).map(fn(idx: Int) { false }).collect()
   let mut queue = Deque.new().push_back(start)
   visited[start] = true
-  let mut order: Array[Int] = []
+  let mut order: Deque[Int] = Deque.new()
   while let Some((u, next_q)) = queue.pop_front() {
     queue = next_q
-    order = order.push(u)
+    order = order.push_back(u)
     for edge in g.adjacency[u] {
       let v = edge.0
       if !visited[v] {
@@ -86,47 +90,39 @@ pub fn bfs(g: Graph, start: Int) -> Result[Array[Int], String] {
       }
     }
   }
-  Ok(order)
+  Ok(order.iter().collect())
 }
 
 pub fn dfs(g: Graph, start: Int) -> Result[Array[Int], String] {
   if start < 0 || start >= g.nodes { return Err("graph node index out of bounds") }
-  let mut visited: Array[Bool] = []
-  for _ in 0..<g.nodes {
-    visited = visited.push(false)
-  }
-  let mut stack: Array[Int] = [start]
-  let mut order: Array[Int] = []
-  while !stack.is_empty() {
-    let u = stack[stack.len() - 1]
-    stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+  let mut visited = (0..<g.nodes).map(fn(idx: Int) { false }).collect()
+  let mut stack = Deque.new().push_back(start)
+  let mut order: Deque[Int] = Deque.new()
+  while let Some((u, next_s)) = stack.pop_back() {
+    stack = next_s
     if !visited[u] {
       visited[u] = true
-      order = order.push(u)
+      order = order.push_back(u)
       let nbrs = g.adjacency[u]
       let mut i = nbrs.len() - 1
       while i >= 0 {
         let v = nbrs[i].0
         if !visited[v] {
-          stack = stack.push(v)
+          stack = stack.push_back(v)
         }
         i -= 1
       }
     }
   }
-  Ok(order)
+  Ok(order.iter().collect())
 }
 
 pub fn shortest_path(g: Graph, start: Int, goal: Int) -> Result[Option[Array[Int]], String] {
   if start < 0 || start >= g.nodes || goal < 0 || goal >= g.nodes {
     return Err("graph node index out of bounds")
   }
-  let mut visited: Array[Bool] = []
-  let mut parent: Array[Option[Int]] = []
-  for _ in 0..<g.nodes {
-    visited = visited.push(false)
-    parent = parent.push(None)
-  }
+  let mut visited = (0..<g.nodes).map(fn(idx: Int) { false }).collect()
+  let mut parent: Array[Option[Int]] = (0..<g.nodes).map(fn(idx: Int) { None }).collect()
   let mut queue = Deque.new().push_back(start)
   visited[start] = true
   let mut found = start == goal
@@ -151,18 +147,18 @@ pub fn shortest_path(g: Graph, start: Int, goal: Int) -> Result[Option[Array[Int
     }
   }
   if !found { return Ok(None) }
-  let mut rev: Array[Int] = [goal]
+  let mut path = Deque.new().push_front(goal)
   let mut cur = goal
   while cur != start {
     match parent[cur] {
       Some(p) => {
-        rev = rev.push(p)
+        path = path.push_front(p)
         cur = p
       }
       None => return Ok(None),
     }
   }
-  Ok(Some(rev.reverse()))
+  Ok(Some(path.iter().collect()))
 }
 
 pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
@@ -172,12 +168,8 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
       if edge.1 < 0.0 { return Err("dijkstra requires non-negative edge weights") }
     }
   }
-  let mut dist: Array[Option[F64]] = []
-  let mut pred: Array[Option[Int]] = []
-  for _ in 0..<g.nodes {
-    dist = dist.push(None)
-    pred = pred.push(None)
-  }
+  let mut dist: Array[Option[F64]] = (0..<g.nodes).map(fn(idx: Int) { None }).collect()
+  let mut pred: Array[Option[Int]] = (0..<g.nodes).map(fn(idx: Int) { None }).collect()
   dist[start] = Some(0.0)
   let mut heap = [(0.0, start)].iter().to_min_heap_by_key(fn(x: (F64, Int)) { x.0 })
   while let Some((entry, next_h)) = heap.pop() {
@@ -216,29 +208,26 @@ pub fn reconstruct_path(paths: ShortestPaths, start: Int, goal: Int) -> Result[O
     return Err("graph node index out of bounds")
   }
   if paths.distances[goal].is_none() { return Ok(None) }
-  let mut rev: Array[Int] = [goal]
+  let mut path = Deque.new().push_front(goal)
   let mut cur = goal
   while cur != start {
     match paths.predecessors[cur] {
       Some(p) => {
-        if p < 0 || p >= paths.predecessors.len() || rev.len() >= paths.predecessors.len() {
+        if p < 0 || p >= paths.predecessors.len() || path.len() >= paths.predecessors.len() {
           return Err("invalid predecessor chain")
         }
-        rev = rev.push(p)
+        path = path.push_front(p)
         cur = p
       }
       None => return Ok(None),
     }
   }
-  Ok(Some(rev.reverse()))
+  Ok(Some(path.iter().collect()))
 }
 
 pub fn topological_sort(g: Graph) -> Result[Array[Int], String] {
   if !g.directed { return Err("topological sort requires a directed graph") }
-  let mut indegree: Array[Int] = []
-  for _ in 0..<g.nodes {
-    indegree = indegree.push(0)
-  }
+  let mut indegree = (0..<g.nodes).map(fn(idx: Int) { 0 }).collect()
   for u in 0..<g.nodes {
     for edge in g.adjacency[u] {
       indegree[edge.0] += 1
@@ -250,10 +239,10 @@ pub fn topological_sort(g: Graph) -> Result[Array[Int], String] {
       queue = queue.push_back(u)
     }
   }
-  let mut order: Array[Int] = []
+  let mut order: Deque[Int] = Deque.new()
   while let Some((u, next_q)) = queue.pop_front() {
     queue = next_q
-    order = order.push(u)
+    order = order.push_back(u)
     for edge in g.adjacency[u] {
       let v = edge.0
       indegree[v] -= 1
@@ -265,23 +254,19 @@ pub fn topological_sort(g: Graph) -> Result[Array[Int], String] {
   if order.len() != g.nodes {
     return Err("graph contains a cycle")
   }
-  Ok(order)
+  Ok(order.iter().collect())
 }
 
 pub fn has_cycle(g: Graph) -> Bool {
   if g.directed {
     topological_sort(g).is_err()
   } else {
-    let mut visited: Array[Bool] = []
-    for _ in 0..<g.nodes {
-      visited = visited.push(false)
-    }
+    let mut visited = (0..<g.nodes).map(fn(idx: Int) { false }).collect()
     for start in 0..<g.nodes {
       if !visited[start] {
-        let mut stack: Array[(Int, Int)] = [(start, -1)]
-        while !stack.is_empty() {
-          let top = stack[stack.len() - 1]
-          stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+        let mut stack = Deque.new().push_back((start, -1))
+        while let Some((top, next_s)) = stack.pop_back() {
+          stack = next_s
           let u = top.0
           let par = top.1
           if visited[u] {
@@ -293,7 +278,7 @@ pub fn has_cycle(g: Graph) -> Bool {
             if v == u { return true }
             if v != par {
               if visited[v] { return true }
-              stack = stack.push((v, u))
+              stack = stack.push_back((v, u))
             }
           }
         }
@@ -304,19 +289,16 @@ pub fn has_cycle(g: Graph) -> Bool {
 }
 
 pub fn connected_components(g: Graph) -> Array[Array[Int]] {
-  let mut visited: Array[Bool] = []
-  for _ in 0..<g.nodes {
-    visited = visited.push(false)
-  }
-  let mut groups: Array[Array[Int]] = []
+  let mut visited = (0..<g.nodes).map(fn(idx: Int) { false }).collect()
+  let mut groups: Deque[Array[Int]] = Deque.new()
   for start in 0..<g.nodes {
     if !visited[start] {
       let mut queue = Deque.new().push_back(start)
       visited[start] = true
-      let mut comp: Array[Int] = []
+      let mut comp: Deque[Int] = Deque.new()
       while let Some((u, next_q)) = queue.pop_front() {
         queue = next_q
-        comp = comp.push(u)
+        comp = comp.push_back(u)
         for edge in g.adjacency[u] {
           let v = edge.0
           if !visited[v] {
@@ -325,10 +307,10 @@ pub fn connected_components(g: Graph) -> Array[Array[Int]] {
           }
         }
       }
-      groups = groups.push(comp)
+      groups = groups.push_back(comp.iter().collect())
     }
   }
-  groups
+  groups.iter().collect()
 }
 
 fn find_root(parent: Array[Int], x: Int) -> Int {
@@ -341,29 +323,34 @@ fn find_root(parent: Array[Int], x: Int) -> Int {
 
 pub fn mst_kruskal(g: Graph) -> Result[Array[Edge], String] {
   if g.directed { return Err("minimum spanning tree requires an undirected graph") }
-  let mut edges: Array[Edge] = []
+  let mut edges_q: Deque[Edge] = Deque.new()
   for u in 0..<g.nodes {
     for e in g.adjacency[u] {
       if u <= e.0 {
-        edges = edges.push(Edge { from: u, to: e.0, weight: e.1 })
+        edges_q = edges_q.push_back(Edge { from: u, to: e.0, weight: e.1 })
       }
     }
   }
-  let sorted = edges.sort_by_key(fn(e: Edge) { e.weight })
-  let mut parent: Array[Int] = []
-  for i in 0..<g.nodes {
-    parent = parent.push(i)
-  }
-  let mut tree: Array[Edge] = []
+  let sorted = edges_q.iter().collect().sort_by_key(fn(e: Edge) { e.weight })
+  let mut parent = (0..<g.nodes).collect()
+  let mut rank = (0..<g.nodes).map(fn(idx: Int) { 0 }).collect()
+  let mut tree: Deque[Edge] = Deque.new()
   for e in sorted {
     let ru = find_root(parent, e.from)
     let rv = find_root(parent, e.to)
     if ru != rv {
-      parent[ru] = rv
-      tree = tree.push(e)
+      if rank[ru] < rank[rv] {
+        parent[ru] = rv
+      } else if rank[ru] > rank[rv] {
+        parent[rv] = ru
+      } else {
+        parent[rv] = ru
+        rank[ru] = rank[ru] + 1
+      }
+      tree = tree.push_back(e)
     }
   }
-  Ok(tree)
+  Ok(tree.iter().collect())
 }
 
 impl Graph {

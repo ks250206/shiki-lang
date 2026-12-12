@@ -91,8 +91,7 @@ fn tar_header(e: Entry) -> Result[Array[Int], String] {
   validate_entry_name(e.name)?
   let name_bytes = bytes.utf8(e.name)?
   if name_bytes.len() > 100 { return Err("tar name exceeds 100 bytes") }
-  let mut hdr: Array[Int] = []
-  for _ in 0..<512 { hdr = hdr.push(0) }
+  let mut hdr = zeros(512)
   hdr = write_at(hdr, 0, name_bytes)
   hdr = write_at(hdr, 100, octal_bytes(e.mode, 8)?)
   hdr = write_at(hdr, 108, octal_bytes(0, 8)?)
@@ -107,30 +106,49 @@ fn tar_header(e: Entry) -> Result[Array[Int], String] {
   hdr = write_at(hdr, 257, [117, 115, 116, 97, 114, 0, 48, 48])
   let mut sum = 0
   for b in hdr { sum += b }
-  let mut cksum = octal_bytes(sum, 7)?
-  cksum = cksum.push(32)
+  let cksum = octal_bytes(sum, 7)?
   hdr = write_at(hdr, 148, cksum)
+  hdr[155] = 32
   Ok(hdr)
+}
+
+fn concat_range(chunks: Array[Array[Int]], lo: Int, hi: Int) -> Array[Int] {
+  let count = hi - lo
+  if count <= 0 { return [] }
+  if count == 1 { return chunks[lo] }
+  let mid = lo + count / 2
+  concat_range(chunks, lo, mid).concat(concat_range(chunks, mid, hi))
 }
 
 // Encode entries into a POSIX ustar TAR byte array.
 pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
   if entries.len() > 4096 { return Err("too many archive entries") }
-  let mut out: Array[Int] = []
+  let zero512 = zeros(512)
+  let mut parts: Deque[Array[Int]] = Deque.new()
+  let mut total_size = 0
   for e in entries {
     let hdr = tar_header(e)?
-    if out.len() + 512 + e.data.len() + 1024 > 524288 {
+    if total_size + 512 + e.data.len() + 1024 > 524288 {
       return Err("archive exceeds 512 KiB limit")
     }
     for b in e.data {
       if b < 0 || b > 255 { return Err("byte outside 0..255") }
     }
+    parts = parts.push_back(hdr)
+    if !e.data.is_empty() {
+      parts = parts.push_back(e.data)
+    }
     let rem = e.data.len() % 512
     let padding = if rem == 0 { 0 } else { 512 - rem }
-    out = out.concat(hdr).concat(e.data).concat(zeros(padding))
+    if padding > 0 {
+      parts = parts.push_back(zero512.slice(0, padding).unwrap())
+    }
+    total_size += 512 + e.data.len() + padding
   }
   // End-of-archive marker: two 512-byte zero blocks.
-  Ok(out.concat(zeros(1024)))
+  parts = parts.push_back(zero512).push_back(zero512)
+  let chunks = parts.iter().collect()
+  Ok(concat_range(chunks, 0, chunks.len()))
 }
 
 fn field_text(hdr: Array[Int], start: Int, len: Int) -> Result[String, String] {
@@ -140,7 +158,8 @@ fn field_text(hdr: Array[Int], start: Int, len: Int) -> Result[String, String] {
 }
 
 fn zeros(n: Int) -> Array[Int] {
-  (0..<n).map(fn(i: Int) { 0 }).collect()
+  if n <= 0 { return [] }
+  bytes.utf8("\0".repeat(n)).unwrap()
 }
 
 fn is_zero_block(data: Array[Int], offset: Int) -> Bool {
@@ -156,11 +175,11 @@ pub fn from_tar(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     return Err("invalid tar archive length")
   }
   let mut pos = 0
-  let mut entries: Array[Entry] = []
+  let mut entries: Deque[Entry] = Deque.new()
   let mut total_bytes = 0
   while pos + 512 <= data.len() {
     if is_zero_block(data, pos) {
-      return Ok(entries)
+      return Ok(entries.iter().collect())
     }
     let hdr = data.slice(pos, pos + 512).ok_or("truncated tar header")?
     let stored_sum = parse_octal(hdr, 148, 8)?
@@ -190,11 +209,11 @@ pub fn from_tar(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     pos += 512
     if pos + size > data.len() { return Err("truncated tar entry payload") }
     let payload = data.slice(pos, pos + size).ok_or("truncated tar entry payload")?
-    entries = entries.push(Entry { name: name, data: payload, mode: mode, mtime: mtime })
+    entries = entries.push_back(Entry { name: name, data: payload, mode: mode, mtime: mtime })
     let padded = ((size + 511) / 512) * 512
     pos += padded
   }
-  Ok(entries)
+  Ok(entries.iter().collect())
 }
 
 pub fn to_tar_gz(entries: Array[Entry]) -> Result[Array[Int], String] {

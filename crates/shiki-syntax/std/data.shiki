@@ -135,17 +135,21 @@ fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Col
     } else {
       present = true
       let text = value.unwrap_or("")
-      if text != "true" && text != "false" { booleans = false }
-      match text.to_int() {
-        Some(n) => {
-          // Avoid rounding large integral identifiers in mixed columns.
-          if n > 9007199254740992 || n < -9007199254740992 { floats = false }
-        },
-        None => {
-          integers = false
-          let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
-          if !fraction || csv_float(text, decimal).is_none() { floats = false }
-        },
+      if booleans && text != "true" && text != "false" { booleans = false }
+      if integers || floats {
+        match text.to_int() {
+          Some(n) => {
+            // Avoid rounding large integral identifiers in mixed columns.
+            if floats && (n > 9007199254740992 || n < -9007199254740992) { floats = false }
+          },
+          None => {
+            integers = false
+            if floats {
+              let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
+              if !fraction || csv_float(text, decimal).is_none() { floats = false }
+            }
+          },
+        }
       }
     }
   }
@@ -491,22 +495,21 @@ pub struct Groups {
 
 pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
   let raw = keys(df, key)?
-  let mut index: Map[String, Int] = Map.new()
-  let mut first: Array[Int] = []
-  let mut buckets = (0..<df.rows).map(fn(i: Int) { -1 }).collect()
-  for i in 0..<df.rows {
-    if raw[i].is_some() {
-      let k = raw[i].unwrap_or("")
-      if !index.contains_key(k) {
-        if first.len() == 32768 {
-          return Err("aggregate exceeds 65536 cells")
-        }
-        index = index.insert(k, first.len())
-        first = first.push(i)
-      }
-      buckets[i] = index.get(k).ok_or("missing group")?
-    }
+  // Map each unique key to its first row index in O(N log N) without per-row Map clones.
+  let rows = df.rows
+  let first_map = (0..<rows).map(fn(r: Int) { rows - 1 - r }).filter(fn(i: Int) { raw[i].is_some() }).map(fn(i: Int) { (raw[i].unwrap_or(""), i) }).to_sorted_map()
+  if first_map.len() > 32768 {
+    return Err("aggregate exceeds 65536 cells")
   }
+  let ordered = first_map.iter().collect().sort_by_key(fn(p: (String, Int)) { p.1 })
+  let first = ordered.iter().map(fn(p: (String, Int)) { p.1 }).collect()
+  let bucket_of = (0..<ordered.len()).map(fn(g: Int) { (ordered[g].0, g) }).to_sorted_map()
+  let buckets = (0..<rows).map(fn(i: Int) {
+    match raw[i] {
+      Some(k) => bucket_of.get(k).unwrap_or(-1),
+      None => -1,
+    }
+  }).collect()
   let key_column = match column(df, key)? {
     Strings(s) => Strings(series(key, first.iter().map(fn(i: Int) { s.values[i].unwrap_or("") }).collect())),
     Ints(s) => Ints(series(key, first.iter().map(fn(i: Int) { s.values[i].unwrap_or(0) }).collect())),

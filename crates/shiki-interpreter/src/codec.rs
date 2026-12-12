@@ -2,6 +2,7 @@
 //! checked shape, never through a dynamically typed intermediate object.
 use crate::value::Value as V;
 use shiki_syntax::{Fallible, Literal as L, Span, TUPLE};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -40,9 +41,6 @@ fn variant(name: &str, fields: Vec<V>) -> Data<V> {
 }
 
 impl Shape {
-    pub fn run(&self, name: &str, input: &V, span: Span) -> Fallible<V> {
-        self.run_args(name, std::slice::from_ref(input), &[], span)
-    }
     pub fn run_args(
         &self,
         name: &str,
@@ -52,7 +50,7 @@ impl Shape {
     ) -> Fallible<V> {
         let result = match name {
             "Json.encode" => {
-                let mut output = String::new();
+                let mut output = String::with_capacity(256);
                 self.write_json(&args[0], &mut output)
                     .map(|()| string(output))
             }
@@ -139,7 +137,12 @@ impl<'a> Reader<'a> {
         Ok(c)
     }
     fn space(&mut self) {
-        self.rest = self.rest.trim_start_matches([' ', '\n', '\r', '\t']);
+        let bytes = self.rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\n' | b'\r' | b'\t') {
+            i += 1;
+        }
+        self.rest = &self.rest[i..];
     }
     fn expect(&mut self, token: char) -> Data<()> {
         self.space();
@@ -148,53 +151,98 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| format!("expected '{token}'"))
     }
     fn hex(&mut self) -> Data<u32> {
-        let mut n = 0;
-        for _ in 0..4 {
-            n = n * 16 + self.next()?.to_digit(16).ok_or("invalid unicode escape")?;
+        let bytes = self.rest.as_bytes();
+        if bytes.len() < 4 {
+            return Err("unexpected end of input".into());
         }
+        let mut n = 0u32;
+        for &b in &bytes[..4] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return Err("invalid unicode escape".into()),
+            };
+            n = n * 16 + d;
+        }
+        self.rest = &self.rest[4..];
         Ok(n)
     }
-    fn quoted(&mut self) -> Data<String> {
+    fn quoted_cow(&mut self) -> Data<Cow<'a, str>> {
         self.expect('"')?;
-        let mut s = String::new();
-        loop {
-            let c = match self.next()? {
-                '"' => return Ok(s),
-                '\\' => match self.next()? {
-                    c @ ('"' | '\\' | '/') => c,
-                    'b' => '\x08',
-                    'f' => '\x0c',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    'u' => {
-                        let mut n = self.hex()?;
-                        if (0xd800..=0xdbff).contains(&n) {
-                            if !self.eat('\\') || !self.eat('u') {
-                                return Err("missing low surrogate".into());
-                            }
-                            let low = self.hex()?;
-                            if !(0xdc00..=0xdfff).contains(&low) {
-                                return Err("invalid low surrogate".into());
-                            }
-                            n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00);
-                        }
-                        char::from_u32(n).ok_or("invalid unicode scalar")?
+        let bytes = self.rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                let slice = &self.rest[..i];
+                self.rest = &self.rest[i + 1..];
+                return Ok(Cow::Borrowed(slice));
+            }
+            if b == b'\\' {
+                let mut s = String::with_capacity(i + 16);
+                s.push_str(&self.rest[..i]);
+                self.rest = &self.rest[i..];
+                loop {
+                    let rem = self.rest.as_bytes();
+                    let mut j = 0;
+                    while j < rem.len() && rem[j] != b'"' && rem[j] != b'\\' && rem[j] >= 0x20 {
+                        j += 1;
                     }
-                    _ => return Err("invalid string escape".into()),
-                },
-                '\0'..='\x1f' => return Err("unescaped control character".into()),
-                c => c,
-            };
-            s.push(c);
+                    if j > 0 {
+                        s.push_str(&self.rest[..j]);
+                        self.rest = &self.rest[j..];
+                    }
+                    let c = match self.next()? {
+                        '"' => return Ok(Cow::Owned(s)),
+                        '\\' => match self.next()? {
+                            c @ ('"' | '\\' | '/') => c,
+                            'b' => '\x08',
+                            'f' => '\x0c',
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            'u' => {
+                                let mut n = self.hex()?;
+                                if (0xd800..=0xdbff).contains(&n) {
+                                    if !self.eat('\\') || !self.eat('u') {
+                                        return Err("missing low surrogate".into());
+                                    }
+                                    let low = self.hex()?;
+                                    if !(0xdc00..=0xdfff).contains(&low) {
+                                        return Err("invalid low surrogate".into());
+                                    }
+                                    n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00);
+                                }
+                                char::from_u32(n).ok_or("invalid unicode scalar")?
+                            }
+                            _ => return Err("invalid string escape".into()),
+                        },
+                        '\0'..='\x1f' => return Err("unescaped control character".into()),
+                        c => c,
+                    };
+                    s.push(c);
+                }
+            }
+            if b < 0x20 {
+                self.rest = &self.rest[i..];
+                return Err("unescaped control character".into());
+            }
+            i += 1;
         }
+        self.rest = "";
+        Err("unexpected end of input".into())
     }
     fn digits(&mut self) -> Data<()> {
-        let start = self.rest.len();
-        self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_digit());
-        if self.rest.len() == start {
+        let bytes = self.rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == 0 {
             return Err("expected decimal digits".into());
         }
+        self.rest = &self.rest[i..];
         Ok(())
     }
     fn json_fields(&mut self, fields: &[Shape]) -> Data<Vec<V>> {
@@ -228,7 +276,8 @@ impl<'a> Reader<'a> {
         self.count()?;
         self.space();
         match shape {
-            Shape::Text | Shape::Char => shape.scalar(&self.quoted()?),
+            Shape::Text => Ok(string(self.quoted_cow()?.into_owned())),
+            Shape::Char => shape.scalar(&self.quoted_cow()?),
             Shape::Bool => {
                 for word in ["true", "false"] {
                     if let Some(rest) = self.rest.strip_prefix(word) {
@@ -286,14 +335,16 @@ impl<'a> Reader<'a> {
                 let mut values = BTreeMap::new();
                 if !self.eat('}') {
                     loop {
-                        let key = self.quoted()?;
-                        let field = fields.get(&key).ok_or_else(|| unknown("field", &key))?;
-                        if values.contains_key(&key) {
+                        let key = self.quoted_cow()?;
+                        let field = fields
+                            .get(key.as_ref())
+                            .ok_or_else(|| unknown("field", &key))?;
+                        if values.contains_key(key.as_ref()) {
                             return Err(format!("duplicate field {key}"));
                         }
                         self.expect(':')?;
                         let v = self.json(field).map_err(|e| format!("{key}: {e}"))?;
-                        values.insert(key, v);
+                        values.insert(key.into_owned(), v);
                         self.space();
                         if self.eat('}') {
                             break;
@@ -301,23 +352,25 @@ impl<'a> Reader<'a> {
                         self.expect(',')?;
                     }
                 }
-                for (key, field) in fields {
-                    if !values.contains_key(key) {
-                        if self.require_all || !matches!(field, Shape::Maybe(_)) {
-                            return Err(format!("missing field {key}"));
+                if values.len() < fields.len() {
+                    for (key, field) in fields {
+                        if !values.contains_key(key) {
+                            if self.require_all || !matches!(field, Shape::Maybe(_)) {
+                                return Err(format!("missing field {key}"));
+                            }
+                            self.count()?;
+                            values.insert(key.clone(), variant("None", vec![])?);
                         }
-                        self.count()?;
-                        values.insert(key.clone(), variant("None", vec![])?);
                     }
                 }
                 checked(V::record(name, values, Span::default()))
             }
             Shape::Variants(tags) => {
                 self.expect('{')?;
-                let key = self.quoted()?;
+                let key = self.quoted_cow()?;
                 let (tag, fields) = tags
                     .iter()
-                    .find(|(tag, _)| short(tag) == key)
+                    .find(|(tag, _)| short(tag) == key.as_ref())
                     .ok_or_else(|| unknown("variant", &key))?;
                 self.expect(':')?;
                 let values = self.json_fields(fields)?;
@@ -337,18 +390,39 @@ fn limit(out: &str) -> Data<()> {
 }
 
 fn quote(text: &str, out: &mut String) -> Data<()> {
+    if text.len() > MAX_BYTES {
+        return Err("output exceeds 4 MiB".into());
+    }
     out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0'..='\x1f' => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            _ => out.push(c),
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => {
+                if i > start {
+                    out.push_str(&text[start..i]);
+                }
+                write!(out, "\\u{:04x}", b as u32).unwrap();
+                limit(out)?;
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&text[start..i]);
         }
+        out.push_str(esc);
         limit(out)?;
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
     }
     out.push('"');
     limit(out)
@@ -384,7 +458,10 @@ impl Shape {
     pub(crate) fn write_json(&self, value: &V, out: &mut String) -> Data<()> {
         match (self, value) {
             (Self::Text, V::Lit(L::String(s))) => quote(s, out)?,
-            (Self::Char, V::Lit(L::Char(c))) => quote(&c.to_string(), out)?,
+            (Self::Char, V::Lit(L::Char(c))) => {
+                let mut buf = [0u8; 4];
+                quote(c.encode_utf8(&mut buf), out)?;
+            }
             (Self::Bool | Self::Int | Self::Float, _) => number_or_bool(value, out)?,
             (Self::Maybe(inner), V::Variant(_, fields, _)) => {
                 if let Some(v) = fields.first() {
@@ -395,24 +472,61 @@ impl Shape {
             }
             (Self::Array(item), V::Array(values, _)) => {
                 out.push('[');
-                for (i, v) in values.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
+                match (item.as_ref(), values) {
+                    (Self::Int, crate::array::Buffer::Packed(p)) => {
+                        for (i, &w) in p.data.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            write!(out, "{}", w as i64).unwrap();
+                            limit(out)?;
+                        }
                     }
-                    item.write_json(v, out)?;
+                    (Self::Float, crate::array::Buffer::Packed(p))
+                        if p.kind == crate::array::Kind::Float =>
+                    {
+                        for (i, &w) in p.data.iter().enumerate() {
+                            let n = f64::from_bits(w);
+                            if !n.is_finite() {
+                                return Err("expected finite number or boolean".into());
+                            }
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            write!(out, "{n:?}").unwrap();
+                            limit(out)?;
+                        }
+                    }
+                    (Self::Bool, crate::array::Buffer::Packed(p)) => {
+                        for (i, &w) in p.data.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(if w != 0 { "true" } else { "false" });
+                            limit(out)?;
+                        }
+                    }
+                    _ => {
+                        for (i, v) in values.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            item.write_json(v, out)?;
+                        }
+                    }
                 }
                 out.push(']');
             }
             (Self::Tuple(fields), V::Variant(_, values, _)) => write_fields(fields, values, out)?,
             (Self::Record(_, fields), V::Record(_, values, _)) => {
                 out.push('{');
-                for (i, (key, field)) in fields.iter().enumerate() {
+                for (i, ((key, field), value)) in fields.iter().zip(values.values()).enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
                     quote(key, out)?;
                     out.push(':');
-                    field.write_json(&values[key], out)?;
+                    field.write_json(value, out)?;
                 }
                 out.push('}');
             }
@@ -431,32 +545,85 @@ impl Shape {
 
 // CSV preserves the distinction between an absent optional cell (unquoted
 // empty) and a present empty string (quoted empty).
-impl Reader<'_> {
-    fn row(&mut self, delimiter: char, width: Option<usize>) -> Data<Vec<(String, bool)>> {
-        let mut row = vec![];
+impl<'a> Reader<'a> {
+    fn row_into(
+        &mut self,
+        delimiter: char,
+        width: Option<usize>,
+        row: &mut Vec<(Cow<'a, str>, bool)>,
+    ) -> Data<()> {
+        row.clear();
+        let max_cols = width.unwrap_or(64);
+        let delim_byte = delimiter.is_ascii().then_some(delimiter as u8);
         loop {
-            if row.len() == width.unwrap_or(64) {
+            if row.len() == max_cols {
                 return Err("too many columns".into());
             }
             self.count()?;
             let quoted = self.eat('"');
-            let mut value = String::new();
-            if quoted {
+            let value = if quoted {
+                let bytes = self.rest.as_bytes();
+                let mut i = 0;
                 loop {
-                    let c = self.next()?;
-                    if c == '"' && !self.eat('"') {
-                        break;
+                    if i >= bytes.len() {
+                        self.rest = "";
+                        return Err("unexpected end of input".into());
                     }
-                    value.push(c);
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            let mut owned = String::with_capacity(i + 16);
+                            owned.push_str(&self.rest[..i]);
+                            owned.push('"');
+                            self.rest = &self.rest[i + 2..];
+                            loop {
+                                let rem = self.rest.as_bytes();
+                                let mut j = 0;
+                                while j < rem.len() && rem[j] != b'"' {
+                                    j += 1;
+                                }
+                                if j >= rem.len() {
+                                    self.rest = "";
+                                    return Err("unexpected end of input".into());
+                                }
+                                owned.push_str(&self.rest[..j]);
+                                if rem.get(j + 1) == Some(&b'"') {
+                                    owned.push('"');
+                                    self.rest = &self.rest[j + 2..];
+                                } else {
+                                    self.rest = &self.rest[j + 1..];
+                                    break;
+                                }
+                            }
+                            break Cow::Owned(owned);
+                        } else {
+                            let slice = &self.rest[..i];
+                            self.rest = &self.rest[i + 1..];
+                            break Cow::Borrowed(slice);
+                        }
+                    }
+                    i += 1;
                 }
             } else {
-                let end = self
-                    .rest
-                    .find([delimiter, '\r', '\n', '"'])
-                    .unwrap_or(self.rest.len());
-                value.push_str(&self.rest[..end]);
+                let end = if let Some(db) = delim_byte {
+                    let bytes = self.rest.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if b == db || b == b'\r' || b == b'\n' || b == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    i
+                } else {
+                    self.rest
+                        .find([delimiter, '\r', '\n', '"'])
+                        .unwrap_or(self.rest.len())
+                };
+                let slice = &self.rest[..end];
                 self.rest = &self.rest[end..];
-            }
+                Cow::Borrowed(slice)
+            };
             row.push((value, quoted));
             if self.eat(delimiter) {
                 continue;
@@ -475,7 +642,7 @@ impl Reader<'_> {
         {
             return Err(format!("expected {width} columns, found {}", row.len()));
         }
-        Ok(row)
+        Ok(())
     }
 
     fn header(&mut self, delimiter: char, width: Option<usize>) -> Data<Vec<String>> {
@@ -483,12 +650,13 @@ impl Reader<'_> {
         if self.rest.is_empty() {
             return Err("missing CSV header".into());
         }
-        let mut names = vec![];
+        let mut cells = Vec::with_capacity(width.unwrap_or(8));
+        self.row_into(delimiter, width, &mut cells)
+            .map_err(|e| format!("CSV header: {e}"))?;
+        let mut names = Vec::with_capacity(cells.len());
         let mut seen = std::collections::BTreeSet::new();
-        for (name, _) in self
-            .row(delimiter, width)
-            .map_err(|e| format!("CSV header: {e}"))?
-        {
+        for (name, _) in cells {
+            let name = name.into_owned();
             if name.is_empty() || !seen.insert(name.clone()) {
                 return Err("CSV headers must be nonempty and unique".into());
             }
@@ -503,23 +671,23 @@ impl Reader<'_> {
         let names = self.header(delimiter, None)?;
         let width = names.len();
         let mut columns = vec![Vec::new(); width];
+        let mut cells = Vec::with_capacity(width);
         while !self.rest.is_empty() {
             let n = columns[0].len();
             if n >= 65_536 / width {
                 return Err("table exceeds 65536 cells".into());
             }
-            let cells = self
-                .row(delimiter, Some(width))
+            self.row_into(delimiter, Some(width), &mut cells)
                 .map_err(|e| format!("CSV record {}: {e}", n + 2))?;
-            for ((value, quoted), column) in cells.into_iter().zip(&mut columns) {
+            for ((value, quoted), column) in cells.drain(..).zip(&mut columns) {
                 column.push(if value.is_empty() && !quoted {
                     variant("None", vec![])?
                 } else {
-                    variant("Some", vec![string(value)])?
+                    variant("Some", vec![string(value.into_owned())])?
                 });
             }
         }
-        let mut pairs = vec![];
+        let mut pairs = Vec::with_capacity(width);
         for (label, cells) in names.into_iter().zip(columns) {
             let values = checked(V::array(cells, Span::default()))?;
             pairs.push(variant(TUPLE, vec![string(label), values])?);
@@ -544,7 +712,7 @@ impl Reader<'_> {
             .iter()
             .map(|&(key, label)| (label, key))
             .collect::<BTreeMap<_, _>>();
-        let mut header = vec![];
+        let mut header = Vec::with_capacity(fields.len());
         for label in self.header(delimiter, Some(fields.len()))? {
             let key = labels
                 .get(label.as_str())
@@ -552,23 +720,23 @@ impl Reader<'_> {
             header.push((label, *key, &fields[*key]));
         }
         let mut rows = vec![];
+        let mut cells = Vec::with_capacity(fields.len());
         while !self.rest.is_empty() {
             let index = rows.len() + 2;
-            let cells = self
-                .row(delimiter, Some(fields.len()))
+            self.row_into(delimiter, Some(fields.len()), &mut cells)
                 .map_err(|e| format!("CSV record {index}: {e}"))?;
             let mut values = BTreeMap::new();
-            for ((text, quoted), (label, key, ty)) in cells.into_iter().zip(&header) {
+            for ((text, quoted), (label, key, ty)) in cells.drain(..).zip(&header) {
                 let cell = if let Shape::Maybe(inner) = ty {
                     if text.is_empty() && !quoted {
                         variant("None", vec![])
                     } else {
                         inner
-                            .csv_scalar(&text, decimal)
+                            .csv_scalar_cow(text, decimal)
                             .and_then(|v| variant("Some", vec![v]))
                     }
                 } else {
-                    ty.csv_scalar(&text, decimal)
+                    ty.csv_scalar_cow(text, decimal)
                 };
                 let v = cell.map_err(|e| format!("CSV record {index}, {label}: {e}"))?;
                 values.insert((*key).to_owned(), v);
@@ -583,14 +751,30 @@ fn cell(s: &str, out: &mut String, delimiter: char) -> Data<()> {
     if s.len() > MAX_BYTES {
         return Err("output exceeds 4 MiB".into());
     }
-    if s.is_empty() || s.starts_with('\u{feff}') || s.contains([delimiter, '"', '\r', '\n']) {
+    let needs_quote = if s.is_empty() || s.starts_with('\u{feff}') {
+        true
+    } else if delimiter.is_ascii() {
+        let db = delimiter as u8;
+        s.as_bytes()
+            .iter()
+            .any(|&b| b == db || b == b'"' || b == b'\r' || b == b'\n')
+    } else {
+        s.contains([delimiter, '"', '\r', '\n'])
+    };
+    if needs_quote {
         out.push('"');
-        for c in s.chars() {
-            if c == '"' {
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                out.push_str(&s[start..=i]);
                 out.push('"');
+                limit(out)?;
+                start = i + 1;
             }
-            out.push(c);
-            limit(out)?;
+        }
+        if start < bytes.len() {
+            out.push_str(&s[start..]);
         }
         out.push('"');
     } else {
@@ -600,14 +784,25 @@ fn cell(s: &str, out: &mut String, delimiter: char) -> Data<()> {
 }
 
 impl Shape {
-    fn csv_scalar(&self, text: &str, decimal: char) -> Data<V> {
+    fn csv_scalar_cow(&self, text: Cow<'_, str>, decimal: char) -> Data<V> {
+        if matches!(self, Self::Text) {
+            return Ok(string(text.into_owned()));
+        }
         if decimal == ',' && matches!(self, Self::Float) {
             if text.contains('.') {
                 return Err("expected decimal comma".into());
             }
+            if text.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &b) in buf.iter_mut().zip(text.as_bytes()) {
+                    *dst = if b == b',' { b'.' } else { b };
+                }
+                let s = std::str::from_utf8(&buf[..text.len()]).unwrap();
+                return self.scalar(s);
+            }
             return self.scalar(&text.replace(',', "."));
         }
-        self.scalar(text)
+        self.scalar(&text)
     }
 
     fn csv_run(&self, name: &str, args: &[V], columns: &[(&str, &str)]) -> Data<V> {
@@ -630,7 +825,15 @@ impl Shape {
                 Reader::input(&args[0])?.csv(self, columns, delimiter, decimal)
             }
             "Csv.encode" | "Csv.encode_with" | "Csv.encode_sorted" => {
-                let mut output = String::new();
+                let row_count = match &args[0] {
+                    V::Array(rows, _) => rows.len(),
+                    _ => 0,
+                };
+                let cap = row_count
+                    .saturating_mul(columns.len())
+                    .saturating_mul(8)
+                    .min(MAX_BYTES);
+                let mut output = String::with_capacity(cap);
                 let mut columns = columns.to_vec();
                 if name == "Csv.encode_sorted" {
                     columns.sort_unstable();
@@ -659,6 +862,8 @@ impl Shape {
             cell(label, out, delimiter)?;
         }
         out.push_str("\r\n");
+        let mut scratch = String::with_capacity(32);
+        let direct_scalar = decimal == '.' && !matches!(delimiter, '.' | '-' | '+' | 'e' | 'E');
         for row in rows.iter() {
             let V::Record(_, values, _) = row else {
                 unreachable!()
@@ -676,14 +881,22 @@ impl Shape {
                 };
                 match value {
                     V::Lit(L::String(s)) => cell(s, out, delimiter)?,
-                    V::Lit(L::Char(c)) => cell(&c.to_string(), out, delimiter)?,
+                    V::Lit(L::Char(c)) => {
+                        let mut buf = [0u8; 4];
+                        cell(c.encode_utf8(&mut buf), out, delimiter)?;
+                    }
+                    _ if direct_scalar => {
+                        number_or_bool(value, out)?;
+                    }
                     _ => {
-                        let mut text = String::new();
-                        number_or_bool(value, &mut text)?;
-                        if decimal == ',' {
-                            text = text.replace('.', ",");
+                        scratch.clear();
+                        number_or_bool(value, &mut scratch)?;
+                        if decimal == ',' && scratch.contains('.') {
+                            let replaced = scratch.replace('.', ",");
+                            cell(&replaced, out, delimiter)?;
+                        } else {
+                            cell(&scratch, out, delimiter)?;
                         }
-                        cell(&text, out, delimiter)?;
                     }
                 }
             }

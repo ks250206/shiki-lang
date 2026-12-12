@@ -11,19 +11,19 @@ pub fn decode[T, W](text: String, read: fn(String) -> Result[W, String], adapt: 
 
 pub fn rename[T](fields: Array[(String, T)], from: String, to: String) -> Result[Array[(String, T)], String] {
   if from.is_empty() || to.is_empty() { return Err("expected nonempty field names") }
-  let mut found = false
-  let mut renamed: Array[(String, T)] = []
-  for pair in fields {
-    if pair.0 == from {
-      if found { return Err("duplicate source field") }
-      found = true
-      renamed = renamed.push((to, pair.1))
-    } else {
-      if pair.0 == to { return Err("field name collision") }
-      renamed = renamed.push(pair)
+  let mut found_idx = -1
+  for i in 0..<fields.len() {
+    let k = fields[i].0
+    if k == from {
+      if found_idx >= 0 { return Err("duplicate source field") }
+      found_idx = i
+    } else if k == to {
+      return Err("field name collision")
     }
   }
-  if !found { return Err("missing source field") }
+  if found_idx < 0 { return Err("missing source field") }
+  let mut renamed = fields
+  renamed[found_idx] = (to, fields[found_idx].1)
   Ok(renamed)
 }
 
@@ -41,35 +41,22 @@ pub fn with_default[T](fields: Array[(String, T)], key: String, value: T) -> Res
 }
 
 pub fn omit[T](fields: Array[(String, T)], keys: Array[String]) -> Array[(String, T)] {
-  let mut out: Array[(String, T)] = []
-  for pair in fields {
-    if !keys.contains(pair.0) {
-      out = out.push(pair)
-    }
-  }
-  out
+  if keys.is_empty() { return fields }
+  let drop = keys.iter().to_sorted_set()
+  fields.iter().filter(fn(pair: (String, T)) { !drop.contains(pair.0) }).collect()
 }
 
 pub fn pick[T](fields: Array[(String, T)], keys: Array[String]) -> Array[(String, T)] {
-  let mut out: Array[(String, T)] = []
-  for pair in fields {
-    if keys.contains(pair.0) {
-      out = out.push(pair)
-    }
-  }
-  out
+  if keys.is_empty() { return [] }
+  let keep = keys.iter().to_sorted_set()
+  fields.iter().filter(fn(pair: (String, T)) { keep.contains(pair.0) }).collect()
 }
 
 pub fn merge[T](base: Array[(String, T)], overrides: Array[(String, T)]) -> Array[(String, T)] {
-  let mut override_keys: Array[String] = []
-  for pair in overrides {
-    override_keys = override_keys.push(pair.0)
-  }
-  let mut out = omit(base, override_keys)
-  for pair in overrides {
-    out = out.push(pair)
-  }
-  out
+  if overrides.is_empty() { return base }
+  let drop = overrides.iter().map(fn(pair: (String, T)) { pair.0 }).to_sorted_set()
+  let kept = base.iter().filter(fn(pair: (String, T)) { !drop.contains(pair.0) }).collect()
+  kept.concat(overrides)
 }
 
 // --- Dynamic JSON Value AST, RFC 8259 parser, serializer, and JSON Pointer ---
@@ -93,6 +80,7 @@ fn skip_ws(cs: Array[Char], pos: Int) -> Int {
 }
 
 fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
+  if start >= end { return "" }
   cs.slice(start, end).unwrap().iter().map(fn(c: Char) { c.to_string() }).collect().join("")
 }
 
@@ -100,15 +88,27 @@ fn parse_string_at(cs: Array[Char], start: Int) -> Result[(String, Int), String]
   if start >= cs.len() || cs[start] != '"' {
     return Err("expected opening quote")
   }
-  // Locate the closing quote, then let the typed codec validate escapes,
-  // including UTF-16 surrogate pairs, for both values and object keys.
+  // Fast path: unescaped strings without control chars slice directly from `cs` in O(len).
+  // Escaped strings delegate to the typed codec for RFC 8259 & UTF-16 surrogate validation.
   let mut i = start + 1
+  let mut has_escape = false
   while i < cs.len() {
-    if cs[i] == '"' {
+    let ch = cs[i]
+    if ch == '"' {
+      if !has_escape {
+        return Ok((slice_chars(cs, start + 1, i), i + 1))
+      }
       let text: String = Json.decode(slice_chars(cs, start, i + 1))?
       return Ok((text, i + 1))
     }
-    if cs[i] == '\\' { i += 1 }
+    if ch == '\\' {
+      has_escape = true
+      i += 2
+      continue
+    }
+    if ch < ' ' {
+      return Err("unescaped control character in JSON string")
+    }
     i += 1
   }
   Err("unterminated JSON string")
@@ -116,23 +116,25 @@ fn parse_string_at(cs: Array[Char], start: Int) -> Result[(String, Int), String]
 
 fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int), String] {
   if depth > 64 { return Err("JSON nesting limit exceeded") }
-  let i = skip_ws(cs, start)
-  if i >= cs.len() { return Err("unexpected end of JSON input") }
+  let n = cs.len()
+  let mut i = start
+  while i < n && (cs[i] == ' ' || cs[i] == '\t' || cs[i] == '\n' || cs[i] == '\r') { i += 1 }
+  if i >= n { return Err("unexpected end of JSON input") }
   let c = cs[i]
   if c == 'n' {
-    if i + 4 <= cs.len() && slice_chars(cs, i, i + 4) == "null" {
+    if i + 4 <= n && cs[i + 1] == 'u' && cs[i + 2] == 'l' && cs[i + 3] == 'l' {
       return Ok((Null, i + 4))
     }
     return Err("invalid literal")
   }
   if c == 't' {
-    if i + 4 <= cs.len() && slice_chars(cs, i, i + 4) == "true" {
+    if i + 4 <= n && cs[i + 1] == 'r' && cs[i + 2] == 'u' && cs[i + 3] == 'e' {
       return Ok((Bool(true), i + 4))
     }
     return Err("invalid literal")
   }
   if c == 'f' {
-    if i + 5 <= cs.len() && slice_chars(cs, i, i + 5) == "false" {
+    if i + 5 <= n && cs[i + 1] == 'a' && cs[i + 2] == 'l' && cs[i + 3] == 's' && cs[i + 4] == 'e' {
       return Ok((Bool(false), i + 5))
     }
     return Err("invalid literal")
@@ -142,40 +144,63 @@ fn parse_value_at(cs: Array[Char], start: Int, depth: Int) -> Result[(Value, Int
     return Ok((Text(s), next))
   }
   if c == '[' {
-    let mut cur = skip_ws(cs, i + 1)
-    let mut items: Array[Value] = []
-    if cur < cs.len() && cs[cur] == ']' {
-      return Ok((List(items), cur + 1))
+    let mut cur = i + 1
+    while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
+    if cur < n && cs[cur] == ']' {
+      return Ok((List([]), cur + 1))
     }
+    let mut items: Deque[Value] = Deque.new()
     loop {
       let (item, next) = parse_value_at(cs, cur, depth + 1)?
-      items = items.push(item)
-      cur = skip_ws(cs, next)
-      if cur >= cs.len() { return Err("unterminated JSON array") }
-      if cs[cur] == ']' { return Ok((List(items), cur + 1)) }
+      items = items.push_back(item)
+      cur = next
+      while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
+      if cur >= n { return Err("unterminated JSON array") }
+      if cs[cur] == ']' { return Ok((List(items.iter().collect()), cur + 1)) }
       if cs[cur] != ',' { return Err("expected ',' or ']' in JSON array") }
       cur += 1
     }
   }
   if c == '{' {
-    let mut cur = skip_ws(cs, i + 1)
-    let mut entries: Array[(String, Value)] = []
-    if cur < cs.len() && cs[cur] == '}' {
-      return Ok((Object(entries), cur + 1))
+    let mut cur = i + 1
+    while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
+    if cur < n && cs[cur] == '}' {
+      return Ok((Object([]), cur + 1))
     }
+    let mut entries_q: Deque[(String, Value)] = Deque.new()
     loop {
-      cur = skip_ws(cs, cur)
+      while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
       let (key, after_key) = parse_string_at(cs, cur)?
-      for existing in entries {
-        if existing.0 == key { return Err("duplicate JSON object key: " + key) }
-      }
-      cur = skip_ws(cs, after_key)
-      if cur >= cs.len() || cs[cur] != ':' { return Err("expected ':' after object key") }
+      cur = after_key
+      while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
+      if cur >= n || cs[cur] != ':' { return Err("expected ':' after object key") }
       let (val, next) = parse_value_at(cs, cur + 1, depth + 1)?
-      entries = entries.push((key, val))
-      cur = skip_ws(cs, next)
-      if cur >= cs.len() { return Err("unterminated JSON object") }
-      if cs[cur] == '}' { return Ok((Object(entries), cur + 1)) }
+      entries_q = entries_q.push_back((key, val))
+      cur = next
+      while cur < n && (cs[cur] == ' ' || cs[cur] == '\t' || cs[cur] == '\n' || cs[cur] == '\r') { cur += 1 }
+      if cur >= n { return Err("unterminated JSON object") }
+      if cs[cur] == '}' {
+        let entries = entries_q.iter().collect()
+        let m = entries.len()
+        if m <= 8 {
+          for a in 0..<m {
+            let ka = entries[a].0
+            for b in (a + 1)..<m {
+              if entries[b].0 == ka { return Err("duplicate JSON object key: " + ka) }
+            }
+          }
+        } else {
+          let unique = entries.iter().map(fn(p: (String, Value)) { p.0 }).to_sorted_set().len()
+          if unique != m {
+            let mut seen: Set[String] = Set.new()
+            for p in entries {
+              if seen.contains(p.0) { return Err("duplicate JSON object key: " + p.0) }
+              seen = seen.insert(p.0)
+            }
+          }
+        }
+        return Ok((Object(entries), cur + 1))
+      }
       if cs[cur] != ',' { return Err("expected ',' or '}' in JSON object") }
       cur += 1
     }
@@ -244,10 +269,17 @@ pub fn parse_json(text: String) -> Result[Value, String] {
 
 // Preserve the infallible API for long strings by quoting smaller pieces
 // when the typed codec reaches its 4 MiB output bound.
+fn quote_json_string(s: String) -> String {
+  match Json.encode(s) {
+    Ok(quoted) => quoted,
+    Err(_) => "\"" + escape_json_string(s) + "\"",
+  }
+}
+
 fn escape_json_string(s: String) -> String {
   match Json.encode(s) {
     Ok(quoted) => quoted.substring(1, quoted.len() - 1).unwrap(),
-    Err(e) => {
+    Err(_) => {
       let mid = s.len() / 2
       escape_json_string(s.substring(0, mid).unwrap()) + escape_json_string(s.substring(mid, s.len()).unwrap())
     },
@@ -260,39 +292,31 @@ fn render_json(v: Value, indent: Int, level: Int) -> String {
     Bool(b) => if b { "true" } else { "false" },
     Int(n) => n.to_string(),
     Float(x) => x.to_string(),
-    Text(s) => "\"" + escape_json_string(s) + "\"",
+    Text(s) => quote_json_string(s),
     List(items) => {
       if items.is_empty() { return "[]" }
       if indent <= 0 {
-        let mut parts: Array[String] = []
-        for item in items {
-          parts = parts.push(render_json(item, 0, 0))
-        }
+        let parts = items.iter().map(fn(item: Value) { render_json(item, 0, 0) }).collect()
         return "[" + parts.join(",") + "]"
       }
       let pad = " ".repeat(indent * (level + 1))
       let close_pad = " ".repeat(indent * level)
-      let mut parts: Array[String] = []
-      for item in items {
-        parts = parts.push(pad + render_json(item, indent, level + 1))
-      }
+      let parts = items.iter().map(fn(item: Value) { pad + render_json(item, indent, level + 1) }).collect()
       "[\n" + parts.join(",\n") + "\n" + close_pad + "]"
     }
     Object(entries) => {
       if entries.is_empty() { return "{}" }
       if indent <= 0 {
-        let mut parts: Array[String] = []
-        for pair in entries {
-          parts = parts.push("\"" + escape_json_string(pair.0) + "\":" + render_json(pair.1, 0, 0))
-        }
+        let parts = entries.iter().map(fn(pair: (String, Value)) {
+          quote_json_string(pair.0) + ":" + render_json(pair.1, 0, 0)
+        }).collect()
         return "{" + parts.join(",") + "}"
       }
       let pad = " ".repeat(indent * (level + 1))
       let close_pad = " ".repeat(indent * level)
-      let mut parts: Array[String] = []
-      for pair in entries {
-        parts = parts.push(pad + "\"" + escape_json_string(pair.0) + "\": " + render_json(pair.1, indent, level + 1))
-      }
+      let parts = entries.iter().map(fn(pair: (String, Value)) {
+        pad + quote_json_string(pair.0) + ": " + render_json(pair.1, indent, level + 1)
+      }).collect()
       "{\n" + parts.join(",\n") + "\n" + close_pad + "}"
     }
   }
@@ -355,22 +379,18 @@ pub fn get_path(root: Value, pointer: String) -> Result[Option[Value], String] {
 }
 
 pub fn parse_jsonl(text: String) -> Result[Array[Value], String] {
-  let mut out: Array[Value] = []
+  let mut out: Deque[Value] = Deque.new()
   for raw in text.lines() {
     let line = raw.trim()
     if !line.is_empty() {
-      out = out.push(parse_json(line)?)
+      out = out.push_back(parse_json(line)?)
     }
   }
-  Ok(out)
+  Ok(out.iter().collect())
 }
 
 pub fn stringify_jsonl(values: Array[Value]) -> String {
-  let mut lines: Array[String] = []
-  for v in values {
-    lines = lines.push(stringify_json(v))
-  }
-  lines.join("\n")
+  values.iter().map(fn(v: Value) { stringify_json(v) }).collect().join("\n")
 }
 
 impl Value {

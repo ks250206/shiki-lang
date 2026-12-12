@@ -363,25 +363,27 @@ pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String]
   if count < 0 || count > 65536 { return Err("invalid linspace count") }
   if count == 0 { return Ok([]) }
   if count == 1 { return Ok([start]) }
-  let mut out: Array[F64] = []
   let denom = (count - 1).to_f64()
-  for i in 0..<count {
-    let t = i.to_f64() / denom
-    out = out.push(if i == count - 1 { stop } else { lerp(start, stop, t) })
-  }
-  Ok(out)
+  let span = stop - start
+  let last = count - 1
+  Ok((0..<count).map(fn(i: Int) { if i == last { stop } else { start + span * (i.to_f64() / denom) } }).collect())
 }
 
 pub fn logspace(start_exp: F64, stop_exp: F64, count: Int) -> Result[Array[F64], String] {
   if start_exp < -300.0 || start_exp > 300.0 || stop_exp < -300.0 || stop_exp > 300.0 {
     return Err("logspace exponent out of range")
   }
-  let exps = linspace(start_exp, stop_exp, count)?
-  let mut out: Array[F64] = []
-  for e_val in exps {
-    out = out.push((10.0).pow(e_val))
-  }
-  Ok(out)
+  if !start_exp.is_finite() || !stop_exp.is_finite() { return Err("non-finite linspace endpoint") }
+  if count < 0 || count > 65536 { return Err("invalid linspace count") }
+  if count == 0 { return Ok([]) }
+  if count == 1 { return Ok([(10.0).pow(start_exp)]) }
+  let denom = (count - 1).to_f64()
+  let span = stop_exp - start_exp
+  let last = count - 1
+  Ok((0..<count).map(fn(i: Int) {
+    let e_val = if i == last { stop_exp } else { start_exp + span * (i.to_f64() / denom) }
+    (10.0).pow(e_val)
+  }).collect())
 }
 
 // Named tolerance options (ADR 0067) to prevent swapping `rel_tol` (>= 0) and `abs_tol` (>= 0).

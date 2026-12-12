@@ -60,15 +60,25 @@ fn check_byte(b: Int) -> Result[Int, String] {
   if b < 0 || b > 255 { Err("byte outside 0..255") } else { Ok(b) }
 }
 
+fn concat_range(chunks: Array[Array[Int]], lo: Int, hi: Int) -> Array[Int] {
+  let count = hi - lo
+  if count <= 0 { return [] }
+  if count == 1 { return chunks[lo] }
+  let mid = lo + count / 2
+  concat_range(chunks, lo, mid).concat(concat_range(chunks, mid, hi))
+}
+
 pub fn concat(chunks: Array[Array[Int]]) -> Result[Array[Int], String] {
-  let mut out: Array[Int] = []
+  let mut total = 0
   for chunk in chunks {
     for b in chunk {
-      if out.len() >= 524288 { return Err("byte limit exceeded") }
-      out = out.push(check_byte(b)?)
+      if total >= 524288 { return Err("byte limit exceeded") }
+      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      total += 1
     }
   }
-  Ok(out)
+  if total == 0 { return Ok([]) }
+  Ok(concat_range(chunks, 0, chunks.len()))
 }
 
 pub fn slice(data: Array[Int], start: Int, end: Int) -> Result[Array[Int], String] {
@@ -93,18 +103,47 @@ pub fn ends_with(data: Array[Int], suffix: Array[Int]) -> Bool {
 }
 
 pub fn index_of(data: Array[Int], needle: Array[Int]) -> Option[Int] {
-  if needle.is_empty() { return Some(0) }
-  if needle.len() > data.len() { return None }
-  let limit = data.len() - needle.len()
-  for i in 0..=limit {
-    let mut matched = true
-    for j in 0..<needle.len() {
-      if data[i + j] != needle[j] {
-        matched = false
-        break
+  let m = needle.len()
+  if m == 0 { return Some(0) }
+  let n = data.len()
+  if m > n { return None }
+  if m <= 4 {
+    let limit = n - m
+    let first = needle[0]
+    for i in 0..=limit {
+      if data[i] != first { continue }
+      let mut matched = true
+      for j in 1..<m {
+        if data[i + j] != needle[j] {
+          matched = false
+          break
+        }
       }
+      if matched { return Some(i) }
     }
-    if matched { return Some(i) }
+    return None
+  }
+  // Knuth–Morris–Pratt O(n + m) search for longer needles.
+  let mut lps = (0..<m).map(fn(idx: Int) { 0 }).collect()
+  let mut k = 0
+  for i in 1..<m {
+    while k > 0 && needle[i] != needle[k] {
+      k = lps[k - 1]
+    }
+    if needle[i] == needle[k] {
+      k += 1
+      lps[i] = k
+    }
+  }
+  let mut j = 0
+  for i in 0..<n {
+    while j > 0 && data[i] != needle[j] {
+      j = lps[j - 1]
+    }
+    if data[i] == needle[j] {
+      j += 1
+      if j == m { return Some(i - m + 1) }
+    }
   }
   None
 }

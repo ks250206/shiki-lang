@@ -1,14 +1,346 @@
 use super::{Data, result, string, text};
 use crate::{codec::Shape, value::Value as V};
-use shiki_syntax::{Fallible, Span};
+use shiki_syntax::{Fallible, Literal as L, Span, TUPLE};
+use std::collections::BTreeMap;
+
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_VALUES: usize = 262144;
+
+fn short(name: &str) -> &str {
+    name.rsplit("::").next().unwrap()
+}
+
+fn unknown(kind: &str, key: &str) -> String {
+    let preview = key.chars().take(64).collect::<String>();
+    format!("unknown {kind} {preview:?}")
+}
+
+fn count(remaining: &mut usize) -> Data<()> {
+    *remaining = remaining.checked_sub(1).ok_or("too many values")?;
+    Ok(())
+}
+
+fn variant(name: &str, fields: Vec<V>) -> Data<V> {
+    V::variant(name, fields, Span::default()).map_err(|d| d.message)
+}
+
+fn to_json_value(shape: &Shape, value: &V) -> Data<serde_json::Value> {
+    use serde_json::{Map, Number, Value as J};
+    Ok(match (shape, value) {
+        (Shape::Text, V::Lit(L::String(s))) => J::String(s.clone()),
+        (Shape::Char, V::Lit(L::Char(c))) => J::String(c.to_string()),
+        (Shape::Bool, V::Lit(L::Bool(b))) => J::Bool(*b),
+        (Shape::Int, V::Lit(L::Int(n))) => J::Number((*n).into()),
+        (Shape::Float, V::Tracked(n, _)) => {
+            crate::autodiff::unsupported();
+            J::Number(
+                Number::from_f64(*n)
+                    .ok_or_else(|| "expected finite number or boolean".to_string())?,
+            )
+        }
+        (Shape::Float, V::Lit(L::Float(n))) => J::Number(
+            Number::from_f64(*n).ok_or_else(|| "expected finite number or boolean".to_string())?,
+        ),
+        (Shape::Maybe(inner), V::Variant(_, fields, _)) => match fields.first() {
+            Some(v) => to_json_value(inner, v)?,
+            None => J::Null,
+        },
+        (Shape::Array(item), V::Array(values, _)) => {
+            let mut out = Vec::with_capacity(values.len());
+            match (item.as_ref(), values) {
+                (Shape::Int, crate::array::Buffer::Packed(p)) => {
+                    for &w in &p.data {
+                        out.push(J::Number((w as i64).into()));
+                    }
+                }
+                (Shape::Float, crate::array::Buffer::Packed(p))
+                    if p.kind == crate::array::Kind::Float =>
+                {
+                    for &w in &p.data {
+                        let n = f64::from_bits(w);
+                        out.push(J::Number(Number::from_f64(n).ok_or_else(|| {
+                            "expected finite number or boolean".to_string()
+                        })?));
+                    }
+                }
+                (Shape::Bool, crate::array::Buffer::Packed(p)) => {
+                    for &w in &p.data {
+                        out.push(J::Bool(w != 0));
+                    }
+                }
+                _ => {
+                    for v in values.iter() {
+                        out.push(to_json_value(item, v)?);
+                    }
+                }
+            }
+            J::Array(out)
+        }
+        (Shape::Tuple(fields), V::Variant(_, values, _)) => {
+            let mut out = Vec::with_capacity(fields.len());
+            for (s, v) in fields.iter().zip(values.iter()) {
+                out.push(to_json_value(s, v)?);
+            }
+            J::Array(out)
+        }
+        (Shape::Record(_, fields), V::Record(_, values, _)) => {
+            let mut map = Map::with_capacity(fields.len());
+            for ((k, field), v) in fields.iter().zip(values.values()) {
+                map.insert(k.clone(), to_json_value(field, v)?);
+            }
+            J::Object(map)
+        }
+        (Shape::Variants(tags), V::Variant(tag, values, _)) => {
+            let mut arr = Vec::with_capacity(values.len());
+            for (s, v) in tags[tag].iter().zip(values.iter()) {
+                arr.push(to_json_value(s, v)?);
+            }
+            let mut map = Map::with_capacity(1);
+            map.insert(short(tag).to_owned(), J::Array(arr));
+            J::Object(map)
+        }
+        _ => return Err("expected finite number or boolean".into()),
+    })
+}
+
+fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usize) -> Data<V> {
+    use serde_json::Value as J;
+    count(remaining)?;
+    match shape {
+        Shape::Text => match value {
+            J::String(s) => Ok(string(s.clone())),
+            _ => Err("expected '\"'".into()),
+        },
+        Shape::Char => match value {
+            J::String(s) => {
+                let mut chars = s.chars();
+                let c = chars.next().ok_or("expected one character")?;
+                if chars.next().is_some() {
+                    return Err("expected one character".into());
+                }
+                Ok(V::Lit(L::Char(c)))
+            }
+            _ => Err("expected '\"'".into()),
+        },
+        Shape::Bool => match value {
+            J::Bool(b) => Ok(V::Lit(L::Bool(*b))),
+            _ => Err("expected true or false".into()),
+        },
+        Shape::Int => match value {
+            J::Number(n) => n
+                .as_i64()
+                .map(|x| V::Lit(L::Int(x)))
+                .ok_or_else(|| "expected signed 64-bit integer".into()),
+            _ => Err("expected decimal digits".into()),
+        },
+        Shape::Float => match value {
+            J::Number(n) => n
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .map(|x| V::Lit(L::Float(x)))
+                .ok_or_else(|| "expected finite F64".into()),
+            _ => Err("expected decimal digits".into()),
+        },
+        Shape::Maybe(inner) => match value {
+            J::Null => variant("None", vec![]),
+            other => variant("Some", vec![from_json_value(inner, other, remaining)?]),
+        },
+        Shape::Array(item) => match value {
+            J::Array(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(from_json_value(item, x, remaining)?);
+                }
+                V::array(out, Span::default()).map_err(|d| d.message)
+            }
+            _ => Err("expected '['".into()),
+        },
+        Shape::Tuple(fields) => match value {
+            J::Array(xs) if xs.len() == fields.len() => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (f, x) in fields.iter().zip(xs) {
+                    out.push(from_json_value(f, x, remaining)?);
+                }
+                variant(TUPLE, out)
+            }
+            _ => Err("expected tuple array".into()),
+        },
+        Shape::Record(name, fields) => match value {
+            J::Object(map) => {
+                let mut values = BTreeMap::new();
+                for (k, v) in map {
+                    let field = fields.get(k).ok_or_else(|| unknown("field", k))?;
+                    let parsed =
+                        from_json_value(field, v, remaining).map_err(|e| format!("{k}: {e}"))?;
+                    values.insert(k.clone(), parsed);
+                }
+                if values.len() < fields.len() {
+                    for (k, field) in fields {
+                        if !values.contains_key(k) {
+                            if !matches!(field, Shape::Maybe(_)) {
+                                return Err(format!("missing field {k}"));
+                            }
+                            count(remaining)?;
+                            values.insert(k.clone(), variant("None", vec![])?);
+                        }
+                    }
+                }
+                V::record(name, values, Span::default()).map_err(|d| d.message)
+            }
+            _ => Err("expected '{'".into()),
+        },
+        Shape::Variants(tags) => match value {
+            J::Object(map) if map.len() == 1 => {
+                let (k, v) = map.iter().next().unwrap();
+                let (tag, fields) = tags
+                    .iter()
+                    .find(|(t, _)| short(t) == k.as_str())
+                    .ok_or_else(|| unknown("variant", k))?;
+                let J::Array(xs) = v else {
+                    return Err("expected '['".into());
+                };
+                if xs.len() != fields.len() {
+                    return Err("expected ']'".into());
+                }
+                let mut out = Vec::with_capacity(fields.len());
+                for (f, x) in fields.iter().zip(xs) {
+                    out.push(from_json_value(f, x, remaining)?);
+                }
+                variant(tag, out)
+            }
+            _ => Err("expected '{'".into()),
+        },
+    }
+}
+
+fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) -> Data<V> {
+    count(remaining)?;
+    match shape {
+        Shape::Record(name, fields) => {
+            let mut values = BTreeMap::new();
+            for (k, v) in table {
+                let field = fields.get(k).ok_or_else(|| unknown("field", k))?;
+                let parsed =
+                    from_toml_value(field, v, remaining).map_err(|e| format!("{k}: {e}"))?;
+                values.insert(k.clone(), parsed);
+            }
+            if values.len() < fields.len() {
+                for (k, field) in fields {
+                    if !values.contains_key(k) {
+                        if !matches!(field, Shape::Maybe(_)) {
+                            return Err(format!("missing field {k}"));
+                        }
+                        count(remaining)?;
+                        values.insert(k.clone(), variant("None", vec![])?);
+                    }
+                }
+            }
+            V::record(name, values, Span::default()).map_err(|d| d.message)
+        }
+        Shape::Variants(tags) if table.len() == 1 => {
+            let (k, v) = table.iter().next().unwrap();
+            let (tag, fields) = tags
+                .iter()
+                .find(|(t, _)| short(t) == k.as_str())
+                .ok_or_else(|| unknown("variant", k))?;
+            let toml::Value::Array(xs) = v else {
+                return Err("expected '['".into());
+            };
+            if xs.len() != fields.len() {
+                return Err("expected ']'".into());
+            }
+            let mut out = Vec::with_capacity(fields.len());
+            for (f, x) in fields.iter().zip(xs) {
+                out.push(from_toml_value(f, x, remaining)?);
+            }
+            variant(tag, out)
+        }
+        Shape::Maybe(inner) => {
+            // Re-credit count since Shape::Maybe wraps a nested table.
+            *remaining += 1;
+            variant("Some", vec![from_toml_table(inner, table, remaining)?])
+        }
+        _ => Err("expected TOML table".into()),
+    }
+}
+
+fn from_toml_value(shape: &Shape, value: &toml::Value, remaining: &mut usize) -> Data<V> {
+    use toml::Value as T;
+    match value {
+        T::Float(n) if !n.is_finite() => return Err("TOML: non-finite number".into()),
+        T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+        _ => {}
+    }
+    if let Shape::Maybe(inner) = shape {
+        count(remaining)?;
+        return variant("Some", vec![from_toml_value(inner, value, remaining)?]);
+    }
+    if let T::Table(table) = value {
+        return from_toml_table(shape, table, remaining);
+    }
+    count(remaining)?;
+    match shape {
+        Shape::Text => match value {
+            T::String(s) => Ok(string(s.clone())),
+            _ => Err("expected '\"'".into()),
+        },
+        Shape::Char => match value {
+            T::String(s) => {
+                let mut chars = s.chars();
+                let c = chars.next().ok_or("expected one character")?;
+                if chars.next().is_some() {
+                    return Err("expected one character".into());
+                }
+                Ok(V::Lit(L::Char(c)))
+            }
+            _ => Err("expected '\"'".into()),
+        },
+        Shape::Bool => match value {
+            T::Boolean(b) => Ok(V::Lit(L::Bool(*b))),
+            _ => Err("expected true or false".into()),
+        },
+        Shape::Int => match value {
+            T::Integer(n) => Ok(V::Lit(L::Int(*n))),
+            _ => Err("expected signed 64-bit integer".into()),
+        },
+        Shape::Float => match value {
+            T::Float(n) => Ok(V::Lit(L::Float(*n))),
+            T::Integer(n) => Ok(V::Lit(L::Float(*n as f64))),
+            _ => Err("expected finite F64".into()),
+        },
+        Shape::Array(item) => match value {
+            T::Array(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(from_toml_value(item, x, remaining)?);
+                }
+                V::array(out, Span::default()).map_err(|d| d.message)
+            }
+            _ => Err("expected '['".into()),
+        },
+        Shape::Tuple(fields) => match value {
+            T::Array(xs) if xs.len() == fields.len() => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (f, x) in fields.iter().zip(xs) {
+                    out.push(from_toml_value(f, x, remaining)?);
+                }
+                variant(TUPLE, out)
+            }
+            _ => Err("expected tuple array".into()),
+        },
+        Shape::Record(..) | Shape::Variants(..) => Err("expected '{'".into()),
+        Shape::Maybe(_) => unreachable!(),
+    }
+}
+
 // The format parser is responsible for syntax, duplicate keys and resource
 // limits. Only the checked Shape constructs Shiki records, options and enums.
-fn decode(text: &str, yaml: bool) -> Data<String> {
-    if text.len() > MAX_BYTES {
+fn decode_direct(shape: &Shape, raw: &str, yaml: bool) -> Data<V> {
+    if raw.len() > MAX_BYTES {
         return Err("input exceeds 4 MiB".into());
     }
-    let value: serde_json::Value = if yaml {
+    let mut remaining = MAX_VALUES;
+    if yaml {
         use serde_saphyr::{Budget, MergeKeyPolicy, NonFiniteFloatPolicy, Options};
         let mut options = Options::default();
         let mut budget = Budget::default();
@@ -21,36 +353,22 @@ fn decode(text: &str, yaml: bool) -> Data<String> {
         options.budget = Some(budget);
         options.merge_keys = MergeKeyPolicy::Error;
         options.non_finite_float_policy = NonFiniteFloatPolicy::Reject;
-        serde_saphyr::from_str_with_options(text, options).map_err(|e| {
-            format!(
-                "YAML: {}",
-                e.to_string().chars().take(256).collect::<String>()
-            )
-        })?
+        let value: serde_json::Value =
+            serde_saphyr::from_str_with_options(raw, options).map_err(|e| {
+                format!(
+                    "YAML: {}",
+                    e.to_string().chars().take(256).collect::<String>()
+                )
+            })?;
+        from_json_value(shape, &value, &mut remaining)
     } else {
-        let doc: toml::Table =
-            toml::from_str(text).map_err(|e| format!("TOML: {}", e.message()))?;
-        // JSON represents non-finite numbers as null. Reject them first so
-        // they cannot turn into an absent Option, including in nested tables.
-        let mut pending = doc.values().collect::<Vec<_>>();
-        while let Some(item) = pending.pop() {
-            match item {
-                toml::Value::Float(n) if !n.is_finite() => {
-                    return Err("TOML: non-finite number".into());
-                }
-                toml::Value::Datetime(_) => return Err("TOML: quote dates and times".into()),
-                toml::Value::Array(xs) => pending.extend(xs),
-                toml::Value::Table(row) => pending.extend(row.values()),
-                _ => {}
-            }
-        }
-        serde_json::to_value(doc).map_err(|e| e.to_string())?
-    };
-    serde_json::to_string(&value).map_err(|e| e.to_string())
+        let doc: toml::Table = toml::from_str(raw).map_err(|e| format!("TOML: {}", e.message()))?;
+        from_toml_table(shape, &doc, &mut remaining)
+    }
 }
 
-fn encode(json: &str, yaml: bool) -> Data<V> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+fn encode_direct(shape: &Shape, input: &V, yaml: bool) -> Data<V> {
+    let value = to_json_value(shape, input)?;
     let out = if yaml {
         serde_saphyr::to_string(&value).map_err(|e| e.to_string())?
     } else {
@@ -65,17 +383,8 @@ fn encode(json: &str, yaml: bool) -> Data<V> {
 pub fn convert(shape: &Shape, name: &str, input: &V, span: Span) -> Fallible<V> {
     let yaml = name.starts_with("Yaml.");
     if name.ends_with(".decode") {
-        return match decode(text(input), yaml) {
-            Ok(s) => shape.run("Json.decode", &string(s), span),
-            Err(e) => result(Err(e), span),
-        };
+        result(decode_direct(shape, text(input), yaml), span)
+    } else {
+        result(encode_direct(shape, input, yaml), span)
     }
-    let json = shape.run("Json.encode", input, span)?;
-    let V::Variant(tag, fields, _) = &json else {
-        unreachable!()
-    };
-    if tag == "Err" {
-        return Ok(json);
-    }
-    result(encode(text(&fields[0]), yaml), span)
 }

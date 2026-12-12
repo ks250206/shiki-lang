@@ -11,32 +11,39 @@ fn is_ascii_lower(c: Char) -> Bool { c >= 'a' && c <= 'z' }
 fn is_ascii_digit(c: Char) -> Bool { c >= '0' && c <= '9' }
 fn is_ascii_alnum(c: Char) -> Bool { is_ascii_upper(c) || is_ascii_lower(c) || is_ascii_digit(c) }
 
+fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
+  if start >= end { return "" }
+  cs.slice(start, end).unwrap().iter().map(fn(c: Char) { c.to_string() }).collect().join("")
+}
+
 fn split_words(s: String) -> Array[String] {
   let cs = s.chars().collect()
-  let mut words: Array[String] = []
-  let mut cur = ""
+  let mut words: Deque[String] = Deque.new()
+  let mut start = -1
   for i in 0..<cs.len() {
     let c = cs[i]
     if !is_ascii_alnum(c) {
-      if !cur.is_empty() {
-        words = words.push(cur)
-        cur = ""
+      if start >= 0 {
+        words = words.push_back(slice_chars(cs, start, i))
+        start = -1
       }
     } else {
-      let split_camel = !cur.is_empty() && is_ascii_upper(c) && (
+      let split_camel = start >= 0 && is_ascii_upper(c) && (
         (i > 0 && is_ascii_lower(cs[i - 1])) ||
         (i > 0 && is_ascii_upper(cs[i - 1]) && i + 1 < cs.len() && is_ascii_lower(cs[i + 1]))
       )
       if split_camel {
-        words = words.push(cur)
-        cur = c.to_string()
-      } else {
-        cur = cur + c.to_string()
+        words = words.push_back(slice_chars(cs, start, i))
+        start = i
+      } else if start < 0 {
+        start = i
       }
     }
   }
-  if !cur.is_empty() { words = words.push(cur) }
-  words
+  if start >= 0 {
+    words = words.push_back(slice_chars(cs, start, cs.len()))
+  }
+  words.iter().collect()
 }
 
 fn capitalize(word: String) -> String {
@@ -48,36 +55,26 @@ fn capitalize(word: String) -> String {
 }
 
 pub fn to_snake_case(s: String) -> String {
-  let mut out: Array[String] = []
-  for w in split_words(s) { out = out.push(w.to_lower()) }
-  out.join("_")
+  split_words(s).iter().map(fn(w: String) { w.to_lower() }).collect().join("_")
 }
 
 pub fn to_kebab_case(s: String) -> String {
-  let mut out: Array[String] = []
-  for w in split_words(s) { out = out.push(w.to_lower()) }
-  out.join("-")
+  split_words(s).iter().map(fn(w: String) { w.to_lower() }).collect().join("-")
 }
 
 pub fn to_pascal_case(s: String) -> String {
-  let mut out: Array[String] = []
-  for w in split_words(s) { out = out.push(capitalize(w)) }
-  out.join("")
+  split_words(s).iter().map(fn(w: String) { capitalize(w) }).collect().join("")
 }
 
 pub fn to_camel_case(s: String) -> String {
   let words = split_words(s)
-  let mut out: Array[String] = []
-  for i in 0..<words.len() {
-    out = out.push(if i == 0 { words[i].to_lower() } else { capitalize(words[i]) })
-  }
-  out.join("")
+  (0..<words.len()).map(fn(i: Int) {
+    if i == 0 { words[i].to_lower() } else { capitalize(words[i]) }
+  }).collect().join("")
 }
 
 pub fn to_title_case(s: String) -> String {
-  let mut out: Array[String] = []
-  for w in split_words(s) { out = out.push(capitalize(w)) }
-  out.join(" ")
+  split_words(s).iter().map(fn(w: String) { capitalize(w) }).collect().join(" ")
 }
 
 pub fn slugify(s: String) -> String {
@@ -102,15 +99,10 @@ pub fn dedent(s: String) -> String {
     }
   }
   if min_indent <= 0 { return s }
-  let mut out: Array[String] = []
-  for line in lines {
-    if line.trim().is_empty() {
-      out = out.push("")
-    } else {
-      out = out.push(line.substring(min_indent, line.len()).unwrap_or(""))
-    }
-  }
-  out.join("\n")
+  let cut = min_indent
+  lines.iter().map(fn(line: String) {
+    if line.trim().is_empty() { "" } else { line.substring(cut, line.len()).unwrap_or("") }
+  }).collect().join("\n")
 }
 
 // Approximate terminal display width (East Asian Wide/Fullwidth characters count as 2).
@@ -154,45 +146,49 @@ pub fn wrap_lines(s: String, max_width: Int) -> Result[Array[String], String] {
   if max_width < 1 { return Err("max_width must be positive") }
   let words = s.split_whitespace()
   if words.is_empty() { return Ok([]) }
-  let mut lines: Array[String] = []
-  let mut current = words[0]
-  let mut cur_w = display_width(current)
+  let mut lines: Deque[String] = Deque.new()
+  let mut cur_words = Deque.new().push_back(words[0])
+  let mut cur_w = display_width(words[0])
   for i in 1..<words.len() {
     let w = words[i]
     let ww = display_width(w)
     if cur_w + 1 + ww <= max_width {
-      current = current + " " + w
+      cur_words = cur_words.push_back(w)
       cur_w = cur_w + 1 + ww
     } else {
-      lines = lines.push(current)
-      current = w
+      lines = lines.push_back(cur_words.iter().collect().join(" "))
+      cur_words = Deque.new().push_back(w)
       cur_w = ww
     }
   }
-  Ok(lines.push(current))
+  lines = lines.push_back(cur_words.iter().collect().join(" "))
+  Ok(lines.iter().collect())
 }
 
 // Levenshtein edit distance (bounded to prevent quadratic blowup).
 pub fn levenshtein(a: String, b: String) -> Result[Int, String] {
-  let ac = a.chars().collect()
-  let bc = b.chars().collect()
+  let ac0 = a.chars().collect()
+  let bc0 = b.chars().collect()
+  if ac0.len() * bc0.len() > 262144 { return Err("levenshtein input too large") }
+  let (ac, bc) = if ac0.len() >= bc0.len() { (ac0, bc0) } else { (bc0, ac0) }
   let m = ac.len()
   let n = bc.len()
-  if m * n > 262144 { return Err("levenshtein input too large") }
-  // Rows are allocated once and filled by index: push copies the array, which
-  // made a 1 x 262144 input cost n^2 element copies.
-  let mut prev: Array[Int] = (0..=n).map(fn(j: Int) { j }).collect()
+  // Reuse two pre-allocated row buffers of length min(m, n) + 1.
+  let mut prev: Array[Int] = (0..=n).collect()
+  let mut cur: Array[Int] = (0..=n).map(fn(idx: Int) { 0 }).collect()
   for i in 1..=m {
-    let mut cur: Array[Int] = (0..=n).map(fn(j: Int) { 0 }).collect()
     cur[0] = i
+    let ai = ac[i - 1]
     for j in 1..=n {
-      let cost = if ac[i - 1] == bc[j - 1] { 0 } else { 1 }
+      let cost = if ai == bc[j - 1] { 0 } else { 1 }
       let del = prev[j] + 1
       let ins = cur[j - 1] + 1
       let sub = prev[j - 1] + cost
       cur[j] = del.min(ins).min(sub)
     }
+    let tmp = prev
     prev = cur
+    cur = tmp
   }
   Ok(prev[n])
 }
@@ -209,52 +205,51 @@ pub fn diff_lines(old_lines: Array[String], new_lines: Array[String]) -> Result[
   let m = old_lines.len()
   let n = new_lines.len()
   if m > 512 || n > 512 { return Err("diff_lines input exceeds 512 lines per side") }
-  let mut dp: Array[Array[Int]] = []
-  for _ in 0..=m {
-    let mut row: Array[Int] = []
-    for _ in 0..=n { row = row.push(0) }
-    dp = dp.push(row)
-  }
+  let mut dp: Array[Array[Int]] = (0..=m).map(fn(idx: Int) {
+    (0..=n).map(fn(idx: Int) { 0 }).collect()
+  }).collect()
   let mut i = m - 1
   while i >= 0 {
     let mut row = dp[i]
+    let next_row = dp[i + 1]
+    let old_i = old_lines[i]
     let mut j = n - 1
     while j >= 0 {
-      if old_lines[i] == new_lines[j] {
-        row[j] = dp[i + 1][j + 1] + 1
+      if old_i == new_lines[j] {
+        row[j] = next_row[j + 1] + 1
       } else {
-        row[j] = dp[i + 1][j].max(row[j + 1])
+        row[j] = next_row[j].max(row[j + 1])
       }
       j -= 1
     }
     dp[i] = row
     i -= 1
   }
-  let mut ops: Array[DiffOp] = []
+  let mut ops: Deque[DiffOp] = Deque.new()
   let mut oi = 0
   let mut ni = 0
   while oi < m && ni < n {
     if old_lines[oi] == new_lines[ni] {
-      ops = ops.push(Equal(old_lines[oi]))
+      ops = ops.push_back(Equal(old_lines[oi]))
       oi += 1
       ni += 1
     } else if dp[oi + 1][ni] >= dp[oi][ni + 1] {
-      ops = ops.push(Delete(old_lines[oi]))
+      ops = ops.push_back(Delete(old_lines[oi]))
       oi += 1
     } else {
-      ops = ops.push(Insert(new_lines[ni]))
+      ops = ops.push_back(Insert(new_lines[ni]))
       ni += 1
     }
   }
   while oi < m {
-    ops = ops.push(Delete(old_lines[oi]))
+    ops = ops.push_back(Delete(old_lines[oi]))
     oi += 1
   }
   while ni < n {
-    ops = ops.push(Insert(new_lines[ni]))
+    ops = ops.push_back(Insert(new_lines[ni]))
     ni += 1
   }
-  Ok(ops)
+  Ok(ops.iter().collect())
 }
 
 // Natural sort comparator: compares embedded non-negative integers numerically (e.g. "file2" < "file10").

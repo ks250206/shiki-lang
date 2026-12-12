@@ -2,12 +2,14 @@
 use super::{Data, int, result};
 use crate::value::Value as V;
 use shiki_syntax::{Fallible, Literal as L, Span};
+use std::collections::HashMap;
 
 // Vigna's SplitMix64 reference stream. Specify each operation explicitly so
 // reproducing a run does not depend on the version of a platform RNG.
 struct SplitMix64(u64);
 
 impl SplitMix64 {
+    #[inline]
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut x = self.0;
@@ -16,13 +18,14 @@ impl SplitMix64 {
         x ^ (x >> 31)
     }
 
+    #[inline]
     fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / 9007199254740992.0
     }
 
     // Discard the incomplete block before taking the remainder to avoid bias.
-    fn below(&mut self, bound: u64) -> Data<u64> {
-        let threshold = bound.wrapping_neg() % bound;
+    #[inline]
+    fn below_with_threshold(&mut self, bound: u64, threshold: u64) -> Data<u64> {
         for _ in 0..128 {
             let x = self.next();
             if x >= threshold {
@@ -30,6 +33,14 @@ impl SplitMix64 {
             }
         }
         Err("random rejection limit exceeded".into())
+    }
+
+    #[inline]
+    fn below(&mut self, bound: u64) -> Data<u64> {
+        if bound.is_power_of_two() {
+            return Ok(self.next() & (bound - 1));
+        }
+        self.below_with_threshold(bound, bound.wrapping_neg() % bound)
     }
 }
 
@@ -58,9 +69,20 @@ fn draw(name: &str, args: &[V]) -> Data<V> {
                 return Err("expected low < high".into());
             }
             let width = high.abs_diff(low);
-            (0..n)
-                .map(|_| Ok(int((low as u64).wrapping_add(rng.below(width)?) as i64)))
-                .collect::<Data<_>>()?
+            let mut out = Vec::with_capacity(n);
+            if width.is_power_of_two() {
+                let mask = width - 1;
+                for _ in 0..n {
+                    out.push(int((low as u64).wrapping_add(rng.next() & mask) as i64));
+                }
+            } else {
+                let threshold = width.wrapping_neg() % width;
+                for _ in 0..n {
+                    let step = rng.below_with_threshold(width, threshold)?;
+                    out.push(int((low as u64).wrapping_add(step) as i64));
+                }
+            }
+            out
         }
         "Random.bernoulli" => {
             let p = finite(&args[2])?;
@@ -74,31 +96,49 @@ fn draw(name: &str, args: &[V]) -> Data<V> {
             if deviation <= 0.0 {
                 return Err("expected positive standard deviation".into());
             }
-            (0..n)
-                .map(|_| {
-                    // Box–Muller with a strictly positive argument to log.
-                    let radius = (-2.0 * (1.0 - rng.unit()).ln()).sqrt();
-                    let x = mean + deviation * radius * (std::f64::consts::TAU * rng.unit()).cos();
-                    if x.is_finite() {
-                        Ok(V::Lit(L::Float(x)))
-                    } else {
-                        Err("non-finite normal sample".into())
-                    }
-                })
-                .collect::<Data<_>>()?
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                // Box–Muller with a strictly positive argument to log.
+                let radius = (-2.0 * (1.0 - rng.unit()).ln()).sqrt();
+                let x = mean + deviation * radius * (std::f64::consts::TAU * rng.unit()).cos();
+                if x.is_finite() {
+                    out.push(V::Lit(L::Float(x)));
+                } else {
+                    return Err("non-finite normal sample".into());
+                }
+            }
+            out
         }
         "Random.sample_indices" => {
             let take = count(&args[2])?;
             if take > n {
                 return Err("sample exceeds population".into());
             }
-            let mut pool: Vec<_> = (0..n).collect();
             // Partial Fisher–Yates, drawing positions without replacement.
-            for i in 0..take {
-                let j = i + rng.below((n - i) as u64)? as usize;
-                pool.swap(i, j);
+            if n > 256 && take.saturating_mul(16) < n {
+                let mut swapped = HashMap::with_capacity(take.saturating_mul(2));
+                let mut out = Vec::with_capacity(take);
+                for i in 0..take {
+                    let j = i + rng.below((n - i) as u64)? as usize;
+                    let vi = swapped.get(&i).copied().unwrap_or(i);
+                    let picked = if j == i {
+                        vi
+                    } else {
+                        let vj = swapped.get(&j).copied().unwrap_or(j);
+                        swapped.insert(j, vi);
+                        vj
+                    };
+                    out.push(int(picked as i64));
+                }
+                out
+            } else {
+                let mut pool: Vec<_> = (0..n).collect();
+                for i in 0..take {
+                    let j = i + rng.below((n - i) as u64)? as usize;
+                    pool.swap(i, j);
+                }
+                pool[..take].iter().map(|&i| int(i as i64)).collect()
             }
-            pool[..take].iter().map(|&i| int(i as i64)).collect()
         }
         _ => unreachable!(),
     };

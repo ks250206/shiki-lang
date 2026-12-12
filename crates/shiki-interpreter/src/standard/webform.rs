@@ -1,5 +1,5 @@
 //! Bounded, portable HTTP value adapters. No transport or filesystem access.
-use super::{BYTE_LIMIT, Data, array, bytes, string, text};
+use super::{BYTE_LIMIT, Data, array, array_slice, bytes, string, text};
 use crate::value::Value as V;
 use shiki_syntax::{Fallible, Span, TUPLE};
 
@@ -13,28 +13,52 @@ fn list(data: Vec<V>) -> Data<V> {
 
 fn encode(s: &str) -> Data<String> {
     const HEX: &[u8] = b"0123456789ABCDEF";
-    let mut out = String::new();
-    for c in s.bytes() {
-        if c.is_ascii_alphanumeric() || b"-._~".contains(&c) {
-            out.push(c as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(c >> 4) as usize] as char);
-            out.push(HEX[(c & 15) as usize] as char);
+    if s.len() > BYTE_LIMIT {
+        return Err("encoded text too large".into());
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(BYTE_LIMIT));
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~') {
+                i += 1;
+            } else {
+                break;
+            }
         }
-        if out.len() > BYTE_LIMIT {
-            return Err("encoded text too large".into());
+        if i > start {
+            if out.len() + (i - start) > BYTE_LIMIT {
+                return Err("encoded text too large".into());
+            }
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        if i < bytes.len() {
+            let c = bytes[i];
+            if out.len() + 3 > BYTE_LIMIT {
+                return Err("encoded text too large".into());
+            }
+            out.push(b'%');
+            out.push(HEX[(c >> 4) as usize]);
+            out.push(HEX[(c & 15) as usize]);
+            i += 1;
         }
     }
-    Ok(out)
+    Ok(String::from_utf8(out).unwrap())
 }
 
 fn decode(s: &str, form: bool) -> Data<String> {
     if s.len() > BYTE_LIMIT {
         return Err("encoded text too large".into());
     }
-    let mut raw = s.bytes();
-    let mut out = Vec::with_capacity(s.len());
+    let raw_bytes = s.as_bytes();
+    if !raw_bytes.iter().any(|&c| c == b'%' || (form && c == b'+')) {
+        return Ok(s.to_owned());
+    }
+    let mut raw = raw_bytes.iter().copied();
+    let mut out = Vec::with_capacity(raw_bytes.len());
     while let Some(c) = raw.next() {
         let byte = match c {
             b'%' => {
@@ -132,6 +156,26 @@ fn param<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .find(|(name, _)| name == key)
         .map(|(_, v)| v.as_str())
 }
+fn find_boundary(body: &[u8], mark: &[u8], shift: &[usize; 256]) -> Option<usize> {
+    let m = mark.len();
+    if body.len() < m + 2 {
+        return None;
+    }
+    let last = m - 1;
+    let limit = body.len() - m - 2;
+    let mut i = 0;
+    while i <= limit {
+        if body[i + last] == mark[last]
+            && &body[i..i + m] == mark
+            && matches!(&body[i + m..i + m + 2], b"\r\n" | b"--")
+        {
+            return Some(i);
+        }
+        i += shift[body[i + last] as usize];
+    }
+    None
+}
+
 fn multipart(boundary: &str, mut input: &[u8]) -> Data<V> {
     if !(1..=70).contains(&boundary.len())
         || boundary.ends_with(' ')
@@ -143,6 +187,10 @@ fn multipart(boundary: &str, mut input: &[u8]) -> Data<V> {
     }
     let line = format!("\r\n--{boundary}");
     let mark = line.as_bytes();
+    let mut shift = [mark.len(); 256];
+    for (idx, &b) in mark[..mark.len() - 1].iter().enumerate() {
+        shift[b as usize] = mark.len() - 1 - idx;
+    }
     input = input
         .strip_prefix(&mark[2..])
         .ok_or("missing multipart start")?;
@@ -171,13 +219,18 @@ fn multipart(boundary: &str, mut input: &[u8]) -> Data<V> {
             if !token(key) || v.contains(['\r', '\n', '\0']) {
                 return Err("invalid form header".into());
             }
-            match key.to_ascii_lowercase().as_str() {
-                "content-disposition" if disposition.is_none() => disposition = Some(v.trim()),
-                "content-type" if kind.is_none() => kind = Some(v.trim()),
-                "content-disposition" | "content-type" | "content-transfer-encoding" => {
+            if key.eq_ignore_ascii_case("content-disposition") {
+                if disposition.is_some() {
                     return Err("unsupported or repeated form header".into());
                 }
-                _ => {}
+                disposition = Some(v.trim());
+            } else if key.eq_ignore_ascii_case("content-type") {
+                if kind.is_some() {
+                    return Err("unsupported or repeated form header".into());
+                }
+                kind = Some(v.trim());
+            } else if key.eq_ignore_ascii_case("content-transfer-encoding") {
+                return Err("unsupported or repeated form header".into());
             }
         }
         let (mode, fields) = parameters(disposition.ok_or("missing content disposition")?)?;
@@ -187,15 +240,12 @@ fn multipart(boundary: &str, mut input: &[u8]) -> Data<V> {
         let name = param(&fields, "name").ok_or("missing field name")?;
         let file = param(&fields, "filename").unwrap_or("");
         let body = &input[head_end + 4..];
-        let end = body
-            .windows(mark.len() + 2)
-            .position(|w| w.starts_with(mark) && matches!(&w[mark.len()..], b"\r\n" | b"--"))
-            .ok_or("missing closing boundary")?;
+        let end = find_boundary(body, mark, &shift).ok_or("missing closing boundary")?;
         out.push(tuple(vec![
             string(name.into()),
             string(file.into()),
             string(kind.unwrap_or("text/plain").into()),
-            array(body[..end].to_vec())?,
+            array_slice(&body[..end])?,
         ])?);
         input = &body[end + mark.len()..];
     }

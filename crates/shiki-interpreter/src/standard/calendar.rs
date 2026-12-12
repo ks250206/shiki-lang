@@ -6,6 +6,41 @@ use jiff::{
     tz::{AmbiguousOffset, TimeZone},
 };
 use shiki_syntax::{Span, TUPLE};
+use std::{cell::RefCell, fmt::Write as _};
+
+// Millisecond bounds for UTC years 0000-01-01T00:00:00.000Z..=9999-12-31T23:59:59.999Z.
+const MIN_RFC3339_MS: i64 = -62_167_219_200_000;
+const MAX_RFC3339_MS: i64 = 253_402_300_799_999;
+const TZ_CACHE_CAPACITY: usize = 16;
+
+thread_local! {
+    static TZ_CACHE: RefCell<Vec<(String, TimeZone)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cached_zone(name: &str) -> Data<TimeZone> {
+    if name == "UTC" {
+        return Ok(TimeZone::UTC);
+    }
+    if let Some(found) = TZ_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        let pos = entries.iter().position(|(k, _)| k == name)?;
+        let entry = entries.remove(pos);
+        let tz = entry.1.clone();
+        entries.push(entry);
+        Some(tz)
+    }) {
+        return Ok(found);
+    }
+    let tz = TimeZone::get(name).map_err(|e| e.to_string())?;
+    TZ_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if entries.len() >= TZ_CACHE_CAPACITY {
+            entries.remove(0);
+        }
+        entries.push((name.to_owned(), tz.clone()));
+    });
+    Ok(tz)
+}
 // Restrict the Temporal parser to the documented millisecond RFC 3339
 // profile. Never discard an offset, zone annotation or fractional digit.
 fn datetime(s: &str, instant: bool) -> Data<()> {
@@ -67,25 +102,28 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
                 return Err("expected YYYY-MM-DD".into());
             }
             let d = s.parse::<Date>().map_err(err)?;
-            if d.to_string() != s {
+            let rendered = d.to_string();
+            if rendered != s {
                 return Err("expected YYYY-MM-DD".into());
             }
-            Ok(string(d.to_string()))
+            Ok(string(rendered))
         }
         "Calendar.parse" => {
             let s = text(&a[0]);
             datetime(s, true)?;
             let ts = s.parse::<Timestamp>().map_err(err)?;
-            if !(0..=9999).contains(&ts.to_zoned_datetime(TimeZone::UTC).year()) {
+            let ms = ts.as_millisecond();
+            if !(MIN_RFC3339_MS..=MAX_RFC3339_MS).contains(&ms) {
                 return Err("outside RFC 3339 year range".into());
             }
-            Ok(int(ts.as_millisecond()))
+            Ok(int(ms))
         }
         "Calendar.format" | "Calendar.format_millis" => {
             let fixed = name == "Calendar.format_millis";
-            let timestamp = Timestamp::from_millisecond(a[0].integer()).map_err(err)?;
+            let ms = a[0].integer();
+            let timestamp = Timestamp::from_millisecond(ms).map_err(err)?;
             let zone = text(&a[1]);
-            if !(0..=9999).contains(&timestamp.to_zoned_datetime(TimeZone::UTC).year()) {
+            if !(MIN_RFC3339_MS..=MAX_RFC3339_MS).contains(&ms) {
                 return Err("outside RFC 3339 year range".into());
             }
             if zone == "UTC" {
@@ -95,22 +133,29 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
                     timestamp.to_string()
                 }));
             }
-            let z = timestamp.in_tz(zone).map_err(err)?;
-            if !(0..=9999).contains(&z.year()) || z.offset().seconds() % 60 != 0 {
+            let tz = cached_zone(zone)?;
+            let z = timestamp.to_zoned_datetime(tz);
+            let off_secs = z.offset().seconds();
+            if !(0..=9999).contains(&z.year()) || off_secs % 60 != 0 {
                 return Err("local date or offset outside RFC 3339 profile".into());
             }
-            let local = if fixed {
-                format!("{:.3}", z.datetime())
+            let mut out = String::with_capacity(29);
+            let dt = z.datetime();
+            if fixed {
+                let _ = write!(out, "{dt:.3}");
             } else {
-                z.datetime().to_string()
-            };
-            Ok(string(format!("{local}{}", z.strftime("%:z"))))
+                let _ = write!(out, "{dt}");
+            }
+            let sign = if off_secs < 0 { '-' } else { '+' };
+            let mins = off_secs.unsigned_abs() / 60;
+            let _ = write!(out, "{sign}{:02}:{:02}", mins / 60, mins % 60);
+            Ok(string(out))
         }
         "Calendar.resolve" => {
             let s = text(&a[0]);
             datetime(s, false)?;
             let dt = s.parse::<DateTime>().map_err(err)?;
-            let zone = TimeZone::get(text(&a[1])).map_err(err)?;
+            let zone = cached_zone(text(&a[1]))?;
             let t = zone.to_ambiguous_timestamp(dt);
             let instants = match t.offset() {
                 AmbiguousOffset::Gap { .. } => vec![],
@@ -131,11 +176,8 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
         "Calendar.parts" => {
             let timestamp = Timestamp::from_millisecond(a[0].integer()).map_err(err)?;
             let zone = text(&a[1]);
-            let z = if zone == "UTC" {
-                timestamp.to_zoned_datetime(TimeZone::UTC)
-            } else {
-                timestamp.in_tz(zone).map_err(err)?
-            };
+            let tz = cached_zone(zone)?;
+            let z = timestamp.to_zoned_datetime(tz);
             if !(0..=9999).contains(&z.year()) {
                 return Err("outside RFC 3339 year range".into());
             }

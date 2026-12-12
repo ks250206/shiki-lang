@@ -12,12 +12,7 @@ pub struct CacheEntry[V] {
 }
 
 fn has_unique_keys[V](entries: Array[CacheEntry[V]]) -> Bool {
-  let mut seen: Set[String] = Set.new()
-  for e in entries {
-    if seen.contains(e.key) { return false }
-    seen = seen.insert(e.key)
-  }
-  true
+  entries.iter().map(fn(e: CacheEntry[V]) { e.key }).to_sorted_set().len() == entries.len()
 }
 
 pub struct TtlCache[V] {
@@ -39,12 +34,7 @@ impl[V] TtlCache[V] {
   pub fn capacity(self: Self) -> Int { self.max_entries }
 
   pub fn prune(self: Self, now_ms: Int) -> Self {
-    let mut kept: Array[CacheEntry[V]] = []
-    for e in self.entries {
-      if e.expires_at_ms > now_ms {
-        kept = kept.push(e)
-      }
-    }
+    let kept = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.expires_at_ms > now_ms }).collect()
     TtlCache.try_from[V](kept, self.max_entries).unwrap()
   }
 
@@ -56,12 +46,7 @@ impl[V] TtlCache[V] {
       return Err("cache expiration timestamp overflow")
     }
     let expires_at = now_ms + ttl_ms
-    let mut kept: Array[CacheEntry[V]] = []
-    for e in self.entries {
-      if e.key != key && e.expires_at_ms > now_ms {
-        kept = kept.push(e)
-      }
-    }
+    let mut kept = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.key != key && e.expires_at_ms > now_ms }).collect()
     if kept.len() >= self.max_entries {
       kept = kept.slice(1, kept.len()).unwrap_or([])
     }
@@ -81,16 +66,13 @@ impl[V] TtlCache[V] {
 
   pub fn get(self: Self, key: String, now_ms: Int) -> (Option[V], Self) {
     let mut found: Option[CacheEntry[V]] = None
-    let mut rest: Array[CacheEntry[V]] = []
     for e in self.entries {
       if e.key == key {
-        if e.expires_at_ms > now_ms {
-          found = Some(e)
-        }
-      } else if e.expires_at_ms > now_ms {
-        rest = rest.push(e)
+        if e.expires_at_ms > now_ms { found = Some(e) }
+        break
       }
     }
+    let rest = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.key != key && e.expires_at_ms > now_ms }).collect()
     match found {
       Some(hit) => {
         let updated = rest.push(hit)
@@ -101,19 +83,12 @@ impl[V] TtlCache[V] {
   }
 
   pub fn remove(self: Self, key: String) -> Self {
-    let mut kept: Array[CacheEntry[V]] = []
-    for e in self.entries {
-      if e.key != key { kept = kept.push(e) }
-    }
+    let kept = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.key != key }).collect()
     TtlCache.try_from[V](kept, self.max_entries).unwrap()
   }
 
   pub fn keys(self: Self, now_ms: Int) -> Array[String] {
-    let mut out: Array[String] = []
-    for e in self.entries {
-      if e.expires_at_ms > now_ms { out = out.push(e.key) }
-    }
-    out
+    self.entries.iter().filter(fn(e: CacheEntry[V]) { e.expires_at_ms > now_ms }).map(fn(e: CacheEntry[V]) { e.key }).collect()
   }
 }
 
@@ -130,10 +105,15 @@ pub struct CacheControl {
   pub s_maxage: Option[Int],
 }
 
+fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
+  if start >= end { return "" }
+  cs.slice(start, end).unwrap().iter().map(fn(c: Char) { c.to_string() }).collect().join("")
+}
+
 fn split_header_list(header: String) -> Result[Array[String], String] {
   let cs = header.chars().collect()
-  let mut parts: Array[String] = []
-  let mut cur = ""
+  let mut parts: Deque[String] = Deque.new()
+  let mut start = 0
   let mut in_quotes = false
   let mut i = 0
   while i < cs.len() {
@@ -141,27 +121,23 @@ fn split_header_list(header: String) -> Result[Array[String], String] {
     if in_quotes {
       if c == '\\' {
         if i + 1 >= cs.len() { return Err("unterminated escape in header value") }
-        cur = cur + c.to_string() + cs[i + 1].to_string()
         i += 2
         continue
       }
       if c == '"' { in_quotes = false }
-      cur = cur + c.to_string()
     } else {
       if c == '"' {
         in_quotes = true
-        cur = cur + c.to_string()
       } else if c == ',' {
-        parts = parts.push(cur)
-        cur = ""
-      } else {
-        cur = cur + c.to_string()
+        parts = parts.push_back(slice_chars(cs, start, i))
+        start = i + 1
       }
     }
     i += 1
   }
   if in_quotes { return Err("unterminated quoted string in header") }
-  Ok(parts.push(cur))
+  parts = parts.push_back(slice_chars(cs, start, cs.len()))
+  Ok(parts.iter().collect())
 }
 
 // RFC 9111 §1.2.2 delta-seconds: all-digit strings larger than 2^31 saturate to 2^31.

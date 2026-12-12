@@ -31,20 +31,49 @@ fn number(v: &V) -> Data<f64> {
         _ => unreachable!("checked F64"),
     }
 }
-fn items(v: &V, max: usize) -> Data<&[V]> {
+fn indices(v: &V, max: usize) -> Data<Vec<usize>> {
     let V::Array(xs, _) = v else {
         unreachable!("checked array")
     };
     if xs.len() > max {
         return Err("linear algebra input limit exceeded".into());
     }
-    Ok(xs)
-}
-fn indices(v: &V, max: usize) -> Data<Vec<usize>> {
-    items(v, max)?.iter().map(index).collect()
+    let mut out = Vec::with_capacity(xs.len());
+    match xs {
+        crate::array::Buffer::Packed(p) => {
+            for &w in &p.data {
+                out.push(usize::try_from(w as i64).map_err(|_| "invalid size or index")?);
+            }
+        }
+        crate::array::Buffer::Values(vs) => {
+            for x in vs.iter() {
+                out.push(index(x)?);
+            }
+        }
+    }
+    Ok(out)
 }
 fn values(v: &V, max: usize) -> Data<Vec<f64>> {
-    items(v, max)?.iter().map(number).collect()
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
+    if xs.len() > max {
+        return Err("linear algebra input limit exceeded".into());
+    }
+    let mut out = Vec::with_capacity(xs.len());
+    match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Float => {
+            for &w in &p.data {
+                out.push(finite(f64::from_bits(w))?);
+            }
+        }
+        _ => {
+            for x in xs.iter() {
+                out.push(number(x)?);
+            }
+        }
+    }
+    Ok(out)
 }
 fn float(v: f64) -> V {
     V::Lit(L::Float(v))
