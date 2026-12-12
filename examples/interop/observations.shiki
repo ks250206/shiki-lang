@@ -1,0 +1,28 @@
+pub newtype Station = Int where self > 0
+
+pub struct Reading {
+  pub station: Station,
+  pub label: String,
+  pub value: Option[F64],
+  invariant !label.is_empty()
+}
+
+pub enum Report {
+  Pending,
+  Observed(Array[Reading]),
+  Rejected(Int, String),
+}
+
+pub fn relay(report: Report) -> Report {
+  report
+}
+
+pub fn review(rows: Array[Reading]) -> Result[Reading, String]
+  requires rows.len() <= 2
+{
+  if rows.is_empty() { Err("no readings") } else { Ok(rows[0]) }
+}
+
+pub fn forward(reply: Option[Result[Report, String]]) -> Option[Result[Report, String]] {
+  reply
+}

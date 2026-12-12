@@ -45,7 +45,7 @@
     ["Kernels", "supported", "SSE2 or scalar CPU, optional wgpu add/subtract/multiply and forward/reverse matmul in F32 and device-dependent F64"],
     ["JavaScript", "supported", "v1.19 ES modules, checked BigInt arithmetic and source maps"],
     ["TypeScript", "supported", "v1.20 npm packages, declarations, synchronous callbacks and Promise exports"],
-    ["Wasm interop", "supported", "v1.21 WIT, pure components and browser libraries"],
+    ["Wasm interop", "supported", "WIT records and variants, pure components, browser libraries with nested arrays, Option and Result"],
     ["Type extensions", "supported", "v1.22 Transparent aliases, associated types and const Nat dimensions"],
     ["Synchronization", "supported", "v1.23 Native text channels, channel and task select, mutex, semaphore and atomic Int"],
     ["Web servers", "supported", "Loopback HTTP/1.1 and HTTP/2, TLS, routing, middleware, reusable clients, WebSocket, DNS and TCP streams"],
@@ -53,7 +53,7 @@
     ["Precision arithmetic", "supported", "v1.26 Bounded BigInt, Rational, Decimal and outward-rounded F64 intervals"],
     ["Dynamic arrays", "supported", "CPU F64 strided views, broadcasting, division, matrix products, unary maps and axis reductions"],
     ["Tabular data", "supported", "Nullable Series, stable sorting, column edits, grouped aggregates, inner/left joins and PyArrow IPC/Parquet"],
-    ["Python and Rust", "supported", "v1.29 Generated bindings and CPU DLPack for fixed F32 and F64 tensors"],
+    ["Python and Rust", "supported", "Dataclasses, tagged enums, Rust structs and enums, nested arrays and CPU DLPack for F32/F64 tensors"],
     ["AI inference", "supported", "v1.30 Greedy tokenizer, safetensors, single-head causal attention and CPU inference"],
     ["Strict verification", "supported", "v1.31 Strict verification of the pure subset, replayable Z3 queries, matrix proofs and IEEE binary64"],
     ["Developer tools", "supported", "v1.32 Lint, API docs, bench, debug, parser fuzzing, explain, update and LSP queries"],
@@ -68,6 +68,6 @@
     ["Database transactions", "supported", "v1.41 Named SQLite transactions on an approved file, integer parameters and checked result rows"],
     ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],
     ["Accelerated inference", "supported", "v1.43 Local attention and projection with dense F32 or packed INT8 weights on WebGPU"],
-    ["C# bindings", "supported", "v1.44 Generate typed C# wrappers for supported exports and load a native shared library in .NET 8"]
+    ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"]
   ]
 }

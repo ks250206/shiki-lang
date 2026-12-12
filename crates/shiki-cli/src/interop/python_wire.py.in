@@ -1,0 +1,117 @@
+from dataclasses import dataclass as _dataclass
+from io import BytesIO as _BytesIO
+import struct as _struct
+from typing import Generic as _Generic, TypeVar as _TypeVar, Optional as _Optional, Union as _Union
+
+
+_T = _TypeVar("_T")
+
+
+@_dataclass(frozen=True)
+class Some(_Generic[_T]):
+    value: _T
+
+
+@_dataclass(frozen=True)
+class Ok(_Generic[_T]):
+    value: _T
+
+
+@_dataclass(frozen=True)
+class Err(_Generic[_T]):
+    value: _T
+
+
+@_dataclass(frozen=True)
+class _Variant:
+    tag: _b.str
+    values: _b.tuple
+
+
+class _Buffer(_c.Structure):
+    _fields_ = [("data", _ptr), ("length", _c.c_size_t)]
+
+
+_schema = {}
+_free_bytes = _signature(_lib.shiki_free_bytes, [_Buffer], None)
+_format = {"i64": "<q", "bool": "<?", "f32": "<f", "f64": "<d"}
+
+
+def _ffi_type(t):
+    return _types.get(t, _Buffer) if _b.type(t) is _b.str else _Buffer
+
+
+def _count(value):
+    return _struct.pack("<I", value)
+
+
+def _write(out, t, value):
+    kind = t if _b.type(t) is _b.str else t[0]
+    if kind in _format:
+        out.write(_struct.pack(_format[kind], _argument(t, value, [])))
+    elif kind == "unit" and value is None:
+        pass
+    elif kind == "str" and _b.type(value) is _b.str:
+        data = value.encode("utf-8")
+        out.write(_count(_b.len(data)))
+        out.write(data)
+    elif kind == "char" and _b.type(value) is _b.str and _b.len(value) == 1:
+        value.encode("utf-8")  # Reject lone surrogates.
+        out.write(_count(_b.ord(value)))
+    elif kind == "array" and _b.type(value) is _b.list:
+        out.write(_count(_b.len(value)))
+        for item in value:
+            _write(out, t[1], item)
+    elif kind == "option" and (value is None or _b.type(value) is Some):
+        out.write(_count(value is not None))
+        if value is not None:
+            _write(out, t[1], value.value)
+    elif kind == "result" and _b.type(value) in (Ok, Err):
+        tag = _b.type(value) is Err
+        out.write(_count(tag))
+        _write(out, t[1 + tag], value.value)
+    elif kind == "named":
+        cls, form, fields = _schema[t[1]]
+        if _b.type(value) is not cls:
+            raise _b.TypeError("expected " + t[1])
+        if form == "record":
+            for name, ty in fields:
+                _write(out, ty, _b.getattr(value, name))
+            return
+        for tag, (name, types) in _b.enumerate(fields):
+            if value.tag == name and _b.type(value.values) is _b.tuple and _b.len(value.values) == _b.len(types):
+                out.write(_count(tag))
+                for ty, item in _b.zip(types, value.values):
+                    _write(out, ty, item)
+                return
+        raise _b.TypeError("invalid case of " + t[1])
+    else:
+        raise _b.TypeError("expected " + kind)
+
+
+def _read(data, t):
+    def count():
+        return _struct.unpack("<I", data.read(4))[0]
+
+    kind = t if _b.type(t) is _b.str else t[0]
+    if kind in _format:
+        fmt = _format[kind]
+        return _struct.unpack(fmt, data.read(_struct.calcsize(fmt)))[0]
+    if kind == "unit":
+        return None
+    if kind == "str":
+        return data.read(count()).decode("utf-8")
+    if kind == "char":
+        return _b.chr(count())
+    if kind == "array":
+        return [_read(data, t[1]) for _ in _b.range(count())]
+    if kind == "option":
+        return None if count() == 0 else Some(_read(data, t[1]))
+    if kind == "result":
+        tag = count()
+        return (Ok, Err)[tag](_read(data, t[tag + 1]))
+    cls, form, fields = _schema[t[1]]
+    if form == "record":
+        return cls(*(_read(data, ty) for _, ty in fields))
+    tag, types = fields[count()]
+    return cls(tag, _b.tuple(_read(data, ty) for ty in types))

@@ -1,0 +1,129 @@
+// Composite arguments are borrowed bytes. Result bytes belong to the
+// caller until the matching release. The typed codec uses little-endian
+// fields in declaration order, with u32 counts and zero-based case tags.
+trait Wire: Sized {
+    fn read(input: &mut &[u8]) -> Result<Self, String>;
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), String>;
+}
+
+fn wire_decode<T: Wire>(mut input: &[u8]) -> Result<T, String> {
+    let value = T::read(&mut input)?;
+    if !input.is_empty() {
+        return Err("trailing boundary bytes".into());
+    }
+    Ok(value)
+}
+
+fn wire_encode(value: &impl Wire) -> Result<OwnedBuffer<u8>, String> {
+    let mut data = Vec::new();
+    value.write(&mut data)?;
+    Ok(OwnedBuffer::new(data))
+}
+
+fn take_bytes<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+    let (head, rest) = input.split_at_checked(n).ok_or("short boundary input")?;
+    *input = rest;
+    Ok(head)
+}
+
+macro_rules! number_wire {
+    ($t:ty) => {
+        impl Wire for $t {
+            fn read(input: &mut &[u8]) -> Result<Self, String> {
+                let bytes = take_bytes(input, std::mem::size_of::<Self>())?;
+                Ok(Self::from_le_bytes(bytes.try_into().unwrap()))
+            }
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), String> {
+                out.extend(self.to_le_bytes());
+                Ok(())
+            }
+        }
+    };
+}
+number_wire!(u32);
+number_wire!(i64);
+number_wire!(f32);
+number_wire!(f64);
+
+impl Wire for bool {
+    fn read(input: &mut &[u8]) -> Result<Self, String> {
+        match take_bytes(input, 1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("invalid Bool".into()),
+        }
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        out.push(u8::from(*self));
+        Ok(())
+    }
+}
+impl Wire for char {
+    fn read(input: &mut &[u8]) -> Result<Self, String> {
+        char::from_u32(u32::read(input)?).ok_or_else(|| "invalid Unicode scalar".into())
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        u32::from(*self).write(out)
+    }
+}
+impl Wire for () {
+    fn read(_: &mut &[u8]) -> Result<Self, String> { Ok(()) }
+    fn write(&self, _: &mut Vec<u8>) -> Result<(), String> { Ok(()) }
+}
+fn write_count(n: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    u32::try_from(n).map_err(|_| "boundary length overflow")?.write(out)
+}
+impl Wire for String {
+    fn read(input: &mut &[u8]) -> Result<Self, String> {
+        let n = u32::read(input)? as usize;
+        String::from_utf8(take_bytes(input, n)?.to_vec()).map_err(|_| "invalid UTF-8".into())
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        write_count(self.len(), out)?;
+        out.extend(self.as_bytes());
+        Ok(())
+    }
+}
+impl<T: Wire> Wire for Vec<T> {
+    fn read(input: &mut &[u8]) -> Result<Self, String> {
+        let n = u32::read(input)?;
+        (0..n).map(|_| T::read(input)).collect()
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        write_count(self.len(), out)?;
+        for item in self {
+            item.write(out)?;
+        }
+        Ok(())
+    }
+}
+impl<T: Wire> Wire for Option<T> {
+    fn read(input: &mut &[u8]) -> Result<Self, String> {
+        match u32::read(input)? {
+            0 => Ok(None),
+            1 => T::read(input).map(Some),
+            _ => Err("invalid Option tag".into()),
+        }
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        u32::from(self.is_some()).write(out)?;
+        if let Some(x) = self { x.write(out)?; }
+        Ok(())
+    }
+}
+impl<T: Wire, E: Wire> Wire for Result<T, E> {
+    fn read(input: &mut &[u8]) -> Result<Self, String> {
+        match u32::read(input)? {
+            0 => T::read(input).map(Ok),
+            1 => E::read(input).map(Err),
+            _ => Err("invalid Result tag".into()),
+        }
+    }
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        u32::from(self.is_err()).write(out)?;
+        match self {
+            Ok(x) => x.write(out),
+            Err(e) => e.write(out),
+        }
+    }
+}

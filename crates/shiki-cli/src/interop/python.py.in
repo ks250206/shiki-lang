@@ -25,6 +25,15 @@ _types = {"i64": _c.c_int64, "bool": _c.c_bool, "f64": _c.c_double, "f32": _c.c_
 
 
 def _argument(kind, value, borrowed):
+    if _ffi_type(kind) is _Buffer:
+        out = _BytesIO()
+        _write(out, kind, value)
+        data = out.getvalue()
+        buf = _c.create_string_buffer(data)
+        borrowed.append(buf)
+        return _Buffer(_c.addressof(buf), _b.len(data))
+    if kind == "unit" and value is None:
+        return 0
     if kind == "tensor":
         if value.__dlpack_device__() != (1, 0):
             raise _b.ValueError("DLPack requires synchronized CPU device (1, 0)")
@@ -74,9 +83,9 @@ def _array(ptr):
 
 
 def _bind(name, symbol, params, result):
-    out_type = _types[result]
+    out_type = _ffi_type(result)
     fn = _signature(_b.getattr(_lib, symbol),
-                    [_types[t] for t in params] + [_c.POINTER(out_type)], _ptr)
+                    [_ffi_type(t) for t in params] + [_c.POINTER(out_type)], _ptr)
 
     def invoke(*args):
         if _b.len(args) != _b.len(params):
@@ -90,6 +99,12 @@ def _bind(name, symbol, params, result):
                 raise _b.RuntimeError(_c.string_at(error).decode("utf-8"))
             finally:
                 _free_error(error)
+        if out_type is _Buffer:
+            try:
+                data = _BytesIO(_c.string_at(out.data, out.length))
+                return _read(data, result)
+            finally:
+                _free_bytes(out)
         if result == "tensor":
             return _array(out.value)
         return None if result == "unit" else out.value

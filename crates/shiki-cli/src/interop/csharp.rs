@@ -1,15 +1,25 @@
 //! Generate matching C ABI entry points and .NET delegates from one checked
 //! signature. All buffers have element counts, including UTF-8 byte strings.
 use super::*;
+mod types;
+use types::{Codecs, composite, managed};
 
 struct Binding {
-    public: &'static str,
+    public: String,
     rust: &'static str,
     wire: &'static str,
     release: Option<&'static str>,
 }
 
 fn binding(f: &Export<'_>, ty: &Ty, result: bool) -> Fallible<Binding> {
+    if composite(ty) {
+        return Ok(Binding {
+            public: managed(ty),
+            rust: "u8",
+            wire: "byte",
+            release: Some("FreeBytes"),
+        });
+    }
     let (public, rust, wire, release) = match ty {
         Ty::Unit if result => ("void", "u8", "byte", None),
         Ty::Int => ("long", "i64", "long", None),
@@ -26,14 +36,20 @@ fn binding(f: &Export<'_>, ty: &Ty, result: bool) -> Fallible<Binding> {
         _ => return Err(f.invalid(format!("unsupported C# boundary type {ty}"))),
     };
     Ok(Binding {
-        public,
+        public: public.into(),
         rust,
         wire,
         release,
     })
 }
 
-fn export(source: &mut String, module: &mut String, index: usize, f: &Export<'_>) -> Fallible<()> {
+fn export(
+    source: &mut String,
+    module: &mut String,
+    index: usize,
+    f: &Export<'_>,
+    codecs: &mut Codecs,
+) -> Fallible<()> {
     let mut native = String::new();
     let mut delegate = String::new();
     let mut args = Vec::new();
@@ -52,9 +68,14 @@ fn export(source: &mut String, module: &mut String, index: usize, f: &Export<'_>
         if release.is_some() {
             write!(native, "a{i}: *const {rust}, n{i}: usize, ").unwrap();
             write!(delegate, "[In] {wire}[] a{i}, nuint n{i}, ").unwrap();
-            writeln!(decode, "let a{i} = cs_input(a{i}, n{i})?;").unwrap();
+            writeln!(decode, "let a{i} = copy_input(a{i}, n{i})?;").unwrap();
             writeln!(prepare, "        ArgumentNullException.ThrowIfNull(a{i});").unwrap();
-            if *t == Ty::String {
+            if composite(t) {
+                let id = codecs.id(t);
+                writeln!(prepare, "        byte[] b{i} = Encode(a{i}, Write{id});").unwrap();
+                write!(invoke, "b{i}, (nuint)b{i}.Length, ").unwrap();
+                writeln!(decode, "let a{i}: {} = wire_decode(&a{i})?;", rust_type(t)).unwrap();
+            } else if *t == Ty::String {
                 writeln!(prepare, "        byte[] b{i} = Utf8.GetBytes(a{i});").unwrap();
                 write!(invoke, "b{i}, (nuint)b{i}.Length, ").unwrap();
                 writeln!(
@@ -94,12 +115,14 @@ fn export(source: &mut String, module: &mut String, index: usize, f: &Export<'_>
     } = binding(f, f.result, true)?;
     let (out, managed_out, returned) = if let Some(free) = release {
         let take = format!("Take<{wire}>(result, Marshal.Copy, {free})");
-        let value = if *f.result == Ty::String {
+        let value = if composite(f.result) {
+            format!("Decode({take}, Read{})", codecs.id(f.result))
+        } else if *f.result == Ty::String {
             format!("Utf8.GetString({take})")
         } else {
             take
         };
-        (format!("CsBuffer<{rust}>"), "Buffer", value)
+        (format!("OwnedBuffer<{rust}>"), "Buffer", value)
     } else {
         let value = match f.result {
             Ty::Unit => "",
@@ -113,8 +136,9 @@ fn export(source: &mut String, module: &mut String, index: usize, f: &Export<'_>
         Ty::Unit => "0u8",
         Ty::Bool => "u8::from(result)",
         Ty::Char => "u32::from(result)",
-        Ty::String => "CsBuffer::new(result.into_bytes())",
-        Ty::Array(_) => "CsBuffer::new(result)",
+        Ty::String => "OwnedBuffer::new(result.into_bytes())",
+        t if composite(t) => "wire_encode(&result)?",
+        Ty::Array(_) => "OwnedBuffer::new(result)",
         _ => "result",
     };
     let symbol = format!("shiki_cs_call_{index}");
@@ -124,6 +148,7 @@ fn export(source: &mut String, module: &mut String, index: usize, f: &Export<'_>
 #[unsafe(no_mangle)]
 unsafe extern "C" fn {symbol}({native}out: *mut {out}) -> *mut c_char {{
     unsafe {{ foreign(out, || {{
+        use api::*;
         {decode}
         let result: {} = {};
         Ok({encoded})
@@ -171,14 +196,21 @@ fn class_name(path: &Path) -> String {
 }
 
 pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], path: &Path) -> Fallible<Artifact> {
+    let defs = adts(checked, api)?;
     let mut source = library(checked)?;
     source.push_str(include_str!("native.rs.in"));
     source.push_str(include_str!("foreign.rs.in"));
     source.push_str(include_str!("csharp.rs.in"));
+    source.push_str(include_str!("wire.rs.in"));
+    source.push_str("mod api {\n");
+    native_types(&mut source, &defs, true);
+    source.push_str("}\n");
+    let mut codecs = Codecs::default();
     let mut module = String::from(include_str!("csharp.cs.in"));
     for (i, f) in api.iter().enumerate() {
-        export(&mut source, &mut module, i, f)?;
+        export(&mut source, &mut module, i, f, &mut codecs)?;
     }
+    codecs.emit(&mut module, &defs, &class_name(path))?;
     module.push_str("}\n");
     let binary = compile(&source, false)?;
     let name = binary_name(&binary, std::env::consts::DLL_EXTENSION);

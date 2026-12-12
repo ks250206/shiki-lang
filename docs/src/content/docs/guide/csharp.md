@@ -56,6 +56,30 @@ catch (ShikiCalibration.CallException ex) when (ex.Message.Contains("SHK-R004"))
 Console.WriteLine(ShikiCalibration.ratio(3, 2)); // 1.5
 ```
 
+## 観測データとエラーを区別する
+
+[観測データの例](../interop/)を同じプロジェクトに追加します。
+
+```sh
+shiki build examples/interop/observations.shiki --bindings csharp -o out/csharp/Observations.cs
+```
+
+生成された `ShikiObservations` の中に、構造体ごとの `record` と、列挙型の各ケースを表す派生 `record` ができます。構造体のプロパティ名は Shiki と同じで、ケースの引数は `Item0`、`Item1` の順です。
+
+```csharp
+using static ShikiObservations;
+
+var row = new Reading(new Station(5), "北", new Option<double>.Some(2.5));
+var report = new Report.Observed([row]);
+if (relay(report) is Report.Observed received)
+    Console.WriteLine(received.Item0[0].label); // 北
+
+if (review([]) is Result<Reading, string>.Err problem)
+    Console.WriteLine(problem.Error); // no readings
+```
+
+測定値がない場合は `new Option<double>.None()` を渡します。`review` は1〜2件なら先頭の観測を `Ok` の `Value` として返します。0件なら上の例のように `Err` を返します。3件以上は事前条件に反するので `CallException` になります。配列内の `Station` の番号が 0 以下、または `Reading` のラベルが空の場合も、入力時の検査で `SHK-R004` の `CallException` になります。
+
 ## 使える型
 
 | Shiki | C# |
@@ -67,11 +91,15 @@ Console.WriteLine(ShikiCalibration.ratio(3, 2)); // 1.5
 | `String` | `string` |
 | `Array[Int]`、`Array[I64]` | `long[]` |
 | `Array[F32]`、`Array[F64]` | `float[]`、`double[]` |
-| `Unit`（戻り値のみ） | `void` |
+| `Array[T]` | `T[]`（入れ子も可） |
+| 構造体・列挙型 | `record`・ケース別の派生 `record` |
+| `Option[T]` | `Option<T>.Some`、`Option<T>.None` |
+| `Result[T, E]` | `Result<T, E>.Ok`、`Result<T, E>.Err` |
+| `Unit` | 戻り値は `void`、入れ子では `Unit`。単独の引数には使えない |
 
 空の配列や文字列を渡せます。文字列中の `\0` も保持します。`null` は `ArgumentNullException`、対応するペアのないサロゲートは `EncoderFallbackException` になります。
 
-入口のファイルにある、同期的で効果や型引数を持たない `pub fn` が対象です。`Option`、`Result`、テンソル、入れ子の配列など、表にない型を公開すると `SHK-B001` になります。ライブラリには `main` は不要です。
+入口のファイルにある、同期的で効果や型引数を持たない `pub fn` が対象です。テンソル、再帰型、アフィン型など、表にない型を公開すると `SHK-B001` になります。ライブラリには `main` は不要です。
 
 ## アプリに組み込む
 

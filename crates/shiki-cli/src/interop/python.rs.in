@@ -18,3 +18,4 @@ unsafe extern "C" fn shiki_borrow_versioned(
     }
     unsafe { &raw const (*managed).dl_tensor }
 }
+release_buffer!(shiki_free_bytes, u8);

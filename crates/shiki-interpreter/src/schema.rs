@@ -202,12 +202,19 @@ impl crate::Checked<'_> {
     /// Plain record components in declaration order. Invariant-bearing
     /// records need a separate encoding for their constructor checks.
     pub fn record_fields(&self, ty: &Ty) -> Option<Vec<(String, Ty)>> {
+        let (fields, checked) = self.binding_record(ty)?;
+        (!checked && fields.iter().all(|(name, _)| !name.starts_with('@'))).then_some(fields)
+    }
+
+    /// Declaration-order fields and whether incoming values must pass
+    /// through the compiler-generated predicate constructor. The verifier
+    /// and data codecs intentionally continue to exclude guarded records.
+    pub fn binding_record(&self, ty: &Ty) -> Option<(Vec<(String, Ty)>, bool)> {
         let Ty::Named(name, args) = ty else {
             return None;
         };
         let decl = self.program.structs.iter().find(|d| &d.name.text == name)?;
         if self.globals.affine.contains(name)
-            || self.globals.guarded(name)
             || decl.generics.len() != args.len()
             || !bounded(ty, &mut 2048)
         {
@@ -219,11 +226,15 @@ impl crate::Checked<'_> {
             let ty = self
                 .globals
                 .specialize(ty, self.globals.records.get(name)?.get(&field.text)?);
-            if field.text.starts_with('@') || !bounded(&ty, &mut remaining) {
+            if !bounded(&ty, &mut remaining) {
                 return None;
             }
             fields.push((field.text.clone(), ty));
         }
-        Some(fields)
+        let checked = self
+            .globals
+            .functions
+            .contains_key(&format!("{name}@try_from"));
+        Some((fields, checked))
     }
 }
