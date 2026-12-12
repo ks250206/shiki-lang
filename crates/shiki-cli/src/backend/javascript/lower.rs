@@ -348,7 +348,11 @@ impl Lower<'_> {
         }
         if let Some(Ty::Named(_, _)) = ty {
             // A checked call without a nominal method invokes a function field.
-            return Ok(format!("{v}.fields[{}]($ctx, {args})", quote(op)));
+            return Ok(format!(
+                "invoke($ctx, {v}.fields[{}], {}, {args})",
+                quote(op),
+                site(span)
+            ));
         }
         if matches!(ty, Some(Ty::Param(_) | Ty::Numeric(_) | Ty::Narrow(_))) {
             return Err(unsupported(name.span, format!("method '{op}'")));
@@ -416,7 +420,9 @@ impl Lower<'_> {
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
                 let a = self.args(args)?;
                 let tag = name.rsplit('.').next().unwrap();
-                if let Some(id) = local.as_ref().or_else(|| self.functions.get(name)) {
+                if let Some(id) = local {
+                    format!("invoke($ctx, {id}, {pos}, {a})")
+                } else if let Some(id) = self.functions.get(name) {
                     format!("{id}($ctx, {a})")
                 } else if self.variants.contains_key(tag) {
                     format!("variant({}, [{a}], {pos})", quote(tag))
@@ -425,8 +431,8 @@ impl Lower<'_> {
                         "print" | "println" => {
                             format!("echo($ctx, {a}, {}, {pos})", name == "println")
                         }
-                        "Map.new" => "new Map()".into(),
-                        "Set.new" => "new Set()".into(),
+                        "Map.new" => format!("aggregate(new Map(), [], {pos})"),
+                        "Set.new" => format!("aggregate(new Set(), [], {pos})"),
                         _ => return Err(unsupported(s, name)),
                     }
                 }
@@ -434,7 +440,7 @@ impl Lower<'_> {
             Apply(f, args) => {
                 let fun = self.expr(f)?;
                 let values = self.args(args)?;
-                format!("{fun}($ctx, {values})")
+                format!("invoke($ctx, {fun}, {pos}, {values})")
             }
             Closure(c) => {
                 // Resolve captures in the enclosing scope before binding

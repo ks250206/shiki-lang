@@ -556,3 +556,100 @@ fn stdout_failure_reports_the_imported_call() {
     assert_eq!(diag["span"]["file"], "out.shiki");
     assert_eq!(diag["span"]["startByte"], source.find("println").unwrap());
 }
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn lazy_iterators_retain_the_depth_of_their_source() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (seed, iter) in [
+        ("let mut f = fn() { 0 }", "[f].iter()"),
+        ("let mut f = fn() { 0 }", "m.insert(1, f).keys()"),
+        ("let mut f = fn() { 0 }", "m.insert(1, f).values()"),
+        ("let mut f = fn() { m.len() }", "f"),
+        ("let mut f = fn() { s.len() }", "f"),
+        ("let mut f = fn() { range.count() }", "f"),
+    ] {
+        let source = format!(
+            r#"fn main() effects {{ Console }} {{
+  let m: Map[Int, fn() -> Int] = Map.new()
+  let s: Set[Int] = Set.new()
+  let range = 0..<2
+  {seed}
+  for _ in 0..<510 {{
+    let old = f
+    f = fn() {{ old() }}
+  }}
+  let it = {iter}
+  println("before")
+  let too_deep = [it]
+  println("after")
+}}"#
+        );
+        fs::write(dir.join("iter.shiki"), &source).unwrap();
+        let run = |target| {
+            cli(
+                dir,
+                &["run", "iter.shiki", "--target", target, "--format=json"],
+            )
+        };
+        let expected = run("interpreter");
+        let actual = run("js");
+        assert_eq!(expected.stdout, b"before\n", "{source} {expected:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&expected.stderr).unwrap()["code"],
+            "SHK-R005"
+        );
+        assert_eq!(actual.stderr, expected.stderr, "{source}");
+        assert_eq!(actual.stdout, expected.stdout, "{source}");
+    }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let compare = |src: &str, outcome: Option<&str>| {
+        fs::write(dir.join("limits.shiki"), src).unwrap();
+        let run = |target| {
+            cli(
+                dir,
+                &["run", "limits.shiki", "--target", target, "--format=json"],
+            )
+        };
+        let expected = run("interpreter");
+        let actual = run("js");
+        match outcome {
+            Some(code) => assert_eq!(
+                serde_json::from_slice::<Value>(&expected.stderr).unwrap()["code"],
+                code,
+                "{src}"
+            ),
+            None => assert!(expected.status.success(), "{expected:?}"),
+        }
+        assert_eq!(actual.status.code(), expected.status.code(), "{src}");
+        assert_eq!(actual.stdout, expected.stdout, "{src}");
+        assert_eq!(actual.stderr, expected.stderr, "{src}");
+    };
+    compare(
+        "fn main() {let mut f=fn(){0}\nfor _ in 0..<511 {let old=f; f=fn(){old()}}\nlet v=f()}",
+        Some("SHK-R005"),
+    );
+    compare(
+        "fn main(){let mut xs=0..<2\nfor _ in 0..<511 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
+        Some("SHK-R005"),
+    );
+    for terminal in ["last()", "reduce(fn(a: fn()->Int,b: fn()->Int){b})"] {
+        let src = r#"fn main(){
+  let xs=(0..<2).map(fn(x:Int){
+    let mut f=fn(){0}
+    if x==0 {for _ in 0..<511 {let old=f; f=fn(){old()}}}
+    f
+  })
+  let v=xs.TERMINAL
+}"#
+        .replace("TERMINAL", terminal);
+        compare(&src, None);
+    }
+}

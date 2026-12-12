@@ -156,7 +156,7 @@ function negate(value, bits, span) {
 }
 function binary(a, op, b, bits, span) {
   if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
-  if (op === "..<" || op === "..=") return { *[Symbol.iterator]() {
+  if (op === "..<" || op === "..=") return { [depth]: 1, *[Symbol.iterator]() {
     for (let i = a; op === "..<" ? i < b : i <= b; ++i) yield i;
   }};
   if (["<", ">", "<=", ">="].includes(op)) {
@@ -218,6 +218,11 @@ function iterable(value, ctx) {
   if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(compare);
   return value;
 }
+function invoke(ctx, fn, span, ...args) {
+  // Closures report the call site. Named functions check at their definition.
+  if (ctx.depth >= 512 && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
+  return fn(ctx, ...args);
+}
 function method(ctx, v, op, args, bits, span) {
   const [a, b] = args;
   const some = x => variant("Some", [x], span);
@@ -249,7 +254,7 @@ function method(ctx, v, op, args, bits, span) {
     case "is_some": case "is_ok": return success;
     case "unwrap_or": return success ? v.fields[0] : a;
     case "ok_or": return success ? variant("Ok", v.fields, span) : variant("Err", [a], span);
-    case "map_err": return success ? v : variant("Err", [a(ctx, v.fields[0])], span);
+    case "map_err": return success ? v : variant("Err", [invoke(ctx, a, span, v.fields[0])], span);
     case "len": return BigInt(typeof v === "string" ? Array.from(v).length : v.length ?? v.size);
     case "is_empty": return (v.length ?? v.size) === 0;
     case "get": {
@@ -285,31 +290,32 @@ function method(ctx, v, op, args, bits, span) {
     case "slice": return a < 0n || a > b || b > BigInt(v.length) ? none() :
       some(array(v.slice(Number(a), Number(b)), span));
     case "zip": return array(v.slice(0, a.length).map((x, i) => variant("@tuple", [x, a[i]], span)), span);
-    case "first": case "last": {
-      let result = none();
+    case "first": case "last": case "reduce": {
+      let result, found = false;
       for (const x of iterable(v, ctx)) {
-        result = some(x);
+        result = op === "reduce" && found ? invoke(ctx, a, span, result, x) : x;
+        found = true;
         if (op === "first") break;
       }
-      return result;
+      // Only the selected value is wrapped. Earlier elements may be deeper.
+      return found ? some(result) : none();
     }
-    case "iter": case "keys": case "values": return { *iterate() {
+    case "iter": case "keys": case "values": return { [depth]: v[depth], *iterate() {
       for (const item of iterable(v)) yield op === "values" ? v.get(item) : item;
     }};
-    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while":
-      if ((op === "take" || op === "skip") && a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
-      return aggregate({ *iterate(ctx) {
+    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+      const pipeline = aggregate({ *iterate(ctx) {
         let index = 0n, skipping = true;
         if (op === "take" && a === 0n) return;
         for (const x of iterable(v, ctx)) {
-          if (op === "map") yield a(ctx, x);
-          else if (op === "filter") { if (a(ctx, x)) yield x; }
+          if (op === "map") yield invoke(ctx, a, span, x);
+          else if (op === "filter") { if (invoke(ctx, a, span, x)) yield x; }
           else if (op === "filter_map") {
-            const item = a(ctx, x);
+            const item = invoke(ctx, a, span, x);
             if (item.tag === "Some") yield item.fields[0];
-          } else if (op === "take_while") { if (!a(ctx, x)) return; yield x; }
+          } else if (op === "take_while") { if (!invoke(ctx, a, span, x)) return; yield x; }
           else if (op === "skip_while") {
-            if (skipping && a(ctx, x)) continue;
+            if (skipping && invoke(ctx, a, span, x)) continue;
             skipping = false;
             yield x;
           } else if (op === "skip") { if (++index > a) yield x; }
@@ -317,33 +323,31 @@ function method(ctx, v, op, args, bits, span) {
           else { yield x; if (++index >= a) return; }
         }
       }}, [v, a], span);
+      if ((op === "take" || op === "skip") && a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+      return pipeline;
+    }
     case "any": case "all":
-      for (const x of iterable(v, ctx)) if (a(ctx, x) === (op === "any")) return op === "any";
+      for (const x of iterable(v, ctx)) if (invoke(ctx, a, span, x) === (op === "any")) return op === "any";
       return op === "all";
     case "find_map":
       for (const x of iterable(v, ctx)) {
-        const item = a(ctx, x);
+        const item = invoke(ctx, a, span, x);
         if (item.tag === "Some") return item;
       }
       return none();
     case "find": case "position": case "count": {
       let index = 0n;
       for (const x of iterable(v, ctx)) {
-        if (op !== "count" && a(ctx, x)) return some(op === "position" ? index : x);
+        if (op !== "count" && invoke(ctx, a, span, x)) return some(op === "position" ? index : x);
         if (op !== "find" && ++index > 9223372036854775807n) fail(span, "SHK-R001", "iterator count overflow");
       }
       return op === "count" ? index : none();
-    }
-    case "reduce": {
-      let result = none();
-      for (const x of iterable(v, ctx)) result = some(result.tag === "None" ? x : a(ctx, result.fields[0], x));
-      return result;
     }
     case "collect": return array([...iterable(v, ctx)], span);
     case "fold": case "try_fold": {
       let acc = a;
       for (const x of iterable(v, ctx)) {
-        acc = b(ctx, acc, x);
+        acc = invoke(ctx, b, span, acc, x);
         if (op === "try_fold") {
           if (acc.tag === "Err") return acc;
           acc = acc.fields[0];
