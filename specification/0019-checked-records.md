@@ -1,0 +1,9 @@
+# ADR 0019 — Checked construction, array bounds and call obligations
+
+A nonempty, nongeneric record with an uppercase name can end in one invariant. Lower it to a pure checked constructor following field declaration order. Its parameters scope over the predicate. Only the true branch contains an internal validated record node. Ordinary record literals and automatic codecs cannot construct the type. Returning false yields an error string. Traps during evaluation keep normal runtime semantics. Record fields remain immutable.
+
+The Z3 verifier assigns each immutable Int or Bool array parameter a nonnegative bounded length and an SMT array. The same parameter passed to another function retains both symbols. Each select requires a valid index on the current path, and selected integer values are bounded to the machine range. A counterexample reports symbolic lengths. Lengths need not correspond to physically allocatable arrays.
+
+Translate pure, monomorphic direct calls in the callee's parameter environment after evaluating the arguments left to right. Require each precondition at the call site, translate the body and require each postcondition. Do not assume an unchecked helper's specification. Calls are limited to 16 levels and 128 expansions per query. Cyclic calls, indirect calls, array mutation and unsupported types are outside this extension. Existing direct recursion with its own decreases annotation remains separate. Counterexamples, unsupported queries, timeouts and missing solvers never count as proofs.
+
+This is solver-trusted partial correctness for selected functions. The example proves a bounded integer relation for scaled compositions. It does not establish chemical stability, numerical measurement accuracy or arbitrary program termination. See [the guide](../docs/src/content/docs/guide/checked-records.md).

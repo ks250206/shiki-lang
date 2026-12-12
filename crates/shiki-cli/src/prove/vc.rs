@@ -13,8 +13,18 @@ pub struct Query {
     pub inputs: Vec<String>,
     pub obligations: Vec<(&'static str, Span)>,
 }
+#[derive(Clone)]
+struct ArrayTerm {
+    storage: String,
+    len: String,
+    boolean: bool,
+}
 struct Vc<'a> {
     f: &'a Function,
+    program: &'a Program,
+    arrays: BTreeMap<String, ArrayTerm>,
+    callers: Vec<&'a Function>,
+    calls: usize,
     checked: &'a Checked<'a>,
     query: Query,
     id: usize,
@@ -27,12 +37,16 @@ fn bounded(v: &str) -> String {
     format!("(and (<= (- 9223372036854775808) {v}) (<= {v} 9223372036854775807))")
 }
 
-pub fn generate(f: &Function, checked: &Checked<'_>) -> Result<Query> {
+pub fn generate(f: &Function, program: &Program, checked: &Checked<'_>) -> Result<Query> {
     if !f.effects.is_empty() || !f.generics.is_empty() {
         return Err("requires a pure monomorphic function");
     }
     let mut v = Vc {
         f,
+        program,
+        arrays: BTreeMap::new(),
+        callers: vec![],
+        calls: 0,
         checked,
         query: Query {
             smt: String::new(),
@@ -46,6 +60,29 @@ pub fn generate(f: &Function, checked: &Checked<'_>) -> Result<Query> {
         in_spec: true,
     };
     for (n, _) in &f.params {
+        if let Some(Ty::Array(element)) = checked.type_at(n.span) {
+            let boolean = match element.as_ref() {
+                Ty::Int => false,
+                Ty::Bool => true,
+                _ => return Err("only immutable Int/Bool array parameters are supported"),
+            };
+            let len = v.fresh(false);
+            v.assume(&format!("(>= {len} 0)"));
+            v.query.inputs.push(format!("{}.len={len}", n.text));
+            let storage = format!("a{}", v.id);
+            v.id += 1;
+            let sort = if boolean { "Bool" } else { "Int" };
+            writeln!(v.query.smt, "(declare-const {storage} (Array Int {sort}))").unwrap();
+            v.arrays.insert(
+                n.text.clone(),
+                ArrayTerm {
+                    storage,
+                    len,
+                    boolean,
+                },
+            );
+            continue;
+        }
         let boolean = v.boolean(n.span)?;
         let term = v.fresh(boolean);
         v.query.inputs.push(format!("{}={term}", n.text));
@@ -80,7 +117,7 @@ pub fn generate(f: &Function, checked: &Checked<'_>) -> Result<Query> {
     v.query.smt.push_str("))\n(check-sat)\n");
     Ok(v.query)
 }
-impl Vc<'_> {
+impl<'a> Vc<'a> {
     fn boolean(&self, s: Span) -> Result<bool> {
         match self.checked.type_at(s) {
             Some(Ty::Bool) => Ok(true),
@@ -175,7 +212,8 @@ impl Vc<'_> {
                 } => {
                     let term = self.expr(value)?;
                     if name.text != "_" {
-                        if self.env.contains_key(&name.text) {
+                        if self.env.contains_key(&name.text) || self.arrays.contains_key(&name.text)
+                        {
                             return Err("shadowing in verification scope");
                         }
                         self.env.insert(
@@ -260,6 +298,82 @@ impl Vc<'_> {
         self.in_spec = false;
         Ok("true".into())
     }
+    fn array(&self, e: &Expr) -> Result<ArrayTerm> {
+        let ExprKind::Var(name) = &e.kind else {
+            return Err("array access requires an immutable array parameter");
+        };
+        self.arrays
+            .get(&name.text)
+            .cloned()
+            .ok_or("unsupported array reference")
+    }
+
+    // Inline direct, nonrecursive calls. Require the preconditions at the
+    // call site, check the actual body, and verify all claimed postconditions.
+    fn invoke(&mut self, name: &Name, args: &[Expr], site: Span) -> Result<String> {
+        let callee = self
+            .program
+            .functions
+            .iter()
+            .find(|f| f.name.text == name.text)
+            .ok_or("unsupported call")?;
+        if !callee.generics.is_empty()
+            || !callee.effects.is_empty()
+            || callee.asynchronous
+            || callee.decreases.is_some()
+            || !matches!(
+                self.checked.type_at(site),
+                Some(Ty::Bool | Ty::Int | Ty::Unit)
+            )
+        {
+            return Err("expected a nonrecursive pure call returning Int, Bool or Unit");
+        }
+        if self.callers.len() >= 16 || self.calls >= 128 {
+            return Err("verification call limit");
+        }
+        if std::ptr::eq(self.f, callee) || self.callers.iter().any(|f| std::ptr::eq(*f, callee)) {
+            return Err("cyclic calls are unsupported");
+        }
+        self.calls += 1;
+        let mut next = Env::new();
+        let mut arrays = BTreeMap::new();
+        for ((param, _), arg) in callee.params.iter().zip(args) {
+            if matches!(self.checked.type_at(param.span), Some(Ty::Array(_))) {
+                arrays.insert(param.text.clone(), self.array(arg)?);
+            } else {
+                let term = self.expr(arg)?;
+                next.insert(param.text.clone(), (term, self.boolean(param.span)?, false));
+            }
+        }
+        let outer = std::mem::replace(&mut self.env, next);
+        let outer_arrays = std::mem::replace(&mut self.arrays, arrays);
+        let was_spec = std::mem::replace(&mut self.in_spec, true);
+        let caller_measure = self.measure.take();
+        self.callers.push(self.f);
+        self.f = callee;
+        for pre in &callee.requires {
+            let term = self.expr(pre)?;
+            self.require(term, site, "callee precondition");
+        }
+        let initial = self.env.clone();
+        self.in_spec = false;
+        let result = self.expr(&callee.body)?;
+        self.in_spec = true;
+        self.env = initial;
+        self.env
+            .insert("result".into(), (result.clone(), false, false));
+        for post in &callee.ensures {
+            let term = self.expr(post)?;
+            self.require(term, post.span, "callee postcondition");
+        }
+        self.env = outer;
+        self.arrays = outer_arrays;
+        self.f = self.callers.pop().unwrap();
+        self.in_spec = was_spec;
+        self.measure = caller_measure;
+        Ok(result)
+    }
+
     fn recurse(&mut self, args: &[Expr], s: Span) -> Result<String> {
         let f = self.f;
         let measure = f
@@ -360,9 +474,42 @@ impl Vc<'_> {
                 Ok(self.define(format!("(ite {test} {a} {b})"), boolean))
             }
             While(c, spec, b) if !self.in_spec => self.loop_vc(c, spec, b),
-            Call(n, args) if !self.in_spec && n.text == self.f.name.text => {
+            Method(base, name, args)
+                if args.is_empty() && matches!(name.text.as_str(), "len" | "is_empty") =>
+            {
+                let array = self.array(base)?;
+                if name.text == "len" {
+                    Ok(array.len)
+                } else {
+                    Ok(self.define(format!("(= {} 0)", array.len), true))
+                }
+            }
+            Index(base, index) => {
+                let array = self.array(base)?;
+                let i = self.expr(index)?;
+                self.require(
+                    format!("(and (<= 0 {i}) (< {i} {}))", array.len),
+                    index.span,
+                    "array bounds",
+                );
+                let value = self.define(format!("(select {} {i})", array.storage), array.boolean);
+                if !array.boolean {
+                    self.assume(&bounded(&value));
+                }
+                Ok(value)
+            }
+            Call(n, args)
+                if !self.in_spec
+                    && n.text == self.f.name.text
+                    && self
+                        .program
+                        .functions
+                        .iter()
+                        .any(|f| std::ptr::eq(f, self.f)) =>
+            {
                 self.recurse(args, e.span)
             }
+            Call(n, args) => self.invoke(n, args, e.span),
             _ => Err("outside the supported Int/Bool verification subset"),
         }
     }

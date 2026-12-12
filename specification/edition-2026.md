@@ -22,7 +22,7 @@ path       = id { "." id }
 import     = "import" path [ "as" id ]
 ref        = id [ "." id ]
 decl       = [ "@" "test" ] [ "pub" ] function
-           | [ "pub" ] "struct" id [ typeParams ] "{" members(field) "}"
+           | [ "pub" ] "struct" id [ typeParams ] "{" members(field) [ "invariant" expr { sep } ] "}"
            | [ "pub" ] "enum" id [ typeParams ] "{" members(variant) "}"
            | [ "pub" ] "trait" id "{" members(proto) "}"
            | "impl" ref [ "for" ref ] "{" { [ "pub" ] function [sep] } "}"

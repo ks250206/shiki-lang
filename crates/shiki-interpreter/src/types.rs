@@ -458,6 +458,15 @@ impl<'a> Globals<'a> {
         })
     }
 
+    pub fn guarded(&self, record: &str) -> bool {
+        // Scalar newtypes already reject literals through the inaccessible
+        // @inner field. Keep their existing missing-field diagnostic.
+        self.functions.contains_key(&format!("{record}@try_from"))
+            && self
+                .records
+                .get(record)
+                .is_some_and(|fields| !fields.contains_key("@inner"))
+    }
     pub fn complex_constructor(&self, name: &str) -> bool {
         name == "Complex" && !self.variants.contains_key(name) && !self.functions.contains_key(name)
     }

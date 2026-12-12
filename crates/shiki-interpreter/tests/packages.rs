@@ -177,3 +177,49 @@ fn imports_do_not_hide_name_conflicts() {
         assert_eq!(run(&entry, &[("a", "")]).unwrap_err().code, "SHK-N002");
     }
 }
+
+#[test]
+fn checked_records_validate_across_modules_and_disallow_direct_construction() {
+    let limit = "pub struct Range { pub lo: Int, pub hi: Int, invariant lo <= hi }";
+    let source = r#"import rule
+fn main() effects { Console } {
+    match rule.Range.try_from(0, 5) {
+        Ok(r)=>println((r.lo,r.hi)),
+        Err(e)=>println(e),
+    }
+    println(rule.Range.try_from(8, 5))
+}"#;
+    assert_eq!(
+        run(source, &[("rule", limit)]).unwrap(),
+        "(0, 5)\nErr(Range invariant failed)\n"
+    );
+    for (src, code) in [
+        (
+            "import rule\nfn f() -> rule.Range {rule.Range {lo: 2, hi: 1}}",
+            "SHK-T012",
+        ),
+        (
+            "import rule\nfn f(s:String) -> Result[rule.Range,String] {Json.decode(s)}",
+            "SHK-T011",
+        ),
+        (
+            "struct A { n:Int, invariant n>0 } fn f()->A { A { n: 0 } }",
+            "SHK-T012",
+        ),
+        ("struct A { n:Int, invariant n+1 }", "SHK-T001"),
+        (
+            "struct A { n:Int, invariant { println(n)\ntrue } }",
+            "SHK-E001",
+        ),
+        (
+            "struct A { n:Int, invariant { return Err(\"skip\") } }",
+            "SHK-T005",
+        ),
+    ] {
+        assert_eq!(
+            run(src, &[("rule", limit)]).unwrap_err().code,
+            code,
+            "{src}"
+        );
+    }
+}

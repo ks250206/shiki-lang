@@ -1,0 +1,29 @@
+fn neutral(li: Int, ge: Int, p: Int, s: Int) -> Bool {
+  li > 0 && li <= 1000000 && ge > 0 && ge <= 1000000 &&
+  p > 0 && p <= 1000000 && s > 0 && s <= 1000000 &&
+  li + 4 * ge + 5 * p == 2 * s
+}
+
+struct Composition {
+  li: Int,
+  ge: Int,
+  p: Int,
+  s: Int,
+  invariant neutral(li, ge, p, s)
+}
+
+fn scaled_lgps(k: Int) -> Bool
+  requires k >= 1 && k <= 1000
+  ensures result
+{
+  neutral(10 * k, k, 2 * k, 12 * k)
+}
+
+fn main() effects { Console } {
+  println(scaled_lgps(3))
+  match Composition.try_from(10, 1, 2, 12) {
+    Ok(c) => println((c.li, c.ge, c.p, c.s)),
+    Err(message) => println(message),
+  }
+  println(Composition.try_from(9, 1, 2, 12))
+}

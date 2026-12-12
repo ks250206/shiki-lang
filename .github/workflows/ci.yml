@@ -21,6 +21,8 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y z3
       - run: cargo +stable test --locked --test proof -- --ignored
       - run: cargo +stable run --locked -- prove examples/verified.shiki
+      - run: cargo +stable run --locked -- prove examples/bounds.shiki
+      - run: cargo +stable run --locked -- prove examples/neutrality.shiki
       - run: cargo +stable test --locked --test backends --test distribution -- --ignored
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md
