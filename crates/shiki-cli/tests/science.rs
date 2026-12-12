@@ -176,6 +176,22 @@ fn dispatches_wgsl_and_rejects_unsupported_operations() {
         "SHK-B001"
     );
 }
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
+fn local_generation_matches_cpu_with_dense_and_packed_weights() {
+    let src = include_str!("../../../examples/gpu_inference.shiki");
+    for target in ["interpreter", "gpu"] {
+        let out = sample(src, target);
+        assert!(
+            out.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, "16\n式言語。\n式言語。\n".as_bytes());
+    }
+}
+
 #[cfg(not(feature = "gpu"))]
 #[test]
 fn default_build_rejects_gpu_requests() {

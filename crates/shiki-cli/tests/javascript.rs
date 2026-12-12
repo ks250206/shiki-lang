@@ -209,6 +209,7 @@ fn compare_execution_and_trap_spans() {
         "neutrality",
         "javascript/readings",
         "effects",
+        "gpu_inference",
         "iterators",
         "traits",
     ] {
@@ -257,6 +258,19 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "scalars.shiki", true);
+    fs::write(
+        dir.join("packed.shiki"),
+        r#"
+fn main() effects { Console } {
+  println(Ai.quantize_i8([127.0, -127.0, 0.5, -0.5, 1.0]))
+  println(Ai.logits_i8([0x81], [0x7f], 1, 1, [0], 1.0, 0.5))
+  println(Ai.logits_i8([0x80], [1], 1, 1, [0], 1.0, 1.0))
+  println(Ai.logits_i8([1], [0x100], 1, 1, [0], 1.0, 1.0))
+}
+"#,
+    )
+    .unwrap();
+    compare(dir, "packed.shiki", true);
     fs::write(
         dir.join("exit.shiki"),
         r#"async fn main() -> Result[Unit, String] effects { Async } { Err("oops \nnext \n") }"#,

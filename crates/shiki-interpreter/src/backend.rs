@@ -32,7 +32,12 @@ struct Lower<'a> {
 impl Checked<'_> {
     /// Only these closed, compiler-selected runtime features need Cargo.
     pub fn runtime_features(&self) -> Vec<&'static str> {
-        self.runtime.iter().copied().collect()
+        // The standalone inference module only uses the Rust standard library.
+        self.runtime
+            .iter()
+            .copied()
+            .filter(|&name| name != "inference")
+            .collect()
     }
 
     fn require_sync(&self) -> Fallible<()> {
@@ -76,7 +81,7 @@ impl Checked<'_> {
     /// The caller supplies a trap boundary and checked foreign adapters.
     pub fn lower_library(&self) -> Fallible<String> {
         self.require_sync()?;
-        if !self.runtime.is_empty() {
+        if !self.runtime_features().is_empty() {
             return Err(Diagnostic::new(
                 "SHK-B001",
                 Span::default(),
@@ -117,6 +122,7 @@ impl Checked<'_> {
                     "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),
                     "safetensors" => include_str!("standard/safetensors.rs"),
+                    "inference" => include_str!("standard/inference.rs"),
                     _ => unreachable!(),
                 };
                 writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();

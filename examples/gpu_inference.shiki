@@ -1,0 +1,22 @@
+import std.ai as ai
+import std.numpy as np
+
+// The same two matrices as examples/inference/tiny.safetensors.
+fn compare() -> Result[Unit, String] effects { Console } {
+  let tokens = ai.tokenizer(["式", "言語", "。", "！"])?
+  let embedding = np.array([1.0, 0.0, 0.0, 1.0, 0.0, -1.0, -1.0, 0.0], [4, 2])?
+  let output = np.array([-1.0, 2.0, 0.0, 0.0, 0.0, -1.0, 2.0, 0.0], [2, 4])?
+  let model = ai.model(tokens, embedding, output)?
+  let small = ai.quantize(model)?
+  println(ai.packed_bytes(small))
+  println("式" + ai.generate(model, "式", 2)?)
+  println("式" + ai.generate_quantized(small, "式", 2)?)
+  Ok(())
+}
+
+fn main() effects { Console } {
+  match compare() {
+    Ok(_) => (),
+    Err(message) => println(message),
+  }
+}

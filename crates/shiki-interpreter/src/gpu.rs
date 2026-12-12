@@ -74,6 +74,20 @@ pub(crate) fn matmul(
     })
 }
 
+/// Input dimensions, packed words and IDs are checked by standard::inference.
+pub(crate) fn inference(weights: &[u8], params: &[u8], vocab: usize) -> Result<Vec<f64>, String> {
+    DEVICE.with_borrow(|dev| {
+        dev.as_ref().ok_or("no active GPU device")?.run_kernel(
+            include_str!("inference.wgsl"),
+            weights,
+            params,
+            vocab,
+            1,
+            Dtype::F32,
+        )
+    })
+}
+
 impl Context {
     fn dispatch(
         &self,
@@ -83,10 +97,10 @@ impl Context {
         b: &[f64],
         dims: Option<[usize; 3]>,
     ) -> Result<Vec<f64>, String> {
-        let (scalar, stride) = match dtype {
+        let scalar = match dtype {
             Dtype::F16 | Dtype::BF16 => return Err("GPU supports F32 or F64 only".into()),
-            Dtype::F32 => ("f32", 4),
-            Dtype::F64 => ("f64", 8),
+            Dtype::F32 => "f32",
+            Dtype::F64 => "f64",
         };
         let (len, body) = match dims {
             Some([m, k, n])
@@ -118,8 +132,6 @@ impl Context {
         {
             return Err("invalid GPU buffer length".into());
         }
-        let device = &self.device;
-        let size = (len * stride) as u64;
         let src = format!(
             r#"
 @group(0) @binding(0) var<storage,read> a: array<{scalar}>;
@@ -132,6 +144,34 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
 }}
 "#
         );
+        let encode = |v: &[f64]| -> Vec<u8> {
+            match dtype {
+                Dtype::F16 | Dtype::BF16 => unreachable!("checked GPU precision"),
+                Dtype::F32 => v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect(),
+                Dtype::F64 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            }
+        };
+        self.run_kernel(
+            &src,
+            &encode(a),
+            &encode(b),
+            len,
+            (len as u32).div_ceil(64),
+            dtype,
+        )
+    }
+
+    fn run_kernel(
+        &self,
+        src: &str,
+        a: &[u8],
+        b: &[u8],
+        len: usize,
+        groups: u32,
+        dtype: Dtype,
+    ) -> Result<Vec<f64>, String> {
+        let device = &self.device;
+        let size = (len * if dtype == Dtype::F32 { 4 } else { 8 }) as u64;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shiki tensor"),
@@ -149,15 +189,10 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
             return Err(err.to_string());
         }
         use wgpu::BufferUsages as Usage;
-        let input = |v: &[f64]| {
-            let bytes: Vec<u8> = match dtype {
-                Dtype::F16 | Dtype::BF16 => unreachable!("checked GPU precision"),
-                Dtype::F32 => v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect(),
-                Dtype::F64 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-            };
+        let input = |bytes: &[u8]| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
-                contents: &bytes,
+                contents: bytes,
                 usage: Usage::STORAGE,
             })
         };
@@ -195,7 +230,7 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups((len as u32).div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(groups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
         self.queue.submit([encoder.finish()]);

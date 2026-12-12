@@ -357,7 +357,13 @@ impl Server {
                 add(name, 2);
             }
             let methods: &[&str] = match receiver {
-                "Ai" => &["generate", "generate_int"],
+                "Ai" => &[
+                    "generate",
+                    "generate_int",
+                    "logits",
+                    "logits_i8",
+                    "quantize_i8",
+                ],
                 "Task" => &["join", "select", "sleep", "timeout"],
                 "Channel" => &["new", "send", "recv", "select", "close"],
                 "Atomic" => &["new", "load", "compare_exchange", "fetch_add"],
