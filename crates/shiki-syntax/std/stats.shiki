@@ -1,0 +1,356 @@
+module std.stats
+
+// Descriptive statistics, correlation, regression and t-tests on F64 samples.
+// Every input must be finite. p-values are two-sided and use the Student t
+// distribution through the regularized incomplete beta function.
+
+pub struct Test {
+  pub statistic: F64,
+  pub p_value: F64,
+  pub dof: F64,
+}
+
+pub struct Regression {
+  pub slope: F64,
+  pub intercept: F64,
+  pub slope_error: F64,
+  pub intercept_error: F64,
+  pub r: F64,
+  pub r_squared: F64,
+  pub p_value: F64,
+}
+
+fn sample(xs: Array[F64], least: Int) -> Result[Unit, String] {
+  if xs.len() < least || xs.len() > 1048576 {
+    return Err("expected " + least.to_string() + " to 1048576 samples")
+  }
+  for x in xs {
+    if !x.is_finite() {
+      return Err("non-finite sample")
+    }
+  }
+  Ok(())
+}
+
+fn finite(x: F64, what: String) -> Result[F64, String] {
+  if !x.is_finite() {
+    return Err("non-finite " + what)
+  }
+  Ok(x)
+}
+
+pub fn mean(xs: Array[F64]) -> Result[F64, String] {
+  sample(xs, 1)?
+  // Running mean avoids overflow of the plain sum for large finite values.
+  let mut m = 0.0
+  for i in 0..<xs.len() {
+    m += (xs[i] - m) / (i + 1).to_f64()
+  }
+  finite(m, "mean")
+}
+
+// ddof = 0 gives the population variance, ddof = 1 the sample variance.
+pub fn variance(xs: Array[F64], ddof: Int) -> Result[F64, String] {
+  if ddof < 0 {
+    return Err("ddof must not be negative")
+  }
+  sample(xs, ddof + 1)?
+  let mut m = 0.0
+  let mut m2 = 0.0
+  for i in 0..<xs.len() {
+    let d = xs[i] - m
+    m += d / (i + 1).to_f64()
+    m2 += d * (xs[i] - m)
+  }
+  finite(m2 / (xs.len() - ddof).to_f64(), "variance")
+}
+
+pub fn std(xs: Array[F64], ddof: Int) -> Result[F64, String] {
+  Ok(variance(xs, ddof)?.sqrt())
+}
+
+// Standard error of the mean with ddof = 1.
+pub fn sem(xs: Array[F64]) -> Result[F64, String] {
+  Ok(std(xs, 1)? / xs.len().to_f64().sqrt())
+}
+
+// Linear interpolation between order statistics, as NumPy's default method.
+pub fn quantile(xs: Array[F64], q: F64) -> Result[F64, String] {
+  sample(xs, 1)?
+  if !(q >= 0.0 && q <= 1.0) {
+    return Err("expected 0 <= q <= 1")
+  }
+  let s = xs.sorted()
+  let pos = q * (s.len() - 1).to_f64()
+  let lo = pos.floor().to_int().unwrap_or(0)
+  if lo + 1 >= s.len() {
+    return Ok(s[s.len() - 1])
+  }
+  let t = pos - lo.to_f64()
+  Ok(s[lo] + t * (s[lo + 1] - s[lo]))
+}
+
+pub fn median(xs: Array[F64]) -> Result[F64, String] {
+  quantile(xs, 0.5)
+}
+
+// Ranks from 1, averaging the ranks of tied values.
+pub fn rank(xs: Array[F64]) -> Result[Array[F64], String] {
+  sample(xs, 1)?
+  let order = (0..<xs.len()).collect().sort_by_key(fn(i: Int) { xs[i] })
+  let mut ranks = (0..<xs.len()).map(fn(i: Int) { 0.0 }).collect()
+  let mut i = 0
+  while i < order.len() {
+    let mut j = i
+    while j + 1 < order.len() && xs[order[j + 1]] == xs[order[i]] { j += 1 }
+    let average = (i + j + 2).to_f64() / 2.0
+    for k in i..=j { ranks[order[k]] = average }
+    i = j + 1
+  }
+  Ok(ranks)
+}
+
+// ln Γ(x) for x > 0, Lanczos approximation (g = 7, n = 9).
+pub fn ln_gamma(x: F64) -> Result[F64, String] {
+  if !x.is_finite() || x <= 0.0 {
+    return Err("ln_gamma expects a positive finite argument")
+  }
+  if x < 0.5 {
+    // Reflection keeps the series accurate near zero.
+    return Ok((F64.PI / (F64.PI * x).sin()).ln() - ln_gamma(1.0 - x)?)
+  }
+  let c = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+  let z = x - 1.0
+  let mut a = c[0]
+  for i in 1..<9 { a += c[i] / (z + i.to_f64()) }
+  let t = z + 7.5
+  Ok(0.5 * (2.0 * F64.PI).ln() + (z + 0.5) * t.ln() - t + a.ln())
+}
+
+// Continued fraction for the incomplete beta function (modified Lentz).
+fn beta_fraction(a: F64, b: F64, x: F64) -> Result[F64, String] {
+  let tiny = 1.0e-300
+  let mut c = 1.0
+  let mut d = 1.0 - (a + b) * x / (a + 1.0)
+  if d.abs() < tiny { d = tiny }
+  d = 1.0 / d
+  let mut h = d
+  for m in 1..=10000 {
+    let k = m.to_f64()
+    let even = k * (b - k) * x / ((a + 2.0 * k - 1.0) * (a + 2.0 * k))
+    d = 1.0 + even * d
+    if d.abs() < tiny { d = tiny }
+    c = 1.0 + even / c
+    if c.abs() < tiny { c = tiny }
+    d = 1.0 / d
+    h *= d * c
+    let odd = -(a + k) * (a + b + k) * x / ((a + 2.0 * k) * (a + 2.0 * k + 1.0))
+    d = 1.0 + odd * d
+    if d.abs() < tiny { d = tiny }
+    c = 1.0 + odd / c
+    if c.abs() < tiny { c = tiny }
+    d = 1.0 / d
+    let delta = d * c
+    h *= delta
+    if (delta - 1.0).abs() < 1.0e-15 {
+      return Ok(h)
+    }
+  }
+  Err("incomplete beta did not converge")
+}
+
+// Regularized incomplete beta I_x(a, b).
+pub fn beta_inc(a: F64, b: F64, x: F64) -> Result[F64, String] {
+  if !(a > 0.0) || !(b > 0.0) || !a.is_finite() || !b.is_finite() || !(x >= 0.0 && x <= 1.0) {
+    return Err("expected a, b > 0 and 0 <= x <= 1")
+  }
+  if x == 0.0 || x == 1.0 {
+    return Ok(x)
+  }
+  let front = (ln_gamma(a + b)? - ln_gamma(a)? - ln_gamma(b)? + a * x.ln() + b * (1.0 - x).ln()).exp()
+  if x < (a + 1.0) / (a + b + 2.0) {
+    return Ok(front * beta_fraction(a, b, x)? / a)
+  }
+  Ok(1.0 - front * beta_fraction(b, a, 1.0 - x)? / b)
+}
+
+// Regularized lower incomplete gamma P(a, x).
+pub fn gamma_inc(a: F64, x: F64) -> Result[F64, String] {
+  if !(a > 0.0) || !a.is_finite() || !(x >= 0.0) || !x.is_finite() {
+    return Err("expected a > 0 and finite x >= 0")
+  }
+  if x == 0.0 {
+    return Ok(0.0)
+  }
+  let lead = -x + a * x.ln() - ln_gamma(a)?
+  if x < a + 1.0 {
+    let mut term = 1.0 / a
+    let mut sum = term
+    let mut n = a
+    for i in 0..<10000 {
+      n += 1.0
+      term *= x / n
+      sum += term
+      if term.abs() < sum.abs() * 1.0e-16 {
+        return Ok(sum * lead.exp())
+      }
+    }
+    return Err("incomplete gamma did not converge")
+  }
+  let tiny = 1.0e-300
+  let mut b = x + 1.0 - a
+  let mut c = 1.0 / tiny
+  let mut d = 1.0 / b
+  let mut h = d
+  for i in 1..=10000 {
+    let an = -i.to_f64() * (i.to_f64() - a)
+    b += 2.0
+    d = an * d + b
+    if d.abs() < tiny { d = tiny }
+    c = b + an / c
+    if c.abs() < tiny { c = tiny }
+    d = 1.0 / d
+    let delta = d * c
+    h *= delta
+    if (delta - 1.0).abs() < 1.0e-15 {
+      return Ok(1.0 - lead.exp() * h)
+    }
+  }
+  Err("incomplete gamma did not converge")
+}
+
+// Standard normal cumulative distribution Φ(z).
+pub fn normal_cdf(z: F64) -> Result[F64, String] {
+  let x = finite(z, "argument")?
+  // Φ(z) = P(1/2, z²/2)/2 + 1/2 for z ≥ 0, and symmetric below zero.
+  let half = 0.5 * gamma_inc(0.5, 0.5 * x * x)?
+  Ok(if x >= 0.0 { 0.5 + half } else { 0.5 - half })
+}
+
+// Two-sided tail probability P(|T| >= |t|) of Student's t with dof degrees.
+pub fn t_two_sided(t: F64, dof: F64) -> Result[F64, String] {
+  if !(dof > 0.0) || !dof.is_finite() {
+    return Err("expected positive degrees of freedom")
+  }
+  let x = finite(t, "t statistic")?
+  beta_inc(0.5 * dof, 0.5, dof / (dof + x * x))
+}
+
+// Cumulative distribution of Student's t.
+pub fn t_cdf(t: F64, dof: F64) -> Result[F64, String] {
+  let tail = 0.5 * t_two_sided(t, dof)?
+  Ok(if t >= 0.0 { 1.0 - tail } else { tail })
+}
+
+fn test(statistic: F64, dof: F64) -> Result[Test, String] {
+  Ok(Test { statistic: finite(statistic, "test statistic")?, p_value: t_two_sided(statistic, dof)?, dof: dof })
+}
+
+// One-sample t-test of the mean against mu.
+pub fn ttest_1samp(xs: Array[F64], mu: F64) -> Result[Test, String] {
+  let s = sem(xs)?
+  if s == 0.0 {
+    return Err("zero variance")
+  }
+  test((mean(xs)? - mu) / s, (xs.len() - 1).to_f64())
+}
+
+// Two independent samples. equal_var = false selects Welch's test.
+pub fn ttest_ind(a: Array[F64], b: Array[F64], equal_var: Bool) -> Result[Test, String] {
+  let (na, nb) = (a.len().to_f64(), b.len().to_f64())
+  let (va, vb) = (variance(a, 1)?, variance(b, 1)?)
+  let diff = mean(a)? - mean(b)?
+  if equal_var {
+    let dof = na + nb - 2.0
+    let pooled = ((na - 1.0) * va + (nb - 1.0) * vb) / dof
+    let scale = (pooled * (1.0 / na + 1.0 / nb)).sqrt()
+    if scale == 0.0 {
+      return Err("zero variance")
+    }
+    return test(diff / scale, dof)
+  }
+  let (ua, ub) = (va / na, vb / nb)
+  if ua + ub == 0.0 {
+    return Err("zero variance")
+  }
+  let dof = (ua + ub) * (ua + ub) / (ua * ua / (na - 1.0) + ub * ub / (nb - 1.0))
+  test(diff / (ua + ub).sqrt(), dof)
+}
+
+// Paired samples: a one-sample test of the differences against zero.
+pub fn ttest_rel(a: Array[F64], b: Array[F64]) -> Result[Test, String] {
+  if a.len() != b.len() {
+    return Err("paired samples differ in length")
+  }
+  ttest_1samp((0..<a.len()).map(fn(i: Int) { a[i] - b[i] }).collect(), 0.0)
+}
+
+fn moments(x: Array[F64], y: Array[F64]) -> Result[(F64, F64, F64, F64, F64), String] {
+  if x.len() != y.len() {
+    return Err("samples differ in length")
+  }
+  sample(x, 3)?
+  sample(y, 3)?
+  let (mx, my) = (mean(x)?, mean(y)?)
+  let mut sxx = 0.0
+  let mut syy = 0.0
+  let mut sxy = 0.0
+  for i in 0..<x.len() {
+    let (dx, dy) = (x[i] - mx, y[i] - my)
+    sxx += dx * dx
+    syy += dy * dy
+    sxy += dx * dy
+  }
+  if sxx == 0.0 || syy == 0.0 {
+    return Err("constant sample")
+  }
+  Ok((mx, my, finite(sxx, "sum of squares")?, finite(syy, "sum of squares")?, finite(sxy, "sum of products")?))
+}
+
+fn correlation(r: F64, n: Int) -> Result[Test, String] {
+  let rr = r.clamp(-1.0, 1.0)
+  let dof = (n - 2).to_f64()
+  if rr.abs() == 1.0 {
+    return Ok(Test { statistic: rr, p_value: 0.0, dof: dof })
+  }
+  let t = rr * (dof / (1.0 - rr * rr)).sqrt()
+  Ok(Test { statistic: rr, p_value: t_two_sided(t, dof)?, dof: dof })
+}
+
+// Pearson's r with the t-based two-sided p-value.
+pub fn pearson(x: Array[F64], y: Array[F64]) -> Result[Test, String] {
+  let (mx, my, sxx, syy, sxy) = moments(x, y)?
+  correlation(sxy / (sxx * syy).sqrt(), x.len())
+}
+
+// Spearman's rank correlation with the same t approximation as SciPy.
+pub fn spearman(x: Array[F64], y: Array[F64]) -> Result[Test, String] {
+  if x.len() != y.len() {
+    return Err("samples differ in length")
+  }
+  pearson(rank(x)?, rank(y)?)
+}
+
+// Ordinary least squares y = slope * x + intercept with standard errors.
+pub fn linregress(x: Array[F64], y: Array[F64]) -> Result[Regression, String] {
+  let (mx, my, sxx, syy, sxy) = moments(x, y)?
+  let n = x.len().to_f64()
+  let slope = sxy / sxx
+  let intercept = my - slope * mx
+  let r = (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0)
+  let residual = (syy - slope * sxy).max(0.0)
+  let s2 = residual / (n - 2.0)
+  let slope_error = (s2 / sxx).sqrt()
+  let mut xx = 0.0
+  for v in x { xx += v * v }
+  let p = correlation(r, x.len())?.p_value
+  Ok(Regression {
+      slope: finite(slope, "slope")?,
+      intercept: finite(intercept, "intercept")?,
+      slope_error: slope_error,
+      intercept_error: slope_error * (xx / n).sqrt(),
+      r: r,
+      r_squared: r * r,
+      p_value: p,
+    })
+}

@@ -1,6 +1,6 @@
 ---
-title: 補間・積分・最適化・微分方程式・疎行列
-description: std.numeric の純粋な関数を解析解や手計算と比較します。
+title: 補間・積分・最適化・微分方程式・疎行列・フィッティング・統計
+description: std.numeric と std.stats の純粋な関数を解析解や SciPy と比較します。
 ---
 
 [Playground で実行](../../playground/?example=numerics)するか、`shiki run examples/numerics.shiki` を使います。`import std.numeric as num` で以下の関数が使えます。すべて `Result` を返します。
@@ -85,3 +85,120 @@ true
 最後の 2 引数は絶対許容誤差と相対許容誤差です。Dormand–Prince 法の 4 次と 5 次の差から各成分の局所誤差を推定します。両端の状態量の絶対値の大きい方を相対誤差の基準にし、許容範囲外なら刻みを半分にして再試行します。試行は最大 65,536 回です。
 
 `spline(x, y, at)` は端点で 2 階微分を 0 とする自然 3 次スプラインです。昇順の標本の範囲だけで補間します。`minimize_nd(f, initial, tolerance, steps)` は自動微分した勾配を使い、目的関数が十分に下がるまで歩幅を縮めます。勾配のノルムが許容誤差を満たせない場合は `Err` を返します。
+
+## ピークを非線形最小二乗で当てはめる
+
+`curve_fit(model, x, y, initial)` は Levenberg–Marquardt 法で `y ≈ model(x, p)` となるパラメーター `p` を求めます。モデルは `fn(F64, Array[F64]) -> F64` です。各点のヤコビ行列は[自動微分](../autodiff/)で計算するので、微分できる演算（`exp`、`pow`、`atan2` など）を自由に使えます。XRD や XPS のピーク、減衰曲線、速度式の当てはめに向いています。
+
+```shiki
+import std.numeric as num
+
+// Gaussian peak on a constant background: p = [height, center, width, base]
+fn peak(x: F64, p: Array[F64]) -> F64 {
+  let z = (x - p[1]) / p[2]
+  p[0] * (-0.5 * z * z).exp() + p[3]
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let x = (0..<81).map(fn(i: Int) { 0.5 * i.to_f64() }).collect()
+  let y = x.iter().map(fn(v: F64) { peak(v, [3.0, 18.0, 2.5, 0.4]) + 0.02 * (3.7 * v).sin() }).collect()
+  let fit = num.curve_fit(peak, x, y, [2.0, 17.0, 3.0, 0.0])?
+  for i in 0..<4 {
+    println(format("p{} = {:.4f} ± {:.4f}", i, fit.params[i], fit.errors[i]))
+  }
+  println(format("R² = {:.5f}", fit.r_squared))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+p0 = 2.9999 ± 0.0061
+p1 = 18.0000 ± 0.0057
+p2 = 2.4998 ± 0.0062
+p3 = 0.4002 ± 0.0020
+R² = 0.99974
+```
+
+戻り値の `CurveFit` には `params`、標準誤差 `errors`、共分散行列 `covariance`、残差 `residuals`（`y - model`）、重み付きの残差平方和 `chi_square`、自由度で割った `reduced_chi_square`、決定係数 `r_squared`、反復回数 `iterations` があります。共分散は SciPy の `curve_fit` の既定と同じく `reduced_chi_square` で尺度を合わせます。
+
+`curve_fit_with(model, x, y, initial, options)` では範囲、固定するパラメーター、測定誤差を指定できます。`fit_options(count)` は範囲なし、全パラメーター可変、重み 1 の設定を返します。
+
+```shiki
+import std.numeric as num
+
+fn peak(x: F64, p: Array[F64]) -> F64 {
+  let z = (x - p[1]) / p[2]
+  p[0] * (-0.5 * z * z).exp() + p[3]
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let x = (0..<81).map(fn(i: Int) { 0.5 * i.to_f64() }).collect()
+  let y = x.iter().map(fn(v: F64) { peak(v, [3.0, 18.0, 2.5, 0.4]) + 0.02 * (3.7 * v).sin() }).collect()
+  let base = num.fit_options(4)
+  let options = num.FitOptions {
+    lower: [0.0, 0.0, 0.1, base.lower[3]],
+    upper: [10.0, 40.0, 2.0, base.upper[3]],
+    vary: [true, true, true, false],
+    sigma: [],
+    max_iterations: 200,
+    tolerance: 1.0e-10,
+  }
+  let fit = num.curve_fit_with(peak, x, y, [2.0, 17.0, 1.5, 0.4], options)?
+  println(format("height {:.3f}, center {:.3f}, width {:.3f}, base {:.3f}", fit.params[0], fit.params[1], fit.params[2], fit.params[3]))
+  println(format("base error {}", fit.errors[3]))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+height 3.313, center 18.000, width 2.000, base 0.400
+base error 0
+```
+
+| フィールド | 意味 |
+| --- | --- |
+| `lower`、`upper` | 各パラメーターの範囲。範囲外の初期値は範囲内に移す。範囲に達して外へ進もうとするパラメーターはその反復で固定し、残りを最適化する |
+| `vary` | `false` のパラメーターは初期値のまま固定し、標準誤差と共分散は 0 |
+| `sigma` | 空なら重み 1。各点の測定誤差を渡すと残差をその値で割る |
+| `max_iterations`、`tolerance` | 反復の上限と、残差平方和またはパラメーターの相対変化による収束判定 |
+
+標本数が可変パラメーター数以下、範囲が逆転している、モデルが使わないパラメーターがあり推定できない、上限回数で収束しない場合は `Err` です。複数ピークの連結（XPS の 2p₃/₂ と 2p₁/₂ の分裂幅や面積比など）は、モデルの中で一方のパラメーターからもう一方を計算して表します。
+
+## 測定値を要約して検定する
+
+`std.stats` は有限な `Array[F64]` の平均、分散、中央値、分位点、t 検定、相関、単回帰を計算します。p 値は両側です。結果は SciPy の `scipy.stats` と照合しています。
+
+```shiki
+import std.stats as stats
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let before = [1.02, 1.10, 0.98, 1.05, 1.07]
+  let after = [1.21, 1.18, 1.25, 1.19, 1.23, 1.30]
+  println(format("mean {:.3f} ± {:.3f} (SD)", stats.mean(before)?, stats.std(before, 1)?))
+  println(format("median {:.3f}, 90th percentile {:.3f}", stats.median(after)?, stats.quantile(after, 0.9)?))
+  let t = stats.ttest_ind(before, after, false)?
+  println(format("Welch t = {:.3f}, dof = {:.2f}, p = {:.2e}", t.statistic, t.dof, t.p_value))
+  let fit = stats.linregress([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 4.1, 5.9, 8.3, 9.7])?
+  println(format("slope {:.3f} ± {:.3f}, R² = {:.4f}", fit.slope, fit.slope_error, fit.r_squared))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+mean 1.044 ± 0.046 (SD)
+median 1.220, 90th percentile 1.275
+Welch t = -6.668, dof = 8.48, p = 1.21e-4
+slope 1.960 ± 0.078, R² = 0.9952
+```
+
+| 関数 | 内容 |
+| --- | --- |
+| `mean`、`variance(xs, ddof)`、`std(xs, ddof)`、`sem` | `ddof = 1` で標本分散。`sem` は平均の標準誤差 |
+| `median`、`quantile(xs, q)`、`rank` | 分位点は NumPy の既定と同じ線形補間。`rank` は同順位に平均順位を付ける |
+| `ttest_1samp(xs, mu)`、`ttest_ind(a, b, equal_var)`、`ttest_rel(a, b)` | 1 標本、独立 2 標本（`false` で Welch）、対応のある 2 標本。`Test` の `statistic`、`p_value`、`dof` を返す |
+| `pearson`、`spearman` | 相関係数と、t 分布による p 値 |
+| `linregress(x, y)` | 傾き・切片とその標準誤差、相関係数、決定係数、傾きの p 値 |
+| `normal_cdf`、`t_cdf`、`t_two_sided`、`beta_inc`、`gamma_inc`、`ln_gamma` | 分布関数と特殊関数 |
+
+標本数が足りない、分散が 0、非有限の値を含む場合は `Err` です。
+

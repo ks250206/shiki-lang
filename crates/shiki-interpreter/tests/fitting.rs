@@ -1,0 +1,164 @@
+//! Reference values come from SciPy 1.18 (`scipy.optimize.curve_fit` and
+//! `scipy.stats`) on the same deterministic data.
+use shiki_interpreter::check;
+use shiki_syntax::load;
+use std::io::ErrorKind;
+
+fn output(src: &str) -> String {
+    let program = load(src, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn verify(src: &str) {
+    assert_eq!(output(src), "");
+}
+
+const GAUSSIAN: &str = r#"
+import std.numeric as numeric
+
+fn gaussian(x: F64, p: Array[F64]) -> F64 {
+  let z = (x - p[1]) / p[2]
+  p[0] * (-0.5 * z * z).exp() + p[3]
+}
+
+fn data() -> (Array[F64], Array[F64]) {
+  let x = (0..<161).map(fn(i: Int) { 0.25 * i.to_f64() }).collect()
+  let y = x.iter().map(fn(v: F64) { gaussian(v, [3.0, 18.0, 2.5, 0.4]) + 0.02 * (3.7 * v).sin() }).collect()
+  (x, y)
+}
+
+fn near(actual: Array[F64], expected: Array[F64], tolerance: F64) -> Bool {
+  if actual.len() != expected.len() { return false }
+  for i in 0..<actual.len() {
+    if (actual[i] - expected[i]).abs() > tolerance * (1.0 + expected[i].abs()) { return false }
+  }
+  true
+}
+"#;
+
+#[test]
+fn curve_fit_matches_scipy_parameters_and_standard_errors() {
+    verify(&format!(
+        r#"{GAUSSIAN}
+fn main() {{
+  let (x, y) = data()
+  let fit = numeric.curve_fit(gaussian, x, y, [2.0, 17.0, 3.0, 0.0]).unwrap()
+  assert near(fit.params, [2.999766863239118, 18.00000000000493, 2.4996115439969655, 0.40032966686718113], 1.0e-8)
+  assert near(fit.errors, [0.004263321726256043, 0.003994126427486038, 0.0043098499965293835, 0.0013740297047860318], 1.0e-6)
+  assert fit.covariance[0][1] == fit.covariance[1][0]
+  assert fit.residuals.len() == x.len() && fit.r_squared > 0.999
+  assert (fit.reduced_chi_square - fit.chi_square / 157.0).abs() < 1.0e-15
+  assert fit.iterations >= 1 && fit.iterations < 50
+}}
+"#
+    ));
+}
+
+#[test]
+fn weights_fixed_parameters_and_bounds() {
+    verify(&format!(
+        r#"{GAUSSIAN}
+fn main() {{
+  let (x, y) = data()
+  let base = numeric.fit_options(4)
+  let weighted = numeric.FitOptions {{ lower: base.lower, upper: base.upper, vary: base.vary, sigma: x.iter().map(fn(v: F64) {{ 0.01 + 0.002 * v }}).collect(), max_iterations: 200, tolerance: 1.0e-12 }}
+  let w = numeric.curve_fit_with(gaussian, x, y, [2.0, 17.0, 3.0, 0.0], weighted).unwrap()
+  assert near(w.params, [2.999146250357706, 17.999993168508894, 2.4983968437312454, 0.4012839627709205], 1.0e-7)
+  assert near(w.errors, [0.006334947749797162, 0.0061531025664746915, 0.006156281068593901, 0.0012035737735061316], 1.0e-5)
+
+  // A fixed baseline keeps its value and has no uncertainty.
+  let fixed = numeric.FitOptions {{ lower: base.lower, upper: base.upper, vary: [true, true, true, false], sigma: [], max_iterations: 200, tolerance: 1.0e-12 }}
+  let f = numeric.curve_fit_with(gaussian, x, y, [2.0, 17.0, 3.0, 0.4], fixed).unwrap()
+  assert f.params[3] == 0.4 && f.errors[3] == 0.0 && f.covariance[3][0] == 0.0
+  assert near([f.params[0], f.params[1], f.params[2]], [2.9999999999898423, 18.000000000005542, 2.500000000045254], 1.0e-8)
+  assert near([f.errors[0], f.errors[1], f.errors[2]], [0.004138416321277718, 0.003982195898832863, 0.003982195870848308], 1.0e-6)
+
+  // The width is held at its upper bound; the rest adapt as in SciPy's TRF.
+  let bounded = numeric.FitOptions {{ lower: [0.0, 0.0, 0.1, -1.0], upper: [10.0, 40.0, 2.0, 1.0], vary: base.vary, sigma: [], max_iterations: 200, tolerance: 1.0e-12 }}
+  let b = numeric.curve_fit_with(gaussian, x, y, [2.0, 17.0, 1.9, 0.0], bounded).unwrap()
+  assert b.params[2] == 2.0
+  assert near(b.params, [3.219122355636949, 18.000007329385216, 2.0, 0.46634318096457256], 1.0e-5)
+}}
+"#
+    ));
+}
+
+#[test]
+fn curve_fit_rejects_invalid_problems() {
+    let out = output(&format!(
+        r#"{GAUSSIAN}
+fn main() effects {{ Console }} {{
+  let (x, y) = data()
+  let base = numeric.fit_options(4)
+  println(numeric.curve_fit(gaussian, x, [1.0], [1.0, 1.0, 1.0, 1.0]))
+  println(numeric.curve_fit(gaussian, [1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [1.0, 1.0, 1.0, 1.0]))
+  println(numeric.curve_fit_with(gaussian, x, y, [1.0, 1.0, 1.0, 1.0], numeric.FitOptions {{ lower: base.lower, upper: base.upper, vary: [false, false, false, false], sigma: [], max_iterations: 10, tolerance: 1.0e-9 }}))
+  println(numeric.curve_fit_with(gaussian, x, y, [1.0, 1.0, 1.0, 1.0], numeric.FitOptions {{ lower: base.lower, upper: base.upper, vary: base.vary, sigma: [1.0], max_iterations: 10, tolerance: 1.0e-9 }}))
+  println(numeric.curve_fit_with(gaussian, x, y, [1.0, 1.0, 1.0, 1.0], numeric.FitOptions {{ lower: [2.0, 0.0, 0.0, 0.0], upper: [1.0, 1.0, 1.0, 1.0], vary: base.vary, sigma: [], max_iterations: 10, tolerance: 1.0e-9 }}))
+  println(numeric.curve_fit_with(gaussian, x, y, [2.0, 17.0, 3.0, 0.0], numeric.FitOptions {{ lower: base.lower, upper: base.upper, vary: base.vary, sigma: [], max_iterations: 1, tolerance: 1.0e-15 }}))
+  // A parameter the model ignores cannot be estimated.
+  println(numeric.curve_fit(fn(v: F64, p: Array[F64]) {{ p[0] * v }}, x, y, [1.0, 1.0]))
+}}
+"#
+    ));
+    assert_eq!(
+        out,
+        "Err(expected 1 to 65536 paired samples)\n\
+         Err(expected more samples than free parameters)\n\
+         Err(no free parameters)\n\
+         Err(sigma must be empty or match the sample count)\n\
+         Err(invalid initial value or bounds)\n\
+         Err(fit did not converge within 1 iterations)\n\
+         Err(parameters are not identifiable: singular normal matrix)\n"
+    );
+}
+
+#[test]
+fn statistics_match_scipy() {
+    verify(
+        r#"
+import std.stats as stats
+
+fn close(actual: F64, expected: F64, tolerance: F64) -> Bool {
+  (actual - expected).abs() <= tolerance * (1.0 + expected.abs())
+}
+
+fn main() {
+  let a = [1.02e-3, 1.10e-3, 0.98e-3, 1.05e-3, 1.07e-3]
+  let b = [1.21e-3, 1.18e-3, 1.25e-3, 1.19e-3, 1.23e-3, 1.30e-3]
+  assert close(stats.mean(a).unwrap(), 0.001044, 1.0e-15)
+  assert close(stats.std(a, 1).unwrap(), 4.615192303685732e-05, 1.0e-12)
+  assert close(stats.sem(a).unwrap(), 2.06397674405503e-05, 1.0e-12)
+  assert stats.median(b).unwrap() == 0.00122
+  assert close(stats.quantile(b, 0.9).unwrap(), 0.001275, 1.0e-15)
+  let welch = stats.ttest_ind(a, b, false).unwrap()
+  assert close(welch.statistic, -6.668068157888535, 1.0e-12) && close(welch.p_value, 0.0001210622176597972, 1.0e-10)
+  assert close(welch.dof, 8.478639983242156, 1.0e-12)
+  let student = stats.ttest_ind(a, b, true).unwrap()
+  assert close(student.statistic, -6.69844122278167, 1.0e-12) && close(student.p_value, 8.869425544730306e-05, 1.0e-10)
+  let one = stats.ttest_1samp(a, 1.0e-3).unwrap()
+  assert close(one.statistic, 2.131806965690639, 1.0e-12) && close(one.p_value, 0.10000447794944256, 1.0e-10)
+  let x = [1.0, 2.0, 3.0, 4.0, 5.0]
+  let y = [2.0, 4.1, 5.9, 8.3, 9.7]
+  let r = stats.pearson(x, y).unwrap()
+  assert close(r.statistic, 0.9976137331762038, 1.0e-14) && close(r.p_value, 0.00013988039499708278, 1.0e-10)
+  let rho = stats.spearman([1.0, 2.0, 2.0, 4.0, 5.0], [5.0, 6.0, 7.0, 7.0, 8.0]).unwrap()
+  assert close(rho.statistic, 0.9210526315789475, 1.0e-14) && close(rho.p_value, 0.026310519685577904, 1.0e-10)
+  let fit = stats.linregress(x, y).unwrap()
+  assert close(fit.slope, 1.9600000000000002, 1.0e-14) && close(fit.intercept, 0.11999999999999922, 1.0e-12)
+  assert close(fit.slope_error, 0.07831560082980175, 1.0e-10) && close(fit.intercept_error, 0.2597434631836984, 1.0e-10)
+  assert close(fit.p_value, 0.00013988039499708273, 1.0e-10)
+  assert close(stats.normal_cdf(1.96).unwrap(), 0.9750021048517795, 1.0e-14)
+  assert close(stats.normal_cdf(-3.5).unwrap(), 0.00023262907903552502, 1.0e-12)
+  assert close(stats.t_cdf(2.0, 3.5).unwrap(), 0.9369307387120432, 1.0e-13)
+  assert stats.rank([3.0, 1.0, 3.0, 2.0]).unwrap() == [3.5, 1.0, 3.5, 2.0]
+  assert stats.mean([]).is_err() && stats.variance([1.0], 1).is_err()
+  assert stats.pearson([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]).is_err()
+  assert stats.ttest_1samp([2.0, 2.0, 2.0], 1.0).is_err()
+  assert stats.quantile([1.0], 1.5).is_err()
+}
+"#,
+    );
+}
