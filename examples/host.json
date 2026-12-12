@@ -1,0 +1,5 @@
+{
+  "sqlite": true,
+  "c_abs": true,
+  "wit": "examples/apply.wat"
+}

@@ -112,12 +112,14 @@ pub struct Impl {
     pub methods: Vec<Function>,
 }
 
+pub type Effects = std::collections::BTreeSet<String>;
+
 #[derive(Debug)]
 pub struct Prototype {
     pub name: Name,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
-    pub console: bool,
+    pub effects: Effects,
 }
 
 #[derive(Debug)]
@@ -150,11 +152,12 @@ pub struct Enum {
 pub struct Function {
     pub name: Name,
     pub test: bool,
+    pub asynchronous: bool,
     pub generics: Vec<Name>,
     pub bounds: Vec<(Name, Name)>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
-    pub console: bool,
+    pub effects: Effects,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub decreases: Option<Expr>,
@@ -180,7 +183,7 @@ pub enum ExprKind {
     Var(Name),
     Call(Name, Vec<Expr>),
     Apply(Box<Expr>, Vec<Expr>),
-    Closure(std::rc::Rc<Closure>),
+    Closure(std::sync::Arc<Closure>),
     Array(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Method(Box<Expr>, Name, Vec<Expr>),

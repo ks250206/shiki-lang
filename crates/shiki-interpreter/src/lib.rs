@@ -2,6 +2,13 @@
 mod check;
 mod coverage;
 mod eval;
+#[cfg(not(target_family = "wasm"))]
+mod host;
+#[cfg(not(target_family = "wasm"))]
+pub use host::Policy;
+#[cfg(target_family = "wasm")]
+#[derive(Default)]
+pub struct Policy;
 mod operations;
 mod types;
 

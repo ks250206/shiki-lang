@@ -8,7 +8,7 @@ use shiki_syntax::*;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Write,
-    rc::Rc,
+    sync::Arc,
 };
 
 type Scope = HashMap<String, Value>;
@@ -27,8 +27,17 @@ impl From<Diagnostic> for Exit {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+mod tasks;
+
 impl Checked<'_> {
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
+        self.run_with(out, &crate::Policy::default())
+    }
+
+    pub fn run_with(&self, out: &mut dyn Write, policy: &crate::Policy) -> Fallible<()> {
+        #[cfg(target_family = "wasm")]
+        let _ = policy;
         let sig = self
             .globals
             .functions
@@ -44,8 +53,12 @@ impl Checked<'_> {
         }
         Vm {
             globals: &self.globals,
+            #[cfg(not(target_family = "wasm"))]
+            control: Default::default(),
             captures: &self.captures,
             out,
+            #[cfg(not(target_family = "wasm"))]
+            policy,
             depth: 0,
             measures: vec![],
         }
@@ -58,8 +71,12 @@ impl Checked<'_> {
         for f in self.program.functions.iter().filter(|f| f.test) {
             Vm {
                 globals: &self.globals,
+                #[cfg(not(target_family = "wasm"))]
+                control: Default::default(),
                 captures: &self.captures,
                 out,
+                #[cfg(not(target_family = "wasm"))]
+                policy: &crate::Policy::default(),
                 depth: 0,
                 measures: vec![],
             }
@@ -71,6 +88,10 @@ impl Checked<'_> {
 }
 
 struct Vm<'a> {
+    #[cfg(not(target_family = "wasm"))]
+    control: crate::host::Control,
+    #[cfg(not(target_family = "wasm"))]
+    policy: &'a crate::Policy,
     globals: &'a Globals<'a>,
     captures: &'a HashMap<Span, HashSet<String>>,
     out: &'a mut dyn Write,
@@ -80,6 +101,14 @@ struct Vm<'a> {
 
 impl Vm<'_> {
     fn invoke(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+        #[cfg(target_family = "wasm")]
+        if f.asynchronous {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                f.name.span,
+                "async execution needs the native interpreter",
+            ));
+        }
         if self.depth >= 512 {
             return Err(Diagnostic::new(
                 "SHK-R005",
@@ -247,7 +276,7 @@ impl Vm<'_> {
                         let Value::Array(xs, depth) = slot else {
                             unreachable!("checked array")
                         };
-                        Rc::make_mut(xs)[i as usize] = new;
+                        Arc::make_mut(xs)[i as usize] = new;
                         *depth = Value::depth(xs.iter(), span)?;
                     } else {
                         *slot = new;
@@ -269,6 +298,10 @@ impl Vm<'_> {
     }
 
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.cancelled() {
+            return Err(Diagnostic::new("SHK-R007", expr.span, "task cancelled").into());
+        }
         stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
     }
 
@@ -378,6 +411,8 @@ impl Vm<'_> {
                 };
                 fields[&n.text].clone()
             }
+            #[cfg(not(target_family = "wasm"))]
+            Unary(op, v) if op == "await" => self.await_task(v, env)?,
             Unary(op, v) => self.expr(v, env)?.unary(op, span)?,
             Binary(op, l, r) => {
                 let left = self.expr(l, env)?;
@@ -569,6 +604,10 @@ impl Session {
         let mut env = vec![self.scope.clone()];
         let mut vm = Vm {
             globals: &checked.globals,
+            #[cfg(not(target_family = "wasm"))]
+            control: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            policy: &crate::Policy::default(),
             captures: &checked.captures,
             out,
             depth: 0,

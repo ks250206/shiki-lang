@@ -76,7 +76,8 @@ pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fall
             captures: &mut captures,
             comparisons: vec![],
             keys: vec![],
-            console: f.console,
+            effects: &f.effects,
+            asynchronous: f.asynchronous,
             contract: true,
             locals: vec![HashMap::new()],
             inf: Inference::default(),
@@ -164,7 +165,8 @@ struct Checker<'a> {
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
     keys: Vec<(Span, Ty)>,
-    console: bool,
+    effects: &'a Effects,
+    asynchronous: bool,
     contract: bool,
     definitions: &'a mut HashMap<Span, Span>,
     locals: Vec<HashMap<String, (Ty, bool, Span)>>,
@@ -335,6 +337,67 @@ impl Checker<'_> {
         Ok(())
     }
 
+    fn require(&self, effect: &str, span: Span) -> Fallible<()> {
+        if self.contract || !self.closures.is_empty() || !self.effects.contains(effect) {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                span,
+                format!("call requires the {effect} effect outside contracts and pure closures"),
+            ));
+        }
+        Ok(())
+    }
+
+    // Tasks are affine by construction. Only these three sites can consume a call.
+    fn task(&mut self, expr: &Expr, group: bool) -> Fallible<Ty> {
+        use Ty::{Int, String as Str};
+        let expected = || Diagnostic::new("SHK-E002", expr.span, "expected a direct async call");
+        let ExprKind::Call(n, args) = &expr.kind else {
+            return Err(expected());
+        };
+        if self.lookup(n)?.is_some() {
+            return Err(expected());
+        }
+        let fallible = |ty| Ty::Result(Box::new(ty), Box::new(Str));
+        if let Some(sig) = self.globals.functions.get(&n.text) {
+            if !sig.function.asynchronous {
+                return Err(expected());
+            }
+            for effect in &sig.function.effects {
+                self.require(effect, n.span)?;
+            }
+            self.definitions.insert(n.span, sig.function.name.span);
+            let ty = sig.instantiate(&mut self.inf, n.span);
+            return self.apply(n, ty, args);
+        }
+        let ints = || Ty::Array(Box::new(Int));
+        let (effect, params, result) = match n.text.as_str() {
+            "Task.join" if group => {
+                arity(n, 2, args.len())?;
+                let a = self.task(&args[0], false)?;
+                let b = self.task(&args[1], false)?;
+                let t = self.join(a, b, n.span)?;
+                return Ok(Ty::Array(Box::new(t)));
+            }
+            "Task.timeout" if group => {
+                arity(n, 2, args.len())?;
+                self.expect(&args[0], &Int)?;
+                return Ok(fallible(self.task(&args[1], false)?));
+            }
+            "Task.sleep" => ("Clock", vec![Int], Ty::Unit),
+            "Http.get" => ("Network", vec![Str, Str], Str),
+            "Tcp.exchange" => ("Network", vec![Str, Str], Str),
+            "WebSocket.exchange" => ("Network", vec![Str, Str, Str], Str),
+            "Rpc.call_int" => ("Network", vec![Str, Str, ints()], Int),
+            "Sql.query_int" => ("Database", vec![Str, ints()], Int),
+            "Process.run" => ("Process", vec![Str, Ty::Array(Box::new(Str))], Str),
+            "C.abs" | "Wit.apply" => ("Unsafe", vec![Int], Int),
+            _ => return Err(expected()),
+        };
+        self.require(effect, n.span)?;
+        self.apply(n, Ty::Function(params, Box::new(fallible(result))), args)
+    }
+
     fn call(&mut self, name: &Name, args: &[Expr]) -> Fallible<Ty> {
         if let Some((ty, _)) = self.lookup(name)? {
             return self.apply(name, ty, args);
@@ -351,12 +414,20 @@ impl Checker<'_> {
         }
         let print = matches!(name.text.as_str(), "print" | "println");
         let sig = self.globals.functions.get(&name.text);
-        if (print || sig.is_some_and(|s| s.function.console)) && (!self.console || self.contract) {
-            return Err(Diagnostic::new(
-                "SHK-E001",
-                name.span,
-                "call requires the Console effect in a non-contract context",
-            ));
+        if print {
+            self.require("Console", name.span)?;
+        }
+        if let Some(sig) = sig {
+            if sig.function.asynchronous {
+                return Err(Diagnostic::new(
+                    "SHK-E002",
+                    name.span,
+                    "consume async calls directly with await or Task.join/timeout",
+                ));
+            }
+            for effect in &sig.function.effects {
+                self.require(effect, name.span)?;
+            }
         }
         if print {
             arity(name, 1, args.len())?;
@@ -419,7 +490,7 @@ impl Checker<'_> {
                         ));
                     }
                     self.definitions.insert(name.span, sig.function.name.span);
-                    Some((sig.method_type(), sig.function.console))
+                    Some((sig.method_type(), &sig.function.effects))
                 } else {
                     None
                 }
@@ -429,16 +500,12 @@ impl Checker<'_> {
                 .iter()
                 .find(|(p, _)| p.text == *param)
                 .and_then(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text))
-                .map(|req| (req.for_receiver(&ty), req.console)),
+                .map(|req| (req.for_receiver(&ty), &req.effects)),
             _ => None,
         };
-        if let Some((signature, console)) = method {
-            if console && (!self.console || self.contract) {
-                return Err(Diagnostic::new(
-                    "SHK-E001",
-                    name.span,
-                    "method requires the Console effect in a non-contract context",
-                ));
+        if let Some((signature, effects)) = method {
+            for effect in effects {
+                self.require(effect, name.span)?;
             }
             return self.apply(name, signature, args);
         }
@@ -530,11 +597,11 @@ impl Checker<'_> {
             None => self.inf.fresh(),
         };
         let result = std::mem::replace(&mut self.result, expected.clone());
-        let console = std::mem::replace(&mut self.console, false);
+
         let contract = std::mem::replace(&mut self.contract, false);
         self.expect(&c.body, &expected)?;
         self.result = result;
-        self.console = console;
+
         self.contract = contract;
         self.locals.pop();
         self.closures.pop();
@@ -663,11 +730,11 @@ impl Checker<'_> {
             Var(n) => match self.lookup(n)? {
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
-                    if sig.function.console {
+                    if !sig.function.effects.is_empty() {
                         return Err(Diagnostic::new(
                             "SHK-E001",
                             n.span,
-                            "expected a pure function, found a Console function",
+                            "expected a pure function, found an effectful function",
                         ));
                     }
                     self.definitions.insert(n.span, sig.function.name.span);
@@ -761,6 +828,17 @@ impl Checker<'_> {
                     return Err(invalid(span, ".", &ty));
                 };
                 self.field_type(&name, field)?
+            }
+            Unary(op, v) if op == "await" => {
+                if !self.asynchronous {
+                    return Err(Diagnostic::new(
+                        "SHK-E002",
+                        span,
+                        "await requires an async fn",
+                    ));
+                }
+                self.require("Async", span)?;
+                self.task(v, true)?
             }
             Unary(op, v) => {
                 let t = self.expr(v)?;

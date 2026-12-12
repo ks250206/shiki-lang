@@ -545,7 +545,7 @@ pub struct Interface {
 
 pub struct Requirement {
     signature: Ty,
-    pub console: bool,
+    pub effects: Effects,
 }
 
 impl Requirement {
@@ -599,7 +599,7 @@ impl<'a> Globals<'a> {
                     m.name.text.clone(),
                     Requirement {
                         signature: Ty::Function(args[1..].to_vec(), Box::new(result)),
-                        console: m.console,
+                        effects: m.effects.clone(),
                     },
                 );
             }
@@ -657,7 +657,7 @@ impl<'a> Globals<'a> {
                     let req = t.methods.get(name).ok_or_else(|| {
                         trait_error(&m.name, format!("method '{name}' is not declared in trait"))
                     })?;
-                    if sig.method_type() != req.for_receiver(&receiver) || m.console != req.console
+                    if sig.method_type() != req.for_receiver(&receiver) || m.effects != req.effects
                     {
                         return Err(trait_error(
                             &m.name,

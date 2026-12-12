@@ -339,7 +339,11 @@ impl Scope<'_> {
             Lit(_) | Return(None) => {}
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
-                if !matches!(n.text.as_str(), "Map.new" | "Set.new") {
+                if !n
+                    .text
+                    .split_once('.')
+                    .is_some_and(|(_, member)| member.starts_with(char::is_lowercase))
+                {
                     self.resolve(n, "value")?;
                 }
                 for a in args {
@@ -358,7 +362,7 @@ impl Scope<'_> {
                 }
             }
             Closure(c) => {
-                let c = std::rc::Rc::get_mut(c).expect("fresh syntax");
+                let c = std::sync::Arc::get_mut(c).expect("fresh syntax");
                 for (n, t) in &mut c.params {
                     self.ty(t)?;
                     self.bind(n)?;

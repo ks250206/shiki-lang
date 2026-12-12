@@ -1,0 +1,2 @@
+// SHK-E001
+async fn main() effects { Async } { let _ = await Http.get("127.0.0.1:80", "/") }

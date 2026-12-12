@@ -1,7 +1,7 @@
 //! Common operations for the reference evaluator and ahead-of-time runtime.
 use crate::value::{Key, Pipeline, Source, Stage, Value};
 use shiki_syntax::{Diagnostic, Literal, Span};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const UNIT: Value = Value::Lit(Literal::Unit);
 pub(crate) trait Operations: Sized {
@@ -71,9 +71,9 @@ pub(crate) trait Operations: Sized {
                 };
                 let key = Key::from_value(&args[0]);
                 if op == "insert" {
-                    Rc::make_mut(&mut map).insert(key, args.pop().unwrap());
+                    Arc::make_mut(&mut map).insert(key, args.pop().unwrap());
                 } else {
-                    Rc::make_mut(&mut map).remove(&key);
+                    Arc::make_mut(&mut map).remove(&key);
                 }
                 let depth = Value::depth(map.values(), span)?;
                 Value::Map(map, depth)
@@ -87,9 +87,9 @@ pub(crate) trait Operations: Sized {
                 };
                 let key = Key::from_value(&args[0]);
                 if op == "insert" {
-                    Rc::make_mut(&mut set).insert(key);
+                    Arc::make_mut(&mut set).insert(key);
                 } else {
-                    Rc::make_mut(&mut set).remove(&key);
+                    Arc::make_mut(&mut set).remove(&key);
                 }
                 Value::Set(set)
             }
@@ -131,7 +131,7 @@ pub(crate) trait Operations: Sized {
                 };
                 let mut next = (**p).clone();
                 next.stages.push(stage);
-                Value::Iterator(Rc::new(next), depth)
+                Value::Iterator(Arc::new(next), depth)
             }
             _ => unreachable!("checked receiver"),
         })

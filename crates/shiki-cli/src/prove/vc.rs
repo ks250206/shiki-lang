@@ -28,7 +28,7 @@ fn bounded(v: &str) -> String {
 }
 
 pub fn generate(f: &Function, checked: &Checked<'_>) -> Result<Query> {
-    if f.console || !f.generics.is_empty() {
+    if !f.effects.is_empty() || !f.generics.is_empty() {
         return Err("requires a pure monomorphic function");
     }
     let mut v = Vc {

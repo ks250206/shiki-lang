@@ -1,0 +1,2 @@
+// SHK-T001
+async fn main() effects { Async, Network } { let r: Result[String, String] = await Rpc.call_int("127.0.0.1:80", "double", [21]) }

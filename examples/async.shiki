@@ -1,0 +1,9 @@
+async fn square(n: Int) -> Int effects { Async } {
+  n * n
+}
+
+async fn main() effects { Async, Console, Database } {
+  let pair = await Task.join(square(4), square(5))
+  println(pair)
+  println(await Sql.query_int("SELECT ?1 + ?2", [pair[0], pair[1]]))
+}

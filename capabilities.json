@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "version": "0.5.0-dev",
+  "version": "0.6.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
     ["Types", "partial", "Unit, Never, Bool, Int (I64), F64, Char, String, local inference"],
     ["Expressions", "partial", "Blocks, if, while, for, let mut, assignment, return, pipes, named calls and recursion"],
     ["Data", "partial", "Structs, positional enums, guarded and nested match, Option, Result, ?"],
-    ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit Console effect"],
+    ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit effects"],
     ["Contracts", "partial", "Runtime assertions, requires, ensures, loop invariants, decreases and scalar refinements"],
     ["Verification", "partial", "Z3 via SMT-LIB for annotated Int/Bool functions, counterexamples and timeout reporting"],
     ["Tooling", "partial", "check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension"],
@@ -22,6 +22,8 @@
     ["User-defined generic data types", "planned", ""],
     ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3"],
     ["Science", "partial", "F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
+    ["Async", "partial", "Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter"],
+    ["Host", "partial", "Explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT"],
     ["Kernels", "partial", "SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply, seeded error reports"]
   ]
 }

@@ -1,6 +1,6 @@
 // This small runtime is linked into AOT programs, with no parser or evaluator.
 use operations::Operations;
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::Arc};
 use value::Value as V;
 const UNIT: V = V::Lit(Literal::Unit);
 type Captures = HashMap<String, V>;
@@ -54,7 +54,7 @@ fn update(v: &mut V, i: i64, x: V, s: Span) {
     let V::Array(xs, depth) = v else {
         unreachable!()
     };
-    Rc::make_mut(xs)[i as usize] = x;
+    Arc::make_mut(xs)[i as usize] = x;
     *depth = must(V::depth(xs.iter(), s));
 }
 fn variant(v: &V, n: &str) -> bool {
@@ -80,7 +80,7 @@ fn echo(a: Vec<V>, newline: bool, span: Span) -> V {
 }
 fn make_closure(c: Captures, f: Closure, s: Span) -> V {
     let dep = must(V::depth(c.values(), s));
-    V::Closure(Rc::new(f), Rc::new(c), dep)
+    V::Closure(Arc::new(f), Arc::new(c), dep)
 }
 struct Engine(usize);
 impl Operations for Engine {

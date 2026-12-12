@@ -2,7 +2,7 @@
 //! each operation. Shape, unit and precision survive copies and printing.
 use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Numeric, Span};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(PartialEq)]
 pub struct Data {
@@ -23,7 +23,7 @@ fn data(spec: Numeric, mut values: Vec<f64>) -> V {
             *x = round(Dtype::F32, *x);
         }
     }
-    V::Data(Rc::new(Data { spec, values }))
+    V::Data(Arc::new(Data { spec, values }))
 }
 fn float(x: f64) -> V {
     V::Lit(Literal::Float(x))
