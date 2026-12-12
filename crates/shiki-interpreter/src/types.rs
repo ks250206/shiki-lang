@@ -417,7 +417,7 @@ impl<'a> Globals<'a> {
                         "variant name must start with an uppercase letter",
                     ));
                 }
-                let types = fields
+                let types: Vec<Ty> = fields
                     .iter()
                     .map(|t| g.ty(t, &e.generics))
                     .collect::<Fallible<_>>()?;
