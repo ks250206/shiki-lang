@@ -115,6 +115,20 @@ impl Checked<'_> {
         Ok((self.lower_runtime(Some(name))?, false))
     }
 
+    /// Why `lower_native` falls back to the full runtime: `None` when the
+    /// program compiles to the direct subset, otherwise the first construct
+    /// outside it (`shiki build --explain`).
+    pub fn explain_native(&self) -> Fallible<Option<(Span, String)>> {
+        let name = self.entry()?;
+        if let Some(span) = self.generator_or_defer {
+            return Ok(Some((span, "generators and defer".into())));
+        }
+        if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
+            return Ok(Some((f.name.span, "async functions".into())));
+        }
+        Ok(direct::explain(self, name))
+    }
+
     /// Standalone library source, with no command entry or process exits.
     /// The caller supplies a trap boundary and checked foreign adapters.
     pub fn lower_library(&self) -> Fallible<String> {
@@ -522,6 +536,20 @@ impl Lower<'_> {
                 self.expr(e),
                 e.span
             ),
+            Statement::Assign(n, None, op, rhs)
+                if op == "="
+                    && let Some((method, arg)) = crate::eval::self_growth(n, rhs) =>
+            {
+                // Same in-place growth as the interpreter; other receivers
+                // (a record with its own push method) take the ordinary call.
+                let id = local(&n.text);
+                format!(
+                    "{{let arg={};if matches!({id},V::Array(..)){{{id}.grow_in_place({method:?},arg,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![arg],d,{:?})?;}}}}",
+                    self.expr(arg),
+                    rhs.span,
+                    rhs.span
+                )
+            }
             Statement::Assign(n, index, op, rhs) => {
                 let id = local(&n.text);
                 let mut body = String::from("{");
@@ -533,7 +561,9 @@ impl Lower<'_> {
                         i.span
                     )
                     .unwrap();
-                } else {
+                } else if op != "=" {
+                    // A plain `=` never reads the old value; cloning it would
+                    // force a copy of a shared array in the right-hand side.
                     write!(body, "let old={id}.clone();").unwrap();
                 }
                 write!(body, "let rhs={};", self.expr(rhs)).unwrap();

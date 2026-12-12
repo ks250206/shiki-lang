@@ -43,6 +43,20 @@ shiki build square.shiki --target native -o square
 
 Windows では実行ファイル名を `square.exe` にします。`wasm` は WASI Preview 1 に対応したモジュールです。Node.js の WebAssembly API で検証してから保存します。ブラウザ上の [Playground](../../playground/) は、入力を直接評価する WebAssembly 版インタプリタを使っています。
 
+## ネイティブコードが速い経路に入ったかを確かめる
+
+スカラー、平らな配列、タプル、範囲の `for` ループ、精度指定の `format` だけで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。それ以外の構文が 1 つでもあると、プログラム全体が完全な実行時の経路になります。`--explain` を付けると、どちらになったかと、外れた原因の位置を示します。
+
+```sh
+shiki build square.shiki --target native --explain -o square
+```
+
+```text
+square.shiki:3:3: note[SHK-B004]: native code uses the full runtime because of a for loop that is not over a range
+```
+
+この例では、配列を直接回す `for x in xs` を `for i in 0..<xs.len()` に書き換えると速い経路に入ります。
+
 [実行時間の測定と ABI](../profile/) では、ビルド時の情報を JSON に保存して照合する方法を紹介します。
 
 ## 変更のないネイティブビルドを省く
