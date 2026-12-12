@@ -1,0 +1,367 @@
+module std.otp
+
+import std.bytes
+import std.hash
+import std.url
+
+// Portable RFC 4648 Base32, RFC 4226 HOTP, RFC 6238 TOTP (SHA-1 and SHA-256),
+// and otpauth:// URI formatting and parsing.
+
+pub enum Algorithm {
+  Sha1,
+  Sha256,
+}
+
+pub struct TotpOptions {
+  pub digits: Int,
+  pub period_secs: Int,
+  pub skew_steps: Int,
+  pub algorithm: Algorithm,
+  invariant digits >= 6 && digits <= 8 && period_secs > 0 && skew_steps >= 0 && skew_steps <= 10
+}
+
+pub struct OtpAuthUri {
+  pub kind: String,
+  pub label: String,
+  pub issuer: Option[String],
+  pub secret: Array[Int],
+  pub algorithm: Algorithm,
+  pub digits: Int,
+  pub period_secs: Int,
+  pub counter: Option[Int],
+  invariant (kind == "totp" || kind == "hotp") && !label.is_empty() && secret.len() >= 16 && digits >= 6 && digits <= 8 && period_secs > 0
+}
+
+pub fn default_totp_options() -> Result[TotpOptions, String] {
+  TotpOptions.try_from(6, 30, 1, Sha1)
+}
+
+// --- RFC 4648 Base32 ---
+
+fn b32_alphabet() -> Array[String] {
+  [
+    "A", "B", "C", "D", "E", "F", "G", "H",
+    "I", "J", "K", "L", "M", "N", "O", "P",
+    "Q", "R", "S", "T", "U", "V", "W", "X",
+    "Y", "Z", "2", "3", "4", "5", "6", "7",
+  ]
+}
+
+// Strict ASCII-only RFC 4648 Base32 lookup (no Unicode case-folding).
+fn b32_val(c: Char) -> Option[Int] {
+  if c >= 'A' && c <= 'Z' { return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".find(c.to_string()) }
+  if c >= 'a' && c <= 'z' { return "abcdefghijklmnopqrstuvwxyz".find(c.to_string()) }
+  if c >= '2' && c <= '7' { return "234567".find(c.to_string()).map(fn(i: Int) { 26 + i }) }
+  None
+}
+
+pub fn to_base32_unpadded(data: Array[Int]) -> Result[String, String] {
+  if data.len() > 65536 { return Err("Base32 input exceeds 64 KiB") }
+  let alpha = b32_alphabet()
+  let mut out = ""
+  let mut buf = 0
+  let mut bits = 0
+  for b in data {
+    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    buf = ((buf << 8) | b) & 65535
+    bits += 8
+    while bits >= 5 {
+      bits -= 5
+      out = out + alpha[(buf >> bits) & 31]
+    }
+  }
+  if bits > 0 {
+    out = out + alpha[(buf << (5 - bits)) & 31]
+  }
+  Ok(out)
+}
+
+// RFC 4648 Base32 with standard '=' padding to a multiple of 8 characters.
+pub fn to_base32(data: Array[Int]) -> Result[String, String] {
+  let raw = to_base32_unpadded(data)?
+  let rem = raw.len() % 8
+  if rem == 0 { return Ok(raw) }
+  Ok(raw + "=".repeat(8 - rem))
+}
+
+pub fn from_base32(text: String) -> Result[Array[Int], String] {
+  if text.byte_len() > 131072 { return Err("Base32 input too large") }
+  let mut cleaned: Array[Char] = []
+  let mut pad_count = 0
+  for c in text.chars().collect() {
+    if c == ' ' || c == '-' || c == '\t' || c == '\n' || c == '\r' {
+      continue
+    }
+    if c == '=' {
+      pad_count += 1
+      continue
+    }
+    if pad_count > 0 {
+      return Err("unexpected Base32 character after '=' padding")
+    }
+    cleaned = cleaned.push(c)
+  }
+  let rem = cleaned.len() % 8
+  if rem == 1 || rem == 3 || rem == 6 {
+    return Err("invalid Base32 encoded length")
+  }
+  if pad_count > 0 && ((cleaned.len() + pad_count) % 8 != 0) {
+    return Err("invalid Base32 padding length")
+  }
+  let mut out: Array[Int] = []
+  let mut buf = 0
+  let mut bits = 0
+  for c in cleaned {
+    let v = b32_val(c).ok_or("invalid Base32 character: " + c.to_string())?
+    buf = ((buf << 5) | v) & 65535
+    bits += 5
+    if bits >= 8 {
+      bits -= 8
+      out = out.push((buf >> bits) & 255)
+    }
+  }
+  if bits > 0 {
+    let trailing_mask = (1 << bits) - 1
+    if (buf & trailing_mask) != 0 {
+      return Err("non-zero trailing padding bits in Base32 input")
+    }
+  }
+  Ok(out)
+}
+
+// --- Pure portable SHA-1 (RFC 3174) for RFC 4226 / RFC 6238 compatibility ---
+
+fn rotl32(x: Int, n: Int) -> Int {
+  let u = x & 4294967295
+  ((u << n) | (u >> (32 - n))) & 4294967295
+}
+
+fn sha1_bytes(msg: Array[Int]) -> Result[Array[Int], String] {
+  let mut padded: Array[Int] = []
+  for b in msg {
+    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    padded = padded.push(b)
+  }
+  let bit_len = msg.len() * 8
+  padded = padded.push(128)
+  while (padded.len() % 64) != 56 {
+    padded = padded.push(0)
+  }
+  for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
+    padded = padded.push((bit_len >> shift) & 255)
+  }
+
+  let mut h0 = 1732584193
+  let mut h1 = 4023233417
+  let mut h2 = 2562383102
+  let mut h3 = 271733878
+  let mut h4 = 3285377520
+
+  let blocks = padded.len() / 64
+  for bi in 0..<blocks {
+    let base = bi * 64
+    let mut w: Array[Int] = []
+    for i in 0..<16 {
+      let idx = base + i * 4
+      let word = (padded[idx] << 24) | (padded[idx + 1] << 16) | (padded[idx + 2] << 8) | padded[idx + 3]
+      w = w.push(word & 4294967295)
+    }
+    for i in 16..<80 {
+      let x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+      w = w.push(rotl32(x, 1))
+    }
+    let mut a = h0
+    let mut b = h1
+    let mut c = h2
+    let mut d = h3
+    let mut e = h4
+    for i in 0..<80 {
+      let (f, k) = if i < 20 {
+        (((b & c) | ((4294967295 ^ b) & d)) & 4294967295, 1518500249)
+      } else if i < 40 {
+        ((b ^ c ^ d) & 4294967295, 1859775393)
+      } else if i < 60 {
+        (((b & c) | (b & d) | (c & d)) & 4294967295, 2400959708)
+      } else {
+        ((b ^ c ^ d) & 4294967295, 3395469782)
+      }
+      let temp = (rotl32(a, 5) + f + e + k + w[i]) & 4294967295
+      e = d
+      d = c
+      c = rotl32(b, 30)
+      b = a
+      a = temp
+    }
+    h0 = (h0 + a) & 4294967295
+    h1 = (h1 + b) & 4294967295
+    h2 = (h2 + c) & 4294967295
+    h3 = (h3 + d) & 4294967295
+    h4 = (h4 + e) & 4294967295
+  }
+
+  let mut digest: Array[Int] = []
+  for word in [h0, h1, h2, h3, h4] {
+    digest = digest.push((word >> 24) & 255)
+    digest = digest.push((word >> 16) & 255)
+    digest = digest.push((word >> 8) & 255)
+    digest = digest.push(word & 255)
+  }
+  Ok(digest)
+}
+
+fn digest_with(alg: Algorithm, msg: Array[Int]) -> Result[Array[Int], String] {
+  match alg {
+    Sha1 => sha1_bytes(msg),
+    Sha256 => hash.sha256_bytes(msg),
+  }
+}
+
+fn hmac_bytes(alg: Algorithm, key: Array[Int], msg: Array[Int]) -> Result[Array[Int], String] {
+  for b in key { if b < 0 || b > 255 { return Err("key byte outside 0..255") } }
+  let block_size = 64
+  let mut k = if key.len() > block_size { digest_with(alg, key)? } else { key }
+  while k.len() < block_size { k = k.push(0) }
+  let mut inner: Array[Int] = []
+  let mut outer: Array[Int] = []
+  for b in k {
+    inner = inner.push(b ^ 54)
+    outer = outer.push(b ^ 92)
+  }
+  for b in msg { inner = inner.push(b) }
+  let inner_hash = digest_with(alg, inner)?
+  for b in inner_hash { outer = outer.push(b) }
+  digest_with(alg, outer)
+}
+
+fn pow10(n: Int) -> Int {
+  let mut p = 1
+  for _ in 0..<n { p = p * 10 }
+  p
+}
+
+// RFC 4226 HOTP code generation (enforces >= 128-bit secret per RFC 4226 R6).
+pub fn hotp(secret: Array[Int], counter: Int, digits: Int, algorithm: Algorithm) -> Result[String, String] {
+  if secret.len() < 16 { return Err("OTP secret must be at least 16 bytes (128 bits) per RFC 4226") }
+  if counter < 0 { return Err("HOTP counter must be non-negative") }
+  if digits < 6 || digits > 8 { return Err("OTP digits must be in 6..=8") }
+  let mut msg: Array[Int] = []
+  for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
+    msg = msg.push((counter >> shift) & 255)
+  }
+  let mac = hmac_bytes(algorithm, secret, msg)?
+  let offset = mac[mac.len() - 1] & 15
+  let bin_code = ((mac[offset] & 127) << 24) | (mac[offset + 1] << 16) | (mac[offset + 2] << 8) | mac[offset + 3]
+  let code = bin_code % pow10(digits)
+  Ok(code.to_string().pad_start(digits, "0"))
+}
+
+// RFC 6238 TOTP code generation for an explicit Unix timestamp in seconds.
+pub fn totp(secret: Array[Int], unix_secs: Int, opts: TotpOptions) -> Result[String, String] {
+  if unix_secs < 0 { return Err("unix_secs must be non-negative") }
+  let step = unix_secs / opts.period_secs
+  hotp(secret, step, opts.digits, opts.algorithm)
+}
+
+// Constant-time TOTP verification across [-skew_steps, +skew_steps].
+// Returns Ok(Some(matched_step)) on match so callers can reject replayed steps (RFC 6238 §5.2).
+pub fn verify_totp(secret: Array[Int], code: String, unix_secs: Int, opts: TotpOptions) -> Result[Option[Int], String] {
+  if unix_secs < 0 { return Err("unix_secs must be non-negative") }
+  if secret.len() < 16 { return Err("OTP secret must be at least 16 bytes (128 bits) per RFC 4226") }
+  if code.len() != opts.digits { return Ok(None) }
+  let code_bytes = bytes.utf8(code)?
+  let base_step = unix_secs / opts.period_secs
+  let mut matched_step: Option[Int] = None
+  let mut delta = -opts.skew_steps
+  while delta <= opts.skew_steps {
+    let step = base_step + delta
+    if step >= 0 {
+      let expected = hotp(secret, step, opts.digits, opts.algorithm)?
+      if bytes.equal_constant_time(code_bytes, bytes.utf8(expected)?) {
+        matched_step = Some(step)
+      }
+    }
+    delta += 1
+  }
+  Ok(matched_step)
+}
+
+fn alg_to_str(alg: Algorithm) -> String {
+  match alg {
+    Sha1 => "SHA1",
+    Sha256 => "SHA256",
+  }
+}
+
+fn alg_from_str(s: String) -> Result[Algorithm, String] {
+  if s == "SHA1" || s == "sha1" { return Ok(Sha1) }
+  if s == "SHA256" || s == "sha256" { return Ok(Sha256) }
+  Err("unsupported OTP algorithm: " + s)
+}
+
+impl OtpAuthUri {
+  pub fn to_string(self: Self) -> Result[String, String] {
+    let b32 = to_base32_unpadded(self.secret)?
+    let mut params: Array[(String, String)] = [("secret", b32)]
+    match self.issuer {
+      Some(iss) => { params = params.push(("issuer", iss)) },
+      None => (),
+    }
+    params = params.push(("algorithm", alg_to_str(self.algorithm)))
+    params = params.push(("digits", self.digits.to_string()))
+    if self.kind == "totp" {
+      params = params.push(("period", self.period_secs.to_string()))
+    } else {
+      let c = self.counter.ok_or("HOTP URI requires a counter")?
+      params = params.push(("counter", c.to_string()))
+    }
+    let q = url.build_query(params)?
+    Ok("otpauth://" + self.kind + "/" + url.encode(self.label)? + "?" + q)
+  }
+}
+
+pub fn to_otpauth_uri(label: String, secret: Array[Int], issuer: Option[String], opts: TotpOptions) -> Result[String, String] {
+  let uri = OtpAuthUri.try_from("totp", label, issuer, secret, opts.algorithm, opts.digits, opts.period_secs, None)?
+  uri.to_string()
+}
+
+pub fn from_otpauth_uri(uri: String) -> Result[OtpAuthUri, String] {
+  let parsed = url.parse(uri)?
+  if parsed.scheme != "otpauth" { return Err("expected otpauth:// scheme") }
+  let kind = parsed.host
+  if kind != "totp" && kind != "hotp" { return Err("unsupported otpauth type: " + kind) }
+  let raw_label = if parsed.path.starts_with("/") { parsed.path.substring(1, parsed.path.len()).unwrap_or("") } else { parsed.path }
+  let label = url.decode(raw_label)?
+  if label.is_empty() { return Err("missing otpauth label") }
+  let params = url.query_params(parsed)?
+  let mut secret_str: Option[String] = None
+  let mut issuer: Option[String] = None
+  let mut alg = Sha1
+  let mut digits = 6
+  let mut period_secs = 30
+  let mut counter: Option[Int] = None
+  for pair in params {
+    let k = pair.0.to_lower()
+    if k == "secret" { secret_str = Some(pair.1) }
+    else if k == "issuer" { issuer = Some(pair.1) }
+    else if k == "algorithm" { alg = alg_from_str(pair.1)? }
+    else if k == "digits" {
+      digits = pair.1.to_int().ok_or("invalid digits parameter")?
+      if digits < 6 || digits > 8 { return Err("digits must be in 6..=8") }
+    }
+    else if k == "period" {
+      period_secs = pair.1.to_int().ok_or("invalid period parameter")?
+      if period_secs <= 0 { return Err("period must be positive") }
+    }
+    else if k == "counter" {
+      let c = pair.1.to_int().ok_or("invalid counter parameter")?
+      if c < 0 { return Err("counter must be non-negative") }
+      counter = Some(c)
+    }
+  }
+  if kind == "hotp" && counter.is_none() {
+    return Err("missing required counter parameter in hotp otpauth URI")
+  }
+  let sec_b32 = secret_str.ok_or("missing secret parameter in otpauth URI")?
+  let secret = from_base32(sec_b32)?
+  OtpAuthUri.try_from(kind, label, issuer, secret, alg, digits, period_secs, counter)
+}

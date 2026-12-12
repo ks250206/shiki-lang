@@ -67,6 +67,20 @@ const descriptions = {
   retry: ['concurrency', '再現可能なジッター付き指数バックオフ、トークンバケットレート制限とサーキットブレーカー。'],
   cron: ['daylight', '5 フィールド cron 式のパースと IANA タイムゾーン対応の次回実行時刻算出。'],
   prompt: ['ai-services', 'AI 対話メッセージ組み立て、トークン予算トリミングと厳密 JSON Schema ツール定義。'],
+  control: ['numerics', 'アンチワインドアップ付き PID 制御器、離散状態空間シミュレーションと 1 次元・多変量カルマンフィルタ。'],
+  interp: ['numerics', '単調 PCHIP・Akima 補間、2 次元格子（双線形・双三次）、Chebyshev 近似と薄板スプライン RBF 補間。'],
+  polynomial: ['numerics', '多項式の四則・除算・微積分、最小二乗当てはめ、実根（Brent）および複素全根（Durand–Kerner）探索。'],
+  color: ['plot', 'sRGB・HEX・HSL・OKLab 相互変換、WCAG コントラスト比、知覚均等混色と科学向けカラーマップ（Viridis/Plasma/Inferno/Cividis/Coolwarm）。'],
+  geo: ['science', '緯度経度（WGS84 球面）の Haversine 距離・方位角・目的地計算、Geohash 符号化・復号と GeoJSON 変換。'],
+  schema: ['formats', 'std.serde.Value に対する純粋な JSON Schema バリデーターと構造化エラー経路報告。'],
+  ip: ['http-server', 'IPv4/IPv6 アドレスと CIDR サブネットのパース、RFC 5952 圧縮表記、アドレス種別判定と包含検査。'],
+  otp: ['crypto', 'RFC 4648 Base32、RFC 4226 HOTP・RFC 6238 TOTP（SHA-1/SHA-256）の定数時間検証と otpauth URI 変換。'],
+  mime: ['http-server', 'MIME メディア型のパース、拡張子からの推定、RFC 9110 Accept ヘッダーの品質値付きネゴシエーション。'],
+  cache: ['web-apps', '明示時刻ベースの純粋 TTL+LRU キャッシュ、Cache-Control ヘッダー解析と ETag 生成・照合。'],
+  ini: ['formats', 'セクション・コメント・引用値に対応する純粋な INI / .cfg 設定ファイルのパースとシリアライズ。'],
+  expr: ['numerics', '安全な数式パーサー、変数評価、記号微分、代数簡約と括弧最小化フォーマット。'],
+  fsm: ['typestate', '決定性有限状態機械の遷移検証、実行トレース、到達可能性・デッドロック解析と Mermaid 出力。'],
+  diag: ['development', 'ソーススパン追跡、行・列番号計算とキャレット下線付きのコンパイラ風診断メッセージ整形。'],
 }
 
 export function catalog() {
