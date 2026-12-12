@@ -176,22 +176,11 @@ pub(super) fn factor(
         return solve(dt, n, n, values, &identity(n)).map(Square);
     }
     if op == "determinant" {
-        // Equilibrate each row independently. A common scale can erase a
-        // small row even when the determinant is well-conditioned, e.g.
-        // diag(1e200, 1e-200). Track the row scales separately from pivots.
-        let mut a = values.to_vec();
-        let mut scales = Vec::with_capacity(n);
-        for row in a.chunks_exact_mut(n) {
-            let max = row.iter().fold(0_f64, |x, y| x.max(y.abs()));
-            if max == 0. {
-                return Ok(Determinant(0.));
-            }
-            for v in row {
-                *v /= max;
-            }
-            scales.push(max);
+        let value = determinant(values, n);
+        if !crate::science::round(dt, value).is_finite() {
+            return Err(NONFINITE);
         }
-        return eliminate(a, n, 1., 0., Some(&scales));
+        return Ok(Determinant(value));
     }
     // The homogeneous factorizations run on entries of magnitude <= 1,
     // retaining a single common scale to restore on the appropriate factor.
@@ -200,7 +189,7 @@ pub(super) fn factor(
     let mut a: Vec<_> = values.iter().map(|v| v / scale).collect();
     let tol = epsilon(dt) * n as f64;
     let result = match op {
-        "lu" => eliminate(a, n, scale, tol, None)?,
+        "lu" => eliminate(a, n, scale, tol)?,
         "cholesky" | "eigh" => {
             for i in 0..n {
                 for j in 0..i {
@@ -231,17 +220,121 @@ pub(super) fn factor(
     if ok { Ok(result) } else { Err(NONFINITE) }
 }
 
+// The determinant can be small even when matrix entries, pivot ratios
+// or partial products differ by more than the entire binary64 exponent
+// range. Keep each nonzero value in [1, 2) in magnitude, with a separate
+// exponent, until the final conversion. Scaling an entire row can erase
+// a small entry that is essential to the rank.
+#[derive(Clone, Copy)]
+struct Scaled {
+    fraction: f64,
+    exponent: i32,
+}
+
+impl Scaled {
+    fn new(mut fraction: f64, mut exponent: i32) -> Self {
+        if fraction == 0. {
+            return Self {
+                fraction,
+                exponent: i32::MIN,
+            };
+        }
+        if fraction.is_subnormal() {
+            fraction *= (1u64 << 52) as f64;
+            exponent -= 52;
+        }
+        let bits = fraction.to_bits();
+        let mask = 0x7ff_u64 << 52;
+        exponent += ((bits & mask) >> 52) as i32 - 1023;
+        Self {
+            fraction: f64::from_bits((bits & !mask) | (1023u64 << 52)),
+            exponent,
+        }
+    }
+
+    fn product(self, rhs: Self) -> Self {
+        if self.fraction == 0. {
+            return self;
+        }
+        if rhs.fraction == 0. {
+            return rhs;
+        }
+        Self::new(self.fraction * rhs.fraction, self.exponent + rhs.exponent)
+    }
+
+    fn subtract(self, rhs: Self) -> Self {
+        if rhs.fraction == 0. {
+            return self;
+        }
+        if self.fraction == 0. {
+            return Self {
+                fraction: -rhs.fraction,
+                ..rhs
+            };
+        }
+        let exponent = self.exponent.max(rhs.exponent);
+        let align = |v: Self| v.fraction * 2.0_f64.powi((v.exponent - exponent).max(-60));
+        Self::new(align(self) - align(rhs), exponent)
+    }
+
+    fn value(self) -> f64 {
+        if self.exponent < -1075 {
+            return 0.;
+        }
+        if self.exponent > 1023 {
+            return f64::INFINITY;
+        }
+        if self.exponent < -1022 {
+            return self.fraction * 2.0_f64.powi(self.exponent + 1022) * f64::MIN_POSITIVE;
+        }
+        self.fraction * 2.0_f64.powi(self.exponent)
+    }
+}
+
+fn determinant(values: &[f64], n: usize) -> f64 {
+    let mut a: Vec<_> = values.iter().map(|&x| Scaled::new(x, 0)).collect();
+    let mut product = Scaled::new(1., 0);
+    for k in 0..n {
+        let mut pivot = k;
+        for i in k + 1..n {
+            let x = a[i * n + k];
+            let best = a[pivot * n + k];
+            if (x.exponent, x.fraction.abs()) > (best.exponent, best.fraction.abs()) {
+                pivot = i;
+            }
+        }
+        let diagonal = a[pivot * n + k];
+        if diagonal.fraction == 0. {
+            return 0.;
+        }
+        product = product.product(diagonal);
+        if pivot != k {
+            product.fraction = -product.fraction;
+            for j in k..n {
+                a.swap(k * n + j, pivot * n + j);
+            }
+        }
+        for i in k + 1..n {
+            let x = a[i * n + k];
+            if x.fraction == 0. {
+                continue;
+            }
+            let multiplier = Scaled::new(
+                x.fraction / diagonal.fraction,
+                x.exponent - diagonal.exponent,
+            );
+            for j in k + 1..n {
+                a[i * n + j] = a[i * n + j].subtract(multiplier.product(a[k * n + j]));
+            }
+        }
+    }
+    product.value()
+}
+
 // Partial row pivoting gives P A = L U. Keep L below U in the same
 // storage so subsequent swaps also permute the multipliers already found.
-fn eliminate(
-    mut a: Vec<f64>,
-    n: usize,
-    scale: f64,
-    tol: f64,
-    row_scales: Option<&[f64]>,
-) -> Result<Factors, &'static str> {
+fn eliminate(mut a: Vec<f64>, n: usize, scale: f64, tol: f64) -> Result<Factors, &'static str> {
     let mut order: Vec<_> = (0..n).collect();
-    let mut parity = 1.;
     for k in 0..n {
         let mut pivot = k;
         for i in k + 1..n {
@@ -253,10 +346,7 @@ fn eliminate(
         if !size.is_finite() {
             return Err(NONFINITE);
         }
-        if row_scales.is_some() && size == 0. {
-            return Ok(Factors::Determinant(0.));
-        }
-        if row_scales.is_none() && size <= tol {
+        if size <= tol {
             return Err("rank-deficient matrix");
         }
         if pivot != k {
@@ -264,7 +354,6 @@ fn eliminate(
                 a.swap(k * n + j, pivot * n + j);
             }
             order.swap(pivot, k);
-            parity = -parity;
         }
         for i in k + 1..n {
             a[i * n + k] /= a[k * n + k];
@@ -272,26 +361,6 @@ fn eliminate(
                 a[i * n + j] -= a[i * n + k] * a[k * n + j];
             }
         }
-    }
-    if let Some(scales) = row_scales {
-        let mut product = parity;
-        let mut sign = parity;
-        let mut log_abs = 0.;
-        for i in 0..n {
-            let x = a[i * n + i];
-            product *= x * scales[i];
-            sign *= x.signum();
-            log_abs += x.abs().ln() + scales[i].ln();
-        }
-        // An early overflow or underflow of the partial product does not
-        // imply that the final determinant is out of range.
-        if !product.is_normal() {
-            product = sign * log_abs.exp();
-        }
-        if !product.is_finite() {
-            return Err(NONFINITE);
-        }
-        return Ok(Factors::Determinant(product));
     }
     let mut p = vec![0.; n * n];
     let mut l = identity(n);

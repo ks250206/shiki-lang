@@ -263,6 +263,11 @@ fn decomposition_errors_and_physical_units_follow_solve() {
         assert singular.determinant()==Ok(0.0)
         let scaled=Tensor[F64,2,2]([1.0e200,0.0,0.0,1.0e-200])
         assert (scaled.determinant().unwrap_or(0.0)-1.0).abs()<1.0e-12
+        let uneven=Tensor[F64,2,2]([1.0e200,1.0e-200,1.0e200,0.0])
+        assert (uneven.determinant().unwrap_or(0.0)+1.0).abs()<1.0e-14
+        assert (uneven.transpose().determinant().unwrap_or(0.0)+1.0).abs()<1.0e-14
+        let tiny=Tensor[F64,3,3]([1.0e-200,0.0,0.0,0.0,1.0e-123,0.0,0.0,0.0,1.0e308])
+        assert (tiny.determinant().unwrap_or(0.0)-1.0e-15).abs()<1.0e-28
         let overflow=Tensor[F64,2,2]([1.0e200,0.0,0.0,1.0e200])
         assert overflow.determinant().is_err()
         let small=Tensor[F64,2,2]([2.0e-250,1.0e-250,1.0e-250,2.0e-250])

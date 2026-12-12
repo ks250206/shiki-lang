@@ -72,13 +72,20 @@ pub fn minimize(f: fn(F64) -> F64, a: F64, b: F64, tolerance: F64) -> Result[F64
   let mut hi = b
   let ratio = (5.0.sqrt() - 1.0) / 2.0
   let width = number(hi - lo)?
+  if width <= tolerance {
+    let center = lo + 0.5 * width
+    let valid = number(f(center))?
+    return Ok(center)
+  }
   let mut x = hi - ratio * width
   let mut y = lo + ratio * width
   let mut fx = number(f(x))?
   let mut fy = number(f(y))?
   for i in 0..<128 {
     if hi - lo <= tolerance {
-      return Ok(lo + 0.5 * (hi - lo))
+      let center = lo + 0.5 * (hi - lo)
+      let valid = number(f(center))?
+      return Ok(center)
     }
     if fx <= fy {
       hi = y
@@ -249,9 +256,18 @@ pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64
   for iteration in 0..<(steps + 1) {
     let loss = number(f(x))?
     let g = x.grad(f)?
-    let mut norm = 0.0
-    for v in g { norm = number(norm + v * v)? }
-    if norm.sqrt() <= tolerance {
+    let mut scale = 0.0
+    for v in g {
+      let valid = number(v)?
+      if v.abs() > scale { scale = v.abs() }
+    }
+    if scale == 0.0 { return Ok(x) }
+    let mut scaled = 0.0
+    for v in g {
+      let part = v / scale
+      scaled += part * part
+    }
+    if scaled.sqrt() <= tolerance / scale {
       return Ok(x)
     }
     if iteration == steps { break }
@@ -261,7 +277,7 @@ pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64
       let mut candidate = x
       for i in 0..<x.len() { candidate[i] = number(x[i] - step * g[i])? }
       let value = f(candidate)
-      if value.is_finite() && value < loss && value <= loss - 0.0001 * step * norm {
+      if value.is_finite() && value < loss && value <= loss - 0.0001 * step * scaled * scale * scale {
         x = candidate
         accepted = true
         break

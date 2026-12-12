@@ -112,6 +112,7 @@ def notices(dependencies):
         for path in paths:
             texts.append(path.read_text(encoding="utf-8"))
     require(inventory, "empty dependency list")
+    texts.extend(["\n=== Unicode CLDR 46 ===\n", (ROOT / "specification/CLDR-LICENSE.txt").read_text(encoding="utf-8")])
     return {
         "dependencies.json": encode(inventory),
         "THIRD-PARTY.txt": "\n".join(texts).encode(),
@@ -224,7 +225,7 @@ def smoke(work, version, target):
             "wrong formats output")
     require(cli("run", "examples/daylight.shiki") == "Ok(3600000)\n",
             "wrong daylight output")
-    require(cli("run", "examples/localization.shiki") == "Ok(2024\u5e7402\u670829\u65e5 12:00:00+09:00  2\u4ef6  1,234.50 V)\nOk(02/29/2024 12:00:00+09:00  2 readings  1,234.50 V)\n",
+    require(cli("run", "examples/localization.shiki") == "Ok(2024\u5e7402\u670829\u65e5 12:00:00+09:00  2\u4ef6  1,234.50 V)\nOk(02/29/2024 12:00:00 PM +09:00  2 readings  1,234.50 V)\n",
             "wrong localization output")
     require(cli("run", "examples/images.shiki") == "Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n",
             "wrong images output")

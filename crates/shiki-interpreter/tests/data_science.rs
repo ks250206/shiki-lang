@@ -363,6 +363,7 @@ fn verify() -> Result[Unit,String] {
   assert ai.transformer(model,a,a,v,np.transpose(np.slice(a,0,0,1,1)?)?,1).is_err()
   assert ai.generate_sampled(t,"a",2,1.0,2,42)? == ai.generate_sampled(t,"a",2,1.0,2,42)?
   assert ai.sample([1.0,5.0,3.0],0.1,1,7)? == 1
+  assert ai.sample([1.0,-1.0],1.0,2,0)? == ai.sample([1.0e308,-1.0e308],1.0e308,2,0)?
   assert ai.sample([1.0,5.0,3.0],1.0,2,8)? != 0
   assert ai.sample([0.0],0.0,1,0).is_err() && ai.sample([0.0],1.0,2,0).is_err()
   Ok(())

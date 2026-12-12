@@ -295,7 +295,10 @@ fn draw(scores: Array[F64], temperature: F64, top_k: Int, u: F64) -> Result[Int,
   let mut weights: Array[F64] = []
   let mut total = 0.0
   for id in order {
-    let weight = ((scores[id] - scores[order[0]]) / temperature).exp()
+    let peak = scores[order[0]]
+    let delta = scores[id] - peak
+    let log_weight = if delta.is_finite() { delta / temperature } else { scores[id] / temperature - peak / temperature }
+    let weight = log_weight.exp()
     weights = weights.push(weight)
     total += weight
   }

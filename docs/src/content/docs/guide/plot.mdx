@@ -61,3 +61,5 @@ echo '{"create_root":"figures"}' > plot-policy.json
 `plot.auto_panel("周波数", "振幅", series, true, false)?` は全系列の範囲を取り、横軸に対数、縦軸に線形の目盛りを付けます。末尾の真偽値を両方 `true` にすると両対数です。範囲と目盛り数も指定する場合は `plot.panel_scaled(x, y, series, true, false)?` に `Axis` を渡します。
 
 対数軸には正の有限値が必要です。棒とヒストグラムはゼロを基準にするため、縦軸は線形にします。SVG、Playground、Notebook の表示は同じ軸設定を使います。
+
+Playground とブラウザ版 Notebook の出力上限は 64 KiB です。系列数や桁数によっては、点数の上限に達する前にこの制限にかかります。大きな図は CLI から SVG に保存できます。

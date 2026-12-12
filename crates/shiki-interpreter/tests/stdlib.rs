@@ -68,6 +68,8 @@ fn main() {
   assert num.simpson(f, 0.0, 1.0, 3).is_err()
   assert num.rk4(fn(t: F64,y: F64) { y },0.0,1.0,1.0,0).is_err()
   assert num.minimize(f, 0.0, 1.0, 1.0e-80).is_err()
+  assert num.minimize(fn(x: F64) { 1.0 / (x - 0.5) }, 0.0, 1.0, 1.0).is_err()
+  assert num.minimize(fn(x: F64) { if x == 0.5 { 0.0 } else { (-1.0).sqrt() } }, 0.0, 1.0, 1.0).unwrap_or(0.0) == 0.5
   assert num.interpolate([1.0,1.0],[2.0,3.0],1.0).is_err()
   assert num.interpolate([0.0,1.0],[2.0,3.0],2.0).is_err()
   assert num.csr_mul([0,3,1],[0],[1.0],[1.0]).is_err()
@@ -422,6 +424,7 @@ fn test() -> Result[Unit,String] {
   assert num.spline([0.0,2.0],[1.0,5.0],0.5)? == 2.0
   assert num.spline([0.0,0.0],[1.0,3.0],0.0).is_err()
   assert num.spline([0.0,1.0],[1.0,3.0],2.0).is_err()
+  assert num.minimize_nd(fn(x: Array[F64]) { 1.0e-200 * x[0] * x[0] },[1.0],1.0e-250,2).is_err()
   let p = num.minimize_nd(bowl,[5.0,4.0],1.0e-7,128)?
   assert (p[0]-3.0).abs() < 1.0e-6 && (p[1]+2.0).abs() < 1.0e-6
   assert num.minimize_nd(bowl,[5.0,4.0],1.0e-7,1).is_err()
@@ -513,6 +516,9 @@ fn run() -> Result[Bool,String] {
   let chart = p.auto_panel("t","V",[s],true,true)?
   let svg = p.svg("log",[chart])?
   assert svg.contains("420.000,151.000")
+  let wide = p.auto_panel("x","y",[p.line("wide",("",[0.01,100.0]),("",[0.01,100.0]))],true,true)?
+  let labels = p.svg("ticks",[wide])?
+  assert labels.contains(">0.01000</text>") && !labels.contains(">0.0</text>")
   assert p.show("log",[chart])?.contains("\"log_x\":true")
   let constant = p.bar("const", x, ("V",[1.0,1.0,1.0]))
   assert p.auto_panel("t","V",[constant],true,false).is_ok()

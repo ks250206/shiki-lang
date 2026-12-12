@@ -189,6 +189,12 @@ fn number(x: F64) -> String {
   x.to_fixed(3).unwrap_or("?")
 }
 
+fn display(v: F64, digits: Int, log: Bool) -> String {
+  if log && v < 0.001 { return v.to_string() }
+  if log && v < 1.0 { return v.to_fixed(5).unwrap_or("?") }
+  v.to_fixed(digits).unwrap_or("?")
+}
+
 fn valid(a: Axis, log: Bool) -> Bool {
   if log && (a.low <= 0.0 || a.high.ln() <= a.low.ln()) { return false }
   a.label.len() <= 80 && a.low.is_finite() && a.high.is_finite() && a.low < a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
@@ -204,7 +210,7 @@ fn ticks(a: Axis, vertical: Bool, log: Bool) -> String {
       let u = i.to_f64() / a.intervals.to_f64()
       let digits = if a.high - a.low < 0.1 { 3 } else { 1 }
       let v = if i == 0 { a.low } else if i == a.intervals { a.high } else if log { (a.low.ln() + (a.high.ln() - a.low.ln()) * u).exp() } else { a.low + (a.high - a.low) * u }
-      let t = if log && v < 0.01 { v.to_string() } else { v.to_fixed(digits).unwrap_or("?") }
+      let t = display(v, digits, log)
       if vertical {
         let k = 244.0 - 186.0 * u
         let y = number(k)
@@ -251,7 +257,7 @@ fn render(p: Panel, index: Int) -> Result[String, String] {
       }
       let px = 94.0 + 652.0 * x
       let py = 244.0 - 186.0 * y
-      let title = "<title>" + label(s.name) + "  ·  " + number(s.x[i]) + "  /  " + number(s.y[i]) + "</title>"
+      let title = "<title>" + label(s.name) + "  ·  " + display(s.x[i], 3, p.log_x) + "  /  " + display(s.y[i], 3, p.log_y) + "</title>"
       if (s.kind == "bar" || s.kind == "histogram") {
         let base = 244.0 - 186.0 * position(p.y, 0.0, false)
         let (left, width) = if s.kind == "histogram" {
