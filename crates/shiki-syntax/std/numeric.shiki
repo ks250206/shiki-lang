@@ -229,7 +229,12 @@ pub fn rk45(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array
             if slope.len() != y.len() {
               return Err("derivative dimension mismatch")
             }
-            for v in slope { if !v.is_finite() { finite = false } }
+            for v in slope {
+              if !v.is_finite() {
+                if j == 0 { return Err("non-finite derivative") }
+                finite = false
+              }
+            }
             k = k.push(slope)
           },
           Err(e) => { finite = false },
@@ -243,7 +248,7 @@ pub fn rk45(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array
           error = 0.0
           for i in 0..<y.len() {
             let scale = if y[i].abs() > next[i].abs() { y[i].abs() } else { next[i].abs() }
-            let ratio = (next[i] - coarse[i]).abs() / (atol + rtol * scale)
+            let ratio = (next[i] - coarse[i]).abs() / number(atol + rtol * scale)?
             if !ratio.is_finite() { error = 1.0e300 } else if ratio > error { error = ratio }
           }
         },
@@ -681,9 +686,11 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
 // with t' = 1, so the Jacobian from automatic differentiation also covers an
 // explicit time dependence. The embedded first-order solution controls the
 // step. Each step solves two dense linear systems of size n + 1.
-fn augmented(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Array[F64] {
+fn augmented(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Array[F64], String] {
   let n = z.len() - 1
-  f(z[n], z.slice(0, n).unwrap_or([])).push(1.0)
+  let slope = f(z[n], z.slice(0, n).unwrap_or([]))
+  if slope.len() != n { return Err("derivative dimension mismatch") }
+  Ok(slope.push(1.0))
 }
 
 fn stiff_jacobian(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Array[Array[F64]], String] {
@@ -711,28 +718,31 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
   let gamma = 1.0 + 1.0 / 2.0.sqrt()
   let direction = if b > a { 1.0 } else { -1.0 }
   let mut z = initial.push(a)
-  let first = augmented(f, z)
-  if first.len() != n + 1 {
-    return Err("derivative dimension mismatch")
-  }
+  let first = augmented(f, z)?
   // Start from a step that changes each component by about its tolerance.
   let mut rate = 0.0
   for i in 0..<n {
-    let scale = atol + rtol * initial[i].abs()
+    if !first[i].is_finite() { return Err("non-finite derivative") }
+    let scale = number(atol + rtol * initial[i].abs())?
     rate = rate.max(first[i].abs() / scale)
   }
-  let span = (b - a).abs()
+  let span = number(b - a)?.abs()
   let mut h = direction * if rate > 0.0 { (0.5 / rate).min(span) } else { span }.max(span * 1.0e-12)
+  // At an epoch-sized time the heuristic can be smaller than one ULP.
+  // Enlarge only the initial guess. A rejected minimum step must still fail.
+  if h == 0.0 { h = b - a }
+  while a + h == a { h *= 2.0 }
   for step in 0..<200000 {
     let t = z[n]
-    let last = h.abs() >= (b - t).abs()
-    if last { h = b - t }
-    if t + h == t {
+    let target = if h.abs() >= (b - t).abs() { b } else { t + h }
+    if target == t {
       return Err("stiff solver step underflow")
     }
+    // Integrate over exactly the elapsed time represented by the endpoints.
+    h = target - t
     let here = z
     let width = h
-    let fz = augmented(f, here)
+    let fz = augmented(f, here)?
     let jac = stiff_jacobian(f, here)?
     // M = I - γ h J
     let m = (0..<(n + 1)).map(fn(i: Int) {
@@ -742,16 +752,16 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
     match solve_dense(m, fz) {
       Err(e) => (),
       Ok(k1) => {
-        let mid = (0..<(n + 1)).map(fn(i: Int) { here[i] + width * k1[i] }).collect()
-        let f2 = augmented(f, mid)
+        let mid = (0..<n).map(fn(i: Int) { here[i] + width * k1[i] }).collect().push(target)
+        let f2 = augmented(f, mid)?
         let rhs = (0..<(n + 1)).map(fn(i: Int) { f2[i] - 2.0 * k1[i] }).collect()
         match solve_dense(m, rhs) {
           Err(e) => (),
           Ok(k2) => {
-            let next = (0..<(n + 1)).map(fn(i: Int) { here[i] + width * (1.5 * k1[i] + 0.5 * k2[i]) }).collect()
+            let next = (0..<n).map(fn(i: Int) { here[i] + width * (1.5 * k1[i] + 0.5 * k2[i]) }).collect().push(target)
             let mut error = 0.0
             for i in 0..<n {
-              let scale = atol + rtol * z[i].abs().max(next[i].abs())
+              let scale = number(atol + rtol * z[i].abs().max(next[i].abs()))?
               let e = 0.5 * h * (k1[i] + k2[i]) / scale
               error += e * e
             }
@@ -760,7 +770,7 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
             if finite && error.is_finite() && error <= 1.0 {
               z = next
               accepted = true
-              if last {
+              if target == b {
                 return Ok(z.slice(0, n).unwrap_or([]))
               }
             }
@@ -784,9 +794,9 @@ pub fn stiff_path(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initi
   if times.len() < 2 || times.len() > 65536 {
     return Err("expected 2 to 65536 output times")
   }
-  let direction = times[1] - times[0]
+  let ascending = times[1] > times[0]
   for i in 1..<times.len() {
-    if (times[i] - times[i - 1]) * direction <= 0.0 {
+    if !times[i - 1].is_finite() || !times[i].is_finite() || times[i] == times[i - 1] || (times[i] > times[i - 1]) != ascending {
       return Err("output times must be strictly monotonic")
     }
   }

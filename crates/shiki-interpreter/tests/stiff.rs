@@ -30,6 +30,32 @@ fn close(actual: Array[F64], expected: Array[F64], relative: F64) -> Bool {
 "#;
 
 #[test]
+fn stage_dimensions_and_representable_time_steps() {
+    let out = output(
+        r#"
+import std.numeric
+fn main() effects { Console } {
+  for extra in [false, true] {
+    let changing = fn(t:F64, v:Array[F64]) {
+      if t == 0.0 { [0.0] } else if extra { [0.0, 0.0] } else { [] }
+    }
+    println(numeric.stiff(changing, 0.0, 1.0, [1.0], 1.0e-10, 1.0e-6))
+  }
+  let decay = fn(t:F64, y:Array[F64]) { [-1000.0*y[0]] }
+  let a = 1700000000.0
+  let b = a + 0.001
+  let y = numeric.stiff(decay, a, b, [1.0], 1.0e-10, 1.0e-6).unwrap()
+  assert (y[0] - (-1000.0*(b-a)).exp()).abs() < 1.0e-6
+  let linear = fn(t:F64, y:Array[F64]) { [1.0] }
+  let path = numeric.stiff_path(linear, [2.0e-200,1.0e-200,0.0], [0.0], 1.0e-10, 1.0e-6).unwrap()
+  assert path[2][0] == -2.0e-200
+}
+"#,
+    );
+    assert_eq!(out, "Err(derivative dimension mismatch)\n".repeat(2));
+}
+
+#[test]
 fn robertson_kinetics_match_radau() {
     let out = output(&format!(
         r#"{ROBERTSON}
