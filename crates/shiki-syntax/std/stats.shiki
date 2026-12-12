@@ -273,7 +273,8 @@ pub fn ttest_ind(a: Array[F64], b: Array[F64], equal_var: Bool) -> Result[Test, 
   if ua + ub == 0.0 {
     return Err("zero variance")
   }
-  let dof = (ua + ub) * (ua + ub) / (ua * ua / (na - 1.0) + ub * ub / (nb - 1.0))
+  let (fa, fb) = (ua / (ua + ub), ub / (ua + ub))
+  let dof = 1.0 / (fa * fa / (na - 1.0) + fb * fb / (nb - 1.0))
   test(diff / (ua + ub).sqrt(), dof)
 }
 
@@ -307,6 +308,12 @@ fn moments(x: Array[F64], y: Array[F64]) -> Result[(F64, F64, F64, F64, F64), St
   Ok((mx, my, finite(sxx, "sum of squares")?, finite(syy, "sum of squares")?, finite(sxy, "sum of products")?))
 }
 
+// The product sxx * syy can overflow or underflow even for r = 1.
+fn pearson_r(sxx: F64, syy: F64, sxy: F64) -> F64 {
+  let r = if sxx == syy { sxy / sxx } else { sxy / sxx.sqrt() / syy.sqrt() }
+  r.clamp(-1.0, 1.0)
+}
+
 fn correlation(r: F64, n: Int) -> Result[Test, String] {
   let rr = r.clamp(-1.0, 1.0)
   let dof = (n - 2).to_f64()
@@ -320,7 +327,7 @@ fn correlation(r: F64, n: Int) -> Result[Test, String] {
 // Pearson's r with the t-based two-sided p-value.
 pub fn pearson(x: Array[F64], y: Array[F64]) -> Result[Test, String] {
   let (mx, my, sxx, syy, sxy) = moments(x, y)?
-  correlation(sxy / (sxx * syy).sqrt(), x.len())
+  correlation(pearson_r(sxx, syy, sxy), x.len())
 }
 
 // Spearman's rank correlation with the same t approximation as SciPy.
@@ -337,18 +344,22 @@ pub fn linregress(x: Array[F64], y: Array[F64]) -> Result[Regression, String] {
   let n = x.len().to_f64()
   let slope = sxy / sxx
   let intercept = my - slope * mx
-  let r = (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0)
-  let residual = (syy - slope * sxy).max(0.0)
-  let s2 = residual / (n - 2.0)
-  let slope_error = (s2 / sxx).sqrt()
-  let mut xx = 0.0
-  for v in x { xx += v * v }
+  let r = pearson_r(sxx, syy, sxy)
+  // Accumulate the centered residuals directly to preserve small errors
+  // in an almost exact fit. Avoid forming sum(x^2) for the intercept.
+  let mut residual = 0.0
+  for i in 0..<x.len() {
+    let e = (y[i] - my) - slope * (x[i] - mx)
+    residual += e * e
+  }
+  let sigma = (residual / (n - 2.0)).sqrt()
+  let slope_error = sigma / sxx.sqrt()
   let p = correlation(r, x.len())?.p_value
   Ok(Regression {
       slope: finite(slope, "slope")?,
       intercept: finite(intercept, "intercept")?,
-      slope_error: slope_error,
-      intercept_error: slope_error * (xx / n).sqrt(),
+      slope_error: finite(slope_error, "slope error")?,
+      intercept_error: finite((sigma / n.sqrt()).hypot(slope_error * mx), "intercept error")?,
       r: r,
       r_squared: r * r,
       p_value: p,
