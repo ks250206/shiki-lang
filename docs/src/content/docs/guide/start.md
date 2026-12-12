@@ -9,7 +9,7 @@ Shiki（式）は、式を組み合わせてプログラムを書く静的型付
 
 ## 処理系を用意する
 
-配布用の CLI を使う場合は [v1.0 RC1 を試す](../rc/) を参照してください。以下はソースからビルドする手順です。
+配布用の CLI を使う場合は [開発版 CLI を試す](../rc/) を参照してください。以下はソースからビルドする手順です。
 
 [安定版の Rust と Cargo](https://rustup.rs/)、Git、C コンパイラが必要です。macOS では Xcode Command Line Tools、Linux では GCC や Clang を使えます。
 

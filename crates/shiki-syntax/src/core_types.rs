@@ -129,3 +129,6 @@ impl std::fmt::Display for Numeric {
         }
     }
 }
+
+// Internal constructor shared by tuple expressions, patterns and types.
+pub const TUPLE: &str = "@tuple";

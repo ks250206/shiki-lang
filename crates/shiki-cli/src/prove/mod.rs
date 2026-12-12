@@ -16,7 +16,9 @@ fn annotated(e: &Expr) -> bool {
         Block(stmts, tail) => {
             stmts.iter().any(|s| match s {
                 Statement::Assert(_) => true,
-                Statement::Let { value, .. } | Statement::Discard(value) => annotated(value),
+                Statement::Bind(_, _, value)
+                | Statement::Let { value, .. }
+                | Statement::Discard(value) => annotated(value),
                 Statement::Assign(_, i, _, v) => {
                     i.as_deref().is_some_and(annotated) || annotated(v)
                 }
@@ -38,7 +40,7 @@ fn annotated(e: &Expr) -> bool {
         Index(x, y) | Binary(_, x, y) => annotated(x) || annotated(y),
         Closure(c) => annotated(&c.body),
         Construct(_, x, _) | Unary(_, x) | Field(x, _) | Try(x) | Return(Some(x)) => annotated(x),
-        Lit(_) | Var(_) | Return(None) => false,
+        Break | Continue | Lit(_) | Var(_) | Return(None) => false,
     }
 }
 

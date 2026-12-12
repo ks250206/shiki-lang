@@ -88,6 +88,7 @@ pub struct Pipeline {
 
 #[derive(Clone)]
 pub enum Stage {
+    Enumerate(i64),
     Map(Value),
     Filter(Value),
     Take(usize),
@@ -158,7 +159,9 @@ impl fmt::Display for Value {
                 f.write_str("]")
             }
             Self::Variant(tag, args, _) => {
-                f.write_str(tag.rsplit("::").next().unwrap())?;
+                if tag != shiki_syntax::TUPLE {
+                    f.write_str(tag.rsplit("::").next().unwrap())?;
+                }
                 if !args.is_empty() {
                     f.write_str("(")?;
                     for (i, v) in args.iter().enumerate() {
@@ -224,6 +227,16 @@ impl Value {
             Self::Set(keys) => (Source::Set(keys.clone()).pipeline(), 1),
             Self::Iterator(p, d) => (p.clone(), *d),
             _ => unreachable!("checked iterable"),
+        }
+    }
+
+    pub fn field(&self, key: &str) -> Self {
+        match self {
+            Self::Record(_, map, _) => map[key].clone(),
+            Self::Variant(tag, fields, _) if tag == shiki_syntax::TUPLE => {
+                fields[key.parse::<usize>().unwrap()].clone()
+            }
+            _ => unreachable!("checked field"),
         }
     }
 

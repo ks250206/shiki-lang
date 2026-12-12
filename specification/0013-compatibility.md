@@ -1,6 +1,6 @@
 # ADR 0013 — Edition 2026 compatibility and release checks
 
-The compiler version, source edition, artifact ABI and data formats evolve separately. This decision sets the compatibility target for the 1.0 development line. The current toolchain is [`1.0.0-rc.1`](0014-release-candidate.md). Publishing a stable release is a separate decision.
+The compiler version, source edition, artifact ABI and data formats evolve separately. This decision sets the compatibility target for the 1.0 development line. [RC1](0014-release-candidate.md) was the first candidate. Pages follows subsequent development builds. Publishing a stable release is a separate decision.
 
 ## What consumers can rely on
 
@@ -20,7 +20,7 @@ A patch may correct a defect relative to the specification. If a fix rejects pre
 
 Existing manifests, source files, lockfiles and cached bundles remain usable. The formatter removes a leading UTF-8 BOM on write. Recheck changes to locked local dependencies before running `shiki lock`. Use the VS Code extension built by the same workflow as the CLI when working on registry sources. The extension has its own version.
 
-`shiki abi FILE --metadata RECORD` still requires an exact match. With `--compatible` the compiler version may additionally be `0.9.0-dev` or `1.0.0-dev` on ABI 3, or an earlier stable compiler in the same major series. Other prereleases require an exact match. Both modes require identical record schema, backend, target, feature set, ABI and SHA-256. Records must come from a trusted build. Neither mode loads the file, verifies a signature or establishes native OS library availability. See [ADR 0012](0012-distribution.md).
+`shiki abi FILE --metadata RECORD` still requires an exact match. With `--compatible` the compiler version may additionally be `0.9.0-dev`, `1.0.0-dev` or `1.0.0-rc.1` on ABI 3, or an earlier stable compiler in the same major series. Other prereleases require an exact match. Both modes require identical record schema, backend, target, feature set, ABI and SHA-256. Records must come from a trusted build. Neither mode loads the file, verifies a signature or establishes native OS library availability. See [ADR 0012](0012-distribution.md).
 
 ## Release evidence
 

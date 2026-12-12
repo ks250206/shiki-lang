@@ -28,7 +28,7 @@ pub(crate) trait Operations: Sized {
         &mut self,
         pipeline: &Pipeline,
         span: Span,
-        mut consume: impl FnMut(&mut Self, Value) -> Result<(), Self::Error>,
+        mut consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
     ) -> Result<(), Self::Error> {
         let mut stages = pipeline.stages.clone();
         'items: for mut v in pipeline.source.iter() {
@@ -44,9 +44,21 @@ pub(crate) trait Operations: Sized {
                         }
                     }
                     Stage::Take(n) => *n -= 1,
+                    Stage::Enumerate(i) => {
+                        v = Value::variant(
+                            shiki_syntax::TUPLE,
+                            vec![Value::Lit(Literal::Int(*i)), v],
+                            span,
+                        )?;
+                        *i = i.checked_add(1).ok_or_else(|| {
+                            Diagnostic::new("SHK-R001", span, "enumeration overflow")
+                        })?;
+                    }
                 }
             }
-            consume(self, v)?;
+            if consume(self, v)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -112,6 +124,44 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "is_empty") => Value::Lit(Literal::Bool(xs.is_empty())),
             (Value::Map(m, _), "is_empty") => Value::Lit(Literal::Bool(m.is_empty())),
             (Value::Set(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
+            (Value::Array(xs, _), "push") => {
+                let mut items = xs.to_vec();
+                items.push(args.pop().unwrap());
+                Value::array(items, span)?
+            }
+            (Value::Array(xs, _), "slice") => {
+                let index = |n: usize| usize::try_from(args[n].integer()).ok();
+                let slice = index(0)
+                    .zip(index(1))
+                    .and_then(|(start, end)| xs.get(start..end));
+                optional(
+                    slice.map(|s| Value::array(s.to_vec(), span)).transpose()?,
+                    span,
+                )?
+            }
+            (Value::Array(xs, _), "zip") => {
+                let Value::Array(ys, _) = &args[0] else {
+                    unreachable!()
+                };
+                let pairs = xs
+                    .iter()
+                    .zip(ys.iter())
+                    .map(|(x, y)| {
+                        Value::variant(shiki_syntax::TUPLE, vec![x.clone(), y.clone()], span)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Value::array(pairs, span)?
+            }
+            (Value::Array(xs, _), "sorted") => {
+                let mut items = xs.to_vec();
+                items.sort_by(|a, b| match (a, b) {
+                    (Value::Lit(Literal::Float(x)), Value::Lit(Literal::Float(y))) => {
+                        x.total_cmp(y)
+                    }
+                    _ => Key::from_value(a).cmp(&Key::from_value(b)),
+                });
+                Value::array(items, span)?
+            }
             (Value::Array(xs, _), "first") => optional(xs.first().cloned(), span)?,
             (Value::Array(xs, _), "last") => optional(xs.last().cloned(), span)?,
             (Value::Array(xs, _), "len") => Value::Lit(Literal::Int(xs.len() as i64)),
@@ -167,7 +217,7 @@ pub(crate) trait Operations: Sized {
                 let mut output = vec![];
                 self.traverse(p, span, |_, v| {
                     output.push(v);
-                    Ok(())
+                    Ok(false)
                 })?;
                 Value::array(output, span)?
             }
@@ -176,18 +226,18 @@ pub(crate) trait Operations: Sized {
                 let mut acc = args.pop().unwrap();
                 self.traverse(p, span, |vm, v| {
                     acc = vm.apply(&f, vec![std::mem::replace(&mut acc, UNIT), v], span)?;
-                    Ok(())
+                    Ok(false)
                 })?;
                 acc
             }
             (Value::Iterator(p, _), _) => {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
-                let arg = args.pop().unwrap();
                 let stage = match op {
-                    "map" => Stage::Map(arg),
-                    "filter" => Stage::Filter(arg),
+                    "enumerate" => Stage::Enumerate(0),
+                    "map" => Stage::Map(args.pop().unwrap()),
+                    "filter" => Stage::Filter(args.pop().unwrap()),
                     "take" => Stage::Take(
-                        usize::try_from(arg.integer())
+                        usize::try_from(args[0].integer())
                             .map_err(|_| Diagnostic::new("SHK-R007", span, "invalid take count"))?,
                     ),
                     _ => unreachable!("checked method"),

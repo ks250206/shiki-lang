@@ -335,3 +335,60 @@ fn invalid_keys_and_for_patterns_are_rejected_before_execution() {
         );
     }
 }
+
+#[test]
+fn inferred_generic_records_enums_and_tuples() {
+    let src = include_str!("../../../examples/readings.shiki");
+    assert_eq!(
+        run(src).unwrap(),
+        "(0, x, Some(30))\n(2, z, Some(20))\n(10, 30)\n"
+    );
+    let code = r#"
+struct Box[T] { value: T }
+enum Chain[T] { End, Link(T, Chain[T]) }
+fn read[T](b: Box[T]) -> T { b.value }
+fn main() {
+  let a = Box { value: Link(3, End) }
+  let b = Box { value: ("hi", (1, false)) }
+  assert read(a) == Link(3, End)
+  let (s, (v, _)) = read(b)
+  assert s == "hi" && v == 1
+  assert match (true, v) { (true, 1) => true, _ => false }
+}"#;
+    run(code).unwrap();
+}
+
+#[test]
+fn reject_mismatched_data_and_invalid_control() {
+    for program in [
+        "struct A[T,T] { n:T }",
+        "struct A[T] { x:T, y:T } fn main() { let a = A{x:1,y:false} }",
+        "enum E[T] { Nil, Got(T) } fn main() { let e = Nil }",
+        "struct A[T] { n:T } fn bad(x:A) {}",
+        "struct A[T] { n:T } fn bad(x:A[Int,String]) {}",
+        "struct A[T] { n:T } fn bad(x:A[Int]) -> Bool { x.n }",
+        "fn main(){ let (a,b) = (1,2,3) }",
+        "fn main(){ let (a,a) = (1,2) }",
+        "fn main(){ let (true,y) = (true,2) }",
+        "fn main(){ let a = (1,2).2 }",
+        "fn main(){ let a = [1].push(false) }",
+        "fn main(){ break }",
+        "fn main(){ continue }",
+        "fn main(){ while true { let f = fn() -> Unit { break } } }",
+        "fn main(){ for i in [1] invariant { continue } {} }",
+    ] {
+        assert!(run(program).is_err(), "{program}");
+    }
+}
+
+#[test]
+fn loop_control_keeps_scopes_and_checks_back_edges() {
+    let src = include_str!("../../../tests/conformance/tuples.shiki");
+    assert_eq!(
+        run(src).unwrap(),
+        "(2, 式)\n(0, 3, p)\n[(0, (3, p)), (1, (1, q))]\n(2, 0)\n(3, 0)\n"
+    );
+    let bad = "fn main(){ let mut n=0; while n<1 invariant n==0; { n+=1; continue } }";
+    assert_eq!(run(bad).unwrap_err().code, "SHK-R004");
+    run("fn main(){ let a=42; for v in [1,2] { let a=0; if v==1 { continue }; break }; assert a==42 }").unwrap();
+}

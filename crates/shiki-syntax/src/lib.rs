@@ -164,12 +164,14 @@ pub struct Closure {
 
 #[derive(Debug)]
 pub struct Struct {
+    pub generics: Vec<Name>,
     pub name: Name,
     pub fields: Vec<(Name, Type)>,
 }
 
 #[derive(Debug)]
 pub struct Enum {
+    pub generics: Vec<Name>,
     pub name: Name,
     pub variants: Vec<(Name, Vec<Type>)>,
 }
@@ -204,6 +206,8 @@ pub struct Expr {
 
 #[derive(Debug)]
 pub enum ExprKind {
+    Break,
+    Continue,
     Construct(Numeric, Box<Expr>, bool),
     Lit(Literal),
     Var(Name),
@@ -228,6 +232,7 @@ pub enum ExprKind {
 
 #[derive(Debug)]
 pub enum Statement {
+    Bind(Pattern, Option<Type>, Expr),
     Let {
         mutable: bool,
         name: Name,

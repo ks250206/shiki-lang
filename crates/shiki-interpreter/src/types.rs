@@ -14,7 +14,7 @@ pub enum Ty {
     Bool,
     Char,
     String,
-    Named(String),
+    Named(String, Vec<Ty>),
     Param(String),
     Array(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
@@ -30,7 +30,25 @@ impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Numeric(n) => n.fmt(f),
-            Self::Named(n) | Self::Param(n) => f.write_str(&display_name(n)),
+            Self::Param(n) => f.write_str(&display_name(n)),
+            Self::Named(n, args) => {
+                if args.is_empty() {
+                    return f.write_str(&display_name(n));
+                }
+                let tuple = n == TUPLE;
+                if tuple {
+                    f.write_str("(")?;
+                } else {
+                    write!(f, "{}[", display_name(n))?;
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    arg.fmt(f)?;
+                }
+                f.write_str(if tuple { ")" } else { "]" })
+            }
             Self::Map(k, v) => write!(f, "Map[{k}, {v}]"),
             Self::Set(t) => write!(f, "Set[{t}]"),
             Self::Array(t) => write!(f, "Array[{t}]"),
@@ -83,6 +101,7 @@ impl Ty {
     fn substitute(&self, replace: &impl Fn(&Ty) -> Option<Ty>) -> Ty {
         let sub = |t: &Ty| t.substitute(replace);
         match self {
+            Self::Named(n, args) => Self::Named(n.clone(), args.iter().map(sub).collect()),
             Self::Map(k, v) => Self::Map(Box::new(sub(k)), Box::new(sub(v))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
             Self::Array(t) => Self::Array(Box::new(sub(t))),
@@ -97,6 +116,7 @@ impl Ty {
     }
     fn any_var(&self, pred: impl Fn(usize) -> bool + Copy) -> bool {
         match self {
+            Self::Named(_, args) => args.iter().any(|t| t.any_var(pred)),
             Self::Var(i) => pred(*i),
             Self::Set(t) | Self::Option(t) | Self::Array(t) | Self::Iterator(t) => t.any_var(pred),
             Self::Function(p, r) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
@@ -142,6 +162,12 @@ impl Inference {
             | (Ty::Set(a), Ty::Set(b))
             | (Ty::Array(a), Ty::Array(b))
             | (Ty::Iterator(a), Ty::Iterator(b)) => self.unify(a, b, span),
+            (Ty::Named(n, a), Ty::Named(m, b)) if n == m && a.len() == b.len() => {
+                for (x, y) in a.iter().zip(b) {
+                    self.unify(x, y, span)?;
+                }
+                Ok(())
+            }
             (Ty::Function(a, r), Ty::Function(b, s)) if a.len() == b.len() => {
                 for (x, y) in a.iter().zip(b) {
                     self.unify(x, y, span)?;
@@ -213,6 +239,7 @@ pub struct Globals<'a> {
     pub functions: HashMap<String, Signature<'a>>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub enums: HashMap<String, Vec<String>>,
+    parameters: HashMap<String, Vec<String>>,
     variants: HashMap<String, (String, Vec<Ty>)>,
     names: HashSet<String>,
     layout: ModuleLayout,
@@ -287,6 +314,35 @@ impl<'a> Globals<'a> {
             unique(&mut g.names, name)?;
             g.owners.insert(name.text.clone(), layout.module(name.span));
         }
+        for (name, params) in program
+            .structs
+            .iter()
+            .map(|s| (&s.name, &s.generics))
+            .chain(program.enums.iter().map(|e| (&e.name, &e.generics)))
+        {
+            let mut seen = HashSet::new();
+            for param in params {
+                unique(&mut seen, param)?;
+                if param.text == "Self"
+                    || g.names.contains(&param.text)
+                    || g.names.contains(&format!(
+                        "{}::{}",
+                        name.text.rsplit_once("::").map_or("", |(module, _)| module),
+                        param.text
+                    ))
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        param.span,
+                        "invalid or shadowed type parameter",
+                    ));
+                }
+            }
+            g.parameters.insert(
+                name.text.clone(),
+                params.iter().map(|p| p.text.clone()).collect(),
+            );
+        }
         let mut values = HashSet::new();
         for s in &program.structs {
             let mut fields = HashMap::new();
@@ -299,7 +355,7 @@ impl<'a> Globals<'a> {
                         .or_default()
                         .insert(field.text.clone());
                 }
-                fields.insert(field.text.clone(), g.ty(ty, &[])?);
+                fields.insert(field.text.clone(), g.ty(ty, &s.generics)?);
             }
             g.records.insert(s.name.text.clone(), fields);
         }
@@ -322,7 +378,7 @@ impl<'a> Globals<'a> {
                 }
                 let types = fields
                     .iter()
-                    .map(|t| g.ty(t, &[]))
+                    .map(|t| g.ty(t, &e.generics))
                     .collect::<Fallible<_>>()?;
                 g.variants
                     .insert(v.text.clone(), (e.name.text.clone(), types));
@@ -402,6 +458,17 @@ impl<'a> Globals<'a> {
         if args.is_empty() && generics.iter().any(|g| g.text == *name) {
             return Ok(Ty::Param(name.clone()));
         }
+        if name == TUPLE
+            || self
+                .parameters
+                .get(name)
+                .is_some_and(|params| params.len() == args.len())
+        {
+            return Ok(Ty::Named(
+                name.clone(),
+                args.iter().map(resolve).collect::<Fallible<_>>()?,
+            ));
+        }
         if !self.names.contains(name) {
             return Err(Diagnostic::new(
                 "SHK-N001",
@@ -442,14 +509,47 @@ impl<'a> Globals<'a> {
             ("Bool", []) => Ty::Bool,
             ("String", []) => Ty::String,
             ("Char", []) => Ty::Char,
-            _ => Ty::Named(name.clone()),
+            _ => {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    span,
+                    format!("wrong number of type arguments for {name}"),
+                ));
+            }
+        })
+    }
+
+    pub fn instantiate(&self, name: &str, inf: &mut Inference) -> Ty {
+        Ty::Named(
+            name.into(),
+            self.parameters[name].iter().map(|_| inf.fresh()).collect(),
+        )
+    }
+
+    pub fn specialize(&self, owner: &Ty, field: &Ty) -> Ty {
+        let Ty::Named(name, args) = owner else {
+            unreachable!()
+        };
+        let params = &self.parameters[name];
+        field.substitute(&|ty| match ty {
+            Ty::Param(p) => params.iter().position(|n| n == p).map(|i| args[i].clone()),
+            _ => None,
         })
     }
 
     // Instantiate the prelude constructors afresh at each use.
-    pub fn constructor(&self, name: &Name, inf: &mut Inference) -> Fallible<(Ty, Vec<Ty>)> {
+    pub fn constructor(
+        &self,
+        name: &Name,
+        inf: &mut Inference,
+        arity: usize,
+    ) -> Fallible<(Ty, Vec<Ty>)> {
         let variant = tag(&name.text);
         let (owner, ty, params) = match variant {
+            TUPLE => {
+                let types: Vec<_> = (0..arity).map(|_| inf.fresh()).collect();
+                (TUPLE, Ty::Named(TUPLE.into(), types.clone()), types)
+            }
             "Some" | "None" => {
                 let t = inf.fresh();
                 (
@@ -469,7 +569,9 @@ impl<'a> Globals<'a> {
             }
             _ => {
                 let (owner, params) = self.variants.get(variant).ok_or_else(|| unknown(name))?;
-                (owner.as_str(), Ty::Named(owner.clone()), params.clone())
+                let ty = self.instantiate(owner, inf);
+                let fields = params.iter().map(|p| self.specialize(&ty, p)).collect();
+                (owner.as_str(), ty, fields)
             }
         };
         if let Some((prefix, _)) = name.text.split_once('.')
@@ -514,6 +616,7 @@ impl Globals<'_> {
     }
     pub fn variant_count(&self, variant: &str) -> usize {
         match variant {
+            TUPLE => 1,
             "Some" | "None" | "Ok" | "Err" => 2,
             _ => self.enums[&self.variants[variant].0].len(),
         }
@@ -523,17 +626,26 @@ impl Globals<'_> {
 impl Globals<'_> {
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
-            Ty::Param(_) | Ty::Iterator(_) | Ty::Function(_, _) => false,
+            Ty::Param(_) => !seen.is_empty(),
+            Ty::Iterator(_) | Ty::Function(_, _) => false,
             Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
-            Ty::Named(n) if seen.insert(n.clone()) => {
-                if let Some(fields) = self.records.get(n) {
+            Ty::Named(n, args) => {
+                if !args.iter().all(|t| self.equatable(t, seen)) {
+                    return false;
+                }
+                if n == TUPLE || !seen.insert(n.clone()) {
+                    return true;
+                }
+                let ok = if let Some(fields) = self.records.get(n) {
                     fields.values().all(|t| self.equatable(t, seen))
                 } else {
                     self.enums[n]
                         .iter()
                         .all(|tag| self.variants[tag].1.iter().all(|t| self.equatable(t, seen)))
-                }
+                };
+                seen.remove(n);
+                ok
             }
             _ => true,
         }
@@ -642,7 +754,13 @@ impl<'a> Globals<'a> {
                 .into_iter()
                 .flat_map(|t| t.methods.keys())
                 .collect::<std::collections::BTreeSet<_>>();
-            let receiver = Ty::Named(target.clone());
+            if !self.parameters[target].is_empty() {
+                return Err(trait_error(
+                    &i.target,
+                    "use a generic function for a parameterized receiver",
+                ));
+            }
+            let receiver = Ty::Named(target.clone(), vec![]);
             for m in &i.methods {
                 let name = &m.name.text;
                 if !m.generics.is_empty() {
