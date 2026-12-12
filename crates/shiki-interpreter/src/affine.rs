@@ -66,6 +66,8 @@ impl Globals<'_> {
                     }
                     Ty::Shared("Mutex", t)
                     | Ty::Map(_, t)
+                    | Ty::Deque(t)
+                    | Ty::BinaryHeap(t)
                     | Ty::Set(t)
                     | Ty::Array(t)
                     | Ty::Iterator(t) => child(t, Context::Copy),
@@ -178,6 +180,8 @@ impl Globals<'_> {
             Ty::Shared("Mutex", t)
             | Ty::Array(t)
             | Ty::Iterator(t)
+            | Ty::Deque(t)
+            | Ty::BinaryHeap(t)
             | Ty::Set(t)
             | Ty::Map(_, t) => reusable(t),
             Ty::Function(params, r, _) => {

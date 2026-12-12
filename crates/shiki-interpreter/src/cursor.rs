@@ -205,6 +205,7 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
     let mut previous = None::<Key>;
     match source.clone() {
         Source::Array(xs) => direction((0..xs.len()).map(move |i| xs.item(i)), rev),
+        Source::Heap(q) => Box::new(q.priority_order()),
         Source::Chars(s) => {
             let (mut start, mut end) = (0, s.len());
             Box::new(std::iter::from_fn(move || {
@@ -246,6 +247,7 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
 // callback on the left. Use u128 because Int.MIN..=Int.MAX has 2^64 items.
 fn upper_bound(p: &Pipeline) -> Option<u128> {
     let initial = match &p.source {
+        Source::Heap(q) => Some(q.len() as u128),
         Source::Array(xs) => Some(xs.len() as u128),
         Source::Keys(m) | Source::Values(m) => Some(m.len() as u128),
         Source::Set(s) => Some(s.len() as u128),

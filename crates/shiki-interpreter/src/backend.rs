@@ -146,6 +146,7 @@ impl Checked<'_> {
             ("graph", include_str!("graph.rs")),
             ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),
+            ("queue", include_str!("queue.rs")),
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
         }
@@ -623,8 +624,16 @@ impl Lower<'_> {
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }
-                    "Map.new" => "V::Map(Default::default(),1)".into(),
-                    "Set.new" => "V::Set(Default::default())".into(),
+                    "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
+                    "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),
+                    "Deque.new"
+                    | "BinaryHeap.new"
+                    | "BinaryHeap.min"
+                    | "BinaryHeap.max"
+                    | "BinaryHeap.min_by_key"
+                    | "BinaryHeap.max_by_key" => {
+                        format!("queue::Queue::empty({id:?},&{args},{s:?})?.value()")
+                    }
                     _ if self.reference(id) => {
                         format!("call({id:?},{args},d+1)?")
                     }

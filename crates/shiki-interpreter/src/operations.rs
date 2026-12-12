@@ -24,7 +24,7 @@ fn relative_path(s: &str) -> bool {
 
 // Floating-point NaN signs and payloads are not portable across targets.
 // Group all NaNs last; total_cmp retains -0 before +0 for finite values.
-fn order(a: &Value, b: &Value) -> Ordering {
+pub(super) fn order(a: &Value, b: &Value) -> Ordering {
     let floats = |x: f64, y: f64| {
         if x.is_nan() || y.is_nan() {
             x.is_nan().cmp(&y.is_nan())
@@ -616,6 +616,59 @@ pub(crate) trait Operations: Sized {
                 let index = usize::try_from(args[0].integer()).ok();
                 optional(index.filter(|&i| i < xs.len()).map(|i| xs.item(i)), span)?
             }
+            (Value::Queue(queue, _), op) if op != "iter" => queue.method(self, op, args, span)?,
+            (Value::Map(m, _), "min" | "max" | "min_key" | "max_key") => {
+                let pair = if op.starts_with("min") {
+                    m.first_key_value()
+                } else {
+                    m.last_key_value()
+                };
+                let item = match pair {
+                    Some((key, _)) if op.ends_with("_key") => Some(key.value()),
+                    Some((key, value)) => Some(Value::variant(
+                        shiki_syntax::TUPLE,
+                        vec![key.value(), value.clone()],
+                        span,
+                    )?),
+                    None => None,
+                };
+                optional(item, span)?
+            }
+            (Value::Set(s), "min" | "max") => optional(
+                if op == "min" { s.first() } else { s.last() }.map(Key::value),
+                span,
+            )?,
+            (Value::Map(..) | Value::Set(_), "range" | "range_inclusive") => {
+                use std::ops::Bound::*;
+                let start = Key::from_value(&args[0]);
+                let end = Key::from_value(&args[1]);
+                let mut items = vec![];
+                if start <= end {
+                    let bounds = (
+                        Included(start),
+                        if op == "range" {
+                            Excluded(end)
+                        } else {
+                            Included(end)
+                        },
+                    );
+                    match &base {
+                        Value::Map(m, _) => {
+                            for (key, value) in m.range(bounds) {
+                                items.push(Value::variant(
+                                    shiki_syntax::TUPLE,
+                                    vec![key.value(), value.clone()],
+                                    span,
+                                )?);
+                            }
+                        }
+                        Value::Set(s) => items.extend(s.range(bounds).map(Key::value)),
+                        _ => unreachable!(),
+                    }
+                }
+                let depth = Value::depth(items.iter(), span)?;
+                Value::Iterator(Source::Array(items.into()).pipeline(), depth)
+            }
             (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
             (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
             (Value::Map(m, _), "contains_key") => {
@@ -653,7 +706,7 @@ pub(crate) trait Operations: Sized {
                 }
                 Value::Set(set)
             }
-            (Value::Map(m, d), "entries") => {
+            (Value::Map(m, d), "entries" | "iter") => {
                 let keys = Source::Keys(m.clone()).pipeline();
                 let vals = Source::Values(m.clone()).pipeline();
                 Value::Iterator(Source::Zip(keys, vals).pipeline(), *d)
@@ -661,9 +714,42 @@ pub(crate) trait Operations: Sized {
             (Value::Map(m, d), "values") => {
                 Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
             }
-            (Value::Array(..) | Value::Set(_), "iter") | (Value::Map(..), "keys") => {
+            (Value::Array(..) | Value::Set(_) | Value::Queue(..), "iter")
+            | (Value::Map(..), "keys") => {
                 let (p, d) = base.pipeline();
                 Value::Iterator(p, d)
+            }
+            (Value::Iterator(p, _), "to_sorted_set") => {
+                let mut set = BTreeSet::new();
+                self.traverse(p, span, |_, v| {
+                    set.insert(Key::from_value(&v));
+                    Ok(false)
+                })?;
+                Value::Set(Arc::new(set))
+            }
+            (Value::Iterator(p, _), "to_sorted_map") => {
+                let mut map = std::collections::BTreeMap::new();
+                self.traverse(p, span, |_, v| {
+                    let Value::Variant(_, fields, _) = v else {
+                        unreachable!()
+                    };
+                    map.insert(Key::from_value(&fields[0]), fields[1].clone());
+                    Ok(false)
+                })?;
+                let depth = Value::depth(map.values(), span)?;
+                Value::Map(Arc::new(map), depth)
+            }
+            (
+                Value::Iterator(p, _),
+                "to_deque" | "to_min_heap" | "to_max_heap" | "to_min_heap_by_key"
+                | "to_max_heap_by_key",
+            ) => {
+                let mut queue = crate::queue::Queue::empty(op, &args, span)?;
+                self.traverse(p, span, |vm, v| {
+                    queue = queue.push(vm, v, false, span)?;
+                    Ok(false)
+                })?;
+                queue.value()
             }
             (Value::Iterator(p, _), "collect") => {
                 let mut output = vec![];

@@ -683,8 +683,14 @@ impl Vm<'_> {
         }
         Ok(match n.text.as_str() {
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
-            "Map.new" => Value::Map(Default::default(), 1),
-            "Set.new" => Value::Set(Default::default()),
+            "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),
+            "Set.new" | "SortedSet.new" => Value::Set(Default::default()),
+            "Deque.new"
+            | "BinaryHeap.new"
+            | "BinaryHeap.min"
+            | "BinaryHeap.max"
+            | "BinaryHeap.min_by_key"
+            | "BinaryHeap.max_by_key" => crate::queue::Queue::empty(&n.text, &args, span)?.value(),
             "Console.capture" | "Console.handle" => {
                 self.console.push(Console::new(&args));
                 let result = self.apply(&args[0], vec![], span);

@@ -499,13 +499,15 @@ impl Lower<'_> {
             | "split_whitespace" | "repeat" | "pad_start" | "pad_end" | "format"
             | "coordinates" | "sort_by" | "sort_by_key" | "index_of" | "dedup" | "unique"
             | "windows" | "chunks" | "concat" | "extend" | "reverse" | "entries" | "nth"
-            | "min_by_key" | "max_by_key" | "rev" | "chain" | "flat_map" | "step_by" => {
-                Ok(format!(
-                    "method($ctx, {v}, {}, [{args}], {bits}, {})",
-                    quote(op),
-                    site(span)
-                ))
-            }
+            | "front" | "back" | "peek" | "pop" | "pop_front" | "pop_back" | "push_front"
+            | "push_back" | "min_key" | "max_key" | "range" | "range_inclusive" | "to_deque"
+            | "to_sorted_map" | "to_sorted_set" | "to_min_heap" | "to_max_heap"
+            | "to_min_heap_by_key" | "to_max_heap_by_key" | "min_by_key" | "max_by_key" | "rev"
+            | "chain" | "flat_map" | "step_by" => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
         }
     }
@@ -600,8 +602,16 @@ impl Lower<'_> {
                             self.bytes = true;
                             format!("byteMethod({}, {a}, {pos})", quote(name))
                         }
-                        "Map.new" => format!("aggregate(new Map(), [], {pos})"),
-                        "Set.new" => format!("aggregate(new Set(), [], {pos})"),
+                        "Deque.new"
+                        | "BinaryHeap.new"
+                        | "BinaryHeap.min"
+                        | "BinaryHeap.max"
+                        | "BinaryHeap.min_by_key"
+                        | "BinaryHeap.max_by_key" => {
+                            format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
+                        }
+                        "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),
+                        "Set.new" | "SortedSet.new" => format!("aggregate(new Set(), [], {pos})"),
                         _ => return Err(unsupported(s, name)),
                     }
                 }

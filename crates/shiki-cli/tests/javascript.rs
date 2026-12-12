@@ -214,6 +214,8 @@ fn compare_execution_and_trap_spans() {
         "gpu_inference",
         "iterators",
         "ordered_data",
+        "queues",
+        "dijkstra",
         "generator",
         "science",
         "units",

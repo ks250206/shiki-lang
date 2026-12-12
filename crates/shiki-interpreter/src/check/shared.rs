@@ -133,7 +133,12 @@ impl Globals<'_> {
                 args.iter().try_for_each(check)?;
                 check(ret)?;
             }
-            Ty::Option(t) | Ty::Array(t) | Ty::Iterator(t) | Ty::Set(t) => check(t)?,
+            Ty::Option(t)
+            | Ty::Array(t)
+            | Ty::Iterator(t)
+            | Ty::Deque(t)
+            | Ty::BinaryHeap(t)
+            | Ty::Set(t) => check(t)?,
             Ty::Result(a, b) | Ty::Map(a, b) => {
                 check(a)?;
                 check(b)?;

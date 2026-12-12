@@ -1,0 +1,17 @@
+fn main() effects { Console } {
+  let fifo = Deque.new().push_front(2).push_back(3).push_front(1)
+  let (head, rest) = fifo.pop_front().unwrap()
+  println((head, rest.iter().collect()))
+  println(fifo.pop_back().unwrap().1)
+  let priority = [4, 1, 4, 2].iter().to_min_heap()
+  println(priority.iter().collect())
+  println(priority.push(0).peek())
+  let names = ["tea", "water", "milk"].iter().to_max_heap_by_key(fn(s: String) { s.len() })
+  println(names.pop().unwrap().0)
+  let sorted: SortedMap[Int, String] = [(3, "c"), (1, "a"), (2, "b")].iter().to_sorted_map()
+  println(sorted.range(1, 3).collect())
+  println(sorted.min())
+  let keys: SortedSet[Int] = sorted.keys().to_sorted_set()
+  println(keys.max())
+  println(keys.range_inclusive(1, 3).collect())
+}

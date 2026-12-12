@@ -18,7 +18,12 @@ impl Globals<'_> {
         let mut pending = vec![(ty, false, required)];
         while let Some((current, template, required)) = pending.pop() {
             match current {
-                Ty::Var(_) | Ty::Projection(..) | Ty::Iterator(_) | Ty::Function(..) => {
+                Ty::Var(_)
+                | Ty::Deque(_)
+                | Ty::BinaryHeap(_)
+                | Ty::Projection(..)
+                | Ty::Iterator(_)
+                | Ty::Function(..) => {
                     return false;
                 }
                 Ty::Param(p) if !template => {

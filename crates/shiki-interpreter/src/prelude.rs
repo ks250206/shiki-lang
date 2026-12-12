@@ -14,6 +14,7 @@ pub const METHODS: &[&str] = &[
     "asin",
     "atan",
     "atan2",
+    "back",
     "byte_len",
     "ceil",
     "chain",
@@ -52,6 +53,7 @@ pub const METHODS: &[&str] = &[
     "floor",
     "fold",
     "format",
+    "front",
     "get",
     "grad",
     "hvp",
@@ -79,8 +81,10 @@ pub const METHODS: &[&str] = &[
     "map_err",
     "max",
     "max_by_key",
+    "max_key",
     "min",
     "min_by_key",
+    "min_key",
     "nth",
     "ok",
     "ok_or",
@@ -88,11 +92,19 @@ pub const METHODS: &[&str] = &[
     "pad_end",
     "pad_start",
     "parent",
+    "peek",
+    "pop",
+    "pop_back",
+    "pop_front",
     "position",
     "pow",
     "powi",
     "product",
     "push",
+    "push_back",
+    "push_front",
+    "range",
+    "range_inclusive",
     "reachable",
     "reduce",
     "relu",
@@ -126,6 +138,7 @@ pub const METHODS: &[&str] = &[
     "tan",
     "tanh",
     "to_bf16",
+    "to_deque",
     "to_f16",
     "to_f32",
     "to_f64",
@@ -138,6 +151,12 @@ pub const METHODS: &[&str] = &[
     "to_int",
     "to_int_round",
     "to_lower",
+    "to_max_heap",
+    "to_max_heap_by_key",
+    "to_min_heap",
+    "to_min_heap_by_key",
+    "to_sorted_map",
+    "to_sorted_set",
     "to_string",
     "to_u128",
     "to_u16",
@@ -183,6 +202,8 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         Array(param("T")),
         Map(param("K"), param("V")),
         Set(param("K")),
+        Ty::Deque(param("T")),
+        Ty::BinaryHeap(param("T")),
         Iterator(param("T")),
     ]
     .into_iter()
@@ -236,6 +257,16 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             api.insert(format!("{tensor}.{name}"), method.to_string());
         }
     }
+    let pairs = Iterator(Box::new(Ty::Named(
+        shiki_syntax::TUPLE.into(),
+        vec![*param("K"), *param("V")],
+    )));
+    api.insert(
+        format!("{pairs}.to_sorted_map"),
+        signature(&pairs, "to_sorted_map", |_| unreachable!())
+            .unwrap()
+            .to_string(),
+    );
     let strings = Array(Box::new(Ty::String));
     api.insert(
         format!("{strings}.join"),
@@ -551,12 +582,68 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         ),
         (Array(t), "first" | "last") => (vec![], Ty::Option(t.clone())),
         (Array(_) | Map(..) | Set(_), "len") => (vec![], Int),
+        (Ty::Deque(_) | Ty::BinaryHeap(_), "is_empty") => (vec![], Bool),
+        (Ty::Deque(_) | Ty::BinaryHeap(_), "len") => (vec![], Int),
+        (Ty::Deque(t), "push_back" | "push_front") | (Ty::BinaryHeap(t), "push") => {
+            (vec![*t.clone()], ty.clone())
+        }
+        (Ty::Deque(t), "front" | "back") | (Ty::BinaryHeap(t), "peek") => {
+            (vec![], Ty::Option(t.clone()))
+        }
+        (Ty::Deque(t), "get") => (vec![Int], Ty::Option(t.clone())),
+        (Ty::Deque(t), "pop_front" | "pop_back") | (Ty::BinaryHeap(t), "pop") => (
+            vec![],
+            Ty::Option(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![*t.clone(), ty.clone()],
+            ))),
+        ),
+        (Ty::Deque(t) | Ty::BinaryHeap(t), "iter") => (vec![], Iterator(t.clone())),
+        (Iterator(t), "to_deque") => (vec![], Ty::Deque(t.clone())),
+        (Iterator(t), "to_min_heap" | "to_max_heap") => (vec![], Ty::BinaryHeap(t.clone())),
+        (Iterator(t), "to_min_heap_by_key" | "to_max_heap_by_key") => (
+            vec![Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")))],
+            Ty::BinaryHeap(t.clone()),
+        ),
+        (Iterator(t), "to_sorted_set") => (vec![], Set(t.clone())),
+        (Iterator(t), "to_sorted_map") => {
+            let Ty::Named(name, pair) = t.as_ref() else {
+                return None;
+            };
+            if name != shiki_syntax::TUPLE || pair.len() != 2 {
+                return None;
+            }
+            (
+                vec![],
+                Map(Box::new(pair[0].clone()), Box::new(pair[1].clone())),
+            )
+        }
+        (Set(k), "min" | "max") | (Map(k, _), "min_key" | "max_key") => {
+            (vec![], Ty::Option(k.clone()))
+        }
+        (Map(k, v), "min" | "max") => (
+            vec![],
+            Ty::Option(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![*k.clone(), *v.clone()],
+            ))),
+        ),
+        (Map(k, v), "range" | "range_inclusive") => (
+            vec![*k.clone(), *k.clone()],
+            Iterator(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![*k.clone(), *v.clone()],
+            ))),
+        ),
+        (Set(k), "range" | "range_inclusive") => {
+            (vec![*k.clone(), *k.clone()], Iterator(k.clone()))
+        }
         (Map(k, v), "insert") => (vec![*k.clone(), *v.clone()], ty.clone()),
         (Map(k, _), "remove") | (Set(k), "remove" | "insert") => (vec![*k.clone()], ty.clone()),
         (Map(k, _), "contains_key") | (Set(k), "contains") => (vec![*k.clone()], Bool),
         (Map(k, v), "get") => (vec![*k.clone()], Ty::Option(v.clone())),
         (Map(k, _), "keys") | (Set(k), "iter") => (vec![], Iterator(k.clone())),
-        (Map(k, v), "entries") => (
+        (Map(k, v), "entries" | "iter") => (
             vec![],
             Iterator(Box::new(Ty::Named(
                 shiki_syntax::TUPLE.into(),

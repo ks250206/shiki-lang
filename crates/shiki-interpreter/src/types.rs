@@ -31,6 +31,8 @@ pub enum Ty {
     Array(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
+    Deque(Box<Ty>),
+    BinaryHeap(Box<Ty>),
     Iterator(Box<Ty>),
     Function(Vec<Ty>, Box<Ty>, EffectRow),
     Option(Box<Ty>),
@@ -76,6 +78,8 @@ impl fmt::Display for Ty {
                 f.write_str(if tuple { ")" } else { "]" })
             }
             Self::Map(k, v) => write!(f, "Map[{k}, {v}]"),
+            Self::Deque(t) => write!(f, "Deque[{t}]"),
+            Self::BinaryHeap(t) => write!(f, "BinaryHeap[{t}]"),
             Self::Set(t) => write!(f, "Set[{t}]"),
             Self::Array(t) => write!(f, "Array[{t}]"),
             Self::Iterator(t) => write!(f, "Iterator[{t}]"),
@@ -174,6 +178,8 @@ impl Ty {
             Self::Shape(dt, dims) => Self::tensor(*dt, dims.iter().map(sub).collect()),
             Self::Named(n, args) => Self::Named(n.clone(), args.iter().map(sub).collect()),
             Self::Map(k, v) => Self::Map(Box::new(sub(k)), Box::new(sub(v))),
+            Self::Deque(t) => Self::Deque(Box::new(sub(t))),
+            Self::BinaryHeap(t) => Self::BinaryHeap(Box::new(sub(t))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
             Self::Array(t) => Self::Array(Box::new(sub(t))),
             Self::Shared(name, t) => Self::Shared(name, Box::new(sub(t))),
@@ -192,7 +198,9 @@ impl Ty {
         match self {
             Self::Shape(_, args) | Self::Named(_, args) => args.iter().any(|t| t.any_var(pred)),
             Self::Var(i) => pred(*i),
-            Self::Set(t)
+            Self::Deque(t)
+            | Self::BinaryHeap(t)
+            | Self::Set(t)
             | Self::Option(t)
             | Self::Array(t)
             | Self::Iterator(t)
@@ -255,6 +263,8 @@ impl Inference {
                 Ok(())
             }
             (Ty::Option(a), Ty::Option(b))
+            | (Ty::Deque(a), Ty::Deque(b))
+            | (Ty::BinaryHeap(a), Ty::BinaryHeap(b))
             | (Ty::Set(a), Ty::Set(b))
             | (Ty::Array(a), Ty::Array(b))
             | (Ty::Iterator(a), Ty::Iterator(b)) => self.unify(a, b, span),
@@ -836,6 +846,32 @@ impl<'a> Globals<'a> {
         }
         if !self.names.contains(name) {
             // User declarations and type parameters retain precedence.
+            if matches!(
+                name.as_str(),
+                "Deque" | "BinaryHeap" | "SortedMap" | "SortedSet"
+            ) {
+                return Ok(match (name.as_str(), args.as_slice()) {
+                    ("Deque", [t]) => Ty::Deque(Box::new(resolve(t)?)),
+                    ("BinaryHeap", [t]) => Ty::BinaryHeap(Box::new(resolve(t)?)),
+                    ("SortedSet", [k]) => {
+                        let key = resolve(k)?;
+                        key.check_key(span)?;
+                        Ty::Set(Box::new(key))
+                    }
+                    ("SortedMap", [k, v]) => {
+                        let key = resolve(k)?;
+                        key.check_key(span)?;
+                        Ty::Map(Box::new(key), Box::new(resolve(v)?))
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T002",
+                            span,
+                            format!("wrong number of type arguments for {name}"),
+                        ));
+                    }
+                });
+            }
             if let Some(kind) = ["Channel", "Mutex", "Atomic"]
                 .into_iter()
                 .find(|s| s == name)
@@ -1057,8 +1093,12 @@ impl Globals<'_> {
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Projection(..) | Ty::Param(_) => !seen.is_empty(),
-            Ty::Resource(_) | Ty::Shared(..) | Ty::Iterator(_) | Ty::Function(..) => false,
-            Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
+            Ty::Resource(_)
+            | Ty::Shared(..)
+            | Ty::BinaryHeap(_)
+            | Ty::Iterator(_)
+            | Ty::Function(..) => false,
+            Ty::Deque(t) | Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
             Ty::Named(n, args) => {
                 if !args.iter().all(|t| self.equatable(t, seen)) {

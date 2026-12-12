@@ -551,7 +551,10 @@ impl Server {
             for method in methods {
                 add(method, 2);
             }
-            if matches!(receiver, "Map" | "Set") {
+            if matches!(
+                receiver,
+                "Map" | "Set" | "SortedMap" | "SortedSet" | "Deque" | "BinaryHeap"
+            ) {
                 add("new", 2);
             }
         } else {
@@ -627,6 +630,10 @@ impl Server {
                 "Array",
                 "Map",
                 "Set",
+                "SortedMap",
+                "SortedSet",
+                "Deque",
+                "BinaryHeap",
                 "Csv",
                 "Json",
                 "Toml",
