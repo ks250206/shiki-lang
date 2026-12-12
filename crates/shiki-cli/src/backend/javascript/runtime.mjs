@@ -417,7 +417,20 @@ function method(ctx, v, op, args, bits, span) {
       const text = formatField(v, a);
       return text === null ? none() : some(text);
     }
-    case "chars": return { [depth]: 1, *iterate() { yield* v; } };
+    case "chars": return {
+      [depth]: 1,
+      *iterate() { yield* v; },
+      *backward() {
+        // Shiki text consists of Unicode scalars. Yield each surrogate pair
+        // together without buffering the input or visiting a skipped prefix.
+        for (let end = v.length; end > 0;) {
+          const last = v.charCodeAt(end - 1);
+          const start = end - (last >= 0xdc00 && last <= 0xdfff ? 2 : 1);
+          yield v.slice(start, end);
+          end = start;
+        }
+      }
+    };
     case "to_lower": return checkedText(v.toLowerCase(), span);
     case "to_upper": return checkedText(v.toUpperCase(), span);
     case "replace": case "pad_start": case "pad_end": case "repeat": return sizedString(v, op, a, b, span);
