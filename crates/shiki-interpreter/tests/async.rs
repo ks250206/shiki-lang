@@ -185,3 +185,22 @@ async fn main() effects { Async } { let _ = await Task.join(bad(), busy()) }"#;
     assert_eq!(e.code, "SHK-R007");
     assert_eq!(&src[e.span.start..e.span.end], "9");
 }
+
+#[test]
+fn an_outer_deadline_interrupts_nested_host_results_before_print() {
+    let src = r#"async fn nested() effects { Async, Console, Clock } {
+  println(await Task.timeout(2000, Task.sleep(1000)))
+}
+async fn main() effects { Async, Console, Clock } {
+  println(await Task.timeout(30, nested()))
+}"#;
+    for code in [
+        src.to_owned(),
+        src.replace("Task.timeout(2000, Task.sleep(1000))", "Task.sleep(1000)"),
+    ] {
+        let program = parse(&code).unwrap();
+        let mut output = vec![];
+        check(&program).unwrap().run(&mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "Err(timeout)\n");
+    }
+}
