@@ -59,7 +59,7 @@ echo '{"read_root":"photos","create_root":"thumbnails"}' > images-policy.json
 
 | 実行環境 | 画素数の上限 | バイト列の上限 |
 | --- | ---: | ---: |
-| CLI インタプリタ | 65,536 | 512 KiB |
-| Playground | 4,096 | 64 KiB |
+| CLI インタプリタ・native | 65,536 | 512 KiB |
+| Playground・Wasm | 4,096 | 64 KiB |
 
-各辺は 1〜4096 です。Playground ではメモリ上の画像で試せます。単体 native・Wasm の生成は未対応です。
+各辺は 1〜4096 です。Playground ではメモリ上の画像で試せます。メモリ上の画像処理は [単体の native・Wasm](../build/) にも対応します。ファイルを読み書きする非同期の例には CLI のインタプリタを使います。

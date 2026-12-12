@@ -490,6 +490,8 @@ v1.15 開発版の画像とファイルのバイト列操作は [ADR 0028](speci
 
 v1.16 開発版の物理量と図の表示・保存は [ADR 0029](specification/0029-plot.md) に従う。
 
+v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い、2階微分、対応GPUでの倍精度、重回帰と多クラス分類、7言語への表示切替、形式変換・日時・画像処理の単体ビルドを提供する。
+
 ### 9.1 レイヤー
 
 Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。

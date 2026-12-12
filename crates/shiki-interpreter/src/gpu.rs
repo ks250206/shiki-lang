@@ -1,5 +1,6 @@
 //! Only fixed kernels cross the device boundary. No guest code, handles
 //! or host pointers are interpolated into shader text.
+use shiki_syntax::Dtype;
 use std::{cell::RefCell, sync::mpsc};
 use wgpu::util::DeviceExt;
 
@@ -11,6 +12,14 @@ thread_local! {static DEVICE:RefCell<Option<Context>>=const{ RefCell::new(None) 
 
 pub fn active() -> bool {
     DEVICE.with_borrow(Option::is_some)
+}
+
+pub(crate) fn supports(dtype: Dtype) -> bool {
+    dtype == Dtype::F32
+        || DEVICE.with_borrow(|d| {
+            d.as_ref()
+                .is_some_and(|c| c.device.features().contains(wgpu::Features::SHADER_F64))
+        })
 }
 
 pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
@@ -25,9 +34,11 @@ pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .map_err(|e| format!("no compatible WebGPU adapter: {e}"))?;
     let info = adapter.get_info();
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .map_err(|e| e.to_string())?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features() & wgpu::Features::SHADER_F64,
+        ..Default::default()
+    }))
+    .map_err(|e| e.to_string())?;
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -42,29 +53,39 @@ pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
     )))
 }
 
-pub(crate) fn compute(op: &str, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
+pub(crate) fn compute(dtype: Dtype, op: &str, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
     DEVICE.with_borrow(|dev| {
         dev.as_ref()
             .ok_or("no active GPU device")?
-            .dispatch(op, a, b, None)
+            .dispatch(dtype, op, a, b, None)
     })
 }
-pub(crate) fn matmul(a: &[f64], b: &[f64], dims: [usize; 3]) -> Result<Vec<f64>, String> {
+pub(crate) fn matmul(
+    dtype: Dtype,
+    a: &[f64],
+    b: &[f64],
+    dims: [usize; 3],
+) -> Result<Vec<f64>, String> {
     DEVICE.with_borrow(|dev| {
         dev.as_ref()
             .ok_or("no active GPU device")?
-            .dispatch("matmul", a, b, Some(dims))
+            .dispatch(dtype, "matmul", a, b, Some(dims))
     })
 }
 
 impl Context {
     fn dispatch(
         &self,
+        dtype: Dtype,
         op: &str,
         a: &[f64],
         b: &[f64],
         dims: Option<[usize; 3]>,
     ) -> Result<Vec<f64>, String> {
+        let (scalar, stride) = match dtype {
+            Dtype::F32 => ("f32", 4),
+            Dtype::F64 => ("f64", 8),
+        };
         let (len, body) = match dims {
             Some([m, k, n])
                 if m.checked_mul(k) == Some(a.len()) && k.checked_mul(n) == Some(b.len()) =>
@@ -76,7 +97,7 @@ impl Context {
                         r#"
     let row = i / {n}u;
     let col = i % {n}u;
-    var sum = 0.0f;
+    var sum: {scalar} = 0.0;
     for (var t = 0u; t < {k}u; t++) {{
         sum += a[row * {k}u + t] * b[t * {n}u + col];
     }}
@@ -96,12 +117,12 @@ impl Context {
             return Err("invalid GPU buffer length".into());
         }
         let device = &self.device;
-        let size = (len * 4) as u64;
+        let size = (len * stride) as u64;
         let src = format!(
             r#"
-@group(0) @binding(0) var<storage,read> a: array<f32>;
-@group(0) @binding(1) var<storage,read> b: array<f32>;
-@group(0) @binding(2) var<storage,read_write> out: array<f32>;
+@group(0) @binding(0) var<storage,read> a: array<{scalar}>;
+@group(0) @binding(1) var<storage,read> b: array<{scalar}>;
+@group(0) @binding(2) var<storage,read_write> out: array<{scalar}>;
 @compute @workgroup_size(64)
 fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
     let i = index.x;
@@ -127,7 +148,10 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
         }
         use wgpu::BufferUsages as Usage;
         let input = |v: &[f64]| {
-            let bytes: Vec<_> = v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect();
+            let bytes: Vec<u8> = match dtype {
+                Dtype::F32 => v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect(),
+                Dtype::F64 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: &bytes,
@@ -183,13 +207,23 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
         rx.recv()
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let values = slice
-            .get_mapped_range()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_le_bytes(*bytes) as f64)
-            .collect();
+        let values = {
+            let bytes = slice.get_mapped_range();
+            match dtype {
+                Dtype::F32 => bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| f32::from_le_bytes(*x) as f64)
+                    .collect(),
+                Dtype::F64 => bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|x| f64::from_le_bytes(*x))
+                    .collect(),
+            }
+        };
         read.unmap();
         Ok(values)
     }

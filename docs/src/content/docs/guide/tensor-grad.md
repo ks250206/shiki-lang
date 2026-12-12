@@ -45,4 +45,4 @@ Ok([8, 12, 8, 12])
 
 - `grad` は呼び出すたび勾配を初期化します。勾配の形状と精度は入力と同じです。[スカラーの勾配](../autodiff/) と同じく、純粋な関数だけを渡せます。
 - `add_bias` のベクトル長は列数、精度は入力と一致させます。`relu()` の 0 以下の勾配は 0 です。`tanh()` も要素ごとに使えます。微分対象を使う `solve`、`least_squares`、CSV 出力は `Err` です。
-- GPU 付きビルドでは `cargo run --features gpu -- run examples/tensor_grad.shiki --target gpu` で比較できます。行列積とその逆伝播は GPU で F32、CPU で F64 を使って累積するため、丸め誤差は異なり得ます。バイアス・活性化・平均はホストで計算します。
+- GPU 付きビルドでは `cargo run --features gpu -- run examples/tensor_grad.shiki --target gpu` で比較できます。行列積とその逆伝播は GPU で宣言した精度、CPU で F64 を使って累積します。F64 の GPU 演算にはネイティブの `SHADER_F64` 対応が必要です。バイアス・活性化・平均はホストで計算します。

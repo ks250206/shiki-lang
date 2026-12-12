@@ -160,7 +160,7 @@ fn dispatches_wgsl_and_rejects_unsupported_operations() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.stdout, b"[1.5, 4.5, 9.5]\n");
-    let out = sample("fn main(){let x=Tensor[F64,1]([1.0])\nlet y=x+x}", "gpu");
+    let out = sample("fn main(){let x=Tensor[F32,1]([1.0])\nlet y=x/x}", "gpu");
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
         "SHK-B001"
@@ -202,12 +202,23 @@ fn matrix_and_reverse_products_match_cpu_across_workgroups() {
         }
         assert_eq!(cpu.stdout, gpu.stdout);
     }
-    let out = sample(
-        "fn main(){let a=Tensor[F64,1,1]([1.0]); let b=a.matmul(a)}",
-        "gpu",
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
-        "SHK-B001"
-    );
+    // This increment disappears if either buffer or the accumulator is F32.
+    let src = r#"fn main() effects { Console } {
+        let a = Tensor[F64,1,2]([1.0000000002328306, -1.0])
+        let b = Tensor[F64,2,1]([1.0, 1.0])
+        println(a.matmul(b).sum())
+        println(b.grad(fn(x: Tensor[F64,2,1]) { (a.matmul(x) + a.matmul(x)).sum() }))
+        println(b.hvp(fn(x: Tensor[F64,2,1]) { x.matmul(x.transpose()).sum() }, b))
+    }"#;
+    let cpu = sample(src, "interpreter");
+    assert!(cpu.status.success());
+    let gpu = sample(src, "gpu");
+    if !gpu.status.success() {
+        let d: Value = serde_json::from_slice(&gpu.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001");
+        assert!(d["message"].as_str().unwrap().contains("SHADER_F64"));
+        assert!(std::env::var_os("SHIKI_REQUIRE_GPU_F64").is_none(), "{d}");
+        return;
+    }
+    assert_eq!(cpu.stdout, gpu.stdout);
 }

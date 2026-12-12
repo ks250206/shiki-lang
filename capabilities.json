@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.16.0-dev",
+  "version": "1.17.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -24,14 +24,14 @@
     ["Packages", "partial", "Native CLI scaffolding, path and directory registry dependencies, SemVer, locked/offline and CycloneDX SBOM"],
     ["Profiling", "partial", "Interpreter load, check, run and per-function inclusive time and calls"],
     ["User-defined generic data types", "partial", "Struct and enum type parameters with inferred constructors, tuple types, projections and pattern bindings"],
-    ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records"],
+    ["Backends", "supported", "MIR, native host and validated wasm32-wasip1 for synchronous portable programs, ABI 3 and SHA-256 records"],
     ["Data exchange", "supported", "Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets"],
     ["Science", "partial", "Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
-    ["Automatic differentiation", "partial", "First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math"],
+    ["Automatic differentiation", "supported", "Reverse gradients and Hessian-vector products for pure scalar losses on F64, arrays and fixed tensors"],
     ["Plotting", "partial", "Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export"],
-    ["Images", "partial", "Bounded PNG/JPEG codecs, RGB8 crop, nearest-neighbor resize, grayscale, 3x3 convolution and HWC tensor inputs, policy-controlled byte I/O"],
-    ["Data and time", "partial", "Typed TOML/YAML, pure codec adapters, RFC 3339 milliseconds, bundled IANA zones, Clock effect, Japanese and English localization in the interpreter"],
-    ["Scientific modules", "partial", "Pure Shiki modules std.nn (dense, dropout, SGD, Adam, checkpoints), std.numeric (interpolation, Simpson, RK4, minimization, CSR), std.ml (univariate regression, binary classification and validation)"],
+    ["Images", "supported", "Bounded RGB8 PNG/JPEG, crop, resize, gray, convolution and HWC on three targets. Byte I/O needs host policy"],
+    ["Data and time", "supported", "Typed TOML/YAML, millisecond RFC 3339, IANA zones and seven languages. Clock reads require the host"],
+    ["Scientific modules", "supported", "Pure std.nn, std.numeric and std.ml, including multivariate linear regression and multiclass softmax"],
     ["Linear algebra", "supported", "Shape-checked F32/F64 dense square solves and full-column-rank least squares, vector or multiple right-hand sides, column-pivoted QR on CPU"],
     ["Signal processing", "supported", "Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window"],
     ["EIS", "supported", "Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals"],
@@ -42,6 +42,6 @@
     ["AI", "partial", "Local chat completions with integer JSON Schema and independent output validation"],
     ["Async", "partial", "Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter"],
     ["Host", "partial", "CLI arguments, opt-in stdin, stderr, directory-scoped UTF-8 file access and explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT"],
-    ["Kernels", "partial", "SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply and forward/reverse matmul, seeded error reports"]
+    ["Kernels", "supported", "SSE2 or scalar CPU, optional wgpu add/subtract/multiply and forward/reverse matmul in F32 and device-dependent F64"]
   ]
 }

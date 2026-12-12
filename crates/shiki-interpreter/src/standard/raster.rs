@@ -1,7 +1,7 @@
 //! Row-major, interleaved 8-bit RGB. Bounds are checked before materializing
 //! either a decoder output buffer or the larger Shiki array of Int values.
 use super::{Data, int};
-use crate::{types::Ty, value::Value as V};
+use crate::value::Value as V;
 use image::{ImageFormat, ImageReader, Limits, RgbImage, imageops};
 use shiki_syntax::{Span, TUPLE};
 use std::io::Cursor;
@@ -16,23 +16,6 @@ const PIXEL_LIMIT: u32 = if cfg!(target_family = "wasm") {
 } else {
     65_536
 };
-
-pub(super) fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
-    use Ty::{Array, F64, Int, Named};
-    let bytes = || Array(Box::new(Int));
-    let image = || Named(TUPLE.into(), vec![Int, Int, bytes()]);
-    let mut params = vec![Int, Int, bytes()];
-    match name {
-        "Raster.decode" => return Some((vec![bytes()], image())),
-        "Raster.png" | "Raster.jpeg" => return Some((params, bytes())),
-        "Raster.crop" => params.extend([Int, Int, Int, Int]),
-        "Raster.resize" => params.extend([Int, Int]),
-        "Raster.convolve" => params.push(Array(Box::new(F64))),
-        "Raster.gray" | "Raster.rgb" => (),
-        _ => return None,
-    }
-    Some((params, image()))
-}
 
 fn dimension(v: &V) -> Data<u32> {
     v.integer()
@@ -155,7 +138,11 @@ fn convolve(image: &RgbImage, kernel: &V) -> Data<RgbImage> {
     Ok(output)
 }
 
-pub(super) fn run(name: &str, args: &[V]) -> Data<V> {
+pub(crate) fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
+    super::result(run(name, args), span)
+}
+
+fn run(name: &str, args: &[V]) -> Data<V> {
     if name == "Raster.decode" {
         return pack(decode(bytes(&args[0])?)?);
     }

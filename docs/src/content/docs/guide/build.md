@@ -45,3 +45,18 @@ Windows では実行ファイル名を `square.exe` にします。`wasm` は WA
 ## 中間表現を調べる
 
 `shiki build square.shiki --target mir -o square.mir` で、生成コードの制御フローと値の受け渡しを読めます。MIR の表記は Rust のバージョンによって変わります。
+
+## 画像・日時・TOML・YAML を含むプログラム
+
+[Playground の実行例](../../playground/?example=portable)は、設定を TOML から読み、YAML に変換し、RGB 画像を PNG と JPEG に変換します。最後に東京の日付と時刻を表示します。
+
+```sh
+shiki runtime fetch
+shiki build examples/portable.shiki --target native -o report
+shiki build examples/portable.shiki --target wasm -o report.wasm
+shiki run examples/portable.shiki --target wasm
+```
+
+`runtime fetch` は CLI に同梱したロックファイルに従い、ビルド用の依存を Cargo のキャッシュに用意します。取得にはネットワークを使います。ビルド時は `cargo rustc --frozen` で必要な種類の依存だけを一時ディレクトリにコンパイルします。依存がないときは `SHK-B002` を返します。開発版の更新で依存が変わった場合は取得をやり直してください。通常のコア言語のプログラムは従来どおり rustc だけで生成できます。
+
+どの実行先でも `Ok(2026年01月01日 09:00:00+09:00)` と表示されます。生成後の実行に Shiki や Cargo は不要です。Wasm には WASI Preview 1 対応の実行環境が必要です。非同期関数、現在時刻の取得、ファイルの読み書きなどの権限を伴う処理は CLI のインタプリタで実行してください。

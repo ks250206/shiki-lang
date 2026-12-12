@@ -27,10 +27,12 @@ test('Pages links, assets and README point inside the built project', () => {
       check(link, file)
     }
   }
-  const readme = readFileSync('../README.md', 'utf8')
-  assert.ok(readme.includes('](' + base.href + ')'))
-  for (const [, link] of readme.matchAll(/\]\((https:\/\/ks250206\.github\.io\/[^)]+)\)/g)) {
-    check(link, 'README.md')
+  for (const file of ['README.md', 'README.ja.md']) {
+    const readme = readFileSync('../' + file, 'utf8')
+    assert.ok(readme.includes('](' + base.href + ')'))
+    for (const [, link] of readme.matchAll(/\]\((https:\/\/ks250206\.github\.io\/[^)]+)\)/g)) {
+      check(link, file)
+    }
   }
   for (const name of ['shiki.wasm', 'shiki-lang.vsix', 'pagefind/pagefind.js']) check(name, '')
 })
@@ -49,7 +51,7 @@ test('published compatibility evidence matches the tested revision', () => {
   assert.equal(report.developmentCompatibility.methodsChecked, 46)
   assert.equal(report.oracle.valuesPerTarget, 286)
   assert.equal(report.oracle.trapChecks, 6)
-  assert.equal(report.gradients.valuesPerTarget, 48)
+  assert.equal(report.gradients.valuesPerTarget, 84)
   assert.equal(report.gradients.tolerance, 1e-11)
   assert.equal(report.linearSystems.valuesPerTarget, 32)
   assert.equal(report.linearSystems.tolerance, 1e-11)
@@ -77,7 +79,7 @@ test('published archives and lockfiles match the tested revision', () => {
   const report = read('dist/conformance.json')
   const page = readFileSync('dist/guide/rc/index.html', 'utf8')
   if (revision) assert.equal(audit.revision, revision)
-  for (const file of ['Cargo.lock', 'docs/package-lock.json', 'editors/vscode/package-lock.json']) {
+  for (const file of ['Cargo.lock', 'crates/shiki-cli/runtime/Cargo.lock', 'docs/package-lock.json', 'editors/vscode/package-lock.json']) {
     const lock = audit.lockfiles[file]
     assert.equal(lock.sha256, hash('../' + file))
     assert.equal(lock.vulnerabilities, 0)

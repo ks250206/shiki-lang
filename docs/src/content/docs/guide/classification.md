@@ -33,3 +33,25 @@ fn main() effects { Console } {
 - `ml.cross_validate(x, y, 3, 42, 0.4, 40)` は 3 分割し、訓練部分だけで標準化と学習をやり直します。各点の検証時の予測を集め、確率 0.5 以上を 1 と判定します。独自モデルの分割には `ml.fold`、指標には `ml.scores` を使えます。
 
 正解率、適合率、再現率、F1 を返します。分母が 0 の指標は 0 と定義しています。例では符号を当てる単純な課題で、正解率と F1 は両方 1 です。
+
+## 複数の特徴量で学習する
+
+[重回帰と多クラス分類を試す](../../playground/?example=multivariate)か、`shiki run examples/multivariate.shiki` を実行します。出力は `Ok((2, [0, 1, 2]))` です。各行を 1 標本、各列を 1 特徴量として、訓練データから列別に平均と標準偏差を求めます。予測には元の尺度で値を渡します。
+
+```shiki
+import std.ml as ml
+fn example() -> Result[Int, String] {
+  let rows = [[-2.0, -1.0], [2.0, -1.0], [0.0, 2.0]]
+  let model = ml.fit_softmax(rows, [0, 1, 2], 3, 0.4, 20)?
+  ml.classify(model, [0.0, 4.0])
+}
+fn main() effects { Console } { println(example()) }
+```
+
+```text title="実行結果"
+Ok(2)
+```
+
+- `ml.fit_linear(rows, y, rate, steps)` は切片を含む重回帰を平均二乗誤差で学習します。`ml.predict_linear(model, row)` で予測します。
+- `ml.fit_softmax(rows, labels, classes, rate, steps)` は交差エントロピーを最小化します。0 からクラス数未満の整数をラベルに使い、全クラスを訓練に含めてください。`ml.probabilities` はクラス番号順の確率、`ml.classify` は最大確率のクラス番号を返します。同率なら最小の番号を選びます。
+- どちらも自動微分で勾配を求めます。学習率は有限の正数、反復回数は 1〜10,000 です。列数の不一致、定数列、非有限の値、微分の記録上限超過は `Err` です。学習率が大きすぎると収束しない場合があります。

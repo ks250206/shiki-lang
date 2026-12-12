@@ -71,6 +71,7 @@ fn supported_compiler(version: &str) -> bool {
                 | "1.13.0-dev"
                 | "1.14.0-dev"
                 | "1.15.0-dev"
+                | "1.16.0-dev"
         )
     {
         return true;
@@ -139,6 +140,116 @@ if(process.argv[2]==='run'){
  process.exitCode=wasi.start(instance);
 }
 "#;
+// Generated programs never inherit a Shiki project's Cargo manifest or
+// build scripts. Dependency access is opt-in and separate from compilation.
+fn runtime_project(dir: &Path) -> Fallible<Command> {
+    fs::write(
+        dir.join("Cargo.toml"),
+        include_bytes!("../runtime/Cargo.toml"),
+    )
+    .map_err(io)?;
+    fs::write(
+        dir.join("Cargo.lock"),
+        include_bytes!("../runtime/Cargo.lock"),
+    )
+    .map_err(io)?;
+    let mut cargo = Command::new("cargo");
+    cargo.current_dir(dir);
+    Ok(cargo)
+}
+
+pub fn fetch_runtime() -> Fallible<()> {
+    let dir = tempfile::tempdir().map_err(io)?;
+    fs::write(
+        dir.path().join("program.rs"),
+        include_bytes!("../runtime/program.rs"),
+    )
+    .map_err(io)?;
+    let out = runtime_project(dir.path())?
+        .args(["fetch", "--locked", "--target", HOST, "--target", WASI])
+        .output()
+        .map_err(io)?;
+    if !out.status.success() {
+        return Err(err(String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
+}
+
+fn compile_program(
+    checked: &Checked<'_>,
+    dir: &Path,
+    target: &str,
+    suffix: &str,
+) -> Fallible<std::path::PathBuf> {
+    let source = dir.join("program.rs");
+    let mut binary = dir.join("program").with_extension(suffix);
+    fs::write(&source, checked.lower()?).map_err(io)?;
+    let triple = if target == "wasm" { WASI } else { HOST };
+    let features = checked.runtime_features();
+    let mut compiler = if features.is_empty() {
+        let mut rustc = Command::new("rustc");
+        rustc.args([
+            "--edition=2024",
+            "-Cpanic=abort",
+            "-Cdebuginfo=0",
+            "-Cstrip=symbols",
+            "--target",
+            triple,
+        ]);
+        rustc.arg(&source).arg("-o").arg(&binary);
+        if target == "mir" {
+            rustc.arg("--emit=mir");
+        }
+        rustc
+    } else {
+        let mut cargo = runtime_project(dir)?;
+        let build = dir.join("build");
+        cargo
+            .args([
+                "rustc",
+                "--frozen",
+                "--target",
+                triple,
+                "--features",
+                &features.join(","),
+                "--target-dir",
+            ])
+            .arg(&build)
+            .arg("--");
+        if target == "mir" {
+            cargo.arg(format!("--emit=mir={}", binary.display()));
+        } else {
+            binary = build
+                .join(triple)
+                .join("debug")
+                .join("program")
+                .with_extension(suffix);
+        }
+        cargo
+    };
+    compiler
+        .arg("--remap-path-prefix")
+        .arg(format!("{}=/shiki", dir.display()));
+    if target == "wasm" {
+        compiler.arg("-Clink-arg=-zstack-size=16777216");
+    }
+    let result = compiler
+        .output()
+        .map_err(|e| err(format!("cannot start compiler for {target}: {e}")))?;
+    if !result.status.success() {
+        let detail = String::from_utf8_lossy(&result.stderr);
+        let hint = if features.is_empty() {
+            ""
+        } else {
+            " (offline build, use 'shiki runtime fetch' to prepare dependencies)"
+        };
+        return Err(err(format!(
+            "compilation failed for {target}{hint}: {detail}"
+        )));
+    }
+    Ok(binary)
+}
+
 pub fn compile(
     checked: &Checked<'_>,
     run: bool,
@@ -160,40 +271,7 @@ pub fn compile(
         }
     };
     let dir = tempfile::tempdir().map_err(io)?;
-    let source = dir.path().join("program.rs");
-    let binary = dir.path().join("program").with_extension(suffix);
-    fs::write(&source, checked.lower()?).map_err(io)?;
-    let mut rustc = Command::new("rustc");
-    rustc.args([
-        "--edition=2024",
-        "-Cpanic=abort",
-        "-Cdebuginfo=0",
-        "-Cstrip=symbols",
-    ]);
-    rustc
-        .arg("--remap-path-prefix")
-        .arg(format!("{}=/shiki", dir.path().display()));
-    rustc
-        .arg("--target")
-        .arg(if target == "wasm" { WASI } else { HOST });
-    if target == "wasm" {
-        rustc.arg("-Clink-arg=-zstack-size=16777216");
-    }
-    if target == "mir" {
-        rustc.arg("--emit=mir");
-    }
-    let result = rustc
-        .arg(source)
-        .arg("-o")
-        .arg(&binary)
-        .output()
-        .map_err(|e| err(format!("rustc unavailable: {e}")))?;
-    if !result.status.success() {
-        return Err(err(format!(
-            "rustc failed for {target}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        )));
-    }
+    let binary = compile_program(checked, dir.path(), target, suffix)?;
     if run || target == "wasm" {
         let mut runner = if target == "wasm" {
             let mut node = Command::new("node");

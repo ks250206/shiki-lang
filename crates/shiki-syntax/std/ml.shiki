@@ -208,3 +208,173 @@ pub fn cross_validate(x: Array[F64], y: Array[F64], k: Int, seed: Int, rate: F64
   }
   scores(y, predictions)
 }
+
+// Each row is one observation. Fit a scaler per training column, then
+// append a constant coordinate so the intercept is trained with the slopes.
+fn columns(rows: Array[Array[F64]]) -> Result[Array[Scaler], String] {
+  if rows.len() < 2 || rows[0].len() == 0 || rows.len() > 65536 {
+    return Err("expected at least two non-empty rows")
+  }
+  let width = rows[0].len()
+  if width > 65536 / rows.len() {
+    return Err("too many feature values")
+  }
+  for row in rows {
+    if row.len() != width {
+      return Err("ragged feature matrix")
+    }
+  }
+  let mut scales: Array[Scaler] = []
+  for j in 0..<width {
+    let col = rows.iter().map(fn(row: Array[F64]) { row[j] }).collect()
+    scales = scales.push(scaler(col)?)
+  }
+  Ok(scales)
+}
+
+fn features(scales: Array[Scaler], row: Array[F64]) -> Result[Array[F64], String] {
+  if row.len() != scales.len() {
+    return Err("feature count mismatch")
+  }
+  let mut x: Array[F64] = []
+  for j in 0..<row.len() {
+    let v = transform(scales[j], row[j])
+    if !v.is_finite() {
+      return Err("non-finite feature")
+    }
+    x = x.push(v)
+  }
+  Ok(x.push(1.0))
+}
+
+fn design(rows: Array[Array[F64]], scales: Array[Scaler]) -> Result[Array[Array[F64]], String] {
+  let mut out: Array[Array[F64]] = []
+  for row in rows { out = out.push(features(scales, row)?) }
+  Ok(out)
+}
+
+fn dot(x: Array[F64], weights: Array[F64], block: Int) -> F64 {
+  let start = block * x.len()
+  let mut s = 0.0
+  for j in 0..<x.len() { s += x[j] * weights[start + j] }
+  s
+}
+
+fn minimize(loss: fn(Array[F64]) -> F64, count: Int, rate: F64, steps: Int) -> Result[Array[F64], String] {
+  if !rate.is_finite() || rate <= 0.0 || steps < 1 || steps > 10000 || count > 65536 {
+    return Err("invalid optimization parameters")
+  }
+  let mut p = (0..<count).map(fn(i: Int) { 0.0 }).collect()
+  for step in 0..<steps {
+    let g = p.grad(loss)?
+    for j in 0..<count {
+      p[j] -= rate * g[j]
+      if !p[j].is_finite() {
+        return Err("non-finite weight")
+      }
+    }
+  }
+  Ok(p)
+}
+
+pub struct Regressor {
+  scales: Array[Scaler],
+  weights: Array[F64],
+}
+
+pub fn fit_linear(rows: Array[Array[F64]], y: Array[F64], rate: F64, steps: Int) -> Result[Regressor, String] {
+  if rows.len() != y.len() {
+    return Err("sample count mismatch")
+  }
+  let scales = columns(rows)?
+  let x = design(rows, scales)?
+  let loss = fn(w: Array[F64]) {
+    let mut total = 0.0
+    for i in 0..<x.len() {
+      let error = dot(x[i], w, 0) - y[i]
+      total += error * error
+    }
+    total / x.len().to_f64()
+  }
+  let w = minimize(loss, scales.len() + 1, rate, steps)?
+  Ok(Regressor { scales: scales, weights: w })
+}
+
+pub fn predict_linear(model: Regressor, row: Array[F64]) -> Result[F64, String] {
+  let y = dot(features(model.scales, row)?, model.weights, 0)
+  if !y.is_finite() {
+    return Err("non-finite prediction")
+  }
+  Ok(y)
+}
+
+pub struct Classifier {
+  scales: Array[Scaler],
+  weights: Array[F64],
+  pub classes: Int,
+}
+
+// Subtract the maximum before exponentiating. The common shift cancels
+// from the loss and probabilities, including when scores are tied.
+fn logits(x: Array[F64], w: Array[F64], classes: Int) -> Array[F64] {
+  let raw = (0..<classes).map(fn(k: Int) { dot(x, w, k) }).collect()
+  let mut high = raw[0]
+  for score in raw {
+    if score > high { high = score }
+  }
+  let shift = high.stop_gradient()
+  raw.iter().map(fn(v: F64) { v - shift }).collect()
+}
+
+fn normalizer(z: Array[F64]) -> F64 {
+  let mut total = 0.0
+  for t in z { total += t.exp() }
+  total
+}
+
+pub fn fit_softmax(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rate: F64, steps: Int) -> Result[Classifier, String] {
+  if rows.len() != labels.len() || classes < 2 || classes > rows.len() || classes > 65536 {
+    return Err("invalid class or sample count")
+  }
+  let mut seen = (0..<classes).map(fn(i: Int) { false }).collect()
+  for k in labels {
+    if k < 0 || k >= classes {
+      return Err("label outside class range")
+    }
+    seen[k] = true
+  }
+  if seen.iter().any(fn(present: Bool) { !present }) {
+    return Err("missing training class")
+  }
+  let scales = columns(rows)?
+  let x = design(rows, scales)?
+  let loss = fn(w: Array[F64]) {
+    let mut total = 0.0
+    for i in 0..<x.len() {
+      let z = logits(x[i], w, classes)
+      total += normalizer(z).ln() - z[labels[i]]
+    }
+    total / x.len().to_f64()
+  }
+  let w = minimize(loss, (scales.len() + 1) * classes, rate, steps)?
+  Ok(Classifier { scales: scales, weights: w, classes: classes })
+}
+
+pub fn probabilities(model: Classifier, row: Array[F64]) -> Result[Array[F64], String] {
+  let x = features(model.scales, row)?
+  let z = logits(x, model.weights, model.classes)
+  let sum = normalizer(z)
+  if !sum.is_finite() || sum <= 0.0 {
+    return Err("non-finite score")
+  }
+  Ok(z.iter().map(fn(v: F64) { v.exp() / sum }).collect())
+}
+
+pub fn classify(model: Classifier, row: Array[F64]) -> Result[Int, String] {
+  let scores = probabilities(model, row)?
+  let mut best = 0
+  for k in 1..<scores.len() {
+    if scores[k] > scores[best] { best = k }
+  }
+  Ok(best)
+}

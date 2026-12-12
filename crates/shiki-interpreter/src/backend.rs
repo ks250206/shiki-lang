@@ -28,15 +28,13 @@ struct Lower<'a> {
 }
 
 impl Checked<'_> {
+    /// Only these closed, compiler-selected runtime features need Cargo.
+    pub fn runtime_features(&self) -> Vec<&'static str> {
+        self.runtime.iter().copied().collect()
+    }
+
     /// Produce a standalone compilation unit with the versioned runtime ABI.
     pub fn lower(&self) -> Fallible<String> {
-        if let Some(span) = self.interpreter_only {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                span,
-                "this standard library operation requires the interpreter",
-            ));
-        }
         if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -58,7 +56,7 @@ impl Checked<'_> {
             ));
         }
         let mut out = String::from(
-            "#![allow(unused,unreachable_code,unused_parens)]\nextern crate self as shiki_syntax;\n",
+            "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
         );
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
@@ -72,6 +70,21 @@ impl Checked<'_> {
         }
         if !self.globals.codecs.is_empty() {
             writeln!(out, "mod codec {{\n{}\n}}", include_str!("codec.rs")).unwrap();
+        }
+        if !self.runtime.is_empty() {
+            out.push_str("mod standard { mod common {\n");
+            out.push_str(include_str!("standard/common.rs"));
+            out.push_str("} use common::*;\n");
+            for name in &self.runtime {
+                let body = match *name {
+                    "formats" => include_str!("standard/formats.rs"),
+                    "calendar" => include_str!("standard/calendar.rs"),
+                    "raster" => include_str!("standard/raster.rs"),
+                    _ => unreachable!(),
+                };
+                writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();
+            }
+            out.push_str("}\n");
         }
         out.push_str(include_str!("compiled.rs.in"));
         let mut funcs = String::new();
@@ -292,6 +305,11 @@ impl Lower<'_> {
                 let id = n.text.as_str();
                 if let Some(schema) = self.checked.globals.codecs.get(&n.span) {
                     let shape = schema.source();
+                    if crate::standard::is_format(id) {
+                        return format!(
+                            "must(standard::formats::convert(&{shape},{id:?},&{args}[0],{s:?}))"
+                        );
+                    }
                     return format!("must(({shape}).run({id:?},&{args}[0],{s:?}))");
                 }
                 match id {
@@ -299,6 +317,12 @@ impl Lower<'_> {
                         "finish(Engine(d).apply(&{}.clone(),{args},{s:?}))",
                         local(id)
                     ),
+                    _ if id.starts_with("Calendar.") => {
+                        format!("must(standard::calendar::call({id:?},&{args},{s:?}))")
+                    }
+                    _ if id.starts_with("Raster.") => {
+                        format!("must(standard::raster::call({id:?},&{args},{s:?}))")
+                    }
                     "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")

@@ -14,21 +14,30 @@ pub struct Message {
 }
 
 pub fn locale(tag: String) -> Result[Locale, String] {
-  if tag == "ja" || tag == "ja-JP" {
-    return Ok(Locale { tag: tag, language: "ja" })
-  }
-  if tag == "en" || tag == "en-US" || tag == "en-GB" {
-    return Ok(Locale { tag: tag, language: "en" })
+  for known in ["ja", "ja-JP", "en", "en-US", "en-GB", "de", "de-DE", "fr", "fr-FR", "es", "es-ES", "zh", "zh-CN", "ko", "ko-KR"] {
+    if known == tag {
+      return Ok(Locale { tag: tag, language: tag.split("-")[0] })
+    }
   }
   Err("unsupported locale")
 }
 
+fn singular(language: String, count: Int) -> Bool {
+  if language == "fr" && count == 0 {
+    return true
+  }
+  let has_one = language == "en" || language == "de" || language == "fr" || language == "es"
+  has_one && (count == 1 || count == -1)
+}
+
 pub fn translate(resources: Array[Message], loc: Locale, fallback: Locale, key: String, count: Int) -> Result[String, String] {
-  for tag in [loc.tag, loc.language, fallback.tag, fallback.language] {
+  let requested = locale(loc.tag)?
+  let backup = locale(fallback.tag)?
+  for tag in [requested.tag, requested.language, backup.tag, backup.language] {
     for row in resources {
       if row.key == key && row.tag == tag {
         let language = tag.split("-")[0]
-        if language == "en" && (count == 1 || count == -1) {
+        if singular(language, count) {
           return Ok(row.one)
         }
         return Ok(row.other)
@@ -40,16 +49,22 @@ pub fn translate(resources: Array[Message], loc: Locale, fallback: Locale, key: 
 
 pub fn number(loc: Locale, value: F64, decimals: Int) -> Result[String, String] {
   let known = locale(loc.tag)?
+  let lang = known.language
+  let comma = lang == "fr" || lang == "de" || lang == "es"
+  let group = if lang == "fr" { "\u{202f}" } else if comma { "." } else { "," }
+  let decimal = if comma { "," } else { "." }
   let parts = value.to_fixed(decimals).ok_or("invalid number or precision")?.split(".")
   let digits = parts[0]
+  let sign = if digits.starts_with("-") { 1 } else { 0 }
+  let grouped = lang != "es" || digits.len() - sign >= 5
   let mut output = ""
   for i in 0..<digits.len() {
-    if i > 0 && (i > 1 || !digits.starts_with("-")) && (digits.len() - i) % 3 == 0 {
-      output = output + ","
+    if grouped && i > sign && (digits.len() - i) % 3 == 0 {
+      output = output + group
     }
     output = output + digits.get(i).ok_or("digit missing")?.to_string()
   }
-  if parts.len() > 1 { output = output + "." + parts[1] }
+  if parts.len() > 1 { output = output + decimal + parts[1] }
   Ok(output)
 }
 
@@ -59,17 +74,27 @@ pub fn unit(loc: Locale, value: F64, decimals: Int, symbol: String) -> Result[St
 }
 
 pub fn currency(loc: Locale, value: F64, code: String) -> Result[String, String] {
-  if code != "JPY" && code != "USD" {
-    return Err("expected USD or JPY")
+  let known = locale(loc.tag)?
+  let symbol = match code {
+    "JPY" => "¥",
+    "USD" => "$",
+    "GBP" => "£",
+    "EUR" => "€",
+    "CNY" => "CN¥",
+    "KRW" => "₩",
+    _ => return Err("unsupported currency"),
   }
-  let digits = if code == "JPY" { 0 } else { 2 }
-  let prefix = if code == "JPY" { "¥" } else { "$" }
+  let digits = if code == "JPY" || code == "KRW" { 0 } else { 2 }
   let sign = if value < 0.0 { "-" } else { "" }
-  let n = number(loc, value.abs(), digits)?
-  Ok(sign + prefix + n)
+  let n = number(known, value.abs(), digits)?
+  if known.language == "fr" || known.language == "de" || known.language == "es" {
+    return Ok(sign + n + "\u{a0}" + symbol)
+  }
+  Ok(sign + symbol + n)
 }
 
 pub fn datetime(loc: Locale, instant: time.Timestamp, zone: String) -> Result[String, String] {
+  let known = locale(loc.tag)?
   let formatted = time.format(instant, zone)?
   let fields = formatted.split("T")
   let ymd = fields[0].split("-")
@@ -77,10 +102,16 @@ pub fn datetime(loc: Locale, instant: time.Timestamp, zone: String) -> Result[St
     return Err("unsupported calendar year")
   }
   let suffix = " " + fields[1]
-  if loc.language == "ja" {
+  if known.language == "ja" || known.language == "zh" {
     return Ok(ymd[0] + "年" + ymd[1] + "月" + ymd[2] + "日" + suffix)
   }
-  if loc.tag == "en-GB" {
+  if known.language == "ko" {
+    return Ok(ymd[0] + "년 " + ymd[1] + "월 " + ymd[2] + "일" + suffix)
+  }
+  if known.language == "de" {
+    return Ok(ymd[2] + "." + ymd[1] + "." + ymd[0] + suffix)
+  }
+  if known.tag == "en-GB" || known.language == "fr" || known.language == "es" {
     return Ok(ymd[2] + "/" + ymd[1] + "/" + ymd[0] + suffix)
   }
   Ok(ymd[1] + "/" + ymd[2] + "/" + ymd[0] + suffix)

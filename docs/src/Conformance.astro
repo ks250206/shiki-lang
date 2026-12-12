@@ -18,7 +18,7 @@ if (report && (report.status !== 'passed' || report.compatibility?.compatible !=
       <div><dt>各実行方式での照合</dt><dd>{report.oracle.valuesPerTarget} 件</dd></div>
       <div><dt>異常終了の検査</dt><dd>{report.oracle.trapChecks} 件</dd></div>
     </dl>
-    {report.gradients && <p>自動微分では各実行方式で関数値と偏微分を計 {report.gradients.valuesPerTarget} 件照合しました。
+    {report.gradients && <p>自動微分では各実行方式で関数値・偏微分・ヘッセ行列ベクトル積を計 {report.gradients.valuesPerTarget} 件照合しました。
       解析解との最大絶対誤差は <strong>{Math.max(...Object.values(report.gradients.maxAbsoluteError) as number[]).toExponential(2)}</strong>、
       許容値は {report.gradients.tolerance} です。</p>}
     {report.linearSystems && <p>連立方程式と最小二乗法は各実行方式で {report.linearSystems.valuesPerTarget} 個の係数を照合しました。

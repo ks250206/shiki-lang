@@ -34,6 +34,7 @@ pub const METHODS: &[&str] = &[
     "fold",
     "get",
     "grad",
+    "hvp",
     "ifft",
     "insert",
     "is_empty",
@@ -59,6 +60,7 @@ pub const METHODS: &[&str] = &[
     "reduce",
     "relu",
     "remove",
+    "second_derivative",
     "sin",
     "skip",
     "skip_while",
@@ -107,7 +109,14 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     }
     for element in [Ty::F64, Ty::Numeric(Numeric::Complex(None))] {
         let array = Array(Box::new(element));
-        for name in ["fft", "ifft", "grad", "value_and_grad", "coordinates"] {
+        for name in [
+            "fft",
+            "ifft",
+            "grad",
+            "hvp",
+            "value_and_grad",
+            "coordinates",
+        ] {
             if let Some(method) = signature(&array, name, |_| unreachable!()) {
                 api.insert(format!("{array}.{name}"), method.to_string());
             }
@@ -129,6 +138,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         let tensor = Ty::Numeric(Numeric::Tensor(dtype, vec![2, 3]));
         for name in [
             "grad",
+            "hvp",
             "value_and_grad",
             "stop_gradient",
             "add_bias",
@@ -202,18 +212,22 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Numeric(Numeric::Tensor(..)), "stop_gradient" | "tanh" | "relu") => {
             (vec![], ty.clone())
         }
-        (_, "grad" | "value_and_grad")
+        (_, "grad" | "value_and_grad" | "hvp") | (Ty::F64, "second_derivative")
             if matches!(ty, Ty::F64 | Ty::Numeric(Numeric::Tensor(..)))
                 || matches!(ty, Array(t) if **t == Ty::F64) =>
         {
             let loss = Function(vec![ty.clone()], Box::new(Ty::F64));
-            let result = if name == "grad" {
+            let result = if name != "value_and_grad" {
                 ty.clone()
             } else {
                 Ty::Named(shiki_syntax::TUPLE.into(), vec![Ty::F64, ty.clone()])
             };
             (
-                vec![loss],
+                if name == "hvp" {
+                    vec![loss, ty.clone()]
+                } else {
+                    vec![loss]
+                },
                 Ty::Result(Box::new(result), Box::new(Ty::String)),
             )
         }

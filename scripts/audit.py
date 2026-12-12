@@ -1,9 +1,10 @@
-"""Check the three lockfiles and record the scope of a successful scan."""
+"""Check all lockfiles and record the scope of a successful scan."""
 import hashlib
 import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,12 +25,24 @@ def lock(path, count, vulnerabilities):
             "sha256": hashlib.sha256((ROOT / path).read_bytes()).hexdigest()}
 
 
+def pins(path):
+    packages = tomllib.loads((ROOT / path).read_text(encoding="utf-8"))["package"]
+    return {(p["name"], p["version"], p["source"], p["checksum"])
+            for p in packages if "source" in p}
+
+
 def main():
     rust = scan(ROOT, "cargo", "audit", "--deny", "warnings")
     if rust["warnings"] or rust["settings"]["ignore"] or not rust["database"]["last-commit"]:
         raise ValueError("RustSec scan is incomplete or has warnings")
     files = {"Cargo.lock": lock("Cargo.lock", rust["lockfile"]["dependency-count"],
                                 rust["vulnerabilities"]["count"])}
+    # Generated programs use a frozen subset of the audited workspace.
+    runtime = "crates/shiki-cli/runtime/Cargo.lock"
+    subset = pins(runtime)
+    if not subset.issubset(pins("Cargo.lock")):
+        raise ValueError("Standalone runtime dependency outside audited workspace")
+    files[runtime] = lock(runtime, len(subset), 0)
     for directory in ("docs", "editors/vscode"):
         audit = scan(ROOT / directory, "npm", "audit", "--package-lock-only",
                      "--include=dev", "--audit-level=low")

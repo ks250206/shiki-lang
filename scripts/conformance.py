@@ -202,6 +202,24 @@ def gradients(cli, work):
             plus[j] += 1e-5
             minus[j] -= 1e-5
             numeric.append((f(*plus) - f(*minus)) / 2e-5)
+
+        # Also check H @ (2, -1, 1) using an analytic Hessian and the
+        # centered difference of an independently evaluated gradient.
+        lines.extend([f"  match [{a}, {b}, {c}].hvp(loss, [2.0,-1.0,1.0]) {{",
+                      "    Ok(row) => for v in row { println(v) },",
+                      "    Err(e) => println(e),", "  }"])
+        curvature = 2 - math.sin(a*b)
+        xx = b*b*curvature + math.exp(a)/b
+        xy = d + a*b*curvature - math.exp(a)/b**2
+        yy = a*a*curvature + 2*math.exp(a)/b**3
+        analytic.extend([2*xx - xy, 2*xy - yy, -1/c**2])
+
+        def g(h):
+            x, y, z = a + 2*h, b - h, c + h
+            t = 2*x*y + math.cos(x*y)
+            return y*t + math.exp(x)/y, x*t - math.exp(x)/y**2, 1/z
+
+        numeric.extend((u-v)/2e-6 for u, v in zip(g(1e-6), g(-1e-6)))
     source.write_text("\n".join(lines + ["}"]) + "\n", encoding="utf-8")
     tolerance, errors = 1e-11, {}
     for target in TARGETS:

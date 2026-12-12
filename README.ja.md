@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.16.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[1.17.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {
@@ -42,6 +42,9 @@ cargo install --locked --path crates/shiki-cli
 | [2層ネットワークを学習して再読込する](https://ks250206.github.io/shiki-lang/guide/neural/) | `examples/neural/main.shiki` |
 | [数値積分と常微分方程式](https://ks250206.github.io/shiki-lang/guide/numerics/) | `examples/numerics.shiki` |
 | [回帰と交差検証](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/classification.shiki` |
+| [2階微分とヘッセ行列ベクトル積](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/curvature.shiki` |
+| [重回帰と多クラス分類](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/multivariate.shiki` |
+| [画像・暦・形式変換の単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/) | `examples/portable.shiki` |
 | [型付きTOML・YAML変換](https://ks250206.github.io/shiki-lang/guide/formats/) | `examples/formats.shiki` |
 | [夏時間の重複を扱う](https://ks250206.github.io/shiki-lang/guide/daylight/) | `examples/daylight.shiki` |
 | [測定レポートの国際化](https://ks250206.github.io/shiki-lang/guide/localization/) | `examples/localization.shiki` |
@@ -83,14 +86,14 @@ cargo install --locked --path crates/shiki-cli
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `partial` | ローカル・ディレクトリレジストリ・版管理・固定・オフライン・SBOM | リモートレジストリの配布元を検証する |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `partial` | インタプリタの読み込み・検査・実行時間・関数別の時間と回数 | 時間とともにメモリ割り当ても計測する |
 | [総称データ型](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 構造体と列挙型の型引数・タプル・分解束縛 | 総称型へのimplを検査する |
-| [コード生成](crates/shiki-cli/tests/backends.rs) | `partial` | MIR・ホスト実行形式・WASI・Node.js・ABI 3・SHA-256 | 純粋な標準モジュールを3環境で実行する |
+| [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | 同期的で移植可能なプログラムのMIR・ホスト実行形式・WASI・ABI 3・SHA-256 | 純粋なモジュールを3環境で照合 |
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | 型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理 | 往復変換と壊れた入力の拒否を検査 |
 | [科学計算](crates/shiki-cli/tests/science.rs) | `partial` | SI単位付き実数と複素数・接頭辞・形状付きテンソル・行列積・縮約・CSV | BF16などの追加精度を検証する |
-| [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `partial` | F64・配列・形状固定テンソルの1階逆モード・勾配停止 | 2階微分と混合偏微分を検証する |
+| [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | F64・配列・形状固定テンソルの逆モード・ヘッセ行列ベクトル積・スカラーの2階微分 | 混合偏微分と方向微分を検査 |
 | [可視化](crates/shiki-cli/tests/plot.rs) | `partial` | 単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG | 対話表示の拡大と書き出しの検査を自動化する |
-| [画像処理](crates/shiki-cli/tests/images.rs) | `partial` | 上限付きPNG・JPEG・RGB8の切り抜き・リサイズ・灰色化・畳み込み・HWC・権限付きI/O | 純粋な画像処理を3環境で照合する |
-| [データ形式と日時](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | 型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・Clock・日英表示 | 変換と暦計算を3環境で照合する |
-| [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | 全結合層・最適化・補間・積分・常微分方程式・疎行列・単回帰・二値分類 | 複数特徴量と多クラスの学習を検査する |
+| [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
+| [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・7言語。時計の読み取りはホスト限定 | 変換・暦・タイムゾーンを3環境で照合 |
+| [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | 全結合層・最適化・補間・積分・常微分方程式・疎行列・重回帰・多クラス分類 | 未学習の点の予測・ラベル・確率の和を検査 |
 | [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPUのF32・F64連立方程式・列ピボット付きQR最小二乗・複数右辺 | 残差・ランク不足・形状エラーを検査 |
 | [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保持する基数2のFFTと逆変換・片側スペクトル・Hann窓 | 直接DFTとの照合と不正な長さの拒否を検査 |
 | [インピーダンス解析](crates/shiki-cli/tests/eis.rs) | `supported` | Nyquist・Bodeデータ・単一RCの推定・複素残差 | 合成スペクトルと不正入力を検査 |
@@ -101,7 +104,7 @@ cargo install --locked --path crates/shiki-cli
 | [AI連携](crates/shiki-interpreter/tests/ai.rs) | `partial` | ローカルチャット・整数のJSON Schemaと応答検査 | 整数以外の構造化応答も検査する |
 | [非同期処理](crates/shiki-interpreter/tests/async.rs) | `partial` | ホスト側のawait・ペア実行・期限・協調キャンセル | 3個以上のタスクのキャンセルを検証する |
 | [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `partial` | 引数・標準入出力・ファイル・通信・SQLite・プロセス・C・WITの権限 | 構造化したRPCとSQLの結果を検証する |
-| [計算カーネル](crates/shiki-cli/tests/science.rs) | `partial` | CPUのSSE2とスカラー・GPUのF32加減乗と行列積の順伝播と逆伝播 | 対応機器でF64精度を検査する |
+| [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPUのSSE2とスカラー・GPUの加減乗と行列積の順伝播と逆伝播。F64は対応機器のみ | F64精度と未対応演算の拒否を検査 |
 <!-- capabilities:end -->
 
 ## CLI とコード生成
@@ -116,6 +119,10 @@ shiki run examples/hello.shiki --target wasm
 shiki build examples/hello.shiki --target native -o hello
 shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
+
+TOML・YAML、暦、国際化、画像処理を単体ビルドするときは、先に `shiki runtime fetch` で固定された依存を取得してください。以降のビルドはオフラインで行います。`shiki run examples/portable.shiki --target wasm` で試せます。非同期関数、ファイル操作、時計の読み取りにはホストのインタプリタを使います。
+
+GPU 版は `cargo run --locked --features gpu -- run examples/curvature.shiki --target gpu` で試せます。F64 にはネイティブの wgpu で `SHADER_F64` に対応する機器が必要です。
 
 ## 検証とホスト連携
 

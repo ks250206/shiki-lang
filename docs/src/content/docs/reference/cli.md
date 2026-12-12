@@ -20,6 +20,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
+| `shiki runtime fetch` | [単体ビルド用に固定された依存を事前取得](../../guide/build/) |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |

@@ -58,6 +58,8 @@ fn differential_execution() {
     cases.push(root.join("examples/calibration/main.shiki"));
     cases.push(root.join("examples/autodiff/main.shiki"));
     cases.push(root.join("examples/tensor_grad.shiki"));
+    cases.push(root.join("examples/curvature.shiki"));
+    cases.push(root.join("examples/multivariate.shiki"));
     cases.push(root.join("examples/neural/main.shiki"));
     cases.push(root.join("examples/numerics.shiki"));
     cases.push(root.join("examples/classification.shiki"));
@@ -139,4 +141,50 @@ fn write_failure_keeps_imported_call_span() {
         assert_eq!(diag["span"]["file"], lib.to_str().unwrap());
         assert_eq!(diag["span"]["startByte"], source.find("println").unwrap());
     }
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn standalone_modules_match_without_host_access() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/portable.shiki");
+    for target in ["interpreter", "native", "wasm"] {
+        let result = cli(&["run", file, "--target", target]);
+        assert!(
+            result.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            result.stdout,
+            "Ok(2026年01月01日 09:00:00+09:00)\n".as_bytes()
+        );
+        assert!(result.stderr.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires Cargo"]
+fn missing_dependencies_give_an_offline_diagnostic() {
+    let empty = tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("CARGO_HOME", empty.path())
+        .args([
+            "run",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/formats.shiki"),
+            "--target",
+            "native",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let d: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-B002");
+    assert!(
+        d["message"]
+            .as_str()
+            .unwrap()
+            .contains("shiki runtime fetch")
+    );
 }

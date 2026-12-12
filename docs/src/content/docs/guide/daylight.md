@@ -49,4 +49,4 @@ Ok(3600000)
 
 `shiki run examples/clock.shiki` は `Clock.now_millis()` で UTC の現在時刻、`Clock.monotonic_nanos()` の差で処理時間を表示します。どちらも [await](../async/) と `effects { Async, Clock }` が必要です。単調時計の原点はプロセス内の最初の読み取りで、他のプロセスや保存した日時との比較には使えません。
 
-この例は CLI のインタプリタと Playground で動きます。単体の native・Wasm ファイルへのコンパイルには未対応です。
+この例は CLI と Playground のほか、[単体の native・Wasm](../build/) でも実行できます。時計の読み取りやファイル操作はホスト側のインタプリタで扱います。

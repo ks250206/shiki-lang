@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.16.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.17.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -50,6 +50,9 @@ The [roadmap](https://ks250206.github.io/shiki-lang/reference/roadmap/) tracks t
 | [Train and reload a two-layer network](https://ks250206.github.io/shiki-lang/guide/neural/) | `examples/neural/main.shiki` |
 | [Integrate functions and solve an ODE](https://ks250206.github.io/shiki-lang/guide/numerics/) | `examples/numerics.shiki` |
 | [Fit and cross-validate small models](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/classification.shiki` |
+| [Compute Hessian-vector products](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/curvature.shiki` |
+| [Fit multiple features and classes](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/multivariate.shiki` |
+| [Compile image, calendar and codec operations](https://ks250206.github.io/shiki-lang/guide/build/) | `examples/portable.shiki` |
 | [Adapt typed TOML and YAML](https://ks250206.github.io/shiki-lang/guide/formats/) | `examples/formats.shiki` |
 | [Resolve ambiguous local times](https://ks250206.github.io/shiki-lang/guide/daylight/) | `examples/daylight.shiki` |
 | [Localize a measurement report](https://ks250206.github.io/shiki-lang/guide/localization/) | `examples/localization.shiki` |
@@ -145,14 +148,14 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Packages](crates/shiki-cli/tests/distribution.rs) | `partial` | Native CLI scaffolding, path and directory registry dependencies, SemVer, locked/offline and CycloneDX SBOM | Verify remote registry provenance |
 | [Profiling](crates/shiki-cli/tests/distribution.rs) | `partial` | Interpreter load, check, run and per-function inclusive time and calls | Report allocations alongside timings |
 | [User-defined generic data types](crates/shiki-interpreter/tests/semantics.rs) | `partial` | Struct and enum type parameters with inferred constructors, tuple types, projections and pattern bindings | Type-check impls on generic types |
-| [Backends](crates/shiki-cli/tests/backends.rs) | `partial` | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records | Run pure standard modules on all three targets |
+| [Backends](crates/shiki-cli/tests/backends.rs) | `supported` | MIR, native host and validated wasm32-wasip1 for synchronous portable programs, ABI 3 and SHA-256 records | Compare pure modules on interpreter, native and Wasm |
 | [Data exchange](crates/shiki-interpreter/tests/codecs.rs) | `supported` | Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets | Round-trip valid data and reject malformed inputs |
 | [Science](crates/shiki-cli/tests/science.rs) | `partial` | Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV | Verify additional dtypes such as BF16 |
-| [Automatic differentiation](crates/shiki-interpreter/tests/autodiff.rs) | `partial` | First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math | Verify second derivatives and mixed partials |
+| [Automatic differentiation](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | Reverse gradients and Hessian-vector products for pure scalar losses on F64, arrays and fixed tensors | Check mixed partials and directional finite differences |
 | [Plotting](crates/shiki-cli/tests/plot.rs) | `partial` | Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export | Automate interactive zoom and export checks |
-| [Images](crates/shiki-cli/tests/images.rs) | `partial` | Bounded PNG/JPEG codecs, RGB8 crop, nearest-neighbor resize, grayscale, 3x3 convolution and HWC tensor inputs, policy-controlled byte I/O | Compare pure image operations across targets |
-| [Data and time](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | Typed TOML/YAML, pure codec adapters, RFC 3339 milliseconds, bundled IANA zones, Clock effect, Japanese and English localization in the interpreter | Compare codecs and civil time across targets |
-| [Scientific modules](crates/shiki-interpreter/tests/stdlib.rs) | `partial` | Pure Shiki modules std.nn (dense, dropout, SGD, Adam, checkpoints), std.numeric (interpolation, Simpson, RK4, minimization, CSR), std.ml (univariate regression, binary classification and validation) | Test multiple features and classes |
+| [Images](crates/shiki-cli/tests/backends.rs) | `supported` | Bounded RGB8 PNG/JPEG, crop, resize, gray, convolution and HWC on three targets. Byte I/O needs host policy | Compare PNG round trips, JPEG sizes and invalid input handling |
+| [Data and time](crates/shiki-cli/tests/backends.rs) | `supported` | Typed TOML/YAML, millisecond RFC 3339, IANA zones and seven languages. Clock reads require the host | Compare codecs, dates and zone conversion across targets |
+| [Scientific modules](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | Pure std.nn, std.numeric and std.ml, including multivariate linear regression and multiclass softmax | Check held-out predictions, labels and probability sums |
 | [Linear algebra](crates/shiki-interpreter/tests/linear.rs) | `supported` | Shape-checked F32/F64 dense square solves and full-column-rank least squares, vector or multiple right-hand sides, column-pivoted QR on CPU | Check residuals, rank deficiency and shape errors |
 | [Signal processing](crates/shiki-interpreter/tests/fft.rs) | `supported` | Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window | Compare with direct DFT and reject invalid lengths |
 | [EIS](crates/shiki-cli/tests/eis.rs) | `supported` | Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals | Check synthetic spectra and invalid inputs |
@@ -163,7 +166,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [AI](crates/shiki-interpreter/tests/ai.rs) | `partial` | Local chat completions with integer JSON Schema and independent output validation | Check structured schema types beyond integers |
 | [Async](crates/shiki-interpreter/tests/async.rs) | `partial` | Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter | Verify cancellation for larger task groups |
 | [Host](crates/shiki-interpreter/tests/async.rs) | `partial` | CLI arguments, opt-in stdin, stderr, directory-scoped UTF-8 file access and explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT | Validate structured RPC and SQL results |
-| [Kernels](crates/shiki-cli/tests/science.rs) | `partial` | SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply and forward/reverse matmul, seeded error reports | Check F64 precision on supported adapters |
+| [Kernels](crates/shiki-cli/tests/science.rs) | `supported` | SSE2 or scalar CPU, optional wgpu add/subtract/multiply and forward/reverse matmul in F32 and device-dependent F64 | Check F64 precision and reject unsupported operations |
 <!-- capabilities:end -->
 
 ## CLI
@@ -191,6 +194,8 @@ shiki build examples/hello.shiki --target mir -o hello.mir
 
 The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [Building and running](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
 
+For standalone TOML/YAML, calendar, localization and image operations, run `shiki runtime fetch` once to cache the pinned Cargo dependencies. Subsequent builds use Cargo in frozen mode. Try `shiki run examples/portable.shiki --target wasm`. Async functions, file access and clock reads still require the host interpreter.
+
 ## Proof kernel and finite models
 
 Run `shiki kernel examples/equality.shiki` to check natural-number equalities without Z3. Use `shiki model examples/workflow.json` to explore a finite graph. See [proofs and certificates](https://ks250206.github.io/shiki-lang/guide/kernel/), [Playground](https://ks250206.github.io/shiki-lang/playground/?example=kernel) and [ADR 0011](specification/0011-kernel.md) for the boundaries of these checks.
@@ -214,7 +219,7 @@ cargo run --locked --features gpu -- run examples/kernel.shiki --target gpu
 cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 ~~~
 
-The last two commands require a WebGPU adapter. The optional backend accelerates F32 tensor addition, subtraction, multiplication and [matrix products in both directions](specification/0025-tensor-grad.md). The comparison reports the device, seed and maximum absolute error against a scalar calculation. See [ADR 0008](specification/0008-science.md).
+The last two commands require a WebGPU adapter. With native wgpu, F64 requires an adapter offering `SHADER_F64`. An unsupported device returns `SHK-B001`. The optional backend accelerates F32 and supported F64 tensor addition, subtraction, multiplication and [matrix products in both directions](specification/0025-tensor-grad.md). The comparison reports the device, seed and maximum absolute error against a scalar calculation. See [ADR 0008](specification/0008-science.md).
 
 ## Reproducible packages and profiling
 
