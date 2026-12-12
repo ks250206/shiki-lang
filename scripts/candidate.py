@@ -152,7 +152,13 @@ def smoke(work, version, target):
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
     cli("check", "examples/text.shiki")
+    cli("check", "examples/hdf5.shiki")
+    cli("check", "examples/recursive-adt.shiki")
+    require(json.loads(cli("prove", "examples/proof-terms.shiki", "--profile", "strict",
+                           "--proof-terms", "--format", "json"))["status"] == "kernel_checked",
+            "linear proof-term check failed")
     for example, expected in [
+        ("gc", "(batch, 42)\n2\n(1, 0, 4, 2)\n"),
         ("bigfloat", "Ok(0)\nOk(1)\n"),
         ("timeseries", "[Some(0), Some(1), None, Some(4)]\n[Some(-1), None, None, Some(1)]\n"),
         ("resistance", "2.5 Ohm\n"),

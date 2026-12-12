@@ -794,6 +794,10 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | v1.34 | [ジェネレーターと後始末](specification/0048-generators.md) |
 | v1.35 | [コンパイル時評価と型付きマクロ](specification/0049-comptime.md) |
 | v1.36 | [多相エフェクトとハンドラー](specification/0050-effects.md) |
+| v1.37 | [循環参照の回収と FFI の固定](specification/0051-gc.md) |
+| v1.38 | [再帰データ型、線形証明項、Lean 4](specification/0052-proof-terms.md) |
+| v1.39 | [多倍長浮動小数点と丸め](specification/0053-bigfloat.md) |
+| v1.40 | [信号と時系列、HDF5](specification/0054-timeseries.md) |
 
 ## 15. 保留事項
 
