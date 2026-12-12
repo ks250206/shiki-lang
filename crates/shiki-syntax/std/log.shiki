@@ -1,0 +1,125 @@
+module std.log
+import std.serde
+
+pub enum Level {
+  Debug,
+  Info,
+  Warn,
+  Error,
+}
+
+pub struct Record {
+  pub level: Level,
+  pub target: String,
+  pub message: String,
+  pub fields: Array[(String, String)],
+}
+
+pub fn level_name(level: Level) -> String {
+  match level {
+    Debug => "DEBUG",
+    Info => "INFO",
+    Warn => "WARN",
+    Error => "ERROR",
+  }
+}
+
+pub fn level_rank(level: Level) -> Int {
+  match level {
+    Debug => 10,
+    Info => 20,
+    Warn => 30,
+    Error => 40,
+  }
+}
+
+pub fn parse_level(text: String) -> Result[Level, String] {
+  let key = text.trim().to_lower()
+  if key == "debug" { return Ok(Debug) }
+  if key == "info" { return Ok(Info) }
+  if key == "warn" || key == "warning" { return Ok(Warn) }
+  if key == "error" { return Ok(Error) }
+  Err("unknown log level: " + text)
+}
+
+pub fn should_log(level: Level, minimum: Level) -> Bool {
+  level_rank(level) >= level_rank(minimum)
+}
+
+pub fn record(level: Level, target: String, message: String, fields: Array[(String, String)]) -> Record {
+  Record { level: level, target: target, message: message, fields: fields }
+}
+
+fn escape_value(text: String) -> String {
+  let quoted = serde.stringify_json(serde.Text(text))
+  quoted.substring(1, quoted.len() - 1).unwrap()
+}
+
+pub fn format_text(rec: Record) -> String {
+  let mut line = "[" + level_name(rec.level) + "]"
+  if !rec.target.is_empty() {
+    line = line + " " + rec.target + ":"
+  }
+  line = line + " " + rec.message
+  for pair in rec.fields {
+    let val = if pair.1.contains(" ") || pair.1.contains("\"") || pair.1.contains("\n") {
+      "\"" + escape_value(pair.1) + "\""
+    } else {
+      pair.1
+    }
+    line = line + " " + pair.0 + "=" + val
+  }
+  line
+}
+
+pub fn format_json(rec: Record) -> String {
+  let mut parts: Array[String] = [
+    "\"level\":\"" + level_name(rec.level) + "\"",
+    "\"target\":\"" + escape_value(rec.target) + "\"",
+    "\"message\":\"" + escape_value(rec.message) + "\"",
+  ]
+  if !rec.fields.is_empty() {
+    let mut kv: Array[String] = []
+    for pair in rec.fields {
+      kv = kv.push("\"" + escape_value(pair.0) + "\":\"" + escape_value(pair.1) + "\"")
+    }
+    parts = parts.push("\"fields\":{" + kv.join(",") + "}")
+  }
+  "{" + parts.join(",") + "}"
+}
+
+pub fn emit_with(rec: Record, minimum: Level, sink: fn(String) -> Result[Unit, String] effects { | e }) -> Result[Unit, String] effects { | e } {
+  if should_log(rec.level, minimum) {
+    sink(format_text(rec))
+  } else {
+    Ok(())
+  }
+}
+
+pub fn emit(rec: Record, minimum: Level) effects { Console } {
+  if should_log(rec.level, minimum) {
+    println(format_text(rec))
+  }
+}
+
+pub fn emit_json(rec: Record, minimum: Level) effects { Console } {
+  if should_log(rec.level, minimum) {
+    println(format_json(rec))
+  }
+}
+
+pub fn debug(target: String, message: String) effects { Console } {
+  println(format_text(record(Debug, target, message, [])))
+}
+
+pub fn info(target: String, message: String) effects { Console } {
+  println(format_text(record(Info, target, message, [])))
+}
+
+pub fn warn(target: String, message: String) effects { Console } {
+  println(format_text(record(Warn, target, message, [])))
+}
+
+pub fn error(target: String, message: String) effects { Console } {
+  println(format_text(record(Error, target, message, [])))
+}

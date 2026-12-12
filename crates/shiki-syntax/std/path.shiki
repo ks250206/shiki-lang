@@ -1,0 +1,240 @@
+module std.path
+
+pub fn is_absolute(path: String) -> Bool {
+  path.starts_with("/")
+}
+
+pub fn components(path: String) -> Array[String] {
+  let mut out: Array[String] = []
+  for part in path.split("/") {
+    if !part.is_empty() && part != "." {
+      out = out.push(part)
+    }
+  }
+  out
+}
+
+pub fn normalize(path: String) -> String {
+  let absolute = is_absolute(path)
+  let mut stack: Array[String] = []
+  for part in path.split("/") {
+    if part.is_empty() || part == "." {
+      ()
+    } else if part == ".." {
+      if !stack.is_empty() && stack[stack.len() - 1] != ".." {
+        stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+      } else if !absolute {
+        stack = stack.push("..")
+      }
+    } else {
+      stack = stack.push(part)
+    }
+  }
+  let body = stack.join("/")
+  if absolute {
+    "/" + body
+  } else if body.is_empty() {
+    "."
+  } else {
+    body
+  }
+}
+
+pub fn join(base: String, segment: String) -> String {
+  if segment.is_empty() { return base }
+  if is_absolute(segment) { return segment }
+  if base.is_empty() { return segment }
+  if base.ends_with("/") { base + segment } else { base + "/" + segment }
+}
+
+pub fn join_all(parts: Array[String]) -> String {
+  let mut current = ""
+  for part in parts {
+    current = join(current, part)
+  }
+  current
+}
+
+fn trim_trailing_slashes(path: String) -> String {
+  let mut s = path
+  while s.len() > 1 && s.ends_with("/") {
+    s = s.substring(0, s.len() - 1).unwrap_or("")
+  }
+  s
+}
+
+pub fn file_name(path: String) -> Option[String] {
+  let trimmed = trim_trailing_slashes(path)
+  if trimmed.is_empty() || trimmed == "/" { return None }
+  let parts = trimmed.split("/")
+  let last = parts[parts.len() - 1]
+  if last.is_empty() || last == "." || last == ".." {
+    None
+  } else {
+    Some(last)
+  }
+}
+
+pub fn parent(path: String) -> Option[String] {
+  let trimmed = trim_trailing_slashes(path)
+  if trimmed.is_empty() || trimmed == "/" { return None }
+  let parts = trimmed.split("/")
+  if parts.len() <= 1 {
+    return Some("")
+  }
+  let prefix = parts.slice(0, parts.len() - 1).unwrap_or([]).join("/")
+  if prefix.is_empty() && is_absolute(trimmed) {
+    Some("/")
+  } else {
+    Some(prefix)
+  }
+}
+
+fn split_name_ext(name: String) -> (String, Option[String]) {
+  let parts = name.split(".")
+  if parts.len() <= 1 {
+    return (name, None)
+  }
+  // Hidden dotfile like ".gitignore" has no extension.
+  if parts.len() == 2 && parts[0].is_empty() {
+    return (name, None)
+  }
+  let ext = parts[parts.len() - 1]
+  if ext.is_empty() {
+    return (name, None)
+  }
+  let stem = parts.slice(0, parts.len() - 1).unwrap_or([]).join(".")
+  (stem, Some(ext))
+}
+
+pub fn extension(path: String) -> Option[String] {
+  match file_name(path) {
+    None => None,
+    Some(name) => split_name_ext(name).1,
+  }
+}
+
+pub fn stem(path: String) -> Option[String] {
+  match file_name(path) {
+    None => None,
+    Some(name) => Some(split_name_ext(name).0),
+  }
+}
+
+pub fn has_extension(path: String, ext: String) -> Bool {
+  let want = if ext.starts_with(".") { ext.substring(1, ext.len()).unwrap_or("") } else { ext }
+  match extension(path) {
+    Some(found) => found.to_lower() == want.to_lower(),
+    None => false,
+  }
+}
+
+pub fn with_file_name(path: String, name: String) -> Result[String, String] {
+  if name.is_empty() || name.contains("/") {
+    return Err("invalid file name")
+  }
+  match parent(path) {
+    None => Ok(name),
+    Some(dir) => Ok(if dir.is_empty() { name } else { join(dir, name) }),
+  }
+}
+
+pub fn with_extension(path: String, ext: String) -> Result[String, String] {
+  if ext.contains("/") { return Err("invalid extension") }
+  let clean = if ext.starts_with(".") { ext.substring(1, ext.len()).unwrap_or("") } else { ext }
+  match stem(path) {
+    None => Err("path has no file name"),
+    Some(base) => {
+      let next = if clean.is_empty() { base } else { base + "." + clean }
+      with_file_name(path, next)
+    }
+  }
+}
+
+pub fn strip_prefix(path: String, prefix: String) -> Option[String] {
+  let p = normalize(path)
+  let base = normalize(prefix)
+  if is_absolute(p) != is_absolute(base) { return None }
+  let pc = components(p)
+  let bc = components(base)
+  if bc.len() > pc.len() { return None }
+  for i in 0..<bc.len() {
+    if pc[i] != bc[i] { return None }
+  }
+  let rest = pc.slice(bc.len(), pc.len()).unwrap_or([]).join("/")
+  Some(if rest.is_empty() { "." } else { rest })
+}
+
+pub fn relative_to(path: String, base: String) -> Result[String, String] {
+  let p = normalize(path)
+  let b = normalize(base)
+  if is_absolute(p) != is_absolute(b) {
+    return Err("cannot compute relative path across absolute and relative roots")
+  }
+  let pc = components(p)
+  let bc = components(b)
+  let mut common = 0
+  while common < pc.len() && common < bc.len() && pc[common] == bc[common] {
+    common += 1
+  }
+  let mut out: Array[String] = []
+  for _ in common..<bc.len() {
+    out = out.push("..")
+  }
+  for i in common..<pc.len() {
+    out = out.push(pc[i])
+  }
+  if out.is_empty() { Ok(".") } else { Ok(out.join("/")) }
+}
+
+// Match a single path segment against a wildcard pattern supporting `*` and `?`.
+fn match_segment(pattern: Array[Char], text: Array[Char]) -> Bool {
+  let mut pi = 0
+  let mut ti = 0
+  let mut star_p = -1
+  let mut star_t = 0
+  while ti < text.len() {
+    if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+      pi += 1
+      ti += 1
+    } else if pi < pattern.len() && pattern[pi] == '*' {
+      star_p = pi
+      star_t = ti
+      pi += 1
+    } else if star_p >= 0 {
+      pi = star_p + 1
+      star_t += 1
+      ti = star_t
+    } else {
+      return false
+    }
+  }
+  while pi < pattern.len() && pattern[pi] == '*' {
+    pi += 1
+  }
+  pi == pattern.len()
+}
+
+fn match_parts(pats: Array[String], pi: Int, segs: Array[String], si: Int) -> Bool {
+  if pi == pats.len() && si == segs.len() { return true }
+  if pi == pats.len() { return false }
+  if pats[pi] == "**" {
+    if match_parts(pats, pi + 1, segs, si) { return true }
+    if si < segs.len() {
+      return match_parts(pats, pi, segs, si + 1)
+    }
+    return false
+  }
+  if si == segs.len() { return false }
+  if match_segment(pats[pi].chars().collect(), segs[si].chars().collect()) {
+    match_parts(pats, pi + 1, segs, si + 1)
+  } else {
+    false
+  }
+}
+
+pub fn matches_glob(pattern: String, path: String) -> Bool {
+  let pats = components(pattern)
+  let segs = components(normalize(path))
+  match_parts(pats, 0, segs, 0)
+}

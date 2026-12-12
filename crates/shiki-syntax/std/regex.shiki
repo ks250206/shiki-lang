@@ -1,5 +1,15 @@
 module std.regex
 
+pub struct Match {
+  pub text: String,
+  pub start: Int,
+  pub end: Int,
+}
+
+pub fn escape(literal: String) -> Result[String, String] {
+  Regex.escape(literal)
+}
+
 pub fn is_match(pattern: String, text: String) -> Result[Bool, String] {
   Regex.is_match(pattern, text)
 }
@@ -12,6 +22,26 @@ pub fn find_all(pattern: String, text: String) -> Result[Array[String], String] 
   Regex.find_all(pattern, text)
 }
 
+pub fn find_span(pattern: String, text: String) -> Result[Option[Match], String] {
+  match Regex.find_span(pattern, text)? {
+    Some(m) => Ok(Some(Match { text: m.0, start: m.1, end: m.2 })),
+    None => Ok(None),
+  }
+}
+
+pub fn find_all_spans(pattern: String, text: String) -> Result[Array[Match], String] {
+  let raw = Regex.find_all_spans(pattern, text)?
+  let mut out: Array[Match] = []
+  for m in raw {
+    out = out.push(Match { text: m.0, start: m.1, end: m.2 })
+  }
+  Ok(out)
+}
+
+pub fn replace(pattern: String, text: String, replacement: String) -> Result[String, String] {
+  Regex.replace(pattern, text, replacement)
+}
+
 pub fn replace_all(pattern: String, text: String, replacement: String) -> Result[String, String] {
   Regex.replace_all(pattern, text, replacement)
 }
@@ -22,6 +52,14 @@ pub fn capture(pattern: String, text: String, group: Int) -> Result[Option[Strin
 
 pub fn capture_named(pattern: String, text: String, name: String) -> Result[Option[String], String] {
   Regex.capture_named(pattern, text, name)
+}
+
+pub fn captures(pattern: String, text: String) -> Result[Option[Array[Option[String]]], String] {
+  Regex.captures(pattern, text)
+}
+
+pub fn captures_all(pattern: String, text: String) -> Result[Array[Array[Option[String]]], String] {
+  Regex.captures_all(pattern, text)
 }
 
 pub fn split(pattern: String, text: String) -> Result[Array[String], String] {

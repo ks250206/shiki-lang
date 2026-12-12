@@ -607,7 +607,9 @@ name = "shiki-program"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "crc32fast",
  "encoding_rs",
+ "flate2",
  "hex",
  "image",
  "jiff",

@@ -39,6 +39,16 @@ const descriptions = {
   signal: ['timeseries', '時刻と欠損値を扱う時系列、ピーク検出、Savitzky–Golay 平滑化・微分、ベースライン補正。'],
   time: ['daylight', '暦日、時刻と期間を扱います。地域の時刻は夏時間の切り替え時に候補が 0 件や 2 件になることがあります。'],
   uuid: ['standard', 'UUID と文字列・バイト列の変換。v4 はホストの乱数を使います。v7 では時刻と 10 バイトの乱数を呼び出し側が渡します。'],
+  math: ['numerics', '逆双曲線・数値安定関数、特殊関数（erf、gamma、beta、不完全ガンマ・ベータ）、整数論と等間隔数列。'],
+  path: ['files', 'POSIX 形式パスの結合・正規化・拡張子・親・相対パス計算とワイルドカード（*、?、**）照合。'],
+  compress: ['standard', 'サイズ上限付きの gzip、zlib、raw deflate 圧縮と展開。展開爆弾を防ぐ上限検査を備えます。'],
+  test: ['development', '等値・浮動小数点誤差・Option/Result 検証と、シード指定で再現できるプロパティテスト支援。'],
+  log: ['effects', 'ログレベル、テキストと JSON の構造化書式化、エフェクト多相な出力先差し替え。'],
+  graph: ['next/collections', '有向・無向グラフの BFS、DFS、最短路（Dijkstra）、トポロジカルソート、連結成分と最小全域木。'],
+  fs: ['files', '権限付き Fs 操作の標準ラッパーに加え、再帰探索、glob 検索、行一括読込とファイル複製を提供します。'],
+  net: ['reference/http', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
+  sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],
+  sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
 }
 
 export function catalog() {
@@ -47,7 +57,7 @@ export function catalog() {
     const key = name.slice(4)
     if (!descriptions[key]) throw new Error('Missing guide for ' + name)
     const [guide, description] = descriptions[key]
-    return {name, guide, description, imports, entries, file:key + '.shiki'}
+    return {name, guide: guide.includes('/') ? guide : 'guide/' + guide, description, imports, entries, file:key + '.shiki'}
   })
   const receivers = new Map()
   for (const [name, type] of Object.entries(edition.methods)) {

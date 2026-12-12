@@ -5,7 +5,7 @@ use jiff::{
     civil::{Date, DateTime},
     tz::{AmbiguousOffset, TimeZone},
 };
-use shiki_syntax::Span;
+use shiki_syntax::{Span, TUPLE};
 // Restrict the Temporal parser to the documented millisecond RFC 3339
 // profile. Never discard an offset, zone annotation or fractional digit.
 fn datetime(s: &str, instant: bool) -> Data<()> {
@@ -124,6 +124,33 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
                     .into_iter()
                     .map(|v| int(v.as_millisecond()))
                     .collect(),
+                span,
+            )
+            .map_err(|e| e.message)
+        }
+        "Calendar.parts" => {
+            let timestamp = Timestamp::from_millisecond(a[0].integer()).map_err(err)?;
+            let zone = text(&a[1]);
+            let z = if zone == "UTC" {
+                timestamp.to_zoned_datetime(TimeZone::UTC)
+            } else {
+                timestamp.in_tz(zone).map_err(err)?
+            };
+            if !(0..=9999).contains(&z.year()) {
+                return Err("outside RFC 3339 year range".into());
+            }
+            let millis = i64::from(z.millisecond());
+            V::variant(
+                TUPLE,
+                vec![
+                    int(i64::from(z.year())),
+                    int(i64::from(z.month())),
+                    int(i64::from(z.day())),
+                    int(i64::from(z.hour())),
+                    int(i64::from(z.minute())),
+                    int(i64::from(z.second())),
+                    int(millis),
+                ],
                 span,
             )
             .map_err(|e| e.message)

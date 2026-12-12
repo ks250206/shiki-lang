@@ -1,0 +1,47 @@
+module std.compress
+
+import std.bytes
+
+pub fn gzip_compress(data: Array[Int]) -> Result[Array[Int], String] {
+  Compress.gzip_compress(data)
+}
+
+pub fn gzip_decompress(data: Array[Int]) -> Result[Array[Int], String] {
+  Compress.gzip_decompress(data, 65536)
+}
+
+pub fn gzip_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] {
+  Compress.gzip_decompress(data, max_bytes)
+}
+
+pub fn zlib_compress(data: Array[Int]) -> Result[Array[Int], String] {
+  Compress.zlib_compress(data)
+}
+
+pub fn zlib_decompress(data: Array[Int]) -> Result[Array[Int], String] {
+  Compress.zlib_decompress(data, 65536)
+}
+
+pub fn zlib_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] {
+  Compress.zlib_decompress(data, max_bytes)
+}
+
+pub fn deflate_compress(data: Array[Int]) -> Result[Array[Int], String] {
+  Compress.deflate_compress(data)
+}
+
+pub fn deflate_decompress(data: Array[Int]) -> Result[Array[Int], String] {
+  Compress.deflate_decompress(data, 65536)
+}
+
+pub fn deflate_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] {
+  Compress.deflate_decompress(data, max_bytes)
+}
+
+pub fn gzip_text(text: String) -> Result[Array[Int], String] {
+  gzip_compress(bytes.utf8(text)?)
+}
+
+pub fn gunzip_text(data: Array[Int]) -> Result[String, String] {
+  bytes.from_utf8(gzip_decompress(data)?)
+}

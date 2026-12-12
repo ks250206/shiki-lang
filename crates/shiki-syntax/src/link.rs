@@ -43,6 +43,16 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.numeric" => Some(include_str!("../std/numeric.shiki")),
         "std.stats" => Some(include_str!("../std/stats.shiki")),
         "std.ml" => Some(include_str!("../std/ml.shiki")),
+        "std.math" => Some(include_str!("../std/math.shiki")),
+        "std.path" => Some(include_str!("../std/path.shiki")),
+        "std.compress" => Some(include_str!("../std/compress.shiki")),
+        "std.test" => Some(include_str!("../std/test.shiki")),
+        "std.log" => Some(include_str!("../std/log.shiki")),
+        "std.graph" => Some(include_str!("../std/graph.shiki")),
+        "std.fs" => Some(include_str!("../std/fs.shiki")),
+        "std.net" => Some(include_str!("../std/net.shiki")),
+        "std.sync" => Some(include_str!("../std/sync.shiki")),
+        "std.sql" => Some(include_str!("../std/sql.shiki")),
         _ => None,
     }
 }

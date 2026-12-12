@@ -1,9 +1,41 @@
 module std.hash
 
+import std.bytes
+
 pub fn sha256(data: Array[Int]) -> Result[String, String] {
   Hash.sha256(data)
 }
 
 pub fn sha512(data: Array[Int]) -> Result[String, String] {
   Hash.sha512(data)
+}
+
+pub fn sha256_bytes(data: Array[Int]) -> Result[Array[Int], String] {
+  Hash.sha256_bytes(data)
+}
+
+pub fn sha512_bytes(data: Array[Int]) -> Result[Array[Int], String] {
+  Hash.sha512_bytes(data)
+}
+
+pub fn sha256_text(text: String) -> Result[String, String] {
+  sha256(bytes.utf8(text)?)
+}
+
+pub fn sha512_text(text: String) -> Result[String, String] {
+  sha512(bytes.utf8(text)?)
+}
+
+pub fn crc32(data: Array[Int]) -> Result[Int, String] {
+  Hash.crc32(data)
+}
+
+// Non-cryptographic 32-bit FNV-1a hash (unsigned value in 0..2^32).
+pub fn fnv1a_32(data: Array[Int]) -> Result[Int, String] {
+  let mut h = 2166136261
+  for b in data {
+    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    h = ((h ^ b) * 16777619) & 4294967295
+  }
+  Ok(h)
 }

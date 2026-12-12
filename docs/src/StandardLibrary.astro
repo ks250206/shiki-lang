@@ -30,7 +30,7 @@ const source = 'https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-sy
           </summary>
           {group.file && <div class="usage">
             <code>import {group.name}</code>
-            <a href={import.meta.env.BASE_URL+'guide/'+group.guide+'/'}>使い方と例 →</a>
+            <a href={import.meta.env.BASE_URL+group.guide+'/'}>使い方と例 →</a>
             {Object.entries(group.imports).map(([alias, target]) => (
               <a href={'#'+key(String(target))}>{alias} = {target}</a>
             ))}

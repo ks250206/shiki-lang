@@ -1,0 +1,81 @@
+module std.sync
+
+pub async fn channel[T: Send](capacity: Int) -> Result[Channel[T], String] effects { Async } {
+  await Channel.new[T](capacity)
+}
+
+pub async fn send[T: Send](ch: Channel[T], value: T) -> Result[Unit, String] effects { Async } {
+  await Channel.send(ch, value)
+}
+
+pub async fn recv[T: Send](ch: Channel[T]) -> Result[Option[T], String] effects { Async } {
+  await Channel.recv(ch)
+}
+
+pub async fn close[T: Send](ch: Channel[T]) -> Result[Unit, String] effects { Async } {
+  await Channel.close(ch)
+}
+
+pub async fn select[T: Send](channels: Array[Channel[T]]) -> Result[(Int, Option[T]), String] effects { Async } {
+  await Channel.select[T](channels)
+}
+
+pub async fn mutex[T: Send](initial: T) -> Result[Mutex[T], String] effects { Async } {
+  await Mutex.new[T](initial)
+}
+
+pub async fn mutex_update[T: Send, R](m: Mutex[T], f: fn(T) -> (T, R)) -> Result[R, String] effects { Async } {
+  await Mutex.with(m, f)
+}
+
+pub async fn semaphore(permits: Int) -> Result[Semaphore, String] effects { Async } {
+  await Semaphore.new(permits)
+}
+
+pub async fn atomic_int(initial: Int) -> Result[Atomic[Int], String] effects { Async } {
+  await Atomic.new[Int](initial)
+}
+
+pub async fn atomic_bool(initial: Bool) -> Result[Atomic[Bool], String] effects { Async } {
+  await Atomic.new[Bool](initial)
+}
+
+pub async fn atomic_f64(initial: F64) -> Result[Atomic[F64], String] effects { Async } {
+  await Atomic.new[F64](initial)
+}
+
+pub async fn atomic_load_int(a: Atomic[Int]) -> Result[Int, String] effects { Async } {
+  await Atomic.load(a)
+}
+
+pub async fn atomic_store_int(a: Atomic[Int], value: Int) -> Result[Unit, String] effects { Async } {
+  await Atomic.store(a, value)
+}
+
+pub async fn atomic_add_int(a: Atomic[Int], delta: Int) -> Result[Int, String] effects { Async } {
+  await Atomic.fetch_add(a, delta)
+}
+
+pub async fn atomic_cas_int(a: Atomic[Int], current: Int, next: Int) -> Result[Bool, String] effects { Async } {
+  await Atomic.compare_exchange(a, current, next)
+}
+
+pub async fn atomic_load_bool(a: Atomic[Bool]) -> Result[Bool, String] effects { Async } {
+  await Atomic.load(a)
+}
+
+pub async fn atomic_store_bool(a: Atomic[Bool], value: Bool) -> Result[Unit, String] effects { Async } {
+  await Atomic.store(a, value)
+}
+
+pub async fn atomic_cas_bool(a: Atomic[Bool], current: Bool, next: Bool) -> Result[Bool, String] effects { Async } {
+  await Atomic.compare_exchange(a, current, next)
+}
+
+pub async fn atomic_load_f64(a: Atomic[F64]) -> Result[F64, String] effects { Async } {
+  await Atomic.load(a)
+}
+
+pub async fn atomic_store_f64(a: Atomic[F64], value: F64) -> Result[Unit, String] effects { Async } {
+  await Atomic.store(a, value)
+}

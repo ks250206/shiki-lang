@@ -1,0 +1,154 @@
+module std.test
+
+import std.random
+import std.math
+
+pub fn approx_eq(actual: F64, expected: F64, tol: F64) -> Bool {
+  math.approx_eq(actual, expected, tol).unwrap_or(false)
+}
+
+pub fn array_approx_eq(actual: Array[F64], expected: Array[F64], tol: F64) -> Bool {
+  if !tol.is_finite() || tol < 0.0 || actual.len() != expected.len() { return false }
+  for i in 0..<actual.len() {
+    if !approx_eq(actual[i], expected[i], tol) { return false }
+  }
+  true
+}
+
+pub fn assert_true(cond: Bool, message: String) -> Result[Unit, String] {
+  if cond { Ok(()) } else { Err("assertion failed: " + message) }
+}
+
+pub fn assert_false(cond: Bool, message: String) -> Result[Unit, String] {
+  if !cond { Ok(()) } else { Err("assertion failed: " + message) }
+}
+
+pub fn assert_eq_by[T](actual: T, expected: T, eq: fn(T, T) -> Bool) -> Result[Unit, String] {
+  if eq(actual, expected) {
+    Ok(())
+  } else {
+    Err("assertion failed: values are not equal")
+  }
+}
+
+pub fn assert_ne_by[T](actual: T, unexpected: T, eq: fn(T, T) -> Bool) -> Result[Unit, String] {
+  if !eq(actual, unexpected) {
+    Ok(())
+  } else {
+    Err("assertion failed: values are unexpectedly equal")
+  }
+}
+
+pub fn assert_eq_bool(actual: Bool, expected: Bool) -> Result[Unit, String] {
+  if actual == expected {
+    Ok(())
+  } else {
+    Err("expected " + expected.to_string() + ", got " + actual.to_string())
+  }
+}
+
+pub fn assert_eq_int(actual: Int, expected: Int) -> Result[Unit, String] {
+  if actual == expected {
+    Ok(())
+  } else {
+    Err("expected " + expected.to_string() + ", got " + actual.to_string())
+  }
+}
+
+pub fn assert_eq_str(actual: String, expected: String) -> Result[Unit, String] {
+  if actual == expected {
+    Ok(())
+  } else {
+    Err("expected \"" + expected + "\", got \"" + actual + "\"")
+  }
+}
+
+pub fn assert_approx(actual: F64, expected: F64, tol: F64) -> Result[Unit, String] {
+  if math.approx_eq(actual, expected, tol)? {
+    Ok(())
+  } else {
+    Err("expected " + expected.to_string() + " +/- " + tol.to_string() + ", got " + actual.to_string())
+  }
+}
+
+pub fn assert_rel_approx(actual: F64, expected: F64, rel_tol: F64, abs_tol: F64) -> Result[Unit, String] {
+  if math.is_close(actual, expected, rel_tol, abs_tol)? {
+    Ok(())
+  } else {
+    let bound = (rel_tol * actual.abs().max(expected.abs())).max(abs_tol)
+    Err("expected " + expected.to_string() + " within bound " + bound.to_string() + ", got " + actual.to_string())
+  }
+}
+
+pub fn assert_array_approx(actual: Array[F64], expected: Array[F64], tol: F64) -> Result[Unit, String] {
+  if !tol.is_finite() { return Err("non-finite tolerance") }
+  if tol < 0.0 { return Err("negative tolerance") }
+  if actual.len() != expected.len() {
+    return Err("array length mismatch: expected " + expected.len().to_string() + ", got " + actual.len().to_string())
+  }
+  for i in 0..<actual.len() {
+    if !approx_eq(actual[i], expected[i], tol) {
+      return Err("mismatch at index " + i.to_string() + ": expected " + expected[i].to_string() + ", got " + actual[i].to_string())
+    }
+  }
+  Ok(())
+}
+
+pub fn assert_ok[T, E](value: Result[T, E]) -> Result[T, String] {
+  match value {
+    Ok(v) => Ok(v),
+    Err(_) => Err("expected Ok, got Err"),
+  }
+}
+
+pub fn assert_err[T, E](value: Result[T, E]) -> Result[E, String] {
+  match value {
+    Ok(_) => Err("expected Err, got Ok"),
+    Err(e) => Ok(e),
+  }
+}
+
+pub fn assert_some[T](value: Option[T]) -> Result[T, String] {
+  match value {
+    Some(v) => Ok(v),
+    None => Err("expected Some, got None"),
+  }
+}
+
+pub fn assert_none[T](value: Option[T]) -> Result[Unit, String] {
+  match value {
+    Some(_) => Err("expected None, got Some"),
+    None => Ok(()),
+  }
+}
+
+pub fn assert_contains(haystack: String, needle: String) -> Result[Unit, String] {
+  if haystack.contains(needle) {
+    Ok(())
+  } else {
+    Err("expected \"" + haystack + "\" to contain \"" + needle + "\"")
+  }
+}
+
+// Deterministic property-based testing helpers built on std.random.
+pub fn for_all_ints(seed: Int, cases: Int, low: Int, high: Int, prop: fn(Int) -> Bool) -> Result[Unit, String] {
+  let samples = random.integers(seed, cases, low, high)?
+  for i in 0..<samples.len() {
+    if !prop(samples[i]) {
+      return Err("property failed at case " + i.to_string() + " with input " + samples[i].to_string())
+    }
+  }
+  Ok(())
+}
+
+pub fn for_all_floats(seed: Int, cases: Int, low: F64, high: F64, prop: fn(F64) -> Bool) -> Result[Unit, String] {
+  if !low.is_finite() || !high.is_finite() || low >= high { return Err("invalid float range") }
+  let samples = random.uniform(seed, cases)?
+  for i in 0..<samples.len() {
+    let x = math.lerp(low, high, samples[i])
+    if !prop(x) {
+      return Err("property failed at case " + i.to_string() + " with input " + x.to_string())
+    }
+  }
+  Ok(())
+}

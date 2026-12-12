@@ -4,6 +4,7 @@ mod binary;
 mod calendar;
 mod cnn;
 mod common;
+mod compress;
 #[cfg(not(target_family = "wasm"))]
 mod crypto;
 mod discrete;
@@ -70,6 +71,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Raster" => "raster",
         "Safetensors" => "safetensors",
         "Bytes" | "Hash" | "Uuid" => "binary",
+        "Compress" => "compress",
         "Regex" => "pattern",
         "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => "exact",
         _ => return None,
@@ -205,24 +207,61 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             vec![bytes(), bytes(), Int, Int, bytes(), F64, F64],
             floats(),
         ),
+        "Regex.escape" => (vec![Str], Str),
         "Regex.is_match" => (vec![Str, Str], Bool),
         "Regex.find" => (vec![Str, Str], Ty::Option(Box::new(Str))),
+        "Regex.find_span" => (
+            vec![Str, Str],
+            Ty::Option(Box::new(Ty::Named(TUPLE.into(), vec![Str, Int, Int]))),
+        ),
+        "Regex.find_all_spans" => (
+            vec![Str, Str],
+            Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Int, Int]))),
+        ),
+        "Regex.captures" => (
+            vec![Str, Str],
+            Ty::Option(Box::new(Array(Box::new(Ty::Option(Box::new(Str)))))),
+        ),
+        "Regex.captures_all" => (
+            vec![Str, Str],
+            Array(Box::new(Array(Box::new(Ty::Option(Box::new(Str)))))),
+        ),
         "Regex.capture" => (vec![Str, Str, Int], Ty::Option(Box::new(Str))),
         "Regex.capture_named" => (vec![Str, Str, Str], Ty::Option(Box::new(Str))),
         "Regex.split" | "Regex.find_all" => (vec![Str, Str], Array(Box::new(Str))),
-        "Regex.replace_all" => (vec![Str, Str, Str], Str),
-        "Bytes.utf8" | "Bytes.from_hex" | "Bytes.from_base64" | "Uuid.bytes" => {
-            (vec![Str], bytes())
-        }
+        "Regex.replace" | "Regex.replace_all" => (vec![Str, Str, Str], Str),
+        "Bytes.utf8"
+        | "Bytes.to_latin1"
+        | "Bytes.to_windows1252"
+        | "Bytes.to_shift_jis"
+        | "Bytes.from_hex"
+        | "Bytes.from_base64"
+        | "Bytes.from_base64url"
+        | "Uuid.bytes" => (vec![Str], bytes()),
         "Bytes.from_utf8"
         | "Bytes.from_latin1"
         | "Bytes.from_windows1252"
         | "Bytes.from_shift_jis"
         | "Bytes.hex"
         | "Bytes.base64"
+        | "Bytes.base64url"
         | "Hash.sha256"
         | "Hash.sha512"
         | "Uuid.from_bytes" => (vec![bytes()], Str),
+        "Bytes.f32_to_be" | "Bytes.f32_to_le" | "Bytes.f64_to_be" | "Bytes.f64_to_le" => {
+            (vec![F64], bytes())
+        }
+        "Bytes.f32_from_be" | "Bytes.f32_from_le" | "Bytes.f64_from_be" | "Bytes.f64_from_le" => {
+            (vec![bytes()], F64)
+        }
+        "Hash.sha256_bytes" | "Hash.sha512_bytes" => (vec![bytes()], bytes()),
+        "Hash.crc32" => (vec![bytes()], Int),
+        "Compress.gzip_compress" | "Compress.zlib_compress" | "Compress.deflate_compress" => {
+            (vec![bytes()], bytes())
+        }
+        "Compress.gzip_decompress" | "Compress.zlib_decompress" | "Compress.deflate_decompress" => {
+            (vec![bytes(), Int], bytes())
+        }
         "Uuid.v7" => (vec![Int, bytes()], Str),
         "Uuid.parse" | "BigInt.parse" | "Rational.parse" | "Decimal.parse" => (vec![Str], Str),
         "BigInt.add" | "BigInt.sub" | "BigInt.mul" | "BigInt.div" | "BigInt.rem"
@@ -247,6 +286,10 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Calendar.parse" => (vec![Str], Int),
         "Calendar.format" | "Calendar.format_millis" => (vec![Int, Str], Str),
         "Calendar.resolve" => (vec![Str, Str], Ty::Array(Box::new(Int))),
+        "Calendar.parts" => (
+            vec![Int, Str],
+            Ty::Named(TUPLE.into(), vec![Int, Int, Int, Int, Int, Int, Int]),
+        ),
         "Safetensors.save_cnn" => (vec![Str, floats()], bytes()),
         "Safetensors.load_cnn" => (vec![bytes()], Ty::Named(TUPLE.into(), vec![Str, floats()])),
         "Safetensors.load" => (
@@ -291,6 +334,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "inference" => inference::call(name, args, span),
         "webform" => webform::call(name, args, span),
         "binary" => binary::call(name, args, span),
+        "compress" => compress::call(name, args, span),
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),
         "safetensors" => safetensors::call(name, args, span),
