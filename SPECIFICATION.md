@@ -127,7 +127,7 @@ sep           = ";" | NEWLINE | "," ;
 
 EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
 
-v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。複数ファイルの名前解決、公開範囲、メソッド、`[T: Trait]` 制約は [ADR 0003](specification/0003-modules-traits-playground.md) に従う。開発版では `import` を宣言の前にまとめ、実行の起点となるファイルのディレクトリからパスを解決する。
+v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。複数ファイルの名前解決、公開範囲、メソッド、`[T: Trait]` 制約は [ADR 0003](specification/0003-modules-traits-playground.md) に従う。開発版では `import` を宣言の前にまとめ、単体ファイルの場合は実行の起点となるファイルのディレクトリからパスを解決する。パッケージ単位の解決は第12節による。
 
 ### 2.3 演算子（優先順位・高→低）
 
@@ -227,6 +227,8 @@ struct Point[T] {
 標準 Option と Result は prelude に入る（上記は概念定義）。Refinement 型の動的な値は、例えば `Positive.try_from(x)` が Result を返す。静的に条件を証明できるなら `Positive(x)` を許可する案とする。証明失敗と条件偽は別の診断。
 
 ### 3.3 コレクション
+
+v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを生成する。`insert` と `remove` は更新後の値を返す。キーは `Int`、`Bool`、`Char`、`String` に限定する。`for` は一度だけ評価した配列、集合、辞書のキー、イテレータを順に走査する。整数範囲 `a..<b` と `a..=b` は、それぞれ上端を除外、包含する `Iterator[Int]` である。詳細は [ADR 0004](specification/0004-collections-packages.md) に従う。
 
 Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械への脱糖を後期に提供。無限ストリームの collect は利用者が有限性を管理する。
 
@@ -650,6 +652,8 @@ marimo 風リアクティブ notebook と Lean InfoView 風の proof panel。セ
 Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を動かすことを目標とする。無限ループ・大量メモリ・外部通信を制限。エディタとコンパイラは同じバージョン。LSP/solver のブラウザ制約は UI に明記する。GitHub Pages 等で配布可能な静的構成を優先（公開設定・UI 技術スタックは未決定）。
 
 ## 12. パッケージと配布
+
+v0.2 開発版のネイティブ CLI は `shiki new`、`init`、`add <alias> --path <directory>`、`remove <alias>` とパッケージ単位の `check`、`run`、`test` を提供する。マニフェストの `[dependencies]` で `numbers = { path = "../numbers" }` のようにローカルパスを記述する。`import numbers` は依存先の `src/lib.shiki` を指す。各パッケージは自分の `src` と直接依存だけから import を解決する。下記のレジストリ等を含む設計は将来の目標である。
 
 Semantic Versioning、workspace、依存解決、lockfile、再現可能ビルド、内容 hash、署名・provenance を設計に含める。source package を基本にし、prebuilt native/Wasm artifact は target・ABI・compiler version・features を記録。registry は namespaced package name（owner/name を候補）。依存は registry/git/path、git は commit pin。build script/macro は既定無権限で実行し、外部 IO を要求する場合は manifest で宣言して明示承認。依存パッケージが要求する effect と capability の一覧を表示し、lock 更新で権限が増える場合は警告。
 

@@ -9,12 +9,27 @@ pub fn load(
     source: &str,
     mut read: impl FnMut(&str, usize) -> std::io::Result<String>,
 ) -> Fallible<Program> {
+    load_package(
+        source,
+        |_, path| (0, path.into()),
+        |_, path, id| read(path, id),
+    )
+}
+
+/// Resolve imports relative to the importing package before deduplicating
+/// modules. A package ID represents one canonical root. The entry has ID 0.
+pub fn load_package(
+    source: &str,
+    resolve: impl Fn(usize, &str) -> (usize, String),
+    mut read: impl FnMut(usize, &str, usize) -> std::io::Result<String>,
+) -> Fallible<Program> {
     let mut entry = parse(source)?;
     if entry.imports.is_empty() {
         return Ok(entry);
     }
     let mut loader = Loader {
         read: &mut read,
+        resolve: &resolve,
         active: HashSet::new(),
         exports: HashMap::new(),
         files: vec![],
@@ -23,7 +38,7 @@ pub fn load(
     if let Some(n) = &entry.module {
         loader.active.insert(n.clone());
     }
-    loader.visit(&mut entry, "@")?;
+    loader.visit(&mut entry, 0, "@")?;
     for dep in loader.files {
         entry.functions.extend(dep.functions);
         entry.structs.extend(dep.structs);
@@ -36,24 +51,36 @@ pub fn load(
 
 type Symbols = HashMap<String, bool>;
 
-struct Loader<'a, F> {
-    read: &'a mut F,
+type ReadModule<'a> = dyn FnMut(usize, &str, usize) -> std::io::Result<String> + 'a;
+
+struct Loader<'a> {
+    read: &'a mut ReadModule<'a>,
+    resolve: &'a dyn Fn(usize, &str) -> (usize, String),
     active: HashSet<String>,
     exports: HashMap<String, Symbols>,
     files: Vec<Program>,
     next_id: usize,
 }
-impl<F: FnMut(&str, usize) -> std::io::Result<String>> Loader<'_, F> {
-    fn visit(&mut self, p: &mut Program, path: &str) -> Fallible<()> {
+impl Loader<'_> {
+    fn visit(&mut self, p: &mut Program, package: usize, path: &str) -> Fallible<()> {
         let mut aliases = HashMap::new();
         for import in std::mem::take(&mut p.imports) {
-            let Import { path, alias } = import;
+            let Import {
+                path: requested,
+                alias,
+            } = import;
+            let (dependency, local) = (self.resolve)(package, &requested);
+            let path = if dependency == 0 {
+                local.clone()
+            } else {
+                format!("#{dependency}.{local}")
+            };
             if !self.exports.contains_key(&path) {
                 if !self.active.insert(path.clone()) {
                     return Err(Diagnostic::new(
                         "SHK-I003",
                         alias.span,
-                        format!("cyclic import of '{path}'"),
+                        format!("cyclic import of '{requested}'"),
                     ));
                 }
                 if self.active.len() > 64 {
@@ -65,22 +92,24 @@ impl<F: FnMut(&str, usize) -> std::io::Result<String>> Loader<'_, F> {
                 }
                 let id = self.next_id;
                 self.next_id += 1;
-                let source = (self.read)(&path, id).map_err(|e| {
+                let source = (self.read)(dependency, &local, id).map_err(|e| {
                     Diagnostic::new(
                         "SHK-I002",
                         alias.span,
-                        format!("cannot import '{path}': {e}"),
+                        format!("cannot import '{requested}': {e}"),
                     )
                 })?;
                 let mut dep = parser::parse_file(&source, id)?;
-                if dep.module.as_ref().is_some_and(|n| *n != path) {
+                if dep.module.as_ref().is_some_and(|n| *n != local) {
                     return Err(Diagnostic::new(
                         "SHK-I002",
                         alias.span,
-                        format!("module name does not match '{path}'"),
+                        format!("module name does not match '{local}'"),
                     ));
                 }
-                stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.visit(&mut dep, &path))?;
+                stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+                    self.visit(&mut dep, dependency, &path)
+                })?;
                 self.files.push(dep);
                 self.active.remove(&path);
             }
@@ -306,7 +335,9 @@ impl Scope<'_> {
             Lit(_) | Return(None) => {}
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
-                self.resolve(n, "value")?;
+                if !matches!(n.text.as_str(), "Map.new" | "Set.new") {
+                    self.resolve(n, "value")?;
+                }
                 for a in args {
                     self.expr(a)?;
                 }
@@ -350,6 +381,11 @@ impl Scope<'_> {
                 if let Some(n) = n {
                     self.expr(n)?;
                 }
+            }
+            For(pattern, items, body) => {
+                self.expr(items)?;
+                self.pattern(pattern)?;
+                self.expr(body)?;
             }
             Match(v, arms) => {
                 self.expr(v)?;

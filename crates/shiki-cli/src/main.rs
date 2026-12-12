@@ -1,8 +1,49 @@
 use serde_json::json;
 use shiki_syntax::{Diagnostic, Fallible, Span};
-use std::{env, fs, io, process::ExitCode};
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
-const HELP: &str = "Usage: shiki <check|run|test> <file.shiki> [--format json]
+#[cfg(not(target_family = "wasm"))]
+mod package;
+
+struct Package {
+    src: PathBuf,
+    deps: BTreeMap<String, usize>,
+}
+struct Project {
+    entry: PathBuf,
+    packages: Vec<Package>,
+}
+impl Project {
+    fn file(path: &str) -> Self {
+        let entry = PathBuf::from(path);
+        let src = entry.parent().unwrap_or(Path::new(".")).to_owned();
+        Self {
+            entry,
+            packages: vec![Package {
+                src,
+                deps: BTreeMap::new(),
+            }],
+        }
+    }
+    fn resolve(&self, from: usize, import: &str) -> (usize, String) {
+        let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
+        match self.packages[from].deps.get(prefix) {
+            Some(&dep) => (dep, module.into()),
+            None => (from, import.into()),
+        }
+    }
+}
+
+const HELP: &str = "Usage: shiki <check|run|test> [file.shiki|directory] [--format json]
+       shiki new <directory> [--lib]
+       shiki init [directory] [--lib]
+       shiki add <alias> --path <directory>
+       shiki remove <alias>
        shiki doctor [--format json]
        shiki --version";
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
@@ -23,6 +64,8 @@ fn main() -> ExitCode {
                 println!("shiki {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
+            #[cfg(not(target_family = "wasm"))]
+            "--lib" | "--path" => positional.push(arg),
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),
         }
@@ -40,34 +83,82 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let [cmd, path] = positional.as_slice() else {
+    let args = positional.iter().map(String::as_str).collect::<Vec<_>>();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let action = match args.as_slice() {
+            ["new", dir] | ["new", dir, "--lib"] if !dir.starts_with('-') => {
+                Some(package::scaffold(Path::new(dir), false, args.len() == 3))
+            }
+            ["init"] | ["init", "--lib"] => {
+                Some(package::scaffold(Path::new("."), true, args.len() == 2))
+            }
+            ["init", dir] | ["init", dir, "--lib"] if !dir.starts_with('-') => {
+                Some(package::scaffold(Path::new(dir), true, args.len() == 3))
+            }
+            ["add", alias, "--path", dir] if !dir.starts_with('-') => {
+                Some(package::edit(alias, Some(Path::new(dir))))
+            }
+            ["remove", alias] => Some(package::edit(alias, None)),
+            _ => None,
+        };
+        if let Some(result) = action {
+            return match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => package_error(e, json),
+            };
+        }
+    }
+    let [cmd @ ("check" | "run" | "test"), rest @ ..] = args.as_slice() else {
         return usage();
     };
-    if !matches!(cmd.as_str(), "run" | "check" | "test") {
-        return usage();
-    }
-    let mut sources = vec![(path.clone(), String::new())];
-    if let Err(d) = execute(cmd, &mut sources, json) {
-        let (path, source) = &sources[d.span.file];
-        if json {
-            eprintln!(
-                "{}",
-                json!({
-                    "schemaVersion":1,"code":d.code,"severity":"error","message":d.message,
-                    "span":{"file":path,"startByte":d.span.start,"endByte":d.span.end},
-                    "suggestedFixes":[]
-                })
-            );
-        } else {
-            let prefix = &source[..d.span.start];
-            let line =
-                prefix.lines().count() + usize::from(prefix.is_empty() || prefix.ends_with('\n'));
-            let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
-            eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
+    let project = match rest {
+        [file] if !file.starts_with('-') && !Path::new(file).is_dir() => Project::file(file),
+        #[cfg(not(target_family = "wasm"))]
+        [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
+            match package::open(rest.first().map(Path::new)) {
+                Ok(project) => project,
+                Err(e) => return package_error(e, json),
+            }
         }
-        return ExitCode::FAILURE;
+        _ => return usage(),
+    };
+    let mut sources = vec![(project.entry.display().to_string(), String::new())];
+    if let Err(d) = execute(cmd, &project, &mut sources, json) {
+        let (path, source) = &sources[d.span.file];
+        return report(path, source, d, json);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn package_error(e: package::Error, json: bool) -> ExitCode {
+    report(
+        &e.file.display().to_string(),
+        "",
+        Diagnostic::new("SHK-I004", Span::default(), e.message),
+        json,
+    )
+}
+
+fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
+    if json {
+        eprintln!(
+            "{}",
+            json!({
+                "schemaVersion":1,"code":d.code,"severity":"error","message":d.message,
+                "span":{"file":path,"startByte":d.span.start,"endByte":d.span.end},
+                "suggestedFixes":[]
+            })
+        );
+    } else {
+        let prefix = &source[..d.span.start];
+        let line =
+            prefix.lines().count() + usize::from(prefix.is_empty() || prefix.ends_with('\n'));
+        let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+        eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
+    }
+    ExitCode::FAILURE
 }
 
 fn usage() -> ExitCode {
@@ -75,18 +166,28 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-fn execute(cmd: &str, sources: &mut Vec<(String, String)>, json: bool) -> Fallible<()> {
-    let entry = std::path::PathBuf::from(&sources[0].0);
-    let root = entry.parent().unwrap_or(std::path::Path::new("."));
-    let source = fs::read_to_string(&entry)
+fn execute(
+    cmd: &str,
+    project: &Project,
+    sources: &mut Vec<(String, String)>,
+    json: bool,
+) -> Fallible<()> {
+    let source = fs::read_to_string(&project.entry)
         .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
-    let result = shiki_syntax::load(&source, |module, id| {
-        let path = root.join(module.replace('.', "/")).with_extension("shiki");
-        let content = fs::read_to_string(&path)?;
-        debug_assert_eq!(id, sources.len());
-        sources.push((path.display().to_string(), content.clone()));
-        Ok(content)
-    });
+    let result = shiki_syntax::load_package(
+        &source,
+        |from, name| project.resolve(from, name),
+        |package, module, id| {
+            let path = project.packages[package]
+                .src
+                .join(module.replace('.', "/"))
+                .with_extension("shiki");
+            let content = fs::read_to_string(&path)?;
+            debug_assert_eq!(id, sources.len());
+            sources.push((path.display().to_string(), content.clone()));
+            Ok(content)
+        },
+    );
     sources[0].1 = source;
     let program = result?;
     let checked = shiki_interpreter::check(&program)?;

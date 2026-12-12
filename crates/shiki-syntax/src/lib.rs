@@ -2,7 +2,7 @@
 mod lexer;
 mod link;
 mod parser;
-pub use link::load;
+pub use link::{load, load_package};
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::parse;
@@ -211,6 +211,7 @@ pub enum ExprKind {
     Block(Vec<Statement>, Option<Box<Expr>>),
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     While(Box<Expr>, Box<Expr>),
+    For(Pattern, Box<Expr>, Box<Expr>),
     Match(Box<Expr>, Vec<Arm>),
     Try(Box<Expr>),
     Return(Option<Box<Expr>>),

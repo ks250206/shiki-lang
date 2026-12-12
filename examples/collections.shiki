@@ -1,0 +1,20 @@
+fn main() effects { Console } {
+  let mut counts: Map[String, Int] = Map.new()
+  let mut colors: Set[String] = Set.new()
+  for color in ["赤", "青", "赤"] {
+    let n = match counts.get(color) {
+      Some(value) => value,
+      None => 0,
+    }
+    counts = counts.insert(color, n + 1)
+    colors = colors.insert(color)
+  }
+  println(counts.get("赤"))
+  println(colors.len())
+
+  let mut total = 0
+  for i in 1..<6 {
+    total += i
+  }
+  println(total)
+}

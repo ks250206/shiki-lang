@@ -16,6 +16,8 @@ pub enum Ty {
     Named(String),
     Param(String),
     Array(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
     Iterator(Box<Ty>),
     Function(Vec<Ty>, Box<Ty>),
     Option(Box<Ty>),
@@ -27,6 +29,8 @@ impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Named(n) | Self::Param(n) => f.write_str(&display_name(n)),
+            Self::Map(k, v) => write!(f, "Map[{k}, {v}]"),
+            Self::Set(t) => write!(f, "Set[{t}]"),
             Self::Array(t) => write!(f, "Array[{t}]"),
             Self::Iterator(t) => write!(f, "Iterator[{t}]"),
             Self::Function(params, result) => {
@@ -58,6 +62,17 @@ impl Ty {
             Literal::String(_) => Self::String,
         }
     }
+    pub fn check_key(&self, span: Span) -> Fallible<()> {
+        if matches!(self, Self::Int | Self::Bool | Self::Char | Self::String) {
+            Ok(())
+        } else {
+            Err(Diagnostic::new(
+                "SHK-T008",
+                span,
+                format!("expected Int, Bool, Char or String as collection key, found {self}"),
+            ))
+        }
+    }
     pub fn numeric(&self) -> bool {
         matches!(self, Self::Int | Self::F64)
     }
@@ -66,6 +81,8 @@ impl Ty {
     fn substitute(&self, replace: &impl Fn(&Ty) -> Option<Ty>) -> Ty {
         let sub = |t: &Ty| t.substitute(replace);
         match self {
+            Self::Map(k, v) => Self::Map(Box::new(sub(k)), Box::new(sub(v))),
+            Self::Set(t) => Self::Set(Box::new(sub(t))),
             Self::Array(t) => Self::Array(Box::new(sub(t))),
             Self::Iterator(t) => Self::Iterator(Box::new(sub(t))),
             Self::Option(t) => Self::Option(Box::new(sub(t))),
@@ -79,9 +96,9 @@ impl Ty {
     fn any_var(&self, pred: impl Fn(usize) -> bool + Copy) -> bool {
         match self {
             Self::Var(i) => pred(*i),
-            Self::Option(t) | Self::Array(t) | Self::Iterator(t) => t.any_var(pred),
+            Self::Set(t) | Self::Option(t) | Self::Array(t) | Self::Iterator(t) => t.any_var(pred),
             Self::Function(p, r) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
-            Self::Result(t, e) => t.any_var(pred) || e.any_var(pred),
+            Self::Result(t, e) | Self::Map(t, e) => t.any_var(pred) || e.any_var(pred),
             _ => false,
         }
     }
@@ -120,6 +137,7 @@ impl Inference {
                 Ok(())
             }
             (Ty::Option(a), Ty::Option(b))
+            | (Ty::Set(a), Ty::Set(b))
             | (Ty::Array(a), Ty::Array(b))
             | (Ty::Iterator(a), Ty::Iterator(b)) => self.unify(a, b, span),
             (Ty::Function(a, r), Ty::Function(b, s)) if a.len() == b.len() => {
@@ -128,7 +146,7 @@ impl Inference {
                 }
                 self.unify(r, s, span)
             }
-            (Ty::Result(a, e), Ty::Result(b, f)) => {
+            (Ty::Result(a, e), Ty::Result(b, f)) | (Ty::Map(a, e), Ty::Map(b, f)) => {
                 self.unify(a, b, span)?;
                 self.unify(e, f, span)
             }
@@ -215,7 +233,7 @@ impl<'a> Globals<'a> {
         let mut g = Self::default();
         let prelude_types = [
             "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result",
-            "Array", "Iterator",
+            "Array", "Iterator", "Map", "Set",
         ];
         g.names.extend(prelude_types.map(String::from));
         let prelude_values = ["Some", "None", "Ok", "Err", "println", "print"];
@@ -368,9 +386,19 @@ impl<'a> Globals<'a> {
         Ok(match (name.as_str(), args.as_slice()) {
             ("Option", [t]) => Ty::Option(Box::new(resolve(t)?)),
             ("Result", [t, e]) => Ty::Result(Box::new(resolve(t)?), Box::new(resolve(e)?)),
+            ("Map", [k, v]) => {
+                let key = resolve(k)?;
+                key.check_key(span)?;
+                Ty::Map(Box::new(key), Box::new(resolve(v)?))
+            }
+            ("Set", [t]) => {
+                let key = resolve(t)?;
+                key.check_key(span)?;
+                Ty::Set(Box::new(key))
+            }
             ("Array", [t]) => Ty::Array(Box::new(resolve(t)?)),
             ("Iterator", [t]) => Ty::Iterator(Box::new(resolve(t)?)),
-            ("Option" | "Result" | "Array" | "Iterator", _) | (_, [_, ..]) => {
+            ("Option" | "Result" | "Array" | "Iterator" | "Map" | "Set", _) | (_, [_, ..]) => {
                 return Err(Diagnostic::new(
                     "SHK-T002",
                     span,
@@ -462,7 +490,7 @@ impl Globals<'_> {
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Param(_) | Ty::Iterator(_) | Ty::Function(_, _) => false,
-            Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
+            Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
             Ty::Named(n) if seen.insert(n.clone()) => {
                 if let Some(fields) = self.records.get(n) {

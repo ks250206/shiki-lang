@@ -72,6 +72,7 @@ fn examples() {
         ("hello", "Hello, Shiki!\n"),
         ("modules/main", "25\n"),
         ("traits", "42\n"),
+        ("collections", "Some(2)\n2\n15\n"),
         ("map", "[2, 4, 6]\n[false, true, true]\n45\n"),
         ("tree", "8\n"),
         ("factorial", "3628800\n"),

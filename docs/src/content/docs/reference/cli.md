@@ -10,6 +10,11 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |
+| `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](/next/packages/) |
+| `shiki init` | 現在のディレクトリを初期化 |
+| `shiki add numbers --path ../numbers` | ローカル依存を登録 |
+| `shiki remove numbers` | ローカル依存の登録を削除 |
+| `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki doctor` | 組み込まれた対応機能の一覧を表示 |
 | `shiki --version` | 処理系のバージョンを表示 |
 | `shiki --help` | コマンドの使い方を表示 |
@@ -27,6 +32,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-N001` / `SHK-N002` | 未定義の名前、同名の宣言 |
 | `SHK-N004` | 名前、フィールド、メソッドの公開範囲 |
 | `SHK-I002` / `SHK-I003` | モジュール名とパスの対応、循環や深すぎる読み込み |
+| `SHK-I004` | `shiki.toml` の記述、依存パスと循環 |
 | `SHK-T001` | 引数や戻り値の型、末尾のセミコロン |
 | `SHK-T002` | 引数の数、フィールドの不足 |
 | `SHK-T003` | 型推論に必要な注釈。例えば `let x: Option[Int] = None` |
@@ -34,6 +40,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-T005` | `?` の内側と外側の型、契約内の制御移動 |
 | `SHK-T006` | クロージャが捕捉する可変変数 |
 | `SHK-T007` | トレイトの制約、メソッドの不足や型の違い |
+| `SHK-T008` | 辞書のキー、集合の要素の型 |
 | `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |
 | `SHK-E001` | `Console` 宣言と呼び出し元 |
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |

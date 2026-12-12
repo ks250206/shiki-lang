@@ -3,7 +3,7 @@ import { EditorView, keymap, lineNumbers, highlightActiveLine } from '@codemirro
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { bracketMatching, StreamLanguage } from '@codemirror/language'
 import { oneDark } from '@codemirror/theme-one-dark'
-import Worker from './playground.worker.js?worker'
+import Worker from './playground.worker.js?worker&inline'
 
 const language = StreamLanguage.define({
   startState: () => ({comment: 0}),
@@ -19,7 +19,7 @@ const language = StreamLanguage.define({
     if (stream.eatSpace()) return null
     if (stream.match('//')) { stream.skipToEnd(); return 'comment' }
     if (stream.match(/^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)/)) return 'string'
-    if (stream.match(/^(?:fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|effects|assert|requires|ensures)\b/)) return 'keyword'
+    if (stream.match(/^(?:fn|if|else|return|while|match|let|mut|struct|enum|module|pub|import|as|trait|impl|for|in|effects|assert|requires|ensures)\b/)) return 'keyword'
     if (stream.match(/^(?:true|false|result|self)\b|^@test/)) return 'atom'
     if (stream.match(/^\d[\d_]*(?:\.\d+)?/)) return 'number'
     if (stream.match(/^[\p{ID_Start}_][\p{ID_Continue}]*/u)) {
@@ -65,7 +65,7 @@ function resetOutput() {
 
 function makeState(name, doc) {
   return EditorState.create({doc, extensions: [
-    lineNumbers(), history(), highlightActiveLine(), bracketMatching(), language, oneDark,
+    EditorView.lineWrapping, lineNumbers(), history(), highlightActiveLine(), bracketMatching(), language, oneDark,
     EditorView.contentAttributes.of({'aria-label': name + ' を編集'}),
     keymap.of([
       {key: 'Mod-Enter', run: () => { start('run'); return true }},

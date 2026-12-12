@@ -38,6 +38,7 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
             closures: vec![],
             captures: &mut captures,
             comparisons: vec![],
+            keys: vec![],
             console: f.console,
             contract: true,
             locals: vec![HashMap::new()],
@@ -81,6 +82,12 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
                 ));
             }
         }
+        for (span, key) in checker.keys {
+            let key = checker.inf.resolve(&key);
+            if !key.ambiguous() {
+                key.check_key(span)?;
+            }
+        }
         for (span, ty) in checker.comparisons {
             let ty = checker.inf.resolve(&ty);
             if !globals.equatable(&ty, &mut HashSet::new()) {
@@ -115,6 +122,7 @@ struct Checker<'a> {
     closures: Vec<(Span, usize)>,
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
+    keys: Vec<(Span, Ty)>,
     console: bool,
     contract: bool,
     locals: Vec<HashMap<String, (Ty, bool)>>,
@@ -265,6 +273,16 @@ impl Checker<'_> {
         if let Some((ty, _)) = self.lookup(name)? {
             return self.apply(name, ty, args);
         }
+        if matches!(name.text.as_str(), "Map.new" | "Set.new") {
+            arity(name, 0, args.len())?;
+            let key = self.inf.fresh();
+            self.keys.push((name.span, key.clone()));
+            return Ok(if name.text == "Map.new" {
+                Ty::Map(Box::new(key), Box::new(self.inf.fresh()))
+            } else {
+                Ty::Set(Box::new(key))
+            });
+        }
         let print = matches!(name.text.as_str(), "print" | "println");
         let sig = self.globals.functions.get(&name.text);
         if (print || sig.is_some_and(|s| s.function.console)) && (!self.console || self.contract) {
@@ -316,7 +334,7 @@ impl Checker<'_> {
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
-        use Ty::{Array, Bool, Function, Int, Iterator};
+        use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
         let ty = self.expr(base)?;
         let method = match &ty {
             Ty::Named(record) => {
@@ -361,7 +379,13 @@ impl Checker<'_> {
             return self.apply(name, self.field_type(record, name)?, args);
         }
         let (params, result) = match (&ty, name.text.as_str()) {
-            (Array(_), "len") => (vec![], Int),
+            (Array(_) | Map(..) | Set(_), "len") => (vec![], Int),
+            (Map(k, v), "insert") => (vec![*k.clone(), *v.clone()], ty.clone()),
+            (Map(k, _), "remove") | (Set(k), "remove" | "insert") => (vec![*k.clone()], ty.clone()),
+            (Map(k, _), "contains_key") | (Set(k), "contains") => (vec![*k.clone()], Bool),
+            (Map(k, v), "get") => (vec![*k.clone()], Ty::Option(v.clone())),
+            (Map(k, _), "keys") | (Set(k), "iter") => (vec![], Iterator(k.clone())),
+            (Map(_, v), "values") => (vec![], Iterator(v.clone())),
             (Array(t), "get") => (vec![Int], Ty::Option(t.clone())),
             (Array(t), "iter") => (vec![], Iterator(t.clone())),
             (Iterator(t), "collect") => (vec![], Array(t.clone())),
@@ -457,6 +481,7 @@ impl Checker<'_> {
             "<" | "<=" | ">" | ">=" if ty.numeric() || matches!(ty, Ty::Char | Ty::String) => {
                 Ty::Bool
             }
+            "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => Ty::Int,
             "+" | "-" | "*" | "/" | "%" if ty.numeric() => ty,
             _ => return Err(invalid(left.span, op, &ty)),
@@ -596,6 +621,24 @@ impl Checker<'_> {
                     Ty::Never
                 } else {
                     result
+                }
+            }
+            For(pattern, items, body) => {
+                let source = self.expr(items)?;
+                let element = match &source {
+                    Ty::Array(t) | Ty::Iterator(t) | Ty::Set(t) | Ty::Map(t, _) => t.as_ref(),
+                    Ty::Never => &Ty::Never,
+                    _ => return Err(invalid(items.span, "for", &source)),
+                };
+                self.locals.push(HashMap::new());
+                self.pattern(pattern, element, &mut HashSet::new())?;
+                coverage::irrefutable(self.globals, pattern)?;
+                self.expect(body, &Ty::Unit)?;
+                self.locals.pop();
+                if source == Ty::Never {
+                    Ty::Never
+                } else {
+                    Ty::Unit
                 }
             }
             While(cond, body) => {

@@ -14,6 +14,7 @@ Install stable Rust with Cargo and a C toolchain. From the repository root, run
 cargo run -- run examples/hello.shiki
 cargo run -- run examples/modules/main.shiki
 cargo run -- run examples/traits.shiki
+cargo run -- run examples/collections.shiki
 cargo run -- check examples/tree.shiki
 cargo run -- run examples/factorial.shiki
 cargo run -- test examples/factorial.shiki
@@ -31,7 +32,7 @@ fn main() effects { Console } {
 
 [最初のプログラム](docs/src/content/docs/guide/start.md) · [文法早見表](docs/src/content/docs/reference/syntax.md) · [コマンドと診断](docs/src/content/docs/reference/cli.md)
 
-[モジュールと公開範囲](docs/src/content/docs/next/modules.md) · [トレイトとメソッド](docs/src/content/docs/next/traits.md)
+[モジュールと公開範囲](docs/src/content/docs/next/modules.md) · [トレイトとメソッド](docs/src/content/docs/next/traits.md) · [Map・Set と for](docs/src/content/docs/next/collections.md) · [ローカルパッケージ](docs/src/content/docs/next/packages.md)
 
 Astro Starlight のガイドには、ブラウザで型検査と実行ができる Playground が付属します。Rust と Node.js 24、npm を用意して次のコマンドを実行します。
 
@@ -83,18 +84,20 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | --- | --- | --- |
 | Frontend | partial | UTF-8 sources, lossless CST, Unicode names, byte spans |
 | Types | partial | Unit, Never, Bool, Int (I64), F64, Char, String, local inference |
-| Expressions | partial | Blocks, if, while, let mut, assignment, return, pipes, named calls and recursion |
+| Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls and recursion |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit Console effect |
 | Contracts | runtime only | assert, requires and ensures, including early returns |
 | Tooling | partial | check, run, test, doctor, JSON diagnostics |
 | Generics | partial | Inferred function type arguments, pure function types and immutable closures |
 | Array | partial | Homogeneous values, len, get, checked indexing and copy-on-write updates |
-| Iterator | partial | Lazy map, filter and take with collect and fold |
+| Iterator | partial | Lazy integer ranges (..<, ..=), map, filter and take with collect, fold and for |
 | Modules | partial | Local dotted imports and aliases, pub declarations, fields and methods |
 | Traits | partial | Struct and enum methods, explicit impls, one trait bound per type parameter |
 | Playground | partial | In-browser check and run using the interpreter compiled to WebAssembly |
-| Generic data types, Map, Set | planned |  |
+| Map and Set | partial | Value updates, lookup and iteration with Int, Bool, Char or String keys |
+| Packages | partial | Native CLI new, init, add and remove, shiki.toml and local path dependencies |
+| User-defined generic data types | planned |  |
 | Wasm and native code generation, SMT proofs, tensors | planned |  |
 <!-- capabilities:end -->
 
@@ -106,6 +109,23 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 - `shiki doctor --format json` prints [the capability manifest](capabilities.json).
 
 Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.json) on stderr. Source ranges are zero-based, half-open byte offsets in the original UTF-8 file. The CLI reports the first error. Exit codes are 0 for success, 1 for diagnostics and 2 for invalid usage.
+
+## Local packages
+
+With the native CLI installed, create an application and a library in neighboring directories.
+
+~~~sh
+shiki new demo
+shiki new numbers --lib
+shiki test numbers
+cd demo
+shiki add numbers --path ../numbers
+shiki run
+~~~
+
+The generated application prints `Hello, Shiki!`. To use the dependency, put `import numbers` at the top of `src/main.shiki` and replace the greeting with `println(numbers.double(21))`. Run `shiki run` again to print `42`.
+
+Use `shiki init` in an existing directory and `shiki remove numbers` to drop a dependency. With no file argument, `check`, `run` and `test` find the closest ancestor `shiki.toml`. You can also specify the package directory. See [ADR 0004](specification/0004-collections-packages.md) for the supported subset.
 
 ## Development
 

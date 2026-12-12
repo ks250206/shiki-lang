@@ -11,6 +11,7 @@ const geometry = 'math/geometry.shiki'
 test('CLI in Wasm runs the same programs as the host', async () => {
   for (const [files, stdout] of [
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
+    [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],
     [{[main]: source('traits')}, '42\n'],
     [{[main]: source('map')}, '[2, 4, 6]\n[false, true, true]\n45\n'],
     [{[main]: source('modules/main'), [geometry]: source('modules/math/geometry')}, '25\n'],

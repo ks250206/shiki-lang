@@ -1,0 +1,164 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(id: &str) -> Self {
+        let dir = env::temp_dir().join(format!("shiki-{}-{id}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn invoke(dir: &Path, args: &[&str], success: bool) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(if success { 0 } else { 1 }),
+        "{dir:?} {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn scaffold_and_init_do_not_overwrite_sources() {
+    let temp = Temp::new("init");
+    let root = &temp.0;
+    invoke(root, &["new", "hello"], true);
+    assert_eq!(
+        invoke(root, &["run", "hello"], true).stdout,
+        b"Hello, Shiki!\n"
+    );
+    let app = root.join("hello");
+    let path = app.join("src/main.shiki");
+    let main = "fn main() effects { Console } { println(123) }";
+    fs::write(&path, main).unwrap();
+    invoke(root, &["new", "hello"], false);
+    invoke(&app, &["init"], false);
+    fs::remove_file(app.join("shiki.toml")).unwrap();
+    invoke(&app, &["init"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), main);
+    assert_eq!(invoke(&app.join("src"), &["run"], true).stdout, b"123\n");
+    invoke(root, &["new", "lib-demo", "--lib"], true);
+    assert_eq!(
+        invoke(root, &["test", "lib-demo"], true).stderr,
+        b"1 test(s) passed\n"
+    );
+}
+
+#[test]
+fn add_remove_and_failed_edits_preserve_the_manifest() {
+    let temp = Temp::new("edit");
+    let root = &temp.0;
+    for name in ["a", "b"] {
+        invoke(root, &["new", name, "--lib"], true);
+    }
+    let a = root.join("a");
+    let b = root.join("b");
+    let path = a.join("shiki.toml");
+    let original = format!("# project comment\n{}", fs::read_to_string(&path).unwrap());
+    fs::write(&path, &original).unwrap();
+    for args in [
+        ["add", "fn", "--path", "../b"],
+        ["add", "bad-name", "--path", "../b"],
+        ["add", "self_ref", "--path", "."],
+        ["add", "missing", "--path", "../missing"],
+    ] {
+        invoke(&a, &args, false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    invoke(&a.join("src"), &["add", "tools", "--path", "../../b"], true);
+    let edited = fs::read_to_string(&path).unwrap();
+    assert!(edited.starts_with("# project comment\n"));
+    assert!(edited.contains("../b") || edited.contains("..\\\\b"));
+    invoke(&a, &["add", "tools", "--path", "../b"], false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    let cycle = invoke(
+        &b,
+        &["add", "reverse", "--path", "../a", "--format=json"],
+        false,
+    );
+    let json: serde_json::Value = serde_json::from_slice(&cycle.stderr).unwrap();
+    assert_eq!(json["code"], "SHK-I004");
+    assert!(json["message"].as_str().unwrap().contains("cyclic"));
+    fs::rename(b, root.join("moved")).unwrap();
+    invoke(&a, &["remove", "tools"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    invoke(&a, &["remove", "tools"], false);
+}
+
+#[test]
+fn packages_scope_transitive_imports_and_deduplicate_shared_types() {
+    let temp = Temp::new("diamond");
+    let root = &temp.0;
+    invoke(root, &["new", "app"], true);
+    let app = root.join("app");
+    invoke(root, &["new", "common", "--lib"], true);
+    fs::write(
+        root.join("common/src/lib.shiki"),
+        "pub struct N { pub n: Int }\n@test fn once() { assert true }",
+    )
+    .unwrap();
+    for (name, x) in [("left", 21), ("right", 2)] {
+        invoke(root, &["new", name, "--lib"], true);
+        let branch = root.join(name);
+        invoke(&branch, &["add", "shared", "--path", "../common"], true);
+        fs::write(
+            branch.join("src/helper.shiki"),
+            format!("module helper\npub fn value() -> Int {{ {x} }}"),
+        )
+        .unwrap();
+        fs::write(branch.join("src/lib.shiki"),"module lib\nimport helper\nimport shared\npub fn make() -> shared.N { shared.N { n: helper.value() } }").unwrap();
+        invoke(&app, &["add", name, "--path", &format!("../{name}")], true);
+    }
+    fs::write(app.join("src/main.shiki"),"import left\nimport right as r\nimport right.helper as h\nfn main() effects { Console } { let ns = [left.make(), r.make()]; println(ns[0].n * h.value()) }").unwrap();
+    invoke(&app, &["check"], true);
+    assert_eq!(invoke(&app, &["run"], true).stdout, b"42\n");
+    assert_eq!(invoke(&app, &["test"], true).stderr, b"1 test(s) passed\n");
+    let path = root.join("right/src/helper.shiki");
+    fs::write(&path, "pub fn value() -> Int { false }").unwrap();
+    let output = invoke(&app, &["check", "--format=json"], false);
+    let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(json["code"], "SHK-T001");
+    assert_eq!(
+        json["span"]["file"],
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
+}
+
+#[test]
+fn invalid_manifest_and_remote_dependencies_are_rejected() {
+    let temp = Temp::new("bad");
+    let dir = &temp.0;
+    for text in [
+        "[package",
+        "[package]\nname='bad'",
+        "[package]\nname='bad'\nversion='1.0'",
+        "[package]\nname='bad'\nversion='1.0.0'\n[dependencies]\nremote='1.2.3'",
+    ] {
+        fs::write(dir.join("shiki.toml"), text).unwrap();
+        let result = invoke(dir, &["check", "--format", "json"], false);
+        let json: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(json["code"], "SHK-I004");
+        assert!(
+            json["span"]["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("shiki.toml")
+        );
+    }
+}

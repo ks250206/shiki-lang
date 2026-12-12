@@ -103,7 +103,7 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
             _ if "()[]{}:;,.+-*/%<>=!|&^?@".contains(c) => {
                 if let Some(op) = [
                     "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "|>", "+=", "-=", "*=", "/=",
-                    "%=", "<<", ">>",
+                    "%=", "<<", ">>", "..<", "..=",
                 ]
                 .iter()
                 .find(|op| input.starts_with(**op))

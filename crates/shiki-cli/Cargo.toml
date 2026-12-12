@@ -13,3 +13,8 @@ serde_json = "1"
 [[bin]]
 name = "shiki"
 path = "src/main.rs"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+pathdiff = "0.2.3"
+semver = "1.0.28"
+toml_edit = "0.25.21"
