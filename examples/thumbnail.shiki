@@ -1,0 +1,13 @@
+import std.image as img
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let args = (await Cli.args())?
+  let src = args.get(0).ok_or("expected input file")?
+  let dst = args.get(1).ok_or("expected output file")?
+  let image = img.decode((await Fs.read_bytes(src))?)?
+  let small = img.gray(img.resize(image, 32, 32)?)?
+  let png = img.png(small)?
+  (await Fs.write_bytes(dst, png))?
+  println((small.width, small.height))
+  Ok(())
+}

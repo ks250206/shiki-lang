@@ -486,6 +486,8 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。
 
+v1.15 開発版の画像とファイルのバイト列操作は [ADR 0028](specification/0028-images.md) に従う。
+
 ### 9.1 レイヤー
 
 Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。

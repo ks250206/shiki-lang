@@ -1,0 +1,52 @@
+module std.image
+
+pub struct Image {
+  pub width: Int,
+  pub height: Int,
+  pub pixels: Array[Int],
+}
+
+fn unpack(raw: Result[(Int, Int, Array[Int]), String]) -> Result[Image, String] {
+  let (w, h, data) = raw?
+  Ok(Image { width: w, height: h, pixels: data })
+}
+
+pub fn rgb(width: Int, height: Int, pixels: Array[Int]) -> Result[Image, String] {
+  unpack(Raster.rgb(width, height, pixels))
+}
+
+pub fn decode(bytes: Array[Int]) -> Result[Image, String] {
+  unpack(Raster.decode(bytes))
+}
+
+pub fn png(im: Image) -> Result[Array[Int], String] {
+  Raster.png(im.width, im.height, im.pixels)
+}
+
+pub fn jpeg(im: Image) -> Result[Array[Int], String] {
+  Raster.jpeg(im.width, im.height, im.pixels)
+}
+
+pub fn crop(im: Image, x: Int, y: Int, width: Int, height: Int) -> Result[Image, String] {
+  unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))
+}
+
+pub fn resize(im: Image, width: Int, height: Int) -> Result[Image, String] {
+  unpack(Raster.resize(im.width, im.height, im.pixels, width, height))
+}
+
+pub fn gray(im: Image) -> Result[Image, String] {
+  unpack(Raster.gray(im.width, im.height, im.pixels))
+}
+
+pub fn convolve(im: Image, kernel: Array[F64]) -> Result[Image, String] {
+  unpack(Raster.convolve(im.width, im.height, im.pixels, kernel))
+}
+
+pub fn normalized(im: Image, height: Int, width: Int) -> Result[Array[F64], String] {
+  if height != im.height || width != im.width {
+    return Err("tensor height or width mismatch")
+  }
+  let checked = rgb(width, height, im.pixels)?
+  Ok(checked.pixels.iter().map(fn(v: Int) { v.to_f64() / 255.0 }).collect())
+}

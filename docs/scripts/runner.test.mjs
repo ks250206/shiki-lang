@@ -29,6 +29,7 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('formats')}, 'Ok(A 1.25 V)\n'],
     [{[main]: source('daylight')}, 'Ok(3600000)\n'],
     [{[main]: source('localization')}, 'Ok(2024年02月29日 12:00:00+09:00  2件  1,234.50 V)\nOk(02/29/2024 12:00:00+09:00  2 readings  1,234.50 V)\n'],
+    [{[main]: source('images')}, 'Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],
