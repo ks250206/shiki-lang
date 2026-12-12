@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 /// file. Permission and I/O failures still refer to the requested source.
 pub fn standard_module(path: &str) -> Option<&'static str> {
     match path {
+        "std.http" => Some(include_str!("../std/http.shiki")),
+        "std.web" => Some(include_str!("../std/web.shiki")),
         "std.bytes" => Some(include_str!("../std/bytes.shiki")),
         "std.hash" => Some(include_str!("../std/hash.shiki")),
         "std.uuid" => Some(include_str!("../std/uuid.shiki")),

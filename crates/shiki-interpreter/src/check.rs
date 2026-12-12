@@ -729,6 +729,8 @@ impl Checker<'_> {
             ));
         }
         let ints = || Ty::Array(Box::new(Int));
+        let headers = || Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str])));
+        let response = || Ty::Named(TUPLE.into(), vec![Int, headers(), ints()]);
         let (effect, params, result) = match n.text.as_str() {
             "Task.join" | "Task.select" if group => {
                 if !(2..=MAX_TASKS).contains(&args.len()) {
@@ -865,6 +867,42 @@ impl Checker<'_> {
             "Atomic.compare_exchange" => {
                 ("Async", vec![Ty::Resource("Atomic"), Int, Int], Ty::Bool)
             }
+            "Http.request" => (
+                "Network",
+                vec![Str, Str, Str, headers(), ints()],
+                response(),
+            ),
+            "Https.request" => (
+                "Network",
+                vec![Str, Str, Str, Str, headers(), ints()],
+                response(),
+            ),
+            "Http.connect" => ("Network", vec![Str], Ty::Resource("HttpClient")),
+            "Https.connect" | "Http2.connect" => {
+                ("Network", vec![Str, Str], Ty::Resource("HttpClient"))
+            }
+            "Http.protocol" => ("Network", vec![Ty::Resource("HttpClient")], Str),
+            "Http.disconnect" => ("Network", vec![Ty::Resource("HttpClient")], Ty::Unit),
+            "Http.send" => (
+                "Network",
+                vec![Ty::Resource("HttpClient"), Str, Str, headers(), ints()],
+                response(),
+            ),
+            "Http.listen" | "Https.listen" => ("Network", vec![Str], Ty::Resource("HttpServer")),
+            "Http.accept" => (
+                "Network",
+                vec![Ty::Resource("HttpServer")],
+                Ty::Option(Box::new(Ty::Named(
+                    TUPLE.into(),
+                    vec![Ty::Resource("HttpExchange"), Str, Str, headers(), ints()],
+                ))),
+            ),
+            "Http.respond" => (
+                "Network",
+                vec![Ty::Resource("HttpExchange"), Int, headers(), ints()],
+                Ty::Unit,
+            ),
+            "Http.close" => ("Network", vec![Ty::Resource("HttpServer")], Ty::Unit),
             "Dns.resolve" => ("Network", vec![Str, Int], Ty::Array(Box::new(Str))),
             "Https.get" => ("Network", vec![Str, Str, Str], Str),
             "Http.serve_once" => (
@@ -879,6 +917,27 @@ impl Checker<'_> {
             "Http.get" => ("Network", vec![Str, Str], Str),
             "Tcp.exchange" => ("Network", vec![Str, Str], Str),
             "WebSocket.exchange" => ("Network", vec![Str, Str, Str], Str),
+            "WebSocket.connect" | "WebSocket.accept" | "WebSocket.accept_tls" => {
+                ("Network", vec![Str, Str], Ty::Resource("WebSocket"))
+            }
+            "WebSocket.connect_tls" => ("Network", vec![Str, Str, Str], Ty::Resource("WebSocket")),
+            "WebSocket.send_text" => ("Network", vec![Ty::Resource("WebSocket"), Str], Ty::Unit),
+            "WebSocket.send_binary" => {
+                ("Network", vec![Ty::Resource("WebSocket"), ints()], Ty::Unit)
+            }
+            op @ ("WebSocket.recv" | "WebSocket.recv_text" | "WebSocket.recv_binary") => {
+                let payload = match op {
+                    "WebSocket.recv_text" => Str,
+                    "WebSocket.recv_binary" => ints(),
+                    _ => Ty::Named(TUPLE.into(), vec![Str, ints()]),
+                };
+                (
+                    "Network",
+                    vec![Ty::Resource("WebSocket")],
+                    Ty::Option(Box::new(payload)),
+                )
+            }
+            "WebSocket.close" => ("Network", vec![Ty::Resource("WebSocket")], Ty::Unit),
             "Rpc.call_int" => ("Network", vec![Str, Str, ints()], Int),
             "Sql.query_int" => ("Database", vec![Str, ints()], Int),
             "Fs.read_bytes" => ("FileSystem", vec![Str], ints()),

@@ -1,0 +1,586 @@
+//! Transport adapters for std.web. The wire boundary only sees validated
+//! HTTP values. Connection drivers never store a Shiki closure or a VM.
+use super::{LIMIT, Result, Value, array, int, string, text};
+use hyper::{
+    HeaderMap, Request, Response, Uri,
+    header::{HOST, HeaderName, HeaderValue},
+};
+use shiki_syntax::{Span, TUPLE};
+
+fn tuple(items: Vec<Value>) -> Result<Value> {
+    Ok(Value::variant(TUPLE, items, Span::default()).map_err(|e| e.message)?)
+}
+
+fn list(items: Vec<Value>) -> Result<Value> {
+    Ok(Value::array(items, Span::default()).map_err(|e| e.message)?)
+}
+
+fn payload(input: &Value) -> Result<Vec<u8>> {
+    let input = array(input);
+    if input.len() > LIMIT {
+        return Err("HTTP body exceeds 64 KiB".into());
+    }
+    input
+        .iter()
+        .map(|v| u8::try_from(v.integer()).map_err(|_| "expected bytes in 0..255".into()))
+        .collect()
+}
+
+fn headers(input: &Value) -> Result<HeaderMap> {
+    let pairs = array(input);
+    if pairs.len() > 100 {
+        return Err("too many HTTP headers".into());
+    }
+    let mut output = HeaderMap::new();
+    let mut size = 0;
+    for pair in pairs {
+        let Value::Variant(_, fields, _) = pair else {
+            unreachable!("checked pair")
+        };
+        let key = text(&fields[0]);
+        let val = text(&fields[1]);
+        size += key.len() + val.len() + 4;
+        if size > LIMIT {
+            return Err("HTTP headers exceed 64 KiB".into());
+        }
+        let name = HeaderName::from_bytes(key.as_bytes())?;
+        // The transport owns the destination, frame boundaries and upgrades.
+        if matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "proxy-connection"
+                | "upgrade"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "expect"
+        ) {
+            return Err("reserved HTTP header".into());
+        }
+        output.append(name, HeaderValue::from_bytes(val.as_bytes())?);
+    }
+    Ok(output)
+}
+
+fn validate_headers(map: &HeaderMap) -> Result<()> {
+    if map.len() > 100
+        || map
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.len() + 4)
+            .sum::<usize>()
+            > LIMIT
+    {
+        return Err("oversized HTTP headers".into());
+    }
+    for value in map.values() {
+        std::str::from_utf8(value.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn fields(map: &HeaderMap, body: &[u8]) -> Result<[Value; 2]> {
+    validate_headers(map)?;
+    if body.len() > LIMIT {
+        return Err("HTTP body exceeds 64 KiB".into());
+    }
+    let headers = map
+        .iter()
+        .map(|(k, v)| {
+            tuple(vec![
+                string(k.as_str().to_owned()),
+                string(std::str::from_utf8(v.as_bytes())?.to_owned()),
+            ])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok([
+        list(headers)?,
+        list(body.iter().map(|v| int(i64::from(*v))).collect())?,
+    ])
+}
+
+fn supported_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+    )
+}
+
+pub(super) fn outgoing(
+    authority: &str,
+    args: &[Value],
+    scheme: Option<&str>,
+) -> Result<Request<Vec<u8>>> {
+    let path = text(&args[1]);
+    if !path.starts_with('/') || path.contains('#') || path.len() > LIMIT {
+        return Err("expected an origin-form HTTP target".into());
+    }
+    let method = text(&args[0]);
+    if !supported_method(method) {
+        return Err("unsupported HTTP method".into());
+    }
+    let target = match scheme {
+        Some(s) => Uri::builder()
+            .scheme(s)
+            .authority(authority)
+            .path_and_query(path)
+            .build()?,
+        None => Uri::builder().path_and_query(path).build()?,
+    };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(target)
+        .body(payload(&args[3])?)?;
+    *request.headers_mut() = headers(&args[2])?;
+    if scheme.is_none() {
+        request
+            .headers_mut()
+            .insert(HOST, HeaderValue::from_str(authority)?);
+    }
+    Ok(request)
+}
+
+pub(super) fn response_value(response: Response<Vec<u8>>) -> Result<Value> {
+    let status = response.status().as_u16();
+    if !(200..=599).contains(&status)
+        || (matches!(status, 204 | 205 | 304) && !response.body().is_empty())
+    {
+        return Err("invalid HTTP response status or body".into());
+    }
+    let [headers, body] = fields(response.headers(), response.body())?;
+    tuple(vec![int(status.into()), headers, body])
+}
+
+// Clients and listeners need a reactor which outlives a single await. Only
+// host I/O is scheduled here. Guest code continues to run in scoped tasks.
+use super::{Control, Policy, sync::handle};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::{Bytes, Incoming},
+    client::conn::{http1, http2},
+};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{net::TcpStream, sync::Mutex, task::AbortHandle};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+type Body = Full<Bytes>;
+type Reply = Response<Body>;
+
+enum Sender {
+    One(Mutex<http1::SendRequest<Body>>),
+    Two(http2::SendRequest<Body>),
+}
+
+struct Client {
+    sender: Sender,
+    driver: AbortHandle,
+    closed: AtomicBool,
+    authority: String,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+impl Client {
+    async fn handshake<T>(stream: T, authority: String, h2: bool) -> Result<Self>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(stream);
+        let (sender, driver) = if h2 {
+            let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+                .max_header_list_size(LIMIT as u32)
+                .handshake(io)
+                .await?;
+            (Sender::Two(sender), tokio::spawn(conn).abort_handle())
+        } else {
+            let (sender, conn) = http1::Builder::new()
+                .max_buf_size(LIMIT)
+                .handshake(io)
+                .await?;
+            (
+                Sender::One(Mutex::new(sender)),
+                tokio::spawn(conn).abort_handle(),
+            )
+        };
+        Ok(Self {
+            sender,
+            driver,
+            closed: AtomicBool::new(false),
+            authority,
+        })
+    }
+
+    async fn send(&self, args: &[Value]) -> Result<Value> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("HTTP client closed".into());
+        }
+        let h2 = matches!(self.sender, Sender::Two(_));
+        let req = outgoing(&self.authority, args, h2.then_some("https"))?
+            .map(|v| Full::new(Bytes::from(v)));
+        let response = match &self.sender {
+            Sender::One(lock) => {
+                let mut sender = lock.lock().await;
+                sender.ready().await?;
+                sender.send_request(req).await?
+            }
+            Sender::Two(sender) => {
+                let mut stream = sender.clone();
+                stream.ready().await?;
+                stream.send_request(req).await?
+            }
+        };
+        let (parts, body) = response.into_parts();
+        let body = Limited::new(body, LIMIT)
+            .collect()
+            .await
+            .map_err(|_| "invalid or oversized HTTP response")?
+            .to_bytes();
+        response_value(Response::from_parts(parts, body.to_vec()))
+    }
+}
+
+impl Policy {
+    async fn web_connect(&self, op: &str, args: &[Value]) -> Result<Client> {
+        if op.starts_with("Http.") {
+            let addr = text(&args[0]).parse::<SocketAddr>()?;
+            if !self.network.contains(&addr) {
+                return Err(format!("permission denied: {op}").into());
+            }
+            Client::handshake(TcpStream::connect(addr).await?, addr.to_string(), false).await
+        } else {
+            let name = text(&args[0]);
+            let addr = text(&args[1]).parse::<SocketAddr>()?;
+            let stream = self.tls_connect_protocols(name, addr, true).await?;
+            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            if op == "Http2.connect" && !h2 {
+                return Err("HTTP/2 not negotiated".into());
+            }
+            let authority = if addr.port() == 443 {
+                name.to_owned()
+            } else {
+                format!("{name}:{}", addr.port())
+            };
+            Client::handshake(stream, authority, h2).await
+        }
+    }
+
+    pub(super) fn web_call(&self, ctrl: &Control, op: &str, args: &[Value]) -> Result<Value> {
+        static RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+        let runtime = RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+            })
+            .as_ref()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
+                result=self.web_op(op,args)=>result,
+            }
+        })
+    }
+
+    async fn web_op(&self, op: &str, args: &[Value]) -> Result<Value> {
+        let unit = Value::Lit(shiki_syntax::Literal::Unit);
+        match op {
+            "Http.request" | "Https.request" => {
+                let client = self.web_connect(op, args).await?;
+                let offset = if op == "Http.request" { 1 } else { 2 };
+                client.send(&args[offset..]).await
+            }
+            "Http.connect" | "Https.connect" | "Http2.connect" => Ok(Value::Handle(
+                "HttpClient",
+                Arc::new(self.web_connect(op, args).await?),
+            )),
+            "Http.send" => handle::<Client>(&args[0]).send(&args[1..]).await,
+            "Http.protocol" => Ok(string(
+                match handle::<Client>(&args[0]).sender {
+                    Sender::One(_) => "HTTP/1.1",
+                    Sender::Two(_) => "HTTP/2",
+                }
+                .into(),
+            )),
+            "Http.disconnect" => {
+                let client = handle::<Client>(&args[0]);
+                client.closed.store(true, Ordering::Release);
+                client.driver.abort();
+                Ok(unit)
+            }
+            "Http.listen" | "Https.listen" => {
+                let address = text(&args[0]).parse::<SocketAddr>()?;
+                if !self.listen.contains(&address)
+                    || !address.ip().is_loopback()
+                    || address.port() == 0
+                {
+                    return Err(format!("permission denied: {op}").into());
+                }
+                let tls = if op == "Https.listen" {
+                    Some(self.tls_acceptor(address, true)?)
+                } else {
+                    None
+                };
+                let server = Server::listen(address, tls).await?;
+                Ok(Value::Handle("HttpServer", Arc::new(server)))
+            }
+            "Http.accept" => handle::<Server>(&args[0]).accept().await,
+            "Http.respond" => {
+                let exchange = handle::<Exchange>(&args[0]);
+                exchange.respond(&args[1..])?;
+                Ok(unit)
+            }
+            "Http.close" => {
+                handle::<Server>(&args[0]).close().await;
+                Ok(unit)
+            }
+            _ => unreachable!("checked HTTP operation"),
+        }
+    }
+}
+
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+
+struct Exchange(std::sync::Mutex<Option<oneshot::Sender<Reply>>>);
+
+impl Exchange {
+    fn respond(&self, args: &[Value]) -> Result<()> {
+        let status = args[0].integer();
+        if !(200..=599).contains(&status) {
+            return Err("expected a final HTTP status in 200..599".into());
+        }
+        let bytes = payload(&args[2])?;
+        if matches!(status, 204 | 205 | 304) && !bytes.is_empty() {
+            return Err("status requires an empty body".into());
+        }
+        let mut response = Response::builder()
+            .status(status as u16)
+            .body(Full::new(Bytes::from(bytes)))?;
+        *response.headers_mut() = headers(&args[1])?;
+        self.0
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("HTTP exchange already answered")?
+            .send(response)
+            .map_err(|_| "HTTP exchange closed".into())
+    }
+}
+
+struct Pending {
+    method: String,
+    path: String,
+    headers: HeaderMap,
+    body: Bytes,
+    reply: oneshot::Sender<Reply>,
+}
+
+struct Server {
+    queue: Mutex<mpsc::Receiver<Pending>>,
+    shutdown: watch::Sender<bool>,
+    driver: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Server {
+    async fn listen(addr: SocketAddr, tls: Option<TlsAcceptor>) -> Result<Self> {
+        let socket = TcpListener::bind(addr).await?;
+        let (tx, rx) = mpsc::channel(32);
+        let (shutdown, mut stop) = watch::channel(false);
+        let driver = tokio::spawn(async move {
+            let mut clients = JoinSet::new();
+            let slots = Arc::new(Semaphore::new(64));
+            loop {
+                tokio::select! {
+                    biased;
+                    _=stop.changed()=>break,
+                    Some(_)=clients.join_next()=>{},
+                    incoming=socket.accept(), if clients.len()<32=>{
+                        let Ok((stream,peer))=incoming else {break};
+                        if !peer.ip().is_loopback() {continue;}
+                        let (tx,done,slots,tls)=(tx.clone(),stop.clone(),slots.clone(),tls.clone());
+                        clients.spawn(async move {
+                            if let Some(tls)=tls {
+                                let Ok(Ok(stream))=timeout(IO_TIMEOUT,tls.accept(stream)).await else {return};
+                                let h2=stream.get_ref().1.alpn_protocol()==Some(b"h2");
+                                serve(stream,h2,tx,done,slots).await;
+                            }else{
+                                serve(stream,false,tx,done,slots).await;
+                            }
+                        });
+                    }
+                }
+            }
+            drop(socket);
+            drop(tx);
+            // Stop accepting first; let already submitted replies flush.
+            let _ = timeout(Duration::from_secs(2), async {
+                while clients.join_next().await.is_some() {}
+            })
+            .await;
+        });
+        Ok(Self {
+            queue: Mutex::new(rx),
+            shutdown,
+            driver: Mutex::new(Some(driver)),
+        })
+    }
+
+    async fn accept(&self) -> Result<Value> {
+        let mut queue = self.queue.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if *self.shutdown.borrow() {
+                return Err("HTTP server closed".into());
+            }
+            let pending = match tokio::time::timeout_at(deadline, queue.recv()).await {
+                Err(_) => {
+                    return Ok(
+                        Value::variant("None", vec![], Span::default()).map_err(|e| e.message)?
+                    );
+                }
+                Ok(None) => return Err("HTTP server closed".into()),
+                Ok(Some(item)) => item,
+            };
+            if pending.reply.is_closed() {
+                continue;
+            }
+            let [headers, body] = fields(&pending.headers, &pending.body)?;
+            let exchange = Value::Handle(
+                "HttpExchange",
+                Arc::new(Exchange(std::sync::Mutex::new(Some(pending.reply)))),
+            );
+            let request = tuple(vec![
+                exchange,
+                string(pending.method),
+                string(pending.path),
+                headers,
+                body,
+            ])?;
+            return Ok(
+                Value::variant("Some", vec![request], Span::default()).map_err(|e| e.message)?
+            );
+        }
+    }
+
+    async fn close(&self) {
+        self.shutdown.send_replace(true);
+        if let Some(driver) = self.driver.lock().await.take() {
+            let _ = driver.await;
+        }
+    }
+}
+
+fn error(code: u16) -> Reply {
+    Response::builder()
+        .status(code)
+        .body(Full::new(Bytes::new()))
+        .unwrap()
+}
+
+async fn dispatch(
+    request: Request<Incoming>,
+    tx: mpsc::Sender<Pending>,
+    slots: Arc<Semaphore>,
+) -> Reply {
+    let Ok(_permit) = slots.try_acquire() else {
+        return error(503);
+    };
+    let (parts, body) = request.into_parts();
+    if !supported_method(parts.method.as_str()) || parts.headers.contains_key("upgrade") {
+        return error(405);
+    }
+    if parts.version != hyper::Version::HTTP_2 && parts.uri.authority().is_some() {
+        return error(400);
+    }
+    let Some(target) = parts.uri.path_and_query() else {
+        return error(400);
+    };
+    if !target.as_str().starts_with('/')
+        || target.as_str().len() > LIMIT
+        || validate_headers(&parts.headers).is_err()
+    {
+        return error(400);
+    }
+    let Ok(bytes) = Limited::new(body, LIMIT).collect().await else {
+        return error(413);
+    };
+    let (reply, wait) = oneshot::channel();
+    let event = Pending {
+        method: parts.method.to_string(),
+        path: target.to_string(),
+        headers: parts.headers,
+        body: bytes.to_bytes(),
+        reply,
+    };
+    if tx.try_send(event).is_err() {
+        return error(503);
+    }
+    wait.await.unwrap_or_else(|_| error(500))
+}
+
+async fn serve<T>(
+    io: T,
+    h2: bool,
+    tx: mpsc::Sender<Pending>,
+    mut stop: watch::Receiver<bool>,
+    slots: Arc<Semaphore>,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use hyper::server::conn::{http1, http2};
+    let service = hyper::service::service_fn(move |req| {
+        let event = dispatch(req, tx.clone(), slots.clone());
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                timeout(IO_TIMEOUT, event)
+                    .await
+                    .unwrap_or_else(|_| error(504)),
+            )
+        }
+    });
+    let io = TokioIo::new(io);
+    if h2 {
+        let conn = http2::Builder::new(TokioExecutor::new())
+            .max_concurrent_streams(16)
+            .max_header_list_size(LIMIT as u32)
+            .serve_connection(io, service);
+        tokio::pin!(conn);
+        tokio::select! {
+            _=&mut conn=>{},
+            _=stop.changed()=>{conn.as_mut().graceful_shutdown();let _=conn.await;}
+        }
+    } else {
+        let conn = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(IO_TIMEOUT)
+            .max_buf_size(LIMIT)
+            .serve_connection(io, service);
+        tokio::pin!(conn);
+        tokio::select! {
+            _=&mut conn=>{},
+            _=stop.changed()=>{conn.as_mut().graceful_shutdown();let _=conn.await;}
+        }
+    }
+}

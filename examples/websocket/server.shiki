@@ -1,0 +1,9 @@
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  let socket: WebSocket = (await WebSocket.accept("127.0.0.1:9086", "/chat"))?
+  println((await WebSocket.recv_text(socket))?)
+  (await WebSocket.send_text(socket, "こんにちは"))?
+  println((await WebSocket.recv_binary(socket))?)
+  (await WebSocket.send_binary(socket, [255, 0]))?
+  (await WebSocket.close(socket))?
+  Ok(())
+}

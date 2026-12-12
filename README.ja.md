@@ -124,7 +124,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | v1.21 WIT・純粋関数のコンポーネント・ブラウザ向けライブラリ | Wasmtime と JavaScript で生成物とエラー処理を検査 |
 | [型の拡張](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 透過的な型別名・関連型・Nat による定数次元 | 別名の展開・関連型の解決・行列の次元不一致を検査 |
 | [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.23 ネイティブ解釈で文字列チャネル・select・Mutex・Semaphore・Int の原子操作 | 中止時の資源解放と加算の範囲を検査 |
-| [Web サーバー](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.24 ループバック HTTP/1.1 の単発待受・HTTPS GET・DNS・TCP ストリーム | 証明書・接続先の権限・時間切れからの復帰を検査 |
+| [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | ループバック HTTP/1.1・HTTP/2、TLS 終端、ルーター、ミドルウェア、接続再利用、WebSocket・DNS・TCP | 証明書・接続先の権限・時間切れからの復帰を検査 |
 | [汎用ライブラリ](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.25 正規表現・UUID・SHA-2・バイト列・許可した環境変数の取得 | 既知の値・入力上限・権限拒否を検査 |
 | [高精度数値計算](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 サイズ上限付き多倍長整数・有理数・十進数・外向き丸めの F64 区間 | 負の中間値の丸め・非正規数の包含・ゼロを含む区間の除算を検査 |
 | [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | v1.27 CPU 上の F64 配列・ブロードキャスト・ストライド付き読み取り専用ビュー | 形状変更・負のステップ・不正な形状の組を検査 |

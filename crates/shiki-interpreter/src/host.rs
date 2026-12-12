@@ -7,6 +7,8 @@ mod gc;
 mod network;
 mod structured;
 mod sync;
+mod web;
+mod websocket;
 use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
@@ -41,10 +43,13 @@ pub struct Policy {
     input: Option<String>,
     #[serde(skip)]
     stderr: bool,
+    #[serde(skip)]
+    websocket_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     network: Vec<SocketAddr>,
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
     tls: Vec<network::Endpoint>,
+    tls_listen: Vec<network::Identity>,
     ai: Option<Ai>,
     ai_embed: Option<Ai>,
     ai_rerank: Option<Ai>,
@@ -165,6 +170,9 @@ impl Policy {
         if let Some(db) = &mut policy.database {
             db.resolve(base).map_err(|e| e.to_string())?;
         }
+        for identity in &mut policy.tls_listen {
+            identity.resolve(base).map_err(|e| e.to_string())?;
+        }
         policy.files = Files::open(
             base,
             policy.read_root.as_deref(),
@@ -208,7 +216,15 @@ impl Policy {
     ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
+            "Http.request" | "Https.request" | "Http.connect" | "Https.connect"
+            | "Http2.connect" | "Http.send" | "Http.protocol" | "Http.disconnect"
+            | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {
+                return self.web_call(ctrl, name, a);
+            }
             _ if name.starts_with("Gc.") => return gc::call(name, a),
+            _ if name.starts_with("WebSocket.") && name != "WebSocket.exchange" => {
+                return self.websocket_op(ctrl, name, a);
+            }
             "Ai.stream" | "Ai.next" | "Ai.cancel" => return self.stream_op(ctrl, name, a),
             "Clock.now_millis" => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
@@ -386,35 +402,7 @@ impl Policy {
                 let reply = http(stream, addr, "/", Some(body.to_string())).await?;
                 structured::rpc(&reply, schema)
             }
-            "WebSocket.exchange" => {
-                use futures_util::{SinkExt, StreamExt};
-                use tokio_tungstenite::{
-                    client_async_with_config,
-                    tungstenite::{Message, protocol::WebSocketConfig},
-                };
-                let data = text(&a[2]);
-                if !s.starts_with('/') || data.len() > LIMIT {
-                    return Err("invalid WS input".into());
-                }
-                let config = WebSocketConfig::default()
-                    .max_message_size(Some(LIMIT))
-                    .max_frame_size(Some(LIMIT));
-                let (mut ws, _) =
-                    client_async_with_config(format!("ws://{addr}{s}"), stream, Some(config))
-                        .await?;
-                ws.send(Message::text(data.to_owned())).await?;
-                while let Some(msg) = ws.next().await {
-                    match msg? {
-                        Message::Text(v) => {
-                            let _ = ws.close(None).await;
-                            return Ok(string(v.to_string()));
-                        }
-                        Message::Ping(_) | Message::Pong(_) => continue,
-                        _ => break,
-                    }
-                }
-                Err("expected WebSocket text".into())
-            }
+            "WebSocket.exchange" => websocket::exchange(stream, addr, s, text(&a[2])).await,
             _ => unreachable!("checked task"),
         }
     }

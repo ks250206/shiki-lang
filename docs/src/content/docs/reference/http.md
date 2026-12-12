@@ -1,24 +1,24 @@
 ---
 title: HTTP・ネットワーク
-description: HTTP/1.1 のサーバーとクライアントを Shiki で動かし、扱えるレスポンス、TLS、WebSocket、DNS、TCP と権限の範囲を確認します。
+description: HTTP/1.1 と HTTP/2 のサーバーとクライアントを Shiki で動かし、扱えるレスポンス、TLS、WebSocket、DNS、TCP と権限の範囲を確認します。
 ---
 
 ## 対応範囲
 
-標準インタプリタの組み込み API です。`import` は不要です。`async fn` で `await` を使い、[エフェクト](../effects/)に `Async` と `Network` を宣言します。待ち時間は既定で最長 10 秒です。
+[応答を作り、サーバーとクライアントを動かす](../../guide/http-server/)例から始められます。通信には標準インタプリタで `Async` と `Network` の[エフェクト](../effects/)を宣言して `await` を使います。大文字で始まる組み込み API には `import` は不要です。
 
 | 用途 | 利用できる操作 | 制限 |
 | --- | --- | --- |
-| HTTP クライアント | `Http.get`、`Https.get` で HTTP/1.1 GET | 任意のメソッド、ヘッダー、バイナリ本文、リダイレクト追跡、接続プールは未対応 |
-| HTTP サーバー | `Http.serve_once` でループバックの GET または POST を 1 件処理 | 常駐・複数接続・キープアライブは未対応 |
-| 応答の作成 | 純粋関数で本文を作成 | 成功時は 200、`text/plain; charset=utf-8` に固定。ステータスとヘッダーを指定する API は未対応 |
-| ルーティング | メソッドとパスで分岐し、純粋関数を組み合わせる | ミドルウェアの登録機構やリクエストヘッダーの参照は未対応 |
-| TLS | クライアントで証明書チェーンとホスト名を検証 | サーバー側の TLS 終端、クライアント証明書は未対応 |
-| HTTP/2・HTTP/3 | 未対応 | HTTPS でも HTTP/1.1 を使用 |
-| WebSocket | `WebSocket.exchange` で平文 `ws://` のテキストを 1 往復 | `wss://`、サーバー、継続的な送受信、バイナリメッセージは未対応 |
-| WebRTC | 未対応 | メディア通信とデータチャネルの API はありません |
+| 応答・ルーティング | `std.http` の Request・Response、`route` と `wrap` | メソッドとパスの完全一致 |
+| HTTP クライアント | `std.web` の request・https・send、接続再利用、非 2xx の本文も取得 | ヘッダーと本文は各 64 KiB、自動リダイレクトなし |
+| HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.accept`、`web.respond`、`Http.close` | ループバック限定。ストリーミングは未対応 |
+| TLS・HTTP/2 | 証明書検証、TLS 終端、ALPN と多重化、`Http2.connect` | 証明書の自動更新とクライアント証明書は未対応 |
+| [WebSocket](../../guide/websocket/) | ws・wss のクライアントとサーバー、テキスト・バイナリの継続送受信 | accept ごとに 1 接続 |
+| HTTP/3・WebRTC | 標準ビルドには含まれません | |
 
-## サーバーとクライアントを動かす
+## 単発の GET と待受
+
+次の短い例は `Http.serve_once` と `Http.get` を使います。ステータス、ヘッダー、バイナリ本文の指定や接続再利用には [`std.web`](../../guide/http-server/) を使ってください。
 
 ### 1. 応答を作る
 

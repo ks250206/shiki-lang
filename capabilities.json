@@ -48,7 +48,7 @@
     ["Wasm interop", "supported", "v1.21 WIT, pure components and browser libraries"],
     ["Type extensions", "supported", "v1.22 Transparent aliases, associated types and const Nat dimensions"],
     ["Synchronization", "supported", "v1.23 Native text channels, channel and task select, mutex, semaphore and atomic Int"],
-    ["Web servers", "supported", "v1.24 Loopback HTTP/1.1 serve-once, HTTPS GET, DNS and TCP streams"],
+    ["Web servers", "supported", "Loopback HTTP/1.1 and HTTP/2, TLS, routing, middleware, reusable clients, WebSocket, DNS and TCP streams"],
     ["System utilities", "supported", "v1.25 Regex, UUID, SHA-2, bytes and allowlisted native environment access"],
     ["Precision arithmetic", "supported", "v1.26 Bounded BigInt, Rational, Decimal and outward-rounded F64 intervals"],
     ["Dynamic arrays", "supported", "v1.27 CPU F64 arrays with broadcasting and read-only strided views"],

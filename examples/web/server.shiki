@@ -1,0 +1,27 @@
+import std.web
+import std.http
+
+fn missing(req: http.Request) -> http.Response {
+  http.json(404, "{\"error\":\"missing\"}").unwrap_or(http.empty(500))
+}
+
+fn ok(req: http.Request) -> http.Response {
+  http.text(200, req.path).unwrap_or(http.empty(500))
+}
+
+fn stamp(req: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+  http.with_header(next(req), "x-example", "shiki")
+}
+
+fn app(req: http.Request) -> http.Response {
+  let route = http.route("GET", "/items", ok, missing)
+  let handler = http.wrap(route, stamp)
+  handler(req)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Network } {
+  let server = (await Http.listen("127.0.0.1:18081"))?
+  let result = await web.serve(server, app, 2)
+  (await Http.close(server))?
+  result
+}

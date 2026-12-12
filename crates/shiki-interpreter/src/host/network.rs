@@ -16,9 +16,9 @@ use std::{
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{
-    TlsConnector,
+    TlsAcceptor, TlsConnector,
     rustls::{
-        ClientConfig, RootCertStore,
+        ClientConfig, RootCertStore, ServerConfig,
         pki_types::{CertificateDer, ServerName},
     },
 };
@@ -41,11 +41,7 @@ fn dns_name(name: &str) -> Result<ServerName<'static>> {
 }
 
 impl Endpoint {
-    async fn get(&self, path: &str) -> Result<Value> {
-        let id = dns_name(&self.name)?;
-        if !path.starts_with('/') || path.len() > LIMIT {
-            return Err("invalid HTTPS path".into());
-        }
+    fn config(&self) -> Result<ClientConfig> {
         let mut roots = RootCertStore::empty();
         if let Some(der) = &self.ca_der {
             roots.add(CertificateDer::from(der.clone()))?;
@@ -58,6 +54,15 @@ impl Endpoint {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
+        Ok(config)
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
+        let id = dns_name(&self.name)?;
+        if !path.starts_with('/') || path.len() > LIMIT {
+            return Err("invalid HTTPS path".into());
+        }
+        let config = self.config()?;
         let socket = TcpStream::connect(self.address).await?;
         let stream = TlsConnector::from(Arc::new(config))
             .connect(id, socket)
@@ -268,4 +273,119 @@ async fn serve_once(
         return Err("HTTP request rejected".into());
     }
     Ok(Value::Lit(Literal::Unit))
+}
+
+// Certificate and PKCS#8 key files belong to the policy, never to the program.
+// Resolve them once, relative to that same policy, before any listener starts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Identity {
+    address: SocketAddr,
+    certificate: std::path::PathBuf,
+    key: std::path::PathBuf,
+    #[serde(default)]
+    intermediates: Vec<std::path::PathBuf>,
+    #[serde(skip)]
+    config: Option<ServerConfig>,
+}
+
+impl Identity {
+    pub(super) fn resolve(&mut self, base: &std::path::Path) -> Result<()> {
+        use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+        let read = |file: &std::path::PathBuf| -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            let input = std::fs::File::open(base.join(file))?;
+            if !input.metadata()?.is_file() {
+                return Err("expected a TLS identity file".into());
+            }
+            input.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+            if bytes.is_empty() || bytes.len() > LIMIT {
+                return Err("invalid TLS identity size".into());
+            }
+            Ok(bytes)
+        };
+        if self.intermediates.len() > 8 {
+            return Err("TLS certificate chain too long".into());
+        }
+        let chain = std::iter::once(&self.certificate)
+            .chain(&self.intermediates)
+            .map(|p| read(p).map(CertificateDer::from))
+            .collect::<Result<Vec<_>>>()?;
+        let config = ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, PrivatePkcs8KeyDer::from(read(&self.key)?).into())?;
+        self.config = Some(config);
+        Ok(())
+    }
+}
+
+impl Policy {
+    pub(super) fn tls_listener_allowed(&self, addr: SocketAddr) -> bool {
+        addr.ip().is_loopback()
+            && addr.port() != 0
+            && self.listen.contains(&addr)
+            && self
+                .tls_listen
+                .iter()
+                .any(|id| id.address == addr && id.config.is_some())
+    }
+
+    pub(super) fn tls_acceptor(&self, addr: SocketAddr, h2: bool) -> Result<TlsAcceptor> {
+        if !self.tls_listener_allowed(addr) {
+            return Err("permission denied: TLS listener".into());
+        }
+        let mut config = self
+            .tls_listen
+            .iter()
+            .find(|id| id.address == addr)
+            .and_then(|id| id.config.clone())
+            .ok_or("missing TLS identity")?;
+        if h2 {
+            config.alpn_protocols.push(b"h2".to_vec());
+        }
+        config.alpn_protocols.push(b"http/1.1".to_vec());
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    pub(super) async fn tls_accept(
+        &self,
+        addr: SocketAddr,
+        socket: TcpStream,
+    ) -> Result<tokio_rustls::server::TlsStream<TcpStream>> {
+        Ok(self.tls_acceptor(addr, false)?.accept(socket).await?)
+    }
+
+    pub(super) async fn tls_connect(
+        &self,
+        name: &str,
+        addr: SocketAddr,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        self.tls_connect_protocols(name, addr, false).await
+    }
+
+    pub(super) async fn tls_connect_protocols(
+        &self,
+        name: &str,
+        addr: SocketAddr,
+        h2: bool,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let endpoint = self
+            .tls
+            .iter()
+            .find(|e| self.network.contains(&addr) && e.address == addr && e.name == name)
+            .ok_or("permission denied: TLS connection")?;
+        let id = dns_name(name)?;
+        let mut config = endpoint.config()?;
+        if h2 {
+            config.alpn_protocols.push(b"h2".to_vec());
+        }
+        config.alpn_protocols.push(b"http/1.1".to_vec());
+        let stream = TcpStream::connect(addr).await?;
+        Ok(TlsConnector::from(Arc::new(config))
+            .connect(id, stream)
+            .await?)
+    }
 }
