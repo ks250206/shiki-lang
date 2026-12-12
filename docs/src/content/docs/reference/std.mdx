@@ -1,0 +1,49 @@
+---
+title: 標準ライブラリ
+description: std のモジュール、公開型と関数、組み込みメソッドを検索し、シグネチャ・実装・使い方を確認できます。
+tableOfContents: false
+---
+
+import StandardLibrary from '../../../StandardLibrary.astro'
+
+`std` のモジュールは `import` して使います。`String` や `Array` のメソッドはそのまま呼べます。
+
+[組み込みメソッドへ](#methods) · [HTTP・ネットワーク](../http/) · [エフェクト・権限・乱数](../effects/)
+
+<StandardLibrary />
+
+## 宣言の読み方
+
+`std.bytes` の `utf8` は文字列を受け取り、成功時にバイト列、失敗時に理由を文字列で返します。`?` で失敗を呼び出し元に伝えられます。
+
+```shiki
+import std.bytes
+
+fn encode(text: String) -> Result[String, String] {
+  bytes.hex(bytes.utf8(text)?)
+}
+
+fn main() effects { Console } {
+  println(encode("式"))
+}
+```
+
+```text title="実行結果"
+Ok(e5bc8f)
+```
+
+- モジュール名が長いときは `import std.numpy as np` と書き、`np.array` のように呼べます。モジュール内の別名と参照先も一覧に表示します。
+- `Self` はメソッドが属する型です。`BigInt.add` の `self` にあたる値が `a` なら `a.add(b)` と書きます。構造体の `…` は非公開のフィールドです。
+- `async fn` には `await` が必要です。`effects` は呼び出し側に必要な操作を表します。外部アクセスを含む例は CLI の標準インタプリタで試してください。
+- 一覧は同梱モジュールの公開宣言と [Edition 2026 の互換性試験](../compatibility/)で照合するメソッドを掲載しています。テンソルの寸法は試験用の例です。[形状の規則](../../guide/science/)に合う別の大きさでも使えます。
+
+## 入出力と実行環境
+
+| 操作 | 調べる項目 |
+| --- | --- |
+| 文字列・コレクション | [文字列](../../guide/text/)・[配列](../../next/arrays/)・[Map と Set](../../next/collections/)・[イテレータ](../../next/iterator-search/) |
+| 入出力 | [Cli と Fs](../../guide/files/)・[Json と Csv](../../guide/data-exchange/)・[TOML と YAML](../../guide/formats/) |
+| 通信 | [Http、Https、WebSocket、Dns、Tcp、Rpc](../http/) |
+| 非同期処理 | [Task と Process](../../guide/async/)・[Channel、Mutex、Semaphore、Atomic](../../guide/concurrency/) |
+| 外部サービス | [Sql](../../guide/database/)・[Ai](../../guide/ai-services/) |
+| 時刻・乱数・ハッシュ | [Clock](../../guide/daylight/)・[Uuid と Hash](../effects/) |

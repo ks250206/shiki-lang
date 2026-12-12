@@ -1,0 +1,128 @@
+---
+import {catalog} from './standard-library.mjs'
+const {groups, methods} = catalog()
+const sections = [
+  {id:'modules', title:'標準モジュール', data:groups},
+  {id:'methods', title:'組み込みメソッド', data:methods},
+]
+const key = (name: string) => name.replace(/[^a-zA-Z0-9_]+/g,'-')
+const source = 'https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-syntax/std/'
+---
+<div class="catalog not-content">
+  <div class="filters" hidden>
+    <label for="find-api">名前・型・用途で絞り込む</label>
+    <input type="search" id="find-api" placeholder="例　time.parse、Array、画像" autocomplete="off" />
+    <nav aria-label="関連するリファレンス">
+      <a hidden href="../http/" data-terms="http.get https.get http.serve_once dns.resolve tcp.connect tcp.read tcp.write tcp.close tcp.exchange rpc.call tls http/2 http/3 websocket.exchange webrtc 通信 ネットワーク サーバー ミドルウェア">HTTP・ネットワーク →</a>
+      <a hidden href="../effects/" data-terms="effect async unsafe clock random environment process network console database filesystem llm エフェクト 権限 crypto 暗号 乱数 uuid.v4">エフェクト・権限・乱数 →</a>
+    </nav>
+    <div role="status" aria-live="polite"></div>
+  </div>
+  {sections.map(({id,title,data}) => (
+    <section id={id}>
+      <h2>{title}<span>{data.reduce((n,g) => n+g.entries.length,0)} 件</span></h2>
+      {data.map(group => (
+        <details id={key(group.name)}>
+          <summary>
+            <strong>{group.name}</strong>
+            <span>{group.entries.length} 件</span>
+            {group.description && <small>{group.description}</small>}
+          </summary>
+          {group.file && <div class="usage">
+            <code>import {group.name}</code>
+            <a href={import.meta.env.BASE_URL+'guide/'+group.guide+'/'}>使い方と例 →</a>
+            {Object.entries(group.imports).map(([alias, target]) => (
+              <a href={'#'+key(String(target))}>{alias} = {target}</a>
+            ))}
+          </div>}
+          <ul>
+            {group.entries.map(item => {
+              const name = group.file ? group.name+'.'+item.name : item.name
+              const id = key(name)
+              return <li id={id} data-api={name}>
+                <a href={'#'+id} aria-label={name+' へのリンク'}>#</a>
+                <code>
+                  {group.file && item.name.includes('.') && <b>impl {item.name.split('.')[0]} </b>}
+                  {item.signature}
+                </code>
+                {group.file && <a href={source+group.file+'#L'+item.line} aria-label={name+' の実装'}>実装</a>}
+              </li>
+            })}
+          </ul>
+        </details>
+      ))}
+    </section>
+  ))}
+</div>
+
+<script>
+  const input = document.querySelector<HTMLInputElement>('#find-api')!
+  const filters = input.closest<HTMLElement>('.filters')!
+  const status = filters.querySelector('[role=status]')!
+  const related = filters.querySelectorAll<HTMLElement>('[data-terms]')
+  const sections = Array.from(document.querySelectorAll<HTMLElement>('.catalog section'), section => ({
+    section, groups: Array.from(section.querySelectorAll('details'), group => ({
+      group, entries:Array.from(group.querySelectorAll<HTMLElement>('[data-api]'), row => ({
+        row, text:[group.querySelector('small')?.textContent, row.dataset.api, row.querySelector('code')!.textContent].join(' ').toLowerCase()
+      }))
+    }))
+  }))
+  function filter() {
+    const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    for (const link of related) link.hidden = !terms.length || !terms.every(t => link.dataset.terms!.includes(t))
+    let count = 0
+    for (const {section, groups} of sections) {
+      const initial = count
+      for (const {group, entries} of groups) {
+        const before = count
+        for (const {row,text} of entries) {
+          row.hidden = !terms.every(t => text.includes(t))
+          if (!row.hidden) count++
+        }
+        group.querySelector('summary span')!.textContent = (count - before)+' 件'
+        group.hidden = before === count
+        group.open = !group.hidden && terms.length > 0
+      }
+      section.querySelector('h2 span')!.textContent = (count - initial)+' 件'
+      section.hidden = initial === count
+    }
+    status.textContent = !terms.length ? '' : count ? count+' 件が一致しました' : '該当する標準モジュール・メソッドはありません。'
+  }
+  function reveal() {
+    const target = document.getElementById(location.hash.slice(1))
+    if (!target?.closest('.catalog')) return
+    if (input.value) {input.value = ''; filter()}
+    const group = target.closest('details')
+    if (group) group.open = true
+    target.scrollIntoView()
+  }
+  filters.hidden = false
+  input.addEventListener('input',filter)
+  window.addEventListener('hashchange',reveal)
+  filter()
+  reveal()
+</script>
+
+<style>
+  .catalog { margin-block: 1.5rem; overflow-wrap:anywhere }
+  .catalog [hidden] { display:none }
+  .catalog :is(section,details,li) { scroll-margin-top: calc(var(--sl-nav-height) + 1rem) }
+  .filters label { font-weight:650; color:var(--ink) }
+  input { width:100%; margin:.4rem 0; padding:.68rem 1rem; font:inherit; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:.5rem }
+  [role=status], span, small { font-size:.9rem; color:var(--muted); font-weight:400 }
+  h2 { margin:1.4rem 0 .8rem; font-size:1.2rem; color:var(--ink) }
+  span { margin-inline-start:.8rem }
+  details { border-top:1px solid var(--line) }
+  summary { cursor:pointer; padding:.85rem .3rem; color:var(--ink) }
+  summary:hover, summary::marker, li a { color:var(--red) }
+  strong, code { font-family:var(--sl-font-mono, monospace); font-size:.94rem }
+  small { display:block; margin:.25rem 0 0 1.1rem }
+  nav { display:flex; gap:1rem; flex-wrap:wrap }
+  .usage { display:flex; gap:.5rem 1rem; flex-wrap:wrap; align-items:baseline; padding:.6rem .8rem; background:var(--paper) }
+  ul { margin:.4rem 0 1rem; padding:0; list-style:none }
+  li { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:baseline; gap:.7rem; padding:.65rem .2rem; line-height:1.6 }
+  li+li { border-top:1px dashed var(--line) }
+  :is(details:target summary,li:target) { background:var(--sl-color-accent-low) }
+  a { font-size:.86rem; text-underline-offset:.2em }
+  li a:first-child { text-decoration:none }
+</style>

@@ -11,6 +11,20 @@ const types = {'.js':'text/javascript', '.css':'text/css', '.html':'text/html', 
 const path = process.env.SHIKI_BASE || '/'
 const base = 'https://guide.test' + path
 const built = new Set(readdirSync('dist', {recursive:true}))
+async function serveGuide(page, rejectWasm = () => false) {
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url())
+    if (!url.href.startsWith(base)) return route.abort()
+    let file = url.pathname.slice(path.length)
+    if (!file || file.endsWith('/')) file += 'index.html'
+    if (!built.has(file)) return route.abort()
+    if (file === 'shiki.wasm' && rejectWasm()) {
+      return route.fulfill({status:503, body:''})
+    }
+    return route.fulfill({body:readFileSync('dist/' + file), contentType:types[extname(file)] || 'application/octet-stream'})
+  })
+}
+
 test('Notebook mode handles edits, approvals, charts and switching back to a program', async t => {
   const executablePath = process.env.CHROME_BIN ||
     execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
@@ -23,17 +37,10 @@ test('Notebook mode handles edits, approvals, charts and switching back to a pro
     page.on('request', r => { if (r.url() === base + 'shiki.wasm') fetches++ })
     page.on('pageerror', e => errors.push(e.message))
     page.setDefaultTimeout(10000)
-    await page.route('**/*', route => {
-      const url = new URL(route.request().url())
-      if (!url.href.startsWith(base)) return route.abort()
-      let file = url.pathname.slice(path.length)
-      if (!file || file.endsWith('/')) file += 'index.html'
-      if (!built.has(file)) return route.abort()
-      if (file === 'shiki.wasm' && rejectNext) {
-        rejectNext = false
-        return route.fulfill({status:503, body:''})
-      }
-      return route.fulfill({body:readFileSync('dist/' + file), contentType:types[extname(file)] || 'application/octet-stream'})
+    await serveGuide(page, () => {
+      if (!rejectNext) return false
+      rejectNext = false
+      return true
     })
     await page.goto(base)
     await page.getByRole('link',{name:'なぜ Shiki？',exact:true}).first().click()
@@ -108,6 +115,50 @@ test('Notebook mode handles edits, approvals, charts and switching back to a pro
       await page.locator('#output').getByText('Hello, Shiki!', {exact:true}).waitFor()
       assert.equal(fetches, 3)
     }
+    assert.deepEqual(errors,[])
+    await page.close()
+  }
+})
+
+test('standard library search, public declarations and deep links', async t => {
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  t.after(() => browser.close())
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({viewport:{width,height:920}})
+    const errors = []
+    page.on('pageerror', e => errors.push(e.message))
+    page.setDefaultTimeout(10000)
+    await serveGuide(page)
+    await page.goto(base + 'reference/std/#std-exact-BigInt-add')
+    await page.locator('#std-exact-BigInt-add').waitFor()
+    const input = page.locator('#find-api')
+    const matches = page.locator('[data-api]:visible')
+    const modules = readdirSync('../crates/shiki-syntax/std').filter(f => f.endsWith('.shiki'))
+    assert.equal(await page.locator('#modules details').count(), modules.length)
+    const api = JSON.parse(readFileSync('../specification/edition-2026.json'))
+    assert.equal(await page.locator('#methods [data-api]').count(), Object.keys(api.methods).length)
+    assert.equal(await page.locator('[data-api="std.data.field"]').count(),0)
+    assert.doesNotMatch(await page.locator('[data-api="std.numpy.NDArray"]').textContent(), /storage/)
+    assert.match(await page.locator('#std-exact-BigInt-add').textContent(), /impl BigInt/)
+    await input.fill('time.parse')
+    assert.equal(await page.locator('#modules h2 span').textContent(),'1 件')
+    assert.equal(await page.locator('#std-time summary span').textContent(),'1 件')
+    assert.equal(await matches.count(),1)
+    assert.match(await matches.first().textContent(), /Result\[Timestamp, String\]/)
+    await input.fill('画像 resize')
+    assert.deepEqual(await matches.evaluateAll(items => items.map(i => i.dataset.api)), ['std.image.resize'])
+    await input.fill('String.byte_len')
+    assert.equal(await matches.count(),1)
+    await input.fill('WebSocket')
+    assert.ok(await page.locator('a[data-terms][href="../http/"]').isVisible())
+    await input.fill('no_such_method')
+    assert.equal(await matches.count(),0)
+    assert.match(await page.locator('.catalog [role=status]').textContent(), /該当する標準モジュール/)
+    await input.fill('Tensor')
+    assert.ok(await matches.count() > 1)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     assert.deepEqual(errors,[])
     await page.close()
   }
