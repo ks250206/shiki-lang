@@ -43,6 +43,7 @@ pub fn kernel_error(seed: u64) -> Result<f64, String> {
     use value::Value;
     let mut state = seed;
     let mut tensor = || Data {
+        nodes: None,
         spec: Numeric::Tensor(Dtype::F32, vec![1027]),
         values: (0..1027)
             .map(|_| {

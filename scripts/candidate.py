@@ -20,7 +20,8 @@ SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.sh
            "examples/iterators.shiki",
            "examples/fft/main.shiki", "examples/fft/signal.shiki",
            "examples/calibration/main.shiki", "examples/calibration/fit.shiki",
-           "examples/autodiff/main.shiki", "examples/autodiff/train.shiki")
+           "examples/autodiff/main.shiki", "examples/autodiff/train.shiki",
+           "examples/tensor_grad.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -156,6 +157,8 @@ def smoke(work, version, target):
             "wrong calibration output")
     require(cli("run", "examples/autodiff/main.shiki") == "Ok((38, [37, 24]))\n50.00 Ohm\n0.100 V\n",
             "wrong autodiff output")
+    require(cli("run", "examples/tensor_grad.shiki") == "112.75\n[2.5, 3.5, 9.5, 5.5, 8, 21.5]\nOk([8, 12, 8, 12])\n",
+            "wrong tensor-grad output")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

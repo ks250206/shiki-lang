@@ -101,7 +101,6 @@ fn singular_gradients_and_unsupported_paths_fail_closed() {
         "x.grad(fn(y: F64) { y }).unwrap_or(0.0)",
         "x.to_string().to_f64().unwrap_or(0.0)",
         "x.to_fixed(1).unwrap_or(\"0\").to_f64().unwrap_or(0.0)",
-        "Tensor[F64,1]([x]).sum()",
         "Quantity[F64, Volt](x).value()",
         "Complex(x, 1.0).real()",
         "{ let z = [x].fft(); x }",
@@ -156,4 +155,62 @@ fn bounded_tape_handles_long_chains_iteratively() {
     "#)
     .unwrap();
     assert_eq!(out, "Ok(1)\ntrue\ntrue\n");
+}
+
+#[test]
+fn tensor_loss_matches_finite_differences_with_shared_weights() {
+    assert_eq!(
+        run(r#"
+        let f = fn(p: Array[F64]) {
+          let a = Tensor[F64, 2, 3](p)
+          let z = a.matmul(a.transpose()).add_bias(Tensor[F64, 2]([p[2], p[4]]))
+          let h = z.tanh()
+          (h * h + z).mean()
+        }
+        let p = [0.1, 0.2, 0.8, -0.4, 0.5, 0.0]
+        let eps = 1.0e-6
+        match p.value_and_grad(f) {
+          Ok(pair) => {
+            assert pair.0 == f(p)
+            for i in 0..<6 {
+              let mut hi = p
+              let mut lo = p
+              hi[i] = hi[i] + eps
+              lo[i] = lo[i] - eps
+              assert ((f(hi) - f(lo)) / (2.0 * eps) - pair.1[i]).abs() < 1.0e-7
+            }
+          },
+          Err(e) => println(e),
+        }
+        let a = Tensor[F64, 3]([-2.0, 0.0, 3.0])
+        match a.grad(fn(t: Tensor[F64, 3]) { (t.relu() * t.stop_gradient()).sum() }) {
+          Ok(g) => println(g.data()),
+          Err(e) => println(e),
+        }
+    "#)
+        .unwrap(),
+        "[0, 0, 3]\n"
+    );
+}
+
+#[test]
+fn tensor_losses_reject_unsupported_paths_and_shapes() {
+    for expr in [
+        "a.solve(Tensor[F64, 1]([1.0]))",
+        "a.least_squares(Tensor[F64, 1]([1.0]))",
+        "a.to_csv()",
+    ] {
+        let src = format!(
+            "println(1.0.grad(fn(x: F64) {{ let a = Tensor[F64,1,1]([x]); let z = {expr}; x }}).is_err())"
+        );
+        assert_eq!(run(&src).unwrap(), "true\n", "{expr}");
+    }
+    for expr in [
+        "a.add_bias(Tensor[F32, 2]([1.0, 2.0]))",
+        "a.add_bias(Tensor[F64, 1]([1.0]))",
+        "a.grad(fn(t: Tensor[F64,1,1]) { t.sum() })",
+    ] {
+        let src = format!("let a = Tensor[F32,1,1]([1.0]); let z = {expr}");
+        assert!(run(&src).is_err(), "{expr}");
+    }
 }

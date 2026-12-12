@@ -22,6 +22,7 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('fft/main'), 'signal.shiki': source('fft/signal')}, '8 Hz  1.00 V\n24 Hz  0.50 V\n'],
     [{[main]: source('calibration/main'), 'fit.shiki': source('calibration/fit')}, '2 points  50.00 Ohm  0.120 V  RMS 25.82 mV\n6 points  50.00 Ohm  0.100 V  RMS 16.33 mV\n'],
     [{[main]: source('autodiff/main'), 'train.shiki': source('autodiff/train')}, 'Ok((38, [37, 24]))\n50.00 Ohm\n0.100 V\n'],
+    [{[main]: source('tensor_grad')}, '112.75\n[2.5, 3.5, 9.5, 5.5, 8, 21.5]\nOk([8, 12, 8, 12])\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],

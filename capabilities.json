@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.11.0-dev",
+  "version": "1.12.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -27,7 +27,7 @@
     ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records"],
     ["Data exchange", "partial", "Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets"],
     ["Science", "partial", "Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
-    ["Automatic differentiation", "partial", "First-order reverse mode for pure F64 and Array[F64] losses, value_and_grad, grad, stop_gradient and scalar math"],
+    ["Automatic differentiation", "partial", "First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math"],
     ["Linear algebra", "partial", "Shape-checked F32/F64 dense square solves and full-column-rank least squares, vector or multiple right-hand sides, column-pivoted QR on CPU"],
     ["Signal processing", "partial", "Unit-preserving radix-2 FFT and inverse, F64 sine and cosine, one-sided voltage spectra with optional periodic Hann window"],
     ["EIS", "partial", "Reusable Shiki spectrum analysis, Nyquist and Bode data, optional single-RC parameter estimation and complex RMS residuals"],
@@ -38,6 +38,6 @@
     ["AI", "partial", "Local chat completions with integer JSON Schema and independent output validation"],
     ["Async", "partial", "Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter"],
     ["Host", "partial", "CLI arguments, opt-in stdin, stderr, directory-scoped UTF-8 file access and explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT"],
-    ["Kernels", "partial", "SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply, seeded error reports"]
+    ["Kernels", "partial", "SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply and forward/reverse matmul, seeded error reports"]
   ]
 }

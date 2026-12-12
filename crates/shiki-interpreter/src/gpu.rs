@@ -1,4 +1,4 @@
-//! Only three fixed kernels cross the device boundary. No guest code, handles
+//! Only fixed kernels cross the device boundary. No guest code, handles
 //! or host pointers are interpolated into shader text.
 use std::{cell::RefCell, sync::mpsc};
 use wgpu::util::DeviceExt;
@@ -46,20 +46,57 @@ pub(crate) fn compute(op: &str, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String
     DEVICE.with_borrow(|dev| {
         dev.as_ref()
             .ok_or("no active GPU device")?
-            .dispatch(op, a, b)
+            .dispatch(op, a, b, None)
     })
 }
+pub(crate) fn matmul(a: &[f64], b: &[f64], dims: [usize; 3]) -> Result<Vec<f64>, String> {
+    DEVICE.with_borrow(|dev| {
+        dev.as_ref()
+            .ok_or("no active GPU device")?
+            .dispatch("matmul", a, b, Some(dims))
+    })
+}
+
 impl Context {
-    fn dispatch(&self, op: &str, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
-        if a.len() != b.len()
-            || a.is_empty()
-            || a.len() > 1_048_576
-            || !matches!(op, "+" | "-" | "*")
+    fn dispatch(
+        &self,
+        op: &str,
+        a: &[f64],
+        b: &[f64],
+        dims: Option<[usize; 3]>,
+    ) -> Result<Vec<f64>, String> {
+        let (len, body) = match dims {
+            Some([m, k, n])
+                if m.checked_mul(k) == Some(a.len()) && k.checked_mul(n) == Some(b.len()) =>
+            {
+                let len = m.checked_mul(n).ok_or("invalid matrix size")?;
+                (
+                    len,
+                    format!(
+                        r#"
+    let row = i / {n}u;
+    let col = i % {n}u;
+    var sum = 0.0f;
+    for (var t = 0u; t < {k}u; t++) {{
+        sum += a[row * {k}u + t] * b[t * {n}u + col];
+    }}
+    out[i] = sum;"#
+                    ),
+                )
+            }
+            None if a.len() == b.len() && matches!(op, "+" | "-" | "*") => {
+                (a.len(), format!("out[i] = a[i] {op} b[i];"))
+            }
+            _ => return Err("unsupported GPU dispatch".into()),
+        };
+        if [a.len(), b.len(), len]
+            .into_iter()
+            .any(|n| !(1..=1_048_576).contains(&n))
         {
-            return Err("unsupported GPU dispatch".into());
+            return Err("invalid GPU buffer length".into());
         }
         let device = &self.device;
-        let size = (a.len() * 4) as u64;
+        let size = (len * 4) as u64;
         let src = format!(
             r#"
 @group(0) @binding(0) var<storage,read> a: array<f32>;
@@ -68,13 +105,13 @@ impl Context {
 @compute @workgroup_size(64)
 fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
     let i = index.x;
-    if (i < arrayLength(&out)) {{ out[i] = a[i] {op} b[i]; }}
+    if (i < arrayLength(&out)) {{ {body} }}
 }}
 "#
         );
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shiki elementwise"),
+            label: Some("shiki tensor"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -131,7 +168,7 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups((a.len() as u32).div_ceil(64), 1, 1);
+            pass.dispatch_workgroups((len as u32).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
         self.queue.submit([encoder.finish()]);
