@@ -46,7 +46,7 @@ impl Checked<'_> {
         self.runtime
             .iter()
             .copied()
-            .filter(|&name| !matches!(name, "inference" | "random" | "crypto"))
+            .filter(|&name| !matches!(name, "eis" | "inference" | "random" | "crypto"))
             .collect()
     }
 
@@ -152,6 +152,7 @@ impl Checked<'_> {
                     "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),
                     "safetensors" => include_str!("standard/safetensors.rs"),
+                    "eis" => include_str!("standard/eis.rs"),
                     "inference" => include_str!("standard/inference.rs"),
                     "random" => include_str!("standard/random.rs"),
                     _ => unreachable!(),

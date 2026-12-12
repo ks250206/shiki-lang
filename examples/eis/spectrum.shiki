@@ -1,130 +1,15 @@
 module spectrum
+import std.eis as eis
 
-struct Row { frequency_hz: F64, real_ohm: F64, imag_ohm: F64 }
-
-pub struct Point {
-  pub frequency_hz: F64,
-  pub real_ohm: F64,
-  pub imag_ohm: F64,
-  pub nyquist_y_ohm: F64,
-  pub magnitude_ohm: F64,
-  pub phase_deg: F64,
+// The CLI and interactive plot use the same checked spectrum report.
+pub fn report(text: String, estimate: Bool) -> Result[String, String] {
+  eis.report(text, estimate)
 }
 
-pub struct Fit {
-  pub series_ohm: F64,
-  pub parallel_ohm: F64,
-  pub capacitance_f: F64,
-  pub peak_hz: F64,
-  pub rms_ohm: F64,
-}
-
-pub struct Spectrum { pub points: Array[Point], pub fit: Option[Fit] }
-
-fn impedance(r: Row) -> Complex[Quantity[F64, Ohm]] {
-  Complex(Quantity[F64, Ohm](r.real_ohm), Quantity[F64, Ohm](r.imag_ohm))
-}
-
-fn point(r: Row) -> Point {
-  let z = impedance(r)
-  Point {
-    frequency_hz: r.frequency_hz,
-    real_ohm: z.real().value(),
-    imag_ohm: z.imag().value(),
-    nyquist_y_ohm: -z.imag().value(),
-    magnitude_ohm: z.abs().value(),
-    phase_deg: z.arg() * (180.0 / 3.141592653589793),
-  }
-}
-
-// For Rs + Rp / (1 + j f/fp), real = Rs + fp * (-imag/f).
-// Fit that line by centered least squares, then estimate Rp by averaging.
-fn fit_rc(rows: Array[Row]) -> Result[Fit, String] {
-  if rows.len() < 3 {
-    return Err("RC fit requires at least three frequencies")
-  }
-  let n = rows.len().to_f64()
-  let mut sum_x = 0.0
-  let mut sum_u = 0.0
-  for r in rows {
-    sum_x = sum_x + r.real_ohm
-    sum_u = sum_u - r.imag_ohm / r.frequency_hz
-  }
-  let x = sum_x / n
-  let u = sum_u / n
-  let mut cov = 0.0
-  let mut variance = 0.0
-  for r in rows {
-    let du = -r.imag_ohm / r.frequency_hz - u
-    cov = cov + (r.real_ohm - x) * du
-    variance = variance + du * du
-  }
-  if !variance.is_finite() || variance <= 0.0 {
-    return Err("degenerate RC spectrum")
-  }
-  let peak = cov / variance
-  if !peak.is_finite() || peak <= 0.0 {
-    return Err("invalid RC peak frequency")
-  }
-  let series = x - peak * u
-  if !series.is_finite() || series < 0.0 {
-    return Err("invalid series resistance")
-  }
-  let mut sum_r = 0.0
-  for r in rows {
-    sum_r = sum_r + (r.real_ohm - series - r.imag_ohm * (r.frequency_hz / peak))
-  }
-  let rp = Quantity[F64, Ohm](sum_r / n)
-  if !rp.is_finite() || rp.value() <= 0.0 {
-    return Err("invalid parallel resistance")
-  }
-  let f = Quantity[F64, Hz](peak)
-  let tau: Quantity[F64, Second] = Quantity[F64, One](1.0) / (6.283185307179586 * f)
-  let c: Quantity[F64, Farad] = tau / rp
-  if !c.is_finite() || c.value() <= 0.0 {
-    return Err("invalid capacitance")
-  }
-  let offset = Complex(Quantity[F64, Ohm](series), Quantity[F64, Ohm](0.0))
-  let mut error = 0.0
-  for r in rows {
-    let model = offset + rp / Complex(1.0, r.frequency_hz / peak)
-    let delta = (impedance(r) - model).abs().value()
-    error = error + delta * delta
-  }
-  let rms = (error / n).sqrt()
-  if !rms.is_finite() {
-    return Err("non-finite model residual")
-  }
-  Ok(Fit { series_ohm: series, parallel_ohm: rp.value(), capacitance_f: c.value(), peak_hz: peak, rms_ohm: rms })
-}
+pub type Point = eis.Point
+pub type Fit = eis.Fit
+pub type Spectrum = eis.Spectrum
 
 pub fn analyze(text: String, estimate: Bool) -> Result[Spectrum, String] {
-  let rows: Array[Row] = Csv.decode(text)?
-  if rows.is_empty() {
-    return Err("empty spectrum")
-  }
-  let mut previous = 0.0
-  let mut increasing = false
-  for (i, r) in rows.iter().enumerate() {
-    let context = "CSV record " + (i + 2).to_string() + ": "
-    let f = r.frequency_hz
-    if f <= 0.0 {
-      return Err(context + "frequency must be positive")
-    }
-    if i == 1 { increasing = f > previous }
-    if i > 0 && (f == previous || (f > previous) != increasing) {
-      return Err(context + "expected strictly monotonic frequencies")
-    }
-    let norm = impedance(r).abs()
-    if !norm.is_finite() || norm.value() == 0.0 {
-      return Err(context + "expected finite nonzero magnitude")
-    }
-    previous = f
-  }
-  let fit = if estimate { Some(fit_rc(rows)?) } else { None }
-  Ok(Spectrum { points: rows.iter().map(point).collect(), fit: fit })
-}
-
-pub fn report(text: String, estimate: Bool) -> Result[String, String] {
-  Json.encode(analyze(text, estimate)?)
+  eis.analyze(text, estimate)
 }

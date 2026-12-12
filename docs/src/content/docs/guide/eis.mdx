@@ -1,6 +1,6 @@
 ---
 title: インピーダンス解析
-description: EIS の CSV を Shiki で読み、ナイキスト線図とボード線図で確認します。単一の並列 RC 回路を仮定した推定も試せます。
+description: std.eis でナイキスト線図とボード線図の点を求め、等価回路を組み立てて複素非線形最小二乗法でパラメーターと標準誤差を推定します。
 ---
 
 import Spectrum from '../../../Spectrum.astro'
@@ -11,7 +11,7 @@ import Spectrum from '../../../Spectrum.astro'
 
 <Spectrum />
 
-ブラウザ内で [Shiki の解析モジュール](https://github.com/ks250206/shiki-lang/blob/main/examples/eis/spectrum.shiki) を実行します。入力データは送信されません。ソースを含む入力と出力は各 64 KiB までです。大きなデータは下の CLI を使ってください。
+ブラウザ内で [標準ライブラリの std.eis](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-syntax/std/eis.shiki) を実行します。入力データは送信されません。ソースを含む入力と出力は各 64 KiB までです。大きなデータは下の CLI を使ってください。
 
 - **Nyquist** は横軸が実部、縦軸が虚部の符号を反転した値です。両軸を同じ縮尺で表示します。
 - **Bode** は周波数を横軸に取り、絶対値または位相角を縦軸に取ります。周波数と絶対値は対数目盛、位相は度数です。
@@ -43,10 +43,85 @@ mkdir reports
 
 1 回目は `points` に周波数ごとの値を記録し、`fit` は `null` になります。2 回目は `fit` に推定値と複素残差の二乗平均平方根を追加します。標準入力を読むには `--stdin` を `--` の前に付け、入力ファイル名に `-` を指定します。
 
-## 推定の前提
+## 単一の RC 回路を簡易推定する
 
-`--fit-rc` は 3 点以上に対して、抵抗 Rs に並列回路 Rp ∥ C を直列接続したモデルを使います。周波数 f に対するインピーダンスは `Z = Rs + Rp / (1 + j f / fp)` です。
+`--fit-rc` は `std.eis` の `fit_rc(rows)` を使います。3 点以上に対して、抵抗 Rs に並列回路 Rp ∥ C を直列接続したモデルを使います。周波数 f に対するインピーダンスは `Z = Rs + Rp / (1 + j f / fp)` です。
 
 実部を `x`、虚部を `y` とすると、`x = Rs + fp × (−y / f)` が成り立ちます。直線の最小二乗法で切片 Rs と傾き fp を求めます。`x − Rs − y × f / fp` の平均が Rp で、静電容量は `C = 1 / (2π fp Rp)` です。
 
 残差 RMS は各測定点とモデルの差の大きさから求め、単位は Ω です。周波数範囲にピークが入らない場合や複数の緩和過程が重なる場合は推定値が不安定になります。実測値ではまず推定を外し、軌跡を確認してください。残差が小さくても物理的な回路が一意に定まるとは限りません。
+
+## 単位を指定して等価回路を組み立てる
+
+`std.eis` の `Circuit` は、素子を `Series(a, b)` で直列、`Parallel(a, b)` で並列につなぐ型です。各素子に初期値を与えます。例えば抵抗の単位をコンデンサーに指定すると型検査で止まります。
+
+| 素子 | 引数の単位 | インピーダンス Z またはアドミタンス Y |
+| --- | --- | --- |
+| `R(r)` | `Ohm` | `Z = r` |
+| `C(c)` | `Farad` | `Z = 1 / (jωc)` |
+| `L(l)` | `Henry` | `Z = jωl` |
+| `Cpe(q, α)` | `Siemens` と `One` | `Y = q (jω / ω₀)^α` |
+| `Warburg(σ)` | `Ohm` | `Z = σ (1 − j) / √(ω / ω₀)` |
+
+ここで `ω = 2πf`、基準角周波数 `ω₀ = 1 rad/s` です。分数べきの引数を無次元にするため、CPE の `q` は基準角周波数でのアドミタンスの絶対値、半無限拡散の Warburg 係数 `σ` は同じ点でのインピーダンスの実部として表します。指数の範囲は `0 < α ≤ 1` です。
+
+`eis.point(row)` は周波数・実部・虚部からプロット用の値を作ります。`eis.impedance(circuit, frequency)` は指定周波数におけるモデルの複素インピーダンスを求めます。次の関数は、直列抵抗と、二重層容量に対して電荷移動抵抗・拡散要素の直列枝を並列に置いた Randles 回路を作ります。
+
+```shiki
+import std.eis as eis
+
+fn randles() -> eis.Circuit {
+  let rs = eis.R(Quantity[F64, Ohm](2.0))
+  let c = eis.C(Quantity[F64, Farad](0.0002))
+  let rp = eis.R(Quantity[F64, Ohm](8.0))
+  let w = eis.Warburg(Quantity[F64, Ohm](3.0))
+  eis.Series(rs, eis.Parallel(c, eis.Series(rp, w)))
+}
+```
+
+## 複素非線形最小二乗法で推定する
+
+`eis.fit(initial, rows, weighting)` は Levenberg–Marquardt 法で実部と虚部を同時に当てはめます。各測定点の残差は「測定値 − モデル値」です。次の例は `examples/eis/nonlinear.shiki` で実行できます。
+
+```shiki
+import std.eis as eis
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let initial = eis.Series(
+    eis.R(Quantity[F64, Ohm](1.7)),
+    eis.Parallel(eis.R(Quantity[F64, Ohm](7.0)), eis.C(Quantity[F64, Farad](0.0003)))
+  )
+  let rows = [
+    eis.Row { frequency_hz: 10.0, real_ohm: 9.92079207920792, imag_ohm: -0.792079207920792 },
+    eis.Row { frequency_hz: 100.0, real_ohm: 6.0, imag_ohm: -4.0 },
+    eis.Row { frequency_hz: 1000.0, real_ohm: 2.07920792079208, imag_ohm: -0.792079207920792 },
+  ]
+  let estimate = eis.fit(initial, rows, eis.Uniform)?
+  println(estimate.parameters)
+  println(estimate.standard_errors)
+  println(estimate.rms)
+  let z = eis.impedance(estimate.parameters, Quantity[F64, Hz](100.0))?
+  println(z)
+  Ok(())
+}
+```
+
+```sh
+./shiki run examples/eis/nonlinear.shiki
+```
+
+直列抵抗は約 2 Ω、並列抵抗は約 8 Ω、静電容量は約 199 µF になります。100 Hz でのインピーダンスは約 6 − 4j Ω です。測定 CSV を使う場合は `let rows: Array[eis.Row] = Csv.decode(text)?` として同じ関数に渡します。
+
+### 重みと標準誤差を読む
+
+目的関数は複素残差の絶対値の二乗に各点の重みを掛けた総和です。
+
+- `eis.Uniform` は全点の重みを 1 にします。
+- `eis.Modulus` は各点の重みを `1 / |Z測定|²` とし、相対的なずれを評価します。
+- `eis.Coefficients(weights)` は正の有限な係数を測定点ごとに指定します。測定誤差の標準偏差が分かる場合は分散の逆数を使えます。
+
+`parameters` と `standard_errors` は初期回路と同じ形で、各素子の値と同じ単位を持ちます。`residuals` は入力順の `Array[Complex[Quantity[F64, Ohm]]]`、`rms` は重みを掛けない残差 RMS（Ω）、`iterations` は反復回数です。
+
+標準誤差は、測定点数を N、パラメーター数を p として、最終点のヤコビ行列から求めた `(JᵀWJ)⁻¹` に「重み付き残差平方和 ÷ (2N − p)」を掛け、対角成分の平方根を取った局所近似です。測定誤差の独立性と重みの妥当性を仮定しています。初期値を変えて結果の安定性も確認してください。
+
+パラメーターは16個まで、測定点は4,096点までで `2N > p` が必要です。初期値が正の有限値でない場合、成分を独立に推定できない場合、または100回以内に収束しない場合は `Err` になります。単一の円弧に近いデータでは、`fit_rc` の推定値を最初の候補にできます。

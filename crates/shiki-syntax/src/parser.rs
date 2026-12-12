@@ -1857,6 +1857,7 @@ impl<'a> Parser<'a> {
                         | "Hash"
                         | "Regex"
                         | "Safetensors"
+                        | "Eis"
                         | "BigInt"
                         | "BigFloat"
                         | "Decimal"
