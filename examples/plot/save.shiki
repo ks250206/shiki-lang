@@ -1,0 +1,11 @@
+import chart
+import std.plot as plot
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let args = (await Cli.args())?
+  let path = args.get(0).ok_or("expected output.svg")?
+  let svg = plot.svg("電流と電圧の関係", chart.panels()?)?
+  (await Fs.write_text(path, svg))?
+  println(path)
+  Ok(())
+}

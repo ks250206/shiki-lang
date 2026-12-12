@@ -1,0 +1,25 @@
+module chart
+import std.plot as plot
+
+pub fn panels() -> Result[Array[plot.Panel], String] {
+  let i = [0.0, 0.01, 0.02, 0.03, 0.04, 0.05]
+  let v = [0.12, 0.58, 1.10, 1.60, 2.08, 2.62]
+  let a = Tensor[F64, 6, 2]([0.0, 1.0, 0.01, 1.0, 0.02, 1.0, 0.03, 1.0, 0.04, 1.0, 0.05, 1.0])
+  let coeff = a.least_squares(Tensor[F64, 6](v))?
+  let r = Quantity[F64, Ohm](coeff.data()[0])
+  let b = Quantity[F64, Volt](coeff.data()[1])
+  let current = i.iter().map(fn(x: F64) { Quantity[F64, Ampere](x) }).collect()
+  let measured = v.iter().map(fn(y: F64) { Quantity[F64, Volt](y) }).collect()
+  let fitted = current.iter().map(fn(x: Quantity[F64, Ampere]) { x * r + b }).collect()
+  let residual = (0..<6).map(fn(j: Int) { measured[j] - fitted[j] }).collect()
+  let x = current.coordinates()
+  let axis = plot.Axis { label: "電流", low: 0.0, high: 0.05, intervals: 5 }
+  let volts = plot.Axis { label: "電圧", low: 0.0, high: 3.0, intervals: 3 }
+  let error = plot.Axis { label: "残差", low: -0.03, high: 0.03, intervals: 6 }
+  let top = plot.panel(axis, volts, [
+      plot.line("最小二乗", x, fitted.coordinates()),
+      plot.scatter("測定値", x, measured.coordinates()),
+    ])?
+  let bottom = plot.panel(axis, error, [plot.bar("測定 − 推定", x, residual.coordinates())])?
+  Ok([top, bottom])
+}

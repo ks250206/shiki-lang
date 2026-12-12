@@ -61,6 +61,7 @@ fn differential_execution() {
     cases.push(root.join("examples/neural/main.shiki"));
     cases.push(root.join("examples/numerics.shiki"));
     cases.push(root.join("examples/classification.shiki"));
+    cases.push(root.join("examples/plot/main.shiki"));
     cases.push(root.join("examples/kernel.shiki"));
     cases.push(root.join("examples/equality.shiki"));
     cases.push(fixture.clone());

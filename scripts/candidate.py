@@ -28,7 +28,9 @@ SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.sh
            "examples/formats.shiki",
            "examples/daylight.shiki", "examples/clock.shiki",
            "examples/localization.shiki",
-           "examples/images.shiki", "examples/thumbnail.shiki")
+           "examples/images.shiki", "examples/thumbnail.shiki",
+           "examples/plot/main.shiki", "examples/plot/chart.shiki",
+           "examples/plot/save.shiki", "examples/plot/notebook.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -180,6 +182,11 @@ def smoke(work, version, target):
             "wrong localization output")
     require(cli("run", "examples/images.shiki") == "Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n",
             "wrong images output")
+    chart = json.loads(cli("run", "examples/plot/main.shiki"))
+    require(chart["shiki_plot"] == 1 and len(chart["panels"]) == 2 and
+            chart["panels"][1]["y"]["label"] == "残差 (Volt)", "wrong plot output")
+    notebook = cli("notebook", "examples/plot/notebook.shiki", "--html")
+    require("renderNotebook" in notebook and "histogram" in notebook, "missing notebook plot")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

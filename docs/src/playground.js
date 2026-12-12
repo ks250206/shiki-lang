@@ -1,3 +1,4 @@
+import {readPlot, renderPlot} from '../../crates/shiki-cli/src/plot.mjs'
 import { EditorState } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, highlightActiveLine } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
@@ -52,6 +53,8 @@ const view = new EditorView({parent: byId('editor')})
 function message(state, label, text) {
   status.dataset.state = output.dataset.state = state
   status.textContent = label
+  byId('chart-output').replaceChildren()
+  output.hidden = false
   output.textContent = text
   jump.hidden = true
   byId('fill-hole').hidden = true
@@ -129,6 +132,11 @@ function display({code, stdout, stderr}, mode) {
   if (!code) {
     message('success', mode === 'run' ? '実行完了' : '型検査完了',
       mode === 'check' ? '型エラーはありません。' : stdout || '出力はありません。')
+    const figure = mode === 'run' && readPlot(stdout)
+    if (figure) {
+      output.hidden = true
+      renderPlot(byId('chart-output'),figure)
+    }
     return
   }
   message('error', 'エラー', (stdout || '') + stderr)

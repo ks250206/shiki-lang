@@ -16,6 +16,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki inspect file.shiki` | [型付き Hole とリビジョンを確認](../../guide/assist/) |
 | `shiki patch file.shiki edit.json` | 式を補って再検査し、変更後のソースを標準出力に表示 |
 | `shiki notebook file.shiki` | 関数をセルとして依存順に計算 |
+| `shiki notebook file.shiki --html` | [対話型の図](../../guide/plot/) を含む自己完結した HTML を標準出力に書く |
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |

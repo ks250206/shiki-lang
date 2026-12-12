@@ -117,6 +117,7 @@
     "Array[Char].sorted": "fn() -> Array[Char]",
     "Array[Complex[F64]].fft": "fn() -> Result[Array[Complex[F64]], String]",
     "Array[Complex[F64]].ifft": "fn() -> Result[Array[Complex[F64]], String]",
+    "Array[F64].coordinates": "fn() -> (String, Array[F64])",
     "Array[F64].fft": "fn() -> Result[Array[Complex[F64]], String]",
     "Array[F64].grad": "fn(fn(Array[F64]) -> F64) -> Result[Array[F64], String]",
     "Array[F64].sorted": "fn() -> Array[F64]",

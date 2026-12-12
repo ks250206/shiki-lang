@@ -117,6 +117,30 @@ pub(crate) trait Operations: Sized {
             (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), "is_finite") => {
                 Value::Lit(Literal::Bool(x.is_finite()))
             }
+            (Value::Array(xs, _), "coordinates") => {
+                use shiki_syntax::Numeric;
+                // The static array element type already guarantees one dimension.
+                let (label, values) = if let Some(Value::Data(first)) = xs.first() {
+                    let Numeric::Quantity(unit) = first.spec else {
+                        unreachable!()
+                    };
+                    let nums = xs
+                        .iter()
+                        .map(|x| {
+                            let Value::Data(v) = x else { unreachable!() };
+                            Value::Lit(Literal::Float(v.values[0]))
+                        })
+                        .collect();
+                    (unit.to_string(), Value::array(nums, span)?)
+                } else {
+                    (String::new(), base.clone())
+                };
+                Value::variant(
+                    shiki_syntax::TUPLE,
+                    vec![Value::Lit(Literal::String(label)), values],
+                    span,
+                )?
+            }
             (Value::Array(xs, _), "fft" | "ifft") => {
                 crate::science::fourier(xs, op == "ifft", span)?
             }

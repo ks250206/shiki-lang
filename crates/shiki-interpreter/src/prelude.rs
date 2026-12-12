@@ -17,6 +17,7 @@ pub const METHODS: &[&str] = &[
     "checked_sub",
     "collect",
     "contains",
+    "coordinates",
     "contains_key",
     "cos",
     "count",
@@ -106,7 +107,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     }
     for element in [Ty::F64, Ty::Numeric(Numeric::Complex(None))] {
         let array = Array(Box::new(element));
-        for name in ["fft", "ifft", "grad", "value_and_grad"] {
+        for name in ["fft", "ifft", "grad", "value_and_grad", "coordinates"] {
             if let Some(method) = signature(&array, name, |_| unreachable!()) {
                 api.insert(format!("{array}.{name}"), method.to_string());
             }
@@ -217,6 +218,17 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             )
         }
         (Int | Bool | Ty::Char | Ty::F64, "to_string") => (vec![], Ty::String),
+        (Array(t), "coordinates")
+            if matches!(t.as_ref(), Ty::F64 | Ty::Numeric(Numeric::Quantity(_))) =>
+        {
+            (
+                vec![],
+                Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![Ty::String, Array(Box::new(Ty::F64))],
+                ),
+            )
+        }
         (Array(t), "fft" | "ifft") => {
             let unit = match t.as_ref() {
                 Ty::Numeric(Numeric::Complex(dim)) => *dim,

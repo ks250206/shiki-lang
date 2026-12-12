@@ -1,0 +1,30 @@
+---
+import { readFileSync } from 'node:fs'
+const files = Object.fromEntries(['main.shiki','chart.shiki'].map(name =>
+  [name, readFileSync('../examples/plot/' + name, 'utf8')]))
+---
+<div class="measurement-plot" data-files={JSON.stringify(files)}>
+  <p role="status">Shiki で測定値を計算しています…</p>
+</div>
+<script>
+  import {runReport} from './analysis-worker.js'
+  import {readPlot, renderPlot} from '../../crates/shiki-cli/src/plot.mjs'
+  async function display() {
+    const root = document.querySelector<HTMLElement>('.measurement-plot')
+    if (!root) return
+    try {
+      const figure = readPlot(JSON.stringify(await runReport(JSON.parse(root.dataset.files!))))
+      if (!figure) throw new Error('invalid figure')
+      root.replaceChildren()
+      renderPlot(root,figure)
+    } catch {
+      root.textContent = '図を計算できませんでした。Playground でコードと実行結果を確認できます。'
+    }
+  }
+  display()
+</script>
+<style>
+  .measurement-plot { overflow: hidden; border: 1px solid #c6d8d5; border-radius: 14px; }
+  .measurement-plot :global(*) { margin: 0; }
+  .measurement-plot :global(button:focus-visible) { outline: 2px solid #137578; }
+</style>

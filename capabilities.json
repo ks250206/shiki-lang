@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.15.0-dev",
+  "version": "1.16.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -28,6 +28,7 @@
     ["Data exchange", "partial", "Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets"],
     ["Science", "partial", "Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
     ["Automatic differentiation", "partial", "First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math"],
+    ["Plotting", "partial", "Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export"],
     ["Images", "partial", "Bounded PNG/JPEG codecs, RGB8 crop, nearest-neighbor resize, grayscale, 3x3 convolution and HWC tensor inputs, policy-controlled byte I/O"],
     ["Data and time", "partial", "Typed TOML/YAML, pure codec adapters, RFC 3339 milliseconds, bundled IANA zones, Clock effect, Japanese and English localization in the interpreter"],
     ["Scientific modules", "partial", "Pure Shiki modules std.nn (dense, dropout, SGD, Adam, checkpoints), std.numeric (interpolation, Simpson, RK4, minimization, CSR), std.ml (univariate regression, binary classification and validation)"],

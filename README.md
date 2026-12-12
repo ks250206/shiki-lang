@@ -10,7 +10,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.15.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.16.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -37,25 +37,24 @@ cargo run --locked -- compat --against specification/edition-2026.json
 
 [Solve a linear system and fit a calibration line](https://ks250206.github.io/shiki-lang/guide/linear/) with `examples/calibration/main.shiki`. Compare two endpoint measurements with a least-squares fit to all six.
 
-[AI, scientific computing and standard library roadmap](https://ks250206.github.io/shiki-lang/reference/roadmap/) covers the current subset and planned work on autodiff, neural networks, statistics, plotting, image processing, serialization, time and internationalization.
+### AI and scientific workflows
 
-[Compute gradients in one reverse pass](https://ks250206.github.io/shiki-lang/guide/autodiff/) with `examples/autodiff/main.shiki`. Fit a line to six readings and check the learned coefficients against a QR solve.
+The [roadmap](https://ks250206.github.io/shiki-lang/reference/roadmap/) tracks the implemented scope and remaining work. Run the examples below with `shiki run` or open the linked guides to use Playground.
 
-[Differentiate matrix products](https://ks250206.github.io/shiki-lang/guide/tensor-grad/) with `examples/tensor_grad.shiki` on CPU or WebGPU.
+| Guide | Example |
+| --- | --- |
+| [Compute gradients in one reverse pass](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/autodiff/main.shiki` |
+| [Differentiate matrix products](https://ks250206.github.io/shiki-lang/guide/tensor-grad/) | `examples/tensor_grad.shiki` |
+| [Train and reload a two-layer network](https://ks250206.github.io/shiki-lang/guide/neural/) | `examples/neural/main.shiki` |
+| [Integrate functions and solve an ODE](https://ks250206.github.io/shiki-lang/guide/numerics/) | `examples/numerics.shiki` |
+| [Fit and cross-validate small models](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/classification.shiki` |
+| [Adapt typed TOML and YAML](https://ks250206.github.io/shiki-lang/guide/formats/) | `examples/formats.shiki` |
+| [Resolve ambiguous local times](https://ks250206.github.io/shiki-lang/guide/daylight/) | `examples/daylight.shiki` |
+| [Localize a measurement report](https://ks250206.github.io/shiki-lang/guide/localization/) | `examples/localization.shiki` |
+| [Decode, process and normalize images](https://ks250206.github.io/shiki-lang/guide/images/) | `examples/images.shiki` |
+| [Plot measurements and residuals](https://ks250206.github.io/shiki-lang/guide/plot/) | `examples/plot/main.shiki` |
 
-[Train and reload a two-layer network](https://ks250206.github.io/shiki-lang/guide/neural/) with `examples/neural/main.shiki`.
-
-[Integrate functions and solve an ODE](https://ks250206.github.io/shiki-lang/guide/numerics/) with `examples/numerics.shiki`.
-
-[Fit and cross-validate small models](https://ks250206.github.io/shiki-lang/guide/classification/) with `examples/classification.shiki`.
-
-[Adapt typed TOML and YAML](https://ks250206.github.io/shiki-lang/guide/formats/) with `examples/formats.shiki`.
-
-[Resolve ambiguous local times](https://ks250206.github.io/shiki-lang/guide/daylight/) with `examples/daylight.shiki`.
-
-[Localize a measurement report](https://ks250206.github.io/shiki-lang/guide/localization/) with `examples/localization.shiki`.
-
-[Decode, process and normalize images](https://ks250206.github.io/shiki-lang/guide/images/) with `examples/images.shiki`.
+The neural network example fits XOR with two dense layers and Adam, then reloads its weights. The plotting example shares one chart definition across SVG, Playground and offline notebooks. Run `shiki notebook examples/plot/notebook.shiki --html > histogram.html` for an interactive histogram.
 
 ## Try Shiki
 
@@ -168,6 +167,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Data exchange | partial | Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets |
 | Science | partial | Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
 | Automatic differentiation | partial | First-order reverse mode for pure scalar losses on F64, Array[F64] and fixed-shape tensors, value_and_grad, grad, stop_gradient and scalar math |
+| Plotting | partial | Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export |
 | Images | partial | Bounded PNG/JPEG codecs, RGB8 crop, nearest-neighbor resize, grayscale, 3x3 convolution and HWC tensor inputs, policy-controlled byte I/O |
 | Data and time | partial | Typed TOML/YAML, pure codec adapters, RFC 3339 milliseconds, bundled IANA zones, Clock effect, Japanese and English localization in the interpreter |
 | Scientific modules | partial | Pure Shiki modules std.nn (dense, dropout, SGD, Adam, checkpoints), std.numeric (interpolation, Simpson, RK4, minimization, CSR), std.ml (univariate regression, binary classification and validation) |
@@ -232,7 +232,7 @@ cargo run --locked --features gpu -- run examples/kernel.shiki --target gpu
 cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 ~~~
 
-The last two commands require a WebGPU adapter. The optional backend accelerates F32 tensor addition, subtraction and multiplication. The comparison reports the device, seed and maximum absolute error against a scalar calculation. See [ADR 0008](specification/0008-science.md).
+The last two commands require a WebGPU adapter. The optional backend accelerates F32 tensor addition, subtraction, multiplication and [matrix products in both directions](specification/0025-tensor-grad.md). The comparison reports the device, seed and maximum absolute error against a scalar calculation. See [ADR 0008](specification/0008-science.md).
 
 ## Reproducible packages and profiling
 

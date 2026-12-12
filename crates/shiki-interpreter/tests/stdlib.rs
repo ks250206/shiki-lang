@@ -273,3 +273,59 @@ fn main() {{
         png(257, 256)
     ));
 }
+
+#[test]
+fn plots_check_quantities_lengths_bins_and_svg_text() {
+    verify(
+        r#"
+import std.plot as plot
+fn run() -> Result[Bool,String] {
+  let a = plot.Axis { label:"<t>",low:0.0,high:3.0,intervals:3 }
+  let x = [Quantity[F64,Second](1.0)].coordinates()
+  let v = [Quantity[F64,Volt](2.0)].coordinates()
+  let point = plot.scatter("A&B",x,v)
+  assert plot.panel(a,a,[point,plot.line("wrong",x,x)]).is_err()
+  assert plot.panel(a,a,[point,plot.bar("wrong",v,v)]).is_err()
+  assert plot.panel(a,a,[plot.scatter("wrong",x,[1.0,2.0].coordinates())]).is_err()
+  assert plot.panel(a,a,[plot.line("nan",x,[(-1.0).sqrt()].coordinates())]).is_err()
+  assert plot.histogram("flat",[1.0,1.0].coordinates(),2).is_err()
+  assert plot.histogram("bad",[0.0,1.0].coordinates(),0).is_err()
+  let p = plot.panel(a,a,[point])?
+  let svg = plot.svg("</text>",[p])?
+  assert svg.contains("&lt;/text&gt;") && svg.contains("A&amp;B")
+  assert svg.contains("Second") && svg.contains("Volt")
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn histogram_edges_survive_single_bins_and_grouped_svg_export() {
+    verify(
+        r#"
+import std.plot as plot
+fn run() -> Result[Bool,String] {
+  let a = plot.Axis { label:"x", low:0.0, high:4.0, intervals:4 }
+  let row = [1.0,3.0].coordinates()
+  let one = plot.histogram("A",row,1)?
+  let first = plot.panel(a,a,[one])?
+  let json = plot.show("one",[first])?
+  assert json.contains("\"edges\":[1.0,3.0]")
+  let svg = plot.svg("one",[first])?
+  assert svg.contains("x='257.000' y='151.000' width='326.000'")
+  let group = plot.panel(a,a,[one,one])?
+  let grouped = plot.svg("two",[group])?
+  assert grouped.contains("x='257.000' y='151.000' width='163.000'")
+  assert grouped.contains("x='420.000' y='151.000' width='163.000'")
+  let two = plot.histogram("B",row,2)?
+  assert plot.panel(a,a,[one,two]).is_err()
+  let narrow = plot.Axis { label:"x", low:1.5, high:2.5, intervals:2 }
+  assert plot.panel(narrow,a,[one]).is_err()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}

@@ -56,6 +56,8 @@ shiki notebook examples/notebook.shiki --approve show
 
 最初の実行では `show` が `approval_required` になります。2回目は `show` の `stdout` に `42` が入ります。副作用は現在 `Console` だけを許可できます。承認のない依存先を持つセルは `blocked` です。
 
+`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で、[ヒストグラムを操作できる HTML](../plot/) を保存できます。Notebook から読み込めるのは、同梱の `std.plot` のみです。HTML に出力するときも、Console を使うセルには同じ承認が必要です。
+
 `shiki notebook --stdio` を起動し、次の JSON を1行ずつ入力すると、同じセッションで更新できます。
 
 ```jsonl
