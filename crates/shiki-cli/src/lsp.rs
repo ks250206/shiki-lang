@@ -330,6 +330,8 @@ impl Server {
                 "in_micro",
                 "in_kilo",
                 "matmul",
+                "solve",
+                "least_squares",
                 "transpose",
                 "shape",
                 "data",

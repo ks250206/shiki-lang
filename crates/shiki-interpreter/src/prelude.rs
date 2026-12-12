@@ -2,7 +2,7 @@
 //! the same signature resolver. Inference creates a fresh U for each map/fold.
 use crate::Ty;
 use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
-use shiki_syntax::Numeric;
+use shiki_syntax::{Dtype, Numeric};
 
 pub const METHODS: &[&str] = &[
     "abs",
@@ -104,6 +104,18 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             }
         }
     }
+    // Shape-dependent overloads use a concrete vector and multi-column RHS.
+    for dt in [Dtype::F32, Dtype::F64] {
+        for (name, rows, rhs) in [("solve", 2, vec![2]), ("least_squares", 3, vec![3, 2])] {
+            let a = Ty::Numeric(Numeric::Tensor(dt, vec![rows, 2]));
+            let b = Ty::Numeric(Numeric::Tensor(dt, rhs));
+            let result = linear_system(&a, name, &b).unwrap();
+            api.insert(
+                format!("{a}.{name}"),
+                Function(vec![b], Box::new(result)).to_string(),
+            );
+        }
+    }
     let strings = Array(Box::new(Ty::String));
     api.insert(
         format!("{strings}.join"),
@@ -121,6 +133,33 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         );
     }
     api
+}
+
+/// A full-column-rank M×N system maps M or M×P to N or N×P.
+/// The result never has more elements than the right-hand side.
+pub(crate) fn linear_system(a: &Ty, name: &str, b: &Ty) -> Option<Ty> {
+    let (Ty::Numeric(Numeric::Tensor(dt, shape)), Ty::Numeric(Numeric::Tensor(right_dt, rhs))) =
+        (a, b)
+    else {
+        return None;
+    };
+    let &[m, n] = shape.as_slice() else {
+        return None;
+    };
+    let valid = match name {
+        "solve" => m == n,
+        "least_squares" => m >= n,
+        _ => false,
+    };
+    if !valid || dt != right_dt || !matches!(rhs.len(), 1 | 2) || rhs[0] != m {
+        return None;
+    }
+    let mut out = rhs.clone();
+    out[0] = n;
+    Some(Ty::Result(
+        Box::new(Ty::Numeric(Numeric::Tensor(*dt, out))),
+        Box::new(Ty::String),
+    ))
 }
 
 pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) -> Option<Ty> {

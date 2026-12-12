@@ -18,6 +18,9 @@ if (report && (report.status !== 'passed' || report.compatibility?.compatible !=
       <div><dt>各実行方式での照合</dt><dd>{report.oracle.valuesPerTarget} 件</dd></div>
       <div><dt>異常終了の検査</dt><dd>{report.oracle.trapChecks} 件</dd></div>
     </dl>
+    {report.linearSystems && <p>連立方程式と最小二乗法は各実行方式で {report.linearSystems.valuesPerTarget} 個の係数を照合しました。
+      最大絶対誤差は <strong>{Math.max(...Object.values(report.linearSystems.maxAbsoluteError) as number[]).toExponential(2)}</strong>、
+      許容値は {report.linearSystems.tolerance} です。</p>}
     {report.fourier && <p>FFT・逆 FFT は各実行方式で {report.fourier.valuesPerTarget} 件を照合しました。
       最大絶対誤差は <strong>{Math.max(...Object.values(report.fourier.maxAbsoluteError) as number[]).toExponential(2)}</strong>、
       許容値は {report.fourier.tolerance} です。</p>}

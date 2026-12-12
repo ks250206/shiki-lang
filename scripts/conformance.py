@@ -135,6 +135,46 @@ def fourier(cli, work):
     return {"valuesPerTarget": len(expected), "tolerance": tolerance, "maxAbsoluteError": errors}
 
 
+def linear_systems(cli, work):
+    """Compare square solves to known solutions and tall systems to a closed-form fit."""
+    source = work / "linear.shiki"
+    lines = ["fn main() effects { Console } {"]
+    expected = []
+    rng = random.Random(SEED)
+
+    def emit(matrix, rhs, method):
+        lines.extend([f"  match {matrix}.{method}({rhs}) {{",
+                      "    Ok(xs) => for x in xs.data() { println(x) },",
+                      "    Err(e) => println(e),", "  }"])
+
+    for _ in range(4):
+        # Two right-hand sides. The largest column is not the first.
+        a = [[0, 5, 1], [1, 0, 2], [1, 2, 0]]
+        x = [rng.randint(-15, 15) for _ in range(6)]
+        b = [float(sum(v * x[2 * k + j] for k, v in enumerate(row)))
+             for row in a for j in range(2)]
+        emit("Tensor[F64,3,3](" + str([float(v) for row in a for v in row]) + ")",
+             f"Tensor[F64,3,2]({b})", "solve")
+        expected.extend(x)
+        # The abscissas sum to zero. Slope and intercept are independent.
+        xs = [-3, -2, -1, 0, 1, 2, 3]
+        ys = [float(rng.randint(-20, 20)) for _ in xs]
+        rows = [value for t in xs for value in (float(t), 1.0)]
+        emit(f"Tensor[F64,7,2]({rows})", f"Tensor[F64,7]({ys})", "least_squares")
+        expected.extend([sum(x * y for x, y in zip(xs, ys)) / sum(x * x for x in xs),
+                         sum(ys) / len(xs)])
+    source.write_text("\n".join(lines + ["}"]) + "\n", encoding="utf-8")
+    tolerance, errors = 1e-11, {}
+    for target in TARGETS:
+        result = run(cli, "run", source, "--target", target)
+        actual = [float(x) for x in result.stdout.splitlines()]
+        require(len(actual) == len(expected) and not result.stderr, f"linear output on {target}")
+        diff = [abs(x - y) for x, y in zip(actual, expected)]
+        require(all(e <= tolerance for e in diff), f"linear error on {target}: {diff}")
+        errors[target] = max(diff)
+    return {"valuesPerTarget": len(expected), "tolerance": tolerance, "maxAbsoluteError": errors}
+
+
 def migrate(cli, previous, work, expected):
     """Use a real older CLI to generate the lock, registry and both build records."""
     version = run(previous, "--version").stdout.decode().strip()
@@ -192,6 +232,7 @@ def main():
         work = Path(tmp)
         checks = check_backends(cli, work)
         fft = fourier(cli, work)
+        linear = linear_systems(cli, work)
         migration = migrate(cli, args.previous.resolve(), work / "v09", "0.9.0-dev")
         development = args.development.resolve()
         old_snapshot = work / "development.json"
@@ -208,7 +249,8 @@ def main():
         "platform": platform.platform(), "python": platform.python_version(),
         "rustc": run("rustc", "--version").stdout.decode().strip(),
         "node": run("node", "--version").stdout.decode().strip(),
-        "compatibility": comparison, "oracle": checks, "fourier": fft, "migration": migration,
+        "compatibility": comparison, "oracle": checks, "fourier": fft,
+        "linearSystems": linear, "migration": migration,
         "developmentMigration": dev_migration, "developmentCompatibility": legacy,
     }
     print(json.dumps(report, indent=2, sort_keys=True))

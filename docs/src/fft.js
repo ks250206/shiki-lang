@@ -1,3 +1,4 @@
+import { svg } from './chart.js'
 import { runReport } from './analysis-worker.js'
 import { signalFiles } from './fft.mjs'
 
@@ -7,14 +8,6 @@ const wave = el('wave'), bars = el('bars'), cursor = el('bin')
 const ink = 'var(--sl-color-text-accent)'
 const highlight = 'var(--sl-color-orange-high)'
 let report, revision = 0, timer
-
-function svg(parent, tag, attrs, text) {
-  const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
-  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value)
-  if (text !== undefined) node.textContent = text
-  parent.append(node)
-  return node
-}
 
 function axes(chart, xmin, xmax, ymin, ymax, unit) {
   const width = Math.max(240, chart.clientWidth)

@@ -459,6 +459,7 @@ let power: Quantity[F64, Watt] = voltage * current
 - Vector[T,N]、Matrix[T,M,N]、Tensor[T,Shape]。Shape は型レベル Nat のリスト。動的 shape は existential/dynamic tensor と Result による検査を提供。以下の形状引数の短縮表記は仕様案。
 - DType: 整数、F16/BF16/F32/F64、complex、必要に応じ量子化型。Device: CPU、GPU backend、device id。CPU は contiguous row-major を既定、stride/transpose/view を明示。broadcast は静的計算可能なら型で、そうでなければ実行時検査。reshape は要素数一致を要求。
 - v1.9 開発版では 1 次元の FFT・逆 FFT と [単位付きの信号解析例](examples/fft/signal.shiki) を実装した。正規化、長さ、丸めの規則は [ADR 0022](specification/0022-fourier.md) に従う。
+- v1.10 開発版では、密行列の連立方程式と最小二乗法を CPU で実行する。[ADR 0023](specification/0023-linear-systems.md) に形状、数値ランク、丸めの規則を記す。
 - SIMD は Simd[T,N] とターゲット feature dispatch、scalar fallback。CPU BLAS/LAPACK、疎行列 CSR/CSC/COO、FFT、線形代数（分解・固有値・連立方程式）、ODE、最適化（勾配法、焼きなまし、ベイズ最適化等）、統計、補間、曲線フィッティング。
 - 自動微分: forward/reverse、純粋な関数を対象とし、不連続点、custom derivative、stop-gradient の意味を明示。GPU カーネルは制限された subset（GC allocation・任意 IO・動的 trait dispatch 等を禁止）。初期は CPU backend、WebGPU/CUDA/Metal を段階提供。同期、device transfer、in-place aliasing、mixed precision accumulation を明示。
 - 並列 reduction の演算順、FMA、アルゴリズム、backend、seed を記録可能にする。bitwise reproducibility は明示プロファイルで対応し、異種 GPU 間に無条件で保証しない。
@@ -478,6 +479,8 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 ## 9. 標準ライブラリとAI
 
+[開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
+
 ### 9.1 レイヤー
 
 Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
@@ -488,6 +491,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | --- | --- |
 | std.core, std.collections, std.iter | Option/Result、Array/Map/Set、iterator/generator |
 | std.text, std.regex, std.bytes | Unicode、正規表現、バイナリ |
+| std.i18n | ロケール、翻訳リソース、複数形、数値・通貨・日時の表示 |
 | std.time, std.uuid | Date、UTC Timestamp、Duration、timezone、UUID |
 | std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、MD5（互換性専用）、HMAC、CSPRNG、TLS primitives |
@@ -504,6 +508,8 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.proof | 論理、定理、証明 tactic、契約 |
 | std.test, std.log, std.trace | testing、property test、structured log、trace |
 | std.ai, std.mcp | LLM、embedding、tool calling、MCP |
+| std.plot | 単位付き座標軸、静的な図の出力、Notebook と Playground での対話的な可視化 |
+| std.image | 画像の読み書き、色変換、リサイズ、畳み込み、Tensor 変換 |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
 | std.notebook | リアクティブセル、可視化、UI widget |
 | std.ffi | 明示的な外部関数、WIT、handle |

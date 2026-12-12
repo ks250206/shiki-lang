@@ -37,6 +37,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let (x, y) = (1, true)` | タプルの分解 |
 | `break`、`continue` | ループの終了と次の反復 |
 | `(await Fs.read_text(path))?` | [権限付きファイル操作](../../guide/files/) |
+| `let x = a.least_squares(b)?` | [観測値に最もよく合う係数を求める](../../guide/linear/) |
 | `let bins = samples.fft()?` | [単位を保ったまま周波数に分解する](../../guide/fft/) |
 | `let rows: Array[Row] = Csv.decode(text)?` | [CSV と JSON の型付き変換](../../guide/data-exchange/) |
 | `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](../../next/functions/) |

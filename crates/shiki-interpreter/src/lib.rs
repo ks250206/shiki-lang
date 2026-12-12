@@ -20,6 +20,7 @@ mod types;
 
 pub use check::{Checked, Hole, check, inspect};
 pub use types::Ty;
+mod linear;
 mod science;
 mod value;
 pub use eval::Session;

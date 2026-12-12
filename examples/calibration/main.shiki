@@ -1,0 +1,19 @@
+import fit
+
+fn show(name: String, line: fit.Line) effects { Console } {
+  let r = line.resistance_ohm.to_fixed(2).unwrap_or("?")
+  let offset = line.offset_v.to_fixed(3).unwrap_or("?")
+  let rms = line.rms_mv.to_fixed(2).unwrap_or("?")
+  println(name + "  " + r + " Ohm  " + offset + " V  RMS " + rms + " mV")
+}
+
+fn main() effects { Console } {
+  match fit.demo(0.0) {
+    Ok(report) => {
+      show("2 points", report.endpoints)
+      show("6 points", report.fitted)
+      assert report.fitted.rms_mv <= report.endpoints.rms_mv
+    },
+    Err(e) => println(e),
+  }
+}
