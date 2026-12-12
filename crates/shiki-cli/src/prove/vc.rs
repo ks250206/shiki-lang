@@ -399,8 +399,10 @@ impl<'a> Vc<'a> {
                     format!("(* (ite (= (< {l} 0) (< {r} 0)) 1 (- 1)) (div (abs {l}) (abs {r})))"),
                     Sort::Int,
                 );
-                if op == "%" && self.frames.is_empty() {
-                    self.require(bounded(&q), s, "overflow");
+                if op == "%" {
+                    if self.frames.is_empty() {
+                        self.require(bounded(&q), s, "overflow");
+                    }
                     format!("(- {l} (* {r} {q}))")
                 } else {
                     q
@@ -761,13 +763,14 @@ impl<'a> Vc<'a> {
         if !self.callers.is_empty() {
             return Err("early return in an inlined call");
         }
-        let v = match value {
-            Some(x) => self.expr(x)?,
-            None => "true".into(),
+        let (v, sort) = match value {
+            // The returned value has the declared result type; the body
+            // itself may be Never when every path returns.
+            Some(x) => (self.expr(x)?, self.result_sort(x.span)?),
+            None => ("true".into(), Sort::Bool),
         };
         let f = self.f;
         let saved = std::mem::replace(&mut self.env, self.params.clone());
-        let sort = self.result_sort(f.body.span)?;
         self.env.insert("result".into(), (v, sort, false));
         let was = std::mem::replace(&mut self.in_spec, true);
         for e in &f.ensures {

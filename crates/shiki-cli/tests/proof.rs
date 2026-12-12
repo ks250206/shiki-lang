@@ -777,6 +777,24 @@ fn quantifiers_for_loops_early_return_and_break_are_verified() {
         assert_eq!(row["status"], "disproven", "{src} {row}");
         assert_eq!(row["violations"][0]["kind"], kind, "{src} {row}");
     }
+    // % keeps its remainder meaning inside a quantifier, and a body that
+    // always returns checks its postcondition at the return.
+    for src in [
+        "fn g(i:Int)->Bool\nensures forall k: Int :: k==5 ==> k%2==1\n{true}",
+        "fn h()->Int\nensures result==1\n{return 1}",
+    ] {
+        let out = run(src, &["prove"], false);
+        assert!(out.status.success(), "{src} {}", result(&out));
+    }
+    let out = run(
+        "fn h()->Int\nensures result==2\n{return 1}",
+        &["prove"],
+        false,
+    );
+    assert_eq!(
+        result(&out)["functions"][0]["violations"][0]["kind"],
+        "postcondition"
+    );
     // A caller with an early return in its callee uses the callee's contract.
     let src = "fn pick(n:Int)->Int\nensures result>=0\n{if n<0 {return 0}\nn}\nfn use_it(n:Int)->Int\nensures result>=0\n{pick(n)}";
     let out = run(src, &["prove"], false);

@@ -54,6 +54,11 @@ fn main() effects { Console } {
             "fn f(n: Int) -> Int\n  requires forall i: Int :: i + 1\n{ n }",
             "SHK-T001",
         ),
+        // Ghost bodies cannot change state, even inside assert.
+        (
+            "fn f() -> Int {\n  let mut x = 0\n  assert forall i: Int :: { x = 1; true }\n  x\n}",
+            "SHK-T005",
+        ),
     ] {
         let error = checked(src).unwrap_err();
         assert!(error.starts_with(code), "{src}: {error}");

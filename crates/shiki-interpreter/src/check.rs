@@ -2450,9 +2450,13 @@ impl Checker<'_> {
                         "quantified variables must be Int or Bool",
                     ));
                 }
+                // The body is a specification even inside assert: it must not
+                // change executable state, because execution skips it.
                 self.locals.push(HashMap::new());
                 self.bind(name, bound, false);
+                let before = std::mem::replace(&mut self.contract, true);
                 let body_ty = self.expect(body, &Ty::Bool);
+                self.contract = before;
                 self.locals.pop();
                 body_ty?;
                 Ty::Bool
