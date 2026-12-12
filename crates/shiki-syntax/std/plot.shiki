@@ -7,22 +7,23 @@ pub struct Series {
   y: Array[F64],
   x_unit: String,
   y_unit: String,
+  edges: Array[F64],
 }
 
-fn series(kind: String, name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
-  Series { name: name, kind: kind, x: x.1, y: y.1, x_unit: x.0, y_unit: y.0 }
+fn series(kind: String, edges: Array[F64], name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
+  Series { edges: edges, name: name, kind: kind, x: x.1, y: y.1, x_unit: x.0, y_unit: y.0 }
 }
 
 pub fn line(name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
-  series("line", name, x, y)
+  series("line", [], name, x, y)
 }
 
 pub fn scatter(name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
-  series("scatter", name, x, y)
+  series("scatter", [], name, x, y)
 }
 
 pub fn bar(name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
-  series("bar", name, x, y)
+  series("bar", [], name, x, y)
 }
 
 pub fn histogram(name: String, data: (String, Array[F64]), bins: Int) -> Result[Series, String] {
@@ -43,15 +44,24 @@ pub fn histogram(name: String, data: (String, Array[F64]), bins: Int) -> Result[
   if width <= 0.0 || !width.is_finite() {
     return Err("expected a finite positive bin width")
   }
-  let start = lo
-  let centers = (0..<bins).map(fn(i: Int) { start + (i.to_f64() + 0.5) * width }).collect()
+  let mut edges = [lo]
+  let mut centers: Array[F64] = []
+  for i in 1..=bins {
+    let right = if i == bins { hi } else { lo + i.to_f64() * width }
+    let left = edges[i - 1]
+    if right <= left {
+      return Err("indistinguishable bin boundaries")
+    }
+    edges = edges.push(right)
+    centers = centers.push(left + (right - left) / 2.0)
+  }
   let mut counts = (0..<bins).map(fn(i: Int) { 0.0 }).collect()
   for v in values {
     let mut i = 0
-    while i < bins - 1 && v >= lo + (i + 1).to_f64() * width { i += 1 }
+    while i < bins - 1 && v >= edges[i + 1] { i += 1 }
     counts[i] += 1.0
   }
-  Ok(series("histogram", name, (data.0, centers), ("", counts)))
+  Ok(series("histogram", edges, name, (data.0, centers), ("", counts)))
 }
 
 pub struct Axis {
@@ -83,6 +93,7 @@ pub fn panel(x: Axis, y: Axis, data: Array[Series]) -> Result[Panel, String] {
     return Err("expected valid axes and one to three series")
   }
   let first = data[0]
+  let mut bins: Array[F64] = []
   for s in data {
     if s.x_unit != first.x_unit || s.y_unit != first.y_unit {
       return Err("incompatible axis units")
@@ -92,6 +103,15 @@ pub fn panel(x: Axis, y: Axis, data: Array[Series]) -> Result[Panel, String] {
     }
     if s.name.len() > 64 || s.x_unit.len() > 80 || s.y_unit.len() > 80 {
       return Err("series label too long")
+    }
+    if s.kind == "histogram" {
+      if s.edges[0] < x.low || s.edges[s.x.len()] > x.high {
+        return Err("histogram outside axis limits")
+      }
+      if !bins.is_empty() && bins != s.edges {
+        return Err("grouped histograms require identical bin boundaries")
+      }
+      bins = s.edges
     }
     if (s.kind == "bar" || s.kind == "histogram") && (y.low > 0.0 || y.high < 0.0) {
       return Err("bar axis must contain zero")
@@ -153,7 +173,9 @@ fn render(p: Panel, index: Int) -> Result[String, String] {
     return Err("expected valid axes and one to three series")
   }
   let palette = ["#137578", "#c64a23", "#25364b"]
-  let count = p.series.iter().filter(fn(s: Series) { (s.kind == "bar" || s.kind == "histogram") }).count()
+  let histograms = p.series.iter().filter(fn(s: Series) { s.kind == "histogram" }).count()
+  let bars = p.series.iter().filter(fn(s: Series) { s.kind == "bar" }).count()
+  let mut bin_index = 0
   let mut bar_index = 0
   let mut svg = "<g transform='translate(0 " + (70 + index * 310).to_string() + ")'>"
   svg = svg + "<text x='32' y='27' font-size='17' font-weight='700'>" + label(p.y.label) + "</text>"
@@ -183,11 +205,15 @@ fn render(p: Panel, index: Int) -> Result[String, String] {
       let title = "<title>" + label(s.name) + "  ·  " + number(s.x[i]) + "  /  " + number(s.y[i]) + "</title>"
       if (s.kind == "bar" || s.kind == "histogram") {
         let base = 244.0 - 186.0 * position(p.y, 0.0)
-        let step = if s.kind == "histogram" && s.x.len() > 1 {
-          652.0 * (s.x[1] - s.x[0]) / (p.x.high - p.x.low)
-        } else { 16.0 }
-        let width = if step > 1.0 { step - 1.0 } else { step }
-        let left = px + (bar_index.to_f64() - count.to_f64() / 2.0) * step
+        let (left, width) = if s.kind == "histogram" {
+          let lo = position(p.x, s.edges[i])
+          let hi = position(p.x, s.edges[i + 1])
+          let step = 652.0 * (hi - lo) / histograms.to_f64()
+          (94.0 + 652.0 * lo + bin_index.to_f64() * step, step)
+        } else {
+          let step = 16.0 / bars.to_f64()
+          (px - 8.0 + bar_index.to_f64() * step, step - 1.0)
+        }
         let top = if py < base { py } else { base }
         marks = marks.push("<rect x='" + number(left) + "' y='" + number(top) + "' width='" + number(width) + "' rx='2' height='" + number((py - base).abs()) + "'>" + title + "</rect>")
       } else {
@@ -201,7 +227,8 @@ fn render(p: Panel, index: Int) -> Result[String, String] {
       let dash = if j == 0 { "8 6" } else { "none" }
       svg = svg + "<polyline fill='none' stroke='" + color + "' stroke-width='2.5' stroke-dasharray='" + dash + "' points='" + points.join(" ") + "'/>"
     }
-    if (s.kind == "bar" || s.kind == "histogram") { bar_index = bar_index + 1 }
+    if s.kind == "bar" { bar_index += 1 }
+    if s.kind == "histogram" { bin_index += 1 }
     svg = svg + marks.join("") + "</g>"
   }
   Ok(svg + "</g>")

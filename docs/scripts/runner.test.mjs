@@ -184,3 +184,15 @@ test('one plot definition carries measured points, residuals and units', async (
   top.series[1].x.pop()
   assert.equal(readPlot(JSON.stringify(figure)),null)
 })
+
+test('histograms preserve outer edges even when there is only one bin', async () => {
+  const {readPlot} = await import('../../crates/shiki-cli/src/plot.mjs')
+  const src = source('plot/notebook').replace('data.coordinates(), 4','data.coordinates(), 1')
+    .replace('high: 6.0','high: 12.0').replace('low: 1.0, high: 5.0','low: 0.0, high: 6.0')
+  const result = await execute(module, {[main]:src+'\nfn main() effects { Console } { println(counts()) }'}, 'run')
+  assert.equal(result.code,0,result.stderr)
+  const f = readPlot(result.stdout)
+  assert.deepEqual(f.panels[0].series[0].edges,[1,5])
+  f.panels[0].series[0].edges = [5,1]
+  assert.equal(readPlot(JSON.stringify(f)),null)
+})

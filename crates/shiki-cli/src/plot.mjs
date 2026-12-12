@@ -16,6 +16,7 @@ export function readPlot(text) {
     for (const p of f.panels) {
       if (!axis(p.x) || !axis(p.y) || !Array.isArray(p.series) ||
           !p.series.length || p.series.length > 3) return null
+      let bins
       for (const s of p.series) {
         if (!label(s.name) || !kinds.includes(s.kind) || !Array.isArray(s.x) || !Array.isArray(s.y) ||
             s.x.length !== s.y.length || !s.x.length || s.x.length > 200) return null
@@ -23,6 +24,14 @@ export function readPlot(text) {
           const unit = k + '_unit'
           if (!label(s[unit]) || s[unit] !== p.series[0][unit] ||
               s[k].some(v => !Number.isFinite(v) || v < p[k].low || v > p[k].high)) return null
+        }
+        if (s.kind === 'histogram') {
+          const e = s.edges
+          if (!Array.isArray(e) || e.length !== s.x.length + 1 || e.length > 33 ||
+              e.some((v,i) => !Number.isFinite(v) || v < p.x.low || v > p.x.high ||
+                  (i && v <= e[i-1]) || (bins && v !== bins[i])) ||
+              (bins && e.length !== bins.length)) return null
+          bins = e
         }
         if (isBar(s) && (p.y.low > 0 || p.y.high < 0)) return null
       }
@@ -129,7 +138,8 @@ export function renderPlot(parent, fig) {
       const pos = (a,v) => ((v-a.low)/(a.high-a.low)-0.5)*zoom + 0.5
       const px = v=>8 + W*(pos(panel.x,v)+offsetX)
       const py = v=>7 + H*(1-pos(panel.y,v)+offsetY)
-      const bars = panel.series.filter(isBar)
+      const bars = panel.series.filter(s => s.kind === 'bar')
+      const histograms = panel.series.filter(s => s.kind === 'histogram')
       panel.series.forEach((s,j)=>{
         if (!visible[j]) return
         const c=colors[j]
@@ -138,10 +148,12 @@ export function renderPlot(parent, fig) {
           const x=px(v), y=py(s.y[i])
           let point
           if (isBar(s)) {
-            const step=s.kind==='histogram' ? (s.x.length>1 ? px(s.x[1])-px(s.x[0]) : W*zoom) : 16
-            const w = Math.max(1,step/bars.length)
-            const left = x + w * (bars.indexOf(s) - bars.length/2)
-            point=svg(plot,'rect',{x:left,y:Math.min(y,py(0)),width:Math.max(1,w-1),height:Math.max(1,Math.abs(y-py(0))),fill:c,rx:1})
+            const hist = s.kind === 'histogram'
+            const group = hist ? histograms : bars
+            const start = hist ? px(s.edges[i]) : x-8
+            const step = (hist ? px(s.edges[i+1])-start : 16) / group.length
+            const left = start + group.indexOf(s)*step
+            point=svg(plot,'rect',{x:left,y:Math.min(y,py(0)),width:hist ? step : step-1,height:Math.max(1,Math.abs(y-py(0))),fill:c,rx:1})
           } else point=svg(plot,'circle',{cx:x,cy:y,r:s.kind==='line'?4:6,fill:c,stroke:'white','stroke-width':1.5})
           point.setAttribute('tabindex','0')
           point.setAttribute('aria-label',s.name+' '+format(v)+' / '+format(s.y[i]))
