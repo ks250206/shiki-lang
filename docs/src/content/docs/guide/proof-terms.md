@@ -42,7 +42,7 @@ shiki prove examples/proof-terms.shiki --profile strict --proof-terms --certific
 
 `twice` の `witness` を `[99]` に変えても成立します。`[0]` に変えたり、`refutations` の行を 1 つ削ったりすると、再検査に失敗します。ソースを変更した場合も、読み込んだ各ファイルの SHA-256 が一致しなくなります。
 
-対象は整数の線形式、比較、真偽値、条件分岐などで表せる検証条件です。変数同士の積、除算、配列、浮動小数点、列挙型の SMT 式は対象外です。変数は補助変数も含めて 16 個まで、分岐は展開後 128 通りまでです。証明が見つからない場合も検査は失敗します。その場合は [通常の検証](../proof/) で反例を探せます。
+対象は整数の線形式、比較、真偽値、条件分岐などで表せる検証条件です。変数同士の積、除算、配列、浮動小数点の変数、列挙型の SMT 式は対象外です。変数は補助変数も含めて 16 個まで、分岐は展開後 128 通りまでです。証明が見つからない場合も検査は失敗します。その場合は [通常の検証](../proof/) で反例を探せます。
 
 ## Lean 4 で同じ検証条件を確かめる
 
@@ -94,3 +94,16 @@ shiki prove examples/recursive-adt.shiki --profile strict --format json
 `List[Int]` の長さに上限を設けず、パターンで取り出す各段の値に `Int` の範囲を課します。`if n > 0` を外すと、2 番目が負のリストが反例になります。ここでの信頼範囲は `solver-trusted` です。
 
 型引数が同じ直接再帰と、再帰しない列挙子が必要です。相互再帰、`Option` などを介した再帰、展開するたびに型引数が膨らむ場合は対象外です。型の再帰と関数の再帰は別々に扱います。関数自身を呼ぶ場合は [減少尺度](../strict/) が必要です。
+
+## 分岐・相互再帰と定数の丸めを再検査する
+
+[分岐ごとの代入と相互再帰](../proof/)の例でも、検証条件が整数の線形式と真偽値に収まる場合は `--proof-terms` を使えます。さらに、有限の `F64` 定数を使う `abs`、`sqrt`、剰余、符号反転、比較、`is_finite`、[丸め方向を指定した型変換](../strict/) に対応しています。
+
+```sh
+shiki prove examples/mutual-contracts.shiki --profile strict --proof-terms --emit-lean > Contracts.lean
+shiki prove examples/ieee-rounding.shiki --profile strict --proof-terms --emit-certificate > rounding.json
+shiki prove examples/ieee-rounding.shiki --profile strict --proof-terms --certificate rounding.json --emit-lean > Rounding.lean
+(cd formal && lean ../Contracts.lean && lean ../Rounding.lean)
+```
+
+浮動小数点の定数演算は値を求めてから線形式を検査します。証明書の `ieee` にその計算の検査条件が入ります。再検査では入力ソースから条件を再生成し、証明書の内容と照合します。Lean では `ieee` で始まる定理が、最小の正の非正規数 2⁻¹⁰⁷⁴ を単位にした整数で結果を検査します。平方根では、候補と隣の値の中点を二乗して、どちらに丸めるかを調べます。`F64` の引数を持つ関数や変数で指定する丸め方向の検証には Z3 を使ってください。

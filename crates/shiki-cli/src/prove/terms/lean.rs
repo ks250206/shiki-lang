@@ -50,7 +50,7 @@ impl Goal {
             out.push_str("  decide\n");
         } else {
             writeln!(out, "    ¬ ({claim}) := by").unwrap();
-            out.push_str("  try dsimp only\n  repeat' split\n  all_goals first | decide | omega\n");
+            out.push_str("  try simp\n  repeat' split\n  all_goals first | decide | omega | (simp_all <;> omega)\n");
         }
     }
 }

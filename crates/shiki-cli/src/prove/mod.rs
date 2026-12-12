@@ -12,38 +12,55 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn annotated(e: &Expr) -> bool {
+/// Visit every expression, including contract expressions nested in loops.
+/// The same traversal selects annotated bodies and discovers direct calls.
+fn any_expr(e: &Expr, predicate: &mut impl FnMut(&Expr) -> bool) -> bool {
     use ExprKind::*;
+    if predicate(e) {
+        return true;
+    }
+    let mut visit = |child: &Expr| any_expr(child, predicate);
     match &e.kind {
         Block(stmts, tail) => {
             stmts.iter().any(|s| match s {
-                Statement::Assert(_) => true,
-                Statement::Bind(_, _, value)
+                Statement::Assert(value)
+                | Statement::Bind(_, _, value)
                 | Statement::Let { value, .. }
-                | Statement::Discard(value) => annotated(value),
-                Statement::Assign(_, i, _, v) => {
-                    i.as_deref().is_some_and(annotated) || annotated(v)
-                }
-            }) || tail.as_deref().is_some_and(annotated)
+                | Statement::Discard(value) => visit(value),
+                Statement::Assign(_, i, _, v) => i.as_deref().is_some_and(&mut visit) || visit(v),
+            }) || tail.as_deref().is_some_and(visit)
         }
         While(c, s, b) | For(_, c, s, b) => {
-            !s.invariants.is_empty() || s.decreases.is_some() || annotated(c) || annotated(b)
+            s.invariants.iter().any(&mut visit)
+                || s.decreases.as_ref().is_some_and(&mut visit)
+                || visit(c)
+                || visit(b)
         }
-        If(c, y, n) => annotated(c) || annotated(y) || n.as_deref().is_some_and(annotated),
+        If(c, y, n) => visit(c) || visit(y) || n.as_deref().is_some_and(visit),
         Match(v, arms) => {
-            annotated(v)
+            visit(v)
                 || arms
                     .iter()
-                    .any(|a| annotated(&a.body) || a.guard.as_ref().is_some_and(annotated))
+                    .any(|a| visit(&a.body) || a.guard.as_ref().is_some_and(&mut visit))
         }
-        Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| annotated(v)),
-        Call(_, a) | Array(a) => a.iter().any(annotated),
-        Method(v, _, a) | Apply(v, a) => annotated(v) || a.iter().any(annotated),
-        Index(x, y) | Binary(_, x, y) => annotated(x) || annotated(y),
-        Closure(c) => annotated(&c.body),
-        Construct(_, x, _) | Unary(_, x) | Field(x, _) | Try(x) | Return(Some(x)) => annotated(x),
+        Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| visit(v)),
+        Call(_, a) | Array(a) => a.iter().any(visit),
+        Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
+        Index(x, y) | Binary(_, x, y) => visit(x) || visit(y),
+        Closure(c) => visit(&c.body),
+        Construct(_, x, _) | Unary(_, x) | Field(x, _) | Try(x) | Return(Some(x)) => visit(x),
         Break | Continue | Lit(_) | Var(_) | Return(None) => false,
     }
+}
+
+fn annotated(e: &Expr) -> bool {
+    any_expr(e, &mut |e| match &e.kind {
+        ExprKind::Block(stmts, _) => stmts.iter().any(|s| matches!(s, Statement::Assert(_))),
+        ExprKind::While(_, s, _) | ExprKind::For(_, _, s, _) => {
+            !s.invariants.is_empty() || s.decreases.is_some()
+        }
+        _ => false,
+    })
 }
 
 fn solve(script: &str, start: Instant, limit: Duration) -> io::Result<Option<String>> {
@@ -132,6 +149,55 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
         _ => Ok(json!({"status":"unknown","reason":"invalid solver response"})),
     }
 }
+// A recursive summary is an induction hypothesis. Check each dependency
+// with *fresh* parameters, even for an editor query about only one member.
+// Their individual queries are also selected for certificate replay and
+// --proof-terms because all recursive functions must declare decreases.
+fn verify_group(
+    root: &shiki_syntax::Function,
+    q: &vc::Query,
+    p: &Program,
+    checked: &shiki_interpreter::Checked<'_>,
+    strict: bool,
+    ms: u32,
+) -> io::Result<Value> {
+    let start = Instant::now();
+    let result = verify(q, ms)?;
+    if result["status"] != "proven" || q.dependencies.is_empty() {
+        return Ok(result);
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    if p.functions.iter().any(|f| std::ptr::eq(f, root)) {
+        visited.insert(root.name.text.clone());
+    }
+    let mut pending = q.dependencies.clone();
+    while let Some(name) = pending.pop_first() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let f = p
+            .functions
+            .iter()
+            .find(|f| f.name.text == name)
+            .expect("resolved recursive call");
+        let dependency = match vc::generate(f, p, checked, strict, false) {
+            Ok(q) => q,
+            Err(reason) => {
+                return Ok(json!({"status":"unknown","dependency":name,"reason":reason}));
+            }
+        };
+        let left = Duration::from_millis(ms.into()).saturating_sub(start.elapsed());
+        let report = verify(&dependency, left.as_millis() as u32)?;
+        if report["status"] != "proven" {
+            return Ok(
+                json!({"status":"unknown","dependency":name,"reason":"recursive contract was not established","cause":report}),
+            );
+        }
+        pending.extend(dependency.dependencies);
+    }
+    Ok(result)
+}
+
 /// On-demand editor query. Callers supply an already checked document.
 pub fn function(
     f: &shiki_syntax::Function,
@@ -139,9 +205,9 @@ pub fn function(
     checked: &shiki_interpreter::Checked<'_>,
     ms: u32,
 ) -> Value {
-    match vc::generate(f, p, checked, false) {
+    match vc::generate(f, p, checked, false, false) {
         Ok(q) => {
-            let mut result = verify(&q, ms)
+            let mut result = verify_group(f, &q, p, checked, false, ms)
                 .unwrap_or_else(|e| json!({"status":"unknown","reason":format!("Z3: {e}")}));
             result["obligations"] = json!(q.obligations.len());
             result
@@ -188,11 +254,12 @@ pub fn run(
             if !strict && !certificate {
                 function(f, p, checked, ms)
             } else {
-                match vc::generate(f, p, checked, strict) {
+                match vc::generate(f, p, checked, strict, false) {
                     Ok(q) => {
-                        let mut result = verify(&q, ms).unwrap_or_else(
-                            |e| json!({"status":"unknown","reason":format!("Z3: {e}")}),
-                        );
+                        let mut result = verify_group(f, &q, p, checked, strict, ms)
+                            .unwrap_or_else(
+                                |e| json!({"status":"unknown","reason":format!("Z3: {e}")}),
+                            );
                         if certificate {
                             queries.push(json!({"name":f.name.text,"file":f.name.span.file,
                             "preconditions":q.admissible, "smtlib":q.smt}));

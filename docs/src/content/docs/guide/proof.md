@@ -64,7 +64,7 @@ fn next(x: Int) -> Int
 | `timeout` | 制限時間を超過。`--timeout-ms 5000` で関数ごとに設定可能 |
 | `typed` | 型検査のみ。証明対象外 |
 
-対象には純粋な `Int` と `Bool` の式、条件分岐、`assert`、不変条件を指定した `while`、停止性の尺度を指定した直接再帰などが含まれます。[不変配列の添字と純粋関数の直接呼び出し](../checked-records/)も検査できます。[F64 の四則演算](../strict/)にも対応しています。間接呼び出しは対象外です。静的検証に成功した後も実行時検査を行います。
+対象には純粋な `Int` と `Bool` の式、条件分岐、`assert`、不変条件を指定した `while`、停止性の尺度を指定した再帰などが含まれます。[不変配列の添字と純粋関数の直接呼び出し](../checked-records/)も検査できます。[F64 の演算と型変換](../strict/)にも対応しています。間接呼び出しは対象外です。静的検証に成功した後も実行時検査を行います。
 
 ## 列挙型の各分岐を検証する
 
@@ -118,3 +118,50 @@ fn main() effects { Console } {
 42
 Err(Positive refinement failed)
 ```
+
+
+## 分岐内の代入を追う
+
+`if` や `match` の中で変数を書き換えると、検証器は分岐ごとの値を条件付きで合流させます。例えば次の `n` は `flag` が真なら 1、偽なら代入前の 0 です。`ensures` を `result == 1` に変えると `flag == false` が反例になります。
+
+```shiki
+fn choose(flag: Bool) -> Int
+  ensures (result == 1) == flag
+{
+  let mut n = 0
+  if flag { n = 1 }
+  n
+}
+```
+
+`&&` と `||` では右辺が実行された場合だけ代入を反映します。`match` のガードが偽になった場合、そのガード内で行った代入は次の候補に引き継がれます。パターンで導入した変数はその腕の中だけで有効です。
+
+## 互いに呼び出す関数を検証する
+
+`examples/mutual-contracts.shiki` の 2 関数は、交互に 1 ずつ減らし、戻るときに同じ数だけ 1 を足します。
+
+```shiki
+fn count_a(n: Int) -> Int
+  requires n >= 0
+  decreases n
+  ensures result == n
+{
+  if n == 0 { 0 } else { count_b(n - 1) + 1 }
+}
+
+fn count_b(n: Int) -> Int
+  requires n >= 0
+  decreases n
+  ensures result == n
+{
+  if n == 0 { 0 } else { count_a(n - 1) + 1 }
+}
+```
+
+```sh
+shiki prove examples/mutual-contracts.shiki --profile strict --format json
+```
+
+`count_a` から `count_b` を呼ぶときは、`n - 1` が相手の `requires` を満たし、相手の `decreases` が非負で呼び出し元の尺度より小さいことを先に調べます。この条件のもとで相手の `ensures` を利用します。`count_b` の本体も独立した入力で検証するので、各関数の契約がすべて成立する必要があります。相互再帰では各関数に `decreases` と `ensures` を書いてください。事前条件の省略はすべての入力を許す意味です。
+
+`count_b(n - 1)` を `count_b(n)` にすると、尺度が減らないため `recursive decreases` の反例が出ます。`count_a(n - 1) + 1` から `+ 1` を除くと、`count_b` の事後条件を証明できず、それに依存する `count_a` も成功になりません。

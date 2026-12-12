@@ -292,3 +292,66 @@ fn profile_dispatch_keeps_verified_and_strict_scope_distinct() {
         assert_eq!(invoke(&flags).status.code(), Some(2));
     }
 }
+
+fn expanded_terms(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, Value) {
+    let src = dir.join("recursive.shiki");
+    let cert = dir.join("terms.json");
+    let mutual = include_str!("../../../examples/mutual-contracts.shiki");
+    let ieee = include_str!("../../../examples/ieee-rounding.shiki");
+    fs::write(&src, format!("{mutual}\n{ieee}")).unwrap();
+    let first = ok(run(&src, &["--emit-certificate"]));
+    fs::write(&cert, first.to_string()).unwrap();
+    (src, cert, first)
+}
+
+#[test]
+fn closed_float_evidence_is_regenerated_before_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, cert, mut record) = expanded_terms(dir.path());
+    let args = ["--certificate", cert.to_str().unwrap(), "--emit-lean"];
+    let valid = run(&src, &args);
+    assert!(valid.status.success(), "{valid:?}");
+    assert!(String::from_utf8_lossy(&valid.stdout).contains("theorem ieee"));
+    let facts = record["queries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find_map(|q| q.get_mut("ieee"))
+        .unwrap();
+    facts[0] = json!("false");
+    fs::write(&cert, record.to_string()).unwrap();
+    let rejected = run(&src, &args);
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+}
+
+#[test]
+#[ignore = "requires Lean 4"]
+fn lean_rechecks_merged_environments_recursive_contracts_and_ieee() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, cert, _) = expanded_terms(dir.path());
+    let lean = dir.path().join("Merged.lean");
+    let export = run(
+        &src,
+        &["--certificate", cert.to_str().unwrap(), "--emit-lean"],
+    );
+    assert!(export.status.success(), "{export:?}");
+    let claims = String::from_utf8(export.stdout).unwrap();
+    let check = |code: &str| {
+        fs::write(&lean, code).unwrap();
+        Command::new("lean")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal"))
+            .arg("-DwarningAsError=true")
+            .arg(&lean)
+            .output()
+            .unwrap()
+    };
+    let checked = check(&claims);
+    assert!(checked.status.success(), "{checked:?}");
+    let forged = claims.replacen(
+        "root 4611686018427387904 4609047870845172685",
+        "root 4611686018427387904 4609047870845172686",
+        1,
+    );
+    assert_ne!(claims, forged);
+    assert!(!check(&forged).status.success());
+}

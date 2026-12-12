@@ -450,15 +450,16 @@ impl Lower<'_> {
         match op {
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
             | "saturating_add" | "wrapping_add" | "to_int" | "to_string" | "to_f64"
-            | "is_finite" | "abs" | "sqrt" | "sin" | "cos" | "exp" | "tanh" | "ln" | "len"
-            | "is_empty" | "get" | "first" | "last" | "join" | "push" | "slice" | "zip"
-            | "insert" | "remove" | "contains_key" | "contains" | "keys" | "values" | "iter"
-            | "map" | "filter" | "take" | "collect" | "fold" | "enumerate" | "trim" | "split"
-            | "byte_len" | "skip" | "take_while" | "skip_while" | "any" | "all" | "find_map"
-            | "count" | "position" | "filter_map" | "find" | "reduce" | "try_fold" | "sorted"
-            | "lines" | "join_path" | "parent" | "file_name" | "to_fixed" | "starts_with"
-            | "ends_with" | "unwrap_or" | "is_none" | "is_some" | "is_ok" | "is_err" | "ok_or"
-            | "map_err" | "stop_gradient" | "coordinates" => Ok(format!(
+            | "to_int_round" | "to_f64_round" | "is_finite" | "abs" | "sqrt" | "sin" | "cos"
+            | "exp" | "tanh" | "ln" | "len" | "is_empty" | "get" | "first" | "last" | "join"
+            | "push" | "slice" | "zip" | "insert" | "remove" | "contains_key" | "contains"
+            | "keys" | "values" | "iter" | "map" | "filter" | "take" | "collect" | "fold"
+            | "enumerate" | "trim" | "split" | "byte_len" | "skip" | "take_while"
+            | "skip_while" | "any" | "all" | "find_map" | "count" | "position" | "filter_map"
+            | "find" | "reduce" | "try_fold" | "sorted" | "lines" | "join_path" | "parent"
+            | "file_name" | "to_fixed" | "starts_with" | "ends_with" | "unwrap_or" | "is_none"
+            | "is_some" | "is_ok" | "is_err" | "ok_or" | "map_err" | "stop_gradient"
+            | "coordinates" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)

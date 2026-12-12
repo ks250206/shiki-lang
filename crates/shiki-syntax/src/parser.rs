@@ -1469,7 +1469,7 @@ impl<'a> Parser<'a> {
             {
                 self.bump();
                 let body = self.block()?;
-                Lit(comptime::evaluate(&body)?)
+                comptime::evaluate(&body)?
             }
             "{" => self.block()?.kind,
             "[" => {

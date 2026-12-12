@@ -28,6 +28,10 @@ struct Template {
 const MAX_NODES: usize = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_GENERATED: usize = 65536;
+const MAX_ARRAY: usize = 1024;
+const MAX_BYTES: usize = 65536;
+const MAX_STEPS: usize = 16384;
+const MAX_WORK: usize = 4 * 1024 * 1024;
 
 // A block may start with little stack left in the enclosing Pratt parser.
 // Reserve space for the entire bounded traversal, including tree drops.
@@ -43,51 +47,85 @@ fn limit(span: Span) -> Diagnostic {
     Diagnostic::new(
         "SHK-C002",
         span,
-        "compile-time size or depth limit exceeded",
+        "compile-time size, depth or evaluation limit exceeded",
     )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scalar {
+enum Element {
     Int,
     Bool,
+    Text,
 }
 
-impl Scalar {
-    fn read(ty: &Type, span: Span) -> Fallible<Self> {
-        if let Type::Named(name, args) = ty
-            && args.is_empty()
-        {
-            match name.text.as_str() {
-                "Int" | "I64" => return Ok(Self::Int),
-                "Bool" => return Ok(Self::Bool),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    Scalar(Element),
+    Array(Option<Element>),
+    Unit,
+}
+
+const INT: Tag = Tag::Scalar(Element::Int);
+const BOOL: Tag = Tag::Scalar(Element::Bool);
+const TEXT: Tag = Tag::Scalar(Element::Text);
+
+impl Tag {
+    fn read(ty: &Type, span: Span, extended: bool) -> Fallible<Self> {
+        if let Type::Named(name, args) = ty {
+            match (name.text.as_str(), args.as_slice()) {
+                ("Int" | "I64", []) => return Ok(INT),
+                ("Bool", []) => return Ok(BOOL),
+                ("String", []) if extended => return Ok(TEXT),
+                ("Array", [arg]) if extended => {
+                    let inner = Self::read(arg, span, true)?;
+                    return Ok(Self::Array(Some(inner.element(span)?)));
+                }
                 _ => {}
             }
         }
         Err(unsupported(
             ty.span().unwrap_or(span),
-            "expected Int or Bool in compile-time code",
+            "unsupported compile-time type",
         ))
     }
 
-    fn expect(self, expected: Self, span: Span) -> Fallible<()> {
-        if self != expected {
-            return Err(Diagnostic::new(
-                "SHK-T001",
-                span,
-                format!("expected {expected:?}, found {self:?}"),
-            ));
+    fn element(self, span: Span) -> Fallible<Element> {
+        if let Self::Scalar(element) = self {
+            Ok(element)
+        } else {
+            Err(unsupported(span, "expected a scalar array element"))
         }
-        Ok(())
+    }
+
+    fn expect(self, expected: Self, span: Span) -> Fallible<()> {
+        if self == expected
+            || matches!(
+                (self, expected),
+                (Self::Array(None), Self::Array(_)) | (Self::Array(_), Self::Array(None))
+            )
+        {
+            return Ok(());
+        }
+        Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!("expected {expected:?}, found {self:?}"),
+        ))
     }
 }
 
-// The restricted tree deliberately has no calls, mutation, back edges or
-// source-level identifiers. A variable is the index of its lexical binding.
+// Both forms use lexical slots. Only comptime may update its own slots and
+// iterate under a fuel budget. Hygienic templates remain immutable trees.
 struct Tree {
     span: Span,
-    ty: Scalar,
+    ty: Tag,
     kind: Node,
+}
+
+enum Action {
+    Let(Span, Tree),
+    Set(usize, Tree),
+    Discard(Tree),
 }
 
 enum Node {
@@ -96,41 +134,117 @@ enum Node {
     Unary(String, Box<Tree>),
     Binary(String, Box<Tree>, Box<Tree>),
     If(Box<Tree>, Box<Tree>, Box<Tree>),
-    Block(Vec<(Span, Tree)>, Box<Tree>),
+    Block(Vec<Action>, Box<Tree>),
+    Array(Vec<Tree>),
+    Index(Box<Tree>, Box<Tree>),
+    Method(String, Box<Tree>, Option<Box<Tree>>),
+    While(Box<Tree>, Box<Tree>),
 }
 
 #[derive(Default)]
 struct Validator<'a> {
-    locals: Vec<(&'a str, Scalar)>,
+    locals: Vec<(&'a str, Tag, bool)>,
     size: usize,
+    extended: bool,
 }
 
 impl<'a> Validator<'a> {
+    fn lookup(&self, name: &Name) -> Fallible<usize> {
+        self.locals
+            .iter()
+            .rposition(|(n, _, _)| *n == name.text && *n != "_")
+            .ok_or_else(|| unsupported(name.span, "free variable in compile-time expression"))
+    }
+
+    fn unit(&self, span: Span) -> Tree {
+        Tree {
+            span,
+            ty: Tag::Unit,
+            kind: Node::Literal(Literal::Unit),
+        }
+    }
+
+    fn action(&mut self, stmt: &'a Statement, span: Span, depth: usize) -> Fallible<Action> {
+        match stmt {
+            Statement::Let {
+                mutable,
+                name,
+                annotation,
+                value,
+            } if !mutable || self.extended => {
+                let mut value = self.check(value, depth)?;
+                if let Some(t) = annotation {
+                    let ty = Tag::read(t, name.span, self.extended)?;
+                    value.ty.expect(ty, value.span)?;
+                    value.ty = ty;
+                }
+                if *mutable && value.ty == Tag::Array(None) {
+                    return Err(unsupported(
+                        name.span,
+                        "an empty mutable array requires an element type",
+                    ));
+                }
+                self.locals.push((&name.text, value.ty, *mutable));
+                Ok(Action::Let(name.span, value))
+            }
+            Statement::Assign(name, None, op, rhs) if self.extended => {
+                let slot = self.lookup(name)?;
+                let (_, ty, mutable) = self.locals[slot];
+                if !mutable {
+                    return Err(unsupported(
+                        name.span,
+                        "assignment to immutable compile-time binding",
+                    ));
+                }
+                let mut value = self.check(rhs, depth)?;
+                value.ty.expect(ty, value.span)?;
+                if op != "=" {
+                    if ty != TEXT || op != "+=" {
+                        ty.expect(INT, name.span)?;
+                    }
+                    let old = Tree {
+                        span: name.span,
+                        ty,
+                        kind: Node::Slot(slot, name.span),
+                    };
+                    value = Tree {
+                        span: value.span,
+                        ty,
+                        kind: Node::Binary(op[..1].into(), Box::new(old), Box::new(value)),
+                    };
+                }
+                Ok(Action::Set(slot, value))
+            }
+            Statement::Discard(e) if self.extended => Ok(Action::Discard(self.check(e, depth)?)),
+            _ => Err(unsupported(span, "unsupported compile-time statement")),
+        }
+    }
+
     // Check *both* branches, including the skipped operand of && and ||.
-    // Evaluation can then safely use the ordinary short-circuit semantics.
     fn check(&mut self, expr: &'a Expr, depth: usize) -> Fallible<Tree> {
         use ExprKind::*;
-        use Scalar::{Bool, Int};
         let span = expr.span;
         self.size += 1;
         if depth >= MAX_DEPTH || self.size > MAX_NODES {
             return Err(limit(span));
         }
         let (ty, kind) = match &expr.kind {
-            Lit(l @ Literal::Int(_)) => (Int, Node::Literal(l.clone())),
-            Lit(l @ Literal::Bool(_)) => (Bool, Node::Literal(l.clone())),
-            Var(name) if name.text != "_" => {
-                let Some(slot) = self.locals.iter().rposition(|(n, _)| *n == name.text) else {
-                    return Err(unsupported(
-                        name.span,
-                        "free variable in compile-time expression",
-                    ));
-                };
+            Lit(l @ Literal::Int(_)) => (INT, Node::Literal(l.clone())),
+            Lit(l @ Literal::Bool(_)) => (BOOL, Node::Literal(l.clone())),
+            Lit(l @ Literal::String(s)) if self.extended => {
+                if s.len() > MAX_BYTES {
+                    return Err(limit(span));
+                }
+                (TEXT, Node::Literal(l.clone()))
+            }
+            Lit(Literal::Unit) if self.extended => (Tag::Unit, Node::Literal(Literal::Unit)),
+            Var(name) => {
+                let slot = self.lookup(name)?;
                 (self.locals[slot].1, Node::Slot(slot, name.span))
             }
             Unary(op, arg) if matches!(op.as_str(), "!" | "-") => {
                 let arg = self.check(arg, depth + 1)?;
-                let ty = if op == "!" { Bool } else { Int };
+                let ty = if op == "!" { BOOL } else { INT };
                 arg.ty.expect(ty, arg.span)?;
                 (ty, Node::Unary(op.clone(), Box::new(arg)))
             }
@@ -138,10 +252,11 @@ impl<'a> Validator<'a> {
                 let left = self.check(left, depth + 1)?;
                 let right = self.check(right, depth + 1)?;
                 let (operand, result) = match op.as_str() {
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => (Int, Int),
-                    "<" | "<=" | ">" | ">=" => (Int, Bool),
-                    "==" | "!=" => (left.ty, Bool),
-                    "&&" | "||" => (Bool, Bool),
+                    "+" if left.ty == TEXT => (TEXT, TEXT),
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => (INT, INT),
+                    "<" | "<=" | ">" | ">=" => (INT, BOOL),
+                    "==" | "!=" => (left.ty, BOOL),
+                    "&&" | "||" => (BOOL, BOOL),
                     _ => return Err(unsupported(span, "unsupported compile-time operator")),
                 };
                 left.ty.expect(operand, left.span)?;
@@ -151,50 +266,99 @@ impl<'a> Validator<'a> {
                     Node::Binary(op.clone(), Box::new(left), Box::new(right)),
                 )
             }
-            If(cond, yes, Some(no)) => {
+            If(cond, yes, no) if self.extended || no.is_some() => {
                 let cond = self.check(cond, depth + 1)?;
-                cond.ty.expect(Bool, cond.span)?;
+                cond.ty.expect(BOOL, cond.span)?;
                 let yes = self.check(yes, depth + 1)?;
-                let no = self.check(no, depth + 1)?;
+                let no = if let Some(no) = no {
+                    self.check(no, depth + 1)?
+                } else {
+                    self.unit(span)
+                };
                 no.ty.expect(yes.ty, no.span)?;
+                let ty = if yes.ty == Tag::Array(None) {
+                    no.ty
+                } else {
+                    yes.ty
+                };
+                (ty, Node::If(Box::new(cond), Box::new(yes), Box::new(no)))
+            }
+            Block(stmts, tail) if self.extended || tail.is_some() => {
+                let base = self.locals.len();
+                let mut actions = vec![];
+                for stmt in stmts {
+                    actions.push(self.action(stmt, span, depth + 1)?);
+                }
+                let tail = if let Some(t) = tail {
+                    self.check(t, depth + 1)?
+                } else {
+                    self.unit(span)
+                };
+                self.locals.truncate(base);
+                (tail.ty, Node::Block(actions, Box::new(tail)))
+            }
+            While(cond, spec, body)
+                if self.extended && spec.invariants.is_empty() && spec.decreases.is_none() =>
+            {
+                let cond = self.check(cond, depth + 1)?;
+                cond.ty.expect(BOOL, cond.span)?;
+                let body = self.check(body, depth + 1)?;
+                body.ty.expect(Tag::Unit, body.span)?;
+                (Tag::Unit, Node::While(Box::new(cond), Box::new(body)))
+            }
+            Array(items) if self.extended => {
+                if items.len() > MAX_ARRAY {
+                    return Err(limit(span));
+                }
+                let mut elem = None;
+                let mut values = vec![];
+                for item in items {
+                    let value = self.check(item, depth + 1)?;
+                    let expected = elem.get_or_insert(value.ty.element(item.span)?);
+                    value.ty.expect(Tag::Scalar(*expected), item.span)?;
+                    values.push(value);
+                }
+                (Tag::Array(elem), Node::Array(values))
+            }
+            Index(base, index) if self.extended => {
+                let base = self.check(base, depth + 1)?;
+                let Tag::Array(Some(item)) = base.ty else {
+                    return Err(unsupported(
+                        base.span,
+                        "expected a typed compile-time array",
+                    ));
+                };
+                let index = self.check(index, depth + 1)?;
+                index.ty.expect(INT, index.span)?;
                 (
-                    yes.ty,
-                    Node::If(Box::new(cond), Box::new(yes), Box::new(no)),
+                    Tag::Scalar(item),
+                    Node::Index(Box::new(base), Box::new(index)),
                 )
             }
-            Block(stmts, Some(tail)) => {
-                let base = self.locals.len();
-                let mut lets = vec![];
-                for stmt in stmts {
-                    let Statement::Let {
-                        mutable: false,
-                        name,
-                        annotation,
-                        value,
-                    } = stmt
-                    else {
-                        return Err(unsupported(
-                            span,
-                            "only immutable let statements are allowed in compile-time blocks",
-                        ));
-                    };
-                    let value = self.check(value, depth + 1)?;
-                    if let Some(t) = annotation {
-                        value.ty.expect(Scalar::read(t, name.span)?, value.span)?;
+            Method(base, name, args) if self.extended && args.len() <= 1 => {
+                let base = self.check(base, depth + 1)?;
+                let arg = args
+                    .first()
+                    .map(|a| self.check(a, depth + 1).map(Box::new))
+                    .transpose()?;
+                let ty = match (base.ty, name.text.as_str(), &arg) {
+                    (Tag::Array(_) | TEXT, "len", None) | (TEXT, "byte_len", None) => INT,
+                    (Tag::Array(_) | TEXT, "is_empty", None) => BOOL,
+                    (TEXT, "trim", None) => TEXT,
+                    (TEXT, "starts_with" | "ends_with" | "contains", Some(arg)) => {
+                        arg.ty.expect(TEXT, arg.span)?;
+                        BOOL
                     }
-                    self.locals.push((&name.text, value.ty));
-                    lets.push((name.span, value));
-                }
-                let tail = self.check(tail, depth + 1)?;
-                self.locals.truncate(base);
-                (tail.ty, Node::Block(lets, Box::new(tail)))
+                    (Tag::Array(_), "push", Some(arg)) => {
+                        let result = Tag::Array(Some(arg.ty.element(arg.span)?));
+                        base.ty.expect(result, base.span)?;
+                        result
+                    }
+                    _ => return Err(unsupported(span, "unsupported compile-time method")),
+                };
+                (ty, Node::Method(name.text.clone(), Box::new(base), arg))
             }
-            _ => {
-                return Err(unsupported(
-                    span,
-                    "expected a pure, bounded Int or Bool expression",
-                ));
-            }
+            _ => return Err(unsupported(span, "expected a pure compile-time expression")),
         };
         Ok(Tree { span, ty, kind })
     }
@@ -221,7 +385,7 @@ impl Context {
             return Err(limit(name.span));
         }
         for (param, ty) in &signature.params {
-            if validator.locals.iter().any(|(n, _)| *n == param.text) {
+            if validator.locals.iter().any(|(n, _, _)| *n == param.text) {
                 return Err(Diagnostic::new(
                     "SHK-N002",
                     param.span,
@@ -230,12 +394,12 @@ impl Context {
             }
             validator
                 .locals
-                .push((&param.text, Scalar::read(ty, param.span)?));
+                .push((&param.text, Tag::read(ty, param.span, false)?, false));
         }
         validator.size = validator.locals.len();
         let body = with_stack(|| validator.check(body, 0))?;
         body.ty
-            .expect(Scalar::read(result, name.span)?, body.span)?;
+            .expect(Tag::read(result, name.span, false)?, body.span)?;
         let size = validator.size;
         self.macros.insert(
             name.text.clone(),
@@ -316,11 +480,17 @@ impl Tree {
             Node::Unary(op, a) => Unary(op.clone(), child(a)),
             Node::Binary(op, a, b) => Binary(op.clone(), child(a), child(b)),
             Node::If(cond, yes, no) => If(child(cond), child(yes), Some(child(no))),
+            Node::Array(_) | Node::Index(..) | Node::Method(..) | Node::While(..) => {
+                unreachable!("not a template")
+            }
             Node::Block(lets, tail) => {
                 let statements = lets
                     .iter()
                     .enumerate()
-                    .map(|(i, (span, value))| {
+                    .map(|(i, action)| {
+                        let Action::Let(span, value) = action else {
+                            unreachable!("immutable template")
+                        };
                         let slot = base + i;
                         Statement::Let {
                             mutable: false,
@@ -342,8 +512,9 @@ impl Tree {
         }
     }
 
-    fn eval(&self, locals: &mut Vec<Literal>) -> Fallible<Literal> {
-        use Literal::{Bool, Int};
+    fn eval(&self, eval: &mut Evaluation) -> Fallible<Data> {
+        use Data::*;
+        eval.steps = eval.steps.checked_sub(1).ok_or_else(|| limit(self.span))?;
         let overflow = || {
             Diagnostic::new(
                 "SHK-C003",
@@ -351,23 +522,27 @@ impl Tree {
                 "compile-time Int overflow or invalid shift",
             )
         };
-        Ok(match &self.kind {
-            Node::Literal(l) => l.clone(),
-            Node::Slot(slot, _) => locals[*slot].clone(),
-            Node::Unary(op, a) => match (op.as_str(), a.eval(locals)?) {
+        let result = match &self.kind {
+            Node::Literal(Literal::Int(i)) => Int(*i),
+            Node::Literal(Literal::Bool(b)) => Bool(*b),
+            Node::Literal(Literal::Unit) => Unit,
+            Node::Literal(Literal::String(s)) => Text(Arc::from(s.as_str())),
+            Node::Literal(_) => unreachable!("checked literal"),
+            Node::Slot(slot, _) => eval.locals[*slot].clone(),
+            Node::Unary(op, a) => match (op.as_str(), a.eval(eval)?) {
                 ("-", Int(n)) => Int(n.checked_neg().ok_or_else(overflow)?),
                 ("!", Bool(b)) => Bool(!b),
                 _ => unreachable!("validated unary operator"),
             },
             Node::Binary(op, a, b) => {
-                let left = a.eval(locals)?;
+                let left = a.eval(eval)?;
                 if matches!(
                     (op.as_str(), &left),
                     ("&&", Bool(false)) | ("||", Bool(true))
                 ) {
                     return Ok(left);
                 }
-                let right = b.eval(locals)?;
+                let right = b.eval(eval)?;
                 match (op.as_str(), left, right) {
                     ("&&" | "||", _, b) => b,
                     ("==", a, b) => Bool(a == b),
@@ -382,6 +557,12 @@ impl Tree {
                             self.span,
                             "compile-time division by zero",
                         ));
+                    }
+                    ("+", Text(a), Text(b)) => {
+                        if a.len() + b.len() > MAX_BYTES {
+                            return Err(limit(self.span));
+                        }
+                        Text(format!("{a}{b}").into())
                     }
                     (op, Int(a), Int(b)) => Int(match op {
                         "+" => a.checked_add(b),
@@ -401,26 +582,161 @@ impl Tree {
                 }
             }
             Node::If(cond, yes, no) => {
-                if cond.eval(locals)? == Bool(true) {
-                    yes.eval(locals)?
+                if cond.eval(eval)? == Bool(true) {
+                    yes.eval(eval)?
                 } else {
-                    no.eval(locals)?
+                    no.eval(eval)?
                 }
             }
-            Node::Block(lets, tail) => {
-                let base = locals.len();
-                for (_, value) in lets {
-                    let v = value.eval(locals)?;
-                    locals.push(v);
+            Node::Block(actions, tail) => {
+                let base = eval.locals.len();
+                for action in actions {
+                    match action {
+                        Action::Let(_, value) => {
+                            let v = value.eval(eval)?;
+                            eval.locals.push(v);
+                        }
+                        Action::Set(slot, value) => {
+                            let v = value.eval(eval)?;
+                            eval.locals[*slot] = v;
+                        }
+                        Action::Discard(value) => {
+                            value.eval(eval)?;
+                        }
+                    }
                 }
-                let result = tail.eval(locals)?;
-                locals.truncate(base);
+                let result = tail.eval(eval)?;
+                eval.locals.truncate(base);
                 result
+            }
+            Node::While(cond, body) => {
+                while cond.eval(eval)? == Bool(true) {
+                    body.eval(eval)?;
+                }
+                Unit
+            }
+            Node::Array(items) => {
+                let data = items
+                    .iter()
+                    .map(|item| item.eval(eval))
+                    .collect::<Fallible<Vec<_>>>()?;
+                Array(data.into())
+            }
+            Node::Index(base, index) => {
+                let Array(items) = base.eval(eval)? else {
+                    unreachable!()
+                };
+                let Int(i) = index.eval(eval)? else {
+                    unreachable!()
+                };
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| items.get(i))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "SHK-C003",
+                            index.span,
+                            "compile-time array index out of bounds",
+                        )
+                    })?
+            }
+            Node::Method(op, base, arg) => {
+                let base = base.eval(eval)?;
+                let arg = arg.as_ref().map(|v| v.eval(eval)).transpose()?;
+                match (base, op.as_str(), arg) {
+                    (Text(s), "len", None) => Int(s.chars().count() as i64),
+                    (Text(s), "byte_len", None) => Int(s.len() as i64),
+                    (Text(s), "is_empty", None) => Bool(s.is_empty()),
+                    (Text(s), "trim", None) => Text(s.trim().into()),
+                    (Text(s), "starts_with", Some(Text(t))) => Bool(s.starts_with(&*t)),
+                    (Text(s), "ends_with", Some(Text(t))) => Bool(s.ends_with(&*t)),
+                    (Text(s), "contains", Some(Text(t))) => Bool(s.contains(&*t)),
+                    (Array(v), "len", None) => Int(v.len() as i64),
+                    (Array(v), "is_empty", None) => Bool(v.is_empty()),
+                    (Array(v), "push", Some(x)) => {
+                        if v.len() >= MAX_ARRAY {
+                            return Err(limit(self.span));
+                        }
+                        let mut values = v.to_vec();
+                        values.push(x);
+                        Array(values.into())
+                    }
+                    _ => unreachable!("validated compile-time method"),
+                }
+            }
+        };
+        // Charging the aggregate size on every read also bounds comparisons
+        // of arrays whose elements share references to the same large string.
+        let size = result.cost();
+        if size > MAX_BYTES {
+            return Err(limit(self.span));
+        }
+        eval.work = eval
+            .work
+            .checked_sub(size)
+            .ok_or_else(|| limit(self.span))?;
+        Ok(result)
+    }
+}
+
+struct Evaluation {
+    locals: Vec<Data>,
+    steps: usize,
+    work: usize,
+}
+
+#[derive(Clone, PartialEq)]
+enum Data {
+    Unit,
+    Int(i64),
+    Bool(bool),
+    Text(Arc<str>),
+    Array(Arc<[Data]>),
+}
+
+impl Data {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Array(items) => items.iter().map(|v| v.cost().max(1)).sum(),
+            _ => 1,
+        }
+    }
+
+    fn emit(&self, span: Span) -> ExprKind {
+        ExprKind::Lit(match self {
+            Self::Int(n) => Literal::Int(*n),
+            Self::Bool(b) => Literal::Bool(*b),
+            Self::Text(s) => Literal::String(s.to_string()),
+            Self::Unit => Literal::Unit,
+            Self::Array(items) => {
+                return ExprKind::Array(
+                    items
+                        .iter()
+                        .map(|v| Expr {
+                            span,
+                            kind: v.emit(span),
+                        })
+                        .collect(),
+                );
             }
         })
     }
 }
 
-pub(super) fn evaluate(expr: &Expr) -> Fallible<Literal> {
-    with_stack(|| Validator::default().check(expr, 0)?.eval(&mut vec![]))
+pub(super) fn evaluate(expr: &Expr) -> Fallible<ExprKind> {
+    with_stack(|| {
+        let mut validator = Validator {
+            extended: true,
+            ..Validator::default()
+        };
+        let tree = validator.check(expr, 0)?;
+        let mut eval = Evaluation {
+            locals: vec![],
+            steps: MAX_STEPS,
+            work: MAX_WORK,
+        };
+        Ok(tree.eval(&mut eval)?.emit(expr.span))
+    })
 }

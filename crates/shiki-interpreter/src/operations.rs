@@ -197,6 +197,17 @@ pub(crate) trait Operations: Sized {
                 self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?
             }
             (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
+            (Value::Lit(Literal::Int(x)), "to_f64_round") => {
+                let mode = shiki_syntax::Rounding::parse(text_arg(&args), span)?;
+                Value::Lit(Literal::Float(mode.to_f64(*x)))
+            }
+            (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), "to_int_round") => {
+                if matches!(base, Value::Tracked(..)) {
+                    crate::autodiff::unsupported();
+                }
+                let mode = shiki_syntax::Rounding::parse(text_arg(&args), span)?;
+                Value::Lit(Literal::Int(mode.to_int(*x, span)?))
+            }
             (Value::Lit(Literal::Int(x)), "to_f64") => Value::Lit(Literal::Float(*x as f64)),
             (Value::Lit(Literal::Int(_) | Literal::String(_)), op)
                 if let Some(w) = Width::conversion(op) =>

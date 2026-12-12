@@ -34,6 +34,8 @@ struct Proof {
     name: String,
     file: usize,
     smtlib: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ieee: Vec<String>,
     preconditions: Option<String>,
     witness: Option<Vec<i64>>,
     refutations: Vec<Vec<u64>>,
@@ -80,6 +82,7 @@ fn check(
         if p.name != f.name.text
             || p.file != f.name.span.file
             || p.smtlib != vc.smt
+            || p.ieee != vc.ground
             || p.preconditions != vc.admissible
         {
             return Err("proof term query mismatch");
@@ -90,6 +93,7 @@ fn check(
             name: f.name.text.clone(),
             file: f.name.span.file,
             smtlib: vc.smt,
+            ieee: vc.ground.clone(),
             preconditions: vc.admissible,
             witness: pre
                 .as_ref()
@@ -123,6 +127,15 @@ fn check(
             Sha256::digest(proof.smtlib.as_bytes())
         )
         .unwrap();
+        // Emit only regenerated claims, never supplied source text.
+        if !vc.ground.is_empty() {
+            if !out.contains("namespace Shiki.Binary64") {
+                out.push_str(include_str!("terms/ieee.lean"));
+            }
+            for (i, claim) in vc.ground.iter().enumerate() {
+                writeln!(out,"\nopen Shiki.Binary64 in\ntheorem ieee{index}_{i} : {claim} := by decide +kernel").unwrap();
+            }
+        }
         if let Some(pre) = pre {
             pre.goal.emit(out, index, proof.witness.as_deref());
         }
@@ -175,7 +188,7 @@ fn verify(
             continue;
         }
         let context = |reason: &str| format!("in {}: {reason}", f.name.text);
-        let vc = vc::generate(f, p, checked, options.strict).map_err(context)?;
+        let vc = vc::generate(f, p, checked, options.strict, true).map_err(context)?;
         let obligations = vc.obligations.len();
         let term = supplied
             .as_mut()

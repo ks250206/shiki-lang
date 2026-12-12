@@ -79,12 +79,14 @@ pub const METHODS: &[&str] = &[
     "to_f16",
     "to_f32",
     "to_f64",
+    "to_f64_round",
     "to_fixed",
     "to_i8",
     "to_i16",
     "to_i32",
     "to_i128",
     "to_int",
+    "to_int_round",
     "to_string",
     "to_u8",
     "to_u16",
@@ -253,6 +255,8 @@ pub(crate) fn factorization(a: &Ty, name: &str) -> Option<Ty> {
 
 pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) -> Option<Ty> {
     let (params, result) = match (ty, name) {
+        (Int, "to_f64_round") => (vec![Ty::String], Ty::F64),
+        (Ty::F64, "to_int_round") => (vec![Ty::String], Int),
         (Ty::String, "lines") => (vec![], Array(Box::new(Ty::String))),
         (Ty::String, "file_name" | "parent") => (vec![], Ty::Option(Box::new(Ty::String))),
         (Ty::String, "join_path") => (vec![Ty::String], Ty::Option(Box::new(Ty::String))),
