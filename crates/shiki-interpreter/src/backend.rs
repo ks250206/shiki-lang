@@ -136,6 +136,7 @@ impl Checked<'_> {
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
             ("value", include_str!("value.rs")),
+            ("array", include_str!("array.rs")),
             ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
@@ -525,7 +526,7 @@ impl Lower<'_> {
                 if let Some(i) = index {
                     write!(
                         body,
-                        "let idx=({}).integer();let old={id}.at(idx,{:?})?.clone();",
+                        "let idx=({}).integer();let old={id}.at(idx,{:?})?;",
                         self.expr(i),
                         i.span
                     )
@@ -666,7 +667,7 @@ impl Lower<'_> {
             }
             Array(items) => format!("V::array({},{s:?})?", self.args(items)),
             Index(a, i) => format!(
-                "({}).at(({}).integer(),{:?})?.clone()",
+                "({}).at(({}).integer(),{:?})?",
                 self.expr(a),
                 self.expr(i),
                 i.span

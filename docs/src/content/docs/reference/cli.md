@@ -24,6 +24,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki lint file.shiki` / `--fix` | [未使用引数と整形を検査し、指定時に整形](../../guide/development/) |
 | `shiki doc file.shiki` | API と契約を Markdown または JSON に出力 |
 | `shiki bench file.shiki --iterations 30` | 実行時間の最小値・中央値・最大値を計測 |
+| `shiki bench --suite arrays --iterations 3` | [配列の数値計算 4 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示 |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |

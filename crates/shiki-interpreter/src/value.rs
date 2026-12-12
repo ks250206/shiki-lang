@@ -13,7 +13,7 @@ pub enum Value {
     Lit(Literal),
     // Only the pure, synchronous callback of grad can observe these values.
     Tracked(f64, usize),
-    Array(Arc<[Value]>, usize),
+    Array(crate::array::Buffer, usize),
     Map(Arc<BTreeMap<Key, Value>>, usize),
     Set(Arc<BTreeSet<Key>>),
     NamedFn(String),
@@ -67,7 +67,7 @@ pub enum Source {
     Chain(Arc<Pipeline>, Arc<Pipeline>),
     FlatMap(Arc<Pipeline>, Value),
     Reverse(Arc<Pipeline>),
-    Array(Arc<[Value]>),
+    Array(crate::array::Buffer),
     Chars(Arc<str>),
     Keys(Arc<BTreeMap<Key, Value>>),
     Values(Arc<BTreeMap<Key, Value>>),
@@ -249,7 +249,6 @@ impl Value {
     /// The index can become invalid if the RHS replaces the array. When both
     /// the old array and the inserted item are flat, its depth is still one.
     pub fn replace_item(&mut self, i: i64, item: Value, span: Span) -> Fallible<()> {
-        self.at(i, span)?;
         let Self::Array(xs, depth) = self else {
             unreachable!("checked array")
         };
@@ -258,7 +257,8 @@ impl Value {
                 item,
                 Self::Lit(_) | Self::Tracked(..) | Self::Data(_) | Self::NamedFn(_)
             );
-        Arc::make_mut(xs)[i as usize] = item;
+        let j = crate::array::offset(i, xs.len(), span)?;
+        xs.set(j, item);
         if !flat {
             *depth = Self::depth(xs.iter(), span)?;
         }
@@ -304,20 +304,11 @@ impl Value {
         *n
     }
 
-    pub fn at(&self, i: i64, span: Span) -> Fallible<&Value> {
+    pub fn at(&self, i: i64, span: Span) -> Fallible<Value> {
         let Self::Array(xs, _) = self else {
             unreachable!("checked array")
         };
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| xs.get(i))
-            .ok_or_else(|| {
-                Diagnostic::new(
-                    "SHK-R007",
-                    span,
-                    format!("index {i} out of bounds for length {}", xs.len()),
-                )
-            })
+        Ok(xs.item(crate::array::offset(i, xs.len(), span)?))
     }
 
     pub fn variant(tag: &str, args: Vec<Value>, span: Span) -> Fallible<Self> {

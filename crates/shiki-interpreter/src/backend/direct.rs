@@ -11,8 +11,7 @@ fn scalar(ty: &Ty) -> Option<&'static str> {
         Ty::F64 => "f64",
         Ty::Bool => "bool",
         Ty::Char => "char",
-        // Only string literals and copies are supported, never owned results.
-        Ty::String => "&'static str",
+        Ty::String => "String",
         Ty::Unit => "()",
         _ => return None,
     })
@@ -99,7 +98,7 @@ impl Direct<'_> {
             Lit(Literal::Int(n)) => format!("{n}i64"),
             Lit(Literal::Float(x)) => format!("f64::from_bits({})", x.to_bits()),
             Lit(Literal::Char(c)) => format!("{c:?}"),
-            Lit(Literal::String(s)) => format!("{s:?}"),
+            Lit(Literal::String(s)) => format!("{s:?}.to_owned()"),
             Var(n) => match n.text.as_str() {
                 "F64.PI" => "std::f64::consts::PI".into(),
                 "F64.E" => "std::f64::consts::E".into(),
@@ -107,7 +106,10 @@ impl Direct<'_> {
                 "Int.MAX" | "I64.MAX" => "i64::MAX".into(),
                 _ => format!("{}.clone()", local(&n.text)),
             },
-            Call(n, a) if matches!(n.text.as_str(), "print" | "println") => {
+            Call(n, a)
+                if matches!(n.text.as_str(), "print" | "println")
+                    && !self.functions.contains_key(n.text.as_str()) =>
+            {
                 let arg = self.checked.type_at(a[0].span)?;
                 if matches!(arg, Ty::Unit | Ty::Array(_)) {
                     return None;
@@ -188,25 +190,83 @@ impl Direct<'_> {
                     .collect::<Option<Vec<_>>>()?;
                 format!("{{let a:{rust}=Rc::new(vec![{}]);a}}", elements.join(","))
             }
-            Index(a, i) => format!(
-                "read({}, {}, {})",
-                self.expr(a)?,
-                self.expr(i)?,
-                location(i.span)
-            ),
-            Method(a, name, args)
-                if name.text == "len"
-                    && args.is_empty()
-                    && matches!(self.checked.type_at(a.span)?, Ty::Array(_)) =>
-            {
-                format!("(({}).len() as i64)", self.expr(a)?)
+            Index(a, i) => {
+                // Borrow only across a pure index. A block can replace the
+                // base while computing the index, requiring the old snapshot.
+                let base = if let Var(n) = &a.kind
+                    && pure_except(i, None)
+                {
+                    local(&n.text)
+                } else {
+                    self.expr(a)?
+                };
+                format!("read(&({base}), {}, {})", self.expr(i)?, location(i.span))
+            }
+            Method(a, name, args) if args.is_empty() => {
+                let receiver = self.checked.type_at(a.span)?;
+                match (name.text.as_str(), receiver) {
+                    ("collect", Ty::Iterator(_)) => self.collect(a, &rust, &at)?,
+                    ("to_f64", Ty::Int) => format!("(({}) as f64)", self.expr(a)?),
+                    ("to_string", Ty::Int | Ty::F64 | Ty::Bool | Ty::Char) => {
+                        format!("({}).to_string()", self.expr(a)?)
+                    }
+                    ("abs", Ty::F64) => format!("({}).abs()", self.expr(a)?),
+                    ("len", Ty::Array(_)) => {
+                        let base = if let Var(n) = &a.kind {
+                            local(&n.text)
+                        } else {
+                            self.expr(a)?
+                        };
+                        format!("(({base}).len() as i64)")
+                    }
+                    _ => return None,
+                }
             }
             _ => return None,
         })
     }
 
+    // A range immediately mapped and collected has a single traversal.
+    // Materialize directly into Vec<T>, preserving callback order and
+    // avoiding an exact-size reservation on an untrusted integer range.
+    fn collect(&self, e: &Expr, rust: &str, at: &str) -> Option<String> {
+        use ExprKind::*;
+        let Method(range, name, callbacks) = &e.kind else {
+            return None;
+        };
+        let [callback] = callbacks.as_slice() else {
+            return None;
+        };
+        let Closure(c) = &callback.kind else {
+            return None;
+        };
+        let [(param, _)] = c.params.as_slice() else {
+            return None;
+        };
+        let Binary(op, lo, hi) = &range.kind else {
+            return None;
+        };
+        if name.text != "map" || !c.effects.is_empty() {
+            return None;
+        }
+        let op = match op.as_str() {
+            "..<" => "..",
+            "..=" => "..=",
+            _ => return None,
+        };
+        self.loops.set(true);
+        let (lo, hi, body) = (self.expr(lo)?, self.expr(hi)?, self.expr(&c.body)?);
+        Some(format!(
+            "{{let mut items=Vec::new();for {} in ({lo}){op}({hi}){{let d=d+1;enter(d,{at});items.push({body});}}let items:{rust}=Rc::new(items);items}}",
+            local(&param.text)
+        ))
+    }
+
     fn stmt(&self, stmt: &Statement) -> Option<String> {
         Some(match stmt {
+            Statement::Let { name, value, .. } if name.text == "_" => {
+                format!("let _={};", self.expr(value)?)
+            }
             Statement::Let { name, value, .. } => {
                 format!("let mut {}={};", local(&name.text), self.expr(value)?)
             }
@@ -225,8 +285,34 @@ impl Direct<'_> {
                 }
                 let (before, after) = if let Some(i) = index {
                     let at = location(i.span);
+                    // A disjoint RHS lets one checked mutable borrow serve
+                    // both the old value and the store. Otherwise keep the
+                    // old value and revalidate after possible rebinding.
+                    if pure_except(rhs, Some(&n.text)) {
+                        let next = if op == "=" {
+                            "rhs".to_owned()
+                        } else {
+                            binary(
+                                self.checked.type_at(rhs.span)?,
+                                &op[..1],
+                                "old",
+                                "rhs",
+                                n.span,
+                            )?
+                        };
+                        let old = if op == "=" {
+                            ""
+                        } else {
+                            "let old=slot.clone();"
+                        };
+                        return Some(format!(
+                            "{{let i={};let slot=cell(&mut {id},i,{at});{old}let rhs={};*slot={next};}}",
+                            self.expr(i)?,
+                            self.expr(rhs)?
+                        ));
+                    }
                     (
-                        format!("let i={};let old=read({id}.clone(),i,{at});", self.expr(i)?),
+                        format!("let i={};let old=read(&{id},i,{at});", self.expr(i)?),
                         format!(
                             "let j=offset(i,{id}.len(),{at}); Rc::make_mut(&mut {id})[j]=next;"
                         ),
@@ -255,8 +341,29 @@ impl Direct<'_> {
     }
 }
 
+fn pure_except(e: &Expr, except: Option<&str>) -> bool {
+    stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || is_pure(e, except))
+}
+
+fn is_pure(e: &Expr, except: Option<&str>) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Lit(_) => true,
+        Var(n) => Some(n.text.as_str()) != except,
+        Binary(_, a, b) | Index(a, b) => pure_except(a, except) && pure_except(b, except),
+        Unary(_, x) => pure_except(x, except),
+        Method(x, n, args)
+            if args.is_empty()
+                && matches!(n.text.as_str(), "abs" | "len" | "to_f64" | "to_string") =>
+        {
+            pure_except(x, except)
+        }
+        _ => false,
+    }
+}
+
 fn plain(spec: &LoopSpec) -> bool {
-    spec.decreases.is_none() && spec.invariants.is_empty()
+    spec.form == LoopForm::Ordinary && spec.decreases.is_none() && spec.invariants.is_empty()
 }
 
 fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
@@ -280,6 +387,7 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
         ));
     }
     match (ty, op) {
+        (Ty::String, "+") => Some(format!("(({a}) + &({b}))")),
         (Ty::Bool, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
         | (Ty::F64, "+" | "-" | "*" | "/" | "%") => Some(format!("(({a}) {op} ({b}))")),
         _ => None,

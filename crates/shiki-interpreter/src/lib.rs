@@ -1,5 +1,6 @@
 //! Shiki reference implementation. Execution is only exposed on checked programs.
 mod affine;
+mod array;
 mod autodiff;
 mod basics;
 mod check;

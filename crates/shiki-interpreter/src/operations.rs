@@ -607,12 +607,14 @@ pub(crate) trait Operations: Sized {
                 };
                 Value::array(parts, span)?
             }
-            (Value::Array(xs, _), "first") => optional(xs.first().cloned(), span)?,
-            (Value::Array(xs, _), "last") => optional(xs.last().cloned(), span)?,
+            (Value::Array(xs, _), "first") => optional((!xs.is_empty()).then(|| xs.item(0)), span)?,
+            (Value::Array(xs, _), "last") => {
+                optional(xs.len().checked_sub(1).map(|i| xs.item(i)), span)?
+            }
             (Value::Array(xs, _), "len") => Value::Lit(Literal::Int(xs.len() as i64)),
             (Value::Array(xs, _), "get") => {
                 let index = usize::try_from(args[0].integer()).ok();
-                optional(index.and_then(|i| xs.get(i)).cloned(), span)?
+                optional(index.filter(|&i| i < xs.len()).map(|i| xs.item(i)), span)?
             }
             (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
             (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),

@@ -1,0 +1,19 @@
+// Dense, row-major product, with a checksum of all output cells.
+fn main() effects { Console } {
+  let n = 128
+  let a = (0..<(n * n)).map(fn(i: Int) { (i % 13).to_f64() }).collect()
+  let b = (0..<(n * n)).map(fn(i: Int) { (i % 17).to_f64() }).collect()
+  let mut c = (0..<(n * n)).map(fn(i: Int) { 0.0 }).collect()
+  for i in 0..<n {
+    for j in 0..<n {
+      let mut sum = 0.0
+      for k in 0..<n {
+        sum += a[i * n + k] * b[k * n + j]
+      }
+      c[i * n + j] = sum
+    }
+  }
+  let mut checksum = 0.0
+  for i in 0..<c.len() { checksum += c[i] }
+  println(checksum)
+}

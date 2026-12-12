@@ -204,7 +204,7 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
     }
     let mut previous = None::<Key>;
     match source.clone() {
-        Source::Array(xs) => direction((0..xs.len()).map(move |i| xs[i].clone()), rev),
+        Source::Array(xs) => direction((0..xs.len()).map(move |i| xs.item(i)), rev),
         Source::Chars(s) => {
             let (mut start, mut end) = (0, s.len());
             Box::new(std::iter::from_fn(move || {

@@ -1,0 +1,25 @@
+// Dense directed graph with positive weights computed on demand.
+fn main() effects { Console } {
+  let n = 3000
+  let mut done = (0..<n).map(fn(i: Int) { false }).collect()
+  let mut dist = (0..<n).map(fn(i: Int) { 1000000 }).collect()
+  dist[0] = 0
+  for _ in 0..<n {
+    let mut u = 0
+    let mut best = 1000000
+    for i in 0..<n {
+      if !done[i] && dist[i] < best {
+        u = i
+        best = dist[i]
+      }
+    }
+    done[u] = true
+    for v in 0..<n {
+      let candidate = best + (u * 31 + v * 17) % 97 + 1
+      if candidate < dist[v] { dist[v] = candidate }
+    }
+  }
+  let mut checksum = 0
+  for i in 0..<n { checksum += dist[i] }
+  println(checksum)
+}

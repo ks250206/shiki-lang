@@ -184,6 +184,15 @@ jobs:
             cp target/release/shiki "$RUNNER_TEMP/shiki-$baseline"
           done
       - run: python scripts/candidate.py --target ${{ matrix.target }}
+      - name: Verify array workloads, timings and allocation budgets
+        if: runner.os == 'Linux'
+        run: python scripts/bench_arrays.py --check --iterations 3 > array-performance.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && runner.os == 'Linux'
+        with:
+          name: shiki-array-performance
+          path: array-performance.json
+          if-no-files-found: warn
       - name: Compare independent results and migrate both development builds
         if: runner.os == 'Linux'
         run: >

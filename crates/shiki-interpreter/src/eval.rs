@@ -14,6 +14,8 @@ use std::{
 #[cfg(target_family = "wasm")]
 mod browser;
 mod generator;
+#[cfg(not(target_family = "wasm"))]
+mod numeric;
 
 type Scope = HashMap<String, Value>;
 type Env = Vec<Scope>;
@@ -603,9 +605,8 @@ impl Vm<'_> {
                 let old = if let Some((i, span)) = index {
                     old.at(i, span)?
                 } else {
-                    old
-                }
-                .clone();
+                    old.clone()
+                };
                 let rhs = self.expr(value, env)?;
                 let new = if op == "=" {
                     rhs
@@ -721,6 +722,16 @@ impl Vm<'_> {
     fn eval(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         use ExprKind::*;
         let span = expr.span;
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(expr.kind, For(..) | While(..))
+            && self.control.debugger.is_none()
+            && self.control.deadlines.is_empty()
+            && self.control.groups.is_empty()
+            && let Some(result) = numeric::run(expr, env)
+        {
+            result?;
+            return Ok(UNIT);
+        }
         Ok(match &expr.kind {
             Construct(ty, v, csv) => {
                 crate::science::construct(ty.clone(), self.expr(v, env)?, *csv, span)?
@@ -756,7 +767,7 @@ impl Vm<'_> {
             }
             Index(base, i) => {
                 let array = self.expr(base, env)?;
-                array.at(self.expr(i, env)?.integer(), i.span)?.clone()
+                array.at(self.expr(i, env)?.integer(), i.span)?
             }
             Method(base, name, args) => {
                 let receiver = self.expr(base, env)?;

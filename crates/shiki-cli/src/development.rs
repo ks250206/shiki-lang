@@ -17,6 +17,7 @@ struct Options {
     stop: Option<usize>,
     steps: Option<usize>,
     iterations: Option<usize>,
+    arrays: bool,
     seed: Option<u64>,
 }
 fn number(s: Option<String>, limit: usize) -> Option<usize> {
@@ -27,6 +28,11 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--format" if !o.json && args.next()?.as_str() == "json" => o.json = true,
+            "--suite"
+                if cmd == "bench" && !o.arrays && o.file.is_none() && args.next()? == "arrays" =>
+            {
+                o.arrays = true
+            }
             "--format=json" if !o.json => o.json = true,
             "--fix" if cmd == "lint" && !o.fix => o.fix = true,
             "--iterations" if matches!(cmd, "bench" | "fuzz") && o.iterations.is_none() => {
@@ -42,7 +48,7 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
                 o.stop = Some(number(args.next(), usize::MAX)?)
             }
             "--interactive" if cmd == "debug" && !o.interactive => o.interactive = true,
-            _ if !arg.starts_with('-') && o.file.is_none() => o.file = Some(arg),
+            _ if !arg.starts_with('-') && !o.arrays && o.file.is_none() => o.file = Some(arg),
             _ => return None,
         }
     }
@@ -54,6 +60,9 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(opts) = options(&cmd, args) else {
         return usage();
     };
+    if opts.arrays {
+        return bench_arrays(&opts);
+    }
     if cmd == "explain" {
         let Some(code) = opts.file else {
             return usage();
@@ -315,10 +324,13 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
     true
 }
 
-fn bench(checked: &Checked<'_>, o: &Options) -> Fallible<bool> {
-    let count = o.iterations.unwrap_or(10);
+fn measure(
+    checked: &Checked<'_>,
+    count: usize,
+    warmup: &mut dyn io::Write,
+) -> Fallible<serde_json::Value> {
     let mut samples = Vec::with_capacity(count);
-    checked.run(&mut io::sink())?;
+    checked.run(warmup)?;
     for _ in 0..count {
         let start = Instant::now();
         checked.run(&mut io::sink())?;
@@ -326,19 +338,76 @@ fn bench(checked: &Checked<'_>, o: &Options) -> Fallible<bool> {
     }
     samples.sort_unstable();
     let median = samples[(count - 1) / 2].midpoint(samples[count / 2]);
+    Ok(
+        json!({"iterations":count,"warmup":1,"minNs":samples[0],"medianNs":median,"maxNs":samples[count-1]}),
+    )
+}
+
+fn show_bench(name: &str, sample: &serde_json::Value) {
+    println!(
+        "{name}  {} iterations  median {} ns  min {} ns  max {} ns",
+        sample["iterations"], sample["medianNs"], sample["minNs"], sample["maxNs"]
+    );
+}
+
+fn bench(checked: &Checked<'_>, o: &Options) -> Fallible<bool> {
+    let sample = measure(checked, o.iterations.unwrap_or(10), &mut io::sink())?;
+    if o.json {
+        println!("{sample}");
+    } else {
+        show_bench("main", &sample);
+    }
+    Ok(true)
+}
+
+// Keep the workload available in an installed CLI without requiring a
+// particular checkout or granting the program file system access.
+const ARRAYS: [(&str, &str); 4] = [
+    (
+        "poisson",
+        include_str!("../../../benchmarks/arrays/poisson.shiki"),
+    ),
+    (
+        "diffusion",
+        include_str!("../../../benchmarks/arrays/diffusion.shiki"),
+    ),
+    (
+        "matmul",
+        include_str!("../../../benchmarks/arrays/matmul.shiki"),
+    ),
+    (
+        "dijkstra",
+        include_str!("../../../benchmarks/arrays/dijkstra.shiki"),
+    ),
+];
+
+fn bench_arrays(o: &Options) -> ExitCode {
+    let mut cases = vec![];
+    for (name, source) in ARRAYS {
+        let mut output = vec![];
+        let result = shiki_syntax::parse(source).and_then(|program| {
+            let checked = shiki_interpreter::check(&program)?;
+            measure(&checked, o.iterations.unwrap_or(1), &mut output)
+        });
+        let mut sample = match result {
+            Ok(sample) => sample,
+            Err(e) => return report(name, source, e, o.json),
+        };
+        if o.json {
+            sample["name"] = name.into();
+            sample["stdout"] = String::from_utf8_lossy(&output).into_owned().into();
+            cases.push(sample);
+        } else {
+            show_bench(name, &sample);
+        }
+    }
     if o.json {
         println!(
             "{}",
-            json!({"iterations":count,"warmup":1,"minNs":samples[0],"medianNs":median,"maxNs":samples[count-1]})
-        );
-    } else {
-        println!(
-            "main  {count} iterations  median {median} ns  min {} ns  max {} ns",
-            samples[0],
-            samples[count - 1]
+            json!({"suite":"arrays","backend":"interpreter","cases":cases})
         );
     }
-    Ok(true)
+    ExitCode::SUCCESS
 }
 
 fn fuzz(src: &str, o: &Options) -> Fallible<bool> {
