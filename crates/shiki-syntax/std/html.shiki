@@ -4,6 +4,10 @@ pub fn escape(text: String) -> String {
   text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
 }
 
+pub fn unescape(text: String) -> String {
+  text.replace("&#39;", "'").replace("&apos;", "'").replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
+}
+
 pub fn render(template: String, values: Array[String]) -> Result[String, String] {
   if template.byte_len() > 65536 || values.len() > 256 { return Err("template too large") }
   let parts = template.split("{}")
@@ -15,4 +19,74 @@ pub fn render(template: String, values: Array[String]) -> Result[String, String]
     if result.byte_len() > 524288 { return Err("template output too large") }
   }
   Ok(result)
+}
+
+fn lookup_field(fields: Array[(String, String)], key: String) -> Option[String] {
+  for pair in fields {
+    if pair.0 == key { return Some(pair.1) }
+  }
+  None
+}
+
+// Render a template using `{{name}}` placeholders with HTML-escaped values.
+pub fn render_named(template: String, fields: Array[(String, String)]) -> Result[String, String] {
+  if template.byte_len() > 65536 || fields.len() > 256 { return Err("template too large") }
+  let mut rest = template
+  let mut out = ""
+  loop {
+    match rest.find("{{") {
+      None => {
+        out = out + rest
+        if out.byte_len() > 524288 { return Err("template output too large") }
+        return Ok(out)
+      }
+      Some(start) => {
+        out = out + rest.substring(0, start).unwrap_or("")
+        let after = rest.substring(start + 2, rest.len()).unwrap_or("")
+        let end = after.find("}}").ok_or("unterminated template placeholder")?
+        let key = after.substring(0, end).unwrap_or("").trim()
+        if key.is_empty() { return Err("empty template placeholder") }
+        let value = lookup_field(fields, key).ok_or("missing template field: " + key)?
+        out = out + escape(value)
+        if out.byte_len() > 524288 { return Err("template output too large") }
+        rest = after.substring(end + 2, after.len()).unwrap_or("")
+      }
+    }
+  }
+}
+
+fn valid_tag_name(name: String) -> Bool {
+  if name.is_empty() || name.len() > 64 { return false }
+  for c in name.chars().collect() {
+    let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+    if !ok { return false }
+  }
+  true
+}
+
+fn format_attrs(attrs: Array[(String, String)]) -> Result[String, String] {
+  let mut out = ""
+  for pair in attrs {
+    if !valid_tag_name(pair.0) { return Err("invalid HTML attribute name") }
+    out = out + " " + pair.0 + "=\"" + escape(pair.1) + "\""
+  }
+  Ok(out)
+}
+
+pub fn tag(name: String, attrs: Array[(String, String)], body: String) -> Result[String, String] {
+  if !valid_tag_name(name) { return Err("invalid HTML tag name") }
+  let a = format_attrs(attrs)?
+  Ok("<" + name + a + ">" + escape(body) + "</" + name + ">")
+}
+
+pub fn raw_tag(name: String, attrs: Array[(String, String)], raw_inner: String) -> Result[String, String] {
+  if !valid_tag_name(name) { return Err("invalid HTML tag name") }
+  let a = format_attrs(attrs)?
+  Ok("<" + name + a + ">" + raw_inner + "</" + name + ">")
+}
+
+pub fn void_tag(name: String, attrs: Array[(String, String)]) -> Result[String, String] {
+  if !valid_tag_name(name) { return Err("invalid HTML tag name") }
+  let a = format_attrs(attrs)?
+  Ok("<" + name + a + ">")
 }

@@ -21,7 +21,8 @@ incremental = false
 plot = ["dep:serde", "dep:serde_json"]
 formats = ["dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 calendar = ["dep:jiff"]
-binary = ["dep:encoding_rs", "dep:base64", "dep:hex", "dep:sha2", "dep:uuid"]
+binary = ["dep:encoding_rs", "dep:base64", "dep:hex", "dep:sha2", "dep:crc32fast", "dep:uuid"]
+compress = ["dep:flate2"]
 pattern = ["dep:regex"]
 exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 raster = ["dep:image"]
@@ -32,6 +33,8 @@ encoding_rs = { version = "0.8", optional = true }
 regex = { version = "1", optional = true }
 uuid = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
+crc32fast = { version = "1", optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 base64 = { version = "0.23", optional = true }
 hex = { version = "0.4", optional = true }
 num-bigint = { version = "0.4", optional = true }

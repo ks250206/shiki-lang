@@ -2146,6 +2146,7 @@ impl<'a> Parser<'a> {
                         | "Random"
                         | "Crypto"
                         | "Bytes"
+                        | "Compress"
                         | "WebFormat"
                         | "Hash"
                         | "Regex"

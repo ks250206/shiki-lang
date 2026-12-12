@@ -1,5 +1,11 @@
 module std.cli
 
+pub struct ParsedFlags {
+  pub flags: Array[String],
+  pub options: Array[(String, String)],
+  pub positionals: Array[String],
+}
+
 pub async fn args() -> Result[Array[String], String] effects { Async, Console } {
   await Cli.args()
 }
@@ -26,4 +32,107 @@ pub async fn progress(done: Int, total: Int, label: String) -> Result[Unit, Stri
 
 pub async fn exit(code: Int) effects { Async, Console } {
   await Cli.exit(code)
+}
+
+// Parse dynamic CLI arguments (`--flag`, `--key=value`, `--key value`, `-k value`, `--` separator).
+// `value_keys` lists option names (without leading dashes) that consume the following argument.
+pub fn parse_flags(argv: Array[String], value_keys: Array[String]) -> Result[ParsedFlags, String] {
+  let mut flags: Array[String] = []
+  let mut options: Array[(String, String)] = []
+  let mut positionals: Array[String] = []
+  let mut after_sep = false
+  let mut i = 0
+  while i < argv.len() {
+    let token = argv[i]
+    if after_sep {
+      positionals = positionals.push(token)
+      i += 1
+    } else if token == "--" {
+      after_sep = true
+      i += 1
+    } else if token.starts_with("--") && token.len() > 2 {
+      let body = token.substring(2, token.len()).unwrap_or("")
+      match body.find("=") {
+        Some(eq) => {
+          let key = body.substring(0, eq).unwrap_or("")
+          let val = body.substring(eq + 1, body.len()).unwrap_or("")
+          if key.is_empty() { return Err("empty option name") }
+          options = options.push((key, val))
+          i += 1
+        }
+        None => {
+          if value_keys.contains(body) {
+            if i + 1 >= argv.len() { return Err("missing value for --" + body) }
+            options = options.push((body, argv[i + 1]))
+            i += 2
+          } else {
+            flags = flags.push(body)
+            i += 1
+          }
+        }
+      }
+    } else if token.starts_with("-") && token.len() > 1 {
+      let key = token.substring(1, token.len()).unwrap_or("")
+      if value_keys.contains(key) {
+        if i + 1 >= argv.len() { return Err("missing value for -" + key) }
+        options = options.push((key, argv[i + 1]))
+        i += 2
+      } else {
+        flags = flags.push(key)
+        i += 1
+      }
+    } else {
+      positionals = positionals.push(token)
+      i += 1
+    }
+  }
+  Ok(ParsedFlags { flags: flags, options: options, positionals: positionals })
+}
+
+pub fn has_flag(parsed: ParsedFlags, name: String) -> Bool {
+  parsed.flags.contains(name)
+}
+
+pub fn option_value(parsed: ParsedFlags, name: String) -> Option[String] {
+  let mut found: Option[String] = None
+  for pair in parsed.options {
+    if pair.0 == name {
+      found = Some(pair.1)
+    }
+  }
+  found
+}
+
+pub fn format_table(headers: Array[String], rows: Array[Array[String]]) -> Result[String, String] {
+  if headers.is_empty() { return Err("expected at least one column header") }
+  let cols = headers.len()
+  let mut widths: Array[Int] = []
+  for h in headers {
+    widths = widths.push(h.len())
+  }
+  for row in rows {
+    if row.len() != cols { return Err("row column count does not match headers") }
+    for j in 0..<cols {
+      if row[j].len() > widths[j] {
+        widths[j] = row[j].len()
+      }
+    }
+  }
+  let mut lines: Array[String] = []
+  let mut header_cells: Array[String] = []
+  let mut sep_cells: Array[String] = []
+  for j in 0..<cols {
+    header_cells = header_cells.push(headers[j].pad_end(widths[j], " "))
+    sep_cells = sep_cells.push("-".repeat(widths[j]))
+  }
+  lines = lines.push(header_cells.join(" | "))
+  lines = lines.push(sep_cells.join("-+-"))
+  for row in rows {
+    let mut cells: Array[String] = []
+    for j in 0..<cols {
+      cells = cells.push(row[j].pad_end(widths[j], " "))
+    }
+    lines = lines.push(cells.join(" | "))
+  }
+  Ok(lines.join("\n"))
 }

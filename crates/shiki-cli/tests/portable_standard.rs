@@ -91,3 +91,57 @@ fn main() effects { Console } { println(run()) }
         assert_eq!(output.stdout, b"Ok(00000000-0000-7000-8000-000000000000 0.12 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)\n");
     }
 }
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_expanded_stdlib_modules_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.math
+import std.path
+import std.compress
+import std.graph
+import std.bytes
+import std.hash
+import std.regex
+import std.time
+import std.serde
+
+fn run() -> Result[String, String] {
+  assert math.gcd(48, 18)? == 6
+  assert path.normalize("/a/b/../c") == "/a/c"
+  let gz = compress.gzip_text("shiki-portable-compress")?
+  assert compress.gunzip_text(gz)? == "shiki-portable-compress"
+  assert hash.crc32(bytes.utf8("123456789")?)? == 3421780262
+  assert bytes.from_base64url(bytes.base64url([255, 254, 253])?)? == [255, 254, 253]
+  assert regex.replace("[0-9]+", "a1 b2", "X")? == "aX b2"
+  let g = graph.from_edges(3, true, [
+    graph.Edge { from: 0, to: 1, weight: 1.0 },
+    graph.Edge { from: 1, to: 2, weight: 2.0 },
+  ])?
+  assert graph.topological_sort(g)? == [0, 1, 2]
+  let d = time.add_months(time.from_ymd(2024, 1, 31)?, 1)?
+  let doc = serde.parse_json("{\"k\":42}")?
+  Ok(d.iso + " " + serde.stringify_json(doc))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":42})\n");
+    }
+}

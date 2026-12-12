@@ -177,6 +177,7 @@ impl Checked<'_> {
                     "webform" => include_str!("standard/webform.rs"),
                     "plot" => include_str!("standard/plot.rs"),
                     "binary" => include_str!("standard/binary.rs"),
+                    "compress" => include_str!("standard/compress.rs"),
                     "pattern" => include_str!("standard/pattern.rs"),
                     "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),

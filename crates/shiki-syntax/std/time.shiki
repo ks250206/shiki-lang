@@ -12,6 +12,22 @@ pub struct Duration {
   pub millis: Int,
 }
 
+pub struct DateParts {
+  pub year: Int,
+  pub month: Int,
+  pub day: Int,
+}
+
+pub struct DateTimeParts {
+  pub year: Int,
+  pub month: Int,
+  pub day: Int,
+  pub hour: Int,
+  pub minute: Int,
+  pub second: Int,
+  pub millis: Int,
+}
+
 pub enum Local {
   Gap,
   Unique(Timestamp),
@@ -21,6 +37,41 @@ pub enum Local {
 pub fn date(value: String) -> Result[Date, String] {
   let d = Calendar.date(value)?
   Ok(Date { iso: d })
+}
+
+pub fn is_leap_year(year: Int) -> Bool {
+  (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: Int, month: Int) -> Result[Int, String] {
+  if month < 1 || month > 12 { return Err("month out of range") }
+  if month == 2 {
+    return Ok(if is_leap_year(year) { 29 } else { 28 })
+  }
+  if month == 4 || month == 6 || month == 9 || month == 11 {
+    return Ok(30)
+  }
+  Ok(31)
+}
+
+fn pad_digits(n: Int, width: Int) -> String {
+  n.to_string().pad_start(width, "0")
+}
+
+pub fn from_ymd(year: Int, month: Int, day: Int) -> Result[Date, String] {
+  if year < 0 || year > 9999 { return Err("year out of RFC 3339 range") }
+  let max_day = days_in_month(year, month)?
+  if day < 1 || day > max_day { return Err("day out of range") }
+  date(pad_digits(year, 4) + "-" + pad_digits(month, 2) + "-" + pad_digits(day, 2))
+}
+
+pub fn date_parts(d: Date) -> Result[DateParts, String] {
+  let valid = date(d.iso)?
+  let parts = valid.iso.split("-")
+  let year = parts[0].to_int().ok_or("invalid year")?
+  let month = parts[1].to_int().ok_or("invalid month")?
+  let day = parts[2].to_int().ok_or("invalid day")?
+  Ok(DateParts { year: year, month: month, day: day })
 }
 
 pub fn from_millis(value: Int) -> Result[Timestamp, String] {
@@ -41,6 +92,39 @@ pub fn format_millis(t: Timestamp, zone: String) -> Result[String, String] {
   Calendar.format_millis(t.millis, zone)
 }
 
+pub fn parts_in_zone(t: Timestamp, zone: String) -> Result[DateTimeParts, String] {
+  let (y, m, d, h, min, s, ms) = Calendar.parts(t.millis, zone)?
+  Ok(DateTimeParts { year: y, month: m, day: d, hour: h, minute: min, second: s, millis: ms })
+}
+
+pub fn millis(value: Int) -> Duration {
+  Duration { millis: value }
+}
+
+pub fn seconds(value: Int) -> Result[Duration, String] {
+  Ok(Duration { millis: value.checked_mul(1000).ok_or("duration overflow")? })
+}
+
+pub fn minutes(value: Int) -> Result[Duration, String] {
+  Ok(Duration { millis: value.checked_mul(60000).ok_or("duration overflow")? })
+}
+
+pub fn hours(value: Int) -> Result[Duration, String] {
+  Ok(Duration { millis: value.checked_mul(3600000).ok_or("duration overflow")? })
+}
+
+pub fn days(value: Int) -> Result[Duration, String] {
+  Ok(Duration { millis: value.checked_mul(86400000).ok_or("duration overflow")? })
+}
+
+pub fn duration_add(a: Duration, b: Duration) -> Result[Duration, String] {
+  Ok(Duration { millis: a.millis.checked_add(b.millis).ok_or("duration overflow")? })
+}
+
+pub fn duration_sub(a: Duration, b: Duration) -> Result[Duration, String] {
+  Ok(Duration { millis: a.millis.checked_sub(b.millis).ok_or("duration overflow")? })
+}
+
 pub fn elapsed(start: Timestamp, end: Timestamp) -> Result[Duration, String] {
   let n = end.millis.checked_sub(start.millis).ok_or("duration overflow")?
   Ok(Duration { millis: n })
@@ -48,6 +132,10 @@ pub fn elapsed(start: Timestamp, end: Timestamp) -> Result[Duration, String] {
 
 pub fn add(t: Timestamp, delta: Duration) -> Result[Timestamp, String] {
   from_millis(t.millis.checked_add(delta.millis).ok_or("timestamp overflow")?)
+}
+
+pub fn sub(t: Timestamp, delta: Duration) -> Result[Timestamp, String] {
+  from_millis(t.millis.checked_sub(delta.millis).ok_or("timestamp overflow")?)
 }
 
 pub fn resolve(local: String, zone: String) -> Result[Local, String] {
@@ -74,16 +162,46 @@ fn utc_midnight(d: Date) -> Result[Timestamp, String] {
   parse(date(d.iso)?.iso + "T00:00:00Z")
 }
 
-pub fn add_days(d: Date, days: Int) -> Result[Date, String] {
-  let delta = days.checked_mul(86400000).ok_or("day count overflow")?
+pub fn add_days(d: Date, delta_days: Int) -> Result[Date, String] {
+  let delta = delta_days.checked_mul(86400000).ok_or("day count overflow")?
   to_date(add(utc_midnight(d)?, Duration { millis: delta })?, "UTC")
 }
 
-pub fn sub_days(d: Date, days: Int) -> Result[Date, String] {
-  add_days(d, 0.checked_sub(days).ok_or("day count overflow")?)
+pub fn sub_days(d: Date, delta_days: Int) -> Result[Date, String] {
+  add_days(d, 0.checked_sub(delta_days).ok_or("day count overflow")?)
+}
+
+pub fn days_between(start: Date, end: Date) -> Result[Int, String] {
+  let diff = elapsed(utc_midnight(start)?, utc_midnight(end)?)?
+  Ok(diff.millis / 86400000)
+}
+
+pub fn add_months(d: Date, months: Int) -> Result[Date, String] {
+  let p = date_parts(d)?
+  let total_months = (p.year * 12 + (p.month - 1)).checked_add(months).ok_or("month overflow")?
+  if total_months < 0 { return Err("year out of RFC 3339 range") }
+  let next_year = total_months / 12
+  let next_month = (total_months % 12) + 1
+  let max_day = days_in_month(next_year, next_month)?
+  let next_day = if p.day > max_day { max_day } else { p.day }
+  from_ymd(next_year, next_month, next_day)
+}
+
+pub fn add_years(d: Date, years: Int) -> Result[Date, String] {
+  let months = years.checked_mul(12).ok_or("year overflow")?
+  add_months(d, months)
 }
 
 pub fn weekday(d: Date) -> Result[Int, String] {
-  let days = utc_midnight(d)?.millis / 86400000
-  Ok(((days + 3) % 7 + 7) % 7 + 1)
+  let count = utc_midnight(d)?.millis / 86400000
+  Ok(((count + 3) % 7 + 7) % 7 + 1)
+}
+
+pub async fn now() -> Result[Timestamp, String] effects { Async, Clock } {
+  let ms = (await Clock.now_millis())?
+  from_millis(ms)
+}
+
+pub async fn monotonic_nanos() -> Result[Int, String] effects { Async, Clock } {
+  await Clock.monotonic_nanos()
 }

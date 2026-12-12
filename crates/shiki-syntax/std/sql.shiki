@@ -1,0 +1,23 @@
+module std.sql
+
+pub async fn query_int(statement: String, params: Array[Int]) -> Result[Int, String] effects { Async, Database } {
+  await Sql.query_int(statement, params)
+}
+
+pub fn first_row[T](rows: Array[T]) -> Result[Option[T], String] {
+  if rows.is_empty() {
+    Ok(None)
+  } else {
+    Ok(Some(rows[0]))
+  }
+}
+
+pub fn exact_one[T](rows: Array[T]) -> Result[T, String] {
+  if rows.len() == 1 {
+    Ok(rows[0])
+  } else if rows.is_empty() {
+    Err("expected 1 row, got 0")
+  } else {
+    Err("expected 1 row, got " + rows.len().to_string())
+  }
+}

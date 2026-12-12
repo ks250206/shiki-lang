@@ -1,5 +1,16 @@
 module std.url
 
+import std.path as path_util
+
+pub struct Url {
+  pub scheme: String,
+  pub host: String,
+  pub port: Option[Int],
+  pub path: String,
+  pub query: Option[String],
+  pub fragment: Option[String],
+}
+
 pub fn encode(component: String) -> Result[String, String] {
   WebFormat.encode(component)
 }
@@ -23,4 +34,184 @@ pub fn build_query(fields: Array[(String, String)]) -> Result[String, String] {
     parts = parts.push(part)
   }
   Ok(parts.join("&"))
+}
+
+fn valid_scheme(s: String) -> Bool {
+  if s.is_empty() || s.len() > 32 { return false }
+  let cs = s.chars().collect()
+  let c0 = cs[0]
+  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+  for c in cs {
+    let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+    if !ok { return false }
+  }
+  true
+}
+
+fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
+  if authority.is_empty() || authority.contains("@") || authority.contains(" ") {
+    return Err("invalid URL authority")
+  }
+  if authority.starts_with("[") {
+    match authority.find("]") {
+      None => return Err("unterminated IPv6 host"),
+      Some(end) => {
+        let host = authority.substring(0, end + 1).unwrap_or("")
+        let tail = authority.substring(end + 1, authority.len()).unwrap_or("")
+        if tail.is_empty() {
+          return Ok((host, None))
+        }
+        if !tail.starts_with(":") { return Err("invalid IPv6 port") }
+        let p = tail.substring(1, tail.len()).unwrap_or("").to_int().ok_or("invalid port")?
+        if p < 1 || p > 65535 { return Err("port out of range") }
+        return Ok((host, Some(p)))
+      }
+    }
+  }
+  match authority.find(":") {
+    None => Ok((authority.to_lower(), None)),
+    Some(idx) => {
+      let host = authority.substring(0, idx).unwrap_or("").to_lower()
+      let port_str = authority.substring(idx + 1, authority.len()).unwrap_or("")
+      if host.is_empty() || port_str.contains(":") { return Err("invalid URL authority") }
+      let p = port_str.to_int().ok_or("invalid port")?
+      if p < 1 || p > 65535 { return Err("port out of range") }
+      Ok((host, Some(p)))
+    }
+  }
+}
+
+pub fn parse(raw: String) -> Result[Url, String] {
+  if raw.byte_len() > 8192 { return Err("URL too large") }
+  let sep = raw.find("://").ok_or("expected scheme:// in URL")?
+  let scheme = raw.substring(0, sep).unwrap_or("").to_lower()
+  if !valid_scheme(scheme) { return Err("invalid URL scheme") }
+  let mut rest = raw.substring(sep + 3, raw.len()).unwrap_or("")
+  let mut fragment: Option[String] = None
+  match rest.find("#") {
+    Some(idx) => {
+      fragment = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
+      rest = rest.substring(0, idx).unwrap_or("")
+    }
+    None => (),
+  }
+  let mut query: Option[String] = None
+  match rest.find("?") {
+    Some(idx) => {
+      query = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
+      rest = rest.substring(0, idx).unwrap_or("")
+    }
+    None => (),
+  }
+  let (authority, path) = match rest.find("/") {
+    Some(idx) => (rest.substring(0, idx).unwrap_or(""), rest.substring(idx, rest.len()).unwrap_or("/")),
+    None => (rest, "/"),
+  }
+  let (host, port) = parse_authority(authority)?
+  Ok(Url {
+    scheme: scheme,
+    host: host,
+    port: port,
+    path: path,
+    query: query,
+    fragment: fragment,
+  })
+}
+
+pub fn origin(u: Url) -> String {
+  let port_part = match u.port {
+    Some(p) => ":" + p.to_string(),
+    None => "",
+  }
+  u.scheme + "://" + u.host + port_part
+}
+
+pub fn format(u: Url) -> String {
+  let p = if u.path.is_empty() { "/" } else if u.path.starts_with("/") { u.path } else { "/" + u.path }
+  let q = match u.query {
+    Some(v) => "?" + v,
+    None => "",
+  }
+  let f = match u.fragment {
+    Some(v) => "#" + v,
+    None => "",
+  }
+  origin(u) + p + q + f
+}
+
+pub fn query_params(u: Url) -> Result[Array[(String, String)], String] {
+  match u.query {
+    Some(q) => parse_query(q),
+    None => Ok([]),
+  }
+}
+
+pub fn with_query(u: Url, fields: Array[(String, String)]) -> Result[Url, String] {
+  let q = if fields.is_empty() { None } else { Some(build_query(fields)?) }
+  Ok(Url {
+    scheme: u.scheme,
+    host: u.host,
+    port: u.port,
+    path: u.path,
+    query: q,
+    fragment: u.fragment,
+  })
+}
+
+pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
+  if relative.contains("://") {
+    return parse(relative)
+  }
+  if relative.is_empty() {
+    return Ok(base)
+  }
+  if relative.starts_with("#") {
+    return Ok(Url {
+      scheme: base.scheme,
+      host: base.host,
+      port: base.port,
+      path: base.path,
+      query: base.query,
+      fragment: Some(relative.substring(1, relative.len()).unwrap_or("")),
+    })
+  }
+  let mut rest = relative
+  let mut fragment: Option[String] = None
+  match rest.find("#") {
+    Some(idx) => {
+      fragment = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
+      rest = rest.substring(0, idx).unwrap_or("")
+    }
+    None => (),
+  }
+  let mut query: Option[String] = None
+  match rest.find("?") {
+    Some(idx) => {
+      query = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
+      rest = rest.substring(0, idx).unwrap_or("")
+    }
+    None => (),
+  }
+  let next_path = if rest.is_empty() {
+    base.path
+  } else if rest.starts_with("/") {
+    path_util.normalize(rest)
+  } else {
+    let dir = match base.path.ends_with("/") {
+      true => base.path,
+      false => match path_util.parent(base.path) {
+        Some(p) => if p.is_empty() { "/" } else { p },
+        None => "/",
+      },
+    }
+    path_util.normalize(path_util.join(dir, rest))
+  }
+  Ok(Url {
+    scheme: base.scheme,
+    host: base.host,
+    port: base.port,
+    path: next_path,
+    query: query,
+    fragment: fragment,
+  })
 }

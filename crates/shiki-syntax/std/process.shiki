@@ -1,11 +1,55 @@
 module std.process
 
+pub struct Command {
+  pub path: String,
+  pub args: Array[String],
+  pub stdin: String,
+  pub env: Array[(String, String)],
+  pub cwd: String,
+}
+
+pub fn command(path: String) -> Command {
+  Command { path: path, args: [], stdin: "", env: [], cwd: "" }
+}
+
+pub fn arg(cmd: Command, value: String) -> Command {
+  Command { path: cmd.path, args: cmd.args.push(value), stdin: cmd.stdin, env: cmd.env, cwd: cmd.cwd }
+}
+
+pub fn args(cmd: Command, values: Array[String]) -> Command {
+  let mut next = cmd.args
+  for v in values {
+    next = next.push(v)
+  }
+  Command { path: cmd.path, args: next, stdin: cmd.stdin, env: cmd.env, cwd: cmd.cwd }
+}
+
+pub fn with_stdin(cmd: Command, input: String) -> Command {
+  Command { path: cmd.path, args: cmd.args, stdin: input, env: cmd.env, cwd: cmd.cwd }
+}
+
+pub fn with_env(cmd: Command, key: String, value: String) -> Command {
+  Command { path: cmd.path, args: cmd.args, stdin: cmd.stdin, env: cmd.env.push((key, value)), cwd: cmd.cwd }
+}
+
+pub fn with_cwd(cmd: Command, dir: String) -> Command {
+  Command { path: cmd.path, args: cmd.args, stdin: cmd.stdin, env: cmd.env, cwd: dir }
+}
+
+pub async fn spawn(path: String, argv: Array[String], input: String, env_vars: Array[(String, String)], cwd_dir: String) -> Result[ProcessOutput, String] effects { Async, Process } {
+  await Process.spawn(path, argv, input, env_vars, cwd_dir)
+}
+
+pub async fn run(cmd: Command) -> Result[ProcessOutput, String] effects { Async, Process } {
+  await Process.spawn(cmd.path, cmd.args, cmd.stdin, cmd.env, cmd.cwd)
+}
+
 // Prefer the structured interface. Only a missing grant may fall back to
 // the original argv-only adapter. Never retry an executed command.
-pub async fn checked(path: String, args: Array[String]) -> Result[String, String] effects { Async, Process } {
-  match await Process.spawn(path, args, "", [], "") {
+pub async fn checked(path: String, argv: Array[String]) -> Result[String, String] effects { Async, Process } {
+  match await Process.spawn(path, argv, "", [], "") {
     Ok(output) => if output.code == 0 { Ok(output.stdout) } else { Err("nonzero exit status") },
-    Err("permission denied: Process.spawn") => await Process.run(path, args),
+    Err("permission denied: Process.spawn") => await Process.run(path, argv),
     Err(message) => Err(message),
   }
 }

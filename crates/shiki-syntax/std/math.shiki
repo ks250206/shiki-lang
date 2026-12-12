@@ -1,0 +1,376 @@
+module std.math
+
+pub fn pi() -> F64 { 3.141592653589793 }
+pub fn tau() -> F64 { 6.283185307179586 }
+pub fn e() -> F64 { 2.718281828459045 }
+pub fn sqrt2() -> F64 { 1.4142135623730951 }
+pub fn ln2() -> F64 { 0.6931471805599453 }
+pub fn ln10() -> F64 { 2.302585092994046 }
+
+pub fn deg_to_rad(deg: F64) -> F64 {
+  deg * (pi() / 180.0)
+}
+
+pub fn rad_to_deg(rad: F64) -> F64 {
+  rad * (180.0 / pi())
+}
+
+pub fn clamp(x: F64, low: F64, high: F64) -> Result[F64, String] {
+  if low > high { return Err("clamp bounds out of order") }
+  if x < low { Ok(low) } else if x > high { Ok(high) } else { Ok(x) }
+}
+
+pub fn lerp(a: F64, b: F64, t: F64) -> F64 {
+  a + (b - a) * t
+}
+
+pub fn approx_eq(a: F64, b: F64, tol: F64) -> Result[Bool, String] {
+  if tol < 0.0 { return Err("negative tolerance") }
+  Ok((a - b).abs() <= tol)
+}
+
+pub fn is_close(a: F64, b: F64, rel_tol: F64, abs_tol: F64) -> Result[Bool, String] {
+  if rel_tol < 0.0 || abs_tol < 0.0 { return Err("negative tolerance") }
+  let scale = a.abs().max(b.abs())
+  let bound = (rel_tol * scale).max(abs_tol)
+  Ok((a - b).abs() <= bound)
+}
+
+pub fn cbrt(x: F64) -> F64 {
+  if x == 0.0 { return 0.0 }
+  let sign = if x < 0.0 { -1.0 } else { 1.0 }
+  let a = x.abs()
+  let mut y = a.pow(1.0 / 3.0)
+  // Two Newton-Raphson refinement steps for full F64 accuracy.
+  for _ in 0..<2 {
+    if y > 0.0 {
+      y = (2.0 * y + a / (y * y)) / 3.0
+    }
+  }
+  sign * y
+}
+
+pub fn expm1(x: F64) -> Result[F64, String] {
+  if x.abs() < 1e-5 {
+    return Ok(x + 0.5 * x * x + (x * x * x) / 6.0 + (x * x * x * x) / 24.0)
+  }
+  if x > 709.0 { return Err("expm1 overflow") }
+  Ok(x.exp() - 1.0)
+}
+
+pub fn ln_1p(x: F64) -> Result[F64, String] {
+  if x <= -1.0 { return Err("ln_1p domain error") }
+  if x.abs() < 1e-5 {
+    let x2 = x * x
+    return Ok(x - 0.5 * x2 + (x2 * x) / 3.0 - (x2 * x2) / 4.0)
+  }
+  let u = 1.0 + x
+  if u == 1.0 {
+    return Ok(x)
+  }
+  Ok(u.ln() * (x / (u - 1.0)))
+}
+
+pub fn asinh(x: F64) -> F64 {
+  let a = x.abs()
+  let r = if a < 1e-4 {
+    a - (a * a * a) / 6.0 + (3.0 * a * a * a * a * a) / 40.0
+  } else if a > 1e8 {
+    a.ln() + ln2()
+  } else {
+    (a + (a * a + 1.0).sqrt()).ln()
+  }
+  if x < 0.0 { -r } else { r }
+}
+
+pub fn acosh(x: F64) -> Result[F64, String] {
+  if x < 1.0 { return Err("acosh domain error") }
+  if x > 1e8 {
+    return Ok(x.ln() + ln2())
+  }
+  Ok((x + ((x - 1.0) * (x + 1.0)).sqrt()).ln())
+}
+
+pub fn atanh(x: F64) -> Result[F64, String] {
+  if x <= -1.0 || x >= 1.0 { return Err("atanh domain error") }
+  if x.abs() < 1e-4 {
+    let x2 = x * x
+    return Ok(x + (x * x2) / 3.0 + (x * x2 * x2) / 5.0)
+  }
+  Ok(0.5 * ((1.0 + x) / (1.0 - x)).ln())
+}
+
+pub fn sigmoid(x: F64) -> F64 {
+  if x >= 0.0 {
+    if x > 500.0 { return 1.0 }
+    1.0 / (1.0 + (-x).exp())
+  } else {
+    if x < -500.0 { return 0.0 }
+    let ex = x.exp()
+    ex / (1.0 + ex)
+  }
+}
+
+pub fn log_sum_exp(values: Array[F64]) -> Result[F64, String] {
+  if values.is_empty() { return Err("expected nonempty array") }
+  let mut m = values[0]
+  for x in values {
+    if x > m { m = x }
+  }
+  let mut total = 0.0
+  for x in values {
+    let d = x - m
+    if d > -745.0 {
+      total += d.exp()
+    }
+  }
+  Ok(m + total.ln())
+}
+
+// Lanczos approximation (g = 7, n = 9) for ln(Gamma(x)) with x > 0.
+pub fn lgamma(x: F64) -> Result[F64, String] {
+  if x <= 0.0 { return Err("lgamma requires positive argument") }
+  let coeffs = [
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7,
+  ]
+  if x < 0.5 {
+    // Reflection formula: Gamma(x) * Gamma(1-x) = pi / sin(pi*x)
+    let sin_px = (pi() * x).sin().abs()
+    if sin_px == 0.0 { return Err("lgamma pole") }
+    return Ok(pi().ln() - sin_px.ln() - lgamma(1.0 - x)?)
+  }
+  let z = x - 1.0
+  let mut a = coeffs[0]
+  for i in 1..<coeffs.len() {
+    a += coeffs[i] / (z + i.to_f64())
+  }
+  let t = z + 7.5
+  let half_ln_2pi = 0.9189385332046727
+  Ok(half_ln_2pi + (z + 0.5) * t.ln() - t + a.ln())
+}
+
+pub fn gamma(x: F64) -> Result[F64, String] {
+  if x <= 0.0 { return Err("gamma requires positive argument") }
+  let lg = lgamma(x)?
+  if lg > 709.0 { return Err("gamma overflow") }
+  Ok(lg.exp())
+}
+
+pub fn lbeta(a: F64, b: F64) -> Result[F64, String] {
+  if a <= 0.0 || b <= 0.0 { return Err("lbeta requires positive arguments") }
+  Ok(lgamma(a)? + lgamma(b)? - lgamma(a + b)?)
+}
+
+pub fn beta(a: F64, b: F64) -> Result[F64, String] {
+  let lb = lbeta(a, b)?
+  if lb > 709.0 { return Err("beta overflow") }
+  Ok(lb.exp())
+}
+
+// Error function via Abramowitz & Stegun 7.1.26 (max error ~1.5e-7).
+pub fn erf(x: F64) -> F64 {
+  let sign = if x < 0.0 { -1.0 } else { 1.0 }
+  let a = x.abs()
+  if a > 26.0 { return sign }
+  let t = 1.0 / (1.0 + 0.3275911 * a)
+  let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+  let y = 1.0 - poly * (-(a * a)).exp()
+  sign * y
+}
+
+pub fn erfc(x: F64) -> F64 {
+  1.0 - erf(x)
+}
+
+// Regularized lower incomplete gamma P(a, x) for a > 0, x >= 0.
+pub fn regularized_incomplete_gamma_p(a: F64, x: F64) -> Result[F64, String] {
+  if a <= 0.0 || x < 0.0 { return Err("incomplete gamma domain error") }
+  if x == 0.0 { return Ok(0.0) }
+  let gln = lgamma(a)?
+  if x < a + 1.0 {
+    // Series representation
+    let mut ap = a
+    let mut term = 1.0 / a
+    let mut sum = term
+    for _ in 0..<200 {
+      ap += 1.0
+      term = term * x / ap
+      sum += term
+      if term.abs() < sum.abs() * 1e-13 {
+        let log_pref = a * x.ln() - x - gln
+        if log_pref < -745.0 { return Ok(0.0) }
+        return Ok((sum * log_pref.exp()).max(0.0).min(1.0))
+      }
+    }
+    let log_pref = a * x.ln() - x - gln
+    if log_pref < -745.0 { return Ok(0.0) }
+    Ok((sum * log_pref.exp()).max(0.0).min(1.0))
+  } else {
+    // Continued fraction for Q(a, x) via modified Lentz's algorithm
+    let tiny = 1e-30
+    let mut b = x + 1.0 - a
+    let mut c = 1.0 / tiny
+    let mut d = 1.0 / b
+    let mut h = d
+    for i in 1..=200 {
+      let fi = i.to_f64()
+      let an = -fi * (fi - a)
+      b += 2.0
+      d = an * d + b
+      if d.abs() < tiny { d = tiny }
+      c = b + an / c
+      if c.abs() < tiny { c = tiny }
+      d = 1.0 / d
+      let del = d * c
+      h = h * del
+      if (del - 1.0).abs() < 1e-13 {
+        let log_pref = a * x.ln() - x - gln
+        let q = if log_pref < -745.0 { 0.0 } else { log_pref.exp() * h }
+        return Ok((1.0 - q).max(0.0).min(1.0))
+      }
+    }
+    let log_pref = a * x.ln() - x - gln
+    let q = if log_pref < -745.0 { 0.0 } else { log_pref.exp() * h }
+    Ok((1.0 - q).max(0.0).min(1.0))
+  }
+}
+
+fn betacf(a: F64, b: F64, x: F64) -> F64 {
+  let tiny = 1e-30
+  let qab = a + b
+  let qap = a + 1.0
+  let qam = a - 1.0
+  let mut c = 1.0
+  let mut d = 1.0 - qab * x / qap
+  if d.abs() < tiny { d = tiny }
+  d = 1.0 / d
+  let mut h = d
+  for m in 1..=200 {
+    let fm = m.to_f64()
+    let m2 = 2.0 * fm
+    let aa1 = fm * (b - fm) * x / ((qam + m2) * (a + m2))
+    d = 1.0 + aa1 * d
+    if d.abs() < tiny { d = tiny }
+    c = 1.0 + aa1 / c
+    if c.abs() < tiny { c = tiny }
+    d = 1.0 / d
+    h = h * d * c
+    let aa2 = -(a + fm) * (qab + fm) * x / ((a + m2) * (qap + m2))
+    d = 1.0 + aa2 * d
+    if d.abs() < tiny { d = tiny }
+    c = 1.0 + aa2 / c
+    if c.abs() < tiny { c = tiny }
+    d = 1.0 / d
+    let del = d * c
+    h = h * del
+    if (del - 1.0).abs() < 1e-13 {
+      return h
+    }
+  }
+  h
+}
+
+// Regularized incomplete beta I_x(a, b) for a > 0, b > 0, 0 <= x <= 1.
+pub fn regularized_incomplete_beta(a: F64, b: F64, x: F64) -> Result[F64, String] {
+  if a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 {
+    return Err("incomplete beta domain error")
+  }
+  if x == 0.0 { return Ok(0.0) }
+  if x == 1.0 { return Ok(1.0) }
+  let log_bt = a * x.ln() + b * (1.0 - x).ln() - lbeta(a, b)?
+  let bt = if log_bt < -745.0 { 0.0 } else { log_bt.exp() }
+  if x < (a + 1.0) / (a + b + 2.0) {
+    Ok((bt * betacf(a, b, x) / a).max(0.0).min(1.0))
+  } else {
+    Ok((1.0 - bt * betacf(b, a, 1.0 - x) / b).max(0.0).min(1.0))
+  }
+}
+
+pub fn gcd(a: Int, b: Int) -> Result[Int, String] {
+  // Compute in the negative half-plane so Int.MIN does not overflow mid-loop.
+  let mut x = if a > 0 { -a } else { a }
+  let mut y = if b > 0 { -b } else { b }
+  while y != 0 {
+    let t = x % y
+    x = y
+    y = t
+  }
+  0.checked_sub(x).ok_or("gcd overflow")
+}
+
+pub fn lcm(a: Int, b: Int) -> Result[Int, String] {
+  if a == 0 || b == 0 { return Ok(0) }
+  let g = gcd(a, b)?
+  let abs_a = 0.checked_sub(if a > 0 { -a } else { a }).ok_or("lcm overflow")?
+  let abs_b = 0.checked_sub(if b > 0 { -b } else { b }).ok_or("lcm overflow")?
+  (abs_a / g).checked_mul(abs_b).ok_or("lcm overflow")
+}
+
+pub fn factorial(n: Int) -> Result[Int, String] {
+  if n < 0 { return Err("factorial requires non-negative integer") }
+  if n > 20 { return Err("factorial overflow") }
+  let mut acc = 1
+  for i in 2..=n {
+    acc = acc.checked_mul(i).ok_or("factorial overflow")?
+  }
+  Ok(acc)
+}
+
+pub fn binomial(n: Int, k: Int) -> Result[Int, String] {
+  if n < 0 || k < 0 || k > n { return Err("invalid binomial arguments") }
+  let r = if k > n - k { n - k } else { k }
+  let mut acc = 1
+  for i in 1..=r {
+    let num = n - r + i
+    let g = gcd(acc, i)?
+    let a = acc / g
+    let d = i / g
+    acc = a.checked_mul(num / d).ok_or("binomial overflow")?
+  }
+  Ok(acc)
+}
+
+pub fn is_prime(n: Int) -> Bool {
+  if n < 2 { return false }
+  if n == 2 || n == 3 { return true }
+  if n % 2 == 0 || n % 3 == 0 { return false }
+  let mut d = 5
+  while d <= n / d {
+    if n % d == 0 || n % (d + 2) == 0 { return false }
+    d += 6
+  }
+  true
+}
+
+pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String] {
+  if count < 0 || count > 65536 { return Err("invalid linspace count") }
+  if count == 0 { return Ok([]) }
+  if count == 1 { return Ok([start]) }
+  let mut out: Array[F64] = []
+  let denom = (count - 1).to_f64()
+  for i in 0..<count {
+    let t = i.to_f64() / denom
+    out = out.push(if i == count - 1 { stop } else { start + (stop - start) * t })
+  }
+  Ok(out)
+}
+
+pub fn logspace(start_exp: F64, stop_exp: F64, count: Int) -> Result[Array[F64], String] {
+  if start_exp < -300.0 || start_exp > 300.0 || stop_exp < -300.0 || stop_exp > 300.0 {
+    return Err("logspace exponent out of range")
+  }
+  let exps = linspace(start_exp, stop_exp, count)?
+  let mut out: Array[F64] = []
+  for e_val in exps {
+    out = out.push((10.0).pow(e_val))
+  }
+  Ok(out)
+}
