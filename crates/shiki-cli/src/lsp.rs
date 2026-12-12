@@ -414,6 +414,7 @@ impl Server {
                     "close",
                     "request",
                 ],
+                "Serial" => &["open", "open_with", "read", "write", "close"],
                 "Tcp" => &[
                     "exchange",
                     "connect",
@@ -629,6 +630,8 @@ impl Server {
                 "Http3",
                 "WebRtc",
                 "Tcp",
+                "Serial",
+                "SerialPort",
                 "TcpStream",
                 "TcpChunks",
                 "WebSocket",

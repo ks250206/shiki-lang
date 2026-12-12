@@ -32,6 +32,7 @@ gpu = ["dep:wgpu", "dep:pollster"]
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom = "0.4"
 ipnet = "2.12"
+serial2 = {version="0.2.40", features=["unix"]}
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 zeroize = "1.9"
 h3 = { version = "0.0.9", optional = true }

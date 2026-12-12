@@ -7,6 +7,7 @@ mod files;
 mod gc;
 mod network;
 mod process;
+mod serial;
 mod structured;
 mod sync;
 pub(crate) use sync::Cell;
@@ -43,6 +44,7 @@ pub struct Policy {
     files: Files,
     #[serde(skip)]
     arguments: Vec<String>,
+    serial_ports: Vec<String>,
     environment: Vec<String>,
     random: bool,
     #[serde(skip)]
@@ -301,6 +303,7 @@ impl Policy {
             | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {
                 return self.web_call(ctrl, name, a);
             }
+            _ if name.starts_with("Serial.") => return self.serial_op(ctrl, name, a),
             _ if name.starts_with("Gc.") => return gc::call(name, a),
             _ if name.starts_with("WebSocket.") && name != "WebSocket.exchange" => {
                 return self.websocket_op(ctrl, name, a);

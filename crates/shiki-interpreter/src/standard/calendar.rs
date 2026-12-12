@@ -81,20 +81,30 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
             }
             Ok(int(ts.as_millisecond()))
         }
-        "Calendar.format" => {
+        "Calendar.format" | "Calendar.format_millis" => {
+            let fixed = name == "Calendar.format_millis";
             let timestamp = Timestamp::from_millisecond(a[0].integer()).map_err(err)?;
             let zone = text(&a[1]);
             if !(0..=9999).contains(&timestamp.to_zoned_datetime(TimeZone::UTC).year()) {
                 return Err("outside RFC 3339 year range".into());
             }
             if zone == "UTC" {
-                return Ok(string(timestamp.to_string()));
+                return Ok(string(if fixed {
+                    format!("{timestamp:.3}")
+                } else {
+                    timestamp.to_string()
+                }));
             }
             let z = timestamp.in_tz(zone).map_err(err)?;
             if !(0..=9999).contains(&z.year()) || z.offset().seconds() % 60 != 0 {
                 return Err("local date or offset outside RFC 3339 profile".into());
             }
-            Ok(string(format!("{}{}", z.datetime(), z.strftime("%:z"))))
+            let local = if fixed {
+                format!("{:.3}", z.datetime())
+            } else {
+                z.datetime().to_string()
+            };
+            Ok(string(format!("{local}{}", z.strftime("%:z"))))
         }
         "Calendar.resolve" => {
             let s = text(&a[0]);

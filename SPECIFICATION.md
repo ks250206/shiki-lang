@@ -313,6 +313,7 @@ v0.6 開発版で実装した非同期処理と外部操作の範囲は [ADR 000
 | --- | --- |
 | Console | 端末への IO |
 | FileSystem | ファイル・ディレクトリ |
+| Serial | シリアルポートの設定・受信・送信・終了。ホストポリシーの serial_ports でポート名を許可する |
 | Network | TCP/UDP/HTTP 等 |
 | Clock | 外部時刻 |
 | Random | 外部エントロピー |

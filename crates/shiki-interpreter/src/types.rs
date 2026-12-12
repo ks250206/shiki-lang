@@ -847,6 +847,7 @@ impl<'a> Globals<'a> {
                 }
                 if let Some(resource) = [
                     "Semaphore",
+                    "SerialPort",
                     "TcpStream",
                     "TcpChunks",
                     "FileLines",

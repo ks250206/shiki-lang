@@ -148,7 +148,7 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         }
         "Calendar.date" => (vec![Str], Str),
         "Calendar.parse" => (vec![Str], Int),
-        "Calendar.format" => (vec![Int, Str], Str),
+        "Calendar.format" | "Calendar.format_millis" => (vec![Int, Str], Str),
         "Calendar.resolve" => (vec![Str, Str], Ty::Array(Box::new(Int))),
         "Safetensors.load" => (
             vec![bytes(), Str],

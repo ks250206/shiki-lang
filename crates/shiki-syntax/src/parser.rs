@@ -56,6 +56,7 @@ pub const EFFECTS: &[&str] = &[
     "Network",
     "Process",
     "Random",
+    "Serial",
     "Unsafe",
 ];
 
@@ -1984,6 +1985,7 @@ impl<'a> Parser<'a> {
                 || matches!(
                     name.text.as_str(),
                     "Task"
+                        | "Serial"
                         | "Tcp"
                         | "Http"
                         | "WebSocket"

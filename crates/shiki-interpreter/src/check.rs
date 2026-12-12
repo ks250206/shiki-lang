@@ -1016,6 +1016,15 @@ impl Checker<'_> {
                 vec![Str, Ty::pure_fn(vec![Str, Str, Str], Box::new(Str))],
                 Ty::Unit,
             ),
+            "Serial.open" => ("Serial", vec![Str, Int, Int], Ty::Resource("SerialPort")),
+            "Serial.open_with" => (
+                "Serial",
+                vec![Str, Int, Int, Str, Int, Int],
+                Ty::Resource("SerialPort"),
+            ),
+            "Serial.read" => ("Serial", vec![Ty::Resource("SerialPort"), Int], ints()),
+            "Serial.write" => ("Serial", vec![Ty::Resource("SerialPort"), ints()], Ty::Unit),
+            "Serial.close" => ("Serial", vec![Ty::Resource("SerialPort")], Ty::Unit),
             "Tcp.connect" => ("Network", vec![Str], Ty::Resource("TcpStream")),
             "Tcp.read" => ("Network", vec![Ty::Resource("TcpStream"), Int], ints()),
             "Tcp.send" | "WebSocket.send" => {

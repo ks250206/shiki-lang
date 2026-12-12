@@ -1,0 +1,11 @@
+async fn receive(port: String) -> Result[Array[Int], String] effects { Async, Serial } {
+  let device = (await Serial.open(port, 115200, 1000))?
+  defer {
+    let _ = await Serial.close(device)
+  }
+  await Serial.read(device, 128)
+}
+
+async fn main() effects { Async, Serial, Console } {
+  println(await receive("/dev/ttyUSB0"))
+}

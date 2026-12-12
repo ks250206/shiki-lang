@@ -37,6 +37,10 @@ pub fn format(t: Timestamp, zone: String) -> Result[String, String] {
   Calendar.format(t.millis, zone)
 }
 
+pub fn format_millis(t: Timestamp, zone: String) -> Result[String, String] {
+  Calendar.format_millis(t.millis, zone)
+}
+
 pub fn elapsed(start: Timestamp, end: Timestamp) -> Result[Duration, String] {
   let n = end.millis.checked_sub(start.millis).ok_or("duration overflow")?
   Ok(Duration { millis: n })
