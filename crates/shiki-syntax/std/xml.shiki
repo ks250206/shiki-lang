@@ -86,10 +86,19 @@ fn is_name_char(c: Char) -> Bool {
   (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':' || c == '.'
 }
 
+// Builds the slice in 4 KiB chunks: appending one character at a time to a
+// single string copies it on every step and is quadratic for long text.
 fn slice_str(cs: Array[Char], start: Int, end: Int) -> String {
-  let mut s = ""
-  for i in start..<end { s = s + cs[i].to_string() }
-  s
+  let mut parts: Array[String] = []
+  let mut chunk = ""
+  for i in start..<end {
+    chunk = chunk + cs[i].to_string()
+    if chunk.byte_len() >= 4096 {
+      parts = parts.push(chunk)
+      chunk = ""
+    }
+  }
+  parts.push(chunk).join("")
 }
 
 fn skip_ws(cs: Array[Char], pos: Int) -> Int {
@@ -193,8 +202,16 @@ fn parse_element(cs: Array[Char], start: Int, depth: Int) -> Result[(Element, In
       if end >= cs.len() || cs[end] != '>' { return Err("expected '>' in closing tag") }
       return Ok((Element { name: name, attrs: attrs, children: children }, end + 1))
     }
-    if starts_at(cs, i, "<!--") {
+    if starts_at(cs, i, "<!--") || starts_at(cs, i, "<?") {
       i = skip_misc(cs, i)?
+    } else if starts_at(cs, i, "<![CDATA[") {
+      let body = i + 9
+      let mut j = body
+      while j + 2 < cs.len() && !(cs[j] == ']' && cs[j + 1] == ']' && cs[j + 2] == '>') { j += 1 }
+      if j + 2 >= cs.len() { return Err("unterminated XML CDATA section") }
+      // CDATA content is literal: no entity decoding.
+      children = children.push(Text(slice_str(cs, body, j)))
+      i = j + 3
     } else if cs[i] == '<' {
       let (child, next) = parse_element(cs, i, depth + 1)?
       children = children.push(El(child))

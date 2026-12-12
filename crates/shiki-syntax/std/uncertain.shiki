@@ -209,30 +209,22 @@ pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Ar
   for i in 0..<inputs.len() {
     let item = inputs[i]
     if item.sigma == 0.0 {
-      let mut consts: Array[F64] = []
-      for _ in 0..<samples { consts = consts.push(item.value) }
-      draws = draws.push(consts)
+      draws = draws.push((0..<samples).map(fn(k: Int) { item.value }).collect())
     } else {
       let stream_seed = seed ^ ((i + 1) * 2654435761)
       draws = draws.push(random.normal(stream_seed, samples, item.value, item.sigma)?)
     }
   }
-  let mut ys: Array[F64] = []
-  let mut sum = 0.0
+  // Welford's update: no array of all outputs (push copies it every time),
+  // and no cancellation in sum-of-squares.
+  let mut mean = 0.0
+  let mut m2 = 0.0
   for k in 0..<samples {
-    let mut point: Array[F64] = []
-    for i in 0..<inputs.len() {
-      point = point.push(draws[i][k])
-    }
+    let point = (0..<inputs.len()).map(fn(i: Int) { draws[i][k] }).collect()
     let y = f(point)
-    ys = ys.push(y)
-    sum += y
+    let delta = y - mean
+    mean += delta / (k + 1).to_f64()
+    m2 += delta * (y - mean)
   }
-  let mean = sum / samples.to_f64()
-  let mut ss = 0.0
-  for y in ys {
-    let d = y - mean
-    ss += d * d
-  }
-  Uncertain.try_from(mean, (ss / (samples - 1).to_f64()).sqrt())
+  Uncertain.try_from(mean, (m2 / (samples - 1).to_f64()).sqrt())
 }

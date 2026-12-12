@@ -108,7 +108,8 @@ impl PromptBuilder {
     total
   }
 
-  // Keep all leading System messages and the newest non-system messages fitting within `max_tokens`.
+  // Keep every System message (moved to the front, in order) and the newest
+  // non-system messages that fit within `max_tokens`.
   pub fn fit_budget(self: Self, max_tokens: Int) -> Result[Self, String] {
     if max_tokens <= 0 { return Err("max_tokens must be positive") }
     let mut system_msgs: Array[Message] = []

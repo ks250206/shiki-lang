@@ -10,6 +10,10 @@ pub struct CronExpr {
   days: Array[Bool],
   months: Array[Bool],
   weekdays: Array[Bool],
+  // A day field starting with "*" leaves the other day field in charge.
+  // When both are restricted, a day matches either of them (POSIX cron).
+  day_star: Bool,
+  weekday_star: Bool,
   invariant minutes.len() == 60 && hours.len() == 24 && days.len() == 32 && months.len() == 13 && weekdays.len() == 7
 }
 
@@ -35,6 +39,7 @@ fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -
       }
       None => (item, 1),
     }
+    let stepped = item.find("/").is_some()
     let (lo, hi) = if range_part == "*" {
       (min_v, max_v)
     } else {
@@ -47,7 +52,8 @@ fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -
         }
         None => {
           let v = range_part.to_int().ok_or("invalid cron value")?
-          (v, v)
+          // "5/15" means 5, 20, 35, ... up to the field maximum.
+          (v, if stepped { max_v } else { v })
         }
       }
     }
@@ -84,18 +90,23 @@ pub fn parse(expr: String) -> Result[CronExpr, String] {
   let days = parse_field(fields[2], 1, 31, 32, false)?
   let months = parse_field(fields[3], 1, 12, 13, false)?
   let weekdays = parse_field(fields[4], 0, 6, 7, true)?
-  CronExpr.try_from(minutes, hours, days, months, weekdays)
+  CronExpr.try_from(minutes, hours, days, months, weekdays, fields[2].starts_with("*"), fields[4].starts_with("*"))
 }
 
 impl CronExpr {
   // Check whether `ts` (in IANA `zone`) matches this cron schedule.
   pub fn matches(self: Self, ts: time.Timestamp, zone: String) -> Result[Bool, String] {
     let parts = time.parts_in_zone(ts, zone)?
-    let d = time.from_ymd(parts.year, parts.month, parts.day)?
+    Ok(self.minutes[parts.minute] && self.hours[parts.hour] && self.months[parts.month] && self.day_matches(parts.year, parts.month, parts.day)?)
+  }
+
+  fn day_matches(self: Self, year: Int, month: Int, day: Int) -> Result[Bool, String] {
+    let d = time.from_ymd(year, month, day)?
     // std.time.weekday returns 1=Mon..7=Sun; cron uses 0=Sun..6=Sat.
     let iso_dow = time.weekday(d)?
-    let cron_dow = if iso_dow == 7 { 0 } else { iso_dow }
-    Ok(self.minutes[parts.minute] && self.hours[parts.hour] && self.days[parts.day] && self.months[parts.month] && self.weekdays[cron_dow])
+    let on_day = self.days[day]
+    let on_weekday = self.weekdays[if iso_dow == 7 { 0 } else { iso_dow }]
+    Ok(if self.day_star || self.weekday_star { on_day && on_weekday } else { on_day || on_weekday })
   }
 
   // Find the earliest matching minute strictly after `ts` within `max_days` (up to 366 days).
@@ -108,7 +119,7 @@ impl CronExpr {
     while offset < limit_minutes {
       let cand = time.from_millis((base_min + offset) * 60000)?
       let parts = time.parts_in_zone(cand, zone)?
-      if !self.months[parts.month] || !self.days[parts.day] {
+      if !self.months[parts.month] || !self.day_matches(parts.year, parts.month, parts.day)? {
         // Skip ahead by one hour to cross day/month boundaries quickly while respecting DST.
         offset += 60 - parts.minute
       } else if !self.hours[parts.hour] {

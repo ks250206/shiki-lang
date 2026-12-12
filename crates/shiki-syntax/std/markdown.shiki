@@ -110,84 +110,123 @@ fn safe_url(raw: String) -> Bool {
 }
 
 // Render inline Markdown (`code`, **bold**, *italic*, [text](safe_url)) with HTML escaping.
+// Runs in linear time: a delimiter whose closer is missing is remembered, so
+// later openers of the same kind are not rescanned to the end of the text.
 fn render_inline(text: String) -> String {
   let cs = text.chars().collect()
+  let n = cs.len()
   let mut i = 0
-  let mut out = ""
-  while i < cs.len() {
-    let rest = text.substring(i, cs.len()).unwrap_or("")
-    if cs[i] == '`' {
-      let tail = text.substring(i + 1, cs.len()).unwrap_or("")
-      match tail.find("`") {
-        Some(end) => {
-          let code = tail.substring(0, end).unwrap_or("")
-          out = out + "<code>" + html.escape(code) + "</code>"
-          i = i + 2 + end
-        }
-        None => {
-          out = out + "`"
-          i += 1
-        }
+  let mut out = Builder { parts: [], chunk: "" }
+  let mut no_tick = false
+  let mut no_strong = false
+  let mut no_em = false
+  let mut no_link = false
+  while i < n {
+    let c = cs[i]
+    if c == '`' && !no_tick {
+      let close = find_char(cs, i + 1, '`')
+      if close < 0 {
+        no_tick = true
+        out = out.add("`")
+        i += 1
+      } else {
+        out = out.add("<code>" + html.escape(slice_text(cs, i + 1, close)) + "</code>")
+        i = close + 1
       }
-    } else if rest.starts_with("**") {
-      let tail = text.substring(i + 2, cs.len()).unwrap_or("")
-      match tail.find("**") {
-        Some(end) if end > 0 => {
-          let body = tail.substring(0, end).unwrap_or("")
-          out = out + "<strong>" + html.escape(body) + "</strong>"
-          i = i + 4 + end
-        }
-        _ => {
-          out = out + "**"
-          i += 2
-        }
+    } else if c == '*' && i + 1 < n && cs[i + 1] == '*' {
+      let close = if no_strong { -1 } else { find_pair(cs, i + 2, '*', '*') }
+      if close < 0 { no_strong = true }
+      if close <= i + 2 {
+        out = out.add("**")
+        i += 2
+      } else {
+        out = out.add("<strong>" + html.escape(slice_text(cs, i + 2, close)) + "</strong>")
+        i = close + 2
       }
-    } else if cs[i] == '*' {
-      let tail = text.substring(i + 1, cs.len()).unwrap_or("")
-      match tail.find("*") {
-        Some(end) if end > 0 => {
-          let body = tail.substring(0, end).unwrap_or("")
-          out = out + "<em>" + html.escape(body) + "</em>"
-          i = i + 2 + end
-        }
-        _ => {
-          out = out + "*"
-          i += 1
-        }
+    } else if c == '*' {
+      let close = if no_em { -1 } else { find_char(cs, i + 1, '*') }
+      if close < 0 { no_em = true }
+      if close <= i + 1 {
+        out = out.add("*")
+        i += 1
+      } else {
+        out = out.add("<em>" + html.escape(slice_text(cs, i + 1, close)) + "</em>")
+        i = close + 1
       }
-    } else if cs[i] == '[' {
-      let tail = text.substring(i + 1, cs.len()).unwrap_or("")
-      match tail.find("](") {
-        Some(mid) => {
-          let after = tail.substring(mid + 2, tail.len()).unwrap_or("")
-          match after.find(")") {
-            Some(close) => {
-              let label = tail.substring(0, mid).unwrap_or("")
-              let href = after.substring(0, close).unwrap_or("")
-              if safe_url(href) {
-                out = out + "<a href=\"" + html.escape(href) + "\">" + html.escape(label) + "</a>"
-              } else {
-                out = out + html.escape(label)
-              }
-              i = i + 1 + mid + 2 + close + 1
-            }
-            None => {
-              out = out + "["
-              i += 1
-            }
-          }
+    } else if c == '[' && !no_link {
+      let mid = find_pair(cs, i + 1, ']', '(')
+      let close = if mid < 0 { -1 } else { find_char(cs, mid + 2, ')') }
+      if close < 0 {
+        no_link = true
+        out = out.add("[")
+        i += 1
+      } else {
+        let label = slice_text(cs, i + 1, mid)
+        let href = slice_text(cs, mid + 2, close)
+        if safe_url(href) {
+          out = out.add("<a href=\"" + html.escape(href) + "\">" + html.escape(label) + "</a>")
+        } else {
+          out = out.add(html.escape(label))
         }
-        None => {
-          out = out + "["
-          i += 1
-        }
+        i = close + 1
       }
     } else {
-      out = out + html.escape(cs[i].to_string())
+      out = out.add(html.escape(c.to_string()))
       i += 1
     }
   }
-  out
+  out.finish()
+}
+
+// Appends in 4 KiB chunks so building the output stays linear: strings and
+// arrays are copied on every concatenation.
+struct Builder {
+  parts: Array[String],
+  chunk: String,
+}
+
+impl Builder {
+  fn add(self: Self, piece: String) -> Builder {
+    if self.chunk.byte_len() < 4096 {
+      Builder { parts: self.parts, chunk: self.chunk + piece }
+    } else {
+      Builder { parts: self.parts.push(self.chunk), chunk: piece }
+    }
+  }
+
+  fn finish(self: Self) -> String {
+    self.parts.push(self.chunk).join("")
+  }
+}
+
+// Char-index slicing without rescanning the whole text (String.substring
+// counts characters from the start on every call).
+fn slice_text(cs: Array[Char], start: Int, end: Int) -> String {
+  let mut b = Builder { parts: [], chunk: "" }
+  let mut i = start
+  while i < end {
+    b = b.add(cs[i].to_string())
+    i += 1
+  }
+  b.finish()
+}
+
+fn find_char(cs: Array[Char], from: Int, c: Char) -> Int {
+  let mut i = from
+  while i < cs.len() {
+    if cs[i] == c { return i }
+    i += 1
+  }
+  -1
+}
+
+fn find_pair(cs: Array[Char], from: Int, a: Char, b: Char) -> Int {
+  let mut i = from
+  while i + 1 < cs.len() {
+    if cs[i] == a && cs[i + 1] == b { return i }
+    i += 1
+  }
+  -1
 }
 
 pub fn to_html(source: String) -> Result[String, String] {

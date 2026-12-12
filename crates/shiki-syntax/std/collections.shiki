@@ -26,9 +26,17 @@ impl UnionFind {
 
   pub fn find(self: Self, x: Int) -> Result[Int, String] {
     if x < 0 || x >= self.parent.len() { return Err("index out of bounds") }
+    // A parent chain longer than the set can only come from a malformed
+    // UnionFind.try_from (a cycle or an out-of-range parent).
     let mut cur = x
+    let mut steps = 0
     while self.parent[cur] != cur {
-      cur = self.parent[cur]
+      let next = self.parent[cur]
+      steps += 1
+      if next < 0 || next >= self.parent.len() || steps > self.parent.len() {
+        return Err("corrupt union-find parent chain")
+      }
+      cur = next
     }
     Ok(cur)
   }
@@ -60,7 +68,7 @@ impl UnionFind {
 pub struct BitSet {
   size: Int,
   words: Array[Int],
-  invariant size >= 0
+  invariant size >= 0 && words.len() == (size + 59) / 60
 }
 
 pub fn bit_set(size: Int) -> Result[BitSet, String] {
@@ -217,7 +225,7 @@ impl[V] LruCache[V] {
 pub struct RingBuffer[T] {
   cap: Int,
   items: Deque[T],
-  invariant cap > 0
+  invariant cap > 0 && items.len() <= cap
 }
 
 pub fn ring_buffer[T](capacity: Int) -> Result[RingBuffer[T], String] {

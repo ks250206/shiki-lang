@@ -158,11 +158,16 @@ fn find_matching_for(tokens: Array[Token], start: Int) -> Result[Int, String] {
   Err("missing {% endfor %} in template")
 }
 
-fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, escape_html: Bool, depth: Int) -> Result[String, String] {
+// Every token visit spends one step. Nested loops with empty bodies would
+// otherwise run 1024^depth times without ever hitting the output limit.
+fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, escape_html: Bool, depth: Int, budget: Int) -> Result[(String, Int), String] {
   if depth > 32 { return Err("template nesting depth exceeded") }
   let mut out = ""
+  let mut left = budget
   let mut i = start
   while i < end {
+    if left <= 0 { return Err("template evaluation exceeds 200000 steps") }
+    left -= 1
     match tokens[i] {
       Lit(s) => {
         out = out + s
@@ -181,11 +186,15 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
         if endif_idx >= end { return Err("mismatched {% endif %}") }
         if is_truthy(resolve_path(ctx, cond)) {
           let branch_end = else_idx.unwrap_or(endif_idx)
-          out = out + eval_tokens(tokens, i + 1, branch_end, ctx, escape_html, depth + 1)?
+          let (text, rest) = eval_tokens(tokens, i + 1, branch_end, ctx, escape_html, depth + 1, left)?
+          out = out + text
+          left = rest
         } else {
           match else_idx {
             Some(e_idx) => {
-              out = out + eval_tokens(tokens, e_idx + 1, endif_idx, ctx, escape_html, depth + 1)?
+              let (text, rest) = eval_tokens(tokens, e_idx + 1, endif_idx, ctx, escape_html, depth + 1, left)?
+              out = out + text
+              left = rest
             }
             None => (),
           }
@@ -202,8 +211,12 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
         }
         if items.len() > 1024 { return Err("template loop exceeds 1024 iterations") }
         for item in items {
+          if left <= 0 { return Err("template evaluation exceeds 200000 steps") }
+          left -= 1
           let child_ctx = extend_context(ctx, var_name, item)
-          out = out + eval_tokens(tokens, i + 1, endfor_idx, child_ctx, escape_html, depth + 1)?
+          let (text, rest) = eval_tokens(tokens, i + 1, endfor_idx, child_ctx, escape_html, depth + 1, left)?
+          out = out + text
+          left = rest
           if out.byte_len() > 524288 { return Err("template output exceeds 512 KiB") }
         }
         i = endfor_idx + 1
@@ -212,15 +225,19 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
     }
     if out.byte_len() > 524288 { return Err("template output exceeds 512 KiB") }
   }
+  Ok((out, left))
+}
+
+fn render(template: String, ctx: serde.Value, escape_html: Bool) -> Result[String, String] {
+  let tokens = tokenize(template)?
+  let (out, _) = eval_tokens(tokens, 0, tokens.len(), ctx, escape_html, 0, 200000)?
   Ok(out)
 }
 
 pub fn render_html(template: String, ctx: serde.Value) -> Result[String, String] {
-  let tokens = tokenize(template)?
-  eval_tokens(tokens, 0, tokens.len(), ctx, true, 0)
+  render(template, ctx, true)
 }
 
 pub fn render_text(template: String, ctx: serde.Value) -> Result[String, String] {
-  let tokens = tokenize(template)?
-  eval_tokens(tokens, 0, tokens.len(), ctx, false, 0)
+  render(template, ctx, false)
 }
