@@ -31,6 +31,9 @@ SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "exa
            "examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
+           "examples/typed-channels.shiki", "examples/tcp-chunks.shiki",
+           "examples/wit/labels.shiki", "examples/wit/labels.wit", "examples/wit/labels.wat",
+           "examples/wit/main.shiki", "examples/wit/policy.json",
            "examples/eis/nonlinear.shiki", "examples/imported-macro/main.shiki", "examples/imported-macro/packing.shiki",
            "examples/interop/observations.shiki", "examples/portable_async.shiki",
            "examples/bounds.shiki", "examples/neutrality.shiki",
@@ -161,6 +164,9 @@ def smoke(work, version, target):
     cli("check", "examples/eis/nonlinear.shiki")
     cli("check", "examples/interop/observations.shiki")
     cli("check", "examples/portable_async.shiki")
+    cli("check", "examples/typed-channels.shiki")
+    cli("check", "examples/tcp-chunks.shiki")
+    cli("check", "examples/wit/main.shiki")
     require(cli("run", "examples/imported-macro/main.shiki") == "40\n8\n7\n", "wrong public macro output")
     cli("check", "examples/database/main.shiki")
     cli("check", "examples/ai-services.shiki")

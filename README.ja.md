@@ -117,15 +117,15 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [ノートブック](docs/scripts/runner.test.mjs) | `supported` | CLI・Playground のセル、依存関係とキャッシュ、グラフ、更新ごとの Console 承認 | 依存セルの再計算、結果の再利用と承認の取り消しを確認 |
 | [AI連携](crates/shiki-interpreter/tests/ai.rs) | `supported` | ローカルチャット・型からのJSON Schema生成と応答検査 | 構造化応答・重複キー・型違反を検査 |
 | [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
-| [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | 引数・標準入出力・ファイル・通信・型付きRPCとSQLiteの結果・プロセス・C・WITの権限 | RPC応答・SQLの列名と型・権限拒否を検査 |
+| [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | ファイル変更、プロセス、通信上限、JSON-RPC、型付き SQL 引数、C 関数宣言と WIT 取り込みの権限指定 | RPC応答・SQLの列名と型・権限拒否を検査 |
 | [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPU・WebGPU の行列積、要素演算、活性化関数、縮約、ソフトマックスと勾配。F32 と機器依存の F64 | F64精度と未対応演算の拒否を検査 |
 | [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | ES モジュール、検査付き BigInt 演算、ジェネレーター、SI 量、テンソル、権限に従う Node.js 入出力とソースマップ | Node.js で結果・トラップ・ソース位置を照合 |
 | [TypeScript 連携](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm パッケージ・型宣言・同期コールバック・Promise の公開 | ローカルで導入し利用側を型検査して実行 |
 | [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | WIT の record・variant、コンポーネント、入れ子の配列・Option・Result とブラウザ連携 | Wasmtime と JavaScript で生成物とエラー処理を検査 |
 | [型の拡張](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 透過的な型別名・関連型・Nat による定数次元 | 別名の展開・関連型の解決・行列の次元不一致を検査 |
-| [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | v1.23 ネイティブ解釈で文字列チャネル・select・Mutex・Semaphore・Int の原子操作 | 中止時の資源解放と加算の範囲を検査 |
-| [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | ループバック HTTP/1.1・HTTP/2、TLS 終端、ルーター、ミドルウェア、接続再利用、WebSocket・DNS・TCP | 証明書・接続先の権限・時間切れからの復帰を検査 |
-| [汎用ライブラリ](crates/shiki-interpreter/tests/crypto.rs) | `supported` | 正規表現・UUID・バイト列・環境変数・標本抽出・OS 乱数・標準インタプリタの暗号処理 | 既知の値・入力上限・権限拒否を検査 |
+| [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | Send 制約付き型付きチャネルと選択、値を保護する Mutex、セマフォ、Int・Bool・F64 のアトミック変数 | 中止時の資源解放と加算の範囲を検査 |
+| [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | HTTP/1.1・HTTP/2 と TLS、CIDR による接続元の許可、パス変数・クエリ、非同期ハンドラーと TCP・WebSocket ストリーム | 証明書・接続先の権限・時間切れからの復帰を検査 |
+| [汎用ライブラリ](crates/shiki-interpreter/tests/crypto.rs) | `supported` | 正規表現のグループ・分割、UUID v4・v7、バイト列、許可した環境変数の一覧、シード付き標本抽出と OS 乱数、暗号 | 既知の値・入力上限・権限拒否を検査 |
 | [高精度数値計算](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 サイズ上限付き多倍長整数・有理数・十進数・外向き丸めの F64 区間 | 負の中間値の丸め・非正規数の包含・ゼロを含む区間の除算を検査 |
 | [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | CPU の F64 配列・ストライド付きビュー・ブロードキャスト・除算・行列積・単項演算・軸別集計 | 形状変更・負のステップ・不正な形状の組を検査 |
 | [表形式のデータ](crates/shiki-cli/tests/data_science.rs) | `supported` | 欠損付き Series・安定ソート・列編集・グループ集計・内部結合と左外部結合・PyArrow IPC と Parquet | 欠損を含む Arrow と Parquet の実ファイルを往復 |
@@ -141,7 +141,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | 再帰列挙型、線形整数・真偽値と閉じた浮動小数点演算の証拠の独立検査、Lean 4 出力、記号的 IEEE 演算のソルバー検証 | ソルバーなしの再検査、改変の拒否と Lean での算術証明を確認 |
 | [多倍長浮動小数点](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 2〜4096 ビットの二進浮動小数点、4 種類の丸めと検査付き四則演算 | MPFR の参照値と十進表現を照合し指数の限界を検査 |
 | [信号と時系列](crates/shiki-cli/tests/hdf5.rs) | `supported` | v1.40 ミリ秒時系列、校正、時刻合わせ、平滑化、許可した h5py での HDF5 入出力 | 時刻と欠測を検査し、HDF5 ファイルの往復と不正な構造の拒否を確認 |
-| [データベースのトランザクション](crates/shiki-interpreter/tests/database.rs) | `supported` | v1.41 許可した SQLite ファイルでの名前付きトランザクション、整数引数と型付き結果 | 確定、失敗・中止時の取り消し、引数の数と結果の型を検査 |
+| [データベースのトランザクション](crates/shiki-interpreter/tests/database.rs) | `supported` | 型付き SQLite 引数、NULL、バイト列、複数の SQL 文を扱うトランザクションと結果行の検査 | 確定、失敗・中止時の取り消し、引数の数と結果の型を検査 |
 | [AI サービスの拡張](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 許可したローカル接続先での埋め込み、再順位付け、逐次応答と型付きツール要求 | ローカルで応答の逐次受信、引数の型、許可されていない操作の拒否と中止を検査 |
 | [推論の高速化](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | WebGPU の F32 多頭注意と F32・INT8 重みによる単一ヘッド推論 | CPU と GPU のスコアと生成結果を比較し、圧縮した重みと不正な形状を検査 |
 | [C# 連携](crates/shiki-cli/tests/csharp.rs) | `supported` | .NET 8 向けのレコード・列挙型・配列・Option・Result のバインディング | 生成コードを .NET 8 でコンパイル・実行し、値の受け渡しと契約違反を検査 |

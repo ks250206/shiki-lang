@@ -24,12 +24,12 @@ description: 11 種類の組み込みエフェクトを型検査と実行権限�
 | `Clock` | `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` | 追加指定は不要 |
 | `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |
 | `Environment` | `Env.get`、`Env.list` | `environment` に変数名を列挙 |
-| `FileSystem` | `Fs.read_text`、`Fs.write_bytes` | [読み取り用の read_root と作成用の create_root](../../guide/files/) |
+| `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove` | [読み取りの read_root、作成の create_root、変更の modify_root](../../guide/files/) |
 | `Network` | `Http.get`、`Https.get`、`Http.serve_once` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen` |
-| `Database` | `Sql.query`、`Sql.transaction` | インメモリの `sqlite` または [永続データベースの database](../../guide/database/) |
-| `Process` | `Process.run` | `processes` に実行ファイルと引数の組を列挙 |
+| `Database` | `Sql.query_params`、`Sql.transaction_params` | インメモリの `sqlite` または [永続データベースの database](../../guide/database/) |
+| `Process` | `Process.run`、`Process.spawn` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定 |
 | `LLM` | `Ai.generate`、`Ai.embed`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |
-| `Unsafe` | `C.abs`、`Wit.apply` | `c_abs` または `wit` で対象を指定 |
+| `Unsafe` | `C.abs`、`extern "C"`、`Wit.apply`、`Wit.call` | [C 関数](../../guide/async/)は `c_abs`・`c_functions`、[WIT](../../guide/wit/) は `wit`・`wit_modules` |
 
 現在の検査では、時計の読み取りと明示的な待機の `Task.sleep` に `Clock` が必要です。`Task.timeout` で期限を与えること自体は `Async` に含まれます。時間や実行順序への依存がすべて `Clock` に現れるわけではありません。
 
