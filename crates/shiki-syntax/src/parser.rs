@@ -1,4 +1,5 @@
 use super::*;
+mod units;
 
 pub const EDITION: &str = "2026";
 pub const RESERVED: &[&str] = &[
@@ -1152,46 +1153,7 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    fn unit_factor(&mut self) -> Fallible<Dimension> {
-        let mut dim = if self.eat("(") {
-            let unit = self.nested(Self::unit)?;
-            self.expect(")")?;
-            unit
-        } else {
-            let name = self.name()?;
-            Dimension::named(&name.text)
-                .ok_or_else(|| Diagnostic::new("SHK-T010", name.span, "unknown SI unit"))?
-        };
-        if self.eat("^") {
-            let sign = if self.eat("-") { -1 } else { 1 };
-            let span = self.token().span;
-            let overflow =
-                || Diagnostic::new("SHK-T010", span, "expected a signed 16-bit exponent");
-            let n = self
-                .text()
-                .parse::<i32>()
-                .ok()
-                .and_then(|n| n.checked_mul(sign))
-                .and_then(|n| i16::try_from(n).ok())
-                .ok_or_else(overflow)?;
-            self.bump();
-            dim = dim.pow(n).ok_or_else(overflow)?;
-        }
-        Ok(dim)
-    }
-    fn unit(&mut self) -> Fallible<Dimension> {
-        let mut dim = self.unit_factor()?;
-        while matches!(self.text(), "*" | "/") {
-            let token = self.bump();
-            dim = dim
-                .combine(token.text(self.source), self.unit_factor()?)
-                .ok_or_else(|| {
-                    Diagnostic::new("SHK-T010", token.span, "dimension exponent overflow")
-                })?;
-        }
-        Ok(dim)
-    }
-    fn numeric_type(&mut self) -> Fallible<Numeric> {
+    fn numeric_type(&mut self) -> Fallible<(Numeric, f64, f64)> {
         let owner = self.name()?;
         self.expect("[")?;
         let scalar = self.name()?;
@@ -1200,9 +1162,9 @@ impl<'a> Parser<'a> {
             if scalar.text != "F64" {
                 return self.error("quantities require F64");
             }
-            let dim = self.unit()?;
+            let unit = self.unit()?;
             self.expect("]")?;
-            return Ok(Numeric::Quantity(dim));
+            return Ok((Numeric::Quantity(unit.dim), unit.scale, unit.offset));
         }
         let Some(dtype) = Dtype::named(&scalar.text) else {
             return self.error("tensor requires F16, BF16, F32 or F64");
@@ -1219,7 +1181,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect("]")?;
-        Numeric::tensor(dtype, shape, owner.span)
+        Ok((Numeric::tensor(dtype, shape, owner.span)?, 1.0, 0.0))
     }
     fn type_param(&mut self) -> Fallible<TypeParam> {
         let constant = self.eat("const");
@@ -1300,7 +1262,7 @@ impl<'a> Parser<'a> {
             return Ok(Type::Tensor(dtype, dims, span));
         }
         if self.at("Quantity") && self.next_text() == "[" {
-            let ty = self.numeric_type()?;
+            let (ty, _, _) = self.numeric_type()?;
             self.finish(mark, "Type")?;
             return Ok(Type::Numeric(ty));
         }
@@ -1875,8 +1837,7 @@ impl<'a> Parser<'a> {
                 Unary(op.to_string(), Box::new(self.expr(15, allow_struct)?))
             }
             "Tensor" | "Quantity" if self.next_text() == "[" => {
-                let ty = self.numeric_type()?;
-                let mut scale = None;
+                let (ty, mut scale, offset) = self.numeric_type()?;
                 let mut csv = false;
                 if self.eat(".") {
                     let method = self.name()?;
@@ -1890,10 +1851,14 @@ impl<'a> Parser<'a> {
                             .ok_or_else(|| {
                                 Diagnostic::new("SHK-T010", method.span, "unknown SI input prefix")
                             })?;
-                        scale = Some(Expr {
-                            kind: Lit(Literal::Float(factor)),
-                            span: method.span,
-                        });
+                        scale *= factor;
+                        if !scale.is_finite() || scale <= 0.0 || offset != 0.0 {
+                            return Err(Diagnostic::new(
+                                "SHK-T010",
+                                method.span,
+                                "invalid SI input prefix",
+                            ));
+                        }
                     } else {
                         return self.error("expected from_csv");
                     }
@@ -1901,11 +1866,18 @@ impl<'a> Parser<'a> {
                 self.expect("(")?;
                 let mut input = self.expr(0, true)?;
                 self.expect(")")?;
-                if let Some(factor) = scale {
-                    input = Expr {
-                        span: self.span(start),
-                        kind: Binary("*".into(), Box::new(input), Box::new(factor)),
-                    };
+                for (op, factor, identity) in [("*", scale, 1.0), ("+", offset, 0.0)] {
+                    if factor != identity {
+                        let span = self.span(start);
+                        let rhs = Expr {
+                            span,
+                            kind: Lit(Literal::Float(factor)),
+                        };
+                        input = Expr {
+                            span,
+                            kind: Binary(op.into(), Box::new(input), Box::new(rhs)),
+                        };
+                    }
                 }
                 Construct(ty, Box::new(input), csv)
             }
@@ -1980,7 +1952,7 @@ impl<'a> Parser<'a> {
             let kind = match op {
                 "." => {
                     self.nl();
-                    let method = if self.token().kind == Kind::Int
+                    let mut method = if self.token().kind == Kind::Int
                         && self.text().bytes().all(|b| b.is_ascii_digit())
                     {
                         Name {
@@ -1992,7 +1964,8 @@ impl<'a> Parser<'a> {
                         self.name()?
                     };
                     if self.eat("(") {
-                        Method(Box::new(lhs), method, self.list(")", |p| p.expr(0, true))?)
+                        let args = self.method_args(&mut method)?;
+                        Method(Box::new(lhs), method, args)
                     } else {
                         Field(Box::new(lhs), method)
                     }

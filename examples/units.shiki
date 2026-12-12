@@ -1,0 +1,20 @@
+import std.constants as physics
+
+fn main() effects { Console } {
+  let current = Quantity[F64, Milli[Ampere]](2.5)
+  let time = Quantity[F64, Hour](2.0)
+  let mass = Quantity[F64, Gram](0.05)
+  let capacity = current * time / mass
+  println(capacity.to(Milli[Ampere] * Hour / Gram))
+  println(capacity.format_unit(Milli[Ampere] * Hour / Gram, 4))
+
+  let area = Quantity[F64, Centi[Meter]](2.0).powi(2)
+  println((current / area).format_unit(Milli[Ampere] / Centi[Meter] ^ 2, 3))
+  let conductivity = Quantity[F64, SiemensPerMeter](0.12)
+  println(conductivity.format_unit(Milli[Siemens] / Centi[Meter], 3))
+
+  let temperature = Quantity[F64, Celsius](25.0)
+  let energy = physics.k_B() * temperature
+  println(energy)
+  println(energy.format_unit(eV, 5))
+}

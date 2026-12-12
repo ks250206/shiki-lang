@@ -216,6 +216,7 @@ fn compare_execution_and_trap_spans() {
         "ordered_data",
         "generator",
         "science",
+        "units",
         "numerics",
         "traits",
     ] {

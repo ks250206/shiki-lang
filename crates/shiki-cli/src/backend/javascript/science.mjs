@@ -58,7 +58,29 @@ function displayTensor({dtype, shape, data}) {
   return "Tensor[" + [dtype, ...shape].join(", ") + "] [" + data.map(debug).join(", ") + "]";
 }
 
+function quantityMethod(v, op, [a, offset, symbol, digits], span, unit) {
+  const x = v.value;
+  switch (op) {
+    case "pow": case "powi": return { unit, value: scalarPower(x, a, span) };
+    case "sqrt": return { unit, value: Math.sqrt(x) };
+    case "min": case "max": {
+      const choose = Number.isNaN(x) || (op === "min" ? a.value < x : a.value > x);
+      return choose ? a : v;
+    }
+  }
+  const converted = (x - offset) / a.value;
+  if (op === "@to") return converted;
+  if (digits < 1n || digits > 17n) fail(span, "SHK-R007", "expected 1..17 significant digits");
+  let result = numberText(converted);
+  if (Number.isFinite(converted)) {
+    const scientific = scientificText(converted, Number(digits) - 1, "e");
+    const e = BigInt(scientific.split("e")[1]);
+    result = -4n <= e && e < digits ? fixed(converted, digits - 1n - e) : scientific;
+  }
+  return result + " " + symbol;
+}
 function scientificBinary(a, op, b, unit) {
+  if (op === "**") return { unit, value: scalarPower(a.value, b) };
   // The checker has already computed the normalized dimension of products.
   const v = typeof a === "number" ? b : a;
   const other = v === a ? b : a;

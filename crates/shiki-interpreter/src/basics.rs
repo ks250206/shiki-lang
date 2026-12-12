@@ -32,7 +32,7 @@ pub(super) fn integer(x: i64, op: &str, args: &[V], span: Span) -> Fallible<V> {
 
 // Use all 64 exponent bits, including i64::MIN. Invert first so the
 // intermediate positive power cannot overflow for a subnormal result.
-fn powi(mut x: f64, n: i64) -> f64 {
+pub(super) fn powi(mut x: f64, n: i64) -> f64 {
     if n < 0 {
         x = 1. / x;
     }

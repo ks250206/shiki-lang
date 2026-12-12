@@ -51,6 +51,6 @@ fn main() effects { Console } {
 1000
 ```
 
-`from_milli` は数値に 10⁻³ を掛けてから物理量を作り、`in_micro` は値を 10⁻⁶ で割って返します。接頭辞は `nano`、`micro`、`milli`、`centi`、`kilo`、`mega`、`giga` です。係数は式全体に一度だけ掛かります。1 mm² の面積なら `Quantity[F64, SquareMeter](1e-6)` と書きます。
+`from_milli` は数値に 10⁻³ を掛けてから物理量を作り、`in_micro` は値を 10⁻⁶ で割って返します。`nano`、`micro`、`milli`、`centi`、`kilo`、`mega`、`giga` などの SI 接頭辞を使えます。係数は式全体に一度だけ掛かります。1 mm² の面積なら `Quantity[F64, Milli[Meter] ^ 2](1.0)` と書きます。[指定した単位に換算して表示する例](../science/) もあります。
 
 この抵抗式は一様なバルク伝導を仮定します。入力の有限性と正の値を [契約](../contracts/) で確認しても、演算結果にはオーバーフローやゼロ除算が起こり得ます。`.is_finite()` で結果も確認してください。

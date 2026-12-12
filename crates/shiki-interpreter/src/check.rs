@@ -556,6 +556,21 @@ fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
     )
 }
 
+fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
+    let fail = || {
+        Diagnostic::new(
+            "SHK-T010",
+            exponent.span,
+            "quantity power requires a literal integer and dimensions within the signed 16-bit range",
+        )
+    };
+    let ExprKind::Lit(Literal::Int(n)) = exponent.kind else {
+        return Err(fail());
+    };
+    let n = i16::try_from(n).map_err(|_| fail())?;
+    Ok(Ty::Numeric(Numeric::Quantity(dim.pow(n).ok_or_else(fail)?)))
+}
+
 impl Checker<'_> {
     fn bind(&mut self, name: &Name, ty: Ty, mutable: bool) {
         if mutable && !self.globals.affine.is_empty() {
@@ -1646,6 +1661,50 @@ impl Checker<'_> {
             ));
         }
         let (params, result) = match (&ty, name.text.as_str()) {
+            (Ty::Numeric(Numeric::Quantity(dim)), "@to" | "@format_unit") => {
+                let formatted = name.text == "@format_unit";
+                arity(name, if formatted { 4 } else { 2 }, args.len())?;
+                if let ExprKind::Construct(Numeric::Quantity(target), _, _) = args[0].kind
+                    && *dim != target
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-T010",
+                        args[0].span,
+                        format!("cannot convert {dim} to {target}"),
+                    ));
+                }
+                if formatted {
+                    (vec![ty.clone(), Ty::F64, Ty::String, Int], Ty::String)
+                } else {
+                    (vec![ty.clone(), Ty::F64], Ty::F64)
+                }
+            }
+            (Ty::Numeric(Numeric::Quantity(dim)), "sqrt") => {
+                let result = dim.sqrt().ok_or_else(|| {
+                    Diagnostic::new(
+                        "SHK-T010",
+                        name.span,
+                        "quantity sqrt requires even unit exponents",
+                    )
+                })?;
+                (vec![], Ty::Numeric(Numeric::Quantity(result)))
+            }
+            (Ty::Numeric(Numeric::Quantity(dim)), "pow" | "powi") => {
+                arity(name, 1, args.len())?;
+                (vec![Int], quantity_power(*dim, &args[0])?)
+            }
+            (Ty::Numeric(Numeric::Quantity(_)), "min" | "max") => {
+                arity(name, 1, args.len())?;
+                let rhs = self.expr(&args[0])?;
+                if rhs != ty && rhs != Ty::Never {
+                    return Err(Diagnostic::new(
+                        "SHK-T010",
+                        args[0].span,
+                        format!("expected {ty}, found {rhs}"),
+                    ));
+                }
+                return Ok(rhs);
+            }
             (Ty::Numeric(Numeric::Quantity(_)), method)
                 if method == "value"
                     || method.strip_prefix("in_").and_then(si_factor).is_some() =>
@@ -1824,6 +1883,23 @@ impl Checker<'_> {
         }
         let a = self.expr(left)?;
         let b = self.expr(right)?;
+        if let Ty::Numeric(Numeric::Quantity(x)) = &a {
+            if op == "**" {
+                return quantity_power(*x, right);
+            }
+            if matches!(op, "+" | "-")
+                && let Ty::Numeric(Numeric::Quantity(y)) = &b
+            {
+                let dim = x.combine(op, *y).ok_or_else(|| {
+                    Diagnostic::new(
+                        "SHK-T010",
+                        right.span,
+                        format!("incompatible quantities: {x} {op} {y}"),
+                    )
+                })?;
+                return Ok(Ty::Numeric(Numeric::Quantity(dim)));
+            }
+        }
         if matches!(op, "*" | "/") {
             match (&a, &b) {
                 (Ty::Numeric(x), Ty::Numeric(y))
