@@ -1,6 +1,6 @@
 //! One policy-owned SQLite file. Guests choose a complete approved plan and
 //! supply only positional integer values. No path or SQL comes from the guest.
-use super::{Control, LIMIT, Result, Shape, Value, array, ints, structured};
+use super::{Control, Deadline, LIMIT, Result, Shape, Value, array, ints, structured};
 use rusqlite::{
     Connection, OpenFlags, PrepFlags, TransactionBehavior,
     config::DbConfig,
@@ -86,7 +86,7 @@ impl Database {
 
         let mut bounded = control.clone();
         let limit = Instant::now() + Duration::from_secs(10);
-        bounded.deadline = Some(control.deadline.map_or(limit, |d| d.min(limit)));
+        bounded.deadlines.push(Deadline::new(limit));
         let read_only = plan.len() == 1;
         let mut db = self
             .open(read_only, &bounded)
