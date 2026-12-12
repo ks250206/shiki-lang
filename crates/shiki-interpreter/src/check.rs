@@ -1298,7 +1298,18 @@ impl Checker<'_> {
             (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "shape") => {
                 (vec![], Array(Box::new(Int)))
             }
-            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "mean" | "sum") => (vec![], Ty::F64),
+            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "mean" | "sum" | "max") => {
+                (vec![], Ty::F64)
+            }
+            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "exp" | "sqrt" | "softmax") => {
+                (vec![], ty.clone())
+            }
+            (_, "row_sum" | "row_mean" | "row_max")
+                if let Some((dtype, shape)) = ty.shape()
+                    && shape.len() == 2 =>
+            {
+                (vec![], Ty::tensor(dtype, vec![shape[0].clone()]))
+            }
             (Ty::Shape(_, shape), "to_csv") if shape.len() == 2 => (vec![], Ty::String),
             (Ty::Shape(dt, shape), "transpose") if shape.len() == 2 => (
                 vec![],

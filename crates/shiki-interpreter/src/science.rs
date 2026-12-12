@@ -1,6 +1,9 @@
 //! Shared scientific runtime. Lower precision tensors round on construction and after
 //! each operation. Shape, unit and precision survive copies and printing.
-use crate::{autodiff as ad, linear};
+use crate::{
+    autodiff as ad, linear,
+    tensor::{self, Kernel},
+};
 
 use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Numeric, Span};
@@ -236,13 +239,44 @@ impl Data {
         }
     }
 
-    fn tensor_result(&self, op: &str, b: &Data, values: Vec<f64>) -> V {
-        let nodes = (self.nodes.is_some() || b.nodes.is_some()).then(|| {
-            (0..values.len())
-                .map(|i| ad::node(&ad::binary(op, &self.element(i), &b.element(i))))
-                .collect()
-        });
-        tracked(self.spec.clone(), values, nodes)
+    fn kernel(&self, op: Kernel, rhs: Option<&Data>, rows: bool, span: Span) -> Fallible<V> {
+        let Numeric::Tensor(dtype, shape) = &self.spec else {
+            unreachable!()
+        };
+        #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+        if crate::gpu::active() && !crate::gpu::supports(*dtype) {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                span,
+                "GPU tensor operations require F32 or F64 (F64 requires SHADER_F64)",
+            ));
+        }
+        let width = if rows {
+            *shape.last().unwrap()
+        } else {
+            self.values.len()
+        };
+        let v = tensor::compute(
+            *dtype,
+            op,
+            &self.values,
+            rhs.map_or(&[], |b| &b.values[..]),
+            width,
+        )
+        .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
+        let nodes = ad::layer(op, self, rhs, &v, width);
+        if op.reduction() && !rows {
+            return Ok(match nodes {
+                Some(ids) => V::Tracked(v[0], ids[0]),
+                None => float(v[0]),
+            });
+        }
+        let spec = if op.reduction() {
+            Numeric::Tensor(*dtype, vec![shape[0]])
+        } else {
+            self.spec.clone()
+        };
+        Ok(tracked(spec, v, nodes))
     }
 
     pub fn scale(&self, op: &str, k: f64) -> V {
@@ -298,23 +332,14 @@ impl Data {
                 ))
             }
             (Numeric::Tensor(..), Numeric::Tensor(..)) if self.spec == b.spec => {
-                #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
-                if crate::gpu::active() {
-                    let Numeric::Tensor(dt, _) = self.spec else {
-                        unreachable!()
-                    };
-                    if !crate::gpu::supports(dt) || op == "/" {
-                        return Err(Diagnostic::new(
-                            "SHK-B001",
-                            span,
-                            "GPU supports +, - and * with F32 or F64 (F64 requires SHADER_F64)",
-                        ));
-                    }
-                    let v = crate::gpu::compute(dt, op, &self.values, &b.values)
-                        .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
-                    return Ok(self.tensor_result(op, b, v));
-                }
-                Ok(self.tensor_result(op, b, cpu(op, &self.values, &b.values)))
+                let kernel = match op {
+                    "+" => Kernel::Add,
+                    "-" => Kernel::Sub,
+                    "*" => Kernel::Mul,
+                    "/" => Kernel::Div,
+                    _ => unreachable!("checked tensor operation"),
+                };
+                self.kernel(kernel, Some(b), false, span)
             }
             _ => Err(error(span, "incompatible scientific values")),
         }
@@ -368,19 +393,14 @@ impl Data {
                         .map(|i| ad::binary("+", &self.element(i), &b.element(i % shape[1]))),
                 )
             }
-            "tanh" | "relu" => elements(
-                self.spec.clone(),
-                (0..v.len()).map(|i| {
-                    let x = self.element(i);
-                    if op == "tanh" {
-                        ad::function(op, &x)
-                    } else if v[i] <= 0. {
-                        float(0.)
-                    } else {
-                        x
-                    }
-                }),
-            ),
+            "relu" => return self.kernel(Kernel::Relu, None, false, s),
+            "tanh" => return self.kernel(Kernel::Tanh, None, false, s),
+            "exp" => return self.kernel(Kernel::Exp, None, false, s),
+            "sqrt" => return self.kernel(Kernel::Sqrt, None, false, s),
+            "softmax" => return self.kernel(Kernel::Softmax, None, true, s),
+            "sum" | "row_sum" => return self.kernel(Kernel::Sum, None, op == "row_sum", s),
+            "mean" | "row_mean" => return self.kernel(Kernel::Mean, None, op == "row_mean", s),
+            "max" | "row_max" => return self.kernel(Kernel::Max, None, op == "row_max", s),
             "shape" => V::array(
                 shape
                     .iter()
@@ -388,23 +408,6 @@ impl Data {
                     .collect(),
                 s,
             )?,
-            "sum" | "mean" => {
-                if self.nodes.is_some() {
-                    let total =
-                        (0..v.len()).fold(float(0.), |a, i| ad::binary("+", &a, &self.element(i)));
-                    return Ok(if op == "mean" {
-                        ad::binary("/", &total, &float(v.len() as f64))
-                    } else {
-                        total
-                    });
-                }
-                let sum = v.iter().sum::<f64>();
-                float(if op == "mean" {
-                    sum / v.len() as f64
-                } else {
-                    sum
-                })
-            }
             "to_csv" => text(
                 v.chunks(shape[1])
                     .map(|row| row.iter().map(f64::to_string).collect::<Vec<_>>().join(","))

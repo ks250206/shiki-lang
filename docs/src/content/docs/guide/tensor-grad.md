@@ -41,8 +41,32 @@ Ok([8, 12, 8, 12])
 
 最後の式は同じ行列を左右から使う例です。配列とテンソルを行き来しても両方の寄与が加算されます。`x.transpose()` を `x.stop_gradient().transpose()` に替え、結果が半分になることを確認してください。
 
+## 行ごとの確率と最大値を求める
+
+`softmax()` は最後の軸に沿って、各要素の指数をその総和で割ります。指数を取る前に各行の最大値を引くので、次のような大きな値でも計算できます。
+
+```shiki
+fn main() effects { Console } {
+  let x = Tensor[F64, 2, 2]([1000.0, 1000.0, -900.0, -900.0])
+  let p = x.softmax()
+  println(p.data())
+  println(p.row_sum().data())
+  println(x.row_max().data())
+  println(x.max())
+}
+```
+
+```text title="実行結果"
+[0.5, 0.5, 0.5, 0.5]
+[1, 1]
+[1000, -900]
+1000
+```
+
+`row_sum()`、`row_mean()`、`row_max()` は行列から各行の値を集め、入力と同じ精度で長さが行数のベクトルを返します。`sum()`、`mean()`、`max()` は全要素から 1 個の `F64` を返します。最大値が複数なら、勾配はその要素に等分します。ベクトルの `softmax()` は全要素を 1 組として処理します。
+
 ## 学習に使うとき
 
 - `grad` は呼び出すたび勾配を初期化します。勾配の形状と精度は入力と同じです。[スカラーの勾配](../autodiff/) と同じく、純粋な関数だけを渡せます。
-- `add_bias` のベクトル長は列数、精度は入力と一致させます。`relu()` の 0 以下の勾配は 0 です。`tanh()` も要素ごとに使えます。微分対象を使う `solve`、`least_squares`、CSV 出力は `Err` です。
-- GPU 付きビルドでは `cargo run --features gpu -- run examples/tensor_grad.shiki --target gpu` で比較できます。行列積とその逆伝播は GPU で宣言した精度、CPU で F64 を使って累積します。F64 の GPU 演算にはネイティブの `SHADER_F64` 対応が必要です。バイアス・活性化・平均はホストで計算します。
+- `add_bias` のベクトル長は列数、精度は入力と一致させます。`relu()` の 0 以下の勾配は 0 です。`tanh()`、`exp()`、`sqrt()` も要素ごとに使えます。0 での `sqrt()` の微分は `Err` です。微分対象を使う `solve`、`least_squares`、CSV 出力は `Err` です。
+- GPU 付きビルドでは `cargo run --features gpu -- run examples/tensor_grad.shiki --target gpu` で比較できます。行列積とその逆伝播は GPU で宣言した精度、CPU で F64 を使って累積します。F64 の GPU 演算にはネイティブの `SHADER_F64` 対応が必要です。四則演算・活性化・縮約・ソフトマックスとその逆伝播は GPU で計算します。バイアス、転置、同じ入力に戻る複数の勾配の加算はホストで行います。
