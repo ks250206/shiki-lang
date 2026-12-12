@@ -17,7 +17,7 @@ const samples = [
 <div class="not-content playground" data-samples={JSON.stringify(samples)}>
   <div class="intro">
     <span>コードを書き換えて、Shiki を試してみましょう。</span>
-    <a id="lesson" href="/next/modules/">この例の解説を読む ↗</a>
+    <a id="lesson" href={import.meta.env.BASE_URL + 'next/modules/'}>この例の解説を読む ↗</a>
   </div>
   <div class="toolbar">
     <label for="samples">サンプル</label>
@@ -26,6 +26,7 @@ const samples = [
       <svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.4 10a9 9 0 1 1 2 8"/></svg>
     </button>
     <div class="actions">
+      <button id="fmt" title="Shift + Alt + F"><svg viewBox="0 0 24 24"><path d="M3 5h18M7 10h10M7 15h13M3 20h12"/></svg>整形</button>
       <button id="check"><svg viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg>型検査</button>
       <button id="run" title="Ctrl / ⌘ + Enter"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></svg>実行</button>
       <button id="stop" hidden><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 6h12v12H6z"/></svg>停止</button>
@@ -53,6 +54,7 @@ const samples = [
   <details>
     <summary>実行環境と制限</summary>
     <p>CLI と同じ開発版の処理系を WebAssembly で実行します。main.shiki とその依存ファイルを型検査します。実行時間は最長 3 秒、Wasm メモリは 64 MiB、ソースと出力はそれぞれ合計 64 KiB までです。LSP と自動証明は未対応です。</p>
+    <p>「整形」（Shift + Alt + F）は開いているファイルにだけ適用されます。Ctrl / ⌘ + Z で元に戻せます。Ctrl + Space でキーワードや組み込み型の候補を表示します。</p>
     <p>サンプルを切り替えても編集内容は残ります。ページを再読み込みするとすべて初期状態に戻ります。</p>
   </details>
   <noscript>実行には JavaScript と WebAssembly が必要です。</noscript>
@@ -113,6 +115,8 @@ const samples = [
     #editor :global(.cm-editor) { height: 18rem; font-size: .87rem; }
     .actions { width: 100%; }
     .actions button, select { flex: 1; }
+    .actions button { padding: 0 .2rem; gap: .3rem; white-space: nowrap; }
+    #run, #stop { min-width: 0; }
     .toolbar label, .footnote span + span { display: none; }
     #files :global(button) { padding: 0 .85rem; font-size: .8rem; }
   }

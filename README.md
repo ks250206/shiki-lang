@@ -1,5 +1,7 @@
 # Shiki（式）
 
+[**公式ガイド**](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [VS Code 拡張・開発環境](https://ks250206.github.io/shiki-lang/guide/tools/)
+
 **Express. Compose. Compute. Prove.**
 
 A language for science, engineering, and verified intelligence.
@@ -30,11 +32,15 @@ fn main() effects { Console } {
 
 ## 日本語ガイド
 
-[最初のプログラム](docs/src/content/docs/guide/start.md) · [文法早見表](docs/src/content/docs/reference/syntax.md) · [コマンドと診断](docs/src/content/docs/reference/cli.md)
+[最初のプログラム](https://ks250206.github.io/shiki-lang/guide/start/) · [文法早見表](https://ks250206.github.io/shiki-lang/reference/syntax/) · [コマンドと診断](https://ks250206.github.io/shiki-lang/reference/cli/)
 
-[モジュールと公開範囲](docs/src/content/docs/next/modules.md) · [トレイトとメソッド](docs/src/content/docs/next/traits.md) · [Map・Set と for](docs/src/content/docs/next/collections.md) · [ローカルパッケージ](docs/src/content/docs/next/packages.md)
+[モジュールと公開範囲](https://ks250206.github.io/shiki-lang/next/modules/) · [トレイトとメソッド](https://ks250206.github.io/shiki-lang/next/traits/) · [Map・Set と for](https://ks250206.github.io/shiki-lang/next/collections/) · [ローカルパッケージ](https://ks250206.github.io/shiki-lang/next/packages/)
 
-Astro Starlight のガイドには、ブラウザで型検査と実行ができる Playground が付属します。Rust と Node.js 24、npm を用意して次のコマンドを実行します。
+[Starlight 公式ガイド](https://ks250206.github.io/shiki-lang/)では、ブラウザでコードを整形・型検査・実行できます。手元で試すなら `shiki repl`、ファイルを整形するなら `shiki fmt hello.shiki` を使います。[VS Code 拡張の設定手順](https://ks250206.github.io/shiki-lang/guide/tools/)も用意しています。
+
+### ガイドをローカルで開く
+
+Rust と Node.js 24、npm を用意して次のコマンドを実行します。
 
 ~~~sh
 rustup target add wasm32-wasip1
@@ -43,7 +49,7 @@ npm ci
 npm run dev
 ~~~
 
-起動時に表示された URL の `/playground/` を開いてください。静的サイトは `npm run build` で `docs/dist` に生成されます。ビルド後の `npm test` で WebAssembly 版、掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。
+起動時に表示された URL の `/playground/` を開いてください。静的サイトは `npm run build` で `docs/dist` に生成されます。ビルド後の `npm test` で WebAssembly 版、掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。`main` の CI が通ると、GitHub Actions がガイドと VSIX を GitHub Pages の `/shiki-lang/` に公開します。
 
 ## Design pillars
 
@@ -75,7 +81,7 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.2 development interpreter extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md) and [examples](examples/).
+The v0.2 development interpreter extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -88,13 +94,13 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit Console effect |
 | Contracts | runtime only | assert, requires and ensures, including early returns |
-| Tooling | partial | check, run, test, doctor, JSON diagnostics |
+| Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
 | Generics | partial | Inferred function type arguments, pure function types and immutable closures |
 | Array | partial | Homogeneous values, len, get, checked indexing and copy-on-write updates |
 | Iterator | partial | Lazy integer ranges (..<, ..=), map, filter and take with collect, fold and for |
 | Modules | partial | Local dotted imports and aliases, pub declarations, fields and methods |
 | Traits | partial | Struct and enum methods, explicit impls, one trait bound per type parameter |
-| Playground | partial | In-browser check and run using the interpreter compiled to WebAssembly |
+| Playground | partial | In-browser formatting, check and run using the interpreter compiled to WebAssembly |
 | Map and Set | partial | Value updates, lookup and iteration with Int, Bool, Char or String keys |
 | Packages | partial | Native CLI new, init, add and remove, shiki.toml and local path dependencies |
 | User-defined generic data types | planned |  |
@@ -106,6 +112,9 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 - `shiki check FILE` checks declarations in the entry file and all imported modules. Dotted imports resolve relative to the entry file’s directory. A library file can omit `main`.
 - `shiki run FILE` checks the file and calls the parameterless `main`. Use `println` for output.
 - `shiki test FILE` checks the file and executes parameterless `@test` functions returning Unit in entry order, followed by imported modules in dependency order. It stops at the first failure.
+- `shiki fmt FILE` formats a file in place. Use `--check` for CI or `--stdout` to preview the result.
+- `shiki repl` starts a session with `:type`, `:reset` and `:quit`.
+- `shiki lsp` starts the language server over stdio. The [VS Code extension](editors/vscode/) launches it automatically.
 - `shiki doctor --format json` prints [the capability manifest](capabilities.json).
 
 Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.json) on stderr. Source ranges are zero-based, half-open byte offsets in the original UTF-8 file. The CLI reports the first error. Exit codes are 0 for success, 1 for diagnostics and 2 for invalid usage.
@@ -134,6 +143,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --locked --release
+cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py
 ~~~
 

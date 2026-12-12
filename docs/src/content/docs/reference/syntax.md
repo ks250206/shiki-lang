@@ -8,28 +8,28 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | 書き方 | 用途 |
 | --- | --- |
 | `module main` | ファイル先頭のモジュール名 |
-| `fn inc(x: Int) -> Int { x + 1 }` | [関数の定義](/guide/functions/) |
+| `fn inc(x: Int) -> Int { x + 1 }` | [関数の定義](../../guide/functions/) |
 | `fn main() effects { Console } { ... }` | 端末に出力するエントリーポイント |
-| `let x = 42` | [型を推論する束縛](/guide/values/) |
+| `let x = 42` | [型を推論する束縛](../../guide/values/) |
 | `let mut x: Int = 0` | 型を指定し、更新を許す束縛 |
-| `struct Point { x: Int, y: Int }` | [構造体](/guide/data/) |
+| `struct Point { x: Int, y: Int }` | [構造体](../../guide/data/) |
 | `enum Color { Red, Green, Blue }` | 列挙型 |
-| `@test` | [テスト関数の指定](/guide/contracts/) |
+| `@test` | [テスト関数の指定](../../guide/contracts/) |
 
 ## 開発版の文法
 
 | 書き方 | 用途 |
 | --- | --- |
-| `Map.new().insert("本", 3)` | [キーと値を対応付ける](/next/collections/) |
+| `Map.new().insert("本", 3)` | [キーと値を対応付ける](../../next/collections/) |
 | `Set.new().insert(3)` | 集合を作る |
 | `for i in 0..<n { ... }` | 0 から `n` の手前まで繰り返す |
 | `1..=5` | 1 から 5 を含む整数の範囲 |
-| `import math.geometry as geo` | [別ファイルを読み込む](/next/modules/) |
+| `import math.geometry as geo` | [別ファイルを読み込む](../../next/modules/) |
 | `pub fn square(n: Int) -> Int { n * n }` | 関数を公開する |
-| `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](/next/functions/) |
+| `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](../../next/functions/) |
 | `fn(x: Int) { x * 2 }` | クロージャを作る |
-| `xs.iter().take(2).collect()` | [配列の先頭から最大2つの要素を集める](/next/arrays/) |
-| `trait Area { fn area(self: Self) -> Int }` | [必要なメソッドを宣言する](/next/traits/) |
+| `xs.iter().take(2).collect()` | [配列の先頭から最大2つの要素を集める](../../next/arrays/) |
+| `trait Area { fn area(self: Self) -> Int }` | [必要なメソッドを宣言する](../../next/traits/) |
 | `impl Area for Rect { ... }` | トレイトを実装する |
 | `impl Rect { ... }` | 型固有のメソッドを定義する |
 | `fn measure[T: Area](x: T) -> Int { x.area() }` | 型パラメータに制約を付ける |
@@ -38,16 +38,16 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 
 | 書き方 | 用途 |
 | --- | --- |
-| `{ let a = 3; a * a }` | [値を返すブロック](/guide/expressions/) |
+| `{ let a = 3; a * a }` | [値を返すブロック](../../guide/expressions/) |
 | `if ok { 1 } else { 0 }` | 条件によって値を選ぶ |
 | `while i < 10 { i += 1 }` | 繰り返す |
-| `match x { Some(n) => n, None => 0 }` | [パターンで分岐する](/guide/match/) |
+| `match x { Some(n) => n, None => 0 }` | [パターンで分岐する](../../guide/match/) |
 | `n if n > 0 => n` | 分岐にガードを付ける |
 | `return x` | 関数から早く戻る |
 | `x \|> f(a)` | `f(x, a)` を呼ぶ |
 | `Point { x: 1, y: 2 }`、`p.x` | 構造体を作る、フィールドを読む |
 
-条件や `match` の対象に構造体リテラルを書くときは丸括弧で囲みます。[演算子の優先順位](/guide/expressions/#演算子の優先順位)も参照してください。
+条件や `match` の対象に構造体リテラルを書くときは丸括弧で囲みます。[演算子の優先順位](../../guide/expressions/#演算子の優先順位)も参照してください。
 
 ## 失敗と契約
 
@@ -55,9 +55,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | --- | --- |
 | `Option[T]` | `Some(value)` または `None` |
 | `Result[T, E]` | `Ok(value)` または `Err(error)` |
-| `value?` | [欠損や失敗を呼び出し元に伝える](/guide/errors/) |
+| `value?` | [欠損や失敗を呼び出し元に伝える](../../guide/errors/) |
 | `requires x > 0` | 引数の条件を検査する |
 | `ensures result >= 0` | 戻り値の条件を検査する |
 | `assert condition` | 実行中に条件を検査する |
 
-[設計仕様書](https://github.com/ks250206/shiki-lang/blob/main/SPECIFICATION.md) には将来の機能も含まれます。利用可能な機能は [CLI](/reference/cli/) の `shiki doctor` で確認してください。
+[設計仕様書](https://github.com/ks250206/shiki-lang/blob/main/SPECIFICATION.md) には将来の機能も含まれます。利用可能な機能は [CLI](../../reference/cli/) の `shiki doctor` で確認してください。

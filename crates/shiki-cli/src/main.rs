@@ -1,3 +1,8 @@
+mod fmt;
+#[cfg(not(target_family = "wasm"))]
+mod lsp;
+#[cfg(not(target_family = "wasm"))]
+mod repl;
 use serde_json::json;
 use shiki_syntax::{Diagnostic, Fallible, Span};
 use std::{
@@ -30,6 +35,13 @@ impl Project {
             }],
         }
     }
+    fn module_file(&self, package: usize, module: &str) -> PathBuf {
+        self.packages[package]
+            .src
+            .join(module.replace('.', "/"))
+            .with_extension("shiki")
+    }
+
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
         match self.packages[from].deps.get(prefix) {
@@ -44,12 +56,18 @@ const HELP: &str = "Usage: shiki <check|run|test> [file.shiki|directory] [--form
        shiki init [directory] [--lib]
        shiki add <alias> --path <directory>
        shiki remove <alias>
+       shiki fmt [--check|--stdout] [file.shiki|directory|-]
+       shiki lsp
+       shiki repl
        shiki doctor [--format json]
        shiki --version";
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "fmt") {
+        return fmt::command(&args.skip(1).collect::<Vec<_>>());
+    }
     let mut positional = vec![];
     let mut json = false;
     while let Some(arg) = args.next() {
@@ -65,10 +83,20 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             #[cfg(not(target_family = "wasm"))]
+            "--stdio" if positional == ["lsp"] => continue,
+            #[cfg(not(target_family = "wasm"))]
             "--lib" | "--path" => positional.push(arg),
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),
         }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if positional == ["lsp"] {
+        return lsp::serve();
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if positional == ["repl"] {
+        return repl::run();
     }
     if positional == ["doctor"] {
         if json {
@@ -141,6 +169,14 @@ fn package_error(e: package::Error, json: bool) -> ExitCode {
     )
 }
 
+fn line_column(source: &str, start: usize) -> (usize, usize) {
+    let prefix = &source[..start];
+    (
+        prefix.bytes().filter(|b| *b == b'\n').count() + 1,
+        prefix.rsplit('\n').next().unwrap().chars().count() + 1,
+    )
+}
+
 fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
     if json {
         eprintln!(
@@ -152,10 +188,7 @@ fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
             })
         );
     } else {
-        let prefix = &source[..d.span.start];
-        let line =
-            prefix.lines().count() + usize::from(prefix.is_empty() || prefix.ends_with('\n'));
-        let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+        let (line, column) = line_column(source, d.span.start);
         eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
     }
     ExitCode::FAILURE
@@ -178,10 +211,7 @@ fn execute(
         &source,
         |from, name| project.resolve(from, name),
         |package, module, id| {
-            let path = project.packages[package]
-                .src
-                .join(module.replace('.', "/"))
-                .with_extension("shiki");
+            let path = project.module_file(package, module);
             let content = fs::read_to_string(&path)?;
             debug_assert_eq!(id, sources.len());
             sources.push((path.display().to_string(), content.clone()));

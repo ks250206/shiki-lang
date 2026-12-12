@@ -36,3 +36,14 @@ test('bounded input and output', async () => {
   await assert.rejects(execute(module, {[main]: ' '.repeat(65537)}, 'check'), /64 KiB/)
   await assert.rejects(execute(module, {[main]: 'fn main() effects { Console } { while true { println("0123456789") } }'}, 'run'), /64 KiB/)
 })
+
+test('format only the selected file, even if the entry point has a syntax error', async () => {
+  const files = {[main]: 'fn main(', [geometry]: 'fn double(n:Int)->Int{n*2}'}
+  assert.deepEqual(await execute(module, files, 'fmt', geometry), {
+    code: 0, stdout: 'fn double(n: Int) -> Int { n * 2 }\n', stderr: '',
+  })
+  const failure = await execute(module, files, 'fmt')
+  assert.equal(failure.code, 1)
+  assert.equal(failure.stdout, '')
+  assert.match(failure.stderr, /main\.shiki:1:.*SHK-P001/)
+})

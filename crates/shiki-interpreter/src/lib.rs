@@ -7,3 +7,4 @@ mod types;
 pub use check::{Checked, check};
 pub use types::Ty;
 mod value;
+pub use eval::Session;

@@ -5,7 +5,7 @@ pub fn parse(source: &str) -> Fallible<Program> {
     parse_file(source, 0)
 }
 
-pub(crate) fn parse_file(source: &str, file: usize) -> Fallible<Program> {
+pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
     let mut tokens = lex(source).map_err(|mut d| {
         d.span.file = file;
         d

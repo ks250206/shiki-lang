@@ -286,6 +286,17 @@ impl Vm<'_> {
 
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>, env: &mut Env) -> Eval {
         env.push(Scope::new());
+        self.statements(stmts, env)?;
+        let value = if let Some(t) = tail {
+            self.expr(t, env)?
+        } else {
+            UNIT
+        };
+        env.pop();
+        Ok(value)
+    }
+
+    fn statements(&mut self, stmts: &[Statement], env: &mut Env) -> Result<(), Exit> {
         for stmt in stmts {
             match stmt {
                 Statement::Let { name, value, .. } => {
@@ -338,13 +349,7 @@ impl Vm<'_> {
                 }
             }
         }
-        let value = if let Some(t) = tail {
-            self.expr(t, env)?
-        } else {
-            UNIT
-        };
-        env.pop();
-        Ok(value)
+        Ok(())
     }
 
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
@@ -558,5 +563,108 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut Scope) -> bool {
                     .all(|(p, v)| matches_pattern(p, v, scope))
         }
         _ => false,
+    }
+}
+
+/// One lexical scope across submissions. Each input keeps its own source ID
+/// so that closure capture sites remain stable when more code is appended.
+#[derive(Default)]
+pub struct Session {
+    inputs: Vec<String>,
+    scope: Scope,
+}
+
+impl Session {
+    pub fn submit(
+        &mut self,
+        input: &str,
+        type_only: bool,
+        out: &mut dyn Write,
+    ) -> Fallible<Option<String>> {
+        let mut program = parse("fn session() effects { Console } {}")?;
+        program.functions[0].name.text = "@session".into();
+        let mut statements = vec![];
+        let mut start = 0;
+        let mut tail_span = None;
+        for (index, text) in self
+            .inputs
+            .iter()
+            .map(String::as_str)
+            .chain([input])
+            .enumerate()
+        {
+            let id = index + 1;
+            start = statements.len();
+            tail_span = None;
+            if let Ok(items) = parse_file(text, id) {
+                if items.module.is_some() || !items.imports.is_empty() {
+                    return Err(Diagnostic::new(
+                        "SHK-I002",
+                        Span::default(),
+                        "module loading is unavailable in the REPL",
+                    ));
+                }
+                program.functions.extend(items.functions);
+                program.structs.extend(items.structs);
+                program.enums.extend(items.enums);
+                program.impls.extend(items.impls);
+                program.traits.extend(items.traits);
+                continue;
+            }
+            let mut wrapper = parse_file(&format!("fn session() {{\n{text}\n}}"), id)?;
+            let ExprKind::Block(body, tail) = wrapper.functions.remove(0).body.kind else {
+                unreachable!()
+            };
+            statements.extend(body);
+            if let Some(expr) = tail {
+                tail_span = Some(expr.span);
+                statements.push(Statement::Discard(*expr));
+            }
+        }
+        program.functions[0].body.kind = ExprKind::Block(statements, None);
+        let checked = crate::check::check_with_layout(&program, crate::types::ModuleLayout::Repl)?;
+        if type_only {
+            let ty = tail_span.and_then(|s| checked.type_at(s)).ok_or_else(|| {
+                Diagnostic::new("SHK-P001", Span::default(), ":type expects an expression")
+            })?;
+            return Ok(Some(ty.to_string()));
+        }
+        let ExprKind::Block(stmts, _) = &program.functions[0].body.kind else {
+            unreachable!()
+        };
+        let mut env = vec![self.scope.clone()];
+        let mut vm = Vm {
+            globals: &checked.globals,
+            captures: &checked.captures,
+            out,
+            depth: 0,
+        };
+        let eval = (|| -> Eval {
+            let new = &stmts[start..];
+            if let (Some(_), Some((Statement::Discard(last), rest))) = (tail_span, new.split_last())
+            {
+                vm.statements(rest, &mut env)?;
+                vm.expr(last, &mut env)
+            } else {
+                vm.statements(new, &mut env)?;
+                Ok(UNIT)
+            }
+        })();
+        let result = match eval {
+            Ok(v) => v,
+            Err(Exit::Trap(d)) => return Err(d),
+            Err(Exit::Return(_)) => {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    Span::default(),
+                    "return outside a function",
+                ));
+            }
+        };
+        // Commit bindings only after all the new statements succeed. Never
+        // execute earlier statements again, even when a new definition arrives.
+        self.scope = env.remove(0);
+        self.inputs.push(input.to_owned());
+        Ok((result != UNIT).then(|| result.to_string()))
     }
 }

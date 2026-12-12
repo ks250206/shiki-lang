@@ -1,0 +1,113 @@
+use shiki_syntax::format_source;
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+fn files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.is_symlink() {
+        return Err(io::Error::other("cannot format a symlink"));
+    }
+    if path.is_file() {
+        if path.extension().is_none_or(|e| e != "shiki") {
+            return Err(io::Error::other("expected a .shiki file"));
+        }
+        out.push(path.to_owned());
+    } else {
+        for child in fs::read_dir(path)? {
+            let child = child?;
+            let name = child.file_name();
+            let path = child.path();
+            let kind = child.file_type()?;
+            if (kind.is_dir()
+                && !name.to_string_lossy().starts_with('.')
+                && name != "target"
+                && name != "node_modules")
+                || (kind.is_file() && path.extension().is_some_and(|e| e == "shiki"))
+            {
+                files(&path, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run(args: &[&str]) -> Result<bool, String> {
+    let check = args.contains(&"--check");
+    let stdout = args.contains(&"--stdout") || args.contains(&"-");
+    let mut paths = vec![];
+    for &arg in args {
+        match arg {
+            "--check" | "--stdout" => continue,
+            "-" => paths.push(PathBuf::from("-")),
+            _ => files(Path::new(arg), &mut paths).map_err(|e| format!("{arg}: {e}"))?,
+        }
+    }
+    if paths.is_empty() {
+        #[cfg(not(target_family = "wasm"))]
+        if args.iter().all(|a| a.starts_with("--")) {
+            let project = crate::package::open(None).map_err(|e| e.message)?;
+            files(&project.packages[0].src, &mut paths).map_err(|e| e.to_string())?;
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    if paths.is_empty() || (stdout && paths.len() != 1) {
+        return Err("expected Shiki sources (one file for stdout)".into());
+    }
+    // Parse every file first. An error in one file leaves the entire batch intact.
+    let mut changes = vec![];
+    for path in paths {
+        let mut source = String::new();
+        if path == Path::new("-") {
+            io::stdin()
+                .read_to_string(&mut source)
+                .map_err(|e| e.to_string())?;
+        } else {
+            source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let output = format_source(&source).map_err(|e| {
+            let (line, col) = crate::line_column(&source, e.span.start);
+            format!(
+                "{}:{line}:{col}: error[{}]: {}",
+                path.display(),
+                e.code,
+                e.message
+            )
+        })?;
+        if stdout && !check {
+            print!("{output}");
+        } else if source != output {
+            changes.push((path, output));
+        }
+    }
+    let clean = changes.is_empty();
+    for (path, output) in changes {
+        if check {
+            eprintln!("would format {}", path.display());
+        } else {
+            fs::write(&path, output).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(!check || clean)
+}
+
+pub fn command(args: &[String]) -> ExitCode {
+    if args
+        .iter()
+        .any(|a| a.starts_with('-') && !matches!(a.as_str(), "-" | "--stdout" | "--check"))
+        || args.iter().any(|a| a == "--stdout") && args.iter().any(|a| a == "--check")
+    {
+        return super::usage();
+    }
+    match run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

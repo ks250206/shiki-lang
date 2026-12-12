@@ -1,0 +1,167 @@
+use std::{
+    env, fs,
+    io::Write,
+    process::{Command, Output, Stdio},
+};
+
+fn pipe(args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn formatting_comments_and_literals_is_idempotent() {
+    let cases = [
+        (
+            "fn main(){let n=-2;println(n+3)}",
+            "fn main() {\n  let n = -2;\n  println(n + 3)\n}\n",
+        ),
+        (
+            "// 見出し\r\nfn f(  ) ->String{ \" a   b \" } // end",
+            "// 見出し\nfn f() -> String { \" a   b \" } // end\n",
+        ),
+        (
+            "fn f(a:Int)->Int{a*-1/* keep /*nested*/ */}",
+            "fn f(a: Int) -> Int { a * -1 /* keep /*nested*/ */ }\n",
+        ),
+        (
+            "fn f(){\nlet xs=[1,2]\nassert xs[1]==2\n}",
+            "fn f() {\n  let xs = [1, 2]\n  assert xs[1] == 2\n}\n",
+        ),
+    ];
+    for (src, expected) in cases {
+        let first = pipe(&["fmt", "-"], src);
+        assert!(first.status.success(), "{:?}", first.stderr);
+        assert_eq!(String::from_utf8(first.stdout).unwrap(), expected);
+        assert_eq!(shiki_syntax::format_source(expected).unwrap(), expected);
+    }
+}
+
+#[test]
+fn directory_check_and_parse_failure_leave_files_alone() {
+    let root = env::temp_dir().join(format!("shiki-fmt-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let a = root.join("a.shiki");
+    let b = root.join("b.shiki");
+    fs::write(&a, "fn a(){}").unwrap();
+    fs::write(&b, "fn (").unwrap();
+    let path = root.to_str().unwrap();
+    assert_eq!(pipe(&["fmt", path], "").status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&a).unwrap(), "fn a(){}");
+    fs::write(&b, "fn b(){}").unwrap();
+    assert_eq!(pipe(&["fmt", "--check", path], "").status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&a).unwrap(), "fn a(){}");
+    assert!(pipe(&["fmt", path], "").status.success());
+    assert!(pipe(&["fmt", "--check", path], "").status.success());
+    assert_eq!(fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn repl_preserves_bindings_but_does_not_replay_effects() {
+    let result = pipe(
+        &["repl"],
+        r#"
+println("once")
+let mut total = 1
+for i in 1..=3 {
+  total += i
+}
+:type total
+fn make(n: Int) -> fn(Int) -> Int { fn(x: Int) { n + x } }
+let f=make(total)
+f(2)
+:type println(99)
+:reset
+let total = "new"
+total
+:quit
+"#,
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        "once\nInt\n9\nUnit\nnew\n"
+    );
+}
+
+#[test]
+fn repl_continues_after_errors_and_rolls_back_mutations() {
+    let result = pipe(
+        &["repl"],
+        "let mut x=2\nx=true\nx=3;assert false\nx\n:reset\nx\n1+2\n",
+    );
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, b"2\n3\n");
+    let errors = String::from_utf8(result.stderr).unwrap();
+    for code in ["SHK-T001", "SHK-R003", "SHK-N001"] {
+        assert!(errors.contains(code), "{errors}");
+    }
+}
+
+#[test]
+fn formatted_samples_keep_behavior() {
+    for file in fs::read_dir(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/conformance"
+    ))
+    .unwrap()
+    {
+        let path = file.unwrap().path();
+        if path.extension().unwrap() != "shiki" {
+            continue;
+        }
+        let source = fs::read_to_string(&path).unwrap();
+        let formatted = shiki_syntax::format_source(&source).unwrap();
+        assert_eq!(shiki_syntax::format_source(&formatted).unwrap(), formatted);
+        let mut output = vec![];
+        let program = shiki_syntax::parse(&formatted).unwrap();
+        shiki_interpreter::check(&program)
+            .unwrap()
+            .run(&mut output)
+            .unwrap();
+        assert_eq!(output, fs::read(path.with_extension("stdout")).unwrap());
+    }
+}
+
+#[test]
+fn repl_inputs_share_one_module_but_keep_distinct_capture_sites() {
+    let result = pipe(
+        &["repl"],
+        r#"
+struct Point { x: Int }
+let p = Point { x: 21 }
+impl Point { fn twice(self: Self) -> Int { self.x * 2 } }
+p.twice()
+:type p.x
+let a = 1
+let b = 2
+let f = fn(x: Int) { a + x }
+let g = fn(x: Int) { b + x }
+f(0) + g(0)
+:reset
+impl Point { fn twice(self: Self) -> Int { self.x * 2 } }
+:quit
+"#,
+    );
+    assert_eq!(result.stdout, b"42\nInt\n3\n");
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(errors.lines().count(), 1, "{errors}");
+    assert!(errors.contains("SHK-T007"), "{errors}");
+}

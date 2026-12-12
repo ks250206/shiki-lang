@@ -4,3 +4,8 @@
 /docs/dist/
 /docs/.astro/
 /docs/public/shiki.wasm
+/editors/vscode/node_modules/
+/editors/vscode/dist/
+/editors/vscode/*.vsix
+/editors/vscode/.vscode-test/
+/editors/vscode/LICENSE

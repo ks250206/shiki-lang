@@ -428,7 +428,7 @@ Type State で許可される操作順序を型で記述。状態を変更する
 
 ### 8.1 数値計算
 
-整数意味論は §5.3。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
+整数意味論は `5.3。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
 
 ### 8.2 物理量・単位
 
@@ -603,6 +603,8 @@ shiki-lang/
 
 ### 11.1 CLI
 
+v0.2 開発版の [開発ツール](specification/0005-developer-tools.md) は `shiki fmt`、`shiki repl`、`shiki lsp` と VS Code 拡張を提供する。LSP は診断、型表示、補完、定義への移動、文書整形に対応する。以下の表には将来のコマンドも含む。
+
 | コマンド | 役割 |
 | --- | --- |
 | shiki new / init | project scaffolding |
@@ -645,11 +647,11 @@ AI が証明候補を生成しても proof kernel/solver で検査。エージ�
 
 ### 11.3 Notebook / Playground
 
-v0.2 開発版では [Starlight ガイドの Playground](docs/src/content/docs/playground.mdx) でブラウザ内の検査と実行を提供する。Rust 製 CLI を Wasm にコンパイルし、入力された Shiki プログラムをインタプリタで評価する。Shiki からの Wasm コード生成は後続の課題とする。
+v0.2 開発版では [Starlight ガイドの Playground](docs/src/content/docs/playground.mdx) でブラウザ内の整形・検査・実行を提供する。Rust 製 CLI を Wasm にコンパイルし、入力された Shiki プログラムをインタプリタで評価する。Shiki からの Wasm コード生成は後続の課題とする。
 
 marimo 風リアクティブ notebook と Lean InfoView 風の proof panel。セルは宣言・式・markdown・可視化を表現し、静的に read/write symbol dependency DAG を構築。セルの変更で依存するセルのみ invalidate/recompute。循環依存・重複定義は診断。純粋なセルは入力・コード・環境 fingerprint によるキャッシュを許容。Effect のあるセルは自動再実行を既定禁止し、明示実行・承認・キャンセル、トランザクションや idempotency の情報を表示。出力に型・単位・shape・証明状態・反例を付与。Notebook は plain-text diff 可能なソース＋セル metadata（具体フォーマット TBD）を canonical とし、計算結果は別キャッシュ。秘密情報を保存しない。Notebook と通常プロジェクトの間で関数・型を共有。
 
-Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を動かすことを目標とする。無限ループ・大量メモリ・外部通信を制限。エディタとコンパイラは同じバージョン。LSP/solver のブラウザ制約は UI に明記する。GitHub Pages 等で配布可能な静的構成を優先（公開設定・UI 技術スタックは未決定）。
+Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を動かすことを目標とする。無限ループ・大量メモリ・外部通信を制限。エディタとコンパイラは同じバージョン。LSP/solver のブラウザ制約は UI に明記する。公式ガイドは Astro Starlight で静的に生成し、GitHub Actions から GitHub Pages に公開する。
 
 ## 12. パッケージと配布
 

@@ -7,18 +7,49 @@ pub struct Checked<'a> {
     pub(crate) captures: HashMap<Span, HashSet<String>>,
     pub(crate) program: &'a Program,
     types: BTreeMap<Span, Ty>,
+    definitions: HashMap<Span, Span>,
 }
 
 impl Checked<'_> {
+    /// Find the tightest typed expression or resolved reference at a UTF-8 byte position.
+    pub fn symbol_at(
+        &self,
+        file: usize,
+        offset: usize,
+    ) -> Option<(Span, Option<Span>, Option<&Ty>)> {
+        let contains = |s: &&Span| s.file == file && s.start <= offset && offset < s.end;
+        let reference = self
+            .definitions
+            .keys()
+            .filter(contains)
+            .min_by_key(|s| s.end - s.start);
+        let expr = self
+            .types
+            .keys()
+            .filter(contains)
+            .min_by_key(|s| s.end - s.start);
+        let span = *reference.or(expr)?;
+        let definition = self.definitions.get(&span).copied();
+        let ty = definition
+            .and_then(|d| self.type_at(d))
+            .or_else(|| expr.and_then(|s| self.type_at(*s)));
+        Some((span, definition, ty))
+    }
+
     pub fn type_at(&self, span: Span) -> Option<&Ty> {
         self.types.get(&span)
     }
 }
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {
-    let globals = Globals::collect(program)?;
+    check_with_layout(program, ModuleLayout::ByFile)
+}
+
+pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fallible<Checked<'_>> {
+    let globals = Globals::collect(program, layout)?;
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
+    let mut definitions = HashMap::new();
     let functions = program
         .functions
         .iter()
@@ -30,7 +61,13 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
     });
     for sig in functions.chain(methods) {
         let f = sig.function;
+        types.insert(
+            f.name.span,
+            Ty::Function(sig.params.clone(), Box::new(sig.result.clone())),
+        );
+        definitions.insert(f.name.span, f.name.span);
         let mut checker = Checker {
+            definitions: &mut definitions,
             globals: &globals,
             result: sig.result.clone(),
             generics: &f.generics,
@@ -56,7 +93,7 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
             .locals
             .last_mut()
             .unwrap()
-            .insert("result".into(), (sig.result.clone(), false));
+            .insert("result".into(), (sig.result.clone(), false, f.name.span));
         for post in &f.ensures {
             checker.expect(post, &Ty::Bool)?;
         }
@@ -111,6 +148,7 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
         program,
         captures,
         types,
+        definitions,
     })
 }
 
@@ -125,7 +163,8 @@ struct Checker<'a> {
     keys: Vec<(Span, Ty)>,
     console: bool,
     contract: bool,
-    locals: Vec<HashMap<String, (Ty, bool)>>,
+    definitions: &'a mut HashMap<Span, Span>,
+    locals: Vec<HashMap<String, (Ty, bool, Span)>>,
     inf: Inference,
     types: BTreeMap<Span, Ty>,
 }
@@ -155,14 +194,16 @@ fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
 impl Checker<'_> {
     fn bind(&mut self, name: &Name, ty: Ty, mutable: bool) {
         if name.text != "_" {
+            self.types.insert(name.span, ty.clone());
+            self.definitions.insert(name.span, name.span);
             self.locals
                 .last_mut()
                 .unwrap()
-                .insert(name.text.clone(), (ty, mutable));
+                .insert(name.text.clone(), (ty, mutable, name.span));
         }
     }
     fn lookup(&mut self, name: &Name) -> Fallible<Option<(Ty, bool)>> {
-        let Some((level, (ty, mutable))) = self
+        let Some((level, (ty, mutable, decl))) = self
             .locals
             .iter()
             .enumerate()
@@ -171,6 +212,9 @@ impl Checker<'_> {
         else {
             return Ok(None);
         };
+        if name.text != "result" || !self.contract {
+            self.definitions.insert(name.span, *decl);
+        }
         // Forward a free variable through every intervening closure.
         for &(span, base) in &self.closures {
             if level < base {
@@ -301,6 +345,7 @@ impl Checker<'_> {
             });
         }
         let ty = if let Some(sig) = sig {
+            self.definitions.insert(name.span, sig.function.name.span);
             sig.instantiate(&mut self.inf, name.span)
         } else {
             let (result, params) = self.globals.constructor(name, &mut self.inf)?;
@@ -344,13 +389,14 @@ impl Checker<'_> {
                     .get(record)
                     .and_then(|m| m.get(&name.text))
                 {
-                    if !sig.exported && sig.function.name.span.file != name.span.file {
+                    if !sig.exported && !self.globals.owns(record, name.span) {
                         return Err(Diagnostic::new(
                             "SHK-N004",
                             name.span,
                             format!("method '{}' is private", name.text),
                         ));
                     }
+                    self.definitions.insert(name.span, sig.function.name.span);
                     Some((sig.method_type(), sig.function.console))
                 } else {
                     None
@@ -508,6 +554,7 @@ impl Checker<'_> {
                             "expected a pure function, found a Console function",
                         ));
                     }
+                    self.definitions.insert(n.span, sig.function.name.span);
                     sig.instantiate(&mut self.inf, n.span)
                 }
                 Some((ty, _)) => self.inf.resolve(&ty),
