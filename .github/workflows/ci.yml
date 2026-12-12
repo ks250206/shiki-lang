@@ -22,6 +22,7 @@ jobs:
         with:
           fetch-depth: 2
       - run: python3 -B scripts/test_ci_scope.py
+      - run: python3 scripts/update_readme.py && git diff --exit-code README.md README.ja.md
       - id: scope
         run: python3 scripts/ci_scope.py >> "$GITHUB_OUTPUT"
 
@@ -63,7 +64,6 @@ jobs:
       - run: cargo +stable run --locked -- prove examples/neutrality.shiki
       - run: cargo +stable test --locked --test backends --test distribution -- --ignored
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
-      - run: python3 scripts/update_readme.py && git diff --exit-code README.md
 
   audit:
     runs-on: ubuntu-latest

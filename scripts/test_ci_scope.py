@@ -5,7 +5,7 @@ from ci_scope import docs_only
 
 class Scope(unittest.TestCase):
     def test_allowlist(self):
-        guide = [b"README.md", b"docs/src/content/docs/guide/eis.mdx"]
+        guide = [b"README.md", b"README.ja.md", b"docs/src/content/docs/guide/eis.mdx"]
         self.assertTrue(docs_only("pull_request", guide))
         for event in ["push", "workflow_dispatch", None]:
             self.assertFalse(docs_only(event, guide))
