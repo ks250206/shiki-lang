@@ -1,0 +1,200 @@
+module std.ml
+
+pub struct Split {
+  pub train: Array[Int],
+  pub test: Array[Int],
+}
+
+fn shuffle(n: Int, seed: Int) -> Result[Array[Int], String] {
+  if n < 2 || n > 65536 || seed < 1 || seed >= 2147483647 {
+    return Err("invalid dataset length or seed")
+  }
+  let mut indices = (0..<n).map(fn(i: Int) { i }).collect()
+  let mut s = seed
+  for i in 0..<(n - 1) {
+    s = (s * 48271) % 2147483647
+    let j = i + s % (n - i)
+    let tmp = indices[i]
+    indices[i] = indices[j]
+    indices[j] = tmp
+  }
+  Ok(indices)
+}
+
+fn partition(order: Array[Int], start: Int, end: Int) -> Split {
+  let mut train: Array[Int] = []
+  let mut test: Array[Int] = []
+  for i in 0..<order.len() {
+    if i >= start && i < end { test = test.push(order[i]) } else { train = train.push(order[i]) }
+  }
+  Split { train: train, test: test }
+}
+
+pub fn split(n: Int, test_size: Int, seed: Int) -> Result[Split, String] {
+  if test_size <= 0 || test_size >= n {
+    return Err("empty partition")
+  }
+  Ok(partition(shuffle(n, seed)?, 0, test_size))
+}
+
+pub fn fold(n: Int, k: Int, index: Int, seed: Int) -> Result[Split, String] {
+  if k < 2 || k > n || index < 0 || index >= k {
+    return Err("invalid fold")
+  }
+  let order = shuffle(n, seed)?
+  Ok(partition(order, n * index / k, n * (index + 1) / k))
+}
+
+pub fn select(values: Array[F64], indices: Array[Int]) -> Result[Array[F64], String] {
+  let mut out: Array[F64] = []
+  for i in indices {
+    if i < 0 || i >= values.len() {
+      return Err("invalid sample index")
+    }
+    out = out.push(values[i])
+  }
+  Ok(out)
+}
+
+pub struct Scaler {
+  pub mean: F64,
+  pub scale: F64,
+}
+
+pub fn scaler(x: Array[F64]) -> Result[Scaler, String] {
+  if x.len() < 2 {
+    return Err("expected at least two samples")
+  }
+  let mut mean = 0.0
+  let mut m2 = 0.0
+  for i in 0..<x.len() {
+    let d = x[i] - mean
+    mean += d / (i + 1).to_f64()
+    m2 += d * (x[i] - mean)
+  }
+  let scale = (m2 / x.len().to_f64()).sqrt()
+  if !scale.is_finite() || scale <= 0.0 {
+    return Err("invalid or constant feature")
+  }
+  Ok(Scaler { mean: mean, scale: scale })
+}
+
+pub fn transform(s: Scaler, x: F64) -> F64 {
+  (x - s.mean) / s.scale
+}
+
+pub struct Model {
+  pub scaler: Scaler,
+  pub slope: F64,
+  pub intercept: F64,
+}
+
+pub fn predict(m: Model, x: F64) -> F64 {
+  transform(m.scaler, x) * m.slope + m.intercept
+}
+
+pub fn linear(x: Array[F64], y: Array[F64]) -> Result[Model, String] {
+  if x.len() != y.len() {
+    return Err("sample count mismatch")
+  }
+  let s = scaler(x)?
+  let mut slope = 0.0
+  let mut bias = 0.0
+  for i in 0..<x.len() {
+    slope += transform(s, x[i]) * y[i]
+    bias += y[i]
+  }
+  if !slope.is_finite() || !bias.is_finite() {
+    return Err("non-finite regression")
+  }
+  let n = x.len().to_f64()
+  Ok(Model { scaler: s, slope: slope / n, intercept: bias / n })
+}
+
+pub fn probability(m: Model, x: F64) -> F64 {
+  let z = predict(m, x)
+  if z >= 0.0 { 1.0 / (1.0 + (-z).exp()) } else { z.exp() / (1.0 + z.exp()) }
+}
+
+fn binary(y: F64) -> Bool {
+  y == 0.0 || y == 1.0
+}
+
+pub fn logistic(x: Array[F64], y: Array[F64], rate: F64, steps: Int) -> Result[Model, String] {
+  if x.len() != y.len() || !rate.is_finite() || rate <= 0.0 || steps < 1 || steps > 10000 {
+    return Err("invalid logistic parameters")
+  }
+  let s = scaler(x)?
+  for label in y {
+    if !binary(label) {
+      return Err("expected binary labels")
+    }
+  }
+  let z = x.iter().map(fn(v: F64) { transform(s, v) }).collect()
+  let loss = fn(p: Array[F64]) {
+    let mut total = 0.0
+    for i in 0..<y.len() {
+      let t = p[0] * z[i] + p[1]
+      let softplus = if t > 0.0 { t + (1.0 + (-t).exp()).ln() } else { (1.0 + t.exp()).ln() }
+      total += softplus - y[i] * t
+    }
+    total / y.len().to_f64()
+  }
+  let mut p = [0.0, 0.0]
+  for i in 0..<steps {
+    let g = p.grad(loss)?
+    p = [p[0] - rate * g[0], p[1] - rate * g[1]]
+  }
+  if !p[0].is_finite() || !p[1].is_finite() {
+    return Err("non-finite model")
+  }
+  Ok(Model { scaler: s, slope: p[0], intercept: p[1] })
+}
+
+pub struct Scores {
+  pub accuracy: F64,
+  pub precision: F64,
+  pub recall: F64,
+  pub f1: F64,
+}
+
+fn ratio(a: F64, b: F64) -> F64 {
+  if b == 0.0 { 0.0 } else { a / b }
+}
+
+pub fn scores(y: Array[F64], predicted: Array[F64]) -> Result[Scores, String] {
+  if y.len() != predicted.len() || y.len() == 0 {
+    return Err("invalid label lengths")
+  }
+  let mut tp = 0.0
+  let mut fp = 0.0
+  let mut tn = 0.0
+  let mut missed = 0.0
+  for i in 0..<y.len() {
+    if !binary(y[i]) || !binary(predicted[i]) {
+      return Err("expected binary labels")
+    }
+    if y[i] == 1.0 {
+      if predicted[i] == 1.0 { tp += 1.0 } else { missed += 1.0 }
+    } else {
+      if predicted[i] == 1.0 { fp += 1.0 } else { tn += 1.0 }
+    }
+  }
+  Ok(Scores { accuracy: (tp + tn) / y.len().to_f64(), precision: ratio(tp, tp + fp), recall: ratio(tp, tp + missed), f1: ratio(2.0 * tp, 2.0 * tp + fp + missed) })
+}
+
+pub fn cross_validate(x: Array[F64], y: Array[F64], k: Int, seed: Int, rate: F64, steps: Int) -> Result[Scores, String] {
+  if x.len() != y.len() || k < 2 || k > x.len() {
+    return Err("invalid cross-validation inputs")
+  }
+  let order = shuffle(x.len(), seed)?
+  let mut predictions = (0..<y.len()).map(fn(i: Int) { 0.0 }).collect()
+  for i in 0..<k {
+    let part = partition(order, x.len() * i / k, x.len() * (i + 1) / k)
+    let model = logistic(select(x, part.train)?, select(y, part.train)?, rate, steps)?
+    for j in part.test {
+      predictions[j] = if probability(model, x[j]) >= 0.5 { 1.0 } else { 0.0 }
+    }
+  }
+  scores(y, predictions)
+}

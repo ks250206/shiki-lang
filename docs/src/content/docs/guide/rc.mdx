@@ -5,7 +5,7 @@ description: OS に合う Shiki の開発版を選び、SHA-256 を照合して�
 
 import Candidate from '../../../Candidate.astro'
 
-`1.12.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
+`1.13.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
 
 ## CLI を入手する
 
@@ -40,7 +40,7 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 1.12.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 1.13.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)
@@ -65,6 +65,12 @@ None
 [自動微分で抵抗を推定する例](../autodiff/) は `./shiki run examples/autodiff/main.shiki` で動きます。
 
 [行列積の勾配を求める例](../tensor-grad/) は `./shiki run examples/tensor_grad.shiki` で動きます。
+
+[2 層のネットワークで XOR を学習する](../neural/) は `./shiki run examples/neural/main.shiki` で動きます。
+
+[補間・積分・最適化・微分方程式・疎行列](../numerics/) は `./shiki run examples/numerics.shiki` で動きます。
+
+[回帰と交差検証](../classification/) は `./shiki run examples/classification.shiki` で動きます。
 
 ## 自分のコードで確かめる
 

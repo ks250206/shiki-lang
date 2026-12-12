@@ -1,0 +1,26 @@
+module xor
+import std.nn as nn
+
+pub fn predict(p: Array[F64]) -> Tensor[F64, 4, 1] {
+  let x = Tensor[F64, 4, 2]([-1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0])
+  let w = Tensor[F64, 2, 2]([p[0], p[1], p[2], p[3]])
+  let h = x.matmul(w).add_bias(Tensor[F64, 2]([p[4], p[5]])).tanh()
+  h.matmul(Tensor[F64, 2, 1]([p[6], p[7]])).add_bias(Tensor[F64, 1]([p[8]]))
+}
+
+pub fn loss(p: Array[F64]) -> F64 {
+  let d = predict(p) - Tensor[F64, 4, 1]([-1.0, 1.0, 1.0, -1.0])
+  (d * d).mean()
+}
+
+pub fn train(seed: Int) -> Result[(F64, String), String] {
+  let u = nn.uniform(seed, 9)?
+  let p = u.iter().map(fn(x: F64) { x * 2.0 - 1.0 }).collect()
+  let mut state = nn.adam(p)
+  for epoch in 0..<100 {
+    let g = state.weights.grad(loss)?
+    state = nn.step(state, g, 0.08)?
+  }
+  let saved = nn.encode(state.weights, [2, 2, 1])?
+  Ok((loss(p), saved))
+}
