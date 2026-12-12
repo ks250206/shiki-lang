@@ -205,3 +205,134 @@ async fn main() effects { Async, Console, LLM, Network } {
     }
     worker.join().unwrap();
 }
+
+#[test]
+fn chat_tls_keeps_credentials_in_the_host_and_validates_the_checked_result() {
+    use std::{
+        io::{BufRead, Read, Write},
+        process::Command,
+        sync::Arc,
+        time::Duration,
+    };
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
+    const FIXTURE: &str = "SHIKI_TEST_SYNTHETIC_CHAT_CREDENTIAL";
+    if std::env::var(FIXTURE).as_deref() != Ok("fixture-only") {
+        // Isolate the synthetic credential without changing a threaded
+        // test runner's environment.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "chat_tls_keeps_credentials_in_the_host_and_validates_the_checked_result",
+            ])
+            .env(FIXTURE, "fixture-only")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut rules = json!({
+        "network":[addr],
+        "tls":[{"address":addr,"name":"localhost","ca_der":cert.cert.der().as_ref()}],
+        "ai":{"address":addr,"model":"fixture","tls_name":"localhost","api_key_env":FIXTURE}
+    });
+    let config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let src = r#"import std.image
+async fn ask() -> Result[Int,String] effects { Async, Network, LLM } {
+  let im=image.rgb(1,1,[255,0,0])?
+  await Ai.chat("read", [("user","before"),("assistant","ready")], "now", [image.png(im)?], 0.25, 17, ["END"])
+}
+async fn main() effects { Async, Network, LLM, Console } { println(await ask()) }"#;
+    let program = shiki_syntax::load(src, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let checked = check(&program).unwrap();
+    let run = |rules: serde_json::Value| {
+        let policy = serde_json::from_value(rules).unwrap();
+        let mut out = vec![];
+        checked.run_with(&mut out, &policy).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let worker = std::thread::spawn(move || {
+        let config = Arc::new(config);
+        for reply in [
+            completion(r#"{"value":42}"#),
+            completion(r#"{"value":"wrong"}"#),
+        ] {
+            let (tcp, _) = server.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut stream = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(config.clone()).unwrap(),
+                tcp,
+            );
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut len = None;
+            let mut authorized = false;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(": ") {
+                    if key.eq_ignore_ascii_case("authorization") {
+                        authorized = value == "Bearer fixture-only";
+                    }
+                    if key.eq_ignore_ascii_case("content-length") {
+                        len = Some(value.parse().unwrap());
+                    }
+                } else {
+                    assert_eq!(line, "POST /v1/chat/completions HTTP/1.1");
+                }
+            }
+            assert!(authorized);
+            let mut bytes = vec![0; len.unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(req["temperature"], 0.25);
+            assert_eq!(req["max_tokens"], 17);
+            assert_eq!(req["stop"], json!(["END"]));
+            assert_eq!(
+                req["messages"][0],
+                json!({"role":"system","content":"read"})
+            );
+            assert_eq!(
+                req["messages"][2],
+                json!({"role":"assistant","content":"ready"})
+            );
+            assert!(
+                req["messages"][3]["content"][1]["image_url"]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/png;base64,")
+            );
+            assert_eq!(req["response_format"]["json_schema"]["strict"], true);
+            assert!(!req.to_string().contains("fixture-only"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    assert_eq!(run(rules.clone()), "Ok(42)\n");
+    assert_eq!(
+        run(rules.clone()),
+        "Err(invalid AI output for requested type)\n"
+    );
+    worker.join().unwrap();
+    rules["ai"]["tls_name"] = serde_json::Value::Null;
+    assert_eq!(run(rules), "Err(permission denied: Ai.chat)\n");
+}

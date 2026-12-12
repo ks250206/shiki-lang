@@ -516,12 +516,8 @@ impl Policy {
         if matches!(name, "Ai.embed" | "Ai.rerank" | "Ai.tool") {
             return self.ai_request(name, a, schema).await;
         }
-        if matches!(name, "Ai.generate_int" | "Ai.generate") {
-            let ai = self.ai.as_ref().ok_or_else(denied)?;
-            if !ai.address.ip().is_loopback() || !self.network.contains(&ai.address) {
-                return Err(denied());
-            }
-            return ai.generate(text(&a[0]), schema, self.receive_limit.0).await;
+        if matches!(name, "Ai.generate_int" | "Ai.generate" | "Ai.chat") {
+            return self.generate(name, a, schema).await;
         }
         let addr = text(&a[0]).parse::<SocketAddr>()?;
         if !self.network.contains(&addr) {
@@ -595,7 +591,7 @@ async fn http(
     limit: usize,
 ) -> Result<String> {
     use http_body_util::{BodyExt, Limited};
-    let response = http_response(stream, addr, path, post, false).await?;
+    let response = http_response(stream, addr, path, post, false, None).await?;
     let bytes = Limited::new(response.into_body(), limit)
         .collect()
         .await
@@ -610,6 +606,7 @@ async fn http_response(
     path: &str,
     post: Option<String>,
     events: bool,
+    authorization: Option<hyper::header::HeaderValue>,
 ) -> Result<hyper::Response<hyper::body::Incoming>> {
     use http_body_util::Full;
     use hyper::{Request, body::Bytes, client::conn::http1};
@@ -621,6 +618,9 @@ async fn http_response(
     let mut req = Request::builder()
         .uri(path)
         .header("host", addr.to_string());
+    if let Some(value) = authorization {
+        req = req.header(hyper::header::AUTHORIZATION, value);
+    }
     if events {
         req = req.header("accept", "text/event-stream");
     }
@@ -721,30 +721,8 @@ fn apply(path: &Path, input: i64) -> Result<i64> {
 struct Ai {
     address: SocketAddr,
     model: String,
-}
-impl Ai {
-    async fn generate(&self, prompt: &str, schema: Option<&Shape>, limit: usize) -> Result<Value> {
-        // The provider is an explicitly configured local service. No environment keys,
-        // project files or tools are forwarded. Untrusted replies are data only.
-        let shape = schema.unwrap_or(&Shape::Int);
-        let request = serde_json::json!({
-            "model":self.model, "temperature":0, "max_tokens":if schema.is_some() { 1024 } else { 64 },
-            "messages":[{"role":"user","content":prompt}],
-            "response_format":{"type":"json_schema","json_schema":{
-                "name":if schema.is_some() { "shiki_answer" } else { "integer_answer" },"strict":true,
-                "schema":{"type":"object","properties":{"value":structured::json_schema(shape)},
-                          "required":["value"],"additionalProperties":false}
-            }}
-        });
-        let stream = TcpStream::connect(self.address).await?;
-        let response = http(
-            stream,
-            self.address,
-            "/v1/chat/completions",
-            Some(request.to_string()),
-            limit,
-        )
-        .await?;
-        structured::ai(&response, shape)
-    }
+    #[serde(default)]
+    tls_name: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
 }

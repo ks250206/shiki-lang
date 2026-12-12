@@ -113,6 +113,13 @@ fn unsupported(error: vc::Unsupported) -> Value {
 }
 
 fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
+    let timeout = || {
+        if q.smt.contains("(_ FloatingPoint 11 53)") {
+            json!({"status":"timeout","reason": format!("IEEE 754 verification exceeded {ms} ms. Increase --timeout-ms (for example --timeout-ms {}).",ms.saturating_mul(4))})
+        } else {
+            json!({"status":"timeout"})
+        }
+    };
     let start = Instant::now();
     let run = |s: &str| solve(s, start, Duration::from_millis(ms.into()));
     if let Some(pre) = &q.admissible {
@@ -123,7 +130,7 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
                     json!({"status":"inconsistent","reason":"no input satisfies the preconditions"}),
                 );
             }
-            None => return Ok(json!({"status":"timeout"})),
+            None => return Ok(timeout()),
             _ => {
                 return Ok(
                     json!({"status":"unknown","reason":"could not establish a legal input"}),
@@ -131,8 +138,25 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
             }
         }
     }
+    // Never use a relaxed model as a counterexample or as a witness that
+    // preconditions are satisfiable. Leave most of the deadline for Z3.
+    let budget = Duration::from_millis(ms.into());
+    if let Some(query) = q.interval_query()
+        && let Some(left) = budget.checked_sub(start.elapsed())
+        && left >= Duration::from_millis(50)
+        && solve(
+            &query,
+            start,
+            start.elapsed() + (left / 4).min(Duration::from_millis(500)),
+        )?
+        .as_deref()
+        .map(str::trim)
+            == Some("unsat")
+    {
+        return Ok(json!({"status":"proven","method":"ieee754-interval"}));
+    }
     let Some(output) = run(&q.smt)? else {
-        return Ok(json!({"status":"timeout"}));
+        return Ok(timeout());
     };
     match output.trim() {
         "unsat" => Ok(json!({"status":"proven"})),
@@ -145,7 +169,7 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
                 .collect::<Vec<_>>()
                 .join(" ");
             let Some(values) = run(&format!("{}(get-value ({}))\n", q.smt, names))? else {
-                return Ok(json!({"status":"timeout"}));
+                return Ok(timeout());
             };
             if !values.starts_with("sat\n") {
                 return Ok(json!({"status":"unknown","reason":"no model"}));

@@ -989,14 +989,31 @@ impl Checker<'_> {
                 self.codecs.push((n.span, pair, false));
                 ("Network", vec![Str, Str, input], data)
             }
-            "Ai.generate" | "Ai.tool" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {
+            "Ai.generate" | "Ai.chat" | "Ai.tool" | "Rpc.call" | "Sql.query"
+            | "Sql.transaction" => {
                 let data = self.inf.fresh();
                 let table = matches!(n.text.as_str(), "Sql.query" | "Sql.transaction");
                 self.codecs.push((n.span, data.clone(), table));
                 match n.text.as_str() {
-                    "Ai.generate" | "Ai.tool" => {
+                    "Ai.generate" | "Ai.chat" | "Ai.tool" => {
                         self.require("LLM", n.span)?;
-                        if n.text == "Ai.tool" {
+                        if n.text == "Ai.chat" {
+                            let messages =
+                                Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str])));
+                            (
+                                "Network",
+                                vec![
+                                    Str,
+                                    messages,
+                                    Str,
+                                    Ty::Array(Box::new(ints())),
+                                    Ty::F64,
+                                    Int,
+                                    Ty::Array(Box::new(Str)),
+                                ],
+                                data,
+                            )
+                        } else if n.text == "Ai.tool" {
                             self.tool_args.insert(n.span);
                             ("Network", vec![Str, Str], data)
                         } else {

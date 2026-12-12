@@ -1,5 +1,5 @@
-//! Independent loopback grants for each service. Only user-supplied text,
-//! the configured model and the requested format cross the boundary.
+//! Generation can use an explicitly granted TLS provider. Other services
+//! retain independent loopback grants.
 //! A tool reply is checked data. There is no host or guest function lookup.
 use super::{Error, LIMIT, Policy, Result, Shape, Value, array, http, int, structured, text};
 use serde::{
@@ -376,4 +376,155 @@ fn arguments(response: &str, name: &str, shape: &Shape, rules: Rules<'_>) -> Res
         }
     }
     Ok(result)
+}
+// Chat Completions uses the same checked JSON contract for text and images.
+fn generation_body(model: &str, a: &[Value], schema: Option<&Shape>) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let shape = schema.unwrap_or(&Shape::Int);
+    let mut messages = vec![];
+    let mut temperature = json!(0);
+    let mut max_tokens = if schema.is_some() { 1024 } else { 64 };
+    let mut stops = vec![];
+    if a.len() == 1 {
+        messages.push(json!({"role":"user","content":text(&a[0])}));
+    } else {
+        let system = text(&a[0]);
+        let history = array(&a[1]);
+        let prompt = input(&a[2])?;
+        let images = array(&a[3]);
+        let t = a[4].float().ok_or("invalid temperature")?;
+        max_tokens = a[5].integer();
+        if !(0.0..=2.0).contains(&t) || !(1..=65536).contains(&max_tokens) || array(&a[6]).len() > 4
+        {
+            return Err("invalid generation parameters".into());
+        }
+        temperature = json!(t);
+        for stop in array(&a[6]) {
+            if input(stop)?.len() > 256 {
+                return Err("stop sequence too long".into());
+            }
+            stops.push(text(stop));
+        }
+        if images.len() > 4 || history.len() > 128 || system.len() + prompt.len() > LIMIT {
+            return Err("chat input too large".into());
+        }
+        let mut remaining = LIMIT - system.len() - prompt.len();
+        if !system.is_empty() {
+            messages.push(json!({"role":"system","content":system}));
+        }
+        for message in history {
+            let Value::Variant(_, pair, _) = message else {
+                unreachable!()
+            };
+            let (role, content) = (text(&pair[0]), input(&pair[1])?);
+            if !matches!(role, "user" | "assistant") {
+                return Err("invalid chat history role".into());
+            }
+            remaining = remaining
+                .checked_sub(content.len())
+                .ok_or("chat input too large")?;
+            messages.push(json!({"role":role,"content":content}));
+        }
+        let content = if images.is_empty() {
+            json!(prompt)
+        } else {
+            let mut parts = vec![json!({"type":"text","text":prompt})];
+            for image in images {
+                let data = crate::standard::bytes(image)?;
+                remaining = remaining
+                    .checked_sub(data.len())
+                    .ok_or("chat input too large")?;
+                let mime = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    "image/png"
+                } else if data.starts_with(&[255, 216, 255]) {
+                    "image/jpeg"
+                } else {
+                    return Err("expected PNG or JPEG bytes".into());
+                };
+                let url = format!("data:{mime};base64,{}", STANDARD.encode(data));
+                parts.push(json!({"type":"image_url","image_url":{"url":url}}));
+            }
+            Json::Array(parts)
+        };
+        messages.push(json!({"role":"user","content":content}));
+    }
+    let mut body = json!({
+        "model":model, "temperature":temperature, "max_tokens":max_tokens, "messages":messages,
+        "response_format":{"type":"json_schema","json_schema":{
+            "name":if schema.is_some() { "shiki_answer" } else { "integer_answer" },"strict":true,
+            "schema":{"type":"object","properties":{"value":structured::json_schema(shape)},
+                      "required":["value"],"additionalProperties":false}
+        }}
+    });
+    if !stops.is_empty() {
+        body["stop"] = json!(stops);
+    }
+    request_body(body)
+}
+
+impl Policy {
+    pub(super) async fn generate(
+        &self,
+        op: &str,
+        a: &[Value],
+        schema: Option<&Shape>,
+    ) -> Result<Value> {
+        use http_body_util::{BodyExt, Limited};
+        use hyper::header::HeaderValue;
+        use zeroize::Zeroizing;
+        let ai = self
+            .ai
+            .as_ref()
+            .filter(|ai| self.network.contains(&ai.address))
+            .ok_or_else(|| denied(op))?;
+        let body = generation_body(&ai.model, a, schema)?;
+        let reply = if let Some(name) = &ai.tls_name {
+            // Complete validation of the policy-selected TLS peer first.
+            // The guest cannot choose a header, credential name or URL.
+            let stream = self.tls_connect(name, ai.address).await?;
+            let token = ai
+                .api_key_env
+                .as_ref()
+                .map(|var| {
+                    if var.is_empty() || var.contains(['=', '\0']) {
+                        return Err("invalid AI credential configuration");
+                    }
+                    let key =
+                        Zeroizing::new(std::env::var(var).map_err(|_| "missing AI credential")?);
+                    if key.is_empty()
+                        || key.len() > 4096
+                        || !key.bytes().all(|b| b.is_ascii_graphic())
+                    {
+                        return Err("invalid AI credential");
+                    }
+                    let value = Zeroizing::new(format!("Bearer {}", key.as_str()));
+                    let mut header = HeaderValue::from_bytes(value.as_bytes())
+                        .map_err(|_| "invalid AI credential")?;
+                    header.set_sensitive(true);
+                    Ok(header)
+                })
+                .transpose()?;
+            let authority = if ai.address.port() == 443 {
+                name.clone()
+            } else {
+                format!("{}:{}", name, ai.address.port())
+            };
+            let response = super::http_response(stream, authority, CHAT, Some(body), false, token)
+                .await
+                .map_err(|_| "AI HTTPS request failed")?;
+            let data = Limited::new(response.into_body(), self.receive_limit.0)
+                .collect()
+                .await
+                .map_err(|_| "invalid or oversized AI response")?
+                .to_bytes();
+            String::from_utf8(data.to_vec()).map_err(|_| "invalid AI response encoding")?
+        } else {
+            if ai.api_key_env.is_some() || !ai.address.ip().is_loopback() {
+                return Err(denied(op));
+            }
+            let stream = TcpStream::connect(ai.address).await?;
+            http(stream, ai.address, CHAT, Some(body), self.receive_limit.0).await?
+        };
+        structured::ai(&reply, schema.unwrap_or(&Shape::Int))
+    }
 }

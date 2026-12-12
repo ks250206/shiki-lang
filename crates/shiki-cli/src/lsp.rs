@@ -380,6 +380,7 @@ impl Server {
                 "F64" => &["PI", "E"],
                 "Ai" => &[
                     "multi_head",
+                    "chat",
                     "generate",
                     "generate_int",
                     "logits",

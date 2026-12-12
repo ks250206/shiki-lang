@@ -699,3 +699,21 @@ fn if_let_proves_as_match_and_unmodeled_constructs_report_byte_ranges() {
         );
     }
 }
+
+#[test]
+fn quotient_interval_requires_a_finite_positive_divisor_and_keeps_ieee_counterexamples() {
+    let soc = "fn soc(remaining:F64, nominal:F64)->F64\nrequires nominal.is_finite() && nominal>0.0 && remaining>=0.0 && remaining<=nominal\nensures result>=0.0 && result<=1.0\n{remaining/nominal}";
+    let row = |args: &[&str], src: &str| result(&run(src, args, false))["functions"][0].clone();
+    let good = row(&["prove"], soc);
+    assert_eq!(good["status"], "proven", "{good}");
+    assert_eq!(good["method"], "ieee754-interval");
+    let bad = row(
+        &["prove"],
+        "fn bad(x:F64)->F64\nrequires x>0.0 && !x.is_finite()\nensures result>=0.0\n{x/x}",
+    );
+    assert_eq!(bad["status"], "disproven", "{bad}");
+    assert!(bad["counterexample"].is_object());
+    let short = row(&["prove", "--timeout-ms", "0"], soc);
+    assert_eq!(short["status"], "timeout");
+    assert!(short["reason"].as_str().unwrap().contains("--timeout-ms"));
+}
