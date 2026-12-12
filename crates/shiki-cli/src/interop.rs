@@ -10,6 +10,8 @@ use std::{
     path::Path,
     process::Command,
 };
+mod adt;
+use adt::*;
 mod csharp;
 mod native;
 mod wasm;
@@ -68,6 +70,7 @@ fn rust_type(t: &Ty) -> String {
         Ty::Array(x) => format!("Vec<{}>", rust_type(x)),
         Ty::Option(x) => format!("Option<{}>", rust_type(x)),
         Ty::Result(x, y) => format!("Result<{}, {}>", rust_type(x), rust_type(y)),
+        Ty::Named(name, _) => local(name).into(),
         Ty::Numeric(Numeric::Tensor(..)) => "dlpack::Tensor".into(),
         _ => unreachable!("validated export"),
     }
@@ -76,7 +79,14 @@ fn rust_type(t: &Ty) -> String {
 fn exports<'a>(program: &'a Program, checked: &'a Checked<'_>) -> Fallible<Vec<Export<'a>>> {
     let mut exports = Vec::new();
     for f in &program.functions {
-        if !f.name.public || f.name.span.file != 0 || f.test {
+        // A public invariant/newtype also contributes a synthetic constructor.
+        // It runs during lifting and must never become a second public export.
+        if !f.name.public
+            || f.name.span.file != 0
+            || f.test
+            || f.name.text.ends_with("@try_from")
+            || program.structs.iter().any(|s| s.name.span == f.name.span)
+        {
             continue;
         }
         let Some(Ty::Function(params, result, _)) = checked.type_at(f.name.span) else {

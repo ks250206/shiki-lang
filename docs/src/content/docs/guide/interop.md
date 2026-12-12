@@ -38,7 +38,7 @@ console.log(api.calibrate(samples, 0.25)); // Float64Array [1, 2.25]
 console.log(api.combine(9007199254740993n, 1n)); // 9007199254740994n
 ```
 
-`Int` と `I64` は符号付き64ビット範囲の `bigint` です。`F32` と `F64` は `number`、`Bool` は `boolean`、`String` は正しい Unicode 文字列です。数値配列は順に `BigInt64Array`、`Float32Array`、`Float64Array` に対応します。返った配列は次の呼び出し後も読めます。引数は最大16個で、文字列と配列はそれぞれ2個分です。契約違反は `WebAssembly.RuntimeError` となり、次回は新しいインスタンスで実行します。
+`Int` と `I64` は符号付き64ビット範囲の `bigint` です。`F32` と `F64` は `number`、`Bool` は `boolean`、`String` は正しい Unicode 文字列です。数値配列は順に `BigInt64Array`、`Float32Array`、`Float64Array` に対応します。返った配列は次の呼び出し後も読めます。契約違反は `WebAssembly.RuntimeError` となり、次回は新しいインスタンスで実行します。
 
 Node.js 24 でも同じモジュールを試せます。
 
@@ -76,6 +76,82 @@ python3 -m pip install wasmtime==51.0.0 numpy==2.3.5
 ```
 
 この例は正常な値、範囲外のエラー、`Option` の両方の場合を検査し、最後に `1.25` と表示します。呼び出し後はホストの `post_return` でゲスト側の戻り値領域を解放します。トラップしたインスタンスは破棄します。通常の `--target wasm` では従来どおり WASI Preview 1 のコマンドができます。
+
+## 構造体と列挙型を受け渡す
+
+`examples/interop/observations.shiki`では、観測所の番号を正の整数に限定します。測定値がない場合は `None` とし、ラベルには空でない文字列を使います。
+
+```shiki
+pub newtype Station = Int where self > 0
+
+pub struct Reading {
+  pub station: Station,
+  pub label: String,
+  pub value: Option[F64],
+  invariant !label.is_empty()
+}
+
+pub enum Report {
+  Pending,
+  Observed(Array[Reading]),
+  Rejected(Int, String),
+}
+
+pub fn relay(report: Report) -> Report {
+  report
+}
+```
+
+```sh
+mkdir -p out
+shiki build examples/interop/observations.shiki --target wit -o out/observations.wit
+shiki build examples/interop/observations.shiki --target browser -o out/observations.mjs
+shiki build examples/interop/observations.shiki --bindings python -o out/observations.py
+shiki build examples/interop/observations.shiki --bindings rust -o out/observations.rs
+```
+
+WIT の `station` は `value: s64` を持つ `record`、`reading` は `station` と `label` と `value` を持つ `record` です。`report` は `variant` で、`observed` は `list<reading>`、`rejected` は `tuple<s64, string>` を伴います。
+
+### ブラウザ
+
+構造体の各フィールドをオブジェクトの同名のプロパティにします。`Option` は `null` または `{ tag: "some", value: ... }` です。`Result` のタグは `"ok"` と `"err"` で、自分で定義した列挙型は Shiki の綴りを使います。値のない場合は `value` を省き、複数の値がある場合は配列にまとめます。`Char` は Unicode スカラー値1個の文字列、文字列や構造体の配列は通常の JavaScript 配列です。
+
+```js
+import { instantiate, url } from "./observations.mjs";
+const obs = instantiate(await (await fetch(url)).arrayBuffer());
+const row = { station: { value: 5n }, label: "北", value: null };
+console.log(obs.relay({ tag: "Observed", value: [row] }));
+console.log(obs.review([])); // { tag: "err", value: "no readings" }
+```
+
+### Python
+
+`out` で Python を実行します。構造体は frozen な dataclass、列挙型は `tag` と位置順の `values` を持つクラスです。`Option` は `None` または `Some(x)`、`Result` は `Ok(x)` または `Err(e)` として受け渡します。`Unit` は `None`、`Array` は `list` です。
+
+```python
+import observations as obs
+
+row = obs.Reading(obs.Station(5), "北", obs.Some(2.5))
+report = obs.Report.Observed([row])
+assert obs.relay(report) == report
+assert obs.review([row]) == obs.Ok(row)
+assert obs.review([]) == obs.Err("no readings")
+```
+
+### Rust
+
+生成したクレートを `observations` としてリンクします。構造体と列挙型は `api` モジュールで公開されます。外側の `Result` が呼び出しの成功・失敗を示します。
+
+```rust
+use observations::api::{Reading, Report, Station, relay, review};
+
+let row = Reading { station: Station { value: 5 }, label: "北".into(), value: None };
+let report = Report::Observed(vec![row.clone()]);
+assert_eq!(relay(report.clone()).unwrap(), report);
+assert_eq!(review(vec![row.clone()]).unwrap(), Ok(row));
+```
+
+どの形式でも、入力を Shiki に戻す際、入れ子の要素まで `where` と `invariant` を検査してから公開関数を呼びます。例えば観測所番号が 0 の場合と、`review` の事前条件に反して3件の観測を渡した場合は、Python の `RuntimeError`、Rust の外側の `Err`、Wasm のトラップになります。空の一覧に対する `review` の `Err("no readings")` は通常の戻り値です。
 
 ## NumPy から行列を渡す
 
@@ -133,10 +209,10 @@ Python と Rust のテンソル連携は、同期済みの CPU デバイス `(1,
 
 | 出力 | 主な境界型 |
 | --- | --- |
-| WIT・コンポーネント | `Int`・`I64`・`F32`・`F64`・`Bool`・`Char`・`String`・`Array`・`Option`・`Result` |
-| ブラウザ | 数値・真偽値・文字列・数値配列 |
-| [C#](../csharp/) | 数値・真偽値・文字・文字列・数値配列 |
-| Python | 数値・真偽値・固定形状のテンソル |
+| WIT・コンポーネント | `Int`・`I64`・`F32`・`F64`・`Bool`・`Char`・`String`・`Array`・`Option`・`Result`・構造体・列挙型 |
+| ブラウザ | コンポーネントと同じ型 |
+| [C#](../csharp/) | 数値・真偽値・文字・文字列・配列・構造体・列挙型・`Option`・`Result` |
+| Python | コンポーネントの型と `Unit`、引数または戻り値として直接渡す固定形状のテンソル |
 | Rust | コンポーネントの型と、引数または戻り値として直接渡す固定形状のテンソル |
 
-戻り値なしの関数も使えます。未対応の公開型は `SHK-B001` でビルドを止めます。`--format json` を加えると生成ファイルと公開関数名を確認できます。
+型名とケース名は英大文字で始まる ASCII の `PascalCase`、フィールドは英小文字で始まる `snake_case` にします。入れ子は24段までで、再帰型、アフィン型、同名の型を異なる型引数で同時に公開する場合は対象外です。WIT では空の構造体も対象外です。戻り値なしの関数も使えます。未対応の公開型は `SHK-B001` でビルドを止めます。`--format json` を加えると生成ファイルと公開関数名を確認できます。

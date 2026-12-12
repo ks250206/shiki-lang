@@ -1,0 +1,39 @@
+    public readonly record struct Unit;
+
+    public abstract record Option<T>
+    {
+        private Option() { }
+        public sealed record None() : Option<T>;
+        public sealed record Some(T Value) : Option<T>;
+    }
+
+    public abstract record Result<T, E>
+    {
+        private Result() { }
+        public sealed record Ok(T Value) : Result<T, E>;
+        public sealed record Err(E Error) : Result<T, E>;
+    }
+
+    private static byte[] Encode<T>(T value, Action<BinaryWriter, T> write)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream, Utf8);
+        write(writer, value);
+        return stream.ToArray();
+    }
+
+    private static T Decode<T>(byte[] bytes, Func<BinaryReader, T> read)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        using var reader = new BinaryReader(stream, Utf8);
+        var result = read(reader);
+        if (stream.Position != stream.Length) throw new InvalidDataException("Trailing Shiki bytes");
+        return result;
+    }
+
+    private static T[] ReadArray<T>(BinaryReader reader, Func<BinaryReader, T> read)
+    {
+        var values = new T[checked((int)reader.ReadUInt32())];
+        for (int i = 0; i < values.Length; i++) values[i] = read(reader);
+        return values;
+    }

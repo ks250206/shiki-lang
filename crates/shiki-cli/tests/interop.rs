@@ -81,6 +81,16 @@ fn incompatible_exports_fail_closed_before_replacing_files() {
         ),
         ("pub fn id[T](x: T) -> T { x }", "--bindings", "rust"),
         (
+            "pub enum Chain { End, Link(Chain) } pub fn echo(x: Chain) -> Chain { x }",
+            "--bindings",
+            "python",
+        ),
+        (
+            "pub struct Packet[T] { pub value: T } pub fn echo(x: Packet[Int], y: Packet[Bool]) -> Bool { y.value }",
+            "--bindings",
+            "rust",
+        ),
+        (
             "pub fn image(x: Tensor[F64, 2]) -> Tensor[F64, 2] { x }",
             "--target",
             "browser",
@@ -91,12 +101,12 @@ fn incompatible_exports_fail_closed_before_replacing_files() {
             "python",
         ),
         (
-            "pub fn echo(x: String) -> String { x }",
+            "pub fn echo(x: Set[Int]) -> Set[Int] { x }",
             "--bindings",
             "python",
         ),
         (
-            "pub fn echo(x: Option[Int]) -> Option[Int] { x }",
+            "pub fn echo(x: Iterator[Int]) -> Iterator[Int] { x }",
             "--target",
             "browser",
         ),
@@ -201,3 +211,50 @@ fn rust_rlib_returns_owned_tensor_and_errors() {
     );
     run(dir, exe.to_str().unwrap(), &[]);
 }
+
+#[test]
+#[ignore = "requires Python with NumPy and rustc"]
+fn python_dataclasses_and_tagged_cases_keep_contracts() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let info = build(dir, "observations.shiki", &["--bindings", "python"]);
+    assert_eq!(
+        info["exports"],
+        serde_json::json!(["relay", "review", "forward"])
+    );
+    fs::write(dir.join("check.py"), include_str!("interop/native_adt.py")).unwrap();
+    run(dir, "python3", &["-B", "check.py"]);
+}
+
+#[test]
+#[ignore = "requires rustc and native linker"]
+fn rust_records_and_variants_return_distinct_boundary_errors() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    build(dir, "observations.shiki", &["--bindings", "rust"]);
+    fs::write(dir.join("check.rs"), include_str!("interop/native_adt.rs")).unwrap();
+    run(
+        dir,
+        "rustc",
+        &["--edition=2024", "--crate-type=rlib", "observations.rs"],
+    );
+    let exe = dir
+        .join("check")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    run(
+        dir,
+        "rustc",
+        &[
+            "--edition=2024",
+            "check.rs",
+            "--extern",
+            "observations=libobservations.rlib",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+    );
+    run(dir, exe.to_str().unwrap(), &[]);
+}
+
+#[path = "interop/wasm_adt.rs"]
+mod wasm_adt;

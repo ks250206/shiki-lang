@@ -16,3 +16,41 @@ unsafe fn foreign<T>(out: *mut T, call: impl FnOnce() -> Result<T, String>) -> *
 unsafe extern "C" fn shiki_free_error(message: *mut c_char) {
     drop(unsafe { CString::from_raw(message) })
 }
+
+// Managed inputs are borrowed only until the matching call returns.
+// Copy before invoking Shiki. Never dereference a null empty-array pointer.
+unsafe fn copy_input<T: Copy>(data: *const T, len: usize) -> Result<Vec<T>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if data.is_null() || !data.is_aligned() || len > isize::MAX as usize / std::mem::size_of::<T>() {
+        return Err("invalid managed buffer".into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+}
+
+#[repr(C)]
+struct OwnedBuffer<T> {
+    data: *mut T,
+    len: usize,
+}
+
+impl<T> OwnedBuffer<T> {
+    fn new(values: Vec<T>) -> Self {
+        let len = values.len();
+        let data = Box::into_raw(values.into_boxed_slice()).cast();
+        Self { data, len }
+    }
+}
+
+// A boxed slice needs only the pointer and element count to be reclaimed.
+// Each entry accepts its original result exactly once, including empty slices.
+macro_rules! release_buffer {
+    ($name:ident, $ty:ty) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(buf: OwnedBuffer<$ty>) {
+            let raw = std::ptr::slice_from_raw_parts_mut(buf.data, buf.len);
+            drop(unsafe { Box::from_raw(raw) });
+        }
+    };
+}

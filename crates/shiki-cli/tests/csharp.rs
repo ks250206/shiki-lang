@@ -74,12 +74,12 @@ fn unsupported_signatures_and_targets_preserve_existing_files() {
         "fn private_fn() {}",
         "pub fn id[T](x: T) -> T { x }",
         "pub fn log() effects { Console } { println(42) }",
-        "pub fn identity(x: Option[Int]) -> Option[Int] { x }",
+        "pub fn identity(x: Option[Set[Int]]) -> Option[Set[Int]] { x }",
         "pub fn invalid(x: Unit) {}",
-        "pub fn strings(xs: Array[String]) -> Array[String] { xs }",
+        "pub fn sets(xs: Array[Set[Int]]) -> Array[Set[Int]] { xs }",
         "pub fn matrix(x: Tensor[F32, 2]) -> Tensor[F32, 2] { x }",
         "pub fn narrow(x: F16) -> F16 { x }",
-        "pub fn answer() -> Result[Int, String] { Ok(1) }",
+        "pub fn answer() -> Result[Int, Set[Int]] { Ok(1) }",
     ] {
         fs::write(dir.join("input.shiki"), source).unwrap();
         let out = build(dir, "input.shiki", &["-o", "keep.cs"]);
@@ -161,4 +161,26 @@ pub fn guarded(name: String, x: Int) -> String
     // The wrapper must reject a mismatched companion before loading any symbol.
     fs::write(dir.join("bin/Release/net8.0").join(library), b"other build").unwrap();
     assert!(dotnet(dir, &[dll, "mismatch"]).contains("mismatch rejected"));
+}
+
+#[test]
+#[ignore = "requires .NET 8 SDK, rustc and native linker"]
+fn managed_records_variants_and_results_validate_nested_inputs() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::copy(
+        example("observations.shiki"),
+        dir.join("observations.shiki"),
+    )
+    .unwrap();
+    fs::copy(
+        example("csharp/Calibration.csproj"),
+        dir.join("Calibration.csproj"),
+    )
+    .unwrap();
+    success(build(dir, "observations.shiki", &[]));
+    fs::write(dir.join("Program.cs"), include_str!("csharp/adt.cs")).unwrap();
+    dotnet(dir, &["build", "-c", "Release", "-p:RestoreSources=."]);
+    let out = dotnet(dir, &["bin/Release/net8.0/Calibration.dll"]);
+    assert_eq!(out.trim(), "records OK");
 }
