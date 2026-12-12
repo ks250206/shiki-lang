@@ -49,7 +49,11 @@ test('published compatibility evidence matches the tested revision', () => {
   assert.equal(report.developmentCompatibility.methodsChecked, 46)
   assert.equal(report.oracle.valuesPerTarget, 286)
   assert.equal(report.oracle.trapChecks, 6)
+  assert.equal(report.fourier.valuesPerTarget, 64)
+  assert.equal(report.fourier.tolerance, 1e-10)
   for (const target of ['interpreter', 'native', 'wasm']) {
+    const error = report.fourier.maxAbsoluteError[target]
+    assert.ok(Number.isFinite(error) && error >= 0 && error <= report.fourier.tolerance)
     assert.equal(report.oracle.observedSha256[target], report.oracle.expectedSha256)
   }
   const page = readFileSync('dist/reference/compatibility/index.html', 'utf8')

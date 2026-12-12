@@ -332,3 +332,80 @@ impl Data {
         })
     }
 }
+
+// In-place radix-2 Cooley–Tukey after a bit-reversal permutation.
+// The inverse halves each butterfly's inputs to avoid overflowing the
+// unnormalised sum when the final inverse coefficient is representable.
+fn radix2(xs: &mut [(f64, f64)], inverse: bool) {
+    let n = xs.len();
+    if n == 1 {
+        return;
+    }
+    let shift = usize::BITS - n.ilog2();
+    for i in 0..n {
+        let j = i.reverse_bits() >> shift;
+        if i < j {
+            xs.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let scale = if inverse { 0.5 } else { 1.0 };
+    let mut width = 2;
+    while width <= n {
+        let half = width / 2;
+        for j in 0..half {
+            let (sin, cos) = if j == 0 {
+                (0.0, 1.0)
+            } else if 4 * j == width {
+                (sign, 0.0)
+            } else {
+                (sign * std::f64::consts::TAU * j as f64 / width as f64).sin_cos()
+            };
+            for pair in xs.chunks_exact_mut(width) {
+                let (a, b) = pair[j];
+                let (c, d) = pair[j + half];
+                let (a, b, c, d) = (a * scale, b * scale, c * scale, d * scale);
+                let (re, im) = (cos * c - sin * d, sin * c + cos * d);
+                pair[j] = (a + re, b + im);
+                pair[j + half] = (a - re, b - im);
+            }
+        }
+        width *= 2;
+    }
+}
+
+pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
+    let bad = |msg: &str| V::variant("Err", vec![text(msg.into())], span);
+    if !xs.len().is_power_of_two() || xs.len() > 65536 {
+        return bad("FFT length must be a power of two from 1 to 65536");
+    }
+    let unit = match &xs[0] {
+        V::Lit(Literal::Float(_)) => None,
+        V::Data(d) => match d.spec {
+            Numeric::Complex(dim) => dim,
+            Numeric::Quantity(dim) => Some(dim),
+            _ => unreachable!("checked FFT input"),
+        },
+        _ => unreachable!("checked FFT input"),
+    };
+    let mut buffer = Vec::with_capacity(xs.len());
+    for v in xs {
+        let (re, im) = match v {
+            V::Data(d) => (d.values[0], d.values.get(1).copied().unwrap_or(0.0)),
+            _ => (scalar(v), 0.0),
+        };
+        if !re.is_finite() || !im.is_finite() {
+            return bad("non-finite FFT input");
+        }
+        buffer.push((re, im));
+    }
+    radix2(&mut buffer, inverse);
+    if buffer.iter().any(|(a, b)| !a.is_finite() || !b.is_finite()) {
+        return bad("non-finite FFT result");
+    }
+    let output = buffer
+        .into_iter()
+        .map(|(a, b)| data(Numeric::Complex(unit), vec![a, b]))
+        .collect();
+    V::variant("Ok", vec![V::array(output, span)?], span)
+}

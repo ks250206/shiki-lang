@@ -1,0 +1,56 @@
+---
+import { readFileSync } from 'node:fs'
+const source = readFileSync('../examples/fft/signal.shiki', 'utf8')
+---
+<section class="not-content fourier" data-source={source} aria-label="FFT で二つの信号を分ける">
+  <div class="settings">
+    <label>第 2 波の周波数 <output id="fft-hz-label" for="fft-hz">24 Hz</output>
+      <input id="fft-hz" type="range" min="12" max="48" step="0.25" value="24" />
+    </label>
+    <label>第 2 波の振幅 <output id="fft-volts-label" for="fft-volts">0.50 V</output>
+      <input id="fft-volts" type="range" min="0" max="1" step="0.05" value="0.5" />
+    </label>
+  </div>
+  <div class="controls">
+    <label><input id="fft-hann" type="checkbox" /> ハン窓をかける</label>
+    <button id="fft-offset" type="button">24.5 Hz を試す</button>
+    <button id="fft-reset" type="button">初期値に戻す</button>
+  </div>
+  <div id="fft-plots" hidden>
+    <div class="caption"><strong>時間波形</strong><span id="fft-legend">電圧（V）</span></div>
+    <svg id="fft-wave" role="img" aria-label="1 秒間の電圧の波形"></svg>
+    <div class="caption"><strong>片側振幅スペクトル</strong><span>振幅（V）</span></div>
+    <svg id="fft-bars" role="img" aria-label="0 Hz から 64 Hz までの振幅"></svg>
+    <label class="cursor">周波数を選択
+      <output id="fft-bin-label" for="fft-bin"></output>
+      <input id="fft-bin" type="range" min="0" max="64" step="1" value="24" />
+    </label>
+  </div>
+  <p id="fft-status" role="status">Shiki を読み込んでいます…</p>
+</section>
+<script>
+  import './fft.js'
+</script>
+<style>
+  .fourier {border:1px solid var(--sl-color-gray-5); border-radius:1rem; padding:clamp(.85rem,3vw,1.4rem); font-size:.9rem; font-variant-numeric:tabular-nums; background:var(--sl-color-bg)}
+  .settings {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr)); gap:.65rem 1.5rem}
+  output {float:right;font-weight:650;color:var(--sl-color-text-accent)}
+  input {accent-color:var(--sl-color-text-accent);cursor:pointer}
+  input[type=range] {margin:.5rem 0 0;width:100%}
+  .controls,.caption {display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
+  .controls {border-bottom:1px solid var(--sl-color-gray-5);padding:.55rem 0 1rem}
+  .controls label {margin-right:auto}
+  @media(max-width:480px) {
+    .controls label {flex-basis:100%}
+    .controls button {flex:1}
+    #fft-status {text-wrap:balance}
+  }
+  .controls button {cursor:pointer;font:inherit;font-size:.82rem;border:1px solid var(--sl-color-gray-5);color:var(--sl-color-text-accent);background:var(--sl-color-bg-sidebar);border-radius:.55rem;padding:.32rem .65rem}
+  .controls button:hover {border-color:currentColor}
+  .caption {margin-top:1rem;justify-content:space-between}
+  .caption span,#fft-status {color:var(--sl-color-gray-2);font-size:.82rem}
+  svg {display:block;color:var(--sl-color-gray-2);width:100%;height:145px}
+  #fft-bars {cursor:crosshair}
+  .cursor {display:block;margin:.6rem 0}
+  #fft-status {margin:.35rem 0 0;overflow-wrap:anywhere}
+</style>

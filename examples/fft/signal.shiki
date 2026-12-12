@@ -1,0 +1,75 @@
+module signal
+
+pub struct Bin {
+  pub frequency_hz: F64,
+  pub amplitude_v: F64,
+}
+
+pub struct Report {
+  pub input_v: Array[F64],
+  pub windowed_v: Array[F64],
+  pub bins: Array[Bin],
+  pub max_error_v: F64,
+}
+
+pub fn analyze(samples: Array[Quantity[F64, Volt]], rate: Quantity[F64, Hz], hann: Bool) -> Result[Report, String] {
+  if !rate.is_finite() || rate.value() <= 0.0 {
+    return Err("expected a positive sampling rate")
+  }
+  let n = samples.len()
+  if n < 4 || n > 65536 || (n & (n - 1)) != 0 {
+    return Err("expected a power of two from 4 to 65536")
+  }
+  let size = n.to_f64()
+  let input = (0..<n).map(fn(i: Int) {
+      let weight = if hann {
+        0.5 - 0.5 * (6.283185307179586 * i.to_f64() / size).cos()
+      } else {
+        1.0
+      }
+      samples[i] * weight
+    }).collect()
+  let coefficients = input.fft()?
+  let back = coefficients.ifft()?
+  let zero = Quantity[F64, Volt](0.0)
+  let mut error = 0.0
+  for i in 0..<n {
+    let delta = (back[i] - Complex(input[i], zero)).abs().value()
+    if !delta.is_finite() {
+      return Err("non-finite reconstruction error")
+    }
+    if delta > error { error = delta }
+  }
+  let gain = if hann { 0.5 } else { 1.0 }
+  let bins = (0..=(n / 2)).map(fn(k: Int) {
+      let scale = if k == 0 || k == n / 2 { 1.0 } else { 2.0 }
+      let hz = rate * (k.to_f64() / size)
+      let amplitude = (coefficients[k] * (scale / (size * gain))).abs()
+      Bin { frequency_hz: hz.value(), amplitude_v: amplitude.value() }
+    }).collect()
+  if !bins.iter().all(fn(b: Bin) { b.amplitude_v.is_finite() }) {
+    return Err("non-finite amplitude")
+  }
+  let volts = fn(x: Quantity[F64, Volt]) { x.value() }
+  Ok(Report {
+      input_v: samples.iter().map(volts).collect(),
+      windowed_v: input.iter().map(volts).collect(),
+      bins: bins,
+      max_error_v: error,
+    })
+}
+
+pub fn demo(second_hz: F64, amplitude_v: F64, hann: Bool) -> Result[Report, String] {
+  if !second_hz.is_finite() || second_hz <= 0.0 || second_hz >= 64.0 || !amplitude_v.is_finite() || amplitude_v < 0.0 {
+    return Err("invalid tone")
+  }
+  let samples = (0..<128).map(fn(i: Int) {
+      let phase = 6.283185307179586 * i.to_f64() / 128.0
+      Quantity[F64, Volt]((8.0 * phase).sin() + amplitude_v * (second_hz * phase).sin())
+    }).collect()
+  analyze(samples, Quantity[F64, Hz](128.0), hann)
+}
+
+pub fn json(second_hz: F64, amplitude_v: F64, hann: Bool) -> Result[String, String] {
+  Json.encode(demo(second_hz, amplitude_v, hann)?)
+}

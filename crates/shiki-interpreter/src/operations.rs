@@ -110,6 +110,11 @@ pub(crate) trait Operations: Sized {
             (Value::Lit(Literal::Float(x)), "is_finite") => {
                 Value::Lit(Literal::Bool(x.is_finite()))
             }
+            (Value::Array(xs, _), "fft" | "ifft") => {
+                crate::science::fourier(xs, op == "ifft", span)?
+            }
+            (Value::Lit(Literal::Float(x)), "sin") => Value::Lit(Literal::Float(x.sin())),
+            (Value::Lit(Literal::Float(x)), "cos") => Value::Lit(Literal::Float(x.cos())),
             (Value::Lit(Literal::Float(x)), "sqrt") => Value::Lit(Literal::Float(x.sqrt())),
             (Value::Lit(Literal::Float(x)), "abs") => Value::Lit(Literal::Float(x.abs())),
             (Value::Lit(Literal::Float(x)), "to_fixed") => {
