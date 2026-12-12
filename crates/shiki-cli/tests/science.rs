@@ -167,10 +167,17 @@ fn dispatches_wgsl_and_rejects_unsupported_operations() {
             );
         }
     }
-    for method in ["solve", "least_squares"] {
-        let body = format!(
-            "fn main() {{ let x = Tensor[F32,1,1]([1.0]).{method}(Tensor[F32,1]([1.0])) }}"
-        );
+    for method in [
+        "solve(Tensor[F32,1]([1.0]))",
+        "least_squares(Tensor[F32,1]([1.0]))",
+        "inverse()",
+        "determinant()",
+        "lu()",
+        "cholesky()",
+        "eigh()",
+        "svd()",
+    ] {
+        let body = format!("fn main() {{ let x = Tensor[F32,1,1]([1.0]).{method} }}");
         let out = sample(&body, "gpu");
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],

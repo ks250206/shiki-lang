@@ -422,6 +422,38 @@ impl Data {
                     self.nodes.as_ref().map(|x| transpose(x, m, n)),
                 )
             }
+            "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => {
+                #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+                if crate::gpu::active() {
+                    return Err(Diagnostic::new(
+                        "SHK-B001",
+                        s,
+                        format!("unsupported GPU {op}"),
+                    ));
+                }
+                if self.nodes.is_some() {
+                    ad::unsupported();
+                }
+                let (m, n) = (shape[0], shape[1]);
+                let k = m.min(n);
+                let matrix = |dims: Vec<usize>, values| data(Numeric::Tensor(*dt, dims), values);
+                let square = |x| matrix(vec![n, n], x);
+                let tuple = |xs| V::variant(shiki_syntax::TUPLE, xs, s);
+                use linear::Factors::*;
+                let value = match linear::factor(*dt, m, n, v, op) {
+                    Err(msg) => return V::variant("Err", vec![text(msg.into())], s),
+                    Ok(Determinant(x)) => float(x),
+                    Ok(Square(x)) => square(x),
+                    Ok(Lu(p, l, u)) => tuple(vec![square(p), square(l), square(u)])?,
+                    Ok(Eigen(w, q)) => tuple(vec![matrix(vec![n], w), square(q)])?,
+                    Ok(Svd(u, w, vt)) => tuple(vec![
+                        matrix(vec![m, k], u),
+                        matrix(vec![k], w),
+                        matrix(vec![k, n], vt),
+                    ])?,
+                };
+                V::variant("Ok", vec![value], s)?
+            }
             "matmul" | "solve" | "least_squares" => {
                 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
                 if crate::gpu::active() && (op != "matmul" || !crate::gpu::supports(*dt)) {
@@ -506,13 +538,108 @@ fn radix2(xs: &mut [(f64, f64)], inverse: bool) {
     }
 }
 
-pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
+// Bluestein's identity 2jk = j² + k² - (j-k)² turns the length-N DFT
+// into one linear convolution. The embedded chirp has both positive and
+// negative indices. The padded length never changes the frequency grid.
+fn bluestein(xs: &mut [(f64, f64)], inverse: bool) {
+    let n = xs.len();
+    let size = (2 * n - 1).next_power_of_two();
+    let mul = |(a, b): (f64, f64), (c, d): (f64, f64)| (a * c - b * d, a * d + b * c);
+    let mut kernel = vec![(0., 0.); size];
+    let mut signal = kernel.clone();
+    // Keep the two forward transforms and pointwise product in range even
+    // if the input is near f64::MAX. Apply any inverse normalization first.
+    let scale = xs
+        .iter()
+        .fold(0_f64, |m, (x, y)| m.max(x.abs()).max(y.abs()));
+    if scale == 0. {
+        return;
+    }
+    let sign = if inverse { 1. } else { -1. };
+    for k in 0..n {
+        // Reducing the phase before conversion avoids cancellation at high k.
+        let phase = (k as u64 * k as u64) % (2 * n as u64);
+        let (s, c) = (sign * std::f64::consts::PI * phase as f64 / n as f64).sin_cos();
+        let (a, b) = xs[k];
+        xs[k] = (c, s);
+        signal[k] = mul((a / scale, b / scale), xs[k]);
+        kernel[k] = (c, -s);
+        if k > 0 {
+            kernel[size - k] = kernel[k];
+        }
+    }
+    radix2(&mut signal, false);
+    radix2(&mut kernel, false);
+    for (x, h) in signal.iter_mut().zip(kernel) {
+        *x = mul(*x, h);
+    }
+    radix2(&mut signal, true);
+    let divisor = if inverse { n as f64 } else { 1. };
+    for (x, v) in xs.iter_mut().zip(signal) {
+        let (a, b) = mul(*x, v);
+        *x = (a / divisor * scale, b / divisor * scale);
+    }
+}
+
+pub(crate) fn window(xs: &[V], kind: &str, span: Span) -> Fallible<V> {
+    let bad = |message: &str| V::variant("Err", vec![text(message.into())], span);
+    let n = xs.len();
+    if !(1..=65536).contains(&n) {
+        return bad("window length must be from 1 to 65536");
+    }
+    // Periodic windows, not symmetric FIR windows. A singleton has weight 1.
+    let (a, b, c) = match kind {
+        "rectangular" => (1., 0., 0.),
+        "hann" => (0.5, 0.5, 0.),
+        "hamming" => (0.54, 0.46, 0.),
+        "blackman" => (0.42, 0.50, 0.08),
+        _ => return bad("unknown window: expected rectangular, hann, hamming or blackman"),
+    };
+    let mut values = Vec::with_capacity(n);
+    for (k, x) in xs.iter().enumerate() {
+        let phase = std::f64::consts::TAU * k as f64 / n as f64;
+        let weight = if n == 1 {
+            1.
+        } else {
+            (a - b * phase.cos() + c * (2. * phase).cos()).clamp(0., 1.)
+        };
+        let value = match x {
+            V::Lit(Literal::Narrow(dt, v)) => {
+                if !v.is_finite() {
+                    return bad("non-finite window input");
+                }
+                V::Lit(Literal::Narrow(*dt, dt.round(v * weight)))
+            }
+            V::Data(d) => {
+                if !d.values.iter().all(|x| x.is_finite()) {
+                    return bad("non-finite window input");
+                }
+                data(
+                    d.spec.clone(),
+                    d.values.iter().map(|v| v * weight).collect(),
+                )
+            }
+            _ => {
+                let v = scalar(x);
+                if !v.is_finite() {
+                    return bad("non-finite window input");
+                }
+                float(v * weight)
+            }
+        };
+        values.push(value);
+    }
+    V::variant("Ok", vec![V::array(values, span)?], span)
+}
+
+pub(crate) fn fourier(xs: &[V], op: &str, span: Span) -> Fallible<V> {
+    let inverse = op == "ifft";
     let bad = |msg: &str| V::variant("Err", vec![text(msg.into())], span);
-    if !xs.len().is_power_of_two() || xs.len() > 65536 {
-        return bad("FFT length must be a power of two from 1 to 65536");
+    if !(1..=65536).contains(&xs.len()) {
+        return bad("FFT length must be from 1 to 65536");
     }
     let unit = match &xs[0] {
-        V::Lit(Literal::Float(_)) | V::Tracked(..) => None,
+        V::Lit(Literal::Narrow(..) | Literal::Float(_)) | V::Tracked(..) => None,
         V::Data(d) => match d.spec {
             Numeric::Complex(dim) => dim,
             Numeric::Quantity(dim) => Some(dim),
@@ -524,6 +651,7 @@ pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
     for v in xs {
         let (re, im) = match v {
             V::Data(d) => (d.values[0], d.values.get(1).copied().unwrap_or(0.0)),
+            V::Lit(Literal::Narrow(_, v)) => (*v, 0.),
             _ => (scalar(v), 0.0),
         };
         if !re.is_finite() || !im.is_finite() {
@@ -531,9 +659,20 @@ pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
         }
         buffer.push((re, im));
     }
-    radix2(&mut buffer, inverse);
+    if xs.len().is_power_of_two() {
+        radix2(&mut buffer, inverse);
+    } else {
+        bluestein(&mut buffer, inverse);
+    }
     if buffer.iter().any(|(a, b)| !a.is_finite() || !b.is_finite()) {
         return bad("non-finite FFT result");
+    }
+    if op == "rfft" {
+        buffer.truncate(xs.len() / 2 + 1);
+        buffer[0].1 = 0.;
+        if xs.len().is_multiple_of(2) {
+            buffer[xs.len() / 2].1 = 0.;
+        }
     }
     let output = buffer
         .into_iter()

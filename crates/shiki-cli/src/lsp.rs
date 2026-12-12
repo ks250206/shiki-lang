@@ -334,6 +334,8 @@ impl Server {
             }
             for name in [
                 "real",
+                "rfft",
+                "window",
                 "imag",
                 "abs",
                 "conj",
@@ -345,6 +347,12 @@ impl Server {
                 "matmul",
                 "solve",
                 "least_squares",
+                "inverse",
+                "determinant",
+                "lu",
+                "cholesky",
+                "eigh",
+                "svd",
                 "transpose",
                 "shape",
                 "data",

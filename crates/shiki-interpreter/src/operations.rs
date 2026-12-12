@@ -264,8 +264,14 @@ pub(crate) trait Operations: Sized {
                     span,
                 )?
             }
-            (Value::Array(xs, _), "fft" | "ifft") => {
-                crate::science::fourier(xs, op == "ifft", span)?
+            (Value::Array(xs, _), "fft" | "ifft" | "rfft") => {
+                crate::science::fourier(xs, op, span)?
+            }
+            (Value::Array(xs, _), "window") => {
+                let Value::Lit(Literal::String(kind)) = &args[0] else {
+                    unreachable!()
+                };
+                crate::science::window(xs, kind, span)?
             }
             (
                 Value::Lit(Literal::Float(_)) | Value::Tracked(..),

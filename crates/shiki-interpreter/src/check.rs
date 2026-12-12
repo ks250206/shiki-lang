@@ -1253,6 +1253,21 @@ impl Checker<'_> {
                 )
             });
         }
+        if matches!(ty, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..))
+            && matches!(
+                name.text.as_str(),
+                "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd"
+            )
+        {
+            arity(name, 0, args.len())?;
+            return crate::prelude::factorization(&ty, &name.text).ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-T009",
+                    name.span,
+                    format!("{} incompatible matrix shape: {ty}", name.text),
+                )
+            });
+        }
         if name.text == "matmul"
             && let Some((dtype, shape)) = ty.shape()
         {

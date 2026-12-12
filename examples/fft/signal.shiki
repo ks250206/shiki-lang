@@ -13,24 +13,24 @@ pub struct Report {
 }
 
 pub fn analyze(samples: Array[Quantity[F64, Volt]], rate: Quantity[F64, Hz], hann: Bool) -> Result[Report, String] {
+  analyze_window(samples, rate, if hann { "hann" } else { "rectangular" })
+}
+
+pub fn analyze_window(samples: Array[Quantity[F64, Volt]], rate: Quantity[F64, Hz], window: String) -> Result[Report, String] {
   if !rate.is_finite() || rate.value() <= 0.0 {
     return Err("expected a positive sampling rate")
   }
   let n = samples.len()
-  if n < 4 || n > 65536 || (n & (n - 1)) != 0 {
-    return Err("expected a power of two from 4 to 65536")
+  if n < 4 || n > 65536 {
+    return Err("expected 4 to 65536 samples")
   }
   let size = n.to_f64()
-  let input = (0..<n).map(fn(i: Int) {
-      let weight = if hann {
-        0.5 - 0.5 * (6.283185307179586 * i.to_f64() / size).cos()
-      } else {
-        1.0
-      }
-      samples[i] * weight
+  let input = samples.window(window)?
+  let coefficients = input.rfft()?
+  let full = (0..<n).map(fn(k: Int) {
+      if k <= n / 2 { coefficients[k] } else { coefficients[n - k].conj() }
     }).collect()
-  let coefficients = input.fft()?
-  let back = coefficients.ifft()?
+  let back = full.ifft()?
   let zero = Quantity[F64, Volt](0.0)
   let mut error = 0.0
   for i in 0..<n {
@@ -40,9 +40,14 @@ pub fn analyze(samples: Array[Quantity[F64, Volt]], rate: Quantity[F64, Hz], han
     }
     if delta > error { error = delta }
   }
-  let gain = if hann { 0.5 } else { 1.0 }
+  let gain = match window {
+    "hann" => 0.5,
+    "hamming" => 0.54,
+    "blackman" => 0.42,
+    _ => 1.0,
+  }
   let bins = (0..=(n / 2)).map(fn(k: Int) {
-      let scale = if k == 0 || k == n / 2 { 1.0 } else { 2.0 }
+      let scale = if k == 0 || 2 * k == n { 1.0 } else { 2.0 }
       let hz = rate * (k.to_f64() / size)
       let amplitude = (coefficients[k] * (scale / (size * gain))).abs()
       Bin { frequency_hz: hz.value(), amplitude_v: amplitude.value() }
