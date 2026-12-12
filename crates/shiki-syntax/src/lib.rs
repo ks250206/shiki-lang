@@ -1,11 +1,13 @@
 //! Byte spans always refer to the original UTF-8 input, including BOM and CRLF.
+mod format;
+pub use format::format_source;
 mod lexer;
 mod link;
 mod parser;
 pub use link::{load, load_package};
 
 pub use lexer::{Kind, Token, lex};
-pub use parser::parse;
+pub use parser::{parse, parse_file};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Span {
