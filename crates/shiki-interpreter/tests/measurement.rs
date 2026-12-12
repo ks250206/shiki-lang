@@ -80,12 +80,13 @@ fn pseudo_terminal_exchanges_raw_bytes_and_obeys_timeouts() {
 async fn probe() -> Result[Bool,String] effects { Async, Serial } {
   let p = (await Serial.open_with("PORT", 115200, 8, "none", 1, 30000))?
   assert (await Serial.read(p, 0)).is_err()
-  assert (await Serial.read(p, 5)).is_err()
-  let data = (await Serial.read(p, 4))?
+  assert (await Serial.read(p, 9)).is_err()
+  let data = (await Serial.read(p, 8))?
   assert data == [0,10,128,255]
   assert (await Serial.write(p, [-1])).is_err()
   assert (await Serial.write(p, [256])).is_err()
   let _ = (await Serial.write(p, data))?
+  assert (await Task.timeout(10, Serial.read(p, 1))) == Err("timeout")
   assert (await Serial.read(p, 1)) == Err("serial timeout")
   let _ = (await Serial.close(p))?
   assert (await Serial.read(p, 1)).is_err()
@@ -98,7 +99,7 @@ async fn main() effects { Async, Serial, Console } { println(await probe()) }
     let start = std::time::Instant::now();
     let result = run(
         &src,
-        json!({"serial_ports":[name],"timeout_ms":50,"receive_limit":4}),
+        json!({"serial_ports":[name],"timeout_ms":100,"receive_limit":8}),
     )
     .unwrap();
     assert_eq!(result, "Ok(true)\n");
