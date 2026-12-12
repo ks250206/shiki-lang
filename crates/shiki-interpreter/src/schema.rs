@@ -4,6 +4,18 @@ use shiki_syntax::{Diagnostic, Fallible, Name, Span, TUPLE};
 use std::collections::BTreeMap;
 
 impl Globals<'_> {
+    // JSON, SQL and other codecs retain their existing field mappings.
+    // Only the CSV adapter consumes declaration order and external labels.
+    pub fn csv_columns(&self, op: &str, shape: &Shape) -> &[(&str, &str)] {
+        if op.starts_with("Csv.")
+            && let Shape::Array(row) = shape
+            && let Shape::Record(name, _) = row.as_ref()
+        {
+            return &self.csv_fields[name];
+        }
+        &[]
+    }
+
     pub fn codec(&self, ty: &Ty, csv: bool, span: Span) -> Fallible<Shape> {
         let shape = self.shape(ty, span, 0, &mut 2048)?;
         if csv && !shape.is_table(false) {

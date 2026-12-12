@@ -1,14 +1,15 @@
 //! Open roots relative to the trusted policy. Guest paths are resolved by
 //! cap-std from those directory handles, including during symlink traversal.
 use super::{Error, Literal, Result, Span, Value, int, string, text};
-use crate::standard;
-use cap_std::fs::{Dir, OpenOptions};
+use crate::standard::{self, TextEncoding};
+use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Component, Path},
+    sync::{Arc, Mutex},
 };
 
-const TEXT_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const TEXT_LIMIT: usize = 4 * 1024 * 1024;
 const ENTRIES: usize = 16384;
 
 #[derive(Default)]
@@ -18,20 +19,94 @@ pub(super) struct Files {
     modify: Option<Dir>,
 }
 
-pub(super) fn read_text(source: impl Read) -> Result<String> {
-    let mut result = String::new();
-    source
-        .take(TEXT_LIMIT as u64 + 1)
-        .read_to_string(&mut result)?;
-    if result.len() > TEXT_LIMIT {
-        return Err("text exceeds 4 MiB".into());
+fn check_text_size(size: u64, limit: usize) -> Result<()> {
+    if size <= limit as u64 {
+        Ok(())
+    } else if limit == TEXT_LIMIT {
+        Err("text exceeds 4 MiB".into())
+    } else {
+        Err(format!("text exceeds {limit} bytes").into())
     }
+}
+
+pub(super) fn read_text(source: impl Read, limit: usize) -> Result<String> {
+    let mut result = String::new();
+    source.take(limit as u64 + 1).read_to_string(&mut result)?;
+    check_text_size(result.len() as u64, limit)?;
     Ok(result)
 }
 
 pub(super) fn strings(values: Vec<String>) -> Result<Value> {
     Value::array(values.into_iter().map(string).collect(), Span::default())
         .map_err(|d| d.message.into())
+}
+
+// All aliases share one cursor. Drop the descriptor on EOF, explicit close
+// and any read/decode failure, even when an alias outlives the stream.
+enum Lines {
+    Open(BufReader<File>, TextEncoding),
+    Eof,
+    Closed,
+}
+
+impl Lines {
+    fn open(file: File, label: Option<&Value>) -> Result<Value> {
+        let encoding = match label
+            .map(text)
+            .unwrap_or("utf-8")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "utf-8" | "utf8" => TextEncoding::Utf8,
+            "latin1" | "latin-1" | "iso-8859-1" => TextEncoding::Latin1,
+            "windows-1252" => TextEncoding::Windows1252,
+            "shift_jis" | "shift-jis" => TextEncoding::ShiftJis,
+            _ => return Err("unsupported text encoding".into()),
+        };
+        let lines = Self::Open(BufReader::new(file), encoding);
+        Ok(Value::Handle("FileLines", Arc::new(Mutex::new(lines))))
+    }
+
+    fn next(&mut self, limit: usize) -> Result<Option<String>> {
+        let (reader, encoding) = match self {
+            Self::Closed => return Err("file stream closed".into()),
+            Self::Eof => return Ok(None),
+            Self::Open(reader, encoding) => (reader, encoding),
+        };
+        // Bound input before searching for LF. At most two additional bytes
+        // can be consumed for a CRLF terminator, including across buffer fills.
+        let mut data = Vec::new();
+        if reader.take(limit as u64 + 2).read_until(b'\n', &mut data)? == 0 {
+            *self = Self::Eof;
+            return Ok(None);
+        }
+        if data.last() == Some(&b'\n') {
+            data.pop();
+            if data.last() == Some(&b'\r') {
+                data.pop();
+            }
+        }
+        check_text_size(data.len() as u64, limit)?;
+        Ok(Some(encoding.decode(data)?))
+    }
+
+    fn call(name: &str, stream: &Value, limit: usize) -> Result<Value> {
+        let cursor = super::sync::handle::<Mutex<Self>>(stream);
+        let mut lines = cursor.try_lock().map_err(|_| "file stream busy")?;
+        if name == "Fs.close" {
+            *lines = Self::Closed;
+            return Ok(Value::Lit(Literal::Unit));
+        }
+        let (tag, fields) = match lines.next(limit) {
+            Ok(Some(line)) => ("Some", vec![string(line)]),
+            Ok(None) => ("None", vec![]),
+            Err(error) => {
+                *lines = Self::Closed;
+                return Err(error);
+            }
+        };
+        Value::variant(tag, fields, Span::default()).map_err(|e| e.message.into())
+    }
 }
 
 impl Files {
@@ -50,11 +125,13 @@ impl Files {
         })
     }
 
-    pub(super) fn call(&self, name: &str, args: &[Value]) -> Result<Value> {
+    pub(super) fn call(&self, name: &str, args: &[Value], limit: usize) -> Result<Value> {
+        if matches!(name, "Fs.next" | "Fs.close") {
+            return Lines::call(name, &args[0], limit);
+        }
         let dir = match name {
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists" | "Fs.metadata" => {
-                &self.read
-            }
+            "Fs.lines" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
+            | "Fs.metadata" => &self.read,
             "Fs.remove" | "Fs.rename" | "Fs.append_text" => &self.modify,
             "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" => &self.create,
             _ => unreachable!(),
@@ -127,15 +204,13 @@ impl Files {
                         if !stat.is_file() {
                             return Err("expected a regular file".into());
                         }
-                        if stat.len().saturating_add(contents.len() as u64) > TEXT_LIMIT as u64 {
-                            return Err("text exceeds 4 MiB".into());
-                        }
+                        check_text_size(stat.len().saturating_add(contents.len() as u64), limit)?;
                         file.write_all(contents.as_bytes())?;
                         file.flush()?;
                     }
                 }
             }
-            "Fs.read_text" | "Fs.read_bytes" => {
+            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" => {
                 if !dir.symlink_metadata(path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
@@ -143,16 +218,25 @@ impl Files {
                 if !file.metadata()?.is_file() {
                     return Err("expected a regular file".into());
                 }
+                if name == "Fs.lines" {
+                    return Lines::open(file, args.get(1));
+                }
                 if name == "Fs.read_bytes" {
+                    let limit = limit.min(standard::BYTE_LIMIT);
                     let mut bytes = Vec::new();
-                    file.take(standard::BYTE_LIMIT as u64 + 1)
-                        .read_to_end(&mut bytes)?;
+                    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+                    if bytes.len() > limit {
+                        return Err("byte limit exceeded".into());
+                    }
                     return standard::array(bytes).map_err(Into::into);
                 }
-                return read_text(file).map(string);
+                return read_text(file, limit).map(string);
             }
             "Fs.write_bytes" => {
                 let contents = standard::bytes(&args[1])?;
+                if contents.len() > limit {
+                    return Err("byte limit exceeded".into());
+                }
                 let mut file =
                     dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
                 file.write_all(&contents)?;
@@ -160,9 +244,7 @@ impl Files {
             }
             "Fs.write_text" => {
                 let contents = text(&args[1]);
-                if contents.len() > TEXT_LIMIT {
-                    return Err("text exceeds 4 MiB".into());
-                }
+                check_text_size(contents.len() as u64, limit)?;
                 let mut file =
                     dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
                 file.write_all(contents.as_bytes())?;

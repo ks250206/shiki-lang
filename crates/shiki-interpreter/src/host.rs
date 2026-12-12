@@ -7,6 +7,7 @@ mod files;
 mod gc;
 mod network;
 mod process;
+mod serial;
 mod structured;
 mod sync;
 pub(crate) use sync::Cell;
@@ -38,10 +39,12 @@ pub struct Policy {
     read_root: Option<PathBuf>,
     create_root: Option<PathBuf>,
     modify_root: Option<PathBuf>,
+    file_limit: Bound<{ files::TEXT_LIMIT }, { 64 * 1024 * 1024 }>,
     #[serde(skip)]
     files: Files,
     #[serde(skip)]
     arguments: Vec<String>,
+    serial_ports: Vec<String>,
     environment: Vec<String>,
     random: bool,
     #[serde(skip)]
@@ -236,8 +239,10 @@ impl Policy {
     ) -> std::result::Result<Self, String> {
         self.arguments = args;
         if stdin {
-            self.input =
-                Some(files::read_text(std::io::stdin().lock()).map_err(|e| e.to_string())?);
+            self.input = Some(
+                files::read_text(std::io::stdin().lock(), files::TEXT_LIMIT)
+                    .map_err(|e| e.to_string())?,
+            );
         }
         self.stderr = stderr;
         Ok(self)
@@ -298,6 +303,7 @@ impl Policy {
             | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {
                 return self.web_call(ctrl, name, a);
             }
+            _ if name.starts_with("Serial.") => return self.serial_op(ctrl, name, a),
             _ if name.starts_with("Gc.") => return gc::call(name, a),
             _ if name.starts_with("WebSocket.") && name != "WebSocket.exchange" => {
                 return self.websocket_op(ctrl, name, a);
@@ -396,8 +402,8 @@ impl Policy {
             }
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
             | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
-            | "Fs.rename" | "Fs.append_text" => {
-                return self.files.call(name, a);
+            | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" => {
+                return self.files.call(name, a, self.file_limit.0);
             }
             "Sql.transaction" | "Sql.transaction_params" => {
                 return self.database.as_ref().ok_or_else(denied)?.run(

@@ -64,3 +64,58 @@ Ok(2)
 
 - `cross_validate_linear(rows, y, k, seed)` は折りごとに訓練行だけを使って標準化と QR 分解を行います。結果の `predictions` は元の行順で、`mae` と `rmse` は全検証行で計算します。
 - `cross_validate_softmax(rows, labels, classes, k, seed, rate, steps)` はクラスごとに検証行を均等に振り分け、行順の `predictions` と正解率 `accuracy` を返します。各クラスに 2 行以上が必要です。
+
+## 元の単位で回帰式を読む
+
+訓練で特徴量を標準化すると、学習した重みは特徴量が標準偏差 1 個分だけ増えたときの変化を表します。元の単位での傾きは各重みをその列の標準偏差で割って求めます。切片からは、変換後の各傾きに訓練時の列平均を掛けた値の合計を引きます。
+
+```shiki
+import std.ml as ml
+fn main() -> Result[Unit, String] effects { Console } {
+  let rows = [[2.0, 5.0], [2.0, 9.0], [4.0, 5.0], [4.0, 9.0]]
+  let y = [1.0, 0.0, 6.0, 9.0]
+  let model = ml.fit_linear_qr(rows, y)?
+  let c = ml.original_coefficients(model)?
+  println(c.weights[0].to_fixed(2).unwrap_or("?"))
+  println(c.weights[1].to_fixed(2).unwrap_or("?"))
+  println(c.intercept.to_fixed(2).unwrap_or("?"))
+  let text = ml.encode_regressor(model)?
+  let restored = ml.decode_regressor(text)?
+  let mut predicted: Array[F64] = []
+  for row in rows { predicted = predicted.push(ml.predict_linear(restored, row)?) }
+  let score = ml.regression_scores(y, predicted)?
+  println(score.r2.to_fixed(3).unwrap_or("?"))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+3.50
+0.25
+-8.25
+0.926
+```
+
+この例の回帰式は `y = 3.50 x₁ + 0.25 x₂ − 8.25` です。訓練データを再び使って復元後の予測を確認しています。未知データでの精度は訓練から外した標本で評価してください。
+
+| 取得する内容 | 回帰 | 多クラス分類のクラス k |
+| --- | --- | --- |
+| 訓練時の列別平均と標準偏差 | `regressor_scales(model)` | `classifier_scales(model)` |
+| 標準化後の係数 | `coefficients(model)` | `class_coefficients(model, k)` |
+| 元の尺度での係数 | `original_coefficients(model)` | `original_class_coefficients(model, k)` |
+
+係数には列順の傾き `weights` と切片 `intercept` が含まれます。分類では各クラスの式の値が softmax に渡すスコアです。クラス番号は 0 から `model.classes − 1` までです。
+
+## 指標と保存形式
+
+`regression_scores(y, predicted)` は決定係数 `r2`、平均絶対誤差 `mae`、二乗平均平方根誤差 `rmse` を返します。決定係数は `1 − 残差平方和 / 全平方和` で、平均値を常に予測した場合より誤差が大きければ負になります。正解が一定の場合は決定係数が定義できず `Err` を返します。個別に使える `mae(y, predicted)` と `rmse(y, predicted)` はこの場合も計算できます。`r2(y, predicted)` で決定係数だけを求めることもできます。
+
+保存には次の関数で作った JSON 文字列を使います。[ファイル操作](../files/)で書き込み、読み戻した文字列を対応する復元関数に渡します。
+
+| モデル | 保存 | 復元 |
+| --- | --- | --- |
+| `Regressor` | `encode_regressor` | `decode_regressor` |
+| `Classifier` | `encode_classifier` | `decode_classifier` |
+| 1 変数の `Model` | `encode_model` | `decode_model` |
+
+形式バージョン 1 はモデルの種類、クラス数、訓練時の平均と標準偏差、切片を含む重みを保存します。復元時にバージョンと種類、列数と重みの数、正の標準偏差、数値の有限性を検査します。列名や単位は含まれないので、特徴量の順序と単位は訓練時にそろえます。1 変数の `Model` では線形回帰なら `predict`、二値分類なら `probability` を使います。

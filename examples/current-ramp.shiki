@@ -1,0 +1,23 @@
+import std.bytes
+import std.ml
+import std.numeric
+
+struct Reading {
+  @csv("time/s") t: F64,
+  @csv("I/µA") current: F64,
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let header = bytes.from_latin1([116, 105, 109, 101, 47, 115, 9, 73, 47, 181, 65, 10])?
+  let text = header + "0,0\t1,0\n1,0\t3,0\n2,0\t5,0\n"
+  let rows: Array[Reading] = Csv.decode_with(text, '\t', ',')?
+  let times = rows.iter().map(fn(r: Reading) { r.t }).collect()
+  let currents = rows.iter().map(fn(r: Reading) { r.current }).collect()
+  let x = times.iter().map(fn(t: F64) { [t] }).collect()
+  let model = ml.fit_linear_qr(x, currents)?
+  let fit = ml.original_coefficients(model)?
+  println(fit.weights[0].to_fixed(2).unwrap_or("?") + " µA/s")
+  let area = numeric.trapezoid(times, currents)?
+  println(area.to_fixed(2).unwrap_or("?") + " µC")
+  Ok(())
+}

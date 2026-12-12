@@ -277,6 +277,8 @@ pub struct Struct {
     pub generics: Vec<TypeParam>,
     pub name: Name,
     pub fields: Vec<(Name, Type)>,
+    /// Explicit CSV labels keyed by the local field name.
+    pub csv_names: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug)]

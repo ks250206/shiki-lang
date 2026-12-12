@@ -59,6 +59,7 @@
     "Network",
     "Process",
     "Random",
+    "Serial",
     "Unsafe"
   ],
   "operators": {

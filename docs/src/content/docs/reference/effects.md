@@ -1,6 +1,6 @@
 ---
 title: エフェクト・権限・乱数
-description: 11 種類の組み込みエフェクトを型検査と実行権限に分け、処理を差し替えられる範囲と、ハッシュ・UUID・擬似乱数の使い分けを示します。
+description: 12 種類の組み込みエフェクトを型検査と実行権限に分け、処理を差し替えられる範囲と、ハッシュ・UUID・擬似乱数の使い分けを示します。
 ---
 
 ## 型検査が確認すること
@@ -28,6 +28,7 @@ description: 11 種類の組み込みエフェクトを型検査と実行権限�
 | `Network` | `Http.get`、`Https.get`、`Http.serve_once` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen` |
 | `Database` | `Sql.query_params`、`Sql.transaction_params` | インメモリの `sqlite` または [永続データベースの database](../../guide/database/) |
 | `Process` | `Process.run`、`Process.spawn` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定 |
+| `Serial` | `Serial.open`、`Serial.read`、`Serial.write` | [使用するポート名](../../guide/serial/)を `serial_ports` に列挙 |
 | `LLM` | `Ai.generate`、`Ai.embed`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |
 | `Unsafe` | `C.abs`、`extern "C"`、`Wit.apply`、`Wit.call` | [C 関数](../../guide/async/)は `c_abs`・`c_functions`、[WIT](../../guide/wit/) は `wit`・`wit_modules` |
 

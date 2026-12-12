@@ -20,6 +20,31 @@ fn parse_uuid(s: &str) -> Data<Uuid> {
     }
 }
 
+// Both std.bytes and Fs.lines decode strictly. In particular, ISO-8859-1
+// must retain the C1 controls, unlike the WHATWG label "latin1".
+#[derive(Clone, Copy)]
+pub(crate) enum TextEncoding {
+    Utf8,
+    Latin1,
+    Windows1252,
+    ShiftJis,
+}
+
+impl TextEncoding {
+    pub(crate) fn decode(self, data: Vec<u8>) -> Data<String> {
+        let (encoding, label) = match self {
+            Self::Utf8 => return String::from_utf8(data).map_err(|_| "invalid UTF-8".into()),
+            Self::Latin1 => return Ok(data.into_iter().map(char::from).collect()),
+            Self::Windows1252 => (encoding_rs::WINDOWS_1252, "Windows-1252"),
+            Self::ShiftJis => (encoding_rs::SHIFT_JIS, "Shift_JIS"),
+        };
+        encoding
+            .decode_without_bom_handling_and_without_replacement(&data)
+            .map(|text| text.into_owned())
+            .ok_or_else(|| format!("invalid {label}"))
+    }
+}
+
 fn run(name: &str, a: &[V]) -> Data<V> {
     let input = |limit| {
         let s = text(&a[0]);
@@ -31,7 +56,10 @@ fn run(name: &str, a: &[V]) -> Data<V> {
     };
     let s = match name {
         "Bytes.utf8" => return array(input(BYTE_LIMIT)?.as_bytes().to_vec()),
-        "Bytes.from_utf8" => String::from_utf8(bytes(&a[0])?).map_err(|_| "invalid UTF-8")?,
+        "Bytes.from_utf8" => TextEncoding::Utf8.decode(bytes(&a[0])?)?,
+        "Bytes.from_latin1" => TextEncoding::Latin1.decode(bytes(&a[0])?)?,
+        "Bytes.from_windows1252" => TextEncoding::Windows1252.decode(bytes(&a[0])?)?,
+        "Bytes.from_shift_jis" => TextEncoding::ShiftJis.decode(bytes(&a[0])?)?,
         "Bytes.hex" => hex::encode(bytes(&a[0])?),
         "Bytes.from_hex" => {
             return array(hex::decode(input(2 * BYTE_LIMIT)?).map_err(|_| "invalid hex")?);

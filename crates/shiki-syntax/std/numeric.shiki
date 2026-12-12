@@ -265,7 +265,9 @@ pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64
       let valid = number(v)?
       if v.abs() > scale { scale = v.abs() }
     }
-    if scale == 0.0 { return Ok(x) }
+    if scale == 0.0 {
+      return Ok(x)
+    }
     let mut scaled = 0.0
     for v in g {
       let part = v / scale
@@ -293,4 +295,62 @@ pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64
     }
   }
   Err("optimization did not converge")
+}
+
+// Integrate in acquisition order, including reversals in a voltage sweep.
+pub fn cumulative_trapezoid(x: Array[F64], y: Array[F64]) -> Result[Array[F64], String] {
+  if x.len() < 2 || x.len() > 65536 || x.len() != y.len() {
+    return Err("expected 2..65536 paired samples")
+  }
+  let mut out = y
+  out[0] = 0.0
+  let mut total = 0.0
+  let mut compensation = 0.0
+  for i in 1..<x.len() {
+    let width = number(x[i] - x[i - 1])?
+    let mean = number(y[i] * 0.5 + y[i - 1] * 0.5)?
+    let corrected = width * mean - compensation
+    let next = number(total + corrected)?
+    compensation = (next - total) - corrected
+    total = next
+    out[i] = total
+  }
+  Ok(out)
+}
+
+pub fn trapezoid(x: Array[F64], y: Array[F64]) -> Result[F64, String] {
+  let area = cumulative_trapezoid(x, y)?
+  Ok(area[area.len() - 1])
+}
+
+// Differentiate a local quadratic on a possibly uneven grid. At the
+// endpoints evaluate the same quadratic as at the adjacent interior point.
+pub fn gradient(x: Array[F64], y: Array[F64]) -> Result[Array[F64], String] {
+  let n = x.len()
+  if n < 2 || n > 65536 || n != y.len() {
+    return Err("expected 2..65536 paired samples")
+  }
+  let mut out = y
+  let mut h = number(x[1] - x[0])?
+  if h == 0.0 {
+    return Err("repeated coordinate")
+  }
+  let mut slope = number((y[1] - y[0]) / h)?
+  if n == 2 {
+    return Ok([slope, slope])
+  }
+  for i in 1..<(n - 1) {
+    let k = number(x[i + 1] - x[i])?
+    if k == 0.0 || (h > 0.0) != (k > 0.0) {
+      return Err("gradient coordinates must be strictly monotone")
+    }
+    let next = number((y[i + 1] - y[i]) / k)?
+    let curvature = number((next - slope) / number(h + k)?)?
+    if i == 1 { out[0] = number(slope - h * curvature)? }
+    out[i] = number(slope + h * curvature)?
+    if i == n - 2 { out[n - 1] = number(next + k * curvature)? }
+    h = k
+    slope = next
+  }
+  Ok(out)
 }

@@ -1,0 +1,18 @@
+import std.data as data
+
+struct Measurement {
+  @csv("time/s") time: F64,
+  @csv("<I>/mA") current: Option[F64],
+  @csv("cycle number") cycle: Int,
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let text = "cycle number\ttime/s\t<I>/mA\n1\t0,25\t-1,2e-3\n2\t1,5\t\n"
+  let rows: Array[Measurement] = Csv.decode_with(text, '\t', ',')?
+  let output = Csv.encode_with(rows, ';', ',')?
+  assert Csv.decode_with(output, ';', ',') == Ok(rows)
+  let df = data.read_csv_with(text, '\t', ',')?
+  println(data.ints(df, "cycle number")?.values)
+  println(data.floats(df, "<I>/mA")?.values)
+  Ok(())
+}

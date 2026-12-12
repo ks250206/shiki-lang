@@ -572,13 +572,14 @@ impl Lower<'_> {
                 let args = self.args(a);
                 let id = n.text.as_str();
                 if let Some(schema) = self.checked.globals.codecs.get(&n.span) {
+                    let columns = self.checked.globals.csv_columns(id, schema);
                     let shape = schema.source();
                     if crate::standard::is_format(id) {
                         return format!(
                             "standard::formats::convert(&{shape},{id:?},&{args}[0],{s:?})?"
                         );
                     }
-                    return format!("({shape}).run({id:?},&{args}[0],{s:?})?");
+                    return format!("({shape}).run_args({id:?},&{args},&{columns:?},{s:?})?");
                 }
                 match id {
                     _ if self.locals.contains(id) => {

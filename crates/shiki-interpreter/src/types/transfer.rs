@@ -60,8 +60,9 @@ impl Globals<'_> {
                 // Each permitted resource has its own synchronization. Other
                 // host handles stay local until audited for cross-thread use.
                 Ty::Resource(
-                    "Semaphore" | "Mutex" | "TcpStream" | "TcpChunks" | "AiStream" | "HttpClient"
-                    | "HttpServer" | "HttpExchange" | "WebSocket" | "WebSocketMessages",
+                    "Semaphore" | "Mutex" | "TcpStream" | "TcpChunks" | "FileLines" | "AiStream"
+                    | "HttpClient" | "HttpServer" | "HttpExchange" | "WebSocket"
+                    | "WebSocketMessages",
                 ) => {}
                 Ty::Resource(_) => return false,
                 Ty::Param(_)

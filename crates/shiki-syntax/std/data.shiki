@@ -88,6 +88,82 @@ pub fn frame(columns: Array[Column]) -> Result[DataFrame, String] {
   Ok(DataFrame { columns: columns, schema: fields, rows: n })
 }
 
+pub fn read_csv(text: String) -> Result[DataFrame, String] {
+  read_csv_with(text, ',', '.')
+}
+
+pub fn read_csv_with(text: String, delimiter: Char, decimal: Char) -> Result[DataFrame, String] {
+  if decimal != '.' && decimal != ',' {
+    return Err("expected '.' or ',' decimal mark")
+  }
+  let raw = Csv.columns(text, delimiter)?
+  let mut columns: Array[Column] = []
+  for column in raw {
+    let (name, values) = column
+    columns = columns.push(csv_column(name, values, decimal))
+  }
+  frame(columns)
+}
+
+fn csv_float(text: String, decimal: Char) -> Option[F64] {
+  if decimal == ',' {
+    if text.contains(".") {
+      return None
+    }
+    if text.contains(",") {
+      let parts = text.split(",")
+      if parts.len() != 2 {
+        return None
+      }
+      return (parts[0] + "." + parts[1]).to_f64()
+    }
+  }
+  text.to_f64()
+}
+
+// Inspect a full column before converting. Keep original strings if the
+// complete column has no common numeric or boolean representation.
+fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Column {
+  let mut missing = false
+  let mut present = false
+  let mut integers = true
+  let mut floats = true
+  let mut booleans = true
+  for value in values {
+    if value.is_none() {
+      missing = true
+    } else {
+      present = true
+      let text = value.unwrap_or("")
+      if text != "true" && text != "false" { booleans = false }
+      match text.to_int() {
+        Some(n) => {
+          // Avoid rounding large integral identifiers in mixed columns.
+          if n > 9007199254740992 || n < -9007199254740992 { floats = false }
+        },
+        None => {
+          integers = false
+          let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
+          if !fraction || csv_float(text, decimal).is_none() { floats = false }
+        },
+      }
+    }
+  }
+  if present && integers {
+    let xs = values.iter().map(fn(v: Option[String]) { match v { Some(s) => s.to_int(), None => None, } }).collect()
+    return Ints(Series { name: name, nullable: missing, values: xs })
+  }
+  if present && floats {
+    let xs = values.iter().map(fn(v: Option[String]) { match v { Some(s) => csv_float(s, decimal), None => None, } }).collect()
+    return Floats(Series { name: name, nullable: missing, values: xs })
+  }
+  if present && booleans {
+    let xs = values.iter().map(fn(v: Option[String]) { match v { Some(s) => Some(s == "true"), None => None, } }).collect()
+    return Bools(Series { name: name, nullable: missing, values: xs })
+  }
+  Strings(Series { name: name, nullable: missing, values: values })
+}
+
 pub fn validate(df: DataFrame, schema: Array[Field]) -> Result[DataFrame, String] {
   if df.schema != schema {
     return Err("schema mismatch")
@@ -367,7 +443,9 @@ pub fn with_column(df: DataFrame, c: Column) -> Result[DataFrame, String] {
     Floats(s) => (s.name, s.values.len()),
     Bools(s) => (s.name, s.values.len()),
   }
-  if n != df.rows { return Err("column length mismatch: " + name) }
+  if n != df.rows {
+    return Err("column length mismatch: " + name)
+  }
   let mut columns = df.columns
   for i in 0..<columns.len() {
     if df.schema[i].name == name {

@@ -37,10 +37,31 @@ function byteMethod(op, value, span) {
     }
     const bytes = checkedBytes(value);
     if (op === "Bytes.from_utf8") return ok(utf8(bytes));
+    if (op === "Bytes.from_windows1252" || op === "Bytes.from_shift_jis") {
+      const encoding = op === "Bytes.from_windows1252" ? "Windows-1252" : "Shift_JIS";
+      try {
+        const decoder = new TextDecoder(encoding, { fatal: true });
+        if (encoding === "Windows-1252") return ok(decoder.decode(bytes));
+        // Some ICU versions permute the ASCII controls 1A, 1C and 7F,
+        // and reject standalone 80. Preserve them at character boundaries.
+        let start = 0, result = "";
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          if ((b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc)) i++;
+          else if (b === 0x1a || b === 0x1c || b === 0x7f || b === 0x80) {
+            if (i > start) result += decoder.decode(bytes.subarray(start, i));
+            result += String.fromCharCode(b);
+            start = i + 1;
+          }
+        }
+        return ok(result + decoder.decode(bytes.subarray(start)));
+      } catch { return err("invalid " + encoding); }
+    }
     if (op === "Bytes.hex") return ok(Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""));
     let raw = "";
     for (let i = 0; i < bytes.length; i += 8192)
       raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    return ok(btoa(raw));
+    // TextDecoder treats the Latin-1 label as Windows-1252.
+    return ok(op === "Bytes.from_latin1" ? raw : btoa(raw));
   } catch (e) { return err(e.message); }
 }

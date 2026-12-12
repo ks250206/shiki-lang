@@ -56,6 +56,7 @@ pub const EFFECTS: &[&str] = &[
     "Network",
     "Process",
     "Random",
+    "Serial",
     "Unsafe",
 ];
 
@@ -440,9 +441,30 @@ fn declarations(
                 let generics = p.type_parameters()?;
                 p.open_block()?;
                 let mut fields = vec![];
+                let mut csv_names = std::collections::BTreeMap::new();
                 while !p.at("}") && !p.at("invariant") {
-                    let public = p.eat("pub");
+                    let mut public = p.eat("pub");
+                    let alias = if p.eat("@") {
+                        p.expect("csv")?;
+                        p.expect("(")?;
+                        if p.token().kind != Kind::String {
+                            return p.error("expected a CSV header string");
+                        }
+                        let Literal::String(label) = lexer::literal(p.bump(), p.source, false)?
+                        else {
+                            unreachable!()
+                        };
+                        p.expect(")")?;
+                        p.nl();
+                        public = public || p.eat("pub");
+                        Some(label)
+                    } else {
+                        None
+                    };
                     let (mut field, ty) = p.parameter()?;
+                    if let Some(label) = alias {
+                        csv_names.insert(field.text.clone(), label);
+                    }
                     field.public = public;
                     fields.push((field, ty));
                     if !p.separators() && !p.at("}") {
@@ -469,6 +491,7 @@ fn declarations(
                     name,
                     generics,
                     fields,
+                    csv_names,
                 });
                 p.finish(mark, "Struct")?;
             } else if !test && (p.at("enum") || p.at("affine")) {
@@ -1979,11 +2002,18 @@ impl<'a> Parser<'a> {
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "capture" | "handle")
                 || matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
+                || name.text == "Csv"
+                    && !self.locals.contains(&name.text)
+                    && matches!(
+                        self.next_text(),
+                        "encode_with" | "decode_with" | "encode_sorted" | "columns"
+                    )
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")
                 || matches!(
                     name.text.as_str(),
                     "Task"
+                        | "Serial"
                         | "Tcp"
                         | "Http"
                         | "WebSocket"
@@ -2174,6 +2204,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         generics: vec![],
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
+        csv_names: Default::default(),
     };
     let wrapped = expr(ExprKind::Validated(
         name.clone().into(),
