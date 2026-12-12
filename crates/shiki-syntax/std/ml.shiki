@@ -260,13 +260,14 @@ fn dot(x: Array[F64], weights: Array[F64], block: Int) -> F64 {
   s
 }
 
-fn minimize(loss: fn(Array[F64]) -> F64, count: Int, rate: F64, steps: Int) -> Result[Array[F64], String] {
-  if !rate.is_finite() || rate <= 0.0 || steps < 1 || steps > 10000 || count > 65536 {
+fn minimize(loss: fn(Array[F64]) -> F64, count: Int, rate: F64, steps: Int, tolerance: F64) -> Result[Array[F64], String] {
+  if !rate.is_finite() || rate <= 0.0 || steps < 1 || steps > 10000 || count > 65536 || !tolerance.is_finite() || tolerance < 0.0 {
     return Err("invalid optimization parameters")
   }
   let mut p = (0..<count).map(fn(i: Int) { 0.0 }).collect()
   for step in 0..<steps {
     let g = p.grad(loss)?
+    if tolerance > 0.0 && g.iter().all(fn(x: F64) { x.abs() <= tolerance }) { break }
     for j in 0..<count {
       p[j] -= rate * g[j]
       if !p[j].is_finite() {
@@ -283,6 +284,10 @@ pub struct Regressor {
 }
 
 pub fn fit_linear(rows: Array[Array[F64]], y: Array[F64], rate: F64, steps: Int) -> Result[Regressor, String] {
+  fit_linear_tol(rows, y, rate, steps, 0.0)
+}
+
+pub fn fit_linear_tol(rows: Array[Array[F64]], y: Array[F64], rate: F64, steps: Int, tolerance: F64) -> Result[Regressor, String] {
   if rows.len() != y.len() {
     return Err("sample count mismatch")
   }
@@ -296,7 +301,7 @@ pub fn fit_linear(rows: Array[Array[F64]], y: Array[F64], rate: F64, steps: Int)
     }
     total / x.len().to_f64()
   }
-  let w = minimize(loss, scales.len() + 1, rate, steps)?
+  let w = minimize(loss, scales.len() + 1, rate, steps, tolerance)?
   Ok(Regressor { scales: scales, weights: w })
 }
 
@@ -333,6 +338,10 @@ fn normalizer(z: Array[F64]) -> F64 {
 }
 
 pub fn fit_softmax(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rate: F64, steps: Int) -> Result[Classifier, String] {
+  fit_softmax_tol(rows, labels, classes, rate, steps, 0.0)
+}
+
+pub fn fit_softmax_tol(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rate: F64, steps: Int, tolerance: F64) -> Result[Classifier, String] {
   if rows.len() != labels.len() || classes < 2 || classes > rows.len() || classes > 65536 {
     return Err("invalid class or sample count")
   }
@@ -356,7 +365,7 @@ pub fn fit_softmax(rows: Array[Array[F64]], labels: Array[Int], classes: Int, ra
     }
     total / x.len().to_f64()
   }
-  let w = minimize(loss, (scales.len() + 1) * classes, rate, steps)?
+  let w = minimize(loss, (scales.len() + 1) * classes, rate, steps, tolerance)?
   Ok(Classifier { scales: scales, weights: w, classes: classes })
 }
 
@@ -377,4 +386,149 @@ pub fn classify(model: Classifier, row: Array[F64]) -> Result[Int, String] {
     if scores[k] > scores[best] { best = k }
   }
   Ok(best)
+}
+
+// Householder QR on the standardized dynamic design, including intercept.
+// Apply every reflector to the target as well. Never form X^T X.
+pub fn fit_linear_qr(rows: Array[Array[F64]], y: Array[F64]) -> Result[Regressor, String] {
+  if rows.len() != y.len() {
+    return Err("sample count mismatch")
+  }
+  let scales = columns(rows)?
+  let n = rows.len()
+  let d = scales.len() + 1
+  if n < d || n > 65536 / d {
+    return Err("invalid QR dimensions")
+  }
+  let x = design(rows, scales)?
+  let mut a = (0..<(n * d)).map(fn(i: Int) { x[i % n][i / n] }).collect()
+  let mut rhs = y
+  for v in y { if !v.is_finite() {
+      return Err("non-finite target")
+    }
+  }
+  let mut reflection = y
+  for k in 0..<d {
+    let mut norm = 0.0
+    for i in k..<n {
+      let v = a[k * n + i]
+      norm += v * v
+    }
+    norm = norm.sqrt()
+    if !norm.is_finite() || norm <= 2.220446049250313e-16 * n.to_f64() * n.to_f64().sqrt() {
+      return Err("rank deficient design")
+    }
+    let sign = if a[k * n + k] >= 0.0 { 1.0 } else { -1.0 }
+    let first = a[k * n + k] + sign * norm
+    let beta = sign * first / norm
+    for i in k..<n { reflection[i] = if i == k { 1.0 } else { a[k * n + i] / first } }
+    for j in (k + 1)..<(d + 1) {
+      let mut dot = 0.0
+      for i in k..<n {
+        let v = if j == d { rhs[i] } else { a[j * n + i] }
+        dot += v * reflection[i]
+      }
+      for i in k..<n {
+        let change = beta * dot * reflection[i]
+        if j == d { rhs[i] -= change } else { a[j * n + i] -= change }
+      }
+    }
+    a[k * n + k] = -sign * norm
+  }
+  let mut w = (0..<d).map(fn(j: Int) { 0.0 }).collect()
+  for k in 0..<d {
+    let i = d - k - 1
+    let mut v = rhs[i]
+    for j in (i + 1)..<d { v -= a[j * n + i] * w[j] }
+    w[i] = v / a[i * n + i]
+    if !w[i].is_finite() {
+      return Err("non-finite QR solution")
+    }
+  }
+  Ok(Regressor { scales: scales, weights: w })
+}
+
+pub struct RegressionScores {
+  pub predictions: Array[F64],
+  pub rmse: F64,
+  pub mae: F64,
+}
+
+pub fn cross_validate_linear(rows: Array[Array[F64]], y: Array[F64], k: Int, seed: Int) -> Result[RegressionScores, String] {
+  let n = rows.len()
+  if n != y.len() || k < 2 || k > n {
+    return Err("invalid cross-validation inputs")
+  }
+  let order = shuffle(n, seed)?
+  let mut out = y
+  let mut abs_error = 0.0
+  let mut squared = 0.0
+  for i in 0..<k {
+    let part = partition(order, n * i / k, n * (i + 1) / k)
+    let training = part.train.iter().map(fn(j: Int) { rows[j] }).collect()
+    let model = fit_linear_qr(training, select(y, part.train)?)?
+    for j in part.test {
+      out[j] = predict_linear(model, rows[j])?
+      let error = out[j] - y[j]
+      abs_error += error.abs()
+      squared += error * error
+    }
+  }
+  if !squared.is_finite() {
+    return Err("non-finite prediction error")
+  }
+  Ok(RegressionScores { predictions: out, rmse: (squared / n.to_f64()).sqrt(), mae: abs_error / n.to_f64() })
+}
+
+pub struct MulticlassScores {
+  pub predictions: Array[Int],
+  pub accuracy: F64,
+}
+
+// Stratify in shuffled order. Rotate the starting fold across classes so
+// fold sizes differ by at most one, including the case k > class size.
+pub fn cross_validate_softmax(rows: Array[Array[F64]], labels: Array[Int], classes: Int, k: Int, seed: Int, rate: F64, steps: Int) -> Result[MulticlassScores, String] {
+  let n = rows.len()
+  if n != labels.len() || k < 2 || k > n || classes < 2 || classes > n / 2 {
+    return Err("invalid cross-validation inputs")
+  }
+  let order = shuffle(n, seed)?
+  let mut counts = (0..<classes).map(fn(i: Int) { 0 }).collect()
+  for c in labels {
+    if c < 0 || c >= classes {
+      return Err("label outside class range")
+    }
+    counts[c] += 1
+  }
+  let mut next = 0
+  for i in 0..<classes {
+    if counts[i] < 2 {
+      return Err("each class needs at least two examples")
+    }
+    let size = counts[i]
+    counts[i] = next
+    next += size
+  }
+  let mut folds = labels
+  for id in order {
+    let label = labels[id]
+    folds[id] = counts[label] % k
+    counts[label] += 1
+  }
+  let mut out = labels
+  let assigned = folds
+  let mut correct = 0
+  for i in 0..<k {
+    let train = order.iter().filter(fn(j: Int) { assigned[j] != i }).collect()
+    let x = train.iter().map(fn(j: Int) { rows[j] }).collect()
+    let y = train.iter().map(fn(j: Int) { labels[j] }).collect()
+    let model = fit_softmax(x, y, classes, rate, steps)?
+    for j in order {
+      if folds[j] == i {
+        out[j] = classify(model, rows[j])?
+        if out[j] == labels[j] { correct += 1 }
+      }
+    }
+  }
+  Ok(MulticlassScores { predictions: out, accuracy: correct.to_f64() / n.to_f64() })
 }

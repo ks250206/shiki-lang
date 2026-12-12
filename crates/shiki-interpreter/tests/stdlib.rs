@@ -399,3 +399,64 @@ fn main() { assert run().unwrap_or(false) }
 "#,
     );
 }
+
+#[test]
+fn adaptive_ode_spline_and_multivariate_search() {
+    verify(
+        r#"
+import std.numeric as num
+fn oscillator(t: F64, y: Array[F64]) -> Array[F64] { [y[1],-y[0]] }
+fn bowl(x: Array[F64]) -> F64 {
+  let a = x[0] - 3.0
+  let b = x[1] + 2.0
+  a*a + 2.0*b*b
+}
+fn test() -> Result[Unit,String] {
+  let y = num.rk45(oscillator,0.0,1.5707963267948966,[1.0,0.0],1.0e-10,1.0e-10)?
+  assert y[0].abs() < 1.0e-8 && (y[1]+1.0).abs() < 1.0e-8
+  let back = num.rk45(oscillator,1.5707963267948966,0.0,y,1.0e-10,1.0e-10)?
+  assert (back[0]-1.0).abs() < 1.0e-8 && back[1].abs() < 1.0e-8
+  assert num.rk45(oscillator,0.0,1.0,y,0.0,0.0).is_err()
+  assert num.rk45(fn(t: F64, y: Array[F64]) { [t] },0.0,1.0,y,0.01,0.0).is_err()
+  assert num.spline([0.0,1.0,2.0],[0.0,1.0,0.0],0.5)? == 0.6875
+  assert num.spline([0.0,2.0],[1.0,5.0],0.5)? == 2.0
+  assert num.spline([0.0,0.0],[1.0,3.0],0.0).is_err()
+  assert num.spline([0.0,1.0],[1.0,3.0],2.0).is_err()
+  let p = num.minimize_nd(bowl,[5.0,4.0],1.0e-7,128)?
+  assert (p[0]-3.0).abs() < 1.0e-6 && (p[1]+2.0).abs() < 1.0e-6
+  assert num.minimize_nd(bowl,[5.0,4.0],1.0e-7,1).is_err()
+  Ok(())
+}
+fn main() { assert test().is_ok() }
+"#,
+    );
+}
+
+#[test]
+fn qr_agrees_with_gradient_and_out_of_fold_predictions() {
+    verify(
+        r#"
+import std.ml as ml
+fn test() -> Result[Unit,String] {
+  let x = [[0.0,0.0],[0.0,1.0],[1.0,0.0],[1.0,1.0],[2.0,0.0],[2.0,1.0],[3.0,0.0],[3.0,1.0]]
+  let y = [1.0,4.0,3.0,6.0,5.0,8.0,7.0,10.0]
+  let qr = ml.fit_linear_qr(x,y)?
+  let gd = ml.fit_linear_tol(x,y,0.5,1000,1.0e-9)?
+  let p = ml.predict_linear(qr,[4.0,5.0])?
+  assert (p-24.0).abs() < 1.0e-9 && (ml.predict_linear(gd,[4.0,5.0])?-p).abs() < 1.0e-8
+  let scores = ml.cross_validate_linear(x,y,4,42)?
+  assert scores.rmse < 1.0e-9 && scores.mae < 1.0e-9
+  assert ml.fit_linear_qr([[1.0,1.0],[2.0,2.0],[3.0,3.0]],[0.0,0.0,0.0]).is_err()
+  assert ml.fit_linear_tol(x,y,0.5,10,-0.1).is_err()
+  let data = [[-2.0,-1.0],[-2.1,-1.1],[2.0,-1.0],[2.1,-1.1],[0.0,2.0],[0.0,2.1]]
+  let labels = [0,0,1,1,2,2]
+  let score = ml.cross_validate_softmax(data,labels,3,2,42,0.5,5)?
+  assert score.predictions == labels && score.accuracy == 1.0
+  assert ml.cross_validate_softmax(data,[0,0,0,1,1,2],3,2,42,0.5,5).is_err()
+  assert ml.fit_softmax_tol(data,labels,3,0.4,100,1.0).is_ok()
+  Ok(())
+}
+fn main() { assert test().is_ok() }
+"#,
+    );
+}
