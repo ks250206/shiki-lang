@@ -22,10 +22,102 @@ impl Diagnostic {
 }
 pub type Fallible<T> = Result<T, Diagnostic>;
 
+// I64 uses the existing Int representation. Keep the other widths distinct
+// even when their values fit in an Int. Checked operations use the target
+// width, including for signed MIN % -1 and the full U128 range.
+macro_rules! fixed_widths {
+    ($($tag:ident : $repr:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Width { $($tag),+ }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Fixed { $($tag($repr)),+ }
+
+        impl Width {
+            pub const ALL: &[Self] = &[$(Self::$tag),+];
+
+            pub fn named(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($tag) => Some(Self::$tag),)+
+                    _ => None,
+                }
+            }
+            pub fn conversion(name: &str) -> Option<Self> {
+                match name {
+                    $(concat!("to_", stringify!($repr)) => Some(Self::$tag),)+
+                    _ => None,
+                }
+            }
+            pub fn suffix(self) -> &'static str {
+                match self { $(Self::$tag => stringify!($repr)),+ }
+            }
+            pub fn parse(self, digits: &str, radix: u32) -> Option<Fixed> {
+                match self {
+                    $(Self::$tag => <$repr>::from_str_radix(digits, radix).ok().map(Fixed::$tag)),+
+                }
+            }
+            pub fn from_int(self, n: i64) -> Option<Fixed> {
+                match self { $(Self::$tag => n.try_into().ok().map(Fixed::$tag)),+ }
+            }
+            pub fn limit(self, name: &str) -> Option<Fixed> {
+                match (self, name) {
+                    $((Self::$tag, "MIN") => Some(Fixed::$tag(<$repr>::MIN)),
+                      (Self::$tag, "MAX") => Some(Fixed::$tag(<$repr>::MAX)),)+
+                    _ => None,
+                }
+            }
+        }
+        impl Fixed {
+            pub fn width(self) -> Width {
+                match self { $(Self::$tag(_) => Width::$tag),+ }
+            }
+            pub fn to_int(self) -> Option<i64> {
+                match self { $(Self::$tag(x) => x.try_into().ok()),+ }
+            }
+            pub fn to_f64(self) -> f64 {
+                match self { $(Self::$tag(x) => x as f64),+ }
+            }
+            pub fn checked_neg(self) -> Option<Self> {
+                match self { $(Self::$tag(x) => x.checked_neg().map(Self::$tag)),+ }
+            }
+            pub fn binary(self, op: &str, rhs: Self) -> Option<Self> {
+                match (self, rhs) {
+                    $((Self::$tag(x), Self::$tag(y)) => match op {
+                        "+" | "checked_add" => x.checked_add(y),
+                        "-" | "checked_sub" => x.checked_sub(y),
+                        "*" | "checked_mul" => x.checked_mul(y),
+                        "/" | "checked_div" => x.checked_div(y),
+                        "%" | "checked_rem" => x.checked_rem(y),
+                        "wrapping_add" => Some(x.wrapping_add(y)),
+                        "saturating_add" => Some(x.saturating_add(y)),
+                        "&" => Some(x & y),
+                        "|" => Some(x | y),
+                        "^" => Some(x ^ y),
+                        "<<" => x.checked_shl(y.try_into().ok()?),
+                        ">>" => x.checked_shr(y.try_into().ok()?),
+                        _ => None,
+                    }.map(Self::$tag),)+
+                    _ => None,
+                }
+            }
+        }
+        impl std::fmt::Display for Fixed {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self { $(Self::$tag(x) => x.fmt(f)),+ }
+            }
+        }
+    };
+}
+
+fixed_widths!(I8: i8, I16: i16, I32: i32, I128: i128,
+              U8: u8, U16: u16, U32: u32, U64: u64, U128: u128);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
     Unit,
     Int(i64),
+    Fixed(Box<Fixed>),
+    Narrow(Dtype, f64),
     Float(f64),
     Bool(bool),
     String(String),
@@ -103,9 +195,61 @@ impl std::fmt::Display for Dimension {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dtype {
+    F16,
+    BF16,
     F32,
     F64,
 }
+impl Dtype {
+    pub const ALL: [Self; 4] = [Self::F16, Self::BF16, Self::F32, Self::F64];
+
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "F16" => Some(Self::F16),
+            "BF16" => Some(Self::BF16),
+            "F32" => Some(Self::F32),
+            "F64" => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    pub fn conversion(name: &str) -> Option<Self> {
+        match name {
+            "to_f16" => Some(Self::F16),
+            "to_bf16" => Some(Self::BF16),
+            "to_f32" => Some(Self::F32),
+            _ => None,
+        }
+    }
+
+    // Round binary64 directly to the target grid, without a binary32
+    // intermediate that could turn a near-tie into an exact midpoint.
+    pub fn round(self, x: f64) -> f64 {
+        let (fraction, max_exp) = match self {
+            Self::F16 => (10, 15),
+            Self::BF16 => (7, 127),
+            Self::F32 => return (x as f32).into(),
+            Self::F64 => return x,
+        };
+        if !x.is_finite() {
+            return x;
+        }
+        let exp = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+        if exp > max_exp {
+            return f64::INFINITY.copysign(x);
+        }
+        // Below the smallest normal, the subnormal spacing is constant.
+        let power = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
+        let unit = power(exp.max(1 - max_exp) - fraction);
+        let y = (x / unit).round_ties_even() * unit;
+        if y.abs() >= power(max_exp + 1) {
+            f64::INFINITY.copysign(x)
+        } else {
+            y
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Numeric {
     Quantity(Dimension),

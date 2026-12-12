@@ -36,7 +36,40 @@ shiki inspect twice.shiki
 shiki patch twice.shiki edit.json
 ```
 
-現在は、単一ファイルにある1つの Hole を対象にしています。置換式を括弧で囲み、変更後のプログラムを再検査します。成功すると新しいソースを標準出力に表示します。元のファイルは保持されます。
+`schemaVersion` が `1` の場合、単一ファイルにある1つの Hole を対象にします。置換式を括弧で囲み、変更後のプログラムを再検査します。成功すると新しいソースを標準出力に表示します。元のファイルは保持されます。
+
+### 複数ファイルをまとめて検査する
+
+次の2つのファイルを同じディレクトリに保存し、`shiki inspect main.shiki` を実行してみましょう。
+
+```text title="main.shiki"
+import calc
+fn answer()->Int { calc.scale(?input) }
+```
+
+```text title="calc.shiki"
+pub fn scale(n:Int)->Int { n * ?factor }
+```
+
+`import` があると、`inspect` は形式 `2` で、読み込んだファイルごとの `revisions` と、各 Hole の `file`、`name`、`startByte` などを返します。`.` は最初に指定したファイル、`calc` は `calc.shiki` を表します。
+
+```json title="edits.json"
+{
+  "schemaVersion": 2,
+  "revisions": {
+    ".": "sha256:f0aa5015dbe198ed839bb3bdb2b8adcd2bdc9f61959e1d8d6f98402589d41f5d",
+    "calc": "sha256:8cfd98791a531034a0e5b3424387f02c5d3cfbbcf9e81e9f6cb40194c72e8bef"
+  },
+  "edits": [
+    {"file": ".", "startByte": 42, "hole": "input", "replacement": "21"},
+    {"file": "calc", "startByte": 31, "hole": "factor", "replacement": "2"}
+  ]
+}
+```
+
+上の例は行末に LF を使い、最後の行にも改行を入れました。手元の `inspect` の結果に合わせてハッシュと位置を転記し、`shiki patch main.shiki edits.json` を実行します。成功すると JSON の `sources` に変更したファイルの全文が入り、`revisions` に変更後のハッシュが入ります。
+
+変更しない依存先もハッシュの照合対象です。すべての Hole を1回ずつ埋め、プログラム全体の検査に通ったときだけ候補が返ります。`patch` はファイルを上書きせず、式も実行しません。
 
 ## Notebook で依存するセルを再計算する
 
@@ -56,7 +89,7 @@ shiki notebook examples/notebook.shiki --approve show
 
 最初の実行では `show` が `approval_required` になります。2回目は `show` の `stdout` に `42` が入ります。副作用は現在 `Console` だけを許可できます。承認のない依存先を持つセルは `blocked` です。
 
-`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で、[ヒストグラムを操作できる HTML](../plot/) を保存できます。Notebook から読み込めるのは、同梱の `std.plot` のみです。HTML に出力するときも、Console を使うセルには同じ承認が必要です。
+`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で、[ヒストグラムを操作できる HTML](../plot/) を保存できます。図を描く `std.plot` は処理系に同梱されています。HTML に出力するときも、Console を使うセルには同じ承認が必要です。
 
 `shiki notebook --stdio` を起動し、次の JSON を1行ずつ入力すると、同じセッションで更新できます。
 
@@ -67,6 +100,19 @@ shiki notebook examples/notebook.shiki --approve show
 
 2行目では `x` と `y` が `computed`、`z` は `cached` になります。表示を許可する場合はその更新に `"approve": ["show"]` を加えます。キャッシュも承認もファイルには保存されません。
 
+### インポート先を更新する
+
+手元のモジュールを使うときは、更新ごとに `modules` にモジュール名とソース全文を渡します。たとえば次の2行では、`calibration` の定義だけが変わっています。
+
+```jsonl
+{"source":"import calibration as c\nfn x()->Int{c.value()} fn y()->Int{x()+2} fn z()->Int{7}","modules":{"calibration":"pub fn value()->Int{20}"}}
+{"source":"import calibration as c\nfn x()->Int{c.value()} fn y()->Int{x()+2} fn z()->Int{7}","modules":{"calibration":"pub fn value()->Int{40}"}}
+```
+
+`x` と `y` を再計算すると `y` は `22` から `42` に変わります。`z` は `cached` のままです。`calibration` がさらに読み込むモジュールの変更や、同じ別名 `c` の参照先の変更も検出します。更新に失敗すると、直前の成功時のキャッシュが残ります。
+
+1回だけ実行するときは `modules` の中身を JSON ファイルに保存し、`shiki notebook book.shiki --modules modules.json` と指定できます。追加できるのは最大128モジュールで、`std.` で始まる名前は予約されています。Notebook は未指定のファイルを探しに行きません。
+
 ## MCP で検査を使う
 
 MCP クライアントに標準入出力のサーバーを登録します。
@@ -75,7 +121,7 @@ MCP クライアントに標準入出力のサーバーを登録します。
 { "mcpServers": { "shiki": { "command": "shiki", "args": ["mcp", "--stdio"] } } }
 ```
 
-`shiki_inspect` は引数 `source` の文字列を検査します。`shiki_patch` は `source` と上の形式の `patch` を受け取り、変更案を返します。サーバーはファイルの読み書きやプログラムの実行を行いません。
+`shiki_inspect` は引数 `source` の文字列を検査します。`shiki_patch` は `source` と上の形式の `patch` を受け取り、変更案を返します。複数ファイルを扱う場合は、両方のツールに Notebook と同じ形式の `modules` を渡します。サーバーはファイルの読み書きやプログラムの実行を行いません。
 
 ## ローカル AI から整数を受け取る
 
@@ -99,3 +145,26 @@ Err(permission denied: Ai.generate_int)
 ```
 
 `/v1/chat/completions` にプロンプトと出力形式を送ります。機密情報を入力しないでください。応答本文の `{"value":42}` のような整数1個のオブジェクトを検査し、`Ok(42)` を返します。余分なフィールド、重複、文字列の数値、未完の返答は `Err` です。値の正しさは別途検証してください。
+
+## ローカル AI から構造化したデータを受け取る
+
+`Ai.generate` では、必要なデータを Shiki の型で指定できます。次の例では `Summary` の各フィールドから JSON Schema を組み立て、前の例と同じローカルサーバーに送ります。
+
+```shiki
+struct Summary { stable: Bool, readings: Array[F64], note: Option[String] }
+
+async fn main() effects { Async, LLM, Network, Console } {
+  let summary: Result[Summary, String] = await Ai.generate(
+    "電圧は 2.5 V と 2.5 V。安定性と測定値を返し、注記がなければ null にしてください"
+  )
+  println(summary)
+}
+```
+
+```text title="実行結果"
+Err(permission denied: Ai.generate)
+```
+
+例えば応答本文が `{"value":{"stable":true,"readings":[2.5,2.5],"note":null}}` なら、`note` は `None` になります。すべてのフィールドが必須です。`"2.5"` のように文字列で返された数値や余分なキー、重複キー、ツール呼び出し、未完の応答は拒否します。
+
+[JSON に変換できる型](../data-exchange/)を使います。モデル側が配列・列挙型などに必要な JSON Schema の記法を受け付けない場合もあります。検査に通った値でも、測定値の範囲や結論の妥当性はプログラム側で確かめてください。

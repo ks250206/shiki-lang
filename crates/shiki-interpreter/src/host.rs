@@ -1,6 +1,7 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
-use crate::value::Value;
+use crate::{codec::Shape, value::Value};
 mod files;
+mod structured;
 use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
@@ -47,13 +48,16 @@ pub struct Policy {
 #[derive(Clone, Default)]
 pub(super) struct Control {
     pub profile: Option<crate::eval::Profile>,
-    pub groups: Vec<Arc<AtomicBool>>,
+    pub groups: Vec<(Arc<AtomicBool>, usize)>,
     pub deadline: Option<Instant>,
 }
 impl Control {
     pub fn cancelled(&self) -> bool {
         self.deadline.is_some_and(|d| Instant::now() >= d)
-            || self.groups.iter().any(|flag| flag.load(Ordering::Acquire))
+            || self
+                .groups
+                .iter()
+                .any(|(flag, _)| flag.load(Ordering::Acquire))
     }
     async fn interrupt(&self) {
         let limit = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -124,10 +128,18 @@ impl Policy {
         ctrl: &Control,
         name: &str,
         args: &[Value],
+        schema: Option<&Shape>,
     ) -> std::result::Result<Value, String> {
-        self.invoke(ctrl, name, args).map_err(|e| e.to_string())
+        self.invoke(ctrl, name, args, schema)
+            .map_err(|e| e.to_string())
     }
-    fn invoke(&self, ctrl: &Control, name: &str, a: &[Value]) -> Result<Value> {
+    fn invoke(
+        &self,
+        ctrl: &Control,
+        name: &str,
+        a: &[Value],
+        schema: Option<&Shape>,
+    ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
             "Clock.now_millis" => {
@@ -153,11 +165,11 @@ impl Policy {
             | "Fs.create_dir" | "Fs.list" => {
                 return self.files.call(name, a);
             }
-            "Sql.query_int" => {
+            "Sql.query_int" | "Sql.query" => {
                 if !self.sqlite {
                     return Err(denied());
                 }
-                return query(text(&a[0]), &ints(&a[1]), ctrl).map(int);
+                return query(text(&a[0]), &ints(&a[1]), ctrl, schema);
             }
             "C.abs" => {
                 if !self.c_abs {
@@ -181,10 +193,16 @@ impl Policy {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        rt.block_on(self.execute(ctrl, name, a))
+        rt.block_on(self.execute(ctrl, name, a, schema))
     }
 
-    async fn execute(&self, ctrl: &Control, name: &str, a: &[Value]) -> Result<Value> {
+    async fn execute(
+        &self,
+        ctrl: &Control,
+        name: &str,
+        a: &[Value],
+        schema: Option<&Shape>,
+    ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         if name == "Process.run" {
             let path = text(&a[0]);
@@ -202,10 +220,10 @@ impl Policy {
         tokio::select! {
             biased;
             _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
-            result=self.exchange(name,a)=>result
+            result=self.exchange(name,a,schema)=>result
         }
     }
-    async fn exchange(&self, name: &str, a: &[Value]) -> Result<Value> {
+    async fn exchange(&self, name: &str, a: &[Value], schema: Option<&Shape>) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         if name == "Task.sleep" {
             let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
@@ -215,12 +233,12 @@ impl Policy {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             return Ok(Value::Lit(Literal::Unit));
         }
-        if name == "Ai.generate_int" {
+        if matches!(name, "Ai.generate_int" | "Ai.generate") {
             let ai = self.ai.as_ref().ok_or_else(denied)?;
             if !ai.address.ip().is_loopback() || !self.network.contains(&ai.address) {
                 return Err(denied());
             }
-            return ai.generate(text(&a[0])).await.map(int);
+            return ai.generate(text(&a[0]), schema).await;
         }
         let addr = text(&a[0]).parse::<SocketAddr>()?;
         if !self.network.contains(&addr) {
@@ -238,17 +256,11 @@ impl Policy {
                 read_text(stream).await.map(string)
             }
             "Http.get" => http(stream, addr, s, None).await.map(string),
-            "Rpc.call_int" => {
+            "Rpc.call_int" | "Rpc.call" => {
                 let body =
                     serde_json::json!({"jsonrpc":"2.0","method":s,"params":ints(&a[2]),"id":1});
                 let reply = http(stream, addr, "/", Some(body.to_string())).await?;
-                let msg: serde_json::Value = serde_json::from_str(&reply)?;
-                if msg["jsonrpc"] != "2.0" || msg["id"] != 1 || msg.get("error").is_some() {
-                    return Err("invalid or failed JSON-RPC response".into());
-                }
-                Ok(int(msg["result"]
-                    .as_i64()
-                    .ok_or("expected RPC Int result")?))
+                structured::rpc(&reply, schema)
             }
             "WebSocket.exchange" => {
                 use futures_util::{SinkExt, StreamExt};
@@ -360,7 +372,7 @@ async fn http(
     Ok(String::from_utf8(bytes.to_vec())?)
 }
 
-fn query(sql: &str, args: &[i64], control: &Control) -> Result<i64> {
+fn query(sql: &str, args: &[i64], control: &Control, schema: Option<&Shape>) -> Result<Value> {
     use rusqlite::{
         Connection,
         hooks::{AuthAction, AuthContext, Authorization},
@@ -376,17 +388,23 @@ fn query(sql: &str, args: &[i64], control: &Control) -> Result<i64> {
         } => Authorization::Allow,
         _ => Authorization::Deny,
     }))?;
-    let control = control.clone();
+    let guard = control.clone();
     let mut remaining = 1000;
     db.progress_handler(
         1000,
         Some(move || {
             remaining -= 1;
-            remaining <= 0 || control.cancelled()
+            remaining <= 0 || guard.cancelled()
         }),
     )?;
     let mut stmt = db.prepare(sql)?;
-    if !stmt.readonly() || stmt.column_count() != 1 {
+    if !stmt.readonly() {
+        return Err("expected a read-only query".into());
+    }
+    if let Some(shape) = schema {
+        return structured::rows(&mut stmt, args, shape, control);
+    }
+    if stmt.column_count() != 1 {
         return Err("expected one read-only column".into());
     }
     let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
@@ -394,7 +412,7 @@ fn query(sql: &str, args: &[i64], control: &Control) -> Result<i64> {
     if rows.next()?.is_some() {
         return Err("expected one row".into());
     }
-    Ok(n)
+    Ok(int(n))
 }
 
 // The flat canonical ABI for the single WIT scalar signature is (i64) -> i64.
@@ -430,21 +448,17 @@ struct Ai {
     address: SocketAddr,
     model: String,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Answer {
-    value: i64,
-}
 impl Ai {
-    async fn generate(&self, prompt: &str) -> Result<i64> {
+    async fn generate(&self, prompt: &str, schema: Option<&Shape>) -> Result<Value> {
         // The provider is an explicitly configured local service. No environment keys,
         // project files or tools are forwarded. Untrusted replies are data only.
+        let shape = schema.unwrap_or(&Shape::Int);
         let request = serde_json::json!({
-            "model":self.model, "temperature":0, "max_tokens":64,
+            "model":self.model, "temperature":0, "max_tokens":if schema.is_some() { 1024 } else { 64 },
             "messages":[{"role":"user","content":prompt}],
             "response_format":{"type":"json_schema","json_schema":{
-                "name":"integer_answer","strict":true,
-                "schema":{"type":"object","properties":{"value":{"type":"integer","minimum":i64::MIN,"maximum":i64::MAX}},
+                "name":if schema.is_some() { "shiki_answer" } else { "integer_answer" },"strict":true,
+                "schema":{"type":"object","properties":{"value":structured::json_schema(shape)},
                           "required":["value"],"additionalProperties":false}
             }}
         });
@@ -456,21 +470,6 @@ impl Ai {
             Some(request.to_string()),
         )
         .await?;
-        let msg: serde_json::Value =
-            serde_json::from_str(&response).map_err(|_| "invalid AI response")?;
-        let choice = &msg["choices"][0];
-        if choice["finish_reason"] != "stop"
-            || choice["message"]
-                .get("tool_calls")
-                .is_some_and(|v| !v.is_null())
-        {
-            return Err("incomplete or unsupported AI response".into());
-        }
-        let json = choice["message"]["content"]
-            .as_str()
-            .ok_or("missing AI content")?;
-        serde_json::from_str::<Answer>(json)
-            .map(|a| a.value)
-            .map_err(|_| "invalid AI output, expected an integer value".into())
+        structured::ai(&response, shape)
     }
 }

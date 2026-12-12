@@ -125,3 +125,261 @@ fn unary_holes_use_operator_and_result_constraints() {
     let bad = shiki_syntax::parse("fn bad()->Bool { -?flag }").unwrap();
     assert!(shiki_interpreter::inspect(&bad).is_err());
 }
+
+#[test]
+fn multi_file_patch_checks_one_snapshot_on_cli_and_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let entry = "import math as m\nfn answer()->Int { m.times(?n) + ?n }";
+    let math = "import constants\n// ひとつ\npub fn times(n:Int)->Int { n * ?factor + constants.offset() }";
+    let constants = "pub fn offset()->Int{0}";
+    for (name, source) in [("main", entry), ("math", math), ("constants", constants)] {
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+    }
+    let info = cli()
+        .current_dir(dir)
+        .args(["inspect", "main.shiki"])
+        .output()
+        .unwrap();
+    let info: Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["schemaVersion"], 2);
+    assert_eq!(info["revisions"].as_object().unwrap().len(), 3);
+    let mut edits = Vec::new();
+    for h in info["holes"].as_array().unwrap() {
+        assert_eq!(h["expectedType"], "Int");
+        let expr = if h["file"] == "math" {
+            assert_eq!(h["startByte"], math.find('?').unwrap());
+            "2"
+        } else if h["startByte"] == entry.find('?').unwrap() {
+            "19 + 1"
+        } else {
+            "m.times(1)"
+        };
+        edits.push(json!({"file":h["file"],"hole":h["name"],"startByte":h["startByte"],"replacement":expr}));
+    }
+    let patch = json!({"schemaVersion":2, "revisions":info["revisions"], "edits":edits});
+    let preview = |change: &Value| {
+        fs::write(dir.join("edits.json"), change.to_string()).unwrap();
+        cli()
+            .current_dir(dir)
+            .args(["patch", "main.shiki", "edits.json"])
+            .output()
+            .unwrap()
+    };
+    let output = preview(&patch);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let candidate: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        candidate["sources"]["."],
+        entry
+            .replacen("?n", "(19 + 1)", 1)
+            .replace("?n", "(m.times(1))")
+    );
+    assert_eq!(candidate["sources"]["math"], math.replace("?factor", "(2)"));
+    assert_eq!(
+        candidate["revisions"]["constants"],
+        info["revisions"]["constants"]
+    );
+    assert_ne!(candidate["revisions"]["math"], info["revisions"]["math"]);
+    assert_eq!(fs::read_to_string(dir.join("main.shiki")).unwrap(), entry);
+    assert_eq!(fs::read_to_string(dir.join("math.shiki")).unwrap(), math);
+
+    let messages = session(
+        "mcp",
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shiki_patch",
+            "arguments":{"source":entry,"modules":{"math":math,"constants":constants},"patch":patch}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shiki_inspect",
+            "arguments":{"source":entry,"modules":{"math":math}}}}),
+        ],
+    );
+    assert_eq!(messages[1]["result"]["isError"], false);
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            messages[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        candidate
+    );
+    assert_eq!(messages[2]["result"]["isError"], true);
+
+    let reject = |change: &Value| {
+        let result = preview(change);
+        assert!(!result.status.success(), "{change}");
+        assert!(result.stdout.is_empty());
+    };
+    let i = edits.iter().position(|e| e["file"] == "math").unwrap();
+    for (field, value) in [
+        ("file", json!("outside")),
+        ("hole", json!("wrong")),
+        ("startByte", json!(3)),
+        ("replacement", json!("false")),
+        ("replacement", json!("?unfilled")),
+        ("replacement", json!("1} fn extra() {")),
+    ] {
+        let mut bad = patch.clone();
+        bad["edits"][i][field] = value;
+        reject(&bad);
+    }
+    let mut bad = patch.clone();
+    bad["edits"][0] = edits[1].clone();
+    reject(&bad);
+    bad["edits"].as_array_mut().unwrap().pop();
+    reject(&bad);
+    fs::write(dir.join("constants.shiki"), format!("{constants}\n")).unwrap();
+    let out = preview(&patch);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stale revision"));
+}
+
+#[test]
+fn notebook_tracks_transitive_imports_aliases_and_failed_updates() {
+    let entry = r#"import math as m
+fn x()->Int{m.value()}
+fn y()->Int{x()+1}
+fn z()->String{"m.value()"}
+fn show() effects { Console } { println(y()) }"#;
+    let first = json!({"source":entry,"modules":{
+        "math":"import lib\npub fn value()->Int {lib.raw()}",
+        "lib":"pub fn raw()->Int{41}",
+        "other":"pub fn value()->Int{15}"
+    }});
+    let mut changed = first.clone();
+    changed["modules"]["lib"] = json!("pub fn raw()->Int{43}");
+    let mut invalid = changed.clone();
+    invalid["modules"]["lib"] = json!("pub fn raw()->Int{true}");
+    let mut cycle = changed.clone();
+    cycle["modules"]["lib"] = json!("import math\npub fn raw()->Int{math.value()}");
+    let mut retarget = changed.clone();
+    retarget["source"] = json!(entry.replace("math as m", "other as m"));
+    let mut direct = retarget.clone();
+    direct["modules"]["other"] = json!("pub fn value()->Int{16}");
+    let rows = session(
+        "notebook",
+        &[
+            first.clone(),
+            first,
+            changed.clone(),
+            invalid,
+            cycle,
+            changed,
+            retarget,
+            direct,
+            json!({"source":entry}),
+            json!({"source":entry,"modules":{"std.plot":"fn f(){}"}}),
+        ],
+    );
+    let cell = |i: usize, name: &str| {
+        rows[i]["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == name)
+            .unwrap()
+    };
+    for (i, status, value) in [
+        (0, "computed", "42"),
+        (1, "cached", "42"),
+        (2, "computed", "44"),
+        (5, "cached", "44"),
+        (6, "computed", "16"),
+        (7, "computed", "17"),
+    ] {
+        assert_eq!(cell(i, "x")["status"], status);
+        assert_eq!(cell(i, "y")["status"], status);
+        assert_eq!(cell(i, "y")["value"], value);
+        assert_eq!(cell(i, "show")["status"], "approval_required");
+        if i != 0 {
+            assert_eq!(cell(i, "z")["status"], "cached");
+        }
+    }
+    for i in [3, 4, 8, 9] {
+        assert!(rows[i]["error"].is_string(), "{}", rows[i]);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("book.shiki"), entry).unwrap();
+    fs::write(
+        tmp.path().join("modules.json"),
+        r#"{"math":"pub fn value()->Int{1}"}"#,
+    )
+    .unwrap();
+    let result = cli()
+        .current_dir(tmp.path())
+        .args([
+            "notebook",
+            "book.shiki",
+            "--modules",
+            "modules.json",
+            "--approve",
+            "show",
+        ])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let show = report["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "show")
+        .unwrap();
+    assert_eq!(show["stdout"], "2\n");
+}
+
+#[test]
+fn patch_parses_qualified_literals_in_the_target_alias_environment() {
+    let result = session(
+        "mcp",
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shiki_inspect","arguments":{
+                "source":"import geometry as g\nfn new()->g.Point { ?p }",
+                "modules":{"geometry":"pub struct Point { pub x:Int }"}
+            }}}),
+        ],
+    );
+    let data: Value =
+        serde_json::from_str(result[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let edit = |replacement: &str| {
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shiki_patch","arguments":{
+            "source":"import geometry as g\nfn new()->g.Point { ?p }",
+            "modules":{"geometry":"pub struct Point { pub x:Int }"},
+            "patch":{"schemaVersion":2,"revisions":data["revisions"],
+            "edits":[{"file":".","startByte":data["holes"][0]["startByte"],"hole":"p","replacement":replacement}]}
+        }}})
+    };
+    let replies = session(
+        "mcp",
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            edit("g.Point { x:5 }"),
+            edit("g.Point { x:5 } //"),
+            edit("g.Point { y:5 }"),
+        ],
+    );
+    assert_eq!(replies[1]["result"]["isError"], false, "{replies:?}");
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert_eq!(replies[3]["result"]["isError"], true);
+}
+
+#[test]
+fn notebook_import_keys_use_the_same_unicode_normalization_as_the_parser() {
+    let entry = "import math as é\nfn x()->Int { e\u{301}.value() }";
+    let rows = session(
+        "notebook",
+        &[
+            json!({"source":entry,"modules":{"math":"pub fn value()->Int{1}"}}),
+            json!({"source":entry,"modules":{"math":"pub fn value()->Int{2}"}}),
+        ],
+    );
+    assert_eq!(rows[0]["cells"][0]["value"], "1");
+    assert_eq!(rows[1]["cells"][0]["value"], "2");
+    assert_eq!(rows[1]["cells"][0]["status"], "computed");
+}

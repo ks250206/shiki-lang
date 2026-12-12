@@ -72,3 +72,27 @@ fn main() effects { Console } {
 ```text title="実行結果"
 [false, true, true]
 ```
+
+## 循環する参照をたどる
+
+`values.reachable(links, roots)` は、始点から矢印をたどって到達できる値だけを元の配列順に返します。`links[i]` は `i` 番目の値から直接進める先の添字です。A と B、C と D がそれぞれ互いを参照する例を試しましょう。
+
+```shiki
+fn main() effects { Console } {
+  let labels = ["A", "B", "C", "D"]
+  let links = [[1], [0], [3], [2]]
+  println(labels.reachable(links, [1]))
+  println(labels.reachable(links, [3, 0, 0]))
+  println(labels.reachable(links, []))
+  println(labels.reachable(links, [4]))
+}
+```
+
+```text title="実行結果"
+Ok([A, B])
+Ok([A, B, C, D])
+Ok([])
+Err(graph index out of range)
+```
+
+[Playground で試す](../../playground/?example=cycles)。同じ要素へ何度到達しても、結果には一度だけ現れます。実行時に一時的なグラフを作り、到達できない循環を回収します。元の値は変わりません。要素と始点はそれぞれ最大 65,536 個、矢印は合計 262,144 本までです。個数の不一致、上限超過、範囲外の添字は `Err` になります。

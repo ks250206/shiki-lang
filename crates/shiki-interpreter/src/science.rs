@@ -1,4 +1,4 @@
-//! Shared scientific runtime. F32 tensors round on construction and after
+//! Shared scientific runtime. Lower precision tensors round on construction and after
 //! each operation. Shape, unit and precision survive copies and printing.
 use crate::{autodiff as ad, linear};
 
@@ -52,20 +52,18 @@ pub(super) fn matmul(
 }
 
 pub(crate) fn round(dtype: Dtype, x: f64) -> f64 {
-    if dtype == Dtype::F32 {
-        (x as f32).into()
-    } else {
-        x
-    }
+    dtype.round(x)
 }
 fn data(spec: Numeric, values: Vec<f64>) -> V {
     tracked(spec, values, None)
 }
 
 pub(super) fn tracked(spec: Numeric, mut values: Vec<f64>, nodes: Option<Vec<usize>>) -> V {
-    if let Numeric::Tensor(Dtype::F32, _) = &spec {
+    if let Numeric::Tensor(dt, _) = &spec
+        && *dt != Dtype::F64
+    {
         for x in &mut values {
-            *x = round(Dtype::F32, *x);
+            *x = round(*dt, *x);
         }
     }
     if nodes.is_some() {
@@ -103,7 +101,7 @@ pub fn construct(spec: Numeric, input: V, csv: bool, s: Span) -> Fallible<V> {
     match &spec {
         Numeric::Complex(_) => unreachable!("Complex uses a two-argument call"),
         Numeric::Quantity(_) => Ok(data(spec, vec![scalar(&input)])),
-        Numeric::Tensor(_, shape) if csv => {
+        Numeric::Tensor(dt, shape) if csv => {
             let V::Lit(Literal::String(src)) = input else {
                 unreachable!()
             };
@@ -115,10 +113,7 @@ pub fn construct(spec: Numeric, input: V, csv: bool, s: Span) -> Fallible<V> {
                     let Ok(x) = field.trim().parse::<f64>() else {
                         return bad("invalid numeric cell");
                     };
-                    if !x.is_finite()
-                        || matches!(&spec, Numeric::Tensor(Dtype::F32, _))
-                            && !(x as f32).is_finite()
-                    {
+                    if !round(*dt, x).is_finite() {
                         return bad("non-finite numeric cell");
                     }
                     items.push(x);
@@ -312,7 +307,7 @@ impl Data {
                         return Err(Diagnostic::new(
                             "SHK-B001",
                             span,
-                            "GPU supports +, - and * (F64 requires SHADER_F64)",
+                            "GPU supports +, - and * with F32 or F64 (F64 requires SHADER_F64)",
                         ));
                     }
                     let v = crate::gpu::compute(dt, op, &self.values, &b.values)

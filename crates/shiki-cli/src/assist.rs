@@ -1,10 +1,12 @@
 //! Shared, in-memory compiler tools. MCP never opens paths or evaluates code.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use shiki_interpreter::{Hole, Notebook, check, inspect};
-use shiki_syntax::{Diagnostic, parse};
+mod snapshot;
+use shiki_interpreter::Notebook;
+use shiki_syntax::Diagnostic;
+use snapshot::Snapshot;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, Read, Write},
     process::ExitCode,
@@ -17,47 +19,22 @@ fn diagnostic(e: Diagnostic) -> String {
 fn revision(text: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(text))
 }
-fn holes(text: &str) -> Result<Vec<Hole>> {
-    let p = parse(text).map_err(diagnostic)?;
-    if !p.imports.is_empty() {
-        return Err("this tool accepts one self-contained source file".into());
-    }
-    inspect(&p).map_err(diagnostic)
-}
-fn describe(text: &str) -> Result<Value> {
-    let entries=holes(text)?.into_iter().map(|h|json!({
-        "name":h.name,"expectedType":h.ty.to_string(),"startByte":h.span.start,"endByte":h.span.end
-    })).collect::<Vec<_>>();
-    Ok(json!({"schemaVersion":1,"revision":revision(text),"holes":entries}))
+type Modules = BTreeMap<String, String>;
+
+fn modules(msg: &Value) -> Result<Modules> {
+    msg.get("modules")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| "invalid modules".to_string()))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
-fn patch(text: &str, change: &Value) -> Result<String> {
-    if change["schemaVersion"] != 1 {
-        return Err("SHK-H002 unsupported patch version".into());
-    }
-    if change["revision"] != revision(text) {
-        return Err("SHK-H002 stale revision".into());
-    }
-    let found = holes(text)?;
-    let [hole] = found.as_slice() else {
-        return Err("SHK-H002 expected a single hole".into());
-    };
-    if change["hole"] != hole.name {
-        return Err("SHK-H002 unknown hole".into());
-    }
-    let expr = change["replacement"]
-        .as_str()
-        .ok_or("missing replacement")?;
-    shiki_syntax::parse_expression(expr).map_err(diagnostic)?;
-    let mut next = text.to_owned();
-    next.replace_range(hole.span.start..hole.span.end, &format!("({expr})"));
-    let p = parse(&next).map_err(diagnostic)?;
-    check(&p).map_err(diagnostic)?;
-    Ok(next)
-}
-
-fn cells(book: &mut Notebook, source: &str, approved: BTreeSet<String>) -> Result<Value> {
-    let cells=book.update(source,&approved).map_err(diagnostic)?.into_iter().map(|c|
+fn cells(
+    book: &mut Notebook,
+    source: &str,
+    modules: Modules,
+    approved: BTreeSet<String>,
+) -> Result<Value> {
+    let cells=book.update_with_modules(source,modules,&approved).map_err(diagnostic)?.into_iter().map(|c|
         json!({"name":c.name,"type":c.ty,"dependencies":c.dependencies,"status":c.state,"value":c.value,"stdout":c.output})
     ).collect::<Vec<_>>();
     Ok(json!({"schemaVersion":1,"cells":cells}))
@@ -69,7 +46,7 @@ fn update(book: &mut Notebook, msg: &Value) -> Result<Value> {
         .map(|v| serde_json::from_value(v.clone()).map_err(|_| "invalid approvals"))
         .transpose()?
         .unwrap_or_default();
-    cells(book, source, approved)
+    cells(book, source, modules(msg)?, approved)
 }
 
 fn mcp(msg: Value, ready: &mut bool) -> Option<Value> {
@@ -86,24 +63,39 @@ fn mcp(msg: Value, ready: &mut bool) -> Option<Value> {
         }
         Some("ping") => json!({}),
         _ if !*ready => return Some(error(-32002, "not initialized")),
-        Some("tools/list") => json!({"tools":[
-            {"name":"shiki_inspect","description":"Check self-contained Shiki source and report typed holes","inputSchema":{
-                "type":"object","properties":{"source":{"type":"string"}},"required":["source"]}},
-            {"name":"shiki_patch","description":"Preview one revision-checked typed hole replacement","inputSchema":{
-                "type":"object","properties":{"source":{"type":"string"},"patch":{"type":"object",
-                "properties":{"schemaVersion":{"const":1},"revision":{"type":"string"},"hole":{"type":"string"},"replacement":{"type":"string"}},
-                "required":["schemaVersion","revision","hole","replacement"]}},"required":["source","patch"]}}
-        ]}),
+        Some("tools/list") => {
+            let sources = json!({"type":"object","additionalProperties":{"type":"string"}});
+            json!({"tools":[
+                {"name":"shiki_inspect","description":"Check supplied Shiki source and modules and report typed holes","inputSchema":{
+                    "type":"object","properties":{"source":{"type":"string"},"modules":sources},"required":["source"]}},
+                {"name":"shiki_patch","description":"Preview revision-checked typed hole replacements","inputSchema":{
+                    "type":"object","properties":{"source":{"type":"string"},"modules":sources,"patch":{"type":"object",
+                    "oneOf":[
+                        {"properties":{"schemaVersion":{"const":1},"revision":{"type":"string"},"hole":{"type":"string"},"replacement":{"type":"string"}},
+                        "required":["schemaVersion","revision","hole","replacement"]},
+                        {"properties":{"schemaVersion":{"const":2},"revisions":sources,"edits":{"type":"array","minItems":1,
+                            "items":{"type":"object","properties":{"file":{"type":"string"},"startByte":{"type":"integer","minimum":0},
+                            "hole":{"type":"string"},"replacement":{"type":"string"}},"required":["file","startByte","hole","replacement"]}}},
+                        "required":["schemaVersion","revisions","edits"]}]
+                    }},"required":["source","patch"]}}
+            ]})
+        }
         Some("tools/call") => {
             let args = &msg["params"]["arguments"];
             let Some(src) = args["source"].as_str() else {
                 return Some(error(-32602, "expected source"));
             };
+            let snapshot = || {
+                let mut files = modules(args)?;
+                Snapshot::open(src, |path| {
+                    files
+                        .remove(path)
+                        .ok_or_else(|| io::ErrorKind::NotFound.into())
+                })
+            };
             let response = match msg["params"]["name"].as_str() {
-                Some("shiki_inspect") => describe(src),
-                Some("shiki_patch") => {
-                    patch(src, &args["patch"]).map(|s| json!({"source":s,"revision":revision(&s)}))
-                }
+                Some("shiki_inspect") => snapshot().map(|s| s.describe()),
+                Some("shiki_patch") => snapshot().and_then(|s| s.patch(&args["patch"])),
                 _ => return Some(error(-32602, "unknown tool")),
             };
             let failed = response.is_err();
@@ -152,6 +144,12 @@ fn serve(protocol: bool) -> Result<()> {
 
 fn run(args: &[&str]) -> Result<()> {
     let read = |path: &str| fs::read_to_string(path).map_err(|e| e.to_string());
+    let snapshot = |file: &str| {
+        let project = crate::Project::file(file);
+        Snapshot::open(&read(file)?, |module| {
+            fs::read_to_string(project.module_file(0, module))
+        })
+    };
     match args {
         ["mcp"] | ["mcp", "--stdio"] => serve(true)?,
         ["notebook", "--stdio"] => serve(false)?,
@@ -159,13 +157,26 @@ fn run(args: &[&str]) -> Result<()> {
             let mut approved = BTreeSet::new();
             let html = flags.first() == Some(&"--html");
             let flags = if html { &flags[1..] } else { flags };
+            let mut modules = None;
             for pair in flags.chunks(2) {
+                if let ["--modules", path] = pair
+                    && modules.is_none()
+                {
+                    modules =
+                        Some(serde_json::from_str(&read(path)?).map_err(|_| "invalid modules")?);
+                    continue;
+                }
                 let ["--approve", name] = pair else {
-                    return Err("expected --approve NAME".into());
+                    return Err("expected --approve NAME or --modules FILE".into());
                 };
                 approved.insert(name.to_string());
             }
-            let output = cells(&mut Notebook::default(), &read(file)?, approved)?;
+            let output = cells(
+                &mut Notebook::default(),
+                &read(file)?,
+                modules.unwrap_or_default(),
+                approved,
+            )?;
             if html {
                 let data = output.to_string().replace('<', r"\u003c");
                 println!(
@@ -181,11 +192,16 @@ renderNotebook(document.getElementById("book"),{});
             }
         }
         ["inspect", file] | ["inspect", file, "--format", "json"] => {
-            println!("{}", describe(&read(file)?)?)
+            println!("{}", snapshot(file)?.describe())
         }
         ["patch", file, change] => {
             let patch_doc = serde_json::from_str(&read(change)?).map_err(|e| e.to_string())?;
-            print!("{}", patch(&read(file)?, &patch_doc)?);
+            let result = snapshot(file)?.patch(&patch_doc)?;
+            if let Some(text) = result["source"].as_str() {
+                print!("{text}");
+            } else {
+                println!("{result}");
+            }
         }
         _ => return Err("invalid arguments, see shiki --help".into()),
     }

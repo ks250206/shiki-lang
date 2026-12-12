@@ -140,3 +140,35 @@ fn registry_definitions_are_virtual_and_limited_to_loaded_sources() {
     assert!(result(4).is_null());
     assert!(result(5).is_null());
 }
+
+#[test]
+fn publishes_independent_errors_with_utf16_ranges_and_clears_the_batch() {
+    let path = std::env::temp_dir().join("shiki-lsp-many.shiki");
+    let uri = Url::from_file_path(path).unwrap().to_string();
+    let src = "fn a() { let s = \"🍎\"; let = 1; let x = ; }";
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":src,"version":1}}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"fn a() { assert 1 }\rfn b() { assert 2 }"}]}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"fn a() {}"}]}}),
+        json!({"id":2,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let batches = responses
+        .iter()
+        .filter(|r| r["params"]["uri"] == uri)
+        .map(|r| &r["params"]["diagnostics"])
+        .collect::<Vec<_>>();
+    assert_eq!(batches.len(), 3);
+    assert_eq!(batches[0].as_array().unwrap().len(), 2);
+    assert_eq!(
+        batches[0][0]["range"]["start"]["character"],
+        src.split("= 1").next().unwrap().encode_utf16().count()
+    );
+    assert_eq!(batches[0][1]["code"], "SHK-P001");
+    assert_eq!(batches[1].as_array().unwrap().len(), 2);
+    assert_eq!(batches[1][1]["code"], "SHK-T001");
+    assert_eq!(batches[1][1]["range"]["start"]["line"], 1);
+    assert_eq!(batches[2], &json!([]));
+}

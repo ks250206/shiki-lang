@@ -1,5 +1,4 @@
 use super::*;
-use unicode_normalization::UnicodeNormalization;
 
 pub const EDITION: &str = "2026";
 pub const RESERVED: &[&str] = &[
@@ -87,19 +86,27 @@ pub fn parse(source: &str) -> Fallible<Program> {
     parse_file(source, 0)
 }
 
-fn parser(source: &str, file: usize) -> Fallible<Parser<'_>> {
-    let mut tokens = lex(source).map_err(|mut d| {
+fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
+    let mut diagnostics = recover.then(Vec::new);
+    let mut tokens = lexer::lex_with(source, diagnostics.as_mut()).map_err(|mut d| {
         d.span.file = file;
         d
     })?;
+    if let Some(errors) = &mut diagnostics {
+        for d in errors {
+            d.span.file = file;
+        }
+    }
     for token in &mut tokens {
         token.span.file = file;
     }
     let mut p = Parser {
+        diagnostics,
         source,
         tokens,
         aliases: Default::default(),
         self_type: None,
+        locals: vec![],
         pos: 0,
         elements: vec![],
         delimiters: vec![],
@@ -110,7 +117,15 @@ fn parser(source: &str, file: usize) -> Fallible<Parser<'_>> {
 }
 
 pub fn parse_expression(source: &str) -> Fallible<Expr> {
-    let mut p = parser(source, 0)?;
+    parse_expression_with_imports(source, &[])
+}
+
+/// Parse one replacement expression in the target file's alias environment,
+/// including qualified struct literals such as `geo.Point { x: 5 }`.
+pub fn parse_expression_with_imports(source: &str, imports: &[Import]) -> Fallible<Expr> {
+    let mut p = parser(source, 0, false)?;
+    p.aliases
+        .extend(imports.iter().map(|i| i.alias.text.clone()));
     let expr = p.expr(0, true)?;
     p.nl();
     if !p.at("") {
@@ -120,207 +135,268 @@ pub fn parse_expression(source: &str) -> Fallible<Expr> {
 }
 
 pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
-    let mut p = parser(source, file)?;
-    p.separators();
-    let module = if p.eat("module") {
-        let mut path = p.name()?.text;
-        while p.eat(".") {
-            path.push('.');
-            path.push_str(&p.name()?.text);
+    file_body(&mut parser(source, file, false)?)
+}
+
+/// Diagnostic-only parse. A recovered tree preserves all original bytes, but
+/// never exposes a partial AST to code generation, checking or execution.
+pub fn parse_recovering(source: &str, file: usize) -> (Cst, Vec<Diagnostic>) {
+    let mut p = parser(source, file, true).expect("recovering lexer records errors");
+    let tree = match file_body(&mut p) {
+        Ok(program) => program.cst,
+        Err(d) => {
+            p.diagnostics.as_mut().unwrap().push(d);
+            while !p.at("") {
+                p.take();
+            }
+            Cst::new("Program", p.elements)
         }
-        if !p.separators() && !p.at("") {
-            return p.error("expected separator");
-        }
-        Some(path)
-    } else {
-        None
     };
+    let mut diagnostics = p.diagnostics.unwrap();
+    diagnostics.sort_by_key(|d| d.span);
+    diagnostics.dedup_by_key(|d| d.span);
+    (tree, diagnostics)
+}
+
+fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
+    p.separators();
+    let mut module = None;
+    if p.at("module") {
+        p.item(true, |p| {
+            p.bump();
+            let mut path = p.name()?.text;
+            while p.eat(".") {
+                path.push('.');
+                path.push_str(&p.name()?.text);
+            }
+            if !p.separators() && !p.at("") {
+                return p.error("expected separator");
+            }
+            module = Some(path);
+            Ok(())
+        })?;
+    }
     let mut imports = vec![];
     let mut traits = vec![];
     let mut impls = vec![];
     while p.at("import") {
-        let mark = p.mark();
-        p.bump();
-        let mut alias = p.name()?;
-        let mut path = alias.text.clone();
-        while p.eat(".") {
-            alias = p.name()?;
-            path.push('.');
-            path.push_str(&alias.text);
-        }
-        if p.eat("as") {
-            alias = p.name()?;
-        }
-        if !p.aliases.insert(alias.text.clone()) {
-            return Err(Diagnostic::new(
-                "SHK-N002",
-                alias.span,
-                "duplicate import alias",
-            ));
-        }
-        imports.push(Import { path, alias });
-        if !p.separators() && !p.at("") {
-            return p.error("expected separator after import");
-        }
-        p.finish(mark, "Import")?;
+        p.item(true, |p| {
+            let mark = p.mark();
+            p.bump();
+            let mut alias = p.name()?;
+            let mut path = alias.text.clone();
+            while p.eat(".") {
+                alias = p.name()?;
+                path.push('.');
+                path.push_str(&alias.text);
+            }
+            if p.eat("as") {
+                alias = p.name()?;
+            }
+            if !p.aliases.insert(alias.text.clone()) {
+                return Err(Diagnostic::new(
+                    "SHK-N002",
+                    alias.span,
+                    "duplicate import alias",
+                ));
+            }
+            imports.push(Import { path, alias });
+            if !p.separators() && !p.at("") {
+                return p.error("expected separator after import");
+            }
+            p.finish(mark, "Import")
+        })?;
     }
     let mut functions = vec![];
     let mut proofs = vec![];
     let mut structs = vec![];
     let mut enums = vec![];
     while !p.at("") {
-        let mark = p.mark();
-        let test = p.eat("@");
-        if test {
-            p.expect("test")?;
-            p.nl();
-        }
-        let public = p.eat("pub");
-        let asynchronous = p.eat("async");
-        if asynchronous || p.at("fn") {
-            p.expect("fn")?;
-            let mut f = p.function(test, public)?;
-            f.asynchronous = asynchronous;
-            if asynchronous && !f.effects.contains("Async") {
-                return Err(Diagnostic::new(
-                    "SHK-E001",
-                    f.name.span,
-                    "async fn requires the Async effect",
-                ));
+        p.item(true, |p| {
+            let mark = p.mark();
+            let test = p.eat("@");
+            if test {
+                p.expect("test")?;
+                p.nl();
             }
-            functions.push(f);
-            p.finish(mark, "Function")?;
-        } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
-            proofs.push(p.theorem()?);
-            p.finish(mark, "Theorem")?;
-        } else if !test && p.eat("newtype") {
-            let mut name = p.name()?;
-            name.public = public;
-            if !name.text.starts_with(char::is_uppercase) {
-                return p.error("expected uppercase newtype name");
-            }
-            p.expect("=")?;
-            let base = p.name()?;
-            if !matches!(
-                base.text.as_str(),
-                "Int" | "I64" | "Bool" | "F64" | "Unit" | "Char" | "String"
-            ) {
-                return p.error("expected a scalar or Unit base type");
-            }
-            let predicate = if p.eat("where") {
-                Some(p.expr(0, false)?)
-            } else {
-                None
-            };
-            let (record, constructor, getter) = newtype(name, base, predicate);
-            structs.push(record);
-            functions.push(constructor);
-            impls.push(getter);
-            p.finish(mark, "Newtype")?;
-        } else if !test && (p.at("struct") || p.at("affine")) {
-            let affine = p.eat("affine");
-            p.expect("struct")?;
-            let mut name = p.name()?;
-            name.public = public;
-            let generics = p.type_parameters()?;
-            p.open_block()?;
-            let mut fields = vec![];
-            while !p.at("}") && !p.at("invariant") {
-                let public = p.eat("pub");
-                let (mut field, ty) = p.parameter()?;
-                field.public = public;
-                fields.push((field, ty));
-                if !p.separators() && !p.at("}") {
-                    return p.error("expected field separator");
+            let public = p.eat("pub");
+            let asynchronous = p.eat("async");
+            if asynchronous || p.at("fn") {
+                p.expect("fn")?;
+                let mut f = p.function(test, public)?;
+                f.asynchronous = asynchronous;
+                if asynchronous && !f.effects.contains("Async") {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        f.name.span,
+                        "async fn requires the Async effect",
+                    ));
                 }
-            }
-            if p.eat("invariant") {
-                if affine {
-                    return p.error("affine records cannot declare an invariant");
-                }
-                if !name.text.starts_with(char::is_uppercase)
-                    || !generics.is_empty()
-                    || fields.is_empty()
-                {
-                    return p
-                        .error("an invariant needs a non-generic, uppercase record with fields");
-                }
-                let predicate = p.expr(0, false)?;
-                p.separators();
-                functions.push(checked_record(&name, &fields, predicate));
-            }
-            p.expect("}")?;
-            structs.push(Struct {
-                affine,
-                name,
-                generics,
-                fields,
-            });
-            p.finish(mark, "Struct")?;
-        } else if !test && p.eat("enum") {
-            let mut name = p.name()?;
-            name.public = public;
-            let generics = p.type_parameters()?;
-            p.open_block()?;
-            let variants = p.members(|p| {
+                functions.push(f);
+                p.finish(mark, "Function")?;
+            } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
+                proofs.push(p.theorem()?);
+                p.finish(mark, "Theorem")?;
+            } else if !test && p.eat("newtype") {
                 let mut name = p.name()?;
                 name.public = public;
-                let fields = if p.eat("(") {
-                    p.list(")", |p| p.ty())?
+                if !name.text.starts_with(char::is_uppercase) {
+                    return p.error("expected uppercase newtype name");
+                }
+                p.expect("=")?;
+                let base = p.name()?;
+                if !matches!(
+                    base.text.as_str(),
+                    "Int" | "I64" | "Bool" | "F64" | "Unit" | "Char" | "String"
+                ) && Width::named(&base.text).is_none()
+                    && Dtype::named(&base.text).is_none()
+                {
+                    return p.error("expected a scalar or Unit base type");
+                }
+                let predicate = if p.eat("where") {
+                    Some(p.expr(0, false)?)
                 } else {
-                    vec![]
+                    None
                 };
-                Ok((name, fields))
-            })?;
-            enums.push(Enum {
-                name,
-                generics,
-                variants,
-            });
-            p.finish(mark, "Enum")?;
-        } else if !test && p.eat("trait") {
-            let mut name = p.name()?;
-            name.public = public;
-            p.open_block()?;
-            let methods = p.members(|p| {
-                p.expect("fn")?;
-                let name = p.name()?;
-                p.prototype(name)
-            })?;
-            traits.push(Trait { name, methods });
-            p.finish(mark, "Trait")?;
-        } else if !test && !public && p.eat("impl") {
-            let first = p.path()?;
-            let (interface, target) = if p.eat("for") {
-                (Some(first), p.path()?)
+                let (record, constructor, getter) = newtype(name, base, predicate);
+                structs.push(record);
+                functions.push(constructor);
+                impls.push(getter);
+                p.finish(mark, "Newtype")?;
+            } else if !test && (p.at("struct") || p.at("affine") && p.next_text() == "struct") {
+                let affine = p.eat("affine");
+                p.expect("struct")?;
+                let mut name = p.name()?;
+                name.public = public;
+                let generics = p.type_parameters()?;
+                p.open_block()?;
+                let mut fields = vec![];
+                while !p.at("}") && !p.at("invariant") {
+                    let public = p.eat("pub");
+                    let (mut field, ty) = p.parameter()?;
+                    field.public = public;
+                    fields.push((field, ty));
+                    if !p.separators() && !p.at("}") {
+                        return p.error("expected field separator");
+                    }
+                }
+                if p.eat("invariant") {
+                    if affine {
+                        return p.error("affine records cannot declare an invariant");
+                    }
+                    if !name.text.starts_with(char::is_uppercase) || fields.is_empty() {
+                        return p.error("an invariant needs an uppercase record with fields");
+                    }
+                    let base = p.locals.len();
+                    p.locals.extend(fields.iter().map(|(n, _)| n.text.clone()));
+                    let predicate = p.expr(0, false)?;
+                    p.locals.truncate(base);
+                    p.separators();
+                    functions.push(checked_record(&name, &generics, &fields, predicate));
+                }
+                p.expect("}")?;
+                structs.push(Struct {
+                    affine,
+                    name,
+                    generics,
+                    fields,
+                });
+                p.finish(mark, "Struct")?;
+            } else if !test && (p.at("enum") || p.at("affine")) {
+                let affine = p.eat("affine");
+                p.expect("enum")?;
+                let mut name = p.name()?;
+                name.public = public;
+                let generics = p.type_parameters()?;
+                p.open_block()?;
+                let variants = p.members(|p| {
+                    let mut name = p.name()?;
+                    name.public = public;
+                    let fields = if p.eat("(") {
+                        p.list(")", |p| p.ty())?
+                    } else {
+                        vec![]
+                    };
+                    Ok((name, fields))
+                })?;
+                enums.push(Enum {
+                    affine,
+                    name,
+                    generics,
+                    variants,
+                });
+                p.finish(mark, "Enum")?;
+            } else if !test && p.eat("trait") {
+                let mut name = p.name()?;
+                name.public = public;
+                p.open_block()?;
+                let methods = p.members(|p| {
+                    p.expect("fn")?;
+                    let name = p.name()?;
+                    p.prototype(name)
+                })?;
+                traits.push(Trait { name, methods });
+                p.finish(mark, "Trait")?;
+            } else if !test && !public && p.eat("impl") {
+                let mut bounds = vec![];
+                let generics = p.generic_parameters(&mut bounds)?;
+                let first = p.path()?;
+                let (interface, target) = if p.eat("for") {
+                    (Some(first), p.path()?)
+                } else {
+                    (None, first)
+                };
+                let arguments = p.type_parameters()?;
+                if !generics
+                    .iter()
+                    .map(|n| &n.text)
+                    .eq(arguments.iter().map(|n| &n.text))
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        target.span,
+                        "impl target must use each declared type parameter in order",
+                    ));
+                }
+                p.self_type = Some((target.text.clone(), generics.clone()));
+                p.open_block()?;
+                let mut methods = vec![];
+                while !p.eat("}") {
+                    let mark = p.mark();
+                    let public = p.eat("pub");
+                    p.expect("fn")?;
+                    let mut method = p.function(false, public)?;
+                    if !method.generics.is_empty() {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            method.name.span,
+                            "declare type parameters on the impl",
+                        ));
+                    }
+                    method.generics.clone_from(&generics);
+                    method.bounds.clone_from(&bounds);
+                    methods.push(method);
+                    p.finish(mark, "Method")?;
+                    p.separators();
+                }
+                p.self_type = None;
+                impls.push(Impl {
+                    generics,
+                    bounds,
+                    target,
+                    interface,
+                    methods,
+                });
+                p.finish(mark, "Impl")?;
             } else {
-                (None, first)
-            };
-            p.self_type = Some(target.text.clone());
-            p.open_block()?;
-            let mut methods = vec![];
-            while !p.eat("}") {
-                let mark = p.mark();
-                let public = p.eat("pub");
-                p.expect("fn")?;
-                methods.push(p.function(false, public)?);
-                p.finish(mark, "Method")?;
-                p.separators();
+                return p.error("expected a function, struct, enum, trait or impl declaration");
             }
-            p.self_type = None;
-            impls.push(Impl {
-                target,
-                interface,
-                methods,
-            });
-            p.finish(mark, "Impl")?;
-        } else {
-            return p.error("expected a function, struct, enum, trait or impl declaration");
-        }
-        p.separators();
+            p.separators();
+            Ok(())
+        })?;
     }
     Ok(Program {
-        cst: Cst::new("Program", p.elements),
+        cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
         imports,
         traits,
@@ -333,9 +409,11 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
 }
 
 struct Parser<'a> {
+    diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
     aliases: std::collections::HashSet<String>,
-    self_type: Option<String>,
+    self_type: Option<(String, Vec<Name>)>,
+    locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
     elements: Vec<Element>,
@@ -344,6 +422,74 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn declaration_start(&self) -> bool {
+        matches!(
+            self.text(),
+            "@" | "pub"
+                | "async"
+                | "theorem"
+                | "axiom"
+                | "newtype"
+                | "struct"
+                | "enum"
+                | "trait"
+                | "impl"
+                | "import"
+        ) || self.at("fn") && self.next_text() != "("
+            || self.at("affine") && matches!(self.next_text(), "struct" | "enum")
+    }
+    // Recovery boundaries are whole declarations and individual statements.
+    // Skip incomplete delimiters so a missing ')' cannot swallow the rest
+    // of a block. Discard partially built syntax and replay raw tokens into
+    // an Error node. Always consume input or hand off to the enclosing item.
+    fn item(
+        &mut self,
+        top_level: bool,
+        parse: impl FnOnce(&mut Self) -> Fallible<()>,
+    ) -> Fallible<()> {
+        let (start, mark) = (self.pos, self.mark());
+        let (locals, delimiters) = (self.locals.len(), self.delimiters.len());
+        let Err(d) = parse(self) else {
+            return Ok(());
+        };
+        if self.diagnostics.is_none() || (!top_level && (self.at("") || self.declaration_start())) {
+            return Err(d);
+        }
+        self.diagnostics.as_mut().unwrap().push(d);
+        self.locals.truncate(locals);
+        self.delimiters.truncate(delimiters);
+        if top_level {
+            self.self_type = None;
+        }
+        while !self.at("") {
+            if self.pos > start {
+                if top_level {
+                    if self.declaration_start() {
+                        break;
+                    }
+                } else if self.at("}")
+                    || self.at(";")
+                    || self.token().kind == Kind::Newline
+                    || self.at("let")
+                    || self.at("assert")
+                    || self.declaration_start()
+                {
+                    break;
+                }
+            }
+            self.take();
+        }
+        self.elements.truncate(mark);
+        self.elements.extend(
+            self.tokens[start..self.pos]
+                .iter()
+                .copied()
+                .map(Element::Token),
+        );
+        self.finish(mark, "Error")?;
+        self.separators();
+        Ok(())
+    }
     fn token(&self) -> Token {
         self.tokens[self.pos]
     }
@@ -491,7 +637,7 @@ impl<'a> Parser<'a> {
         if self.token().kind != Kind::Ident || RESERVED.contains(&self.text()) {
             return self.error("expected identifier");
         }
-        let text = self.text().nfc().collect();
+        let text = self.token().identifier(self.source).unwrap();
         Ok(Name {
             public: false,
             text,
@@ -506,17 +652,33 @@ impl<'a> Parser<'a> {
             self.list(")", |p| {
                 let binder = p.name()?;
                 p.expect(":")?;
-                let premise = if p.eat("Nat") {
-                    None
+                let ty = if p.eat("Nat") {
+                    ProofType::Nat
+                } else if (p.at("Fin") || p.at("Vector")) && p.next_text() == "[" {
+                    let vector = p.at("Vector");
+                    p.bump();
+                    p.expect("[")?;
+                    if vector {
+                        p.expect("Nat")?;
+                        p.expect(",")?;
+                    }
+                    let size = p.nat_sum()?;
+                    p.expect("]")?;
+                    if vector {
+                        ProofType::Vector(size)
+                    } else {
+                        ProofType::Fin(size)
+                    }
                 } else {
-                    Some(p.equality()?)
+                    ProofType::Evidence(p.equality()?)
                 };
-                Ok((binder, premise))
+                Ok((binder, ty))
             })?
         } else {
             vec![]
         };
         self.expect(":")?;
+        self.nl();
         let goal = self.equality()?;
         let script = if axiom {
             None
@@ -556,11 +718,23 @@ impl<'a> Parser<'a> {
         loop {
             if self.token().kind == Kind::Int {
                 let Literal::Int(n) = lexer::literal(self.bump(), self.source, false)? else {
-                    unreachable!()
+                    return self.error("expected natural number without a machine-width suffix");
                 };
                 terms.push(Atom::Nat(n as u64))
             } else {
-                terms.push(Atom::Var(self.name()?))
+                let name = self.name()?;
+                terms.push(if self.eat("[") {
+                    let index = self.name()?;
+                    self.expect("]")?;
+                    Atom::Element(name, index)
+                } else if self.eat(".") {
+                    self.expect("len")?;
+                    self.expect("(")?;
+                    self.expect(")")?;
+                    Atom::Length(name)
+                } else {
+                    Atom::Var(name)
+                })
             }
             if !self.eat("+") {
                 return Ok(terms);
@@ -619,10 +793,8 @@ impl<'a> Parser<'a> {
             self.expect("]")?;
             return Ok(Numeric::Quantity(dim));
         }
-        let dtype = match scalar.text.as_str() {
-            "F64" => Dtype::F64,
-            "F32" => Dtype::F32,
-            _ => return self.error("tensor requires F32 or F64"),
+        let Some(dtype) = Dtype::named(&scalar.text) else {
+            return self.error("tensor requires F16, BF16, F32 or F64");
         };
         let mut shape = vec![];
         loop {
@@ -684,12 +856,12 @@ impl<'a> Parser<'a> {
             return Ok(ty);
         }
         let mut name = self.path()?;
-        if name.text == "Self"
-            && let Some(target) = &self.self_type
+        let args = if name.text == "Self"
+            && let Some((target, params)) = &self.self_type
         {
             name.text = target.clone();
-        }
-        let args = if self.eat("[") {
+            param_types(params)
+        } else if self.eat("[") {
             if self.at("]") {
                 return self.error("expected type argument");
             }
@@ -735,30 +907,40 @@ impl<'a> Parser<'a> {
             effects,
         })
     }
+    fn generic_parameters(&mut self, bounds: &mut Vec<(Name, Name)>) -> Fallible<Vec<Name>> {
+        if !self.eat("[") {
+            return Ok(vec![]);
+        }
+        if self.at("]") {
+            return self.error("expected type parameter");
+        }
+        self.list("]", |p| {
+            let param = p.name()?;
+            if p.eat(":") {
+                loop {
+                    bounds.push((param.clone(), p.path()?));
+                    if !p.eat("+") {
+                        break;
+                    }
+                }
+            }
+            Ok(param)
+        })
+    }
     fn function(&mut self, test: bool, public: bool) -> Fallible<Function> {
         let mut name = self.name()?;
         name.public = public;
         let mut bounds = vec![];
-        let generics = if self.eat("[") {
-            if self.at("]") {
-                return self.error("expected type parameter");
-            }
-            self.list("]", |p| {
-                let param = p.name()?;
-                if p.eat(":") {
-                    bounds.push((param.clone(), p.path()?));
-                }
-                Ok(param)
-            })?
-        } else {
-            vec![]
-        };
+        let generics = self.generic_parameters(&mut bounds)?;
         let Prototype {
             name,
             params,
             result,
             effects,
         } = self.prototype(name)?;
+        let base = self.locals.len();
+        self.locals
+            .extend(params.iter().map(|(n, _)| n.text.clone()));
         self.nl();
         let mut requires = vec![];
         let mut ensures = vec![];
@@ -767,7 +949,14 @@ impl<'a> Parser<'a> {
             let measure = self.at("decreases");
             let pre = self.at("requires");
             self.bump();
+            let post = !measure && !pre;
+            if post {
+                self.locals.push("result".into());
+            }
             let clause = self.expr(0, false)?;
+            if post {
+                self.locals.pop();
+            }
             if measure {
                 if decreases.replace(clause).is_some() {
                     return self.error("duplicate decreases");
@@ -782,6 +971,7 @@ impl<'a> Parser<'a> {
             }
         }
         let body = self.block()?;
+        self.locals.truncate(base);
         Ok(Function {
             name,
             test,
@@ -821,79 +1011,86 @@ impl<'a> Parser<'a> {
         let start = self.token().span.start;
         let mark = self.mark();
         self.open_block()?;
+        let base = self.locals.len();
         let mut statements = vec![];
         let mut tail = None;
         while !self.at("}") {
-            let stmt_mark = self.mark();
-            let stmt = if self.eat("let") {
-                let mutable = self.eat("mut");
-                let pattern = if !mutable && self.at("(") {
-                    Some(self.pattern()?)
-                } else {
-                    None
-                };
-                let name = if pattern.is_none() {
-                    Some(self.name()?)
-                } else {
-                    None
-                };
-                let annotation = if self.eat(":") {
-                    Some(self.ty()?)
-                } else {
-                    None
-                };
-                self.expect("=")?;
-                let value = self.expr(0, true)?;
-                if let Some(pattern) = pattern {
-                    Statement::Bind(pattern, annotation, value)
-                } else {
-                    Statement::Let {
-                        mutable,
-                        name: name.unwrap(),
-                        annotation,
-                        value,
-                    }
-                }
-            } else if self.eat("assert") {
-                Statement::Assert(self.expr(0, true)?)
-            } else {
-                let value = self.expr(0, true)?;
-                if matches!(self.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
-                    let (name, index) = match value.kind {
-                        ExprKind::Var(n) => (n, None),
-                        ExprKind::Index(base, idx) => {
-                            let ExprKind::Var(n) = base.kind else {
-                                return self.error("expected array variable");
-                            };
-                            (n, Some(idx))
-                        }
-                        _ => return self.error("expected variable or indexed variable"),
-                    };
-                    let op = self.bump().text(self.source).to_string();
-                    Statement::Assign(name, index, op, self.expr(0, true)?)
-                } else {
-                    let before = self.pos;
-                    self.nl();
-                    if self.at("}") {
-                        tail = Some(Box::new(value));
-                        break;
-                    }
-                    if self.pos != before {
-                        statements.push(Statement::Discard(value));
-                        self.finish(stmt_mark, "Statement")?;
-                        self.separators();
-                        continue;
-                    }
-                    Statement::Discard(value)
-                }
-            };
-            statements.push(stmt);
-            self.finish(stmt_mark, "Statement")?;
-            if !self.separators() && !self.at("}") {
-                return self.error("expected statement separator");
+            if self.diagnostics.is_some() && self.declaration_start() {
+                return self.error("expected '}' before declaration");
             }
+            self.item(false, |p| {
+                let stmt_mark = p.mark();
+                let stmt = if p.eat("let") {
+                    let mutable = p.eat("mut");
+                    let pattern = if !mutable && p.at("(") {
+                        Some(p.pattern()?)
+                    } else {
+                        None
+                    };
+                    let name = if pattern.is_none() {
+                        Some(p.name()?)
+                    } else {
+                        None
+                    };
+                    let annotation = if p.eat(":") { Some(p.ty()?) } else { None };
+                    p.expect("=")?;
+                    let value = p.expr(0, true)?;
+                    if let Some(pattern) = pattern {
+                        p.bind_pattern(&pattern);
+                        Statement::Bind(pattern, annotation, value)
+                    } else {
+                        let name = name.unwrap();
+                        p.locals.push(name.text.clone());
+                        Statement::Let {
+                            mutable,
+                            name,
+                            annotation,
+                            value,
+                        }
+                    }
+                } else if p.eat("assert") {
+                    Statement::Assert(p.expr(0, true)?)
+                } else {
+                    let value = p.expr(0, true)?;
+                    if matches!(p.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+                        let (name, index) = match value.kind {
+                            ExprKind::Var(n) => (n, None),
+                            ExprKind::Index(base, idx) => {
+                                let ExprKind::Var(n) = base.kind else {
+                                    return p.error("expected array variable");
+                                };
+                                (n, Some(idx))
+                            }
+                            _ => return p.error("expected variable or indexed variable"),
+                        };
+                        let op = p.bump().text(p.source).to_string();
+                        Statement::Assign(name, index, op, p.expr(0, true)?)
+                    } else {
+                        let before = p.pos;
+                        p.nl();
+                        if p.at("}") {
+                            tail = Some(Box::new(value));
+                            return Ok(());
+                        }
+                        if p.pos != before {
+                            statements.push(Statement::Discard(value));
+                            p.finish(stmt_mark, "Statement")?;
+                            p.separators();
+                            return Ok(());
+                        }
+                        Statement::Discard(value)
+                    }
+                };
+                statements.push(stmt);
+                p.finish(stmt_mark, "Statement")?;
+                if !p.separators() && !p.at("}") {
+                    return p.error("expected statement separator");
+                }
+                Ok(())
+            })?;
         }
         self.expect("}")?;
+        self.locals.truncate(base);
         self.finish(mark, "Block")?;
         Ok(Expr {
             span: self.span(start),
@@ -931,7 +1128,11 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+                let base = self.locals.len();
+                self.locals
+                    .extend(params.iter().map(|(n, _)| n.text.clone()));
                 let body = self.block()?;
+                self.locals.truncate(base);
                 Closure(std::sync::Arc::new(super::Closure {
                     params,
                     result,
@@ -972,12 +1173,13 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let binding = self.pattern()?;
                 self.expect("in")?;
-                For(
-                    binding,
-                    Box::new(self.expr(0, false)?),
-                    self.loop_spec()?,
-                    Box::new(self.block()?),
-                )
+                let items = self.expr(0, false)?;
+                let spec = self.loop_spec()?;
+                let base = self.locals.len();
+                self.bind_pattern(&binding);
+                let body = self.block()?;
+                self.locals.truncate(base);
+                For(binding, Box::new(items), spec, Box::new(body))
             }
             "while" => {
                 self.bump();
@@ -993,16 +1195,20 @@ impl<'a> Parser<'a> {
                 self.open_block()?;
                 let arms = self.members(|p| {
                     let pattern = p.pattern()?;
+                    let base = p.locals.len();
+                    p.bind_pattern(&pattern);
                     let guard = if p.eat("if") {
                         Some(p.expr(0, true)?)
                     } else {
                         None
                     };
                     p.expect("=>")?;
+                    let body = p.expr(0, true)?;
+                    p.locals.truncate(base);
                     Ok(Arm {
                         pattern,
                         guard,
-                        body: p.expr(0, true)?,
+                        body,
                     })
                 })?;
                 Match(Box::new(value), arms)
@@ -1027,7 +1233,7 @@ impl<'a> Parser<'a> {
                     if self.eat(",") {
                         let mut items = vec![inner];
                         items.extend(self.list(")", |p| p.expr(0, true))?);
-                        Call(self.tuple(start, items.len())?, items)
+                        Call(self.tuple(start, items.len())?.into(), items)
                     } else {
                         self.expect(")")?;
                         inner.kind
@@ -1085,15 +1291,20 @@ impl<'a> Parser<'a> {
             }
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
             _ => {
-                let name = self.path()?;
+                let name = self.qualified_name(true)?;
+                let type_args = self.call_types(&name);
                 if self.eat("(") {
-                    Call(name, self.list(")", |p| p.expr(0, true))?)
+                    Call(
+                        Callee { name, type_args },
+                        self.list(")", |p| p.expr(0, true))?,
+                    )
                 } else if allow_struct && self.at("{") {
-                    let mut name = name;
-                    if name.text == "Self"
-                        && let Some(target) = &self.self_type
+                    let mut constructor = Callee::from(name);
+                    if constructor.text == "Self"
+                        && let Some((target, params)) = &self.self_type
                     {
-                        name.text = target.clone();
+                        constructor.name.text = target.clone();
+                        constructor.type_args = param_types(params);
                     }
                     self.open_block()?;
                     let fields = self.members(|p| {
@@ -1101,7 +1312,7 @@ impl<'a> Parser<'a> {
                         p.expect(":")?;
                         Ok((field, p.expr(0, true)?))
                     })?;
-                    Struct(name, fields)
+                    Struct(constructor, fields)
                 } else {
                     Var(name)
                 }
@@ -1163,11 +1374,12 @@ impl<'a> Parser<'a> {
                 "|>" => {
                     self.nl();
                     let name = self.path()?;
+                    let type_args = self.call_types(&name);
                     let mut args = vec![lhs];
                     if self.eat("(") {
                         args.extend(self.list(")", |p| p.expr(0, true))?);
                     }
-                    Call(name, args)
+                    Call(Callee { name, type_args }, args)
                 }
                 _ => Binary(
                     op.into(),
@@ -1187,8 +1399,56 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    fn bind_pattern(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatKind::Bind(n) => self.locals.push(n.text.clone()),
+            PatKind::Variant(_, args) => {
+                for arg in args {
+                    self.bind_pattern(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A local always shadows a function, so fs[i](x) keeps indexing even
+    // when i is also a type name. Only attempt a type list at a call site.
+    fn call_types(&mut self, name: &Name) -> Vec<Type> {
+        if !self.at("[") || self.locals.contains(&name.text) {
+            return vec![];
+        }
+        // Commit only to a complete [types](...) prefix. Restore both the
+        // token cursor and lossless tree for ordinary indices (x |> f[0]).
+        let (pos, mark, level) = (self.pos, self.mark(), self.delimiters.len());
+        self.bump();
+        if let Ok(types) = self.nested(|p| p.list("]", Self::ty))
+            && !types.is_empty()
+            && self.at("(")
+        {
+            return types;
+        }
+        self.pos = pos;
+        self.elements.truncate(mark);
+        self.delimiters.truncate(level);
+        vec![]
+    }
+
     fn path(&mut self) -> Fallible<Name> {
+        self.qualified_name(false)
+    }
+
+    fn qualified_name(&mut self, in_expression: bool) -> Fallible<Name> {
         let mut name = self.name()?;
+        // A local I8.MIN is a field access. Leave the dot for the postfix
+        // parser so field visibility, captures and source spans are preserved.
+        if in_expression
+            && self.at(".")
+            && matches!(self.next_text(), "MIN" | "MAX")
+            && Width::named(&name.text).is_some()
+            && self.locals.contains(&name.text)
+        {
+            return Ok(name);
+        }
         if self.aliases.contains(&name.text) && self.eat(".") {
             let member = self.name()?;
             name.text.push_str("::");
@@ -1308,11 +1568,23 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn param_types(names: &[Name]) -> Vec<Type> {
+    names
+        .iter()
+        .map(|n| Type::Named(n.clone(), vec![]))
+        .collect()
+}
+
 // A private, unspellable field makes it impossible to bypass the predicate with
 // a struct literal. Both backends see ordinary, type-checked constructors.
 // The public constructor follows the same Result convention as newtype.
 // Record literals in user code never receive the Validated node.
-fn checked_record(record: &Name, fields: &[(Name, Type)], predicate: Expr) -> Function {
+fn checked_record(
+    record: &Name,
+    generics: &[Name],
+    fields: &[(Name, Type)],
+    predicate: Expr,
+) -> Function {
     let span = record.span;
     let named = |s: &str| Name {
         text: s.into(),
@@ -1333,20 +1605,26 @@ fn checked_record(record: &Name, fields: &[(Name, Type)], predicate: Expr) -> Fu
         })
         .collect();
     let ok = expr(ExprKind::Call(
-        named("Ok"),
-        vec![expr(ExprKind::Validated(record.clone(), values))],
+        named("Ok").into(),
+        vec![expr(ExprKind::Validated(
+            Callee {
+                name: record.clone(),
+                type_args: param_types(generics),
+            },
+            values,
+        ))],
     ));
     let message = expr(ExprKind::Lit(Literal::String(format!(
         "{} invariant failed",
         record.text
     ))));
-    let err = expr(ExprKind::Call(named("Err"), vec![message]));
+    let err = expr(ExprKind::Call(named("Err").into(), vec![message]));
     let mut name = record.clone();
     name.text.push_str("@try_from");
     let result = Type::Named(
         named("Result"),
         vec![
-            Type::Named(record.clone(), vec![]),
+            Type::Named(record.clone(), param_types(generics)),
             Type::Named(named("String"), vec![]),
         ],
     );
@@ -1362,7 +1640,7 @@ fn checked_record(record: &Name, fields: &[(Name, Type)], predicate: Expr) -> Fu
         test: false,
         asynchronous: false,
         effects: Effects::new(),
-        generics: vec![],
+        generics: generics.to_vec(),
         bounds: vec![],
         requires: vec![],
         ensures: vec![],
@@ -1388,7 +1666,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         fields: vec![(field.clone(), ty(&base))],
     };
     let wrapped = expr(ExprKind::Validated(
-        name.clone(),
+        name.clone().into(),
         vec![(field.clone(), value())],
     ));
     let make = |method: Name, param: Type, result: Type, body: Expr| Function {
@@ -1409,9 +1687,9 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         let mut ctor = name.clone();
         ctor.text.push_str("@try_from");
         let result = Type::Named(named("Result"), vec![ty(&name), ty(&named("String"))]);
-        let ok = expr(ExprKind::Call(named("Ok"), vec![wrapped]));
+        let ok = expr(ExprKind::Call(named("Ok").into(), vec![wrapped]));
         let err = expr(ExprKind::Call(
-            named("Err"),
+            named("Err").into(),
             vec![expr(ExprKind::Lit(Literal::String(format!(
                 "{} refinement failed",
                 name.text
@@ -1442,6 +1720,8 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         record,
         constructor,
         Impl {
+            generics: vec![],
+            bounds: vec![],
             interface: None,
             target: name,
             methods: vec![get],

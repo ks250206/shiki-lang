@@ -1,4 +1,6 @@
 #[cfg(not(target_family = "wasm"))]
+mod allocations;
+#[cfg(not(target_family = "wasm"))]
 mod assist;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
@@ -86,7 +88,8 @@ impl Project {
 }
 
 const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- ARG...]
-       shiki <check|run|test> [file.shiki|directory] [--format json]
+       shiki check [file.shiki|directory] [--all] [--format json]
+       shiki <run|test> [file.shiki|directory] [--format json]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki build [file.shiki|directory] [--target wasm|native|mir] [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu]
@@ -110,7 +113,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki model MACHINE.json
        shiki inspect FILE [--format json]
        shiki patch FILE PATCH.json
-       shiki notebook FILE [--html] [--approve NAME ...] | notebook --stdio
+       shiki notebook FILE [--html] [--modules FILE.json] [--approve NAME ...] | notebook --stdio
        shiki mcp [--stdio]
        shiki lsp
        shiki repl
@@ -161,6 +164,7 @@ fn main() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     let mut opts = package::Options::default();
     let mut verified = false;
+    let mut all = false;
     let (mut target, mut output) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -216,6 +220,7 @@ fn main() -> ExitCode {
                 };
                 timeout = Some(ms);
             }
+            "--all" if !all => all = true,
             "--profile" if !verified && args.next().as_deref() == Some("verified") => {
                 verified = true
             }
@@ -283,6 +288,9 @@ fn main() -> ExitCode {
         }
         flags
     };
+    if all && (verified || positional.first().is_none_or(|cmd| cmd != "check")) {
+        return usage();
+    }
     if verified {
         if positional.first().is_none_or(|c| c != "check") {
             return usage();
@@ -429,7 +437,7 @@ fn main() -> ExitCode {
         json,
         target.as_deref(),
         output.as_deref(),
-        (timeout.unwrap_or(5000), policy_file.as_deref(), input),
+        (timeout.unwrap_or(5000), policy_file.as_deref(), input, all),
     ) {
         Ok(code) => code,
         Err(d) => {
@@ -449,12 +457,27 @@ fn package_error(e: package::Error, json: bool) -> ExitCode {
     )
 }
 
-fn line_column(source: &str, start: usize) -> (usize, usize) {
-    let prefix = &source[..start];
-    (
-        prefix.bytes().filter(|b| *b == b'\n').count() + 1,
-        prefix.rsplit('\n').next().unwrap().chars().count() + 1,
-    )
+// Byte offsets survive every accepted line ending. The CLI displays
+// one-based Unicode scalar columns, while LSP counts UTF-16 code units.
+fn line_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(0).chain(text.bytes().enumerate().filter_map(move |(i, byte)| {
+        let newline = byte == b'\n' || byte == b'\r' && text.as_bytes().get(i + 1) != Some(&b'\n');
+        newline.then_some(i + 1)
+    }))
+}
+
+fn line_prefix(text: &str, byte: usize) -> (usize, &str) {
+    let (line, offset) = line_starts(text)
+        .take_while(|&i| i <= byte)
+        .enumerate()
+        .last()
+        .unwrap();
+    (line, &text[offset..byte])
+}
+
+fn line_column(source: &str, byte: usize) -> (usize, usize) {
+    let (row, prefix) = line_prefix(source, byte);
+    (row + 1, prefix.chars().count() + 1)
 }
 
 fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
@@ -479,6 +502,26 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+// Share diagnostic collection between the CLI and LSP. Re-parse only the
+// failed source. An unresolved import or invalid header blocks type checking.
+fn collect_diagnostics(
+    result: Fallible<shiki_syntax::Program>,
+    sources: &[(String, String)],
+) -> Vec<Diagnostic> {
+    match result {
+        Ok(program) => shiki_interpreter::diagnostics(&program),
+        Err(d) => {
+            let file = d.span.file;
+            let (_, mut errors) = shiki_syntax::parse_recovering(&sources[file].1, file);
+            if !errors.iter().any(|e| e.span == d.span) {
+                errors.push(d);
+                errors.sort_by_key(|e| e.span);
+            }
+            errors
+        }
+    }
+}
+
 fn execute(
     cmd: &str,
     project: &Project,
@@ -486,10 +529,12 @@ fn execute(
     json: bool,
     target: Option<&str>,
     output: Option<&str>,
-    (timeout, policy_file, input): (u32, Option<&str>, RunInput),
+    (timeout, policy_file, input, all): (u32, Option<&str>, RunInput, bool),
 ) -> Fallible<ExitCode> {
     #[cfg(not(target_family = "wasm"))]
-    let start = std::time::Instant::now();
+    let _recording = (cmd == "profile").then(allocations::start);
+    #[cfg(not(target_family = "wasm"))]
+    let start = allocations::Sample::now();
     let source = fs::read_to_string(&project.entry)
         .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
     let result = shiki_syntax::load_package(
@@ -504,12 +549,20 @@ fn execute(
         },
     );
     sources[0].1 = source;
+    if all {
+        let mut status = ExitCode::SUCCESS;
+        for d in collect_diagnostics(result, sources) {
+            let (path, source) = &sources[d.span.file];
+            status = report(path, source, d, json);
+        }
+        return Ok(status);
+    }
     let program = result?;
     #[cfg(not(target_family = "wasm"))]
-    let loaded = std::time::Instant::now();
+    let loaded = allocations::Sample::now();
     let checked = shiki_interpreter::check(&program)?;
     #[cfg(not(target_family = "wasm"))]
-    let checked_at = std::time::Instant::now();
+    let checked_at = allocations::Sample::now();
     if cmd == "prove" {
         #[cfg(not(target_family = "wasm"))]
         return Ok(if prove::run(&program, &checked, timeout, json) {
@@ -578,23 +631,26 @@ fn execute(
             #[cfg(not(target_family = "wasm"))]
             if cmd == "profile" {
                 let mut output = ByteCount::default();
-                let began = std::time::Instant::now();
-                let stats = checked.profile(&mut output, &policy)?;
-                let run_ns = began.elapsed().as_nanos();
+                let began = allocations::Sample::now();
+                let stats =
+                    checked.profile_with_allocations(&mut output, &policy, allocations::totals)?;
+                let done = allocations::Sample::now();
                 let functions = stats
                     .iter()
                     .map(|(span, stat)| {
                         json!({
                             "name":stat.name,"file":sources[span.file].0,"startByte":span.start,
-                            "calls":stat.calls,"inclusiveNs":stat.inclusive.as_nanos()
+                            "calls":stat.calls,"inclusiveNs":stat.inclusive.as_nanos(),
+                            "intervalAllocations":{"count":stat.allocations,"bytes":stat.allocated_bytes}
                         })
                     })
                     .collect::<Vec<_>>();
                 println!(
                     "{}",
                     json!({"schemaVersion":1,"backend":"interpreter",
-                    "loadNs":(loaded-start).as_nanos(),"checkNs":(checked_at-loaded).as_nanos(),
-                    "runNs":run_ns,"stdoutBytes":output.0,"functions":functions})
+                    "loadNs":(loaded.time-start.time).as_nanos(),"checkNs":(checked_at.time-loaded.time).as_nanos(),
+                    "runNs":(done.time-began.time).as_nanos(),"stdoutBytes":output.0,"functions":functions,
+                    "allocations":{"load":loaded.since(&start),"check":checked_at.since(&loaded),"run":done.since(&began)}})
                 );
                 return Ok(ExitCode::SUCCESS);
             }

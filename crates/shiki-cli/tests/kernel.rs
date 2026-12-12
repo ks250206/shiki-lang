@@ -130,3 +130,103 @@ fn finite_models_report_shortest_trace_and_deadlocks() {
     m["initial"] = json!("undefined");
     assert!(!run_model(&m).status.success());
 }
+
+#[test]
+fn temporal_properties_cover_all_paths_and_report_finite_or_repeating_witnesses() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("machine.json");
+    let model = |m: &Value| {
+        fs::write(&file, m.to_string()).unwrap();
+        run(&file, "model", &[])
+    };
+    let mut m: Value =
+        serde_json::from_str(include_str!("../../../examples/workflow.json")).unwrap();
+    m["temporal"] = json!([
+        {"op":"AG","states":["draft","review","published"]},
+        {"op":"AF","states":["review"]},
+        {"op":"AGAF","states":["review","published"]},
+    ]);
+    let out = model(&m);
+    assert!(out.status.success());
+    assert_eq!(json_of(out)["temporal"], m["temporal"]);
+    m["temporal"][1]["states"] = json!(["published"]);
+    let bad = model(&m);
+    assert!(!bad.status.success());
+    let witness = json_of(bad);
+    assert_eq!(witness["propertyIndex"], 1);
+    assert_eq!(witness["trace"], json!(["draft", "review", "draft"]));
+    assert_eq!(witness["loopStart"], 0);
+    m["temporal"] = json!([{"op":"AG","states":["draft","review"]}]);
+    assert_eq!(
+        json_of(model(&m))["trace"],
+        json!(["draft", "review", "published"])
+    );
+    m["temporal"] = json!([{"op":"AF","states":["draft"]}]);
+    assert!(model(&m).status.success());
+    m["temporal"][0]["op"] = json!("AGAF");
+    let witness = json_of(model(&m));
+    assert_eq!(witness["witness"], "terminal");
+    assert_eq!(witness["from"], 1);
+    assert_eq!(witness["trace"], json!(["draft", "review", "published"]));
+    m["transitions"][1] = json!(["review", "review"]);
+    let witness = json_of(model(&m));
+    assert_eq!(witness["witness"], "cycle");
+    assert_eq!(witness["trace"], json!(["draft", "review", "review"]));
+    assert_eq!(witness["loopStart"], 1);
+    for prop in [
+        json!({"op":"AG","states":["undefined"]}),
+        json!({"op":"AF","states":[]}),
+        json!({"op":"unknown","states":["draft"]}),
+        json!({"op":"AF","states":["review"],"fairness":true}),
+    ] {
+        m["temporal"] = json!([prop]);
+        let bad = model(&m);
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("SHK-M001"));
+    }
+}
+
+#[test]
+fn vector_lengths_and_indices_are_rechecked_after_each_dependent_substitution() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("vector.shiki");
+    let cert = temp.path().join("vector.json");
+    let src = "
+theorem flip_at(n: Nat, v: Vector[Nat, n + 1], i: Fin[1+n], x: Nat, h: v[i] == x):
+    x == v[i] by { symm; exact h }
+theorem use_at(m: Nat, a: Vector[Nat, 1 + m], j: Fin[a.len()], y: Nat, h: a[j] == y):
+    y == a[j] by { apply flip_at(m, a, j, y, h) }
+theorem length(k: Nat, b: Vector[Nat, k + 1], i: Fin[b.len()]):
+    b[i] + b.len() == 1 + k + b[i] by { simp }
+fn main() effects { Console } { println(7) }";
+    fs::write(&file, src).unwrap();
+    let mut proof = json_of(run(&file, "kernel", &["--emit-certificate"]));
+    let replay = |c: &Value| {
+        fs::write(&cert, c.to_string()).unwrap();
+        run(&file, "kernel", &["--certificate", cert.to_str().unwrap()])
+            .status
+            .success()
+    };
+    assert!(replay(&proof));
+    assert_eq!(run(&file, "run", &[]).stdout, b"7\n");
+    proof["terms"]["use_at"][0]["Use"]["args"][0] = json!("y");
+    assert!(!replay(&proof));
+    for bad in [
+        "theorem bad(n:Nat,v:Vector[Nat,n],i:Fin[n+1]): v[i]==v[i] by {rfl}",
+        "theorem bad(n:Nat,v:Vector[Nat,n],i:Nat): v[i]==v[i] by {rfl}",
+        "theorem bad(n:Nat,i:Fin[n]): i==i by {rfl}",
+        "theorem bad(i:Fin[n],n:Nat): n==n by {rfl}",
+        "theorem bad(n:Nat,v:Vector[Nat,n]): v.len()==n+1 by {simp}",
+        "theorem bad(n:Nat,v:Vector[Nat,n],i:Fin[n],j:Fin[n]): v[i]==v[j] by {rfl}",
+        "theorem bad(n:Nat,v:Vector[Nat,n],u:Vector[Nat,n],i:Fin[n]): v[i]==u[i] by {rfl}",
+        "theorem bad(n:Nat,v:Vector[Nat,n],i:Fin[n]): n.len()==n by {rfl}",
+        "theorem bad(v:Vector[Nat,9223372036854775807+1]): v.len()+v.len()==0 by {simp}",
+    ] {
+        fs::write(&file, bad).unwrap();
+        let out = run(&file, "kernel", &[]);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SHK-K001"),
+            "{bad} {out:?}"
+        );
+    }
+}

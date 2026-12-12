@@ -42,9 +42,16 @@ pub struct FunctionStats {
     pub name: String,
     pub calls: u64,
     pub inclusive: std::time::Duration,
+    pub allocations: u64,
+    pub allocated_bytes: u64,
 }
+
 #[cfg(not(target_family = "wasm"))]
-pub(super) type Profile = Arc<std::sync::Mutex<BTreeMap<Span, FunctionStats>>>;
+#[derive(Clone)]
+pub(super) struct Profile {
+    rows: Arc<std::sync::Mutex<BTreeMap<Span, FunctionStats>>>,
+    totals: fn() -> (u64, u64),
+}
 
 impl Checked<'_> {
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
@@ -66,13 +73,28 @@ impl Checked<'_> {
         out: &mut dyn Write,
         policy: &crate::Policy,
     ) -> Fallible<BTreeMap<Span, FunctionStats>> {
-        let stats = Profile::default();
+        self.profile_with_allocations(out, policy, || (0, 0))
+    }
+
+    /// Sample cumulative (allocation count, requested bytes) at call
+    /// boundaries. Concurrent calls may have overlapping intervals.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn profile_with_allocations(
+        &self,
+        out: &mut dyn Write,
+        policy: &crate::Policy,
+        totals: fn() -> (u64, u64),
+    ) -> Fallible<BTreeMap<Span, FunctionStats>> {
+        let stats = Profile {
+            rows: Default::default(),
+            totals,
+        };
         let control = crate::host::Control {
             profile: Some(stats.clone()),
             ..Default::default()
         };
         self.run_main(out, policy, control)?;
-        Ok(std::mem::take(&mut *stats.lock().unwrap()))
+        Ok(std::mem::take(&mut *stats.rows.lock().unwrap()))
     }
 
     fn run_main(
@@ -187,7 +209,7 @@ impl Vm<'_> {
             .control
             .profile
             .as_ref()
-            .map(|_| std::time::Instant::now());
+            .map(|stats| (std::time::Instant::now(), (stats.totals)()));
         self.depth += 1;
         let params = f
             .params
@@ -219,15 +241,24 @@ impl Vm<'_> {
             self.contract(&f.ensures, &mut env, "postcondition")?;
         }
         #[cfg(not(target_family = "wasm"))]
-        if let (Some(start), Some(stats)) = (start, &self.control.profile) {
+        if let (Some((start, (prev_count, prev_bytes))), Some(stats)) =
+            (start, &self.control.profile)
+        {
             let elapsed = start.elapsed();
-            let mut map = stats.lock().unwrap();
+            let (count, bytes) = (stats.totals)();
+            let mut map = stats.rows.lock().unwrap();
             let row = map.entry(f.name.span).or_insert_with(|| FunctionStats {
                 name: f.name.text.clone(),
                 ..Default::default()
             });
             row.calls += 1;
             row.inclusive += elapsed;
+            row.allocations = row
+                .allocations
+                .saturating_add(count.wrapping_sub(prev_count));
+            row.allocated_bytes = row
+                .allocated_bytes
+                .saturating_add(bytes.wrapping_sub(prev_bytes));
         }
         if f.decreases.is_some() {
             self.measures.pop();
@@ -410,6 +441,9 @@ impl Vm<'_> {
                     match n.text.as_str() {
                         "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
                         "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
+                        id if let Some(x) = self.globals.fixed_limit(id) => {
+                            Value::Lit(Literal::Fixed(Box::new(x)))
+                        }
                         name if self.globals.functions.contains_key(name) => {
                             Value::NamedFn(name.to_owned())
                         }

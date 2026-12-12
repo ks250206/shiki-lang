@@ -94,7 +94,95 @@ struct Machine {
     transitions: Vec<[String; 2]>,
     terminal: Vec<String>,
     forbidden: Vec<String>,
+    #[serde(default)]
+    temporal: Vec<Property>,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Property {
+    op: Operator,
+    states: Vec<String>,
+}
+#[derive(Deserialize, Serialize, Clone, Copy)]
+#[serde(rename_all = "UPPERCASE")]
+enum Operator {
+    Ag,
+    Af,
+    Agaf,
+}
+
+type Parents<'a> = BTreeMap<&'a str, Option<&'a str>>;
+fn prefix<'a>(parents: &Parents<'a>, mut state: &'a str) -> Vec<&'a str> {
+    let mut trace = vec![state];
+    while let Some(prev) = parents[state] {
+        trace.push(prev);
+        state = prev;
+    }
+    trace.reverse();
+    trace
+}
+
+// AF fails iff a maximal path can avoid all targets. Search the subgraph
+// without them for a terminal or back edge. The explicit stack allows long
+// chains. For AG AF, start a search at every reachable state, reusing the
+// nodes already proved safe. An exit from a cycle implies no fairness.
+fn violation<'a>(
+    property: &Property,
+    edges: &BTreeMap<&'a str, Vec<&'a str>>,
+    parents: &Parents<'a>,
+    reachable: &[&'a str],
+) -> Option<Value> {
+    let targets: BTreeSet<_> = property.states.iter().map(String::as_str).collect();
+    let roots = match property.op {
+        Operator::Ag => {
+            let &bad = reachable.iter().find(|&&n| !targets.contains(n))?;
+            return Some(json!({"trace": prefix(parents, bad), "witness": "outside"}));
+        }
+        Operator::Af => &reachable[..1],
+        Operator::Agaf => reachable,
+    };
+    let mut done = BTreeSet::new();
+    for &root in roots {
+        if targets.contains(root) || done.contains(root) {
+            continue;
+        }
+        let mut stack = vec![(root, 0)];
+        let mut active = BTreeMap::from([(root, 0usize)]);
+        while let Some(&mut (state, ref mut index)) = stack.last_mut() {
+            let successors = &edges[state];
+            if successors.is_empty() {
+                let mut trace = prefix(parents, root);
+                let start = trace.len() - 1;
+                trace.extend(stack.iter().skip(1).map(|&(n, _)| n));
+                return Some(json!({"trace": trace, "from": start, "witness": "terminal"}));
+            }
+            let Some(&next) = successors.get(*index) else {
+                done.insert(state);
+                active.remove(state);
+                stack.pop();
+                continue;
+            };
+            *index += 1;
+            if done.contains(next) || targets.contains(next) {
+                continue;
+            }
+            if let Some(&pos) = active.get(next) {
+                let mut trace = prefix(parents, root);
+                let start = trace.len() - 1;
+                trace.extend(stack.iter().skip(1).map(|&(n, _)| n));
+                trace.push(next);
+                return Some(
+                    json!({"trace": trace, "from": start, "loopStart": start + pos, "witness": "cycle"}),
+                );
+            }
+            active.insert(next, stack.len());
+            stack.push((next, 0));
+        }
+    }
+    None
+}
+
 fn model(file: &str) -> Result<(Value, bool)> {
     let m: Machine = serde_json::from_str(&read(file)?).map_err(|e| format!("SHK-M001 {e}"))?;
     let mut edges: BTreeMap<&str, Vec<&str>> =
@@ -104,6 +192,10 @@ fn model(file: &str) -> Result<(Value, bool)> {
         || edges.contains_key("")
         || m.states.len() > 65536
         || m.transitions.len() > 262144
+        || m.temporal.len() > 32
+        || m.temporal
+            .iter()
+            .any(|p| p.states.is_empty() || p.states.len() > 65536)
     {
         return Err("SHK-M001 invalid schema, duplicate or empty state, or model too large".into());
     }
@@ -113,6 +205,7 @@ fn model(file: &str) -> Result<(Value, bool)> {
         .terminal
         .iter()
         .chain(&m.forbidden)
+        .chain(m.temporal.iter().flat_map(|p| &p.states))
         .chain([&m.initial])
         .chain(m.transitions.iter().flatten())
     {
@@ -129,16 +222,12 @@ fn model(file: &str) -> Result<(Value, bool)> {
     let start = m.initial.as_str();
     let mut queue = VecDeque::from([start]);
     let mut parents = BTreeMap::from([(start, None)]);
+    let mut reachable = vec![];
     while let Some(state) = queue.pop_front() {
+        reachable.push(state);
         let deadlock = edges[state].is_empty() && !terminal.contains(state);
         if forbidden.contains(state) || deadlock {
-            let mut trace = vec![state];
-            let mut cursor = state;
-            while let Some(prev) = parents[cursor] {
-                trace.push(prev);
-                cursor = prev;
-            }
-            trace.reverse();
+            let trace = prefix(&parents, state);
             let reason = if forbidden.contains(state) {
                 "forbidden"
             } else {
@@ -156,11 +245,24 @@ fn model(file: &str) -> Result<(Value, bool)> {
             }
         }
     }
-    Ok((
-        json!({"schemaVersion":1,"status":"safe","scope":"finite reachability and deadlocks",
-        "reachable":parents.keys().collect::<Vec<_>>(),"totalStates":edges.len()}),
-        true,
-    ))
+    for (i, property) in m.temporal.iter().enumerate() {
+        if let Some(mut witness) = violation(property, &edges, &parents, &reachable) {
+            witness["schemaVersion"] = json!(1);
+            witness["status"] = json!("violation");
+            witness["reason"] = json!("temporal");
+            witness["property"] = json!(property);
+            witness["propertyIndex"] = json!(i);
+            return Ok((witness, false));
+        }
+    }
+    let mut report = json!({"schemaVersion":1,"status":"safe","scope":"finite reachability and deadlocks",
+        "reachable":parents.keys().collect::<Vec<_>>(),"totalStates":edges.len()});
+    if !m.temporal.is_empty() {
+        report["scope"] =
+            json!("finite reachability, deadlocks and temporal properties without fairness");
+        report["temporal"] = json!(m.temporal);
+    }
+    Ok((report, true))
 }
 
 pub fn command(args: &[String]) -> ExitCode {
@@ -186,6 +288,104 @@ pub fn command(args: &[String]) -> ExitCode {
                 json!({"schemaVersion":1,"status":"rejected","message":e})
             );
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Compare the witness search against the least fixed point of AF for
+    // every three-state graph and every nonempty target set.
+    #[test]
+    fn temporal_search_agrees_with_fixed_points() {
+        let names = ["a", "b", "c"];
+        for graph in 0..512 {
+            let edges: BTreeMap<_, Vec<_>> = names
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| {
+                    (
+                        n,
+                        (0..3)
+                            .filter(|j| graph & (1 << (3 * i + j)) != 0)
+                            .map(|j| names[j])
+                            .collect(),
+                    )
+                })
+                .collect();
+            let mut reachable = vec![names[0]];
+            let mut parents = BTreeMap::from([(names[0], None)]);
+            let mut i = 0;
+            while i < reachable.len() {
+                let current = reachable[i];
+                for &child in &edges[current] {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = parents.entry(child) {
+                        slot.insert(Some(current));
+                        reachable.push(child);
+                    }
+                }
+                i += 1;
+            }
+            for mask in 1..8 {
+                let targets: BTreeSet<_> = (0..3)
+                    .filter(|i| mask & (1 << i) != 0)
+                    .map(|i| names[i])
+                    .collect();
+                let mut af = targets.clone();
+                for _ in 0..3 {
+                    for n in names {
+                        if !edges[n].is_empty() && edges[n].iter().all(|v| af.contains(v)) {
+                            af.insert(n);
+                        }
+                    }
+                }
+                for (op, expected) in [
+                    (Operator::Ag, reachable.iter().all(|v| targets.contains(v))),
+                    (Operator::Af, af.contains(names[0])),
+                    (Operator::Agaf, reachable.iter().all(|v| af.contains(v))),
+                ] {
+                    let p = Property {
+                        op,
+                        states: targets.iter().map(|s| s.to_string()).collect(),
+                    };
+                    let witness = violation(&p, &edges, &parents, &reachable);
+                    assert_eq!(
+                        witness.is_none(),
+                        expected,
+                        "graph={graph} mask={mask} {}",
+                        json!(p)
+                    );
+                    if let Some(w) = witness {
+                        let trace: Vec<_> = w["trace"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_str().unwrap())
+                            .collect();
+                        assert_eq!(trace[0], names[0]);
+                        assert!(
+                            trace
+                                .windows(2)
+                                .all(|pair| edges[pair[0]].contains(&pair[1]))
+                        );
+                        let last = *trace.last().unwrap();
+                        if matches!(op, Operator::Ag) {
+                            assert!(!targets.contains(last));
+                        } else {
+                            let start = w["from"].as_u64().unwrap() as usize;
+                            assert!(trace[start..].iter().all(|s| !targets.contains(s)));
+                            if let Some(pos) = w["loopStart"].as_u64() {
+                                assert_eq!(trace[pos as usize], last);
+                                assert!((start..trace.len() - 1).contains(&(pos as usize)));
+                            } else {
+                                assert!(edges[last].is_empty());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

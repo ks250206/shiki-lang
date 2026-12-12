@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.17.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[1.18.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {
@@ -26,6 +26,8 @@ cargo install --locked --path crates/shiki-cli
 ~~~
 
 最初の例は `Hello, Shiki!`、次の例は `3628800` を表示します。3行目は独立した `@test` 関数を実行します。
+
+ブラウザでも [電圧と電流から電力を求める](https://ks250206.github.io/shiki-lang/playground/?example=power)、[U8 と BF16 の精度を試す](https://ks250206.github.io/shiki-lang/playground/?example=precision)、[循環するグラフをたどる](https://ks250206.github.io/shiki-lang/playground/?example=cycles) の各例を実行できます。
 
 ## 言語の設計
 
@@ -65,30 +67,30 @@ cargo install --locked --path crates/shiki-cli
 <!-- capabilities:start -->
 | 機能 | 状態 | 利用できる範囲 | 検証済みの内容 / 残る課題 |
 | --- | --- | --- | --- |
-| [構文解析](crates/shiki-syntax/tests/parser.rs) | `partial` | UTF-8・無損失CST・Unicode識別子・バイト位置 | 複数の構文エラーから復帰する |
-| [型](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 基本型・局所型推論 | 未対応のビット幅の数値型を検査する |
+| [構文解析](crates/shiki-syntax/tests/parser.rs) | `supported` | 無損失CST・Unicode識別子・バイト位置・構文エラーからの復帰 | 複数のエラー後も原文と位置を保持 |
+| [型](crates/shiki-interpreter/tests/precision.rs) | `supported` | 局所型推論・符号ありとなしの8〜128ビット整数・F16・BF16・F32・F64 | 整数の境界・丸め・明示的な変換を検査 |
 | [Edition 2026](crates/shiki-cli/tests/compatibility.rs) | `partial` | 規範文法・組み込みAPI・互換性検査・旧版の移行 | リリースに向けた独立レビューを終える |
 | [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode文字とバイト数・行・結合・相対パス・数値変換・検査付き整数演算 | Unicodeとオーバーフローの結果を独立計算と照合 |
 | [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック・分岐・反復・再帰・代入・パイプ・制御移動 | 評価順・早期終了・トラップを検査 |
 | [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否を検査 |
-| [実行時処理](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 非循環の共有値・整数演算の検査・明示的な副作用 | 循環参照を含む値の回収を検証する |
-| [型状態](crates/shiki-interpreter/tests/affine.rs) | `partial` | 公称型とアフィンな構造体・分岐をまたぐ移動検査 | 利用者定義のコンテナ内の移動を検査する |
-| [契約](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・構造体の検査 | 総称データの契約を検証する |
-| [静的検証](crates/shiki-cli/tests/proof.rs) | `partial` | Z3で整数・真偽値・添字・呼び出し契約を検証し、反例と時間切れを報告 | 代数的データ型を検証対象に含める |
-| [開発ツール](crates/shiki-cli/tests/tooling.rs) | `partial` | CLI・JSON診断・整形・REPL・LSP・VS Code拡張 | 独立した診断をまとめて報告する |
-| [総称関数](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 型引数推論・純粋な関数型・不変のクロージャ | 関数の型引数を明示できるようにする |
+| [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
+| [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
+| [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
+| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3で整数・真偽値・添字・呼び出し契約・具体化した非再帰の代数的データを検証 | ガード付き分岐の証明・反例・対象外の型・時間切れを検査 |
+| [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI・JSON診断・整形・REPL・LSP・VS Code・複数診断 | 独立した診断をまとめて報告し、既定の動作も保持 |
+| [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
 | [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 同種の要素・長さ・境界検査・値更新・追加・部分列・整列・zip | 更新前の値の保持と範囲外の拒否を検査 |
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価・絞り込み・短絡検索・畳み込み・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
-| [トレイト](crates/shiki-interpreter/tests/packages.rs) | `partial` | 構造体と列挙型のメソッド・明示的な実装・型引数ごとに1制約 | 型引数ごとの複数制約を検査する |
+| [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
 | [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザ内のWasmで整形・型検査・実行 | ブラウザ用の実行例と診断を検査 |
 | [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 整数・真偽値・文字・文字列キーの値更新・検索・反復 | キーの一意性・値の保持・不正なキーを検査 |
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
-| [プロファイル](crates/shiki-cli/tests/distribution.rs) | `partial` | インタプリタの読み込み・検査・実行時間・関数別の時間と回数 | 時間とともにメモリ割り当ても計測する |
-| [総称データ型](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 構造体と列挙型の型引数・タプル・分解束縛 | 総称型へのimplを検査する |
+| [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
+| [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
 | [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | 同期的で移植可能なプログラムのMIR・ホスト実行形式・WASI・ABI 3・SHA-256 | 純粋なモジュールを3環境で照合 |
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | 型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理 | 往復変換と壊れた入力の拒否を検査 |
-| [科学計算](crates/shiki-cli/tests/science.rs) | `partial` | SI単位付き実数と複素数・接頭辞・形状付きテンソル・行列積・縮約・CSV | BF16などの追加精度を検証する |
+| [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI単位付き実数と複素数・形状付きCPUテンソル4精度・行列積・縮約・CSV | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | F64・配列・形状固定テンソルの逆モード・ヘッセ行列ベクトル積・スカラーの2階微分 | 混合偏微分と方向微分を検査 |
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
 | [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
@@ -97,13 +99,13 @@ cargo install --locked --path crates/shiki-cli
 | [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPUのF32・F64連立方程式・列ピボット付きQR最小二乗・複数右辺 | 残差・ランク不足・形状エラーを検査 |
 | [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保持する基数2のFFTと逆変換・片側スペクトル・Hann窓 | 直接DFTとの照合と不正な長さの拒否を検査 |
 | [インピーダンス解析](crates/shiki-cli/tests/eis.rs) | `supported` | Nyquist・Bodeデータ・単一RCの推定・複素残差 | 合成スペクトルと不正入力を検査 |
-| [証明カーネル](crates/shiki-cli/tests/kernel.rs) | `partial` | 自然数の等式・タクティクス・公理追跡・証明項の再検査と消去 | より広い依存型の範囲を検証する |
-| [モデル検査](crates/shiki-cli/tests/kernel.rs) | `partial` | 有限グラフの到達可能性・デッドロック・最短反例 | 到達可能性を超える時相的な性質を検査する |
-| [開発支援](crates/shiki-cli/tests/assist.rs) | `partial` | 型付き穴・変更の事前検査・MCP・LSP参照検索・穴の補完 | 複数ファイルにまたがる編集を検査する |
-| [ノートブック](crates/shiki-cli/tests/assist.rs) | `partial` | 関数セルの依存追跡・更新ごとのConsole承認 | インポート先の変更による再計算を検証する |
-| [AI連携](crates/shiki-interpreter/tests/ai.rs) | `partial` | ローカルチャット・整数のJSON Schemaと応答検査 | 整数以外の構造化応答も検査する |
-| [非同期処理](crates/shiki-interpreter/tests/async.rs) | `partial` | ホスト側のawait・ペア実行・期限・協調キャンセル | 3個以上のタスクのキャンセルを検証する |
-| [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `partial` | 引数・標準入出力・ファイル・通信・SQLite・プロセス・C・WITの権限 | 構造化したRPCとSQLの結果を検証する |
+| [証明カーネル](crates/shiki-cli/tests/kernel.rs) | `supported` | 自然数の等式・長さ付きベクトルと有限添字・タクティクス・公理追跡・証明項の再検査と消去 | 依存する引数の代入と不正な証明項の拒否を検査 |
+| [モデル検査](crates/shiki-cli/tests/kernel.rs) | `supported` | 有限グラフの到達可能性・デッドロック・AG・AF・AGAFと反例 | 3状態の全グラフで不動点計算の結果と照合 |
+| [開発支援](crates/shiki-cli/tests/assist.rs) | `supported` | 型付き穴・複数ファイルの変更案の一括検査・MCP・LSP参照検索と補完 | 古い依存先・不正な編集とリンク後の型違反を拒否 |
+| [ノートブック](crates/shiki-cli/tests/assist.rs) | `supported` | 関数セルとインポートの依存追跡・更新ごとのConsole承認 | 依存するセルだけを再計算し無関係なセルを再利用 |
+| [AI連携](crates/shiki-interpreter/tests/ai.rs) | `supported` | ローカルチャット・型からのJSON Schema生成と応答検査 | 構造化応答・重複キー・型違反を検査 |
+| [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
+| [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | 引数・標準入出力・ファイル・通信・型付きRPCとSQLiteの結果・プロセス・C・WITの権限 | RPC応答・SQLの列名と型・権限拒否を検査 |
 | [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPUのSSE2とスカラー・GPUの加減乗と行列積の順伝播と逆伝播。F64は対応機器のみ | F64精度と未対応演算の拒否を検査 |
 <!-- capabilities:end -->
 

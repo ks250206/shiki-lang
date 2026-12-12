@@ -165,3 +165,63 @@ impl Point { fn twice(self: Self) -> Int { self.x * 2 } }
     assert_eq!(errors.lines().count(), 1, "{errors}");
     assert!(errors.contains("SHK-T007"), "{errors}");
 }
+
+#[test]
+fn check_all_reports_independent_diagnostics_without_changing_legacy_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.shiki");
+    let lib = dir.path().join("math.shiki");
+    let src = "import math\nfn f() { let a: Int = false; let copy = a; let b: String = 1 }\nfn g() { assert 7 }";
+    fs::write(&main, src).unwrap();
+    fs::write(&lib, "module math\npub fn bad() -> Int { true }").unwrap();
+    let path = main.to_str().unwrap();
+    let errors = |args: &[&str]| {
+        let out = pipe(args, "");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = errors(&["check", path, "--format=json"]);
+    assert_eq!(first.len(), 1);
+    let all = errors(&["check", "--all", path, "--format", "json"]);
+    assert_eq!(all.len(), 4, "{all:#?}");
+    assert_eq!(all[0], first[0]);
+    assert!(
+        all.iter()
+            .all(|e| e["code"] == "SHK-T001" && e["schemaVersion"] == 1)
+    );
+    assert_eq!(all[1]["span"]["startByte"], src.find("1 }").unwrap());
+    assert_eq!(all[2]["span"]["startByte"], src.find('7').unwrap());
+    assert_eq!(all[3]["span"]["file"], lib.to_str().unwrap());
+    fs::write(&lib, "module math\nfn f() { let = 1; let x = ; }").unwrap();
+    let syntax = errors(&["check", path, "--all", "--format=json"]);
+    assert_eq!(syntax.len(), 2);
+    assert!(
+        syntax
+            .iter()
+            .all(|e| e["code"] == "SHK-P001" && e["span"]["file"] == lib.to_str().unwrap())
+    );
+    fs::write(&main, "fn f() { let x = x }").unwrap();
+    assert_eq!(
+        errors(&["check", path, "--all", "--format=json"])[0]["code"],
+        "SHK-N001"
+    );
+    fs::write(&main, "fn f() { let x: Int = ?a; let y: Bool = ?b }").unwrap();
+    assert_eq!(errors(&["check", path, "--all", "--format=json"]).len(), 2);
+    fs::write(&main, "fn main() {}").unwrap();
+    let out = pipe(&["check", path, "--all", "--format=json"], "");
+    assert!(out.status.success() && out.stderr.is_empty());
+    for cmd in ["run", "test", "prove", "doctor"] {
+        assert_eq!(pipe(&[cmd, path, "--all"], "").status.code(), Some(2));
+    }
+    assert_eq!(
+        pipe(&["check", path, "--profile", "verified", "--all"], "")
+            .status
+            .code(),
+        Some(2)
+    );
+}

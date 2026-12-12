@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 shiki-syntax.workspace = true
 stacker.workspace = true
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 toml = "1.1"
 image = {version="0.25.10", default-features=false, features=["png", "jpeg"]}
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }

@@ -30,7 +30,33 @@ Err(Interval invariant failed)
 
 `Interval.try_from(lo, hi)` は宣言順に値を受け取り、`Result[Interval, String]` を返します。値を変更するときも新しい値を `try_from` に渡します。直接 `Interval { lo: 7, hi: 5 }` と書くと `SHK-T012` になります。CSV や JSON はまず通常の構造体に読み込み、次に `try_from` を呼んでください。
 
-現在は、大文字から始まる非総称の構造体に、フィールドを 1 つ以上と、最後に 1 つの純粋な `Bool` 式を書けます。条件は `&&` で組み合わせます。式の評価中に起きた整数オーバーフローはトラップになるので、先に範囲を確かめます。
+大文字から始まる通常の構造体に、フィールドを 1 つ以上と、最後に 1 つの純粋な `Bool` 式を書けます。条件は `&&` で組み合わせます。式の評価中に起きた整数オーバーフローはトラップになるので、先に範囲を確かめます。
+
+## 要素の型によらず条件を満たす
+
+`Batch[T]` の要素が整数でも文字列でも、少なくとも 1 件のデータを要求します。自動生成される `Batch.try_from[T]` の戻り型は `Result[Batch[T], String]` です。
+
+```shiki
+struct Batch[T] {
+  values: Array[T],
+  invariant !values.is_empty()
+}
+
+fn main() effects { Console } {
+  match Batch.try_from([5, 7]) {
+    Ok(b) => println(b.values[0]),
+    Err(e) => println(e),
+  }
+  println(Batch.try_from[String]([]))
+}
+```
+
+```text title="実行結果"
+5
+Err(Batch invariant failed)
+```
+
+総称型でも条件の型と純粋性は宣言時に検査され、実行時は渡した値ごとに条件を確かめます。空配列からは要素の型を推論できないので、2 回目は `[String]` を明示しました。アフィン構造体には不変条件を指定できません。
 
 ## 組成の電荷中性を確かめる
 

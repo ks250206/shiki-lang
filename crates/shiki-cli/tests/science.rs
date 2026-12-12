@@ -143,6 +143,16 @@ fn invalid_sizes_and_units_do_not_reach_a_kernel() {
 #[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
 fn dispatches_wgsl_and_rejects_unsupported_operations() {
     compare("gpu", "42");
+    for dt in ["F16", "BF16"] {
+        for expr in ["a + a", "a.matmul(a)"] {
+            let body = format!("fn main() {{ let a = Tensor[{dt}, 1, 1]([1.0]); let b = {expr} }}");
+            let out = sample(&body, "gpu");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+                "SHK-B001"
+            );
+        }
+    }
     for method in ["solve", "least_squares"] {
         let body = format!(
             "fn main() {{ let x = Tensor[F32,1,1]([1.0]).{method}(Tensor[F32,1]([1.0])) }}"

@@ -1,0 +1,7 @@
+# ADR 0038 — Lifetime of cyclic value graphs
+
+Shiki retains immutable value semantics. Arrays, closure captures, records and ordinary variants share acyclic snapshots. A pure operation may construct a temporary cyclic heap from those snapshots. No pointer identity, alias mutation or host access becomes observable.
+
+`Array[T].reachable(Array[Array[Int]], Array[Int]) -> Result[Array[T], String]` interprets its receiver as payloads, the first argument as adjacency lists in receiver order and the second as root indices. Check every row and index, even on unreachable nodes. Elements and root entries are each limited to 65,536 and edges to 262,144. Return each reachable index once in receiver order. Distinct indices can have equal payloads. Empty roots retain no nodes. Invalid indices, mismatched lengths and resource limits return errors.
+
+The [shared implementation](../crates/shiki-interpreter/src/graph.rs) owns strong handles in a scoped arena. Each node has a payload and immutable weak references to other nodes. Mark iteratively from roots and sweep before copying surviving payloads to the result. Drop the arena on success and on errors. This costs linear time and space and requires no recursive traversal or process-wide collector. Tests use weak probes for both node and payload lifetimes across a sweep, including mutual and self-references. A full-size ring exercises stack safety. [The same example](../examples/cycles.shiki) runs in the interpreter, native executable, WASI and Playground.

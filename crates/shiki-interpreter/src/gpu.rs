@@ -16,10 +16,11 @@ pub fn active() -> bool {
 
 pub(crate) fn supports(dtype: Dtype) -> bool {
     dtype == Dtype::F32
-        || DEVICE.with_borrow(|d| {
-            d.as_ref()
-                .is_some_and(|c| c.device.features().contains(wgpu::Features::SHADER_F64))
-        })
+        || dtype == Dtype::F64
+            && DEVICE.with_borrow(|d| {
+                d.as_ref()
+                    .is_some_and(|c| c.device.features().contains(wgpu::Features::SHADER_F64))
+            })
 }
 
 pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
@@ -83,6 +84,7 @@ impl Context {
         dims: Option<[usize; 3]>,
     ) -> Result<Vec<f64>, String> {
         let (scalar, stride) = match dtype {
+            Dtype::F16 | Dtype::BF16 => return Err("GPU supports F32 or F64 only".into()),
             Dtype::F32 => ("f32", 4),
             Dtype::F64 => ("f64", 8),
         };
@@ -149,6 +151,7 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
         use wgpu::BufferUsages as Usage;
         let input = |v: &[f64]| {
             let bytes: Vec<u8> = match dtype {
+                Dtype::F16 | Dtype::BF16 => unreachable!("checked GPU precision"),
                 Dtype::F32 => v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect(),
                 Dtype::F64 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             };
@@ -210,6 +213,7 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
         let values = {
             let bytes = slice.get_mapped_range();
             match dtype {
+                Dtype::F16 | Dtype::BF16 => unreachable!("checked GPU precision"),
                 Dtype::F32 => bytes
                     .as_chunks::<4>()
                     .0

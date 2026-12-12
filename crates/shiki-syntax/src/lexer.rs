@@ -23,9 +23,29 @@ impl Token {
     pub fn text(self, source: &str) -> &str {
         &source[self.span.start..self.span.end]
     }
+
+    /// The NFC spelling used for identifiers during name resolution.
+    pub fn identifier(self, source: &str) -> Option<String> {
+        use unicode_normalization::UnicodeNormalization;
+        (self.kind == Kind::Ident).then(|| self.text(source).nfc().collect())
+    }
 }
 
 pub fn lex(source: &str) -> Fallible<Vec<Token>> {
+    lex_with(source, None)
+}
+
+pub(crate) fn lex_with(
+    source: &str,
+    mut diagnostics: Option<&mut Vec<Diagnostic>>,
+) -> Fallible<Vec<Token>> {
+    let mut report = |d| match &mut diagnostics {
+        Some(errors) => {
+            errors.push(d);
+            Ok(())
+        }
+        None => Err(d),
+    };
     let mut tokens = Vec::new();
     let mut pos = 0;
     let mut after_dot = false;
@@ -72,7 +92,11 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
                             pos += 2;
                         }
                         Some(_) => pos += 1,
-                        None => return Err(error(source.len(), "unterminated comment")),
+                        None => {
+                            report(error(source.len(), "unterminated comment"))?;
+                            pos = source.len();
+                            break;
+                        }
                     }
                 }
                 Kind::Trivia
@@ -96,18 +120,19 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
                 let mut escaped = false;
                 loop {
                     let Some(next) = source[pos..].chars().next() else {
-                        return Err(error(pos, "unterminated literal"));
+                        report(error(pos, "unterminated literal"))?;
+                        break Kind::Symbol;
                     };
                     if matches!(next, '\r' | '\n') {
-                        return Err(error(pos, "newline in literal"));
+                        report(error(pos, "newline in literal"))?;
+                        break Kind::Symbol;
                     }
                     pos += next.len_utf8();
                     if !escaped && next == c {
-                        break;
+                        break if c == '"' { Kind::String } else { Kind::Char };
                     }
                     escaped = !escaped && next == '\\';
                 }
-                if c == '"' { Kind::String } else { Kind::Char }
             }
             _ if "()[]{}:;,.+-*/%<>=!|&^?@".contains(c) => {
                 if let Some(op) = [
@@ -121,7 +146,10 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
                 }
                 Kind::Symbol
             }
-            _ => return Err(error(pos, "unexpected character")),
+            _ => {
+                report(error(pos, "unexpected character"))?;
+                Kind::Symbol
+            }
         };
         if kind == Kind::Ident {
             while let Some(next) = source[pos..]
@@ -244,8 +272,33 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
                 _ => (10, s),
             };
             let float = token.kind == Kind::Float;
-            let suffix = if float { "f64" } else { "i64" };
-            let digits = digits.strip_suffix(suffix).unwrap_or(digits);
+            let mut width = None;
+            let mut dtype = Dtype::F64;
+            let mut digits = digits;
+            if float {
+                for (suffix, dt) in [
+                    ("bf16", Dtype::BF16),
+                    ("f16", Dtype::F16),
+                    ("f32", Dtype::F32),
+                    ("f64", Dtype::F64),
+                ] {
+                    if let Some(n) = digits.strip_suffix(suffix) {
+                        digits = n;
+                        dtype = dt;
+                        break;
+                    }
+                }
+            } else if let Some(n) = digits.strip_suffix("i64") {
+                digits = n;
+            } else {
+                for &w in Width::ALL {
+                    if let Some(n) = digits.strip_suffix(w.suffix()) {
+                        digits = n;
+                        width = Some(w);
+                        break;
+                    }
+                }
+            }
             for (i, _) in digits.match_indices('_') {
                 if i == 0
                     || !digits
@@ -262,11 +315,17 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
                 repr.insert(0, '-');
             }
             if float {
-                let f = repr.parse::<f64>().map_err(|_| err())?;
+                let f = dtype.round(repr.parse::<f64>().map_err(|_| err())?);
                 if !f.is_finite() {
                     return Err(err());
                 }
-                Literal::Float(f)
+                if dtype == Dtype::F64 {
+                    Literal::Float(f)
+                } else {
+                    Literal::Narrow(dtype, f)
+                }
+            } else if let Some(w) = width {
+                Literal::Fixed(Box::new(w.parse(&repr, base).ok_or_else(err)?))
             } else {
                 Literal::Int(i64::from_str_radix(&repr, base).map_err(|_| err())?)
             }

@@ -49,7 +49,9 @@ fn differential_execution() {
     cases.push(root.join("examples/modules/main.shiki"));
     cases.push(root.join("examples/traits.shiki"));
     cases.push(root.join("examples/collections.shiki"));
+    cases.push(root.join("examples/cycles.shiki"));
     cases.push(root.join("examples/science.shiki"));
+    cases.push(root.join("examples/precision.shiki"));
     cases.push(root.join("examples/neutrality.shiki"));
     cases.push(root.join("examples/bounds.shiki"));
     cases.push(root.join("examples/typestate/main.shiki"));

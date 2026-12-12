@@ -58,22 +58,14 @@ impl Shape {
                 let mut r = Reader {
                     rest: text,
                     remaining: MAX_VALUES,
+                    require_all: false,
                 };
                 if text.len() > MAX_BYTES {
                     Err("input exceeds 4 MiB".into())
                 } else if name == "Csv.decode" {
                     r.csv(self)
                 } else {
-                    r.json(self)
-                        .and_then(|v| {
-                            r.space();
-                            if r.rest.is_empty() {
-                                Ok(v)
-                            } else {
-                                Err("trailing data".into())
-                            }
-                        })
-                        .map_err(|e| format!("JSON byte {}: {e}", text.len() - r.rest.len()))
+                    r.document(self)
                 }
             }
             _ => unreachable!(),
@@ -82,6 +74,16 @@ impl Shape {
             Ok(value) => V::variant("Ok", vec![value], span),
             Err(e) => V::variant("Err", vec![string(e)], span),
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn host_json(&self, text: &str, require_all: bool) -> Data<V> {
+        Reader {
+            rest: text,
+            remaining: MAX_VALUES,
+            require_all,
+        }
+        .document(self)
     }
 
     fn scalar(&self, text: &str) -> Data<V> {
@@ -112,6 +114,7 @@ impl Shape {
 struct Reader<'a> {
     rest: &'a str,
     remaining: usize,
+    require_all: bool,
 }
 
 impl Reader<'_> {
@@ -204,6 +207,20 @@ impl Reader<'_> {
         Ok(values)
     }
 
+    fn document(&mut self, shape: &Shape) -> Data<V> {
+        let len = self.rest.len();
+        self.json(shape)
+            .and_then(|v| {
+                self.space();
+                if self.rest.is_empty() {
+                    Ok(v)
+                } else {
+                    Err("trailing data".into())
+                }
+            })
+            .map_err(|e| format!("JSON byte {}: {e}", len - self.rest.len()))
+    }
+
     fn json(&mut self, shape: &Shape) -> Data<V> {
         self.count()?;
         self.space();
@@ -283,7 +300,7 @@ impl Reader<'_> {
                 }
                 for (key, field) in fields {
                     if !values.contains_key(key) {
-                        if !matches!(field, Shape::Maybe(_)) {
+                        if self.require_all || !matches!(field, Shape::Maybe(_)) {
                             return Err(format!("missing field {key}"));
                         }
                         self.count()?;

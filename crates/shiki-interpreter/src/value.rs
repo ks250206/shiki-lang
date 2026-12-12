@@ -27,6 +27,7 @@ pub enum Value {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Int(i64),
+    Fixed(Box<shiki_syntax::Fixed>),
     Bool(bool),
     Char(char),
     String(String),
@@ -36,6 +37,7 @@ impl Key {
     pub fn from_value(value: &Value) -> Self {
         match value {
             Value::Lit(Literal::Int(n)) => Self::Int(*n),
+            Value::Lit(Literal::Fixed(n)) => Self::Fixed(n.clone()),
             Value::Lit(Literal::Bool(b)) => Self::Bool(*b),
             Value::Lit(Literal::Char(c)) => Self::Char(*c),
             Value::Lit(Literal::String(s)) => Self::String(s.clone()),
@@ -45,6 +47,7 @@ impl Key {
     fn value(&self) -> Value {
         Value::Lit(match self {
             Self::Int(n) => Literal::Int(*n),
+            Self::Fixed(n) => Literal::Fixed(n.clone()),
             Self::Bool(b) => Literal::Bool(*b),
             Self::Char(c) => Literal::Char(*c),
             Self::String(s) => Literal::String(s.clone()),
@@ -136,7 +139,8 @@ impl fmt::Display for Value {
             Self::Lit(l) => match l {
                 Unit => f.write_str("()"),
                 Int(i) => i.fmt(f),
-                Float(n) => n.fmt(f),
+                Fixed(n) => n.fmt(f),
+                Narrow(_, n) | Float(n) => n.fmt(f),
                 Bool(b) => b.fmt(f),
                 String(s) => s.fmt(f),
                 Char(c) => c.fmt(f),
@@ -308,6 +312,10 @@ impl Value {
             ("-", Self::Lit(Int(n))) => Int(n.checked_neg().ok_or_else(|| overflow(span))?),
             ("-", Self::Data(d)) => return Ok(d.scale("*", -1.0)),
             ("-", Self::Tracked(x, i)) => return Ok(crate::autodiff::unary(-x, i, -1.)),
+            ("-", Self::Lit(Fixed(n))) => {
+                Fixed(Box::new(n.checked_neg().ok_or_else(|| overflow(span))?))
+            }
+            ("-", Self::Lit(Narrow(dt, n))) => Narrow(dt, -n),
             ("-", Self::Lit(Float(n))) => Float(-n),
             ("!", Self::Lit(Bool(b))) => Bool(!b),
             _ => unreachable!("checked unary operator"),
@@ -335,6 +343,8 @@ impl Value {
         if matches!(op, "<" | "<=" | ">" | ">=") {
             let order = match (self, other) {
                 (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(&b),
+                (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(&b),
+                (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(&b),
                 (a, b) if a.float().is_some() => {
                     a.float().unwrap().partial_cmp(&b.float().unwrap())
                 }
@@ -350,6 +360,23 @@ impl Value {
             }))));
         }
         Ok(Lit(match (self, other) {
+            (Lit(Fixed(a)), Lit(Fixed(b))) => {
+                if matches!(op, "/" | "%") && b.to_int() == Some(0) {
+                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                }
+                Fixed(Box::new(a.binary(op, *b).ok_or_else(|| overflow(span))?))
+            }
+            (Lit(Narrow(dt, a)), Lit(Narrow(_, b))) => {
+                let result = match op {
+                    "+" => a + b,
+                    "-" => a - b,
+                    "*" => a * b,
+                    "/" => a / b,
+                    "%" => a % b,
+                    _ => unreachable!("checked float operator"),
+                };
+                Narrow(dt, dt.round(result))
+            }
             (Lit(Int(a)), Lit(Int(b))) => {
                 let result = match op {
                     "/" | "%" if b == 0 => {
