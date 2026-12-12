@@ -39,23 +39,26 @@ pub fn with_header(response: Response, name: String, value: String) -> Response 
 
 fn ascii_lower(text: String) -> String {
   let mut raw = bytes.utf8(text).unwrap_or([])
+  let mut changed = false
   for i in 0..<raw.len() {
     if raw[i] >= 65 && raw[i] <= 90 {
       raw[i] += 32
+      changed = true
     }
   }
+  if !changed { return text }
   bytes.from_utf8(raw).unwrap_or(text)
 }
 
 pub fn header_values(headers: Array[(String, String)], name: String) -> Array[String] {
   let key = ascii_lower(name)
-  let mut result: Array[String] = []
+  let mut result: Deque[String] = Deque.new()
   for pair in headers {
     if ascii_lower(pair.0) == key {
-      result = result.push(pair.1)
+      result = result.push_back(pair.1)
     }
   }
-  result
+  result.iter().collect()
 }
 
 pub fn route(method: String, path: String, handle: fn(Request) -> Response, fallback: fn(Request) -> Response) -> fn(Request) -> Response {
@@ -80,28 +83,35 @@ fn digit(c: Int) -> Result[Int, String] {
 }
 
 fn component(s: String, form: Bool) -> Result[String, String] {
+  if !s.contains("%") && (!form || !s.contains("+")) {
+    let _ = bytes.utf8(s)?
+    return Ok(s)
+  }
   let input = bytes.utf8(s)?
-  let mut data: Array[Int] = []
+  let mut data = (0..<input.len()).map(fn(idx: Int) { 0 }).collect()
+  let mut out_len = 0
   let mut i = 0
   while i < input.len() {
     let c = input[i]
     if c == 37 {
       if i + 2 >= input.len() { return Err("truncated percent encoding") }
-      data = data.push(digit(input[i + 1])? * 16 + digit(input[i + 2])?)
+      data[out_len] = digit(input[i + 1])? * 16 + digit(input[i + 2])?
+      out_len += 1
       i += 3
     } else {
-      data = data.push(if form && c == 43 { 32 } else { c })
+      data[out_len] = if form && c == 43 { 32 } else { c }
+      out_len += 1
       i += 1
     }
   }
-  bytes.from_utf8(data)
+  bytes.from_utf8(data.slice(0, out_len).unwrap_or([]))
 }
 
 pub fn query(req: Request) -> Result[Array[(String, String)], String] {
   if req.path.byte_len() > 8192 || req.path.contains("#") { return Err("invalid request target") }
   let parts = req.path.split("?")
-  let mut fields: Array[(String, String)] = []
-  if parts.len() <= 1 { return Ok(fields) }
+  if parts.len() <= 1 { return Ok([]) }
+  let mut fields: Deque[(String, String)] = Deque.new()
   let tail = parts.iter().skip(1).collect().join("?")
   for part in tail.split("&") {
     if !part.is_empty() {
@@ -109,10 +119,10 @@ pub fn query(req: Request) -> Result[Array[(String, String)], String] {
       let pair = part.split("=")
       let key = component(pair[0], true)?
       let value = component(pair.iter().skip(1).collect().join("="), true)?
-      fields = fields.push((key, value))
+      fields = fields.push_back((key, value))
     }
   }
-  Ok(fields)
+  Ok(fields.iter().collect())
 }
 
 pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String, String)]], String] {
@@ -123,7 +133,7 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
   let keys = pattern.split("/")
   let values = req.path.split("?")[0].split("/")
   let mut matched = keys.len() == values.len()
-  let mut fields: Array[(String, String)] = []
+  let mut fields: Deque[(String, String)] = Deque.new()
   for i in 0..<keys.len() {
     let key = keys[i]
     let value = component(values.get(i).unwrap_or(""), false)?
@@ -133,17 +143,17 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
       let name = bytes.from_utf8(raw.iter().skip(1).take(raw.len() - 2).collect())?
       if name.contains("{") || name.contains("}") || name.trim() != name { return Err("invalid path parameter") }
       if fields.len() >= 256 { return Err("too many path parameters") }
-      for field in fields {
+      for field in fields.iter() {
         if field.0 == name { return Err("duplicate path parameter") }
       }
       if value.is_empty() { matched = false }
-      fields = fields.push((name, value))
+      fields = fields.push_back((name, value))
     } else if key != value {
       matched = false
     }
   }
   if !matched { return Ok(None) }
-  Ok(Some(fields))
+  Ok(Some(fields.iter().collect()))
 }
 
 pub fn route_params(method: String, pattern: String, handle: fn(Request, Array[(String, String)]) -> Response, fallback: fn(Request) -> Response) -> fn(Request) -> Response {
@@ -203,15 +213,13 @@ pub struct Part {
 
 pub fn form(req: Request, limit: Int) -> Result[Array[Part], String] {
   let parts = WebFormat.form(content_type(req)?, req.body, limit)?
-  let mut out: Array[Part] = []
-  for p in parts {
-    out = out.push(Part { name: p.0, filename: p.1, content_type: p.2, data: p.3 })
-  }
-  Ok(out)
+  Ok(parts.iter().map(fn(p: (String, String, String, Array[Int])) {
+    Part { name: p.0, filename: p.1, content_type: p.2, data: p.3 }
+  }).collect())
 }
 
 pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
-  let mut out: Array[(String, String)] = []
+  let mut out: Deque[(String, String)] = Deque.new()
   let mut size = 0
   for field in header_values(req.headers, "cookie") {
     size += field.byte_len()
@@ -221,10 +229,10 @@ pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
       if fields.len() < 2 || out.len() >= 128 { return Err("invalid cookie header") }
       let value = fields.iter().skip(1).collect().join("=")
       let _ = WebFormat.cookie(fields[0], value)?
-      out = out.push((fields[0], value))
+      out = out.push_back((fields[0], value))
     }
   }
-  Ok(out)
+  Ok(out.iter().collect())
 }
 
 pub fn set_cookie(response: Response, name: String, value: String, max_age: Int) -> Result[Response, String] {
@@ -301,8 +309,13 @@ pub fn with_json_body(req: Request, encoded: String) -> Result[Request, String] 
 }
 
 pub fn header(headers: Array[(String, String)], name: String) -> Option[String] {
-  let values = header_values(headers, name)
-  if values.is_empty() { None } else { Some(values[0]) }
+  let key = ascii_lower(name)
+  for pair in headers {
+    if ascii_lower(pair.0) == key {
+      return Some(pair.1)
+    }
+  }
+  None
 }
 
 pub fn with_cors(response: Response, allow_origin: String, allow_methods: String, allow_headers: String) -> Response {

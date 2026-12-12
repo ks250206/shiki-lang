@@ -14,8 +14,8 @@ pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args), span)
 }
 
-fn bounded_read(mut reader: impl Read, limit: usize) -> Data<Vec<u8>> {
-    let mut out = Vec::new();
+fn bounded_read(mut reader: impl Read, hint: usize, limit: usize) -> Data<Vec<u8>> {
+    let mut out = Vec::with_capacity(hint.min(limit));
     reader
         .by_ref()
         .take(limit as u64 + 1)
@@ -37,9 +37,11 @@ fn check_limit(raw: i64) -> Data<usize> {
 
 fn run(name: &str, a: &[V]) -> Data<V> {
     let input = bytes(&a[0])?;
+    let comp_cap = (input.len() / 2 + 32).min(BYTE_LIMIT);
+    let decomp_hint = input.len().saturating_mul(2);
     let out = match name {
         "Compress.gzip_compress" => {
-            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            let mut enc = GzEncoder::new(Vec::with_capacity(comp_cap), Compression::default());
             enc.write_all(&input)
                 .map_err(|_| "gzip compression failed".to_string())?;
             enc.finish()
@@ -47,10 +49,10 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         }
         "Compress.gzip_decompress" => {
             let limit = check_limit(a[1].integer())?;
-            bounded_read(GzDecoder::new(input.as_slice()), limit)?
+            bounded_read(GzDecoder::new(input.as_slice()), decomp_hint, limit)?
         }
         "Compress.zlib_compress" => {
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            let mut enc = ZlibEncoder::new(Vec::with_capacity(comp_cap), Compression::default());
             enc.write_all(&input)
                 .map_err(|_| "zlib compression failed".to_string())?;
             enc.finish()
@@ -58,10 +60,10 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         }
         "Compress.zlib_decompress" => {
             let limit = check_limit(a[1].integer())?;
-            bounded_read(ZlibDecoder::new(input.as_slice()), limit)?
+            bounded_read(ZlibDecoder::new(input.as_slice()), decomp_hint, limit)?
         }
         "Compress.deflate_compress" => {
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            let mut enc = DeflateEncoder::new(Vec::with_capacity(comp_cap), Compression::default());
             enc.write_all(&input)
                 .map_err(|_| "deflate compression failed".to_string())?;
             enc.finish()
@@ -69,7 +71,7 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         }
         "Compress.deflate_decompress" => {
             let limit = check_limit(a[1].integer())?;
-            bounded_read(DeflateDecoder::new(input.as_slice()), limit)?
+            bounded_read(DeflateDecoder::new(input.as_slice()), decomp_hint, limit)?
         }
         _ => unreachable!(),
     };

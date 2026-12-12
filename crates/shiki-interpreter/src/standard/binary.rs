@@ -1,5 +1,5 @@
 //! Portable byte adapters. Only host.rs can ask the operating system for entropy.
-use super::{BYTE_LIMIT, Data, array, bytes, int, string, text};
+use super::{BYTE_LIMIT, Data, array, array_slice, bytes, fixed_bytes, int, string, text};
 use crate::value::Value as V;
 use base64::prelude::*;
 use sha2::{Digest, Sha256, Sha512};
@@ -34,7 +34,17 @@ impl TextEncoding {
     pub(crate) fn decode(self, data: Vec<u8>) -> Data<String> {
         let (encoding, label) = match self {
             Self::Utf8 => return String::from_utf8(data).map_err(|_| "invalid UTF-8".into()),
-            Self::Latin1 => return Ok(data.into_iter().map(char::from).collect()),
+            Self::Latin1 => {
+                if data.is_ascii() {
+                    return Ok(String::from_utf8(data).unwrap());
+                }
+                let extra = data.iter().filter(|&&b| b >= 0x80).count();
+                let mut out = String::with_capacity(data.len() + extra);
+                for b in data {
+                    out.push(char::from(b));
+                }
+                return Ok(out);
+            }
             Self::Windows1252 => (encoding_rs::WINDOWS_1252, "Windows-1252"),
             Self::ShiftJis => (encoding_rs::SHIFT_JIS, "Shift_JIS"),
         };
@@ -62,13 +72,16 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         Ok(x)
     };
     let s = match name {
-        "Bytes.utf8" => return array(input(BYTE_LIMIT)?.as_bytes().to_vec()),
+        "Bytes.utf8" => return array_slice(input(BYTE_LIMIT)?.as_bytes()),
         "Bytes.from_utf8" => TextEncoding::Utf8.decode(bytes(&a[0])?)?,
         "Bytes.from_latin1" => TextEncoding::Latin1.decode(bytes(&a[0])?)?,
         "Bytes.from_windows1252" => TextEncoding::Windows1252.decode(bytes(&a[0])?)?,
         "Bytes.from_shift_jis" => TextEncoding::ShiftJis.decode(bytes(&a[0])?)?,
         "Bytes.to_latin1" => {
             let s = input(BYTE_LIMIT)?;
+            if s.is_ascii() {
+                return array_slice(s.as_bytes());
+            }
             let mut out = Vec::with_capacity(s.len());
             for ch in s.chars() {
                 let code = ch as u32;
@@ -77,7 +90,7 @@ fn run(name: &str, a: &[V]) -> Data<V> {
                 }
                 out.push(code as u8);
             }
-            return array(out);
+            return array_slice(&out);
         }
         "Bytes.to_windows1252" => {
             let s = input(BYTE_LIMIT)?;
@@ -85,7 +98,7 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             if unmappable {
                 return Err("character outside Windows-1252".into());
             }
-            return array(out.into_owned());
+            return array_slice(&out);
         }
         "Bytes.to_shift_jis" => {
             let s = input(BYTE_LIMIT)?;
@@ -93,7 +106,7 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             if unmappable {
                 return Err("character outside Shift_JIS".into());
             }
-            return array(out.into_owned());
+            return array_slice(&out);
         }
         "Bytes.hex" => hex::encode(bytes(&a[0])?),
         "Bytes.from_hex" => {
@@ -122,19 +135,17 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             if !x.is_finite() {
                 return Err("float overflows F32".into());
             }
-            return array(x.to_be_bytes().to_vec());
+            return array_slice(&x.to_be_bytes());
         }
         "Bytes.f32_to_le" => {
             let x = float_arg(&a[0])? as f32;
             if !x.is_finite() {
                 return Err("float overflows F32".into());
             }
-            return array(x.to_le_bytes().to_vec());
+            return array_slice(&x.to_le_bytes());
         }
         "Bytes.f32_from_be" => {
-            let raw: [u8; 4] = bytes(&a[0])?
-                .try_into()
-                .map_err(|_| "expected 4 bytes for F32")?;
+            let raw = fixed_bytes::<4>(&a[0], "expected 4 bytes for F32")?;
             let x = f32::from_be_bytes(raw) as f64;
             if !x.is_finite() {
                 return Err("non-finite F32".into());
@@ -142,21 +153,17 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             return Ok(V::Lit(Literal::Float(x)));
         }
         "Bytes.f32_from_le" => {
-            let raw: [u8; 4] = bytes(&a[0])?
-                .try_into()
-                .map_err(|_| "expected 4 bytes for F32")?;
+            let raw = fixed_bytes::<4>(&a[0], "expected 4 bytes for F32")?;
             let x = f32::from_le_bytes(raw) as f64;
             if !x.is_finite() {
                 return Err("non-finite F32".into());
             }
             return Ok(V::Lit(Literal::Float(x)));
         }
-        "Bytes.f64_to_be" => return array(float_arg(&a[0])?.to_be_bytes().to_vec()),
-        "Bytes.f64_to_le" => return array(float_arg(&a[0])?.to_le_bytes().to_vec()),
+        "Bytes.f64_to_be" => return array_slice(&float_arg(&a[0])?.to_be_bytes()),
+        "Bytes.f64_to_le" => return array_slice(&float_arg(&a[0])?.to_le_bytes()),
         "Bytes.f64_from_be" => {
-            let raw: [u8; 8] = bytes(&a[0])?
-                .try_into()
-                .map_err(|_| "expected 8 bytes for F64")?;
+            let raw = fixed_bytes::<8>(&a[0], "expected 8 bytes for F64")?;
             let x = f64::from_be_bytes(raw);
             if !x.is_finite() {
                 return Err("non-finite F64".into());
@@ -164,9 +171,7 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             return Ok(V::Lit(Literal::Float(x)));
         }
         "Bytes.f64_from_le" => {
-            let raw: [u8; 8] = bytes(&a[0])?
-                .try_into()
-                .map_err(|_| "expected 8 bytes for F64")?;
+            let raw = fixed_bytes::<8>(&a[0], "expected 8 bytes for F64")?;
             let x = f64::from_le_bytes(raw);
             if !x.is_finite() {
                 return Err("non-finite F64".into());
@@ -175,22 +180,21 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         }
         "Hash.sha256" => hex::encode(Sha256::digest(bytes(&a[0])?)),
         "Hash.sha512" => hex::encode(Sha512::digest(bytes(&a[0])?)),
-        "Hash.sha256_bytes" => return array(Sha256::digest(bytes(&a[0])?).to_vec()),
-        "Hash.sha512_bytes" => return array(Sha512::digest(bytes(&a[0])?).to_vec()),
+        "Hash.sha256_bytes" => return array_slice(&Sha256::digest(bytes(&a[0])?)),
+        "Hash.sha512_bytes" => return array_slice(&Sha512::digest(bytes(&a[0])?)),
         "Hash.crc32" => return Ok(int(crc32fast::hash(&bytes(&a[0])?) as i64)),
         "Uuid.parse" => parse_uuid(text(&a[0]))?.to_string(),
-        "Uuid.bytes" => return array(parse_uuid(text(&a[0]))?.as_bytes().to_vec()),
-        "Uuid.from_bytes" => Uuid::from_slice(&bytes(&a[0])?)
-            .map_err(|_| "expected 16 UUID bytes")?
-            .to_string(),
+        "Uuid.bytes" => return array_slice(parse_uuid(text(&a[0]))?.as_bytes()),
+        "Uuid.from_bytes" => {
+            let raw = fixed_bytes::<16>(&a[0], "expected 16 UUID bytes")?;
+            Uuid::from_bytes(raw).to_string()
+        }
         "Uuid.v7" => {
             let ms = a[0].integer();
             if !(0..1 << 48).contains(&ms) {
                 return Err("expected unsigned 48-bit Unix milliseconds".into());
             }
-            let random = bytes(&a[1])?
-                .try_into()
-                .map_err(|_| "expected 10 UUIDv7 random bytes")?;
+            let random = fixed_bytes::<10>(&a[1], "expected 10 UUIDv7 random bytes")?;
             Builder::from_unix_timestamp_millis(ms as u64, &random)
                 .into_uuid()
                 .to_string()

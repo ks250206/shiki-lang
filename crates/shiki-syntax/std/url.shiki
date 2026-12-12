@@ -23,15 +23,15 @@ pub fn parse_query(query: String) -> Result[Array[(String, String)], String] {
 
 pub fn build_query(fields: Array[(String, String)]) -> Result[String, String] {
   if fields.len() > 256 { return Err("too many query parameters") }
-  let mut parts: Array[String] = []
+  let mut parts: Deque[String] = Deque.new()
   let mut size = 0
   for field in fields {
     let part = encode(field.0)? + "=" + encode(field.1)?
     size += part.byte_len()
     if size + parts.len() > 8192 { return Err("query too large") }
-    parts = parts.push(part)
+    parts = parts.push_back(part)
   }
-  Ok(parts.join("&"))
+  Ok(parts.iter().collect().join("&"))
 }
 
 fn valid_scheme(s: String) -> Bool {
@@ -159,11 +159,11 @@ pub fn with_query(u: Url, fields: Array[(String, String)]) -> Result[Url, String
 // A URL can contain empty segments, and a final slash affects how the
 // next reference resolves. Preserve both while removing literal dot segments.
 fn resolve_path(base: String, reference: String) -> String {
-  let mut segments: Array[String] = []
+  let mut segments: Deque[String] = Deque.new()
   if !reference.starts_with("/") {
     let parts = base.split("/")
     if parts.len() > 1 {
-      segments = parts.slice(1, parts.len() - 1).unwrap()
+      segments = parts.slice(1, parts.len() - 1).unwrap().iter().to_deque()
     }
   }
   let parts = reference.split("/")
@@ -171,15 +171,18 @@ fn resolve_path(base: String, reference: String) -> String {
   for i in first..<parts.len() {
     let part = parts[i]
     if part == ".." || part == "." {
-      if part == ".." && !segments.is_empty() {
-        segments = segments.slice(0, segments.len() - 1).unwrap()
+      if part == ".." {
+        match segments.pop_back() {
+          Some((_, rest)) => { segments = rest },
+          None => (),
+        }
       }
-      if i == parts.len() - 1 { segments = segments.push("") }
+      if i == parts.len() - 1 { segments = segments.push_back("") }
     } else {
-      segments = segments.push(part)
+      segments = segments.push_back(part)
     }
   }
-  "/" + segments.join("/")
+  "/" + segments.iter().collect().join("/")
 }
 
 pub fn resolve(base: Url, relative: String) -> Result[Url, String] {

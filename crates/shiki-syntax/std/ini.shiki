@@ -93,62 +93,51 @@ fn strip_inline_comment(raw: String) -> String {
 }
 
 fn upsert_kv(kvs: Array[(String, String)], key: String, val: String) -> Array[(String, String)] {
-  let mut out: Array[(String, String)] = []
-  let mut found = false
-  for pair in kvs {
-    if pair.0 == key {
-      found = true
-      out = out.push((key, val))
-    } else {
-      out = out.push(pair)
+  for i in 0..<kvs.len() {
+    if kvs[i].0 == key {
+      let mut out = kvs
+      out[i] = (key, val)
+      return out
     }
   }
-  if !found { out = out.push((key, val)) }
-  out
+  kvs.push((key, val))
 }
 
 fn upsert_entry(entries: Array[(String, Array[(String, String)])], section: String, key: String, val: String) -> Array[(String, Array[(String, String)])] {
-  let mut out: Array[(String, Array[(String, String)])] = []
-  let mut found_sec = false
-  for sec in entries {
-    if sec.0 == section {
-      found_sec = true
-      out = out.push((sec.0, upsert_kv(sec.1, key, val)))
-    } else {
-      out = out.push(sec)
+  for i in 0..<entries.len() {
+    if entries[i].0 == section {
+      let mut out = entries
+      out[i] = (section, upsert_kv(entries[i].1, key, val))
+      return out
     }
   }
-  if !found_sec {
-    out = out.push((section, [(key, val)]))
-  }
-  out
+  entries.push((section, [(key, val)]))
+}
+
+// Deduplicate keys (last wins) while preserving first-seen key order in O(K log K).
+fn dedup_kvs(combined: Array[(String, String)]) -> Array[(String, String)] {
+  let n = combined.len()
+  if n <= 1 { return combined }
+  let final_vals = combined.iter().to_sorted_map()
+  if final_vals.len() == n { return combined }
+  let first_pos = (0..<n).map(fn(i: Int) {
+    let idx = n - 1 - i
+    (combined[idx].0, idx)
+  }).to_sorted_map()
+  let ordered = first_pos.iter().collect().sort_by_key(fn(p: (String, Int)) { p.1 })
+  ordered.iter().map(fn(p: (String, Int)) { (p.0, final_vals.get(p.0).unwrap()) }).collect()
 }
 
 fn merge_section_batch(entries: Array[(String, Array[(String, String)])], section: String, batch: Array[(String, String)], create_if_empty: Bool) -> Array[(String, Array[(String, String)])] {
   if batch.is_empty() && !create_if_empty { return entries }
-  let mut out: Array[(String, Array[(String, String)])] = []
-  let mut found = false
-  for sec in entries {
-    if sec.0 == section {
-      found = true
-      let mut merged = sec.1
-      for pair in batch {
-        merged = upsert_kv(merged, pair.0, pair.1)
-      }
-      out = out.push((sec.0, merged))
-    } else {
-      out = out.push(sec)
+  for i in 0..<entries.len() {
+    if entries[i].0 == section {
+      let mut out = entries
+      out[i] = (section, dedup_kvs(entries[i].1.concat(batch)))
+      return out
     }
   }
-  if !found {
-    // Deduplicate keys within batch (last wins) while preserving first-seen order.
-    let mut deduped: Array[(String, String)] = []
-    for pair in batch {
-      deduped = upsert_kv(deduped, pair.0, pair.1)
-    }
-    out = out.push((section, deduped))
-  }
-  out
+  entries.push((section, dedup_kvs(batch)))
 }
 
 pub fn parse(text: String) -> Result[IniDoc, String] {
@@ -157,7 +146,7 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
   let mut entries: Array[(String, Array[(String, String)])] = []
   let mut current_section = ""
   let mut current_explicit = false
-  let mut current_kvs: Array[(String, String)] = []
+  let mut current_kvs: Deque[(String, String)] = Deque.new()
   let mut line_no = 0
   for raw_line in src.lines() {
     line_no += 1
@@ -171,10 +160,10 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
       if name.is_empty() { return Err("empty section name at line " + line_no.to_string()) }
       let tail = strip_inline_comment(line.substring(close + 1, line.len()).unwrap_or(""))
       if !tail.is_empty() { return Err("unexpected trailing text after section header at line " + line_no.to_string()) }
-      entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
+      entries = merge_section_batch(entries, current_section, current_kvs.iter().collect(), current_explicit)
       current_section = name
       current_explicit = true
-      current_kvs = []
+      current_kvs = Deque.new()
       continue
     }
     let eq_opt = line.find("=")
@@ -189,9 +178,9 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
     if key.is_empty() { return Err("empty key at line " + line_no.to_string()) }
     let raw_val = strip_inline_comment(line.substring(sep + 1, line.len()).unwrap_or(""))
     let val = unquote_value(raw_val)?
-    current_kvs = current_kvs.push((key, val))
+    current_kvs = current_kvs.push_back((key, val))
   }
-  entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
+  entries = merge_section_batch(entries, current_section, current_kvs.iter().collect(), current_explicit)
   Ok(IniDoc { entries: entries })
 }
 
@@ -206,11 +195,7 @@ fn format_ini_value(v: String) -> String {
 
 impl IniDoc {
   pub fn sections(self: Self) -> Array[String] {
-    let mut out: Array[String] = []
-    for sec in self.entries {
-      out = out.push(sec.0)
-    }
-    out
+    self.entries.iter().map(fn(sec: (String, Array[(String, String)])) { sec.0 }).collect()
   }
 
   pub fn section(self: Self, name: String) -> Option[Array[(String, String)]] {

@@ -39,30 +39,48 @@ fn finite(x: F64, what: String) -> Result[F64, String] {
   Ok(x)
 }
 
-pub fn mean(xs: Array[F64]) -> Result[F64, String] {
-  sample(xs, 1)?
+fn running_mean(xs: Array[F64], least: Int) -> Result[F64, String] {
+  if xs.len() < least || xs.len() > 1048576 {
+    return Err("expected " + least.to_string() + " to 1048576 samples")
+  }
   // Running mean avoids overflow of the plain sum for large finite values.
   let mut m = 0.0
   for i in 0..<xs.len() {
-    m += (xs[i] - m) / (i + 1).to_f64()
+    let x = xs[i]
+    if !x.is_finite() { return Err("non-finite sample") }
+    m += (x - m) / (i + 1).to_f64()
   }
   finite(m, "mean")
 }
 
-// ddof = 0 gives the population variance, ddof = 1 the sample variance.
-pub fn variance(xs: Array[F64], ddof: Int) -> Result[F64, String] {
+fn mean_and_variance(xs: Array[F64], ddof: Int) -> Result[(F64, F64), String] {
   if ddof < 0 {
     return Err("ddof must not be negative")
   }
-  sample(xs, ddof + 1)?
+  let least = ddof + 1
+  if xs.len() < least || xs.len() > 1048576 {
+    return Err("expected " + least.to_string() + " to 1048576 samples")
+  }
   let mut m = 0.0
   let mut m2 = 0.0
   for i in 0..<xs.len() {
-    let d = xs[i] - m
+    let x = xs[i]
+    if !x.is_finite() { return Err("non-finite sample") }
+    let d = x - m
     m += d / (i + 1).to_f64()
-    m2 += d * (xs[i] - m)
+    m2 += d * (x - m)
   }
-  finite(m2 / (xs.len() - ddof).to_f64(), "variance")
+  let v = finite(m2 / (xs.len() - ddof).to_f64(), "variance")?
+  Ok((finite(m, "mean")?, v))
+}
+
+pub fn mean(xs: Array[F64]) -> Result[F64, String] {
+  running_mean(xs, 1)
+}
+
+// ddof = 0 gives the population variance, ddof = 1 the sample variance.
+pub fn variance(xs: Array[F64], ddof: Int) -> Result[F64, String] {
+  Ok(mean_and_variance(xs, ddof)?.1)
 }
 
 pub fn std(xs: Array[F64], ddof: Int) -> Result[F64, String] {
@@ -248,18 +266,20 @@ fn test(statistic: F64, dof: F64) -> Result[Test, String] {
 
 // One-sample t-test of the mean against mu.
 pub fn ttest_1samp(xs: Array[F64], mu: F64) -> Result[Test, String] {
-  let s = sem(xs)?
+  let (m, v) = mean_and_variance(xs, 1)?
+  let s = v.sqrt() / xs.len().to_f64().sqrt()
   if s == 0.0 {
     return Err("zero variance")
   }
-  test((mean(xs)? - mu) / s, (xs.len() - 1).to_f64())
+  test((m - mu) / s, (xs.len() - 1).to_f64())
 }
 
 // Two independent samples. equal_var = false selects Welch's test.
 pub fn ttest_ind(a: Array[F64], b: Array[F64], equal_var: Bool) -> Result[Test, String] {
   let (na, nb) = (a.len().to_f64(), b.len().to_f64())
-  let (va, vb) = (variance(a, 1)?, variance(b, 1)?)
-  let diff = mean(a)? - mean(b)?
+  let (ma, va) = mean_and_variance(a, 1)?
+  let (mb, vb) = mean_and_variance(b, 1)?
+  let diff = ma - mb
   if equal_var {
     let dof = na + nb - 2.0
     let pooled = ((na - 1.0) * va + (nb - 1.0) * vb) / dof
@@ -290,9 +310,7 @@ fn moments(x: Array[F64], y: Array[F64]) -> Result[(F64, F64, F64, F64, F64), St
   if x.len() != y.len() {
     return Err("samples differ in length")
   }
-  sample(x, 3)?
-  sample(y, 3)?
-  let (mx, my) = (mean(x)?, mean(y)?)
+  let (mx, my) = (running_mean(x, 3)?, running_mean(y, 3)?)
   let mut sxx = 0.0
   let mut syy = 0.0
   let mut sxy = 0.0

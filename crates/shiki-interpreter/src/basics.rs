@@ -152,7 +152,17 @@ fn append(output: &mut String, part: &str) -> Option<()> {
     Some(())
 }
 
-fn field(value: &V, spec: &str) -> Option<String> {
+#[inline]
+fn char_count(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.as_bytes().iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+    }
+}
+
+fn write_field(value: &V, spec: &str, out: &mut String) -> Option<()> {
+    use std::fmt::Write as _;
     if matches!(value, V::Tracked(..)) {
         crate::autodiff::unsupported();
     }
@@ -175,7 +185,8 @@ fn field(value: &V, spec: &str) -> Option<String> {
     if width > LIMIT {
         return None;
     }
-    let s = if mode.is_some() || precision.is_some() {
+    let start_len = out.len();
+    if mode.is_some() || precision.is_some() {
         let x = match value {
             V::Lit(L::Narrow(_, x)) => *x,
             _ => value.float()?,
@@ -185,25 +196,50 @@ fn field(value: &V, spec: &str) -> Option<String> {
             return None;
         }
         match mode {
-            Some(b'e') => format!("{x:.n$e}"),
-            Some(b'E') => format!("{x:.n$E}"),
-            _ => format!("{x:.n$}"),
+            Some(b'e') => {
+                let _ = write!(out, "{x:.n$e}");
+            }
+            Some(b'E') => {
+                let _ = write!(out, "{x:.n$E}");
+            }
+            _ => {
+                let _ = write!(out, "{x:.n$}");
+            }
         }
     } else {
-        value.to_string()
-    };
-    let pad = width.saturating_sub(s.chars().count());
-    if s.len() + pad > LIMIT {
+        match value {
+            V::Lit(L::String(s)) => append(out, s)?,
+            V::Lit(L::Int(n)) => {
+                let _ = write!(out, "{n}");
+            }
+            V::Lit(L::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+            _ => {
+                let _ = write!(out, "{value}");
+            }
+        }
+    }
+    if out.len() > LIMIT {
         return None;
     }
-    Some(if pad == 0 { s } else { " ".repeat(pad) + &s })
+    if width > 0 {
+        let rendered_chars = char_count(&out[start_len..]);
+        let pad = width.saturating_sub(rendered_chars);
+        if pad > 0 {
+            if pad > LIMIT - out.len() {
+                return None;
+            }
+            out.insert_str(start_len, &" ".repeat(pad));
+        }
+    }
+    Some(())
 }
 
 pub(super) fn numeric_format(value: &V, spec: &str, span: Span) -> Fallible<V> {
     if value.float().is_some_and(|x| !x.is_finite()) {
         return optional(None, span);
     }
-    optional(field(value, spec).map(text), span)
+    let mut out = String::new();
+    optional(write_field(value, spec, &mut out).map(|()| text(out)), span)
 }
 
 // Only positional fields and doubled braces. The template is data and
@@ -212,7 +248,7 @@ pub(super) fn format(args: &[V], span: Span) -> Fallible<V> {
     let render = || {
         let mut rest = text_arg(args);
         let mut values = args[1..].iter();
-        let mut out = String::new();
+        let mut out = String::with_capacity(rest.len().min(LIMIT));
         while let Some(index) = rest.find(['{', '}']) {
             append(&mut out, &rest[..index])?;
             rest = &rest[index..];
@@ -226,7 +262,7 @@ pub(super) fn format(args: &[V], span: Span) -> Fallible<V> {
                 } else {
                     item.strip_prefix(':')?
                 };
-                append(&mut out, &field(values.next()?, spec)?)?;
+                write_field(values.next()?, spec, &mut out)?;
                 rest = next;
             }
         }
@@ -243,23 +279,42 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
         "find" => {
             return optional(
                 s.find(text_arg(args))
-                    .map(|i| V::Lit(L::Int(s[..i].chars().count() as i64))),
+                    .map(|i| V::Lit(L::Int(char_count(&s[..i]) as i64))),
                 span,
             );
         }
         "substring" => {
-            let start = args[0].integer();
-            let end = args[1].integer();
-            let valid = start >= 0 && end >= start && end <= s.chars().count() as i64;
+            let start_i = args[0].integer();
+            let end_i = args[1].integer();
+            if start_i < 0 || end_i < start_i {
+                return optional(None, span);
+            }
+            let (Ok(start), Ok(end)) = (usize::try_from(start_i), usize::try_from(end_i)) else {
+                return optional(None, span);
+            };
+            if end <= s.len() && s.as_bytes()[..end].is_ascii() {
+                return optional(Some(text(s[start..end].to_owned())), span);
+            }
+            if start == end {
+                let valid = start == 0 || s.chars().nth(start - 1).is_some();
+                return optional(valid.then(|| text(String::new())), span);
+            }
+            let mut start_byte = if start == 0 { Some(0) } else { None };
+            let mut end_byte = None;
+            for (ci, (bi, ch)) in s.char_indices().enumerate() {
+                if ci == start {
+                    start_byte = Some(bi);
+                }
+                if ci + 1 == end {
+                    end_byte = Some(bi + ch.len_utf8());
+                    break;
+                }
+            }
             return optional(
-                valid.then(|| {
-                    text(
-                        s.chars()
-                            .skip(start as usize)
-                            .take((end - start) as usize)
-                            .collect(),
-                    )
-                }),
+                match (start_byte, end_byte) {
+                    (Some(a), Some(b)) => Some(text(s[a..b].to_owned())),
+                    _ => None,
+                },
                 span,
             );
         }
@@ -270,7 +325,7 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
         "to_lower" => s.to_lowercase(),
         "replace" => {
             let (from, to) = (text_arg(args), text_arg(&args[1..]));
-            let mut out = String::new();
+            let mut out = String::with_capacity(s.len().min(LIMIT));
             let mut end = 0;
             for (i, part) in s.match_indices(from) {
                 append(&mut out, &s[end..i]).ok_or_else(too_long)?;
@@ -292,23 +347,58 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
             if n > LIMIT {
                 return Err(too_long());
             }
-            let pattern = args[1].to_string();
-            let mut pad = String::new();
-            for ch in pattern
-                .chars()
-                .cycle()
-                .take(n.saturating_sub(s.chars().count()))
-            {
-                if pad.len() + s.len() + ch.len_utf8() > LIMIT {
+            let needed = n.saturating_sub(char_count(s));
+            let mut char_buf = [0u8; 4];
+            let owned_pat;
+            let pattern: &str = match &args[1] {
+                V::Lit(L::String(p)) => p.as_str(),
+                V::Lit(L::Char(c)) => c.encode_utf8(&mut char_buf),
+                other => {
+                    owned_pat = other.to_string();
+                    owned_pat.as_str()
+                }
+            };
+            if needed == 0 || pattern.is_empty() {
+                if s.len() > LIMIT {
                     return Err(too_long());
                 }
-                pad.push(ch);
+                return Ok(text(s.to_owned()));
+            }
+            let pat_chars = char_count(pattern);
+            let full = needed / pat_chars;
+            let rem_chars = needed % pat_chars;
+            let rem_bytes = if rem_chars == 0 {
+                0
+            } else if pattern.is_ascii() {
+                rem_chars
+            } else {
+                pattern
+                    .char_indices()
+                    .nth(rem_chars)
+                    .map_or(pattern.len(), |(bi, _)| bi)
+            };
+            let pad_bytes = full
+                .checked_mul(pattern.len())
+                .and_then(|v| v.checked_add(rem_bytes))
+                .ok_or_else(too_long)?;
+            let total_bytes = pad_bytes.checked_add(s.len()).ok_or_else(too_long)?;
+            if total_bytes > LIMIT {
+                return Err(too_long());
+            }
+            let mut out = String::with_capacity(total_bytes);
+            if op == "pad_end" {
+                out.push_str(s);
+            }
+            for _ in 0..full {
+                out.push_str(pattern);
+            }
+            if rem_bytes > 0 {
+                out.push_str(&pattern[..rem_bytes]);
             }
             if op == "pad_start" {
-                pad + s
-            } else {
-                s.to_owned() + &pad
+                out.push_str(s);
             }
+            return Ok(text(out));
         }
         _ => unreachable!("checked string method"),
     };

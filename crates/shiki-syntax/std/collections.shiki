@@ -11,12 +11,8 @@ pub struct UnionFind {
 
 pub fn union_find(size: Int) -> Result[UnionFind, String] {
   if size < 0 || size > 65536 { return Err("union_find size must be in 0..=65536") }
-  let mut parent: Array[Int] = []
-  let mut rank: Array[Int] = []
-  for i in 0..<size {
-    parent = parent.push(i)
-    rank = rank.push(0)
-  }
+  let parent = (0..<size).collect()
+  let rank = (0..<size).map(fn(idx: Int) { 0 }).collect()
   UnionFind.try_from(parent, rank, size)
 }
 
@@ -74,8 +70,7 @@ pub struct BitSet {
 pub fn bit_set(size: Int) -> Result[BitSet, String] {
   if size < 0 || size > 65536 { return Err("bit_set size must be in 0..=65536") }
   let word_count = (size + 59) / 60
-  let mut words: Array[Int] = []
-  for _ in 0..<word_count { words = words.push(0) }
+  let words = (0..<word_count).map(fn(idx: Int) { 0 }).collect()
   BitSet.try_from(size, words)
 }
 
@@ -124,19 +119,17 @@ impl BitSet {
 
   pub fn union(self: Self, other: Self) -> Result[Self, String] {
     if self.size != other.size { return Err("bit_set size mismatch") }
-    let mut words: Array[Int] = []
-    for i in 0..<self.words.len() {
-      words = words.push(self.words[i] | other.words[i])
-    }
+    let a = self.words
+    let b = other.words
+    let words = (0..<a.len()).map(fn(i: Int) { a[i] | b[i] }).collect()
     BitSet.try_from(self.size, words)
   }
 
   pub fn intersect(self: Self, other: Self) -> Result[Self, String] {
     if self.size != other.size { return Err("bit_set size mismatch") }
-    let mut words: Array[Int] = []
-    for i in 0..<self.words.len() {
-      words = words.push(self.words[i] & other.words[i])
-    }
+    let a = self.words
+    let b = other.words
+    let words = (0..<a.len()).map(fn(i: Int) { a[i] & b[i] }).collect()
     BitSet.try_from(self.size, words)
   }
 }
@@ -175,48 +168,68 @@ impl[V] LruCache[V] {
 
   // Returns (value, updated_cache) promoting key to most-recently-used.
   pub fn get(self: Self, key: String) -> (Option[V], Self) {
-    let mut found: Option[V] = None
-    let mut next: Array[(String, V)] = []
-    for pair in self.entries {
-      if pair.0 == key {
-        found = Some(pair.1)
-      } else {
-        next = next.push(pair)
+    let n = self.entries.len()
+    let mut idx = -1
+    for i in 0..<n {
+      if self.entries[i].0 == key {
+        idx = i
+        break
       }
     }
-    match found {
-      Some(v) => {
-        next = next.push((key, v))
-        (Some(v), LruCache.try_from[V](self.cap, next).unwrap())
-      }
-      None => (None, self),
-    }
+    if idx < 0 { return (None, self) }
+    let v = self.entries[idx].1
+    if idx == n - 1 { return (Some(v), self) }
+    let before = self.entries.slice(0, idx).unwrap_or([])
+    let after = self.entries.slice(idx + 1, n).unwrap_or([])
+    let next = before.concat(after).push((key, v))
+    (Some(v), LruCache.try_from[V](self.cap, next).unwrap())
   }
 
   pub fn put(self: Self, key: String, value: V) -> Self {
-    let mut next: Array[(String, V)] = []
-    for pair in self.entries {
-      if pair.0 != key { next = next.push(pair) }
+    let n = self.entries.len()
+    let mut idx = -1
+    for i in 0..<n {
+      if self.entries[i].0 == key {
+        idx = i
+        break
+      }
     }
-    next = next.push((key, value))
-    if next.len() > self.cap {
-      next = next.slice(1, next.len()).unwrap_or([])
+    if idx >= 0 {
+      if idx == n - 1 {
+        let mut next = self.entries
+        next[idx] = (key, value)
+        return LruCache.try_from[V](self.cap, next).unwrap()
+      }
+      let before = self.entries.slice(0, idx).unwrap_or([])
+      let after = self.entries.slice(idx + 1, n).unwrap_or([])
+      let next = before.concat(after).push((key, value))
+      return LruCache.try_from[V](self.cap, next).unwrap()
+    }
+    let next = if n >= self.cap {
+      self.entries.slice(1, n).unwrap_or([]).push((key, value))
+    } else {
+      self.entries.push((key, value))
     }
     LruCache.try_from[V](self.cap, next).unwrap()
   }
 
   pub fn remove(self: Self, key: String) -> Self {
-    let mut next: Array[(String, V)] = []
-    for pair in self.entries {
-      if pair.0 != key { next = next.push(pair) }
+    let n = self.entries.len()
+    let mut idx = -1
+    for i in 0..<n {
+      if self.entries[i].0 == key {
+        idx = i
+        break
+      }
     }
-    LruCache.try_from[V](self.cap, next).unwrap()
+    if idx < 0 { return self }
+    let before = self.entries.slice(0, idx).unwrap_or([])
+    let after = self.entries.slice(idx + 1, n).unwrap_or([])
+    LruCache.try_from[V](self.cap, before.concat(after)).unwrap()
   }
 
   pub fn keys(self: Self) -> Array[String] {
-    let mut out: Array[String] = []
-    for pair in self.entries { out = out.push(pair.0) }
-    out
+    self.entries.iter().map(fn(pair: (String, V)) { pair.0 }).collect()
   }
 }
 
@@ -278,8 +291,17 @@ impl PrefixSet {
   pub fn is_empty(self: Self) -> Bool { self.words.is_empty() }
 
   pub fn insert(self: Self, word: String) -> Self {
-    if self.contains(word) { return self }
-    PrefixSet { words: self.words.push(word).sorted() }
+    let n = self.words.len()
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if self.words[mid] == word { return self }
+      if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
+    }
+    let before = self.words.slice(0, lo).unwrap_or([])
+    let after = self.words.slice(lo, n).unwrap_or([])
+    PrefixSet { words: before.push(word).concat(after) }
   }
 
   pub fn contains(self: Self, word: String) -> Bool {
@@ -310,12 +332,10 @@ impl PrefixSet {
       let mid = lo + (hi - lo) / 2
       if self.words[mid] < prefix { lo = mid + 1 } else { hi = mid }
     }
-    let mut out: Array[String] = []
     let mut i = lo
     while i < self.words.len() && self.words[i].starts_with(prefix) {
-      out = out.push(self.words[i])
       i += 1
     }
-    out
+    self.words.slice(lo, i).unwrap_or([])
   }
 }

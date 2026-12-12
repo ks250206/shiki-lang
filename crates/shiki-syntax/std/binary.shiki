@@ -10,9 +10,10 @@ pub struct Reader {
   invariant offset >= 0 && offset <= data.len()
 }
 
-// Immutable bounded binary writer buffer.
+// Immutable bounded binary writer buffer (chunked Deque avoids O(n^2) copies).
 pub struct Writer {
-  data: Array[Int],
+  chunks: Deque[Array[Int]],
+  total_len: Int,
 }
 
 pub fn reader(data: Array[Int]) -> Result[Reader, String] {
@@ -20,7 +21,12 @@ pub fn reader(data: Array[Int]) -> Result[Reader, String] {
 }
 
 pub fn writer() -> Writer {
-  Writer { data: [] }
+  Writer { chunks: Deque.new(), total_len: 0 }
+}
+
+fn check_byte_at(data: Array[Int], idx: Int) -> Result[Int, String] {
+  let b = data[idx]
+  if b < 0 || b > 255 { Err("byte outside 0..255") } else { Ok(b) }
 }
 
 impl Reader {
@@ -37,50 +43,75 @@ impl Reader {
   }
 
   pub fn read_u8(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(1)?
-    let b = chunk[0]
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
-    Ok((b, next))
+    if self.offset + 1 > self.data.len() { return Err("unexpected end of binary stream") }
+    let b = check_byte_at(self.data, self.offset)?
+    Ok((b, Reader.try_from(self.data, self.offset + 1)?))
   }
 
   pub fn read_u16_be(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(2)?
-    Ok((bytes.u16_from_be(chunk)?, next))
+    if self.offset + 2 > self.data.len() { return Err("unexpected end of binary stream") }
+    let b0 = check_byte_at(self.data, self.offset)?
+    let b1 = check_byte_at(self.data, self.offset + 1)?
+    Ok(((b0 << 8) | b1, Reader.try_from(self.data, self.offset + 2)?))
   }
 
   pub fn read_u16_le(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(2)?
-    Ok((bytes.u16_from_le(chunk)?, next))
+    if self.offset + 2 > self.data.len() { return Err("unexpected end of binary stream") }
+    let b0 = check_byte_at(self.data, self.offset)?
+    let b1 = check_byte_at(self.data, self.offset + 1)?
+    Ok((b0 | (b1 << 8), Reader.try_from(self.data, self.offset + 2)?))
   }
 
   pub fn read_u32_be(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(4)?
-    Ok((bytes.u32_from_be(chunk)?, next))
+    if self.offset + 4 > self.data.len() { return Err("unexpected end of binary stream") }
+    let o = self.offset
+    let b0 = check_byte_at(self.data, o)?
+    let b1 = check_byte_at(self.data, o + 1)?
+    let b2 = check_byte_at(self.data, o + 2)?
+    let b3 = check_byte_at(self.data, o + 3)?
+    Ok(((b0 << 24) | (b1 << 16) | (b2 << 8) | b3, Reader.try_from(self.data, o + 4)?))
   }
 
   pub fn read_u32_le(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(4)?
-    Ok((bytes.u32_from_le(chunk)?, next))
+    if self.offset + 4 > self.data.len() { return Err("unexpected end of binary stream") }
+    let o = self.offset
+    let b0 = check_byte_at(self.data, o)?
+    let b1 = check_byte_at(self.data, o + 1)?
+    let b2 = check_byte_at(self.data, o + 2)?
+    let b3 = check_byte_at(self.data, o + 3)?
+    Ok((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), Reader.try_from(self.data, o + 4)?))
   }
 
   pub fn read_i32_be(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(4)?
-    Ok((bytes.i32_from_be(chunk)?, next))
+    let (u, next) = self.read_u32_be()?
+    Ok((if u >= 2147483648 { u - 4294967296 } else { u }, next))
   }
 
   pub fn read_i32_le(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(4)?
-    Ok((bytes.i32_from_le(chunk)?, next))
+    let (u, next) = self.read_u32_le()?
+    Ok((if u >= 2147483648 { u - 4294967296 } else { u }, next))
   }
 
   pub fn read_i64_be(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(8)?
-    Ok((bytes.i64_from_be(chunk)?, next))
+    if self.offset + 8 > self.data.len() { return Err("unexpected end of binary stream") }
+    let o = self.offset
+    let mut acc = 0
+    for i in 0..<8 {
+      let b = check_byte_at(self.data, o + i)?
+      acc = (acc << 8) | b
+    }
+    Ok((acc, Reader.try_from(self.data, o + 8)?))
   }
 
   pub fn read_i64_le(self: Self) -> Result[(Int, Self), String] {
-    let (chunk, next) = self.read_bytes(8)?
-    Ok((bytes.i64_from_le(chunk)?, next))
+    if self.offset + 8 > self.data.len() { return Err("unexpected end of binary stream") }
+    let o = self.offset
+    let mut acc = 0
+    for i in 0..<8 {
+      let b = check_byte_at(self.data, o + 7 - i)?
+      acc = (acc << 8) | b
+    }
+    Ok((acc, Reader.try_from(self.data, o + 8)?))
   }
 
   pub fn read_f32_be(self: Self) -> Result[(F64, Self), String] {
@@ -109,17 +140,29 @@ impl Reader {
   }
 }
 
+fn concat_range(chunks: Array[Array[Int]], lo: Int, hi: Int) -> Array[Int] {
+  let count = hi - lo
+  if count <= 0 { return [] }
+  if count == 1 { return chunks[lo] }
+  let mid = lo + count / 2
+  concat_range(chunks, lo, mid).concat(concat_range(chunks, mid, hi))
+}
+
 impl Writer {
-  pub fn len(self: Self) -> Int { self.data.len() }
-  pub fn to_bytes(self: Self) -> Array[Int] { self.data }
+  pub fn len(self: Self) -> Int { self.total_len }
+  pub fn to_bytes(self: Self) -> Array[Int] {
+    if self.total_len == 0 { return [] }
+    let arr = self.chunks.iter().collect()
+    concat_range(arr, 0, arr.len())
+  }
 
   pub fn write_bytes(self: Self, chunk: Array[Int]) -> Result[Self, String] {
-    if self.data.len() + chunk.len() > 524288 { return Err("binary buffer limit exceeded") }
+    if self.total_len + chunk.len() > 524288 { return Err("binary buffer limit exceeded") }
     for b in chunk {
       if b < 0 || b > 255 { return Err("byte outside 0..255") }
     }
-    // One concat per chunk: pushing byte by byte copied the buffer each time.
-    Ok(Writer { data: self.data.concat(chunk) })
+    if chunk.is_empty() { return Ok(self) }
+    Ok(Writer { chunks: self.chunks.push_back(chunk), total_len: self.total_len + chunk.len() })
   }
 
   pub fn write_u8(self: Self, v: Int) -> Result[Self, String] {
@@ -278,31 +321,37 @@ fn decode_cbor_value(r: Reader, depth: Int) -> Result[(serde.Value, Reader), Str
     let (len, cur0) = read_cbor_arg(r1, info)?
     let mut cur = cur0
     if len > 4096 { return Err("CBOR array exceeds 4096 items") }
-    let mut items: Array[serde.Value] = []
+    let mut items: Deque[serde.Value] = Deque.new()
     for _ in 0..<len {
       let (item, next) = decode_cbor_value(cur, depth + 1)?
-      items = items.push(item)
+      items = items.push_back(item)
       cur = next
     }
-    return Ok((serde.List(items), cur))
+    return Ok((serde.List(items.iter().collect()), cur))
   }
   if major == 5 {
     let (len, cur0) = read_cbor_arg(r1, info)?
     let mut cur = cur0
     if len > 1024 { return Err("CBOR map exceeds 1024 entries") }
-    let mut entries: Array[(String, serde.Value)] = []
+    let mut entries_q: Deque[(String, serde.Value)] = Deque.new()
     for _ in 0..<len {
       let (k_val, r_after_k) = decode_cbor_value(cur, depth + 1)?
       let key = match k_val {
         serde.Text(s) => s,
         _ => return Err("CBOR map keys must be text strings"),
       }
-      for existing in entries {
-        if existing.0 == key { return Err("duplicate CBOR map key: " + key) }
-      }
       let (val, next) = decode_cbor_value(r_after_k, depth + 1)?
-      entries = entries.push((key, val))
+      entries_q = entries_q.push_back((key, val))
       cur = next
+    }
+    let entries = entries_q.iter().collect()
+    let unique_count = entries.iter().map(fn(p: (String, serde.Value)) { p.0 }).to_sorted_set().len()
+    if unique_count != entries.len() {
+      let mut seen: Set[String] = Set.new()
+      for p in entries {
+        if seen.contains(p.0) { return Err("duplicate CBOR map key: " + p.0) }
+        seen = seen.insert(p.0)
+      }
     }
     return Ok((serde.Object(entries), cur))
   }

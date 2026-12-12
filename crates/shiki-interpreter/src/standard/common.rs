@@ -34,13 +34,49 @@ pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {
     if xs.len() > BYTE_LIMIT {
         return Err("byte limit exceeded".into());
     }
-    xs.iter()
-        .map(|v| {
-            v.integer()
-                .try_into()
-                .map_err(|_| "byte outside 0..255".into())
-        })
-        .collect()
+    let mut out = Vec::with_capacity(xs.len());
+    match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+            for &w in &p.data {
+                if w > 255 {
+                    return Err("byte outside 0..255".into());
+                }
+                out.push(w as u8);
+            }
+        }
+        _ => {
+            for v in xs.iter() {
+                out.push(v.integer().try_into().map_err(|_| "byte outside 0..255")?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn fixed_bytes<const N: usize>(v: &V, len_err: &str) -> Data<[u8; N]> {
+    let V::Array(xs, _) = v else { unreachable!() };
+    if xs.len() != N {
+        // Preserve exact error precedence (byte limit / byte range before length).
+        let _ = bytes(v)?;
+        return Err(len_err.into());
+    }
+    let mut out = [0u8; N];
+    match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+            for (dst, &w) in out.iter_mut().zip(&p.data) {
+                if w > 255 {
+                    return Err("byte outside 0..255".into());
+                }
+                *dst = w as u8;
+            }
+        }
+        _ => {
+            for (dst, v) in out.iter_mut().zip(xs.iter()) {
+                *dst = v.integer().try_into().map_err(|_| "byte outside 0..255")?;
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn array(bytes: Vec<u8>) -> Data<V> {

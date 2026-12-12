@@ -31,11 +31,7 @@ pub fn find_span(pattern: String, text: String) -> Result[Option[Match], String]
 
 pub fn find_all_spans(pattern: String, text: String) -> Result[Array[Match], String] {
   let raw = Regex.find_all_spans(pattern, text)?
-  let mut out: Array[Match] = []
-  for m in raw {
-    out = out.push(Match { text: m.0, start: m.1, end: m.2 })
-  }
-  Ok(out)
+  Ok(raw.iter().map(fn(m: (String, Int, Int)) { Match { text: m.0, start: m.1, end: m.2 } }).collect())
 }
 
 pub fn replace(pattern: String, text: String, replacement: String) -> Result[String, String] {
