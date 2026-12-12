@@ -380,6 +380,7 @@ impl<'a> Graph<'a> {
             src: dir.join("src"),
             deps: BTreeMap::new(),
             snapshot: snapshot.then_some(bundle.sources),
+            registry: kind == "registry",
         });
         for (alias, dep) in deps {
             let child = match dep {

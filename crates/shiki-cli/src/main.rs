@@ -27,6 +27,8 @@ struct Package {
     src: PathBuf,
     deps: BTreeMap<String, usize>,
     snapshot: Option<BTreeMap<String, String>>,
+    #[cfg(not(target_family = "wasm"))]
+    registry: bool,
 }
 struct Project {
     entry: PathBuf,
@@ -42,6 +44,8 @@ impl Project {
                 src,
                 deps: BTreeMap::new(),
                 snapshot: None,
+                #[cfg(not(target_family = "wasm"))]
+                registry: false,
             }],
         }
     }

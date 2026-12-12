@@ -81,3 +81,62 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
     assert_eq!(error["range"]["start"], pos("2)"));
     assert_eq!(reports[2]["params"]["diagnostics"], json!([]));
 }
+
+#[test]
+fn registry_definitions_are_virtual_and_limited_to_loaded_sources() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    for args in [
+        &["new", "math", "--lib"][..],
+        &["new", "app"],
+        &["publish", "math", "--registry", "store"],
+    ] {
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let app = dir.join("app");
+    let manifest = app.join("shiki.toml");
+    let mut doc = std::fs::read_to_string(&manifest).unwrap();
+    doc.push_str("math = '0.1'\n");
+    std::fs::write(manifest, doc).unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["lock", "--registry", "store", "app"])
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let main = Url::from_file_path(app.join("src/main.shiki"))
+        .unwrap()
+        .to_string();
+    let source = std::fs::read_to_string(dir.join("math/src/lib.shiki")).unwrap();
+    let uri = format!(
+        "shiki-source:/{:x}.shiki",
+        Sha256::digest(source.as_bytes())
+    );
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":"import math\nfn main(){let x=math.double(21)}","version":1}}}),
+        json!({"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":main},"position":{"line":1,"character":22}}}),
+        json!({"id":3,"method":"shiki/source","params":{"uri":uri}}),
+        json!({"id":4,"method":"shiki/source","params":{"uri":main}}),
+        json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":main}}}),
+        json!({"id":5,"method":"shiki/source","params":{"uri":uri}}),
+        json!({"id":6,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
+    assert_eq!(result(2)["uri"], uri);
+    assert_eq!(result(3), &source);
+    assert!(result(4).is_null());
+    assert!(result(5).is_null());
+}

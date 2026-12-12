@@ -15,13 +15,13 @@ use url::Url;
 #[derive(Default)]
 struct Server {
     docs: BTreeMap<PathBuf, Document>,
-    published: BTreeSet<PathBuf>,
+    published: BTreeSet<String>,
 }
 struct Document {
     text: String,
     version: i64,
 }
-type Sources = Vec<(PathBuf, String)>;
+type Sources = Vec<(String, String)>;
 
 fn file(params: &Value) -> Option<PathBuf> {
     let url = Url::parse(params["textDocument"]["uri"].as_str()?).ok()?;
@@ -81,7 +81,7 @@ impl Server {
     }
     fn program(&self, entry: &Path, files: &mut Sources) -> Fallible<Program> {
         let source = &self.docs[entry].text;
-        files.push((entry.into(), source.clone()));
+        files.push((uri(entry), source.clone()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
                 "SHK-I004",
@@ -96,15 +96,26 @@ impl Server {
                 let path = project.module_file(package, module);
                 let content = project.read_module(package, module, || self.read(&path))?;
                 debug_assert_eq!(files.len(), id);
-                files.push((path, content.clone()));
+                let location = if project.packages[package].registry {
+                    use sha2::{Digest, Sha256};
+                    format!(
+                        "shiki-source:/{:x}.shiki",
+                        Sha256::digest(content.as_bytes())
+                    )
+                } else {
+                    uri(&path)
+                };
+                files.push((location, content.clone()));
                 Ok(content)
             },
         )
     }
     fn publish(&mut self, output: &mut impl Write) -> io::Result<()> {
-        let mut messages = BTreeMap::<PathBuf, Vec<Value>>::new();
-        for path in self.docs.keys() {
-            messages.entry(path.clone()).or_default();
+        let mut messages = BTreeMap::<String, Vec<Value>>::new();
+        let mut versions = BTreeMap::new();
+        for (path, doc) in &self.docs {
+            versions.insert(uri(path), doc.version);
+            messages.entry(uri(path)).or_default();
             let mut files = vec![];
             let result = self
                 .program(path, &mut files)
@@ -123,9 +134,9 @@ impl Server {
             messages.entry(old).or_default();
         }
         for (path, diagnostics) in messages {
-            let mut params = json!({"uri":uri(&path),"diagnostics":diagnostics});
-            if let Some(doc) = self.docs.get(&path) {
-                params["version"] = json!(doc.version);
+            let mut params = json!({"uri":path,"diagnostics":diagnostics});
+            if let Some(version) = versions.get(&path) {
+                params["version"] = json!(version);
             }
             Message::Notification(Notification::new(
                 "textDocument/publishDiagnostics".into(),
@@ -192,6 +203,22 @@ impl Server {
         true
     }
     fn query(&self, method: &str, p: &Value) -> Option<Value> {
+        if method == "shiki/source" {
+            // Only return verified modules reachable from an open document. Never
+            // interpret a client-supplied virtual URI as a filesystem path.
+            let requested = p["uri"].as_str()?.strip_prefix("shiki-source:/")?;
+            for path in self.docs.keys() {
+                let mut files = vec![];
+                let _ = self.program(path, &mut files);
+                if let Some((_, text)) = files
+                    .into_iter()
+                    .find(|(url, _)| url.strip_prefix("shiki-source:/") == Some(requested))
+                {
+                    return Some(Value::String(text));
+                }
+            }
+            return None;
+        }
         let path = file(p)?;
         let text = &self.docs.get(&path)?.text;
         if method == "textDocument/formatting" {
@@ -227,7 +254,7 @@ impl Server {
                 refs.into_iter()
                     .map(|s| {
                         let (path, src) = &files[s.file];
-                        json!({"uri":uri(path),"range":range(src,s)})
+                        json!({"uri":path,"range":range(src,s)})
                     })
                     .collect(),
             ));
@@ -235,7 +262,7 @@ impl Server {
         if method == "textDocument/definition" {
             let target = decl?;
             let (file, source) = &files[target.file];
-            return Some(json!({"uri":uri(file),"range":range(source,target)}));
+            return Some(json!({"uri":file,"range":range(source,target)}));
         }
         let label = decl.map(|d| &files[d.file].1[d.start..d.end]);
         let ty = ty?;
@@ -447,7 +474,8 @@ fn protocol() -> io::Result<()> {
                         Response::new_ok(req.id, Value::Null)
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
-                    "textDocument/hover"
+                    "shiki/source"
+                    | "textDocument/hover"
                     | "textDocument/references"
                     | "textDocument/definition"
                     | "textDocument/formatting"
