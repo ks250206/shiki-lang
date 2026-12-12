@@ -25,6 +25,15 @@ jobs:
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md
 
+  gpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --features gpu --test science -- --include-ignored
+      - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
+
   core:
     runs-on: ubuntu-latest
     steps:
@@ -86,7 +95,7 @@ jobs:
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [rust, core, guide]
+    needs: [rust, core, guide, gpu]
     runs-on: ubuntu-latest
     permissions:
       pages: write

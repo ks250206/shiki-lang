@@ -21,3 +21,6 @@ semver = "1.0.28"
 tempfile = "3"
 toml_edit = "0.25.21"
 url = "2"
+
+[features]
+gpu = ["shiki-interpreter/gpu"]
