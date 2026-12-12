@@ -1249,22 +1249,46 @@ impl Checker<'_> {
             let result = Ty::Result(Box::new(output), Box::new(Ty::String));
             return self.apply(name, Ty::pure_fn(params, Box::new(result)), args);
         }
+        if name.text == "Csv.columns" {
+            let cells = Ty::Array(Box::new(Ty::Option(Box::new(Ty::String))));
+            let data = Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Ty::String, cells])));
+            self.codecs.push((name.span, data.clone(), false));
+            let result = Ty::Result(Box::new(data), Box::new(Ty::String));
+            return self.apply(
+                name,
+                Ty::pure_fn(vec![Ty::String, Ty::Char], Box::new(result)),
+                args,
+            );
+        }
         let structured = crate::standard::is_format(&name.text);
         if structured
             || matches!(
                 name.text.as_str(),
-                "Json.encode" | "Json.decode" | "Csv.encode" | "Csv.decode"
+                "Json.encode"
+                    | "Json.decode"
+                    | "Csv.encode"
+                    | "Csv.decode"
+                    | "Csv.encode_sorted"
+                    | "Csv.encode_with"
+                    | "Csv.decode_with"
             )
         {
             if structured {
                 self.runtime.insert("formats");
             }
-            arity(name, 1, args.len())?;
+            let dialect = matches!(name.text.as_str(), "Csv.encode_with" | "Csv.decode_with");
+            arity(name, if dialect { 3 } else { 1 }, args.len())?;
             let data = self.inf.fresh();
-            let encode = name.text.ends_with(".encode");
+            let encode = name.text.ends_with(".encode")
+                || matches!(name.text.as_str(), "Csv.encode_with" | "Csv.encode_sorted");
             let input = if encode { &data } else { &Ty::String };
             if self.expect(&args[0], input)? == Ty::Never {
                 return Ok(Ty::Never);
+            }
+            for arg in &args[1..] {
+                if self.expect(arg, &Ty::Char)? == Ty::Never {
+                    return Ok(Ty::Never);
+                }
             }
             self.codecs
                 .push((name.span, data.clone(), name.text.starts_with("Csv.")));

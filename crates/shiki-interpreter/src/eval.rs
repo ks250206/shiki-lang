@@ -615,7 +615,8 @@ impl Vm<'_> {
             if crate::standard::is_format(&n.text) {
                 return Ok(crate::standard::convert(schema, &n.text, &args[0], span)?);
             }
-            return Ok(schema.run(&n.text, &args[0], span)?);
+            let columns = self.globals.csv_columns(&n.text, schema);
+            return Ok(schema.run_args(&n.text, &args, columns, span)?);
         }
         if let Some(result) = crate::standard::call(&n.text, &args, span) {
             return Ok(result?);

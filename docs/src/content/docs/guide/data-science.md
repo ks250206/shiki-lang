@@ -88,6 +88,32 @@ fn main() -> Result[Unit, String] effects { Console } {
 - `df.schema` に列名、型、欠損の可否が順番に入ります。`data.validate(df, expected)?` で期待するスキーマと比較できます。
 - `data.select(df, ["temp", "station"])?` は指定順に列を取り出します。`data.inner_join(left, right, "station")?` は文字列キーが同じ行をすべて組み合わせ、欠損キーは除外します。
 
+### CSV から列の型を推定する
+
+`data.read_csv(text)` は見出し付きの CSV 文字列を受け取り、`Result[DataFrame, String]` を返します。先頭行の列名と順序をそのまま使うため、`time/s` のような列名を持つデータも読めます。ファイルを使う場合は、先に [ファイルの内容](../files/) を文字列として読み込みます。
+
+```shiki
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let df = data.read_csv("cycle,time/s,ready\n1,0,true\n2,1.25,false\n3,,true")?
+  println(data.ints(df, "cycle")?.values)
+  println(data.floats(df, "time/s")?.values)
+  println(data.bools(df, "ready")?.values)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[Some(1), Some(2), Some(3)]
+[Some(0), Some(1.25), None]
+[Some(true), Some(false), Some(true)]
+```
+
+引用符のない空欄だけが欠損です。`""` は長さ0の文字列です。欠損以外の全行を確認し、整数だけなら `Int`、小数や指数を含む有限の数値なら `F64`、`true` と `false` なら `Bool` と推定します。値がない列や数値と文字列が混ざった列では元の文字列を残します。整数と小数が混在し、絶対値が 2⁵³ を超える整数がある場合も、丸めを避けるため文字列のままにします。
+
+タブ区切りで小数点がカンマの場合は `data.read_csv_with(text, '\t', ',')` を使います。上限は 4 MiB、64列、見出しを除いて合計 65,536 セルです。番号の先頭のゼロを残すなど、変換の型を指定したいときは [構造体を使った CSV 読み込み](../data-exchange/) を選べます。`Csv.columns(text, '\t')` なら推定前の各列を `Result[Array[(String, Array[Option[String]])], String]` として受け取れます。
+
 ### 順序を保ちながら集計する
 
 ```shiki

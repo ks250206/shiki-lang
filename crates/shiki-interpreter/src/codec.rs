@@ -41,34 +41,23 @@ fn variant(name: &str, fields: Vec<V>) -> Data<V> {
 
 impl Shape {
     pub fn run(&self, name: &str, input: &V, span: Span) -> Fallible<V> {
+        self.run_args(name, std::slice::from_ref(input), &[], span)
+    }
+    pub fn run_args(
+        &self,
+        name: &str,
+        args: &[V],
+        columns: &[(&str, &str)],
+        span: Span,
+    ) -> Fallible<V> {
         let result = match name {
-            "Json.encode" | "Csv.encode" => {
+            "Json.encode" => {
                 let mut output = String::new();
-                let result = if name == "Csv.encode" {
-                    self.write_csv(input, &mut output)
-                } else {
-                    self.write_json(input, &mut output)
-                };
-                result.map(|()| string(output))
+                self.write_json(&args[0], &mut output)
+                    .map(|()| string(output))
             }
-            "Json.decode" | "Csv.decode" => {
-                let V::Lit(L::String(text)) = input else {
-                    unreachable!()
-                };
-                let mut r = Reader {
-                    rest: text,
-                    remaining: MAX_VALUES,
-                    require_all: false,
-                };
-                if text.len() > MAX_BYTES {
-                    Err("input exceeds 4 MiB".into())
-                } else if name == "Csv.decode" {
-                    r.csv(self)
-                } else {
-                    r.document(self)
-                }
-            }
-            _ => unreachable!(),
+            "Json.decode" => Reader::input(&args[0]).and_then(|mut r| r.document(self)),
+            _ => self.csv_run(name, args, columns),
         };
         match result {
             Ok(value) => V::variant("Ok", vec![value], span),
@@ -117,7 +106,21 @@ struct Reader<'a> {
     require_all: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn input(input: &'a V) -> Data<Self> {
+        let V::Lit(L::String(text)) = input else {
+            unreachable!("checked text input")
+        };
+        if text.len() > MAX_BYTES {
+            return Err("input exceeds 4 MiB".into());
+        }
+        Ok(Self {
+            rest: text,
+            remaining: MAX_VALUES,
+            require_all: false,
+        })
+    }
+
     fn count(&mut self) -> Data<()> {
         self.remaining = self.remaining.checked_sub(1).ok_or("too many values")?;
         Ok(())
@@ -429,10 +432,10 @@ impl Shape {
 // CSV preserves the distinction between an absent optional cell (unquoted
 // empty) and a present empty string (quoted empty).
 impl Reader<'_> {
-    fn row(&mut self, width: usize) -> Data<Vec<(String, bool)>> {
+    fn row(&mut self, delimiter: char, width: Option<usize>) -> Data<Vec<(String, bool)>> {
         let mut row = vec![];
         loop {
-            if row.len() == width {
+            if row.len() == width.unwrap_or(64) {
                 return Err("too many columns".into());
             }
             self.count()?;
@@ -449,13 +452,13 @@ impl Reader<'_> {
             } else {
                 let end = self
                     .rest
-                    .find([',', '\r', '\n', '"'])
+                    .find([delimiter, '\r', '\n', '"'])
                     .unwrap_or(self.rest.len());
                 value.push_str(&self.rest[..end]);
                 self.rest = &self.rest[end..];
             }
             row.push((value, quoted));
-            if self.eat(',') {
+            if self.eat(delimiter) {
                 continue;
             }
             if self.eat('\r') {
@@ -467,56 +470,108 @@ impl Reader<'_> {
             }
             break;
         }
-        if row.len() != width {
+        if let Some(width) = width
+            && row.len() != width
+        {
             return Err(format!("expected {width} columns, found {}", row.len()));
         }
         Ok(row)
     }
 
-    fn csv(&mut self, shape: &Shape) -> Data<V> {
+    fn header(&mut self, delimiter: char, width: Option<usize>) -> Data<Vec<String>> {
+        self.eat('\u{feff}');
+        if self.rest.is_empty() {
+            return Err("missing CSV header".into());
+        }
+        let mut names = vec![];
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, _) in self
+            .row(delimiter, width)
+            .map_err(|e| format!("CSV header: {e}"))?
+        {
+            if name.is_empty() || !seen.insert(name.clone()) {
+                return Err("CSV headers must be nonempty and unique".into());
+            }
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    // Raw columns for std.data. Preserve original spelling so inference
+    // can fall back to text without losing leading zeroes or decimal commas.
+    fn columns(&mut self, delimiter: char) -> Data<V> {
+        let names = self.header(delimiter, None)?;
+        let width = names.len();
+        let mut columns = vec![Vec::new(); width];
+        while !self.rest.is_empty() {
+            let n = columns[0].len();
+            if n >= 65_536 / width {
+                return Err("table exceeds 65536 cells".into());
+            }
+            let cells = self
+                .row(delimiter, Some(width))
+                .map_err(|e| format!("CSV record {}: {e}", n + 2))?;
+            for ((value, quoted), column) in cells.into_iter().zip(&mut columns) {
+                column.push(if value.is_empty() && !quoted {
+                    variant("None", vec![])?
+                } else {
+                    variant("Some", vec![string(value)])?
+                });
+            }
+        }
+        let mut pairs = vec![];
+        for (label, cells) in names.into_iter().zip(columns) {
+            let values = checked(V::array(cells, Span::default()))?;
+            pairs.push(variant(TUPLE, vec![string(label), values])?);
+        }
+        checked(V::array(pairs, Span::default()))
+    }
+
+    fn csv(
+        &mut self,
+        shape: &Shape,
+        columns: &[(&str, &str)],
+        delimiter: char,
+        decimal: char,
+    ) -> Data<V> {
         let Shape::Array(row) = shape else {
             unreachable!()
         };
         let Shape::Record(name, fields) = row.as_ref() else {
             unreachable!()
         };
-        self.eat('\u{feff}');
-        if self.rest.is_empty() {
-            return Err("missing CSV header".into());
-        }
+        let labels = columns
+            .iter()
+            .map(|&(key, label)| (label, key))
+            .collect::<BTreeMap<_, _>>();
         let mut header = vec![];
-        let mut seen = std::collections::BTreeSet::new();
-        for (key, _) in self
-            .row(fields.len())
-            .map_err(|e| format!("CSV header: {e}"))?
-        {
-            let (field, ty) = fields
-                .get_key_value(&key)
-                .ok_or_else(|| unknown("CSV header", &key))?;
-            if !seen.insert(field) {
-                return Err(format!("duplicate header {key}"));
-            }
-            header.push((field, ty));
+        for label in self.header(delimiter, Some(fields.len()))? {
+            let key = labels
+                .get(label.as_str())
+                .ok_or_else(|| unknown("CSV header", &label))?;
+            header.push((label, *key, &fields[*key]));
         }
         let mut rows = vec![];
         while !self.rest.is_empty() {
             let index = rows.len() + 2;
             let cells = self
-                .row(fields.len())
+                .row(delimiter, Some(fields.len()))
                 .map_err(|e| format!("CSV record {index}: {e}"))?;
             let mut values = BTreeMap::new();
-            for ((text, quoted), &(key, ty)) in cells.into_iter().zip(&header) {
+            for ((text, quoted), (label, key, ty)) in cells.into_iter().zip(&header) {
                 let cell = if let Shape::Maybe(inner) = ty {
                     if text.is_empty() && !quoted {
                         variant("None", vec![])
                     } else {
-                        inner.scalar(&text).and_then(|v| variant("Some", vec![v]))
+                        inner
+                            .csv_scalar(&text, decimal)
+                            .and_then(|v| variant("Some", vec![v]))
                     }
                 } else {
-                    ty.scalar(&text)
+                    ty.csv_scalar(&text, decimal)
                 };
-                let v = cell.map_err(|e| format!("CSV record {index}, {key}: {e}"))?;
-                values.insert(key.clone(), v);
+                let v = cell.map_err(|e| format!("CSV record {index}, {label}: {e}"))?;
+                values.insert((*key).to_owned(), v);
             }
             rows.push(checked(V::record(name, values, Span::default()))?);
         }
@@ -524,11 +579,11 @@ impl Reader<'_> {
     }
 }
 
-fn cell(s: &str, out: &mut String) -> Data<()> {
+fn cell(s: &str, out: &mut String, delimiter: char) -> Data<()> {
     if s.len() > MAX_BYTES {
         return Err("output exceeds 4 MiB".into());
     }
-    if s.is_empty() || s.contains([',', '"', '\r', '\n']) {
+    if s.is_empty() || s.starts_with('\u{feff}') || s.contains([delimiter, '"', '\r', '\n']) {
         out.push('"');
         for c in s.chars() {
             if c == '"' {
@@ -545,30 +600,72 @@ fn cell(s: &str, out: &mut String) -> Data<()> {
 }
 
 impl Shape {
-    fn write_csv(&self, value: &V, out: &mut String) -> Data<()> {
-        let Self::Array(row) = self else {
-            unreachable!()
+    fn csv_scalar(&self, text: &str, decimal: char) -> Data<V> {
+        if decimal == ',' && matches!(self, Self::Float) {
+            if text.contains('.') {
+                return Err("expected decimal comma".into());
+            }
+            return self.scalar(&text.replace(',', "."));
+        }
+        self.scalar(text)
+    }
+
+    fn csv_run(&self, name: &str, args: &[V], columns: &[(&str, &str)]) -> Data<V> {
+        let character = |i: usize, default: char| match args.get(i) {
+            Some(V::Lit(L::Char(c))) => *c,
+            None => default,
+            _ => unreachable!("checked CSV option"),
         };
-        let Self::Record(_, fields) = row.as_ref() else {
-            unreachable!()
-        };
+        let delimiter = character(1, ',');
+        let decimal = character(2, '.');
+        if matches!(delimiter, '"' | '\r' | '\n' | '\0' | '\u{feff}') {
+            return Err("invalid CSV delimiter".into());
+        }
+        if !matches!(decimal, '.' | ',') {
+            return Err("expected '.' or ',' decimal mark".into());
+        }
+        match name {
+            "Csv.columns" => Reader::input(&args[0])?.columns(delimiter),
+            "Csv.decode" | "Csv.decode_with" => {
+                Reader::input(&args[0])?.csv(self, columns, delimiter, decimal)
+            }
+            "Csv.encode" | "Csv.encode_with" | "Csv.encode_sorted" => {
+                let mut output = String::new();
+                let mut columns = columns.to_vec();
+                if name == "Csv.encode_sorted" {
+                    columns.sort_unstable();
+                }
+                Self::write_csv(&args[0], &mut output, &columns, delimiter, decimal)?;
+                Ok(string(output))
+            }
+            _ => unreachable!("checked CSV operation"),
+        }
+    }
+
+    fn write_csv(
+        value: &V,
+        out: &mut String,
+        columns: &[(&str, &str)],
+        delimiter: char,
+        decimal: char,
+    ) -> Data<()> {
         let V::Array(rows, _) = value else {
             unreachable!()
         };
-        for (i, key) in fields.keys().enumerate() {
+        for (i, &(_, label)) in columns.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                out.push(delimiter);
             }
-            cell(key, out)?;
+            cell(label, out, delimiter)?;
         }
         out.push_str("\r\n");
         for row in rows.iter() {
             let V::Record(_, values, _) = row else {
                 unreachable!()
             };
-            for (i, key) in fields.keys().enumerate() {
+            for (i, &(key, _)) in columns.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(delimiter);
                 }
                 let value = match &values[key] {
                     V::Variant(_, fields, _) => match fields.first() {
@@ -578,9 +675,16 @@ impl Shape {
                     v => v,
                 };
                 match value {
-                    V::Lit(L::String(s)) => cell(s, out)?,
-                    V::Lit(L::Char(c)) => cell(&c.to_string(), out)?,
-                    _ => number_or_bool(value, out)?,
+                    V::Lit(L::String(s)) => cell(s, out, delimiter)?,
+                    V::Lit(L::Char(c)) => cell(&c.to_string(), out, delimiter)?,
+                    _ => {
+                        let mut text = String::new();
+                        number_or_bool(value, &mut text)?;
+                        if decimal == ',' {
+                            text = text.replace('.', ",");
+                        }
+                        cell(&text, out, delimiter)?;
+                    }
                 }
             }
             out.push_str("\r\n");

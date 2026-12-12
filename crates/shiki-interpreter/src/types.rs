@@ -378,6 +378,7 @@ pub struct Globals<'a> {
     pub functions: HashMap<String, Signature<'a>>,
     pub codecs: HashMap<Span, crate::codec::Shape>,
     pub records: HashMap<String, HashMap<String, Ty>>,
+    pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
     pub enums: HashMap<String, Vec<String>>,
     parameters: HashMap<String, Vec<String>>,
     const_slots: HashMap<String, Vec<bool>>,
@@ -550,8 +551,19 @@ impl<'a> Globals<'a> {
         for s in &program.structs {
             let mut fields = HashMap::new();
             let mut seen = HashSet::new();
+            let mut columns = vec![];
+            let mut labels = HashSet::new();
             for (field, ty) in &s.fields {
                 unique(&mut seen, field)?;
+                let label = s.csv_names.get(&field.text).unwrap_or(&field.text).as_str();
+                if label.is_empty() || !labels.insert(label) {
+                    return Err(Diagnostic::new(
+                        "SHK-T011",
+                        field.span,
+                        "CSV headers must be nonempty and unique",
+                    ));
+                }
+                columns.push((field.text.as_str(), label));
                 if !field.public {
                     g.private_fields
                         .entry(s.name.text.clone())
@@ -571,6 +583,7 @@ impl<'a> Globals<'a> {
                 }
                 fields.insert(field.text.clone(), ty);
             }
+            g.csv_fields.insert(s.name.text.clone(), columns);
             g.records.insert(s.name.text.clone(), fields);
         }
         for e in &program.enums {
