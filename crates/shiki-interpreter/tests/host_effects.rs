@@ -370,3 +370,25 @@ fn pure_host_callbacks_and_nested_residual_rows_are_checked() {
         "SHK-E001",
     );
 }
+
+#[test]
+fn simulated_random_and_request_validate_results_without_host_grants() {
+    let src = r#"fn uuid() -> Result[String, String] { Ok("unused") }
+fn bytes(n: Int) -> Result[Array[Int], String] { Ok([7, 9]) }
+
+fn reply(address: String, method: String, path: String, headers: Array[(String, String)], body: Array[Int]) -> Result[(Int, Array[(String, String)], Array[Int]), String] {
+  assert address == "127.0.0.1:80" && method == "POST" && path == "/foo"
+  Ok((201, headers, body))
+}
+
+async fn main() effects { Async, Console } {
+  println(await Random.handle(Random.bytes(2), uuid, bytes))
+  println(await Random.handle(Random.bytes(1), uuid, bytes))
+  println(await Random.handle(Random.bytes(-1), uuid, bytes))
+  println(await Http.handle_request(Http.request("127.0.0.1:80", "POST", "/foo", [("X-Tag", "hello")], [1, 2]), reply))
+}"#;
+    assert_eq!(
+        run(src).unwrap(),
+        "Ok([7, 9])\nErr(random byte count mismatch)\nErr(expected a random byte count of 0..65536)\nOk((201, [(X-Tag, hello)], [1, 2]))\n"
+    );
+}

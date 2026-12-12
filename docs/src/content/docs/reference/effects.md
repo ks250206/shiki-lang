@@ -1,6 +1,6 @@
 ---
 title: エフェクト・権限・乱数
-description: 11 種類のエフェクトを型検査と実行権限に分け、処理を差し替えられる範囲と、ハッシュ・UUID・擬似乱数の使い分けを示します。
+description: 11 種類の組み込みエフェクトを型検査と実行権限に分け、処理を差し替えられる範囲と、ハッシュ・UUID・擬似乱数の使い分けを示します。
 ---
 
 ## 型検査が確認すること
@@ -9,7 +9,9 @@ description: 11 種類のエフェクトを型検査と実行権限に分け、�
 
 [高階関数](../../guide/effects/)では `effects { | e }` を使ってコールバックのエフェクトを呼び出し元へ伝えられます。複数のコールバックで同じ行変数を使えば、必要なエフェクトの和集合になります。事前条件や事後条件には副作用のある呼び出しを書けません。
 
-`Console.capture` と `Console.handle` は、同期関数内の `print` と `println` を捕捉できます。ほかのエフェクトは呼び出し側に残ります。独自エフェクトの宣言、任意の外部操作を差し替えるハンドラー、処理を途中から再開する継続の API はありません。
+`Console.capture` と `Console.handle` は、同期関数内の `print` と `println` を捕捉できます。ほかのエフェクトは呼び出し側に残ります。標準インタプリタでは [独自のエフェクトを宣言し、同期関数や非同期タスクで処理する](../../guide/host-effects/)こともできます。継続を値として取り出す API はありません。
+
+テストでは `Clock.handle`、`Random.handle`、`Http.handle`、`Http.handle_request`、`Fs.handle_read`、`Fs.handle_read_bytes` で対象の操作を差し替えられます。例えば `Http.request` を差し替えても、同じタスク内の TCP 接続には `Network` と実行時の許可が必要です。
 
 ## 操作を許可すること
 
@@ -20,7 +22,7 @@ description: 11 種類のエフェクトを型検査と実行権限に分け、�
 | `Async` | `Task.join`、`Task.timeout`、`Channel.new` | タスクの操作自体に追加の許可は不要。子の操作にはそれぞれの許可が必要 |
 | `Console` | `print`、`println`、`Cli.stdin` | 標準出力に追加指定は不要。標準入力には `--stdin` |
 | `Clock` | `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` | 追加指定は不要 |
-| `Random` | `Uuid.v4` | `random` を `true` に設定 |
+| `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |
 | `Environment` | `Env.get` | `environment` に変数名を列挙 |
 | `FileSystem` | `Fs.read_text`、`Fs.write_bytes` | [読み取り用の read_root と作成用の create_root](../../guide/files/) |
 | `Network` | `Http.get`、`Https.get`、`Http.serve_once` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen` |
@@ -71,4 +73,4 @@ fn main() effects { Console } {
 Ok(ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)
 ```
 
-任意長の OS 乱数バイト列、汎用の乱数分布、HMAC、鍵導出、認証付き暗号、署名・検証、パスワードハッシュの公開 API はありません。HTTPS クライアントの内部で行う証明書の検証は、[通信](../http/)の一部です。
+[乱数と暗号のガイド](../../guide/crypto/)では、再現可能な `std.random` の分布・標本抽出と、OS から最大 64 KiB を受け取る `Random.bytes` の使い分けを説明しています。標準インタプリタの `std.crypto` では HMAC-SHA256、HKDF、AES-256-GCM、Ed25519、PBKDF2-HMAC-SHA256 を利用できます。HTTPS クライアントの内部で行う証明書の検証は、[通信](../http/)の一部です。

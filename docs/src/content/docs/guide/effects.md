@@ -84,6 +84,8 @@ fn main() effects { Console } {
 
 `write` 自身の出力は、ひとつ外側のハンドラーに届きます。外側にハンドラーがなければ通常の出力先に届くので、この例の `main` には `Console` が必要です。`body` が終了した後の `println(n)` は元の出力先を使います。
 
-捕捉できるのは同期関数の `Console` です。`FileSystem` や `Network` などは呼び出し側に残り、外部操作には引き続きホストの許可が必要です。
+`Console.capture` と `Console.handle` の対象は同期関数の `Console` です。`FileSystem` や `Network` などは呼び出し側に残り、外部操作には引き続きホストの許可が必要です。
+
+[独自の操作とタスクのハンドラー](../host-effects/)では、価格の問い合わせを自分で定義し、時刻や通信をテスト時だけ差し替えます。
 
 [2 つのハンドラーを組み合わせた例](https://github.com/ks250206/shiki-lang/blob/main/examples/effects.shiki)は `shiki run examples/effects.shiki` で実行できます。
