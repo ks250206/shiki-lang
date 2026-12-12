@@ -98,7 +98,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked
        shiki <check|prove> [file.shiki|directory] --profile verified|strict
-                 [--emit-certificate | --certificate FILE]
+                 [--proof-terms] [--emit-certificate | --certificate FILE]
+       shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust [-o FILE]
@@ -150,6 +151,8 @@ struct RunInput {
 #[derive(Default)]
 struct ProofOptions {
     strict: bool,
+    terms: bool,
+    lean: bool,
     emit: bool,
     replay: Option<String>,
 }
@@ -264,6 +267,8 @@ fn main() -> ExitCode {
                 };
                 profile = Some(value);
             }
+            "--proof-terms" if !proof.terms => proof.terms = true,
+            "--emit-lean" if !proof.lean => proof.lean = true,
             "--emit-certificate" if !proof.emit && proof.replay.is_none() => proof.emit = true,
             "--certificate" if !proof.emit && proof.replay.is_none() => {
                 let Some(path) = args.next().filter(|p| !p.starts_with('-')) else {
@@ -373,7 +378,10 @@ fn main() -> ExitCode {
         }
         positional[0] = "prove".into();
     }
-    if (timeout.is_some() || proof.emit || proof.replay.is_some())
+    if proof.lean && (!proof.terms || proof.emit || json) || proof.terms && timeout.is_some() {
+        return usage();
+    }
+    if (timeout.is_some() || proof.emit || proof.terms || proof.replay.is_some())
         && positional.first().is_none_or(|c| c != "prove")
     {
         return usage();

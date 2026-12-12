@@ -82,15 +82,35 @@ impl Vc<'_> {
         if constructors.is_empty() || constructors.len() > 2048 {
             return Err("empty or excessively large datatype");
         }
-        let mut variants = vec![];
+        // A direct occurrence of this *specialization* can point back to
+        // the datatype being declared. All its other dependencies must be
+        // declared first. Indirect cycles still hit the expansion limit.
+        if constructors.iter().all(|(_, args)| args.contains(ty)) {
+            return Err("recursive datatype has no finite base constructor");
+        }
+        let mut pending = vec![];
         for (tag, params) in constructors {
-            let fields = params
-                .iter()
-                .map(|p| self.data_sort(p, depth + 1))
-                .collect::<Result<Vec<_>>>()?;
-            variants.push((tag, fields));
+            let mut payload = vec![];
+            for param in params {
+                if &param == ty {
+                    payload.push(None);
+                } else {
+                    payload.push(Some(self.data_sort(&param, depth + 1)?));
+                }
+            }
+            pending.push((tag, payload));
         }
         let id = self.data.len();
+        let variants: Vec<(String, Vec<Sort>)> = pending
+            .into_iter()
+            .map(|(tag, args)| {
+                let args = args
+                    .into_iter()
+                    .map(|s| s.unwrap_or(Sort::Data(id)))
+                    .collect();
+                (tag, args)
+            })
+            .collect();
         let mut domain = String::from("true");
         write!(self.query.smt, "(declare-datatype D{id} (").unwrap();
         for (k, (tag, fields)) in variants.iter().enumerate() {
@@ -100,7 +120,11 @@ impl Vc<'_> {
             for (j, &field) in fields.iter().enumerate() {
                 let selector = format!("s{id}_{k}_{j}");
                 write!(self.query.smt, " ({selector} {})", field.name()).unwrap();
-                if let Some(test) = field.domain(&format!("({selector} x)")) {
+                // Bound each observed node. A recursive SMT predicate here
+                // can cause infinite unfolding even on a simple tag test.
+                if field != Sort::Data(id)
+                    && let Some(test) = field.domain(&format!("({selector} x)"))
+                {
                     write!(domain, " (=> ((_ is {ctor}) x) {test})").unwrap();
                 }
             }
@@ -188,7 +212,7 @@ impl Vc<'_> {
         let term = self.expr(value)?;
         let sort = self.sort(value.span)?;
         let previous = std::mem::take(&mut self.env);
-        let test = self.pattern(pat, &term, sort)?;
+        let test = self.pattern(pat, &term, sort, "true")?;
         if self
             .env
             .keys()
@@ -244,7 +268,13 @@ impl Vc<'_> {
         Ok(self.define(format!("(s{i}_0_{j} {term})"), sort))
     }
 
-    fn pattern(&mut self, pattern: &Pattern, term: &str, sort: Sort) -> Result<String> {
+    fn pattern(
+        &mut self,
+        pattern: &Pattern,
+        term: &str,
+        sort: Sort,
+        parent: &str,
+    ) -> Result<String> {
         match &pattern.kind {
             PatKind::Wild => Ok("true".into()),
             PatKind::Bind(n) => {
@@ -265,10 +295,17 @@ impl Vc<'_> {
                 if fields.len() != self.data[i].variants[k].1.len() {
                     return Err("wrong pattern arity");
                 }
+                let active = format!("(and {parent} ((_ is c{i}_{k}) {term}))");
                 for (j, field) in fields.iter().enumerate() {
                     let sort = self.data[i].variants[k].1[j];
                     let value = self.define(format!("(s{i}_{k}_{j} {term})"), sort);
-                    write!(test, " {}", self.pattern(field, &value, sort)?).unwrap();
+                    // Recursive children can only be observed through a
+                    // pattern. Constrain the next layer under *all* enclosing
+                    // constructor tests, never on an unspecified selector.
+                    if sort == Sort::Data(i) {
+                        self.assume(&format!("(=> {active} (valid{i} {value}))"));
+                    }
+                    write!(test, " {}", self.pattern(field, &value, sort, &active)?).unwrap();
                 }
                 test.push(')');
                 Ok(self.define(test, Sort::Bool))
@@ -286,7 +323,7 @@ impl Vc<'_> {
         let mut choices = vec![];
         for arm in arms {
             let outer = self.env.clone();
-            let test = self.pattern(&arm.pattern, &value, input)?;
+            let test = self.pattern(&arm.pattern, &value, input, "true")?;
             let mut take = self.define(format!("(and {pending} {test})"), Sort::Bool);
             if let Some(g) = &arm.guard {
                 let guard = self.branch(g, &take)?;

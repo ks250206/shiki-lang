@@ -1,3 +1,5 @@
+import Shiki.Linear
+
 /- A starting model of the pure, simply typed core. Contexts use de Bruijn
    indices. Both endpoints of a Step carry the same type by construction. -/
 namespace Shiki
@@ -197,3 +199,35 @@ theorem cellOffset_injective {rows cols : Nat} {i k : Fin rows} {j l : Fin cols}
   exact ⟨Fin.ext row, Fin.ext (Nat.add_left_cancel eq)⟩
 
 end Shiki.Kernel
+
+namespace Shiki.Contracts
+
+-- The recursive enum encoding checks the immediate Int payload at a root
+-- and at each constructor selected by a pattern. Model this for a binary
+-- tree. Child edges exist only on the matching constructor.
+inductive Tree where
+  | empty
+  | node (value : Int) (left right : Tree)
+
+def inRange (i : Int) := -9223372036854775808 ≤ i ∧ i ≤ 9223372036854775807
+
+def legal : Tree → Prop
+  | .empty => True
+  | .node i l r => inRange i ∧ legal l ∧ legal r
+
+inductive Child : Tree → Tree → Prop where
+  | left : Child (.node i l r) l
+  | right : Child (.node i l r) r
+
+theorem observed_range {root l r : Tree} {i : Int}
+    (valid : legal root)
+    (observed : Kernel.Reach Child root (.node i l r)) : inRange i := by
+  have preserve : ∀ a b, legal a → Child a b → legal b := by
+    intro a b h edge
+    cases edge with
+    | left => exact h.2.1
+    | right => exact h.2.2
+  have h := Kernel.safe_reachable legal valid preserve observed
+  exact h.1
+
+end Shiki.Contracts
