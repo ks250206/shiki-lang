@@ -348,19 +348,15 @@ pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
   if a.rows != a.cols { return Err("Cholesky requires a square matrix") }
   let n = a.rows
   let ad = a.data
-  for i in 0..<n {
-    for j in 0..<i {
-      if !nearly_equal(ad[i * n + j], ad[j * n + i]) {
-        return Err("Cholesky requires a symmetric matrix")
-      }
-    }
-  }
   let mut l: Array[F64] = []
   for _ in 0..<(n * n) { l = l.push(0.0) }
   for i in 0..<n {
     let row_i = i * n
     for j in 0..=i {
       let row_j = j * n
+      if !nearly_equal(ad[row_i + j], ad[row_j + i]) {
+        return Err("Cholesky requires a symmetric matrix")
+      }
       let mut sum = ad[row_i + j]
       for k in 0..<j { sum -= l[row_i + k] * l[row_j + k] }
       if i == j {
@@ -374,14 +370,13 @@ pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
   Matrix.try_from(n, n, l)
 }
 
-// Thin Householder QR factorization for m >= n matrices in O(m*n^2) time and O(m*n) space.
+// Thin Householder QR factorization for m >= n matrices.
 pub fn qr(a: Matrix) -> Result[QrFactor, String] {
   let m = a.rows
   let n = a.cols
   if m < n { return Err("QR requires rows >= cols") }
   let mut r = a.data
-  let mut betas: Array[F64] = []
-  for _ in 0..<n { betas = betas.push(0.0) }
+  let mut q_mat = identity(m)?.data
   for k in 0..<n {
     let mut norm2 = 0.0
     for i in k..<m {
@@ -393,45 +388,38 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
       let rk = r[k * n + k]
       let sign = if rk >= 0.0 { 1.0 } else { -1.0 }
       let u0 = rk + sign * norm
+      let mut v: Array[F64] = []
+      for _ in 0..<k { v = v.push(0.0) }
+      v = v.push(1.0)
       let mut vnorm2 = 1.0
       for i in (k + 1)..<m {
         let vi = r[i * n + k] / u0
-        r[i * n + k] = vi
+        v = v.push(vi)
         vnorm2 += vi * vi
       }
       let beta = 2.0 / vnorm2
-      betas[k] = beta
-      r[k * n + k] = -sign * norm
-      for j in (k + 1)..<n {
-        let mut dot = r[k * n + j]
-        for i in (k + 1)..<m { dot += r[i * n + k] * r[i * n + j] }
-        let scale = beta * dot
-        r[k * n + j] -= scale
-        for i in (k + 1)..<m { r[i * n + j] -= scale * r[i * n + k] }
+      for j in k..<n {
+        let mut dot = 0.0
+        for i in k..<m { dot += v[i] * r[i * n + j] }
+        for i in k..<m { r[i * n + j] = r[i * n + j] - beta * v[i] * dot }
+      }
+      for i in 0..<m {
+        let row_i = i * m
+        let mut dot = 0.0
+        for j in k..<m { dot += q_mat[row_i + j] * v[j] }
+        for j in k..<m { q_mat[row_i + j] = q_mat[row_i + j] - beta * dot * v[j] }
       }
     }
   }
-  // Accumulate thin Q (m x n) backward from stored Householder reflectors.
   let mut q_thin: Array[F64] = []
   for i in 0..<m {
-    for j in 0..<n { q_thin = q_thin.push(if i == j { 1.0 } else { 0.0 }) }
-  }
-  for step in 0..<n {
-    let k = n - 1 - step
-    let beta = betas[k]
-    if beta != 0.0 {
-      for j in k..<n {
-        let mut dot = q_thin[k * n + j]
-        for i in (k + 1)..<m { dot += r[i * n + k] * q_thin[i * n + j] }
-        let scale = beta * dot
-        q_thin[k * n + j] -= scale
-        for i in (k + 1)..<m { q_thin[i * n + j] -= scale * r[i * n + k] }
-      }
-    }
+    let row_i = i * m
+    for j in 0..<n { q_thin = q_thin.push(q_mat[row_i + j]) }
   }
   let mut r_thin: Array[F64] = []
   for i in 0..<n {
-    for j in 0..<n { r_thin = r_thin.push(if j >= i { r[i * n + j] } else { 0.0 }) }
+    let row_i = i * n
+    for j in 0..<n { r_thin = r_thin.push(r[row_i + j]) }
   }
   Ok(QrFactor {
     q: Matrix.try_from(m, n, q_thin)?,

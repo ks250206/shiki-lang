@@ -504,9 +504,9 @@ fn jacobian(model: fn(F64, Array[F64]) -> F64, x: Array[F64], w: Array[F64], p: 
   let mut flat: Array[F64] = []
   for i in 0..<x.len() {
     let xi = x[i]
-    let inv_w = 1.0 / w[i]
+    let wi = w[i]
     let g = p.grad(fn(q: Array[F64]) { model(xi, q) })?
-    for u in 0..<k { flat = flat.push(g[free[u]] * inv_w) }
+    for u in 0..<k { flat = flat.push(g[free[u]] / wi) }
   }
   Ok(flat)
 }

@@ -538,12 +538,12 @@ pub fn fit_linear_qr(rows: Array[Array[F64]], y: Array[F64]) -> Result[Regressor
   if n < d || n > 65536 / d {
     return Err("invalid QR dimensions")
   }
+  let x = design(rows, scales)?
   for v in y {
     if !v.is_finite() {
       return Err("non-finite target")
     }
   }
-  let x = design(rows, scales)?
   // Column-major layout a[col * n + row] with plain loops for numeric VM execution.
   let mut a: Array[F64] = []
   for j in 0..<d {

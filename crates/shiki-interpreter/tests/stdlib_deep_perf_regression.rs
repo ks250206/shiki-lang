@@ -538,11 +538,38 @@ fn main() {
   let sol = optimize.simplex([-3.0, -2.0], [[1.0, 1.0], [2.0, 1.0]], [4.0, 5.0]).unwrap()
   assert sol.objective == -9.0
 
-  // 7. otp.from_base32 reports invalid character before length error on non-ASCII.
+  // 7. otp.from_base32 keeps main's exact error precedence (length -> padding -> invalid char),
+  // counting Unicode characters rather than UTF-8 bytes.
   match otp.from_base32("あ") {
-    Err(msg) => { assert msg.contains("invalid Base32 character") },
+    Err(msg) => { assert msg == "invalid Base32 encoded length" },
     Ok(_) => { assert false },
   }
+  match otp.from_base32("AB!") {
+    Err(msg) => { assert msg == "invalid Base32 encoded length" },
+    Ok(_) => { assert false },
+  }
+  match otp.from_base32("A!==") {
+    Err(msg) => { assert msg == "invalid Base32 padding length" },
+    Ok(_) => { assert false },
+  }
+  match otp.from_base32("あいうえ") {
+    Err(msg) => { assert msg == "invalid Base32 character: あ" },
+    Ok(_) => { assert false },
+  }
+
+  // 8. cholesky preserves row-by-row error precedence (non-PD before later asymmetry).
+  let bad_chol = linalg.from_rows([[-1.0, 0.0, 0.0], [0.0, 1.0, 5.0], [0.0, 2.0, 1.0]]).unwrap()
+  match linalg.cholesky(bad_chol) {
+    Err(msg) => { assert msg == "matrix is not positive definite" },
+    Ok(_) => { assert false },
+  }
+
+  // 9. dsp.median_filter preserves signed zeros (-0.0 vs +0.0).
+  let z_med = dsp.median_filter([0.0, -0.0, 0.0, -0.0, 1.0, -0.0, 0.0], 3).unwrap()
+  assert z_med[2] == 0.0 && (1.0 / z_med[2]) < 0.0
+  assert z_med[4] == 0.0 && (1.0 / z_med[4]) < 0.0
+  assert z_med[0] == 0.0 && (1.0 / z_med[0]) > 0.0
+  assert dsp.hann_window(7).unwrap()[4] == 0.7500000000000002
 }
 "#,
     );

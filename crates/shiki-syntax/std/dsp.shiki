@@ -152,15 +152,16 @@ pub fn median_filter(signal: Array[F64], window: Int) -> Result[Array[F64], Stri
   if n == 0 { return Ok([]) }
   if window == 1 { return Ok(signal) }
   let half = window / 2
-  // Check for NaN once; finite signals use an O(n * window) sliding sorted buffer.
-  let mut has_nan = false
+  // Check for NaN or -0.0 once; normal finite signals use an O(n * window) sliding sorted buffer.
+  let mut has_special = false
   for i in 0..<n {
-    if signal[i] != signal[i] {
-      has_nan = true
+    let v = signal[i]
+    if v != v || (v == 0.0 && (1.0 / v) < 0.0) {
+      has_special = true
       break
     }
   }
-  if has_nan {
+  if has_special {
     let mut out: Array[F64] = []
     for i in 0..<n {
       let mut buf: Array[F64] = []
@@ -216,43 +217,31 @@ pub fn median_filter(signal: Array[F64], window: Int) -> Result[Array[F64], Stri
 
 pub fn hann_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
-  let step = math.tau() / (n - 1).to_f64()
+  let denom = (n - 1).to_f64()
   let mut out: Array[F64] = []
-  for _ in 0..<n { out = out.push(0.0) }
-  let mid = (n + 1) / 2
-  for i in 0..<mid {
-    let v = 0.5 * (1.0 - (step * i.to_f64()).cos())
-    out[i] = v
-    out[n - 1 - i] = v
+  for i in 0..<n {
+    out = out.push(0.5 * (1.0 - (math.tau() * i.to_f64() / denom).cos()))
   }
   Ok(out)
 }
 
 pub fn hamming_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
-  let step = math.tau() / (n - 1).to_f64()
+  let denom = (n - 1).to_f64()
   let mut out: Array[F64] = []
-  for _ in 0..<n { out = out.push(0.0) }
-  let mid = (n + 1) / 2
-  for i in 0..<mid {
-    let v = 0.54 - 0.46 * (step * i.to_f64()).cos()
-    out[i] = v
-    out[n - 1 - i] = v
+  for i in 0..<n {
+    out = out.push(0.54 - 0.46 * (math.tau() * i.to_f64() / denom).cos())
   }
   Ok(out)
 }
 
 pub fn blackman_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
-  let step = math.tau() / (n - 1).to_f64()
+  let denom = (n - 1).to_f64()
   let mut out: Array[F64] = []
-  for _ in 0..<n { out = out.push(0.0) }
-  let mid = (n + 1) / 2
-  for i in 0..<mid {
-    let a = step * i.to_f64()
-    let v = 0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos()
-    out[i] = v
-    out[n - 1 - i] = v
+  for i in 0..<n {
+    let a = math.tau() * i.to_f64() / denom
+    out = out.push(0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos())
   }
   Ok(out)
 }
@@ -270,7 +259,7 @@ pub fn welch_psd(signal: Array[F64], sample_rate_hz: F64, opts: WelchOptions) ->
     let w = win[i]
     win_norm += w * w
   }
-  let inv_norm = 1.0 / (sample_rate_hz * win_norm)
+  let denom = sample_rate_hz * win_norm
   let bins = seg / 2 + 1
   let last_bin = bins - 1
   let even_seg = seg % 2 == 0
@@ -286,23 +275,21 @@ pub fn welch_psd(signal: Array[F64], sample_rate_hz: F64, opts: WelchOptions) ->
     }
     let coeffs = frame.rfft()?
     for k in 0..<bins {
-      let c = coeffs[k]
-      let re = c.real()
-      let im = c.imag()
-      let p = (re * re + im * im) * inv_norm
+      let mag = coeffs[k].abs()
+      let p = (mag * mag) / denom
       let scale = if k == 0 || (even_seg && k == last_bin) { 1.0 } else { 2.0 }
       acc[k] += scale * p
     }
     count += 1
     start += step
   }
-  let df = sample_rate_hz / seg.to_f64()
-  let inv_count = 1.0 / count.to_f64()
+  let seg_f = seg.to_f64()
+  let count_f = count.to_f64()
   let mut freqs: Array[F64] = []
   let mut power: Array[F64] = []
   for k in 0..<bins {
-    freqs = freqs.push(df * k.to_f64())
-    power = power.push(acc[k] * inv_count)
+    freqs = freqs.push(sample_rate_hz * k.to_f64() / seg_f)
+    power = power.push(acc[k] / count_f)
   }
   Spectrum.try_from(freqs, power)
 }
