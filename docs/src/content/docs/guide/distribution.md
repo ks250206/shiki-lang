@@ -79,3 +79,29 @@ shiki run --offline
 `SHK-I004` が出たら、マニフェストや [パス依存](../../next/packages/) の変更を確認します。アプリ自身のソースは自由に編集できます。ロックの作成後に `add` や `remove` を実行した場合はもう一度 `shiki lock` を実行してください。
 
 ハッシュが一致しない場合は作業を止め、信頼できるロックと配布元を確認します。壊れたキャッシュだけを退避して `--locked --registry ../store` で取り直せます。ハッシュの一致だけでは作者の身元やコードの安全性は確認できません。
+
+## リモートの配布元を検証する
+
+配布者から **別の信頼できる経路で** 入手した Ed25519 公開鍵を `PUBLIC_KEY` に設定します。値は 32 バイトの生の公開鍵を表す 64 桁の 16 進数です。次の URL、パッケージ名、版は例です。
+
+```sh
+shiki mirror https://packages.example.org/v1/ numbers 0.1.0 "$PUBLIC_KEY" --registry verified > receipt.json
+shiki lock demo --registry verified
+shiki run demo --offline
+```
+
+`mirror` は指定した版の署名と本体だけを取得し、配布先の URL、名前、版、ファイル全体の SHA-256 に対する署名を確認します。検査に成功するとディレクトリに追加し、署名を含む検証記録を標準出力に書きます。失敗した場合は登録せず、同じ版の異なる内容は上書きしません。
+
+信頼する鍵で検査したパッケージ専用に空のディレクトリを用意してください。依存先も版と鍵を確認して個別に取り込みます。`lock` はディレクトリにある版から選ぶため、別の方法でファイルを追加しないでください。署名は配布者の鍵と内容を結び付けます。コードの権限や安全性は別途確認します。
+
+### 配布者の署名手順
+
+`shiki publish` で作成したファイルに対し、OpenSSL 3 と Ed25519 鍵を使う例です。署名対象の URL は末尾のスラッシュを含む正規化済みの URL とします。
+
+```sh
+hash=$(openssl dgst -sha256 -r store/numbers/0.1.0.json | cut -d ' ' -f 1)
+printf 'shiki-mirror-v1\n%s\n%s\n%s\n%s\n' https://packages.example.org/v1/ numbers 0.1.0 "$hash" > statement.txt
+openssl pkeyutl -sign -inkey publisher.pem -rawin -in statement.txt -out store/numbers/0.1.0.sig
+```
+
+配布先には `numbers/0.1.0.json` と `numbers/0.1.0.sig` を置きます。秘密鍵は配布ディレクトリの外で管理します。

@@ -83,7 +83,7 @@ cargo install --locked --path crates/shiki-cli
 | [トレイト](crates/shiki-interpreter/tests/packages.rs) | `partial` | 構造体と列挙型のメソッド・明示的な実装・型引数ごとに1制約 | 型引数ごとの複数制約を検査する |
 | [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザ内のWasmで整形・型検査・実行 | ブラウザ用の実行例と診断を検査 |
 | [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 整数・真偽値・文字・文字列キーの値更新・検索・反復 | キーの一意性・値の保持・不正なキーを検査 |
-| [パッケージ](crates/shiki-cli/tests/distribution.rs) | `partial` | ローカル・ディレクトリレジストリ・版管理・固定・オフライン・SBOM | リモートレジストリの配布元を検証する |
+| [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `partial` | インタプリタの読み込み・検査・実行時間・関数別の時間と回数 | 時間とともにメモリ割り当ても計測する |
 | [総称データ型](crates/shiki-interpreter/tests/semantics.rs) | `partial` | 構造体と列挙型の型引数・タプル・分解束縛 | 総称型へのimplを検査する |
 | [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | 同期的で移植可能なプログラムのMIR・ホスト実行形式・WASI・ABI 3・SHA-256 | 純粋なモジュールを3環境で照合 |

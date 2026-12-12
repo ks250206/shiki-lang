@@ -23,6 +23,8 @@ sha2 = "0.10"
 serde = {version="1",features=["derive"]}
 toml_edit = "0.25.21"
 url = "2"
+aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [features]
 gpu = ["shiki-interpreter/gpu"]

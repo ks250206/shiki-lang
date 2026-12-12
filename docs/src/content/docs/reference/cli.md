@@ -30,6 +30,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki add numbers --version '^0.1'` | バージョン条件を登録 |
 | `shiki remove numbers` | 依存の登録を削除 |
 | `shiki publish numbers --registry store` | [ディレクトリにライブラリを公開](../../guide/distribution/) |
+| `shiki mirror URL NAME VERSION ED25519_HEX --registry DIR` | [配布元の署名を検査して取り込む](../../guide/distribution/) |
 | `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |
 | `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止 |
 | `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |

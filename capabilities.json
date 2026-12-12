@@ -21,7 +21,7 @@
     ["Traits", "partial", "Struct and enum methods, explicit impls, one trait bound per type parameter"],
     ["Playground", "supported", "In-browser formatting, check and run using the interpreter compiled to WebAssembly"],
     ["Map and Set", "supported", "Value updates, lookup and iteration with Int, Bool, Char or String keys"],
-    ["Packages", "partial", "Native CLI scaffolding, path and directory registry dependencies, SemVer, locked/offline and CycloneDX SBOM"],
+    ["Packages", "supported", "Local and directory packages, explicit Ed25519-verified imports from HTTPS, SemVer, offline locks and SBOM"],
     ["Profiling", "partial", "Interpreter load, check, run and per-function inclusive time and calls"],
     ["User-defined generic data types", "partial", "Struct and enum type parameters with inferred constructors, tuple types, projections and pattern bindings"],
     ["Backends", "supported", "MIR, native host and validated wasm32-wasip1 for synchronous portable programs, ABI 3 and SHA-256 records"],

@@ -2,8 +2,10 @@
 //! Only source files reached through imports are passed to the interpreter.
 mod bundle;
 mod graph;
+mod mirror;
 use super::Project;
 pub use graph::{LOCK_SCHEMA, Options, open, resolve};
+pub use mirror::mirror;
 use semver::Version;
 use semver::VersionReq;
 use std::{

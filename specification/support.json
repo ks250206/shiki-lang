@@ -17,7 +17,7 @@
   "Traits": {"ja": ["トレイト", "構造体と列挙型のメソッド・明示的な実装・型引数ごとに1制約"], "test": "crates/shiki-interpreter/tests/packages.rs", "remaining": ["Check multiple bounds per parameter", "型引数ごとの複数制約を検査する"]},
   "Playground": {"ja": ["Playground", "ブラウザ内のWasmで整形・型検査・実行"], "test": "docs/scripts/runner.test.mjs", "verified": ["Run browser examples and check diagnostics", "ブラウザ用の実行例と診断を検査"]},
   "Map and Set": {"ja": ["マップと集合", "整数・真偽値・文字・文字列キーの値更新・検索・反復"], "test": "crates/shiki-interpreter/tests/semantics.rs", "verified": ["Check key uniqueness, snapshots and invalid keys", "キーの一意性・値の保持・不正なキーを検査"]},
-  "Packages": {"ja": ["パッケージ", "ローカル・ディレクトリレジストリ・版管理・固定・オフライン・SBOM"], "test": "crates/shiki-cli/tests/distribution.rs", "remaining": ["Verify remote registry provenance", "リモートレジストリの配布元を検証する"]},
+  "Packages": {"ja": ["パッケージ", "ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM"], "test": "crates/shiki-cli/tests/distribution.rs", "verified": ["Check origin, publisher key, contents, immutable versions and offline reuse", "配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査"]},
   "Profiling": {"ja": ["プロファイル", "インタプリタの読み込み・検査・実行時間・関数別の時間と回数"], "test": "crates/shiki-cli/tests/distribution.rs", "remaining": ["Report allocations alongside timings", "時間とともにメモリ割り当ても計測する"]},
   "User-defined generic data types": {"ja": ["総称データ型", "構造体と列挙型の型引数・タプル・分解束縛"], "test": "crates/shiki-interpreter/tests/semantics.rs", "remaining": ["Type-check impls on generic types", "総称型へのimplを検査する"]},
   "Backends": {"ja": ["コード生成", "同期的で移植可能なプログラムのMIR・ホスト実行形式・WASI・ABI 3・SHA-256"], "test": "crates/shiki-cli/tests/backends.rs", "verified": ["Compare pure modules on interpreter, native and Wasm", "純粋なモジュールを3環境で照合"]},
