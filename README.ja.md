@@ -91,12 +91,12 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
-| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 添字検査、値更新、検索、重複除去、窓と分割、連結、反転、キーや比較関数による安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
+| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価の zip・chain・flat_map・rev・step_by、短絡検索、数値集計、キーによる最小・最大、fold・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
 | [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザでの整形・検査・実行とイベントループに制御を返す非同期タスク | ブラウザ用の実行例と診断を検査 |
-| [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・Bool・Char・String キーの値更新、検索、反復、Map のキーと値の組の取得 | キーの一意性・値の保持・不正なキーを検査 |
+| [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | キー範囲・最小と最大、順序付き Map・Set、永続的な二分ヒープ・両端キューとイテレーター変換 | キーの一意性・値の保持・不正なキーを検査 |
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
