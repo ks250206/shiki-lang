@@ -215,7 +215,13 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked --features http3,webrtc --test http3 --test webrtc
-      - run: cargo test --locked -p shiki-interpreter --features http3,webrtc --lib host::
+      - name: Test against independent QUIC and WebRTC peers on loopback
+        run: |
+          python3 -m venv "$RUNNER_TEMP/peers"
+          source "$RUNNER_TEMP/peers/bin/activate"
+          python3 -m pip install --only-binary=:all: aioquic==1.9.3 aiortc==1.14.0
+          python3 scripts/http3_interop.py target/debug/shiki
+          cargo test --locked -p shiki-interpreter --features http3,webrtc --lib host:: -- --include-ignored
 
   gpu:
     needs: scope
