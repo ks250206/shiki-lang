@@ -94,7 +94,7 @@ impl Server {
             |from, name| project.resolve(from, name),
             |package, module, id| {
                 let path = project.module_file(package, module);
-                let content = self.read(&path)?;
+                let content = project.read_module(package, module, || self.read(&path))?;
                 debug_assert_eq!(files.len(), id);
                 files.push((path, content.clone()));
                 Ok(content)
@@ -274,7 +274,8 @@ impl Server {
                     };
                     for import in header.imports.iter().filter(|i| i.alias.text == receiver) {
                         let (id, name) = project.resolve(0, &import.path);
-                        if let Ok(source) = self.read(&project.module_file(id, &name))
+                        if let Ok(source) = project
+                            .read_module(id, &name, || self.read(&project.module_file(id, &name)))
                             && let Ok(module) = shiki_syntax::parse(&source)
                         {
                             for n in module.value_names().filter(|n| n.public) {

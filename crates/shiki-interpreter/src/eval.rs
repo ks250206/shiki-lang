@@ -34,12 +34,51 @@ mod tasks;
 #[cfg(not(target_family = "wasm"))]
 pub use notebook::{Cell, Notebook};
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default, Clone)]
+pub struct FunctionStats {
+    pub name: String,
+    pub calls: u64,
+    pub inclusive: std::time::Duration,
+}
+#[cfg(not(target_family = "wasm"))]
+pub(super) type Profile = Arc<std::sync::Mutex<BTreeMap<Span, FunctionStats>>>;
+
 impl Checked<'_> {
     pub fn run(&self, out: &mut dyn Write) -> Fallible<()> {
         self.run_with(out, &crate::Policy::default())
     }
 
     pub fn run_with(&self, out: &mut dyn Write, policy: &crate::Policy) -> Fallible<()> {
+        self.run_main(
+            out,
+            policy,
+            #[cfg(not(target_family = "wasm"))]
+            Default::default(),
+        )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn profile(
+        &self,
+        out: &mut dyn Write,
+        policy: &crate::Policy,
+    ) -> Fallible<BTreeMap<Span, FunctionStats>> {
+        let stats = Profile::default();
+        let control = crate::host::Control {
+            profile: Some(stats.clone()),
+            ..Default::default()
+        };
+        self.run_main(out, policy, control)?;
+        Ok(std::mem::take(&mut *stats.lock().unwrap()))
+    }
+
+    fn run_main(
+        &self,
+        out: &mut dyn Write,
+        policy: &crate::Policy,
+        #[cfg(not(target_family = "wasm"))] control: crate::host::Control,
+    ) -> Fallible<()> {
         #[cfg(target_family = "wasm")]
         let _ = policy;
         let sig = self
@@ -58,7 +97,7 @@ impl Checked<'_> {
         Vm {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
-            control: Default::default(),
+            control,
             #[cfg(not(target_family = "wasm"))]
             cells: None,
             captures: &self.captures,
@@ -130,6 +169,12 @@ impl Vm<'_> {
                 "call depth limit exceeded",
             ));
         }
+        #[cfg(not(target_family = "wasm"))]
+        let start = self
+            .control
+            .profile
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         self.depth += 1;
         let params = f
             .params
@@ -154,9 +199,22 @@ impl Vm<'_> {
             Err(Exit::Trap(e)) => return Err(e),
         };
         // Early exits bypass block cleanup. Postconditions see only parameters and result.
-        env.truncate(1);
-        env[0].insert("result".into(), value.clone());
-        self.contract(&f.ensures, &mut env, "postcondition")?;
+        if !f.ensures.is_empty() {
+            env.truncate(1);
+            env[0].insert("result".into(), value.clone());
+            self.contract(&f.ensures, &mut env, "postcondition")?;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let (Some(start), Some(stats)) = (start, &self.control.profile) {
+            let elapsed = start.elapsed();
+            let mut map = stats.lock().unwrap();
+            let row = map.entry(f.name.span).or_insert_with(|| FunctionStats {
+                name: f.name.text.clone(),
+                ..Default::default()
+            });
+            row.calls += 1;
+            row.inclusive += elapsed;
+        }
         if f.decreases.is_some() {
             self.measures.pop();
         }

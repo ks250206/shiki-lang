@@ -1,0 +1,270 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn invoke(dir: &Path, args: &[&str], success: bool) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env_remove("SHIKI_REGISTRY")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        success,
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(out.status.code(), Some(101), "unexpected panic");
+    out
+}
+fn run(dir: &Path, args: &[&str]) -> Output {
+    invoke(dir, args, true)
+}
+fn json_out(out: Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+fn fixture() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    run(dir, &["new", "app"]);
+    run(dir, &["new", "numbers", "--lib"]);
+    run(dir, &["publish", "numbers", "--registry", "store"]);
+    run(&dir.join("app"), &["add", "numbers", "--version", "^0.1"]);
+    fs::write(
+        dir.join("app/src/main.shiki"),
+        "import numbers\nfn main() effects { Console } { println(numbers.double(21)) }",
+    )
+    .unwrap();
+    temp
+}
+const LOCK: &[&str] = &["lock", "--registry", "../store"];
+#[test]
+fn pinning_prevents_drift_and_offline_never_needs_a_registry() {
+    let temp = fixture();
+    let dir = temp.path();
+    let app = &dir.join("app");
+    let lock = app.join("shiki.lock");
+    invoke(app, &["run", "--locked"], false);
+    invoke(app, &["run", "--offline"], false);
+    invoke(app, &["run", "src/main.shiki", "--locked"], false);
+    invoke(app, &["lock", "--offline"], false);
+    invoke(app, &["sbom"], false);
+    invoke(dir, &["publish", "numbers", "--registry", "store"], false);
+    run(app, LOCK);
+    let bytes = fs::read(&lock).unwrap();
+    run(app, LOCK);
+    assert_eq!(fs::read(&lock).unwrap(), bytes);
+    assert!(!String::from_utf8_lossy(&bytes).contains(dir.to_str().unwrap()));
+    for version in ["0.2.0", "0.1.2-alpha", "0.1.1"] {
+        fs::write(
+            dir.join("numbers/shiki.toml"),
+            format!("[package]\nname='numbers'\nversion='{version}'\nlicense='MIT'"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("numbers/src/lib.shiki"),
+            "pub fn double(n: Int) -> Int { n+n+1 }\nfn log() effects { Console } { println(1) }",
+        )
+        .unwrap();
+        run(dir, &["publish", "numbers", "--registry", "store"]);
+    }
+    fs::remove_dir_all(app.join(".shiki")).unwrap();
+    invoke(app, &["run", "--offline", "--registry", "../store"], false);
+    assert_eq!(
+        run(app, &["run", "--locked", "--registry", "../store"]).stdout,
+        b"42\n"
+    );
+    assert_eq!(fs::read(&lock).unwrap(), bytes);
+    assert!(String::from_utf8_lossy(&run(app, LOCK).stderr).contains("Console"));
+    fs::rename(dir.join("store"), dir.join("hidden")).unwrap();
+    assert_eq!(run(app, &["run", "--offline"]).stdout, b"43\n");
+    assert_eq!(run(app, &["run"]).stdout, b"43\n");
+    let bom = json_out(run(app, &["sbom", "--offline"]));
+    assert_eq!(bom["bomFormat"], "CycloneDX");
+    let c = &bom["components"][0];
+    assert_eq!(c["version"], "0.1.1");
+    assert_eq!(c["licenses"][0]["license"]["name"], "MIT");
+    assert_eq!(c["hashes"][0]["content"].as_str().unwrap().len(), 64);
+    assert_eq!(bom["dependencies"][0]["dependsOn"], json!(["pkg-1"]));
+}
+#[test]
+fn tampering_fails_closed_and_cannot_overwrite_the_lock() {
+    let temp = fixture();
+    let dir = temp.path();
+    let app = &dir.join("app");
+    run(app, LOCK);
+    let lock = app.join("shiki.lock");
+    let original = fs::read(&lock).unwrap();
+    let mut pins: Value = serde_json::from_slice(&original).unwrap();
+    let cache = app.join(".shiki/cache").join(format!(
+        "{}.json",
+        pins["packages"][1]["sha256"].as_str().unwrap()
+    ));
+    fs::write(&cache, b"{}").unwrap();
+    for cmd in ["run", "profile", "sbom", "check", "test", "build", "prove"] {
+        let out = invoke(app, &[cmd, "--offline", "--format=json"], false);
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["code"], "SHK-I004");
+        assert!(err["message"].as_str().unwrap().contains("SHA-256"));
+    }
+    fs::remove_file(cache).unwrap();
+    let registry = dir.join("store/numbers/0.1.0.json");
+    let bytes = fs::read_to_string(&registry).unwrap();
+    fs::write(&registry, bytes.replace("n * 2", "n * 3")).unwrap();
+    invoke(app, &["check", "--locked", "--registry", "../store"], false);
+    invoke(app, LOCK, false);
+    assert_eq!(fs::read(&lock).unwrap(), original);
+    pins["packages"][1]["sha256"] = json!("../../fake");
+    fs::write(&lock, pins.to_string()).unwrap();
+    invoke(app, &["check", "--locked", "--registry", "../store"], false);
+}
+#[test]
+fn path_sources_and_registry_diamonds_share_verified_snapshots() {
+    let temp = fixture();
+    let dir = temp.path();
+    let app = &dir.join("app");
+    run(dir, &["new", "wrapper", "--lib"]);
+    run(
+        &dir.join("wrapper"),
+        &["add", "numbers", "--version", "0.1"],
+    );
+    fs::write(
+        dir.join("wrapper/src/lib.shiki"),
+        "import numbers\npub fn f() -> Int { numbers.double(10) }",
+    )
+    .unwrap();
+    run(dir, &["publish", "wrapper", "--registry", "store"]);
+    run(app, &["add", "wrapper", "--version", "=0.1.0"]);
+    run(app, &["add", "other", "--path", "../wrapper"]);
+    fs::write(app.join("src/main.shiki"),"import wrapper\nimport other\nfn main() effects { Console } { println(wrapper.f()+other.f()) }").unwrap();
+    run(app, LOCK);
+    assert_eq!(run(app, &["run", "--locked"]).stdout, b"40\n");
+    assert_eq!(
+        run(app, &["test", "--offline"]).stderr,
+        b"1 test(s) passed\n"
+    );
+    let bom = json_out(run(app, &["sbom"]));
+    assert_eq!(bom["components"].as_array().unwrap().len(), 3);
+    for i in [2, 3] {
+        assert_eq!(bom["dependencies"][i]["dependsOn"], json!(["pkg-1"]));
+    }
+    fs::write(dir.join("wrapper/src/extra.shiki"), "fn a() {}").unwrap();
+    invoke(app, &["check", "--locked"], false);
+    invoke(app, &["check", "--offline"], false);
+    run(app, LOCK);
+    fs::write(app.join("src/main.shiki"), "fn main() {}").unwrap();
+    run(app, &["run", "--offline"]);
+    run(app, &["remove", "other"]);
+    invoke(app, &["run", "--locked"], false);
+    run(app, LOCK);
+}
+#[test]
+fn refuses_unsafe_registry_inputs() {
+    let temp = fixture();
+    let dir = temp.path();
+    let app = &dir.join("app");
+    let file = dir.join("store/numbers/0.1.0.json");
+    let contents = fs::read_to_string(&file).unwrap();
+    for invalid in [
+        contents.replace("numbers", "impostor"),
+        contents.replace(
+            "[dependencies]",
+            "[dependencies]\\nother = { path='../app' }",
+        ),
+        contents.replace("lib.shiki", "../lib.shiki"),
+        contents.replace("[dependencies]", "[dependencies]\\nnumbers = '0.1'"),
+    ] {
+        fs::write(&file, invalid).unwrap();
+        invoke(app, LOCK, false);
+        assert!(!app.join("shiki.lock").exists());
+    }
+    let manifest = app.join("shiki.toml");
+    fs::write(manifest,"[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nnumbers={ package='../outside',version='0.1' }").unwrap();
+    invoke(app, LOCK, false);
+    #[cfg(unix)]
+    {
+        let lib = dir.join("numbers");
+        std::os::unix::fs::symlink(lib.join("src/lib.shiki"), lib.join("src/leak.shiki")).unwrap();
+        invoke(dir, &["publish", "numbers", "--registry", "other"], false);
+        assert!(!dir.join("other").exists());
+    }
+}
+#[test]
+fn profile_counts_recursion_and_joined_tasks_without_emitting_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"
+fn rec(n: Int) -> Int { if n == 0 { 0 } else { rec(n-1) } }
+async fn work() -> Int effects { Async } { rec(2) }
+async fn main() effects { Async, Console } {
+    println("private string")
+    println(await Task.join(work(),work()))
+}"#,
+    )
+    .unwrap();
+    let report = json_out(run(dir, &["profile", "main.shiki", "--format", "json"]));
+    assert!(!report.to_string().contains("private string"));
+    assert_eq!(
+        report["stdoutBytes"],
+        run(dir, &["run", "main.shiki"]).stdout.len()
+    );
+    let rows = report["functions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (name, calls) in [("rec", 6), ("work", 2), ("main", 1)] {
+        let row = rows.iter().find(|r| r["name"] == name).unwrap();
+        assert_eq!(row["calls"], calls);
+        assert!(row["inclusiveNs"].is_u64());
+    }
+}
+
+#[test]
+#[ignore = "rustc, wasm32-wasip1 and Node.js required"]
+fn offline_backend_conformance_and_abi() {
+    let temp = fixture();
+    let dir = temp.path();
+    let app = &dir.join("app");
+    run(app, LOCK);
+    fs::remove_dir_all(dir.join("store")).unwrap();
+    let abi = json_out(run(app, &["abi"]));
+    let expected = run(app, &["run", "--offline"]);
+    for target in ["wasm", "native"] {
+        let actual = run(app, &["run", "--target", target, "--offline"]);
+        assert_eq!(actual.stdout, expected.stdout);
+        let args = [
+            "build",
+            "--target",
+            target,
+            "--offline",
+            "--format=json",
+            "-o",
+            "binary",
+        ];
+        let record = run(app, &args).stdout;
+        let binary = fs::read(app.join("binary")).unwrap();
+        assert_eq!(record, run(app, &args).stdout, "{target} metadata");
+        assert_eq!(
+            binary,
+            fs::read(app.join("binary")).unwrap(),
+            "{target} artifact"
+        );
+        let mut meta: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(meta["abiVersion"], abi["abiVersion"]);
+        assert_eq!(meta["target"], abi["targets"][target]);
+        let path = app.join("record.json");
+        let verify = ["abi", "binary", "--metadata", "record.json"];
+        fs::write(&path, &record).unwrap();
+        assert_eq!(json_out(run(app, &verify)), meta);
+        meta["abiVersion"] = json!(99);
+        fs::write(&path, meta.to_string()).unwrap();
+        invoke(app, &verify, false);
+        fs::write(&path, &record).unwrap();
+        fs::write(app.join("binary"), "changed").unwrap();
+        invoke(app, &verify, false);
+    }
+}

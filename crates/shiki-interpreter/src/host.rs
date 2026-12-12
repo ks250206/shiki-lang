@@ -34,6 +34,7 @@ pub struct Policy {
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
+    pub profile: Option<crate::eval::Profile>,
     pub groups: Vec<Arc<AtomicBool>>,
     pub deadline: Option<Instant>,
 }

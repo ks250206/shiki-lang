@@ -26,6 +26,7 @@ mod package;
 struct Package {
     src: PathBuf,
     deps: BTreeMap<String, usize>,
+    snapshot: Option<BTreeMap<String, String>>,
 }
 struct Project {
     entry: PathBuf,
@@ -40,6 +41,7 @@ impl Project {
             packages: vec![Package {
                 src,
                 deps: BTreeMap::new(),
+                snapshot: None,
             }],
         }
     }
@@ -48,6 +50,22 @@ impl Project {
             .src
             .join(module.replace('.', "/"))
             .with_extension("shiki")
+    }
+
+    fn read_module(
+        &self,
+        package: usize,
+        module: &str,
+        fallback: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<String> {
+        if let Some(sources) = &self.packages[package].snapshot {
+            let key = format!("{}.shiki", module.replace('.', "/"));
+            return sources
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, key));
+        }
+        fallback()
     }
 
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {
@@ -68,7 +86,14 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
        shiki new <directory> [--lib]
        shiki init [directory] [--lib]
        shiki add <alias> --path <directory>
+       shiki add <alias> --version <requirement>
        shiki remove <alias>
+       shiki publish [directory] --registry DIR
+       shiki lock [directory] [--registry DIR]
+       shiki sbom [directory] [--offline]
+       shiki profile [file.shiki|directory] [--policy FILE]
+       shiki abi [artifact --metadata FILE]
+       Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
        shiki kernel FILE [--emit-certificate | --certificate JSON]
        shiki model MACHINE.json
@@ -109,10 +134,32 @@ fn main() -> ExitCode {
     let mut policy_file: Option<String> = None;
     #[cfg(target_family = "wasm")]
     let policy_file: Option<String> = None;
+    #[cfg(not(target_family = "wasm"))]
+    let mut opts = package::Options::default();
     let mut verified = false;
     let (mut target, mut output) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            #[cfg(not(target_family = "wasm"))]
+            "--locked" if !opts.locked => opts.locked = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--offline" if !opts.offline => opts.offline = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--registry" if opts.registry.is_none() => {
+                let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return usage();
+                };
+                opts.registry = Some(PathBuf::from(path));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--version" if positional.first().is_some_and(|cmd| cmd == "add") => {
+                positional.push(arg)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--metadata" if positional.first().is_some_and(|cmd| cmd == "abi") => {
+                positional.push(arg)
+            }
             #[cfg(not(target_family = "wasm"))]
             "--policy" if policy_file.is_none() => {
                 let Some(file) = args.next() else {
@@ -162,11 +209,36 @@ fn main() -> ExitCode {
         }
     }
     if policy_file.is_some()
-        && (positional.first().is_none_or(|c| c != "run")
+        && (positional
+            .first()
+            .is_none_or(|c| c != "run" && c != "profile")
             || !matches!(target.as_deref(), None | Some("interpreter")))
     {
         return usage();
     }
+    #[cfg(not(target_family = "wasm"))]
+    let project_only = {
+        let flags = opts.offline || opts.locked || opts.registry.is_some();
+        if flags
+            && !matches!(
+                positional.first().map(String::as_str),
+                Some("check" | "run" | "test" | "build" | "prove" | "profile" | "sbom")
+            )
+            && !(matches!(
+                positional.first().map(String::as_str),
+                Some("lock" | "publish")
+            ) && !opts.locked
+                && !opts.offline)
+        {
+            return usage();
+        }
+        if opts.registry.is_none() && !opts.offline {
+            opts.registry = env::var_os("SHIKI_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        }
+        flags
+    };
     if verified {
         if positional.first().is_none_or(|c| c != "check") {
             return usage();
@@ -219,6 +291,12 @@ fn main() -> ExitCode {
     let args = positional.iter().map(String::as_str).collect::<Vec<_>>();
     #[cfg(not(target_family = "wasm"))]
     {
+        if let ["abi", rest @ ..] = args.as_slice() {
+            return match backend::abi(rest) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(d) => report("abi", "", d, json),
+            };
+        }
         let action = match args.as_slice() {
             ["new", dir] | ["new", dir, "--lib"] if !dir.starts_with('-') => {
                 Some(package::scaffold(Path::new(dir), false, args.len() == 3))
@@ -230,9 +308,20 @@ fn main() -> ExitCode {
                 Some(package::scaffold(Path::new(dir), true, args.len() == 3))
             }
             ["add", alias, "--path", dir] if !dir.starts_with('-') => {
-                Some(package::edit(alias, Some(Path::new(dir))))
+                Some(package::edit(alias, Some(Path::new(dir)), None))
             }
-            ["remove", alias] => Some(package::edit(alias, None)),
+            ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req))),
+            ["remove", alias] => Some(package::edit(alias, None, None)),
+            [cmd @ ("publish" | "lock" | "sbom"), rest @ ..]
+                if rest.len() <= 1 && !rest.iter().any(|s| s.starts_with('-')) =>
+            {
+                let dir = rest.first().map(Path::new);
+                Some(if *cmd == "publish" {
+                    package::publish(dir, &opts)
+                } else {
+                    package::resolve(dir, &opts, cmd).map(|_| ())
+                })
+            }
             _ => None,
         };
         if let Some(result) = action {
@@ -243,17 +332,25 @@ fn main() -> ExitCode {
         }
     }
     let [
-        cmd @ ("check" | "run" | "test" | "build" | "prove"),
+        cmd @ ("check" | "run" | "test" | "build" | "prove" | "profile"),
         rest @ ..,
     ] = args.as_slice()
     else {
         return usage();
     };
+    #[cfg(target_family = "wasm")]
+    if *cmd == "profile" {
+        return usage();
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if project_only && rest.first().is_some_and(|file| !Path::new(file).is_dir()) {
+        return usage();
+    }
     let project = match rest {
         [file] if !file.starts_with('-') && !Path::new(file).is_dir() => Project::file(file),
         #[cfg(not(target_family = "wasm"))]
         [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
-            match package::open(rest.first().map(Path::new)) {
+            match package::resolve(rest.first().map(Path::new), &opts, cmd) {
                 Ok(project) => project,
                 Err(e) => return package_error(e, json),
             }
@@ -327,6 +424,8 @@ fn execute(
     output: Option<&str>,
     (timeout, policy_file): (u32, Option<&str>),
 ) -> Fallible<ExitCode> {
+    #[cfg(not(target_family = "wasm"))]
+    let start = std::time::Instant::now();
     let source = fs::read_to_string(&project.entry)
         .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
     let result = shiki_syntax::load_package(
@@ -334,7 +433,7 @@ fn execute(
         |from, name| project.resolve(from, name),
         |package, module, id| {
             let path = project.module_file(package, module);
-            let content = fs::read_to_string(&path)?;
+            let content = project.read_module(package, module, || fs::read_to_string(&path))?;
             debug_assert_eq!(id, sources.len());
             sources.push((path.display().to_string(), content.clone()));
             Ok(content)
@@ -342,7 +441,11 @@ fn execute(
     );
     sources[0].1 = source;
     let program = result?;
+    #[cfg(not(target_family = "wasm"))]
+    let loaded = std::time::Instant::now();
     let checked = shiki_interpreter::check(&program)?;
+    #[cfg(not(target_family = "wasm"))]
+    let checked_at = std::time::Instant::now();
     if cmd == "prove" {
         #[cfg(not(target_family = "wasm"))]
         return Ok(if prove::run(&program, &checked, timeout, json) {
@@ -382,6 +485,7 @@ fn execute(
             target.unwrap_or("wasm"),
             output,
             &project.entry,
+            json,
         )
         .map(|_| ExitCode::SUCCESS);
         #[cfg(target_family = "wasm")]
@@ -395,7 +499,7 @@ fn execute(
         }
     }
     match cmd {
-        "run" => {
+        "run" | "profile" => {
             #[cfg(not(target_family = "wasm"))]
             let policy = match policy_file {
                 Some(p) => shiki_interpreter::Policy::load(p)
@@ -407,6 +511,29 @@ fn execute(
                 let _ = policy_file;
                 shiki_interpreter::Policy::default()
             };
+            #[cfg(not(target_family = "wasm"))]
+            if cmd == "profile" {
+                let mut output = ByteCount::default();
+                let began = std::time::Instant::now();
+                let stats = checked.profile(&mut output, &policy)?;
+                let run_ns = began.elapsed().as_nanos();
+                let functions = stats
+                    .iter()
+                    .map(|(span, stat)| {
+                        json!({
+                            "name":stat.name,"file":sources[span.file].0,"startByte":span.start,
+                            "calls":stat.calls,"inclusiveNs":stat.inclusive.as_nanos()
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                println!(
+                    "{}",
+                    json!({"schemaVersion":1,"backend":"interpreter",
+                    "loadNs":(loaded-start).as_nanos(),"checkNs":(checked_at-loaded).as_nanos(),
+                    "runNs":run_ns,"stdoutBytes":output.0,"functions":functions})
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             checked.run_with(&mut io::stdout().lock(), &policy)?;
         }
         "test" => {
@@ -420,6 +547,20 @@ fn execute(
         _ => {}
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct ByteCount(u64);
+#[cfg(not(target_family = "wasm"))]
+impl io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]

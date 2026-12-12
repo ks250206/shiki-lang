@@ -1,0 +1,6 @@
+fn step(x: Int) -> Int { x + 1 }
+fn main() effects { Console } {
+  let mut x = 0
+  while x < 300000 { x = step(x) }
+  println(x)
+}

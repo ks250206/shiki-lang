@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.8.0-dev",
+  "version": "0.9.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
@@ -18,9 +18,10 @@
     ["Traits", "partial", "Struct and enum methods, explicit impls, one trait bound per type parameter"],
     ["Playground", "partial", "In-browser formatting, check and run using the interpreter compiled to WebAssembly"],
     ["Map and Set", "partial", "Value updates, lookup and iteration with Int, Bool, Char or String keys"],
-    ["Packages", "partial", "Native CLI new, init, add and remove, shiki.toml and local path dependencies"],
+    ["Packages", "partial", "Native CLI scaffolding, path and directory registry dependencies, SemVer, locked/offline and CycloneDX SBOM"],
+    ["Profiling", "partial", "Interpreter load, check, run and per-function inclusive time and calls"],
     ["User-defined generic data types", "planned", ""],
-    ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3"],
+    ["Backends", "partial", "rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records"],
     ["Science", "partial", "F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
     ["Proof kernel", "partial", "Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure"],
     ["Model checking", "partial", "Finite reachability and deadlock checks with shortest counterexamples"],

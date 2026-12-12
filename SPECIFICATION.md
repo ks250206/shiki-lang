@@ -667,7 +667,9 @@ Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を
 
 ## 12. パッケージと配布
 
-v0.2 開発版のネイティブ CLI は `shiki new`、`init`、`add <alias> --path <directory>`、`remove <alias>` とパッケージ単位の `check`、`run`、`test` を提供する。マニフェストの `[dependencies]` で `numbers = { path = "../numbers" }` のようにローカルパスを記述する。`import numbers` は依存先の `src/lib.shiki` を指す。各パッケージは自分の `src` と直接依存だけから import を解決する。下記のレジストリ等を含む設計は将来の目標である。
+v0.2 開発版のネイティブ CLI は `shiki new`、`init`、`add <alias> --path <directory>`、`remove <alias>` とパッケージ単位の `check`、`run`、`test` を提供する。マニフェストの `[dependencies]` で `numbers = { path = "../numbers" }` のようにローカルパスを記述する。`import numbers` は依存先の `src/lib.shiki` を指す。各パッケージは自分の `src` と直接依存だけから import を解決する。
+
+v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。以下は将来の拡張を含む設計案である。
 
 Semantic Versioning、workspace、依存解決、lockfile、再現可能ビルド、内容 hash、署名・provenance を設計に含める。source package を基本にし、prebuilt native/Wasm artifact は target・ABI・compiler version・features を記録。registry は namespaced package name（owner/name を候補）。依存は registry/git/path、git は commit pin。build script/macro は既定無権限で実行し、外部 IO を要求する場合は manifest で宣言して明示承認。依存パッケージが要求する effect と capability の一覧を表示し、lock 更新で権限が増える場合は警告。
 
@@ -711,6 +713,8 @@ process = []
 safe code で未定義動作・データ競合を許さない。unsafe/extern、axiom/assume、solver-trusted、ホスト API を明示的 TCB（trusted computing base）として報告。証明結果には検証範囲、前提、未検証依存、timeout、コンパイラ・solver の版を付与。プロファイル間のセマンティクス差は文書化。AI を信頼境界に置かない。暗号、外部プロセス、DB、ネットワークには既存の安全な実装を優先し、input validation・TLS 検証・timeouts・least privilege・sandbox を実装。診断とログは機密データを除外できる。
 
 ### 13.3 CI・性能
+
+v0.9 開発版の `profile` は読み込み・検査・実行時間、関数ごとの呼び出し回数と呼び出し先を含む所要時間を測る。ABI 3 を維持し、`build --format json` の記録と成果物を `abi` で照合できる。ロック形式、信頼の前提、バックエンドの適合性と安定版に向けた課題は [v0.9 公開仕様レビュー](specification/0012-distribution.md) にまとめた。
 
 Rust fmt/clippy/test、適合性、compile-fail、wasm validation、backend matrix を各 PR で検査。Lean 4 formal 部分は lake build を独立ジョブ。依存 audit、license/SBOM、fuzz regression、再現可能ビルドを順次追加。ベンチマークは compiler latency、incremental check、runtime、allocation/GC pause、Wasm size、tensor throughput、solver time を計測。性能目標は測定後に baseline と閾値を設定し、未測定の Rust/Julia/Python 比較値を保証しない。
 

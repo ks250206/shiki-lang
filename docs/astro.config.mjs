@@ -26,6 +26,7 @@ export default defineConfig({
         {label: '非同期処理と入出力', items: ['guide/async']},
         {label: '科学計算', items: ['guide/science']},
         {label: '次期版', items: ['next/functions', 'next/arrays', 'next/collections', 'next/modules', 'next/traits', 'next/packages']},
+        {label: '配布と性能', items: ['guide/distribution', 'guide/profile']},
         {label: 'リファレンス', items: ['reference/syntax', 'reference/cli']},
       ],
     }),

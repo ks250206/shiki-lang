@@ -19,10 +19,12 @@ mod science;
 mod value;
 pub use eval::Session;
 #[cfg(not(target_family = "wasm"))]
-pub use eval::{Cell, Notebook};
+pub use eval::{Cell, FunctionStats, Notebook};
 
 #[cfg(not(target_family = "wasm"))]
 mod backend;
+
+pub const ABI_VERSION: u32 = 3;
 
 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
 pub mod gpu;
