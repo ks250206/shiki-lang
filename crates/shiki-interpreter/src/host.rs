@@ -149,7 +149,8 @@ impl Policy {
                 writeln!(std::io::stderr().lock(), "{}", text(&a[0]))?;
                 return Ok(Value::Lit(Literal::Unit));
             }
-            "Fs.read_text" | "Fs.write_text" | "Fs.create_dir" | "Fs.list" => {
+            "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
+            | "Fs.create_dir" | "Fs.list" => {
                 return self.files.call(name, a);
             }
             "Sql.query_int" => {

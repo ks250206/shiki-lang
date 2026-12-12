@@ -218,3 +218,58 @@ fn standalone_lowering_and_effect_checks_are_explicit() {
     .unwrap();
     assert_eq!(check(&program).err().unwrap().code, "SHK-E001");
 }
+
+#[test]
+fn raster_validates_shape_and_applies_zero_padded_convolution() {
+    verify(
+        r#"
+import std.image as img
+fn run() -> Result[Bool,String] {
+  assert img.rgb(65536,65536,[]).is_err()
+  assert img.rgb(1,1,[0,0]).is_err()
+  assert img.rgb(1,1,[0,0,0,0]).is_err()
+  assert img.rgb(1,1,[0,-1,0]).is_err()
+  assert img.decode([0,1,2]).is_err()
+  let source = img.rgb(2,1,[10,20,30,40,50,60])?
+  let shift = img.convolve(source,[0.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0])?
+  assert shift.pixels == [0,0,0,10,20,30]
+  let gain = img.convolve(source,[0.0,0.0,0.0,0.0,10.0,0.0,0.0,0.0,0.0])?
+  assert gain.pixels == [100,200,255,255,255,255]
+  assert img.convolve(source,[1.0]).is_err()
+  assert img.convolve(source,[0.0,0.0,0.0,0.0,1.0e308,0.0,0.0,0.0,0.0]).is_err()
+  assert img.crop(source,1,0,2,1).is_err()
+  assert img.crop(source,-1,0,1,1).is_err()
+  assert img.resize(source,257,256).is_err()
+  assert img.normalized(source,2,1).is_err()
+  let kernel = [0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0]
+  assert kernel.grad(fn(p: Array[F64]) { let ignored = img.convolve(source,p); p[0] }).is_err()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn png_transparency_and_pixel_budgets_are_checked_on_decode() {
+    use image::{ImageFormat, RgbaImage};
+    let png = |w, h| {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        RgbaImage::new(w, h)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    };
+    verify(&format!(
+        r#"
+import std.image as img
+fn main() {{
+  let transparent = img.decode({:?})
+  assert transparent == img.rgb(1,1,[255,255,255])
+  assert img.decode({:?}).is_err()
+}}
+"#,
+        png(1, 1),
+        png(257, 256)
+    ));
+}

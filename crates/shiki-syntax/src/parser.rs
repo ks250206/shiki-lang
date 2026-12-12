@@ -1226,6 +1226,7 @@ impl<'a> Parser<'a> {
                         | "Fs"
                         | "Clock"
                         | "Calendar"
+                        | "Raster"
                         | "C"
                         | "Wit"
                         | "Ai"

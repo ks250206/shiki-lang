@@ -27,7 +27,8 @@ SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.sh
            "examples/classification.shiki",
            "examples/formats.shiki",
            "examples/daylight.shiki", "examples/clock.shiki",
-           "examples/localization.shiki")
+           "examples/localization.shiki",
+           "examples/images.shiki", "examples/thumbnail.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -177,6 +178,8 @@ def smoke(work, version, target):
             "wrong daylight output")
     require(cli("run", "examples/localization.shiki") == "Ok(2024\u5e7402\u670829\u65e5 12:00:00+09:00  2\u4ef6  1,234.50 V)\nOk(02/29/2024 12:00:00+09:00  2 readings  1,234.50 V)\n",
             "wrong localization output")
+    require(cli("run", "examples/images.shiki") == "Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n",
+            "wrong images output")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

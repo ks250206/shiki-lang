@@ -1,5 +1,6 @@
 //! Pure library operations backed by dependencies in the interpreter (including WASI).
 //! A standalone program cannot silently rely on imports from the developer machine.
+pub(crate) mod raster;
 use crate::{codec::Shape, types::Ty, value::Value as V};
 use jiff::{
     Timestamp,
@@ -123,7 +124,7 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Calendar.parse" => (vec![Str], Int),
         "Calendar.format" => (vec![Int, Str], Str),
         "Calendar.resolve" => (vec![Str, Str], Ty::Array(Box::new(Int))),
-        _ => return None,
+        _ => return raster::signature(name),
     })
 }
 
@@ -240,6 +241,9 @@ fn calendar(name: &str, a: &[V], span: Span) -> Data<V> {
 }
 
 pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
+    if name.starts_with("Raster.") {
+        return Some(result(raster::run(name, args), span));
+    }
     if name.starts_with("Calendar.") {
         return Some(result(calendar(name, args, span), span));
     }

@@ -1,0 +1,24 @@
+import std.image as img
+
+fn process() -> Result[Array[F64], String] {
+  let rgb = img.rgb(2, 2, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])?
+  let png = img.png(rgb)?
+  let restored = img.decode(png)?
+  assert rgb == restored
+  let photo = img.decode(img.jpeg(rgb)?)?
+  assert photo.width == 2 && photo.height == 2
+  let mono = img.gray(restored)?
+  let top = img.crop(mono, 0, 0, 2, 1)?
+  assert top.pixels == [54, 54, 54, 182, 182, 182]
+  let box = img.resize(restored, 1, 1)?
+  assert box.width == 1
+  let kernel = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+  let filtered = img.convolve(restored, kernel)?
+  let data = img.normalized(filtered, 2, 2)?
+  let tensor = Tensor[F32, 2, 2, 3](data)
+  Ok(tensor.data())
+}
+
+fn main() effects { Console } {
+  println(process())
+}

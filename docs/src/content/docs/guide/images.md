@@ -1,0 +1,65 @@
+---
+title: 画像をテンソルに変換する
+description: PNG と JPEG のバイト列、画素、座標を区別しながら画像を加工し、学習用に正規化します。
+---
+
+[Playground で実行](../../playground/?example=images)するか、`shiki run examples/images.shiki` を実行します。2 行 2 列の画像に、左上から赤、緑、青、白を置きます。1 画素は RGB の 3 個の整数で、それぞれ 0〜255 です。
+
+```shiki
+import std.image as img
+
+fn process() -> Result[Array[F64], String] {
+  let rgb = img.rgb(2, 2, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])?
+  let png = img.png(rgb)?
+  let restored = img.decode(png)?
+  assert rgb == restored
+  let photo = img.decode(img.jpeg(rgb)?)?
+  assert photo.width == 2 && photo.height == 2
+  let mono = img.gray(restored)?
+  let top = img.crop(mono, 0, 0, 2, 1)?
+  assert top.pixels == [54, 54, 54, 182, 182, 182]
+  let box = img.resize(restored, 1, 1)?
+  assert box.width == 1
+  let kernel = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+  let filtered = img.convolve(restored, kernel)?
+  let data = img.normalized(filtered, 2, 2)?
+  let tensor = Tensor[F32, 2, 2, 3](data)
+  Ok(tensor.data())
+}
+
+fn main() effects { Console } {
+  println(process())
+}
+```
+
+```text title="実行結果"
+Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])
+```
+
+PNG は全画素の一致、不可逆圧縮の JPEG は寸法を確認しています。画像は符号化された sRGB として扱い、透明な部分は白に合成します。ICC プロファイルの変換と EXIF の向き補正は行いません。
+
+## 座標、色、形状
+
+- `crop(image, x, y, width, height)` の原点は左上です。画像からはみ出すと `Err` です。`resize` は最近傍を選びます。
+- `gray` は 0.2126 R + 0.7152 G + 0.0722 B を丸めて RGB に入れます。例では赤が 54、緑が 182 です。
+- `convolve` は 3 行 3 列のカーネルを縦横に反転して適用し、画像の外側を 0 とします。結果は四捨五入して 0〜255 に制限します。例の中央だけが 1 のカーネルは元の色を保ちます。
+- `normalized` は**高さ、幅**を検査してから、値を 255 で割ります。テンソルは高さ、幅、チャンネルの順です。[学習](../neural/) に渡す前の処理に使います。
+
+## ファイルを読む
+
+CLI では入力を `photos` に置き、書き込み先を分けます。
+
+```sh
+mkdir thumbnails
+echo '{"read_root":"photos","create_root":"thumbnails"}' > images-policy.json
+./shiki run examples/thumbnail.shiki --policy images-policy.json -- sample.jpg small.png
+```
+
+`Fs.read_bytes` と `Fs.write_bytes` は Async と FileSystem を要求します。保存するのは 32 × 32 のグレースケール PNG です。既存ファイルは上書きしません。
+
+| 実行環境 | 画素数の上限 | バイト列の上限 |
+| --- | ---: | ---: |
+| CLI インタプリタ | 65,536 | 512 KiB |
+| Playground | 4,096 | 64 KiB |
+
+各辺は 1〜4096 です。Playground ではメモリ上の画像で試せます。単体 native・Wasm の生成は未対応です。

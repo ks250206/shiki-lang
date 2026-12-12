@@ -511,6 +511,8 @@ impl Checker<'_> {
             "WebSocket.exchange" => ("Network", vec![Str, Str, Str], Str),
             "Rpc.call_int" => ("Network", vec![Str, Str, ints()], Int),
             "Sql.query_int" => ("Database", vec![Str, ints()], Int),
+            "Fs.read_bytes" => ("FileSystem", vec![Str], ints()),
+            "Fs.write_bytes" => ("FileSystem", vec![Str, ints()], Ty::Unit),
             "Fs.read_text" => ("FileSystem", vec![Str], Str),
             "Fs.write_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
