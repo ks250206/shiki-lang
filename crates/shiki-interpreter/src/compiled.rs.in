@@ -1,0 +1,96 @@
+// This small runtime is linked into AOT programs, with no parser or evaluator.
+use operations::Operations;
+use std::{collections::HashMap, rc::Rc};
+use value::Value as V;
+const UNIT: V = V::Lit(Literal::Unit);
+type Captures = HashMap<String, V>;
+pub struct Closure(fn(&Captures, Vec<V>, usize) -> V);
+enum Flow {
+    Return(V),
+    Trap(Diagnostic),
+}
+impl From<Diagnostic> for Flow {
+    fn from(d: Diagnostic) -> Flow {
+        Flow::Trap(d)
+    }
+}
+fn fail(d: Diagnostic) -> ! {
+    eprintln!(
+        "{}:{}:{}: error[{}]: {}",
+        d.span.file, d.span.start, d.span.end, d.code, d.message
+    );
+    std::process::exit(1)
+}
+fn must<T>(r: Fallible<T>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(d) => fail(d),
+    }
+}
+fn finish(r: Result<V, Flow>) -> V {
+    match r {
+        Ok(v) | Err(Flow::Return(v)) => v,
+        Err(Flow::Trap(d)) => fail(d),
+    }
+}
+fn guard(v: V, code: &'static str, msg: &str, s: Span) {
+    if !v.truth() {
+        fail(Diagnostic::new(code, s, msg));
+    }
+}
+fn enter(d: usize, s: Span) {
+    if d >= 512 {
+        fail(Diagnostic::new("SHK-R005", s, "call depth limit exceeded"));
+    }
+}
+fn field(v: V, k: &str) -> V {
+    let V::Record(_, map, _) = v else {
+        unreachable!()
+    };
+    map[k].clone()
+}
+fn update(v: &mut V, i: i64, x: V, s: Span) {
+    must(v.at(i, s));
+    let V::Array(xs, depth) = v else {
+        unreachable!()
+    };
+    Rc::make_mut(xs)[i as usize] = x;
+    *depth = must(V::depth(xs.iter(), s));
+}
+fn variant(v: &V, n: &str) -> bool {
+    matches!(v,V::Variant(t,_,_) if t==n)
+}
+fn part(v: &V, i: usize) -> &V {
+    let V::Variant(_, xs, _) = v else {
+        unreachable!()
+    };
+    &xs[i]
+}
+fn echo(a: Vec<V>, newline: bool) -> V {
+    use std::io::Write;
+    if let Err(e) = write!(
+        std::io::stdout().lock(),
+        "{}{}",
+        a[0],
+        if newline { "\n" } else { "" }
+    ) {
+        fail(Diagnostic::new("SHK-R006", Span::default(), e.to_string()));
+    }
+    UNIT
+}
+fn make_closure(c: Captures, f: Closure, s: Span) -> V {
+    let dep = must(V::depth(c.values(), s));
+    V::Closure(Rc::new(f), Rc::new(c), dep)
+}
+struct Engine(usize);
+impl Operations for Engine {
+    type Error = Flow;
+    fn apply(&mut self, f: &V, args: Vec<V>, s: Span) -> Result<V, Flow> {
+        enter(self.0 + 1, s);
+        Ok(match f {
+            V::NamedFn(name) => dispatch(name, args, self.0 + 1),
+            V::Closure(f, c, _) => (f.0)(c, args, self.0 + 1),
+            _ => unreachable!(),
+        })
+    }
+}

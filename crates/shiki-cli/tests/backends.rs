@@ -1,0 +1,92 @@
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn rejects_unavailable_target_before_invoking_a_toolchain() {
+    let out = cli(&[
+        "build",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/hello.shiki"),
+        "--target",
+        "bogus",
+        "--format",
+        "json",
+    ]);
+    assert!(!out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stderr).unwrap()["code"],
+        "SHK-B001"
+    );
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn differential_execution() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempdir().unwrap();
+    let fixture = dir.path().join("trap.shiki");
+    fs::write(
+        &fixture,
+        "fn main() effects { Console } { println(1); println(Int.MAX+1) }",
+    )
+    .unwrap();
+    let mut cases: Vec<_> = fs::read_dir(root.join("tests/conformance"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|f| f.extension().is_some_and(|e| e == "shiki"))
+        .collect();
+    assert!(!cases.is_empty());
+    cases.push(root.join("examples/modules/main.shiki"));
+    cases.push(root.join("examples/traits.shiki"));
+    cases.push(root.join("examples/collections.shiki"));
+    cases.push(fixture.clone());
+    for path in &cases {
+        let file = path.to_str().unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        assert_eq!(reference.status.success(), *path != fixture);
+        for target in ["native", "wasm"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {file}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {file}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&reference.stderr),
+                "{target} {file}"
+            );
+        }
+    }
+    for target in ["wasm", "native", "mir"] {
+        let output = dir.path().join(target);
+        let r = cli(&[
+            "build",
+            cases[0].to_str().unwrap(),
+            "--target",
+            target,
+            "-o",
+            output.to_str().unwrap(),
+        ]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let data = fs::read(&output).unwrap();
+        match target {
+            "wasm" => assert!(data.starts_with(b"\0asm")),
+            "native" => assert!(Command::new(output).output().unwrap().status.success()),
+            _ => assert!(String::from_utf8(data).unwrap().contains("fn dispatch(")),
+        }
+    }
+}

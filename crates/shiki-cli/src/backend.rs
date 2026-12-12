@@ -1,0 +1,131 @@
+use shiki_interpreter::Checked;
+use shiki_syntax::{Diagnostic, Fallible, Span};
+use std::{fs, path::Path, process::Command};
+
+fn err(msg: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("SHK-B002", Span::default(), msg)
+}
+fn io(e: std::io::Error) -> Diagnostic {
+    err(e.to_string())
+}
+
+// Guest stdout is streamed separately. Decode only the runtime error envelope.
+fn runtime_error(stderr: &str) -> Option<Diagnostic> {
+    let (position, rest) = stderr.trim().split_once(": error[")?;
+    let (code, msg) = rest.split_once("]: ")?;
+    let code = [
+        "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
+    ]
+    .into_iter()
+    .find(|x| *x == code)?;
+    let mut fields = position.split(':');
+    let span = Span {
+        file: fields.next()?.parse().ok()?,
+        start: fields.next()?.parse().ok()?,
+        end: fields.next()?.parse().ok()?,
+    };
+    Some(Diagnostic::new(code, span, msg))
+}
+
+const RUNNER: &str = r#"
+const {readFileSync}=require('node:fs');
+const {WASI}=require('node:wasi');
+const bytes=readFileSync(process.argv[1]);
+if(!WebAssembly.validate(bytes)) throw Error("invalid WebAssembly");
+const moduleWasm = new WebAssembly.Module(bytes);
+if(process.argv[2]==='run'){
+ const wasi=new WASI({version:'preview1',args:['shiki'],env:{},preopens:{},returnOnExit:true});
+ const instance=new WebAssembly.Instance(moduleWasm,{wasi_snapshot_preview1:wasi.wasiImport});
+ if(instance.exports.shiki_abi_version()!==3)throw Error('unsupported Shiki ABI');
+ process.exitCode=wasi.start(instance);
+}
+"#;
+pub fn compile(
+    checked: &Checked<'_>,
+    run: bool,
+    target: &str,
+    output: Option<&str>,
+    input: &Path,
+) -> Fallible<()> {
+    let suffix = match target {
+        "native" => std::env::consts::EXE_EXTENSION,
+        "wasm" => "wasm",
+        "mir" if !run => "mir",
+        _ => {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                format!("unsupported target '{target}' for this command"),
+            ));
+        }
+    };
+    let dir = tempfile::tempdir().map_err(io)?;
+    let source = dir.path().join("program.rs");
+    let binary = dir.path().join("program").with_extension(suffix);
+    fs::write(&source, checked.lower()?).map_err(io)?;
+    let mut rustc = Command::new("rustc");
+    rustc.args([
+        "--edition=2024",
+        "-Cpanic=abort",
+        "-Cdebuginfo=0",
+        "-Cstrip=symbols",
+    ]);
+    if target == "wasm" {
+        rustc.args(["--target=wasm32-wasip1", "-Clink-arg=-zstack-size=16777216"]);
+    }
+    if target == "mir" {
+        rustc.arg("--emit=mir");
+    }
+    let result = rustc
+        .arg(source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .map_err(|e| err(format!("rustc unavailable: {e}")))?;
+    if !result.status.success() {
+        return Err(err(format!(
+            "rustc failed for {target}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    if run || target == "wasm" {
+        let mut runner = if target == "wasm" {
+            let mut node = Command::new("node");
+            node.args(["--no-warnings", "--input-type=commonjs", "-e", RUNNER])
+                .arg(&binary)
+                .arg(if run { "run" } else { "validate" });
+            node
+        } else {
+            Command::new(&binary)
+        };
+        let output = runner
+            .stdout(std::process::Stdio::inherit())
+            .output()
+            .map_err(|e| err(format!("cannot start {target} runner: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(runtime_error(&stderr).unwrap_or_else(|| {
+                err(format!(
+                    "{target} execution or validation failed ({}): {stderr}",
+                    output.status
+                ))
+            }));
+        }
+    }
+    if !run {
+        let path = output.map_or_else(|| input.with_extension(suffix), Into::into);
+        if path == input || path.extension().is_some_and(|ext| ext == "shiki") || path.is_symlink()
+        {
+            return Err(err("refusing to overwrite source or symlink"));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let tmp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
+        fs::copy(&binary, tmp.path()).map_err(io)?;
+        tmp.persist(&path).map_err(|e| io(e.error))?;
+        println!("{}", path.display());
+    }
+    Ok(())
+}
