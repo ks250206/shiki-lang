@@ -1,22 +1,25 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::{codec::Shape, value::Value};
 mod ai;
+mod c;
 mod database;
 mod files;
 mod gc;
 mod network;
+mod process;
 mod structured;
 mod sync;
+pub(crate) use sync::Cell;
 mod web;
 mod webrtc;
 mod websocket;
+pub(crate) mod wit;
 use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -34,6 +37,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Policy {
     read_root: Option<PathBuf>,
     create_root: Option<PathBuf>,
+    modify_root: Option<PathBuf>,
     #[serde(skip)]
     files: Files,
     #[serde(skip)]
@@ -52,6 +56,7 @@ pub struct Policy {
     webrtc: Vec<[SocketAddr; 2]>,
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
+    http_clients: network::HttpClients,
     tls: Vec<network::Endpoint>,
     tls_listen: Vec<network::Identity>,
     ai: Option<Ai>,
@@ -60,17 +65,46 @@ pub struct Policy {
     ai_stream: Option<ai::Streaming>,
     ai_tools: Option<ai::Tools>,
     processes: Vec<Vec<String>>,
+    spawns: Vec<process::Grant>,
+    timeout_ms: Bound<10_000, 600_000>,
+    receive_limit: Bound<LIMIT, 524_288>,
     sqlite: bool,
     database: Option<database::Database>,
     c_abs: bool,
+    c_functions: std::collections::BTreeMap<String, c::Grant>,
     wit: Option<PathBuf>,
+    wit_modules: std::collections::BTreeMap<String, wit::Grant>,
+}
+
+// Validate both Policy::load and direct serde deserialization, before
+// converting to a duration or allocating a buffer.
+#[derive(Deserialize)]
+#[serde(try_from = "usize")]
+struct Bound<const DEFAULT: usize, const MAX: usize>(usize);
+
+impl<const D: usize, const M: usize> Default for Bound<D, M> {
+    fn default() -> Self {
+        Self(D)
+    }
+}
+impl<const D: usize, const M: usize> TryFrom<usize> for Bound<D, M> {
+    type Error = String;
+    fn try_from(n: usize) -> std::result::Result<Self, String> {
+        if (1..=M).contains(&n) {
+            Ok(Self(n))
+        } else {
+            Err(format!("expected a limit in 1..={M}"))
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
+    pub host_timeout: Option<Duration>,
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
     pub ready: Arc<tokio::sync::Notify>,
+    pub storage: Arc<std::sync::Mutex<sync::Graph>>,
     pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,
     pub deadlines: Vec<Deadline>,
     pub cleaning: Option<Cleanup>,
@@ -132,7 +166,8 @@ impl Control {
         })
     }
     async fn interrupt(&self) {
-        let limit = tokio::time::Instant::now() + Duration::from_secs(10);
+        let limit =
+            tokio::time::Instant::now() + self.host_timeout.unwrap_or(Duration::from_secs(10));
         while !self.cancelled() && tokio::time::Instant::now() < limit {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
@@ -171,6 +206,12 @@ impl Policy {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let mut policy: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let base = Path::new(path).parent().unwrap_or(Path::new("."));
+        for grant in policy.c_functions.values_mut() {
+            grant.resolve(base).map_err(|e| e.to_string())?;
+        }
+        for grant in policy.wit_modules.values_mut() {
+            grant.resolve(base);
+        }
         if let Some(db) = &mut policy.database {
             db.resolve(base).map_err(|e| e.to_string())?;
         }
@@ -181,6 +222,7 @@ impl Policy {
             base,
             policy.read_root.as_deref(),
             policy.create_root.as_deref(),
+            policy.modify_root.as_deref(),
         )
         .map_err(|e| e.to_string())?;
         Ok(policy)
@@ -201,6 +243,10 @@ impl Policy {
         Ok(self)
     }
 
+    pub(crate) fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.0 as u64)
+    }
+
     pub(super) fn call(
         &self,
         ctrl: &Control,
@@ -208,6 +254,33 @@ impl Policy {
         args: &[Value],
         schema: Option<&Shape>,
     ) -> std::result::Result<Value, String> {
+        // Host I/O deadlines are independent from Task.sleep and explicit
+        // Task.timeout scopes. Cloned controls share cancellation signals.
+        let timed;
+        let ctrl = if matches!(
+            name.split_once('.').map(|p| p.0),
+            Some(
+                "Process"
+                    | "Http"
+                    | "Https"
+                    | "Http2"
+                    | "Http3"
+                    | "Tcp"
+                    | "WebSocket"
+                    | "Rpc"
+                    | "Dns"
+                    | "Ai"
+                    | "WebRtc"
+            )
+        ) {
+            timed = Control {
+                host_timeout: Some(self.timeout()),
+                ..ctrl.clone()
+            };
+            &timed
+        } else {
+            ctrl
+        };
         self.invoke(ctrl, name, args, schema)
             .map_err(|e| e.to_string())
     }
@@ -238,6 +311,33 @@ impl Policy {
                 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(Instant::now).elapsed();
                 return Ok(int(elapsed.as_nanos().try_into()?));
+            }
+            "Env.list" => {
+                if self.environment.is_empty() {
+                    return Err(denied());
+                }
+                let mut remaining = LIMIT;
+                let mut values = Vec::new();
+                // Never enumerate the process environment. Read only explicitly granted keys.
+                for key in self
+                    .environment
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    if key.is_empty() || key.contains(['=', '\0']) {
+                        return Err("invalid environment variable name".into());
+                    }
+                    let value = match std::env::var(key) {
+                        Ok(s) => s,
+                        Err(std::env::VarError::NotPresent) => continue,
+                        Err(_) => return Err("environment value is not UTF-8".into()),
+                    };
+                    remaining = remaining
+                        .checked_sub(key.len() + value.len())
+                        .ok_or("environment list exceeds 64 KiB")?;
+                    values.push(web::tuple(vec![string(key.clone()), string(value)])?);
+                }
+                return web::list(values);
             }
             "Env.get" => {
                 let key = text(&a[0]);
@@ -295,22 +395,25 @@ impl Policy {
                 return Ok(Value::Lit(Literal::Unit));
             }
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
-            | "Fs.create_dir" | "Fs.list" => {
+            | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
+            | "Fs.rename" | "Fs.append_text" => {
                 return self.files.call(name, a);
             }
-            "Sql.transaction" => {
+            "Sql.transaction" | "Sql.transaction_params" => {
                 return self.database.as_ref().ok_or_else(denied)?.run(
                     ctrl,
                     text(&a[0]),
-                    array(&a[1]),
+                    &a[1],
+                    name == "Sql.transaction_params",
                     schema.expect("checked transaction result"),
                 );
             }
-            "Sql.query_int" | "Sql.query" => {
+            "Sql.query_int" | "Sql.query" | "Sql.query_params" => {
                 if !self.sqlite {
                     return Err(denied());
                 }
-                return query(text(&a[0]), &ints(&a[1]), ctrl, schema);
+                let params = database::parameters(&a[1], name == "Sql.query_params")?;
+                return query(text(&a[0]), &params, ctrl, schema);
             }
             "C.abs" => {
                 if !self.c_abs {
@@ -325,6 +428,10 @@ impl Policy {
                 }
                 // SAFETY: C long long is i64 here. The one undefined input is rejected above.
                 return Ok(int(unsafe { llabs(n) }));
+            }
+            "Wit.call" | "Wit.call_unit" => {
+                let grant = self.wit_modules.get(text(&a[0])).ok_or_else(denied)?;
+                return grant.call(ctrl, name, a, schema);
             }
             "Wit.apply" => {
                 return apply(self.wit.as_deref().ok_or_else(denied)?, a[0].integer()).map(int);
@@ -344,19 +451,11 @@ impl Policy {
         a: &[Value],
         schema: Option<&Shape>,
     ) -> Result<Value> {
-        let denied = || -> Error { format!("permission denied: {name}").into() };
-        if name == "Process.run" {
-            let path = text(&a[0]);
-            let args = array(&a[1]).iter().map(text).collect::<Vec<_>>();
-            if !Path::new(path).is_absolute()
-                || !self
-                    .processes
-                    .iter()
-                    .any(|p| p.first().is_some_and(|x| x == path) && p[1..] == args)
-            {
-                return Err(denied());
-            }
-            return process(path, &args, ctrl).await.map(string);
+        if name.starts_with("Tcp.") && name != "Tcp.exchange" {
+            return self.tcp_op(ctrl, name, a).await;
+        }
+        if matches!(name, "Process.run" | "Process.spawn") {
+            return self.process(ctrl, name, a).await;
         }
         tokio::select! {
             biased;
@@ -372,10 +471,7 @@ impl Policy {
     }
     async fn exchange(&self, name: &str, a: &[Value], schema: Option<&Shape>) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
-        if matches!(
-            name,
-            "Https.get" | "Dns.resolve" | "Tcp.connect" | "Tcp.read" | "Tcp.write" | "Tcp.close"
-        ) {
+        if matches!(name, "Https.get" | "Dns.resolve") {
             return self.network_op(name, a).await;
         }
         if name == "Http3.request" {
@@ -400,11 +496,20 @@ impl Policy {
             if !ai.address.ip().is_loopback() || !self.network.contains(&ai.address) {
                 return Err(denied());
             }
-            return ai.generate(text(&a[0]), schema).await;
+            return ai.generate(text(&a[0]), schema, self.receive_limit.0).await;
         }
         let addr = text(&a[0]).parse::<SocketAddr>()?;
         if !self.network.contains(&addr) {
             return Err(denied());
+        }
+        if name == "Rpc.call_json" {
+            let Some(Shape::Tuple(pair)) = schema else {
+                unreachable!("checked RPC schema")
+            };
+            let body = structured::rpc_request(text(&a[1]), &pair[0], &a[2])?;
+            let stream = TcpStream::connect(addr).await?;
+            let reply = http(stream, addr, "/", Some(body), self.receive_limit.0).await?;
+            return structured::rpc(&reply, Some(&pair[1]));
         }
         let mut stream = TcpStream::connect(addr).await?;
         let s = text(&a[1]);
@@ -415,57 +520,46 @@ impl Policy {
             "Tcp.exchange" => {
                 stream.write_all(s.as_bytes()).await?;
                 stream.shutdown().await?;
-                read_text(stream).await.map(string)
+                read_text(stream, self.receive_limit.0).await.map(string)
             }
-            "Http.get" => http(stream, addr, s, None).await.map(string),
+            "Http.get" => http(stream, addr, s, None, self.receive_limit.0)
+                .await
+                .map(string),
             "Rpc.call_int" | "Rpc.call" => {
                 let body =
                     serde_json::json!({"jsonrpc":"2.0","method":s,"params":ints(&a[2]),"id":1});
-                let reply = http(stream, addr, "/", Some(body.to_string())).await?;
+                let reply = http(
+                    stream,
+                    addr,
+                    "/",
+                    Some(body.to_string()),
+                    self.receive_limit.0,
+                )
+                .await?;
                 structured::rpc(&reply, schema)
             }
-            "WebSocket.exchange" => websocket::exchange(stream, addr, s, text(&a[2])).await,
+            "WebSocket.exchange" => {
+                websocket::exchange(stream, addr, s, text(&a[2]), self.receive_limit.0).await
+            }
             _ => unreachable!("checked task"),
         }
     }
 }
 
-async fn read_text(reader: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
+async fn read_text(reader: impl tokio::io::AsyncRead + Unpin, limit: usize) -> Result<String> {
     let mut bytes = Vec::new();
     reader
-        .take(LIMIT as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() > LIMIT {
-        return Err("output exceeds 64 KiB".into());
+    if bytes.len() > limit {
+        return Err(if limit == LIMIT {
+            "output exceeds 64 KiB".into()
+        } else {
+            format!("output exceeds {limit} bytes").into()
+        });
     }
     Ok(String::from_utf8(bytes)?)
-}
-
-async fn process(path: &str, args: &[&str], ctrl: &Control) -> Result<String> {
-    let mut child = tokio::process::Command::new(path)
-        .args(args)
-        .env_clear()
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let stdout = child.stdout.take().ok_or("stdout unavailable")?;
-    let result = tokio::select! {
-        biased;
-        _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
-        v=async{
-            let output=read_text(stdout).await?;
-            if !child.wait().await?.success(){return Err("nonzero exit status".into())}
-            Ok(output)
-        }=>v
-    };
-    if result.is_err() {
-        let _ = child.start_kill();
-        child.wait().await?;
-    }
-    result
 }
 
 async fn http(
@@ -473,10 +567,11 @@ async fn http(
     addr: impl std::fmt::Display,
     path: &str,
     post: Option<String>,
+    limit: usize,
 ) -> Result<String> {
     use http_body_util::{BodyExt, Limited};
     let response = http_response(stream, addr, path, post, false).await?;
-    let bytes = Limited::new(response.into_body(), LIMIT)
+    let bytes = Limited::new(response.into_body(), limit)
         .collect()
         .await
         .map_err(|_| "invalid or oversized HTTP body")?
@@ -521,7 +616,12 @@ async fn http_response(
     Ok(response)
 }
 
-fn query(sql: &str, args: &[i64], control: &Control, schema: Option<&Shape>) -> Result<Value> {
+fn query(
+    sql: &str,
+    args: &[rusqlite::types::Value],
+    control: &Control,
+    schema: Option<&Shape>,
+) -> Result<Value> {
     use rusqlite::{
         Connection,
         hooks::{AuthAction, AuthContext, Authorization},
@@ -598,7 +698,7 @@ struct Ai {
     model: String,
 }
 impl Ai {
-    async fn generate(&self, prompt: &str, schema: Option<&Shape>) -> Result<Value> {
+    async fn generate(&self, prompt: &str, schema: Option<&Shape>, limit: usize) -> Result<Value> {
         // The provider is an explicitly configured local service. No environment keys,
         // project files or tools are forwarded. Untrusted replies are data only.
         let shape = schema.unwrap_or(&Shape::Int);
@@ -617,6 +717,7 @@ impl Ai {
             self.address,
             "/v1/chat/completions",
             Some(request.to_string()),
+            limit,
         )
         .await?;
         structured::ai(&response, shape)

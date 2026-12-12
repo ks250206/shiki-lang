@@ -3,7 +3,10 @@
 mod direct;
 use crate::{Checked, types::tag};
 use shiki_syntax::*;
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 fn local(n: &str) -> String {
     let mut s = String::from("v");
@@ -29,6 +32,8 @@ struct Lower<'a> {
     checked: &'a Checked<'a>,
     locals: HashSet<String>,
     mode: Mode,
+    imports: HashMap<&'a str, usize>,
+    pending: Vec<usize>,
     unsupported: Option<Diagnostic>,
 }
 
@@ -171,25 +176,28 @@ impl Checked<'_> {
             checked: self,
             locals: HashSet::new(),
             mode: Mode::Sync,
+            // Imported modules may also expose privileged async operations.
+            // Only queue helpers referenced by emitted code. Removing from
+            // imports when scheduled handles mutual recursion and repeats.
+            imports: self
+                .program
+                .functions
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.name.span.file != 0)
+                .map(|(i, f)| (f.name.text.as_str(), i))
+                .collect(),
+            pending: self
+                .program
+                .functions
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, f)| f.name.span.file == 0)
+                .map(|(i, _)| i)
+                .collect(),
             unsupported: None,
         };
-        for (i, f) in self.program.functions.iter().enumerate() {
-            if f.asynchronous {
-                writeln!(tasks, "{:?}=>Box::pin(f{i}(a,d)),", f.name.text).unwrap();
-            } else {
-                writeln!(funcs, "{:?}=>f{i}(a,d),", f.name.text).unwrap();
-            }
-            if f.generator {
-                writeln!(
-                    producers,
-                    "{:?}=>Box::pin(gen{i}(args,d,sink,s)),",
-                    f.name.text
-                )
-                .unwrap();
-                lower.producer(&mut out, i, f);
-            }
-            lower.function(&mut out, &format!("f{i}"), f);
-        }
         for e in &self.program.enums {
             for (v, _) in &e.variants {
                 writeln!(owners, "{:?}=>{:?},", v.text, e.name.text).unwrap();
@@ -206,6 +214,31 @@ impl Checked<'_> {
                 .unwrap();
                 lower.function(&mut out, &id, f);
             }
+        }
+        while let Some(i) = lower.pending.pop() {
+            let f = &self.program.functions[i];
+            if f.extern_c {
+                return Err(Diagnostic::new(
+                    "SHK-B001",
+                    f.name.span,
+                    "extern C requires the native interpreter",
+                ));
+            }
+            if f.asynchronous {
+                writeln!(tasks, "{:?}=>Box::pin(f{i}(a,d)),", f.name.text).unwrap();
+            } else {
+                writeln!(funcs, "{:?}=>f{i}(a,d),", f.name.text).unwrap();
+            }
+            if f.generator {
+                writeln!(
+                    producers,
+                    "{:?}=>Box::pin(gen{i}(args,d,sink,s)),",
+                    f.name.text
+                )
+                .unwrap();
+                lower.producer(&mut out, i, f);
+            }
+            lower.function(&mut out, &format!("f{i}"), f);
         }
         if let Some(error) = lower.unsupported {
             return Err(error);
@@ -351,6 +384,13 @@ impl Lower<'_> {
         .unwrap()
     }
 
+    fn reference(&mut self, name: &str) -> bool {
+        if let Some(index) = self.imports.remove(name) {
+            self.pending.push(index);
+        }
+        self.checked.globals.functions.contains_key(name)
+    }
+
     fn task(&mut self, e: &Expr) -> String {
         let span = e.span;
         if let ExprKind::Call(n, args) = &e.kind {
@@ -375,7 +415,16 @@ impl Lower<'_> {
                 "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
                     format!("portable::clock({name:?},{},{span:?})", self.args(args))
                 }
-                _ if self.checked.globals.functions.contains_key(name) => {
+                _ if self.locals.contains(name) => {
+                    // Async parameters hold checked, capture-free named functions.
+                    // Snapshot the binding before evaluating task arguments.
+                    format!(
+                        "{{let V::NamedFn(callback)={}.clone() else{{ unreachable!() }};task(&callback,{},d+1)}}",
+                        local(name),
+                        self.args(args)
+                    )
+                }
+                _ if self.reference(name) => {
                     format!("task({name:?},{},d+1)", self.args(args))
                 }
                 _ => {
@@ -514,7 +563,7 @@ impl Lower<'_> {
                 id if let Some(x) = self.checked.globals.fixed_limit(id) => {
                     lit(&Literal::Fixed(Box::new(x)))
                 }
-                id if self.checked.globals.functions.contains_key(id) => {
+                id if self.reference(id) => {
                     format!("V::NamedFn({id:?}.into())")
                 }
                 id => format!("V::variant({:?},vec![],{s:?})?", tag(id)),
@@ -547,7 +596,7 @@ impl Lower<'_> {
                     }
                     "Map.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" => "V::Set(Default::default())".into(),
-                    _ if self.checked.globals.functions.contains_key(id) => {
+                    _ if self.reference(id) => {
                         format!("call({id:?},{args},d+1)?")
                     }
                     _ => format!("V::variant({:?},{args},{s:?})?", tag(id)),

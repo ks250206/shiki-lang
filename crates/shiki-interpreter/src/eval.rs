@@ -250,6 +250,11 @@ impl Vm<'_> {
         if f.asynchronous {
             return crate::portable::block_on(self.invoke_async(f, args));
         }
+        #[cfg(not(target_family = "wasm"))]
+        if f.extern_c {
+            let signature = &self.globals.functions[&f.name.text];
+            return crate::host::outcome(self.policy.call_c(signature, &args), f.name.span);
+        }
         if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
             return Ok(v.clone());
         }

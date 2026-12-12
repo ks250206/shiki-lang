@@ -75,3 +75,36 @@ async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { 
 標準入力と各ファイルの内容は UTF-8、上限は各 4 MiB です。入出力の途中で失敗した場合、作成中のファイルが残ることがあります。
 
 パスは `/` 区切りで、絶対パスや `..` は使えません。`"in".join_path("a.txt")`、`"in/a.txt".parent()`、`"in/a.txt".file_name()` はそれぞれ `Some("in/a.txt")`、`Some("in")`、`Some("a.txt")` を返します。これらの文字列操作だけではディスクにアクセスしません。
+
+## 既存のファイルを変更する
+
+ネイティブ CLI の標準インタプリタで、作成済みのログに 1 行を追記してから名前を変更します。`read_root` で存在と情報を調べ、`modify_root` で変更を許可します。両方とも `host.json` からの相対パスです。`create_root` だけでは既存ファイルを変更できません。
+
+```json title="host.json"
+{"read_root":"work","modify_root":"work"}
+```
+
+```shiki title="rotate.shiki"
+async fn rotate() -> Result[Int, String] effects { Async, FileSystem } {
+  if !(await Fs.exists("today.txt"))? { return Err("missing log") }
+  (await Fs.append_text("today.txt", "done\n"))?
+  let info = (await Fs.metadata("today.txt"))?
+  (await Fs.rename("today.txt", "finished.txt"))?
+  Ok(info.size)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await rotate())
+}
+```
+
+```sh
+mkdir work
+printf 'start\n' > work/today.txt
+shiki run rotate.shiki --policy host.json
+cat work/finished.txt
+```
+
+`Ok(11)` は追記後のバイト数です。`Fs.metadata` が返す `FileMetadata` の `size` はバイト数、`modified_ms` は Unix エポックからのミリ秒、`kind` は `"file"`、`"directory"`、`"symlink"`、`"other"` のいずれかです。`Fs.exists` と `Fs.metadata` は末尾のシンボリックリンク自体を調べます。権限がないときの `Fs.exists` は `Err` になります。
+
+`Fs.append_text` は既存の通常ファイル専用です。追記前に合計 4 MiB 以内かを検査します。`Fs.rename` の両方のパスは同じ `modify_root` 内に限ります。OS によっては移動先の既存ファイルが置き換わるので、専用のディレクトリを使ってください。`(await Fs.remove("finished.txt"))?` で通常ファイルまたは空のディレクトリを 1 件削除できます。再帰削除は行いません。

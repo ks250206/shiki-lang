@@ -148,6 +148,8 @@ test('standard library search, public declarations and deep links', async t => {
     assert.match(await page.locator('#std-exact-BigInt-add').textContent(), /impl BigInt/)
     await input.fill('std.numeric.min_int!')
     assert.match(await matches.first().textContent(), /macro min_int/)
+    await input.fill('std.process.checked')
+    assert.match(await matches.first().textContent(), /async fn checked/)
     await input.fill('std.eis.impedance')
     assert.equal(await matches.count(), 1)
     await input.fill('time.parse')

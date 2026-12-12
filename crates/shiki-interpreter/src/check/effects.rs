@@ -45,7 +45,7 @@ impl Checker<'_> {
         self.transfer_handler(expr)
     }
 
-    fn transfer_handler(&mut self, expr: &Expr) -> Fallible<()> {
+    pub(super) fn transfer_handler(&mut self, expr: &Expr) -> Fallible<()> {
         match &expr.kind {
             ExprKind::Var(name)
                 if self.globals.functions.get(&name.text).is_some_and(|sig| {
@@ -95,6 +95,53 @@ impl Checker<'_> {
         self.apply_rows(name, ty, args, true, handlers)
     }
 
+    // A named async function may only enter a callback slot that requires
+    // this calling convention. It cannot be stored as a pending task or
+    // widened into a synchronous function with the same effect labels.
+    fn async_argument(&mut self, arg: &Expr) -> Fallible<Ty> {
+        let expected = || Diagnostic::new("SHK-E002", arg.span, "expected a named async callback");
+        let ExprKind::Var(n) = &arg.kind else {
+            return Err(expected());
+        };
+        let ty = if let Some((ty, _)) = self.lookup(n)? {
+            self.inf.resolve(&ty)
+        } else {
+            let sig = self
+                .globals
+                .functions
+                .get(&n.text)
+                .filter(|sig| sig.function.asynchronous && sig.function.effects.tail.is_none())
+                .ok_or_else(expected)?;
+            self.definitions.insert(n.span, sig.function.name.span);
+            let mut ty = sig.instantiate(&mut self.inf, n.span, &[]);
+            let Ty::Function(_, _, row) = &mut ty else {
+                unreachable!()
+            };
+            row.async_callback = true;
+            ty
+        };
+        if !matches!(&ty, Ty::Function(_, _, row) if row.async_callback) {
+            return Err(expected());
+        }
+        self.types.insert(arg.span, ty.clone());
+        Ok(ty)
+    }
+
+    pub(super) fn apply_callback_task(
+        &mut self,
+        name: &Name,
+        mut ty: Ty,
+        args: &[Expr],
+        handlers: &[&str],
+    ) -> Fallible<Ty> {
+        let Ty::Function(_, _, row) = &mut ty else {
+            unreachable!()
+        };
+        row.async_callback = false;
+        // A forwarded callback keeps the caller's symbolic effect tail.
+        self.apply_rows(name, ty, args, false, handlers)
+    }
+
     fn apply_rows(
         &mut self,
         name: &Name,
@@ -110,11 +157,23 @@ impl Checker<'_> {
                 format!("{ty} is not callable"),
             ));
         };
+        if row.async_callback {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                name.span,
+                "async callback requires await",
+            ));
+        }
         arity(name, params.len(), args.len())?;
         let variable = if declaration { row.tail.take() } else { None };
         let mut diverges = false;
         for (arg, param) in args.iter().zip(params) {
-            let mut actual = self.expr(arg)?;
+            let mut actual = if matches!(&param, Ty::Function(_, _, limit) if limit.async_callback)
+            {
+                self.async_argument(arg)?
+            } else {
+                self.expr(arg)?
+            };
             if actual == Ty::Never {
                 diverges = true;
                 continue;
@@ -122,6 +181,13 @@ impl Checker<'_> {
             if let Ty::Function(_, _, limit) = &param
                 && let Ty::Function(_, _, supplied) = &mut actual
             {
+                if supplied.async_callback != limit.async_callback {
+                    return Err(Diagnostic::new(
+                        "SHK-E002",
+                        arg.span,
+                        "callback calling convention mismatch",
+                    ));
+                }
                 if variable.is_some() && limit.tail == variable {
                     // Least solution of all callback subset constraints.
                     // Only the fixed part of this particular callback is
@@ -185,6 +251,7 @@ impl Checker<'_> {
             unreachable!()
         };
         let row = EffectRow {
+            async_callback: false,
             labels: Effects::new(),
             tail: Some("e".into()),
         };
@@ -202,6 +269,7 @@ impl Checker<'_> {
         };
         let result = self.inf.fresh();
         let row = EffectRow {
+            async_callback: false,
             labels: Effects::new(),
             tail: Some("e".into()),
         };
@@ -220,6 +288,7 @@ impl Checker<'_> {
     pub(super) fn console_handler(&mut self, name: &Name, args: &[Expr]) -> Fallible<Ty> {
         let result = self.inf.fresh();
         let row = EffectRow {
+            async_callback: false,
             labels: Effects::new(),
             tail: Some("e".into()),
         };

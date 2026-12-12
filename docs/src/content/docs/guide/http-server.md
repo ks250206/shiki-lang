@@ -95,7 +95,56 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 ## 送受信の範囲
 
 - GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS を扱います。クライアントのパスは `/` から始め、フラグメントを含めません。リダイレクトは自動で追いません。
-- ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体と本文はそれぞれ 64 KiB までです。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
-- 待受はループバックの指定したポートに限ります。サーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、処理中 64 件、受信キュー 32 件が上限です。
+- ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体と送信本文はそれぞれ 64 KiB までです。受信本文の上限は `receive_limit`（既定 64 KiB）です。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
+- `listen` だけを指定した場合の待受はループバックに限ります。ほかの端末から接続するには [`http_clients` で接続元の範囲を指定](../concurrency/)します。サーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、処理中 64 件、受信キュー 32 件が上限です。
 
 [通信 API の対応表](../../reference/http/)・[WebSocket](../websocket/)
+
+## ハンドラーの中でファイルを読む
+
+`web.serve_async` は名前付きの `async fn` を受け取ります。要求ごとにファイルを読み、最新の内容を返す例です。次のコードを `message.shiki` に保存します。
+
+```shiki title="message.shiki"
+import std.http
+import std.web
+
+async fn message(req: http.Request) -> Result[http.Response, String] effects { Async, FileSystem } {
+  if req.method != "GET" || req.path != "/message" {
+    return Ok(http.empty(404))
+  }
+  let body = (await Fs.read_text("message.txt"))?
+  http.text(200, body)
+}
+
+async fn serve() -> Result[Unit, String] effects { Async, Network, FileSystem } {
+  let server = (await Http.listen("127.0.0.1:8080"))?
+  defer { let closed = await Http.close(server) }
+  await web.serve_async(server, message, 1)
+}
+
+async fn main() effects { Async, Console, Network, FileSystem } {
+  println(await serve())
+}
+```
+
+`message` の戻り値は `Result[http.Response, String]` です。`web.serve_async` を呼び出す側にもハンドラーの効果が必要です。この例では待受用の `Network` に加え、読み取り用の `FileSystem` を宣言します。実行時には両方を個別に許可します。
+
+```json title="message.json"
+{"listen":["127.0.0.1:8080"], "read_root":"content"}
+```
+
+```sh
+mkdir -p content
+printf 'hello\n' > content/message.txt
+shiki run message.shiki --policy message.json
+```
+
+別の端末から `curl http://127.0.0.1:8080/message` で読み取ると `hello` が返り、サーバーは 1 件の処理を終えて終了します。件数に `0` を指定すると待受を続けます。負の件数は受信前に拒否します。
+
+ハンドラーが `Err` を返した場合は、クライアントには本文が空の HTTP 500 を返すよう試み、呼び出し側には元の `Err` を返して終了します。エラーの詳細を要求元に送りません。待受を続けたい場合は、ハンドラー内で失敗を処理して `Ok(http.empty(503))` などを返します。
+
+## パス変数とクエリを受け取る
+
+`http.route_params("GET", "/items/{id}", handle, fallback)` は、第 2 引数に `Array[(String, String)]` を取る関数 `handle` にパス変数を渡します。メソッドやパスが一致しなければ `fallback`、不正なエンコードなら 400 を返します。`http.path_params(pattern, req)?` でも同じ照合ができ、一致しない場合は `None` です。従来の `http.route` は完全一致のままです。
+
+`/items/A+B?tag=a+b&tag=c%2Bd` の変数は `[("id", "A+B")]`、`http.query(req)?` の結果は `[("tag", "a b"), ("tag", "c+d")]` です。区切ってから UTF-8 を復号するので、重複や空の値も残ります。リクエスト先は 8,192 バイト、変数とクエリの組はそれぞれ最大 256 件です。

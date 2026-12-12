@@ -65,7 +65,9 @@ impl Ty {
                 Numeric::tensor(*dtype, dims.clone(), span)?;
             }
             Ty::Named(_, args) => args.iter().try_for_each(check)?,
-            Ty::Array(t) | Ty::Option(t) | Ty::Iterator(t) | Ty::Set(t) => check(t)?,
+            Ty::Shared(_, t) | Ty::Array(t) | Ty::Option(t) | Ty::Iterator(t) | Ty::Set(t) => {
+                check(t)?
+            }
             Ty::Result(a, b) | Ty::Map(a, b) => {
                 check(a)?;
                 check(b)?;
@@ -267,7 +269,9 @@ impl Globals<'_> {
                     .position(|p| p == n)
                     .is_none_or(|i| fits(&args[i], &[], &[], budget, depth + 1)),
                 Ty::Shape(_, fields) | Ty::Named(_, fields) => fields.iter().all(child),
-                Ty::Array(t) | Ty::Iterator(t) | Ty::Option(t) | Ty::Set(t) => child(t),
+                Ty::Shared(_, t) | Ty::Array(t) | Ty::Iterator(t) | Ty::Option(t) | Ty::Set(t) => {
+                    child(t)
+                }
                 Ty::Map(a, b) | Ty::Result(a, b) => child(a) && child(b),
                 Ty::Function(parameters, result, _) => {
                     child(result) && parameters.iter().all(child)

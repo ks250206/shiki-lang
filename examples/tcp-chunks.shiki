@@ -1,0 +1,20 @@
+async fn download(addr: String) -> Result[Int, String] effects { Async, Network } {
+  let socket = (await Tcp.connect(addr))?
+  defer {
+    let _ = await Tcp.close(socket)
+  }
+  let chunks = (await Tcp.chunks(socket, 1024))?
+  (await Tcp.send(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+  let mut total = 0
+  while true {
+    match (await Tcp.next(chunks))? {
+      Some(data) => { total += data.len() },
+      None => break,
+    }
+  }
+  Ok(total)
+}
+
+async fn main() effects { Async, Network, Console } {
+  println(await download("127.0.0.1:8080"))
+}

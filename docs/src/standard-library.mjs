@@ -4,14 +4,14 @@ import edition from '../../specification/edition-2026.json' with {type:'json'}
 
 const descriptions = {
   http: ['http-server', 'HTTP の要求・応答、JSON、バイナリ本文、ルーティングとミドルウェアを純粋な関数で扱います。'],
-  web: ['http-server', 'HTTP/1.1 と HTTP/2 のクライアント、継続的な待受と応答送信。実行には CLI と通信許可が必要です。web.http3 は http3 機能を有効にした試作版で使えます。'],
+  web: ['http-server', 'HTTP/1.1 と HTTP/2 のクライアント、継続的な待受と同期・非同期ハンドラーによる応答。実行には CLI と通信許可が必要です。web.http3 は http3 機能を有効にした試作版で使えます。'],
   ai: ['gpu-inference', '語彙を使った分割、多頭注意、位置埋め込み、量子化モデルと top-k によるテキスト生成。'],
   bytes: ['standard', 'UTF-8、16 進数、Base64 とバイト列の相互変換。各バイトは 0〜255 の Int です。'],
   columnar: ['data-science', 'Arrow と Parquet の読み書き。CLI で Python と PyArrow を起動する許可が必要です。'],
   crypto: ['crypto', 'HMAC、HKDF、AES-256-GCM、Ed25519、パスワードのハッシュと照合。CLI のインタプリタで使います。'],
   data: ['data-science', '欠損値を含む列と表の作成、選択、結合、グループ集計と JSON 変換。'],
   eis: ['eis', '単位付きのインピーダンス、Nyquist・Bode データと等価回路の推定。残差や標準誤差も取得できます。'],
-  env: ['standard', '環境変数の読み取り。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],
+  env: ['standard', '環境変数の読み取りと許可された変数の一覧。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],
   exact: ['standard', '多倍長整数、有理数、十進数、高精度浮動小数点数と区間演算。丸め方は Rounding で選びます。'],
   hash: ['standard', 'SHA-256 と SHA-512。ダイジェストを小文字の 16 進文字列で返します。'],
   hdf5: ['timeseries', 'HDF5 で等間隔の信号を保存・復元。CLI で Python と h5py を起動する許可が必要です。'],
@@ -22,13 +22,14 @@ const descriptions = {
   numeric: ['numerics', 'スプライン補間、シンプソン積分、適応刻みの常微分方程式、多変数の最小化と CSR 形式の疎行列積。'],
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
   plot: ['plot', '折れ線、散布図、棒グラフとヒストグラム。グラフを線形・対数の軸でパネルにまとめ、SVG を生成します。'],
+  process: ['async', '許可されたコマンドを実行し、終了コードが 0 のとき標準出力を返します。spawns と従来の processes に対応します。'],
   random: ['crypto', 'シードを固定して再現できる一様分布、正規分布、ベルヌーイ分布、非復元抽出とシャッフル。暗号用の乱数には使えません。'],
-  regex: ['standard', '正規表現の検索と置換。find は一致しないときに Ok(None) を返します。'],
+  regex: ['standard', '正規表現の検索、番号・名前付きグループの抽出、分割と置換。find は一致しないときに Ok(None) を返します。'],
   safetensors: ['data-science', '名前で重みを読み込みます。load_as は指定した要素型と形状も検査します。'],
   serde: ['formats', 'アプリケーションの型と保存用の型を変換する関数を、形式ごとの読み書きと組み合わせます。'],
   signal: ['timeseries', '時刻と欠損値を扱う時系列、サンプリング周期、校正、差分と平滑化。'],
   time: ['daylight', '暦日、時刻と期間を扱います。地域の時刻は夏時間の切り替え時に候補が 0 件や 2 件になることがあります。'],
-  uuid: ['standard', 'UUID と文字列・バイト列の変換。v7 では時刻と 10 バイトの乱数を呼び出し側が渡します。'],
+  uuid: ['standard', 'UUID と文字列・バイト列の変換。v4 はホストの乱数を使います。v7 では時刻と 10 バイトの乱数を呼び出し側が渡します。'],
 }
 
 export function catalog() {

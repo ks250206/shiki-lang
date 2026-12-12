@@ -100,6 +100,11 @@ mod enabled {
     use super::*;
     use std::net::{SocketAddr, UdpSocket};
 
+    // Each test releases an ephemeral pair, runs the CLI on those ports, then
+    // checks that both can be rebound. Keep other tests from claiming the pair
+    // between those steps.
+    static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn source(a: SocketAddr, b: SocketAddr) -> String {
         EXAMPLE
             .replace(LOCAL, "LOCAL")
@@ -119,6 +124,7 @@ mod enabled {
 
     #[test]
     fn real_ordered_data_channels_round_trip_unicode_and_binary_on_the_same_ports() {
+        let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let (left, right) = sockets();
         let (a, b) = (left.local_addr().unwrap(), right.local_addr().unwrap());
         drop((left, right));
@@ -155,6 +161,7 @@ mod enabled {
 
     #[test]
     fn validation_precedes_binding_and_does_not_send_to_an_occupied_port() {
+        let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let (left, right) = sockets();
         let (a, b) = (left.local_addr().unwrap(), right.local_addr().unwrap());
         let too_long = "界".repeat(5462);
@@ -196,12 +203,14 @@ mod enabled {
         right.set_nonblocking(true).unwrap();
         let err = right.recv_from(&mut [0; 64]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-        drop(right);
-        assert_released(a, b);
+        // Only the first port could be held by the CLI after the second
+        // bind failed. Keep our own socket bound throughout this assertion.
+        let _left = UdpSocket::bind(a).unwrap();
     }
 
     #[test]
     fn expired_task_leaves_no_background_driver() {
+        let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let (left, right) = sockets();
         let (a, b) = (left.local_addr().unwrap(), right.local_addr().unwrap());
         drop((left, right));

@@ -1,0 +1,11 @@
+module std.process
+
+// Prefer the structured interface. Only a missing grant may fall back to
+// the original argv-only adapter. Never retry an executed command.
+pub async fn checked(path: String, args: Array[String]) -> Result[String, String] effects { Async, Process } {
+  match await Process.spawn(path, args, "", [], "") {
+    Ok(output) => if output.code == 0 { Ok(output.stdout) } else { Err("nonzero exit status") },
+    Err("permission denied: Process.spawn") => await Process.run(path, args),
+    Err(message) => Err(message),
+  }
+}

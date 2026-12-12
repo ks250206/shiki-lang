@@ -41,9 +41,55 @@ None
 
 容量は1〜1024件で、キュー内の文字列は UTF-8 で合計64 KiBまでです。`Channel.close` の後も、受信側は残った分を送信順に取り出せます。空になると `Ok(None)` が返り、それ以降の送信は `Err` になります。
 
+## 構造体や列挙型をそのまま送る
+
+`Channel.new[T](容量)` で、`T` 型の値を送受信する `Channel[T]` を作ります。次の例では、測定地点と値をまとめた構造体と、送信の終わりを表す印を同じ列挙型で送ります。
+
+```shiki title="examples/typed-channels.shiki"
+struct Reading { station: String, value: Int }
+enum Event { Sample(Reading), Stop }
+
+async fn publish(out: Channel[Event]) -> Result[Unit, String] effects { Async } {
+  (await Channel.send(out, Sample(Reading { station: "北", value: 21 })))?
+  await Channel.send(out, Stop)
+}
+
+async fn collect(input: Channel[Event]) -> Result[Unit, String] effects { Async, Console } {
+  while true {
+    match (await Channel.recv(input))? {
+      Some(Sample(reading)) => {
+        println(reading.station)
+        println(reading.value)
+      },
+      Some(Stop) => break,
+      None => break,
+    }
+  }
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let events = (await Channel.new[Event](1))?
+  let jobs = await Task.join(publish(events), collect(events))
+  jobs[0]?
+  jobs[1]
+}
+```
+
+```text title="実行結果"
+北
+21
+```
+
+`Channel` は `Channel[String]` と同じ型です。`Channel.new(1)` も引き続き文字列用です。`Channel.send` の成功値は `Unit`、`Channel.recv` は `Option[T]` を返します。型が異なる値を送ると型検査で失敗します。
+
+型引数にはタスク間で移動できる [`Send`](../transfer/) が必要です。たとえば `async fn send_one[T: Send](q: Channel[T], x: T)` と書けます。関数やイテレーター、管理ヒープのハンドルを含む値は送れません。アフィンな値を送ると、送信側はその値を再利用できません。
+
+キュー全体の上限は型付きでも 64 KiB です。文字列は UTF-8 のバイト数、数値などのスカラーとハンドルは各8バイト、配列や構造体では中身に加えて要素やフィールドごとに1バイトを数えます。1件だけで上限を超えると `Err` を返します。チャネルや値を持つロックを入れ子にするときは、循環参照や深すぎる参照を作る操作も `Err` になります。
+
 ## 複数の入力から1つ選ぶ
 
-`Channel.select` は最大32個のチャネルを先頭から調べ、受信できた1件だけを取り出します。戻り値の先頭は0から始まる位置です。閉じたチャネルの `None` を受け取ったら、次の候補から外してください。
+`Channel.select` は同じ型のチャネルを1〜32個受け取り、先頭から調べて受信できた1件だけを取り出します。たとえば `Array[Channel[Event]]` を渡すと、成功時に `(Int, Option[Event])` が得られます。先頭の整数は0から始まる位置です。閉じたチャネルの `None` を受け取ったら、次の候補から外してください。
 
 ```shiki
 async fn main() -> Result[Unit, String] effects { Async, Console } {
@@ -96,15 +142,47 @@ Ok(3)
 | 操作 | 成功時の値 |
 | --- | --- |
 | `await Mutex.new()` | 1つのタスクだけを通すロック |
+| `await Mutex.new(initial)` | `initial` で初期化した `Mutex[T]` |
 | `await Semaphore.new(n)` | 最大 `n` 個のタスクを通すセマフォ。1〜1024を指定 |
-| `await Atomic.new(n)` | 共有できる `Int` のカウンター |
+| `await Atomic.new(n)` | `Int`、`Bool`、`F64` のいずれかの共有値 |
+| `await Atomic.store(counter, value)` | 新しい値を格納し、`Unit` を返す |
 | `await Atomic.load(counter)` | 現在値 |
-| `await Atomic.fetch_add(counter, delta)` | 加算前の値。オーバーフロー時は変更せず `Err` |
+| `await Atomic.fetch_add(counter, delta)` | `Int` 専用。加算前の値。オーバーフロー時は変更せず `Err` |
 | `await Atomic.compare_exchange(counter, old, next)` | 現在値が `old` で、`next` に変更できたら `true` |
+
+## 値をロックして更新する
+
+`Mutex.new(initial)` で作ったロックに対し、`Mutex.with(m, update)` は現在値を純粋な関数 `update` に渡します。関数は `(次の値, 呼び出し元に返す値)` を返します。たとえば合計を増やしながら、増やす前の値を取得できます。
+
+```shiki
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let total: Mutex[Int] = (await Mutex.new(10))?
+  let add = 3
+  println(await Mutex.with(total, fn(n: Int) { (n + add, n) }))
+  println(await Mutex.with(total, fn(n: Int) { (n, n) }))
+  let ready = (await Atomic.new(false))?
+  println(await Atomic.compare_exchange(ready, false, true))
+  let scale: Atomic[F64] = (await Atomic.new(1.0))?
+  (await Atomic.store(scale, 1.25))?
+  println(await Atomic.load(scale))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+Ok(10)
+Ok(13)
+Ok(true)
+Ok(1.25)
+```
+
+`update` の型が `fn(T) -> (T, R)` のとき、`await Mutex.with(m, update)` は `Result[R, String]` です。保護する値は再利用可能な `Send` 型で、チャネル1件と同じサイズ制限があります。更新関数が途中で中止されたときは元の値を保ちます。`Task.join` や `Task.select` の直下で使うときは、名前付き関数またはクロージャーを直接渡します。クロージャーが取り込む値もタスク間で共有できる必要があります。
+
+`Atomic` は `Atomic[Int]` の略です。各アトミック操作は逐次一貫性を持ちます。`Atomic[F64]` の比較交換はビット列が一致したときだけ成功するため、`0.0` と `-0.0` を区別します。
 
 ## ローカルで1件だけ HTTP に応答する
 
-次のサーバーはループバックで1件の HTTP/1.1 リクエストを受け付け、応答後に終了します。ハンドラーはメソッド、クエリを含むパス、本文を受け取る純粋な関数です。本文は UTF-8 の文字列で、送受信とも64 KiBまでです。
+次のサーバーはループバックで1件の HTTP/1.1 リクエストを受け付け、応答後に終了します。ハンドラーはメソッド、クエリを含むパス、本文を受け取る純粋な関数です。本文は UTF-8 の文字列で、既定では送受信とも64 KiBまでです。
 
 ```shiki title="examples/http-server.shiki"
 fn respond(method: String, path: String, body: String) -> String {
@@ -132,7 +210,24 @@ shiki run examples/http-server.shiki --policy examples/loopback.json
 curl --data 'hello' http://127.0.0.1:8080/echo
 ```
 
-GET と POST を受け付けます。待受は `listen` に明示したループバックのアドレスとポートに限ります。同じコンピューター上のほかのプロセスも接続できる点に注意してください。
+GET と POST を受け付けます。`listen` だけを指定した場合はループバックでしか待ち受けられません。同じコンピューター上のほかのプロセスも接続できる点に注意してください。
+
+## HTTP の接続元を限定する
+
+LAN 内の端末から接続を受け付けるには、待受先と許可する接続元を分けて指定します。たとえば、サーバーのアドレスが `192.0.2.10` で、同じサブネットの端末だけに応答する場合は次のように `host.json` を設定します。例のアドレスは実際の値に置き換えてください。
+
+```json
+{
+  "listen": ["192.0.2.10:8080"],
+  "http_clients": [
+    {"address": "192.0.2.10:8080", "allow": ["192.0.2.0/24"]}
+  ]
+}
+```
+
+- `Http.serve_once`、`Http.listen`、`Https.listen` に渡すアドレスは、ポートも含めて `listen` と `http_clients` の `address` に一致させます。HTTPS ではさらに [TLS の設定](../http-server/) が必要です。
+- `allow` には IPv4 または IPv6 の CIDR を列挙します。端末1台だけなら `192.0.2.25/32` や `2001:db8::25/128` のように指定します。指定した範囲にループバックは自動で追加されません。
+- 判定に使うのは直接接続した相手の IP アドレスです。リバースプロキシ経由ならプロキシのアドレスになります。転送ヘッダーは判定に使いません。WebSocket の待受と外向きの通信にはこの許可は適用されません。
 
 ## DNS・HTTPS・TCP を使う
 
@@ -148,4 +243,43 @@ GET と POST を受け付けます。待受は `listen` に明示したループ
 
 - `await Dns.resolve("localhost", 8443)` は OS の名前解決を使い、`network` にも含まれる接続先を `Array[String]` で返します。許可先が1つもなければ `Err` です。
 - `await Https.get("localhost", "127.0.0.1:8443", "/")` は指定したアドレスに直接接続し、証明書の信頼性とホスト名を検証します。信頼の起点は既定で WebPKI の公開ルートです。開発用の独自 CA を使う場合は `tls` の項目に `ca_der` としてその CA 証明書の DER バイト配列を指定します。その接続では指定した CA だけを信頼します。リダイレクトは追いません。
-- `await Tcp.connect(addr)` は `network` にある接続先との平文 TCP ストリームを返します。`await Tcp.write(stream, [65, 66])` はバイト列を送り、`await Tcp.read(stream, 1024)` は最大1024バイトを受け取ります。空の配列は入力の終わりです。1回の読み書きは64 KiBまでで、書き込み途中の中止では一部だけ届くことがあります。`await Tcp.close(stream)` は共有している全員の接続を閉じます。
+- `await Tcp.connect(addr)` は `network` で許可された宛先に平文で接続し、`TcpStream` を返します。接続を閉じるまで何度でも送受信できます。
+
+## TCP を少しずつ読み取る
+
+先ほどの1件だけ応答するサーバーを起動し直し、もう一方の端末で次の例を実行します。クライアント用の `client.json` に `{"network":["127.0.0.1:8080"]}` を保存してください。
+
+```sh
+shiki run examples/tcp-chunks.shiki --policy client.json
+```
+
+`Tcp.chunks` は非同期イテレーター `TcpChunks` を作ります。`Tcp.next` を呼ぶたびに最大1024バイトを読み取り、相手が送信を終えると `Ok(None)` を返します。この例では HTTP ヘッダーも含めて受信バイト数を数えます。
+
+```shiki title="examples/tcp-chunks.shiki"
+async fn download(addr: String) -> Result[Int, String] effects { Async, Network } {
+  let socket = (await Tcp.connect(addr))?
+  defer {
+    let _ = await Tcp.close(socket)
+  }
+  let chunks = (await Tcp.chunks(socket, 1024))?
+  (await Tcp.send(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+  let mut total = 0
+  while true {
+    match (await Tcp.next(chunks))? {
+      Some(data) => { total += data.len() },
+      None => break,
+    }
+  }
+  Ok(total)
+}
+
+async fn main() effects { Async, Network, Console } {
+  println(await download("127.0.0.1:8080"))
+}
+```
+
+`Tcp.send` には UTF-8 で送る文字列か、0〜255 の整数の配列を渡します。送信は1回64 KiBまでです。直接受信する場合は `Tcp.recv(socket, n)` を使います。`Tcp.recv_text(socket, n)` は UTF-8 の文字の途中で区切らないように読み取ります。`n` は最大バイト数です。省略するとポリシーの `receive_limit`（既定64 KiB）になります。日本語や絵文字を読む場合は4以上にしてください。
+
+TCP の1回の送信が、受信側で複数回に分かれたり、他の送信とまとまったりします。メッセージの区切りが必要なら、長さや区切り文字を決めるか、[WebSocket](../websocket/) を使います。
+
+`Tcp.close` は接続を共有するすべての変数とイテレーターに作用します。送信や `recv`、`recv_text`、`next` の途中で期限切れや中止が起きた場合も接続が閉じます。送信済みの部分は取り消せません。従来の `Tcp.read(socket, n)` は EOF で空の配列を返し、待機がタイムアウトしても同じ接続で読み直せます。

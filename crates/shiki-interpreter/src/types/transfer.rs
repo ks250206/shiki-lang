@@ -15,8 +15,8 @@ impl Globals<'_> {
         // In a field template the formal parameters are covered by the
         // arguments checked at the application site. In the caller they
         // instead require an explicit bound, even for a parameter named T.
-        let mut pending = vec![(ty, false)];
-        while let Some((current, template)) = pending.pop() {
+        let mut pending = vec![(ty, false, required)];
+        while let Some((current, template, required)) = pending.pop() {
             match current {
                 Ty::Var(_) | Ty::Projection(..) | Ty::Iterator(_) | Ty::Function(..) => {
                     return false;
@@ -34,28 +34,34 @@ impl Globals<'_> {
                     if required == "Sync" && self.affine.contains(name) {
                         return false;
                     }
-                    pending.extend(args.iter().map(|t| (t, template)));
-                    if name != TUPLE && definitions.insert(name) {
+                    pending.extend(args.iter().map(|t| (t, template, required)));
+                    if name != TUPLE && definitions.insert((name, required)) {
                         if let Some(fields) = self.records.get(name) {
-                            pending.extend(fields.values().map(|t| (t, true)));
+                            pending.extend(fields.values().map(|t| (t, true, required)));
                         } else if let Some(tags) = self.enums.get(name) {
                             for tag in tags {
-                                pending.extend(self.variants[tag].1.iter().map(|t| (t, true)));
+                                pending.extend(
+                                    self.variants[tag].1.iter().map(|t| (t, true, required)),
+                                );
                             }
                         } else {
                             return false;
                         }
                     }
                 }
-                Ty::Map(k, v) | Ty::Result(k, v) => {
-                    pending.extend([(k.as_ref(), template), (v.as_ref(), template)])
-                }
-                Ty::Option(t) | Ty::Set(t) | Ty::Array(t) => pending.push((t, template)),
+                Ty::Map(k, v) | Ty::Result(k, v) => pending.extend([
+                    (k.as_ref(), template, required),
+                    (v.as_ref(), template, required),
+                ]),
+                Ty::Option(t) | Ty::Set(t) | Ty::Array(t) => pending.push((t, template, required)),
+                // Workers only share the synchronized handle. Its contents
+                // cross the lock by value, so even for Sync require only Send.
+                Ty::Shared(_, t) => pending.push((t, template, "Send")),
                 // Each permitted resource has its own synchronization. Other
                 // host handles stay local until audited for cross-thread use.
                 Ty::Resource(
-                    "Channel" | "Atomic" | "Semaphore" | "Mutex" | "TcpStream" | "AiStream"
-                    | "HttpClient" | "HttpServer" | "HttpExchange" | "WebSocket",
+                    "Semaphore" | "Mutex" | "TcpStream" | "TcpChunks" | "AiStream" | "HttpClient"
+                    | "HttpServer" | "HttpExchange" | "WebSocket" | "WebSocketMessages",
                 ) => {}
                 Ty::Resource(_) => return false,
                 Ty::Param(_)

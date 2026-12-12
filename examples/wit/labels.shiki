@@ -1,0 +1,13 @@
+// Generated WIT bindings for samples:labels/service
+pub struct Label {
+  pub text: String,
+  pub count: Int,
+}
+
+pub async fn make_label(text: String, count: Int) -> Result[Label, String] effects { Async, Unsafe } {
+  await Wit.call("samples:labels/service", "make-label", text, count)
+}
+
+pub async fn caption(item: Label) -> Result[String, String] effects { Async, Unsafe } {
+  await Wit.call("samples:labels/service", "caption", item)
+}

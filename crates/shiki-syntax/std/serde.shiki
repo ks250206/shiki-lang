@@ -8,3 +8,34 @@ pub fn encode[T, W](value: T, adapt: fn(T) -> Result[W, String], write: fn(W) ->
 pub fn decode[T, W](text: String, read: fn(String) -> Result[W, String], adapt: fn(W) -> Result[T, String]) -> Result[T, String] {
   adapt(read(text)?)
 }
+
+pub fn rename[T](fields: Array[(String, T)], from: String, to: String) -> Result[Array[(String, T)], String] {
+  if from.is_empty() || to.is_empty() { return Err("expected nonempty field names") }
+  let mut found = false
+  let mut renamed: Array[(String, T)] = []
+  for pair in fields {
+    if pair.0 == from {
+      if found { return Err("duplicate source field") }
+      found = true
+      renamed = renamed.push((to, pair.1))
+    } else {
+      if pair.0 == to { return Err("field name collision") }
+      renamed = renamed.push(pair)
+    }
+  }
+  if !found { return Err("missing source field") }
+  Ok(renamed)
+}
+
+pub fn with_default[T](fields: Array[(String, T)], key: String, value: T) -> Result[Array[(String, T)], String] {
+  if key.is_empty() { return Err("expected nonempty field name") }
+  let mut found = false
+  for pair in fields {
+    if pair.0 == key {
+      if found { return Err("duplicate field") }
+      found = true
+    }
+  }
+  if found { return Ok(fields) }
+  Ok(fields.push((key, value)))
+}

@@ -116,6 +116,9 @@ fn scalar(shape: &Shape, cell: rusqlite::types::ValueRef<'_>) -> Result<Value> {
         }
         (Shape::Maybe(t), v) => Value::variant("Some", vec![scalar(t, v)?], Span::default())
             .map_err(|e| e.message.into()),
+        (Shape::Array(t), Cell::Blob(bytes)) if matches!(**t, Shape::Int) => {
+            crate::standard::array_slice(bytes).map_err(Into::into)
+        }
         (Shape::Int, Cell::Integer(n)) => Ok(int(n)),
         (Shape::Bool, Cell::Integer(n @ (0 | 1))) => Ok(Value::Lit(Literal::Bool(n == 1))),
         (Shape::Float, Cell::Real(n)) if n.is_finite() => Ok(Value::Lit(Literal::Float(n))),
@@ -134,7 +137,7 @@ fn scalar(shape: &Shape, cell: rusqlite::types::ValueRef<'_>) -> Result<Value> {
 
 pub(super) fn rows(
     stmt: &mut rusqlite::Statement<'_>,
-    args: &[i64],
+    args: &[rusqlite::types::Value],
     shape: &Shape,
     control: &Control,
 ) -> Result<Value> {
@@ -168,7 +171,7 @@ pub(super) fn rows(
         for (&key, &(i, ty)) in &indices {
             let cell = row.get_ref(i)?;
             let bytes = match cell {
-                rusqlite::types::ValueRef::Text(s) => s.len(),
+                rusqlite::types::ValueRef::Text(s) | rusqlite::types::ValueRef::Blob(s) => s.len(),
                 _ => 8,
             };
             budget = budget
@@ -180,4 +183,26 @@ pub(super) fn rows(
         values.push(Value::record(name, data, Span::default()).map_err(|e| e.message)?);
     }
     Value::array(values, Span::default()).map_err(|e| e.message.into())
+}
+
+// JSON-RPC 2.0 permits positional arrays and named objects. A scalar
+// argument becomes the sole positional parameter.
+pub(super) fn rpc_request(method: &str, shape: &Shape, input: &Value) -> Result<String> {
+    if method.len() > LIMIT {
+        return Err("input exceeds 64 KiB".into());
+    }
+    let mut encoded = String::new();
+    shape.write_json(input, &mut encoded)?;
+    if encoded.len() > LIMIT {
+        return Err("RPC parameters exceed 64 KiB".into());
+    }
+    let mut params: Json = serde_json::from_str(&encoded)?;
+    if !params.is_array() && !params.is_object() {
+        params = Json::Array(vec![params]);
+    }
+    let body = json!({"jsonrpc":"2.0","method":method,"params":params,"id":1}).to_string();
+    if body.len() > LIMIT {
+        return Err("request exceeds 64 KiB".into());
+    }
+    Ok(body)
 }

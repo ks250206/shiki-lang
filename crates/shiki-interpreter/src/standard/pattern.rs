@@ -14,7 +14,11 @@ pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
 fn run(name: &str, args: &[V], span: Span) -> Data<V> {
     let pattern = text(&args[0]);
     let subject = text(&args[1]);
-    let replacement = args.get(2).map(text).unwrap_or("");
+    let replacement = if name == "Regex.replace_all" {
+        text(&args[2])
+    } else {
+        ""
+    };
     if pattern.len() > 1024 || subject.len() > LIMIT || replacement.len() > LIMIT {
         return Err("regex input limit exceeded".into());
     }
@@ -26,8 +30,30 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
         .map_err(|_| "invalid or oversized regex")?;
     match name {
         "Regex.is_match" => return Ok(V::Lit(Literal::Bool(regex.is_match(subject)))),
-        "Regex.find" => {
-            let found = match regex.find(subject) {
+        "Regex.split" => {
+            let parts: Vec<_> = regex
+                .split(subject)
+                .take(1026)
+                .map(|s| string(s.into()))
+                .collect();
+            if parts.len() > 1025 {
+                return Err("regex match limit exceeded".into());
+            }
+            return V::array(parts, span).map_err(|d| d.message);
+        }
+        "Regex.find" | "Regex.capture" | "Regex.capture_named" => {
+            let index = match name {
+                "Regex.capture" => usize::try_from(args[2].integer())
+                    .ok()
+                    .filter(|i| *i < regex.captures_len())
+                    .ok_or("invalid capture group number")?,
+                "Regex.capture_named" => regex
+                    .capture_names()
+                    .position(|n| n == Some(text(&args[2])))
+                    .ok_or("unknown capture group name")?,
+                _ => 0,
+            };
+            let found = match regex.captures(subject).and_then(|c| c.get(index)) {
                 Some(m) => V::variant("Some", vec![string(m.as_str().into())], span),
                 None => V::variant("None", vec![], span),
             };

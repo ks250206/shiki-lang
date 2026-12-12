@@ -64,9 +64,11 @@ impl Globals<'_> {
                         child(t, context);
                         child(e, context);
                     }
-                    Ty::Map(_, t) | Ty::Set(t) | Ty::Array(t) | Ty::Iterator(t) => {
-                        child(t, Context::Copy)
-                    }
+                    Ty::Shared("Mutex", t)
+                    | Ty::Map(_, t)
+                    | Ty::Set(t)
+                    | Ty::Array(t)
+                    | Ty::Iterator(t) => child(t, Context::Copy),
                     _ => {}
                 }
             }
@@ -173,14 +175,18 @@ impl Globals<'_> {
                 })
             }
             Ty::Named(_, args) => args.iter().try_for_each(reusable),
-            Ty::Array(t) | Ty::Iterator(t) | Ty::Set(t) | Ty::Map(_, t) => reusable(t),
+            Ty::Shared("Mutex", t)
+            | Ty::Array(t)
+            | Ty::Iterator(t)
+            | Ty::Set(t)
+            | Ty::Map(_, t) => reusable(t),
             Ty::Function(params, r, _) => {
                 for p in params {
                     self.storage(p, span)?;
                 }
                 self.storage(r, span)
             }
-            Ty::Option(t) => self.storage(t, span),
+            Ty::Shared(_, t) | Ty::Option(t) => self.storage(t, span),
             Ty::Result(t, e) => {
                 self.storage(t, span)?;
                 self.storage(e, span)

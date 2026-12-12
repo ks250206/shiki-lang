@@ -40,6 +40,13 @@ impl Checked<'_> {
 impl<'a> Vm<'a> {
     pub(super) async fn invoke_async(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         portable::check(f.name.span)?;
+        if f.extern_c {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                f.name.span,
+                "extern C requires the native interpreter",
+            ));
+        }
         if self.depth >= 512 {
             return Err(Diagnostic::new(
                 "SHK-R005",
@@ -86,7 +93,11 @@ impl<'a> Vm<'a> {
                     portable::clock(&name.text, self.arguments(args, env).await?, span)
                 }
                 _ => {
-                    let Some(sig) = self.globals.functions.get(&name.text) else {
+                    let target = match env.iter().rev().find_map(|scope| scope.get(&name.text)) {
+                        Some(Value::NamedFn(target)) => target,
+                        _ => &name.text,
+                    };
+                    let Some(sig) = self.globals.functions.get(target) else {
                         return Err(Diagnostic::new(
                             "SHK-B001",
                             name.span,

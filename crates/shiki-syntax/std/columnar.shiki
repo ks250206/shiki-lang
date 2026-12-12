@@ -1,7 +1,8 @@
 module std.columnar
+import std.process
 import std.data as data
 
-// Native, explicit PyArrow adapter. Process.run checks the executable and
+// Native, explicit PyArrow adapter. The host checks the executable and
 // entire argument list against the host policy. The caller owns staging files.
 pub struct Bridge {
   pub python: String,
@@ -9,12 +10,12 @@ pub struct Bridge {
 }
 
 pub async fn read(bridge: Bridge, source: String) -> Result[data.DataFrame, String] effects { Async, Process } {
-  let text = (await Process.run(bridge.python, ["-I", bridge.script, "read", source]))?
+  let text = (await process.checked(bridge.python, ["-I", bridge.script, "read", source]))?
   data.from_json(text)
 }
 
 pub async fn write(bridge: Bridge, table: data.DataFrame, staging: String, target: String) -> Result[Unit, String] effects { Async, Process, FileSystem } {
   (await Fs.write_text(staging, data.to_json(table)?))?
-  let status = (await Process.run(bridge.python, ["-I", bridge.script, "write", staging, target]))?
+  let status = (await process.checked(bridge.python, ["-I", bridge.script, "write", staging, target]))?
   Ok(())
 }

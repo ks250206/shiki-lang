@@ -1,0 +1,9 @@
+{
+  "wit_modules": {
+    "samples:labels/service": {
+      "interface": "labels.wit",
+      "module": "labels.wat",
+      "exports": ["make-label", "caption"]
+    }
+  }
+}

@@ -13,7 +13,7 @@ CLI のインタプリタで、サーバーとクライアントを別々に起�
 shiki run examples/websocket/server.shiki --policy examples/websocket/server.json
 ```
 
-10 秒以内に、もう一方の端末でクライアントを起動します。`client.json` は `{"network":["127.0.0.1:9086"]}` です。待受けの時間を過ぎたら、サーバーを起動し直してください。
+既定では 10 秒以内に、もう一方の端末でクライアントを起動します。`client.json` は `{"network":["127.0.0.1:9086"]}` です。待受けの時間を過ぎたら、サーバーを起動し直してください。
 
 ```sh
 shiki run examples/websocket/client.shiki --policy examples/websocket/client.json
@@ -39,7 +39,7 @@ async fn greet(socket: WebSocket) -> Result[Option[String], String] effects { As
 }
 ```
 
-2 往復目では `send_binary` に 0〜255 の整数の配列を渡します。受信方法は、次のメッセージの種類が分かっているかどうかで選びます。
+2 往復目では `WebSocket.send` に 0〜255 の整数の配列を渡します。型を指定して送信する `send_text` と `send_binary` も使えます。受信方法は、次のメッセージの種類が分かっているかどうかで選びます。
 
 | 呼び出し | メッセージを受信した場合の例 |
 | --- | --- |
@@ -47,13 +47,32 @@ async fn greet(socket: WebSocket) -> Result[Option[String], String] effects { As
 | `await WebSocket.recv_binary(socket)` | `Ok(Some([0, 255]))` |
 | `await WebSocket.recv(socket)` | `Ok(Some(("binary", [0, 255])))` または `Ok(Some(("text", [72, 105])))` |
 
-`recv` はテキストも UTF-8 のバイト列で渡します。例えば `[72, 105]` は `Hi` です。`recv_text` と `recv_binary` は別の種類を受け取ると、その 1 件を消費して `Err` を返します。各メッセージの上限は 64 KiB です。
+`recv` はテキストも UTF-8 のバイト列で渡します。例えば `[72, 105]` は `Hi` です。`recv_text` と `recv_binary` は別の種類を受け取ると、その 1 件を消費して `Err` を返します。送信は 1 件 64 KiB、受信は 1 件 `receive_limit`（既定 64 KiB）までです。
 
-サーバーが `WebSocket.close(socket)` を呼ぶと、クライアントの受信は `Ok(None)` で終了します。以降の送受信は `Err` になります。両端で `close` を呼んで構いません。テキスト 1 往復だけなら従来の `WebSocket.exchange(address, path, text)` も使えます。
+サーバーが `WebSocket.close(socket)` を呼ぶと、クライアントの受信は `Ok(None)` で終了します。以降の送信と直接の受信は `Err` になります。両端で `close` を呼んで構いません。テキスト 1 往復だけなら従来の `WebSocket.exchange(address, path, text)` も使えます。
+
+## 受信を繰り返す
+
+`WebSocket.messages` は非同期イテレーター `WebSocketMessages` を返します。`WebSocket.next` が返すメッセージは `recv` と同じ型です。正常に受信が終わると何度呼んでも `Ok(None)` です。
+
+```shiki
+async fn display(socket: WebSocket) -> Result[Unit, String] effects { Async, Network, Console } {
+  let messages = (await WebSocket.messages(socket))?
+  while true {
+    match (await WebSocket.next(messages))? {
+      Some(frame) => println(frame),
+      None => break,
+    }
+  }
+  Ok(())
+}
+```
+
+直接の受信とイテレーターは同じ接続から順番に読み取ります。クライアント例では `recv_text` で最初のメッセージを受け取るので、`next` で受け取るのは 2 件目です。
 
 ## 待ち時間を短くする
 
-1 回の操作は最長 10 秒です。次の関数では受信に 500 ミリ秒の期限を設けます。最初の `?` が期限のエラーを伝え、受信結果が関数の戻り値になります。
+1 回の操作の制限時間は既定で 10 秒です。次の関数では受信に 500 ミリ秒の期限を設けます。最初の `?` が期限のエラーを伝え、受信結果が関数の戻り値になります。
 
 ```shiki
 async fn read_reply(socket: WebSocket) -> Result[Option[String], String] effects { Async, Network } {

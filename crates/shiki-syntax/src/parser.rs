@@ -345,6 +345,15 @@ fn declarations(
                 }
                 functions.push(f);
                 p.finish(mark, "Function")?;
+            } else if !test && p.eat("extern") {
+                // Contextual keyword: existing bindings named extern remain legal.
+                p.expect("\"C\"")?;
+                p.expect("fn")?;
+                let mut name = p.name()?;
+                name.public = public;
+                let declaration = p.prototype(name)?;
+                functions.push(c_import(declaration)?);
+                p.finish(mark, "CImport")?;
             } else if !test && p.eat("effect") {
                 let mut name = p.name()?;
                 name.public = public;
@@ -1175,17 +1184,28 @@ impl<'a> Parser<'a> {
             self.finish(mark, "Type")?;
             return Ok(Type::Numeric(ty));
         }
-        if self.eat("fn") {
+        let async_callback = position == TypePosition::Callback && self.eat("async");
+        if async_callback || self.at("fn") {
+            let span = self.token().span;
+            self.expect("fn")?;
             self.expect("(")?;
             let ty = self.nested(|p| {
                 let params = p.list(")", Self::ty)?;
                 p.expect("->")?;
                 let result = p.type_at(TypePosition::Result)?;
-                let row = if position == TypePosition::Result {
+                let mut row = if position == TypePosition::Result {
                     EffectRow::default()
                 } else {
                     p.effect_row(position == TypePosition::Callback)?
                 };
+                if async_callback && !row.labels.contains("Async") {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        span,
+                        "async callback requires the Async effect",
+                    ));
+                }
+                row.async_callback = async_callback;
                 Ok(Type::Function(params, Box::new(result), row))
             })?;
             self.finish(mark, "FunctionType")?;
@@ -1385,6 +1405,7 @@ impl<'a> Parser<'a> {
             name,
             test,
             asynchronous: false,
+            extern_c: false,
             generator: false,
             generics,
             bounds,
@@ -2126,6 +2147,7 @@ fn checked_record(
         )),
         test: false,
         asynchronous: false,
+        extern_c: false,
         generator: false,
         effects: EffectRow::default(),
         generics: generics.to_vec(),
@@ -2165,6 +2187,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         test: false,
         effects: EffectRow::default(),
         asynchronous: false,
+        extern_c: false,
         generator: false,
         generics: vec![],
         bounds: vec![],
@@ -2217,4 +2240,59 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
             methods: vec![get],
         },
     )
+}
+
+// Foreign calls use the same async Result convention as C.abs. The
+// declaration spells the C return type; the wrapper supplies host errors.
+fn c_import(mut decl: Prototype) -> Fallible<Function> {
+    let span = decl.name.span;
+    if !decl.effects.labels.contains("Unsafe")
+        || decl
+            .effects
+            .labels
+            .iter()
+            .any(|e| !matches!(e.as_str(), "Unsafe" | "Async"))
+        || decl.effects.tail.is_some()
+    {
+        return Err(Diagnostic::new(
+            "SHK-E001",
+            span,
+            "extern C requires effects { Unsafe }",
+        ));
+    }
+    let Some(result) = decl.result else {
+        return Err(Diagnostic::new(
+            "SHK-T002",
+            span,
+            "extern C requires a return type",
+        ));
+    };
+    decl.effects.labels.insert("Async".into());
+    let name = |text: &str| Name {
+        text: text.into(),
+        span,
+        public: false,
+    };
+    Ok(Function {
+        name: decl.name,
+        test: false,
+        asynchronous: true,
+        extern_c: true,
+        generator: false,
+        generics: vec![],
+        bounds: vec![],
+        params: decl.params,
+        result: Some(Type::Named(
+            name("Result"),
+            vec![result, Type::Named(name("String"), vec![])],
+        )),
+        effects: decl.effects,
+        requires: vec![],
+        ensures: vec![],
+        decreases: None,
+        body: Expr {
+            span,
+            kind: ExprKind::Lit(Literal::Unit),
+        },
+    })
 }

@@ -71,3 +71,91 @@ pub fn route(method: String, path: String, handle: fn(Request) -> Response, fall
 pub fn wrap(next: fn(Request) -> Response, layer: fn(Request, fn(Request) -> Response) -> Response) -> fn(Request) -> Response {
   fn(req: Request) { layer(req, next) }
 }
+
+fn digit(c: Int) -> Result[Int, String] {
+  if c >= 48 && c <= 57 { return Ok(c - 48) }
+  if c >= 65 && c <= 70 { return Ok(c - 55) }
+  if c >= 97 && c <= 102 { return Ok(c - 87) }
+  Err("invalid percent encoding")
+}
+
+fn component(s: String, form: Bool) -> Result[String, String] {
+  let input = bytes.utf8(s)?
+  let mut data: Array[Int] = []
+  let mut i = 0
+  while i < input.len() {
+    let c = input[i]
+    if c == 37 {
+      if i + 2 >= input.len() { return Err("truncated percent encoding") }
+      data = data.push(digit(input[i + 1])? * 16 + digit(input[i + 2])?)
+      i += 3
+    } else {
+      data = data.push(if form && c == 43 { 32 } else { c })
+      i += 1
+    }
+  }
+  bytes.from_utf8(data)
+}
+
+pub fn query(req: Request) -> Result[Array[(String, String)], String] {
+  if req.path.byte_len() > 8192 || req.path.contains("#") { return Err("invalid request target") }
+  let parts = req.path.split("?")
+  let mut fields: Array[(String, String)] = []
+  if parts.len() <= 1 { return Ok(fields) }
+  let tail = parts.iter().skip(1).collect().join("?")
+  for part in tail.split("&") {
+    if !part.is_empty() {
+      if fields.len() >= 256 { return Err("too many query parameters") }
+      let pair = part.split("=")
+      let key = component(pair[0], true)?
+      let value = component(pair.iter().skip(1).collect().join("="), true)?
+      fields = fields.push((key, value))
+    }
+  }
+  Ok(fields)
+}
+
+pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String, String)]], String] {
+  if !pattern.starts_with("/") || pattern.byte_len() > 8192 || pattern.contains("?") || pattern.contains("#") {
+    return Err("invalid route pattern")
+  }
+  if !req.path.starts_with("/") || req.path.byte_len() > 8192 || req.path.contains("#") { return Err("invalid request target") }
+  let keys = pattern.split("/")
+  let values = req.path.split("?")[0].split("/")
+  let mut matched = keys.len() == values.len()
+  let mut fields: Array[(String, String)] = []
+  for i in 0..<keys.len() {
+    let key = keys[i]
+    let value = component(values.get(i).unwrap_or(""), false)?
+    if key.contains("{") || key.contains("}") {
+      let raw = bytes.utf8(key)?
+      if raw.len() < 3 || raw[0] != 123 || raw[raw.len() - 1] != 125 { return Err("invalid path parameter") }
+      let name = bytes.from_utf8(raw.iter().skip(1).take(raw.len() - 2).collect())?
+      if name.contains("{") || name.contains("}") || name.trim() != name { return Err("invalid path parameter") }
+      if fields.len() >= 256 { return Err("too many path parameters") }
+      for field in fields {
+        if field.0 == name { return Err("duplicate path parameter") }
+      }
+      if value.is_empty() { matched = false }
+      fields = fields.push((name, value))
+    } else if key != value {
+      matched = false
+    }
+  }
+  if !matched { return Ok(None) }
+  Ok(Some(fields))
+}
+
+pub fn route_params(method: String, pattern: String, handle: fn(Request, Array[(String, String)]) -> Response, fallback: fn(Request) -> Response) -> fn(Request) -> Response {
+  fn(req: Request) {
+    if req.method != method {
+      fallback(req)
+    } else {
+      match path_params(pattern, req) {
+        Ok(Some(fields)) => handle(req, fields),
+        Ok(None) => fallback(req),
+        Err(reason) => empty(400),
+      }
+    }
+  }
+}

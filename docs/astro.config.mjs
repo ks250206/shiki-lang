@@ -26,7 +26,7 @@ export default defineConfig({
         {label: '非同期処理と入出力', items: ['guide/async', 'guide/concurrency', 'guide/http-server', 'guide/websocket', 'guide/http3', 'guide/webrtc', 'guide/transfer', 'guide/gc', 'guide/files', 'guide/crypto', 'guide/data-exchange', 'guide/database', 'guide/formats', 'guide/daylight', 'guide/localization']},
         {label: '科学計算', items: ['guide/science', 'guide/bigfloat', 'guide/timeseries', 'guide/linear', 'guide/autodiff', 'guide/tensor-grad', 'guide/neural', 'guide/gpu-inference', 'guide/ai-services', 'guide/data-science', 'guide/numerics', 'guide/classification', 'guide/images', 'guide/plot', 'guide/complex', 'guide/fft', 'guide/eis']},
         {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/iterator-search', 'next/collections', 'next/modules', 'next/traits', 'guide/type-system', 'next/packages']},
-        {label: '他言語との連携', items: ['guide/javascript', 'guide/interop', 'guide/csharp']},
+        {label: '他言語との連携', items: ['guide/javascript', 'guide/interop', 'guide/wit', 'guide/csharp']},
         {label: '配布と性能', items: ['guide/distribution', 'guide/profile']},
         {label: 'リファレンス', items: ['reference/std', 'reference/http', 'reference/effects', 'reference/syntax', 'reference/cli', 'reference/compatibility', 'reference/status', 'reference/roadmap']},
       ],

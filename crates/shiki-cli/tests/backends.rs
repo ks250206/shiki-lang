@@ -606,3 +606,68 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
         }
     }
 }
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn async_callbacks_resolve_the_parameter_before_a_shadowed_global() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("callback.shiki");
+    fs::write(
+        &path,
+        r#"
+async fn handler(x: Int) -> Int effects { Async } { 0 }
+async fn increment(x: Int) -> Int effects { Async } { x + 1 }
+async fn run(handler: async fn(Int) -> Int effects { Async | e }) -> Int effects { Async | e } {
+  await handler(41)
+}
+async fn main() effects { Async, Console } {
+  println(await run(increment))
+}
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "js", "native", "wasm"] {
+        let result = cli(&["run", path.to_str().unwrap(), "--target", target]);
+        assert!(result.status.success(), "{target}: {result:?}");
+        assert_eq!(result.stdout, b"42\n", "{target}");
+    }
+}
+
+#[test]
+fn portable_codegen_rejects_called_host_functions_and_foreign_stubs() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("local.shiki");
+    for (src, marker) in [
+        (
+            r#"extern "C" fn twice(n: Int) -> Int effects { Unsafe }
+async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
+            "twice",
+        ),
+        (
+            r#"import std.uuid
+async fn main() effects { Async, Random } { let result = await uuid.v4() }"#,
+            "Uuid.v4",
+        ),
+    ] {
+        fs::write(&path, src).unwrap();
+        for target in ["native", "wasm"] {
+            let result = cli(&[
+                "build",
+                path.to_str().unwrap(),
+                "--target",
+                target,
+                "--format=json",
+            ]);
+            let diagnostic: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+            assert_eq!(diagnostic["code"], "SHK-B001", "{diagnostic}");
+            if marker == "twice" {
+                assert_eq!(diagnostic["span"]["startByte"], src.find(marker).unwrap());
+            } else {
+                assert!(
+                    diagnostic["message"].as_str().unwrap().contains(marker),
+                    "{diagnostic}"
+                );
+            }
+        }
+    }
+}

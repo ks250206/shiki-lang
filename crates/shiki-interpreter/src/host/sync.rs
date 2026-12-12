@@ -1,14 +1,15 @@
-//! No resource holds a guest value. This keeps the ownership graph acyclic
-//! even when an immutable closure captures several handles.
-use super::{Control, LIMIT, Result, Value, array, int, string, text};
+//! Cancellation-aware synchronization primitives for the native interpreter.
+mod atomic;
+mod storage;
+use super::{Control, LIMIT, Result, Value, array, int};
+use atomic::{Atomic, bits};
 use shiki_syntax::{Literal, Span, TUPLE};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicI64, Ordering::SeqCst},
-    },
+    sync::{Arc, Mutex, atomic::Ordering::SeqCst},
 };
+pub(crate) use storage::Graph;
+use storage::{Item, Node};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(super) fn handle<T: Send + Sync + 'static>(v: &Value) -> Arc<T> {
@@ -25,9 +26,58 @@ fn capacity(v: &Value) -> Result<usize> {
     }
 }
 
+struct Channel {
+    node: Node,
+    queue: Mutex<Queue>,
+}
+
+pub(crate) struct Cell {
+    node: Node,
+    gate: Arc<Semaphore>,
+    state: Mutex<Item>,
+}
+
+impl Cell {
+    fn new(ctrl: &Control, value: &Value) -> Result<Self> {
+        let state = Item::new(value)?;
+        let node = Node::new(ctrl);
+        node.attach(&state)?;
+        Ok(Self {
+            node,
+            gate: Arc::new(Semaphore::new(1)),
+            state: Mutex::new(state),
+        })
+    }
+    pub(crate) fn from_handle(value: &Value) -> Option<&Self> {
+        if let Value::Handle(_, data) = value {
+            data.downcast_ref()
+        } else {
+            None
+        }
+    }
+    pub(crate) fn read(&self) -> Value {
+        self.state.lock().unwrap().value.clone()
+    }
+    pub(crate) fn commit(
+        &self,
+        control: &Control,
+        value: &Value,
+    ) -> std::result::Result<(), String> {
+        let item = Item::new(value).map_err(|e| e.to_string())?;
+        let mut state = self.state.lock().unwrap();
+        if control.cancelled() {
+            return Err("task cancelled".into());
+        }
+        self.node.attach(&item).map_err(|e| e.to_string())?;
+        self.node.detach(&state);
+        *state = item;
+        Ok(())
+    }
+}
+
 struct Queue {
     capacity: usize,
-    items: VecDeque<String>,
+    items: VecDeque<Item>,
     bytes: usize,
     closed: bool,
 }
@@ -41,22 +91,25 @@ impl Queue {
             closed: false,
         }
     }
-    fn try_send(&mut self, msg: &str) -> Result<bool> {
+    fn try_send(&mut self, node: &Node, msg: &mut Option<Item>) -> Result<bool> {
         if self.closed {
             return Err("channel closed".into());
         }
-        if self.items.len() == self.capacity || self.bytes + msg.len() > LIMIT {
+        if self.items.len() == self.capacity || self.bytes + msg.as_ref().unwrap().bytes > LIMIT {
             return Ok(false);
         }
-        self.items.push_back(msg.to_owned());
-        self.bytes += msg.len();
+        let item = msg.take().unwrap();
+        node.attach(&item)?;
+        self.bytes += item.bytes;
+        self.items.push_back(item);
         Ok(true)
     }
-    fn try_receive(&mut self) -> Option<Option<String>> {
+    fn try_receive(&mut self, node: &Node) -> Option<Option<Value>> {
         match self.items.pop_front() {
             Some(v) => {
-                self.bytes -= v.len();
-                Some(Some(v))
+                node.detach(&v);
+                self.bytes -= v.bytes;
+                Some(Some(v.value))
             }
             None if self.closed => Some(None),
             None => None,
@@ -69,7 +122,8 @@ impl Control {
         &self,
         gate: &Value,
     ) -> std::result::Result<OwnedSemaphorePermit, String> {
-        let gate = handle::<Semaphore>(gate);
+        let gate = Cell::from_handle(gate)
+            .map_or_else(|| handle::<Semaphore>(gate), |cell| cell.gate.clone());
         if let Ok(permit) = gate.clone().try_acquire_owned() {
             return Ok(permit);
         }
@@ -89,23 +143,29 @@ impl Control {
     pub(super) async fn resource(&self, op: &str, a: &[Value]) -> Result<Value> {
         let unit = Value::Lit(Literal::Unit);
         match op {
-            "Atomic.new" => Ok(Value::Handle(
-                "Atomic",
-                Arc::new(AtomicI64::new(a[0].integer())),
-            )),
-            "Atomic.load" => Ok(int(handle::<AtomicI64>(&a[0]).load(SeqCst))),
+            "Atomic.new" => Ok(Value::Handle("Atomic", Arc::new(Atomic::new(&a[0])))),
+            "Atomic.load" => Ok(handle::<Atomic>(&a[0]).load()),
+            "Atomic.store" => {
+                handle::<Atomic>(&a[0]).word.store(bits(&a[1]), SeqCst);
+                Ok(unit)
+            }
             "Atomic.fetch_add" => {
                 let delta = a[1].integer();
-                let prior = handle::<AtomicI64>(&a[0])
+                let prior = handle::<Atomic>(&a[0])
+                    .word
                     .try_update(SeqCst, SeqCst, |v| v.checked_add(delta))
                     .map_err(|_| "atomic integer overflow")?;
                 Ok(int(prior))
             }
             "Atomic.compare_exchange" => {
-                let changed = handle::<AtomicI64>(&a[0])
-                    .compare_exchange(a[1].integer(), a[2].integer(), SeqCst, SeqCst)
+                let changed = handle::<Atomic>(&a[0])
+                    .word
+                    .compare_exchange(bits(&a[1]), bits(&a[2]), SeqCst, SeqCst)
                     .is_ok();
                 Ok(Value::Lit(Literal::Bool(changed)))
+            }
+            "Mutex.new" if !a.is_empty() => {
+                Ok(Value::Handle("Mutex", Arc::new(Cell::new(self, &a[0])?)))
             }
             "Mutex.new" => Ok(Value::Handle("Mutex", Arc::new(Semaphore::new(1)))),
             "Semaphore.new" => Ok(Value::Handle(
@@ -114,24 +174,29 @@ impl Control {
             )),
             "Channel.new" => Ok(Value::Handle(
                 "Channel",
-                Arc::new(Mutex::new(Queue::new(capacity(&a[0])?))),
+                Arc::new(Channel {
+                    node: Node::new(self),
+                    queue: Mutex::new(Queue::new(capacity(&a[0])?)),
+                }),
             )),
             "Channel.close" => {
-                handle::<Mutex<Queue>>(&a[0]).lock().unwrap().closed = true;
+                handle::<Channel>(&a[0]).queue.lock().unwrap().closed = true;
                 self.ready.notify_waiters();
                 Ok(unit)
             }
             "Channel.send" => {
-                let channel = handle::<Mutex<Queue>>(&a[0]);
-                let msg = text(&a[1]);
-                if msg.len() > LIMIT {
-                    return Err("message exceeds 64 KiB".into());
-                }
+                let channel = handle::<Channel>(&a[0]);
+                let mut msg = Some(Item::new(&a[1])?);
                 loop {
                     // Register before checking capacity so a receive between
                     // the check and the await cannot be missed.
                     let ready = self.ready.notified();
-                    if channel.lock().unwrap().try_send(msg)? {
+                    if channel
+                        .queue
+                        .lock()
+                        .unwrap()
+                        .try_send(&channel.node, &mut msg)?
+                    {
                         self.ready.notify_waiters();
                         return Ok(unit);
                     }
@@ -144,15 +209,15 @@ impl Control {
                 if !(1..=crate::check::MAX_TASKS).contains(&channels.len()) {
                     return Err("expected 1..32 channels".into());
                 }
-                let queues: Vec<_> = channels.iter().map(handle::<Mutex<Queue>>).collect();
+                let queues: Vec<_> = channels.iter().map(handle::<Channel>).collect();
                 loop {
                     let ready = self.ready.notified();
                     for (i, q) in queues.iter().enumerate() {
-                        if let Some(item) = q.lock().unwrap().try_receive() {
+                        if let Some(item) = q.queue.lock().unwrap().try_receive(&q.node) {
                             self.ready.notify_waiters();
                             let span = Span::default();
                             let v = match item {
-                                Some(s) => Value::variant("Some", vec![string(s)], span),
+                                Some(v) => Value::variant("Some", vec![v], span),
                                 None => Value::variant("None", vec![], span),
                             }
                             .map_err(|e| e.message)?;

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 impl Globals<'_> {
     pub fn codec(&self, ty: &Ty, csv: bool, span: Span) -> Fallible<Shape> {
         let shape = self.shape(ty, span, 0, &mut 2048)?;
-        if csv && !shape.is_table() {
+        if csv && !shape.is_table(false) {
             return Err(Diagnostic::new(
                 "SHK-T011",
                 span,
@@ -95,7 +95,9 @@ fn bounded(ty: &Ty, budget: &mut usize) -> bool {
     *budget -= 1;
     match ty {
         Ty::Named(_, args) => args.iter().all(|t| bounded(t, budget)),
-        Ty::Option(t) | Ty::Array(t) | Ty::Set(t) | Ty::Iterator(t) => bounded(t, budget),
+        Ty::Option(t) | Ty::Array(t) | Ty::Set(t) | Ty::Iterator(t) | Ty::Shared(_, t) => {
+            bounded(t, budget)
+        }
         Ty::Map(a, b) | Ty::Result(a, b) => bounded(a, budget) && bounded(b, budget),
         Ty::Function(args, r, _) => bounded(r, budget) && args.iter().all(|t| bounded(t, budget)),
         _ => true,
@@ -109,7 +111,7 @@ impl Shape {
                 matches!(t, Self::Int | Self::Float | Self::Text | Self::Char | Self::Bool)))
     }
 
-    fn is_table(&self) -> bool {
+    pub(crate) fn is_table(&self, blobs: bool) -> bool {
         let Self::Array(row) = self else {
             return false;
         };
@@ -126,7 +128,7 @@ impl Shape {
                 matches!(
                     t,
                     Self::Int | Self::Float | Self::Bool | Self::Text | Self::Char
-                )
+                ) || blobs && matches!(t, Self::Array(item) if matches!(**item, Self::Int))
             })
     }
 

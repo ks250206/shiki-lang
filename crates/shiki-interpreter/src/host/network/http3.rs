@@ -18,7 +18,7 @@ impl Policy {
             .find(|e| e.address == address && e.name == name)
             .ok_or_else(denied)?;
         #[cfg(feature = "http3")]
-        return endpoint.request_h3(&a[2..]).await;
+        return endpoint.request_h3(&a[2..], self.receive_limit.0).await;
         #[cfg(not(feature = "http3"))]
         {
             let _ = endpoint;
@@ -29,7 +29,7 @@ impl Policy {
 
 #[cfg(feature = "http3")]
 impl super::Endpoint {
-    async fn request_h3(&self, args: &[Value]) -> Result<Value> {
+    async fn request_h3(&self, args: &[Value], limit: usize) -> Result<Value> {
         use crate::host::web;
         use quinn::{ClientConfig, TransportConfig, crypto::rustls::QuicClientConfig};
         use std::{sync::Arc, time::Duration};
@@ -68,7 +68,7 @@ impl super::Endpoint {
         let connection = endpoint
             .connect_with(config, self.address, &self.name)?
             .await?;
-        let response = exchange(connection, request).await;
+        let response = exchange(connection, request, limit).await;
         // Give QUIC a bounded chance to deliver CONNECTION_CLOSE. Cancellation
         // drops the entire per-call runtime, including its socket driver.
         endpoint.close(h3::error::Code::H3_NO_ERROR.value().try_into()?, b"");
@@ -81,6 +81,7 @@ impl super::Endpoint {
 async fn exchange(
     connection: quinn::Connection,
     request: hyper::Request<Vec<u8>>,
+    limit: usize,
 ) -> Result<hyper::Response<Vec<u8>>> {
     use super::LIMIT;
     use hyper::{
@@ -122,7 +123,7 @@ async fn exchange(
         let mut data = Vec::new();
         while let Some(mut chunk) = stream.recv_data().await? {
             let n = chunk.remaining();
-            if n > LIMIT - data.len() {
+            if n > limit - data.len() {
                 return Err("HTTP/3 body exceeds 64 KiB".into());
             }
             data.extend_from_slice(&chunk.copy_to_bytes(n));

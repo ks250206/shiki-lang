@@ -108,7 +108,9 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         ),
         "Regex.is_match" => (vec![Str, Str], Bool),
         "Regex.find" => (vec![Str, Str], Ty::Option(Box::new(Str))),
-        "Regex.find_all" => (vec![Str, Str], Array(Box::new(Str))),
+        "Regex.capture" => (vec![Str, Str, Int], Ty::Option(Box::new(Str))),
+        "Regex.capture_named" => (vec![Str, Str, Str], Ty::Option(Box::new(Str))),
+        "Regex.split" | "Regex.find_all" => (vec![Str, Str], Array(Box::new(Str))),
         "Regex.replace_all" => (vec![Str, Str, Str], Str),
         "Bytes.utf8" | "Bytes.from_hex" | "Bytes.from_base64" | "Uuid.bytes" => {
             (vec![Str], bytes())

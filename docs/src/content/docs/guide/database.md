@@ -87,9 +87,71 @@ async fn summary(channel: Int) -> Result[Array[Summary], String] effects { Async
 }
 ```
 
+## 型の異なる値を束縛する
+
+`Sql.query_params` はメモリ内の読み取り専用問い合わせです。`sqlite` で許可します。引数がない場合は `()`、1個なら値そのもの、2個以上ならタプルを使います。整数配列をパラメーター一覧とする従来の `Sql.query` も引き続き使えます。
+
+```shiki
+struct Sample {
+  name: String,
+  volts: F64,
+  active: Bool,
+  memo: Option[String],
+  payload: Array[Int],
+}
+
+async fn sample() -> Result[Array[Sample], String] effects { Async, Database } {
+  let missing: Option[String] = None
+  await Sql.query_params(
+    "SELECT ?1 AS name, ?2 AS volts, ?3 AS active, ?4 AS memo, ?5 AS payload",
+    ("東", 1.5, true, missing, [0, 127, 255])
+  )
+}
+```
+
+| Shiki | SQLite |
+| --- | --- |
+| `Int` | 符号付き64ビット整数 |
+| `F64` | 有限の実数 |
+| `Bool` | 整数の 0 または 1 |
+| `String` | UTF-8 の TEXT |
+| `Array[Int]` | 各要素が 0〜255 の BLOB |
+| `Option[T]` | `Some` は上記の値、`None` は NULL |
+
+`Sql.transaction_params` は `database.transactions` で指定した複数の SQL 文を順に実行します。次の例では、あらかじめホストが `samples(id INTEGER PRIMARY KEY, name TEXT, volts REAL, active INTEGER, memo TEXT, payload BLOB)` を作成し、次の操作を登録しておきます。
+
+```json
+{
+  "database": {
+    "path": "samples.sqlite3",
+    "transactions": {
+      "save": [
+        "INSERT INTO samples VALUES (?1,?2,?3,?4,?5,?6)",
+        "UPDATE samples SET volts=volts+?1 WHERE id=?2",
+        "SELECT name,volts,active,memo,payload FROM samples WHERE id=?1"
+      ]
+    }
+  }
+}
+```
+
+```shiki
+struct Sample {
+  name: String, volts: F64, active: Bool, memo: Option[String], payload: Array[Int],
+}
+
+async fn save() -> Result[Array[Sample], String] effects { Async, Database } {
+  let missing: Option[String] = None
+  let values = (3, "東", 1.5, true, missing, [0, 127, 255])
+  await Sql.transaction_params("save", (values, (0.25, 3), 3))
+}
+```
+
+複数文なら外側のタプルの各要素が順に1文分です。上の例では1件を保存し、その電圧を 0.25 加算してから読み取ります。1文の操作ではその文の引数を直接渡します。1文につき256個、合計64 KiBまで束縛できます。最後に列名、型、NULL の可否、BLOB を含む結果全体のサイズを検査します。途中の文や最後の検査が失敗したときは全変更を取り消します。
+
 ## 期限とアクセス範囲
 
 - 待ち時間を短くするときは `await Task.timeout(500, summary(7))` のようにミリ秒で指定します。外側の `Err("timeout")` は期限切れです。内側の `Err` は SQL の処理や結果の検査に失敗したことを表します。
 - ロック待ちや計算の途中で中止を検知したら未確定の変更を取り消します。確定直後に期限を迎えた場合、変更はすでに保存されている可能性があります。追加処理を再実行する前に記録を確認してください。
-- 登録した操作は、呼び出し側が異なる整数を選んで何度も実行できます。許可する文とテーブルの制約を確認してください。集計だけを許可する場合は `transactions` に `summary` だけを残します。
+- 登録した操作は、呼び出し側が異なる引数を選んで何度も実行できます。許可する文とテーブルの制約を確認してください。集計だけを許可する場合は `transactions` に `summary` だけを残します。
 - SQLite はデータベースと同じディレクトリにジャーナルなどを作ることがあります。信頼できる専用ディレクトリ内の既存ファイルを使ってください。シンボリックリンクは指定できません。

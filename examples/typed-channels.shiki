@@ -1,0 +1,28 @@
+struct Reading { station: String, value: Int }
+enum Event { Sample(Reading), Stop }
+
+async fn publish(out: Channel[Event]) -> Result[Unit, String] effects { Async } {
+  (await Channel.send(out, Sample(Reading { station: "北", value: 21 })))?
+  await Channel.send(out, Stop)
+}
+
+async fn collect(input: Channel[Event]) -> Result[Unit, String] effects { Async, Console } {
+  while true {
+    match (await Channel.recv(input))? {
+      Some(Sample(reading)) => {
+        println(reading.station)
+        println(reading.value)
+      },
+      Some(Stop) => break,
+      None => break,
+    }
+  }
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let events = (await Channel.new[Event](1))?
+  let jobs = await Task.join(publish(events), collect(events))
+  jobs[0]?
+  jobs[1]
+}
