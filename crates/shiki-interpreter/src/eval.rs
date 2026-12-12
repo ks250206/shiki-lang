@@ -470,6 +470,9 @@ impl Vm<'_> {
                 if let Some(fun) = local {
                     return self.apply(&fun, args, span);
                 }
+                if let Some(schema) = self.globals.codecs.get(&n.span) {
+                    return Ok(schema.run(&n.text, &args[0], span)?);
+                }
                 match n.text.as_str() {
                     "Map.new" => Value::Map(Default::default(), 1),
                     "Set.new" => Value::Set(Default::default()),

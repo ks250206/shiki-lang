@@ -61,6 +61,9 @@ impl Checked<'_> {
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
         }
+        if !self.globals.codecs.is_empty() {
+            writeln!(out, "mod codec {{\n{}\n}}", include_str!("codec.rs")).unwrap();
+        }
         out.push_str(include_str!("compiled.rs.in"));
         let mut funcs = String::new();
         let mut methods = String::new();
@@ -277,6 +280,10 @@ impl Lower<'_> {
             Call(n, a) => {
                 let args = self.args(a);
                 let id = n.text.as_str();
+                if let Some(schema) = self.checked.globals.codecs.get(&n.span) {
+                    let shape = schema.source();
+                    return format!("must(({shape}).run({id:?},&{args}[0],{s:?}))");
+                }
                 match id {
                     _ if self.locals.contains(id) => format!(
                         "finish(Engine(d).apply(&{}.clone(),{args},{s:?}))",

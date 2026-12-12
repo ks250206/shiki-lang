@@ -1121,6 +1121,8 @@ impl<'a> Parser<'a> {
         }
         if self.at(".")
             && (matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
+                || matches!(name.text.as_str(), "Csv" | "Json")
+                    && matches!(self.next_text(), "encode" | "decode")
                 || matches!(
                     name.text.as_str(),
                     "Task"

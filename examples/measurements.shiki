@@ -1,0 +1,47 @@
+struct Measurement { name: String, voltage_v: F64, current_a: F64 }
+struct Report { count: Int, mean_w: F64, min_w: F64, max_w: F64 }
+
+fn power(voltage: Quantity[F64, Volt], current: Quantity[F64, Ampere]) -> Quantity[F64, Watt] {
+  voltage * current
+}
+
+fn summarize(text: String) -> Result[Report, String] {
+  let rows: Array[Measurement] = Csv.decode(text)?
+  if rows.is_empty() {
+    return Err("no measurements")
+  }
+  let mut total = Quantity[F64, Watt](0.0)
+  let mut low = 0.0
+  let mut high = 0.0
+  for (i, row) in rows.iter().enumerate() {
+    let context = "CSV record " + (i + 2).to_string()
+    if row.name.trim().is_empty() {
+      return Err(context + ": empty name")
+    }
+    let p = power(Quantity[F64, Volt](row.voltage_v), Quantity[F64, Ampere](row.current_a))
+    if !p.value().is_finite() {
+      return Err(context + ": power overflow")
+    }
+    if i == 0 || p.value() < low { low = p.value() }
+    if i == 0 || p.value() > high { high = p.value() }
+    total = total + p
+  }
+  if !total.value().is_finite() {
+    return Err("sum overflow")
+  }
+  let mean = total.value() / rows.len().to_f64()
+  Ok(Report { count: rows.len(), mean_w: mean, min_w: low, max_w: high })
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let args = (await Cli.args())?
+  let src = args.get(0).ok_or("expected input.csv or -")?
+  let dst = args.get(1).ok_or("expected output.json")?
+  let input = if src == "-" { await Cli.stdin() } else { await Fs.read_text(src) }
+  let text = input.map_err(fn(e: String) { src + ": " + e })?
+  let report = summarize(text).map_err(fn(e: String) { src + ": " + e })?
+  let json = Json.encode(report)?
+  (await Fs.write_text(dst, json + "\n")).map_err(fn(e: String) { dst + ": " + e })?
+  println(json)
+  Ok(())
+}

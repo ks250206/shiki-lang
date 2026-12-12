@@ -1,0 +1,105 @@
+---
+title: 計測 CSV から JSON へ
+description: CSV を型の付いた配列として読み、電圧と電流から電力を集計する。JSON で構造体と列挙型を保存する。
+---
+
+[Playground で計測値を編集して試す](../../playground/?example=exchange)
+
+ブラウザ版では CSV を文字列で渡し、各行の電力を JSON で表示します。電流の値を変えると出力がどう変わるか試せます。
+
+[CLI の開発版](../rc/) には、[計測プログラム](https://github.com/ks250206/shiki-lang/blob/main/examples/measurements.shiki) と次のデータを同梱しています。
+
+```csv title="examples/measurements.csv"
+name,voltage_v,current_a
+"cell, A",3.5,2
+電池B,4,1.5
+cell-C,2.5,2
+```
+
+## 電力のレポートを作る
+
+展開したフォルダで、次の設定を `files.json` として保存します。`examples` に読み取り、`reports` に新規作成の権限を与えます。
+
+```json title="files.json"
+{"read_root":"examples","create_root":"reports"}
+```
+
+```sh
+mkdir reports
+./shiki run examples/measurements.shiki --policy files.json -- measurements.csv report.json
+```
+
+標準出力と `reports/report.json` に、測定点の数と電力の最大値、算術平均、最小値が出ます。電力の単位は W です。
+
+```json
+{"count":3,"max_w":7.0,"mean_w":6.0,"min_w":5.0}
+```
+
+入力元に `-` を指定すると、[標準入力](../files/) も使えます。次は macOS と Linux の例です。既存ファイルを保護するため、出力先の名前を変えています。
+
+```sh
+./shiki run examples/measurements.shiki --policy files.json --stdin -- - second.json <examples/measurements.csv
+```
+
+## CSV の列から型を決める
+
+`Csv.decode(text)` は `Result[Array[T], String]` を返します。`T` は列名と一致するフィールドを持つ構造体です。次の例では `?` でエラーを呼び出し元に返すため、変数には成功時の型を指定します。
+
+```shiki
+struct Measurement { name: String, voltage_v: F64, current_a: F64 }
+
+fn power(v: Quantity[F64, Volt], i: Quantity[F64, Ampere]) -> Quantity[F64, Watt] {
+  v * i
+}
+
+fn first_watts(text: String) -> Result[F64, String] {
+  let rows: Array[Measurement] = Csv.decode(text)?
+  let row = rows.first().ok_or("no measurements")?
+  let v = Quantity[F64, Volt](row.voltage_v)
+  let i = Quantity[F64, Ampere](row.current_a)
+  Ok(power(v, i).value())
+}
+
+fn main() effects { Console } {
+  println(first_watts("name,voltage_v,current_a\n\"cell, A\",3.5,2"))
+}
+```
+
+```text title="実行結果"
+Ok(7)
+```
+
+`voltage_mv` のように異なる見出しは読み込み時に拒否されます。値の単位は見出しの宣言を前提とします。数値だけから実際の単位を判定したり、自動換算したりはしません。`power` に電流と電圧を逆順で渡すと[単位の検査](../science/)で失敗します。
+
+- 先頭行は見出しです。列順は自由で、全列が 1 回ずつ必要です。`Csv.encode(rows)` はフィールド名の昇順で、見出しと CRLF を含む `Result[String, String]` を返します。
+- 列は `Int`、有限な `F64`、`Bool`、`Char`、`String` と、それぞれを包む `Option` に対応します。空白は保存します。`Option[String]` の空欄は `None`、`""` は `Some("")` です。
+- LF と CRLF、先頭の UTF-8 BOM、引用符内の改行とカンマ、`""` で表す二重引用符を扱えます。不正な数値の例では `CSV record 2, current_a: expected finite F64` のように、見出しから数えたレコード番号と列名で場所を示します。
+
+## JSON で構造体を往復する
+
+`Json.encode(value)` は `Result[String, String]` を返します。`Json.decode(text)` は戻り値や変数の型から読み込む形を決めます。失敗の説明は `String` です。
+
+```shiki
+enum Status[T] { Pending, Ready(T) }
+struct Report { label: String, state: Status[Int], note: Option[String] }
+
+fn main() effects { Console } {
+  let value = Report { label: "電池B", state: Ready(3), note: None }
+  let json = Json.encode(value).unwrap_or("")
+  println(json)
+  let result: Result[Report, String] = Json.decode(json)
+  assert result == Ok(value)
+}
+```
+
+```text title="実行結果"
+{"label":"電池B","note":null,"state":{"Ready":[3]}}
+```
+
+構造体はオブジェクト、配列とタプルは配列、列挙型はバリアント名をキーとするオブジェクトです。引数のない `Pending` は `{"Pending":[]}` です。`Option` フィールドは省略または `null` なら `None` です。未知のキー、重複キー、必須項目の欠落、型の不一致は `Err` になります。
+
+## 対応範囲
+
+変換部分は Playground、CLI のインタプリタ、ネイティブと Wasm の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。
+
+入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。具体化済みの型を使ってください。再帰型、二重の `Option`、関数、`Map`、`newtype` や物理量の直接変換には対応していません。制約付きの型を作るときは基底型に読み込み、`try_from` を呼びます。

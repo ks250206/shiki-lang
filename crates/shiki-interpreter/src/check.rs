@@ -89,7 +89,8 @@ fn infer_program<'a>(
     holes: &mut Vec<Hole>,
 ) -> Fallible<Checked<'a>> {
     let proofs = crate::kernel::verify(program, None)?;
-    let globals = Globals::collect(program, layout)?;
+    let mut globals = Globals::collect(program, layout)?;
+    let mut codecs = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
@@ -119,6 +120,7 @@ fn infer_program<'a>(
             captures: &mut captures,
             comparisons: vec![],
             numeric_operands: vec![],
+            codecs: vec![],
             keys: vec![],
             holes: vec![],
             effects: &f.effects,
@@ -202,7 +204,12 @@ fn infer_program<'a>(
             }
             types.insert(span, ty);
         }
+        for (span, ty, csv) in checker.codecs {
+            let ty = checker.inf.resolve(&ty);
+            codecs.insert(span, globals.codec(&ty, csv, span)?);
+        }
     }
+    globals.codecs = codecs;
     Ok(Checked {
         proofs,
         globals,
@@ -222,6 +229,7 @@ struct Checker<'a> {
     captures: &'a mut HashMap<Span, HashSet<String>>,
     comparisons: Vec<(Span, Ty)>,
     numeric_operands: Vec<(Span, Ty)>,
+    codecs: Vec<(Span, Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
     effects: &'a Effects,
@@ -483,6 +491,22 @@ impl Checker<'_> {
     fn call(&mut self, name: &Name, args: &[Expr]) -> Fallible<Ty> {
         if let Some((ty, _)) = self.lookup(name)? {
             return self.apply(name, ty, args);
+        }
+        if matches!(
+            name.text.as_str(),
+            "Json.encode" | "Json.decode" | "Csv.encode" | "Csv.decode"
+        ) {
+            arity(name, 1, args.len())?;
+            let data = self.inf.fresh();
+            let encode = name.text.ends_with(".encode");
+            let input = if encode { &data } else { &Ty::String };
+            if self.expect(&args[0], input)? == Ty::Never {
+                return Ok(Ty::Never);
+            }
+            self.codecs
+                .push((name.span, data.clone(), name.text.starts_with("Csv.")));
+            let result = if encode { Ty::String } else { data };
+            return Ok(Ty::Result(Box::new(result), Box::new(Ty::String)));
         }
         if matches!(name.text.as_str(), "Map.new" | "Set.new") {
             arity(name, 0, args.len())?;

@@ -1,0 +1,21 @@
+struct Input { name: String, voltage_v: F64, current_a: F64 }
+struct Output { name: String, power_w: F64 }
+
+fn report(csv: String) -> Result[String, String] {
+  let rows: Array[Input] = Csv.decode(csv)?
+  let values = rows.iter().map(fn(row: Input) {
+      let voltage = Quantity[F64, Volt](row.voltage_v)
+      let current = Quantity[F64, Ampere](row.current_a)
+      let power: Quantity[F64, Watt] = voltage * current
+      Output { name: row.name, power_w: power.value() }
+    }).collect()
+  Json.encode(values)
+}
+
+fn main() effects { Console } {
+  let csv = "name,voltage_v,current_a\nA,3.5,2\nB,4.0,1.5\n"
+  match report(csv) {
+    Ok(json) => println(json),
+    Err(message) => println(message),
+  }
+}

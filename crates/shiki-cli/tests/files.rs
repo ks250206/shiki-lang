@@ -123,3 +123,50 @@ fn directories_and_console_streams() {
     let out = run(base, MEAN, &["--stdin"], b" 1\n2\n");
     assert_eq!(out.stdout, b"1.50\n");
 }
+
+#[test]
+fn measurements_validate_csv_units_and_write_a_report() {
+    const APP: &str = include_str!("../../../examples/measurements.shiki");
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("out")).unwrap();
+    fs::write(base.join("policy.json"), r#"{"create_root":"out"}"#).unwrap();
+    let report = |s: &[u8]| {
+        run(
+            base,
+            APP,
+            &[
+                "--policy",
+                "policy.json",
+                "--stdin",
+                "--",
+                "-",
+                "report.json",
+            ],
+            s,
+        )
+    };
+    for (s, error) in [
+        ("name,voltage_mv,current_a\na,5,1", "voltage_mv"),
+        (
+            "name,voltage_v,current_a\na,5,NaN",
+            "CSV record 2, current_a",
+        ),
+        ("name,voltage_v,current_a\na,1e308,10", "power overflow"),
+        ("name,voltage_v,current_a\n,5,2", "empty name"),
+        ("name,voltage_v,current_a\n", "no measurements"),
+    ] {
+        fails(report(s.as_bytes()), error);
+        assert!(!base.join("out/report.json").exists());
+    }
+    let output = report(include_bytes!("../../../examples/measurements.csv"));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(base.join("out/report.json")).unwrap(),
+        output.stdout
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"count":3,"min_w":5.0,"mean_w":6.0,"max_w":7.0})
+    );
+}
