@@ -1,0 +1,27 @@
+import std.pde as pde
+import std.sparse as sp
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let n = 32
+  let h = 1.0 / n.to_f64()
+  let zero = pde.Dirichlet(0.0)
+  let pi = 3.141592653589793
+  let wave = (0..<n).map(fn(i: Int) { (pi * (i.to_f64() + 0.5) * h).sin() }).collect()
+
+  // u_t = u_xx, t = 0.05
+  let line = pde.laplacian1d(n, h, [zero, zero])?
+  let u = pde.crank_nicolson_steps(line, wave, 1.0, 0.05 / n.to_f64(), n, 1.0e-12, n, sp.IC0)?
+  let mid = n / 2
+  println((u[mid] - wave[mid] * (-pi * pi * 0.05).exp()).abs())
+
+  // -Δu = 2π² sin(πx) sin(πy)
+  let g = pde.grid2d(n, n, h, h)?
+  let square = pde.laplacian2d(g, [zero, zero, zero, zero])?
+  let f = pde.sample2d(g, fn(x: F64, y: F64) {
+    2.0 * pi * pi * (pi * x).sin() * (pi * y).sin()
+  })?
+  let sol = pde.poisson(square, f, 1.0e-11, n * n, sp.Jacobi)?
+  let center = pde.index2d(g, mid, mid)?
+  println((sol.x[center] - wave[mid] * wave[mid]).abs())
+  Ok(())
+}

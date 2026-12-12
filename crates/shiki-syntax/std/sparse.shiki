@@ -1,0 +1,62 @@
+module std.sparse
+
+pub struct CSR {
+  pub rows: Int,
+  pub cols: Int,
+  pub offsets: Array[Int],
+  pub columns: Array[Int],
+  pub values: Array[F64],
+}
+
+pub enum Preconditioner { Identity, Jacobi, IC0 }
+
+pub struct Solution {
+  pub x: Array[F64],
+  pub iterations: Int,
+  pub relative_residual: F64,
+}
+
+pub fn csr(rows: Int, cols: Int, offsets: Array[Int], columns: Array[Int], values: Array[F64]) -> Result[CSR, String] {
+  let (p, j, x) = Linear.csr(rows, cols, offsets, columns, values)?
+  Ok(CSR { rows: rows, cols: cols, offsets: p, columns: j, values: x })
+}
+
+pub fn coo(rows: Int, cols: Int, row_indices: Array[Int], columns: Array[Int], values: Array[F64]) -> Result[CSR, String] {
+  let (p, j, x) = Linear.coo(rows, cols, row_indices, columns, values)?
+  Ok(CSR { rows: rows, cols: cols, offsets: p, columns: j, values: x })
+}
+
+pub fn parts(a: CSR) -> (Int, Int, Array[Int], Array[Int], Array[F64]) {
+  (a.rows, a.cols, a.offsets, a.columns, a.values)
+}
+
+pub fn preconditioner_code(pc: Preconditioner) -> Int {
+  match pc {
+    Identity => 0,
+    Jacobi => 1,
+    IC0 => 2,
+  }
+}
+
+pub fn mul(a: CSR, x: Array[F64]) -> Result[Array[F64], String] {
+  Linear.spmv(parts(a), x)
+}
+
+pub fn cg(a: CSR, b: Array[F64], tol: F64, max_iter: Int, pc: Preconditioner) -> Result[Solution, String] {
+  let (x, steps, residual) = Linear.cg(parts(a), b, tol, max_iter, preconditioner_code(pc))?
+  Ok(Solution { x: x, iterations: steps, relative_residual: residual })
+}
+
+pub fn bicgstab(a: CSR, b: Array[F64], tol: F64, max_iter: Int, pc: Preconditioner) -> Result[Solution, String] {
+  let (x, steps, residual) = Linear.bicgstab(parts(a), b, tol, max_iter, preconditioner_code(pc))?
+  Ok(Solution { x: x, iterations: steps, relative_residual: residual })
+}
+
+pub fn tridiagonal(lower: Array[F64], diagonal: Array[F64], upper: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
+  Linear.tridiagonal(lower, diagonal, upper, b)
+}
+
+// Compact row i stores columns i-lower .. i+upper, padding outside the matrix.
+pub fn banded(lower: Int, upper: Int, bands: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
+  Linear.banded(lower, upper, bands, b)
+}

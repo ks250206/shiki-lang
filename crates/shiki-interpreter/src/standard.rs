@@ -5,7 +5,9 @@ mod calendar;
 mod common;
 #[cfg(not(target_family = "wasm"))]
 mod crypto;
+mod discrete;
 mod eis;
+mod evolution;
 mod exact;
 mod formats;
 mod inference;
@@ -14,6 +16,7 @@ mod random;
 mod raster;
 mod safetensors;
 mod webform;
+mod sparse;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use binary::TextEncoding;
@@ -39,6 +42,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         return None;
     }
     Some(match prefix {
+        "Linear" => "discrete",
         "Crypto" => "crypto",
         "Random"
             if matches!(
@@ -71,6 +75,7 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     use Ty::{Array, Bool, F64, Int, String as Str};
     let bytes = || Array(Box::new(Int));
     let floats = || Array(Box::new(F64));
+    let csr = || Ty::Named(TUPLE.into(), vec![Int, Int, bytes(), bytes(), floats()]);
     let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
     Some(match name {
         "WebFormat.encode" | "WebFormat.decode" => (vec![Str], Str),
@@ -86,6 +91,39 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             ))),
         ),
         "WebFormat.cookie" => (vec![Str, Str], Str),
+        "Linear.solve" | "Linear.least_squares" => {
+            (vec![bytes(), floats(), bytes(), floats()], floats())
+        }
+        "Linear.tridiagonal" => (vec![floats(), floats(), floats(), floats()], floats()),
+        "Linear.banded" => (vec![Int, Int, floats(), floats()], floats()),
+        "Linear.csr" | "Linear.coo" => (
+            vec![Int, Int, bytes(), bytes(), floats()],
+            Ty::Named(TUPLE.into(), vec![bytes(), bytes(), floats()]),
+        ),
+        "Linear.spmv" => (vec![csr(), floats()], floats()),
+        "Linear.cg" | "Linear.mean_zero_cg" | "Linear.bicgstab" => (
+            vec![csr(), floats(), F64, Int, Int],
+            Ty::Named(TUPLE.into(), vec![floats(), Int, F64]),
+        ),
+        "Linear.laplacian" => (
+            vec![bytes(), floats(), bytes(), floats()],
+            Ty::Named(TUPLE.into(), vec![bytes(), bytes(), floats(), floats()]),
+        ),
+        "Linear.evolve" => (
+            vec![
+                csr(),
+                floats(),
+                floats(),
+                F64,
+                F64,
+                Int,
+                Bool,
+                F64,
+                Int,
+                Int,
+            ],
+            floats(),
+        ),
         "Eis.impedance" => (
             vec![bytes(), floats(), F64],
             Ty::Named(TUPLE.into(), vec![F64, F64]),
@@ -201,6 +239,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
             "std.crypto requires the native interpreter",
         )),
         "random" => random::call(name, args, span),
+        "discrete" => discrete::call(name, args, span),
         "eis" => eis::call(name, args, span),
         "inference" => inference::call(name, args, span),
         "webform" => webform::call(name, args, span),

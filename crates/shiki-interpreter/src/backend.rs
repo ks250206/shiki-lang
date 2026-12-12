@@ -51,7 +51,7 @@ impl Checked<'_> {
         self.runtime
             .iter()
             .copied()
-            .filter(|&name| !matches!(name, "eis" | "inference" | "random" | "crypto" | "webform"))
+            .filter(|&name| !matches!(name, "discrete" | "eis" | "inference" | "random" | "crypto"))
             .collect()
     }
 
@@ -150,6 +150,15 @@ impl Checked<'_> {
             out.push_str("mod standard { mod common {\n");
             out.push_str(include_str!("standard/common.rs"));
             out.push_str("} use common::*;\n");
+            if self.runtime.contains("discrete") {
+                writeln!(
+                    out,
+                    "mod sparse {{\n{}\n}}\nmod evolution {{\n{}\n}}",
+                    include_str!("standard/sparse.rs"),
+                    include_str!("standard/evolution.rs")
+                )
+                .unwrap();
+            }
             for name in &self.runtime {
                 let body = match *name {
                     "formats" => include_str!("standard/formats.rs"),
@@ -160,6 +169,7 @@ impl Checked<'_> {
                     "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),
                     "safetensors" => include_str!("standard/safetensors.rs"),
+                    "discrete" => include_str!("standard/discrete.rs"),
                     "eis" => include_str!("standard/eis.rs"),
                     "inference" => include_str!("standard/inference.rs"),
                     "random" => include_str!("standard/random.rs"),

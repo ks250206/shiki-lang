@@ -27,6 +27,8 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.i18n" => Some(include_str!("../std/i18n.shiki")),
         "std.serde" => Some(include_str!("../std/serde.shiki")),
         "std.image" => Some(include_str!("../std/image.shiki")),
+        "std.pde" => Some(include_str!("../std/pde.shiki")),
+        "std.sparse" => Some(include_str!("../std/sparse.shiki")),
         "std.numpy" => Some(include_str!("../std/numpy.shiki")),
         "std.data" => Some(include_str!("../std/data.shiki")),
         "std.eis" => Some(include_str!("../std/eis.shiki")),

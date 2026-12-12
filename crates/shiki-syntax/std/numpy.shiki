@@ -319,3 +319,17 @@ pub fn mean(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a
 pub fn max(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Largest) }
 pub fn min(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Smallest) }
 pub fn argmax(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Argmax) }
+
+// Keep the right-hand side rank. A sliced or transposed operand is read
+// in its logical order before the column-pivoted QR factorization.
+pub fn solve(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  let x = Linear.solve(a.shape, values(a), b.shape, values(b))?
+  array(x, b.shape)
+}
+
+pub fn least_squares(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  let x = Linear.least_squares(a.shape, values(a), b.shape, values(b))?
+  let mut shape = b.shape
+  shape[0] = a.shape[1]
+  array(x, shape)
+}
