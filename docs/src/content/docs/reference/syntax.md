@@ -40,6 +40,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let rows: Array[Row] = Csv.decode(text)?` | [CSV と JSON の型付き変換](../../guide/data-exchange/) |
 | `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](../../next/functions/) |
 | `fn(x: Int) { x * 2 }` | クロージャを作る |
+| `xs.iter().find(p)` | [条件を満たす最初の値を探す](../../next/iterator-search/) |
+| `xs.iter().try_fold(0, f)` | [最初のエラーで集約を止める](../../next/iterator-search/) |
 | `xs.iter().take(2).collect()` | [配列の先頭から最大2つの要素を集める](../../next/arrays/) |
 | `trait Area { fn area(self: Self) -> Int }` | [必要なメソッドを宣言する](../../next/traits/) |
 | `impl Area for Rect { ... }` | トレイトを実装する |

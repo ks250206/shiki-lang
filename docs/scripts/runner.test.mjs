@@ -18,6 +18,7 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('neutrality')}, 'true\n(10, 1, 2, 12)\nErr(Composition invariant failed)\n'],
     [{[main]: source('bounds')}, '13\n'],
     [{[main]: source('typestate/main'), 'device.shiki': source('typestate/device')}, 'Ok(70)\nErr(invalid device id)\n'],
+    [{[main]: source('iterators')}, '[12, 18, 24]\nSome(18)\nSome(54)\nErr(invalid reading: missing)\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],

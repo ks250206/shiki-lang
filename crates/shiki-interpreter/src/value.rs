@@ -91,7 +91,11 @@ pub enum Stage {
     Enumerate(i64),
     Map(Value),
     Filter(Value),
-    Take(usize),
+    FilterMap(Value),
+    SkipWhile(Option<Value>),
+    TakeWhile(Value),
+    Skip(u64),
+    Take(u64),
 }
 
 // The checker excludes functions and iterators, including inside aggregates.

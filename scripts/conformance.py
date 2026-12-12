@@ -52,6 +52,29 @@ def oracle():
         for i in [-1, 0, len(text)-1, len(text)]:
             lines.append(f"  println({literal}.get({i}))")
             expected.append(f"Some({text[i]})" if 0 <= i < len(text) else "None")
+    # Compare independent Python iteration, including empty and singleton slices.
+    def opt(x):
+        return "None" if x is None else f"Some({x})"
+
+    for size in [0, 1, 4, 9, 16]:
+        values = [rng.randint(-8, 8) for _ in range(size)]
+        name = f"xs{size}"
+        lines.append(f"  let {name}: Array[Int] = {values}")
+        pos = next((i for i, x in enumerate(values) if x > 0), None)
+        for call, result in [
+            ("first()", opt(values[0] if values else None)),
+            ("last()", opt(values[-1] if values else None)),
+            ("skip(1).take(4).count()", len(values[1:5])),
+            ("any(fn(x: Int) { x > 0 })", str(any(x > 0 for x in values)).lower()),
+            ("all(fn(x: Int) { x > 0 })", str(all(x > 0 for x in values)).lower()),
+            ("find(fn(x: Int) { x > 0 })", opt(values[pos] if pos is not None else None)),
+            ("position(fn(x: Int) { x > 0 })", opt(pos)),
+            ("reduce(fn(a: Int, b: Int) { a + b })", opt(sum(values) if values else None)),
+            ("skip_while(fn(x: Int) { x <= 0 }).collect()", values[pos:] if pos is not None else []),
+            ("take_while(fn(x: Int) { x <= 0 }).collect()", values[:pos]),
+        ]:
+            lines.append(f"  println({name}.iter().{call})")
+            expected.append(str(result))
     program = "fn main() effects { Console } {\n" + "\n".join(lines) + "\n}\n"
     return program.encode(), ("\n".join(expected) + "\n").encode()
 

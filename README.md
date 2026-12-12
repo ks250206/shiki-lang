@@ -10,9 +10,9 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.7.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.8.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
-See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated values and verifies migration from v0.9 and the v1.0 development build.
+See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
 ~~~sh
 cargo run --locked -- run examples/text.shiki
@@ -30,6 +30,8 @@ cargo run --locked -- compat --against specification/edition-2026.json
 [Explore an impedance spectrum](https://ks250206.github.io/shiki-lang/guide/eis/) with the bundled Shiki module. View Nyquist and Bode plots and estimate a single parallel RC branch in series with a resistor.
 
 [Model a device protocol with affine handles](https://ks250206.github.io/shiki-lang/guide/typestate/) using `examples/typestate/main.shiki`. The simulated device needs no hardware or network access.
+
+[Search and aggregate readings](https://ks250206.github.io/shiki-lang/next/iterator-search/) with lazy iterators in `examples/iterators.shiki`. Compare skipping missing values with stopping on the first error.
 
 ## Try Shiki
 
@@ -130,7 +132,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Tooling | partial | check, run, test, doctor, JSON diagnostics, fmt, native REPL and LSP, VS Code extension |
 | Generics | partial | Inferred function type arguments, pure function types and immutable closures |
 | Array | partial | Homogeneous values, len, is_empty, get, first, last, checked indexing, value updates, push, slice, sorted and zip |
-| Iterator | partial | Lazy integer ranges (..<, ..=), map, filter, enumerate and take with collect, fold and for |
+| Iterator | partial | Lazy ranges and pipelines, filter_map, skip/take predicates, short-circuit search, count, reduce, fold and fallible try_fold |
 | Modules | partial | Local dotted imports and aliases, pub declarations, fields and methods |
 | Traits | partial | Struct and enum methods, explicit impls, one trait bound per type parameter |
 | Playground | partial | In-browser formatting, check and run using the interpreter compiled to WebAssembly |

@@ -47,6 +47,34 @@ pub(crate) trait Operations: Sized {
                             continue 'items;
                         }
                     }
+                    Stage::FilterMap(f) => {
+                        let Value::Variant(tag, fields, _) = self.apply(f, vec![v], span)? else {
+                            unreachable!("checked Option")
+                        };
+                        if tag == "None" {
+                            continue 'items;
+                        }
+                        v = fields[0].clone();
+                    }
+                    Stage::SkipWhile(predicate) => {
+                        if let Some(f) = predicate {
+                            if self.apply(f, vec![v.clone()], span)?.truth() {
+                                continue 'items;
+                            }
+                            *predicate = None;
+                        }
+                    }
+                    Stage::TakeWhile(f) => {
+                        if !self.apply(f, vec![v.clone()], span)?.truth() {
+                            break 'items;
+                        }
+                    }
+                    Stage::Skip(n) => {
+                        if *n > 0 {
+                            *n -= 1;
+                            continue 'items;
+                        }
+                    }
                     Stage::Take(n) => *n -= 1,
                     Stage::Enumerate(i) => {
                         v = Value::variant(
@@ -284,6 +312,80 @@ pub(crate) trait Operations: Sized {
                 })?;
                 Value::array(output, span)?
             }
+            (Value::Iterator(p, _), "first" | "last" | "reduce") => {
+                let mut result = None;
+                self.traverse(p, span, |vm, v| {
+                    result = Some(match result.take() {
+                        Some(acc) if op == "reduce" => vm.apply(&args[0], vec![acc, v], span)?,
+                        _ => v,
+                    });
+                    Ok(op == "first")
+                })?;
+                optional(result, span)?
+            }
+            (Value::Iterator(p, _), "any" | "all") => {
+                let mut answer = op == "all";
+                self.traverse(p, span, |vm, v| {
+                    answer = vm.apply(&args[0], vec![v], span)?.truth();
+                    Ok(answer == (op == "any"))
+                })?;
+                Value::Lit(Literal::Bool(answer))
+            }
+            (Value::Iterator(p, _), "find_map") => {
+                let mut result = optional(None, span)?;
+                self.traverse(p, span, |vm, v| {
+                    result = vm.apply(&args[0], vec![v], span)?;
+                    Ok(matches!(&result, Value::Variant(tag, ..) if tag == "Some"))
+                })?;
+                result
+            }
+            (Value::Iterator(p, _), "find" | "position" | "count") => {
+                let mut index = 0_i64;
+                let mut found = None;
+                self.traverse(p, span, |vm, v| {
+                    if op != "count" && vm.apply(&args[0], vec![v.clone()], span)?.truth() {
+                        found = Some(if op == "find" {
+                            v
+                        } else {
+                            Value::Lit(Literal::Int(index))
+                        });
+                        return Ok(true);
+                    }
+                    if op != "find" {
+                        index = index.checked_add(1).ok_or_else(|| {
+                            Diagnostic::new("SHK-R001", span, "iterator count overflow")
+                        })?;
+                    }
+                    Ok(false)
+                })?;
+                if op == "count" {
+                    Value::Lit(Literal::Int(index))
+                } else {
+                    optional(found, span)?
+                }
+            }
+            (Value::Iterator(p, _), "try_fold") => {
+                let f = args.pop().unwrap();
+                let mut acc = args.pop().unwrap();
+                let mut error = None;
+                self.traverse(p, span, |vm, v| {
+                    let input = std::mem::replace(&mut acc, UNIT);
+                    let result = vm.apply(&f, vec![input, v], span)?;
+                    let Value::Variant(tag, fields, _) = &result else {
+                        unreachable!("checked Result")
+                    };
+                    if tag == "Err" {
+                        error = Some(result);
+                        return Ok(true);
+                    }
+                    acc = fields[0].clone();
+                    Ok(false)
+                })?;
+                match error {
+                    Some(err) => err,
+                    None => Value::variant("Ok", vec![acc], span)?,
+                }
+            }
             (Value::Iterator(p, _), "fold") => {
                 let f = args.pop().unwrap();
                 let mut acc = args.pop().unwrap();
@@ -299,10 +401,19 @@ pub(crate) trait Operations: Sized {
                     "enumerate" => Stage::Enumerate(0),
                     "map" => Stage::Map(args.pop().unwrap()),
                     "filter" => Stage::Filter(args.pop().unwrap()),
-                    "take" => Stage::Take(
-                        usize::try_from(args[0].integer())
-                            .map_err(|_| Diagnostic::new("SHK-R007", span, "invalid take count"))?,
-                    ),
+                    "filter_map" => Stage::FilterMap(args.pop().unwrap()),
+                    "skip_while" => Stage::SkipWhile(args.pop()),
+                    "take_while" => Stage::TakeWhile(args.pop().unwrap()),
+                    "take" | "skip" => {
+                        let n = u64::try_from(args[0].integer()).map_err(|_| {
+                            Diagnostic::new("SHK-R007", span, format!("invalid {op} count"))
+                        })?;
+                        if op == "take" {
+                            Stage::Take(n)
+                        } else {
+                            Stage::Skip(n)
+                        }
+                    }
                     _ => unreachable!("checked method"),
                 };
                 let mut next = (**p).clone();

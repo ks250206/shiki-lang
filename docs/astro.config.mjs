@@ -25,7 +25,7 @@ export default defineConfig({
         {label: '基本文法', items: ['guide/values', 'guide/text', 'guide/expressions', 'guide/functions', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts', 'guide/checked-records', 'guide/typestate', 'guide/proof', 'guide/kernel']},
         {label: '非同期処理と入出力', items: ['guide/async', 'guide/files', 'guide/data-exchange']},
         {label: '科学計算', items: ['guide/science', 'guide/complex', 'guide/eis']},
-        {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/collections', 'next/modules', 'next/traits', 'next/packages']},
+        {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/iterator-search', 'next/collections', 'next/modules', 'next/traits', 'next/packages']},
         {label: '配布と性能', items: ['guide/distribution', 'guide/profile']},
         {label: 'リファレンス', items: ['reference/syntax', 'reference/cli', 'reference/compatibility']},
       ],

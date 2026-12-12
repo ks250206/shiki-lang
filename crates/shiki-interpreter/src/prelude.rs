@@ -5,6 +5,8 @@ use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
 
 pub const METHODS: &[&str] = &[
     "abs",
+    "all",
+    "any",
     "byte_len",
     "checked_add",
     "checked_div",
@@ -14,10 +16,14 @@ pub const METHODS: &[&str] = &[
     "collect",
     "contains",
     "contains_key",
+    "count",
     "ends_with",
     "enumerate",
     "file_name",
     "filter",
+    "filter_map",
+    "find",
+    "find_map",
     "first",
     "fold",
     "get",
@@ -39,19 +45,25 @@ pub const METHODS: &[&str] = &[
     "map_err",
     "ok_or",
     "parent",
+    "position",
     "push",
+    "reduce",
     "remove",
+    "skip",
+    "skip_while",
     "slice",
     "sorted",
     "split",
     "sqrt",
     "starts_with",
     "take",
+    "take_while",
     "to_f64",
     "to_fixed",
     "to_int",
     "to_string",
     "trim",
+    "try_fold",
     "unwrap_or",
     "values",
     "zip",
@@ -74,7 +86,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         Iterator(param("T")),
     ] {
         for name in METHODS {
-            if let Some(method) = signature(&ty, name, || Ty::Param("U".into())) {
+            if let Some(method) = signature(&ty, name, |n| Ty::Param(n.into())) {
                 api.insert(format!("{ty}.{name}"), method.to_string());
             }
         }
@@ -82,7 +94,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     let strings = Array(Box::new(Ty::String));
     api.insert(
         format!("{strings}.join"),
-        signature(&strings, "join", || unreachable!())
+        signature(&strings, "join", |_| unreachable!())
             .unwrap()
             .to_string(),
     );
@@ -90,7 +102,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         let array = Array(Box::new(element));
         api.insert(
             format!("{array}.sorted"),
-            signature(&array, "sorted", || unreachable!())
+            signature(&array, "sorted", |_| unreachable!())
                 .unwrap()
                 .to_string(),
         );
@@ -98,7 +110,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     api
 }
 
-pub(crate) fn signature(ty: &Ty, name: &str, fresh: impl FnOnce() -> Ty) -> Option<Ty> {
+pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) -> Option<Ty> {
     let (params, result) = match (ty, name) {
         (Ty::String, "lines") => (vec![], Array(Box::new(Ty::String))),
         (Ty::String, "file_name" | "parent") => (vec![], Ty::Option(Box::new(Ty::String))),
@@ -110,11 +122,11 @@ pub(crate) fn signature(ty: &Ty, name: &str, fresh: impl FnOnce() -> Ty) -> Opti
         (Int | Bool | Ty::Char | Ty::F64, "to_string") => (vec![], Ty::String),
         (Array(t), "join") if **t == Ty::String => (vec![Ty::String], Ty::String),
         (Ty::Option(t), "ok_or") => {
-            let error = fresh();
+            let error = fresh("U");
             (vec![error.clone()], Ty::Result(t.clone(), Box::new(error)))
         }
         (Ty::Result(t, e), "map_err") => {
-            let error = Box::new(fresh());
+            let error = Box::new(fresh("U"));
             (
                 vec![Function(vec![*e.clone()], error.clone())],
                 Ty::Result(t.clone(), error),
@@ -140,7 +152,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, fresh: impl FnOnce() -> Ty) -> Opti
             (vec![], ty.clone())
         }
         (Array(t), "zip") => {
-            let u = fresh();
+            let u = fresh("U");
             (
                 vec![Array(Box::new(u.clone()))],
                 Array(Box::new(Ty::Named(
@@ -168,13 +180,52 @@ pub(crate) fn signature(ty: &Ty, name: &str, fresh: impl FnOnce() -> Ty) -> Opti
         (Array(t), "iter") => (vec![], Iterator(t.clone())),
         (Iterator(t), "collect") => (vec![], Array(t.clone())),
         (Iterator(t), "map") => {
-            let u = Box::new(fresh());
+            let u = Box::new(fresh("U"));
             (vec![Function(vec![*t.clone()], u.clone())], Iterator(u))
         }
-        (Iterator(t), "filter") => (vec![Function(vec![*t.clone()], Box::new(Bool))], ty.clone()),
-        (Iterator(_), "take") => (vec![Int], ty.clone()),
+        (Iterator(t), "filter_map" | "find_map") => {
+            let u = Box::new(fresh("U"));
+            let callback = Function(vec![*t.clone()], Box::new(Ty::Option(u.clone())));
+            (
+                vec![callback],
+                if name == "find_map" {
+                    Ty::Option(u)
+                } else {
+                    Iterator(u)
+                },
+            )
+        }
+        (Iterator(t), "all" | "any" | "find" | "position") => {
+            let result = match name {
+                "find" => Ty::Option(t.clone()),
+                "position" => Ty::Option(Box::new(Int)),
+                _ => Bool,
+            };
+            (vec![Function(vec![*t.clone()], Box::new(Bool))], result)
+        }
+        (Iterator(t), "first" | "last") => (vec![], Ty::Option(t.clone())),
+        (Iterator(_), "count") => (vec![], Int),
+        (Iterator(t), "reduce") => (
+            vec![Function(vec![*t.clone(), *t.clone()], t.clone())],
+            Ty::Option(t.clone()),
+        ),
+        (Iterator(t), "try_fold") => {
+            let acc = fresh("U");
+            let result = Ty::Result(Box::new(acc.clone()), Box::new(fresh("E")));
+            (
+                vec![
+                    acc.clone(),
+                    Function(vec![acc, *t.clone()], Box::new(result.clone())),
+                ],
+                result,
+            )
+        }
+        (Iterator(t), "filter" | "skip_while" | "take_while") => {
+            (vec![Function(vec![*t.clone()], Box::new(Bool))], ty.clone())
+        }
+        (Iterator(_), "take" | "skip") => (vec![Int], ty.clone()),
         (Iterator(t), "fold") => {
-            let acc = fresh();
+            let acc = fresh("U");
             (
                 vec![
                     acc.clone(),
