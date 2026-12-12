@@ -203,10 +203,10 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Extended proof models](crates/shiki-cli/tests/proof_terms.rs) | `supported` | v1.38 Z3 for regular direct recursive enums, independent linear Int and Bool proof checking and Lean 4 export | Recheck refutations without a solver, reject tampering and verify exported arithmetic in Lean |
 | [BigFloat](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 Binary precision from 2 to 4096 bits, four rounding modes and checked arithmetic | Compare exact decimal outputs with MPFR reference values and check exponent limits |
 | [Signal data](crates/shiki-cli/tests/hdf5.rs) | `supported` | v1.40 Millisecond time series, calibrated signals, exact alignment, smoothing and trusted h5py exchange | Validate time grids and missing samples, round-trip a real HDF5 signal and reject invalid layouts |
-| [Database transactions](SPECIFICATION.md) | `planned` | §9 External databases and transactions | Check rollback, timeouts and permissions |
-| [AI services](SPECIFICATION.md) | `planned` | §9 Embeddings, reranking, streaming and tool calls | Separate host permissions and validate incremental replies |
-| [Accelerated inference](SPECIFICATION.md) | `planned` | §9 Quantized weights and GPU inference | Measure deviation from CPU inference |
-| [C# bindings](SPECIFICATION.md) | `planned` | §10 Generated managed bindings | Specify ownership and run ABI checks |
+| [Database transactions](crates/shiki-interpreter/tests/database.rs) | `supported` | v1.41 Named SQLite transactions on an approved file, integer parameters and checked result rows | Check commits, rollback on errors or cancellation, parameter counts and typed rows |
+| [AI services](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint | Check incremental delivery, typed arguments, denied operations and cancellation on loopback |
+| [Accelerated inference](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | v1.43 Local attention and projection with dense F32 or packed INT8 weights on WebGPU | Compare CPU and GPU logits and generated text and check packed weights and invalid shapes |
+| [C# bindings](crates/shiki-cli/tests/csharp.rs) | `supported` | v1.44 Generate typed C# wrappers for supported exports and load a native shared library in .NET 8 | Compile and run generated bindings with .NET 8 and verify data and contract failures |
 <!-- capabilities:end -->
 
 ## CLI

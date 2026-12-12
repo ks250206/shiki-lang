@@ -65,9 +65,9 @@
     ["Extended proof models", "supported", "v1.38 Z3 for regular direct recursive enums, independent linear Int and Bool proof checking and Lean 4 export"],
     ["BigFloat", "supported", "v1.39 Binary precision from 2 to 4096 bits, four rounding modes and checked arithmetic"],
     ["Signal data", "supported", "v1.40 Millisecond time series, calibrated signals, exact alignment, smoothing and trusted h5py exchange"],
-    ["Database transactions", "planned", "§9 External databases and transactions"],
-    ["AI services", "planned", "§9 Embeddings, reranking, streaming and tool calls"],
-    ["Accelerated inference", "planned", "§9 Quantized weights and GPU inference"],
-    ["C# bindings", "planned", "§10 Generated managed bindings"]
+    ["Database transactions", "supported", "v1.41 Named SQLite transactions on an approved file, integer parameters and checked result rows"],
+    ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],
+    ["Accelerated inference", "supported", "v1.43 Local attention and projection with dense F32 or packed INT8 weights on WebGPU"],
+    ["C# bindings", "supported", "v1.44 Generate typed C# wrappers for supported exports and load a native shared library in .NET 8"]
   ]
 }

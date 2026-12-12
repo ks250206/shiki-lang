@@ -141,10 +141,10 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | v1.38 Z3 の直接再帰列挙型、線形整数・真偽値の証明項検査と Lean 4 出力 | ソルバーなしの再検査、改変の拒否と Lean での算術証明を確認 |
 | [多倍長浮動小数点](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 2〜4096 ビットの二進浮動小数点、4 種類の丸めと検査付き四則演算 | MPFR の参照値と十進表現を照合し指数の限界を検査 |
 | [信号と時系列](crates/shiki-cli/tests/hdf5.rs) | `supported` | v1.40 ミリ秒時系列、校正、時刻合わせ、平滑化、許可した h5py での HDF5 入出力 | 時刻と欠測を検査し、HDF5 ファイルの往復と不正な構造の拒否を確認 |
-| [データベースのトランザクション](SPECIFICATION.md) | `planned` | §9 外部 DB とトランザクション | ロールバック・時間切れ・権限を検査 |
-| [AI サービスの拡張](SPECIFICATION.md) | `planned` | §9 埋め込み・再順位付け・ストリーミング・ツール呼び出し | 権限を分離し逐次応答を検査 |
-| [推論の高速化](SPECIFICATION.md) | `planned` | §9 量子化した重みと GPU 推論 | CPU 推論との差を計測 |
-| [C# 連携](SPECIFICATION.md) | `planned` | §10 マネージドバインディング生成 | 所有権を定義して ABI を照合 |
+| [データベースのトランザクション](crates/shiki-interpreter/tests/database.rs) | `supported` | v1.41 許可した SQLite ファイルでの名前付きトランザクション、整数引数と型付き結果 | 確定、失敗・中止時の取り消し、引数の数と結果の型を検査 |
+| [AI サービスの拡張](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 許可したローカル接続先での埋め込み、再順位付け、逐次応答と型付きツール要求 | ローカルで応答の逐次受信、引数の型、許可されていない操作の拒否と中止を検査 |
+| [推論の高速化](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | v1.43 WebGPU でのローカル推論、F32 と INT8 量子化重みによる注意計算と射影 | CPU と GPU のスコアと生成結果を比較し、圧縮した重みと不正な形状を検査 |
+| [C# 連携](crates/shiki-cli/tests/csharp.rs) | `supported` | v1.44 対応する公開関数の C# バインディング生成と .NET 8 での共有ライブラリ呼び出し | 生成コードを .NET 8 でコンパイル・実行し、値の受け渡しと契約違反を検査 |
 <!-- capabilities:end -->
 
 ## CLI とコード生成

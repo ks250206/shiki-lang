@@ -798,6 +798,10 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | v1.38 | [再帰データ型、線形証明項、Lean 4](specification/0052-proof-terms.md) |
 | v1.39 | [多倍長浮動小数点と丸め](specification/0053-bigfloat.md) |
 | v1.40 | [信号と時系列、HDF5](specification/0054-timeseries.md) |
+| v1.41 | [永続 SQLite とトランザクション](specification/0055-database.md) |
+| v1.42 | [埋め込み、再順位付け、ストリームとツール要求](specification/0056-ai.md) |
+| v1.43 | [量子化と GPU 推論](specification/0057-inference.md) |
+| v1.44 | [C# バインディング](specification/0058-csharp.md) |
 
 ## 15. 保留事項
 
