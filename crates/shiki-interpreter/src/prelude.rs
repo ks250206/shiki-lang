@@ -16,25 +16,31 @@ pub const METHODS: &[&str] = &[
     "atan2",
     "byte_len",
     "ceil",
+    "chain",
     "chars",
     "checked_add",
     "checked_div",
     "checked_mul",
     "checked_rem",
     "checked_sub",
+    "chunks",
     "clamp",
     "collect",
+    "concat",
     "contains",
     "contains_key",
     "coordinates",
     "cos",
     "cosh",
     "count",
+    "dedup",
     "ends_with",
+    "entries",
     "enumerate",
     "err",
-    "expect",
     "exp",
+    "expect",
+    "extend",
     "fft",
     "file_name",
     "filter",
@@ -42,6 +48,7 @@ pub const METHODS: &[&str] = &[
     "find",
     "find_map",
     "first",
+    "flat_map",
     "floor",
     "fold",
     "format",
@@ -50,6 +57,7 @@ pub const METHODS: &[&str] = &[
     "hvp",
     "hypot",
     "ifft",
+    "index_of",
     "insert",
     "is_empty",
     "is_err",
@@ -70,7 +78,10 @@ pub const METHODS: &[&str] = &[
     "map",
     "map_err",
     "max",
+    "max_by_key",
     "min",
+    "min_by_key",
+    "nth",
     "ok",
     "ok_or",
     "or_else",
@@ -80,6 +91,7 @@ pub const METHODS: &[&str] = &[
     "position",
     "pow",
     "powi",
+    "product",
     "push",
     "reachable",
     "reduce",
@@ -87,6 +99,8 @@ pub const METHODS: &[&str] = &[
     "remove",
     "repeat",
     "replace",
+    "rev",
+    "reverse",
     "round",
     "saturating_add",
     "second_derivative",
@@ -96,13 +110,17 @@ pub const METHODS: &[&str] = &[
     "skip",
     "skip_while",
     "slice",
+    "sort_by",
+    "sort_by_key",
     "sorted",
     "split",
     "split_whitespace",
     "sqrt",
     "starts_with",
+    "step_by",
     "stop_gradient",
     "substring",
+    "sum",
     "take",
     "take_while",
     "tan",
@@ -130,11 +148,13 @@ pub const METHODS: &[&str] = &[
     "trim",
     "trunc",
     "try_fold",
+    "unique",
     "unwrap",
     "unwrap_or",
     "unwrap_or_else",
     "value_and_grad",
     "values",
+    "windows",
     "wrapping_add",
     "zip",
 ];
@@ -227,6 +247,12 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         .into_iter()
         .chain(widths())
     {
+        let iter = Iterator(Box::new(element.clone()));
+        for op in ["min", "max", "sum", "product"] {
+            if let Some(method) = signature(&iter, op, |_| unreachable!()) {
+                api.insert(format!("{iter}.{op}"), method.to_string());
+            }
+        }
         let array = Array(Box::new(element));
         api.insert(
             format!("{array}.sorted"),
@@ -457,9 +483,25 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String | Array(_) | Map(..) | Set(_), "is_empty") => (vec![], Bool),
         (Array(t), "push") => (vec![*t.clone()], ty.clone()),
         (Array(_), "slice") => (vec![Int, Int], Ty::Option(Box::new(ty.clone()))),
-        (Array(t), "sorted") if t.numeric() || matches!(**t, Ty::Char | Bool | Ty::String) => {
-            (vec![], ty.clone())
+        (Array(t), "sorted") if t.ordered() => (vec![], ty.clone()),
+        (Array(t), "sort_by_key") | (Iterator(t), "min_by_key" | "max_by_key") => {
+            let key = Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")));
+            let output = if name == "sort_by_key" {
+                ty.clone()
+            } else {
+                Ty::Option(t.clone())
+            };
+            (vec![key], output)
         }
+        (Array(t), "sort_by") => (
+            vec![Ty::pure_fn(vec![*t.clone(), *t.clone()], Box::new(Int))],
+            ty.clone(),
+        ),
+        (Array(t), "contains") => (vec![*t.clone()], Bool),
+        (Array(t), "index_of") => (vec![*t.clone()], Ty::Option(Box::new(Int))),
+        (Array(_), "dedup" | "unique" | "reverse") => (vec![], ty.clone()),
+        (Array(_), "windows" | "chunks") => (vec![Int], Array(Box::new(ty.clone()))),
+        (Array(_), "concat" | "extend") => (vec![ty.clone()], ty.clone()),
         (Array(_), "reachable") => {
             let indices = Array(Box::new(Int));
             (
@@ -477,6 +519,29 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 ))),
             )
         }
+        (Iterator(t), "sum" | "product") if t.numeric() => (vec![], *t.clone()),
+        (Iterator(t), "min" | "max") if t.ordered() => (vec![], Ty::Option(t.clone())),
+        (Iterator(t), "nth") => (vec![Int], Ty::Option(t.clone())),
+        (Iterator(_), "chain") => (vec![ty.clone()], ty.clone()),
+        (Iterator(_), "rev") => (vec![], ty.clone()),
+        (Iterator(_), "step_by") => (vec![Int], ty.clone()),
+        (Iterator(t), "zip") => {
+            let u = fresh("U");
+            (
+                vec![Iterator(Box::new(u.clone()))],
+                Iterator(Box::new(Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![*t.clone(), u],
+                ))),
+            )
+        }
+        (Iterator(t), "flat_map") => {
+            let output = Iterator(Box::new(fresh("U")));
+            (
+                vec![Ty::pure_fn(vec![*t.clone()], Box::new(output.clone()))],
+                output,
+            )
+        }
         (Iterator(t), "enumerate") => (
             vec![],
             Iterator(Box::new(Ty::Named(
@@ -491,6 +556,13 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Map(k, _), "contains_key") | (Set(k), "contains") => (vec![*k.clone()], Bool),
         (Map(k, v), "get") => (vec![*k.clone()], Ty::Option(v.clone())),
         (Map(k, _), "keys") | (Set(k), "iter") => (vec![], Iterator(k.clone())),
+        (Map(k, v), "entries") => (
+            vec![],
+            Iterator(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![*k.clone(), *v.clone()],
+            ))),
+        ),
         (Map(_, v), "values") => (vec![], Iterator(v.clone())),
         (Array(t), "get") => (vec![Int], Ty::Option(t.clone())),
         (Array(t), "iter") => (vec![], Iterator(t.clone())),

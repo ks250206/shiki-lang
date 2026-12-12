@@ -370,10 +370,33 @@ impl Vm<'_> {
     }
 }
 
-impl Operations for Vm<'_> {
+impl<'a> Operations for Vm<'a> {
     type Error = Exit;
+    type Producer = generator::Machine<'a>;
 
-    fn traverse_generator(
+    fn on_stack<T>(f: impl FnOnce() -> T) -> T {
+        stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, f)
+    }
+
+    fn producer(&self, name: &str, args: &Arc<Scope>, _: Span) -> Self::Producer {
+        generator::Machine::new(self.globals.functions[name].function, (**args).clone())
+    }
+
+    fn resume(&mut self, machine: &mut Self::Producer, span: Span) -> Result<Option<Value>, Exit> {
+        if self.depth >= 512 {
+            return Err(Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into());
+        }
+        self.depth += 1;
+        let result = stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || machine.resume(self));
+        self.depth -= 1;
+        result
+    }
+
+    fn close(&mut self, machine: Self::Producer) -> Result<(), Exit> {
+        machine.close(self)
+    }
+
+    fn traverse(
         &mut self,
         pipeline: &crate::value::Pipeline,
         span: Span,
@@ -458,6 +481,9 @@ impl Vm<'_> {
         {
             args.insert(0, base);
             return Ok(self.invoke(sig.function, args)?);
+        }
+        if let Some(identity) = self.globals.identities.get(&name.span) {
+            args.push(Value::Lit(identity.clone()));
         }
         self.builtin(base, op, args, span)
     }

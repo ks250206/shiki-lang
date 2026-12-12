@@ -131,6 +131,7 @@ impl Checked<'_> {
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
             ("value", include_str!("value.rs")),
+            ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
             ("basics", include_str!("basics.rs")),
@@ -653,7 +654,11 @@ impl Lower<'_> {
                 "method({},{:?},{},d,{s:?})?",
                 self.expr(v),
                 n.text,
-                self.args(a)
+                if let Some(identity) = self.checked.globals.identities.get(&n.span) {
+                    format!("vec![{}]", lit(identity))
+                } else {
+                    self.args(a)
+                }
             ),
             Struct(n, fields) | Validated(n, fields) => {
                 let fs = fields

@@ -189,9 +189,14 @@ function negate(value, bits, span) {
 function binary(a, op, b, bits, span, unit) {
   if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
   if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
-  if (op === "..<" || op === "..=") return { [depth]: 1, *[Symbol.iterator]() {
-    for (let i = a; op === "..<" ? i < b : i <= b; ++i) yield i;
-  }};
+  if (op === "..<" || op === "..=") {
+    const end = op === "..=" ? b + 1n : b;
+    return {
+      [depth]: 1, limit: end > a ? end - a : 0n,
+      *[Symbol.iterator]() { for (let i = a; i < end; ++i) yield i; },
+      *backward() { for (let i = end; i > a;) yield --i; }
+    };
+  }
   if (["<", ">", "<=", ">="].includes(op)) {
     if (Number.isNaN(a) || Number.isNaN(b)) return false;
     const c = compare(a, b);
@@ -264,6 +269,7 @@ function fixed(value, places) {
 }
 function sortable(value) {
   if (typeof value !== "number") return value;
+  if (Number.isNaN(value)) return 1n << 64n;
   const bits = floatBits(value);
   return bits >> 63n ? ~bits : bits;
 }
@@ -282,7 +288,62 @@ function invoke(ctx, fn, span, ...args) {
   if (ctx.depth >= 512 && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
   return fn(ctx, ...args);
 }
+function reduceNumbers(ctx, values, op, bits, dtype, span) {
+  const sum = op === "sum";
+  let result = bits ? (sum ? 0n : 1n) : (sum ? 0 : 1);
+  for (const item of iterable(values, ctx)) {
+    result = binary(result, sum ? "+" : "*", item, bits, span);
+    if (!bits) result = rounded(dtype, result);
+  }
+  return result;
+}
+
+// Match the reference merge order, including which call traps first.
+function stableSort(ctx, values, cmp, span) {
+  let input = values.slice(), output = [];
+  for (let width = 1; width < values.length; width *= 2) {
+    for (let start = 0; start < values.length; start += width * 2) {
+      const mid = Math.min(start + width, values.length);
+      const end = Math.min(start + width * 2, values.length);
+      let left = start, right = mid;
+      while (left < mid || right < end) {
+        if (right === end || (left < mid && invoke(ctx, cmp, span, input[left], input[right]) <= 0n))
+          output.push(input[left++]);
+        else output.push(input[right++]);
+      }
+    }
+    [input, output] = [output, input];
+    output.length = 0;
+  }
+  return array(input, span);
+}
+
+function zipIterator(left, right, span) {
+  return aggregate({ *iterate(ctx) {
+    const a = iterable(left, ctx)[Symbol.iterator]();
+    let b, failure;
+    try {
+      for (let i = 0n; right.limit === undefined || i < right.limit; i++) {
+        const x = a.next();
+        if (x.done) return;
+        b ??= iterable(right, ctx)[Symbol.iterator]();
+        const y = b.next();
+        if (y.done) return;
+        yield variant("@tuple", [x.value, y.value], span);
+      }
+    } catch (e) {
+      failure = e;
+    } finally {
+      // Close the right branch first. A later cleanup must not mask a trap.
+      try { b?.return?.(); } catch (e) { failure ??= e; }
+      try { a.return?.(); } catch (e) { failure ??= e; }
+      if (failure) throw failure;
+    }
+  }}, [left, right], span);
+}
+
 function method(ctx, v, op, args, bits, span) {
+  if (v?.iterate) ctx = { ...ctx, cursorSite: span };
   const [a, b] = args;
   const some = x => variant("Some", [x], span);
   const none = () => variant("None", [], span);
@@ -380,7 +441,11 @@ function method(ctx, v, op, args, bits, span) {
       return a < 0n || a >= BigInt(items.length) ? none() : some(items[a]);
     }
     case "contains_key": return v.has(a);
-    case "contains": return v instanceof Set ? v.has(a) : v.includes(a);
+    case "contains": return Array.isArray(v) ? v.some(x => equal(x, a)) : v instanceof Set ? v.has(a) : v.includes(a);
+    case "index_of": {
+      const i = v.findIndex(x => equal(x, a));
+      return i < 0 ? none() : some(BigInt(i));
+    }
     case "starts_with": return v.startsWith(a);
     case "ends_with": return v.endsWith(a);
     case "byte_len": return BigInt(new TextEncoder().encode(v).length);
@@ -402,11 +467,61 @@ function method(ctx, v, op, args, bits, span) {
       return aggregate(copy, copy.values(), span);
     }
     case "join": return v.join(a);
+    case "sort_by": return stableSort(ctx, v, a, span);
+    case "sort_by_key": {
+      const pairs = v.map(x => [sortable(invoke(ctx, a, span, x)), x]);
+      return array(pairs.sort((x, y) => compare(x[0], y[0])).map(pair => pair[1]), span);
+    }
+    case "dedup": return array(v.filter((x, i) => !i || !equal(v[i - 1], x)), span);
+    case "unique": {
+      const seen = new Set(), result = [];
+      for (const x of v) {
+        if (typeof x === "object") {
+          if (!result.some(y => equal(y, x))) result.push(x);
+        } else if (Number.isNaN(x) || !seen.has(x)) {
+          seen.add(x);
+          result.push(x);
+        }
+      }
+      return array(result, span);
+    }
+    case "concat": case "extend": return array([...v, ...a], span);
+    case "reverse": return array(v.slice().reverse(), span);
+    case "windows": case "chunks": {
+      if (a <= 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+      const size = Number(a), result = [], windows = op === "windows";
+      if (windows && (v.length + 1 - size) * size > 1048576)
+        fail(span, "SHK-R005", "window output exceeds element limit");
+      for (let i = 0; windows ? i + size <= v.length : i < v.length; i += windows ? 1 : size)
+        result.push(array(v.slice(i, i + size), span));
+      return array(result, span);
+    }
     case "sorted": return array(v.slice().sort((x, y) => compare(sortable(x), sortable(y))), span);
     case "push": return array([...v, a], span);
     case "slice": return a < 0n || a > b || b > BigInt(v.length) ? none() :
       some(array(v.slice(Number(a), Number(b)), span));
-    case "zip": return array(v.slice(0, a.length).map((x, i) => variant("@tuple", [x, a[i]], span)), span);
+    case "zip": return Array.isArray(v)
+      ? array(v.slice(0, a.length).map((x, i) => variant("@tuple", [x, a[i]], span)), span)
+      : zipIterator(v, a, span);
+    case "min": case "max": case "min_by_key": case "max_by_key": {
+      let found = false, answer, best;
+      const minimum = op.startsWith("min");
+      for (const x of iterable(v, ctx)) {
+        const key = sortable(a ? invoke(ctx, a, span, x) : x);
+        if (!found || (minimum ? compare(key, best) < 0 : compare(key, best) > 0)) {
+          found = true;
+          best = key;
+          answer = x;
+        }
+      }
+      return found ? some(answer) : none();
+    }
+    case "nth": {
+      if (a < 0n) fail(span, "SHK-R007", "invalid nth count");
+      let i = 0n;
+      for (const item of iterable(v, ctx)) if (i++ === a) return some(item);
+      return none();
+    }
     case "first": case "last": case "reduce": {
       let result, found = false;
       for (const x of iterable(v, ctx)) {
@@ -417,14 +532,48 @@ function method(ctx, v, op, args, bits, span) {
       // Only the selected value is wrapped. Earlier elements may be deeper.
       return found ? some(result) : none();
     }
-    case "iter": case "keys": case "values": return { [depth]: v[depth], *iterate() {
-      for (const item of iterable(v)) yield op === "values" ? v.get(item) : item;
-    }};
-    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+    case "entries": case "iter": case "keys": case "values": return {
+      [depth]: v[depth], limit: op === "entries" ? undefined : BigInt(v.length ?? v.size),
+      backward: Array.isArray(v) ? function*() {
+        for (let i = v.length; i > 0;) yield v[--i];
+      } : undefined,
+      *iterate() {
+        for (const item of iterable(v))
+          yield op === "entries" ? variant("@tuple", [item, v.get(item)], span) :
+            op === "values" ? v.get(item) : item;
+      }
+    };
+    case "rev": return aggregate({ limit: v.limit, *iterate(ctx) {
+      if (v.backward) yield* v.backward(ctx);
+      else yield* [...iterable(v, ctx)].reverse();
+    }}, [v], span);
+    case "chain": return aggregate({ *iterate(ctx) {
+      yield* iterable(v, ctx);
+      yield* iterable(a, ctx);
+    }}, [v, a], span);
+    case "flat_map": return aggregate({ *iterate(ctx) {
+      const level = (ctx.flatDepth ?? 0) + 1;
+      if (level >= 512) fail(ctx.cursorSite ?? span, "SHK-R005", "iterator depth limit exceeded");
+      const nested = { ...ctx, flatDepth: level };
+      for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, span, x), nested);
+    }}, [v, a], span);
+    case "step_by": {
       const pipeline = aggregate({ *iterate(ctx) {
+        let remaining = 0n;
+        for (const x of iterable(v, ctx)) {
+          if (!remaining) { yield x; remaining = a; }
+          remaining--;
+        }
+      }}, [v, a], span);
+      if (a <= 0n) fail(span, "SHK-R007", "invalid step_by count");
+      if (v.limit !== undefined) pipeline.limit = (v.limit + a - 1n) / a;
+      return pipeline;
+    }
+    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+      const pipeline = aggregate({ *iterate(ctx, reverse = false) {
         let index = 0n, skipping = true;
         if (op === "take" && a === 0n) return;
-        for (const x of iterable(v, ctx)) {
+        for (const x of reverse ? v.backward(ctx) : iterable(v, ctx)) {
           if (op === "map") yield invoke(ctx, a, span, x);
           else if (op === "filter") { if (invoke(ctx, a, span, x)) yield x; }
           else if (op === "filter_map") {
@@ -440,6 +589,10 @@ function method(ctx, v, op, args, bits, span) {
           else { yield x; if (++index >= a) return; }
         }
       }}, [v, a], span);
+      if (v.backward && ["map", "filter", "filter_map"].includes(op))
+        pipeline.backward = ctx => pipeline.iterate(ctx, true);
+      pipeline.limit = op === "take" && (v.limit === undefined || a < v.limit) ? a : v.limit;
+      if (op === "skip" && v.limit !== undefined) pipeline.limit = a < v.limit ? v.limit - a : 0n;
       if ((op === "take" || op === "skip") && a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
       return pipeline;
     }
@@ -511,8 +664,10 @@ function fromJS(type, value) {
       break;
     }
     case "iterator": case "array":
-      if (Array.isArray(value))
-        return array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
+      if (Array.isArray(value)) {
+        const copy = array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
+        return kind === "iterator" ? method(undefined, copy, "iter", [], 0, "argument") : copy;
+      }
       break;
     case "tuple":
       if (Array.isArray(value) && value.length === type[1].length)

@@ -44,6 +44,35 @@ Err(invalid reading: missing)
 
 変換や絞り込みは必要になった時点で実行します。同じ `rows` を再利用すると、先頭から改めて走査します。
 
+## 測定の列をつなぎ、間引く
+
+`chain` は2つのイテレータを順につなぎます。`flat_map` は各要素から返された配列またはイテレータを1列に展開します。`zip` は両方から1個ずつ受け取って組にし、短い方で止まります。
+
+```shiki
+fn main() effects { Console } {
+  let rows = [[2, 4], [], [6, 8]]
+  let samples = rows.iter().flat_map(fn(row: Array[Int]) { row.iter() })
+  let data = samples.chain((10..=11))
+  println(data.step_by(2).collect())
+  println(data.nth(3))
+  println(data.take(3).rev().collect())
+  println(data.zip(["A", "B"].iter()).collect())
+  println((samples.sum(), samples.product(), samples.min(), samples.max()))
+}
+```
+
+```text title="実行結果"
+[2, 6, 10]
+Some(8)
+[6, 4, 2]
+[(2, A), (4, B)]
+(20, 384, Some(2), Some(8))
+```
+
+`step_by(n)` は位置 0、`n`、`2*n` と進みます。`n` は1以上です。`nth(i)` は0始まりの位置 `i` までで停止します。範囲外なら `None`、負の位置は実行時エラーです。
+
+`rev()` は逆順に読みます。配列や整数の範囲は末尾から直接読めます。ジェネレータなど前にしか進めない入力は、最初の要求時に最後まで読み取って保持します。無限に続く入力は `take(n).rev()` のように先に個数を制限してください。
+
 ## 先頭からどこまで処理するか
 
 ```shiki
@@ -73,6 +102,10 @@ false
 | `find_map(f)` | `f` が最初に返す `Some` | `None` |
 | `any(p)`、`all(p)` | 一つでも真か、すべて真か | 順に `false`、`true` |
 | `count()` | 要素数 | `0` |
+| `nth(i)` | 0 始まりの位置 `i` の要素を包む `Option` | `None` |
+| `sum()`、`product()` | 数値の合計または積。入力と同じ数値型 | 順に `0`、`1` |
+| `min()`、`max()` | 最小値または最大値を包む `Option` | `None` |
+| `min_by_key(f)`、`max_by_key(f)` | [キーが最小または最大の最初の要素](../generic-data/)を包む `Option` | `None` |
 | `reduce(f)` | 先頭の値から左順に畳み込んだ結果を包む `Option` | `None` |
 | `try_fold(init, f)` | 最後の累積値を包む `Ok` または最初の `Err` | `Ok(init)` |
 

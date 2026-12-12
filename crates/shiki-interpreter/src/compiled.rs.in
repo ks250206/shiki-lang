@@ -120,7 +120,42 @@ impl Operations for Engine {
         })
     }
 
-    fn traverse_generator(
+    type Producer = Producer;
+
+    fn producer(&self, name: &str, args: &Arc<Captures>, span: Span) -> Producer {
+        let sink = Emitter::default();
+        let job = producer(name, args.clone(), self.0 + 1, sink.clone(), span);
+        Producer { sink, job, suspended: false }
+    }
+
+    fn resume(&mut self, p: &mut Producer, _: Span) -> Result<Option<V>, Flow> {
+        use std::task::{Context, Poll, Waker};
+        p.suspended = false;
+        match p.job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => {
+                value?;
+                Ok(None)
+            }
+            Poll::Pending => {
+                p.suspended = true;
+                Ok(p.sink.item.take())
+            }
+        }
+    }
+
+    fn close(&mut self, mut p: Producer) -> Result<(), Flow> {
+        if p.suspended {
+            p.sink.closing.set(true);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match p.job.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(value) => { value?; }
+                std::task::Poll::Pending => unreachable!("yield while closing"),
+            }
+        }
+        Ok(())
+    }
+
+    fn traverse(
         &mut self,
         pipeline: &value::Pipeline,
         span: Span,
@@ -164,67 +199,25 @@ impl Emitter {
         .await
     }
 }
-enum Input<'a> {
-    Items(Box<dyn Iterator<Item = V> + 'a>),
-    Producer(Emitter, portable::Job<'static>, bool),
+struct Producer {
+    sink: Emitter,
+    job: portable::Job<'static>,
+    suspended: bool,
 }
-struct Cursor<'a> {
-    input: Input<'a>,
+struct Cursor {
+    inner: cursor::Cursor<Producer>,
     engine: Engine,
-    stages: Vec<value::Stage>,
-    span: Span,
 }
-impl<'a> Cursor<'a> {
-    fn new(p: &'a value::Pipeline, depth: usize, span: Span) -> Self {
-        let input = match &p.source {
-            value::Source::Generator(name, args) => {
-                let sink = Emitter::default();
-                let job = producer(name, args.clone(), depth + 1, sink.clone(), span);
-                Input::Producer(sink, job, false)
-            }
-            source => Input::Items(source.iter()),
-        };
-        Self {
-            input,
-            engine: Engine(depth),
-            stages: p.stages.clone(),
-            span,
-        }
+impl Cursor {
+    fn new(p: &value::Pipeline, depth: usize, span: Span) -> Self {
+        let engine = Engine(depth);
+        Self { inner: cursor::Cursor::new(&engine, p, span), engine }
     }
-
     fn next(&mut self) -> Result<Option<V>, Flow> {
-        use std::task::{Context, Poll, Waker};
-        let input = &mut self.input;
-        self.engine
-            .next_item(&mut self.stages, self.span, |_| match input {
-                Input::Items(items) => Ok(items.next()),
-                Input::Producer(sink, job, suspended) => {
-                    *suspended = false;
-                    match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-                        Poll::Ready(value) => {
-                            value?;
-                            Ok(None)
-                        }
-                        Poll::Pending => {
-                            *suspended = true;
-                            Ok(sink.item.take())
-                        }
-                    }
-                }
-            })
+        self.inner.next(&mut self.engine)
     }
-
-    fn close(self) -> Eval {
-        if let Input::Producer(sink, mut job, true) = self.input {
-            sink.closing.set(true);
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match job.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(value) => {
-                    value?;
-                }
-                std::task::Poll::Pending => unreachable!("yield while closing"),
-            }
-        }
+    fn close(mut self) -> Eval {
+        self.inner.close(&mut self.engine)?;
         Ok(UNIT)
     }
 }

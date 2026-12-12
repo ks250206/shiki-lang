@@ -1,7 +1,7 @@
 //! Common operations for the reference evaluator and ahead-of-time runtime.
 use crate::value::{Key, Pipeline, Source, Stage, Value};
 use shiki_syntax::{Diagnostic, Dtype, Literal, Span, Width};
-use std::sync::Arc;
+use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
 
 const UNIT: Value = Value::Lit(Literal::Unit);
 pub(super) fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagnostic> {
@@ -20,6 +20,89 @@ pub(super) fn text_arg(args: &[Value]) -> &str {
 
 fn relative_path(s: &str) -> bool {
     !s.contains(['\\', ':', '\0']) && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+// Floating-point NaN signs and payloads are not portable across targets.
+// Group all NaNs last; total_cmp retains -0 before +0 for finite values.
+fn order(a: &Value, b: &Value) -> Ordering {
+    let floats = |x: f64, y: f64| {
+        if x.is_nan() || y.is_nan() {
+            x.is_nan().cmp(&y.is_nan())
+        } else {
+            x.total_cmp(&y)
+        }
+    };
+    match (a, b) {
+        (Value::Lit(Literal::Narrow(_, x)), Value::Lit(Literal::Narrow(_, y))) => floats(*x, *y),
+        (Value::Lit(Literal::String(x)), Value::Lit(Literal::String(y))) => x.cmp(y),
+        (x, y) if x.float().is_some() => floats(x.float().unwrap(), y.float().unwrap()),
+        _ => Key::from_value(a).cmp(&Key::from_value(b)),
+    }
+}
+
+// Sort indices rather than copying guest values on every merge. Callback
+// traps propagate immediately; even a non-transitive callback cannot panic
+// in a host sort. The JS backend uses the same order of comparisons.
+fn sort_by<E>(
+    xs: &[Value],
+    mut compare: impl FnMut(&Value, &Value) -> Result<i64, E>,
+) -> Result<Vec<Value>, E> {
+    let mut order: Vec<usize> = (0..xs.len()).collect();
+    let mut scratch = Vec::with_capacity(xs.len());
+    let mut width = 1;
+    while width < xs.len() {
+        for run in order.chunks(width * 2) {
+            let (mut left, mut right) = run.split_at(width.min(run.len()));
+            while let (Some(&a), Some(&b)) = (left.first(), right.first()) {
+                if compare(&xs[a], &xs[b])? <= 0 {
+                    scratch.push(a);
+                    left = &left[1..];
+                } else {
+                    scratch.push(b);
+                    right = &right[1..];
+                }
+            }
+            scratch.extend_from_slice(left);
+            scratch.extend_from_slice(right);
+        }
+        std::mem::swap(&mut order, &mut scratch);
+        scratch.clear();
+        width *= 2;
+    }
+    Ok(order.into_iter().map(|i| xs[i].clone()).collect())
+}
+
+fn count_arg(arg: &Value, op: &str, span: Span, positive: bool) -> Result<u64, Diagnostic> {
+    u64::try_from(arg.integer())
+        .ok()
+        .filter(|n| !positive || *n > 0)
+        .ok_or_else(|| Diagnostic::new("SHK-R007", span, format!("invalid {op} count")))
+}
+
+fn unique(xs: &[Value]) -> Vec<Value> {
+    let mut keys = BTreeSet::new();
+    let mut floats = BTreeSet::new();
+    let mut result = vec![];
+    for value in xs {
+        let new = match value {
+            Value::Lit(
+                Literal::String(_)
+                | Literal::Char(_)
+                | Literal::Bool(_)
+                | Literal::Fixed(_)
+                | Literal::Int(_),
+            ) => keys.insert(Key::from_value(value)),
+            Value::Lit(Literal::Float(n) | Literal::Narrow(_, n)) | Value::Tracked(n, _) => {
+                // Match ==: zeros coincide, each NaN is distinct.
+                n.is_nan() || floats.insert(if *n == 0.0 { 0 } else { n.to_bits() })
+            }
+            _ => !result.contains(value),
+        };
+        if new {
+            result.push(value.clone());
+        }
+    }
+    result
 }
 
 /// The interpreter and compiled runtime both remove the active frame
@@ -88,35 +171,33 @@ pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
 
-    // Each traversal owns its counters. Stop before pulling another element
-    // as soon as any take stage has consumed its quota, even before a filter.
-    fn traverse(
-        &mut self,
-        pipeline: &Pipeline,
-        span: Span,
-        mut consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
-    ) -> Result<(), Self::Error> {
-        if matches!(pipeline.source, Source::Generator(..)) {
-            return self.traverse_generator(pipeline, span, consume);
-        }
-        let mut stages = pipeline.stages.clone();
-        let mut items = pipeline.source.iter();
-        while let Some(v) = self.next_item(&mut stages, span, |_| Ok(items.next()))? {
-            if consume(self, v)? {
-                break;
-            }
-        }
-        Ok(())
+    // The reference interpreter may grow a small worker stack between nested pulls.
+    fn on_stack<T>(f: impl FnOnce() -> T) -> T {
+        f()
     }
+    type Producer;
+    fn producer(
+        &self,
+        name: &str,
+        args: &Arc<std::collections::HashMap<String, Value>>,
+        span: Span,
+    ) -> Self::Producer;
+    fn resume(
+        &mut self,
+        producer: &mut Self::Producer,
+        span: Span,
+    ) -> Result<Option<Value>, Self::Error>;
+    fn close(&mut self, producer: Self::Producer) -> Result<(), Self::Error>;
 
-    // Each execution engine owns its resumable frames and close protocol.
-    fn traverse_generator(
+    // Each execution engine owns its generator frames and cleanup precedence.
+    fn traverse(
         &mut self,
         pipeline: &Pipeline,
         span: Span,
         consume: impl FnMut(&mut Self, Value) -> Result<bool, Self::Error>,
     ) -> Result<(), Self::Error>;
 
+    // Stop before pulling another element whenever a take stage reaches zero.
     fn next_item(
         &mut self,
         stages: &mut [Stage],
@@ -154,6 +235,13 @@ pub(crate) trait Operations: Sized {
                         if !self.apply(f, vec![v.clone()], span)?.truth() {
                             break 'items;
                         }
+                    }
+                    Stage::StepBy { step, remaining } => {
+                        if *remaining != 0 {
+                            *remaining -= 1;
+                            continue 'items;
+                        }
+                        *remaining = *step - 1;
                     }
                     Stage::Skip(n) => {
                         if *n > 0 {
@@ -458,16 +546,65 @@ pub(crate) trait Operations: Sized {
             }
             (Value::Array(xs, _), "sorted") => {
                 let mut items = xs.to_vec();
-                items.sort_by(|a, b| match (a, b) {
-                    (Value::Lit(Literal::Narrow(_, x)), Value::Lit(Literal::Narrow(_, y))) => {
-                        x.total_cmp(y)
-                    }
-                    (x, y) if x.float().is_some() => {
-                        x.float().unwrap().total_cmp(&y.float().unwrap())
-                    }
-                    _ => Key::from_value(a).cmp(&Key::from_value(b)),
-                });
+                items.sort_by(order);
                 Value::array(items, span)?
+            }
+            (Value::Array(xs, _), "sort_by_key") => {
+                let mut pairs = Vec::with_capacity(xs.len());
+                for item in xs.iter() {
+                    let key = self.apply(&args[0], vec![item.clone()], span)?;
+                    pairs.push((key, item));
+                }
+                pairs.sort_by(|(a, _), (b, _)| order(a, b));
+                Value::array(pairs.into_iter().map(|(_, x)| x.clone()).collect(), span)?
+            }
+            (Value::Array(xs, _), "sort_by") => {
+                let items = sort_by(xs, |a, b| {
+                    self.apply(&args[0], vec![a.clone(), b.clone()], span)
+                        .map(|n| n.integer())
+                })?;
+                Value::array(items, span)?
+            }
+            (Value::Array(xs, _), "contains") => Value::Lit(Literal::Bool(xs.contains(&args[0]))),
+            (Value::Array(xs, _), "index_of") => optional(
+                xs.iter()
+                    .position(|v| v == &args[0])
+                    .map(|i| Value::Lit(Literal::Int(i as i64))),
+                span,
+            )?,
+            (Value::Array(xs, _), "dedup") => {
+                let mut items = xs.to_vec();
+                items.dedup();
+                Value::array(items, span)?
+            }
+            (Value::Array(xs, _), "unique") => Value::array(unique(xs), span)?,
+            (Value::Array(xs, _), "reverse") => {
+                Value::array(xs.iter().rev().cloned().collect(), span)?
+            }
+            (Value::Array(xs, _), "concat" | "extend") => {
+                let Value::Array(ys, _) = &args[0] else {
+                    unreachable!()
+                };
+                Value::array(xs.iter().chain(ys.iter()).cloned().collect(), span)?
+            }
+            (Value::Array(xs, _), "windows" | "chunks") => {
+                let width =
+                    usize::try_from(count_arg(&args[0], op, span, true)?).unwrap_or(usize::MAX);
+                let wrap = |s: &[Value]| Value::array(s.to_vec(), span);
+                let parts = if op == "windows" {
+                    if (xs.len() + 1).saturating_sub(width).saturating_mul(width) > 1_048_576 {
+                        return Err(Diagnostic::new(
+                            "SHK-R005",
+                            span,
+                            "window output exceeds element limit",
+                        )
+                        .into());
+                    }
+                    xs.windows(width).map(wrap).collect::<Result<Vec<_>, _>>()?
+                } else {
+                    xs.chunks(width).map(wrap).collect::<Result<Vec<_>, _>>()?
+                };
+                Value::array(parts, span)?
             }
             (Value::Array(xs, _), "first") => optional(xs.first().cloned(), span)?,
             (Value::Array(xs, _), "last") => optional(xs.last().cloned(), span)?,
@@ -513,6 +650,11 @@ pub(crate) trait Operations: Sized {
                 }
                 Value::Set(set)
             }
+            (Value::Map(m, d), "entries") => {
+                let keys = Source::Keys(m.clone()).pipeline();
+                let vals = Source::Values(m.clone()).pipeline();
+                Value::Iterator(Source::Zip(keys, vals).pipeline(), *d)
+            }
             (Value::Map(m, d), "values") => {
                 Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
             }
@@ -527,6 +669,51 @@ pub(crate) trait Operations: Sized {
                     Ok(false)
                 })?;
                 Value::array(output, span)?
+            }
+            (Value::Iterator(p, _), "sum" | "product") => {
+                let mut acc = args.pop().expect("typed identity");
+                let operator = if op == "sum" { "+" } else { "*" };
+                self.traverse(p, span, |_, value| {
+                    let prev = std::mem::replace(&mut acc, UNIT);
+                    acc = prev.binary(operator, value, span)?;
+                    Ok(false)
+                })?;
+                acc
+            }
+            (Value::Iterator(p, _), "min" | "max" | "min_by_key" | "max_by_key") => {
+                let mut best = None::<(Value, Value)>;
+                let wanted = if op.starts_with("min") {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                self.traverse(p, span, |vm, v| {
+                    let key = match args.first() {
+                        Some(f) => vm.apply(f, vec![v.clone()], span)?,
+                        None => v.clone(),
+                    };
+                    if best
+                        .as_ref()
+                        .is_none_or(|(prior, _)| order(&key, prior) == wanted)
+                    {
+                        best = Some((key, v));
+                    }
+                    Ok(false)
+                })?;
+                optional(best.map(|(_, v)| v), span)?
+            }
+            (Value::Iterator(p, _), "nth") => {
+                let mut index = count_arg(&args[0], op, span, false)?;
+                let mut found = None;
+                self.traverse(p, span, |_, v| {
+                    if index == 0 {
+                        found = Some(v);
+                        return Ok(true);
+                    }
+                    index -= 1;
+                    Ok(false)
+                })?;
+                optional(found, span)?
             }
             (Value::Iterator(p, _), "first" | "last" | "reduce") => {
                 let mut result = None;
@@ -611,6 +798,16 @@ pub(crate) trait Operations: Sized {
                 })?;
                 acc
             }
+            (Value::Iterator(p, _), "zip" | "chain" | "flat_map" | "rev") => {
+                let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
+                let source = match op {
+                    "zip" => Source::Zip(p.clone(), args[0].pipeline().0),
+                    "chain" => Source::Chain(p.clone(), args[0].pipeline().0),
+                    "flat_map" => Source::FlatMap(p.clone(), args.pop().unwrap()),
+                    _ => Source::Reverse(p.clone()),
+                };
+                Value::Iterator(source.pipeline(), depth)
+            }
             (Value::Iterator(p, _), _) => {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
                 let stage = match op {
@@ -620,10 +817,12 @@ pub(crate) trait Operations: Sized {
                     "filter_map" => Stage::FilterMap(args.pop().unwrap()),
                     "skip_while" => Stage::SkipWhile(args.pop()),
                     "take_while" => Stage::TakeWhile(args.pop().unwrap()),
+                    "step_by" => Stage::StepBy {
+                        step: count_arg(&args[0], op, span, true)?,
+                        remaining: 0,
+                    },
                     "take" | "skip" => {
-                        let n = u64::try_from(args[0].integer()).map_err(|_| {
-                            Diagnostic::new("SHK-R007", span, format!("invalid {op} count"))
-                        })?;
+                        let n = count_arg(&args[0], op, span, false)?;
                         if op == "take" {
                             Stage::Take(n)
                         } else {

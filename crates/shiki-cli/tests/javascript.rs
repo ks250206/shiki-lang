@@ -191,6 +191,7 @@ fn compare_execution_and_trap_spans() {
         "order",
         "prelude",
         "iteration",
+        "iterator-collections",
         "refinements",
         "values",
         "tuples",
@@ -212,6 +213,7 @@ fn compare_execution_and_trap_spans() {
         "effects",
         "gpu_inference",
         "iterators",
+        "ordered_data",
         "generator",
         "science",
         "numerics",
@@ -447,6 +449,7 @@ pub fn nested(x: Option[Option[Int]]) -> Option[Option[Int]] { x }
 pub fn converter(x: Int) -> fn(Int) -> Int { fn(y: Int) { x + y } }
 pub fn translate(x: Result[Int, String]) -> Result[Int, String] { Ok(x? + 2) }
 pub fn pair(x: (String, Char)) -> (String, Char) { x }
+pub fn zipped(xs: Iterator[Int]) -> Iterator[(Int,Int)] { xs.zip(4..=6) }
 pub fn snapshot(xs: Array[Int], hook: fn(Array[Int]) -> Int) -> Int {
   let n = hook(xs)
   n + xs[0]
@@ -485,6 +488,7 @@ assert.deepEqual(lib.translate(err("x")), err("x"));
 assert.deepEqual(lib.translate(ok(40)), ok(42n));
 assert.throws(() => lib.translate({tag:"Err",value:"x"}), TypeError);
 assert.deepEqual(lib.pair(["読み","🍎"]),["読み","🍎"]);
+assert.deepEqual([...lib.zipped([1,2])], [[1n,4n],[2n,5n]]);
 assert.throws(() => lib.pair(["a","ab"]), TypeError);
 assert.throws(() => lib.pair(["\uD800","a"]), TypeError);
 assert.equal(lib.converter(40)(2),42n);

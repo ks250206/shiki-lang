@@ -2,8 +2,7 @@
 //! statements, local bindings, loop cursors and cleanup scopes on that stack.
 //! Only the immutable recipe is shared by copies of an Iterator value.
 use super::*;
-use crate::value::{Key, Pipeline, Source, Stage};
-use std::ops::Bound::{Excluded, Unbounded};
+use crate::value::Pipeline;
 
 pub(super) fn traverse<'a>(
     vm: &mut Vm<'a>,
@@ -23,103 +22,9 @@ pub(super) fn traverse<'a>(
     cleaned(result, cursor.close(vm))
 }
 
-pub(super) struct Cursor<'a> {
-    input: Input<'a>,
-    stages: Vec<Stage>,
-    span: Span,
-}
+pub(super) type Cursor<'a> = crate::cursor::Cursor<Machine<'a>>;
 
-enum Input<'a> {
-    Generator(Machine<'a>),
-    Items(Box<dyn Iterator<Item = Value>>),
-}
-
-impl<'a> Cursor<'a> {
-    pub(super) fn new(vm: &Vm<'a>, pipeline: &Pipeline, span: Span) -> Self {
-        let input = match &pipeline.source {
-            Source::Generator(name, params) => {
-                let f = vm.globals.functions[name].function;
-                Input::Generator(Machine {
-                    env: vec![(**params).clone()],
-                    frames: vec![Frame::Expr(&f.body)],
-                })
-            }
-            source => Input::Items(owned_items(source)),
-        };
-        Self {
-            input,
-            stages: pipeline.stages.clone(),
-            span,
-        }
-    }
-
-    pub(super) fn next(&mut self, vm: &mut Vm<'a>) -> Result<Option<Value>, Exit> {
-        vm.next_item(&mut self.stages, self.span, |vm| match &mut self.input {
-            Input::Items(items) => Ok(items.next()),
-            Input::Generator(machine) => {
-                if vm.depth >= 512 {
-                    return Err(Diagnostic::new(
-                        "SHK-R005",
-                        self.span,
-                        "call depth limit exceeded",
-                    )
-                    .into());
-                }
-                vm.depth += 1;
-                let result =
-                    stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || machine.resume(vm));
-                vm.depth -= 1;
-                result
-            }
-        })
-    }
-
-    pub(super) fn close(self, vm: &mut Vm<'a>) -> Result<(), Exit> {
-        if let Input::Generator(mut machine) = self.input {
-            stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || {
-                machine.unwind(vm, Exit::Return(UNIT))
-            })?;
-        }
-        Ok(())
-    }
-}
-
-// A for loop inside a suspended generator must own its input. Keep only the
-// last key or array index, even if the loop consumes just one element.
-fn owned_items(source: &Source) -> Box<dyn Iterator<Item = Value>> {
-    let mut previous = None::<Key>;
-    match source.clone() {
-        Source::Array(xs) => Box::new((0..xs.len()).map(move |i| xs[i].clone())),
-        Source::Chars(s) => {
-            let mut offset = 0;
-            Box::new(std::iter::from_fn(move || {
-                let ch = s[offset..].chars().next()?;
-                offset += ch.len_utf8();
-                Some(Value::Lit(Literal::Char(ch)))
-            }))
-        }
-        Source::Range(range) => Box::new(range.map(|n| Value::Lit(Literal::Int(n)))),
-        Source::Inclusive(range) => Box::new(range.map(|n| Value::Lit(Literal::Int(n)))),
-        Source::Keys(map) | Source::Values(map) => {
-            let keys = matches!(source, Source::Keys(_));
-            Box::new(std::iter::from_fn(move || {
-                let start = previous.as_ref().map_or(Unbounded, Excluded);
-                let (k, v) = map.range((start, Unbounded)).next()?;
-                previous = Some(k.clone());
-                Some(if keys { k.value() } else { v.clone() })
-            }))
-        }
-        Source::Set(set) => Box::new(std::iter::from_fn(move || {
-            let start = previous.as_ref().map_or(Unbounded, Excluded);
-            let key = set.range((start, Unbounded)).next()?;
-            previous = Some(key.clone());
-            Some(key.value())
-        })),
-        Source::Generator(..) => unreachable!("handled by Cursor"),
-    }
-}
-
-struct Machine<'a> {
+pub(super) struct Machine<'a> {
     env: Env,
     frames: Vec<Frame<'a>>,
 }
@@ -134,7 +39,20 @@ enum Frame<'a> {
 }
 
 impl<'a> Machine<'a> {
-    fn resume(&mut self, vm: &mut Vm<'a>) -> Result<Option<Value>, Exit> {
+    pub(super) fn new(f: &'a Function, params: Scope) -> Self {
+        Self {
+            env: vec![params],
+            frames: vec![Frame::Expr(&f.body)],
+        }
+    }
+
+    pub(super) fn close(mut self, vm: &mut Vm<'a>) -> Result<(), Exit> {
+        stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || {
+            self.unwind(vm, Exit::Return(UNIT))
+        })
+    }
+
+    pub(super) fn resume(&mut self, vm: &mut Vm<'a>) -> Result<Option<Value>, Exit> {
         while let Some(frame) = self.frames.pop() {
             match self.step(vm, frame) {
                 Ok(None) => {}

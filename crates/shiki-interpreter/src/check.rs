@@ -197,6 +197,7 @@ fn infer_program<'a>(
     let mut runtime = std::collections::BTreeSet::new();
     let mut generator_or_defer = None;
     let mut codecs = HashMap::new();
+    let mut identities = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
@@ -242,6 +243,7 @@ fn infer_program<'a>(
                 transfers: vec![],
                 runtime: &mut runtime,
                 codecs: vec![],
+                identities: &mut identities,
                 tool_args: HashSet::new(),
                 sql_inputs: HashMap::new(),
                 keys: vec![],
@@ -430,6 +432,7 @@ fn infer_program<'a>(
         return Err(d);
     }
     globals.codecs = codecs;
+    globals.identities = identities;
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
@@ -467,6 +470,7 @@ struct Checker<'a> {
     transfers: Vec<(Span, Ty, bool)>,
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     codecs: Vec<(Span, Ty, bool)>,
+    identities: &'a mut HashMap<Span, Literal>,
     tool_args: HashSet<Span>,
     sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
@@ -1591,9 +1595,55 @@ impl Checker<'_> {
                 Ty::Numeric(Numeric::Tensor(*dt, vec![shape[1], shape[0]])),
             ),
             _ => {
-                let signature = crate::prelude::signature(&ty, &name.text, |_| self.inf.fresh())
-                    .ok_or_else(|| invalid(name.span, &name.text, &ty))?;
-                return self.apply(name, signature, args);
+                // flat_map accepts either kind of finite or lazy sequence.
+                // Check the callback once, then select its element type.
+                if name.text == "flat_map"
+                    && let Ty::Iterator(t) = &ty
+                {
+                    let sequence = self.inf.fresh();
+                    let callback = Ty::pure_fn(vec![*t.clone()], Box::new(sequence.clone()));
+                    let result =
+                        self.apply(name, Ty::pure_fn(vec![callback], Box::new(sequence)), args)?;
+                    return match result {
+                        Ty::Array(element) | Ty::Iterator(element) => Ok(Ty::Iterator(element)),
+                        Ty::Never => Ok(Ty::Never),
+                        other => Err(invalid(name.span, &name.text, &other)),
+                    };
+                }
+                let mut order_key = None;
+                let signature = crate::prelude::signature(&ty, &name.text, |param| {
+                    let fresh = self.inf.fresh();
+                    if param == "K" {
+                        order_key = Some(fresh.clone());
+                    }
+                    fresh
+                })
+                .ok_or_else(|| invalid(name.span, &name.text, &ty))?;
+                let result = self.apply(name, signature, args)?;
+                if let Some(key) = order_key {
+                    let key = self.inf.resolve(&key);
+                    if !key.ordered() {
+                        return Err(invalid(name.span, &name.text, &key));
+                    }
+                }
+                match (&ty, name.text.as_str()) {
+                    (Array(t), "dedup" | "unique" | "contains" | "index_of") => {
+                        self.comparisons.push((name.span, *t.clone()));
+                    }
+                    (Ty::Iterator(t), "sum" | "product") => {
+                        let n = i64::from(name.text == "product");
+                        let identity = match **t {
+                            Ty::F64 => Literal::Float(n as f64),
+                            Ty::Fixed(w) => Literal::Fixed(Box::new(w.from_int(n).unwrap())),
+                            Ty::Narrow(dt) => Literal::Narrow(dt, n as f64),
+                            Ty::Int => Literal::Int(n),
+                            _ => unreachable!("checked numeric iterator"),
+                        };
+                        self.identities.insert(name.span, identity);
+                    }
+                    _ => {}
+                }
+                return Ok(result);
             }
         };
         self.apply(name, Ty::pure_fn(params, Box::new(result)), args)

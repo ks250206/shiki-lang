@@ -449,6 +449,20 @@ impl Lower<'_> {
             let bits = width(Some(&Ty::Fixed(target)));
             return Ok(format!("convertInteger({v}, {bits}, {})", site(span)));
         }
+        if let Some(Ty::Iterator(item)) = ty
+            && matches!(op, "sum" | "product")
+        {
+            let bits = width(Some(item));
+            let dtype = match **item {
+                Ty::Narrow(dt) => format!("{dt:?}"),
+                _ => "F64".to_owned(),
+            };
+            return Ok(format!(
+                "reduceNumbers($ctx, {v}, {}, {bits}, '{dtype}', {})",
+                quote(op),
+                site(span)
+            ));
+        }
         let bits = width(ty);
         match op {
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
@@ -467,11 +481,15 @@ impl Lower<'_> {
             | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "log10" | "log2" | "hypot"
             | "signum" | "replace" | "to_lower" | "to_upper" | "chars" | "substring"
             | "split_whitespace" | "repeat" | "pad_start" | "pad_end" | "format"
-            | "coordinates" => Ok(format!(
-                "method($ctx, {v}, {}, [{args}], {bits}, {})",
-                quote(op),
-                site(span)
-            )),
+            | "coordinates" | "sort_by" | "sort_by_key" | "index_of" | "dedup" | "unique"
+            | "windows" | "chunks" | "concat" | "extend" | "reverse" | "entries" | "nth"
+            | "min_by_key" | "max_by_key" | "rev" | "chain" | "flat_map" | "step_by" => {
+                Ok(format!(
+                    "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                    quote(op),
+                    site(span)
+                ))
+            }
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
         }
     }

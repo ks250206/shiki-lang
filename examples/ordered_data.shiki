@@ -1,0 +1,17 @@
+struct Point { sample: String, current: F64 }
+
+fn current(point: Point) -> F64 { point.current }
+
+fn main() effects { Console } {
+  let points = [
+    Point { sample: "a", current: 2.5 },
+    Point { sample: "b", current: 1.0 },
+    Point { sample: "c", current: 2.5 },
+  ]
+  let ranked = points.sort_by_key(current)
+  println(ranked.iter().map(fn(p: Point) { p.sample }).collect())
+  println(points.iter().max_by_key(current))
+  let readings = points.iter().map(current)
+  println(readings.sum())
+  println(readings.zip(readings.skip(1)).collect())
+}

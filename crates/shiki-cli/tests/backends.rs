@@ -60,6 +60,7 @@ fn differential_execution() {
     cases.push(root.join("examples/bounds.shiki"));
     cases.push(root.join("examples/typestate/main.shiki"));
     cases.push(root.join("examples/iterators.shiki"));
+    cases.push(root.join("examples/ordered_data.shiki"));
     cases.push(root.join("examples/fft/main.shiki"));
     cases.push(root.join("examples/calibration/main.shiki"));
     cases.push(root.join("examples/autodiff/main.shiki"));

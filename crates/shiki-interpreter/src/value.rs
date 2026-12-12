@@ -63,6 +63,10 @@ impl Key {
 pub enum Source {
     // A reusable recipe. Only a traversal owns suspended execution state.
     Generator(String, Arc<HashMap<String, Value>>),
+    Zip(Arc<Pipeline>, Arc<Pipeline>),
+    Chain(Arc<Pipeline>, Arc<Pipeline>),
+    FlatMap(Arc<Pipeline>, Value),
+    Reverse(Arc<Pipeline>),
     Array(Arc<[Value]>),
     Chars(Arc<str>),
     Keys(Arc<BTreeMap<Key, Value>>),
@@ -73,19 +77,6 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn iter(&self) -> Box<dyn Iterator<Item = Value> + '_> {
-        match self {
-            Self::Generator(..) => unreachable!("generators use a resumable cursor"),
-            Self::Array(a) => Box::new(a.iter().cloned()),
-            Self::Chars(s) => Box::new(s.chars().map(|c| Value::Lit(Literal::Char(c)))),
-            Self::Keys(m) => Box::new(m.keys().map(Key::value)),
-            Self::Values(m) => Box::new(m.values().cloned()),
-            Self::Set(s) => Box::new(s.iter().map(Key::value)),
-            Self::Range(r) => Box::new(r.clone().map(|n| Value::Lit(Literal::Int(n)))),
-            Self::Inclusive(r) => Box::new(r.clone().map(|n| Value::Lit(Literal::Int(n)))),
-        }
-    }
-
     pub fn pipeline(self) -> Arc<Pipeline> {
         Arc::new(Pipeline {
             source: self,
@@ -108,6 +99,7 @@ pub enum Stage {
     FilterMap(Value),
     SkipWhile(Option<Value>),
     TakeWhile(Value),
+    StepBy { step: u64, remaining: u64 },
     Skip(u64),
     Take(u64),
 }

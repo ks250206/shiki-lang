@@ -5,6 +5,7 @@ mod basics;
 mod check;
 mod codec;
 mod coverage;
+mod cursor;
 mod eval;
 #[cfg(not(target_family = "wasm"))]
 pub mod gc;
