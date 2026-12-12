@@ -151,3 +151,265 @@ pub fn smooth(x: Signal[F64], alpha: F64) -> Result[Signal[F64], String] {
   }
   regular(TimeSeries { timestamps: s.timestamps, values: values, unit: s.unit, calibration: s.calibration }, x.period)
 }
+
+// Width is measured in sample intervals at half prominence. A flat top
+// contributes a single peak, at the lower of its two middle indices.
+pub struct Peak {
+  pub index: Int,
+  pub height: F64,
+  pub prominence: F64,
+  pub width: F64,
+  pub left: F64,
+  pub right: F64,
+}
+
+fn samples(y: Array[F64]) -> Result[Unit, String] {
+  if y.is_empty() || y.len() > 65536 {
+    return Err("expected 1..65536 samples")
+  }
+  for value in y {
+    if !value.is_finite() {
+      return Err("non-finite sample")
+    }
+  }
+  Ok(())
+}
+
+// A decreasing stack of heights. Each popped interval supplies its minimum
+// up to the next strictly higher point, so equal peaks can share a basin.
+fn floors(y: Array[F64], reverse: Bool) -> Array[F64] {
+  let n = y.len()
+  let mut stack = (0..<n).map(fn(i: Int) { 0 }).collect()
+  let mut low = y
+  let mut count = 0
+  for j in 0..<n {
+    let i = if reverse { n - j - 1 } else { j }
+    let mut bottom = y[i]
+    while count > 0 && y[stack[count - 1]] <= y[i] {
+      count -= 1
+      let v = low[stack[count]]
+      if v < bottom { bottom = v }
+    }
+    low[i] = bottom
+    stack[count] = i
+    count += 1
+  }
+  low
+}
+
+// The increasing stack retains the nearest sample at or below each level.
+// Binary search followed by linear interpolation keeps long traces with
+// many equal peaks within O(n log n).
+fn crossings(y: Array[F64], levels: Array[F64], reverse: Bool) -> Array[F64] {
+  let n = y.len()
+  let mut stack = (0..<n).map(fn(i: Int) { 0 }).collect()
+  let mut out = levels
+  let mut count = 0
+  for j in 0..<n {
+    let i = if reverse { n - j - 1 } else { j }
+    let level = levels[i]
+    if level < y[i] {
+      let mut lo = 0
+      let mut hi = count
+      while lo < hi {
+        let mid = (lo + hi) / 2
+        if y[stack[mid]] <= level { lo = mid + 1 } else { hi = mid }
+      }
+      if lo > 0 {
+        let a = stack[lo - 1]
+        let b = if reverse { a - 1 } else { a + 1 }
+        let fraction = (level - y[a]) / (y[b] - y[a])
+        out[i] = a.to_f64() + (b - a).to_f64() * fraction
+      }
+    } else { out[i] = i.to_f64() }
+    while count > 0 && y[stack[count - 1]] >= y[i] { count -= 1 }
+    stack[count] = i
+    count += 1
+  }
+  out
+}
+
+pub fn find_peaks(y: Array[F64], min_height: F64, min_width: F64, min_prominence: F64) -> Result[Array[Peak], String] {
+  samples(y)?
+  if !min_height.is_finite() || !min_width.is_finite() || min_width < 0.0 || !min_prominence.is_finite() || min_prominence < 0.0 {
+    return Err("invalid peak thresholds")
+  }
+  let a = floors(y, false)
+  let b = floors(y, true)
+  let mut levels = y
+  let mut prominences = y
+  for i in 0..<y.len() {
+    let base = if a[i] > b[i] { a[i] } else { b[i] }
+    let prominence = y[i] - base
+    if !prominence.is_finite() {
+      return Err("non-finite prominence")
+    }
+    prominences[i] = prominence
+    levels[i] = y[i] - 0.5 * prominence
+  }
+  let left = crossings(y, levels, false)
+  let right = crossings(y, levels, true)
+  let mut peaks: Array[Peak] = []
+  let mut start = 0
+  for end in 0..<y.len() {
+    if end > 0 && y[end] != y[end - 1] { start = end }
+    if start > 0 && end + 1 < y.len() && y[start - 1] < y[end] && y[end + 1] < y[end] {
+      let i = (start + end) / 2
+      let width = right[i] - left[i]
+      if y[i] >= min_height && width >= min_width && prominences[i] >= min_prominence {
+        peaks = peaks.push(Peak { index: i, height: y[i], prominence: prominences[i], width: width, left: left[i], right: right[i] })
+      }
+    }
+  }
+  Ok(peaks)
+}
+
+// Discrete orthogonal polynomials on the selected coordinates. Store both
+// sampled values for projection and power coefficients for derivatives.
+struct Polynomial {
+  values: Array[F64],
+  powers: Array[F64],
+  norm_squared: F64,
+}
+
+fn basis(t: Array[F64], degree: Int) -> Result[Array[Polynomial], String] {
+  if degree < 0 || degree > 8 || degree >= t.len() {
+    return Err("expected polynomial degree 0..8 below sample count")
+  }
+  let mut modes: Array[Polynomial] = []
+  let mut prev = t.iter().map(fn(x: F64) { 0.0 }).collect()
+  let mut values = t.iter().map(fn(x: F64) { 1.0 }).collect()
+  let mut prev_powers = (0..<(degree + 1)).map(fn(i: Int) { 0.0 }).collect()
+  let mut powers = prev_powers
+  powers[0] = 1.0
+  let mut last = 1.0
+  for k in 0..<(degree + 1) {
+    let mut norm = 0.0
+    let mut moment = 0.0
+    for j in 0..<t.len() {
+      let square = values[j] * values[j]
+      norm += square
+      moment += t[j] * square
+    }
+    if !norm.is_finite() || norm <= 1.0e-24 * t.len().to_f64() {
+      return Err("rank deficient polynomial")
+    }
+    modes = modes.push(Polynomial { values: values, powers: powers, norm_squared: norm })
+    if k < degree {
+      let alpha = moment / norm
+      let beta = norm / last
+      last = norm
+      let mut next = values
+      for j in 0..<t.len() { next[j] = (t[j] - alpha) * values[j] - beta * prev[j] }
+      prev = values
+      values = next
+      let mut terms = powers
+      for j in 0..<(k + 2) {
+        let shifted = if j == 0 { 0.0 } else { powers[j - 1] }
+        terms[j] = shifted - alpha * powers[j] - beta * prev_powers[j]
+      }
+      prev_powers = powers
+      powers = terms
+    }
+  }
+  Ok(modes)
+}
+
+// Evaluate the derivative of a polynomial by Horner's rule.
+fn polynomial(powers: Array[F64], x: F64, order: Int) -> F64 {
+  let mut value = 0.0
+  for k in order..<powers.len() {
+    let j = powers.len() - 1 - (k - order)
+    let mut coefficient = powers[j]
+    for r in 0..<order { coefficient *= (j - r).to_f64() }
+    value = value * x + coefficient
+  }
+  value
+}
+
+fn kernel(modes: Array[Polynomial], at: F64, order: Int, spacing: F64) -> Array[F64] {
+  let mut weights = (0..<modes[0].values.len()).map(fn(i: Int) { 0.0 }).collect()
+  for p in modes {
+    let mut factor = polynomial(p.powers, at, order) / p.norm_squared
+    for k in 0..<order { factor = factor / spacing }
+    for j in 0..<weights.len() { weights[j] += factor * p.values[j] }
+  }
+  weights
+}
+
+// Same-length Savitzky–Golay filtering. Fit a full one-sided window at
+// each edge instead of padding or discarding samples.
+pub fn savitzky_golay(y: Array[F64], window: Int, degree: Int, order: Int, step: F64) -> Result[Array[F64], String] {
+  samples(y)?
+  if window < 3 || window > 255 || window % 2 == 0 || window > y.len() || order < 0 || order > degree || !step.is_finite() || step <= 0.0 {
+    return Err("invalid Savitzky-Golay window, derivative or spacing")
+  }
+  let h = window / 2
+  let spacing = step * h.to_f64()
+  if !spacing.is_finite() {
+    return Err("non-finite window span")
+  }
+  let t = (0..<window).map(fn(i: Int) { (i - h).to_f64() / h.to_f64() }).collect()
+  let modes = basis(t, degree)?
+  let center = kernel(modes, 0.0, order, spacing)
+  let mut out = y
+  for i in 0..<y.len() {
+    let start = if i < h { 0 } else if i + h >= y.len() { y.len() - window } else { i - h }
+    let weights = if i - start == h { center } else { kernel(modes, t[i - start], order, spacing) }
+    let mut value = 0.0
+    for j in 0..<window { value += weights[j] * y[start + j] }
+    if !value.is_finite() {
+      return Err("non-finite filtered value")
+    }
+    out[i] = value
+  }
+  Ok(out)
+}
+
+// Fit only the specified baseline points. Normalize the coordinates of the
+// anchors to [-1,1] so offsets in the physical axis do not dominate the fit.
+pub fn subtract_baseline(x: Array[F64], y: Array[F64], anchors: Array[Int], degree: Int) -> Result[Array[F64], String] {
+  samples(x)?
+  samples(y)?
+  if x.len() != y.len() || anchors.is_empty() || anchors.len() > x.len() {
+    return Err("invalid baseline coordinates")
+  }
+  let mut previous = -1
+  let mut lo = 0.0
+  let mut hi = 0.0
+  for i in anchors {
+    if i <= previous || i >= x.len() {
+      return Err("expected increasing baseline indices")
+    }
+    if previous == -1 || x[i] < lo { lo = x[i] }
+    if previous == -1 || x[i] > hi { hi = x[i] }
+    previous = i
+  }
+  let center = lo * 0.5 + hi * 0.5
+  let scale = if degree == 0 { 1.0 } else { hi * 0.5 - lo * 0.5 }
+  if scale <= 0.0 {
+    return Err("constant baseline coordinates")
+  }
+  let t = anchors.iter().map(fn(i: Int) { (x[i] - center) / scale }).collect()
+  let modes = basis(t, degree)?
+  let mut powers = (0..<(degree + 1)).map(fn(i: Int) { 0.0 }).collect()
+  for p in modes {
+    let mut sum = 0.0
+    for j in 0..<anchors.len() { sum += p.values[j] * y[anchors[j]] }
+    let factor = sum / p.norm_squared
+    for j in 0..<powers.len() { powers[j] += factor * p.powers[j] }
+  }
+  let mut out = y
+  for i in 0..<x.len() {
+    let at = if degree == 0 { 0.0 } else { (x[i] - center) / scale }
+    out[i] = y[i] - polynomial(powers, at, 0)
+    if !out[i].is_finite() {
+      return Err("non-finite baseline residual")
+    }
+  }
+  Ok(out)
+}
+
+pub fn subtract_linear_baseline(x: Array[F64], y: Array[F64], left: Int, right: Int) -> Result[Array[F64], String] {
+  subtract_baseline(x, y, [left, right], 1)
+}

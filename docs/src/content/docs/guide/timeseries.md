@@ -48,6 +48,53 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 `regular` は隣り合う時刻の差がすべて指定した周期に等しいことを確かめます。`subtract` は両方の校正を適用してから差を求めます。周期、時刻の列、単位の文字列のいずれかが違うと `Err` を返します。たとえば `"V"` と `"mV"` を比べるときは、先に校正係数と単位をそろえてください。
 
+## 測定波形からピークを取り出す
+
+ここからは欠損を含まない `Array[F64]` を使います。時間を秒、電流を mA として、傾いた背景にガウス型のピークを重ねます。波形の両端を結ぶ直線を差し引き、平滑化してから位置、幅、電荷を求めます。
+
+```shiki
+import std.signal as sig
+import std.numeric as num
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let x = (0..<121).map(fn(i: Int) { (i - 60).to_f64() * 0.1 }).collect()
+  let y = x.iter().map(fn(t: F64) {
+    0.5 + 0.1 * t + 3.0 * (-0.5 * t * t).exp()
+  }).collect()
+  let corrected = sig.subtract_linear_baseline(x, y, 0, 120)?
+  let smoothed = sig.savitzky_golay(corrected, 9, 3, 0, 0.1)?
+  let peaks = sig.find_peaks(smoothed, 1.0, 10.0, 2.0)?
+  let p = peaks.get(0).ok_or("peak not found")?
+  println(x[p.index])
+  println((p.width * 0.1).to_fixed(2).unwrap_or("?"))
+  let area = num.trapezoid(x, smoothed)?
+  println(area.to_fixed(2).unwrap_or("?"))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+0
+2.36
+7.52
+```
+
+ピーク位置は 0 秒、幅は約 2.36 秒、測定区間全体の積分は約 7.52 mC です。複数のピークから 1 つの面積を求める場合は、対象の区間を切り出してから[台形積分](../numerics/)に渡します。
+
+### ベースラインを決める
+
+`subtract_linear_baseline(x, y, left, right)` は指定した添字の 2 点を通る直線を引きます。背景が曲がっている場合は `subtract_baseline(x, y, anchors, degree)` で、ピークを除いた点の添字を昇順に指定します。例えば `anchors = [0, 1, 2, 118, 119, 120]`、`degree = 2` なら両端の 6 点に二次式を最小二乗で当てはめ、全点から差し引きます。次数は 0〜8 で、異なる座標が次数より多く必要です。
+
+### 平滑化と微分を選ぶ
+
+`savitzky_golay(y, window, degree, order, step)` は等間隔の標本に局所多項式を当てはめます。窓幅は 3〜255 の奇数で標本数以下、次数は 0〜8 で窓幅未満です。`order` は 0 なら平滑化、1 から次数までならその階数の微分です。`step` には正の標本間隔を与えます。例の `order` を 1 にすると mA/s 単位の微分が得られます。端では窓全体が収まる位置にずらし、端点を含む元の座標で評価します。
+
+### 高さとプロミネンスで選ぶ
+
+`find_peaks(y, min_height, min_width, min_prominence)` の 3 条件はすべて下限を含みます。プロミネンスは、左右それぞれでより高い山か配列端までの最低点を探し、そのうち高い側から頂点までの高さです。幅は頂点からプロミネンスの半分だけ下がった位置で、左右の交点 `left`、`right` を線形補間して求めます。`width` は標本間隔の個数なので、秒に直すには標本間隔を掛けます。
+
+戻り値は添字順の `Array[Peak]` です。各要素は `index`、`height`、`prominence`、`width`、`left`、`right` を持ちます。端点はピークに数えません。平らな頂上は中央の 1 点、偶数個なら左の中央を選びます。負方向のピークは信号の符号を反転してから探します。信号の長さは 1〜65,536、すべての標本としきい値は有限で、幅とプロミネンスの下限は 0 以上です。
+
 ## HDF5 に保存して読み戻す
 
 `std.hdf5` はネイティブ CLI で `scripts/hdf5.py` を起動し、h5py を使って等間隔の `Signal[F64]` を保存します。`examples/hdf5.shiki` は単位に `µV` を使い、読み戻した信号と元の信号が等しいことを検査します。

@@ -532,3 +532,188 @@ pub fn cross_validate_softmax(rows: Array[Array[F64]], labels: Array[Int], class
   }
   Ok(MulticlassScores { predictions: out, accuracy: correct.to_f64() / n.to_f64() })
 }
+
+// The last coordinate of each weight block is the bias. Return a copy of
+// the slopes so changes to the returned array cannot mutate the model.
+pub struct Coefficients {
+  pub weights: Array[F64],
+  pub intercept: F64,
+}
+
+fn block(weights: Array[F64], width: Int, k: Int) -> Coefficients {
+  let start = k * (width + 1)
+  let slopes = (0..<width).map(fn(j: Int) { weights[start + j] }).collect()
+  Coefficients { weights: slopes, intercept: weights[start + width] }
+}
+
+fn unscale(c: Coefficients, scales: Array[Scaler]) -> Result[Coefficients, String] {
+  let mut intercept = c.intercept
+  let mut slopes = c.weights
+  for j in 0..<scales.len() {
+    slopes[j] = c.weights[j] / scales[j].scale
+    intercept -= slopes[j] * scales[j].mean
+    if !slopes[j].is_finite() || !intercept.is_finite() {
+      return Err("non-finite coefficient in original units")
+    }
+  }
+  Ok(Coefficients { weights: slopes, intercept: intercept })
+}
+
+pub fn regressor_scales(model: Regressor) -> Array[Scaler] { model.scales }
+
+pub fn coefficients(model: Regressor) -> Coefficients {
+  block(model.weights, model.scales.len(), 0)
+}
+
+pub fn original_coefficients(model: Regressor) -> Result[Coefficients, String] {
+  unscale(coefficients(model), model.scales)
+}
+
+pub fn classifier_scales(model: Classifier) -> Array[Scaler] { model.scales }
+
+pub fn class_coefficients(model: Classifier, k: Int) -> Result[Coefficients, String] {
+  if k < 0 || k >= model.classes {
+    return Err("invalid class index")
+  }
+  Ok(block(model.weights, model.scales.len(), k))
+}
+
+pub fn original_class_coefficients(model: Classifier, k: Int) -> Result[Coefficients, String] {
+  unscale(class_coefficients(model, k)?, model.scales)
+}
+
+pub struct RegressionMetrics {
+  pub r2: F64,
+  pub mae: F64,
+  pub rmse: F64,
+}
+
+// Rescale the sum of squares by the largest error so that squaring a
+// representable residual does not overflow.
+fn errors(y: Array[F64], predicted: Array[F64]) -> Result[(F64, F64), String] {
+  if y.len() != predicted.len() || y.is_empty() {
+    return Err("invalid prediction lengths")
+  }
+  let mut mean = 0.0
+  let mut scale = 0.0
+  let mut sum = 0.0
+  for i in 0..<y.len() {
+    let d = (predicted[i] - y[i]).abs()
+    if !d.is_finite() {
+      return Err("non-finite prediction error")
+    }
+    mean += (d - mean) / (i + 1).to_f64()
+    if d > scale {
+      let r = scale / d
+      sum = sum * r * r + 1.0
+      scale = d
+    } else if scale > 0.0 {
+      let r = d / scale
+      sum += r * r
+    }
+  }
+  Ok((mean, scale * (sum / y.len().to_f64()).sqrt()))
+}
+
+pub fn mae(y: Array[F64], predicted: Array[F64]) -> Result[F64, String] {
+  let (absolute, rms) = errors(y, predicted)?
+  Ok(absolute)
+}
+
+pub fn rmse(y: Array[F64], predicted: Array[F64]) -> Result[F64, String] {
+  let (absolute, rms) = errors(y, predicted)?
+  Ok(rms)
+}
+
+pub fn regression_scores(y: Array[F64], predicted: Array[F64]) -> Result[RegressionMetrics, String] {
+  let (absolute, rms) = errors(y, predicted)?
+  let spread = scaler(y)?.scale
+  let relative = rms / spread
+  let score = 1.0 - relative * relative
+  if !score.is_finite() {
+    return Err("non-finite R squared")
+  }
+  Ok(RegressionMetrics { r2: score, mae: absolute, rmse: rms })
+}
+
+pub fn r2(y: Array[F64], predicted: Array[F64]) -> Result[F64, String] {
+  Ok(regression_scores(y, predicted)?.r2)
+}
+
+struct Checkpoint {
+  version: Int,
+  kind: String,
+  classes: Int,
+  scales: Array[Scaler],
+  weights: Array[F64],
+}
+
+// Reconstruct only models that have the shape of a fitted design. Validate
+// sizes before arithmetic on class counts supplied by a checkpoint.
+fn validate_checkpoint(s: Checkpoint, kind: String) -> Result[Checkpoint, String] {
+  if s.version != 1 || s.kind != kind {
+    return Err("incompatible model")
+  }
+  let d = s.scales.len()
+  if d < 1 || d > 32768 || s.weights.len() > 65536 {
+    return Err("invalid model dimensions")
+  }
+  if kind == "softmax" {
+    if s.classes < 2 || s.classes > 65536 / (d + 1) {
+      return Err("invalid class count")
+    }
+  } else if s.classes != 1 || (kind == "single" && d != 1) {
+    return Err("invalid regression dimensions")
+  }
+  if s.weights.len() != (d + 1) * s.classes {
+    return Err("weight count mismatch")
+  }
+  for scale in s.scales {
+    if !scale.mean.is_finite() || !scale.scale.is_finite() || scale.scale <= 0.0 {
+      return Err("invalid training scale")
+    }
+  }
+  for value in s.weights {
+    if !value.is_finite() {
+      return Err("non-finite weight")
+    }
+  }
+  Ok(s)
+}
+
+fn save(kind: String, classes: Int, scales: Array[Scaler], weights: Array[F64]) -> Result[String, String] {
+  let saved = Checkpoint { version: 1, kind: kind, classes: classes, scales: scales, weights: weights }
+  Json.encode(validate_checkpoint(saved, kind)?)
+}
+
+fn load(text: String, kind: String) -> Result[Checkpoint, String] {
+  let result: Result[Checkpoint, String] = Json.decode(text)
+  validate_checkpoint(result?, kind)
+}
+
+pub fn encode_regressor(model: Regressor) -> Result[String, String] {
+  save("linear", 1, model.scales, model.weights)
+}
+
+pub fn decode_regressor(text: String) -> Result[Regressor, String] {
+  let s = load(text, "linear")?
+  Ok(Regressor { scales: s.scales, weights: s.weights })
+}
+
+pub fn encode_classifier(model: Classifier) -> Result[String, String] {
+  save("softmax", model.classes, model.scales, model.weights)
+}
+
+pub fn decode_classifier(text: String) -> Result[Classifier, String] {
+  let s = load(text, "softmax")?
+  Ok(Classifier { scales: s.scales, weights: s.weights, classes: s.classes })
+}
+
+pub fn encode_model(model: Model) -> Result[String, String] {
+  save("single", 1, [model.scaler], [model.slope, model.intercept])
+}
+
+pub fn decode_model(text: String) -> Result[Model, String] {
+  let s = load(text, "single")?
+  Ok(Model { scaler: s.scales[0], slope: s.weights[0], intercept: s.weights[1] })
+}
