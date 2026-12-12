@@ -17,7 +17,8 @@ pub struct ExtractOptions {
 }
 
 pub fn default_extract_options() -> ExtractOptions {
-  ExtractOptions.try_from(256, 262144).unwrap()
+  // Fits within the 64 KiB portable Wasm byte limit including tar headers.
+  ExtractOptions.try_from(32, 32768).unwrap()
 }
 
 pub fn entry(name: String, data: Array[Int]) -> Result[Entry, String] {
@@ -187,7 +188,12 @@ pub fn to_tar_gz(entries: Array[Entry]) -> Result[Array[Int], String] {
 }
 
 pub fn from_tar_gz(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], String] {
-  let raw_limit = (opts.max_total_bytes + opts.max_entries * 512 + 1024).min(524288)
+  let raw_limit = (opts.max_total_bytes + opts.max_entries * 512 + 1024).min(65536)
   let tar_bytes = compress.gzip_decompress_limit(data, raw_limit)?
+  from_tar(tar_bytes, opts)
+}
+
+pub fn from_tar_gz_limit(data: Array[Int], opts: ExtractOptions, max_archive_bytes: Int) -> Result[Array[Entry], String] {
+  let tar_bytes = compress.gzip_decompress_limit(data, max_archive_bytes)?
   from_tar(tar_bytes, opts)
 }

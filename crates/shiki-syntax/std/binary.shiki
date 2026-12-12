@@ -33,7 +33,7 @@ impl Reader {
       return Err("unexpected end of binary stream")
     }
     let chunk = self.data.slice(self.offset, self.offset + n).ok_or("binary slice out of bounds")?
-    Ok((chunk, Self.try_from(self.data, self.offset + n)?))
+    Ok((chunk, Reader.try_from(self.data, self.offset + n)?))
   }
 
   pub fn read_u8(self: Self) -> Result[(Int, Self), String] {

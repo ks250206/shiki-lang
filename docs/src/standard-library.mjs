@@ -60,6 +60,12 @@ const descriptions = {
   archive: ['standard', 'パストラバーサルと展開サイズを検証する POSIX ustar TAR および tar.gz エンコード・デコード。'],
   binary: ['standard', '境界検査付きの不変バイナリカーソル Reader/Writer と RFC 8949 CBOR エンコード・デコード。'],
   xml: ['formats', 'ネスト上限と閉じタグ照合を備えた安全な XML パーサーとシリアライザー。'],
+  markdown: ['text', 'Markdown ブロック・インライン解析と XSS 安全な HTML 変換・プレーンテキスト抽出。'],
+  jwt: ['crypto', 'HS256・EdDSA 固定検証とクレーム有効期限検査を備えた JWT 署名・検証。'],
+  template: ['web-apps', '変数展開、条件分岐、ループと自動 HTML エスケープを備えた純粋テンプレートエンジン。'],
+  retry: ['concurrency', '再現可能なジッター付き指数バックオフ、トークンバケットレート制限とサーキットブレーカー。'],
+  cron: ['daylight', '5 フィールド cron 式のパースと IANA タイムゾーン対応の次回実行時刻算出。'],
+  prompt: ['ai-services', 'AI 対話メッセージ組み立て、トークン予算トリミングと厳密 JSON Schema ツール定義。'],
 }
 
 export function catalog() {

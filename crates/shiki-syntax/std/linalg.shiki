@@ -106,7 +106,7 @@ impl Matrix {
         out = out.push(self.data[i * self.cols + j])
       }
     }
-    Self.try_from(self.cols, self.rows, out)
+    Matrix.try_from(self.cols, self.rows, out)
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
@@ -115,7 +115,7 @@ impl Matrix {
     }
     let mut out: Array[F64] = []
     for i in 0..<self.data.len() { out = out.push(self.data[i] + other.data[i]) }
-    Self.try_from(self.rows, self.cols, out)
+    Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
@@ -124,13 +124,13 @@ impl Matrix {
     }
     let mut out: Array[F64] = []
     for i in 0..<self.data.len() { out = out.push(self.data[i] - other.data[i]) }
-    Self.try_from(self.rows, self.cols, out)
+    Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
     let mut out: Array[F64] = []
     for x in self.data { out = out.push(x * factor) }
-    Self.try_from(self.rows, self.cols, out)
+    Matrix.try_from(self.rows, self.cols, out)
   }
 
   pub fn matmul(self: Self, other: Self) -> Result[Self, String] {
@@ -145,7 +145,7 @@ impl Matrix {
         out = out.push(s)
       }
     }
-    Self.try_from(self.rows, other.cols, out)
+    Matrix.try_from(self.rows, other.cols, out)
   }
 
   pub fn mul_vec(self: Self, v: Array[F64]) -> Result[Array[F64], String] {

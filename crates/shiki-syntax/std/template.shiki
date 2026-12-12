@@ -1,0 +1,226 @@
+module std.template
+
+import std.html
+import std.serde
+
+// Pure, bounded template engine supporting:
+// - `{{ path.to.value }}` (auto-escaped in render_html)
+// - `{% if path %}...{% else %}...{% endif %}`
+// - `{% for item in path %}...{% endfor %}`
+
+fn resolve_path(ctx: serde.Value, path: String) -> Option[serde.Value] {
+  let trimmed = path.trim()
+  if trimmed.is_empty() { return None }
+  let mut cur = ctx
+  for seg in trimmed.split(".") {
+    match serde.get_field(cur, seg.trim()) {
+      Some(next) => { cur = next },
+      None => return None,
+    }
+  }
+  Some(cur)
+}
+
+fn is_truthy(v: Option[serde.Value]) -> Bool {
+  match v {
+    None => false,
+    Some(serde.Null) => false,
+    Some(serde.Bool(b)) => b,
+    Some(serde.Int(n)) => n != 0,
+    Some(serde.Float(x)) => x != 0.0,
+    Some(serde.Text(s)) => !s.is_empty(),
+    Some(serde.List(xs)) => !xs.is_empty(),
+    Some(serde.Object(es)) => !es.is_empty(),
+  }
+}
+
+fn value_to_string(v: serde.Value) -> String {
+  match v {
+    serde.Null => "",
+    serde.Bool(b) => if b { "true" } else { "false" },
+    serde.Int(n) => n.to_string(),
+    serde.Float(x) => x.to_string(),
+    serde.Text(s) => s,
+    other => serde.stringify_json(other),
+  }
+}
+
+fn extend_context(ctx: serde.Value, key: String, val: serde.Value) -> serde.Value {
+  match ctx {
+    serde.Object(entries) => {
+      let mut out: Array[(String, serde.Value)] = []
+      for pair in entries {
+        if pair.0 != key { out = out.push(pair) }
+      }
+      serde.Object(out.push((key, val)))
+    }
+    _ => serde.Object([(key, val)]),
+  }
+}
+
+enum Token {
+  Lit(String),
+  Var(String),
+  IfStart(String),
+  ElseTag,
+  EndIf,
+  ForStart(String, String),
+  EndFor,
+}
+
+fn tokenize(src: String) -> Result[Array[Token], String] {
+  if src.byte_len() > 65536 { return Err("template exceeds 64 KiB") }
+  let mut rest = src
+  let mut out: Array[Token] = []
+  loop {
+    let v_pos = rest.find("{{")
+    let t_pos = rest.find("{%")
+    let next_tag = match (v_pos, t_pos) {
+      (None, None) => None,
+      (Some(a), None) => Some((a, true)),
+      (None, Some(b)) => Some((b, false)),
+      (Some(a), Some(b)) => Some(if a < b { (a, true) } else { (b, false) }),
+    }
+    match next_tag {
+      None => {
+        if !rest.is_empty() { out = out.push(Lit(rest)) }
+        return Ok(out)
+      }
+      Some((pos, is_var)) => {
+        if pos > 0 {
+          out = out.push(Lit(rest.substring(0, pos).unwrap_or("")))
+        }
+        let after = rest.substring(pos + 2, rest.len()).unwrap_or("")
+        let close_delim = if is_var { "}}" } else { "%}" }
+        let end = after.find(close_delim).ok_or("unterminated template tag")?
+        let inner = after.substring(0, end).unwrap_or("").trim()
+        rest = after.substring(end + 2, after.len()).unwrap_or("")
+        if is_var {
+          if inner.is_empty() { return Err("empty template expression") }
+          out = out.push(Var(inner))
+        } else if inner.starts_with("if ") {
+          out = out.push(IfStart(inner.substring(3, inner.len()).unwrap_or("").trim()))
+        } else if inner == "else" {
+          out = out.push(ElseTag)
+        } else if inner == "endif" {
+          out = out.push(EndIf)
+        } else if inner.starts_with("for ") {
+          let body = inner.substring(4, inner.len()).unwrap_or("").trim()
+          let in_pos = body.find(" in ").ok_or("expected 'for <var> in <expr>'")?
+          let var_name = body.substring(0, in_pos).unwrap_or("").trim()
+          let iter_expr = body.substring(in_pos + 4, body.len()).unwrap_or("").trim()
+          if var_name.is_empty() || iter_expr.is_empty() {
+            return Err("invalid for-loop template header")
+          }
+          out = out.push(ForStart(var_name, iter_expr))
+        } else if inner == "endfor" {
+          out = out.push(EndFor)
+        } else {
+          return Err("unknown template tag: " + inner)
+        }
+      }
+    }
+  }
+}
+
+fn find_matching_if(tokens: Array[Token], start: Int) -> Result[(Option[Int], Int), String] {
+  let mut depth = 0
+  let mut else_pos: Option[Int] = None
+  for i in start..<tokens.len() {
+    match tokens[i] {
+      IfStart(_) => { depth += 1 },
+      ElseTag if depth == 0 => {
+        if else_pos.is_some() { return Err("duplicate else in template") }
+        else_pos = Some(i)
+      }
+      EndIf => {
+        if depth == 0 { return Ok((else_pos, i)) }
+        depth -= 1
+      }
+      _ => (),
+    }
+  }
+  Err("missing {% endif %} in template")
+}
+
+fn find_matching_for(tokens: Array[Token], start: Int) -> Result[Int, String] {
+  let mut depth = 0
+  for i in start..<tokens.len() {
+    match tokens[i] {
+      ForStart(_, _) => { depth += 1 },
+      EndFor => {
+        if depth == 0 { return Ok(i) }
+        depth -= 1
+      }
+      _ => (),
+    }
+  }
+  Err("missing {% endfor %} in template")
+}
+
+fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, escape_html: Bool, depth: Int) -> Result[String, String] {
+  if depth > 32 { return Err("template nesting depth exceeded") }
+  let mut out = ""
+  let mut i = start
+  while i < end {
+    match tokens[i] {
+      Lit(s) => {
+        out = out + s
+        i += 1
+      }
+      Var(path) => {
+        let raw = match resolve_path(ctx, path) {
+          Some(v) => value_to_string(v),
+          None => return Err("missing template variable: " + path),
+        }
+        out = out + (if escape_html { html.escape(raw) } else { raw })
+        i += 1
+      }
+      IfStart(cond) => {
+        let (else_idx, endif_idx) = find_matching_if(tokens, i + 1)?
+        if endif_idx >= end { return Err("mismatched {% endif %}") }
+        if is_truthy(resolve_path(ctx, cond)) {
+          let branch_end = else_idx.unwrap_or(endif_idx)
+          out = out + eval_tokens(tokens, i + 1, branch_end, ctx, escape_html, depth + 1)?
+        } else {
+          match else_idx {
+            Some(e_idx) => {
+              out = out + eval_tokens(tokens, e_idx + 1, endif_idx, ctx, escape_html, depth + 1)?
+            }
+            None => (),
+          }
+        }
+        i = endif_idx + 1
+      }
+      ForStart(var_name, iter_path) => {
+        let endfor_idx = find_matching_for(tokens, i + 1)?
+        if endfor_idx >= end { return Err("mismatched {% endfor %}") }
+        let items = match resolve_path(ctx, iter_path) {
+          Some(serde.List(xs)) => xs,
+          None => return Err("missing template list: " + iter_path),
+          _ => return Err("template for-loop target must be an array"),
+        }
+        if items.len() > 1024 { return Err("template loop exceeds 1024 iterations") }
+        for item in items {
+          let child_ctx = extend_context(ctx, var_name, item)
+          out = out + eval_tokens(tokens, i + 1, endfor_idx, child_ctx, escape_html, depth + 1)?
+          if out.byte_len() > 524288 { return Err("template output exceeds 512 KiB") }
+        }
+        i = endfor_idx + 1
+      }
+      _ => return Err("unexpected template closing tag"),
+    }
+    if out.byte_len() > 524288 { return Err("template output exceeds 512 KiB") }
+  }
+  Ok(out)
+}
+
+pub fn render_html(template: String, ctx: serde.Value) -> Result[String, String] {
+  let tokens = tokenize(template)?
+  eval_tokens(tokens, 0, tokens.len(), ctx, true, 0)
+}
+
+pub fn render_text(template: String, ctx: serde.Value) -> Result[String, String] {
+  let tokens = tokenize(template)?
+  eval_tokens(tokens, 0, tokens.len(), ctx, false, 0)
+}

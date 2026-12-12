@@ -136,15 +136,15 @@ impl Version {
   }
 
   pub fn bump_major(self: Self) -> Result[Self, String] {
-    Self.try_from(self.major + 1, 0, 0, None, None)
+    Version.try_from(self.major + 1, 0, 0, None, None)
   }
 
   pub fn bump_minor(self: Self) -> Result[Self, String] {
-    Self.try_from(self.major, self.minor + 1, 0, None, None)
+    Version.try_from(self.major, self.minor + 1, 0, None, None)
   }
 
   pub fn bump_patch(self: Self) -> Result[Self, String] {
-    Self.try_from(self.major, self.minor, self.patch + 1, None, None)
+    Version.try_from(self.major, self.minor, self.patch + 1, None, None)
   }
 
   pub fn satisfies(self: Self, req: Requirement) -> Bool {

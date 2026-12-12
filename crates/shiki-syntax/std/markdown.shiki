@@ -1,0 +1,240 @@
+module std.markdown
+
+import std.html
+
+pub enum Block {
+  Heading(Int, String),
+  Paragraph(String),
+  CodeBlock(String, String),
+  Quote(String),
+  BulletList(Array[String]),
+  OrderedList(Array[String]),
+  ThematicBreak,
+}
+
+fn is_ordered_item(line: String) -> Option[String] {
+  let cs = line.chars().collect()
+  let mut i = 0
+  while i < cs.len() && cs[i] >= '0' && cs[i] <= '9' { i += 1 }
+  if i == 0 || i + 1 >= cs.len() { return None }
+  if cs[i] == '.' && cs[i + 1] == ' ' {
+    Some(line.substring(i + 2, line.len()).unwrap_or("").trim())
+  } else {
+    None
+  }
+}
+
+pub fn parse(source: String) -> Result[Array[Block], String] {
+  if source.byte_len() > 262144 { return Err("Markdown input exceeds 256 KiB") }
+  let lines = source.lines()
+  let mut blocks: Array[Block] = []
+  let mut i = 0
+  while i < lines.len() {
+    let raw = lines[i]
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+      i += 1
+    } else if trimmed.starts_with("```") {
+      let lang = trimmed.substring(3, trimmed.len()).unwrap_or("").trim()
+      i += 1
+      let mut code_lines: Array[String] = []
+      while i < lines.len() && !lines[i].trim().starts_with("```") {
+        code_lines = code_lines.push(lines[i])
+        i += 1
+      }
+      if i < lines.len() { i += 1 }
+      blocks = blocks.push(CodeBlock(lang, code_lines.join("\n")))
+    } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+      blocks = blocks.push(ThematicBreak)
+      i += 1
+    } else if trimmed.starts_with("#") {
+      let cs = trimmed.chars().collect()
+      let mut level = 0
+      while level < cs.len() && level < 6 && cs[level] == '#' { level += 1 }
+      if level < cs.len() && cs[level] == ' ' {
+        let heading = trimmed.substring(level + 1, trimmed.len()).unwrap_or("").trim()
+        blocks = blocks.push(Heading(level, heading))
+        i += 1
+      } else {
+        blocks = blocks.push(Paragraph(trimmed))
+        i += 1
+      }
+    } else if trimmed.starts_with(">") {
+      let mut q_lines: Array[String] = []
+      while i < lines.len() && lines[i].trim().starts_with(">") {
+        let t = lines[i].trim()
+        let content = if t.starts_with("> ") { t.substring(2, t.len()).unwrap_or("") } else { t.substring(1, t.len()).unwrap_or("") }
+        q_lines = q_lines.push(content)
+        i += 1
+      }
+      blocks = blocks.push(Quote(q_lines.join("\n")))
+    } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+      let mut items: Array[String] = []
+      while i < lines.len() && (lines[i].trim().starts_with("- ") || lines[i].trim().starts_with("* ")) {
+        let t = lines[i].trim()
+        items = items.push(t.substring(2, t.len()).unwrap_or("").trim())
+        i += 1
+      }
+      blocks = blocks.push(BulletList(items))
+    } else if is_ordered_item(trimmed).is_some() {
+      let mut items: Array[String] = []
+      while i < lines.len() {
+        match is_ordered_item(lines[i].trim()) {
+          Some(item) => {
+            items = items.push(item)
+            i += 1
+          }
+          None => break,
+        }
+      }
+      blocks = blocks.push(OrderedList(items))
+    } else {
+      let mut p_lines: Array[String] = []
+      while i < lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("```") || t.starts_with("#") || t.starts_with(">") || t.starts_with("- ") || t.starts_with("* ") || t == "---" || is_ordered_item(t).is_some() {
+          break
+        }
+        p_lines = p_lines.push(t)
+        i += 1
+      }
+      blocks = blocks.push(Paragraph(p_lines.join(" ")))
+    }
+  }
+  Ok(blocks)
+}
+
+fn safe_url(raw: String) -> Bool {
+  let u = raw.trim()
+  u.starts_with("https://") || u.starts_with("http://") || (u.starts_with("/") && !u.starts_with("//"))
+}
+
+// Render inline Markdown (`code`, **bold**, *italic*, [text](safe_url)) with HTML escaping.
+fn render_inline(text: String) -> String {
+  let cs = text.chars().collect()
+  let mut i = 0
+  let mut out = ""
+  while i < cs.len() {
+    let rest = text.substring(i, cs.len()).unwrap_or("")
+    if cs[i] == '`' {
+      let tail = text.substring(i + 1, cs.len()).unwrap_or("")
+      match tail.find("`") {
+        Some(end) => {
+          let code = tail.substring(0, end).unwrap_or("")
+          out = out + "<code>" + html.escape(code) + "</code>"
+          i = i + 2 + end
+        }
+        None => {
+          out = out + "`"
+          i += 1
+        }
+      }
+    } else if rest.starts_with("**") {
+      let tail = text.substring(i + 2, cs.len()).unwrap_or("")
+      match tail.find("**") {
+        Some(end) if end > 0 => {
+          let body = tail.substring(0, end).unwrap_or("")
+          out = out + "<strong>" + html.escape(body) + "</strong>"
+          i = i + 4 + end
+        }
+        _ => {
+          out = out + "**"
+          i += 2
+        }
+      }
+    } else if cs[i] == '*' {
+      let tail = text.substring(i + 1, cs.len()).unwrap_or("")
+      match tail.find("*") {
+        Some(end) if end > 0 => {
+          let body = tail.substring(0, end).unwrap_or("")
+          out = out + "<em>" + html.escape(body) + "</em>"
+          i = i + 2 + end
+        }
+        _ => {
+          out = out + "*"
+          i += 1
+        }
+      }
+    } else if cs[i] == '[' {
+      let tail = text.substring(i + 1, cs.len()).unwrap_or("")
+      match tail.find("](") {
+        Some(mid) => {
+          let after = tail.substring(mid + 2, tail.len()).unwrap_or("")
+          match after.find(")") {
+            Some(close) => {
+              let label = tail.substring(0, mid).unwrap_or("")
+              let href = after.substring(0, close).unwrap_or("")
+              if safe_url(href) {
+                out = out + "<a href=\"" + html.escape(href) + "\">" + html.escape(label) + "</a>"
+              } else {
+                out = out + html.escape(label)
+              }
+              i = i + 1 + mid + 2 + close + 1
+            }
+            None => {
+              out = out + "["
+              i += 1
+            }
+          }
+        }
+        None => {
+          out = out + "["
+          i += 1
+        }
+      }
+    } else {
+      out = out + html.escape(cs[i].to_string())
+      i += 1
+    }
+  }
+  out
+}
+
+pub fn to_html(source: String) -> Result[String, String] {
+  let blocks = parse(source)?
+  let mut parts: Array[String] = []
+  for b in blocks {
+    let rendered = match b {
+      Heading(level, text) => "<h" + level.to_string() + ">" + render_inline(text) + "</h" + level.to_string() + ">",
+      Paragraph(text) => "<p>" + render_inline(text) + "</p>",
+      CodeBlock(lang, code) => {
+        if lang.is_empty() {
+          "<pre><code>" + html.escape(code) + "</code></pre>"
+        } else {
+          "<pre><code class=\"language-" + html.escape(lang) + "\">" + html.escape(code) + "</code></pre>"
+        }
+      }
+      Quote(text) => "<blockquote>" + render_inline(text) + "</blockquote>",
+      BulletList(items) => {
+        let mut lis: Array[String] = []
+        for item in items { lis = lis.push("<li>" + render_inline(item) + "</li>") }
+        "<ul>" + lis.join("") + "</ul>"
+      }
+      OrderedList(items) => {
+        let mut lis: Array[String] = []
+        for item in items { lis = lis.push("<li>" + render_inline(item) + "</li>") }
+        "<ol>" + lis.join("") + "</ol>"
+      }
+      ThematicBreak => "<hr>",
+    }
+    parts = parts.push(rendered)
+  }
+  Ok(parts.join("\n"))
+}
+
+pub fn to_plain_text(source: String) -> Result[String, String] {
+  let blocks = parse(source)?
+  let mut parts: Array[String] = []
+  for b in blocks {
+    match b {
+      Heading(_, t) => { parts = parts.push(t) },
+      Paragraph(t) => { parts = parts.push(t) },
+      CodeBlock(_, c) => { parts = parts.push(c) },
+      Quote(t) => { parts = parts.push(t) },
+      BulletList(items) => { for x in items { parts = parts.push(x) } },
+      OrderedList(items) => { for x in items { parts = parts.push(x) } },
+      ThematicBreak => (),
+    }
+  }
+  Ok(parts.join("\n"))
+}

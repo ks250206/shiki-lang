@@ -145,3 +145,75 @@ fn main() effects { Console } { println(run()) }
         assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":42})\n");
     }
 }
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_tier2_stdlib_modules_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.uncertain
+import std.optimize
+import std.geometry as geo
+import std.dsp
+import std.linalg
+import std.spectroscopy as spec
+import std.text
+import std.collections as col
+import std.semver
+import std.archive
+import std.binary
+import std.bytes
+import std.serde
+import std.xml
+import std.markdown as md
+import std.template as tpl
+import std.retry
+import std.cron
+import std.time
+import std.prompt
+
+fn run() -> Result[String, String] {
+  let r = uncertain.new(5.0, 0.1)?.div(uncertain.new(2.0, 0.05)?)?
+  assert (r.value - 2.5).abs() < 1e-12
+  let root = optimize.brent(fn(x: F64) { x * x - 4.0 }, 0.0, 5.0, optimize.default_root_options())?
+  assert (root.root - 2.0).abs() < 1e-9
+  assert geo.vec2(3.0, 4.0).norm() == 5.0
+  assert dsp.convolve([1.0, 2.0], [3.0, 4.0])? == [3.0, 10.0, 8.0]
+  assert linalg.det(linalg.from_rows([[4.0, 2.0], [2.0, 3.0]])?)? == 8.0
+  assert spec.atomic_mass("Si") == Some(28.085)
+  assert text.to_snake_case("HTTPStatus") == "http_status"
+  assert col.union_find(3)?.union(0, 2)?.component_count() == 2
+  assert semver.parse("1.2.3")?.satisfies(semver.parse_req("^1.0.0")?)
+  let tgz = archive.to_tar_gz([archive.entry("a.txt", bytes.utf8("hi")?)?])?
+  assert archive.from_tar_gz(tgz, archive.default_extract_options())?.len() == 1
+  let cbor = binary.to_cbor(serde.Int(99))?
+  assert binary.from_cbor(cbor)? == serde.Int(99)
+  assert xml.parse("<x>ok</x>")?.text_content() == "ok"
+  assert md.to_html("**hi**")? == "<p><strong>hi</strong></p>"
+  assert tpl.render_html("{{ a }}", serde.Object([("a", serde.Text("ok"))]))? == "ok"
+  assert retry.schedule(retry.default_backoff_options(1))?.len() == 3
+  let next = cron.parse("0 9 * * *")?.next_after(time.parse("2024-06-03T08:00:00Z")?, "UTC", 2)?.unwrap()
+  let p = prompt.builder().system("s").user("u").fit_budget(100)?
+  Ok(time.format(next, "UTC")? + " " + p.to_messages().len().to_string())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(2024-06-03T09:00:00Z 2)\n");
+    }
+}

@@ -60,26 +60,26 @@ impl Uncertain {
   }
 
   pub fn neg(self: Self) -> Result[Self, String] {
-    Self.try_from(-self.value, self.sigma)
+    Uncertain.try_from(-self.value, self.sigma)
   }
 
   pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
-    Self.try_from(self.value * factor, self.sigma * factor.abs())
+    Uncertain.try_from(self.value * factor, self.sigma * factor.abs())
   }
 
   // Independent (uncorrelated) first-order GUM propagation.
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    Self.try_from(self.value + other.value, self.sigma.hypot(other.sigma))
+    Uncertain.try_from(self.value + other.value, self.sigma.hypot(other.sigma))
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    Self.try_from(self.value - other.value, self.sigma.hypot(other.sigma))
+    Uncertain.try_from(self.value - other.value, self.sigma.hypot(other.sigma))
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
     let val = self.value * other.value
     let s = (other.value * self.sigma).hypot(self.value * other.sigma)
-    Self.try_from(val, s)
+    Uncertain.try_from(val, s)
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
@@ -88,7 +88,7 @@ impl Uncertain {
     let da = 1.0 / other.value
     let db = -self.value / (other.value * other.value)
     let s = (da * self.sigma).hypot(db * other.sigma)
-    Self.try_from(val, s)
+    Uncertain.try_from(val, s)
   }
 
   pub fn pow(self: Self, exponent: F64) -> Result[Self, String] {
@@ -100,7 +100,7 @@ impl Uncertain {
     }
     let val = self.value.pow(exponent)
     let deriv = if exponent == 0.0 { 0.0 } else { exponent * self.value.pow(exponent - 1.0) }
-    Self.try_from(val, (deriv * self.sigma).abs())
+    Uncertain.try_from(val, (deriv * self.sigma).abs())
   }
 
   pub fn sqrt(self: Self) -> Result[Self, String] {
@@ -110,26 +110,26 @@ impl Uncertain {
     }
     let val = self.value.sqrt()
     let s = if val == 0.0 { 0.0 } else { self.sigma / (2.0 * val) }
-    Self.try_from(val, s)
+    Uncertain.try_from(val, s)
   }
 
   pub fn exp(self: Self) -> Result[Self, String] {
     if self.value > 709.0 { return Err("exp overflow") }
     let val = self.value.exp()
-    Self.try_from(val, (val * self.sigma).abs())
+    Uncertain.try_from(val, (val * self.sigma).abs())
   }
 
   pub fn ln(self: Self) -> Result[Self, String] {
     if self.value <= 0.0 { return Err("ln requires positive value") }
-    Self.try_from(self.value.ln(), self.sigma / self.value)
+    Uncertain.try_from(self.value.ln(), self.sigma / self.value)
   }
 
   pub fn sin(self: Self) -> Result[Self, String] {
-    Self.try_from(self.value.sin(), (self.value.cos() * self.sigma).abs())
+    Uncertain.try_from(self.value.sin(), (self.value.cos() * self.sigma).abs())
   }
 
   pub fn cos(self: Self) -> Result[Self, String] {
-    Self.try_from(self.value.cos(), (self.value.sin() * self.sigma).abs())
+    Uncertain.try_from(self.value.cos(), (self.value.sin() * self.sigma).abs())
   }
 
   pub fn to_string(self: Self) -> String {
@@ -192,7 +192,7 @@ pub fn propagate(f: fn(Array[F64]) -> F64, inputs: Array[Uncertain]) -> Result[U
   for item in inputs {
     xs = xs.push(item.value)
   }
-  let (val, grad) = xs.value_and_grad(f)
+  let (val, grad) = xs.value_and_grad(f)?
   let mut var_sum = 0.0
   for i in 0..<inputs.len() {
     let term = grad[i] * inputs[i].sigma
