@@ -1118,6 +1118,21 @@ impl Checker<'_> {
                 Ty::Named(FILE_METADATA.into(), vec![]),
             ),
             "Fs.read_text" => ("FileSystem", vec![Str], Str),
+            "Fs.lines" => (
+                "FileSystem",
+                if args.len() == 1 {
+                    vec![Str]
+                } else {
+                    vec![Str, Str]
+                },
+                Ty::Resource("FileLines"),
+            ),
+            "Fs.next" => (
+                "FileSystem",
+                vec![Ty::Resource("FileLines")],
+                Ty::Option(Box::new(Str)),
+            ),
+            "Fs.close" => ("FileSystem", vec![Ty::Resource("FileLines")], Ty::Unit),
             "Fs.write_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),

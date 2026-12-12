@@ -14,7 +14,7 @@ async function cliHost() {
     for (const [key, value] of Object.entries(policy)) {
       if (key === "read_root" || key === "create_root") {
         options[key] = path.resolve(path.dirname(file), value);
-      } else if (key === "network") options.network = value;
+      } else if (key === "network" || key === "file_limit") options[key] = value;
       else throw new TypeError("unsupported JS policy field: " + key);
     }
     argv.splice(0, 2);
@@ -37,11 +37,16 @@ function httpOrigin(address) {
 
 async function withHost(options, run) {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("invalid host options");
-  const host = { args: [], network: new Set() };
+  const host = { args: [], network: new Set(), file_limit: 4194304 };
   const roots = [];
   for (const [key, value] of Object.entries(options)) {
     switch (key) {
       case "args": host.args = fromJS(["array", "String"], value); break;
+      case "file_limit":
+        if (!Number.isInteger(value) || value < 1 || value > 67108864)
+          throw new TypeError("expected a limit in 1..=67108864");
+        host.file_limit = value;
+        break;
       case "network":
         for (const addr of fromJS(["array", "String"], value)) {
           const origin = httpOrigin(addr);
@@ -137,8 +142,9 @@ async function fileOp(host, op, raw, value, span) {
     const path = base() + "/" + leaf;
     if (op === "Fs.create_dir") return await fs.mkdir(path);
     const text = op.endsWith("_text");
-    const limit = text ? 4194304 : byteLimit;
-    const tooLarge = () => new Error(text ? "text exceeds 4 MiB" : "byte limit exceeded");
+    const limit = text ? host.file_limit : Math.min(host.file_limit, byteLimit);
+    const tooLarge = () => new Error(!text ? "byte limit exceeded" :
+      limit === 4194304 ? "text exceeds 4 MiB" : "text exceeds " + limit + " bytes");
     if (read) {
       const file = await fs.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK);
       opened.push(file);

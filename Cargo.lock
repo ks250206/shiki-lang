@@ -2430,6 +2430,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "cap-std",
+ "encoding_rs",
  "futures-util",
  "getrandom 0.4.4",
  "h3",

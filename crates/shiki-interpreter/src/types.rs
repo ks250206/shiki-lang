@@ -849,6 +849,7 @@ impl<'a> Globals<'a> {
                     "Semaphore",
                     "TcpStream",
                     "TcpChunks",
+                    "FileLines",
                     "HttpClient",
                     "HttpServer",
                     "HttpExchange",

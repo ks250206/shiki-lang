@@ -730,6 +730,12 @@ fn main() effects {Console} {
   println((1.0.to_bf16() - 1.0.to_bf16()).to_f64())
   println(bytes.from_base64("QUJE"))
   println(bytes.from_utf8([255]))
+  println(bytes.from_latin1([128,181]))
+  println(bytes.from_windows1252([128,181]))
+  println(bytes.from_shift_jis([147,250,150,123]))
+  println(bytes.from_shift_jis([26,28,127,128,129,128]))
+  println(bytes.from_shift_jis([130]))
+  println(bytes.from_latin1([-1]))
   println(http.text(200, "hello").is_ok())
 }
 "#).unwrap();
@@ -868,6 +874,10 @@ const readOnly = { read_root: "policy/input" }, write = { create_root: "policy/i
 const [a,b] = await Promise.all([read("sub/a",readOnly),read("sub/a")]);
 assert.deepEqual(a, {tag:"Ok",value:"あ"});
 assert.equal(b.tag,"Err");
+assert.equal((await read("sub/a",{...readOnly,file_limit:2})).tag,"Err");
+assert.deepEqual(await read("sub/a",{...readOnly,file_limit:3}),a);
+assert.equal((await save("too-large",{...write,file_limit:2})).tag,"Err");
+await assert.rejects(read("sub/a",{...readOnly,file_limit:0}),TypeError);
 for (const p of ["../secret", "/etc/passwd", "link", "out/secret"]) {
   assert.equal((await read(p,readOnly)).tag,"Err");
 }

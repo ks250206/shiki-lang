@@ -54,6 +54,10 @@ import std.random
 
 fn run() -> Result[String, String] {
   assert random.shuffle(0, [101, 102, 103, 104])? == [104, 102, 101, 103]
+  assert bytes.from_latin1([128,181])? == "\u{80}µ"
+  assert bytes.from_windows1252([128,181])? == "€µ"
+  assert bytes.from_shift_jis([147,250,150,123])? == "日本"
+  assert bytes.from_shift_jis([130]).is_err()
   let match_text = regex.find("[a-z]+", "式abc")?.unwrap_or("")
   let hash_text = hash.sha256(bytes.utf8(match_text)?)?
   let id = uuid.v7(0, [0,0,0,0,0,0,0,0,0,0])?

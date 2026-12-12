@@ -1,6 +1,6 @@
 ---
 title: ファイルと標準入力
-description: 引数の渡し方、標準入力の読み取り、ディレクトリを限定した UTF-8 ファイルの読み書き。
+description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り。
 ---
 
 [CLI の開発版](../rc/) に同梱されている例を使います。ここでの `Cli` と `Fs` は、手元の CLI で `shiki run` を使うときに利用できます。Playground や `--target native`、`--target wasm` での外部操作には対応していません。
@@ -72,9 +72,58 @@ async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { 
 | `Fs.create_dir(path)` | `Unit` | FileSystem と create_root、親は作成済み |
 | `Fs.write_text(path, text)` | `Unit` | FileSystem と create_root、新規作成のみ |
 
-標準入力と各ファイルの内容は UTF-8、上限は各 4 MiB です。入出力の途中で失敗した場合、作成中のファイルが残ることがあります。
+標準入力と `Fs.read_text`・`Fs.write_text` は UTF-8 を使います。標準入力は 4 MiB まで、ファイルの既定の上限は 4 MiB です。入出力の途中で失敗した場合、作成中のファイルが残ることがあります。
 
 パスは `/` 区切りで、絶対パスや `..` は使えません。`"in".join_path("a.txt")`、`"in/a.txt".parent()`、`"in/a.txt".file_name()` はそれぞれ `Some("in/a.txt")`、`Some("in")`、`Some("a.txt")` を返します。これらの文字列操作だけではディスクにアクセスしません。
+
+## 測定ファイルを 1 行ずつ読む
+
+長時間の測定では、先頭の数行だけを見たい場合にもファイルが数十 MiB になることがあります。`Fs.lines` で読み取り用のハンドルを開くと、`Fs.next` のたびに 1 行だけ取り出せます。下の例は Latin-1 のファイルを最後まで走査し、先頭行と行数を表示します。
+
+```shiki title="count.shiki"
+async fn count(path: String) -> Result[Int, String] effects { Async, FileSystem, Console } {
+  let rows: FileLines = (await Fs.lines(path, "Latin-1"))?
+  defer { let _ = await Fs.close(rows) }
+  let mut total = 0
+  while true {
+    match (await Fs.next(rows))? {
+      Some(line) => {
+        if total == 0 { println(line) }
+        total += 1
+      },
+      None => break,
+    }
+  }
+  Ok(total)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await count("sample.mpt"))
+}
+```
+
+```sh
+mkdir -p input
+printf 'time/s\tI/\265A\r\n0\t1.5\r\n' > input/sample.mpt
+printf '{"read_root":"input"}' > access.json
+shiki run count.shiki --policy access.json
+```
+
+先頭行の `µ` は Latin-1 の 1 バイトです。実行すると `time/s` と `I/µA` がタブ区切りで表示され、次に `Ok(2)` と表示されます。
+
+- `Fs.lines(path)` の既定は UTF-8 です。第 2 引数には `"UTF-8"`、`"Latin-1"`、`"Windows-1252"`、`"Shift_JIS"` を指定できます。文字コードが分かっている小さなファイルは、`Fs.read_bytes` の結果を [std.bytes](../standard/) に渡す方法もあります。
+- `Fs.next(rows)` は LF または CRLF を取り除いた `Ok(Some(line))` を返します。空行は `Some("")`、終端は `None` です。改行のない最終行も読み取れます。読み取りや文字コード変換に失敗した場合は `Err` を返し、ストリームを閉じます。
+- ハンドルをコピーしても読み取り位置は共有されます。`Fs.close` で途中終了でき、同じハンドルを複数回閉じても構いません。終端でもファイルは解放されます。これらの操作は標準インタプリタで使えます。
+
+## 容量の上限を指定する
+
+`file_limit` にはバイト単位で 1〜67,108,864 の整数を指定します。既定値は 4,194,304 です。次の設定では、`Fs.read_text` で 16 MiB までの UTF-8 テキストを一括して読めます。
+
+```json title="access.json"
+{"read_root":"input","file_limit":16777216}
+```
+
+`Fs.lines` では、改行を除く各行の変換前のバイト数に上限を適用します。各行が短ければ、既定の設定でも 4 MiB を超えるファイルを処理できます。`Fs.read_bytes` と `Fs.write_bytes` の上限は `file_limit` と 512 KiB の小さい方です。設定を変えても、ディレクトリへのアクセス許可や CSV などの形式ごとの制限は変わりません。
 
 ## 既存のファイルを変更する
 
@@ -107,4 +156,4 @@ cat work/finished.txt
 
 `Ok(11)` は追記後のバイト数です。`Fs.metadata` が返す `FileMetadata` の `size` はバイト数、`modified_ms` は Unix エポックからのミリ秒、`kind` は `"file"`、`"directory"`、`"symlink"`、`"other"` のいずれかです。`Fs.exists` と `Fs.metadata` は末尾のシンボリックリンク自体を調べます。権限がないときの `Fs.exists` は `Err` になります。
 
-`Fs.append_text` は既存の通常ファイル専用です。追記前に合計 4 MiB 以内かを検査します。`Fs.rename` の両方のパスは同じ `modify_root` 内に限ります。OS によっては移動先の既存ファイルが置き換わるので、専用のディレクトリを使ってください。`(await Fs.remove("finished.txt"))?` で通常ファイルまたは空のディレクトリを 1 件削除できます。再帰削除は行いません。
+`Fs.append_text` は既存の通常ファイル専用です。追記後の合計が `file_limit` 以内かを事前に検査します。`Fs.rename` の両方のパスは同じ `modify_root` 内に限ります。OS によっては移動先の既存ファイルが置き換わるので、専用のディレクトリを使ってください。`(await Fs.remove("finished.txt"))?` で通常ファイルまたは空のディレクトリを 1 件削除できます。再帰削除は行いません。

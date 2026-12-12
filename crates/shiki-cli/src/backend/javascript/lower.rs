@@ -543,8 +543,15 @@ impl Lower<'_> {
                             self.inference = true;
                             format!("localInference({}, [{a}], {pos})", quote(name))
                         }
-                        "Bytes.utf8" | "Bytes.from_utf8" | "Bytes.hex" | "Bytes.from_hex"
-                        | "Bytes.base64" | "Bytes.from_base64" => {
+                        "Bytes.utf8"
+                        | "Bytes.from_utf8"
+                        | "Bytes.from_latin1"
+                        | "Bytes.from_windows1252"
+                        | "Bytes.from_shift_jis"
+                        | "Bytes.hex"
+                        | "Bytes.from_hex"
+                        | "Bytes.base64"
+                        | "Bytes.from_base64" => {
                             self.bytes = true;
                             format!("byteMethod({}, {a}, {pos})", quote(name))
                         }

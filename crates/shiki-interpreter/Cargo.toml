@@ -9,6 +9,7 @@ publish.workspace = true
 shiki-syntax.workspace = true
 stacker.workspace = true
 regex = "1"
+encoding_rs = "0.8"
 uuid = "1"
 sha2 = "0.10"
 base64 = "0.23"

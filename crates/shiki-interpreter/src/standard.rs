@@ -15,6 +15,8 @@ mod raster;
 mod safetensors;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
+pub(crate) use binary::TextEncoding;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use common::array_slice;
 use common::*;
 pub(crate) use common::{BYTE_LIMIT, array, bytes};
@@ -115,7 +117,14 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Bytes.utf8" | "Bytes.from_hex" | "Bytes.from_base64" | "Uuid.bytes" => {
             (vec![Str], bytes())
         }
-        "Bytes.from_utf8" | "Bytes.hex" | "Bytes.base64" | "Hash.sha256" | "Hash.sha512"
+        "Bytes.from_utf8"
+        | "Bytes.from_latin1"
+        | "Bytes.from_windows1252"
+        | "Bytes.from_shift_jis"
+        | "Bytes.hex"
+        | "Bytes.base64"
+        | "Hash.sha256"
+        | "Hash.sha512"
         | "Uuid.from_bytes" => (vec![bytes()], Str),
         "Uuid.v7" => (vec![Int, bytes()], Str),
         "Uuid.parse" | "BigInt.parse" | "Rational.parse" | "Decimal.parse" => (vec![Str], Str),
