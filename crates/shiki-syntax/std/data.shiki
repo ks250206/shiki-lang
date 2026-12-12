@@ -361,12 +361,13 @@ pub fn sort_by(df: DataFrame, name: String, descending: Bool) -> Result[DataFram
 }
 
 pub fn with_column(df: DataFrame, c: Column) -> Result[DataFrame, String] {
-  let name = match c {
-    Strings(s) => s.name,
-    Ints(s) => s.name,
-    Floats(s) => s.name,
-    Bools(s) => s.name,
+  let (name, n) = match c {
+    Strings(s) => (s.name, s.values.len()),
+    Ints(s) => (s.name, s.values.len()),
+    Floats(s) => (s.name, s.values.len()),
+    Bools(s) => (s.name, s.values.len()),
   }
+  if n != df.rows { return Err("column length mismatch: " + name) }
   let mut columns = df.columns
   for i in 0..<columns.len() {
     if df.schema[i].name == name {

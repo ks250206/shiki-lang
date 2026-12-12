@@ -303,6 +303,10 @@ fn verify() -> Result[Unit, String] {
   assert d.bools(d.rename(updated,"str","ok")?,"ok")?.values[0] == Some(true)
   assert d.rename(updated,"str","v").is_err() && d.rename(df,"k","").is_err()
   assert d.with_column(df,d.Ints(d.series("new",[2]))).is_err()
+  let single = d.frame([k])?
+  assert d.with_column(single,d.Ints(d.series("k",[9]))).is_err()
+  assert d.with_column(d.head(single,0)?,k).is_err()
+  assert d.with_column(single,k)?.rows == 5
   let g = d.group_by(df,"k")?
   assert d.ints(d.sum(g,"v")?,"v")?.values == [Some(10),Some(2),None]
   assert d.ints(d.count(g,"v")?,"v")?.values == [Some(2),Some(1),Some(0)]
