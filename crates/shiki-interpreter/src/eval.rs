@@ -474,6 +474,7 @@ impl Vm<'_> {
                     return Ok(schema.run(&n.text, &args[0], span)?);
                 }
                 match n.text.as_str() {
+                    id if self.globals.complex_constructor(id) => crate::science::complex(&args),
                     "Map.new" => Value::Map(Default::default(), 1),
                     "Set.new" => Value::Set(Default::default()),
                     "print" | "println" => {

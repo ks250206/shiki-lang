@@ -257,6 +257,7 @@ impl Lower<'_> {
         match &e.kind {
             Construct(spec, v, csv) => {
                 let target = match spec {
+                    Numeric::Complex(_) => unreachable!("Complex uses a two-argument call"),
                     Numeric::Quantity(dim) => format!("Numeric::Quantity(Dimension({:?}))", dim.0),
                     Numeric::Tensor(dt, shape) => {
                         format!("Numeric::Tensor(Dtype::{dt:?},vec!{shape:?})")
@@ -290,6 +291,9 @@ impl Lower<'_> {
                         local(id)
                     ),
                     "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
+                    _ if self.checked.globals.complex_constructor(id) => {
+                        format!("science::complex(&{args})")
+                    }
                     "Map.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" => "V::Set(Default::default())".into(),
                     _ if self.checked.globals.functions.contains_key(id) => {

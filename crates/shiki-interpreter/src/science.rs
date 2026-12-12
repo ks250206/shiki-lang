@@ -43,6 +43,7 @@ fn error(span: Span, msg: &str) -> Diagnostic {
 
 pub fn construct(spec: Numeric, input: V, csv: bool, s: Span) -> Fallible<V> {
     match &spec {
+        Numeric::Complex(_) => unreachable!("Complex uses a two-argument call"),
         Numeric::Quantity(_) => Ok(data(spec, vec![scalar(&input)])),
         Numeric::Tensor(_, shape) if csv => {
             let V::Lit(Literal::String(src)) = input else {
@@ -132,9 +133,79 @@ pub(crate) fn cpu(op: &str, a: &[f64], b: &[f64]) -> Vec<f64> {
     out
 }
 
+pub fn complex(parts: &[V]) -> V {
+    let unit = match &parts[0] {
+        V::Data(d) => match d.spec {
+            Numeric::Quantity(unit) => Some(unit),
+            _ => unreachable!(),
+        },
+        _ => None,
+    };
+    let values = parts
+        .iter()
+        .map(|part| match part {
+            V::Data(x) => x.values[0],
+            _ => scalar(part),
+        })
+        .collect();
+    data(Numeric::Complex(unit), values)
+}
+
+// Normalize both pairs to keep finite quotients when squaring would underflow
+// or overflow, including the case where both components are near f64::MAX.
+fn divide(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    let scale = c.abs().max(d.abs());
+    let (x, y) = (c / scale, d / scale);
+    let den = x * x + y * y;
+    let prescale = scale >= 1.0 || a.abs().max(b.abs()) <= scale;
+    let (a, b) = if prescale {
+        (a / scale, b / scale)
+    } else {
+        (a, b)
+    };
+    let (re, im) = (a * (x / den) + b * (y / den), b * (x / den) - a * (y / den));
+    if prescale {
+        (re, im)
+    } else {
+        (re / scale, im / scale)
+    }
+}
+
 impl Data {
+    pub fn scale(&self, op: &str, k: f64) -> V {
+        data(
+            self.spec.clone(),
+            self.values.iter().map(|x| operation(op, *x, k)).collect(),
+        )
+    }
+
+    fn complex_binary(&self, op: &str, other: &Data, span: Span) -> Fallible<V> {
+        let spec = if matches!(op, "+" | "-") {
+            self.spec.clone()
+        } else {
+            self.spec
+                .product(op, &other.spec)
+                .ok_or_else(|| error(span, "unit overflow"))?
+        };
+        let [a, c] = [self.values[0], other.values[0]];
+        let b = self.values.get(1).copied().unwrap_or(0.);
+        let d = other.values.get(1).copied().unwrap_or(0.);
+        let (re, im) = match op {
+            "+" => (a + c, b + d),
+            "-" => (a - c, b - d),
+            "*" if other.values.len() == 1 => (a * c, b * c),
+            "*" if self.values.len() == 1 => (a * c, a * d),
+            "*" => (a * c - b * d, a * d + b * c),
+            "/" if other.values.len() == 1 => (a / c, b / c),
+            "/" => divide(a, b, c, d),
+            _ => unreachable!(),
+        };
+        Ok(data(spec, vec![re, im]))
+    }
+
     pub fn binary(&self, op: &str, b: &Data, span: Span) -> Fallible<V> {
         match (&self.spec, &b.spec) {
+            (Numeric::Complex(_), _) | (_, Numeric::Complex(_)) => self.complex_binary(op, b, span),
             (Numeric::Quantity(a), Numeric::Quantity(rhs)) => {
                 let unit = if op == "+" || op == "-" {
                     *a
@@ -167,8 +238,38 @@ impl Data {
         }
     }
     pub fn method(&self, op: &str, args: &[V], s: Span) -> Fallible<V> {
+        if op == "is_finite" {
+            return Ok(V::Lit(Literal::Bool(
+                self.values.iter().all(|x| x.is_finite()),
+            )));
+        }
+        if let Numeric::Complex(unit) = self.spec {
+            let (re, im) = (self.values[0], self.values[1]);
+            let part = match op {
+                "real" => re,
+                "imag" => im,
+                "abs" => re.hypot(im),
+                "arg" => return Ok(float(im.atan2(re))),
+                "conj" => return Ok(data(self.spec.clone(), vec![re, -im])),
+                _ => unreachable!(),
+            };
+            return Ok(match unit {
+                Some(d) => data(Numeric::Quantity(d), vec![part]),
+                None => float(part),
+            });
+        }
         let Numeric::Tensor(dt, shape) = &self.spec else {
-            return Ok(float(self.values[0]));
+            let x = self.values[0];
+            return Ok(match op {
+                "value" => float(x),
+                "abs" => data(self.spec.clone(), vec![x.abs()]),
+                _ => float(
+                    x / op
+                        .strip_prefix("in_")
+                        .and_then(shiki_syntax::si_factor)
+                        .unwrap(),
+                ),
+            });
         };
         let v = &self.values;
         Ok(match op {

@@ -115,6 +115,13 @@ impl fmt::Display for Value {
         use Literal::*;
         match self {
             Self::Data(d) => match &d.spec {
+                shiki_syntax::Numeric::Complex(unit) => {
+                    write!(f, "Complex({}, {})", d.values[0], d.values[1])?;
+                    if let Some(d) = unit {
+                        write!(f, " {d}")?;
+                    }
+                    Ok(())
+                }
                 shiki_syntax::Numeric::Quantity(unit) => write!(f, "{} {unit}", d.values[0]),
                 ty => write!(f, "{ty} {:?}", d.values),
             },
@@ -284,6 +291,7 @@ impl Value {
         use Literal::*;
         Ok(Self::Lit(match (op, self) {
             ("-", Self::Lit(Int(n))) => Int(n.checked_neg().ok_or_else(|| overflow(span))?),
+            ("-", Self::Data(d)) => return Ok(d.scale("*", -1.0)),
             ("-", Self::Lit(Float(n))) => Float(-n),
             ("!", Self::Lit(Bool(b))) => Bool(!b),
             _ => unreachable!("checked unary operator"),
@@ -295,6 +303,9 @@ impl Value {
         use Value::Lit;
         if op == "==" || op == "!=" {
             return Ok(Lit(Bool((self == other) == (op == "=="))));
+        }
+        if let (Self::Data(d), Lit(Float(x))) | (Lit(Float(x)), Self::Data(d)) = (&self, &other) {
+            return Ok(d.scale(op, *x));
         }
         if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
             return a.binary(op, b, span);

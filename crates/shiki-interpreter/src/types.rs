@@ -93,6 +93,26 @@ impl Ty {
             ))
         }
     }
+    pub fn negatable(&self) -> bool {
+        self.numeric()
+            || matches!(
+                self,
+                Self::Numeric(Numeric::Complex(_) | Numeric::Quantity(_))
+            )
+    }
+    pub fn complex(&self, span: Span) -> Fallible<Ty> {
+        Ok(Ty::Numeric(Numeric::Complex(match self {
+            Ty::F64 => None,
+            Ty::Numeric(Numeric::Quantity(d)) => Some(*d),
+            _ => {
+                return Err(Diagnostic::new(
+                    "SHK-T010",
+                    span,
+                    "Complex requires F64 or a quantity with F64 components",
+                ));
+            }
+        })))
+    }
     pub fn numeric(&self) -> bool {
         matches!(self, Self::Int | Self::F64)
     }
@@ -438,6 +458,9 @@ impl<'a> Globals<'a> {
         })
     }
 
+    pub fn complex_constructor(&self, name: &str) -> bool {
+        name == "Complex" && !self.variants.contains_key(name) && !self.functions.contains_key(name)
+    }
     pub fn variant_owner(&self, tag: &str) -> Option<&str> {
         self.variants.get(tag).map(|v| v.0.as_str())
     }
@@ -469,6 +492,16 @@ impl<'a> Globals<'a> {
                 name.clone(),
                 args.iter().map(resolve).collect::<Fallible<_>>()?,
             ));
+        }
+        if name == "Complex" && !self.names.contains(name) {
+            let [part] = args.as_slice() else {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    span,
+                    "Complex expects one component type",
+                ));
+            };
+            return resolve(part)?.complex(span);
         }
         if !self.names.contains(name) {
             return Err(Diagnostic::new(
