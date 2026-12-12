@@ -21,12 +21,11 @@ function echo(ctx, value, newline, span) {
   try { ctx.emit(display(value) + (newline ? "\n" : "")); }
   catch (e) { fail(span, "SHK-R006", e.message); }
 }
-function root() {
-  return { depth: 0, workers: 1, emit(text) {
-    if (typeof process !== "undefined" && process.stdout?.write) process.stdout.write(text);
-    else console.log(text.replace(/\n$/, ""));
-  }};
-}
+let writeOutput = text => {
+  if (typeof process !== "undefined" && process.stdout?.write) process.stdout.write(text);
+  else console.log(text.replace(/\n$/, ""));
+};
+function root() { return { depth: 0, workers: 1, emit: writeOutput }; }
 // Jobs receive snapshots of all arguments. Buffer their Console output so
 // that completion order cannot reorder observable writes.
 async function join(ctx, jobs, span) {
@@ -35,7 +34,7 @@ async function join(ctx, jobs, span) {
   const buffers = jobs.map(() => "");
   const settled = await Promise.allSettled(jobs.map(([fn, args], i) =>
     fn({ ...ctx, workers, emit: text => { buffers[i] += text; } }, ...args)));
-  buffers.forEach(text => { if (text) ctx.emit(text); });
+  buffers.forEach(text => { if (text) echo(ctx, text, false, span); });
   const failure = settled.find(task => task.status === "rejected");
   if (failure) throw failure.reason;
   return array(settled.map(task => task.value), span);
@@ -212,7 +211,10 @@ function sortable(value) {
 function relativePath(s) {
   return !/[\\:\0]/u.test(s) && s.split("/").every(part => part !== "" && part !== "." && part !== "..");
 }
-function iterable(value) {
+// Lazy callbacks execute in the consuming task and stack frame. A stored
+// pipeline can outlive the call that constructed it and be traversed again.
+function iterable(value, ctx) {
+  if (value.iterate) return value.iterate(ctx);
   if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(compare);
   return value;
 }
@@ -285,44 +287,62 @@ function method(ctx, v, op, args, bits, span) {
     case "zip": return array(v.slice(0, a.length).map((x, i) => variant("@tuple", [x, a[i]], span)), span);
     case "first": case "last": {
       let result = none();
-      for (const x of v) {
+      for (const x of iterable(v, ctx)) {
         result = some(x);
         if (op === "first") break;
       }
       return result;
     }
-    case "iter": case "keys": case "values": return { *[Symbol.iterator]() {
+    case "iter": case "keys": case "values": return { *iterate() {
       for (const item of iterable(v)) yield op === "values" ? v.get(item) : item;
     }};
-    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while":
+    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while":
       if ((op === "take" || op === "skip") && a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
-      return aggregate({ *[Symbol.iterator]() {
-        let index = 0n;
+      return aggregate({ *iterate(ctx) {
+        let index = 0n, skipping = true;
         if (op === "take" && a === 0n) return;
-        for (const x of v) {
+        for (const x of iterable(v, ctx)) {
           if (op === "map") yield a(ctx, x);
           else if (op === "filter") { if (a(ctx, x)) yield x; }
           else if (op === "filter_map") {
             const item = a(ctx, x);
             if (item.tag === "Some") yield item.fields[0];
           } else if (op === "take_while") { if (!a(ctx, x)) return; yield x; }
-          else if (op === "skip") { if (++index > a) yield x; }
+          else if (op === "skip_while") {
+            if (skipping && a(ctx, x)) continue;
+            skipping = false;
+            yield x;
+          } else if (op === "skip") { if (++index > a) yield x; }
           else if (op === "enumerate") yield variant("@tuple", [index++, x], span);
           else { yield x; if (++index >= a) return; }
         }
       }}, [v, a], span);
-    case "find":
-      for (const x of v) if (a(ctx, x)) return some(x);
+    case "any": case "all":
+      for (const x of iterable(v, ctx)) if (a(ctx, x) === (op === "any")) return op === "any";
+      return op === "all";
+    case "find_map":
+      for (const x of iterable(v, ctx)) {
+        const item = a(ctx, x);
+        if (item.tag === "Some") return item;
+      }
       return none();
+    case "find": case "position": case "count": {
+      let index = 0n;
+      for (const x of iterable(v, ctx)) {
+        if (op !== "count" && a(ctx, x)) return some(op === "position" ? index : x);
+        if (op !== "find" && ++index > 9223372036854775807n) fail(span, "SHK-R001", "iterator count overflow");
+      }
+      return op === "count" ? index : none();
+    }
     case "reduce": {
       let result = none();
-      for (const x of v) result = some(result.tag === "None" ? x : a(ctx, result.fields[0], x));
+      for (const x of iterable(v, ctx)) result = some(result.tag === "None" ? x : a(ctx, result.fields[0], x));
       return result;
     }
-    case "collect": return array([...v], span);
+    case "collect": return array([...iterable(v, ctx)], span);
     case "fold": case "try_fold": {
       let acc = a;
-      for (const x of v) {
+      for (const x of iterable(v, ctx)) {
         acc = b(ctx, acc, x);
         if (op === "try_fold") {
           if (acc.tag === "Err") return acc;

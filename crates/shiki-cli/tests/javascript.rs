@@ -218,7 +218,24 @@ fn compare_execution_and_trap_spans() {
     fs::write(
         dir.join("scalars.shiki"),
         r#"
+enum U16 { MAX, MIN }
+trait Reading { fn amount(self: Self) -> Int }
+enum Flag { Sample }
+struct Sample { n: Int }
+impl Reading for Flag { fn amount(self: Self) -> Int { 4 } }
+impl Reading for Sample { fn amount(self: Self) -> Int { self.n } }
+fn amount[T: Reading](item: T) -> Int { item.amount() }
 fn main() effects { Console } {
+  println(amount(Sample))
+  println(amount(Sample { n: 7 }))
+  let x: U16 = U16.MAX
+  println(match x { U16.MAX => 2, U16.MIN => 3 })
+  let it = [0, 1, 2, 0].iter().skip_while(fn(n: Int) { n == 0 })
+  println(it.position(fn(n: Int) { n == 2 }))
+  println(it.find_map(fn(n: Int) { Some(6 / n) }))
+  println(it.all(fn(n: Int) { n > 0 }))
+  println(it.any(fn(n: Int) { n == 0 }))
+  println(it.count())
   let mut f = fn(x: Int) { 1 }
   println(f({ f = fn(x: Int) { 2 }; 0 }))
   println(f(0))
@@ -241,7 +258,7 @@ fn main() effects { Console } {
     compare(dir, "scalars.shiki", true);
     fs::write(
         dir.join("exit.shiki"),
-        r#"async fn main() -> Result[Unit, String] effects { Async } { Err("oops ") }"#,
+        r#"async fn main() -> Result[Unit, String] effects { Async } { Err("oops \nnext \n") }"#,
     )
     .unwrap();
     compare(dir, "exit.shiki", false);
@@ -251,7 +268,7 @@ fn main() effects { Console } {
         r#"
 import assert from "node:assert/strict";
 import {main} from "./exit.js";
-assert.deepEqual(await main(), {tag:"Err",error:"oops "});
+assert.deepEqual(await main(), {tag:"Err",error:"oops \nnext \n"});
 "#,
     );
     for expression in [
@@ -464,4 +481,35 @@ if (false) calibrate(null, async n => n);
         ],
     );
     run("node", &["check.mjs"]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24 and /dev/full"]
+fn stdout_failure_reports_the_imported_call() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("entry.shiki"),
+        "import out\nfn main() effects { Console } { out.emit() }",
+    )
+    .unwrap();
+    let source = "pub fn emit() effects { Console } { println(42) }";
+    fs::write(dir.join("out.shiki"), source).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir)
+        .args(["run", "entry.shiki", "--target", "js", "--format=json"])
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let diag: Value = serde_json::from_slice(&run.stderr).unwrap();
+    assert_eq!(diag["code"], "SHK-R006", "{diag}");
+    assert_eq!(diag["span"]["file"], "out.shiki");
+    assert_eq!(diag["span"]["startByte"], source.find("println").unwrap());
 }

@@ -109,7 +109,17 @@ fn run(module: &Module) -> Fallible<()> {
         .ok_or_else(|| Diagnostic::new("SHK-N001", Span::default(), "missing main function"))?;
     let dir = tempfile::tempdir().map_err(io)?;
     let path = dir.path().join("program.mjs");
-    fs::write(&path, format!("{}\ntry {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}\n", module.code)).map_err(io)?;
+    // Use a synchronous writer in the temporary CLI runner. A stream's
+    // asynchronous error event would otherwise lose the originating span.
+    let program = format!(
+        r#"{}
+import {{ writeFileSync }} from "node:fs";
+writeOutput = text => writeFileSync(1, text);
+try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
+"#,
+        module.code
+    );
+    fs::write(&path, program).map_err(io)?;
     let result = Command::new("node")
         .arg(path)
         .stdout(std::process::Stdio::inherit())

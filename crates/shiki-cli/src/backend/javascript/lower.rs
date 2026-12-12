@@ -325,10 +325,12 @@ impl Lower<'_> {
             let mut cases = BTreeMap::new();
             for (&(owner, method), id) in &self.methods {
                 if method == op {
-                    cases.insert(owner, id);
+                    // Record type names and enum constructor names are in
+                    // different namespaces and can have the same spelling.
+                    cases.insert(format!("record:{owner}"), id);
                     for (&tag, &name) in &self.variants {
                         if name == owner {
-                            cases.insert(tag, id);
+                            cases.insert(format!("variant:{tag}"), id);
                         }
                     }
                 }
@@ -340,7 +342,7 @@ impl Lower<'_> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Ok(format!(
-                    "({{{fields}}})[{v}.name ?? {v}.tag]($ctx, {v}, {args})"
+                    "({{{fields}}})[{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name]($ctx, {v}, {args})"
                 ));
             }
         }
@@ -363,10 +365,11 @@ impl Lower<'_> {
             | "is_empty" | "get" | "first" | "last" | "join" | "push" | "slice" | "zip"
             | "insert" | "remove" | "contains_key" | "contains" | "keys" | "values" | "iter"
             | "map" | "filter" | "take" | "collect" | "fold" | "enumerate" | "trim" | "split"
-            | "byte_len" | "skip" | "take_while" | "filter_map" | "find" | "reduce"
-            | "try_fold" | "sorted" | "lines" | "join_path" | "parent" | "file_name"
-            | "to_fixed" | "starts_with" | "ends_with" | "unwrap_or" | "is_none" | "is_some"
-            | "is_ok" | "is_err" | "ok_or" | "map_err" => Ok(format!(
+            | "byte_len" | "skip" | "take_while" | "skip_while" | "any" | "all" | "find_map"
+            | "count" | "position" | "filter_map" | "find" | "reduce" | "try_fold" | "sorted"
+            | "lines" | "join_path" | "parent" | "file_name" | "to_fixed" | "starts_with"
+            | "ends_with" | "unwrap_or" | "is_none" | "is_some" | "is_ok" | "is_err" | "ok_or"
+            | "map_err" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
@@ -394,8 +397,9 @@ impl Lower<'_> {
                     return Ok(format!("{}n", i64::MAX));
                 } else if matches!(name, "Int.MIN" | "I64.MIN") {
                     return Ok(format!("{}n", i64::MIN));
-                } else if let Some((t, limit)) = name.split_once('.')
-                    && let Some(fixed) = Width::named(t).and_then(|w| w.limit(limit))
+                } else if let Some(Ty::Fixed(width)) = self.checked.type_at(s)
+                    && let Some((_, limit)) = name.split_once('.')
+                    && let Some(fixed) = width.limit(limit)
                 {
                     return Ok(format!("{fixed}n"));
                 } else if self.variants.contains_key(name.rsplit('.').next().unwrap()) {
@@ -530,7 +534,8 @@ impl Lower<'_> {
                     }
                     self.locals = saved;
                 }
-                self.module.line(s, "}");
+                self.module
+                    .line(s, "throw new Error('invalid checked match'); }");
                 return Ok(result);
             }
             Try(v) => {
@@ -589,7 +594,7 @@ impl Lower<'_> {
                 self.module.line(
                     s,
                     format!(
-                        "let prev{id}; loop{id}: for (const item{id} of iterable({values})) {{"
+                        "let prev{id}; loop{id}: for (const item{id} of iterable({values}, $ctx)) {{"
                     ),
                 );
                 self.pattern(pat, &format!("item{id}"))?;
