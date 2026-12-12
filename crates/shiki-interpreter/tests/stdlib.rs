@@ -119,6 +119,10 @@ import std.serde as serde
 struct Row { id: Int }
 fn toml(s: String) -> Result[Row, String] { Toml.decode(s) }
 fn yaml(s: String) -> Result[Row, String] { Yaml.decode(s) }
+struct Optional { value: Option[F64] }
+struct Batch { rows: Array[Optional] }
+fn optional(s: String) -> Result[Optional,String] { Toml.decode(s) }
+fn batch(s: String) -> Result[Batch,String] { Toml.decode(s) }
 fn encode(x: Int) -> Result[String,String] { Ok("ID=" + x.to_string()) }
 fn extract(row: Row) -> Result[Int,String] { Ok(row.id) }
 fn main() {
@@ -132,6 +136,12 @@ fn main() {
   assert yaml("id: 1\nextra: 2").is_err()
   assert yaml("id: \"3\"").is_err()
   assert yaml("id: .inf").is_err()
+  assert optional("value = nan").is_err()
+  assert optional("value = +inf").is_err()
+  assert optional("value = 2024-02-29").is_err()
+  assert batch("[[rows]]\nvalue = -inf").is_err()
+  assert optional("value = 1.5").is_ok()
+  assert optional("").is_ok()
   assert toml("id = true").is_err()
   assert serde.encode(row,extract,encode).unwrap_or("") == "ID=3"
 }

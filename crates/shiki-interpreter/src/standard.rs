@@ -64,7 +64,23 @@ fn decode(text: &str, yaml: bool) -> Data<String> {
             )
         })?
     } else {
-        toml::from_str(text).map_err(|e| format!("TOML: {}", e.message()))?
+        let doc: toml::Table =
+            toml::from_str(text).map_err(|e| format!("TOML: {}", e.message()))?;
+        // JSON represents non-finite numbers as null. Reject them first so
+        // they cannot turn into an absent Option, including in nested tables.
+        let mut pending = doc.values().collect::<Vec<_>>();
+        while let Some(item) = pending.pop() {
+            match item {
+                toml::Value::Float(n) if !n.is_finite() => {
+                    return Err("TOML: non-finite number".into());
+                }
+                toml::Value::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                toml::Value::Array(xs) => pending.extend(xs),
+                toml::Value::Table(row) => pending.extend(row.values()),
+                _ => {}
+            }
+        }
+        serde_json::to_value(doc).map_err(|e| e.to_string())?
     };
     serde_json::to_string(&value).map_err(|e| e.to_string())
 }
