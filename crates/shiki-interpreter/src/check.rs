@@ -3,6 +3,7 @@ use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub struct Checked<'a> {
+    pub proofs: Vec<crate::kernel::Judgment>,
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
     pub(crate) program: &'a Program,
@@ -87,6 +88,7 @@ fn infer_program<'a>(
     layout: ModuleLayout,
     holes: &mut Vec<Hole>,
 ) -> Fallible<Checked<'a>> {
+    let proofs = crate::kernel::verify(program, None)?;
     let globals = Globals::collect(program, layout)?;
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
@@ -201,6 +203,7 @@ fn infer_program<'a>(
         }
     }
     Ok(Checked {
+        proofs,
         globals,
         program,
         captures,

@@ -10,6 +10,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki run app.shiki --policy host.json` | [外部操作に必要な権限を指定](../../guide/async/) |
+| `shiki kernel file.shiki` | [自然数の等式と公理への依存を検査](../../guide/kernel/) |
+| `shiki model file.json` | 有限状態機械の到達可能な禁止状態・行き止まりを調べる |
 | `shiki inspect file.shiki` | [型付き Hole とリビジョンを確認](../../guide/assist/) |
 | `shiki patch file.shiki edit.json` | 式を補って再検査し、変更後のソースを標準出力に表示 |
 | `shiki notebook file.shiki` | 関数をセルとして依存順に計算 |
@@ -59,6 +61,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-T009` / `SHK-T010` | テンソルの形状・精度と物理量の単位 |
 | `SHK-R008` | 配列の長さとテンソルの要素数 |
 | `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |
+| `SHK-K001` / `SHK-K002` | 証明規則と証明書の対応 |
+| `SHK-M001` | 状態名と遷移先の宣言 |
 | `SHK-H001` / `SHK-H002` | 未実装の式・パッチの対象やリビジョン |
 | `SHK-N005` | セルの循環参照や未対応の宣言 |
 | `SHK-E001` | `effects` 宣言と呼び出し元 |

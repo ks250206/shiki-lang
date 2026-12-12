@@ -83,6 +83,7 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
         p.finish(mark, "Import")?;
     }
     let mut functions = vec![];
+    let mut proofs = vec![];
     let mut structs = vec![];
     let mut enums = vec![];
     while !p.at("") {
@@ -107,6 +108,9 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
             }
             functions.push(f);
             p.finish(mark, "Function")?;
+        } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
+            proofs.push(p.theorem()?);
+            p.finish(mark, "Theorem")?;
         } else if !test && p.eat("newtype") {
             let mut name = p.name()?;
             name.public = public;
@@ -201,6 +205,7 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
         traits,
         impls,
         functions,
+        proofs,
         structs,
         enums,
     })
@@ -416,6 +421,75 @@ impl<'a> Parser<'a> {
             text,
             span: self.bump().span,
         })
+    }
+    fn theorem(&mut self) -> Fallible<Theorem> {
+        let axiom = self.at("axiom");
+        self.bump();
+        let name = self.name()?;
+        let binders = if self.eat("(") {
+            self.list(")", |p| {
+                let binder = p.name()?;
+                p.expect(":")?;
+                let premise = if p.eat("Nat") {
+                    None
+                } else {
+                    Some(p.equality()?)
+                };
+                Ok((binder, premise))
+            })?
+        } else {
+            vec![]
+        };
+        self.expect(":")?;
+        let goal = self.equality()?;
+        let script = if axiom {
+            None
+        } else {
+            self.nl();
+            self.expect("by")?;
+            self.open_block()?;
+            Some(self.members(|p| {
+                let op = p.name()?;
+                let target = match op.text.as_str() {
+                    "exact" | "apply" | "trans" => Some(p.name()?),
+                    "symm" | "rfl" | "simp" => None,
+                    _ => return Err(Diagnostic::new("SHK-K001", op.span, "unknown tactic")),
+                };
+                let args = if target.is_some() && p.eat("(") {
+                    p.list(")", Self::name)?
+                } else {
+                    vec![]
+                };
+                Ok(Tactic { op, target, args })
+            })?)
+        };
+        Ok(Theorem {
+            name,
+            binders,
+            goal,
+            script,
+        })
+    }
+    fn equality(&mut self) -> Fallible<Equality> {
+        let left = self.nat_sum()?;
+        self.expect("==")?;
+        Ok(Equality(left, self.nat_sum()?))
+    }
+    fn nat_sum(&mut self) -> Fallible<Vec<Atom>> {
+        let mut terms = vec![];
+        loop {
+            if self.token().kind == Kind::Int {
+                let Literal::Int(n) = lexer::literal(self.bump(), self.source, false)? else {
+                    unreachable!()
+                };
+                terms.push(Atom::Nat(n as u64))
+            } else {
+                terms.push(Atom::Var(self.name()?))
+            }
+            if !self.eat("+") {
+                return Ok(terms);
+            }
+        }
     }
     fn numeric_type(&mut self) -> Fallible<Numeric> {
         let owner = self.name()?;

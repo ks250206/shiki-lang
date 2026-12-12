@@ -31,12 +31,18 @@ impl Vm<'_> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
-        if let Some(sig) = self.globals.functions.get(&t.callee) {
-            self.invoke(sig.function, t.args)
+        let value = if let Some(sig) = self.globals.functions.get(&t.callee) {
+            self.invoke(sig.function, t.args)?
         } else {
             let result = self.policy.call(&self.control, &t.callee, &t.args);
-            crate::host::outcome(result, t.span)
+            crate::host::outcome(result, t.span)?
+        };
+        // A suspended operation can finish because its enclosing scope was
+        // cancelled. Don't hand its host error back to a cancelled continuation.
+        if self.control.cancelled() {
+            return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
+        Ok(value)
     }
 
     pub(super) fn await_task(&mut self, expr: &Expr, env: &mut Env) -> Eval {
@@ -73,13 +79,14 @@ impl Vm<'_> {
                 self.depth = depth;
                 self.measures.truncate(measures);
                 self.control.deadline = old;
-                if value.as_ref().is_err_and(|d| d.code != "SHK-R009") || self.control.cancelled() {
-                    return Ok(value?);
-                }
-                let result = if Instant::now() >= end {
-                    Err("timeout".into())
-                } else {
-                    Ok(value?)
+                let result = match value {
+                    // Only the deadline installed by this scope becomes Err(timeout).
+                    Err(e) if e.code != "SHK-R009" => return Err(e.into()),
+                    _ if self.control.cancelled() => {
+                        return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
+                    }
+                    _ if Instant::now() >= end => Err("timeout".into()),
+                    other => Ok(other?),
                 };
                 Ok(crate::host::outcome(result, expr.span)?)
             }

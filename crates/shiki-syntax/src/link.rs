@@ -41,6 +41,7 @@ pub fn load_package(
     loader.visit(&mut entry, 0, "@")?;
     for dep in loader.files {
         entry.functions.extend(dep.functions);
+        entry.proofs.extend(dep.proofs);
         entry.structs.extend(dep.structs);
         entry.enums.extend(dep.enums);
         entry.traits.extend(dep.traits);

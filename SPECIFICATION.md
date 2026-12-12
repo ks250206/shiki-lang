@@ -301,6 +301,8 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 
 ### 6.2 Effect System
 
+v0.6 開発版で実装した非同期処理と外部操作の範囲は [ADR 0009](specification/0009-host.md) に記す。以下は長期の設計も含む。
+
 型判定は概念的に Γ ⊢ e : T ! ε。ε は副作用の集合/行。局所可変値への観測不能な更新は純粋として許容し、外部へ逃げる可変状態は State。公開 API の effect は明示し、内部関数は推論可能。純粋関数の effect は空。上位効果への部分集合関係を許容する。高階関数は引数関数の effect を行変数で多相化（詳細推論は TBD）。
 
 | Effect | 意味 |
@@ -398,6 +400,8 @@ fn sum(n: Nat) -> Nat
 開発時に型付き Hole を許しても executable/release では失敗する。証明失敗・unknown・timeout は verified/strict でエラー。SMT の UNSAT は公理・翻訳・solver の信頼度に依存する。verified と kernel-checked は異なる status。証明義務のない通常コードは typed と表示し、プロジェクト全体が形式検証済みと誤表示しない。実行時に評価できない量化・証明式は checked では明示的な未検証状態とし、黙って成立と仮定しない。Refinement の生成は全プロファイルで安全性を保証する（動的検査または静的証明）。契約チェック削除は証明済みで対象意味論に整合する場合のみ。
 
 ### 7.3 証明機構・信頼境界
+
+v0.8 開発版は自然数の加法等式を対象に、先行引数に依存する等式型、証明項検査、公理の追跡、証明書の再検査と証明の消去を提供する。有限グラフの安全性検査を別のコマンドで行う。[ADR 0011](specification/0011-kernel.md) に現在の範囲を記す。
 
 1. Typed IR から Verification IR に SSA/制御フロー、型、effect、メモリ・整数・浮動小数点モデルを保存して lowering。
 2. weakest precondition / symbolic execution による VC（verification condition）生成。呼出契約、loop invariant、alias/frame、境界・overflow の義務を含む。
@@ -500,6 +504,8 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 JSON/YAML/TOML の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。派生（derive）で codec を生成できる。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。UUID は RFC 準拠の parse/format、v4/v7 を候補。MD5 はセキュリティ用途を警告。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
 
 ### 9.2 AI ネイティブ実行
+
+v0.7 開発版はローカルモデルの整数出力、MCP の検査・変更案、型付き Hole、関数セルの依存再計算を提供する。[ADR 0010](specification/0010-assist.md) に境界を記す。
 
 LLM は確率的な外部サービスとして扱う。モデル・provider・temperature・seed（対応時）・token budget・timeout・retry・rate limit・privacy policy を設定。Chat、streaming、embedding、rerank、structured output、tool calling、ローカル推論、tokenizer、safetensors、モデルメタデータ、quantization をサポート目標とする。自動ツール実行は capability と利用者承認に従う。secret をコード、ログ、診断、prompt に無断で埋め込まない。外部ドキュメントはデータとして扱い、命令や権限に昇格させない。
 

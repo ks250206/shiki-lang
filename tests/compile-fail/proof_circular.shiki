@@ -1,0 +1,2 @@
+// SHK-K001
+theorem circular(): 1 == 2 by { exact circular }

@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "states": ["draft", "review", "published", "withdrawn"],
+  "initial": "draft",
+  "transitions": [["draft", "review"], ["review", "draft"], ["review", "published"]],
+  "terminal": ["published"],
+  "forbidden": ["withdrawn"]
+}

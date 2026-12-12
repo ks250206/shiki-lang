@@ -4,6 +4,8 @@ mod assist;
 mod backend;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
+mod logic;
+#[cfg(not(target_family = "wasm"))]
 mod lsp;
 #[cfg(not(target_family = "wasm"))]
 mod prove;
@@ -68,6 +70,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
        shiki add <alias> --path <directory>
        shiki remove <alias>
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
+       shiki kernel FILE [--emit-certificate | --certificate JSON]
+       shiki model MACHINE.json
        shiki inspect FILE [--format json]
        shiki patch FILE PATCH.json
        shiki notebook FILE [--approve NAME ...] | notebook --stdio
@@ -80,6 +84,13 @@ const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
+    #[cfg(not(target_family = "wasm"))]
+    if args
+        .peek()
+        .is_some_and(|a| matches!(a.as_str(), "kernel" | "model"))
+    {
+        return logic::command(&args.collect::<Vec<_>>());
+    }
     #[cfg(not(target_family = "wasm"))]
     if args
         .peek()

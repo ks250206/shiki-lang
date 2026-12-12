@@ -107,3 +107,70 @@ theorem checkedAdd_spec (a b : Int) :
   split <;> simp_all
 
 end Shiki.Contracts
+
+namespace Shiki.Kernel
+
+-- A goal is interpreted in an environment assigning a natural to every variable.
+inductive Expr where
+  | lit : Nat → Expr
+  | var : Nat → Expr
+  | add : Expr → Expr → Expr
+
+def eval (ρ : Nat → Nat) : Expr → Nat
+  | .lit n => n
+  | .var i => ρ i
+  | .add a b => eval ρ a + eval ρ b
+
+-- Model a proof spine with equality conversion, local evidence, flip and cut.
+-- Conversion has its own obligation, separate from the structural rules.
+inductive Derives (Γ : Expr → Expr → Prop) : Expr → Expr → Prop where
+  | conversion {a b} : (∀ ρ, eval ρ a = eval ρ b) → Derives Γ a b
+  | use {a b} : Γ a b → Derives Γ a b
+  | flip {a b} : Derives Γ b a → Derives Γ a b
+  | cut {a b c} : Derives Γ a b → Derives Γ b c → Derives Γ a c
+
+theorem sound {Γ : Expr → Expr → Prop} {a b : Expr}
+    (ρ : Nat → Nat) (valid : ∀ x y, Γ x y → eval ρ x = eval ρ y)
+    (proof : Derives Γ a b) : eval ρ a = eval ρ b := by
+  induction proof with
+  | conversion h => exact h ρ
+  | use h => exact valid _ _ h
+  | flip _ ih => exact ih.symm
+  | cut _ _ left right => exact left.trans right
+
+example (x y : Expr) : Derives (fun _ _ => False) (.add x y) (.add y x) := by
+  exact .conversion (fun ρ => Nat.add_comm (eval ρ x) (eval ρ y))
+
+inductive Decl where
+  | runtime : Expr → Decl
+  | proof {x y : Expr} : Derives (fun _ _ => False) x y → Decl
+
+def erase : List Decl → List Expr
+  | [] => []
+  | .runtime e :: ds => e :: erase ds
+  | .proof _ :: ds => erase ds
+
+def execute (ρ : Nat → Nat) : List Decl → List Nat
+  | [] => []
+  | .runtime e :: ds => eval ρ e :: execute ρ ds
+  | .proof _ :: ds => execute ρ ds
+
+theorem erasure_preserves_outputs (ρ : Nat → Nat) (ds : List Decl) :
+    (erase ds).map (eval ρ) = execute ρ ds := by
+  induction ds with
+  | nil => rfl
+  | cons d ds ih => cases d <;> simp [erase, execute, ih]
+
+inductive Reach {α : Type} (step : α → α → Prop) (start : α) : α → Prop where
+  | init : Reach step start start
+  | next {s t} : Reach step start s → step s t → Reach step start t
+
+theorem safe_reachable {α : Type} {step : α → α → Prop} {start s : α}
+    (safe : α → Prop) (init : safe start)
+    (preserve : ∀ a b, safe a → step a b → safe b)
+    (reachable : Reach step start s) : safe s := by
+  induction reachable with
+  | init => exact init
+  | next _ h ih => exact preserve _ _ ih h
+
+end Shiki.Kernel

@@ -336,6 +336,14 @@ impl Server {
         } else {
             for name in [
                 "fn",
+                "theorem",
+                "by",
+                "symm",
+                "rfl",
+                "simp",
+                "exact",
+                "trans",
+                "apply",
                 "async",
                 "await",
                 "let",

@@ -81,7 +81,7 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.7 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The v0.8 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -107,6 +107,8 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | User-defined generic data types | planned |  |
 | Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3 |
 | Science | partial | F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
+| Proof kernel | partial | Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure |
+| Model checking | partial | Finite reachability and deadlock checks with shortest counterexamples |
 | Developer assistance | partial | Typed holes, checked patch previews, stdio MCP, LSP references and Playground hole filling |
 | Notebook | partial | Dependency tracking for function cells with per-update Console approvals |
 | AI | partial | Local chat completions with integer JSON Schema and independent output validation |
@@ -139,6 +141,10 @@ shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
 
 The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [ビルドと実行](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
+
+## Proof kernel and finite models
+
+Run `shiki kernel examples/equality.shiki` to check natural-number equalities without Z3. Use `shiki model examples/workflow.json` to explore a finite graph. See [proofs and certificates](https://ks250206.github.io/shiki-lang/guide/kernel/), [Playground](https://ks250206.github.io/shiki-lang/playground/?example=kernel) and [ADR 0011](specification/0011-kernel.md) for the boundaries of these checks.
 
 ## Compiler tools and notebooks
 
@@ -191,7 +197,7 @@ cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py
 ~~~
 
-Edit `capabilities.json` and regenerate the status table when support changes. CI checks the table and runs the examples, golden outputs and compile-fail fixtures. With Lean installed via elan, `(cd formal && lake build)` checks [a simply typed lambda calculus](formal/Shiki.lean). Its progress theorem covers the model only. Equivalence to the Rust implementation remains open.
+Edit `capabilities.json` and regenerate the status table when support changes. CI checks the table and runs the examples, golden outputs and compile-fail fixtures. With Lean installed via elan, `(cd formal && lake build)` checks [a simply typed lambda calculus](formal/Shiki.lean). The model includes progress, equality derivations, erasure and an invariant theorem for reachable states. Equivalence to the Rust implementation remains open.
 
 Shiki is unrelated to the existing Shiki syntax highlighter.
 
