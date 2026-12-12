@@ -26,6 +26,10 @@ fn repr(ty: &Ty) -> Option<String> {
         // Tuples of direct values are Rust tuples: returning several values
         // (an array and a scalar, say) no longer leaves the direct subset.
         Ty::Named(name, items) if name == TUPLE => {
+            // Larger Rust tuples lack PartialEq, which Shiki may require.
+            if items.len() > 12 {
+                return None;
+            }
             let items = items.iter().map(repr).collect::<Option<Vec<_>>>()?;
             Some(format!("({},)", items.join(",")))
         }
@@ -166,7 +170,7 @@ impl Direct<'_> {
                     && !self.functions.contains_key(n.text.as_str()) =>
             {
                 let arg = self.checked.type_at(a[0].span)?;
-                if matches!(arg, Ty::Unit | Ty::Array(_)) {
+                if !matches!(arg, Ty::Int | Ty::F64 | Ty::Bool | Ty::Char | Ty::String) {
                     return None;
                 }
                 format!("emit({}, {}, {at})", self.expr(&a[0])?, n.text == "println")
@@ -336,27 +340,32 @@ impl Direct<'_> {
         let ExprKind::Lit(Literal::String(template)) = &template.kind else {
             return None;
         };
-        let mut code = String::from("{let mut s=String::new();");
+        // Shiki evaluates every argument before it begins rendering fields.
+        let mut code = String::from("{");
+        for (i, value) in values.iter().enumerate() {
+            write!(code, "let arg{i}={};", self.expr(value)?).unwrap();
+        }
+        code.push_str("let mut s=String::new();");
         let mut rest = template.as_str();
-        let mut values = values.iter();
+        let mut values = values.iter().enumerate();
         while let Some(index) = rest.find(['{', '}']) {
-            write!(code, "s.push_str({:?});", &rest[..index]).unwrap();
+            write!(code, "append(&mut s,{:?},{at});", &rest[..index]).unwrap();
             rest = &rest[index..];
             if rest.starts_with("{{") || rest.starts_with("}}") {
-                write!(code, "s.push_str({:?});", &rest[..1]).unwrap();
+                write!(code, "append(&mut s,{:?},{at});", &rest[..1]).unwrap();
                 rest = &rest[2..];
                 continue;
             }
             let (item, next) = rest.strip_prefix('{')?.split_once('}')?;
             rest = next;
-            let value = values.next()?;
+            let (i, value) = values.next()?;
             let ty = self.checked.type_at(value.span)?;
-            let value = self.expr(value)?;
+            let value = format!("arg{i}");
             if item.is_empty() {
                 if !matches!(ty, Ty::Int | Ty::F64 | Ty::Bool | Ty::Char | Ty::String) {
                     return None;
                 }
-                write!(code, "s.push_str(&({value}).to_string());").unwrap();
+                write!(code, "append(&mut s,&{value}.to_string(),{at});").unwrap();
                 continue;
             }
             let spec = item.strip_prefix(":.")?;
@@ -368,12 +377,12 @@ impl Direct<'_> {
             if ty != &Ty::F64 || n > 18 || !digits.bytes().all(|c| c.is_ascii_digit()) {
                 return None;
             }
-            write!(code, "s.push_str(&fixed({value},{n},{mode},{at}));").unwrap();
+            write!(code, "append(&mut s,&fixed({value},{n},{mode},{at}),{at});").unwrap();
         }
         if values.next().is_some() {
             return None;
         }
-        write!(code, "s.push_str({rest:?});s}}").unwrap();
+        write!(code, "append(&mut s,{rest:?},{at});s}}").unwrap();
         Some(code)
     }
 

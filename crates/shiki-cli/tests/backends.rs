@@ -458,6 +458,22 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
             }"#,
             "",
         ),
+        ("fn main() effects { Console } { println((1, 2)) }", ""),
+        (
+            r#"fn main() effects { Console } { println(format("{:.2f} {}", 0.0 / 0.0, { println("later"); 1 })) }"#,
+            "SHK-R007",
+        ),
+        (
+            r#"fn main() { let mut s = "é"; for i in 0..<19 { s = s + s }
+                let _ = format("{}", s)
+                let _ = format("{}!", s) }"#,
+            "SHK-R007",
+        ),
+        (
+            r#"fn main() { let mut s = "x"; for i in 0..<21 { s = s + s }
+                let _ = format("{}", s) }"#,
+            "SHK-R007",
+        ),
         (
             "fn main() effects { Console } { println(format(\"{:.2f}\", 0.0 / 0.0)) }",
             "SHK-R007",
