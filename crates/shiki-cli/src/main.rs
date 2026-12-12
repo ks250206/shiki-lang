@@ -1,5 +1,7 @@
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
+mod lsp;
+#[cfg(not(target_family = "wasm"))]
 mod repl;
 use serde_json::json;
 use shiki_syntax::{Diagnostic, Fallible, Span};
@@ -33,6 +35,13 @@ impl Project {
             }],
         }
     }
+    fn module_file(&self, package: usize, module: &str) -> PathBuf {
+        self.packages[package]
+            .src
+            .join(module.replace('.', "/"))
+            .with_extension("shiki")
+    }
+
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
         match self.packages[from].deps.get(prefix) {
@@ -48,6 +57,7 @@ const HELP: &str = "Usage: shiki <check|run|test> [file.shiki|directory] [--form
        shiki add <alias> --path <directory>
        shiki remove <alias>
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
+       shiki lsp
        shiki repl
        shiki doctor [--format json]
        shiki --version";
@@ -73,10 +83,16 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(target_family = "wasm"))]
+            "--stdio" if positional == ["lsp"] => continue,
             "--lib" | "--path" => positional.push(arg),
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),
         }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if positional == ["lsp"] {
+        return lsp::serve();
     }
     #[cfg(not(target_family = "wasm"))]
     if positional == ["repl"] {
@@ -195,10 +211,7 @@ fn execute(
         &source,
         |from, name| project.resolve(from, name),
         |package, module, id| {
-            let path = project.packages[package]
-                .src
-                .join(module.replace('.', "/"))
-                .with_extension("shiki");
+            let path = project.module_file(package, module);
             let content = fs::read_to_string(&path)?;
             debug_assert_eq!(id, sources.len());
             sources.push((path.display().to_string(), content.clone()));

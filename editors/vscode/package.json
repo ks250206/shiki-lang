@@ -1,0 +1,82 @@
+{
+  "name": "shiki-lang",
+  "displayName": "Shiki Language",
+  "description": "Diagnostics, types, navigation, completion, syntax highlighting and formatting for Shiki (式).",
+  "version": "0.2.0",
+  "publisher": "ks250206",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ks250206/shiki-lang.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:shiki"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "shiki",
+        "aliases": [
+          "Shiki",
+          "式"
+        ],
+        "extensions": [
+          ".shiki"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "shiki",
+        "scopeName": "source.shiki",
+        "path": "./syntaxes/shiki.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Shiki",
+      "properties": {
+        "shiki.executablePath": {
+          "type": "string",
+          "default": "shiki",
+          "scope": "machine",
+          "description": "Shiki CLI executable on PATH or an absolute path. Reload the window after changing this setting."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[shiki]": {
+        "editor.formatOnSave": true,
+        "editor.insertSpaces": true,
+        "editor.tabSize": 2
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts.mjs",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies --out shiki-lang.vsix",
+    "test": "node test/run.cjs"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.28.2",
+    "vscode-languageclient": "^9.0.1"
+  }
+}

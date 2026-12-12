@@ -1,0 +1,413 @@
+//! Synchronous stdio LSP. Keep open buffers authoritative, including imports.
+use crate::{Project, package};
+use lsp_server::{Message, Notification, Response};
+use serde_json::{Value, json};
+use shiki_syntax::{Diagnostic, Fallible, Kind, Program, Span, format_source, lex, load_package};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+use url::Url;
+
+#[derive(Default)]
+struct Server {
+    docs: BTreeMap<PathBuf, Document>,
+    published: BTreeSet<PathBuf>,
+}
+struct Document {
+    text: String,
+    version: i64,
+}
+type Sources = Vec<(PathBuf, String)>;
+
+fn file(params: &Value) -> Option<PathBuf> {
+    let url = Url::parse(params["textDocument"]["uri"].as_str()?).ok()?;
+    url.to_file_path()
+        .ok()
+        .filter(|path| path.is_absolute() && path.to_str().is_some())
+}
+fn uri(path: &Path) -> String {
+    Url::from_file_path(path)
+        .expect("absolute document path")
+        .to_string()
+}
+
+// The language uses byte spans. LSP's default character count is UTF-16.
+fn position(text: &str, byte: usize) -> Value {
+    let prefix = &text[..byte];
+    json!({"line":prefix.bytes().filter(|b|*b==b'\n').count(),
+        "character":prefix.rsplit('\n').next().unwrap().encode_utf16().count()})
+}
+fn offset(text: &str, position: &Value) -> Option<usize> {
+    let line = usize::try_from(position["line"].as_u64()?).ok()?;
+    let column = usize::try_from(position["character"].as_u64()?).ok()?;
+    let start = if line == 0 {
+        0
+    } else {
+        text.match_indices('\n').nth(line - 1)?.0 + 1
+    };
+    let row = text[start..].split(['\r', '\n']).next()?;
+    let mut n = 0;
+    for (i, c) in row.char_indices() {
+        if n == column {
+            return Some(start + i);
+        }
+        n += c.len_utf16();
+    }
+    (column >= n).then_some(start + row.len())
+}
+fn range(text: &str, span: Span) -> Value {
+    json!({"start":position(text,span.start),"end":position(text,span.end)})
+}
+
+impl Server {
+    fn read(&self, path: &Path) -> io::Result<String> {
+        self.docs
+            .get(path)
+            .map_or_else(|| fs::read_to_string(path), |doc| Ok(doc.text.clone()))
+    }
+    fn project(&self, entry: &Path) -> Result<Project, package::Error> {
+        for dir in entry.ancestors().skip(1) {
+            if dir.join("shiki.toml").is_file() && entry.starts_with(dir.join("src")) {
+                let mut project = package::open(Some(dir))?;
+                project.entry = entry.to_owned();
+                return Ok(project);
+            }
+        }
+        Ok(Project::file(entry.to_str().expect("UTF-8 file URI")))
+    }
+    fn program(&self, entry: &Path, files: &mut Sources) -> Fallible<Program> {
+        let source = &self.docs[entry].text;
+        files.push((entry.into(), source.clone()));
+        let project = self.project(entry).map_err(|e| {
+            Diagnostic::new(
+                "SHK-I004",
+                Span::default(),
+                format!("{}: {}", e.file.display(), e.message),
+            )
+        })?;
+        load_package(
+            source,
+            |from, name| project.resolve(from, name),
+            |package, module, id| {
+                let path = project.module_file(package, module);
+                let content = self.read(&path)?;
+                debug_assert_eq!(files.len(), id);
+                files.push((path, content.clone()));
+                Ok(content)
+            },
+        )
+    }
+    fn publish(&mut self, output: &mut impl Write) -> io::Result<()> {
+        let mut messages = BTreeMap::<PathBuf, Vec<Value>>::new();
+        for path in self.docs.keys() {
+            messages.entry(path.clone()).or_default();
+            let mut files = vec![];
+            let result = self
+                .program(path, &mut files)
+                .and_then(|p| shiki_interpreter::check(&p).map(|_| ()));
+            if let Err(d) = result {
+                let (file, source) = &files[d.span.file];
+                let list = messages.entry(file.clone()).or_default();
+                let item = json!({"source":"Shiki","severity":1,"code":d.code,"message":d.message,"range":range(source,d.span)});
+                if !list.contains(&item) {
+                    list.push(item);
+                }
+            }
+        }
+        let current = messages.keys().cloned().collect();
+        for old in std::mem::replace(&mut self.published, current) {
+            messages.entry(old).or_default();
+        }
+        for (path, diagnostics) in messages {
+            let mut params = json!({"uri":uri(&path),"diagnostics":diagnostics});
+            if let Some(doc) = self.docs.get(&path) {
+                params["version"] = json!(doc.version);
+            }
+            Message::Notification(Notification::new(
+                "textDocument/publishDiagnostics".into(),
+                params,
+            ))
+            .write(output)?;
+        }
+        Ok(())
+    }
+    fn update(&mut self, method: &str, p: &Value) -> bool {
+        let Some(path) = file(p) else { return false };
+        let doc = &p["textDocument"];
+        let version = doc["version"].as_i64().unwrap_or_default();
+        match method {
+            "textDocument/didOpen" => {
+                let Some(text) = doc["text"].as_str() else {
+                    return false;
+                };
+                self.docs.insert(
+                    path,
+                    Document {
+                        text: text.into(),
+                        version,
+                    },
+                );
+            }
+            "textDocument/didChange" => {
+                let Some(old) = self.docs.get_mut(&path) else {
+                    return false;
+                };
+                if version <= old.version {
+                    return false;
+                }
+                let Some(changes) = p["contentChanges"].as_array() else {
+                    return false;
+                };
+                let mut text = old.text.clone();
+                for change in changes {
+                    let Some(new) = change["text"].as_str() else {
+                        return false;
+                    };
+                    if let Some(r) = change.get("range") {
+                        let (Some(a), Some(b)) =
+                            (offset(&text, &r["start"]), offset(&text, &r["end"]))
+                        else {
+                            return false;
+                        };
+                        if a > b {
+                            return false;
+                        }
+                        text.replace_range(a..b, new);
+                    } else {
+                        text = new.to_owned();
+                    }
+                }
+                *old = Document { text, version };
+            }
+            "textDocument/didClose" => {
+                self.docs.remove(&path);
+            }
+            "textDocument/didSave" => {}
+            _ => return false,
+        }
+        true
+    }
+    fn query(&self, method: &str, p: &Value) -> Option<Value> {
+        let path = file(p)?;
+        let text = &self.docs.get(&path)?.text;
+        if method == "textDocument/formatting" {
+            let Ok(new) = format_source(text) else {
+                return Some(json!([]));
+            };
+            let all = Span {
+                file: 0,
+                start: 0,
+                end: text.len(),
+            };
+            return Some(if *text == new {
+                json!([])
+            } else {
+                json!([{"range":range(text,all),"newText":new}])
+            });
+        }
+        let cursor = offset(text, &p["position"])?;
+        if method == "textDocument/completion" {
+            return Some(self.complete(&path, &text[..cursor]));
+        }
+        let mut files = vec![];
+        let program = self.program(&path, &mut files).ok()?;
+        let checked = shiki_interpreter::check(&program).ok()?;
+        let (span, decl, ty) = checked.symbol_at(0, cursor)?;
+        if method == "textDocument/definition" {
+            let target = decl?;
+            let (file, source) = &files[target.file];
+            return Some(json!({"uri":uri(file),"range":range(source,target)}));
+        }
+        let label = decl.map(|d| &files[d.file].1[d.start..d.end]);
+        let ty = ty?;
+        let detail = match label {
+            Some(n) => format!("{n}: {ty}"),
+            None => ty.to_string(),
+        };
+        Some(json!({"contents":{"kind":"plaintext","value":detail},"range":range(text,span)}))
+    }
+
+    // Lex the prefix independently. Completion must work in incomplete calls.
+    fn complete(&self, path: &Path, prefix: &str) -> Value {
+        let mut items = BTreeMap::new();
+        let mut add = |label: &str, kind: u8| {
+            items.insert(label.to_string(), json!({"label":label,"kind":kind}));
+        };
+        let tokens = lex(prefix).unwrap_or_default();
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
+            .map(|t| t.text(prefix))
+            .collect();
+        let receiver = words
+            .iter()
+            .rposition(|w| *w == ".")
+            .filter(|i| *i > 0 && words.len() - i <= 2)
+            .map(|i| words[i - 1]);
+        if let Some(receiver) = receiver {
+            if let Ok(project) = self.project(path) {
+                for line in prefix
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with("import"))
+                {
+                    let Ok(header) = shiki_syntax::parse(line) else {
+                        continue;
+                    };
+                    for import in header.imports.iter().filter(|i| i.alias.text == receiver) {
+                        let (id, name) = project.resolve(0, &import.path);
+                        if let Ok(source) = self.read(&project.module_file(id, &name))
+                            && let Ok(module) = shiki_syntax::parse(&source)
+                        {
+                            for n in module.value_names().filter(|n| n.public) {
+                                add(&n.text, 3);
+                            }
+                            for n in module.type_names().filter(|n| n.public) {
+                                add(&n.text, 7);
+                            }
+                            return json!(items.into_values().collect::<Vec<_>>());
+                        }
+                    }
+                }
+            }
+            for name in [
+                "len",
+                "get",
+                "iter",
+                "insert",
+                "remove",
+                "keys",
+                "values",
+                "contains",
+                "contains_key",
+                "map",
+                "filter",
+                "take",
+                "collect",
+                "fold",
+            ] {
+                add(name, 2);
+            }
+            if matches!(receiver, "Map" | "Set") {
+                add("new", 2);
+            }
+        } else {
+            for name in [
+                "fn", "let", "mut", "if", "else", "while", "for", "in", "return", "match",
+                "struct", "enum", "trait", "impl", "import", "pub", "effects", "assert",
+                "requires", "ensures", "true", "false",
+            ] {
+                add(name, 14);
+            }
+            for name in [
+                "Int", "String", "Bool", "F64", "Char", "Array", "Map", "Set", "Iterator",
+                "Option", "Result", "Unit",
+            ] {
+                add(name, 7);
+            }
+            for name in ["println", "print", "Some", "None", "Ok", "Err"] {
+                add(name, 3);
+            }
+            if let Ok(program) = shiki_syntax::parse(&self.docs[path].text) {
+                for n in program.type_names() {
+                    add(&n.text, 7);
+                }
+                for n in program.value_names() {
+                    add(&n.text, 3);
+                }
+            }
+            let mut scopes = vec![Vec::new()];
+            for (i, word) in words.iter().enumerate() {
+                match *word {
+                    "{" => scopes.push(vec![]),
+                    "}" if scopes.len() > 1 => {
+                        scopes.pop();
+                    }
+                    "let" | "for" | "fn" | "struct" | "enum" | "trait" => {
+                        let mut next = i + 1;
+                        if words.get(next) == Some(&"mut") {
+                            next += 1;
+                        }
+                        if let Some(name) = words.get(next)
+                            && !matches!(*name, "(" | "_")
+                        {
+                            scopes
+                                .last_mut()
+                                .unwrap()
+                                .push((*name, if *word == "fn" { 3 } else { 6 }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (label, kind) in scopes.into_iter().flatten() {
+                add(label, kind);
+            }
+        }
+        json!(items.into_values().collect::<Vec<_>>())
+    }
+}
+
+fn protocol() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut state = Server::default();
+    let mut shutdown = false;
+    while let Some(message) = Message::read(&mut input)? {
+        match message {
+            Message::Request(req) => {
+                let method = req.method.as_str();
+                let response = match method {
+                    "initialize" => Response::new_ok(
+                        req.id,
+                        json!({
+                            "capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2,"save":true},
+                            "hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]},"documentFormattingProvider":true},
+                            "serverInfo":{"name":"shiki","version":env!("CARGO_PKG_VERSION")}
+                        }),
+                    ),
+                    "shutdown" => {
+                        shutdown = true;
+                        Response::new_ok(req.id, Value::Null)
+                    }
+                    _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
+                    "textDocument/hover"
+                    | "textDocument/definition"
+                    | "textDocument/formatting"
+                    | "textDocument/completion" => Response::new_ok(
+                        req.id,
+                        state.query(method, &req.params).unwrap_or(Value::Null),
+                    ),
+                    _ => Response::new_err(req.id, -32601, format!("unknown method {method}")),
+                };
+                Message::Response(response).write(&mut output)?;
+            }
+            Message::Notification(n) if n.method == "exit" => {
+                return if shutdown {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("exit without shutdown"))
+                };
+            }
+            Message::Notification(n) if !shutdown && state.update(&n.method, &n.params) => {
+                state.publish(&mut output)?
+            }
+            _ => {}
+        }
+        output.flush()?;
+    }
+    Ok(())
+}
+
+pub fn serve() -> ExitCode {
+    match protocol() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("shiki lsp: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

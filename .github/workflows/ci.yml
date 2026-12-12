@@ -26,6 +26,27 @@ jobs:
           lake-package-directory: formal
           build: "true"
 
+  editor:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - run: npm ci
+      - run: npm run package
+      - run: git diff --exit-code -- syntaxes
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiki-vscode
+          path: editors/vscode/shiki-lang.vsix
+          if-no-files-found: error
+
   guide:
     runs-on: ubuntu-latest
     defaults:
