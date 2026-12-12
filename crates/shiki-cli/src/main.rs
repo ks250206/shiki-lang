@@ -107,6 +107,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
                  [--proof-terms] [--emit-certificate | --certificate FILE]
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
+       shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
@@ -218,6 +219,7 @@ fn main() -> ExitCode {
     let mut profile = None;
     let mut proof = ProofOptions::default();
     let mut all = false;
+    let mut explain = false;
     let (mut target, mut bindings, mut output) = (None, None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -274,6 +276,7 @@ fn main() -> ExitCode {
                 timeout = Some(ms);
             }
             "--all" if !all => all = true,
+            "--explain" if !explain => explain = true,
             "--profile" if profile.is_none() => {
                 let Some(value) = args
                     .next()
@@ -332,6 +335,13 @@ fn main() -> ExitCode {
         return usage();
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
+        return usage();
+    }
+    // --explain reports how native code is generated, so it needs that build.
+    if explain
+        && (positional.first().is_none_or(|cmd| cmd != "build")
+            || target.as_deref() != Some("native"))
+    {
         return usage();
     }
     if policy_file.is_some()
@@ -544,6 +554,7 @@ fn main() -> ExitCode {
             input,
             all,
             proof,
+            explain,
         ),
     ) {
         Ok(code) => code,
@@ -604,6 +615,40 @@ fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// `shiki build --target native --explain`: say whether the program uses the
+/// direct native path and, if not, the first construct that left it.
+#[cfg(not(target_family = "wasm"))]
+fn explain_native(
+    checked: &shiki_interpreter::Checked<'_>,
+    sources: &[(String, String)],
+    json: bool,
+) -> Fallible<()> {
+    let code = "SHK-B004";
+    match checked.explain_native()? {
+        None if json => eprintln!(
+            "{}",
+            json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note",
+                "message":"native code uses the direct path","suggestedFixes":[]})
+        ),
+        None => eprintln!("note[{code}]: native code uses the direct path"),
+        Some((span, why)) => {
+            let (path, source) = &sources[span.file];
+            let message = format!("native code uses the full runtime because of {why}");
+            if json {
+                eprintln!(
+                    "{}",
+                    json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note","message":message,
+                        "span":{"file":path,"startByte":span.start,"endByte":span.end},"suggestedFixes":[]})
+                );
+            } else {
+                let (line, column) = line_column(source, span.start);
+                eprintln!("{path}:{line}:{column}: note[{code}]: {message}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn usage() -> ExitCode {
     eprintln!("{HELP}");
     ExitCode::from(2)
@@ -661,7 +706,14 @@ fn execute(
     sources: &mut Vec<(String, String)>,
     json: bool,
     (target, bindings, output): (Option<&str>, Option<&str>, Option<&str>),
-    (timeout, policy_file, input, all, proof): (u32, Option<&str>, RunInput, bool, ProofOptions),
+    (timeout, policy_file, input, all, proof, explain): (
+        u32,
+        Option<&str>,
+        RunInput,
+        bool,
+        ProofOptions,
+        bool,
+    ),
 ) -> Fallible<ExitCode> {
     #[cfg(not(target_family = "wasm"))]
     let _recording = (cmd == "profile").then(allocations::start);
@@ -756,6 +808,10 @@ fn execute(
                 json,
             )
             .map(|_| ExitCode::SUCCESS);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if explain {
+            explain_native(&checked, sources, json)?;
         }
         #[cfg(not(target_family = "wasm"))]
         return backend::compile(

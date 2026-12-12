@@ -1,0 +1,56 @@
+// Lennard-Jones fluid: 216 particles on a 6x6x6 lattice, reduced units,
+// cutoff 2.5, minimum image, velocity Verlet. Each pair builds a 3-component
+// displacement array and forces returns an (Array[F64], F64) tuple, the shape
+// that ADR 0072 targets. Velocities are deterministic so NumPy can reproduce
+// the run (scripts/bench_arrays.py).
+fn forces(x: Array[F64], n: Int, box: F64) -> (Array[F64], F64) {
+  let mut f = (0..<(3 * n)).map(fn(i: Int) { 0.0 }).collect()
+  let mut pot = 0.0
+  for i in 0..<n {
+    for j in (i + 1)..<n {
+      let mut d = [x[3 * j] - x[3 * i], x[3 * j + 1] - x[3 * i + 1], x[3 * j + 2] - x[3 * i + 2]]
+      for k in 0..<3 { d[k] = d[k] - box * (d[k] / box).round() }
+      let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+      if r2 < 6.25 {
+        let s6 = 1.0 / (r2 * r2 * r2)
+        pot += 4.0 * (s6 * s6 - s6)
+        let g = 24.0 * (2.0 * s6 * s6 - s6) / r2
+        for k in 0..<3 {
+          f[3 * i + k] -= g * d[k]
+          f[3 * j + k] += g * d[k]
+        }
+      }
+    }
+  }
+  (f, pot)
+}
+
+fn main() effects { Console } {
+  let n = 216
+  let spacing = 1.2
+  let box = 6.0 * spacing
+  let mut x = (0..<(3 * n)).map(fn(i: Int) {
+    let c = i / 3
+    let k = i % 3
+    let idx = if k == 0 { c % 6 } else if k == 1 { (c / 6) % 6 } else { c / 36 }
+    (idx.to_f64() + 0.5) * spacing
+  }).collect()
+  let mut v = (0..<(3 * n)).map(fn(i: Int) { ((i * 37) % 101).to_f64() / 101.0 - 0.5 }).collect()
+  let dt = 0.004
+  let (f0, p0) = forces(x, n, box)
+  let mut f = f0
+  let mut pot = p0
+  for step in 0..<20 {
+    for i in 0..<(3 * n) {
+      v[i] += 0.5 * dt * f[i]
+      x[i] += dt * v[i]
+    }
+    let (f1, p) = forces(x, n, box)
+    f = f1
+    pot = p
+    for i in 0..<(3 * n) { v[i] += 0.5 * dt * f[i] }
+  }
+  let mut kin = 0.0
+  for i in 0..<(3 * n) { kin += 0.5 * v[i] * v[i] }
+  println(format("U/N {:.6f} K/N {:.6f}", pot / n.to_f64(), kin / n.to_f64()))
+}

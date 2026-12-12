@@ -264,6 +264,29 @@ impl Value {
 
     /// The index can become invalid if the RHS replaces the array. When both
     /// the old array and the inserted item are flat, its depth is still one.
+    /// `xs = xs.push(v)`, `xs.concat(ys)` or `xs.extend(ys)` on the variable's
+    /// own storage: appends in place when the array is not shared, so building
+    /// an array item by item is linear rather than quadratic.
+    pub fn grow_in_place(&mut self, op: &str, arg: Value, span: Span) -> Fallible<()> {
+        let Self::Array(buffer, depth) = self else {
+            unreachable!("checked array")
+        };
+        match (op, arg) {
+            ("push", item) => {
+                let item_depth = Self::depth(std::iter::once(&item), span)?;
+                buffer.push(item);
+                *depth = (*depth).max(item_depth);
+            }
+            // Both arrays already respect the depth limit.
+            (_, Self::Array(other, other_depth)) => {
+                *depth = (*depth).max(other_depth);
+                buffer.extend(&other);
+            }
+            _ => unreachable!("checked concat argument"),
+        }
+        Ok(())
+    }
+
     pub fn replace_item(&mut self, i: i64, item: Value, span: Span) -> Fallible<()> {
         let Self::Array(xs, depth) = self else {
             unreachable!("checked array")

@@ -63,7 +63,8 @@ impl Packed {
 #[derive(Clone)]
 pub enum Buffer {
     Packed(Arc<Packed>),
-    Values(Arc<[Value]>),
+    // A Vec, not a slice, so a uniquely owned array can grow in place.
+    Values(Arc<Vec<Value>>),
 }
 
 impl From<Vec<Value>> for Buffer {
@@ -84,7 +85,7 @@ impl From<Vec<Value>> for Buffer {
                 view: OnceLock::new(),
             }));
         }
-        Self::Values(values.into())
+        Self::Values(Arc::new(values))
     }
 }
 
@@ -113,12 +114,63 @@ impl Buffer {
                 return;
             }
             // A tracked float may be written into an ordinary F64 array.
-            *self = Self::Values(self.to_vec().into());
+            *self = Self::Values(Arc::new(self.to_vec()));
         }
         let Self::Values(xs) = self else {
             unreachable!()
         };
         Arc::make_mut(xs)[index] = item;
+    }
+}
+
+impl Buffer {
+    /// Append in place when this buffer is the only owner of its storage;
+    /// otherwise the shared storage is copied once (copy on write).
+    pub fn push(&mut self, item: Value) {
+        match self {
+            Self::Packed(xs) => {
+                if let Some((kind, word)) = Kind::scalar(&item)
+                    && kind == xs.kind
+                {
+                    let packed = Arc::make_mut(xs);
+                    packed.view.take();
+                    packed.data.push(word);
+                    return;
+                }
+                let mut values = self.to_vec();
+                values.push(item);
+                *self = Self::Values(Arc::new(values));
+            }
+            // An empty array has no element kind yet: the first item decides.
+            Self::Values(xs) if xs.is_empty() => *self = Self::from(vec![item]),
+            Self::Values(xs) => Arc::make_mut(xs).push(item),
+        }
+    }
+
+    /// Append every item of `other`, in place when uniquely owned.
+    pub fn extend(&mut self, other: &Buffer) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        if let (Self::Packed(xs), Self::Packed(ys)) = (&mut *self, other)
+            && xs.kind == ys.kind
+        {
+            let packed = Arc::make_mut(xs);
+            packed.view.take();
+            packed.data.extend_from_slice(&ys.data);
+            return;
+        }
+        if let Self::Values(xs) = self {
+            Arc::make_mut(xs).extend(other.iter().cloned());
+            return;
+        }
+        let mut values = self.to_vec();
+        values.extend(other.iter().cloned());
+        *self = Self::from(values);
     }
 }
 
@@ -167,6 +219,38 @@ pub fn offset(i: i64, len: usize, span: Span) -> Fallible<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_pushes_grow_in_place_and_shared_pushes_copy_once() {
+        let mut a = Buffer::from(vec![]);
+        for i in 0..64 {
+            a.push(Kind::Int.value(i));
+        }
+        let Buffer::Packed(p) = &a else {
+            panic!("unpacked")
+        };
+        let before = p.data.as_ptr();
+        let capacity = p.data.capacity();
+        a.push(Kind::Int.value(64));
+        let Buffer::Packed(p) = &a else {
+            panic!("unpacked")
+        };
+        if p.data.len() <= capacity {
+            assert_eq!(p.data.as_ptr(), before);
+        }
+        let snapshot = a.clone();
+        a.push(Kind::Int.value(65));
+        assert_eq!(snapshot.len(), 65);
+        assert_eq!(a.len(), 66);
+        // A different kind falls back to generic values, keeping every item.
+        a.push(Value::Lit(Literal::String("x".into())));
+        assert!(matches!(a, Buffer::Values(_)));
+        assert!(a.item(65) == Kind::Int.value(65));
+        let mut words = Buffer::from(vec![Value::Lit(Literal::String("a".into()))]);
+        let shared = words.clone();
+        words.extend(&Buffer::from(vec![Value::Lit(Literal::String("b".into()))]));
+        assert_eq!((shared.len(), words.len()), (1, 2));
+    }
 
     #[test]
     fn unique_writes_reuse_storage_and_shared_writes_detach_once() {
