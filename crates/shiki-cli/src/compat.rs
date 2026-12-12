@@ -61,7 +61,7 @@ fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
         ),
         ("lockSchema", old.lock_schema == new.lock_schema),
         ("reserved", old.reserved == new.reserved),
-        ("effects", old.effects == new.effects),
+        ("effects", old.effects.is_subset(&new.effects)),
         ("operators", old.operators == new.operators),
         ("types", old.types == new.types),
         ("values", old.values == new.values),

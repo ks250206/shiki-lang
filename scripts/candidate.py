@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/text.shiki", "examples/factorial.shiki")
+SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki")
 BASELINE = "specification/edition-2026.json"
 
 

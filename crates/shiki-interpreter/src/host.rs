@@ -1,5 +1,7 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::value::Value;
+mod files;
+use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
 use std::{
@@ -24,6 +26,16 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
+    read_root: Option<PathBuf>,
+    create_root: Option<PathBuf>,
+    #[serde(skip)]
+    files: Files,
+    #[serde(skip)]
+    arguments: Vec<String>,
+    #[serde(skip)]
+    input: Option<String>,
+    #[serde(skip)]
+    stderr: bool,
     network: Vec<SocketAddr>,
     ai: Option<Ai>,
     processes: Vec<Vec<String>>,
@@ -81,7 +93,30 @@ fn ints(v: &Value) -> Vec<i64> {
 impl Policy {
     pub fn load(path: &str) -> std::result::Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+        let mut policy: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let base = Path::new(path).parent().unwrap_or(Path::new("."));
+        policy.files = Files::open(
+            base,
+            policy.read_root.as_deref(),
+            policy.create_root.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(policy)
+    }
+
+    pub fn with_cli(
+        mut self,
+        args: Vec<String>,
+        stdin: bool,
+        stderr: bool,
+    ) -> std::result::Result<Self, String> {
+        self.arguments = args;
+        if stdin {
+            self.input =
+                Some(files::read_text(std::io::stdin().lock()).map_err(|e| e.to_string())?);
+        }
+        self.stderr = stderr;
+        Ok(self)
     }
 
     pub(super) fn call(
@@ -95,6 +130,19 @@ impl Policy {
     fn invoke(&self, ctrl: &Control, name: &str, a: &[Value]) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         match name {
+            "Cli.args" => return files::strings(self.arguments.clone()),
+            "Cli.stdin" => return self.input.clone().map(string).ok_or_else(denied),
+            "Cli.stderr" => {
+                use std::io::Write;
+                if !self.stderr {
+                    return Err(denied());
+                }
+                writeln!(std::io::stderr().lock(), "{}", text(&a[0]))?;
+                return Ok(Value::Lit(Literal::Unit));
+            }
+            "Fs.read_text" | "Fs.write_text" | "Fs.create_dir" | "Fs.list" => {
+                return self.files.call(name, a);
+            }
             "Sql.query_int" => {
                 if !self.sqlite {
                     return Err(denied());

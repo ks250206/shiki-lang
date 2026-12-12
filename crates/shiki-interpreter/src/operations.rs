@@ -18,6 +18,10 @@ fn text_arg(args: &[Value]) -> &str {
     s
 }
 
+fn relative_path(s: &str) -> bool {
+    !s.contains(['\\', ':', '\0']) && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
@@ -73,6 +77,20 @@ pub(crate) trait Operations: Sized {
         Ok(match (&base, op) {
             (Value::Data(v), _) => v.method(op, &args, span)?,
             (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
+            (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
+            (Value::Lit(Literal::Int(x)), "to_f64") => Value::Lit(Literal::Float(*x as f64)),
+            (Value::Lit(Literal::Float(x)), "is_finite") => {
+                Value::Lit(Literal::Bool(x.is_finite()))
+            }
+            (Value::Lit(Literal::Float(x)), "sqrt") => Value::Lit(Literal::Float(x.sqrt())),
+            (Value::Lit(Literal::Float(x)), "abs") => Value::Lit(Literal::Float(x.abs())),
+            (Value::Lit(Literal::Float(x)), "to_fixed") => {
+                let n = args[0].integer();
+                let text = (x.is_finite() && (0..=18).contains(&n)).then(|| {
+                    Value::Lit(Literal::String(format!("{x:.width$}", width = n as usize)))
+                });
+                optional(text, span)?
+            }
             (Value::Lit(Literal::Int(x)), op) => {
                 let y = args[0].integer();
                 let result = match op {
@@ -95,6 +113,32 @@ pub(crate) trait Operations: Sized {
                         .and_then(|i| s.chars().nth(i));
                     optional(ch.map(|v| Value::Lit(Literal::Char(v))), span)?
                 }
+                "lines" => Value::array(
+                    s.lines()
+                        .map(|line| Value::Lit(Literal::String(line.into())))
+                        .collect(),
+                    span,
+                )?,
+                "to_f64" => optional(
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .map(|x| Value::Lit(Literal::Float(x))),
+                    span,
+                )?,
+                "file_name" | "parent" | "join_path" => {
+                    let result = match op {
+                        "file_name" if relative_path(s) => s.rsplit('/').next().map(String::from),
+                        "parent" if relative_path(s) => {
+                            s.rsplit_once('/').map(|(parent, _)| parent.into())
+                        }
+                        "join_path" if relative_path(s) && relative_path(text_arg(&args)) => {
+                            Some(format!("{s}/{}", text_arg(&args)))
+                        }
+                        _ => None,
+                    };
+                    optional(result.map(|s| Value::Lit(Literal::String(s))), span)?
+                }
                 "to_int" => optional(
                     s.parse::<i64>().ok().map(|v| Value::Lit(Literal::Int(v))),
                     span,
@@ -114,6 +158,13 @@ pub(crate) trait Operations: Sized {
             (Value::Variant(tag, fields, _), op) => {
                 let success = matches!(tag.as_str(), "Ok" | "Some");
                 match op {
+                    "ok_or" if success => Value::variant("Ok", vec![fields[0].clone()], span)?,
+                    "ok_or" => Value::variant("Err", args, span)?,
+                    "map_err" if success => base,
+                    "map_err" => {
+                        let err = self.apply(&args[0], vec![fields[0].clone()], span)?;
+                        Value::variant("Err", vec![err], span)?
+                    }
                     "is_some" | "is_ok" => Value::Lit(Literal::Bool(success)),
                     "is_none" | "is_err" => Value::Lit(Literal::Bool(!success)),
                     "unwrap_or" if success => fields[0].clone(),
@@ -124,6 +175,18 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "is_empty") => Value::Lit(Literal::Bool(xs.is_empty())),
             (Value::Map(m, _), "is_empty") => Value::Lit(Literal::Bool(m.is_empty())),
             (Value::Set(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
+            (Value::Array(xs, _), "join") => {
+                let mut out = String::new();
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(text_arg(&args));
+                    }
+                    if let Value::Lit(Literal::String(s)) = x {
+                        out.push_str(s);
+                    }
+                }
+                Value::Lit(Literal::String(out))
+            }
             (Value::Array(xs, _), "push") => {
                 let mut items = xs.to_vec();
                 items.push(args.pop().unwrap());

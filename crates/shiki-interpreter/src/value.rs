@@ -336,6 +336,10 @@ impl Value {
                 };
                 Int(result.ok_or_else(|| overflow(span))?)
             }
+            (Lit(String(mut a)), Lit(String(b))) if op == "+" => {
+                a.push_str(&b);
+                String(a)
+            }
             (Lit(Float(a)), Lit(Float(b))) => Float(match op {
                 "+" => a + b,
                 "-" => a - b,

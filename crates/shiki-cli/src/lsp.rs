@@ -340,6 +340,8 @@ impl Server {
                 "Rpc" => &["call_int"],
                 "Sql" => &["query_int"],
                 "Process" => &["run"],
+                "Cli" => &["args", "stdin", "stderr"],
+                "Fs" => &["read_text", "write_text", "list", "create_dir"],
                 "C" => &["abs"],
                 "Wit" => &["apply"],
                 _ => &[],

@@ -4,6 +4,7 @@ use crate::Ty;
 use Ty::{Array, Bool, Function, Int, Iterator, Map, Set};
 
 pub const METHODS: &[&str] = &[
+    "abs",
     "byte_len",
     "checked_add",
     "checked_div",
@@ -15,6 +16,7 @@ pub const METHODS: &[&str] = &[
     "contains_key",
     "ends_with",
     "enumerate",
+    "file_name",
     "filter",
     "first",
     "fold",
@@ -22,22 +24,33 @@ pub const METHODS: &[&str] = &[
     "insert",
     "is_empty",
     "is_err",
+    "is_finite",
     "is_none",
     "is_ok",
     "is_some",
     "iter",
+    "join",
+    "join_path",
     "keys",
     "last",
     "len",
+    "lines",
     "map",
+    "map_err",
+    "ok_or",
+    "parent",
     "push",
     "remove",
     "slice",
     "sorted",
     "split",
+    "sqrt",
     "starts_with",
     "take",
+    "to_f64",
+    "to_fixed",
     "to_int",
+    "to_string",
     "trim",
     "unwrap_or",
     "values",
@@ -50,6 +63,9 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     for ty in [
         Int,
         Ty::String,
+        Ty::Char,
+        Ty::F64,
+        Ty::Bool,
         Ty::Option(param("T")),
         Ty::Result(param("T"), param("E")),
         Array(param("T")),
@@ -63,6 +79,13 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             }
         }
     }
+    let strings = Array(Box::new(Ty::String));
+    api.insert(
+        format!("{strings}.join"),
+        signature(&strings, "join", || unreachable!())
+            .unwrap()
+            .to_string(),
+    );
     for element in [Int, Ty::F64, Ty::Char, Ty::Bool, Ty::String] {
         let array = Array(Box::new(element));
         api.insert(
@@ -77,6 +100,26 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
 
 pub(crate) fn signature(ty: &Ty, name: &str, fresh: impl FnOnce() -> Ty) -> Option<Ty> {
     let (params, result) = match (ty, name) {
+        (Ty::String, "lines") => (vec![], Array(Box::new(Ty::String))),
+        (Ty::String, "file_name" | "parent") => (vec![], Ty::Option(Box::new(Ty::String))),
+        (Ty::String, "join_path") => (vec![Ty::String], Ty::Option(Box::new(Ty::String))),
+        (Ty::String, "to_f64") => (vec![], Ty::Option(Box::new(Ty::F64))),
+        (Ty::F64, "to_fixed") => (vec![Int], Ty::Option(Box::new(Ty::String))),
+        (Ty::F64, "is_finite") => (vec![], Bool),
+        (Ty::F64, "sqrt" | "abs") | (Int, "to_f64") => (vec![], Ty::F64),
+        (Int | Bool | Ty::Char | Ty::F64, "to_string") => (vec![], Ty::String),
+        (Array(t), "join") if **t == Ty::String => (vec![Ty::String], Ty::String),
+        (Ty::Option(t), "ok_or") => {
+            let error = fresh();
+            (vec![error.clone()], Ty::Result(t.clone(), Box::new(error)))
+        }
+        (Ty::Result(t, e), "map_err") => {
+            let error = Box::new(fresh());
+            (
+                vec![Function(vec![*e.clone()], error.clone())],
+                Ty::Result(t.clone(), error),
+            )
+        }
         (Ty::String, "len" | "byte_len") => (vec![], Int),
         (Ty::String, "get") => (vec![Int], Ty::Option(Box::new(Ty::Char))),
         (Ty::String, "starts_with" | "ends_with" | "contains") => (vec![Ty::String], Bool),
