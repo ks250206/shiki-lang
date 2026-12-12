@@ -17,8 +17,8 @@ pub enum Value {
     Map(Arc<BTreeMap<Key, Value>>, usize),
     Set(Arc<BTreeSet<Key>>),
     NamedFn(String),
-    // Shared host resources cannot contain Shiki values, so they cannot
-    // introduce back edges into a closure or retain an interpreter.
+    // Typed storage admits Send payloads only. Its per-run ownership graph
+    // rejects back edges before a queue or state cell retains a handle.
     #[cfg(not(target_family = "wasm"))]
     Handle(&'static str, Arc<dyn std::any::Any + Send + Sync>),
     Closure(Arc<Closure>, Arc<HashMap<String, Value>>, usize),

@@ -1,4 +1,5 @@
 pub(crate) mod effects;
+mod shared;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -214,6 +215,9 @@ fn infer_program<'a>(
     });
     for sig in functions.chain(methods) {
         let f = sig.function;
+        for ty in sig.params.iter().chain([&sig.result]) {
+            globals.shared_types(ty, f.name.span, &f.bounds)?;
+        }
         types.insert(
             f.name.span,
             Ty::Function(
@@ -378,6 +382,7 @@ fn infer_program<'a>(
                     ));
                 }
                 ty.check_shapes(span)?;
+                globals.shared_types(&ty, span, &f.bounds)?;
                 globals.storage(&ty, span)?;
                 types.insert(span, ty);
             }
@@ -747,6 +752,17 @@ impl Checker<'_> {
         // scoped_task checks handler captures and the gate. Inspect the
         // arguments of the actual job, including handlers inside a gate.
         let job = match &target.kind {
+            ExprKind::Call(_, args)
+                if guarded
+                    && matches!(
+                        self.inf.resolve(&self.types[&args[0].span]),
+                        Ty::Shared("Mutex", _)
+                    ) =>
+            {
+                self.transfer_handler(&args[1])?;
+                self.transfers.push((expr.span, result.clone(), false));
+                return Ok(result);
+            }
             ExprKind::Call(_, args) if guarded => Self::task_target(&args[1]),
             _ => target,
         };
@@ -810,6 +826,10 @@ impl Checker<'_> {
             let ty = self.instantiate_call(n, sig)?;
             return self.apply_task(n, ty, args, handlers);
         }
+        if n.text.starts_with("Channel.") || n.text.starts_with("Atomic.") || n.text == "Mutex.new"
+        {
+            return self.shared_task(n, args);
+        }
         if !n.type_args.is_empty() {
             return Err(Diagnostic::new(
                 "SHK-T002",
@@ -856,16 +876,7 @@ impl Checker<'_> {
                 });
             }
             "Mutex.with" | "Semaphore.with" if group => {
-                arity(n, 2, args.len())?;
-                self.expect(
-                    &args[0],
-                    &Ty::Resource(if n.text == "Mutex.with" {
-                        "Mutex"
-                    } else {
-                        "Semaphore"
-                    }),
-                )?;
-                return Ok(fallible(self.scoped_task(&args[1], false, handlers)?));
+                return self.guarded_task(n, args, handlers);
             }
             "Task.timeout" if group && handlers.is_empty() => {
                 arity(n, 2, args.len())?;
@@ -961,27 +972,7 @@ impl Checker<'_> {
                 vec![Ty::Resource("GcHeap")],
                 Ty::Named(TUPLE.into(), vec![Int; 4]),
             ),
-            "Channel.new" => ("Async", vec![Int], Ty::Resource("Channel")),
-            "Channel.send" => ("Async", vec![Ty::Resource("Channel"), Str], Ty::Unit),
-            "Channel.recv" => (
-                "Async",
-                vec![Ty::Resource("Channel")],
-                Ty::Option(Box::new(Str)),
-            ),
-            "Channel.select" => (
-                "Async",
-                vec![Ty::Array(Box::new(Ty::Resource("Channel")))],
-                Ty::Named(TUPLE.into(), vec![Int, Ty::Option(Box::new(Str))]),
-            ),
-            "Channel.close" => ("Async", vec![Ty::Resource("Channel")], Ty::Unit),
-            "Mutex.new" => ("Async", vec![], Ty::Resource("Mutex")),
             "Semaphore.new" => ("Async", vec![Int], Ty::Resource("Semaphore")),
-            "Atomic.new" => ("Async", vec![Int], Ty::Resource("Atomic")),
-            "Atomic.load" => ("Async", vec![Ty::Resource("Atomic")], Int),
-            "Atomic.fetch_add" => ("Async", vec![Ty::Resource("Atomic"), Int], Int),
-            "Atomic.compare_exchange" => {
-                ("Async", vec![Ty::Resource("Atomic"), Int, Int], Ty::Bool)
-            }
             "Http.request" => (
                 "Network",
                 vec![Str, Str, Str, headers(), ints()],

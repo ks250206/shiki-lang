@@ -1,7 +1,7 @@
 //! A task owns its arguments, never a reference to the caller's mutable environment.
 use super::*;
 use crate::check::effects::substitutions;
-use crate::host::Deadline;
+use crate::host::{Cell, Deadline};
 use std::{
     sync::{
         OnceLock,
@@ -19,6 +19,7 @@ enum Job {
     Call { callee: Name, args: Vec<Value> },
     Group { tasks: Vec<Task>, select: bool },
     Guarded(Value, Box<Task>),
+    Update(Value, Value),
     Handled(Box<Task>, Vec<(String, Value)>),
 }
 
@@ -55,7 +56,11 @@ impl Vm<'_> {
             }
         } else if matches!(n.text.as_str(), "Mutex.with" | "Semaphore.with") {
             let gate = self.expr(&args[0], env)?;
-            Job::Guarded(gate, Box::new(self.prepare(&args[1], env)?))
+            if Cell::from_handle(&gate).is_some() {
+                Job::Update(gate, self.expr(&args[1], env)?)
+            } else {
+                Job::Guarded(gate, Box::new(self.prepare(&args[1], env)?))
+            }
         } else {
             let mut callee = n.name.clone();
             if let Some(Value::NamedFn(target)) =
@@ -118,6 +123,25 @@ impl Vm<'_> {
                 let result = self.start(*task);
                 self.handlers.truncate(base);
                 result?
+            }
+            Job::Update(gate, callback) => {
+                let result = match self.control.acquire(&gate) {
+                    Ok(_permit) => {
+                        // Run guest code under the cancellable permit, never
+                        // while holding the Rust lock. A trap leaves the prior
+                        // state intact and releases the permit on unwind.
+                        let cell = Cell::from_handle(&gate).unwrap();
+                        match self.apply(&callback, vec![cell.read()], t.span) {
+                            Ok(Value::Variant(_, pair, _)) => cell
+                                .commit(&self.control, &pair[0])
+                                .map(|()| pair[1].clone()),
+                            Err(Exit::Trap(error)) => return Err(error),
+                            _ => unreachable!("checked mutex callback"),
+                        }
+                    }
+                    Err(message) => Err(message),
+                };
+                crate::host::outcome(result, t.span)?
             }
             Job::Guarded(gate, task) => {
                 let result = match self.control.acquire(&gate) {

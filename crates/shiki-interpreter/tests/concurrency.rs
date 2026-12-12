@@ -375,3 +375,191 @@ async fn main() effects {{ Network,Async,Console }} {{
     let response = peer.join().unwrap();
     assert!(!response.starts_with("HTTP/1.1 200"));
 }
+
+#[test]
+fn typed_channels_move_records_and_enums_between_workers_and_select_in_order() {
+    assert_eq!(
+        run(
+            include_str!("../../../examples/typed-channels.shiki"),
+            json!({})
+        ),
+        "北\n21\n"
+    );
+    let src = r#"
+        struct Reading { value: Int }
+        enum Message { Sample(Reading), Finished }
+        async fn put[T: Send](channel: Channel[T], value: T) -> Result[Unit, String] effects { Async } {
+            await Channel.send(channel, value)
+        }
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let a = (await Channel.new[Message](1))?
+            let b = (await Channel.new[Message](1))?
+            (await put(b, Sample(Reading { value: 19 })))?
+            println(await Task.timeout(10, Channel.send(b, Finished)))
+            let (index, item) = (await Channel.select([a,b]))?
+            println(index)
+            match item {
+                Some(Sample(r)) => println(r.value),
+                _ => println("bad")
+            }
+            (await put(a, Finished))?
+            (await Channel.close(a))?
+            println(await Channel.select([a,b]))
+            println(await Channel.select([a,b]))
+            println(await Channel.select[Message]([]))
+            let record = (await Channel.new[Reading](1))?
+            (await Channel.send(record, Reading { value: 17 }))?
+            match (await Channel.recv(record))? {
+                Some(r) => println(r.value),
+                None => println("bad")
+            }
+            let q: Channel[String] = (await Channel.new(2))?
+            let old: Channel = q
+            (await Channel.send(old, "legacy"))?
+            println(await Channel.recv(q))
+            Ok(())
+        }
+    "#;
+    assert_eq!(
+        run(src, json!({})),
+        "Err(timeout)\n1\n19\nOk((0, Some(Finished)))\nOk((0, None))\nErr(expected 1..32 channels)\n17\nOk(Some(legacy))\n"
+    );
+}
+
+#[test]
+fn typed_mutex_serializes_updates_and_keeps_the_state_on_timeout() {
+    let src = r#"
+        struct Counter { total:Int }
+        fn increment(c:Counter) -> (Counter,Unit) { (Counter {total:c.total+1}, ()) }
+        fn hang(c:Counter) -> (Counter,Unit) { while true {}; (Counter {total:0}, ()) }
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let m:Mutex[Counter] = (await Mutex.new(Counter {total:1}))?
+            let step = 4
+            println(await Task.join(Mutex.with(m, increment), Mutex.with(m, increment),
+                Mutex.with(m, fn(c:Counter) { (Counter {total:c.total+step}, ()) })))
+            println(await Task.timeout(12, Mutex.with(m,hang)))
+            println(await Task.timeout(1000, Mutex.with(m,fn(c:Counter) { (c, c.total) })))
+            Ok(())
+        }
+    "#;
+    assert_eq!(
+        run(src, json!({})),
+        "[Ok(()), Ok(()), Ok(())]\nErr(timeout)\nOk(Ok(7))\n"
+    );
+}
+
+#[test]
+fn boolean_and_float_atomics_use_exact_values() {
+    let src = r#"
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let b: Atomic[Bool] = (await Atomic.new(false))?
+            println(await Atomic.load(b))
+            println(await Atomic.compare_exchange(b,false,true))
+            println(await Atomic.load(b))
+            (await Atomic.store(b,false))?
+            println(await Atomic.compare_exchange(b,true,false))
+            let n:Atomic[F64] = (await Atomic.new[F64](0.0))?
+            println(await Atomic.compare_exchange(n,-0.0,2.5))
+            (await Atomic.store(n,3.25))?
+            println(await Atomic.compare_exchange(n,3.25,4.75))
+            println(await Atomic.load(n))
+            let count:Atomic = (await Atomic.new[Int](7))?
+            (await Atomic.store(count,9))?
+            println(await Atomic.fetch_add(count,2))
+            Ok(())
+        }
+    "#;
+    assert_eq!(
+        run(src, json!({})),
+        "Ok(false)\nOk(true)\nOk(true)\nOk(false)\nOk(false)\nOk(true)\nOk(4.75)\nOk(9)\n"
+    );
+}
+
+#[test]
+fn shared_storage_rejects_recursive_ownership_but_releases_drained_edges() {
+    let src = r#"
+        struct Link { destination: Channel[Link] }
+        struct Cell { child: Option[Mutex[Cell]] }
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let a = (await Channel.new[Link](2))?
+            let b = (await Channel.new[Link](2))?
+            println(await Channel.send(a, Link { destination:a }))
+            (await Channel.send(a, Link { destination:b }))?
+            (await Channel.send(a, Link { destination:b }))?
+            let _ = (await Channel.recv(a))?
+            println(await Channel.send(b, Link { destination:a }))
+            let _ = (await Channel.recv(a))?
+            println(await Channel.send(b, Link { destination:a }))
+            let m = (await Mutex.new(Cell { child:None }))?
+            println(await Mutex.with(m, fn(c:Cell) { (Cell { child:Some(m) }, ()) }))
+            println(await Mutex.with(m, fn(c:Cell) { (c, c.child.is_none()) }))
+            Ok(())
+        }
+    "#;
+    assert_eq!(
+        run(src, json!({})),
+        "Err(cyclic resource ownership)\nErr(cyclic resource ownership)\nOk(())\nErr(cyclic resource ownership)\nOk(true)\n"
+    );
+}
+
+#[test]
+fn channel_ownership_depth_is_bounded_even_when_constructed_iteratively() {
+    let src = r#"
+        struct Link { next:Channel[Link] }
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let mut prior = (await Channel.new[Link](1))?
+            for i in 0..<100 {
+                let q = (await Channel.new[Link](1))?
+                let r = await Channel.send(q, Link { next:prior })
+                if r.is_err() {
+                    println(r)
+                    break
+                }
+                prior = q
+            }
+            Ok(())
+        }
+    "#;
+    assert_eq!(run(src, json!({})), "Err(resource ownership is too deep)\n");
+}
+
+#[test]
+fn concurrent_cross_sends_cannot_create_a_cycle() {
+    let src = r#"
+        struct Link { destination: Channel[Link] }
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let a = (await Channel.new[Link](1))?
+            let b = (await Channel.new[Link](1))?
+            let outcomes = await Task.join(
+                Channel.send(a, Link { destination:b }),
+                Channel.send(b, Link { destination:a })
+            )
+            println(outcomes[0].is_err() != outcomes[1].is_err())
+            Ok(())
+        }
+    "#;
+    assert_eq!(run(src, json!({})), "true\n");
+}
+
+#[test]
+fn typed_storage_bounds_nested_messages_and_preserves_prior_state_on_error() {
+    let src = r#"
+        struct Notice { text:String }
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let text = "PAYLOAD"
+            let q = (await Channel.new[Notice](2))?
+            println(await Channel.send(q, Notice { text:text }))
+            let m = (await Mutex.new("prior"))?
+            println(await Mutex.with(m, fn(v:String){(text + "!", ())}))
+            println(await Mutex.with(m, fn(v:String){(v,v)}))
+            let legacy = (await Channel.new(1))?
+            println(await Channel.send(legacy,text))
+            Ok(())
+        }
+    "#
+    .replace("PAYLOAD", &"x".repeat(65536));
+    assert_eq!(
+        run(&src, json!({})),
+        "Err(message exceeds 64 KiB)\nErr(message exceeds 64 KiB)\nOk(prior)\nOk(())\n"
+    );
+}

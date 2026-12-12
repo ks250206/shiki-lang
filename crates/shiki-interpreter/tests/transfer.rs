@@ -157,3 +157,58 @@ fn managed_heap_handles_cannot_leave_a_worker_through_a_payload() {
         reject(&program, "Send");
     }
 }
+
+#[test]
+fn typed_storage_requires_structural_send_and_shared_callbacks_check_captures() {
+    for code in [
+        "async fn bad() effects { Async } { let _ = await Channel.new[Iterator[Int]](1) }",
+        "async fn bad() effects { Async } { let _ = await Mutex.new(fn(n:Int) { n }) }",
+        "fn bad(c:Channel[fn(Int) -> Int]) {}",
+        "struct Local { root: GcRoot } async fn bad() effects { Async } { let _ = await Channel.new[Local](1) }",
+        "async fn bad[T](c:Channel[T], value:T) effects { Async } { let _ = await Channel.send(c, value) }",
+        "async fn bad(m:Mutex[Int], f:fn(Int) -> Int) effects { Async } { let _ = await Task.join(Mutex.with(m,fn(n:Int){(f(n),())}), Mutex.with(m,fn(n:Int){(n,())})) }",
+        "trait Send {} struct Bad { f:fn() -> Int } impl Send for Bad {} async fn bad() effects { Async } { let _ = await Channel.new[Bad](1) }",
+    ] {
+        reject(code, "Send");
+    }
+    run("fn share[T:Send + Sync](x:T) {} fn check_handle[T: Send](c: Channel[T], m: Mutex[T]) { share(c); share(m) } fn main() {}").unwrap();
+}
+
+#[test]
+fn typed_storage_rejects_mismatches_and_affine_state_but_moves_messages() {
+    let invalid = [
+        "async fn bad(c:Channel[Int]) effects { Async } { let _ = await Channel.send(c, false) }",
+        "async fn bad(a:Channel[Int], b:Channel) effects { Async } { let _ = await Channel.select([a,b]) }",
+        "async fn bad(m:Mutex[Int]) effects { Async } { let _ = await Mutex.with(m,fn(x:Int){(false,x)}) }",
+        "async fn bad(m:Mutex[Int]) effects { Async } { let _ = await Mutex.with(m,fn(x:Int){x}) }",
+        "async fn bad() effects { Async } { let _ = await Atomic.new(\"oops\") }",
+        "async fn bad(a:Atomic[Bool]) effects { Async } { let _ = await Atomic.fetch_add(a, 1) }",
+        "async fn bad(a:Atomic[F64]) effects { Async } { let _ = await Atomic.compare_exchange(a, 1, 2) }",
+        "async fn bad(a:Atomic[Int]) effects { Async } { let _ = await Atomic.store(a, false) }",
+        "affine struct Item { n:Int } async fn bad(x:Item) effects { Async } { let _ = await Mutex.new(x) }",
+        "fn bad() -> Result[Channel[Int],String] { Json.decode(\"1\") }",
+    ];
+    for src in invalid {
+        let parsed = parse(src).unwrap();
+        assert!(check(&parsed).is_err(), "{src}");
+    }
+    let src = r#"
+        affine struct Item { n:Int }
+        async fn main() -> Result[Unit,String] effects { Async, Console } {
+            let c = (await Channel.new[Item](1))?
+            let value = Item {n:42}
+            (await Channel.send(c, value))?
+            match (await Channel.recv(c))? {
+                Some(item) => println(item.n),
+                None => println(0)
+            }
+            Ok(())
+        }
+    "#;
+    assert_eq!(run(src).unwrap(), "42\n");
+    let twice = src.replace(
+        "match (await",
+        "(await Channel.send(c, value))?; match (await",
+    );
+    assert!(run(&twice).unwrap_err().message.contains("moved"));
+}

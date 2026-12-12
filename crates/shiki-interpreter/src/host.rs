@@ -9,6 +9,7 @@ mod network;
 mod process;
 mod structured;
 mod sync;
+pub(crate) use sync::Cell;
 mod web;
 mod webrtc;
 mod websocket;
@@ -103,6 +104,7 @@ pub(super) struct Control {
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
     pub ready: Arc<tokio::sync::Notify>,
+    pub storage: Arc<std::sync::Mutex<sync::Graph>>,
     pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,
     pub deadlines: Vec<Deadline>,
     pub cleaning: Option<Cleanup>,

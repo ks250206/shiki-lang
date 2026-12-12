@@ -45,7 +45,7 @@ impl Checker<'_> {
         self.transfer_handler(expr)
     }
 
-    fn transfer_handler(&mut self, expr: &Expr) -> Fallible<()> {
+    pub(super) fn transfer_handler(&mut self, expr: &Expr) -> Fallible<()> {
         match &expr.kind {
             ExprKind::Var(name)
                 if self.globals.functions.get(&name.text).is_some_and(|sig| {

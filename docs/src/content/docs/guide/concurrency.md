@@ -41,9 +41,55 @@ None
 
 容量は1〜1024件で、キュー内の文字列は UTF-8 で合計64 KiBまでです。`Channel.close` の後も、受信側は残った分を送信順に取り出せます。空になると `Ok(None)` が返り、それ以降の送信は `Err` になります。
 
+## 構造体や列挙型をそのまま送る
+
+`Channel.new[T](容量)` で、`T` 型の値を送受信する `Channel[T]` を作ります。次の例では、測定地点と値をまとめた構造体と、送信の終わりを表す印を同じ列挙型で送ります。
+
+```shiki title="examples/typed-channels.shiki"
+struct Reading { station: String, value: Int }
+enum Event { Sample(Reading), Stop }
+
+async fn publish(out: Channel[Event]) -> Result[Unit, String] effects { Async } {
+  (await Channel.send(out, Sample(Reading { station: "北", value: 21 })))?
+  await Channel.send(out, Stop)
+}
+
+async fn collect(input: Channel[Event]) -> Result[Unit, String] effects { Async, Console } {
+  while true {
+    match (await Channel.recv(input))? {
+      Some(Sample(reading)) => {
+        println(reading.station)
+        println(reading.value)
+      },
+      Some(Stop) => break,
+      None => break,
+    }
+  }
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let events = (await Channel.new[Event](1))?
+  let jobs = await Task.join(publish(events), collect(events))
+  jobs[0]?
+  jobs[1]
+}
+```
+
+```text title="実行結果"
+北
+21
+```
+
+`Channel` は `Channel[String]` と同じ型です。`Channel.new(1)` も引き続き文字列用です。`Channel.send` の成功値は `Unit`、`Channel.recv` は `Option[T]` を返します。型が異なる値を送ると型検査で失敗します。
+
+型引数にはタスク間で移動できる [`Send`](../transfer/) が必要です。たとえば `async fn send_one[T: Send](q: Channel[T], x: T)` と書けます。関数やイテレーター、管理ヒープのハンドルを含む値は送れません。アフィンな値を送ると、送信側はその値を再利用できません。
+
+キュー全体の上限は型付きでも 64 KiB です。文字列は UTF-8 のバイト数、数値などのスカラーとハンドルは各8バイト、配列や構造体では中身に加えて要素やフィールドごとに1バイトを数えます。1件だけで上限を超えると `Err` を返します。チャネルや値を持つロックを入れ子にするときは、循環参照や深すぎる参照を作る操作も `Err` になります。
+
 ## 複数の入力から1つ選ぶ
 
-`Channel.select` は最大32個のチャネルを先頭から調べ、受信できた1件だけを取り出します。戻り値の先頭は0から始まる位置です。閉じたチャネルの `None` を受け取ったら、次の候補から外してください。
+`Channel.select` は同じ型のチャネルを1〜32個受け取り、先頭から調べて受信できた1件だけを取り出します。たとえば `Array[Channel[Event]]` を渡すと、成功時に `(Int, Option[Event])` が得られます。先頭の整数は0から始まる位置です。閉じたチャネルの `None` を受け取ったら、次の候補から外してください。
 
 ```shiki
 async fn main() -> Result[Unit, String] effects { Async, Console } {
@@ -96,11 +142,43 @@ Ok(3)
 | 操作 | 成功時の値 |
 | --- | --- |
 | `await Mutex.new()` | 1つのタスクだけを通すロック |
+| `await Mutex.new(initial)` | `initial` で初期化した `Mutex[T]` |
 | `await Semaphore.new(n)` | 最大 `n` 個のタスクを通すセマフォ。1〜1024を指定 |
-| `await Atomic.new(n)` | 共有できる `Int` のカウンター |
+| `await Atomic.new(n)` | `Int`、`Bool`、`F64` のいずれかの共有値 |
+| `await Atomic.store(counter, value)` | 新しい値を格納し、`Unit` を返す |
 | `await Atomic.load(counter)` | 現在値 |
-| `await Atomic.fetch_add(counter, delta)` | 加算前の値。オーバーフロー時は変更せず `Err` |
+| `await Atomic.fetch_add(counter, delta)` | `Int` 専用。加算前の値。オーバーフロー時は変更せず `Err` |
 | `await Atomic.compare_exchange(counter, old, next)` | 現在値が `old` で、`next` に変更できたら `true` |
+
+## 値をロックして更新する
+
+`Mutex.new(initial)` で作ったロックに対し、`Mutex.with(m, update)` は現在値を純粋な関数 `update` に渡します。関数は `(次の値, 呼び出し元に返す値)` を返します。たとえば合計を増やしながら、増やす前の値を取得できます。
+
+```shiki
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let total: Mutex[Int] = (await Mutex.new(10))?
+  let add = 3
+  println(await Mutex.with(total, fn(n: Int) { (n + add, n) }))
+  println(await Mutex.with(total, fn(n: Int) { (n, n) }))
+  let ready = (await Atomic.new(false))?
+  println(await Atomic.compare_exchange(ready, false, true))
+  let scale: Atomic[F64] = (await Atomic.new(1.0))?
+  (await Atomic.store(scale, 1.25))?
+  println(await Atomic.load(scale))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+Ok(10)
+Ok(13)
+Ok(true)
+Ok(1.25)
+```
+
+`update` の型が `fn(T) -> (T, R)` のとき、`await Mutex.with(m, update)` は `Result[R, String]` です。保護する値は再利用可能な `Send` 型で、チャネル1件と同じサイズ制限があります。更新関数が途中で中止されたときは元の値を保ちます。`Task.join` や `Task.select` の直下で使うときは、名前付き関数またはクロージャーを直接渡します。クロージャーが取り込む値もタスク間で共有できる必要があります。
+
+`Atomic` は `Atomic[Int]` の略です。各アトミック操作は逐次一貫性を持ちます。`Atomic[F64]` の比較交換はビット列が一致したときだけ成功するため、`0.0` と `-0.0` を区別します。
 
 ## ローカルで1件だけ HTTP に応答する
 

@@ -16,6 +16,7 @@ pub enum Ty {
     Projection(String, String, String),
     Numeric(Numeric),
     Resource(&'static str),
+    Shared(&'static str, Box<Ty>),
     Unit,
     Never,
     Int,
@@ -52,6 +53,7 @@ impl fmt::Display for Ty {
             }
             Self::Numeric(n) => n.fmt(f),
             Self::Resource(name) => f.write_str(name),
+            Self::Shared(name, t) => write!(f, "{name}[{t}]"),
             Self::Fixed(w) => write!(f, "{w:?}"),
             Self::Narrow(d) => write!(f, "{d:?}"),
             Self::Param(n) => f.write_str(&display_name(n)),
@@ -170,6 +172,7 @@ impl Ty {
             Self::Map(k, v) => Self::Map(Box::new(sub(k)), Box::new(sub(v))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
             Self::Array(t) => Self::Array(Box::new(sub(t))),
+            Self::Shared(name, t) => Self::Shared(name, Box::new(sub(t))),
             Self::Iterator(t) => Self::Iterator(Box::new(sub(t))),
             Self::Option(t) => Self::Option(Box::new(sub(t))),
             Self::Result(t, e) => Self::Result(Box::new(sub(t)), Box::new(sub(e))),
@@ -185,7 +188,11 @@ impl Ty {
         match self {
             Self::Shape(_, args) | Self::Named(_, args) => args.iter().any(|t| t.any_var(pred)),
             Self::Var(i) => pred(*i),
-            Self::Set(t) | Self::Option(t) | Self::Array(t) | Self::Iterator(t) => t.any_var(pred),
+            Self::Set(t)
+            | Self::Option(t)
+            | Self::Array(t)
+            | Self::Iterator(t)
+            | Self::Shared(_, t) => t.any_var(pred),
             Self::Function(p, r, _) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
             Self::Result(t, e) | Self::Map(t, e) => t.any_var(pred) || e.any_var(pred),
             _ => false,
@@ -247,6 +254,7 @@ impl Inference {
             | (Ty::Set(a), Ty::Set(b))
             | (Ty::Array(a), Ty::Array(b))
             | (Ty::Iterator(a), Ty::Iterator(b)) => self.unify(a, b, span),
+            (Ty::Shared(n, a), Ty::Shared(m, b)) if n == m => self.unify(a, b, span),
             (Ty::Named(n, a), Ty::Named(m, b)) if n == m && a.len() == b.len() => {
                 for (x, y) in a.iter().zip(b) {
                     self.unify(x, y, span)?;
@@ -802,6 +810,33 @@ impl<'a> Globals<'a> {
             return resolve(part)?.complex(span);
         }
         if !self.names.contains(name) {
+            // User declarations and type parameters retain precedence.
+            if let Some(kind) = ["Channel", "Mutex", "Atomic"]
+                .into_iter()
+                .find(|s| s == name)
+            {
+                let payload = match args.as_slice() {
+                    [] if kind == "Mutex" => return Ok(Ty::Resource("Mutex")),
+                    [] if kind == "Channel" => Ty::String,
+                    [] => Ty::Int,
+                    [t] => resolve(t)?,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T002",
+                            span,
+                            format!("{kind} expects one value type"),
+                        ));
+                    }
+                };
+                if kind == "Atomic" && !matches!(payload, Ty::Int | Ty::Bool | Ty::F64) {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        "Atomic requires Int, Bool or F64",
+                    ));
+                }
+                return Ok(Ty::Shared(kind, Box::new(payload)));
+            }
             if args.is_empty() {
                 // User declarations and type parameters retain precedence.
                 if let Some(record) = [PROCESS_OUTPUT, FILE_METADATA]
@@ -811,10 +846,7 @@ impl<'a> Globals<'a> {
                     return Ok(Ty::Named(record.into(), vec![]));
                 }
                 if let Some(resource) = [
-                    "Channel",
-                    "Mutex",
                     "Semaphore",
-                    "Atomic",
                     "TcpStream",
                     "TcpChunks",
                     "HttpClient",
@@ -998,7 +1030,7 @@ impl Globals<'_> {
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Projection(..) | Ty::Param(_) => !seen.is_empty(),
-            Ty::Resource(_) | Ty::Iterator(_) | Ty::Function(..) => false,
+            Ty::Resource(_) | Ty::Shared(..) | Ty::Iterator(_) | Ty::Function(..) => false,
             Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
             Ty::Named(n, args) => {
