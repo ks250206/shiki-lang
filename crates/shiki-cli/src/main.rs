@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod backend;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
@@ -52,6 +54,8 @@ impl Project {
 }
 
 const HELP: &str = "Usage: shiki <check|run|test> [file.shiki|directory] [--format json]
+       shiki build [file.shiki|directory] [--target wasm|native|mir] [-o FILE]
+       shiki run [file.shiki|directory] [--target interpreter|wasm|native]
        shiki new <directory> [--lib]
        shiki init [directory] [--lib]
        shiki add <alias> --path <directory>
@@ -70,8 +74,17 @@ fn main() -> ExitCode {
     }
     let mut positional = vec![];
     let mut json = false;
+    let (mut target, mut output) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--target" if target.is_none() => {
+                let Some(t) = args.next() else { return usage() };
+                target = Some(t);
+            }
+            "-o" if output.is_none() => {
+                let Some(o) = args.next() else { return usage() };
+                output = Some(o);
+            }
             "--format" if args.next().as_deref() == Some("json") => json = true,
             "--format=json" => json = true,
             "-h" | "--help" => {
@@ -89,6 +102,15 @@ fn main() -> ExitCode {
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),
         }
+    }
+    if target.is_some()
+        && !matches!(
+            positional.first().map(String::as_str),
+            Some("build" | "run")
+        )
+        || output.is_some() && positional.first().is_none_or(|c| c != "build")
+    {
+        return usage();
     }
     #[cfg(not(target_family = "wasm"))]
     if positional == ["lsp"] {
@@ -137,7 +159,7 @@ fn main() -> ExitCode {
             };
         }
     }
-    let [cmd @ ("check" | "run" | "test"), rest @ ..] = args.as_slice() else {
+    let [cmd @ ("check" | "run" | "test" | "build"), rest @ ..] = args.as_slice() else {
         return usage();
     };
     let project = match rest {
@@ -152,7 +174,14 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
-    if let Err(d) = execute(cmd, &project, &mut sources, json) {
+    if let Err(d) = execute(
+        cmd,
+        &project,
+        &mut sources,
+        json,
+        target.as_deref(),
+        output.as_deref(),
+    ) {
         let (path, source) = &sources[d.span.file];
         return report(path, source, d, json);
     }
@@ -204,6 +233,8 @@ fn execute(
     project: &Project,
     sources: &mut Vec<(String, String)>,
     json: bool,
+    target: Option<&str>,
+    output: Option<&str>,
 ) -> Fallible<()> {
     let source = fs::read_to_string(&project.entry)
         .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
@@ -221,6 +252,25 @@ fn execute(
     sources[0].1 = source;
     let program = result?;
     let checked = shiki_interpreter::check(&program)?;
+    if cmd == "build" || target.is_some_and(|t| t != "interpreter") {
+        #[cfg(not(target_family = "wasm"))]
+        return backend::compile(
+            &checked,
+            cmd == "run",
+            target.unwrap_or("wasm"),
+            output,
+            &project.entry,
+        );
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = output;
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "building requires the native CLI",
+            ));
+        }
+    }
     match cmd {
         "run" => checked.run(&mut io::stdout().lock())?,
         "test" => {

@@ -9,29 +9,8 @@ pub use link::{load, load_package};
 pub use lexer::{Kind, Token, lex};
 pub use parser::{parse, parse_file};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Span {
-    pub file: usize,
-    pub start: usize,
-    pub end: usize,
-}
-
-#[derive(Debug)]
-pub struct Diagnostic {
-    pub code: &'static str,
-    pub span: Span,
-    pub message: String,
-}
-impl Diagnostic {
-    pub fn new(code: &'static str, span: Span, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            span,
-            message: message.into(),
-        }
-    }
-}
-pub type Fallible<T> = Result<T, Diagnostic>;
+mod core_types;
+pub use core_types::*;
 
 #[derive(Debug)]
 pub struct Cst {
@@ -178,16 +157,6 @@ pub struct Function {
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub body: Expr,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Literal {
-    Unit,
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    String(String),
-    Char(char),
 }
 
 #[derive(Debug)]

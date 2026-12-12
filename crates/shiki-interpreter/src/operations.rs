@@ -1,0 +1,138 @@
+//! Common operations for the reference evaluator and ahead-of-time runtime.
+use crate::value::{Key, Pipeline, Source, Stage, Value};
+use shiki_syntax::{Diagnostic, Literal, Span};
+use std::rc::Rc;
+
+const UNIT: Value = Value::Lit(Literal::Unit);
+pub(crate) trait Operations: Sized {
+    type Error: From<Diagnostic>;
+    fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
+
+    // Each traversal owns its counters. Stop before pulling another element
+    // as soon as any take stage has consumed its quota, even before a filter.
+    fn traverse(
+        &mut self,
+        pipeline: &Pipeline,
+        span: Span,
+        mut consume: impl FnMut(&mut Self, Value) -> Result<(), Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let mut stages = pipeline.stages.clone();
+        'items: for mut v in pipeline.source.iter() {
+            if stages.iter().any(|s| matches!(s, Stage::Take(0))) {
+                break;
+            }
+            for stage in &mut stages {
+                match stage {
+                    Stage::Map(f) => v = self.apply(f, vec![v], span)?,
+                    Stage::Filter(f) => {
+                        if !self.apply(f, vec![v.clone()], span)?.truth() {
+                            continue 'items;
+                        }
+                    }
+                    Stage::Take(n) => *n -= 1,
+                }
+            }
+            consume(self, v)?;
+        }
+        Ok(())
+    }
+
+    fn builtin(
+        &mut self,
+        base: Value,
+        op: &str,
+        mut args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, Self::Error> {
+        Ok(match (&base, op) {
+            (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
+            (Value::Array(xs, _), "len") => Value::Lit(Literal::Int(xs.len() as i64)),
+            (Value::Array(xs, _), "get") => {
+                let index = usize::try_from(args[0].integer()).ok();
+                if let Some(v) = index.and_then(|i| xs.get(i)) {
+                    Value::variant("Some", vec![v.clone()], span)?
+                } else {
+                    Value::variant("None", vec![], span)?
+                }
+            }
+            (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
+            (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
+            (Value::Map(m, _), "contains_key") => {
+                Value::Lit(Literal::Bool(m.contains_key(&Key::from_value(&args[0]))))
+            }
+            (Value::Map(m, _), "get") => match m.get(&Key::from_value(&args[0])) {
+                Some(v) => Value::variant("Some", vec![v.clone()], span)?,
+                None => Value::variant("None", vec![], span)?,
+            },
+            (Value::Map(..), "insert" | "remove") => {
+                let Value::Map(mut map, _) = base else {
+                    unreachable!()
+                };
+                let key = Key::from_value(&args[0]);
+                if op == "insert" {
+                    Rc::make_mut(&mut map).insert(key, args.pop().unwrap());
+                } else {
+                    Rc::make_mut(&mut map).remove(&key);
+                }
+                let depth = Value::depth(map.values(), span)?;
+                Value::Map(map, depth)
+            }
+            (Value::Set(s), "contains") => {
+                Value::Lit(Literal::Bool(s.contains(&Key::from_value(&args[0]))))
+            }
+            (Value::Set(_), "insert" | "remove") => {
+                let Value::Set(mut set) = base else {
+                    unreachable!()
+                };
+                let key = Key::from_value(&args[0]);
+                if op == "insert" {
+                    Rc::make_mut(&mut set).insert(key);
+                } else {
+                    Rc::make_mut(&mut set).remove(&key);
+                }
+                Value::Set(set)
+            }
+            (Value::Map(m, d), "values") => {
+                Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
+            }
+            (Value::Array(..) | Value::Set(_), "iter") | (Value::Map(..), "keys") => {
+                let (p, d) = base.pipeline();
+                Value::Iterator(p, d)
+            }
+            (Value::Iterator(p, _), "collect") => {
+                let mut output = vec![];
+                self.traverse(p, span, |_, v| {
+                    output.push(v);
+                    Ok(())
+                })?;
+                Value::array(output, span)?
+            }
+            (Value::Iterator(p, _), "fold") => {
+                let f = args.pop().unwrap();
+                let mut acc = args.pop().unwrap();
+                self.traverse(p, span, |vm, v| {
+                    acc = vm.apply(&f, vec![std::mem::replace(&mut acc, UNIT), v], span)?;
+                    Ok(())
+                })?;
+                acc
+            }
+            (Value::Iterator(p, _), _) => {
+                let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
+                let arg = args.pop().unwrap();
+                let stage = match op {
+                    "map" => Stage::Map(arg),
+                    "filter" => Stage::Filter(arg),
+                    "take" => Stage::Take(
+                        usize::try_from(arg.integer())
+                            .map_err(|_| Diagnostic::new("SHK-R007", span, "invalid take count"))?,
+                    ),
+                    _ => unreachable!("checked method"),
+                };
+                let mut next = (**p).clone();
+                next.stages.push(stage);
+                Value::Iterator(Rc::new(next), depth)
+            }
+            _ => unreachable!("checked receiver"),
+        })
+    }
+}

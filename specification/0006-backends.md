@@ -1,0 +1,9 @@
+# 0006 — Compiled execution and ABI 3
+
+v0.3 lowers the checked program, including linked modules, into standalone functions with explicit arguments, captures, branches, loops and early exits. The portable source boundary is generated Rust. Stable rustc lowers this to MIR and LLVM. The native target is the host triple. The Wasm target is wasm32-wasip1. The compiler embeds runtime sources at build time so an installed CLI needs no checkout to compile a program.
+
+Each artifact has an internal tagged value ABI. Functions receive owned values and a call depth. Immutable arrays, maps, sets, tagged values, closures and lazy pipelines share acyclic allocations via reference counting. Updates copy shared buffers as necessary. No raw pointers cross the host interface. Both backends use the reference implementation's primitive operations, collection operations and depth checks. The public Wasm entry is WASI `_start` and `shiki_abi_version() -> u32` returns 3. The runner validates the WebAssembly binary, checks the ABI, and exposes WASI stdio without filesystem preopens or inherited environment. Native programs have ordinary process privileges. Only run trusted programs.
+
+`shiki build` defaults to Wasm. `shiki run` defaults to the interpreter. Explicit unsupported targets yield SHK-B001. Toolchain or runner failures yield SHK-B002. The CLI decodes runtime failures with original file IDs and byte positions. The standalone runtime emits numeric file IDs. A matching Rust toolchain and linker are required. Node 24 validates and runs WASI artifacts.
+
+CI compares the full conformance directory, linked modules, collection and trait examples, and partial output before an overflow trap across all three targets. It checks executable, Wasm and MIR artifacts separately. The MIR dump is for inspection and has no compatibility guarantee.

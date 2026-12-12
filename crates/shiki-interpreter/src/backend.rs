@@ -1,0 +1,380 @@
+//! Lower checked Shiki to structured Rust, then use rustc's MIR and LLVM.
+//! Only compiler-generated identifiers and escaped literal tokens enter the output.
+use crate::{Checked, types::tag};
+use shiki_syntax::*;
+use std::{collections::HashSet, fmt::Write};
+
+fn local(n: &str) -> String {
+    let mut s = String::from("v");
+    for b in n.bytes() {
+        write!(s, "{b:02x}").unwrap();
+    }
+    s
+}
+fn lit(l: &Literal) -> String {
+    let value = match l {
+        Literal::Unit => "Unit".to_string(),
+        Literal::Int(i) => format!("Int({i})"),
+        Literal::Bool(b) => format!("Bool({b})"),
+        Literal::Float(f) => format!("Float(f64::from_bits({}))", f.to_bits()),
+        Literal::String(s) => format!("String({s:?}.into())"),
+        Literal::Char(c) => format!("Char({c:?})"),
+    };
+    format!("V::Lit(Literal::{value})")
+}
+struct Lower<'a> {
+    checked: &'a Checked<'a>,
+    locals: HashSet<String>,
+}
+
+impl Checked<'_> {
+    /// Produce a standalone compilation unit with the versioned runtime ABI.
+    pub fn lower(&self) -> Fallible<String> {
+        let main = self
+            .globals
+            .functions
+            .get("main")
+            .or_else(|| self.globals.functions.get("@::main"))
+            .ok_or_else(|| Diagnostic::new("SHK-N001", Span::default(), "missing main function"))?;
+        if !main.params.is_empty() {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                main.function.name.span,
+                "main must take no arguments",
+            ));
+        }
+        let mut out = String::from(
+            "#![allow(unused,unreachable_code,unused_parens)]\nextern crate self as shiki_syntax;\n",
+        );
+        out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
+        for (name, body) in [
+            ("value", include_str!("value.rs")),
+            ("operations", include_str!("operations.rs")),
+        ] {
+            writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
+        }
+        out.push_str(include_str!("compiled.rs.in"));
+        let mut funcs = String::new();
+        let mut methods = String::new();
+        let mut owners = String::new();
+        let mut lower = Lower {
+            checked: self,
+            locals: HashSet::new(),
+        };
+        for (i, f) in self.program.functions.iter().enumerate() {
+            writeln!(funcs, "{:?}=>f{i}(a,d),", f.name.text).unwrap();
+            lower.function(&mut out, &format!("f{i}"), f);
+        }
+        for e in &self.program.enums {
+            for (v, _) in &e.variants {
+                writeln!(owners, "{:?}=>{:?},", v.text, e.name.text).unwrap();
+            }
+        }
+        for (i, imp) in self.program.impls.iter().enumerate() {
+            for (j, f) in imp.methods.iter().enumerate() {
+                let id = format!("m{i}_{j}");
+                writeln!(
+                    methods,
+                    "({:?},{:?})=>{{a.insert(0,v);return {id}(a,d+1)}},",
+                    imp.target.text, f.name.text
+                )
+                .unwrap();
+                lower.function(&mut out, &id, f);
+            }
+        }
+        writeln!(out,r#"
+fn dispatch(n:&str,a:Vec<V>,d:usize)->V{{match n{{ {funcs} _=>unreachable!() }} }}
+fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->V{{
+ let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},_=>"" }};
+ match (owner,n){{ {methods} _=>finish(Engine(d).builtin(v,n,a,s)) }}
+}}
+#[unsafe(no_mangle)] pub extern "C" fn shiki_abi_version()->u32{{3}}
+fn main(){{dispatch({:?},vec![],0);}}"#,main.function.name.text).unwrap();
+        Ok(out)
+    }
+}
+impl Lower<'_> {
+    fn bind(&mut self, n: &Name) -> String {
+        if n.text != "_" {
+            self.locals.insert(n.text.clone());
+        }
+        local(&n.text)
+    }
+    fn params(&mut self, params: &[(Name, Type)]) -> String {
+        let mut s = String::new();
+        for (i, (n, _)) in params.iter().enumerate() {
+            writeln!(s, "let {}=args[{i}].clone();", self.bind(n)).unwrap();
+        }
+        s
+    }
+    fn function(&mut self, out: &mut String, id: &str, f: &Function) {
+        self.locals.clear();
+        writeln!(
+            out,
+            "fn {id}(args:Vec<V>,d:usize)->V{{enter(d,{:?});{}",
+            f.name.span,
+            self.params(&f.params)
+        )
+        .unwrap();
+        for e in &f.requires {
+            self.contract(out, e, "precondition")
+        }
+        writeln!(
+            out,
+            "let answer=finish((|| ->Result<V,Flow>{{ Ok({}) }})());",
+            self.expr(&f.body)
+        )
+        .unwrap();
+        self.locals.insert("result".into());
+        writeln!(out, "let {}=answer.clone();", local("result")).unwrap();
+        for e in &f.ensures {
+            self.contract(out, e, "postcondition")
+        }
+        writeln!(out, "answer}}").unwrap();
+    }
+    fn contract(&mut self, out: &mut String, e: &Expr, kind: &str) {
+        writeln!(
+            out,
+            "guard(finish((||->Result<V,Flow>{{Ok({})}})()),\"SHK-R004\",\"{kind} failed\",{:?});",
+            self.expr(e),
+            e.span
+        )
+        .unwrap()
+    }
+    fn args(&mut self, args: &[Expr]) -> String {
+        format!(
+            "vec![{}]",
+            args.iter()
+                .map(|a| self.expr(a))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+    fn opt(&mut self, e: Option<&Expr>) -> String {
+        e.map_or_else(|| "UNIT".into(), |e| self.expr(e))
+    }
+    fn pattern(&mut self, p: &Pattern, v: &str, bindings: &mut String) -> String {
+        match &p.kind {
+            PatKind::Wild => "true".into(),
+            PatKind::Bind(n) => {
+                writeln!(bindings, "let {}=(*{v}).clone();", self.bind(n)).unwrap();
+                "true".into()
+            }
+            PatKind::Lit(l) => format!("*{v}=={}", lit(l)),
+            PatKind::Variant(n, ps) => {
+                let mut check = format!("variant({v},{:?})", tag(&n.text));
+                for (i, sub) in ps.iter().enumerate() {
+                    let cond = self.pattern(sub, &format!("part({v},{i})"), bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                check
+            }
+        }
+    }
+    fn stmt(&mut self, s: &Statement) -> String {
+        match s {
+            Statement::Let { name, value, .. } => {
+                let rhs = self.expr(value);
+                format!("let mut {}={rhs};", self.bind(name))
+            }
+            Statement::Discard(e) => format!("let _={};", self.expr(e)),
+            Statement::Assert(e) => format!(
+                "guard({},\"SHK-R003\",\"assertion failed\",{:?});",
+                self.expr(e),
+                e.span
+            ),
+            Statement::Assign(n, index, op, rhs) => {
+                let id = local(&n.text);
+                let mut body = String::from("{");
+                if let Some(i) = index {
+                    write!(
+                        body,
+                        "let idx=({}).integer();let old=must({id}.at(idx,{:?})).clone();",
+                        self.expr(i),
+                        i.span
+                    )
+                    .unwrap();
+                } else {
+                    write!(body, "let old={id}.clone();").unwrap();
+                }
+                write!(body, "let rhs={};", self.expr(rhs)).unwrap();
+                if op != "=" {
+                    write!(
+                        body,
+                        "let rhs=must(old.binary({:?},rhs,{:?}));",
+                        &op[..1],
+                        n.span
+                    )
+                    .unwrap();
+                }
+                if let Some(i) = index {
+                    write!(body, "update(&mut {id},idx,rhs,{:?});", i.span).unwrap();
+                } else {
+                    write!(body, "{id}=rhs;").unwrap();
+                }
+                body.push('}');
+                body
+            }
+        }
+    }
+    fn expr(&mut self, e: &Expr) -> String {
+        stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.expression(e))
+    }
+    fn expression(&mut self, e: &Expr) -> String {
+        use ExprKind::*;
+        let s = e.span;
+        match &e.kind {
+            Lit(l) => lit(l),
+            Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
+            Var(n) => match n.text.as_str() {
+                "Int.MIN" | "I64.MIN" => lit(&Literal::Int(i64::MIN)),
+                "Int.MAX" | "I64.MAX" => lit(&Literal::Int(i64::MAX)),
+                id if self.checked.globals.functions.contains_key(id) => {
+                    format!("V::NamedFn({id:?}.into())")
+                }
+                id => format!("must(V::variant({:?},vec![],{s:?}))", tag(id)),
+            },
+            Call(n, a) => {
+                let args = self.args(a);
+                let id = n.text.as_str();
+                match id {
+                    _ if self.locals.contains(id) => format!(
+                        "finish(Engine(d).apply(&{}.clone(),{args},{s:?}))",
+                        local(id)
+                    ),
+                    "print" | "println" => format!("echo({args},{},{s:?})", id == "println"),
+                    "Map.new" => "V::Map(Default::default(),1)".into(),
+                    "Set.new" => "V::Set(Default::default())".into(),
+                    _ if self.checked.globals.functions.contains_key(id) => {
+                        format!("dispatch({id:?},{args},d+1)")
+                    }
+                    _ => format!("must(V::variant({:?},{args},{s:?}))", tag(id)),
+                }
+            }
+            Apply(f, a) => format!(
+                "finish(Engine(d).apply(&({}),{},{s:?}))",
+                self.expr(f),
+                self.args(a)
+            ),
+            Closure(c) => {
+                let saved = std::mem::take(&mut self.locals);
+                let mut captures = String::new();
+                let mut reads = String::new();
+                let mut names: Vec<_> = self
+                    .checked
+                    .captures
+                    .get(&s)
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                names.sort();
+                for n in names {
+                    self.locals.insert(n.clone());
+                    let id = local(n);
+                    write!(captures, "({n:?}.into(),{id}.clone()),").unwrap();
+                    write!(reads, "let {id}=cap[{n:?}].clone();").unwrap();
+                }
+                let params = self.params(&c.params);
+                let body = self.expr(&c.body);
+                self.locals = saved;
+                format!(
+                    "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}}),{s:?})"
+                )
+            }
+            Array(items) => format!("must(V::array({},{s:?}))", self.args(items)),
+            Index(a, i) => format!(
+                "must(({}).at(({}).integer(),{:?})).clone()",
+                self.expr(a),
+                self.expr(i),
+                i.span
+            ),
+            Method(v, n, a) => format!(
+                "method({},{:?},{},d,{s:?})",
+                self.expr(v),
+                n.text,
+                self.args(a)
+            ),
+            Struct(n, fields) => {
+                let fs = fields
+                    .iter()
+                    .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("must(V::record({:?},[{fs}].into(),{s:?}))", n.text)
+            }
+            Field(v, n) => format!("field({},{:?})", self.expr(v), n.text),
+            Unary(op, x) => format!("must(({}).unary({op:?},{s:?}))", self.expr(x)),
+            Binary(op, l, r) if op == "&&" || op == "||" => format!(
+                "V::Lit(Literal::Bool(({}).truth(){op}({}).truth()))",
+                self.expr(l),
+                self.expr(r)
+            ),
+            Binary(op, l, r) => format!(
+                "must(({}).binary({op:?},{},{s:?}))",
+                self.expr(l),
+                self.expr(r)
+            ),
+            Block(stmts, tail) => {
+                let saved = self.locals.clone();
+                let mut code = String::from("{\n");
+                for st in stmts {
+                    writeln!(code, "{}", self.stmt(st)).unwrap();
+                }
+                write!(code, "{}}}", self.opt(tail.as_deref())).unwrap();
+                self.locals = saved;
+                code
+            }
+            If(c, y, n) => format!(
+                "if ({}).truth(){{{}}}else{{{}}}",
+                self.expr(c),
+                self.expr(y),
+                self.opt(n.as_deref())
+            ),
+            While(c, b) => format!(
+                "{{while ({}).truth(){{let _={};}} UNIT}}",
+                self.expr(c),
+                self.expr(b)
+            ),
+            For(p, items, b) => {
+                let items = self.expr(items);
+                let saved = self.locals.clone();
+                let mut bind = String::new();
+                self.pattern(p, "&item", &mut bind);
+                let body = self.expr(b);
+                self.locals = saved;
+                format!(
+                    "{{let (p,_)=({items}).pipeline();Engine(d).traverse(&p,{s:?},|_,item|{{{bind}let _={body};Ok(())}})?;UNIT}}"
+                )
+            }
+            Match(v, arms) => {
+                let mut body = format!("'choice:{{let item={};", self.expr(v));
+                for arm in arms {
+                    let saved = self.locals.clone();
+                    let mut bind = String::new();
+                    let check = self.pattern(&arm.pattern, "&item", &mut bind);
+                    let guard = arm
+                        .guard
+                        .as_ref()
+                        .map_or_else(|| "true".into(), |g| format!("({}).truth()", self.expr(g)));
+                    write!(
+                        body,
+                        "if {check}{{{bind}if {guard}{{break 'choice {};}}}}",
+                        self.expr(&arm.body)
+                    )
+                    .unwrap();
+                    self.locals = saved;
+                }
+                body.push_str("unreachable!()}");
+                body
+            }
+            Try(x) => format!(
+                "{{let tmp={};if variant(&tmp,\"Err\")||variant(&tmp,\"None\"){{return Err(Flow::Return(tmp))}}part(&tmp,0).clone()}}",
+                self.expr(x)
+            ),
+            Return(x) => format!(
+                "{{return Err(Flow::Return({}));UNIT}}",
+                self.opt(x.as_deref())
+            ),
+        }
+    }
+}

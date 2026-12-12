@@ -580,6 +580,8 @@ shiki-lang/
 
 ### 10.2 ターゲット
 
+v0.3 開発版は、型検査済みの関数から Rust を生成し、rustc の MIR と LLVM を介してホスト向け実行ファイルと WASI Preview 1 の Wasm を出力する。`shiki build --target mir` で実行 IR を確認できる。[ADR 0006](specification/0006-backends.md) に ABI、メモリ管理、実行条件を記す。
+
 | ターゲット | 対象・制限 |
 | --- | --- |
 | Wasm Core | ブラウザ/サーバー/プラグイン/組込。host imports と capability |
@@ -647,7 +649,7 @@ AI が証明候補を生成しても proof kernel/solver で検査。エージ�
 
 ### 11.3 Notebook / Playground
 
-v0.2 開発版では [Starlight ガイドの Playground](docs/src/content/docs/playground.mdx) でブラウザ内の整形・検査・実行を提供する。Rust 製 CLI を Wasm にコンパイルし、入力された Shiki プログラムをインタプリタで評価する。Shiki からの Wasm コード生成は後続の課題とする。
+v0.2 開発版では [Starlight ガイドの Playground](docs/src/content/docs/playground.mdx) でブラウザ内の整形・検査・実行を提供する。Rust 製 CLI を Wasm にコンパイルし、入力された Shiki プログラムをインタプリタで評価する。v0.3 の Wasm コード生成はネイティブ CLI から利用できる。
 
 marimo 風リアクティブ notebook と Lean InfoView 風の proof panel。セルは宣言・式・markdown・可視化を表現し、静的に read/write symbol dependency DAG を構築。セルの変更で依存するセルのみ invalidate/recompute。循環依存・重複定義は診断。純粋なセルは入力・コード・環境 fingerprint によるキャッシュを許容。Effect のあるセルは自動再実行を既定禁止し、明示実行・承認・キャンセル、トランザクションや idempotency の情報を表示。出力に型・単位・shape・証明状態・反例を付与。Notebook は plain-text diff 可能なソース＋セル metadata（具体フォーマット TBD）を canonical とし、計算結果は別キャッシュ。秘密情報を保存しない。Notebook と通常プロジェクトの間で関数・型を共有。
 
