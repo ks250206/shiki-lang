@@ -147,8 +147,13 @@ impl Item {
                 Value::Array(crate::array::Buffer::Packed(xs), _) => {
                     xs.data.len().saturating_mul(9)
                 }
-                Value::Array(crate::array::Buffer::Values(items), _)
-                | Value::Variant(_, items, _) => {
+                Value::Array(crate::array::Buffer::Values(items), _) => {
+                    if items.len() <= LIMIT {
+                        pending.extend(items.iter().map(|value| (value, depth + 1)));
+                    }
+                    items.len()
+                }
+                Value::Variant(_, items, _) => {
                     if items.len() <= LIMIT {
                         pending.extend(items.iter().map(|value| (value, depth + 1)));
                     }

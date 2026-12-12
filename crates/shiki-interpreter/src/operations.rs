@@ -516,10 +516,14 @@ pub(crate) trait Operations: Sized {
                 }
                 Value::Lit(Literal::String(out))
             }
-            (Value::Array(xs, _), "push") => {
-                let mut items = xs.to_vec();
-                items.push(args.pop().unwrap());
-                Value::array(items, span)?
+            (Value::Array(xs, d), "push") => {
+                // Copy the storage once (it is shared with the receiver) and
+                // append, without re-deriving the depth or the element kind.
+                let item = args.pop().unwrap();
+                let depth = (*d).max(Value::depth(std::iter::once(&item), span)?);
+                let mut ys = xs.clone();
+                ys.push(item);
+                Value::Array(ys, depth)
             }
             (Value::Array(xs, _), "slice") => {
                 let index = |n: usize| usize::try_from(args[n].integer()).ok();
@@ -582,11 +586,13 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "reverse") => {
                 Value::array(xs.iter().rev().cloned().collect(), span)?
             }
-            (Value::Array(xs, _), "concat" | "extend") => {
-                let Value::Array(ys, _) = &args[0] else {
+            (Value::Array(xs, d), "concat" | "extend") => {
+                let Value::Array(ys, e) = &args[0] else {
                     unreachable!()
                 };
-                Value::array(xs.iter().chain(ys.iter()).cloned().collect(), span)?
+                let mut out = xs.clone();
+                out.extend(ys);
+                Value::Array(out, (*d).max(*e))
             }
             (Value::Array(xs, _), "windows" | "chunks") => {
                 let width =

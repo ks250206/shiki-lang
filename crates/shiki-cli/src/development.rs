@@ -158,6 +158,9 @@ fn explain(code: &str) -> Option<&'static str> {
         }
         "SHK-B001" => "Check supported features for the selected target.",
         "SHK-B002" => "Check the required compiler, runtime and linker.",
+        "SHK-B004" => {
+            "The noted construct keeps native code on the full runtime. Scalars, flat arrays, tuples, ranges and simple formats stay on the direct path."
+        }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",
@@ -362,7 +365,7 @@ fn bench(checked: &Checked<'_>, o: &Options) -> Fallible<bool> {
 
 // Keep the workload available in an installed CLI without requiring a
 // particular checkout or granting the program file system access.
-const ARRAYS: [(&str, &str); 4] = [
+const ARRAYS: [(&str, &str); 5] = [
     (
         "poisson",
         include_str!("../../../benchmarks/arrays/poisson.shiki"),
@@ -379,6 +382,7 @@ const ARRAYS: [(&str, &str); 4] = [
         "dijkstra",
         include_str!("../../../benchmarks/arrays/dijkstra.shiki"),
     ),
+    ("md", include_str!("../../../benchmarks/arrays/md.shiki")),
 ];
 
 fn bench_arrays(o: &Options) -> ExitCode {
