@@ -297,7 +297,7 @@ fn main() {
   let eig1 = linalg.jacobi_eigen(linalg.from_rows([[7.5]]).unwrap(), 10, 1e-12).unwrap()
   assert eig1.values == [7.5]
 
-  // std.dsp: FFT convolution (>= 32) matches naive convolution, sliding median_filter matches direct.
+  // std.dsp: flat direct convolution (>= 32) matches naive convolution, sliding median_filter matches direct.
   let mut a: Array[F64] = []
   let mut b: Array[F64] = []
   for i in 0..<40 {
@@ -442,4 +442,138 @@ fn main() {
         "unexpected runtime features: {:?}",
         checked.runtime_features()
     );
+}
+
+#[test]
+fn opus_review_regression_edge_cases() {
+    verify(
+        r#"
+import std.numeric
+import std.dsp
+import std.geometry
+import std.linalg
+import std.ml
+import std.data
+import std.optimize
+import std.otp
+
+fn exp_decay(x: F64, p: Array[F64]) -> F64 {
+  p[0] * (-x / p[1]).exp()
+}
+
+fn main() {
+  // 1. Badly-scaled nonlinear curve_fit (A = 2e6, tau = 1.5e-3).
+  let xs = [0.0, 0.0005, 0.001, 0.0015, 0.002, 0.003, 0.004, 0.005]
+  let ys = xs.iter().map(fn(x: F64) { exp_decay(x, [2000000.0, 0.0015]) }).collect()
+  let fit = numeric.curve_fit(exp_decay, xs, ys, [1500000.0, 0.002]).unwrap()
+  assert (fit.params[0] - 2000000.0).abs() < 1e-3
+  assert (fit.params[1] - 0.0015).abs() < 1e-10
+  assert fit.covariance[0][0].is_finite() && fit.covariance[1][1].is_finite()
+
+  // 2. dsp.convolve exact integers (len >= 32), high dynamic range, and 0.0 * Inf = NaN.
+  let mut ones: Array[F64] = []
+  for i in 0..<40 { ones = ones.push(1.0) }
+  let c_int = dsp.convolve(ones, ones).unwrap()
+  assert c_int.len() == 79
+  assert c_int[0] == 1.0 && c_int[39] == 40.0 && c_int[78] == 1.0
+
+  let mut hdr_a: Array[F64] = []
+  let mut hdr_b: Array[F64] = []
+  for i in 0..<40 {
+    hdr_a = hdr_a.push(if i == 0 { 1.0e12 } else if i == 39 { 1.0e-3 } else { 0.0 })
+    hdr_b = hdr_b.push(if i == 0 { 1.0 } else { 0.0 })
+  }
+  let c_hdr = dsp.convolve(hdr_a, hdr_b).unwrap()
+  assert c_hdr[0] == 1.0e12
+  assert c_hdr[39] == 1.0e-3
+
+  let inf = 1.0 / 0.0
+  let c_nan = dsp.convolve([0.0], [inf]).unwrap()
+  assert c_nan[0] != c_nan[0]
+
+  // 3. geometry.convex_hull with -0.0 and +0.0 coordinates.
+  let hull = geometry.convex_hull([
+    geometry.vec2(0.0, 0.0),
+    geometry.vec2(-0.0, 1.0),
+    geometry.vec2(1.0, 0.0),
+    geometry.vec2(1.0, 1.0),
+    geometry.vec2(0.5, 0.5),
+    geometry.vec2(0.0, 1.0),
+  ])
+  assert hull.len() == 4
+  let mut has_origin = false
+  for p in hull {
+    if p.x == 0.0 && p.y == 0.0 { has_origin = true }
+  }
+  assert has_origin
+
+  // 4. linalg.matmul IEEE 0.0 * Inf = NaN and exact linalg.solve / ml.fit_linear_qr parity.
+  let a_inf = linalg.from_rows([[0.0, 1.0]]).unwrap()
+  let b_inf = linalg.from_rows([[inf], [2.0]]).unwrap()
+  let p_inf = a_inf.matmul(b_inf).unwrap().get(0, 0).unwrap()
+  assert p_inf != p_inf
+
+  let m2 = linalg.from_rows([[2.0, 1.0], [1.0, 3.0]]).unwrap()
+  let s2 = linalg.solve(m2, [1.0, 2.0]).unwrap()
+  assert s2 == [0.2, 0.6]
+
+  let qr_m = ml.fit_linear_qr([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], [2.0, 3.0, 5.0]).unwrap()
+  assert (ml.predict_linear(qr_m, [1.0, 0.0]).unwrap() - 2.0).abs() < 1e-12
+  assert (ml.predict_linear(qr_m, [0.0, 1.0]).unwrap() - 3.0).abs() < 1e-12
+  assert ml.predict_linear(qr_m, [0.0, 0.0]).unwrap().abs() < 1e-12
+
+  // 5. data.sort_by float -0.0 / +0.0 tie stability and CSV -0 preservation.
+  let df_zero = data.frame([
+    data.Floats(data.series("k", [0.0, -0.0, 0.0])),
+    data.Strings(data.series("tag", ["first", "second", "third"])),
+  ]).unwrap()
+  let sorted_z = data.sort_by(df_zero, "k", false).unwrap()
+  assert data.strings(sorted_z, "tag").unwrap().values == [Some("first"), Some("second"), Some("third")]
+
+  let csv_df = data.read_csv("v\n-0\n1.5\n").unwrap()
+  let v0 = data.floats(csv_df, "v").unwrap().values[0].unwrap()
+  assert v0 == 0.0 && (1.0 / v0) < 0.0
+
+  // 6. optimize.simplex exact objective.
+  let sol = optimize.simplex([-3.0, -2.0], [[1.0, 1.0], [2.0, 1.0]], [4.0, 5.0]).unwrap()
+  assert sol.objective == -9.0
+
+  // 7. otp.from_base32 reports invalid character before length error on non-ASCII.
+  match otp.from_base32("あ") {
+    Err(msg) => { assert msg.contains("invalid Base32 character") },
+    Ok(_) => { assert false },
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn deep_recursion_succeeds_on_small_stack_thread() {
+    let program = load(
+        r#"
+fn sum_down(n: Int) -> Int {
+  if n <= 0 { 0 } else { n + sum_down(n - 1) }
+}
+fn main() {
+  assert sum_down(200) == 20100
+}
+"#,
+        |_, _| Err(ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    let checked = check(&program).unwrap();
+    std::thread::scope(|s| {
+        let handle = std::thread::Builder::new()
+            .name("small-stack-shiki".into())
+            .stack_size(128 * 1024)
+            .spawn_scoped(s, || {
+                let mut output = vec![];
+                let policy: Policy = serde_json::from_value(json!({})).unwrap();
+                checked.run_with(&mut output, &policy).unwrap();
+                assert_eq!(String::from_utf8(output).unwrap(), "");
+            })
+            .unwrap();
+        handle.join().unwrap();
+    });
 }

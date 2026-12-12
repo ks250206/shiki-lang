@@ -526,8 +526,8 @@ pub fn classify(model: Classifier, row: Array[F64]) -> Result[Int, String] {
   Ok(best)
 }
 
-// Householder QR on the standardized dynamic design, including intercept,
-// delegated to the native column-pivoted QR least-squares solver.
+// Householder QR on the standardized dynamic design, including intercept.
+// Apply every reflector to the target as well. Never form X^T X.
 pub fn fit_linear_qr(rows: Array[Array[F64]], y: Array[F64]) -> Result[Regressor, String] {
   if rows.len() != y.len() {
     return Err("sample count mismatch")
@@ -544,16 +544,52 @@ pub fn fit_linear_qr(rows: Array[Array[F64]], y: Array[F64]) -> Result[Regressor
     }
   }
   let x = design(rows, scales)?
+  // Column-major layout a[col * n + row] with plain loops for numeric VM execution.
   let mut a: Array[F64] = []
-  for i in 0..<n {
-    let row = x[i]
-    for j in 0..<d { a = a.push(row[j]) }
+  for j in 0..<d {
+    for i in 0..<n { a = a.push(x[i][j]) }
   }
-  let w = Linear.least_squares([n, d], a, [n], y).map_err(fn(e: String) {
-    if e == "rank-deficient linear system" { "rank deficient design" } else { e }
-  })?
-  for wi in w {
-    if !wi.is_finite() {
+  let mut rhs = y
+  let mut reflection = y
+  let rank_tol = 2.220446049250313e-16 * n.to_f64() * n.to_f64().sqrt()
+  for k in 0..<d {
+    let kbase = k * n
+    let mut norm = 0.0
+    for i in k..<n {
+      let v = a[kbase + i]
+      norm += v * v
+    }
+    norm = norm.sqrt()
+    if !norm.is_finite() || norm <= rank_tol {
+      return Err("rank deficient design")
+    }
+    let akk = a[kbase + k]
+    let sign = if akk >= 0.0 { 1.0 } else { -1.0 }
+    let first = akk + sign * norm
+    let beta = sign * first / norm
+    reflection[k] = 1.0
+    for i in (k + 1)..<n { reflection[i] = a[kbase + i] / first }
+    for j in (k + 1)..<d {
+      let jbase = j * n
+      let mut dot = 0.0
+      for i in k..<n { dot += a[jbase + i] * reflection[i] }
+      let factor = beta * dot
+      for i in k..<n { a[jbase + i] -= factor * reflection[i] }
+    }
+    let mut rdot = 0.0
+    for i in k..<n { rdot += rhs[i] * reflection[i] }
+    let rfactor = beta * rdot
+    for i in k..<n { rhs[i] -= rfactor * reflection[i] }
+    a[kbase + k] = -sign * norm
+  }
+  let mut w: Array[F64] = []
+  for _ in 0..<d { w = w.push(0.0) }
+  for k in 0..<d {
+    let i = d - k - 1
+    let mut v = rhs[i]
+    for j in (i + 1)..<d { v -= a[j * n + i] * w[j] }
+    w[i] = v / a[i * n + i]
+    if !w[i].is_finite() {
       return Err("non-finite QR solution")
     }
   }

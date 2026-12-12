@@ -160,7 +160,7 @@ fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Col
                 if n > 9007199254740992 || n < -9007199254740992 {
                   floats = false
                 } else {
-                  float_vals = float_vals.push(Some(n.to_f64()))
+                  float_vals = float_vals.push(Some(if n == 0 && text.starts_with("-") { -0.0 } else { n.to_f64() }))
                 }
               }
             },
@@ -471,7 +471,7 @@ fn sorted_floats(s: Series[F64], descending: Bool) -> Array[Int] {
     if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
   }
   if descending { present = present.reverse() }
-  present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0.0) })
+  present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0.0) + 0.0 })
   if descending { present = present.reverse() }
   present.concat(nulls)
 }

@@ -251,7 +251,7 @@ pub fn segments_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Bool {
 pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
   let n = points.len()
   if n <= 1 { return points }
-  let sorted = points.sort_by_key(fn(p: Vec2) { p.y }).sort_by_key(fn(p: Vec2) { p.x })
+  let sorted = points.sort_by_key(fn(p: Vec2) { p.y + 0.0 }).sort_by_key(fn(p: Vec2) { p.x + 0.0 })
   let mut lower: Array[Vec2] = []
   let mut lk = 0
   for p in sorted {

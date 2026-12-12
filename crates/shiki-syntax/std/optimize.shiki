@@ -493,8 +493,8 @@ pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Resu
     }
     if leave < 0 { return Err("linear program is unbounded") }
     let pbase = leave * cols
-    let inv_pivot = 1.0 / tab[pbase + enter]
-    for j in 0..<cols { tab[pbase + j] *= inv_pivot }
+    let pivot = tab[pbase + enter]
+    for j in 0..<cols { tab[pbase + j] = tab[pbase + j] / pivot }
     for i in 0..=m {
       if i != leave {
         let rbase = i * cols

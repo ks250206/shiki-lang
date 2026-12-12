@@ -418,9 +418,62 @@ pub fn curve_fit(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64]
   curve_fit_with(model, x, y, initial, fit_options(initial.len()))
 }
 
-// Solve a flat row-major n x n linear system a*z = b via the native dense solver.
+// Solve a flat row-major n x n linear system a*z = b by Gaussian elimination
+// with partial pivoting. Preserves exact badly-scaled parameter behavior.
 fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
-  Linear.solve([n, n], a, [n], b).map_err(fn(_e: String) { "singular normal matrix" })
+  let mut m = a
+  let mut v = b
+  for col in 0..<n {
+    let mut pivot = col
+    let mut max_abs = m[col * n + col].abs()
+    for r in (col + 1)..<n {
+      let cand = m[r * n + col].abs()
+      if cand > max_abs {
+        max_abs = cand
+        pivot = r
+      }
+    }
+    let piv_val = m[pivot * n + col]
+    if piv_val == 0.0 || !piv_val.is_finite() {
+      return Err("singular normal matrix")
+    }
+    if pivot != col {
+      let r1 = col * n
+      let r2 = pivot * n
+      for c in col..<n {
+        let tmp = m[r1 + c]
+        m[r1 + c] = m[r2 + c]
+        m[r2 + c] = tmp
+      }
+      let t = v[col]
+      v[col] = v[pivot]
+      v[pivot] = t
+    }
+    let pbase = col * n
+    let diag = m[pbase + col]
+    for r in (col + 1)..<n {
+      let rbase = r * n
+      let f = m[rbase + col] / diag
+      if f != 0.0 {
+        for c in col..<n { m[rbase + c] -= f * m[pbase + c] }
+        v[r] -= f * v[col]
+      }
+    }
+  }
+  let mut z = v
+  for step in 0..<n {
+    let r = n - 1 - step
+    let rbase = r * n
+    let mut s = v[r]
+    for c in (r + 1)..<n { s -= m[rbase + c] * z[c] }
+    z[r] = s / m[rbase + r]
+  }
+  for i in 0..<n {
+    if !z[i].is_finite() {
+      return Err("singular normal matrix")
+    }
+  }
+  Ok(z)
 }
 
 fn clip(p: Array[F64], options: FitOptions) -> Array[F64] {
@@ -618,27 +671,35 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
   }
   let dof = (n - k).to_f64()
   let scale = ssr / dof
-  // Invert the k x k normal matrix in one native multi-RHS solve.
-  let mut eye: Array[F64] = []
-  for u in 0..<k {
-    for v in 0..<k { eye = eye.push(if u == v { 1.0 } else { 0.0 }) }
-  }
-  let inv_a = Linear.solve([k, k], last_a, [k, k], eye).map_err(fn(_e: String) {
-    "parameters are not identifiable: singular normal matrix"
-  })?
+  // Columns of the inverse normal matrix give the covariance of free parameters.
   let mut covariance: Array[Array[F64]] = []
   for _ in 0..<count {
     let mut row: Array[F64] = []
     for _ in 0..<count { row = row.push(0.0) }
     covariance = covariance.push(row)
   }
-  for v in 0..<k {
-    let rv = free[v]
-    let mut line = covariance[rv]
-    for u in 0..<k {
-      line[free[u]] = 0.5 * (inv_a[v * k + u] + inv_a[u * k + v]) * scale
+  for u in 0..<k {
+    let mut unit: Array[F64] = []
+    for i in 0..<k { unit = unit.push(if i == u { 1.0 } else { 0.0 }) }
+    let column = solve_flat(k, last_a, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
+    for v in 0..<k {
+      let rv = free[v]
+      let mut line = covariance[rv]
+      line[free[u]] = column[v] * scale
+      covariance[rv] = line
     }
-    covariance[rv] = line
+  }
+  // Rounding in the column solves leaves a tiny asymmetry; average it out.
+  for i in 0..<count {
+    for j in 0..<i {
+      let average = 0.5 * (covariance[i][j] + covariance[j][i])
+      let mut row = covariance[i]
+      row[j] = average
+      covariance[i] = row
+      let mut col = covariance[j]
+      col[i] = average
+      covariance[j] = col
+    }
   }
   let mut errors: Array[F64] = []
   for i in 0..<count { errors = errors.push(covariance[i][i].max(0.0).sqrt()) }

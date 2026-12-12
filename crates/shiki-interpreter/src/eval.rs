@@ -891,7 +891,9 @@ impl Vm<'_> {
         #[cfg(target_family = "wasm")]
         crate::portable::check(expr.span)?;
         self.expr_depth += 1;
-        let res = if (self.expr_depth & 31) == 0 {
+        // Check on first entry (`expr_depth == 1`) and every 8 levels so
+        // small-stack worker threads grow immediately without overflowing.
+        let res = if (self.expr_depth & 7) == 1 {
             stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
         } else {
             self.eval(expr, env)

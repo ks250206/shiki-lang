@@ -116,13 +116,6 @@ pub fn from_base32(text: String) -> Result[Array[Int], String] {
     }
     vals = vals.push(v)
   }
-  let rem = vals.len() % 8
-  if rem == 1 || rem == 3 || rem == 6 {
-    return Err("invalid Base32 encoded length")
-  }
-  if pad_count > 0 && ((vals.len() + pad_count) % 8 != 0) {
-    return Err("invalid Base32 padding length")
-  }
   if has_bad {
     for c in text.chars() {
       if c == ' ' || c == '-' || c == '\t' || c == '\n' || c == '\r' || c == '=' {
@@ -133,6 +126,13 @@ pub fn from_base32(text: String) -> Result[Array[Int], String] {
         return Err("invalid Base32 character: " + c.to_string())
       }
     }
+  }
+  let rem = vals.len() % 8
+  if rem == 1 || rem == 3 || rem == 6 {
+    return Err("invalid Base32 encoded length")
+  }
+  if pad_count > 0 && ((vals.len() + pad_count) % 8 != 0) {
+    return Err("invalid Base32 padding length")
   }
   let mut out: Array[Int] = []
   let mut buf = 0

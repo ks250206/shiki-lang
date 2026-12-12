@@ -155,11 +155,9 @@ impl Matrix {
       let i_q = i * q
       for k in 0..<p {
         let aik = ad[i_p + k]
-        if aik != 0.0 {
-          let k_q = k * q
-          for j in 0..<q {
-            out[i_q + j] += aik * bd[k_q + j]
-          }
+        let k_q = k * q
+        for j in 0..<q {
+          out[i_q + j] += aik * bd[k_q + j]
         }
       }
     }
@@ -290,12 +288,7 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
 }
 
 pub fn solve(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
-  if a.rows != a.cols { return Err("LU requires a square matrix") }
-  let n = a.rows
-  if b.len() != n { return Err("RHS length mismatch") }
-  Linear.solve([n, n], a.data, [n], b).map_err(fn(e: String) {
-    if e == "rank-deficient linear system" { "matrix is singular" } else { e }
-  })
+  lu_solve(lu(a)?, b)
 }
 
 // The determinant of a singular square matrix is 0.0, not an error.
@@ -315,15 +308,38 @@ pub fn det(a: Matrix) -> Result[F64, String] {
 }
 
 pub fn inv(a: Matrix) -> Result[Matrix, String] {
-  if a.rows != a.cols { return Err("LU requires a square matrix") }
+  let f = lu(a)?
   let n = a.rows
-  let mut eye: Array[F64] = []
-  for i in 0..<n {
-    for j in 0..<n { eye = eye.push(if i == j { 1.0 } else { 0.0 }) }
+  let piv = f.pivots
+  let ld = f.l.data
+  let ud = f.u.data
+  let mut data: Array[F64] = []
+  for _ in 0..<(n * n) { data = data.push(0.0) }
+  let mut y: Array[F64] = []
+  let mut x: Array[F64] = []
+  for _ in 0..<n {
+    y = y.push(0.0)
+    x = x.push(0.0)
   }
-  let data = Linear.solve([n, n], a.data, [n, n], eye).map_err(fn(e: String) {
-    if e == "rank-deficient linear system" { "matrix is singular" } else { e }
-  })?
+  for col in 0..<n {
+    for i in 0..<n {
+      let row = i * n
+      let mut sum = if piv[i] == col { 1.0 } else { 0.0 }
+      for j in 0..<i { sum -= ld[row + j] * y[j] }
+      y[i] = sum
+    }
+    let mut i = n - 1
+    while i >= 0 {
+      let row = i * n
+      let mut sum = y[i]
+      for j in (i + 1)..<n { sum -= ud[row + j] * x[j] }
+      let diag = ud[row + i]
+      if diag == 0.0 { return Err("matrix is singular") }
+      x[i] = sum / diag
+      i -= 1
+    }
+    for i in 0..<n { data[i * n + col] = x[i] }
+  }
   Matrix.try_from(n, n, data)
 }
 
@@ -425,10 +441,32 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
 
 pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if a.rows != b.len() { return Err("RHS length mismatch") }
-  if a.rows < a.cols { return Err("QR requires rows >= cols") }
-  Linear.least_squares([a.rows, a.cols], a.data, [a.rows], b).map_err(fn(e: String) {
-    if e == "rank-deficient linear system" { "rank-deficient matrix in least_squares" } else { e }
-  })
+  let f = qr(a)?
+  let m = a.rows
+  let n = a.cols
+  let qd = f.q.data
+  let rd = f.r.data
+  // Compute Q^T * b directly without materializing Q^T.
+  let mut rhs: Array[F64] = []
+  for j in 0..<n {
+    let mut s = 0.0
+    for i in 0..<m { s += qd[i * n + j] * b[i] }
+    rhs = rhs.push(s)
+  }
+  let tiny = max_abs(a.data) * m.to_f64() * 1e-15
+  let mut x: Array[F64] = []
+  for _ in 0..<n { x = x.push(0.0) }
+  let mut i = n - 1
+  while i >= 0 {
+    let row = i * n
+    let mut sum = rhs[i]
+    for j in (i + 1)..<n { sum -= rd[row + j] * x[j] }
+    let diag = rd[row + i]
+    if diag.abs() <= tiny || diag == 0.0 { return Err("rank-deficient matrix in least_squares") }
+    x[i] = sum / diag
+    i -= 1
+  }
+  Ok(x)
 }
 
 // Cyclic Jacobi eigenvalue decomposition for real symmetric matrices.

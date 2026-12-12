@@ -212,15 +212,6 @@ impl Direct<'_> {
                     self.expr(yes)?
                 )
             }
-            Return(v) => {
-                if let Some(v) = v {
-                    format!("return ({})", self.expr(v)?)
-                } else {
-                    "return ()".into()
-                }
-            }
-            Break(None) => "break".into(),
-            Continue => "continue".into(),
             Field(base, n) => {
                 let Some(Ty::Named(name, _)) = self.checked.type_at(base.span) else {
                     return None;
