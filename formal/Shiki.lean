@@ -72,3 +72,38 @@ example : Step (.app (.lam (.var .here)) (.lit true)) (.lit true : Term [] .bool
   .beta .lit
 
 end Shiki
+
+namespace Shiki.Contracts
+
+-- The proof obligation generated for the back edge of a while loop.
+inductive Runs {σ : Type} (guard : σ → Bool) (body : σ → σ) : σ → σ → Prop where
+  | stop {s} : guard s = false → Runs guard body s s
+  | step {s t} : guard s = true → Runs guard body (body s) t → Runs guard body s t
+
+theorem invariant_at_exit {σ : Type} {guard : σ → Bool} {body : σ → σ}
+    (inv : σ → Prop) (preserves : ∀ s, inv s → guard s = true → inv (body s))
+    {s t} (run : Runs guard body s t) (init : inv s) : inv t ∧ guard t = false := by
+  induction run with
+  | stop h => exact ⟨init, h⟩
+  | step h _ ih => exact ih (preserves _ init h)
+
+theorem decreases_terminates {σ : Type} (guard : σ → Bool) (body : σ → σ)
+    (measure : σ → Nat) (dec : ∀ s, guard s = true → measure (body s) < measure s)
+    (s : σ) : ∃ t, Runs guard body s t := by
+  cases h : guard s with
+  | false => exact ⟨s, .stop h⟩
+  | true =>
+    obtain ⟨t, ht⟩ := decreases_terminates guard body measure dec (body s)
+    exact ⟨t, .step h ht⟩
+termination_by measure s
+decreasing_by exact dec s h
+
+def checkedAdd (a b : Int) : Option Int :=
+  if -9223372036854775808 ≤ a+b ∧ a+b ≤ 9223372036854775807 then some (a+b) else none
+
+theorem checkedAdd_spec (a b : Int) :
+    checkedAdd a b = some (a+b) ↔ -9223372036854775808 ≤ a+b ∧ a+b ≤ 9223372036854775807 := by
+  unfold checkedAdd
+  split <;> simp_all
+
+end Shiki.Contracts
