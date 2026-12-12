@@ -240,11 +240,13 @@ fn algebraic_data_checks_constructors_ordered_guards_and_payload_ranges() {
 }
 
 #[test]
-fn unsupported_and_recursive_payloads_never_verify() {
+fn unsupported_and_nonregular_payloads_never_verify() {
     for src in [
         "fn f(a:String)->String\nensures result==a\n{a+\"\"}",
         "fn f(x:Option[F64])->Bool\nensures result\n{true}",
-        "enum Rec { End, Next(Rec) }\nfn f(x:Rec)->Bool\nensures result\n{true}",
+        "enum Rec { Next(Rec) }\nfn f(x:Rec)->Bool\nensures result\n{true}",
+        "enum Rec { End, Next(Option[Rec]) }\nfn f(x:Rec)->Bool\nensures result\n{true}",
+        "enum A { End, More(B) }\nenum B { Next(A) }\nfn f(x:A)->Bool\nensures result\n{true}",
         "enum Rec[T] { End, Next(Rec[(T,T)]) }\nfn f(x:Rec[Int])->Bool\nensures result\n{true}",
     ] {
         let out = run(src, &["prove"], true);
@@ -402,5 +404,51 @@ fn ordinary_profiles_keep_runtime_checks_and_cannot_bypass_proof_dispatch() {
         ] {
             assert_eq!(run(src, &args, true).status.code(), Some(2));
         }
+    }
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn recursive_enums_use_finite_values_and_check_nested_payloads() {
+    let example = include_str!("../../../examples/recursive-adt.shiki");
+    let out = run(example, &["prove", "--profile", "strict"], false);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(result(&out)["trust"], "solver-trusted");
+    let list = "enum List[T] { Nil, Cons(T,List[T]) }\n";
+    for src in [
+        "fn tail(x:List[Int])->List[Int]\nensures result==Nil || result!=x\n{match x { Nil=>Nil, Cons(_,xs)=>xs }}",
+        "fn second(x:List[Int])->Int\nensures result>=Int.MIN && result<=Int.MAX\n{match x {Cons(_,Cons(v,_))=>v,_=>0}}",
+        "enum Tree { Leaf(Option[Int]), Branch(Tree,Tree) }\nfn copy(t:Tree)->Tree\nensures result==t\n{match t { Leaf(v)=>Leaf(v), Branch(a,b)=>Branch(a,b) }}",
+        "fn read(x:List[Int],n:Int)->Int\nrequires n>=0\ndecreases n\nensures result>=0\n{match x { Cons(_,xs) if n>0=>read(xs,n-1), Cons(v,_) if v>0=>v, _=>0 }}",
+    ] {
+        let out = run(
+            &format!("{list}{src}"),
+            &["prove", "--profile", "strict"],
+            false,
+        );
+        assert!(out.status.success(), "{src}: {out:?}");
+    }
+    for (body, kind) in [("v", "postcondition"), ("v+1", "overflow")] {
+        let goal = if kind == "overflow" {
+            "true"
+        } else {
+            "result>=0"
+        };
+        let src = format!(
+            "{list}fn bad(x:List[Int])->Int\nensures {goal}\n{{match x {{Cons(_,Cons(v,_))=>{body},_=>0}}}}"
+        );
+        let out = run(&src, &["prove"], false);
+        assert!(!out.status.success());
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "disproven", "{row}");
+        assert!(
+            row["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["kind"] == kind),
+            "{row}"
+        );
+        assert_eq!(row["counterexample"]["constructors"]["c0_1"], "Cons");
     }
 }

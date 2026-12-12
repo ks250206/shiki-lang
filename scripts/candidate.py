@@ -12,7 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/generator.shiki", "examples/comptime.shiki", "examples/effects.shiki",
+SAMPLES = ("examples/bigfloat.shiki", "examples/timeseries.shiki", "examples/hdf5.shiki", "scripts/hdf5.py",
+           "examples/gc.shiki", "examples/recursive-adt.shiki", "examples/proof-terms.shiki",
+           "examples/generator.shiki", "examples/comptime.shiki", "examples/effects.shiki",
            "examples/javascript/readings.shiki", "examples/javascript/use.mjs",
            "examples/interop/calibration.shiki", "examples/interop/reading.shiki",
            "examples/interop/tensor.shiki", "examples/interop/run_component.py",
@@ -150,7 +152,15 @@ def smoke(work, version, target):
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
     cli("check", "examples/text.shiki")
+    cli("check", "examples/hdf5.shiki")
+    cli("check", "examples/recursive-adt.shiki")
+    require(json.loads(cli("prove", "examples/proof-terms.shiki", "--profile", "strict",
+                           "--proof-terms", "--format", "json"))["status"] == "kernel_checked",
+            "linear proof-term check failed")
     for example, expected in [
+        ("gc", "(batch, 42)\n2\n(1, 0, 4, 2)\n"),
+        ("bigfloat", "Ok(0)\nOk(1)\n"),
+        ("timeseries", "[Some(0), Some(1), None, Some(4)]\n[Some(-1), None, None, Some(1)]\n"),
         ("resistance", "2.5 Ohm\n"),
         ("transfer", "5000\n3300\n"),
         ("generator", "[1, 4, 9, 16, 25]\nSome(1)\ndone\n"),

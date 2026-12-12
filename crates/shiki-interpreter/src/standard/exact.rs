@@ -14,7 +14,7 @@ pub(crate) fn call(name: &str, a: &[V], span: Span) -> Fallible<V> {
     let (kind, op) = name.split_once('.').unwrap();
     let value = match kind {
         "BigInt" => integer_op(op, a),
-        "Rational" | "Decimal" => ratio_op(kind, op, a),
+        "Rational" | "Decimal" | "BigFloat" => ratio_op(kind, op, a),
         "Interval" => interval_op(op, a, span),
         _ => unreachable!(),
     };
@@ -85,23 +85,31 @@ fn power(n: u32) -> BigInt {
     BigInt::from(10).pow(n)
 }
 
-fn decimal(s: &str) -> Data<(Ratio, u32)> {
-    let Some((whole, fraction)) = bounded(s)?.split_once('.') else {
-        return Ok((Ratio::from_integer(integer(s)?), 0));
+// Each caller first bounds the full input, including any exponent.
+fn decimal_parts(s: &str) -> Data<(BigInt, u32)> {
+    let (whole, fraction) = match s.split_once('.') {
+        Some((whole, fraction)) if digits(fraction) => (whole, fraction),
+        Some(_) => return Err("invalid decimal".into()),
+        None => (s, ""),
     };
-    if !digits(whole.strip_prefix(['-', '+']).unwrap_or(whole)) || !digits(fraction) {
+    if !digits(whole.strip_prefix(['-', '+']).unwrap_or(whole)) {
         return Err("invalid decimal".into());
     }
-    let n = scale(fraction.len() as i64)?;
-    let mantissa = integer(&format!("{whole}{fraction}"))?;
+    let mantissa = format!("{whole}{fraction}")
+        .parse()
+        .map_err(|_| "invalid decimal")?;
+    Ok((mantissa, fraction.len() as u32))
+}
+
+fn decimal(s: &str) -> Data<(Ratio, u32)> {
+    let (mantissa, n) = decimal_parts(bounded(s)?)?;
+    scale(n.into())?;
     Ok((Ratio::new(mantissa, power(n)), n))
 }
 
 // Round once, after the exact operation. The remainder has the sign of the
 // numerator. This handles negative ties and avoids printing a negative zero.
-fn quantize(value: Ratio, n: u32, mode: &str) -> Data<V> {
-    let units = value.numer() * power(n);
-    let denom = value.denom();
+fn round_integer(units: BigInt, denom: &BigInt, mode: &str) -> Data<BigInt> {
     let mut q = &units / denom;
     let rem = &units % denom;
     let step = match mode {
@@ -117,6 +125,10 @@ fn quantize(value: Ratio, n: u32, mode: &str) -> Data<V> {
     if step {
         q += units.signum();
     }
+    Ok(q)
+}
+
+fn format_decimal(q: BigInt, n: u32) -> String {
     let n = n as usize;
     let mut s = format!("{:0width$}", q.abs(), width = n + 1);
     if n > 0 {
@@ -125,20 +137,91 @@ fn quantize(value: Ratio, n: u32, mode: &str) -> Data<V> {
     if q.is_negative() {
         s.insert(0, '-');
     }
-    encode(s)
+    s
+}
+
+fn quantize(value: Ratio, n: u32, mode: &str) -> Data<V> {
+    let q = round_integer(value.numer() * power(n), value.denom(), mode)?;
+    encode(format_decimal(q, n))
+}
+
+// A p-bit significand with leading bit at 2^e has a least significant
+// bit at 2^(e+1-p). The smallest possible unit, 2^-12287, needs at most
+// 12287 fractional digits in decimal. Every result fits the input limit.
+const FLOAT_LIMIT: usize = 16384;
+const MAX_BITS: i64 = 4096;
+const EXP_LIMIT: i32 = 8192;
+
+fn float_input(s: &str) -> Data<Ratio> {
+    if s.len() > FLOAT_LIMIT {
+        return Err("BigFloat input exceeds 16384 bytes".into());
+    }
+    let (mantissa, exponent) = s.split_once(['e', 'E']).unwrap_or((s, "0"));
+    let exp = exponent
+        .parse::<i32>()
+        .ok()
+        .filter(|e| (-EXP_LIMIT..=EXP_LIMIT).contains(e))
+        .ok_or("invalid BigFloat decimal exponent")?;
+    let (n, places) = decimal_parts(mantissa)?;
+    let shift = exp - places as i32;
+    Ok(if shift >= 0 {
+        Ratio::from_integer(n * power(shift as u32))
+    } else {
+        Ratio::new(n, power(shift.unsigned_abs()))
+    })
+}
+
+fn round_float(value: Ratio, bits: i64, mode: &str) -> Data<V> {
+    if !(2..=MAX_BITS).contains(&bits) {
+        return Err("expected BigFloat precision in 2..4096 bits".into());
+    }
+    // Normalize the exact fraction to [1, 2) in magnitude using integer
+    // comparisons. The bit-length estimate can be one too large.
+    let (mut n, mut d) = value.into_raw();
+    let mut exp = n.bits() as i32 - d.bits() as i32;
+    if exp < 0 {
+        n <<= exp.unsigned_abs();
+    } else {
+        d <<= exp as u32;
+    }
+    if n.magnitude() < d.magnitude() {
+        n <<= 1u32;
+        exp -= 1;
+    }
+    let places = bits as u32 - 1;
+    let q = round_integer(n << places, &d, mode)?;
+    if q.is_zero() {
+        return Ok(string("0".into()));
+    }
+
+    // Account for a carry into the next exponent *after* rounding.
+    let shift = exp - places as i32;
+    let rounded_exp = shift + q.bits() as i32 - 1;
+    if !(-EXP_LIMIT..EXP_LIMIT).contains(&rounded_exp) {
+        return Err("BigFloat exponent out of range".into());
+    }
+    // Render q * 2^shift exactly. Cancel factors of two before converting
+    // 1/2^k to 5^k/10^k so the canonical encoding has no trailing fraction zeros.
+    if shift >= 0 {
+        return Ok(string((q << shift as u32).to_string()));
+    }
+    let k = shift.unsigned_abs();
+    let cancel = (q.trailing_zeros().unwrap() as u32).min(k);
+    let k = k - cancel;
+    let digits = (q >> cancel) * BigInt::from(5).pow(k);
+    Ok(string(format_decimal(digits, k)))
 }
 
 fn ratio_op(kind: &str, op: &str, a: &[V]) -> Data<V> {
-    let parse = |value| {
-        if kind == "Rational" {
-            rational(text(value)).map(|r| (r, 0))
-        } else {
-            decimal(text(value))
-        }
+    let parse = |value| match kind {
+        "Rational" => rational(text(value)).map(|r| (r, 0)),
+        "BigFloat" => float_input(text(value)).map(|r| (r, 0)),
+        _ => decimal(text(value)),
     };
     let (x, sx) = parse(&a[0])?;
     let (value, n) = match op {
-        "parse" => (x, sx),
+        "parse" if kind != "BigFloat" => (x, sx),
+        "parse" | "to_bigfloat" => return round_float(x, a[1].integer(), text(&a[2])),
         "round" | "to_decimal" => return quantize(x, scale(a[1].integer())?, text(&a[2])),
         _ => {
             let (y, sy) = parse(&a[1])?;
@@ -156,10 +239,10 @@ fn ratio_op(kind: &str, op: &str, a: &[V]) -> Data<V> {
             }
         }
     };
-    if kind == "Decimal" {
-        quantize(value, n, "toward_zero")
-    } else {
-        encode(value.to_string())
+    match kind {
+        "Decimal" => quantize(value, n, "toward_zero"),
+        "BigFloat" => round_float(value, a[2].integer(), text(&a[3])),
+        _ => encode(value.to_string()),
     }
 }
 

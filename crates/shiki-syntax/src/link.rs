@@ -19,6 +19,8 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.image" => Some(include_str!("../std/image.shiki")),
         "std.numpy" => Some(include_str!("../std/numpy.shiki")),
         "std.data" => Some(include_str!("../std/data.shiki")),
+        "std.signal" => Some(include_str!("../std/signal.shiki")),
+        "std.hdf5" => Some(include_str!("../std/hdf5.shiki")),
         "std.columnar" => Some(include_str!("../std/columnar.shiki")),
         "std.ai" => Some(include_str!("../std/ai.shiki")),
         "std.safetensors" => Some(include_str!("../std/safetensors.shiki")),

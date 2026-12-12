@@ -1,0 +1,18 @@
+enum List[T] {
+  Nil,
+  Cons(T, List[T]),
+}
+
+fn second(xs: List[Int]) -> Int
+  ensures result >= 0
+{
+  match xs {
+    Cons(_, Cons(n, _)) if n > 0 => n,
+    _ => 0,
+  }
+}
+
+fn main() {
+  assert second(Cons(3, Cons(7, Nil))) == 7
+  assert second(Cons(3, Nil)) == 0
+}

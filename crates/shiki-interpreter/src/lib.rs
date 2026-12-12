@@ -6,6 +6,8 @@ mod codec;
 mod coverage;
 mod eval;
 #[cfg(not(target_family = "wasm"))]
+pub mod gc;
+#[cfg(not(target_family = "wasm"))]
 mod host;
 pub mod kernel;
 mod schema;

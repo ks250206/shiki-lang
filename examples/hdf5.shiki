@@ -1,0 +1,19 @@
+import std.signal as signal
+import std.time as time
+import std.hdf5 as hdf5
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem, Process } {
+  let args = (await Cli.args())?
+  let python = args.get(0).ok_or("expected Python executable")?
+  let script = args.get(1).ok_or("expected hdf5.py path")?
+  let bridge = hdf5.Bridge { python: python, script: script }
+  let start = time.parse("2026-01-01T09:00:00+09:00")?
+  let period = time.Duration { millis: 10 }
+  let c = signal.Calibration { gain: 0.5, offset: -1.0 }
+  let x = signal.sampled(start, period, [Some(2.0), Some(6.0), None, Some(10.0)], "µV", c)?
+  (await hdf5.write(bridge, x, "signal.json", "signal.h5"))?
+  let y = (await hdf5.read(bridge, "signal.h5"))?
+  assert x == y
+  println(signal.calibrated(y)?)
+  Ok(())
+}

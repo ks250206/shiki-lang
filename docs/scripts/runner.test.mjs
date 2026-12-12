@@ -14,6 +14,8 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('precision')}, 'None\n255\n[2, 4]\n'],
     [{[main]: source('standard')}, 'Ok(01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a)\n'],
     [{[main]: source('exact')}, 'Ok(340282366920938463463374607431768211456 0.333333 6.65)\n'],
+    [{[main]: source('bigfloat')}, 'Ok(0)\nOk(1)\n'],
+    [{[main]: source('timeseries')}, '[Some(0), Some(1), None, Some(4)]\n[Some(-1), None, None, Some(1)]\n'],
     [{[main]: source('generator')}, '[1, 4, 9, 16, 25]\nSome(1)\ndone\n'],
     [{[main]: source('comptime')}, '40\n12\n9\n'],
     [{[main]: source('effects')}, 'step 40\nstep 41\n42\n'],

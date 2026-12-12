@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.36.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[1.40.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {
@@ -88,7 +88,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
-| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3で整数・真偽値・添字・呼び出し契約・具体化した非再帰の代数的データを検証 | ガード付き分岐の証明・反例・対象外の型・時間切れを検査 |
+| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で整数・真偽値・添字・呼び出し契約・直接再帰を含む具体化した代数的データを検証 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI・JSON診断・整形・REPL・LSP・VS Code・複数診断 | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
 | [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 同種の要素・長さ・境界検査・値更新・追加・部分列・整列・zip | 更新前の値の保持と範囲外の拒否を検査 |
@@ -135,12 +135,12 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [開発ツールの拡張](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 lint・API 文書・計測・デバッグ・パーサー検査・診断の解説・依存更新・LSP 拡張 | CLI の出力・ステップ実行・依存の更新とエディター操作を検査 |
 | [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | v1.34 インタプリタの遅延ジェネレーター、yield、ブロックに対する defer | 再開、短絡、トラップ、中止時の後始末を検査 |
 | [メタプログラミング](crates/shiki-interpreter/tests/comptime.rs) | `supported` | v1.35 Int・Bool の停止制限付き comptime とファイル内の型付きマクロ | 変数の捕捉防止、引数の評価回数、算術と展開の上限を検査 |
-| [汎用の循環参照回収](SPECIFICATION.md) | `planned` | §5 ランタイムと FFI をまたぐ循環参照 | ルート・固定・解放規則を定義 |
+| [汎用の循環参照回収](crates/shiki-interpreter/tests/gc.rs) | `supported` | v1.37 ネイティブの管理ヒープ、循環参照の自動・手動回収、弱参照と FFI 固定 | 到達不能な循環、失効した参照、上限と固定バッファの寿命を検査 |
 | [エフェクトハンドラー](crates/shiki-interpreter/tests/effects.rs) | `supported` | v1.36 コールバックの多相エフェクトと Console の捕捉・出力処理 | エフェクトの推論、入れ子のハンドラー、出力上限を検査 |
 | [スレッド安全性](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Send・Sync による並行タスクの引数と結果の検査 | 非公開フィールド、入れ子のタスク、総称制約と移動を検査 |
-| [証明モデルの拡張](SPECIFICATION.md) | `planned` | §7 再帰 ADT・SMT 証明項の独立検査・Lean 対応 | 変換の健全性と証明項を検査 |
-| [多倍長浮動小数点](SPECIFICATION.md) | `planned` | §8 精度と丸めモードの指定 | 高精度の参照値と照合 |
-| [信号と時系列](SPECIFICATION.md) | `planned` | §8 標本時刻・欠損値・HDF5 | 整列規則と形式互換性を定義 |
+| [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | v1.38 Z3 の直接再帰列挙型、線形整数・真偽値の証明項検査と Lean 4 出力 | ソルバーなしの再検査、改変の拒否と Lean での算術証明を確認 |
+| [多倍長浮動小数点](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 2〜4096 ビットの二進浮動小数点、4 種類の丸めと検査付き四則演算 | MPFR の参照値と十進表現を照合し指数の限界を検査 |
+| [信号と時系列](crates/shiki-cli/tests/hdf5.rs) | `supported` | v1.40 ミリ秒時系列、校正、時刻合わせ、平滑化、許可した h5py での HDF5 入出力 | 時刻と欠測を検査し、HDF5 ファイルの往復と不正な構造の拒否を確認 |
 | [データベースのトランザクション](SPECIFICATION.md) | `planned` | §9 外部 DB とトランザクション | ロールバック・時間切れ・権限を検査 |
 | [AI サービスの拡張](SPECIFICATION.md) | `planned` | §9 埋め込み・再順位付け・ストリーミング・ツール呼び出し | 権限を分離し逐次応答を検査 |
 | [推論の高速化](SPECIFICATION.md) | `planned` | §9 量子化した重みと GPU 推論 | CPU 推論との差を計測 |

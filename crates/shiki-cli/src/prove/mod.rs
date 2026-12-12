@@ -1,5 +1,6 @@
 //! SMT is an explicit external trust boundary. Never treat an unavailable,
 //! timed-out or unsupported query as a proof.
+mod terms;
 mod vc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -149,6 +150,14 @@ pub fn function(
     }
 }
 
+fn selected(f: &shiki_syntax::Function, strict: bool) -> bool {
+    strict
+        || !f.requires.is_empty()
+        || !f.ensures.is_empty()
+        || f.decreases.is_some()
+        || annotated(&f.body)
+}
+
 pub fn run(
     p: &Program,
     checked: &shiki_interpreter::Checked<'_>,
@@ -157,6 +166,9 @@ pub fn run(
     options: &crate::ProofOptions,
     sources: &[(String, String)],
 ) -> bool {
+    if options.terms {
+        return terms::run(p, checked, json_output, options, sources);
+    }
     let strict = options.strict;
     let certificate = options.emit || options.replay.is_some();
     let mut queries = vec![];
@@ -168,11 +180,7 @@ pub fn run(
         .iter()
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
-        let selected = strict
-            || !f.requires.is_empty()
-            || !f.ensures.is_empty()
-            || f.decreases.is_some()
-            || annotated(&f.body);
+        let selected = selected(f, strict);
         let mut row = if !selected {
             json!({"status":"typed"})
         } else {

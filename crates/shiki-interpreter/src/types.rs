@@ -731,9 +731,18 @@ impl<'a> Globals<'a> {
         if !self.names.contains(name) {
             if args.is_empty() {
                 // User declarations and type parameters retain precedence.
-                if let Some(resource) = ["Channel", "Mutex", "Semaphore", "Atomic", "TcpStream"]
-                    .into_iter()
-                    .find(|r| r == name)
+                if let Some(resource) = [
+                    "Channel",
+                    "Mutex",
+                    "Semaphore",
+                    "Atomic",
+                    "TcpStream",
+                    "GcHeap",
+                    "GcRoot",
+                    "GcWeak",
+                ]
+                .into_iter()
+                .find(|r| r == name)
                 {
                     return Ok(Ty::Resource(resource));
                 }

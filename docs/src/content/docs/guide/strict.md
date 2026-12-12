@@ -66,7 +66,7 @@ shiki prove strict.shiki --profile strict --emit-certificate > proof.json
 shiki prove strict.shiki --profile strict --certificate proof.json --format json
 ```
 
-同じバージョンの CLI と Z3 で、依存先を含むソース、プロファイル、検証条件、定理の証明項が一致すると `certificateReplayed` が `true` になります。空白だけの変更も検出します。検証条件を再生成し Z3 に再度問い合わせるため、信頼範囲は `solver-trusted` です。定理だけを Z3 に依存せず検査するには [kernel](../kernel/) を使います。
+同じバージョンの CLI と Z3 で、依存先を含むソース、プロファイル、検証条件、定理の証明項が一致すると `certificateReplayed` が `true` になります。空白だけの変更も検出します。検証条件を再生成し Z3 に再度問い合わせるため、信頼範囲は `solver-trusted` です。整数の線形式と真偽値の検証条件には [Z3 を使わない証明項の検査](../proof-terms/)もあります。定理だけを Z3 に依存せず検査するには [kernel](../kernel/) を使います。
 
 ## 適用範囲
 

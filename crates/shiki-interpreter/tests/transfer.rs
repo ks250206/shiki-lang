@@ -143,3 +143,17 @@ fn existing_trait_names_do_not_override_worker_safety() {
         check(&load(&format!("import data\n{code}"), |_, _| Ok(String::new())).unwrap()).unwrap();
     }
 }
+
+#[test]
+fn managed_heap_handles_cannot_leave_a_worker_through_a_payload() {
+    for handle in ["GcHeap", "GcRoot", "GcWeak"] {
+        let program = format!(
+            "struct Payload {{ value:Option[{handle}] }}
+            async fn send(x:Payload) effects {{ Async }} {{}}
+            async fn parent(x: Payload) effects {{ Async }} {{
+                let _ = await Task.join(send(x), send(x))
+            }}"
+        );
+        reject(&program, "Send");
+    }
+}

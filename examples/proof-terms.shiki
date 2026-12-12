@@ -1,0 +1,11 @@
+fn twice(n: Int) -> Int
+  requires n >= 1
+  requires n <= 100
+  ensures result > n
+{
+  n + n
+}
+
+fn main() {
+  assert twice(21) == 42
+}

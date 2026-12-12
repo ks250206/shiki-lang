@@ -87,13 +87,13 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           python3 -m venv "$RUNNER_TEMP/consumers"
-          "$RUNNER_TEMP/consumers/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 wasmtime==51.0.0 pyarrow==26.0.1
+          "$RUNNER_TEMP/consumers/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 wasmtime==51.0.0 pyarrow==26.0.1 h5py==3.15.1
           echo "$RUNNER_TEMP/consumers/bin" >> "$GITHUB_PATH"
           echo "SHIKI_PYTHON=$RUNNER_TEMP/consumers/bin/python" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-audit typescript@5.9.3
           echo "$RUNNER_TEMP/ts/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Exercise JavaScript, TypeScript, WIT, components, DLPack and columnar files
-        run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science -- --ignored
+        run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 -- --ignored
       - name: Exercise both web library formats in Chromium
         working-directory: docs
         run: |
@@ -226,6 +226,14 @@ jobs:
         with:
           lake-package-directory: formal
           build: "true"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check independently generated arithmetic proofs with Lean
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: cargo test --locked -p shiki-cli --test proof_terms -- --ignored
 
   editor:
     runs-on: ubuntu-latest

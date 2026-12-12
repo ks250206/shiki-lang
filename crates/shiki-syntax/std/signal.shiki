@@ -1,0 +1,153 @@
+module std.signal
+import std.time as time
+
+// The unit names the result of raw * gain + offset. Stored samples stay raw.
+pub struct Calibration {
+  pub gain: F64,
+  pub offset: F64,
+}
+
+pub struct TimeSeries[T] {
+  pub timestamps: Array[time.Timestamp],
+  pub values: Array[Option[T]],
+  pub unit: String,
+  pub calibration: Calibration,
+}
+
+pub struct Signal[T] {
+  pub series: TimeSeries[T],
+  pub period: time.Duration,
+}
+
+fn check_axis(t: Array[time.Timestamp]) -> Result[Unit, String] {
+  if t.is_empty() || t.len() > 65536 {
+    return Err("expected 1..65536 timestamps")
+  }
+  // For an increasing axis, validating both endpoints bounds every instant.
+  time.from_millis(t[0].millis)?
+  time.from_millis(t[t.len() - 1].millis)?
+  for i in 1..<t.len() {
+    if t[i].millis <= t[i - 1].millis {
+      return Err("timestamps must be strictly increasing")
+    }
+  }
+  Ok(())
+}
+
+fn check_series[T](s: TimeSeries[T]) -> Result[Unit, String] {
+  check_axis(s.timestamps)?
+  if s.timestamps.len() != s.values.len() {
+    return Err("timestamp and sample counts differ")
+  }
+  if s.unit.trim().is_empty() || s.unit.byte_len() > 80 || s.unit.contains("\0") {
+    return Err("invalid signal unit")
+  }
+  let c = s.calibration
+  if !c.gain.is_finite() || c.gain == 0.0 || !c.offset.is_finite() {
+    return Err("invalid calibration")
+  }
+  Ok(())
+}
+
+pub fn series[T](timestamps: Array[time.Timestamp], values: Array[Option[T]], unit: String, calibration: Calibration) -> Result[TimeSeries[T], String] {
+  let s = TimeSeries { timestamps: timestamps, values: values, unit: unit, calibration: calibration }
+  check_series(s)?
+  Ok(s)
+}
+
+// Match UTC instants exactly. Neither carry forward nor interpolate a value.
+pub fn align[T](s: TimeSeries[T], timestamps: Array[time.Timestamp]) -> Result[TimeSeries[T], String] {
+  check_series(s)?
+  check_axis(timestamps)?
+  let mut values: Array[Option[T]] = (0..<timestamps.len()).map(fn(i: Int) { None }).collect()
+  let mut j = 0
+  for i in 0..<timestamps.len() {
+    while j < s.timestamps.len() && s.timestamps[j].millis < timestamps[i].millis { j += 1 }
+    if j < s.timestamps.len() && s.timestamps[j] == timestamps[i] {
+      values[i] = s.values[j]
+    }
+  }
+  Ok(TimeSeries { timestamps: timestamps, values: values, unit: s.unit, calibration: s.calibration })
+}
+
+pub fn regular(s: TimeSeries[F64], period: time.Duration) -> Result[Signal[F64], String] {
+  check_series(s)?
+  if period.millis <= 0 {
+    return Err("expected a positive sample period")
+  }
+  let c = s.calibration
+  for i in 0..<s.values.len() {
+    if i > 0 && s.timestamps[i].millis - s.timestamps[i - 1].millis != period.millis {
+      return Err("sample period mismatch")
+    }
+    let raw = s.values[i].unwrap_or(0.0)
+    if !raw.is_finite() || !(raw * c.gain + c.offset).is_finite() {
+      return Err("non-finite signal value")
+    }
+  }
+  Ok(Signal { series: s, period: period })
+}
+
+pub fn sampled(start: time.Timestamp, period: time.Duration, values: Array[Option[F64]], unit: String, calibration: Calibration) -> Result[Signal[F64], String] {
+  if values.is_empty() || values.len() > 65536 || period.millis <= 0 {
+    return Err("expected 1..65536 samples and a positive period")
+  }
+  let span = (values.len() - 1).checked_mul(period.millis).ok_or("sample span overflow")?
+  time.add(start, time.Duration { millis: span })?
+  let timestamps = (0..<values.len()).map(fn(i: Int) {
+      time.Timestamp { millis: start.millis + i * period.millis }
+    }).collect()
+  regular(TimeSeries { timestamps: timestamps, values: values, unit: unit, calibration: calibration }, period)
+}
+
+pub fn calibrated(x: Signal[F64]) -> Result[Array[Option[F64]], String] {
+  let s = regular(x.series, x.period)?.series
+  let c = s.calibration
+  Ok(s.values.iter().map(fn(v: Option[F64]) {
+        match v {
+          None => None,
+          Some(raw) => Some(raw * c.gain + c.offset),
+        }
+      }).collect())
+}
+
+// Subtract in physical units. Distinct grids must be aligned explicitly first.
+pub fn subtract(a: Signal[F64], b: Signal[F64]) -> Result[Signal[F64], String] {
+  if a.period != b.period || a.series.timestamps != b.series.timestamps {
+    return Err("signal grids differ")
+  }
+  if a.series.unit != b.series.unit {
+    return Err("incompatible signal units")
+  }
+  let left = calibrated(a)?
+  let right = calibrated(b)?
+  let mut values = left
+  for i in 0..<left.len() {
+    if left[i].is_some() && right[i].is_some() {
+      values[i] = Some(left[i].unwrap_or(0.0) - right[i].unwrap_or(0.0))
+    } else {
+      values[i] = None
+    }
+  }
+  let identity = Calibration { gain: 1.0, offset: 0.0 }
+  regular(TimeSeries { timestamps: a.series.timestamps, values: values, unit: a.series.unit, calibration: identity }, a.period)
+}
+
+// Exponential smoothing restarts at the first sample following each gap.
+pub fn smooth(x: Signal[F64], alpha: F64) -> Result[Signal[F64], String] {
+  if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+    return Err("expected 0 < alpha <= 1")
+  }
+  let s = regular(x.series, x.period)?.series
+  let mut values = s.values
+  for i in 1..<values.len() {
+    if alpha < 1.0 && values[i - 1].is_some() && values[i].is_some() {
+      let last = values[i - 1].unwrap_or(0.0)
+      let raw = values[i].unwrap_or(0.0)
+      // Opposite signs can overflow raw - last despite a finite result.
+      let y = if (raw < 0.0) != (last < 0.0) { (1.0 - alpha) * last + alpha * raw } else { last + alpha * (raw - last) }
+      values[i] = Some(y)
+    }
+  }
+  regular(TimeSeries { timestamps: s.timestamps, values: values, unit: s.unit, calibration: s.calibration }, x.period)
+}

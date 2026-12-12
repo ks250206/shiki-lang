@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.36.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.40.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -150,7 +150,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Runtime](crates/shiki-interpreter/src/graph.rs) | `supported` | Immutable sharing, checked arithmetic, declared effects and scoped cyclic graphs | Observe node and payload reclamation with weak pointers and stress a 65,536-node ring |
 | [Typestate](crates/shiki-interpreter/tests/affine.rs) | `supported` | Nominal types and branch-aware moves through affine generic structs, enums and built-in sum types | Reject duplicate moves through nested containers |
 | [Contracts](crates/shiki-interpreter/tests/generics.rs) | `supported` | Runtime assertions, requires, ensures, loop invariants, decreases, refinements and checked generic records | Check specialized constructors and reject invariant bypasses |
-| [Verification](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 for Int, Bool, array bounds, direct call contracts and concrete nonrecursive algebraic data | Prove guarded matches and test counterexamples, unsupported types and timeouts |
+| [Verification](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 checks Int, Bool, bounds, contracts and concrete algebraic data including regular direct recursion | Check guarded matches and recursion, counterexamples, unsupported types and timeouts |
 | [Tooling](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI, JSON diagnostics, fmt, REPL, LSP, VS Code and multiple diagnostics via check --all and LSP | Report independent diagnostics while retaining fail-fast defaults |
 | [Generics](crates/shiki-interpreter/tests/generics.rs) | `supported` | Inferred and explicit arguments on direct calls, pure function types and immutable closures | Check arity, scope, indexing and pipeline calls |
 | [Array](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Homogeneous values, len, is_empty, get, first, last, checked indexing, value updates, push, slice, sorted and zip | Preserve snapshots and reject invalid indexing |
@@ -197,12 +197,12 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Developer tools](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 Lint, API docs, bench, debug, parser fuzzing, explain, update and LSP queries | Test CLI reports, stepping, lock updates and editor operations |
 | [Control extensions](crates/shiki-interpreter/tests/generator.rs) | `supported` | v1.34 Pure resumable generators, yield and block-scoped defer in the interpreter | Exercise resumption, early exit, traps and cancellation cleanup |
 | [Metaprogramming](crates/shiki-interpreter/tests/comptime.rs) | `supported` | v1.35 Bounded Int and Bool comptime expressions and typed file-local AST macros | Check hygiene, single evaluation, overflow and expansion limits |
-| [Tracing GC](SPECIFICATION.md) | `planned` | §5 Managed cycles across runtime and FFI | Specify roots, pinning and reclamation |
+| [Tracing GC](crates/shiki-interpreter/tests/gc.rs) | `supported` | v1.37 Explicit native managed heaps for cyclic UTF-8 data with automatic and manual collection, weak references and pinned Rust FFI buffers | Check unreachable cycles, stale handles, limits and pinned-buffer lifetime |
 | [Effect handlers](crates/shiki-interpreter/tests/effects.rs) | `supported` | v1.36 Rank-one callback rows and scoped Console capture and write handlers | Check inferred effects, nested forwarding and output limits |
 | [Thread safety](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Structural Send and Sync bounds for worker arguments and results | Check private fields, nested jobs, conditional bounds and affine moves |
-| [Extended proof models](SPECIFICATION.md) | `planned` | §7 Recursive ADTs, independent SMT certificates and Lean correspondence | Prove the translation and validate proof terms |
-| [BigFloat](SPECIFICATION.md) | `planned` | §8 Explicit precision and rounding modes | Verify results against a high-precision reference |
-| [Signal data](SPECIFICATION.md) | `planned` | §8 Sample times, missing values and HDF5 | Specify alignment and format compatibility |
+| [Extended proof models](crates/shiki-cli/tests/proof_terms.rs) | `supported` | v1.38 Z3 for regular direct recursive enums, independent linear Int and Bool proof checking and Lean 4 export | Recheck refutations without a solver, reject tampering and verify exported arithmetic in Lean |
+| [BigFloat](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 Binary precision from 2 to 4096 bits, four rounding modes and checked arithmetic | Compare exact decimal outputs with MPFR reference values and check exponent limits |
+| [Signal data](crates/shiki-cli/tests/hdf5.rs) | `supported` | v1.40 Millisecond time series, calibrated signals, exact alignment, smoothing and trusted h5py exchange | Validate time grids and missing samples, round-trip a real HDF5 signal and reject invalid layouts |
 | [Database transactions](SPECIFICATION.md) | `planned` | §9 External databases and transactions | Check rollback, timeouts and permissions |
 | [AI services](SPECIFICATION.md) | `planned` | §9 Embeddings, reranking, streaming and tool calls | Separate host permissions and validate incremental replies |
 | [Accelerated inference](SPECIFICATION.md) | `planned` | §9 Quantized weights and GPU inference | Measure deviation from CPU inference |
