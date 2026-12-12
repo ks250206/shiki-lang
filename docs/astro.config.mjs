@@ -27,7 +27,7 @@ export default defineConfig({
         {label: '科学計算', items: ['guide/science', 'guide/linear', 'guide/autodiff', 'guide/tensor-grad', 'guide/neural', 'guide/numerics', 'guide/classification', 'guide/images', 'guide/plot', 'guide/complex', 'guide/fft', 'guide/eis']},
         {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/iterator-search', 'next/collections', 'next/modules', 'next/traits', 'next/packages']},
         {label: '配布と性能', items: ['guide/distribution', 'guide/profile']},
-        {label: 'リファレンス', items: ['reference/syntax', 'reference/cli', 'reference/compatibility', 'reference/roadmap']},
+        {label: 'リファレンス', items: ['reference/syntax', 'reference/cli', 'reference/compatibility', 'reference/status', 'reference/roadmap']},
       ],
     }),
   ],

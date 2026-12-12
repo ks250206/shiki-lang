@@ -1,0 +1,21 @@
+---
+import manifest from '../../capabilities.json'
+import criteria from '../../specification/support.json'
+const entries = Object.entries(criteria)
+---
+<p>対象バージョン <code>{manifest.version}</code></p>
+<table>
+  <thead><tr><th>機能</th><th>状態</th><th>対象範囲</th><th>検証内容または残る課題</th></tr></thead>
+  <tbody>
+    {manifest.features.map(([name, status]) => {
+      const item = entries.find(([key]) => key === name)?.[1]
+      if (!item) throw new Error('Missing support criteria for ' + name)
+      const path = 'spec' in item ? item.spec : item.test
+      const evidence = 'verified' in item ? item.verified : item.remaining
+      return <tr data-status={status}>
+        <td><a href={'https://github.com/ks250206/shiki-lang/blob/main/' + path}>{item.ja[0]}</a></td>
+        <td><code>{status}</code></td><td>{item.ja[1]}</td><td>{evidence[1]}</td>
+      </tr>
+    })}
+  </tbody>
+</table>

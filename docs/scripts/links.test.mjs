@@ -103,3 +103,12 @@ test('published archives and lockfiles match the tested revision', () => {
     assert.ok(page.includes(info.sha256) && page.includes(info.file + '.sha256'))
   }
 })
+
+test('guide contains every feature and its status in doctor order', () => {
+  const html = readFileSync('dist/reference/status/index.html', 'utf8')
+  const { features } = JSON.parse(readFileSync('../capabilities.json', 'utf8'))
+  assert.deepEqual(Array.from(html.matchAll(/data-status="(\w+)"/g), m => m[1]),
+    features.map(row => row[1]))
+  const criteria = JSON.parse(readFileSync('../specification/support.json', 'utf8'))
+  for (const [name] of features) assert.ok(html.includes(criteria[name].ja[0]), name)
+})

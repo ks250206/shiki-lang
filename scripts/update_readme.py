@@ -11,22 +11,23 @@ if len(features) != len(criteria) or {row[0] for row in features} != criteria.ke
 
 
 def render(path, japanese):
-    header = ("機能 | 状態 | 利用できる範囲 | 検証済みの内容" if japanese else
-              "Feature | Status | Available scope | Verified behavior")
-    if any(status == "partial" for _, status, _ in features):
-        header += " / 残る課題" if japanese else " / remaining work"
+    header = ("機能 | 状態 | 対象範囲 | 検証内容または残る課題" if japanese else
+              "Feature | Status | Scope | Evidence or remaining work")
     rows = [f"| {header} |", "| --- | --- | --- | --- |"]
     for name, status, scope in features:
         entry = criteria[name]
-        key = {"partial": "remaining", "supported": "verified"}[status]
-        if set(entry) != {"ja", "test", key} or not (root / entry["test"]).is_file():
+        if status not in {"planned", "experimental", "partial", "supported"}:
+            raise ValueError(f"Unknown status for {name}")
+        key = "verified" if status == "supported" else "remaining"
+        link = "spec" if status == "planned" else "test"
+        if set(entry) != {"ja", link, key} or not (root / entry[link]).is_file():
             raise ValueError(f"Missing evidence or inconsistent status for {name}")
         for pair in [entry["ja"], entry[key]]:
             if len(pair) != 2 or not all(isinstance(v, str) and v.strip() for v in pair):
                 raise ValueError(f"Incomplete translation for {name}")
         title, detail = entry["ja"] if japanese else (name, scope)
         check = entry[key][int(japanese)]
-        rows.append(f'| [{title}]({entry["test"]}) | `{status}` | {detail} | {check} |')
+        rows.append(f'| [{title}]({entry[link]}) | `{status}` | {detail} | {check} |')
 
     start = "<!-- capabilities:start -->"
     end = "<!-- capabilities:end -->"
