@@ -742,6 +742,8 @@ impl Vm<'_> {
             Construct(ty, v, csv) => {
                 crate::science::construct(ty.clone(), self.expr(v, env)?, *csv, span)?
             }
+            // Ghost: only the verifier reads a quantifier (ADR 0073).
+            Quantifier(..) => Value::Lit(Literal::Bool(true)),
             Lit(l) => Value::Lit(l.clone()),
             Var(n) => {
                 if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
