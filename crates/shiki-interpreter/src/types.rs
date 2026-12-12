@@ -186,6 +186,23 @@ impl Signature<'_> {
     }
 }
 
+/// Source IDs distinguish spans, even when several inputs share a module.
+#[derive(Default, Clone, Copy)]
+pub(crate) enum ModuleLayout {
+    #[default]
+    ByFile,
+    Repl,
+}
+
+impl ModuleLayout {
+    fn module(self, span: Span) -> usize {
+        match self {
+            Self::ByFile => span.file,
+            Self::Repl => 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Globals<'a> {
     pub methods: HashMap<String, HashMap<String, Signature<'a>>>,
@@ -196,7 +213,8 @@ pub struct Globals<'a> {
     pub enums: HashMap<String, Vec<String>>,
     variants: HashMap<String, (String, Vec<Ty>)>,
     names: HashSet<String>,
-    pub owners: HashMap<String, usize>,
+    layout: ModuleLayout,
+    owners: HashMap<String, usize>,
     private_fields: HashMap<String, HashSet<String>>,
 }
 
@@ -222,7 +240,7 @@ pub fn tag(path: &str) -> &str {
 }
 
 impl<'a> Globals<'a> {
-    pub fn collect(program: &'a Program) -> Fallible<Self> {
+    pub fn collect(program: &'a Program, layout: ModuleLayout) -> Fallible<Self> {
         if let Some(i) = program.imports.first() {
             return Err(Diagnostic::new(
                 "SHK-I002",
@@ -230,7 +248,10 @@ impl<'a> Globals<'a> {
                 "imports require a module loader",
             ));
         }
-        let mut g = Self::default();
+        let mut g = Self {
+            layout,
+            ..Self::default()
+        };
         let prelude_types = [
             "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result",
             "Array", "Iterator", "Map", "Set",
@@ -260,7 +281,7 @@ impl<'a> Globals<'a> {
             .chain(program.enums.iter().map(|e| &e.name))
         {
             unique(&mut g.names, name)?;
-            g.owners.insert(name.text.clone(), name.span.file);
+            g.owners.insert(name.text.clone(), layout.module(name.span));
         }
         let mut values = HashSet::new();
         for s in &program.structs {
@@ -460,8 +481,12 @@ pub fn unknown(name: &Name) -> Diagnostic {
 }
 
 impl Globals<'_> {
+    pub fn owns(&self, record: &str, site: Span) -> bool {
+        self.owners.get(record) == Some(&self.layout.module(site))
+    }
+
     pub fn field(&self, record: &str, field: &Name) -> Fallible<&Ty> {
-        if self.owners.get(record) != Some(&field.span.file)
+        if !self.owns(record, field.span)
             && self
                 .private_fields
                 .get(record)
@@ -589,7 +614,7 @@ impl<'a> Globals<'a> {
 
         for i in &program.impls {
             let target = &i.target.text;
-            if self.owners.get(target) != Some(&i.target.span.file) {
+            if !self.owns(target, i.target.span) {
                 return Err(trait_error(
                     &i.target,
                     "impl requires a struct or enum defined in this module",

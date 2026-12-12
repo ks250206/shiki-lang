@@ -83,8 +83,8 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             #[cfg(not(target_family = "wasm"))]
-            #[cfg(not(target_family = "wasm"))]
             "--stdio" if positional == ["lsp"] => continue,
+            #[cfg(not(target_family = "wasm"))]
             "--lib" | "--path" => positional.push(arg),
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),

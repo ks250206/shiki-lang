@@ -42,7 +42,11 @@ impl Checked<'_> {
 }
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {
-    let globals = Globals::collect(program)?;
+    check_with_layout(program, ModuleLayout::ByFile)
+}
+
+pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fallible<Checked<'_>> {
+    let globals = Globals::collect(program, layout)?;
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
@@ -385,7 +389,7 @@ impl Checker<'_> {
                     .get(record)
                     .and_then(|m| m.get(&name.text))
                 {
-                    if !sig.exported && sig.function.name.span.file != name.span.file {
+                    if !sig.exported && !self.globals.owns(record, name.span) {
                         return Err(Diagnostic::new(
                             "SHK-N004",
                             name.span,

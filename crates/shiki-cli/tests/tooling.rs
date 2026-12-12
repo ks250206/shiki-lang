@@ -139,3 +139,29 @@ fn formatted_samples_keep_behavior() {
         assert_eq!(output, fs::read(path.with_extension("stdout")).unwrap());
     }
 }
+
+#[test]
+fn repl_inputs_share_one_module_but_keep_distinct_capture_sites() {
+    let result = pipe(
+        &["repl"],
+        r#"
+struct Point { x: Int }
+let p = Point { x: 21 }
+impl Point { fn twice(self: Self) -> Int { self.x * 2 } }
+p.twice()
+:type p.x
+let a = 1
+let b = 2
+let f = fn(x: Int) { a + x }
+let g = fn(x: Int) { b + x }
+f(0) + g(0)
+:reset
+impl Point { fn twice(self: Self) -> Int { self.x * 2 } }
+:quit
+"#,
+    );
+    assert_eq!(result.stdout, b"42\nInt\n3\n");
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(errors.lines().count(), 1, "{errors}");
+    assert!(errors.contains("SHK-T007"), "{errors}");
+}

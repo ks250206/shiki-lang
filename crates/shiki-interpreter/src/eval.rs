@@ -622,7 +622,7 @@ impl Session {
             }
         }
         program.functions[0].body.kind = ExprKind::Block(statements, None);
-        let checked = crate::check(&program)?;
+        let checked = crate::check::check_with_layout(&program, crate::types::ModuleLayout::Repl)?;
         if type_only {
             let ty = tail_span.and_then(|s| checked.type_at(s)).ok_or_else(|| {
                 Diagnostic::new("SHK-P001", Span::default(), ":type expects an expression")

@@ -112,6 +112,9 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 - `shiki check FILE` checks declarations in the entry file and all imported modules. Dotted imports resolve relative to the entry file’s directory. A library file can omit `main`.
 - `shiki run FILE` checks the file and calls the parameterless `main`. Use `println` for output.
 - `shiki test FILE` checks the file and executes parameterless `@test` functions returning Unit in entry order, followed by imported modules in dependency order. It stops at the first failure.
+- `shiki fmt FILE` formats a file in place. Use `--check` for CI or `--stdout` to preview the result.
+- `shiki repl` starts a session with `:type`, `:reset` and `:quit`.
+- `shiki lsp` starts the language server over stdio. The [VS Code extension](editors/vscode/) launches it automatically.
 - `shiki doctor --format json` prints [the capability manifest](capabilities.json).
 
 Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.json) on stderr. Source ranges are zero-based, half-open byte offsets in the original UTF-8 file. The CLI reports the first error. Exit codes are 0 for success, 1 for diagnostics and 2 for invalid usage.
@@ -140,6 +143,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --locked --release
+cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py
 ~~~
 

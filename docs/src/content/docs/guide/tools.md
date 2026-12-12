@@ -3,7 +3,7 @@ title: VS Code と開発ツール
 description: Shiki の VS Code 拡張をインストールし、保存時の整形、型の確認、定義への移動と対話環境を試します。
 ---
 
-[最初のプログラム](../start/)の手順で開発版の CLI をインストールしておきます。ターミナルで `shiki doctor` を実行し、`Tooling` に `fmt`、`REPL`、`LSP` があることを確認してください。
+[最初のプログラム](../start/)の手順で開発版の CLI をインストールしておきます。ターミナルで `shiki doctor --format json` を実行し、`Tooling` に `fmt`、`REPL`、`LSP` があることを確認してください。
 
 ## VS Code に拡張機能を入れる
 
