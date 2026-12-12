@@ -12,6 +12,7 @@ mod exact;
 mod formats;
 mod inference;
 mod pattern;
+pub(crate) mod plot;
 mod random;
 mod raster;
 mod safetensors;
@@ -62,6 +63,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Eis" if matches!(member, "impedance" | "fit") => "eis",
         "WebFormat" => "webform",
         "Calendar" => "calendar",
+        "Plot" => "plot",
         "Raster" => "raster",
         "Safetensors" => "safetensors",
         "Bytes" | "Hash" | "Uuid" => "binary",
@@ -124,6 +126,7 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             ],
             floats(),
         ),
+        "Plot.paper" | "Plot.to_svg" => (vec![Str], Str),
         "Eis.impedance" => (
             vec![bytes(), floats(), F64],
             Ty::Named(TUPLE.into(), vec![F64, F64]),
@@ -247,6 +250,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),
         "safetensors" => safetensors::call(name, args, span),
+        "plot" => plot::call(name, args, span),
         "pattern" => pattern::call(name, args, span),
         "exact" => exact::call(name, args, span),
         _ => unreachable!(),

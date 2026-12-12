@@ -2159,6 +2159,9 @@ impl<'a> Parser<'a> {
                         | "Interval"
                 )
                 && self.next_text().starts_with(char::is_lowercase)
+                || name.text == "Plot"
+                    && !self.locals.contains(&name.text)
+                    && matches!(self.next_text(), "paper" | "to_svg")
                 || name.text == "WebRtc"
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "loopback" | "loopback_bytes")

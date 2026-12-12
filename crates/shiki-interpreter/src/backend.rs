@@ -164,6 +164,7 @@ impl Checked<'_> {
                     "formats" => include_str!("standard/formats.rs"),
                     "calendar" => include_str!("standard/calendar.rs"),
                     "webform" => include_str!("standard/webform.rs"),
+                    "plot" => include_str!("standard/plot.rs"),
                     "binary" => include_str!("standard/binary.rs"),
                     "pattern" => include_str!("standard/pattern.rs"),
                     "exact" => include_str!("standard/exact.rs"),

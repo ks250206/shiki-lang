@@ -195,6 +195,7 @@ fn infer_program<'a>(
     let proofs = crate::kernel::verify(program, None)?;
     let mut globals = Globals::collect(program, layout)?;
     let mut runtime = std::collections::BTreeSet::new();
+    let mut imported_plot = HashSet::new();
     let mut generator_or_defer = None;
     let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
@@ -209,14 +210,15 @@ fn infer_program<'a>(
     let functions = program
         .functions
         .iter()
-        .map(|f| &globals.functions[&f.name.text]);
+        .map(|f| (&globals.functions[&f.name.text], f.name.span.file != 0));
     let methods = program.impls.iter().flat_map(|i| {
         i.methods
             .iter()
-            .map(|m| &globals.methods[&i.target.text][&m.name.text])
+            .map(|m| (&globals.methods[&i.target.text][&m.name.text], false))
     });
-    for sig in functions.chain(methods) {
+    for (sig, imported) in functions.chain(methods) {
         let f = sig.function;
+        let mut required = std::collections::BTreeSet::new();
         for ty in sig.params.iter().chain([&sig.result]) {
             globals.shared_types(ty, f.name.span, &f.bounds)?;
         }
@@ -242,8 +244,8 @@ fn infer_program<'a>(
                 comparisons: vec![],
                 numeric_operands: vec![],
                 transfers: vec![],
-                runtime: &mut runtime,
                 cli_requests: vec![],
+                runtime: &mut required,
                 codecs: vec![],
                 identities: &mut identities,
                 tool_args: HashSet::new(),
@@ -445,6 +447,20 @@ fn infer_program<'a>(
                 break;
             }
         }
+        // The existing show/svg API is dependency-free. Lowering never emits
+        // unreferenced imported functions. Only add serde for publication
+        // helpers if a call or function value refers to their declaration.
+        if imported && required.remove("plot") {
+            imported_plot.insert(f.name.span);
+        }
+        runtime.extend(required);
+    }
+    if !imported_plot.is_empty()
+        && definitions
+            .iter()
+            .any(|(site, decl)| site != decl && imported_plot.contains(decl))
+    {
+        runtime.insert("plot");
     }
     if let Some(d) = recover.and_then(Vec::pop) {
         return Err(d);

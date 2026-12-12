@@ -19,6 +19,8 @@ mod notebook;
 #[cfg(target_family = "wasm")]
 mod playground;
 #[cfg(not(target_family = "wasm"))]
+mod plot_export;
+#[cfg(not(target_family = "wasm"))]
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
@@ -105,6 +107,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
                  [--proof-terms] [--emit-certificate | --certificate FILE]
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
+       shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
@@ -164,6 +167,10 @@ struct ProofOptions {
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
+    #[cfg(not(target_family = "wasm"))]
+    if args.peek().is_some_and(|arg| arg == "plot") {
+        return plot_export::command(&args.skip(1).collect::<Vec<_>>());
+    }
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "wit-bindings") {
         return wit_bindings::command(&args.skip(1).collect::<Vec<_>>());

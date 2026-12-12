@@ -1,0 +1,20 @@
+import std.plot as plot
+
+fn figure() -> Result[String, String] {
+  let x = plot.Axis { label: "Time", low: 0.0, high: 4.0, intervals: 4 }
+  let y = plot.Axis { label: "σ_{ion}", low: 0.0, high: 8.0, intervals: 4 }
+  let time = ("s", [0.5, 1.5, 2.5, 3.5])
+  let model = plot.line("Fit", time, ("S cm^{-1}", [1.0, 2.5, 4.0, 5.5]))
+  let points = plot.scatter("Li^{+}", time, ("S cm^{-1}", [1.2, 2.3, 3.8, 5.8]))
+  let fit = plot.band(model, [0.3, 1.9, 3.4, 4.8], [1.7, 3.1, 4.6, 6.2])
+  let bars = plot.error_bars(points, [0.8, 2.0, 3.5, 5.5], [1.6, 2.6, 4.1, 6.1])
+  let data = plot.axes(x, y, [plot.stroke(fit, 0.8, "none", "dash"), plot.stroke(bars, 0.6, "diamond", "solid")])
+  plot.publication("Ionic conductivity", plot.nature(), [plot.tile(data)])
+}
+
+fn main() effects { Console } {
+  match figure() {
+    Ok(json) => println(json),
+    Err(message) => println(message),
+  }
+}

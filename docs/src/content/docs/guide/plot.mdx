@@ -32,7 +32,7 @@ fn main() effects { Console } {
 
 - `plot.line` は入力順に点を結び、`plot.scatter` は点だけを描きます。`plot.bar` の縦軸には 0 を含めます。
 - `plot.histogram("標本", values.coordinates(), 4)` は最小値から最大値までを 4 等分します。各区間は左端を含み、最後の区間だけ右端も含みます。区間数は 1〜32 で、すべて同じ値のときは `Err` です。横軸に区間の両端を含めます。複数のヒストグラムを並べるときは、区間の境界をそろえると棒が区間内で等幅に並びます。
-- 1 枚の図に最大 4 段、各段に最大 6 系列、各系列に最大 1,024 点を指定できます。座標数の不一致、範囲外、非有限値、同じ軸に異なる単位の系列を置く場合は `Err` です。
+- 1 枚の図に最大 12 段、各段に最大 12 系列、各系列に最大 1,024 点を指定できます。座標数の不一致、範囲外、非有限値、同じ軸に異なる単位の系列を置く場合は `Err` です。
 
 ## 操作と保存
 
@@ -63,3 +63,59 @@ echo '{"create_root":"figures"}' > plot-policy.json
 対数軸には正の有限値が必要です。棒とヒストグラムはゼロを基準にするため、縦軸は線形にします。SVG、Playground、Notebook の表示は同じ軸設定を使います。
 
 Playground とブラウザ版 Notebook の出力上限は 64 KiB です。系列数や桁数によっては、点数の上限に達する前にこの制限にかかります。大きな図は CLI から SVG に保存できます。
+
+## 論文用の図を作る
+
+`plot.publication` は仕上がり寸法と書体を決めた図を、Playground と Notebook でも表示できる JSON で返します。`plot.nature()` は 89 × 65 mm、Arial 7 pt、1 列で、内向きの目盛りと Okabe–Ito の 8 色を使います。`plot.nature_wide()` は 183 × 78 mm、2 列です。投稿先の最新の規定に合わせて寸法を調整してください。
+
+```shiki
+import std.plot as plot
+
+fn figure() -> Result[String, String] {
+  let x = plot.Axis { label: "Time", low: 0.0, high: 4.0, intervals: 4 }
+  let y = plot.Axis { label: "σ_{ion}", low: 0.0, high: 8.0, intervals: 4 }
+  let t = ("s", [0.5, 1.5, 2.5, 3.5])
+  let points = plot.scatter("Li^{+}", t, ("S cm^{-1}", [1.2, 2.3, 3.8, 5.8]))
+  let bars = plot.error_bars(points, [0.8, 2.0, 3.5, 5.5], [1.6, 2.6, 4.1, 6.1])
+  let data = plot.axes(x, y, [plot.stroke(bars, 0.6, "diamond", "solid")])
+  plot.publication("Ionic conductivity", plot.nature(), [plot.tile(data)])
+}
+
+fn main() effects { Console } {
+  match figure() {
+    Ok(json) => println(json),
+    Err(message) => println(message),
+  }
+}
+```
+
+`plot.error_bars(series, lower, upper)` と `plot.band(series, lower, upper)` には各点の y と同じ単位で下限と上限の**座標**を渡します。たとえば 1.2 ± 0.4 の点には 0.8 と 1.6 を渡します。区間は測定値を含み、軸の範囲内に収めます。帯の x は昇順で 2 点以上必要です。区間のない系列は `plot.trace(series)` で包みます。
+
+- `plot.mm(89.0, 65.0, "Helvetica", 6.0, 1)` の引数は幅、高さ、書体、文字の pt 数、列数です。`plot.inch` では最初の 2 つがインチです。各辺 25〜500 mm、4〜24 pt、1〜12 列を指定できます。ラベルには Unicode や `Li^{+}`、`cm^{-1}`、`σ_{ion}` のような波括弧付きの上付き・下付きが使えます。
+- `plot.layout(style, ["#0072B2", "#D55E00"], "bottom-right", false, 2)` は配色、凡例の位置、内向きかどうか、主目盛り間の副目盛り数（0〜9）を設定します。色は `#RRGGBB` を 1〜32 個、順に繰り返します。`plot.okabe_ito()` で既定の配色に戻せます。凡例は `top-left`、`top-right`、`bottom-left`、`bottom-right`、`none` から選びます。
+- `plot.stroke(trace, 0.8, "circle", "dash")` は線幅（0.1〜8 pt）、マーカー、線種を設定します。マーカーは `circle`、`square`、`diamond`、`triangle`、`plus`、`none`、線種は `solid`、`dash`、`dot`、`dash-dot` です。散布図にはマーカーが必要です。
+
+### 複数のパネルと等高線
+
+`examples/plot/grid.shiki` は 2 枚を横に並べます。パネルは左から右、上から下へ並び、2 枚以上なら a、b、c とラベルが付きます。`plot.Tile { axes: a, label: "A", inset: Some(small) }` のようにラベルを指定し、右上に別の座標系の小図を入れられます。目盛りや凡例が重なる場合は図を広げるか、区間数を減らします。
+
+- `plot.Axes` の `right` に `Some(axis)` を設定すると、`plot.secondary(trace)` が右側の線形軸に対応します。横軸と左縦軸は `log_x`、`log_y` で対数表示に切り替えられます。単位は軸ごとに一致させます。
+- `field: Some(field)` で `plot.Field` を重ねられます。`rows` と `columns` は各 2〜128 です。`z` は左下から右へ、次の行はその上へ並ぶ値の配列です。セルは画面上で等間隔です。`heat: true` で塗り、`levels` に昇順で最大 24 個の等高線の値を指定します。等高線は隣り合うセルの中心を結んだ三角形上で線形補間します。`colors` は `plot.viridis()` または 2〜32 色の配列、`colorbar: true` で値の範囲を表示します。
+
+### CLI で印刷用に保存する
+
+`examples/plot/publication.shiki` は上の点に推定直線と帯も加えます。`shiki plot` は標準出力に図を 1 件だけ出すプログラムを既定の権限で実行し、`-o` に指定した新規ファイルを作ります。入力を `-` にすると標準入力から同じ JSON を読めます。入力データにファイル権限が必要なら、`shiki run ... --policy ...` の結果をパイプで渡します。プログラム内で SVG 文字列を使う場合は `plot.to_svg(figure()?)?` とします。
+
+```sh
+./shiki plot examples/plot/publication.shiki -o figure.svg
+./shiki plot examples/plot/publication.shiki -o figure.pdf
+./shiki plot examples/plot/publication.shiki -o figure.eps
+./shiki plot examples/plot/publication.shiki -o figure.png --dpi 600
+./shiki run examples/plot/grid.shiki | ./shiki plot - -o grid.tiff --dpi 720
+pdfinfo figure.pdf
+pdffonts figure.pdf
+```
+
+SVG は外部ツール不要です。PDF、EPS、PNG、TIFF は Inkscape 1.x、TIFF は加えて ImageMagick の `convert` を PATH に置きます。解像度は既定 600 dpi、指定範囲 72〜2400 dpi で、ラスター化は 6,400 万画素までです。PDF ではフォントを埋め込み、EPS では文字をアウトライン化します。指定書体が無いと代替されるため、投稿前に `pdffonts` の書体と `emb` 列を確認します。89 × 65 mm なら `pdfinfo` のページサイズは約 252.28 × 184.25 pt です。
+
+`plot.publication` の JSON は最大 2 MiB です。物理寸法を保持するためブラウザでは静止画として表示します。Playground は Wasm で動作します。JavaScript トランスパイラは図の JSON エンコードに未対応です。単体のネイティブ・Wasm プログラムを生成する場合、論文用の関数は `shiki runtime fetch` で事前に依存を用意します。

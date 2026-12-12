@@ -17,6 +17,7 @@ mod schema;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
 pub use host::{Policy, wit::wit_bindings};
+pub use standard::plot::render_plot_json;
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 pub struct Policy;
