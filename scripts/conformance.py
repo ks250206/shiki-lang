@@ -126,6 +126,8 @@ def scalar_text(cli, work):
   println("🍎式ABC".substring(1, 4))
   println("🍎式ABC".find("A"))
   println("🍎式".chars().collect())
+  println("🍎式".chars().rev().collect())
+  println([3, 5].iter().max().map(fn(v: Int) { v.min(4) ** 2 }).unwrap())
   println("　a  b　".split_whitespace())
   println("Straße".to_upper() + "É".to_lower())
   println("🍎式".replace("", "|"))
@@ -146,6 +148,8 @@ def scalar_text(cli, work):
 Some(式AB)
 Some(2)
 [🍎, 式]
+[式, 🍎]
+16
 [a, b]
 STRASSEé
 |🍎|式|
