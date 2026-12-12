@@ -41,6 +41,9 @@ pub struct Policy {
     read_root: Option<PathBuf>,
     create_root: Option<PathBuf>,
     modify_root: Option<PathBuf>,
+    /// One root for every file operation and the operations it allows (ADR 0068).
+    #[serde(rename = "files")]
+    file_grant: Option<files::Grant>,
     file_limit: Bound<{ files::TEXT_LIMIT }, { 64 * 1024 * 1024 }>,
     #[serde(skip)]
     files: Files,
@@ -230,12 +233,26 @@ impl Policy {
         for identity in &mut policy.tls_listen {
             identity.resolve(base).map_err(|e| e.to_string())?;
         }
-        policy.files = Files::open(
-            base,
-            policy.read_root.as_deref(),
-            policy.create_root.as_deref(),
-            policy.modify_root.as_deref(),
-        )
+        policy.files = match &policy.file_grant {
+            Some(grant) => {
+                if policy.read_root.is_some()
+                    || policy.create_root.is_some()
+                    || policy.modify_root.is_some()
+                {
+                    return Err(
+                        "files cannot be combined with read_root, create_root or modify_root"
+                            .into(),
+                    );
+                }
+                Files::unified(base, grant)
+            }
+            None => Files::open(
+                base,
+                policy.read_root.as_deref(),
+                policy.create_root.as_deref(),
+                policy.modify_root.as_deref(),
+            ),
+        }
         .map_err(|e| e.to_string())?;
         Ok(policy)
     }
@@ -421,7 +438,8 @@ impl Policy {
             }
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
             | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
-            | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" => {
+            | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close"
+            | "Fs.replace_text" | "Fs.replace_bytes" => {
                 return self.files.call(name, a, self.file_limit.0);
             }
             "Sql.transaction" | "Sql.transaction_params" => {

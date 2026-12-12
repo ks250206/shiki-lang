@@ -947,6 +947,81 @@ assert.equal((await read("sub/new",readOnly)).value,"new");
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24"]
+fn unified_file_root_matches_the_interpreter_and_rejects_mixed_grants() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir_all(dir.join("policy/work")).unwrap();
+    fs::write(dir.join("policy/work/a"), "あ").unwrap();
+    fs::write(
+        dir.join("policy/host.json"),
+        r#"{"files":{"root":"work","allow":["read","create"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("files.shiki"),
+        r#"
+pub async fn read(path: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.read_text(path)
+}
+pub async fn save(path: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_text(path, "new")
+}
+async fn main() effects { Async, FileSystem, Console } {
+  println(await read("a"))
+  println(await save("b"))
+  println(await read("b"))
+  println((await save("b")).is_err())
+  println(await read("../a"))
+}
+"#,
+    )
+    .unwrap();
+    let run = |target| {
+        success(cli(
+            dir,
+            &[
+                "run",
+                "files.shiki",
+                "--target",
+                target,
+                "--policy",
+                "policy/host.json",
+            ],
+        ))
+    };
+    let expected = run("interpreter");
+    assert!(
+        expected.starts_with("Ok(あ)\nOk(())\nOk(new)\ntrue\nErr("),
+        "{expected}"
+    );
+    fs::remove_file(dir.join("policy/work/b")).unwrap();
+    assert_eq!(run("js"), expected);
+    success(cli(
+        dir,
+        &["build", "files.shiki", "--target", "js", "-o", "files.mjs"],
+    ));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {read, save} from "./files.mjs";
+const both = { files: { root: "policy/work", allow: ["read", "create"] } };
+const readOnly = { files: { root: "policy/work", allow: ["read"] } };
+assert.deepEqual(await read("a", both), {tag:"Ok",value:"あ"});
+assert.equal((await save("c", readOnly)).tag, "Err");
+assert.equal((await save("c", both)).tag, "Ok");
+assert.equal((await read("c", readOnly)).value, "new");
+await assert.rejects(read("a", { ...both, read_root: "policy/work" }), TypeError);
+await assert.rejects(read("a", { files: { root: "policy/work", allow: [] } }), TypeError);
+await assert.rejects(read("a", { files: { root: "policy/work", allow: ["write"] } }), TypeError);
+await assert.rejects(read("a", { files: { root: "policy/work", allow: ["read"], extra: 1 } }), TypeError);
+"#,
+    );
+}
+
+#[test]
 #[ignore = "requires Node.js 24"]
 fn fetch_checks_the_socket_before_io_and_does_not_follow_redirects() {
     let temp = tempdir().unwrap();
