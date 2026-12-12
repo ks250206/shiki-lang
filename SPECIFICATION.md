@@ -340,6 +340,8 @@ async fn get_data(url: Url) -> Result[Response, HttpError]
 
 Effect は何をするかを示す静的契約であり権限そのものではない。実行は capability token とホスト policy によって制限する。ファイルは root/path、ネットワークは host/port、プロセスは executable/args 等に限定できる。デフォルト拒否。外部入力は検査し、制約付き型へ変換する。決定論的 seeded RNG は値として扱えば純粋に実装可能。外部 RNG は Random effect。
 
+開発版の多相効果行と同期の Console 操作は [ADR 0050](specification/0050-effects.md)、型付きの独自操作と非同期タスクのハンドラーは [ADR 0060](specification/0060-host-effects.md) に従う。捕捉した操作だけを処理し、残る操作の効果と権限を検査する。継続は値として公開しない。
+
 ### 6.3 非同期・並行性
 
 async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn で開始する（関数本体の副作用はその時点で発生）。型注釈の結果 T は await 後の型。Task を無制限に複製して同じ操作を二重実行しない。アフィンな Task/JoinHandle を推奨。構造化並行性を既定とし、親 scope は子タスク終了を待ち、失敗・キャンセル時に子をキャンセルして後始末する。タイムアウト、deadline、Channel、select、Semaphore、Mutex、Atomic、backpressure を提供する。detached task は明示的な権限付き API に限定。
@@ -493,6 +495,8 @@ v1.16 開発版の物理量と図の表示・保存は [ADR 0029](specification/
 v1.18 開発版では [総称実装と契約](specification/0031-generics.md)、[整数幅と低精度の演算](specification/0032-precision.md)、[型付き外部応答とタスクグループ](specification/0033-host.md)、[複数ファイルの検査と計測](specification/0034-tools.md)、[代数的データ・依存型・時相条件の検証](specification/0035-verification.md)、[構文回復・複数診断と所有権](specification/0036-diagnostics.md)、[署名付きの取得](specification/0037-mirror.md)、[循環グラフの一時ヒープ](specification/0038-graph-lifetime.md) の範囲を実装する。各設計記録に対象と制限を示す。
 
 v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い、2階微分、対応GPUでの倍精度、重回帰と多クラス分類、7言語への表示切替、形式変換・日時・画像処理の単体ビルドを提供する。
+
+開発版の再現可能な乱数、OS 乱数および暗号処理は [ADR 0059](specification/0059-crypto.md) に従う。HTTP のメッセージ、接続、TLS 終端と HTTP/2 を [ADR 0061](specification/0061-http.md)、WebSocket のセッションを [ADR 0062](specification/0062-websocket.md) に定める。
 
 ### 9.1 レイヤー
 

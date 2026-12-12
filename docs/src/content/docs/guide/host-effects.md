@@ -134,3 +134,32 @@ Ok(3)
 `Http.handle` で `Http.get` を直接囲むと、上の例のように `Network` を省けます。自作の非同期関数を囲む場合、関数内で TCP や HTTPS を使う可能性があるので `Network` は残ります。ファイルの読み込みと `FileSystem` も同じです。差し替えていない操作には通常の権限検査が働きます。
 
 標準インタプリタで [実行例](https://github.com/ks250206/shiki-lang/blob/main/examples/host-effects.shiki) を試すには `shiki run examples/host-effects.shiki` を実行します。
+
+## 実際のクライアントから 404 を受け取るテスト
+
+[HTTP のクライアント](../http-server/)が返すステータス、重複ヘッダー、バイナリ本文を確認します。`web.request` の内部で呼び出す `Http.request` だけを差し替えます。ネットワーク権限は不要です。`web.request` は非同期関数なので、宣言には `Network` が残ります。
+
+```shiki
+import std.http
+import std.web
+
+fn fake(address: String, method: String, path: String, headers: Array[(String, String)], body: Array[Int]) -> Result[(Int, Array[(String, String)], Array[Int]), String] {
+  assert method == "GET" && path == "/missing"
+  Ok((404, [("x-tag", "first"), ("x-tag", "second")], [0, 255]))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let request = http.request("GET", "/missing")
+  let reply = (await Http.handle_request(web.request("127.0.0.1:80", request), fake))?
+  println(reply.status)
+  println(http.header_values(reply.headers, "X-Tag"))
+  println(reply.body)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+404
+[first, second]
+[0, 255]
+```
