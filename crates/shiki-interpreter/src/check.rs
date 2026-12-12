@@ -762,9 +762,9 @@ impl Checker<'_> {
                 let join = matches!(&args[1].kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
-            "Ai.generate" | "Rpc.call" | "Sql.query" => {
+            "Ai.generate" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {
                 let data = self.inf.fresh();
-                let table = n.text == "Sql.query";
+                let table = matches!(n.text.as_str(), "Sql.query" | "Sql.transaction");
                 self.codecs.push((n.span, data.clone(), table));
                 match n.text.as_str() {
                     "Ai.generate" => {
@@ -772,6 +772,7 @@ impl Checker<'_> {
                         ("Network", vec![Str], data)
                     }
                     "Rpc.call" => ("Network", vec![Str, Str, ints()], data),
+                    "Sql.transaction" => ("Database", vec![Str, Ty::Array(Box::new(ints()))], data),
                     _ => ("Database", vec![Str, ints()], data),
                 }
             }

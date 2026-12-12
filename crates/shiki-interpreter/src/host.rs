@@ -1,5 +1,6 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::{codec::Shape, value::Value};
+mod database;
 mod files;
 mod gc;
 mod network;
@@ -46,6 +47,7 @@ pub struct Policy {
     ai: Option<Ai>,
     processes: Vec<Vec<String>>,
     sqlite: bool,
+    database: Option<database::Database>,
     c_abs: bool,
     wit: Option<PathBuf>,
 }
@@ -155,6 +157,9 @@ impl Policy {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let mut policy: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let base = Path::new(path).parent().unwrap_or(Path::new("."));
+        if let Some(db) = &mut policy.database {
+            db.resolve(base).map_err(|e| e.to_string())?;
+        }
         policy.files = Files::open(
             base,
             policy.read_root.as_deref(),
@@ -254,6 +259,14 @@ impl Policy {
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
             | "Fs.create_dir" | "Fs.list" => {
                 return self.files.call(name, a);
+            }
+            "Sql.transaction" => {
+                return self.database.as_ref().ok_or_else(denied)?.run(
+                    ctrl,
+                    text(&a[0]),
+                    array(&a[1]),
+                    schema.expect("checked transaction result"),
+                );
             }
             "Sql.query_int" | "Sql.query" => {
                 if !self.sqlite {

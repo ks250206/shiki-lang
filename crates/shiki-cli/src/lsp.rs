@@ -368,7 +368,7 @@ impl Server {
                 "Tcp" => &["exchange", "connect", "read", "write", "close"],
                 "WebSocket" => &["exchange"],
                 "Rpc" => &["call", "call_int"],
-                "Sql" => &["query", "query_int"],
+                "Sql" => &["query", "query_int", "transaction"],
                 "Process" => &["run"],
                 "Clock" => &["now_millis", "monotonic_nanos"],
                 "Csv" | "Json" | "Toml" | "Yaml" => &["encode", "decode"],
