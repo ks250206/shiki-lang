@@ -22,6 +22,11 @@ pub struct Expr {
   pub root: Node,
 }
 
+// Tree walks follow the tree's height, not the parser's nesting depth: a
+// chain such as a + b + ... is as tall as it is long. Runtime values nest at
+// most 512 levels (two per node), so no tree is taller than 256.
+fn max_tree_depth() -> Int { 256 }
+
 fn node_neg(a: Node) -> Node { Neg([a]) }
 fn node_bin(op: String, a: Node, b: Node) -> Node { Bin(op, [a, b]) }
 fn node_call(name: String, a: Node) -> Node { Call(name, [a]) }
@@ -111,110 +116,119 @@ fn tokenize(source: String) -> Result[Array[Tok], String] {
   Ok(toks)
 }
 
-// --- Recursive-descent parser (depth counts only actual nesting: parens, calls, unary, '^') ---
+// --- Recursive-descent parser ---
+// `depth` counts nesting (parens, calls, unary, '^') to bound recursion. Each
+// parser also returns the height of the tree it built: a chain such as
+// a + b + c is as tall as it is long, and runtime values may only nest 512
+// deep (two levels per node), so trees taller than max_parse_height() are
+// rejected here with an Err instead of trapping later. The limit leaves room
+// for diff, which roughly doubles the height.
 
-fn parse_expr_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
-  if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
-  let (lhs0, next0) = parse_term_at(toks, pos, depth)?
-  let mut lhs = lhs0
-  let mut cur = next0
-  while cur < toks.len() {
-    match toks[cur] {
-      TOp("+") => {
-        let (rhs, nxt) = parse_term_at(toks, cur + 1, depth)?
-        lhs = node_bin("+", lhs, rhs)
-        cur = nxt
-      }
-      TOp("-") => {
-        let (rhs, nxt) = parse_term_at(toks, cur + 1, depth)?
-        lhs = node_bin("-", lhs, rhs)
-        cur = nxt
-      }
-      _ => break,
-    }
-  }
-  Ok((lhs, cur))
+fn max_parse_height() -> Int { 100 }
+
+fn taller(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+
+fn check_height(h: Int) -> Result[Int, String] {
+  if h > max_parse_height() { return Err("expression tree too deep (max 100 levels)") }
+  Ok(h)
 }
 
-fn parse_term_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+fn parse_expr_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int, Int), String] {
   if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
-  let (lhs0, next0) = parse_unary_at(toks, pos, depth)?
+  let (lhs0, next0, h0) = parse_term_at(toks, pos, depth)?
   let mut lhs = lhs0
   let mut cur = next0
+  let mut h = h0
   while cur < toks.len() {
-    match toks[cur] {
-      TOp("*") => {
-        let (rhs, nxt) = parse_unary_at(toks, cur + 1, depth)?
-        lhs = node_bin("*", lhs, rhs)
-        cur = nxt
-      }
-      TOp("/") => {
-        let (rhs, nxt) = parse_unary_at(toks, cur + 1, depth)?
-        lhs = node_bin("/", lhs, rhs)
-        cur = nxt
-      }
+    let op = match toks[cur] {
+      TOp("+") => "+",
+      TOp("-") => "-",
       _ => break,
     }
+    let (rhs, nxt, rh) = parse_term_at(toks, cur + 1, depth)?
+    lhs = node_bin(op, lhs, rhs)
+    h = check_height(1 + taller(h, rh))?
+    cur = nxt
   }
-  Ok((lhs, cur))
+  Ok((lhs, cur, h))
+}
+
+fn parse_term_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int, Int), String] {
+  if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
+  let (lhs0, next0, h0) = parse_unary_at(toks, pos, depth)?
+  let mut lhs = lhs0
+  let mut cur = next0
+  let mut h = h0
+  while cur < toks.len() {
+    let op = match toks[cur] {
+      TOp("*") => "*",
+      TOp("/") => "/",
+      _ => break,
+    }
+    let (rhs, nxt, rh) = parse_unary_at(toks, cur + 1, depth)?
+    lhs = node_bin(op, lhs, rhs)
+    h = check_height(1 + taller(h, rh))?
+    cur = nxt
+  }
+  Ok((lhs, cur, h))
 }
 
 // Unary binds looser than '^' so `-x^2` parses as `-(x^2)` and `2^-x` parses as `2^(-x)`.
-fn parse_unary_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+fn parse_unary_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int, Int), String] {
   if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
   if pos >= toks.len() { return Err("unexpected end of expression") }
   match toks[pos] {
     TOp("-") => {
-      let (inner, nxt) = parse_unary_at(toks, pos + 1, depth + 1)?
-      Ok((node_neg(inner), nxt))
+      let (inner, nxt, h) = parse_unary_at(toks, pos + 1, depth + 1)?
+      Ok((node_neg(inner), nxt, check_height(h + 1)?))
     }
     TOp("+") => parse_unary_at(toks, pos + 1, depth + 1),
     _ => parse_power_at(toks, pos, depth),
   }
 }
 
-fn parse_power_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+fn parse_power_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int, Int), String] {
   if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
-  let (base, cur) = parse_primary_at(toks, pos, depth)?
+  let (base, cur, bh) = parse_primary_at(toks, pos, depth)?
   if cur < toks.len() {
     match toks[cur] {
       TOp("^") => {
-        let (exp, nxt) = parse_unary_at(toks, cur + 1, depth + 1)?
-        return Ok((node_bin("^", base, exp), nxt))
+        let (exp, nxt, eh) = parse_unary_at(toks, cur + 1, depth + 1)?
+        return Ok((node_bin("^", base, exp), nxt, check_height(1 + taller(bh, eh))?))
       }
       _ => (),
     }
   }
-  Ok((base, cur))
+  Ok((base, cur, bh))
 }
 
-fn parse_primary_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int), String] {
+fn parse_primary_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int, Int), String] {
   if depth > 64 { return Err("expression nesting depth exceeded (max 64)") }
   if pos >= toks.len() { return Err("unexpected end of expression") }
   match toks[pos] {
-    TNum(v) => Ok((Num(v), pos + 1)),
+    TNum(v) => Ok((Num(v), pos + 1, 1)),
     TIdent(name) => {
       if pos + 1 < toks.len() {
         match toks[pos + 1] {
           TLParen => {
             if !is_known_fn(name) { return Err("unknown function: " + name) }
-            let (arg, after_arg) = parse_expr_at(toks, pos + 2, depth + 1)?
+            let (arg, after_arg, h) = parse_expr_at(toks, pos + 2, depth + 1)?
             if after_arg >= toks.len() { return Err("missing ')' after function argument") }
             match toks[after_arg] {
-              TRParen => return Ok((node_call(name, arg), after_arg + 1)),
+              TRParen => return Ok((node_call(name, arg), after_arg + 1, check_height(h + 1)?)),
               _ => return Err("expected ')' after function argument"),
             }
           }
           _ => (),
         }
       }
-      Ok((Var(name), pos + 1))
+      Ok((Var(name), pos + 1, 1))
     }
     TLParen => {
-      let (inner, after) = parse_expr_at(toks, pos + 1, depth + 1)?
+      let (inner, after, h) = parse_expr_at(toks, pos + 1, depth + 1)?
       if after >= toks.len() { return Err("missing closing ')'") }
       match toks[after] {
-        TRParen => Ok((inner, after + 1)),
+        TRParen => Ok((inner, after + 1, h)),
         _ => Err("expected closing ')'"),
       }
     }
@@ -225,7 +239,7 @@ fn parse_primary_at(toks: Array[Tok], pos: Int, depth: Int) -> Result[(Node, Int
 pub fn parse(source: String) -> Result[Expr, String] {
   let toks = tokenize(source)?
   if toks.is_empty() { return Err("empty expression") }
-  let (root, next) = parse_expr_at(toks, 0, 0)?
+  let (root, next, _) = parse_expr_at(toks, 0, 0)?
   if next != toks.len() { return Err("unexpected trailing tokens in expression") }
   Ok(Expr { root: root })
 }
@@ -247,7 +261,7 @@ fn check_finite(v: F64, ctx: String) -> Result[F64, String] {
 }
 
 fn eval_node(node: Node, vars: Array[(String, F64)], depth: Int) -> Result[F64, String] {
-  if depth > 128 { return Err("expression evaluation depth exceeded") }
+  if depth > max_tree_depth() { return Err("expression evaluation depth exceeded") }
   match node {
     Num(x) => check_finite(x, "number"),
     Var(name) => {
@@ -291,7 +305,7 @@ fn eval_node(node: Node, vars: Array[(String, F64)], depth: Int) -> Result[F64, 
 }
 
 fn collect_vars_depth(node: Node, acc: Array[String], depth: Int) -> Array[String] {
-  if depth > 128 { return acc }
+  if depth > max_tree_depth() { return acc }
   match node {
     Num(_) => acc,
     Var(name) => {
@@ -304,7 +318,7 @@ fn collect_vars_depth(node: Node, acc: Array[String], depth: Int) -> Array[Strin
 }
 
 fn depends_on(node: Node, v: String, depth: Int) -> Bool {
-  if depth > 128 { return true }
+  if depth > max_tree_depth() { return true }
   match node {
     Num(_) => false,
     Var(name) => name == v,
@@ -315,7 +329,7 @@ fn depends_on(node: Node, v: String, depth: Int) -> Bool {
 }
 
 fn diff_node(node: Node, v: String, depth: Int) -> Result[Node, String] {
-  if depth > 64 { return Err("differentiation nesting depth exceeded") }
+  if depth > max_tree_depth() { return Err("differentiation nesting depth exceeded") }
   if !depends_on(node, v, 0) { return Ok(Num(0.0)) }
   match node {
     Num(_) => Ok(Num(0.0)),
@@ -376,7 +390,7 @@ fn diff_node(node: Node, v: String, depth: Int) -> Result[Node, String] {
 }
 
 fn simplify_node(node: Node, depth: Int) -> Node {
-  if depth > 128 { return node }
+  if depth > max_tree_depth() { return node }
   match node {
     Num(x) => Num(x),
     Var(s) => Var(s),
@@ -461,7 +475,7 @@ fn is_negative_num(node: Node) -> Bool {
 }
 
 fn format_node(node: Node, depth: Int) -> String {
-  if depth > 128 { return "..." }
+  if depth > max_tree_depth() { return "..." }
   match node {
     Num(x) => x.to_string(),
     Var(s) => s,

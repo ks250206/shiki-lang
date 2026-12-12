@@ -768,3 +768,45 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn review_fixes_for_expr_schema_and_colormaps() {
+    verify(
+        r##"
+import std.expr
+import std.schema
+import std.serde
+import std.color
+import std.test
+
+fn chain(n: Int, op: String) -> String {
+  let mut src = "x"
+  for _ in 0..<n { src = src + " " + op + " x" }
+  src
+}
+
+fn main() {
+  // A flat chain is as tall as it is long: 99 terms evaluate, print and
+  // differentiate; a taller tree is an Err, never a runtime trap.
+  let sum = expr.parse(chain(98, "+")).unwrap()
+  assert sum.eval([("x", 2.0)]).unwrap() == 198.0
+  assert sum.to_string() == chain(98, "+")
+  assert sum.diff("x").unwrap().simplify().eval([("x", 2.0)]).unwrap() == 99.0
+  assert sum.variables() == ["x"]
+  assert expr.parse(chain(400, "*")).is_err()
+  assert expr.parse(chain(400, "-")).is_err()
+
+  // format is an annotation in Draft 2020-12; $ref still fails closed.
+  let s = serde.parse_json("{\"type\":\"string\",\"format\":\"email\"}").unwrap()
+  assert schema.is_valid(s, serde.Text("not checked")).unwrap()
+  assert schema.validate(serde.parse_json("{\"$ref\":\"#/a\"}").unwrap(), serde.Null).is_err()
+
+  // Colormap stops match matplotlib at t = 0.5.
+  let v = color.viridis(0.5).unwrap()
+  assert test.approx_eq(v.r, 0.1276, 1e-4) && test.approx_eq(v.g, 0.5669, 1e-4) && test.approx_eq(v.b, 0.5506, 1e-4)
+  let p = color.plasma(0.25).unwrap()
+  assert test.approx_eq(p.r, 0.4949, 1e-4) && test.approx_eq(p.g, 0.0120, 1e-4)
+}
+"##,
+    );
+}

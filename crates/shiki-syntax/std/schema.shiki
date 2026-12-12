@@ -29,6 +29,8 @@ fn is_supported_or_annotation_keyword(k: String) -> Bool {
   let annotations = [
     "$schema", "$id", "$anchor", "$defs", "definitions", "$comment", "$vocabulary",
     "title", "description", "default", "examples", "readOnly", "writeOnly", "deprecated",
+    // Annotation-only by default in Draft 2020-12 (format-annotation vocabulary).
+    "format", "contentEncoding", "contentMediaType",
   ]
   annotations.contains(k)
 }
