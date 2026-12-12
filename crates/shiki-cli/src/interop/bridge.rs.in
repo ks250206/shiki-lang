@@ -1,0 +1,93 @@
+// Boundary conversions use the compiler's checked signature. Internal
+// Value layout and allocation ownership never cross the foreign ABI.
+trait Bridge: Sized {
+    fn into_value(self) -> V;
+    fn from_value(value: V) -> Self;
+}
+
+macro_rules! scalar {
+    ($ty:ty, $tag:ident) => {
+        impl Bridge for $ty {
+            fn into_value(self) -> V {
+                V::Lit(Literal::$tag(self))
+            }
+            fn from_value(value: V) -> Self {
+                let V::Lit(Literal::$tag(x)) = value else {
+                    unreachable!()
+                };
+                x
+            }
+        }
+    };
+}
+scalar!(i64, Int);
+scalar!(bool, Bool);
+scalar!(f64, Float);
+scalar!(char, Char);
+scalar!(String, String);
+
+impl Bridge for () {
+    fn into_value(self) -> V {
+        UNIT
+    }
+    fn from_value(_: V) {}
+}
+
+impl Bridge for f32 {
+    fn into_value(self) -> V {
+        V::Lit(Literal::Narrow(Dtype::F32, self.into()))
+    }
+    fn from_value(value: V) -> Self {
+        let V::Lit(Literal::Narrow(Dtype::F32, x)) = value else {
+            unreachable!()
+        };
+        x as f32
+    }
+}
+
+impl<T: Bridge> Bridge for Vec<T> {
+    fn into_value(self) -> V {
+        must(V::array(
+            self.into_iter().map(T::into_value).collect(),
+            Span::default(),
+        ))
+    }
+    fn from_value(value: V) -> Self {
+        let V::Array(xs, _) = value else {
+            unreachable!()
+        };
+        xs.iter().cloned().map(T::from_value).collect()
+    }
+}
+
+impl<T: Bridge> Bridge for Option<T> {
+    fn into_value(self) -> V {
+        let tag = if self.is_some() { "Some" } else { "None" };
+        must(V::variant(
+            tag,
+            self.into_iter().map(T::into_value).collect(),
+            Span::default(),
+        ))
+    }
+    fn from_value(value: V) -> Self {
+        variant(&value, "Some").then(|| T::from_value(part(&value, 0).clone()))
+    }
+}
+
+impl<T: Bridge, E: Bridge> Bridge for Result<T, E> {
+    fn into_value(self) -> V {
+        let (tag, item) = match self {
+            Ok(v) => ("Ok", v.into_value()),
+            Err(e) => ("Err", e.into_value()),
+        };
+        must(V::variant(tag, vec![item], Span::default()))
+    }
+    fn from_value(value: V) -> Self {
+        let item = part(&value, 0).clone();
+        if variant(&value, "Ok") {
+            Ok(T::from_value(item))
+        } else {
+            Err(E::from_value(item))
+        }
+    }
+}

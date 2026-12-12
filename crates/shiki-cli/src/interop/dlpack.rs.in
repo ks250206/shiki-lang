@@ -1,0 +1,228 @@
+// DLPack CPU ABI. Accept either header on input and export "dltensor".
+pub mod dlpack {
+    use super::{Bridge, Dtype, Numeric, Span, V, science};
+    use std::{ffi::c_void, ptr, slice, sync::Arc};
+
+    #[repr(C)]
+    pub struct DLDevice {
+        pub device_type: i32,
+        pub device_id: i32,
+    }
+    #[repr(C)]
+    pub struct DLDataType {
+        pub code: u8,
+        pub bits: u8,
+        pub lanes: u16,
+    }
+    #[repr(C)]
+    pub struct DLTensor {
+        pub data: *mut c_void,
+        pub device: DLDevice,
+        pub ndim: i32,
+        pub dtype: DLDataType,
+        pub shape: *mut i64,
+        pub strides: *mut i64,
+        pub byte_offset: u64,
+    }
+    #[repr(C)]
+    pub struct DLManagedTensor {
+        pub dl_tensor: DLTensor,
+        pub manager_ctx: *mut c_void,
+        pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
+    }
+
+    #[repr(C)]
+    pub struct DLPackVersion {
+        pub major: u32,
+        pub minor: u32,
+    }
+    #[repr(C)]
+    pub struct DLManagedTensorVersioned {
+        pub version: DLPackVersion,
+        pub manager_ctx: *mut c_void,
+        pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensorVersioned)>,
+        pub flags: u64,
+        pub dl_tensor: DLTensor,
+    }
+
+    enum Storage {
+        F32(Vec<f32>),
+        F64(Vec<f64>),
+    }
+
+    pub struct Tensor {
+        shape: Vec<i64>,
+        data: Storage,
+    }
+
+    fn spec(shape: &[i64], dtype: Dtype) -> Result<Numeric, String> {
+        let dims = shape
+            .iter()
+            .map(|&n| usize::try_from(n).unwrap_or(0))
+            .collect();
+        Numeric::tensor(dtype, dims, Span::default()).map_err(|d| d.message)
+    }
+
+    impl Tensor {
+        pub fn from_f64(shape: Vec<i64>, data: Vec<f64>) -> Result<Self, String> {
+            Self::new(shape, Storage::F64(data))
+        }
+        pub fn from_f32(shape: Vec<i64>, data: Vec<f32>) -> Result<Self, String> {
+            Self::new(shape, Storage::F32(data))
+        }
+        fn new(shape: Vec<i64>, data: Storage) -> Result<Self, String> {
+            let (dtype, len) = match &data {
+                Storage::F32(v) => (Dtype::F32, v.len()),
+                Storage::F64(v) => (Dtype::F64, v.len()),
+            };
+            spec(&shape, dtype)?;
+            if shape.iter().product::<i64>() != len as i64 {
+                return Err("tensor element count mismatch".into());
+            }
+            Ok(Self { shape, data })
+        }
+        pub fn shape(&self) -> &[i64] {
+            &self.shape
+        }
+        pub fn as_f64(&self) -> Option<&[f64]> {
+            if let Storage::F64(v) = &self.data {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        pub fn as_f32(&self) -> Option<&[f32]> {
+            if let Storage::F32(v) = &self.data {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        fn dtype(&self) -> Dtype {
+            match self.data {
+                Storage::F32(_) => Dtype::F32,
+                Storage::F64(_) => Dtype::F64,
+            }
+        }
+        pub(crate) fn check(&self, dtype: Dtype, shape: &[i64]) -> Result<(), String> {
+            if self.dtype() != dtype || self.shape != shape {
+                return Err(format!("expected {dtype:?} tensor with shape {shape:?}"));
+            }
+            Ok(())
+        }
+
+        /// Snapshot a synchronized, borrowed DLPack tensor. No ownership transfer.
+        ///
+        /// # Safety
+        /// The producer must supply valid shape/stride arrays and a readable
+        /// data allocation covering the stated elements, stable for this call.
+        pub unsafe fn copy_from_dlpack(t: &DLTensor) -> Result<Self, String> {
+            if (t.device.device_type, t.device.device_id) != (1, 0) {
+                return Err("DLPack requires synchronized CPU device (1, 0)".into());
+            }
+            let dtype = match (t.dtype.code, t.dtype.bits, t.dtype.lanes) {
+                (2, 32, 1) => Dtype::F32,
+                (2, 64, 1) => Dtype::F64,
+                _ => return Err("expected DLPack float32 or float64".into()),
+            };
+            if !(1..=8).contains(&t.ndim)
+                || t.shape.is_null()
+                || !t.shape.is_aligned()
+                || t.data.is_null()
+                || t.byte_offset != 0
+            {
+                return Err("invalid DLPack rank, pointers or offset".into());
+            }
+            let shape = unsafe { slice::from_raw_parts(t.shape, t.ndim as usize) };
+            spec(shape, dtype)?; // Enforce Shiki's allocation bound before multiplication.
+            let mut len = 1;
+            for i in (0..shape.len()).rev() {
+                if !t.strides.is_null()
+                    && (!t.strides.is_aligned() || unsafe { *t.strides.add(i) } != len)
+                {
+                    return Err("expected C-contiguous DLPack strides".into());
+                }
+                len *= shape[i];
+            }
+            let data = match dtype {
+                Dtype::F32 if t.data.cast::<f32>().is_aligned() => Storage::F32(
+                    unsafe { slice::from_raw_parts(t.data.cast(), len as usize) }.to_vec(),
+                ),
+                Dtype::F64 if t.data.cast::<f64>().is_aligned() => Storage::F64(
+                    unsafe { slice::from_raw_parts(t.data.cast(), len as usize) }.to_vec(),
+                ),
+                _ => return Err("unaligned DLPack data".into()),
+            };
+            Ok(Self {
+                shape: shape.to_vec(),
+                data,
+            })
+        }
+
+        /// Move storage to a consumer. Call the returned deleter exactly once
+        /// when the final view is dropped. Never free the data separately.
+        pub fn into_dlpack(self) -> *mut DLManagedTensor {
+            let mut owner = Box::new(self);
+            let (bits, data) = match &mut owner.data {
+                Storage::F32(v) => (32, v.as_mut_ptr().cast()),
+                Storage::F64(v) => (64, v.as_mut_ptr().cast()),
+            };
+            let dl_tensor = DLTensor {
+                data,
+                device: DLDevice {
+                    device_type: 1,
+                    device_id: 0,
+                },
+                ndim: owner.shape.len() as i32,
+                dtype: DLDataType {
+                    code: 2,
+                    bits,
+                    lanes: 1,
+                },
+                shape: owner.shape.as_mut_ptr(),
+                strides: ptr::null_mut(), // compact row-major (unversioned ABI)
+                byte_offset: 0,
+            };
+            Box::into_raw(Box::new(DLManagedTensor {
+                dl_tensor,
+                manager_ctx: Box::into_raw(owner).cast(),
+                deleter: Some(release),
+            }))
+        }
+    }
+
+    unsafe extern "C" fn release(t: *mut DLManagedTensor) {
+        let managed = unsafe { Box::from_raw(t) };
+        drop(unsafe { Box::from_raw(managed.manager_ctx.cast::<Tensor>()) });
+    }
+
+    impl Bridge for Tensor {
+        fn into_value(self) -> V {
+            let spec = spec(&self.shape, self.dtype()).unwrap();
+            let values = match self.data {
+                Storage::F32(v) => v.into_iter().map(f64::from).collect(),
+                Storage::F64(v) => v,
+            };
+            V::Data(Arc::new(science::Data {
+                spec,
+                values,
+                nodes: None,
+            }))
+        }
+        fn from_value(value: V) -> Self {
+            let V::Data(data) = value else { unreachable!() };
+            let science::Data { spec, values, .. } = Arc::unwrap_or_clone(data);
+            let Numeric::Tensor(dtype, shape) = spec else {
+                unreachable!()
+            };
+            Self {
+                shape: shape.into_iter().map(|n| n as i64).collect(),
+                data: match dtype {
+                    Dtype::F32 => Storage::F32(values.into_iter().map(|v| v as f32).collect()),
+                    Dtype::F64 => Storage::F64(values),
+                    _ => unreachable!(),
+                },
+            }
+        }
+    }
+}

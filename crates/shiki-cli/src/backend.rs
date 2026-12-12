@@ -1,3 +1,5 @@
+pub mod javascript;
+
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use shiki_interpreter::{ABI_VERSION, Checked};
@@ -13,11 +15,14 @@ fn io(e: std::io::Error) -> Diagnostic {
 
 // Guest stdout is streamed separately. Decode only the runtime error envelope.
 fn runtime_error(stderr: &str) -> Option<Diagnostic> {
-    let (position, rest) = stderr.trim().split_once(": error[")?;
+    let (position, rest) = stderr
+        .strip_suffix('\n')
+        .unwrap_or(stderr)
+        .split_once(": error[")?;
     let (code, msg) = rest.split_once("]: ")?;
     let code = [
         "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
-        "SHK-R008",
+        "SHK-R008", "SHK-R011",
     ]
     .into_iter()
     .find(|x| *x == code)?;
@@ -73,6 +78,7 @@ fn supported_compiler(version: &str) -> bool {
                 | "1.15.0-dev"
                 | "1.16.0-dev"
                 | "1.17.0-dev"
+                | "1.18.0-dev"
         )
     {
         return true;
@@ -326,8 +332,14 @@ fn abi_three_includes_preceding_development_builds_only() {
         return;
     }
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    // Milestones batched into the same build do not create new ABI records.
     for minor in 0..current.minor {
-        assert!(supported_compiler(&format!("1.{minor}.0-dev")));
+        let published = matches!(minor, 0..=18);
+        assert_eq!(
+            supported_compiler(&format!("1.{minor}.0-dev")),
+            published,
+            "1.{minor}.0-dev"
+        );
     }
     assert!(!supported_compiler(&format!(
         "1.{}.0-dev",

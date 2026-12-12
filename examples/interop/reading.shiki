@@ -1,0 +1,23 @@
+pub fn reading(index: Int, samples: Array[F64]) -> Result[F64, String] {
+  if index >= 0 && index < samples.len() {
+    Ok(samples[index])
+  } else {
+    Err("outside sample range")
+  }
+}
+
+pub fn fallback(value: Option[Int], default_value: Int) -> Int {
+  match value {
+    Some(x) => x,
+    None => default_value,
+  }
+}
+
+pub fn readings(indices: Array[Int], samples: Array[F64]) -> Array[Option[F64]] {
+  indices.iter().map(fn(i: Int) {
+      match reading(i, samples) {
+        Ok(value) => Some(value),
+        Err(_) => None,
+      }
+    }).collect()
+}

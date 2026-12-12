@@ -1,0 +1,13 @@
+pub fn gram(x: Tensor[F64, 2, 3]) -> Tensor[F64, 2, 2] {
+  x.matmul(x.transpose())
+}
+
+pub fn twice(x: Tensor[F32, 3]) -> Tensor[F32, 3] {
+  x + x
+}
+
+pub fn divide(x: Int, y: Int) -> Int
+  requires y != 0
+{
+  x / y
+}

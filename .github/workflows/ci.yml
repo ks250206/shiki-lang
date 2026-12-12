@@ -66,6 +66,33 @@ jobs:
       - run: cargo +stable test --locked --test backends --test distribution -- --ignored
       - run: cargo +stable run --locked -- fmt --check examples tests/conformance
 
+  interop:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Prepare binding consumers
+        run: |
+          rustup target add wasm32-unknown-unknown
+          python3 -m venv "$RUNNER_TEMP/consumers"
+          "$RUNNER_TEMP/consumers/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 wasmtime==51.0.0
+          echo "$RUNNER_TEMP/consumers/bin" >> "$GITHUB_PATH"
+          echo "SHIKI_PYTHON=$RUNNER_TEMP/consumers/bin/python" >> "$GITHUB_ENV"
+          npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-audit typescript@5.9.3
+          echo "$RUNNER_TEMP/ts/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Exercise JavaScript, TypeScript, WIT, components, DLPack
+        run: cargo test --locked -p shiki-cli --test javascript --test interop -- --ignored
+
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -276,7 +303,7 @@ jobs:
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [rust, release, core, guide, gpu, gpu-check]
+    needs: [rust, release, core, guide, gpu, gpu-check, interop]
     runs-on: ubuntu-latest
     permissions:
       pages: write

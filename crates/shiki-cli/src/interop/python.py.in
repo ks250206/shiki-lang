@@ -1,0 +1,98 @@
+"""Generated synchronous Shiki bindings. Tensor results require NumPy >= 1.22."""
+import builtins as _b
+import ctypes as _c
+from pathlib import Path as _Path
+
+_lib = _c.PyDLL(_b.str(_Path(__file__).with_name("__LIBRARY__")))
+_ptr = _c.c_void_p
+
+
+def _signature(fn, params, result):
+    fn.argtypes = params
+    fn.restype = result
+    return fn
+
+
+_borrow_versioned = _signature(_lib.shiki_borrow_versioned, [_ptr], _ptr)
+_free_error = _signature(_lib.shiki_free_error, [_ptr], None)
+_free_tensor = _signature(_lib.shiki_free_tensor, [_ptr], None)
+_new = _signature(_c.pythonapi["PyCapsule_New"], [_ptr, _c.c_char_p, _ptr], _c.py_object)
+_get = _signature(_c.pythonapi["PyCapsule_GetPointer"], [_c.py_object, _c.c_char_p], _ptr)
+_valid = _signature(_c.pythonapi["PyCapsule_IsValid"], [_c.py_object, _c.c_char_p], _c.c_int)
+_capsule_name = b"dltensor"
+_types = {"i64": _c.c_int64, "bool": _c.c_bool, "f64": _c.c_double, "f32": _c.c_float,
+          "tensor": _ptr, "unit": _c.c_uint8}
+
+
+def _argument(kind, value, borrowed):
+    if kind == "tensor":
+        if value.__dlpack_device__() != (1, 0):
+            raise _b.ValueError("DLPack requires synchronized CPU device (1, 0)")
+        try:
+            capsule = value.__dlpack__(max_version=(1, 0))
+        except _b.TypeError:
+            capsule = value.__dlpack__()  # Legacy producer.
+        # Borrow through the call. The capsule retains its original name and
+        # producer deleter. The legacy header starts with the DLTensor itself.
+        borrowed.append(capsule)
+        if _valid(capsule, b"dltensor_versioned"):
+            tensor = _borrow_versioned(_get(capsule, b"dltensor_versioned"))
+            if not tensor:
+                raise _b.ValueError("unsupported DLPack version or flags")
+            return tensor
+        return _get(capsule, _capsule_name)
+    if kind == "i64" and _b.type(value) is _b.int and -(1 << 63) <= value < (1 << 63):
+        return value
+    if kind == "bool" and _b.type(value) is _b.bool:
+        return value
+    if kind in ("f32", "f64") and _b.type(value) is _b.float:
+        return value
+    raise _b.TypeError("expected " + kind)
+
+
+def _array(ptr):
+    # NumPy marks the capsule as used when it takes over the native deleter.
+    # Until then this frame owns the allocation, including exceptional paths.
+    capsule = None
+    try:
+        import numpy as np
+        capsule = _new(ptr, _capsule_name, None)
+
+        class Producer:
+            def __dlpack_device__(self):
+                return (1, 0)
+
+            def __dlpack__(self, stream=None, **kwargs):
+                if stream is not None:
+                    raise _b.ValueError("CPU tensors have no streams")
+                return capsule
+
+        return np.from_dlpack(Producer())
+    finally:
+        if capsule is None or _valid(capsule, _capsule_name):
+            _free_tensor(ptr)
+
+
+def _bind(name, symbol, params, result):
+    out_type = _types[result]
+    fn = _signature(_b.getattr(_lib, symbol),
+                    [_types[t] for t in params] + [_c.POINTER(out_type)], _ptr)
+
+    def invoke(*args):
+        if _b.len(args) != _b.len(params):
+            raise _b.TypeError("wrong argument count")
+        borrowed = []
+        values = [_argument(t, x, borrowed) for t, x in _b.zip(params, args)]
+        out = out_type()
+        error = fn(*values, _c.byref(out))
+        if error:
+            try:
+                raise _b.RuntimeError(_c.string_at(error).decode("utf-8"))
+            finally:
+                _free_error(error)
+        if result == "tensor":
+            return _array(out.value)
+        return None if result == "unit" else out.value
+
+    invoke.__name__ = name
+    return invoke

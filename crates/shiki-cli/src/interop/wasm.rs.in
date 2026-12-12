@@ -1,0 +1,63 @@
+// An unreachable instruction marks a failed Shiki contract or runtime trap.
+// Wasm hosts discard an instance after a trap.
+fn fail(_: Diagnostic) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+// Host allocation for UTF-8 and list arguments. wit-bindgen takes ownership
+// with the same Rust global allocator. The caller is the canonical adapter.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn cabi_realloc(
+    old: *mut u8,
+    old_len: usize,
+    align: usize,
+    len: usize,
+) -> *mut u8 {
+    use std::alloc::{Layout, alloc, dealloc, realloc};
+    let layout = Layout::from_size_align(old_len, align).unwrap();
+    let target = Layout::from_size_align(len, align).unwrap();
+    if len == 0 {
+        if old_len != 0 {
+            unsafe { dealloc(old, layout) };
+        }
+        return align as *mut u8;
+    }
+    let ptr = if old_len == 0 {
+        unsafe { alloc(target) }
+    } else {
+        unsafe { realloc(old, layout, len) }
+    };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(target);
+    }
+    ptr
+}
+
+// Non-scalar lists need temporary canonical storage. wit-bindgen calls
+// forget when the guest's post-return function takes over the allocation.
+mod canonical {
+    use std::alloc::{Layout, dealloc};
+
+    pub struct Cleanup(*mut u8, Layout);
+
+    impl Cleanup {
+        pub fn new(layout: Layout) -> (*mut u8, Option<Self>) {
+            if layout.size() == 0 {
+                return (std::ptr::null_mut(), None);
+            }
+            let ptr = unsafe {
+                super::cabi_realloc(std::ptr::null_mut(), 0, layout.align(), layout.size())
+            };
+            (ptr, Some(Self(ptr, layout)))
+        }
+        pub fn forget(self) {
+            std::mem::forget(self)
+        }
+    }
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            unsafe { dealloc(self.0, self.1) }
+        }
+    }
+}

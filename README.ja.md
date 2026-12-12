@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.18.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[1.21.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {
@@ -56,6 +56,15 @@ cargo install --locked --path crates/shiki-cli
 ニューラルネットワークの例では Adam で XOR を学習します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
 
 [単位とテンソル](https://ks250206.github.io/shiki-lang/guide/science/) · [インピーダンス解析](https://ks250206.github.io/shiki-lang/guide/eis/) · [FFT](https://ks250206.github.io/shiki-lang/guide/fft/) · [最小二乗法](https://ks250206.github.io/shiki-lang/guide/linear/) · [型状態](https://ks250206.github.io/shiki-lang/guide/typestate/) · [CSVとJSON](https://ks250206.github.io/shiki-lang/guide/data-exchange/)
+
+## 他言語から呼び出す
+
+[JavaScript と TypeScript](https://ks250206.github.io/shiki-lang/guide/javascript/) では、公開関数から ES Modules、ソースマップ、型宣言を生成できます。[Wasm・Python・Rust](https://ks250206.github.io/shiki-lang/guide/interop/) ではコンポーネントやブラウザ用ライブラリ、CPU テンソルを交換するバインディングを作れます。
+
+~~~sh
+shiki build examples/javascript/readings.shiki --target js --bindings typescript -o readings
+shiki build examples/interop/reading.shiki --target wit -o reading.wit
+~~~
 
 ## 対応状況
 
@@ -110,9 +119,9 @@ cargo install --locked --path crates/shiki-cli
 | [非同期処理](crates/shiki-interpreter/tests/async.rs) | `supported` | ネイティブのインタプリタでawait・ペア・2〜32タスクの合流・期限と協調キャンセル | 結果の順序と期限切れ・失敗時のグループ中止を検査 |
 | [ホスト連携](crates/shiki-interpreter/tests/async.rs) | `supported` | 引数・標準入出力・ファイル・通信・型付きRPCとSQLiteの結果・プロセス・C・WITの権限 | RPC応答・SQLの列名と型・権限拒否を検査 |
 | [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPUのSSE2とスカラー・GPUの加減乗と行列積の順伝播と逆伝播。F64は対応機器のみ | F64精度と未対応演算の拒否を検査 |
-| [JavaScript 出力](SPECIFICATION.md) | `planned` | v1.19 ES Modules・BigInt・ソースマップ | 生成コードを参照実行と照合 |
-| [TypeScript 連携](SPECIFICATION.md) | `planned` | v1.20 型宣言・双方向の JS 呼び出し・Promise・npm | 生成パッケージの利用側を型検査して実行 |
-| [Wasm 連携](SPECIFICATION.md) | `planned` | v1.21 WIT・コンポーネント・ブラウザ向けライブラリ | 成果物を読み込んで値の受け渡しを確認 |
+| [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.19 ES Modules・BigInt による検査付き整数演算・ソースマップ | Node.js で結果・トラップ・ソース位置を照合 |
+| [TypeScript 連携](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm パッケージ・型宣言・同期コールバック・Promise の公開 | ローカルで導入し利用側を型検査して実行 |
+| [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | v1.21 WIT・純粋関数のコンポーネント・ブラウザ向けライブラリ | Wasmtime と JavaScript で生成物とエラー処理を検査 |
 | [型の拡張](SPECIFICATION.md) | `planned` | v1.22 型エイリアス・関連型・定数ジェネリクス | 型の具体化と次元不一致の拒否を確認 |
 | [並行処理と同期](SPECIFICATION.md) | `planned` | v1.23 チャネル・select・同期プリミティブ | 転送・待機・取り消しを検査 |
 | [Web サーバー](SPECIFICATION.md) | `planned` | v1.24 HTTP サーバー・TLS・DNS・ストリーム | ループバックと接続拒否を検査 |
@@ -120,7 +129,7 @@ cargo install --locked --path crates/shiki-cli
 | [高精度数値計算](SPECIFICATION.md) | `planned` | v1.26 多倍長整数・有理数・十進数・区間演算 | 丸めと区間の包含を検査 |
 | [動的形状の配列](SPECIFICATION.md) | `planned` | v1.27 ブロードキャスト・ビュー・ストライド | 各要素と不正な形状の拒否を確認 |
 | [表形式のデータ](SPECIFICATION.md) | `planned` | v1.28 DataFrame・Series・Arrow・Parquet | 他の実装でファイルを往復 |
-| [Python・Rust 連携](SPECIFICATION.md) | `planned` | v1.29 バインディング生成と DLPack | 生成物を実行してテンソルの属性を検査 |
+| [Python・Rust 連携](crates/shiki-cli/tests/interop.rs) | `supported` | v1.29 バインディング生成と固定形状 F32・F64 の CPU DLPack | NumPy・Rust で配置・寿命・要素型を検査 |
 | [AI 推論](SPECIFICATION.md) | `planned` | v1.30 トークン化・Safetensors・Attention・推論 | 小型モデルの結果と不正な重みの拒否を確認 |
 | [厳格な検証](SPECIFICATION.md) | `planned` | v1.31 strict・証明書・依存型・浮動小数点検証 | 反例と証明書の変更を検査 |
 | [開発ツールの拡張](SPECIFICATION.md) | `planned` | v1.32 lint・doc・bench・debug・エディター連携 | CLI の報告と LSP の要求を検査 |

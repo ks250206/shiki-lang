@@ -1,0 +1,253 @@
+//! ESM artifacts are libraries. Only the explicit CLI runner invokes main on
+//! import. Source maps are generated at the same time as the executable lines.
+mod bindings;
+mod lower;
+
+use super::{err, io, runtime_error};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use shiki_interpreter::Checked;
+use shiki_syntax::{Diagnostic, Fallible, Program, Span};
+use std::{fs, path::Path, process::Command};
+
+const RUNTIME: &str = include_str!("javascript/runtime.mjs");
+
+#[derive(PartialEq)]
+pub enum Mode {
+    Run,
+    Module,
+    Package,
+}
+
+fn unsupported(span: Span, feature: impl std::fmt::Display) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-B001",
+        span,
+        format!("unsupported on the js target: {feature}"),
+    )
+}
+
+fn quote(text: &str) -> String {
+    json!(text)
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn site(s: Span) -> String {
+    format!("'{}:{}:{}'", s.file, s.start, s.end)
+}
+
+struct Module {
+    code: String,
+    positions: Vec<Span>,
+    declarations: String,
+    exports: Vec<String>,
+    main: Option<String>,
+}
+
+impl Module {
+    fn line(&mut self, span: Span, line: impl AsRef<str>) {
+        self.positions.push(span);
+        self.code.push_str(line.as_ref());
+        self.code.push('\n');
+    }
+
+    fn source_map(&self, sources: &[(String, String)], file: &str) -> String {
+        let mut names = vec![];
+        let mut contents = vec![];
+        let mut lines = vec![];
+        for (id, (path, text)) in sources.iter().enumerate() {
+            let name = Path::new(path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            names.push(format!("shiki/{id}/{name}"));
+            contents.push(text);
+            lines.push(crate::line_starts(text).collect::<Vec<_>>());
+        }
+        // Source Map v3 uses relative VLQs and UTF-16 columns, even though
+        // runtime diagnostics use byte offsets. Runtime lines have no source.
+        let mut mappings = ";".repeat(RUNTIME.lines().count());
+        let mut previous = [0; 3];
+        for span in &self.positions {
+            let starts = &lines[span.file];
+            let row = starts.partition_point(|&offset| offset <= span.start) - 1;
+            let column = contents[span.file][starts[row]..span.start]
+                .encode_utf16()
+                .count();
+            mappings.push('A'); // generated column zero
+            for (last, current) in previous.iter_mut().zip([span.file, row, column]) {
+                vlq(&mut mappings, current as i64 - *last);
+                *last = current as i64;
+            }
+            mappings.push(';');
+        }
+        json!({"version":3,"file":file,"sources":names,"sourcesContent":contents,
+            "names":[],"mappings":mappings})
+        .to_string()
+    }
+}
+
+fn vlq(out: &mut String, delta: i64) {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut value = delta.unsigned_abs() * 2 + u64::from(delta < 0);
+    loop {
+        let digit = value as usize & 31;
+        value >>= 5;
+        out.push(DIGITS[if value == 0 { digit } else { digit | 32 }] as char);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn run(module: &Module) -> Fallible<()> {
+    let main = module
+        .main
+        .as_deref()
+        .ok_or_else(|| Diagnostic::new("SHK-N001", Span::default(), "missing main function"))?;
+    let dir = tempfile::tempdir().map_err(io)?;
+    let path = dir.path().join("program.mjs");
+    fs::write(&path, format!("{}\ntry {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}\n", module.code)).map_err(io)?;
+    let result = Command::new("node")
+        .arg(path)
+        .stdout(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| err(format!("cannot start js runner: {e}")))?;
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        return Err(
+            runtime_error(&stderr).unwrap_or_else(|| err(format!("js execution failed: {stderr}")))
+        );
+    }
+    Ok(())
+}
+
+fn package_name(input: &Path) -> String {
+    let mut name = String::from("shiki-");
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    for c in stem.chars().take(200) {
+        name.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '-'
+        });
+    }
+    name
+}
+
+fn package_dir(output: Option<&str>) -> Fallible<&Path> {
+    let dir = Path::new(
+        output
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| err("expected -o DIR for --bindings typescript"))?,
+    );
+    if dir.is_symlink() {
+        return Err(err("refusing to write package into symlink"));
+    }
+    fs::create_dir_all(dir).map_err(io)?;
+    if fs::read_dir(dir).map_err(io)?.next().is_some() {
+        let manifest = dir.join("package.json");
+        if !manifest.is_file()
+            || manifest.is_symlink()
+            || !fs::read_to_string(manifest)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|p| p["shiki"] == "esm-v1")
+        {
+            return Err(err(
+                "expected an empty directory or a generated Shiki package",
+            ));
+        }
+    }
+    Ok(dir)
+}
+
+pub fn compile(
+    program: &Program,
+    checked: &Checked<'_>,
+    sources: &[(String, String)],
+    input: &Path,
+    output: Option<&str>,
+    mode: Mode,
+    json: bool,
+) -> Fallible<()> {
+    let mut module = lower::generate(program, checked)?;
+    if mode == Mode::Run {
+        return run(&module);
+    }
+    if module.exports.is_empty() {
+        return Err(unsupported(
+            Span::default(),
+            "expected main or at least one pub fn",
+        ));
+    }
+    let package = mode == Mode::Package;
+    let path = if package {
+        package_dir(output)?.join("index.js")
+    } else {
+        if let Some(main) = &module.main {
+            module
+                .code
+                .push_str(&format!("if (import.meta.main) {{ {main} }}\n"));
+        }
+        output.map_or_else(|| input.with_extension("js"), Into::into)
+    };
+    if !matches!(
+        path.extension().and_then(|x| x.to_str()),
+        Some("js" | "mjs")
+    ) {
+        return Err(err("expected a .js or .mjs output file"));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| err("invalid output name"))?;
+    let map = format!("{file}.map");
+    // A filename must never introduce another line of JavaScript.
+    let url: String = url::form_urlencoded::byte_serialize(map.as_bytes()).collect();
+    module.code.push_str(&format!(
+        "//# sourceMappingURL={}\n",
+        url.replace('+', "%20")
+    ));
+    let mut files = vec![
+        (parent.join(&map), module.source_map(sources, file)),
+        (path.clone(), module.code),
+    ];
+    if package {
+        let manifest = json!({"name":package_name(input),"version":"0.0.0","private":true,"type":"module",
+            "shiki":"esm-v1","types":"./index.d.ts","main":"./index.js",
+            "exports":{".":{"types":"./index.d.ts","import":"./index.js"}},
+            "files":["index.js","index.js.map","index.d.ts"]});
+        files.push((parent.join("index.d.ts"), module.declarations));
+        files.push((parent.join("package.json"), format!("{manifest:#}\n")));
+    }
+    let mut staged = Vec::new();
+    for (dest, content) in &files {
+        if dest == input || dest.is_symlink() || dest.is_dir() {
+            return Err(err("refusing to overwrite source, symlink or directory"));
+        }
+        let file = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
+        fs::write(file.path(), content).map_err(io)?;
+        staged.push((file, dest));
+    }
+    for (file, dest) in staged {
+        file.persist(dest).map_err(|e| io(e.error))?;
+    }
+    if json {
+        println!(
+            "{}",
+            json!({"schemaVersion":1,"compilerVersion":env!("CARGO_PKG_VERSION"),
+            "backend":"js","target":"esm","exports":module.exports,"typescript":package,
+            "file":path,"sha256":format!("{:x}",Sha256::digest(files[1].1.as_bytes()))})
+        );
+    } else {
+        println!("{}", path.display());
+    }
+    Ok(())
+}

@@ -1,0 +1,467 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn success(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn node(dir: &Path, source: &str) -> String {
+    success(
+        Command::new("node")
+            .current_dir(dir)
+            .args(["--enable-source-maps", "--input-type=module", "-e", source])
+            .output()
+            .unwrap(),
+    )
+}
+
+fn package(dir: &Path) -> Value {
+    let fixture = include_str!("../../../examples/javascript/readings.shiki");
+    fs::write(dir.join("readings.shiki"), fixture).unwrap();
+    let json = success(cli(
+        dir,
+        &[
+            "build",
+            "readings.shiki",
+            "--target",
+            "js",
+            "--bindings",
+            "typescript",
+            "-o",
+            "readings",
+            "--format=json",
+        ],
+    ));
+    serde_json::from_str(&json).unwrap()
+}
+
+#[test]
+fn deterministic_standalone_build_and_package() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let result = package(dir);
+    assert_eq!(result["backend"], "js");
+    assert_eq!(
+        result["exports"],
+        serde_json::json!(["adjust", "calibrate", "energy", "main"])
+    );
+    assert_eq!(result, package(dir));
+    let read = |p: &str| fs::read_to_string(dir.join(p)).unwrap();
+    let manifest: Value = serde_json::from_str(&read("readings/package.json")).unwrap();
+    assert_eq!(manifest["type"], "module");
+    assert_eq!(manifest["exports"]["."]["types"], "./index.d.ts");
+    assert_eq!(manifest["exports"]["."]["import"], "./index.js");
+    let declarations = read("readings/index.d.ts");
+    assert!(declarations.contains("Promise<bigint>"));
+    assert!(declarations.contains("Result<bigint, string>"));
+    success(cli(
+        dir,
+        &[
+            "build",
+            "readings.shiki",
+            "--target",
+            "js",
+            "-o",
+            "my sample.js",
+        ],
+    ));
+    let code = read("my sample.js");
+    assert!(code.contains("export {"));
+    assert!(code.ends_with("//# sourceMappingURL=my%20sample.js.map\n"));
+    let map: Value = serde_json::from_str(&read("my sample.js.map")).unwrap();
+    assert_eq!(map["version"], 3);
+    assert_eq!(map["file"], "my sample.js");
+    assert_eq!(map["sourcesContent"][0], read("readings.shiki"));
+    assert!(map["mappings"].as_str().unwrap().contains("AAAA"));
+    assert!(!dir.join("my sample.d.ts").exists());
+}
+
+#[test]
+fn unsupported_features_and_unsafe_output_fail_before_emission() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let check = |source: &str, args: &[&str], code: &str| {
+        fs::write(dir.join("input.shiki"), source).unwrap();
+        let mut command = vec!["build", "input.shiki", "--target", "js", "--format=json"];
+        command.extend(args);
+        let out = cli(dir, &command);
+        assert!(!out.status.success());
+        let diagnostic: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert!(!dir.join("input.js").exists());
+        assert!(!dir.join("input.js.map").exists());
+    };
+    for source in [
+        "pub fn id[T](x: T) -> T { x }",
+        "pub fn samples(x: Map[Int, Int]) -> Int { x.len() }",
+        "fn main() { let x = Tensor[F64, 2]([1.0,2.0]); }",
+        "async fn main() effects { Async, FileSystem } { let text = await Fs.read_text(\"secret\"); }",
+        "async fn main() effects { Async } { let t = await Task.timeout(10, main()); }",
+        "pub fn then() { }",
+    ] {
+        check(source, &[], "SHK-B001");
+    }
+    check("fn main() { let x: Int = true }", &[], "SHK-T001");
+    check("fn main() {}", &["--bindings", "python"], "SHK-B001");
+    check("fn main() {}", &["-o", "input.shiki"], "SHK-B002");
+    check(
+        "fn main() {}",
+        &["--bindings", "typescript", "-o", "."],
+        "SHK-B002",
+    );
+    assert!(!dir.join("package.json").exists());
+    assert!(
+        !cli(
+            dir,
+            &[
+                "run",
+                "input.shiki",
+                "--target",
+                "js",
+                "--bindings",
+                "typescript"
+            ]
+        )
+        .status
+        .success()
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("input.shiki", dir.join("out.js.map")).unwrap();
+        check("fn main() {}", &["-o", "out.js"], "SHK-B002");
+        assert_eq!(
+            fs::read_to_string(dir.join("input.shiki")).unwrap(),
+            "fn main() {}"
+        );
+        assert!(!dir.join("out.js").exists());
+    }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn compare_execution_and_trap_spans() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let compare = |dir: &Path, source: &str, ok: bool| {
+        let run = |target| cli(dir, &["run", source, "--target", target, "--format=json"]);
+        let expected = run("interpreter");
+        assert_eq!(
+            expected.status.success(),
+            ok,
+            "{source}: {}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        let actual = run("js");
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{source}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, expected.stdout, "{source}");
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stderr),
+            String::from_utf8_lossy(&expected.stderr),
+            "{source}"
+        );
+    };
+    for fixture in [
+        "contracts",
+        "classify",
+        "option",
+        "order",
+        "prelude",
+        "iteration",
+        "refinements",
+        "values",
+        "tuples",
+        "formatting",
+        "generic-contracts",
+    ] {
+        compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
+    }
+    for fixture in [
+        "hello",
+        "factorial",
+        "map",
+        "collections",
+        "modules/main",
+        "verified",
+        "tree",
+        "neutrality",
+        "javascript/readings",
+        "iterators",
+        "traits",
+    ] {
+        compare(&root, &format!("examples/{fixture}.shiki"), true);
+    }
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("scalars.shiki"),
+        r#"
+fn main() effects { Console } {
+  let mut f = fn(x: Int) { 1 }
+  println(f({ f = fn(x: Int) { 2 }; 0 }))
+  println(f(0))
+  let m: Map[Int, String] = Map.new()
+  let data = m.insert(7, "last").insert(-2, "first")
+  println(data.keys().collect())
+  println(data.values().collect())
+  println("340282366920938463463374607431768211455".to_u128())
+  println("-0".to_u8())
+  println(256.to_u8())
+  println((-128).to_i8())
+  println(0.125.to_fixed(2))
+  println((-0.0).to_fixed(3))
+  println(1 << 63)
+  println(U8.MAX.wrapping_add(1u8))
+}
+"#,
+    )
+    .unwrap();
+    compare(dir, "scalars.shiki", true);
+    fs::write(
+        dir.join("exit.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async } { Err("oops ") }"#,
+    )
+    .unwrap();
+    compare(dir, "exit.shiki", false);
+    success(cli(dir, &["build", "exit.shiki", "--target", "js"]));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {main} from "./exit.js";
+assert.deepEqual(await main(), {tag:"Err",error:"oops "});
+"#,
+    );
+    for expression in [
+        "Int.MAX + 1",
+        "Int.MIN % -1",
+        "Int.MIN / -1",
+        "-Int.MIN",
+        "1 / 0",
+        "1 << 64",
+        "U8.MAX + 1u8",
+        "U128.MAX + 1u128",
+        "[42][-1]",
+        "{ assert false; 1 }",
+        "bad_pre(0)",
+        "bad_post(1)",
+        "bad_decrease(1)",
+    ] {
+        fs::write(
+            dir.join("traps.shiki"),
+            format!(
+                r#"
+fn bad_pre(n: Int) -> Int requires n > 0 {{ n }}
+fn bad_post(n: Int) -> Int ensures result == 0 {{ return n; }}
+fn bad_decrease(n: Int) -> Int decreases n {{ bad_decrease(n) }}
+fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
+"#
+            ),
+        )
+        .unwrap();
+        compare(dir, "traps.shiki", false);
+    }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn linked_modules_and_unicode_source_maps() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("entry.shiki"),"import math\npub fn plus(n: Int) -> Int { math.inc(n) }\nfn main() effects { Console } { println(plus(1)) }").unwrap();
+    let source = "pub fn inc(n: Int) -> Int {\r  let s = \"🍎\"; n + 1\r\n}\r\n";
+    fs::write(dir.join("math.shiki"), source).unwrap();
+    success(cli(dir, &["build", "entry.shiki", "--target", "js"]));
+    let map: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("entry.js.map")).unwrap()).unwrap();
+    assert_eq!(map["sourcesContent"][1], source);
+    let output = node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import * as lib from "./entry.js";
+assert.deepEqual(Object.keys(lib), ["main","plus"]);
+assert.equal(lib.plus(9007199254740993n), 9007199254740994n);
+assert.throws(() => lib.plus((1n << 63n)-1n), e => e.code === "SHK-R001" && e.stack.includes("math.shiki:2:17"));
+"#,
+    );
+    assert!(output.is_empty(), "import must not run main");
+    assert_eq!(
+        success(
+            Command::new("node")
+                .current_dir(dir)
+                .arg("entry.js")
+                .output()
+                .unwrap()
+        ),
+        "2\n"
+    );
+    let out = cli(dir, &["run", "entry.shiki", "--target", "js"]);
+    assert_eq!(success(out), "2\n");
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn bidirectional_interop_and_precise_integer_checks() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    package(dir);
+    fs::write(
+        dir.join("values.shiki"),
+        r#"
+pub fn channel(x: U8, y: U8) -> U8 { x + y }
+pub fn huge(x: U128) -> Option[U128] { x.checked_add(1u128) }
+pub fn rem(x: Int, y: Int) -> Int { x % y }
+pub fn nested(x: Option[Option[Int]]) -> Option[Option[Int]] { x }
+pub fn converter(x: Int) -> fn(Int) -> Int { fn(y: Int) { x + y } }
+pub fn translate(x: Result[Int, String]) -> Result[Int, String] { Ok(x? + 2) }
+pub fn pair(x: (String, Char)) -> (String, Char) { x }
+pub fn snapshot(xs: Array[Int], hook: fn(Array[Int]) -> Int) -> Int {
+  let n = hook(xs)
+  n + xs[0]
+}
+"#,
+    )
+    .unwrap();
+    success(cli(dir, &["build", "values.shiki", "--target", "js"]));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {adjust, calibrate, energy} from "./readings/index.js";
+import * as lib from "./values.js";
+const none = {tag:"None"};
+const some = value => ({tag:"Some",value});
+const ok = value => ({tag:"Ok",value});
+const err = error => ({tag:"Err",error});
+assert.equal(adjust(9007199254740993n, 2), 9007199254740995n);
+for (const n of [1.25, Infinity, NaN, 2**53, 1n<<63n, -(1n<<63n)-1n])
+  assert.throws(() => adjust(n,1n), RangeError);
+for (const n of [false, "42", undefined, null]) assert.throws(() => adjust(n,1n), TypeError);
+assert.throws(() => adjust(1n), TypeError);
+assert.throws(() => lib.channel(-1,1), RangeError);
+assert.throws(() => lib.channel(255n,1), {code:"SHK-R001"});
+assert.equal(lib.channel(250,5),255n);
+assert.deepEqual(lib.huge(2n**128n - 1n),none);
+assert.deepEqual(lib.huge(2n**127n),some(2n**127n+1n));
+assert.equal(lib.rem(-5n,2n),-1n);
+assert.throws(() => lib.rem(-(1n<<63n),-1n), {code:"SHK-R001"});
+assert.throws(() => lib.rem(1n,0n), {code:"SHK-R002"});
+assert.deepEqual(lib.nested(null), none);
+assert.deepEqual(lib.nested(some(undefined)), some(none));
+assert.deepEqual(lib.nested(some(some(3))), some(some(3n)));
+assert.deepEqual(lib.translate(err("x")), err("x"));
+assert.deepEqual(lib.translate(ok(40)), ok(42n));
+assert.throws(() => lib.translate({tag:"Err",value:"x"}), TypeError);
+assert.deepEqual(lib.pair(["読み","🍎"]),["読み","🍎"]);
+assert.throws(() => lib.pair(["a","ab"]), TypeError);
+assert.throws(() => lib.pair(["\uD800","a"]), TypeError);
+assert.equal(lib.converter(40)(2),42n);
+const arr = [40n];
+assert.equal(lib.snapshot(arr, xs => {xs[0] = 99n; return 2;}),42n);
+assert.deepEqual(arr,[40n]);
+assert.deepEqual(calibrate(some(40), x => x + 2n),ok(42n));
+assert.deepEqual(calibrate(undefined, () => {throw Error()}),err("missing reading"));
+assert.throws(() => calibrate(some(1), () => 2**53),RangeError);
+assert.throws(() => calibrate(some(1), async x => x),TypeError);
+assert.equal(await energy(Promise.resolve(3), 4n),25n);
+await assert.rejects(energy(-1n, 4n), {code:"SHK-R004"});
+await assert.rejects(energy(Promise.resolve(2 ** 53), 0),RangeError);
+await assert.rejects(energy(Promise.reject(Error("missing")), 0),/missing/);
+await assert.rejects(energy(1n<<32n, 1n),{code:"SHK-R001"});
+"#,
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24, npm, TypeScript 5.6+"]
+fn pack_and_type_check_consumer() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    package(dir);
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let tsc = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+    let run = |tool: &str, args: &[&str]| {
+        success(
+            Command::new(tool)
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let output = run(
+        npm,
+        &[
+            "pack",
+            "./readings",
+            "--ignore-scripts",
+            "--json",
+            "--offline",
+        ],
+    );
+    let packed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(packed[0]["entryCount"], 4);
+    run(
+        npm,
+        &[
+            "install",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "./shiki-readings-0.0.0.tgz",
+        ],
+    );
+    fs::write(
+        dir.join("check.mts"),
+        r#"
+import { adjust, calibrate, energy, type Option, type Result } from "shiki-readings";
+const sample: Option<bigint> = {tag:"Some", value: 40n};
+const result: Result<bigint, string> = calibrate(sample, n => adjust(n, 2));
+const missing: Result<bigint, string> = calibrate(null, n => n);
+const task: Promise<bigint> = energy(Promise.resolve(3n), 4n);
+const value: bigint = await task;
+if (value !== 25n || result.tag !== "Ok" || result.value !== 42n) throw Error("bad output");
+// @ts-expect-error invalid wire type
+if (false) adjust(1n, "2");
+// @ts-expect-error synchronous callbacks only
+if (false) calibrate(null, async n => n);
+"#,
+    )
+    .unwrap();
+    run(
+        tsc,
+        &[
+            "--strict",
+            "--module",
+            "nodenext",
+            "--target",
+            "es2022",
+            "check.mts",
+        ],
+    );
+    run("node", &["check.mjs"]);
+}
