@@ -453,11 +453,11 @@ impl Vm<'_> {
 
     fn cleanup(&mut self, body: &Expr, env: &mut Env) -> Result<(), Exit> {
         #[cfg(not(target_family = "wasm"))]
-        let cancelled = self.control.begin_cleanup();
+        let entered = self.control.begin_cleanup();
         let result = self.expr(body, env).map(|_| ());
         #[cfg(not(target_family = "wasm"))]
-        if let Some(control) = cancelled {
-            self.control = control;
+        if entered {
+            self.control.cleaning = None;
         }
         result
     }

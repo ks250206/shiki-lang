@@ -364,3 +364,45 @@ fn importing_a_generator_preserves_qualified_names() {
     check(&p).unwrap().run(&mut output).unwrap();
     assert_eq!(&output, b"[7]\n");
 }
+
+#[test]
+fn one_cleanup_grace_per_timeout_across_bindings_and_blocks() {
+    let source = r#"
+        async fn nested() effects { Async, Console } {
+            defer { println("outer") }
+            {
+                defer { println("sibling") }
+                defer { println("inner"); while true {} }
+                while true {}
+            }
+        }
+        async fn fresh() effects { Async, Console } {
+            defer { println("fresh") }
+            while true {}
+        }
+        async fn main() effects { Async, Console } {
+            println(await Task.timeout(30, nested()))
+            println(await Task.timeout(30, fresh()))
+        }"#;
+    assert_eq!(run(source), "inner\nErr(timeout)\nfresh\nErr(timeout)\n");
+}
+
+#[test]
+fn group_stop_is_shared_by_cleanup_and_an_inner_timeout_is_still_enforced() {
+    let source = r#"
+        async fn wait() effects { Async } { while true {} }
+        async fn losing(q: Channel) effects { Async, Console } {
+            defer { println("late") }
+            defer { println("finishing"); while true {} }
+            defer { println(await Task.timeout(10, wait())) }
+            let _ = await Channel.send(q, "registered")
+            while true {}
+        }
+        async fn winning(q: Channel) effects { Async } { let _ = await Channel.recv(q) }
+        async fn main() -> Result[Unit, String] effects { Async, Console } {
+            let q = (await Channel.new(1))?
+            println(await Task.select(losing(q), winning(q)))
+            Ok(())
+        }"#;
+    assert_eq!(run(source), "Err(timeout)\nfinishing\n(1, ())\n");
+}

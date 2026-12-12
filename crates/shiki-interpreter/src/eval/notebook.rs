@@ -253,7 +253,9 @@ impl Notebook {
                     out: &mut out,
                     #[cfg(not(target_family = "wasm"))]
                     control: crate::host::Control {
-                        deadline: Some(Instant::now() + Duration::from_secs(2)),
+                        deadlines: vec![crate::host::Deadline::new(
+                            Instant::now() + Duration::from_secs(2),
+                        )],
                         ..Default::default()
                     },
                 };
