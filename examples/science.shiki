@@ -1,0 +1,15 @@
+fn power(voltage: Quantity[F64, Volt], current: Quantity[F64, Ampere]) -> Quantity[F64, Watt] {
+  voltage * current
+}
+
+fn main() effects { Console } {
+  let watts = power(Quantity[F64, Volt](3.7), Quantity[F64, Ampere](2.0))
+  println(watts)
+  let a = Tensor[F64, 2, 3]([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  println(a.matmul(a.transpose()).data())
+  println(a.mean())
+  match Tensor[F64, 2, 2].from_csv("1,2\n3,4") {
+    Ok(t) => println((t + t).to_csv()),
+    Err(e) => println(e),
+  }
+}

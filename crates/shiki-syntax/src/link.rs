@@ -222,6 +222,7 @@ impl Scope<'_> {
 
     fn ty(&self, t: &mut Type) -> Fallible<()> {
         let args = match t {
+            Type::Numeric(_) => return Ok(()),
             Type::Named(n, args) => {
                 self.resolve(n, "type")?;
                 args
@@ -373,7 +374,9 @@ impl Scope<'_> {
                     self.expr(v)?;
                 }
             }
-            Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => self.expr(v)?,
+            Construct(_, v, _) | Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => {
+                self.expr(v)?
+            }
             Index(a, b) | Binary(_, a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;

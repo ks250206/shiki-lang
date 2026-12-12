@@ -391,9 +391,48 @@ impl<'a> Parser<'a> {
             span: self.bump().span,
         })
     }
+    fn numeric_type(&mut self) -> Fallible<Numeric> {
+        let owner = self.name()?;
+        self.expect("[")?;
+        let scalar = self.name()?;
+        self.expect(",")?;
+        if owner.text == "Quantity" {
+            if scalar.text != "F64" {
+                return self.error("quantities require F64");
+            }
+            let unit = self.name()?;
+            let dim = Dimension::named(&unit.text)
+                .ok_or_else(|| Diagnostic::new("SHK-T010", unit.span, "unknown SI unit"))?;
+            self.expect("]")?;
+            return Ok(Numeric::Quantity(dim));
+        }
+        let dtype = match scalar.text.as_str() {
+            "F64" => Dtype::F64,
+            "F32" => Dtype::F32,
+            _ => return self.error("tensor requires F32 or F64"),
+        };
+        let mut shape = vec![];
+        loop {
+            let Ok(d) = self.text().parse::<usize>() else {
+                return self.error("expected decimal tensor dimension");
+            };
+            self.bump();
+            shape.push(d);
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect("]")?;
+        Numeric::tensor(dtype, shape, owner.span)
+    }
     fn ty(&mut self) -> Fallible<Type> {
         self.nl();
         let mark = self.mark();
+        if matches!(self.text(), "Quantity" | "Tensor") && self.next_text() == "[" {
+            let ty = self.numeric_type()?;
+            self.finish(mark, "Type")?;
+            return Ok(Type::Numeric(ty));
+        }
         if self.eat("fn") {
             self.expect("(")?;
             let ty = self.nested(|p| {
@@ -734,6 +773,17 @@ impl<'a> Parser<'a> {
             "-" | "!" => {
                 let op = self.bump().text(self.source);
                 Unary(op.to_string(), Box::new(self.expr(14, allow_struct)?))
+            }
+            "Tensor" | "Quantity" if self.next_text() == "[" => {
+                let ty = self.numeric_type()?;
+                let csv = self.eat(".");
+                if csv {
+                    self.expect("from_csv")?;
+                }
+                self.expect("(")?;
+                let input = self.expr(0, true)?;
+                self.expect(")")?;
+                Construct(ty, Box::new(input), csv)
             }
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
             _ => {

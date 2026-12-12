@@ -49,6 +49,7 @@ impl Checked<'_> {
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
             ("value", include_str!("value.rs")),
+            ("science", include_str!("science.rs")),
             ("operations", include_str!("operations.rs")),
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
@@ -236,6 +237,18 @@ impl Lower<'_> {
         use ExprKind::*;
         let s = e.span;
         match &e.kind {
+            Construct(spec, v, csv) => {
+                let target = match spec {
+                    Numeric::Quantity(dim) => format!("Numeric::Quantity(Dimension({:?}))", dim.0),
+                    Numeric::Tensor(dt, shape) => {
+                        format!("Numeric::Tensor(Dtype::{dt:?},vec!{shape:?})")
+                    }
+                };
+                format!(
+                    "must(science::construct({target},{},{csv},{s:?}))",
+                    self.expr(v)
+                )
+            }
             Lit(l) => lit(l),
             Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
             Var(n) => match n.text.as_str() {

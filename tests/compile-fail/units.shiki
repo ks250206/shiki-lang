@@ -1,0 +1,4 @@
+// SHK-T010
+fn main() {
+  let x = Quantity[F64, Volt](3.7) + Quantity[F64, Ampere](2.0)
+}

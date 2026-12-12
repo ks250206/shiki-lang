@@ -6,6 +6,7 @@ use std::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
+    Numeric(Numeric),
     Unit,
     Never,
     Int,
@@ -28,6 +29,7 @@ pub enum Ty {
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Numeric(n) => n.fmt(f),
             Self::Named(n) | Self::Param(n) => f.write_str(&display_name(n)),
             Self::Map(k, v) => write!(f, "Map[{k}, {v}]"),
             Self::Set(t) => write!(f, "Set[{t}]"),
@@ -254,7 +256,7 @@ impl<'a> Globals<'a> {
         };
         let prelude_types = [
             "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result",
-            "Array", "Iterator", "Map", "Set",
+            "Array", "Iterator", "Map", "Set", "Tensor", "Quantity",
         ];
         g.names.extend(prelude_types.map(String::from));
         let prelude_values = ["Some", "None", "Ok", "Err", "println", "print"];
@@ -384,6 +386,7 @@ impl<'a> Globals<'a> {
     pub fn ty(&self, syntax: &Type, generics: &[Name]) -> Fallible<Ty> {
         let resolve = |t: &Type| self.ty(t, generics);
         let (ident, args) = match syntax {
+            Type::Numeric(n) => return Ok(Ty::Numeric(n.clone())),
             Type::Named(n, args) => (n, args),
             Type::Function(params, r) => {
                 return Ok(Ty::Function(

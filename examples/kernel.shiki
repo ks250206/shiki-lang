@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let x = Tensor[F32, 3]([1.0, 2.0, 3.0])
+  let y = Tensor[F32, 3]([0.5, 0.5, 0.5])
+  println((x * x + y).data())
+}
