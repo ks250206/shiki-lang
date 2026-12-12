@@ -1,0 +1,14 @@
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let lines = (await Cli.stdin())?.lines()
+  if lines.is_empty() {
+    return Err("empty input")
+  }
+  let mut sum = 0.0
+  for (i, line) in lines.iter().enumerate() {
+    let n = line.trim().to_f64().ok_or("invalid number on line " + (i + 1).to_string())?
+    sum = sum + n
+  }
+  let mean = sum / lines.len().to_f64()
+  println(mean.to_fixed(2).ok_or("non-finite mean")?)
+  Ok(())
+}

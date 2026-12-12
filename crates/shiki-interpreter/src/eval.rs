@@ -96,7 +96,7 @@ impl Checked<'_> {
                 "main must take no arguments",
             ));
         }
-        Vm {
+        let value = Vm {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
             control,
@@ -110,6 +110,17 @@ impl Checked<'_> {
             measures: vec![],
         }
         .invoke(sig.function, vec![])?;
+        if sig.function.asynchronous
+            && matches!(&sig.result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
+            && let Value::Variant(tag, fields, _) = value
+            && tag == "Err"
+        {
+            return Err(Diagnostic::new(
+                "SHK-R011",
+                sig.function.name.span,
+                fields[0].to_string(),
+            ));
+        }
         Ok(())
     }
 

@@ -47,7 +47,15 @@ pub const RESERVED: &[&str] = &[
     "while",
 ];
 pub const EFFECTS: &[&str] = &[
-    "Async", "Clock", "Console", "Database", "LLM", "Network", "Process", "Unsafe",
+    "Async",
+    "Clock",
+    "Console",
+    "Database",
+    "FileSystem",
+    "LLM",
+    "Network",
+    "Process",
+    "Unsafe",
 ];
 
 // Keep the public precedence table and the Pratt parser in sync.
@@ -1122,6 +1130,8 @@ impl<'a> Parser<'a> {
                         | "Rpc"
                         | "Sql"
                         | "Process"
+                        | "Cli"
+                        | "Fs"
                         | "C"
                         | "Wit"
                         | "Ai"

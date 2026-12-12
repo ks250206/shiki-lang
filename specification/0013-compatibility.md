@@ -6,7 +6,7 @@ The compiler version, source edition, artifact ABI and data formats evolve separ
 
 | Surface | Policy for stable 1.x | How to check |
 | --- | --- | --- |
-| Edition 2026 | Preserve the [core grammar and observable semantics](edition-2026.md), including evaluation order, effects and traps. A new reserved word or a change to precedence needs a new edition. | `shiki compat`, parser tests, positive and negative fixtures |
+| Edition 2026 | Preserve the [core grammar and observable semantics](edition-2026.md), including evaluation order, effects and traps. Additional effect names may be introduced if all prior annotations keep their meaning and no new access is granted by default. A new reserved word or a change to precedence needs a new edition. | `shiki compat`, parser tests, positive and negative fixtures |
 | Portable prelude | Keep existing receiver names and signatures. New methods may be added if existing programs retain their meaning. Changes to reserved type or value names need edition review. | Compare against [the baseline](edition-2026.json) and exercise calls on all three backends. |
 | ABI 3 | Retain WASI Preview 1 `_start` and `shiki_abi_version() -> u32`. Native artifacts are host executables for the recorded triple. Rust layout, symbol names and MIR are internal. | `shiki abi`, versioned build records, Wasm validation and execution |
 | Projects | Preserve lock schema 1 and edition 2026. Read existing pins without re-resolving. Changing the manifest or a dependency requires an explicit relock. | `shiki check --locked`, `shiki test --offline` |

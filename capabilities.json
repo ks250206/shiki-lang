@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "version": "1.1.0-dev",
+  "version": "1.2.0-dev",
   "backend": "interpreter",
   "features": [
     ["Frontend", "partial", "UTF-8 sources, lossless CST, Unicode names, byte spans"],
     ["Types", "partial", "Unit, Never, Bool, Int (I64), F64, Char, String, local inference"],
     ["Edition 2026", "partial", "Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration"],
-    ["Text and checked arithmetic", "partial", "Unicode scalar access and UTF-8 length, split, trim, decimal parsing, checked Int operations and Option/Result methods"],
+    ["Text and checked arithmetic", "partial", "Unicode scalar access and UTF-8 length, lines, join, relative paths, finite F64 parsing, decimal formatting, checked Int operations and Option/Result methods"],
     ["Expressions", "partial", "Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue"],
     ["Data", "partial", "Structs, positional enums, guarded and nested match, Option, Result, ?"],
     ["Runtime", "partial", "Acyclic shared values, checked Int arithmetic, explicit effects"],
@@ -31,7 +31,7 @@
     ["Notebook", "partial", "Dependency tracking for function cells with per-update Console approvals"],
     ["AI", "partial", "Local chat completions with integer JSON Schema and independent output validation"],
     ["Async", "partial", "Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter"],
-    ["Host", "partial", "Explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT"],
+    ["Host", "partial", "CLI arguments, opt-in stdin, stderr, directory-scoped UTF-8 file access and explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT"],
     ["Kernels", "partial", "SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply, seeded error reports"]
   ]
 }

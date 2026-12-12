@@ -9,6 +9,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | --- | --- |
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
+| `shiki run file.shiki --stdin -- ARG...` | [標準入力とプログラム用の引数を渡す](../../guide/files/) |
 | `shiki run app.shiki --policy host.json` | [外部操作に必要な権限を指定](../../guide/async/) |
 | `shiki kernel file.shiki` | [自然数の等式と公理への依存を検査](../../guide/kernel/) |
 | `shiki model file.json` | 有限状態機械の到達可能な禁止状態・行き止まりを調べる |
@@ -79,6 +80,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-I005` | 実行ポリシーの形式・パス |
 | `SHK-R007` | 配列の添字や take の個数 |
 | `SHK-R009` / `SHK-R010` | タスクの中止・ワーカーの起動失敗 |
+| `SHK-R011` | 非同期の main が Result[Unit, String] の Err を返した。入力や権限を確認 |
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |
 | `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |

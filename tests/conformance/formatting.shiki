@@ -1,0 +1,22 @@
+fn main() effects { Console } {
+  let parts = "a\r\n式\n".lines()
+  assert parts.join(",") == "a,式"
+  assert "out".join_path("data/file") == Some("out/data/file")
+  assert "out/file".parent() == Some("out")
+  assert "file".parent() == None
+  assert "out/file".file_name() == Some("file")
+  assert "in".join_path("../file") == None
+  assert "1.5e2".to_f64() == Some(150.0)
+  assert "NaN".to_f64() == None
+  assert "1e999".to_f64() == None
+  let failed: Result[F64, Int] = "?".to_f64().ok_or(2)
+  assert failed.map_err(fn(i: Int) { "row " + i.to_string() }) == Err("row 2")
+  let ok = "9".to_f64().ok_or(0)
+  assert ok.map_err(fn(i: Int) { i.to_string() }) == Ok(9.0)
+  assert 1.0.to_fixed(19) == None
+  let x = (-9.0).abs().sqrt()
+  assert x.is_finite()
+  assert x == 3.to_f64()
+  println("value=" + x.to_string())
+  println(x.to_fixed(2))
+}

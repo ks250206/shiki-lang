@@ -83,7 +83,7 @@ impl Project {
     }
 }
 
-const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
+const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- ARG...]
        shiki <check|run|test> [file.shiki|directory] [--format json]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki build [file.shiki|directory] [--target wasm|native|mir] [-o FILE]
@@ -115,6 +115,14 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE]
 const DIAGNOSTIC_SCHEMA: u32 = 1;
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
+#[derive(Default)]
+struct RunInput {
+    #[cfg(not(target_family = "wasm"))]
+    args: Vec<String>,
+    #[cfg(not(target_family = "wasm"))]
+    stdin: bool,
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
     #[cfg(not(target_family = "wasm"))]
@@ -134,6 +142,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "fmt") {
         return fmt::command(&args.skip(1).collect::<Vec<_>>());
     }
+    #[cfg(not(target_family = "wasm"))]
+    let mut input = RunInput::default();
+    #[cfg(target_family = "wasm")]
+    let input = RunInput::default();
     let mut positional = vec![];
     let mut json = false;
     let mut timeout = None;
@@ -148,6 +160,15 @@ fn main() -> ExitCode {
     let (mut target, mut output) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            #[cfg(not(target_family = "wasm"))]
+            "--" if positional.first().is_some_and(|cmd| cmd == "run")
+                && matches!(target.as_deref(), None | Some("interpreter")) =>
+            {
+                input.args = args.collect();
+                break;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--stdin" if !input.stdin => input.stdin = true,
             #[cfg(not(target_family = "wasm"))]
             "--locked" if !opts.locked => opts.locked = true,
             #[cfg(not(target_family = "wasm"))]
@@ -219,6 +240,13 @@ fn main() -> ExitCode {
             _ if arg.starts_with('-') => return usage(),
             _ => positional.push(arg),
         }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if input.stdin
+        && (positional.first().is_none_or(|cmd| cmd != "run")
+            || !matches!(target.as_deref(), None | Some("interpreter")))
+    {
+        return usage();
     }
     if policy_file.is_some()
         && (positional
@@ -388,7 +416,7 @@ fn main() -> ExitCode {
         json,
         target.as_deref(),
         output.as_deref(),
-        (timeout.unwrap_or(5000), policy_file.as_deref()),
+        (timeout.unwrap_or(5000), policy_file.as_deref(), input),
     ) {
         Ok(code) => code,
         Err(d) => {
@@ -445,7 +473,7 @@ fn execute(
     json: bool,
     target: Option<&str>,
     output: Option<&str>,
-    (timeout, policy_file): (u32, Option<&str>),
+    (timeout, policy_file, input): (u32, Option<&str>, RunInput),
 ) -> Fallible<ExitCode> {
     #[cfg(not(target_family = "wasm"))]
     let start = std::time::Instant::now();
@@ -531,7 +559,7 @@ fn execute(
             };
             #[cfg(target_family = "wasm")]
             let policy = {
-                let _ = policy_file;
+                let _ = (policy_file, input);
                 shiki_interpreter::Policy::default()
             };
             #[cfg(not(target_family = "wasm"))]
@@ -557,6 +585,10 @@ fn execute(
                 );
                 return Ok(ExitCode::SUCCESS);
             }
+            #[cfg(not(target_family = "wasm"))]
+            let policy = policy
+                .with_cli(input.args, input.stdin, !json)
+                .map_err(|e| Diagnostic::new("SHK-I005", Span::default(), e))?;
             checked.run_with(&mut io::stdout().lock(), &policy)?;
         }
         "test" => {

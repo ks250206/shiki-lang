@@ -10,7 +10,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.1.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.2.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated values and verifies migration from v0.9 and the v1.0 development build.
 
@@ -20,6 +20,8 @@ cargo run --locked -- compat --against specification/edition-2026.json
 ~~~
 
 [Generic records, enums and tuples](https://ks250206.github.io/shiki-lang/next/generic-data/) can model measurements without losing their types. Run `cargo run --locked -- run examples/readings.shiki` to try the example.
+
+[Files and command-line input](https://ks250206.github.io/shiki-lang/guide/files/) walks through the bundled `examples/stdin.shiki` and `examples/files.shiki` with a minimal access policy.
 
 ## Try Shiki
 
@@ -108,7 +110,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Frontend | partial | UTF-8 sources, lossless CST, Unicode names, byte spans |
 | Types | partial | Unit, Never, Bool, Int (I64), F64, Char, String, local inference |
 | Edition 2026 | partial | Shared grammar and prelude snapshot, compatibility checks and v0.9 artifact migration |
-| Text and checked arithmetic | partial | Unicode scalar access and UTF-8 length, split, trim, decimal parsing, checked Int operations and Option/Result methods |
+| Text and checked arithmetic | partial | Unicode scalar access and UTF-8 length, lines, join, relative paths, finite F64 parsing, decimal formatting, checked Int operations and Option/Result methods |
 | Expressions | partial | Blocks, if, while, for, let mut, assignment, return, pipes, named calls, recursion, break and continue |
 | Data | partial | Structs, positional enums, guarded and nested match, Option, Result, ? |
 | Runtime | partial | Acyclic shared values, checked Int arithmetic, explicit effects |
@@ -133,7 +135,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Notebook | partial | Dependency tracking for function cells with per-update Console approvals |
 | AI | partial | Local chat completions with integer JSON Schema and independent output validation |
 | Async | partial | Direct await, scoped pairs, deadlines and cooperative cancellation in the native interpreter |
-| Host | partial | Explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT |
+| Host | partial | CLI arguments, opt-in stdin, stderr, directory-scoped UTF-8 file access and explicit policies for TCP, HTTP, WebSocket, integer JSON-RPC, SQLite, process, C and scalar WIT |
 | Kernels | partial | SSE2 or scalar CPU, optional wgpu F32 add/subtract/multiply, seeded error reports |
 <!-- capabilities:end -->
 
