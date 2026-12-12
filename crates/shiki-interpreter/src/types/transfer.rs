@@ -53,7 +53,9 @@ impl Globals<'_> {
                 Ty::Option(t) | Ty::Set(t) | Ty::Array(t) => pending.push((t, template)),
                 // Each permitted resource has its own synchronization. Other
                 // host handles stay local until audited for cross-thread use.
-                Ty::Resource("Channel" | "Atomic" | "Semaphore" | "Mutex" | "TcpStream") => {}
+                Ty::Resource(
+                    "Channel" | "Atomic" | "Semaphore" | "Mutex" | "TcpStream" | "AiStream",
+                ) => {}
                 Ty::Resource(_) => return false,
                 Ty::Param(_)
                 | Ty::Unit
