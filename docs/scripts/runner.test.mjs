@@ -21,6 +21,7 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('iterators')}, '[12, 18, 24]\nSome(18)\nSome(54)\nErr(invalid reading: missing)\n'],
     [{[main]: source('fft/main'), 'signal.shiki': source('fft/signal')}, '8 Hz  1.00 V\n24 Hz  0.50 V\n'],
     [{[main]: source('calibration/main'), 'fit.shiki': source('calibration/fit')}, '2 points  50.00 Ohm  0.120 V  RMS 25.82 mV\n6 points  50.00 Ohm  0.100 V  RMS 16.33 mV\n'],
+    [{[main]: source('autodiff/main'), 'train.shiki': source('autodiff/train')}, 'Ok((38, [37, 24]))\n50.00 Ohm\n0.100 V\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],
@@ -130,4 +131,28 @@ test('the calibration chart uses the Shiki fits and all six residuals', async ()
     }
   }
   for (const bad of [401, -401, NaN, 0.3, '0']) assert.throws(() => calibrationFiles(fit, bad))
+})
+
+test('reverse mode learns a calibration line and exposes unstable rates', async () => {
+  const {trainingFiles} = await import('../src/training.mjs')
+  const train = source('autodiff/train')
+  for (const rate of [0.05, 0.3, 1.05]) {
+    const result = await execute(module, trainingFiles(train, rate), 'run')
+    assert.equal(result.code, 0, result.stderr)
+    const {steps, target_ohm, target_v, target_mse} = JSON.parse(result.stdout)
+    assert.equal(steps.length, 61)
+    assert.ok(Math.abs(target_ohm - 50) < 1e-10 && Math.abs(target_v - 0.1) < 1e-10)
+    let slope = 0, bias = 0
+    for (const s of steps) {
+      assert.ok(Math.abs(s.resistance_ohm - slope / 0.025) < 1e-8)
+      assert.ok(Math.abs(s.offset_v - (bias - slope)) < 1e-8)
+      assert.ok(Math.abs(s.slope_gradient - 2 * (slope - 1.25) * 7 / 15) < 1e-8)
+      assert.ok(Math.abs(s.bias_gradient - 2 * (bias - 1.35)) < 1e-8)
+      slope -= rate * s.slope_gradient
+      bias -= rate * s.bias_gradient
+    }
+    if (rate === 0.3) assert.ok(Math.abs(steps[60].mse - target_mse) < 1e-12)
+    if (rate === 1.05) assert.ok(steps[60].mse > steps[0].mse)
+  }
+  for (const bad of [NaN, '0.3', 0, 1.5]) assert.throws(() => trainingFiles(train, bad))
 })

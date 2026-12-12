@@ -21,6 +21,7 @@ pub const METHODS: &[&str] = &[
     "count",
     "ends_with",
     "enumerate",
+    "exp",
     "fft",
     "file_name",
     "filter",
@@ -30,6 +31,7 @@ pub const METHODS: &[&str] = &[
     "first",
     "fold",
     "get",
+    "grad",
     "ifft",
     "insert",
     "is_empty",
@@ -45,6 +47,7 @@ pub const METHODS: &[&str] = &[
     "last",
     "len",
     "lines",
+    "ln",
     "map",
     "map_err",
     "ok_or",
@@ -61,8 +64,10 @@ pub const METHODS: &[&str] = &[
     "split",
     "sqrt",
     "starts_with",
+    "stop_gradient",
     "take",
     "take_while",
+    "tanh",
     "to_f64",
     "to_fixed",
     "to_int",
@@ -70,6 +75,7 @@ pub const METHODS: &[&str] = &[
     "trim",
     "try_fold",
     "unwrap_or",
+    "value_and_grad",
     "values",
     "zip",
 ];
@@ -98,7 +104,7 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     }
     for element in [Ty::F64, Ty::Numeric(Numeric::Complex(None))] {
         let array = Array(Box::new(element));
-        for name in ["fft", "ifft"] {
+        for name in ["fft", "ifft", "grad", "value_and_grad"] {
             if let Some(method) = signature(&array, name, |_| unreachable!()) {
                 api.insert(format!("{array}.{name}"), method.to_string());
             }
@@ -170,7 +176,22 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String, "to_f64") => (vec![], Ty::Option(Box::new(Ty::F64))),
         (Ty::F64, "to_fixed") => (vec![Int], Ty::Option(Box::new(Ty::String))),
         (Ty::F64, "is_finite") => (vec![], Bool),
-        (Ty::F64, "sqrt" | "abs" | "sin" | "cos") | (Int, "to_f64") => (vec![], Ty::F64),
+        (Ty::F64, "sqrt" | "abs" | "sin" | "cos" | "exp" | "ln" | "tanh" | "stop_gradient")
+        | (Int, "to_f64") => (vec![], Ty::F64),
+        (_, "grad" | "value_and_grad")
+            if ty == &Ty::F64 || matches!(ty, Array(t) if **t == Ty::F64) =>
+        {
+            let loss = Function(vec![ty.clone()], Box::new(Ty::F64));
+            let result = if name == "grad" {
+                ty.clone()
+            } else {
+                Ty::Named(shiki_syntax::TUPLE.into(), vec![Ty::F64, ty.clone()])
+            };
+            (
+                vec![loss],
+                Ty::Result(Box::new(result), Box::new(Ty::String)),
+            )
+        }
         (Int | Bool | Ty::Char | Ty::F64, "to_string") => (vec![], Ty::String),
         (Array(t), "fft" | "ifft") => {
             let unit = match t.as_ref() {

@@ -461,6 +461,7 @@ let power: Quantity[F64, Watt] = voltage * current
 - v1.9 開発版では 1 次元の FFT・逆 FFT と [単位付きの信号解析例](examples/fft/signal.shiki) を実装した。正規化、長さ、丸めの規則は [ADR 0022](specification/0022-fourier.md) に従う。
 - v1.10 開発版では、密行列の連立方程式と最小二乗法を CPU で実行する。[ADR 0023](specification/0023-linear-systems.md) に形状、数値ランク、丸めの規則を記す。
 - SIMD は Simd[T,N] とターゲット feature dispatch、scalar fallback。CPU BLAS/LAPACK、疎行列 CSR/CSC/COO、FFT、線形代数（分解・固有値・連立方程式）、ODE、最適化（勾配法、焼きなまし、ベイズ最適化等）、統計、補間、曲線フィッティング。
+- v1.11 開発版では純粋な関数について、F64 とその配列を入力とするスカラー損失の逆モード自動微分を実装した。微分不能点と停止規則は [ADR 0024](specification/0024-autodiff.md) に従う。
 - 自動微分: forward/reverse、純粋な関数を対象とし、不連続点、custom derivative、stop-gradient の意味を明示。GPU カーネルは制限された subset（GC allocation・任意 IO・動的 trait dispatch 等を禁止）。初期は CPU backend、WebGPU/CUDA/Metal を段階提供。同期、device transfer、in-place aliasing、mixed precision accumulation を明示。
 - 並列 reduction の演算順、FMA、アルゴリズム、backend、seed を記録可能にする。bitwise reproducibility は明示プロファイルで対応し、異種 GPU 間に無条件で保証しない。
 

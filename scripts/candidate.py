@@ -19,7 +19,8 @@ SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.sh
            "examples/typestate/main.shiki", "examples/typestate/device.shiki",
            "examples/iterators.shiki",
            "examples/fft/main.shiki", "examples/fft/signal.shiki",
-           "examples/calibration/main.shiki", "examples/calibration/fit.shiki")
+           "examples/calibration/main.shiki", "examples/calibration/fit.shiki",
+           "examples/autodiff/main.shiki", "examples/autodiff/train.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -153,6 +154,8 @@ def smoke(work, version, target):
             "wrong fft output")
     require(cli("run", "examples/calibration/main.shiki") == "2 points  50.00 Ohm  0.120 V  RMS 25.82 mV\n6 points  50.00 Ohm  0.100 V  RMS 16.33 mV\n",
             "wrong calibration output")
+    require(cli("run", "examples/autodiff/main.shiki") == "Ok((38, [37, 24]))\n50.00 Ohm\n0.100 V\n",
+            "wrong autodiff output")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

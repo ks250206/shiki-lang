@@ -1,0 +1,57 @@
+module train
+
+pub struct Step {
+  pub epoch: Int,
+  pub resistance_ohm: F64,
+  pub offset_v: F64,
+  pub mse: F64,
+  pub slope_gradient: F64,
+  pub bias_gradient: F64,
+}
+
+pub struct Run {
+  pub steps: Array[Step],
+  pub target_ohm: F64,
+  pub target_v: F64,
+  pub target_mse: F64,
+}
+
+pub fn fit(rate: F64) -> Result[Run, String] {
+  if !rate.is_finite() || rate <= 0.0 || rate > 1.05 {
+    return Err("expected a learning rate in (0, 1.05]")
+  }
+  let y = [0.12, 0.58, 1.10, 1.60, 2.08, 2.62]
+  let x = (0..<6).map(fn(i: Int) { i.to_f64() * 0.4 - 1.0 }).collect()
+  let loss = fn(p: Array[F64]) {
+    let mut sum = 0.0
+    for i in 0..<6 {
+      let error = p[0] * x[i] + p[1] - y[i]
+      sum = sum + error * error
+    }
+    sum / 6.0
+  }
+  let mut p = [0.0, 0.0]
+  let mut history: Array[Step] = []
+  for epoch in 0..=60 {
+    let (mse, g) = p.value_and_grad(loss)?
+    history = history.push(Step {
+        epoch: epoch,
+        resistance_ohm: p[0] / 0.025,
+        offset_v: p[1] - p[0],
+        mse: mse,
+        slope_gradient: g[0],
+        bias_gradient: g[1],
+      })
+    if epoch < 60 {
+      p = [p[0] - rate * g[0], p[1] - rate * g[1]]
+    }
+  }
+  let design = Tensor[F64, 6, 2]([0.0, 1.0, 0.01, 1.0, 0.02, 1.0, 0.03, 1.0, 0.04, 1.0, 0.05, 1.0])
+  let target = design.least_squares(Tensor[F64, 6](y))?
+  let slope = target.data()[0] * 0.025
+  Ok(Run { steps: history, target_ohm: target.data()[0], target_v: target.data()[1], target_mse: loss([slope, slope + target.data()[1]]) })
+}
+
+pub fn json(rate: F64) -> Result[String, String] {
+  Json.encode(fit(rate)?)
+}

@@ -1,0 +1,49 @@
+---
+import { readFileSync } from 'node:fs'
+const source = readFileSync('../examples/autodiff/train.shiki', 'utf8')
+---
+<section class="not-content training" data-source={source} aria-label="勾配降下法を試す">
+  <div class="inputs">
+    <label>学習率 <output id="train-eta" for="train-rate">0.30</output>
+      <input id="train-rate" type="range" min="5" max="105" step="5" value="30" /></label>
+    <label>更新回数 <output id="train-epoch" for="train-step">60 回</output>
+      <input id="train-step" type="range" min="0" max="60" step="1" value="60" /></label>
+  </div>
+  <div class="actions">
+    <button id="train-slow" type="button">ゆっくり学ぶ</button>
+    <button id="train-fast" type="button">学習率を 1.05 に</button>
+    <button id="train-reset" type="button">初期値に戻す</button>
+  </div>
+  <div id="train-panel" hidden>
+    <div class="outputs">
+      <div>抵抗<strong id="train-ohm"></strong></div>
+      <div>切片<strong id="train-volts"></strong></div>
+      <div>残差 RMS<strong id="train-error"></strong></div>
+    </div>
+    <div class="key">残差 RMS（mV・対数目盛り）<span>破線は最小二乗法</span></div>
+    <svg id="train-chart" role="img" aria-label="更新回数と残差の変化"></svg>
+    <div class="axis">更新回数</div>
+  </div>
+  <p role="status" id="train-status">Shiki を読み込んでいます…</p>
+</section>
+<script>
+  import './training.js'
+</script>
+<style>
+  .training {border:1px solid var(--line);border-radius:1rem;padding:clamp(.8rem,3vw,1.35rem);font-size:.9rem;font-variant-numeric:tabular-nums;background:var(--sl-color-bg)}
+  .inputs {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:.5rem 1.5rem}
+  output {float:right;color:var(--sl-color-text-accent);font-weight:650}
+  input {width:100%;margin:.6rem 0;accent-color:var(--sl-color-text-accent);cursor:pointer}
+  .actions,.key {display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
+  button {cursor:pointer;font:inherit;font-size:.81rem;padding:.32rem .6rem;border-radius:.5rem;background:var(--paper);border:1px solid var(--line);color:var(--sl-color-text-accent)}
+  button:hover {border-color:currentColor}
+  button:last-child {margin-left:auto}
+  .outputs {display:flex;gap:.6rem;justify-content:space-between;flex-wrap:wrap;border-block:1px solid var(--line);margin:.9rem 0;padding:.75rem 0}
+  .outputs,.axis,.key,#train-status {color:var(--muted);font-size:.8rem}
+  strong {display:block;color:var(--ink);font-size:clamp(.86rem,2.7vw,1.14rem)}
+  .key {justify-content:space-between}
+  svg {display:block;width:100%;height:191px;color:var(--muted);cursor:crosshair}
+  .axis {text-align:center}
+  #train-status {margin:.6rem 0 0;overflow-wrap:anywhere}
+  @media(max-width:515px){button {flex:auto}.outputs{gap:.4rem}.key{gap:.2rem}}
+</style>

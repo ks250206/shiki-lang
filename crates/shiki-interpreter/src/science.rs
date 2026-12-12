@@ -34,10 +34,10 @@ fn text(s: String) -> V {
     V::Lit(Literal::String(s))
 }
 fn scalar(x: &V) -> f64 {
-    let V::Lit(Literal::Float(v)) = x else {
-        unreachable!()
-    };
-    *v
+    if matches!(x, V::Tracked(..)) {
+        crate::autodiff::unsupported();
+    }
+    x.float().expect("checked F64")
 }
 fn error(span: Span, msg: &str) -> Diagnostic {
     Diagnostic::new("SHK-R008", span, msg)
@@ -390,7 +390,7 @@ pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
         return bad("FFT length must be a power of two from 1 to 65536");
     }
     let unit = match &xs[0] {
-        V::Lit(Literal::Float(_)) => None,
+        V::Lit(Literal::Float(_)) | V::Tracked(..) => None,
         V::Data(d) => match d.spec {
             Numeric::Complex(dim) => dim,
             Numeric::Quantity(dim) => Some(dim),

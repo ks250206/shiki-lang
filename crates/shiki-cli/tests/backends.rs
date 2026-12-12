@@ -56,6 +56,7 @@ fn differential_execution() {
     cases.push(root.join("examples/iterators.shiki"));
     cases.push(root.join("examples/fft/main.shiki"));
     cases.push(root.join("examples/calibration/main.shiki"));
+    cases.push(root.join("examples/autodiff/main.shiki"));
     cases.push(root.join("examples/kernel.shiki"));
     cases.push(root.join("examples/equality.shiki"));
     cases.push(fixture.clone());
