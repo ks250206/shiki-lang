@@ -115,7 +115,7 @@ fn unsupported(error: vc::Unsupported) -> Value {
 fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     let timeout = || {
         if q.smt.contains("(_ FloatingPoint 11 53)") {
-            json!({"status":"timeout","reason": format!("IEEE 754 verification exceeded {ms} ms. Increase --timeout-ms (for example --timeout-ms {}).",ms.saturating_mul(4))})
+            json!({"status":"timeout","reason": format!("IEEE 754 verification exceeded {ms} ms. Increase --timeout-ms (for example --timeout-ms {}).",ms.saturating_mul(4).max(1000))})
         } else {
             json!({"status":"timeout"})
         }

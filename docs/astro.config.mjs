@@ -21,7 +21,7 @@ export default defineConfig({
       customCss: ['./src/styles/theme.css'],
       expressiveCode: { shiki: { langs: [shiki] } },
       sidebar: [
-        {label: 'はじめに', items: ['guide/why', 'guide/start', 'guide/rc', 'playground', 'guide/notebook', 'guide/tools', 'guide/development', 'guide/lsp', 'guide/build', 'guide/assist']},
+        {label: 'はじめに', items: ['guide/why', 'guide/start', 'guide/rc', 'playground', 'guide/notebook', 'guide/tools', 'guide/cli-tools', 'guide/development', 'guide/lsp', 'guide/build', 'guide/assist']},
         {label: '基本文法', items: ['guide/values', 'guide/text', 'guide/basics-formatting', 'guide/standard', 'guide/expressions', 'guide/functions', 'guide/generator', 'guide/comptime', 'guide/effects', 'guide/host-effects', 'guide/data', 'guide/match', 'guide/errors', 'guide/contracts', 'guide/checked-records', 'guide/typestate', 'guide/proof', 'guide/kernel', 'guide/strict', 'guide/proof-terms']},
         {label: '非同期処理と入出力', items: ['guide/async', 'guide/serial', 'guide/concurrency', 'guide/http-server', 'guide/web-apps', 'guide/websocket', 'guide/http3', 'guide/webrtc', 'guide/transfer', 'guide/gc', 'guide/files', 'guide/crypto', 'guide/data-exchange', 'guide/database', 'guide/eventstore', 'guide/formats', 'guide/daylight', 'guide/localization']},
         {label: '科学計算', items: ['guide/science', 'guide/bigfloat', 'guide/timeseries', 'guide/linear', 'guide/autodiff', 'guide/tensor-grad', 'guide/neural', 'guide/gpu-inference', 'guide/ai-services', 'guide/data-science', 'guide/numerics', 'guide/classification', 'guide/images', 'guide/plot', 'guide/complex', 'guide/fft', 'guide/eis']},

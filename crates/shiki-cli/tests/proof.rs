@@ -701,6 +701,7 @@ fn if_let_proves_as_match_and_unmodeled_constructs_report_byte_ranges() {
 }
 
 #[test]
+#[ignore = "requires Z3"]
 fn quotient_interval_requires_a_finite_positive_divisor_and_keeps_ieee_counterexamples() {
     let soc = "fn soc(remaining:F64, nominal:F64)->F64\nrequires nominal.is_finite() && nominal>0.0 && remaining>=0.0 && remaining<=nominal\nensures result>=0.0 && result<=1.0\n{remaining/nominal}";
     let row = |args: &[&str], src: &str| result(&run(src, args, false))["functions"][0].clone();
