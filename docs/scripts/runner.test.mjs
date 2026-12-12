@@ -10,6 +10,7 @@ const geometry = 'math/geometry.shiki'
 
 test('CLI in Wasm runs the same programs as the host', async () => {
   for (const [files, stdout] of [
+    [{[main]: source('power')}, '10 Watt\n'],
     [{[main]: source('exchange')}, '[{"name":"A","power_w":7.0},{"name":"B","power_w":6.0}]\n'],
     [{[main]: source('readings')}, '(0, x, Some(30))\n(2, z, Some(20))\n(10, 30)\n'],
     [{[main]: source('complex')}, '1000 Hertz\n5 Ohm\n5 Ohm\n'],
@@ -198,4 +199,11 @@ test('histograms preserve outer edges even when there is only one bin', async ()
   assert.deepEqual(f.panels[0].series[0].edges,[1,5])
   f.panels[0].series[0].edges = [5,1]
   assert.equal(readPlot(JSON.stringify(f)),null)
+})
+
+test('the first guide example rejects addition across dimensions', async () => {
+  const text = source('power').replace('voltage * current', 'voltage + current')
+  const result = await execute(module, {[main]: text}, 'check')
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /Volt|Ampere|dimension/)
 })

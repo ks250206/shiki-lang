@@ -4,7 +4,7 @@ description: 式の書き方から型検査、パターンマッチ、契約ま�
 template: splash
 hero:
   title: 'Shiki <span>言語ガイド</span>'
-  tagline: '式を組み合わせ、型で確かめる。<br/>プログラミング言語 Shiki（式）の文法を、<br/>実行できるコードとともに学びましょう。'
+  tagline: 'Shiki（式）は、科学・工学の計算に強い、開発中の静的型付き汎用言語です。数式に近い形で計算を書き、単位の取り違えや行列のサイズの不一致を実行前に見つけられます。'
   image:
     html: '<img src="./crane.svg" width="540" height="375" alt="" />'
   actions:
@@ -21,5 +21,18 @@ hero:
       variant: secondary
 ---
 import Chapters from '../../Chapters.astro'
+
+import { Code } from '@astrojs/starlight/components'
+import power from '../../../../examples/power.shiki?raw'
+
+<section class="intro">
+  <div>
+    <h2>電圧と電流を掛けると、何になる？</h2>
+    <p>5 ボルトの電圧で 2 アンペアの電流が流れると、電力は <strong>10 ワット</strong> です。Shiki は電圧と電流の積が電力の単位になることを型で確かめます。</p>
+    <p>掛け算の <code>*</code> を足し算の <code>+</code> に変えてみましょう。異なる次元の量は足せないので、型検査でエラーになります。</p>
+    <a href="./playground/?example=power">電力の計算を Playground で試す →</a>
+  </div>
+  <Code code={power.trimEnd()} lang="shiki" title="power.shiki" />
+</section>
 
 <Chapters />

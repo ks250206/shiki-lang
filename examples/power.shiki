@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let voltage = Quantity[F64, Volt](5.0)
+  let current = Quantity[F64, Ampere](2.0)
+  let power: Quantity[F64, Watt] = voltage * current
+  println(power)
+}
