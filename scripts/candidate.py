@@ -15,7 +15,8 @@ EXE = "shiki.exe" if os.name == "nt" else "shiki"
 SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
            "examples/measurements.shiki", "examples/measurements.csv", "examples/complex.shiki",
            "examples/eis/main.shiki", "examples/eis/spectrum.shiki", "examples/eis/spectrum.csv",
-           "examples/bounds.shiki", "examples/neutrality.shiki")
+           "examples/bounds.shiki", "examples/neutrality.shiki",
+           "examples/typestate/main.shiki", "examples/typestate/device.shiki")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -141,6 +142,8 @@ def smoke(work, version, target):
     require(cli("run", "examples/bounds.shiki") == "13\n", "wrong bounded access")
     require(cli("run", "examples/neutrality.shiki") == "true\n(10, 1, 2, 12)\nErr(Composition invariant failed)\n",
             "wrong checked constructor result")
+    require(cli("run", "examples/typestate/main.shiki") == "Ok(70)\nErr(invalid device id)\n",
+            "wrong typestate output")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

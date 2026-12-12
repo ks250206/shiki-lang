@@ -127,6 +127,8 @@ fn infer_program<'a>(
             asynchronous: f.asynchronous,
             contract: true,
             in_loop: false,
+            moved: HashSet::new(),
+            repeat_base: 0,
             locals: vec![HashMap::new()],
             inf: Inference::default(),
             types: BTreeMap::new(),
@@ -193,6 +195,7 @@ fn infer_program<'a>(
                 return Err(invalid(span, "equality", &ty));
             }
         }
+        checker.inf.check_moves(&globals)?;
         for (span, ty) in checker.types {
             let ty = checker.inf.resolve(&ty);
             if ty.ambiguous() {
@@ -202,6 +205,7 @@ fn infer_program<'a>(
                     format!("cannot infer {ty}; add a type annotation"),
                 ));
             }
+            globals.storage(&ty, span)?;
             types.insert(span, ty);
         }
         for (span, ty, csv) in checker.codecs {
@@ -236,6 +240,9 @@ struct Checker<'a> {
     asynchronous: bool,
     contract: bool,
     in_loop: bool,
+    // Declaration spans, not names: shadowing creates a new binding.
+    moved: HashSet<Span>,
+    repeat_base: usize,
     definitions: &'a mut HashMap<Span, Span>,
     locals: Vec<HashMap<String, (Ty, bool, Span)>>,
     inf: Inference,
@@ -266,6 +273,13 @@ fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
 
 impl Checker<'_> {
     fn bind(&mut self, name: &Name, ty: Ty, mutable: bool) {
+        if mutable && !self.globals.affine.is_empty() {
+            self.inf.copy_required.push((
+                ty.clone(),
+                name.span,
+                "mutable bindings must be copyable",
+            ));
+        }
         if name.text != "_" {
             self.types.insert(name.span, ty.clone());
             self.definitions.insert(name.span, name.span);
@@ -287,6 +301,22 @@ impl Checker<'_> {
         };
         if name.text != "result" || !self.contract {
             self.definitions.insert(name.span, *decl);
+        }
+        if !self.globals.affine.is_empty() && (ty.ambiguous() || self.globals.is_affine(ty)) {
+            let reason = if self.contract {
+                Some("contracts cannot consume handles")
+            } else if self.closures.last().is_some_and(|(_, base)| level < *base) {
+                Some("closures cannot capture handles")
+            } else if level < self.repeat_base {
+                Some("a loop or guard cannot consume an outer handle")
+            } else if !self.moved.insert(*decl) {
+                Some("value already moved")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.inf.copy_required.push((ty.clone(), name.span, reason));
+            }
         }
         // Forward a free variable through every intervening closure.
         for &(span, base) in &self.closures {
@@ -946,6 +976,15 @@ impl Checker<'_> {
                     _ => return Err(invalid(base.span, "[]", &ty)),
                 }
             }
+            Struct(n, _)
+                if self.globals.affine.contains(&n.text) && !self.globals.owns(&n.text, n.span) =>
+            {
+                return Err(Diagnostic::new(
+                    "SHK-N004",
+                    n.span,
+                    "only the defining module can construct an affine record",
+                ));
+            }
             Struct(n, _) if self.globals.guarded(&n.text) => {
                 return Err(Diagnostic::new(
                     "SHK-T012",
@@ -1018,13 +1057,22 @@ impl Checker<'_> {
             Block(stmts, tail) => self.block(stmts, tail.as_deref())?,
             If(cond, yes, no) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
+                let before = self.moved.clone();
                 let a = self.expr(yes)?;
-                let result = if let Some(no) = no {
-                    let b = self.expr(no)?;
-                    self.join(a, b, no.span)?
+                let yes_moves = std::mem::replace(&mut self.moved, before.clone());
+                let (b, site) = if let Some(no) = no {
+                    (self.expr(no)?, no.span)
                 } else {
-                    self.join(Ty::Unit, a, yes.span)?
+                    (Ty::Unit, yes.span)
                 };
+                // Only paths reaching the continuation can consume a binding there.
+                if b == Ty::Never {
+                    self.moved = before;
+                }
+                if a != Ty::Never {
+                    self.moved.extend(yes_moves);
+                }
+                let result = self.join(a, b, site)?;
                 if cond_ty == Ty::Never {
                     Ty::Never
                 } else {
@@ -1049,11 +1097,13 @@ impl Checker<'_> {
                     _ => return Err(invalid(items.span, "for", &source)),
                 };
                 self.locals.push(HashMap::new());
+                let previous = std::mem::replace(&mut self.repeat_base, self.locals.len() - 1);
                 self.pattern(pattern, element, &mut HashSet::new())?;
                 coverage::irrefutable(self.globals, pattern)?;
                 self.loop_spec(spec)?;
                 let outer_loop = std::mem::replace(&mut self.in_loop, true);
                 self.expect(body, &Ty::Unit)?;
+                self.repeat_base = previous;
                 self.in_loop = outer_loop;
                 self.locals.pop();
                 if source == Ty::Never {
@@ -1063,10 +1113,12 @@ impl Checker<'_> {
                 }
             }
             While(cond, spec, body) => {
+                let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.loop_spec(spec)?;
                 let outer_loop = std::mem::replace(&mut self.in_loop, true);
                 self.expect(body, &Ty::Unit)?;
+                self.repeat_base = previous;
                 self.in_loop = outer_loop;
                 if cond_ty == Ty::Never {
                     Ty::Never
@@ -1077,16 +1129,26 @@ impl Checker<'_> {
             Match(value, arms) => {
                 let ty = self.expr(value)?;
                 let mut result = Ty::Never;
+                let before = self.moved.clone();
+                let mut after = before.clone();
                 for arm in arms {
+                    self.moved.clone_from(&before);
                     self.locals.push(HashMap::new());
                     self.pattern(&arm.pattern, &ty, &mut HashSet::new())?;
                     if let Some(g) = &arm.guard {
+                        // A failed guard may rebind the same payload in the next arm.
+                        let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
                         self.expect(g, &Ty::Bool)?;
+                        self.repeat_base = previous;
                     }
                     let body = self.expr(&arm.body)?;
+                    if body != Ty::Never {
+                        after.extend(self.moved.drain());
+                    }
                     result = self.join(result, body, arm.body.span)?;
                     self.locals.pop();
                 }
+                self.moved = after;
                 coverage::check(self.globals, arms, span)?;
                 if ty == Ty::Never { Ty::Never } else { result }
             }

@@ -13,6 +13,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let x = 42` | [型を推論する束縛](../../guide/values/) |
 | `let mut x: Int = 0` | 型を指定し、更新を許す束縛 |
 | `struct Point { x: Int, y: Int }` | [構造体](../../guide/data/) |
+| `newtype Ready = Unit` | [名前で区別する型](../../guide/typestate/) |
+| `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
 | `enum Color { Red, Green, Blue }` | 列挙型 |
 | `@test` | [テスト関数の指定](../../guide/contracts/) |
 

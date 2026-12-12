@@ -1,0 +1,14 @@
+import device
+
+fn measure(id: Int) -> Result[Int, String] {
+  let ready = device.connect(id)?
+  let active = device.start(ready)
+  let (idle, sample) = device.finish(active)
+  assert device.close(idle) == id
+  Ok(sample)
+}
+
+fn main() effects { Console } {
+  println(measure(7))
+  println(measure(0))
+}

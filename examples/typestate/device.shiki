@@ -1,0 +1,28 @@
+module device
+
+pub newtype Connected = Unit
+pub newtype Measuring = Unit
+
+pub affine struct Device[State] {
+  id: Int,
+}
+
+pub fn connect(id: Int) -> Result[Device[Connected], String] {
+  if id <= 0 || id > 99 {
+    return Err("invalid device id")
+  }
+  Ok(Device { id: id })
+}
+
+pub fn start(device: Device[Connected]) -> Device[Measuring] {
+  Device { id: device.id }
+}
+
+pub fn finish(device: Device[Measuring]) -> (Device[Connected], Int) {
+  let id = device.id
+  (Device { id: id }, id * 10)
+}
+
+pub fn close(device: Device[Connected]) -> Int {
+  device.id
+}

@@ -35,6 +35,9 @@ impl Globals<'_> {
                 Shape::Tuple(args.iter().map(child).collect::<Fallible<_>>()?)
             }
             Ty::Named(name, _) if self.records.contains_key(name) => {
+                if self.affine.contains(name) {
+                    return Err(error("affine records cannot be serialized or decoded"));
+                }
                 if self.guarded(name) {
                     return Err(error(
                         "convert a plain record and use try_from to check its invariant",
@@ -45,7 +48,9 @@ impl Globals<'_> {
                 keys.sort();
                 for key in keys {
                     if key.starts_with('@') {
-                        return Err(error("decode a refinement's base type and use try_from"));
+                        return Err(error(
+                            "decode the base value and call the newtype constructor",
+                        ));
                     }
                     let field = self.field(
                         name,

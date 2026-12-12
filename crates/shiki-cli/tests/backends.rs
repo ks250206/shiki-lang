@@ -52,6 +52,7 @@ fn differential_execution() {
     cases.push(root.join("examples/science.shiki"));
     cases.push(root.join("examples/neutrality.shiki"));
     cases.push(root.join("examples/bounds.shiki"));
+    cases.push(root.join("examples/typestate/main.shiki"));
     cases.push(root.join("examples/kernel.shiki"));
     cases.push(root.join("examples/equality.shiki"));
     cases.push(fixture.clone());

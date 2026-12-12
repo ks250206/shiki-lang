@@ -151,6 +151,7 @@ impl Ty {
 
 #[derive(Default)]
 pub struct Inference {
+    pub copy_required: Vec<(Ty, Span, &'static str)>,
     variables: Vec<Option<Ty>>,
     pub obligations: Vec<(Ty, String, Span)>,
 }
@@ -222,6 +223,13 @@ impl Signature<'_> {
             .iter()
             .map(|n| (&n.text, inf.fresh()))
             .collect();
+        for param in &self.function.generics {
+            inf.copy_required.push((
+                vars[&param.text].clone(),
+                span,
+                "generic function arguments must be copyable",
+            ));
+        }
         for (param, bound) in &self.function.bounds {
             inf.obligations
                 .push((vars[&param.text].clone(), bound.text.clone(), span));
@@ -253,6 +261,7 @@ impl ModuleLayout {
 
 #[derive(Default)]
 pub struct Globals<'a> {
+    pub affine: HashSet<String>,
     pub methods: HashMap<String, HashMap<String, Signature<'a>>>,
     pub traits: HashMap<String, Interface>,
     pub implemented: HashSet<(String, String)>,
@@ -364,6 +373,13 @@ impl<'a> Globals<'a> {
                 params.iter().map(|p| p.text.clone()).collect(),
             );
         }
+        g.affine.extend(
+            program
+                .structs
+                .iter()
+                .filter(|s| s.affine)
+                .map(|s| s.name.text.clone()),
+        );
         let mut values = HashSet::new();
         for s in &program.structs {
             let mut fields = HashMap::new();
@@ -376,7 +392,11 @@ impl<'a> Globals<'a> {
                         .or_default()
                         .insert(field.text.clone());
                 }
-                fields.insert(field.text.clone(), g.ty(ty, &s.generics)?);
+                let ty = g.ty(ty, &s.generics)?;
+                if !s.affine {
+                    g.copyable(&ty, field.span, "use an affine struct to store this field")?;
+                }
+                fields.insert(field.text.clone(), ty);
             }
             g.records.insert(s.name.text.clone(), fields);
         }
@@ -397,10 +417,13 @@ impl<'a> Globals<'a> {
                         "variant name must start with an uppercase letter",
                     ));
                 }
-                let types = fields
+                let types: Vec<Ty> = fields
                     .iter()
                     .map(|t| g.ty(t, &e.generics))
                     .collect::<Fallible<_>>()?;
+                for ty in &types {
+                    g.copyable(ty, v.span, "enum payloads must be copyable")?;
+                }
                 g.variants
                     .insert(v.text.clone(), (e.name.text.clone(), types));
                 tags.push(v.text.clone());
@@ -475,6 +498,14 @@ impl<'a> Globals<'a> {
     }
 
     pub fn ty(&self, syntax: &Type, generics: &[Name]) -> Fallible<Ty> {
+        let ty = self.lower_type(syntax, generics)?;
+        if let Type::Named(n, _) = syntax {
+            self.storage(&ty, n.span)?;
+        }
+        Ok(ty)
+    }
+
+    fn lower_type(&self, syntax: &Type, generics: &[Name]) -> Fallible<Ty> {
         let resolve = |t: &Type| self.ty(t, generics);
         let (ident, args) = match syntax {
             Type::Numeric(n) => return Ok(Ty::Numeric(n.clone())),
