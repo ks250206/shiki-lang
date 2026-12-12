@@ -334,6 +334,8 @@ impl Server {
             }
             for name in [
                 "real",
+                "rfft",
+                "window",
                 "imag",
                 "abs",
                 "conj",
@@ -345,11 +347,22 @@ impl Server {
                 "matmul",
                 "solve",
                 "least_squares",
+                "inverse",
+                "determinant",
+                "lu",
+                "cholesky",
+                "eigh",
+                "svd",
                 "transpose",
                 "shape",
                 "data",
                 "sum",
                 "mean",
+                "max",
+                "row_sum",
+                "row_mean",
+                "row_max",
+                "softmax",
                 "to_csv",
                 "value",
                 "try_from",
@@ -358,6 +371,7 @@ impl Server {
             }
             let methods: &[&str] = match receiver {
                 "Ai" => &[
+                    "multi_head",
                     "generate",
                     "generate_int",
                     "logits",

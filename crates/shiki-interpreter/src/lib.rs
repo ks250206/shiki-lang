@@ -31,6 +31,7 @@ pub use types::Ty;
 mod graph;
 mod linear;
 mod science;
+mod tensor;
 mod value;
 pub use eval::{Cell, Notebook, Session};
 #[cfg(not(target_family = "wasm"))]

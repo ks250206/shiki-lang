@@ -1,6 +1,6 @@
 // Shared by Playground and the offline Notebook export. Inputs are numeric
 // series and plain text only. No HTML, SVG markup or user-supplied URLs.
-const colors = ['#126b70', '#c04c25', '#5843a3']
+const colors = ['#126b70', '#c04c25', '#5843a3', '#884599', '#8b6606', '#3266b1']
 const kinds = ['line', 'scatter', 'bar', 'histogram']
 const label = s => typeof s === 'string' && s.length <= 512
 const axis = a => a && label(a.label) && Number.isInteger(a.intervals) &&
@@ -8,18 +8,24 @@ const axis = a => a && label(a.label) && Number.isInteger(a.intervals) &&
   Number.isFinite(a.low) && Number.isFinite(a.high) && a.low < a.high
 
 export function readPlot(text) {
-  if (typeof text !== 'string' || text.length > 131072 || !text.includes('"shiki_plot"')) return null
+  if (typeof text !== 'string' || text.length > 2097152 || !text.includes('"shiki_plot"')) return null
   try {
     const f = JSON.parse(text)
     if (f?.shiki_plot !== 1 || !label(f.title) || !Array.isArray(f.panels) ||
         !f.panels.length || f.panels.length > 4) return null
     for (const p of f.panels) {
       if (!axis(p.x) || !axis(p.y) || !Array.isArray(p.series) ||
-          !p.series.length || p.series.length > 3) return null
+          !p.series.length || p.series.length > colors.length) return null
+      for (const k of ['x', 'y']) {
+        const log = p['log_' + k]
+        if (log !== undefined && typeof log !== 'boolean') return null
+        const a = p[k]
+        if (log && (!(a.low > 0) || Math.log(a.high) <= Math.log(a.low))) return null
+      }
       let bins
       for (const s of p.series) {
         if (!label(s.name) || !kinds.includes(s.kind) || !Array.isArray(s.x) || !Array.isArray(s.y) ||
-            s.x.length !== s.y.length || !s.x.length || s.x.length > 200) return null
+            s.x.length !== s.y.length || !s.x.length || s.x.length > 1024) return null
         for (const k of ['x','y']) {
           const unit = k + '_unit'
           if (!label(s[unit]) || s[unit] !== p.series[0][unit] ||
@@ -123,11 +129,14 @@ export function renderPlot(parent, fig) {
         const offset = horizontal ? offsetX : -offsetY
         for (let i=0; i<=a.intervals; i++) {
           const u=i/a.intervals
-          const v = a.low + (a.high - a.low) * clamp((u - 0.5 - offset)/zoom + 0.5,0,1)
+          const t = clamp((u - 0.5 - offset)/zoom + 0.5,0,1)
+          const v = t === 0 ? a.low : t === 1 ? a.high : panel['log_' + k]
+            ? Math.exp(Math.log(a.low) + (Math.log(a.high) - Math.log(a.low)) * t)
+            : a.low + (a.high - a.low) * t
           const x=X+W*u, y=Y+H*(1-u)
           const line = horizontal ? {x1:x,y1:Y,x2:x,y2:Y+H} : {x1:X,y1:y,x2:X+W,y2:y}
           svg(chart,'line',{...line,stroke:'#dce4e4'})
-          const digit = Math.abs(v) < (a.high-a.low)*1e-12 ? '0' : format(v)
+          const digit = !panel['log_' + k] && Math.abs(v) < (a.high-a.low)*1e-12 ? '0' : format(v)
           const stride = Math.ceil(a.intervals / (horizontal ? (compact ? 5 : 8) : 8))
           if (i !== a.intervals && (i % stride || a.intervals-i < stride)) continue
           if (horizontal) txt(x,Y+H+21,digit)
@@ -135,9 +144,12 @@ export function renderPlot(parent, fig) {
         }
       }
       const plot = svg(chart,'svg',{x:X-8,y:Y-7,width:W+16,height:H+14,overflow:'hidden'})
-      const pos = (a,v) => ((v-a.low)/(a.high-a.low)-0.5)*zoom + 0.5
-      const px = v=>8 + W*(pos(panel.x,v)+offsetX)
-      const py = v=>7 + H*(1-pos(panel.y,v)+offsetY)
+      const pos = (a,v,log) => {
+        const scale = log ? Math.log : x => x
+        return ((scale(v)-scale(a.low))/(scale(a.high)-scale(a.low))-0.5)*zoom + 0.5
+      }
+      const px = v=>8 + W*(pos(panel.x,v,panel.log_x)+offsetX)
+      const py = v=>7 + H*(1-pos(panel.y,v,panel.log_y)+offsetY)
       const bars = panel.series.filter(s => s.kind === 'bar')
       const histograms = panel.series.filter(s => s.kind === 'histogram')
       panel.series.forEach((s,j)=>{
@@ -211,23 +223,25 @@ export function renderPlot(parent, fig) {
 
 function download(fig,views,save) {
   const root=document.createElementNS('http://www.w3.org/2000/svg','svg')
-  const height=52+views.length*344
+  const gaps=fig.panels.map(p=>p.series.length>3 ? 22 : 0)
+  const height=52+views.length*344+gaps.reduce((s,g)=>s+g,0)
   root.setAttribute('viewBox','0 0 580 '+height)
   root.setAttribute('width','1160')
   root.setAttribute('height',height*2)
   svg(root,'rect',{width:580,height,fill:'#fffefa'})
   svg(root,'text',{x:14,y:32,fill:ink,'font-size':20,'font-family':'sans-serif'},fig.title)
+  let y=52
   views.forEach(({chart,visible},index)=>{
-    const y=52+index*344
     fig.panels[index].series.forEach((s,i)=>{
-      if (visible[i]) svg(root,'text',{x:14+184*i,y:y+15,fill:colors[i],'font-size':14,'font-family':'sans-serif'},'● '+s.name)
+      if (visible[i]) svg(root,'text',{x:14+184*(i%3),y:y+15+22*Math.floor(i/3),fill:colors[i],'font-size':14,'font-family':'sans-serif'},'● '+s.name)
     })
     const copy=chart.cloneNode(true)
     copy.style.removeProperty('width')
     copy.style.removeProperty('height')
     copy.setAttribute('width',580)
     copy.setAttribute('height',302)
-    copy.setAttribute('y',y+24)
+    copy.setAttribute('y',y+24+gaps[index])
+    y+=344+gaps[index]
     root.append(copy)
   })
   const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(root)],{type:'image/svg+xml'}))

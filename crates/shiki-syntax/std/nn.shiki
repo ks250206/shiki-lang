@@ -98,11 +98,30 @@ pub struct Adam {
   v: Array[F64],
   b1: F64,
   b2: F64,
+  beta1: F64,
+  beta2: F64,
+  epsilon: F64,
+  decay: F64,
 }
 
 pub fn adam(p: Array[F64]) -> Adam {
+  init(p, 0.9, 0.999, 1.0e-8, 0.0)
+}
+
+pub fn adam_with(p: Array[F64], beta1: F64, beta2: F64, epsilon: F64) -> Result[Adam, String] {
+  adamw(p, beta1, beta2, epsilon, 0.0)
+}
+
+pub fn adamw(p: Array[F64], beta1: F64, beta2: F64, epsilon: F64, decay: F64) -> Result[Adam, String] {
+  if p.is_empty() || !finite(p) || !finite([beta1, beta2, epsilon, decay]) || beta1 < 0.0 || beta1 >= 1.0 || beta2 < 0.0 || beta2 >= 1.0 || epsilon <= 0.0 || decay < 0.0 {
+    return Err("invalid AdamW parameters")
+  }
+  Ok(init(p, beta1, beta2, epsilon, decay))
+}
+
+fn init(p: Array[F64], beta1: F64, beta2: F64, epsilon: F64, decay: F64) -> Adam {
   let zero = (0..<p.len()).map(fn(i: Int) { 0.0 }).collect()
-  Adam { weights: p, m: zero, v: zero, b1: 1.0, b2: 1.0 }
+  Adam { weights: p, m: zero, v: zero, b1: 1.0, b2: 1.0, beta1: beta1, beta2: beta2, epsilon: epsilon, decay: decay }
 }
 
 pub fn step(state: Adam, g: Array[F64], rate: F64) -> Result[Adam, String] {
@@ -110,19 +129,23 @@ pub fn step(state: Adam, g: Array[F64], rate: F64) -> Result[Adam, String] {
   if !valid(w, g, rate) || state.m.len() != w.len() || state.v.len() != w.len() {
     return Err("invalid Adam input")
   }
-  let b1 = state.b1 * 0.9
-  let b2 = state.b2 * 0.999
+  let b1 = state.b1 * state.beta1
+  let b2 = state.b2 * state.beta2
+  // Preserve the original default coefficients bit for bit.
+  let a = if state.beta1 == 0.9 { 0.1 } else { 1.0 - state.beta1 }
+  let b = if state.beta2 == 0.999 { 0.001 } else { 1.0 - state.beta2 }
   let mut m = state.m
   let mut v = state.v
   for i in 0..<w.len() {
-    m[i] = 0.9 * m[i] + 0.1 * g[i]
-    v[i] = 0.999 * v[i] + 0.001 * g[i] * g[i]
-    w[i] -= rate * (m[i] / (1.0 - b1)) / ((v[i] / (1.0 - b2)).sqrt() + 1.0e-8)
+    m[i] = state.beta1 * m[i] + a * g[i]
+    v[i] = state.beta2 * v[i] + b * g[i] * g[i]
+    w[i] *= 1.0 - rate * state.decay
+    w[i] -= rate * (m[i] / (1.0 - b1)) / ((v[i] / (1.0 - b2)).sqrt() + state.epsilon)
   }
   if !finite(w) || !finite(v) {
     return Err("non-finite Adam update")
   }
-  Ok(Adam { weights: w, m: m, v: v, b1: b1, b2: b2 })
+  Ok(Adam { weights: w, m: m, v: v, b1: b1, b2: b2, beta1: state.beta1, beta2: state.beta2, epsilon: state.epsilon, decay: state.decay })
 }
 
 struct Checkpoint {

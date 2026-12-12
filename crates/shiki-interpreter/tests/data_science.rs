@@ -335,3 +335,77 @@ fn verify() -> Result[Unit, String] {
 fn main() { assert verify().is_ok() }
 "#);
 }
+
+#[test]
+fn configurable_adamw_projected_attention_and_sampling() {
+    run(r#"
+import std.nn
+import std.ai
+import std.numpy as np
+fn verify() -> Result[Unit,String] {
+  let adam = nn.adam([2.0])
+  let defaults = nn.adam_with([2.0],0.9,0.999,1.0e-8)?
+  assert nn.step(adam,[0.5],0.1)?.weights == nn.step(defaults,[0.5],0.1)?.weights
+  let w = nn.adamw([2.0],0.0,0.0,1.0,0.5)?
+  assert (nn.step(w,[1.0],0.1)?.weights[0]-1.85).abs() < 1.0e-12
+  assert nn.adamw([2.0],0.1,1.0,0.1,0.0).is_err()
+  assert nn.adam_with([2.0],0.1,0.9,0.0).is_err()
+  let a = np.array([1.0,0.0,0.0,1.0],[2,2])?
+  let z = np.array([0.0,0.0,0.0,0.0],[2,2])?
+  let v = np.array([1.0,2.0,3.0,6.0],[2,2])?
+  assert np.values(ai.multi_head(z,a,v,2,true)?) == [1.0,2.0,2.0,4.0]
+  assert np.values(ai.multi_head(a,a,v,1,false)?) == np.values(ai.attention(a,a,v,false)?)
+  assert ai.multi_head(a,a,v,3,true).is_err()
+  let model = ai.model(ai.tokenizer(["a","b"])?,a,a)?
+  let t = ai.transformer(model,z,a,v,a,2)?
+  assert ai.transformer_logits(t,[0,1])? == [4.0,8.0]
+  assert ai.transformer_logits(t,[0,1,0]).is_err()
+  assert ai.transformer(model,a,a,v,np.transpose(np.slice(a,0,0,1,1)?)?,1).is_err()
+  assert ai.generate_sampled(t,"a",2,1.0,2,42)? == ai.generate_sampled(t,"a",2,1.0,2,42)?
+  assert ai.sample([1.0,5.0,3.0],0.1,1,7)? == 1
+  assert ai.sample([1.0,-1.0],1.0,2,0)? == ai.sample([1.0e308,-1.0e308],1.0e308,2,0)?
+  assert ai.sample([1.0,5.0,3.0],1.0,2,8)? != 0
+  assert ai.sample([0.0],0.0,1,0).is_err() && ai.sample([0.0],1.0,2,0).is_err()
+  Ok(())
+}
+fn main() { assert verify().is_ok() }
+"#);
+}
+
+#[test]
+fn transformer_from_real_safetensors() {
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for name in ["embedding", "output", "query", "key", "value", "positions"] {
+        let start = data.len();
+        let a = if name == "query" {
+            [0.0f32; 4]
+        } else {
+            [1.0, 0.0, 0.0, 1.0]
+        };
+        data.extend(a.into_iter().flat_map(f32::to_le_bytes));
+        header.insert(
+            name.into(),
+            serde_json::json!({"dtype":"F32","shape":[2,2],"data_offsets":[start,data.len()]}),
+        );
+    }
+    let mut json = serde_json::to_vec(&header).unwrap();
+    json.resize(json.len().next_multiple_of(8), b' ');
+    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(json);
+    bytes.extend(data);
+    run(&format!(
+        r#"
+import std.ai
+import std.safetensors as st
+fn verify() -> Result[Unit,String] {{
+  let t = ai.tokenizer(["a","b"])?
+  let loaded = st.load_transformer({bytes:?},t,2)?
+  assert ai.transformer_logits(loaded,[0,1])? == [1.0,1.0]
+  assert st.load_transformer({bytes:?},t,3).is_err()
+  Ok(())
+}}
+fn main() {{ assert verify().is_ok() }}
+"#
+    ));
+}

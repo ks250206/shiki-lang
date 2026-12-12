@@ -13,21 +13,53 @@ pub struct Message {
   pub other: String,
 }
 
-pub fn locale(tag: String) -> Result[Locale, String] {
-  for known in ["ja", "ja-JP", "en", "en-US", "en-GB", "de", "de-DE", "fr", "fr-FR", "es", "es-ES", "zh", "zh-CN", "ko", "ko-KR"] {
-    if known == tag {
-      return Ok(Locale { tag: tag, language: tag.split("-")[0] })
-    }
-  }
-  Err("unsupported locale")
+pub struct PluralMessage {
+  pub tag: String,
+  pub key: String,
+  pub zero: String,
+  pub one: String,
+  pub two: String,
+  pub few: String,
+  pub many: String,
+  pub other: String,
 }
 
-fn singular(language: String, count: Int) -> Bool {
-  if language == "fr" && count == 0 {
-    return true
+pub fn locale(tag: String) -> Result[Locale, String] {
+  let checked = locale_data(tag)?
+  Ok(Locale { tag: tag, language: tag.split("-")[0] })
+}
+
+pub fn plural_category(loc: Locale, count: Int) -> Result[String, String] {
+  let data = locale_data(loc.tag)?
+  if count != 0 && count % 1000000 == 0 { return Ok(data[8]) }
+  let tail = count % 100
+  let n = if tail < 0 { -tail } else { tail }
+  let index = if n <= 2 && (count > 2 || count < -2) { n + 100 } else { n }
+  let id = data[7].get(index).ok_or("invalid plural rule")?.to_string().to_int().ok_or("invalid category")?
+  let categories = ["zero", "one", "two", "few", "many", "other"]
+  Ok(categories[id])
+}
+
+pub fn translate_plural(resources: Array[PluralMessage], loc: Locale, fallback: Locale, key: String, count: Int) -> Result[String, String] {
+  let requested = locale(loc.tag)?
+  let backup = locale(fallback.tag)?
+  for tag in [requested.tag, requested.language, backup.tag, backup.language] {
+    for row in resources {
+      if row.key == key && row.tag == tag {
+        let category = plural_category(locale(tag)?, count)?
+        let message = match category {
+          "zero" => row.zero,
+          "one" => row.one,
+          "two" => row.two,
+          "few" => row.few,
+          "many" => row.many,
+          _ => row.other,
+        }
+        return Ok(message)
+      }
+    }
   }
-  let has_one = language == "en" || language == "de" || language == "fr" || language == "es"
-  has_one && (count == 1 || count == -1)
+  Err("missing message: " + key)
 }
 
 pub fn translate(resources: Array[Message], loc: Locale, fallback: Locale, key: String, count: Int) -> Result[String, String] {
@@ -36,8 +68,7 @@ pub fn translate(resources: Array[Message], loc: Locale, fallback: Locale, key: 
   for tag in [requested.tag, requested.language, backup.tag, backup.language] {
     for row in resources {
       if row.key == key && row.tag == tag {
-        let language = tag.split("-")[0]
-        if singular(language, count) {
+        if plural_category(locale(tag)?, count)? == "one" {
           return Ok(row.one)
         }
         return Ok(row.other)
@@ -48,15 +79,13 @@ pub fn translate(resources: Array[Message], loc: Locale, fallback: Locale, key: 
 }
 
 pub fn number(loc: Locale, value: F64, decimals: Int) -> Result[String, String] {
-  let known = locale(loc.tag)?
-  let lang = known.language
-  let comma = lang == "fr" || lang == "de" || lang == "es"
-  let group = if lang == "fr" { "\u{202f}" } else if comma { "." } else { "," }
-  let decimal = if comma { "," } else { "." }
+  let data = locale_data(loc.tag)?
+  let group = data[0]
+  let decimal = data[1]
   let parts = value.to_fixed(decimals).ok_or("invalid number or precision")?.split(".")
   let digits = parts[0]
   let sign = if digits.starts_with("-") { 1 } else { 0 }
-  let grouped = lang != "es" || digits.len() - sign >= 5
+  let grouped = digits.len() - sign >= data[9].to_int().ok_or("invalid grouping rule")?
   let mut output = ""
   for i in 0..<digits.len() {
     if grouped && i > sign && (digits.len() - i) % 3 == 0 {
@@ -74,45 +103,105 @@ pub fn unit(loc: Locale, value: F64, decimals: Int, symbol: String) -> Result[St
 }
 
 pub fn currency(loc: Locale, value: F64, code: String) -> Result[String, String] {
-  let known = locale(loc.tag)?
-  let symbol = match code {
-    "JPY" => "¥",
-    "USD" => "$",
-    "GBP" => "£",
-    "EUR" => "€",
-    "CNY" => "CN¥",
-    "KRW" => "₩",
-    _ => return Err("unsupported currency"),
-  }
-  let digits = if code == "JPY" || code == "KRW" { 0 } else { 2 }
+  let data = locale_data(loc.tag)?
+  let (symbol, digits) = currency_data(code)?
   let sign = if value < 0.0 { "-" } else { "" }
-  let n = number(known, value.abs(), digits)?
-  if known.language == "fr" || known.language == "de" || known.language == "es" {
+  let n = number(loc, value.abs(), digits)?
+  if data[2] == "after" {
     return Ok(sign + n + "\u{a0}" + symbol)
   }
   Ok(sign + symbol + n)
 }
 
 pub fn datetime(loc: Locale, instant: time.Timestamp, zone: String) -> Result[String, String] {
-  let known = locale(loc.tag)?
-  let formatted = time.format(instant, zone)?
-  let fields = formatted.split("T")
+  let data = locale_data(loc.tag)?
+  let fields = time.format(instant, zone)?.split("T")
   let ymd = fields[0].split("-")
-  if ymd.len() != 3 {
-    return Err("unsupported calendar year")
+  let clock = fields[1]
+  let mut suffix = " " + clock
+  if data[4] != "24" {
+    let parts = clock.split(":")
+    let h = parts[0].to_int().ok_or("invalid hour")?
+    let period = if h < 12 { data[5] } else { data[6] }
+    let hour = ((h + 11) % 12 + 1).to_string()
+    let mut digits = hour + ":" + parts[1] + ":"
+    let mut offset = ""
+    for i in 6..<clock.len() {
+      let c = clock.get(i).ok_or("invalid clock")?.to_string()
+      if !offset.is_empty() || c == "+" || c == "-" || c == "Z" { offset = offset + c }
+      else { digits = digits + c }
+    }
+    let local = if data[4] == "prefix" { period + " " + digits } else { digits + " " + period }
+    suffix = " " + local + " " + offset
   }
-  let suffix = " " + fields[1]
-  if known.language == "ja" || known.language == "zh" {
-    return Ok(ymd[0] + "年" + ymd[1] + "月" + ymd[2] + "日" + suffix)
+  let calendar = match data[3] {
+    "ymd-ja" => ymd[0] + "年" + ymd[1] + "月" + ymd[2] + "日",
+    "ymd-ko" => ymd[0] + "년 " + ymd[1] + "월 " + ymd[2] + "일",
+    "d.M.y" => ymd[2] + "." + ymd[1] + "." + ymd[0],
+    "d/M/y" => ymd[2] + "/" + ymd[1] + "/" + ymd[0],
+    _ => ymd[1] + "/" + ymd[2] + "/" + ymd[0],
   }
-  if known.language == "ko" {
-    return Ok(ymd[0] + "년 " + ymd[1] + "월 " + ymd[2] + "일" + suffix)
+  Ok(calendar + suffix)
+}
+
+// Generated by scripts/cldr.py from CLDR 46 via Babel 2.17.0.
+// group | decimal | currency | date | clock | am | pm | categories 0..102 | millions | minimum digits
+fn locale_data(tag: String) -> Result[Array[String], String] {
+  let key = if tag.contains("-") { tag } else {
+    match tag {
+      "ja" => "ja-JP",
+      "en" => "en-US",
+      "de" => "de-DE",
+      "fr" => "fr-FR",
+      "es" => "es-ES",
+      "zh" => "zh-CN",
+      "ko" => "ko-KR",
+      "ru" => "ru-RU",
+      "ar" => "ar-EG",
+      "pl" => "pl-PL",
+      "it" => "it-IT",
+      "pt" => "pt-BR",
+      "uk" => "uk-UA",
+      _ => return Err("unsupported locale"),
+    }
   }
-  if known.language == "de" {
-    return Ok(ymd[2] + "." + ymd[1] + "." + ymd[0] + suffix)
+  let data = match key {
+    "ja-JP" => ",|.|before|ymd-ja|24|午前|午後|5555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|other|4",
+    "en-US" => ",|.|before|M/d/y|suffix|AM|PM|5155555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|other|4",
+    "en-GB" => ",|.|before|d/M/y|24|am|pm|5155555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|other|4",
+    "de-DE" => ".|,|after|d.M.y|24|AM|PM|5155555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|other|4",
+    "fr-FR" => "\u{202f}|,|after|d/M/y|24|AM|PM|1155555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|many|4",
+    "es-ES" => ".|,|after|d/M/y|24|a.\u{a0}m.|p.\u{a0}m.|5155555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|many|5",
+    "zh-CN" => ",|.|before|ymd-ja|24|上午|下午|5555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|other|4",
+    "ko-KR" => ",|.|before|ymd-ko|prefix|오전|오후|5555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|other|4",
+    "ru-RU" => "\u{a0}|,|after|d.M.y|24|AM|PM|4133344444444444444441333444444133344444413334444441333444444133344444413334444441333444444133344444413|many|4",
+    "ar-EG" => ",|.|after|d/M/y|suffix|ص|م|0123333333344444444444444444444444444444444444444444444444444444444444444444444444444444444444444444555|other|4",
+    "pl-PL" => "\u{a0}|,|after|d.M.y|24|AM|PM|4133344444444444444444333444444433344444443334444444333444444433344444443334444444333444444433344444443|many|4",
+    "it-IT" => ".|,|after|d/M/y|24|AM|PM|5155555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|many|4",
+    "pt-BR" => ".|,|before|d/M/y|24|AM|PM|1155555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555|many|4",
+    "uk-UA" => "\u{a0}|,|after|d.M.y|24|дп|пп|4133344444444444444441333444444133344444413334444441333444444133344444413334444441333444444133344444413|many|4",
+    _ => return Err("unsupported locale"),
   }
-  if known.tag == "en-GB" || known.language == "fr" || known.language == "es" {
-    return Ok(ymd[2] + "/" + ymd[1] + "/" + ymd[0] + suffix)
+  Ok(data.split("|"))
+}
+
+fn currency_data(code: String) -> Result[(String, Int), String] {
+  match code {
+    "JPY" => Ok(("¥", 0)),
+    "USD" => Ok(("$", 2)),
+    "GBP" => Ok(("£", 2)),
+    "EUR" => Ok(("€", 2)),
+    "CNY" => Ok(("CN¥", 2)),
+    "KRW" => Ok(("₩", 0)),
+    "RUB" => Ok(("RUB", 2)),
+    "EGP" => Ok(("EGP", 2)),
+    "PLN" => Ok(("PLN", 2)),
+    "BRL" => Ok(("R$", 2)),
+    "CAD" => Ok(("CA$", 2)),
+    "AUD" => Ok(("A$", 2)),
+    "CHF" => Ok(("CHF", 2)),
+    "INR" => Ok(("₹", 2)),
+    "KWD" => Ok(("KWD", 3)),
+    _ => Err("unsupported currency"),
   }
-  Ok(ymd[1] + "/" + ymd[2] + "/" + ymd[0] + suffix)
 }

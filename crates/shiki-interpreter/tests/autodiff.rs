@@ -98,7 +98,7 @@ fn singular_gradients_and_unsupported_paths_fail_closed() {
         "1.0 / x",
         "x % 2.0",
         "(-1.0).sqrt()",
-        "x.grad(fn(y: F64) { y }).unwrap_or(0.0)",
+        "x.second_derivative(fn(y: F64) { y }).unwrap_or(0.0)",
         "x.to_string().to_f64().unwrap_or(0.0)",
         "x.to_fixed(1).unwrap_or(\"0\").to_f64().unwrap_or(0.0)",
         "Quantity[F64, Volt](x).value()",
@@ -282,6 +282,99 @@ fn unreachable_singular_tangents_do_not_enter_dense_hessian_products() {
           y[0] + 0.0 * y[1]
         }
         assert 0.0.second_derivative(reachable).is_err()
+        let mixed = fn(x:F64) {
+          let y=Tensor[F64,2]([0.0,x]).sqrt().sum()
+          y*y
+        }
+        assert 1.0.second_derivative(mixed) == Ok(0.0)
+        assert 0.0.grad(mixed).is_err()
     "#)
     .unwrap();
+}
+
+#[test]
+fn nested_grad_agrees_with_hvp_and_centered_differences() {
+    run(r#"
+        let f = fn(x:F64){ x.sin().exp()/x.sqrt() - x.tanh() + x*x*x }
+        let g = fn(x:F64){ x.grad(f).unwrap_or(0.0) }
+        for x in [0.25, 0.75, 1.5] {
+          let h = 1.0e-5
+          let expected = (g(x+h)-g(x-h))/(2.0*h)
+          let nested = x.grad(g).unwrap_or(-9999.0)
+          assert (nested-expected).abs() < 1.0e-7
+          assert (nested-x.second_derivative(f).unwrap_or(0.0)).abs() < 1.0e-12
+        }
+        let p = [0.75,1.25]
+        let loss = fn(v:Array[F64]) {
+          let a = Tensor[F64,1,2](v)
+          let q = a.matmul(a.transpose()).sum()
+          q*q + v[0].sin()/v[1]
+        }
+        let dot = fn(x:Array[F64]) {
+          let v = x.grad(loss).unwrap_or([])
+          2.0*v[0]-3.0*v[1]
+        }
+        let nested = p.grad(dot).unwrap_or([])
+        let hv = p.hvp(loss,[2.0,-3.0]).unwrap_or([])
+        let hi = [0.750002,1.249997].grad(loss).unwrap_or([])
+        let lo = [0.749998,1.250003].grad(loss).unwrap_or([])
+        for i in 0..<2 {
+          assert (nested[i]-hv[i]).abs() < 1.0e-12
+          assert (nested[i]-(hi[i]-lo[i])/2.0e-6).abs() < 1.0e-7
+        }
+    "#)
+    .unwrap();
+}
+
+#[test]
+fn inner_inputs_are_distinct_from_captures_and_errors_restore_the_parent() {
+    run(r#"
+        assert 3.0.grad(fn(x:F64) {
+          x.grad(fn(y:F64){ x*y }).unwrap_or(0.0)
+        }) == Ok(1.0)
+        assert 3.0.grad(fn(x:F64) {
+          let a=x*x
+          let b=a.grad(fn(y:F64){ y*y*x }).unwrap_or(0.0)
+          let c=a.grad(fn(y:F64){ y*y*x.stop_gradient() }).unwrap_or(0.0)
+          b+c
+        }) == Ok(90.0)
+        assert 2.0.grad(fn(x:F64) {
+          let pair=x.value_and_grad(fn(y:F64){ y*y*x }).unwrap_or((0.0,0.0))
+          pair.0+pair.1
+        }) == Ok(20.0)
+        assert 2.0.grad(fn(x:F64) {
+          x.grad(fn(y:F64){ y.grad(fn(z:F64){z}).unwrap_or(0.0) }).unwrap_or(0.0)
+        }).is_err()
+        assert 1.0.grad(fn(x:F64){ x*x }) == Ok(2.0)
+    "#)
+    .unwrap();
+    let trap = "let a=2.0.grad(fn(x:F64){ x.grad(fn(y:F64){ assert false; y }).unwrap_or(0.0) })";
+    assert_eq!(run(trap).unwrap_err().code, "SHK-R003");
+    assert_eq!(run("println(1.0.grad(fn(x:F64){x}))").unwrap(), "Ok(1)\n");
+}
+
+#[test]
+fn tensor_pullbacks_match_first_and_second_centered_differences() {
+    run(r#"
+        let f=fn(v:Tensor[F64,2,3]) {
+          let p=(v.exp()/v.sqrt()).softmax()
+          (p*v.tanh().relu()).row_sum().mean()+v.row_max().sum()+v.row_mean().max()
+        }
+        let x=Tensor[F64,2,3]([0.1,0.25,1.0,0.5,1.7,0.75])
+        let d=Tensor[F64,2,3]([1.0,-2.0,1.0,0.0,1.0,-1.0])
+        let e=Tensor[F64,2,3]([1.0e-6,-2.0e-6,1.0e-6,0.0,1.0e-6,-1.0e-6])
+        let g=fn(v:Tensor[F64,2,3]) { v.grad(f).unwrap_or(v) }
+        let nested=x.grad(fn(v:Tensor[F64,2,3]){(g(v)*d).sum()}).unwrap_or(x).data()
+        let hv=x.hvp(f,d).unwrap_or(d).data()
+        assert ((g(x)*d).sum()-(f(x+e)-f(x-e))/2.0e-6).abs()<1.0e-8
+        let diff=(g(x+e)-g(x-e)).data()
+        for i in 0..<6 {
+          assert (nested[i]-hv[i]).abs()<1.0e-12
+          assert (hv[i]-diff[i]/2.0e-6).abs()<1.0e-7
+        }
+        let a=Tensor[F64,3]([3.0,3.0,-1.0])
+        assert a.grad(fn(t:Tensor[F64,3]){t.max()}).unwrap_or(a).data()==[0.5,0.5,0.0]
+    "#)
+    .unwrap();
+    assert!(run("let t=Tensor[F64,1]([1.0]).row_sum()").is_err());
 }

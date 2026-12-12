@@ -1,5 +1,6 @@
 module std.ai
 import std.numpy as np
+import std.random
 
 // Exact Unicode scalar matching, longest token first. IDs are vocabulary indices.
 pub struct Tokenizer {
@@ -224,4 +225,109 @@ pub fn generate(m: Model, prompt: String, count: Int) -> Result[String, String] 
 
 pub fn generate_quantized(m: QuantizedModel, prompt: String, count: Int) -> Result[String, String] {
   generate_with(m.tokens, prompt, count, fn(ids: Array[Int]) { infer_quantized(m, ids) })
+}
+
+pub fn multi_head(q: np.NDArray, k: np.NDArray, v: np.NDArray, heads: Int, causal: Bool) -> Result[np.NDArray, String] {
+  if !matrix(q) || q.shape != k.shape || q.shape != v.shape {
+    return Err("attention shape mismatch")
+  }
+  let out = Ai.multi_head(np.values(q), np.values(k), np.values(v), q.shape[0], q.shape[1], heads, causal)?
+  np.array(out, q.shape)
+}
+
+pub struct Transformer {
+  base: Model,
+  query: np.NDArray,
+  key: np.NDArray,
+  value: np.NDArray,
+  positions: np.NDArray,
+  pub heads: Int,
+}
+
+pub fn transformer(base: Model, q: np.NDArray, k: np.NDArray, v: np.NDArray, positions: np.NDArray, heads: Int) -> Result[Transformer, String] {
+  let w = base.width
+  if heads < 1 || heads > w || w % heads != 0 || q.shape != [w, w] || k.shape != q.shape || v.shape != q.shape || !matrix(positions) || positions.shape[1] != w || positions.shape[0] > 128 {
+    return Err("invalid projection, position or head shape")
+  }
+  if !finite(np.values(q)) || !finite(np.values(k)) || !finite(np.values(v)) || !finite(np.values(positions)) {
+    return Err("non-finite transformer weight")
+  }
+  Ok(Transformer { base: base, query: q, key: k, value: v, positions: positions, heads: heads })
+}
+
+pub fn transformer_logits(m: Transformer, ids: Array[Int]) -> Result[Array[F64], String] {
+  let n = ids.len()
+  let w = m.base.width
+  let vocab = m.base.tokens.vocab.len()
+  if n < 1 || n > m.positions.shape[0] {
+    return Err("input exceeds position table")
+  }
+  let mut hidden: Array[F64] = []
+  let positions = np.values(m.positions)
+  for i in 0..<n {
+    if ids[i] < 0 || ids[i] >= vocab {
+      return Err("invalid token")
+    }
+    for j in 0..<w { hidden = hidden.push(m.base.embeddings[ids[i] * w + j] + positions[i * w + j]) }
+  }
+  let x = np.array(hidden, [n, w])?
+  let q = np.matmul(x, m.query)?
+  let k = np.matmul(x, m.key)?
+  let v = np.matmul(x, m.value)?
+  let attention = multi_head(q, k, v, m.heads, true)?
+  let last = np.slice(attention, 0, n - 1, n, 1)?
+  Ok(np.values(np.matmul(last, np.array(m.base.projection, [w, vocab])?)?))
+}
+
+fn draw(scores: Array[F64], temperature: F64, top_k: Int, u: F64) -> Result[Int, String] {
+  if scores.len() > 1024 || top_k < 1 || top_k > scores.len() || !temperature.is_finite() || temperature <= 0.0 || !finite(scores) {
+    return Err("invalid top-k sampling input")
+  }
+  let mut order = (0..<top_k).map(fn(i: Int) { -1 }).collect()
+  for i in 0..<scores.len() {
+    let mut j = top_k
+    while j > 0 && (order[j - 1] < 0 || scores[i] > scores[order[j - 1]]) {
+      if j < top_k { order[j] = order[j - 1] }
+      j -= 1
+    }
+    if j < top_k { order[j] = i }
+  }
+  let mut weights: Array[F64] = []
+  let mut total = 0.0
+  for id in order {
+    let peak = scores[order[0]]
+    let delta = scores[id] - peak
+    let log_weight = if delta.is_finite() { delta / temperature } else { scores[id] / temperature - peak / temperature }
+    let weight = log_weight.exp()
+    weights = weights.push(weight)
+    total += weight
+  }
+  let mut sum = 0.0
+  for i in 0..<top_k {
+    sum += weights[i]
+    if u * total < sum {
+      return Ok(order[i])
+    }
+  }
+  Ok(order[top_k - 1])
+}
+
+pub fn sample(scores: Array[F64], temperature: F64, top_k: Int, seed: Int) -> Result[Int, String] {
+  draw(scores, temperature, top_k, random.uniform(seed, 1)?[0])
+}
+
+pub fn generate_sampled(m: Transformer, prompt: String, count: Int, temperature: F64, top_k: Int, seed: Int) -> Result[String, String] {
+  let tokens = m.base.tokens
+  let mut ids = encode(tokens, prompt)?
+  if count < 1 || count > 128 || ids.is_empty() || ids.len() + count - 1 > m.positions.shape[0] {
+    return Err("invalid generation length")
+  }
+  let noise = random.uniform(seed, count)?
+  let mut result: Array[Int] = []
+  for u in noise {
+    let next = draw(transformer_logits(m, ids)?, temperature, top_k, u)?
+    ids = ids.push(next)
+    result = result.push(next)
+  }
+  decode(tokens, result)
 }

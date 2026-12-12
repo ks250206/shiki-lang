@@ -37,7 +37,7 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 Ok(2024年02月29日 12:00:00+09:00  2件  1,234.50 V)
-Ok(02/29/2024 12:00:00+09:00  2 readings  1,234.50 V)
+Ok(02/29/2024 12:00:00 PM +09:00  2 readings  1,234.50 V)
 ```
 
 ## 表示にだけロケールを使う
@@ -54,6 +54,12 @@ Ok(02/29/2024 12:00:00+09:00  2 readings  1,234.50 V)
 | zh、zh-CN | 12,345.50 | なし |
 | ko、ko-KR | 12,345.50 | なし |
 
-フランス語の桁区切りは U+202F、スペイン語では整数部が 5 桁以上で区切ります。`tr.unit` で単位記号を付け、`tr.datetime` で指定したタイムゾーンの日時を表示します。`tr.currency` は JPY・KRW を小数なし、USD・GBP・EUR・CNY を小数 2 桁で表示します。為替換算は行いません。対応範囲は表のタグと `one`・`other` の 2 形式です。CLDR 全体には対応していません。
+フランス語の桁区切りは U+202F、スペイン語では整数部が 5 桁以上で区切ります。`tr.unit` で単位記号を付け、`tr.datetime` で指定したタイムゾーンの日時を表示します。`tr.currency` は JPY・KRW を小数なし、USD・GBP・EUR・CNY を小数 2 桁で表示します。為替換算は行いません。このほかロシア語（ru-RU）、アラビア語（ar-EG）、ポーランド語（pl-PL）、イタリア語（it-IT）、ポルトガル語（pt-BR）、ウクライナ語（uk-UA）も指定できます。地域を省いた言語タグも使えます。
 
 この例は CLI と Playground のほか、[単体の native・Wasm](../build/) でも実行できます。時計の読み取りやファイル操作はホスト側のインタプリタで扱います。
+
+## 複数形が 3 種類以上ある場合
+
+`tr.plural_category(tr.locale("ru")?, 22)?` は `"few"`、アラビア語の 0 は `"zero"` です。`tr.PluralMessage` に `tag`、`key`、`zero`、`one`、`two`、`few`、`many`、`other` を用意し、`tr.translate_plural(rows, loc, fallback, key, count)?` で表示します。選択した翻訳の言語で整数の絶対値を判定します。従来の `Message` では `one` 以外はすべて `other` になります。
+
+`scripts/cldr.py` は Babel 2.17.0 経由で CLDR 46 の表を生成します。通常のビルドに Python は不要です。数値はラテン数字、日付は桁数を揃えた形式です。時刻は en-US などでは午前・午後を付け、en-GB などでは 24 時間で表示します。通貨は上記に加え RUB、EGP、PLN、BRL、CAD、AUD、CHF、INR、KWD が使えます。

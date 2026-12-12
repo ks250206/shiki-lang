@@ -1,6 +1,9 @@
 //! Shared scientific runtime. Lower precision tensors round on construction and after
 //! each operation. Shape, unit and precision survive copies and printing.
-use crate::{autodiff as ad, linear};
+use crate::{
+    autodiff as ad, linear,
+    tensor::{self, Kernel},
+};
 
 use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Numeric, Span};
@@ -236,13 +239,44 @@ impl Data {
         }
     }
 
-    fn tensor_result(&self, op: &str, b: &Data, values: Vec<f64>) -> V {
-        let nodes = (self.nodes.is_some() || b.nodes.is_some()).then(|| {
-            (0..values.len())
-                .map(|i| ad::node(&ad::binary(op, &self.element(i), &b.element(i))))
-                .collect()
-        });
-        tracked(self.spec.clone(), values, nodes)
+    fn kernel(&self, op: Kernel, rhs: Option<&Data>, rows: bool, span: Span) -> Fallible<V> {
+        let Numeric::Tensor(dtype, shape) = &self.spec else {
+            unreachable!()
+        };
+        #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+        if crate::gpu::active() && !crate::gpu::supports(*dtype) {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                span,
+                "GPU tensor operations require F32 or F64 (F64 requires SHADER_F64)",
+            ));
+        }
+        let width = if rows {
+            *shape.last().unwrap()
+        } else {
+            self.values.len()
+        };
+        let v = tensor::compute(
+            *dtype,
+            op,
+            &self.values,
+            rhs.map_or(&[], |b| &b.values[..]),
+            width,
+        )
+        .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
+        let nodes = ad::layer(op, self, rhs, &v, width);
+        if op.reduction() && !rows {
+            return Ok(match nodes {
+                Some(ids) => V::Tracked(v[0], ids[0]),
+                None => float(v[0]),
+            });
+        }
+        let spec = if op.reduction() {
+            Numeric::Tensor(*dtype, vec![shape[0]])
+        } else {
+            self.spec.clone()
+        };
+        Ok(tracked(spec, v, nodes))
     }
 
     pub fn scale(&self, op: &str, k: f64) -> V {
@@ -298,23 +332,14 @@ impl Data {
                 ))
             }
             (Numeric::Tensor(..), Numeric::Tensor(..)) if self.spec == b.spec => {
-                #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
-                if crate::gpu::active() {
-                    let Numeric::Tensor(dt, _) = self.spec else {
-                        unreachable!()
-                    };
-                    if !crate::gpu::supports(dt) || op == "/" {
-                        return Err(Diagnostic::new(
-                            "SHK-B001",
-                            span,
-                            "GPU supports +, - and * with F32 or F64 (F64 requires SHADER_F64)",
-                        ));
-                    }
-                    let v = crate::gpu::compute(dt, op, &self.values, &b.values)
-                        .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
-                    return Ok(self.tensor_result(op, b, v));
-                }
-                Ok(self.tensor_result(op, b, cpu(op, &self.values, &b.values)))
+                let kernel = match op {
+                    "+" => Kernel::Add,
+                    "-" => Kernel::Sub,
+                    "*" => Kernel::Mul,
+                    "/" => Kernel::Div,
+                    _ => unreachable!("checked tensor operation"),
+                };
+                self.kernel(kernel, Some(b), false, span)
             }
             _ => Err(error(span, "incompatible scientific values")),
         }
@@ -368,19 +393,14 @@ impl Data {
                         .map(|i| ad::binary("+", &self.element(i), &b.element(i % shape[1]))),
                 )
             }
-            "tanh" | "relu" => elements(
-                self.spec.clone(),
-                (0..v.len()).map(|i| {
-                    let x = self.element(i);
-                    if op == "tanh" {
-                        ad::function(op, &x)
-                    } else if v[i] <= 0. {
-                        float(0.)
-                    } else {
-                        x
-                    }
-                }),
-            ),
+            "relu" => return self.kernel(Kernel::Relu, None, false, s),
+            "tanh" => return self.kernel(Kernel::Tanh, None, false, s),
+            "exp" => return self.kernel(Kernel::Exp, None, false, s),
+            "sqrt" => return self.kernel(Kernel::Sqrt, None, false, s),
+            "softmax" => return self.kernel(Kernel::Softmax, None, true, s),
+            "sum" | "row_sum" => return self.kernel(Kernel::Sum, None, op == "row_sum", s),
+            "mean" | "row_mean" => return self.kernel(Kernel::Mean, None, op == "row_mean", s),
+            "max" | "row_max" => return self.kernel(Kernel::Max, None, op == "row_max", s),
             "shape" => V::array(
                 shape
                     .iter()
@@ -388,23 +408,6 @@ impl Data {
                     .collect(),
                 s,
             )?,
-            "sum" | "mean" => {
-                if self.nodes.is_some() {
-                    let total =
-                        (0..v.len()).fold(float(0.), |a, i| ad::binary("+", &a, &self.element(i)));
-                    return Ok(if op == "mean" {
-                        ad::binary("/", &total, &float(v.len() as f64))
-                    } else {
-                        total
-                    });
-                }
-                let sum = v.iter().sum::<f64>();
-                float(if op == "mean" {
-                    sum / v.len() as f64
-                } else {
-                    sum
-                })
-            }
             "to_csv" => text(
                 v.chunks(shape[1])
                     .map(|row| row.iter().map(f64::to_string).collect::<Vec<_>>().join(","))
@@ -418,6 +421,38 @@ impl Data {
                     transpose(v, m, n),
                     self.nodes.as_ref().map(|x| transpose(x, m, n)),
                 )
+            }
+            "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => {
+                #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+                if crate::gpu::active() {
+                    return Err(Diagnostic::new(
+                        "SHK-B001",
+                        s,
+                        format!("unsupported GPU {op}"),
+                    ));
+                }
+                if self.nodes.is_some() {
+                    ad::unsupported();
+                }
+                let (m, n) = (shape[0], shape[1]);
+                let k = m.min(n);
+                let matrix = |dims: Vec<usize>, values| data(Numeric::Tensor(*dt, dims), values);
+                let square = |x| matrix(vec![n, n], x);
+                let tuple = |xs| V::variant(shiki_syntax::TUPLE, xs, s);
+                use linear::Factors::*;
+                let value = match linear::factor(*dt, m, n, v, op) {
+                    Err(msg) => return V::variant("Err", vec![text(msg.into())], s),
+                    Ok(Determinant(x)) => float(x),
+                    Ok(Square(x)) => square(x),
+                    Ok(Lu(p, l, u)) => tuple(vec![square(p), square(l), square(u)])?,
+                    Ok(Eigen(w, q)) => tuple(vec![matrix(vec![n], w), square(q)])?,
+                    Ok(Svd(u, w, vt)) => tuple(vec![
+                        matrix(vec![m, k], u),
+                        matrix(vec![k], w),
+                        matrix(vec![k, n], vt),
+                    ])?,
+                };
+                V::variant("Ok", vec![value], s)?
             }
             "matmul" | "solve" | "least_squares" => {
                 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
@@ -503,13 +538,108 @@ fn radix2(xs: &mut [(f64, f64)], inverse: bool) {
     }
 }
 
-pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
+// Bluestein's identity 2jk = j² + k² - (j-k)² turns the length-N DFT
+// into one linear convolution. The embedded chirp has both positive and
+// negative indices. The padded length never changes the frequency grid.
+fn bluestein(xs: &mut [(f64, f64)], inverse: bool) {
+    let n = xs.len();
+    let size = (2 * n - 1).next_power_of_two();
+    let mul = |(a, b): (f64, f64), (c, d): (f64, f64)| (a * c - b * d, a * d + b * c);
+    let mut kernel = vec![(0., 0.); size];
+    let mut signal = kernel.clone();
+    // Keep the two forward transforms and pointwise product in range even
+    // if the input is near f64::MAX. Apply any inverse normalization first.
+    let scale = xs
+        .iter()
+        .fold(0_f64, |m, (x, y)| m.max(x.abs()).max(y.abs()));
+    if scale == 0. {
+        return;
+    }
+    let sign = if inverse { 1. } else { -1. };
+    for k in 0..n {
+        // Reducing the phase before conversion avoids cancellation at high k.
+        let phase = (k as u64 * k as u64) % (2 * n as u64);
+        let (s, c) = (sign * std::f64::consts::PI * phase as f64 / n as f64).sin_cos();
+        let (a, b) = xs[k];
+        xs[k] = (c, s);
+        signal[k] = mul((a / scale, b / scale), xs[k]);
+        kernel[k] = (c, -s);
+        if k > 0 {
+            kernel[size - k] = kernel[k];
+        }
+    }
+    radix2(&mut signal, false);
+    radix2(&mut kernel, false);
+    for (x, h) in signal.iter_mut().zip(kernel) {
+        *x = mul(*x, h);
+    }
+    radix2(&mut signal, true);
+    let divisor = if inverse { n as f64 } else { 1. };
+    for (x, v) in xs.iter_mut().zip(signal) {
+        let (a, b) = mul(*x, v);
+        *x = (a / divisor * scale, b / divisor * scale);
+    }
+}
+
+pub(crate) fn window(xs: &[V], kind: &str, span: Span) -> Fallible<V> {
+    let bad = |message: &str| V::variant("Err", vec![text(message.into())], span);
+    let n = xs.len();
+    if !(1..=65536).contains(&n) {
+        return bad("window length must be from 1 to 65536");
+    }
+    // Periodic windows, not symmetric FIR windows. A singleton has weight 1.
+    let (a, b, c) = match kind {
+        "rectangular" => (1., 0., 0.),
+        "hann" => (0.5, 0.5, 0.),
+        "hamming" => (0.54, 0.46, 0.),
+        "blackman" => (0.42, 0.50, 0.08),
+        _ => return bad("unknown window: expected rectangular, hann, hamming or blackman"),
+    };
+    let mut values = Vec::with_capacity(n);
+    for (k, x) in xs.iter().enumerate() {
+        let phase = std::f64::consts::TAU * k as f64 / n as f64;
+        let weight = if n == 1 {
+            1.
+        } else {
+            (a - b * phase.cos() + c * (2. * phase).cos()).clamp(0., 1.)
+        };
+        let value = match x {
+            V::Lit(Literal::Narrow(dt, v)) => {
+                if !v.is_finite() {
+                    return bad("non-finite window input");
+                }
+                V::Lit(Literal::Narrow(*dt, dt.round(v * weight)))
+            }
+            V::Data(d) => {
+                if !d.values.iter().all(|x| x.is_finite()) {
+                    return bad("non-finite window input");
+                }
+                data(
+                    d.spec.clone(),
+                    d.values.iter().map(|v| v * weight).collect(),
+                )
+            }
+            _ => {
+                let v = scalar(x);
+                if !v.is_finite() {
+                    return bad("non-finite window input");
+                }
+                float(v * weight)
+            }
+        };
+        values.push(value);
+    }
+    V::variant("Ok", vec![V::array(values, span)?], span)
+}
+
+pub(crate) fn fourier(xs: &[V], op: &str, span: Span) -> Fallible<V> {
+    let inverse = op == "ifft";
     let bad = |msg: &str| V::variant("Err", vec![text(msg.into())], span);
-    if !xs.len().is_power_of_two() || xs.len() > 65536 {
-        return bad("FFT length must be a power of two from 1 to 65536");
+    if !(1..=65536).contains(&xs.len()) {
+        return bad("FFT length must be from 1 to 65536");
     }
     let unit = match &xs[0] {
-        V::Lit(Literal::Float(_)) | V::Tracked(..) => None,
+        V::Lit(Literal::Narrow(..) | Literal::Float(_)) | V::Tracked(..) => None,
         V::Data(d) => match d.spec {
             Numeric::Complex(dim) => dim,
             Numeric::Quantity(dim) => Some(dim),
@@ -521,6 +651,7 @@ pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
     for v in xs {
         let (re, im) = match v {
             V::Data(d) => (d.values[0], d.values.get(1).copied().unwrap_or(0.0)),
+            V::Lit(Literal::Narrow(_, v)) => (*v, 0.),
             _ => (scalar(v), 0.0),
         };
         if !re.is_finite() || !im.is_finite() {
@@ -528,9 +659,20 @@ pub(crate) fn fourier(xs: &[V], inverse: bool, span: Span) -> Fallible<V> {
         }
         buffer.push((re, im));
     }
-    radix2(&mut buffer, inverse);
+    if xs.len().is_power_of_two() {
+        radix2(&mut buffer, inverse);
+    } else {
+        bluestein(&mut buffer, inverse);
+    }
     if buffer.iter().any(|(a, b)| !a.is_finite() || !b.is_finite()) {
         return bad("non-finite FFT result");
+    }
+    if op == "rfft" {
+        buffer.truncate(xs.len() / 2 + 1);
+        buffer[0].1 = 0.;
+        if xs.len().is_multiple_of(2) {
+            buffer[xs.len() / 2].1 = 0.;
+        }
     }
     let output = buffer
         .into_iter()

@@ -219,6 +219,38 @@ pub(crate) fn linear_system(a: &Ty, name: &str, b: &Ty) -> Option<Ty> {
     ))
 }
 
+/// Replacement factors never contain more elements per tensor than the
+/// receiver. A rectangular thin SVD requires a statically known min(M,N).
+pub(crate) fn factorization(a: &Ty, name: &str) -> Option<Ty> {
+    let (dt, shape) = a.shape()?;
+    let [m, n] = shape.as_slice() else {
+        return None;
+    };
+    let tuple = |items| Ty::Named(shiki_syntax::TUPLE.into(), items);
+    let vector = |k: &Ty| Ty::tensor(dt, vec![k.clone()]);
+    let output = match name {
+        "svd" => {
+            let k = match (m, n) {
+                (Ty::Nat(x), Ty::Nat(y)) => Ty::Nat(*x.min(y)),
+                _ if m == n => m.clone(),
+                _ => return None,
+            };
+            tuple(vec![
+                Ty::tensor(dt, vec![m.clone(), k.clone()]),
+                vector(&k),
+                Ty::tensor(dt, vec![k, n.clone()]),
+            ])
+        }
+        _ if m != n => return None,
+        "inverse" | "cholesky" => a.clone(),
+        "determinant" => Ty::F64,
+        "lu" => tuple(vec![a.clone(); 3]),
+        "eigh" => tuple(vec![vector(n), a.clone()]),
+        _ => return None,
+    };
+    Some(Ty::Result(Box::new(output), Box::new(Ty::String)))
+}
+
 pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) -> Option<Ty> {
     let (params, result) = match (ty, name) {
         (Ty::String, "lines") => (vec![], Array(Box::new(Ty::String))),
@@ -280,11 +312,24 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 ),
             )
         }
-        (Array(t), "fft" | "ifft") => {
+        (Array(t), "window")
+            if matches!(
+                t.as_ref(),
+                Ty::Narrow(Dtype::F32)
+                    | Ty::F64
+                    | Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_))
+            ) =>
+        {
+            (
+                vec![Ty::String],
+                Ty::Result(Box::new(ty.clone()), Box::new(Ty::String)),
+            )
+        }
+        (Array(t), "fft" | "ifft" | "rfft") => {
             let unit = match t.as_ref() {
-                Ty::Numeric(Numeric::Complex(dim)) => *dim,
-                Ty::Numeric(Numeric::Quantity(dim)) if name == "fft" => Some(*dim),
-                Ty::F64 if name == "fft" => None,
+                Ty::Numeric(Numeric::Complex(dim)) if name != "rfft" => *dim,
+                Ty::Numeric(Numeric::Quantity(dim)) if name != "ifft" => Some(*dim),
+                Ty::Narrow(Dtype::F32) | Ty::F64 if name != "ifft" => None,
                 _ => return None,
             };
             let output = Array(Box::new(Ty::Numeric(Numeric::Complex(unit))));

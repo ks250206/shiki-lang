@@ -207,3 +207,33 @@ fn main() { assert verify().unwrap_or(false) }
     })
     .unwrap();
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
+fn projected_multi_head_matches_host_for_each_mask() {
+    let src = r#"
+import std.ai
+import std.numpy as np
+fn main() -> Result[Unit,String] effects { Console } {
+  let x = np.array([1.0,2.0,0.0,-1.0,0.5,0.25,1.0,1.0,1.0,2.0,5.0,4.0],[3,4])?
+  for mask in [false,true] {
+    println(np.values(ai.multi_head(x,x,x,2,mask)?))
+  }
+  assert Ai.multi_head([],[],[],3,4,2,true).is_err()
+  assert ai.multi_head(x,x,x,0,false).is_err()
+  Ok(())
+}"#;
+    let cpu = rows(&run(src));
+    shiki_interpreter::gpu::with_device(|_| {
+        let gpu = rows(&run(src));
+        assert_eq!(gpu.len(), 2);
+        for (a, b) in cpu.iter().zip(&gpu) {
+            assert_eq!(b.len(), 12);
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 2e-5);
+            }
+        }
+    })
+    .unwrap();
+}

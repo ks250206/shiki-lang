@@ -68,6 +68,8 @@ fn main() {
   assert num.simpson(f, 0.0, 1.0, 3).is_err()
   assert num.rk4(fn(t: F64,y: F64) { y },0.0,1.0,1.0,0).is_err()
   assert num.minimize(f, 0.0, 1.0, 1.0e-80).is_err()
+  assert num.minimize(fn(x: F64) { 1.0 / (x - 0.5) }, 0.0, 1.0, 1.0).is_err()
+  assert num.minimize(fn(x: F64) { if x == 0.5 { 0.0 } else { (-1.0).sqrt() } }, 0.0, 1.0, 1.0).unwrap_or(0.0) == 0.5
   assert num.interpolate([1.0,1.0],[2.0,3.0],1.0).is_err()
   assert num.interpolate([0.0,1.0],[2.0,3.0],2.0).is_err()
   assert num.csr_mul([0,3,1],[0],[1.0],[1.0]).is_err()
@@ -393,6 +395,142 @@ fn run() -> Result[Bool,String] {
   assert tr.translate(messages,ko,fr,"n",0)? == "un"
   assert tr.translate(messages,de,fr,"n",0)? == "mehrere"
   assert tr.translate(messages,de,fr,"n",-1)? == "eins"
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn adaptive_ode_spline_and_multivariate_search() {
+    verify(
+        r#"
+import std.numeric as num
+fn oscillator(t: F64, y: Array[F64]) -> Array[F64] { [y[1],-y[0]] }
+fn bowl(x: Array[F64]) -> F64 {
+  let a = x[0] - 3.0
+  let b = x[1] + 2.0
+  a*a + 2.0*b*b
+}
+fn test() -> Result[Unit,String] {
+  let y = num.rk45(oscillator,0.0,1.5707963267948966,[1.0,0.0],1.0e-10,1.0e-10)?
+  assert y[0].abs() < 1.0e-8 && (y[1]+1.0).abs() < 1.0e-8
+  let back = num.rk45(oscillator,1.5707963267948966,0.0,y,1.0e-10,1.0e-10)?
+  assert (back[0]-1.0).abs() < 1.0e-8 && back[1].abs() < 1.0e-8
+  assert num.rk45(oscillator,0.0,1.0,y,0.0,0.0).is_err()
+  assert num.rk45(fn(t: F64, y: Array[F64]) { [t] },0.0,1.0,y,0.01,0.0).is_err()
+  assert num.spline([0.0,1.0,2.0],[0.0,1.0,0.0],0.5)? == 0.6875
+  assert num.spline([0.0,2.0],[1.0,5.0],0.5)? == 2.0
+  assert num.spline([0.0,0.0],[1.0,3.0],0.0).is_err()
+  assert num.spline([0.0,1.0],[1.0,3.0],2.0).is_err()
+  assert num.minimize_nd(fn(x: Array[F64]) { 1.0e-200 * x[0] * x[0] },[1.0],1.0e-250,2).is_err()
+  let p = num.minimize_nd(bowl,[5.0,4.0],1.0e-7,128)?
+  assert (p[0]-3.0).abs() < 1.0e-6 && (p[1]+2.0).abs() < 1.0e-6
+  assert num.minimize_nd(bowl,[5.0,4.0],1.0e-7,1).is_err()
+  Ok(())
+}
+fn main() { assert test().is_ok() }
+"#,
+    );
+}
+
+#[test]
+fn qr_agrees_with_gradient_and_out_of_fold_predictions() {
+    verify(
+        r#"
+import std.ml as ml
+fn test() -> Result[Unit,String] {
+  let x = [[0.0,0.0],[0.0,1.0],[1.0,0.0],[1.0,1.0],[2.0,0.0],[2.0,1.0],[3.0,0.0],[3.0,1.0]]
+  let y = [1.0,4.0,3.0,6.0,5.0,8.0,7.0,10.0]
+  let qr = ml.fit_linear_qr(x,y)?
+  let gd = ml.fit_linear_tol(x,y,0.5,1000,1.0e-9)?
+  let p = ml.predict_linear(qr,[4.0,5.0])?
+  assert (p-24.0).abs() < 1.0e-9 && (ml.predict_linear(gd,[4.0,5.0])?-p).abs() < 1.0e-8
+  let scores = ml.cross_validate_linear(x,y,4,42)?
+  assert scores.rmse < 1.0e-9 && scores.mae < 1.0e-9
+  assert ml.fit_linear_qr([[1.0,1.0],[2.0,2.0],[3.0,3.0]],[0.0,0.0,0.0]).is_err()
+  assert ml.fit_linear_tol(x,y,0.5,10,-0.1).is_err()
+  let data = [[-2.0,-1.0],[-2.1,-1.1],[2.0,-1.0],[2.1,-1.1],[0.0,2.0],[0.0,2.1]]
+  let labels = [0,0,1,1,2,2]
+  let score = ml.cross_validate_softmax(data,labels,3,2,42,0.5,5)?
+  assert score.predictions == labels && score.accuracy == 1.0
+  assert ml.cross_validate_softmax(data,[0,0,0,1,1,2],3,2,42,0.5,5).is_err()
+  assert ml.fit_softmax_tol(data,labels,3,0.4,100,1.0).is_ok()
+  Ok(())
+}
+fn main() { assert test().is_ok() }
+"#,
+    );
+}
+
+#[test]
+fn cldr_integer_categories_and_calendar_boundaries() {
+    verify(
+        r#"
+import std.i18n as tr
+import std.time as time
+fn run() -> Result[Bool,String] {
+  let ru = tr.locale("ru-RU")?
+  let ar = tr.locale("ar-EG")?
+  assert tr.plural_category(ru,0)? == "many"
+  assert tr.plural_category(ru,111)? == "many"
+  assert tr.plural_category(ru,-121)? == "one"
+  assert tr.plural_category(ru,102)? == "few"
+  assert tr.plural_category(tr.locale("fr")?,1000000)? == "many"
+  let rows = [tr.PluralMessage {tag:"ar",key:"n",zero:"0",one:"1",two:"2",few:"3",many:"4",other:"5"}]
+  let counts = [0,1,2,7,11,101]
+  for i in 0..<6 {
+    assert tr.translate_plural(rows,ru,ar,"n",counts[i])? == i.to_string()
+  }
+  let t = time.parse("2024-02-29T20:03:05.123Z")?
+  assert tr.datetime(tr.locale("en-US")?,t,"UTC")? == "02/29/2024 8:03:05.123 PM Z"
+  assert tr.datetime(tr.locale("en-GB")?,t,"UTC")? == "29/02/2024 20:03:05.123Z"
+  assert tr.datetime(tr.locale("en")?,time.parse("2024-03-01T00:00:00Z")?,"UTC")? == "03/01/2024 12:00:00 AM Z"
+  let d = time.to_date(t,"Asia/Tokyo")?
+  assert d.iso == "2024-03-01"
+  let leap = time.sub_days(d,1)?
+  assert leap.iso == "2024-02-29" && time.weekday(leap)? == 4
+  assert time.add_days(time.date("2024-02-28")?,2)? == d
+  assert time.weekday(time.date("1969-12-28")?)? == 7
+  assert time.add_days(time.date("1900-02-28")?,1)?.iso == "1900-03-01"
+  assert time.add_days(time.date("9999-12-31")?,1).is_err()
+  assert time.sub_days(d,Int.MIN).is_err()
+  assert time.at_midnight(d,"Asia/Tokyo")? == time.Unique(time.parse("2024-02-29T15:00:00Z")?)
+  assert time.at_midnight(time.date("2011-12-30")?,"Pacific/Apia")? == time.Gap
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"#,
+    );
+}
+
+#[test]
+fn automatic_scales_and_logarithmic_svg() {
+    verify(
+        r#"
+import std.plot as p
+fn run() -> Result[Bool,String] {
+  let x = ("s", [1.0,10.0,100.0])
+  let s = p.line("test", x, ("V",[0.1,1.0,10.0]))
+  let chart = p.auto_panel("t","V",[s],true,true)?
+  let svg = p.svg("log",[chart])?
+  assert svg.contains("420.000,151.000")
+  let wide = p.auto_panel("x","y",[p.line("wide",("",[0.01,100.0]),("",[0.01,100.0]))],true,true)?
+  let labels = p.svg("ticks",[wide])?
+  assert labels.contains(">0.01000</text>") && !labels.contains(">0.0</text>")
+  assert p.show("log",[chart])?.contains("\"log_x\":true")
+  let constant = p.bar("const", x, ("V",[1.0,1.0,1.0]))
+  assert p.auto_panel("t","V",[constant],true,false).is_ok()
+  assert p.auto_panel("t","V",[constant],false,true).is_err()
+  let y = p.line("bad",x,("V",[0.0,1.0,2.0]))
+  assert p.auto_panel("t","V",[y],false,true).is_err()
+  let a = (0..<1024).map(fn(i: Int){ i.to_f64() }).collect()
+  let long = p.scatter("long",("",a),("",a))
+  assert p.auto_panel("x","y",[long],false,false).is_ok()
+  assert p.auto_panel("x","y",[s,s,s,s,s,s,s],true,false).is_err()
+  let more = a.push(0.0)
+  assert p.auto_panel("x","y",[p.scatter("bad",("",more),("",more))],false,false).is_err()
   Ok(true)
 }
 fn main() { assert run().unwrap_or(false) }

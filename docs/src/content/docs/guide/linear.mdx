@@ -1,5 +1,5 @@
 ---
-title: 連立方程式と最小二乗法
+title: 連立方程式・最小二乗法・行列分解
 description: 6 組の電流と電圧から、抵抗と電圧計のゼロ点のずれを推定します。測定値を動かして、2 点を通る直線と最小二乗法で求めた直線を比較します。
 ---
 
@@ -80,3 +80,70 @@ fn main() effects { Console } {
 M、N、P には実際の正の整数を書きます。精度は両方とも `F32` または両方とも `F64` にそろえます。形状や精度が合わない場合は型検査で `SHK-T009` になります。
 
 すべての測定で電流が同じだと、抵抗とずれを別々に決められません。このようなランク不足、数値的に区別できない列、非有限の入力や解は `Err` になります。両メソッドは CPU で動作します。数値ランクの判定と精度については [ADR 0023](https://github.com/ks250206/shiki-lang/blob/main/specification/0023-linear-systems.md) を参照してください。
+
+## 逆行列と行列式を求める
+
+正方行列なら `a.inverse()` で逆行列を、`a.determinant()` で行列式を求められます。右辺が決まっていて方程式の解が必要なら、`a.solve(b)` に直接渡すと逆行列を作る計算を省けます。
+
+```shiki
+fn check_matrix() -> Result[F64, String] {
+  let a = Tensor[F64, 2, 2]([4.0, 2.0, 2.0, 3.0])
+  let eye = Tensor[F64, 2, 2]([1.0, 0.0, 0.0, 1.0])
+  let inverse = a.inverse()?
+  for x in (a.matmul(inverse) - eye).data() {
+    assert x.abs() < 1.0e-12
+  }
+  let l = a.cholesky()?
+  for x in (l.matmul(l.transpose()) - a).data() {
+    assert x.abs() < 1.0e-12
+  }
+  a.determinant()
+}
+
+fn main() effects { Console } {
+  println(check_matrix())
+}
+```
+
+```text title="実行結果"
+Ok(8)
+```
+
+単位は `solve` と同じ手順で扱います。例えば各成分が抵抗なら、Ω にそろえた値を行列に渡します。逆行列の各成分を `Quantity[F64, One / Ohm](x)` に戻すと、電圧との積が電流になることを型検査できます。N 行 N 列なら行列式の単位は Ω の N 乗です。
+
+## 分解の結果を読む
+
+各メソッドは `Result` を返します。テンソルの精度は入力と同じで、行列式は `F64` です。表の A は M 行 N 列、K は M と N の小さい方です。
+
+| メソッド | 入力条件 | 成功時の値と関係 |
+| --- | --- | --- |
+| `lu()` | 正則な正方行列 | `(P, L, U)`。P は行を並べ替える行列で、PA = LU。L は対角が 1 の下三角行列、U は上三角行列 |
+| `cholesky()` | 対称正定値行列 | 下三角行列 L。A = LLᵀ |
+| `eigh()` | 実対称行列 | `(w, Q)`。w は昇順の固有値、Q の各列は対応する単位固有ベクトル |
+| `svd()` | 長方形を含む行列 | `(U, s, Vt)`。U は M × K、s は降順の K 個の特異値、Vt は K × N。A = U diag(s) Vt |
+
+```shiki
+fn inspect() -> Result[Array[F64], String] {
+  let a = Tensor[F32, 2, 2]([2.0, 1.0, 1.0, 2.0])
+  let pair = a.eigh()?
+  let f = a.lu()?
+  assert f.0.matmul(a) == f.1.matmul(f.2)
+  let b = Tensor[F32, 3, 2]([3.0, 0.0, 0.0, 2.0, 0.0, 0.0])
+  let sv = b.svd()?
+  assert sv.0.shape() == [3, 2]
+  assert sv.1.data() == [3.0, 2.0]
+  Ok(pair.0.data())
+}
+
+fn main() effects { Console } {
+  println(inspect())
+}
+```
+
+```text title="実行結果"
+Ok([1, 3])
+```
+
+特異な行列の `inverse()` と `lu()` は `Err` を返します。行列式は消去中のピボットが 0 なら `Ok(0.0)` です。特異値分解はランク不足の入力も扱えます。固有ベクトルや特異ベクトルは符号の選び方に自由があるので、結果は元の行列を再構成したときの誤差で確認してください。
+
+分解の計算は CPU 上で行います。非有限の成分、精度の範囲を超えた結果、反復が収束しない場合は `Err` です。GPU を指定した場合は `SHK-B001` になり、微分対象の値を含む場合は微分が `Err` を返します。

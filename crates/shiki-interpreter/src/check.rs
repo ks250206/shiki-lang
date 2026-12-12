@@ -1253,6 +1253,21 @@ impl Checker<'_> {
                 )
             });
         }
+        if matches!(ty, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..))
+            && matches!(
+                name.text.as_str(),
+                "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd"
+            )
+        {
+            arity(name, 0, args.len())?;
+            return crate::prelude::factorization(&ty, &name.text).ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-T009",
+                    name.span,
+                    format!("{} incompatible matrix shape: {ty}", name.text),
+                )
+            });
+        }
         if name.text == "matmul"
             && let Some((dtype, shape)) = ty.shape()
         {
@@ -1298,7 +1313,18 @@ impl Checker<'_> {
             (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "shape") => {
                 (vec![], Array(Box::new(Int)))
             }
-            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "mean" | "sum") => (vec![], Ty::F64),
+            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "mean" | "sum" | "max") => {
+                (vec![], Ty::F64)
+            }
+            (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "exp" | "sqrt" | "softmax") => {
+                (vec![], ty.clone())
+            }
+            (_, "row_sum" | "row_mean" | "row_max")
+                if let Some((dtype, shape)) = ty.shape()
+                    && shape.len() == 2 =>
+            {
+                (vec![], Ty::tensor(dtype, vec![shape[0].clone()]))
+            }
             (Ty::Shape(_, shape), "to_csv") if shape.len() == 2 => (vec![], Ty::String),
             (Ty::Shape(dt, shape), "transpose") if shape.len() == 2 => (
                 vec![],

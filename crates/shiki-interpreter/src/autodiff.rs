@@ -1,7 +1,8 @@
-//! Reverse-mode differentiation of a single, synchronous, pure callback.
+//! Reverse-mode differentiation of synchronous, pure callbacks.
 //! Leaves occupy 0..inputs, followed by operations in evaluation order.
 //! Value copies share an index. The tape holds no Values or back references.
 use crate::science::{self, Data};
+use crate::tensor::{self, Kernel};
 use crate::{operations::Operations, value::Value as V};
 use shiki_syntax::{Literal, Numeric, Span, TUPLE};
 use std::cell::RefCell;
@@ -10,7 +11,7 @@ const MAX_INPUTS: usize = 65_536;
 const MAX_OPS: usize = 262_144;
 pub(super) const CONSTANT: usize = usize::MAX;
 const NONFINITE: &str = "non-finite value or derivative";
-const NESTED: &str = "nested differentiation is not supported";
+const NESTED: &str = "differentiation is limited to second order";
 
 #[derive(Clone, Copy)]
 struct Edge {
@@ -25,6 +26,8 @@ const NONE: Edge = Edge {
 enum Op {
     Scalar([Edge; 2]),
     Product(Box<Product>),
+    Layer(Box<Layer>),
+    Nested(Box<Nested>),
 }
 
 struct Product {
@@ -54,6 +57,7 @@ impl Direction {
 
 struct Tape {
     direction: Option<Direction>,
+    curves: Option<Vec<[[f64; 2]; 2]>>,
     inputs: usize,
     ops: Vec<Op>,
     outputs: usize,
@@ -66,11 +70,11 @@ thread_local! {
 }
 
 // Never hold a RefCell borrow across a callback. Cleanup also runs on traps.
-struct Scope;
+struct Scope(Option<Tape>);
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        ACTIVE.set(None);
+        ACTIVE.set(self.0.take());
     }
 }
 
@@ -91,11 +95,7 @@ fn float(x: f64) -> V {
     V::Lit(Literal::Float(x))
 }
 
-fn record(
-    value: f64,
-    edges: [Edge; 2],
-    differentiate: impl FnOnce(f64, f64, f64) -> [f64; 2],
-) -> V {
+fn record(value: f64, edges: [Edge; 2], differentiate: impl Fn(f64, f64, f64) -> [f64; 2]) -> V {
     ACTIVE.with_borrow_mut(|slot| {
         let tape = slot.as_mut().expect("active derivative");
         if !value.is_finite() {
@@ -115,6 +115,12 @@ fn record(
             let dy = a.partial * da + b.partial * db;
             d.tangent.push(dy);
             d.partials.push(differentiate(da, db, dy));
+        }
+        if let Some(curves) = &mut tape.curves {
+            curves.push([
+                differentiate(1., 0., edges[0].partial),
+                differentiate(0., 1., edges[1].partial),
+            ]);
         }
         tape.ops.push(Op::Scalar(edges));
         V::Tracked(value, index)
@@ -250,27 +256,22 @@ pub(super) fn product(a: &Data, b: &Data, dims: [usize; 3]) -> Option<Vec<usize>
         let start = tape.inputs + tape.outputs;
         tape.outputs += count;
         tape.saved += saved;
+        let product = Product {
+            left: a.clone(),
+            right: b.clone(),
+            dims,
+        };
         if let Some(d) = &mut tape.direction {
-            // D(AB) = (DA)B + A(DB), without materializing a Jacobian.
-            let Numeric::Tensor(dt, _) = a.spec else {
-                unreachable!()
-            };
-            let left = science::matmul(dt, &d.tensor(a), &b.values, dims);
-            let right = science::matmul(dt, &a.values, &d.tensor(b), dims);
-            match (left, right) {
-                (Ok(u), Ok(v)) => d.tangent.extend(u.into_iter().zip(v).map(|(x, y)| x + y)),
-                (Err(e), _) | (_, Err(e)) => {
+            match product.tangent(d) {
+                Ok(t) => d.tangent.extend(t),
+                Err(e) => {
                     tape.error.get_or_insert(e);
                     return None;
                 }
             }
             d.partials.push([0.; 2]);
         }
-        tape.ops.push(Op::Product(Box::new(Product {
-            left: a.clone(),
-            right: b.clone(),
-            dims,
-        })));
+        tape.ops.push(Op::Product(Box::new(product)));
         Some((start..start + count).collect())
     })
 }
@@ -286,7 +287,244 @@ fn accumulate(adjoints: &mut [Option<f64>], index: usize, delta: f64) -> Result<
     Ok(())
 }
 
+struct Layer {
+    op: Kernel,
+    a: Data,
+    b: Option<Data>,
+    output: Vec<f64>,
+    width: usize,
+}
+
+impl Layer {
+    fn run(&self, op: Kernel, a: &[f64], b: &[f64]) -> Result<Vec<f64>, &'static str> {
+        let Numeric::Tensor(dt, _) = self.a.spec else {
+            unreachable!()
+        };
+        tensor::compute(dt, op, a, b, self.width)
+    }
+
+    // One diagonal per operand. Reductions combine rows after their
+    // diagonal; the transpose broadcasts the incoming row adjoint.
+    fn slope(&self, right: bool) -> Result<Vec<f64>, &'static str> {
+        use Kernel::*;
+        let a = &self.a.values;
+        let b = || &self.b.as_ref().unwrap().values;
+        let fill = |x| vec![x; a.len()];
+        Ok(match self.op {
+            Add | Sum => fill(1.),
+            Mean => fill(1. / self.width as f64),
+            Sub => fill(if right { -1. } else { 1. }),
+            Mul => {
+                if right {
+                    a.clone()
+                } else {
+                    b().clone()
+                }
+            }
+            Div if right => self.run(Div, &self.run(Mul, &self.output, &fill(-1.))?, b())?,
+            Div => self.run(Div, &fill(1.), b())?,
+            Relu => self.run(ReluSlope, a, &[])?,
+            Tanh => self.run(TanhSlope, a, &[])?,
+            Exp => self.output.clone(),
+            Sqrt => self.run(SqrtSlope, &self.output, &[])?,
+            Max => self.run(MaxWeight, a, &[])?,
+            _ => unreachable!("non-diagonal layer"),
+        })
+    }
+
+    fn tangent(&self, d: &Direction) -> Result<Vec<f64>, &'static str> {
+        use Kernel::*;
+        if self.op == Softmax {
+            return self.run(SoftmaxGrad, &self.output, &d.tensor(&self.a));
+        }
+        let term = |arg: &Data, right| {
+            let Some(ids) = &arg.nodes else {
+                return Ok(vec![0.; arg.values.len()]);
+            };
+            let mut p = self.slope(right)?;
+            let mut dx = d.tensor(arg);
+            for (i, &id) in ids.iter().enumerate() {
+                // A constant entry, e.g. sqrt(0) in a mixed tensor, has
+                // no derivative edge. Keep infinity * 0 out of later sums.
+                if id == CONSTANT {
+                    p[i] = 0.;
+                }
+                if matches!(self.op, Relu | Max) && p[i] == 0. {
+                    dx[i] = 0.;
+                }
+            }
+            self.run(Mul, &p, &dx)
+        };
+        let mut t = term(&self.a, false)?;
+        if let Some(b) = &self.b {
+            t = self.run(Add, &t, &term(b, true)?)?;
+        }
+        if self.op.reduction() {
+            self.run(Sum, &t, &[])
+        } else {
+            Ok(t)
+        }
+    }
+
+    fn slope_change(
+        &self,
+        right: bool,
+        d: &Direction,
+        dy: &[f64],
+        slope: &[f64],
+    ) -> Result<Option<Vec<f64>>, &'static str> {
+        use Kernel::*;
+        let neg = |v: &[f64]| self.run(Mul, v, &vec![-1.; v.len()]);
+        Ok(Some(match self.op {
+            Mul if right => d.tensor(&self.a),
+            Mul => d.tensor(self.b.as_ref().unwrap()),
+            Div => {
+                let b = self.b.as_ref().unwrap();
+                let v = self.run(Mul, slope, &d.tensor(b))?;
+                let num = if right { self.run(Add, dy, &v)? } else { v };
+                self.run(Div, &neg(&num)?, &b.values)?
+            }
+            Exp => dy.to_vec(),
+            Sqrt => self.run(Mul, slope, &neg(&self.run(Div, dy, &self.output)?)?)?,
+            Tanh => self.run(Mul, &self.run(Mul, &self.output, dy)?, &vec![-2.; dy.len()])?,
+            _ => return Ok(None),
+        }))
+    }
+
+    // d(P * (g - sum(P*g))) with g fixed. The separate pullback
+    // on second-order adjoints accounts for the variation in g.
+    fn softmax_change(&self, g: &[f64], dp: &[f64]) -> Result<Vec<f64>, &'static str> {
+        use Kernel::*;
+        let p = &self.output;
+        let dot = |v| self.run(Sum, &self.run(Mul, v, g)?, &[]);
+        let direct = self.run(Mul, dp, g)?;
+        let left = self.run(Mul, dp, &dot(p)?)?;
+        let right = self.run(Mul, p, &dot(dp)?)?;
+        self.run(Sub, &self.run(Sub, &direct, &left)?, &right)
+    }
+
+    fn pullback(
+        &self,
+        parents: &mut [Option<f64>],
+        incoming: &[Option<f64>],
+        change: Option<(&Direction, &[f64])>,
+    ) -> Result<(), &'static str> {
+        use Kernel::*;
+        if incoming.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let g: Vec<_> = incoming.iter().map(|v| v.unwrap_or(0.)).collect();
+        if self.op == Softmax {
+            let dx = match change {
+                None => self.run(SoftmaxGrad, &self.output, &g)?,
+                Some((_, dp)) => self.softmax_change(&g, dp)?,
+            };
+            let ids = self.a.nodes.as_ref().unwrap();
+            for (row, seeds) in incoming.chunks_exact(self.width).enumerate() {
+                if seeds.iter().any(Option::is_some) {
+                    let start = row * self.width;
+                    for i in start..start + self.width {
+                        accumulate(parents, ids[i], dx[i])?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let stride = if self.op.reduction() { self.width } else { 1 };
+        for (right, operand) in [(false, Some(&self.a)), (true, self.b.as_ref())] {
+            let Some(ids) = operand.and_then(|x| x.nodes.as_ref()) else {
+                continue;
+            };
+            let mut p = self.slope(right)?;
+            if let Some((d, dy)) = change {
+                let Some(dp) = self.slope_change(right, d, dy, &p)? else {
+                    continue;
+                };
+                p = dp;
+            }
+            let dx = self.run(Mul, &p, &g)?;
+            for (i, &id) in ids.iter().enumerate() {
+                if incoming[i / stride].is_none() || matches!(self.op, Relu | Max) && p[i] == 0. {
+                    continue;
+                }
+                if id != CONSTANT && !p[i].is_finite() {
+                    return Err("undefined or non-finite local derivative");
+                }
+                accumulate(parents, id, dx[i])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn backward(&self, adjoints: &mut [Option<f64>], start: usize) -> Result<(), &'static str> {
+        let (parents, tail) = adjoints.split_at_mut(start);
+        self.pullback(parents, &tail[..self.output.len()], None)
+    }
+}
+
+pub(super) fn layer(
+    op: Kernel,
+    a: &Data,
+    b: Option<&Data>,
+    values: &[f64],
+    width: usize,
+) -> Option<Vec<usize>> {
+    if a.nodes.is_none() && b.is_none_or(|b| b.nodes.is_none()) {
+        return None;
+    }
+    check_tensor(values);
+    ACTIVE.with_borrow_mut(|slot| {
+        let tape = slot.as_mut().unwrap();
+        let saved = a.values.len() + b.map_or(0, |b| b.values.len()) + values.len();
+        if tape.outputs + values.len() > MAX_OPS || tape.saved + saved > 1_048_576 {
+            tape.error.get_or_insert("gradient tape limit exceeded");
+        }
+        if tape.error.is_some() {
+            return None;
+        }
+        let layer = Layer {
+            op,
+            a: a.clone(),
+            b: b.cloned(),
+            output: values.to_vec(),
+            width,
+        };
+        if let Some(d) = &mut tape.direction {
+            match layer.tangent(d) {
+                Ok(t) => d.tangent.extend(t),
+                Err(e) => {
+                    tape.error.get_or_insert(e);
+                    return None;
+                }
+            }
+            d.partials.push([0.; 2]);
+        }
+        let start = tape.inputs + tape.outputs;
+        tape.outputs += values.len();
+        tape.saved += saved;
+        tape.ops.push(Op::Layer(Box::new(layer)));
+        Some((start..start + values.len()).collect())
+    })
+}
+
 impl Product {
+    fn tangent(&self, d: &Direction) -> Result<Vec<f64>, &'static str> {
+        // D(AB) = (DA)B + A(DB), without materializing a Jacobian.
+        let left = science::matmul(
+            self.dtype(),
+            &d.tensor(&self.left),
+            &self.right.values,
+            self.dims,
+        )?;
+        let right = science::matmul(
+            self.dtype(),
+            &self.left.values,
+            &d.tensor(&self.right),
+            self.dims,
+        )?;
+        Ok(left.into_iter().zip(right).map(|(a, b)| a + b).collect())
+    }
+
     fn dtype(&self) -> shiki_syntax::Dtype {
         let Numeric::Tensor(dt, _) = self.left.spec else {
             unreachable!()
@@ -377,33 +615,157 @@ impl Product {
     }
 }
 
+// The child's prefix mirrors the parent tape indices. Captured values keep
+// their old indices. Only fresh input leaves are differentiated by the inner
+// grad, even when its argument and a captured value alias one another.
+struct Nested {
+    tape: Tape,
+    base: Vec<usize>,
+    root: usize,
+    value: bool,
+}
+
+impl Nested {
+    fn count(&self) -> usize {
+        self.base.len() + usize::from(self.value)
+    }
+
+    fn pullback(
+        &self,
+        parents: &mut [Option<f64>],
+        incoming: &[Option<f64>],
+    ) -> Result<(), &'static str> {
+        if incoming.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let n = self.base.len();
+        let value_seed = incoming.get(n).copied().flatten().unwrap_or(0.);
+        // The incoming adjoints of the gradient are the direction in H v.
+        // Captures have zero direction but can receive mixed partials.
+        let mut tangent = vec![0.; self.tape.inputs];
+        for (target, weight) in tangent[parents.len()..].iter_mut().zip(&incoming[..n]) {
+            *target = weight.unwrap_or(0.);
+        }
+        let direction = self.tape.replay(tangent)?;
+        let pull = self
+            .tape
+            .backward(self.root, Some(&direction), value_seed)?;
+        for (i, weight) in pull.into_iter().enumerate() {
+            if let Some(delta) = weight {
+                let parent = if i < parents.len() {
+                    i
+                } else {
+                    self.base[i - parents.len()]
+                };
+                accumulate(parents, parent, delta)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Tape {
-    fn backward(&self, result: &V) -> Result<Vec<f64>, &'static str> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        if !result.float().unwrap().is_finite() {
-            return Err(NONFINITE);
-        }
-        let V::Tracked(_, root) = result else {
-            return Ok(vec![0.; self.inputs]);
+    // Replay only saved numerical operations, never the guest callback.
+    fn replay(&self, tangent: Vec<f64>) -> Result<Direction, &'static str> {
+        let mut d = Direction {
+            tangent,
+            partials: Vec::with_capacity(self.ops.len()),
         };
+        let mut curves = self.curves.as_ref().unwrap().iter();
+        for op in &self.ops {
+            let mut slope_change = [0.; 2];
+            match op {
+                Op::Scalar(edges) => {
+                    let [a, b] = *edges;
+                    let (da, db) = (d.get(a.index), d.get(b.index));
+                    d.tangent.push(da * a.partial + db * b.partial);
+                    let [left, right] = *curves.next().unwrap();
+                    // An inactive direction contributes exactly zero, even
+                    // when a disconnected second derivative is singular.
+                    for i in 0..2 {
+                        if da != 0. {
+                            slope_change[i] += da * left[i];
+                        }
+                        if db != 0. {
+                            slope_change[i] += db * right[i];
+                        }
+                    }
+                }
+                Op::Product(p) => d.tangent.extend(p.tangent(&d)?),
+                Op::Layer(layer) => d.tangent.extend(layer.tangent(&d)?),
+                Op::Nested(_) => return Err(NESTED),
+            }
+            d.partials.push(slope_change);
+        }
+        Ok(d)
+    }
+
+    fn save_nested(&mut self, child: Nested) -> Result<(), &'static str> {
+        let count = child.count();
+        if count == 0 {
+            return Ok(());
+        }
+        // Include the mirrored input prefix and every retained child result
+        // so repeated inner gradients cannot hide unbounded tapes.
+        let saved = child.tape.saved + child.tape.inputs + child.tape.outputs;
+        if self.outputs + count > MAX_OPS || self.saved + saved > 1_048_576 {
+            return Err("gradient tape limit exceeded");
+        }
+        self.saved += saved;
+        self.outputs += count;
+        self.ops.push(Op::Nested(Box::new(child)));
+        Ok(())
+    }
+}
+
+impl Tape {
+    fn backward(
+        &self,
+        root: usize,
+        direction: Option<&Direction>,
+        value_seed: f64,
+    ) -> Result<Vec<Option<f64>>, &'static str> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        if root == CONSTANT {
+            return Ok(vec![None; self.inputs]);
+        }
         // None is unreachable, distinct from a reachable cotangent of zero.
         // A disconnected sqrt(0) must not pollute an unrelated derivative.
         let mut adjoints = vec![None; self.inputs + self.outputs];
-        adjoints[*root] = Some(1.);
-        let mut second = self.direction.as_ref().map(|_| {
+        adjoints[root] = Some(1.);
+        let mut second = direction.map(|_| {
             let mut h = vec![None; adjoints.len()];
-            h[*root] = Some(0.);
+            h[root] = Some(value_seed);
             h
         });
         let mut end = adjoints.len();
         for (i, op) in self.ops.iter().enumerate().rev() {
             let next = end;
             let edges = match op {
+                Op::Nested(child) => {
+                    end -= child.count();
+                    let (parents, tail) = adjoints.split_at_mut(end);
+                    child.pullback(parents, &tail[..child.count()])?;
+                    continue;
+                }
+                Op::Layer(layer) => {
+                    end -= layer.output.len();
+                    if let (Some(h), Some(d)) = (&mut second, direction) {
+                        layer.backward(h, end)?;
+                        layer.pullback(
+                            &mut h[..end],
+                            &adjoints[end..next],
+                            Some((d, &d.tangent[end..next])),
+                        )?;
+                    }
+                    layer.backward(&mut adjoints, end)?;
+                    continue;
+                }
                 Op::Product(p) => {
                     end -= p.dims[0] * p.dims[2];
-                    if let (Some(h), Some(d)) = (&mut second, &self.direction) {
+                    if let (Some(h), Some(d)) = (&mut second, direction) {
                         // D(G Bᵀ) = (DG) Bᵀ + G (DB)ᵀ, similarly for Aᵀ G.
                         p.backward(h, end)?;
                         p.directional_pullback(&mut h[..end], &adjoints[end..next], d)?;
@@ -424,17 +786,16 @@ impl Tape {
                 if !edge.partial.is_finite() {
                     return Err("undefined or non-finite local derivative");
                 }
-                if let (Some(h), Some(d)) = (&mut second, &self.direction) {
+                if let (Some(h), Some(d)) = (&mut second, direction) {
                     let delta = h[end].unwrap_or(0.) * edge.partial + dy * d.partials[i][j];
                     accumulate(h, edge.index, delta)?;
                 }
                 accumulate(&mut adjoints, edge.index, dy * edge.partial)?;
             }
         }
-        Ok(second.as_ref().unwrap_or(&adjoints)[..self.inputs]
-            .iter()
-            .map(|v| v.unwrap_or(0.))
-            .collect())
+        let mut gradient = second.unwrap_or(adjoints);
+        gradient.truncate(self.inputs);
+        Ok(gradient)
     }
 }
 
@@ -445,17 +806,31 @@ pub(super) fn differentiate<M: Operations>(
     op: &str,
     span: Span,
 ) -> Result<V, M::Error> {
-    let bad = |message: &str| -> Result<V, M::Error> {
+    let parent = ACTIVE.with_borrow(|slot| {
+        slot.as_ref().map(|t| {
+            (
+                t.inputs + t.outputs,
+                t.direction.is_some() || t.curves.is_some(),
+            )
+        })
+    });
+    let bad = |message: &'static str| -> Result<V, M::Error> {
+        // An unsupported higher order operation cannot silently become a
+        // constant via unwrap_or in the surrounding differentiated callback.
+        if parent.is_some() {
+            reject(message);
+        }
         Ok(V::variant(
             "Err",
             vec![V::Lit(Literal::String(message.into()))],
             span,
         )?)
     };
-    if ACTIVE.with_borrow(Option::is_some) {
-        reject(NESTED);
+    let higher = matches!(op, "hvp" | "second_derivative");
+    if parent.is_some_and(|(_, nested)| nested || higher) {
         return bad(NESTED);
     }
+    let offset = parent.map_or(0, |(n, _)| n);
     let len = match base {
         V::Array(xs, _) => xs.len(),
         V::Data(t) => t.values.len(),
@@ -464,12 +839,17 @@ pub(super) fn differentiate<M: Operations>(
     if len > MAX_INPUTS {
         return bad("gradient input exceeds 65536 elements");
     }
+    let inputs = offset + len;
     let point = match base {
         V::Data(t) => {
             if !t.values.iter().all(|x| x.is_finite()) {
                 return bad(NONFINITE);
             }
-            science::tracked(t.spec.clone(), t.values.clone(), Some((0..len).collect()))
+            science::tracked(
+                t.spec.clone(),
+                t.values.clone(),
+                Some((offset..inputs).collect()),
+            )
         }
         V::Array(xs, _) => {
             if !xs.iter().all(|v| v.float().unwrap().is_finite()) {
@@ -478,7 +858,7 @@ pub(super) fn differentiate<M: Operations>(
             V::array(
                 xs.iter()
                     .enumerate()
-                    .map(|(i, v)| V::Tracked(v.float().unwrap(), i))
+                    .map(|(i, v)| V::Tracked(v.float().unwrap(), offset + i))
                     .collect(),
                 span,
             )?
@@ -488,10 +868,10 @@ pub(super) fn differentiate<M: Operations>(
             if !x.is_finite() {
                 return bad(NONFINITE);
             }
-            V::Tracked(x, 0)
+            V::Tracked(x, offset)
         }
     };
-    let direction = if op == "hvp" || op == "second_derivative" {
+    let direction = if higher {
         let tangent = match args.get(1) {
             None => vec![1.],
             Some(V::Data(t)) => t.values.clone(),
@@ -513,21 +893,29 @@ pub(super) fn differentiate<M: Operations>(
     } else {
         None
     };
-    ACTIVE.set(Some(Tape {
-        direction,
-        inputs: len,
-        outputs: 0,
-        saved: 0,
-        ops: vec![],
-        error: None,
-    }));
-    let _scope = Scope;
-    let output = vm.apply(&args[0], vec![point], span)?;
-    let gradient = match ACTIVE.with_borrow(|slot| slot.as_ref().unwrap().backward(&output)) {
-        Ok(g) => g,
-        Err(error) => return bad(error),
+    let (output, tape) = {
+        let _scope = Scope(ACTIVE.replace(Some(Tape {
+            direction,
+            inputs,
+            outputs: 0,
+            saved: 0,
+            ops: vec![],
+            error: None,
+            curves: parent.map(|_| Vec::new()),
+        })));
+        let out = vm.apply(&args[0], vec![point], span)?;
+        (out, ACTIVE.take().unwrap())
     };
-    let grad = if let V::Data(t) = base {
+    let y = output.float().unwrap();
+    if !y.is_finite() {
+        return bad(NONFINITE);
+    }
+    let root = node(&output);
+    let gradient: Vec<f64> = match tape.backward(root, tape.direction.as_ref(), 0.) {
+        Ok(g) => g[offset..].iter().map(|v| v.unwrap_or(0.)).collect(),
+        Err(e) => return bad(e),
+    };
+    if let V::Data(t) = base {
         let Numeric::Tensor(dtype, _) = t.spec else {
             unreachable!()
         };
@@ -537,16 +925,51 @@ pub(super) fn differentiate<M: Operations>(
         {
             return bad(NONFINITE);
         }
-        science::tracked(t.spec.clone(), gradient, None)
-    } else if matches!(base, V::Array(..)) {
-        V::array(gradient.into_iter().map(float).collect(), span)?
-    } else {
-        float(gradient[0])
+    }
+    let value = op == "value_and_grad";
+    if parent.is_some() {
+        let base = match base {
+            V::Array(xs, _) => xs.iter().map(node).collect(),
+            V::Data(data) => data.nodes.clone().unwrap_or_else(|| vec![CONSTANT; len]),
+            _ => vec![node(base)],
+        };
+        let child = Nested {
+            tape,
+            base,
+            root,
+            value,
+        };
+        if let Err(e) = ACTIVE.with_borrow_mut(|slot| slot.as_mut().unwrap().save_nested(child)) {
+            return bad(e);
+        }
+    }
+    let wrap = |x, i| {
+        if parent.is_some() {
+            V::Tracked(x, offset + i)
+        } else {
+            float(x)
+        }
     };
-    let result = if op != "value_and_grad" {
-        grad
+    let grad = match base {
+        V::Data(t) => science::tracked(
+            t.spec.clone(),
+            gradient,
+            parent.map(|_| (offset..inputs).collect()),
+        ),
+        V::Array(..) => V::array(
+            gradient
+                .into_iter()
+                .enumerate()
+                .map(|(i, x)| wrap(x, i))
+                .collect(),
+            span,
+        )?,
+        _ => wrap(gradient[0], 0),
+    };
+    let result = if value {
+        V::variant(TUPLE, vec![wrap(y, len), grad], span)?
     } else {
-        V::variant(TUPLE, vec![float(output.float().unwrap()), grad], span)?
+        grad
     };
     Ok(V::variant("Ok", vec![result], span)?)
 }

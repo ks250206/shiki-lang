@@ -169,3 +169,11 @@ shiki run examples/inference/main.shiki --policy examples/inference/policy.json
 3. `model` が埋め込み行列 `[4, 2]` と出力行列 `[2, 4]` を受け取ります。`infer` は最後の位置の注意機構の出力から次の ID を選びます。`generate` は指定個数の続きを返します。
 
 この例は手で決めた重みと 1 ヘッドの自己注意を使う教材です。`ai.attention(q, k, v, true)` で各位置より未来を除外した計算を単独でも実行できます。上限は 128 位置、256 チャネルです。学習は [XOR の例](../neural/)、外部サービスの利用は [AI と開発支援](../assist/) を参照してください。
+
+## 学習済みの位置と複数のヘッドを使う
+
+語彙数を N、幅を d、位置数を T とします。`std.safetensors.load_transformer(bytes, tokens, heads)?` で 6 個のテンソルを読み込みます。`embedding` は [N, d]、`output` は [d, N]、`query`・`key`・`value` は各 [d, d]、`positions` は [T, d] です。手元の配列から `ai.transformer(base, q, k, v, positions, heads)?` でも作れます。
+
+`ai.transformer_logits(m, ids)?` は各埋め込みに位置を足し、3 つの行列で別々に射影します。幅をヘッド数で等分し、各ヘッドで未来を除いた注意を計算します。最後の行を出力行列で語彙のスコアに変換します。T は最大 128、ヘッド数は d の正の約数です。
+
+`ai.generate_sampled(m, prompt, 4, 0.8, 3, 42)?` は、スコア上位 3 件から温度 0.8 で 4 個の ID を順に抽選し、続きを返します。同じ計算環境、重み、入力、シードなら抽選を再現できます。温度は正にします。候補が 1 件なら最大値を選び、同点では ID の小さい順に優先します。スコアだけから選ぶ場合は `ai.sample(scores, temperature, top_k, seed)?` を使います。

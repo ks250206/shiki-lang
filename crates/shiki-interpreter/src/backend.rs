@@ -129,6 +129,7 @@ impl Checked<'_> {
             ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
             ("science", include_str!("science.rs")),
+            ("tensor", include_str!("tensor.rs")),
             ("graph", include_str!("graph.rs")),
             ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),
