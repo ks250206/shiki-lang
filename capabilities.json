@@ -28,7 +28,7 @@
     ["Data exchange", "supported", "Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets"],
     ["Science", "partial", "Real and complex F64 quantities with SI unit expressions, explicit prefixes, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV"],
     ["Automatic differentiation", "supported", "Reverse gradients and Hessian-vector products for pure scalar losses on F64, arrays and fixed tensors"],
-    ["Plotting", "partial", "Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export"],
+    ["Plotting", "supported", "Dimension-aware lines, scatter, bars and histograms, multi-panel SVG and interactive Playground and offline Notebook figures with PNG export"],
     ["Images", "supported", "Bounded RGB8 PNG/JPEG, crop, resize, gray, convolution and HWC on three targets. Byte I/O needs host policy"],
     ["Data and time", "supported", "Typed TOML/YAML, millisecond RFC 3339, IANA zones and seven languages. Clock reads require the host"],
     ["Scientific modules", "supported", "Pure std.nn, std.numeric and std.ml, including multivariate linear regression and multiclass softmax"],

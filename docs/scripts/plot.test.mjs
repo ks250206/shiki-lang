@@ -1,0 +1,61 @@
+// Run the shared Playground and Notebook renderer with a real SVG layout,
+// event handlers, browser download and PNG decoder.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { chromium } from 'playwright-core'
+import sharp from 'sharp'
+import { execute } from '../src/runner.mjs'
+
+test('zoom, pan, reset, legend and two-panel PNG in Chromium', async () => {
+  const wasm = await WebAssembly.compile(readFileSync('public/shiki.wasm'))
+  const source = name => readFileSync('../examples/plot/' + name, 'utf8')
+  const result = await execute(wasm, {'main.shiki': source('main.shiki'), 'chart.shiki': source('chart.shiki')}, 'run')
+  assert.equal(result.code, 0, result.stderr)
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding: 'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  try {
+    const page = await browser.newPage()
+    const renderer = readFileSync('../crates/shiki-cli/src/plot.mjs', 'utf8')
+    await page.addScriptTag({type: 'module', content: renderer + '\nwindow.draw = s => renderPlot(document.body, readPlot(s))'})
+    await page.evaluate(text => window.draw(text), result.stdout)
+    const x = async () => Number(await page.locator('circle').first().getAttribute('cx'))
+    const button = name => page.getByRole('button', {name, exact: true})
+    const original = await x()
+    await button('拡大').click()
+    const zoomed = await x()
+    assert.equal(await page.locator('output').first().textContent(), '200%')
+    assert.ok(zoomed < original)
+    await page.locator('svg').first().press('ArrowRight')
+    assert.ok(await x() < zoomed)
+    await button('リセット').click()
+    assert.equal(await x(), original)
+    const legend = page.locator('[aria-pressed]').first()
+    await legend.click()
+    assert.equal(await page.locator('polyline').count(), 0)
+    assert.equal(await page.locator('circle').count(), 6)
+    await legend.click()
+    assert.equal(await page.locator('polyline').count(), 1)
+
+    const pending = page.waitForEvent('download')
+    await button('PNG に保存').click()
+    const download = await pending
+    assert.equal(download.suggestedFilename(), 'shiki.png')
+    const png = sharp(await download.path())
+    const {format, width, height} = await png.metadata()
+    assert.deepEqual([format, width, height], ['png', 1160, 1480])
+    // Each panel must contain series ink (#126b70) below its legend.
+    for (const top of [160, 848]) {
+      const pixels = await png.clone().extract({left: 0, top, width, height: 570}).removeAlpha().raw().toBuffer()
+      let ink = 0
+      for (let i = 0; i < pixels.length; i += 3) {
+        if (pixels[i] === 18 && pixels[i + 1] === 107 && pixels[i + 2] === 112) ink++
+      }
+      assert.ok(ink > 100, 'missing series at ' + top)
+    }
+  } finally {
+    await browser.close()
+  }
+})

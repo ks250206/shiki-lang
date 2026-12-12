@@ -90,7 +90,7 @@ cargo install --locked --path crates/shiki-cli
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | 型付きCSVとJSONの構造体・列挙型・タプル・配列を3環境で処理 | 往復変換と壊れた入力の拒否を検査 |
 | [科学計算](crates/shiki-cli/tests/science.rs) | `partial` | SI単位付き実数と複素数・接頭辞・形状付きテンソル・行列積・縮約・CSV | BF16などの追加精度を検証する |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | F64・配列・形状固定テンソルの逆モード・ヘッセ行列ベクトル積・スカラーの2階微分 | 混合偏微分と方向微分を検査 |
-| [可視化](crates/shiki-cli/tests/plot.rs) | `partial` | 単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG | 対話表示の拡大と書き出しの検査を自動化する |
+| [可視化](docs/scripts/plot.test.mjs) | `supported` | 単位付き折れ線・散布図・棒・ヒストグラム・複数パネル・SVG・対話表示・PNG | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
 | [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
 | [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付きTOML・YAML・ミリ秒精度のRFC 3339・IANA・7言語。時計の読み取りはホスト限定 | 変換・暦・タイムゾーンを3環境で照合 |
 | [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | 全結合層・最適化・補間・積分・常微分方程式・疎行列・重回帰・多クラス分類 | 未学習の点の予測・ラベル・確率の和を検査 |
