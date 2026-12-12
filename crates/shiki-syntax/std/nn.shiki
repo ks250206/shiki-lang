@@ -19,13 +19,20 @@ pub fn dropout(x: Array[F64], probability: F64, training: Option[Int]) -> Result
   if !probability.is_finite() || probability < 0.0 || probability >= 1.0 {
     return Err("expected dropout probability in [0,1)")
   }
+  if !finite(x) {
+    return Err("non-finite dropout input")
+  }
   match training {
     None => Ok(x),
     Some(seed) => {
       let r = uniform(seed, x.len())?
-      Ok((0..<x.len()).map(fn(i: Int) {
-            if r[i] < probability { 0.0 } else { x[i] / (1.0 - probability) }
-          }).collect())
+      let output = (0..<x.len()).map(fn(i: Int) {
+          if r[i] < probability { 0.0 } else { x[i] / (1.0 - probability) }
+        }).collect()
+      if !finite(output) {
+        return Err("non-finite dropout output")
+      }
+      Ok(output)
     },
   }
 }

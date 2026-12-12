@@ -38,6 +38,8 @@ fn main() {
   assert nn.dropout(x,0.5,None).unwrap_or([]) == x
   assert nn.dropout(x,0.5,Some(42)).unwrap_or([]) == [0.0,6.0]
   assert nn.dropout(x,1.0,None).is_err()
+  assert nn.dropout([1.0e308],0.5,Some(40000)).is_err()
+  assert nn.dropout([(-1.0).sqrt()],0.5,None).is_err()
   assert nn.mse(x,[1.0,1.0]).unwrap_or(0.0) == 2.5
   assert nn.sgd(x,[1.0,-1.0],0.5).unwrap_or([]) == [1.5,3.5]
   assert nn.sgd(x,[1.0],0.5).is_err()
@@ -91,6 +93,9 @@ fn run() -> Result[Bool,String] {
     }
   }
   assert count == [1,1,1,1,1,1,1]
+  let data = [1000000001.0,1000000002.0,1000000004.0]
+  let fit = ml.linear(data,data)?
+  for v in data { assert (ml.predict(fit,v) - v).abs() < 1.0e-6 }
   let s = ml.scaler(ml.select([1.0,3.0,10000.0],[0,1])?)?
   assert s.mean == 2.0 && s.scale == 1.0 && ml.transform(s,10000.0) == 9998.0
   let m = ml.scores([1.0,1.0,0.0,0.0],[1.0,0.0,0.0,1.0])?

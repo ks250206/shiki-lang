@@ -98,17 +98,27 @@ pub fn linear(x: Array[F64], y: Array[F64]) -> Result[Model, String] {
     return Err("sample count mismatch")
   }
   let s = scaler(x)?
-  let mut slope = 0.0
+  // Recenter both columns, including any rounding residual after scaling.
   let mut bias = 0.0
+  let mut center = 0.0
   for i in 0..<x.len() {
-    slope += transform(s, x[i]) * y[i]
-    bias += y[i]
+    let n = (i + 1).to_f64()
+    bias += (y[i] - bias) / n
+    center += (transform(s, x[i]) - center) / n
   }
-  if !slope.is_finite() || !bias.is_finite() {
+  let mut variance = 0.0
+  let mut covariance = 0.0
+  for i in 0..<x.len() {
+    let dx = transform(s, x[i]) - center
+    variance += dx * dx
+    covariance += dx * (y[i] - bias)
+  }
+  let slope = covariance / variance
+  let intercept = bias - slope * center
+  if !slope.is_finite() || !intercept.is_finite() {
     return Err("non-finite regression")
   }
-  let n = x.len().to_f64()
-  Ok(Model { scaler: s, slope: slope / n, intercept: bias / n })
+  Ok(Model { scaler: s, slope: slope, intercept: intercept })
 }
 
 pub fn probability(m: Model, x: F64) -> F64 {
