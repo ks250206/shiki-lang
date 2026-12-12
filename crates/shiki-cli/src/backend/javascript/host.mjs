@@ -14,6 +14,9 @@ async function cliHost() {
     for (const [key, value] of Object.entries(policy)) {
       if (key === "read_root" || key === "create_root") {
         options[key] = path.resolve(path.dirname(file), value);
+      } else if (key === "files") {
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("invalid files policy");
+        options.files = { ...value, root: path.resolve(path.dirname(file), value.root) };
       } else if (key === "network" || key === "file_limit") options[key] = value;
       else throw new TypeError("unsupported JS policy field: " + key);
     }
@@ -57,9 +60,27 @@ async function withHost(options, run) {
       case "read_root": case "create_root":
         roots.push([key, fromJS("String", value)]);
         break;
+      case "files": {
+        // ADR 0068: one root shared by every allowed operation.
+        if (!value || typeof value !== "object" || Array.isArray(value) ||
+            Object.keys(value).some(k => k !== "root" && k !== "allow"))
+          throw new TypeError("expected files: { root, allow }");
+        const allow = fromJS(["array", "String"], value.allow);
+        if (!allow.length) throw new TypeError("files.allow must name at least one permission");
+        if (new Set(allow).size !== allow.length) throw new TypeError("duplicate file permission");
+        for (const name of allow)
+          if (!["read", "create", "modify"].includes(name)) throw new TypeError("unknown file permission: " + name);
+        host.unified = { root: fromJS("String", value.root), allow };
+        break;
+      }
       default: throw new TypeError("invalid host option: " + key);
     }
   }
+  if (host.unified && roots.length)
+    throw new TypeError("files cannot be combined with read_root or create_root");
+  if (host.unified)
+    for (const [name, key] of [["read", "read_root"], ["create", "create_root"]])
+      if (host.unified.allow.includes(name)) roots.push([key, host.unified.root]);
   const opened = [];
   try {
     if (roots.length) {

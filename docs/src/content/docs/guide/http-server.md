@@ -130,7 +130,7 @@ async fn main() effects { Async, Console, Network, FileSystem } {
 `message` の戻り値は `Result[http.Response, String]` です。`web.serve_async` を呼び出す側にもハンドラーの効果が必要です。この例では待受用の `Network` に加え、読み取り用の `FileSystem` を宣言します。実行時には両方を個別に許可します。
 
 ```json title="message.json"
-{"listen":["127.0.0.1:8080"], "read_root":"content"}
+{"listen":["127.0.0.1:8080"], "files":{"root":"content","allow":["read"]}}
 ```
 
 ```sh

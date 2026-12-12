@@ -78,12 +78,12 @@ NCHW は枚数・チャンネル数・高さ・幅、NHWC は枚数・高さ・�
 
 ## ファイルを読む
 
-CLI では入力を `photos` に置き、書き込み先を分けます。
+CLI では入力を `photos` に置き、書き込み先を `thumbnails` に分けます。許可するルートは両方を含む現在のディレクトリです。
 
 ```sh
 mkdir thumbnails
-echo '{"read_root":"photos","create_root":"thumbnails"}' > images-policy.json
-./shiki run examples/thumbnail.shiki --policy images-policy.json -- sample.jpg small.png
+echo '{"files":{"root":".","allow":["read","create"]}}' > images-policy.json
+./shiki run examples/thumbnail.shiki --policy images-policy.json -- photos/sample.jpg thumbnails/small.png
 ```
 
 `Fs.read_bytes` と `Fs.write_bytes` は Async と FileSystem を要求します。保存するのは 32 × 32 のグレースケール PNG です。既存ファイルは上書きしません。

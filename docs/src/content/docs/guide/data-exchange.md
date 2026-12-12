@@ -21,12 +21,12 @@ cell-C,2.5,2
 展開したフォルダで、次の設定を `files.json` として保存します。`examples` に読み取り、`reports` に新規作成の権限を与えます。
 
 ```json title="files.json"
-{"read_root":"examples","create_root":"reports"}
+{"files":{"root":".","allow":["read","create"]}}
 ```
 
 ```sh
 mkdir reports
-./shiki run examples/measurements.shiki --policy files.json -- measurements.csv report.json
+./shiki run examples/measurements.shiki --policy files.json -- examples/measurements.csv reports/report.json
 ```
 
 標準出力と `reports/report.json` に、測定点の数と電力の最大値、算術平均、最小値が出ます。電力の単位は W です。
