@@ -54,9 +54,9 @@ Na の最近接: 6 個の Cl、2.820 Å
 - `crystal.expand(s, crystal.expand_options())` は、各サイトにすべての対称操作を適用します。重複を除いた単位胞内の原子を返します。重複とみなす距離の許容誤差は 0.01 Å です。
 - `s.formula()` は単位胞の組成を Hill 順で返し、`s.volume()` は体積を返します。
 - `s.to_cartesian(p)` は分率座標を Å 単位に直します。a 軸を x、b 軸を xy 面に置きます。
-- `crystal.neighbors(s, label, cutoff)` は、周期境界を含めてカットオフ（12 Å まで）以内の原子を近い順に返します。
+- `crystal.neighbors(s, label, cutoff)` は、周期境界を含めてカットオフ（12 Å まで）以内の原子を近い順に返します。座標は指定したサイトと同じ周期像を基準にします。
 
-対称操作は `crystal.parse_operation("-y, x-y, z+1/3")` で作れます。`op.apply(p)` で座標に適用し、`op.compose(other)` で合成し、`op.to_xyz()` で文字列に戻します。
+対称操作は `crystal.parse_operation("-y, x-y, z+1/3")` で作れます。`op.apply(p)` で座標に適用し、`op.compose(other)?` で合成し、`op.to_xyz()` で文字列に戻します。回転行列の成分が `-4..=4` の範囲を超えると、合成は `Err` を返します。
 
 ## 反射と強度
 

@@ -136,9 +136,14 @@ fn all_230_space_groups_have_the_order_of_international_tables() {
 fn operations_parse_compose_and_print() {
     let out = run(r#"
   let op = crystal.parse_operation("-y, x-y, z+1/3")?
+  let shear = crystal.Operation.try_from([1,4,0, 0,1,0, 0,0,1], crystal.Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+  assert shear.compose(shear).is_err()
+  assert crystal.parse_operation(shear.to_xyz())?.rotation == shear.rotation
+  assert crystal.parse_operation("x-2y,y,z")?.to_xyz() == "x-2y,y,z"
+  assert crystal.parse_operation("x+5y,y,z").is_err()
   println(op.to_xyz())
-  println(op.compose(op).to_xyz())
-  println(op.compose(op).compose(op).to_xyz())
+  println(op.compose(op)?.to_xyz())
+  println(op.compose(op)?.compose(op)?.to_xyz())
   let p = op.apply(crystal.Vec3 { x: 0.25, y: 0.5, z: 0.75 })
   println((p.x, p.y, p.z))
   println(crystal.parse_operation("'1/2+X, -Y+0.5, Z'")?.to_xyz())
@@ -448,4 +453,30 @@ fn malformed_input_is_reported() {
     let lines: Vec<&str> = out.lines().collect();
     assert!(lines[..10].iter().all(|l| *l == "true"), "{out}");
     close(lines[10].parse().unwrap(), 26.0, 0.01);
+}
+
+#[test]
+fn neighbors_use_the_requested_periodic_image() {
+    let cif = NACL
+        .replace("F m -3 m", "P 1")
+        .replace("5.6402(1)", "4.0")
+        .replace("Na1 Na+ 0 0 0", "Na1 Na+ 5 -7 0.25")
+        .replace("Cl1 Cl- 0.5 0.5 0.5", "");
+    let out = run(&format!(
+        r#"
+  let s = crystal.from_cif({})?
+  for w in [1e-9, 1e-100] {{
+    assert crystal.reflections(s, crystal.DiffractionOptions {{ wavelength: w, max_two_theta: 90.0 }}).is_err()
+  }}
+  let near = crystal.neighbors(s, "Na1", 4.1)?
+  for n in near {{
+    let p = n.position
+    assert (n.distance - 4.0).abs() < 1e-9
+    assert (p.x - 5.0).abs() + (p.y + 7.0).abs() + (p.z - 0.25).abs() == 1.0
+  }}
+  println(near.len())
+"#,
+        literal(&cif)
+    ));
+    assert_eq!(out.trim(), "6");
 }

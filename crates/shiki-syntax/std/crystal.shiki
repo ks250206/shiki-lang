@@ -69,7 +69,7 @@ impl Operation {
   pub fn apply(self: Self, p: Vec3) -> Vec3 { add(rotate(self.rotation, p), self.translation) }
 
   // self after other: (R1 R2, R1 t2 + t1), translation reduced to [0, 1).
-  pub fn compose(self: Self, other: Operation) -> Operation {
+  pub fn compose(self: Self, other: Operation) -> Result[Operation, String] {
     let a = self.rotation
     let b = other.rotation
     let r = (0..<9).map(fn(k: Int) {
@@ -77,9 +77,8 @@ impl Operation {
       let j = k % 3
       a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j]
     }).collect()
-    // A product of unimodular integer matrices stays unimodular, and wrap
-    // keeps the translation in [0, 1), so try_from cannot fail here.
-    Operation.try_from(r, wrap3(self.apply(other.translation))).unwrap()
+    // Unimodularity is preserved, but an entry may exceed the supported range.
+    Operation.try_from(r, wrap3(self.apply(other.translation)))
   }
 
   // The operation in the CIF notation, for example "-y,x-y,z+1/3".
@@ -139,25 +138,24 @@ fn parse_component(text: String) -> Result[(Array[Int], F64), String] {
       i += 1
     }
     if i >= cs.len() { return Err("dangling sign in symmetry operation " + text) }
-    let c = cs[i]
-    if c == 'x' || c == 'y' || c == 'z' {
-      let j = if c == 'x' { 0 } else if c == 'y' { 1 } else { 2 }
-      coeffs[j] = coeffs[j] + sign
+    let start = i
+    while i < cs.len() && ((cs[i] >= '0' && cs[i] <= '9') || cs[i] == '.' || cs[i] == '/') { i += 1 }
+    let mut digits = ""
+    for k in start..<i { digits = digits + cs[k].to_string() }
+    if i < cs.len() && (cs[i] == 'x' || cs[i] == 'y' || cs[i] == 'z') {
+      let j = if cs[i] == 'x' { 0 } else if cs[i] == 'y' { 1 } else { 2 }
+      if coeffs[j] != 0 { return Err("repeated coordinate in symmetry operation " + text) }
+      let factor = if digits.is_empty() { 1 } else { digits.to_int().unwrap_or(0) }
+      if factor < 1 || factor > 4 { return Err("invalid rotation coefficient in " + text) }
+      coeffs[j] = sign * factor
       i += 1
     } else {
-      let start = i
-      while i < cs.len() && ((cs[i] >= '0' && cs[i] <= '9') || cs[i] == '.' || cs[i] == '/') { i += 1 }
       if i == start { return Err("unexpected character in symmetry operation " + text) }
-      let mut digits = ""
-      for k in start..<i { digits = digits + cs[k].to_string() }
-      match parse_number(digits) {
-        Some(v) => { shift += sign.to_f64() * v },
-        None => { return Err("invalid number in symmetry operation " + text) },
-      }
+      shift += sign.to_f64() * parse_number(digits).ok_or("invalid number in symmetry operation " + text)?
     }
-  }
-  if coeffs.iter().any(fn(v: Int) { v < -1 || v > 1 }) {
-    return Err("repeated coordinate in symmetry operation " + text)
+    if i < cs.len() && cs[i] != '+' && cs[i] != '-' {
+      return Err("expected a sign in symmetry operation " + text)
+    }
   }
   Ok((coeffs, shift))
 }
@@ -187,7 +185,7 @@ fn close_group(generators: Array[Operation]) -> Result[Array[Operation], String]
     let mut next: Array[Operation] = []
     for g in frontier {
       for gen in generators {
-        let h = gen.compose(g)
+        let h = gen.compose(g)?
         let known = group
         if !known.iter().any(fn(o: Operation) { same_operation(o, h) }) {
           group = group.push(h)
@@ -380,7 +378,9 @@ pub fn neighbors(s: Structure, label: String, cutoff: F64) -> Result[Array[Neigh
   for site in s.sites {
     if center.is_none() && site.label == label { center = Some(site.position) }
   }
-  let origin = center.ok_or("no site labelled " + label)?
+  let site_position = center.ok_or("no site labelled " + label)?
+  let origin = wrap3(site_position)
+  let offset = sub(site_position, origin)
   let m = metric(s.lattice)
   let reach = fn(h: Int, k: Int, l: Int) { (cutoff / spec.d_spacing(s.lattice, h, k, l).unwrap_or(1.0)).ceil().to_int().unwrap_or(0) + 1 }
   let na = reach(1, 0, 0)
@@ -395,7 +395,7 @@ pub fn neighbors(s: Structure, label: String, cutoff: F64) -> Result[Array[Neigh
           let d = norm(cartesian(m, sub(p, origin)))
           if d > 1.0e-6 && d <= cutoff {
             if found.len() >= 10000 { return Err("more than 10000 neighbors within the cutoff") }
-            found = found.push(Neighbor { label: a.label, element: a.element, distance: d, position: p })
+            found = found.push(Neighbor { label: a.label, element: a.element, distance: d, position: add(p, offset) })
           }
         }
       }
@@ -459,10 +459,12 @@ pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Re
   }
   let d_min = options.wavelength / (2.0 * math.deg_to_rad(0.5 * options.max_two_theta).sin())
   let lat = s.lattice
-  let hm = (lat.a / d_min).floor().to_int().unwrap_or(0)
-  let km = (lat.b / d_min).floor().to_int().unwrap_or(0)
-  let lm = (lat.c / d_min).floor().to_int().unwrap_or(0)
-  if (hm + 1) * (2 * km + 1) * (2 * lm + 1) > 200000 {
+  // Reject oversized ranges before integer conversion and multiplication.
+  let bound = fn(length: F64) { (length / d_min).floor().to_int().unwrap_or(200000) }
+  let hm = bound(lat.a)
+  let km = bound(lat.b)
+  let lm = bound(lat.c)
+  if hm >= 200000 || km >= 200000 || lm >= 200000 || (hm + 1) * (2 * km + 1) * (2 * lm + 1) > 200000 {
     return Err("too many hkl to enumerate; lower max_two_theta")
   }
   let mut out: Array[Reflection] = []
