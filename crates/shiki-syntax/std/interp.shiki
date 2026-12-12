@@ -1,0 +1,368 @@
+module std.interp
+
+import std.linalg
+import std.math
+
+fn is_strictly_increasing(xs: Array[F64]) -> Bool {
+  if xs.len() < 2 { return false }
+  if !xs[0].is_finite() { return false }
+  for i in 1..<xs.len() {
+    if !xs[i].is_finite() || !(xs[i] > xs[i - 1]) { return false }
+  }
+  true
+}
+
+fn all_finite(vs: Array[F64]) -> Bool {
+  for v in vs {
+    if !v.is_finite() { return false }
+  }
+  true
+}
+
+fn check_strictly_increasing(xs: Array[F64]) -> Result[Unit, String] {
+  if xs.len() < 2 { return Err("expected at least 2 grid points") }
+  if !is_strictly_increasing(xs) {
+    return Err("grid coordinates must be finite and strictly increasing")
+  }
+  Ok(())
+}
+
+fn find_interval(xs: Array[F64], x: F64) -> Result[Int, String] {
+  let n = xs.len()
+  if !(x >= xs[0] && x <= xs[n - 1]) { return Err("query point outside interpolation domain") }
+  if x == xs[n - 1] { return Ok(n - 2) }
+  let mut lo = 0
+  let mut hi = n - 1
+  while lo + 1 < hi {
+    let mid = lo + (hi - lo) / 2
+    if xs[mid] <= x { lo = mid } else { hi = mid }
+  }
+  Ok(lo)
+}
+
+// --- Monotone Piecewise Cubic Hermite Interpolator (PCHIP, Fritsch-Carlson) ---
+
+pub struct Pchip {
+  xs: Array[F64],
+  ys: Array[F64],
+  slopes: Array[F64],
+  invariant is_strictly_increasing(xs) && xs.len() == ys.len() && xs.len() == slopes.len() && all_finite(ys) && all_finite(slopes)
+}
+
+pub fn pchip(xs: Array[F64], ys: Array[F64]) -> Result[Pchip, String] {
+  check_strictly_increasing(xs)?
+  if xs.len() != ys.len() { return Err("x and y length mismatch") }
+  if !all_finite(ys) { return Err("y values must be finite") }
+  let n = xs.len()
+  let mut h: Array[F64] = []
+  let mut delta: Array[F64] = []
+  for i in 0..<(n - 1) {
+    let hi = xs[i + 1] - xs[i]
+    h = h.push(hi)
+    delta = delta.push((ys[i + 1] - ys[i]) / hi)
+  }
+  if n == 2 {
+    return Pchip.try_from(xs, ys, [delta[0], delta[0]])
+  }
+  let mut d: Array[F64] = []
+  for _ in 0..<n { d = d.push(0.0) }
+  for i in 1..<(n - 1) {
+    if delta[i - 1] * delta[i] > 0.0 {
+      let w1 = 2.0 * h[i] + h[i - 1]
+      let w2 = h[i] + 2.0 * h[i - 1]
+      d[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
+    } else {
+      d[i] = 0.0
+    }
+  }
+  // Endpoint slopes with monotonicity preservation.
+  let mut d0 = ((2.0 * h[0] + h[1]) * delta[0] - h[0] * delta[1]) / (h[0] + h[1])
+  if d0 * delta[0] <= 0.0 {
+    d0 = 0.0
+  } else if delta[0] * delta[1] <= 0.0 && d0.abs() > 3.0 * delta[0].abs() {
+    d0 = 3.0 * delta[0]
+  }
+  d[0] = d0
+  let m = n - 2
+  let mut dn = ((2.0 * h[m] + h[m - 1]) * delta[m] - h[m] * delta[m - 1]) / (h[m] + h[m - 1])
+  if dn * delta[m] <= 0.0 {
+    dn = 0.0
+  } else if delta[m] * delta[m - 1] <= 0.0 && dn.abs() > 3.0 * delta[m].abs() {
+    dn = 3.0 * delta[m]
+  }
+  d[n - 1] = dn
+  Pchip.try_from(xs, ys, d)
+}
+
+impl Pchip {
+  pub fn eval(self: Self, x: F64) -> Result[F64, String] {
+    let i = find_interval(self.xs, x)?
+    let h = self.xs[i + 1] - self.xs[i]
+    let t = (x - self.xs[i]) / h
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+    Ok(h00 * self.ys[i] + h10 * h * self.slopes[i] + h01 * self.ys[i + 1] + h11 * h * self.slopes[i + 1])
+  }
+}
+
+// --- Akima 1D Cubic Interpolator ---
+
+pub struct Akima {
+  xs: Array[F64],
+  ys: Array[F64],
+  slopes: Array[F64],
+  invariant is_strictly_increasing(xs) && xs.len() >= 5 && xs.len() == ys.len() && xs.len() == slopes.len() && all_finite(ys) && all_finite(slopes)
+}
+
+pub fn akima(xs: Array[F64], ys: Array[F64]) -> Result[Akima, String] {
+  check_strictly_increasing(xs)?
+  if xs.len() != ys.len() || xs.len() < 5 {
+    return Err("Akima interpolation requires at least 5 paired points")
+  }
+  if !all_finite(ys) { return Err("y values must be finite") }
+  let n = xs.len()
+  let mut m: Array[F64] = []
+  for i in 0..<(n - 1) {
+    m = m.push((ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]))
+  }
+  // Extrapolate two slopes on each end per Akima (1970).
+  let m_neg1 = 2.0 * m[0] - m[1]
+  let m_neg2 = 2.0 * m_neg1 - m[0]
+  let last = m.len() - 1
+  let m_pos1 = 2.0 * m[last] - m[last - 1]
+  let m_pos2 = 2.0 * m_pos1 - m[last]
+  let mut ext: Array[F64] = [m_neg2, m_neg1]
+  for v in m { ext = ext.push(v) }
+  ext = ext.push(m_pos1).push(m_pos2)
+  let mut slopes: Array[F64] = []
+  for i in 0..<n {
+    let idx = i + 2
+    let w1 = (ext[idx + 1] - ext[idx]).abs()
+    let w2 = (ext[idx - 1] - ext[idx - 2]).abs()
+    let t = if w1 + w2 == 0.0 {
+      0.5 * (ext[idx - 1] + ext[idx])
+    } else {
+      (w1 * ext[idx - 1] + w2 * ext[idx]) / (w1 + w2)
+    }
+    slopes = slopes.push(t)
+  }
+  Akima.try_from(xs, ys, slopes)
+}
+
+impl Akima {
+  pub fn eval(self: Self, x: F64) -> Result[F64, String] {
+    let i = find_interval(self.xs, x)?
+    let h = self.xs[i + 1] - self.xs[i]
+    let t = (x - self.xs[i]) / h
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+    Ok(h00 * self.ys[i] + h10 * h * self.slopes[i] + h01 * self.ys[i + 1] + h11 * h * self.slopes[i + 1])
+  }
+}
+
+// --- 2D Regular Grid Interpolator (bilinear & bicubic Catmull-Rom) ---
+
+pub struct Grid2D {
+  xs: Array[F64],
+  ys: Array[F64],
+  // Row-major z[iy * nx + ix]
+  zs: Array[F64],
+  invariant is_strictly_increasing(xs) && is_strictly_increasing(ys) && zs.len() == xs.len() * ys.len() && all_finite(zs)
+}
+
+pub fn grid2d(xs: Array[F64], ys: Array[F64], zs: Array[F64]) -> Result[Grid2D, String] {
+  check_strictly_increasing(xs)?
+  check_strictly_increasing(ys)?
+  if zs.len() != xs.len() * ys.len() { return Err("z array length must equal xs.len() * ys.len()") }
+  if !all_finite(zs) { return Err("grid z values must be finite") }
+  Grid2D.try_from(xs, ys, zs)
+}
+
+// Cubic Hermite on [c[i], c[i + 1]] with finite-difference tangents taken
+// over the actual neighbor spacing (one-sided at the grid edges). On a
+// uniform grid this is Catmull-Rom; on a nonuniform grid a linear field stays
+// linear.
+fn hermite_at(c: Array[F64], v: Array[F64], i: Int, t: F64) -> F64 {
+  let n = c.len()
+  let h = c[i + 1] - c[i]
+  let slope = fn(k: Int) {
+    let lo = (k - 1).max(0)
+    let hi = (k + 1).min(n - 1)
+    (v[hi] - v[lo]) / (c[hi] - c[lo])
+  }
+  let t2 = t * t
+  let t3 = t2 * t
+  (2.0 * t3 - 3.0 * t2 + 1.0) * v[i] + (t3 - 2.0 * t2 + t) * h * slope(i) + (-2.0 * t3 + 3.0 * t2) * v[i + 1] + (t3 - t2) * h * slope(i + 1)
+}
+
+impl Grid2D {
+  pub fn eval_bilinear(self: Self, x: F64, y: F64) -> Result[F64, String] {
+    let ix = find_interval(self.xs, x)?
+    let iy = find_interval(self.ys, y)?
+    let nx = self.xs.len()
+    let tx = (x - self.xs[ix]) / (self.xs[ix + 1] - self.xs[ix])
+    let ty = (y - self.ys[iy]) / (self.ys[iy + 1] - self.ys[iy])
+    let z00 = self.zs[iy * nx + ix]
+    let z10 = self.zs[iy * nx + ix + 1]
+    let z01 = self.zs[(iy + 1) * nx + ix]
+    let z11 = self.zs[(iy + 1) * nx + ix + 1]
+    let z0 = z00 + (z10 - z00) * tx
+    let z1 = z01 + (z11 - z01) * tx
+    Ok(z0 + (z1 - z0) * ty)
+  }
+
+  pub fn eval_bicubic(self: Self, x: F64, y: F64) -> Result[F64, String] {
+    let ix = find_interval(self.xs, x)?
+    let iy = find_interval(self.ys, y)?
+    let nx = self.xs.len()
+    let tx = (x - self.xs[ix]) / (self.xs[ix + 1] - self.xs[ix])
+    let ty = (y - self.ys[iy]) / (self.ys[iy + 1] - self.ys[iy])
+    // Only the 4 x 4 neighborhood enters the tangents at the cell corners.
+    let x0 = (ix - 1).max(0)
+    let x1 = (ix + 2).min(nx - 1)
+    let y0 = (iy - 1).max(0)
+    let y1 = (iy + 2).min(self.ys.len() - 1)
+    let sub_xs = self.xs.slice(x0, x1 + 1).unwrap()
+    let sub_ys = self.ys.slice(y0, y1 + 1).unwrap()
+    let column = (y0..=y1).map(fn(r: Int) {
+      hermite_at(sub_xs, self.zs.slice(r * nx + x0, r * nx + x1 + 1).unwrap(), ix - x0, tx)
+    }).collect()
+    Ok(hermite_at(sub_ys, column, iy - y0, ty))
+  }
+}
+// --- Chebyshev Polynomial Approximation on [a, b] ---
+
+pub struct Chebyshev {
+  pub a: F64,
+  pub b: F64,
+  pub coeffs: Array[F64],
+  invariant a.is_finite() && b.is_finite() && a < b && coeffs.len() >= 1 && all_finite(coeffs)
+}
+
+pub fn chebyshev_fit(f: fn(F64) -> F64, a: F64, b: F64, degree: Int) -> Result[Chebyshev, String] {
+  if !(a.is_finite() && b.is_finite() && a < b) || degree < 0 || degree > 128 {
+    return Err("invalid Chebyshev fit parameters")
+  }
+  let n = degree + 1
+  let nf = n.to_f64()
+  let mut vals: Array[F64] = []
+  for k in 0..<n {
+    let theta = math.pi() * (k.to_f64() + 0.5) / nf
+    let x = 0.5 * (b - a) * theta.cos() + 0.5 * (a + b)
+    let fx = f(x)
+    if !fx.is_finite() { return Err("Chebyshev target function returned non-finite value") }
+    vals = vals.push(fx)
+  }
+  let mut coeffs: Array[F64] = []
+  for j in 0..<n {
+    let mut sum = 0.0
+    for k in 0..<n {
+      let theta = math.pi() * (k.to_f64() + 0.5) / nf
+      sum += vals[k] * (j.to_f64() * theta).cos()
+    }
+    let c = (2.0 / nf) * sum
+    coeffs = coeffs.push(if j == 0 { 0.5 * c } else { c })
+  }
+  Chebyshev.try_from(a, b, coeffs)
+}
+
+impl Chebyshev {
+  // Clenshaw recurrence on [a, b].
+  pub fn eval(self: Self, x: F64) -> Result[F64, String] {
+    if !(x >= self.a && x <= self.b) { return Err("x outside Chebyshev domain [a, b]") }
+    let u = (2.0 * x - self.a - self.b) / (self.b - self.a)
+    let mut b1 = 0.0
+    let mut b2 = 0.0
+    let mut k = self.coeffs.len() - 1
+    while k >= 1 {
+      let bk = 2.0 * u * b1 - b2 + self.coeffs[k]
+      b2 = b1
+      b1 = bk
+      k -= 1
+    }
+    Ok(u * b1 - b2 + self.coeffs[0])
+  }
+}
+
+// --- 2D Thin-Plate Spline Radial Basis Function (RBF) scattered interpolator ---
+
+fn all_points_finite(pts: Array[(F64, F64)]) -> Bool {
+  for pt in pts {
+    if !pt.0.is_finite() || !pt.1.is_finite() { return false }
+  }
+  true
+}
+
+pub struct Rbf2D {
+  points: Array[(F64, F64)],
+  weights: Array[F64],
+  invariant points.len() >= 3 && weights.len() == points.len() + 3 && all_points_finite(points) && all_finite(weights)
+}
+
+fn tps_kernel(r2: F64) -> F64 {
+  if r2 <= 0.0 { 0.0 } else { 0.5 * r2 * r2.ln() }
+}
+
+pub fn rbf_thin_plate(points: Array[(F64, F64)], values: Array[F64]) -> Result[Rbf2D, String] {
+  let n = points.len()
+  if n < 3 || n != values.len() || n > 128 {
+    return Err("rbf_thin_plate requires 3..=128 paired points")
+  }
+  if !all_points_finite(points) || !all_finite(values) {
+    return Err("rbf_thin_plate points and values must be finite")
+  }
+  let mut rows: Array[Array[F64]] = []
+  let mut rhs: Array[F64] = []
+  for i in 0..<n {
+    let mut row: Array[F64] = []
+    for j in 0..<n {
+      let dx = points[i].0 - points[j].0
+      let dy = points[i].1 - points[j].1
+      row = row.push(tps_kernel(dx * dx + dy * dy))
+    }
+    row = row.push(1.0).push(points[i].0).push(points[i].1)
+    rows = rows.push(row)
+    rhs = rhs.push(values[i])
+  }
+  // Polynomial reproducibility constraints: sum(w) = 0, sum(w*x) = 0, sum(w*y) = 0.
+  let mut r0: Array[F64] = []
+  let mut r1: Array[F64] = []
+  let mut r2: Array[F64] = []
+  for i in 0..<n {
+    r0 = r0.push(1.0)
+    r1 = r1.push(points[i].0)
+    r2 = r2.push(points[i].1)
+  }
+  for _ in 0..<3 {
+    r0 = r0.push(0.0)
+    r1 = r1.push(0.0)
+    r2 = r2.push(0.0)
+  }
+  rows = rows.push(r0).push(r1).push(r2)
+  rhs = rhs.push(0.0).push(0.0).push(0.0)
+  let mat = linalg.from_rows(rows)?
+  let weights = linalg.solve(mat, rhs)?
+  Rbf2D.try_from(points, weights)
+}
+
+impl Rbf2D {
+  pub fn eval(self: Self, x: F64, y: F64) -> Result[F64, String] {
+    if !x.is_finite() || !y.is_finite() { return Err("RBF query point must be finite") }
+    let n = self.points.len()
+    let mut acc = self.weights[n] + self.weights[n + 1] * x + self.weights[n + 2] * y
+    for i in 0..<n {
+      let dx = x - self.points[i].0
+      let dy = y - self.points[i].1
+      acc += self.weights[i] * tps_kernel(dx * dx + dy * dy)
+    }
+    Ok(acc)
+  }
+}

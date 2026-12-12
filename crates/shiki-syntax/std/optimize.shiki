@@ -82,8 +82,8 @@ pub fn bisect(f: fn(F64) -> F64, a: F64, b: F64, opts: RootOptions) -> Result[Ro
       hi = mid
     }
   }
-  let mid = 0.5 * (lo + hi)
-  RootResult.try_from(mid, f(mid), opts.max_iter)
+  // Like brent and newton, running out of iterations is not a root.
+  Err("bisect did not converge within max_iter")
 }
 
 // Brent's method combining bisection, secant, and inverse quadratic interpolation.
@@ -206,7 +206,7 @@ pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> 
   let n = x0.len()
   if n == 0 || n > 128 { return Err("BFGS dimension must be in 1..=128") }
   let mut x = x0
-  let (fx0, g0) = x.value_and_grad(f)
+  let (fx0, g0) = x.value_and_grad(f)?
   let mut fx = fx0
   let mut g = g0
   // Inverse Hessian approximation H initialized to identity.
@@ -245,7 +245,7 @@ pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> 
       f_next = f(x_next)
       ls += 1
     }
-    let (_, g_next) = x_next.value_and_grad(f)
+    let (_, g_next) = x_next.value_and_grad(f)?
     let mut s: Array[F64] = []
     let mut y: Array[F64] = []
     for i in 0..<n {
@@ -278,7 +278,7 @@ pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> 
       return OptResult.try_from(x, fx, iter)
     }
   }
-  OptResult.try_from(x, fx, opts.max_iter)
+  Err("bfgs did not converge within max_iter")
 }
 
 // Derivative-free Nelder-Mead simplex minimization.
@@ -361,7 +361,7 @@ pub fn nelder_mead(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptio
       }
     }
   }
-  OptResult.try_from(simplex[0], values[0], opts.max_iter)
+  Err("nelder_mead did not converge within max_iter")
 }
 
 // Reproducible global optimization via Differential Evolution (DE/rand/1/bin) using SplitMix64.

@@ -53,7 +53,7 @@ Ok(3600000)
 
 ## 暦日を動かす
 
-`time.add_days(time.date("2024-02-28")?, 1)?` は 2 月 29 日です。`time.sub_days(d, 1)?` で前日に戻ります。`time.weekday(d)?` は月曜を 1、日曜を 7 とします。
+`time.add_days(time.date("2024-02-28")?, 1)?`（メソッド形式: `d.add_days(1)?`）は 2 月 29 日です。`d.sub_days(1)?` で前日に戻ります。`d.weekday()?` は月曜を 1、日曜を 7 とします。`Timestamp` や `Duration` にも `t.add(dur)?`、`t.elapsed(end)?`、`t.format("UTC")?`、`t.to_date("Asia/Tokyo")?`、`dur.add(other)?` のメソッドがあります。
 
 `time.to_date(t, "Asia/Tokyo")?` で時点から現地の暦日を求めます。逆向きの `time.at_midnight(d, zone)?` は `Local` を返します。現地の午前 0 時が存在しない日や、同じ時刻が二度ある日は `Gap` と `Fold` を処理してください。
 

@@ -161,7 +161,7 @@ test('standard library search, public declarations and deep links', async t => {
     assert.equal(await matches.count(),1)
     assert.match(await matches.first().textContent(), /Result\[Timestamp, String\]/)
     await input.fill('画像 resize')
-    assert.deepEqual(await matches.evaluateAll(items => items.map(i => i.dataset.api)), ['std.image.resize'])
+    assert.deepEqual(await matches.evaluateAll(items => items.map(i => i.dataset.api)), ['std.image.resize', 'std.image.Image.resize'])
     await input.fill('String.byte_len')
     assert.equal(await matches.count(),1)
     await input.fill('WebSocket')

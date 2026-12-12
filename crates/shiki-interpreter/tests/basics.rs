@@ -53,7 +53,8 @@ fn scalar_math_handles_boundaries_and_large_exponents() {
       assert (0.5.asin()+0.5.acos()-F64.PI/2.0).abs()<1.0e-14
       assert (1.0.cosh()+1.0.sinh()-F64.E).abs()<1.0e-14
       assert !2.0.asin().is_finite()
-      assert 1.0.grad(fn(x:F64){2.0.pow(x)}).is_err()
+      assert (1.0.grad(fn(x:F64){2.0.pow(x)}).unwrap()-2.0*2.0.ln()).abs()<1.0e-12
+      assert (-1.0).grad(fn(x:F64){2.0.pow(x)*(x-1.0).pow(0.5)}).is_err()
     "#)
     .unwrap();
 }

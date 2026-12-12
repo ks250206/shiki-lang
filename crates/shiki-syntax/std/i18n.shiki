@@ -205,3 +205,12 @@ fn currency_data(code: String) -> Result[(String, Int), String] {
     _ => Err("unsupported currency"),
   }
 }
+
+impl Locale {
+  pub fn to_string(self: Self) -> String { self.tag }
+  pub fn plural_category(self: Self, count: Int) -> Result[String, String] { plural_category(self, count) }
+  pub fn format_number(self: Self, value: F64, decimals: Int) -> Result[String, String] { number(self, value, decimals) }
+  pub fn format_unit(self: Self, value: F64, decimals: Int, symbol: String) -> Result[String, String] { unit(self, value, decimals, symbol) }
+  pub fn format_currency(self: Self, value: F64, code: String) -> Result[String, String] { currency(self, value, code) }
+  pub fn format_datetime(self: Self, instant: time.Timestamp, zone: String) -> Result[String, String] { datetime(self, instant, zone) }
+}

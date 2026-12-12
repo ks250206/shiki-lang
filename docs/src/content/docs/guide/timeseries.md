@@ -81,6 +81,8 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ピーク位置は 0 秒、幅は約 2.36 秒、測定区間全体の積分は約 7.52 mC です。複数のピークから 1 つの面積を求める場合は、対象の区間を切り出してから[台形積分](../numerics/)に渡します。
 
+同型の数値引数が並ぶ `savitzky_golay` と `find_peaks` には、ADR 0067 に沿った名前付き設定構造体を使う `sig.savitzky_golay_with(corrected, sig.SavitzkyGolayOptions { window: 9, degree: 3, order: 0, step: 0.1 })?` と `sig.find_peaks_with(smoothed, sig.PeakOptions { min_height: 1.0, min_width: 10.0, min_prominence: 2.0 })?` を推奨します。
+
 ### ベースラインを決める
 
 `subtract_linear_baseline(x, y, left, right)` は指定した添字の 2 点を通る直線を引きます。背景が曲がっている場合は `subtract_baseline(x, y, anchors, degree)` で、ピークを除いた点の添字を昇順に指定します。例えば `anchors = [0, 1, 2, 118, 119, 120]`、`degree = 2` なら両端の 6 点に二次式を最小二乗で当てはめ、全点から差し引きます。次数は 0〜8 で、異なる座標が次数より多く必要です。
@@ -114,7 +116,7 @@ import json, sys
 command = [sys.executable, "-I", sys.argv[2]]
 calls = [["write", "signal.json", "signal.h5"], ["read", "signal.h5"]]
 with open(sys.argv[1], "x") as f:
-    json.dump({"create_root": ".", "processes": [command + c for c in calls]}, f)
+    json.dump({"files": {"root": ".", "allow": ["create"]}, "processes": [command + c for c in calls]}, f)
 PY
 (
   cd "$work" &&
@@ -137,4 +139,4 @@ PY
 
 周期は 10、単位は µV です。`values` は生の値 `[2.0, 6.0, 0.0, 10.0]`、`valid` は `[1, 1, 0, 1]` です。3 番目は有効フラグが 0 なので欠損と分かります。
 
-扱えるのはこの形式の小さな信号です。HDF5 は 4 MiB、受け渡す JSON は 64 KiB が上限です。作業ディレクトリと `create_root` を一致させてください。Python は OS の利用者権限で動き、[Shiki のファイル権限](../files/) の外にあるファイルにもアクセスできます。信頼できる実行環境、スクリプト、ファイルだけを指定してください。
+扱えるのはこの形式の小さな信号です。HDF5 は 4 MiB、受け渡す JSON は 64 KiB が上限です。作業ディレクトリと `files` の `root` を一致させてください。Python は OS の利用者権限で動き、[Shiki のファイル権限](../files/) の外にあるファイルにもアクセスできます。信頼できる実行環境、スクリプト、ファイルだけを指定してください。

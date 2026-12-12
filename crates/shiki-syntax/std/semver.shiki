@@ -84,6 +84,14 @@ pub fn parse(raw: String) -> Result[Version, String] {
   Version.try_from(major, minor, patch, pre, build)
 }
 
+// Only identifiers made of digits compare numerically ("-1" is alphanumeric).
+fn numeric_ident(s: String) -> Option[Int] {
+  for c in s.chars().collect() {
+    if !(c >= '0' && c <= '9') { return None }
+  }
+  s.to_int()
+}
+
 fn compare_pre(a: Option[String], b: Option[String]) -> Int {
   match (a, b) {
     (None, None) => 0,
@@ -97,7 +105,7 @@ fn compare_pre(a: Option[String], b: Option[String]) -> Int {
         let ia = pa[i]
         let ib = pb[i]
         if ia != ib {
-          match (ia.to_int(), ib.to_int()) {
+          match (numeric_ident(ia), numeric_ident(ib)) {
             (Some(na), Some(nb)) => return if na < nb { -1 } else { 1 },
             (Some(_), None) => return -1,
             (None, Some(_)) => return 1,
@@ -136,15 +144,15 @@ impl Version {
   }
 
   pub fn bump_major(self: Self) -> Result[Self, String] {
-    Self.try_from(self.major + 1, 0, 0, None, None)
+    Version.try_from(self.major + 1, 0, 0, None, None)
   }
 
   pub fn bump_minor(self: Self) -> Result[Self, String] {
-    Self.try_from(self.major, self.minor + 1, 0, None, None)
+    Version.try_from(self.major, self.minor + 1, 0, None, None)
   }
 
   pub fn bump_patch(self: Self) -> Result[Self, String] {
-    Self.try_from(self.major, self.minor, self.patch + 1, None, None)
+    Version.try_from(self.major, self.minor, self.patch + 1, None, None)
   }
 
   pub fn satisfies(self: Self, req: Requirement) -> Bool {
@@ -209,9 +217,17 @@ fn matches_comparator(v: Version, c: Comparator) -> Bool {
   }
 }
 
+// A prerelease only matches when some comparator names the same
+// MAJOR.MINOR.PATCH with a prerelease, as in Cargo and npm: ^1.2.3 does not
+// pick up 1.3.0-alpha.
 pub fn matches_req(v: Version, req: Requirement) -> Bool {
+  let mut allowed = !v.is_prerelease()
   for comp in req.comparators {
     if !matches_comparator(v, comp) { return false }
+    let c = comp.version
+    if c.pre.is_some() && c.major == v.major && c.minor == v.minor && c.patch == v.patch {
+      allowed = true
+    }
   }
-  true
+  allowed
 }

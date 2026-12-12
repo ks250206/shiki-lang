@@ -1,0 +1,282 @@
+module std.cache
+
+import std.hash
+
+// Pure deterministic TTL + LRU cache (with explicit timestamp `now_ms`),
+// plus RFC 9111 Cache-Control parsing and ETag generation/matching helpers.
+
+pub struct CacheEntry[V] {
+  pub key: String,
+  pub value: V,
+  pub expires_at_ms: Int,
+}
+
+fn has_unique_keys[V](entries: Array[CacheEntry[V]]) -> Bool {
+  let mut seen: Set[String] = Set.new()
+  for e in entries {
+    if seen.contains(e.key) { return false }
+    seen = seen.insert(e.key)
+  }
+  true
+}
+
+pub struct TtlCache[V] {
+  entries: Array[CacheEntry[V]],
+  max_entries: Int,
+  invariant max_entries >= 1 && max_entries <= 65536 && entries.len() <= max_entries && has_unique_keys(entries)
+}
+
+pub fn ttl_cache[V](capacity: Int) -> Result[TtlCache[V], String] {
+  if capacity < 1 || capacity > 65536 {
+    return Err("ttl_cache capacity must be in 1..=65536")
+  }
+  TtlCache.try_from[V]([], capacity)
+}
+
+impl[V] TtlCache[V] {
+  pub fn len(self: Self) -> Int { self.entries.len() }
+  pub fn is_empty(self: Self) -> Bool { self.entries.is_empty() }
+  pub fn capacity(self: Self) -> Int { self.max_entries }
+
+  pub fn prune(self: Self, now_ms: Int) -> Self {
+    let mut kept: Array[CacheEntry[V]] = []
+    for e in self.entries {
+      if e.expires_at_ms > now_ms {
+        kept = kept.push(e)
+      }
+    }
+    TtlCache.try_from[V](kept, self.max_entries).unwrap()
+  }
+
+  pub fn put(self: Self, key: String, value: V, ttl_ms: Int, now_ms: Int) -> Result[Self, String] {
+    if now_ms < 0 { return Err("now_ms must be non-negative") }
+    if ttl_ms <= 0 { return Err("ttl_ms must be positive") }
+    let max_i64 = 9223372036854775807
+    if ttl_ms > max_i64 - now_ms {
+      return Err("cache expiration timestamp overflow")
+    }
+    let expires_at = now_ms + ttl_ms
+    let mut kept: Array[CacheEntry[V]] = []
+    for e in self.entries {
+      if e.key != key && e.expires_at_ms > now_ms {
+        kept = kept.push(e)
+      }
+    }
+    if kept.len() >= self.max_entries {
+      kept = kept.slice(1, kept.len()).unwrap_or([])
+    }
+    kept = kept.push(CacheEntry { key: key, value: value, expires_at_ms: expires_at })
+    TtlCache.try_from[V](kept, self.max_entries)
+  }
+
+  pub fn peek(self: Self, key: String, now_ms: Int) -> Option[V] {
+    for e in self.entries {
+      if e.key == key {
+        if e.expires_at_ms > now_ms { return Some(e.value) }
+        return None
+      }
+    }
+    None
+  }
+
+  pub fn get(self: Self, key: String, now_ms: Int) -> (Option[V], Self) {
+    let mut found: Option[CacheEntry[V]] = None
+    let mut rest: Array[CacheEntry[V]] = []
+    for e in self.entries {
+      if e.key == key {
+        if e.expires_at_ms > now_ms {
+          found = Some(e)
+        }
+      } else if e.expires_at_ms > now_ms {
+        rest = rest.push(e)
+      }
+    }
+    match found {
+      Some(hit) => {
+        let updated = rest.push(hit)
+        (Some(hit.value), TtlCache.try_from[V](updated, self.max_entries).unwrap())
+      }
+      None => (None, TtlCache.try_from[V](rest, self.max_entries).unwrap()),
+    }
+  }
+
+  pub fn remove(self: Self, key: String) -> Self {
+    let mut kept: Array[CacheEntry[V]] = []
+    for e in self.entries {
+      if e.key != key { kept = kept.push(e) }
+    }
+    TtlCache.try_from[V](kept, self.max_entries).unwrap()
+  }
+
+  pub fn keys(self: Self, now_ms: Int) -> Array[String] {
+    let mut out: Array[String] = []
+    for e in self.entries {
+      if e.expires_at_ms > now_ms { out = out.push(e.key) }
+    }
+    out
+  }
+}
+
+// --- HTTP Cache-Control (RFC 9111) and ETag helpers ---
+
+pub struct CacheControl {
+  pub is_public: Bool,
+  pub is_private: Bool,
+  pub no_cache: Bool,
+  pub no_store: Bool,
+  pub must_revalidate: Bool,
+  pub immutable: Bool,
+  pub max_age: Option[Int],
+  pub s_maxage: Option[Int],
+}
+
+fn split_header_list(header: String) -> Result[Array[String], String] {
+  let cs = header.chars().collect()
+  let mut parts: Array[String] = []
+  let mut cur = ""
+  let mut in_quotes = false
+  let mut i = 0
+  while i < cs.len() {
+    let c = cs[i]
+    if in_quotes {
+      if c == '\\' {
+        if i + 1 >= cs.len() { return Err("unterminated escape in header value") }
+        cur = cur + c.to_string() + cs[i + 1].to_string()
+        i += 2
+        continue
+      }
+      if c == '"' { in_quotes = false }
+      cur = cur + c.to_string()
+    } else {
+      if c == '"' {
+        in_quotes = true
+        cur = cur + c.to_string()
+      } else if c == ',' {
+        parts = parts.push(cur)
+        cur = ""
+      } else {
+        cur = cur + c.to_string()
+      }
+    }
+    i += 1
+  }
+  if in_quotes { return Err("unterminated quoted string in header") }
+  Ok(parts.push(cur))
+}
+
+// RFC 9111 §1.2.2 delta-seconds: all-digit strings larger than 2^31 saturate to 2^31.
+fn parse_delta_seconds(raw: String, name: String) -> Result[Int, String] {
+  let s = raw.trim().replace("\"", "")
+  if s.is_empty() { return Err("invalid " + name + " directive") }
+  for c in s.chars().collect() {
+    if !(c >= '0' && c <= '9') { return Err("invalid " + name + " directive") }
+  }
+  let cap = 2147483648
+  match s.to_int() {
+    Some(n) => Ok(if n > cap { cap } else { n }),
+    None => Ok(cap),
+  }
+}
+
+pub fn parse_cache_control(header: String) -> Result[CacheControl, String] {
+  let mut is_public = false
+  let mut is_private = false
+  let mut no_cache = false
+  let mut no_store = false
+  let mut must_revalidate = false
+  let mut immutable = false
+  let mut max_age: Option[Int] = None
+  let mut s_maxage: Option[Int] = None
+
+  for raw in split_header_list(header)? {
+    let seg = raw.trim()
+    if seg.is_empty() { continue }
+    match seg.find("=") {
+      None => {
+        let d = seg.to_lower()
+        if d == "public" { is_public = true }
+        else if d == "private" { is_private = true }
+        else if d == "no-cache" { no_cache = true }
+        else if d == "no-store" { no_store = true }
+        else if d == "must-revalidate" { must_revalidate = true }
+        else if d == "immutable" { immutable = true }
+      }
+      Some(eq) => {
+        let d = seg.substring(0, eq).unwrap_or("").trim().to_lower()
+        let v = seg.substring(eq + 1, seg.len()).unwrap_or("").trim()
+        if d == "no-cache" {
+          no_cache = true
+        } else if d == "private" {
+          is_private = true
+        } else if d == "max-age" {
+          max_age = Some(parse_delta_seconds(v, "max-age")?)
+        } else if d == "s-maxage" {
+          s_maxage = Some(parse_delta_seconds(v, "s-maxage")?)
+        }
+      }
+    }
+  }
+  Ok(CacheControl {
+    is_public: is_public,
+    is_private: is_private,
+    no_cache: no_cache,
+    no_store: no_store,
+    must_revalidate: must_revalidate,
+    immutable: immutable,
+    max_age: max_age,
+    s_maxage: s_maxage,
+  })
+}
+
+impl CacheControl {
+  pub fn to_string(self: Self) -> String {
+    let mut parts: Array[String] = []
+    if self.is_public { parts = parts.push("public") }
+    if self.is_private { parts = parts.push("private") }
+    if self.no_cache { parts = parts.push("no-cache") }
+    if self.no_store { parts = parts.push("no-store") }
+    if self.must_revalidate { parts = parts.push("must-revalidate") }
+    if self.immutable { parts = parts.push("immutable") }
+    match self.max_age { Some(n) => { parts = parts.push("max-age=" + n.to_string()) }, None => () }
+    match self.s_maxage { Some(n) => { parts = parts.push("s-maxage=" + n.to_string()) }, None => () }
+    parts.join(", ")
+  }
+
+  pub fn is_cacheable(self: Self) -> Bool {
+    !self.no_store
+  }
+
+  pub fn is_shared_cacheable(self: Self) -> Bool {
+    !self.no_store && !self.is_private
+  }
+}
+
+pub fn etag(body: String, weak: Bool) -> Result[String, String] {
+  let digest = hash.sha256_text(body)?
+  let short = digest.substring(0, 32).unwrap_or(digest)
+  if weak { Ok("W/\"" + short + "\"") } else { Ok("\"" + short + "\"") }
+}
+
+fn strip_weak(tag: String) -> String {
+  let t = tag.trim()
+  if t.starts_with("W/") { return t.substring(2, t.len()).unwrap_or("") }
+  t
+}
+
+// Weak ETag comparison for HTTP If-None-Match headers (quote-aware comma list or "*").
+pub fn etag_matches(if_none_match: String, current_etag: String) -> Bool {
+  let raw = if_none_match.trim()
+  let target = strip_weak(current_etag)
+  if raw.is_empty() || target.is_empty() { return false }
+  if raw == "*" { return true }
+  match split_header_list(raw) {
+    Ok(parts) => {
+      for part in parts {
+        let candidate = strip_weak(part)
+        if !candidate.is_empty() && candidate == target { return true }
+      }
+      false
+    }
+    Err(_) => false,
+  }
+}

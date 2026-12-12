@@ -1,7 +1,5 @@
 module std.url
 
-import std.path as path_util
-
 pub struct Url {
   pub scheme: String,
   pub host: String,
@@ -158,12 +156,41 @@ pub fn with_query(u: Url, fields: Array[(String, String)]) -> Result[Url, String
   })
 }
 
+// A URL can contain empty segments, and a final slash affects how the
+// next reference resolves. Preserve both while removing literal dot segments.
+fn resolve_path(base: String, reference: String) -> String {
+  let mut segments: Array[String] = []
+  if !reference.starts_with("/") {
+    let parts = base.split("/")
+    if parts.len() > 1 {
+      segments = parts.slice(1, parts.len() - 1).unwrap()
+    }
+  }
+  let parts = reference.split("/")
+  let first = if reference.starts_with("/") { 1 } else { 0 }
+  for i in first..<parts.len() {
+    let part = parts[i]
+    if part == ".." || part == "." {
+      if part == ".." && !segments.is_empty() {
+        segments = segments.slice(0, segments.len() - 1).unwrap()
+      }
+      if i == parts.len() - 1 { segments = segments.push("") }
+    } else {
+      segments = segments.push(part)
+    }
+  }
+  "/" + segments.join("/")
+}
+
 pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
-  if relative.contains("://") {
-    return parse(relative)
+  if relative.byte_len() > 8192 { return Err("URL too large") }
+  if relative.starts_with("//") { return parse(base.scheme + ":" + relative) }
+  if let Some(sep) = relative.find("://") {
+    if valid_scheme(relative.substring(0, sep).unwrap()) { return parse(relative) }
   }
   if relative.is_empty() {
-    return Ok(base)
+    return Ok(Url { scheme: base.scheme, host: base.host, port: base.port,
+      path: base.path, query: base.query, fragment: None })
   }
   if relative.starts_with("#") {
     return Ok(Url {
@@ -194,17 +221,8 @@ pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
   }
   let next_path = if rest.is_empty() {
     base.path
-  } else if rest.starts_with("/") {
-    path_util.normalize(rest)
   } else {
-    let dir = match base.path.ends_with("/") {
-      true => base.path,
-      false => match path_util.parent(base.path) {
-        Some(p) => if p.is_empty() { "/" } else { p },
-        None => "/",
-      },
-    }
-    path_util.normalize(path_util.join(dir, rest))
+    resolve_path(base.path, rest)
   }
   Ok(Url {
     scheme: base.scheme,
@@ -214,4 +232,12 @@ pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
     query: query,
     fragment: fragment,
   })
+}
+
+impl Url {
+  pub fn origin(self: Self) -> String { origin(self) }
+  pub fn to_string(self: Self) -> String { format(self) }
+  pub fn query_params(self: Self) -> Result[Array[(String, String)], String] { query_params(self) }
+  pub fn with_query(self: Self, fields: Array[(String, String)]) -> Result[Self, String] { with_query(self, fields) }
+  pub fn resolve(self: Self, relative: String) -> Result[Self, String] { resolve(self, relative) }
 }

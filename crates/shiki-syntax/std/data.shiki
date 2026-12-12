@@ -576,3 +576,71 @@ pub fn mean(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g,
 pub fn group_mean(df: DataFrame, key: String, measure: String) -> Result[DataFrame, String] {
   mean(group_by(df, key)?, measure)
 }
+
+// Named CSV parsing options (ADR 0067). `decimal` must be '.' or ',' and differ from `delimiter`.
+pub struct CsvOptions {
+  pub delimiter: Char,
+  pub decimal: Char,
+}
+
+pub fn default_csv_options() -> CsvOptions {
+  CsvOptions { delimiter: ',', decimal: '.' }
+}
+
+pub fn read_csv_options(text: String, opts: CsvOptions) -> Result[DataFrame, String] {
+  if (opts.decimal != '.' && opts.decimal != ',') || opts.delimiter == opts.decimal {
+    return Err("invalid CSV delimiter or decimal separator")
+  }
+  read_csv_with(text, opts.delimiter, opts.decimal)
+}
+
+impl[T] Series[T] {
+  pub fn len(self: Self) -> Int { self.values.len() }
+  pub fn is_empty(self: Self) -> Bool { self.values.is_empty() }
+
+  pub fn null_count(self: Self) -> Int {
+    let mut n = 0
+    for v in self.values {
+      if v.is_none() { n += 1 }
+    }
+    n
+  }
+}
+
+impl DataFrame {
+  pub fn row_count(self: Self) -> Int { self.rows }
+  pub fn col_count(self: Self) -> Int { self.schema.len() }
+
+  pub fn column_names(self: Self) -> Array[String] {
+    let mut names: Array[String] = []
+    for f in self.schema { names = names.push(f.name) }
+    names
+  }
+
+  pub fn validate(self: Self, schema: Array[Field]) -> Result[Self, String] { validate(self, schema) }
+  pub fn column(self: Self, name: String) -> Result[Column, String] { column(self, name) }
+  pub fn strings(self: Self, name: String) -> Result[Series[String], String] { strings(self, name) }
+  pub fn floats(self: Self, name: String) -> Result[Series[F64], String] { floats(self, name) }
+  pub fn ints(self: Self, name: String) -> Result[Series[Int], String] { ints(self, name) }
+  pub fn bools(self: Self, name: String) -> Result[Series[Bool], String] { bools(self, name) }
+  pub fn select(self: Self, names: Array[String]) -> Result[Self, String] { select(self, names) }
+  pub fn filter(self: Self, mask: Array[Bool]) -> Result[Self, String] { filter(self, mask) }
+  pub fn inner_join(self: Self, right: Self, key: String) -> Result[Self, String] { inner_join(self, right, key) }
+  pub fn left_join(self: Self, right: Self, key: String) -> Result[Self, String] { left_join(self, right, key) }
+  pub fn row(self: Self, index: Int) -> Result[Array[Cell], String] { row(self, index) }
+  pub fn head(self: Self, n: Int) -> Result[Self, String] { head(self, n) }
+  pub fn sort_by(self: Self, name: String, descending: Bool) -> Result[Self, String] { sort_by(self, name, descending) }
+  pub fn with_column(self: Self, c: Column) -> Result[Self, String] { with_column(self, c) }
+  pub fn drop(self: Self, name: String) -> Result[Self, String] { drop(self, name) }
+  pub fn rename(self: Self, name: String, replacement: String) -> Result[Self, String] { rename(self, name, replacement) }
+  pub fn group_by(self: Self, key: String) -> Result[Groups, String] { group_by(self, key) }
+  pub fn to_json(self: Self) -> Result[String, String] { to_json(self) }
+}
+
+impl Groups {
+  pub fn sum(self: Self, name: String) -> Result[DataFrame, String] { sum(self, name) }
+  pub fn count(self: Self, name: String) -> Result[DataFrame, String] { count(self, name) }
+  pub fn min(self: Self, name: String) -> Result[DataFrame, String] { min(self, name) }
+  pub fn max(self: Self, name: String) -> Result[DataFrame, String] { max(self, name) }
+  pub fn mean(self: Self, name: String) -> Result[DataFrame, String] { mean(self, name) }
+}

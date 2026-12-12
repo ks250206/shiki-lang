@@ -4,7 +4,7 @@
 use super::*;
 use shiki_interpreter::Ty;
 use shiki_syntax::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
     if let Some(op) = program.operations.first() {
@@ -53,6 +53,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             .map(|f| f.name.span.file == 0)
             .collect(),
         pending: Vec::new(),
+        used_methods: HashSet::new(),
         methods,
         variants,
         locals: HashMap::new(),
@@ -77,14 +78,30 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             bindings::export(&mut lower.module, checked, f, &id, name)?;
         }
     }
-    for imp in &program.impls {
-        for f in &imp.methods {
-            let id = lower.methods[&(imp.target.text.as_str(), f.name.text.as_str())].clone();
-            lower.function(f, &id)?;
+    // Methods in imported modules follow the same rule: an `impl` there may
+    // also wrap host operations this target cannot run, so lower a method only
+    // once emitted code calls it. Methods of the program itself are lowered.
+    let mut lowered = HashSet::new();
+    loop {
+        let mut progressed = false;
+        for imp in &program.impls {
+            for f in &imp.methods {
+                let id = lower.methods[&(imp.target.text.as_str(), f.name.text.as_str())].clone();
+                if (f.name.span.file == 0 || lower.used_methods.contains(&id))
+                    && lowered.insert(id.clone())
+                {
+                    lower.function(f, &id)?;
+                    progressed = true;
+                }
+            }
         }
-    }
-    while let Some(i) = lower.pending.pop() {
-        lower.function(&program.functions[i], &format!("f{i}"))?;
+        while let Some(i) = lower.pending.pop() {
+            lower.function(&program.functions[i], &format!("f{i}"))?;
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
     }
     // Append the dependency-free CPU implementation only for callers of
     // the local model primitives, after all source-mapped statements.
@@ -106,6 +123,8 @@ struct Lower<'a> {
     functions: HashMap<&'a str, usize>,
     needed: Vec<bool>,
     pending: Vec<usize>,
+    /// Method IDs referenced by emitted code (see the lowering loop).
+    used_methods: HashSet<String>,
     methods: HashMap<(&'a str, &'a str), String>,
     variants: BTreeMap<&'a str, &'a str>,
     locals: HashMap<String, String>,
@@ -387,6 +406,7 @@ impl Lower<'_> {
         if let Some(Ty::Named(owner, _)) = ty
             && let Some(id) = self.methods.get(&(owner.as_str(), op))
         {
+            self.used_methods.insert(id.clone());
             return Ok(format!("{id}($ctx, {v}, {args})"));
         }
         // Calls through trait bounds retain the runtime owner. Build the
@@ -395,6 +415,7 @@ impl Lower<'_> {
             let mut cases = BTreeMap::new();
             for (&(owner, method), id) in &self.methods {
                 if method == op {
+                    self.used_methods.insert(id.clone());
                     // Record type names and enum constructor names are in
                     // different namespaces and can have the same spelling.
                     cases.insert(format!("record:{owner}"), id);
