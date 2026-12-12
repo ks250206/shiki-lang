@@ -204,6 +204,19 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --features gpu
 
+  transports:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked --features http3,webrtc --test http3 --test webrtc
+      - run: cargo test --locked -p shiki-interpreter --features http3,webrtc --lib host::
+
   gpu:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
@@ -322,7 +335,7 @@ jobs:
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [rust, release, core, guide, gpu, gpu-check, interop]
+    needs: [rust, release, core, guide, gpu, gpu-check, interop, transports]
     runs-on: ubuntu-latest
     permissions:
       pages: write
