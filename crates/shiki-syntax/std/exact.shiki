@@ -90,6 +90,63 @@ impl Rational {
   pub fn to_decimal(self: Self, scale: Int, rounding: Rounding) -> Result[Decimal, String] {
     Ok(Decimal { canonical: Rational.to_decimal(self.canonical, scale, mode(rounding))? })
   }
+
+  pub fn to_bigfloat(self: Self, bits: Int, rounding: Rounding) -> Result[BigFloat, String] {
+    let value = Rational.to_bigfloat(self.canonical, bits, mode(rounding))?
+    Ok(BigFloat { canonical: value, bits: bits })
+  }
+}
+
+pub struct BigFloat {
+  canonical: String,
+  bits: Int,
+}
+
+pub fn bigfloat(text: String, bits: Int, rounding: Rounding) -> Result[BigFloat, String] {
+  let value = BigFloat.parse(text, bits, mode(rounding))?
+  Ok(BigFloat { canonical: value, bits: bits })
+}
+
+impl BigFloat {
+  pub fn format(self: Self) -> String {
+    self.canonical
+  }
+
+  pub fn precision(self: Self) -> Int {
+    self.bits
+  }
+
+  pub fn compare(self: Self, other: Self) -> Result[Int, String] {
+    BigFloat.compare(self.canonical, other.canonical)
+  }
+
+  pub fn round(self: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
+    bigfloat(self.canonical, bits, rounding)
+  }
+
+  pub fn add(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
+    let value = BigFloat.add(self.canonical, other.canonical, bits, mode(rounding))?
+    Ok(Self { canonical: value, bits: bits })
+  }
+
+  pub fn sub(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
+    let value = BigFloat.sub(self.canonical, other.canonical, bits, mode(rounding))?
+    Ok(Self { canonical: value, bits: bits })
+  }
+
+  pub fn mul(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
+    let value = BigFloat.mul(self.canonical, other.canonical, bits, mode(rounding))?
+    Ok(Self { canonical: value, bits: bits })
+  }
+
+  pub fn div(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
+    let value = BigFloat.div(self.canonical, other.canonical, bits, mode(rounding))?
+    Ok(Self { canonical: value, bits: bits })
+  }
+
+  pub fn to_decimal(self: Self, scale: Int, rounding: Rounding) -> Result[Decimal, String] {
+    Ok(Decimal { canonical: BigFloat.to_decimal(self.canonical, scale, mode(rounding))? })
+  }
 }
 
 pub struct Decimal {

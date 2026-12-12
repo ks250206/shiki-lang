@@ -57,6 +57,10 @@ fn run() -> Result[String, String] {
   let id = uuid.v7(0, [0,0,0,0,0,0,0,0,0,0])?
   let bounds = exact.interval(0.1, 0.1)?.add(exact.interval(0.2, 0.2)?)?
   assert bounds.lower() == 0.3 && bounds.upper() == 0.30000000000000004
+  let seventh = exact.rational("1/7")?.to_bigfloat(128, exact.HalfEven)?
+  let seven = exact.bigfloat("7", 3, exact.Ceil)?
+  assert seventh.mul(seven, 128, exact.HalfEven)?.format() == "1"
+  assert seventh.to_decimal(30, exact.HalfEven)?.format() == "0.142857142857142857142857142857"
   let amount = exact.rational("1/8")?.to_decimal(2, exact.HalfEven)?
   Ok(uuid.format(id) + " " + amount.format() + " " + hash_text)
 }

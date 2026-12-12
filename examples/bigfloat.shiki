@@ -1,0 +1,13 @@
+import std.exact as e
+
+fn residual(bits: Int) -> Result[String, String] {
+  let large = e.bigfloat("1e20", bits, e.HalfEven)?
+  let one = e.bigfloat("1", bits, e.HalfEven)?
+  let sum = large.add(one, bits, e.HalfEven)?
+  Ok(sum.sub(large, bits, e.HalfEven)?.format())
+}
+
+fn main() effects { Console } {
+  println(residual(53))
+  println(residual(128))
+}

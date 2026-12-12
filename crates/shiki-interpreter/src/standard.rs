@@ -34,7 +34,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Safetensors" => "safetensors",
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Regex" => "pattern",
-        "BigInt" | "Rational" | "Decimal" | "Interval" => "exact",
+        "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => "exact",
         _ => return None,
     })
 }
@@ -58,9 +58,17 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "BigInt.add" | "BigInt.sub" | "BigInt.mul" | "BigInt.div" | "BigInt.rem"
         | "Rational.add" | "Rational.sub" | "Rational.mul" | "Rational.div" | "Decimal.add"
         | "Decimal.sub" | "Decimal.mul" => (vec![Str, Str], Str),
-        "BigInt.compare" | "Rational.compare" | "Decimal.compare" => (vec![Str, Str], Int),
-        "Decimal.round" | "Rational.to_decimal" => (vec![Str, Int, Str], Str),
-        "Decimal.div" => (vec![Str, Str, Int, Str], Str),
+        "BigInt.compare" | "Rational.compare" | "Decimal.compare" | "BigFloat.compare" => {
+            (vec![Str, Str], Int)
+        }
+        "Decimal.round"
+        | "Rational.to_decimal"
+        | "Rational.to_bigfloat"
+        | "BigFloat.parse"
+        | "BigFloat.to_decimal" => (vec![Str, Int, Str], Str),
+        "Decimal.div" | "BigFloat.add" | "BigFloat.sub" | "BigFloat.mul" | "BigFloat.div" => {
+            (vec![Str, Str, Int, Str], Str)
+        }
         "Interval.new" => (vec![F64, F64], interval()),
         "Interval.add" | "Interval.sub" | "Interval.mul" | "Interval.div" => {
             (vec![F64, F64, F64, F64], interval())

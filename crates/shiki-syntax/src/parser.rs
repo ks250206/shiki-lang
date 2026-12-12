@@ -1792,6 +1792,7 @@ impl<'a> Parser<'a> {
                         | "Regex"
                         | "Safetensors"
                         | "BigInt"
+                        | "BigFloat"
                         | "Decimal"
                         | "Rational"
                         | "Interval"
