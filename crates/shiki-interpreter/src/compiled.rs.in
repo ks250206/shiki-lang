@@ -40,12 +40,7 @@ fn field(v: V, k: &str) -> V {
     v.field(k)
 }
 fn update(v: &mut V, i: i64, x: V, s: Span) {
-    must(v.at(i, s));
-    let V::Array(xs, depth) = v else {
-        unreachable!()
-    };
-    Arc::make_mut(xs)[i as usize] = x;
-    *depth = must(V::depth(xs.iter(), s));
+    must(v.replace_item(i, x, s));
 }
 fn variant(v: &V, n: &str) -> bool {
     matches!(v,V::Variant(t,_,_) if t==n)

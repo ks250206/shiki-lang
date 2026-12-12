@@ -197,6 +197,7 @@ const RUSTC_FLAGS: [&str; 4] = [
 fn compile_program(
     code: &str,
     features: &[&str],
+    optimization: &str,
     dir: &Path,
     target: &str,
     suffix: &str,
@@ -207,7 +208,10 @@ fn compile_program(
     let triple = if target == "wasm" { WASI } else { HOST };
     let mut compiler = if features.is_empty() {
         let mut rustc = Command::new("rustc");
-        rustc.args(RUSTC_FLAGS).args(["--target", triple]);
+        rustc
+            .args(RUSTC_FLAGS)
+            .arg(optimization)
+            .args(["--target", triple]);
         rustc.arg(&source).arg("-o").arg(&binary);
         if target == "mir" {
             rustc.arg("--emit=mir");
@@ -282,7 +286,16 @@ pub fn compile(
             ));
         }
     };
-    let code = checked.lower()?;
+    let (code, optimize) = if target == "native" {
+        checked.lower_native()?
+    } else {
+        (checked.lower()?, false)
+    };
+    let optimization = if optimize {
+        "-Copt-level=2"
+    } else {
+        "-Copt-level=0"
+    };
     let features = checked.runtime_features();
     let path = output.map_or_else(|| input.with_extension(suffix), Into::into);
     if !run
@@ -294,7 +307,7 @@ pub fn compile(
     }
     // Never bypass an offline Cargo build, WASI validation, or a fresh run.
     let cache = if !run && target == "native" && features.is_empty() {
-        native_cache::Record::new(&code)
+        native_cache::Record::new(&code, optimization)
     } else {
         None
     };
@@ -307,7 +320,7 @@ pub fn compile(
         return Ok(());
     }
     let dir = tempfile::tempdir().map_err(io)?;
-    let binary = compile_program(&code, &features, dir.path(), target, suffix)?;
+    let binary = compile_program(&code, &features, optimization, dir.path(), target, suffix)?;
     if run || target == "wasm" {
         let mut runner = if target == "wasm" {
             let mut node = Command::new("node");

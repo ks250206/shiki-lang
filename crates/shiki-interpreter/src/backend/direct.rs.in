@@ -1,0 +1,28 @@
+#![allow(unused,unused_parens)]
+use std::{fmt::Display, io::Write, rc::Rc};
+
+#[cold]
+fn trap(at:&str, code:&str, message:impl Display)->! {
+    eprintln!("{at}: error[{code}]: {message}");
+    std::process::exit(1)
+}
+fn enter(depth:usize, at:&str) {
+    if depth >= 512 {
+        trap(at,"SHK-R005","call depth limit exceeded")
+    }
+}
+fn integer(value:Option<i64>, at:&str)->i64 {
+    value.unwrap_or_else(|| trap(at,"SHK-R001","integer overflow"))
+}
+fn emit(value:impl Display, newline:bool, at:&str) {
+    if let Err(e)=write!(std::io::stdout().lock(),"{}{}",value,if newline {"\n"} else {""}) {
+        trap(at,"SHK-R006",e)
+    }
+}
+fn offset(i:i64,len:usize,at:&str)->usize {
+    usize::try_from(i).ok().filter(|&j|j<len).unwrap_or_else(||
+        trap(at,"SHK-R007",format_args!("index {i} out of bounds for length {len}")))
+}
+fn read<T:Copy>(xs:Rc<Vec<T>>,i:i64,at:&str)->T {
+    xs[offset(i,xs.len(),at)]
+}

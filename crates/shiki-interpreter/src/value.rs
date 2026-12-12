@@ -245,6 +245,25 @@ impl Value {
         Ok(depth)
     }
 
+    /// The index can become invalid if the RHS replaces the array. When both
+    /// the old array and the inserted item are flat, its depth is still one.
+    pub fn replace_item(&mut self, i: i64, item: Value, span: Span) -> Fallible<()> {
+        self.at(i, span)?;
+        let Self::Array(xs, depth) = self else {
+            unreachable!("checked array")
+        };
+        let flat = *depth == 1
+            && matches!(
+                item,
+                Self::Lit(_) | Self::Tracked(..) | Self::Data(_) | Self::NamedFn(_)
+            );
+        Arc::make_mut(xs)[i as usize] = item;
+        if !flat {
+            *depth = Self::depth(xs.iter(), span)?;
+        }
+        Ok(())
+    }
+
     pub fn array(items: Vec<Value>, span: Span) -> Fallible<Self> {
         let depth = Self::depth(items.iter(), span)?;
         Ok(Self::Array(items.into(), depth))
