@@ -9,3 +9,6 @@ publish.workspace = true
 unicode-ident = "1"
 unicode-normalization = "0.1"
 stacker.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

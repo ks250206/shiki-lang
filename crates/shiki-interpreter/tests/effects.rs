@@ -274,3 +274,47 @@ fn closed_rows_preserve_storage_and_allow_pure_callbacks_at_calls() {
         "SHK-E001",
     );
 }
+
+#[test]
+fn each_effect_is_required_at_the_operation_and_through_an_async_wrapper() {
+    // Each positive example is checked without executing any host operations.
+    // Removing just one effect from either caller must fail at check time.
+    let cases = [
+        ("Async", "await Channel.new(1)", ""),
+        ("Console", "println(1)", ""),
+        ("Clock", "await Clock.now_millis()", ""),
+        ("Network", r#"await Http.get("127.0.0.1:8080", "/")"#, ""),
+        ("FileSystem", r#"await Fs.read_text("input")"#, ""),
+        ("Environment", r#"await Env.get("MODE")"#, ""),
+        ("Random", "await Uuid.v4()", ""),
+        ("Process", r#"await Process.run("/bin/echo", ["ok"])"#, ""),
+        ("Database", r#"await Sql.query_int("SELECT 1", [])"#, ""),
+        ("Unsafe", "await C.abs(1)", ""),
+        ("LLM", r#"await Ai.generate_int("question")"#, ", Network"),
+        ("Network", r#"await Ai.generate_int("question")"#, ", LLM"),
+    ];
+    for effect in shiki_syntax::EFFECTS {
+        assert!(cases.iter().any(|(name, ..)| name == effect), "{effect}");
+    }
+    for (name, op, extra) in cases {
+        let (full, missing) = if name == "Async" {
+            ("effects { Async }".to_string(), String::new())
+        } else {
+            (
+                format!("effects {{ Async, {name}{extra} }}"),
+                format!("effects {{ Async{extra} }}"),
+            )
+        };
+        let source = |inner: &str, outer: &str| {
+            format!(
+                "async fn work() {inner} {{ let _ = {op} }}
+             async fn main() {outer} {{ let _ = await Task.timeout(20, work()) }}"
+            )
+        };
+        let valid = source(&full, &full);
+        let program = parse(&valid).unwrap_or_else(|e| panic!("{valid}: {e:?}"));
+        check(&program).unwrap_or_else(|e| panic!("{valid}: {e:?}"));
+        reject(&source(&missing, &full), "SHK-E001");
+        reject(&source(&full, &missing), "SHK-E001");
+    }
+}

@@ -1,0 +1,45 @@
+// The parser supplies the public API. Keep navigation and usage notes here.
+import { execFileSync } from 'node:child_process'
+import edition from '../../specification/edition-2026.json' with {type:'json'}
+
+const descriptions = {
+  ai: ['gpu-inference', '語彙を使った分割、注意機構、量子化モデルとテキスト生成。'],
+  bytes: ['standard', 'UTF-8、16 進数、Base64 とバイト列の相互変換。各バイトは 0〜255 の Int です。'],
+  columnar: ['data-science', 'Arrow と Parquet の読み書き。CLI で Python と PyArrow を起動する許可が必要です。'],
+  data: ['data-science', '欠損値を含む列と表の作成、選択、結合、グループ集計と JSON 変換。'],
+  env: ['standard', '環境変数の読み取り。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],
+  exact: ['standard', '多倍長整数、有理数、十進数、高精度浮動小数点数と区間演算。丸め方は Rounding で選びます。'],
+  hash: ['standard', 'SHA-256 と SHA-512。ダイジェストを小文字の 16 進文字列で返します。'],
+  hdf5: ['timeseries', 'HDF5 で等間隔の信号を保存・復元。CLI で Python と h5py を起動する許可が必要です。'],
+  i18n: ['localization', 'ロケールの選択、複数形を含む翻訳、数値・通貨・日時の地域別表示。'],
+  image: ['images', 'RGB 画像の切り抜き、拡大縮小、畳み込み、PNG と JPEG への変換。'],
+  ml: ['classification', '訓練と評価の分割、標準化、回帰、ロジスティック回帰と多クラス分類。'],
+  nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD と Adam。uniform はシードから再現できる擬似乱数です。'],
+  numeric: ['numerics', '補間、シンプソン積分、常微分方程式、最小化と CSR 形式の疎行列積。'],
+  numpy: ['data-science', '多次元配列、形状変更、転置、スライスとブロードキャスト。添字は 0 から始まります。'],
+  plot: ['plot', '折れ線、散布図、棒グラフとヒストグラム。グラフをパネルにまとめ、SVG を生成します。'],
+  regex: ['standard', '正規表現の検索と置換。find は一致しないときに Ok(None) を返します。'],
+  safetensors: ['data-science', '名前で重みを読み込みます。load_as は指定した要素型と形状も検査します。'],
+  serde: ['formats', 'アプリケーションの型と保存用の型を変換する関数を、形式ごとの読み書きと組み合わせます。'],
+  signal: ['timeseries', '時刻と欠損値を扱う時系列、サンプリング周期、校正、差分と平滑化。'],
+  time: ['daylight', '暦日、時刻と期間を扱います。地域の時刻は夏時間の切り替え時に候補が 0 件や 2 件になることがあります。'],
+  uuid: ['standard', 'UUID と文字列・バイト列の変換。v7 では時刻と 10 バイトの乱数を呼び出し側が渡します。'],
+}
+
+export function catalog() {
+  const modules = JSON.parse(execFileSync('cargo', ['run', '--quiet', '--locked', '-p', 'shiki-syntax', '--example', 'std_reference']))
+  const groups = Object.entries(modules).map(([name, {entries, imports}]) => {
+    const key = name.slice(4)
+    if (!descriptions[key]) throw new Error('Missing guide for ' + name)
+    const [guide, description] = descriptions[key]
+    return {name, guide, description, imports, entries, file:key + '.shiki'}
+  })
+  const receivers = new Map()
+  for (const [name, type] of Object.entries(edition.methods)) {
+    const receiver = name.match(/^\w+/)[0]
+    if (!receivers.has(receiver)) receivers.set(receiver, [])
+    receivers.get(receiver).push({name, signature:name + type.replace(/^fn/, '')})
+  }
+  const methods = Array.from(receivers, ([name, entries]) => ({name, entries}))
+  return {groups, methods}
+}

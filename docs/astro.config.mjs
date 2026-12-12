@@ -28,7 +28,7 @@ export default defineConfig({
         {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/iterator-search', 'next/collections', 'next/modules', 'next/traits', 'guide/type-system', 'next/packages']},
         {label: '他言語との連携', items: ['guide/javascript', 'guide/interop', 'guide/csharp']},
         {label: '配布と性能', items: ['guide/distribution', 'guide/profile']},
-        {label: 'リファレンス', items: ['reference/syntax', 'reference/cli', 'reference/compatibility', 'reference/status', 'reference/roadmap']},
+        {label: 'リファレンス', items: ['reference/std', 'reference/http', 'reference/effects', 'reference/syntax', 'reference/cli', 'reference/compatibility', 'reference/status', 'reference/roadmap']},
       ],
     }),
   ],
