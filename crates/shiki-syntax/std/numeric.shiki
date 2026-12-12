@@ -354,3 +354,307 @@ pub fn gradient(x: Array[F64], y: Array[F64]) -> Result[Array[F64], String] {
   }
   Ok(out)
 }
+
+// Nonlinear least squares for y ≈ model(x, p) (Levenberg–Marquardt).
+// The Jacobian comes from reverse-mode differentiation of the model at each
+// point, so the model may use any differentiable F64 operation.
+pub struct FitOptions {
+  pub lower: Array[F64],
+  pub upper: Array[F64],
+  pub vary: Array[Bool],
+  pub sigma: Array[F64],
+  pub max_iterations: Int,
+  pub tolerance: F64,
+}
+
+pub struct CurveFit {
+  pub params: Array[F64],
+  pub errors: Array[F64],
+  pub covariance: Array[Array[F64]],
+  pub residuals: Array[F64],
+  pub chi_square: F64,
+  pub reduced_chi_square: F64,
+  pub r_squared: F64,
+  pub iterations: Int,
+}
+
+// Unbounded, all parameters free, unit weights.
+pub fn fit_options(count: Int) -> FitOptions {
+  FitOptions {
+    lower: (0..<count).map(fn(i: Int) { -1.0e308 }).collect(),
+    upper: (0..<count).map(fn(i: Int) { 1.0e308 }).collect(),
+    vary: (0..<count).map(fn(i: Int) { true }).collect(),
+    sigma: [],
+    max_iterations: 200,
+    tolerance: 1.0e-10,
+  }
+}
+
+pub fn curve_fit(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], initial: Array[F64]) -> Result[CurveFit, String] {
+  curve_fit_with(model, x, y, initial, fit_options(initial.len()))
+}
+
+// Solve the symmetric system a·z = b by Gaussian elimination with partial
+// pivoting. Returns Err for a singular matrix.
+fn solve_dense(a: Array[Array[F64]], b: Array[F64]) -> Result[Array[F64], String] {
+  let n = b.len()
+  let mut m = a
+  let mut v = b
+  for col in 0..<n {
+    let mut pivot = col
+    for r in (col + 1)..<n {
+      if m[r][col].abs() > m[pivot][col].abs() { pivot = r }
+    }
+    if m[pivot][col] == 0.0 || !m[pivot][col].is_finite() {
+      return Err("singular normal matrix")
+    }
+    if pivot != col {
+      let row = m[col]
+      m[col] = m[pivot]
+      m[pivot] = row
+      let t = v[col]
+      v[col] = v[pivot]
+      v[pivot] = t
+    }
+    for r in (col + 1)..<n {
+      let f = m[r][col] / m[col][col]
+      if f != 0.0 {
+        let mut row = m[r]
+        for c in col..<n { row[c] -= f * m[col][c] }
+        m[r] = row
+        v[r] -= f * v[col]
+      }
+    }
+  }
+  let mut z = v
+  for k in 0..<n {
+    let r = n - 1 - k
+    let mut s = v[r]
+    for c in (r + 1)..<n { s -= m[r][c] * z[c] }
+    z[r] = s / m[r][r]
+  }
+  for value in z {
+    if !value.is_finite() {
+      return Err("singular normal matrix")
+    }
+  }
+  Ok(z)
+}
+
+fn clip(p: Array[F64], options: FitOptions) -> Array[F64] {
+  (0..<p.len()).map(fn(i: Int) { p[i].clamp(options.lower[i], options.upper[i]) }).collect()
+}
+
+fn weighted_ssr(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], w: Array[F64], p: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<x.len() {
+    let r = (y[i] - model(x[i], p)) / w[i]
+    s += r * r
+  }
+  s
+}
+
+// Rows of the weighted Jacobian restricted to the free parameters.
+fn jacobian(model: fn(F64, Array[F64]) -> F64, x: Array[F64], w: Array[F64], p: Array[F64], free: Array[Int]) -> Result[Array[Array[F64]], String] {
+  let mut rows: Array[Array[F64]] = []
+  for i in 0..<x.len() {
+    let xi = x[i]
+    let g = p.grad(fn(q: Array[F64]) { model(xi, q) })?
+    rows = rows.push(free.iter().map(fn(j: Int) { g[j] / w[i] }).collect())
+  }
+  Ok(rows)
+}
+
+fn normal(rows: Array[Array[F64]], x: Array[F64], y: Array[F64], w: Array[F64], model: fn(F64, Array[F64]) -> F64, p: Array[F64]) -> (Array[Array[F64]], Array[F64]) {
+  let k = if rows.is_empty() { 0 } else { rows[0].len() }
+  let mut a = (0..<k).map(fn(i: Int) { (0..<k).map(fn(j: Int) { 0.0 }).collect() }).collect()
+  let mut g = (0..<k).map(fn(i: Int) { 0.0 }).collect()
+  for i in 0..<rows.len() {
+    let r = (y[i] - model(x[i], p)) / w[i]
+    let row = rows[i]
+    for u in 0..<k {
+      g[u] += row[u] * r
+      let mut line = a[u]
+      for v in u..<k { line[v] += row[u] * row[v] }
+      a[u] = line
+    }
+  }
+  for u in 0..<k {
+    for v in 0..<u {
+      let mut line = a[u]
+      line[v] = a[v][u]
+      a[u] = line
+    }
+  }
+  (a, g)
+}
+
+pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], initial: Array[F64], options: FitOptions) -> Result[CurveFit, String] {
+  let n = x.len()
+  let count = initial.len()
+  if n == 0 || n != y.len() || n > 65536 {
+    return Err("expected 1 to 65536 paired samples")
+  }
+  if count == 0 || count > 64 {
+    return Err("expected 1 to 64 parameters")
+  }
+  if options.lower.len() != count || options.upper.len() != count || options.vary.len() != count {
+    return Err("bounds and vary must match the parameter count")
+  }
+  if !options.sigma.is_empty() && options.sigma.len() != n {
+    return Err("sigma must be empty or match the sample count")
+  }
+  if options.max_iterations < 1 || options.max_iterations > 100000 || !(options.tolerance > 0.0) || !options.tolerance.is_finite() {
+    return Err("invalid iteration limit or tolerance")
+  }
+  for i in 0..<n {
+    if !x[i].is_finite() || !y[i].is_finite() {
+      return Err("non-finite sample")
+    }
+  }
+  for i in 0..<count {
+    if !initial[i].is_finite() || !(options.lower[i] <= options.upper[i]) {
+      return Err("invalid initial value or bounds")
+    }
+  }
+  let w = if options.sigma.is_empty() { (0..<n).map(fn(i: Int) { 1.0 }).collect() } else { options.sigma }
+  for s in w {
+    if !(s > 0.0) || !s.is_finite() {
+      return Err("sigma must be positive and finite")
+    }
+  }
+  let free = (0..<count).filter(fn(i: Int) { options.vary[i] }).collect()
+  let k = free.len()
+  if k == 0 {
+    return Err("no free parameters")
+  }
+  if n <= k {
+    return Err("expected more samples than free parameters")
+  }
+  let mut p = clip(initial, options)
+  let mut ssr = weighted_ssr(model, x, y, w, p)
+  if !ssr.is_finite() {
+    return Err("non-finite residual at the initial parameters")
+  }
+  // The step scales lambda by diag(J'J) below. Scaling twice would make
+  // convergence depend on the units of the measurement uncertainties.
+  let mut lambda = 1.0e-3
+  let mut iterations = 0
+  let mut done = false
+  while !done {
+    let rows = jacobian(model, x, w, p, free)?
+    let (a, g) = normal(rows, x, y, w, model, p)
+    let mut accepted = false
+    while !accepted && !done {
+      iterations += 1
+      if iterations > options.max_iterations {
+        return Err("fit did not converge within " + options.max_iterations.to_string() + " iterations")
+      }
+      // Marquardt scaling: damp each direction by its own curvature.
+      // A parameter on a bound whose descent direction points outward is
+      // held for this step, so the others still reach their optimum.
+      let mut damped = a
+      let mut rhs = g
+      for u in 0..<k {
+        let j = free[u]
+        let held = (p[j] <= options.lower[j] && g[u] < 0.0) || (p[j] >= options.upper[j] && g[u] > 0.0)
+        let mut line = damped[u]
+        if held {
+          line = (0..<k).map(fn(v: Int) { 0.0 }).collect()
+          line[u] = 1.0
+          rhs[u] = 0.0
+          for v in 0..<k {
+            if v != u {
+              let mut other = damped[v]
+              other[u] = 0.0
+              damped[v] = other
+            }
+          }
+        } else {
+          line[u] = a[u][u] + lambda * if a[u][u] > 0.0 { a[u][u] } else { 1.0 }
+        }
+        damped[u] = line
+      }
+      let step = solve_dense(damped, rhs)
+      match step {
+        Err(e) => { lambda *= 10.0 },
+        Ok(delta) => {
+          let mut trial = p
+          for u in 0..<k { trial[free[u]] = p[free[u]] + delta[u] }
+          trial = clip(trial, options)
+          let next = weighted_ssr(model, x, y, w, trial)
+          if next.is_finite() && next <= ssr {
+            let mut moved = 0.0
+            for u in 0..<k {
+              let j = free[u]
+              moved = moved.max((trial[j] - p[j]).abs() / (p[j].abs() + options.tolerance))
+            }
+            let gain = ssr - next
+            p = trial
+            ssr = next
+            lambda = (lambda / 10.0).max(1.0e-15)
+            accepted = true
+            if gain <= options.tolerance * ssr || moved <= options.tolerance {
+              done = true
+            }
+          } else {
+            lambda *= 10.0
+          }
+        },
+      }
+      if !accepted && lambda > 1.0e16 {
+        // No downhill step remains at machine precision: a stationary point.
+        done = true
+      }
+    }
+  }
+  let rows = jacobian(model, x, w, p, free)?
+  let (a, g) = normal(rows, x, y, w, model, p)
+  let dof = (n - k).to_f64()
+  let scale = ssr / dof
+  // Columns of the inverse normal matrix give the covariance of free parameters.
+  let mut covariance = (0..<count).map(fn(i: Int) { (0..<count).map(fn(j: Int) { 0.0 }).collect() }).collect()
+  for u in 0..<k {
+    let unit = (0..<k).map(fn(i: Int) { if i == u { 1.0 } else { 0.0 } }).collect()
+    let column = solve_dense(a, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
+    for v in 0..<k {
+      let mut line = covariance[free[v]]
+      line[free[u]] = column[v] * scale
+      covariance[free[v]] = line
+    }
+  }
+  // Rounding in the column solves leaves a tiny asymmetry; average it out.
+  for i in 0..<count {
+    for j in 0..<i {
+      let average = 0.5 * (covariance[i][j] + covariance[j][i])
+      let mut row = covariance[i]
+      row[j] = average
+      covariance[i] = row
+      let mut col = covariance[j]
+      col[i] = average
+      covariance[j] = col
+    }
+  }
+  let cov = covariance
+  let best = p
+  let errors = (0..<count).map(fn(i: Int) { cov[i][i].max(0.0).sqrt() }).collect()
+  let residuals = (0..<n).map(fn(i: Int) { y[i] - model(x[i], best) }).collect()
+  let mut mean = 0.0
+  for i in 0..<n { mean += (y[i] - mean) / (i + 1).to_f64() }
+  let mut total = 0.0
+  let mut plain = 0.0
+  for i in 0..<n {
+    total += (y[i] - mean) * (y[i] - mean)
+    plain += residuals[i] * residuals[i]
+  }
+  Ok(CurveFit {
+      params: best,
+      errors: errors,
+      covariance: cov,
+      residuals: residuals,
+      chi_square: ssr,
+      reduced_chi_square: scale,
+      r_squared: if total > 0.0 { 1.0 - plain / total } else if plain == 0.0 { 1.0 } else { 0.0 },
+      iterations: iterations,
+    })
+}
