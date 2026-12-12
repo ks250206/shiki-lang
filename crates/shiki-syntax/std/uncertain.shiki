@@ -217,10 +217,11 @@ pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Ar
   }
   // Welford's update: no array of all outputs (push copies it every time),
   // and no cancellation in sum-of-squares.
+  let columns = draws
   let mut mean = 0.0
   let mut m2 = 0.0
   for k in 0..<samples {
-    let point = (0..<inputs.len()).map(fn(i: Int) { draws[i][k] }).collect()
+    let point = (0..<inputs.len()).map(fn(i: Int) { columns[i][k] }).collect()
     let y = f(point)
     let delta = y - mean
     mean += delta / (k + 1).to_f64()

@@ -166,7 +166,7 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
   let mut left = budget
   let mut i = start
   while i < end {
-    if left <= 0 { return Err("template evaluation exceeds 200000 steps") }
+    if left <= 0 { return Err("template evaluation exceeds 100000 steps") }
     left -= 1
     match tokens[i] {
       Lit(s) => {
@@ -211,7 +211,7 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
         }
         if items.len() > 1024 { return Err("template loop exceeds 1024 iterations") }
         for item in items {
-          if left <= 0 { return Err("template evaluation exceeds 200000 steps") }
+          if left <= 0 { return Err("template evaluation exceeds 100000 steps") }
           left -= 1
           let child_ctx = extend_context(ctx, var_name, item)
           let (text, rest) = eval_tokens(tokens, i + 1, endfor_idx, child_ctx, escape_html, depth + 1, left)?
@@ -230,7 +230,7 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
 
 fn render(template: String, ctx: serde.Value, escape_html: Bool) -> Result[String, String] {
   let tokens = tokenize(template)?
-  let (out, _) = eval_tokens(tokens, 0, tokens.len(), ctx, escape_html, 0, 200000)?
+  let (out, _) = eval_tokens(tokens, 0, tokens.len(), ctx, escape_html, 0, 100000)?
   Ok(out)
 }
 

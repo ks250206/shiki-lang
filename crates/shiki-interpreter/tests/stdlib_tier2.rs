@@ -373,3 +373,98 @@ fn main() {
 "##,
     );
 }
+
+#[test]
+fn review_fixes_for_cron_archive_linalg_optimize_semver_and_text() {
+    verify(
+        r#"
+import std.cron
+import std.time
+import std.archive
+import std.bytes
+import std.linalg
+import std.optimize
+import std.semver
+import std.text
+import std.collections as col
+
+fn main() {
+  // Both day fields restricted: either one matches (POSIX cron).
+  let e = cron.parse("0 0 1 * 1").unwrap()
+  assert e.matches(time.parse("2026-12-07T00:00:00Z").unwrap(), "UTC").unwrap()
+  assert e.matches(time.parse("2026-12-01T00:00:00Z").unwrap(), "UTC").unwrap()
+  assert !e.matches(time.parse("2026-12-08T00:00:00Z").unwrap(), "UTC").unwrap()
+  let next = e.next_after(time.parse("2026-12-01T00:00:00Z").unwrap(), "UTC", 31).unwrap().unwrap()
+  assert time.format(next, "UTC").unwrap() == time.format(time.parse("2026-12-07T00:00:00Z").unwrap(), "UTC").unwrap()
+  // "5/20" runs from 5 to the end of the field.
+  assert cron.parse("5/20 * * * *").unwrap().matches(time.parse("2026-12-08T03:45:00Z").unwrap(), "UTC").unwrap()
+
+  // A one-byte entry fits options of exactly one entry and one byte.
+  let tgz = archive.to_tar_gz([archive.entry("a", [65]).unwrap()]).unwrap()
+  assert archive.from_tar_gz(tgz, archive.ExtractOptions.try_from(1, 1).unwrap()).unwrap().len() == 1
+  // The ustar prefix field is part of the path.
+  let mut tar = archive.to_tar([archive.entry("b.txt", [66]).unwrap()]).unwrap()
+  let prefix = bytes.utf8("dir").unwrap()
+  for i in 0..<prefix.len() { tar[345 + i] = prefix[i] }
+  let mut sum = 0
+  for i in 0..<512 { sum += if i >= 148 && i < 156 { 32 } else { tar[i] } }
+  // Rewrite the checksum: six octal digits, NUL, space.
+  let mut v = sum
+  let mut pos = 153
+  while pos >= 148 {
+    tar[pos] = 48 + v % 8
+    v = v / 8
+    pos -= 1
+  }
+  tar[154] = 0
+  tar[155] = 32
+  let entries = archive.from_tar(tar, archive.default_extract_options()).unwrap()
+  assert entries[0].name == "dir/b.txt"
+
+  // Singular matrices have determinant 0; scale does not decide singularity.
+  assert linalg.det(linalg.from_rows([[1.0, 2.0], [2.0, 4.0]]).unwrap()).unwrap() == 0.0
+  let tiny = linalg.from_rows([[1e-20, 0.0], [0.0, 2e-20]]).unwrap()
+  assert linalg.solve(tiny, [1e-20, 2e-20]).unwrap() == [1.0, 1.0]
+  // Running out of Jacobi sweeps is an error.
+  let m = linalg.from_rows([[2.0, 1.0, 1.0], [1.0, 2.0, 1.0], [1.0, 1.0, 2.0]]).unwrap()
+  assert linalg.jacobi_eigen(m, 1, 1e-12).is_err()
+  assert optimize.bisect(fn(x: F64) { x * x - 2.0 }, 1.0, 2.0, optimize.RootOptions.try_from(1e-15, 3).unwrap()).is_err()
+
+  // Prereleases only match when a comparator names that version.
+  let req = semver.parse_req("^1.2.3").unwrap()
+  assert !semver.parse("1.3.0-alpha").unwrap().satisfies(req)
+  assert semver.parse("1.2.3-rc.1").unwrap().satisfies(semver.parse_req(">=1.2.3-rc.0, <2.0.0").unwrap())
+  assert semver.parse("1.0.0-alpha.-1").unwrap().compare(semver.parse("1.0.0-alpha.2").unwrap()) == 1
+
+  assert text.levenshtein("kitten", "sitting").unwrap() == 3
+  assert col.UnionFind.try_from([1, 0], [0, 0], 2).unwrap().find(0).is_err()
+}
+"#,
+    );
+}
+
+#[test]
+fn review_fixes_for_jwt_template_markdown_and_xml() {
+    verify(
+        r#"
+import std.template as tpl
+import std.markdown as md
+import std.xml
+import std.serde
+
+fn main() {
+  let xs = serde.List([serde.Int(1), serde.Int(2), serde.Int(3), serde.Int(4), serde.Int(5), serde.Int(6), serde.Int(7), serde.Int(8), serde.Int(9), serde.Int(10)])
+  let ctx = serde.Object([("xs", xs)])
+  let deep = "{% for a in xs %}{% for b in xs %}{% for c in xs %}{% for d in xs %}{% for e in xs %}{% for f in xs %}{% endfor %}{% endfor %}{% endfor %}{% endfor %}{% endfor %}{% endfor %}"
+  assert tpl.render_text(deep, ctx).is_err()
+  assert tpl.render_text("{% for a in xs %}{{ a }}{% endfor %}", ctx).unwrap() == "12345678910"
+
+  assert md.to_html("ü*é* [ä](/p) `<ö>` **x** a*").unwrap() == "<p>ü<em>é</em> <a href=\"/p\">ä</a> <code>&lt;ö&gt;</code> <strong>x</strong> a*</p>"
+  assert md.to_html("[x](javascript:alert)").unwrap() == "<p>x</p>"
+
+  let doc = xml.parse("<r><![CDATA[a < b & c]]><?pi data?><c>&amp;</c></r>").unwrap()
+  assert doc.text_content() == "a < b & c&"
+}
+"#,
+    );
+}
