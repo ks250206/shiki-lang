@@ -359,17 +359,13 @@ fn unit_area(shape: Shape) -> Result[F64, String] {
     Product(m) => {
       if !(m >= 0.0 && m <= 1.0) { return Err("GL product mix must be in 0..=1") }
       if m == 0.0 { return Ok(gauss) }
-      // u = tan(t) / (2 sqrt(m)) turns the Lorentzian factor into dt.
-      let root = m.sqrt()
-      let a = 4.0 * math.ln2() * (1.0 - m)
-      let half = 0.5 * math.pi()
-      let f = fn(t: F64) {
-        if t.abs() >= half { return 0.0 }
-        let u = t.sin() / t.cos() / (2.0 * root)
-        let expo = -a * u * u
-        if a == 0.0 { 1.0 } else if expo < -745.0 { 0.0 } else { expo.exp() }
-      }
-      Ok(simpson(f, -half, half, 2000) / (2.0 * root))
+      if m == 1.0 { return Ok(math.pi() / 2.0) }
+      // The Gaussian/Lorentzian integral is pi/(2 sqrt(m)) * erfcx(b/sqrt(m)).
+      // Substitute t = sqrt(m) u in the integral for erfcx. The width now
+      // stays O(1) at both endpoints, with a tail below 1e-16 beyond 24.
+      let b = (math.ln2() * (1.0 - m)).sqrt()
+      let f = fn(u: F64) { (-m * u * u - 2.0 * b * u).exp() }
+      Ok(math.pi().sqrt() * simpson(f, 0.0, 24.0, 2048))
     },
     Tail(alpha) => {
       if !(alpha >= 0.0 && alpha < 1.0) { return Err("Doniach-Sunjic alpha must be in 0..<1") }
@@ -624,6 +620,7 @@ pub fn quantify(lines: Array[Intensity]) -> Result[Array[F64], String] {
   let scaled = lines.iter().map(fn(l: Intensity) { l.area / l.sensitivity }).collect()
   let mut sum = 0.0
   for v in scaled { sum += v }
+  if !sum.is_finite() { return Err("non-finite corrected area") }
   if !(sum > 0.0) { return Err("total area is zero") }
   let total = sum
   Ok(scaled.iter().map(fn(v: F64) { v / total }).collect())

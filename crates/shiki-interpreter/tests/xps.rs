@@ -474,3 +474,27 @@ fn quantify_normalises_areas_by_sensitivity() {
   "#);
     assert_eq!(out, "[0.5, 0.5, 0]\ntrue\ntrue\ntrue\n");
 }
+
+#[test]
+fn gl_product_preserves_area_near_both_endpoints() {
+    let out = run(r#"
+  let energy = (0..<41).map(fn(i: Int) { 5.0 - 0.25 * i.to_f64() }).collect()
+  let zero = energy.iter().map(fn(e: F64) { 0.0 }).collect()
+  for m in [0.0, 1.0e-8, 1.0e-6, 0.999999999999, 1.0] {
+    let counts = energy.iter().map(fn(e: F64) { sp.gl_product(e, 1.0, 0.0, 1.0, m).unwrap() }).collect()
+    let s = xps.Spectrum.try_from(energy, counts, "test")?
+    let c = xps.Component { center: 0.0, fwhm: 1.0, area: 1.0, shape: xps.Product(m) }
+    println(xps.fit(s, zero, [xps.Single(c)], xps.fit_options())?.peaks[0].area.value)
+  }
+  assert xps.quantify([xps.Intensity { area: 1e300, sensitivity: 1e-100 }]).is_err()
+"#);
+    let v = numbers(&out);
+    assert_eq!(v.len(), 5);
+    let gaussian = (std::f64::consts::PI / (4.0 * std::f64::consts::LN_2)).sqrt();
+    for &x in &v[..3] {
+        close(x, gaussian, 2e-6);
+    }
+    for &x in &v[3..] {
+        close(x, std::f64::consts::FRAC_PI_2, 2e-6);
+    }
+}
