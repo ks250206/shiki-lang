@@ -74,7 +74,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 - `experimental` は試験実装です。API と挙動は変更されることがあります。
 - `partial` は要件の一部を満たし、未達の条件を表に記載した機能です。
 - `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
-- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.32.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.32.0-dev.json) に対象のハッシュを記録しています。
+- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.44.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.44.0-dev.json) に対象のハッシュを記録しています。
 
 <!-- capabilities:start -->
 | 機能 | 状態 | 対象範囲 | 検証内容または残る課題 |

@@ -136,7 +136,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 - `experimental` identifies trial implementations whose APIs and behavior may change.
 - `partial` identifies implemented subsets with outstanding acceptance criteria.
 - `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
-- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.32.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.32.0-dev.json) identify the exact binaries tested.
+- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.44.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.44.0-dev.json) identify the exact binaries tested.
 
 <!-- capabilities:start -->
 | Feature | Status | Scope | Evidence or remaining work |
