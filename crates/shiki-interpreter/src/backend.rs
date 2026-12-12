@@ -56,6 +56,7 @@ impl Checked<'_> {
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
             ("value", include_str!("value.rs")),
+            ("autodiff", include_str!("autodiff.rs")),
             ("science", include_str!("science.rs")),
             ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),

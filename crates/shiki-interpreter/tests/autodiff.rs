@@ -1,0 +1,159 @@
+use shiki_interpreter::check;
+use shiki_syntax::{Fallible, parse};
+
+fn run(body: &str) -> Fallible<String> {
+    let src = format!("fn main() effects {{ Console }} {{\n{body}\n}}");
+    let program = parse(&src)?;
+    let mut out = vec![];
+    check(&program)?.run(&mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn shared_nodes_captures_and_unused_parameters() {
+    let out = run(r#"
+        let c = 5.0
+        let loss = fn(p: Array[F64]) {
+          let xy = p[0] * p[1]
+          let square = xy * xy
+          square + square - p[0] * c
+        }
+        println([2.0, 3.0, 9.0].value_and_grad(loss))
+        println(4.0.grad(fn(x: F64) { x * x.stop_gradient() }))
+        println(1.0.value_and_grad(fn(x: F64) { 4.0 }))
+        let empty: Array[F64] = []
+        println(empty.grad(fn(p: Array[F64]) { c }))
+        println([3.0, 4.0].grad(fn(p: Array[F64]) {
+          p.iter().map(fn(x: F64) { x * x }).fold(0.0, fn(a: F64, b: F64) { a + b })
+        }))
+    "#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "Ok((62, [67, 48, 0]))\nOk(4)\nOk((4, 0))\nOk([])\nOk([6, 8])\n"
+    );
+}
+
+#[test]
+fn arithmetic_and_smooth_functions_match_centered_differences() {
+    for expr in [
+        "-x",
+        "x + 2.0 - x * x",
+        "x / (1.0 + x)",
+        "2.0 / x",
+        "x / x",
+        "x.exp()",
+        "x.ln()",
+        "x.tanh()",
+        "x.abs()",
+        "(-x).abs()",
+        "x.sin()",
+        "x.cos()",
+        "x.sqrt()",
+        "x.sin().exp() / x.sqrt()",
+    ] {
+        let src = format!(
+            r#"
+          let f = fn(x: F64) {{ {expr} }}
+          for x in [0.1, 0.8, 1.6] {{
+            let h = 1.0e-6
+            let approx = (f(x + h) - f(x - h)) / (2.0 * h)
+            match x.value_and_grad(f) {{
+              Ok(pair) => {{
+                assert pair.0 == f(x)
+                assert (pair.1 - approx).abs() < 1.0e-7
+              }},
+              Err(e) => println(e),
+            }}
+          }}
+        "#
+        );
+        assert_eq!(run(&src).unwrap(), "", "{expr}");
+    }
+}
+
+#[test]
+fn executed_path_and_aliases_are_preserved() {
+    let out = run(r#"
+        println([3.0,1.0].grad(fn(p: Array[F64]) {
+          let mut copy = p
+          copy[1] = copy[0] * 2.0
+          if p[0] >= 3.0 && p == [3.0,1.0] { copy[1] } else { p[1] }
+        }))
+        println([3.0,1.0].grad(fn(p: Array[F64]) { p.sorted()[0] }))
+        println(0.0.grad(fn(x: F64) { let ignored = x.abs(); x + x }))
+        println(0.0.grad(fn(x: F64) { x.sqrt().stop_gradient() + x }))
+        println(0.0.grad(fn(x: F64) { x.sin() + x.cos() }))
+    "#)
+    .unwrap();
+    assert_eq!(out, "Ok([2, 0])\nOk([0, 1])\nOk(2)\nOk(1)\nOk(1)\n");
+}
+
+#[test]
+fn singular_gradients_and_unsupported_paths_fail_closed() {
+    for expr in [
+        "x.sqrt()",
+        "x.abs()",
+        "x.ln()",
+        "1.0 / x",
+        "x % 2.0",
+        "(-1.0).sqrt()",
+        "x.grad(fn(y: F64) { y }).unwrap_or(0.0)",
+        "x.to_string().to_f64().unwrap_or(0.0)",
+        "x.to_fixed(1).unwrap_or(\"0\").to_f64().unwrap_or(0.0)",
+        "Tensor[F64,1]([x]).sum()",
+        "Quantity[F64, Volt](x).value()",
+        "Complex(x, 1.0).real()",
+        "{ let z = [x].fft(); x }",
+        "{ let a = Json.encode([x]); x }",
+    ] {
+        let src = format!("println(0.0.grad(fn(x: F64) {{ {expr} }}).is_err())");
+        assert_eq!(run(&src).unwrap(), "true\n", "{expr}");
+    }
+    let out = run(r#"
+        println((-1.0).sqrt().grad(fn(x: F64) { 1.0 }).is_err())
+        println(0.0.grad(fn(x: F64) { let z = x * 1.0e308; z + z }).is_err())
+        println(1.0.grad(fn(x: F64) { x }))
+    "#)
+    .unwrap();
+    assert_eq!(out, "true\ntrue\nOk(1)\n");
+}
+
+#[test]
+fn traps_unwind_the_scope_and_effects_are_checked() {
+    assert_eq!(
+        run("let a = 1.0.grad(fn(x: F64) { assert x < 0.0; x })")
+            .unwrap_err()
+            .code,
+        "SHK-R003"
+    );
+    assert_eq!(
+        run("println(2.0.grad(fn(x: F64) { x + x }))").unwrap(),
+        "Ok(2)\n"
+    );
+    for (body, code) in [
+        ("let a = 1.0.grad(fn(x: F64) { println(x); x })", "SHK-E001"),
+        ("let a = 1.0.grad(fn(x: F64) { true })", "SHK-T001"),
+        ("let a = [2.0].grad(fn(x: F64) { x })", "SHK-T001"),
+        ("let a = [1].grad(fn(x: Array[Int]) { 1.0 })", "SHK-T001"),
+    ] {
+        assert_eq!(run(body).unwrap_err().code, code, "{body}");
+    }
+}
+
+#[test]
+fn bounded_tape_handles_long_chains_iteratively() {
+    let out = run(r#"
+        let long = fn(x: F64) {
+          let mut y = x
+          for i in 0..<262144 { y = y + 1.0 }
+          y
+        }
+        println(0.0.grad(long))
+        println(1.0.grad(fn(x: F64) { long(x) + 1.0 }).is_err())
+        let p = (0..<65537).map(fn(i: Int) { 0.0 }).collect()
+        println(p.grad(fn(x: Array[F64]) { x[0] }).is_err())
+    "#)
+    .unwrap();
+    assert_eq!(out, "Ok(1)\ntrue\ntrue\n");
+}

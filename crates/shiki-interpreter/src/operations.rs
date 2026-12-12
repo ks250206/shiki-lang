@@ -105,18 +105,25 @@ pub(crate) trait Operations: Sized {
         Ok(match (&base, op) {
             (Value::Data(v), _) => v.method(op, &args, span)?,
             (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
+            (_, "grad" | "value_and_grad") => {
+                crate::autodiff::differentiate(self, &base, &args[0], op, span)?
+            }
+            (Value::Tracked(x, _), "to_fixed" | "to_string") => {
+                crate::autodiff::unsupported();
+                self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?
+            }
             (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
             (Value::Lit(Literal::Int(x)), "to_f64") => Value::Lit(Literal::Float(*x as f64)),
-            (Value::Lit(Literal::Float(x)), "is_finite") => {
+            (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), "is_finite") => {
                 Value::Lit(Literal::Bool(x.is_finite()))
             }
             (Value::Array(xs, _), "fft" | "ifft") => {
                 crate::science::fourier(xs, op == "ifft", span)?
             }
-            (Value::Lit(Literal::Float(x)), "sin") => Value::Lit(Literal::Float(x.sin())),
-            (Value::Lit(Literal::Float(x)), "cos") => Value::Lit(Literal::Float(x.cos())),
-            (Value::Lit(Literal::Float(x)), "sqrt") => Value::Lit(Literal::Float(x.sqrt())),
-            (Value::Lit(Literal::Float(x)), "abs") => Value::Lit(Literal::Float(x.abs())),
+            (
+                Value::Lit(Literal::Float(_)) | Value::Tracked(..),
+                "sin" | "cos" | "sqrt" | "abs" | "exp" | "ln" | "tanh" | "stop_gradient",
+            ) => crate::autodiff::function(op, &base),
             (Value::Lit(Literal::Float(x)), "to_fixed") => {
                 let n = args[0].integer();
                 let text = (x.is_finite() && (0..=18).contains(&n)).then(|| {
@@ -251,8 +258,8 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "sorted") => {
                 let mut items = xs.to_vec();
                 items.sort_by(|a, b| match (a, b) {
-                    (Value::Lit(Literal::Float(x)), Value::Lit(Literal::Float(y))) => {
-                        x.total_cmp(y)
+                    (x, y) if x.float().is_some() => {
+                        x.float().unwrap().total_cmp(&y.float().unwrap())
                     }
                     _ => Key::from_value(a).cmp(&Key::from_value(b)),
                 });

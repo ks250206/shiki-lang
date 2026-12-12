@@ -11,6 +11,8 @@ use std::{
 pub enum Value {
     Data(Arc<crate::science::Data>),
     Lit(Literal),
+    // Only the pure, synchronous callback of grad can observe these values.
+    Tracked(f64, usize),
     Array(Arc<[Value]>, usize),
     Map(Arc<BTreeMap<Key, Value>>, usize),
     Set(Arc<BTreeSet<Key>>),
@@ -103,6 +105,7 @@ impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Lit(a), Self::Lit(b)) => a == b,
+            (Self::Tracked(a, _), b) | (b, Self::Tracked(a, _)) => b.float() == Some(*a),
             (Self::Data(a), Self::Data(b)) => a == b,
             (Self::Array(a, _), Self::Array(b, _)) => a == b,
             (Self::Map(a, _), Self::Map(b, _)) => a == b,
@@ -129,6 +132,7 @@ impl fmt::Display for Value {
                 shiki_syntax::Numeric::Quantity(unit) => write!(f, "{} {unit}", d.values[0]),
                 ty => write!(f, "{ty} {:?}", d.values),
             },
+            Self::Tracked(x, _) => x.fmt(f),
             Self::Lit(l) => match l {
                 Unit => f.write_str("()"),
                 Int(i) => i.fmt(f),
@@ -209,7 +213,7 @@ impl Value {
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
         let depth = 1 + children
             .map(|v| match v {
-                Self::Lit(_) | Self::NamedFn(_) | Self::Data(_) => 0,
+                Self::Lit(_) | Self::Tracked(..) | Self::NamedFn(_) | Self::Data(_) => 0,
                 Self::Array(_, d) | Self::Closure(_, _, d) | Self::Iterator(_, d) => *d,
                 Self::Set(_) => 1,
                 Self::Map(_, d) | Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
@@ -248,6 +252,13 @@ impl Value {
                 fields[key.parse::<usize>().unwrap()].clone()
             }
             _ => unreachable!("checked field"),
+        }
+    }
+
+    pub fn float(&self) -> Option<f64> {
+        match self {
+            Self::Lit(Literal::Float(x)) | Self::Tracked(x, _) => Some(*x),
+            _ => None,
         }
     }
 
@@ -296,6 +307,7 @@ impl Value {
         Ok(Self::Lit(match (op, self) {
             ("-", Self::Lit(Int(n))) => Int(n.checked_neg().ok_or_else(|| overflow(span))?),
             ("-", Self::Data(d)) => return Ok(d.scale("*", -1.0)),
+            ("-", Self::Tracked(x, i)) => return Ok(crate::autodiff::unary(-x, i, -1.)),
             ("-", Self::Lit(Float(n))) => Float(-n),
             ("!", Self::Lit(Bool(b))) => Bool(!b),
             _ => unreachable!("checked unary operator"),
@@ -308,6 +320,12 @@ impl Value {
         if op == "==" || op == "!=" {
             return Ok(Lit(Bool((self == other) == (op == "=="))));
         }
+        if let (Self::Data(d), Self::Tracked(x, _)) | (Self::Tracked(x, _), Self::Data(d)) =
+            (&self, &other)
+        {
+            crate::autodiff::unsupported();
+            return Ok(d.scale(op, *x));
+        }
         if let (Self::Data(d), Lit(Float(x))) | (Lit(Float(x)), Self::Data(d)) = (&self, &other) {
             return Ok(d.scale(op, *x));
         }
@@ -317,7 +335,9 @@ impl Value {
         if matches!(op, "<" | "<=" | ">" | ">=") {
             let order = match (self, other) {
                 (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(&b),
-                (Lit(Float(a)), Lit(Float(b))) => a.partial_cmp(&b),
+                (a, b) if a.float().is_some() => {
+                    a.float().unwrap().partial_cmp(&b.float().unwrap())
+                }
                 (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(&b),
                 (Lit(String(a)), Lit(String(b))) => a.partial_cmp(&b),
                 _ => unreachable!("checked comparison"),
@@ -355,14 +375,7 @@ impl Value {
                 a.push_str(&b);
                 String(a)
             }
-            (Lit(Float(a)), Lit(Float(b))) => Float(match op {
-                "+" => a + b,
-                "-" => a - b,
-                "*" => a * b,
-                "/" => a / b,
-                "%" => a % b,
-                _ => unreachable!("checked float operator"),
-            }),
+            (a, b) if a.float().is_some() => return Ok(crate::autodiff::binary(op, &a, &b)),
             _ => unreachable!("checked binary operator"),
         }))
     }

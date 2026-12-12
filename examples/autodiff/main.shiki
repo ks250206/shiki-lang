@@ -1,0 +1,19 @@
+import train
+
+fn main() effects { Console } {
+  let loss = fn(p: Array[F64]) {
+    let product = p[0] * p[1]
+    product * product + p[0]
+  }
+  println([2.0, 3.0].value_and_grad(loss))
+  match train.fit(0.3) {
+    Ok(run) => {
+      let last = run.steps[60]
+      assert (last.resistance_ohm - run.target_ohm).abs() < 1.0e-6
+      assert (last.offset_v - run.target_v).abs() < 1.0e-6
+      println(last.resistance_ohm.to_fixed(2).unwrap_or("?") + " Ohm")
+      println(last.offset_v.to_fixed(3).unwrap_or("?") + " V")
+    },
+    Err(e) => println(e),
+  }
+}

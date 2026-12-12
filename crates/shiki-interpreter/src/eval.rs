@@ -626,7 +626,7 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut Scope) -> bool {
             scope.insert(n.text.clone(), v.clone());
             true
         }
-        (PatKind::Lit(l), Value::Lit(other)) => l == other,
+        (PatKind::Lit(l), _) => &Value::Lit(l.clone()) == v,
         (PatKind::Variant(n, patterns), Value::Variant(name, values, _)) => {
             tag(&n.text) == name
                 && patterns

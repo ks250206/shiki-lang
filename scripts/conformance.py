@@ -4,6 +4,7 @@ import argparse
 import cmath
 import hashlib
 import json
+import math
 import os
 import platform
 import random
@@ -175,6 +176,46 @@ def linear_systems(cli, work):
     return {"valuesPerTarget": len(expected), "tolerance": tolerance, "maxAbsoluteError": errors}
 
 
+def gradients(cli, work):
+    """Check shared subexpressions against a closed form and centered differences."""
+    source = work / "gradients.shiki"
+    lines = ["fn loss(p: Array[F64]) -> F64 {",
+             "  let z = p[0] * p[1]",
+             "  z * z + z.sin() + p[0].exp() / p[1] + p[2].ln()", "}",
+             "fn main() effects { Console } {"]
+    analytic, numeric = [], []
+    for i in range(12):
+        a, b, c = i / 6 - 1, (i + 4) / 8, (i + 1) / 4
+        lines.extend([f"  match [{a}, {b}, {c}].value_and_grad(loss) {{",
+                      "    Ok(r) => { println(r.0); for v in r.1 { println(v) } },",
+                      "    Err(e) => println(e),", "  }"])
+
+        def f(x, y, z):
+            return (x * y) ** 2 + math.sin(x * y) + math.exp(x) / y + math.log(z)
+
+        d = 2 * a * b + math.cos(a * b)
+        analytic.extend([f(a, b, c), b * d + math.exp(a) / b,
+                         a * d - math.exp(a) / b ** 2, 1 / c])
+        numeric.append(f(a, b, c))
+        for j in range(3):
+            plus, minus = [a, b, c], [a, b, c]
+            plus[j] += 1e-5
+            minus[j] -= 1e-5
+            numeric.append((f(*plus) - f(*minus)) / 2e-5)
+    source.write_text("\n".join(lines + ["}"]) + "\n", encoding="utf-8")
+    tolerance, errors = 1e-11, {}
+    for target in TARGETS:
+        result = run(cli, "run", source, "--target", target)
+        values = [float(x) for x in result.stdout.splitlines()]
+        require(len(values) == len(analytic) and not result.stderr, f"gradient output on {target}")
+        diff = [abs(x - y) for x, y in zip(values, analytic)]
+        require(all(e <= tolerance for e in diff), f"analytic gradient mismatch on {target}")
+        require(all(abs(x - y) < 1e-7 for x, y in zip(values, numeric)),
+                f"finite difference mismatch on {target}")
+        errors[target] = max(diff)
+    return {"valuesPerTarget": len(analytic), "tolerance": tolerance, "maxAbsoluteError": errors}
+
+
 def migrate(cli, previous, work, expected):
     """Use a real older CLI to generate the lock, registry and both build records."""
     version = run(previous, "--version").stdout.decode().strip()
@@ -233,6 +274,7 @@ def main():
         checks = check_backends(cli, work)
         fft = fourier(cli, work)
         linear = linear_systems(cli, work)
+        grad = gradients(cli, work)
         migration = migrate(cli, args.previous.resolve(), work / "v09", "0.9.0-dev")
         development = args.development.resolve()
         old_snapshot = work / "development.json"
@@ -250,7 +292,7 @@ def main():
         "rustc": run("rustc", "--version").stdout.decode().strip(),
         "node": run("node", "--version").stdout.decode().strip(),
         "compatibility": comparison, "oracle": checks, "fourier": fft,
-        "linearSystems": linear, "migration": migration,
+        "gradients": grad, "linearSystems": linear, "migration": migration,
         "developmentMigration": dev_migration, "developmentCompatibility": legacy,
     }
     print(json.dumps(report, indent=2, sort_keys=True))

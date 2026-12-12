@@ -337,6 +337,10 @@ fn quote(text: &str, out: &mut String) -> Data<()> {
 fn number_or_bool(v: &V, out: &mut String) -> Data<()> {
     match v {
         V::Lit(L::Int(n)) => write!(out, "{n}").unwrap(),
+        V::Tracked(n, _) => {
+            crate::autodiff::unsupported();
+            return number_or_bool(&V::Lit(L::Float(*n)), out);
+        }
         V::Lit(L::Float(n)) if n.is_finite() => write!(out, "{n:?}").unwrap(),
         V::Lit(L::Bool(b)) => write!(out, "{b}").unwrap(),
         _ => return Err("expected finite number or boolean".into()),

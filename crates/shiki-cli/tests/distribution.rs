@@ -268,3 +268,23 @@ fn offline_backend_conformance_and_abi() {
         invoke(app, &verify, false);
     }
 }
+
+#[test]
+fn reverse_mode_evaluates_the_loss_once_for_all_parameters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"
+fn loss(p: Array[F64]) -> F64 { p[0] * p[1] + p[2] * p[2] }
+fn main() { assert [2.0,3.0,4.0].value_and_grad(loss) == Ok((22.0, [3.0,2.0,8.0])) }
+"#,
+    )
+    .unwrap();
+    let report = json_out(run(dir, &["profile", "main.shiki", "--format", "json"]));
+    let rows = report["functions"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().find(|r| r["name"] == "loss").unwrap()["calls"],
+        1
+    );
+}
