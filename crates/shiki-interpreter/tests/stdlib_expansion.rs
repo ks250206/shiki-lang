@@ -31,6 +31,17 @@ fn main() {
   assert test.approx_eq(math.lerp(10.0, 20.0, 0.25), 12.5, 1e-12)
   assert math.approx_eq(1.0, 1.0001, 1e-3) == Ok(true)
   assert math.is_close(1000.0, 1000.5, 1e-3, 0.0) == Ok(true)
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  assert math.is_close(inf, 1.0, 1.0e-3, 0.0) == Ok(false)
+  assert math.is_close(inf, inf, 0.0, 0.0) == Ok(true)
+  assert math.is_close(1.0e308, -1.0e308, 1.9, 0.0) == Ok(false)
+  assert !test.array_approx_eq([nan], [0.0], 0.1)
+  assert test.assert_array_approx([nan], [0.0], 0.1).is_err()
+  assert test.assert_array_approx([], [], nan).is_err()
+  assert test.assert_rel_approx(inf, 1.0, 0.01, 0.0).is_err()
+  assert math.log_sum_exp([0.0, nan]).is_err()
+  assert math.linspace(-1.0e308, 1.0e308, 3) == Ok([-1.0e308, 0.0, 1.0e308])
   assert test.approx_eq(math.cbrt(-27.0), -3.0, 1e-12)
   assert test.approx_eq(math.expm1(1e-8).unwrap(), 1e-8, 1e-15)
   assert test.approx_eq(math.ln_1p(1e-8).unwrap(), 1e-8, 1e-15)

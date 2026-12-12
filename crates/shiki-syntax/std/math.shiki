@@ -21,19 +21,25 @@ pub fn clamp(x: F64, low: F64, high: F64) -> Result[F64, String] {
 }
 
 pub fn lerp(a: F64, b: F64, t: F64) -> F64 {
+  // Opposite signs can overflow the difference even for a finite midpoint.
+  if (a < 0.0) != (b < 0.0) { return (1.0 - t) * a + t * b }
   a + (b - a) * t
 }
 
 pub fn approx_eq(a: F64, b: F64, tol: F64) -> Result[Bool, String] {
-  if tol < 0.0 { return Err("negative tolerance") }
-  Ok((a - b).abs() <= tol)
+  is_close(a, b, 0.0, tol)
 }
 
 pub fn is_close(a: F64, b: F64, rel_tol: F64, abs_tol: F64) -> Result[Bool, String] {
   if rel_tol < 0.0 || abs_tol < 0.0 { return Err("negative tolerance") }
+  if !rel_tol.is_finite() || !abs_tol.is_finite() { return Err("non-finite tolerance") }
+  if a == b { return Ok(true) }
+  if !a.is_finite() || !b.is_finite() { return Ok(false) }
   let scale = a.abs().max(b.abs())
-  let bound = (rel_tol * scale).max(abs_tol)
-  Ok((a - b).abs() <= bound)
+  let delta = (a - b).abs()
+  if delta <= abs_tol { return Ok(true) }
+  if delta.is_finite() { return Ok(delta <= rel_tol * scale) }
+  Ok((a / scale - b / scale).abs() <= rel_tol)
 }
 
 pub fn cbrt(x: F64) -> F64 {
@@ -115,6 +121,7 @@ pub fn log_sum_exp(values: Array[F64]) -> Result[F64, String] {
   if values.is_empty() { return Err("expected nonempty array") }
   let mut m = values[0]
   for x in values {
+    if !x.is_finite() { return Err("non-finite log_sum_exp input") }
     if x > m { m = x }
   }
   let mut total = 0.0
@@ -352,6 +359,7 @@ pub fn is_prime(n: Int) -> Bool {
 }
 
 pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String] {
+  if !start.is_finite() || !stop.is_finite() { return Err("non-finite linspace endpoint") }
   if count < 0 || count > 65536 { return Err("invalid linspace count") }
   if count == 0 { return Ok([]) }
   if count == 1 { return Ok([start]) }
@@ -359,7 +367,7 @@ pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String]
   let denom = (count - 1).to_f64()
   for i in 0..<count {
     let t = i.to_f64() / denom
-    out = out.push(if i == count - 1 { stop } else { start + (stop - start) * t })
+    out = out.push(if i == count - 1 { stop } else { lerp(start, stop, t) })
   }
   Ok(out)
 }
