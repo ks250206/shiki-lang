@@ -561,6 +561,8 @@ impl Server {
                 "Http",
                 "Https",
                 "Http2",
+                "Http3",
+                "WebRtc",
                 "WebSocket",
                 "HttpClient",
                 "HttpServer",
