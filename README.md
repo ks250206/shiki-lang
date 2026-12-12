@@ -10,7 +10,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.2.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **1.3.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated values and verifies migration from v0.9 and the v1.0 development build.
 
@@ -22,6 +22,8 @@ cargo run --locked -- compat --against specification/edition-2026.json
 [Generic records, enums and tuples](https://ks250206.github.io/shiki-lang/next/generic-data/) can model measurements without losing their types. Run `cargo run --locked -- run examples/readings.shiki` to try the example.
 
 [Files and command-line input](https://ks250206.github.io/shiki-lang/guide/files/) walks through the bundled `examples/stdin.shiki` and `examples/files.shiki` with a minimal access policy.
+
+[Read a measurement CSV and write a typed JSON report](https://ks250206.github.io/shiki-lang/guide/data-exchange/) using the bundled `examples/measurements.shiki`. The example checks voltage and current columns, calculates power in watts, and reports the count, minimum, mean and maximum.
 
 ## Try Shiki
 
@@ -128,6 +130,7 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Profiling | partial | Interpreter load, check, run and per-function inclusive time and calls |
 | User-defined generic data types | partial | Struct and enum type parameters with inferred constructors, tuple types, projections and pattern bindings |
 | Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records |
+| Data exchange | partial | Typed CSV rows and JSON records, enums, tuples and arrays across interpreter, native and Wasm targets |
 | Science | partial | F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
 | Proof kernel | partial | Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure |
 | Model checking | partial | Finite reachability and deadlock checks with shortest counterexamples |

@@ -1,0 +1,34 @@
+struct Row[T] { name: String, value: T, note: Option[String] }
+enum Reading[T] { Missing, Sample(T) }
+struct Document { rows: Array[Row[F64]], state: Reading[(Int, Char)], active: Bool }
+
+fn read_csv(text: String) -> Result[Array[Row[F64]], String] {
+  Csv.decode(text)
+}
+
+fn read_json(text: String) -> Result[Document, String] {
+  Json.decode(text)
+}
+
+fn main() effects { Console } {
+  let raw = "value,name,note\r\n1e1,\"a,\"\"b\"\"\",\r\n-2.5,\"c\nd\",\"\"\r\n"
+  let rows = read_csv(raw).unwrap_or([])
+  assert rows.len() == 2
+  assert rows[0].name == "a,\"b\""
+  assert rows[0].note == None
+  assert rows[1].note == Some("")
+  assert rows[1].name == "c\nd"
+  let csv = Csv.encode(rows).unwrap_or("")
+  assert read_csv(csv) == Ok(rows)
+  assert read_csv("value,name,note\nNaN,abc,").is_err()
+  assert read_csv("name,name,note").is_err()
+  assert read_csv("value,name,note\n1,short").is_err()
+  let doc = Document { rows: rows, state: Sample((3, '🍎')), active: true }
+  let json = Json.encode(doc).unwrap_or("")
+  assert read_json(json) == Ok(doc)
+  assert read_json("{}").is_err()
+  let empty = Document { rows: [], state: Missing, active: false }
+  assert read_json(Json.encode(empty).unwrap_or("")) == Ok(empty)
+  println(json)
+  println(Json.encode(empty).unwrap_or(""))
+}

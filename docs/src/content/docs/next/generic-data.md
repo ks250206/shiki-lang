@@ -3,6 +3,8 @@ title: 総称データ型とタプル
 description: 型引数のある構造体と列挙型で観測値を表し、配列とタプルを組み合わせて処理します。
 ---
 
+[Playground で観測値の例を開く](../../playground/?example=readings)
+
 ## 観測値を型ごとに扱う
 
 `Reading[T]` の `T` は値の型です。ラベルは常に `String` です。`Sample[T]` の `Missing` を使えば、欠損と観測値のゼロを区別できます。

@@ -1,0 +1,4 @@
+name,voltage_v,current_a
+"cell, A",3.5,2
+電池B,4,1.5
+cell-C,2.5,2

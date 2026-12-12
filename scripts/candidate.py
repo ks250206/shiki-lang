@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki")
+SAMPLES = ("examples/text.shiki", "examples/factorial.shiki", "examples/stdin.shiki", "examples/files.shiki",
+           "examples/measurements.shiki", "examples/measurements.csv")
 BASELINE = "specification/edition-2026.json"
 
 
@@ -118,6 +119,15 @@ def smoke(work, version, target):
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
     cli("check", SAMPLES[0])
+    for example in SAMPLES[2:4]:
+        cli("check", example)
+    (work / "reports").mkdir()
+    (work / "files.json").write_text('{"read_root":"examples","create_root":"reports"}', encoding="utf-8")
+    output = cli("run", "examples/measurements.shiki", "--policy", "files.json", "--",
+                 "measurements.csv", "report.json")
+    expected = {"count": 3, "min_w": 5.0, "mean_w": 6.0, "max_w": 7.0}
+    require(json.loads(output) == expected and json.loads((work / "reports/report.json").read_bytes()) == expected,
+            "wrong measurement report")
     tests = subprocess.run([work / EXE, "test", SAMPLES[1], "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")

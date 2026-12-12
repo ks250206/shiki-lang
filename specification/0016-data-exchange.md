@@ -1,0 +1,11 @@
+# ADR 0016 — Typed CSV and JSON exchange
+
+`Csv` and `Json` have two pure operations. `encode(T)` returns `Result[String, String]`. `decode(String)` returns `Result[T, String]`, with T inferred at the call site. Unresolved types are rejected. After inference, validate field visibility in the calling module and reduce T to a closed schema. The interpreter and generated programs share [one runtime](../crates/shiki-interpreter/src/codec.rs). The backend emits only schema constructors with escaped string literals. No reflection or runtime type lookup is exposed.
+
+- Scalars are signed 64-bit integers, finite binary64 numbers, booleans, Unicode scalars and strings. JSON uses its strict number grammar. Integer fields require an integer token. F64 conversion uses round-to-nearest binary64. Invalid surrogate pairs and unescaped control characters are rejected.
+- JSON records have unique, exact keys. Missing optional fields and null map to None. A variant is an object containing just its source tag mapped to its positional fields as an array. Arrays and tuples use arrays. Records are emitted in lexical field order.
+- CSV requires an array of nonempty flat records. Each scalar may be optional. Headers are unique, mandatory and matched by name. The unquoted empty cell denotes absence for an optional field. Quote a present empty string. Support LF, CRLF, leading BOM, quoted separators, multiline cells and doubled quotes. Preserve whitespace and emit CRLF and sorted headers. Data is plain text and may need escaping for spreadsheet applications.
+- Reject open parameters, recursive schemas, nested Option, opaque refinements and other unsupported types with SHK-T011. Inaccessible fields retain SHK-N004. Read refinements through their base type and explicit constructor. A schema has at most 24 levels, 2,048 nodes and a 2,048-node bound on intermediate type arguments.
+- Runtime errors return Err. Input and output are limited to 4 MiB per operation. Decoding visits at most 262,144 JSON values (including optional wrappers and absent fields) or CSV cells (including headers). CSV record indices start at 1 for the header. JSON offsets count UTF-8 bytes from zero.
+
+See [the example](../examples/measurements.shiki) and [the guide](../docs/src/content/docs/guide/data-exchange.md).

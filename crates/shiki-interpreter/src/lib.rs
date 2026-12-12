@@ -1,10 +1,12 @@
 //! Shiki reference implementation. Execution is only exposed on checked programs.
 mod check;
+mod codec;
 mod coverage;
 mod eval;
 #[cfg(not(target_family = "wasm"))]
 mod host;
 pub mod kernel;
+mod schema;
 #[cfg(not(target_family = "wasm"))]
 pub use host::Policy;
 #[cfg(target_family = "wasm")]
