@@ -96,8 +96,8 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->V{{
  let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},_=>"" }};
  match (owner,n){{ {methods} _=>finish(Engine(d).builtin(v,n,a,s)) }}
 }}
-#[unsafe(no_mangle)] pub extern "C" fn shiki_abi_version()->u32{{3}}
-fn main(){{dispatch({:?},vec![],0);}}"#,main.function.name.text).unwrap();
+#[unsafe(no_mangle)] pub extern "C" fn shiki_abi_version()->u32{{{}}}
+fn main(){{dispatch({:?},vec![],0);}}"#,crate::ABI_VERSION, main.function.name.text).unwrap();
         Ok(out)
     }
 }
@@ -142,8 +142,10 @@ impl Lower<'_> {
             self.expr(&f.body)
         )
         .unwrap();
-        self.locals.insert("result".into());
-        writeln!(out, "let {}=answer.clone();", local("result")).unwrap();
+        if !f.ensures.is_empty() {
+            self.locals.insert("result".into());
+            writeln!(out, "let {}=answer.clone();", local("result")).unwrap();
+        }
         for e in &f.ensures {
             self.contract(out, e, "postcondition")
         }

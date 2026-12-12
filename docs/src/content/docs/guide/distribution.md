@@ -1,0 +1,81 @@
+---
+title: 依存の固定とオフライン実行
+description: ライブラリをディレクトリに公開し、バージョンと SHA-256 を固定して別の環境で同じ依存を使います。
+---
+
+2 人で同じアプリを開発しているとき、片方だけ新しいライブラリを使うと、同じソースでも結果が変わることがあります。ここでは [CLI](../start/) と空のディレクトリを用意して、どの版を使うかを `shiki.lock` に記録します。
+
+## ライブラリを公開する
+
+```sh
+shiki new numbers --lib
+shiki new demo
+shiki test numbers
+shiki publish numbers --registry store
+```
+
+`numbers` の初期バージョンは `0.1.0` です。次の関数とテストが生成されます。
+
+```shiki title="numbers/src/lib.shiki"
+pub fn double(n: Int) -> Int { n * 2 }
+
+@test fn doubles() { assert double(21) == 42 }
+```
+
+`store/numbers/0.1.0.json` ができます。`store` は自分で管理するディレクトリです。`publish` はインターネットに送信しません。ほかの人にも配るときは、`shiki.toml` の全文と `src` 配下のすべての `.shiki` ファイルに秘密情報がないことを確認してください。ライセンスは `[package]` に `license = "MIT"` のように実際の条件に合わせて記載します。
+
+同じ版には上書きできません。変更を公開するときは `version` を更新します。公開するライブラリの依存にはバージョン指定を使います。シンボリックリンクとパス依存を含むライブラリは公開できません。
+
+## アプリで版を選ぶ
+
+```sh
+cd demo
+shiki add numbers --version '^0.1'
+shiki lock --registry ../store
+```
+
+`add` は `shiki.toml` に `numbers = "^0.1"` を書き込みます。`lock` が条件を満たす最新の通常版を選びます。ここでは `0.1.0` 以上、`0.2.0` 未満が対象です。特定の版だけを許すなら `=0.1.0` を使います。公開名にハイフンが入るときは `numbers = { package = "my-numbers", version = "^0.1" }` のように別名を指定できます。
+
+```shiki title="demo/src/main.shiki"
+import numbers
+
+fn main() effects { Console } {
+  println(numbers.double(21))
+}
+```
+
+```text title="実行結果"
+42
+```
+
+```sh
+shiki check --locked
+shiki run --offline
+shiki test --offline
+shiki sbom --offline > sbom.json
+```
+
+`run` が `42` を表示し、`test` は依存先のテストも実行します。`sbom.json` は CycloneDX 1.6 形式のソフトウェア部品表です。`components` の各依存に、版、SHA-256、宣言されたライセンスや効果を記録します。`dependencies` の参照をたどると間接依存も分かります。
+
+## 別の環境で再現する
+
+`shiki.toml` と `shiki.lock` をソースと一緒に Git にコミットします。`.shiki/cache` は再生成できるので Git の対象から外します。新しい環境では信頼できるレジストリを用意して、次の順で実行します。
+
+```sh
+shiki check --locked --registry ../store
+shiki run --offline
+```
+
+| 操作 | 動作 |
+| --- | --- |
+| `--locked` | ロックを必須にし、足りないキャッシュだけを指定のレジストリから取得して照合します。 |
+| `--offline` | ロックを必須にし、レジストリを参照せずに検査します。キャッシュがなければ失敗します。 |
+| `shiki lock` | 依存を再解決します。版やハッシュの差分、追加された効果の警告を確認してからコミットします。 |
+
+`--registry` は実行場所を基準に解釈します。環境変数 `SHIKI_REGISTRY` でも指定できます。ロックがあるプロジェクトでは通常の `run` もその内容を検査します。これらのオプションは**パッケージのディレクトリ**に対して使います。`--offline` が制限する範囲は依存の取得です。プログラムの外部接続には引き続き [ホストの権限設定](../async/) が適用されます。
+
+## 変更が検出されたとき
+
+`SHK-I004` が出たら、マニフェストや [パス依存](../../next/packages/) の変更を確認します。アプリ自身のソースは自由に編集できます。ロックの作成後に `add` や `remove` を実行した場合はもう一度 `shiki lock` を実行してください。
+
+ハッシュが一致しない場合は作業を止め、信頼できるロックと配布元を確認します。壊れたキャッシュだけを退避して `--locked --registry ../store` で取り直せます。ハッシュの一致だけでは作者の身元やコードの安全性は確認できません。

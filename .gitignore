@@ -9,3 +9,5 @@
 /editors/vscode/*.vsix
 /editors/vscode/.vscode-test/
 /editors/vscode/LICENSE
+
+.shiki/

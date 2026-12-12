@@ -24,7 +24,14 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/) |
 | `shiki init` | 現在のディレクトリを初期化 |
 | `shiki add numbers --path ../numbers` | ローカル依存を登録 |
-| `shiki remove numbers` | ローカル依存の登録を削除 |
+| `shiki add numbers --version '^0.1'` | バージョン条件を登録 |
+| `shiki remove numbers` | 依存の登録を削除 |
+| `shiki publish numbers --registry store` | [ディレクトリにライブラリを公開](../../guide/distribution/) |
+| `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |
+| `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止 |
+| `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |
+| `shiki profile file.shiki` | [関数別に実行時間を計測](../../guide/profile/) |
+| `shiki abi app.wasm --metadata app.json` | ABI とハッシュを照合 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki fmt file.shiki` | ファイルを整形して上書き |
 | `shiki fmt --check src` | ファイルを変更せず、整形が必要なら終了コード 1 |

@@ -36,6 +36,8 @@ fn main() effects { Console } {
 
 [モジュールと公開範囲](https://ks250206.github.io/shiki-lang/next/modules/) · [トレイトとメソッド](https://ks250206.github.io/shiki-lang/next/traits/) · [Map・Set と for](https://ks250206.github.io/shiki-lang/next/collections/) · [ローカルパッケージ](https://ks250206.github.io/shiki-lang/next/packages/)
 
+[依存の固定とオフライン実行](https://ks250206.github.io/shiki-lang/guide/distribution/) · [実行時間の測定と ABI](https://ks250206.github.io/shiki-lang/guide/profile/)
+
 [Starlight 公式ガイド](https://ks250206.github.io/shiki-lang/)では、ブラウザでコードを整形・型検査・実行できます。手元で試すなら `shiki repl`、ファイルを整形するなら `shiki fmt hello.shiki` を使います。[VS Code 拡張の設定手順](https://ks250206.github.io/shiki-lang/guide/tools/)も用意しています。
 
 ### ガイドをローカルで開く
@@ -81,7 +83,7 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 ## Status
 
-The v0.8 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
+The v0.9 development toolchain extends the v0.1 single-file subset of [the roadmap](SPECIFICATION.md#14-実装計画と受入条件). See [interpreter limits](specification/0001-interpreter.md), [generics](specification/0002-typed-map.md), [modules, traits and Playground](specification/0003-modules-traits-playground.md), [collections and packages](specification/0004-collections-packages.md), [developer tools](specification/0005-developer-tools.md) and [examples](examples/).
 
 Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples/map.shiki`. See [ADR 0002](specification/0002-typed-map.md) for the scope of this extension.
 
@@ -103,9 +105,10 @@ Try [typed map and closures](examples/map.shiki) with `cargo run -- run examples
 | Traits | partial | Struct and enum methods, explicit impls, one trait bound per type parameter |
 | Playground | partial | In-browser formatting, check and run using the interpreter compiled to WebAssembly |
 | Map and Set | partial | Value updates, lookup and iteration with Int, Bool, Char or String keys |
-| Packages | partial | Native CLI new, init, add and remove, shiki.toml and local path dependencies |
+| Packages | partial | Native CLI scaffolding, path and directory registry dependencies, SemVer, locked/offline and CycloneDX SBOM |
+| Profiling | partial | Interpreter load, check, run and per-function inclusive time and calls |
 | User-defined generic data types | planned |  |
-| Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, Shiki ABI 3 |
+| Backends | partial | rustc MIR, native host and validated wasm32-wasip1 with a Node.js runner, ABI 3 and SHA-256 build records |
 | Science | partial | F64 SI quantities, shape-checked F32/F64 tensors, matmul, reductions and numeric CSV |
 | Proof kernel | partial | Dependent Nat equality arguments, tactics, axiom tracking, replayable proof terms and erasure |
 | Model checking | partial | Finite reachability and deadlock checks with shortest counterexamples |
@@ -166,6 +169,12 @@ cargo run --locked --features gpu -- science --target gpu --seed 42 --format jso
 ~~~
 
 The last two commands require a WebGPU adapter. The optional backend accelerates F32 tensor addition, subtraction and multiplication. The comparison reports the device, seed and maximum absolute error against a scalar calculation. See [ADR 0008](specification/0008-science.md).
+
+## Reproducible packages and profiling
+
+Publish a library to a local directory with `shiki publish numbers --registry store`. In a separate application, run `shiki add numbers --version '^0.1'`, then `shiki lock --registry ../store`. Commit the manifest and lock. Use `shiki check --locked --registry ../store` to populate a fresh cache and `shiki sbom --offline` to export CycloneDX JSON.
+
+`shiki profile examples/profile.shiki` measures the interpreter. Save a build record with `shiki build examples/hello.shiki --target native -o hello --format json > hello.json` and compare with `shiki abi hello --metadata hello.json`. See the [v0.9 specification review](specification/0012-distribution.md) for guarantees and limits.
 
 ## Local packages
 

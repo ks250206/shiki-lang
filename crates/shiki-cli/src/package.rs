@@ -1,9 +1,13 @@
-//! Local path packages. All dependency metadata is validated before linking.
+//! Source packages. All dependency metadata is validated before linking.
 //! Only source files reached through imports are passed to the interpreter.
-use super::{Package, Project};
+mod bundle;
+mod graph;
+use super::Project;
+pub use graph::{Options, open, resolve};
 use semver::Version;
+use semver::VersionReq;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::BTreeMap,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -117,11 +121,17 @@ pub fn scaffold(dir: &Path, init: bool, library: bool) -> Result<()> {
 
 fn read_manifest(root: &Path) -> Result<DocumentMut> {
     let file = root.join(MANIFEST);
-    let text = fs::read_to_string(&file).map_err(|e| error(&file, e))?;
+    let text =
+        String::from_utf8(bundle::read(&file, bundle::LIMIT)?).map_err(|e| error(&file, e))?;
     text.parse::<DocumentMut>().map_err(|e| error(&file, e))
 }
 
-fn dependencies(doc: &DocumentMut, file: &Path) -> Result<Vec<(String, PathBuf)>> {
+enum Dependency {
+    Path(PathBuf),
+    Registry(String, VersionReq),
+}
+
+fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Dependency>> {
     let invalid = |msg: &str| error(file, msg);
     let package = doc
         .get("package")
@@ -144,7 +154,13 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<Vec<(String, PathBuf)>
     {
         return Err(invalid("unsupported package.edition (expected 2026)"));
     }
-    let mut deps = vec![];
+    if package
+        .get("license")
+        .is_some_and(|x| x.as_str().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(invalid("invalid package.license"));
+    }
+    let mut deps = BTreeMap::new();
     if let Some(table) = doc.get("dependencies") {
         let table = table
             .as_table_like()
@@ -153,93 +169,47 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<Vec<(String, PathBuf)>
             if !valid_alias(alias) {
                 return Err(error(file, format!("invalid import alias '{alias}'")));
             }
-            let path = item
-                .as_table_like()
-                .filter(|dep| dep.len() == 1)
-                .and_then(|dep| dep.get("path"))
-                .and_then(Item::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    error(
-                        file,
-                        format!("dependency '{alias}' requires a local path only"),
-                    )
-                })?;
-            deps.push((alias.to_owned(), PathBuf::from(path)));
+            let table = item.as_table_like();
+            let get = |name: &str| table.and_then(|t| t.get(name)).and_then(Item::as_str);
+            let dep = if let Some(path) =
+                get("path").filter(|s| !s.is_empty() && table.is_some_and(|t| t.len() == 1))
+            {
+                Dependency::Path(PathBuf::from(path))
+            } else if let Some(req) = item.as_str().or_else(|| get("version")) {
+                let name = get("package").unwrap_or(alias);
+                if !valid_name(name)
+                    || table.is_some_and(|t| t.len() != 1 + usize::from(get("package").is_some()))
+                {
+                    return Err(invalid("invalid version dependency"));
+                }
+                Dependency::Registry(
+                    name.to_owned(),
+                    VersionReq::parse(req).map_err(|e| error(file, e))?,
+                )
+            } else {
+                return Err(error(
+                    file,
+                    format!("dependency '{alias}' needs a path or version"),
+                ));
+            };
+            deps.insert(alias.to_owned(), dep);
         }
     }
     Ok(deps)
 }
 
-#[derive(Default)]
-struct Graph {
-    packages: Vec<Package>,
-    ids: HashMap<PathBuf, usize>,
-    active: HashSet<usize>,
-}
-impl Graph {
-    fn visit(&mut self, root: PathBuf, manifest: &DocumentMut) -> Result<usize> {
-        let file = root.join(MANIFEST);
-        if let Some(&id) = self.ids.get(&root) {
-            if self.active.contains(&id) {
-                return Err(error(&file, "cyclic package dependency"));
-            }
-            return Ok(id);
-        }
-        if self.active.len() >= 64 {
-            return Err(error(&file, "package dependency depth limit exceeded"));
-        }
-        let id = self.packages.len();
-        self.ids.insert(root.clone(), id);
-        self.active.insert(id);
-        self.packages.push(Package {
-            src: root.join("src"),
-            deps: BTreeMap::new(),
-        });
-        for (alias, path) in dependencies(manifest, &file)? {
-            let dir = root
-                .join(&path)
-                .canonicalize()
-                .map_err(|e| error(&file, format!("dependency '{alias}': {e}")))?;
-            let dep = read_manifest(&dir)?;
-            let child = self.visit(dir.clone(), &dep)?;
-            if !dir.join("src/lib.shiki").is_file() {
-                return Err(error(
-                    &file,
-                    format!("dependency '{alias}' needs src/lib.shiki"),
-                ));
-            }
-            self.packages[id].deps.insert(alias, child);
-        }
-        self.active.remove(&id);
-        Ok(id)
+pub fn root(dir: Option<&Path>) -> Result<PathBuf> {
+    match dir {
+        Some(path) => path.canonicalize().map_err(|e| error(path, e)),
+        None => locate(),
     }
 }
 
-pub fn open(dir: Option<&Path>) -> Result<Project> {
-    let root = match dir {
-        Some(path) => path.canonicalize().map_err(|e| error(path, e))?,
-        None => locate()?,
-    };
-    let doc = read_manifest(&root)?;
-    let mut graph = Graph::default();
-    graph.visit(root, &doc)?;
-    let src = &graph.packages[0].src;
-    let entry = if src.join("main.shiki").is_file() {
-        src.join("main.shiki")
-    } else {
-        src.join("lib.shiki")
-    };
-    if !entry.is_file() {
-        return Err(error(src, "expected src/main.shiki or src/lib.shiki"));
-    }
-    Ok(Project {
-        entry,
-        packages: graph.packages,
-    })
+pub fn publish(dir: Option<&Path>, options: &Options) -> Result<()> {
+    bundle::publish(&root(dir)?, options.registry()?)
 }
 
-pub fn edit(alias: &str, add: Option<&Path>) -> Result<()> {
+pub fn edit(alias: &str, add: Option<&Path>, version: Option<&str>) -> Result<()> {
     let root = locate()?;
     let file = root.join(MANIFEST);
     let mut doc = read_manifest(&root)?;
@@ -251,10 +221,12 @@ pub fn edit(alias: &str, add: Option<&Path>) -> Result<()> {
         .or_insert(Item::Table(Table::new()))
         .as_table_like_mut()
         .ok_or_else(|| error(&file, "expected [dependencies] table"))?;
-    if let Some(dir) = add {
-        if deps.contains_key(alias) {
-            return Err(error(&file, "dependency already exists"));
-        }
+    if (add.is_some() || version.is_some()) && deps.contains_key(alias) {
+        return Err(error(&file, "dependency already exists"));
+    }
+    if let Some(req) = version {
+        deps.insert(alias, value(req));
+    } else if let Some(dir) = add {
         let dir = dir.canonicalize().map_err(|e| error(dir, e))?;
         let relative = pathdiff::diff_paths(&dir, &root).unwrap_or(dir);
         let mut dep = InlineTable::new();
@@ -267,7 +239,7 @@ pub fn edit(alias: &str, add: Option<&Path>) -> Result<()> {
         return Err(error(&file, "unknown dependency"));
     }
     // Validate first, then atomically replace the manifest without reformatting unrelated entries.
-    Graph::default().visit(root.clone(), &doc)?;
+    graph::validate_edit(&root, &doc)?;
     if file.is_symlink() {
         return Err(error(&file, "cannot replace a symlinked manifest"));
     }

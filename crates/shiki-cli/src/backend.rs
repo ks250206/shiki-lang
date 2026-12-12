@@ -1,4 +1,6 @@
-use shiki_interpreter::Checked;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use shiki_interpreter::{ABI_VERSION, Checked};
 use shiki_syntax::{Diagnostic, Fallible, Span};
 use std::{fs, path::Path, process::Command};
 
@@ -28,16 +30,69 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
     Some(Diagnostic::new(code, span, msg))
 }
 
+const HOST: &str = env!("SHIKI_TARGET");
+const WASI: &str = "wasm32-wasip1";
+
+fn metadata(path: &Path, backend: &str) -> Fallible<serde_json::Value> {
+    let mut file = fs::File::open(path).map_err(io)?;
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(err("expected regular artifact"));
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(io)?;
+    Ok(
+        json!({"schemaVersion":1,"abiVersion":ABI_VERSION,"compilerVersion":env!("CARGO_PKG_VERSION"),
+        "backend":backend,"target":if backend=="wasm"{WASI}else{HOST},"features":[],
+        "sha256":format!("{:x}",hash.finalize())}),
+    )
+}
+
+/// Compare a trusted build record without loading or executing the artifact.
+pub fn abi(args: &[&str]) -> Fallible<()> {
+    let record = match args {
+        [] => {
+            json!({"schemaVersion":1,"abiVersion":ABI_VERSION,"compilerVersion":env!("CARGO_PKG_VERSION"),
+            "targets":{"native":HOST,"wasm":WASI},"wasmExports":["_start","shiki_abi_version"]})
+        }
+        [artifact, "--metadata", path] => {
+            use std::io::Read;
+            let file = fs::File::open(path).map_err(io)?;
+            let info = file.metadata().map_err(io)?;
+            if !info.is_file() || info.len() > 65536 {
+                return Err(err("expected regular metadata file up to 64 KiB"));
+            }
+            let expected: serde_json::Value =
+                serde_json::from_reader(file.take(65537)).map_err(|e| err(e.to_string()))?;
+            let backend = match expected["backend"].as_str() {
+                Some(b @ ("native" | "wasm")) => b,
+                _ => return Err(err("expected native or wasm metadata")),
+            };
+            let actual = metadata(Path::new(artifact), backend)?;
+            if actual != expected {
+                return Err(err("incompatible build metadata or SHA-256 mismatch"));
+            }
+            actual
+        }
+        _ => return Err(err("expected shiki abi [artifact --metadata FILE]")),
+    };
+    println!("{record}");
+    Ok(())
+}
+
 const RUNNER: &str = r#"
 const {readFileSync}=require('node:fs');
 const {WASI}=require('node:wasi');
 const bytes=readFileSync(process.argv[1]);
 if(!WebAssembly.validate(bytes)) throw Error("invalid WebAssembly");
 const moduleWasm = new WebAssembly.Module(bytes);
+const exportsWasm=WebAssembly.Module.exports(moduleWasm);
+for (const name of ['_start','shiki_abi_version']) {
+ if(!exportsWasm.some(e=>e.kind==='function' && e.name===name))throw Error('missing export '+name);
+}
 if(process.argv[2]==='run'){
  const wasi=new WASI({version:'preview1',args:['shiki'],env:{},preopens:{},returnOnExit:true});
  const instance=new WebAssembly.Instance(moduleWasm,{wasi_snapshot_preview1:wasi.wasiImport});
- if(instance.exports.shiki_abi_version()!==3)throw Error('unsupported Shiki ABI');
+ if(instance.exports.shiki_abi_version()!==Number(process.argv[3]))throw Error('unsupported Shiki ABI');
  process.exitCode=wasi.start(instance);
 }
 "#;
@@ -47,6 +102,7 @@ pub fn compile(
     target: &str,
     output: Option<&str>,
     input: &Path,
+    json: bool,
 ) -> Fallible<()> {
     let suffix = match target {
         "native" => std::env::consts::EXE_EXTENSION,
@@ -71,8 +127,14 @@ pub fn compile(
         "-Cdebuginfo=0",
         "-Cstrip=symbols",
     ]);
+    rustc
+        .arg("--remap-path-prefix")
+        .arg(format!("{}=/shiki", dir.path().display()));
+    rustc
+        .arg("--target")
+        .arg(if target == "wasm" { WASI } else { HOST });
     if target == "wasm" {
-        rustc.args(["--target=wasm32-wasip1", "-Clink-arg=-zstack-size=16777216"]);
+        rustc.arg("-Clink-arg=-zstack-size=16777216");
     }
     if target == "mir" {
         rustc.arg("--emit=mir");
@@ -94,7 +156,8 @@ pub fn compile(
             let mut node = Command::new("node");
             node.args(["--no-warnings", "--input-type=commonjs", "-e", RUNNER])
                 .arg(&binary)
-                .arg(if run { "run" } else { "validate" });
+                .arg(if run { "run" } else { "validate" })
+                .arg(ABI_VERSION.to_string());
             node
         } else {
             Command::new(&binary)
@@ -126,7 +189,11 @@ pub fn compile(
         let tmp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
         fs::copy(&binary, tmp.path()).map_err(io)?;
         tmp.persist(&path).map_err(|e| io(e.error))?;
-        println!("{}", path.display());
+        if json {
+            println!("{}", metadata(&binary, target)?);
+        } else {
+            println!("{}", path.display());
+        }
     }
     Ok(())
 }

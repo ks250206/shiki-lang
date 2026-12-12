@@ -40,6 +40,8 @@ shiki build square.shiki --target native -o square
 
 Windows では実行ファイル名を `square.exe` にします。`wasm` は WASI Preview 1 に対応したモジュールです。Node.js の WebAssembly API で検証してから保存します。ブラウザ上の [Playground](../../playground/) は、入力を直接評価する WebAssembly 版インタプリタを使っています。
 
+[実行時間の測定と ABI](../profile/) では、ビルド時の情報を JSON に保存して照合する方法を紹介します。
+
 ## 中間表現を調べる
 
 `shiki build square.shiki --target mir -o square.mir` で、生成コードの制御フローと値の受け渡しを読めます。MIR の表記は Rust のバージョンによって変わります。
