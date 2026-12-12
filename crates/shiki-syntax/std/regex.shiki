@@ -65,3 +65,9 @@ pub fn captures_all(pattern: String, text: String) -> Result[Array[Array[Option[
 pub fn split(pattern: String, text: String) -> Result[Array[String], String] {
   Regex.split(pattern, text)
 }
+
+impl Match {
+  // UTF-8 byte length of the matched span (matching String.byte_len).
+  pub fn byte_len(self: Self) -> Int { self.end - self.start }
+  pub fn is_empty(self: Self) -> Bool { self.start == self.end }
+}

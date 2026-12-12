@@ -29,3 +29,8 @@ pub async fn v4() -> Result[UUID, String] effects { Async, Random } {
   let value = await Uuid.v4()
   parse(value?)
 }
+
+impl UUID {
+  pub fn to_string(self: Self) -> String { self.canonical }
+  pub fn to_bytes(self: Self) -> Result[Array[Int], String] { Uuid.bytes(self.canonical) }
+}

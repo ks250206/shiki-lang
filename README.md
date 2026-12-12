@@ -63,6 +63,8 @@ The [roadmap](https://ks250206.github.io/shiki-lang/reference/roadmap/) tracks t
 
 The neural network example fits XOR with two dense layers and Adam, then reloads its weights. The plotting example shares one chart definition across SVG, Playground and offline notebooks. Run `shiki notebook examples/plot/notebook.shiki --html > histogram.html` for an interactive histogram.
 
+Browse the [standard library reference](https://ks250206.github.io/shiki-lang/reference/std/) and [ADR 0067 (proposed standard API conventions)](specification/0067-stdlib-api.md). Following ADR 0067, standard modules expose constructors as module functions, value-specific operations as `impl` methods (such as `date.add_months(1)?`, `img.to_gray()?.resize(4, 2)?`, `df.group_by("k")?.mean("v")?`, `req.with_header(...)`), and named option structs for multi-parameter configurations (`CropRect`, `PeakOptions`, `SolveOptions`, `OdeOptions`, `CorsOptions`, etc.), while retaining existing module functions for backward compatibility.
+
 ## Try Shiki
 
 Install stable Rust with Cargo and a C toolchain. From the repository root, run

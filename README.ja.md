@@ -55,6 +55,8 @@ cargo install --locked --path crates/shiki-cli
 
 ニューラルネットワークの例では Adam で XOR を学習します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
 
+標準モジュールの公開 API は [標準ライブラリリファレンス](https://ks250206.github.io/shiki-lang/reference/std/) と [ADR 0067（標準 API の設計規約案）](specification/0067-stdlib-api.md) を参照してください。ADR 0067 に沿い、値の構築・復元はモジュール関数、値に固有の操作は `impl` メソッド（例: `d.add_months(1)?`、`img.to_gray()?.resize(4, 2)?`、`df.group_by("k")?.mean("v")?`、`req.with_header(...)`）、複数設定を受け取る関数では名前付きフィールドのオプション構造体（`CropRect`、`PeakOptions`、`SolveOptions`、`OdeOptions`、`CorsOptions` など）を推奨の入口としつつ、既存のモジュール関数も後方互換として維持しています。
+
 [単位とテンソル](https://ks250206.github.io/shiki-lang/guide/science/) · [インピーダンス解析](https://ks250206.github.io/shiki-lang/guide/eis/) · [FFT](https://ks250206.github.io/shiki-lang/guide/fft/) · [最小二乗法](https://ks250206.github.io/shiki-lang/guide/linear/) · [型状態](https://ks250206.github.io/shiki-lang/guide/typestate/) · [CSVとJSON](https://ks250206.github.io/shiki-lang/guide/data-exchange/)
 
 ## 他言語から呼び出す

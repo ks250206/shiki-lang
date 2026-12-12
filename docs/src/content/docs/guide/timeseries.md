@@ -81,6 +81,8 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ピーク位置は 0 秒、幅は約 2.36 秒、測定区間全体の積分は約 7.52 mC です。複数のピークから 1 つの面積を求める場合は、対象の区間を切り出してから[台形積分](../numerics/)に渡します。
 
+同型の数値引数が並ぶ `savitzky_golay` と `find_peaks` には、ADR 0067 に沿った名前付き設定構造体を使う `sig.savitzky_golay_with(corrected, sig.SavitzkyGolayOptions { window: 9, degree: 3, order: 0, step: 0.1 })?` と `sig.find_peaks_with(smoothed, sig.PeakOptions { min_height: 1.0, min_width: 10.0, min_prominence: 2.0 })?` を推奨します。
+
 ### ベースラインを決める
 
 `subtract_linear_baseline(x, y, left, right)` は指定した添字の 2 点を通る直線を引きます。背景が曲がっている場合は `subtract_baseline(x, y, anchors, degree)` で、ピークを除いた点の添字を昇順に指定します。例えば `anchors = [0, 1, 2, 118, 119, 120]`、`degree = 2` なら両端の 6 点に二次式を最小二乗で当てはめ、全点から差し引きます。次数は 0〜8 で、異なる座標が次数より多く必要です。
