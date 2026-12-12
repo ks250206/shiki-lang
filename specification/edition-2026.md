@@ -56,13 +56,16 @@ expr       = prefix { postfix | binary prefix | "|>" ref [ [typeArgs] arguments 
 prefix     = { "-" | "!" } primary
 postfix    = "." decimalIndex | arguments | "[" expr "]" | "." id | "?"
 arguments  = "(" list(expr) ")"
-primary    = tuple(expr) | "break" | "continue" | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
+primary    = tuple(expr) | "break" [expr] | "continue" | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
            | ref "{" members(initializer) "}" | block
            | "fn" "(" list(parameter) ")" [ "->" type ] block
-           | "if" expr block [ "else" ( block | conditional ) ]
-           | "while" expr { loopSpec sep } block
+           | conditional
+           | "while" condition { loopSpec sep } block
+           | "loop" { loopSpec sep } block
            | "for" pattern "in" expr { loopSpec sep } block
            | "match" expr "{" members(arm) "}" | "return" [expr]
+condition   = [ "let" pattern "=" ] expr
+conditional = "if" condition block [ "else" ( block | conditional ) ]
 initializer = id ":" expr
 loopSpec    = ( "invariant" | "decreases" ) expr
 arm         = pattern [ "if" expr ] "=>" expr
@@ -71,8 +74,18 @@ pattern     = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ]
 
 - `module` と `import` は次の項目の前に `sep` が必要。`ref` の先頭が import 別名のときは次の名前をそのモジュールで解決する。型のコンストラクタや `Map.new`、`Set.new`、`T.try_from` は修飾名として解決し、それ以外のドットはフィールドまたはメソッドを選ぶ。
 - `conditional` は `if` から始まる同じ規則。条件、ループの対象、契約、`match` の対象の最上位で構造体を構築するときは丸括弧で囲む。`literal` は文字、文字列、数値、`true`、`false`。`patternLiteral` は浮動小数点以外のリテラルで、整数には負号を許す。大文字で始まるパターン名はコンストラクタとして扱う。
-- `binary` は [演算子表](edition-2026.json) の優先度 3 から 13。大きい値ほど強く、後置は 15、単項は 14、パイプは 2。負号の直後の整数は一つの符号付き値として扱う。二項演算は左結合。比較同士と範囲同士の連鎖は括弧を必要とする。`a |> f(b)` は `f(a, b)` に展開する。
-- 丸括弧、角括弧の直下の改行は空白。二項演算子の直後など式を必要とする場所では改行を許す。`return` の直後が区切りなら値は Unit。ブロック末尾の式は直後が改行だけでもブロックの値となる。末尾のセミコロンやコンマは値を破棄する。末尾に値がなければ Unit。
+- `binary` は [演算子表](edition-2026.json) の優先度 3 から 14。大きい値ほど強く、後置は 15、べき乗は 14、パイプは 2。単項は後置の次、べき乗より先に結合する。負号の直後の整数は一つの符号付き値として扱う。べき乗 `**` は右結合、他の二項演算は左結合。比較同士と範囲同士の連鎖は括弧を必要とする。`a |> f(b)` は `f(a, b)` に展開する。
+- 丸括弧、角括弧の直下の改行は空白。二項演算子の直後など式を必要とする場所では改行を許す。`return` または `break` の直後が区切りなら値は Unit。ブロック末尾の式は直後が改行だけでもブロックの値となる。末尾のセミコロンやコンマは値を破棄する。末尾に値がなければ Unit。
+
+## パターンを使った条件とループの値
+
+`if let p = e { a } else { b }` は `match e { p => { a }, _ => { b } }` の意味を持つ。対象 `e` の評価は 1 回で、成功した分岐にだけ名前を束縛する。暗黙の失敗分岐は到達不能でも許す。通常の `match` では網羅性と到達可能性を引き続き検査する。`else` を省略した場合は空のブロックと同じである。分岐の合流点での型検査とアフィン値の移動検査は `match` と共通である。
+
+`while let p = e { body }` は無条件の反復の中で毎回 `e` を評価し、照合に失敗したら直ちに抜ける。各回の束縛は独立し、反復の外側にあるアフィン値は消費できない。ループ契約は照合の前と通常の反復終了時に検査し、照合に失敗した場合は `break` と同様にその回の終了時検査を行わない。
+
+`loop` の本体は `Unit` または `Never`。最内の `loop` を抜ける `break expr` は `expr` を一度評価してから `defer` を実行し、その値をループ式の結果とする。値なしの `break` は `Unit`。各 `break` で返す値の型を統一し、値を返す経路がない式は `Never` とする。`while`、`while let`、`for` に値付きの `break` を使うと `SHK-T005` になる。
+
+`**` は両辺が `Int` または両辺が `F64` のときに使える。整数の指数は 0 以上で、`0 ** 0` は 1。負の指数は `SHK-R007`、オーバーフローは `SHK-R001`。浮動小数点は `powf` 相当のべき乗を計算する。`-2 ** 2` は 4 で、`2 ** 3 ** 2` は 512。整数の `^` はビット XOR のままとする。
 
 ## v1.1 の総称型と反復
 
@@ -94,8 +107,10 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 2. エントリは引数なしの `main`。受け手、引数、演算のオペランドを左から評価する。`&&` と `||` は短絡し、`if` は選択した枝だけを評価する。`match` は上から最初にパターンとガードが成立した枝を選び、ガードのある枝を網羅性の根拠にしない。`for` は失敗しないパターンを必要とする。
 3. `Int` と `I64` は同じ符号付き 64 ビット整数。加減乗除、単項負号、剰余で表現できない結果は `SHK-R001`。除算は 0 方向に切り捨て、剰余の符号は被除数に従う。`Int.MIN` と `-1` の除算・剰余はともにオーバーフロー。ゼロ除算は `SHK-R002`。シフト数は 0 以上ビット幅未満、左シフトは上位ビットを捨て、右シフトは符号付きなら符号拡張、符号なしなら 0 拡張する。幅ごとの境界と丸めは [ADR 0032](0032-precision.md) に従う。`F64` への暗黙変換はない。浮動小数点比較は IEEE 754 に従う。
 4. `?` は `Some`、`Ok` の中身を返す。`None`、`Err` は同じ種類の戻り型を持つ関数から早期に戻る。エラー型は一致が必要。`requires` は本体の前、`ensures` は早期返却を含む正常終了時に引数と `result` を使って検査する。偽の `assert` は `SHK-R003`、契約違反は `SHK-R004`。`print` と `println` は Console 効果を要する。後者は末尾に LF を一つ加える。
-5. `Array` は 0 始まり。範囲外の添字は `SHK-R007`、`get` は `None`。`Map` と `Set` のキーは固定幅整数（Int を含む）、Bool、Char、String。辞書と集合はキーの昇順に反復する。`..<` は終端を含まず、`..=` は含む。降順の範囲は空。`map`、`filter`、`take` は遅延評価し、走査ごとにカウンタを初期化する。
+5. `Array` は 0 始まり。範囲外の添字は `SHK-R007`、`get` は `None`。`Map` と `Set` のキーは固定幅整数（Int を含む）、Bool、Char、String。辞書と集合はキーの昇順に反復する。`..<` は終端を含まず、`..=` は含む。降順の範囲は空。Iterator の `map`、`filter`、`take` は遅延評価し、走査ごとにカウンタを初期化する。
 6. [標準メソッド一覧](edition-2026.json) の `T`、`U`、`E`、`K`、`V` は型変数。`unwrap_or` は通常の呼び出しと同じく引数を必ず評価する。`checked_` 系は整数のオーバーフローとゼロ除算を `None` に変換する。`String.to_int` は省略可能な先頭の符号と 1 個以上の ASCII 十進数字だけを受理し、失敗時は `None`。`trim` は両端の Unicode 空白を除去する。`len` と `get` はスカラー値単位、`byte_len` は UTF-8 のバイト数。`split` は区切りの一致を左から重ならないように消費し、空要素を残す。空の区切りは先頭、スカラー間、末尾で一致する。
+7. `Option[T]` と `Result[T, E]` の `map` と `and_then` は `Some` と `Ok` の場合にのみ純粋な関数を 1 回呼ぶ。`map` は結果を同じ種類の成功値で包み、`and_then` は関数の返した `Option[U]` または `Result[U, E]` を返す。`None` と `Err` はそのまま伝える。`Option.filter` は成功値が述語を満たすときだけ残す。述語に渡した値を再利用するのでアフィン型には使えない。`Option.or_else` は `None` の場合のみ引数なしの関数を呼ぶ。`Result.ok()` と `err()` は対応する側を `Some` として取り出し、もう片方では `None` を返す。
+8. `unwrap_or_else` は欠損時には引数なし、失敗時にはエラーを引数として代替値を計算する。`unwrap` と `expect(message)` は成功値を返し、欠損時や失敗時は呼び出し範囲に `SHK-R003` のトラップを起こす。`expect` の診断には指定したメッセージを用いる。
 
 診断の規定は [JSON スキーマ](diagnostic.schema.json)、互換性の適用条件は [ADR 0013](0013-compatibility.md) に従う。
 

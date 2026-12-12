@@ -48,8 +48,13 @@ fn any_expr(e: &Expr, predicate: &mut impl FnMut(&Expr) -> bool) -> bool {
         Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
         Index(x, y) | Binary(_, x, y) => visit(x) || visit(y),
         Closure(c) => visit(&c.body),
-        Construct(_, x, _) | Unary(_, x) | Field(x, _) | Try(x) | Return(Some(x)) => visit(x),
-        Break | Continue | Lit(_) | Var(_) | Return(None) => false,
+        Construct(_, x, _)
+        | Unary(_, x)
+        | Field(x, _)
+        | Try(x)
+        | Return(Some(x))
+        | Break(Some(x)) => visit(x),
+        Break(None) | Continue | Lit(_) | Var(_) | Return(None) => false,
     }
 }
 
@@ -101,6 +106,12 @@ fn solve(script: &str, start: Instant, limit: Duration) -> io::Result<Option<Str
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+fn unsupported(error: vc::Unsupported) -> Value {
+    let span = error.span;
+    json!({"status":"unknown","reason":error.reason,
+        "span":{"file":span.file,"startByte":span.start,"endByte":span.end}})
+}
+
 fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     let start = Instant::now();
     let run = |s: &str| solve(s, start, Duration::from_millis(ms.into()));
@@ -183,7 +194,9 @@ fn verify_group(
         let dependency = match vc::generate(f, p, checked, strict, false) {
             Ok(q) => q,
             Err(reason) => {
-                return Ok(json!({"status":"unknown","dependency":name,"reason":reason}));
+                let mut report = unsupported(reason);
+                report["dependency"] = json!(name);
+                return Ok(report);
             }
         };
         let left = Duration::from_millis(ms.into()).saturating_sub(start.elapsed());
@@ -212,7 +225,7 @@ pub fn function(
             result["obligations"] = json!(q.obligations.len());
             result
         }
-        Err(reason) => json!({"status":"unknown","reason":reason}),
+        Err(error) => unsupported(error),
     }
 }
 
@@ -267,7 +280,7 @@ pub fn run(
                         result["obligations"] = json!(q.obligations.len());
                         result
                     }
-                    Err(reason) => json!({"status":"unknown","reason":reason}),
+                    Err(error) => unsupported(error),
                 }
             }
         };

@@ -50,6 +50,11 @@ fn current() -> Snapshot {
 
 fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     let mut changes = vec![];
+    // Two adjacent stars were never a valid expression in Edition 2026.
+    // Permit this one new token on older snapshots, keeping every old
+    // operator and precedence mandatory (including an existing ** entry).
+    let mut operators = old.operators.clone();
+    operators.entry("**".to_owned()).or_insert(14);
     // Adding a reserved name can break an otherwise unchanged source file.
     for (key, same) in [
         ("schemaVersion", old.schema_version == new.schema_version),
@@ -62,7 +67,7 @@ fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
         ("lockSchema", old.lock_schema == new.lock_schema),
         ("reserved", old.reserved == new.reserved),
         ("effects", old.effects.is_subset(&new.effects)),
-        ("operators", old.operators == new.operators),
+        ("operators", operators == new.operators),
         ("types", old.types == new.types),
         ("values", old.values == new.values),
     ] {

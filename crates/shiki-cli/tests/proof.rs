@@ -660,3 +660,42 @@ fn symbolic_float_inputs_are_constrained_before_conversion() {
     );
     assert!(report["functions"][0]["counterexample"]["model"].is_string());
 }
+
+#[test]
+fn if_let_proves_as_match_and_unmodeled_constructs_report_byte_ranges() {
+    let checked = r#"
+        fn get(x:Option[Int])->Int
+        ensures result == x.unwrap_or(0)
+        { if let Some(n)=x { n } else { 0 } }
+        fn update(x:Option[Int])->Int
+        ensures result == x.unwrap_or(0)
+        { let mut y=0; if let Some(n)=x { y=n }; y }
+    "#;
+    if Command::new("z3").arg("--version").output().is_ok() {
+        let out = run(checked, &["prove", "--profile", "strict"], false);
+        assert!(out.status.success(), "{}", result(&out));
+        for row in result(&out)["functions"].as_array().unwrap() {
+            assert_eq!(row["status"], "proven");
+        }
+    }
+    for (expression, reason) in [
+        ("loop { break 1 }", "loop"),
+        ("while let Some(n)=x { break }", "while let"),
+        ("2 ** 3", "exponentiation"),
+        ("x.unwrap()", "Option"),
+        ("x.map(fn(n:Int){n+1})", "Option"),
+    ] {
+        let src = format!("// 式\nfn f(x:Option[Int]){{ {expression}; assert true }}");
+        let out = run(&src, &["prove", "--profile", "strict"], true);
+        assert!(!out.status.success());
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "unknown", "{row}");
+        assert!(row["reason"].as_str().unwrap().contains(reason), "{row}");
+        let span = &row["span"];
+        let start = src.find(expression).unwrap();
+        assert_eq!(
+            span,
+            &serde_json::json!({"file":0,"startByte":start,"endByte":start+expression.len()})
+        );
+    }
+}

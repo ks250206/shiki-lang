@@ -466,7 +466,8 @@ impl Scope<'_> {
         use ExprKind::*;
         let base = self.locals.len();
         match &mut e.kind {
-            Break | Continue | Lit(_) | Return(None) => {}
+            Break(None) | Continue | Lit(_) | Return(None) => {}
+            Break(Some(v)) => self.expr(v)?,
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
                 if !n

@@ -251,7 +251,7 @@ fn infer_program<'a>(
                 generator_or_defer: &mut generator_or_defer,
                 deferred: false,
                 contract: true,
-                in_loop: false,
+                in_loop: LoopTarget::Outside,
                 moved: HashSet::new(),
                 repeat_base: 0,
                 locals: vec![HashMap::new()],
@@ -446,6 +446,14 @@ fn infer_program<'a>(
 
 pub(crate) const MAX_TASKS: usize = 32;
 
+#[derive(Default)]
+enum LoopTarget {
+    #[default]
+    Outside,
+    Unit,
+    Value(Ty),
+}
+
 struct Checker<'a> {
     recovery: &'a Recovery,
     globals: &'a Globals<'a>,
@@ -468,7 +476,7 @@ struct Checker<'a> {
     generator_or_defer: &'a mut Option<Span>,
     deferred: bool,
     contract: bool,
-    in_loop: bool,
+    in_loop: LoopTarget,
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
     repeat_base: usize,
@@ -1439,6 +1447,17 @@ impl Checker<'_> {
         if let Some(signature) = method {
             return self.apply_declared(name, signature, args);
         }
+        // filter both passes the payload to the predicate and can return
+        // it unchanged. A moving callback would duplicate an affine handle.
+        if let Ty::Option(t) = &ty
+            && name.text == "filter"
+        {
+            self.inf.copy_required.push((
+                *t.clone(),
+                name.span,
+                "Option.filter requires a reusable payload",
+            ));
+        }
         // A dotted call on a record applies the value stored in the field.
         if let Ty::Named(record, _) = &ty
             && record != TUPLE
@@ -1673,6 +1692,7 @@ impl Checker<'_> {
             }
             "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
+            "**" if matches!(ty, Ty::Int | Ty::F64) => ty,
             "+" if ty == Ty::String => ty,
             "+" | "-" if matches!(ty, Ty::Numeric(_) | Ty::Shape(..)) => ty,
             "*" | "/" if matches!(ty, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..)) => ty,
@@ -1953,13 +1973,30 @@ impl Checker<'_> {
                     result
                 }
             }
-            Break | Continue => {
-                if self.contract || !self.in_loop {
+            Break(_) | Continue => {
+                if self.contract || matches!(self.in_loop, LoopTarget::Outside) {
                     return Err(Diagnostic::new(
                         "SHK-T005",
                         span,
                         "break and continue require a loop body outside contracts",
                     ));
+                }
+                if let Break(value) = &expr.kind {
+                    if matches!(self.in_loop, LoopTarget::Unit) && value.is_some() {
+                        return Err(Diagnostic::new(
+                            "SHK-T005",
+                            span,
+                            "only loop accepts a break value",
+                        ));
+                    }
+                    let ty = match value {
+                        Some(v) => self.expr(v)?,
+                        None => Ty::Unit,
+                    };
+                    if let LoopTarget::Value(previous) = &self.in_loop {
+                        let joined = self.join(previous.clone(), ty, span)?;
+                        self.in_loop = LoopTarget::Value(joined);
+                    }
                 }
                 Ty::Never
             }
@@ -1975,7 +2012,7 @@ impl Checker<'_> {
                 self.pattern(pattern, element, &mut HashSet::new())?;
                 coverage::irrefutable(self.globals, pattern)?;
                 self.loop_spec(spec)?;
-                let outer_loop = std::mem::replace(&mut self.in_loop, true);
+                let outer_loop = std::mem::replace(&mut self.in_loop, LoopTarget::Unit);
                 self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
                 self.in_loop = outer_loop;
@@ -1990,14 +2027,18 @@ impl Checker<'_> {
                 let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.loop_spec(spec)?;
-                let outer_loop = std::mem::replace(&mut self.in_loop, true);
+                let target = if spec.form == LoopForm::Loop {
+                    LoopTarget::Value(Ty::Never)
+                } else {
+                    LoopTarget::Unit
+                };
+                let outer_loop = std::mem::replace(&mut self.in_loop, target);
                 self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
-                self.in_loop = outer_loop;
-                if cond_ty == Ty::Never {
-                    Ty::Never
-                } else {
-                    Ty::Unit
+                match std::mem::replace(&mut self.in_loop, outer_loop) {
+                    _ if cond_ty == Ty::Never => Ty::Never,
+                    LoopTarget::Value(result) => result,
+                    _ => Ty::Unit,
                 }
             }
             Match(value, arms) => {

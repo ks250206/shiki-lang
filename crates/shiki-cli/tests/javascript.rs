@@ -185,6 +185,7 @@ fn compare_execution_and_trap_spans() {
     };
     for fixture in [
         "contracts",
+        "branching",
         "classify",
         "option",
         "order",

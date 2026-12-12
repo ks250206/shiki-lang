@@ -21,7 +21,7 @@ type Eval = Result<Value, Exit>;
 const UNIT: Value = Value::Lit(Literal::Unit);
 
 enum Exit {
-    Break,
+    Break(Value),
     Continue,
     Return(Value),
     Trap(Diagnostic),
@@ -280,7 +280,7 @@ impl Vm<'_> {
         } else {
             match self.expr(&f.body, &mut env) {
                 Ok(v) | Err(Exit::Return(v)) => v,
-                Err(Exit::Break | Exit::Continue) => unreachable!("checked loop control"),
+                Err(Exit::Break(_) | Exit::Continue) => unreachable!("checked loop control"),
                 Err(Exit::Trap(e)) => return Err(e),
             }
         };
@@ -761,7 +761,14 @@ impl Vm<'_> {
                     UNIT
                 }
             }
-            Break => return Err(Exit::Break),
+            Break(v) => {
+                let result = if let Some(v) = v {
+                    self.expr(v, env)?
+                } else {
+                    UNIT
+                };
+                return Err(Exit::Break(result));
+            }
             Continue => return Err(Exit::Continue),
             For(pattern, items, spec, body) => {
                 let outer = env.len();
@@ -780,7 +787,7 @@ impl Vm<'_> {
                     env.truncate(outer);
                     match result {
                         Ok(_) | Err(Exit::Continue) => Ok(false),
-                        Err(Exit::Break) => Ok(true),
+                        Err(Exit::Break(_)) => Ok(true),
                         Err(exit) => Err(exit),
                     }
                 })?;
@@ -799,7 +806,7 @@ impl Vm<'_> {
                     env.truncate(outer);
                     match result {
                         Ok(_) | Err(Exit::Continue) => {}
-                        Err(Exit::Break) => break,
+                        Err(Exit::Break(v)) => return Ok(v),
                         Err(exit) => return Err(exit),
                     }
                     self.contract(&spec.invariants, env, "invariant")?;
@@ -976,7 +983,7 @@ impl Session {
         let result = match eval {
             Ok(v) => v,
             Err(Exit::Trap(d)) => return Err(d),
-            Err(Exit::Return(_) | Exit::Break | Exit::Continue) => {
+            Err(Exit::Return(_) | Exit::Break(_) | Exit::Continue) => {
                 return Err(Diagnostic::new(
                     "SHK-T005",
                     Span::default(),

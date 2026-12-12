@@ -417,6 +417,14 @@ impl Value {
                     "+" => a.checked_add(b),
                     "-" => a.checked_sub(b),
                     "*" => a.checked_mul(b),
+                    "**" if b < 0 => {
+                        return Err(Diagnostic::new(
+                            "SHK-R007",
+                            span,
+                            "negative integer exponent",
+                        ));
+                    }
+                    "**" => shiki_syntax::checked_int_pow(a, b),
                     "/" => a.checked_div(b),
                     "%" => a.checked_rem(b),
                     "&" => Some(a & b),

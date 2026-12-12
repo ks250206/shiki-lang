@@ -8,7 +8,7 @@ pub struct Closure(fn(&Captures, Vec<V>, usize) -> Fallible<V>);
 type Eval = Result<V, Flow>;
 enum Flow {
     Return(V),
-    Break,
+    Break(V),
     Continue,
     Trap(Diagnostic),
 }
@@ -29,7 +29,7 @@ fn finish(r: Eval) -> Fallible<V> {
     match r {
         Ok(v) | Err(Flow::Return(v)) => Ok(v),
         Err(Flow::Trap(d)) => Err(d),
-        Err(Flow::Break | Flow::Continue) => unreachable!("checked loop control"),
+        Err(Flow::Break(_) | Flow::Continue) => unreachable!("checked loop control"),
     }
 }
 fn cleaned(result: Eval, cleanup: Eval) -> Eval {
@@ -41,7 +41,7 @@ fn cleaned(result: Eval, cleanup: Eval) -> Eval {
 fn stop(result: Eval) -> Result<bool, Flow> {
     match result {
         Ok(_) | Err(Flow::Continue) => Ok(false),
-        Err(Flow::Break) => Ok(true),
+        Err(Flow::Break(_)) => Ok(true),
         Err(error) => Err(error),
     }
 }

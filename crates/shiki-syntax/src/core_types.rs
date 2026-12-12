@@ -22,6 +22,18 @@ impl Diagnostic {
 }
 pub type Fallible<T> = Result<T, Diagnostic>;
 
+/// Compute Int powers identically at compile time and on runtime targets.
+/// Only 0 and ±1 can produce an i64 result beyond the u32 exponent limit.
+pub fn checked_int_pow(base: i64, exponent: i64) -> Option<i64> {
+    match (base, exponent) {
+        (_, ..0) => None,
+        (_, 0) | (1, _) => Some(1),
+        (0, _) => Some(0),
+        (-1, n) => Some(if n & 1 == 0 { 1 } else { -1 }),
+        (x, n) => x.checked_pow(u32::try_from(n).ok()?),
+    }
+}
+
 // I64 uses the existing Int representation. Keep the other widths distinct
 // even when their values fit in an Int. Checked operations use the target
 // width, including for signed MIN % -1 and the full U128 range.

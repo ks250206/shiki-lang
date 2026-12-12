@@ -30,6 +30,7 @@ fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
                     | "if"
                     | "while"
                     | "in"
+                    | "break"
                     | "return"
                     | "yield"
                     | "assert"
@@ -59,6 +60,7 @@ fn unary(prev: &str) -> bool {
             | "+"
             | "-"
             | "*"
+            | "**"
             | "/"
             | "%"
             | "!"
@@ -87,6 +89,7 @@ fn unary(prev: &str) -> bool {
             | "=>"
             | "if"
             | "while"
+            | "break"
             | "return"
             | "yield"
             | "in"
@@ -138,7 +141,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
         } else if prev == "{"
             && matches!(
                 word,
-                "let" | "assert" | "while" | "for" | "return" | "yield" | "defer"
+                "let" | "assert" | "while" | "loop" | "for" | "return" | "yield" | "defer"
             )
         {
             breaks = breaks.max(1);

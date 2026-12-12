@@ -462,6 +462,7 @@ impl Lower<'_> {
             | "find" | "reduce" | "try_fold" | "sorted" | "lines" | "join_path" | "parent"
             | "file_name" | "to_fixed" | "starts_with" | "ends_with" | "unwrap_or" | "is_none"
             | "is_some" | "is_ok" | "is_err" | "ok_or" | "map_err" | "stop_gradient"
+            | "and_then" | "or_else" | "unwrap" | "expect" | "unwrap_or_else" | "ok" | "err"
             | "coordinates" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
@@ -746,8 +747,13 @@ impl Lower<'_> {
                     .line(s, format!("$result = {value}; break $exit;"));
                 return Ok("undefined".into());
             }
-            Break | Continue => {
-                let target = if matches!(e.kind, Break) {
+            Break(_) | Continue => {
+                if let Break(Some(value)) = &e.kind {
+                    let output = self.expr(value)?;
+                    self.module
+                        .line(s, format!("out{} = {output};", self.current_loop));
+                }
+                let target = if matches!(e.kind, Break(_)) {
                     "loop"
                 } else {
                     "step"
@@ -759,6 +765,9 @@ impl Lower<'_> {
             While(cond, spec, body) => {
                 let id = self.fresh();
                 self.guards(&spec.invariants, "invariant")?;
+                if spec.form == LoopForm::Loop {
+                    self.module.line(s, format!("let out{id};"));
+                }
                 self.module.line(s, format!("loop{id}: while (true) {{"));
                 let check = self.expr(cond)?;
                 self.module.line(s, format!("if (!{check}) break;"));
@@ -782,7 +791,11 @@ impl Lower<'_> {
                     );
                 }
                 self.module.line(s, "}");
-                return Ok("undefined".into());
+                return Ok(if spec.form == LoopForm::Loop {
+                    format!("out{id}")
+                } else {
+                    "undefined".into()
+                });
             }
             For(pat, items, spec, body) => {
                 let id = self.fresh();

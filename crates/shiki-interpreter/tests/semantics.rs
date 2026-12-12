@@ -392,3 +392,113 @@ fn loop_control_keeps_scopes_and_checks_back_edges() {
     assert_eq!(run(bad).unwrap_err().code, "SHK-R004");
     run("fn main(){ let a=42; for v in [1,2] { let a=0; if v==1 { continue }; break }; assert a==42 }").unwrap();
 }
+
+#[test]
+fn branching_conformance_output_and_short_circuit_callbacks() {
+    let src = include_str!("../../../tests/conformance/branching.shiki");
+    assert_eq!(
+        run(src).unwrap(),
+        concat!(
+            "9\nNone\n7\n3\n8\n16\nSome(5)\nSome(bad)\n3\n4\n",
+            "3\n3\n3\n2\n1\n1\n0\ncleanup\n513\n8\n1\n-9223372036854775808\n-1\n"
+        )
+    );
+    let src = r#"
+        fn main() effects { Console } {
+          let absent:Option[Int]=None
+          let fail:Result[Int,String]=Err("missing")
+          let good:Result[Int,String]=Ok(42)
+          println(absent.map(fn(x:Int){x/0}).filter(fn(x:Int){x/0>0}))
+          println(absent.and_then(fn(x:Int){Some(x/0)}))
+          println(Some(9).or_else(fn(){Some(1/0)}).unwrap())
+          println(Some(3).filter(fn(n:Int){n==3}).map(fn(n:Int){n>0}))
+          println(fail.and_then(fn(n:Int){Ok(n/0)}).ok())
+          println(good.err())
+          println(good.unwrap_or_else(fn(e:String){e.len()/0}))
+          println(fail.map(fn(x:Int){x>0}))
+        }"#;
+    assert_eq!(
+        run(src).unwrap(),
+        "None\nNone\n9\nSome(true)\nNone\nNone\n42\nErr(missing)\n"
+    );
+}
+
+#[test]
+fn unwrap_and_expect_are_source_attributed_traps() {
+    for (expr, msg) in [
+        ("none.unwrap()", "called unwrap on None"),
+        ("bad.unwrap()", "called unwrap on Err"),
+        ("none.expect(\"必要\")", "必要"),
+        ("bad.expect(\"failed\")", "failed"),
+    ] {
+        let src = format!(
+            "fn main(){{let none:Option[Int]=None; let bad:Result[Int,Bool]=Err(false); let n={expr}}}"
+        );
+        let d = run(&src).unwrap_err();
+        assert_eq!((d.code, d.message.as_str()), ("SHK-R003", msg));
+        assert_eq!(&src[d.span.start..d.span.end], expr);
+    }
+}
+
+#[test]
+fn pattern_scopes_value_break_and_safe_integer_power() {
+    assert_eq!(
+        run("macro square(x:Int)->Int { x**2 } fn main() effects {Console} {println(comptime {square!(2**3) + (-1)**9223372036854775807})}").unwrap(),
+        "63\n"
+    );
+    let source = r#"
+        fn search()->Int {
+          let mut i=0
+          loop {
+            i+=1
+            if i==1 { continue }
+            for j in 0..<10 { if j==1 { break } }
+            if i>3 { break 7 }
+            if let Some(n) = [3,4,5].get(i) { break n }
+          }
+        }
+        fn main() effects {Console} {
+          let x=9
+          if let Some((x,b))=Some((1,true)) { println(x); println(b) }
+          println(x)
+          println(if let (a,b)=(1,2) { a+b } else { 0 })
+          println(search())
+          println(3*2**3)
+          println(0**0)
+          println(Int.MIN**1)
+          println(1**Int.MAX)
+          println(0**Int.MAX)
+          println(2.0**-2.0)
+        }"#;
+    assert_eq!(
+        run(source).unwrap(),
+        "1\ntrue\n9\n3\n5\n24\n1\n-9223372036854775808\n1\n0\n0.25\n"
+    );
+    for (expr, code) in [
+        ("comptime { 2 ** -1 }", "SHK-C003"),
+        ("comptime { 2 ** 63 }", "SHK-C003"),
+        ("Int.MIN ** 2", "SHK-R001"),
+        ("2 ** 63", "SHK-R001"),
+        ("2 ** Int.MAX", "SHK-R001"),
+        ("(-1) ** -1", "SHK-R007"),
+        ("2.0 ** 3", "SHK-T001"),
+        ("1i8 ** 2i8", "SHK-T001"),
+        ("true ** true", "SHK-T001"),
+        ("loop { if true { break 1 }; break false }", "SHK-T001"),
+        ("loop { if true { break 1 }; break }", "SHK-T001"),
+        ("loop { let f=fn(){break 4} }", "SHK-T005"),
+        ("for i in 0..<5 { break 2 }", "SHK-T005"),
+        ("while true { break 2 }", "SHK-T005"),
+        ("while let Some(x)=Some(2) { break x }", "SHK-T005"),
+        ("if let Some(x)=Some(2) { x }", "SHK-T001"),
+        ("if let Some(x)=Some(2) { 0 } else { x }", "SHK-N001"),
+        ("Some(1).and_then(fn(n:Int){n})", "SHK-T001"),
+        ("Some(1).filter(fn(n:Int){n})", "SHK-T001"),
+        ("Some(1).or_else(fn(){Some(true)})", "SHK-T001"),
+        ("Some(1).expect(1)", "SHK-T001"),
+    ] {
+        let s = format!("fn main(){{let y={expr}}}");
+        let d = run(&s).unwrap_err();
+        assert_eq!(d.code, code, "{expr}: {d:?}");
+    }
+}

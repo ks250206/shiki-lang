@@ -155,6 +155,14 @@ function integer(a, op, b, bits) {
     case "+": value = a + b; break;
     case "-": value = a - b; break;
     case "*": value = a * b; break;
+    case "**":
+      // Bound BigInt work before allocation, even for Int.MAX exponents.
+      if (a === 1n || b === 0n) return 1n;
+      if (a === 0n) return 0n;
+      if (a === -1n) return b % 2n === 0n ? 1n : -1n;
+      if (b >= 64n) return null;
+      value = a ** b;
+      break;
     case "/": case "%":
       if (b === 0n || (b === -1n && wrap(-a, bits) !== -a)) return null;
       value = op === "/" ? a / b : a % b;
@@ -187,6 +195,7 @@ function binary(a, op, b, bits, span, unit) {
   }
   if (bits) {
     if ((op === "/" || op === "%") && b === 0n) fail(span, "SHK-R002", "division by zero");
+    if (op === "**" && b < 0n) fail(span, "SHK-R007", "negative integer exponent");
     const result = integer(a, op, b, bits);
     if (result === null) fail(span, "SHK-R001", "integer overflow");
     return result;
@@ -195,6 +204,7 @@ function binary(a, op, b, bits, span, unit) {
     case "+": return a + b;
     case "-": return a - b;
     case "*": return a * b;
+    case "**": return a === 1 || (a === -1 && Math.abs(b) === Infinity) ? 1 : a ** b;
     case "/": return a / b;
     case "%": return a % b;
     default: throw new Error("invalid operation");
@@ -273,6 +283,21 @@ function method(ctx, v, op, args, bits, span) {
   const some = x => variant("Some", [x], span);
   const none = () => variant("None", [], span);
   const success = v?.tag === "Ok" || v?.tag === "Some";
+  // Variant callbacks are evaluated at most once. Iterator map/filter below
+  // remain lazy and can be traversed repeatedly.
+  if (success || v?.tag === "Err" || v?.tag === "None") {
+    switch (op) {
+      case "map": return success ? variant(v.tag, [invoke(ctx, a, span, v.fields[0])], span) : v;
+      case "and_then": return success ? invoke(ctx, a, span, v.fields[0]) : v;
+      case "filter": return success && !invoke(ctx, a, span, v.fields[0]) ? none() : v;
+      case "or_else": return success ? v : invoke(ctx, a, span);
+      case "unwrap_or_else": return success ? v.fields[0] : invoke(ctx, a, span, ...v.fields);
+      case "ok": case "err": return (op === "ok") === success ? some(v.fields[0]) : none();
+      case "unwrap": case "expect":
+        if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + v.tag);
+        return v.fields[0];
+    }
+  }
   if (op.startsWith("checked_")) {
     const symbol = { checked_add: "+", checked_sub: "-", checked_mul: "*", checked_div: "/", checked_rem: "%" }[op];
     const result = integer(v, symbol, a, bits);

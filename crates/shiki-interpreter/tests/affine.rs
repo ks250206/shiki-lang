@@ -229,3 +229,17 @@ fn imported_affine_sums_allow_matching_but_reserve_construction() {
         assert_eq!(execute(bad).unwrap_err().code, "SHK-N004");
     }
 }
+
+#[test]
+fn pattern_loops_and_filter_do_not_duplicate_payloads() {
+    for body in [
+        "let item=Some(t); if let Some(a)=item { spend(a); }; item.is_some();",
+        "while let Some(a)=Some(t) { spend(a); break }",
+        "let copy=Some(t).filter(fn(a:Ticket){ spend(a)==1 })",
+        "if let Some(a)=Some(t) { spend(a); spend(a); }",
+    ] {
+        let source = format!("fn main() {{ let t=issue(); {body} }}");
+        assert_eq!(run(&source).unwrap_err().code, "SHK-T013", "{body}");
+    }
+    assert_eq!(run("fn main() effects {Console}{if let Some(a)=Some(issue()) {println(spend(a))}; println(Some(issue()).map(spend).unwrap())}").unwrap(),"1\n1\n");
+}

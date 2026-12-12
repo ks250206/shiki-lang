@@ -364,6 +364,30 @@ pub(crate) trait Operations: Sized {
             (Value::Variant(tag, fields, _), op) => {
                 let success = matches!(tag.as_str(), "Ok" | "Some");
                 match op {
+                    "map" | "and_then" | "filter" if !success => base,
+                    "map" | "and_then" | "filter" => {
+                        let value = self.apply(&args[0], vec![fields[0].clone()], span)?;
+                        match op {
+                            "map" => Value::variant(tag, vec![value], span)?,
+                            "and_then" => value,
+                            _ if value.truth() => base,
+                            _ => optional(None, span)?,
+                        }
+                    }
+                    "ok" | "err" => {
+                        optional(((op == "ok") == success).then(|| fields[0].clone()), span)?
+                    }
+                    "or_else" if success => base,
+                    "unwrap" | "expect" | "unwrap_or_else" if success => fields[0].clone(),
+                    "or_else" | "unwrap_or_else" => self.apply(&args[0], fields.to_vec(), span)?,
+                    "unwrap" | "expect" => {
+                        let message = if op == "expect" {
+                            text_arg(&args).to_owned()
+                        } else {
+                            format!("called unwrap on {tag}")
+                        };
+                        return Err(Diagnostic::new("SHK-R003", span, message).into());
+                    }
                     "ok_or" if success => Value::variant("Ok", vec![fields[0].clone()], span)?,
                     "ok_or" => Value::variant("Err", args, span)?,
                     "map_err" if success => base,

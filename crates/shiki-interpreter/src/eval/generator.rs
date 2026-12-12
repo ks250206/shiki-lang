@@ -167,7 +167,7 @@ impl<'a> Machine<'a> {
             {
                 exit = error;
             }
-            if at_loop && matches!(exit, Exit::Break) {
+            if at_loop && matches!(exit, Exit::Break(_)) {
                 return Ok(());
             }
         }

@@ -227,7 +227,7 @@ impl<'a> Vm<'a> {
             let span = expr.span;
             portable::check(span)?;
             Ok(match &expr.kind {
-                Lit(_) | Var(_) | Closure(_) | Break | Continue => self.eval(expr, env)?,
+                Lit(_) | Var(_) | Closure(_) | Continue => self.eval(expr, env)?,
                 Construct(spec, v, csv) => crate::science::construct(
                     spec.clone(),
                     self.suspend(v, env).await?,
@@ -317,7 +317,7 @@ impl<'a> Vm<'a> {
                             .transpose()?;
                         match self.suspend(body, env).await {
                             Ok(_) | Err(Exit::Continue) => {}
-                            Err(Exit::Break) => break,
+                            Err(Exit::Break(v)) => return Ok(v),
                             Err(exit) => return Err(exit),
                         }
                         self.contract(&spec.invariants, env, "invariant")?;
@@ -346,7 +346,7 @@ impl<'a> Vm<'a> {
                             env.truncate(base);
                             match result {
                                 Ok(_) | Err(Exit::Continue) => {}
-                                Err(Exit::Break) => break,
+                                Err(Exit::Break(_)) => break,
                                 Err(exit) => return Err(exit),
                             }
                         }
@@ -365,6 +365,14 @@ impl<'a> Vm<'a> {
                         return Err(Exit::Return(v));
                     }
                     fields[0].clone()
+                }
+                Break(e) => {
+                    let value = if let Some(x) = e {
+                        self.suspend(x, env).await?
+                    } else {
+                        UNIT
+                    };
+                    return Err(Exit::Break(value));
                 }
                 Return(e) => {
                     let v = if let Some(e) = e {

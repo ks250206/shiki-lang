@@ -63,6 +63,10 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `{ let a = 3; a * a }` | [値を返すブロック](../../guide/expressions/) |
 | `if ok { 1 } else { 0 }` | 条件によって値を選ぶ |
 | `while i < 10 { i += 1 }` | 繰り返す |
+| `if let Some(n) = x { ... }` | 一致したときだけ分岐する |
+| `while let Some(n) = xs.get(i) { ... }` | 一致する間だけ繰り返す |
+| `let n = loop { ... break value }` | [ループの終了時に値を返す](../../guide/match/) |
+| `2 ** 3` | べき乗を求める |
 | `match x { Some(n) => n, None => 0 }` | [パターンで分岐する](../../guide/match/) |
 | `n if n > 0 => n` | 分岐にガードを付ける |
 | `return x` | 関数から早く戻る |

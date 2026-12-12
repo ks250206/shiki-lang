@@ -671,3 +671,58 @@ async fn main() effects { Async, Random } { let result = await uuid.v4() }"#,
         }
     }
 }
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn option_result_and_power_preserve_traps_and_cleanup_across_targets() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fallible.shiki");
+    for (expr, code) in [
+        ("empty.unwrap()", "SHK-R003"),
+        ("bad.expect(\"値が必要\")", "SHK-R003"),
+        ("2 ** Int.MAX", "SHK-R001"),
+        ("1 ** -2", "SHK-R007"),
+    ] {
+        let src = format!(
+            r#"fn main() effects {{ Console }} {{
+            let empty:Option[Int]=None
+            let bad:Result[Int,String]=Err("bad")
+            let value=loop {{
+                defer {{ println("cleanup") }}
+                break {expr}
+            }}
+            println(value)
+        }}"#
+        );
+        fs::write(&path, &src).unwrap();
+        let run = |target| {
+            cli(&[
+                "run",
+                path.to_str().unwrap(),
+                "--target",
+                target,
+                "--format=json",
+            ])
+        };
+        let baseline = run("interpreter");
+        assert_eq!(baseline.status.code(), Some(1));
+        let error: serde_json::Value = serde_json::from_slice(&baseline.stderr).unwrap();
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(error["span"]["startByte"], src.find(expr).unwrap());
+        assert_eq!(
+            error["span"]["endByte"],
+            src.find(expr).unwrap() + expr.len()
+        );
+        assert_eq!(baseline.stdout, b"cleanup\n");
+        for target in ["native", "wasm", "js"] {
+            let out = run(target);
+            assert_eq!(out.status.code(), Some(1), "{target} {expr}");
+            assert_eq!(out.stdout, baseline.stdout, "{target} {expr}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&baseline.stderr),
+                "{target} {expr}"
+            );
+        }
+    }
+}

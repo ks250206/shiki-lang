@@ -703,7 +703,10 @@ impl Lower<'_> {
                 self.expr(y),
                 self.opt(n.as_deref())
             ),
-            Break => "{return Err(Flow::Break);UNIT}".into(),
+            Break(v) => format!(
+                "{{return Err(Flow::Break({}));UNIT}}",
+                self.opt(v.as_deref())
+            ),
             Continue => "{return Err(Flow::Continue);UNIT}".into(),
             While(c, spec, b) => {
                 let mut inv = String::new();
@@ -720,6 +723,11 @@ impl Lower<'_> {
                 let body = self.expr(b);
                 let body = self.region(&body);
                 let check = self.checkpoint(s);
+                if spec.form == LoopForm::Loop {
+                    return format!(
+                        "{{{inv}loop{{{check}{before}match {body}{{Err(Flow::Break(value))=>break value,Ok(_)|Err(Flow::Continue)=>{{}},Err(e)=>return Err(e)}}{inv}{after}}}}}"
+                    );
+                }
                 format!(
                     "{{{inv}while ({condition}).truth(){{{check}{before}if stop({body})?{{break;}}{inv}{after}}} UNIT}}"
                 )

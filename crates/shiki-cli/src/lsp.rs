@@ -560,6 +560,7 @@ impl Server {
                 "if",
                 "else",
                 "while",
+                "loop",
                 "break",
                 "continue",
                 "for",

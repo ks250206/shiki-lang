@@ -8,6 +8,7 @@ pub const METHODS: &[&str] = &[
     "abs",
     "add_bias",
     "all",
+    "and_then",
     "any",
     "byte_len",
     "checked_add",
@@ -23,6 +24,8 @@ pub const METHODS: &[&str] = &[
     "count",
     "ends_with",
     "enumerate",
+    "err",
+    "expect",
     "exp",
     "fft",
     "file_name",
@@ -53,7 +56,9 @@ pub const METHODS: &[&str] = &[
     "ln",
     "map",
     "map_err",
+    "ok",
     "ok_or",
+    "or_else",
     "parent",
     "position",
     "push",
@@ -95,7 +100,9 @@ pub const METHODS: &[&str] = &[
     "to_u128",
     "trim",
     "try_fold",
+    "unwrap",
     "unwrap_or",
+    "unwrap_or_else",
     "value_and_grad",
     "values",
     "wrapping_add",
@@ -340,6 +347,34 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             (vec![], Ty::Result(Box::new(output), Box::new(Ty::String)))
         }
         (Array(t), "join") if **t == Ty::String => (vec![Ty::String], Ty::String),
+        (Ty::Option(t) | Ty::Result(t, _), "map" | "and_then") => {
+            let output = Box::new(fresh("U"));
+            let container = match ty {
+                Ty::Result(_, err) => Ty::Result(output.clone(), err.clone()),
+                _ => Ty::Option(output.clone()),
+            };
+            let callback_result = if name == "and_then" {
+                Box::new(container.clone())
+            } else {
+                output
+            };
+            (
+                vec![Ty::pure_fn(vec![*t.clone()], callback_result)],
+                container,
+            )
+        }
+        (Ty::Option(t), "filter") => (
+            vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))],
+            ty.clone(),
+        ),
+        (Ty::Option(_), "or_else") => (vec![Ty::pure_fn(vec![], Box::new(ty.clone()))], ty.clone()),
+        (Ty::Option(t), "unwrap_or_else") => (vec![Ty::pure_fn(vec![], t.clone())], *t.clone()),
+        (Ty::Result(t, err), "unwrap_or_else") => {
+            (vec![Ty::pure_fn(vec![*err.clone()], t.clone())], *t.clone())
+        }
+        (Ty::Result(t, _), "ok") | (Ty::Result(_, t), "err") => (vec![], Ty::Option(t.clone())),
+        (Ty::Option(t) | Ty::Result(t, _), "unwrap") => (vec![], *t.clone()),
+        (Ty::Option(t) | Ty::Result(t, _), "expect") => (vec![Ty::String], *t.clone()),
         (Ty::Option(t), "ok_or") => {
             let error = fresh("U");
             (vec![error.clone()], Ty::Result(t.clone(), Box::new(error)))

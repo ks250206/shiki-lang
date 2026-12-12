@@ -261,7 +261,9 @@ impl<'a> Validator<'a> {
                 let right = self.check(right, depth + 1)?;
                 let (operand, result) = match op.as_str() {
                     "+" if left.ty == TEXT => (TEXT, TEXT),
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => (INT, INT),
+                    "+" | "-" | "*" | "**" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                        (INT, INT)
+                    }
                     "<" | "<=" | ">" | ">=" => (INT, BOOL),
                     "==" | "!=" => (left.ty, BOOL),
                     "&&" | "||" => (BOOL, BOOL),
@@ -593,6 +595,13 @@ impl Tree {
                     ("<=", Int(a), Int(b)) => Bool(a <= b),
                     (">", Int(a), Int(b)) => Bool(a > b),
                     (">=", Int(a), Int(b)) => Bool(a >= b),
+                    ("**", Int(_), Int(..0)) => {
+                        return Err(Diagnostic::new(
+                            "SHK-C003",
+                            self.span,
+                            "negative integer exponent",
+                        ));
+                    }
                     ("/" | "%", Int(_), Int(0)) => {
                         return Err(Diagnostic::new(
                             "SHK-C003",
@@ -610,6 +619,7 @@ impl Tree {
                         "+" => a.checked_add(b),
                         "-" => a.checked_sub(b),
                         "*" => a.checked_mul(b),
+                        "**" => checked_int_pow(a, b),
                         "/" => a.checked_div(b),
                         "%" => a.checked_rem(b),
                         "&" => Some(a & b),
