@@ -71,22 +71,16 @@ pub fn load_package(
     resolve: impl Fn(usize, &str) -> (usize, String),
     mut read: impl FnMut(usize, &str, usize) -> std::io::Result<String>,
 ) -> Fallible<Program> {
-    let mut entry = parse(source)?;
-    if entry.imports.is_empty() {
-        return Ok(entry);
-    }
     let mut loader = Loader {
         read: &mut read,
         resolve: &resolve,
         active: HashSet::new(),
         exports: HashMap::new(),
+        libraries: HashMap::new(),
         files: vec![],
         next_id: 1,
     };
-    if let Some(n) = &entry.module {
-        loader.active.insert(n.clone());
-    }
-    loader.visit(&mut entry, 0, "@")?;
+    let mut entry = loader.visit(source, 0, 0, "@", None)?;
     for dep in loader.files {
         entry.expansions.extend(dep.expansions);
         entry.functions.extend(dep.functions);
@@ -110,63 +104,87 @@ struct Loader<'a> {
     resolve: &'a dyn Fn(usize, &str) -> (usize, String),
     active: HashSet<String>,
     exports: HashMap<String, Symbols>,
+    libraries: HashMap<String, comptime::Library>,
     files: Vec<Program>,
     next_id: usize,
 }
 impl Loader<'_> {
-    fn visit(&mut self, p: &mut Program, package: usize, path: &str) -> Fallible<()> {
-        let mut aliases = HashMap::new();
-        for import in std::mem::take(&mut p.imports) {
-            let Import {
-                path: requested,
-                alias,
-            } = import;
-            let (dependency, local) = (self.resolve)(package, &requested);
-            let path = if dependency == 0 {
-                local.clone()
-            } else {
-                format!("#{dependency}.{local}")
-            };
-            if !self.exports.contains_key(&path) {
-                if !self.active.insert(path.clone()) {
-                    return Err(Diagnostic::new(
-                        "SHK-I003",
-                        alias.span,
-                        format!("cyclic import of '{requested}'"),
-                    ));
-                }
-                if self.active.len() > 64 {
-                    return Err(Diagnostic::new(
-                        "SHK-I003",
-                        alias.span,
-                        "import depth limit exceeded",
-                    ));
-                }
-                let id = self.next_id;
-                self.next_id += 1;
-                let source = (self.read)(dependency, &local, id).map_err(|e| {
-                    Diagnostic::new(
-                        "SHK-I002",
-                        alias.span,
-                        format!("cannot import '{requested}': {e}"),
-                    )
-                })?;
-                let mut dep = parser::parse_file(&source, id)?;
-                if dep.module.as_ref().is_some_and(|n| *n != local) {
-                    return Err(Diagnostic::new(
-                        "SHK-I002",
-                        alias.span,
-                        format!("module name does not match '{local}'"),
-                    ));
-                }
-                stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
-                    self.visit(&mut dep, dependency, &path)
-                })?;
-                self.files.push(dep);
-                self.active.remove(&path);
+    fn dependency(&mut self, package: usize, import: &Import) -> Fallible<String> {
+        let requested = &import.path;
+        let alias = &import.alias;
+        let (dependency, local) = (self.resolve)(package, requested);
+        let path = if dependency == 0 {
+            local.clone()
+        } else {
+            format!("#{dependency}.{local}")
+        };
+        if !self.exports.contains_key(&path) {
+            if !self.active.insert(path.clone()) {
+                return Err(Diagnostic::new(
+                    "SHK-I003",
+                    alias.span,
+                    format!("cyclic import of '{requested}'"),
+                ));
             }
-            aliases.insert(alias.text, path);
+            if self.active.len() > 64 {
+                return Err(Diagnostic::new(
+                    "SHK-I003",
+                    alias.span,
+                    "import depth limit exceeded",
+                ));
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            let source = (self.read)(dependency, &local, id).map_err(|e| {
+                Diagnostic::new(
+                    "SHK-I002",
+                    alias.span,
+                    format!("cannot import '{requested}': {e}"),
+                )
+            })?;
+            let dep = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+                self.visit(&source, id, dependency, &path, Some((&local, alias.span)))
+            })?;
+            self.files.push(dep);
+            self.active.remove(&path);
         }
+        Ok(path)
+    }
+
+    fn visit(
+        &mut self,
+        source: &str,
+        file: usize,
+        package: usize,
+        path: &str,
+        expected: Option<(&str, Span)>,
+    ) -> Fallible<Program> {
+        let mut aliases = HashMap::new();
+        let (mut p, library) = parser::linked_file(source, file, |module, imports, meta| {
+            if let Some(module) = module {
+                if let Some((local, site)) = expected {
+                    if module != local {
+                        return Err(Diagnostic::new(
+                            "SHK-I002",
+                            site,
+                            format!("module name does not match '{local}'"),
+                        ));
+                    }
+                } else {
+                    self.active.insert(module.to_owned());
+                }
+            }
+            for import in imports {
+                let dep = self.dependency(package, import)?;
+                meta.import(&import.alias.text, &self.libraries[&dep]);
+                aliases.insert(import.alias.text.clone(), dep);
+            }
+            Ok(())
+        })?;
+        if file == 0 && p.imports.is_empty() {
+            return Ok(p);
+        }
+        p.imports.clear();
         for n in p.type_names().chain(p.value_names()) {
             if aliases.contains_key(&n.text) {
                 return Err(Diagnostic::new(
@@ -189,7 +207,7 @@ impl Loader<'_> {
             operations: p.operations.iter().map(|op| symbol(&op.name)).collect(),
             locals: vec![],
         };
-        scope.link(p)?;
+        scope.link(&mut p)?;
         let mut public = Symbols::new();
         for (kind, names) in [
             ("type", scope.types),
@@ -201,7 +219,8 @@ impl Loader<'_> {
             }
         }
         self.exports.insert(path.into(), public);
-        Ok(())
+        self.libraries.insert(path.into(), library);
+        Ok(p)
     }
 }
 

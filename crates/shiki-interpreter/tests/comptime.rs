@@ -342,3 +342,191 @@ fn evaluation_has_independent_size_work_and_fuel_limits() {
         assert_eq!(parse_expression(&src).unwrap_err().code, code, "{body}");
     }
 }
+
+fn execute_linked(program: &shiki_syntax::Program) -> String {
+    let mut output = vec![];
+    check(program).unwrap().run(&mut output).unwrap();
+    String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn exported_macro_uses_private_definition_helpers_and_retains_both_locations() {
+    let entry = include_str!("../../../examples/imported-macro/main.shiki");
+    let library = include_str!("../../../examples/imported-macro/packing.shiki");
+    let program = load(entry, |name, file| {
+        assert_eq!((name, file), ("packing", 1));
+        Ok(library.into())
+    })
+    .unwrap();
+    assert_eq!(execute_linked(&program), "40\n8\n7\n");
+    assert_eq!(program.expansions.len(), 3);
+    for site in &program.expansions[..2] {
+        assert_eq!(site.reference.file, 0);
+        assert_eq!(
+            &entry[site.reference.start..site.reference.end],
+            "box_size.round_up"
+        );
+        let decl = &site.definition.name;
+        assert!(decl.public);
+        assert_eq!(decl.span.file, 1);
+        assert_eq!(&library[decl.span.start..decl.span.end], "round_up");
+    }
+    let nested = &program.expansions[2];
+    assert_eq!(nested.call.file, 1);
+    assert_eq!(nested.definition.name.text, "remainder");
+    assert!(!nested.definition.name.public);
+    assert_eq!(format_source(entry).unwrap(), entry);
+    assert!(parse_recovering(entry, 0).1.is_empty());
+    let formatted = format_source(library).unwrap();
+    assert_eq!(formatted, library);
+    // A standalone parse cannot accidentally turn a qualified macro into
+    // an ordinary function call when no module resolver was provided.
+    assert_eq!(parse(entry).unwrap_err().code, "SHK-I002");
+}
+
+#[test]
+fn local_and_imported_macros_and_functions_keep_separate_namespaces() {
+    let entry = r#"
+        import math as m
+        import math as other
+        macro twice(x:Int)->Int { x+1 }
+        macro private(x:Int)->Int { 0 }
+        fn trace(n:Int)->Int effects { Console } { println(n); n }
+        fn main() effects { Console } {
+            let temp = 5
+            println(m.twice!(trace(temp), trace(9)))
+            println(twice!(temp))
+            println(other.twice(temp))
+            println(m.twice!(other.twice!(temp, 0), 0))
+            println(temp)
+        }"#;
+    let library = r#"
+        macro private(x:Int)->Int { x+x }
+        pub macro twice(n:Int,unused:Int)->Int { let temp=private!(n); temp }
+        pub fn twice(x:Int)->Int { x*3 }
+    "#;
+    let mut reads = 0;
+    let p = load(entry, |_, _| {
+        reads += 1;
+        Ok(library.into())
+    })
+    .unwrap();
+    assert_eq!(reads, 1);
+    assert_eq!(execute_linked(&p), "5\n9\n10\n6\n15\n20\n5\n");
+}
+
+#[test]
+fn imports_do_not_reexport_templates_and_packages_keep_distinct_identities() {
+    let entry = r#"import left as a
+        import right as b
+        fn main() effects { Console } {
+            println(comptime { a.next!(10) + b.next!(10) })
+        }"#;
+    let read = |package: usize, name: &str, _: usize| {
+        Ok(match name {
+            "lib" => "import helper as h\npub macro next(n:Int)->Int { h.offset!(n) }".to_string(),
+            "helper" => format!("pub macro offset(n:Int)->Int {{ n+{package} }}"),
+            _ => panic!("{name}"),
+        })
+    };
+    let resolve = |from, name: &str| match name {
+        "left" => (1, "lib".to_owned()),
+        "right" => (2, "lib".to_owned()),
+        _ => (from, name.to_owned()),
+    };
+    let p = shiki_syntax::load_package(entry, resolve, read).unwrap();
+    assert_eq!(execute_linked(&p), "23\n");
+    let e = shiki_syntax::load_package(&entry.replace("a.next!", "a.offset!"), resolve, read)
+        .unwrap_err();
+    assert_eq!((e.code, e.span.file), ("SHK-N001", 0));
+}
+
+#[test]
+fn imported_macro_errors_and_expansion_cost_are_enforced_before_execution() {
+    let source = "import size as s\nfn f()->Int { s.ceil!(1) }";
+    for (module, code, file) in [
+        ("macro ceil(n:Int)->Int { n }", "SHK-N004", 0),
+        ("pub fn ceil(n:Int)->Int { n }", "SHK-N001", 0),
+        ("pub macro ceil(n:Int)->Int { outside }", "SHK-C001", 1),
+        (
+            "pub macro ceil(n:Int)->Int { n } macro ceil(x:Int)->Int{x}",
+            "SHK-N002",
+            1,
+        ),
+        ("pub macro ceil()->Int { 0 }", "SHK-T002", 0),
+        (
+            "import size\npub macro ceil(n:Int)->Int { n }",
+            "SHK-I003",
+            1,
+        ),
+    ] {
+        let d = load(source, |_, _| Ok(module.into())).unwrap_err();
+        assert_eq!((d.code, d.span.file), (code, file), "{module}: {d:?}");
+    }
+    let typed = "pub macro ceil(n:Int)->Int { n+1 }";
+    let bad = source.replace("!(1)", "!(false)");
+    let p = load(&bad, |_, _| Ok(typed.into())).unwrap();
+    let d = check(&p).err().unwrap();
+    assert_eq!((d.code, d.span.file), ("SHK-T001", 0));
+    assert_eq!(&bad[d.span.start..d.span.end], "false");
+    let collision = format!("import other as s\n{source}");
+    assert_eq!(
+        load(&collision, |_, _| Ok(typed.into())).unwrap_err().code,
+        "SHK-N002"
+    );
+    let huge = format!(
+        "pub macro ceil(n:Int)->Int{{ {}n }}",
+        "let x=0; ".repeat(2048)
+    );
+    let many = format!(
+        "import size as s\nfn f() {{ {} }}",
+        "s.ceil!(1); ".repeat(33)
+    );
+    let d = load(&many, |_, _| Ok(huge.clone())).unwrap_err();
+    assert_eq!((d.code, d.span.file), ("SHK-C002", 0));
+}
+
+#[test]
+fn standard_macros_are_available_at_runtime_and_inside_comptime() {
+    let entry = r#"import std.numeric as num
+        fn main() effects { Console } {
+            let x = 11
+            println(num.min_int!(x, 7))
+            println(comptime { num.min_int!(8, -2) })
+        }"#;
+    let p = load(entry, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    assert_eq!(execute_linked(&p), "7\n-2\n");
+}
+
+#[test]
+fn notebook_refreshes_folded_macros_when_library_snapshots_change() {
+    let mut book = shiki_interpreter::Notebook::default();
+    let source = r#"import lib as m
+        macro local(x:Int)->Int { m.up!(x) }
+        fn answer()->Int { comptime { local!(40) } }
+    "#;
+    for (n, status, result) in [
+        (1, "computed", "41"),
+        (1, "cached", "41"),
+        (2, "computed", "42"),
+    ] {
+        let modules = [
+            (
+                "lib".to_owned(),
+                "import util\npub macro up(x:Int)->Int{ util.add!(x) }".to_owned(),
+            ),
+            (
+                "util".to_owned(),
+                format!("pub macro add(x:Int)->Int{{ x+{n} }}"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let cells = book
+            .update_with_modules(source, modules, &Default::default())
+            .unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].state, status);
+        assert_eq!(cells[0].value.as_deref(), Some(result));
+    }
+}

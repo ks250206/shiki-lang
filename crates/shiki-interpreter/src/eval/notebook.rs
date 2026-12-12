@@ -31,7 +31,7 @@ fn changed_modules(
         if previous.get(name) != Some(source) {
             dirty.push(name);
         }
-        for import in parse(source)?.imports {
+        for import in parse_imports(source)? {
             clients.entry(import.path).or_default().push(name);
         }
     }
@@ -83,18 +83,43 @@ impl Notebook {
     ) -> Fallible<Vec<Cell>> {
         use crate::Ty;
         let problem = |s, m| Diagnostic::new("SHK-N005", s, m);
-        let program = parse(src)?;
         if modules.len() > 128 || modules.keys().any(|name| name.starts_with("std.")) {
             return Err(problem(
                 Span::default(),
                 "expected up to 128 non-standard modules",
             ));
         }
-        if !program.structs.is_empty()
-            || !program.enums.is_empty()
-            || !program.traits.is_empty()
-            || !program.impls.is_empty()
-            || program.functions.len() > 128
+        // Keep alias bindings in the cache key: "import b as m" can replace
+        // "import a as m" without changing the text of m.calculate().
+        let imports = parse_imports(src)?
+            .into_iter()
+            .map(|i| (i.alias.text, i.path))
+            .collect::<BTreeMap<_, _>>();
+        let mut loaded = BTreeSet::new();
+        let program = shiki_syntax::load_package(
+            src,
+            |_, path| (0, path.to_owned()),
+            |_, path, _| {
+                if path == "std.plot" {
+                    return Ok(standard_module(path).unwrap().to_owned());
+                }
+                let text = modules.get(path).ok_or(std::io::ErrorKind::NotFound)?;
+                loaded.insert(path.to_owned());
+                Ok(text.clone())
+            },
+        )?;
+        // Only entry-file functions are cells. Linked library declarations
+        // follow them, and may contain other kinds of declarations.
+        let count = program
+            .functions
+            .iter()
+            .take_while(|f| f.name.span.file == 0)
+            .count();
+        if program.structs.iter().any(|s| s.name.span.file == 0)
+            || program.enums.iter().any(|e| e.name.span.file == 0)
+            || program.traits.iter().any(|t| t.name.span.file == 0)
+            || program.impls.iter().any(|i| i.target.span.file == 0)
+            || count > 128
         {
             return Err(problem(
                 Span::default(),
@@ -117,34 +142,24 @@ impl Notebook {
                 }
             })
             .collect();
-        let same_definitions = self.definitions == definitions;
-        let count = program.functions.len();
-        // Keep alias bindings in the cache key: "import b as m" can replace
-        // "import a as m" without changing the text of m.calculate().
-        let imports = program
-            .imports
-            .iter()
-            .map(|i| (i.alias.text.clone(), i.path.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let mut loaded = BTreeSet::new();
-        let program = if imports.is_empty() {
-            program
-        } else {
-            shiki_syntax::load_package(
-                src,
-                |_, path| (0, path.to_owned()),
-                |_, path, _| {
-                    if path == "std.plot" {
-                        return Ok(standard_module(path).unwrap().to_owned());
-                    }
-                    let text = modules.get(path).ok_or(std::io::ErrorKind::NotFound)?;
-                    loaded.insert(path.to_owned());
-                    Ok(text.clone())
-                },
-            )?
-        };
         let checked = crate::check(&program)?;
         let dirty = changed_modules(&self.modules, &modules, &loaded)?;
+        // A module can influence local macro definitions even after
+        // comptime erased the call inside a cell. Include the binding and
+        // invalidate when the module or one of its dependencies changes.
+        let same_definitions = self.definitions == definitions;
+        let bindings = |source: &str| -> Fallible<BTreeMap<String, String>> {
+            Ok(lex(source)?
+                .into_iter()
+                .filter_map(|token| token.identifier(source))
+                .filter_map(|name| imports.get_key_value(&name))
+                .map(|(alias, path)| (alias.clone(), path.clone()))
+                .collect())
+        };
+        let mut shared = BTreeMap::new();
+        for definition in &definitions {
+            shared.extend(bindings(definition)?);
+        }
         let funcs = &program.functions[..count];
         let display = |name: &str| name.strip_prefix("@::").unwrap_or(name).to_owned();
         let mut pending = BTreeMap::new();
@@ -218,12 +233,8 @@ impl Notebook {
             let deps = edges.remove(&name).unwrap();
             // Alias identifiers cannot be shadowed. Conservatively include
             // type names and constructors too, ignoring comments and strings.
-            let aliases = lex(source)?
-                .into_iter()
-                .filter_map(|token| token.identifier(source))
-                .filter_map(|name| imports.get_key_value(&name))
-                .map(|(alias, path)| (alias.clone(), path.clone()))
-                .collect::<BTreeMap<_, _>>();
+            let mut aliases = shared.clone();
+            aliases.extend(bindings(source)?);
             let cached = self.cache.get(&name).filter(|old| {
                 same_definitions
                     && old.source == source

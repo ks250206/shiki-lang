@@ -1,0 +1,10 @@
+module packing
+
+macro remainder(n: Int, step: Int) -> Int {
+  n % step
+}
+
+pub macro round_up(n: Int, step: Int) -> Int {
+  let rest = remainder!(n, step)
+  if rest == 0 { n } else { n + step - rest }
+}

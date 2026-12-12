@@ -137,6 +137,9 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         aliases: Default::default(),
         contextual_records,
         meta: Default::default(),
+        inspect: recover,
+        deferred: false,
+        macro_names: vec![],
         self_type: None,
         in_generator: false,
         locals: vec![],
@@ -199,7 +202,59 @@ pub fn parse_recovering(source: &str, file: usize) -> (Cst, Vec<Diagnostic>) {
     (tree, diagnostics)
 }
 
+/// Metadata-only parsing for completion, package manifests and formatting.
+/// Without a resolver these clients can check the syntax of imported calls,
+/// but must never receive an executable AST with unexpanded macros.
+pub struct ModuleInfo {
+    pub types: Vec<Name>,
+    pub values: Vec<Name>,
+    pub macros: Vec<Name>,
+    pub effects: Effects,
+}
+
+pub fn module_info(source: &str) -> Fallible<ModuleInfo> {
+    let mut p = parser(source, 0, false)?;
+    p.inspect = true;
+    let program = file_body(&mut p)?;
+    Ok(ModuleInfo {
+        types: program.type_names().cloned().collect(),
+        values: program.value_names().cloned().collect(),
+        macros: p.macro_names,
+        effects: program
+            .functions
+            .iter()
+            .chain(program.impls.iter().flat_map(|i| &i.methods))
+            .flat_map(|f| f.effects.labels.iter().cloned())
+            .collect(),
+    })
+}
+
+// Suspend the parser after its import header. Resolve each dependency
+// before parsing *any* consumer expression (including a comptime block).
+pub(super) fn linked_file(
+    source: &str,
+    file: usize,
+    resolve: impl FnOnce(Option<&str>, &[Import], &mut comptime::Context) -> Fallible<()>,
+) -> Fallible<(Program, comptime::Library)> {
+    let mut p = parser(source, file, false)?;
+    let (module, imports) = header(&mut p)?;
+    resolve(module.as_deref(), &imports, &mut p.meta)?;
+    let program = declarations(&mut p, module, imports)?;
+    Ok((program, p.meta.library()))
+}
+
 fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
+    let (module, imports) = header(p)?;
+    declarations(p, module, imports)
+}
+
+/// Read dependency edges without evaluating the file or expanding any macros.
+pub fn parse_imports(source: &str) -> Fallible<Vec<Import>> {
+    let mut p = parser(source, 0, false)?;
+    header(&mut p).map(|(_, imports)| imports)
+}
+
+fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
     p.separators();
     let mut module = None;
     if p.at("module") {
@@ -218,8 +273,6 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
         })?;
     }
     let mut imports = vec![];
-    let mut traits = vec![];
-    let mut impls = vec![];
     while p.at("import") {
         p.item(true, |p| {
             let mark = p.mark();
@@ -248,6 +301,16 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
             p.finish(mark, "Import")
         })?;
     }
+    Ok((module, imports))
+}
+
+fn declarations(
+    p: &mut Parser<'_>,
+    module: Option<String>,
+    imports: Vec<Import>,
+) -> Fallible<Program> {
+    let mut traits = vec![];
+    let mut impls = vec![];
     let mut operations = vec![];
     let mut functions = vec![];
     let mut proofs = vec![];
@@ -304,15 +367,21 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 }
                 operations.push(operation);
                 p.finish(mark, "Effect")?;
-            } else if !test && !public && p.eat("macro") {
-                let name = p.name()?;
+            } else if !test && p.eat("macro") {
+                let mut name = p.name()?;
+                name.public = public;
+                if p.inspect {
+                    p.macro_names.push(name.clone());
+                }
                 let signature = p.prototype(name)?;
                 let base = p.locals.len();
                 p.locals
                     .extend(signature.params.iter().map(|(n, _)| n.text.clone()));
                 let body = p.block()?;
                 p.locals.truncate(base);
-                p.meta.define(signature, &body)?;
+                if !p.deferred {
+                    p.meta.define(signature, &body)?;
+                }
                 p.finish(mark, "Macro")?;
             } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
                 proofs.push(p.theorem()?);
@@ -547,6 +616,9 @@ struct Parser<'a> {
     aliases: std::collections::HashSet<String>,
     contextual_records: std::collections::HashSet<&'a str>,
     meta: comptime::Context,
+    inspect: bool,
+    deferred: bool,
+    macro_names: Vec<Name>,
     self_type: Option<(String, Vec<TypeParam>)>,
     in_generator: bool,
     locals: Vec<String>,
@@ -591,7 +663,8 @@ impl<'a> Parser<'a> {
             Kind::Symbol => match next.text(self.source) {
                 "{" => self.keyword_block(),
                 "!" => {
-                    !(self.meta.contains("yield")
+                    !((self.meta.contains("yield")
+                        || (self.deferred && self.macro_names.iter().any(|n| n.text == "yield")))
                         && rest.next().is_some_and(|t| t.text(self.source) == "("))
                 }
                 "(" | "[" | "?" | "-" => self.in_generator,
@@ -1469,7 +1542,11 @@ impl<'a> Parser<'a> {
             {
                 self.bump();
                 let body = self.block()?;
-                comptime::evaluate(&body)?
+                if self.deferred {
+                    body.kind
+                } else {
+                    comptime::evaluate(&body)?
+                }
             }
             "{" => self.block()?.kind,
             "[" => {
@@ -1655,7 +1732,16 @@ impl<'a> Parser<'a> {
                 if self.eat("!") {
                     self.expect("(")?;
                     let args = self.list(")", |p| p.expr(0, true))?;
-                    self.meta.expand(name, args, self.span(start))?
+                    if self.inspect && name.text.contains("::") {
+                        self.deferred = true;
+                    }
+                    if self.deferred {
+                        // Discarded after collecting syntax/metadata. No
+                        // assumption about the type of a missing template.
+                        Call(Callee { name, type_args }, args)
+                    } else {
+                        self.meta.expand(name, args, self.span(start))?
+                    }
                 } else if self.eat("(") {
                     Call(
                         Callee { name, type_args },

@@ -9,15 +9,23 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Debug)]
 pub struct MacroExpansion {
     pub call: Span,
+    /// Qualified name only. Arguments have their own definition targets.
+    pub reference: Span,
     pub definition: Arc<Prototype>,
 }
 
 #[derive(Default)]
 pub(super) struct Context {
     macros: HashMap<String, Template>,
+    imports: HashMap<String, Library>,
     generated: usize,
     pub expansions: Vec<MacroExpansion>,
 }
+
+// Keep the validated slot tree in the defining module. Import aliases
+// share it, without copying templates or re-exporting transitive imports.
+#[derive(Clone)]
+pub(super) struct Library(Arc<HashMap<String, Template>>);
 
 struct Template {
     signature: Arc<Prototype>,
@@ -365,6 +373,14 @@ impl<'a> Validator<'a> {
 }
 
 impl Context {
+    pub(super) fn library(self) -> Library {
+        Library(Arc::new(self.macros))
+    }
+
+    pub(super) fn import(&mut self, alias: &str, library: &Library) {
+        self.imports.insert(alias.to_string(), library.clone());
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.macros.contains_key(name)
     }
@@ -413,12 +429,37 @@ impl Context {
     }
 
     pub fn expand(&mut self, name: Name, args: Vec<Expr>, call: Span) -> Fallible<ExprKind> {
-        let Some(template) = self.macros.get(&name.text) else {
-            return Err(Diagnostic::new(
-                "SHK-N001",
-                name.span,
-                "expected a previously defined macro in this file",
-            ));
+        let template = if let Some((alias, member)) = name.text.split_once("::") {
+            let library = self.imports.get(alias).ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-I002",
+                    name.span,
+                    "use the module loader to expand imported macros",
+                )
+            })?;
+            let template = library.0.get(member).ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-N001",
+                    name.span,
+                    format!("unknown macro '{alias}.{member}!'"),
+                )
+            })?;
+            if !template.signature.name.public {
+                return Err(Diagnostic::new(
+                    "SHK-N004",
+                    name.span,
+                    format!("macro '{alias}.{member}!' is private"),
+                ));
+            }
+            template
+        } else {
+            self.macros.get(&name.text).ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-N001",
+                    name.span,
+                    "expected a previously defined macro in this file",
+                )
+            })?
         };
         let params = &template.signature.params;
         if params.len() != args.len() {
@@ -440,6 +481,7 @@ impl Context {
         }
         self.expansions.push(MacroExpansion {
             call,
+            reference: name.span,
             definition: template.signature.clone(),
         });
         // Only the caller's expressions enter these initializers, once each
@@ -464,7 +506,7 @@ impl Context {
 // disjoint scopes; no user binding can shadow or be shadowed by a slot.
 fn fresh(call: Span, slot: usize, span: Span) -> Name {
     Name {
-        text: format!("$m{}_{}", call.start, slot),
+        text: format!("$m{}_{}_{}", call.file, call.start, slot),
         span,
         public: false,
     }

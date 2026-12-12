@@ -1,0 +1,9 @@
+import packing as box_size
+
+fn main() effects { Console } {
+  let capacity = comptime { box_size.round_up!(37, 8) }
+  let rest = 7
+  println(capacity)
+  println(box_size.round_up!(rest, 4))
+  println(rest)
+}

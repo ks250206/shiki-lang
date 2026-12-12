@@ -249,6 +249,17 @@ impl Server {
         }
         let mut files = vec![];
         let program = self.program(&path, &mut files).ok()?;
+        if method == "textDocument/definition"
+            && let Some(expansion) = program.expansions.iter().find(|m| {
+                m.reference.file == 0 && (m.reference.start..m.reference.end).contains(&cursor)
+            })
+        {
+            // Keep the original reference, even if comptime folded the
+            // expression away. Argument references still use the checker.
+            let target = expansion.definition.name.span;
+            let (file, source) = &files[target.file];
+            return Some(json!({"uri":file,"range":range(source,target)}));
+        }
         let checked = shiki_interpreter::check(&program).ok()?;
         if method == "shiki/proof" {
             return editor::proof(&files, &program, &checked, cursor);
@@ -304,29 +315,25 @@ impl Server {
             .filter(|i| *i > 0 && words.len() - i <= 2)
             .map(|i| words[i - 1]);
         if let Some(receiver) = receiver {
-            if let Ok(project) = self.project(path) {
-                for line in prefix
-                    .lines()
-                    .filter(|l| l.trim_start().starts_with("import"))
+            if let Ok(project) = self.project(path)
+                && let Ok(imports) = shiki_syntax::parse_imports(prefix)
+                && let Some(import) = imports.iter().find(|i| i.alias.text == receiver)
+            {
+                let (id, name) = project.resolve(0, &import.path);
+                if let Ok(source) =
+                    project.read_module(id, &name, || self.read(&project.module_file(id, &name)))
+                    && let Ok(module) = shiki_syntax::module_info(&source)
                 {
-                    let Ok(header) = shiki_syntax::parse(line) else {
-                        continue;
-                    };
-                    for import in header.imports.iter().filter(|i| i.alias.text == receiver) {
-                        let (id, name) = project.resolve(0, &import.path);
-                        if let Ok(source) = project
-                            .read_module(id, &name, || self.read(&project.module_file(id, &name)))
-                            && let Ok(module) = shiki_syntax::parse(&source)
-                        {
-                            for n in module.value_names().filter(|n| n.public) {
-                                add(&n.text, 3);
-                            }
-                            for n in module.type_names().filter(|n| n.public) {
-                                add(&n.text, 7);
-                            }
-                            return json!(items.into_values().collect::<Vec<_>>());
-                        }
+                    for n in module.macros.iter().filter(|n| n.public) {
+                        add(&format!("{}!", n.text), 3);
                     }
+                    for n in module.values.iter().filter(|n| n.public) {
+                        add(&n.text, 3);
+                    }
+                    for n in module.types.iter().filter(|n| n.public) {
+                        add(&n.text, 7);
+                    }
+                    return json!(items.into_values().collect::<Vec<_>>());
                 }
             }
             for name in shiki_interpreter::prelude::METHODS {
@@ -486,6 +493,8 @@ impl Server {
         } else {
             for name in [
                 "fn",
+                "macro",
+                "comptime",
                 "theorem",
                 "by",
                 "symm",
@@ -587,11 +596,14 @@ impl Server {
             for name in ["println", "print", "Some", "None", "Ok", "Err"] {
                 add(name, 3);
             }
-            if let Ok(program) = shiki_syntax::parse(&self.docs[path].text) {
-                for n in program.type_names() {
+            if let Ok(program) = shiki_syntax::module_info(&self.docs[path].text) {
+                for n in program.macros.iter().filter(|n| n.span.end <= prefix.len()) {
+                    add(&format!("{}!", n.text), 3);
+                }
+                for n in program.types {
                     add(&n.text, 7);
                 }
-                for n in program.value_names() {
+                for n in program.values {
                     add(&n.text, 3);
                 }
             }

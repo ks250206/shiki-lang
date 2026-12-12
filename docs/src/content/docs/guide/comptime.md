@@ -61,7 +61,7 @@ fn main() effects { Console } {
 
 ## 同じ規則を実行時の値にも使う
 
-次の `round_up!` は非負の件数を正の区画サイズの倍数に切り上げます。マクロ本体では `Int`、`Bool` と不変の束縛を使います。`macro` で引数と戻り値の型を指定し、同じファイルの定義より後で `!` を付けて呼び出します。
+次の `round_up!` は非負の件数を正の区画サイズの倍数に切り上げます。マクロ本体では `Int`、`Bool` と不変の束縛を使います。`macro` で引数と戻り値の型を指定し、同じファイルでは定義より後で `!` を付けて呼び出します。
 
 ```shiki
 macro round_up(n: Int, step: Int) -> Int {
@@ -85,6 +85,61 @@ fn main() effects { Console } {
 ```
 
 1 回目の呼び出しはコンパイル時に `40` になります。2 回目は呼び出し元の変数を使った式に展開され、実行時に `12` になります。マクロ内の `remainder` にはコンパイラが固有の名前を付けるので、呼び出し元の同名の変数は `9` のままです。引数は左から右に 1 回ずつ評価されます。
+
+## 別のファイルからマクロを呼ぶ
+
+丸め規則を共有するときは、公開するマクロに `pub` を付けます。次の 2 ファイルを同じディレクトリに保存してください。
+
+```shiki title="packing.shiki"
+module packing
+
+macro remainder(n: Int, step: Int) -> Int {
+  n % step
+}
+
+pub macro round_up(n: Int, step: Int) -> Int {
+  let rest = remainder!(n, step)
+  if rest == 0 { n } else { n + step - rest }
+}
+```
+
+```shiki title="main.shiki"
+import packing as box_size
+
+fn main() effects { Console } {
+  let capacity = comptime { box_size.round_up!(37, 8) }
+  let rest = 7
+  println(capacity)
+  println(box_size.round_up!(rest, 4))
+  println(rest)
+}
+```
+
+```text title="実行結果"
+40
+8
+7
+```
+
+リポジトリのルートからは `shiki run examples/imported-macro/main.shiki` で実行できます。`box_size` は `packing` の別名です。マクロには `box_size.round_up!(...)`、同名の公開関数があれば関数には `box_size.round_up(...)` を使います。
+
+`round_up!` の中の `remainder!` は定義元の `packing` で解決されます。呼び出し元に同名のマクロがあっても、使うのは `packing` 内の定義です。`rest` も呼び出し元の変数とは別の束縛です。`remainder!` は非公開なので、直接 `box_size.remainder!(7, 4)` と書くと `SHK-N004` になります。別のモジュールから読み込んだマクロは自動では再公開されません。
+
+引数は本体で使わないものも含め、左から右に 1 回ずつ評価されます。別ファイルのマクロにも定義ごとに 4,096 ノード、展開先のファイルごとに合計 65,536 ノードの上限があります。エディタでは `box_size.` の後に公開マクロが `!` 付きで補完されます。`comptime` の中の呼び出しからも定義に移動できます。
+
+標準ライブラリの `std.numeric` は整数の小さい方を返す `min_int!` を公開しています。
+
+```shiki
+import std.numeric as num
+
+fn main() effects { Console } {
+  println(comptime { num.min_int!(7, 4) })
+}
+```
+
+```text title="実行結果"
+4
+```
 
 ## エラーを読み分ける
 

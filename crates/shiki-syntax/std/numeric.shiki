@@ -1,5 +1,9 @@
 module std.numeric
 
+pub macro min_int(left: Int, right: Int) -> Int {
+  if left < right { left } else { right }
+}
+
 fn number(x: F64) -> Result[F64, String] {
   if !x.is_finite() {
     return Err("non-finite value")

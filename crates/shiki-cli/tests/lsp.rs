@@ -444,3 +444,53 @@ fn completes_effects_and_handlers_in_incomplete_calls() {
         );
     }
 }
+
+#[test]
+fn imported_macro_completion_and_definition_use_overlays_even_after_constant_folding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = |name: &str| {
+        Url::from_file_path(tmp.path().join(name))
+            .unwrap()
+            .to_string()
+    };
+    let (main, lib) = (uri("main.shiki"), uri("sizes.shiki"));
+    let library = "macro hidden(n:Int)->Int { n*2 }\npub macro twice(n:Int)->Int { hidden!(n) }\npub fn twice(x:Int)->Int{x}";
+    let text = "import sizes as m\nfn main() { let s=\"🍎\"; let x=comptime { m.twice!(2) }; let y=m.twice!(x); assert y==8 }";
+    let pos = |needle: &str| json!({"line":1,"character":text.lines().nth(1).unwrap().split(needle).next().unwrap().encode_utf16().count()});
+    let params = |needle: &str| json!({"textDocument":{"uri":main},"position":pos(needle)});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":lib,"text":library,"version":1}}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":text,"version":1}}}),
+        json!({"id":2,"method":"textDocument/definition","params":params("twice!(2)")}),
+        json!({"id":3,"method":"textDocument/definition","params":params("twice!(x)")}),
+        json!({"id":4,"method":"textDocument/definition","params":params("x);")}),
+        json!({"id":5,"method":"textDocument/completion","params":params("twice!(2)")}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main,"version":2},"contentChanges":[{"text":"module app\nimport sizes as m; fn main(){ let x=m."}]}}),
+        json!({"id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":main},"position":{"line":1,"character":100}}}),
+        json!({"id":7,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
+    for i in [2, 3] {
+        assert_eq!(result(i)["uri"], lib, "{responses:?}");
+        assert_eq!(
+            result(i)["range"]["start"],
+            json!({"line":1,"character":10})
+        );
+    }
+    assert_eq!(result(4)["uri"], main);
+    assert_eq!(result(4)["range"]["start"], pos("x=comptime"));
+    for i in [5, 6] {
+        assert_eq!(
+            result(i),
+            &json!([{"kind":3,"label":"twice"},{"kind":3,"label":"twice!"}])
+        );
+    }
+    let diagnostics = responses
+        .iter()
+        .find(|r| r["params"]["uri"] == main && r["params"]["version"] == 1)
+        .unwrap();
+    assert_eq!(diagnostics["params"]["diagnostics"], json!([]));
+}
