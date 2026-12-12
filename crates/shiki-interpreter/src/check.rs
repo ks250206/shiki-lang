@@ -684,36 +684,40 @@ impl Checker<'_> {
         Ok(())
     }
 
+    // Classify the task through any number of handlers. This runs before
+    // scoped_task checks arity, so malformed wrappers must stay diagnostic.
+    fn task_target(mut expr: &Expr) -> &Expr {
+        loop {
+            let args = match &expr.kind {
+                ExprKind::Method(_, _, args) => args,
+                ExprKind::Call(name, args) if effects::substitutions(&name.text).is_some() => args,
+                _ => return expr,
+            };
+            let Some(inner) = args.first() else {
+                return expr;
+            };
+            expr = inner;
+        }
+    }
+
     // Only join/select hand prepared arguments to worker threads. A direct
     // await, timeout or permit alone runs in the calling VM.
     fn worker(&mut self, expr: &Expr, handlers: &[&str]) -> Fallible<Ty> {
-        let guarded = matches!(&expr.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
+        let target = Self::task_target(expr);
+        let guarded = matches!(&target.kind, ExprKind::Call(op, _) if matches!(op.text.as_str(), "Mutex.with" | "Semaphore.with"));
         let result = self.scoped_task(expr, guarded, handlers)?;
-        let mut call = expr;
-        loop {
-            if let ExprKind::Method(_, _, args) = &call.kind {
-                call = &args[0];
-                continue;
-            }
-            let ExprKind::Call(name, args) = &call.kind else {
-                unreachable!("checked task");
-            };
-            if effects::substitutions(&name.text).is_some() {
-                // The callbacks were checked separately for transfer.
-                call = &args[0];
-                continue;
-            }
-            if matches!(name.text.as_str(), "Mutex.with" | "Semaphore.with") {
-                // The gate is statically a synchronized resource. Inspect
-                // the guarded job itself, not the unevaluated task wrapper.
-                call = &args[1];
-                continue;
-            }
-            for arg in args {
-                self.transfers
-                    .push((arg.span, self.types[&arg.span].clone(), true));
-            }
-            break;
+        // scoped_task checks handler captures and the gate. Inspect the
+        // arguments of the actual job, including handlers inside a gate.
+        let job = match &target.kind {
+            ExprKind::Call(_, args) if guarded => Self::task_target(&args[1]),
+            _ => target,
+        };
+        let ExprKind::Call(_, args) = &job.kind else {
+            unreachable!("checked task")
+        };
+        for arg in args {
+            self.transfers
+                .push((arg.span, self.types[&arg.span].clone(), true));
         }
         self.transfers.push((expr.span, result.clone(), false));
         Ok(result)
@@ -813,8 +817,7 @@ impl Checker<'_> {
             "Task.timeout" if group && handlers.is_empty() => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
-                let join = matches!(args[1].kind, ExprKind::Method(..))
-                    || matches!(&args[1].kind, ExprKind::Call(name, _) if effects::substitutions(&name.text).is_some() || matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
+                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
             "Ai.generate" | "Ai.tool" | "Rpc.call" | "Sql.query" | "Sql.transaction" => {

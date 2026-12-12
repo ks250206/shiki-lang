@@ -392,3 +392,43 @@ async fn main() effects { Async, Console } {
         "Ok([7, 9])\nErr(random byte count mismatch)\nErr(expected a random byte count of 0..65536)\nOk((201, [(X-Tag, hello)], [1, 2]))\n"
     );
 }
+
+#[test]
+fn scoped_handlers_compose_with_guarded_workers_and_keep_transfer_checks() {
+    let src = r#"
+        effect Price() -> Int
+        async fn quote() -> Int effects { Async, Price, Clock } {
+            Price() + (await Clock.now_millis()).unwrap_or(0)
+        }
+        async fn send_callback(f: fn() -> Int) -> Int effects { Async } { f() }
+        async fn main() -> Result[Unit, String] effects { Async, Console } {
+            let m = (await Mutex.new())?
+            let s = (await Semaphore.new(1))?
+            let pair = await Task.join(
+                Price.handle(Clock.handle(Mutex.with(m, quote()), now, nano, sleep), fn() { 2 }),
+                Clock.handle(Semaphore.with(s, Price.handle(quote(), fn() { 3 })), now, nano, sleep)
+            )
+            println(pair)
+            let (_, selected) = await Task.select(
+                Price.handle(Mutex.with(m, Clock.handle(quote(), now, nano, sleep)), fn() { 5 }),
+                Clock.handle(Price.handle(Semaphore.with(s, quote()), fn() { 5 }), now, nano, sleep)
+            )
+            println(selected)
+            Ok(())
+        }
+    "#;
+    let src = format!("{HOST}{src}");
+    assert_eq!(run(&src).unwrap(), "[Ok(9), Ok(10)]\nOk(12)\n");
+    reject(
+        &src.replace(
+            "Mutex.with(m, quote())",
+            "Mutex.with(m, send_callback(fn() { 1 }))",
+        ),
+        "SHK-T007",
+    );
+    reject(&src.replace("fn() { 2 }", "fn() { Price() }"), "SHK-E001");
+    reject(
+        &src.replace("Mutex.with(m, quote())", "Task.join(quote(), quote())"),
+        "SHK-E002",
+    );
+}
