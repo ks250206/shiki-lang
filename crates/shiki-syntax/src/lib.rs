@@ -2,7 +2,7 @@
 mod lexer;
 mod link;
 mod parser;
-pub use link::load;
+pub use link::{load, load_package};
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::parse;
