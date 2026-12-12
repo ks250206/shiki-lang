@@ -25,8 +25,9 @@ const descriptions = {
   image: ['images', 'RGB 画像の切り抜き、拡大縮小、畳み込み、PNG と JPEG への変換。'],
   ml: ['classification', '訓練と評価の分割、標準化、回帰と多クラス分類、元の単位の係数、評価指標とモデル保存。'],
   nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD・Adam・AdamW。uniform はシードから再現できる擬似乱数です。'],
-  numeric: ['numerics', 'スプライン補間、シンプソン積分、適応刻みの常微分方程式、多変数の最小化と CSR 形式の疎行列積。'],
+  numeric: ['numerics', 'スプライン補間、シンプソン積分、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲と固定パラメーターを指定できる非線形最小二乗（curve_fit）と CSR 形式の疎行列積。'],
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
+  stats: ['numerics', '平均・分散・分位点、t 検定、Pearson・Spearman 相関、誤差付きの単回帰と t 分布・正規分布。p 値は両側です。'],
   sparse: ['pde', 'CSR・COO、帯行列、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
   pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式。'],
   plot: ['plot', '対数軸、誤差棒、帯、等高線、複数パネル。物理寸法と組版を指定した図を SVG、PDF、EPS、PNG、TIFF に出力できます。'],
@@ -43,9 +44,9 @@ const descriptions = {
   compress: ['standard', 'サイズ上限付きの gzip、zlib、raw deflate 圧縮と展開。展開爆弾を防ぐ上限検査を備えます。'],
   test: ['development', '等値・浮動小数点誤差・Option/Result 検証と、シード指定で再現できるプロパティテスト支援。'],
   log: ['effects', 'ログレベル、テキストと JSON の構造化書式化、エフェクト多相な出力先差し替え。'],
-  graph: ['standard', '有向・無向グラフの BFS、DFS、最短路（Dijkstra）、トポロジカルソート、連結成分と最小全域木。'],
+  graph: ['next/collections', '有向・無向グラフの BFS、DFS、最短路（Dijkstra）、トポロジカルソート、連結成分と最小全域木。'],
   fs: ['files', '権限付き Fs 操作の標準ラッパーに加え、再帰探索、glob 検索、行一括読込とファイル複製を提供します。'],
-  net: ['http-server', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
+  net: ['reference/http', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
   sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],
   sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
   uncertain: ['numerics', 'GUM 準拠の標準不確かさと誤差伝播（独立・相関・自動微分・モンテカルロ）。'],
@@ -55,8 +56,8 @@ const descriptions = {
   linalg: ['linear', '密行列の LU・Cholesky・QR・Jacobi 固有値分解、行列式、逆行列と最小二乗法。'],
   spectroscopy: ['eis', 'ピーク形状（Gaussian/Lorentzian/擬 Voigt/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
   text: ['text', 'ケース変換、東アジア表示幅、折り返し、Levenshtein 距離、行差分と自然順比較。'],
-  collections: ['standard', 'Union-Find、BitSet、上限付き LRU キャッシュ、RingBuffer と前方一致集合。'],
-  semver: ['distribution', 'Semantic Versioning 2.0.0 のパース、順序比較、バージョン更新と範囲制約判定。'],
+  collections: ['next/collections', 'Union-Find、BitSet、上限付き LRU キャッシュ、RingBuffer と前方一致集合。'],
+  semver: ['next/packages', 'Semantic Versioning 2.0.0 のパース、順序比較、バージョン更新と範囲制約判定。'],
   archive: ['standard', 'パストラバーサルと展開サイズを検証する POSIX ustar TAR および tar.gz エンコード・デコード。'],
   binary: ['standard', '境界検査付きの不変バイナリカーソル Reader/Writer と RFC 8949 CBOR エンコード・デコード。'],
   xml: ['formats', 'ネスト上限と閉じタグ照合を備えた安全な XML パーサーとシリアライザー。'],
@@ -88,7 +89,7 @@ export function catalog() {
     const key = name.slice(4)
     if (!descriptions[key]) throw new Error('Missing guide for ' + name)
     const [guide, description] = descriptions[key]
-    return {name, guide, description, imports, entries, file:key + '.shiki'}
+    return {name, guide: guide.includes('/') ? guide : 'guide/' + guide, description, imports, entries, file:key + '.shiki'}
   })
   const receivers = new Map()
   for (const [name, type] of Object.entries(edition.methods)) {

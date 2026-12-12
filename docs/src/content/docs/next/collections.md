@@ -215,9 +215,34 @@ fn main() effects { Console } {
 
 頂点 1 までの費用は、直接進むと 7、頂点 2 を経由すると 4 です。より短い経路が見つかったら新しい候補を追加し、古い候補は取り出すときに `continue` で飛ばします。頂点 4 は到達できないため `-1` のままです。頂点数を V、辺数を E とすると、初期化と候補の処理には合計 O(V + E log(E + 1)) の時間がかかります。
 
+## std.graph で経路を取り出す
+
+重み付きグラフを渡して最短経路を求めるには、`graph.dijkstra` で距離と直前の頂点を計算し、`graph.reconstruct_path` で通過する頂点を取り出します。重みは有限かつ非負にします。次の例では、頂点 0 から 1 への直行よりも 2 を経由する方が短く、頂点 3 には到達できません。
+
+```shiki
+import std.graph
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let g = graph.from_edges(4, true, [
+    graph.Edge { from: 0, to: 1, weight: 7.0 },
+    graph.Edge { from: 0, to: 2, weight: 2.0 },
+    graph.Edge { from: 2, to: 1, weight: 2.0 },
+  ])?
+  let paths = graph.dijkstra(g, 0)?
+  println(graph.reconstruct_path(paths, 0, 1)?)
+  println(graph.reconstruct_path(paths, 0, 3)?)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+Some([0, 2, 1])
+None
+```
+
 ## 計算量と測定方法
 
-要素数を n、範囲に含まれる件数を k とします。キーの計算・比較と要素の複製にかかる時間は一定と仮定しています。
+以下はコレクションの操作ごとの計算量です。要素数を n、範囲に含まれる件数を k とします。キーの計算・比較と要素の複製にかかる時間は一定と仮定しています。
 
 | 操作 | インタープリタ・ネイティブ・Wasm での計算量 |
 | --- | --- |

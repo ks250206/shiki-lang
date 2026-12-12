@@ -36,37 +36,49 @@ pub fn lattice(a: F64, b: F64, c: F64, alpha_deg: F64, beta_deg: F64, gamma_deg:
 }
 
 // --- Spectroscopy peak line shapes (subject x first for readability) ---
+//
+// Every line shape takes its width as the full width at half maximum (FWHM),
+// in the same unit as x, so profiles can be swapped and mixed without
+// converting between sigma, HWHM and FWHM. amplitude is the peak height at
+// center (for Doniach-Sunjic only when alpha = 0).
 
-pub fn gaussian(x: F64, amplitude: F64, center: F64, sigma: F64) -> Result[F64, String] {
-  if sigma <= 0.0 { return Err("gaussian sigma must be positive") }
-  let z = (x - center) / sigma
-  let expo = -0.5 * z * z
+// Gaussian: amplitude * exp(-4 ln 2 (x - center)^2 / fwhm^2).
+// sigma = fwhm / (2 sqrt(2 ln 2)) ~= fwhm / 2.3548.
+pub fn gaussian(x: F64, amplitude: F64, center: F64, fwhm: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 { return Err("gaussian fwhm must be positive") }
+  let z = (x - center) / fwhm
+  let expo = -4.0 * math.ln2() * z * z
   Ok(if expo < -745.0 { 0.0 } else { amplitude * expo.exp() })
 }
 
-pub fn lorentzian(x: F64, amplitude: F64, center: F64, hwhm: F64) -> Result[F64, String] {
-  if hwhm <= 0.0 { return Err("lorentzian hwhm must be positive") }
-  let z = (x - center) / hwhm
+// Lorentzian: amplitude / (1 + 4 (x - center)^2 / fwhm^2). HWHM = fwhm / 2.
+pub fn lorentzian(x: F64, amplitude: F64, center: F64, fwhm: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 { return Err("lorentzian fwhm must be positive") }
+  let z = 2.0 * (x - center) / fwhm
   Ok(amplitude / (1.0 + z * z))
 }
 
-// Pseudo-Voigt profile: eta in [0, 1] mixes Lorentzian (eta) and Gaussian (1 - eta).
+// Pseudo-Voigt profile: eta in [0, 1] mixes Lorentzian (eta) and Gaussian
+// (1 - eta) of the same FWHM, so the mixture keeps that FWHM.
 pub fn pseudo_voigt(x: F64, amplitude: F64, center: F64, fwhm: F64, eta: F64) -> Result[F64, String] {
   if fwhm <= 0.0 || eta < 0.0 || eta > 1.0 {
     return Err("pseudo_voigt requires fwhm > 0 and eta in 0..=1")
   }
-  let hwhm = 0.5 * fwhm
-  let sigma = fwhm / (2.0 * (2.0 * math.ln2()).sqrt())
-  let g = gaussian(x, amplitude, center, sigma)?
-  let l = lorentzian(x, amplitude, center, hwhm)?
+  let g = gaussian(x, amplitude, center, fwhm)?
+  let l = lorentzian(x, amplitude, center, fwhm)?
   Ok(eta * l + (1.0 - eta) * g)
 }
 
 // Asymmetric Doniach-Sunjic line shape commonly used in metallic XPS.
-pub fn doniach_sunjic(x: F64, amplitude: F64, center: F64, gamma: F64, alpha: F64) -> Result[F64, String] {
-  if gamma <= 0.0 || alpha < 0.0 || alpha >= 1.0 {
-    return Err("doniach_sunjic requires gamma > 0 and alpha in 0..<1")
+// fwhm is the FWHM of the underlying Lorentzian (lifetime broadening). With
+// alpha = 0 the result is lorentzian(x, amplitude, center, fwhm); a positive
+// alpha adds a tail on the low-x side (lower kinetic energy) and widens the
+// observed peak. On a binding-energy axis, evaluate at 2 * center - x.
+pub fn doniach_sunjic(x: F64, amplitude: F64, center: F64, fwhm: F64, alpha: F64) -> Result[F64, String] {
+  if fwhm <= 0.0 || alpha < 0.0 || alpha >= 1.0 {
+    return Err("doniach_sunjic requires fwhm > 0 and alpha in 0..<1")
   }
+  let gamma = 0.5 * fwhm
   let dx = x - center
   let r2 = dx * dx + gamma * gamma
   let phase = 0.5 * math.pi() * alpha + (1.0 - alpha) * (dx / gamma).atan()

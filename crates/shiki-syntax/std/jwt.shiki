@@ -123,15 +123,21 @@ fn split_token(token: String) -> Result[(String, String, String), String] {
 // Inspect header and claims without verifying the signature (pure / portable).
 pub fn decode_unverified(token: String) -> Result[DecodedToken, String] {
   let (h64, p64, _) = split_token(token)?
+  let alg = header_alg(h64)?
+  Ok(DecodedToken { alg: alg, claims: payload_claims(p64)? })
+}
+
+fn header_alg(h64: String) -> Result[Algorithm, String] {
   let header_val = serde.parse_json(bytes.from_utf8(bytes.from_base64url(h64)?)?)?
   let alg_str = match serde.get_field(header_val, "alg") {
     Some(serde.Text(s)) => s,
     _ => return Err("missing JWT alg header"),
   }
-  let alg = parse_alg(alg_str)?
-  let payload_val = serde.parse_json(bytes.from_utf8(bytes.from_base64url(p64)?)?)?
-  let claims = parse_claims(payload_val)?
-  Ok(DecodedToken { alg: alg, claims: claims })
+  parse_alg(alg_str)
+}
+
+fn payload_claims(p64: String) -> Result[Claims, String] {
+  parse_claims(serde.parse_json(bytes.from_utf8(bytes.from_base64url(p64)?)?)?)
 }
 
 fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String] {
@@ -169,12 +175,12 @@ pub fn sign_hs256(key: Array[Int], claims: Claims) -> Result[String, String] {
 pub fn verify_hs256(key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
   if key.len() < 32 { return Err("HS256 key must be at least 32 bytes") }
   let (h64, p64, s64) = split_token(token)?
-  let decoded = decode_unverified(token)?
-  if decoded.alg != Hs256 { return Err("JWT algorithm mismatch: expected HS256") }
+  // Check the algorithm and the signature before parsing the claims.
+  if header_alg(h64)? != Hs256 { return Err("JWT algorithm mismatch: expected HS256") }
   let sig = bytes.from_base64url(s64)?
   let ok = crypto.hmac_sha256_verify(key, bytes.utf8(h64 + "." + p64)?, sig)?
   if !ok { return Err("invalid JWT signature") }
-  validate_claims(decoded.claims, opts)
+  validate_claims(payload_claims(p64)?, opts)
 }
 
 // EdDSA (Ed25519) signing and verification (requires native interpreter via std.crypto).
@@ -186,10 +192,9 @@ pub fn sign_ed25519(seed: Array[Int], claims: Claims) -> Result[String, String] 
 
 pub fn verify_ed25519(public_key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
   let (h64, p64, s64) = split_token(token)?
-  let decoded = decode_unverified(token)?
-  if decoded.alg != EdDsa { return Err("JWT algorithm mismatch: expected EdDSA") }
+  if header_alg(h64)? != EdDsa { return Err("JWT algorithm mismatch: expected EdDSA") }
   let sig = bytes.from_base64url(s64)?
   let ok = crypto.ed25519_verify(public_key, bytes.utf8(h64 + "." + p64)?, sig)?
   if !ok { return Err("invalid JWT signature") }
-  validate_claims(decoded.claims, opts)
+  validate_claims(payload_claims(p64)?, opts)
 }
