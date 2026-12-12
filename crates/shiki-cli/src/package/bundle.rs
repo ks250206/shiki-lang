@@ -132,7 +132,13 @@ impl Bundle {
                 .iter()
                 .chain(ast.impls.iter().flat_map(|i| &i.methods))
             {
-                effects.extend(f.effects.labels.iter().cloned());
+                effects.extend(
+                    f.effects
+                        .labels
+                        .iter()
+                        .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str()))
+                        .cloned(),
+                );
             }
         }
         Ok(effects)

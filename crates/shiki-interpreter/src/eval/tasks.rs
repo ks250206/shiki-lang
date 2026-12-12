@@ -1,5 +1,6 @@
 //! A task owns its arguments, never a reference to the caller's mutable environment.
 use super::*;
+use crate::check::effects::substitutions;
 use crate::host::Deadline;
 use std::{
     sync::{
@@ -18,14 +19,33 @@ enum Job {
     Call { callee: Name, args: Vec<Value> },
     Group { tasks: Vec<Task>, select: bool },
     Guarded(Value, Box<Task>),
+    Handled(Box<Task>, Vec<(String, Value)>),
 }
 
 impl Vm<'_> {
     fn prepare(&mut self, expr: &Expr, env: &mut Env) -> Result<Task, Exit> {
+        if let ExprKind::Method(base, _, args) = &expr.kind {
+            let ExprKind::Var(op) = &base.kind else {
+                unreachable!("checked operation")
+            };
+            let task = self.prepare(&args[0], env)?;
+            let callback = self.expr(&args[1], env)?;
+            return Ok(Task {
+                job: Job::Handled(Box::new(task), vec![(op.text.clone(), callback)]),
+                span: expr.span,
+            });
+        }
         let ExprKind::Call(n, args) = &expr.kind else {
             unreachable!("checked task")
         };
-        let job = if matches!(n.text.as_str(), "Task.join" | "Task.select") {
+        let job = if let Some(operations) = substitutions(&n.text) {
+            let task = self.prepare(&args[0], env)?;
+            let mut bindings = Vec::with_capacity(operations.len());
+            for (operation, expr) in operations.iter().zip(&args[1..]) {
+                bindings.push((operation.to_string(), self.expr(expr, env)?));
+            }
+            Job::Handled(Box::new(task), bindings)
+        } else if matches!(n.text.as_str(), "Task.join" | "Task.select") {
             Job::Group {
                 tasks: args
                     .iter()
@@ -52,12 +72,48 @@ impl Vm<'_> {
         })
     }
 
+    fn substitute(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Fallible<Value> {
+        let count = (operation == "Random.bytes").then(|| args[0].integer());
+        if count.is_some_and(|n| !(0..=65_536).contains(&n)) {
+            return crate::host::outcome(
+                Err("expected a random byte count of 0..65536".into()),
+                span,
+            );
+        }
+        let value = match self.perform(operation, args, span) {
+            Ok(value) => value,
+            Err(Exit::Trap(error)) => return Err(error),
+            _ => unreachable!("checked host handler"),
+        };
+        // Array[Int] alone cannot enforce the byte contract.
+        if matches!(operation, "Random.bytes" | "Fs.read_bytes")
+            && let Value::Variant(tag, fields, _) = &value
+            && tag == "Ok"
+        {
+            let bytes = match crate::standard::bytes(&fields[0]) {
+                Ok(bytes) => bytes,
+                Err(message) => return crate::host::outcome(Err(message), span),
+            };
+            if count.is_some_and(|n| bytes.len() != n as usize) {
+                return crate::host::outcome(Err("random byte count mismatch".into()), span);
+            }
+        }
+        Ok(value)
+    }
+
     fn start(&mut self, t: Task) -> Fallible<Value> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
         let value = match t.job {
             Job::Group { tasks, select } => self.group(tasks, select, t.span)?,
+            Job::Handled(task, handlers) => {
+                let base = self.handlers.len();
+                self.handlers.extend(handlers);
+                let result = self.start(*task);
+                self.handlers.truncate(base);
+                result?
+            }
             Job::Guarded(gate, task) => {
                 let result = match self.control.acquire(&gate) {
                     Ok(_permit) => Ok(self.start(*task)?),
@@ -68,6 +124,8 @@ impl Vm<'_> {
             Job::Call { callee, args } => {
                 if let Some(sig) = self.globals.functions.get(&callee.text) {
                     self.invoke(sig.function, args)?
+                } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {
+                    self.substitute(&callee.text, args, t.span)?
                 } else if callee.text == "Http.serve_once" {
                     // A synchronous pure handler can loop without yielding to
                     // Tokio. Give its VM the same hard deadline as the socket.
@@ -113,48 +171,44 @@ impl Vm<'_> {
     }
 
     pub(super) fn await_task(&mut self, expr: &Expr, env: &mut Env) -> Eval {
-        let ExprKind::Call(n, args) = &expr.kind else {
-            unreachable!("checked task")
-        };
-        match n.text.as_str() {
-            "Task.timeout" => {
-                let ms = self.expr(&args[0], env)?.integer();
-                let task = self.prepare(&args[1], env)?;
-                let Ok(ms) = u64::try_from(ms) else {
-                    return Ok(crate::host::outcome(
-                        Err("negative timeout".into()),
-                        expr.span,
-                    )?);
-                };
-                let now = Instant::now();
-                let Some(end) = now.checked_add(Duration::from_millis(ms)) else {
-                    return Ok(crate::host::outcome(
-                        Err("invalid timeout".into()),
-                        expr.span,
-                    )?);
-                };
-                self.control.deadlines.push(Deadline::new(end));
-                let depth = self.depth;
-                let measures = self.measures.len();
-                let value = self.start(task);
-                self.depth = depth;
-                self.measures.truncate(measures);
-                self.control.deadlines.pop();
-                let result = match value {
-                    // Only the deadline installed by this scope becomes Err(timeout).
-                    Err(e) if e.code != "SHK-R009" => return Err(e.into()),
-                    _ if self.control.cancelled() => {
-                        return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
-                    }
-                    _ if Instant::now() >= end => Err("timeout".into()),
-                    other => Ok(other?),
-                };
-                Ok(crate::host::outcome(result, expr.span)?)
-            }
-            _ => {
-                let task = self.prepare(expr, env)?;
-                Ok(self.start(task)?)
-            }
+        if let ExprKind::Call(n, args) = &expr.kind
+            && n.text == "Task.timeout"
+        {
+            let ms = self.expr(&args[0], env)?.integer();
+            let task = self.prepare(&args[1], env)?;
+            let Ok(ms) = u64::try_from(ms) else {
+                return Ok(crate::host::outcome(
+                    Err("negative timeout".into()),
+                    expr.span,
+                )?);
+            };
+            let now = Instant::now();
+            let Some(end) = now.checked_add(Duration::from_millis(ms)) else {
+                return Ok(crate::host::outcome(
+                    Err("invalid timeout".into()),
+                    expr.span,
+                )?);
+            };
+            self.control.deadlines.push(Deadline::new(end));
+            let depth = self.depth;
+            let measures = self.measures.len();
+            let value = self.start(task);
+            self.depth = depth;
+            self.measures.truncate(measures);
+            self.control.deadlines.pop();
+            let result = match value {
+                // Only the deadline installed by this scope becomes Err(timeout).
+                Err(e) if e.code != "SHK-R009" => return Err(e.into()),
+                _ if self.control.cancelled() => {
+                    return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
+                }
+                _ if Instant::now() >= end => Err("timeout".into()),
+                other => Ok(other?),
+            };
+            Ok(crate::host::outcome(result, expr.span)?)
+        } else {
+            let task = self.prepare(expr, env)?;
+            Ok(self.start(task)?)
         }
     }
 
@@ -180,6 +234,7 @@ impl Vm<'_> {
         let (globals, captures, policy, depth) =
             (self.globals, self.captures, self.policy, self.depth);
         let measures = &self.measures;
+        let handlers = &self.handlers;
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let winner = AtomicUsize::new(usize::MAX);
         let run = |i, t| {
@@ -190,6 +245,7 @@ impl Vm<'_> {
                 policy,
                 depth,
                 console: vec![],
+                handlers: handlers.clone(),
                 measures: measures.clone(),
                 control: control.clone(),
                 cells: None,

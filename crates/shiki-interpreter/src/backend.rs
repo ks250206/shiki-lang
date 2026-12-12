@@ -49,6 +49,13 @@ impl Checked<'_> {
                 "std.crypto requires the native interpreter",
             ));
         }
+        if let Some(operation) = self.program.operations.first() {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                operation.name.span,
+                "user effects require the interpreter",
+            ));
+        }
         if let Some(span) = self.generator_or_defer {
             return Err(Diagnostic::new(
                 "SHK-B001",

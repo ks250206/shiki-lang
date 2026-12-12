@@ -119,7 +119,18 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             contextual_records.insert(name);
         }
     }
+    // A function's effect row can precede the operation declaration.
+    let mut operation_names = std::collections::HashSet::new();
+    let mut words = tokens.iter().filter(|t| t.kind != Kind::Trivia).peekable();
+    while let Some(token) = words.next() {
+        if token.text(source) == "effect"
+            && let Some(name) = words.peek().and_then(|t| t.identifier(source))
+        {
+            operation_names.insert(name);
+        }
+    }
     let mut p = Parser {
+        operation_names,
         diagnostics,
         source,
         tokens,
@@ -157,7 +168,15 @@ pub fn parse_expression_with_imports(source: &str, imports: &[Import]) -> Fallib
 }
 
 pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
-    file_body(&mut parser(source, file, false)?)
+    parse_submission(source, file, &[])
+}
+
+/// A REPL submission may refer to operations from earlier submissions.
+pub fn parse_submission(source: &str, file: usize, operations: &[Prototype]) -> Fallible<Program> {
+    let mut p = parser(source, file, false)?;
+    p.operation_names
+        .extend(operations.iter().map(|op| op.name.text.clone()));
+    file_body(&mut p)
 }
 
 /// Diagnostic-only parse. A recovered tree preserves all original bytes, but
@@ -229,6 +248,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
             p.finish(mark, "Import")
         })?;
     }
+    let mut operations = vec![];
     let mut functions = vec![];
     let mut proofs = vec![];
     let mut aliases = vec![];
@@ -262,6 +282,28 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
                 }
                 functions.push(f);
                 p.finish(mark, "Function")?;
+            } else if !test && p.eat("effect") {
+                let mut name = p.name()?;
+                name.public = public;
+                if !name.text.starts_with(char::is_uppercase)
+                    || EFFECTS.contains(&name.text.as_str())
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        name.span,
+                        "expected a fresh uppercase effect name",
+                    ));
+                }
+                let operation = p.prototype(name)?;
+                if !operation.effects.is_empty() {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        operation.name.span,
+                        "an operation declares its own effect",
+                    ));
+                }
+                operations.push(operation);
+                p.finish(mark, "Effect")?;
             } else if !test && !public && p.eat("macro") {
                 let name = p.name()?;
                 let signature = p.prototype(name)?;
@@ -483,6 +525,7 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
         traits,
         impls,
         functions,
+        operations,
         proofs,
         structs,
         enums,
@@ -498,6 +541,7 @@ enum TypePosition {
 }
 
 struct Parser<'a> {
+    operation_names: std::collections::HashSet<String>,
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
     aliases: std::collections::HashSet<String>,
@@ -573,6 +617,7 @@ impl<'a> Parser<'a> {
                 | "impl"
                 | "import"
         ) || self.at("fn") && self.next_text() != "("
+            || self.at("effect") && self.next_text().starts_with(char::is_uppercase)
             || self.at("macro")
                 && self
                     .next_text()
@@ -1116,7 +1161,10 @@ impl<'a> Parser<'a> {
             if self.eat("|") {
                 self.nl();
                 let tail = self.name()?;
-                if !allow_tail || EFFECTS.contains(&tail.text.as_str()) {
+                if !allow_tail
+                    || EFFECTS.contains(&tail.text.as_str())
+                    || self.operation_names.contains(&tail.text)
+                {
                     return Err(Diagnostic::new(
                         "SHK-E001",
                         tail.span,
@@ -1128,8 +1176,17 @@ impl<'a> Parser<'a> {
                 self.expect("}")?;
                 break;
             }
-            let effect = self.name()?;
-            if !EFFECTS.contains(&effect.text.as_str()) || !row.labels.insert(effect.text) {
+            let mut effect = self.name()?;
+            let imported = self.aliases.contains(&effect.text) && self.eat(".");
+            if imported {
+                effect.text.push_str("::");
+                effect.text.push_str(&self.name()?.text);
+            }
+            if !(imported
+                || EFFECTS.contains(&effect.text.as_str())
+                || self.operation_names.contains(&effect.text))
+                || !row.labels.insert(effect.text)
+            {
                 return Err(Diagnostic::new(
                     "SHK-E001",
                     effect.span,
@@ -1752,6 +1809,10 @@ impl<'a> Parser<'a> {
             && matches!(self.next_text(), "MIN" | "MAX")
             && Width::named(&name.text).is_some()
             && self.locals.contains(&name.text)
+        {
+            return Ok(name);
+        }
+        if self.operation_names.contains(&name.text) && self.at(".") && self.next_text() == "handle"
         {
             return Ok(name);
         }

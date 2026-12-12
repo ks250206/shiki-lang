@@ -167,6 +167,7 @@ impl Checked<'_> {
             policy,
             depth: 0,
             console: vec![],
+            handlers: vec![],
             measures: vec![],
         }
         .invoke(sig.function, vec![])?;
@@ -198,6 +199,7 @@ impl Checked<'_> {
                 policy: &crate::Policy::default(),
                 depth: 0,
                 console: vec![],
+                handlers: vec![],
                 measures: vec![],
             }
             .invoke(f, vec![])?;
@@ -219,6 +221,7 @@ struct Vm<'a> {
     depth: usize,
     measures: Vec<(Span, i64)>,
     console: Vec<Console>,
+    handlers: Vec<(String, Value)>,
 }
 
 impl Vm<'_> {
@@ -361,6 +364,9 @@ impl Operations for Vm<'_> {
 
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Eval {
         match fun {
+            Value::NamedFn(name) if self.globals.operations.contains_key(name) => {
+                self.perform(name, args, span)
+            }
             Value::NamedFn(name) => Ok(self.invoke(self.globals.functions[name].function, args)?),
             Value::Closure(c, captures, _) => {
                 if self.depth >= 512 {
@@ -389,8 +395,38 @@ impl Operations for Vm<'_> {
 }
 
 impl Vm<'_> {
+    fn perform(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Eval {
+        let Some(index) = self
+            .handlers
+            .iter()
+            .rposition(|(name, _)| name == operation)
+        else {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                span,
+                format!("unhandled operation {operation}"),
+            )
+            .into());
+        };
+        // Re-performing this operation forwards to the next handler.
+        // Leave bindings for every other operation in scope.
+        let frame = self.handlers.remove(index);
+        let result = self.apply(&frame.1, args, span);
+        self.handlers.insert(index, frame);
+        result
+    }
+
     fn method(&mut self, base: Value, name: &Name, mut args: Vec<Value>, span: Span) -> Eval {
         let op = name.text.as_str();
+        if op == "handle"
+            && let Value::NamedFn(operation) = &base
+            && self.globals.operations.contains_key(operation)
+        {
+            self.handlers.push((operation.clone(), args.pop().unwrap()));
+            let result = self.apply(&args[0], vec![], span);
+            self.handlers.pop();
+            return result;
+        }
         let owner = match &base {
             Value::Record(name, ..) => Some(name.as_str()),
             Value::Variant(tag, ..) => self.globals.variant_owner(tag),
@@ -562,7 +598,9 @@ impl Vm<'_> {
                         id if let Some(x) = self.globals.fixed_limit(id) => {
                             Value::Lit(Literal::Fixed(Box::new(x)))
                         }
-                        name if self.globals.functions.contains_key(name) => {
+                        name if self.globals.functions.contains_key(name)
+                            || self.globals.operations.contains_key(name) =>
+                        {
                             Value::NamedFn(name.to_owned())
                         }
                         _ => Value::variant(tag(&n.text), vec![], span)?,
@@ -621,6 +659,9 @@ impl Vm<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 if let Some(fun) = local {
                     return self.apply(&fun, args, span);
+                }
+                if self.globals.operations.contains_key(&n.text) {
+                    return self.perform(&n.text, args, span);
                 }
                 if let Some(schema) = self.globals.codecs.get(&n.span) {
                     if crate::standard::is_format(&n.text) {
@@ -837,7 +878,7 @@ impl Session {
             let id = index + 1;
             start = statements.len();
             tail_span = None;
-            if let Ok(items) = parse_file(text, id) {
+            if let Ok(items) = parse_submission(text, id, &program.operations) {
                 if items.module.is_some() || !items.imports.is_empty() {
                     return Err(Diagnostic::new(
                         "SHK-I002",
@@ -846,6 +887,7 @@ impl Session {
                     ));
                 }
                 program.functions.extend(items.functions);
+                program.operations.extend(items.operations);
                 program.proofs.extend(items.proofs);
                 program.aliases.extend(items.aliases);
                 program.structs.extend(items.structs);
@@ -854,7 +896,11 @@ impl Session {
                 program.traits.extend(items.traits);
                 continue;
             }
-            let mut wrapper = parse_file(&format!("fn session() {{\n{text}\n}}"), id)?;
+            let mut wrapper = parse_submission(
+                &format!("fn session() {{\n{text}\n}}"),
+                id,
+                &program.operations,
+            )?;
             let ExprKind::Block(body, tail) = wrapper.functions.remove(0).body.kind else {
                 unreachable!()
             };
@@ -887,6 +933,7 @@ impl Session {
             out,
             depth: 0,
             console: vec![],
+            handlers: vec![],
             measures: vec![],
         };
         let new = &stmts[start..];
