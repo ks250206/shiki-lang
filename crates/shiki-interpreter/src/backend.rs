@@ -57,6 +57,7 @@ impl Checked<'_> {
         for (name, body) in [
             ("value", include_str!("value.rs")),
             ("science", include_str!("science.rs")),
+            ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();

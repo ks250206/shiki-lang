@@ -20,6 +20,7 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('typestate/main'), 'device.shiki': source('typestate/device')}, 'Ok(70)\nErr(invalid device id)\n'],
     [{[main]: source('iterators')}, '[12, 18, 24]\nSome(18)\nSome(54)\nErr(invalid reading: missing)\n'],
     [{[main]: source('fft/main'), 'signal.shiki': source('fft/signal')}, '8 Hz  1.00 V\n24 Hz  0.50 V\n'],
+    [{[main]: source('calibration/main'), 'fit.shiki': source('calibration/fit')}, '2 points  50.00 Ohm  0.120 V  RMS 25.82 mV\n6 points  50.00 Ohm  0.100 V  RMS 16.33 mV\n'],
     [{[main]: source('verified')}, '42\n'],
     [{[main]: source('hello')}, 'Hello, Shiki!\n'],
     [{[main]: source('collections')}, 'Some(2)\n2\n15\n'],
@@ -107,4 +108,26 @@ test('FFT guide runs Shiki with a periodic Hann window and calibrated amplitudes
   assert.ok(raw.bins[32].amplitude_v > 10 * windowed.bins[32].amplitude_v)
   assert.throws(() => signalFiles(signal, Infinity, 1, true))
   assert.throws(() => signalFiles(signal, '24', 1, true))
+})
+
+test('the calibration chart uses the Shiki fits and all six residuals', async () => {
+  const {calibrationFiles} = await import('../src/calibration.mjs')
+  const fit = source('calibration/fit')
+  for (const delta of [-400, 0, 300, 400]) {
+    const result = await execute(module, calibrationFiles(fit, delta), 'run')
+    assert.equal(result.code, 0, result.stderr)
+    const {endpoints, fitted, current_ma, voltage_v} = JSON.parse(result.stdout)
+    assert.equal(current_ma.length, 6)
+    assert.ok(Math.abs(voltage_v[5] - (2.62 + delta / 1000)) < 1e-12)
+    assert.ok(Math.abs(endpoints.resistance_ohm - (50 + delta / 50)) < 1e-10)
+    assert.ok(Math.abs(fitted.resistance_ohm - (50 + delta / 70)) < 1e-10)
+    assert.ok(fitted.rms_mv <= endpoints.rms_mv)
+    for (const line of [endpoints, fitted]) {
+      const residuals = voltage_v.map((v,i) => (v - line.offset_v) * 1000 - line.resistance_ohm * current_ma[i])
+      assert.equal(line.residual_mv.length, 6)
+      assert.ok(residuals.every((r,i) => Math.abs(r - line.residual_mv[i]) < 1e-10))
+      assert.ok(Math.abs(line.rms_mv - Math.hypot(...residuals) / Math.sqrt(6)) < 1e-10)
+    }
+  }
+  for (const bad of [401, -401, NaN, 0.3, '0']) assert.throws(() => calibrationFiles(fit, bad))
 })

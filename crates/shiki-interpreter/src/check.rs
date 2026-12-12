@@ -682,6 +682,19 @@ impl Checker<'_> {
         {
             return self.apply(name, self.field_type(&ty, name)?, args);
         }
+        if matches!(ty, Ty::Numeric(Numeric::Tensor(..)))
+            && matches!(name.text.as_str(), "solve" | "least_squares")
+        {
+            arity(name, 1, args.len())?;
+            let rhs = self.expr(&args[0])?;
+            return crate::prelude::linear_system(&ty, &name.text, &rhs).ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-T009",
+                    name.span,
+                    format!("{} shape or dtype mismatch: {ty} and {rhs}", name.text),
+                )
+            });
+        }
         if let Ty::Numeric(Numeric::Tensor(dtype, shape)) = &ty
             && name.text == "matmul"
         {

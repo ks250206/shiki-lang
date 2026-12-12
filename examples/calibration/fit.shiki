@@ -1,0 +1,59 @@
+module fit
+
+pub struct Line {
+  pub resistance_ohm: F64,
+  pub offset_v: F64,
+  pub residual_mv: Array[F64],
+  pub rms_mv: F64,
+}
+
+pub struct Report {
+  pub current_ma: Array[F64],
+  pub voltage_v: Array[F64],
+  pub endpoints: Line,
+  pub fitted: Line,
+}
+
+fn assess(coefficients: Tensor[F64, 2], current: Array[Quantity[F64, Ampere]], voltage: Array[Quantity[F64, Volt]]) -> Result[Line, String] {
+  let r = Quantity[F64, Ohm](coefficients.data()[0])
+  let offset = Quantity[F64, Volt](coefficients.data()[1])
+  let errors = (0..<6).map(fn(i: Int) {
+      let prediction = r * current[i] + offset
+      (voltage[i] - prediction).in_milli()
+    }).collect()
+  let rms = (errors.iter().fold(0.0, fn(sum: F64, x: F64) { sum + x * x }) / 6.0).sqrt()
+  if !rms.is_finite() {
+    return Err("non-finite residual")
+  }
+  Ok(Line { resistance_ohm: r.value(), offset_v: offset.value(), residual_mv: errors, rms_mv: rms })
+}
+
+pub fn compare(current: Array[Quantity[F64, Ampere]], voltage: Array[Quantity[F64, Volt]]) -> Result[Report, String] {
+  if current.len() != 6 || voltage.len() != 6 {
+    return Err("expected six current and voltage pairs")
+  }
+  let x = current.iter().map(fn(i: Quantity[F64, Ampere]) { i.value() }).collect()
+  let y = voltage.iter().map(fn(v: Quantity[F64, Volt]) { v.value() }).collect()
+  let ends = Tensor[F64, 2, 2]([x[0], 1.0, x[5], 1.0])
+  let two = ends.solve(Tensor[F64, 2]([y[0], y[5]]))?
+  let rows = (0..<12).map(fn(i: Int) { if i % 2 == 0 { x[i / 2] } else { 1.0 } }).collect()
+  let design = Tensor[F64, 6, 2](rows)
+  let all = design.least_squares(Tensor[F64, 6](y))?
+  Ok(Report {
+      current_ma: current.iter().map(fn(i: Quantity[F64, Ampere]) { i.in_milli() }).collect(),
+      voltage_v: y,
+      endpoints: assess(two, current, voltage)?,
+      fitted: assess(all, current, voltage)?,
+    })
+}
+
+pub fn demo(delta_v: F64) -> Result[Report, String] {
+  let current = (0..<6).map(fn(i: Int) { Quantity[F64, Ampere](i.to_f64() * 0.01) }).collect()
+  let readings = [0.12, 0.58, 1.10, 1.60, 2.08, 2.62 + delta_v]
+  let voltage = readings.iter().map(fn(v: F64) { Quantity[F64, Volt](v) }).collect()
+  compare(current, voltage)
+}
+
+pub fn json(delta_v: F64) -> Result[String, String] {
+  Json.encode(demo(delta_v)?)
+}

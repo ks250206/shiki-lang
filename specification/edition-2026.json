@@ -203,6 +203,10 @@
     "String.starts_with": "fn(String) -> Bool",
     "String.to_f64": "fn() -> Option[F64]",
     "String.to_int": "fn() -> Option[Int]",
-    "String.trim": "fn() -> String"
+    "String.trim": "fn() -> String",
+    "Tensor[F32, 2, 2].solve": "fn(Tensor[F32, 2]) -> Result[Tensor[F32, 2], String]",
+    "Tensor[F32, 3, 2].least_squares": "fn(Tensor[F32, 3, 2]) -> Result[Tensor[F32, 2, 2], String]",
+    "Tensor[F64, 2, 2].solve": "fn(Tensor[F64, 2]) -> Result[Tensor[F64, 2], String]",
+    "Tensor[F64, 3, 2].least_squares": "fn(Tensor[F64, 3, 2]) -> Result[Tensor[F64, 2, 2], String]"
   }
 }

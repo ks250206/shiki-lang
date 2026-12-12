@@ -459,6 +459,7 @@ let power: Quantity[F64, Watt] = voltage * current
 - Vector[T,N]、Matrix[T,M,N]、Tensor[T,Shape]。Shape は型レベル Nat のリスト。動的 shape は existential/dynamic tensor と Result による検査を提供。以下の形状引数の短縮表記は仕様案。
 - DType: 整数、F16/BF16/F32/F64、complex、必要に応じ量子化型。Device: CPU、GPU backend、device id。CPU は contiguous row-major を既定、stride/transpose/view を明示。broadcast は静的計算可能なら型で、そうでなければ実行時検査。reshape は要素数一致を要求。
 - v1.9 開発版では 1 次元の FFT・逆 FFT と [単位付きの信号解析例](examples/fft/signal.shiki) を実装した。正規化、長さ、丸めの規則は [ADR 0022](specification/0022-fourier.md) に従う。
+- v1.10 開発版では、密行列の連立方程式と最小二乗法を CPU で実行する。[ADR 0023](specification/0023-linear-systems.md) に形状、数値ランク、丸めの規則を記す。
 - SIMD は Simd[T,N] とターゲット feature dispatch、scalar fallback。CPU BLAS/LAPACK、疎行列 CSR/CSC/COO、FFT、線形代数（分解・固有値・連立方程式）、ODE、最適化（勾配法、焼きなまし、ベイズ最適化等）、統計、補間、曲線フィッティング。
 - 自動微分: forward/reverse、純粋な関数を対象とし、不連続点、custom derivative、stop-gradient の意味を明示。GPU カーネルは制限された subset（GC allocation・任意 IO・動的 trait dispatch 等を禁止）。初期は CPU backend、WebGPU/CUDA/Metal を段階提供。同期、device transfer、in-place aliasing、mixed precision accumulation を明示。
 - 並列 reduction の演算順、FMA、アルゴリズム、backend、seed を記録可能にする。bitwise reproducibility は明示プロファイルで対応し、異種 GPU 間に無条件で保証しない。

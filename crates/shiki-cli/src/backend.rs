@@ -64,6 +64,7 @@ fn supported_compiler(version: &str) -> bool {
                 | "1.6.0-dev"
                 | "1.7.0-dev"
                 | "1.8.0-dev"
+                | "1.9.0-dev"
         )
     {
         return true;

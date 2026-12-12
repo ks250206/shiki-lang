@@ -1,5 +1,7 @@
 //! Shared scientific runtime. F32 tensors round on construction and after
 //! each operation. Shape, unit and precision survive copies and printing.
+use crate::linear;
+
 use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Numeric, Span};
 use std::sync::Arc;
@@ -10,7 +12,7 @@ pub struct Data {
     pub values: Vec<f64>,
 }
 
-fn round(dtype: Dtype, x: f64) -> f64 {
+pub(crate) fn round(dtype: Dtype, x: f64) -> f64 {
     if dtype == Dtype::F32 {
         (x as f32).into()
     } else {
@@ -305,10 +307,10 @@ impl Data {
                 }
                 data(Numeric::Tensor(*dt, vec![n, m]), out)
             }
-            "matmul" => {
+            "matmul" | "solve" | "least_squares" => {
                 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
                 if crate::gpu::active() {
-                    return Err(Diagnostic::new("SHK-B001", s, "matmul requires CPU"));
+                    return Err(Diagnostic::new("SHK-B001", s, format!("{op} requires CPU")));
                 }
                 let V::Data(rhs) = &args[0] else {
                     unreachable!()
@@ -316,6 +318,14 @@ impl Data {
                 let Numeric::Tensor(_, right) = &rhs.spec else {
                     unreachable!()
                 };
+                if op != "matmul" {
+                    let mut out = right.clone();
+                    out[0] = shape[1];
+                    return match linear::solve(*dt, shape[0], shape[1], v, &rhs.values) {
+                        Ok(x) => V::variant("Ok", vec![data(Numeric::Tensor(*dt, out), x)], s),
+                        Err(msg) => V::variant("Err", vec![text(msg.into())], s),
+                    };
+                }
                 let (m, k, n) = (shape[0], shape[1], right[1]);
                 let mut out = vec![0.; m * n];
                 for i in 0..m {
