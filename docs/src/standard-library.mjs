@@ -9,6 +9,7 @@ const descriptions = {
   bytes: ['standard', 'UTF-8・16 進数・Base64 とバイト列の変換、Latin-1・Windows-1252・Shift_JIS の復号。各バイトは 0〜255 の Int です。'],
   columnar: ['data-science', 'Arrow と Parquet の読み書き。CLI で Python と PyArrow を起動する許可が必要です。'],
   crypto: ['crypto', 'HMAC、HKDF、AES-256-GCM、Ed25519、パスワードのハッシュと照合。CLI のインタプリタで使います。'],
+  eventstore: ['eventstore', 'SQLite に版付きのイベントとスナップショットを保存し、射影を構築します。キーごとの文書も扱えます。'],
   data: ['data-science', 'CSV の列推定、欠損値を含む列と表の作成、選択、結合、グループ集計と JSON 変換。'],
   eis: ['eis', '単位付きのインピーダンス、Nyquist・Bode データと等価回路の推定。残差や標準誤差も取得できます。'],
   env: ['standard', '環境変数の読み取りと許可された変数の一覧。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],

@@ -2111,6 +2111,7 @@ impl<'a> Parser<'a> {
                         | "Http"
                         | "WebSocket"
                         | "Rpc"
+                        | "EventStore"
                         | "Sql"
                         | "Process"
                         | "Cli"

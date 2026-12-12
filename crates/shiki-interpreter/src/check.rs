@@ -1127,6 +1127,33 @@ impl Checker<'_> {
                 ("Network", vec![Str, Str, batch.clone()], batch)
             }
             "Rpc.call_int" => ("Network", vec![Str, Str, ints()], Int),
+            "EventStore.append" => (
+                "Database",
+                vec![Str, Int, Str],
+                Ty::Named(TUPLE.into(), vec![Int, Int]),
+            ),
+            "EventStore.subscribe" | "EventStore.read" => {
+                let params = if n.text == "EventStore.read" {
+                    vec![Str, Int, Int]
+                } else {
+                    vec![Int, Int]
+                };
+                (
+                    "Database",
+                    params,
+                    Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Int, Str, Int, Str]))),
+                )
+            }
+            "EventStore.load" => (
+                "Database",
+                vec![Str],
+                Ty::Option(Box::new(Ty::Named(TUPLE.into(), vec![Int, Str]))),
+            ),
+            "EventStore.save" => ("Database", vec![Str, Int, Str], Ty::Unit),
+            "EventStore.put" => ("Database", vec![Str, Str, Str], Ty::Unit),
+            "EventStore.get" => ("Database", vec![Str, Str], Ty::Option(Box::new(Str))),
+            "EventStore.keys" => ("Database", vec![Str, Str, Int], Ty::Array(Box::new(Str))),
+            "EventStore.remove" => ("Database", vec![Str, Str], Ty::Bool),
             "Sql.query_int" => ("Database", vec![Str, ints()], Int),
             "Fs.read_bytes" => ("FileSystem", vec![Str], ints()),
             "Fs.write_bytes" => ("FileSystem", vec![Str, ints()], Ty::Unit),
