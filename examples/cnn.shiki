@@ -1,0 +1,32 @@
+import std.nn as nn
+import std.safetensors as st
+
+// Vertical vs horizontal strokes at varying positions, plus deterministic noise.
+fn digits(n: Int, first: Int) -> Result[nn.Dataset, String] {
+  let pixels = (0..<(n * 64)).map(fn(i: Int) {
+      let sample = first + i / 64
+      let pos = 1 + (sample / 2) % 5
+      let axis = if sample % 2 == 0 { i % 8 } else { (i / 8) % 8 }
+      let noise = ((sample * 43 + (i % 64) * (17 + sample)) % 29).to_f64() / 300.0
+      if axis == pos || axis == pos + 1 { 1.0 - noise } else { noise }
+    }).collect()
+  let y = (0..<n).map(fn(i: Int) { (first + i) % 2 }).collect()
+  nn.dataset(nn.batch([n, 1, 8, 8], pixels)?, y)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let train = digits(40, 0)?
+  let test = digits(20, 40)?
+  let layers = [nn.Conv2d(4, 3, 1, 0), nn.BatchNorm2d, nn.Relu,
+    nn.MaxPool2d(2, 2), nn.Flatten, nn.Linear(2)]
+  let model = nn.sequential([1, 8, 8], layers, 42)?
+  let result = nn.train(model, train, test, 8, 6, 123, 0.08)?
+  let saved = st.save_cnn(result.model)?
+  let restored = st.load_cnn(saved, 65536)?
+  let logits = nn.forward(restored, test.inputs)?
+  assert logits == nn.forward(result.model, test.inputs)?
+  let score = result.validation_accuracy[5]
+  assert score >= 0.95
+  println(score)
+  Ok(())
+}

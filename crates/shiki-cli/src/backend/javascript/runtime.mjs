@@ -94,6 +94,7 @@ function compare(a, b) {
 function equal(a, b) {
   if (typeof a !== "object") return a === b;
   if (a.unit !== undefined) return a.unit === b.unit && a.value === b.value;
+  if (a.queue === "Deque") return b.queue === "Deque" && equal(queueItems(a), queueItems(b));
   if (a.dtype) return a.dtype === b.dtype && equal(a.shape, b.shape) && equal(a.data, b.data);
   if (a instanceof Map || a instanceof Set) {
     if (a.size !== b.size) return false;
@@ -123,6 +124,7 @@ function display(value) {
   if (typeof value === "number") return numberText(value);
   if (typeof value !== "object") return String(value);
   if (Array.isArray(value)) return "[" + value.map(display).join(", ") + "]";
+  if (value.queue) return value.queue + display(queueItems(value));
   if (value instanceof Map || value instanceof Set) {
     const map = value instanceof Map;
     return (map ? "Map{" : "Set{") + iterable(value).map(k =>
@@ -283,6 +285,8 @@ function relativePath(s) {
 // Lazy callbacks execute in the consuming task and stack frame. A stored
 // pipeline can outlive the call that constructed it and be traversed again.
 function iterable(value, ctx) {
+  if (value.queue === "BinaryHeap") return priorityOrder(value);
+  if (value.queue === "Deque") return queueItems(value);
   if (value.iterate) return value.iterate(ctx);
   if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(compare);
   return value;
@@ -360,6 +364,14 @@ function method(ctx, v, op, args, bits, span) {
   const [a, b] = args;
   const some = x => variant("Some", [x], span);
   const none = () => variant("None", [], span);
+  if (v?.queue && op !== "iter") return queueMethod(ctx, v, op, a, span, some, none);
+  if (v?.queue === "Deque") v = array(queueItems(v), span);
+  if (op === "iter" && v instanceof Map) op = "entries";
+  if ((v instanceof Set || v instanceof Map) && ["min", "max", "min_key", "max_key"].includes(op)) {
+    if (!v.size) return none();
+    const key = iterable(v).at(op.startsWith("min") ? 0 : -1);
+    return some(v instanceof Map && !op.endsWith("_key") ? variant("@tuple", [key, v.get(key)], span) : key);
+  }
   const success = v?.tag === "Ok" || v?.tag === "Some";
   // Variant callbacks are evaluated at most once. Iterator map/filter below
   // remain lazy and can be traversed repeatedly.
@@ -639,6 +651,28 @@ function method(ctx, v, op, args, bits, span) {
         if (op !== "find" && ++index > 9223372036854775807n) fail(span, "SHK-R001", "iterator count overflow");
       }
       return op === "count" ? index : none();
+    }
+    case "range": case "range_inclusive": {
+      const values = [];
+      for (const key of iterable(v)) {
+        const upper = compare(key, b);
+        if (upper > 0 || (upper === 0 && op === "range")) break;
+        if (compare(key, a) >= 0)
+          values.push(v instanceof Map ? variant("@tuple", [key, v.get(key)], span) : key);
+      }
+      return method(ctx, array(values, span), "iter", [], 0, span);
+    }
+    case "to_sorted_set": return aggregate(new Set(iterable(v, ctx)), [], span);
+    case "to_sorted_map": {
+      const result = new Map();
+      for (const item of iterable(v, ctx)) result.set(item.fields[0], item.fields[1]);
+      return aggregate(result, result.values(), span);
+    }
+    case "to_deque": case "to_min_heap": case "to_max_heap":
+    case "to_min_heap_by_key": case "to_max_heap_by_key": {
+      let result = emptyQueue(op, a, span);
+      for (const item of iterable(v, ctx)) result = queuePush(ctx, result, item, false, span);
+      return result;
     }
     case "collect": return array([...iterable(v, ctx)], span);
     case "fold": case "try_fold": {

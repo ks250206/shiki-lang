@@ -159,9 +159,8 @@ impl<'a> Vm<'a> {
                 let old = if let Some((i, span)) = index {
                     old.at(i, span)?
                 } else {
-                    old
-                }
-                .clone();
+                    old.clone()
+                };
                 let rhs = self.suspend(value, env).await?;
                 let new = if op == "=" {
                     rhs
@@ -252,7 +251,7 @@ impl<'a> Vm<'a> {
                 Array(items) => Value::array(self.arguments(items, env).await?, span)?,
                 Index(base, i) => {
                     let a = self.suspend(base, env).await?;
-                    a.at(self.suspend(i, env).await?.integer(), i.span)?.clone()
+                    a.at(self.suspend(i, env).await?.integer(), i.span)?
                 }
                 Struct(n, fields) | Validated(n, fields) => {
                     let mut values = BTreeMap::new();

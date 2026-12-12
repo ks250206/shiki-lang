@@ -96,12 +96,16 @@ fn benchmark_and_fuzz_bound_work_and_report_reproducible_inputs() {
     );
     for args in [
         ["bench", "--iterations", "0"],
+        ["bench", "--suite", "unknown"],
+        ["fuzz", "--suite", "arrays"],
         ["fuzz", "--iterations", "10001"],
         ["doc", "--steps", "1"],
         ["debug", "--break", "0"],
     ] {
         cli(d, &args, 2);
     }
+    cli(d, &["bench", "--suite", "arrays", "a.shiki"], 2);
+    cli(d, &["bench", "a.shiki", "--suite", "arrays"], 2);
     fs::write(d.join("a.shiki"), "fn main(){assert false}").unwrap();
     cli(d, &["bench", "a.shiki"], 1);
 }

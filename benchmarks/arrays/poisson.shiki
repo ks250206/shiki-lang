@@ -1,0 +1,24 @@
+// 2D Poisson -lap(u) = f on the unit square, u = 0 on the boundary. Jacobi iteration.
+fn main() effects { Console } {
+  let n = 101
+  let h = 1.0 / (n - 1).to_f64()
+  let mut u = (0..<(n * n)).map(fn(i: Int) { 0.0 }).collect()
+  let f = 1.0
+  let mut it = 0
+  let mut change = 1.0
+  while change > 1.0e-6 && it < 20000 {
+    let mut v = u
+    change = 0.0
+    for j in 1..<(n - 1) {
+      for i in 1..<(n - 1) {
+        let k = j * n + i
+        v[k] = 0.25 * (u[k - 1] + u[k + 1] + u[k - n] + u[k + n] + h * h * f)
+        let d = (v[k] - u[k]).abs()
+        if d > change { change = d }
+      }
+    }
+    u = v
+    it += 1
+  }
+  println("iterations " + it.to_string() + " center " + u[(n / 2) * n + n / 2].to_string())
+}

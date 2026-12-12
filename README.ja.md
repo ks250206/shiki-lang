@@ -91,12 +91,12 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
-| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 添字検査、値更新、検索、重複除去、窓と分割、連結、反転、キーや比較関数による安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
+| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価の zip・chain・flat_map・rev・step_by、短絡検索、数値集計、キーによる最小・最大、fold・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
 | [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザでの整形・検査・実行とイベントループに制御を返す非同期タスク | ブラウザ用の実行例と診断を検査 |
-| [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・Bool・Char・String キーの値更新、検索、反復、Map のキーと値の組の取得 | キーの一意性・値の保持・不正なキーを検査 |
+| [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | キー範囲・最小と最大、順序付き Map・Set、永続的な二分ヒープ・両端キューとイテレーター変換 | キーの一意性・値の保持・不正なキーを検査 |
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
@@ -104,11 +104,11 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | CSV 列の別名、宣言順、区切りと小数点の指定、列の型推定と JSON 入出力 | 往復変換と壊れた入力の拒否を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI・組立単位、接頭辞と温度の換算、物理定数、複素数、形状検査付き CPU テンソル | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |
-| [可視化](docs/scripts/plot.test.mjs) | `supported` | 線形・対数と自動範囲、各段 6 系列、複数段の SVG、対話表示と PNG 保存 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
-| [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | 上限付きRGB8のPNG・JPEG・切り抜き・拡縮・灰色化・畳み込み・HWC。I/Oはホスト権限が必要 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
+| [可視化](docs/scripts/plot.test.mjs) | `supported` | 物理寸法、複数パネル、誤差棒・帯・等高線とヒートマップ、SVG・PDF・EPS・PNG・TIFF 出力 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
+| [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | RGB と単一チャネルの濃淡画像、データ拡張、NCHW・NHWC、CNN 学習、Safetensors と逐次 ONNX 推論 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
 | [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付き TOML・YAML、ミリ秒 3 桁にも対応した RFC 3339、IANA 地域の暦日計算と CLDR の 13 言語 | 変換・暦・タイムゾーンを3環境で照合 |
 | [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | RK45、積分、スプライン、最適化、QR と勾配法による回帰、元の単位の係数、評価指標、モデル保存と AdamW | 未学習の点の予測・ラベル・確率の和を検査 |
-| [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | CPU の F32・F64 連立方程式、QR 最小二乗、逆行列、行列式、LU・コレスキー分解、対称固有値問題と薄い SVD | 残差・ランク不足・形状エラーを検査 |
+| [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | 密行列・動的形状の QR、LU・コレスキー・固有値・SVD、帯行列・疎行列の反復解法、偏微分方程式の離散化と時間発展 | 残差・ランク不足・形状エラーを検査 |
 | [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保つ長さ 1〜65,536 の FFT と逆変換、実数の片側変換と 4 種類の窓関数 | 直接DFTとの照合と不正な長さの拒否を検査 |
 | [インピーダンス解析](crates/shiki-cli/tests/eis.rs) | `supported` | std.eis の Nyquist・Bode データ、RC 推定、重み付き複素 LM 法による等価回路の推定、残差と標準誤差 | 合成スペクトルと不正入力を検査 |
 | [証明カーネル](crates/shiki-cli/tests/kernel.rs) | `supported` | 自然数の等式・長さ付きベクトルと有限添字・タクティクス・公理追跡・証明項の再検査と消去 | 依存する引数の代入と不正な証明項の拒否を検査 |

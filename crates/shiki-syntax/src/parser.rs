@@ -2150,6 +2150,8 @@ impl<'a> Parser<'a> {
                         | "Hash"
                         | "Regex"
                         | "Safetensors"
+                        | "Linear"
+                        | "Cnn"
                         | "Eis"
                         | "BigInt"
                         | "BigFloat"
@@ -2158,13 +2160,24 @@ impl<'a> Parser<'a> {
                         | "Interval"
                 )
                 && self.next_text().starts_with(char::is_lowercase)
+                || name.text == "Plot"
+                    && !self.locals.contains(&name.text)
+                    && matches!(self.next_text(), "paper" | "to_svg")
                 || name.text == "WebRtc"
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "loopback" | "loopback_bytes")
                 || name.text == "Console"
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "capture" | "handle")
-                || matches!(name.text.as_str(), "Map" | "Set") && self.next_text() == "new"
+                || !self.locals.contains(&name.text)
+                    && matches!(
+                        (name.text.as_str(), self.next_text()),
+                        ("Map" | "Set" | "SortedMap" | "SortedSet" | "Deque", "new")
+                            | (
+                                "BinaryHeap",
+                                "new" | "min" | "max" | "min_by_key" | "max_by_key"
+                            )
+                    )
                 || name.text == "Csv"
                     && !self.locals.contains(&name.text)
                     && matches!(

@@ -1,0 +1,179 @@
+{
+  "baseline": {
+    "commit": "bb21f1cb68e82ffe319abbbc23a24a77c3d24440",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "poissonConcurrentUserSeconds": {
+      "interpreter": 265.516,
+      "native": 179.205
+    },
+    "poissonConcurrentWallSeconds": {
+      "interpreter": 319.227,
+      "native": 225.925
+    },
+    "poissonOutput": "iterations 7502 center 0.07164069578168059\n",
+    "profiles": {
+      "detach": {
+        "bytes": 33159453,
+        "count": 51294,
+        "timeNs": 10709946
+      },
+      "init": {
+        "bytes": 8645241,
+        "count": 51042,
+        "timeNs": 4817135
+      },
+      "loads": {
+        "bytes": 160092237,
+        "count": 1031345,
+        "timeNs": 253598880
+      },
+      "poisson": {
+        "bytes": 338574876,
+        "count": 2521349,
+        "timeNs": 2057766800
+      },
+      "scalar": {
+        "bytes": 160092237,
+        "count": 1031345,
+        "timeNs": 157334469
+      },
+      "share": {
+        "bytes": 8676253,
+        "count": 51244,
+        "timeNs": 3059781
+      },
+      "writes": {
+        "bytes": 160092237,
+        "count": 1031345,
+        "timeNs": 193163924
+      }
+    },
+    "python": "3.12.14"
+  },
+  "candidate": {
+    "cases": {
+      "diffusion": {
+        "iterations": 3,
+        "maxNs": 60225967,
+        "medianNs": 58411556,
+        "minNs": 51552243,
+        "name": "diffusion",
+        "nativeMedianNs": 3231160,
+        "nativeSamplesNs": [
+          3295028,
+          3196849,
+          3231160
+        ],
+        "stdout": "0.008919700054532733\n",
+        "warmup": 1
+      },
+      "dijkstra": {
+        "iterations": 3,
+        "maxNs": 588345179,
+        "medianNs": 568729764,
+        "minNs": 549018418,
+        "name": "dijkstra",
+        "nativeMedianNs": 20852701,
+        "nativeSamplesNs": [
+          22414790,
+          19878620,
+          20852701
+        ],
+        "stdout": "20846\n",
+        "warmup": 1
+      },
+      "matmul": {
+        "iterations": 3,
+        "maxNs": 107813507,
+        "medianNs": 105468789,
+        "minNs": 90358534,
+        "name": "matmul",
+        "nativeMedianNs": 5038471,
+        "nativeSamplesNs": [
+          3713840,
+          8452869,
+          5038471
+        ],
+        "stdout": "100624769\n",
+        "warmup": 1
+      },
+      "poisson": {
+        "iterations": 3,
+        "maxNs": 7692710024,
+        "medianNs": 7452663122,
+        "minNs": 7438600921,
+        "name": "poisson",
+        "nativeMedianNs": 371402680,
+        "nativeSamplesNs": [
+          390392215,
+          348281764,
+          371402680
+        ],
+        "stdout": "iterations 7502 center 0.07164069578168059\n",
+        "warmup": 1
+      }
+    },
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "profiles": {
+      "detach": {
+        "bytes": 12504097,
+        "count": 51164,
+        "timeNs": 2965579
+      },
+      "init": {
+        "bytes": 8417761,
+        "count": 51055,
+        "timeNs": 4538656
+      },
+      "loads": {
+        "bytes": 8420097,
+        "count": 51064,
+        "timeNs": 10737099
+      },
+      "poisson": {
+        "bytes": 12511686,
+        "count": 51176,
+        "timeNs": 51888682
+      },
+      "scalar": {
+        "bytes": 8420065,
+        "count": 51063,
+        "timeNs": 10361573
+      },
+      "share": {
+        "bytes": 8418945,
+        "count": 51062,
+        "timeNs": 3059331
+      },
+      "writes": {
+        "bytes": 8420097,
+        "count": 51064,
+        "timeNs": 11902169
+      }
+    },
+    "python": "3.12.14",
+    "referenceNs": {
+      "numpyVersion": "2.3.5",
+      "numpy_poisson": [
+        471236187,
+        464258287,
+        737740166
+      ],
+      "python_poisson": [
+        15825752854
+      ]
+    }
+  },
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "initialReferenceNs": {
+    "numpy_poisson": [
+      269542714,
+      251813604,
+      325574565
+    ],
+    "python_poisson": [
+      16499699114
+    ]
+  },
+  "rustc": "1.100.1 (20ddd0171 2026-11-25)"
+}

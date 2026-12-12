@@ -212,11 +212,16 @@ pub fn cross_validate(x: Array[F64], y: Array[F64], k: Int, seed: Int, rate: F64
 // Each row is one observation. Fit a scaler per training column, then
 // append a constant coordinate so the intercept is trained with the slopes.
 fn columns(rows: Array[Array[F64]]) -> Result[Array[Scaler], String] {
-  if rows.len() < 2 || rows[0].len() == 0 || rows.len() > 65536 {
+  let (scales, constants) = fit_columns(rows, 65536, false)?
+  Ok(scales)
+}
+
+fn fit_columns(rows: Array[Array[F64]], limit: Int, classification: Bool) -> Result[(Array[Scaler], Array[Int]), String] {
+  if limit < 1 || limit > 1048576 || rows.len() < 2 || rows[0].len() == 0 || rows.len() > limit {
     return Err("expected at least two non-empty rows")
   }
   let width = rows[0].len()
-  if width > 65536 / rows.len() {
+  if width > limit / rows.len() || width > 32768 {
     return Err("too many feature values")
   }
   for row in rows {
@@ -225,11 +230,18 @@ fn columns(rows: Array[Array[F64]]) -> Result[Array[Scaler], String] {
     }
   }
   let mut scales: Array[Scaler] = []
+  let mut constants: Array[Int] = []
   for j in 0..<width {
     let col = rows.iter().map(fn(row: Array[F64]) { row[j] }).collect()
-    scales = scales.push(scaler(col)?)
+    if classification && col[0].is_finite() && col.iter().all(fn(x: F64) { x == col[0] }) {
+      // A zero training coordinate contributes no gradient to its weights.
+      constants = constants.push(j)
+      scales = scales.push(Scaler { mean: col[0], scale: 1.0 })
+    } else {
+      scales = scales.push(scaler(col)?)
+    }
   }
-  Ok(scales)
+  Ok((scales, constants))
 }
 
 fn features(scales: Array[Scaler], row: Array[F64]) -> Result[Array[F64], String] {
@@ -317,6 +329,7 @@ pub struct Classifier {
   scales: Array[Scaler],
   weights: Array[F64],
   pub classes: Int,
+  pub constant_features: Array[Int],
 }
 
 // Subtract the maximum before exponentiating. The common shift cancels
@@ -342,6 +355,14 @@ pub fn fit_softmax(rows: Array[Array[F64]], labels: Array[Int], classes: Int, ra
 }
 
 pub fn fit_softmax_tol(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rate: F64, steps: Int, tolerance: F64) -> Result[Classifier, String] {
+  fit_classifier(rows, labels, classes, rate, steps, tolerance, 65536)
+}
+
+pub fn fit_softmax_with_limit(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rate: F64, steps: Int, limit: Int) -> Result[Classifier, String] {
+  fit_classifier(rows, labels, classes, rate, steps, 0.0, limit)
+}
+
+fn fit_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rate: F64, steps: Int, tolerance: F64, limit: Int) -> Result[Classifier, String] {
   if rows.len() != labels.len() || classes < 2 || classes > rows.len() || classes > 65536 {
     return Err("invalid class or sample count")
   }
@@ -355,8 +376,15 @@ pub fn fit_softmax_tol(rows: Array[Array[F64]], labels: Array[Int], classes: Int
   if seen.iter().any(fn(present: Bool) { !present }) {
     return Err("missing training class")
   }
-  let scales = columns(rows)?
+  let (scales, constants) = fit_columns(rows, limit, true)?
+  if classes > 65536 / (scales.len() + 1) {
+    return Err("too many classifier weights")
+  }
   let x = design(rows, scales)?
+  if limit > 65536 {
+    let weights = Cnn.softmax_fit(limit, x, labels, classes, rate, steps)?
+    return Ok(Classifier { scales: scales, weights: weights, classes: classes, constant_features: constants })
+  }
   let loss = fn(w: Array[F64]) {
     let mut total = 0.0
     for i in 0..<x.len() {
@@ -366,7 +394,7 @@ pub fn fit_softmax_tol(rows: Array[Array[F64]], labels: Array[Int], classes: Int
     total / x.len().to_f64()
   }
   let w = minimize(loss, (scales.len() + 1) * classes, rate, steps, tolerance)?
-  Ok(Classifier { scales: scales, weights: w, classes: classes })
+  Ok(Classifier { scales: scales, weights: w, classes: classes, constant_features: constants })
 }
 
 pub fn probabilities(model: Classifier, row: Array[F64]) -> Result[Array[F64], String] {
@@ -644,6 +672,7 @@ struct Checkpoint {
   version: Int,
   kind: String,
   classes: Int,
+  constant_features: Option[Array[Int]],
   scales: Array[Scaler],
   weights: Array[F64],
 }
@@ -668,6 +697,18 @@ fn validate_checkpoint(s: Checkpoint, kind: String) -> Result[Checkpoint, String
   if s.weights.len() != (d + 1) * s.classes {
     return Err("weight count mismatch")
   }
+  let mut last = -1
+  for j in s.constant_features.unwrap_or([]) {
+    if kind != "softmax" || j <= last || j >= d || s.scales[j].scale != 1.0 {
+      return Err("invalid constant feature")
+    }
+    for k in 0..<s.classes {
+      if s.weights[k * (d + 1) + j] != 0.0 {
+        return Err("nonzero constant weight")
+      }
+    }
+    last = j
+  }
   for scale in s.scales {
     if !scale.mean.is_finite() || !scale.scale.is_finite() || scale.scale <= 0.0 {
       return Err("invalid training scale")
@@ -681,8 +722,8 @@ fn validate_checkpoint(s: Checkpoint, kind: String) -> Result[Checkpoint, String
   Ok(s)
 }
 
-fn save(kind: String, classes: Int, scales: Array[Scaler], weights: Array[F64]) -> Result[String, String] {
-  let saved = Checkpoint { version: 1, kind: kind, classes: classes, scales: scales, weights: weights }
+fn save(kind: String, classes: Int, scales: Array[Scaler], weights: Array[F64], constants: Option[Array[Int]]) -> Result[String, String] {
+  let saved = Checkpoint { version: 1, kind: kind, classes: classes, scales: scales, weights: weights, constant_features: constants }
   Json.encode(validate_checkpoint(saved, kind)?)
 }
 
@@ -692,7 +733,7 @@ fn load(text: String, kind: String) -> Result[Checkpoint, String] {
 }
 
 pub fn encode_regressor(model: Regressor) -> Result[String, String] {
-  save("linear", 1, model.scales, model.weights)
+  save("linear", 1, model.scales, model.weights, None)
 }
 
 pub fn decode_regressor(text: String) -> Result[Regressor, String] {
@@ -701,16 +742,16 @@ pub fn decode_regressor(text: String) -> Result[Regressor, String] {
 }
 
 pub fn encode_classifier(model: Classifier) -> Result[String, String] {
-  save("softmax", model.classes, model.scales, model.weights)
+  save("softmax", model.classes, model.scales, model.weights, Some(model.constant_features))
 }
 
 pub fn decode_classifier(text: String) -> Result[Classifier, String] {
   let s = load(text, "softmax")?
-  Ok(Classifier { scales: s.scales, weights: s.weights, classes: s.classes })
+  Ok(Classifier { scales: s.scales, weights: s.weights, classes: s.classes, constant_features: s.constant_features.unwrap_or([]) })
 }
 
 pub fn encode_model(model: Model) -> Result[String, String] {
-  save("single", 1, [model.scaler], [model.slope, model.intercept])
+  save("single", 1, [model.scaler], [model.slope, model.intercept], None)
 }
 
 pub fn decode_model(text: String) -> Result[Model, String] {

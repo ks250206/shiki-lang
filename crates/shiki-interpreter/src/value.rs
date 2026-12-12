@@ -13,7 +13,8 @@ pub enum Value {
     Lit(Literal),
     // Only the pure, synchronous callback of grad can observe these values.
     Tracked(f64, usize),
-    Array(Arc<[Value]>, usize),
+    Array(crate::array::Buffer, usize),
+    Queue(Arc<crate::queue::Queue>, usize),
     Map(Arc<BTreeMap<Key, Value>>, usize),
     Set(Arc<BTreeSet<Key>>),
     NamedFn(String),
@@ -67,8 +68,9 @@ pub enum Source {
     Chain(Arc<Pipeline>, Arc<Pipeline>),
     FlatMap(Arc<Pipeline>, Value),
     Reverse(Arc<Pipeline>),
-    Array(Arc<[Value]>),
+    Array(crate::array::Buffer),
     Chars(Arc<str>),
+    Heap(Arc<crate::queue::Queue>),
     Keys(Arc<BTreeMap<Key, Value>>),
     Values(Arc<BTreeMap<Key, Value>>),
     Set(Arc<BTreeSet<Key>>),
@@ -114,6 +116,9 @@ impl PartialEq for Value {
             (Self::Array(a, _), Self::Array(b, _)) => a == b,
             (Self::Map(a, _), Self::Map(b, _)) => a == b,
             (Self::Set(a), Self::Set(b)) => a == b,
+            (Self::Queue(a, _), Self::Queue(b, _)) => {
+                !a.is_heap() && !b.is_heap() && a.items() == b.items()
+            }
             (Self::Record(n, a, _), Self::Record(m, b, _)) => n == m && a == b,
             (Self::Variant(n, a, _), Self::Variant(m, b, _)) => n == m && a == b,
             _ => false,
@@ -157,6 +162,14 @@ impl fmt::Display for Value {
             Self::Handle(name, _) => write!(f, "<{name}>"),
             Self::Closure(..) | Self::NamedFn(_) => f.write_str("<function>"),
             Self::Iterator(..) => f.write_str("<iterator>"),
+            Self::Queue(queue, depth) => {
+                f.write_str(if queue.is_heap() {
+                    "BinaryHeap"
+                } else {
+                    "Deque"
+                })?;
+                Self::Array(queue.items().into(), *depth).fmt(f)
+            }
             Self::Map(m, _) => {
                 f.write_str("Map{")?;
                 for (i, (k, v)) in m.iter().enumerate() {
@@ -228,7 +241,10 @@ impl Value {
         let depth = 1 + children
             .map(|v| match v {
                 Self::Lit(_) | Self::Tracked(..) | Self::NamedFn(_) | Self::Data(_) => 0,
-                Self::Array(_, d) | Self::Closure(_, _, d) | Self::Iterator(_, d) => *d,
+                Self::Queue(_, d)
+                | Self::Array(_, d)
+                | Self::Closure(_, _, d)
+                | Self::Iterator(_, d) => *d,
                 #[cfg(not(target_family = "wasm"))]
                 Self::Handle(..) => 0,
                 Self::Set(_) => 1,
@@ -249,7 +265,6 @@ impl Value {
     /// The index can become invalid if the RHS replaces the array. When both
     /// the old array and the inserted item are flat, its depth is still one.
     pub fn replace_item(&mut self, i: i64, item: Value, span: Span) -> Fallible<()> {
-        self.at(i, span)?;
         let Self::Array(xs, depth) = self else {
             unreachable!("checked array")
         };
@@ -258,7 +273,8 @@ impl Value {
                 item,
                 Self::Lit(_) | Self::Tracked(..) | Self::Data(_) | Self::NamedFn(_)
             );
-        Arc::make_mut(xs)[i as usize] = item;
+        let j = crate::array::offset(i, xs.len(), span)?;
+        xs.set(j, item);
         if !flat {
             *depth = Self::depth(xs.iter(), span)?;
         }
@@ -272,6 +288,10 @@ impl Value {
 
     pub fn pipeline(&self) -> (Arc<Pipeline>, usize) {
         match self {
+            Self::Queue(queue, d) if queue.is_heap() => {
+                (Source::Heap(queue.clone()).pipeline(), *d)
+            }
+            Self::Queue(queue, d) => (Source::Array(queue.items().into()).pipeline(), *d),
             Self::Array(xs, d) => (Source::Array(xs.clone()).pipeline(), *d),
             Self::Map(map, d) => (Source::Keys(map.clone()).pipeline(), *d),
             Self::Set(keys) => (Source::Set(keys.clone()).pipeline(), 1),
@@ -304,20 +324,11 @@ impl Value {
         *n
     }
 
-    pub fn at(&self, i: i64, span: Span) -> Fallible<&Value> {
+    pub fn at(&self, i: i64, span: Span) -> Fallible<Value> {
         let Self::Array(xs, _) = self else {
             unreachable!("checked array")
         };
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| xs.get(i))
-            .ok_or_else(|| {
-                Diagnostic::new(
-                    "SHK-R007",
-                    span,
-                    format!("index {i} out of bounds for length {}", xs.len()),
-                )
-            })
+        Ok(xs.item(crate::array::offset(i, xs.len(), span)?))
     }
 
     pub fn variant(tag: &str, args: Vec<Value>, span: Span) -> Fallible<Self> {

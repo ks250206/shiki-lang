@@ -1,0 +1,30 @@
+import std.plot as plot
+
+fn figure() -> Result[String, String] {
+  let x = plot.Axis { label: "Time", low: 0.0, high: 4.0, intervals: 4 }
+  let y = plot.Axis { label: "Current", low: 0.0, high: 8.0, intervals: 4 }
+  let z = plot.Axis { label: "Voltage", low: 0.0, high: 1.0, intervals: 2 }
+  let t = ("s", [0.5, 1.5, 2.5, 3.5])
+  let current = plot.trace(plot.line("I", t, ("A", [1.0, 2.0, 1.5, 3.0])))
+  let voltage = plot.trace(plot.line("V", t, ("V", [0.1, 0.2, 0.2, 0.3])))
+  let a = plot.Axes {
+    x: x, y: y, right: Some(z), log_x: false, log_y: false,
+    traces: [plot.stroke(current, 0.8, "square", "solid"), plot.secondary(plot.stroke(voltage, 0.6, "circle", "dash-dot"))],
+    field: None,
+  }
+  let small = plot.axes(x, plot.Axis { label: "I", low: 0.0, high: 3.0, intervals: 1 }, [current])
+  let field = plot.Field {
+    rows: 3, columns: 4, z: [0.0, 1.0, 2.0, 2.0, 1.0, 3.0, 6.0, 3.0, 2.0, 3.0, 4.0, 4.0],
+    heat: true, levels: [1.5, 2.5, 4.5], colors: plot.viridis(), colorbar: true,
+  }
+  let b = plot.Axes { x: x, y: y, right: None, log_x: false, log_y: false, traces: [], field: Some(field) }
+  let style = plot.layout(plot.nature_wide(), ["#2166AC", "#B2182B"], "top-left", false, 2)
+  plot.publication("", style, [plot.Tile { axes: a, label: "a", inset: Some(small) }, plot.tile(b)])
+}
+
+fn main() effects { Console } {
+  match figure() {
+    Ok(json) => println(json),
+    Err(message) => println(message),
+  }
+}

@@ -14,6 +14,8 @@ use std::{
 #[cfg(target_family = "wasm")]
 mod browser;
 mod generator;
+#[cfg(not(target_family = "wasm"))]
+mod numeric;
 
 type Scope = HashMap<String, Value>;
 type Env = Vec<Scope>;
@@ -603,9 +605,8 @@ impl Vm<'_> {
                 let old = if let Some((i, span)) = index {
                     old.at(i, span)?
                 } else {
-                    old
-                }
-                .clone();
+                    old.clone()
+                };
                 let rhs = self.expr(value, env)?;
                 let new = if op == "=" {
                     rhs
@@ -682,8 +683,14 @@ impl Vm<'_> {
         }
         Ok(match n.text.as_str() {
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
-            "Map.new" => Value::Map(Default::default(), 1),
-            "Set.new" => Value::Set(Default::default()),
+            "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),
+            "Set.new" | "SortedSet.new" => Value::Set(Default::default()),
+            "Deque.new"
+            | "BinaryHeap.new"
+            | "BinaryHeap.min"
+            | "BinaryHeap.max"
+            | "BinaryHeap.min_by_key"
+            | "BinaryHeap.max_by_key" => crate::queue::Queue::empty(&n.text, &args, span)?.value(),
             "Console.capture" | "Console.handle" => {
                 self.console.push(Console::new(&args));
                 let result = self.apply(&args[0], vec![], span);
@@ -721,6 +728,16 @@ impl Vm<'_> {
     fn eval(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         use ExprKind::*;
         let span = expr.span;
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(expr.kind, For(..) | While(..))
+            && self.control.debugger.is_none()
+            && self.control.deadlines.is_empty()
+            && self.control.groups.is_empty()
+            && let Some(result) = numeric::run(expr, env)
+        {
+            result?;
+            return Ok(UNIT);
+        }
         Ok(match &expr.kind {
             Construct(ty, v, csv) => {
                 crate::science::construct(ty.clone(), self.expr(v, env)?, *csv, span)?
@@ -756,7 +773,7 @@ impl Vm<'_> {
             }
             Index(base, i) => {
                 let array = self.expr(base, env)?;
-                array.at(self.expr(i, env)?.integer(), i.span)?.clone()
+                array.at(self.expr(i, env)?.integer(), i.span)?
             }
             Method(base, name, args) => {
                 let receiver = self.expr(base, env)?;

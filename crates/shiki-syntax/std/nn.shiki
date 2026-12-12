@@ -187,3 +187,216 @@ pub fn decode(text: String, layers: Array[Int]) -> Result[Array[F64], String] {
   }
   validate(saved.weights, layers)
 }
+
+// A batch is either [N, C, H, W] or [N, features]. Its private bound keeps
+// the storage and declared dimensions together after validation.
+pub struct Batch {
+  pub shape: Array[Int],
+  pub values: Array[F64],
+  limit: Int,
+}
+
+pub fn batch_with_limit(shape: Array[Int], values: Array[F64], limit: Int) -> Result[Batch, String] {
+  Cnn.batch(limit, shape, values)?
+  Ok(Batch { shape: shape, values: values, limit: limit })
+}
+
+pub fn batch(shape: Array[Int], values: Array[F64]) -> Result[Batch, String] {
+  batch_with_limit(shape, values, 65536)
+}
+
+fn sample_shape(x: Batch) -> Array[Int] {
+  if x.shape.len() == 2 { [x.shape[1]] } else { [x.shape[1], x.shape[2], x.shape[3]] }
+}
+
+// Conv2d(output channels, square kernel size, stride, zero padding).
+// Both pool variants take (window size, stride). Linear requires vectors.
+pub enum Layer {
+  Conv2d(Int, Int, Int, Int),
+  MaxPool2d(Int, Int),
+  AvgPool2d(Int, Int),
+  Flatten,
+  Linear(Int),
+  Relu,
+  Tanh,
+  Sigmoid,
+  Softmax,
+  BatchNorm2d,
+}
+
+fn describe(layers: Array[Layer]) -> Result[Array[Int], String] {
+  if layers.is_empty() || layers.len() > 32 {
+    return Err("expected 1..32 layers")
+  }
+  let mut codes: Array[Int] = []
+  for layer in layers {
+    let spec = match layer {
+      Conv2d(c, k, s, p) => [0, c, k, s, p],
+      MaxPool2d(k, s) => [1, 0, k, s, 0],
+      AvgPool2d(k, s) => [2, 0, k, s, 0],
+      Flatten => [3, 0, 0, 0, 0],
+      Linear(c) => [4, c, 0, 0, 0],
+      Relu => [5, 0, 0, 0, 0],
+      Tanh => [6, 0, 0, 0, 0],
+      Sigmoid => [7, 0, 0, 0, 0],
+      Softmax => [8, 0, 0, 0, 0],
+      BatchNorm2d => [9, 0, 0, 0, 0],
+    }
+    for item in spec { codes = codes.push(item) }
+  }
+  Ok(codes)
+}
+
+pub struct Model {
+  pub input: Array[Int],
+  pub layers: Array[Layer],
+  pub weights: Array[F64],
+  pub limit: Int,
+}
+
+pub fn from_weights(input: Array[Int], layers: Array[Layer], weights: Array[F64], limit: Int) -> Result[Model, String] {
+  Cnn.validate(limit, input, describe(layers)?, weights)?
+  Ok(Model { input: input, layers: layers, weights: weights, limit: limit })
+}
+
+pub fn sequential_with_limit(input: Array[Int], layers: Array[Layer], seed: Int, limit: Int) -> Result[Model, String] {
+  let w = Cnn.initialize(limit, input, describe(layers)?, seed)?
+  Ok(Model { input: input, layers: layers, weights: w, limit: limit })
+}
+
+pub fn sequential(input: Array[Int], layers: Array[Layer], seed: Int) -> Result[Model, String] {
+  sequential_with_limit(input, layers, seed, 65536)
+}
+
+fn apply(input: Array[Int], codes: Array[Int], weights: Array[F64], limit: Int, x: Batch) -> Result[Batch, String] {
+  if input != sample_shape(x) {
+    return Err("model and sample shapes differ")
+  }
+  let (shape, data) = Cnn.forward(limit, input, codes, weights, x.values)?
+  Ok(Batch { shape: shape, values: data, limit: limit })
+}
+
+pub fn forward(model: Model, x: Batch) -> Result[Batch, String] {
+  apply(model.input, describe(model.layers)?, model.weights, model.limit, x)
+}
+
+fn single(x: Batch, layer: Layer) -> Result[Batch, String] {
+  apply(sample_shape(x), describe([layer])?, [], x.limit, x)
+}
+
+pub fn conv2d(x: Batch, weights: Array[F64], bias: Array[F64], kernel: Int, stride: Int, padding: Int) -> Result[Batch, String] {
+  if weights.len() + bias.len() > x.limit {
+    return Err("convolution weights exceed element limit")
+  }
+  let mut packed = weights
+  for b in bias { packed = packed.push(b) }
+  let layer = Conv2d(bias.len(), kernel, stride, padding)
+  apply(sample_shape(x), describe([layer])?, packed, x.limit, x)
+}
+
+pub fn max_pool2d(x: Batch, window: Int, stride: Int) -> Result[Batch, String] {
+  single(x, MaxPool2d(window, stride))
+}
+
+pub fn avg_pool2d(x: Batch, window: Int, stride: Int) -> Result[Batch, String] {
+  single(x, AvgPool2d(window, stride))
+}
+
+pub fn flatten(x: Batch) -> Result[Batch, String] { single(x, Flatten) }
+pub fn relu(x: Batch) -> Result[Batch, String] { single(x, Relu) }
+pub fn sigmoid(x: Batch) -> Result[Batch, String] { single(x, Sigmoid) }
+pub fn tanh(x: Batch) -> Result[Batch, String] { single(x, Tanh) }
+pub fn softmax(x: Batch) -> Result[Batch, String] { single(x, Softmax) }
+
+pub fn cross_entropy(logits: Batch, labels: Array[Int]) -> Result[F64, String] {
+  let (loss, gradient) = Cnn.cross_entropy(logits.limit, logits.shape, logits.values, labels)?
+  Ok(loss)
+}
+
+pub fn cross_entropy_gradient(logits: Batch, labels: Array[Int]) -> Result[Batch, String] {
+  let (loss, gradient) = Cnn.cross_entropy(logits.limit, logits.shape, logits.values, labels)?
+  Ok(Batch { shape: logits.shape, values: gradient, limit: logits.limit })
+}
+
+pub struct Gradients {
+  pub loss: F64,
+  pub weights: Array[F64],
+  pub input: Batch,
+}
+
+// Fused log-softmax and cross entropy. The model must output logits.
+pub fn backward(model: Model, x: Batch, labels: Array[Int]) -> Result[Gradients, String] {
+  if sample_shape(x) != model.input {
+    return Err("model and sample shapes differ")
+  }
+  let (loss, dw, dx) = Cnn.backward(model.limit, model.input, describe(model.layers)?, model.weights, x.values, labels)?
+  let grad = Batch { shape: x.shape, values: dx, limit: x.limit }
+  Ok(Gradients { loss: loss, weights: dw, input: grad })
+}
+
+pub struct Dataset {
+  pub inputs: Batch,
+  pub labels: Array[Int],
+}
+
+pub fn dataset(x: Batch, labels: Array[Int]) -> Result[Dataset, String] {
+  if labels.len() != x.shape[0] || labels.iter().any(fn(i: Int) { i < 0 }) {
+    return Err("invalid training labels")
+  }
+  Ok(Dataset { inputs: x, labels: labels })
+}
+
+// Gather a mini-batch in the requested order, preserving image/label pairs.
+pub fn select(data: Dataset, indices: Array[Int]) -> Result[Dataset, String] {
+  let x = data.inputs
+  let d = x.values.len() / x.shape[0]
+  if indices.is_empty() || indices.len() > x.limit / d || data.labels.len() != x.shape[0] {
+    return Err("invalid sample selection")
+  }
+  for i in indices {
+    if i < 0 || i >= x.shape[0] {
+      return Err("invalid sample index")
+    }
+  }
+  let values = (0..<(d * indices.len())).map(fn(i: Int) { x.values[indices[i / d] * d + i % d] }).collect()
+  let labels = indices.iter().map(fn(i: Int) { data.labels[i] }).collect()
+  let mut shape = x.shape
+  shape[0] = indices.len()
+  dataset(batch_with_limit(shape, values, x.limit)?, labels)
+}
+
+pub struct Training {
+  pub model: Model,
+  pub loss: Array[F64],
+  pub validation_accuracy: Array[F64],
+}
+
+pub fn train(model: Model, training: Dataset, validation: Dataset, batch_size: Int, epochs: Int, seed: Int, rate: F64) -> Result[Training, String] {
+  if sample_shape(training.inputs) != model.input || sample_shape(validation.inputs) != model.input {
+    return Err("model and sample shapes differ")
+  }
+  let options = [batch_size, epochs, seed]
+  let (w, losses, scores) = Cnn.train(model.limit, model.input, describe(model.layers)?, model.weights, training.inputs.values, training.labels, validation.inputs.values, validation.labels, options, rate)?
+  let trained = Model { input: model.input, layers: model.layers, weights: w, limit: model.limit }
+  Ok(Training { model: trained, loss: losses, validation_accuracy: scores })
+}
+
+pub struct Onnx {
+  pub batch_size: Int,
+  pub input: Array[Int],
+  codes: Array[Int],
+  weights: Array[F64],
+  limit: Int,
+}
+
+pub fn load_onnx(bytes: Array[Int], limit: Int) -> Result[Onnx, String] {
+  let (shape, layers, weights, n) = Cnn.onnx(limit, bytes)?
+  Ok(Onnx { batch_size: n, input: shape, codes: layers, weights: weights, limit: limit })
+}
+
+pub fn infer_onnx(model: Onnx, x: Batch) -> Result[Batch, String] {
+  if model.batch_size != 0 && x.shape[0] != model.batch_size {
+    return Err("ONNX batch size mismatch")
+  }
+  apply(model.input, model.codes, model.weights, model.limit, x)
+}

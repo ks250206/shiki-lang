@@ -1,4 +1,5 @@
 module std.image
+import std.nn
 
 pub struct Image {
   pub width: Int,
@@ -49,4 +50,105 @@ pub fn normalized(im: Image, height: Int, width: Int) -> Result[Array[F64], Stri
   }
   let checked = rgb(width, height, im.pixels)?
   Ok(checked.pixels.iter().map(fn(v: Int) { v.to_f64() / 255.0 }).collect())
+}
+
+// gray remains RGB for display and file encoding. gray1 stores one sample
+// per pixel using the same rounded luma as gray.
+pub struct GrayImage {
+  pub width: Int,
+  pub height: Int,
+  pub pixels: Array[Int],
+}
+
+pub fn gray1(im: Image) -> Result[GrayImage, String] {
+  let g = gray(im)?
+  let pixels = (0..<(g.width * g.height)).map(fn(i: Int) { g.pixels[3 * i] }).collect()
+  Ok(GrayImage { width: g.width, height: g.height, pixels: pixels })
+}
+
+pub fn flip_horizontal(im: Image) -> Result[Image, String] {
+  let checked = rgb(im.width, im.height, im.pixels)?
+  let pixels = (0..<im.pixels.len()).map(fn(i: Int) {
+      let index = i / 3
+      let source = index / im.width * im.width + im.width - 1 - index % im.width
+      checked.pixels[source * 3 + i % 3]
+    }).collect()
+  Ok(Image { width: im.width, height: im.height, pixels: pixels })
+}
+
+pub fn flip_vertical(im: Image) -> Result[Image, String] {
+  let checked = rgb(im.width, im.height, im.pixels)?
+  let row = im.width * 3
+  let pixels = (0..<im.pixels.len()).map(fn(i: Int) {
+      checked.pixels[(im.height - 1 - i / row) * row + i % row]
+    }).collect()
+  Ok(Image { width: im.width, height: im.height, pixels: pixels })
+}
+
+pub fn rotate90(im: Image) -> Result[Image, String] {
+  let checked = rgb(im.width, im.height, im.pixels)?
+  let pixels = (0..<im.pixels.len()).map(fn(i: Int) {
+      let index = i / 3
+      let source = (im.height - 1 - index % im.height) * im.width + index / im.height
+      checked.pixels[source * 3 + i % 3]
+    }).collect()
+  Ok(Image { width: im.height, height: im.width, pixels: pixels })
+}
+
+pub struct NHWC {
+  pub shape: Array[Int],
+  pub values: Array[F64],
+}
+
+pub fn nhwc(images: Array[Image], grayscale: Bool, limit: Int) -> Result[NHWC, String] {
+  if images.is_empty() || limit <= 0 || limit > 1048576 {
+    return Err("invalid image batch or element limit")
+  }
+  let first = rgb(images[0].width, images[0].height, images[0].pixels)?
+  let channels = if grayscale { 1 } else { 3 }
+  let count = first.height * first.width * channels
+  if images.len() > limit / count {
+    return Err("image batch exceeds element limit")
+  }
+  let mut values = (0..<(images.len() * count)).map(fn(i: Int) { 0.0 }).collect()
+  for i in 0..<images.len() {
+    let im = images[i]
+    if im.width != first.width || im.height != first.height {
+      return Err("image dimensions differ")
+    }
+    let pixels = if grayscale { gray1(im)?.pixels } else { rgb(im.width, im.height, im.pixels)?.pixels }
+    for j in 0..<count { values[i * count + j] = pixels[j].to_f64() / 255.0 }
+  }
+  Ok(NHWC { shape: [images.len(), first.height, first.width, channels], values: values })
+}
+
+pub fn to_nchw(images: NHWC, limit: Int) -> Result[nn.Batch, String] {
+  let s = images.shape
+  if s.len() != 4 || (s[3] != 1 && s[3] != 3) {
+    return Err("expected a one- or three-channel NHWC tensor")
+  }
+  Cnn.batch(limit, s, images.values)?
+  let area = s[1] * s[2]
+  let size = area * s[3]
+  let data = (0..<images.values.len()).map(fn(i: Int) {
+      images.values[i / size * size + i % area * s[3] + i % size / area]
+    }).collect()
+  nn.batch_with_limit([s[0], s[3], s[1], s[2]], data, limit)
+}
+
+pub fn to_nhwc(x: nn.Batch) -> Result[NHWC, String] {
+  let s = x.shape
+  if s.len() != 4 || (s[1] != 1 && s[1] != 3) {
+    return Err("expected a one- or three-channel NCHW tensor")
+  }
+  let area = s[2] * s[3]
+  let size = area * s[1]
+  let data = (0..<x.values.len()).map(fn(i: Int) {
+      x.values[i / size * size + i % s[1] * area + i % size / s[1]]
+    }).collect()
+  Ok(NHWC { shape: [s[0], s[2], s[3], s[1]], values: data })
+}
+
+pub fn nchw(images: Array[Image], grayscale: Bool, limit: Int) -> Result[nn.Batch, String] {
+  to_nchw(nhwc(images, grayscale, limit)?, limit)
 }

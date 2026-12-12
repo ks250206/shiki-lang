@@ -195,6 +195,7 @@ fn infer_program<'a>(
     let proofs = crate::kernel::verify(program, None)?;
     let mut globals = Globals::collect(program, layout)?;
     let mut runtime = std::collections::BTreeSet::new();
+    let mut imported_plot = HashSet::new();
     let mut generator_or_defer = None;
     let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
@@ -209,14 +210,15 @@ fn infer_program<'a>(
     let functions = program
         .functions
         .iter()
-        .map(|f| &globals.functions[&f.name.text]);
+        .map(|f| (&globals.functions[&f.name.text], f.name.span.file != 0));
     let methods = program.impls.iter().flat_map(|i| {
         i.methods
             .iter()
-            .map(|m| &globals.methods[&i.target.text][&m.name.text])
+            .map(|m| (&globals.methods[&i.target.text][&m.name.text], false))
     });
-    for sig in functions.chain(methods) {
+    for (sig, imported) in functions.chain(methods) {
         let f = sig.function;
+        let mut required = std::collections::BTreeSet::new();
         for ty in sig.params.iter().chain([&sig.result]) {
             globals.shared_types(ty, f.name.span, &f.bounds)?;
         }
@@ -242,13 +244,14 @@ fn infer_program<'a>(
                 comparisons: vec![],
                 numeric_operands: vec![],
                 transfers: vec![],
-                runtime: &mut runtime,
                 cli_requests: vec![],
+                runtime: &mut required,
                 codecs: vec![],
                 identities: &mut identities,
                 tool_args: HashSet::new(),
                 sql_inputs: HashMap::new(),
                 keys: vec![],
+                heap_keys: vec![],
                 holes: vec![],
                 effects: f.effects.clone(),
                 asynchronous: f.asynchronous,
@@ -363,6 +366,12 @@ fn infer_program<'a>(
                 hole.ty = checker.inf.resolve(&hole.ty);
                 holes.push(hole);
             }
+            for (span, key) in checker.heap_keys {
+                let key = checker.inf.resolve(&key);
+                if !key.ambiguous() && !key.ordered() {
+                    return Err(invalid(span, "heap ordering", &key));
+                }
+            }
             for (span, key) in checker.keys {
                 let key = checker.inf.resolve(&key);
                 if !key.ambiguous() {
@@ -445,6 +454,20 @@ fn infer_program<'a>(
                 break;
             }
         }
+        // The existing show/svg API is dependency-free. Lowering never emits
+        // unreferenced imported functions. Only add serde for publication
+        // helpers if a call or function value refers to their declaration.
+        if imported && required.remove("plot") {
+            imported_plot.insert(f.name.span);
+        }
+        runtime.extend(required);
+    }
+    if !imported_plot.is_empty()
+        && definitions
+            .iter()
+            .any(|(site, decl)| site != decl && imported_plot.contains(decl))
+    {
+        runtime.insert("plot");
     }
     if let Some(d) = recover.and_then(Vec::pop) {
         return Err(d);
@@ -494,6 +517,7 @@ struct Checker<'a> {
     tool_args: HashSet<Span>,
     sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
+    heap_keys: Vec<(Span, Ty)>,
     holes: Vec<Hole>,
     effects: EffectRow,
     asynchronous: bool,
@@ -1438,11 +1462,31 @@ impl Checker<'_> {
             let result = if encode { Ty::String } else { data };
             return Ok(Ty::Result(Box::new(result), Box::new(Ty::String)));
         }
-        if matches!(name.text.as_str(), "Map.new" | "Set.new") {
+        if name.text == "Deque.new" {
+            arity(name, 0, args.len())?;
+            return Ok(Ty::Deque(Box::new(self.inf.fresh())));
+        }
+        if name.text.starts_with("BinaryHeap.") {
+            let element = self.inf.fresh();
+            let heap = Ty::BinaryHeap(Box::new(element.clone()));
+            if name.text.ends_with("_by_key") {
+                let key = self.inf.fresh();
+                self.heap_keys.push((name.span, key.clone()));
+                let selector = Ty::pure_fn(vec![element], Box::new(key));
+                return self.apply(name, Ty::pure_fn(vec![selector], Box::new(heap)), args);
+            }
+            arity(name, 0, args.len())?;
+            self.heap_keys.push((name.span, element));
+            return Ok(heap);
+        }
+        if matches!(
+            name.text.as_str(),
+            "Map.new" | "Set.new" | "SortedMap.new" | "SortedSet.new"
+        ) {
             arity(name, 0, args.len())?;
             let key = self.inf.fresh();
             self.keys.push((name.span, key.clone()));
-            return Ok(if name.text == "Map.new" {
+            return Ok(if name.text.ends_with("Map.new") {
                 Ty::Map(Box::new(key), Box::new(self.inf.fresh()))
             } else {
                 Ty::Set(Box::new(key))
@@ -1804,6 +1848,17 @@ impl Checker<'_> {
                 match (&ty, name.text.as_str()) {
                     (Array(t), "dedup" | "unique" | "contains" | "index_of") => {
                         self.comparisons.push((name.span, *t.clone()));
+                    }
+                    (Ty::Iterator(t), "to_min_heap" | "to_max_heap") => {
+                        self.heap_keys.push((name.span, *t.clone()));
+                    }
+                    (Ty::Iterator(t), "to_sorted_set") => {
+                        self.keys.push((name.span, *t.clone()));
+                    }
+                    (Ty::Iterator(_), "to_sorted_map") => {
+                        if let Ty::Map(k, _) = &result {
+                            self.keys.push((name.span, *k.clone()));
+                        }
                     }
                     (Ty::Iterator(t), "sum" | "product") => {
                         let n = i64::from(name.text == "product");
@@ -2275,7 +2330,12 @@ impl Checker<'_> {
             For(pattern, items, spec, body) => {
                 let source = self.expr(items)?;
                 let element = match &source {
-                    Ty::Array(t) | Ty::Iterator(t) | Ty::Set(t) | Ty::Map(t, _) => t.as_ref(),
+                    Ty::Array(t)
+                    | Ty::Iterator(t)
+                    | Ty::Deque(t)
+                    | Ty::BinaryHeap(t)
+                    | Ty::Set(t)
+                    | Ty::Map(t, _) => t.as_ref(),
                     Ty::Never => &Ty::Never,
                     _ => return Err(invalid(items.span, "for", &source)),
                 };

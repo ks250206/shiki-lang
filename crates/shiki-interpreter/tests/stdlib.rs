@@ -528,7 +528,8 @@ fn run() -> Result[Bool,String] {
   let a = (0..<1024).map(fn(i: Int){ i.to_f64() }).collect()
   let long = p.scatter("long",("",a),("",a))
   assert p.auto_panel("x","y",[long],false,false).is_ok()
-  assert p.auto_panel("x","y",[s,s,s,s,s,s,s],true,false).is_err()
+  assert p.auto_panel("x","y",[s,s,s,s,s,s,s,s,s,s,s,s],true,false).is_ok()
+  assert p.auto_panel("x","y",[s,s,s,s,s,s,s,s,s,s,s,s,s],true,false).is_err()
   let more = a.push(0.0)
   assert p.auto_panel("x","y",[p.scatter("bad",("",more),("",more))],false,false).is_err()
   Ok(true)
@@ -536,4 +537,61 @@ fn run() -> Result[Bool,String] {
 fn main() { assert run().unwrap_or(false) }
 "#,
     );
+}
+
+#[test]
+fn publication_validates_dimensions_units_and_geometry() {
+    verify(
+        r##"
+import std.plot as p
+fn run() -> Result[Bool,String] {
+  let a = p.Axis { label: "<x>", low: 0.0, high: 4.0, intervals: 2 }
+  let data = p.line("L", ("s", [1.0, 2.0]), ("m", [1.0, 2.0]))
+  let s = p.trace(data)
+  let t = p.tile(p.axes(a,a,[s]))
+  let style = p.layout(p.inch(4.0,3.0,"Helvetica",6.0,1),["#D55E00"],"bottom-right",false,0)
+  let svg = p.to_svg(p.publication("<script>",style,[t])?)?
+  assert svg.contains("width='101.6mm'")
+  assert svg.contains("font-family='Helvetica'")
+  assert svg.contains("font-size='6'")
+  assert svg.contains("&lt;script&gt;") && !svg.contains("<script>")
+  assert !svg.contains("class='minor'")
+  assert p.publication("",p.mm(-1.0,60.0,"Arial",7.0,1),[t]).is_err()
+  assert p.publication("",p.mm(89.0,60.0,"A' onclick='x",7.0,1),[t]).is_err()
+  assert p.publication("",p.layout(style,["url(x)"],"none",true,1),[t]).is_err()
+  assert p.publication("",style,[]).is_err()
+  assert p.publication("",style,[t,t,t,t,t,t,t,t,t,t,t,t,t]).is_err()
+  assert p.publication("",style,[p.tile(p.axes(a,a,[p.secondary(s)]))]).is_err()
+  let other = p.trace(p.line("other", ("s", [1.0]), ("kg", [1.0])))
+  assert p.publication("",style,[p.tile(p.axes(a,a,[s,other]))]).is_err()
+  let bad = p.band(data,[3.5,1.8],[1.5,2.5])
+  let partial = p.error_bars(data,[0.5],[1.5])
+  assert p.publication("",style,[p.tile(p.axes(a,a,[bad]))]).is_err()
+  assert p.publication("",style,[p.tile(p.axes(a,a,[partial]))]).is_err()
+  assert p.publication("",style,[p.tile(p.axes(a,a,[p.stroke(s,0.1,"invalid","dot")]))]).is_err()
+  let field = p.Field { rows: 2, columns: 2, z: [0.0, 1.0, 2.0], heat: true, levels: [], colors: p.viridis(), colorbar: true }
+  let grid = p.Axes { x: a, y: a, right: None, log_x: false, log_y: false, traces: [], field: Some(field) }
+  assert p.publication("",style,[p.tile(grid)]).is_err()
+  let page = p.mm(300.0, 400.0, "Arial", 5.0, 3)
+  assert p.publication("",page,[t,t,t,t,t,t,t,t,t,t,t,t]).is_ok()
+  let panel = p.panel(a,a,[data,data,data,data,data,data,data,data,data,data,data,data])?
+  assert p.svg("large",[panel,panel,panel,panel,panel]).is_ok()
+  Ok(true)
+}
+fn main() { assert run().unwrap_or(false) }
+"##,
+    );
+}
+
+#[test]
+fn publication_only_adds_portable_dependencies_when_referenced() {
+    let basic = load("import std.plot as p\nfn main() { let Plot = [1]; assert Plot.len() == 1; assert p.okabe_ito().len() == 8 }", |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let checked = check(&basic).unwrap();
+    assert!(checked.runtime_features().is_empty());
+    assert!(!checked.lower().unwrap().contains("mod plot {"));
+    let source = include_str!("../../../examples/plot/publication.shiki");
+    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let checked = check(&program).unwrap();
+    assert_eq!(checked.runtime_features(), ["plot"]);
+    assert!(checked.lower().unwrap().contains("standard::plot::call"));
 }

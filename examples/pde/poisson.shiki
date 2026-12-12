@@ -1,0 +1,16 @@
+import std.pde as pde
+import std.sparse as sp
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let n = 101
+  let h = 1.0 / n.to_f64()
+  let d = pde.Dirichlet(0.0)
+  let g = pde.grid2d(n, n, h, h)?
+  let op = pde.laplacian2d(g, [d, d, d, d])?
+  let f = (0..<(n * n)).map(fn(i: Int) { 1.0 }).collect()
+  let sol = pde.poisson(op, f, 1.0e-8, 1000, sp.Jacobi)?
+  println(sol.iterations)
+  println(sol.x[pde.index2d(g, n / 2, n / 2)?])
+  println(sol.relative_residual)
+  Ok(())
+}

@@ -1,5 +1,6 @@
 //! Shiki reference implementation. Execution is only exposed on checked programs.
 mod affine;
+mod array;
 mod autodiff;
 mod basics;
 mod check;
@@ -17,12 +18,14 @@ mod schema;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
 pub use host::{Policy, wit::wit_bindings};
+pub use standard::plot::render_plot_json;
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 pub struct Policy;
 mod operations;
 #[cfg(target_family = "wasm")]
 mod portable;
+mod queue;
 #[cfg(target_family = "wasm")]
 pub use portable::poll_playground;
 pub mod prelude;

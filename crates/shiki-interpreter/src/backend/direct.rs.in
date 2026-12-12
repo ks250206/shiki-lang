@@ -19,10 +19,18 @@ fn emit(value:impl Display, newline:bool, at:&str) {
         trap(at,"SHK-R006",e)
     }
 }
+#[inline(always)]
 fn offset(i:i64,len:usize,at:&str)->usize {
     usize::try_from(i).ok().filter(|&j|j<len).unwrap_or_else(||
         trap(at,"SHK-R007",format_args!("index {i} out of bounds for length {len}")))
 }
-fn read<T:Copy>(xs:Rc<Vec<T>>,i:i64,at:&str)->T {
-    xs[offset(i,xs.len(),at)]
+#[inline(always)]
+fn read<T:Clone>(xs:&[T],i:i64,at:&str)->T {
+    xs[offset(i,xs.len(),at)].clone()
+}
+#[inline(always)]
+fn cell<'a,T:Clone>(xs:&'a mut Rc<Vec<T>>,i:i64,at:&str)->&'a mut T {
+    let data=Rc::make_mut(xs);
+    let j=offset(i,data.len(),at);
+    &mut data[j]
 }

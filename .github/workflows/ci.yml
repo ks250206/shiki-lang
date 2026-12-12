@@ -17,12 +17,20 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      plots: ${{ steps.plots.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
       - run: python3 -B scripts/test_ci_scope.py
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md README.ja.md
+      - id: plots
+        run: |
+          if git diff --quiet HEAD^ HEAD -- '*plot*' 'examples/plot/**' '.github/workflows/ci.yml'; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+          else
+            echo changed=true >> "$GITHUB_OUTPUT"
+          fi
       - id: scope
         run: python3 scripts/ci_scope.py >> "$GITHUB_OUTPUT"
 
@@ -97,6 +105,12 @@ jobs:
           echo "$RUNNER_TEMP/ts/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Exercise C#, JavaScript, TypeScript, WIT, components, DLPack and columnar files
         run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 --test csharp -- --ignored
+      - name: Verify physical size, font embedding and raster resolution
+        if: needs.scope.outputs.plots == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends inkscape imagemagick poppler-utils fonts-liberation
+          cargo test --locked -p shiki-cli --test plot -- --ignored
       - name: Exercise both web library formats in Chromium
         working-directory: docs
         run: |
@@ -170,6 +184,15 @@ jobs:
             cp target/release/shiki "$RUNNER_TEMP/shiki-$baseline"
           done
       - run: python scripts/candidate.py --target ${{ matrix.target }}
+      - name: Verify array workloads, timings and allocation budgets
+        if: runner.os == 'Linux'
+        run: python scripts/bench_arrays.py --check --iterations 3 > array-performance.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && runner.os == 'Linux'
+        with:
+          name: shiki-array-performance
+          path: array-performance.json
+          if-no-files-found: warn
       - name: Compare independent results and migrate both development builds
         if: runner.os == 'Linux'
         run: >
@@ -235,7 +258,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-      - run: SHIKI_REQUIRE_GPU_F64=1 cargo test --locked --features gpu --test science --test gpu_inference -- --include-ignored
+      - run: SHIKI_REQUIRE_GPU_F64=1 cargo test --locked --features gpu --test science --test gpu_inference --test cnn -- --include-ignored
       - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 
   core:

@@ -343,6 +343,15 @@ fn native_lowering_requires_a_closed_checked_program() {
         "fn main() { let mut a = [1,2]; for i in 0..<a.len() { a[i] += 1 }; assert a[0] == 2 }",
     );
     assert!(optimize && arrays.contains("Rc::make_mut"));
+    for workload in [
+        include_str!("../../../benchmarks/arrays/poisson.shiki"),
+        include_str!("../../../benchmarks/arrays/diffusion.shiki"),
+        include_str!("../../../benchmarks/arrays/matmul.shiki"),
+        include_str!("../../../benchmarks/arrays/dijkstra.shiki"),
+    ] {
+        let (lowered, optimize) = source(workload);
+        assert!(optimize && !lowered.contains("mod science"));
+    }
     for program in [
         "fn positive(n:Int) -> Int requires n>0\n { n } fn main() { let _ = positive(0) }",
         "fn main() { let a = [[1], [2]]; assert a[1][0] == 2 }",
@@ -379,6 +388,23 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
         }"#,
             "",
         ),
+        (
+            r#"fn main() effects { Console } {
+                let mut a = (0..<3).map(fn(i: Int) { i.to_f64() }).collect()
+                let before = a
+                for i in 0..<a.len() {
+                    let _ = a
+                    a[i] = (before[i] - 1.0).abs()
+                }
+                println("value " + a[0].to_string() + " original " + before[0].to_string())
+            }"#,
+            "",
+        ),
+        (
+            "fn main() { let _ = (0..<3).map(fn(i: Int) { 2 / (i - 1) }).collect() }",
+            "SHK-R002",
+        ),
+        ("fn main() { let mut a = [1]; a[1] = 1 / 0 }", "SHK-R007"),
         ("fn main() { assert false }", "SHK-R003"),
         ("fn main() { let _ = Int.MAX + 1 }", "SHK-R001"),
         ("fn main() { let _ = -Int.MIN }", "SHK-R001"),

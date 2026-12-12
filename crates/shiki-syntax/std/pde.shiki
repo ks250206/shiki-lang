@@ -1,0 +1,122 @@
+module std.pde
+import std.sparse as sp
+
+pub struct Grid2D { pub nx: Int, pub ny: Int, pub hx: F64, pub hy: F64 }
+pub struct Grid3D { pub nx: Int, pub ny: Int, pub nz: Int, pub hx: F64, pub hy: F64, pub hz: F64 }
+
+fn axis(n: Int, h: F64) -> Bool {
+  n > 0 && n <= 65536 && h.is_finite() && h > 0.0 && (n.to_f64() * h).is_finite()
+}
+
+pub fn grid2d(nx: Int, ny: Int, hx: F64, hy: F64) -> Result[Grid2D, String] {
+  if !axis(nx, hx) || !axis(ny, hy) || nx * ny > 65536 {
+    return Err("invalid two-dimensional grid")
+  }
+  Ok(Grid2D { nx: nx, ny: ny, hx: hx, hy: hy })
+}
+
+pub fn grid3d(nx: Int, ny: Int, nz: Int, hx: F64, hy: F64, hz: F64) -> Result[Grid3D, String] {
+  if !axis(nx, hx) || !axis(ny, hy) || !axis(nz, hz) || nx * ny * nz > 65536 {
+    return Err("invalid three-dimensional grid")
+  }
+  Ok(Grid3D { nx: nx, ny: ny, nz: nz, hx: hx, hy: hy, hz: hz })
+}
+
+pub fn index2d(g: Grid2D, x: Int, y: Int) -> Result[Int, String] {
+  grid2d(g.nx, g.ny, g.hx, g.hy)?
+  if x < 0 || x >= g.nx || y < 0 || y >= g.ny {
+    return Err("cell outside grid")
+  }
+  Ok(x + g.nx * y)
+}
+
+pub fn index3d(g: Grid3D, x: Int, y: Int, z: Int) -> Result[Int, String] {
+  grid3d(g.nx, g.ny, g.nz, g.hx, g.hy, g.hz)?
+  if x < 0 || x >= g.nx || y < 0 || y >= g.ny || z < 0 || z >= g.nz {
+    return Err("cell outside grid")
+  }
+  Ok(x + g.nx * (y + g.ny * z))
+}
+
+fn field(values: Array[F64]) -> Result[Array[F64], String] {
+  for v in values {
+    if !v.is_finite() { return Err("non-finite field value") }
+  }
+  Ok(values)
+}
+
+fn center(i: Int, h: F64) -> F64 { (i.to_f64() + 0.5) * h }
+
+pub fn sample2d(g: Grid2D, f: fn(F64, F64) -> F64) -> Result[Array[F64], String] {
+  grid2d(g.nx, g.ny, g.hx, g.hy)?
+  field((0..<(g.nx * g.ny)).map(fn(i: Int) {
+    f(center(i % g.nx, g.hx), center(i / g.nx, g.hy))
+  }).collect())
+}
+
+pub fn sample3d(g: Grid3D, f: fn(F64, F64, F64) -> F64) -> Result[Array[F64], String] {
+  grid3d(g.nx, g.ny, g.nz, g.hx, g.hy, g.hz)?
+  field((0..<(g.nx * g.ny * g.nz)).map(fn(i: Int) {
+    f(center(i % g.nx, g.hx), center((i / g.nx) % g.ny, g.hy), center(i / (g.nx * g.ny), g.hz))
+  }).collect())
+}
+
+pub enum Boundary { Dirichlet(F64), Neumann(F64), Periodic }
+
+// The negative Laplacian acts as matrix * u - load.
+pub struct Operator { pub matrix: sp.CSR, pub load: Array[F64], mean_zero: Bool }
+
+fn assemble(dims: Array[Int], h: Array[F64], faces: Array[Boundary]) -> Result[Operator, String] {
+  if faces.len() != 2 * dims.len() {
+    return Err("expected two boundary faces per axis")
+  }
+  let mut mean_zero = true
+  let mut modes: Array[Int] = []
+  let mut data: Array[F64] = []
+  for face in faces {
+    let (code, value) = match face {
+      Dirichlet(d) => (0, d),
+      Neumann(d) => (1, d),
+      Periodic => (2, 0.0),
+    }
+    if code == 0 { mean_zero = false }
+    modes = modes.push(code)
+    data = data.push(value)
+  }
+  let (p, j, x, load) = Linear.laplacian(dims, h, modes, data)?
+  let a = sp.CSR { rows: load.len(), cols: load.len(), offsets: p, columns: j, values: x }
+  Ok(Operator { matrix: a, load: load, mean_zero: mean_zero })
+}
+
+pub fn laplacian1d(n: Int, h: F64, faces: Array[Boundary]) -> Result[Operator, String] {
+  assemble([n], [h], faces)
+}
+
+pub fn laplacian2d(g: Grid2D, faces: Array[Boundary]) -> Result[Operator, String] {
+  assemble([g.nx, g.ny], [g.hx, g.hy], faces)
+}
+
+pub fn laplacian3d(g: Grid3D, faces: Array[Boundary]) -> Result[Operator, String] {
+  assemble([g.nx, g.ny, g.nz], [g.hx, g.hy, g.hz], faces)
+}
+
+pub fn poisson(op: Operator, f: Array[F64], tol: F64, max_iter: Int, pc: sp.Preconditioner) -> Result[sp.Solution, String] {
+  if f.len() != op.load.len() || f.len() > 65536 {
+    return Err("source size mismatch")
+  }
+  let mut b = f
+  for i in 0..<b.len() { b[i] += op.load[i] }
+  if op.mean_zero {
+    let (x, steps, residual) = Linear.mean_zero_cg(sp.parts(op.matrix), b, tol, max_iter, sp.preconditioner_code(pc))?
+    return Ok(sp.Solution { x: x, iterations: steps, relative_residual: residual })
+  }
+  sp.cg(op.matrix, b, tol, max_iter, pc)
+}
+
+pub fn explicit_steps(op: Operator, u: Array[F64], k: F64, dt: F64, steps: Int) -> Result[Array[F64], String] {
+  Linear.evolve(sp.parts(op.matrix), op.load, u, k, dt, steps, false, 0.0, 0, 0)
+}
+
+pub fn crank_nicolson_steps(op: Operator, u: Array[F64], k: F64, dt: F64, steps: Int, tol: F64, max_iter: Int, pc: sp.Preconditioner) -> Result[Array[F64], String] {
+  Linear.evolve(sp.parts(op.matrix), op.load, u, k, dt, steps, true, tol, max_iter, sp.preconditioner_code(pc))
+}

@@ -1,6 +1,6 @@
 // Shared by Playground and the offline Notebook export. Inputs are numeric
 // series and plain text only. No HTML, SVG markup or user-supplied URLs.
-const colors = ['#126b70', '#c04c25', '#5843a3', '#884599', '#8b6606', '#3266b1']
+const colors = ['#126b70', '#c04c25', '#5843a3', '#884599', '#8b6606', '#3266b1', '#0072B2', '#D55E00', '#009E73', '#CC79A7', '#E69F00', '#000000']
 const kinds = ['line', 'scatter', 'bar', 'histogram']
 const label = s => typeof s === 'string' && s.length <= 512
 const axis = a => a && label(a.label) && Number.isInteger(a.intervals) &&
@@ -11,8 +11,9 @@ export function readPlot(text) {
   if (typeof text !== 'string' || text.length > 2097152 || !text.includes('"shiki_plot"')) return null
   try {
     const f = JSON.parse(text)
+    if (f?.shiki_plot === 2) return publication(f) ? f : null
     if (f?.shiki_plot !== 1 || !label(f.title) || !Array.isArray(f.panels) ||
-        !f.panels.length || f.panels.length > 4) return null
+        !f.panels.length || f.panels.length > 12) return null
     for (const p of f.panels) {
       if (!axis(p.x) || !axis(p.y) || !Array.isArray(p.series) ||
           !p.series.length || p.series.length > colors.length) return null
@@ -75,6 +76,7 @@ const ink = '#203746'
 export function renderPlot(parent, fig) {
   const box = node(parent,'section',null,'padding:12px;background:#fffefa;color:#203746;font:15px/1.5 system-ui,sans-serif;overflow-wrap:anywhere')
   box.className = 'shiki-figure'
+  if (fig.shiki_plot === 2) return drawPublication(box, fig)
   node(box,'strong',fig.title,'display:block;font-size:19px;margin:0 0 10px')
   const nav = node(box,'div',null,row)
   let zoom = 1, offsetX = 0, offsetY = 0
@@ -223,7 +225,7 @@ export function renderPlot(parent, fig) {
 
 function download(fig,views,save) {
   const root=document.createElementNS('http://www.w3.org/2000/svg','svg')
-  const gaps=fig.panels.map(p=>p.series.length>3 ? 22 : 0)
+  const gaps=fig.panels.map(p=>Math.floor((p.series.length-1)/3)*22)
   const height=52+views.length*344+gaps.reduce((s,g)=>s+g,0)
   root.setAttribute('viewBox','0 0 580 '+height)
   root.setAttribute('width','1160')
@@ -269,5 +271,54 @@ export function renderNotebook(parent,book) {
     if (fig) renderPlot(section,fig)
     else if (cell.value!==null) node(section,'pre',cell.value,'white-space:pre-wrap;overflow-wrap:anywhere')
     if (cell.stdout) node(section,'pre',cell.stdout,'white-space:pre-wrap;overflow-wrap:anywhere')
+  }
+}
+
+// The same point coordinates and text runs as the CLI. This is a closed list
+// of primitives: no attributes, CSS, markup or resource URLs come from JSON.
+const strokes = {solid:'none', dash:'4 2', dot:'1 2', 'dash-dot':'4 2 1 2'}
+const within = (x,min,max) => Number.isFinite(x) && x>=min && x<=max
+function publication(fig) {
+  if (!label(fig.title) || !within(fig.width_mm,25,500) || !within(fig.height_mm,25,500) ||
+      !label(fig.font) || !fig.font.trim() || fig.font.length>80 || !/^[\p{L}\p{N} -]+$/u.test(fig.font) ||
+      !Array.isArray(fig.shapes) || !within(fig.shapes.length,1,16384)) return false
+  return fig.shapes.every(shape=>{
+    if (!shape || Object.keys(shape).length !== 1) return false
+    if (Array.isArray(shape.Path) && shape.Path.length===6) {
+      const [role,d,c,width,dash,alpha]=shape.Path
+      return label(role) && /^[a-z-]{1,32}$/.test(role) &&
+        typeof d==='string' && /^[MLHVAZ0-9 .,-]+$/.test(d) &&
+        typeof c==='string' && /^#[0-9a-f]{6}$/i.test(c) && within(width,0,8) &&
+        typeof dash==='string' && Object.hasOwn(strokes,dash) && within(alpha,0,1)
+    }
+    if (!Array.isArray(shape.Text) || shape.Text.length!==7) return false
+    const [x,y,parts,size,anchor,angle,bold]=shape.Text
+    return within(x,-4096,4096) && within(y,-4096,4096) && within(size,1,48) &&
+      ['start','middle','end'].includes(anchor) && [0,90,-90].includes(angle) && typeof bold==='boolean' &&
+      Array.isArray(parts) && parts.length<=256 && parts.every(p=>Array.isArray(p) && p.length===2 &&
+        label(p[0]) && [-1,0,1].includes(p[1]))
+  })
+}
+
+function drawPublication(box, fig) {
+  const w=fig.width_mm, h=fig.height_mm, pt=72/25.4
+  const chart=svg(box,'svg',{width:w+'mm',height:h+'mm',viewBox:'0 0 '+w*pt+' '+h*pt,
+    'font-family':fig.font,fill:'#202020',role:'img','aria-label':fig.title})
+  chart.style.cssText='display:block;max-width:100%;height:auto;margin:auto'
+  svg(chart,'title',{},fig.title)
+  for (const shape of fig.shapes) {
+    if (shape.Path) {
+      const [role,d,c,width,dash,opacity]=shape.Path
+      const attrs=width===0 ? {fill:c} : {stroke:c,'stroke-width':width,'stroke-dasharray':strokes[dash],fill:'none'}
+      svg(chart,'path',{class:role,d,opacity,...attrs})
+    } else {
+      const [x,y,parts,size,anchor,angle,bold]=shape.Text
+      const el=svg(chart,'text',{transform:'translate('+x+' '+y+') rotate('+angle+')','text-anchor':anchor,
+        'font-size':size,'font-weight':bold?'bold':'normal'})
+      for (const [part,shift] of parts) {
+        if (!shift) el.append(document.createTextNode(part))
+        else svg(el,'tspan',{'baseline-shift':shift===1?'super':'sub','font-size':'70%'},part)
+      }
+    }
   }
 }

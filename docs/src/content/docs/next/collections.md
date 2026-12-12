@@ -1,6 +1,6 @@
 ---
-title: Map・Set と for ループ
-description: 色を数えるプログラムで辞書と集合の基本操作、範囲、繰り返しを学びます。
+title: Map・Set、優先度付きキューと両端キュー
+description: 辞書と集合をキー順に検索し、両端キューで順序を保ち、優先度付きキューでダイクストラ法を実装します。
 ---
 
 「赤、青、赤」という記録から、赤が何回出たか、何種類の色があるかを調べます。回数はキーに値を対応させる `Map` に、色の種類は重複を取り除く `Set` に記録します。
@@ -71,7 +71,7 @@ true
 | 削除 | `remove(key)` | `remove(item)` |
 | 存在の検査 | `contains_key(key)` | `contains(item)` |
 | 件数 | `len()` | `len()` |
-| イテレータ | `keys()`、`values()`、`entries()` | `iter()` |
+| イテレータ | `keys()`、`values()`、`entries()`、`iter()` | `iter()` |
 
 キーと集合の要素には [固定幅整数](../../guide/values/)（`Int` を含む）、`Bool`、`Char`、`String` が使えます。`Map` の値には配列や構造体も指定できます。
 
@@ -114,3 +114,127 @@ fn main() effects { Console } {
 ```
 
 ループ変数は本体の中だけで使えます。すべての要素に一致するパターンが必要です。`Option` の配列から `Some` だけを処理する場合は、ループ内で [match](../../guide/match/) を使います。
+
+## キーの範囲で検索する
+
+`Map` と `Set` はキーの昇順で反復します。追加した順番には依存しません。`SortedMap[K, V]` と `SortedSet[K]` は順序があることを明示する別名です。既存の `Map`、`Set` と相互に代入できます。`SortedMap.new()`、`SortedSet.new()` で空の値を作れます。
+
+```shiki
+fn main() effects { Console } {
+  let pairs = [(3, "c"), (1, "a"), (2, "old"), (2, "b")]
+  let m: SortedMap[Int, String] = pairs.iter().to_sorted_map()
+  let s: SortedSet[Int] = m.keys().to_sorted_set()
+  println(m.range(1, 3).collect())
+  println(s.range_inclusive(1, 3).collect())
+  println(m.min())
+  println(m.max_key())
+}
+```
+
+```text title="実行結果"
+[(1, a), (2, b)]
+[1, 2, 3]
+Some((1, a))
+Some(3)
+```
+
+- `range(lo, hi)` は `lo` 以上 `hi` 未満、`range_inclusive(lo, hi)` は両端を含みます。下限が上限を超えれば空です。辞書はキーと値の組、集合は要素を返します。
+- `min()` と `max()` は辞書ならキー順で最初・最後の組、集合なら最小・最大の要素を `Option` で返します。辞書のキーだけなら `min_key()` と `max_key()` を使います。空の場合は `None` です。
+- 辞書の `iter()` は `entries()` と同じです。`values()` の順序もキーに従います。`to_sorted_map()` は同じキーの最後の値を残し、`to_sorted_set()` は重複を取り除きます。
+
+## 両端キューで順序を保つ
+
+`Deque[T]` は先頭と末尾の両方から要素を出し入れできます。`push_front(x)` と `push_back(x)` は更新後のキューを返します。`pop_front()` と `pop_back()` は取り出した要素と残りのキューを `Some((要素, 残り))` で返し、空なら `None` を返します。
+
+```shiki
+fn main() effects { Console } {
+  let q = Deque.new().push_back(2).push_front(1).push_back(3)
+  let (first, rest) = q.pop_front().unwrap()
+  println(first)
+  println(rest.iter().collect())
+  println(q.iter().collect())
+}
+```
+
+```text title="実行結果"
+1
+[2, 3]
+[1, 2, 3]
+```
+
+`front()`、`back()`、`get(i)` は要素を取り出さずに参照し、対象の要素がなければ `None` を返します。`iter()` と `for` は先頭から末尾に進みます。`iterator.to_deque()` はその順に並べた両端キューを作ります。
+
+## 優先度付きキューで最短距離を求める
+
+`BinaryHeap[T]` からは優先度が最も高い要素を先に取り出せます。距離が短い頂点から調べるダイクストラ法では `BinaryHeap.min_by_key` を使います。
+
+| 目的 | 空のキュー | `Iterator[T]` から作る |
+| --- | --- | --- |
+| 最小値を優先 | `BinaryHeap.min()` | `to_min_heap()` |
+| 最大値を優先 | `BinaryHeap.max()` または `BinaryHeap.new()` | `to_max_heap()` |
+| キーが最小の要素を優先 | `BinaryHeap.min_by_key(f)` | `to_min_heap_by_key(f)` |
+| キーが最大の要素を優先 | `BinaryHeap.max_by_key(f)` | `to_max_heap_by_key(f)` |
+
+`push(x)` は更新後のキューを返し、`peek()` は先頭の要素、`pop()` は先頭の要素と残りのキューの組を `Option` で返します。`peek()` と `pop()` は空なら `None` です。`iter()` と `for` の順番は繰り返し `pop()` したときと同じです。キー関数は純粋関数で、追加時に一度だけ評価します。同じキーなら先に追加した要素を優先します。比較できるのは数値、`Bool`、`Char`、`String` です。
+
+次の例では `edges[i]` が頂点 `i` からの辺を表し、各辺は行き先と費用の組です。頂点番号は有効な添字、費用は非負、合計は `Int` の範囲内とします。
+
+```shiki title="dijkstra.shiki"
+struct Visit { vertex: Int, distance: Int }
+
+fn distances(edges: Array[Array[(Int, Int)]], start: Int) -> Array[Int] {
+  let mut best = (0..<edges.len()).map(fn(i: Int) { -1 }).collect()
+  best[start] = 0
+  let mut pending: BinaryHeap[Visit] = BinaryHeap.min_by_key(fn(v: Visit) { v.distance })
+  pending = pending.push(Visit { vertex: start, distance: 0 })
+  while !pending.is_empty() {
+    let (here, rest) = pending.pop().unwrap()
+    pending = rest
+    if here.distance != best[here.vertex] { continue }
+    for (next, cost) in edges[here.vertex] {
+      assert cost >= 0
+      let candidate = here.distance + cost
+      if best[next] < 0 || candidate < best[next] {
+        best[next] = candidate
+        pending = pending.push(Visit { vertex: next, distance: candidate })
+      }
+    }
+  }
+  best
+}
+
+fn main() effects { Console } {
+  let edges = [[(1, 7), (2, 2)], [(3, 1)], [(1, 2), (3, 9)], [], []]
+  println(distances(edges, 0))
+}
+```
+
+```text title="実行結果"
+[0, 4, 2, 5, -1]
+```
+
+頂点 1 までの費用は、直接進むと 7、頂点 2 を経由すると 4 です。より短い経路が見つかったら新しい候補を追加し、古い候補は取り出すときに `continue` で飛ばします。頂点 4 は到達できないため `-1` のままです。頂点数を V、辺数を E とすると、初期化と候補の処理には合計 O(V + E log(E + 1)) の時間がかかります。
+
+## 計算量と測定方法
+
+要素数を n、範囲に含まれる件数を k とします。キーの計算・比較と要素の複製にかかる時間は一定と仮定しています。
+
+| 操作 | インタープリタ・ネイティブ・Wasm での計算量 |
+| --- | --- |
+| 各コレクションの `len()`、`is_empty()` | O(1) |
+| ヒープの `peek()`、両端キューの `front()` | O(1) |
+| ヒープと両端キューへの追加・取り出し、両端キューの `back()` と `get(i)` | O(log n) |
+| ヒープの先頭から k 件を反復 | O(k log n) |
+| 両端キューの反復用配列を作る | O(n) |
+| 辞書と集合の検索・最小・最大 | O(log n) |
+| 辞書と集合の範囲検索 | O(log n + k)、該当する k 件を保持 |
+| 辞書と集合の `insert` と `remove` | 更新前の値を共有すると O(n)。辞書は値の深さの検査にも O(n) |
+| イテレータから n 件を変換 | O(n log n) |
+
+ヒープと両端キューは平衡二分木の変更した経路だけを複製し、残りを以前の値と共有します。どちらもタスク内で使い、別タスクに渡す場合は送信可能な要素を `iter().collect()` で配列にしてください。JavaScript では辞書と集合に組み込みの `Map` と `Set` を使い、更新時は複製に O(n)、キー順の反復・範囲検索・最小・最大の取得時はソートに O(n log n) かかります。
+
+リポジトリのルートで次のコマンドを実行すると、キューの追加と取り出し、辞書と集合の構築と 1 件ずつの範囲検索を測定できます。各ケースで n を倍にし、実行時間の中央値、前のサイズに対する比、中央値を n log₂ n で割った値を比較します。
+
+```sh
+python3 scripts/bench_queues.py target/release/shiki --iterations 5
+```

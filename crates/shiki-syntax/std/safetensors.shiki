@@ -2,6 +2,7 @@ module std.safetensors
 
 import std.numpy as np
 import std.ai
+import std.nn
 
 pub struct Weight {
   pub dtype: String,
@@ -27,4 +28,25 @@ pub fn load_transformer(bytes: Array[Int], tokens: ai.Tokenizer, heads: Int) -> 
   let k = load(bytes, "key")?.tensor
   let v = load(bytes, "value")?.tensor
   ai.transformer(base, q, k, v, load(bytes, "positions")?.tensor, heads)
+}
+
+struct Architecture {
+  version: Int,
+  input: Array[Int],
+  layers: Array[nn.Layer],
+}
+
+pub fn save_cnn(model: nn.Model) -> Result[Array[Int], String] {
+  let checked = nn.from_weights(model.input, model.layers, model.weights, model.limit)?
+  let spec = Architecture { version: 1, input: checked.input, layers: checked.layers }
+  Safetensors.save_cnn(Json.encode(spec)?, checked.weights)
+}
+
+pub fn load_cnn(bytes: Array[Int], limit: Int) -> Result[nn.Model, String] {
+  let (description, weights) = Safetensors.load_cnn(bytes)?
+  let spec: Architecture = Json.decode(description)?
+  if spec.version != 1 {
+    return Err("unsupported CNN checkpoint version")
+  }
+  nn.from_weights(spec.input, spec.layers, weights, limit)
 }

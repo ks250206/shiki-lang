@@ -101,9 +101,13 @@ fn extent(label: String, data: Array[Series], horizontal: Bool, log: Bool) -> Re
   for s in data {
     let bins = s.kind == "histogram"
     let values = if horizontal { if bins { s.edges } else { s.x } } else { s.y }
-    if values.is_empty() || values.len() > 1024 { return Err("expected 1 to 1024 coordinates") }
+    if values.is_empty() || values.len() > 1024 {
+      return Err("expected 1 to 1024 coordinates")
+    }
     for v in values {
-      if !v.is_finite() || (log && v <= 0.0) { return Err("invalid coordinate for axis") }
+      if !v.is_finite() || (log && v <= 0.0) {
+        return Err("invalid coordinate for axis")
+      }
       if first || v < lo { lo = v }
       if first || v > hi { hi = v }
       first = false
@@ -127,15 +131,17 @@ fn extent(label: String, data: Array[Series], horizontal: Bool, log: Bool) -> Re
 }
 
 pub fn auto_panel(x: String, y: String, data: Array[Series], log_x: Bool, log_y: Bool) -> Result[Panel, String] {
-  if data.len() < 1 || data.len() > 6 { return Err("expected one to six series") }
+  if data.len() < 1 || data.len() > 12 {
+    return Err("expected one to twelve series")
+  }
   let a = extent(x, data, true, log_x)?
   let b = extent(y, data, false, log_y)?
   panel_scaled(a, b, data, log_x, log_y)
 }
 
 pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: Bool) -> Result[Panel, String] {
-  if !valid(x, log_x) || !valid(y, log_y) || data.len() < 1 || data.len() > 6 {
-    return Err("expected valid axes and one to six series")
+  if !valid(x, log_x) || !valid(y, log_y) || data.len() < 1 || data.len() > 12 {
+    return Err("expected valid axes and one to twelve series")
   }
   let first = data[0]
   let mut bins: Array[F64] = []
@@ -171,8 +177,8 @@ pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: B
 }
 
 fn figure(title: String, panels: Array[Panel]) -> Result[Figure, String] {
-  if title.len() > 128 || panels.is_empty() || panels.len() > 4 {
-    return Err("expected a short title and one to four panels")
+  if title.len() > 128 || panels.is_empty() || panels.len() > 12 {
+    return Err("expected a short title and one to twelve panels")
   }
   Ok(Figure { shiki_plot: 1, title: title, panels: panels })
 }
@@ -190,18 +196,26 @@ fn number(x: F64) -> String {
 }
 
 fn display(v: F64, digits: Int, log: Bool) -> String {
-  if log && v < 0.001 { return v.to_string() }
-  if log && v < 1.0 { return v.to_fixed(5).unwrap_or("?") }
+  if log && v < 0.001 {
+    return v.to_string()
+  }
+  if log && v < 1.0 {
+    return v.to_fixed(5).unwrap_or("?")
+  }
   v.to_fixed(digits).unwrap_or("?")
 }
 
 fn valid(a: Axis, log: Bool) -> Bool {
-  if log && (a.low <= 0.0 || a.high.ln() <= a.low.ln()) { return false }
+  if log && (a.low <= 0.0 || a.high.ln() <= a.low.ln()) {
+    return false
+  }
   a.label.len() <= 80 && a.low.is_finite() && a.high.is_finite() && a.low < a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
 }
 
 fn position(a: Axis, value: F64, log: Bool) -> F64 {
-  if log { return (value.ln() - a.low.ln()) / (a.high.ln() - a.low.ln()) }
+  if log {
+    return (value.ln() - a.low.ln()) / (a.high.ln() - a.low.ln())
+  }
   (value - a.low) / (a.high - a.low)
 }
 
@@ -222,16 +236,16 @@ fn ticks(a: Axis, vertical: Bool, log: Bool) -> String {
     }).collect().join("")
 }
 
-fn render(p: Panel, index: Int) -> Result[String, String] {
-  if !valid(p.x, p.log_x) || !valid(p.y, p.log_y) || p.series.len() < 1 || p.series.len() > 6 {
-    return Err("expected valid axes and one to six series")
+fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
+  if !valid(p.x, p.log_x) || !valid(p.y, p.log_y) || p.series.len() < 1 || p.series.len() > 12 {
+    return Err("expected valid axes and one to twelve series")
   }
-  let palette = ["#137578", "#c64a23", "#25364b", "#884599", "#8b6606", "#3266b1"]
+  let palette = ["#137578", "#c64a23", "#25364b", "#884599", "#8b6606", "#3266b1", "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#000000"]
   let histograms = p.series.iter().filter(fn(s: Series) { s.kind == "histogram" }).count()
   let bars = p.series.iter().filter(fn(s: Series) { s.kind == "bar" }).count()
   let mut bin_index = 0
   let mut bar_index = 0
-  let mut svg = "<g transform='translate(0 " + (70 + index * 310).to_string() + ")'>"
+  let mut svg = "<g transform='translate(0 " + (70 + offset).to_string() + ")'>"
   svg = svg + "<text x='32' y='27' font-size='17' font-weight='700'>" + label(p.y.label) + "</text>"
   svg = svg + ticks(p.y, true, p.log_y) + ticks(p.x, false, p.log_x)
   svg = svg + "<text x='420' y='296' text-anchor='middle'>" + label(p.x.label) + "</text>"
@@ -245,7 +259,7 @@ fn render(p: Panel, index: Int) -> Result[String, String] {
     let color = palette[j]
     let id = index.to_string() + "-" + j.to_string()
     let anchor = (389 + j % 3 * 132).to_string()
-    let row = (18 + j / 3 * 21).to_string()
+    let row = (18 + j / 3 * 21 - if p.series.len() > 6 { 42 } else { 0 }).to_string()
     svg = svg + "<g class='legend' data-key='" + id + "' transform='translate(" + anchor + " " + row + ")' fill='" + color + "'><circle r='5'/><text x='12' y='5' font-weight='600'>" + label(s.name) + "</text></g>"
     let mut points: Array[String] = []
     let mut marks: Array[String] = []
@@ -291,11 +305,139 @@ fn render(p: Panel, index: Int) -> Result[String, String] {
 
 pub fn svg(title: String, panels: Array[Panel]) -> Result[String, String] {
   let chart = figure(title, panels)?
-  let h = (90 + 310 * panels.len()).to_string()
+  let extra = panels.iter().filter(fn(p: Panel) { p.series.len() > 6 }).count() * 42
+  let h = (90 + 310 * panels.len() + extra).to_string()
   let mut out = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 " + h + "' width='800' height='" + h + "' fill='#263548' font-family='system-ui,sans-serif' font-size='14'>"
   out = out + "<title>" + label(chart.title) + "</title><rect width='100%' height='100%' fill='#fffefa'/><text x='32' y='47' font-size='24' font-weight='700'>" + label(chart.title) + "</text>"
+  let mut offset = 0
   for (i, p) in panels.iter().enumerate() {
-    out = out + render(p, i)?
+    if p.series.len() > 6 { offset += 42 }
+    out = out + render(p, i, offset)?
+    offset += 310
   }
   Ok(out + "</svg>")
+}
+
+pub struct Style {
+  pub width_mm: F64,
+  pub height_mm: F64,
+  pub font: String,
+  pub pt: F64,
+  pub columns: Int,
+  pub palette: Array[String],
+  pub legend: String,
+  pub inward: Bool,
+  pub minor: Int,
+}
+
+pub fn okabe_ito() -> Array[String] {
+  ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#F0E442", "#000000"]
+}
+
+pub fn viridis() -> Array[String] {
+  ["#440154", "#482878", "#3E4989", "#31688E", "#26828E", "#1F9E89", "#35B779", "#6DCD59", "#B4DE2C", "#FDE725"]
+}
+
+pub fn mm(width: F64, height: F64, font: String, pt: F64, columns: Int) -> Style {
+  Style { width_mm: width, height_mm: height, font: font, pt: pt, columns: columns, palette: okabe_ito(), legend: "top-left", inward: true, minor: 1 }
+}
+
+pub fn inch(width: F64, height: F64, font: String, pt: F64, columns: Int) -> Style {
+  mm(width * 25.4, height * 25.4, font, pt, columns)
+}
+
+pub fn nature() -> Style {
+  mm(89.0, 65.0, "Arial", 7.0, 1)
+}
+
+pub fn nature_wide() -> Style {
+  mm(183.0, 78.0, "Arial", 7.0, 2)
+}
+
+pub fn layout(s: Style, palette: Array[String], legend: String, inward: Bool, minor: Int) -> Style {
+  Style { width_mm: s.width_mm, height_mm: s.height_mm, font: s.font, pt: s.pt, columns: s.columns, palette: palette, legend: legend, inward: inward, minor: minor }
+}
+
+pub struct Trace {
+  data: Series,
+  bounds: String,
+  lower: Array[F64],
+  upper: Array[F64],
+  right: Bool,
+  width: F64,
+  marker: String,
+  dash: String,
+}
+
+fn bounded(s: Series, bounds: String, lower: Array[F64], upper: Array[F64]) -> Trace {
+  let mark = if s.kind == "scatter" { "circle" } else { "none" }
+  Trace { data: s, bounds: bounds, lower: lower, upper: upper, right: false, width: 0.8, marker: mark, dash: "solid" }
+}
+
+pub fn trace(s: Series) -> Trace {
+  bounded(s, "none", [], [])
+}
+
+pub fn error_bars(s: Series, lower: Array[F64], upper: Array[F64]) -> Trace {
+  bounded(s, "error", lower, upper)
+}
+
+pub fn band(s: Series, lower: Array[F64], upper: Array[F64]) -> Trace {
+  bounded(s, "band", lower, upper)
+}
+
+pub fn stroke(t: Trace, width_pt: F64, marker: String, dash: String) -> Trace {
+  Trace { data: t.data, bounds: t.bounds, lower: t.lower, upper: t.upper, right: t.right, width: width_pt, marker: marker, dash: dash }
+}
+
+pub fn secondary(t: Trace) -> Trace {
+  Trace { data: t.data, bounds: t.bounds, lower: t.lower, upper: t.upper, right: true, width: t.width, marker: t.marker, dash: t.dash }
+}
+
+pub struct Field {
+  pub rows: Int,
+  pub columns: Int,
+  pub z: Array[F64],
+  pub heat: Bool,
+  pub levels: Array[F64],
+  pub colors: Array[String],
+  pub colorbar: Bool,
+}
+
+pub struct Axes {
+  pub x: Axis,
+  pub y: Axis,
+  pub right: Option[Axis],
+  pub log_x: Bool,
+  pub log_y: Bool,
+  pub traces: Array[Trace],
+  pub field: Option[Field],
+}
+
+pub fn axes(x: Axis, y: Axis, traces: Array[Trace]) -> Axes {
+  Axes { x: x, y: y, right: None, log_x: false, log_y: false, traces: traces, field: None }
+}
+
+pub struct Tile {
+  pub axes: Axes,
+  pub label: String,
+  pub inset: Option[Axes],
+}
+
+pub fn tile(a: Axes) -> Tile {
+  Tile { axes: a, label: "", inset: None }
+}
+
+struct Article {
+  title: String,
+  style: Style,
+  panels: Array[Tile],
+}
+
+pub fn publication(title: String, style: Style, panels: Array[Tile]) -> Result[String, String] {
+  Plot.paper(Json.encode(Article { title: title, style: style, panels: panels })?)
+}
+
+pub fn to_svg(figure_json: String) -> Result[String, String] {
+  Plot.to_svg(figure_json)
 }

@@ -1,0 +1,30 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='89mm' height='65mm' viewBox='0 0 252.283465 184.251969' font-family='Arial' fill='#202020'>
+<title>Ionic conductivity</title>
+<path class='page' d='M0.000 0.000H252.283V184.252H0.000Z' opacity='1' fill='#ffffff'/>
+<text transform='translate(126.142 10.15) rotate(0)' text-anchor='middle' font-size='7' font-weight='bold'>Ionic conductivity</text>
+<path class='band' d='M64.873 127.852L114.819 105.041L164.765 80.600L214.711 54.529L214.711 77.341L164.765 100.152L114.819 124.593L64.873 150.664Z' opacity='0.22' fill='#0072B2'/>
+<path class='line' d='M64.873 139.258L114.819 114.817L164.765 90.376L214.711 65.935' opacity='1' stroke='#0072B2' stroke-width='0.8' stroke-dasharray='4 2' fill='none'/>
+<path class='error' d='M64.873 142.517V129.482M63.193 129.482H66.553M63.193 142.517H66.553M114.819 122.964V113.188M113.139 113.188H116.499M113.139 122.964H116.499M164.765 98.523V88.747M163.085 88.747H166.445M163.085 98.523H166.445M214.711 65.935V56.159M213.031 56.159H216.391M213.031 65.935H216.391' opacity='1' stroke='#D55E00' stroke-width='0.6' stroke-dasharray='none' fill='none'/>
+<path class='marker' d='M63.193 135.999L64.873 134.319L66.553 135.999L64.873 137.679ZM113.139 118.076L114.819 116.396L116.499 118.076L114.819 119.756ZM163.085 93.635L164.765 91.955L166.445 93.635L164.765 95.315ZM213.031 61.047L214.711 59.367L216.391 61.047L214.711 62.727Z' opacity='1' fill='#D55E00'/>
+<path class='frame' d='M39.900 25.200H239.683V155.552H39.900Z' opacity='1' stroke='#202020' stroke-width='0.55' stroke-dasharray='none' fill='none'/>
+<text transform='translate(39.9 166.052) rotate(0)' text-anchor='middle' font-size='7' font-weight='normal'>0</text>
+<text transform='translate(89.846 166.052) rotate(0)' text-anchor='middle' font-size='7' font-weight='normal'>1</text>
+<text transform='translate(139.792 166.052) rotate(0)' text-anchor='middle' font-size='7' font-weight='normal'>2</text>
+<text transform='translate(189.738 166.052) rotate(0)' text-anchor='middle' font-size='7' font-weight='normal'>3</text>
+<text transform='translate(239.683 166.052) rotate(0)' text-anchor='middle' font-size='7' font-weight='normal'>4</text>
+<text transform='translate(139.792 177.952) rotate(0)' text-anchor='middle' font-size='7' font-weight='normal'>Time (s)</text>
+<path class='major' d='M39.900 155.552V152.402M89.846 155.552V152.402M139.792 155.552V152.402M189.738 155.552V152.402M239.683 155.552V152.402' opacity='1' stroke='#202020' stroke-width='0.5' stroke-dasharray='none' fill='none'/>
+<path class='minor' d='M64.873 155.552V153.872M114.819 155.552V153.872M164.765 155.552V153.872M214.711 155.552V153.872' opacity='1' stroke='#202020' stroke-width='0.35' stroke-dasharray='none' fill='none'/>
+<text transform='translate(34.3 157.862) rotate(0)' text-anchor='end' font-size='7' font-weight='normal'>0</text>
+<text transform='translate(34.3 125.274) rotate(0)' text-anchor='end' font-size='7' font-weight='normal'>2</text>
+<text transform='translate(34.3 92.686) rotate(0)' text-anchor='end' font-size='7' font-weight='normal'>4</text>
+<text transform='translate(34.3 60.098) rotate(0)' text-anchor='end' font-size='7' font-weight='normal'>6</text>
+<text transform='translate(34.3 27.51) rotate(0)' text-anchor='end' font-size='7' font-weight='normal'>8</text>
+<text transform='translate(8.4 90.376) rotate(-90)' text-anchor='middle' font-size='7' font-weight='normal'>σ<tspan baseline-shift='sub' font-size='70%'>ion</tspan> (S cm<tspan baseline-shift='super' font-size='70%'>-1</tspan>)</text>
+<path class='major' d='M39.900 155.552H43.050M39.900 122.964H43.050M39.900 90.376H43.050M39.900 57.788H43.050M39.900 25.200H43.050' opacity='1' stroke='#202020' stroke-width='0.5' stroke-dasharray='none' fill='none'/>
+<path class='minor' d='M39.900 139.258H41.580M39.900 106.670H41.580M39.900 74.082H41.580M39.900 41.494H41.580' opacity='1' stroke='#202020' stroke-width='0.35' stroke-dasharray='none' fill='none'/>
+<path class='legend' d='M44.100 35.000H57.400' opacity='1' stroke='#0072B2' stroke-width='0.8' stroke-dasharray='4 2' fill='none'/>
+<text transform='translate(61.6 37.24) rotate(0)' text-anchor='start' font-size='7' font-weight='normal'>Fit</text>
+<path class='legend' d='M49.490 44.100L51.100 42.490L52.710 44.100L51.100 45.710Z' opacity='1' fill='#D55E00'/>
+<text transform='translate(61.6 46.34) rotate(0)' text-anchor='start' font-size='7' font-weight='normal'>Li<tspan baseline-shift='super' font-size='70%'>+</tspan></text>
+</svg>

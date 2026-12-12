@@ -121,7 +121,7 @@ mod tests {
     fn sweep_releases_unrooted_cycles_and_their_payloads() {
         let values = [row(&[10]), row(&[20]), row(&[30]), row(&[40]), row(&[50])];
         let payloads = values.each_ref().map(|value| {
-            let Value::Array(array, _) = value else {
+            let Value::Array(crate::array::Buffer::Packed(array), _) = value else {
                 unreachable!()
             };
             Arc::downgrade(array)

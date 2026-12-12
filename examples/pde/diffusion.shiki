@@ -1,0 +1,12 @@
+import std.pde as pde
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let n = 201
+  let h = 1.0 / n.to_f64()
+  let d = pde.Dirichlet(0.0)
+  let op = pde.laplacian1d(n, h, [d, d])?
+  let u = (0..<n).map(fn(i: Int) { (3.141592653589793 * h * (i.to_f64() + 0.5)).sin() }).collect()
+  let end = pde.explicit_steps(op, u, 1.0, 0.4 * h * h, 5000)?
+  println(end[n / 2])
+  Ok(())
+}

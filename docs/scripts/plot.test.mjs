@@ -94,3 +94,41 @@ fn main() effects { Console } { println(chart().unwrap_or("")) }
     await browser.close()
   }
 })
+
+test('publication displays a physical page, styled uncertainty and math labels without parsing markup', async () => {
+  const wasm = await WebAssembly.compile(readFileSync('public/shiki.wasm'))
+  const source = readFileSync('../examples/plot/publication.shiki','utf8')
+  const result = await execute(wasm, {'main.shiki': source}, 'run')
+  assert.equal(result.code, 0, result.stderr)
+  const fig = JSON.parse(result.stdout)
+  assert.equal(fig.shiki_plot, 2)
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  try {
+    const page = await browser.newPage()
+    const renderer = readFileSync('../crates/shiki-cli/src/plot.mjs', 'utf8')
+    await page.addScriptTag({type:'module', content: renderer + '\nwindow.draw = s => renderPlot(document.body,readPlot(s)); window.check = readPlot'})
+    await page.evaluate(text=>window.draw(text),result.stdout)
+    const svg = page.getByRole('img',{name:'Ionic conductivity'})
+    const box = await svg.boundingBox()
+    assert.ok(Math.abs(box.width - 89*96/25.4) < 0.05)
+    assert.ok(Math.abs(box.height - 65*96/25.4) < 0.05)
+    assert.equal(await svg.getAttribute('font-family'), 'Arial')
+    assert.equal(await svg.locator('text').first().getAttribute('font-size'), '7')
+    assert.equal(await svg.locator('path.line').getAttribute('stroke-dasharray'), '4 2')
+    assert.equal(await svg.locator('path.error').count(), 1)
+    assert.equal(await svg.locator('path.band').count(), 1)
+    assert.deepEqual(await svg.locator('tspan[baseline-shift="super"]').allTextContents(), ['-1','+'])
+    assert.equal(await svg.locator('tspan[baseline-shift="sub"]').textContent(), 'ion')
+    const invalid = structuredClone(fig)
+    invalid.shapes[0].Path[2] = 'url(https://example.invalid/external)'
+    assert.equal(await page.evaluate(x=>window.check(JSON.stringify(x)),invalid),null)
+    fig.shapes[1].Text[2][0][0]='<script>throw 1</script>'
+    await page.evaluate(x=>window.draw(JSON.stringify(x)),fig)
+    assert.equal(await page.locator('svg script').count(),0)
+    assert.equal(await page.locator('svg').last().locator('text').first().textContent(),'<script>throw 1</script>')
+  } finally {
+    await browser.close()
+  }
+})

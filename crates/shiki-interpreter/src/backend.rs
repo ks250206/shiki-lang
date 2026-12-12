@@ -51,7 +51,12 @@ impl Checked<'_> {
         self.runtime
             .iter()
             .copied()
-            .filter(|&name| !matches!(name, "eis" | "inference" | "random" | "crypto" | "webform"))
+            .filter(|&name| {
+                !matches!(
+                    name,
+                    "discrete" | "cnn" | "eis" | "inference" | "random" | "crypto" | "webform"
+                )
+            })
             .collect()
     }
 
@@ -131,6 +136,7 @@ impl Checked<'_> {
         out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
         for (name, body) in [
             ("value", include_str!("value.rs")),
+            ("array", include_str!("array.rs")),
             ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
@@ -140,6 +146,7 @@ impl Checked<'_> {
             ("graph", include_str!("graph.rs")),
             ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),
+            ("queue", include_str!("queue.rs")),
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
         }
@@ -150,16 +157,31 @@ impl Checked<'_> {
             out.push_str("mod standard { mod common {\n");
             out.push_str(include_str!("standard/common.rs"));
             out.push_str("} use common::*;\n");
+            if self.runtime.contains("discrete") {
+                writeln!(
+                    out,
+                    "mod sparse {{\n{}\n}}\nmod evolution {{\n{}\n}}",
+                    include_str!("standard/sparse.rs"),
+                    include_str!("standard/evolution.rs")
+                )
+                .unwrap();
+            }
             for name in &self.runtime {
+                if *name == "cnn" {
+                    writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
+                }
                 let body = match *name {
+                    "cnn" => include_str!("standard/cnn.rs"),
                     "formats" => include_str!("standard/formats.rs"),
                     "calendar" => include_str!("standard/calendar.rs"),
                     "webform" => include_str!("standard/webform.rs"),
+                    "plot" => include_str!("standard/plot.rs"),
                     "binary" => include_str!("standard/binary.rs"),
                     "pattern" => include_str!("standard/pattern.rs"),
                     "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),
                     "safetensors" => include_str!("standard/safetensors.rs"),
+                    "discrete" => include_str!("standard/discrete.rs"),
                     "eis" => include_str!("standard/eis.rs"),
                     "inference" => include_str!("standard/inference.rs"),
                     "random" => include_str!("standard/random.rs"),
@@ -505,7 +527,7 @@ impl Lower<'_> {
                 if let Some(i) = index {
                     write!(
                         body,
-                        "let idx=({}).integer();let old={id}.at(idx,{:?})?.clone();",
+                        "let idx=({}).integer();let old={id}.at(idx,{:?})?;",
                         self.expr(i),
                         i.span
                     )
@@ -602,8 +624,16 @@ impl Lower<'_> {
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }
-                    "Map.new" => "V::Map(Default::default(),1)".into(),
-                    "Set.new" => "V::Set(Default::default())".into(),
+                    "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
+                    "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),
+                    "Deque.new"
+                    | "BinaryHeap.new"
+                    | "BinaryHeap.min"
+                    | "BinaryHeap.max"
+                    | "BinaryHeap.min_by_key"
+                    | "BinaryHeap.max_by_key" => {
+                        format!("queue::Queue::empty({id:?},&{args},{s:?})?.value()")
+                    }
                     _ if self.reference(id) => {
                         format!("call({id:?},{args},d+1)?")
                     }
@@ -646,7 +676,7 @@ impl Lower<'_> {
             }
             Array(items) => format!("V::array({},{s:?})?", self.args(items)),
             Index(a, i) => format!(
-                "({}).at(({}).integer(),{:?})?.clone()",
+                "({}).at(({}).integer(),{:?})?",
                 self.expr(a),
                 self.expr(i),
                 i.span

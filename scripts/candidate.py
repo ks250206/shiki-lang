@@ -42,11 +42,15 @@ SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "exa
            "examples/bounds.shiki", "examples/neutrality.shiki",
            "examples/typestate/main.shiki", "examples/typestate/device.shiki",
            "examples/iterators.shiki", "examples/ordered_data.shiki",
+           "examples/dijkstra.shiki", "examples/queues.shiki",
            "examples/fft/main.shiki", "examples/fft/signal.shiki",
            "examples/calibration/main.shiki", "examples/calibration/fit.shiki",
            "examples/autodiff/main.shiki", "examples/autodiff/train.shiki",
            "examples/tensor_grad.shiki",
            "examples/neural/main.shiki", "examples/neural/xor.shiki", "examples/neural/checkpoint.shiki",
+           "examples/pde/main.shiki", "examples/pde/diffusion.shiki", "examples/pde/poisson.shiki",
+           "examples/plot/publication.shiki", "examples/plot/grid.shiki",
+           "examples/cnn.shiki",
            "examples/numerics.shiki",
            "examples/classification.shiki",
            "examples/curvature.shiki",
@@ -174,6 +178,8 @@ def smoke(work, version, target):
     cli("check", "examples/account.shiki")
     cli("check", "examples/units.shiki")
     cli("check", "examples/cli-tool.shiki")
+    cli("check", "examples/dijkstra.shiki")
+    cli("check", "examples/queues.shiki")
     require(cli("run", "examples/current-ramp.shiki") == "2.00 µA/s\n6.00 µC\n", "incorrect current ramp")
     cli("check", "examples/tcp-chunks.shiki")
     cli("check", "examples/wit/main.shiki")
@@ -234,6 +240,9 @@ def smoke(work, version, target):
             "wrong tensor-grad output")
     require(cli("run", "examples/neural/main.shiki") == "Ok(1.30915 -> 0.00002)\n",
             "wrong neural output")
+    cli("check", "examples/pde/main.shiki")
+    cli("check", "examples/plot/publication.shiki")
+    require(cli("run", "examples/cnn.shiki") == "1\n", "incorrect CNN validation accuracy")
     require(cli("run", "examples/numerics.shiki") == "Ok(0.367879)\n",
             "wrong numerics output")
     require(cli("run", "examples/classification.shiki") == "Ok((1, 1))\n",

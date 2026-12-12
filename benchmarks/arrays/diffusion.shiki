@@ -1,0 +1,13 @@
+// Explicit heat equation with zero ends and a unit pulse at the center.
+fn main() effects { Console } {
+  let n = 201
+  let mut u = (0..<n).map(fn(i: Int) { if i == n / 2 { 1.0 } else { 0.0 } }).collect()
+  for _ in 0..<5000 {
+    let mut v = u
+    for i in 1..<(n - 1) {
+      v[i] = u[i] + 0.2 * (u[i - 1] - 2.0 * u[i] + u[i + 1])
+    }
+    u = v
+  }
+  println(u[n / 2])
+}

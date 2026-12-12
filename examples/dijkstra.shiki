@@ -1,0 +1,27 @@
+struct Visit { vertex: Int, distance: Int }
+
+fn distances(edges: Array[Array[(Int, Int)]], start: Int) -> Array[Int] {
+  let mut best = (0..<edges.len()).map(fn(i: Int) { -1 }).collect()
+  best[start] = 0
+  let mut pending: BinaryHeap[Visit] = BinaryHeap.min_by_key(fn(v: Visit) { v.distance })
+  pending = pending.push(Visit { vertex: start, distance: 0 })
+  while !pending.is_empty() {
+    let (here, rest) = pending.pop().unwrap()
+    pending = rest
+    if here.distance != best[here.vertex] { continue }
+    for (next, cost) in edges[here.vertex] {
+      assert cost >= 0
+      let candidate = here.distance + cost
+      if best[next] < 0 || candidate < best[next] {
+        best[next] = candidate
+        pending = pending.push(Visit { vertex: next, distance: candidate })
+      }
+    }
+  }
+  best
+}
+
+fn main() effects { Console } {
+  let edges = [[(1, 7), (2, 2)], [(3, 1)], [(1, 2), (3, 9)], [], []]
+  println(distances(edges, 0))
+}
