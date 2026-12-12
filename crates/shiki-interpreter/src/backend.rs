@@ -51,7 +51,7 @@ impl Checked<'_> {
         self.runtime
             .iter()
             .copied()
-            .filter(|&name| !matches!(name, "eis" | "inference" | "random" | "crypto"))
+            .filter(|&name| !matches!(name, "eis" | "inference" | "random" | "crypto" | "webform"))
             .collect()
     }
 
@@ -154,6 +154,7 @@ impl Checked<'_> {
                 let body = match *name {
                     "formats" => include_str!("standard/formats.rs"),
                     "calendar" => include_str!("standard/calendar.rs"),
+                    "webform" => include_str!("standard/webform.rs"),
                     "binary" => include_str!("standard/binary.rs"),
                     "pattern" => include_str!("standard/pattern.rs"),
                     "exact" => include_str!("standard/exact.rs"),

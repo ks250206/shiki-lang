@@ -3,12 +3,16 @@ import { execFileSync } from 'node:child_process'
 import edition from '../../specification/edition-2026.json' with {type:'json'}
 
 const descriptions = {
+  url: ['web-apps', 'UTF-8 のパーセント符号化と、キーの重複や順序を保つクエリ文字列の解析・組み立て。'],
+  html: ['web-apps', 'HTML の特殊文字のエスケープと、テキストを挿入するテンプレート。'],
+  session: ['web-apps', '有効期限と HMAC-SHA256 署名の付いた Cookie の値を発行・検証します。'],
   http: ['http-server', 'HTTP の要求・応答、JSON、バイナリ本文、ルーティングとミドルウェアを純粋な関数で扱います。'],
   web: ['http-server', 'HTTP/1.1 と HTTP/2 のクライアント、継続的な待受と同期・非同期ハンドラーによる応答。実行には CLI と通信許可が必要です。web.http3 は http3 機能を有効にした試作版で使えます。'],
   ai: ['gpu-inference', '語彙を使った分割、多頭注意、位置埋め込み、量子化モデルと top-k によるテキスト生成。'],
   bytes: ['standard', 'UTF-8・16 進数・Base64 とバイト列の変換、Latin-1・Windows-1252・Shift_JIS の復号。各バイトは 0〜255 の Int です。'],
   columnar: ['data-science', 'Arrow と Parquet の読み書き。CLI で Python と PyArrow を起動する許可が必要です。'],
   crypto: ['crypto', 'HMAC、HKDF、AES-256-GCM、Ed25519、パスワードのハッシュと照合。CLI のインタプリタで使います。'],
+  eventstore: ['eventstore', 'SQLite に版付きのイベントとスナップショットを保存し、射影を構築します。キーごとの文書も扱えます。'],
   data: ['data-science', 'CSV の列推定、欠損値を含む列と表の作成、選択、結合、グループ集計と JSON 変換。'],
   eis: ['eis', '単位付きのインピーダンス、Nyquist・Bode データと等価回路の推定。残差や標準誤差も取得できます。'],
   env: ['standard', '環境変数の読み取りと許可された変数の一覧。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],

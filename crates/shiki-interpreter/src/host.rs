@@ -3,6 +3,7 @@ use crate::{codec::Shape, value::Value};
 mod ai;
 mod c;
 mod database;
+mod eventstore;
 mod files;
 mod gc;
 mod network;
@@ -72,6 +73,7 @@ pub struct Policy {
     timeout_ms: Bound<10_000, 600_000>,
     receive_limit: Bound<LIMIT, 524_288>,
     sqlite: bool,
+    event_store: Option<PathBuf>,
     database: Option<database::Database>,
     c_abs: bool,
     c_functions: std::collections::BTreeMap<String, c::Grant>,
@@ -215,6 +217,9 @@ impl Policy {
         for grant in policy.wit_modules.values_mut() {
             grant.resolve(base);
         }
+        if let Some(path) = &mut policy.event_store {
+            *path = std::path::absolute(base.join(&*path)).map_err(|e| e.to_string())?;
+        }
         if let Some(db) = &mut policy.database {
             db.resolve(base).map_err(|e| e.to_string())?;
         }
@@ -304,6 +309,7 @@ impl Policy {
                 return self.web_call(ctrl, name, a);
             }
             _ if name.starts_with("Serial.") => return self.serial_op(ctrl, name, a),
+            _ if name.starts_with("EventStore.") => return self.events(ctrl, name, a),
             _ if name.starts_with("Gc.") => return gc::call(name, a),
             _ if name.starts_with("WebSocket.") && name != "WebSocket.exchange" => {
                 return self.websocket_op(ctrl, name, a);

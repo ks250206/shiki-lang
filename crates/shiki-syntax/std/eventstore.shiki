@@ -1,0 +1,80 @@
+module std.eventstore
+
+pub struct Entry[T] {
+  pub position: Int,
+  pub stream: String,
+  pub version: Int,
+  pub event: T,
+}
+
+pub struct Snapshot[T] {
+  pub version: Int,
+  pub state: T,
+}
+
+pub async fn append[T](stream: String, expected: Int, event: T, encode: fn(T) -> Result[String, String]) -> Result[Entry[T], String] effects { Async, Database } {
+  let body = encode(event)?
+  let (version, position) = (await EventStore.append(stream, expected, body))?
+  Ok(Entry { position: position, stream: stream, version: version, event: event })
+}
+
+fn page[T](rows: Array[(Int, String, Int, String)], decode: fn(String) -> Result[T, String]) -> Result[Array[Entry[T]], String] {
+  let mut entries: Array[Entry[T]] = []
+  for row in rows {
+    let value = decode(row.3)?
+    entries = entries.push(Entry { position: row.0, stream: row.1, version: row.2, event: value })
+  }
+  Ok(entries)
+}
+
+pub async fn read[T](stream: String, after_version: Int, limit: Int, decode: fn(String) -> Result[T, String]) -> Result[Array[Entry[T]], String] effects { Async, Database } {
+  let rows = (await EventStore.read(stream, after_version, limit))?
+  page(rows, decode)
+}
+
+pub async fn subscribe[T](after_position: Int, limit: Int, decode: fn(String) -> Result[T, String]) -> Result[Array[Entry[T]], String] effects { Async, Database } {
+  let rows = (await EventStore.subscribe(after_position, limit))?
+  page(rows, decode)
+}
+
+pub fn project[S, T](initial: S, entries: Array[Entry[T]], apply: fn(S, T) -> S) -> S {
+  let mut state = initial
+  for item in entries {
+    state = apply(state, item.event)
+  }
+  state
+}
+
+pub async fn save[T](stream: String, version: Int, state: T, encode: fn(T) -> Result[String, String]) -> Result[Unit, String] effects { Async, Database } {
+  let body = encode(state)?
+  await EventStore.save(stream, version, body)
+}
+
+pub async fn load[T](stream: String, decode: fn(String) -> Result[T, String]) -> Result[Option[Snapshot[T]], String] effects { Async, Database } {
+  let row = (await EventStore.load(stream))?
+  match row {
+    Some(pair) => Ok(Some(Snapshot { version: pair.0, state: decode(pair.1)? })),
+    None => Ok(None),
+  }
+}
+
+pub async fn put[T](collection: String, key: String, value: T, encode: fn(T) -> Result[String, String]) -> Result[Unit, String] effects { Async, Database } {
+  let body = encode(value)?
+  await EventStore.put(collection, key, body)
+}
+
+pub async fn get[T](collection: String, key: String, decode: fn(String) -> Result[T, String]) -> Result[Option[T], String] effects { Async, Database } {
+  let row = (await EventStore.get(collection, key))?
+  match row {
+    Some(body) => Ok(Some(decode(body)?)),
+    None => Ok(None),
+  }
+}
+
+pub async fn keys(collection: String, after: String, limit: Int) -> Result[Array[String], String] effects { Async, Database } {
+  await EventStore.keys(collection, after, limit)
+}
+
+pub async fn remove(collection: String, key: String) -> Result[Bool, String] effects { Async, Database } {
+  await EventStore.remove(collection, key)
+}

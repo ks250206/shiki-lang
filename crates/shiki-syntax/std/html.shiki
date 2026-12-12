@@ -1,0 +1,18 @@
+module std.html
+
+pub fn escape(text: String) -> String {
+  text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+pub fn render(template: String, values: Array[String]) -> Result[String, String] {
+  if template.byte_len() > 65536 || values.len() > 256 { return Err("template too large") }
+  let parts = template.split("{}")
+  if parts.len() != values.len() + 1 { return Err("template argument count") }
+  let mut result = parts[0]
+  for i in 0..<values.len() {
+    if values[i].byte_len() > 131072 { return Err("template argument too large") }
+    result = result + escape(values[i]) + parts[i + 1]
+    if result.byte_len() > 524288 { return Err("template output too large") }
+  }
+  Ok(result)
+}

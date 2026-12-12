@@ -159,3 +159,76 @@ pub fn route_params(method: String, pattern: String, handle: fn(Request, Array[(
     }
   }
 }
+
+pub fn html(status: Int, value: String) -> Result[Response, String] {
+  let body = bytes.utf8(value)?
+  Ok(Response { status: status, headers: [("content-type", "text/html; charset=utf-8")], body: body })
+}
+
+pub fn redirect(status: Int, location: String) -> Result[Response, String] {
+  if ![301, 302, 303, 307, 308].contains(status) { return Err("invalid redirect status") }
+  if !location.starts_with("/") || location.starts_with("//") || location.contains("\\") || location.byte_len() > 8192 {
+    return Err("expected local redirect")
+  }
+  for c in bytes.utf8(location)? {
+    if c <= 32 || c >= 127 { return Err("invalid redirect target") }
+  }
+  Ok(with_header(empty(status), "location", location))
+}
+
+fn content_type(req: Request) -> Result[String, String] {
+  let headers = header_values(req.headers, "content-type")
+  if headers.len() != 1 { return Err("expected one Content-Type") }
+  Ok(headers[0])
+}
+
+pub fn json_body(req: Request) -> Result[String, String] {
+  let kind = ascii_lower(content_type(req)?.split(";")[0].trim())
+  if kind != "application/json" && !(kind.starts_with("application/") && kind.ends_with("+json")) {
+    return Err("expected a JSON content type")
+  }
+  bytes.from_utf8(req.body)
+}
+
+pub fn decode_json[T](req: Request, decode: fn(String) -> Result[T, String]) -> Result[T, String] {
+  decode(json_body(req)?)
+}
+
+pub struct Part {
+  pub name: String,
+  pub filename: String,
+  pub content_type: String,
+  pub data: Array[Int],
+}
+
+pub fn form(req: Request, limit: Int) -> Result[Array[Part], String] {
+  let parts = WebFormat.form(content_type(req)?, req.body, limit)?
+  let mut out: Array[Part] = []
+  for p in parts {
+    out = out.push(Part { name: p.0, filename: p.1, content_type: p.2, data: p.3 })
+  }
+  Ok(out)
+}
+
+pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
+  let mut out: Array[(String, String)] = []
+  let mut size = 0
+  for field in header_values(req.headers, "cookie") {
+    size += field.byte_len()
+    if size > 8192 { return Err("cookie headers too large") }
+    for part in field.split(";") {
+      let fields = part.trim().split("=")
+      if fields.len() < 2 || out.len() >= 128 { return Err("invalid cookie header") }
+      let value = fields.iter().skip(1).collect().join("=")
+      let _ = WebFormat.cookie(fields[0], value)?
+      out = out.push((fields[0], value))
+    }
+  }
+  Ok(out)
+}
+
+pub fn set_cookie(response: Response, name: String, value: String, max_age: Int) -> Result[Response, String] {
+  if max_age < 0 { return Err("invalid cookie lifetime") }
+  let pair = WebFormat.cookie(name, value)?
+  Ok(with_header(response, "set-cookie", pair + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=" + max_age.to_string()))
+}

@@ -681,3 +681,101 @@ fn main() { assert exercise().unwrap_or(false) }
 "#;
     assert_eq!(run(source, &Policy::default()), "");
 }
+
+#[test]
+fn bounded_form_decoding_preserves_multipart_bytes_and_repeated_fields() {
+    run(
+        r#"import std.http
+import std.url
+import std.bytes
+fn post(kind: String, data: Array[Int]) -> http.Request {
+  http.Request { method: "POST", path: "/", headers: [("Content-Type", kind)], body: data }
+}
+fn test() -> Result[Bool, String] {
+  let fields = [("name","式 x"),("name","a+b=")]
+  assert url.build_query(fields)? == "name=%E5%BC%8F%20x&name=a%2Bb%3D"
+  assert url.parse_query(url.build_query(fields)?)? == fields
+  assert url.decode("+")? == "+"
+  assert url.decode("%FF").is_err() && url.decode("%0").is_err() && url.parse_query("v=%xz").is_err()
+  let form = post("application/x-www-form-urlencoded; charset=utf-8", bytes.utf8("name=a+b&name=%2B")?)
+  assert http.form(form, 2).is_err()
+  let parts = http.form(form, 256)?
+  assert parts.len() == 2 && bytes.from_utf8(parts[0].data)? == "a b" && parts[1].data == [43]
+  let big = post("application/x-www-form-urlencoded", bytes.utf8("a".repeat(65536))?)
+  assert http.form(big, 65535).is_err()
+  let head = "--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b.png\"\r\nContent-Type: image/png\r\n\r\n"
+  let body = bytes.utf8(head)?.concat([0, 255, 128]).concat(bytes.utf8("\r\n--part--\r\n")?)
+  let kind = "multipart/form-data; boundary=\"part\""
+  let file = http.form(post(kind, body), body.len())?[0]
+  assert file.filename == "a;b.png" && file.data == [0,255,128] && file.content_type == "image/png"
+  assert http.form(post(kind, bytes.utf8(head)?), 4096).is_err()
+  assert http.form(post("multipart/form-data", body), 4096).is_err()
+  Ok(true)
+}
+fn main() { assert test() == Ok(true) }"#,
+        &Policy::default(),
+    );
+}
+
+#[test]
+fn escape_html_and_validate_typed_bodies_and_signed_cookie_lifetime() {
+    run(
+        r#"import std.http
+import std.html
+import std.session
+import std.bytes
+struct Note { title: String }
+fn note(text: String) -> Result[Note, String] { Json.decode(text) }
+fn test() -> Result[Bool, String] {
+  let title = html.render("<h1>{}</h1>", ["<b>'\"&</b>"])?
+  assert title == "<h1>&lt;b&gt;&#39;&quot;&amp;&lt;/b&gt;</h1>"
+  assert html.render("{}", []).is_err()
+  assert http.html(200, title)?.headers[0].1 == "text/html; charset=utf-8"
+  assert http.redirect(303, "/notes")?.status == 303 && http.redirect(303, "//other").is_err()
+  let req = http.Request { method:"POST",path:"/",headers:[("content-type","application/json; charset=utf-8")],body:bytes.utf8("{\"title\":\"ok\"}")? }
+  assert http.decode_json(req, note)?.title == "ok"
+  assert http.decode_json(http.request("GET","/"), note).is_err()
+  let key = (0..<32).collect()
+  let signed = session.sign(key, "abc", 120)?
+  let reply = http.set_cookie(http.empty(204), "sid", signed, 20)?
+  assert reply.headers[0].1.contains("Secure; HttpOnly; SameSite=Lax")
+  let req2 = http.Request { method:"GET",path:"/",headers:[("Cookie","a=123; sid=" + signed)],body:[] }
+  assert session.verify(key,http.cookies(req2)?[1].1,119)? == "abc"
+  assert session.verify(key,signed,120).is_err()
+  assert session.verify(key,signed.replace(".120.",".121."),119).is_err()
+  assert http.set_cookie(reply, "sid", "a;b", 5).is_err()
+  Ok(true)
+}
+fn main() { assert test() == Ok(true) }"#,
+        &Policy::default(),
+    );
+}
+
+#[test]
+fn static_assets_obey_read_root_and_reject_parent_segments() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("style.css"), b"p{}").unwrap();
+    fs::write(root.path().join("large.png"), vec![0; 65537]).unwrap();
+    let config = root.path().join("policy.json");
+    fs::write(&config, json!({"read_root":"."}).to_string()).unwrap();
+    let policy = Policy::load(config.to_str().unwrap()).unwrap();
+    let source = r#"import std.http
+import std.web
+async fn main() effects { Async, FileSystem, Console } {
+  for name in ["/../x", "/%2e%2e/x", "/%2Fstyle.css", "/%ff"] {
+    assert (await web.static_file(http.request("GET", name))).is_err()
+  }
+  let big = await web.static_file(http.request("GET", "/large.png"))
+  if let Ok(large) = big { println(large.status) }
+  let reply = await web.static_file(http.request("GET", "/style.css?v=1"))
+  match reply {
+    Ok(r) => { println(r.headers[0].1); println(r.body) },
+    Err(reason) => println("denied"),
+  }
+}"#;
+    assert_eq!(
+        run(source, &policy),
+        "413\ntext/css; charset=utf-8\n[112, 123, 125]\n"
+    );
+    assert_eq!(run(source, &Policy::default()), "denied\n");
+}

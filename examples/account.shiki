@@ -1,0 +1,53 @@
+import std.eventstore
+
+enum Event { Deposited(Int), Withdrawn(Int) }
+enum Command { Deposit(Int), Withdraw(Int) }
+
+fn decide(balance: Int, command: Command) -> Result[Event, String] {
+  match command {
+    Deposit(n) => if n > 0 { Ok(Deposited(n)) } else { Err("invalid deposit") },
+    Withdraw(n) => if n > 0 && n <= balance { Ok(Withdrawn(n)) } else { Err("invalid withdrawal") },
+  }
+}
+
+fn apply(balance: Int, event: Event) -> Int {
+  match event {
+    Deposited(n) => balance + n,
+    Withdrawn(n) => balance - n,
+  }
+}
+
+fn encode(event: Event) -> Result[String, String] { Json.encode(event) }
+fn decode(body: String) -> Result[Event, String] { Json.decode(body) }
+fn save_balance(balance: Int) -> Result[String, String] { Json.encode(balance) }
+fn read_balance(body: String) -> Result[Int, String] { Json.decode(body) }
+
+async fn account() -> Result[Int, String] effects { Async, Database } {
+  let saved = (await eventstore.load("account", read_balance))?
+  let mut version = saved.map(fn(s: eventstore.Snapshot[Int]) { s.version }).unwrap_or(0)
+  let mut balance = saved.map(fn(s: eventstore.Snapshot[Int]) { s.state }).unwrap_or(0)
+  loop {
+    let entries = (await eventstore.read("account", version, 64, decode))?
+    if entries.is_empty() { break }
+    balance = eventstore.project(balance, entries, apply)
+    version = entries.last().unwrap().version
+  }
+  if version == 0 {
+    let deposit = decide(balance, Deposit(100))?
+    let first = (await eventstore.append("account", version, deposit, encode))?
+    version = first.version
+    balance = apply(balance, first.event)
+  }
+  if version == 1 {
+    let debit = decide(balance, Withdraw(30))?
+    let second = (await eventstore.append("account", version, debit, encode))?
+    version = second.version
+    balance = apply(balance, second.event)
+  }
+  (await eventstore.save("account", version, balance, save_balance))?
+  Ok(balance)
+}
+
+async fn main() effects { Async, Database, Console } {
+  println(await account())
+}

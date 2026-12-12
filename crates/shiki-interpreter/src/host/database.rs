@@ -151,7 +151,7 @@ impl Database {
     }
 }
 
-fn interruptible(db: &mut Connection, control: &Control) -> Result<()> {
+pub(super) fn interruptible(db: &mut Connection, control: &Control) -> Result<()> {
     // SQLite does not call the VM progress hook while waiting for a lock.
     let busy = control.clone();
     db.busy_handler(Some(move |_| {

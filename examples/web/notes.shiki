@@ -1,0 +1,71 @@
+import std.eventstore
+import std.html
+import std.http
+import std.web
+
+struct Note { title: String, score: F64 }
+
+fn encode(note: Note) -> Result[String, String] { Json.encode(note) }
+fn decode(text: String) -> Result[Note, String] { Json.decode(text) }
+
+async fn listing() -> Result[http.Response, String] effects { Async, Database } {
+  let keys = (await eventstore.keys("notes", "", 50))?
+  let mut size = 9
+  let mut rows: Array[String] = []
+  for key in keys {
+    let note = (await eventstore.get("notes", key, decode))?
+    if let Some(value) = note {
+      let row = html.render("<li>{} · {} · {}</li>", [key, value.title, value.score.to_string()])?
+      size += row.byte_len()
+      if size > 65536 {
+        return Ok(http.empty(413))
+      }
+      rows = rows.push(row)
+    }
+  }
+  http.html(200, "<ul>" + rows.join("") + "</ul>")
+}
+
+async fn route(req: http.Request) -> Result[http.Response, String] effects { Async, Database } {
+  if req.method == "GET" && req.path == "/notes" {
+    return await listing()
+  }
+  let fields = http.path_params("/notes/{id}", req)?.ok_or("unknown path")?
+  let id = fields[0].1
+  if req.method == "DELETE" {
+    let deleted = (await eventstore.remove("notes", id))?
+    return Ok(http.empty(if deleted { 204 } else { 404 }))
+  }
+  let previous = (await eventstore.get("notes", id, decode))?
+  if req.method == "GET" {
+    if let Some(note) = previous {
+      return http.json(200, encode(note)?)
+    }
+    return Ok(http.empty(404))
+  }
+  if req.method != "PUT" && req.method != "POST" {
+    return Ok(http.empty(405))
+  }
+  if req.method == "POST" && previous.is_some() {
+    return Ok(http.empty(409))
+  }
+  if req.method == "PUT" && previous.is_none() {
+    return Ok(http.empty(404))
+  }
+  let value = http.decode_json(req, decode)?
+  (await eventstore.put("notes", id, value, encode))?
+  Ok(http.empty(if req.method == "POST" { 201 } else { 204 }))
+}
+
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Database } {
+  let result = await route(req)
+  Ok(result.unwrap_or(http.empty(400)))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Database, Network } {
+  let server = (await Http.listen("127.0.0.1:18081"))?
+  defer {
+    let _ = await Http.close(server)
+  }
+  await web.serve_async(server, handle, 0)
+}
