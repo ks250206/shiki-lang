@@ -2,6 +2,7 @@
 //! the same pure implementations and value/error conversions.
 mod binary;
 mod calendar;
+mod cnn;
 mod common;
 #[cfg(not(target_family = "wasm"))]
 mod crypto;
@@ -11,6 +12,7 @@ mod evolution;
 mod exact;
 mod formats;
 mod inference;
+mod onnx;
 mod pattern;
 pub(crate) mod plot;
 mod random;
@@ -60,6 +62,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         {
             "inference"
         }
+        "Cnn" => "cnn",
         "Eis" if matches!(member, "impedance" | "fit") => "eis",
         "WebFormat" => "webform",
         "Calendar" => "calendar",
@@ -127,6 +130,44 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             floats(),
         ),
         "Plot.paper" | "Plot.to_svg" => (vec![Str], Str),
+        "Cnn.softmax_fit" => (
+            vec![Int, Array(Box::new(floats())), bytes(), Int, F64, Int],
+            floats(),
+        ),
+        "Cnn.batch" => (vec![Int, bytes(), floats()], Ty::Unit),
+        "Cnn.initialize" => (vec![Int, bytes(), bytes(), Int], floats()),
+        "Cnn.validate" => (vec![Int, bytes(), bytes(), floats()], Ty::Unit),
+        "Cnn.forward" => (
+            vec![Int, bytes(), bytes(), floats(), floats()],
+            Ty::Named(TUPLE.into(), vec![bytes(), floats()]),
+        ),
+        "Cnn.backward" => (
+            vec![Int, bytes(), bytes(), floats(), floats(), bytes()],
+            Ty::Named(TUPLE.into(), vec![F64, floats(), floats()]),
+        ),
+        "Cnn.train" => (
+            vec![
+                Int,
+                bytes(),
+                bytes(),
+                floats(),
+                floats(),
+                bytes(),
+                floats(),
+                bytes(),
+                bytes(),
+                F64,
+            ],
+            Ty::Named(TUPLE.into(), vec![floats(), floats(), floats()]),
+        ),
+        "Cnn.cross_entropy" => (
+            vec![Int, bytes(), floats(), bytes()],
+            Ty::Named(TUPLE.into(), vec![F64, floats()]),
+        ),
+        "Cnn.onnx" => (
+            vec![Int, bytes()],
+            Ty::Named(TUPLE.into(), vec![bytes(), bytes(), floats(), Int]),
+        ),
         "Eis.impedance" => (
             vec![bytes(), floats(), F64],
             Ty::Named(TUPLE.into(), vec![F64, F64]),
@@ -206,6 +247,8 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Calendar.parse" => (vec![Str], Int),
         "Calendar.format" | "Calendar.format_millis" => (vec![Int, Str], Str),
         "Calendar.resolve" => (vec![Str, Str], Ty::Array(Box::new(Int))),
+        "Safetensors.save_cnn" => (vec![Str, floats()], bytes()),
+        "Safetensors.load_cnn" => (vec![bytes()], Ty::Named(TUPLE.into(), vec![Str, floats()])),
         "Safetensors.load" => (
             vec![bytes(), Str],
             Ty::Named(TUPLE.into(), vec![Str, bytes(), Array(Box::new(F64))]),
@@ -243,6 +286,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         )),
         "random" => random::call(name, args, span),
         "discrete" => discrete::call(name, args, span),
+        "cnn" => cnn::call(name, args, span),
         "eis" => eis::call(name, args, span),
         "inference" => inference::call(name, args, span),
         "webform" => webform::call(name, args, span),

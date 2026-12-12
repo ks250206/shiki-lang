@@ -47,6 +47,7 @@ SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "exa
            "examples/autodiff/main.shiki", "examples/autodiff/train.shiki",
            "examples/tensor_grad.shiki",
            "examples/neural/main.shiki", "examples/neural/xor.shiki", "examples/neural/checkpoint.shiki",
+           "examples/cnn.shiki",
            "examples/numerics.shiki",
            "examples/classification.shiki",
            "examples/curvature.shiki",
@@ -234,6 +235,7 @@ def smoke(work, version, target):
             "wrong tensor-grad output")
     require(cli("run", "examples/neural/main.shiki") == "Ok(1.30915 -> 0.00002)\n",
             "wrong neural output")
+    require(cli("run", "examples/cnn.shiki") == "1\n", "incorrect CNN validation accuracy")
     require(cli("run", "examples/numerics.shiki") == "Ok(0.367879)\n",
             "wrong numerics output")
     require(cli("run", "examples/classification.shiki") == "Ok((1, 1))\n",

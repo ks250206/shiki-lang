@@ -44,7 +44,8 @@ struct Tensor {
     data_offsets: [usize; 2],
 }
 
-fn load(input: &[u8], wanted: &str) -> Data<V> {
+fn load(input: &[u8], wanted: &str, cnn: bool) -> Data<V> {
+    let mut architecture = None;
     let prefix = input.get(..8).ok_or("truncated Safetensors prefix")?;
     let len = u64::from_le_bytes(prefix.try_into().unwrap());
     if !(2..=65_536).contains(&len) || input.len() < 8 + len as usize {
@@ -62,8 +63,9 @@ fn load(input: &[u8], wanted: &str) -> Data<V> {
     let mut tensors = Vec::new();
     for (name, entry) in fields {
         if name == "__metadata__" {
-            serde_json::from_str::<Unique<String>>(entry.get())
+            let Unique(mut metadata) = serde_json::from_str::<Unique<String>>(entry.get())
                 .map_err(|_| "invalid Safetensors metadata")?;
+            architecture = metadata.remove("shiki.cnn");
             continue;
         }
         if !entry.get().starts_with('{') {
@@ -72,6 +74,9 @@ fn load(input: &[u8], wanted: &str) -> Data<V> {
         let tensor =
             serde_json::from_str::<Tensor>(entry.get()).map_err(|_| "invalid tensor descriptor")?;
         tensors.push((name, tensor));
+    }
+    if cnn && tensors.len() != 1 {
+        return Err("expected one CNN parameter tensor".into());
     }
     tensors.sort_unstable_by_key(|(_, t)| t.data_offsets);
     let mut cursor = 0;
@@ -120,8 +125,16 @@ fn load(input: &[u8], wanted: &str) -> Data<V> {
         return Err("unreferenced Safetensors data".into());
     }
     let (tensor, values) = found.ok_or("tensor name not found")?;
-    let shape = tensor.shape.into_iter().map(|d| int(d as i64)).collect();
     let array = |v| V::array(v, Span::default()).map_err(|e| e.message);
+    if cnn {
+        if tensor.shape != [values.len()] || tensor.dtype != "F64" {
+            return Err("expected a flat F64 parameter tensor".into());
+        }
+        let spec = architecture.ok_or("missing shiki.cnn metadata")?;
+        return V::variant(TUPLE, vec![string(spec), array(values)?], Span::default())
+            .map_err(|e| e.message);
+    }
+    let shape = tensor.shape.into_iter().map(|d| int(d as i64)).collect();
     V::variant(
         TUPLE,
         vec![string(tensor.dtype), array(shape)?, array(values)?],
@@ -130,6 +143,44 @@ fn load(input: &[u8], wanted: &str) -> Data<V> {
     .map_err(|e| e.message)
 }
 
-pub(crate) fn call(_: &str, args: &[V], span: Span) -> Fallible<V> {
-    result(bytes(&args[0]).and_then(|v| load(&v, text(&args[1]))), span)
+fn save_cnn(architecture: &str, values: &V) -> Data<V> {
+    let V::Array(values, _) = values else {
+        unreachable!("checked weights")
+    };
+    if values.len() > 65_536 || architecture.len() > 65_536 {
+        return Err("CNN checkpoint too large".into());
+    }
+    let n = values.len();
+    let mut header = serde_json::json!({
+        "__metadata__":{"shiki.cnn":architecture},
+        "parameters":{"dtype":"F64","shape":[n],"data_offsets":[0,n*8]},
+    })
+    .to_string();
+    while !header.len().is_multiple_of(8) {
+        header.push(' ');
+    }
+    if header.len() > 65_536 || 8 + header.len() + n * 8 > super::BYTE_LIMIT {
+        return Err("CNN checkpoint exceeds Safetensors limit".into());
+    }
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend(header.as_bytes());
+    for v in values.iter() {
+        let V::Lit(L::Float(x)) = v else {
+            return Err("expected untracked model weights".into());
+        };
+        if !x.is_finite() {
+            return Err("non-finite weight".into());
+        }
+        data.extend(x.to_le_bytes());
+    }
+    super::array(data)
+}
+
+pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+    let value = match name {
+        "Safetensors.save_cnn" => save_cnn(text(&args[0]), &args[1]),
+        "Safetensors.load_cnn" => bytes(&args[0]).and_then(|v| load(&v, "parameters", true)),
+        _ => bytes(&args[0]).and_then(|v| load(&v, text(&args[1]), false)),
+    };
+    result(value, span)
 }

@@ -45,6 +45,37 @@ PNG は全画素の一致、不可逆圧縮の JPEG は寸法を確認してい�
 - `convolve` は 3 行 3 列のカーネルを縦横に反転して適用し、画像の外側を 0 とします。結果は四捨五入して 0〜255 に制限します。例の中央だけが 1 のカーネルは元の色を保ちます。
 - `normalized` は**高さ、幅**を検査してから、値を 255 で割ります。テンソルは高さ、幅、チャンネルの順です。[学習](../neural/) に渡す前の処理に使います。
 
+## 1 チャンネルに変換して訓練用の画像を増やす
+
+`gray1` は 1 画素 1 個の整数を持つ `GrayImage` を返します。`nchw` と `nhwc` に同じ大きさの RGB 画像を渡すと、各値を 255 で割ったバッチを作れます。第 2 引数が `true` なら 1 チャンネルの白黒、`false` なら 3 チャンネルの RGB です。末尾の引数はバッチ全体の要素数の上限で、1〜1,048,576 の範囲で指定します。
+
+```shiki
+import std.image as img
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let source = img.rgb(2, 1, [255, 0, 0, 0, 255, 0])?
+  println(img.gray1(source)?.pixels)
+  let images = [source, img.flip_horizontal(source)?]
+  let batch = img.nchw(images, true, 4)?
+  println(batch.shape)
+  assert batch.values[0] == 54.0 / 255.0
+  let rgb = img.nhwc(images, false, 12)?
+  println(rgb.shape)
+  assert img.to_nhwc(img.to_nchw(rgb, 12)?)? == rgb
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[54, 182]
+[2, 1, 1, 2]
+[2, 1, 2, 3]
+```
+
+NCHW は枚数・チャンネル数・高さ・幅、NHWC は枚数・高さ・幅・チャンネル数の順です。`nchw` と `to_nchw` の結果はそのまま [畳み込みモデル](../neural/) に渡せる `nn.Batch` です。
+
+`flip_horizontal` は左右、`flip_vertical` は上下に反転します。`rotate90` は時計回りに 90 度回転し、幅と高さが入れ替わります。`crop` で一部を切り抜いたら、必要に応じて `resize` で寸法をそろえます。画像を拡張するのは訓練用だけにし、数字の 6 と 9 のように変換で正解が変わる場合に注意します。
+
 ## ファイルを読む
 
 CLI では入力を `photos` に置き、書き込み先を分けます。

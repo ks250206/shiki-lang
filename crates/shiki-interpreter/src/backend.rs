@@ -51,7 +51,7 @@ impl Checked<'_> {
         self.runtime
             .iter()
             .copied()
-            .filter(|&name| !matches!(name, "discrete" | "eis" | "inference" | "random" | "crypto"))
+            .filter(|&name| !matches!(name, "discrete" | "cnn" | "eis" | "inference" | "random" | "crypto" | "webform"))
             .collect()
     }
 
@@ -160,7 +160,11 @@ impl Checked<'_> {
                 .unwrap();
             }
             for name in &self.runtime {
+                if *name == "cnn" {
+                    writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
+                }
                 let body = match *name {
+                    "cnn" => include_str!("standard/cnn.rs"),
                     "formats" => include_str!("standard/formats.rs"),
                     "calendar" => include_str!("standard/calendar.rs"),
                     "webform" => include_str!("standard/webform.rs"),

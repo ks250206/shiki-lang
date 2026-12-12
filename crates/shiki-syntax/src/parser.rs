@@ -2151,6 +2151,7 @@ impl<'a> Parser<'a> {
                         | "Regex"
                         | "Safetensors"
                         | "Linear"
+                        | "Cnn"
                         | "Eis"
                         | "BigInt"
                         | "BigFloat"
