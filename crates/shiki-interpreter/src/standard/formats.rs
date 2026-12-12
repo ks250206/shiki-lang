@@ -74,44 +74,51 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
             }
         },
         (Shape::Array(item), V::Array(values, _)) => {
-            let mut out = Vec::with_capacity(values.len());
-            match (item.as_ref(), values) {
+            let out = match (item.as_ref(), values) {
                 (Shape::Int, crate::array::Buffer::Packed(p))
                     if p.kind == crate::array::Kind::Int =>
                 {
                     // Each packed int takes at least 1 digit + 1 separator byte.
                     charge(bytes, values.len().saturating_mul(2).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
                     for &w in &p.data {
                         out.push(J::Number((w as i64).into()));
                     }
+                    out
                 }
                 (Shape::Float, crate::array::Buffer::Packed(p))
                     if p.kind == crate::array::Kind::Float =>
                 {
                     charge(bytes, values.len().saturating_mul(2).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
                     for &w in &p.data {
                         let n = f64::from_bits(w);
                         out.push(J::Number(Number::from_f64(n).ok_or_else(|| {
                             "expected finite number or boolean".to_string()
                         })?));
                     }
+                    out
                 }
                 (Shape::Bool, crate::array::Buffer::Packed(p))
                     if p.kind == crate::array::Kind::Bool =>
                 {
                     charge(bytes, values.len().saturating_mul(5).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
                     for &w in &p.data {
                         out.push(J::Bool(w != 0));
                     }
+                    out
                 }
                 _ => {
                     // Only charge container/separator overhead; elements charge themselves below.
                     charge(bytes, values.len().saturating_add(1).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
                     for v in values.iter() {
                         out.push(to_json_value(item, v, bytes)?);
                     }
+                    out
                 }
-            }
+            };
             J::Array(out)
         }
         (Shape::Tuple(fields), V::Variant(_, values, _)) => {
