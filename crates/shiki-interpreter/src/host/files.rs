@@ -189,28 +189,45 @@ impl Files {
                 "byte limit exceeded".into()
             });
         }
-        match modify.symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => {}
+        // The replacement keeps the permissions of the file it replaces.
+        let permissions = match modify.symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Some(meta.permissions()),
             Ok(_) => return Err("expected a regular file".into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Creating through replace needs both grants on the same root.
                 if !self.unified || self.create.is_none() {
                     return Err(denied());
                 }
+                None
             }
             Err(e) => return Err(e.into()),
-        }
-        let serial = REPLACEMENTS.fetch_add(1, Ordering::Relaxed);
-        let temporary = path.with_file_name(format!(
-            ".{file_name}.{}-{serial}.shiki-tmp",
-            std::process::id()
-        ));
+        };
+        // A stale temporary file (for example after PID reuse) is never ours:
+        // pick another name instead of overwriting or later removing it.
+        let mut attempt = 0;
+        let (temporary, mut file) = loop {
+            let serial = REPLACEMENTS.fetch_add(1, Ordering::Relaxed);
+            let temporary = path.with_file_name(format!(
+                ".{file_name}.{}-{serial}.shiki-tmp",
+                std::process::id()
+            ));
+            match modify.open_with(&temporary, OpenOptions::new().write(true).create_new(true)) {
+                Ok(file) => break (temporary, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        // Only the file created above is removed on failure.
         let written = (|| -> Result<()> {
-            let mut file =
-                modify.open_with(&temporary, OpenOptions::new().write(true).create_new(true))?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
             file.write_all(contents)?;
             file.flush()?;
             file.sync_all()?;
+            drop(file);
             modify.rename(&temporary, modify, path)?;
             Ok(())
         })();
