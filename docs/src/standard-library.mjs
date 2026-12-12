@@ -55,6 +55,7 @@ const descriptions = {
   dsp: ['timeseries', 'Butterworth IIR・ゼロ位相フィルタ、畳み込み、窓関数、Welch PSD、STFT とリサンプリング。'],
   linalg: ['linear', '密行列の LU・Cholesky・QR・Jacobi 固有値分解、行列式、逆行列と最小二乗法。'],
   spectroscopy: ['eis', 'ピーク形状（Gaussian/Lorentzian/擬 Voigt/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
+  crystal: ['crystal', 'CIF の読み込み、230 空間群の対称操作と原子位置の展開、周期境界を含む原子間距離、消滅則と多重度つきの反射、構造因子と粉末回折強度。'],
   text: ['text', 'ケース変換、東アジア表示幅、折り返し、Levenshtein 距離、行差分と自然順比較。'],
   collections: ['next/collections', 'Union-Find、BitSet、上限付き LRU キャッシュ、RingBuffer と前方一致集合。'],
   semver: ['next/packages', 'Semantic Versioning 2.0.0 のパース、順序比較、バージョン更新と範囲制約判定。'],
