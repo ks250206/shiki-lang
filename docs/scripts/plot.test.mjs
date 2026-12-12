@@ -159,6 +159,13 @@ test('reversed axes place low on the left and keep bins visible', async () => {
     const widths = await page.locator('rect[rx="1"]').evaluateAll(nodes => nodes.map(n => +n.getAttribute('width')))
     assert.equal(widths.length, 2)
     assert.ok(widths.every(w => w > 0))
+    // The third interval lands at zero up to floating-point rounding.
+    const reversed = JSON.parse(panel(805, 775))
+    const p = reversed.panels[0]
+    p.y = {label: 'Intensity', low: 0.3, high: -0.1, intervals: 4}
+    for (const s of p.series) s.y = s.y.map(value => value / 100)
+    await page.evaluate(s => { document.body.replaceChildren(); window.draw(s) }, JSON.stringify(reversed))
+    assert.ok((await page.locator('svg text').allTextContents()).includes('0'))
   } finally {
     await browser.close()
   }

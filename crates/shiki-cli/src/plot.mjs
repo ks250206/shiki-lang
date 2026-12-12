@@ -140,7 +140,7 @@ export function renderPlot(parent, fig) {
           const x=X+W*u, y=Y+H*(1-u)
           const line = horizontal ? {x1:x,y1:Y,x2:x,y2:Y+H} : {x1:X,y1:y,x2:X+W,y2:y}
           svg(chart,'line',{...line,stroke:'#dce4e4'})
-          const digit = !panel['log_' + k] && Math.abs(v) < (a.high-a.low)*1e-12 ? '0' : format(v)
+          const digit = !panel['log_' + k] && Math.abs(v) < Math.abs(a.high-a.low)*1e-12 ? '0' : format(v)
           const stride = Math.ceil(a.intervals / (horizontal ? (compact ? 5 : 8) : 8))
           if (i !== a.intervals && (i % stride || a.intervals-i < stride)) continue
           if (horizontal) txt(x,Y+H+21,digit)
