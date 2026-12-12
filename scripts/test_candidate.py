@@ -1,9 +1,11 @@
+import json
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
-from candidate import EXE, pack, unpack
+from candidate import EXE, build, pack, unpack
 
 
 class CandidateTest(unittest.TestCase):
@@ -14,6 +16,24 @@ class CandidateTest(unittest.TestCase):
         self.zip = self.work / "test.zip"
         self.files = {EXE: b"cli", "examples/sample": b"example"}
         pack(self.zip, self.files)
+
+    @patch("candidate.run")
+    @patch("candidate.subprocess.run")
+    def test_inventory_uses_built_packages_only(self, cargo, metadata):
+        cargo.return_value.stdout = b"\n".join(json.dumps(a).encode() for a in [
+            {"reason": "compiler-artifact", "package_id": "cli", "executable": EXE},
+            {"reason": "compiler-artifact", "package_id": "normal"},
+            {"reason": "compiler-artifact", "package_id": "normal"},
+            {"reason": "build-finished", "success": True},
+        ])
+        metadata.return_value = json.dumps({"packages": [
+            {"id": "cli", "source": None},
+            {"id": "normal", "source": "registry"},
+            {"id": "dev-only", "source": "registry"},
+        ]})
+        cli, dependencies = build("host")
+        self.assertEqual(cli, Path(EXE))
+        self.assertEqual([p["id"] for p in dependencies], ["normal"])
 
     def test_deterministic_order_and_roundtrip(self):
         expected = self.zip.read_bytes()

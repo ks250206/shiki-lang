@@ -8,9 +8,9 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - run: rustup target add wasm32-wasip1 --toolchain stable
@@ -28,15 +28,15 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-audit@0.23.0
       - run: python3 scripts/audit.py > audit.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-audit
           path: audit.json
@@ -55,25 +55,25 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: runner.os == 'Linux'
         with:
           ref: 38585943cf43010aec79dac16f9e895d7fc496ab
           path: previous
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: runner.os == 'Linux'
         with:
           ref: 3f4bfc5b4f1cee95c893bbdb2e9259bc0009bcd1
           path: development
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: runner.os == 'Linux'
         with:
           node-version: 24
@@ -85,21 +85,20 @@ jobs:
             cargo build --release --locked --manifest-path "$baseline/Cargo.toml" --target-dir "$PWD/target"
             cp target/release/shiki "$RUNNER_TEMP/shiki-$baseline"
           done
-      - run: cargo build --release --locked -p shiki-cli
+      - run: python scripts/candidate.py --target ${{ matrix.target }}
       - name: Compare independent results and migrate both development builds
         if: runner.os == 'Linux'
         run: >
           python scripts/conformance.py --cli target/release/shiki
           --previous "$RUNNER_TEMP/shiki-previous"
           --development "$RUNNER_TEMP/shiki-development" > conformance.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: runner.os == 'Linux'
         with:
           name: shiki-conformance
           path: conformance.json
           if-no-files-found: error
-      - run: python scripts/candidate.py --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-cli-${{ matrix.target }}
           path: target/candidate
@@ -110,7 +109,7 @@ jobs:
   gpu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --features gpu --test science -- --include-ignored
@@ -119,8 +118,8 @@ jobs:
   core:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: leanprover/lean-action@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
         with:
           lake-package-directory: formal
           build: "true"
@@ -131,8 +130,8 @@ jobs:
       run:
         working-directory: editors/vscode
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
@@ -140,7 +139,7 @@ jobs:
       - run: npm ci
       - run: npm run package
       - run: git diff --exit-code -- syntaxes
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-vscode
           path: editors/vscode/shiki-lang.vsix
@@ -155,35 +154,35 @@ jobs:
       run:
         working-directory: docs
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: docs/package-lock.json
       - run: rustup target add wasm32-wasip1
       - run: npm ci
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-conformance
           path: docs/public
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-audit
           path: docs/public
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: shiki-cli-*
           merge-multiple: true
           path: docs/public/downloads
       - run: npm run build
       - run: npm test
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-vscode
           path: docs/dist
       - run: node --test scripts/links.test.mjs
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           path: docs/dist
@@ -202,5 +201,5 @@ jobs:
       group: github-pages
       cancel-in-progress: false
     steps:
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         id: deployment

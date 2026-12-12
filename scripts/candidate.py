@@ -1,4 +1,4 @@
-"""Package the default CLI from a trusted release build. Requires Python 3.11+."""
+"""Build and package the default CLI from a trusted checkout. Requires Python 3.11+."""
 
 import argparse
 import hashlib
@@ -34,31 +34,31 @@ def run(*args, cwd=ROOT):
                           encoding="utf-8", timeout=180).stdout
 
 
-def dependencies(target):
-    """Follow the CLI's normal and build edges, omitting test and optional GPU crates."""
+def build(target):
+    """Cargo metadata alone unifies features from the workspace's dev dependencies."""
+    output = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "-p", "shiki-cli",
+         "--message-format=json-render-diagnostics"],
+        stdout=subprocess.PIPE, cwd=ROOT, check=True, timeout=1800,
+    )
+    artifacts = [json.loads(line) for line in output.stdout.splitlines()]
+    built = {a["package_id"] for a in artifacts if a["reason"] == "compiler-artifact"}
+    executables = [Path(a["executable"]) for a in artifacts if a.get("executable")]
+    require(len(executables) == 1 and executables[0].name == EXE, "expected a single CLI")
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
                               "--filter-platform", target))
     packages = {p["id"]: p for p in metadata["packages"]}
-    edges = {n["id"]: n["deps"] for n in metadata["resolve"]["nodes"]}
-    pending = [p for p in metadata["workspace_members"] if packages[p]["name"] == "shiki-cli"]
-    require(len(pending) == 1, "expected one shiki-cli package")
-    seen = set()
-    while pending:
-        node = pending.pop()
-        if node not in seen:
-            seen.add(node)
-            pending.extend(d["pkg"] for d in edges[node]
-                           if any(k["kind"] != "dev" for k in d["dep_kinds"]))
-    return [packages[p] for p in sorted(seen) if packages[p]["source"]]
+    dependencies = [packages[p] for p in sorted(built) if packages[p]["source"]]
+    return executables[0], dependencies
 
 
-def notices(target):
+def notices(dependencies):
     rust = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     checksums = {(p["name"], p["version"], p["source"]): p["checksum"]
                  for p in lock["package"] if "checksum" in p}
     inventory, texts = [], []
-    for dep in dependencies(target):
+    for dep in dependencies:
         name, version = dep["name"], dep["version"]
         item = {k: dep[k] for k in ("name", "version", "license", "repository", "source")}
         item["checksum"] = checksums[name, version, dep["source"]]
@@ -138,8 +138,9 @@ def main():
                 if s.startswith("host: "))
     require(host == args.target, f"expected {args.target}, got {host}")
     files = {p: (ROOT / p).read_bytes() for p in (*SAMPLES, BASELINE, "LICENSE")}
-    files[EXE] = (ROOT / "target/release" / EXE).read_bytes()
-    files.update(notices(host))
+    cli, dependencies = build(host)
+    files[EXE] = cli.read_bytes()
+    files.update(notices(dependencies))
     info = {"schemaVersion": 1, "version": version, "target": host, "revision": revision,
             "rustc": run("rustc", "--version").strip(), "cliSha256": sha(files[EXE])}
     files["manifest.json"] = encode({**info, "files": {k: sha(v) for k, v in files.items()}})
