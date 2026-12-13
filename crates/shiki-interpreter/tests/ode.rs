@@ -337,6 +337,11 @@ fn main() effects { Console } {
   println(num.verlet(spring, 0.0, 1.0, [1.0], [(-1.0).sqrt()], 10, 1))
   println(num.verlet(fn(t: F64, q: Array[F64]) { [] }, 0.0, 1.0, [1.0], [0.0], 10, 1))
   println(num.leapfrog(fn(t: F64, q: Array[F64]) { [1.0 / q[0]] }, 0.0, 1.0, [0.0], [0.0], 10, 1))
+  // An overflowing half step fails before the acceleration sees it; this
+  // acceleration would report a dimension mismatch for a non-finite input.
+  let guarded = fn(t: F64, q: Array[F64]) { if q[0].is_finite() { [-q[0]] } else { [] } }
+  println(num.leapfrog(guarded, 0.0, 10.0, [1.0e308], [1.0e308], 1, 1))
+  println(num.verlet(fn(t: F64, q: Array[F64]) { [1.0e308] }, 0.0, 10.0, [0.0], [0.0], 1, 1))
 }
 "#,
         ),
@@ -359,7 +364,46 @@ fn main() effects { Console } {
          Err(trajectory exceeds 4194304 stored values)\n\
          Err(invalid initial value)\n\
          Err(acceleration dimension mismatch)\n\
-         Err(non-finite acceleration)\n"
+         Err(non-finite acceleration)\n\
+         Err(non-finite value)\n\
+         Err(non-finite value)\n"
+    );
+}
+
+#[test]
+fn steps_that_round_onto_the_final_time_end_the_integration() {
+    // Far from zero, b - t is exact while t + h rounds: a step slightly
+    // shorter than b - t lands on b. Each pair below used to end in a
+    // spurious step underflow (f = 0 makes the step sizes 1e-6 * 10^k).
+    verify(
+        r#"
+import std.numeric as num
+fn run() -> Result[Unit, String] {
+  let zero = fn(t: F64, y: Array[F64]) { [0.0] }
+  let opts = num.default_ode_options()
+  let mut checked = 0
+  for s in 0..<8 {
+    let a = 1.0e6 + 0.37 * s.to_f64()
+    let mut t = a
+    let mut h = 1.0e-6
+    for k in 0..<6 {
+      let b = t + h
+      if h < b - t { checked += 1 }
+      let forward = num.rk45_solve(zero, a, b, [1.0], [], opts)?
+      assert forward.t[forward.t.len() - 1] == b && forward.y[forward.y.len() - 1] == [1.0]
+      let path = num.rk45_path(zero, [a, b], [1.0], [], opts)?
+      assert path.t == [a, b]
+      let backward = num.rk45_solve(zero, b, a, [1.0], [], opts)?
+      assert backward.t[backward.t.len() - 1] == a
+      t = b
+      h *= 10.0
+    }
+  }
+  assert checked > 0
+  Ok(())
+}
+fn main() { assert run().is_ok() }
+"#,
     );
 }
 

@@ -1008,10 +1008,16 @@ fn first_step(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, y: Array[F64
   let mut h0 = if d0 < 1.0e-5 || d1 < 1.0e-5 { 1.0e-6 } else { 0.01 * d0 / d1 }
   h0 = h0.min(span)
   let mut probe = y
-  for i in 0..<y.len() { probe[i] = y[i] + direction * h0 * slope[i] }
-  let second = f(a + direction * h0, probe)
+  let mut usable = h0 > 0.0 && h0.is_finite()
+  for i in 0..<y.len() {
+    probe[i] = y[i] + direction * h0 * slope[i]
+    if !probe[i].is_finite() { usable = false }
+  }
+  // `max` ignores NaN, so check the probe derivative before taking norms.
+  let second = if usable { f(a + direction * h0, probe) } else { [] }
   let mut d2 = 0.0
-  let mut usable = second.len() == y.len()
+  usable = usable && second.len() == y.len()
+  for v in second { if !v.is_finite() { usable = false } }
   if usable {
     let mut diff = second
     for i in 0..<y.len() { diff[i] = second[i] - slope[i] }
@@ -1195,7 +1201,9 @@ fn rk45_core(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
   let mut steps = 0
   let mut rejected = false
   for trial in 0..<65536 {
-    let last = h.abs() >= (b - t).abs()
+    // b - t is finer than t + h near the end: a step slightly shorter than
+    // b - t can still round onto b, and must then be the last one.
+    let last = h.abs() >= (b - t).abs() || (t + h - b) * direction >= 0.0
     if last { h = b - t }
     if t + h == t {
       return Err("RK45 step underflow; the problem may be stiff, try numeric.stiff")
@@ -1307,6 +1315,12 @@ fn rk45_core(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
       steps += 1
       if terminated {
         if out_t[out_t.len() - 1] != stop {
+          if !dense {
+            stored += n
+            if stored > ode_budget() {
+              return Err("trajectory exceeds " + ode_budget().to_string() + " stored values")
+            }
+          }
           out_t = out_t.push(stop)
           out_y = out_y.push(stop_y)
         }
@@ -1439,12 +1453,12 @@ fn symplectic(accel: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, q0: Arra
     let t = a + step.to_f64() * h
     let t_next = if step + 1 == steps { b } else { a + (step + 1).to_f64() * h }
     if kick_first {
-      for i in 0..<d { v[i] = v[i] + half * force[i] }
+      for i in 0..<d { v[i] = number(v[i] + half * force[i])? }
       for i in 0..<d { q[i] = number(q[i] + h * v[i])? }
       force = acceleration(accel, t_next, q)?
       for i in 0..<d { v[i] = number(v[i] + half * force[i])? }
     } else {
-      for i in 0..<d { q[i] = q[i] + half * v[i] }
+      for i in 0..<d { q[i] = number(q[i] + half * v[i])? }
       let mid = acceleration(accel, t + half, q)?
       for i in 0..<d { v[i] = number(v[i] + h * mid[i])? }
       for i in 0..<d { q[i] = number(q[i] + half * v[i])? }
