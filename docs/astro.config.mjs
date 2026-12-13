@@ -27,7 +27,7 @@ export default defineConfig({
         {label: '科学計算', items: ['guide/science', 'guide/bigfloat', 'guide/timeseries', 'guide/linear', 'guide/pde', 'guide/autodiff', 'guide/tensor-grad', 'guide/neural', 'guide/gpu-inference', 'guide/ai-services', 'guide/rag', 'guide/data-science', 'guide/numerics', 'guide/gaussian-process', 'guide/classification', 'guide/images', 'guide/plot', 'guide/complex', 'guide/fft', 'guide/audio', 'guide/scientific-formats', 'guide/eis', 'guide/xps', 'guide/crystal']},
         {label: '関数・コレクション・モジュール', items: ['next/functions', 'next/generic-data', 'next/arrays', 'next/iterator-search', 'next/collections', 'next/modules', 'next/traits', 'guide/type-system', 'next/packages']},
         {label: '他言語との連携', items: ['guide/javascript', 'guide/interop', 'guide/wit', 'guide/csharp']},
-        {label: '配布と性能', items: ['guide/distribution', 'guide/profile']},
+        {label: '配布と性能', items: ['guide/distribution', 'guide/profile', 'guide/no-alloc']},
         {label: 'リファレンス', items: ['reference/std', 'reference/http', 'reference/effects', 'reference/syntax', 'reference/cli', 'reference/compatibility', 'reference/status', 'reference/roadmap']},
       ],
     }),

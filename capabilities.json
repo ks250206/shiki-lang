@@ -12,6 +12,7 @@
     ["Runtime", "supported", "Immutable sharing, checked arithmetic, declared effects and scoped cyclic graphs"],
     ["Typestate", "supported", "Nominal types and branch-aware moves through affine generic structs, enums and built-in sum types"],
     ["Contracts", "supported", "Runtime assertions, requires, ensures, loop invariants, decreases, refinements and checked generic records"],
+    ["Allocation-free functions", "supported", "@no_alloc functions, methods and trait methods, checked transitively through inferred callees, bounds and trait objects with located reasons on every command"],
     ["Verification", "supported", "Z3 verifies contracts, mutual recursion, bounds, algebraic data, structural induction and lemmas over recursive enums, code that builds, updates and permutes arrays, strings, maps, sets, fixed-width and bitwise integers and records with invariants, with conservative interval reasoning for IEEE 754 quotients"],
     ["Tooling", "supported", "CLI, typed arguments and completions, streaming stdin, exit codes, JSON diagnostics, fmt, REPL, LSP and VS Code"],
     ["Generics", "supported", "Inferred and explicit arguments on direct calls, pure function types and immutable closures"],

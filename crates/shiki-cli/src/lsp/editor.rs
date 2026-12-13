@@ -312,11 +312,13 @@ impl Server {
             }
         }
         // Include the attributes: `pub`, `async`, `@test`, `@test(...)`,
-        // `@before_each` and `@after_each`.
+        // `@before_each`, `@after_each` and `@no_alloc` (ADR 0106).
         let mut start = start?;
         while start > 0 {
             match words[start - 1].text(prefix) {
-                "pub" | "async" | "@" | "test" | "before_each" | "after_each" => start -= 1,
+                "pub" | "async" | "@" | "test" | "before_each" | "after_each" | "no_alloc" => {
+                    start -= 1
+                }
                 ")" => {
                     let mut level = 0;
                     let mut open = start - 1;

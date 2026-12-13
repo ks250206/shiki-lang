@@ -1,6 +1,7 @@
 mod csv;
 pub(crate) mod effects;
 mod ghost;
+mod no_alloc;
 mod shared;
 pub(crate) mod streams;
 use crate::{coverage, types::*};
@@ -232,6 +233,7 @@ fn infer_program<'a>(
     let mut literals = HashMap::new();
     let mut types = HashMap::with_capacity(program.functions.len() * 24 + 64);
     let mut trait_objects = HashSet::new();
+    let mut dyn_coercions = HashMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
     for (span, ty) in globals.operations.values() {
@@ -314,6 +316,7 @@ fn infer_program<'a>(
                 inf: Inference::default(),
                 types: Vec::with_capacity(32),
                 dyn_markers: vec![],
+                dyn_coercions: vec![],
                 erased: false,
             };
             let kind = if f.lemma { "lemma" } else { "ghost function" };
@@ -453,6 +456,11 @@ fn infer_program<'a>(
                         format!("{ty} does not implement {marker}"),
                     ));
                 }
+            }
+            for (span, raw, target) in checker.dyn_coercions {
+                let source = checker.inf.resolve(&raw);
+                let target = checker.inf.resolve(&target);
+                dyn_coercions.insert(span, (source, target));
             }
             for (span, operand) in checker.numeric_operands {
                 let ty = checker.inf.resolve(&operand);
@@ -648,12 +656,28 @@ fn infer_program<'a>(
     {
         runtime.insert("plot");
     }
-    if let Some(d) = recover.and_then(Vec::pop) {
+    if let Some(d) = recover.as_deref_mut().and_then(Vec::pop) {
         return Err(d);
     }
     ghost::recursion(program, &definitions)?;
     globals.ghost_clauses = ghost::clauses(program, &definitions, &types, &globals.enums);
     globals.lemma_calls = ghost::lemma_calls(program, &definitions);
+    // Allocation-free functions (ADR 0106). An editor sees every violation.
+    let mut allocations = no_alloc::check(
+        program,
+        &globals,
+        &types,
+        &definitions,
+        &captures,
+        &dyn_coercions,
+    )
+    .into_iter();
+    if let Some(first) = allocations.next() {
+        if let Some(errors) = recover {
+            errors.extend(allocations);
+        }
+        return Err(first);
+    }
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.identities = identities;
@@ -752,6 +776,8 @@ struct Checker<'a> {
     types: Vec<(Span, Ty)>,
     // Send and Sync promised by trait objects, checked after inference.
     dyn_markers: Vec<(Span, Ty, &'static str)>,
+    // Concrete-to-`dyn Trait` coercions recorded for `@no_alloc` (ADR 0106).
+    dyn_coercions: Vec<(Span, Ty, Ty)>,
     // Some expected type or coercion in this function mentioned a trait
     // object, even where no binding keeps it (`let _: dyn S = ...`).
     erased: bool,
@@ -777,7 +803,7 @@ struct Snapshot {
     loops: Vec<LoopFrame>,
     flags: [bool; 9],
     repeat_base: usize,
-    lengths: [usize; 12],
+    lengths: [usize; 13],
 }
 
 // A single value binds one parameter, Unit binds none. Each statement
@@ -1258,6 +1284,8 @@ impl Checker<'_> {
                 self.inf
                     .obligations
                     .push((source.clone(), name.clone(), span));
+                self.dyn_coercions
+                    .push((span, source.clone(), target.clone()));
                 for (marker, promised) in [("Send", markers.send), ("Sync", markers.sync)] {
                     if promised {
                         self.dyn_markers.push((span, source.clone(), marker));
@@ -1366,6 +1394,7 @@ impl Checker<'_> {
                 self.ordered_keys.len(),
                 self.holes.len(),
                 self.dyn_markers.len(),
+                self.dyn_coercions.len(),
                 self.types.len(),
             ],
         }
@@ -1404,6 +1433,7 @@ impl Checker<'_> {
             ordered,
             holes,
             markers,
+            coercions,
             types_len,
         ] = s.lengths;
         self.closures.truncate(closures);
@@ -1417,6 +1447,7 @@ impl Checker<'_> {
         self.ordered_keys.truncate(ordered);
         self.holes.truncate(holes);
         self.dyn_markers.truncate(markers);
+        self.dyn_coercions.truncate(coercions);
         self.types.truncate(types_len);
         self.hint = None;
     }

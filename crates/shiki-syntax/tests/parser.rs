@@ -795,3 +795,69 @@ fn recovery_keeps_test_groups_as_one_declaration() {
         .collect();
     assert_eq!(kinds.last(), Some(&"Function"), "{kinds:?}");
 }
+
+#[test]
+fn no_alloc_attributes_parse_format_and_stay_unreserved() {
+    // ADR 0106: an attribute, not a keyword, on fns, methods and trait methods.
+    let src = "@no_alloc\npub fn dot(a:Array[F64],b:Array[F64])->F64{a[0]*b[0]}\nfn plain() {}\ntrait Area {\n  @no_alloc\n  fn area(self: Self) -> F64\n  fn name(self: Self) -> String\n}\nstruct Sq { s: F64 }\nimpl Area for Sq {\n  @no_alloc\n  fn area(self: Self) -> F64 { self.s * self.s }\n  fn name(self: Self) -> String { \"square\" }\n}\n";
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let (dot, plain) = (&program.functions[0], &program.functions[1]);
+    assert!(dot.no_alloc && dot.name.public && !plain.no_alloc);
+    let methods = &program.traits[0].methods;
+    assert!(methods[0].no_alloc && !methods[1].no_alloc);
+    let implemented = &program.impls[0].methods;
+    assert!(implemented[0].no_alloc && !implemented[1].no_alloc);
+    let formatted = format_source(src).unwrap();
+    assert!(
+        formatted.starts_with(
+            "@no_alloc\npub fn dot(a: Array[F64], b: Array[F64]) -> F64 { a[0] * b[0] }\n"
+        ),
+        "{formatted}"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    // `no_alloc` remains an ordinary name (Edition 2026 compatibility).
+    parse("fn no_alloc(no_alloc: Int) -> Int { let x = no_alloc\n x }").unwrap();
+    assert!(!RESERVED.contains(&"no_alloc"));
+    for (bad, message) in [
+        (
+            "@no_alloc\nstruct S {}",
+            "@no_alloc expects a fn declaration",
+        ),
+        (
+            "@no_alloc\nasync fn f() effects { Async } {}",
+            "@no_alloc expects a fn declaration",
+        ),
+        (
+            "@no_alloc\ngenerator fn f() -> Iterator[Int] {}",
+            "@no_alloc expects a fn declaration",
+        ),
+        (
+            "@no_alloc\nghost fn f() -> Int { 1 }",
+            "@no_alloc expects a fn declaration",
+        ),
+        (
+            "@no_alloc\n@test\nfn f() {}",
+            "@no_alloc expects a fn declaration",
+        ),
+        ("@no_alloc(fast)\nfn f() {}", "@no_alloc takes no arguments"),
+        (
+            "trait T {\n  @no_alloc\n  type Item\n}",
+            "@no_alloc expects a fn declaration",
+        ),
+    ] {
+        let error = parse(bad).unwrap_err();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            ("SHK-P001", message),
+            "{bad}"
+        );
+    }
+    // An editor keeps the declarations around a misplaced attribute.
+    let (cst, diagnostics) = parse_recovering("@no_alloc\nstruct S {}\n@no_alloc\nfn ok() {}\n", 0);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        cst.text("@no_alloc\nstruct S {}\n@no_alloc\nfn ok() {}\n")
+            .contains("fn ok")
+    );
+}

@@ -20,6 +20,9 @@ fn doc_above(lines: &[&str], decl_line: usize) -> String {
     while i > 0 {
         i -= 1;
         let trimmed = lines[i].trim();
+        if collected.is_empty() && trimmed.starts_with('@') {
+            continue;
+        }
         let Some(rest) = trimmed.strip_prefix("//") else {
             break;
         };
@@ -236,7 +239,11 @@ fn describe(module: &str, src: &str) -> Value {
             key,
             kind,
             owner.map(|t| t.text.as_str()),
-            format!("{prefix} {signature}"),
+            // Allocation-free kernels keep their attribute (ADR 0106).
+            format!(
+                "{}{prefix} {signature}",
+                if f.no_alloc { "@no_alloc " } else { "" }
+            ),
             vec![],
             effects,
         ));
@@ -333,6 +340,20 @@ fn keeps_overloads_effects_and_public_fields() {
     // A lemma's facts are its contract, shown with the signature.
     let signature = lemma["signature"].as_str().unwrap();
     assert!(signature.starts_with("lemma fn abs_nonneg(x: Int)\n  ensures abs(x) >= 0"));
+    // Allocation-free kernels keep their attribute (ADR 0106).
+    let linalg = module("std.linalg");
+    let norm = linalg
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "Matrix.frobenius_norm")
+        .unwrap();
+    assert!(
+        norm["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("@no_alloc fn frobenius_norm(")
+    );
     for name in names {
         let src = standard_module(&name).unwrap();
         let desc = describe(&name, src);
