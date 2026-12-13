@@ -28,7 +28,52 @@ Ok([5, 0, 9, 4])
 
 - `sample` は同じ位置を 2 度選びません。`shuffle` は全件を選びます。どちらも元の配列を保ちます。位置だけ必要なら `sample_indices(seed, size, count)` を使います。
 - `integers(seed, count, low, high)` は `low` 以上 `high` 未満の整数を返します。`uniform(seed, count)` は 0 以上 1 未満の実数、`normal(seed, count, mean, deviation)` は平均と標準偏差を指定した正規乱数、`bernoulli(seed, count, p)` は確率 `p` で `true` になる列です。
-- 件数と母集団の大きさは 0〜65,536 です。母集団を超える抽出や範囲外の確率などは `Err` になります。シードを固定した結果は予測できるため、鍵やトークンの生成には使えません。
+- `exponential(seed, count, rate)` は平均 `1 / rate` の指数分布、`poisson(seed, count, lambda)` は平均 `lambda` のポアソン分布、`weighted_choice(seed, items, weights, count)` は重みに比例した復元抽出です。位置だけ必要なら `weighted_indices(seed, weights, count)` を使います。
+- 1 回に生成できる件数と母集団の大きさは 0〜16,777,216（2 の 24 乗）です。20 万点のモンテカルロ法も 1 回で生成できます。母集団を超える抽出や範囲外の確率などは `Err` になります。シードを固定した結果は予測できるため、鍵やトークンの生成には使えません。
+
+## 生成器の状態を受け渡す
+
+`random.rng(seed)` は状態を持つ生成器 `Rng` を作ります。`Rng` は値なので書き換わりません。`next_f64()` などは生成した値と次の生成器の組を返します。ループでは次の生成器を変数に代入して進めます。同じ `Rng` から 2 回引くと同じ値になります。
+
+```shiki
+import std.random
+
+fn estimate_pi(seed: Int, points: Int) -> F64 {
+  let mut rng = random.rng(seed)
+  let mut inside = 0
+  for i in 0..<points {
+    let (x, after_x) = rng.next_f64()
+    let (y, after_y) = after_x.next_f64()
+    if x * x + y * y < 1.0 { inside = inside + 1 }
+    rng = after_y
+  }
+  4.0 * inside.to_f64() / points.to_f64()
+}
+
+fn main() effects { Console } {
+  println(estimate_pi(2026, 200000))
+  let (rolls, next) = random.rng(7).fill_integers(5, 1, 7).unwrap()
+  println(rolls)
+  let (arrivals, _) = next.next_poisson(3.5).unwrap()
+  println(arrivals)
+  println(random.exponential(7, 3, 2.0))
+  println(random.weighted_choice(7, ["晴", "曇", "雨"], [5.0, 3.0, 2.0], 6))
+}
+```
+
+```text title="実行結果"
+3.14466
+[4, 1, 1, 4, 5]
+2
+Ok([0.24700862987915123, 0.008465407658603518, 1.1551104891865704])
+Ok([晴, 晴, 雨, 曇, 晴, 晴])
+```
+
+- 1 件ずつ引くメソッドは `next_u64()`、`next_f64()`、`next_bool()`、`next_bernoulli(p)`、`next_int(low, high)`、`next_range(low, high)`、`next_normal(mean, deviation)`、`next_exponential(rate)`、`next_poisson(lambda)`、`next_index(size)`、`next_weighted_index(weights)` です。引数を検査するメソッドは `Result` を返します。
+- まとめて引くメソッドは `fill_uniform(count)`、`fill_integers(count, low, high)`、`fill_normal`、`fill_bernoulli`、`fill_exponential`、`fill_poisson`、`fill_weighted_indices(weights, count)`、`fill_sample_indices(size, count)` です。配列と次の生成器を返します。
+- 要素を返す抽出はモジュール関数 `random.next_choice(rng, items)`、`random.next_weighted_choice(rng, items, weights)`、`random.next_sample(rng, values, count)`、`random.next_shuffle(rng, values)` です。`rng |> random.next_choice(items)` とも書けます。
+- `random.rng(seed)` の列はシードを受け取る関数と同じです。`random.rng(s).fill_uniform(n)` の配列は `random.uniform(s, n)` と一致し、`next_f64()` を n 回呼んだ値とも一致します。`rng.state()` で状態を保存し、`random.rng(state)` で同じ位置から再開できます。
+- インタプリタ、ネイティブ、WebAssembly、JavaScript の各生成先で同じシードから同じビット列の値が得られます。
 
 ## 測定値とラベルを一緒に認証する
 

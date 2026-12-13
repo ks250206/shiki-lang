@@ -62,6 +62,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         inference: false,
         host: false,
         bytes: false,
+        random: false,
     };
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
@@ -108,6 +109,9 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     if lower.inference {
         lower.module.code.push_str(include_str!("inference.mjs"));
     }
+    if lower.random {
+        lower.module.code.push_str(include_str!("random.mjs"));
+    }
     if lower.bytes || lower.host {
         lower.module.code.push_str(include_str!("bytes.mjs"));
     }
@@ -133,6 +137,7 @@ struct Lower<'a> {
     inference: bool,
     host: bool,
     bytes: bool,
+    random: bool,
 }
 
 // Negative widths are signed, positive widths unsigned.
@@ -643,6 +648,13 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // Pure SplitMix64 draws; `Random.bytes` stays a host effect.
+                        _ if name.starts_with("Random.")
+                            && !matches!(name, "Random.bytes" | "Random.handle") =>
+                        {
+                            self.random = true;
+                            format!("randomOp({}, [{a}], {pos})", quote(name))
+                        }
                         "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" | "SortedSet.new" => format!("aggregate(new Set(), [], {pos})"),
                         _ => return Err(unsupported(s, name)),

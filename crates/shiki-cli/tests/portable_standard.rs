@@ -497,3 +497,98 @@ fn main() effects { Console } { println(run()) }
         );
     }
 }
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_random_streams_agree_bit_for_bit() {
+    // Issue #119: one SplitMix64 kernel and one fdlibm log/exp/cos on every
+    // target, so 200,000-sample streams match exactly, not within tolerance.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.random
+
+fn floats(xs: Array[F64]) -> String {
+  let mut s = 0.0
+  for x in xs { s = s + x }
+  s.to_string() + "/" + xs[xs.len() - 1].to_string()
+}
+
+fn ints(xs: Array[Int]) -> String {
+  let mut s = 0
+  let mut h = 0
+  for x in xs {
+    s = s + x
+    h = (h * 31 + x) % 1000000007
+  }
+  s.to_string() + "/" + h.to_string()
+}
+
+fn run() -> Result[String, String] effects { Console } {
+  let n = 200000
+  println(floats(random.uniform(2026, n)?))
+  println(ints(random.integers(2026, n, -5, 1000)?))
+  println(floats(random.normal(2026, n, 1.5, 2.0)?))
+  println(floats(random.exponential(2026, n, 0.75)?))
+  println(ints(random.poisson(2026, n, 3.5)?))
+  println(ints(random.poisson(2026, n, 123.25)?))
+  println(ints(random.sample_indices(2026, n, 1000)?))
+  println(ints(random.weighted_choice(2026, [1, 2, 3, 4], [0.5, 0.0, 2.0, 1.25], n)?))
+  let mut r = random.rng(-1)
+  let mut inside = 0
+  for i in 0..<n {
+    let (x, r1) = r.next_f64()
+    let (y, r2) = r1.next_f64()
+    if x * x + y * y < 1.0 { inside = inside + 1 }
+    r = r2
+  }
+  let (z, r3) = r.next_normal(0.0, 1.0)?
+  let (e, r4) = r3.next_exponential(3.0)?
+  let (p, r5) = r4.next_poisson(42.0)?
+  let (u, r6) = r5.next_u64()
+  let (w, r7) = random.next_weighted_choice(r6, ["a", "b"], [1.0, 3.0])?
+  println(inside.to_string() + " " + z.to_string() + " " + e.to_string() + " " + p.to_string() + " " + u.to_string() + " " + w + " " + r7.state().to_string())
+  println(random.uniform(1, 16777217))
+  Ok("done")
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut reference = None;
+    for target in ["interpreter", "js", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reference = reference.get_or_insert_with(|| output.stdout.clone());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(reference),
+            "{target}"
+        );
+    }
+    assert_eq!(
+        String::from_utf8(reference.unwrap()).unwrap(),
+        "99885.23957603672/0.20720905560603398
+99340466/978771055
+299771.26469759323/4.586102335615778
+266068.9390029558/0.3095942911198816
+699201/164286871
+24645878/933131036
+100949249/184822854
+612937/613512412
+157196 -1.359212558864461 0.036432288596315913 34 6935990996951503568 a -1443681313275014894
+Err(expected a count in 0..=16777216)
+Ok(done)
+"
+    );
+}

@@ -181,8 +181,9 @@ fn run() -> Result[Bool, String] {
   assert r.shuffle(0, data)? == ["d", "b", "a", "c"]
   assert r.sample_indices(1, 0, 0)?.len() == 0
   assert r.sample(0, data, 5).is_err()
-  assert r.sample_indices(1, 65537, 1).is_err()
-  assert r.uniform(0, 65537).is_err()
+  assert r.sample_indices(1, 16777217, 1).is_err()
+  assert r.uniform(0, 16777217).is_err()
+  assert r.uniform(0, 65537)?.len() == 65537
   assert r.uniform(0, -1).is_err()
   assert r.normal(1, 1, 0.0, 0.0).is_err()
   assert r.normal(1, 0, (-1.0).sqrt(), 1.0).is_err()

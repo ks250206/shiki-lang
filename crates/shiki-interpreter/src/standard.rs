@@ -51,7 +51,28 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Random"
             if matches!(
                 member,
-                "uniform" | "integers" | "normal" | "bernoulli" | "sample_indices"
+                "uniform"
+                    | "integers"
+                    | "normal"
+                    | "bernoulli"
+                    | "sample_indices"
+                    | "next_u64"
+                    | "next_f64"
+                    | "next_int"
+                    | "next_range"
+                    | "next_bernoulli"
+                    | "next_normal"
+                    | "next_exponential"
+                    | "next_poisson"
+                    | "next_weighted"
+                    | "fill_uniform"
+                    | "fill_integers"
+                    | "fill_normal"
+                    | "fill_bernoulli"
+                    | "fill_exponential"
+                    | "fill_poisson"
+                    | "fill_weighted"
+                    | "fill_sample_indices"
             ) =>
         {
             "random"
@@ -84,6 +105,7 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let floats = || Array(Box::new(F64));
     let csr = || Ty::Named(TUPLE.into(), vec![Int, Int, bytes(), bytes(), floats()]);
     let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
+    let pair = |t: Ty| Ty::Named(TUPLE.into(), vec![t, Int]);
     Some(match name {
         "WebFormat.encode" | "WebFormat.decode" => (vec![Str], Str),
         "WebFormat.query" => (
@@ -186,6 +208,23 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Random.normal" => (vec![Int, Int, F64, F64], floats()),
         "Random.bernoulli" => (vec![Int, Int, F64], Array(Box::new(Bool))),
         "Random.sample_indices" => (vec![Int, Int, Int], Array(Box::new(Int))),
+        // Stateful forms take and return a SplitMix64 state (std.random.Rng).
+        "Random.next_u64" => (vec![Int], pair(Int)),
+        "Random.next_f64" => (vec![Int], pair(F64)),
+        "Random.next_int" => (vec![Int, Int, Int], pair(Int)),
+        "Random.next_range" | "Random.next_normal" => (vec![Int, F64, F64], pair(F64)),
+        "Random.next_bernoulli" => (vec![Int, F64], pair(Bool)),
+        "Random.next_exponential" => (vec![Int, F64], pair(F64)),
+        "Random.next_poisson" => (vec![Int, F64], pair(Int)),
+        "Random.next_weighted" => (vec![Int, floats()], pair(Int)),
+        "Random.fill_uniform" => (vec![Int, Int], pair(floats())),
+        "Random.fill_integers" => (vec![Int, Int, Int, Int], pair(Array(Box::new(Int)))),
+        "Random.fill_normal" => (vec![Int, Int, F64, F64], pair(floats())),
+        "Random.fill_bernoulli" => (vec![Int, Int, F64], pair(Array(Box::new(Bool)))),
+        "Random.fill_exponential" => (vec![Int, Int, F64], pair(floats())),
+        "Random.fill_poisson" => (vec![Int, Int, F64], pair(Array(Box::new(Int)))),
+        "Random.fill_weighted" => (vec![Int, Int, floats()], pair(Array(Box::new(Int)))),
+        "Random.fill_sample_indices" => (vec![Int, Int, Int], pair(Array(Box::new(Int)))),
         "Crypto.hmac_sha256" | "Crypto.ed25519_sign" | "Crypto.password_hash" => {
             (vec![bytes(), bytes()], bytes())
         }
