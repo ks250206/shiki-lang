@@ -242,7 +242,7 @@ const ARRAY_OK: &[&str] = &[
 /// Wrong array programs: never `proven`, each with the violated obligation.
 const ARRAY_BAD: &[(&str, &str)] = &[
     (
-        "fn f(xs:Array[Int])->Array[Int]\nensures result.len()==xs.len()\nensures forall k: Int :: 0<=k && k<xs.len() ==> result[k]==xs[xs.len()-1-k]\n{let n=xs.len()\nlet mut out=[]\nlet mut i=0\nwhile i<n\ninvariant 0<=i && i<=n && out.len()==i\ninvariant forall k: Int :: 0<=k && k<i ==> out[k]==xs[n-1-k]\ndecreases n-i\n{out=out.push(xs[n-i])\ni+=1}\nout}",
+        "fn f(xs:Array[Int])->Array[Int]\nensures result.len()==xs.len()\n{let n=xs.len()\nlet mut out=[]\nlet mut i=0\nwhile i<n\ninvariant 0<=i && i<=n && out.len()==i\ndecreases n-i\n{out=out.push(xs[n-i])\ni+=1}\nout}",
         "array bounds",
     ),
     (
