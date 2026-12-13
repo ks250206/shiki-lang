@@ -69,7 +69,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
-| `shiki doctor` | 組み込まれた対応機能の一覧を表示 |
+| `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`・`wasm32-wasip1` ターゲット）の有無を表示 |
 | `shiki --version` | 処理系のバージョンを表示 |
 | `shiki --help` | コマンドの使い方を表示 |
 
@@ -135,6 +135,8 @@ shiki check sample.shiki --format json
 shiki check sample.shiki --all --format json
 shiki doctor --format json
 ```
+
+`shiki doctor --format json` は対応表の JSON に `environment` 配列を加えます。各要素の `name` はツール名、`status` は `found`・`missing`・`outdated`（`node` が 24.2 より古い場合）、`detail` は版または入手方法です。情報表示のみで、ツールがなくても終了コードは `0` です。`shiki prove` は Z3 が見つからないとき、`z3 not found on PATH; install Z3 (e.g. apt install z3)` のように入手方法を示します。
 
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 

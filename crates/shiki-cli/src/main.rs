@@ -720,14 +720,30 @@ fn main() -> ExitCode {
         return repl::run();
     }
     if positional == ["doctor"] {
+        let mut data: serde_json::Value =
+            serde_json::from_str(CAPABILITIES).expect("capability manifest");
+        #[cfg(not(target_family = "wasm"))]
+        let tools = environment();
+        #[cfg(target_family = "wasm")]
+        let tools: Vec<serde_json::Value> = vec![];
         if json {
-            print!("{CAPABILITIES}");
+            data["environment"] = json!(tools);
+            println!("{}", serde_json::to_string_pretty(&data).unwrap());
         } else {
-            let data: serde_json::Value =
-                serde_json::from_str(CAPABILITIES).expect("capability manifest");
             println!("shiki {} (interpreter)", env!("CARGO_PKG_VERSION"));
             for row in data["features"].as_array().unwrap() {
                 println!("{}: {}", row[0].as_str().unwrap(), row[1].as_str().unwrap());
+            }
+            if !tools.is_empty() {
+                println!("environment:");
+            }
+            for tool in &tools {
+                println!(
+                    "  {}: {} ({})",
+                    tool["name"].as_str().unwrap(),
+                    tool["status"].as_str().unwrap(),
+                    tool["detail"].as_str().unwrap()
+                );
             }
         }
         return ExitCode::SUCCESS;
@@ -911,6 +927,75 @@ fn main() -> ExitCode {
             report(path, source, d, json)
         }
     }
+}
+
+/// The first output line of `program args`, when it runs successfully.
+#[cfg(not(target_family = "wasm"))]
+fn tool_version(program: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+}
+
+/// Informational checks of the external tools that some commands use.
+#[cfg(not(target_family = "wasm"))]
+fn environment() -> Vec<serde_json::Value> {
+    let row = |name: &str, found: Option<String>, missing: &str| match found {
+        Some(detail) => json!({"name":name,"status":"found","detail":detail}),
+        None => json!({"name":name,"status":"missing","detail":missing}),
+    };
+    let mut rows = vec![
+        row(
+            "z3",
+            tool_version("z3", &["-version"]),
+            "shiki prove needs it; install Z3 (e.g. apt install z3)",
+        ),
+        row(
+            "cvc5",
+            tool_version("cvc5", &["--version"]),
+            "optional for shiki prove --solver cvc5; install cvc5",
+        ),
+    ];
+    // The js target runs on Node.js 24.2 or later.
+    let node = tool_version("node", &["--version"]);
+    let recent = node.as_deref().and_then(|v| {
+        let mut parts = v.trim_start_matches('v').split('.');
+        let major: u32 = parts.next()?.parse().ok()?;
+        let minor: u32 = parts.next()?.parse().ok()?;
+        Some((major, minor) >= (24, 2))
+    });
+    rows.push(match (node, recent) {
+        (Some(v), Some(false)) => json!({"name":"node","status":"outdated",
+            "detail":format!("{v}; --target js needs Node.js 24.2 or later")}),
+        (node, _) => row("node", node, "--target js needs Node.js 24.2 or later"),
+    });
+    let rustc = tool_version("rustc", &["--version"]);
+    let wasm = rustc.as_ref().and_then(|_| {
+        let dir = tool_version(
+            "rustc",
+            &["--print", "target-libdir", "--target", "wasm32-wasip1"],
+        )?;
+        let installed = fs::read_dir(&dir).ok()?.next().is_some();
+        installed.then(|| "installed".to_owned())
+    });
+    rows.push(row(
+        "rustc",
+        rustc,
+        "--target native and wasm need a Rust toolchain; install rustup",
+    ));
+    rows.push(row(
+        "wasm32-wasip1",
+        wasm,
+        "--target wasm needs it; run rustup target add wasm32-wasip1",
+    ));
+    rows
 }
 
 #[cfg(not(target_family = "wasm"))]

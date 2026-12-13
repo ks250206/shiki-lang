@@ -671,3 +671,52 @@ fn plain_directories_check_and_test_every_file() {
         format!("{path}: error[SHK-I004]: directory has no shiki.toml; pass a file\n")
     );
 }
+
+#[test]
+fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.shiki");
+    fs::write(
+        &file,
+        "fn f(x: Int, y: Int) -> Int\n  requires x > 0 && y > x\n  ensures result > x\n{\n  y * 2 - x\n}\nfn main() {}\n",
+    )
+    .unwrap();
+    // An empty PATH hides every external tool.
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(args)
+            .env("PATH", &empty)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["prove", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("z3 not found on PATH; install Z3 (e.g. apt install z3)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("os error"), "{stdout}");
+    let doctor = run(&["doctor", "--format", "json"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let names: Vec<_> = report["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            assert_eq!(t["status"], "missing", "{t}");
+            t["name"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(names, ["z3", "cvc5", "node", "rustc", "wasm32-wasip1"]);
+    assert!(!report["features"].as_array().unwrap().is_empty());
+    let text = String::from_utf8(run(&["doctor"]).stdout).unwrap();
+    assert!(
+        text.contains(
+            "environment:\n  z3: missing (shiki prove needs it; install Z3 (e.g. apt install z3))\n"
+        ),
+        "{text}"
+    );
+}
