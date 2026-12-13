@@ -180,17 +180,18 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     {
         return Ok(json!({"status":"proven","method":"ieee754-interval"}));
     }
-    // For queries with recursive ghost definitions, try E-matching without MBQI
-    // first: MBQI can diverge on recfun + quantified axioms in older Z3
-    // releases (such as 4.8.x). Only `unsat` is accepted from this pass; any
-    // other result falls through to the full solver.
-    if q.smt.contains("(define-funs-rec ")
+    // When a query defines ghost functions with postcondition axioms, try
+    // proving from the recursive definitions alone first: dropping axioms is
+    // sound for UNSAT and avoids quantified axiom/recfun divergence on older
+    // Z3 releases (such as 4.8.x) when the proof follows directly from the
+    // definition. Non-UNSAT results fall through to the full query.
+    if let Some(query) = q.definition_only_query()
         && let Some(left) = budget.checked_sub(start.elapsed())
         && left >= Duration::from_millis(50)
         && solve(
-            &format!("(set-option :smt.mbqi false)\n{}", q.smt),
+            &query,
             start,
-            budget - left + (left / 2).min(Duration::from_millis(1000)),
+            budget - left + (left / 4).min(Duration::from_millis(500)),
         )?
         .as_deref()
         .map(str::trim)

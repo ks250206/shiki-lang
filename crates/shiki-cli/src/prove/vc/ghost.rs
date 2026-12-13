@@ -275,6 +275,7 @@ impl<'a> Vc<'a> {
                 })?;
                 for post in posts {
                     let axiom = format!("(=> {pre} {post})");
+                    let start = self.query.smt.len();
                     if formals.binders.is_empty() {
                         writeln!(self.query.smt, "(assert {axiom})").unwrap();
                     } else {
@@ -285,6 +286,7 @@ impl<'a> Vc<'a> {
                         )
                         .unwrap();
                     }
+                    self.query.ghost_axioms.push(start..self.query.smt.len());
                 }
             }
         }
@@ -483,5 +485,9 @@ mod tests {
             .unwrap();
         assert!(def.contains("(let ((l"), "{def}");
         assert_eq!(def.matches("(g0 ").count(), 2, "{def}");
+        let def_only = q.definition_only_query().unwrap();
+        assert!(def_only.contains("(define-funs-rec "));
+        assert!(!def_only.contains("(exists "));
+        assert!(q.smt.contains("(exists "));
     }
 }
