@@ -730,6 +730,9 @@ pub fn to_csv_options(df: DataFrame, opts: CsvOptions) -> Result[String, String]
   let header = df.schema.iter().map(fn(f: Field) { csv_field(f.name, delimiter) }).collect().join(sep)
   let mut lines: Array[String] = [header]
   let mut size = header.byte_len() + 2
+  if size > 4194304 {
+    return Err("CSV output exceeds 4 MiB")
+  }
   for i in 0..<df.rows {
     let mut cells: Array[String] = []
     for values in columns {
@@ -918,6 +921,15 @@ fn float_arithmetic(a: Series[F64], b: Series[F64], name: String, op: Arithmetic
 }
 
 fn arithmetic(a: Column, b: Column, name: String, op: Arithmetic) -> Result[Column, String] {
+  for c in [a, b] {
+    if c.dtype() != "Int" && c.dtype() != "F64" {
+      return Err("expected Int or F64 column: " + c.name())
+    }
+  }
+  // Report a length mismatch before any Int-to-F64 precision check.
+  if a.len() != b.len() {
+    return Err("column length mismatch: " + a.name() + ", " + b.name())
+  }
   match a {
     Ints(x) => match b {
       Ints(y) => if op == DivOp { float_arithmetic(exact_floats(x)?, exact_floats(y)?, name, op) } else { int_arithmetic(x, y, name, op) },
@@ -943,6 +955,10 @@ pub fn div(a: Column, b: Column, name: String) -> Result[Column, String] { arith
 pub fn agg(g: Groups, specs: Array[(String, Aggregate)]) -> Result[DataFrame, String] {
   if specs.is_empty() || specs.len() > 63 {
     return Err("expected 1..63 aggregations")
+  }
+  // Fail before scanning the table once per aggregation.
+  if g.size > 65536 / (specs.len() + 1) {
+    return Err("aggregate exceeds 65536 cells")
   }
   let mut columns: Array[Column] = [g.key]
   for spec in specs {

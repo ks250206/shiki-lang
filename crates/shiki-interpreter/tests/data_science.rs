@@ -577,6 +577,11 @@ fn verify() -> Result[Unit, String] {
   assert d.add(a, s, "o") == Err("expected Int or F64 column: s") && d.add(s, a, "o").is_err()
   assert d.add(a, d.Ints(d.series("short", [1])), "o").is_err()
   assert d.div(x, d.Floats(d.series("short", [1.0])), "o").is_err()
+  // Length is checked before the Int-to-F64 precision check.
+  let big_short = d.Ints(d.series("big", [9223372036854775807]))
+  assert d.add(big_short, x, "o") == Err("column length mismatch: big, x")
+  assert d.div(big_short, b, "o") == Err("column length mismatch: big, b")
+  assert d.mul(x, big_short, "o") == Err("column length mismatch: x, big")
   // Generic helpers for any element type.
   let labels = d.map(d.nullable("v", [Some(1), None, Some(3)]), "label", fn(v: Int) { "n" + v.to_string() })
   assert labels.name == "label" && labels.nullable && labels.values == [Some("n1"), None, Some("n3")]
@@ -623,6 +628,10 @@ fn verify() -> Result[Unit, String] {
   assert clash.group_by("v_sum")?.agg([("v", d.Sum)]) == Err("duplicate column: v_sum")
   let big = d.frame([d.Ints(d.series("k", [1, 1])), d.Ints(d.series("v", [9223372036854775807, 1]))])?
   assert big.group_by("k")?.agg([("v", d.Count), ("v", d.Sum)]).is_err()
+  // The cell budget is checked before any aggregation pass.
+  let many = d.frame([d.Ints(d.series("k", (0..<2000).collect())), d.Ints(d.series("v", (0..<2000).collect()))])?.group_by("k")?
+  assert many.agg((0..<32).map(fn(i: Int) { ("v", d.Sum) }).collect()) == Err("aggregate exceeds 65536 cells")
+  assert many.agg([("v", d.Sum), ("v", d.Mean)])?.rows == 2000
   assert d.Sum != d.Mean
   Ok(())
 }
