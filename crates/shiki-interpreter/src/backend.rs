@@ -562,11 +562,21 @@ impl Lower<'_> {
             Statement::Assert(Expr {
                 kind: ExprKind::Binary(op, l, r),
                 span,
-            }) if crate::value::is_comparison(op) => format!(
-                "assertion({op:?},{},{},{span:?})?;",
-                self.expr(l),
-                self.expr(r)
-            ),
+            }) if crate::value::is_comparison(op) => {
+                if self.checked.runtime.contains("exact") {
+                    format!(
+                        "{{let l={};let r={};let ok=standard::exact::compare(&l,{op:?},&r,{span:?})?;assertion_check({op:?},ok,&l,&r,{span:?})?;}}",
+                        self.expr(l),
+                        self.expr(r)
+                    )
+                } else {
+                    format!(
+                        "assertion({op:?},{},{},{span:?})?;",
+                        self.expr(l),
+                        self.expr(r)
+                    )
+                }
+            }
             Statement::Assert(e) => format!(
                 "guard({},\"SHK-R003\",\"assertion failed\",{:?})?;",
                 self.expr(e),

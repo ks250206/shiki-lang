@@ -194,7 +194,7 @@ impl<'a> Vm<'a> {
                 portable::check(*span)?;
                 let left = self.suspend(l, env).await?;
                 let right = self.suspend(r, env).await?;
-                if !left.compare(op, &right, *span)? {
+                if !crate::standard::exact::compare(&left, op, &right, *span)? {
                     let message = crate::value::assertion_failed(op, &left, &right);
                     return Err(Diagnostic::new("SHK-R003", *span, message).into());
                 }

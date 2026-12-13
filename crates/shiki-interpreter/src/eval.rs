@@ -838,7 +838,7 @@ impl Vm<'_> {
                 crate::portable::check(test.span)?;
                 let left = self.expr(l, env)?;
                 let right = self.expr(r, env)?;
-                if !left.compare(op, &right, *span)? {
+                if !crate::standard::exact::compare(&left, op, &right, *span)? {
                     let message = crate::value::assertion_failed(op, &left, &right);
                     return Err(Diagnostic::new("SHK-R003", *span, message).into());
                 }

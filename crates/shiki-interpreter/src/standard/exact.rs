@@ -151,6 +151,18 @@ pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
     Ok(V::Record(name.clone(), Arc::new(fields), *depth))
 }
 
+/// Compare two values for `assert l OP r`, dispatching `std.exact` ordering
+/// without dropping the operands needed for an assertion diff (ADR 0086).
+pub(crate) fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
+    if let (V::Record(name, _, _), V::Record(..)) = (left, right)
+        && exact_kind(name).is_some_and(|k| k != "BigFloat")
+        && !matches!(op, "==" | "!=")
+    {
+        return Ok(binary(left.clone(), op, right.clone(), span)?.truth());
+    }
+    left.compare(op, right, span)
+}
+
 fn rational(s: &str) -> Data<Ratio> {
     let (numer, denom) = bounded(s)?.split_once('/').unwrap_or((s, "1"));
     let denominator = integer(denom)?;

@@ -52,13 +52,17 @@ fn guard(v: V, code: &'static str, msg: &str, s: Span) -> Fallible<()> {
         Err(Diagnostic::new(code, s, msg))
     }
 }
-fn assertion(op: &str, l: V, r: V, s: Span) -> Fallible<()> {
-    if l.compare(op, &r, s)? {
+fn assertion_check(op: &str, ok: bool, l: &V, r: &V, s: Span) -> Fallible<()> {
+    if ok {
         Ok(())
     } else {
-        let message = value::assertion_failed(op, &l, &r);
+        let message = value::assertion_failed(op, l, r);
         Err(Diagnostic::new("SHK-R003", s, message))
     }
+}
+fn assertion(op: &str, l: V, r: V, s: Span) -> Fallible<()> {
+    let ok = l.compare(op, &r, s)?;
+    assertion_check(op, ok, &l, &r, s)
 }
 fn enter(d: usize, s: Span) -> Fallible<()> {
     if d >= 512 {
