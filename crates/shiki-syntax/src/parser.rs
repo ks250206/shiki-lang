@@ -1,4 +1,5 @@
 use super::*;
+mod layout;
 mod units;
 
 pub const EDITION: &str = "2026";
@@ -151,7 +152,29 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             }
         }
     }
+    // `T.from_bits(...)` names a generated function of an `@bitfield` or
+    // `@packet` record declared anywhere in this file (ADR 0108).
+    let mut layout_records = std::collections::HashSet::new();
+    if source.contains("bitfield") || source.contains("packet") {
+        let mut words = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(source))
+            .peekable();
+        while let Some(word) = words.next() {
+            if word == "@"
+                && words
+                    .next_if(|w| matches!(*w, "bitfield" | "packet"))
+                    .is_some()
+                && words.by_ref().take(8).any(|w| w == "struct")
+                && let Some(name) = words.next()
+            {
+                layout_records.insert(name);
+            }
+        }
+    }
     let mut p = Parser {
+        layout_records,
         const_names,
         const_uses: Default::default(),
         operation_names,
@@ -365,12 +388,23 @@ fn declarations(
     let mut structs = vec![];
     let mut enums = vec![];
     let mut consts = vec![];
+    let mut layouts = vec![];
     let mut describes = std::collections::HashSet::new();
     while !p.at("") {
         p.item(true, |p| {
             let mark = p.mark();
             let doc_pos = p.pos;
+            let layout_start = p.token().span.start;
             let mut cli = CommandAttrs::default();
+            // `@bitfield(U16Be, msb0)` and `@packet` (ADR 0108). Any other
+            // attribute name keeps its Edition 2026 meaning.
+            let mut layout = None;
+            if p.at("@") && matches!(p.next_text(), "bitfield" | "packet") {
+                layout = Some(p.layout_attribute()?);
+                if !(p.at("struct") || p.at("pub") && p.next_text() == "struct") {
+                    return p.error("@bitfield and @packet expect a struct");
+                }
+            }
             if p.at("@") && p.next_text() == "command" {
                 p.attributes("command", |p, key| {
                     match key {
@@ -535,7 +569,11 @@ fn declarations(
                 name.public = public;
                 let generics = p.type_parameters()?;
                 p.open_block()?;
+                if layout.is_some() && (affine || !generics.is_empty()) {
+                    return p.error("a @bitfield or @packet record has no type parameters and is not affine");
+                }
                 let mut fields = vec![];
+                let mut field_bits = vec![];
                 let mut csv_names = std::collections::BTreeMap::new();
                 let mut json_fields = std::collections::BTreeMap::new();
                 while !p.at("}") && !p.at("invariant") {
@@ -547,9 +585,17 @@ fn declarations(
                     let mut annotated = false;
                     let mut alias = None;
                     let mut json: Option<JsonAttrs> = None;
+                    let mut bits = None;
                     // Field attributes may appear in any order, each at most once.
                     while p.at("@") {
                         match p.next_text() {
+                            "bits" if bits.is_none() => {
+                                if !matches!(layout, Some(layout::Attr::Bitfield { .. })) {
+                                    p.expect("@")?;
+                                    return p.error("@bits belongs to a field of a @bitfield struct");
+                                }
+                                bits = Some(p.bits_attribute()?);
+                            }
                             "arg" if !annotated => {
                                 annotated = true;
                                 p.attributes("arg", |p, key| {
@@ -602,12 +648,16 @@ fn declarations(
                                 p.nl();
                                 alias = Some(label);
                             }
-                            "arg" | "json" | "csv" => {
+                            "arg" | "json" | "csv" | "bits" => {
                                 return p.error("duplicate field attribute");
                             }
                             _ => {
                                 p.expect("@")?;
-                                return p.error("expected @arg, @csv or @json");
+                                return p.error(if layout.is_some() {
+                                    "expected @bits, @arg, @csv or @json"
+                                } else {
+                                    "expected @arg, @csv or @json"
+                                });
                             }
                         }
                         public = public || p.eat("pub");
@@ -624,9 +674,13 @@ fn declarations(
                     }
                     field.public = public;
                     fields.push((field, ty));
+                    field_bits.push(bits);
                     if !p.separators() && !p.at("}") {
                         return p.error("expected field separator");
                     }
+                }
+                if layout.is_some() && p.at("invariant") {
+                    return p.error("a @bitfield or @packet record cannot declare an invariant; its layout decides which values exist");
                 }
                 if p.eat("invariant") {
                     if affine {
@@ -644,6 +698,16 @@ fn declarations(
                 }
                 p.expect("}")?;
                 cli.about = p.documentation_at(doc_pos);
+                if let Some(attr) = layout {
+                    if !name.text.starts_with(char::is_uppercase) {
+                        return Err(Diagnostic::new(
+                            "SHK-P001",
+                            name.span,
+                            "a @bitfield or @packet record needs an uppercase name",
+                        ));
+                    }
+                    layouts.push(p.pending_layout(attr, structs.len(), field_bits, layout_start));
+                }
                 structs.push(Struct {
                     affine,
                     name,
@@ -652,6 +716,7 @@ fn declarations(
                     csv_names,
                     json: json_fields,
                     cli,
+                    bitfield: None,
                 });
                 p.finish(mark, "Struct")?;
             } else if !test && (p.at("enum") || p.at("affine")) {
@@ -803,6 +868,22 @@ fn declarations(
             Ok(())
         })?;
     }
+    let declared = structs
+        .iter()
+        .map(|s| &s.name)
+        .chain(enums.iter().map(|e| &e.name))
+        .chain(aliases.iter().map(|a| &a.name))
+        .chain(traits.iter().map(|t| &t.name))
+        .map(|n| n.text.clone())
+        .collect();
+    layout::resolve(
+        p,
+        layouts,
+        &mut structs,
+        &mut functions,
+        &mut impls,
+        &declared,
+    )?;
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
@@ -933,6 +1014,7 @@ enum TypePosition {
 }
 
 struct Parser<'a> {
+    layout_records: std::collections::HashSet<&'a str>,
     const_names: std::collections::HashSet<String>,
     // Spans of names that refer to a constant, replaced after parsing.
     const_uses: std::collections::HashSet<Span>,
@@ -1109,6 +1191,14 @@ impl<'a> Parser<'a> {
         matches!(self.text(), "forall" | "exists")
             && rest.next().is_some_and(|t| t.kind == Kind::Ident)
             && rest.next().is_some_and(|t| t.text(self.source) == ":")
+    }
+    /// The text of the `n`th significant token after the current one.
+    fn nth_text(&self, n: usize) -> &'a str {
+        self.tokens[self.pos + 1..]
+            .iter()
+            .filter(|t| t.kind != Kind::Trivia)
+            .nth(n - 1)
+            .map_or("", |t| t.text(self.source))
     }
     fn next_text(&self) -> &'a str {
         self.tokens[self.pos + 1..]
@@ -2955,6 +3045,26 @@ impl<'a> Parser<'a> {
             name.text.push_str("@try_from");
             return Ok(name);
         }
+        // The static functions of an `@bitfield` or `@packet` record (ADR
+        // 0108): one of this file, or an imported one (`net.Header`, resolved as `net::Header`).
+        if let Some(member @ ("from_bits" | "from_bytes" | "byte_len")) = Some(self.next_text())
+            && self.nth_text(2) == "("
+            && name
+                .text
+                .rsplit("::")
+                .next()
+                .unwrap()
+                .starts_with(char::is_uppercase)
+            && (name.text.contains("::")
+                || self.layout_records.contains(name.text.as_str())
+                    && !self.locals.contains(&name.text))
+        {
+            self.bump();
+            name.span.end = self.bump().span.end;
+            name.text.push('@');
+            name.text.push_str(member);
+            return Ok(name);
+        }
         if name
             .text
             .as_bytes()
@@ -3299,6 +3409,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         csv_names: Default::default(),
         json: Default::default(),
         cli: Default::default(),
+        bitfield: None,
     };
     let wrapped = expr(ExprKind::Validated(
         name.clone().into(),

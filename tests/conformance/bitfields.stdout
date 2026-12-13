@@ -1,0 +1,40 @@
+20498
+[80, 18]
+5
+true
+Err(TcpControl: a field does not fit in its bits (data_offset: 4 bits, reserved: 3 bits))
+Err(TcpControl.data_offset: value does not fit in 4 bits)
+61459
+true
+true
+true
+true
+Err(TcpControl: expected 2 bytes, got 1)
+Err(TcpControl: byte outside 0..255)
+2
+63749
+9
+Err(Status: unused bits must be zero (mask 0xf8))
+Err(Status: a field does not fit in its bits (mode: 2 bits, channel: 4 bits, level: 4 bits))
+Err(Status.channel: value does not fit in 4 bits)
+14597
+18446744073709551615
+[255, 255, 255, 255, 255, 255, 255, 255]
+65535
+true
+[69, 5, 220, 80, 18, 137, 171, 205, 239, 255, 255, 255, 254, 128, 0, 0, 0, 0, 0, 0, 0, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 1, 7, 7, 212, 254]
+43
+true
+-9223372036854775808
+18446744073709551615
+-128
+-300
+Err(Frame: expected 43 bytes, got 10)
+Err(Frame.urgent: expected byte 0 or 1)
+Err(Options: unused bits must be zero (mask 0xf8))
+Err(Frame: byte outside 0..255)
+468
+444
+14
+true
+true

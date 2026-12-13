@@ -1,0 +1,68 @@
+// Bitfields, packet headers and endian integers (ADR 0108).
+// shiki run examples/bitfields.shiki --target native|wasm|js gives the same bytes.
+
+// IPv4 version and header length share one byte; bit 0 is the most
+// significant bit, as in the RFC diagrams.
+@bitfield(U8, msb0)
+pub struct VersionIhl {
+  @bits(4) pub version: U8,
+  @bits(4) pub ihl: U8,
+}
+
+// Flags and fragment offset: a big-endian 16-bit word with a reserved bit.
+@bitfield(U16Be, msb0)
+pub struct Fragment {
+  @bits(1, at = 1) pub dont_fragment: Bool,
+  pub more_fragments: Bool,
+  @bits(13) pub offset: U16,
+}
+
+// The fixed 20-byte IPv4 header. Multi-byte fields state their byte order.
+@packet
+pub struct Ipv4Header {
+  pub version_ihl: VersionIhl,
+  pub tos: U8,
+  pub total_length: U16Be,
+  pub identification: U16Be,
+  pub fragment: Fragment,
+  pub ttl: U8,
+  pub protocol: U8,
+  pub checksum: U16Be,
+  pub source: U32Be,
+  pub destination: U32Be,
+}
+
+fn header(length: U16) -> Result[Ipv4Header, String] {
+  let h = Ipv4Header {
+    version_ihl: VersionIhl.try_from(4, 5)?,
+    tos: 0,
+    total_length: length,
+    identification: 7,
+    fragment: Fragment.try_from(true, false, 0)?,
+    ttl: 64,
+    protocol: 17,
+    checksum: 0,
+    source: 3232235777,
+    destination: 134744072,
+  }
+  Ok(h)
+}
+
+fn main() effects { Console } {
+  let h = header(28).unwrap()
+  let bytes = h.to_bytes()
+  println(bytes)
+  println(Ipv4Header.byte_len())
+
+  // Decoding checks the length, every byte and every bitfield.
+  let back = Ipv4Header.from_bytes(bytes).unwrap()
+  println(back.version_ihl.version)
+  println(back.fragment.dont_fragment)
+  println(back == h)
+  println(Ipv4Header.from_bytes(bytes.take(19)))
+  println(Ipv4Header.from_bytes(bytes.take(6).push(128).concat(bytes.skip(7))))
+
+  // Writes are range-checked and never truncate.
+  println(back.version_ihl.with_ihl(16))
+  println(back.fragment.with_offset(8191).unwrap().to_bits())
+}

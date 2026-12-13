@@ -156,6 +156,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [AI サービスの拡張](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 許可したローカル接続先での埋め込み、再順位付け、逐次応答と型付きツール要求 | ローカルで応答の逐次受信、引数の型、許可されていない操作の拒否と中止を検査 |
 | [推論の高速化](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | WebGPU の F32 多頭注意と F32・INT8 重みによる単一ヘッド推論 | CPU と GPU のスコアと生成結果を比較し、圧縮した重みと不正な形状を検査 |
 | [C# 連携](crates/shiki-cli/tests/csharp.rs) | `supported` | .NET 8 向けのレコード・列挙型・配列・Option・Result のバインディング | 生成コードを .NET 8 でコンパイル・実行し、値の受け渡しと契約違反を検査 |
+| [ビットフィールドとパケット](crates/shiki-interpreter/tests/layouts.rs) | `supported` | LSB0・MSB0 のビット配置、範囲を検査する構築・書き込み・復号、エンディアン付き整数による固定長のバイト列との変換と、shiki prove でのビットの詰め込みの検証 | 重なり・幅の超過・バイト順のない配置の拒否、ビットとバイトの往復、未使用ビットと長さの誤りの拒否、4 つのバックエンドでの std.binary とのバイト単位の一致を検査 |
 <!-- capabilities:end -->
 
 ## CLI とコード生成

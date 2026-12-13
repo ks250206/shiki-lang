@@ -1735,6 +1735,61 @@ fn nonlinear_timeouts_suggest_a_longer_limit_and_a_lemma() {
 
 #[test]
 #[ignore = "requires z3 (CI)"]
+fn bitfield_example_verifies_bounds_packing_and_round_trips() {
+    let source = include_str!("../../../examples/prove-bitfields.shiki");
+    let out = run(source, &["prove"], false);
+    assert!(out.status.success(), "{}", result(&out));
+    let report = result(&out);
+    assert_eq!(report["status"], "verified");
+    let rows = report["functions"].as_array().unwrap();
+    let proven = rows.iter().filter(|r| r["status"] == "proven").count();
+    assert_eq!(proven, 7, "{report}");
+    // Generated conversions have no source and are not reported.
+    assert!(
+        rows.iter().all(|r| {
+            let name = r["function"].as_str().unwrap();
+            !name.contains("@from") && !name.contains("bits") && !name.starts_with("with_")
+        }),
+        "{report}"
+    );
+    // Wrong claims about the layout have real counterexamples.
+    let layout = &source[..source.find("// 0 <=").unwrap()];
+    for (claim, model) in [
+        // data_offset 8 sets the top bit.
+        (
+            "fn f(c: TcpControl) -> U16\nensures result < 32768u16\n{ c.to_bits() }",
+            "#x08",
+        ),
+        // Bit 0 is FIN, not SYN.
+        (
+            "fn f(c: TcpControl) -> Bool\nensures result == c.syn\n{ c.to_bits() & 1u16 != 0u16 }",
+            "c0_0",
+        ),
+        // with_ fails for 16.
+        (
+            "fn f(c: TcpControl, v: U8) -> Bool\nensures result\n{ c.with_data_offset(v).is_ok() }",
+            "c0_0",
+        ),
+    ] {
+        let out = run(&format!("{layout}{claim}"), &["prove"], false);
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "disproven", "{claim} {row}");
+        assert!(
+            row["counterexample"]["model"]
+                .as_str()
+                .unwrap()
+                .contains(model),
+            "{claim} {row}"
+        );
+    }
+    // Packets are byte arrays: their conversions are not modeled.
+    let packet = "@packet\nstruct P { a: U16Be }\nfn f(p: P) -> Int\nensures result == 2\n{ p.to_bytes().len() }";
+    let out = run(packet, &["prove"], false);
+    assert_eq!(result(&out)["functions"][0]["status"], "unknown");
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
 fn rich_type_example_verifies() {
     let out = run(
         include_str!("../../../examples/prove-rich-types.shiki"),

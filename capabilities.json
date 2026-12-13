@@ -77,6 +77,7 @@
     ["Database drivers", "supported", "Policy-named statements on SQLite and PostgreSQL (v3 protocol, TLS, SCRAM-SHA-256, pooling) through one Db API, typed parameters and rows, transactions and an in-memory Db.handle mock"],
     ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],
     ["Accelerated inference", "supported", "WebGPU F32 multi-head attention and single-head inference with F32 or packed INT8 weights"],
-    ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"]
+    ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"],
+    ["Bitfields and packets", "supported", "Checked @bitfield layouts in LSB0 or MSB0 order, @packet byte headers and U16Be-style endian integers on every backend, with exact bit packing in shiki prove"]
   ]
 }

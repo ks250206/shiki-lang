@@ -1353,6 +1353,10 @@ impl<'a> Globals<'a> {
                 if let Some(w) = Width::named(name) {
                     return Ok(Ty::Fixed(w));
                 }
+                // A byte order is layout, not a value type (ADR 0108).
+                if let Some((base, _)) = shiki_syntax::endian_type(name) {
+                    return Ok(Width::named(base).map_or(Ty::Int, Ty::Fixed));
+                }
                 if let Some(d) = Dtype::named(name) {
                     return Ok(Ty::Narrow(d));
                 }

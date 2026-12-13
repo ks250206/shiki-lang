@@ -534,7 +534,10 @@ impl Server {
                 "Mutex",
                 "Semaphore",
                 "Atomic",
-            ] {
+            ]
+            .into_iter()
+            .chain(shiki_syntax::ENDIAN_TYPES.iter().copied())
+            {
                 add(name, 7);
             }
             for name in [

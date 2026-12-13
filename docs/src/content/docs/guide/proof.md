@@ -491,6 +491,8 @@ Some(1)
 
 全体の例は `examples/prove-rich-types.shiki` にあります。
 
+[ビットフィールド](../bitfields/#配置を静的に検証する)の値は、各フィールドが幅に収まることを仮定して検証します。`to_bits`、`from_bits`、`with_<フィールド>` は配置どおりのビット演算になるので、往復や書き込みの成否を証明できます（`examples/prove-bitfields.shiki`）。
+
 
 ## 分岐内の代入を追う
 

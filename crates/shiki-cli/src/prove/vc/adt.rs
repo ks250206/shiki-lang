@@ -39,7 +39,7 @@ impl Sort {
 
 pub(super) struct Data {
     pub(super) ty: Ty,
-    fields: Option<Vec<String>>,
+    pub(super) fields: Option<Vec<String>>,
     pub(super) variants: Vec<(String, Vec<Sort>)>,
     /// The sorts of a map or a set (ADR 0092).
     pub(super) table: Option<tables::Table>,
@@ -414,7 +414,7 @@ impl<'a> Vc<'a> {
         Ok(())
     }
 
-    fn rebuild(&self, i: usize, parts: Vec<String>) -> String {
+    pub(super) fn rebuild(&self, i: usize, parts: Vec<String>) -> String {
         if parts.is_empty() {
             format!("c{i}_0")
         } else {

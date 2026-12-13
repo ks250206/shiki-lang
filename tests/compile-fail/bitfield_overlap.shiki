@@ -1,0 +1,7 @@
+// SHK-T001
+// Two fields claim bit 4 of the backing value.
+@bitfield(U16, lsb0)
+struct Register {
+  @bits(8) low: U8,
+  @bits(4, at = 4) mode: U8,
+}

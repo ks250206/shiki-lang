@@ -1,0 +1,153 @@
+// Bitfields, packet headers and endian integers (ADR 0108). Every backend
+// must pack, unpack and reject the same bits and bytes.
+import std.binary
+
+// TCP data offset and flags, as drawn in RFC 9293: bit 0 is the most
+// significant bit of the big-endian 16-bit word.
+@bitfield(U16Be, msb0)
+pub struct TcpControl {
+  @bits(4) pub data_offset: U8,
+  @bits(3) reserved: U8,
+  pub ns: Bool,
+  pub cwr: Bool,
+  pub ece: Bool,
+  pub urg: Bool,
+  pub ack: Bool,
+  pub psh: Bool,
+  pub rst: Bool,
+  pub syn: Bool,
+  pub fin: Bool,
+}
+
+// A status register counted from the least significant bit, with a gap
+// (bits 3..7) that must stay zero and an explicitly placed field.
+@bitfield(U16, lsb0)
+struct Status {
+  ready: Bool,
+  @bits(2) mode: U8,
+  @bits(4, at = 8) channel: U32,
+  @bits(4) level: U16,
+}
+
+// A 64-bit word with a full-width U64 field next to narrower ones.
+@bitfield(U64Le, lsb0)
+struct Wide {
+  @bits(40) low: U64,
+  @bits(8) tag: U8,
+  @bits(16) high: U64,
+}
+
+@bitfield(U8, msb0)
+struct VersionIhl {
+  @bits(4) version: U8,
+  @bits(4) ihl: U8,
+}
+
+// Bits 3..7 are unused: a packet that contains it rejects them.
+@bitfield(U8, lsb0)
+struct Options {
+  copied: Bool,
+  @bits(2) class: U8,
+}
+
+@packet
+struct Inner {
+  kind: U8,
+  options: Options,
+  value: I16Le,
+}
+
+@packet
+pub struct Frame {
+  pub version: VersionIhl,
+  pub length: U16Be,
+  pub control: TcpControl,
+  pub checksum: U32Le,
+  pub delta: I32Be,
+  pub stamp: I64Be,
+  pub offset: I64Le,
+  pub sequence: U64Be,
+  pub adjust: I8,
+  pub urgent: Bool,
+  pub inner: Inner,
+}
+
+fn control(offset: U8, syn: Bool, ack: Bool) -> Result[TcpControl, String] {
+  TcpControl.try_from(offset, 0, false, false, false, false, ack, false, false, syn, false)
+}
+
+fn main() effects { Console } {
+  // Typed reads and range-checked writes.
+  let c = control(5, true, true).unwrap()
+  println(c.to_bits())
+  println(c.to_bytes())
+  println(c.data_offset)
+  println(c.syn && c.ack && !c.fin)
+  println(control(16, true, false))
+  println(c.with_data_offset(16))
+  let d = c.with_data_offset(15).unwrap().with_fin(true).unwrap()
+  println(d.to_bits())
+  println(TcpControl.from_bits(d.to_bits()).unwrap() == d)
+  println(TcpControl.from_bits(20513u16).is_ok())
+  println(TcpControl.from_bits(20577u16).unwrap().fin)
+  println(TcpControl.from_bytes([80, 18]).unwrap() == c)
+  println(TcpControl.from_bytes([80]))
+  println(TcpControl.from_bytes([80, 256]))
+  println(TcpControl.byte_len())
+
+  let s = Status.try_from(true, 2, 9, 15).unwrap()
+  println(s.to_bits())
+  println(Status.from_bits(s.to_bits()).unwrap().channel)
+  println(Status.from_bits(8u16))
+  println(Status.try_from(false, 4, 0, 0))
+  println(s.with_channel(16))
+  println(s.with_level(3).unwrap().to_bits())
+
+  let w = Wide.try_from(1099511627775u64, 255, 65535u64).unwrap()
+  println(w.to_bits())
+  println(w.to_bytes())
+  println(Wide.from_bytes(w.to_bytes()).unwrap().high)
+  println(Wide.try_from(1099511627776u64, 0, 0u64).is_err())
+
+  // Packet headers: fixed-length byte round trips.
+  let frame = Frame {
+    version: VersionIhl.try_from(4, 5).unwrap(),
+    length: 1500,
+    control: c,
+    checksum: 4023233417,
+    delta: -2,
+    stamp: -9223372036854775807 - 1,
+    offset: -3,
+    sequence: 18446744073709551615u64,
+    adjust: -128,
+    urgent: true,
+    inner: Inner { kind: 7, options: Options.try_from(true, 3).unwrap(), value: -300 },
+  }
+  let bytes = frame.to_bytes()
+  println(bytes)
+  println(Frame.byte_len())
+  let back = Frame.from_bytes(bytes).unwrap()
+  println(back == frame)
+  println(back.stamp)
+  println(back.sequence)
+  println(back.adjust)
+  println(back.inner.value)
+  println(Frame.from_bytes(bytes.take(10)))
+  // Byte 38 is `urgent`, byte 40 the nested options, byte 42 the last one.
+  println(Frame.from_bytes(bytes.take(38).push(2).concat(bytes.skip(39))))
+  println(Frame.from_bytes(bytes.take(40).push(8).concat(bytes.skip(41))))
+  println(Frame.from_bytes(bytes.take(42).push(-1)))
+  println(Frame.from_bytes(bytes.take(42).push(1)).unwrap().inner.value)
+
+  // Endian integers are their base type; only layouts read the order.
+  let port: U16Be = 443
+  let wire: U32Le = 7
+  println(port + 1u16)
+  println(wire * 2u32)
+
+  // The same bytes as the std.binary helpers of the same width and order.
+  let w2 = binary.writer().write_u16_be(1500).unwrap().write_u32_le(4023233417).unwrap()
+  println(w2.to_bytes() == bytes.skip(1).take(2).concat(bytes.skip(5).take(4)))
+  let (length, _) = binary.reader(bytes).unwrap().read_bytes(1).unwrap().1.read_u16_be().unwrap()
+  println(length == back.length.to_int().unwrap())
+}

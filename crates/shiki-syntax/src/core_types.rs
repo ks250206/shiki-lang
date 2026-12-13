@@ -232,6 +232,34 @@ pub fn bit_method<T: BitOps>(x: T, op: &str, n: i64, flag: bool) -> Option<BitOu
     })
 }
 
+/// The endian-annotated integer types of packet layouts (ADR 0108). Each is
+/// the same value type as its base (`I64Be` is `Int`); the byte order only
+/// decides how a `@packet` or `@bitfield` record writes it. Returns the base
+/// type name and whether the order is big-endian.
+pub fn endian_type(name: &str) -> Option<(&'static str, bool)> {
+    Some(match name {
+        "U16Be" => ("U16", true),
+        "U16Le" => ("U16", false),
+        "U32Be" => ("U32", true),
+        "U32Le" => ("U32", false),
+        "U64Be" => ("U64", true),
+        "U64Le" => ("U64", false),
+        "I16Be" => ("I16", true),
+        "I16Le" => ("I16", false),
+        "I32Be" => ("I32", true),
+        "I32Le" => ("I32", false),
+        "I64Be" => ("I64", true),
+        "I64Le" => ("I64", false),
+        _ => return None,
+    })
+}
+
+/// The endian-annotated type names, for completion and documentation.
+pub const ENDIAN_TYPES: &[&str] = &[
+    "U16Be", "U16Le", "U32Be", "U32Le", "U64Be", "U64Le", "I16Be", "I16Le", "I32Be", "I32Le",
+    "I64Be", "I64Le",
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
     Unit,

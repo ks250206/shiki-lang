@@ -325,6 +325,74 @@ pub struct Struct {
     pub csv_names: std::collections::BTreeMap<String, String>,
     /// JSON wire attributes keyed by the local field name (ADR 0078).
     pub json: std::collections::BTreeMap<String, JsonAttrs>,
+    /// The bit layout of an `@bitfield` record (ADR 0108). The parser
+    /// generates its constructor and conversions; the verifier reads it.
+    pub bitfield: Option<Bitfield>,
+}
+
+/// An `@bitfield(Backing, lsb0 | msb0)` record (ADR 0108): every field is
+/// a `Bool` or an unsigned integer packed into one unsigned backing value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bitfield {
+    pub backing: Width,
+    /// The byte order of `to_bytes` and `from_bytes`, if the record has one:
+    /// `Some(true)` is big-endian. A `U8` backing has bytes in either order.
+    pub big_endian: Option<bool>,
+    pub msb0: bool,
+    pub fields: Vec<BitSlot>,
+}
+
+impl Bitfield {
+    /// The bits of the backing value no field occupies.
+    pub fn unused_mask(&self) -> u128 {
+        let all = mask_bits(self.backing_bits());
+        self.fields
+            .iter()
+            .fold(all, |rest, f| rest & !(mask_bits(f.width) << f.shift))
+    }
+    pub fn backing_bits(&self) -> u32 {
+        match self.backing {
+            Width::I8 | Width::U8 => 8,
+            Width::I16 | Width::U16 => 16,
+            Width::I32 | Width::U32 => 32,
+            Width::U64 => 64,
+            Width::I128 | Width::U128 => 128,
+        }
+    }
+    /// The `Err` of `from_bits` when an unused bit is set.
+    pub fn unused_message(&self, record: &str) -> String {
+        format!(
+            "{record}: unused bits must be zero (mask {:#x})",
+            self.unused_mask()
+        )
+    }
+    /// The `Err` of `with_<field>` for a value wider than the field.
+    pub fn range_message(record: &str, field: &BitSlot) -> String {
+        format!(
+            "{record}.{}: value does not fit in {} bits",
+            field.name, field.width
+        )
+    }
+}
+
+/// The value with the lowest `width` bits set.
+pub fn mask_bits(width: u32) -> u128 {
+    if width >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << width) - 1
+    }
+}
+
+/// One field of a bitfield: `shift` counts from the least significant bit
+/// of the backing value, whatever the declared bit order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BitSlot {
+    pub name: String,
+    /// `None` for `Bool`.
+    pub ty: Option<Width>,
+    pub width: u32,
+    pub shift: u32,
 }
 
 /// `@json(rename = "key", default = literal)` on one record field.

@@ -556,12 +556,15 @@ fn selected(
 }
 
 /// The `try_from`, constructor and `value()` the compiler generates for a
-/// record with an invariant or a newtype. They have no contracts, and every
+/// record with an invariant or a newtype, and the layout conversions. They have no contracts, and every
 /// call is translated at its call site, where the predicate's checks are
 /// obligations of the caller (ADR 0092).
 fn synthesized(f: &shiki_syntax::Function) -> bool {
     use shiki_syntax::ExprKind;
     f.name.text.ends_with("@try_from")
+        // The conversions of `@bitfield` and `@packet` records (ADR 0108):
+        // generated with no source text, so their names have empty spans.
+        || f.name.span.start == f.name.span.end
         || matches!(&f.body.kind, ExprKind::Validated(..))
         || matches!(&f.body.kind, ExprKind::Field(_, field) if field.text == "@inner")
 }
@@ -588,6 +591,10 @@ pub fn run(
         .iter()
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
+        // Layout conversions (ADR 0108) have no source text to report.
+        if f.name.span.start == f.name.span.end {
+            continue;
+        }
         let selected = selected(f, checked, strict);
         let mut row = if !selected {
             json!({"status":"typed"})

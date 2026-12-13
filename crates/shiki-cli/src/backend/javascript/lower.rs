@@ -85,7 +85,9 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         let id = format!("f{i}");
         lower.function(f, &id)?;
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
-        if name == "main" || f.name.public && !name.ends_with("@try_from") {
+        // Generated functions (`T@try_from`, `T@from_bytes`, ...) have no
+        // JavaScript name.
+        if name == "main" || f.name.public && !name.contains('@') {
             bindings::export(&mut lower.module, checked, f, &id, name)?;
         }
     }

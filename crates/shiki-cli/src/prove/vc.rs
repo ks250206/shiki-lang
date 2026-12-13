@@ -9,6 +9,7 @@ mod ghost;
 mod ground;
 mod ieee;
 mod induction;
+mod layout;
 mod tables;
 mod text;
 use adt::{Data, Sort};
@@ -1725,6 +1726,13 @@ impl<'a> Vc<'a> {
             // inline one candidate or assume a result: report `unknown`.
             Method(base, _, _) if matches!(self.checked.type_at(base.span), Some(Ty::Dyn(..))) => {
                 Err(DYNAMIC_DISPATCH)
+            }
+            // The generated methods of an `@bitfield` record (ADR 0108).
+            Method(base, name, args) if self.bitfield_method(base, &name.text, args) => {
+                self.bitfield_expr(base, &name.text, args, e.span)
+            }
+            Call(n, args) if self.bitfield_call(&n.name.text).is_some() => {
+                self.bitfield_from_bits(&n.name.text, args, e.span)
             }
             Method(base, name, args)
                 if matches!(

@@ -220,6 +220,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [AI services](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint | Check incremental delivery, typed arguments, denied operations and cancellation on loopback |
 | [Accelerated inference](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | WebGPU F32 multi-head attention and single-head inference with F32 or packed INT8 weights | Compare CPU and GPU logits and generated text and check packed weights and invalid shapes |
 | [C# bindings](crates/shiki-cli/tests/csharp.rs) | `supported` | .NET 8 native bindings with records, tagged variants, arrays, Option and Result | Compile and run generated bindings with .NET 8 and verify data and contract failures |
+| [Bitfields and packets](crates/shiki-interpreter/tests/layouts.rs) | `supported` | Checked @bitfield layouts in LSB0 or MSB0 order, @packet byte headers and U16Be-style endian integers on every backend, with exact bit packing in shiki prove | Reject overlapping, oversized and byte-order-less layouts, round-trip bits and bytes, reject unused bits and wrong lengths, and match std.binary byte for byte on all four backends |
 <!-- capabilities:end -->
 
 ## CLI
