@@ -17,6 +17,8 @@ pub enum Value {
     Queue(Arc<crate::queue::Queue>, usize),
     Map(Arc<BTreeMap<Key, Value>>, usize),
     Set(Arc<BTreeSet<Key>>),
+    EnumSet(Arc<EnumSet>),
+    EnumMap(Arc<EnumMap>, usize),
     NamedFn(String),
     // Typed storage admits Send payloads only. Its per-run ownership graph
     // rejects back edges before a queue or state cell retains a handle.
@@ -28,12 +30,223 @@ pub enum Value {
     Record(String, Arc<BTreeMap<String, Value>>, usize),
 }
 
+/// Declaration-order metadata for a unit-only enum used by `EnumSet` and `EnumMap` (ADR 0110).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumLayout {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+impl EnumLayout {
+    pub fn new(name: impl Into<String>, variants: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.into(),
+            variants,
+        })
+    }
+
+    pub fn words_len(&self) -> usize {
+        self.variants.len().div_ceil(64)
+    }
+
+    pub fn tail_mask(&self) -> u64 {
+        let rem = self.variants.len() % 64;
+        if rem == 0 {
+            u64::MAX
+        } else {
+            (1u64 << rem) - 1
+        }
+    }
+
+    pub fn ordinal(&self, tag: &str) -> usize {
+        self.variants
+            .iter()
+            .position(|v| v == tag)
+            .expect("checked enum variant")
+    }
+
+    pub fn variant_value(&self, index: usize) -> Value {
+        Value::Variant(self.variants[index].clone(), Arc::from([]), 1)
+    }
+}
+
+/// Compact multi-word bitset over a unit-only enum (ADR 0110).
+/// Unused high bits above `layout.variants.len()` are always zero.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnumSet {
+    pub layout: Arc<EnumLayout>,
+    pub words: Vec<u64>,
+}
+
+impl EnumSet {
+    pub fn empty(layout: Arc<EnumLayout>) -> Self {
+        let words = vec![0u64; layout.words_len()];
+        Self { layout, words }
+    }
+
+    pub fn all(layout: Arc<EnumLayout>) -> Self {
+        let mut words = vec![u64::MAX; layout.words_len()];
+        if let Some(last) = words.last_mut() {
+            *last = layout.tail_mask();
+        }
+        Self { layout, words }
+    }
+
+    pub fn single(layout: Arc<EnumLayout>, tag: &str) -> Self {
+        let mut set = Self::empty(layout);
+        set.set_bit(set.layout.ordinal(tag));
+        set
+    }
+
+    #[inline]
+    pub fn set_bit(&mut self, index: usize) {
+        self.words[index / 64] |= 1u64 << (index % 64);
+    }
+
+    #[inline]
+    pub fn clear_bit(&mut self, index: usize) {
+        self.words[index / 64] &= !(1u64 << (index % 64));
+    }
+
+    #[inline]
+    pub fn has_bit(&self, index: usize) -> bool {
+        (self.words[index / 64] & (1u64 << (index % 64))) != 0
+    }
+
+    pub fn contains_tag(&self, tag: &str) -> bool {
+        self.has_bit(self.layout.ordinal(tag))
+    }
+
+    pub fn len(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        let words = self
+            .words
+            .iter()
+            .zip(&other.words)
+            .map(|(&a, &b)| a | b)
+            .collect();
+        Self {
+            layout: self.layout.clone(),
+            words,
+        }
+    }
+
+    pub fn intersection(&self, other: &Self) -> Self {
+        let words = self
+            .words
+            .iter()
+            .zip(&other.words)
+            .map(|(&a, &b)| a & b)
+            .collect();
+        Self {
+            layout: self.layout.clone(),
+            words,
+        }
+    }
+
+    pub fn difference(&self, other: &Self) -> Self {
+        let words = self
+            .words
+            .iter()
+            .zip(&other.words)
+            .map(|(&a, &b)| a & !b)
+            .collect();
+        Self {
+            layout: self.layout.clone(),
+            words,
+        }
+    }
+
+    pub fn symmetric_difference(&self, other: &Self) -> Self {
+        let words = self
+            .words
+            .iter()
+            .zip(&other.words)
+            .map(|(&a, &b)| a ^ b)
+            .collect();
+        Self {
+            layout: self.layout.clone(),
+            words,
+        }
+    }
+
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(&other.words)
+            .all(|(&a, &b)| (a & !b) == 0)
+    }
+
+    pub fn is_superset(&self, other: &Self) -> bool {
+        other.is_subset(self)
+    }
+
+    /// Variant indices present in the set, strictly in declaration order.
+    pub fn iter_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.len());
+        for (wi, &word) in self.words.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                out.push(wi * 64 + tz);
+                w &= w - 1;
+            }
+        }
+        out
+    }
+
+    pub fn to_values(&self) -> Vec<Value> {
+        self.iter_indices()
+            .into_iter()
+            .map(|i| self.layout.variant_value(i))
+            .collect()
+    }
+}
+
+/// Exhaustive dense map indexed by every variant of a unit-only enum (ADR 0110).
+#[derive(Clone, PartialEq)]
+pub struct EnumMap {
+    pub layout: Arc<EnumLayout>,
+    pub values: Vec<Value>,
+}
+
+impl EnumMap {
+    pub fn get_tag(&self, tag: &str) -> Value {
+        self.values[self.layout.ordinal(tag)].clone()
+    }
+
+    pub fn get_value(&self, key: &Value) -> Value {
+        let Value::Variant(tag, _, _) = key else {
+            unreachable!("checked enum key")
+        };
+        self.get_tag(tag)
+    }
+}
+
 /// One evaluated projection of an assignment target: `p.items[i] = v`
 /// writes `p` through `[Field("items"), Index(i, span)]`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Step<'a> {
     Field(&'a str),
     Index(i64, Span),
+    EnumKey(String),
+}
+
+impl<'a> Step<'a> {
+    pub fn from_index(value: Value, span: Span) -> Self {
+        match value {
+            Value::Lit(Literal::Int(i)) => Self::Index(i, span),
+            Value::Variant(tag, _, _) => Self::EnumKey(tag),
+            _ => unreachable!("checked index"),
+        }
+    }
 }
 
 // Only types with total equality are accepted by Ty::check_key.
@@ -103,6 +316,10 @@ pub enum Source {
         std::ops::Bound<Key>,
         std::ops::Bound<Key>,
     ),
+    EnumSet(Arc<EnumSet>),
+    EnumMapKeys(Arc<EnumMap>),
+    EnumMapValues(Arc<EnumMap>),
+    EnumMapEntries(Arc<EnumMap>),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
 }
@@ -145,6 +362,8 @@ impl PartialEq for Value {
             (Self::Array(a, _), Self::Array(b, _)) => a == b,
             (Self::Map(a, _), Self::Map(b, _)) => a == b,
             (Self::Set(a), Self::Set(b)) => a == b,
+            (Self::EnumSet(a), Self::EnumSet(b)) => a == b,
+            (Self::EnumMap(a, _), Self::EnumMap(b, _)) => a == b,
             (Self::Queue(a, _), Self::Queue(b, _)) => {
                 !a.is_heap() && !b.is_heap() && a.len() == b.len() && a.items() == b.items()
             }
@@ -254,6 +473,26 @@ impl fmt::Display for Value {
                 }
                 f.write_str("}")
             }
+            Self::EnumSet(s) => {
+                f.write_str("EnumSet{")?;
+                for (i, idx) in s.iter_indices().into_iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(s.layout.variants[idx].rsplit("::").next().unwrap())?;
+                }
+                f.write_str("}")
+            }
+            Self::EnumMap(m, _) => {
+                f.write_str("EnumMap{")?;
+                for (i, (tag, v)) in m.layout.variants.iter().zip(&m.values).enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}: {v}", tag.rsplit("::").next().unwrap())?;
+                }
+                f.write_str("}")
+            }
             Self::Array(xs, _) => {
                 f.write_str("[")?;
                 match xs {
@@ -332,8 +571,11 @@ impl Value {
             | Self::Iterator(_, d) => *d,
             #[cfg(not(target_family = "wasm"))]
             Self::Handle(..) => 0,
-            Self::Set(_) => 1,
-            Self::Map(_, d) | Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
+            Self::Set(_) | Self::EnumSet(_) => 1,
+            Self::Map(_, d)
+            | Self::EnumMap(_, d)
+            | Self::Record(_, _, d)
+            | Self::Variant(_, _, d) => *d,
         }
     }
 
@@ -453,6 +695,84 @@ impl Value {
         }
     }
 
+    /// `s = s.insert(e)` or `s = s.remove(e)` in place on an `EnumSet`.
+    pub fn enum_set_mutate_in_place(&mut self, op: &str, key: Value) {
+        let Self::EnumSet(set) = self else {
+            unreachable!("checked enum set")
+        };
+        let Value::Variant(tag, _, _) = key else {
+            unreachable!("checked enum key")
+        };
+        let idx = set.layout.ordinal(&tag);
+        if op == "insert" {
+            if !set.has_bit(idx) {
+                Arc::make_mut(set).set_bit(idx);
+            }
+        } else if set.has_bit(idx) {
+            Arc::make_mut(set).clear_bit(idx);
+        }
+    }
+
+    /// Construct an `EnumMap` with verified nesting depth.
+    pub fn enum_map(layout: Arc<EnumLayout>, values: Vec<Value>, span: Span) -> Fallible<Self> {
+        let depth = Self::depth(values.iter(), span)?;
+        Ok(Self::EnumMap(Arc::new(EnumMap { layout, values }), depth))
+    }
+
+    /// `m = m.set(e, v)` / `m = m.with(e, v)` / `m[e] = v` in place (COW).
+    pub fn enum_map_set_in_place(&mut self, key: Value, val: Value, span: Span) -> Fallible<()> {
+        let Value::Variant(tag, _, _) = key else {
+            unreachable!("checked enum key")
+        };
+        self.enum_map_set_tag(&tag, val, span)
+    }
+
+    pub fn enum_map_set_tag(&mut self, tag: &str, val: Value, span: Span) -> Fallible<()> {
+        let Self::EnumMap(map, depth) = self else {
+            unreachable!("checked enum map")
+        };
+        let idx = map.layout.ordinal(tag);
+        let val_depth = Self::depth(std::iter::once(&val), span)?;
+        let m = Arc::make_mut(map);
+        let old = std::mem::replace(&mut m.values[idx], val);
+        if *depth == 1 || val_depth >= *depth {
+            *depth = (*depth).max(val_depth);
+        } else if 1 + old.shallow_depth() == *depth {
+            *depth = Self::depth(m.values.iter(), span)?;
+        }
+        Ok(())
+    }
+
+    /// Unified indexing for `Array[T]` (by `Int`) and `EnumMap[E, T]` (by unit enum `E`).
+    pub fn index(&self, key: &Value, span: Span) -> Fallible<Value> {
+        match self {
+            Self::Array(..) => self.at(key.integer(), span),
+            Self::EnumMap(m, _) => Ok(m.get_value(key)),
+            _ => unreachable!("checked indexable"),
+        }
+    }
+
+    /// Bounds check before RHS evaluation for `a[i] = v` or `m[e] = v`.
+    pub fn check_index(&self, key: &Value, span: Span) -> Fallible<()> {
+        match self {
+            Self::Array(..) => {
+                self.array_bounds(key.integer(), span)?;
+                Ok(())
+            }
+            Self::EnumMap(..) => Ok(()),
+            _ => unreachable!("checked indexable"),
+        }
+    }
+
+    /// Unified element write for `a[i] = v` and `m[e] = v`.
+    pub fn replace_index(&mut self, key: Value, item: Value, span: Span) -> Fallible<()> {
+        match self {
+            Self::Array(..) => self.replace_item(key.integer(), item, span),
+            Self::EnumMap(..) => self.enum_map_set_in_place(key, item, span),
+            _ => unreachable!("checked indexable"),
+        }
+    }
+
     pub fn string_append_in_place(&mut self, rhs: Value) {
         let (Self::Lit(Literal::String(dst)), Self::Lit(Literal::String(src))) = (self, rhs) else {
             unreachable!("checked string")
@@ -506,6 +826,7 @@ impl Value {
                 (Step::Index(i, span), Self::Array(crate::array::Buffer::Values(xs), _)) => {
                     &xs[crate::array::offset(*i, xs.len(), *span)?]
                 }
+                (Step::EnumKey(tag), Self::EnumMap(m, _)) => &m.values[m.layout.ordinal(tag)],
                 // Packed elements are scalars, which have no projections.
                 _ => unreachable!("checked place"),
             };
@@ -531,6 +852,12 @@ impl Value {
         match last {
             Step::Field(name) => Ok(container.field(name)),
             Step::Index(i, span) => container.at(*i, *span),
+            Step::EnumKey(tag) => {
+                let Self::EnumMap(m, _) = container else {
+                    unreachable!("checked enum map")
+                };
+                Ok(m.get_tag(tag))
+            }
         }
     }
 
@@ -579,6 +906,21 @@ impl Value {
                     *depth = Self::depth(xs.iter(), span)?;
                 }
             }
+            (Step::EnumKey(tag), this @ Self::EnumMap(..)) if rest.is_empty() => {
+                this.enum_map_set_tag(tag, item, span)?;
+            }
+            (Step::EnumKey(tag), Self::EnumMap(map, depth)) => {
+                let idx = map.layout.ordinal(tag);
+                let m = Arc::make_mut(map);
+                let before = m.values[idx].shallow_depth();
+                m.values[idx].write_place(rest, item, span)?;
+                let after = m.values[idx].shallow_depth();
+                if after >= *depth {
+                    *depth = after + 1;
+                } else if before + 1 == *depth {
+                    *depth = Self::depth(m.values.iter(), span)?;
+                }
+            }
             _ => unreachable!("checked place"),
         }
         Ok(())
@@ -607,6 +949,8 @@ impl Value {
             Self::Array(xs, d) => (Source::Array(xs.clone()).pipeline(), *d),
             Self::Map(map, d) => (Source::Keys(map.clone()).pipeline(), *d),
             Self::Set(keys) => (Source::Set(keys.clone()).pipeline(), 1),
+            Self::EnumSet(set) => (Source::EnumSet(set.clone()).pipeline(), 1),
+            Self::EnumMap(map, d) => (Source::EnumMapKeys(map.clone()).pipeline(), *d),
             Self::Iterator(p, d) => (p.clone(), *d),
             _ => unreachable!("checked iterable"),
         }

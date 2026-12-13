@@ -23,6 +23,8 @@ pub enum Shape {
     Tuple(Vec<Self>),
     Record(String, BTreeMap<String, Self>, Box<Wire>),
     Variants(BTreeMap<String, Vec<Self>>),
+    EnumSet(String, Vec<String>),
+    EnumMap(String, Vec<String>, Box<Self>),
 }
 
 /// A constant used when a JSON key is absent (ADR 0078).
@@ -584,6 +586,73 @@ impl<'a> Reader<'a> {
                 self.expect('}')?;
                 variant(tag, values)
             }
+            Shape::EnumSet(name, variants) => {
+                self.expect('[')?;
+                self.space();
+                let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
+                let mut set = crate::value::EnumSet::empty(layout);
+                if !self.eat(']') {
+                    loop {
+                        self.count()?;
+                        let key = self.quoted_cow()?;
+                        let idx = variants
+                            .iter()
+                            .position(|tag| short(tag) == key.as_ref())
+                            .ok_or_else(|| unknown("variant", &key))?;
+                        set.set_bit(idx);
+                        self.space();
+                        if self.eat(']') {
+                            break;
+                        }
+                        self.expect(',')?;
+                    }
+                }
+                Ok(V::EnumSet(std::sync::Arc::new(set)))
+            }
+            Shape::EnumMap(name, variants, value_shape) => {
+                self.expect('{')?;
+                self.space();
+                let mut slots: Vec<Option<V>> = vec![None; variants.len()];
+                let mut ignored = std::collections::BTreeSet::new();
+                if !self.eat('}') {
+                    loop {
+                        let key = self.quoted_cow()?;
+                        match variants.iter().position(|tag| short(tag) == key.as_ref()) {
+                            Some(idx) => {
+                                if slots[idx].is_some() {
+                                    return Err(format!("duplicate variant {key}"));
+                                }
+                                self.expect(':')?;
+                                let v =
+                                    self.json(value_shape).map_err(|e| format!("{key}: {e}"))?;
+                                slots[idx] = Some(v);
+                            }
+                            None if self.lenient => {
+                                if !ignored.insert(key.clone()) {
+                                    return Err(format!("duplicate key {key}"));
+                                }
+                                self.expect(':')?;
+                                self.skip().map_err(|e| format!("{key}: {e}"))?;
+                            }
+                            None => return Err(unknown("variant", &key)),
+                        }
+                        self.space();
+                        if self.eat('}') {
+                            break;
+                        }
+                        self.expect(',')?;
+                    }
+                }
+                let mut values = Vec::with_capacity(variants.len());
+                for (i, slot) in slots.into_iter().enumerate() {
+                    match slot {
+                        Some(v) => values.push(v),
+                        None => return Err(format!("missing variant {}", short(&variants[i]))),
+                    }
+                }
+                let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
+                checked(V::enum_map(layout, values, Span::default()))
+            }
         }
     }
 }
@@ -784,6 +853,28 @@ impl Shape {
                 quote(short(tag), out)?;
                 out.push(':');
                 write_fields(&tags[tag], values, out, declared)?;
+                out.push('}');
+            }
+            (Self::EnumSet(_, _), V::EnumSet(set)) => {
+                out.push('[');
+                for (i, idx) in set.iter_indices().into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    quote(short(&set.layout.variants[idx]), out)?;
+                }
+                out.push(']');
+            }
+            (Self::EnumMap(_, _, value_shape), V::EnumMap(map, _)) => {
+                out.push('{');
+                for (i, (tag, val)) in map.layout.variants.iter().zip(&map.values).enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    quote(short(tag), out)?;
+                    out.push(':');
+                    value_shape.write(val, out, declared)?;
+                }
                 out.push('}');
             }
             _ => unreachable!("checked shape"),

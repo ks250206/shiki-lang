@@ -77,11 +77,11 @@ impl Globals<'_> {
                         }
                     }
                 }
-                Ty::Map(k, v) | Ty::Result(k, v) => pending.extend([
+                Ty::Map(k, v) | Ty::EnumMap(k, v) | Ty::Result(k, v) => pending.extend([
                     (k.as_ref(), template, required),
                     (v.as_ref(), template, required),
                 ]),
-                Ty::Option(t) | Ty::Set(t) | Ty::Array(t) | Ty::Sized(t, _) => {
+                Ty::Option(t) | Ty::Set(t) | Ty::EnumSet(t) | Ty::Array(t) | Ty::Sized(t, _) => {
                     pending.push((t, template, required))
                 }
                 // Workers only share the synchronized handle. Its contents

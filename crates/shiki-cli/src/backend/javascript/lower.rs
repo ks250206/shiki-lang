@@ -716,35 +716,196 @@ impl Lower<'_> {
         }
         let bits = width(ty);
         match op {
-            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
-            | "saturating_add" | "wrapping_add" | "to_int" | "to_string" | "to_f64"
-            | "to_int_round" | "to_f64_round" | "is_finite" | "abs" | "sqrt" | "sin" | "cos"
-            | "exp" | "tanh" | "ln" | "len" | "is_empty" | "get" | "first" | "last" | "join"
-            | "push" | "slice" | "zip" | "insert" | "remove" | "contains_key" | "contains"
-            | "keys" | "values" | "iter" | "map" | "filter" | "take" | "collect" | "fold"
-            | "enumerate" | "trim" | "split" | "byte_len" | "skip" | "take_while"
-            | "skip_while" | "any" | "all" | "find_map" | "count" | "position" | "filter_map"
-            | "find" | "reduce" | "try_fold" | "sorted" | "lines" | "join_path" | "parent"
-            | "file_name" | "to_fixed" | "starts_with" | "ends_with" | "unwrap_or" | "is_none"
-            | "and_then" | "or_else" | "unwrap" | "expect" | "unwrap_or_else" | "ok" | "err"
-            | "is_some" | "is_ok" | "is_err" | "ok_or" | "map_err" | "stop_gradient" | "floor"
-            | "ceil" | "round" | "trunc" | "min" | "max" | "clamp" | "pow" | "powi" | "tan"
-            | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "log10" | "log2" | "hypot"
-            | "signum" | "replace" | "to_lower" | "to_upper" | "chars" | "substring"
-            | "split_whitespace" | "repeat" | "pad_start" | "pad_end" | "format"
-            | "coordinates" | "sort_by" | "sort_by_key" | "index_of" | "dedup" | "unique"
-            | "windows" | "chunks" | "concat" | "extend" | "reverse" | "entries" | "nth"
-            | "front" | "back" | "peek" | "pop" | "pop_front" | "pop_back" | "push_front"
-            | "push_back" | "min_key" | "max_key" | "range" | "range_inclusive" | "to_deque"
-            | "to_sorted_map" | "to_sorted_set" | "to_min_heap" | "to_max_heap"
-            | "to_min_heap_by_key" | "to_max_heap_by_key" | "min_by_key" | "max_by_key" | "rev"
-            | "chain" | "flat_map" | "step_by" | "trim_start" | "trim_end" | "trim_matches"
-            | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "rfind"
-            | "splitn" | "replacen" | "is_ascii" | "eq_ignore_case" | "count_ones"
-            | "count_zeros" | "leading_zeros" | "trailing_zeros" | "rotate_left"
-            | "rotate_right" | "swap_bytes" | "bit" | "with_bit" | "is_permutation_of" | "add"
-            | "sub" | "mul" | "div" | "scale" | "add_scaled" | "shift" | "shift2d" | "roll2d"
-            | "stencil2d" | "select" => Ok(format!(
+            "checked_add"
+            | "checked_sub"
+            | "checked_mul"
+            | "checked_div"
+            | "checked_rem"
+            | "saturating_add"
+            | "wrapping_add"
+            | "to_int"
+            | "to_string"
+            | "to_f64"
+            | "to_int_round"
+            | "to_f64_round"
+            | "is_finite"
+            | "abs"
+            | "sqrt"
+            | "sin"
+            | "cos"
+            | "exp"
+            | "tanh"
+            | "ln"
+            | "len"
+            | "is_empty"
+            | "get"
+            | "first"
+            | "last"
+            | "join"
+            | "push"
+            | "slice"
+            | "zip"
+            | "insert"
+            | "remove"
+            | "contains_key"
+            | "contains"
+            | "keys"
+            | "values"
+            | "iter"
+            | "map"
+            | "filter"
+            | "take"
+            | "collect"
+            | "fold"
+            | "enumerate"
+            | "trim"
+            | "split"
+            | "byte_len"
+            | "skip"
+            | "take_while"
+            | "skip_while"
+            | "any"
+            | "all"
+            | "find_map"
+            | "count"
+            | "position"
+            | "filter_map"
+            | "find"
+            | "reduce"
+            | "try_fold"
+            | "sorted"
+            | "lines"
+            | "join_path"
+            | "parent"
+            | "file_name"
+            | "to_fixed"
+            | "starts_with"
+            | "ends_with"
+            | "unwrap_or"
+            | "is_none"
+            | "and_then"
+            | "or_else"
+            | "unwrap"
+            | "expect"
+            | "unwrap_or_else"
+            | "ok"
+            | "err"
+            | "is_some"
+            | "is_ok"
+            | "is_err"
+            | "ok_or"
+            | "map_err"
+            | "stop_gradient"
+            | "floor"
+            | "ceil"
+            | "round"
+            | "trunc"
+            | "min"
+            | "max"
+            | "clamp"
+            | "pow"
+            | "powi"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "sinh"
+            | "cosh"
+            | "log10"
+            | "log2"
+            | "hypot"
+            | "signum"
+            | "replace"
+            | "to_lower"
+            | "to_upper"
+            | "chars"
+            | "substring"
+            | "split_whitespace"
+            | "repeat"
+            | "pad_start"
+            | "pad_end"
+            | "format"
+            | "coordinates"
+            | "sort_by"
+            | "sort_by_key"
+            | "index_of"
+            | "dedup"
+            | "unique"
+            | "windows"
+            | "chunks"
+            | "concat"
+            | "extend"
+            | "reverse"
+            | "entries"
+            | "nth"
+            | "front"
+            | "back"
+            | "peek"
+            | "pop"
+            | "pop_front"
+            | "pop_back"
+            | "push_front"
+            | "push_back"
+            | "min_key"
+            | "max_key"
+            | "range"
+            | "range_inclusive"
+            | "to_deque"
+            | "to_sorted_map"
+            | "to_sorted_set"
+            | "to_min_heap"
+            | "to_max_heap"
+            | "to_min_heap_by_key"
+            | "to_max_heap_by_key"
+            | "min_by_key"
+            | "max_by_key"
+            | "rev"
+            | "chain"
+            | "flat_map"
+            | "step_by"
+            | "trim_start"
+            | "trim_end"
+            | "trim_matches"
+            | "strip_prefix"
+            | "strip_suffix"
+            | "split_once"
+            | "rsplit_once"
+            | "rfind"
+            | "splitn"
+            | "replacen"
+            | "is_ascii"
+            | "eq_ignore_case"
+            | "count_ones"
+            | "count_zeros"
+            | "leading_zeros"
+            | "trailing_zeros"
+            | "rotate_left"
+            | "rotate_right"
+            | "swap_bytes"
+            | "bit"
+            | "with_bit"
+            | "is_permutation_of"
+            | "add"
+            | "sub"
+            | "mul"
+            | "div"
+            | "scale"
+            | "add_scaled"
+            | "shift"
+            | "shift2d"
+            | "roll2d"
+            | "stencil2d"
+            | "select"
+            | "union"
+            | "intersection"
+            | "difference"
+            | "symmetric_difference"
+            | "is_subset"
+            | "is_superset"
+            | "to_array"
+            | "set"
+            | "with" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
@@ -884,6 +1045,36 @@ impl Lower<'_> {
                         }
                         "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" | "SortedSet.new" => format!("aggregate(new Set(), [], {pos})"),
+                        "EnumSet.empty" | "EnumSet.all" | "EnumSet.single"
+                        | "EnumSet.from_array" | "EnumMap.filled" | "EnumMap.from_fn" => {
+                            let (enum_name, variants) = self
+                                .checked
+                                .enum_layout(n.span)
+                                .ok_or_else(|| unsupported(s, name))?;
+                            let vs = variants
+                                .iter()
+                                .map(|v| quote(v))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let en = quote(enum_name);
+                            match name {
+                                "EnumSet.empty" => format!("enumSet({en}, [{vs}], 0n, {pos})"),
+                                "EnumSet.all" => format!("enumSetAll({en}, [{vs}], {pos})"),
+                                "EnumSet.single" => {
+                                    format!("enumSetSingle({en}, [{vs}], {a}, {pos})")
+                                }
+                                "EnumSet.from_array" => {
+                                    format!("enumSetFromArray({en}, [{vs}], {a}, {pos})")
+                                }
+                                "EnumMap.filled" => {
+                                    format!("enumMapFilled({en}, [{vs}], {a}, {pos})")
+                                }
+                                "EnumMap.from_fn" => {
+                                    format!("enumMapFromFn($ctx, {en}, [{vs}], {a}, {pos})")
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
                         _ => return Err(unsupported(s, name)),
                     }
                 }
@@ -924,15 +1115,37 @@ impl Lower<'_> {
             Index(v, i) => format!("at({}, {}, {})", self.expr(v)?, self.expr(i)?, site(i.span)),
             Method(v, n, args) => self.method(v, n, args, s)?,
             Struct(n, fields) | Validated(n, fields) => {
-                let mut parts = vec![];
-                for (field, expr) in fields {
-                    parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
+                if let Some(slots) = self.checked.enum_map_slots(n.span) {
+                    let (enum_name, variants) = self
+                        .checked
+                        .enum_layout(n.span)
+                        .ok_or_else(|| unsupported(s, "EnumMap"))?;
+                    let mut ordered = vec![String::new(); variants.len()];
+                    for ((_, expr), &slot) in fields.iter().zip(slots) {
+                        let val = self.expr(expr)?;
+                        ordered[slot] = self.temp(expr.span, val);
+                    }
+                    let vs = variants
+                        .iter()
+                        .map(|v| quote(v))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "enumMap({}, [{vs}], [{}], {pos})",
+                        quote(enum_name),
+                        ordered.join(", ")
+                    )
+                } else {
+                    let mut parts = vec![];
+                    for (field, expr) in fields {
+                        parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
+                    }
+                    format!(
+                        "record({}, {{{}}}, {pos})",
+                        quote(&n.text),
+                        parts.join(", ")
+                    )
                 }
-                format!(
-                    "record({}, {{{}}}, {pos})",
-                    quote(&n.text),
-                    parts.join(", ")
-                )
             }
             // Fields first, in source order, then the base. Hoist each field so
             // a pure trapping expression (e.g. `1 / 0`) runs before `base`.

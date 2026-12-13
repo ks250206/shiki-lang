@@ -171,6 +171,14 @@ impl Item {
                     items.len() + items.keys().map(key_size).sum::<usize>()
                 }
                 Value::Set(items) => items.len() + items.iter().map(key_size).sum::<usize>(),
+                Value::EnumSet(set) => set.words.len() * 8 + 8,
+                Value::EnumMap(map, _) => {
+                    if map.values.len() > LIMIT {
+                        return Err("message exceeds 64 KiB".into());
+                    }
+                    pending.extend(map.values.iter().map(|value| (value, depth + 1)));
+                    map.values.len() * 8 + 8
+                }
                 _ => return Err("value cannot be transferred".into()),
             };
             if bytes > LIMIT {

@@ -4,6 +4,7 @@
 mod adt;
 mod arrays;
 mod bits;
+mod enums;
 mod ghost;
 mod ground;
 mod ieee;
@@ -880,6 +881,13 @@ impl<'a> Vc<'a> {
                         && let Some(index) = Place::element(path) =>
                 {
                     self.assign_array(n, index, op, rhs)?;
+                }
+                Statement::Assign(n, path, op, rhs)
+                    if !self.in_spec
+                        && let Some(Some(index)) = Place::element(path)
+                        && self.is_enum_map_local(&n.text) =>
+                {
+                    self.assign_enum_map(n, index, op, rhs)?;
                 }
                 // `xs[i] = v` keeps its own reason below.
                 Statement::Assign(n, path, op, rhs)
@@ -1766,6 +1774,9 @@ impl<'a> Vc<'a> {
             Method(base, name, args) if self.is_table(base) => {
                 self.table_method(base, &name.text, args)
             }
+            Method(base, name, args) if self.is_enum_coll(base) => {
+                self.enum_coll_method(base, &name.text, args)
+            }
             Method(base, name, args)
                 if args.is_empty() && matches!(name.text.as_str(), "len" | "is_empty") =>
             {
@@ -1781,6 +1792,9 @@ impl<'a> Vc<'a> {
             {
                 self.numeric_method(base, &name.text, args, e.span)
             }
+            Struct(n, fields) if self.checked.enum_map_slots(n.span).is_some() => {
+                self.enum_map_literal_vc(e.span, n.span, fields)
+            }
             Struct(_, fields) => self.record(e.span, fields),
             Update(_, fields, base) => self.update(e.span, fields, base),
             Match(base, arms) => self.alternatives(e.span, base, arms),
@@ -1792,6 +1806,7 @@ impl<'a> Vc<'a> {
                 self.newtype_value(base)
             }
             Method(base, name, args) if args.is_empty() => self.inspect_tag(base, &name.text),
+            Index(base, index) if self.is_enum_map(base) => self.enum_map_index(base, index),
             Index(base, index) => {
                 let array = self.array(base)?;
                 let i = self.expr(index)?;
@@ -1829,6 +1844,19 @@ impl<'a> Vc<'a> {
                 if args.is_empty() && matches!(n.text.as_str(), "Map.new" | "Set.new") =>
             {
                 self.empty_table(e.span)
+            }
+            Call(n, args)
+                if matches!(
+                    n.text.as_str(),
+                    "EnumSet.empty"
+                        | "EnumSet.all"
+                        | "EnumSet.single"
+                        | "EnumSet.from_array"
+                        | "EnumMap.filled"
+                        | "EnumMap.from_fn"
+                ) =>
+            {
+                self.enum_coll_call(e.span, &n.text, args)
             }
             Call(n, args) => self.construct(e.span, n, args),
             _ => Err("outside the supported verification subset"),

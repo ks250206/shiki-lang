@@ -36,6 +36,8 @@ pub enum Ty {
     Sized(Box<Ty>, Vec<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
+    EnumSet(Box<Ty>),
+    EnumMap(Box<Ty>, Box<Ty>),
     Deque(Box<Ty>),
     BinaryHeap(Box<Ty>),
     Iterator(Box<Ty>),
@@ -94,6 +96,8 @@ impl fmt::Display for Ty {
                 f.write_str(if tuple { ")" } else { "]" })
             }
             Self::Map(k, v) => write!(f, "Map[{k}, {v}]"),
+            Self::EnumSet(e) => write!(f, "EnumSet[{e}]"),
+            Self::EnumMap(e, v) => write!(f, "EnumMap[{e}, {v}]"),
             Self::Deque(t) => write!(f, "Deque[{t}]"),
             Self::BinaryHeap(t) => write!(f, "BinaryHeap[{t}]"),
             Self::Set(t) => write!(f, "Set[{t}]"),
@@ -228,6 +232,8 @@ impl Ty {
             Self::Shape(dt, dims) => Self::tensor(*dt, dims.iter().map(sub).collect()),
             Self::Named(n, args) => Self::Named(n.clone(), args.iter().map(sub).collect()),
             Self::Map(k, v) => Self::Map(Box::new(sub(k)), Box::new(sub(v))),
+            Self::EnumSet(e) => Self::EnumSet(Box::new(sub(e))),
+            Self::EnumMap(e, v) => Self::EnumMap(Box::new(sub(e)), Box::new(sub(v))),
             Self::Deque(t) => Self::Deque(Box::new(sub(t))),
             Self::BinaryHeap(t) => Self::BinaryHeap(Box::new(sub(t))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
@@ -256,12 +262,15 @@ impl Ty {
             Self::Deque(t)
             | Self::BinaryHeap(t)
             | Self::Set(t)
+            | Self::EnumSet(t)
             | Self::Option(t)
             | Self::Array(t)
             | Self::Iterator(t)
             | Self::Shared(_, t) => t.any_var(pred),
             Self::Function(p, r, _) => p.iter().any(|t| t.any_var(pred)) || r.any_var(pred),
-            Self::Result(t, e) | Self::Map(t, e) => t.any_var(pred) || e.any_var(pred),
+            Self::Result(t, e) | Self::Map(t, e) | Self::EnumMap(t, e) => {
+                t.any_var(pred) || e.any_var(pred)
+            }
             _ => false,
         }
     }
@@ -278,12 +287,15 @@ impl Ty {
             Self::Deque(t)
             | Self::BinaryHeap(t)
             | Self::Set(t)
+            | Self::EnumSet(t)
             | Self::Option(t)
             | Self::Array(t)
             | Self::Iterator(t)
             | Self::Shared(_, t) => t.mentions_dyn(),
             Self::Function(p, r, _) => p.iter().any(Self::mentions_dyn) || r.mentions_dyn(),
-            Self::Result(t, e) | Self::Map(t, e) => t.mentions_dyn() || e.mentions_dyn(),
+            Self::Result(t, e) | Self::Map(t, e) | Self::EnumMap(t, e) => {
+                t.mentions_dyn() || e.mentions_dyn()
+            }
             _ => false,
         }
     }
@@ -330,6 +342,7 @@ impl Inference {
             | Ty::Deque(a)
             | Ty::BinaryHeap(a)
             | Ty::Set(a)
+            | Ty::EnumSet(a)
             | Ty::Array(a)
             | Ty::Iterator(a)
             | Ty::Shared(_, a) => self.occurs(var, a),
@@ -338,7 +351,9 @@ impl Inference {
             Ty::Function(params, result, _) => {
                 params.iter().any(|p| self.occurs(var, p)) || self.occurs(var, result)
             }
-            Ty::Result(a, b) | Ty::Map(a, b) => self.occurs(var, a) || self.occurs(var, b),
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::EnumMap(a, b) => {
+                self.occurs(var, a) || self.occurs(var, b)
+            }
             _ => false,
         }
     }
@@ -354,6 +369,7 @@ impl Inference {
             | (Ty::Deque(x), Ty::Deque(y))
             | (Ty::BinaryHeap(x), Ty::BinaryHeap(y))
             | (Ty::Set(x), Ty::Set(y))
+            | (Ty::EnumSet(x), Ty::EnumSet(y))
             | (Ty::Array(x), Ty::Array(y))
             | (Ty::Iterator(x), Ty::Iterator(y)) => self.same(x, y),
             (Ty::Shared(n, x), Ty::Shared(m, y)) => n == m && self.same(x, y),
@@ -374,9 +390,9 @@ impl Inference {
                     && px.iter().zip(py).all(|(x, y)| self.same(x, y))
                     && self.same(rx, ry)
             }
-            (Ty::Result(x1, x2), Ty::Result(y1, y2)) | (Ty::Map(x1, x2), Ty::Map(y1, y2)) => {
-                self.same(x1, y1) && self.same(x2, y2)
-            }
+            (Ty::Result(x1, x2), Ty::Result(y1, y2))
+            | (Ty::Map(x1, x2), Ty::Map(y1, y2))
+            | (Ty::EnumMap(x1, x2), Ty::EnumMap(y1, y2)) => self.same(x1, y1) && self.same(x2, y2),
             (Ty::Var(i), Ty::Var(j)) => i == j,
             (Ty::Var(_), _) | (_, Ty::Var(_)) => false,
             _ => a == b,
@@ -393,11 +409,12 @@ impl Inference {
             Ty::Deque(a)
             | Ty::BinaryHeap(a)
             | Ty::Set(a)
+            | Ty::EnumSet(a)
             | Ty::Option(a)
             | Ty::Array(a)
             | Ty::Iterator(a)
             | Ty::Shared(_, a) => self.mentions_dyn_ref(a),
-            Ty::Result(a, b) | Ty::Map(a, b) => {
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::EnumMap(a, b) => {
                 self.mentions_dyn_ref(a) || self.mentions_dyn_ref(b)
             }
             Ty::Function(params, result, _) => {
@@ -458,6 +475,7 @@ impl Inference {
             | (Ty::Deque(a), Ty::Deque(b))
             | (Ty::BinaryHeap(a), Ty::BinaryHeap(b))
             | (Ty::Set(a), Ty::Set(b))
+            | (Ty::EnumSet(a), Ty::EnumSet(b))
             | (Ty::Array(a), Ty::Array(b))
             | (Ty::Iterator(a), Ty::Iterator(b)) => self.unify(a, b, span),
             (Ty::Shared(n, a), Ty::Shared(m, b)) if n == m => self.unify(a, b, span),
@@ -504,7 +522,9 @@ impl Inference {
                 }
                 self.unify(r, s, span)
             }
-            (Ty::Result(a, e), Ty::Result(b, f)) | (Ty::Map(a, e), Ty::Map(b, f)) => {
+            (Ty::Result(a, e), Ty::Result(b, f))
+            | (Ty::Map(a, e), Ty::Map(b, f))
+            | (Ty::EnumMap(a, e), Ty::EnumMap(b, f)) => {
                 self.unify(a, b, span)?;
                 self.unify(e, f, span)
             }
@@ -661,6 +681,14 @@ pub struct Globals<'a> {
     /// JSON wire form of each source record (ADR 0078).
     pub json_wire: HashMap<String, crate::codec::Wire>,
     pub enums: HashMap<String, Vec<String>>,
+    /// Declaration-order variants and first payload-bearing variant (if any) per enum,
+    /// populated before resolving aliases/structs so `EnumSet[E]`/`EnumMap[E, T]` can be
+    /// validated anywhere in the program (ADR 0110).
+    enum_info: HashMap<String, (Vec<String>, Option<String>)>,
+    /// Resolved enum layouts at `EnumSet`/`EnumMap` construction spans (ADR 0110).
+    pub enum_layouts: HashMap<Span, std::sync::Arc<crate::value::EnumLayout>>,
+    /// Source-order variant slot indices for `EnumMap { ... }` literals (ADR 0110).
+    pub enum_map_slots: HashMap<Span, Vec<usize>>,
     parameters: HashMap<String, Vec<String>>,
     const_slots: HashMap<String, Vec<bool>>,
     aliases: HashMap<String, Ty>,
@@ -848,6 +876,15 @@ impl<'a> Globals<'a> {
                 .filter(|e| e.affine)
                 .map(|e| e.name.text.clone()),
         );
+        for e in &program.enums {
+            let tags = e.variants.iter().map(|(v, _)| v.text.clone()).collect();
+            let payload = e
+                .variants
+                .iter()
+                .find(|(_, fields)| !fields.is_empty())
+                .map(|(v, _)| v.text.clone());
+            g.enum_info.insert(e.name.text.clone(), (tags, payload));
+        }
         g.collect_aliases(program)?;
         g.collect_copy_slots(program)?;
         for alias in &program.aliases {
@@ -1212,7 +1249,7 @@ impl<'a> Globals<'a> {
             }
             if matches!(
                 name.as_str(),
-                "Deque" | "BinaryHeap" | "SortedMap" | "SortedSet"
+                "Deque" | "BinaryHeap" | "SortedMap" | "SortedSet" | "EnumSet" | "EnumMap"
             ) {
                 return Ok(match (name.as_str(), args.as_slice()) {
                     ("Deque", [t]) => Ty::Deque(Box::new(resolve(t)?)),
@@ -1226,6 +1263,16 @@ impl<'a> Globals<'a> {
                         let key = resolve(k)?;
                         key.check_key(span)?;
                         Ty::Map(Box::new(key), Box::new(resolve(v)?))
+                    }
+                    ("EnumSet", [e]) => {
+                        let key = resolve(e)?;
+                        self.check_unit_enum(&key, "EnumSet", span)?;
+                        Ty::EnumSet(Box::new(key))
+                    }
+                    ("EnumMap", [e, v]) => {
+                        let key = resolve(e)?;
+                        self.check_unit_enum(&key, "EnumMap", span)?;
+                        Ty::EnumMap(Box::new(key), Box::new(resolve(v)?))
                     }
                     _ => {
                         return Err(Diagnostic::new(
@@ -1481,6 +1528,55 @@ impl Globals<'_> {
             .and_then(|r| r.get(&field.text))
             .ok_or_else(|| unknown(field))
     }
+    pub fn check_unit_enum<'s>(
+        &'s self,
+        ty: &Ty,
+        container: &str,
+        span: Span,
+    ) -> Fallible<(&'s str, &'s [String])> {
+        let Ty::Named(name, _) = ty else {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                span,
+                format!("{container} requires a unit-only enum, found {ty}"),
+            ));
+        };
+        let Some((tags, payload)) = self.enum_info.get(name) else {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                span,
+                format!("{container} requires a unit-only enum, found {ty}"),
+            ));
+        };
+        if self.affine.contains(name) {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                span,
+                format!(
+                    "{container} requires a non-affine unit-only enum, found {}",
+                    display_name(name)
+                ),
+            ));
+        }
+        if let Some(variant) = payload {
+            let short = variant.rsplit("::").next().unwrap();
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                span,
+                format!(
+                    "{container} requires a unit-only enum; '{}' has payload variant '{short}'",
+                    display_name(name)
+                ),
+            ));
+        }
+        let stored_name = self.enum_info.get_key_value(name).unwrap().0.as_str();
+        Ok((stored_name, tags.as_slice()))
+    }
+
+    pub fn has_type_name(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
     pub fn variant_count(&self, variant: &str) -> usize {
         match variant {
             TUPLE => 1,
@@ -1501,7 +1597,12 @@ impl Globals<'_> {
             | Ty::Iterator(_)
             | Ty::Dyn(..)
             | Ty::Function(..) => false,
-            Ty::Deque(t) | Ty::Map(_, t) | Ty::Array(t) | Ty::Sized(t, _) | Ty::Option(t) => {
+            Ty::Deque(t)
+            | Ty::Map(_, t)
+            | Ty::EnumMap(_, t)
+            | Ty::Array(t)
+            | Ty::Sized(t, _)
+            | Ty::Option(t) => {
                 self.equatable(t, seen)
             }
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),

@@ -145,6 +145,27 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
             map.insert(short_tag.to_owned(), J::Array(arr));
             J::Object(map)
         }
+        (Shape::EnumSet(_, _), V::EnumSet(set)) => {
+            let indices = set.iter_indices();
+            charge(bytes, indices.len().saturating_add(1).max(2))?;
+            let mut out = Vec::with_capacity(indices.len());
+            for idx in indices {
+                let s = short(&set.layout.variants[idx]);
+                charge(bytes, s.len())?;
+                out.push(J::String(s.to_owned()));
+            }
+            J::Array(out)
+        }
+        (Shape::EnumMap(_, _, value_shape), V::EnumMap(map, _)) => {
+            charge(bytes, 2)?;
+            let mut out = Map::with_capacity(map.values.len());
+            for (tag, val) in map.layout.variants.iter().zip(&map.values) {
+                let k = short(tag);
+                charge(bytes, k.len() + 2)?;
+                out.insert(k.to_owned(), to_json_value(value_shape, val, bytes)?);
+            }
+            J::Object(out)
+        }
         _ => return Err("expected finite number or boolean".into()),
     })
 }
@@ -302,6 +323,49 @@ fn from_json_value(shape: &Shape, value: serde_json::Value, remaining: &mut usiz
             }
             _ => Err("expected '{'".into()),
         },
+        Shape::EnumSet(name, variants) => match value {
+            J::Array(xs) => {
+                let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
+                let mut set = crate::value::EnumSet::empty(layout);
+                for x in xs {
+                    count(remaining)?;
+                    let J::String(s) = x else {
+                        return Err("expected '\"'".into());
+                    };
+                    let idx = variants
+                        .iter()
+                        .position(|t| short(t) == s.as_str())
+                        .ok_or_else(|| unknown("variant", &s))?;
+                    set.set_bit(idx);
+                }
+                Ok(V::EnumSet(std::sync::Arc::new(set)))
+            }
+            _ => Err("expected '['".into()),
+        },
+        Shape::EnumMap(name, variants, value_shape) => match value {
+            J::Object(map) => {
+                let mut slots: Vec<Option<V>> = vec![None; variants.len()];
+                for (k, v) in map {
+                    let idx = variants
+                        .iter()
+                        .position(|t| short(t) == k.as_str())
+                        .ok_or_else(|| unknown("variant", &k))?;
+                    let parsed = from_json_value(value_shape, v, remaining)
+                        .map_err(|e| format!("{k}: {e}"))?;
+                    slots[idx] = Some(parsed);
+                }
+                let mut values = Vec::with_capacity(variants.len());
+                for (i, slot) in slots.into_iter().enumerate() {
+                    match slot {
+                        Some(v) => values.push(v),
+                        None => return Err(format!("missing variant {}", short(&variants[i]))),
+                    }
+                }
+                let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
+                V::enum_map(layout, values, Span::default()).map_err(|d| d.message)
+            }
+            _ => Err("expected '{'".into()),
+        },
     }
 }
 
@@ -350,6 +414,27 @@ fn from_toml_table(shape: &Shape, table: toml::Table, remaining: &mut usize) -> 
                 out.push(from_toml_value(f, x, remaining)?);
             }
             variant(tag, out)
+        }
+        Shape::EnumMap(name, variants, value_shape) => {
+            let mut slots: Vec<Option<V>> = vec![None; variants.len()];
+            for (k, v) in table {
+                let idx = variants
+                    .iter()
+                    .position(|t| short(t) == k.as_str())
+                    .ok_or_else(|| unknown("variant", &k))?;
+                let parsed =
+                    from_toml_value(value_shape, v, remaining).map_err(|e| format!("{k}: {e}"))?;
+                slots[idx] = Some(parsed);
+            }
+            let mut values = Vec::with_capacity(variants.len());
+            for (i, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    Some(v) => values.push(v),
+                    None => return Err(format!("missing variant {}", short(&variants[i]))),
+                }
+            }
+            let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
+            V::enum_map(layout, values, Span::default()).map_err(|d| d.message)
         }
         _ => Err("expected TOML table".into()),
     }
@@ -497,7 +582,39 @@ fn from_toml_value(shape: &Shape, value: toml::Value, remaining: &mut usize) -> 
             }
             _ => Err("expected tuple array".into()),
         },
-        Shape::Record(..) | Shape::Variants(..) => Err("expected '{'".into()),
+        Shape::EnumSet(name, variants) => match value {
+            T::Array(xs) => {
+                let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
+                let mut set = crate::value::EnumSet::empty(layout);
+                for x in xs {
+                    match x {
+                        T::Float(n) if !n.is_finite() => {
+                            return Err("TOML: non-finite number".into());
+                        }
+                        T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                        T::Table(_) => {
+                            count(remaining)?;
+                            return Err("expected TOML table".into());
+                        }
+                        T::String(s) => {
+                            count(remaining)?;
+                            let idx = variants
+                                .iter()
+                                .position(|t| short(t) == s.as_str())
+                                .ok_or_else(|| unknown("variant", &s))?;
+                            set.set_bit(idx);
+                        }
+                        _ => {
+                            count(remaining)?;
+                            return Err("expected '\"'".into());
+                        }
+                    }
+                }
+                Ok(V::EnumSet(std::sync::Arc::new(set)))
+            }
+            _ => Err("expected '['".into()),
+        },
+        Shape::Record(..) | Shape::Variants(..) | Shape::EnumMap(..) => Err("expected '{'".into()),
         Shape::Maybe(_) => unreachable!(),
     }
 }

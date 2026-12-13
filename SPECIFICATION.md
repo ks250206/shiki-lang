@@ -227,7 +227,7 @@ fn main() effects { Console } {
 | 文字・バイト | Char, Byte, String, Bytes |
 | 基本積型 | Tuple, struct |
 | 基本和型 | enum, Option[T], Result[T,E] |
-| 集合・配列 | Array[T], Map[K,V], Set[T], Iterator[T], Stream[T] |
+| 集合・配列 | Array[T], Map[K,V], Set[T], EnumSet[E], EnumMap[E,T], Iterator[T], Stream[T] |
 | 時間・識別 | Date, Timestamp, Duration, UUID |
 | 論理 | Prop, Proof[P]（証明領域）、型レベル Nat |
 
@@ -400,7 +400,7 @@ v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各�
 
 `shiki prove` は、要素が `Int` と `Bool` の配列を作る・書き換えるコードも検証する。対象は配列リテラル、`push`、`concat`、`slice`、`let mut` の配列、`a[j] = v` である。配列は値で、仮引数は常に入力の値を表す。`a.is_permutation_of(b)` は、同じ要素が同じ個数ずつあることを表す述語で、実行時にも評価する。検証では多重集合を公理なしの 1 段の展開で扱う（[ADR 0083](specification/0083-prove-arrays.md)）。
 
-`shiki prove` は、文字列、`Map` と `Set`、固定幅整数とビット演算、invariant 付きの構造体と `newtype` も扱う。文字列は Unicode 文字列の理論で表し、`s.len()` は UTF-8 のバイト数ではなくスカラー値の個数として実行時と一致させる。`Map` と `Set` は表と長さの組で、長さはキーの有無が変わるときだけ変わる。固定幅整数はその幅のビットベクトルで、桁あふれ、ゼロ除算、範囲外のシフトを実行時と同じ検証条件にする。`S.try_from(...)` は不変条件が成り立つときだけ `Ok` になり、`unwrap` は `Some`／`Ok` であることを検証条件にする。反例は、入力の Map・Set を実在する有限の値に制限して確かめたものだけを報告する（[ADR 0092](specification/0092-prove-rich-types.md)）。
+`shiki prove` は、文字列、`Map` と `Set`、`EnumSet` と `EnumMap`、固定幅整数とビット演算、invariant 付きの構造体と `newtype` も扱う。文字列は Unicode 文字列の理論で表し、`s.len()` は UTF-8 のバイト数ではなくスカラー値の個数として実行時と一致させる。`Map` と `Set` は表と長さの組で、長さはキーの有無が変わるときだけ変わる。`EnumSet[E]` は列挙子数 `N` のビットベクトル `(_ BitVec N)` で、`EnumMap[E, T]` は有限定義域 `D_e` 上の配列 `(Array D_e V)` で正確に表し、`m[e]` は常にトラップしない。固定幅整数はその幅のビットベクトルで、桁あふれ、ゼロ除算、範囲外のシフトを実行時と同じ検証条件にする。`S.try_from(...)` は不変条件が成り立つときだけ `Ok` になり、`unwrap` は `Some`／`Ok` であることを検証条件にする。反例は、入力の Map・Set を実在する有限の値に制限して確かめたものだけを報告する（[ADR 0092](specification/0092-prove-rich-types.md)、[ADR 0110](specification/0110-enum-set-and-map.md)）。
 
 `shiki prove --proof-terms --trust checked|solver` は、線形整数のカーネルで閉じない VC（非線形算術、量化子、配列、列挙型、再帰関数）にも独立に検査した証拠を求める。関数ごとに `kernel`、`lean-checked`（出力した Lean 4 の定理をタクティクで閉じた）、`proof-tree-checked`（Z3 の証明木を Shiki が推論ごとに再検査した）、`solver-trusted`（`--solver z3|cvc5|z3,cvc5` の全ソルバーが unsat）の最も強い段階を報告し、スキーマ 3 の証明書に記録する。カーネル以外を `kernel_checked` と表示することはない。`--emit-lean` は一般の VC も Lean 4 の定理として出力し、閉じなかった定理だけを `sorry` にして数を報告する。`formal/Shiki/Semantics.lean` は純粋な整数・真偽値・分岐の核について、VC の妥当性から事後条件の成立を導く健全性定理を `sorry` なしで示す（[ADR 0095](specification/0095-proof-terms-and-lean4-export.md)）。
 

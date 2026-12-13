@@ -1056,6 +1056,8 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "is_empty") => Value::Lit(Literal::Bool(xs.is_empty())),
             (Value::Map(m, _), "is_empty") => Value::Lit(Literal::Bool(m.is_empty())),
             (Value::Set(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
+            (Value::EnumSet(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
+            (Value::EnumMap(m, _), "is_empty") => Value::Lit(Literal::Bool(m.values.is_empty())),
             (Value::Array(xs, _), "join") => {
                 let sep = text_arg(&args);
                 let mut cap = if xs.len() > 1 {
@@ -1470,6 +1472,62 @@ pub(crate) trait Operations: Sized {
             }
             (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
             (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
+            (Value::EnumSet(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
+            (Value::EnumMap(m, _), "len") => Value::Lit(Literal::Int(m.values.len() as i64)),
+            (Value::EnumSet(s), "contains") => {
+                let Value::Variant(tag, _, _) = args.pop().unwrap() else {
+                    unreachable!("checked enum key")
+                };
+                Value::Lit(Literal::Bool(s.contains_tag(&tag)))
+            }
+            (Value::EnumSet(_), "insert" | "remove") => {
+                let mut out = base;
+                let key = args.pop().unwrap();
+                out.enum_set_mutate_in_place(op, key);
+                out
+            }
+            (
+                Value::EnumSet(a),
+                "union" | "intersection" | "difference" | "symmetric_difference",
+            ) => {
+                let Value::EnumSet(b) = args.pop().unwrap() else {
+                    unreachable!("checked enum set")
+                };
+                let out = match op {
+                    "union" => a.union(&b),
+                    "intersection" => a.intersection(&b),
+                    "difference" => a.difference(&b),
+                    "symmetric_difference" => a.symmetric_difference(&b),
+                    _ => unreachable!(),
+                };
+                Value::EnumSet(Arc::new(out))
+            }
+            (Value::EnumSet(a), "is_subset" | "is_superset") => {
+                let Value::EnumSet(b) = args.pop().unwrap() else {
+                    unreachable!("checked enum set")
+                };
+                let result = if op == "is_subset" {
+                    a.is_subset(&b)
+                } else {
+                    a.is_superset(&b)
+                };
+                Value::Lit(Literal::Bool(result))
+            }
+            (Value::EnumSet(s), "to_array") => Value::array(s.to_values(), span)?,
+            (Value::EnumMap(m, _), "get") => m.get_value(&args.pop().unwrap()),
+            (Value::EnumMap(..), "set" | "with") => {
+                let mut out = base;
+                let val = args.pop().unwrap();
+                let key = args.pop().unwrap();
+                out.enum_map_set_in_place(key, val, span)?;
+                out
+            }
+            (Value::EnumMap(m, d), "entries" | "iter") => {
+                Value::Iterator(Source::EnumMapEntries(m.clone()).pipeline(), *d)
+            }
+            (Value::EnumMap(m, d), "values") => {
+                Value::Iterator(Source::EnumMapValues(m.clone()).pipeline(), *d)
+            }
             (Value::Map(m, _), "contains_key") => {
                 let key = Key::into_key(args.pop().unwrap());
                 Value::Lit(Literal::Bool(m.contains_key(&key)))
@@ -1509,8 +1567,8 @@ pub(crate) trait Operations: Sized {
             (Value::Map(m, d), "values") => {
                 Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
             }
-            (Value::Array(..) | Value::Set(_) | Value::Queue(..), "iter")
-            | (Value::Map(..), "keys") => {
+            (Value::Array(..) | Value::Set(_) | Value::EnumSet(_) | Value::Queue(..), "iter")
+            | (Value::Map(..) | Value::EnumMap(..), "keys") => {
                 let (p, d) = base.pipeline();
                 Value::Iterator(p, d)
             }

@@ -43,6 +43,8 @@ pub(super) struct Data {
     pub(super) variants: Vec<(String, Vec<Sort>)>,
     /// The sorts of a map or a set (ADR 0092).
     pub(super) table: Option<tables::Table>,
+    /// The sorts of an `EnumSet` or `EnumMap` (ADR 0110).
+    pub(super) enum_coll: Option<enums::EnumColl>,
 }
 
 impl Data {
@@ -52,6 +54,17 @@ impl Data {
             fields: None,
             variants: vec![],
             table: Some(table),
+            enum_coll: None,
+        }
+    }
+
+    pub(super) fn enum_coll(ty: Ty, coll: enums::EnumColl) -> Self {
+        Self {
+            ty,
+            fields: None,
+            variants: vec![],
+            table: None,
+            enum_coll: Some(coll),
         }
     }
 }
@@ -80,6 +93,9 @@ impl<'a> Vc<'a> {
         }
         if matches!(ty, Ty::Map(..) | Ty::Set(_)) {
             return self.table_sort(ty, depth);
+        }
+        if matches!(ty, Ty::EnumSet(_) | Ty::EnumMap(..)) {
+            return self.enum_coll_sort(ty, depth);
         }
         let mut fields = None;
         let constructors = match ty {
@@ -167,6 +183,7 @@ impl<'a> Vc<'a> {
             fields,
             variants,
             table: None,
+            enum_coll: None,
         });
         Ok(Sort::Data(id))
     }

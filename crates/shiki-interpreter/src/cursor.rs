@@ -340,6 +340,27 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
                 buf.pop()
             }))
         }
+        Source::EnumSet(set) => {
+            let items = set.to_values();
+            direction(items.into_iter(), rev)
+        }
+        Source::EnumMapKeys(map) => direction(
+            (0..map.values.len()).map(move |i| map.layout.variant_value(i)),
+            rev,
+        ),
+        Source::EnumMapValues(map) => direction(
+            (0..map.values.len()).map(move |i| map.values[i].clone()),
+            rev,
+        ),
+        Source::EnumMapEntries(map) => direction(
+            (0..map.values.len()).map(move |i| {
+                let k = map.layout.variant_value(i);
+                let v = map.values[i].clone();
+                let d = 1 + v.shallow_depth().max(1);
+                Value::Variant(TUPLE.into(), Arc::from([k, v]), d)
+            }),
+            rev,
+        ),
         _ => unreachable!("handled by Cursor"),
     }
 }
@@ -354,6 +375,10 @@ pub(crate) fn upper_bound(p: &Pipeline) -> Option<u128> {
             Some(m.len() as u128)
         }
         Source::Set(s) | Source::SetRange(s, ..) => Some(s.len() as u128),
+        Source::EnumSet(s) => Some(s.len() as u128),
+        Source::EnumMapKeys(m) | Source::EnumMapValues(m) | Source::EnumMapEntries(m) => {
+            Some(m.values.len() as u128)
+        }
         Source::Range(r) => Some((i128::from(r.end) - i128::from(r.start)).max(0) as u128),
         Source::Inclusive(r) => {
             Some((i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128)
@@ -376,6 +401,10 @@ pub(crate) fn exact_len(p: &Pipeline) -> Option<u128> {
         Source::Array(xs) => xs.len() as u128,
         Source::Keys(m) | Source::Values(m) | Source::Entries(m) => m.len() as u128,
         Source::Set(s) => s.len() as u128,
+        Source::EnumSet(s) => s.len() as u128,
+        Source::EnumMapKeys(m) | Source::EnumMapValues(m) | Source::EnumMapEntries(m) => {
+            m.values.len() as u128
+        }
         Source::Range(r) => (i128::from(r.end) - i128::from(r.start)).max(0) as u128,
         Source::Inclusive(r) => (i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128,
         Source::Reverse(before) => exact_len(before)?,

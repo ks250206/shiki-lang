@@ -108,6 +108,24 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
             }).collect::<Vec<_>>();
             json!({"anyOf":options})
         }
+        Shape::EnumSet(_, variants) => {
+            let names: Vec<_> = variants
+                .iter()
+                .map(|v| v.rsplit("::").next().unwrap())
+                .collect();
+            json!({"type":"array","items":{"type":"string","enum":names}})
+        }
+        Shape::EnumMap(_, variants, value) => {
+            let mut properties = BTreeMap::new();
+            let mut required = Vec::with_capacity(variants.len());
+            let schema = json_schema(value);
+            for tag in variants {
+                let key = tag.rsplit("::").next().unwrap();
+                properties.insert(key, schema.clone());
+                required.push(key);
+            }
+            json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+        }
     }
 }
 

@@ -1002,22 +1002,22 @@ impl Vm<'_> {
                     && self.mutate_in_place(name, value, env)? => {}
             Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
                 let index = if let Some(i) = index {
-                    Some((self.expr(i, env)?.integer(), i.span))
+                    Some((self.expr(i, env)?, i.span))
                 } else {
                     None
                 };
                 // A plain `=` never reads the old value; cloning it would keep a
                 // second reference alive and force copy-on-write in the RHS.
                 let old = if op == "=" {
-                    if let Some((i, span)) = index {
+                    if let Some((ref i, span)) = index {
                         // Validate bounds before evaluating RHS without cloning the old element.
-                        lookup(env, name).array_bounds(i, span)?;
+                        lookup(env, name).check_index(i, span)?;
                     }
                     None
                 } else {
                     let slot = lookup(env, name);
-                    Some(if let Some((i, span)) = index {
-                        slot.at(i, span)?
+                    Some(if let Some((ref i, span)) = index {
+                        slot.index(i, span)?
                     } else {
                         slot.clone()
                     })
@@ -1031,7 +1031,7 @@ impl Vm<'_> {
                 };
                 let slot = lookup(env, name);
                 if let Some((i, span)) = index {
-                    slot.replace_item(i, new, span)?;
+                    slot.replace_index(i, new, span)?;
                 } else {
                     *slot = new;
                 }
@@ -1042,7 +1042,7 @@ impl Vm<'_> {
                     match place {
                         Place::Field(field) => steps.push(Step::Field(&field.text)),
                         Place::Index(i) => {
-                            steps.push(Step::Index(self.expr(i, env)?.integer(), i.span));
+                            steps.push(Step::from_index(self.expr(i, env)?, i.span));
                             lookup(env, name).check_place(&steps)?;
                         }
                     }
@@ -1166,6 +1166,17 @@ impl Vm<'_> {
                     lookup(env, name).set_mutate_in_place(op, k);
                     Ok(true)
                 }
+                (Value::EnumSet(_), "insert" | "remove", 1) => {
+                    let k = self.expr(&args[0], env)?;
+                    lookup(env, name).enum_set_mutate_in_place(op, k);
+                    Ok(true)
+                }
+                (Value::EnumMap(..), "set" | "with", 2) => {
+                    let k = self.expr(&args[0], env)?;
+                    let v = self.expr(&args[1], env)?;
+                    lookup(env, name).enum_map_set_in_place(k, v, value.span)?;
+                    Ok(true)
+                }
                 (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
                     let item = self.expr(&args[0], env)?;
                     let mut q = std::mem::replace(lookup(env, name), UNIT);
@@ -1222,6 +1233,51 @@ impl Vm<'_> {
             "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,
             "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),
             "Set.new" | "SortedSet.new" => Value::Set(Default::default()),
+            "EnumSet.empty" => {
+                let layout = self.globals.enum_layouts[&n.span].clone();
+                Value::EnumSet(Arc::new(crate::value::EnumSet::empty(layout)))
+            }
+            "EnumSet.all" => {
+                let layout = self.globals.enum_layouts[&n.span].clone();
+                Value::EnumSet(Arc::new(crate::value::EnumSet::all(layout)))
+            }
+            "EnumSet.single" => {
+                let layout = self.globals.enum_layouts[&n.span].clone();
+                let Value::Variant(tag, _, _) = &args[0] else {
+                    unreachable!("checked enum key")
+                };
+                Value::EnumSet(Arc::new(crate::value::EnumSet::single(layout, tag)))
+            }
+            "EnumSet.from_array" => {
+                let layout = self.globals.enum_layouts[&n.span].clone();
+                let Value::Array(items, _) = &args[0] else {
+                    unreachable!("checked enum array")
+                };
+                let mut set = crate::value::EnumSet::empty(layout);
+                for item in items.iter() {
+                    let Value::Variant(tag, _, _) = item else {
+                        unreachable!("checked enum key")
+                    };
+                    let idx = set.layout.ordinal(tag);
+                    set.set_bit(idx);
+                }
+                Value::EnumSet(Arc::new(set))
+            }
+            "EnumMap.filled" => {
+                let layout = self.globals.enum_layouts[&n.span].clone();
+                let values = vec![args[0].clone(); layout.variants.len()];
+                Value::enum_map(layout, values, span)?
+            }
+            "EnumMap.from_fn" => {
+                let layout = self.globals.enum_layouts[&n.span].clone();
+                let f = &args[0];
+                let mut values = Vec::with_capacity(layout.variants.len());
+                for i in 0..layout.variants.len() {
+                    let key = layout.variant_value(i);
+                    values.push(self.apply(f, vec![key], span)?);
+                }
+                Value::enum_map(layout, values, span)?
+            }
             "Deque.new"
             | "BinaryHeap.new"
             | "BinaryHeap.min"
@@ -1330,12 +1386,13 @@ impl Vm<'_> {
                     && cannot_assign(i)
                     && env.iter().rev().any(|s| s.get(&n.text).is_some())
                 {
-                    let idx = self.expr(i, env)?.integer();
-                    let array = env.iter().rev().find_map(|s| s.get(&n.text)).unwrap();
-                    array.at(idx, i.span)?
+                    let idx = self.expr(i, env)?;
+                    let container = env.iter().rev().find_map(|s| s.get(&n.text)).unwrap();
+                    container.index(&idx, i.span)?
                 } else {
-                    let array = self.expr(base, env)?;
-                    array.at(self.expr(i, env)?.integer(), i.span)?
+                    let container = self.expr(base, env)?;
+                    let idx = self.expr(i, env)?;
+                    container.index(&idx, i.span)?
                 }
             }
             Method(base, name, args) => {
@@ -1406,11 +1463,20 @@ impl Vm<'_> {
                 self.call(n, local, args, span)?
             }
             Struct(name, fields) | Validated(name, fields) => {
-                let mut values = BTreeMap::new();
-                for (n, e) in fields {
-                    values.insert(n.text.clone(), self.expr(e, env)?);
+                if let Some(slots) = self.globals.enum_map_slots.get(&name.span) {
+                    let layout = self.globals.enum_layouts[&name.span].clone();
+                    let mut values = vec![UNIT; layout.variants.len()];
+                    for ((_, e), &slot) in fields.iter().zip(slots) {
+                        values[slot] = self.expr(e, env)?;
+                    }
+                    Value::enum_map(layout, values, span)?
+                } else {
+                    let mut values = BTreeMap::new();
+                    for (n, e) in fields {
+                        values.insert(n.text.clone(), self.expr(e, env)?);
+                    }
+                    Value::record(&name.text, values, span)?
                 }
-                Value::record(&name.text, values, span)?
             }
             Update(_, fields, base) => {
                 let mut values = Vec::with_capacity(fields.len());
@@ -1751,6 +1817,8 @@ pub(crate) fn self_mutate<'a>(name: &Name, value: &'a Expr) -> Option<SelfMut<'a
                 ("push_back", 1) => "push_back",
                 ("insert", 1 | 2) => "insert",
                 ("remove", 1) => "remove",
+                ("set", 2) => "set",
+                ("with", 2) => "with",
                 _ => return None,
             };
             Some(SelfMut::Method(op, args))

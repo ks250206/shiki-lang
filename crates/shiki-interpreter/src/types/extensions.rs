@@ -93,8 +93,9 @@ impl Ty {
             | Ty::Iterator(t)
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)
-            | Ty::Set(t) => check(t)?,
-            Ty::Result(a, b) | Ty::Map(a, b) => {
+            | Ty::Set(t)
+            | Ty::EnumSet(t) => check(t)?,
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::EnumMap(a, b) => {
                 check(a)?;
                 check(b)?;
             }
@@ -332,8 +333,9 @@ impl Globals<'_> {
                 | Ty::Option(t)
                 | Ty::Deque(t)
                 | Ty::BinaryHeap(t)
-                | Ty::Set(t) => child(t),
-                Ty::Map(a, b) | Ty::Result(a, b) => child(a) && child(b),
+                | Ty::Set(t)
+                | Ty::EnumSet(t) => child(t),
+                Ty::Map(a, b) | Ty::EnumMap(a, b) | Ty::Result(a, b) => child(a) && child(b),
                 Ty::Function(parameters, result, _) => {
                     child(result) && parameters.iter().all(child)
                 }

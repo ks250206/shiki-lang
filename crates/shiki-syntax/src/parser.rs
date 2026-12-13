@@ -1275,7 +1275,11 @@ impl<'a> Parser<'a> {
                 base = Some(Box::new(self.expr(0, true)?));
                 self.finish(spread, "Spread")?;
             } else {
-                let field = self.name()?;
+                let field = if constructor.text == "EnumMap" {
+                    self.path()?
+                } else {
+                    self.name()?
+                };
                 self.expect(":")?;
                 fields.push((field, self.expr(0, true)?));
             }
@@ -2635,7 +2639,7 @@ impl<'a> Parser<'a> {
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
             _ => {
                 let name = self.qualified_name(true)?;
-                let type_args = self.call_types(&name);
+                let type_args = self.call_types(&name, allow_struct);
                 if self.eat("!") {
                     self.expect("(")?;
                     let args = self.list(")", |p| p.expr(0, true))?;
@@ -2655,7 +2659,7 @@ impl<'a> Parser<'a> {
                         self.list(")", |p| p.expr(0, true))?,
                     )
                 } else if allow_struct && self.at("{") {
-                    let mut constructor = Callee::from(name);
+                    let mut constructor = Callee { name, type_args };
                     if constructor.text == "Self"
                         && let Some((target, params)) = &self.self_type
                     {
@@ -2738,7 +2742,7 @@ impl<'a> Parser<'a> {
                 "|>" => {
                     self.nl();
                     let name = self.path()?;
-                    let type_args = self.call_types(&name);
+                    let type_args = self.call_types(&name, false);
                     let mut args = vec![lhs];
                     if self.eat("(") {
                         args.extend(self.list(")", |p| p.expr(0, true))?);
@@ -2868,17 +2872,25 @@ impl<'a> Parser<'a> {
 
     // A local always shadows a function, so fs[i](x) keeps indexing even
     // when i is also a type name. Only attempt a type list at a call site.
-    fn call_types(&mut self, name: &Name) -> Vec<Type> {
+    fn call_types(&mut self, name: &Name, allow_struct: bool) -> Vec<Type> {
         if !self.at("[") || self.locals.contains(&name.text) {
             return vec![];
         }
-        // Commit only to a complete [types](...) prefix. Restore both the
-        // token cursor and lossless tree for ordinary indices (x |> f[0]).
+        // Commit only to a complete [types](...) or Type[types]{...} prefix.
+        // Restore both the token cursor and lossless tree for ordinary indices (x |> f[0]).
         let (pos, mark, level) = (self.pos, self.mark(), self.delimiters.len());
         self.bump();
         if let Ok(types) = self.nested(|p| p.list("]", Self::ty))
             && !types.is_empty()
-            && self.at("(")
+            && (self.at("(")
+                || allow_struct
+                    && self.at("{")
+                    && name
+                        .text
+                        .rsplit("::")
+                        .next()
+                        .unwrap()
+                        .starts_with(char::is_uppercase))
         {
             return types;
         }
@@ -3013,6 +3025,8 @@ impl<'a> Parser<'a> {
                     && matches!(
                         (name.text.as_str(), self.next_text()),
                         ("Map" | "Set" | "SortedMap" | "SortedSet" | "Deque", "new")
+                            | ("EnumSet", "empty" | "all" | "single" | "from_array")
+                            | ("EnumMap", "from_fn" | "filled")
                             | ("Char", "from_int")
                             | (
                                 "BinaryHeap",
