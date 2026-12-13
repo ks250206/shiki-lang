@@ -89,6 +89,13 @@ pub(crate) fn string_method(
     args: &[Value],
     span: Span,
 ) -> Result<Value, Diagnostic> {
+    if let Some(w) = Width::conversion(op) {
+        return optional(
+            w.parse(s, 10)
+                .map(|x| Value::Lit(Literal::Fixed(Box::new(x)))),
+            span,
+        );
+    }
     Ok(match op {
         "to_string" => Value::Lit(Literal::String(s.to_owned())),
         "len" => Value::Lit(Literal::Int(crate::basics::char_count(s) as i64)),

@@ -55,17 +55,44 @@ pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, Stri
 
 pub fn from_edges(nodes: Int, is_directed: Bool, edges: Array[Edge]) -> Result[Graph, String] {
   if nodes < 0 || nodes > 65536 { return Err("invalid graph node count") }
-  let mut adj: Array[Array[(Int, F64)]] = []
-  for _ in 0..<nodes { adj = adj.push([]) }
+  let mut srcs: Array[Int] = []
+  let mut dsts: Array[Int] = []
+  let mut weights: Array[F64] = []
   for e in edges {
     if !e.weight.is_finite() { return Err("non-finite edge weight") }
     if e.from < 0 || e.from >= nodes || e.to < 0 || e.to >= nodes {
       return Err("graph node index out of bounds")
     }
-    adj[e.from] = adj[e.from].push((e.to, e.weight))
+    srcs = srcs.push(e.from)
+    dsts = dsts.push(e.to)
+    weights = weights.push(e.weight)
     if !is_directed && e.from != e.to {
-      adj[e.to] = adj[e.to].push((e.from, e.weight))
+      srcs = srcs.push(e.to)
+      dsts = dsts.push(e.from)
+      weights = weights.push(e.weight)
     }
+  }
+  let m = srcs.len()
+  let mut head: Array[Int] = []
+  for _ in 0..<nodes { head = head.push(-1) }
+  let mut next: Array[Int] = []
+  for _ in 0..<m { next = next.push(-1) }
+  let mut k = m - 1
+  while k >= 0 {
+    let u = srcs[k]
+    next[k] = head[u]
+    head[u] = k
+    k -= 1
+  }
+  let mut adj: Array[Array[(Int, F64)]] = []
+  for u in 0..<nodes {
+    let mut row: Array[(Int, F64)] = []
+    let mut idx = head[u]
+    while idx >= 0 {
+      row = row.push((dsts[idx], weights[idx]))
+      idx = next[idx]
+    }
+    adj = adj.push(row)
   }
   Graph.try_from(nodes, is_directed, adj)
 }

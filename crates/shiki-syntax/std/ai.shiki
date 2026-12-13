@@ -129,10 +129,6 @@ pub fn attention(query: np.NDArray, key: np.NDArray, value: np.NDArray, causal: 
   if !finite(q) || !finite(k) || !finite(v) {
     return Err("non-finite attention input")
   }
-  if rows == cols && width == outputs {
-    let out = Ai.multi_head(q, k, v, rows, width, 1, causal)?
-    return np.array(out, [rows, outputs])
-  }
   let scale = width.to_f64().sqrt()
   let mut result: Array[F64] = []
   for _ in 0..<(rows * outputs) { result = result.push(0.0) }

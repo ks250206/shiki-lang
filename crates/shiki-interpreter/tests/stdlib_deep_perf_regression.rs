@@ -456,6 +456,9 @@ import std.ml
 import std.data
 import std.optimize
 import std.otp
+import std.ai
+import std.numpy as np
+import std.graph
 
 fn exp_decay(x: F64, p: Array[F64]) -> F64 {
   p[0] * (-x / p[1]).exp()
@@ -570,6 +573,34 @@ fn main() {
   assert z_med[4] == 0.0 && (1.0 / z_med[4]) < 0.0
   assert z_med[0] == 0.0 && (1.0 / z_med[0]) > 0.0
   assert dsp.hann_window(7).unwrap()[4] == 0.7500000000000002
+
+  // 10. String variable fixed-width integer conversions (to_i8 / to_u16).
+  let num_s = "42"
+  assert num_s.to_i8().unwrap().to_int() == Some(42)
+  assert num_s.to_u16().unwrap().to_int() == Some(42)
+  let bad_s = "999"
+  assert bad_s.to_i8() == None
+
+  // 11. Square ai.attention remains differentiable through grad.
+  let g_att = [1.0, 2.0, 3.0, 4.0].grad(fn(p: Array[F64]) {
+    let q = np.array(p, [2, 2]).unwrap()
+    let k = np.array([1.0, 0.5, 0.25, 1.5], [2, 2]).unwrap()
+    let v = np.array([2.0, 1.0, 0.5, 3.0], [2, 2]).unwrap()
+    let out = np.values(ai.attention(q, k, v, true).unwrap())
+    out[0] + out[1] + out[2] + out[3]
+  }).unwrap()
+  assert g_att.len() == 4
+  assert g_att[2].is_finite() && g_att[2].abs() > 1e-6
+
+  // 12. High-degree star graph builds in O(V + E) and preserves edge order.
+  let mut star_edges: Array[graph.Edge] = []
+  for i in 1..=500 {
+    star_edges = star_edges.push(graph.Edge { from: 0, to: i, weight: i.to_f64() })
+  }
+  let star = graph.from_edges(501, true, star_edges).unwrap()
+  let nbrs0 = graph.neighbors(star, 0).unwrap()
+  assert nbrs0.len() == 500
+  assert nbrs0[0] == (1, 1.0) && nbrs0[499] == (500, 500.0)
 }
 "#,
     );
