@@ -1573,3 +1573,58 @@ async fn main() effects { Async, Console } {
 "##;
     assert_eq!(run_shiki(src, json!({})), "Ok(())\n");
 }
+
+#[test]
+fn scpi_stream_timeout_and_unterminated_binary_block() {
+    // Keep-alive server sends an unterminated definite-length binary block,
+    // then stalls on the next text query to prove `Options.timeout_ms` bounds latency.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        // Send `#14ABCD` with NO trailing CR/LF and keep the socket open.
+        stream.write_all(b"#14ABCD").unwrap();
+        stream.flush().unwrap();
+        // Wait for the next command and stall longer than `timeout_ms`.
+        let _ = stream.read(&mut buf);
+        thread::sleep(Duration::from_millis(600));
+    });
+
+    let src = format!(
+        r#"
+import std.scpi as scpi
+
+async fn run_all() -> Result[Unit, String] effects {{ Async, Network }} {{
+  let sock = (await scpi.tcp_connect("{addr}"))?
+  defer {{ let _ = await Tcp.close(sock) }}
+  let opts = scpi.Options {{ terminator: "\n", max_response_bytes: 1024, timeout_ms: 120 }}
+  // Unterminated binary block returns immediately on an open keep-alive TCP socket.
+  let raw = (await scpi.stream_query_binary_raw(sock, sock, "WAV?", opts))?
+  assert raw == [65, 66, 67, 68]
+  // Stalled query honors opts.timeout_ms instead of waiting for host default timeout.
+  match await scpi.stream_query(sock, sock, "SLOW?", opts) {{
+    Ok(_) => {{ return Err("expected SCPI stream timeout") }},
+    Err(msg) => {{ assert msg.contains("timeout") }},
+  }}
+  Ok(())
+}}
+
+async fn main() effects {{ Async, Network, Console }} {{
+  println(await run_all())
+}}
+"#
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(
+        run_shiki(&src, json!({"network": [addr.to_string()]})),
+        "Ok(())\n"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "SCPI timeout took {:?}",
+        start.elapsed()
+    );
+    let _ = server.join();
+}

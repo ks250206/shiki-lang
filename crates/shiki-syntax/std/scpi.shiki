@@ -608,16 +608,21 @@ async fn read_exact[R: Reader](r: R, n: Int) -> Result[Array[Int], String] effec
   Ok(out)
 }
 
-pub async fn stream_write[W: Writer](w: W, command: String, opts: Options) -> Result[Unit, String] effects { Async } {
-  let o = validate_options(opts)?
-  let cmd = validate_command(command)?
+async fn stream_write_inner[W: Writer](w: W, cmd: String, o: Options) -> Result[Unit, String] effects { Async } {
   (await Io.write(w, cmd + o.terminator))?
   await Io.flush(w)
 }
 
-pub async fn stream_query[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[String, String] effects { Async } {
+pub async fn stream_write[W: Writer](w: W, command: String, opts: Options) -> Result[Unit, String] effects { Async } {
   let o = validate_options(opts)?
   let cmd = validate_command(command)?
+  match await Task.timeout(o.timeout_ms, stream_write_inner(w, cmd, o)) {
+    Ok(res) => res,
+    Err(msg) => Err("SCPI stream timeout: " + msg),
+  }
+}
+
+async fn stream_query_inner[R: Reader, W: Writer](r: R, w: W, cmd: String, o: Options) -> Result[String, String] effects { Async } {
   (await Io.write(w, cmd + o.terminator))?
   (await Io.flush(w))?
   let delim = if o.terminator == "\r" { 13 } else { 10 }
@@ -631,9 +636,16 @@ pub async fn stream_query[R: Reader, W: Writer](r: R, w: W, command: String, opt
   bytes.from_utf8(bytes.slice(raw, 0, end)?)
 }
 
-pub async fn stream_query_binary[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Array[Int], String] effects { Async } {
+pub async fn stream_query[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[String, String] effects { Async } {
   let o = validate_options(opts)?
   let cmd = validate_command(command)?
+  match await Task.timeout(o.timeout_ms, stream_query_inner(r, w, cmd, o)) {
+    Ok(res) => res,
+    Err(msg) => Err("SCPI stream timeout: " + msg),
+  }
+}
+
+async fn stream_query_binary_payload[R: Reader, W: Writer](r: R, w: W, cmd: String, o: Options) -> Result[Array[Int], String] effects { Async } {
   (await Io.write(w, cmd + o.terminator))?
   (await Io.flush(w))?
   let prefix = (await read_exact(r, 2))?
@@ -653,8 +665,16 @@ pub async fn stream_query_binary[R: Reader, W: Writer](r: R, w: W, command: Stri
   if payload_len > o.max_response_bytes {
     return Err("SCPI binary block exceeds max_response_bytes")
   }
-  let payload = (await read_exact(r, payload_len))?
-  // Consume trailing terminator cleanly when present (without leaving stray bytes).
+  await read_exact(r, payload_len)
+}
+
+async fn stream_query_binary_inner[R: Reader, W: Writer](r: R, w: W, cmd: String, o: Options, expect_terminator: Bool) -> Result[Array[Int], String] effects { Async } {
+  let payload = (await stream_query_binary_payload(r, w, cmd, o))?
+  if !expect_terminator {
+    return Ok(payload)
+  }
+  // Consume the IEEE 488.2 trailing response terminator (or clean EOF) so
+  // subsequent text commands on the same connection stay synchronized.
   match (await Io.read(r, 1))? {
     Some(b) => {
       if b.len() == 1 {
@@ -680,6 +700,29 @@ pub async fn stream_query_binary[R: Reader, W: Writer](r: R, w: W, command: Stri
     None => {}
   }
   Ok(payload)
+}
+
+// Queries an IEEE 488.2 definite-length binary block followed by a response
+// terminator (or stream EOF). Use `stream_query_binary_raw` for instruments
+// that omit a trailing terminator on keep-alive TCP connections.
+pub async fn stream_query_binary[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Array[Int], String] effects { Async } {
+  let o = validate_options(opts)?
+  let cmd = validate_command(command)?
+  match await Task.timeout(o.timeout_ms, stream_query_binary_inner(r, w, cmd, o, true)) {
+    Ok(res) => res,
+    Err(msg) => Err("SCPI stream timeout: " + msg),
+  }
+}
+
+// Queries an IEEE 488.2 definite-length binary block without reading any
+// trailing terminator after the declared payload bytes.
+pub async fn stream_query_binary_raw[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Array[Int], String] effects { Async } {
+  let o = validate_options(opts)?
+  let cmd = validate_command(command)?
+  match await Task.timeout(o.timeout_ms, stream_query_binary_inner(r, w, cmd, o, false)) {
+    Ok(res) => res,
+    Err(msg) => Err("SCPI stream timeout: " + msg),
+  }
 }
 
 pub async fn stream_idn[R: Reader, W: Writer](r: R, w: W, opts: Options) -> Result[Identity, String] effects { Async } {
