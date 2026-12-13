@@ -49,6 +49,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki init` | 現在のディレクトリを初期化 |
 | `shiki add numbers --path ../numbers` | ローカル依存を登録 |
 | `shiki add numbers --version '^0.1'` | バージョン条件を登録 |
+| `shiki add math --git github.com/owner/repo --tag v1.2.0` | Git リポジトリ依存を登録（`--rev`, `--branch`, `--version`, `--subdir` に対応） |
 | `shiki remove numbers` | 依存の登録を削除 |
 | `shiki publish numbers --registry store` | [ディレクトリにライブラリを公開](../../guide/distribution/) |
 | `shiki mirror URL NAME VERSION ED25519_HEX --registry DIR` | [配布元の署名を検査して取り込む](../../guide/distribution/) |

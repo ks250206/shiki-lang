@@ -752,7 +752,7 @@ Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を
 
 v0.2 開発版のネイティブ CLI は `shiki new`、`init`、`add <alias> --path <directory>`、`remove <alias>` とパッケージ単位の `check`、`run`、`test` を提供する。マニフェストの `[dependencies]` で `numbers = { path = "../numbers" }` のようにローカルパスを記述する。`import numbers` は依存先の `src/lib.shiki` を指す。各パッケージは自分の `src` と直接依存だけから import を解決する。
 
-v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。以下は将来の拡張を含む設計案である。
+v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。さらに [ADR 0098](specification/0098-git-dependencies.md) により、中央レジストリなしで Git / GitHub リポジトリを直接依存として指定できる（`shiki add <alias> --git <url> [--tag|--rev|--branch|--version] [--subdir]`）。コミットハッシュとパッケージ内容の SHA-256 の両方を `shiki.lock` に記録し、`--locked` でリタグ改ざんを検出、`--offline` でキャッシュのみから解決し、`shiki add` 時に要求される効果と権限の要約を表示する。以下は将来の拡張を含む設計案である。
 
 Semantic Versioning、workspace、依存解決、lockfile、再現可能ビルド、内容 hash、署名・provenance を設計に含める。source package を基本にし、prebuilt native/Wasm artifact は target・ABI・compiler version・features を記録。registry は namespaced package name（owner/name を候補）。依存は registry/git/path、git は commit pin。build script/macro は既定無権限で実行し、外部 IO を要求する場合は manifest で宣言して明示承認。依存パッケージが要求する effect と capability の一覧を表示し、lock 更新で権限が増える場合は警告。
 

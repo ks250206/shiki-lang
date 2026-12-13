@@ -172,6 +172,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki init [directory] [--lib]
        shiki add <alias> --path <directory>
        shiki add <alias> --version <requirement>
+       shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH]
        shiki remove <alias>
        shiki publish [directory] --registry DIR
        shiki mirror URL NAME VERSION ED25519_HEX --registry DIR
@@ -293,7 +294,9 @@ fn main() -> ExitCode {
                 opts.registry = Some(PathBuf::from(path));
             }
             #[cfg(not(target_family = "wasm"))]
-            "--version" if positional.first().is_some_and(|cmd| cmd == "add") => {
+            "--version" | "--git" | "--tag" | "--rev" | "--branch" | "--subdir"
+                if positional.first().is_some_and(|cmd| cmd == "add") =>
+            {
                 positional.push(arg)
             }
             #[cfg(not(target_family = "wasm"))]
@@ -451,6 +454,7 @@ fn main() -> ExitCode {
                 Some("lock" | "publish" | "mirror")
             ) && !opts.locked
                 && !opts.offline)
+            && !(positional.first().map(String::as_str) == Some("add") && !opts.locked)
         {
             return usage();
         }
@@ -587,6 +591,9 @@ fn main() -> ExitCode {
                 Some(package::edit(alias, Some(Path::new(dir)), None))
             }
             ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req))),
+            ["add", alias, rest @ ..] if !alias.starts_with('-') => {
+                parse_add_git(rest).map(|spec| package::add_git(alias, &spec, &opts))
+            }
             ["remove", alias] => Some(package::edit(alias, None, None)),
             ["mirror", base, name, version, key] => {
                 Some(package::mirror(base, name, version, key, &opts))
@@ -708,6 +715,35 @@ fn main() -> ExitCode {
             report(path, source, d, json)
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_add_git(rest: &[&str]) -> Option<package::AddGit> {
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut url: Option<String> = None;
+    let mut spec = package::AddGit::default();
+    let mut i = 0;
+    while i < rest.len() {
+        let flag = rest[i];
+        let val = rest[i + 1];
+        if val.is_empty() || val.starts_with('-') {
+            return None;
+        }
+        match flag {
+            "--git" if url.is_none() => url = Some(val.to_owned()),
+            "--tag" if spec.tag.is_none() => spec.tag = Some(val.to_owned()),
+            "--rev" if spec.rev.is_none() => spec.rev = Some(val.to_owned()),
+            "--branch" if spec.branch.is_none() => spec.branch = Some(val.to_owned()),
+            "--version" if spec.version.is_none() => spec.version = Some(val.to_owned()),
+            "--subdir" if spec.subdir.is_none() => spec.subdir = Some(val.to_owned()),
+            _ => return None,
+        }
+        i += 2;
+    }
+    spec.url = url?;
+    Some(spec)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -868,6 +904,11 @@ const OPTIONS: &[&str] = &[
     "--version",
     "--lib",
     "--path",
+    "--git",
+    "--tag",
+    "--rev",
+    "--branch",
+    "--subdir",
 ];
 
 /// One specific line ahead of the usage text.
