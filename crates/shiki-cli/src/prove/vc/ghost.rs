@@ -319,9 +319,14 @@ impl<'a> Vc<'a> {
         } else {
             format!("({symbol} {})", actuals.join(" "))
         };
-        // An application over the bound variable triggers the quantifier.
-        if let Some(frame) = self.frames.last_mut()
-            && actuals.iter().any(|a| mentions(a, &frame.var))
+        // An application over a bound variable triggers the innermost
+        // quantifier it mentions. It mentions no variable of a quantifier
+        // nested deeper, so it is a well-scoped pattern there.
+        if let Some(frame) = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|frame| actuals.iter().any(|a| mentions(a, &frame.var)))
             && !frame.patterns.contains(&app)
         {
             frame.patterns.push(app.clone());
@@ -330,6 +335,13 @@ impl<'a> Vc<'a> {
             return Ok(app);
         }
         let induction = !self.ghosts[&callee.name.text].defined && !self.in_spec;
+        // The induction hypothesis is a fact about one application. Inside a
+        // quantifier the application depends on the bound variable, and the
+        // hypothesis would enter the path of the quantifier's obligations;
+        // keep the rule simple and reject it, like recursive runtime calls.
+        if induction && !self.frames.is_empty() {
+            return Err("recursive ghost calls inside quantifiers are unsupported");
+        }
         let outer = std::mem::replace(&mut self.env, next);
         let outer_arrays = std::mem::replace(&mut self.arrays, arrays);
         let was_spec = std::mem::replace(&mut self.in_spec, true);
@@ -377,5 +389,80 @@ impl<'a> Vc<'a> {
                 .push((callee.name.text.clone(), site, app.clone()));
         }
         Ok(app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Query, generate};
+
+    fn query(source: &str, function: &str) -> Result<Query, &'static str> {
+        let program = shiki_syntax::parse(source).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.text == function)
+            .unwrap();
+        generate(f, &program, &checked, false, false).map_err(|e| e.reason)
+    }
+
+    // The trigger terms of every quantifier in a query.
+    fn patterns(smt: &str) -> Vec<&str> {
+        smt.match_indices(":pattern (")
+            .map(|(at, prefix)| {
+                let rest = &smt[at + prefix.len()..];
+                let mut depth = 0;
+                let end = rest
+                    .char_indices()
+                    .find_map(|(i, c)| {
+                        depth += match c {
+                            '(' => 1,
+                            ')' => -1,
+                            _ => 0,
+                        };
+                        (depth == 0).then_some(i + 1)
+                    })
+                    .unwrap();
+                &rest[..end]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn applications_over_an_outer_variable_trigger_the_outer_quantifier() {
+        let src = "ghost fn sum_to(n: Int) -> Int\nrequires n >= 0\ndecreases n\n{if n == 0 {0} else {sum_to(n - 1) + n}}\nfn f(a: Array[Int], n: Int) -> Bool\nrequires n >= 0\nensures forall i: Int :: forall j: Int :: 0 <= i && i <= j && j <= n ==> sum_to(i) <= sum_to(j)\nensures forall i: Int :: forall j: Int :: 0 <= i && i < j && j < a.len() ==> a[i] <= a[j] || a[i] > a[j]\n{true}";
+        let q = query(src, "f").unwrap();
+        let found = patterns(&q.smt);
+        let ghost: Vec<_> = found.iter().filter(|p| p.starts_with("(g0 ")).collect();
+        let select: Vec<_> = found.iter().filter(|p| p.starts_with("(select ")).collect();
+        // One trigger per quantifier: the outer one over i, the inner over j.
+        assert_eq!(ghost.len(), 2, "{found:?}");
+        assert_ne!(ghost[0], ghost[1]);
+        assert_eq!(select.len(), 2, "{found:?}");
+        assert_ne!(select[0], select[1]);
+    }
+
+    #[test]
+    fn inline_divisions_are_not_relaxed_to_constants() {
+        // Divisions in a ghost definition and in a quantifier body are terms
+        // over formal or bound variables, never constants to declare.
+        let src = "ghost fn half(x: F64) -> F64 {x / 2.0}\nfn f(x: F64) -> Bool\nrequires x >= 0.0 && x <= 100.0\nensures half(x) <= x\nensures forall i: Int :: 0 <= i && i < 3 ==> x / 4.0 <= x\n{true}";
+        let q = query(src, "f").unwrap();
+        assert!(q.interval_query().is_none());
+        assert!(!q.smt.contains("(declare-const ("), "{}", q.smt);
+        // A division in the body still is.
+        let src = "fn g(a: F64, b: F64) -> F64\nrequires a >= 0.0 && a <= b && b > 0.0\nensures result <= 1.0\n{a / b}";
+        let relaxed = query(src, "g").unwrap().interval_query().unwrap();
+        assert!(relaxed.contains("(declare-const v"), "{relaxed}");
+    }
+
+    #[test]
+    fn recursive_ghost_calls_inside_quantifiers_are_unsupported() {
+        let src = "ghost fn bad(n: Int) -> Bool\nrequires n >= 0\ndecreases n\nensures false\n{forall k: Int :: 0 <= k && k < n ==> (bad(k) && bad(n + 1))}";
+        assert_eq!(
+            query(src, "bad").err(),
+            Some("recursive ghost calls inside quantifiers are unsupported")
+        );
     }
 }

@@ -140,6 +140,44 @@ fn ghost_functions_are_pure_terminating_closed_and_only_specify() {
         assert!(error.starts_with(code), "{src}: {error}");
         assert!(error.contains(message), "{src}: {error}");
     }
+    // Execution skips an assert that calls a ghost fn, so it must not change
+    // state or perform an effect that skipping would silently drop.
+    let skipped = "an assert that calls a ghost function is skipped at run time";
+    for (body, code) in [
+        (
+            "let mut x = 0\n  assert { x = 1; sum_to(x) == 1 }",
+            "SHK-T005",
+        ),
+        (
+            "let x = 0\n  assert { println(\"hi\"); sum_to(x) == 0 }",
+            "SHK-E001",
+        ),
+        (
+            "for x in [1] {\n    assert { if x > 0 { break }; sum_to(x) >= 0 }\n  }",
+            "SHK-T005",
+        ),
+        (
+            "let x: Option[Int] = None\n  assert { sum_to(x?) >= 0 }",
+            "SHK-T005",
+        ),
+    ] {
+        let src = format!("{SUM_TO}fn main() effects {{ Console }} {{\n  {body}\n}}");
+        let error = checked(&src).unwrap_err();
+        assert!(error.starts_with(code), "{src}: {error}");
+        assert!(error.contains(skipped), "{src}: {error}");
+    }
+    // A pure ghost assert may bind locals. A local closure with the same
+    // name shadows the ghost fn: that assert runs.
+    let src = format!(
+        "{SUM_TO}fn main() effects {{ Console }} {{
+  let x = 2
+  assert {{ let y = x + 1; sum_to(y) == 6 }}
+  let sum_to = fn(v: Int) -> Int {{ v + 1 }}
+  assert {{ println(\"ran\"); sum_to(x) == 3 }}
+  println(x)
+}}"
+    );
+    assert_eq!(checked(&src).unwrap(), "ran\n2\n");
     // Ghost fns may use quantifiers, other ghost fns, built-in methods and
     // asserts. A runtime closure in a contract cannot reach a ghost fn.
     let src = format!(

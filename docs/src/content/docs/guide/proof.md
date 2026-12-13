@@ -141,7 +141,9 @@ shiki prove examples/ghost-functions.shiki --format json
 - `ghost fn` は純粋で、`effects`、代入、ループを書けません。繰り返しは `decreases` 付きの再帰で書き、再帰（相互再帰を含む）する `ghost fn` には `decreases` が必須です（`SHK-T005`）。`ghost fn` から呼べる利用者定義の関数は `ghost fn` だけです。
 - `ghost fn` を呼べるのは `requires`・`ensures`・ループの `invariant`・`assert`・量化子の本体・他の `ghost fn` です。実行時の本体から呼ぶと `SHK-T005` になります。
 - `ghost fn` を呼ぶ節は、インタープリター、ネイティブ、WASM、JavaScript のどれでも実行時に評価しません。`checked` プロファイルでも検査されないので、保証は `shiki prove` で得ます。
+- `ghost fn` を呼ぶ `assert` は省いても状態が変わらないよう、契約と同じく代入、`break`、`return`、`?`、作用を書けません（`SHK-T005`、作用は `SHK-E001`）。
 - 定義は Z3 の `define-funs-rec` に、`ensures` は呼び出しをトリガーとする公理になります。`ghost fn` 自身は帰納法で検証し、各再帰呼び出しで尺度の減少と事前条件を示します。使っている `ghost fn` が証明できないと、呼び出し側は `unknown`（`dependency` に関数名）になります。
+- `ghost fn` の本体では、量化子の中で自分（相互再帰の相手を含む）を呼べません（`unknown`）。
 - 量化子の中の呼び出しでは、すべての束縛変数の値で呼び出し先の事前条件を示します。`forall k: Int :: k <= n ==> sum_to(k) <= sum_to(n)` は `k` が負のとき `callee precondition` の反例になるため、`0 <= k &&` を前提にします。
 - 反例の `counterexample.calls` には、量化子の外で評価した `ghost fn` の呼び出しごとに関数名、位置（`startByte`）、モデルでの値が入ります。
 - 証明項（`--proof-terms`）と Lean 4 の出力は `ghost fn` にまだ対応していません。

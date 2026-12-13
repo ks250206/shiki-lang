@@ -797,9 +797,23 @@ impl Checker<'_> {
                     if diverges { Ty::Never } else { actual }
                 }
                 Statement::Assert(e) => {
+                    // An assert that calls a ghost fn is a specification
+                    // (ADR 0074): effects are rejected as in contracts.
+                    let ghost = self.ghost_assert(e)?;
                     let before = std::mem::replace(&mut self.asserting, true);
-                    let checked = self.expect(e, &Ty::Bool);
+                    let contract = self.contract;
+                    self.contract |= ghost;
+                    let checked = self.expect(e, &Ty::Bool).map_err(|mut d| {
+                        if ghost && d.code == "SHK-E001" {
+                            d.message = format!(
+                                "an assert that calls a ghost function is skipped at run time, so it cannot perform effects: {}",
+                                d.message
+                            );
+                        }
+                        d
+                    });
                     self.asserting = before;
+                    self.contract = contract;
                     checked?
                 }
                 Statement::Discard(e) => self.flow_expr(e, item)?,

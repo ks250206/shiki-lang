@@ -834,6 +834,13 @@ fn ghost_functions_prove_recursive_specifications_and_calls_in_quantifiers() {
         ),
         // A non-recursive runtime function is inlined inside a quantifier.
         "fn double(x:Int)->Int {x*2}\nfn f(n:Int)->Bool\nensures forall k: Int :: 0<=k && k<n ==> double(k)==k+k\n{true}".into(),
+        // Calls over an outer bound variable inside a nested quantifier.
+        format!(
+            "{SUM_TO}ghost fn mono(n:Int)->Bool\nrequires n>=0\ndecreases n\nensures result\nensures forall k: Int :: 0<=k && k<=n ==> sum_to(k)<=sum_to(n)\n{{n==0 || mono(n-1)}}\nfn f(n:Int)->Bool\nrequires n>=0\nensures forall i: Int :: forall j: Int :: 0<=i && i<=j && j<=n ==> mono(j) && sum_to(i)<=sum_to(j)\n{{true}}"
+        ),
+        "fn f(a:Array[Int])->Bool\nrequires forall i: Int :: forall j: Int :: 0<=i && i<j && j<a.len() ==> a[i]<a[j]\nensures a.len()>=3 ==> a[0]<a[2]\n{true}".into(),
+        // IEEE 754 division in a ghost definition.
+        "ghost fn half(x:F64)->F64 {x/2.0}\nfn f(x:F64)->F64\nrequires x>=0.0 && x<=100.0\nensures result==half(x)\n{x/2.0}".into(),
         // Ghost results, Unit lemmas, constants and algebraic parameters.
         format!(
             "ghost fn limit()->Int {{100}}\n{SUM_TO}ghost fn grows(n:Int)\nrequires n>=0\ndecreases n\nensures forall k: Int :: 0<=k && k<=n ==> sum_to(k)<=sum_to(n)\n{{if n>0 {{grows(n-1)}}}}\nghost fn value(x:Option[Int])->Int {{match x {{Some(v)=>v, None=>0}}}}\nfn pick(x:Option[Int])->Int\nensures result==value(x) && value(None)<limit()\n{{match x {{Some(v)=>v, None=>0}}}}"
@@ -901,6 +908,13 @@ fn ghost_functions_prove_recursive_specifications_and_calls_in_quantifiers() {
     assert_eq!(rows[0]["violations"][0]["kind"], "recursive decreases");
     assert_eq!(rows[1]["status"], "unknown", "{report}");
     assert_eq!(rows[1]["dependency"], "bad");
+    // Nor from a ghost fn whose recursion inside a quantifier is unsupported.
+    let src = "ghost fn bad(n:Int)->Bool\nrequires n>=0\ndecreases n\nensures result\n{n==0 || forall k: Int :: 0<=k && k<n ==> (bad(k) && bad(n+1))}\nfn f(n:Int)->Bool\nrequires n>=0\nensures bad(n)\n{true}";
+    let report = result(&run(src, &["prove"], false));
+    let rows = &report["functions"];
+    assert_eq!(rows[0]["status"], "unknown", "{report}");
+    assert_eq!(rows[1]["status"], "unknown", "{report}");
+    assert_eq!(rows[1]["dependency"], "bad", "{report}");
     // A false postcondition is never used as an axiom by a proof.
     let src = "ghost fn big(n:Int)->Int\nensures result>100\n{n}\nfn f(n:Int)->Bool\nensures big(n)>100\n{true}";
     let report = result(&run(src, &["prove"], false));
@@ -953,6 +967,12 @@ fn ghost_function_diagnostics_need_no_solver() {
         (
             "ghost fn f(n:Int)->Int\nrequires n>=0 && (n==0 || f(n-1)>=0)\ndecreases n\n{if n==0 {0} else {f(n-1)+1}}",
             "own recursive component",
+        ),
+        (
+            // The induction hypothesis of a call is never assumed inside a
+            // quantifier, so bad(n + 1) cannot hide behind it.
+            "ghost fn bad(n:Int)->Bool\nrequires n>=0\ndecreases n\nensures result\n{n==0 || forall k: Int :: 0<=k && k<n ==> (bad(k) && bad(n+1))}",
+            "recursive ghost calls inside quantifiers are unsupported",
         ),
     ] {
         let out = run(src, &["prove"], true);

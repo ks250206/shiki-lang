@@ -305,11 +305,14 @@ impl<'a> Vc<'a> {
     fn mathematical(&self) -> bool {
         !self.frames.is_empty() || self.defining || self.f.ghost
     }
+    // Inside a quantifier a term may mention the bound variable, so it
+    // cannot become a global definition. Neither can a term of a ghost
+    // definition, which mentions its formal parameters.
+    fn inline(&self) -> bool {
+        !self.frames.is_empty() || self.defining
+    }
     fn define(&mut self, expr: String, sort: Sort) -> String {
-        // Inside a quantifier a term may mention the bound variable, so it
-        // cannot become a global definition. Neither can a term of a ghost
-        // definition, which mentions its formal parameters.
-        if !self.frames.is_empty() || self.defining {
+        if self.inline() {
             return expr;
         }
         let term = format!("v{}", self.id);
@@ -395,7 +398,9 @@ impl<'a> Vc<'a> {
         } else {
             let start = self.query.smt.len();
             let result = self.define(format!("(fp.{operator} RNE {a} {b})"), Sort::F64);
-            if op == "/" && !self.terms {
+            // An inline quotient is no constant: the interval relaxation
+            // below would declare the term itself.
+            if op == "/" && !self.terms && !self.inline() {
                 // 0 <= a <= b and finite b > 0 imply a/b in [0,1], including
                 // underflow and signed zero. RNE is monotone and fixes both
                 // endpoints. Never apply this lemma to infinity / infinity.
@@ -1244,9 +1249,8 @@ impl<'a> Vc<'a> {
             Index(base, index) => {
                 let array = self.array(base)?;
                 let i = self.expr(index)?;
-                if let Some(frame) = self.frames.last_mut()
-                    && i == frame.var
-                {
+                // The quantifier binding the index, possibly an outer one.
+                if let Some(frame) = self.frames.iter_mut().rev().find(|frame| i == frame.var) {
                     let trigger = format!("(select {} {i})", array.storage);
                     if !frame.patterns.contains(&trigger) {
                         frame.patterns.push(trigger);

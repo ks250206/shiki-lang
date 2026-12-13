@@ -133,7 +133,61 @@ pub(super) fn recursion(program: &Program, definitions: &HashMap<Span, Span>) ->
     Ok(())
 }
 
+/// The first construct of `e` that would assign, transfer control or
+/// suspend if it ran. An assert that calls a ghost fn is skipped at run
+/// time, so it may contain none of them.
+fn impure(e: &Expr) -> Option<(Span, &'static str)> {
+    let mut found = None;
+    e.any(&mut |node| {
+        found = match &node.kind {
+            ExprKind::Block(stmts, _) => stmts.iter().find_map(|s| match s {
+                Statement::Assign(name, ..) => Some((name.span, "assign")),
+                _ => None,
+            }),
+            ExprKind::Return(_) => Some((node.span, "return")),
+            ExprKind::Break(_) | ExprKind::Continue => Some((node.span, "break or continue")),
+            ExprKind::Try(_) => Some((node.span, "use '?'")),
+            ExprKind::Unary(op, _) if matches!(op.as_str(), "await" | "defer" | "yield") => {
+                Some((node.span, "await, defer or yield"))
+            }
+            _ => None,
+        };
+        found.is_some()
+    });
+    found
+}
+
 impl Checker<'_> {
+    /// Whether assert clause `e` calls a ghost fn, resolved like `call`: a
+    /// local binding or an effect operation with the same name shadows it.
+    /// Execution skips such an assert, so it is checked as a specification:
+    /// it cannot assign, transfer control or perform an effect, and skipping
+    /// it never drops a change of state.
+    pub(super) fn ghost_assert(&self, e: &Expr) -> Fallible<bool> {
+        let ghost = e.any(&mut |node| match &node.kind {
+            ExprKind::Call(callee, _) => {
+                let name = &callee.name.text;
+                self.globals
+                    .functions
+                    .get(name)
+                    .is_some_and(|sig| sig.function.ghost)
+                    && !self.locals.iter().any(|scope| scope.contains_key(name))
+                    && !self.globals.operations.contains_key(name)
+            }
+            _ => false,
+        });
+        if ghost && let Some((span, what)) = impure(e) {
+            return Err(Diagnostic::new(
+                "SHK-T005",
+                span,
+                format!(
+                    "an assert that calls a ghost function is skipped at run time, so it cannot {what}"
+                ),
+            ));
+        }
+        Ok(ghost)
+    }
+
     /// A user function named at a call or as a value. Ghost fns are callable
     /// only from specifications; ghost fns call only ghost fns.
     pub(super) fn ghost_reference(&self, name: &Name, f: &Function, value: bool) -> Fallible<()> {
