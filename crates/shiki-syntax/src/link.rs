@@ -560,6 +560,68 @@ impl Scope<'_> {
         Ok(())
     }
 
+    fn resolve_serde_value(&self, n: &mut Name) -> Fallible<()> {
+        if let Some((alias, raw)) = n.text.split_once("::") {
+            if !self.aliases.contains_key(alias) {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    n.span,
+                    format!("unknown module '{alias}' in @serde attribute"),
+                ));
+            }
+            if raw.contains("::") || raw.is_empty() {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    n.span,
+                    format!("invalid function path '{}' in @serde attribute", n.text),
+                ));
+            }
+            return self.resolve(n, "value");
+        }
+        if self.values.contains_key(&n.text) {
+            n.text = with_prefix(&self.prefix, &n.text);
+        }
+        Ok(())
+    }
+
+    fn resolve_serde_default(&self, def: &mut SerdeDefault) -> Fallible<()> {
+        match def {
+            SerdeDefault::Fn(n) => self.resolve_serde_value(n),
+            SerdeDefault::SomeValue(inner, _) => self.resolve_serde_default(inner),
+            SerdeDefault::Quoted {
+                raw,
+                resolved,
+                span,
+            } => {
+                if let Some((alias, member)) = raw.split_once('.') {
+                    if let Some(path) = self.aliases.get(alias)
+                        && !member.contains('.')
+                        && !member.is_empty()
+                    {
+                        let exported = &self.exports[path];
+                        match exported.values.get(member) {
+                            Some(true) => {
+                                *resolved = Some(with_prefix(&exported.prefix, member));
+                            }
+                            Some(false) => {
+                                return Err(Diagnostic::new(
+                                    "SHK-N004",
+                                    *span,
+                                    format!("'{path}.{member}' is private"),
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                } else if self.values.contains_key(raw.as_str()) {
+                    *resolved = Some(with_prefix(&self.prefix, raw));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn link(&mut self, p: &mut Program) -> Fallible<()> {
         for a in &mut p.aliases {
             self.declare(&mut a.name);
@@ -570,11 +632,75 @@ impl Scope<'_> {
             for (_, t) in &mut s.fields {
                 self.ty(t)?;
             }
+            for attrs in s.serde_fields.values_mut() {
+                if let Some(def) = &mut attrs.default {
+                    self.resolve_serde_default(def)?;
+                }
+                if let Some(with) = &attrs.with {
+                    if attrs.serialize.is_some() || attrs.deserialize.is_some() {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            with.name.span,
+                            "@serde(with = ...) cannot be combined with serialize or deserialize",
+                        ));
+                    }
+                    let (mut enc, mut dec) = if self.aliases.contains_key(&with.name.text) {
+                        (
+                            Name {
+                                public: false,
+                                text: format!("{}::encode", with.name.text),
+                                span: with.name.span,
+                            },
+                            Name {
+                                public: false,
+                                text: format!("{}::decode", with.name.text),
+                                span: with.name.span,
+                            },
+                        )
+                    } else {
+                        (
+                            Name {
+                                public: false,
+                                text: format!("{}_encode", with.name.text),
+                                span: with.name.span,
+                            },
+                            Name {
+                                public: false,
+                                text: format!("{}_decode", with.name.text),
+                                span: with.name.span,
+                            },
+                        )
+                    };
+                    self.resolve_serde_value(&mut enc)?;
+                    self.resolve_serde_value(&mut dec)?;
+                    attrs.serialize = Some(SerdeRef {
+                        name: enc,
+                        quoted: with.quoted,
+                    });
+                    attrs.deserialize = Some(SerdeRef {
+                        name: dec,
+                        quoted: with.quoted,
+                    });
+                    attrs.with = None;
+                } else {
+                    if let Some(ser) = &mut attrs.serialize {
+                        self.resolve_serde_value(&mut ser.name)?;
+                    }
+                    if let Some(de) = &mut attrs.deserialize {
+                        self.resolve_serde_value(&mut de.name)?;
+                    }
+                }
+            }
         }
         for e in &mut p.enums {
             self.declare(&mut e.name);
+            let old_variants = std::mem::take(&mut e.serde_variants);
             for (v, fields) in &mut e.variants {
+                let raw_name = v.text.clone();
                 self.declare(v);
+                if let Some(attrs) = old_variants.get(&raw_name) {
+                    e.serde_variants.insert(v.text.clone(), attrs.clone());
+                }
                 for t in fields {
                     self.ty(t)?;
                 }

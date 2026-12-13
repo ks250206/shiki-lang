@@ -1634,3 +1634,129 @@ fn struct_defaults_and_spread_match_across_all_four_targets() {
         assert_eq!(out.stderr, reference.stderr, "{target} stderr mismatch");
     }
 }
+
+#[test]
+#[ignore = "requires rustc and wasm32-wasip1 (run in CI)"]
+fn unified_serde_attributes_match_across_interpreter_native_and_wasm() {
+    let dir = tempdir().unwrap();
+    let helper = dir.path().join("codecs_mod.shiki");
+    fs::write(
+        &helper,
+        r#"
+pub fn encode(n: Int) -> String { n.to_string() }
+pub fn decode(s: String) -> Result[Int, String] { s.parse[Int]() }
+pub fn fallback_retries() -> Int { 3 }
+"#,
+    )
+    .unwrap();
+    let main = dir.path().join("main.shiki");
+    fs::write(
+        &main,
+        r#"
+import codecs_mod
+
+@derive(Eq, Default)
+struct Meta {
+  @serde(rename = "site-id") site_id: String,
+  batch: Int,
+}
+
+@serde(rename_all = "snake_case", unit = "string")
+enum Kind {
+  Voltage,
+  @serde(rename = "temp_c")
+  Temperature,
+}
+
+@serde(tag = "type", rename_all = "snake_case")
+enum Ev {
+  Ping,
+  Recorded(Meta),
+}
+
+@serde(tag = "k", content = "v")
+enum Adj {
+  Empty,
+  One(Int),
+  Two(Int, String),
+}
+
+@serde(untagged, unit = "string")
+enum AnyV {
+  NoneTag,
+  I(Int),
+  S(String),
+}
+
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct Reading {
+  @serde(flatten) meta: Meta,
+  kind: Kind,
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(unit = "°C") temp: Quantity[F64, Kelvin],
+  @serde(default = codecs_mod.fallback_retries) retries: Int,
+  @serde(with = codecs_mod) level: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(skip) local_id: Int,
+}
+
+fn main() effects { Console } {
+  let r = Reading {
+    meta: Meta { site_id: "lab-1", batch: 7 },
+    kind: Temperature,
+    latency: Quantity[F64, Second](0.025),
+    temp: Quantity[F64, Kelvin](298.15),
+    retries: 3,
+    level: 9,
+    note: None,
+    local_id: 0,
+  }
+  let j = Json.encode(r).unwrap()
+  let t = Toml.encode(r).unwrap()
+  let y = Yaml.encode(r).unwrap()
+  let c = Csv.encode([r]).unwrap()
+  let rj: Reading = Json.decode(j).unwrap()
+  let rt: Reading = Toml.decode(t).unwrap()
+  let ry: Reading = Yaml.decode(y).unwrap()
+  let rc: Array[Reading] = Csv.decode(c).unwrap()
+  println(j)
+  println(rj == r)
+  println(rt == r)
+  println(ry == r)
+  println(rc == [r])
+  let ev = Recorded(Meta { site_id: "s", batch: 2 })
+  let ev_j = Json.encode(ev).unwrap()
+  let ev2: Ev = Json.decode(ev_j).unwrap()
+  println(ev_j)
+  println(ev2 == ev)
+  let a = Two(4, "ok")
+  let a_j = Json.encode(a).unwrap()
+  let a2: Adj = Json.decode(a_j).unwrap()
+  println(a_j)
+  println(a2 == a)
+  let u: AnyV = Json.decode("\"hello\"").unwrap()
+  println(Json.encode(u).unwrap())
+  let bad_dim: Result[Quantity[F64, Meter], String] = Json.decode("{\"value\":1.0,\"unit\":\"s\"}")
+  println(bad_dim.is_err())
+}
+"#,
+    )
+    .unwrap();
+    let run = |target| cli(&["run", main.to_str().unwrap(), "--target", target]);
+    let reference = run("interpreter");
+    assert!(
+        reference.status.success(),
+        "interpreter failed: {}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    for target in ["native", "wasm"] {
+        let out = run(target);
+        assert!(
+            out.status.success(),
+            "{target} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, reference.stdout, "{target} stdout mismatch");
+        assert_eq!(out.stderr, reference.stderr, "{target} stderr mismatch");
+    }
+}

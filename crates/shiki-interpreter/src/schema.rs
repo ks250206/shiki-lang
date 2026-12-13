@@ -1,38 +1,40 @@
 //! Reduce fully inferred types to closed data schemas, before execution.
-use crate::{Ty, codec::Shape, types::Globals};
-use shiki_syntax::{Diagnostic, Fallible, Literal, Name, Span, TUPLE};
-use std::collections::BTreeMap;
+use crate::{
+    Ty,
+    codec::{EnumTagging, EnumWire, Fallback, FormatKind, Shape, UnitSpec, UnknownFields, Wire},
+    types::Globals,
+};
+#[cfg(not(target_family = "wasm"))]
+use shiki_syntax::Literal;
+use shiki_syntax::{Diagnostic, Fallible, Name, Numeric, Span, TUPLE};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn attach_unit(shape: &mut Shape, unit: UnitSpec) {
+    match shape {
+        Shape::Quantity { unit: slot, .. } => *slot = Some(unit),
+        Shape::Maybe(inner) | Shape::Array(inner) => attach_unit(inner, unit),
+        _ => {}
+    }
+}
 
 /// The record name of `std.time.Timestamp`, an instant in SQL (ADR 0102).
 pub(crate) const TIMESTAMP: &str = "std::time::Timestamp";
 
 impl Globals<'_> {
-    // SQL and other codecs retain their existing field mappings. The CSV
-    // adapter consumes these labels; JSON carries its own wire form.
-    pub fn csv_columns(&self, op: &str, shape: &Shape) -> &[(&str, &str)] {
-        if op.starts_with("Csv.")
-            && let Shape::Array(row) = shape
-            && let Shape::Record(name, _, _) = row.as_ref()
-        {
-            return &self.csv_fields[name];
-        }
-        &[]
-    }
-
     pub fn codec(&self, ty: &Ty, csv: bool, span: Span) -> Fallible<Shape> {
         let shape = self.shape(ty, span, 0, &mut 2048)?;
-        if csv && !shape.is_table(false) {
+        if csv && !shape.is_csv_table() {
             return Err(Diagnostic::new(
                 "SHK-T011",
                 span,
-                "CSV and SQL expect Array[Row] with nonempty scalar or optional scalar fields",
+                "CSV expects Array[Row] with nonempty flat scalar, optional, Quantity, unit-string enum, or flattened struct fields",
             ));
         }
         Ok(shape)
     }
 
     fn shape(&self, ty: &Ty, span: Span, depth: usize, remaining: &mut usize) -> Fallible<Shape> {
-        let error = |msg| Diagnostic::new("SHK-T011", span, msg);
+        let error = |msg: &str| Diagnostic::new("SHK-T011", span, msg);
         if depth >= 24 || *remaining == 0 || !bounded(ty, &mut 2048) {
             return Err(error("recursive or excessively large data schema"));
         }
@@ -44,7 +46,19 @@ impl Globals<'_> {
             Ty::F64 => Shape::Float,
             Ty::Char => Shape::Char,
             Ty::String => Shape::Text,
+            Ty::Numeric(Numeric::Quantity(dim)) => Shape::Quantity {
+                dim: *dim,
+                unit: None,
+            },
             Ty::Array(t) => Shape::Array(Box::new(child(t)?)),
+            Ty::Map(k, v) if **k == Ty::String => Shape::Map(Box::new(child(v)?)),
+            Ty::Map(k, _) => {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    span,
+                    format!("Map serialization requires String keys, found Map[{k}, _]"),
+                ));
+            }
             Ty::Option(t) if !matches!(**t, Ty::Option(_)) => Shape::Maybe(Box::new(child(t)?)),
             Ty::EnumSet(e) => {
                 let (name, tags) = self.check_unit_enum(e, "EnumSet", span)?;
@@ -72,6 +86,7 @@ impl Globals<'_> {
                         "convert a plain record and use try_from to check its invariant",
                     ));
                 }
+                let mut wire = self.json_wire.get(name).cloned().unwrap_or_default();
                 let mut fields = BTreeMap::new();
                 let mut keys = self.records[name].keys().collect::<Vec<_>>();
                 keys.sort();
@@ -89,9 +104,94 @@ impl Globals<'_> {
                             public: false,
                         },
                     )?;
-                    fields.insert(key.clone(), child(&self.specialize(ty, field))?);
+                    let concrete = self.specialize(ty, field);
+                    // Resolve deferred generic `@serde(default)` trait descriptors now.
+                    if let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get_mut(key)
+                        && desc.is_empty()
+                    {
+                        if !self.standard("Default") || !self.implements(&concrete, "Default", &[])
+                        {
+                            return Err(Diagnostic::new(
+                                "SHK-T011",
+                                span,
+                                format!(
+                                    "@serde(default) on field '{key}': {concrete} does not implement Default"
+                                ),
+                            ));
+                        }
+                        let Some(d) = crate::types::descriptor(&concrete) else {
+                            return Err(Diagnostic::new(
+                                "SHK-T011",
+                                span,
+                                format!(
+                                    "@serde(default) on field '{key}': cannot build Default descriptor for {concrete}"
+                                ),
+                            ));
+                        };
+                        *desc = d;
+                    }
+                    if wire.skip.contains(key) {
+                        // Skipped fields never cross the wire; store a placeholder shape.
+                        fields.insert(key.clone(), Shape::Bool);
+                        continue;
+                    }
+                    if let Some(spec) = self.field_custom.get(&(name.clone(), key.clone())) {
+                        let wire_shape = child(&spec.wire_ty)?;
+                        fields.insert(
+                            key.clone(),
+                            Shape::Custom {
+                                wire: Box::new(wire_shape),
+                                encode: spec.encode.clone(),
+                                decode: spec.decode.clone(),
+                                encode_result: spec.encode_result,
+                                decode_result: spec.decode_result,
+                            },
+                        );
+                        continue;
+                    }
+                    let mut fshape = child(&concrete)?;
+                    if let Some(unit) = self.field_units.get(&(name.clone(), key.clone())) {
+                        attach_unit(&mut fshape, unit.clone());
+                    }
+                    if wire.flatten.contains(key)
+                        && !matches!(fshape, Shape::Record(..) | Shape::Map(_))
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            span,
+                            format!(
+                                "@serde(flatten) on '{key}' requires a plain struct or Map[String, V], found {concrete}"
+                            ),
+                        ));
+                    }
+                    fields.insert(key.clone(), fshape);
                 }
-                let wire = self.json_wire.get(name).cloned().unwrap_or_default();
+                if !wire.flatten.is_empty() {
+                    for fmt in [FormatKind::Serde, FormatKind::Json] {
+                        let mut flat_keys = Vec::new();
+                        crate::codec::collect_flat_keys(&fields, &wire, fmt, &mut flat_keys);
+                        let mut seen = BTreeSet::new();
+                        for k in flat_keys {
+                            if !seen.insert(k.clone()) {
+                                return Err(Diagnostic::new(
+                                    "SHK-T011",
+                                    span,
+                                    format!("@serde(flatten) key collision on {k:?}"),
+                                ));
+                            }
+                        }
+                    }
+                    let map_count = wire
+                        .flatten
+                        .iter()
+                        .filter(|f| matches!(fields[*f], Shape::Map(_)))
+                        .count();
+                    if map_count > 1 {
+                        return Err(error(
+                            "at most one @serde(flatten) Map field is allowed per struct",
+                        ));
+                    }
+                }
                 Shape::Record(name.clone(), fields, Box::new(wire))
             }
             Ty::Named(name, _) if self.enums.contains_key(name) => {
@@ -103,7 +203,51 @@ impl Globals<'_> {
                     }
                     variants.insert(tag.clone(), fields);
                 }
-                Shape::Variants(variants)
+                let ewire = self.enum_wire.get(name).cloned().unwrap_or_else(|| {
+                    EnumWire::new(
+                        self.enums[name].clone(),
+                        BTreeMap::new(),
+                        EnumTagging::External,
+                        false,
+                        UnknownFields::Default,
+                    )
+                });
+                if let EnumTagging::Internal { tag: tag_key } = &ewire.tagging {
+                    for (vtag, vfields) in &variants {
+                        match vfields.as_slice() {
+                            [] | [Shape::Map(_)] => {}
+                            [Shape::Record(_, rfields, rwire)] => {
+                                for fmt in [FormatKind::Serde, FormatKind::Json] {
+                                    let mut rkeys = Vec::new();
+                                    crate::codec::collect_flat_keys(
+                                        rfields, rwire, fmt, &mut rkeys,
+                                    );
+                                    if rkeys.iter().any(|k| k == tag_key) {
+                                        return Err(Diagnostic::new(
+                                            "SHK-T011",
+                                            span,
+                                            format!(
+                                                "internally tagged enum tag {tag_key:?} collides with field in variant '{}'",
+                                                crate::codec::short(vtag)
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    "SHK-T011",
+                                    span,
+                                    format!(
+                                        "internally tagged variant '{}' must be a unit variant or wrap a single plain struct or Map[String, V]",
+                                        crate::codec::short(vtag)
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Shape::Variants(name.clone(), variants, Box::new(ewire))
             }
             _ => {
                 return Err(Diagnostic::new(
@@ -145,20 +289,24 @@ fn bounded(ty: &Ty, budget: &mut usize) -> bool {
 
 impl Shape {
     pub(crate) fn tool_arguments(&self) -> bool {
-        // Tool arguments are matched by field name, never by a JSON alias.
+        // Tool arguments are matched by field name, never by a JSON/serde alias.
         matches!(self, Self::Record(_, fields, wire)
-            if wire.is_plain() && fields.len() <= 64 && fields.values().all(|t|
+            if wire.is_plain_json() && fields.len() <= 64 && fields.values().all(|t|
                 matches!(t, Self::Int | Self::Float | Self::Text | Self::Char | Self::Bool)))
     }
 
+    /// Plain tabular record check used by SQL (does not allow flattened structs,
+    /// Quantity, custom adapters, or skipped columns).
     pub(crate) fn is_table(&self, blobs: bool) -> bool {
         let Self::Array(row) = self else {
             return false;
         };
-        let Self::Record(_, fields, _) = row.as_ref() else {
+        let Self::Record(_, fields, wire) = row.as_ref() else {
             return false;
         };
-        !fields.is_empty()
+        wire.skip.is_empty()
+            && wire.flatten.is_empty()
+            && !fields.is_empty()
             && fields.values().all(|ty| {
                 let t = if let Self::Maybe(t) = ty {
                     t.as_ref()
@@ -195,6 +343,54 @@ impl Shape {
             })
     }
 
+    /// Collect every Shiki function name referenced by `@serde(default = fn)` or
+    /// `@serde(with / serialize / deserialize)` inside this schema, so AOT
+    /// lowering includes imported helper functions.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn collect_functions(&self, out: &mut Vec<String>) {
+        fn collect_fb(fb: &Fallback, out: &mut Vec<String>) {
+            match fb {
+                Fallback::Fn(name) => out.push(name.clone()),
+                Fallback::SomeVal(inner) => collect_fb(inner, out),
+                _ => {}
+            }
+        }
+        match self {
+            Self::Maybe(t) | Self::Array(t) | Self::Map(t) | Self::EnumMap(_, _, t) => {
+                t.collect_functions(out)
+            }
+            Self::Tuple(ts) => ts.iter().for_each(|t| t.collect_functions(out)),
+            Self::Custom {
+                wire,
+                encode,
+                decode,
+                ..
+            } => {
+                out.push(encode.clone());
+                out.push(decode.clone());
+                wire.collect_functions(out);
+            }
+            Self::Record(_, fields, wire) => {
+                for fb in wire
+                    .serde_default
+                    .values()
+                    .chain(wire.json_default.values())
+                {
+                    collect_fb(fb, out);
+                }
+                for f in fields.values() {
+                    f.collect_functions(out);
+                }
+            }
+            Self::Variants(_, variants, _) => {
+                for fs in variants.values() {
+                    fs.iter().for_each(|f| f.collect_functions(out));
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Only escaped string literals and generated constructors enter the
     // standalone Rust compilation unit.
     #[cfg(not(target_family = "wasm"))]
@@ -224,7 +420,33 @@ impl Shape {
             Self::Bool => "Bool".into(),
             Self::Maybe(t) => format!("Maybe(Box::new({}))", t.source()),
             Self::Array(t) => format!("Array(Box::new({}))", t.source()),
+            Self::Map(t) => format!("Map(Box::new({}))", t.source()),
             Self::Tuple(ts) => format!("Tuple({})", list(ts)),
+            Self::Quantity { dim, unit } => {
+                let unit_src = match unit {
+                    Some(u) => format!(
+                        "Some(codec::UnitSpec{{scale:f64::from_bits({}),offset:f64::from_bits({}),symbol:{:?}.into()}})",
+                        u.scale.to_bits(),
+                        u.offset.to_bits(),
+                        u.symbol
+                    ),
+                    None => "None".into(),
+                };
+                format!(
+                    "Quantity{{dim:Dimension{{exponents:{:?},absolute:{}}},unit:{unit_src}}}",
+                    dim.exponents, dim.absolute
+                )
+            }
+            Self::Custom {
+                wire,
+                encode,
+                decode,
+                encode_result,
+                decode_result,
+            } => format!(
+                "Custom{{wire:Box::new({}),encode:{encode:?}.into(),decode:{decode:?}.into(),encode_result:{encode_result},decode_result:{decode_result}}}",
+                wire.source()
+            ),
             Self::Record(n, fields, wire) => {
                 format!(
                     "Record({n:?}.into(),{},Box::new({}))",
@@ -232,7 +454,11 @@ impl Shape {
                     wire.source()
                 )
             }
-            Self::Variants(v) => format!("Variants({})", map(v, |fields| list(fields))),
+            Self::Variants(n, v, ewire) => format!(
+                "Variants({n:?}.into(),{},Box::new({}))",
+                map(v, |fields| list(fields)),
+                ewire.source()
+            ),
             Self::EnumSet(name, variants) => {
                 let items = variants
                     .iter()
@@ -257,49 +483,130 @@ impl Shape {
     }
 }
 
-impl crate::codec::Wire {
+#[cfg(not(target_family = "wasm"))]
+fn fallback_source(d: &Fallback) -> String {
+    match d {
+        Fallback::Empty => "codec::Fallback::Empty".into(),
+        Fallback::NoneVal => "codec::Fallback::NoneVal".into(),
+        Fallback::SomeVal(inner) => {
+            format!(
+                "codec::Fallback::SomeVal(Box::new({}))",
+                fallback_source(inner)
+            )
+        }
+        Fallback::DefaultTrait(desc) => format!("codec::Fallback::DefaultTrait({desc:?}.into())"),
+        Fallback::Fn(name) => format!("codec::Fallback::Fn({name:?}.into())"),
+        Fallback::Lit(lit) => format!(
+            "codec::Fallback::Lit(Literal::{})",
+            match lit {
+                Literal::Int(i) => format!("Int({i})"),
+                Literal::Float(x) => format!("Float(f64::from_bits({}))", x.to_bits()),
+                Literal::Bool(b) => format!("Bool({b})"),
+                Literal::Char(c) => format!("Char({c:?})"),
+                Literal::String(s) => format!("String({s:?}.into())"),
+                _ => unreachable!("checked serde/JSON default"),
+            }
+        ),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn unknown_source(u: UnknownFields) -> &'static str {
+    match u {
+        UnknownFields::Default => "codec::UnknownFields::Default",
+        UnknownFields::Deny => "codec::UnknownFields::Deny",
+        UnknownFields::Allow => "codec::UnknownFields::Allow",
+    }
+}
+
+impl Wire {
     #[cfg(not(target_family = "wasm"))]
     fn source(&self) -> String {
-        use crate::codec::Fallback;
         if *self == Self::default() {
             return "codec::Wire::default()".into();
         }
+        let vec_str = |xs: &[String]| {
+            format!(
+                "vec![{}]",
+                xs.iter()
+                    .map(|f| format!("{f:?}.into()"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let str_map = |xs: &BTreeMap<String, String>| {
+            format!(
+                "std::collections::BTreeMap::from([{}])",
+                xs.iter()
+                    .map(|(f, k)| format!("({f:?}.into(),{k:?}.into())"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let fb_map = |xs: &BTreeMap<String, Fallback>| {
+            format!(
+                "std::collections::BTreeMap::from([{}])",
+                xs.iter()
+                    .map(|(f, d)| format!("({f:?}.into(),{})", fallback_source(d)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let str_set = |xs: &BTreeSet<String>| {
+            format!(
+                "std::collections::BTreeSet::from([{}])",
+                xs.iter()
+                    .map(|f| format!("{f:?}.into()"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        format!(
+            "codec::Wire::new({},{},{},{},{},{},{},{},{},{},{})",
+            vec_str(&self.order),
+            str_map(&self.serde_rename),
+            str_map(&self.json_rename),
+            str_map(&self.csv_rename),
+            fb_map(&self.serde_default),
+            fb_map(&self.json_default),
+            str_set(&self.skip),
+            str_set(&self.skip_if_none),
+            str_set(&self.flatten),
+            unknown_source(self.unknown),
+            self.has_serde
+        )
+    }
+}
+
+impl EnumWire {
+    #[cfg(not(target_family = "wasm"))]
+    fn source(&self) -> String {
         let order = self
             .order
             .iter()
             .map(|f| format!("{f:?}.into()"))
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .join(",");
         let rename = self
             .rename
             .iter()
             .map(|(f, k)| format!("({f:?}.into(),{k:?}.into())"))
-            .collect::<Vec<_>>();
-        let default = self
-            .default
-            .iter()
-            .map(|(f, d)| {
-                let value = match d {
-                    Fallback::Empty => "Empty".into(),
-                    Fallback::Lit(lit) => format!(
-                        "Lit(Literal::{})",
-                        match lit {
-                            Literal::Int(i) => format!("Int({i})"),
-                            Literal::Float(x) => format!("Float(f64::from_bits({}))", x.to_bits()),
-                            Literal::Bool(b) => format!("Bool({b})"),
-                            Literal::Char(c) => format!("Char({c:?})"),
-                            Literal::String(s) => format!("String({s:?}.into())"),
-                            _ => unreachable!("checked JSON default"),
-                        }
-                    ),
-                };
-                format!("({f:?}.into(),codec::Fallback::{value})")
-            })
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .join(",");
+        let tagging = match &self.tagging {
+            EnumTagging::External => "codec::EnumTagging::External".into(),
+            EnumTagging::Internal { tag } => {
+                format!("codec::EnumTagging::Internal{{tag:{tag:?}.into()}}")
+            }
+            EnumTagging::Adjacent { tag, content } => format!(
+                "codec::EnumTagging::Adjacent{{tag:{tag:?}.into(),content:{content:?}.into()}}"
+            ),
+            EnumTagging::Untagged => "codec::EnumTagging::Untagged".into(),
+        };
         format!(
-            "codec::Wire::new(vec![{}],std::collections::BTreeMap::from([{}]),std::collections::BTreeMap::from([{}]))",
-            order.join(","),
-            rename.join(","),
-            default.join(",")
+            "codec::EnumWire::new(vec![{order}],std::collections::BTreeMap::from([{rename}]),{tagging},{},{})",
+            self.unit_as_string,
+            unknown_source(self.unknown)
         )
     }
 }

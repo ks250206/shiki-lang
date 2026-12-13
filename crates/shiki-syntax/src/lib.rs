@@ -357,6 +357,10 @@ pub struct Struct {
     /// The bit layout of an `@bitfield` record (ADR 0108). The parser
     /// generates its constructor and conversions; the verifier reads it.
     pub bitfield: Option<Bitfield>,
+    /// Type-level `@serde(...)` attributes (ADR 0112).
+    pub serde: Option<SerdeTypeAttrs>,
+    /// Field-level `@serde(...)` attributes keyed by the local field name (ADR 0112).
+    pub serde_fields: std::collections::BTreeMap<String, SerdeFieldAttrs>,
 }
 
 /// An `@bitfield(Backing, lsb0 | msb0)` record (ADR 0108): every field is
@@ -438,12 +442,184 @@ pub enum JsonDefault {
     EmptyArray,
 }
 
+/// Case conventions supported by `@serde(rename_all = "...")` (ADR 0112).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerdeCase {
+    Snake,
+    Camel,
+    Pascal,
+    Kebab,
+    ScreamingSnake,
+}
+
+impl SerdeCase {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "snake_case" => Some(Self::Snake),
+            "camelCase" => Some(Self::Camel),
+            "PascalCase" => Some(Self::Pascal),
+            "kebab-case" => Some(Self::Kebab),
+            "SCREAMING_SNAKE_CASE" => Some(Self::ScreamingSnake),
+            _ => None,
+        }
+    }
+
+    pub fn apply(self, ident: &str) -> String {
+        let words = split_ident_words(ident);
+        if words.is_empty() {
+            return ident.to_owned();
+        }
+        match self {
+            Self::Snake => words.join("_"),
+            Self::Kebab => words.join("-"),
+            Self::ScreamingSnake => words
+                .iter()
+                .map(|w| w.to_uppercase())
+                .collect::<Vec<_>>()
+                .join("_"),
+            Self::Pascal => words.iter().map(|w| capitalize(w)).collect(),
+            Self::Camel => {
+                let mut out = String::new();
+                for (i, w) in words.iter().enumerate() {
+                    if i == 0 {
+                        out.push_str(w);
+                    } else {
+                        out.push_str(&capitalize(w));
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for c in first.to_uppercase() {
+        out.push(c);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn split_ident_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for segment in ident.split(['_', '-']).filter(|s| !s.is_empty()) {
+        let chars: Vec<char> = segment.chars().collect();
+        let mut current = String::new();
+        for i in 0..chars.len() {
+            let c = chars[i];
+            if i > 0 && c.is_uppercase() {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+                if (!prev.is_uppercase() || next_lower) && !current.is_empty() {
+                    words.push(current.to_lowercase());
+                    current.clear();
+                }
+            }
+            current.push(c);
+        }
+        if !current.is_empty() {
+            words.push(current.to_lowercase());
+        }
+    }
+    words
+}
+
+/// Type-level `@serde(...)` options on a `struct` or `enum` (ADR 0112).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SerdeTypeAttrs {
+    pub span: Span,
+    pub rename_all: Option<(String, Span)>,
+    pub deny_unknown_fields: Option<Span>,
+    pub allow_unknown_fields: Option<Span>,
+    pub tag: Option<(String, Span)>,
+    pub content: Option<(String, Span)>,
+    pub untagged: Option<Span>,
+    pub unit: Option<(String, Span)>,
+}
+
+/// A default source specified in `@serde(default)` or `@serde(default = ...)` (ADR 0112).
+#[derive(Clone, Debug)]
+pub enum SerdeDefault {
+    /// `@serde(default)`: use the field type's `Default` trait.
+    Trait(Span),
+    /// `@serde(default = literal)` (Int, F64, Bool, Char, String).
+    Literal(Literal, Span),
+    /// `@serde(default = [])`: empty array.
+    EmptyArray(Span),
+    /// `@serde(default = None)`: `Option::None`.
+    NoneValue(Span),
+    /// `@serde(default = Some(lit_or_empty))`: `Option::Some(...)`.
+    SomeValue(Box<SerdeDefault>, Span),
+    /// `@serde(default = fn_name)` or `@serde(default = mod.fn_name)`: unquoted function path.
+    Fn(Name),
+    /// `@serde(default = "text")`: literal for String/Option[String] (unless matching a 0-arg fn),
+    /// or function name for non-String types.
+    Quoted {
+        raw: String,
+        resolved: Option<String>,
+        span: Span,
+    },
+}
+
+impl SerdeDefault {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Trait(s)
+            | Self::Literal(_, s)
+            | Self::EmptyArray(s)
+            | Self::NoneValue(s)
+            | Self::SomeValue(_, s)
+            | Self::Quoted { span: s, .. } => *s,
+            Self::Fn(n) => n.span,
+        }
+    }
+}
+
+/// Reference to a function or module prefix in `@serde(with / serialize / deserialize)` (ADR 0112).
+#[derive(Clone, Debug)]
+pub struct SerdeRef {
+    pub name: Name,
+    pub quoted: bool,
+}
+
+/// Field-level `@serde(...)` options on a `struct` field (ADR 0112).
+#[derive(Clone, Debug, Default)]
+pub struct SerdeFieldAttrs {
+    pub span: Span,
+    pub rename: Option<(String, Span)>,
+    pub default: Option<SerdeDefault>,
+    pub skip: Option<Span>,
+    pub skip_if_none: Option<Span>,
+    pub flatten: Option<Span>,
+    pub unit: Option<(String, Span)>,
+    pub with: Option<SerdeRef>,
+    pub serialize: Option<SerdeRef>,
+    pub deserialize: Option<SerdeRef>,
+}
+
+/// Variant-level `@serde(...)` options on an `enum` variant (ADR 0112).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SerdeVariantAttrs {
+    pub span: Span,
+    pub rename: Option<(String, Span)>,
+}
+
 #[derive(Debug)]
 pub struct Enum {
     pub affine: bool,
     pub generics: Vec<TypeParam>,
     pub name: Name,
     pub variants: Vec<(Name, Vec<Type>)>,
+    /// Type-level `@serde(...)` attributes (ADR 0112).
+    pub serde: Option<SerdeTypeAttrs>,
+    /// Variant-level `@serde(...)` attributes keyed by the variant's declared name (ADR 0112).
+    pub serde_variants: std::collections::BTreeMap<String, SerdeVariantAttrs>,
 }
 
 /// The test-runner role of a test item (ADR 0087).

@@ -29,7 +29,7 @@
     ["Profiling", "supported", "Interpreter timing, calls, successful Rust heap allocations and bytes requested by phase and function"],
     ["User-defined generic data types", "supported", "Parameterized structs, enums, uniform generic impls, tuples, projections and pattern bindings"],
     ["Backends", "supported", "MIR, native host and WASI with generators, defer and portable single-threaded tasks, ABI 3 and SHA-256 records"],
-    ["Data exchange", "supported", "CSV aliases, declaration order, delimiter, quote and decimal choices, header-less files, record-by-record file streaming (`std.csv`), inferred columns, JSON renames, defaults and lenient decoding"],
+    ["Data exchange", "supported", "Unified @serde attributes across JSON, TOML, YAML and CSV (renames, defaults, skip, flatten, custom codecs, enum tagging, Quantity units), CSV dialects and file streaming (`std.csv`), and JSON wire overrides"],
     ["Science", "supported", "SI and derived units, scale and temperature conversion, physical constants, complex numbers and shape-checked CPU tensors"],
     ["Automatic differentiation", "supported", "Reverse gradients, nested second derivatives and Hessian-vector products for pure scalar losses"],
     ["Plotting", "supported", "Physical sizing, multi-panel axes, error bars and bands, contours, heatmaps, SVG, PDF, EPS, PNG and TIFF export"],

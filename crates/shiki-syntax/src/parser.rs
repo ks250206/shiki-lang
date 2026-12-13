@@ -416,46 +416,63 @@ fn declarations(
                     return p.error("@bitfield and @packet expect a struct");
                 }
             }
-            if p.at("@") && p.next_text() == "command" {
-                p.attributes("command", |p, key| {
-                    match key {
-                        "name" => cli.name = Some(p.attribute_value()?),
-                        "version" => cli.version = Some(p.attribute_value()?),
-                        _ => {
-                            return p.error(format!(
-                                "unknown @command attribute '{key}'; {}",
-                                crate::suggest::unknown_value(key, &["name", "version"])
-                            ));
-                        }
+            let mut has_command = false;
+            let mut derives: Vec<Name> = vec![];
+            let mut serde_type: Option<SerdeTypeAttrs> = None;
+            // `@command`, `@derive`, and `@serde` may appear before a struct or
+            // enum in any order (ADR 0104, ADR 0112).
+            while p.at("@")
+                && matches!(p.next_text(), "command" | "derive" | "serde")
+            {
+                match p.next_text() {
+                    "command" if !has_command => {
+                        has_command = true;
+                        p.attributes("command", |p, key| {
+                            match key {
+                                "name" => cli.name = Some(p.attribute_value()?),
+                                "version" => cli.version = Some(p.attribute_value()?),
+                                _ => {
+                                    return p.error(format!(
+                                        "unknown @command attribute '{key}'; {}",
+                                        crate::suggest::unknown_value(key, &["name", "version"])
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        })?;
                     }
-                    Ok(())
-                })?;
-                if !(p.at("struct") || p.at("pub") && p.next_text() == "struct") {
-                    return p.error("@command expects a struct");
+                    "command" => return p.error("duplicate @command attribute"),
+                    "derive" => {
+                        p.expect("@")?;
+                        p.expect("derive")?;
+                        p.expect("(")?;
+                        let names = p.list(")", Parser::name)?;
+                        if names.is_empty() {
+                            return p.error("expected a trait to derive");
+                        }
+                        for name in names {
+                            if derives.iter().any(|d| d.text == name.text) {
+                                return Err(Diagnostic::new(
+                                    "SHK-T007",
+                                    name.span,
+                                    format!("duplicate derive '{}'", name.text),
+                                ));
+                            }
+                            derives.push(name);
+                        }
+                        p.nl();
+                    }
+                    "serde" if serde_type.is_none() => {
+                        serde_type = Some(p.serde_type_attrs()?);
+                    }
+                    "serde" => return p.error("duplicate @serde attribute"),
+                    _ => unreachable!(),
                 }
             }
-            // `@derive(Eq, Hash, Ord, Default, Display)` (ADR 0104). Only a
-            // struct or enum may follow; impls are synthesized below.
-            let mut derives: Vec<Name> = vec![];
-            while p.at("@") && p.next_text() == "derive" {
-                p.expect("@")?;
-                p.expect("derive")?;
-                p.expect("(")?;
-                let names = p.list(")", Parser::name)?;
-                if names.is_empty() {
-                    return p.error("expected a trait to derive");
-                }
-                for name in names {
-                    if derives.iter().any(|d| d.text == name.text) {
-                        return Err(Diagnostic::new(
-                            "SHK-T007",
-                            name.span,
-                            format!("duplicate derive '{}'", name.text),
-                        ));
-                    }
-                    derives.push(name);
-                }
-                p.nl();
+            if has_command
+                && !(p.at("struct") || p.at("pub") && p.next_text() == "struct")
+            {
+                return p.error("@command expects a struct");
             }
             if !derives.is_empty() && p.at("@") && matches!(p.next_text(), "bitfield" | "packet") {
                 return p.error(LAYOUT_DERIVE);
@@ -467,6 +484,14 @@ fn declarations(
                     || (p.at("pub") && matches!(p.next_text(), "struct" | "enum" | "affine")))
             {
                 return p.error("@derive expects a struct or enum");
+            }
+            if serde_type.is_some()
+                && !(p.at("struct")
+                    || p.at("enum")
+                    || (p.at("affine") && matches!(p.next_text(), "struct" | "enum"))
+                    || (p.at("pub") && matches!(p.next_text(), "struct" | "enum" | "affine")))
+            {
+                return p.error("@serde expects a struct or enum");
             }
             // `@describe("name") { ... }` groups test items (ADR 0087).
             if p.at("@") && p.next_text() == "describe" {
@@ -623,6 +648,7 @@ fn declarations(
                 let mut json_fields = std::collections::BTreeMap::new();
                 let mut field_defaults = std::collections::BTreeMap::new();
                 let mut default_fns = vec![];
+                let mut serde_fields = std::collections::BTreeMap::new();
                 while !p.at("}") && !p.at("invariant") {
                     let mut arg = ArgAttrs {
                         help: p.documentation(),
@@ -633,6 +659,7 @@ fn declarations(
                     let mut alias = None;
                     let mut json: Option<JsonAttrs> = None;
                     let mut bits = None;
+                    let mut serde_field: Option<SerdeFieldAttrs> = None;
                     // Field attributes may appear in any order, each at most once.
                     while p.at("@") {
                         match p.next_text() {
@@ -679,6 +706,9 @@ fn declarations(
                                 }
                                 json = Some(attrs);
                             }
+                            "serde" if serde_field.is_none() => {
+                                serde_field = Some(p.serde_field_attrs()?);
+                            }
                             "csv" if alias.is_none() => {
                                 p.expect("@")?;
                                 p.expect("csv")?;
@@ -695,15 +725,15 @@ fn declarations(
                                 p.nl();
                                 alias = Some(label);
                             }
-                            "arg" | "json" | "csv" | "bits" => {
+                            "arg" | "json" | "csv" | "bits" | "serde" => {
                                 return p.error("duplicate field attribute");
                             }
                             _ => {
                                 p.expect("@")?;
                                 return p.error(if layout.is_some() {
-                                    "expected @bits, @arg, @csv or @json"
+                                    "expected @bits, @arg, @csv, @json or @serde"
                                 } else {
-                                    "expected @arg, @csv or @json"
+                                    "expected @arg, @csv, @json or @serde"
                                 });
                             }
                         }
@@ -738,6 +768,9 @@ fn declarations(
                     }
                     if let Some(attrs) = json {
                         json_fields.insert(field.text.clone(), attrs);
+                    }
+                    if let Some(attrs) = serde_field {
+                        serde_fields.insert(field.text.clone(), attrs);
                     }
                     field.public = public;
                     fields.push((field, ty));
@@ -805,6 +838,8 @@ fn declarations(
                     csv_names,
                     json: json_fields,
                     defaults: field_defaults,
+                    serde: serde_type,
+                    serde_fields,
                     cli,
                     bitfield: None,
                 });
@@ -816,9 +851,26 @@ fn declarations(
                 name.public = public;
                 let generics = p.type_parameters()?;
                 p.open_block()?;
+                let mut serde_variants = std::collections::BTreeMap::new();
                 let variants = p.members(|p| {
+                    let mut v_serde: Option<SerdeVariantAttrs> = None;
+                    while p.at("@") {
+                        match p.next_text() {
+                            "serde" if v_serde.is_none() => {
+                                v_serde = Some(p.serde_variant_attrs()?);
+                            }
+                            "serde" => return p.error("duplicate @serde attribute"),
+                            _ => {
+                                p.expect("@")?;
+                                return p.error("expected @serde");
+                            }
+                        }
+                    }
                     let mut name = p.name()?;
                     name.public = public;
+                    if let Some(attrs) = v_serde {
+                        serde_variants.insert(name.text.clone(), attrs);
+                    }
                     let fields = if p.eat("(") {
                         p.list(")", |p| p.ty())?
                     } else {
@@ -846,6 +898,8 @@ fn declarations(
                     name,
                     generics,
                     variants,
+                    serde: serde_type,
+                    serde_variants,
                 });
                 p.finish(mark, "Enum")?;
             } else if !test && !ghost && p.eat("const") {
@@ -1652,6 +1706,14 @@ impl<'a> Parser<'a> {
         name: &str,
         mut parse: impl FnMut(&mut Self, &str) -> Fallible<()>,
     ) -> Fallible<()> {
+        self.attributes_spanned(name, |p, key| parse(p, &key.text))
+    }
+
+    fn attributes_spanned(
+        &mut self,
+        name: &str,
+        mut parse: impl FnMut(&mut Self, &Name) -> Fallible<()>,
+    ) -> Fallible<()> {
         self.expect("@")?;
         self.expect(name)?;
         self.expect("(")?;
@@ -1661,7 +1723,7 @@ impl<'a> Parser<'a> {
             if !seen.insert(key.text.clone()) {
                 return p.error("duplicate attribute");
             }
-            parse(p, &key.text)
+            parse(p, &key)
         })?;
         self.nl();
         Ok(())
@@ -1918,6 +1980,204 @@ impl<'a> Parser<'a> {
             unreachable!()
         };
         Ok(value)
+    }
+
+    fn serde_type_attrs(&mut self) -> Fallible<SerdeTypeAttrs> {
+        let start = self.token().span.start;
+        let mut attrs = SerdeTypeAttrs::default();
+        let mut count = 0usize;
+        self.attributes_spanned("serde", |p, key| {
+            count += 1;
+            match key.text.as_str() {
+                "rename_all" => attrs.rename_all = Some((p.attribute_value()?, key.span)),
+                "deny_unknown_fields" => attrs.deny_unknown_fields = Some(key.span),
+                "allow_unknown_fields" => attrs.allow_unknown_fields = Some(key.span),
+                "tag" => attrs.tag = Some((p.attribute_value()?, key.span)),
+                "content" => attrs.content = Some((p.attribute_value()?, key.span)),
+                "untagged" => attrs.untagged = Some(key.span),
+                "unit" => attrs.unit = Some((p.attribute_value()?, key.span)),
+                _ => {
+                    return p.error(format!(
+                        "unknown type-level @serde attribute '{}'",
+                        key.text
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        attrs.span = self.span(start);
+        if count == 0 {
+            return Err(Diagnostic::new(
+                "SHK-P001",
+                attrs.span,
+                "expected at least one option in @serde(...)",
+            ));
+        }
+        Ok(attrs)
+    }
+
+    fn serde_field_attrs(&mut self) -> Fallible<SerdeFieldAttrs> {
+        let start = self.token().span.start;
+        let mut attrs = SerdeFieldAttrs::default();
+        let mut count = 0usize;
+        self.attributes_spanned("serde", |p, key| {
+            count += 1;
+            match key.text.as_str() {
+                "rename" => attrs.rename = Some((p.attribute_value()?, key.span)),
+                "default" => attrs.default = Some(p.serde_default(key.span)?),
+                "skip" => attrs.skip = Some(key.span),
+                "skip_if_none" => attrs.skip_if_none = Some(key.span),
+                "flatten" => attrs.flatten = Some(key.span),
+                "unit" => attrs.unit = Some((p.attribute_value()?, key.span)),
+                "with" => attrs.with = Some(p.serde_ref()?),
+                "serialize" => attrs.serialize = Some(p.serde_ref()?),
+                "deserialize" => attrs.deserialize = Some(p.serde_ref()?),
+                _ => {
+                    return p.error(format!(
+                        "unknown field-level @serde attribute '{}'",
+                        key.text
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        attrs.span = self.span(start);
+        if count == 0 {
+            return Err(Diagnostic::new(
+                "SHK-P001",
+                attrs.span,
+                "expected at least one option in @serde(...)",
+            ));
+        }
+        Ok(attrs)
+    }
+
+    fn serde_variant_attrs(&mut self) -> Fallible<SerdeVariantAttrs> {
+        let start = self.token().span.start;
+        let mut attrs = SerdeVariantAttrs::default();
+        let mut count = 0usize;
+        self.attributes_spanned("serde", |p, key| {
+            count += 1;
+            match key.text.as_str() {
+                "rename" => attrs.rename = Some((p.attribute_value()?, key.span)),
+                _ => {
+                    return p.error(format!(
+                        "unknown variant-level @serde attribute '{}'",
+                        key.text
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        attrs.span = self.span(start);
+        if count == 0 {
+            return Err(Diagnostic::new(
+                "SHK-P001",
+                attrs.span,
+                "expected at least one option in @serde(...)",
+            ));
+        }
+        Ok(attrs)
+    }
+
+    fn serde_ref(&mut self) -> Fallible<SerdeRef> {
+        self.expect("=")?;
+        if self.token().kind == Kind::String {
+            let span = self.token().span;
+            let Literal::String(raw) = lexer::literal(self.bump(), self.source, false)? else {
+                unreachable!()
+            };
+            let normalized = raw.replace('.', "::");
+            return Ok(SerdeRef {
+                name: Name {
+                    public: false,
+                    text: normalized,
+                    span,
+                },
+                quoted: true,
+            });
+        }
+        let mut first = self.name()?;
+        if self.eat(".") {
+            let second = self.name()?;
+            first.span.end = second.span.end;
+            first.text = format!("{}::{}", first.text, second.text);
+        }
+        Ok(SerdeRef {
+            name: first,
+            quoted: false,
+        })
+    }
+
+    fn serde_default(&mut self, key_span: Span) -> Fallible<SerdeDefault> {
+        if !self.eat("=") {
+            return Ok(SerdeDefault::Trait(key_span));
+        }
+        self.serde_default_value()
+    }
+
+    fn serde_default_value(&mut self) -> Fallible<SerdeDefault> {
+        let start = self.token().span.start;
+        if self.eat("[") {
+            self.expect("]")?;
+            return Ok(SerdeDefault::EmptyArray(self.span(start)));
+        }
+        if self.eat("true") {
+            return Ok(SerdeDefault::Literal(Literal::Bool(true), self.span(start)));
+        }
+        if self.eat("false") {
+            return Ok(SerdeDefault::Literal(
+                Literal::Bool(false),
+                self.span(start),
+            ));
+        }
+        if self.eat("None") {
+            return Ok(SerdeDefault::NoneValue(self.span(start)));
+        }
+        if self.at("Some") && self.next_text() == "(" {
+            self.bump();
+            self.expect("(")?;
+            let inner = self.serde_default_value()?;
+            self.expect(")")?;
+            return Ok(SerdeDefault::SomeValue(Box::new(inner), self.span(start)));
+        }
+        if self.token().kind == Kind::String {
+            let span = self.token().span;
+            let Literal::String(raw) = lexer::literal(self.bump(), self.source, false)? else {
+                unreachable!()
+            };
+            return Ok(SerdeDefault::Quoted {
+                raw,
+                resolved: None,
+                span,
+            });
+        }
+        if self.token().kind == Kind::Char {
+            let span = self.token().span;
+            let lit = lexer::literal(self.bump(), self.source, false)?;
+            return Ok(SerdeDefault::Literal(lit, span));
+        }
+        if self.at("-") || matches!(self.token().kind, Kind::Int | Kind::Float) {
+            let negative = self.eat("-");
+            let kind = self.token().kind;
+            if negative && !matches!(kind, Kind::Int | Kind::Float) {
+                return self.error("expected a numeric literal after '-' in @serde(default = ...)");
+            }
+            let lit = lexer::literal(self.bump(), self.source, negative)?;
+            return Ok(SerdeDefault::Literal(lit, self.span(start)));
+        }
+        if self.token().kind == Kind::Ident {
+            let mut first = self.name()?;
+            if self.eat(".") {
+                let second = self.name()?;
+                first.span.end = second.span.end;
+                first.text = format!("{}::{}", first.text, second.text);
+            }
+            return Ok(SerdeDefault::Fn(first));
+        }
+        self.error(
+            "expected a literal, [], None, Some(...), or function name for @serde(default = ...)",
+        )
     }
     fn theorem(&mut self) -> Fallible<Theorem> {
         let axiom = self.at("axiom");
@@ -3758,6 +4018,8 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         csv_names: Default::default(),
         json: Default::default(),
         defaults: Default::default(),
+        serde: None,
+        serde_fields: Default::default(),
         cli: Default::default(),
         bitfield: None,
     };

@@ -928,3 +928,118 @@ fn main() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn serde_attributes_parse_format_and_reject_invalid_syntax() {
+    let src = r#"@derive(Eq, Default)
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct Config {
+  @serde(rename = "cfg-id") id: Int,
+  @serde(default) retries: Int,
+  @serde(default = -1.5) offset: F64,
+  @serde(default = []) tags: Array[String],
+  @serde(default = default_name) name: String,
+  @serde(skip) internal: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(flatten) meta: Meta,
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(with = "hex") digest: Int,
+  @serde(serialize = enc, deserialize = dec) custom: Int,
+}
+
+@serde(rename_all = "snake_case", unit = "string")
+enum SensorKind {
+  Voltage,
+  @serde(rename = "temp_c")
+  Temperature,
+}
+
+@serde(tag = "type", content = "value")
+enum Event {
+  Ping,
+  Data(Int),
+  Pair(Int, String),
+}
+
+@serde(untagged)
+enum AnyVal {
+  Num(Int),
+  Text(String),
+}
+"#;
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    assert!(program.structs[0].serde.is_some());
+    assert_eq!(program.structs[0].serde_fields.len(), 11);
+    assert!(program.enums[0].serde.is_some());
+    assert_eq!(program.enums[0].serde_variants.len(), 1);
+    // Formatting is clean and idempotent.
+    let formatted = format_source(src).unwrap();
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    assert!(formatted.contains("@serde(rename_all = \"camelCase\", allow_unknown_fields)"));
+    assert!(formatted.contains("@serde(default = -1.5)"));
+    assert!(formatted.contains("@serde(tag = \"type\", content = \"value\")"));
+    assert!(formatted.contains("@serde(rename = \"temp_c\")"));
+    // Parse-level rejections (SHK-P001).
+    for bad in [
+        "@serde() struct A { x: Int }",
+        "@serde(bogus = \"x\") struct A { x: Int }",
+        "@serde(allow_unknown_fields) @serde(deny_unknown_fields) struct A { x: Int }",
+        "@serde(rename_all = \"camelCase\") fn f() {}",
+        "struct A { @serde() x: Int }",
+        "struct A { @serde(bogus) x: Int }",
+        "struct A { @serde(skip) @serde(default) x: Int }",
+        "enum E { @serde() V }",
+        "enum E { @serde(skip) V }",
+    ] {
+        assert_eq!(parse(bad).unwrap_err().code, "SHK-P001", "{bad}");
+    }
+}
+
+#[test]
+fn serde_case_and_unit_string_parser_cover_all_forms() {
+    assert_eq!(SerdeCase::Snake.apply("userId"), "user_id");
+    assert_eq!(SerdeCase::Snake.apply("HTTPServer"), "http_server");
+    assert_eq!(SerdeCase::Camel.apply("user_id"), "userId");
+    assert_eq!(SerdeCase::Camel.apply("SampleRate"), "sampleRate");
+    assert_eq!(SerdeCase::Pascal.apply("user_id"), "UserId");
+    assert_eq!(SerdeCase::Kebab.apply("user_id"), "user-id");
+    assert_eq!(SerdeCase::Kebab.apply("SampleRate"), "sample-rate");
+    assert_eq!(SerdeCase::ScreamingSnake.apply("userId"), "USER_ID");
+
+    let km = parse_unit_str("km").unwrap();
+    assert_eq!(km.dim, Dimension::named("Meter").unwrap());
+    assert_eq!(km.scale, 1000.0);
+    assert_eq!(km.offset, 0.0);
+
+    let ms = parse_unit_str("ms").unwrap();
+    assert_eq!(ms.dim, Dimension::named("Second").unwrap());
+    assert_eq!(ms.scale, 1e-3);
+
+    let c = parse_unit_str("°C").unwrap();
+    assert_eq!(c.dim, Dimension::named("Kelvin").unwrap());
+    assert!(c.dim.absolute);
+    assert_eq!(c.offset, 273.15);
+
+    let coulomb = parse_unit_str("C").unwrap();
+    assert_eq!(coulomb.dim, Dimension::named("Coulomb").unwrap());
+
+    let dc = parse_unit_str("Δ°C").unwrap();
+    assert_eq!(dc.dim, Dimension::named("DeltaKelvin").unwrap());
+    assert!(!dc.dim.absolute);
+    assert_eq!(dc.offset, 0.0);
+
+    let vel = parse_unit_str("km/h").unwrap();
+    assert_eq!(vel.dim, Dimension::named("MeterPerSecond").unwrap());
+    assert!((vel.scale - 1000.0 / 3600.0).abs() < 1e-12);
+
+    let accel = parse_unit_str("m/s^2").unwrap();
+    let sym = accel.dim.canonical_symbol();
+    let rt = parse_unit_str(&sym).unwrap();
+    assert_eq!(rt.dim, accel.dim);
+    assert_eq!(rt.scale, 1.0);
+
+    assert!(parse_unit_str("").is_err());
+    assert!(parse_unit_str("furlongs").is_err());
+    assert!(parse_unit_str("J/°C").is_err());
+}

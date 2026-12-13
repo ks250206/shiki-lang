@@ -1600,10 +1600,9 @@ impl Vm<'_> {
             && let Some(schema) = self.globals.codecs.get(&n.span)
         {
             if crate::standard::is_format(&n.text) {
-                return Ok(crate::standard::convert(schema, &n.text, &args[0], span)?);
+                return crate::standard::convert(self, schema, &n.text, &args[0], span);
             }
-            let columns = self.globals.csv_columns(&n.text, schema);
-            return Ok(schema.run_args(&n.text, &args, columns, span)?);
+            return schema.run_args(self, &n.text, &args, span);
         }
         if self.fuel.is_some()
             && let Some(member) = n.text.strip_prefix("Random.")
