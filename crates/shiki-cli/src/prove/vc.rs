@@ -2,6 +2,7 @@
 //! a *reachable violation*. Arithmetic uses mathematical Int plus explicit
 //! machine bounds. Unknown constructs never become unconstrained successes.
 mod adt;
+mod ghost;
 mod ground;
 mod ieee;
 use adt::{Data, Sort};
@@ -18,12 +19,17 @@ type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 pub struct Query {
     pub smt: String,
     divisions: Vec<(std::ops::Range<usize>, String)>,
+    ghost_rewrites: Vec<(std::ops::Range<usize>, String)>,
+    ghost_unfoldings: Vec<String>,
     pub ground: Vec<String>,
     pub dependencies: BTreeSet<String>,
     pub admissible: Option<String>,
     pub inputs: Vec<String>,
     pub constructors: BTreeMap<String, String>,
     pub obligations: Vec<(&'static str, Span)>,
+    /// Ghost calls outside quantifiers: function, call site and SMT term,
+    /// whose model values accompany a counterexample (ADR 0074).
+    pub calls: Vec<(String, Span, String)>,
 }
 impl Query {
     // Retain all IEEE comparisons, special values and rounding semantics.
@@ -42,6 +48,31 @@ impl Query {
         }
         relaxed.push_str(&self.smt[next..]);
         Some(relaxed)
+    }
+    // Same query with recursive ghost definitions replaced by uninterpreted
+    // declarations plus one-step unfolding equations at each ground call site,
+    // and without postcondition axioms. Every unfolding is an instance of the
+    // definition and dropping axioms only weakens hypotheses, so UNSAT proves
+    // the original query in pure QF_AUFLIA without recfun/axiom divergence.
+    pub fn unfolded_query(&self) -> Option<String> {
+        if self.ghost_rewrites.is_empty() || self.ghost_unfoldings.is_empty() {
+            return None;
+        }
+        let check = self.smt.rfind("(check-sat)")?;
+        let mut out = String::with_capacity(self.smt.len() + 256);
+        let mut next = 0;
+        for (range, replacement) in &self.ghost_rewrites {
+            out.push_str(&self.smt[next..range.start]);
+            out.push_str(replacement);
+            next = range.end;
+        }
+        out.push_str(&self.smt[next..check]);
+        for unfolding in &self.ghost_unfoldings {
+            out.push_str(unfolding);
+            out.push('\n');
+        }
+        out.push_str(&self.smt[check..]);
+        Some(out)
     }
 }
 #[derive(Clone)]
@@ -64,6 +95,8 @@ struct Frame {
 
 struct Vc<'a> {
     failure: Option<Span>,
+    // The function being verified; `f` changes while inlining.
+    root: &'a Function,
     f: &'a Function,
     program: &'a Program,
     arrays: BTreeMap<String, ArrayTerm>,
@@ -91,6 +124,11 @@ struct Vc<'a> {
     // imply their violation. Some obligation must hold (final assert), and a
     // true one is a real violation; an equation would be eliminated again.
     quantified: bool,
+    // Ghost fns declared in this query, by name (ADR 0074).
+    ghosts: BTreeMap<String, ghost::Ghost>,
+    // Translating a ghost definition or postcondition axiom to one closed
+    // term: no global definitions, assumptions or obligations.
+    defining: bool,
 }
 fn integer(n: i64) -> String {
     if n < 0 {
@@ -128,6 +166,7 @@ pub fn generate(
 ) -> std::result::Result<Query, Unsupported> {
     let mut v = Vc {
         failure: None,
+        root: f,
         f,
         strict,
         terms,
@@ -141,12 +180,15 @@ pub fn generate(
         query: Query {
             smt: String::new(),
             divisions: vec![],
+            ghost_rewrites: vec![],
+            ghost_unfoldings: vec![],
             ground: vec![],
             dependencies: BTreeSet::new(),
             admissible: None,
             inputs: vec![],
             constructors: BTreeMap::new(),
             obligations: vec![],
+            calls: vec![],
         },
         id: 0,
         env: Env::new(),
@@ -157,6 +199,8 @@ pub fn generate(
         frames: vec![],
         breaks: vec![],
         quantified: false,
+        ghosts: BTreeMap::new(),
+        defining: false,
     };
     build(&mut v).map_err(|reason| Unsupported {
         reason,
@@ -170,6 +214,23 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     if f.asynchronous || !f.effects.is_empty() || !f.generics.is_empty() {
         return Err("requires a pure monomorphic function");
     }
+    if f.ghost && v.terms {
+        return Err("ghost functions are unsupported in proof terms");
+    }
+    // The guard and the measure of a ghost definition must not depend on
+    // the function being defined (ADR 0074).
+    if f.ghost && v.contract_recursion(f) {
+        return Err("requires and decreases of a ghost fn cannot call its own recursive component");
+    }
+    // A ghost fn is a mathematical function: its postconditions become
+    // axioms over every value, so prove them without machine bounds.
+    let input = |v: &mut Vc<'_>, sort| {
+        if f.ghost {
+            v.unbounded(sort)
+        } else {
+            v.fresh(sort)
+        }
+    };
     for (n, _) in &f.params {
         if let Some(Ty::Array(element)) = checked.type_at(n.span) {
             let sort = match element.as_ref() {
@@ -177,7 +238,7 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
                 Ty::Bool => Sort::Bool,
                 _ => return Err("only immutable Int/Bool array parameters are supported"),
             };
-            let len = v.fresh(Sort::Int);
+            let len = input(v, Sort::Int);
             v.assume(&format!("(>= {len} 0)"));
             v.query.inputs.push(format!("{}.len={len}", n.text));
             let storage = format!("a{}", v.id);
@@ -193,7 +254,7 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
             continue;
         }
         let sort = v.sort(n.span)?;
-        let term = v.fresh(sort);
+        let term = input(v, sort);
         v.query.inputs.push(format!("{}={term}", n.text));
         v.env.insert(n.text.clone(), (term, sort, false));
     }
@@ -227,9 +288,14 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     if v.query.ground.len() > 256 {
         return Err("closed IEEE evidence limit");
     }
-    if strict && v.query.obligations.is_empty() {
+    if (strict || f.ghost) && v.query.obligations.is_empty() {
         // Every node was lowered successfully and no operation could trap.
-        v.require("true".into(), f.body.span, "total expression");
+        let kind = if f.ghost {
+            "ghost definition"
+        } else {
+            "total expression"
+        };
+        v.require("true".into(), f.body.span, kind);
     }
     if v.query.obligations.is_empty() {
         return Err("no proof obligations");
@@ -251,18 +317,31 @@ impl<'a> Vc<'a> {
         }
     }
     fn fresh(&mut self, sort: Sort) -> String {
-        let term = format!("v{}", self.id);
-        self.id += 1;
-        writeln!(self.query.smt, "(declare-const {term} {})", sort.name()).unwrap();
+        let term = self.unbounded(sort);
         if let Some(test) = sort.domain(&term) {
             writeln!(self.query.smt, "(assert {test})").unwrap();
         }
         term
     }
+    fn unbounded(&mut self, sort: Sort) -> String {
+        let term = format!("v{}", self.id);
+        self.id += 1;
+        writeln!(self.query.smt, "(declare-const {term} {})", sort.name()).unwrap();
+        term
+    }
+    // Ghost terms use mathematical integers: quantifier bodies (ADR 0073),
+    // ghost fns and their definitions (ADR 0074).
+    fn mathematical(&self) -> bool {
+        !self.frames.is_empty() || self.defining || self.f.ghost
+    }
+    // Inside a quantifier a term may mention the bound variable, so it
+    // cannot become a global definition. Neither can a term of a ghost
+    // definition, which mentions its formal parameters.
+    fn inline(&self) -> bool {
+        !self.frames.is_empty() || self.defining
+    }
     fn define(&mut self, expr: String, sort: Sort) -> String {
-        // Inside a quantifier a term may mention the bound variable, so it
-        // cannot become a global definition.
-        if !self.frames.is_empty() {
+        if self.inline() {
             return expr;
         }
         let term = format!("v{}", self.id);
@@ -276,9 +355,16 @@ impl<'a> Vc<'a> {
         term
     }
     fn assume(&mut self, t: &str) {
+        if self.defining {
+            return;
+        }
         self.path = self.define(format!("(and {} {t})", self.path), Sort::Bool);
     }
     fn require(&mut self, term: String, s: Span, desc: &'static str) {
+        // A definition's obligations belong to the ghost fn's own proof.
+        if self.defining {
+            return;
+        }
         if let Some(frame) = self.frames.last_mut() {
             frame
                 .obligations
@@ -341,7 +427,9 @@ impl<'a> Vc<'a> {
         } else {
             let start = self.query.smt.len();
             let result = self.define(format!("(fp.{operator} RNE {a} {b})"), Sort::F64);
-            if op == "/" && !self.terms {
+            // An inline quotient is no constant: the interval relaxation
+            // below would declare the term itself.
+            if op == "/" && !self.terms && !self.inline() {
                 // 0 <= a <= b and finite b > 0 imply a/b in [0,1], including
                 // underflow and signed zero. RNE is monotone and fixes both
                 // endpoints. Never apply this lemma to infinity / infinity.
@@ -400,7 +488,7 @@ impl<'a> Vc<'a> {
                     Sort::Int,
                 );
                 if op == "%" {
-                    if self.frames.is_empty() {
+                    if !self.mathematical() {
                         self.require(bounded(&q), s, "overflow");
                     }
                     format!("(- {l} (* {r} {q}))")
@@ -411,8 +499,8 @@ impl<'a> Vc<'a> {
             _ => return Err("unsupported arithmetic"),
         };
         let t = self.define(value, Sort::Int);
-        // Quantified bodies are ghost: their arithmetic is mathematical.
-        if self.frames.is_empty() {
+        // Quantified bodies and ghost fns: their arithmetic is mathematical.
+        if !self.mathematical() {
             self.require(bounded(&t), s, "overflow");
         }
         Ok(t)
@@ -446,6 +534,7 @@ impl<'a> Vc<'a> {
     }
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>) -> Result<String> {
         let outer = self.env.clone();
+        let mut lets = vec![];
         for st in stmts {
             match st {
                 Statement::Bind(pattern, _, value) => self.destructure(pattern, value)?,
@@ -462,7 +551,16 @@ impl<'a> Vc<'a> {
                             return Err("shadowing in verification scope");
                         }
                         let sort = self.sort(value.span)?;
-                        self.env.insert(name.text.clone(), (term, sort, *mutable));
+                        if self.defining && self.frames.is_empty() {
+                            // Bind locals with SMT `let` in ghost definitions so
+                            // recursive calls are not duplicated across branches.
+                            let local = format!("l{}", self.id);
+                            self.id += 1;
+                            lets.push((local.clone(), term));
+                            self.env.insert(name.text.clone(), (local, sort, *mutable));
+                        } else {
+                            self.env.insert(name.text.clone(), (term, sort, *mutable));
+                        }
                     }
                 }
                 Statement::Assign(n, None, op, rhs) if !self.in_spec => {
@@ -487,11 +585,14 @@ impl<'a> Vc<'a> {
                 _ => return Err("unsupported statement"),
             }
         }
-        let result = if let Some(e) = tail {
+        let mut result = if let Some(e) = tail {
             self.expr(e)?
         } else {
             "true".into()
         };
+        for (local, term) in lets.into_iter().rev() {
+            result = format!("(let (({local} {term})) {result})");
+        }
         self.env.retain(|k, _| outer.contains_key(k));
         Ok(result)
     }
@@ -854,43 +955,53 @@ impl<'a> Vc<'a> {
     // when callee can reach caller. Include contracts, guards and nested
     // statements so that recursion through a specification cannot escape.
     fn reaches(&mut self, callee: &Function) -> bool {
-        let mut todo = vec![callee.name.text.clone()];
+        let target = self.f.name.text.clone();
+        self.reaches_name(&callee.name.text, &target)
+    }
+
+    fn reaches_name(&mut self, from: &str, target: &str) -> bool {
+        let mut todo = vec![from.to_owned()];
         let mut seen = BTreeSet::new();
         while let Some(name) = todo.pop() {
-            if name == self.f.name.text {
+            if name == target {
                 return true;
             }
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let edges = self.edges.entry(name.clone()).or_insert_with(|| {
-                let mut targets = BTreeSet::new();
-                if let Some(f) = self.program.functions.iter().find(|f| f.name.text == name) {
-                    for e in f
-                        .requires
-                        .iter()
-                        .chain(&f.ensures)
-                        .chain(&f.decreases)
-                        .chain([&f.body])
-                    {
-                        super::any_expr(e, &mut |node| {
-                            if let ExprKind::Call(n, _) = &node.kind {
-                                targets.insert(n.text.clone());
-                            }
-                            false
-                        });
-                    }
-                }
-                targets
-            });
-            todo.extend(edges.iter().cloned());
+            todo.extend(self.callees(&name).iter().cloned());
         }
         false
     }
 
+    // Names called anywhere in a function's contracts and body.
+    fn callees(&mut self, name: &str) -> &BTreeSet<String> {
+        let program = self.program;
+        self.edges.entry(name.to_owned()).or_insert_with(|| {
+            let mut targets = BTreeSet::new();
+            if let Some(f) = program.functions.iter().find(|f| f.name.text == name) {
+                for e in f
+                    .requires
+                    .iter()
+                    .chain(&f.ensures)
+                    .chain(&f.decreases)
+                    .chain([&f.body])
+                {
+                    e.any(&mut |node| {
+                        if let ExprKind::Call(n, _) = &node.kind {
+                            targets.insert(n.text.clone());
+                        }
+                        false
+                    });
+                }
+            }
+            targets
+        })
+    }
+
     fn invoke(&mut self, name: &Name, args: &[Expr], site: Span) -> Result<String> {
-        let callee = self
-            .program
+        let program = self.program;
+        let callee = program
             .functions
             .iter()
             .find(|f| f.name.text == name.text)
@@ -903,15 +1014,27 @@ impl<'a> Vc<'a> {
         {
             return Err("expected a direct pure call");
         }
-        if !self.frames.is_empty() {
-            return Err("calls inside quantifiers are unsupported");
+        if callee.ghost {
+            return self.ghost_call(callee, args, site);
+        }
+        if self.defining {
+            return Err("ghost functions can only call ghost functions");
         }
         let output = self.result_sort(site)?;
         // A callee with an early return is used through its contract; it is
         // verified on its own.
-        let early = super::any_expr(&callee.body, &mut |n| matches!(n.kind, ExprKind::Return(_)));
+        let early = callee
+            .body
+            .any(&mut |n| matches!(n.kind, ExprKind::Return(_)));
         let direct = std::ptr::eq(self.f, callee);
         let recursive = direct || callee.decreases.is_some() && self.reaches(callee);
+        // Inside a quantifier a call is inlined into one closed term. A
+        // result described only by a contract would need a fresh constant.
+        if !self.frames.is_empty() && (recursive || early) {
+            return Err(
+                "recursive or early-return calls inside quantifiers are unsupported; use a ghost fn",
+            );
+        }
         if recursive {
             if self.in_spec {
                 return Err("recursive calls in contracts are unsupported");
@@ -1106,6 +1229,9 @@ impl<'a> Vc<'a> {
             }
             While(_, spec, _) if spec.form == LoopForm::Loop => Err("unsupported loop expression"),
             While(_, spec, _) if spec.form == LoopForm::WhileLet => Err("unsupported while let"),
+            While(..) | For(..) if !self.frames.is_empty() || self.defining => {
+                Err("loops inside quantifiers are unsupported")
+            }
             While(c, spec, b) if !self.in_spec => self.loop_vc(c, spec, b),
             For(pattern, items, spec, b) if !self.in_spec && self.frames.is_empty() => {
                 self.for_vc(pattern, items, spec, b)
@@ -1165,9 +1291,8 @@ impl<'a> Vc<'a> {
             Index(base, index) => {
                 let array = self.array(base)?;
                 let i = self.expr(index)?;
-                if let Some(frame) = self.frames.last_mut()
-                    && i == frame.var
-                {
+                // The quantifier binding the index, possibly an outer one.
+                if let Some(frame) = self.frames.iter_mut().rev().find(|frame| i == frame.var) {
                     let trigger = format!("(select {} {i})", array.storage);
                     if !frame.patterns.contains(&trigger) {
                         frame.patterns.push(trigger);
@@ -1179,7 +1304,9 @@ impl<'a> Vc<'a> {
                     "array bounds",
                 );
                 let value = self.define(format!("(select {} {i})", array.storage), array.sort);
-                if array.sort == Sort::Int {
+                // Elements of real arrays are machine integers. A ghost fn's
+                // array parameters are mathematical (ADR 0074).
+                if array.sort == Sort::Int && !self.root.ghost {
                     self.assume(&bounded(&value));
                 }
                 Ok(value)

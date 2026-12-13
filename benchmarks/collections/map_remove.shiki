@@ -1,0 +1,9 @@
+// Grow a large Map, keep a snapshot, then remove half of the keys.
+fn main() effects { Console } {
+  let n = 400000
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<n { m = m.insert(i, i * 3) }
+  let snapshot = m
+  for i in 0..<n { if i % 2 == 0 { m = m.remove(i) } }
+  println(m.len() + snapshot.len() + m.get(n - 1).unwrap_or(0))
+}

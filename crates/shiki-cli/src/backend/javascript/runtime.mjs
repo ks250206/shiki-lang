@@ -488,6 +488,23 @@ function method(ctx, v, op, args, bits, span) {
     case "ends_with": return v.endsWith(a);
     case "byte_len": return BigInt(new TextEncoder().encode(v).length);
     case "trim": return v.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    case "trim_start": return v.replace(/^\p{White_Space}+/u, "");
+    case "trim_end": return v.replace(/\p{White_Space}+$/u, "");
+    case "trim_matches": return trimMatches(v, a);
+    case "strip_prefix": return v.startsWith(a) ? some(v.slice(a.length)) : none();
+    case "strip_suffix": return v.endsWith(a) ? some(v.slice(0, v.length - a.length)) : none();
+    case "split_once": case "rsplit_once": {
+      const i = op === "split_once" ? v.indexOf(a) : v.lastIndexOf(a);
+      return i < 0 ? none() : some(variant("@tuple", [v.slice(0, i), v.slice(i + a.length)], span));
+    }
+    case "rfind": {
+      const i = v.lastIndexOf(a);
+      return i < 0 ? none() : some(BigInt(Array.from(v.slice(0, i)).length));
+    }
+    case "splitn": return array(splitText(v, b, countLimit(a, op, span)), span);
+    case "replacen": return replaceText(v, a, b, countLimit(args[2], op, span), span);
+    case "is_ascii": return /^[\0-\x7f]*$/u.test(v);
+    case "eq_ignore_case": return v.toLowerCase() === a.toLowerCase();
     case "lines": {
       const parts = v.split(/\r?\n/u);
       if (parts.at(-1) === "") parts.pop();
@@ -524,7 +541,7 @@ function method(ctx, v, op, args, bits, span) {
       return array(result, span);
     }
     case "concat": case "extend": return array([...v, ...a], span);
-    case "reverse": return array(v.slice().reverse(), span);
+    case "reverse": return typeof v === "string" ? Array.from(v).reverse().join("") : array(v.slice().reverse(), span);
     case "windows": case "chunks": {
       if (a <= 0n) fail(span, "SHK-R007", "invalid " + op + " count");
       const size = Number(a), result = [], windows = op === "windows";

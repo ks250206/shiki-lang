@@ -1,0 +1,9 @@
+// Issue #115: accumulate into a small Map by rebinding the variable.
+fn main() effects { Console } {
+  let n = 400000
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<n { m = m.insert(i % 997, m.get(i % 997).unwrap_or(0) + i) }
+  let mut checksum = 0
+  for k in 0..<997 { checksum = (checksum * 31 + m.get(k).unwrap_or(0)) % 1000000007 }
+  println(checksum)
+}

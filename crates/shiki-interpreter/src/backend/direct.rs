@@ -96,7 +96,13 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
             .unwrap_or((span, why.into()))
     };
     let mut code = String::from(include_str!("direct.rs.in"));
-    for (i, f) in program.functions.iter().enumerate() {
+    // Ghost fns are never executed (ADR 0074).
+    for (i, f) in program
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.ghost)
+    {
         if !f.generics.is_empty() {
             return Err((f.name.span, "generic functions".into()));
         }
@@ -501,6 +507,7 @@ impl Direct<'_> {
                 format!("let mut {}={};", local(&name.text), self.expr(value)?)
             }
             Statement::Discard(e) => format!("let _={};", self.expr(e)?),
+            Statement::Assert(e) if self.checked.ghost_clause(e) => String::new(),
             Statement::Assert(e) => format!(
                 "if !({}){{trap({},\"SHK-R003\",\"assertion failed\")}}",
                 self.expr(e)?,

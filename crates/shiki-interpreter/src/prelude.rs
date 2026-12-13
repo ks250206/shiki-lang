@@ -38,6 +38,7 @@ pub const METHODS: &[&str] = &[
     "ends_with",
     "entries",
     "enumerate",
+    "eq_ignore_case",
     "err",
     "exp",
     "expect",
@@ -61,12 +62,30 @@ pub const METHODS: &[&str] = &[
     "ifft",
     "index_of",
     "insert",
+    "is_alphabetic",
+    "is_alphanumeric",
+    "is_ascii",
+    "is_ascii_alphabetic",
+    "is_ascii_alphanumeric",
+    "is_ascii_control",
+    "is_ascii_digit",
+    "is_ascii_graphic",
+    "is_ascii_hexdigit",
+    "is_ascii_lowercase",
+    "is_ascii_punctuation",
+    "is_ascii_uppercase",
+    "is_ascii_whitespace",
+    "is_digit",
     "is_empty",
     "is_err",
     "is_finite",
+    "is_lowercase",
     "is_none",
+    "is_numeric",
     "is_ok",
     "is_some",
+    "is_uppercase",
+    "is_whitespace",
     "iter",
     "join",
     "join_path",
@@ -111,9 +130,12 @@ pub const METHODS: &[&str] = &[
     "remove",
     "repeat",
     "replace",
+    "replacen",
     "rev",
     "reverse",
+    "rfind",
     "round",
+    "rsplit_once",
     "saturating_add",
     "second_derivative",
     "signum",
@@ -126,11 +148,15 @@ pub const METHODS: &[&str] = &[
     "sort_by_key",
     "sorted",
     "split",
+    "split_once",
     "split_whitespace",
+    "splitn",
     "sqrt",
     "starts_with",
     "step_by",
     "stop_gradient",
+    "strip_prefix",
+    "strip_suffix",
     "substring",
     "sum",
     "take",
@@ -139,6 +165,7 @@ pub const METHODS: &[&str] = &[
     "tanh",
     "to_bf16",
     "to_deque",
+    "to_digit",
     "to_f16",
     "to_f32",
     "to_f64",
@@ -165,6 +192,9 @@ pub const METHODS: &[&str] = &[
     "to_u8",
     "to_upper",
     "trim",
+    "trim_end",
+    "trim_matches",
+    "trim_start",
     "trunc",
     "try_fold",
     "unique",
@@ -184,6 +214,10 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     for constant in ["F64.PI", "F64.E"] {
         api.insert(constant.into(), "F64".into());
     }
+    api.insert(
+        "Char.from_int".into(),
+        Ty::pure_fn(vec![Int], Box::new(Ty::Option(Box::new(Ty::Char)))).to_string(),
+    );
     let widths = || {
         Width::ALL
             .iter()
@@ -499,7 +533,46 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String, "len" | "byte_len") => (vec![], Int),
         (Ty::String, "get") => (vec![Int], Ty::Option(Box::new(Ty::Char))),
         (Ty::String, "starts_with" | "ends_with" | "contains") => (vec![Ty::String], Bool),
-        (Ty::String, "trim") => (vec![], Ty::String),
+        (Ty::String, "trim" | "trim_start" | "trim_end" | "reverse") => (vec![], Ty::String),
+        (Ty::String, "trim_matches") => (vec![Ty::String], Ty::String),
+        (Ty::String, "strip_prefix" | "strip_suffix") => {
+            (vec![Ty::String], Ty::Option(Box::new(Ty::String)))
+        }
+        (Ty::String, "split_once" | "rsplit_once") => (
+            vec![Ty::String],
+            Ty::Option(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![Ty::String, Ty::String],
+            ))),
+        ),
+        (Ty::String, "rfind") => (vec![Ty::String], Ty::Option(Box::new(Int))),
+        (Ty::String, "splitn") => (vec![Int, Ty::String], Array(Box::new(Ty::String))),
+        (Ty::String, "replacen") => (vec![Ty::String, Ty::String, Int], Ty::String),
+        (Ty::String, "eq_ignore_case") => (vec![Ty::String], Bool),
+        (Ty::String | Ty::Char, "is_ascii") => (vec![], Bool),
+        (
+            Ty::Char,
+            "is_alphabetic"
+            | "is_alphanumeric"
+            | "is_whitespace"
+            | "is_uppercase"
+            | "is_lowercase"
+            | "is_numeric"
+            | "is_ascii_alphabetic"
+            | "is_ascii_alphanumeric"
+            | "is_ascii_digit"
+            | "is_ascii_whitespace"
+            | "is_ascii_uppercase"
+            | "is_ascii_lowercase"
+            | "is_ascii_hexdigit"
+            | "is_ascii_control"
+            | "is_ascii_graphic"
+            | "is_ascii_punctuation",
+        ) => (vec![], Bool),
+        (Ty::Char, "is_digit") => (vec![Int], Bool),
+        (Ty::Char, "to_digit") => (vec![Int], Ty::Option(Box::new(Int))),
+        (Ty::Char, "to_upper" | "to_lower") => (vec![], Ty::String),
+        (Ty::Char, "to_int") => (vec![], Int),
         (Ty::String, "split") => (vec![Ty::String], Array(Box::new(Ty::String))),
         (Ty::String, "to_int") => (vec![], Ty::Option(Box::new(Int))),
         (

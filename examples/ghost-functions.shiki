@@ -1,0 +1,147 @@
+// Specification-only functions and calls inside quantifiers (ADR 0074).
+// shiki prove examples/ghost-functions.shiki
+//
+// A ghost fn is pure, terminates by its decreases clause and is never
+// executed: a requires, ensures, invariant or assert that calls one is
+// proven by `shiki prove` and skipped at run time.
+
+ghost fn sum_to(n: Int) -> Int
+  requires n >= 0
+  decreases n
+  ensures 2 * result == n * (n + 1)
+{
+  if n == 0 { 0 } else { sum_to(n - 1) + n }
+}
+
+// A lemma: a ghost fn whose postconditions are proven by induction. Naming
+// it in an assert makes its postconditions available there.
+ghost fn sum_to_monotone(n: Int) -> Bool
+  requires n >= 0
+  decreases n
+  ensures result
+  ensures forall k: Int :: 0 <= k && k <= n ==> sum_to(k) <= sum_to(n)
+{
+  n == 0 || sum_to_monotone(n - 1)
+}
+
+fn triangle(n: Int) -> Int
+  requires 0 <= n && n <= 1000000
+  ensures result == sum_to(n)
+{
+  let mut s = 0
+  for i in 0..<n
+    invariant s == sum_to(i)
+    invariant 0 <= s && s <= 1000000 * i
+  {
+    s += i + 1
+  }
+  s
+}
+
+fn bounded_prefix(n: Int, k: Int) -> Bool
+  requires 0 <= k && k <= n
+  ensures sum_to(k) <= sum_to(n)
+{
+  assert sum_to_monotone(n)
+  true
+}
+
+ghost fn sum(a: Array[Int], n: Int) -> Int
+  requires 0 <= n && n <= a.len()
+  decreases n
+{
+  if n == 0 { 0 } else { sum(a, n - 1) + a[n - 1] }
+}
+
+fn total(a: Array[Int]) -> Int
+  requires a.len() <= 1000000
+  requires forall i: Int :: 0 <= i && i < a.len() ==> 0 <= a[i] && a[i] <= 1000
+  ensures result == sum(a, a.len())
+{
+  let mut s = 0
+  for (i, x) in a.iter().enumerate()
+    invariant s == sum(a, i)
+    invariant 0 <= s && s <= 1000 * i
+  {
+    s += x
+  }
+  s
+}
+
+ghost fn count(a: Array[Int], n: Int, x: Int) -> Int
+  requires 0 <= n && n <= a.len()
+  decreases n
+  ensures 0 <= result && result <= n
+{
+  if n == 0 { 0 } else { count(a, n - 1, x) + if a[n - 1] == x { 1 } else { 0 } }
+}
+
+fn occurrences(a: Array[Int], x: Int) -> Int
+  ensures result == count(a, a.len(), x)
+{
+  let mut c = 0
+  for i in 0..<a.len()
+    invariant c == count(a, i, x)
+  {
+    if a[i] == x { c += 1 }
+  }
+  c
+}
+
+ghost fn max_of(a: Array[Int], n: Int) -> Int
+  requires 1 <= n && n <= a.len()
+  decreases n
+  ensures forall j: Int :: 0 <= j && j < n ==> a[j] <= result
+  ensures exists j: Int :: 0 <= j && j < n && a[j] == result
+{
+  if n == 1 {
+    a[0]
+  } else {
+    let m = max_of(a, n - 1)
+    if a[n - 1] > m { a[n - 1] } else { m }
+  }
+}
+
+fn largest(a: Array[Int]) -> Int
+  requires a.len() > 0
+  ensures result == max_of(a, a.len())
+{
+  let mut best = a[0]
+  for i in 1..<a.len()
+    invariant best == max_of(a, i)
+  {
+    if a[i] > best { best = a[i] }
+  }
+  best
+}
+
+// Mutual recursion: every ghost fn on the cycle declares a measure.
+// Each one proves its postcondition assuming the other's for smaller n.
+ghost fn even(n: Int) -> Bool
+  requires n >= 0
+  decreases n
+  ensures result == (n % 2 == 0)
+{
+  n == 0 || odd(n - 1)
+}
+
+ghost fn odd(n: Int) -> Bool
+  requires n >= 0
+  decreases n
+  ensures result == (n % 2 == 1)
+{
+  n != 0 && even(n - 1)
+}
+
+fn parity(n: Int) -> Bool
+  requires 0 <= n && n <= 1000000
+  ensures result == even(n)
+  ensures forall k: Int :: 0 <= k && k <= 1 ==> even(2 * k) && odd(2 * k + 1)
+{
+  n % 2 == 0
+}
+
+fn main() effects { Console } {
+  let xs = [3, 1, 4, 1, 5]
+  println((triangle(10), bounded_prefix(10, 3), total(xs), occurrences(xs, 1), largest(xs)))
+}

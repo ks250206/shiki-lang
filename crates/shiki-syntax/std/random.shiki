@@ -1,5 +1,9 @@
 module std.random
 
+// Reproducible pseudo-random numbers from SplitMix64 (ADR 0059); not suitable
+// for cryptographic use. Each seed+count function starts an independent stream
+// at `state = seed`. `count` and population `size` are limited to 0..=16777216.
+
 pub fn uniform(seed: Int, count: Int) -> Result[Array[F64], String] {
   Random.uniform(seed, count)
 }
@@ -16,6 +20,16 @@ pub fn bernoulli(seed: Int, count: Int, probability: F64) -> Result[Array[Bool],
   Random.bernoulli(seed, count, probability)
 }
 
+// Exponential distribution with `rate > 0` (mean 1 / rate).
+pub fn exponential(seed: Int, count: Int, rate: F64) -> Result[Array[F64], String] {
+  Ok(Random.fill_exponential(seed, count, rate)?.0)
+}
+
+// Poisson distribution with mean `0 < lambda <= 2^52`.
+pub fn poisson(seed: Int, count: Int, lambda: F64) -> Result[Array[Int], String] {
+  Ok(Random.fill_poisson(seed, count, lambda)?.0)
+}
+
 pub fn sample_indices(seed: Int, size: Int, count: Int) -> Result[Array[Int], String] {
   Random.sample_indices(seed, size, count)
 }
@@ -29,6 +43,21 @@ pub fn shuffle[T](seed: Int, values: Array[T]) -> Result[Array[T], String] {
   sample(seed, values, values.len())
 }
 
+// Positions drawn with replacement, proportional to finite non-negative weights
+// with a positive sum.
+pub fn weighted_indices(seed: Int, weights: Array[F64], count: Int) -> Result[Array[Int], String] {
+  Ok(Random.fill_weighted(seed, count, weights)?.0)
+}
+
+// Items drawn with replacement; `weights[i]` is the relative weight of `items[i]`.
+pub fn weighted_choice[T](seed: Int, items: Array[T], weights: Array[F64], count: Int) -> Result[Array[T], String] {
+  if items.len() != weights.len() {
+    return Err("expected items and weights of equal length")
+  }
+  let indices = weighted_indices(seed, weights, count)?
+  Ok(indices.iter().map(fn(i: Int) { items[i] }).collect())
+}
+
 // Named half-open integer range [low, high) (low inclusive, high exclusive; requires low < high).
 // Uses SplitMix64 with any 64-bit `seed` (ADR 0059); not suitable for cryptographic use.
 pub struct IntRange {
@@ -38,4 +67,146 @@ pub struct IntRange {
 
 pub fn integers_in(seed: Int, count: Int, range: IntRange) -> Result[Array[Int], String] {
   integers(seed, count, range.low, range.high)
+}
+
+// Immutable SplitMix64 generator state. Every draw returns the value and the
+// advanced generator; the receiver is unchanged, so reusing it repeats the
+// same values. `rng(seed)` yields the same stream as the seed+count functions:
+// `rng(s).fill_uniform(n)?.0 == uniform(s, n)?`.
+pub struct Rng {
+  bits: Int,
+}
+
+pub fn rng(seed: Int) -> Rng {
+  Rng { bits: seed }
+}
+
+fn advance[T](drawn: Result[(T, Int), String]) -> Result[(T, Rng), String] {
+  let (value, state) = drawn?
+  Ok((value, Rng { bits: state }))
+}
+
+// Only for draws whose arguments cannot be rejected.
+fn infallible[T](drawn: Result[(T, Int), String]) -> (T, Rng) {
+  let (value, state) = drawn.unwrap()
+  (value, Rng { bits: state })
+}
+
+impl Rng {
+  // Current 64-bit state; `rng(r.state())` resumes exactly where `r` is.
+  pub fn state(self: Self) -> Int {
+    self.bits
+  }
+
+  // Raw 64-bit output as the two's-complement bits of an Int.
+  pub fn next_u64(self: Self) -> (Int, Rng) {
+    infallible(Random.next_u64(self.bits))
+  }
+
+  // Uniform in [0, 1): the upper 53 output bits divided by 2^53.
+  pub fn next_f64(self: Self) -> (F64, Rng) {
+    infallible(Random.next_f64(self.bits))
+  }
+
+  // Fair coin, identical to `next_bernoulli(0.5)`.
+  pub fn next_bool(self: Self) -> (Bool, Rng) {
+    infallible(Random.next_bernoulli(self.bits, 0.5))
+  }
+
+  pub fn next_bernoulli(self: Self, probability: F64) -> Result[(Bool, Rng), String] {
+    advance(Random.next_bernoulli(self.bits, probability))
+  }
+
+  // Uniform integer in [low, high).
+  pub fn next_int(self: Self, low: Int, high: Int) -> Result[(Int, Rng), String] {
+    advance(Random.next_int(self.bits, low, high))
+  }
+
+  // Uniform F64 in [low, high).
+  pub fn next_range(self: Self, low: F64, high: F64) -> Result[(F64, Rng), String] {
+    advance(Random.next_range(self.bits, low, high))
+  }
+
+  pub fn next_normal(self: Self, mean: F64, deviation: F64) -> Result[(F64, Rng), String] {
+    advance(Random.next_normal(self.bits, mean, deviation))
+  }
+
+  pub fn next_exponential(self: Self, rate: F64) -> Result[(F64, Rng), String] {
+    advance(Random.next_exponential(self.bits, rate))
+  }
+
+  pub fn next_poisson(self: Self, lambda: F64) -> Result[(Int, Rng), String] {
+    advance(Random.next_poisson(self.bits, lambda))
+  }
+
+  // Uniform position in [0, size).
+  pub fn next_index(self: Self, size: Int) -> Result[(Int, Rng), String] {
+    if size < 1 {
+      return Err("expected a non-empty population")
+    }
+    advance(Random.next_int(self.bits, 0, size))
+  }
+
+  // Position drawn proportionally to `weights`.
+  pub fn next_weighted_index(self: Self, weights: Array[F64]) -> Result[(Int, Rng), String] {
+    advance(Random.next_weighted(self.bits, weights))
+  }
+
+  pub fn fill_uniform(self: Self, count: Int) -> Result[(Array[F64], Rng), String] {
+    advance(Random.fill_uniform(self.bits, count))
+  }
+
+  pub fn fill_integers(self: Self, count: Int, low: Int, high: Int) -> Result[(Array[Int], Rng), String] {
+    advance(Random.fill_integers(self.bits, count, low, high))
+  }
+
+  pub fn fill_normal(self: Self, count: Int, mean: F64, deviation: F64) -> Result[(Array[F64], Rng), String] {
+    advance(Random.fill_normal(self.bits, count, mean, deviation))
+  }
+
+  pub fn fill_bernoulli(self: Self, count: Int, probability: F64) -> Result[(Array[Bool], Rng), String] {
+    advance(Random.fill_bernoulli(self.bits, count, probability))
+  }
+
+  pub fn fill_exponential(self: Self, count: Int, rate: F64) -> Result[(Array[F64], Rng), String] {
+    advance(Random.fill_exponential(self.bits, count, rate))
+  }
+
+  pub fn fill_poisson(self: Self, count: Int, lambda: F64) -> Result[(Array[Int], Rng), String] {
+    advance(Random.fill_poisson(self.bits, count, lambda))
+  }
+
+  pub fn fill_weighted_indices(self: Self, weights: Array[F64], count: Int) -> Result[(Array[Int], Rng), String] {
+    advance(Random.fill_weighted(self.bits, count, weights))
+  }
+
+  pub fn fill_sample_indices(self: Self, size: Int, count: Int) -> Result[(Array[Int], Rng), String] {
+    advance(Random.fill_sample_indices(self.bits, size, count))
+  }
+}
+
+// Generic draws over an Rng; pipe-friendly: `r |> random.next_choice(items)`.
+pub fn next_choice[T](r: Rng, items: Array[T]) -> Result[(T, Rng), String] {
+  if items.is_empty() {
+    return Err("expected a non-empty array")
+  }
+  let (i, next) = r.next_index(items.len())?
+  Ok((items[i], next))
+}
+
+pub fn next_weighted_choice[T](r: Rng, items: Array[T], weights: Array[F64]) -> Result[(T, Rng), String] {
+  if items.len() != weights.len() {
+    return Err("expected items and weights of equal length")
+  }
+  let (i, next) = r.next_weighted_index(weights)?
+  Ok((items[i], next))
+}
+
+pub fn next_sample[T](r: Rng, values: Array[T], count: Int) -> Result[(Array[T], Rng), String] {
+  let (indices, next) = r.fill_sample_indices(values.len(), count)?
+  Ok((indices.iter().map(fn(i: Int) { values[i] }).collect(), next))
+}
+
+pub fn next_shuffle[T](r: Rng, values: Array[T]) -> Result[(Array[T], Rng), String] {
+  next_sample(r, values, values.len())
 }

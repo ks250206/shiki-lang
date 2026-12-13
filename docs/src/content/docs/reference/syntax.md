@@ -86,5 +86,6 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `requires x > 0` | 引数の条件を検査する |
 | `ensures result >= 0` | 戻り値の条件を検査する |
 | `assert condition` | 実行中に条件を検査する |
+| `ghost fn sum_to(n: Int) -> Int` | [仕様だけで使う関数を定義する](../../guide/proof/) |
 
 [設計仕様書](https://github.com/ks250206/shiki-lang/blob/main/SPECIFICATION.md) には将来の機能も含まれます。利用可能な機能は [CLI](../../reference/cli/) の `shiki doctor` で確認してください。

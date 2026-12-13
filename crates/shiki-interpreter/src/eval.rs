@@ -545,6 +545,10 @@ impl Vm<'_> {
 
     fn contract(&mut self, clauses: &[Expr], env: &mut Env, kind: &str) -> Fallible<()> {
         for clause in clauses {
+            // A clause that calls a ghost fn is proven, never run (ADR 0074).
+            if self.globals.ghost_clause(clause) {
+                continue;
+            }
             match self.expr(clause, env) {
                 Ok(v) if v.truth() => {}
                 Err(Exit::Trap(e)) => return Err(e),
@@ -797,7 +801,7 @@ impl Vm<'_> {
                 }
             }
             Statement::Assert(test) => {
-                if !self.expr(test, env)?.truth() {
+                if !self.globals.ghost_clause(test) && !self.expr(test, env)?.truth() {
                     return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
                 }
             }
@@ -920,6 +924,7 @@ impl Vm<'_> {
         }
         Ok(match n.text.as_str() {
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
+            "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,
             "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),
             "Set.new" | "SortedSet.new" => Value::Set(Default::default()),
             "Deque.new"

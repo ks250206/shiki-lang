@@ -276,3 +276,42 @@ fn cli_intrinsic_follows_the_bundled_module_across_package_boundaries() {
     let shadowed = load(source, |_, _| Ok("module std.cli".into())).unwrap_err();
     assert_eq!(shadowed.code, "SHK-N001");
 }
+
+#[test]
+fn ghost_functions_parse_format_and_keep_ghost_reserved() {
+    // ADR 0074: `ghost` was already reserved in Edition 2026.
+    let src = "pub ghost fn sum_to(n:Int)->Int\nrequires n>=0\ndecreases n\n{if n==0{0}else{sum_to(n-1)+n}}\nfn plain() {}";
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let (ghost, plain) = (&program.functions[0], &program.functions[1]);
+    assert!(ghost.ghost && ghost.name.public && ghost.decreases.is_some());
+    assert!(!plain.ghost);
+    let formatted = format_source(src).unwrap();
+    assert!(
+        formatted
+            .starts_with("pub ghost fn sum_to(n: Int) -> Int\n  requires n >= 0\n  decreases n\n"),
+        "{formatted}"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    for bad in [
+        "fn ghost() {}",
+        "fn f() { let ghost = 1 }",
+        "ghost async fn f() effects { Async } {}",
+        "ghost generator fn f() -> Iterator[Int] {}",
+        "@test ghost fn f() {}",
+        "ghost struct S {}",
+        "ghost let x = 1",
+        "ghost extern \"C\" fn f()",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    // A broken declaration resynchronizes at the next ghost fn.
+    let src = "fn broken() { let = 1 }\nghost fn ok() -> Int { 1 }";
+    let (tree, errors) = parse_recovering(src, 0);
+    assert_eq!(tree.text(src), src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(tree.children.iter().any(|child| matches!(
+        child,
+        Element::Node(n) if n.kind == "Function" && n.text(src).starts_with("ghost fn ok")
+    )));
+}

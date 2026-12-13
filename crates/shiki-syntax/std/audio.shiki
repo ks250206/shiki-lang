@@ -1,0 +1,550 @@
+module std.audio
+
+// Audio buffers and WAV files (ADR 0075). Samples are interleaved F64 frames
+// in nominal full scale [-1.0, 1.0]. decode_wav reads RIFF/WAVE with PCM
+// 8/16/24/32-bit and IEEE 754 32-bit float data (format tags 1, 3 and
+// WAVE_FORMAT_EXTENSIBLE), skipping unknown chunks such as LIST and JUNK.
+// Every function is pure: read and write the bytes with your own FileSystem
+// permission. Sizes are checked before any sample is allocated.
+
+import std.bytes
+
+// --- Limits ---
+
+// Largest interleaved sample count an Audio value may hold (2^24, 128 MiB of F64).
+pub fn max_samples() -> Int { 16777216 }
+
+pub fn max_channels() -> Int { 16 }
+
+// Highest accepted sample rate in Hz.
+pub fn max_rate() -> Int { 4000000 }
+
+fn finite_all(xs: Array[F64]) -> Bool {
+  for x in xs {
+    if !x.is_finite() { return false }
+  }
+  true
+}
+
+// Interleaved frames: samples[frame * channels + channel].
+pub struct Audio {
+  pub rate: Int,
+  pub channels: Int,
+  pub samples: Array[F64],
+  invariant rate >= 1 && rate <= 4000000 && channels >= 1 && channels <= 16 && samples.len() <= 16777216 && samples.len() % channels == 0 && finite_all(samples)
+}
+
+// Sample encodings in a WAV data chunk. Integer formats are signed little
+// endian except Pcm8, which is unsigned with 128 as zero.
+pub enum WavFormat {
+  Pcm8,
+  Pcm16,
+  Pcm24,
+  Pcm32,
+  Float32,
+}
+
+// Header facts of a WAV file without decoding its samples.
+pub struct WavInfo {
+  pub format: WavFormat,
+  pub rate: Int,
+  pub channels: Int,
+  pub frames: Int,
+}
+
+pub fn bits_per_sample(format: WavFormat) -> Int {
+  match format {
+    Pcm8 => 8,
+    Pcm16 => 16,
+    Pcm24 => 24,
+    Pcm32 => 32,
+    Float32 => 32,
+  }
+}
+
+fn is_float(format: WavFormat) -> Bool {
+  match format {
+    Float32 => true,
+    _ => false,
+  }
+}
+
+// --- Construction ---
+
+fn check_shape(rate: Int, channels: Int, count: Int) -> Result[Unit, String] {
+  if rate < 1 || rate > max_rate() { return Err("sample rate must be in 1..=" + max_rate().to_string() + " Hz") }
+  if channels < 1 || channels > max_channels() { return Err("channel count must be in 1..=" + max_channels().to_string()) }
+  if count > max_samples() { return Err("audio exceeds " + max_samples().to_string() + " samples") }
+  if count % channels != 0 { return Err("sample count is not a multiple of the channel count") }
+  Ok(())
+}
+
+// Interleaved samples; every sample must be finite.
+pub fn new(rate: Int, channels: Int, samples: Array[F64]) -> Result[Audio, String] {
+  check_shape(rate, channels, samples.len())?
+  if !finite_all(samples) { return Err("audio samples must be finite") }
+  Audio.try_from(rate, channels, samples)
+}
+
+pub fn mono(rate: Int, samples: Array[F64]) -> Result[Audio, String] {
+  new(rate, 1, samples)
+}
+
+// Interleave equally long channel arrays.
+pub fn from_channels(rate: Int, channels: Array[Array[F64]]) -> Result[Audio, String] {
+  let c = channels.len()
+  if c < 1 || c > max_channels() { return Err("channel count must be in 1..=" + max_channels().to_string()) }
+  let frames = channels[0].len()
+  for ch in channels {
+    if ch.len() != frames { return Err("channels differ in length") }
+  }
+  if frames > max_samples() / c { return Err("audio exceeds " + max_samples().to_string() + " samples") }
+  let mut out: Array[F64] = []
+  for f in 0..<frames {
+    for k in 0..<c { out = out.push(channels[k][f]) }
+  }
+  new(rate, c, out)
+}
+
+pub fn silence(rate: Int, channels: Int, frames: Int) -> Result[Audio, String] {
+  if frames < 0 { return Err("frame count must not be negative") }
+  if channels >= 1 && frames > max_samples() / channels { return Err("audio exceeds " + max_samples().to_string() + " samples") }
+  check_shape(rate, channels, 0)?
+  let mut out: Array[F64] = []
+  for _ in 0..<(frames * channels) { out = out.push(0.0) }
+  new(rate, channels, out)
+}
+
+// Mono sine amplitude * sin(2 pi f t + 0) sampled at t = n / rate for round(duration * rate) frames.
+pub fn sine(rate: Int, frequency_hz: F64, duration_secs: F64, amplitude: F64) -> Result[Audio, String] {
+  if !frequency_hz.is_finite() || frequency_hz < 0.0 { return Err("frequency must be finite and non-negative") }
+  if !duration_secs.is_finite() || duration_secs < 0.0 { return Err("duration must be finite and non-negative") }
+  if !amplitude.is_finite() { return Err("amplitude must be finite") }
+  check_shape(rate, 1, 0)?
+  let frames_f = (duration_secs * rate.to_f64()).round()
+  if frames_f > max_samples().to_f64() { return Err("audio exceeds " + max_samples().to_string() + " samples") }
+  let frames = frames_f.to_int().unwrap_or(0)
+  let step = 6.283185307179586 * frequency_hz / rate.to_f64()
+  let mut out: Array[F64] = []
+  for n in 0..<frames { out = out.push(amplitude * (step * n.to_f64()).sin()) }
+  mono(rate, out)
+}
+
+impl Audio {
+  pub fn frame_count(self: Self) -> Int { self.samples.len() / self.channels }
+
+  pub fn duration_secs(self: Self) -> F64 { self.frame_count().to_f64() / self.rate.to_f64() }
+
+  // One channel as a mono array (0-based index).
+  pub fn channel(self: Self, ch: Int) -> Result[Array[F64], String] {
+    if ch < 0 || ch >= self.channels { return Err("channel index out of range") }
+    let c = self.channels
+    let src = self.samples
+    let frames = src.len() / c
+    let mut out: Array[F64] = []
+    for f in 0..<frames { out = out.push(src[f * c + ch]) }
+    Ok(out)
+  }
+
+  // Every channel as a separate array, in channel order.
+  pub fn to_channels(self: Self) -> Array[Array[F64]] {
+    let c = self.channels
+    let src = self.samples
+    let frames = src.len() / c
+    let mut outs: Array[Array[F64]] = []
+    for k in 0..<c {
+      let mut out: Array[F64] = []
+      for f in 0..<frames { out = out.push(src[f * c + k]) }
+      outs = outs.push(out)
+    }
+    outs
+  }
+
+  // Average of the channels per frame.
+  pub fn to_mono(self: Self) -> Result[Self, String] {
+    let c = self.channels
+    if c == 1 { return Ok(self) }
+    let src = self.samples
+    let frames = src.len() / c
+    let inv = 1.0 / c.to_f64()
+    let mut out: Array[F64] = []
+    for f in 0..<frames {
+      let base = f * c
+      let mut acc = 0.0
+      for k in 0..<c { acc += src[base + k] * inv }
+      out = out.push(acc)
+    }
+    mono(self.rate, out)
+  }
+
+  // Apply f to each channel; f must keep the length (for example dsp.filter_iir).
+  pub fn map_channels(self: Self, f: fn(Array[F64]) -> Array[F64]) -> Result[Self, String] {
+    let frames = self.frame_count()
+    let mut outs: Array[Array[F64]] = []
+    for ch in self.to_channels() {
+      let y = f(ch)
+      if y.len() != frames { return Err("channel function changed the frame count") }
+      outs = outs.push(y)
+    }
+    from_channels(self.rate, outs)
+  }
+
+  // Fallible variant of map_channels (for example dsp.moving_average).
+  pub fn try_map_channels(self: Self, f: fn(Array[F64]) -> Result[Array[F64], String]) -> Result[Self, String] {
+    let frames = self.frame_count()
+    let mut outs: Array[Array[F64]] = []
+    for ch in self.to_channels() {
+      let y = f(ch)?
+      if y.len() != frames { return Err("channel function changed the frame count") }
+      outs = outs.push(y)
+    }
+    from_channels(self.rate, outs)
+  }
+
+  // Frames start..<end.
+  pub fn frames(self: Self, start: Int, end: Int) -> Result[Self, String] {
+    if start < 0 || end < start || end > self.frame_count() { return Err("frame range out of bounds") }
+    let c = self.channels
+    let part = self.samples.slice(start * c, end * c).ok_or("frame range out of bounds")?
+    new(self.rate, c, part)
+  }
+
+  pub fn gain(self: Self, factor: F64) -> Result[Self, String] {
+    if !factor.is_finite() { return Err("gain must be finite") }
+    let mut out: Array[F64] = []
+    for x in self.samples { out = out.push(x * factor) }
+    new(self.rate, self.channels, out)
+  }
+
+  // Largest absolute sample (0.0 when empty).
+  pub fn peak(self: Self) -> F64 {
+    let mut m = 0.0
+    for x in self.samples {
+      let a = x.abs()
+      if a > m { m = a }
+    }
+    m
+  }
+
+  // Root mean square over all samples (0.0 when empty).
+  pub fn rms(self: Self) -> F64 {
+    let n = self.samples.len()
+    if n == 0 { return 0.0 }
+    // Scale by the peak so large finite samples do not overflow the sum of squares.
+    let p = self.peak()
+    if p == 0.0 { return 0.0 }
+    // Divide rather than multiply by 1 / p, which overflows for subnormal peaks.
+    let mut acc = 0.0
+    for x in self.samples {
+      let y = x / p
+      acc += y * y
+    }
+    p * (acc / n.to_f64()).sqrt()
+  }
+
+  pub fn to_wav(self: Self, format: WavFormat) -> Result[Array[Int], String] { encode_wav(self, format) }
+}
+
+// --- WAV decoding ---
+
+fn byte_at(d: Array[Int], i: Int) -> Result[Int, String] {
+  let b = d[i]
+  if b < 0 || b > 255 { Err("WAV: byte outside 0..255") } else { Ok(b) }
+}
+
+fn le16(d: Array[Int], o: Int) -> Result[Int, String] {
+  Ok(byte_at(d, o)? | (byte_at(d, o + 1)? << 8))
+}
+
+fn le32(d: Array[Int], o: Int) -> Result[Int, String] {
+  Ok(le16(d, o)? | (le16(d, o + 2)? << 16))
+}
+
+fn fourcc(d: Array[Int], o: Int) -> Result[String, String] {
+  let raw = d.slice(o, o + 4).ok_or("WAV: unexpected end of file")?
+  for b in raw {
+    if b < 0 || b > 255 { return Err("WAV: byte outside 0..255") }
+  }
+  bytes.from_latin1(raw)
+}
+
+struct Fmt {
+  format: WavFormat,
+  rate: Int,
+  channels: Int,
+  mask: Int,
+}
+
+struct Header {
+  format: WavFormat,
+  rate: Int,
+  channels: Int,
+  data_start: Int,
+  frames: Int,
+  mask: Int,
+}
+
+// Tail of the KSDATAFORMAT_SUBTYPE GUID after its leading 16-bit format tag.
+fn guid_tail() -> Array[Int] { [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113] }
+
+fn parse_fmt(d: Array[Int], o: Int, size: Int) -> Result[Fmt, String] {
+  if size < 16 { return Err("WAV: fmt chunk shorter than 16 bytes") }
+  let declared = le16(d, o)?
+  let channels = le16(d, o + 2)?
+  let rate = le32(d, o + 4)?
+  let block = le16(d, o + 12)?
+  let bits = le16(d, o + 14)?
+  let mut tag = declared
+  let mut valid = bits
+  if declared == 65534 {
+    if size < 40 { return Err("WAV: WAVE_FORMAT_EXTENSIBLE fmt chunk shorter than 40 bytes") }
+    if le16(d, o + 16)? < 22 { return Err("WAV: WAVE_FORMAT_EXTENSIBLE extension shorter than 22 bytes") }
+    // 0 means the whole container is significant.
+    let declared_valid = le16(d, o + 18)?
+    if declared_valid > bits { return Err("WAV: valid bits exceed the container size") }
+    if declared_valid > 0 { valid = declared_valid }
+    tag = le16(d, o + 24)?
+    let tail = guid_tail()
+    for k in 0..<14 {
+      if byte_at(d, o + 26 + k)? != tail[k] { return Err("WAV: unsupported WAVE_FORMAT_EXTENSIBLE subformat") }
+    }
+  }
+  if channels < 1 || channels > max_channels() { return Err("WAV: channel count must be in 1..=" + max_channels().to_string()) }
+  if rate < 1 || rate > max_rate() { return Err("WAV: sample rate must be in 1..=" + max_rate().to_string() + " Hz") }
+  let format = if tag == 1 {
+    if bits == 8 { Pcm8 } else if bits == 16 { Pcm16 } else if bits == 24 { Pcm24 } else if bits == 32 { Pcm32 } else {
+      return Err("WAV: unsupported PCM bit depth " + bits.to_string())
+    }
+  } else if tag == 3 {
+    if bits != 32 { return Err("WAV: unsupported float bit depth " + bits.to_string()) }
+    if valid != bits { return Err("WAV: unsupported WAVE_FORMAT_EXTENSIBLE valid bit depth for float") }
+    Float32
+  } else {
+    return Err("WAV: unsupported format tag " + tag.to_string())
+  }
+  if block != channels * (bits / 8) { return Err("WAV: block align does not match channels and bit depth") }
+  // Samples are left-justified in their container: clear the low
+  // bits - valid padding bits, which writers should leave as zero.
+  let mask = (1 << bits) - (1 << (bits - valid))
+  Ok(Fmt { format: format, rate: rate, channels: channels, mask: mask })
+}
+
+fn parse_header(d: Array[Int]) -> Result[Header, String] {
+  let n = d.len()
+  if n < 12 { return Err("WAV: file shorter than the RIFF header") }
+  if fourcc(d, 0)? != "RIFF" { return Err("WAV: missing RIFF signature") }
+  if fourcc(d, 8)? != "WAVE" { return Err("WAV: missing WAVE form type") }
+  // Streaming writers may leave the RIFF size 0 or larger than the file; then
+  // the chunks are bounded by the bytes actually present.
+  let riff_size = le32(d, 4)?
+  let end = if riff_size >= 4 && riff_size <= n - 8 { riff_size + 8 } else { n }
+  let mut fmt: Option[Fmt] = None
+  let mut pos = 12
+  while pos + 8 <= end {
+    let id = fourcc(d, pos)?
+    let size = le32(d, pos + 4)?
+    let body = pos + 8
+    if size > end - body {
+      return Err(if id == "data" { "WAV: data chunk is truncated" } else { "WAV: chunk extends past the end of the file" })
+    }
+    if id == "data" {
+      let f = match fmt {
+        Some(f) => f,
+        None => return Err("WAV: data chunk before fmt chunk"),
+      }
+      let width = bits_per_sample(f.format) / 8
+      let block = width * f.channels
+      // A trailing partial frame is ignored.
+      return Ok(Header { format: f.format, rate: f.rate, channels: f.channels, data_start: body, frames: size / block, mask: f.mask })
+    }
+    if id == "fmt " {
+      if fmt.is_some() { return Err("WAV: duplicate fmt chunk") }
+      fmt = Some(parse_fmt(d, body, size)?)
+    }
+    pos = body + size + size % 2
+  }
+  Err(if fmt.is_none() { "WAV: missing fmt chunk" } else { "WAV: missing data chunk" })
+}
+
+pub fn inspect_wav(data: Array[Int]) -> Result[WavInfo, String] {
+  let h = parse_header(data)?
+  Ok(WavInfo { format: h.format, rate: h.rate, channels: h.channels, frames: h.frames })
+}
+
+// 2^k for -150 <= k <= 104, exact in F64.
+fn pow2(k: Int) -> F64 {
+  let mut x = 1.0
+  if k >= 0 {
+    for _ in 0..<k { x = x * 2.0 }
+  } else {
+    for _ in 0..<(-k) { x = x * 0.5 }
+  }
+  x
+}
+
+// IEEE 754 binary32 samples. Every finite value is one exact product of the
+// integer significand and a power of two; infinities and NaNs are rejected.
+fn decode_float32(d: Array[Int], start: Int, count: Int) -> Result[Array[F64], String] {
+  let mut scales: Array[F64] = []
+  for e in 0..<255 { scales = scales.push(pow2(if e == 0 { -149 } else { e - 150 })) }
+  let mut special = false
+  let mut out: Array[F64] = []
+  let mut p = start
+  for _ in 0..<count {
+    let u = d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)
+    let e = (u >> 23) & 255
+    special = special || e == 255
+    let m = if e == 0 { u & 8388607 } else { (u & 8388607) + 8388608 }
+    let mag = m.to_f64() * scales[e.min(254)]
+    let x = if u >= 2147483648 { -mag } else { mag }
+    out = out.push(x)
+    p += 4
+  }
+  if special { return Err("WAV: non-finite float sample") }
+  Ok(out)
+}
+
+fn decode_samples(d: Array[Int], h: Header) -> Result[Array[F64], String] {
+  let width = bits_per_sample(h.format) / 8
+  let count = h.frames * h.channels
+  let start = h.data_start
+  let stop = start + count * width
+  for i in start..<stop {
+    let b = d[i]
+    if b < 0 || b > 255 { return Err("WAV: byte outside 0..255") }
+  }
+  let mask = h.mask
+  let mut out: Array[F64] = []
+  let mut p = start
+  if width == 1 {
+    for _ in 0..<count {
+      out = out.push(((d[p] & mask) - 128).to_f64() / 128.0)
+      p += 1
+    }
+  } else if width == 2 {
+    for _ in 0..<count {
+      let u = (d[p] | (d[p + 1] << 8)) & mask
+      let s = if u >= 32768 { u - 65536 } else { u }
+      out = out.push(s.to_f64() / 32768.0)
+      p += 2
+    }
+  } else if width == 3 {
+    for _ in 0..<count {
+      let u = (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16)) & mask
+      let s = if u >= 8388608 { u - 16777216 } else { u }
+      out = out.push(s.to_f64() / 8388608.0)
+      p += 3
+    }
+  } else if is_float(h.format) {
+    return decode_float32(d, start, count)
+  } else {
+    for _ in 0..<count {
+      let u = (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) & mask
+      let s = if u >= 2147483648 { u - 4294967296 } else { u }
+      out = out.push(s.to_f64() / 2147483648.0)
+      p += 4
+    }
+  }
+  Ok(out)
+}
+
+// Decode with at most `limit` interleaved samples (1..=max_samples()).
+pub fn decode_wav_with_limit(data: Array[Int], limit: Int) -> Result[Audio, String] {
+  if limit < 1 || limit > max_samples() { return Err("limit must be in 1..=" + max_samples().to_string()) }
+  let h = parse_header(data)?
+  if h.frames > limit / h.channels { return Err("WAV: audio exceeds the limit of " + limit.to_string() + " samples") }
+  let samples = decode_samples(data, h)?
+  new(h.rate, h.channels, samples)
+}
+
+// Samples are scaled by 2^(bits - 1) (8-bit: (b - 128) / 128); float data is kept as stored.
+pub fn decode_wav(data: Array[Int]) -> Result[Audio, String] {
+  decode_wav_with_limit(data, max_samples())
+}
+
+// --- WAV encoding ---
+
+fn put16(out: Array[Int], v: Int) -> Array[Int] {
+  let mut o = out
+  o = o.push(v & 255)
+  o = o.push((v >> 8) & 255)
+  o
+}
+
+fn put32(out: Array[Int], v: Int) -> Array[Int] {
+  let mut o = out
+  for k in 0..<4 { o = o.push((v >> (8 * k)) & 255) }
+  o
+}
+
+fn put_id(out: Array[Int], id: String) -> Result[Array[Int], String] {
+  let mut o = out
+  for b in bytes.utf8(id)? { o = o.push(b) }
+  Ok(o)
+}
+
+// Canonical RIFF/WAVE: PCM uses a 16-byte fmt chunk with tag 1; Float32 uses
+// tag 3 with an 18-byte fmt chunk and a fact chunk. Samples are clamped to
+// [-1.0, 1.0] and integer formats round to the nearest step of 2^-(bits - 1).
+pub fn encode_wav(a: Audio, format: WavFormat) -> Result[Array[Int], String] {
+  let bits = bits_per_sample(format)
+  let width = bits / 8
+  let c = a.channels
+  let src = a.samples
+  let n = src.len()
+  let data_len = n * width
+  let float = is_float(format)
+  let fmt_len = if float { 18 } else { 16 }
+  let fact_len = if float { 12 } else { 0 }
+  let riff = 4 + 8 + fmt_len + fact_len + 8 + data_len + data_len % 2
+  if riff > 4294967295 { return Err("WAV: data exceeds the 4 GiB RIFF limit") }
+  let mut out: Array[Int] = []
+  out = put_id(out, "RIFF")?
+  out = put32(out, riff)
+  out = put_id(out, "WAVE")?
+  out = put_id(out, "fmt ")?
+  out = put32(out, fmt_len)
+  out = put16(out, if float { 3 } else { 1 })
+  out = put16(out, c)
+  out = put32(out, a.rate)
+  out = put32(out, a.rate * c * width)
+  out = put16(out, c * width)
+  out = put16(out, bits)
+  if float {
+    out = put16(out, 0)
+    out = put_id(out, "fact")?
+    out = put32(out, 4)
+    out = put32(out, n / c)
+  }
+  out = put_id(out, "data")?
+  out = put32(out, data_len)
+  if float {
+    for x in src {
+      let v = if x > 1.0 { 1.0 } else if x < -1.0 { -1.0 } else { x }
+      for b in bytes.f32_to_le(v)? { out = out.push(b) }
+    }
+  } else {
+    let half = 1 << (bits - 1)
+    let full = half * 2
+    let scale = half.to_f64()
+    for x in src {
+      let v = if x > 1.0 { 1.0 } else if x < -1.0 { -1.0 } else { x }
+      let q = (v * scale).round().to_int().unwrap_or(0).min(half - 1)
+      if width == 1 {
+        out = out.push(q + 128)
+      } else {
+        let u = if q < 0 { q + full } else { q }
+        out = out.push(u & 255)
+        out = out.push((u >> 8) & 255)
+        if width >= 3 { out = out.push((u >> 16) & 255) }
+        if width == 4 { out = out.push((u >> 24) & 255) }
+      }
+    }
+  }
+  if data_len % 2 == 1 { out = out.push(0) }
+  Ok(out)
+}
+
+pub fn encode_wav_pcm16(a: Audio) -> Result[Array[Int], String] { encode_wav(a, Pcm16) }
+
+pub fn encode_wav_f32(a: Audio) -> Result[Array[Int], String] { encode_wav(a, Float32) }

@@ -635,3 +635,54 @@ fn main() {
         handle.join().unwrap();
     });
 }
+
+// Issue #115: `m = m.insert/remove(..)` and `s = s.insert/remove(..)` update
+// the variable's own storage. Each loop below was quadratic when an update
+// copied the collection or rescanned nested values for their depth; at this
+// size a quadratic loop would not finish within the test timeout.
+#[test]
+fn map_and_set_self_updates_are_linear_and_keep_snapshots() {
+    verify(
+        r#"
+fn main() {
+  let n = 200000
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<n { m = m.insert(i % 997, m.get(i % 997).unwrap_or(0) + i) }
+  assert m.len() == 997
+  assert m.get(5) == Some(20040705)
+
+  let mut big: Map[Int, Int] = Map.new()
+  for i in 0..<n { big = big.insert(i, i) }
+  let half = big
+  for i in 0..<n { if i % 2 == 0 { big = big.remove(i) } }
+  assert big.len() == n / 2 && half.len() == n
+  assert big.get(2) == None && half.get(2) == Some(2) && big.get(3) == Some(3)
+
+  let mut s: Set[Int] = Set.new()
+  for i in 0..<n { s = s.insert(i) }
+  let all = s
+  for i in 0..<n { if i % 3 == 0 { s = s.remove(i) } }
+  assert all.len() == n && s.len() == n - (n + 2) / 3
+  assert all.contains(3) && !s.contains(3) && s.contains(4)
+
+  // Nested values: removing the deepest value must not rescan the rest.
+  let mut nested: Map[Int, Array[Int]] = Map.new()
+  for i in 0..<n { nested = nested.insert(i, [i, i + 1]) }
+  let full = nested
+  for i in 0..<n { nested = nested.remove(i) }
+  for i in 0..<n { nested = nested.insert(i % 10, [i]) }
+  assert full.len() == n && full.get(7) == Some([7, 8])
+  assert nested.len() == 10 && nested.get(7) == Some([n - 3])
+
+  // The conservative depth bound still admits rebuilding nested data.
+  let mut deep: Map[Int, Array[Array[Int]]] = Map.new()
+  deep = deep.insert(0, [[1]])
+  deep = deep.remove(0)
+  let mut grid: Array[Array[Int]] = []
+  for i in 0..<100 { grid = grid.push([i]) }
+  deep = deep.insert(1, grid)
+  assert deep.get(1).unwrap_or([]).len() == 100
+}
+"#,
+    );
+}

@@ -91,10 +91,64 @@ fn find(a: Array[Int], x: Int) -> Int
 `return i` の時点で事後条件を確かめ、ループの後の `-1` では不変条件から「どの要素も x でない」ことを導きます。二分探索や最大値の例は `examples/quantifiers.shiki` にあります。
 
 - 量化子の本体の添字にも範囲検査がかかります。`forall i: Int :: a[i] >= 0` は `array bounds` の反例になるため、`0 <= i && i < a.len() ==>` のように範囲を前提にします。
-- 本体の整数演算は数学的な整数で扱い、オーバーフローは検査しません。本体で関数は呼び出せません。
+- 本体の整数演算は数学的な整数で扱い、オーバーフローは検査しません。本体では `ghost fn` と、再帰も早期 `return` もループも含まない関数を呼び出せます（次の節）。
 - `a[i]` の形の添字は Z3 のトリガー（量化子を具体化する手がかり）として使います。
 - 証明項（`--proof-terms`）と Lean 4 の出力は、量化子を含む関数にまだ対応していません。
 - `return` を含む関数を呼び出す側では、呼び出し先の `ensures` を前提として使います。呼び出し先は個別に検証します。`continue` は未対応です。
+
+## 仕様だけで使う関数を定義する
+
+「結果は配列の合計に等しい」のような仕様は、合計を再帰で定義した関数を仕様の中で呼べると書けます。`ghost fn` は検証だけに使う関数で、実行されません（[ADR 0074](https://github.com/ks250206/shiki-lang/blob/main/specification/0074-ghost-functions.md)）。
+
+```shiki
+ghost fn sum_to(n: Int) -> Int
+  requires n >= 0
+  decreases n
+  ensures 2 * result == n * (n + 1)
+{
+  if n == 0 { 0 } else { sum_to(n - 1) + n }
+}
+
+// 事後条件を帰納法で示す補題。assert で呼ぶとその場で事後条件を使える。
+ghost fn sum_to_monotone(n: Int) -> Bool
+  requires n >= 0
+  decreases n
+  ensures result
+  ensures forall k: Int :: 0 <= k && k <= n ==> sum_to(k) <= sum_to(n)
+{
+  n == 0 || sum_to_monotone(n - 1)
+}
+
+fn triangle(n: Int) -> Int
+  requires 0 <= n && n <= 1000000
+  ensures result == sum_to(n)
+{
+  let mut s = 0
+  for i in 0..<n
+    invariant s == sum_to(i)
+    invariant 0 <= s && s <= 1000000 * i
+  {
+    s += i + 1
+  }
+  s
+}
+```
+
+```sh
+shiki prove examples/ghost-functions.shiki --format json
+```
+
+- `ghost fn` は純粋で、`effects`、代入、ループを書けません。繰り返しは `decreases` 付きの再帰で書き、再帰（相互再帰を含む）する `ghost fn` には `decreases` が必須です（`SHK-T005`）。`ghost fn` から呼べる利用者定義の関数は `ghost fn` だけです。
+- `ghost fn` を呼べるのは `requires`・`ensures`・ループの `invariant`・`assert`・量化子の本体・他の `ghost fn` です。実行時の本体から呼ぶと `SHK-T005` になります。
+- `ghost fn` を呼ぶ節は、インタープリター、ネイティブ、WASM、JavaScript のどれでも実行時に評価しません。`checked` プロファイルでも検査されないので、保証は `shiki prove` で得ます。
+- `ghost fn` を呼ぶ `assert` は省いても状態が変わらないよう、契約と同じく代入、`break`、`return`、`?`、作用を書けません（`SHK-T005`、作用は `SHK-E001`）。
+- 定義は Z3 の `define-funs-rec` に、`ensures` は呼び出しをトリガーとする公理になります。`ghost fn` 自身は帰納法で検証し、各再帰呼び出しで尺度の減少と事前条件を示します。使っている `ghost fn` が証明できないと、呼び出し側は `unknown`（`dependency` に関数名）になります。
+- `ghost fn` の本体では、量化子の中で自分（相互再帰の相手を含む）を呼べません（`unknown`）。
+- 量化子の中の呼び出しでは、すべての束縛変数の値で呼び出し先の事前条件を示します。`forall k: Int :: k <= n ==> sum_to(k) <= sum_to(n)` は `k` が負のとき `callee precondition` の反例になるため、`0 <= k &&` を前提にします。
+- 反例の `counterexample.calls` には、量化子の外で評価した `ghost fn` の呼び出しごとに関数名、位置（`startByte`）、モデルでの値が入ります。
+- 証明項（`--proof-terms`）と Lean 4 の出力は `ghost fn` にまだ対応していません。
+
+配列の合計・個数・最大値、相互再帰する `even`/`odd` の例は `examples/ghost-functions.shiki` にあります。
 
 ## 列挙型の各分岐を検証する
 

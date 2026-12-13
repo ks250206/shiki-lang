@@ -62,6 +62,92 @@ None
 
 見た目が同じでも、`"é"` は 1 個、`"e\u{301}"` は 2 個のスカラー値です。文字列の内容は自動で正規化されません。`get` は先頭から数えるため、長い文字列の後ろの位置ほど時間がかかります。
 
+## 前後を除き、区切りで分ける
+
+```shiki
+fn main() effects { Console } {
+  let line = "  key = 式🍎 = 値  "
+  println(line.trim_start().strip_prefix("key"))
+  println(line.trim().split_once(" = "))
+  println(line.trim().rsplit_once(" = "))
+  println(line.find("🍎"))
+  println("a,b,c,d".splitn(2, ","))
+  println("--==x==--".trim_matches("-="))
+  println("aaaa".replacen("a", "b", 2))
+  println("式🍎c".reverse())
+  println("Shiki".eq_ignore_case("SHIKI"))
+}
+```
+
+```text title="実行結果"
+Some( = 式🍎 = 値  )
+Some((key, 式🍎 = 値))
+Some((key = 式🍎, 値))
+Some(9)
+[a, b,c,d]
+x
+bbaa
+c🍎式
+true
+```
+
+| メソッド | 意味 |
+| --- | --- |
+| `trim()` / `trim_start()` / `trim_end()` | Unicode の空白（`White_Space`）を両端・先頭・末尾から除く |
+| `trim_matches(chars)` | `chars` に含まれる文字を両端から除く。`chars` は文字の集合で、部分文字列ではない |
+| `strip_prefix(s)` / `strip_suffix(s)` | 先頭・末尾が `s` なら残りを `Some` で返し、そうでなければ `None` |
+| `split_once(sep)` / `rsplit_once(sep)` | 最初・最後の `sep` で 2 つに分けた `Option[(String, String)]` |
+| `find(s)` / `rfind(s)` | 最初・最後に一致した位置。`len()` や `get(i)` と同じスカラー値の番号 |
+| `splitn(n, sep)` | 最大 `n` 個に分ける。最後の要素に残りが入る。`n` が 0 なら空の配列、負数は実行時エラー |
+| `replacen(from, to, n)` | 先頭から最大 `n` 個を置き換える。負数は実行時エラー |
+| `reverse()` | スカラー値の順に逆転する。結合文字は前の文字から離れる |
+| `is_ascii()` | すべて ASCII なら `true` |
+| `eq_ignore_case(s)` | `to_lower()` 同士が等しいか。`"ß"` と `"SS"` のように小文字化で一致しない組は `false` |
+
+空の区切りは各スカラー値の境界に一致します。`"abc".split_once("")` は `Some((, abc))`、`"式🍎".replacen("", "-", 2)` は `-式-🍎` です。
+
+## 文字の種類を調べる
+
+```shiki
+fn main() effects { Console } {
+  for c in ['A', 'ß', '7', '½', '式'] {
+    println(format("{} {} {} {} {}", c, c.to_int(), c.is_alphabetic(), c.is_numeric(), c.is_whitespace()))
+  }
+  println('\u{3000}'.is_whitespace())
+  println('f'.to_digit(16))
+  println('٣'.to_digit(10))
+  println('ß'.to_upper())
+  println(Char.from_int(127822))
+  println(Char.from_int(55296))
+}
+```
+
+```text title="実行結果"
+A 65 true false false
+ß 223 true false false
+7 55 false true false
+½ 189 false true false
+式 24335 true false false
+true
+Some(15)
+None
+SS
+Some(🍎)
+None
+```
+
+| メソッド | 意味 |
+| --- | --- |
+| `is_alphabetic()` / `is_numeric()` / `is_alphanumeric()` | Unicode の `Alphabetic`、一般カテゴリ `N`（`Nd`・`Nl`・`No`）、そのどちらか |
+| `is_whitespace()` / `is_uppercase()` / `is_lowercase()` | Unicode の `White_Space`・`Uppercase`・`Lowercase` |
+| `is_ascii()` と `is_ascii_alphabetic()`、`is_ascii_alphanumeric()`、`is_ascii_digit()`、`is_ascii_hexdigit()`、`is_ascii_uppercase()`、`is_ascii_lowercase()`、`is_ascii_whitespace()`、`is_ascii_control()`、`is_ascii_graphic()`、`is_ascii_punctuation()` | ASCII の範囲だけで判定する。`is_ascii_whitespace` は空白・`\t`・`\n`・`\u{0C}`・`\r`、`is_ascii_control` は `\u{0}`〜`\u{1F}` と `\u{7F}`、`is_ascii_graphic` は `!`〜`~`、`is_ascii_punctuation` はそのうち英数字以外 |
+| `is_digit(radix)` / `to_digit(radix)` | `0`〜`9` と `a`〜`z`（大文字も可）を `radix` 進の数字として読む。`radix` が 2〜36 の外なら実行時エラー |
+| `to_upper()` / `to_lower()` | `String` を返す。`'ß'.to_upper()` は `"SS"` |
+| `to_int()` | Unicode スカラー値 |
+| `Char.from_int(n)` | スカラー値から `Option[Char]`。負数、サロゲート（`0xD800`〜`0xDFFF`）、`0x10FFFF` を超える値は `None` |
+
+`to_digit` は ASCII の数字だけを読みます。`'٣'` は `is_numeric()` ですが `to_digit(10)` は `None` です。
+
 ## 失敗したときの値を決める
 
 ```shiki

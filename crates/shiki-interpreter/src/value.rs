@@ -340,44 +340,49 @@ impl Value {
         Ok(())
     }
 
+    /// `m = m.insert(k, v)` on the variable's own storage: `Arc::make_mut`
+    /// copies only when another value shares the map, so a loop of updates is
+    /// linear and earlier snapshots keep their contents.
+    ///
+    /// The depth stays a conservative upper bound: overwriting or removing
+    /// the deepest value never rescans the remaining values, which would make
+    /// each update O(n) for maps of nested values. The bound only guards the
+    /// recursion limit, and equality ignores it.
     pub fn map_insert_in_place(&mut self, key: Value, val: Value, span: Span) -> Fallible<()> {
         let Self::Map(map, depth) = self else {
             unreachable!("checked map")
         };
         let val_depth = Self::depth(std::iter::once(&val), span)?;
-        let prev = Arc::make_mut(map).insert(Key::into_key(key), val);
-        if *depth == 1 || val_depth >= *depth {
-            *depth = (*depth).max(val_depth);
-        } else if let Some(old) = prev
-            && 1 + old.shallow_depth() == *depth
-        {
-            *depth = Self::depth(map.values(), span)?;
-        }
+        Arc::make_mut(map).insert(Key::into_key(key), val);
+        *depth = (*depth).max(val_depth);
         Ok(())
     }
 
-    pub fn map_remove_in_place(&mut self, key: Value, span: Span) -> Fallible<()> {
-        let Self::Map(map, depth) = self else {
+    /// `m = m.remove(k)` in place; see [`Self::map_insert_in_place`].
+    pub fn map_remove_in_place(&mut self, key: Value, _span: Span) -> Fallible<()> {
+        let Self::Map(map, _) = self else {
             unreachable!("checked map")
         };
         let k = Key::into_key(key);
-        if let Some(old) = Arc::make_mut(map).remove(&k)
-            && *depth > 1
-            && 1 + old.shallow_depth() == *depth
-        {
-            *depth = Self::depth(map.values(), span)?;
+        // Avoid copying a shared map when the key is absent.
+        if map.contains_key(&k) {
+            Arc::make_mut(map).remove(&k);
         }
         Ok(())
     }
 
+    /// `s = s.insert(k)` or `s = s.remove(k)` in place; copies only a shared set.
     pub fn set_mutate_in_place(&mut self, op: &str, key: Value) {
         let Self::Set(set) = self else {
             unreachable!("checked set")
         };
         let k = Key::into_key(key);
+        // A no-op update leaves a shared set shared instead of copying it.
         if op == "insert" {
-            Arc::make_mut(set).insert(k);
-        } else {
+            if !set.contains(&k) {
+                Arc::make_mut(set).insert(k);
+            }
+        } else if set.contains(&k) {
             Arc::make_mut(set).remove(&k);
         }
     }
@@ -600,5 +605,98 @@ impl Value {
             (a, b) if a.float().is_some() => return Ok(crate::autodiff::binary(op, &a, &b)),
             _ => unreachable!("checked binary operator"),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(n: i64) -> Value {
+        Value::Lit(Literal::Int(n))
+    }
+
+    fn map_ptr(v: &Value) -> *const BTreeMap<Key, Value> {
+        let Value::Map(m, _) = v else { panic!("map") };
+        Arc::as_ptr(m)
+    }
+
+    fn set_ptr(v: &Value) -> *const BTreeSet<Key> {
+        let Value::Set(s) = v else { panic!("set") };
+        Arc::as_ptr(s)
+    }
+
+    #[test]
+    fn unique_map_updates_reuse_storage_and_shared_updates_detach_once() {
+        let span = Span::default();
+        let mut m = Value::Map(Default::default(), 1);
+        let storage = map_ptr(&m);
+        for i in 0..10_000 {
+            m.map_insert_in_place(int(i % 97), int(i), span).unwrap();
+            m.map_remove_in_place(int(i % 89), span).unwrap();
+        }
+        // No update copied the uniquely owned map.
+        assert_eq!(map_ptr(&m), storage);
+
+        let snapshot = m.clone();
+        m.map_insert_in_place(int(1000), int(1), span).unwrap();
+        let detached = map_ptr(&m);
+        assert_ne!(detached, map_ptr(&snapshot));
+        m.map_remove_in_place(int(1000), span).unwrap();
+        m.map_insert_in_place(int(1001), int(2), span).unwrap();
+        // After one copy the variable owns its map again.
+        assert_eq!(map_ptr(&m), detached);
+        let Value::Map(before, _) = &snapshot else {
+            panic!("map")
+        };
+        assert!(!before.contains_key(&Key::Int(1001)));
+
+        // Removing an absent key leaves a shared map shared.
+        let mut shared = snapshot.clone();
+        shared.map_remove_in_place(int(-1), span).unwrap();
+        assert_eq!(map_ptr(&shared), map_ptr(&snapshot));
+    }
+
+    #[test]
+    fn nested_map_updates_keep_a_conservative_depth_bound() {
+        let span = Span::default();
+        let deep = Value::array(vec![Value::array(vec![int(0)], span).unwrap()], span).unwrap();
+        let mut m = Value::Map(Default::default(), 1);
+        m.map_insert_in_place(int(0), deep, span).unwrap();
+        m.map_insert_in_place(int(1), int(1), span).unwrap();
+        assert_eq!(m.shallow_depth(), 3);
+        // Removing the deepest value never rescans the rest: the depth stays
+        // an upper bound, which only guards the recursion limit.
+        m.map_remove_in_place(int(0), span).unwrap();
+        assert_eq!(m.shallow_depth(), 3);
+        assert!(
+            m == {
+                let mut expected = Value::Map(Default::default(), 1);
+                expected.map_insert_in_place(int(1), int(1), span).unwrap();
+                expected
+            }
+        );
+    }
+
+    #[test]
+    fn unique_set_updates_reuse_storage_and_no_ops_stay_shared() {
+        let mut s = Value::Set(Default::default());
+        let storage = set_ptr(&s);
+        for i in 0..10_000 {
+            s.set_mutate_in_place("insert", int(i % 97));
+            s.set_mutate_in_place("remove", int(i % 89));
+        }
+        assert_eq!(set_ptr(&s), storage);
+
+        let snapshot = s.clone();
+        s.set_mutate_in_place("insert", int(96));
+        s.set_mutate_in_place("remove", int(-1));
+        assert_eq!(set_ptr(&s), set_ptr(&snapshot));
+        s.set_mutate_in_place("remove", int(96));
+        assert_ne!(set_ptr(&s), set_ptr(&snapshot));
+        let Value::Set(before) = &snapshot else {
+            panic!("set")
+        };
+        assert!(before.contains(&Key::Int(96)));
     }
 }

@@ -154,7 +154,7 @@ pub fn for_all_floats(seed: Int, cases: Int, low: F64, high: F64, prop: fn(F64) 
 }
 
 // Named property-test configuration (ADR 0067) to avoid swapping 4 consecutive numeric arguments.
-// Uses std.random (SplitMix64) with `seed`; `cases` in 1..=65536; half-open [low, high) for ints,
+// Uses std.random (SplitMix64) with `seed`; `cases` in 0..=16777216; half-open [low, high) for ints,
 // [low, high) for floats.
 pub struct IntPropertyOptions {
   pub seed: Int,

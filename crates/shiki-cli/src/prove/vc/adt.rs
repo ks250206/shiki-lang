@@ -42,7 +42,7 @@ impl Vc<'_> {
         self.data_sort(ty, 0)
     }
 
-    fn data_sort(&mut self, ty: &Ty, depth: usize) -> Result<Sort> {
+    pub(super) fn data_sort(&mut self, ty: &Ty, depth: usize) -> Result<Sort> {
         match ty {
             Ty::Int => return Ok(Sort::Int),
             Ty::F64 if depth == 0 => return Ok(Sort::F64),

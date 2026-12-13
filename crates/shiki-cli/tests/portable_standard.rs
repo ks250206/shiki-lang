@@ -497,3 +497,167 @@ fn main() effects { Console } { println(run()) }
         );
     }
 }
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_random_streams_agree_bit_for_bit() {
+    // Issue #119: one SplitMix64 kernel and one fdlibm log/exp/cos on every
+    // target, so 200,000-sample streams match exactly, not within tolerance.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.random
+
+fn floats(xs: Array[F64]) -> String {
+  let mut s = 0.0
+  for x in xs { s = s + x }
+  s.to_string() + "/" + xs[xs.len() - 1].to_string()
+}
+
+fn ints(xs: Array[Int]) -> String {
+  let mut s = 0
+  let mut h = 0
+  for x in xs {
+    s = s + x
+    h = (h * 31 + x) % 1000000007
+  }
+  s.to_string() + "/" + h.to_string()
+}
+
+fn run() -> Result[String, String] effects { Console } {
+  let n = 200000
+  println(floats(random.uniform(2026, n)?))
+  println(ints(random.integers(2026, n, -5, 1000)?))
+  println(floats(random.normal(2026, n, 1.5, 2.0)?))
+  println(floats(random.exponential(2026, n, 0.75)?))
+  println(ints(random.poisson(2026, n, 3.5)?))
+  println(ints(random.poisson(2026, n, 123.25)?))
+  println(ints(random.sample_indices(2026, n, 1000)?))
+  println(ints(random.weighted_choice(2026, [1, 2, 3, 4], [0.5, 0.0, 2.0, 1.25], n)?))
+  let mut r = random.rng(-1)
+  let mut inside = 0
+  for i in 0..<n {
+    let (x, r1) = r.next_f64()
+    let (y, r2) = r1.next_f64()
+    if x * x + y * y < 1.0 { inside = inside + 1 }
+    r = r2
+  }
+  let (z, r3) = r.next_normal(0.0, 1.0)?
+  let (e, r4) = r3.next_exponential(3.0)?
+  let (p, r5) = r4.next_poisson(42.0)?
+  let (u, r6) = r5.next_u64()
+  let (w, r7) = random.next_weighted_choice(r6, ["a", "b"], [1.0, 3.0])?
+  println(inside.to_string() + " " + z.to_string() + " " + e.to_string() + " " + p.to_string() + " " + u.to_string() + " " + w + " " + r7.state().to_string())
+  println(random.uniform(1, 16777217))
+  Ok("done")
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut reference = None;
+    for target in ["interpreter", "js", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reference = reference.get_or_insert_with(|| output.stdout.clone());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(reference),
+            "{target}"
+        );
+    }
+    assert_eq!(
+        String::from_utf8(reference.unwrap()).unwrap(),
+        "99885.23957603672/0.20720905560603398
+99340466/978771055
+299771.26469759323/4.586102335615778
+266068.9390029558/0.3095942911198816
+699201/164286871
+24645878/933131036
+100949249/184822854
+612937/613512412
+157196 -1.359212558864461 0.036432288596315913 34 6935990996951503568 a -1443681313275014894
+Err(expected a count in 0..=16777216)
+Ok(done)
+"
+    );
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_audio_wav_and_dsp_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.audio
+import std.bytes
+import std.dsp
+
+fn run() -> Result[String, String] {
+  let a = audio.from_channels(8000, [[0.0, 0.5, -0.5, 1.0, -1.0, 0.3], [0.25, -0.25, 0.125, 1.5, -2.0, -0.7]])?
+  let mut sizes: Array[Int] = []
+  let mut digest = ""
+  for f in [audio.Pcm8, audio.Pcm16, audio.Pcm24, audio.Pcm32, audio.Float32] {
+    let w = a.to_wav(f)?
+    sizes = sizes.push(w.len())
+    digest = digest + bytes.hex(w.slice(w.len() - 4, w.len()).unwrap_or([]))? + ","
+    let b = audio.decode_wav(w)?
+    assert b.channels == 2 && b.frame_count() == 6
+    assert b.channel(0)?[1] == 0.5
+  }
+  let junk = [74, 85, 78, 75, 3, 0, 0, 0, 1, 2, 3, 0]
+  let w = audio.mono(16000, [0.5, -0.5])?.to_wav(audio.Pcm16)?
+  let mut spliced = w.slice(0, 12).unwrap_or([])
+  for b in junk { spliced = spliced.push(b) }
+  for b in w.slice(12, w.len()).unwrap_or([]) { spliced = spliced.push(b) }
+  spliced[4] = spliced[4] + junk.len()
+  assert audio.decode_wav(spliced)?.samples == [0.5, -0.5]
+  assert audio.decode_wav(w.slice(0, 40).unwrap_or([])).is_err()
+  let s = audio.sine(8000, 500.0, 0.125, 0.5)?
+  let bq = dsp.butterworth_lowpass(1000.0, 8000.0)?
+  let y = s.map_channels(fn(x: Array[F64]) { dsp.filter_iir(x, bq) })?
+  let psd = dsp.welch_psd(audio.decode_wav(y.to_wav(audio.Float32)?)?.samples, 8000.0, dsp.default_welch_options(256)?)?
+  let mut best = 0
+  for k in 0..<psd.power.len() { if psd.power[k] > psd.power[best] { best = k } }
+  let mut size_text = ""
+  for n in sizes { size_text = size_text + n.to_string() + "," }
+  Ok(size_text + " " + digest + " " + psd.frequencies[best].to_string())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut first: Option<Vec<u8>> = None;
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        match &first {
+            None => first = Some(output.stdout),
+            Some(expected) => assert_eq!(&output.stdout, expected, "{target}"),
+        }
+    }
+    assert_eq!(
+        first.unwrap(),
+        b"Ok(56,68,80,92,106, 0000a626,662666a6,266666a6,666666a6,333333bf, 500)\n".to_vec()
+    );
+}

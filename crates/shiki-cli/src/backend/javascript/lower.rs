@@ -62,6 +62,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         inference: false,
         host: false,
         bytes: false,
+        random: false,
     };
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
@@ -69,7 +70,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.name.span.file == 0)
+        // Ghost fns are never executed (ADR 0074).
+        .filter(|(_, f)| f.name.span.file == 0 && !f.ghost)
     {
         let id = format!("f{i}");
         lower.function(f, &id)?;
@@ -108,6 +110,9 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     if lower.inference {
         lower.module.code.push_str(include_str!("inference.mjs"));
     }
+    if lower.random {
+        lower.module.code.push_str(include_str!("random.mjs"));
+    }
     if lower.bytes || lower.host {
         lower.module.code.push_str(include_str!("bytes.mjs"));
     }
@@ -133,6 +138,7 @@ struct Lower<'a> {
     inference: bool,
     host: bool,
     bytes: bool,
+    random: bool,
 }
 
 // Negative widths are signed, positive widths unsigned.
@@ -251,7 +257,8 @@ impl Lower<'_> {
     }
 
     fn guards(&mut self, expressions: &[Expr], kind: &str) -> Fallible<()> {
-        for e in expressions {
+        // A clause that calls a ghost fn is proven, never run (ADR 0074).
+        for e in expressions.iter().filter(|e| !self.checked.ghost_clause(e)) {
             let value = self.expr(e)?;
             self.module.line(
                 e.span,
@@ -326,6 +333,7 @@ impl Lower<'_> {
                 }
                 self.module.line(n.span, format!("{id} = {rhs};"));
             }
+            Statement::Assert(e) if self.checked.ghost_clause(e) => {}
             Statement::Assert(e) => {
                 let value = self.expr(e)?;
                 self.module.line(
@@ -476,6 +484,13 @@ impl Lower<'_> {
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
             };
         }
+        if matches!(ty, Some(Ty::Char)) && op != "to_string" {
+            return Ok(format!(
+                "charMethod({v}, {}, [{args}], {})",
+                quote(op),
+                site(span)
+            ));
+        }
         if let Some(dtype) = Dtype::conversion(op) {
             return Ok(format!("rounded('{dtype:?}', {v})"));
         }
@@ -524,7 +539,9 @@ impl Lower<'_> {
             | "push_back" | "min_key" | "max_key" | "range" | "range_inclusive" | "to_deque"
             | "to_sorted_map" | "to_sorted_set" | "to_min_heap" | "to_max_heap"
             | "to_min_heap_by_key" | "to_max_heap_by_key" | "min_by_key" | "max_by_key" | "rev"
-            | "chain" | "flat_map" | "step_by" => Ok(format!(
+            | "chain" | "flat_map" | "step_by" | "trim_start" | "trim_end" | "trim_matches"
+            | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "rfind"
+            | "splitn" | "replacen" | "is_ascii" | "eq_ignore_case" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
@@ -632,6 +649,14 @@ impl Lower<'_> {
                         | "BinaryHeap.min_by_key"
                         | "BinaryHeap.max_by_key" => {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
+                        }
+                        "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // Pure SplitMix64 draws; `Random.bytes` stays a host effect.
+                        _ if name.starts_with("Random.")
+                            && !matches!(name, "Random.bytes" | "Random.handle") =>
+                        {
+                            self.random = true;
+                            format!("randomOp({}, [{a}], {pos})", quote(name))
                         }
                         "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" | "SortedSet.new" => format!("aggregate(new Set(), [], {pos})"),

@@ -152,3 +152,73 @@ fn constants_leave_local_record_fields_accessible() {
     )
     .unwrap();
 }
+
+#[test]
+fn char_classification_and_codepoints() {
+    run(r#"
+      assert 'a'.is_alphabetic() && 'é'.is_alphabetic() && '式'.is_alphabetic()
+      assert !'7'.is_alphabetic() && '7'.is_alphanumeric() && '½'.is_numeric()
+      assert '\u{3000}'.is_whitespace() && !'\u{3000}'.is_ascii_whitespace()
+      assert !'\u{0B}'.is_ascii_whitespace() && '\u{0C}'.is_ascii_whitespace()
+      assert 'Σ'.is_uppercase() && 'ß'.is_lowercase() && !'_'.is_lowercase()
+      assert 'F'.is_ascii_hexdigit() && !'g'.is_ascii_hexdigit() && !'é'.is_ascii()
+      assert 'z'.to_digit(36) == Some(35) && 'z'.to_digit(35) == None
+      assert '٣'.to_digit(10) == None && '9'.is_digit(10) && !'9'.is_digit(8)
+      assert 'ß'.to_upper() == "SS" && 'Σ'.to_lower() == "σ"
+      assert '🍎'.to_int() == 127822 && Char.from_int(127822) == Some('🍎')
+      assert Char.from_int(-1) == None && Char.from_int(55296) == None
+      assert Char.from_int(57343) == None && Char.from_int(1114112) == None
+      assert Char.from_int(4294967361) == None && Char.from_int(0) == Some('\u{0}')
+    "#)
+    .unwrap();
+    for (expr, msg) in [
+        ("'a'.to_digit(37)", "invalid radix"),
+        ("'a'.is_digit(1)", "invalid radix"),
+        ("\"a\".splitn(-1, \",\")", "invalid splitn count"),
+        ("\"a\".replacen(\"a\", \"b\", -1)", "invalid replacen count"),
+        (
+            "\"a\".repeat(900000).replacen(\"\", \"b\", 200000)",
+            "exceeds 1 MiB",
+        ),
+    ] {
+        let err = run(&format!("println({expr})")).unwrap_err();
+        assert_eq!(err.code, "SHK-R007", "{expr}");
+        assert!(err.message.contains(msg), "{expr}: {}", err.message);
+    }
+}
+
+#[test]
+fn string_trimming_splitting_and_searching() {
+    // Each assertion runs on a literal receiver and, through the variable
+    // fast path, on a local String.
+    run(r#"
+      let s = " \t 式 a 🍎 \u{3000}"
+      assert s.trim_start() == "式 a 🍎 \u{3000}" && s.trim_end() == " \t 式 a 🍎"
+      assert "xx--yx--abc--xy".trim_matches("xy-") == "abc" && "abc".trim_matches("") == "abc"
+      assert "🍎🍎a🍎".trim_matches("🍎") == "a"
+      let t = "式🍎abc"
+      assert t.strip_prefix("式🍎") == Some("abc") && t.strip_prefix("x") == None
+      assert t.strip_suffix("bc") == Some("式🍎a") && "abc".strip_prefix("") == Some("abc")
+      assert "k=v=w".split_once("=") == Some(("k", "v=w"))
+      assert "k=v=w".rsplit_once("=") == Some(("k=v", "w"))
+      assert "abc".split_once("") == Some(("", "abc")) && "abc".rsplit_once("") == Some(("abc", ""))
+      assert "abc".split_once("x") == None
+      let u = "式🍎ab🍎c"
+      assert u.find("🍎") == Some(1) && u.rfind("🍎") == Some(4) && u.rfind("") == Some(6)
+      assert u.rfind("x") == None
+      assert "a,b,c,d".splitn(2, ",") == ["a", "b,c,d"] && "a,b,c,d".splitn(0, ",") == []
+      assert "a,b,c,d".splitn(Int.MAX, ",") == ["a", "b", "c", "d"]
+      assert "式🍎c".splitn(3, "") == ["", "式", "🍎c"]
+      assert "aaaa".replacen("a", "b", 2) == "bbaa" && "abc".replacen("b", "x", 0) == "abc"
+      assert "式🍎".replacen("", "-", 2) == "-式-🍎"
+      assert "aaaa".replacen("aa", "式", Int.MAX) == "式式"
+      assert "式🍎c".reverse() == "c🍎式" && "".reverse() == ""
+      assert "abc".is_ascii() && !"abç".is_ascii() && "".is_ascii()
+      assert "Hello".eq_ignore_case("hELLO") && "K".eq_ignore_case("\u{212A}")
+      assert !"ß".eq_ignore_case("SS")
+      assert "a".repeat(1048575).replacen("a", "bb", 1).byte_len() == 1048576
+      assert '\u{7F}'.is_ascii_control() && !' '.is_ascii_graphic() && '~'.is_ascii_graphic()
+      assert '`'.is_ascii_punctuation() && !'a'.is_ascii_punctuation() && !'、'.is_ascii_punctuation()
+    "#)
+    .unwrap();
+}

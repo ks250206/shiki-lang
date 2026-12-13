@@ -185,7 +185,7 @@ impl<'a> Vm<'a> {
                 }
             }
             Statement::Assert(test) => {
-                if !self.suspend(test, env).await?.truth() {
+                if !self.globals.ghost_clause(test) && !self.suspend(test, env).await?.truth() {
                     return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
                 }
             }

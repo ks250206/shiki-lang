@@ -41,6 +41,8 @@ A generator call checks contracts and builds a reusable recipe. Each traversal c
 
 The checked program supplies canonical product units. Tensor operations use binary64 intermediates and round on storage, including direct ties-to-even conversion for F16 and BF16. The interpreter shape bounds apply. Dense linear systems use column-pivoted QR.
 
+The pure [std.random](0059-crypto.md) builtins lower to [random.mjs](../crates/shiki-cli/src/backend/javascript/random.mjs), which repeats the SplitMix64 kernel and the fdlibm `log`, `exp` and `cos` of the shared Rust runtime with BigInt state, so seeded streams match the other targets bit for bit. `Random.bytes` remains a host operation.
+
 The [host adapter](../crates/shiki-cli/src/backend/javascript/host.mjs) grants no ambient file or network access. A host-enabled async export takes optional per-call options. Direct execution and the CLI accept `--policy FILE` with `read_root`, `create_root` (relative to the policy file) and `network` (numeric IP and port pairs), followed by optional `-- ARG...`. The Node Linux adapter opens directory descriptors for the invocation, resolves guest components under `/proc/self/fd` with no symlink following and uses exclusive creation. File operations support `read_text`, `read_bytes`, `list`, `write_text`, `write_bytes` and `create_dir`. The optional [file_limit](0015-file-access.md) bounds text and byte operations, with a 4 MiB default. Byte arrays are also capped at 512 KiB. Listings allow 16384 entries. `Http.get` uses trusted host fetch, checks the exact origin, omits credentials, disables redirects and bounds the response to 64 KiB and 10 seconds. Unavailable grants produce `Err`. No policy is embedded at build time.
 
 ## Scope and checks
