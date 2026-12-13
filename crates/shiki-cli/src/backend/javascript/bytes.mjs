@@ -65,3 +65,31 @@ function byteMethod(op, value, span) {
     return ok(op === "Bytes.from_latin1" ? raw : btoa(raw));
   } catch (e) { return err(e.message); }
 }
+// IEEE 754 encodings for std.bytes, std.msgpack and std.protobuf. The
+// checks and messages match the Rust runtime: only finite values cross.
+function floatBytes(op, value, span) {
+  const ok = x => variant("Ok", [x], span);
+  const err = s => variant("Err", [s], span);
+  const wide = op.startsWith("Bytes.f64");
+  const size = wide ? 8 : 4;
+  const little = op.endsWith("_le");
+  try {
+    if (op.includes("_to_")) {
+      if (typeof value !== "number") return err("expected F64");
+      if (!Number.isFinite(value)) return err("non-finite float");
+      const view = new DataView(new ArrayBuffer(size));
+      if (wide) view.setFloat64(0, value, little);
+      else {
+        if (!Number.isFinite(Math.fround(value))) return err("float overflows F32");
+        view.setFloat32(0, value, little);
+      }
+      return ok(byteArray(new Uint8Array(view.buffer), span));
+    }
+    const bytes = checkedBytes(value);
+    if (bytes.length !== size) return err(wide ? "expected 8 bytes for F64" : "expected 4 bytes for F32");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, size);
+    const x = wide ? view.getFloat64(0, little) : view.getFloat32(0, little);
+    if (!Number.isFinite(x)) return err(wide ? "non-finite F64" : "non-finite F32");
+    return ok(x);
+  } catch (e) { return err(e.message); }
+}

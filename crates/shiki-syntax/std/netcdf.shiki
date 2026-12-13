@@ -1,0 +1,248 @@
+module std.netcdf
+
+import std.numpy as np
+import std.units as unitlib
+
+// NetCDF classic (CDF-1) and 64-bit offset (CDF-2) files (ADR 0100):
+// dimensions with one unlimited record dimension, global and variable
+// attributes and byte/char/short/int/float/double variables. Numbers are
+// returned as F64 in row-major order; char data as text. `decode`/`encode`
+// work on bytes; `read`/`write` go through the FileSystem effect and policy.
+
+pub enum NcType { NcByte, NcChar, NcShort, NcInt, NcFloat, NcDouble }
+
+pub struct Attribute {
+  pub name: String,
+  pub kind: NcType,
+  pub numbers: Array[F64],
+  pub text: String,
+}
+
+pub struct Dimension {
+  pub name: String,
+  pub length: Int,
+  pub unlimited: Bool,
+}
+
+pub struct Variable {
+  pub name: String,
+  pub dimensions: Array[String],
+  pub shape: Array[Int],
+  pub attributes: Array[Attribute],
+  pub kind: NcType,
+  pub values: Array[F64],
+  pub text: String,
+}
+
+pub struct Dataset {
+  pub version: Int,
+  pub dimensions: Array[Dimension],
+  pub attributes: Array[Attribute],
+  pub variables: Array[Variable],
+}
+
+fn type_name(t: NcType) -> String {
+  match t {
+    NcByte => "byte",
+    NcChar => "char",
+    NcShort => "short",
+    NcInt => "int",
+    NcFloat => "float",
+    NcDouble => "double",
+  }
+}
+
+fn type_of(name: String) -> Result[NcType, String] {
+  match name {
+    "byte" => Ok(NcByte),
+    "char" => Ok(NcChar),
+    "short" => Ok(NcShort),
+    "int" => Ok(NcInt),
+    "float" => Ok(NcFloat),
+    "double" => Ok(NcDouble),
+    _ => Err("unknown NetCDF type: " + name),
+  }
+}
+
+fn attribute_of(a: (String, String, Array[F64], String)) -> Result[Attribute, String] {
+  Ok(Attribute { name: a.0, kind: type_of(a.1)?, numbers: a.2, text: a.3 })
+}
+
+fn attribute_raw(a: Attribute) -> (String, String, Array[F64], String) {
+  (a.name, type_name(a.kind), a.numbers, a.text)
+}
+
+pub fn decode(data: Array[Int]) -> Result[Dataset, String] {
+  let (version, dims, globals, vars) = SciFormat.netcdf_decode(data)?
+  let dimensions = dims.iter().map(fn(d: (String, Int, Bool)) { Dimension { name: d.0, length: d.1, unlimited: d.2 } }).collect()
+  let mut attributes: Array[Attribute] = []
+  for a in globals { attributes = attributes.push(attribute_of(a)?) }
+  let mut variables: Array[Variable] = []
+  for v in vars {
+    let mut atts: Array[Attribute] = []
+    for a in v.3 { atts = atts.push(attribute_of(a)?) }
+    let names = v.1.iter().map(fn(i: Int) { dims[i].0 }).collect()
+    variables = variables.push(Variable {
+      name: v.0, dimensions: names, shape: v.2, attributes: atts,
+      kind: type_of(v.4)?, values: v.5, text: v.6,
+    })
+  }
+  Ok(Dataset { version: version, dimensions: dimensions, attributes: attributes, variables: variables })
+}
+
+pub fn encode(ds: Dataset) -> Result[Array[Int], String] {
+  let dims = ds.dimensions.iter().map(fn(d: Dimension) { (d.name, d.length, d.unlimited) }).collect()
+  let globals = ds.attributes.iter().map(attribute_raw).collect()
+  let mut vars: Array[(String, Array[Int], Array[(String, String, Array[F64], String)], String, Array[F64], String)] = []
+  for v in ds.variables {
+    let mut ids: Array[Int] = []
+    for name in v.dimensions {
+      let id = ds.dimensions.iter().position(fn(d: Dimension) { d.name == name }).ok_or("unknown dimension: " + name)?
+      ids = ids.push(id)
+    }
+    let atts = v.attributes.iter().map(attribute_raw).collect()
+    vars = vars.push((v.name, ids, atts, type_name(v.kind), v.values, v.text))
+  }
+  SciFormat.netcdf_encode(ds.version, dims, globals, vars)
+}
+
+pub async fn read(path: String) -> Result[Dataset, String] effects { Async, FileSystem } {
+  decode((await Fs.read_bytes(path))?)
+}
+
+pub async fn write(path: String, ds: Dataset) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_bytes(path, encode(ds)?)
+}
+
+// ----- builders
+
+pub fn dataset() -> Dataset {
+  Dataset { version: 1, dimensions: [], attributes: [], variables: [] }
+}
+
+pub fn text_attribute(name: String, text: String) -> Attribute {
+  Attribute { name: name, kind: NcChar, numbers: [], text: text }
+}
+
+pub fn number_attribute(name: String, kind: NcType, numbers: Array[F64]) -> Attribute {
+  Attribute { name: name, kind: kind, numbers: numbers, text: "" }
+}
+
+pub fn variable(name: String, kind: NcType, dimensions: Array[String], values: Array[F64]) -> Variable {
+  Variable { name: name, dimensions: dimensions, shape: [], attributes: [], kind: kind, values: values, text: "" }
+}
+
+pub fn text_variable(name: String, dimensions: Array[String], text: String) -> Variable {
+  Variable { name: name, dimensions: dimensions, shape: [], attributes: [], kind: NcChar, values: [], text: text }
+}
+
+impl Dataset {
+  pub fn with_dimension(self: Self, name: String, length: Int) -> Self {
+    Dataset { version: self.version, dimensions: self.dimensions.push(Dimension { name: name, length: length, unlimited: false }), attributes: self.attributes, variables: self.variables }
+  }
+
+  pub fn with_unlimited(self: Self, name: String) -> Self {
+    Dataset { version: self.version, dimensions: self.dimensions.push(Dimension { name: name, length: 0, unlimited: true }), attributes: self.attributes, variables: self.variables }
+  }
+
+  pub fn with_attribute(self: Self, a: Attribute) -> Self {
+    Dataset { version: self.version, dimensions: self.dimensions, attributes: self.attributes.push(a), variables: self.variables }
+  }
+
+  pub fn with_variable(self: Self, v: Variable) -> Self {
+    Dataset { version: self.version, dimensions: self.dimensions, attributes: self.attributes, variables: self.variables.push(v) }
+  }
+
+  // CDF-2 (64-bit offsets) instead of classic CDF-1.
+  pub fn with_version(self: Self, version: Int) -> Self {
+    Dataset { version: version, dimensions: self.dimensions, attributes: self.attributes, variables: self.variables }
+  }
+
+  pub fn variable(self: Self, name: String) -> Result[Variable, String] {
+    self.variables.iter().find(fn(v: Variable) { v.name == name }).ok_or("unknown NetCDF variable: " + name)
+  }
+
+  pub fn dimension(self: Self, name: String) -> Result[Dimension, String] {
+    self.dimensions.iter().find(fn(d: Dimension) { d.name == name }).ok_or("unknown NetCDF dimension: " + name)
+  }
+
+  pub fn attribute(self: Self, name: String) -> Option[Attribute] {
+    self.attributes.iter().find(fn(a: Attribute) { a.name == name })
+  }
+
+  pub fn variable_names(self: Self) -> Array[String] {
+    self.variables.iter().map(fn(v: Variable) { v.name }).collect()
+  }
+}
+
+impl Variable {
+  pub fn with_attribute(self: Self, a: Attribute) -> Self {
+    Variable { name: self.name, dimensions: self.dimensions, shape: self.shape, attributes: self.attributes.push(a), kind: self.kind, values: self.values, text: self.text }
+  }
+
+  pub fn with_units(self: Self, units: String) -> Self { self.with_attribute(text_attribute("units", units)) }
+
+  pub fn attribute(self: Self, name: String) -> Option[Attribute] {
+    self.attributes.iter().find(fn(a: Attribute) { a.name == name })
+  }
+
+  pub fn units(self: Self) -> Option[String] {
+    match self.attribute("units") {
+      Some(a) => if a.kind == NcChar { Some(a.text) } else { None },
+      None => None,
+    }
+  }
+
+  // Parsed `units` attribute; dimensionless when absent.
+  pub fn unit(self: Self) -> Result[unitlib.UnitInfo, String] {
+    unitlib.parse(self.units().unwrap_or(""))
+  }
+
+  fn number(self: Self, name: String) -> Option[F64] {
+    match self.attribute(name) {
+      Some(a) => a.numbers.first(),
+      None => None,
+    }
+  }
+
+  // CF packing: value * scale_factor + add_offset.
+  pub fn unpacked(self: Self) -> Array[F64] {
+    let scale = self.number("scale_factor").unwrap_or(1.0)
+    let offset = self.number("add_offset").unwrap_or(0.0)
+    if scale == 1.0 && offset == 0.0 { return self.values }
+    self.values.iter().map(fn(x: F64) { x * scale + offset }).collect()
+  }
+
+  // None where the value equals _FillValue or any missing_value, or is NaN.
+  pub fn masked(self: Self) -> Array[Option[F64]] {
+    let fill = self.number("_FillValue")
+    let missing = match self.attribute("missing_value") {
+      Some(a) => a.numbers,
+      None => [],
+    }
+    self.unpacked().iter().zip(self.values.iter()).map(fn(p: (F64, F64)) {
+      let raw = p.1
+      if raw != raw || Some(raw) == fill || missing.contains(raw) { None } else { Some(p.0) }
+    }).collect()
+  }
+
+  // Unpacked values converted to coherent SI units using the units attribute.
+  pub fn si_values(self: Self) -> Result[Array[F64], String] {
+    let u = self.unit()?
+    Ok(self.unpacked().iter().map(fn(x: F64) { u.to_si(x) }).collect())
+  }
+
+  pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] {
+    if index.len() != self.shape.len() { return Err("index rank mismatch") }
+    let mut pos = 0
+    for i in 0..<index.len() {
+      if index[i] < 0 || index[i] >= self.shape[i] { return Err("index out of bounds") }
+      pos = pos * self.shape[i] + index[i]
+    }
+    self.values.get(pos).ok_or("index out of bounds")
+  }
+
+  pub fn to_ndarray(self: Self) -> Result[np.NDArray, String] {
+    np.array(self.unpacked(), self.shape)
+  }
+}

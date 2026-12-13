@@ -540,6 +540,8 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 実行中のホストの情報（プラットフォーム、ホスト名、PID、作業・ホーム・一時ディレクトリ）、`files.root` の中に作る一時ファイルと一時ディレクトリ、SIGINT・SIGTERM・SIGHUP の待機と HTTP サーバーの段階的な停止は [ADR 0081](specification/0081-os-system-signals.md) に従う。いずれもポリシーで項目ごとに許可し、対応しない実行環境ではビルド時に拒否する。
 
+科学データとバイナリ形式（TIFF の多ページ読み込みと書き出し、Parquet、NetCDF classic・64 ビットオフセット、Zarr v2/v3、MessagePack、Protocol Buffers）、ファイルの単位文字列から静的な単位を持つ `Quantity` への変換、`std.geo` の EPSG 地図投影（UTM、Web メルカトル、横メルカトル、ランベルト正角円錐、アルベルス正積円錐）は [ADR 0100](specification/0100-scientific-and-binary-formats.md) に従う。新しい依存は加えず、パスを受け取る関数はすべて FileSystem 効果とファイル方針を通る。
+
 独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
 ### 9.1 レイヤー
@@ -565,11 +567,14 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP（`StatusCode` enum を含む、ADR 0093）、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
-| std.math, std.units, std.stats | 数値、単位、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
+| std.math, std.units, std.stats | 数値、単位（ファイルの単位文字列の解析と Quantity への変換、[ADR 0100](specification/0100-scientific-and-binary-formats.md)）、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法（[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.optimize, std.gp, std.signal, std.autodiff | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)）、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
 | std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |
+| std.tiff, std.parquet, std.netcdf, std.zarr | 多ページ TIFF、Parquet（std.data と std.columnar に接続）、NetCDF classic、Zarr v2/v3 の純粋な読み書き（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
+| std.msgpack, std.protobuf | MessagePack、Protocol Buffers のワイヤー形式と `.proto` スキーマ（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
+| std.geo | 緯度経度、Geohash、GeoJSON、WGS 84・GRS80 楕円体と EPSG 地図投影（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
 | std.proof | 論理、定理、証明 tactic、契約 |
 | std.test, std.log, std.trace | testing、property test、structured log、trace |
 | std.ai, std.mcp | LLM、embedding、tool calling、MCP |

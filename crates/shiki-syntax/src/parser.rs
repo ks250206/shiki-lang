@@ -2929,6 +2929,7 @@ impl<'a> Parser<'a> {
                         | "Ident"
                         | "Regex"
                         | "Safetensors"
+                        | "SciFormat"
                         | "Linear"
                         | "Cnn"
                         | "Eis"

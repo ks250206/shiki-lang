@@ -56,9 +56,17 @@ impl Checked<'_> {
     /// Only these closed, compiler-selected runtime features need Cargo.
     pub fn runtime_features(&self) -> Vec<&'static str> {
         // Only modules with external standalone dependencies need Cargo features.
-        self.runtime
+        // The pure-Rust format codecs only need flate2, which `compress` enables.
+        let mut features: Vec<&'static str> = self
+            .runtime
             .iter()
-            .copied()
+            .map(|&name| {
+                if name == "sciformat" {
+                    "compress"
+                } else {
+                    name
+                }
+            })
             .filter(|&name| {
                 !matches!(
                     name,
@@ -72,7 +80,10 @@ impl Checked<'_> {
                         | "webform"
                 )
             })
-            .collect()
+            .collect();
+        features.sort_unstable();
+        features.dedup();
+        features
     }
 
     fn require_portable(&self) -> Fallible<()> {
@@ -195,6 +206,16 @@ impl Checked<'_> {
                 )
                 .unwrap();
             }
+            if self.runtime.contains("sciformat") {
+                writeln!(
+                    out,
+                    "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}",
+                    include_str!("standard/tiff.rs"),
+                    include_str!("standard/parquet.rs"),
+                    include_str!("standard/netcdf.rs")
+                )
+                .unwrap();
+            }
             for name in &self.runtime {
                 if *name == "cnn" {
                     writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
@@ -211,6 +232,7 @@ impl Checked<'_> {
                     "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),
                     "safetensors" => include_str!("standard/safetensors.rs"),
+                    "sciformat" => include_str!("standard/sciformat.rs"),
                     "discrete" => include_str!("standard/discrete.rs"),
                     "eis" => include_str!("standard/eis.rs"),
                     "inference" => include_str!("standard/inference.rs"),

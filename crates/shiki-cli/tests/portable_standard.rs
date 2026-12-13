@@ -1361,3 +1361,58 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_scientific_formats_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.tiff
+import std.parquet as pq
+import std.netcdf as nc
+import std.zarr
+import std.msgpack as mp
+import std.protobuf as pb
+import std.geo
+import std.data as data
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let g = tiff.image(3, 1, 1, 16, tiff.Unsigned, [1.0, 2.0, 65535.0])?
+  let pages = tiff.decode(tiff.encode([g, g], tiff.Deflate, tiff.BigEndian)?)?
+  let df = data.frame([data.Ints(data.nullable("a", [Some(1), None, Some(3)]))])?
+  let t = pq.decode(pq.encode_frame(df, pq.WriteOptions { compression: pq.Gzip, dictionary: true, metadata: [] })?)?
+  let ds = nc.dataset().with_unlimited("t").with_variable(nc.variable("v", nc.NcShort, ["t"], [1.0, -2.0]))
+  let v = nc.decode(nc.encode(ds)?)?.variable("v")?.values
+  let z = zarr.read(zarr.write(zarr.store(), "", zarr.array_v3([3], [2], "int16", zarr.GzipCodec)?, [4.0, 5.0, 6.0])?, "")?.values
+  let m = mp.encode(mp.List([mp.Int(-33), mp.Str("式")]))?
+  let p = pb.encode_fields([pb.varint(1, 150), pb.sint(2, -3)])?
+  let xy = geo.project(geo.epsg(32654)?, geo.lat_lon(35.6812, 139.7671)?)?
+  println((pages.len(), pages[1].data, t.rows, v, z))
+  println((m, p, (xy.easting * 1000.0).round()))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "(2, [1, 2, 65535], 3, [1, -2], [4, 5, 6])\n([146, 208, 223, 163, 229, 188, 143], [8, 150, 1, 16, 5], 388433375)\nOk(())\n",
+            "{target}"
+        );
+    }
+}

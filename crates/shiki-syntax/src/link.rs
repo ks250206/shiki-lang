@@ -100,6 +100,13 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.order", include_str!("../std/order.shiki")),
     ("std.sys", include_str!("../std/sys.shiki")),
     ("std.ui", include_str!("../std/ui.shiki")),
+    ("std.units", include_str!("../std/units.shiki")),
+    ("std.netcdf", include_str!("../std/netcdf.shiki")),
+    ("std.tiff", include_str!("../std/tiff.shiki")),
+    ("std.parquet", include_str!("../std/parquet.shiki")),
+    ("std.zarr", include_str!("../std/zarr.shiki")),
+    ("std.msgpack", include_str!("../std/msgpack.shiki")),
+    ("std.protobuf", include_str!("../std/protobuf.shiki")),
 ];
 
 /// Provide the standard modules only when normal resolution found no

@@ -777,6 +777,12 @@ impl Lower<'_> {
                             self.bytes = true;
                             format!("byteMethod({}, {a}, {pos})", quote(name))
                         }
+                        "Bytes.f32_to_be" | "Bytes.f32_to_le" | "Bytes.f32_from_be"
+                        | "Bytes.f32_from_le" | "Bytes.f64_to_be" | "Bytes.f64_to_le"
+                        | "Bytes.f64_from_be" | "Bytes.f64_from_le" => {
+                            self.bytes = true;
+                            format!("floatBytes({}, {a}, {pos})", quote(name))
+                        }
                         "Deque.new"
                         | "BinaryHeap.new"
                         | "BinaryHeap.min"

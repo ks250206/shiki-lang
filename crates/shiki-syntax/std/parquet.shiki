@@ -1,0 +1,186 @@
+module std.parquet
+
+import std.data as data
+
+// Apache Parquet (ADR 0100) without Python: flat schemas of required or
+// optional BOOLEAN, INT32, INT64, FLOAT, DOUBLE and UTF-8 BYTE_ARRAY
+// columns, PLAIN and dictionary (PLAIN_DICTIONARY / RLE_DICTIONARY)
+// encodings, v1 and v2 data pages, several row groups, and uncompressed,
+// SNAPPY or GZIP pages. Columns map to std.data: Int, F64, String and Bool
+// series whose nulls come from definition levels. Writing produces one row
+// group with PLAIN or dictionary pages, uncompressed or GZIP.
+
+pub struct ColumnInfo {
+  pub name: String,
+  pub dtype: String,
+  pub physical: String,
+  pub logical: String,
+  pub nullable: Bool,
+}
+
+pub struct Table {
+  pub rows: Int,
+  pub schema: Array[ColumnInfo],
+  pub columns: Array[data.Column],
+  pub metadata: Array[(String, String)],
+  pub created_by: String,
+}
+
+pub enum ParquetCompression { Uncompressed, Gzip }
+
+pub struct WriteOptions {
+  pub compression: ParquetCompression,
+  pub dictionary: Bool,
+  pub metadata: Array[(String, String)],
+}
+
+pub fn default_options() -> WriteOptions {
+  WriteOptions { compression: Uncompressed, dictionary: true, metadata: [] }
+}
+
+fn optional[T](valid: Array[Bool], values: Array[T]) -> Array[Option[T]] {
+  let mut out: Array[Option[T]] = []
+  for i in 0..<values.len() {
+    out = out.push(if valid[i] { Some(values[i]) } else { None })
+  }
+  out
+}
+
+pub fn decode(bytes: Array[Int]) -> Result[Table, String] {
+  let (rows, raw, metadata, created_by) = SciFormat.parquet_decode(bytes)?
+  let mut schema: Array[ColumnInfo] = []
+  let mut columns: Array[data.Column] = []
+  for c in raw {
+    let (name, dtype, physical, logical, nullable, valid) = (c.0, c.1, c.2, c.3, c.4, c.5)
+    schema = schema.push(ColumnInfo { name: name, dtype: dtype, physical: physical, logical: logical, nullable: nullable })
+    let column = if dtype == "Int" {
+      data.Ints(data.Series { name: name, nullable: nullable, values: optional(valid, c.6) })
+    } else if dtype == "F64" {
+      data.Floats(data.Series { name: name, nullable: nullable, values: optional(valid, c.7) })
+    } else if dtype == "String" {
+      data.Strings(data.Series { name: name, nullable: nullable, values: optional(valid, c.8) })
+    } else {
+      data.Bools(data.Series { name: name, nullable: nullable, values: optional(valid, c.9) })
+    }
+    columns = columns.push(column)
+  }
+  Ok(Table { rows: rows, schema: schema, columns: columns, metadata: metadata, created_by: created_by })
+}
+
+fn split[T](values: Array[Option[T]], zero: T) -> (Array[Bool], Array[T]) {
+  let mut valid: Array[Bool] = []
+  let mut plain: Array[T] = []
+  for v in values {
+    match v {
+      Some(x) => {
+        valid = valid.push(true)
+        plain = plain.push(x)
+      }
+      None => {
+        valid = valid.push(false)
+        plain = plain.push(zero)
+      }
+    }
+  }
+  (valid, plain)
+}
+
+pub fn encode(t: Table, options: WriteOptions) -> Result[Array[Int], String] {
+  let mut raw: Array[(String, String, Bool, Array[Bool], Array[Int], Array[F64], Array[String], Array[Bool])] = []
+  for c in t.columns {
+    let entry = match c {
+      data.Ints(s) => {
+        let (valid, xs) = split(s.values, 0)
+        (s.name, "Int", s.nullable, valid, xs, [], [], [])
+      }
+      data.Floats(s) => {
+        let (valid, xs) = split(s.values, 0.0)
+        (s.name, "F64", s.nullable, valid, [], xs, [], [])
+      }
+      data.Strings(s) => {
+        let (valid, xs) = split(s.values, "")
+        (s.name, "String", s.nullable, valid, [], [], xs, [])
+      }
+      data.Bools(s) => {
+        let (valid, xs) = split(s.values, false)
+        (s.name, "Bool", s.nullable, valid, [], [], [], xs)
+      }
+    }
+    raw = raw.push(entry)
+  }
+  let codec = match options.compression {
+    Uncompressed => "none",
+    Gzip => "gzip",
+  }
+  let metadata = if options.metadata.is_empty() { t.metadata } else { options.metadata }
+  SciFormat.parquet_encode(raw, codec, options.dictionary, metadata)
+}
+
+// ----- std.data interop
+
+pub fn to_frame(t: Table) -> Result[data.DataFrame, String] {
+  data.frame(t.columns)
+}
+
+pub fn from_frame(df: data.DataFrame) -> Result[Table, String] {
+  let mut columns: Array[data.Column] = []
+  let mut schema: Array[ColumnInfo] = []
+  for f in df.schema {
+    columns = columns.push(data.column(df, f.name)?)
+    let (physical, logical) = if f.dtype == "Int" {
+      ("INT64", "")
+    } else if f.dtype == "F64" {
+      ("DOUBLE", "")
+    } else if f.dtype == "String" {
+      ("BYTE_ARRAY", "STRING")
+    } else {
+      ("BOOLEAN", "")
+    }
+    schema = schema.push(ColumnInfo { name: f.name, dtype: f.dtype, physical: physical, logical: logical, nullable: f.nullable })
+  }
+  Ok(Table { rows: df.rows, schema: schema, columns: columns, metadata: [], created_by: "" })
+}
+
+pub fn decode_frame(bytes: Array[Int]) -> Result[data.DataFrame, String] {
+  to_frame(decode(bytes)?)
+}
+
+pub fn encode_frame(df: data.DataFrame, options: WriteOptions) -> Result[Array[Int], String] {
+  encode(from_frame(df)?, options)
+}
+
+pub async fn read(path: String) -> Result[Table, String] effects { Async, FileSystem } {
+  decode((await Fs.read_bytes(path))?)
+}
+
+pub async fn read_frame(path: String) -> Result[data.DataFrame, String] effects { Async, FileSystem } {
+  decode_frame((await Fs.read_bytes(path))?)
+}
+
+pub async fn write(path: String, t: Table, options: WriteOptions) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_bytes(path, encode(t, options)?)
+}
+
+pub async fn write_frame(path: String, df: data.DataFrame, options: WriteOptions) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_bytes(path, encode_frame(df, options)?)
+}
+
+impl Table {
+  pub fn column(self: Self, name: String) -> Result[data.Column, String] {
+    for c in self.columns {
+      if c.name() == name { return Ok(c) }
+    }
+    Err("unknown Parquet column: " + name)
+  }
+
+  pub fn column_names(self: Self) -> Array[String] {
+    self.schema.iter().map(fn(c: ColumnInfo) { c.name }).collect()
+  }
+
+  pub fn metadata_value(self: Self, key: String) -> Option[String] {
+    match self.metadata.iter().find(fn(kv: (String, String)) { kv.0 == key }) {
+      Some(kv) => Some(kv.1),
+      None => None,
+    }
+  }
+}

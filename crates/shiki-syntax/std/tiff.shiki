@@ -1,0 +1,203 @@
+module std.tiff
+
+import std.numpy as np
+
+// Classic TIFF (ADR 0100). Reading: little- (II) and big-endian (MM) files,
+// IFD chains (multi-page stacks from microscopes and detectors), strips or
+// tiles, chunky or planar samples, no compression, Deflate, PackBits and LZW,
+// the horizontal predictor, 8/16/32/64-bit unsigned and signed integers and
+// 16/32/64-bit IEEE floats, grayscale, RGB and RGBA. Writing: one strip per
+// page with no compression, Deflate or PackBits. Samples are F64 in
+// row-major order with interleaved channels: (y * width + x) * samples + s.
+
+pub enum SampleFormat { Unsigned, Signed, Float }
+
+pub enum Compression { Uncompressed, Deflate, PackBits }
+
+pub enum ByteOrder { LittleEndian, BigEndian }
+
+pub struct Tag {
+  pub id: Int,
+  pub kind: Int,
+  pub numbers: Array[F64],
+  pub text: String,
+}
+
+pub struct Page {
+  pub width: Int,
+  pub height: Int,
+  pub samples: Int,
+  pub bits: Int,
+  pub format: SampleFormat,
+  pub photometric: Int,
+  pub compression: Int,
+  pub planar: Int,
+  pub tags: Array[Tag],
+  pub data: Array[F64],
+}
+
+// A stack of equally sized pages as one (depth, height, width, samples) volume.
+pub struct Volume {
+  pub depth: Int,
+  pub height: Int,
+  pub width: Int,
+  pub samples: Int,
+  pub data: Array[F64],
+}
+
+pub fn max_pages() -> Int { 4096 }
+
+fn format_of(name: String) -> SampleFormat {
+  if name == "int" { Signed } else if name == "float" { Float } else { Unsigned }
+}
+
+fn format_name(f: SampleFormat) -> String {
+  match f {
+    Unsigned => "uint",
+    Signed => "int",
+    Float => "float",
+  }
+}
+
+pub fn decode(data: Array[Int]) -> Result[Array[Page], String] {
+  decode_pages(data, max_pages())
+}
+
+// Read at most `limit` pages of the IFD chain.
+pub fn decode_pages(data: Array[Int], limit: Int) -> Result[Array[Page], String] {
+  let raw = SciFormat.tiff_decode(data, limit)?
+  Ok(raw.iter().map(fn(p: (Int, Int, Int, Int, String, Int, Int, Int, Array[(Int, Int, Array[F64], String)], Array[F64])) {
+    let tags = p.8.iter().map(fn(t: (Int, Int, Array[F64], String)) { Tag { id: t.0, kind: t.1, numbers: t.2, text: t.3 } }).collect()
+    Page {
+      width: p.0, height: p.1, samples: p.2, bits: p.3, format: format_of(p.4),
+      photometric: p.5, compression: p.6, planar: p.7, tags: tags, data: p.9,
+    }
+  }).collect())
+}
+
+// A page to encode; photometric and tags are derived on write.
+pub fn image(width: Int, height: Int, samples: Int, bits: Int, format: SampleFormat, data: Array[F64]) -> Result[Page, String] {
+  if width < 1 || height < 1 || samples < 1 || samples > 16 {
+    return Err("invalid TIFF image dimensions")
+  }
+  if data.len() != width * height * samples {
+    return Err("TIFF data length does not match width × height × samples")
+  }
+  let photometric = if samples >= 3 { 2 } else { 1 }
+  Ok(Page { width: width, height: height, samples: samples, bits: bits, format: format, photometric: photometric, compression: 1, planar: 1, tags: [], data: data })
+}
+
+pub fn encode(pages: Array[Page], compression: Compression, order: ByteOrder) -> Result[Array[Int], String] {
+  let method = match compression {
+    Uncompressed => "none",
+    Deflate => "deflate",
+    PackBits => "packbits",
+  }
+  let big = match order {
+    LittleEndian => false,
+    BigEndian => true,
+  }
+  let raw = pages.iter().map(fn(p: Page) {
+    (p.width, p.height, p.samples, p.bits, format_name(p.format), p.description().unwrap_or(""), p.data)
+  }).collect()
+  SciFormat.tiff_encode(raw, method, big)
+}
+
+pub async fn read(path: String) -> Result[Array[Page], String] effects { Async, FileSystem } {
+  decode((await Fs.read_bytes(path))?)
+}
+
+pub async fn write(path: String, pages: Array[Page], compression: Compression) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_bytes(path, encode(pages, compression, LittleEndian)?)
+}
+
+// Stack equally sized pages (z-stacks, time series, detector frames).
+pub fn volume(pages: Array[Page]) -> Result[Volume, String] {
+  let first = pages.first().ok_or("empty TIFF stack")?
+  let mut data: Array[F64] = []
+  for p in pages {
+    if p.width != first.width || p.height != first.height || p.samples != first.samples {
+      return Err("TIFF pages differ in size")
+    }
+    data = data.concat(p.data)
+  }
+  Ok(Volume { depth: pages.len(), height: first.height, width: first.width, samples: first.samples, data: data })
+}
+
+impl Page {
+  pub fn tag(self: Self, id: Int) -> Option[Tag] {
+    self.tags.iter().find(fn(t: Tag) { t.id == id })
+  }
+
+  // ImageDescription (270), e.g. ImageJ or OME-XML metadata.
+  pub fn description(self: Self) -> Option[String] {
+    match self.tag(270) {
+      Some(t) => Some(t.text),
+      None => None,
+    }
+  }
+
+  // "uint16", "int8", "float32", ...
+  pub fn dtype(self: Self) -> String {
+    format_name(self.format) + self.bits.to_string()
+  }
+
+  pub fn pixel(self: Self, x: Int, y: Int, sample: Int) -> Result[F64, String] {
+    if x < 0 || x >= self.width || y < 0 || y >= self.height || sample < 0 || sample >= self.samples {
+      return Err("pixel index out of bounds")
+    }
+    Ok(self.data[(y * self.width + x) * self.samples + sample])
+  }
+
+  // One channel in row-major order.
+  pub fn channel(self: Self, sample: Int) -> Result[Array[F64], String] {
+    if sample < 0 || sample >= self.samples { return Err("channel out of range") }
+    if self.samples == 1 { return Ok(self.data) }
+    let mut out: Array[F64] = []
+    let mut i = sample
+    while i < self.data.len() {
+      out = out.push(self.data[i])
+      i += self.samples
+    }
+    Ok(out)
+  }
+
+  // Shape [height, width] for one sample, else [height, width, samples].
+  pub fn shape(self: Self) -> Array[Int] {
+    if self.samples == 1 { [self.height, self.width] } else { [self.height, self.width, self.samples] }
+  }
+
+  pub fn to_ndarray(self: Self) -> Result[np.NDArray, String] {
+    np.array(self.data, self.shape())
+  }
+}
+
+impl Volume {
+  pub fn shape(self: Self) -> Array[Int] {
+    if self.samples == 1 { [self.depth, self.height, self.width] } else { [self.depth, self.height, self.width, self.samples] }
+  }
+
+  pub fn at(self: Self, z: Int, y: Int, x: Int, sample: Int) -> Result[F64, String] {
+    if z < 0 || z >= self.depth || y < 0 || y >= self.height || x < 0 || x >= self.width || sample < 0 || sample >= self.samples {
+      return Err("voxel index out of bounds")
+    }
+    Ok(self.data[((z * self.height + y) * self.width + x) * self.samples + sample])
+  }
+
+  // Maximum-intensity projection along z.
+  pub fn max_projection(self: Self) -> Array[F64] {
+    let n = self.height * self.width * self.samples
+    let mut out = self.data.take(n)
+    for z in 1..<self.depth {
+      for i in 0..<n {
+        let v = self.data[z * n + i]
+        if v > out[i] { out[i] = v }
+      }
+    }
+    out
+  }
+
+  pub fn to_ndarray(self: Self) -> Result[np.NDArray, String] {
+    np.array(self.data, self.shape())
+  }
+}

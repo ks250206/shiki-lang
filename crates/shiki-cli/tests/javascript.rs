@@ -1223,3 +1223,61 @@ pub async fn other() -> Result[String,String] effects { Async, Network } {
             .ends_with("helpers.shiki")
     );
 }
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn adr0100_pure_formats_and_projections_match_the_interpreter() {
+    // std.msgpack and std.protobuf rely on the IEEE 754 helpers of
+    // std.bytes; std.geo must terminate for huge eastings.
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"import std.msgpack as mp
+import std.protobuf as pb
+import std.geo
+import std.bytes
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let v = mp.Dict([(mp.Str("x"), mp.Float(1.5)), (mp.Str("y"), mp.Float32(-0.25)), (mp.Str("n"), mp.Int(-33)), (mp.Str("b"), mp.Bin([1, 2]))])
+  let packed = mp.encode(v)?
+  println(packed)
+  println(mp.decode(packed)? == v)
+  let s = pb.parse_proto("syntax = \"proto3\"; message R { int64 id = 1; double v = 2; float f = 3; repeated sint32 d = 4; }")?
+  let m = pb.VMessage("R", [("id", pb.VInt(150)), ("v", pb.VFloat(3.7)), ("f", pb.VFloat(0.5)), ("d", pb.VList([pb.VInt(-1), pb.VInt(2)]))])
+  let wire = pb.encode_message(s, m)?
+  println(wire)
+  println(pb.decode_message(s, "R", wire)? == m)
+  let xy = geo.project(geo.epsg(32654)?, geo.lat_lon(35.6812, 139.7671)?)?
+  println((xy.easting * 1000.0).round())
+  println(geo.unproject(geo.epsg(3857)?, geo.Projected { easting: 1e25, northing: 0.0 })?.lat)
+  println(bytes.f32_from_le([0, 0, 128, 127]))
+  println(bytes.f64_to_be(1.0))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }
+"#;
+    fs::write(dir.join("formats.shiki"), source).unwrap();
+    let run = |target| success(cli(dir, &["run", "formats.shiki", "--target", target]));
+    let expected = run("interpreter");
+    assert!(expected.ends_with("Ok(())\n"), "{expected}");
+    assert!(expected.contains("388433375\n"), "{expected}");
+    assert_eq!(run("js"), expected);
+}
+
+#[test]
+fn float_byte_helpers_lower_to_javascript() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("f.shiki"),
+        "import std.bytes\nfn main() effects { Console } { println(bytes.f64_to_le(1.5)) }\n",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "f.shiki", "--target", "js", "-o", "out.mjs"],
+    ));
+    let code = fs::read_to_string(dir.join("out.mjs")).unwrap();
+    assert!(code.contains("floatBytes(\"Bytes.f64_to_le\""));
+    assert!(code.contains("function floatBytes("));
+}
