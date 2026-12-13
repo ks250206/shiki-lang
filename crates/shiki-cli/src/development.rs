@@ -270,8 +270,9 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
     for (owner, f) in source_functions(p).filter(|(_, f)| !f.test) {
         let body = &src[f.name.span.start..f.body.span.start];
         let signature = format!(
-            "{}{}fn {}",
+            "{}{}{}fn {}",
             if f.name.public { "pub " } else { "" },
+            if f.ghost { "ghost " } else { "" },
             if f.asynchronous { "async " } else { "" },
             body.trim_end()
         );

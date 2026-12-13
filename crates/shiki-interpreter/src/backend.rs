@@ -233,7 +233,7 @@ impl Checked<'_> {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(_, f)| f.name.span.file == 0)
+                .filter(|(_, f)| f.name.span.file == 0 && !f.ghost)
                 .map(|(i, _)| i)
                 .collect(),
             unsupported: None,
@@ -420,6 +420,10 @@ impl Lower<'_> {
     }
 
     fn contract(&mut self, out: &mut String, e: &Expr, kind: &str) {
+        // A clause that calls a ghost fn is proven, never run (ADR 0074).
+        if self.checked.globals.ghost_clause(e) {
+            return;
+        }
         let expr = self.expr(e);
         writeln!(
             out,
@@ -537,6 +541,7 @@ impl Lower<'_> {
                 format!("let mut {}={rhs};", self.bind(name))
             }
             Statement::Discard(e) => format!("let _={};", self.expr(e)),
+            Statement::Assert(e) if self.checked.globals.ghost_clause(e) => String::new(),
             Statement::Assert(e) => format!(
                 "guard({},\"SHK-R003\",\"assertion failed\",{:?})?;",
                 self.expr(e),

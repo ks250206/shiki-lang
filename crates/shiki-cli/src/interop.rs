@@ -84,6 +84,7 @@ fn exports<'a>(program: &'a Program, checked: &'a Checked<'_>) -> Fallible<Vec<E
         if !f.name.public
             || f.name.span.file != 0
             || f.test
+            || f.ghost
             || f.name.text.ends_with("@try_from")
             || program.structs.iter().any(|s| s.name.span == f.name.span)
         {

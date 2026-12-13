@@ -12,55 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Visit every expression, including contract expressions nested in loops.
-/// The same traversal selects annotated bodies and discovers direct calls.
-fn any_expr(e: &Expr, predicate: &mut impl FnMut(&Expr) -> bool) -> bool {
-    use ExprKind::*;
-    if predicate(e) {
-        return true;
-    }
-    let mut visit = |child: &Expr| any_expr(child, predicate);
-    match &e.kind {
-        Block(stmts, tail) => {
-            stmts.iter().any(|s| match s {
-                Statement::Assert(value)
-                | Statement::Bind(_, _, value)
-                | Statement::Let { value, .. }
-                | Statement::Discard(value) => visit(value),
-                Statement::Assign(_, i, _, v) => i.as_deref().is_some_and(&mut visit) || visit(v),
-            }) || tail.as_deref().is_some_and(visit)
-        }
-        While(c, s, b) | For(_, c, s, b) => {
-            s.invariants.iter().any(&mut visit)
-                || s.decreases.as_ref().is_some_and(&mut visit)
-                || visit(c)
-                || visit(b)
-        }
-        If(c, y, n) => visit(c) || visit(y) || n.as_deref().is_some_and(visit),
-        Match(v, arms) => {
-            visit(v)
-                || arms
-                    .iter()
-                    .any(|a| visit(&a.body) || a.guard.as_ref().is_some_and(&mut visit))
-        }
-        Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| visit(v)),
-        Call(_, a) | Array(a) => a.iter().any(visit),
-        Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
-        Index(x, y) | Binary(_, x, y) => visit(x) || visit(y),
-        Closure(c) => visit(&c.body),
-        Quantifier(_, _, _, body) => visit(body),
-        Construct(_, x, _)
-        | Unary(_, x)
-        | Field(x, _)
-        | Try(x)
-        | Return(Some(x))
-        | Break(Some(x)) => visit(x),
-        Break(None) | Continue | Lit(_) | Var(_) | Return(None) => false,
-    }
-}
-
 fn annotated(e: &Expr) -> bool {
-    any_expr(e, &mut |e| match &e.kind {
+    e.any(&mut |e| match &e.kind {
         ExprKind::Block(stmts, _) => stmts.iter().any(|s| matches!(s, Statement::Assert(_))),
         ExprKind::While(_, s, _) | ExprKind::For(_, _, s, _) => {
             !s.invariants.is_empty() || s.decreases.is_some()
@@ -114,6 +67,74 @@ fn unsupported(error: vc::Unsupported) -> Value {
     let span = error.span;
     json!({"status":"unknown","reason":error.reason,
         "span":{"file":span.file,"startByte":span.start,"endByte":span.end}})
+}
+
+/// S-expressions of a `get-value` response, rendered canonically so that
+/// a term matches whatever spacing and line breaks Z3 prints.
+enum Sexp {
+    Atom(String),
+    List(Vec<Sexp>),
+}
+
+impl Sexp {
+    fn parse(text: &str) -> Vec<Sexp> {
+        let mut stack = vec![vec![]];
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '(' => stack.push(vec![]),
+                ')' if stack.len() > 1 => {
+                    let list = stack.pop().unwrap();
+                    stack.last_mut().unwrap().push(Sexp::List(list));
+                }
+                c if c.is_whitespace() || c == ')' => {}
+                c => {
+                    let mut atom = String::from(c);
+                    let quote = match c {
+                        '"' | '|' => Some(c),
+                        _ => None,
+                    };
+                    while let Some(&next) = chars.peek() {
+                        let done = match quote {
+                            Some(q) => atom.len() > 1 && atom.ends_with(q),
+                            None => next.is_whitespace() || next == '(' || next == ')',
+                        };
+                        if done {
+                            break;
+                        }
+                        atom.push(next);
+                        chars.next();
+                    }
+                    stack.last_mut().unwrap().push(Sexp::Atom(atom));
+                }
+            }
+        }
+        stack.swap_remove(0)
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Sexp::Atom(atom) => atom.clone(),
+            Sexp::List(items) => {
+                let items = items.iter().map(Sexp::render).collect::<Vec<_>>();
+                format!("({})", items.join(" "))
+            }
+        }
+    }
+}
+
+/// The value of `term` in a `get-value` response, if Z3 reported one.
+fn model_value(response: &str, term: &str) -> Option<String> {
+    let wanted = Sexp::parse(term).first()?.render();
+    let Some(Sexp::List(pairs)) = Sexp::parse(response).into_iter().next() else {
+        return None;
+    };
+    pairs.iter().find_map(|pair| match pair {
+        Sexp::List(items) if items.len() == 2 && items[0].render() == wanted => {
+            Some(items[1].render())
+        }
+        _ => None,
+    })
 }
 
 fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
@@ -170,6 +191,7 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
                 .iter()
                 .filter_map(|i| i.split_once('=').map(|(_, v)| v.to_string()))
                 .chain((0..q.obligations.len()).map(|i| format!("bad{i}")))
+                .chain(q.calls.iter().map(|(_, _, term)| term.clone()))
                 .collect::<Vec<_>>()
                 .join(" ");
             let Some(values) = run(&format!("{}(get-value ({}))\n", q.smt, names))? else {
@@ -180,9 +202,21 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
             }
             let failures=q.obligations.iter().enumerate().filter(|(i,_)|values.contains(&format!("(bad{i} true)")))
                 .map(|(_, (kind,span))|json!({"kind":kind,"file":span.file,"startByte":span.start})).collect::<Vec<_>>();
-            Ok(
-                json!({"status":"disproven","violations":failures,"counterexample":{"parameters":q.inputs,"constructors":q.constructors,"model":values[4..].trim()}}),
-            )
+            let model = values[4..].trim();
+            let mut counterexample =
+                json!({"parameters":q.inputs,"constructors":q.constructors,"model":model});
+            if !q.calls.is_empty() {
+                // Ghost calls with their values in this model (ADR 0074).
+                counterexample["calls"] = q
+                    .calls
+                    .iter()
+                    .map(|(name, span, term)| {
+                        json!({"function":name,"file":span.file,"startByte":span.start,
+                            "term":term,"value":model_value(model, term)})
+                    })
+                    .collect();
+            }
+            Ok(json!({"status":"disproven","violations":failures,"counterexample":counterexample}))
         }
         "unknown" => Ok(json!({"status":"unknown","reason":"solver returned unknown"})),
         _ => Ok(json!({"status":"unknown","reason":"invalid solver response"})),
@@ -258,7 +292,9 @@ pub fn function(
 }
 
 fn selected(f: &shiki_syntax::Function, strict: bool) -> bool {
+    // A ghost fn is defined in SMT only after its own proof (ADR 0074).
     strict
+        || f.ghost
         || !f.requires.is_empty()
         || !f.ensures.is_empty()
         || f.decreases.is_some()

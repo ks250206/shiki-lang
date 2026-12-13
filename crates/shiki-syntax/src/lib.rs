@@ -314,6 +314,8 @@ pub struct Enum {
 pub struct Function {
     pub name: Name,
     pub test: bool,
+    /// A specification-only function: verified and erased (ADR 0074).
+    pub ghost: bool,
     pub asynchronous: bool,
     /// A host-authorized C declaration has no Shiki implementation.
     pub extern_c: bool,
@@ -350,6 +352,59 @@ pub struct LoopSpec {
 pub struct Expr {
     pub span: Span,
     pub kind: ExprKind,
+}
+
+impl Expr {
+    /// Visit every expression, including contract expressions nested in
+    /// loops, until the predicate holds. The verifier selects annotated
+    /// bodies and discovers calls with it; the checker finds ghost calls.
+    pub fn any(&self, predicate: &mut impl FnMut(&Expr) -> bool) -> bool {
+        let e = self;
+        use ExprKind::*;
+        if predicate(e) {
+            return true;
+        }
+        let mut visit = |child: &Expr| child.any(predicate);
+        match &e.kind {
+            Block(stmts, tail) => {
+                stmts.iter().any(|s| match s {
+                    Statement::Assert(value)
+                    | Statement::Bind(_, _, value)
+                    | Statement::Let { value, .. }
+                    | Statement::Discard(value) => visit(value),
+                    Statement::Assign(_, i, _, v) => {
+                        i.as_deref().is_some_and(&mut visit) || visit(v)
+                    }
+                }) || tail.as_deref().is_some_and(visit)
+            }
+            While(c, s, b) | For(_, c, s, b) => {
+                s.invariants.iter().any(&mut visit)
+                    || s.decreases.as_ref().is_some_and(&mut visit)
+                    || visit(c)
+                    || visit(b)
+            }
+            If(c, y, n) => visit(c) || visit(y) || n.as_deref().is_some_and(visit),
+            Match(v, arms) => {
+                visit(v)
+                    || arms
+                        .iter()
+                        .any(|a| visit(&a.body) || a.guard.as_ref().is_some_and(&mut visit))
+            }
+            Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| visit(v)),
+            Call(_, a) | Array(a) => a.iter().any(visit),
+            Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
+            Index(x, y) | Binary(_, x, y) => visit(x) || visit(y),
+            Closure(c) => visit(&c.body),
+            Quantifier(_, _, _, body) => visit(body),
+            Construct(_, x, _)
+            | Unary(_, x)
+            | Field(x, _)
+            | Try(x)
+            | Return(Some(x))
+            | Break(Some(x)) => visit(x),
+            Break(None) | Continue | Lit(_) | Var(_) | Return(None) => false,
+        }
+    }
 }
 
 /// Named calls and constructors erase their type arguments after checking.

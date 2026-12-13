@@ -809,3 +809,163 @@ fn quantifiers_for_loops_early_return_and_break_are_verified() {
         String::from_utf8_lossy(&out.stdout).contains("quantifiers are unsupported in proof terms")
     );
 }
+
+const GHOST: &str = include_str!("../../../examples/ghost-functions.shiki");
+const SUM_TO: &str =
+    "ghost fn sum_to(n:Int)->Int\nrequires n>=0\ndecreases n\n{if n==0 {0} else {sum_to(n-1)+n}}\n";
+const SUM: &str = "ghost fn sum(a:Array[Int],n:Int)->Int\nrequires 0<=n && n<=a.len()\ndecreases n\n{if n==0 {0} else {sum(a,n-1)+a[n-1]}}\n";
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn ghost_functions_prove_recursive_specifications_and_calls_in_quantifiers() {
+    let out = run(GHOST, &["prove"], false);
+    assert!(out.status.success(), "{}", result(&out));
+    for row in result(&out)["functions"].as_array().unwrap() {
+        assert!(
+            matches!(row["status"].as_str(), Some("proven" | "typed")),
+            "{row}"
+        );
+    }
+    for src in [
+        // Monotonicity by induction: a recursive lemma whose postcondition
+        // calls a ghost fn on the bound variable.
+        format!(
+            "{SUM_TO}fn mono(n:Int)\nrequires n>=0\ndecreases n\nensures forall k: Int :: 0 <= k && k <= n ==> sum_to(k) <= sum_to(n)\n{{if n>0 {{mono(n-1)}}}}"
+        ),
+        // A non-recursive runtime function is inlined inside a quantifier.
+        "fn double(x:Int)->Int {x*2}\nfn f(n:Int)->Bool\nensures forall k: Int :: 0<=k && k<n ==> double(k)==k+k\n{true}".into(),
+        // Ghost results, Unit lemmas, constants and algebraic parameters.
+        format!(
+            "ghost fn limit()->Int {{100}}\n{SUM_TO}ghost fn grows(n:Int)\nrequires n>=0\ndecreases n\nensures forall k: Int :: 0<=k && k<=n ==> sum_to(k)<=sum_to(n)\n{{if n>0 {{grows(n-1)}}}}\nghost fn value(x:Option[Int])->Int {{match x {{Some(v)=>v, None=>0}}}}\nfn pick(x:Option[Int])->Int\nensures result==value(x) && value(None)<limit()\n{{match x {{Some(v)=>v, None=>0}}}}"
+        ),
+    ] {
+        let out = run(&src, &["prove"], false);
+        assert!(out.status.success(), "{src}: {}", result(&out));
+    }
+    // A wrong specification reports the violated obligation and the values
+    // of the ghost calls in the counterexample.
+    let wrong = format!(
+        "{SUM}fn wrong(a:Array[Int])->Int\nrequires a.len()<=3\nensures result==sum(a,a.len())\n{{if a.len()==0 {{0}} else {{a[0]}}}}"
+    );
+    let out = run(&wrong, &["prove"], false);
+    assert!(!out.status.success());
+    let report = result(&out);
+    let row = &report["functions"][1];
+    assert_eq!(row["status"], "disproven", "{row}");
+    assert_eq!(row["violations"][0]["kind"], "postcondition", "{row}");
+    let call = &row["counterexample"]["calls"][0];
+    assert_eq!(call["function"], "sum", "{row}");
+    assert_eq!(call["startByte"], wrong.find("sum(a,a.len())").unwrap());
+    assert!(call["value"].is_string(), "{row}");
+    for (src, kind) in [
+        (
+            format!("{SUM_TO}fn f(n:Int)->Int\nensures result==sum_to(n)\n{{0}}"),
+            "callee precondition",
+        ),
+        (
+            // Every value of k reaching the call must satisfy n >= 0.
+            format!(
+                "{SUM_TO}fn f(n:Int)->Bool\nrequires n>=0\nensures forall k: Int :: k<=n ==> sum_to(k)<=sum_to(n)\n{{true}}"
+            ),
+            "callee precondition",
+        ),
+        (
+            format!(
+                "{SUM_TO}fn f(n:Int)->Int\nrequires 0<=n && n<=10\nensures forall k: Int :: 0<=k && k<=n ==> sum_to(k)<=50\n{{0}}"
+            ),
+            "postcondition",
+        ),
+        (
+            format!(
+                "{SUM}fn total(a:Array[Int])->Int\nrequires a.len()<=1000\nensures result==sum(a,a.len())\n{{let mut s=0\nfor (i,x) in a.iter().enumerate()\ninvariant s==sum(a,i)\n{{s+=x}}\ns}}"
+            ),
+            "overflow",
+        ),
+    ] {
+        let out = run(&src, &["prove"], false);
+        assert!(!out.status.success());
+        let report = result(&out);
+        let row = report["functions"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["status"], "disproven", "{src} {row}");
+        assert_eq!(row["violations"][0]["kind"], kind, "{src} {row}");
+        assert!(row["counterexample"]["model"].is_string());
+    }
+    // A measure that does not decrease is refuted. A caller is never proven
+    // from the inconsistent definition of a non-terminating ghost fn.
+    let src = "ghost fn bad(n:Int)->Int\nrequires n>=0\ndecreases n\n{bad(n)+1}\nfn f(n:Int)->Int\nrequires n>=0\nensures result==bad(n)\n{0}";
+    let out = run(src, &["prove"], false);
+    assert!(!out.status.success());
+    let report = result(&out);
+    let rows = &report["functions"];
+    assert_eq!(rows[0]["status"], "disproven", "{report}");
+    assert_eq!(rows[0]["violations"][0]["kind"], "recursive decreases");
+    assert_eq!(rows[1]["status"], "unknown", "{report}");
+    assert_eq!(rows[1]["dependency"], "bad");
+    // A false postcondition is never used as an axiom by a proof.
+    let src = "ghost fn big(n:Int)->Int\nensures result>100\n{n}\nfn f(n:Int)->Bool\nensures big(n)>100\n{true}";
+    let report = result(&run(src, &["prove"], false));
+    assert_eq!(report["functions"][0]["status"], "disproven", "{report}");
+    assert_eq!(report["functions"][1]["status"], "unknown", "{report}");
+    // Each ghost fn proves its mutual induction against the other.
+    let broken = GHOST.replace(
+        "ensures result == (n % 2 == 1)",
+        "ensures result == (n % 2 == 0)",
+    );
+    let report = result(&run(&broken, &["prove"], false));
+    let odd = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "odd")
+        .unwrap();
+    assert_eq!(odd["status"], "disproven", "{report}");
+}
+
+#[test]
+fn ghost_function_diagnostics_need_no_solver() {
+    for (src, code) in [
+        ("ghost fn f(x:Int)->Int effects { Console } {x}", "SHK-E001"),
+        (
+            "ghost fn f(n:Int)->Int {if n==0 {0} else {f(n-1)}}",
+            "SHK-T005",
+        ),
+        (
+            &format!("{SUM_TO}fn main() {{ let x = sum_to(3) }}"),
+            "SHK-T005",
+        ),
+        (
+            "fn g(n:Int)->Int {n}\nghost fn f(n:Int)->Int {g(n)}",
+            "SHK-T005",
+        ),
+        ("ghost async fn f() effects { Async } {}", "SHK-P001"),
+    ] {
+        let out = run(src, &["check"], true);
+        assert!(!out.status.success(), "{src}");
+        let error = serde_json::from_slice::<Value>(&out.stderr)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(error["code"], code, "{src} {error}");
+    }
+    for (src, reason) in [
+        (
+            "fn r(n:Int)->Int\nrequires n>=0\ndecreases n\nensures result>=0\n{if n==0 {0} else {r(n-1)}}\nfn f(n:Int)->Bool\nensures forall k: Int :: 0<=k ==> r(k)>=0\n{true}",
+            "use a ghost fn",
+        ),
+        (
+            "ghost fn f(n:Int)->Int\nrequires n>=0 && (n==0 || f(n-1)>=0)\ndecreases n\n{if n==0 {0} else {f(n-1)+1}}",
+            "own recursive component",
+        ),
+    ] {
+        let out = run(src, &["prove"], true);
+        assert!(!out.status.success());
+        let report = result(&out);
+        let row = report["functions"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["status"], "unknown", "{report}");
+        assert!(row["reason"].as_str().unwrap().contains(reason), "{report}");
+    }
+    let out = run(GHOST, &["prove", "--proof-terms"], true);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("ghost functions are unsupported in proof terms")
+    );
+}

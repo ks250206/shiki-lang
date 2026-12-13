@@ -346,14 +346,21 @@ fn declarations(
                 p.nl();
             }
             let public = p.eat("pub");
-            let asynchronous = p.eat("async");
-            let generator = !asynchronous && p.eat("generator");
+            // `ghost` is reserved in Edition 2026, so no existing source can
+            // start a declaration with it (ADR 0074).
+            let ghost = p.eat("ghost");
+            if ghost && (test || !p.at("fn")) {
+                return p.error("ghost must be followed by fn and cannot be a test");
+            }
+            let asynchronous = !ghost && p.eat("async");
+            let generator = !ghost && !asynchronous && p.eat("generator");
             if asynchronous || generator || p.at("fn") {
                 p.expect("fn")?;
                 p.in_generator = generator;
                 let parsed = p.function(test, public);
                 p.in_generator = false;
                 let mut f = parsed?;
+                f.ghost = ghost;
                 f.asynchronous = asynchronous;
                 f.generator = generator;
                 if asynchronous && !f.effects.labels.contains("Async") {
@@ -755,6 +762,7 @@ impl<'a> Parser<'a> {
         matches!(
             self.text(),
             "@" | "pub"
+                | "ghost"
                 | "async"
                 | "theorem"
                 | "axiom"
@@ -1495,6 +1503,7 @@ impl<'a> Parser<'a> {
         Ok(Function {
             name,
             test,
+            ghost: false,
             asynchronous: false,
             extern_c: false,
             generator: false,
@@ -2388,6 +2397,7 @@ fn checked_record(
             Some(Box::new(err)),
         )),
         test: false,
+        ghost: false,
         asynchronous: false,
         extern_c: false,
         generator: false,
@@ -2429,6 +2439,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         result: Some(result),
         body,
         test: false,
+        ghost: false,
         effects: EffectRow::default(),
         asynchronous: false,
         extern_c: false,
@@ -2520,6 +2531,7 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
     Ok(Function {
         name: decl.name,
         test: false,
+        ghost: false,
         asynchronous: true,
         extern_c: true,
         generator: false,

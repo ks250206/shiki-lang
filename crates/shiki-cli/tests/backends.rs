@@ -74,6 +74,7 @@ fn differential_execution() {
     cases.push(root.join("examples/plot/main.shiki"));
     cases.push(root.join("examples/kernel.shiki"));
     cases.push(root.join("examples/equality.shiki"));
+    cases.push(root.join("examples/ghost-functions.shiki"));
     cases.push(fixture.clone());
     for path in &cases {
         let file = path.to_str().unwrap();

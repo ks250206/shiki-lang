@@ -1,4 +1,5 @@
 pub(crate) mod effects;
+mod ghost;
 mod shared;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
@@ -18,6 +19,12 @@ pub struct Checked<'a> {
 }
 
 impl Checked<'_> {
+    /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
+    /// calls a ghost fn. Execution and code generation skip it (ADR 0074).
+    pub fn ghost_clause(&self, clause: &Expr) -> bool {
+        self.globals.ghost_clause(clause)
+    }
+
     /// Find the tightest typed expression or resolved reference at a UTF-8 byte position.
     pub fn symbol_at(
         &self,
@@ -260,6 +267,8 @@ fn infer_program<'a>(
                 contract: true,
                 asserting: false,
                 record_invariant: f.name.text.ends_with("@try_from"),
+                ghost: f.ghost,
+                measure: false,
                 in_loop: LoopTarget::Outside,
                 moved: HashSet::new(),
                 repeat_base: 0,
@@ -267,6 +276,20 @@ fn infer_program<'a>(
                 inf: Inference::default(),
                 types: BTreeMap::new(),
             };
+            if f.ghost && !f.effects.is_empty() {
+                return Err(Diagnostic::new(
+                    "SHK-E001",
+                    f.name.span,
+                    "ghost functions must be pure",
+                ));
+            }
+            if f.ghost && matches!(f.name.text.as_str(), "main" | "@::main") {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    f.name.span,
+                    "main cannot be a ghost function",
+                ));
+            }
             for ((name, _), ty) in f.params.iter().zip(&sig.params) {
                 checker.bind(name, ty.clone(), false);
             }
@@ -274,7 +297,9 @@ fn infer_program<'a>(
                 checker.expect(pre, &Ty::Bool)?;
             }
             if let Some(m) = &f.decreases {
+                checker.measure = !f.ghost;
                 checker.expect(m, &Ty::Int)?;
+                checker.measure = false;
             }
             checker.locals.push(HashMap::new());
             checker
@@ -286,7 +311,8 @@ fn infer_program<'a>(
                 checker.expect(post, &Ty::Bool)?;
             }
             checker.locals.pop();
-            checker.contract = f.name.text.ends_with("@try_from");
+            // A ghost body is a specification expression (ADR 0074).
+            checker.contract = f.ghost || f.name.text.ends_with("@try_from");
             if f.extern_c {
                 check_c_import(sig)?;
             } else if f.generator {
@@ -474,6 +500,8 @@ fn infer_program<'a>(
     if let Some(d) = recover.and_then(Vec::pop) {
         return Err(d);
     }
+    ghost::recursion(program, &definitions)?;
+    globals.ghost_clauses = ghost::clauses(program, &definitions);
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.identities = identities;
@@ -530,6 +558,10 @@ struct Checker<'a> {
     // assertions, never in record invariants, which validate at run time.
     asserting: bool,
     record_invariant: bool,
+    // Inside a ghost fn: its contracts, measure and body (ADR 0074).
+    ghost: bool,
+    // A runtime measure, evaluated to enforce termination.
+    measure: bool,
     in_loop: LoopTarget,
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
@@ -789,7 +821,9 @@ impl Checker<'_> {
             self.expect(inv, &Ty::Bool)?;
         }
         if let Some(m) = &spec.decreases {
+            let measure = std::mem::replace(&mut self.measure, true);
             self.expect(m, &Ty::Int)?;
+            self.measure = measure;
         }
         self.contract = before;
         Ok(())
@@ -1568,6 +1602,7 @@ impl Checker<'_> {
             });
         }
         let ty = if let Some(sig) = sig {
+            self.ghost_reference(name, sig.function, false)?;
             self.definitions.insert(name.span, sig.function.name.span);
             self.instantiate_call(name, sig)?
         } else {
@@ -1622,6 +1657,7 @@ impl Checker<'_> {
                     .get(record)
                     .and_then(|m| m.get(&name.text))
                 {
+                    self.ghost_reference(name, sig.function, false)?;
                     if !sig.exported && !self.globals.owns(record, name.span) {
                         return Err(Diagnostic::new(
                             "SHK-N004",
@@ -2122,6 +2158,7 @@ impl Checker<'_> {
                             "async and effect-polymorphic functions require direct calls",
                         ));
                     }
+                    self.ghost_reference(n, sig.function, true)?;
                     self.definitions.insert(n.span, sig.function.name.span);
                     sig.instantiate(&mut self.inf, n.span, &[])
                 }
@@ -2350,6 +2387,13 @@ impl Checker<'_> {
                 Ty::Never
             }
             For(pattern, items, spec, body) => {
+                if self.ghost {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        span,
+                        "ghost functions cannot contain loops; use recursion with decreases",
+                    ));
+                }
                 let source = self.expr(items)?;
                 let element = match &source {
                     Ty::Array(t)
@@ -2378,6 +2422,13 @@ impl Checker<'_> {
                 }
             }
             While(cond, spec, body) => {
+                if self.ghost {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        span,
+                        "ghost functions cannot contain loops; use recursion with decreases",
+                    ));
+                }
                 let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 self.loop_spec(spec)?;

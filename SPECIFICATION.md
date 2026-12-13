@@ -77,7 +77,7 @@ declaration   = { attribute }, [ "pub" ],
                 ( fn_decl | struct_decl | enum_decl | type_decl
                 | trait_decl | impl_decl | const_decl | theorem_decl ) ;
 attribute     = "@", ident, [ "(", args, ")" ] ;
-fn_decl       = [ "async" ], "fn", ident, [ generics ],
+fn_decl       = [ "async" | "ghost" ], "fn", ident, [ generics ],
                 "(", [ params ], ")", [ "->", type ],
                 [ effect_clause ], { contract }, ( block | sep ) ;
 generics      = "[", generic, { ",", generic }, "]" ;
@@ -158,6 +158,8 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 | 1 | = += -= 等 | 文のみ |
 
 `forall x: T :: e` と `exists x: T :: e`（`T` は `Int` か `Bool`）は契約、ループ不変条件、`assert` の中だけで使える検証用の式で、本体は右へできるだけ長く取る。`forall` と `exists` は予約語ではなく、この形の場合だけ量化子になる。実行時には評価せず真とする（[ADR 0073](specification/0073-quantifiers-and-loops.md)）。
+
+`ghost fn` は検証だけに使う純粋な関数で、契約、ループ不変条件、`assert`、量化子の本体、他の `ghost fn` から呼べる。再帰するなら `decreases` が要り、ループと作用は書けない。どのバックエンドも生成せず、`ghost fn` を呼ぶ節は実行時に評価しない（[ADR 0074](specification/0074-ghost-functions.md)）。
 
 `x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
@@ -378,7 +380,7 @@ v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各�
 | decreases t | well-founded measure による停止性 |
 | modifies r | 変更できる外部状態の範囲（frame condition） |
 | old(e) | 関数開始時点の e。可変状態の論理スナップショット |
-| ghost | 証明専用、実行結果に影響できない |
+| ghost | 証明専用、実行結果に影響できない（`ghost fn`、ADR 0074） |
 | theorem / lemma | 命題と証明 |
 | forall / exists | 量化式 |
 | by | 明示証明ブロック |

@@ -70,7 +70,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.name.span.file == 0)
+        // Ghost fns are never executed (ADR 0074).
+        .filter(|(_, f)| f.name.span.file == 0 && !f.ghost)
     {
         let id = format!("f{i}");
         lower.function(f, &id)?;
@@ -256,7 +257,8 @@ impl Lower<'_> {
     }
 
     fn guards(&mut self, expressions: &[Expr], kind: &str) -> Fallible<()> {
-        for e in expressions {
+        // A clause that calls a ghost fn is proven, never run (ADR 0074).
+        for e in expressions.iter().filter(|e| !self.checked.ghost_clause(e)) {
             let value = self.expr(e)?;
             self.module.line(
                 e.span,
@@ -331,6 +333,7 @@ impl Lower<'_> {
                 }
                 self.module.line(n.span, format!("{id} = {rhs};"));
             }
+            Statement::Assert(e) if self.checked.ghost_clause(e) => {}
             Statement::Assert(e) => {
                 let value = self.expr(e)?;
                 self.module.line(

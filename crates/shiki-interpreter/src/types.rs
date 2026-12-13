@@ -381,6 +381,14 @@ impl ModuleLayout {
     }
 }
 
+impl Globals<'_> {
+    /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
+    /// calls a ghost fn. Execution and code generation skip it (ADR 0074).
+    pub fn ghost_clause(&self, clause: &Expr) -> bool {
+        !self.ghost_clauses.is_empty() && self.ghost_clauses.contains(&clause.span)
+    }
+}
+
 #[derive(Default)]
 pub struct Globals<'a> {
     pub affine: HashSet<String>,
@@ -394,6 +402,8 @@ pub struct Globals<'a> {
     pub codecs: HashMap<Span, crate::codec::Shape>,
     // Keep the typed identity even when a traversal yields no elements.
     pub identities: HashMap<Span, Literal>,
+    /// Runtime clauses that call a ghost fn (ADR 0074).
+    pub(crate) ghost_clauses: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
     pub enums: HashMap<String, Vec<String>>,
