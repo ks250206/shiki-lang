@@ -45,9 +45,9 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
   let before = dsp.welch_psd(input.to_mono()?.samples, rate, opts)?
   let after = dsp.welch_psd(filtered.to_mono()?.samples, rate, opts)?
   let panel = plot.auto_panel("周波数", "PSD", [
-    plot.line("入力", ("Hz", before.frequencies), ("dB", decibels(before.power))),
-    plot.line("1 kHz 低域通過", ("Hz", after.frequencies), ("dB", decibels(after.power))),
-  ], false, false)?
+      plot.line("入力", ("Hz", before.frequencies), ("dB", decibels(before.power))),
+      plot.line("1 kHz 低域通過", ("Hz", after.frequencies), ("dB", decibels(after.power))),
+    ], false, false)?
   (await fs.replace_text("spectrum.svg", plot.svg("Welch PSD", [panel])?))?
   println("RMS " + input.rms().to_fixed(3).unwrap_or("?") + " → " + filtered.rms().to_fixed(3).unwrap_or("?"))
   Ok(())
