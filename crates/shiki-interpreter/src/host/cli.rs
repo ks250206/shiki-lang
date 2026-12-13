@@ -240,6 +240,30 @@ pub(super) struct Input {
     pub enabled: bool,
     offset: Mutex<usize>,
     reader: Mutex<Option<Reader>>,
+    // Bytes of a line that `Io` reads on `Stdin` left unconsumed. Both
+    // `Cli.read_line` and `Stdin` read these first (ADR 0082).
+    pending: Mutex<Vec<u8>>,
+}
+
+// The shared stdin position as a buffered source of whole lines.
+struct Stdin<'a> {
+    policy: &'a Policy,
+    control: &'a Control,
+    pending: std::sync::MutexGuard<'a, Vec<u8>>,
+}
+
+impl super::io::Fill for Stdin<'_> {
+    fn fill(&mut self) -> Result<&[u8]> {
+        if self.pending.is_empty()
+            && let Some(line) = self.policy.stdin_line(self.control, "Io.stdin")?
+        {
+            self.pending.extend_from_slice(line.as_bytes());
+        }
+        Ok(&self.pending)
+    }
+    fn consume(&mut self, n: usize) {
+        self.pending.drain(..n);
+    }
 }
 
 impl Control {
@@ -312,32 +336,66 @@ impl Policy {
         }
     }
 
+    /// The next raw line of standard input, including its LF.
+    fn stdin_line(&self, control: &Control, name: &str) -> Result<Option<String>> {
+        Ok(if let Some(input) = &self.input {
+            let mut offset = self.cli_input.offset.lock().unwrap();
+            let line = input[*offset..].split_inclusive('\n').next();
+            *offset += line.map_or(0, str::len);
+            line.map(str::to_owned)
+        } else if self.cli_input.enabled {
+            let mut slot = loop {
+                if let Ok(reader) = self.cli_input.reader.try_lock() {
+                    break reader;
+                }
+                if control.cancelled() {
+                    return Err("task cancelled".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            if slot.is_none() {
+                *slot = Some(Reader::start()?);
+            }
+            slot.as_mut().unwrap().next(control)?
+        } else {
+            return Err(format!("permission denied: {name}").into());
+        })
+    }
+
+    /// `Io.read`, `Io.read_until` and `Io.read_line` on `Stdin`.
+    pub(super) fn stdin_read(
+        &self,
+        control: &Control,
+        name: &str,
+        args: &[Value],
+        chunk: usize,
+        line: usize,
+    ) -> Result<Option<Value>> {
+        let mut source = Stdin {
+            policy: self,
+            control,
+            pending: self.cli_input.pending.lock().unwrap(),
+        };
+        super::io::read(&mut source, name, args, chunk, line)
+    }
+
     pub(super) fn cli_io(&self, control: &Control, name: &str, args: &[Value]) -> Result<Value> {
         let stdout = self.cli_input.enabled && io::stdout().is_terminal();
         let stderr = self.stderr && io::stderr().is_terminal();
         match name {
             "Cli.read_line" => {
-                let next = if let Some(input) = &self.input {
-                    let mut offset = self.cli_input.offset.lock().unwrap();
-                    let line = input[*offset..].split_inclusive('\n').next();
-                    *offset += line.map_or(0, str::len);
-                    line.map(str::to_owned)
-                } else if self.cli_input.enabled {
-                    let mut slot = loop {
-                        if let Ok(reader) = self.cli_input.reader.try_lock() {
-                            break reader;
-                        }
-                        if control.cancelled() {
-                            return Err("task cancelled".into());
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    };
-                    if slot.is_none() {
-                        *slot = Some(Reader::start()?);
-                    }
-                    slot.as_mut().unwrap().next(control)?
+                let pending = std::mem::take(&mut *self.cli_input.pending.lock().unwrap());
+                let next = if pending.is_empty() {
+                    self.stdin_line(control, name)?
                 } else {
-                    return Err("permission denied: Cli.read_line".into());
+                    // Finish the line an `Io` read on `Stdin` began.
+                    let mut line = String::from_utf8(pending).map_err(|_| "invalid UTF-8 line")?;
+                    if !line.ends_with('\n')
+                        && let Some(rest) = self.stdin_line(control, name)?
+                    {
+                        line.push_str(&rest);
+                    }
+                    Some(line)
                 };
                 let lines = next.map(|mut line| {
                     if line.ends_with('\n') {

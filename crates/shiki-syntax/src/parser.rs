@@ -331,6 +331,7 @@ fn declarations(
     let mut aliases = vec![];
     let mut structs = vec![];
     let mut enums = vec![];
+    let mut describes = std::collections::HashSet::new();
     while !p.at("") {
         p.item(true, |p| {
             let mark = p.mark();
@@ -356,11 +357,14 @@ fn declarations(
                     return p.error("@command expects a struct");
                 }
             }
-            let test = p.eat("@");
-            if test {
-                p.expect("test")?;
-                p.nl();
+            // `@describe("name") { ... }` groups test items (ADR 0087).
+            if p.at("@") && p.next_text() == "describe" {
+                p.describe(&mut vec![], &mut describes, &mut functions)?;
+                p.finish(mark, "Describe")?;
+                p.separators();
+                return Ok(());
             }
+            let (test, testing) = p.test_attributes(&[])?;
             let public = p.eat("pub");
             // `ghost` is reserved in Edition 2026, so no existing source can
             // start a declaration with it (ADR 0074).
@@ -379,6 +383,7 @@ fn declarations(
                 f.ghost = ghost;
                 f.asynchronous = asynchronous;
                 f.generator = generator;
+                f.testing = testing;
                 if asynchronous && !f.effects.labels.contains("Async") {
                     return Err(Diagnostic::new(
                         "SHK-E001",
@@ -814,8 +819,18 @@ impl<'a> Parser<'a> {
     }
 
     fn declaration_start(&self) -> bool {
+        self.declaration_start_at(self.pos)
+    }
+    // Whether the token at `i` (not trivia) starts a declaration. Contextual
+    // starters need the following token as well.
+    fn declaration_start_at(&self, i: usize) -> bool {
+        let text = self.tokens[i].text(self.source);
+        let next = self.tokens[i + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+            .map_or("", |t| t.text(self.source));
         matches!(
-            self.text(),
+            text,
             "@" | "pub"
                 | "ghost"
                 | "async"
@@ -828,14 +843,11 @@ impl<'a> Parser<'a> {
                 | "trait"
                 | "impl"
                 | "import"
-        ) || self.at("fn") && self.next_text() != "("
-            || self.at("effect") && self.next_text().starts_with(char::is_uppercase)
-            || self.at("macro")
-                && self
-                    .next_text()
-                    .starts_with(|c| c == '_' || unicode_ident::is_xid_start(c))
-            || self.at("generator") && self.next_text() == "fn"
-            || self.at("affine") && matches!(self.next_text(), "struct" | "enum")
+        ) || text == "fn" && next != "("
+            || text == "effect" && next.starts_with(char::is_uppercase)
+            || text == "macro" && next.starts_with(|c| c == '_' || unicode_ident::is_xid_start(c))
+            || text == "generator" && next == "fn"
+            || text == "affine" && matches!(next, "struct" | "enum")
     }
     // Recovery boundaries are whole declarations and individual statements.
     // Skip incomplete delimiters so a missing ')' cannot swallow the rest
@@ -1041,6 +1053,36 @@ impl<'a> Parser<'a> {
         }
         Ok(items)
     }
+    /// The fields of a struct literal after its `{`, optionally ending in
+    /// `..base`. Kept out of the recursive expression parser so that each
+    /// level of nesting does not reserve stack space for these locals.
+    #[inline(never)]
+    fn struct_body(&mut self, constructor: Callee) -> Fallible<ExprKind> {
+        let mut fields = vec![];
+        let mut base = None;
+        while !self.eat("}") {
+            if base.is_some() {
+                return self.error("expected '}' after the struct update base");
+            }
+            if self.at("..") {
+                let spread = self.mark();
+                self.bump();
+                base = Some(Box::new(self.expr(0, true)?));
+                self.finish(spread, "Spread")?;
+            } else {
+                let field = self.name()?;
+                self.expect(":")?;
+                fields.push((field, self.expr(0, true)?));
+            }
+            if !self.separators() && !self.at("}") {
+                return self.error("expected separator or '}'");
+            }
+        }
+        Ok(match base {
+            Some(base) => ExprKind::Update(constructor, fields, base),
+            None => ExprKind::Struct(constructor, fields),
+        })
+    }
     fn name(&mut self) -> Fallible<Name> {
         if self.token().kind != Kind::Ident || RESERVED.contains(&self.text()) {
             return self.error("expected identifier");
@@ -1096,6 +1138,204 @@ impl<'a> Parser<'a> {
         self.nl();
         Ok(())
     }
+    /// `@test`, `@test(...)`, `@before_each` or `@after_each` (ADR 0087).
+    /// Returns whether a test item starts here and its non-default options.
+    /// Any other `@name` keeps the Edition 2026 "expected 'test'" error.
+    fn test_attributes(&mut self, groups: &[String]) -> Fallible<(bool, Option<Box<TestAttrs>>)> {
+        if !self.eat("@") {
+            return Ok((false, None));
+        }
+        let mut attrs = TestAttrs {
+            groups: groups.to_vec(),
+            ..Default::default()
+        };
+        let mut plain = groups.is_empty();
+        if self.at("before_each") || self.at("after_each") {
+            let hook = self.text();
+            attrs.role = if hook == "before_each" {
+                TestRole::BeforeEach
+            } else {
+                TestRole::AfterEach
+            };
+            plain = false;
+            self.bump();
+            if self.at("(") {
+                return self.error(format!("@{hook} takes no arguments"));
+            }
+        } else {
+            self.expect("test")?;
+            if self.eat("(") {
+                plain = false;
+                const KEYS: &[&str] = &["cases", "timeout_ms", "snapshot"];
+                let mut seen = std::collections::HashSet::new();
+                self.list(")", |p| {
+                    let key = p.name()?;
+                    if !seen.insert(key.text.clone()) {
+                        return p.error("duplicate attribute");
+                    }
+                    match key.text.as_str() {
+                        "cases" => {
+                            p.expect("=")?;
+                            attrs.cases = Some(p.test_cases()?);
+                        }
+                        "timeout_ms" => {
+                            p.expect("=")?;
+                            attrs.timeout_ms = Some(p.timeout_ms()?);
+                        }
+                        "snapshot" => attrs.snapshot = true,
+                        other => {
+                            return Err(Diagnostic::new(
+                                "SHK-P001",
+                                key.span,
+                                format!(
+                                    "unknown @test attribute '{other}'; {}",
+                                    crate::suggest::unknown_value(other, KEYS)
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(())
+                })?;
+                if seen.is_empty() {
+                    return self.error("expected cases, timeout_ms or snapshot in @test(...)");
+                }
+            }
+        }
+        self.nl();
+        Ok((true, (!plain).then(|| Box::new(attrs))))
+    }
+
+    // Cases are closed literals, never evaluated expressions, like JSON
+    // defaults: the runner needs no evaluator and the cases have no effects.
+    fn test_cases(&mut self) -> Fallible<Vec<(Span, CaseValue)>> {
+        self.expect("[")?;
+        let cases = self.list("]", |p| {
+            let start = p.token().span.start;
+            let value = p.case_value(0)?;
+            Ok((p.span(start), value))
+        })?;
+        if cases.is_empty() {
+            return self.error("expected at least one test case");
+        }
+        Ok(cases)
+    }
+
+    fn case_value(&mut self, depth: usize) -> Fallible<CaseValue> {
+        if depth >= 16 {
+            return self.error("test case nesting limit exceeded");
+        }
+        if self.eat("(") {
+            let items = self.list(")", |p| p.case_value(depth + 1))?;
+            if items.len() < 2 {
+                return self.error("expected at least two tuple elements");
+            }
+            return Ok(CaseValue::Tuple(items));
+        }
+        if self.eat("[") {
+            return Ok(CaseValue::Array(
+                self.list("]", |p| p.case_value(depth + 1))?,
+            ));
+        }
+        for word in ["true", "false"] {
+            if self.eat(word) {
+                return Ok(CaseValue::Lit(Literal::Bool(word == "true")));
+            }
+        }
+        let negative = self.eat("-");
+        let kind = self.token().kind;
+        if negative && !matches!(kind, Kind::Int | Kind::Float)
+            || !matches!(kind, Kind::Int | Kind::Float | Kind::String | Kind::Char)
+        {
+            return self.error("a test case is a literal, a tuple or an array of literals");
+        }
+        Ok(CaseValue::Lit(lexer::literal(
+            self.bump(),
+            self.source,
+            negative,
+        )?))
+    }
+
+    fn timeout_ms(&mut self) -> Fallible<u32> {
+        if self.token().kind == Kind::Int
+            && let Literal::Int(ms) = lexer::literal(self.token(), self.source, false)?
+            && let Ok(ms @ 1..) = u32::try_from(ms)
+        {
+            self.bump();
+            return Ok(ms);
+        }
+        self.error("timeout_ms must be an integer from 1 to 4294967295")
+    }
+
+    /// `@describe("name") { ... }` holds test items and nested groups only.
+    /// Items keep their module-level names: a group scopes `@before_each`
+    /// and `@after_each` and prefixes the reported test names (ADR 0087).
+    fn describe(
+        &mut self,
+        groups: &mut Vec<String>,
+        siblings: &mut std::collections::HashSet<String>,
+        functions: &mut Vec<Function>,
+    ) -> Fallible<()> {
+        let start = self.token().span.start;
+        self.expect("@")?;
+        self.expect("describe")?;
+        self.expect("(")?;
+        if self.token().kind != Kind::String {
+            return self.error("expected a @describe name string");
+        }
+        let Literal::String(name) = lexer::literal(self.bump(), self.source, false)? else {
+            unreachable!()
+        };
+        self.expect(")")?;
+        let invalid = |message: String| Err(Diagnostic::new("SHK-P001", self.span(start), message));
+        if name.trim().is_empty() || name.contains('/') || name.chars().any(char::is_control) {
+            return invalid(
+                "a @describe name is non-empty text without '/' or control characters".into(),
+            );
+        }
+        if groups.len() >= 16 {
+            return invalid("@describe nesting limit exceeded".into());
+        }
+        if !siblings.insert(name.clone()) {
+            return invalid(format!("duplicate @describe name '{name}' in this scope"));
+        }
+        groups.push(name);
+        self.open_block()?;
+        let mut nested = std::collections::HashSet::new();
+        while !self.eat("}") {
+            let mark = self.mark();
+            if self.at("@") && self.next_text() == "describe" {
+                self.describe(groups, &mut nested, functions)?;
+                self.finish(mark, "Describe")?;
+            } else {
+                let (test, testing) = self.test_attributes(groups)?;
+                if !test {
+                    return self.error(
+                        "@describe holds only @test, @before_each, @after_each and @describe items",
+                    );
+                }
+                let asynchronous = self.eat("async");
+                self.expect("fn")?;
+                let mut f = self.function(true, false)?;
+                f.asynchronous = asynchronous;
+                f.testing = testing;
+                if asynchronous && !f.effects.labels.contains("Async") {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        f.name.span,
+                        "async fn requires the Async effect",
+                    ));
+                }
+                functions.push(f);
+                self.finish(mark, "Function")?;
+            }
+            if !self.separators() && !self.at("}") {
+                return self.error("expected separator or '}'");
+            }
+        }
+        groups.pop();
+        Ok(())
+    }
+
     // A JSON default is a literal, never an evaluated expression (ADR 0078).
     fn json_default(&mut self) -> Fallible<JsonDefault> {
         self.expect("=")?;
@@ -1399,6 +1639,9 @@ impl<'a> Parser<'a> {
             self.finish(mark, "FunctionType")?;
             return Ok(ty);
         }
+        if self.trait_object_ahead() {
+            return self.trait_object(mark);
+        }
         let mut name = self.path()?;
         if !name.text.contains('.') && self.eat(".") {
             let item = self.name()?;
@@ -1425,6 +1668,41 @@ impl<'a> Parser<'a> {
         };
         self.finish(mark, "Type")?;
         Ok(Type::Named(name, args))
+    }
+    // `dyn` stays an ordinary identifier (ADR 0080). Only `dyn` followed on
+    // the same line by a non-reserved identifier starts a trait object, which
+    // was a syntax error in every earlier Edition 2026 type position. A
+    // declaration may follow a type on the same line (`type A = dyn affine
+    // struct T {}`), so contextual declaration starters keep `dyn` a name.
+    fn trait_object_ahead(&self) -> bool {
+        if !self.at("dyn") {
+            return false;
+        }
+        let Some(i) =
+            (self.pos + 1..self.tokens.len()).find(|&i| self.tokens[i].kind != Kind::Trivia)
+        else {
+            return false;
+        };
+        let token = self.tokens[i];
+        let text = token.text(self.source);
+        let next = self.tokens[i + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+            .map_or("", |t| t.text(self.source));
+        token.kind == Kind::Ident
+            && !RESERVED.contains(&text)
+            && !self.declaration_start_at(i)
+            && !(text == "extern" && next.starts_with('"'))
+    }
+    fn trait_object(&mut self, mark: usize) -> Fallible<Type> {
+        let start = self.bump().span;
+        let mut bounds = vec![self.path()?];
+        while self.eat("+") {
+            bounds.push(self.path()?);
+        }
+        let end = bounds.last().map_or(start.end, |n| n.span.end);
+        self.finish(mark, "Type")?;
+        Ok(Type::Dyn(bounds, Span { end, ..start }))
     }
     fn parameter(&mut self) -> Fallible<(Name, Type)> {
         let name = self.name()?;
@@ -1592,6 +1870,7 @@ impl<'a> Parser<'a> {
         Ok(Function {
             name,
             test,
+            testing: None,
             ghost: false,
             asynchronous: false,
             extern_c: false,
@@ -1685,18 +1964,11 @@ impl<'a> Parser<'a> {
                 } else {
                     let value = p.expr(0, true)?;
                     if matches!(p.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
-                        let (name, index) = match value.kind {
-                            ExprKind::Var(n) => (n, None),
-                            ExprKind::Index(base, idx) => {
-                                let ExprKind::Var(n) = base.kind else {
-                                    return p.error("expected array variable");
-                                };
-                                (n, Some(idx))
-                            }
-                            _ => return p.error("expected variable or indexed variable"),
+                        let Some((name, path)) = place(value) else {
+                            return p.error("expected a variable, field or element to assign");
                         };
                         let op = p.bump().text(p.source).to_string();
-                        Statement::Assign(name, index, op, p.expr(0, true)?)
+                        Statement::Assign(name, path, op, p.expr(0, true)?)
                     } else {
                         let before = p.pos;
                         p.nl();
@@ -2032,12 +2304,7 @@ impl<'a> Parser<'a> {
                         constructor.type_args = param_types(params);
                     }
                     self.open_block()?;
-                    let fields = self.members(|p| {
-                        let field = p.name()?;
-                        p.expect(":")?;
-                        Ok((field, p.expr(0, true)?))
-                    })?;
-                    Struct(constructor, fields)
+                    self.struct_body(constructor)?
                 } else {
                     Var(name)
                 }
@@ -2270,6 +2537,8 @@ impl<'a> Parser<'a> {
                         | "Atomic"
                         | "Dns"
                         | "Smtp"
+                        | "Sys"
+                        | "Signal"
                         | "Https"
                         | "Http2"
                         | "Http3"
@@ -2332,6 +2601,9 @@ impl<'a> Parser<'a> {
                 || name.text == "Json"
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "encode_declared" | "decode_lenient")
+                || matches!(name.text.as_str(), "Io" | "Udp")
+                    && !self.locals.contains(&name.text)
+                    && self.next_text().starts_with(char::is_lowercase)
                 || matches!(
                     name.text.as_str(),
                     "Task"
@@ -2429,6 +2701,29 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Split an assignment target such as `p.items[i].x` into its variable and
+/// projections, outermost first. Anything else cannot be assigned.
+fn place(mut target: Expr) -> Option<(Name, Vec<Place>)> {
+    let mut path = vec![];
+    loop {
+        match target.kind {
+            ExprKind::Var(name) => {
+                path.reverse();
+                return Some((name, path));
+            }
+            ExprKind::Field(base, field) => {
+                path.push(Place::Field(field));
+                target = *base;
+            }
+            ExprKind::Index(base, index) => {
+                path.push(Place::Index(*index));
+                target = *base;
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn param_types(names: &[TypeParam]) -> Vec<Type> {
     names
         .iter()
@@ -2499,6 +2794,7 @@ fn checked_record(
             Some(Box::new(err)),
         )),
         test: false,
+        testing: None,
         ghost: false,
         asynchronous: false,
         extern_c: false,
@@ -2542,6 +2838,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         result: Some(result),
         body,
         test: false,
+        testing: None,
         ghost: false,
         effects: EffectRow::default(),
         asynchronous: false,
@@ -2634,6 +2931,7 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
     Ok(Function {
         name: decl.name,
         test: false,
+        testing: None,
         ghost: false,
         asynchronous: true,
         extern_c: true,

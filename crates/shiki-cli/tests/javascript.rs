@@ -116,6 +116,9 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
         "fn main() { let x = Complex(1.0,2.0); }",
         "async fn main() effects { Async, Network } { let x = await Tcp.exchange(\"127.0.0.1:9\", \"\"); }",
         "async fn main() effects { Async } { let t = await Task.timeout(10, main()); }",
+        "async fn main() effects { Async, Environment } { let p = await Sys.platform(); }",
+        "async fn main() effects { Async, Process } { let s = await Signal.next(); }",
+        "async fn main() effects { Async, FileSystem } { let d = await Fs.create_temp_dir(\"x\"); }",
         "pub fn then() { }",
     ] {
         check(source, &[], "SHK-B001");
@@ -193,6 +196,7 @@ fn compare_execution_and_trap_spans() {
         "iteration",
         "iterator-collections",
         "array-iterator-parity",
+        "sorting-helpers",
         "refinements",
         "values",
         "tuples",
@@ -201,6 +205,8 @@ fn compare_execution_and_trap_spans() {
         "text",
         "bits",
         "permutations",
+        "records",
+        "dyn-trait",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -384,6 +390,9 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "{ assert false; 1 }",
         "[1, 2].take(-1)",
         "[\"a\"].skip(Int.MIN)",
+        "[3, 1].top_k(-1)",
+        "(0..<3).bottom_k_by_key(Int.MIN, fn(x: Int) { -x })",
+        "[1, 2, 3].binary_search_by_key(2, fn(x: Int) { 6 / (x - 2) })",
         "bad_pre(0)",
         "bad_post(1)",
         "bad_decrease(1)",
@@ -402,6 +411,70 @@ fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
         .unwrap();
         compare(dir, "traps.shiki", false);
     }
+}
+
+// A call through `dyn Sized` dispatches only among implementations of
+// Sized. std.hash also has a `len` method that the JS target cannot lower;
+// it must stay out of the table (ADR 0080).
+const DYN_LEN: &str = r#"import std.hash
+
+trait Sized { fn len(self: Self) -> Int }
+struct Bag { items: Array[Int] }
+enum Blob { Dot, Line(Int) }
+impl Sized for Bag { fn len(self: Self) -> Int { self.items.len() } }
+impl Sized for Blob {
+  fn len(self: Self) -> Int {
+    match self {
+      Dot => 0,
+      Line(n) => n,
+    }
+  }
+}
+impl Bag { fn width(self: Self) -> Int { 1 } }
+
+fn main() effects { Console } {
+  let xs: Array[dyn Sized] = [Bag { items: [1, 2, 3] }, Line(5), Dot]
+  for x in xs {
+    println(x.len())
+  }
+}
+"#;
+
+#[test]
+fn trait_object_dispatch_lists_only_implementations() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("sized.shiki"), DYN_LEN).unwrap();
+    success(cli(
+        dir,
+        &["build", "sized.shiki", "--target", "js", "-o", "sized.mjs"],
+    ));
+    let code = fs::read_to_string(dir.join("sized.mjs")).unwrap();
+    // Owner names are module-qualified, e.g. "record:@::Bag".
+    let table = code
+        .lines()
+        .find(|line| line.contains("[\"record:") && line.contains("Bag\"]"))
+        .expect("dispatch table");
+    assert!(
+        table.contains("Line\"]") && table.contains("Dot\"]"),
+        "{table}"
+    );
+    assert!(
+        !table.contains("Hasher") && !table.contains("Digest"),
+        "{table}"
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn trait_object_dispatch_matches_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("sized.shiki"), DYN_LEN).unwrap();
+    let run = |target| cli(dir, &["run", "sized.shiki", "--target", target]);
+    let expected = run("interpreter");
+    assert_eq!(success(expected), "3\n5\n0\n");
+    assert_eq!(success(run("js")), "3\n5\n0\n");
 }
 
 #[test]

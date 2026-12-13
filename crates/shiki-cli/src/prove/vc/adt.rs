@@ -48,6 +48,7 @@ impl Vc<'_> {
             Ty::F64 if depth == 0 => return Ok(Sort::F64),
             Ty::Bool => return Ok(Sort::Bool),
             Ty::String => return Ok(Sort::Text),
+            Ty::Dyn(..) => return Err(TRAIT_OBJECTS),
             _ => {}
         }
         if let Some(i) = self.data.iter().position(|entry| &entry.ty == ty) {
@@ -245,6 +246,131 @@ impl Vc<'_> {
         }
         term.push(')');
         Ok(self.define(term, sort))
+    }
+
+    /// `S { f: v, ..base }`: the listed fields in source order, then the
+    /// base, whose selectors supply the remaining fields.
+    pub(super) fn update(
+        &mut self,
+        span: Span,
+        fields: &[(Name, Expr)],
+        base: &Expr,
+    ) -> Result<String> {
+        let sort = self.sort(span)?;
+        let Sort::Data(i) = sort else {
+            return Err("expected a record");
+        };
+        let mut values = BTreeMap::new();
+        for (name, value) in fields {
+            values.insert(name.text.clone(), self.expr(value)?);
+        }
+        let base = self.expr(base)?;
+        let order = self.data[i].fields.clone().ok_or("expected a record")?;
+        let parts: Vec<_> = order
+            .iter()
+            .enumerate()
+            .map(|(j, name)| {
+                values
+                    .remove(name)
+                    .unwrap_or_else(|| format!("(s{i}_0_{j} {base})"))
+            })
+            .collect();
+        Ok(self.define(self.rebuild(i, parts), sort))
+    }
+
+    /// `p.a.b = v` and `p.a.b += v`: every record on the path is rebuilt
+    /// around the new value. Elements of arrays are outside the subset.
+    pub(super) fn assign_fields(
+        &mut self,
+        name: &Name,
+        path: &[Place],
+        op: &str,
+        rhs: &Expr,
+    ) -> Result<()> {
+        let (root, sort, mutable) = self
+            .env
+            .get(&name.text)
+            .cloned()
+            .ok_or("unbound assignment")?;
+        if !mutable {
+            return Err("assignment to an immutable binding");
+        }
+        // Validate the path and read the pre-RHS value for compound updates.
+        let (mut current, mut current_sort) = (root, sort);
+        for step in path {
+            let Place::Field(field) = step else {
+                return Err("assignments through array elements are unsupported");
+            };
+            let Sort::Data(i) = current_sort else {
+                return Err("expected a record");
+            };
+            let j = self.data[i]
+                .fields
+                .as_ref()
+                .ok_or("expected a record")?
+                .iter()
+                .position(|n| n == &field.text)
+                .ok_or("missing field")?;
+            let field_sort = self.data[i].variants[0].1[j];
+            if op != "=" {
+                current = self.define(format!("(s{i}_0_{j} {current})"), field_sort);
+            }
+            current_sort = field_sort;
+        }
+        let mut new = self.expr(rhs)?;
+        // Records exclude floats (see data_sort), so only Int remains.
+        if op != "=" {
+            if current_sort != Sort::Int {
+                return Err("compound assignments require Int or F64");
+            }
+            new = self.arithmetic(&op[..1], &current, &new, name.span)?;
+        }
+        // Reload `name` after evaluating `rhs`, because `rhs` may itself have
+        // mutated sibling fields or reassigned `name` (matches eval.rs).
+        let (reloaded, reloaded_sort, _) = self.env[&name.text].clone();
+        let mut outer = vec![];
+        let (mut container, mut container_sort) = (reloaded, reloaded_sort);
+        for step in path {
+            let Place::Field(field) = step else {
+                unreachable!("validated field path");
+            };
+            let Sort::Data(i) = container_sort else {
+                return Err("expected a record");
+            };
+            let j = self.data[i]
+                .fields
+                .as_ref()
+                .ok_or("expected a record")?
+                .iter()
+                .position(|n| n == &field.text)
+                .ok_or("missing field")?;
+            let field_sort = self.data[i].variants[0].1[j];
+            outer.push((container.clone(), i, j));
+            container = self.define(format!("(s{i}_0_{j} {container})"), field_sort);
+            container_sort = field_sort;
+        }
+        for (container, i, j) in outer.into_iter().rev() {
+            let parts = (0..self.data[i].variants[0].1.len())
+                .map(|k| {
+                    if k == j {
+                        new.clone()
+                    } else {
+                        format!("(s{i}_0_{k} {container})")
+                    }
+                })
+                .collect();
+            new = self.define(self.rebuild(i, parts), Sort::Data(i));
+        }
+        self.env.insert(name.text.clone(), (new, sort, mutable));
+        Ok(())
+    }
+
+    fn rebuild(&self, i: usize, parts: Vec<String>) -> String {
+        if parts.is_empty() {
+            format!("c{i}_0")
+        } else {
+            format!("(c{i}_0 {})", parts.join(" "))
+        }
     }
 
     pub(super) fn projection(&mut self, base: &Expr, field: &Name) -> Result<String> {

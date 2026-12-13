@@ -17,7 +17,14 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         .map(|(i, f)| (f.name.text.as_str(), i))
         .collect();
     let mut methods = HashMap::new();
+    let mut implementers = HashMap::<&str, HashSet<&str>>::new();
     for (i, imp) in program.impls.iter().enumerate() {
+        if let Some(interface) = &imp.interface {
+            implementers
+                .entry(interface.text.as_str())
+                .or_default()
+                .insert(imp.target.text.as_str());
+        }
         for (j, f) in imp.methods.iter().enumerate() {
             methods.insert(
                 (imp.target.text.as_str(), f.name.text.as_str()),
@@ -55,6 +62,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         pending: Vec::new(),
         used_methods: HashSet::new(),
         methods,
+        implementers,
         variants,
         locals: HashMap::new(),
         counter: 0,
@@ -131,6 +139,8 @@ struct Lower<'a> {
     /// Method IDs referenced by emitted code (see the lowering loop).
     used_methods: HashSet<String>,
     methods: HashMap<(&'a str, &'a str), String>,
+    /// The types that implement each trait, by its resolved name.
+    implementers: HashMap<&'a str, HashSet<&'a str>>,
     variants: BTreeMap<&'a str, &'a str>,
     locals: HashMap<String, String>,
     counter: usize,
@@ -310,9 +320,9 @@ impl Lower<'_> {
                 let kind = if *mutable { "let" } else { "const" };
                 self.module.line(name.span, format!("{kind} {id} = {rhs};"));
             }
-            Statement::Assign(n, index, op, e) => {
+            Statement::Assign(n, path, op, e) if let Some(index) = Place::element(path) => {
                 let id = self.locals[&n.text].clone();
-                let idx = index.as_deref().map(|i| self.expr(i)).transpose()?;
+                let idx = index.map(|i| self.expr(i)).transpose()?;
                 let old = if let (Some(i), Some(idx)) = (index, &idx) {
                     self.temp(i.span, format!("at({id}, {idx}, {})", site(i.span)))
                 } else {
@@ -332,6 +342,49 @@ impl Lower<'_> {
                     rhs = format!("replace({id}, {i}, {rhs}, {})", site(expr.span));
                 }
                 self.module.line(n.span, format!("{id} = {rhs};"));
+            }
+            // Each index is checked against the current value as soon as it
+            // is evaluated; the old value, the RHS and the copying write follow.
+            Statement::Assign(n, path, op, e) => {
+                let id = self.locals[&n.text].clone();
+                let mut steps: Vec<String> = vec![];
+                for place in path {
+                    match place {
+                        Place::Field(field) => steps.push(quote(&field.text)),
+                        Place::Index(i) => {
+                            let idx = self.expr(i)?;
+                            self.module.line(
+                                i.span,
+                                format!(
+                                    "at(readPlace({id}, [{}]), {idx}, {});",
+                                    steps.join(", "),
+                                    site(i.span)
+                                ),
+                            );
+                            steps.push(format!("[{idx}, {}]", site(i.span)));
+                        }
+                    }
+                }
+                let place = self.temp(n.span, format!("[{}]", steps.join(", ")));
+                let old =
+                    (op != "=").then(|| self.temp(n.span, format!("readPlace({id}, {place})")));
+                let mut rhs = self.expr(e)?;
+                if let Some(old) = old {
+                    let bits = width(self.checked.type_at(e.span));
+                    let code = format!(
+                        "binary({old}, {}, {rhs}, {bits}, {})",
+                        quote(&op[..1]),
+                        site(n.span)
+                    );
+                    rhs = self.temp(n.span, self.round(e.span, code));
+                }
+                self.module.line(
+                    n.span,
+                    format!(
+                        "{id} = assignPlace({id}, {place}, {rhs}, {});",
+                        site(n.span)
+                    ),
+                );
             }
             Statement::Assert(e) if self.checked.ghost_clause(e) => {}
             // A failed comparison shows both operands, as the interpreter does.
@@ -439,12 +492,24 @@ impl Lower<'_> {
             self.used_methods.insert(id.clone());
             return Ok(format!("{id}($ctx, {v}, {args})"));
         }
-        // Calls through trait bounds retain the runtime owner. Build the
-        // dispatch table in stable order and use compiler-generated IDs.
-        if let Some(Ty::Param(_)) = ty {
+        // Calls through trait bounds and trait objects (ADR 0080) retain the
+        // runtime owner. Build the dispatch table in stable order and use
+        // compiler-generated IDs.
+        // A trait object holds only implementations of its own trait, so
+        // its table never mentions unrelated methods of the same name
+        // (which may not even lower on this target).
+        let object = match ty {
+            Some(Ty::Dyn(interface, _)) => Some(self.implementers.get(interface.as_str())),
+            _ => None,
+        };
+        if let Some(Ty::Param(_) | Ty::Dyn(..)) = ty {
             let mut cases = BTreeMap::new();
             for (&(owner, method), id) in &self.methods {
-                if method == op {
+                let candidate = match object {
+                    Some(owners) => owners.is_some_and(|o| o.contains(owner)),
+                    None => true,
+                };
+                if method == op && candidate {
                     self.used_methods.insert(id.clone());
                     // Record type names and enum constructor names are in
                     // different namespaces and can have the same spelling.
@@ -456,7 +521,9 @@ impl Lower<'_> {
                     }
                 }
             }
-            if !cases.is_empty() {
+            // Without an implementation no trait object can exist, so an
+            // empty table is never consulted.
+            if !cases.is_empty() || object.is_some() {
                 let fields = cases
                     .iter()
                     .map(|(key, id)| format!("[{}]: {id}", quote(key)))
@@ -572,6 +639,19 @@ impl Lower<'_> {
                     site(span)
                 ))
             }
+            // Sorting helpers (ADR 0091) share the runtime's method dispatch.
+            "binary_search"
+            | "binary_search_by_key"
+            | "partition"
+            | "group_by_key"
+            | "top_k"
+            | "bottom_k"
+            | "top_k_by_key"
+            | "bottom_k_by_key" => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
         }
     }
@@ -735,6 +815,18 @@ impl Lower<'_> {
                     quote(&n.text),
                     parts.join(", ")
                 )
+            }
+            // Fields first, in source order, then the base. Hoist each field so
+            // a pure trapping expression (e.g. `1 / 0`) runs before `base`.
+            Update(_, fields, base) => {
+                let mut parts = vec![];
+                for (field, expr) in fields {
+                    let value = self.expr(expr)?;
+                    let temp = self.temp(expr.span, value);
+                    parts.push(format!("[{}]: {temp}", quote(&field.text)));
+                }
+                let base = self.expr(base)?;
+                format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "))
             }
             Field(v, n) => format!("{}.fields[{}]", self.expr(v)?, quote(&n.text)),
             Unary(op, v) if op == "yield" => {

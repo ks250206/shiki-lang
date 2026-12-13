@@ -1,6 +1,12 @@
 //! Keep a nonblocking OS socket between calls. Each task attaches a clone
 //! to its own reactor, so shutdown on any alias also wakes active readers.
-use crate::host::{Control, LIMIT, Policy, Result, Value, array, string, sync::handle, text};
+use crate::host::{
+    Control, LIMIT, Policy, Result, Value, array,
+    io::{self, Scan},
+    string,
+    sync::handle,
+    text,
+};
 use shiki_syntax::{Literal, Span};
 use std::{
     net::{Shutdown, SocketAddr},
@@ -25,8 +31,9 @@ struct Chunks {
 
 #[derive(Default)]
 struct Reader {
-    // At most three bytes of the next UTF-8 scalar. Raw reads must see
-    // these too, even if they use a different alias or a chunks iterator.
+    // Received bytes not yet returned: the start of an incomplete UTF-8
+    // scalar, or what `Io.read_until` read past its delimiter. Raw reads
+    // must see these first, even through another alias or a chunks iterator.
     pending: Vec<u8>,
     eof: bool,
 }
@@ -38,7 +45,7 @@ impl Reader {
         size: usize,
         utf8: bool,
     ) -> Result<Option<Vec<u8>>> {
-        if self.eof {
+        if self.eof && self.pending.is_empty() {
             return Ok(Some(vec![]));
         }
         let mut data = if self.pending.is_empty() {
@@ -56,8 +63,9 @@ impl Reader {
                     return Err("invalid TCP UTF-8".into());
                 }
                 if error.valid_up_to() != 0 {
-                    self.pending.extend_from_slice(&data[error.valid_up_to()..]);
-                    data.truncate(error.valid_up_to());
+                    // The incomplete tail is read again before later bytes.
+                    let tail = data.split_off(error.valid_up_to());
+                    self.pending.splice(..0, tail);
                     break;
                 }
                 if data.len() == size {
@@ -65,10 +73,51 @@ impl Reader {
                     self.pending.splice(..0, data);
                     return Ok(None);
                 }
-                data.push(socket.read_u8().await?);
+                let next = if self.pending.is_empty() {
+                    socket.read_u8().await?
+                } else {
+                    self.pending.remove(0)
+                };
+                data.push(next);
             }
         }
         Ok(Some(data))
+    }
+
+    // Through `delimiter` without returning more than `cap` bytes. Bytes
+    // received past the delimiter stay pending for the next read.
+    async fn scan(
+        &mut self,
+        socket: &mut TcpStream,
+        delimiter: u8,
+        cap: usize,
+        chunk: usize,
+    ) -> Result<Scan> {
+        let mut out = Vec::new();
+        loop {
+            if self.pending.is_empty() {
+                if self.eof {
+                    return Ok(Scan::End(out));
+                }
+                let mut data = vec![0; chunk];
+                let n = socket.read(&mut data).await?;
+                if n == 0 {
+                    self.eof = true;
+                    return Ok(Scan::End(out));
+                }
+                data.truncate(n);
+                self.pending = data;
+            }
+            let window = self.pending.len().min(cap - out.len());
+            if let Some(i) = self.pending[..window].iter().position(|&b| b == delimiter) {
+                out.extend(self.pending.drain(..=i));
+                return Ok(Scan::Found(out));
+            }
+            out.extend(self.pending.drain(..window));
+            if out.len() == cap {
+                return Ok(Scan::Full);
+            }
+        }
     }
 }
 
@@ -151,6 +200,58 @@ impl Stream {
     }
 }
 
+impl Stream {
+    // `Io.read_until` and `Io.read_line` (ADR 0082). Like the other reads,
+    // a failure, timeout or cancellation closes the connection.
+    async fn scan(&self, ctrl: &Control, op: &str, args: &[Value], limit: usize) -> Result<Value> {
+        let (delimiter, cap) = if op == "Io.read_line" {
+            (b'\n', limit + 2)
+        } else {
+            (io::delimiter(&args[1])?, io::read_size(&args[2], limit)?)
+        };
+        let mut reader = self.reader.try_lock().map_err(|_| "TCP reader busy")?;
+        let mut socket = self.socket()?;
+        let scanned = tokio::select! {
+            biased;
+            _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+            result = reader.scan(&mut socket, delimiter, cap, limit) => result,
+        };
+        let value = (|| -> Result<Option<Value>> {
+            let mut data = match scanned? {
+                Scan::Found(data) => data,
+                Scan::End(data) if data.is_empty() => return Ok(None),
+                Scan::End(data) => data,
+                Scan::Full if op == "Io.read_line" => {
+                    return Err(format!("line exceeds {limit} bytes").into());
+                }
+                Scan::Full => return Err(format!("delimiter not found within {cap} bytes").into()),
+            };
+            if op != "Io.read_line" {
+                return Ok(Some(crate::standard::array(data)?));
+            }
+            if data.last() == Some(&b'\n') {
+                data.pop();
+                if data.last() == Some(&b'\r') {
+                    data.pop();
+                }
+            }
+            if data.len() > limit {
+                return Err(format!("line exceeds {limit} bytes").into());
+            }
+            let text = String::from_utf8(data).map_err(|_| "invalid UTF-8 line")?;
+            Ok(Some(string(text)))
+        })();
+        match value {
+            Ok(value) => io::option(value),
+            Err(error) => {
+                drop(reader);
+                self.close();
+                Err(error)
+            }
+        }
+    }
+}
+
 impl Policy {
     pub(in crate::host) async fn tcp_op(
         &self,
@@ -182,8 +283,24 @@ impl Policy {
             return chunks.stream.read(ctrl, op, chunks.size).await;
         }
         let stream = handle::<Stream>(&args[0]);
+        let limit = self.receive_limit.0;
         match op {
-            "Tcp.close" => {
+            "Io.read" => {
+                let size = io::read_cap(&args[1], limit)?;
+                return stream.read(ctrl, "Tcp.recv", size).await;
+            }
+            "Io.read_until" | "Io.read_line" => return stream.scan(ctrl, op, args, limit).await,
+            "Io.write" => return stream.send(ctrl, &args[1]).await,
+            "Io.flush" => {
+                if stream.socket.lock().unwrap().is_none() {
+                    return Err("stream closed".into());
+                }
+                return Ok(io::unit());
+            }
+            _ => {}
+        }
+        match op {
+            "Tcp.close" | "Io.close" => {
                 stream.close();
                 Ok(Value::Lit(Literal::Unit))
             }

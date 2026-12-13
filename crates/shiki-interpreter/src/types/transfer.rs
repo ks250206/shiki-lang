@@ -4,10 +4,29 @@
 use super::*;
 
 pub(super) const MARKERS: [&str; 2] = ["Send", "Sync"];
+/// Built-in traits implemented only by host stream handles (ADR 0082).
+pub(super) const STREAMS: [&str; 2] = ["Reader", "Writer"];
 
 impl Globals<'_> {
     pub(super) fn intrinsic(&self, name: &str) -> bool {
         self.traits.get(name).is_some_and(|t| t.intrinsic)
+    }
+
+    /// The built-in `Reader` or `Writer`, unless a source trait shadows it.
+    pub(crate) fn stream_bound(&self, name: &str) -> bool {
+        STREAMS.contains(&name) && self.intrinsic(name)
+    }
+
+    pub(super) fn stream(&self, ty: &Ty, required: &str, bounds: &[(Name, Name)]) -> bool {
+        match ty {
+            Ty::Resource(handle) => {
+                crate::check::streams::handle_effect(handle, required).is_some()
+            }
+            Ty::Param(p) => bounds
+                .iter()
+                .any(|(param, bound)| param.text == *p && bound.text == required),
+            _ => false,
+        }
     }
 
     pub(crate) fn transfer(&self, ty: &Ty, required: &str, bounds: &[(Name, Name)]) -> bool {
@@ -71,9 +90,22 @@ impl Globals<'_> {
                 Ty::Resource(
                     "Semaphore" | "Mutex" | "TcpStream" | "TcpChunks" | "FileLines" | "CsvRecords"
                     | "AiStream" | "HttpClient" | "HttpServer" | "HttpExchange" | "WebSocket"
-                    | "WebSocketMessages",
+                    | "WebSocketMessages" | "FileReader" | "FileWriter" | "Stdin" | "Stdout"
+                    | "Stderr" | "ByteBuffer" | "UdpSocket",
                 ) => {}
                 Ty::Resource(_) => return false,
+                // The concrete value is hidden. It was checked for each marker
+                // the trait object promises when it entered it (ADR 0080).
+                Ty::Dyn(_, markers) => {
+                    let promised = match required {
+                        "Send" => markers.send,
+                        "Sync" => markers.sync,
+                        _ => false,
+                    };
+                    if !promised {
+                        return false;
+                    }
+                }
                 Ty::Param(_)
                 | Ty::Unit
                 | Ty::Never

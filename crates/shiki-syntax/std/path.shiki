@@ -263,3 +263,119 @@ pub fn matches_glob(pattern: String, path: String) -> Bool {
   let segs = components(normalize(path))
   match_parts(pats, segs)
 }
+
+// Whether one path segment matches a `*` / `?` wildcard (no `/`, no braces).
+pub fn matches_segment(pattern: String, name: String) -> Bool {
+  // Without `*` or `?` a segment matches only itself.
+  if !has_wildcard(pattern) { return pattern == name }
+  match_segment(pattern.chars().collect(), name.chars().collect())
+}
+
+// Whether a pattern segment needs a directory listing to match.
+pub fn has_wildcard(segment: String) -> Bool {
+  segment.contains("*") || segment.contains("?")
+}
+
+fn chars_text(cs: Array[Char]) -> String {
+  cs.iter().map(fn(c: Char) { c.to_string() }).collect().join("")
+}
+
+// Bounds on brace expansion (ADR 0082). Every check runs before the work
+// it guards, so a hostile pattern fails fast instead of trapping.
+fn brace_groups() -> Int { 64 }
+fn brace_depth() -> Int { 16 }
+fn brace_patterns() -> Int { 1024 }
+fn brace_chars() -> Int { 65536 }
+
+fn too_many_patterns() -> String { "glob brace expansion exceeds 1024 patterns" }
+fn too_many_chars() -> String { "glob brace expansion exceeds 65536 characters" }
+
+fn total_len(items: Array[String]) -> Int {
+  let mut n = 0
+  for item in items { n += item.len() }
+  n
+}
+
+// Append the literal `run` to every pattern built so far.
+fn append_run(current: Array[String], run: String) -> Result[Array[String], String] {
+  if run == "" { return Ok(current) }
+  if total_len(current) + run.len() * current.len() > brace_chars() {
+    return Err(too_many_chars())
+  }
+  let mut out: Array[String] = []
+  for item in current { out = out.push(item + run) }
+  Ok(out)
+}
+
+// Expand `{a,b}` alternatives left to right (ADR 0082). Groups may nest and
+// contain `/`; an alternative may be empty, and `{}` and `{a}` are groups
+// with one alternative. `matches_glob` keeps treating braces as ordinary
+// characters. Expansion uses an explicit stack, never recursion: at most 64
+// groups nested at most 16 deep, producing at most 1,024 patterns and 65,536
+// characters.
+pub fn expand_braces(pattern: String) -> Result[Array[String], String] {
+  if pattern.len() > 4096 { return Err("glob pattern exceeds 4096 characters") }
+  let cs: Array[Char] = pattern.chars().collect()
+  let mut depth = 0
+  let mut groups = 0
+  for c in cs {
+    if c == '{' {
+      depth += 1
+      groups += 1
+      if depth > brace_depth() { return Err("glob braces nest deeper than 16 levels") }
+      if groups > brace_groups() { return Err("glob pattern has more than 64 brace groups") }
+    } else if c == '}' {
+      if depth == 0 { return Err("unbalanced '}' in glob pattern") }
+      depth -= 1
+    }
+  }
+  if depth != 0 { return Err("unbalanced '{' in glob pattern") }
+  // `current` holds the expansions of the innermost open alternative. Each
+  // open group keeps the expansions before it and its finished alternatives.
+  let mut current: Array[String] = [""]
+  let mut befores: Array[Array[String]] = []
+  let mut dones: Array[Array[String]] = []
+  let mut start = 0
+  for i in 0..<cs.len() {
+    let c = cs[i]
+    let separator = c == ',' && befores.len() > 0
+    if c == '{' || c == '}' || separator {
+      current = append_run(current, chars_text(cs.slice(start, i).unwrap_or([])))?
+      start = i + 1
+    }
+    if c == '{' {
+      befores = befores.push(current)
+      dones = dones.push([])
+      current = [""]
+    } else if separator {
+      let top = dones.len() - 1
+      let done = dones[top].concat(current)
+      if done.len() > brace_patterns() { return Err(too_many_patterns()) }
+      dones[top] = done
+      current = [""]
+    } else if c == '}' {
+      let top = befores.len() - 1
+      let before = befores[top]
+      let alternatives = dones[top].concat(current)
+      if before.len() * alternatives.len() > brace_patterns() {
+        return Err(too_many_patterns())
+      }
+      let size = alternatives.len() * total_len(before) + before.len() * total_len(alternatives)
+      if size > brace_chars() { return Err(too_many_chars()) }
+      let mut next: Array[String] = []
+      for b in before {
+        for a in alternatives { next = next.push(b + a) }
+      }
+      current = next
+      befores = befores.slice(0, top).unwrap_or([])
+      dones = dones.slice(0, top).unwrap_or([])
+    }
+  }
+  append_run(current, chars_text(cs.slice(start, cs.len()).unwrap_or([])))
+}
+
+// `matches_glob` for any brace alternative of `pattern`.
+pub fn matches_glob_braces(pattern: String, path: String) -> Result[Bool, String] {
+  let patterns = expand_braces(pattern)?
+  Ok(patterns.iter().any(fn(p: String) { matches_glob(p, path) }))
+}

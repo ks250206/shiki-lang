@@ -7,13 +7,17 @@ mod database;
 mod eventstore;
 mod files;
 mod gc;
+mod io;
+pub(crate) use io::stdout as io_stdout;
 mod network;
 mod process;
 mod serial;
 mod structured;
 mod sync;
+mod system;
 pub(crate) use sync::Cell;
 mod web;
+pub(crate) use system::requeue as requeue_signal;
 pub(crate) use web::server_stop;
 mod webrtc;
 mod websocket;
@@ -52,6 +56,10 @@ pub struct Policy {
     arguments: Vec<String>,
     serial_ports: Vec<String>,
     environment: Vec<String>,
+    /// Host facts readable through Sys (ADR 0081).
+    system: system::Facts,
+    /// Signals the program may intercept with Signal.listen/next (ADR 0081).
+    signals: system::Signals,
     random: bool,
     #[serde(skip)]
     input: Option<String>,
@@ -65,6 +73,8 @@ pub struct Policy {
     http3: Vec<SocketAddr>,
     // Separate from network/listen: a grant covers exactly one ordered UDP pair.
     webrtc: Vec<[SocketAddr; 2]>,
+    /// UDP bind addresses and the peers each socket may use (ADR 0082).
+    udp: network::UdpGrants,
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
     http_clients: network::HttpClients,
@@ -123,11 +133,15 @@ pub(super) struct Control {
     pub host_timeout: Option<Duration>,
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
+    /// Line-coverage probes of `shiki test --coverage-lcov` (ADR 0087).
+    pub coverage: Option<crate::testing::Probes>,
     pub ready: Arc<tokio::sync::Notify>,
     pub storage: Arc<std::sync::Mutex<sync::Graph>>,
     pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,
     pub deadlines: Vec<Deadline>,
     pub cleaning: Option<Cleanup>,
+    /// Temporary entries of this execution, shared by its tasks (ADR 0081).
+    pub temporaries: files::Temporaries,
 }
 
 // Cancellation belongs to the timeout or task group, not to any particular
@@ -200,12 +214,24 @@ impl Control {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
     }
+
+    /// Resolve only on cancellation. Waits with their own bounded duration
+    /// (Task.sleep, Http.drain) must not race the implicit host deadline.
+    pub(super) async fn cancellation(&self) {
+        while !self.cancelled() {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
 }
 pub(super) fn outcome(v: std::result::Result<Value, String>, span: Span) -> Fallible<Value> {
     match v {
         Ok(v) => Value::variant("Ok", vec![v], span),
         Err(msg) => Value::variant("Err", vec![string(msg)], span),
     }
+}
+// An `Io` operation whose stream is a `TcpStream` (ADR 0082).
+fn tcp_stream_io(name: &str, args: &[Value]) -> bool {
+    name.starts_with("Io.") && matches!(args.first(), Some(Value::Handle("TcpStream", _)))
 }
 fn string(s: String) -> Value {
     Value::Lit(Literal::String(s))
@@ -352,6 +378,7 @@ impl Policy {
                     | "Http2"
                     | "Http3"
                     | "Tcp"
+                    | "Udp"
                     | "WebSocket"
                     | "Rpc"
                     | "Dns"
@@ -359,7 +386,8 @@ impl Policy {
                     | "Ai"
                     | "WebRtc"
             )
-        ) {
+        ) || tcp_stream_io(name, args)
+        {
             timed = Control {
                 host_timeout: Some(self.timeout()),
                 ..ctrl.clone()
@@ -388,7 +416,8 @@ impl Policy {
             }
             "Http.request" | "Https.request" | "Http.connect" | "Https.connect"
             | "Http2.connect" | "Http.send" | "Http.protocol" | "Http.disconnect"
-            | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {
+            | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close"
+            | "Http.shutdown" | "Http.drain" => {
                 return self.web_call(ctrl, name, a);
             }
             _ if name.starts_with("Serial.") => return self.serial_op(ctrl, name, a),
@@ -483,9 +512,19 @@ impl Policy {
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
             | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
             | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" | "Fs.csv"
-            | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes" => {
+            | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes"
+            | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" => {
                 return self.files.call(name, a, self.file_limit.0);
             }
+            // TCP streams read and write on the async runtime below.
+            _ if name.starts_with("Io.") && !tcp_stream_io(name, a) => {
+                return self.io_op(ctrl, name, a);
+            }
+            "Fs.create_temp_dir" | "Fs.create_temp_file" | "Fs.remove_temp" => {
+                return self.files.temporary(name, a, &ctrl.temporaries);
+            }
+            _ if name.starts_with("Sys.") => return system::sys(&self.system, name),
+            "Signal.listen" | "Signal.next" => return system::signal(ctrl, &self.signals, name),
             "Sql.transaction" | "Sql.transaction_params" => {
                 return self.database.as_ref().ok_or_else(denied)?.run(
                     ctrl,
@@ -538,14 +577,29 @@ impl Policy {
         a: &[Value],
         schema: Option<&Shape>,
     ) -> Result<Value> {
-        if name.starts_with("Tcp.") && name != "Tcp.exchange" {
+        if name.starts_with("Tcp.") && name != "Tcp.exchange" || tcp_stream_io(name, a) {
             return self.tcp_op(ctrl, name, a).await;
+        }
+        if name.starts_with("Udp.") {
+            return self.udp_op(ctrl, name, a).await;
         }
         if matches!(name, "Process.run" | "Process.spawn") {
             return self.process(ctrl, name, a).await;
         }
         if name == "Smtp.send" {
             return self.smtp_send(ctrl, a).await;
+        }
+        if name == "Task.sleep" {
+            let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
+            if ms > 10000 {
+                return Err("duration exceeds 10 seconds".into());
+            }
+            // The duration bounds the wait; only cancellation ends it early.
+            return tokio::select! {
+                biased;
+                _ = ctrl.cancellation() => Err("timeout or cancellation".into()),
+                _ = tokio::time::sleep(Duration::from_millis(ms)) => Ok(Value::Lit(Literal::Unit)),
+            };
         }
         tokio::select! {
             biased;
@@ -569,14 +623,6 @@ impl Policy {
         }
         if matches!(name, "WebRtc.loopback" | "WebRtc.loopback_bytes") {
             return self.webrtc_loopback(name, a).await;
-        }
-        if name == "Task.sleep" {
-            let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
-            if ms > 10000 {
-                return Err("duration exceeds 10 seconds".into());
-            }
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            return Ok(Value::Lit(Literal::Unit));
         }
         if matches!(
             name,

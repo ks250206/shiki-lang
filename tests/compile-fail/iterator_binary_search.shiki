@@ -1,0 +1,2 @@
+// SHK-T001
+fn bad() -> Result[Int, Int] { [1, 2].iter().binary_search(1) }

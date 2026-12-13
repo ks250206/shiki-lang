@@ -1,0 +1,60 @@
+struct Point { x: Int, y: Int }
+struct Body { name: String, pos: Point, trail: Array[Point], mass: F64 }
+struct Pair[A, B] { left: A, right: B }
+
+fn moved(body: Body, dx: Int) -> Body {
+  let mut next = body
+  next.pos.x += dx
+  next.trail = next.trail.push(body.pos)
+  next
+}
+
+fn step(label: String, i: Int) -> Int effects { Console } {
+  println(label)
+  i
+}
+
+fn traced(p: Point) -> Point effects { Console } {
+  println("base")
+  p
+}
+
+fn main() effects { Console } {
+  let mut p = Point { x: 1, y: 2 }
+  let alias = p
+  p.x = 10
+  p.y -= 5
+  p.x *= 3
+  p.y %= 2
+  p.x /= 4
+  println((p, alias))
+  let mut body = Body { name: "probe", pos: p, trail: [Point { x: 0, y: 0 }], mass: 1.5 }
+  let before = body
+  body.pos.y = 9
+  body.mass *= 2.0
+  body.trail[0].x -= 1
+  body = moved(body, 4)
+  println(body)
+  println(before)
+  let mut grid = [[1, 2], [3, 4]]
+  let rows = grid
+  grid[1][0] += 30
+  grid[0] = [7]
+  println((grid, rows))
+  let mut bodies = [before, body]
+  for b in bodies {
+    bodies[1].trail[0].y += b.pos.x
+  }
+  println(bodies[1].trail)
+  bodies[step("index", 0)].pos.x = step("value", 99)
+  println(bodies[0].pos)
+  let renamed = Body { name: "copy", mass: 0.25, ..body }
+  println(renamed)
+  println(Body { ..renamed } == renamed)
+  let q = Point { y: step("field", 7), ..traced(p) }
+  println(q)
+  let pair = Pair { left: 1, right: "r" }
+  let mut swapped = Pair { right: "s", ..pair }
+  swapped.left += 1
+  println((pair, swapped))
+}

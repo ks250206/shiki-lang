@@ -1,0 +1,7 @@
+// SHK-T013
+trait Shape { fn area(self: Self) -> F64 }
+affine struct Ticket { id: Int }
+impl Shape for Ticket { fn area(self: Self) -> F64 { 0.0 } }
+fn main() {
+  let _: dyn Shape = Ticket { id: 1 }
+}

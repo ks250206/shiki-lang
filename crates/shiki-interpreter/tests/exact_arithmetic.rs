@@ -451,11 +451,37 @@ fn main() effects { Console } {
         run(r#"
 import std.numeric as num
 fn main() effects { Console } {
-  let r = num.quad_error(fn(x: F64) { if x < 0.5 { 1.0e308 } else { 1.0e308 } }, 0.0, 2.0, 1.0e-6)
+  let r = num.quad_error(fn(x: F64) { if x < 0.5 { 1.0e308 } else { 1.0e308 } }, 0.0, 2.0, 1e-6)
   println(r.is_err())
 }
 "#)
         .unwrap(),
         "true\n"
     );
+}
+
+#[test]
+fn compound_field_assignment_dispatches_exact_operators() {
+    let source = r#"
+import std.exact as e
+struct Holder { value: e.BigInt, ratio: e.Rational, dec: e.Decimal }
+fn main() effects { Console } {
+  let mut h = Holder {
+    value: e.bigint_from_int(10),
+    ratio: e.rational("1/2").unwrap(),
+    dec: e.decimal("1.25").unwrap(),
+  }
+  h.value += e.bigint_from_int(5)
+  h.ratio *= e.rational("2/3").unwrap()
+  h.dec -= e.decimal("0.50").unwrap()
+  println(h.value)
+  println(h.ratio)
+  println(h.dec)
+}
+"#;
+    assert_eq!(run(source).unwrap(), "15\n1/3\n0.75\n");
+    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let lowered = check(&program).unwrap().lower().unwrap();
+    assert!(lowered.contains("standard::exact::binary(old,"));
+    assert!(!lowered.contains("old.binary("));
 }

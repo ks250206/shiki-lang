@@ -456,6 +456,52 @@ fn array_take_and_skip_agree_on_every_target() {
     }
 }
 
+const SORTING: &str = r#"import std.order
+fn main() effects { Console } {
+  let xs = [5, 1, 4, 1, 5, 9, 2, 6]
+  let s = xs.sorted()
+  println((s.binary_search(5), s.binary_search(3), xs.top_k(3), xs.bottom_k(2)))
+  println((xs.partition(fn(x: Int) { x > 3 }), xs.iter().group_by_key(fn(x: Int) { x % 2 })))
+  let pairs = [(1, "b"), (0, "c"), (1, "a")]
+  println(pairs.sort_by_key(fn(p: (Int, String)) { (order.Reverse(p.0), p.1) }))
+  println(pairs.iter().top_k_by_key(2, fn(p: (Int, String)) { (p.0, order.Reverse(p.1)) }))
+  println(s.binary_search_by_key(4, fn(x: Int) { 12 / (x - 5) }))
+}"#;
+
+/// The sorting helpers (ADR 0091) agree on the interpreter, native, WASM
+/// and JavaScript, including a negative k and a trap inside a key callback.
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn sorting_helpers_agree_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("sorting.shiki");
+    let file = file.to_str().unwrap();
+    for (source, ok) in [
+        (SORTING.replace("12 / (x - 5)", "x"), true),
+        (SORTING.to_owned(), false),
+        (SORTING.replace("top_k(3)", "top_k(-3)"), false),
+        (
+            SORTING.replace("top_k_by_key(2", "top_k_by_key(Int.MIN"),
+            false,
+        ),
+    ] {
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        assert_eq!(reference.status.success(), ok, "{source}");
+        for target in ["native", "wasm", "js"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
+    }
+}
+
 const COLLECTIONS: [&str; 4] = [
     include_str!("../../../benchmarks/collections/map_accumulate.shiki"),
     include_str!("../../../benchmarks/collections/map_remove.shiki"),
@@ -710,6 +756,52 @@ fn unsupported_host_task_preserves_the_operation_span() {
         assert_eq!(d["code"], "SHK-B001");
         assert_eq!(d["span"]["startByte"], src.find("Env.get").unwrap());
         assert!(d["message"].as_str().unwrap().contains("Env.get"));
+    }
+}
+
+/// ADR 0081: compiled targets have no policy, process or signals, so the
+/// system operations fail closed before any toolchain runs.
+#[test]
+fn system_operations_fail_closed_on_compiled_targets() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    for (effects, call) in [
+        ("Environment", "Sys.platform()"),
+        ("Environment", "Sys.cwd()"),
+        ("FileSystem", "Fs.create_temp_dir(\"x\")"),
+        ("FileSystem", "Fs.remove_temp(\"x\")"),
+        ("Process", "Signal.next()"),
+        ("Network", "Http.shutdown(server)"),
+        ("Network", "Http.drain(server, 0)"),
+    ] {
+        let src = if call.contains("server") {
+            format!(
+                "async fn main() -> Result[Unit, String] effects {{ Async, {effects} }} {{\n  let server = (await Http.listen(\"127.0.0.1:9\"))?\n  let value = (await {call})?\n  Ok(())\n}}"
+            )
+        } else {
+            format!(
+                "async fn main() effects {{ Async, {effects} }} {{\n  let value = await {call}\n}}"
+            )
+        };
+        fs::write(&path, &src).unwrap();
+        let op = call.split('(').next().unwrap();
+        for target in ["native", "wasm"] {
+            let out = cli(&[
+                "build",
+                path.to_str().unwrap(),
+                "--target",
+                target,
+                "--format",
+                "json",
+            ]);
+            assert!(!out.status.success());
+            let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-B001", "{d}");
+            if !op.starts_with("Http.") {
+                assert_eq!(d["span"]["startByte"], src.find(op).unwrap(), "{d}");
+                assert!(d["message"].as_str().unwrap().contains(op), "{target}: {d}");
+            }
+        }
     }
 }
 

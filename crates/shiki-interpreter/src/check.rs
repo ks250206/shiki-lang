@@ -2,6 +2,7 @@ mod csv;
 pub(crate) mod effects;
 mod ghost;
 mod shared;
+pub(crate) mod streams;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,9 +18,25 @@ pub struct Checked<'a> {
     pub(crate) program: &'a Program,
     types: BTreeMap<Span, Ty>,
     definitions: HashMap<Span, Span>,
+    trait_objects: HashSet<Span>,
 }
 
 impl Checked<'_> {
+    /// Whether the function declared at this name span mentions a trait
+    /// object anywhere: its signature, an annotation (also on a discarded
+    /// binding), a coercion or an inferred type. Verification treats such
+    /// functions as outside its subset (ADR 0080), independently of the
+    /// concrete types recorded before each coercion.
+    pub fn uses_trait_objects(&self, function: Span) -> bool {
+        self.trait_objects.contains(&function)
+    }
+
+    /// The first executable expression of each source line, for line
+    /// coverage (ADR 0087). `line` maps a span to its line, or skips its file.
+    pub fn coverage_probes(&self, line: impl FnMut(Span) -> Option<usize>) -> Vec<(Span, usize)> {
+        crate::testing::probes(self.program, &|e| self.globals.ghost_clause(e), line)
+    }
+
     /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
     /// calls a ghost fn. Execution and code generation skip it (ADR 0074).
     pub fn ghost_clause(&self, clause: &Expr) -> bool {
@@ -210,11 +227,17 @@ fn infer_program<'a>(
     let mut identities = HashMap::new();
     let mut literals = HashMap::new();
     let mut types = BTreeMap::new();
+    let mut trait_objects = HashSet::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
     for (span, ty) in globals.operations.values() {
         types.insert(*span, ty.clone());
         definitions.insert(*span, *span);
+    }
+    // Field declarations resolve to themselves, like functions, so editors
+    // can list their reads, writes and literal uses.
+    for span in globals.field_declarations() {
+        definitions.insert(span, span);
     }
     let functions = program
         .functions
@@ -260,9 +283,12 @@ fn infer_program<'a>(
                 literals: &mut literals,
                 hint: None,
                 tool_args: HashSet::new(),
+                streams: vec![],
+                stream_calls: vec![],
                 sql_inputs: HashMap::new(),
                 keys: vec![],
                 heap_keys: vec![],
+                ordered_keys: vec![],
                 holes: vec![],
                 effects: f.effects.clone(),
                 asynchronous: f.asynchronous,
@@ -279,6 +305,8 @@ fn infer_program<'a>(
                 locals: vec![HashMap::new()],
                 inf: Inference::default(),
                 types: BTreeMap::new(),
+                dyn_markers: vec![],
+                erased: false,
             };
             if f.ghost && !f.effects.is_empty() {
                 return Err(Diagnostic::new(
@@ -371,6 +399,16 @@ fn infer_program<'a>(
                     ));
                 }
             }
+            // A generic stream function's I/O is attributed to the caller
+            // that chose the concrete handle (ADR 0082).
+            for (ty, bound, span, row) in &checker.stream_calls {
+                let ty = checker.inf.resolve(ty);
+                streams::require_effect(&ty, bound, row, *span)?;
+            }
+            for (ty, kind, span, row) in &checker.streams {
+                let ty = checker.inf.resolve(ty);
+                streams::check_handle(&globals, &ty, kind, &f.bounds, row, *span)?;
+            }
             // Worker safety is intrinsic even if a source trait shadows Send or Sync.
             for (span, raw, argument) in checker.transfers {
                 let ty = checker.inf.resolve(&raw);
@@ -386,6 +424,17 @@ fn infer_program<'a>(
                             format!("{ty} does not implement {marker}"),
                         ));
                     }
+                }
+            }
+            // A trait object hides its value, so check its markers on entry.
+            for (span, raw, marker) in checker.dyn_markers {
+                let ty = checker.inf.resolve(&raw);
+                if !globals.transfer(&ty, marker, &f.bounds) {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        span,
+                        format!("{ty} does not implement {marker}"),
+                    ));
                 }
             }
             for (span, operand) in checker.numeric_operands {
@@ -404,6 +453,12 @@ fn infer_program<'a>(
                     return Err(invalid(span, "heap ordering", &key));
                 }
             }
+            for (span, op, key) in checker.ordered_keys {
+                let key = checker.inf.resolve(&key);
+                if !key.ambiguous() && !key.ordered() {
+                    return Err(invalid(span, &op, &key));
+                }
+            }
             for (span, key) in checker.keys {
                 let key = checker.inf.resolve(&key);
                 if !key.ambiguous() {
@@ -412,13 +467,25 @@ fn infer_program<'a>(
             }
             for (span, ty) in checker.comparisons {
                 let ty = checker.inf.resolve(&ty);
+                if ty.mentions_dyn() {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        span,
+                        format!(
+                            "equality is not defined for {ty}: a trait object promises no equality, so compare values returned by a trait method"
+                        ),
+                    ));
+                }
                 if !globals.equatable(&ty, &mut HashSet::new()) {
                     return Err(invalid(span, "equality", &ty));
                 }
             }
             checker.inf.check_moves(&globals)?;
+            let mut erased =
+                checker.erased || sig.params.iter().chain([&sig.result]).any(Ty::mentions_dyn);
             for (span, ty) in checker.types {
                 let ty = checker.inf.resolve(&ty);
+                erased |= ty.mentions_dyn();
                 if ty.ambiguous() {
                     return Err(Diagnostic::new(
                         "SHK-T003",
@@ -430,6 +497,9 @@ fn infer_program<'a>(
                 globals.shared_types(&ty, span, &f.bounds)?;
                 globals.storage(&ty, span)?;
                 types.insert(span, ty);
+            }
+            if erased {
+                trait_objects.insert(f.name.span);
             }
             for (span, ty) in checker.cli_requests {
                 let command = crate::cli::Command::derive(
@@ -526,12 +596,13 @@ fn infer_program<'a>(
         captures,
         types,
         definitions,
+        trait_objects,
     })
 }
 
 pub(crate) const MAX_TASKS: usize = 32;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 enum LoopTarget {
     #[default]
     Outside,
@@ -561,9 +632,16 @@ struct Checker<'a> {
     // integer literal fixed-width. infer() always takes it first.
     hint: Option<Ty>,
     tool_args: HashSet<Span>,
+    // Handles passed to `Io` operations, the stream kind each needs and
+    // the effect row active at the call.
+    streams: Vec<(Ty, &'static str, Span, EffectRow)>,
+    // Type arguments chosen for `Reader` / `Writer` parameters of direct
+    // generic calls, with the effect row active at the call.
+    stream_calls: Vec<(Ty, String, Span, EffectRow)>,
     sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     heap_keys: Vec<(Span, Ty)>,
+    ordered_keys: Vec<(Span, String, Ty)>,
     holes: Vec<Hole>,
     effects: EffectRow,
     asynchronous: bool,
@@ -586,6 +664,35 @@ struct Checker<'a> {
     locals: Vec<HashMap<String, (Ty, bool, Span)>>,
     inf: Inference,
     types: BTreeMap<Span, Ty>,
+    // Send and Sync promised by trait objects, checked after inference.
+    dyn_markers: Vec<(Span, Ty, &'static str)>,
+    // Some expected type or coercion in this function mentioned a trait
+    // object, even where no binding keeps it (`let _: dyn S = ...`).
+    erased: bool,
+}
+
+// Builder methods that return their receiver's collection type.
+fn builds(expected: &Ty, method: &str) -> bool {
+    matches!(
+        (expected, method),
+        (Ty::Array(_), "push" | "concat" | "extend")
+            | (Ty::Map(..) | Ty::Set(_), "insert")
+            | (Ty::Deque(_), "push_back" | "push_front")
+    )
+}
+
+// Checker state a speculative call may change (see `adopted`).
+struct Snapshot {
+    inf: Inference,
+    locals: Vec<HashMap<String, (Ty, bool, Span)>>,
+    moved: HashSet<Span>,
+    result: Ty,
+    effects: EffectRow,
+    in_loop: LoopTarget,
+    flags: [bool; 7],
+    repeat_base: usize,
+    generator_or_defer: Option<Span>,
+    lengths: [usize; 11],
 }
 
 // A single value binds one parameter, Unit binds none. Each statement
@@ -674,6 +781,10 @@ fn missing_method(name: &Name, ty: &Ty) -> Option<Diagnostic> {
                      materialize a finite Array explicitly"
                 ))
             }
+            "binary_search" | "binary_search_by_key" => Some(format!(
+                "{method} needs random access to a sorted Array; call .collect() first, \
+                 then sort it"
+            )),
             _ if other(Ty::Array(t.clone())).is_some() => Some(format!(
                 "{method} is an Array method; call .collect() first to materialize an Array"
             )),
@@ -864,6 +975,14 @@ impl Checker<'_> {
                     .flat_map(|m| m.keys().map(String::as_str)),
             );
         }
+        if let Ty::Dyn(interface, _) = ty {
+            methods.extend(
+                self.globals.traits[interface]
+                    .methods
+                    .keys()
+                    .map(String::as_str),
+            );
+        }
         let hint = shiki_syntax::suggest::did_you_mean(&name.text, methods);
         Diagnostic {
             message: d.message + &hint,
@@ -949,8 +1068,8 @@ impl Checker<'_> {
         Ok(actual)
     }
 
-    /// Infer an argument, letting a fixed-width parameter type an unsuffixed
-    /// integer literal. Unification with the parameter stays with the caller.
+    /// Infer an argument, letting a fixed-width or trait-object parameter
+    /// steer literals and coercions. Unification stays with the caller.
     pub(super) fn hinted(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
         self.set_hint(expected);
         self.expr(expr)
@@ -965,7 +1084,9 @@ impl Checker<'_> {
             }
         }
         let expected = self.inf.resolve(expected);
-        self.hint = literal_target(&expected).then_some(expected);
+        let erased = expected.mentions_dyn();
+        self.erased |= erased;
+        self.hint = (erased || literal_target(&expected)).then_some(expected);
     }
 
     // An in-range literal takes the expected width; any other is SHK-T001.
@@ -998,14 +1119,236 @@ impl Checker<'_> {
         Ok(width.map_or(Ty::Int, Ty::Fixed))
     }
 
+    // ADR 0080: a value enters a `dyn Trait` slot only where the slot is
+    // expected. Its concrete type must implement the trait (checked after
+    // inference, since constrained impls may depend on later arguments),
+    // provide each promised marker, and be copyable: an affine value must
+    // remain visible to the move checker. Nothing happens at run time.
+    fn coerce(&mut self, target: &Ty, actual: Ty, span: Span) -> Fallible<Ty> {
+        let target = self.inf.resolve(target);
+        let Ty::Dyn(name, markers) = &target else {
+            return Ok(actual);
+        };
+        self.erased = true;
+        let source = self.inf.resolve(&actual);
+        match &source {
+            // Unification fixes the variable or reports the mismatch.
+            Ty::Never | Ty::Var(_) => Ok(actual),
+            // The only conversion between trait objects drops markers.
+            Ty::Dyn(other, has) => Ok(
+                if other == name && (has.send || !markers.send) && (has.sync || !markers.sync) {
+                    target.clone()
+                } else {
+                    actual
+                },
+            ),
+            Ty::Named(..) | Ty::Param(_) => {
+                self.inf
+                    .obligations
+                    .push((source.clone(), name.clone(), span));
+                for (marker, promised) in [("Send", markers.send), ("Sync", markers.sync)] {
+                    if promised {
+                        self.dyn_markers.push((span, source.clone(), marker));
+                    }
+                }
+                self.inf.copy_required.push((
+                    source,
+                    span,
+                    "a trait object cannot hold an affine value",
+                ));
+                Ok(target.clone())
+            }
+            _ => Err(Diagnostic::new(
+                "SHK-T007",
+                span,
+                format!("{source} does not implement {}", display_name(name)),
+            )),
+        }
+    }
+
+    // Apply a call whose result should fill an expected type that mentions
+    // a trait object. Adopting it first lets each argument enter it
+    // (`Some(Circle {..})` for an Option[dyn Shape], or
+    // `choose(c, Circle {..}, Rect {..})` for a dyn Shape). When the
+    // arguments already fix the type parameters differently
+    // (`first(circles)`), undo the attempt and use the types the arguments
+    // give; the result is then coerced as a whole. Programs without a
+    // trait object never speculate.
+    fn adopted(
+        &mut self,
+        signature: Ty,
+        hint: Option<&Ty>,
+        apply: impl Fn(&mut Self, Ty) -> Fallible<Ty>,
+    ) -> Fallible<Ty> {
+        if let Some(expected) = hint
+            && expected.mentions_dyn()
+            && let Ty::Function(_, result, _) = &signature
+        {
+            let snapshot = self.snapshot();
+            if self.inf.try_unify(expected, result) {
+                let adopted = match apply(self, signature.clone()) {
+                    Ok(ty) => {
+                        let unsatisfied =
+                            self.inf.obligations.iter().find_map(|(t, bound, span)| {
+                                let resolved = self.inf.resolve(t);
+                                if matches!(resolved, Ty::Dyn(..))
+                                    && !self.globals.implements(&resolved, bound, self.bounds)
+                                {
+                                    Some(Diagnostic::new(
+                                        "SHK-T007",
+                                        *span,
+                                        format!(
+                                            "{resolved} does not implement {}",
+                                            display_name(bound)
+                                        ),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            });
+                        match unsatisfied {
+                            None => return Ok(ty),
+                            Some(d) => d,
+                        }
+                    }
+                    Err(d) => d,
+                };
+                self.restore(snapshot);
+                // If both fail, the diagnostic against the expected type
+                // explains more ("Plain does not implement Shape").
+                return apply(self, signature).map_err(|_| adopted);
+            }
+        }
+        apply(self, signature)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            inf: self.inf.clone(),
+            locals: self.locals.clone(),
+            moved: self.moved.clone(),
+            result: self.result.clone(),
+            effects: self.effects.clone(),
+            in_loop: self.in_loop.clone(),
+            flags: [
+                self.asynchronous,
+                self.deferred,
+                self.contract,
+                self.asserting,
+                self.record_invariant,
+                self.ghost,
+                self.measure,
+            ],
+            repeat_base: self.repeat_base,
+            generator_or_defer: *self.generator_or_defer,
+            lengths: [
+                self.closures.len(),
+                self.comparisons.len(),
+                self.numeric_operands.len(),
+                self.transfers.len(),
+                self.cli_requests.len(),
+                self.codecs.len(),
+                self.keys.len(),
+                self.heap_keys.len(),
+                self.ordered_keys.len(),
+                self.holes.len(),
+                self.dyn_markers.len(),
+            ],
+        }
+    }
+
+    // Span-keyed tables (types, definitions, captures) are overwritten when
+    // the same expressions are checked again.
+    fn restore(&mut self, s: Snapshot) {
+        self.inf = s.inf;
+        self.locals = s.locals;
+        self.moved = s.moved;
+        self.result = s.result;
+        self.effects = s.effects;
+        self.in_loop = s.in_loop;
+        [
+            self.asynchronous,
+            self.deferred,
+            self.contract,
+            self.asserting,
+            self.record_invariant,
+            self.ghost,
+            self.measure,
+        ] = s.flags;
+        self.repeat_base = s.repeat_base;
+        *self.generator_or_defer = s.generator_or_defer;
+        let [
+            closures,
+            comparisons,
+            numeric,
+            transfers,
+            cli,
+            codecs,
+            keys,
+            heap,
+            ordered,
+            holes,
+            markers,
+        ] = s.lengths;
+        self.closures.truncate(closures);
+        self.comparisons.truncate(comparisons);
+        self.numeric_operands.truncate(numeric);
+        self.transfers.truncate(transfers);
+        self.cli_requests.truncate(cli);
+        self.codecs.truncate(codecs);
+        self.keys.truncate(keys);
+        self.heap_keys.truncate(heap);
+        self.ordered_keys.truncate(ordered);
+        self.holes.truncate(holes);
+        self.dyn_markers.truncate(markers);
+        self.hint = None;
+    }
+
     fn join(&mut self, a: Ty, b: Ty, span: Span) -> Fallible<Ty> {
-        if a == Ty::Never {
-            return Ok(b);
+        self.join_all(vec![(a, span), (b, span)])
+    }
+
+    // The common type of several branches, in order. A branch that already
+    // is a trait object draws every other branch into it, as an expected
+    // type would, whatever their order (ADR 0080). Branches of one trait
+    // with different markers meet at the promises all of them keep.
+    fn join_all(&mut self, branches: Vec<(Ty, Span)>) -> Fallible<Ty> {
+        let mut object: Option<(String, Markers)> = None;
+        let mut mixed = false;
+        for (ty, _) in &branches {
+            if let Ty::Dyn(name, has) = self.inf.resolve(ty) {
+                match &mut object {
+                    None => object = Some((name, has)),
+                    Some((first, markers)) if *first == name => {
+                        markers.send &= has.send;
+                        markers.sync &= has.sync;
+                    }
+                    Some(_) => mixed = true,
+                }
+            }
         }
-        if b != Ty::Never {
-            self.inf.unify(&a, &b, span)?;
+        if let Some((name, markers)) = object.filter(|_| !mixed) {
+            let target = Ty::Dyn(name, markers);
+            let mut result = Ty::Never;
+            for (ty, span) in branches {
+                if ty != Ty::Never {
+                    let ty = self.coerce(&target, ty, span)?;
+                    self.inf.unify(&target, &ty, span)?;
+                    result = target.clone();
+                }
+            }
+            return Ok(result);
         }
-        Ok(self.inf.resolve(&a))
+        let mut result = Ty::Never;
+        for (ty, span) in branches {
+            if result == Ty::Never {
+                result = ty;
+            } else if ty != Ty::Never {
+                self.inf.unify(&result, &ty, span)?;
+                result = self.inf.resolve(&result);
+            }
+        }
+        Ok(result)
     }
 
     fn block(
@@ -1052,7 +1395,7 @@ impl Checker<'_> {
                         actual
                     }
                 }
-                Statement::Assign(name, index, op, value) => {
+                Statement::Assign(name, path, op, value) => {
                     if self.contract {
                         return Err(Diagnostic::new(
                             "SHK-T005",
@@ -1068,16 +1411,23 @@ impl Checker<'_> {
                             format!("'{}' is immutable", name.text),
                         ));
                     }
+                    // Projections are checked left to right, matching the
+                    // order in which their indices are evaluated.
                     let mut diverges = false;
-                    let ty = if let Some(i) = index {
-                        diverges = self.expect(i, &Ty::Int)? == Ty::Never;
-                        let Ty::Array(elem) = ty else {
-                            return Err(invalid(name.span, "[]", &ty));
+                    let mut ty = ty;
+                    for step in path {
+                        ty = self.inf.resolve(&ty);
+                        ty = match step {
+                            Place::Index(i) => {
+                                diverges |= self.expect(i, &Ty::Int)? == Ty::Never;
+                                let Ty::Array(elem) = ty else {
+                                    return Err(invalid(name.span, "[]", &ty));
+                                };
+                                *elem
+                            }
+                            Place::Field(field) => self.assigned_field(&ty, field)?,
                         };
-                        *elem
-                    } else {
-                        ty
-                    };
+                    }
                     let actual = self.expect(value, &ty)?;
                     let resolved = self.inf.resolve(&ty);
                     if op != "=" && !resolved.numeric() {
@@ -1501,7 +1851,10 @@ impl Checker<'_> {
                 vec![Ty::Resource("HttpExchange"), Int, headers(), ints()],
                 Ty::Unit,
             ),
-            "Http.close" => ("Network", vec![Ty::Resource("HttpServer")], Ty::Unit),
+            "Http.close" | "Http.shutdown" => {
+                ("Network", vec![Ty::Resource("HttpServer")], Ty::Unit)
+            }
+            "Http.drain" => ("Network", vec![Ty::Resource("HttpServer"), Int], Ty::Bool),
             "Dns.resolve" => ("Network", vec![Str, Int], Ty::Array(Box::new(Str))),
             "Https.get" => ("Network", vec![Str, Str, Str], Str),
             "Smtp.send" => (
@@ -1540,6 +1893,55 @@ impl Checker<'_> {
                 }
                 return Ok(fallible(Ty::Unit));
             }
+            "Io.write" | "Udp.send_to" => {
+                let udp = n.text == "Udp.send_to";
+                arity(n, if udp { 3 } else { 2 }, args.len())?;
+                self.require(if udp { "Network" } else { "Async" }, n.span)?;
+                let handle = if udp {
+                    Ty::Resource("UdpSocket")
+                } else {
+                    self.stream_arg(n, "Writer")
+                };
+                self.expect(&args[0], &handle)?;
+                if udp {
+                    self.expect(&args[1], &Str)?;
+                }
+                self.text_or_bytes(&args[args.len() - 1])?;
+                return Ok(fallible(Ty::Unit));
+            }
+            "Io.read" | "Io.read_until" => {
+                let mut params = vec![self.stream_arg(n, "Reader"), Int];
+                if n.text == "Io.read_until" {
+                    params.push(Int);
+                }
+                ("Async", params, Ty::Option(Box::new(ints())))
+            }
+            "Io.read_line" => (
+                "Async",
+                vec![self.stream_arg(n, "Reader")],
+                Ty::Option(Box::new(Str)),
+            ),
+            "Io.flush" => ("Async", vec![self.stream_arg(n, "Writer")], Ty::Unit),
+            "Io.close" => ("Async", vec![self.stream_arg(n, "Stream")], Ty::Unit),
+            "Io.stdin" => ("Console", vec![], Ty::Resource("Stdin")),
+            "Io.stdout" => ("Console", vec![], Ty::Resource("Stdout")),
+            "Io.stderr" => ("Console", vec![], Ty::Resource("Stderr")),
+            "Io.buffer" => ("Async", vec![], Ty::Resource("ByteBuffer")),
+            "Io.contents" => ("Async", vec![Ty::Resource("ByteBuffer")], ints()),
+            "Udp.bind" => ("Network", vec![Str], Ty::Resource("UdpSocket")),
+            "Udp.recv_from" => {
+                let mut params = vec![Ty::Resource("UdpSocket")];
+                if args.len() != 1 {
+                    params.push(Int);
+                }
+                (
+                    "Network",
+                    params,
+                    Ty::Named(TUPLE.into(), vec![Str, ints()]),
+                )
+            }
+            "Udp.local_address" => ("Network", vec![Ty::Resource("UdpSocket")], Str),
+            "Udp.close" => ("Network", vec![Ty::Resource("UdpSocket")], Ty::Unit),
             "Tcp.send_text" => ("Network", vec![Ty::Resource("TcpStream"), Str], Ty::Unit),
             "Tcp.chunks" => (
                 "Network",
@@ -1652,6 +2054,10 @@ impl Checker<'_> {
                 Ty::Named(FILE_METADATA.into(), vec![]),
             ),
             "Fs.read_text" => ("FileSystem", vec![Str], Str),
+            "Fs.open_reader" => ("FileSystem", vec![Str], Ty::Resource("FileReader")),
+            "Fs.create_writer" | "Fs.append_writer" => {
+                ("FileSystem", vec![Str], Ty::Resource("FileWriter"))
+            }
             "Fs.lines" => (
                 "FileSystem",
                 if args.len() == 1 {
@@ -1681,6 +2087,16 @@ impl Checker<'_> {
             "Fs.write_text" | "Fs.replace_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
+            // ADR 0081: temporary entries inside files.temp, and the host facts.
+            "Fs.create_temp_dir" => ("FileSystem", vec![Str], Str),
+            "Fs.create_temp_file" => ("FileSystem", vec![Str, Str], Str),
+            "Fs.remove_temp" => ("FileSystem", vec![Str], Ty::Unit),
+            "Sys.platform" => ("Environment", vec![], Ty::Named(PLATFORM.into(), vec![])),
+            "Sys.hostname" | "Sys.cwd" | "Sys.temp_dir" => ("Environment", vec![], Str),
+            "Sys.pid" => ("Environment", vec![], Int),
+            "Sys.home_dir" => ("Environment", vec![], Ty::Option(Box::new(Str))),
+            "Signal.listen" => ("Process", vec![], Ty::Unit),
+            "Signal.next" => ("Process", vec![], Str),
             "Env.get" => ("Environment", vec![Str], Ty::Option(Box::new(Str))),
             "Env.list" => (
                 "Environment",
@@ -1778,10 +2194,13 @@ impl Checker<'_> {
             .zip(&sig.function.generics)
             .map(|(t, param)| self.globals.argument(t, param.constant, self.scope))
             .collect::<Fallible<Vec<_>>>()?;
-        Ok(sig.instantiate(&mut self.inf, name.span, &explicit))
+        let start = self.inf.obligations.len();
+        let ty = sig.instantiate(&mut self.inf, name.span, &explicit);
+        self.stream_obligations(start);
+        Ok(ty)
     }
 
-    fn call(&mut self, name: &Callee, args: &[Expr]) -> Fallible<Ty> {
+    fn call(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {
         let local = self.lookup(name)?;
         if !name.type_args.is_empty()
             && (local.is_some() || !self.globals.functions.contains_key(&name.text))
@@ -1964,7 +2383,7 @@ impl Checker<'_> {
             self.globals.check_constructor(&result, name.span)?;
             Ty::pure_fn(params, Box::new(result))
         };
-        self.apply_declared(name, ty, args)
+        self.adopted(ty, hint, |c, ty| c.apply_declared(name, ty, args))
     }
 
     fn field_type(&self, owner: &Ty, field: &Name) -> Fallible<Ty> {
@@ -1998,6 +2417,74 @@ impl Checker<'_> {
         Ok(self.globals.specialize(owner, ty))
     }
 
+    /// The type of `field` when a statement writes it. `p.f = v` means
+    /// `p = S { f: v, ..p }`, so it obeys the rules of that update: checked
+    /// records only change through `try_from`, affine records and records
+    /// with private fields only in their module. Tuples are rebuilt whole.
+    fn assigned_field(&mut self, owner: &Ty, field: &Name) -> Fallible<Ty> {
+        let Ty::Named(record, _) = owner else {
+            return Err(invalid(field.span, ".", owner));
+        };
+        if record == TUPLE {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                field.span,
+                "tuple elements cannot be assigned; build a new tuple",
+            ));
+        }
+        self.record_literal(record, field.span)?;
+        let ty = self.field_type(owner, field)?;
+        if let Some(hidden) = self.globals.records[record]
+            .keys()
+            .filter(|k| self.globals.private_field(record, k, field.span))
+            .min()
+        {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                field.span,
+                format!(
+                    "only the module of {} can assign its fields, because '{hidden}' is private",
+                    display_name(record)
+                ),
+            ));
+        }
+        self.field_reference(owner, field, &ty);
+        Ok(ty)
+    }
+
+    /// Literals, updates and field writes construct a value of `record`.
+    fn record_literal(&self, record: &str, site: Span) -> Fallible<()> {
+        if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                site,
+                "only the defining module can construct an affine record",
+            ));
+        }
+        if self.globals.guarded(record) {
+            return Err(Diagnostic::new(
+                "SHK-T012",
+                site,
+                format!(
+                    "use {}.try_from to validate the fields",
+                    display_name(record)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve a field name to its declaration and type for editors. A
+    /// field written by a statement has no enclosing expression of its own.
+    fn field_reference(&mut self, owner: &Ty, field: &Name, ty: &Ty) {
+        if let Ty::Named(record, _) = owner
+            && let Some(decl) = self.globals.field_declaration(record, &field.text)
+        {
+            self.definitions.insert(field.span, decl);
+            self.types.insert(field.span, ty.clone());
+        }
+    }
+
     fn handler_operation<'e>(&self, base: &'e Expr, name: &Name) -> Option<&'e Name> {
         if name.text == "handle"
             && let ExprKind::Var(op) = &base.kind
@@ -2010,8 +2497,28 @@ impl Checker<'_> {
         }
     }
 
-    fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
+    fn method(
+        &mut self,
+        base: &Expr,
+        name: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+    ) -> Fallible<Ty> {
         use Ty::{Array, Int};
+        // A collection built by a chain of builders on a fresh value
+        // (`Map.new().insert(1, Circle {..}).insert(2, Rect {..})`) takes
+        // the expected type from its start, so every element can enter a
+        // trait object (ADR 0080). An existing container keeps its own type:
+        // there is no covariance.
+        if let Some(expected) = hint
+            && builds(expected, &name.text)
+            && matches!(
+                base.kind,
+                ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Array(_)
+            )
+        {
+            self.hint = Some(expected.clone());
+        }
         let ty = self.expr(base)?;
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
@@ -2062,10 +2569,27 @@ impl Checker<'_> {
                 }
                 first.map(|req| req.for_receiver(&ty, None))
             }
+            // Only the trait's own methods are visible through a trait
+            // object. Object safety leaves Self only as the receiver.
+            Ty::Dyn(interface, _) => {
+                let Some(req) = self.globals.traits[interface].methods.get(&name.text) else {
+                    return Err(self.unknown_method(name, &ty));
+                };
+                // A private trait can leak through an inferred or aliased
+                // type; its methods stay callable only in its own module.
+                if !self.globals.trait_visible(interface, name.span) {
+                    return Err(Diagnostic::new(
+                        "SHK-N004",
+                        name.span,
+                        format!("method '{}' is private", name.text),
+                    ));
+                }
+                Some(req.for_receiver(&ty, None))
+            }
             _ => None,
         };
         if let Some(signature) = method {
-            return self.apply_declared(name, signature, args);
+            return self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
         }
         // filter both passes the payload to the predicate and can return
         // it unchanged. A moving callback would duplicate an affine handle.
@@ -2269,22 +2793,36 @@ impl Checker<'_> {
                     };
                 }
                 let mut order_key = None;
+                let mut group_key = None;
                 let signature = crate::prelude::signature(&ty, &name.text, |param| {
                     let fresh = self.inf.fresh();
                     if param == "K" {
                         order_key = Some(fresh.clone());
+                    } else if param == "G" {
+                        group_key = Some(fresh.clone());
                     }
                     fresh
                 })
                 .ok_or_else(|| {
                     missing_method(name, &ty).unwrap_or_else(|| self.unknown_method(name, &ty))
                 })?;
-                let result = self.apply(name, signature, args)?;
+                let result = self.adopted(signature, hint, |c, ty| c.apply(name, ty, args))?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
                     if !key.ordered() {
                         return Err(invalid(name.span, &name.text, &key));
                     }
+                }
+                if let Some(key) = group_key {
+                    self.comparisons.push((name.span, key));
+                }
+                // Element-ordered sorting helpers (ADR 0091), deferred until
+                // inference resolves any element type variables.
+                if let (Array(t) | Ty::Iterator(t), "binary_search" | "top_k" | "bottom_k") =
+                    (&ty, name.text.as_str())
+                {
+                    self.ordered_keys
+                        .push((name.span, name.text.clone(), *t.clone()));
                 }
                 match (&ty, name.text.as_str()) {
                     (
@@ -2574,7 +3112,7 @@ impl Checker<'_> {
                     owner
                 }
             },
-            Call(name, args) => self.call(name, args)?,
+            Call(name, args) => self.call(name, args, hint.as_ref())?,
             Closure(c) => self.closure(span, c)?,
             Apply(f, args) => {
                 let ty = self.expr(f)?;
@@ -2589,11 +3127,13 @@ impl Checker<'_> {
                 )?
             }
             Method(base, name, args) => self
-                .method(base, name, args)
+                .method(base, name, args, hint.as_ref())
                 .map_err(|d| self.module_hint(d, expr))?,
             Array(items) => {
-                let element = match hint {
-                    Some(Ty::Array(element)) => *element,
+                // Each element of `[Circle {..}, Rect {..}]` enters the
+                // expected element type on its own (ADR 0080).
+                let element = match &hint {
+                    Some(Ty::Array(element)) => *element.clone(),
                     _ => self.inf.fresh(),
                 };
                 let mut diverges = false;
@@ -2631,26 +3171,59 @@ impl Checker<'_> {
                     _ => return Err(invalid(base.span, "[]", &ty)),
                 }
             }
-            Struct(n, _)
-                if self.globals.affine.contains(&n.text) && !self.globals.owns(&n.text, n.span) =>
-            {
-                return Err(Diagnostic::new(
-                    "SHK-N004",
-                    n.span,
-                    "only the defining module can construct an affine record",
-                ));
-            }
-            Struct(n, _) if self.globals.guarded(&n.text) => {
-                return Err(Diagnostic::new(
-                    "SHK-T012",
-                    n.span,
-                    format!(
-                        "use {}.try_from to validate the fields",
-                        display_name(&n.text)
-                    ),
-                ));
+            Update(n, fields, base) => {
+                self.record_literal(&n.text, n.span)?;
+                let record = self
+                    .globals
+                    .records
+                    .get(&n.text)
+                    .ok_or_else(|| unknown(n))?;
+                let owner = if n.type_args.is_empty() {
+                    self.globals.instantiate(&n.text, &mut self.inf)
+                } else {
+                    self.globals.ty(
+                        &Type::Named(n.name.clone(), n.type_args.clone()),
+                        self.scope,
+                    )?
+                };
+                // Same order as evaluation: the listed fields, then the base.
+                let mut seen = HashSet::new();
+                let mut diverges = false;
+                for (field, value) in fields {
+                    unique(&mut seen, field)?;
+                    let expected = self.field_type(&owner, field)?;
+                    self.field_reference(&owner, field, &expected);
+                    diverges |= self.expect(value, &expected)? == Ty::Never;
+                }
+                // The base supplies every other field, so this module must be
+                // allowed to spell each of them in a literal.
+                if let Some(hidden) = record
+                    .keys()
+                    .filter(|k| !seen.contains(*k))
+                    .filter(|k| self.globals.private_field(&n.text, k, base.span))
+                    .min()
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-N004",
+                        base.span,
+                        format!(
+                            "a struct update cannot copy the private field '{hidden}' of {}",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                diverges |= self.expect(base, &owner)? == Ty::Never;
+                if diverges {
+                    Ty::Never
+                } else {
+                    self.inf.resolve(&owner)
+                }
             }
             Struct(n, fields) | Validated(n, fields) => {
+                // Only a checked constructor emits Validated literals.
+                if matches!(expr.kind, Struct(..)) {
+                    self.record_literal(&n.text, n.span)?;
+                }
                 let record = self
                     .globals
                     .records
@@ -2668,9 +3241,16 @@ impl Checker<'_> {
                         self.scope,
                     )?
                 };
+                // `Holder { item: Circle {..} }` may fill a Holder[dyn Shape].
+                if let Some(expected @ Ty::Named(record, _)) = &hint
+                    && *record == n.text
+                {
+                    self.inf.try_unify(expected, &owner);
+                }
                 for (field, value) in fields {
                     unique(&mut seen, field)?;
                     let expected = self.field_type(&owner, field)?;
+                    self.field_reference(&owner, field, &expected);
                     diverges |= self.expect(value, &expected)? == Ty::Never;
                 }
                 if let Some(missing) = record.keys().filter(|k| !seen.contains(*k)).min() {
@@ -2688,7 +3268,9 @@ impl Checker<'_> {
             }
             Field(base, field) => {
                 let ty = self.expr(base).map_err(|d| self.module_hint(d, expr))?;
-                self.field_type(&ty, field)?
+                let field_ty = self.field_type(&ty, field)?;
+                self.field_reference(&ty, field, &field_ty);
+                field_ty
             }
             Unary(op, v) if op == "yield" => {
                 let Some(expected) = item else {
@@ -2729,7 +3311,7 @@ impl Checker<'_> {
             }
             Unary(op, v) if op == "~" => {
                 // `let mask: U8 = ~0x0f` complements a U8 literal.
-                self.hint = hint.filter(|t| matches!(t, Ty::Fixed(_)));
+                self.hint = hint.clone().filter(|t| matches!(t, Ty::Fixed(_)));
                 let t = self.expr(v)?;
                 if !matches!(t, Ty::Int | Ty::Fixed(_) | Ty::Never) {
                     return Err(invalid(span, op, &t));
@@ -2759,17 +3341,20 @@ impl Checker<'_> {
                 let inside = |t: &Expr| {
                     t.span.file == span.file && span.start <= t.span.start && t.span.end <= span.end
                 };
-                let hint = hint.filter(|_| tail.as_deref().is_some_and(inside));
-                self.block(stmts, tail.as_deref(), item, hint)?
+                let block_hint = hint.clone().filter(|_| tail.as_deref().is_some_and(inside));
+                self.block(stmts, tail.as_deref(), item, block_hint)?
             }
             If(cond, yes, no) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 let before = self.moved.clone();
-                self.hint.clone_from(&hint);
+                // Both branches of a complete if enter the expected type.
+                if no.is_some() {
+                    self.hint.clone_from(&hint);
+                }
                 let a = self.flow_expr(yes, item)?;
                 let yes_moves = std::mem::replace(&mut self.moved, before.clone());
                 let (b, site) = if let Some(no) = no {
-                    self.hint = hint;
+                    self.hint.clone_from(&hint);
                     (self.flow_expr(no, item)?, no.span)
                 } else {
                     (Ty::Unit, yes.span)
@@ -2877,7 +3462,7 @@ impl Checker<'_> {
             }
             Match(value, arms) => {
                 let ty = self.expr(value)?;
-                let mut result = Ty::Never;
+                let mut bodies = Vec::with_capacity(arms.len());
                 let before = self.moved.clone();
                 let mut after = before.clone();
                 for arm in arms {
@@ -2895,10 +3480,13 @@ impl Checker<'_> {
                     if body != Ty::Never {
                         after.extend(self.moved.drain());
                     }
-                    result = self.join(result, body, arm.body.span)?;
+                    bodies.push((body, arm.body.span));
                     self.locals.pop();
                 }
                 self.moved = after;
+                // Join after all arms, so an arm that is a trait object
+                // also draws in the arms before it.
+                let result = self.join_all(bodies)?;
                 coverage::check(self.globals, arms, span)?;
                 if ty == Ty::Never { Ty::Never } else { result }
             }
@@ -2965,8 +3553,13 @@ impl Checker<'_> {
                 Ty::Never
             }
         };
+        // The expression keeps its concrete type. Its context sees the
+        // trait object it was coerced to (ADR 0080).
         self.types.insert(span, ty.clone());
-        Ok(ty)
+        match hint {
+            Some(target) => self.coerce(&target, ty, span),
+            None => Ok(ty),
+        }
     }
 }
 

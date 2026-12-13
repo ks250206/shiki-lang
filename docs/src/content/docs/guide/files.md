@@ -1,6 +1,6 @@
 ---
 title: ファイルと標準入力
-description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り。
+description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り、バッファ付きの書き込み、Reader / Writer と glob。
 ---
 
 [CLI の開発版](../rc/) に同梱されている例を使います。ここでの `Cli` と `Fs` は、手元の CLI で `shiki run` を使うときに利用できます。Playground や `--target native`、`--target wasm` での外部操作には対応していません。
@@ -39,6 +39,8 @@ Some(1.50)
 ## ファイルを扱うディレクトリを許可する
 
 `access.json` を展開先に置きます。`files.root` はプログラムがファイルを扱うディレクトリで、相対パスの基準はこの設定ファイルの親ディレクトリです。すべてのファイル操作はこの 1 つのディレクトリからパスを解決するので、同じ `"output/clean.txt"` は存在の確認・作成・上書き・削除のどれでも同じファイルを指します。`files.allow` には `"read"`（読み取り・一覧・存在確認・情報）、`"create"`（新規作成・ディレクトリ作成）、`"modify"`（追記・上書き・名前変更・削除）から必要なものだけを指定します。信頼できる設定と専用のディレクトリを使ってください。
+
+作業用の一時ファイルや一時ディレクトリが必要なら、`files.temp` を指定して `Fs.create_temp_dir` を使います。root の中に作られ、`main` の終了時に自動で削除されます（[OS の情報・一時ファイル・シグナル](../system/)）。
 
 ```json title="access.json"
 {"files":{"root":"work","allow":["read","create"]}}
@@ -172,6 +174,132 @@ async fn save(path: String, text: String, force: Bool) -> Result[Unit, String] e
   }
   await Fs.write_text(path, text)
 }
+```
+
+## 大きな出力を少しずつ書く
+
+`Fs.create_writer(path)` は新しいファイルを開き、64 KiB のバッファを介して書き込む `FileWriter` を返します。行ごとに `Fs.append_text` を呼ぶと毎回ファイルを開き直しますが、`FileWriter` は開いたまま書き続けます。権限、パスの解決と `file_limit` は `Fs.write_text` と同じで、既存のファイルがあれば `Err` になります。既存のファイルに追記するには `modify` 権限で `Fs.append_writer(path)` を使います。
+
+```shiki title="squares.shiki"
+import std.io
+
+async fn squares(count: Int) -> Result[Unit, String] effects { Async, FileSystem } {
+  let out = (await Fs.create_writer("squares.csv"))?
+  defer { let _ = await Io.close(out) }
+  (await io.write_line(out, "n,square"))?
+  let mut n = 0
+  while n < count {
+    (await io.write_line(out, n.to_string() + "," + (n * n).to_string()))?
+    n += 1
+  }
+  await Io.close(out)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await squares(100000))
+}
+```
+
+```sh
+mkdir -p output
+printf '{"files":{"root":"output","allow":["create"]}}' > write.json
+shiki run squares.shiki --policy write.json
+```
+
+- 書いた内容は、バッファが満ちたとき、`Io.flush(out)` を呼んだとき、`Io.close(out)` で閉じたときにファイルへ書き出されます。
+- 最後の `await Io.close(out)` は書き出しの失敗を `Err` で返します。`defer` の `close` は途中で `?` によって抜けた場合の保険で、2 回目の `close` は何もしません。
+- 書き込みのたびに、ファイルの現在の大きさとバッファの合計が `file_limit` を超えないかを確かめます。超える書き込みは書く前に `Err("file would exceed N bytes")` で拒否され、`FileWriter` は開いたままです。同じファイルにほかの `FileWriter` や `Fs.append_text` が書いた分も数えるため、バッファを書き出す直前にも同じ検査をします。
+- 上限を超える書き出しや OS の書き込みに失敗した `FileWriter` は、残りのバッファを捨てて閉じます。途中で失敗した場合、そこまでの内容は残ります。置き換えを原子的にしたい場合は `Fs.replace_text` を使ってください。
+
+## 入力の種類によらずに読み書きする
+
+ファイル、標準入出力、TCP 接続、メモリ上のバッファは、どれも `Io` の同じ操作で読み書きできます。読み取りができるハンドルは組み込みのトレイト `Reader`、書き込みができるハンドルは `Writer` を満たします。
+
+| ハンドル | 作り方 | 読む | 書く | 必要な効果 |
+| --- | --- | --- | --- | --- |
+| `FileReader` | `Fs.open_reader(path)` | ○ | | `FileSystem` |
+| `FileWriter` | `Fs.create_writer(path)`、`Fs.append_writer(path)` | | ○ | `FileSystem` |
+| `TcpStream` | `Tcp.connect(address)` | ○ | ○ | `Network` |
+| `Stdin` | `Io.stdin()` | ○ | | `Console` |
+| `Stdout`、`Stderr` | `Io.stdout()`、`Io.stderr()` | | ○ | `Console` |
+| `ByteBuffer` | `Io.buffer()`、`io.from_text(text)` | ○ | ○ | なし |
+
+次の関数は `Reader` なら何でも受け取ります。ここではメモリ上のバッファで試しています。
+
+```shiki title="longest.shiki"
+import std.io
+
+async fn longest[R: Reader](input: R) -> Result[String, String] effects { Async } {
+  let mut best = ""
+  while true {
+    match (await io.read_line(input))? {
+      Some(line) => {
+        if line.len() > best.len() { best = line }
+      },
+      None => break,
+    }
+  }
+  Ok(best)
+}
+
+async fn demo() -> Result[String, String] effects { Async } {
+  let sample = (await io.from_text("short\r\nthe longest line\nmid"))?
+  await longest(sample)
+}
+
+async fn main() effects { Async, Console } {
+  println(await demo())
+}
+```
+
+```text title="実行結果"
+Ok(the longest line)
+```
+
+`longest` 自体は `Async` だけを宣言します。必要な権限は、具体的なハンドルを渡す呼び出し側が宣言します。`longest((await Fs.open_reader("log.txt"))?)` を呼ぶ関数は `FileSystem` を、`longest((await Io.stdin())?)` を呼ぶ関数は `Console` を宣言しないと `SHK-E001` になります。
+
+- `Io.read(r, n)` は最大 `n` バイトを `Option[Array[Int]]` で返します。終端は `None` です。`n` がハンドルの上限（TCP は `receive_limit`、それ以外は `file_limit` と 512 KiB の小さい方）を超える場合は、上限まで読みます。
+- `Io.read_until(r, byte, limit)` は区切りのバイトまでを返し、`limit` バイト以内に区切りがなければ `Err` を返します。`Io.read_line(r)` は LF または CRLF を除いた 1 行です。読み取りに失敗したハンドルは閉じられます。
+- `Io.write(w, data)` は文字列またはバイト列を書きます。`std.io` には `read_to_end`、`read_lines`、`write_line`、`write_lines`、`copy` があり、いずれも件数やバイト数の上限を引数に取ります。
+- `Stdin` は `Cli.read_line` と読み取り位置を共有し、`Stdout` は `println` と同じ出力先に順序どおりに書きます。`ByteBuffer` は先入れ先出しで、空のときの読み取りは待たずに `None` を返します。
+- `Reader` と `Writer` を利用者の型に実装することはできません（`SHK-T007`）。
+- `longest` のように `Reader` / `Writer` 制約を持つ総称関数は、直接呼び出します。コールバックとして値で渡すと、ハンドルの効果を関数型に書けないため `SHK-E001` になります。渡したい場合は `async fn line(r: FileReader) -> Result[Option[String], String] effects { Async, FileSystem }` のように、ハンドルの型と効果を宣言した関数で包んでください。
+
+## パターンでファイルを探す
+
+`std.fs` の `fs.glob(pattern)` は、ファイルのルートからの相対パターンに一致するパスを昇順で返します。`*` と `?` は 1 つの要素の中で、`**` は 0 個以上のディレクトリにわたって一致します。`{a,b}` はいずれかの候補に展開され、入れ子や `/` を含む候補も使えます。
+
+```shiki title="sources.shiki"
+import std.fs
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await fs.glob("{src,tests}/**/*.shiki"))
+}
+```
+
+`fs.glob` は走査しながら照合し、一致し得ないディレクトリには入りません。上の例では `src` と `tests` の下だけを調べ、ワイルドカードを含まない要素は一覧を取らずに有無だけを確かめます。シンボリックリンクはたどりません。調べた項目が 65,536 件を超えると `Err` になり、上限は `fs.glob_limit(pattern, max_entries)` で変えられます。`read` 権限が必要です。従来の `fs.find_glob(root, pattern, max_entries)` は変わらず、`{` を通常の文字として扱います。
+
+- シェルと異なり、`*` と `?` は `.` で始まる名前にも一致します。`{a}` と `{}` も候補が 1 つの組として展開され、波括弧をエスケープする方法はありません。波括弧を含む名前は `fs.find_glob` で探してください。
+- 一覧には `Fs.list` と同じ制限があります。項目が 16,384 を超えるディレクトリや、UTF-8 でない名前を含むディレクトリの一覧が必要なパターンは `Err` になります。`big/report.txt` のようにワイルドカードを含まない名前は一覧を取らないため、影響を受けません。
+- 大文字と小文字を区別しないファイルシステム（macOS の既定など）では、ワイルドカードを含まない要素は OS の名前解決に従って一致し、結果はパターンの綴りになります。`{A,a}.txt` のように大文字と小文字だけが異なる候補は一覧を取って実際の名前と照合するため、同じファイルを 2 度返しません。
+- パターンは 4,096 文字、`{}` の組は 64 個、入れ子は 16 段、展開結果は 1,024 通りかつ合計 65,536 文字までです。超えると展開を始める前に `Err` を返します。
+
+展開と照合だけを行う `std.path` の関数は純粋で、Playground を含むすべての実行先で同じ結果になります。
+
+```shiki title="braces.shiki"
+import std.path
+
+fn main() effects { Console } {
+  println(path.expand_braces("{src,tests/unit}/*.{rs,md}"))
+  println(path.matches_glob_braces("src/**/*.{rs,md}", "src/a/b.md"))
+  println(path.expand_braces("x{a"))
+}
+```
+
+```text title="実行結果"
+Ok([src/*.rs, src/*.md, tests/unit/*.rs, tests/unit/*.md])
+Ok(true)
+Err(unbalanced '{' in glob pattern)
 ```
 
 ## 従来の設定

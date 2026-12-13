@@ -88,6 +88,7 @@ impl Ty {
 
 // The owner of a projection may become known through a later argument or a
 // function type annotation. Keep its equality as an obligation until then.
+#[derive(Clone)]
 pub(super) struct Projection {
     pub owner: Ty,
     pub interface: String,

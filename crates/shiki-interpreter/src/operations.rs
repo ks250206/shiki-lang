@@ -128,6 +128,22 @@ fn cmp_f64(x: f64, y: f64) -> Ordering {
 // Group all NaNs last; total_cmp retains -0 before +0 for finite values.
 pub(super) fn order(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
+        // Ordered keys (ADR 0091): tuples compare field by field from the
+        // left; std.order.Reverse inverts the wrapped key's order.
+        (Value::Variant(tag, xs, _), Value::Variant(_, ys, _)) if tag == shiki_syntax::TUPLE => xs
+            .iter()
+            .zip(ys.iter())
+            .map(|(x, y)| order(x, y))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| xs.len().cmp(&ys.len())),
+        (Value::Variant(tag, xs, _), Value::Variant(tag2, ys, _))
+            if shiki_syntax::is_reverse(tag)
+                && shiki_syntax::is_reverse(tag2)
+                && xs.len() == 1
+                && ys.len() == 1 =>
+        {
+            order(&ys[0], &xs[0])
+        }
         (Value::Lit(Literal::Int(x)), Value::Lit(Literal::Int(y))) => x.cmp(y),
         (Value::Lit(Literal::Bool(x)), Value::Lit(Literal::Bool(y))) => x.cmp(y),
         (Value::Lit(Literal::Char(x)), Value::Lit(Literal::Char(y))) => x.cmp(y),
@@ -169,6 +185,97 @@ fn sort_by<E>(
         width *= 2;
     }
     Ok(order.into_iter().map(|i| xs[i].clone()).collect())
+}
+
+/// One candidate of `top_k`/`bottom_k` (ADR 0091). Ranks order the better
+/// key first and, among equal keys, the earlier element first, so the
+/// result never depends on the heap's internal layout.
+struct Ranked {
+    key: Value,
+    serial: usize,
+    item: Value,
+    top: bool,
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let by_key = order(&self.key, &other.key);
+        let by_key = if self.top { by_key.reverse() } else { by_key };
+        by_key.then(self.serial.cmp(&other.serial))
+    }
+}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Ranked {}
+
+/// The k best elements seen so far. The max-heap's root is the worst kept
+/// rank, so each offer costs O(log k) and memory stays O(k).
+struct Best {
+    heap: std::collections::BinaryHeap<Ranked>,
+    k: usize,
+    top: bool,
+    serial: usize,
+}
+
+impl Best {
+    fn new(op: &str, k: usize, hint: usize) -> Self {
+        Self {
+            heap: std::collections::BinaryHeap::with_capacity(k.min(hint)),
+            k,
+            top: op.starts_with("top"),
+            serial: 0,
+        }
+    }
+    fn offer(&mut self, key: Value, item: Value) {
+        let entry = Ranked {
+            key,
+            serial: self.serial,
+            item,
+            top: self.top,
+        };
+        self.serial += 1;
+        if self.heap.len() < self.k {
+            self.heap.push(entry);
+        } else if let Some(mut worst) = self.heap.peek_mut()
+            && entry < *worst
+        {
+            *worst = entry;
+        }
+    }
+    fn finish(self, span: Span) -> Result<Value, Diagnostic> {
+        let items = self.heap.into_sorted_vec();
+        Value::array(items.into_iter().map(|r| r.item).collect(), span)
+    }
+}
+
+/// Consecutive runs of `==` keys for `group_by_key` (ADR 0091).
+fn group(groups: &mut Vec<(Value, Vec<Value>)>, key: Value, item: Value) {
+    match groups.last_mut() {
+        Some((last, items)) if *last == key => items.push(item),
+        _ => groups.push((key, vec![item])),
+    }
+}
+
+fn groups(groups: Vec<(Value, Vec<Value>)>, span: Span) -> Result<Value, Diagnostic> {
+    let mut out = Vec::with_capacity(groups.len());
+    for (key, items) in groups {
+        let items = Value::array(items, span)?;
+        out.push(Value::variant(shiki_syntax::TUPLE, vec![key, items], span)?);
+    }
+    Value::array(out, span)
+}
+
+fn parts(yes: Vec<Value>, no: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+    let pair = vec![Value::array(yes, span)?, Value::array(no, span)?];
+    Value::variant(shiki_syntax::TUPLE, pair, span)
 }
 
 pub(crate) fn string_method(
@@ -797,6 +904,65 @@ pub(crate) trait Operations: Sized {
                 pairs.sort_by(|(a, _), (b, _)| order(a, b));
                 Value::array(pairs.into_iter().map(|(_, x)| x).collect(), span)?
             }
+            (Value::Array(xs, _), "binary_search" | "binary_search_by_key") => {
+                // Leftmost match or insertion point under the ordered-key
+                // order (ADR 0091); one key call per probe, at most
+                // ceil(log2(len + 1)) probes, at the same midpoints everywhere.
+                let (mut lo, mut hi, mut hit) = (0, xs.len(), false);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let item = xs.item(mid);
+                    let key = match args.get(1) {
+                        Some(f) => self.apply(f, vec![item], span)?,
+                        None => item,
+                    };
+                    match order(&key, &args[0]) {
+                        Ordering::Less => lo = mid + 1,
+                        found => {
+                            hi = mid;
+                            hit = found.is_eq();
+                        }
+                    }
+                }
+                let index = vec![Value::Lit(Literal::Int(lo as i64))];
+                Value::variant(if hit { "Ok" } else { "Err" }, index, span)?
+            }
+            (Value::Array(xs, _), "partition") => {
+                let (mut yes, mut no) = (vec![], vec![]);
+                for i in 0..xs.len() {
+                    let item = xs.item(i);
+                    if self.apply(&args[0], vec![item.clone()], span)?.truth() {
+                        yes.push(item);
+                    } else {
+                        no.push(item);
+                    }
+                }
+                parts(yes, no, span)?
+            }
+            (Value::Array(xs, _), "group_by_key") => {
+                let mut runs = vec![];
+                for i in 0..xs.len() {
+                    let item = xs.item(i);
+                    let key = self.apply(&args[0], vec![item.clone()], span)?;
+                    group(&mut runs, key, item);
+                }
+                groups(runs, span)?
+            }
+            (Value::Array(xs, _), "top_k" | "bottom_k" | "top_k_by_key" | "bottom_k_by_key") => {
+                // A negative k fails like take; k = 0 calls no key function.
+                let k =
+                    usize::try_from(count_arg(&args[0], op, span, false)?).unwrap_or(usize::MAX);
+                let mut best = Best::new(op, k, xs.len());
+                for i in 0..if k > 0 { xs.len() } else { 0 } {
+                    let item = xs.item(i);
+                    let key = match args.get(1) {
+                        Some(f) => self.apply(f, vec![item.clone()], span)?,
+                        None => item.clone(),
+                    };
+                    best.offer(key, item);
+                }
+                best.finish(span)?
+            }
             (Value::Array(xs, _), "sort_by") => {
                 let items = sort_by(xs, |a, b| {
                     self.apply(&args[0], vec![a.clone(), b.clone()], span)
@@ -1164,6 +1330,44 @@ pub(crate) trait Operations: Sized {
                     Ok(false)
                 })?;
                 optional(best.map(|(_, v)| v), span)?
+            }
+            (Value::Iterator(p, _), "partition") => {
+                let (mut yes, mut no) = (vec![], vec![]);
+                self.traverse(p, span, |vm, v| {
+                    if vm.apply(&args[0], vec![v.clone()], span)?.truth() {
+                        yes.push(v);
+                    } else {
+                        no.push(v);
+                    }
+                    Ok(false)
+                })?;
+                parts(yes, no, span)?
+            }
+            (Value::Iterator(p, _), "group_by_key") => {
+                let mut runs = vec![];
+                self.traverse(p, span, |vm, v| {
+                    let key = vm.apply(&args[0], vec![v.clone()], span)?;
+                    group(&mut runs, key, v);
+                    Ok(false)
+                })?;
+                groups(runs, span)?
+            }
+            (Value::Iterator(p, _), "top_k" | "bottom_k" | "top_k_by_key" | "bottom_k_by_key") => {
+                // A single pass keeping k elements; k = 0 reads no input.
+                let k =
+                    usize::try_from(count_arg(&args[0], op, span, false)?).unwrap_or(usize::MAX);
+                let mut best = Best::new(op, k, 1024);
+                if k > 0 {
+                    self.traverse(p, span, |vm, v| {
+                        let key = match args.get(1) {
+                            Some(f) => vm.apply(f, vec![v.clone()], span)?,
+                            None => v.clone(),
+                        };
+                        best.offer(key, v);
+                        Ok(false)
+                    })?;
+                }
+                best.finish(span)?
             }
             (Value::Iterator(p, _), "nth") => {
                 let mut index = count_arg(&args[0], op, span, false)?;

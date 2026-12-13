@@ -49,6 +49,12 @@ impl Globals<'_> {
             Ty::Named(name, _) if self.affine.contains(name) => {
                 return Err(error("affine values cannot be serialized or decoded"));
             }
+            // Decoding would have to choose an implementation (ADR 0080).
+            Ty::Dyn(..) => {
+                return Err(error(
+                    "trait objects cannot be serialized or decoded; use a concrete type or an enum",
+                ));
+            }
             Ty::Named(name, _) if self.records.contains_key(name) => {
                 if self.guarded(name) {
                     return Err(error(

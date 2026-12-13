@@ -27,7 +27,7 @@ export const CATEGORIES = [
 const MODULE_CATEGORY = {
   // core
   bytes: 'core', collections: 'core', compress: 'core', exact: 'core',
-  fsm: 'core', graph: 'core', regex: 'core', semver: 'core', text: 'core',
+  fsm: 'core', graph: 'core', order: 'core', regex: 'core', semver: 'core', text: 'core',
   // formats
   archive: 'formats', binary: 'formats', csv: 'formats', ini: 'formats',
   markdown: 'formats', schema: 'formats', serde: 'formats', xml: 'formats',
@@ -97,13 +97,14 @@ const descriptions = {
   ulid: ['crypto', '時刻順に並ぶ 26 文字の ULID。Crockford Base32 の解析・変換と、同じミリ秒でも単調に増える生成器を備えます。'],
   nanoid: ['crypto', '文字の種類と長さを指定できる短い乱数 ID。剰余による偏りのない棄却法で文字を選びます。'],
   math: ['numerics', '逆双曲線・数値安定関数、特殊関数（erf、gamma、beta、不完全ガンマ・ベータ）、整数論（冪剰余・逆元・素因数分解・篩）と等間隔数列。'],
-  path: ['files', 'POSIX 形式パスの結合・正規化・拡張子・親・相対パス計算とワイルドカード（*、?、**）照合。'],
+  path: ['files', 'POSIX 形式パスの結合・正規化・拡張子・親・相対パス計算とワイルドカード（*、?、**）照合。expand_braces と matches_glob_braces は {a,b} の展開を扱います。'],
   compress: ['standard', 'サイズ上限付きの gzip、zlib、raw deflate 圧縮と展開。展開爆弾を防ぐ上限検査を備えます。'],
   test: ['development', '等値・浮動小数点誤差・Option/Result 検証と、シード指定で再現できるプロパティテスト支援。'],
   log: ['effects', 'ログレベル、テキストと JSON の構造化書式化、エフェクト多相な出力先差し替え。'],
   graph: ['next/collections', '有向・無向グラフの BFS、DFS、最短路（Dijkstra）、トポロジカルソート、連結成分と最小全域木。'],
   csv: ['data-exchange', 'CSV の方言（区切り・引用符・小数点・見出し・BOM・未知の列）のオプションと、引用符内の改行を含むレコードを 1 件ずつ読むファイルリーダー。Csv.decode_options などの型付き変換に渡します。'],
-  fs: ['files', '権限付き Fs 操作の標準ラッパーに加え、再帰探索、glob 検索、行一括読込とファイル複製を提供します。'],
+  fs: ['files', '権限付き Fs 操作の標準ラッパーに加え、再帰探索、glob 検索、行一括読込とファイル複製を提供します。fs.glob は {a,b} を展開し、一致し得ないディレクトリに入りません。'],
+  io: ['files', 'ファイル・標準入出力・TCP・メモリ上のバッファに共通の Reader / Writer。上限付きの読み取り、行と区切りによる読み取り、バッファ付きのファイル書き込みと copy。'],
   net: ['reference/http', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
   sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],
   sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
@@ -119,6 +120,7 @@ const descriptions = {
   crystal: ['crystal', 'CIF の読み込み、230 空間群の対称操作と原子位置の展開、周期境界を含む原子間距離、消滅則と多重度つきの反射、構造因子と粉末回折強度。'],
   text: ['text', 'ケース変換、東アジア表示幅、折り返し、Levenshtein 距離、行差分と自然順比較。'],
   collections: ['next/collections', 'Union-Find、BitSet、上限付き LRU キャッシュ、RingBuffer と前方一致集合。'],
+  order: ['next/arrays', 'sort_by_key・min_by_key・top_k_by_key などのキーを逆順にする Reverse。タプルと組み合わせて複数キー・降順に並べます。'],
   semver: ['next/packages', 'Semantic Versioning 2.0.0 のパース、順序比較、バージョン更新と範囲制約判定。'],
   archive: ['standard', 'パストラバーサルと展開サイズを検証する POSIX ustar TAR および tar.gz エンコード・デコード。'],
   binary: ['standard', '境界検査付きの不変バイナリカーソル Reader/Writer と RFC 8949 CBOR エンコード・デコード。'],
@@ -144,6 +146,7 @@ const descriptions = {
   expr: ['numerics', '安全な数式パーサー、変数評価、記号微分、代数簡約と括弧最小化フォーマット。'],
   fsm: ['typestate', '決定性有限状態機械の遷移検証、実行トレース、到達可能性・デッドロック解析と Mermaid 出力。'],
   diag: ['development', 'ソーススパン追跡、行・列番号計算とキャレット下線付きのコンパイラ風診断メッセージ整形。'],
+  sys: ['system', 'ポリシーで許可したプラットフォーム・ホスト名・PID・作業ディレクトリなどの取得、defer で片付く一時ファイルと一時ディレクトリ、SIGINT・SIGTERM の待機とシェル慣習の終了コード。'],
   vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
 }
 

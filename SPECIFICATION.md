@@ -106,12 +106,15 @@ theorem_decl  = ( "theorem" | "lemma" ), ident, [ generics ],
 type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
               | "(", [ type, { ",", type } ], ")"
               | "fn", "(", [ type, { ",", type } ], ")", "->", type,
-                [ effect_clause ] ;
+                [ effect_clause ]
+              | "dyn", path, { "+", ( "Send" | "Sync" ) } ;
 type_arg      = type | const_expr ;
 block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
               | "ghost", "let", ident, "=", expr
               | "assert", expr | assignment | expr ;
+assignment    = ident, { ".", ident | "[", expr, "]" },
+                ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ), expr ;
 expr          = prefix_expr, { infix_op, prefix_expr } ;
 prefix_expr   = { "-" | "!" | "~" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
@@ -128,6 +131,8 @@ loop_expr     = "while", condition, { invariant | contract }, block
               | "for", pattern, "in", expr, { invariant | contract }, block
               | "loop", { invariant | contract }, block ;
 closure       = "fn", "(", [ params ], ")", [ "->", type ], block ;
+struct_literal = path, "{", { ident, ":", expr, sep },
+                 [ "..", expr, [ sep ] ], "}" ;
 args          = expr, { ",", expr }, [ "," ] ;
 sep           = ";" | NEWLINE | "," ;
 ~~~
@@ -221,7 +226,7 @@ Int の既定幅はターゲットに依存させない。仕様論理におけ�
 - パラメトリック多相と制約付きジェネリクス。値制限または同等の健全性規則で、可変参照と多相化の不健全な組み合わせを排除。暗黙数値昇格、真偽値への暗黙変換、null、動的 any を禁止。
 - 型エイリアス `type X = T` は透過的、`newtype X = T` は名目的で明示構築・展開が必要。where 付き宣言は refinement 型を表し、生成時に不変条件を確立する。Refinement の暗黙の基底型への忘却は許容し、逆方向には証明または検査が必要。
 - 定数ジェネリクス（Nat, Bool 等）、Phantom Type、Type State、関連型、sealed ADT。依存型は型レベルの値制約・索引型から開始し、完全な依存関数型・依存対は証明層で段階導入する。
-- ユーザー定義 Union は原則 ADT で表現し、暗黙の無タグ union は採用しない。存在型・型消去を明示する trait object は後期機能。
+- ユーザー定義 Union は原則 ADT で表現し、暗黙の無タグ union は採用しない。種類が開いた異なる型の値を 1 つの配列やフィールドで扱うには、型消去を明示するトレイトオブジェクト `dyn Trait`（`+ Send`、`+ Sync` で約束を追加）を使う。`dyn` は型の位置でトレイト名が続く場合だけの文脈依存の語で、予約語ではない。オブジェクト安全なトレイト（関連型を持たず、`Self` を受け取り側以外の引数と戻り値に使わない）に限り、実装する型の値は期待される型が `dyn Trait` の場所（注釈付き `let`、引数、戻り値、フィールド、配列の要素、分岐）でだけ暗黙に変換される。入れ物の共変性、ダウンキャスト、アフィン型の値の格納、等価・順序・直列化はない。詳細は [ADR 0080](specification/0080-dyn-trait.md)。
 - 型クラス探索は一貫性（coherence）を保証し、同じ制約に複数の適用候補がある場合はコンパイルエラー。
 - ユーザーが要求した証明不能な型制約は、推測で受理しない。
 
@@ -280,7 +285,7 @@ fn main() effects { Console } {
 }
 ~~~
 
-- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
+- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
 - メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型、既定実装を段階導入する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
 - import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
@@ -299,7 +304,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 | 対象 | 規則 |
 | --- | --- |
 | 数値、struct、ADT、Array、Map、Set | 値セマンティクス。代入や引数渡しによる観測可能な共有変更なし |
-| let mut | 局所束縛の再代入・値更新。別束縛への波及なし |
+| let mut | 局所束縛の再代入・値更新（フィールドと要素への代入を含む）。別束縛への波及なし |
 | Ref[T]/Cell[T] | 明示的な共有状態、同一性あり。State effect |
 | Atomic/Mutex/Channel | 並行処理用の明示的共有 |
 | Slice/View | 寿命を GC で保持する読み取り専用ビューが既定 |
@@ -511,7 +516,7 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 [開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
 
-v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。CSV の方言（引用符、見出しの有無、BOM、未知の列）を指定する型付き変換と、`FileSystem` 効果によるレコード単位の逐次読み込み（`std.csv`）は [ADR 0079](specification/0079-csv-stream.md) に従う。
+v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。CSV の方言（引用符、見出しの有無、BOM、未知の列）を指定する型付き変換と、`FileSystem` 効果によるレコード単位の逐次読み込み（`std.csv`）は [ADR 0079](specification/0079-csv-stream.md) に従う。ファイル・標準入出力・TCP・メモリ上のバッファに共通の組み込みトレイト `Reader` / `Writer`（効果はハンドルの型と総称関数の具体化で決まる）、バッファ付きのファイル書き込み、`{a,b}` を展開し走査中に枝刈りする `fs.glob` は [ADR 0082](specification/0082-io-udp-glob.md) に従う。
 
 v1.15 開発版の画像とファイルのバイト列操作は [ADR 0028](specification/0028-images.md) に従う。
 
@@ -523,24 +528,28 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 開発版の再現可能な乱数、OS 乱数および暗号処理は [ADR 0059](specification/0059-crypto.md) に従う。HTTP のメッセージ、接続、TLS 終端と HTTP/2 を [ADR 0061](specification/0061-http.md)、WebSocket のセッションを [ADR 0062](specification/0062-websocket.md) に定める。
 
-独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。
+実行中のホストの情報（プラットフォーム、ホスト名、PID、作業・ホーム・一時ディレクトリ）、`files.root` の中に作る一時ファイルと一時ディレクトリ、SIGINT・SIGTERM・SIGHUP の待機と HTTP サーバーの段階的な停止は [ADR 0081](specification/0081-os-system-signals.md) に従う。いずれもポリシーで項目ごとに許可し、対応しない実行環境ではビルド時に拒否する。
+
+独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
 ### 9.1 レイヤー
 
-Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
+Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。並べ替えの補助として、配列の `binary_search`・`binary_search_by_key`（最も左の一致か挿入位置を `Result[Int, Int]` で返す）、配列とイテレータの `partition`・`group_by_key`・`top_k`・`bottom_k`（二分ヒープで O(n log k)）とその `_by_key` 版を持つ。`sort_by_key` などのキーにはタプルと `std.order.Reverse` を使え、`(a, order.Reverse(b))` で複数キー・降順に並べる（[ADR 0091](specification/0091-sorting-helpers.md)）。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
 
 core/prelude は小さく、OS 非依存。std は公式汎用機能、science/AI/SQL/GPU 等の重量級機能は同じ公式エコシステムの feature-gated packages に置ける。API の有無は target capability に基づく。下記名前空間は公開 API の目標であり、すべてが単一バイナリに組み込まれるという意味ではない。
 
 | 名前空間 | 主な機能 |
 | --- | --- |
 | std.core, std.collections, std.iter | Option/Result、Array/Map/Set、iterator/generator |
+| std.order | 降順・複数キーの並べ替えに使う `Reverse`（[ADR 0091](specification/0091-sorting-helpers.md)） |
 | std.text, std.regex, std.bytes | Unicode、正規表現、バイナリ |
 | std.i18n | ロケール、翻訳リソース、複数形、数値・通貨・日時の表示 |
 | std.time, std.uuid, std.ulid, std.nanoid | Date、UTC Timestamp、Duration、timezone、UUID（v3/v4/v5/v7、nil/max）、ULID（単調生成）、nanoid |
 | std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
-| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム |
+| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
+| std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |
 | std.async, std.sync | Task、Channel、Cancellation、同期 |
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
@@ -696,6 +705,8 @@ v0.2 開発版の [開発ツール](specification/0005-developer-tools.md) は `
 | shiki doctor | toolchain と capability の検査 |
 
 `--target wasm`、`--profile typed|checked|verified|strict`（optimization profile は別フラグ）、`--format json`、`--locked`、`--offline` を共通設計。標準出力と標準エラーを分離し、終了コード（0 成功、1 診断、2 CLI misuse、3 internal error 等）を固定。solver timeout/unknown は検証失敗として区別できる machine status を返す。formatter は単一の公式既定、idempotent、parse/format/parse で意味保持。lint は stable code、severity、suppression の理由を提供。LSP は diagnostics、hover、completion、goto、rename、semantic tokens、code action、inlay hints、signature help、proof goals、counterexamples を段階提供。
+
+`shiki test` は `@test` 付き関数を宣言順に実行し、失敗後も残りを実行して件数と失敗名を要約する。`@describe("name") { ... }` はテストをグループにし、名前を `group/fn` とする。`@before_each` と `@after_each` はスコープごとにひとつまでで、入れ子のブロックと `defer` と同じ順序で実行する。`@before_each` が返す値（フィクスチャ）を、そのスコープのテストと後処理は最初の引数として受け取る。前後処理は共有状態を変更せず値を受け渡し、作用は通常どおり `effects` で宣言する。`@test(cases = [...])` は閉じたリテラル（数値・文字列・文字・真偽値とそのタプル・配列）だけをケースとし、引数の型を静的に検査する。`@test(snapshot)` は返した `String` をソースの隣の `__snapshots__/<stem>.snap.json` と比較する。`@test(timeout_ms = N)` と `--timeout-ms` は呼び出しごとの期限を協調的に中止する。`--filter`、`--failed`（失敗の記録はユーザーのキャッシュに保存）、`-u`、`--watch`、`--coverage-lcov`、`--junit` を提供し、`--format json` の要約にはテストごとの結果を含める（[ADR 0087](specification/0087-test-runner.md)）。
 
 ### 11.2 AI 向けコンパイラ API
 

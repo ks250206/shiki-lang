@@ -28,7 +28,7 @@ fn main() effects { Console } {
 Err(Interval invariant failed)
 ```
 
-`Interval.try_from(lo, hi)` は宣言順に値を受け取り、`Result[Interval, String]` を返します。値を変更するときも新しい値を `try_from` に渡します。直接 `Interval { lo: 7, hi: 5 }` と書くと `SHK-T012` になります。CSV や JSON はまず通常の構造体に読み込み、次に `try_from` を呼んでください。
+`Interval.try_from(lo, hi)` は宣言順に値を受け取り、`Result[Interval, String]` を返します。値を変更するときも新しい値を `try_from` に渡します。直接 `Interval { lo: 7, hi: 5 }` と書くと `SHK-T012` になります。フィールドの代入 `x.lo = 7` と更新構文 `Interval { lo: 7, ..x }` も条件を確かめずに値を作るので、同じく `SHK-T012` です。CSV や JSON はまず通常の構造体に読み込み、次に `try_from` を呼んでください。
 
 大文字から始まる通常の構造体に、フィールドを 1 つ以上と、最後に 1 つの純粋な `Bool` 式を書けます。条件は `&&` で組み合わせます。式の評価中に起きた整数オーバーフローはトラップになるので、先に範囲を確かめます。
 

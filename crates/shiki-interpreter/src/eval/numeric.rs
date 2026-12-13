@@ -7,7 +7,8 @@ use super::{Env, UNIT, Value};
 use crate::array::{Buffer, Kind, Packed, offset};
 use Kind::{Bool, Float, Int};
 use shiki_syntax::{
-    Diagnostic, Expr, ExprKind, Fallible, Literal, LoopForm, Name, PatKind, Span, Statement, Width,
+    Diagnostic, Expr, ExprKind, Fallible, Literal, LoopForm, Name, PatKind, Place, Span, Statement,
+    Width,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -558,8 +559,9 @@ impl<'a> Compiler<'a, '_> {
                     self.locals.push((&name.text, r));
                 }
             }
-            Statement::Assign(n, None, op, rhs)
+            Statement::Assign(n, path, op, rhs)
                 if op == "="
+                    && path.is_empty()
                     && let ExprKind::Method(base, method, args) = &rhs.kind
                     && method.text == "push"
                     && args.len() == 1
@@ -591,8 +593,14 @@ impl<'a> Compiler<'a, '_> {
                 }
                 self.emit(Op::Push(d.id, item.id));
             }
-            Statement::Assign(n, index, op, rhs) => {
+            Statement::Assign(n, path, op, rhs) => {
                 let d = self.lookup(n)?;
+                // Struct fields and nested elements use the ordinary evaluator.
+                let index = match path.as_slice() {
+                    [] => None,
+                    [Place::Index(e)] => Some(e),
+                    _ => return None,
+                };
                 let (old, index) = if let Some(e) = index {
                     let i = self.expr(e)?;
                     (self.load(d, i, e.span)?, Some(i))

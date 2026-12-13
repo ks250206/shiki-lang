@@ -1,0 +1,8 @@
+// SHK-T001
+trait Shape { fn area(self: Self) -> F64 }
+struct Dot {}
+impl Shape for Dot { fn area(self: Self) -> F64 { 0.0 } }
+fn main() {
+  let a: dyn Shape = Dot {};
+  let _ = a == a
+}

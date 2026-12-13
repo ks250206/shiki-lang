@@ -51,6 +51,7 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.log", include_str!("../std/log.shiki")),
     ("std.graph", include_str!("../std/graph.shiki")),
     ("std.fs", include_str!("../std/fs.shiki")),
+    ("std.io", include_str!("../std/io.shiki")),
     ("std.csv", include_str!("../std/csv.shiki")),
     ("std.net", include_str!("../std/net.shiki")),
     ("std.sync", include_str!("../std/sync.shiki")),
@@ -96,6 +97,8 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.diag", include_str!("../std/diag.shiki")),
     ("std.vector", include_str!("../std/vector.shiki")),
     ("std.learn", include_str!("../std/learn.shiki")),
+    ("std.order", include_str!("../std/order.shiki")),
+    ("std.sys", include_str!("../std/sys.shiki")),
 ];
 
 /// Provide the standard modules only when normal resolution found no
@@ -423,6 +426,12 @@ impl Scope<'_> {
     fn ty(&self, t: &mut Type) -> Fallible<()> {
         let args = match t {
             Type::Numeric(_) | Type::Const(..) | Type::Projection(_) => return Ok(()),
+            Type::Dyn(bounds, _) => {
+                for bound in bounds {
+                    self.resolve_trait(bound)?;
+                }
+                return Ok(());
+            }
             Type::Tensor(_, dims, _) => dims,
             Type::Named(n, args) => {
                 self.resolve(n, "type")?;
@@ -609,6 +618,16 @@ impl Scope<'_> {
                     self.expr(v)?;
                 }
             }
+            Update(n, fields, base) => {
+                self.resolve(&mut n.name, "type")?;
+                for ty in &mut n.type_args {
+                    self.ty(ty)?;
+                }
+                for (_, v) in fields {
+                    self.expr(v)?;
+                }
+                self.expr(base)?;
+            }
             Construct(_, v, _) | Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => {
                 self.expr(v)?
             }
@@ -676,9 +695,11 @@ impl Scope<'_> {
                             self.expr(value)?;
                             self.bind(name)?;
                         }
-                        Statement::Assign(_, index, _, v) => {
-                            if let Some(i) = index {
-                                self.expr(i)?;
+                        Statement::Assign(_, path, _, v) => {
+                            for step in path {
+                                if let Place::Index(i) = step {
+                                    self.expr(i)?;
+                                }
                             }
                             self.expr(v)?;
                         }

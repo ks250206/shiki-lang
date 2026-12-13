@@ -195,7 +195,7 @@ impl<'a> Validator<'a> {
                 self.locals.push((&name.text, value.ty, *mutable));
                 Ok(Action::Let(name.span, value))
             }
-            Statement::Assign(name, None, op, rhs) if self.extended => {
+            Statement::Assign(name, path, op, rhs) if path.is_empty() && self.extended => {
                 let slot = self.lookup(name)?;
                 let (_, ty, mutable) = self.locals[slot];
                 if !mutable {

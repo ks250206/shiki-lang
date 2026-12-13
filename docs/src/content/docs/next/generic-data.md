@@ -89,7 +89,7 @@ Some([10, 20])
 [30, 10, 20]
 ```
 
-- `push` は末尾に追加した配列を返し、`sorted` は昇順の配列を返します。元の配列は変わりません。整列対象は整数、浮動小数点数、`Bool`、`Char`、`String` です。
+- `push` は末尾に追加した配列を返し、`sorted` は昇順の配列を返します。元の配列は変わりません。整列対象は整数、浮動小数点数、`Bool`、`Char`、`String` と、それらを並べたタプル（左の要素から順に比較）です。
 - `slice(start, end)` は終端を含みません。範囲外や逆順なら `None` です。
 - `zip` は短い方の長さで止まります。`enumerate` は走査ごとに 0 から番号を付けます。
 - `continue` は次の反復へ進み、`break` は最も内側のループを抜けます。`while` の `continue` でも不変条件と減少量が検査されます。
@@ -140,5 +140,7 @@ fn main() effects { Console } {
 ```
 
 `sorted`、`sort_by_key` ともに浮動小数点の NaN を末尾にまとめます。NaN 同士は入力順を保ち、負のゼロは正のゼロより先に並びます。`sort_by` の場合は比較関数で順序を決めてください。
+
+複数のキーで並べる、一部のキーだけ降順にする、整列済みの配列を二分探索する、上位 `k` 件だけを取り出す場合は、[配列の並べ替えの補助](../arrays/)（`std.order.Reverse`、`binary_search`、`top_k`、`partition`、`group_by_key`）を使います。
 
 [実行例のソース](https://github.com/ks250206/shiki-lang/blob/main/examples/readings.shiki)

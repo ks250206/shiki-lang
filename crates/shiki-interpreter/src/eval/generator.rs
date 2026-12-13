@@ -110,6 +110,12 @@ impl<'a> Machine<'a> {
             Frame::Block(stmts, tail) => {
                 for (i, stmt) in stmts.iter().enumerate() {
                     if let Some(body) = deferred(stmt) {
+                        #[cfg(not(target_family = "wasm"))]
+                        if let Statement::Discard(e) = stmt
+                            && let Some(probes) = &vm.control.coverage
+                        {
+                            probes.hit(e.span);
+                        }
                         self.frames.push(Frame::Defer(self.env.len(), body));
                         self.env.push(ScopeFrame::new());
                     } else if let Statement::Discard(e) = stmt {

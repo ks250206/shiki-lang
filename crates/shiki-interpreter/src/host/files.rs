@@ -23,6 +23,8 @@ pub(super) struct Files {
     modify: Option<Dir>,
     // Whether every operation resolves paths from the same directory.
     unified: bool,
+    // Where Fs.create_temp_* places entries, when the policy names it.
+    temp: Option<Temp>,
 }
 
 /// The `files` policy entry: one root and the operations allowed in it.
@@ -31,6 +33,86 @@ pub(super) struct Files {
 pub(super) struct Grant {
     root: PathBuf,
     allow: Vec<String>,
+    /// The directory, relative to `root`, for temporary entries (ADR 0081).
+    #[serde(default)]
+    temp: Option<String>,
+}
+
+/// Where a policy places temporary entries (ADR 0081). Names are a prefix,
+/// a per-policy serial and a suffix, created exclusively, so a program cannot
+/// observe OS randomness through them and runs stay reproducible.
+struct Temp {
+    // Normalized path below the root with `/` separators; empty for the root.
+    area: String,
+    serial: AtomicU64,
+}
+
+/// The temporary entries of one execution (ADR 0081). All tasks of a run
+/// share it, and runs that share a policy never see each other's entries.
+/// When the last handle goes, at the end of `main` or while a panic
+/// unwinds, the entries the program left behind are removed.
+#[derive(Clone, Default)]
+pub(crate) struct Temporaries(Arc<Mutex<Registry>>);
+
+#[derive(Default)]
+struct Registry {
+    // The file root, cloned from the policy when the first entry is made.
+    root: Option<Dir>,
+    // Paths returned to the program and not yet removed, in creation order.
+    entries: Vec<String>,
+}
+
+impl Temporaries {
+    /// Remove every entry the program has not removed, newest first.
+    pub(crate) fn release(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).release();
+    }
+}
+
+impl Registry {
+    fn release(&mut self) {
+        if let Some(root) = &self.root {
+            for entry in self.entries.drain(..).rev() {
+                let _ = remove_entry(root, &entry);
+            }
+        }
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+const TEMP_ENTRIES: usize = 4096;
+const TEMP_ATTEMPTS: usize = 1024;
+
+/// A prefix or suffix of a temporary name: part of one path component.
+fn name_part<'a>(value: &'a str, what: &str, limit: usize) -> Result<&'a str> {
+    if value.len() > limit
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '\0'))
+    {
+        return Err(format!(
+            "temporary {what} must be at most {limit} bytes without '/', '\\', ':' or control characters"
+        )
+        .into());
+    }
+    Ok(value)
+}
+
+// Remove an entry without following symbolic links. A missing entry counts
+// as removed, so cleanup in defer stays idempotent with Fs.remove.
+fn remove_entry(dir: &Dir, path: &str) -> Result<()> {
+    match dir.symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => dir.remove_dir_all(path)?,
+        Ok(_) => dir.remove_file(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 // Distinguishes temporary files of concurrent replacements in one process.
@@ -335,6 +417,7 @@ impl Files {
             create: create.map(open).transpose()?,
             modify: modify.map(open).transpose()?,
             unified: false,
+            temp: None,
         })
     }
 
@@ -362,6 +445,25 @@ impl Files {
         if grant.allow.is_empty() {
             return Err("files.allow must name at least one permission".into());
         }
+        let temp = match &grant.temp {
+            Some(area) => {
+                let path = relative(area).map_err(|_| {
+                    "files.temp must be a relative path inside files.root".to_string()
+                })?;
+                let parts: Vec<_> = path
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(part) => part.to_str(),
+                        _ => None,
+                    })
+                    .collect();
+                Some(Temp {
+                    area: parts.join("/"),
+                    serial: AtomicU64::new(0),
+                })
+            }
+            None => None,
+        };
         let dir = Dir::open_ambient_dir(base.join(&grant.root), cap_std::ambient_authority())?;
         let share = |on: bool| -> Result<Option<Dir>> {
             Ok(if on { Some(dir.try_clone()?) } else { None })
@@ -371,7 +473,91 @@ impl Files {
             create: share(allowed[1])?,
             modify: share(allowed[2])?,
             unified: true,
+            temp,
         })
+    }
+
+    // Fs.create_temp_dir, Fs.create_temp_file and Fs.remove_temp. Creating
+    // needs create and modify, so every entry can also be cleaned up.
+    pub(super) fn temporary(
+        &self,
+        name: &str,
+        args: &[Value],
+        temporaries: &Temporaries,
+    ) -> Result<Value> {
+        let denied = || -> Error { format!("permission denied: {name}").into() };
+        let temp = self.temp.as_ref().ok_or_else(denied)?;
+        let modify = self.modify.as_ref().ok_or_else(denied)?;
+        let mut state = temporaries.0.lock().unwrap_or_else(|e| e.into_inner());
+        if name == "Fs.remove_temp" {
+            let path = relative(text(&args[0]))?;
+            let index = state
+                .entries
+                .iter()
+                .position(|entry| Path::new(entry) == path)
+                .ok_or("expected a path returned by Fs.create_temp_dir or Fs.create_temp_file")?;
+            remove_entry(modify, &state.entries[index])?;
+            state.entries.remove(index);
+            return Ok(Value::Lit(Literal::Unit));
+        }
+        let create = self.create.as_ref().ok_or_else(denied)?;
+        let directory = name == "Fs.create_temp_dir";
+        let prefix = name_part(text(&args[0]), "prefix", 64)?;
+        let suffix = if directory {
+            ""
+        } else {
+            name_part(text(&args[1]), "suffix", 32)?
+        };
+        if state.entries.len() >= TEMP_ENTRIES {
+            return Err("too many temporary entries (4096)".into());
+        }
+        if state.root.is_none() {
+            state.root = Some(modify.try_clone()?);
+        }
+        let mut private = cap_std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use cap_std::fs::DirBuilderExt;
+            private.mode(0o700);
+        }
+        if !temp.area.is_empty() {
+            private.recursive(true);
+            create.create_dir_with(&temp.area, &private)?;
+            private.recursive(false);
+            if !create.metadata(&temp.area)?.is_dir() {
+                return Err("files.temp is not a directory".into());
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for _ in 0..TEMP_ATTEMPTS {
+            let serial = temp.serial.fetch_add(1, Ordering::Relaxed) + 1;
+            let leaf = format!("{prefix}{serial}{suffix}");
+            let entry = if temp.area.is_empty() {
+                leaf
+            } else {
+                format!("{}/{leaf}", temp.area)
+            };
+            let made = if directory {
+                create.create_dir_with(&entry, &private)
+            } else {
+                create.open_with(&entry, &options).map(drop)
+            };
+            match made {
+                Ok(()) => {
+                    state.entries.push(entry.clone());
+                    return Ok(string(entry));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err("no free temporary name after 1024 attempts".into())
     }
 
     // Replace a regular file atomically: write a sibling temporary file and
@@ -463,9 +649,11 @@ impl Files {
         }
         let dir = match name {
             "Fs.lines" | "Fs.csv" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
-            | "Fs.metadata" => &self.read,
-            "Fs.remove" | "Fs.rename" | "Fs.append_text" => &self.modify,
-            "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" => &self.create,
+            | "Fs.metadata" | "Fs.open_reader" => &self.read,
+            "Fs.remove" | "Fs.rename" | "Fs.append_text" | "Fs.append_writer" => &self.modify,
+            "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" | "Fs.create_writer" => {
+                &self.create
+            }
             _ => unreachable!(),
         }
         .as_ref()
@@ -542,7 +730,25 @@ impl Files {
                     }
                 }
             }
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" => {
+            "Fs.append_writer" => {
+                if path.file_name().is_none() {
+                    return Err("cannot modify the granted root".into());
+                }
+                if !dir.symlink_metadata(path)?.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                let file = dir.open_with(path, OpenOptions::new().append(true))?;
+                let stat = file.metadata()?;
+                if !stat.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                return Ok(super::io::Writer::handle(file, true, limit));
+            }
+            "Fs.create_writer" => {
+                let file = dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
+                return Ok(super::io::Writer::handle(file, false, limit));
+            }
+            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" | "Fs.open_reader" => {
                 if !dir.symlink_metadata(path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
@@ -552,6 +758,9 @@ impl Files {
                 }
                 if name == "Fs.lines" {
                     return Lines::open(file, args.get(1));
+                }
+                if name == "Fs.open_reader" {
+                    return Ok(super::io::Reader::handle(file));
                 }
                 if name == "Fs.csv" {
                     return Records::open(file, &args[1], &args[2]);

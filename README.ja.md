@@ -86,7 +86,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [Edition 2026](scripts/edition_review.py) | `supported` | 規範文法・標準API・CLI・ABI 3とv0.9／v1.0開発版からの移行 | 実装に参加していないAIがLinuxとWASIで互換性122件を検査 |
 | [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode 文字列の検索・幅揃え、文字列と数値の書式、検査付き整数演算、有限な F64 の変換、三角関数とべき乗 | Unicodeとオーバーフローの結果を独立計算と照合 |
 | [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック、if let、while let、for、値を返す loop、代入、return、パイプ、再帰、Option・Result の合成 | 評価順・早期終了・トラップを検査 |
-| [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否を検査 |
+| [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体とそのフィールド代入・更新構文・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否、フィールド代入が別名に波及しないことを検査 |
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
@@ -97,6 +97,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価の zip・chain・flat_map・rev・step_by、短絡検索、数値集計、キーによる最小・最大、fold・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
+| [トレイトオブジェクト](crates/shiki-interpreter/tests/dyn_trait.rs) | `supported` | Send・Sync を指定できる dyn Trait を配列・フィールド・引数・戻り値に使い、オブジェクト安全性の検査と全ターゲットでのメソッド呼び出し | 変換の場所とオブジェクト安全性、アフィン値と等価比較の拒否、4 ターゲットでの呼び出し結果の一致を検査 |
 | [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザでの整形・検査・実行とイベントループに制御を返す非同期タスク | ブラウザ用の実行例と診断を検査 |
 | [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | キー範囲・最小と最大、順序付き Map・Set、永続的な二分ヒープ・両端キューとイテレーター変換 | キーの一意性・値の保持・不正なキーを検査 |
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
@@ -128,6 +129,8 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | Send 制約付き型付きチャネルと選択、値を保護する Mutex、セマフォ、Int・Bool・F64 のアトミック変数 | 中止時の資源解放と加算の範囲を検査 |
 | [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | TLS 付き HTTP/1.1・HTTP/2、接続元の許可、非同期ハンドラー、フォーム、HTML エスケープ、署名付き Cookie、静的ファイルと WebSocket | 証明書・接続先の権限・時間切れからの復帰を検査 |
 | [汎用ライブラリ](crates/shiki-interpreter/tests/crypto.rs) | `supported` | 正規表現、UUID、Latin-1・Windows-1252・Shift_JIS 復号、行ストリーム、環境変数、シード付き乱数と OS 乱数、暗号 | 既知の値・入力上限・権限拒否を検査 |
+| [ストリームとソケット](crates/shiki-interpreter/tests/io_streams.rs) | `supported` | ファイル・標準入出力・TCP・メモリ上のバッファに共通の組み込み Reader / Writer（効果はハンドルの型で決まる）、バッファ付きのファイル書き込み、ポリシーで範囲を限った UDP ソケット、枝刈りする {a,b} 対応の glob | 上限付きの読み取り、defer による書き出し、ファイル権限、ハンドルの効果、TCP の読み過ぎた分の共有、UDP の相手の許可と期限切れ、glob の枝刈りと照合関数との一致を検査 |
+| [OS とシグナル](crates/shiki-interpreter/tests/system.rs) | `supported` | ポリシーで許可したプラットフォーム・ホスト名・PID・ディレクトリ、defer で片付く一時ファイルと一時ディレクトリ、SIGINT・SIGTERM の待機と HTTP サーバーの段階的停止 | 項目ごとの許可・root の外へ出ないこと・排他的で非公開の一時項目・終了時の削除・シグナルの保留・HTTP の処理中要求の完了を検査 |
 | [ハッシュと識別子](crates/shiki-interpreter/tests/hash_ids.rs) | `supported` | 依存クレートなしの MD5・SHA-1（互換性専用）、SHA-2、SHA-3、BLAKE3、XXH64、XXH3-128、SipHash-2-4、HMAC と逐次ハッシュ、UUID v3/v4/v5、単調な ULID、偏りのない nanoid | RFC・FIPS・BLAKE3・xxHash・SipHash の公式ベクトルをインタプリタ、ネイティブ、Wasm で検査 |
 | [高精度数値計算](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 サイズ上限付き多倍長整数・有理数・十進数・外向き丸めの F64 区間 | 負の中間値の丸め・非正規数の包含・ゼロを含む区間の除算を検査 |
 | [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | CPU の F64 配列・ストライド付きビュー・ブロードキャスト・除算・行列積・単項演算・軸別集計 | 形状変更・負のステップ・不正な形状の組を検査 |
@@ -136,6 +139,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [AI 推論](crates/shiki-interpreter/tests/data_science.rs) | `supported` | Safetensors、射影付き多頭注意、学習済み位置埋め込み、シード指定の温度・top-k サンプリング | 注意重み・推論結果・不正なモデルの拒否を検査 |
 | [厳格な検証](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 純粋な部分言語の strict・Z3 証明書の再検査・行列の証明・IEEE 754 倍精度 | 反例・軸の置換・証明書の改変を検査 |
 | [開発ツールの拡張](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 lint・API 文書・計測・デバッグ・パーサー検査・診断の解説・依存更新・LSP 拡張 | CLI の出力・ステップ実行・依存の更新とエディター操作を検査 |
+| [テストランナー](crates/shiki-cli/tests/test_runner.rs) | `supported` | 名前による絞り込み、失敗したテストの再実行、@describe のグループと前後処理、リテラルのパラメーター、スナップショット、非同期テストとタイムアウト、監視モード、LCOV カバレッジ、JSON・JUnit 形式の結果 | 前後処理の順序と後始末、ケースごとの失敗、スナップショットの差分と更新、再実行の記録、タイムアウトと出力形式を検査 |
 | [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | インタプリタ・ネイティブ・WASI・JS の再開可能なジェネレーターと、インタプリタ・ネイティブ・WASI の defer | 再開、短絡、トラップ、中止時の後始末を検査 |
 | [メタプログラミング](crates/shiki-interpreter/tests/comptime.rs) | `supported` | 上限付きの整数・真偽値・文字列・配列のコンパイル時計算、モジュール・パッケージから公開できる衛生的な型付きマクロ | 変数の捕捉防止、引数の評価回数、算術と展開の上限を検査 |
 | [汎用の循環参照回収](crates/shiki-interpreter/tests/gc.rs) | `supported` | v1.37 ネイティブの管理ヒープ、循環参照の自動・手動回収、弱参照と FFI 固定 | 到達不能な循環、失効した参照、上限と固定バッファの寿命を検査 |

@@ -497,6 +497,9 @@ impl Direct<'_> {
         if code.is_none() {
             let (span, what) = match stmt {
                 Statement::Bind(p, _, _) => (p.span, "this destructuring pattern"),
+                Statement::Assign(name, path, ..) if Place::element(path).is_none() => {
+                    (name.span, "a field or nested element assignment")
+                }
                 Statement::Let { name, .. } | Statement::Assign(name, ..) => {
                     (name.span, "this binding")
                 }
@@ -565,9 +568,11 @@ impl Direct<'_> {
                 self.expr(e)?,
                 location(e.span)
             ),
-            Statement::Assign(n, index, op, rhs) => {
+            Statement::Assign(n, path, op, rhs) => {
                 // Evaluate and check the index before the RHS. A rebind in
                 // the RHS can change the length, so recheck before writing.
+                // Records and nested arrays are outside the direct subset.
+                let index = Place::element(path)?;
                 let id = local(&n.text);
                 if index.is_none() && op == "=" {
                     if let Some(kind) = crate::eval::self_mutate(n, rhs) {
@@ -753,7 +758,7 @@ fn describe(checked: &Checked<'_>, e: &Expr) -> String {
         Try(_) => "the ? operator".into(),
         Return(_) | Break(_) | Continue => "early exit (return, break, continue)".into(),
         Field(..) => "field access".into(),
-        Struct(..) | Validated(..) => "a struct value".into(),
+        Struct(..) | Validated(..) | Update(..) => "a struct value".into(),
         Unary(op, _) => format!("the operator '{op}'"),
         Binary(op, _, _) => format!("the operator '{op}'"),
         Apply(..) => "a call through a function value".into(),

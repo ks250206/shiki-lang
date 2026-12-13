@@ -15,7 +15,11 @@ pub const METHODS: &[&str] = &[
     "atan",
     "atan2",
     "back",
+    "binary_search",
+    "binary_search_by_key",
     "bit",
+    "bottom_k",
+    "bottom_k_by_key",
     "byte_len",
     "ceil",
     "chain",
@@ -60,6 +64,7 @@ pub const METHODS: &[&str] = &[
     "front",
     "get",
     "grad",
+    "group_by_key",
     "hvp",
     "hypot",
     "ifft",
@@ -116,6 +121,7 @@ pub const METHODS: &[&str] = &[
     "pad_end",
     "pad_start",
     "parent",
+    "partition",
     "peek",
     "pop",
     "pop_back",
@@ -199,6 +205,8 @@ pub const METHODS: &[&str] = &[
     "to_u64",
     "to_u8",
     "to_upper",
+    "top_k",
+    "top_k_by_key",
     "trailing_zeros",
     "trim",
     "trim_end",
@@ -618,6 +626,39 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             };
             (vec![key], output)
         }
+        // Sorting helpers (ADR 0091). The element or key must be an ordered
+        // key; the checker enforces it so the snapshot keeps one generic entry.
+        (Array(t), "binary_search") => (vec![*t.clone()], Ty::Result(Box::new(Int), Box::new(Int))),
+        (Array(t), "binary_search_by_key") => {
+            let key = fresh("K");
+            (
+                vec![key.clone(), Ty::pure_fn(vec![*t.clone()], Box::new(key))],
+                Ty::Result(Box::new(Int), Box::new(Int)),
+            )
+        }
+        (Array(t) | Iterator(t), "partition") => {
+            let part = Array(t.clone());
+            (
+                vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))],
+                Ty::Named(shiki_syntax::TUPLE.into(), vec![part.clone(), part]),
+            )
+        }
+        (Array(t) | Iterator(t), "group_by_key") => {
+            // G only needs `==`; the checker records it as a comparison.
+            let key = fresh("G");
+            (
+                vec![Ty::pure_fn(vec![*t.clone()], Box::new(key.clone()))],
+                Array(Box::new(Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![key, Array(t.clone())],
+                ))),
+            )
+        }
+        (Array(t) | Iterator(t), "top_k" | "bottom_k") => (vec![Int], Array(t.clone())),
+        (Array(t) | Iterator(t), "top_k_by_key" | "bottom_k_by_key") => (
+            vec![Int, Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")))],
+            Array(t.clone()),
+        ),
         (Array(t), "sort_by") => (
             vec![Ty::pure_fn(vec![*t.clone(), *t.clone()], Box::new(Int))],
             ty.clone(),
@@ -837,6 +878,8 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
         "Mutex" | "Semaphore" => &["new", "with"],
         "Dns" => &["resolve"],
         "Smtp" => &["send"],
+        "Sys" => &["platform", "hostname", "pid", "cwd", "home_dir", "temp_dir"],
+        "Signal" => &["listen", "next"],
         "Https" => &["get", "listen", "connect", "request"],
         "Http2" => &["connect"],
         "Http3" => &["request"],
@@ -853,11 +896,27 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "accept",
             "respond",
             "close",
+            "shutdown",
+            "drain",
             "request",
             "while_open",
             "worker_limit",
         ],
         "Serial" => &["open", "open_with", "read", "write", "close"],
+        "Io" => &[
+            "read",
+            "read_until",
+            "read_line",
+            "write",
+            "flush",
+            "close",
+            "stdin",
+            "stdout",
+            "stderr",
+            "buffer",
+            "contents",
+        ],
+        "Udp" => &["bind", "send_to", "recv_from", "local_address", "close"],
         "Tcp" => &[
             "exchange",
             "connect",
@@ -1066,6 +1125,12 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "remove",
             "replace_text",
             "replace_bytes",
+            "open_reader",
+            "create_writer",
+            "append_writer",
+            "create_temp_dir",
+            "create_temp_file",
+            "remove_temp",
         ],
         "C" => &["abs"],
         "Wit" => &["apply", "call", "call_unit"],

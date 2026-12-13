@@ -85,6 +85,35 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
 }
 
 #[test]
+fn hover_shows_trait_objects() {
+    // ADR 0080: hover and diagnostics spell trait objects as written.
+    let dir = std::env::temp_dir().join("shiki LSP dyn");
+    let main = Url::from_file_path(dir.join("main.shiki"))
+        .unwrap()
+        .to_string();
+    let text = "trait Shape { fn area(self: Self) -> F64 }\nstruct Dot {}\nimpl Shape for Dot { fn area(self: Self) -> F64 { 0.0 } }\nfn main() { let s: dyn Shape + Send = Dot {}; let xs: Array[dyn Shape] = [s]; let n = xs.len() }";
+    let pos = |s: &str| json!({"line":3,"character":text.split('\n').nth(3).unwrap().split(s).next().unwrap().encode_utf16().count()});
+    let params = |s: &str| json!({"textDocument":{"uri":main},"position":pos(s)});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":text,"version":1}}}),
+        json!({"id":2,"method":"textDocument/hover","params":params("s: dyn")}),
+        json!({"id":3,"method":"textDocument/hover","params":params("xs: Array")}),
+        json!({"id":4,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
+    assert_eq!(result(2)["contents"]["value"], "s: dyn Shape + Send");
+    assert_eq!(result(3)["contents"]["value"], "xs: Array[dyn Shape]");
+    let report = responses
+        .iter()
+        .find(|r| r["params"]["uri"] == main)
+        .unwrap();
+    assert_eq!(report["params"]["diagnostics"], json!([]));
+}
+
+#[test]
 fn registry_definitions_are_virtual_and_limited_to_loaded_sources() {
     use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir().unwrap();
@@ -286,6 +315,29 @@ fn rename_checks_identity_in_both_directions_and_preserves_shadowing() {
             .len(),
         2
     );
+}
+
+#[test]
+fn signature_help_works_while_typing_in_test_groups_and_cases() {
+    for incomplete in [
+        "fn add(a:Int,b:Int)->Int{a+b}\n@test(cases = [(1, 2), (3, 4)], timeout_ms = 5)\nfn adds(x: Int, y: Int) { assert add(x, ",
+        "fn add(a:Int,b:Int)->Int{a+b}\n@describe(\"math\") {\n  @before_each\n  fn setup() -> Int { 1 }\n  @after_each\n  fn done(n: Int) {}\n  @describe(\"inner\") {\n    @test\n    fn first(n: Int) { assert add(n, 2) == 3 }\n    @test(snapshot)\n    fn adds(n: Int) -> String { add(n, ",
+    ] {
+        let line = incomplete.matches('\n').count();
+        let result = editor_session(
+            incomplete,
+            false,
+            vec![(
+                "textDocument/signatureHelp",
+                json!({"position":{"line":line,"character":1000}}),
+            )],
+        );
+        assert_eq!(result[1]["activeParameter"], 1, "{incomplete}");
+        assert_eq!(
+            result[1]["signatures"][0]["label"], "add(a: Int, b: Int) -> Int",
+            "{incomplete}"
+        );
+    }
 }
 
 #[test]
@@ -493,4 +545,90 @@ fn imported_macro_completion_and_definition_use_overlays_even_after_constant_fol
         .find(|r| r["params"]["uri"] == main && r["params"]["version"] == 1)
         .unwrap();
     assert_eq!(diagnostics["params"]["diagnostics"], json!([]));
+}
+
+#[test]
+fn field_writes_and_updates_resolve_fields_and_rename_their_variables() {
+    let src = "struct P { x: Int, y: Int }\nfn main() {\n  let mut p = P { x: 1, y: 2 }\n  p.x += 1\n  let q = P { y: p.y, ..p }\n  assert q.x == 2\n}";
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"x += 1")}),
+            ),
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"y: p.y")}),
+            ),
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"p }")}),
+            ),
+            (
+                "textDocument/references",
+                json!({"position":loc(src,"x: Int"),"context":{"includeDeclaration":false}}),
+            ),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"p.x"),"newName":"point"}),
+            ),
+            // A field is not a local: it is never renamed from a use site.
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"x += 1"),"newName":"z"}),
+            ),
+            ("textDocument/hover", json!({"position":loc(src,"x += 1")})),
+            // `..` spreads a base: complete values, not methods of `..`.
+            (
+                "textDocument/completion",
+                json!({"position":loc(src,"p }")}),
+            ),
+        ],
+    );
+    assert_eq!(result[1]["range"]["start"], loc(src, "x: Int"));
+    assert_eq!(result[2]["range"]["start"], loc(src, "y: Int"));
+    assert_eq!(result[3]["range"]["start"], loc(src, "p = P"));
+    let refs: Vec<_> = result[4]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["range"]["start"].clone())
+        .collect();
+    assert_eq!(
+        refs,
+        [loc(src, "x: 1"), loc(src, "x += 1"), loc(src, "x == 2")]
+    );
+    let edits = result[5]["changes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    let starts: Vec<_> = edits.iter().map(|e| e["range"]["start"].clone()).collect();
+    assert_eq!(
+        starts,
+        [
+            loc(src, "p = P"),
+            loc(src, "p.x"),
+            loc(src, "p.y"),
+            loc(src, "p }")
+        ]
+    );
+    assert!(result[6].is_null());
+    assert_eq!(result[7]["contents"]["value"], "x: Int");
+    let labels: Vec<_> = result[8]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect();
+    assert!(
+        labels.contains(&"true") && !labels.contains(&"len"),
+        "{labels:?}"
+    );
 }

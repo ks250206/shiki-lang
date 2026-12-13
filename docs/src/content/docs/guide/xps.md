@@ -25,7 +25,7 @@ async fn load(path: String) -> Result[Array[xps.Spectrum], String] effects { Asy
 背景はスペクトルと同じ長さの配列で返ります。
 
 - `xps.shirley(s, xps.shirley_options())`：反復 Shirley 背景（反復上限と収束判定は `ShirleyOptions`）
-- `xps.tougaard(s, xps.tougaard_options())`：Tougaard の普遍断面積（`b` 2866 eV²、`c` 1643 eV²）。`match_end` を `true` にすると、高結合エネルギー側の端に合うよう `b` を調整します。4096 点まで
+- `xps.tougaard(s, xps.tougaard_options())`：Tougaard の普遍断面積（`b` 2866 eV²、`c` 1643 eV²）。`match_end` を `true` にすると（`xps.TougaardOptions { match_end: true, ..xps.tougaard_options() }`）、高結合エネルギー側の端に合うよう `b` を調整します。4096 点まで
 - `xps.linear_background(s)`：両端を結ぶ直線
 
 ピークは `Component`（中心、FWHM、面積、形状）で初期値を与えます。形状は `Sum(eta)`（擬 Voigt）、`Product(m)`（Gaussian–Lorentzian 積）、`Tail(alpha)`（Doniach–Šunjić、高結合エネルギー側に裾を引く）です。スピン軌道分裂は `xps.p_doublet`・`d_doublet`・`f_doublet` が面積比 2:1・3:2・4:3、分裂幅固定の `Doublet` を作ります。分裂幅や面積比を当てはめるには `vary_splitting`・`vary_ratio` を `true` にします。

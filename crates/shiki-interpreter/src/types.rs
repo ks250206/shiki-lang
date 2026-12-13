@@ -38,6 +38,17 @@ pub enum Ty {
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Var(usize),
+    /// A trait object (ADR 0080): the trait and the markers it promises.
+    /// Erased at run time, where the concrete value keeps its nominal tag.
+    Dyn(String, Markers),
+}
+
+/// The Send and Sync markers a trait object promises (ADR 0080). A value
+/// enters such a slot only if its concrete type implements each of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Markers {
+    pub send: bool,
+    pub sync: bool,
 }
 
 impl fmt::Display for Ty {
@@ -99,6 +110,16 @@ impl fmt::Display for Ty {
             Self::Option(t) => write!(f, "Option[{t}]"),
             Self::Result(t, e) => write!(f, "Result[{t}, {e}]"),
             Self::Var(_) => f.write_str("_"),
+            Self::Dyn(name, markers) => {
+                write!(f, "dyn {}", display_name(name))?;
+                if markers.send {
+                    f.write_str(" + Send")?;
+                }
+                if markers.sync {
+                    f.write_str(" + Sync")?;
+                }
+                Ok(())
+            }
             _ => write!(f, "{self:?}"),
         }
     }
@@ -162,8 +183,18 @@ impl Ty {
             }
         })))
     }
+    /// An ordered key (ADR 0091): a number, Char, Bool or String, a tuple of
+    /// ordered keys, or `std.order.Reverse` of one. `<` stays scalar-only.
     pub(crate) fn ordered(&self) -> bool {
-        self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String)
+        match self {
+            Self::Named(name, args) if name == shiki_syntax::TUPLE => {
+                !args.is_empty() && args.iter().all(Self::ordered)
+            }
+            Self::Named(name, args) if shiki_syntax::is_reverse(name) => {
+                args.len() == 1 && args[0].ordered()
+            }
+            _ => self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String),
+        }
     }
 
     pub fn numeric(&self) -> bool {
@@ -215,9 +246,27 @@ impl Ty {
     pub fn ambiguous(&self) -> bool {
         self.any_var(|_| true)
     }
+    /// Whether a trait object occurs anywhere in this type (ADR 0080).
+    /// Only such expected types steer the checking of an expression.
+    pub fn mentions_dyn(&self) -> bool {
+        match self {
+            Self::Dyn(..) => true,
+            Self::Shape(_, args) | Self::Named(_, args) => args.iter().any(Self::mentions_dyn),
+            Self::Deque(t)
+            | Self::BinaryHeap(t)
+            | Self::Set(t)
+            | Self::Option(t)
+            | Self::Array(t)
+            | Self::Iterator(t)
+            | Self::Shared(_, t) => t.mentions_dyn(),
+            Self::Function(p, r, _) => p.iter().any(Self::mentions_dyn) || r.mentions_dyn(),
+            Self::Result(t, e) | Self::Map(t, e) => t.mentions_dyn() || e.mentions_dyn(),
+            _ => false,
+        }
+    }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Inference {
     pub copy_required: Vec<(Ty, Span, &'static str)>,
     variables: Vec<Option<Ty>>,
@@ -302,6 +351,18 @@ impl Inference {
                 format!("expected {left}, found {right}"),
             )),
         }
+    }
+
+    /// Unify completely or leave every variable unchanged. A call or
+    /// literal uses it to adopt an expected type that mentions a trait
+    /// object before its arguments are checked (ADR 0080).
+    pub fn try_unify(&mut self, expected: &Ty, actual: &Ty) -> bool {
+        let saved = self.variables.clone();
+        let unified = self.unify(expected, actual, Span::default()).is_ok();
+        if !unified {
+            self.variables = saved;
+        }
+        unified
     }
 }
 
@@ -397,6 +458,9 @@ pub struct Globals<'a> {
     pub copy_slots: HashMap<String, HashSet<usize>>,
     pub methods: HashMap<String, HashMap<String, Signature<'a>>>,
     pub traits: HashMap<String, Interface>,
+    /// Every declared trait, with the reason it cannot be a trait object
+    /// (`None` when it can). Known before any type is lowered (ADR 0080).
+    dyn_traits: HashMap<String, Option<String>>,
     implemented: HashMap<(String, String), &'a Impl>,
     pub operations: HashMap<String, (Span, Ty)>,
     pub functions: HashMap<String, Signature<'a>>,
@@ -422,11 +486,14 @@ pub struct Globals<'a> {
     layout: ModuleLayout,
     owners: HashMap<String, usize>,
     private_fields: HashMap<String, HashSet<String>>,
+    /// Source declarations of record fields, for editor navigation.
+    field_spans: HashMap<(String, String), Span>,
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
 pub(crate) const PROCESS_OUTPUT: &str = "@host::ProcessOutput";
 pub(crate) const FILE_METADATA: &str = "@host::FileMetadata";
+pub(crate) const PLATFORM: &str = "@host::Platform";
 
 pub fn display_name(name: &str) -> String {
     let name = name.strip_prefix("@host::").unwrap_or(name);
@@ -486,6 +553,11 @@ impl<'a> Globals<'a> {
                 ));
             }
         }
+        // Field and alias types may name a trait object before the traits
+        // themselves are collected. Object safety is purely syntactic.
+        for t in &program.traits {
+            g.dyn_traits.insert(t.name.text.clone(), object_safety(t));
+        }
         for name in program
             .structs
             .iter()
@@ -537,7 +609,7 @@ impl<'a> Globals<'a> {
         for (name, fields) in [
             (
                 PROCESS_OUTPUT,
-                [
+                vec![
                     ("code", Ty::Int),
                     ("stdout", Ty::String),
                     ("stderr", Ty::String),
@@ -545,10 +617,20 @@ impl<'a> Globals<'a> {
             ),
             (
                 FILE_METADATA,
-                [
+                vec![
                     ("size", Ty::Int),
                     ("modified_ms", Ty::Int),
                     ("kind", Ty::String),
+                ],
+            ),
+            // ADR 0081: the executing host, read through Sys.platform.
+            (
+                PLATFORM,
+                vec![
+                    ("os", Ty::String),
+                    ("arch", Ty::String),
+                    ("family", Ty::String),
+                    ("cpu_count", Ty::Int),
                 ],
             ),
         ] {
@@ -602,6 +684,10 @@ impl<'a> Globals<'a> {
                     ));
                 }
                 columns.push((field.text.as_str(), label));
+                if !field.text.starts_with('@') {
+                    g.field_spans
+                        .insert((s.name.text.clone(), field.text.clone()), field.span);
+                }
                 if !field.public {
                     g.private_fields
                         .entry(s.name.text.clone())
@@ -716,6 +802,7 @@ impl<'a> Globals<'a> {
                 g.signature(f, f.name.public, HashMap::new())?,
             );
         }
+        crate::testing::validate(&g, program)?;
         Ok(g)
     }
 
@@ -742,13 +829,6 @@ impl<'a> Globals<'a> {
             .map(|t| self.ty(t, scope))
             .transpose()?
             .unwrap_or(Ty::Unit);
-        if f.test && (!params.is_empty() || result != Ty::Unit) {
-            return Err(Diagnostic::new(
-                "SHK-T002",
-                f.name.span,
-                "@test requires a parameterless Unit function",
-            ));
-        }
         Ok(Signature {
             items,
             function: f,
@@ -793,6 +873,62 @@ impl<'a> Globals<'a> {
         self.variants.get(tag).map(|v| v.0.as_str())
     }
 
+    // A marker is the built-in Send or Sync, never a declared trait that
+    // shadows it. Only markers may follow the trait of a trait object.
+    fn dyn_marker(&self, name: &Name) -> bool {
+        matches!(name.text.as_str(), "Send" | "Sync") && !self.dyn_traits.contains_key(&name.text)
+    }
+
+    fn trait_object(&self, bounds: &[Name]) -> Fallible<Ty> {
+        let (principal, rest) = bounds.split_first().expect("parsed trait object");
+        let shown = display_name(&principal.text);
+        match self.dyn_traits.get(&principal.text) {
+            Some(None) => {}
+            Some(Some(reason)) => {
+                return Err(trait_error(
+                    principal,
+                    format!("trait '{shown}' cannot be used as dyn {shown}: {reason}"),
+                ));
+            }
+            None if self.dyn_marker(principal) => {
+                return Err(trait_error(
+                    principal,
+                    "dyn requires a declared trait; Send and Sync can only follow it",
+                ));
+            }
+            None if self.names.contains(&principal.text) => {
+                return Err(trait_error(
+                    principal,
+                    format!("dyn requires a trait, found type '{shown}'"),
+                ));
+            }
+            None => {
+                return Err(Diagnostic::new(
+                    "SHK-N001",
+                    principal.span,
+                    format!("unknown trait '{shown}'"),
+                ));
+            }
+        }
+        let mut markers = Markers::default();
+        for bound in rest {
+            let slot = match bound.text.as_str() {
+                "Send" if self.dyn_marker(bound) => &mut markers.send,
+                "Sync" if self.dyn_marker(bound) => &mut markers.sync,
+                _ => {
+                    return Err(trait_error(
+                        bound,
+                        "a trait object names one trait; only Send and Sync may follow it",
+                    ));
+                }
+            };
+            if std::mem::replace(slot, true) {
+                return Err(trait_error(bound, "duplicate trait bound"));
+            }
+        }
+        Ok(Ty::Dyn(principal.text.clone(), markers))
+    }
+
     pub fn ty(&self, syntax: &Type, scope: TypeScope<'_>) -> Fallible<Ty> {
         let ty = self.lower_type(syntax, scope)?;
         if let Some(span) = syntax.span() {
@@ -821,6 +957,7 @@ impl<'a> Globals<'a> {
                 return Ok(Ty::tensor(*dt, shape));
             }
             Type::Projection(n) => return self.projection(n, scope),
+            Type::Dyn(bounds, _) => return self.trait_object(bounds),
             Type::Named(n, args) => (n, args),
             Type::Function(params, r, row) => {
                 return Ok(Ty::Function(
@@ -929,7 +1066,7 @@ impl<'a> Globals<'a> {
             }
             if args.is_empty() {
                 // User declarations and type parameters retain precedence.
-                if let Some(record) = [PROCESS_OUTPUT, FILE_METADATA]
+                if let Some(record) = [PROCESS_OUTPUT, FILE_METADATA, PLATFORM]
                     .into_iter()
                     .find(|record| display_name(record) == *name)
                 {
@@ -942,6 +1079,13 @@ impl<'a> Globals<'a> {
                     "TcpChunks",
                     "FileLines",
                     "CsvRecords",
+                    "FileReader",
+                    "FileWriter",
+                    "Stdin",
+                    "Stdout",
+                    "Stderr",
+                    "ByteBuffer",
+                    "UdpSocket",
                     "HttpClient",
                     "HttpServer",
                     "HttpExchange",
@@ -1092,13 +1236,35 @@ impl Globals<'_> {
         self.owners.get(record) == Some(&self.layout.module(site))
     }
 
-    pub fn field(&self, record: &str, field: &Name) -> Fallible<&Ty> {
-        if !self.owns(record, field.span)
+    /// Whether the methods of a trait may be called at `site`: the trait is
+    /// public or declared in the calling module.
+    pub fn trait_visible(&self, name: &str, site: Span) -> bool {
+        self.traits
+            .get(name)
+            .is_some_and(|t| t.public || t.module == self.layout.module(site))
+    }
+
+    /// A private field read or written outside its defining module.
+    pub fn private_field(&self, record: &str, field: &str, site: Span) -> bool {
+        !self.owns(record, site)
             && self
                 .private_fields
                 .get(record)
-                .is_some_and(|fields| fields.contains(&field.text))
-        {
+                .is_some_and(|fields| fields.contains(field))
+    }
+
+    pub fn field_declarations(&self) -> impl Iterator<Item = Span> + '_ {
+        self.field_spans.values().copied()
+    }
+
+    pub fn field_declaration(&self, record: &str, field: &str) -> Option<Span> {
+        self.field_spans
+            .get(&(record.to_owned(), field.to_owned()))
+            .copied()
+    }
+
+    pub fn field(&self, record: &str, field: &Name) -> Fallible<&Ty> {
+        if self.private_field(record, &field.text, field.span) {
             return Err(Diagnostic::new(
                 "SHK-N004",
                 field.span,
@@ -1123,10 +1289,12 @@ impl Globals<'_> {
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Projection(..) | Ty::Param(_) => !seen.is_empty(),
+            // A trait promises no equality between its implementations.
             Ty::Resource(_)
             | Ty::Shared(..)
             | Ty::BinaryHeap(_)
             | Ty::Iterator(_)
+            | Ty::Dyn(..)
             | Ty::Function(..) => false,
             Ty::Deque(t) | Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
@@ -1156,6 +1324,9 @@ pub struct Interface {
     intrinsic: bool,
     items: HashSet<String>,
     public: bool,
+    /// The module that declares the trait; a private trait's methods are
+    /// callable only there, also through a trait object (ADR 0080).
+    module: usize,
     pub methods: HashMap<String, Requirement>,
 }
 
@@ -1211,6 +1382,12 @@ impl<'a> Globals<'a> {
             if !visited.insert((std::ptr::from_ref(ty), required)) {
                 continue;
             }
+            if self.stream_bound(required) {
+                if !self.stream(ty, required, available) {
+                    return false;
+                }
+                continue;
+            }
             if self.intrinsic(required) {
                 if !self.transfer(ty, required, available) {
                     return false;
@@ -1240,6 +1417,13 @@ impl<'a> Globals<'a> {
                         pending.push((&args[i], &needed.text));
                     }
                 }
+                // A trait object implements its own trait, so it satisfies
+                // a bound such as `S: Shape` (ADR 0080).
+                Ty::Dyn(name, _) => {
+                    if name != required {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
@@ -1248,12 +1432,13 @@ impl<'a> Globals<'a> {
 
     fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {
         let mut names = self.names.clone();
-        for name in transfer::MARKERS {
+        for name in transfer::MARKERS.into_iter().chain(transfer::STREAMS) {
             self.traits.insert(
                 name.into(),
                 Interface {
                     intrinsic: true,
                     public: true,
+                    module: 0,
                     items: HashSet::new(),
                     methods: HashMap::new(),
                 },
@@ -1318,6 +1503,7 @@ impl<'a> Globals<'a> {
                     intrinsic: false,
                     items,
                     public: t.name.public,
+                    module: self.layout.module(t.name.span),
                     methods,
                 },
             );
@@ -1348,6 +1534,12 @@ impl<'a> Globals<'a> {
                 ));
             }
             let interface = if let Some(n) = &i.interface {
+                if self.stream_bound(&n.text) {
+                    return Err(trait_error(
+                        n,
+                        "Reader and Writer are implemented only by built-in stream handles",
+                    ));
+                }
                 if self.intrinsic(&n.text) {
                     return Err(trait_error(
                         n,
@@ -1467,6 +1659,38 @@ impl<'a> Globals<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Why a trait cannot be used as `dyn Trait`, or `None` when it can
+/// (ADR 0080). Calls through a trait object know only the receiver, so
+/// `Self` may appear solely as the receiver. Associated types would need
+/// a binding syntax such as `dyn Source[Item = Int]`, which is not offered.
+fn object_safety(t: &Trait) -> Option<String> {
+    if let Some(item) = t.associated.first() {
+        return Some(format!("it declares the associated type '{}'", item.text));
+    }
+    for m in &t.methods {
+        if m.params.iter().skip(1).any(|(_, ty)| mentions_self(ty)) {
+            return Some(format!(
+                "method '{}' takes Self in a parameter other than self",
+                m.name.text
+            ));
+        }
+        if m.result.as_ref().is_some_and(mentions_self) {
+            return Some(format!("method '{}' returns Self", m.name.text));
+        }
+    }
+    None
+}
+
+fn mentions_self(ty: &Type) -> bool {
+    match ty {
+        Type::Named(n, args) => n.text == "Self" || args.iter().any(mentions_self),
+        Type::Projection(n) => n.text.split('.').next() == Some("Self"),
+        Type::Function(args, result, _) => args.iter().any(mentions_self) || mentions_self(result),
+        Type::Tensor(_, dims, _) => dims.iter().any(mentions_self),
+        Type::Numeric(_) | Type::Const(..) | Type::Dyn(..) => false,
     }
 }
 

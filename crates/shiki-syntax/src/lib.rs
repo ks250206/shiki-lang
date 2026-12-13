@@ -252,13 +252,16 @@ pub enum Type {
     Numeric(Numeric),
     Named(Name, Vec<Type>),
     Function(Vec<Type>, Box<Type>, EffectRow),
+    /// `dyn Trait`, optionally `+ Send` and `+ Sync` (ADR 0080). The first
+    /// name is the trait; the span covers the whole type from `dyn`.
+    Dyn(Vec<Name>, Span),
 }
 
 impl Type {
     pub fn span(&self) -> Option<Span> {
         match self {
             Self::Named(n, _) | Self::Projection(n) => Some(n.span),
-            Self::Const(_, s) | Self::Tensor(_, _, s) => Some(*s),
+            Self::Const(_, s) | Self::Tensor(_, _, s) | Self::Dyn(_, s) => Some(*s),
             Self::Numeric(_) | Self::Function(..) => None,
         }
     }
@@ -327,10 +330,78 @@ pub struct Enum {
     pub variants: Vec<(Name, Vec<Type>)>,
 }
 
+/// The test-runner role of a test item (ADR 0087).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TestRole {
+    #[default]
+    Test,
+    BeforeEach,
+    AfterEach,
+}
+
+/// A closed literal argument of a parameterized test case. Cases are never
+/// evaluated expressions, so their values follow from the syntax alone.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaseValue {
+    Lit(Literal),
+    Tuple(Vec<CaseValue>),
+    Array(Vec<CaseValue>),
+}
+
+impl std::fmt::Display for CaseValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |f: &mut std::fmt::Formatter<'_>, items: &[CaseValue]| {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{item}")?;
+            }
+            Ok(())
+        };
+        match self {
+            Self::Lit(Literal::String(s)) => write!(f, "{s:?}"),
+            Self::Lit(Literal::Char(c)) => write!(f, "{c:?}"),
+            Self::Lit(Literal::Int(n)) => write!(f, "{n}"),
+            Self::Lit(Literal::Float(x)) => write!(f, "{x:?}"),
+            Self::Lit(Literal::Bool(b)) => write!(f, "{b}"),
+            Self::Lit(other) => write!(f, "{other:?}"),
+            Self::Tuple(items) => {
+                f.write_str("(")?;
+                list(f, items)?;
+                f.write_str(")")
+            }
+            Self::Array(items) => {
+                f.write_str("[")?;
+                list(f, items)?;
+                f.write_str("]")
+            }
+        }
+    }
+}
+
+/// `@test(...)`, `@before_each` and `@after_each` options and the enclosing
+/// `@describe` groups. A plain top-level `@test` has no attributes.
+#[derive(Clone, Debug, Default)]
+pub struct TestAttrs {
+    pub role: TestRole,
+    /// Enclosing `@describe` names, outermost first.
+    pub groups: Vec<String>,
+    /// `@test(cases = [...])`: one value per case with its source span.
+    pub cases: Option<Vec<(Span, CaseValue)>>,
+    /// `@test(timeout_ms = N)`: overrides `shiki test --timeout-ms`.
+    pub timeout_ms: Option<u32>,
+    /// `@test(snapshot)`: the String result is compared with a stored snapshot.
+    pub snapshot: bool,
+}
+
 #[derive(Debug)]
 pub struct Function {
     pub name: Name,
+    /// Every test-runner item: `@test`, `@before_each` and `@after_each`.
+    /// `testing` tells them apart; `None` is a plain top-level `@test`.
     pub test: bool,
+    pub testing: Option<Box<TestAttrs>>,
     /// A specification-only function: verified and erased (ADR 0074).
     pub ghost: bool,
     pub asynchronous: bool,
@@ -346,6 +417,14 @@ pub struct Function {
     pub ensures: Vec<Expr>,
     pub decreases: Option<Expr>,
     pub body: Expr,
+}
+
+impl Function {
+    /// The test-runner role, or `None` for an ordinary function.
+    pub fn test_role(&self) -> Option<TestRole> {
+        self.test
+            .then(|| self.testing.as_ref().map_or(TestRole::Test, |t| t.role))
+    }
 }
 
 /// All three forms use the same checked loop body and cleanup path.
@@ -389,8 +468,11 @@ impl Expr {
                     | Statement::Bind(_, _, value)
                     | Statement::Let { value, .. }
                     | Statement::Discard(value) => visit(value),
-                    Statement::Assign(_, i, _, v) => {
-                        i.as_deref().is_some_and(&mut visit) || visit(v)
+                    Statement::Assign(_, path, _, v) => {
+                        path.iter().any(|step| match step {
+                            Place::Index(i) => visit(i),
+                            Place::Field(_) => false,
+                        }) || visit(v)
                     }
                 }) || tail.as_deref().is_some_and(visit)
             }
@@ -408,6 +490,7 @@ impl Expr {
                         .any(|a| visit(&a.body) || a.guard.as_ref().is_some_and(&mut visit))
             }
             Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| visit(v)),
+            Update(_, fields, base) => fields.iter().any(|(_, v)| visit(v)) || visit(base),
             Call(_, a) | Array(a) => a.iter().any(visit),
             Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
             Index(x, y) | Binary(_, x, y) => visit(x) || visit(y),
@@ -463,6 +546,9 @@ pub enum ExprKind {
     Struct(Callee, Vec<(Name, Expr)>),
     /// Emitted only in the success branch of a checked constructor.
     Validated(Callee, Vec<(Name, Expr)>),
+    /// `S { f: v, ..base }`: a copy of `base` with the listed fields replaced.
+    /// The fields are evaluated in source order, then the base.
+    Update(Callee, Vec<(Name, Expr)>, Box<Expr>),
     Field(Box<Expr>, Name),
     /// Also used for await and for statement-only `yield` and `defer`.
     Unary(String, Box<Expr>),
@@ -489,9 +575,31 @@ pub enum Statement {
         annotation: Option<Type>,
         value: Expr,
     },
-    Assign(Name, Option<Box<Expr>>, String, Expr),
+    /// `x = v`, `xs[i] += v` or `p.items[i].x = v`: the target is a mutable
+    /// local with zero or more projections, applied left to right.
+    Assign(Name, Vec<Place>, String, Expr),
     Assert(Expr),
     Discard(Expr),
+}
+
+/// One projection of an assignment target. Writing through it replaces the
+/// projected part of a copy-on-write value, never storage shared by an alias.
+#[derive(Debug)]
+pub enum Place {
+    Field(Name),
+    Index(Expr),
+}
+
+impl Place {
+    /// `x = v` (no index) or `xs[i] = v`: the targets that predate field
+    /// assignment, which keep their specialized lowering in every backend.
+    pub fn element(path: &[Place]) -> Option<Option<&Expr>> {
+        match path {
+            [] => Some(None),
+            [Place::Index(i)] => Some(Some(i)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]

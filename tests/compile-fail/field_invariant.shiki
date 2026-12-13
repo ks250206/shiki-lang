@@ -1,0 +1,3 @@
+// SHK-T012
+struct Range { lo: Int, hi: Int, invariant lo <= hi }
+fn widen(r: Range) -> Range { let mut w = r; w.hi += 1; w }

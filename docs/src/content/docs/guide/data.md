@@ -29,6 +29,62 @@ fn main() effects { Console } {
 
 フィールドが同じでも、別の名前で宣言した構造体は異なる型です。構造体は値として渡され、変数に新しい値を代入しても以前の値を持つほかの変数には影響しません。
 
+## フィールドを書き換える
+
+`let mut` で宣言した変数では、`p.x = 値` でフィールドを書き換えられます。`+=`、`-=`、`*=`、`/=`、`%=` も使えます。`s.origin.x` のように入れ子のフィールドや、`s.points[1].y` のように配列の要素を経由した場所にも代入できます。
+
+```shiki title="shape.shiki"
+struct Point { x: Int, y: Int }
+struct Shape { origin: Point, points: Array[Point] }
+
+fn main() effects { Console } {
+  let mut s = Shape { origin: Point { x: 0, y: 0 }, points: [Point { x: 1, y: 1 }, Point { x: 2, y: 2 }] }
+  let before = s
+  s.origin.x = 5
+  s.points[1].y *= 10
+  println(s)
+  println(before)
+}
+```
+
+```text title="実行結果"
+Shape { origin: Point { x: 5, y: 0 }, points: [Point { x: 1, y: 1 }, Point { x: 2, y: 20 }] }
+Shape { origin: Point { x: 0, y: 0 }, points: [Point { x: 1, y: 1 }, Point { x: 2, y: 2 }] }
+```
+
+代入は変数 `s` が持つ値だけを変えます。代入前にコピーした `before`、関数に渡した値、`for` で走査中の配列には影響しません。`let` で宣言した変数への代入は `SHK-T004` です。
+
+左辺の添字は左から順に評価し、そのたびに範囲を確かめます。次に複合代入なら古い値を読み、最後に右辺を評価して書き込みます。範囲外の添字は右辺を評価する前に `SHK-R007` で止まり、値は変わりません。
+
+## 一部のフィールドだけ変えた値を作る
+
+`Point { y: 0, ..p }` は、`y` だけを `0` にし、残りのフィールドを `p` からコピーした新しい値を作ります。`p` 自身は変わりません。`..` の後の値は作る構造体と同じ型でなければなりません。総称型では型引数も一致させます。
+
+```shiki title="update.shiki"
+struct Point { x: Int, y: Int }
+
+fn main() effects { Console } {
+  let p = Point { x: 3, y: 4 }
+  let q = Point { y: 0, ..p }
+  println((p, q))
+  println(Point { ..q } == q)
+}
+```
+
+```text title="実行結果"
+(Point { x: 3, y: 4 }, Point { x: 3, y: 0 })
+true
+```
+
+指定したフィールドをソースの順に評価し、最後に `..` の後の値を評価します。同じフィールドを 2 回書くと `SHK-N002`、存在しないフィールドは `SHK-N001` です。
+
+フィールドの代入 `p.x = v` は `p = Point { x: v, ..p }` と同じ規則に従います。
+
+- `invariant` を持つ構造体は、代入でも更新構文でも作れません（`SHK-T012`）。新しい値は [`try_from`](../checked-records/) で検査します。
+- ほかのモジュールの構造体に非公開フィールドが 1 つでもあれば、そのモジュールの外ではフィールドを代入できません。更新構文で非公開フィールドをコピーすることもできません（`SHK-N004`）。
+- [アフィン構造体](../typestate/)を更新構文で作れるのは定義したモジュールの中だけです。`..t` の後で `t` は使えなくなります。`let mut` にはコピーできる値しか置けないので、アフィン構造体のフィールドは代入できません。
+- タプルの要素は代入できません。新しいタプルを作ります。
+
 ## 列挙型で状態を表す
 
 `enum` は複数の選択肢のどれかひとつを表します。選択肢を作る名前をコンストラクタと呼びます。各コンストラクタには異なる数や型の値を持たせられます。

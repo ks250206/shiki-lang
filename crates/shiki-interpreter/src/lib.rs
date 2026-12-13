@@ -15,6 +15,10 @@ pub mod gc;
 mod host;
 pub mod kernel;
 mod schema;
+mod testing;
+#[cfg(not(target_family = "wasm"))]
+pub use testing::Probes;
+pub use testing::TestCase;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
 pub use host::{Policy, wit::wit_bindings};
@@ -33,13 +37,13 @@ pub use types::{PRELUDE_TYPES, PRELUDE_VALUES};
 mod types;
 
 pub use check::{Checked, Hole, check, diagnostics, inspect};
-pub use types::Ty;
+pub use types::{Markers, Ty};
 mod graph;
 mod linear;
 mod science;
 mod tensor;
 mod value;
-pub use eval::{Cell, Notebook, Session};
+pub use eval::{Cell, Notebook, Session, TestOptions};
 #[cfg(not(target_family = "wasm"))]
 pub use eval::{CliOutcome, Debugger, FunctionStats};
 
