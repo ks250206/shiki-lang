@@ -180,12 +180,12 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     {
         return Ok(json!({"status":"proven","method":"ieee754-interval"}));
     }
-    // When a query defines ghost functions with postcondition axioms, try
-    // proving from the recursive definitions alone first: dropping axioms is
-    // sound for UNSAT and avoids quantified axiom/recfun divergence on older
-    // Z3 releases (such as 4.8.x) when the proof follows directly from the
-    // definition. Non-UNSAT results fall through to the full query.
-    if let Some(query) = q.definition_only_query()
+    // For queries with defined ghost functions called at top level, try a
+    // one-step QF unfolding pass first (uninterpreted declarations + one-step
+    // definitional equations at each ground call site, no postcondition
+    // axioms). This is sound for UNSAT and avoids Z3 4.8.x recfun divergence
+    // on recursive definitions with conditional branches over recursive calls.
+    if let Some(query) = q.unfolded_query()
         && let Some(left) = budget.checked_sub(start.elapsed())
         && left >= Duration::from_millis(50)
         && solve(

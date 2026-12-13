@@ -19,7 +19,8 @@ type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 pub struct Query {
     pub smt: String,
     divisions: Vec<(std::ops::Range<usize>, String)>,
-    ghost_axioms: Vec<std::ops::Range<usize>>,
+    ghost_rewrites: Vec<(std::ops::Range<usize>, String)>,
+    ghost_unfoldings: Vec<String>,
     pub ground: Vec<String>,
     pub dependencies: BTreeSet<String>,
     pub admissible: Option<String>,
@@ -48,22 +49,30 @@ impl Query {
         relaxed.push_str(&self.smt[next..]);
         Some(relaxed)
     }
-    // Same query without ghost postcondition axioms, keeping `define-funs-rec`.
-    // Dropping axioms only weakens hypotheses, so UNSAT still proves the
-    // original query while avoiding quantified axiom/recfun divergence on
-    // callers whose proof follows directly from the definition.
-    pub fn definition_only_query(&self) -> Option<String> {
-        if self.ghost_axioms.is_empty() {
+    // Same query with recursive ghost definitions replaced by uninterpreted
+    // declarations plus one-step unfolding equations at each ground call site,
+    // and without postcondition axioms. Every unfolding is an instance of the
+    // definition and dropping axioms only weakens hypotheses, so UNSAT proves
+    // the original query in pure QF_AUFLIA without recfun/axiom divergence.
+    pub fn unfolded_query(&self) -> Option<String> {
+        if self.ghost_rewrites.is_empty() || self.ghost_unfoldings.is_empty() {
             return None;
         }
-        let mut stripped = String::with_capacity(self.smt.len());
+        let check = self.smt.rfind("(check-sat)")?;
+        let mut out = String::with_capacity(self.smt.len() + 256);
         let mut next = 0;
-        for range in &self.ghost_axioms {
-            stripped.push_str(&self.smt[next..range.start]);
+        for (range, replacement) in &self.ghost_rewrites {
+            out.push_str(&self.smt[next..range.start]);
+            out.push_str(replacement);
             next = range.end;
         }
-        stripped.push_str(&self.smt[next..]);
-        Some(stripped)
+        out.push_str(&self.smt[next..check]);
+        for unfolding in &self.ghost_unfoldings {
+            out.push_str(unfolding);
+            out.push('\n');
+        }
+        out.push_str(&self.smt[check..]);
+        Some(out)
     }
 }
 #[derive(Clone)]
@@ -171,7 +180,8 @@ pub fn generate(
         query: Query {
             smt: String::new(),
             divisions: vec![],
-            ghost_axioms: vec![],
+            ghost_rewrites: vec![],
+            ghost_unfoldings: vec![],
             ground: vec![],
             dependencies: BTreeSet::new(),
             admissible: None,

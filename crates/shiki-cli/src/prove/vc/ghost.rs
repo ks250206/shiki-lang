@@ -11,6 +11,9 @@ pub(super) struct Ghost {
     symbol: String,
     // False within the recursive component of the root: declared only.
     defined: bool,
+    // Formal parameter names, precondition and body of a defined ghost fn,
+    // used to emit one-step ground unfolding equations for `unfolded_query`.
+    unfolding: Option<(Vec<String>, String, String)>,
 }
 
 /// Formal parameters of a ghost definition: SMT binders, the environment
@@ -217,6 +220,7 @@ impl<'a> Vc<'a> {
                 Ghost {
                     symbol: symbol.clone(),
                     defined: !recursive,
+                    unfolding: None,
                 },
             );
             if !recursive {
@@ -227,12 +231,16 @@ impl<'a> Vc<'a> {
             // Outside its precondition a ghost fn has an unspecified value.
             let mut heads = vec![];
             let mut bodies = vec![];
+            let mut decls = String::new();
             for (g, symbol, formals, result) in &defined {
                 let (pre, body) = self.closed(g, formals, true, |v| {
                     let pre = v.conjunction(&g.requires, &formals.lengths)?;
                     v.in_spec = false;
                     Ok((pre, v.expr(&g.body)?))
                 })?;
+                if let Some(entry) = self.ghosts.get_mut(&g.name.text) {
+                    entry.unfolding = Some((formals.names.clone(), pre.clone(), body.clone()));
+                }
                 let other = if formals.names.is_empty() {
                     format!("{symbol}.u")
                 } else {
@@ -244,7 +252,15 @@ impl<'a> Vc<'a> {
                     result.name()
                 ));
                 bodies.push(format!("(ite {pre} {body} {other})"));
+                writeln!(
+                    decls,
+                    "(declare-fun {symbol} ({}) {})",
+                    formals.sorts.join(" "),
+                    result.name()
+                )
+                .unwrap();
             }
+            let def_start = self.query.smt.len();
             writeln!(
                 self.query.smt,
                 "(define-funs-rec ({}) ({}))",
@@ -252,6 +268,9 @@ impl<'a> Vc<'a> {
                 bodies.join(" ")
             )
             .unwrap();
+            self.query
+                .ghost_rewrites
+                .push((def_start..self.query.smt.len(), decls));
             // Postconditions hold wherever the function is applied. Each
             // `ensures` clause becomes its own axiom triggered only by the
             // application, so Z3 can instantiate them independently.
@@ -286,7 +305,9 @@ impl<'a> Vc<'a> {
                         )
                         .unwrap();
                     }
-                    self.query.ghost_axioms.push(start..self.query.smt.len());
+                    self.query
+                        .ghost_rewrites
+                        .push((start..self.query.smt.len(), String::new()));
                 }
             }
         }
@@ -388,13 +409,34 @@ impl<'a> Vc<'a> {
         self.in_spec = was_spec;
         self.f = caller;
         checked?;
-        if self.frames.is_empty()
-            && self.query.calls.len() < 32
-            && !self.query.calls.iter().any(|(_, _, term)| *term == app)
-        {
-            self.query
-                .calls
-                .push((callee.name.text.clone(), site, app.clone()));
+        if self.frames.is_empty() {
+            if let Some((names, pre, body)) = self.ghosts[&callee.name.text].unfolding.as_ref() {
+                let symbol = &self.ghosts[&callee.name.text].symbol;
+                let equation = if names.is_empty() {
+                    format!("(assert (=> {pre} (= {symbol} {body})))")
+                } else {
+                    let bindings: Vec<String> = names
+                        .iter()
+                        .zip(&actuals)
+                        .map(|(n, a)| format!("({n} {a})"))
+                        .collect();
+                    let formal_app = format!("({symbol} {})", names.join(" "));
+                    format!(
+                        "(assert (let ({}) (=> {pre} (= {formal_app} {body}))))",
+                        bindings.join(" ")
+                    )
+                };
+                if !self.query.ghost_unfoldings.contains(&equation) {
+                    self.query.ghost_unfoldings.push(equation);
+                }
+            }
+            if self.query.calls.len() < 32
+                && !self.query.calls.iter().any(|(_, _, term)| *term == app)
+            {
+                self.query
+                    .calls
+                    .push((callee.name.text.clone(), site, app.clone()));
+            }
         }
         Ok(app)
     }
@@ -476,8 +518,8 @@ mod tests {
 
     #[test]
     fn ghost_definition_lets_share_recursive_calls() {
-        let src = "ghost fn max_of(a: Array[Int], n: Int) -> Int\nrequires 1 <= n && n <= a.len()\ndecreases n\nensures forall j: Int :: 0 <= j && j < n ==> a[j] <= result\nensures exists j: Int :: 0 <= j && j < n && a[j] == result\n{if n == 1 {a[0]} else {let m = max_of(a, n - 1); if a[n - 1] > m {a[n - 1]} else {m}}}\nfn f(a: Array[Int]) -> Int\nrequires a.len() > 0\nensures result == max_of(a, a.len())\n{a[0]}";
-        let q = query(src, "f").unwrap();
+        let src = "ghost fn max_of(a: Array[Int], n: Int) -> Int\nrequires 1 <= n && n <= a.len()\ndecreases n\nensures forall j: Int :: 0 <= j && j < n ==> a[j] <= result\nensures exists j: Int :: 0 <= j && j < n && a[j] == result\n{if n == 1 {a[0]} else {let m = max_of(a, n - 1); if a[n - 1] > m {a[n - 1]} else {m}}}\nfn largest(a: Array[Int]) -> Int\nrequires a.len() > 0\nensures result == max_of(a, a.len())\n{let mut best = a[0]\nfor i in 1..<a.len()\ninvariant best == max_of(a, i)\n{if a[i] > best { best = a[i] }}\nbest}";
+        let q = query(src, "largest").unwrap();
         let def = q
             .smt
             .lines()
@@ -485,9 +527,22 @@ mod tests {
             .unwrap();
         assert!(def.contains("(let ((l"), "{def}");
         assert_eq!(def.matches("(g0 ").count(), 2, "{def}");
-        let def_only = q.definition_only_query().unwrap();
-        assert!(def_only.contains("(define-funs-rec "));
-        assert!(!def_only.contains("(exists "));
+        let unfolded = q.unfolded_query().unwrap();
+        assert!(!unfolded.contains("(define-funs-rec "), "{unfolded}");
+        assert!(unfolded.contains("(declare-fun g0 "), "{unfolded}");
+        assert!(
+            unfolded.matches("(assert (let ((g0_0 ").count() >= 3,
+            "{unfolded}"
+        );
+        assert!(!unfolded.contains("(exists "), "{unfolded}");
+        assert!(!unfolded.contains("(forall "), "{unfolded}");
+        assert!(unfolded.ends_with("(check-sat)\n"), "{unfolded}");
+        let balance = unfolded.chars().fold(0i32, |d, c| match c {
+            '(' => d + 1,
+            ')' => d - 1,
+            _ => d,
+        });
+        assert_eq!(balance, 0, "{unfolded}");
         assert!(q.smt.contains("(exists "));
     }
 }
