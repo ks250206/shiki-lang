@@ -328,3 +328,34 @@ fn diagnostics_spell_dependencies_with_their_alias() {
         }
     }
 }
+
+#[test]
+fn a_package_file_run_alone_points_at_its_package() {
+    let tmp = Temp::new("loose-file");
+    let root = &tmp.0;
+    invoke(root, &["new", "myapp"], true);
+    invoke(root, &["new", "mylib", "--lib"], true);
+    invoke(
+        &root.join("myapp"),
+        &["add", "mylib", "--path", "../mylib"],
+        true,
+    );
+    fs::write(
+        root.join("myapp/src/main.shiki"),
+        "import mylib\n\nfn main() effects { Console } {\n  println(mylib.double(2))\n}\n",
+    )
+    .unwrap();
+    assert_eq!(invoke(root, &["run", "myapp"], true).stdout, b"4\n");
+    let alone = invoke(root, &["run", "myapp/src/main.shiki"], false);
+    let stderr = String::from_utf8_lossy(&alone.stderr);
+    assert!(
+        stderr.contains(
+            "this file belongs to the package at myapp/; pass the package directory (e.g. `shiki run myapp`)"
+        ),
+        "{stderr}"
+    );
+    // A file outside any package keeps the plain import error.
+    fs::write(root.join("loose.shiki"), "import nothing\n\nfn main() {}\n").unwrap();
+    let plain = invoke(root, &["check", "loose.shiki"], false);
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("belongs to"));
+}

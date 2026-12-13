@@ -1144,5 +1144,6 @@ fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
         entry,
         packages: graph.packages,
         source: None,
+        loose: false,
     })
 }

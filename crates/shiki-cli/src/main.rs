@@ -52,6 +52,8 @@ struct Project {
     /// The generated entry of a directory without shiki.toml, which imports
     /// every module in it.
     source: Option<String>,
+    /// A single file run on its own, outside any package it may sit in.
+    loose: bool,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -67,6 +69,7 @@ impl Project {
                 registry: false,
             }],
             source: None,
+            loose: true,
         }
     }
 
@@ -111,6 +114,7 @@ impl Project {
         let mut project = Self::file(&dir.join("(directory)").display().to_string());
         project.packages[0].src = dir.to_owned();
         project.source = Some(source);
+        project.loose = false;
         Ok(project)
     }
     /// The files that `shiki test --watch` polls after a run, each with the
@@ -1349,7 +1353,42 @@ fn load(project: &Project, sources: &mut Vec<(String, String)>) -> Fallible<shik
         None => fs::read_to_string(&project.entry)
             .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?,
     };
-    load_source(project, sources, source)
+    let result = load_source(project, sources, source);
+    #[cfg(not(target_family = "wasm"))]
+    if project.loose {
+        return result.map_err(|mut d| {
+            if d.code == "SHK-I002"
+                && let Some(root) = owning_package(&project.entry)
+            {
+                d.message = format!(
+                    "{}; this file belongs to the package at {root}/; pass the package directory (e.g. `shiki run {root}`)",
+                    d.message
+                );
+            }
+            d
+        });
+    }
+    result
+}
+
+/// The package directory whose `src/` holds `file`, as the user would type it.
+#[cfg(not(target_family = "wasm"))]
+fn owning_package(file: &Path) -> Option<String> {
+    let file = fs::canonicalize(file).ok()?;
+    let root = file
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|d| fs::canonicalize(d).ok());
+    Some(
+        match cwd.as_deref().and_then(|cwd| root.strip_prefix(cwd).ok()) {
+            Some(relative) if relative.as_os_str().is_empty() => ".".into(),
+            Some(relative) => relative.display().to_string(),
+            None => root.display().to_string(),
+        },
+    )
 }
 
 /// The `.shiki` files below `dir` in path order, without hidden
