@@ -1,0 +1,114 @@
+// Trait objects (ADR 0080): one array of different shapes, dispatched by the
+// concrete value on every backend.
+trait Shape {
+  fn area(self: Self) -> F64
+  fn name(self: Self) -> String
+}
+
+trait Count {
+  fn count(self: Self) -> Int
+}
+
+struct Circle { r: F64 }
+struct Rect { w: F64, h: F64 }
+enum Blob { Dot, Square(F64) }
+struct Bag { items: Array[Int] }
+struct Group[T] { item: T }
+
+impl Shape for Circle {
+  fn area(self: Self) -> F64 { 3.0 * self.r * self.r }
+  fn name(self: Self) -> String { "circle" }
+}
+
+impl Shape for Rect {
+  fn area(self: Self) -> F64 { self.w * self.h }
+  fn name(self: Self) -> String { "rect" }
+}
+
+impl Shape for Blob {
+  fn area(self: Self) -> F64 {
+    match self {
+      Dot => 0.0,
+      Square(s) => s * s,
+    }
+  }
+  fn name(self: Self) -> String { "blob" }
+}
+
+impl Count for Bag {
+  fn count(self: Self) -> Int { self.items.len() }
+}
+
+impl[T: Count] Count for Group[T] {
+  fn count(self: Self) -> Int { self.item.count() + 1 }
+}
+
+struct Scene { shapes: Array[dyn Shape], focus: Option[dyn Shape] }
+
+fn total(xs: Array[dyn Shape]) -> F64 {
+  xs.iter().map(fn(s: dyn Shape) -> F64 { s.area() }).sum()
+}
+
+fn largest[S: Shape](xs: Array[S]) -> F64 {
+  let mut best = 0.0
+  for x in xs {
+    if x.area() > best {
+      best = x.area()
+    }
+  }
+  best
+}
+
+fn pick(big: Bool) -> dyn Shape {
+  if big { Rect { w: 10.0, h: 10.0 } } else { Circle { r: 1.0 } }
+}
+
+fn widen[S: Shape](s: S) -> dyn Shape { s }
+
+fn front[T](xs: Array[T]) -> T { xs[0] }
+
+fn arm(n: Int, s: dyn Shape + Send) -> dyn Shape {
+  match n {
+    0 => Circle { r: 1.0 },
+    1 => Dot,
+    _ => s,
+  }
+}
+
+fn main() effects { Console } {
+  let mixed: Array[dyn Shape] = [Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 }, Square(2.0), Dot]
+  for s in mixed {
+    println((s.name(), s.area()))
+  }
+  println(total(mixed))
+  println(largest(mixed))
+  println(mixed)
+  let chosen: dyn Shape = pick(false)
+  println(chosen)
+  println(pick(true).area())
+  let scene = Scene { shapes: mixed.push(widen(Rect { w: 1.0, h: 1.0 })), focus: Some(Square(3.0)) }
+  println(scene.shapes.len())
+  println(scene.focus.map(fn(s: dyn Shape) -> F64 { s.area() }))
+  let first = match scene.focus {
+    Some(s) => s,
+    None => Dot,
+  }
+  println(first.name())
+  let mut current: dyn Shape = Dot
+  current = Circle { r: 2.0 }
+  println(current.area())
+  let ranked = scene.shapes.sort_by_key(fn(s: dyn Shape) -> F64 { s.area() })
+  println(ranked.iter().map(fn(s: dyn Shape) -> String { s.name() }).collect())
+  let named: Map[String, dyn Shape] = Map.new().insert("unit", Rect { w: 1.0, h: 1.0 })
+  println(named.get("unit").map(fn(s: dyn Shape) -> String { s.name() }))
+  let pair: (dyn Shape, Int) = (Square(1.5), 2)
+  println(pair.0.area() * pair.1.to_f64())
+  let counts: Array[dyn Count] = [Bag { items: [1, 2, 3] }, Group { item: Bag { items: [] } }, Group { item: Group { item: Bag { items: [4] } } }]
+  println(counts.iter().map(fn(c: dyn Count) -> Int { c.count() }).collect())
+  let sent: dyn Shape + Send = Square(1.0)
+  println([arm(0, sent).name(), arm(1, sent).name(), arm(2, sent).name()])
+  let head: dyn Shape = front([Rect { w: 3.0, h: 1.0 }])
+  println(head.area())
+  let built: Array[dyn Shape] = [].push(Dot).push(Circle { r: 1.0 }).concat([Rect { w: 1.0, h: 2.0 }])
+  println(built)
+}

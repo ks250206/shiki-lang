@@ -252,13 +252,16 @@ pub enum Type {
     Numeric(Numeric),
     Named(Name, Vec<Type>),
     Function(Vec<Type>, Box<Type>, EffectRow),
+    /// `dyn Trait`, optionally `+ Send` and `+ Sync` (ADR 0080). The first
+    /// name is the trait; the span covers the whole type from `dyn`.
+    Dyn(Vec<Name>, Span),
 }
 
 impl Type {
     pub fn span(&self) -> Option<Span> {
         match self {
             Self::Named(n, _) | Self::Projection(n) => Some(n.span),
-            Self::Const(_, s) | Self::Tensor(_, _, s) => Some(*s),
+            Self::Const(_, s) | Self::Tensor(_, _, s) | Self::Dyn(_, s) => Some(*s),
             Self::Numeric(_) | Self::Function(..) => None,
         }
     }

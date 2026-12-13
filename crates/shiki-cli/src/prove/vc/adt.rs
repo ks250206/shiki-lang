@@ -48,6 +48,7 @@ impl Vc<'_> {
             Ty::F64 if depth == 0 => return Ok(Sort::F64),
             Ty::Bool => return Ok(Sort::Bool),
             Ty::String => return Ok(Sort::Text),
+            Ty::Dyn(..) => return Err(TRAIT_OBJECTS),
             _ => {}
         }
         if let Some(i) = self.data.iter().position(|entry| &entry.ty == ty) {

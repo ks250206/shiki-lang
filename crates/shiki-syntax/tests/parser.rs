@@ -462,3 +462,102 @@ fn field_paths_and_struct_updates_parse_format_and_recover() {
         "{found:?}"
     );
 }
+
+#[test]
+fn trait_objects_parse_and_dyn_stays_contextual() {
+    // ADR 0080: `dyn` is not reserved; it starts a trait object only in a
+    // type position when an identifier follows on the same line.
+    let src = "import geo\nfn f(xs:Array[dyn Shape+Send+Sync],g:fn(dyn geo.Shape)->Int)->dyn Shape{xs[0]}";
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let f = &program.functions[0];
+    let bounds = |ty: &Type| match ty {
+        Type::Dyn(bounds, span) => (
+            bounds.iter().map(|n| n.text.clone()).collect::<Vec<_>>(),
+            &src[span.start..span.end],
+        ),
+        other => panic!("{other:?}"),
+    };
+    let Type::Named(_, args) = &f.params[0].1 else {
+        panic!("{:?}", f.params[0].1)
+    };
+    assert_eq!(
+        bounds(&args[0]),
+        (
+            vec!["Shape".into(), "Send".into(), "Sync".into()],
+            "dyn Shape+Send+Sync"
+        )
+    );
+    let Type::Function(parts, _, _) = &f.params[1].1 else {
+        panic!("{:?}", f.params[1].1)
+    };
+    assert_eq!(
+        bounds(&parts[0]),
+        (vec!["geo::Shape".into()], "dyn geo.Shape")
+    );
+    assert_eq!(
+        bounds(f.result.as_ref().unwrap()),
+        (vec!["Shape".into()], "dyn Shape")
+    );
+    assert_eq!(
+        format_source(src).unwrap(),
+        "import geo\nfn f(xs: Array[dyn Shape + Send + Sync], g: fn(dyn geo.Shape) -> Int) -> dyn Shape { xs[0] }\n"
+    );
+    // Edition 2026 programs that spell an identifier `dyn` keep their meaning.
+    for ok in [
+        "struct dyn { value: Int }",
+        "fn f(dyn: dyn) -> dyn { let dyn = dyn; dyn }",
+        "fn g[dyn](x: dyn) -> dyn { x }",
+        "struct S {\n  a: dyn\n  b: Int\n}",
+        "fn h() -> Array[dyn] { [] }",
+        "fn k(x: Map[dyn, Int]) {}",
+    ] {
+        let program = parse(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+        assert_eq!(program.cst.text(ok), ok);
+        assert!(
+            !program
+                .functions
+                .iter()
+                .flat_map(|f| f.params.iter().map(|p| &p.1).chain(f.result.as_ref()))
+                .any(|t| matches!(t, Type::Dyn(..))),
+            "{ok}"
+        );
+    }
+    // A declaration may follow a type on the same line. Contextual
+    // declaration starters after `dyn` begin that declaration instead.
+    for decl in [
+        "affine struct Ticket {}",
+        "affine enum Slot { Empty }",
+        "generator fn g() -> Iterator[Int] { yield 1 }",
+        "effect Ask() -> Int",
+        "extern \"C\" fn abs(x: I32) -> I32 effects { Unsafe }",
+        "macro twice(x: Int) -> Int { x * 2 }",
+        "pub fn p() {}",
+        "async fn a() effects { Async } {}",
+    ] {
+        let src = format!("struct dyn {{}}\ntype A = dyn {decl}\nfn main() {{}}");
+        let program = parse(&src).unwrap_or_else(|e| panic!("{decl}: {e:?}"));
+        assert_eq!(program.cst.text(&src), src);
+        assert!(
+            matches!(&program.aliases[0].target, Type::Named(n, _) if n.text == "dyn"),
+            "{decl}: {:?}",
+            program.aliases[0].target
+        );
+    }
+    // Words that only start a declaration in context still name a trait.
+    for name in ["affine", "generator", "effect", "macro", "extern"] {
+        let src = format!("fn f(x: dyn {name}) {{}}");
+        let program = parse(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        assert!(
+            matches!(&program.functions[0].params[0].1, Type::Dyn(..)),
+            "{src}"
+        );
+    }
+    for bad in [
+        "fn f(x: dyn Shape +) {}",
+        "fn f(x: dyn Shape + 1) {}",
+        "fn f(x: dyn fn) {}",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+}

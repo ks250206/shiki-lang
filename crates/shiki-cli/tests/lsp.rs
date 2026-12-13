@@ -85,6 +85,35 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
 }
 
 #[test]
+fn hover_shows_trait_objects() {
+    // ADR 0080: hover and diagnostics spell trait objects as written.
+    let dir = std::env::temp_dir().join("shiki LSP dyn");
+    let main = Url::from_file_path(dir.join("main.shiki"))
+        .unwrap()
+        .to_string();
+    let text = "trait Shape { fn area(self: Self) -> F64 }\nstruct Dot {}\nimpl Shape for Dot { fn area(self: Self) -> F64 { 0.0 } }\nfn main() { let s: dyn Shape + Send = Dot {}; let xs: Array[dyn Shape] = [s]; let n = xs.len() }";
+    let pos = |s: &str| json!({"line":3,"character":text.split('\n').nth(3).unwrap().split(s).next().unwrap().encode_utf16().count()});
+    let params = |s: &str| json!({"textDocument":{"uri":main},"position":pos(s)});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":text,"version":1}}}),
+        json!({"id":2,"method":"textDocument/hover","params":params("s: dyn")}),
+        json!({"id":3,"method":"textDocument/hover","params":params("xs: Array")}),
+        json!({"id":4,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
+    assert_eq!(result(2)["contents"]["value"], "s: dyn Shape + Send");
+    assert_eq!(result(3)["contents"]["value"], "xs: Array[dyn Shape]");
+    let report = responses
+        .iter()
+        .find(|r| r["params"]["uri"] == main)
+        .unwrap();
+    assert_eq!(report["params"]["diagnostics"], json!([]));
+}
+
+#[test]
 fn registry_definitions_are_virtual_and_limited_to_loaded_sources() {
     use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir().unwrap();

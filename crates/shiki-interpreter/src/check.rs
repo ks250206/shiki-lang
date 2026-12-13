@@ -17,9 +17,19 @@ pub struct Checked<'a> {
     pub(crate) program: &'a Program,
     types: BTreeMap<Span, Ty>,
     definitions: HashMap<Span, Span>,
+    trait_objects: HashSet<Span>,
 }
 
 impl Checked<'_> {
+    /// Whether the function declared at this name span mentions a trait
+    /// object anywhere: its signature, an annotation (also on a discarded
+    /// binding), a coercion or an inferred type. Verification treats such
+    /// functions as outside its subset (ADR 0080), independently of the
+    /// concrete types recorded before each coercion.
+    pub fn uses_trait_objects(&self, function: Span) -> bool {
+        self.trait_objects.contains(&function)
+    }
+
     /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
     /// calls a ghost fn. Execution and code generation skip it (ADR 0074).
     pub fn ghost_clause(&self, clause: &Expr) -> bool {
@@ -210,6 +220,7 @@ fn infer_program<'a>(
     let mut identities = HashMap::new();
     let mut literals = HashMap::new();
     let mut types = BTreeMap::new();
+    let mut trait_objects = HashSet::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
     for (span, ty) in globals.operations.values() {
@@ -285,6 +296,8 @@ fn infer_program<'a>(
                 locals: vec![HashMap::new()],
                 inf: Inference::default(),
                 types: BTreeMap::new(),
+                dyn_markers: vec![],
+                erased: false,
             };
             if f.ghost && !f.effects.is_empty() {
                 return Err(Diagnostic::new(
@@ -394,6 +407,17 @@ fn infer_program<'a>(
                     }
                 }
             }
+            // A trait object hides its value, so check its markers on entry.
+            for (span, raw, marker) in checker.dyn_markers {
+                let ty = checker.inf.resolve(&raw);
+                if !globals.transfer(&ty, marker, &f.bounds) {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        span,
+                        format!("{ty} does not implement {marker}"),
+                    ));
+                }
+            }
             for (span, operand) in checker.numeric_operands {
                 let ty = checker.inf.resolve(&operand);
                 if !ty.ambiguous() && !ty.negatable() {
@@ -424,13 +448,25 @@ fn infer_program<'a>(
             }
             for (span, ty) in checker.comparisons {
                 let ty = checker.inf.resolve(&ty);
+                if ty.mentions_dyn() {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        span,
+                        format!(
+                            "equality is not defined for {ty}: a trait object promises no equality, so compare values returned by a trait method"
+                        ),
+                    ));
+                }
                 if !globals.equatable(&ty, &mut HashSet::new()) {
                     return Err(invalid(span, "equality", &ty));
                 }
             }
             checker.inf.check_moves(&globals)?;
+            let mut erased =
+                checker.erased || sig.params.iter().chain([&sig.result]).any(Ty::mentions_dyn);
             for (span, ty) in checker.types {
                 let ty = checker.inf.resolve(&ty);
+                erased |= ty.mentions_dyn();
                 if ty.ambiguous() {
                     return Err(Diagnostic::new(
                         "SHK-T003",
@@ -442,6 +478,9 @@ fn infer_program<'a>(
                 globals.shared_types(&ty, span, &f.bounds)?;
                 globals.storage(&ty, span)?;
                 types.insert(span, ty);
+            }
+            if erased {
+                trait_objects.insert(f.name.span);
             }
             for (span, ty) in checker.cli_requests {
                 let command = crate::cli::Command::derive(
@@ -538,12 +577,13 @@ fn infer_program<'a>(
         captures,
         types,
         definitions,
+        trait_objects,
     })
 }
 
 pub(crate) const MAX_TASKS: usize = 32;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 enum LoopTarget {
     #[default]
     Outside,
@@ -599,6 +639,35 @@ struct Checker<'a> {
     locals: Vec<HashMap<String, (Ty, bool, Span)>>,
     inf: Inference,
     types: BTreeMap<Span, Ty>,
+    // Send and Sync promised by trait objects, checked after inference.
+    dyn_markers: Vec<(Span, Ty, &'static str)>,
+    // Some expected type or coercion in this function mentioned a trait
+    // object, even where no binding keeps it (`let _: dyn S = ...`).
+    erased: bool,
+}
+
+// Builder methods that return their receiver's collection type.
+fn builds(expected: &Ty, method: &str) -> bool {
+    matches!(
+        (expected, method),
+        (Ty::Array(_), "push" | "concat" | "extend")
+            | (Ty::Map(..) | Ty::Set(_), "insert")
+            | (Ty::Deque(_), "push_back" | "push_front")
+    )
+}
+
+// Checker state a speculative call may change (see `adopted`).
+struct Snapshot {
+    inf: Inference,
+    locals: Vec<HashMap<String, (Ty, bool, Span)>>,
+    moved: HashSet<Span>,
+    result: Ty,
+    effects: EffectRow,
+    in_loop: LoopTarget,
+    flags: [bool; 7],
+    repeat_base: usize,
+    generator_or_defer: Option<Span>,
+    lengths: [usize; 11],
 }
 
 // A single value binds one parameter, Unit binds none. Each statement
@@ -881,6 +950,14 @@ impl Checker<'_> {
                     .flat_map(|m| m.keys().map(String::as_str)),
             );
         }
+        if let Ty::Dyn(interface, _) = ty {
+            methods.extend(
+                self.globals.traits[interface]
+                    .methods
+                    .keys()
+                    .map(String::as_str),
+            );
+        }
         let hint = shiki_syntax::suggest::did_you_mean(&name.text, methods);
         Diagnostic {
             message: d.message + &hint,
@@ -966,8 +1043,8 @@ impl Checker<'_> {
         Ok(actual)
     }
 
-    /// Infer an argument, letting a fixed-width parameter type an unsuffixed
-    /// integer literal. Unification with the parameter stays with the caller.
+    /// Infer an argument, letting a fixed-width or trait-object parameter
+    /// steer literals and coercions. Unification stays with the caller.
     pub(super) fn hinted(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
         self.set_hint(expected);
         self.expr(expr)
@@ -982,7 +1059,13 @@ impl Checker<'_> {
             }
         }
         let expected = self.inf.resolve(expected);
-        self.hint = literal_target(&expected).then_some(expected);
+        let erased = expected.mentions_dyn();
+        self.erased |= erased;
+        self.hint = (erased || literal_target(&expected)).then_some(expected);
+    }
+
+    fn steer(&mut self, expected: &Ty) {
+        self.set_hint(expected);
     }
 
     // An in-range literal takes the expected width; any other is SHK-T001.
@@ -1015,14 +1098,236 @@ impl Checker<'_> {
         Ok(width.map_or(Ty::Int, Ty::Fixed))
     }
 
+    // ADR 0080: a value enters a `dyn Trait` slot only where the slot is
+    // expected. Its concrete type must implement the trait (checked after
+    // inference, since constrained impls may depend on later arguments),
+    // provide each promised marker, and be copyable: an affine value must
+    // remain visible to the move checker. Nothing happens at run time.
+    fn coerce(&mut self, target: &Ty, actual: Ty, span: Span) -> Fallible<Ty> {
+        let target = self.inf.resolve(target);
+        let Ty::Dyn(name, markers) = &target else {
+            return Ok(actual);
+        };
+        self.erased = true;
+        let source = self.inf.resolve(&actual);
+        match &source {
+            // Unification fixes the variable or reports the mismatch.
+            Ty::Never | Ty::Var(_) => Ok(actual),
+            // The only conversion between trait objects drops markers.
+            Ty::Dyn(other, has) => Ok(
+                if other == name && (has.send || !markers.send) && (has.sync || !markers.sync) {
+                    target.clone()
+                } else {
+                    actual
+                },
+            ),
+            Ty::Named(..) | Ty::Param(_) => {
+                self.inf
+                    .obligations
+                    .push((source.clone(), name.clone(), span));
+                for (marker, promised) in [("Send", markers.send), ("Sync", markers.sync)] {
+                    if promised {
+                        self.dyn_markers.push((span, source.clone(), marker));
+                    }
+                }
+                self.inf.copy_required.push((
+                    source,
+                    span,
+                    "a trait object cannot hold an affine value",
+                ));
+                Ok(target.clone())
+            }
+            _ => Err(Diagnostic::new(
+                "SHK-T007",
+                span,
+                format!("{source} does not implement {}", display_name(name)),
+            )),
+        }
+    }
+
+    // Apply a call whose result should fill an expected type that mentions
+    // a trait object. Adopting it first lets each argument enter it
+    // (`Some(Circle {..})` for an Option[dyn Shape], or
+    // `choose(c, Circle {..}, Rect {..})` for a dyn Shape). When the
+    // arguments already fix the type parameters differently
+    // (`first(circles)`), undo the attempt and use the types the arguments
+    // give; the result is then coerced as a whole. Programs without a
+    // trait object never speculate.
+    fn adopted(
+        &mut self,
+        signature: Ty,
+        hint: Option<&Ty>,
+        apply: impl Fn(&mut Self, Ty) -> Fallible<Ty>,
+    ) -> Fallible<Ty> {
+        if let Some(expected) = hint
+            && expected.mentions_dyn()
+            && let Ty::Function(_, result, _) = &signature
+        {
+            let snapshot = self.snapshot();
+            if self.inf.try_unify(expected, result) {
+                let adopted = match apply(self, signature.clone()) {
+                    Ok(ty) => {
+                        let unsatisfied =
+                            self.inf.obligations.iter().find_map(|(t, bound, span)| {
+                                let resolved = self.inf.resolve(t);
+                                if matches!(resolved, Ty::Dyn(..))
+                                    && !self.globals.implements(&resolved, bound, self.bounds)
+                                {
+                                    Some(Diagnostic::new(
+                                        "SHK-T007",
+                                        *span,
+                                        format!(
+                                            "{resolved} does not implement {}",
+                                            display_name(bound)
+                                        ),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            });
+                        match unsatisfied {
+                            None => return Ok(ty),
+                            Some(d) => d,
+                        }
+                    }
+                    Err(d) => d,
+                };
+                self.restore(snapshot);
+                // If both fail, the diagnostic against the expected type
+                // explains more ("Plain does not implement Shape").
+                return apply(self, signature).map_err(|_| adopted);
+            }
+        }
+        apply(self, signature)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            inf: self.inf.clone(),
+            locals: self.locals.clone(),
+            moved: self.moved.clone(),
+            result: self.result.clone(),
+            effects: self.effects.clone(),
+            in_loop: self.in_loop.clone(),
+            flags: [
+                self.asynchronous,
+                self.deferred,
+                self.contract,
+                self.asserting,
+                self.record_invariant,
+                self.ghost,
+                self.measure,
+            ],
+            repeat_base: self.repeat_base,
+            generator_or_defer: *self.generator_or_defer,
+            lengths: [
+                self.closures.len(),
+                self.comparisons.len(),
+                self.numeric_operands.len(),
+                self.transfers.len(),
+                self.cli_requests.len(),
+                self.codecs.len(),
+                self.keys.len(),
+                self.heap_keys.len(),
+                self.ordered_keys.len(),
+                self.holes.len(),
+                self.dyn_markers.len(),
+            ],
+        }
+    }
+
+    // Span-keyed tables (types, definitions, captures) are overwritten when
+    // the same expressions are checked again.
+    fn restore(&mut self, s: Snapshot) {
+        self.inf = s.inf;
+        self.locals = s.locals;
+        self.moved = s.moved;
+        self.result = s.result;
+        self.effects = s.effects;
+        self.in_loop = s.in_loop;
+        [
+            self.asynchronous,
+            self.deferred,
+            self.contract,
+            self.asserting,
+            self.record_invariant,
+            self.ghost,
+            self.measure,
+        ] = s.flags;
+        self.repeat_base = s.repeat_base;
+        *self.generator_or_defer = s.generator_or_defer;
+        let [
+            closures,
+            comparisons,
+            numeric,
+            transfers,
+            cli,
+            codecs,
+            keys,
+            heap,
+            ordered,
+            holes,
+            markers,
+        ] = s.lengths;
+        self.closures.truncate(closures);
+        self.comparisons.truncate(comparisons);
+        self.numeric_operands.truncate(numeric);
+        self.transfers.truncate(transfers);
+        self.cli_requests.truncate(cli);
+        self.codecs.truncate(codecs);
+        self.keys.truncate(keys);
+        self.heap_keys.truncate(heap);
+        self.ordered_keys.truncate(ordered);
+        self.holes.truncate(holes);
+        self.dyn_markers.truncate(markers);
+        self.hint = None;
+    }
+
     fn join(&mut self, a: Ty, b: Ty, span: Span) -> Fallible<Ty> {
-        if a == Ty::Never {
-            return Ok(b);
+        self.join_all(vec![(a, span), (b, span)])
+    }
+
+    // The common type of several branches, in order. A branch that already
+    // is a trait object draws every other branch into it, as an expected
+    // type would, whatever their order (ADR 0080). Branches of one trait
+    // with different markers meet at the promises all of them keep.
+    fn join_all(&mut self, branches: Vec<(Ty, Span)>) -> Fallible<Ty> {
+        let mut object: Option<(String, Markers)> = None;
+        let mut mixed = false;
+        for (ty, _) in &branches {
+            if let Ty::Dyn(name, has) = self.inf.resolve(ty) {
+                match &mut object {
+                    None => object = Some((name, has)),
+                    Some((first, markers)) if *first == name => {
+                        markers.send &= has.send;
+                        markers.sync &= has.sync;
+                    }
+                    Some(_) => mixed = true,
+                }
+            }
         }
-        if b != Ty::Never {
-            self.inf.unify(&a, &b, span)?;
+        if let Some((name, markers)) = object.filter(|_| !mixed) {
+            let target = Ty::Dyn(name, markers);
+            let mut result = Ty::Never;
+            for (ty, span) in branches {
+                if ty != Ty::Never {
+                    let ty = self.coerce(&target, ty, span)?;
+                    self.inf.unify(&target, &ty, span)?;
+                    result = target.clone();
+                }
+            }
+            return Ok(result);
         }
-        Ok(self.inf.resolve(&a))
+        let mut result = Ty::Never;
+        for (ty, span) in branches {
+            if result == Ty::Never {
+                result = ty;
+            } else if ty != Ty::Never {
+                self.inf.unify(&result, &ty, span)?;
+                result = self.inf.resolve(&result);
+            }
+        }
+        Ok(result)
     }
 
     fn block(
@@ -1805,7 +2110,7 @@ impl Checker<'_> {
         Ok(sig.instantiate(&mut self.inf, name.span, &explicit))
     }
 
-    fn call(&mut self, name: &Callee, args: &[Expr]) -> Fallible<Ty> {
+    fn call(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {
         let local = self.lookup(name)?;
         if !name.type_args.is_empty()
             && (local.is_some() || !self.globals.functions.contains_key(&name.text))
@@ -1988,7 +2293,7 @@ impl Checker<'_> {
             self.globals.check_constructor(&result, name.span)?;
             Ty::pure_fn(params, Box::new(result))
         };
-        self.apply_declared(name, ty, args)
+        self.adopted(ty, hint, |c, ty| c.apply_declared(name, ty, args))
     }
 
     fn field_type(&self, owner: &Ty, field: &Name) -> Fallible<Ty> {
@@ -2102,8 +2407,28 @@ impl Checker<'_> {
         }
     }
 
-    fn method(&mut self, base: &Expr, name: &Name, args: &[Expr]) -> Fallible<Ty> {
+    fn method(
+        &mut self,
+        base: &Expr,
+        name: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+    ) -> Fallible<Ty> {
         use Ty::{Array, Int};
+        // A collection built by a chain of builders on a fresh value
+        // (`Map.new().insert(1, Circle {..}).insert(2, Rect {..})`) takes
+        // the expected type from its start, so every element can enter a
+        // trait object (ADR 0080). An existing container keeps its own type:
+        // there is no covariance.
+        if let Some(expected) = hint
+            && builds(expected, &name.text)
+            && matches!(
+                base.kind,
+                ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Array(_)
+            )
+        {
+            self.hint = Some(expected.clone());
+        }
         let ty = self.expr(base)?;
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
@@ -2154,10 +2479,27 @@ impl Checker<'_> {
                 }
                 first.map(|req| req.for_receiver(&ty, None))
             }
+            // Only the trait's own methods are visible through a trait
+            // object. Object safety leaves Self only as the receiver.
+            Ty::Dyn(interface, _) => {
+                let Some(req) = self.globals.traits[interface].methods.get(&name.text) else {
+                    return Err(self.unknown_method(name, &ty));
+                };
+                // A private trait can leak through an inferred or aliased
+                // type; its methods stay callable only in its own module.
+                if !self.globals.trait_visible(interface, name.span) {
+                    return Err(Diagnostic::new(
+                        "SHK-N004",
+                        name.span,
+                        format!("method '{}' is private", name.text),
+                    ));
+                }
+                Some(req.for_receiver(&ty, None))
+            }
             _ => None,
         };
         if let Some(signature) = method {
-            return self.apply_declared(name, signature, args);
+            return self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
         }
         // filter both passes the payload to the predicate and can return
         // it unchanged. A moving callback would duplicate an affine handle.
@@ -2374,7 +2716,7 @@ impl Checker<'_> {
                 .ok_or_else(|| {
                     missing_method(name, &ty).unwrap_or_else(|| self.unknown_method(name, &ty))
                 })?;
-                let result = self.apply(name, signature, args)?;
+                let result = self.adopted(signature, hint, |c, ty| c.apply(name, ty, args))?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
                     if !key.ordered() {
@@ -2680,7 +3022,7 @@ impl Checker<'_> {
                     owner
                 }
             },
-            Call(name, args) => self.call(name, args)?,
+            Call(name, args) => self.call(name, args, hint.as_ref())?,
             Closure(c) => self.closure(span, c)?,
             Apply(f, args) => {
                 let ty = self.expr(f)?;
@@ -2695,11 +3037,13 @@ impl Checker<'_> {
                 )?
             }
             Method(base, name, args) => self
-                .method(base, name, args)
+                .method(base, name, args, hint.as_ref())
                 .map_err(|d| self.module_hint(d, expr))?,
             Array(items) => {
-                let element = match hint {
-                    Some(Ty::Array(element)) => *element,
+                // Each element of `[Circle {..}, Rect {..}]` enters the
+                // expected element type on its own (ADR 0080).
+                let element = match &hint {
+                    Some(Ty::Array(element)) => *element.clone(),
                     _ => self.inf.fresh(),
                 };
                 let mut diverges = false;
@@ -2807,6 +3151,12 @@ impl Checker<'_> {
                         self.scope,
                     )?
                 };
+                // `Holder { item: Circle {..} }` may fill a Holder[dyn Shape].
+                if let Some(expected @ Ty::Named(record, _)) = &hint
+                    && *record == n.text
+                {
+                    self.inf.try_unify(expected, &owner);
+                }
                 for (field, value) in fields {
                     unique(&mut seen, field)?;
                     let expected = self.field_type(&owner, field)?;
@@ -2871,7 +3221,7 @@ impl Checker<'_> {
             }
             Unary(op, v) if op == "~" => {
                 // `let mask: U8 = ~0x0f` complements a U8 literal.
-                self.hint = hint.filter(|t| matches!(t, Ty::Fixed(_)));
+                self.hint = hint.clone().filter(|t| matches!(t, Ty::Fixed(_)));
                 let t = self.expr(v)?;
                 if !matches!(t, Ty::Int | Ty::Fixed(_) | Ty::Never) {
                     return Err(invalid(span, op, &t));
@@ -2901,17 +3251,20 @@ impl Checker<'_> {
                 let inside = |t: &Expr| {
                     t.span.file == span.file && span.start <= t.span.start && t.span.end <= span.end
                 };
-                let hint = hint.filter(|_| tail.as_deref().is_some_and(inside));
-                self.block(stmts, tail.as_deref(), item, hint)?
+                let block_hint = hint.clone().filter(|_| tail.as_deref().is_some_and(inside));
+                self.block(stmts, tail.as_deref(), item, block_hint)?
             }
             If(cond, yes, no) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 let before = self.moved.clone();
-                self.hint.clone_from(&hint);
+                // Both branches of a complete if enter the expected type.
+                if no.is_some() {
+                    self.hint.clone_from(&hint);
+                }
                 let a = self.flow_expr(yes, item)?;
                 let yes_moves = std::mem::replace(&mut self.moved, before.clone());
                 let (b, site) = if let Some(no) = no {
-                    self.hint = hint;
+                    self.hint.clone_from(&hint);
                     (self.flow_expr(no, item)?, no.span)
                 } else {
                     (Ty::Unit, yes.span)
@@ -3019,7 +3372,7 @@ impl Checker<'_> {
             }
             Match(value, arms) => {
                 let ty = self.expr(value)?;
-                let mut result = Ty::Never;
+                let mut bodies = Vec::with_capacity(arms.len());
                 let before = self.moved.clone();
                 let mut after = before.clone();
                 for arm in arms {
@@ -3037,10 +3390,13 @@ impl Checker<'_> {
                     if body != Ty::Never {
                         after.extend(self.moved.drain());
                     }
-                    result = self.join(result, body, arm.body.span)?;
+                    bodies.push((body, arm.body.span));
                     self.locals.pop();
                 }
                 self.moved = after;
+                // Join after all arms, so an arm that is a trait object
+                // also draws in the arms before it.
+                let result = self.join_all(bodies)?;
                 coverage::check(self.globals, arms, span)?;
                 if ty == Ty::Never { Ty::Never } else { result }
             }
@@ -3107,8 +3463,13 @@ impl Checker<'_> {
                 Ty::Never
             }
         };
+        // The expression keeps its concrete type. Its context sees the
+        // trait object it was coerced to (ADR 0080).
         self.types.insert(span, ty.clone());
-        Ok(ty)
+        match hint {
+            Some(target) => self.coerce(&target, ty, span),
+            None => Ok(ty),
+        }
     }
 }
 

@@ -17,7 +17,14 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         .map(|(i, f)| (f.name.text.as_str(), i))
         .collect();
     let mut methods = HashMap::new();
+    let mut implementers = HashMap::<&str, HashSet<&str>>::new();
     for (i, imp) in program.impls.iter().enumerate() {
+        if let Some(interface) = &imp.interface {
+            implementers
+                .entry(interface.text.as_str())
+                .or_default()
+                .insert(imp.target.text.as_str());
+        }
         for (j, f) in imp.methods.iter().enumerate() {
             methods.insert(
                 (imp.target.text.as_str(), f.name.text.as_str()),
@@ -55,6 +62,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         pending: Vec::new(),
         used_methods: HashSet::new(),
         methods,
+        implementers,
         variants,
         locals: HashMap::new(),
         counter: 0,
@@ -131,6 +139,8 @@ struct Lower<'a> {
     /// Method IDs referenced by emitted code (see the lowering loop).
     used_methods: HashSet<String>,
     methods: HashMap<(&'a str, &'a str), String>,
+    /// The types that implement each trait, by its resolved name.
+    implementers: HashMap<&'a str, HashSet<&'a str>>,
     variants: BTreeMap<&'a str, &'a str>,
     locals: HashMap<String, String>,
     counter: usize,
@@ -482,12 +492,24 @@ impl Lower<'_> {
             self.used_methods.insert(id.clone());
             return Ok(format!("{id}($ctx, {v}, {args})"));
         }
-        // Calls through trait bounds retain the runtime owner. Build the
-        // dispatch table in stable order and use compiler-generated IDs.
-        if let Some(Ty::Param(_)) = ty {
+        // Calls through trait bounds and trait objects (ADR 0080) retain the
+        // runtime owner. Build the dispatch table in stable order and use
+        // compiler-generated IDs.
+        // A trait object holds only implementations of its own trait, so
+        // its table never mentions unrelated methods of the same name
+        // (which may not even lower on this target).
+        let object = match ty {
+            Some(Ty::Dyn(interface, _)) => Some(self.implementers.get(interface.as_str())),
+            _ => None,
+        };
+        if let Some(Ty::Param(_) | Ty::Dyn(..)) = ty {
             let mut cases = BTreeMap::new();
             for (&(owner, method), id) in &self.methods {
-                if method == op {
+                let candidate = match object {
+                    Some(owners) => owners.is_some_and(|o| o.contains(owner)),
+                    None => true,
+                };
+                if method == op && candidate {
                     self.used_methods.insert(id.clone());
                     // Record type names and enum constructor names are in
                     // different namespaces and can have the same spelling.
@@ -499,7 +521,9 @@ impl Lower<'_> {
                     }
                 }
             }
-            if !cases.is_empty() {
+            // Without an implementation no trait object can exist, so an
+            // empty table is never consulted.
+            if !cases.is_empty() || object.is_some() {
                 let fields = cases
                     .iter()
                     .map(|(key, id)| format!("[{}]: {id}", quote(key)))

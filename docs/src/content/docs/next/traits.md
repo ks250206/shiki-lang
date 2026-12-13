@@ -1,6 +1,6 @@
 ---
 title: トレイトとメソッド
-description: trait と impl でメソッドの仕様と実装を定義し、型パラメータに制約を付けます。
+description: trait と impl でメソッドの仕様と実装を定義し、型パラメータに制約を付け、dyn で異なる型の値をまとめます。
 ---
 
 長方形や正方形のように、計算方法が異なる図形を同じ関数で扱うには、必要な操作を `trait` で宣言します。
@@ -123,3 +123,102 @@ fn main() effects { Console } {
 ```text title="実行結果"
 3
 ```
+
+## 異なる型を 1 つの配列にまとめる
+
+`measure[T: Area]` の `T` は 1 回の呼び出しで 1 つの型に決まるので、円と長方形を混ぜた配列は渡せません。`dyn Shape` は「`Shape` を実装した何らかの型の値」を表す型（トレイトオブジェクト）です。具体的な型を消し、トレイトのメソッドだけを残します。
+
+[Playground で図形の配列を実行する](../../playground/?example=dyn-shapes)
+
+```shiki
+trait Shape {
+  fn area(self: Self) -> F64
+  fn name(self: Self) -> String
+}
+
+struct Circle { r: F64 }
+struct Rect { w: F64, h: F64 }
+
+impl Shape for Circle {
+  fn area(self: Self) -> F64 { 3.0 * self.r * self.r }
+  fn name(self: Self) -> String { "円" }
+}
+
+impl Shape for Rect {
+  fn area(self: Self) -> F64 { self.w * self.h }
+  fn name(self: Self) -> String { "長方形" }
+}
+
+fn total(shapes: Array[dyn Shape]) -> F64 {
+  let mut sum = 0.0
+  for s in shapes {
+    sum = sum + s.area()
+  }
+  sum
+}
+
+fn main() effects { Console } {
+  let mixed: Array[dyn Shape] = [Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 }]
+  for s in mixed {
+    println((s.name(), s.area()))
+  }
+  println(total(mixed))
+}
+```
+
+```text title="実行結果"
+(円, 3)
+(長方形, 6)
+9
+```
+
+1. `let mixed: Array[dyn Shape] = [...]` の注釈があるので、`Circle` と `Rect` の値はそれぞれ `dyn Shape` に変換されます。`Shape` を実装しない型の値を入れると `SHK-T007` になります。
+2. `s.area()` は、値の実際の型（ここでは `Circle` か `Rect`）の実装を実行時に選んで呼びます。
+3. 注釈がない `[Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 }]` は、これまでどおり要素の型の不一致（`SHK-T001`）です。
+
+型が `dyn Shape` と決まっている場所なら、引数、戻り値、構造体のフィールド、`if` と `match` の分岐でも同じように変換されます。
+
+```shiki
+trait Sensor {
+  fn read(self: Self) -> F64
+}
+
+struct Fixed { value: F64 }
+struct Scaled { raw: Int, factor: F64 }
+
+impl Sensor for Fixed {
+  fn read(self: Self) -> F64 { self.value }
+}
+
+impl Sensor for Scaled {
+  fn read(self: Self) -> F64 { self.raw.to_f64() * self.factor }
+}
+
+struct Station { name: String, sensors: Array[dyn Sensor] }
+
+fn choose(calibrated: Bool) -> dyn Sensor {
+  if calibrated { Scaled { raw: 250, factor: 0.1 } } else { Fixed { value: 20.0 } }
+}
+
+fn main() effects { Console } {
+  let station = Station { name: "屋上", sensors: [choose(true), choose(false), Fixed { value: 21.5 }] }
+  let readings = station.sensors.iter().map(fn(s: dyn Sensor) -> F64 { s.read() }).collect()
+  println((station.name, readings))
+}
+```
+
+```text title="実行結果"
+(屋上, [25, 20, 21.5])
+```
+
+トレイトオブジェクトでできないこと：
+
+- トレイトにないメソッドとフィールドは使えません。`dyn Sensor` から `Fixed` を取り出す方法もありません。具体的な型ごとに処理を分けたい場合は列挙型と `match` を使います。
+- `Array[Circle]` を `Array[dyn Shape]` に直接渡すことはできません。`xs.iter().map(fn(c: Circle) -> dyn Shape { c }).collect()` のように要素ごとに変換します。
+- `==`、大小比較、`Map` のキー、`Json` などの変換には使えません。比べたい値はトレイトのメソッドで取り出します。
+- [アフィン型](../../guide/typestate/)の値は入れられません（`SHK-T013`）。
+- 並行タスクに渡すには `dyn Shape + Send`、共有するには `+ Sync` と型に書きます。変換するときに実際の型が条件を満たすか確かめます。
+
+`dyn` にできるのは、値の型を知らなくても全メソッドを呼べるトレイトだけです。関連型を宣言するトレイトと、`self` 以外の引数や戻り値に `Self` を使うトレイト（`fn merge(self: Self, other: Self) -> Self` など）は `SHK-T007` になります。こうしたトレイトも型パラメータの制約には使えます。詳しい規則は [ADR 0080](https://github.com/ks250206/shiki-lang/blob/main/specification/0080-dyn-trait.md) を参照してください。
+
+`dyn` は型の位置でトレイト名の前に書いたときだけ特別な意味を持ちます。`dyn` という名前の変数や型を使う既存のコードはそのまま動きます。

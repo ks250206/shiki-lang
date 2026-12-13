@@ -185,6 +185,7 @@ impl<'a> Vc<'a> {
         // uninterpreted, all others get a definition.
         let mut defined = vec![];
         for &(index, g) in &block {
+            self.erased(g)?;
             let symbol = format!("g{index}");
             let formals = self.formals(g, &symbol)?;
             let result = self.ghost_result(g)?;

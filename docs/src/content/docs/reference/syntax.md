@@ -56,6 +56,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `fn show[T: Named + Counted](x: T) { ... }` | 複数のトレイトを要求する |
 | `impl Rect { ... }` | 型固有のメソッドを定義する |
 | `fn measure[T: Area](x: T) -> Int { x.area() }` | 型パラメータに制約を付ける |
+| `let xs: Array[dyn Area] = [Rect { ... }, Square { ... }]` | [異なる型の値を 1 つの配列にまとめる](../../next/traits/#異なる型を-1-つの配列にまとめる) |
 
 ## 式と制御
 

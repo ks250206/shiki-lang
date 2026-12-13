@@ -1260,3 +1260,132 @@ fn element_paths_in_field_assignments_never_verify() {
         assert!(!row["reason"].as_str().unwrap().is_empty());
     }
 }
+
+// Dynamic dispatch is never inlined or assumed (ADR 0080).
+#[test]
+fn trait_objects_are_unknown_not_assumed() {
+    const SHAPE: &str = "trait Shape { fn area(self: Self) -> Int }\nstruct Sq { s: Int }\nimpl Shape for Sq { fn area(self: Self) -> Int { 0 } }\n";
+    for (function, reason) in [
+        (
+            "fn f(x: dyn Shape) -> Int\nensures result >= 0\n{ 0 }",
+            "trait objects (dyn) are outside the verification subset",
+        ),
+        (
+            "fn f(n: Int) -> dyn Shape\nrequires n >= 0\n{ Sq { s: n } }",
+            "trait objects (dyn) are outside the verification subset",
+        ),
+        (
+            "fn f(n: Int) -> Int\nrequires n >= 0\nensures result >= 0\n{ let s: dyn Shape = Sq { s: n }\n s.area() }",
+            "dynamic dispatch through a trait object (dyn)",
+        ),
+    ] {
+        let source = format!("{SHAPE}{function}");
+        let out = run(&source, &["prove"], true);
+        assert!(!out.status.success());
+        let report = result(&out);
+        let row = report["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["function"] == "f")
+            .unwrap();
+        assert_eq!(row["status"], "unknown", "{report}");
+        assert!(row["reason"].as_str().unwrap().contains(reason), "{report}");
+        // Proof terms are never emitted for a dispatching function either.
+        let out = run(&source, &["prove", "--proof-terms"], true);
+        assert!(!out.status.success());
+        let report = result(&out);
+        assert_eq!(report["status"], "unverified", "{report}");
+        assert!(
+            report["reason"].as_str().unwrap().contains(reason),
+            "{report}"
+        );
+    }
+}
+
+// The checker records types before each coercion, so a body may look
+// concrete although it builds a trait object. Declared and inferred trait
+// objects anywhere in a function, or in a callee that would be inlined,
+// keep it unknown instead of proven (ADR 0080).
+#[test]
+fn hidden_trait_objects_are_unknown_in_every_profile() {
+    const S: &str = "trait S { fn v(self: Self) -> Int }\nstruct P {}\nimpl S for P { fn v(self: Self) -> Int { 1 } }\ntype Obj = dyn S\n";
+    const TRAIT: &str = "trait objects (dyn) are outside the verification subset";
+    const DISPATCH: &str = "dynamic dispatch through a trait object (dyn)";
+    for (function, reason) in [
+        (
+            "fn f() -> Int\nensures result == 1\n{\n  let obj: dyn S = P {}\n  1\n}",
+            TRAIT,
+        ),
+        (
+            "fn f(n: Int) -> Int\nensures result == n\n{\n  let _: dyn S = P {}\n  n\n}",
+            TRAIT,
+        ),
+        ("fn f() -> dyn S\nensures true\n{ return P {} }", TRAIT),
+        ("fn f() -> Obj\nensures true\n{ return P {} }", TRAIT),
+        (
+            "fn f(n: Int) -> Int\nensures result == n\n{\n  let _: Array[Option[Obj]] = [Some(P {})]\n  n\n}",
+            TRAIT,
+        ),
+        (
+            "fn g() -> Int {\n  let o: dyn S = P {}\n  1\n}\nfn f() -> Int\nensures result == 1\n{ g() }",
+            TRAIT,
+        ),
+        (
+            "fn g(o: dyn S) -> Int { 1 }\nfn f() -> Int\nensures result == 1\n{ g(P {}) }",
+            TRAIT,
+        ),
+        (
+            "fn g() -> Int {\n  let o: dyn S = P {}\n  o.v()\n}\nfn f() -> Int\nensures result == 1\n{ g() }",
+            DISPATCH,
+        ),
+        (
+            "fn g() -> Int {\n  let o: dyn S = P {}\n  return o.v()\n}\nfn f() -> Int\nensures result == 1\n{\n  let _ = g()\n  1\n}",
+            DISPATCH,
+        ),
+    ] {
+        let source = format!("{S}{function}");
+        for profile in [
+            &["prove"][..],
+            &["prove", "--profile", "strict"],
+            &["prove", "--proof-terms"],
+        ] {
+            let out = run(&source, profile, true);
+            assert!(!out.status.success());
+            let report = result(&out);
+            if profile.contains(&"--proof-terms") {
+                assert_eq!(
+                    report["status"], "unverified",
+                    "{function} {profile:?} {report}"
+                );
+                assert!(
+                    report["reason"].as_str().unwrap().contains(reason),
+                    "{function} {profile:?} {report}"
+                );
+                continue;
+            }
+            let row = report["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["function"] == "f")
+                .unwrap_or_else(|| panic!("{report}"));
+            assert_eq!(row["status"], "unknown", "{function} {profile:?} {report}");
+            assert!(
+                row["reason"].as_str().unwrap().contains(reason),
+                "{function} {profile:?} {report}"
+            );
+        }
+    }
+    // The same contracts without a trait object still reach the solver.
+    let plain = format!("{S}fn f(n: Int) -> Int\nensures result == n\n{{ n }}");
+    let report = result(&run(&plain, &["prove"], true));
+    let row = &report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "f")
+        .unwrap()
+        .clone();
+    assert!(row["reason"].as_str().unwrap().contains("Z3"), "{report}");
+}

@@ -16,6 +16,10 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+/// Trait objects hide the value's type and implementation (ADR 0080).
+const TRAIT_OBJECTS: &str = "trait objects (dyn) are outside the verification subset";
+const DYNAMIC_DISPATCH: &str =
+    "dynamic dispatch through a trait object (dyn) is outside the verification subset";
 type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 
 pub struct Query {
@@ -249,6 +253,13 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     if f.ghost && v.terms {
         return Err("ghost functions are unsupported in proof terms");
     }
+    // A declared trait object in the signature hides the value's type,
+    // also when every path returns early (ADR 0080).
+    if let Some(Ty::Function(params, result, _)) = checked.type_at(f.name.span)
+        && params.iter().chain([result.as_ref()]).any(Ty::mentions_dyn)
+    {
+        return Err(TRAIT_OBJECTS);
+    }
     // The guard and the measure of a ghost definition must not depend on
     // the function being defined (ADR 0074).
     if f.ghost && v.contract_recursion(f) {
@@ -307,6 +318,7 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     let inputs = v.arrays.clone();
     v.params = params.clone();
     v.param_arrays = inputs.clone();
+    v.erased(f)?;
     v.in_spec = false;
     let never = checked.type_at(f.body.span) == Some(&Ty::Never);
     let result = if never {
@@ -351,6 +363,24 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     Ok(())
 }
 impl<'a> Vc<'a> {
+    // Expression types are recorded before each coercion, so a body can
+    // look concrete although it binds or builds a trait object (also a
+    // discarded one, or inside a nested type or an alias). The checker
+    // records every function that mentions one (ADR 0080).
+    fn erased(&self, f: &Function) -> Result<()> {
+        if !self.checked.uses_trait_objects(f.name.span) {
+            return Ok(());
+        }
+        let dispatch = f.body.any(&mut |n| {
+            matches!(&n.kind, ExprKind::Method(base, _, _)
+                if matches!(self.checked.type_at(base.span), Some(Ty::Dyn(..))))
+        });
+        Err(if dispatch {
+            DYNAMIC_DISPATCH
+        } else {
+            TRAIT_OBJECTS
+        })
+    }
     fn result_sort(&mut self, span: Span) -> Result<Sort> {
         // An empty block returns the unique Unit value, encoded as true.
         if self.checked.type_at(span) == Some(&Ty::Unit) {
@@ -1219,6 +1249,10 @@ impl<'a> Vc<'a> {
             }
             self.measure = Some(next);
         }
+        // Check whether the callee uses trait objects even when not inlined
+        // (early-return or recursive callees), so `--proof-terms` and
+        // solver-free verification never certify callers of dyn-using callees.
+        self.erased(callee)?;
         let result = if recursive || early {
             self.query.dependencies.insert(callee.name.text.clone());
             match output {
@@ -1402,6 +1436,11 @@ impl<'a> Vc<'a> {
                 Ok("true".into())
             }
             Quantifier(universal, name, ty, body) => self.quantifier(*universal, name, ty, body),
+            // The implementation is chosen at run time (ADR 0080). Never
+            // inline one candidate or assume a result: report `unknown`.
+            Method(base, _, _) if matches!(self.checked.type_at(base.span), Some(Ty::Dyn(..))) => {
+                Err(DYNAMIC_DISPATCH)
+            }
             Method(base, name, _)
                 if matches!(
                     self.checked.type_at(base.span),

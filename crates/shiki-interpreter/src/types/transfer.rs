@@ -74,6 +74,18 @@ impl Globals<'_> {
                     | "WebSocketMessages",
                 ) => {}
                 Ty::Resource(_) => return false,
+                // The concrete value is hidden. It was checked for each marker
+                // the trait object promises when it entered it (ADR 0080).
+                Ty::Dyn(_, markers) => {
+                    let promised = match required {
+                        "Send" => markers.send,
+                        "Sync" => markers.sync,
+                        _ => false,
+                    };
+                    if !promised {
+                        return false;
+                    }
+                }
                 Ty::Param(_)
                 | Ty::Unit
                 | Ty::Never

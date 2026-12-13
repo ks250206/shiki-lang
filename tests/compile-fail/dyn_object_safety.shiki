@@ -1,0 +1,3 @@
+// SHK-T007
+trait Grow { fn grow(self: Self) -> Self }
+fn keep(x: dyn Grow) {}

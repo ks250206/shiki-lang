@@ -424,6 +424,12 @@ impl Scope<'_> {
     fn ty(&self, t: &mut Type) -> Fallible<()> {
         let args = match t {
             Type::Numeric(_) | Type::Const(..) | Type::Projection(_) => return Ok(()),
+            Type::Dyn(bounds, _) => {
+                for bound in bounds {
+                    self.resolve_trait(bound)?;
+                }
+                return Ok(());
+            }
             Type::Tensor(_, dims, _) => dims,
             Type::Named(n, args) => {
                 self.resolve(n, "type")?;

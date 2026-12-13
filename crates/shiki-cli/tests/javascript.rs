@@ -203,6 +203,7 @@ fn compare_execution_and_trap_spans() {
         "bits",
         "permutations",
         "records",
+        "dyn-trait",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -407,6 +408,70 @@ fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
         .unwrap();
         compare(dir, "traps.shiki", false);
     }
+}
+
+// A call through `dyn Sized` dispatches only among implementations of
+// Sized. std.hash also has a `len` method that the JS target cannot lower;
+// it must stay out of the table (ADR 0080).
+const DYN_LEN: &str = r#"import std.hash
+
+trait Sized { fn len(self: Self) -> Int }
+struct Bag { items: Array[Int] }
+enum Blob { Dot, Line(Int) }
+impl Sized for Bag { fn len(self: Self) -> Int { self.items.len() } }
+impl Sized for Blob {
+  fn len(self: Self) -> Int {
+    match self {
+      Dot => 0,
+      Line(n) => n,
+    }
+  }
+}
+impl Bag { fn width(self: Self) -> Int { 1 } }
+
+fn main() effects { Console } {
+  let xs: Array[dyn Sized] = [Bag { items: [1, 2, 3] }, Line(5), Dot]
+  for x in xs {
+    println(x.len())
+  }
+}
+"#;
+
+#[test]
+fn trait_object_dispatch_lists_only_implementations() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("sized.shiki"), DYN_LEN).unwrap();
+    success(cli(
+        dir,
+        &["build", "sized.shiki", "--target", "js", "-o", "sized.mjs"],
+    ));
+    let code = fs::read_to_string(dir.join("sized.mjs")).unwrap();
+    // Owner names are module-qualified, e.g. "record:@::Bag".
+    let table = code
+        .lines()
+        .find(|line| line.contains("[\"record:") && line.contains("Bag\"]"))
+        .expect("dispatch table");
+    assert!(
+        table.contains("Line\"]") && table.contains("Dot\"]"),
+        "{table}"
+    );
+    assert!(
+        !table.contains("Hasher") && !table.contains("Digest"),
+        "{table}"
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn trait_object_dispatch_matches_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("sized.shiki"), DYN_LEN).unwrap();
+    let run = |target| cli(dir, &["run", "sized.shiki", "--target", target]);
+    let expected = run("interpreter");
+    assert_eq!(success(expected), "3\n5\n0\n");
+    assert_eq!(success(run("js")), "3\n5\n0\n");
 }
 
 #[test]

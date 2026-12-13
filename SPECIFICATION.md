@@ -106,7 +106,8 @@ theorem_decl  = ( "theorem" | "lemma" ), ident, [ generics ],
 type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
               | "(", [ type, { ",", type } ], ")"
               | "fn", "(", [ type, { ",", type } ], ")", "->", type,
-                [ effect_clause ] ;
+                [ effect_clause ]
+              | "dyn", path, { "+", ( "Send" | "Sync" ) } ;
 type_arg      = type | const_expr ;
 block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
@@ -225,7 +226,7 @@ Int の既定幅はターゲットに依存させない。仕様論理におけ�
 - パラメトリック多相と制約付きジェネリクス。値制限または同等の健全性規則で、可変参照と多相化の不健全な組み合わせを排除。暗黙数値昇格、真偽値への暗黙変換、null、動的 any を禁止。
 - 型エイリアス `type X = T` は透過的、`newtype X = T` は名目的で明示構築・展開が必要。where 付き宣言は refinement 型を表し、生成時に不変条件を確立する。Refinement の暗黙の基底型への忘却は許容し、逆方向には証明または検査が必要。
 - 定数ジェネリクス（Nat, Bool 等）、Phantom Type、Type State、関連型、sealed ADT。依存型は型レベルの値制約・索引型から開始し、完全な依存関数型・依存対は証明層で段階導入する。
-- ユーザー定義 Union は原則 ADT で表現し、暗黙の無タグ union は採用しない。存在型・型消去を明示する trait object は後期機能。
+- ユーザー定義 Union は原則 ADT で表現し、暗黙の無タグ union は採用しない。種類が開いた異なる型の値を 1 つの配列やフィールドで扱うには、型消去を明示するトレイトオブジェクト `dyn Trait`（`+ Send`、`+ Sync` で約束を追加）を使う。`dyn` は型の位置でトレイト名が続く場合だけの文脈依存の語で、予約語ではない。オブジェクト安全なトレイト（関連型を持たず、`Self` を受け取り側以外の引数と戻り値に使わない）に限り、実装する型の値は期待される型が `dyn Trait` の場所（注釈付き `let`、引数、戻り値、フィールド、配列の要素、分岐）でだけ暗黙に変換される。入れ物の共変性、ダウンキャスト、アフィン型の値の格納、等価・順序・直列化はない。詳細は [ADR 0080](specification/0080-dyn-trait.md)。
 - 型クラス探索は一貫性（coherence）を保証し、同じ制約に複数の適用候補がある場合はコンパイルエラー。
 - ユーザーが要求した証明不能な型制約は、推測で受理しない。
 

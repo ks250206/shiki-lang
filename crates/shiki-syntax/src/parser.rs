@@ -814,8 +814,18 @@ impl<'a> Parser<'a> {
     }
 
     fn declaration_start(&self) -> bool {
+        self.declaration_start_at(self.pos)
+    }
+    // Whether the token at `i` (not trivia) starts a declaration. Contextual
+    // starters need the following token as well.
+    fn declaration_start_at(&self, i: usize) -> bool {
+        let text = self.tokens[i].text(self.source);
+        let next = self.tokens[i + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+            .map_or("", |t| t.text(self.source));
         matches!(
-            self.text(),
+            text,
             "@" | "pub"
                 | "ghost"
                 | "async"
@@ -828,14 +838,11 @@ impl<'a> Parser<'a> {
                 | "trait"
                 | "impl"
                 | "import"
-        ) || self.at("fn") && self.next_text() != "("
-            || self.at("effect") && self.next_text().starts_with(char::is_uppercase)
-            || self.at("macro")
-                && self
-                    .next_text()
-                    .starts_with(|c| c == '_' || unicode_ident::is_xid_start(c))
-            || self.at("generator") && self.next_text() == "fn"
-            || self.at("affine") && matches!(self.next_text(), "struct" | "enum")
+        ) || text == "fn" && next != "("
+            || text == "effect" && next.starts_with(char::is_uppercase)
+            || text == "macro" && next.starts_with(|c| c == '_' || unicode_ident::is_xid_start(c))
+            || text == "generator" && next == "fn"
+            || text == "affine" && matches!(next, "struct" | "enum")
     }
     // Recovery boundaries are whole declarations and individual statements.
     // Skip incomplete delimiters so a missing ')' cannot swallow the rest
@@ -1429,6 +1436,9 @@ impl<'a> Parser<'a> {
             self.finish(mark, "FunctionType")?;
             return Ok(ty);
         }
+        if self.trait_object_ahead() {
+            return self.trait_object(mark);
+        }
         let mut name = self.path()?;
         if !name.text.contains('.') && self.eat(".") {
             let item = self.name()?;
@@ -1455,6 +1465,41 @@ impl<'a> Parser<'a> {
         };
         self.finish(mark, "Type")?;
         Ok(Type::Named(name, args))
+    }
+    // `dyn` stays an ordinary identifier (ADR 0080). Only `dyn` followed on
+    // the same line by a non-reserved identifier starts a trait object, which
+    // was a syntax error in every earlier Edition 2026 type position. A
+    // declaration may follow a type on the same line (`type A = dyn affine
+    // struct T {}`), so contextual declaration starters keep `dyn` a name.
+    fn trait_object_ahead(&self) -> bool {
+        if !self.at("dyn") {
+            return false;
+        }
+        let Some(i) =
+            (self.pos + 1..self.tokens.len()).find(|&i| self.tokens[i].kind != Kind::Trivia)
+        else {
+            return false;
+        };
+        let token = self.tokens[i];
+        let text = token.text(self.source);
+        let next = self.tokens[i + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+            .map_or("", |t| t.text(self.source));
+        token.kind == Kind::Ident
+            && !RESERVED.contains(&text)
+            && !self.declaration_start_at(i)
+            && !(text == "extern" && next.starts_with('"'))
+    }
+    fn trait_object(&mut self, mark: usize) -> Fallible<Type> {
+        let start = self.bump().span;
+        let mut bounds = vec![self.path()?];
+        while self.eat("+") {
+            bounds.push(self.path()?);
+        }
+        let end = bounds.last().map_or(start.end, |n| n.span.end);
+        self.finish(mark, "Type")?;
+        Ok(Type::Dyn(bounds, Span { end, ..start }))
     }
     fn parameter(&mut self) -> Fallible<(Name, Type)> {
         let name = self.name()?;
