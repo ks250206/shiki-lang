@@ -215,6 +215,7 @@ pub struct Wire {
     pub has_serde: bool,
     json_lookup: BTreeMap<String, String>,
     serde_lookup: BTreeMap<String, String>,
+    csv_lookup: BTreeMap<String, String>,
     /// Field names pre-sorted by effective JSON wire key (when renames exist and no flatten/skip).
     lexical_order: Vec<String>,
 }
@@ -236,6 +237,7 @@ impl Wire {
     ) -> Self {
         let mut json_lookup = BTreeMap::new();
         let mut serde_lookup = BTreeMap::new();
+        let mut csv_lookup = BTreeMap::new();
         for f in &order {
             if skip.contains(f) || flatten.contains(f) {
                 continue;
@@ -245,6 +247,9 @@ impl Wire {
             }
             if let Some(k) = serde_rename.get(f) {
                 serde_lookup.insert(k.clone(), f.clone());
+            }
+            if let Some(k) = csv_rename.get(f).or_else(|| serde_rename.get(f)) {
+                csv_lookup.insert(k.clone(), f.clone());
             }
         }
         let lexical_order = if (!json_rename.is_empty() || !serde_rename.is_empty())
@@ -282,6 +287,7 @@ impl Wire {
             has_serde,
             json_lookup,
             serde_lookup,
+            csv_lookup,
             lexical_order,
         }
     }
@@ -346,7 +352,7 @@ impl Wire {
         let lookup = match format {
             FormatKind::Json => &self.json_lookup,
             FormatKind::Serde => &self.serde_lookup,
-            FormatKind::Csv => &self.serde_lookup,
+            FormatKind::Csv => &self.csv_lookup,
         };
         if let Some(name) = lookup.get(key) {
             return fields.get_key_value(name);
@@ -1676,6 +1682,15 @@ fn limit(out: &str) -> Data<()> {
     }
 }
 
+fn charge_bytes(total: &mut usize, add: usize) -> Data<()> {
+    *total = total.saturating_add(add);
+    if *total > MAX_BYTES {
+        Err("output exceeds 4 MiB".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn quote(text: &str, out: &mut String) -> Data<()> {
     if text.len() > MAX_BYTES {
         return Err("output exceeds 4 MiB".into());
@@ -1759,6 +1774,7 @@ fn collect_json_record_entries<M: CodecVm>(
     span: Span,
     seen: &mut BTreeSet<String>,
     out: &mut Vec<(String, String)>,
+    total_bytes: &mut usize,
 ) -> Run<(), M::Error> {
     for field in wire.declared_order(fields) {
         if wire.skip.contains(field) {
@@ -1780,6 +1796,7 @@ fn collect_json_record_entries<M: CodecVm>(
                         span,
                         seen,
                         out,
+                        total_bytes,
                     )?;
                 }
                 (Shape::Map(val_shape), V::Map(entries, _)) => {
@@ -1792,8 +1809,10 @@ fn collect_json_record_entries<M: CodecVm>(
                                 "flattened map key {key:?} collides with struct field"
                             )));
                         }
+                        charge_bytes(total_bytes, key.len() + 3 + usize::from(!out.is_empty()))?;
                         let mut buf = String::new();
                         val_shape.write(vm, v, &mut buf, declared, span)?;
+                        charge_bytes(total_bytes, buf.len())?;
                         out.push((key.clone(), buf));
                     }
                 }
@@ -1807,8 +1826,10 @@ fn collect_json_record_entries<M: CodecVm>(
                 "flattened key {ext:?} collides with struct field"
             )));
         }
+        charge_bytes(total_bytes, ext.len() + 3 + usize::from(!out.is_empty()))?;
         let mut buf = String::new();
         fields[field].write(vm, val, &mut buf, declared, span)?;
+        charge_bytes(total_bytes, buf.len())?;
         out.push((ext, buf));
     }
     Ok(())
@@ -2047,6 +2068,8 @@ impl Shape {
                 } else {
                     let mut seen = BTreeSet::new();
                     let mut entries = Vec::new();
+                    let mut total_bytes = out.len();
+                    charge_bytes(&mut total_bytes, 2)?;
                     collect_json_record_entries(
                         vm,
                         fields,
@@ -2056,6 +2079,7 @@ impl Shape {
                         span,
                         &mut seen,
                         &mut entries,
+                        &mut total_bytes,
                     )?;
                     write_json_entries(entries, out, declared)?;
                 }
@@ -2075,6 +2099,8 @@ impl Shape {
                 EnumTagging::Internal { tag: tag_key } => {
                     let mut tag_val = String::new();
                     quote(ewire.key(tag), &mut tag_val)?;
+                    let mut total_bytes = out.len();
+                    charge_bytes(&mut total_bytes, tag_key.len() + tag_val.len() + 5)?;
                     let mut seen = BTreeSet::from([tag_key.clone()]);
                     let mut entries = vec![(tag_key.clone(), tag_val)];
                     if let Some(payload) = values.first() {
@@ -2089,6 +2115,7 @@ impl Shape {
                                     span,
                                     &mut seen,
                                     &mut entries,
+                                    &mut total_bytes,
                                 )?;
                             }
                             (Shape::Map(val_shape), V::Map(map_entries, _)) => {
@@ -2099,8 +2126,10 @@ impl Shape {
                                             "map key {key:?} collides with enum tag {tag_key:?}"
                                         )));
                                     }
+                                    charge_bytes(&mut total_bytes, key.len() + 4)?;
                                     let mut buf = String::new();
                                     val_shape.write(vm, v, &mut buf, declared, span)?;
+                                    charge_bytes(&mut total_bytes, buf.len())?;
                                     entries.push((key.clone(), buf));
                                 }
                             }

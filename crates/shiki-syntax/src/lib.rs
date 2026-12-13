@@ -543,6 +543,19 @@ pub struct SerdeTypeAttrs {
     pub unit: Option<(String, Span)>,
 }
 
+/// Linker resolution state for `@serde(default = "...")` (ADR 0112).
+#[derive(Clone, Debug)]
+pub enum SerdeQuotedResolution {
+    /// Single-file program where module linking did not run.
+    Unlinked,
+    /// Linked and resolved to an accessible function in this module's scope.
+    Resolved(String),
+    /// Linked and matched a private item in an imported module (`SHK-N004` if used as a function).
+    Private(String),
+    /// Linked and did not match any visible function in this module's scope.
+    Unresolved,
+}
+
 /// A default source specified in `@serde(default)` or `@serde(default = ...)` (ADR 0112).
 #[derive(Clone, Debug)]
 pub enum SerdeDefault {
@@ -562,7 +575,7 @@ pub enum SerdeDefault {
     /// or function name for non-String types.
     Quoted {
         raw: String,
-        resolved: Option<String>,
+        resolution: SerdeQuotedResolution,
         span: Span,
     },
 }

@@ -2087,6 +2087,22 @@ impl<'a> Parser<'a> {
             let Literal::String(raw) = lexer::literal(self.bump(), self.source, false)? else {
                 unreachable!()
             };
+            if raw.is_empty() {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    span,
+                    "@serde function or module reference must be nonempty",
+                ));
+            }
+            if raw.contains("::") {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    span,
+                    format!(
+                        "invalid function path {raw:?} in @serde attribute; use '.' for module paths"
+                    ),
+                ));
+            }
             let normalized = raw.replace('.', "::");
             return Ok(SerdeRef {
                 name: Name {
@@ -2137,7 +2153,7 @@ impl<'a> Parser<'a> {
         if self.at("Some") && self.next_text() == "(" {
             self.bump();
             self.expect("(")?;
-            let inner = self.serde_default_value()?;
+            let inner = self.nested(Self::serde_default_value)?;
             self.expect(")")?;
             return Ok(SerdeDefault::SomeValue(Box::new(inner), self.span(start)));
         }
@@ -2148,7 +2164,7 @@ impl<'a> Parser<'a> {
             };
             return Ok(SerdeDefault::Quoted {
                 raw,
-                resolved: None,
+                resolution: SerdeQuotedResolution::Unlinked,
                 span,
             });
         }

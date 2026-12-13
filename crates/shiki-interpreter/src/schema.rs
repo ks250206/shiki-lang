@@ -20,6 +20,20 @@ fn attach_unit(shape: &mut Shape, unit: UnitSpec) {
 /// The record name of `std.time.Timestamp`, an instant in SQL (ADR 0102).
 pub(crate) const TIMESTAMP: &str = "std::time::Timestamp";
 
+fn count_flat_maps(fields: &BTreeMap<String, Shape>, wire: &Wire) -> usize {
+    let mut total = 0;
+    for f in &wire.flatten {
+        match &fields[f] {
+            Shape::Map(_) => total += 1,
+            Shape::Record(_, inner_fields, inner_wire) => {
+                total += count_flat_maps(inner_fields, inner_wire);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
 impl Globals<'_> {
     pub fn codec(&self, ty: &Ty, csv: bool, span: Span) -> Fallible<Shape> {
         let shape = self.shape(ty, span, 0, &mut 2048)?;
@@ -106,7 +120,7 @@ impl Globals<'_> {
                     )?;
                     let concrete = self.specialize(ty, field);
                     // Resolve deferred generic `@serde(default)` trait descriptors now.
-                    if let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get_mut(key)
+                    if let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get(key)
                         && desc.is_empty()
                     {
                         if !self.standard("Default") || !self.implements(&concrete, "Default", &[])
@@ -119,7 +133,7 @@ impl Globals<'_> {
                                 ),
                             ));
                         }
-                        let Some(d) = crate::types::descriptor(&concrete) else {
+                        let Some(fb) = crate::types::default_fallback(&concrete) else {
                             return Err(Diagnostic::new(
                                 "SHK-T011",
                                 span,
@@ -128,7 +142,7 @@ impl Globals<'_> {
                                 ),
                             ));
                         };
-                        *desc = d;
+                        wire.serde_default.insert(key.clone(), fb);
                     }
                     if wire.skip.contains(key) {
                         // Skipped fields never cross the wire; store a placeholder shape.
@@ -136,6 +150,13 @@ impl Globals<'_> {
                         continue;
                     }
                     if let Some(spec) = self.field_custom.get(&(name.clone(), key.clone())) {
+                        // Preserve optional-key absence -> None semantics for Option[T]
+                        // fields whose wire representation uses a custom converter.
+                        if matches!(concrete, Ty::Option(_))
+                            && !wire.serde_default.contains_key(key)
+                        {
+                            wire.serde_default.insert(key.clone(), Fallback::NoneVal);
+                        }
                         let wire_shape = child(&spec.wire_ty)?;
                         fields.insert(
                             key.clone(),
@@ -167,7 +188,7 @@ impl Globals<'_> {
                     fields.insert(key.clone(), fshape);
                 }
                 if !wire.flatten.is_empty() {
-                    for fmt in [FormatKind::Serde, FormatKind::Json] {
+                    for fmt in [FormatKind::Serde, FormatKind::Json, FormatKind::Csv] {
                         let mut flat_keys = Vec::new();
                         crate::codec::collect_flat_keys(&fields, &wire, fmt, &mut flat_keys);
                         let mut seen = BTreeSet::new();
@@ -181,12 +202,7 @@ impl Globals<'_> {
                             }
                         }
                     }
-                    let map_count = wire
-                        .flatten
-                        .iter()
-                        .filter(|f| matches!(fields[*f], Shape::Map(_)))
-                        .count();
-                    if map_count > 1 {
+                    if count_flat_maps(&fields, &wire) > 1 {
                         return Err(error(
                             "at most one @serde(flatten) Map field is allowed per struct",
                         ));

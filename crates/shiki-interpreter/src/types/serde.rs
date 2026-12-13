@@ -42,6 +42,33 @@ fn quantity_dim(ty: &Ty) -> Option<Dimension> {
     }
 }
 
+fn default_descriptor(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Array(_) => Some("Array".into()),
+        Ty::Option(_) => Some("Option".into()),
+        Ty::Map(..) => Some("Map".into()),
+        Ty::Set(..) => Some("Set".into()),
+        Ty::Named(n, args) if n == TUPLE => {
+            let parts = args
+                .iter()
+                .map(default_descriptor)
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("@tuple[{}]", parts.join(",")))
+        }
+        _ => descriptor(ty),
+    }
+}
+
+pub(crate) fn default_fallback(ty: &Ty) -> Option<Fallback> {
+    match ty {
+        Ty::Array(_) => Some(Fallback::Empty),
+        Ty::Option(_) => Some(Fallback::NoneVal),
+        Ty::Map(..) => Some(Fallback::DefaultTrait("Map".into())),
+        Ty::Set(..) => Some(Fallback::DefaultTrait("Set".into())),
+        _ => default_descriptor(ty).map(Fallback::DefaultTrait),
+    }
+}
+
 impl<'a> Globals<'a> {
     /// Validate `@serde`, `@json`, and `@csv` on every struct and enum in the
     /// program, once all types, impls (`Default`), and function signatures are known.
@@ -432,7 +459,7 @@ impl<'a> Globals<'a> {
             };
             return Err(Diagnostic::new("SHK-T011", span, reason));
         }
-        let Some(desc) = descriptor(fty) else {
+        let Some(fb) = default_fallback(fty) else {
             return Err(Diagnostic::new(
                 "SHK-T011",
                 span,
@@ -441,7 +468,7 @@ impl<'a> Globals<'a> {
                 ),
             ));
         };
-        Ok(Fallback::DefaultTrait(desc))
+        Ok(fb)
     }
 
     fn validate_serde_default(
@@ -494,37 +521,80 @@ impl<'a> Globals<'a> {
             SerdeDefault::Fn(name) => self.validate_default_fn(fname, fty, &name.text, name.span),
             SerdeDefault::Quoted {
                 raw,
-                resolved,
+                resolution,
                 span,
             } => {
-                let candidate = resolved
-                    .as_deref()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| raw.replace('.', "::"));
                 let is_string = matches!(fty, Ty::String)
                     || matches!(fty, Ty::Option(inner) if **inner == Ty::String);
-                if is_string {
-                    // For String / Option[String]: if a pure 0-arg function with exact
-                    // return type matches, call it; otherwise treat as a string literal.
-                    if let Some(sig) = self.functions.get(&candidate)
-                        && sig.generics.is_empty()
-                        && sig.params.is_empty()
-                        && sig.function.effects.is_empty()
-                        && !sig.function.asynchronous
-                        && !sig.function.generator
-                        && !sig.function.ghost
-                        && sig.result == *fty
-                    {
-                        return Ok(Fallback::Fn(candidate));
-                    }
+                let string_lit = || {
                     let lit = Fallback::Lit(Literal::String(raw.clone()));
-                    return Ok(if matches!(fty, Ty::Option(_)) {
+                    if matches!(fty, Ty::Option(_)) {
                         Fallback::SomeVal(Box::new(lit))
                     } else {
                         lit
-                    });
+                    }
+                };
+                let matches_string_fn = |candidate: &str| {
+                    self.functions.get(candidate).is_some_and(|sig| {
+                        sig.generics.is_empty()
+                            && sig.params.is_empty()
+                            && sig.function.effects.is_empty()
+                            && !sig.function.asynchronous
+                            && !sig.function.generator
+                            && !sig.function.ghost
+                            && sig.result == *fty
+                    })
+                };
+                match resolution {
+                    SerdeQuotedResolution::Unlinked => {
+                        if !raw.contains("::") && !raw.contains('.') {
+                            if is_string {
+                                if matches_string_fn(raw) {
+                                    return Ok(Fallback::Fn(raw.clone()));
+                                }
+                                return Ok(string_lit());
+                            }
+                            return self.validate_default_fn(fname, fty, raw, *span);
+                        }
+                        if is_string {
+                            return Ok(string_lit());
+                        }
+                        Err(Diagnostic::new(
+                            "SHK-T011",
+                            *span,
+                            format!("@serde(default) on field '{fname}': unknown function '{raw}'"),
+                        ))
+                    }
+                    SerdeQuotedResolution::Resolved(candidate) => {
+                        if is_string {
+                            if matches_string_fn(candidate) {
+                                return Ok(Fallback::Fn(candidate.clone()));
+                            }
+                            return Ok(string_lit());
+                        }
+                        self.validate_default_fn(fname, fty, candidate, *span)
+                    }
+                    SerdeQuotedResolution::Private(qualified) => {
+                        if is_string {
+                            return Ok(string_lit());
+                        }
+                        Err(Diagnostic::new(
+                            "SHK-N004",
+                            *span,
+                            format!("'{qualified}' is private"),
+                        ))
+                    }
+                    SerdeQuotedResolution::Unresolved => {
+                        if is_string {
+                            return Ok(string_lit());
+                        }
+                        Err(Diagnostic::new(
+                            "SHK-T011",
+                            *span,
+                            format!("@serde(default) on field '{fname}': unknown function '{raw}'"),
+                        ))
+                    }
                 }
-                self.validate_default_fn(fname, fty, &candidate, *span)
             }
         }
     }
@@ -780,8 +850,23 @@ impl<'a> Globals<'a> {
                 ),
             ));
         }
-        let wire = &self.json_wire[rec_name];
         let fields = &self.records[rec_name];
+        let Some(wire) = self.json_wire.get(rec_name) else {
+            // Built-in host record (e.g. Platform, FileMetadata, ProcessOutput).
+            let mut names: Vec<&String> = fields.keys().collect();
+            names.sort();
+            for fname in names {
+                if !keys.insert(fname.clone()) {
+                    return Err(Diagnostic::new(
+                        "SHK-T011",
+                        span,
+                        format!("@serde(flatten) key collision on {fname:?}"),
+                    ));
+                }
+            }
+            visiting.remove(rec_name);
+            return Ok(());
+        };
         for fname in &wire.order {
             if wire.skip.contains(fname) {
                 continue;

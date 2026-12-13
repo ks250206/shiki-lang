@@ -117,12 +117,17 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
                 if wire.flatten.contains(k) {
                     match v {
                         Shape::Record(..) => {
-                            if let Some(obj) =
-                                json_schema(v).get("properties").and_then(|p| p.as_object())
-                            {
+                            let child = json_schema(v);
+                            if let Some(obj) = child.get("properties").and_then(|p| p.as_object()) {
                                 for (ik, iv) in obj {
                                     properties.insert(ik.clone(), iv.clone());
                                 }
+                            }
+                            if let Some(ap) = child.get("additionalProperties")
+                                && *ap != json!(false)
+                                && (additional == json!(false) || ap.is_object())
+                            {
+                                additional = ap.clone();
                             }
                         }
                         Shape::Map(val_shape) => {
@@ -160,15 +165,35 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
                         }
                         EnumTagging::Internal { tag: tag_key } => {
                             let mut props = BTreeMap::new();
+                            let mut additional: Json = json!(false);
                             props.insert(tag_key.clone(), json!({"const": ext}));
-                            if let Some(Shape::Record(..)) = fields.first()
-                                && let Some(obj) = json_schema(&fields[0]).get("properties").and_then(|p| p.as_object())
-                            {
-                                for (k, v) in obj {
-                                    props.insert(k.clone(), v.clone());
+                            match fields.first() {
+                                Some(Shape::Record(..)) => {
+                                    let child = json_schema(&fields[0]);
+                                    if let Some(obj) =
+                                        child.get("properties").and_then(|p| p.as_object())
+                                    {
+                                        for (k, v) in obj {
+                                            props.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                    if let Some(ap) = child.get("additionalProperties")
+                                        && *ap != json!(false)
+                                    {
+                                        additional = ap.clone();
+                                    }
                                 }
+                                Some(Shape::Map(val_shape)) => {
+                                    additional = json_schema(val_shape);
+                                }
+                                _ => {}
                             }
-                            json!({"type":"object","properties":props,"required":props.keys().collect::<Vec<_>>(),"additionalProperties":false})
+                            if matches!(ewire.unknown, crate::codec::UnknownFields::Allow)
+                                && additional == json!(false)
+                            {
+                                additional = json!(true);
+                            }
+                            json!({"type":"object","properties":props,"required":props.keys().collect::<Vec<_>>(),"additionalProperties":additional})
                         }
                         EnumTagging::Adjacent { tag: tag_key, content: content_key } => {
                             let mut props = BTreeMap::new();
@@ -178,7 +203,8 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
                             } else if fields.len() > 1 {
                                 props.insert(content_key.clone(), tuple(fields));
                             }
-                            json!({"type":"object","properties":props,"required":props.keys().collect::<Vec<_>>(),"additionalProperties":false})
+                            let additional = matches!(ewire.unknown, crate::codec::UnknownFields::Allow);
+                            json!({"type":"object","properties":props,"required":props.keys().collect::<Vec<_>>(),"additionalProperties":additional})
                         }
                         EnumTagging::Untagged => {
                             if fields.is_empty() {
@@ -343,5 +369,88 @@ mod tests {
         assert_eq!(schema["required"], json!(["n", "user-id"]));
         assert!(schema["properties"]["user-id"].is_object());
         assert!(schema["properties"]["id"].is_null());
+    }
+
+    #[test]
+    fn schemas_propagate_flattened_additional_properties_and_internal_maps() {
+        use crate::codec::{EnumTagging, EnumWire, FormatKind, UnknownFields};
+        use std::collections::BTreeSet;
+
+        // Inner record with a flattened Map[String, Int]
+        let inner_wire = Wire::new(
+            vec!["a".into(), "extra".into()],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([("a".into(), "col_a".into())]),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["extra".into()]),
+            UnknownFields::Default,
+            true,
+        );
+        let inner_fields = BTreeMap::from([
+            ("a".into(), Shape::Int),
+            ("extra".into(), Shape::Map(Box::new(Shape::Int))),
+        ]);
+        // Verify Wire::field_for uses csv_lookup for FormatKind::Csv
+        assert_eq!(
+            inner_wire
+                .field_for("col_a", &inner_fields, FormatKind::Csv)
+                .map(|(k, _)| k.as_str()),
+            Some("a")
+        );
+        assert!(
+            inner_wire
+                .field_for("a", &inner_fields, FormatKind::Csv)
+                .is_none()
+        );
+
+        let inner = Shape::Record("Inner".into(), inner_fields, Box::new(inner_wire));
+        let outer_wire = Wire::new(
+            vec!["id".into(), "inner".into()],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["inner".into()]),
+            UnknownFields::Default,
+            true,
+        );
+        let outer_fields = BTreeMap::from([("id".into(), Shape::Int), ("inner".into(), inner)]);
+        let outer_schema = json_schema(&Shape::Record(
+            "Outer".into(),
+            outer_fields,
+            Box::new(outer_wire),
+        ));
+        assert_eq!(
+            outer_schema["additionalProperties"],
+            json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX})
+        );
+        assert!(outer_schema["properties"]["a"].is_object());
+        assert!(outer_schema["properties"]["id"].is_object());
+
+        // Internal-tagged enum wrapping Map[String, Int]
+        let ewire = EnumWire::new(
+            vec!["Dynamic".into()],
+            BTreeMap::new(),
+            EnumTagging::Internal { tag: "type".into() },
+            false,
+            UnknownFields::Default,
+        );
+        let variants = BTreeMap::from([("Dynamic".into(), vec![Shape::Map(Box::new(Shape::Int))])]);
+        let enum_schema = json_schema(&Shape::Variants("Ev".into(), variants, Box::new(ewire)));
+        assert_eq!(
+            enum_schema["anyOf"][0]["additionalProperties"],
+            json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX})
+        );
+        assert_eq!(
+            enum_schema["anyOf"][0]["properties"]["type"],
+            json!({"const": "Dynamic"})
+        );
     }
 }

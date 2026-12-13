@@ -1043,3 +1043,15 @@ fn serde_case_and_unit_string_parser_cover_all_forms() {
     assert!(parse_unit_str("furlongs").is_err());
     assert!(parse_unit_str("J/°C").is_err());
 }
+
+#[test]
+fn bounds_serde_default_some_nesting_depth() {
+    let depth = 500;
+    let src = format!(
+        "struct Deep {{ @serde(default = {}1{}) x: Option[Int] }}",
+        "Some(".repeat(depth),
+        ")".repeat(depth),
+    );
+    let err = parse(&src).unwrap_err();
+    assert_eq!(err.code, "SHK-P001");
+}

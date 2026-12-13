@@ -5,7 +5,7 @@ mod traits;
 mod transfer;
 use extensions::Projection;
 pub(crate) use extensions::TypeScope;
-pub(crate) use serde::CustomFieldSpec;
+pub(crate) use serde::{CustomFieldSpec, default_fallback};
 use std::{
     collections::{HashMap, HashSet},
     fmt,

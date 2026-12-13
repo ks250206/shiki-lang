@@ -589,32 +589,34 @@ impl Scope<'_> {
             SerdeDefault::Fn(n) => self.resolve_serde_value(n),
             SerdeDefault::SomeValue(inner, _) => self.resolve_serde_default(inner),
             SerdeDefault::Quoted {
-                raw,
-                resolved,
-                span,
+                raw, resolution, ..
             } => {
-                if let Some((alias, member)) = raw.split_once('.') {
+                // `::` is never valid user syntax for module paths; do not resolve it.
+                if raw.contains("::") {
+                    *resolution = SerdeQuotedResolution::Unresolved;
+                } else if let Some((alias, member)) = raw.split_once('.') {
                     if let Some(path) = self.aliases.get(alias)
                         && !member.contains('.')
                         && !member.is_empty()
                     {
                         let exported = &self.exports[path];
-                        match exported.values.get(member) {
-                            Some(true) => {
-                                *resolved = Some(with_prefix(&exported.prefix, member));
-                            }
+                        *resolution = match exported.values.get(member) {
+                            Some(true) => SerdeQuotedResolution::Resolved(with_prefix(
+                                &exported.prefix,
+                                member,
+                            )),
                             Some(false) => {
-                                return Err(Diagnostic::new(
-                                    "SHK-N004",
-                                    *span,
-                                    format!("'{path}.{member}' is private"),
-                                ));
+                                SerdeQuotedResolution::Private(format!("{path}.{member}"))
                             }
-                            None => {}
-                        }
+                            None => SerdeQuotedResolution::Unresolved,
+                        };
+                    } else {
+                        *resolution = SerdeQuotedResolution::Unresolved;
                     }
                 } else if self.values.contains_key(raw.as_str()) {
-                    *resolved = Some(with_prefix(&self.prefix, raw));
+                    *resolution = SerdeQuotedResolution::Resolved(with_prefix(&self.prefix, raw));
+                } else {
+                    *resolution = SerdeQuotedResolution::Unresolved;
                 }
                 Ok(())
             }
@@ -642,6 +644,13 @@ impl Scope<'_> {
                             "SHK-T011",
                             with.name.span,
                             "@serde(with = ...) cannot be combined with serialize or deserialize",
+                        ));
+                    }
+                    if with.name.text.is_empty() {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            with.name.span,
+                            "@serde(with = ...) must be nonempty",
                         ));
                     }
                     let (mut enc, mut dec) = if self.aliases.contains_key(&with.name.text) {
