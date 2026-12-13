@@ -1,0 +1,472 @@
+//! Module-level `const` declarations (ADR 0099). An initializer is a closed
+//! expression over literals, operators and other constants. It is evaluated
+//! once while parsing, with the same checked arithmetic as the runtime, and
+//! every use is replaced by the resulting literal, so no backend, checker or
+//! verifier sees a constant at all.
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+/// A parsed declaration before evaluation.
+pub(super) struct Pending {
+    pub name: Name,
+    pub ty: Type,
+    pub value: Expr,
+}
+
+/// The longest String a constant initializer may build.
+const MAX_STRING: usize = 1 << 20;
+
+/// The scalar types a constant can have.
+fn literal_type(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Named(name, args) if args.is_empty() => match name.text.as_str() {
+            "Int" | "I64" => Some("Int"),
+            "F64" => Some("F64"),
+            "Bool" => Some("Bool"),
+            "Char" => Some("Char"),
+            "String" => Some("String"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn type_of(value: &Literal) -> &'static str {
+    match value {
+        Literal::Int(_) => "Int",
+        Literal::Float(_) => "F64",
+        Literal::Bool(_) => "Bool",
+        Literal::Char(_) => "Char",
+        Literal::String(_) => "String",
+        Literal::Unit => "Unit",
+        Literal::Fixed(_) | Literal::Narrow(..) => "a fixed-width number",
+    }
+}
+
+fn not_constant(span: Span, what: &str) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-C001",
+        span,
+        format!(
+            "{what} is not a constant expression; a const initializer may only use literals, arithmetic, bitwise, comparison and boolean operators, if/else, Int.MIN/MAX, F64.PI/E and other consts (compute other values in a fn or a let binding)"
+        ),
+    )
+}
+
+fn arithmetic(span: Span, message: &str) -> Diagnostic {
+    Diagnostic::new("SHK-C003", span, message)
+}
+
+struct Evaluator<'a> {
+    pending: &'a [Pending],
+    index: HashMap<&'a str, usize>,
+    values: Vec<Option<Literal>>,
+    active: Vec<usize>,
+    imported: &'a dyn Fn(&Name) -> Fallible<Option<Literal>>,
+}
+
+/// Evaluate every declaration in dependency order. `imported` resolves a
+/// qualified `alias::NAME` to the value an imported module exports.
+pub(super) fn evaluate(
+    pending: &[Pending],
+    imported: &dyn Fn(&Name) -> Fallible<Option<Literal>>,
+) -> Fallible<Vec<Literal>> {
+    let mut index = HashMap::new();
+    for (i, c) in pending.iter().enumerate() {
+        if index.insert(c.name.text.as_str(), i).is_some() {
+            return Err(Diagnostic::new(
+                "SHK-N002",
+                c.name.span,
+                format!("duplicate const '{}'", c.name.text),
+            ));
+        }
+        if literal_type(&c.ty).is_none() {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                c.ty.span().unwrap_or(c.name.span),
+                "a const has type Int, F64, Bool, Char or String",
+            ));
+        }
+    }
+    let mut evaluator = Evaluator {
+        pending,
+        index,
+        values: vec![None; pending.len()],
+        active: vec![],
+        imported,
+    };
+    for (i, c) in pending.iter().enumerate() {
+        evaluator.constant(i, c.name.span)?;
+    }
+    Ok(evaluator.values.into_iter().map(Option::unwrap).collect())
+}
+
+impl Evaluator<'_> {
+    fn constant(&mut self, i: usize, site: Span) -> Fallible<Literal> {
+        if let Some(value) = &self.values[i] {
+            return Ok(value.clone());
+        }
+        if let Some(at) = self.active.iter().position(|&a| a == i) {
+            let cycle: Vec<_> = self.active[at..]
+                .iter()
+                .chain([&i])
+                .map(|&a| self.pending[a].name.text.as_str())
+                .collect();
+            return Err(Diagnostic::new(
+                "SHK-C004",
+                site,
+                format!(
+                    "cyclic const initializer: {}; give one of them a literal value",
+                    cycle.join(" -> ")
+                ),
+            ));
+        }
+        if self.active.len() >= 64 {
+            return Err(Diagnostic::new(
+                "SHK-C002",
+                site,
+                "const dependency chain is too deep",
+            ));
+        }
+        self.active.push(i);
+        let c = &self.pending[i];
+        let value = stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.expr(&c.value, 0))?;
+        self.active.pop();
+        let expected = literal_type(&c.ty).unwrap();
+        let found = type_of(&value);
+        if expected != found {
+            let hint = match (expected, &value) {
+                ("F64", Literal::Int(n)) => format!("; write {n}.0"),
+                _ => String::new(),
+            };
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                c.value.span,
+                format!("expected {expected}, found {found}{hint}"),
+            ));
+        }
+        self.values[i] = Some(value.clone());
+        Ok(value)
+    }
+
+    fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Literal> {
+        use ExprKind::*;
+        use Literal::*;
+        if depth > 256 {
+            return Err(Diagnostic::new(
+                "SHK-C002",
+                e.span,
+                "const initializer is nested too deeply",
+            ));
+        }
+        Ok(match &e.kind {
+            Lit(l @ (Int(_) | Float(_) | Bool(_) | Char(_) | String(_))) => l.clone(),
+            Lit(_) => return Err(not_constant(e.span, "this literal")),
+            // The built-in constants of the scalar types.
+            Var(n) if matches!(n.text.as_str(), "Int.MAX" | "I64.MAX") => Int(i64::MAX),
+            Var(n) if matches!(n.text.as_str(), "Int.MIN" | "I64.MIN") => Int(i64::MIN),
+            Var(n) if n.text == "F64.PI" => Float(std::f64::consts::PI),
+            Var(n) if n.text == "F64.E" => Float(std::f64::consts::E),
+            Var(n) if n.text.contains("::") => match (self.imported)(n)? {
+                Some(value) => value,
+                None => return Err(not_constant(n.span, &format!("'{}'", n.text))),
+            },
+            Var(n) => match self.index.get(n.text.as_str()) {
+                Some(&i) => self.constant(i, n.span)?,
+                None => return Err(not_constant(n.span, &format!("'{}'", n.text))),
+            },
+            Block(stmts, Some(tail)) if stmts.is_empty() => self.expr(tail, depth + 1)?,
+            If(cond, yes, Some(no)) => match self.expr(cond, depth + 1)? {
+                Bool(true) => self.expr(yes, depth + 1)?,
+                Bool(false) => self.expr(no, depth + 1)?,
+                other => return Err(mismatch(cond.span, "Bool", &other)),
+            },
+            Unary(op, arg) => {
+                let value = self.expr(arg, depth + 1)?;
+                match (op.as_str(), value) {
+                    ("-", Int(n)) => Int(n
+                        .checked_neg()
+                        .ok_or_else(|| arithmetic(e.span, "const Int overflow"))?),
+                    ("-", Float(x)) => Float(-x),
+                    ("!", Bool(b)) => Bool(!b),
+                    ("~", Int(n)) => Int(!n),
+                    (_, other) => {
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            e.span,
+                            format!("operator '{op}' cannot be applied to {}", type_of(&other)),
+                        ));
+                    }
+                }
+            }
+            Binary(op, left, right) => {
+                let a = self.expr(left, depth + 1)?;
+                if matches!((op.as_str(), &a), ("&&", Bool(false)) | ("||", Bool(true))) {
+                    return Ok(a);
+                }
+                let b = self.expr(right, depth + 1)?;
+                binary(op, a, b, e.span)?
+            }
+            Call(..) | Method(..) | Apply(..) => return Err(not_constant(e.span, "a call")),
+            _ => return Err(not_constant(e.span, "this expression")),
+        })
+    }
+}
+
+fn mismatch(span: Span, expected: &str, found: &Literal) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-T001",
+        span,
+        format!("expected {expected}, found {}", type_of(found)),
+    )
+}
+
+fn binary(op: &str, a: Literal, b: Literal, span: Span) -> Fallible<Literal> {
+    use Literal::*;
+    if type_of(&a) != type_of(&b) {
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!(
+                "operator '{op}' needs operands of one type, found {} and {}",
+                type_of(&a),
+                type_of(&b)
+            ),
+        ));
+    }
+    let invalid = |a: &Literal| {
+        Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!("operator '{op}' cannot be applied to {}", type_of(a)),
+        )
+    };
+    let overflow = || arithmetic(span, "const Int overflow or invalid shift");
+    Ok(match op {
+        "==" => Bool(a == b),
+        "!=" => Bool(a != b),
+        "<" | "<=" | ">" | ">=" => {
+            let order = match (&a, &b) {
+                (Int(x), Int(y)) => x.partial_cmp(y),
+                (Float(x), Float(y)) => x.partial_cmp(y),
+                (Char(x), Char(y)) => x.partial_cmp(y),
+                (String(x), String(y)) => x.partial_cmp(y),
+                _ => return Err(invalid(&a)),
+            };
+            Bool(order.is_some_and(|o| match op {
+                "<" => o.is_lt(),
+                "<=" => o.is_le(),
+                ">" => o.is_gt(),
+                _ => o.is_ge(),
+            }))
+        }
+        "&&" | "||" => match b {
+            Bool(_) => b,
+            _ => return Err(invalid(&b)),
+        },
+        _ => match (a, b) {
+            (String(mut x), String(y)) if op == "+" => {
+                // Repeated `A + A` doubles; keep the result source-sized.
+                if x.len() + y.len() > MAX_STRING {
+                    return Err(Diagnostic::new(
+                        "SHK-C002",
+                        span,
+                        "const String exceeds 1 MiB",
+                    ));
+                }
+                x.push_str(&y);
+                String(x)
+            }
+            (Int(_), Int(0)) if matches!(op, "/" | "%") => {
+                return Err(arithmetic(span, "const division by zero"));
+            }
+            (Int(_), Int(..0)) if op == "**" => {
+                return Err(arithmetic(span, "negative integer exponent"));
+            }
+            (Int(x), Int(y)) => Int(match op {
+                "+" => x.checked_add(y),
+                "-" => x.checked_sub(y),
+                "*" => x.checked_mul(y),
+                "**" => checked_int_pow(x, y),
+                "/" => x.checked_div(y),
+                "%" => x.checked_rem(y),
+                "&" => Some(x & y),
+                "|" => Some(x | y),
+                "^" => Some(x ^ y),
+                "<<" => u32::try_from(y).ok().and_then(|n| x.checked_shl(n)),
+                ">>" => u32::try_from(y).ok().and_then(|n| x.checked_shr(n)),
+                _ => return Err(invalid(&Int(x))),
+            }
+            .ok_or_else(overflow)?),
+            (Float(x), Float(y)) => {
+                let value = match op {
+                    "+" => x + y,
+                    "-" => x - y,
+                    "*" => x * y,
+                    "/" => x / y,
+                    "%" => x % y,
+                    "**" => x.powf(y),
+                    _ => return Err(invalid(&Float(x))),
+                };
+                if !value.is_finite() {
+                    return Err(arithmetic(span, "const F64 result is not finite"));
+                }
+                Float(value)
+            }
+            (a, _) => return Err(invalid(&a)),
+        },
+    })
+}
+
+/// Replace every recorded use: `Var` in expressions and the unit-variant
+/// spelling in patterns. `value` returns `None` for a use whose constant
+/// failed to resolve, which was already reported.
+pub(super) fn substitute(
+    expr: &mut Expr,
+    uses: &HashSet<Span>,
+    value: &dyn Fn(&Name) -> Fallible<Literal>,
+) -> Fallible<()> {
+    stacker::maybe_grow(64 * 1024, 1024 * 1024, || visit(expr, uses, value))
+}
+
+fn visit(
+    e: &mut Expr,
+    uses: &HashSet<Span>,
+    value: &dyn Fn(&Name) -> Fallible<Literal>,
+) -> Fallible<()> {
+    use ExprKind::*;
+    let go = |e: &mut Expr| substitute(e, uses, value);
+    match &mut e.kind {
+        Var(n) if uses.contains(&n.span) => {
+            e.kind = Lit(value(n)?);
+        }
+        Var(_) | Lit(_) | Continue(_) | Break(_, None) | Return(None) => {}
+        Break(_, Some(x))
+        | Return(Some(x))
+        | Construct(_, x, _)
+        | Unary(_, x)
+        | Field(x, _)
+        | Try(x)
+        | Quantifier(_, _, _, x) => go(x)?,
+        Call(_, args) | Array(args) => {
+            for a in args {
+                go(a)?;
+            }
+        }
+        Method(x, _, args) | Apply(x, args) => {
+            go(x)?;
+            for a in args {
+                go(a)?;
+            }
+        }
+        Closure(c) => {
+            let c = std::sync::Arc::get_mut(c).expect("fresh syntax");
+            go(&mut c.body)?;
+        }
+        Struct(_, fields) | Validated(_, fields) => {
+            for (_, v) in fields {
+                go(v)?;
+            }
+        }
+        Update(_, fields, base) => {
+            for (_, v) in fields {
+                go(v)?;
+            }
+            go(base)?;
+        }
+        Index(a, b) | Binary(_, a, b) => {
+            go(a)?;
+            go(b)?;
+        }
+        If(c, y, n) => {
+            go(c)?;
+            go(y)?;
+            if let Some(n) = n {
+                go(n)?;
+            }
+        }
+        While(c, spec, body) => {
+            go(c)?;
+            spec_exprs(spec, &go)?;
+            go(body)?;
+        }
+        For(p, items, spec, body) => {
+            pattern(p, uses, value)?;
+            go(items)?;
+            spec_exprs(spec, &go)?;
+            go(body)?;
+        }
+        Match(v, arms) => {
+            go(v)?;
+            for arm in arms {
+                pattern(&mut arm.pattern, uses, value)?;
+                if let Some(g) = &mut arm.guard {
+                    go(g)?;
+                }
+                go(&mut arm.body)?;
+            }
+        }
+        Block(stmts, tail) => {
+            for stmt in stmts {
+                match stmt {
+                    Statement::Bind(p, _, v) => {
+                        pattern(p, uses, value)?;
+                        go(v)?;
+                    }
+                    Statement::Let { value: v, .. }
+                    | Statement::Assert(v)
+                    | Statement::Discard(v) => go(v)?,
+                    Statement::Assign(_, path, _, v) => {
+                        for step in path {
+                            if let Place::Index(i) = step {
+                                go(i)?;
+                            }
+                        }
+                        go(v)?;
+                    }
+                }
+            }
+            if let Some(t) = tail {
+                go(t)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn spec_exprs(spec: &mut LoopSpec, go: &dyn Fn(&mut Expr) -> Fallible<()>) -> Fallible<()> {
+    for e in spec.invariants.iter_mut().chain(&mut spec.decreases) {
+        go(e)?;
+    }
+    Ok(())
+}
+
+fn pattern(
+    p: &mut Pattern,
+    uses: &HashSet<Span>,
+    value: &dyn Fn(&Name) -> Fallible<Literal>,
+) -> Fallible<()> {
+    match &mut p.kind {
+        PatKind::Variant(n, args) if args.is_empty() && uses.contains(&n.span) => {
+            let literal = value(n)?;
+            if matches!(literal, Literal::Float(_)) {
+                return Err(Diagnostic::new(
+                    "SHK-P001",
+                    n.span,
+                    format!(
+                        "F64 const '{}' cannot be a pattern; float patterns are unsupported, so compare in a guard: `x if x == {}`",
+                        n.text, n.text
+                    ),
+                ));
+            }
+            p.kind = PatKind::Lit(literal);
+        }
+        PatKind::Variant(_, args) | PatKind::Or(args) => {
+            for a in args {
+                pattern(a, uses, value)?;
+            }
+        }
+        PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => {}
+    }
+    Ok(())
+}

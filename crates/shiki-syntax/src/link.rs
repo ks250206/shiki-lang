@@ -624,6 +624,16 @@ impl Scope<'_> {
                     self.pattern(p)?;
                 }
             }
+            // Every alternative binds the same names: bind them once.
+            PatKind::Or(alternatives) => {
+                let base = self.locals.len();
+                for (i, p) in alternatives.iter_mut().enumerate() {
+                    if i > 0 {
+                        self.truncate_locals(base);
+                    }
+                    self.pattern(p)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -636,8 +646,8 @@ impl Scope<'_> {
         use ExprKind::*;
         let base = self.locals.len();
         match &mut e.kind {
-            Break(None) | Continue | Lit(_) | Return(None) => {}
-            Break(Some(v)) => self.expr(v)?,
+            Break(_, None) | Continue(_) | Lit(_) | Return(None) => {}
+            Break(_, Some(v)) => self.expr(v)?,
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
                 if !n
@@ -669,7 +679,9 @@ impl Scope<'_> {
                 let c = std::sync::Arc::get_mut(c).expect("fresh syntax");
                 self.row(&mut c.effects, c.body.span)?;
                 for (n, t) in &mut c.params {
-                    self.ty(t)?;
+                    if let Some(t) = t {
+                        self.ty(t)?;
+                    }
                     self.bind(n)?;
                 }
                 if let Some(r) = &mut c.result {

@@ -72,6 +72,34 @@ fn main() effects { Console } {
 55
 ```
 
+## 引数の型を省略したクロージャー
+
+`fn(x) { ... }` のように、クロージャーの引数の型は期待される関数型があれば省略できます。メソッドや関数の引数、型注釈付きの `let`、フィールド、戻り値などから型が決まります。
+
+```shiki
+fn apply(f: fn(Int, Int) -> Int, a: Int, b: Int) -> Int {
+  f(a, b)
+}
+
+fn main() effects { Console } {
+  let squares = [1, 2, 3, 4].iter().map(fn(x) { x * x }).collect()
+  println(squares)
+  println([1, 2, 3].iter().fold(0, fn(acc, x) { acc + x }))
+  println(apply(fn(a, b) { a * b }, 6, 7))
+  let double: fn(Int) -> Int = fn(x) { x * 2 }
+  println(double(21))
+}
+```
+
+```text title="実行結果"
+[1, 4, 9, 16]
+6
+42
+42
+```
+
+期待される型がない `let f = fn(x) { x + 1 }` は `SHK-T003` になり、`fn(x: Int)` のような注釈を案内します。作用は推論しないので、`effects { ... }` は従来どおり書きます。
+
 ## 副作用を宣言する
 
 `print` は値をそのまま出力し、`println` は末尾に改行を加えます。どちらも `effects { Console }` が必要です。その関数を呼ぶ側にも宣言を付けます。ローカル変数の更新だけなら宣言は不要です。

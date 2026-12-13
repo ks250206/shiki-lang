@@ -128,7 +128,32 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             }
         }
     }
+    // Module-level constants may be used before their declaration. Only a
+    // `const NAME` outside every bracket declares one; `[const N: Nat]` is a
+    // type parameter (ADR 0099).
+    let mut const_names = std::collections::HashSet::new();
+    if source.contains("const") {
+        let mut depth = 0usize;
+        let mut words = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .peekable();
+        while let Some(token) = words.next() {
+            match token.text(source) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "const" if depth == 0 => {
+                    if let Some(name) = words.peek().and_then(|t| t.identifier(source)) {
+                        const_names.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut p = Parser {
+        const_names,
+        const_uses: Default::default(),
         operation_names,
         diagnostics,
         source,
@@ -339,6 +364,7 @@ fn declarations(
     let mut aliases = vec![];
     let mut structs = vec![];
     let mut enums = vec![];
+    let mut consts = vec![];
     let mut describes = std::collections::HashSet::new();
     while !p.at("") {
         p.item(true, |p| {
@@ -636,6 +662,25 @@ fn declarations(
                     variants,
                 });
                 p.finish(mark, "Enum")?;
+            } else if !test && !ghost && p.eat("const") {
+                let mut name = p.name()?;
+                name.public = public;
+                if !name.text.starts_with(char::is_uppercase) {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        name.span,
+                        format!(
+                            "a const name starts with an uppercase letter, so patterns can tell it from a binding; rename it, e.g. {}",
+                            name.text.to_uppercase()
+                        ),
+                    ));
+                }
+                p.expect(":")?;
+                let ty = p.ty()?;
+                p.expect("=")?;
+                let value = p.expr(0, true)?;
+                consts.push(constant::Pending { name, ty, value });
+                p.finish(mark, "Const")?;
             } else if !test && p.eat("trait") {
                 let mut name = p.name()?;
                 name.public = public;
@@ -729,12 +774,15 @@ fn declarations(
                 });
                 p.finish(mark, "Impl")?;
             } else {
-                return p.error("expected a function, struct, enum, trait or impl declaration");
+                return p.error(
+                    "expected a function, struct, enum, trait, impl or const declaration",
+                );
             }
             p.separators();
             Ok(())
         })?;
     }
+    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
@@ -748,7 +796,111 @@ fn declarations(
         proofs,
         structs,
         enums,
+        consts,
     })
+}
+
+/// Evaluate the module's constants and replace every use (ADR 0099).
+fn resolve_constants(
+    p: &mut Parser<'_>,
+    pending: Vec<constant::Pending>,
+    functions: &mut [Function],
+    impls: &mut [Impl],
+    enums: &[Enum],
+) -> Fallible<Vec<Const>> {
+    if pending.is_empty() && p.const_uses.is_empty() {
+        return Ok(vec![]);
+    }
+    // Metadata-only parses (completion, formatting, recovery) resolve no
+    // imports and run no code; they only need the declared names.
+    if p.inspect {
+        return Ok(pending
+            .into_iter()
+            .map(|c| Const {
+                name: c.name,
+                ty: c.ty,
+                value: Literal::Unit,
+            })
+            .collect());
+    }
+    let (meta, aliases) = (&p.meta, &p.aliases);
+    let imported = |n: &Name| -> Fallible<Option<Literal>> {
+        if let Some(value) = meta.imported_const(n)? {
+            return Ok(Some(value));
+        }
+        match n.text.split_once("::") {
+            Some((alias, _)) if aliases.contains(alias) && !meta.imports(alias) => {
+                Err(Diagnostic::new(
+                    "SHK-I002",
+                    n.span,
+                    "use the module loader to evaluate imported constants",
+                ))
+            }
+            _ => Ok(None),
+        }
+    };
+    let values = constant::evaluate(&pending, &imported)?;
+    let mut table = std::collections::HashMap::new();
+    let mut consts = vec![];
+    for (c, value) in pending.into_iter().zip(values) {
+        // A constant shares the value namespace and the uppercase pattern
+        // spelling with functions and constructors.
+        let clash = if functions.iter().any(|f| f.name.text == c.name.text) {
+            Some("a function")
+        } else if enums
+            .iter()
+            .flat_map(|e| &e.variants)
+            .any(|(v, _)| v.text == c.name.text)
+        {
+            Some("an enum variant")
+        } else if matches!(c.name.text.as_str(), "None" | "Some" | "Ok" | "Err") {
+            Some("a prelude constructor")
+        } else {
+            None
+        };
+        if let Some(what) = clash {
+            return Err(Diagnostic::new(
+                "SHK-N002",
+                c.name.span,
+                format!("const '{}' conflicts with {what}", c.name.text),
+            ));
+        }
+        table.insert(c.name.text.clone(), value.clone());
+        p.meta
+            .consts
+            .insert(c.name.text.clone(), (c.name.public, value.clone()));
+        consts.push(Const {
+            name: c.name,
+            ty: c.ty,
+            value,
+        });
+    }
+    if !p.const_uses.is_empty() {
+        let meta = &p.meta;
+        let lookup = |n: &Name| -> Fallible<Literal> {
+            if let Some(v) = table.get(&n.text) {
+                return Ok(v.clone());
+            }
+            meta.imported_const(n)?
+                .ok_or_else(|| Diagnostic::new("SHK-N001", n.span, "unknown const"))
+        };
+        let uses = &p.const_uses;
+        for f in functions
+            .iter_mut()
+            .chain(impls.iter_mut().flat_map(|i| &mut i.methods))
+        {
+            for e in f
+                .requires
+                .iter_mut()
+                .chain(&mut f.ensures)
+                .chain(&mut f.decreases)
+                .chain([&mut f.body])
+            {
+                constant::substitute(e, uses, &lookup)?;
+            }
+        }
+    }
+    Ok(consts)
 }
 
 #[derive(PartialEq)]
@@ -760,6 +912,9 @@ enum TypePosition {
 }
 
 struct Parser<'a> {
+    const_names: std::collections::HashSet<String>,
+    // Spans of names that refer to a constant, replaced after parsing.
+    const_uses: std::collections::HashSet<Span>,
     operation_names: std::collections::HashSet<String>,
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
@@ -841,6 +996,7 @@ impl<'a> Parser<'a> {
         matches!(
             text,
             "@" | "pub"
+                | "const"
                 | "ghost"
                 | "async"
                 | "theorem"
@@ -1943,15 +2099,19 @@ impl<'a> Parser<'a> {
         let base = self.locals.len();
         let mut statements = vec![];
         let mut tail = None;
+        // `let pattern = value else { ... }` and the index of the first
+        // statement it guards (ADR 0099).
+        let mut guards: Vec<(usize, Span, Pattern, Expr, Expr)> = vec![];
         while !self.at("}") {
             if self.diagnostics.is_some() && self.declaration_start() {
                 return self.error("expected '}' before declaration");
             }
             self.item(false, |p| {
                 let stmt_mark = p.mark();
-                let stmt = if p.eat("let") {
+                let stmt = if p.at("let") {
+                    let let_span = p.bump().span;
                     let mutable = p.eat("mut");
-                    let pattern = if !mutable && p.at("(") {
+                    let pattern = if !mutable && p.let_pattern_ahead() {
                         Some(p.pattern()?)
                     } else {
                         None
@@ -1964,6 +2124,29 @@ impl<'a> Parser<'a> {
                     let annotation = if p.eat(":") { Some(p.ty()?) } else { None };
                     p.expect("=")?;
                     let value = p.expr(0, true)?;
+                    if p.at("else") {
+                        let pattern = p.let_else_pattern(mutable, &annotation, pattern, name)?;
+                        let keyword = p.bump().span;
+                        let otherwise = p.nested(Self::block)?;
+                        let span = Span {
+                            end: otherwise.span.end,
+                            ..let_span
+                        };
+                        let otherwise = Expr {
+                            span: Span {
+                                end: otherwise.span.end,
+                                ..keyword
+                            },
+                            kind: otherwise.kind,
+                        };
+                        p.bind_pattern(&pattern);
+                        guards.push((statements.len(), span, pattern, value, otherwise));
+                        p.finish(stmt_mark, "Statement")?;
+                        if !p.separators() && !p.at("}") {
+                            return p.error("expected statement separator");
+                        }
+                        return Ok(());
+                    }
                     if let Some(pattern) = pattern {
                         p.bind_pattern(&pattern);
                         Statement::Bind(pattern, annotation, value)
@@ -2026,10 +2209,88 @@ impl<'a> Parser<'a> {
         self.expect("}")?;
         self.locals.truncate(base);
         self.finish(mark, "Block")?;
+        let span = self.span(start);
+        // The statements after a let-else run only when its pattern matches:
+        // `match value { pattern => { rest }, _ => else_block }`.
+        for (index, guard, pattern, value, otherwise) in guards.into_iter().rev() {
+            let rest = statements.split_off(index);
+            let body = Expr {
+                span: Span {
+                    start: guard.end,
+                    ..span
+                },
+                kind: ExprKind::Block(rest, tail.take()),
+            };
+            let fallback = Pattern {
+                span: otherwise.span,
+                kind: PatKind::Wild,
+            };
+            let arms = vec![
+                Arm {
+                    implicit: false,
+                    let_else: false,
+                    pattern,
+                    guard: None,
+                    body,
+                },
+                Arm {
+                    implicit: false,
+                    let_else: true,
+                    pattern: fallback,
+                    guard: None,
+                    body: otherwise,
+                },
+            ];
+            tail = Some(Box::new(Expr {
+                span: guard,
+                kind: ExprKind::Match(Box::new(value), arms),
+            }));
+        }
         Ok(Expr {
-            span: self.span(start),
+            span,
             kind: ExprKind::Block(statements, tail),
         })
+    }
+
+    /// After `let`: a refutable pattern rather than a plain name. A tuple
+    /// pattern keeps its Edition 2026 meaning; a constructor, qualified
+    /// variant, literal or alternative can only start a let-else.
+    fn let_pattern_ahead(&self) -> bool {
+        if self.at("(") || self.at("-") || self.is_literal() {
+            return true;
+        }
+        self.token().kind == Kind::Ident && matches!(self.next_text(), "(" | "." | "|")
+    }
+
+    fn let_else_pattern(
+        &mut self,
+        mutable: bool,
+        annotation: &Option<Type>,
+        pattern: Option<Pattern>,
+        name: Option<Name>,
+    ) -> Fallible<Pattern> {
+        if mutable {
+            return self.error(
+                "let mut cannot have an else block; match with `let pattern = value else { ... }` and then rebind with `let mut`",
+            );
+        }
+        if annotation.is_some() {
+            return self.error(
+                "a let-else binding takes the type of its value; remove the type annotation",
+            );
+        }
+        Ok(pattern.unwrap_or_else(|| {
+            let name = name.expect("a name or a pattern follows let");
+            let span = name.span;
+            // `let None = value else { ... }` names a unit variant or constant.
+            let kind = if name.text.starts_with(char::is_uppercase) {
+                self.const_use(&name, true);
+                PatKind::Variant(name, vec![])
+            } else {
+                PatKind::Bind(name)
+            };
+            Pattern { span, kind }
+        }))
     }
 
     fn expr(&mut self, min: u8, allow_struct: bool) -> Fallible<Expr> {
@@ -2040,6 +2301,17 @@ impl<'a> Parser<'a> {
         use ExprKind::*;
         let start = self.token().span.start;
         let mark = self.mark();
+        // `'name: while ...`, `'name: for ...` or `'name: loop ...` (ADR 0099).
+        let mut label = None;
+        if self.token().kind == Kind::Label {
+            label = Some(self.label());
+            self.expect(":")?;
+            if !matches!(self.text(), "while" | "for" | "loop") {
+                return self.error(
+                    "a loop label must be followed by while, for or loop, as in 'outer: for x in xs { ... }",
+                );
+            }
+        }
         let kind = match self.text() {
             "?" => {
                 self.bump();
@@ -2081,7 +2353,13 @@ impl<'a> Parser<'a> {
             "fn" => {
                 self.bump();
                 self.expect("(")?;
-                let params = self.list(")", Self::parameter)?;
+                // An omitted parameter type is inferred from the expected
+                // function type (ADR 0099).
+                let params = self.list(")", |p| {
+                    let name = p.name()?;
+                    let ty = if p.eat(":") { Some(p.ty()?) } else { None };
+                    Ok((name, ty))
+                })?;
                 let result = if self.eat("->") {
                     Some(self.type_at(TypePosition::Result)?)
                 } else {
@@ -2138,18 +2416,20 @@ impl<'a> Parser<'a> {
             }
             "break" => {
                 self.bump();
-                Break(self.exit_value()?)
+                let target = self.exit_label();
+                Break(target, self.exit_value()?)
             }
             "continue" => {
                 self.bump();
-                Continue
+                Continue(self.exit_label())
             }
             "for" => {
                 self.bump();
                 let binding = self.pattern()?;
                 self.expect("in")?;
                 let items = self.expr(0, false)?;
-                let spec = self.loop_spec()?;
+                let mut spec = self.loop_spec()?;
+                spec.label = label.take();
                 let base = self.locals.len();
                 self.bind_pattern(&binding);
                 let body = self.block()?;
@@ -2160,6 +2440,7 @@ impl<'a> Parser<'a> {
                 let keyword = self.bump().span;
                 let mut spec = self.loop_spec()?;
                 spec.form = LoopForm::Loop;
+                spec.label = label.take();
                 While(
                     Box::new(Expr {
                         kind: Lit(Literal::Bool(true)),
@@ -2175,6 +2456,7 @@ impl<'a> Parser<'a> {
                 let binding = self.let_condition()?;
                 let value = self.expr(0, false)?;
                 let mut spec = self.loop_spec()?;
+                spec.label = label.take();
                 if let Some(pattern) = binding {
                     spec.form = LoopForm::WhileLet;
                     let base = self.locals.len();
@@ -2183,7 +2465,7 @@ impl<'a> Parser<'a> {
                     self.locals.truncate(base);
                     let span = self.span(pattern.span.start);
                     let fallback = Expr {
-                        kind: Break(None),
+                        kind: Break(None, None),
                         span: let_span,
                     };
                     let choice = Self::let_match(value, pattern, body, fallback);
@@ -2217,6 +2499,7 @@ impl<'a> Parser<'a> {
                     p.locals.truncate(base);
                     Ok(Arm {
                         implicit: false,
+                        let_else: false,
                         pattern,
                         guard,
                         body,
@@ -2336,6 +2619,7 @@ impl<'a> Parser<'a> {
                     self.open_block()?;
                     self.struct_body(constructor)?
                 } else {
+                    self.const_use(&name, false);
                     Var(name)
                 }
             }
@@ -2439,6 +2723,40 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    /// Record a name that refers to a module-level or imported constant
+    /// rather than a local, function or variant.
+    /// In a pattern an uppercase name never binds or reads a local, so a
+    /// local of the same name does not hide the constant there.
+    fn const_use(&mut self, name: &Name, pattern: bool) {
+        let constant = if name.text.contains("::") {
+            self.meta.imports_const(&name.text)
+        } else {
+            self.const_names.contains(&name.text) && (pattern || !self.locals.contains(&name.text))
+        };
+        if constant {
+            self.const_uses.insert(name.span);
+        }
+    }
+
+    fn label(&mut self) -> Name {
+        use unicode_normalization::UnicodeNormalization;
+        let token = self.bump();
+        let text = &token.text(self.source)[1..];
+        Name {
+            public: false,
+            text: if text.is_ascii() {
+                text.to_owned()
+            } else {
+                text.nfc().collect()
+            },
+            span: token.span,
+        }
+    }
+
+    fn exit_label(&mut self) -> Option<Name> {
+        (self.token().kind == Kind::Label).then(|| self.label())
+    }
+
     fn exit_value(&mut self) -> Fallible<Option<Box<Expr>>> {
         if matches!(self.token().kind, Kind::Newline | Kind::Eof)
             || matches!(self.text(), ";" | "}" | "," | ")" | "]")
@@ -2468,12 +2786,14 @@ impl<'a> Parser<'a> {
             vec![
                 Arm {
                     implicit: false,
+                    let_else: false,
                     pattern,
                     guard: None,
                     body: yes,
                 },
                 Arm {
                     implicit: true,
+                    let_else: false,
                     pattern: fallback,
                     guard: None,
                     body: no,
@@ -2488,6 +2808,12 @@ impl<'a> Parser<'a> {
             PatKind::Variant(_, args) => {
                 for arg in args {
                     self.bind_pattern(arg);
+                }
+            }
+            // The checker requires the same names in every alternative.
+            PatKind::Or(alternatives) => {
+                if let Some(first) = alternatives.first() {
+                    self.bind_pattern(first);
                 }
             }
             _ => {}
@@ -2704,7 +3030,26 @@ impl<'a> Parser<'a> {
             Kind::Int | Kind::Float | Kind::String | Kind::Char
         ) || matches!(self.text(), "true" | "false")
     }
+    /// A pattern, including `p | q` alternatives at any nesting level.
     fn pattern(&mut self) -> Fallible<Pattern> {
+        let mark = self.mark();
+        let start = self.token().span.start;
+        let first = self.single_pattern()?;
+        if !self.at("|") {
+            return Ok(first);
+        }
+        let mut alternatives = vec![first];
+        while self.eat("|") {
+            self.nl();
+            alternatives.push(self.nested(Self::single_pattern)?);
+        }
+        self.finish(mark, "OrPattern")?;
+        Ok(Pattern {
+            kind: PatKind::Or(alternatives),
+            span: self.span(start),
+        })
+    }
+    fn single_pattern(&mut self) -> Fallible<Pattern> {
         let mark = self.mark();
         let start = self.token().span.start;
         let kind = if self.eat("_") {
@@ -2737,6 +3082,7 @@ impl<'a> Parser<'a> {
                 .unwrap()
                 .starts_with(char::is_uppercase)
             {
+                self.const_use(&name, true);
                 PatKind::Variant(name, vec![])
             } else {
                 PatKind::Bind(name)

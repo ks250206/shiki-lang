@@ -1,0 +1,4 @@
+// SHK-C004
+const WIDTH: Int = HEIGHT * 2
+const HEIGHT: Int = WIDTH / 2
+fn main() {}

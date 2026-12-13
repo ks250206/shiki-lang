@@ -333,7 +333,9 @@ impl<'a> Vm<'a> {
             let span = expr.span;
             portable::check(span)?;
             Ok(match &expr.kind {
-                Lit(_) | Var(_) | Closure(_) | Continue | Quantifier(..) => self.eval(expr, env)?,
+                Lit(_) | Var(_) | Closure(_) | Continue(_) | Quantifier(..) => {
+                    self.eval(expr, env)?
+                }
                 Construct(spec, v, csv) => crate::science::construct(
                     spec.clone(),
                     self.suspend(v, env).await?,
@@ -434,8 +436,11 @@ impl<'a> Vm<'a> {
                             .map(|m| self.measure(m, env, None))
                             .transpose()?;
                         match self.suspend(body, env).await {
-                            Ok(_) | Err(Exit::Continue) => {}
-                            Err(Exit::Break(v)) => return Ok(v),
+                            Ok(_) => {}
+                            Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => {}
+                            Err(Exit::Break(l, v)) if own_exit(&l, spec.label.as_ref()) => {
+                                return Ok(v);
+                            }
                             Err(exit) => return Err(exit),
                         }
                         self.contract(&spec.invariants, env, "invariant")?;
@@ -463,8 +468,11 @@ impl<'a> Vm<'a> {
                             let result = self.suspend(body, env).await;
                             env.truncate(base);
                             match result {
-                                Ok(_) | Err(Exit::Continue) => {}
-                                Err(Exit::Break(_)) => break,
+                                Ok(_) => {}
+                                Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => {}
+                                Err(Exit::Break(l, _)) if own_exit(&l, spec.label.as_ref()) => {
+                                    break;
+                                }
                                 Err(exit) => return Err(exit),
                             }
                         }
@@ -484,13 +492,13 @@ impl<'a> Vm<'a> {
                     }
                     fields[0].clone()
                 }
-                Break(e) => {
+                Break(label, e) => {
                     let value = if let Some(x) = e {
                         self.suspend(x, env).await?
                     } else {
                         UNIT
                     };
-                    return Err(Exit::Break(value));
+                    return Err(Exit::Break(label.as_ref().map(|l| l.text.clone()), value));
                 }
                 Return(e) => {
                     let v = if let Some(e) = e {

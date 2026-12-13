@@ -10,6 +10,9 @@ enum Flow {
     Return(V),
     Break(V),
     Continue,
+    // `break 'label` and `continue 'label` pass through other loops.
+    BreakTo(&'static str, V),
+    ContinueTo(&'static str),
     Trap(Diagnostic),
 }
 impl From<Diagnostic> for Flow {
@@ -29,7 +32,9 @@ fn finish(r: Eval) -> Fallible<V> {
     match r {
         Ok(v) | Err(Flow::Return(v)) => Ok(v),
         Err(Flow::Trap(d)) => Err(d),
-        Err(Flow::Break(_) | Flow::Continue) => unreachable!("checked loop control"),
+        Err(Flow::Break(_) | Flow::Continue | Flow::BreakTo(..) | Flow::ContinueTo(_)) => {
+            unreachable!("checked loop control")
+        }
     }
 }
 fn cleaned(result: Eval, cleanup: Eval) -> Eval {
@@ -43,6 +48,14 @@ fn stop(result: Eval) -> Result<bool, Flow> {
         Ok(_) | Err(Flow::Continue) => Ok(false),
         Err(Flow::Break(_)) => Ok(true),
         Err(error) => Err(error),
+    }
+}
+// A labeled loop also ends or continues for an exit with its own label.
+fn stop_at(result: Eval, label: &str) -> Result<bool, Flow> {
+    match result {
+        Err(Flow::BreakTo(l, _)) if l == label => Ok(true),
+        Err(Flow::ContinueTo(l)) if l == label => Ok(false),
+        other => stop(other),
     }
 }
 fn guard(v: V, code: &'static str, msg: &str, s: Span) -> Fallible<()> {

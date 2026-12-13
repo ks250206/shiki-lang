@@ -185,10 +185,20 @@ impl ScopeFrame {
 }
 
 enum Exit {
-    Break(Value),
-    Continue,
+    /// `break` to the innermost loop, or `break 'label` (ADR 0099).
+    Break(Option<String>, Value),
+    Continue(Option<String>),
     Return(Value),
     Trap(Diagnostic),
+}
+
+/// Whether a `break` or `continue` with this label ends at the loop with
+/// `own` label. A labeled exit passes through every loop with another label.
+fn own_exit(target: &Option<String>, own: Option<&Name>) -> bool {
+    match target {
+        None => true,
+        Some(label) => own.is_some_and(|n| n.text == *label),
+    }
 }
 
 // All registered cleanups run. A trap already in flight has precedence,
@@ -621,7 +631,7 @@ impl Vm<'_> {
         } else {
             match self.expr(&f.body, &mut env) {
                 Ok(v) | Err(Exit::Return(v)) => v,
-                Err(Exit::Break(_) | Exit::Continue) => unreachable!("checked loop control"),
+                Err(Exit::Break(..) | Exit::Continue(_)) => unreachable!("checked loop control"),
                 Err(Exit::Trap(e)) => return Err(e),
             }
         };
@@ -1375,15 +1385,15 @@ impl Vm<'_> {
                     UNIT
                 }
             }
-            Break(v) => {
+            Break(label, v) => {
                 let result = if let Some(v) = v {
                     self.expr(v, env)?
                 } else {
                     UNIT
                 };
-                return Err(Exit::Break(result));
+                return Err(Exit::Break(label.as_ref().map(|l| l.text.clone()), result));
             }
-            Continue => return Err(Exit::Continue),
+            Continue(label) => return Err(Exit::Continue(label.as_ref().map(|l| l.text.clone()))),
             For(pattern, items, spec, body) => {
                 let outer = env.len();
                 let mut prev = None;
@@ -1417,8 +1427,9 @@ impl Vm<'_> {
                     env.truncate(outer + 1);
                     reusable = env.pop().unwrap();
                     match result {
-                        Ok(_) | Err(Exit::Continue) => Ok(false),
-                        Err(Exit::Break(_)) => Ok(true),
+                        Ok(_) => Ok(false),
+                        Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => Ok(false),
+                        Err(Exit::Break(l, _)) if own_exit(&l, spec.label.as_ref()) => Ok(true),
                         Err(exit) => Err(exit),
                     }
                 })?;
@@ -1436,8 +1447,11 @@ impl Vm<'_> {
                     let result = self.expr(body, env);
                     env.truncate(outer);
                     match result {
-                        Ok(_) | Err(Exit::Continue) => {}
-                        Err(Exit::Break(v)) => return Ok(v),
+                        Ok(_) => {}
+                        Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => {}
+                        Err(Exit::Break(l, v)) if own_exit(&l, spec.label.as_ref()) => {
+                            return Ok(v);
+                        }
                         Err(exit) => return Err(exit),
                     }
                     self.contract(&spec.invariants, env, "invariant")?;
@@ -1519,6 +1533,9 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
                     .zip(values.iter())
                     .all(|(p, v)| matches_pattern(p, v, scope))
         }
+        // Every alternative binds the same names, so the one that matches
+        // overwrites whatever a failed earlier alternative inserted.
+        (PatKind::Or(alternatives), _) => alternatives.iter().any(|p| matches_pattern(p, v, scope)),
         _ => false,
     }
 }
@@ -1624,7 +1641,7 @@ impl Session {
         let result = match eval {
             Ok(v) => v,
             Err(Exit::Trap(d)) => return Err(d),
-            Err(Exit::Return(_) | Exit::Break(_) | Exit::Continue) => {
+            Err(Exit::Return(_) | Exit::Break(..) | Exit::Continue(_)) => {
                 return Err(Diagnostic::new(
                     "SHK-T005",
                     Span::default(),
@@ -1682,7 +1699,7 @@ pub(crate) fn self_mutate<'a>(name: &Name, value: &'a Expr) -> Option<SelfMut<'a
 /// pure single-tail blocks, `if` and `match` are allowed).
 fn cannot_assign(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Closure(_) | ExprKind::Continue => true,
+        ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Closure(_) | ExprKind::Continue(_) => true,
         ExprKind::Call(_, args) | ExprKind::Array(args) => args.iter().all(cannot_assign),
         ExprKind::Apply(f, args) | ExprKind::Method(f, _, args) => {
             cannot_assign(f) && args.iter().all(cannot_assign)

@@ -24,6 +24,38 @@ fn main() effects { Console } {
 
 ブロック内の変数はそのブロックでだけ使えます。外側の変数と同じ名前で新たに `let` を書くと、内側では新しい束縛が見えます。関数の引数は変更できません。
 
+## 定数を宣言する
+
+モジュールの最上位に `const 名前: 型 = 式` と書くと、コンパイル時に計算した定数を宣言できます。型は `Int`、`F64`、`Bool`、`Char`、`String` のいずれかで、名前は大文字で始めます。式にはリテラル、演算子、`if ... else ...`、他の定数を使えます。定数はパターンにも使え、`pub const` は他のモジュールから参照できます。
+
+```shiki
+const PAGE: Int = 256
+const MAX_ITEMS: Int = 4 * PAGE
+const GREETING: String = "hello, " + "shiki"
+
+fn label(n: Int) -> String {
+  match n {
+    MAX_ITEMS => "満杯",
+    0 => "空",
+    _ => "途中",
+  }
+}
+
+fn main() effects { Console } {
+  println(MAX_ITEMS)
+  println(GREETING)
+  println(label(1024))
+}
+```
+
+```text title="実行結果"
+1024
+hello, shiki
+満杯
+```
+
+関数の呼び出しなど実行時に計算する式は `SHK-C001`、互いに参照する定数は `SHK-C004` になります。
+
 ## 基本型の早見表
 
 | 型 | リテラルや式 | 意味 |

@@ -12,6 +12,8 @@
 
 文字列は二重引用符、文字は単一引用符で囲む。生の改行は禁止。`\n`、`\r`、`\t`、`\0`、`\\`、`\"`、`\'`、`\u{...}` を使える。Unicode エスケープは 1 から 6 桁の 16 進数でスカラー値を表す。文字リテラルは展開後にちょうど 1 個のスカラー値を含む。
 
+`"""` で始まる文字列は次のエスケープされていない `"""` までで、生の改行を含められる。`r` の直後に 0 個以上の `#` と `"` が続くと生文字列で、`"` と同じ数の `#` で終わり、エスケープを処理せず改行を含められない。`r"""`（`#` を前置してもよい）は複数行の生文字列。複数行の形は、改行を LF にし、開始直後の空白だけの行と終わりの記号の前の空白だけの行を除き、残りの空白でない行と除いた最後の行に共通する先頭の空白を各行から除き、空白だけの行を空にしてから、生でなければエスケープを展開する（[ADR 0099](0099-syntax-completion.md)）。`'` に識別子が続き、その後に `'` がなければループのラベル `label` である。
+
 ## 構文
 
 `[ X ]` は省略可能、`{ X }` は 0 回以上の繰り返し。`list(X)` は末尾コンマを許すコンマ区切りの 0 個以上の X、`nonempty(X)` は同じ形式で 1 個以上。`members(X)` は区切りを先頭と末尾にも許す `sep` 区切りの 0 個以上の X を表す。`sep` は 1 個以上の改行、セミコロン、コンマ。識別子を `id` と書く。
@@ -28,6 +30,7 @@ decl       = [ "@" "test" ] [ "pub" ] function
            | [ "pub" ] "trait" id "{" members(proto | "type" id) "}"
            | "impl" [ "[" nonempty(generic) "]" ] ref [ "for" ref ] [ "[" nonempty(id) "]" ] "{" { [ "pub" ] function [sep] | "type" id "=" type [sep] } "}"
            | [ "pub" ] "newtype" id "=" scalar [ "where" expr ]
+           | [ "pub" ] "const" id ":" type "=" expr
 typeParams = "[" nonempty(id | constParam) "]"
 constParam = "const" id ":" "Nat"
 field      = [ "pub" ] parameter
@@ -50,26 +53,28 @@ contract   = ( "requires" | "ensures" | "decreases" ) expr
 block      = "{" members(statement) "}"
 statement  = "let" tuple(pattern) [ ":" type ] "=" expr
            | "let" [ "mut" ] id [ ":" type ] "=" expr
+           | "let" pattern "=" expr "else" block
            | "assert" expr | id [ "[" expr "]" ] assign expr | expr
 assign     = "=" | "+=" | "-=" | "*=" | "/=" | "%="
 expr       = prefix { postfix | binary prefix | "|>" ref [ [typeArgs] arguments ] }
 prefix     = { "-" | "!" | "~" } primary
 postfix    = "." decimalIndex | arguments | "[" expr "]" | "." id | "?"
 arguments  = "(" list(expr) ")"
-primary    = tuple(expr) | "break" [expr] | "continue" | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
+primary    = tuple(expr) | "break" [label] [expr] | "continue" [label] | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
            | ref "{" members(initializer) "}" | block
-           | "fn" "(" list(parameter) ")" [ "->" type ] block
+           | "fn" "(" list(id [ ":" type ]) ")" [ "->" type ] block
            | conditional
-           | "while" condition { loopSpec sep } block
-           | "loop" { loopSpec sep } block
-           | "for" pattern "in" expr { loopSpec sep } block
+           | [ label ":" ] "while" condition { loopSpec sep } block
+           | [ label ":" ] "loop" { loopSpec sep } block
+           | [ label ":" ] "for" pattern "in" expr { loopSpec sep } block
            | "match" expr "{" members(arm) "}" | "return" [expr]
 condition   = [ "let" pattern "=" ] expr
 conditional = "if" condition block [ "else" ( block | conditional ) ]
 initializer = id ":" expr
 loopSpec    = ( "invariant" | "decreases" ) expr
 arm         = pattern [ "if" expr ] "=>" expr
-pattern     = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ] [ "(" list(pattern) ")" ]
+pattern     = alternative { "|" alternative }
+alternative = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ] [ "(" list(pattern) ")" ]
 ~~~
 
 - `module` と `import` は次の項目の前に `sep` が必要。`ref` の先頭が import 別名のときは次の名前をそのモジュールで解決する。型のコンストラクタや `Map.new`、`Set.new`、`T.try_from` は修飾名として解決し、それ以外のドットはフィールドまたはメソッドを選ぶ。
@@ -86,6 +91,10 @@ pattern     = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ]
 `loop` の本体は `Unit` または `Never`。最内の `loop` を抜ける `break expr` は `expr` を一度評価してから `defer` を実行し、その値をループ式の結果とする。値なしの `break` は `Unit`。各 `break` で返す値の型を統一し、値を返す経路がない式は `Never` とする。`while`、`while let`、`for` に値付きの `break` を使うと `SHK-T005` になる。
 
 `**` は両辺が `Int` または両辺が `F64` のときに使える。整数の指数は 0 以上で、`0 ** 0` は 1。負の指数は `SHK-R007`、オーバーフローは `SHK-R001`。浮動小数点は `powf` 相当のべき乗を計算する。`-2 ** 2` は 4 で、`2 ** 3 ** 2` は 512。整数の `^` はビット XOR のままとする。
+
+## 構文の補完
+
+[ADR 0099](0099-syntax-completion.md) に従う。`p | q` はいずれかの選択肢に一致すれば一致し、すべての選択肢が同じ名前を同じ型で束縛する（欠ければ `SHK-M004`、型が違えば `SHK-T001`）。`let p = e else { b }` は `b` が発散しなければならず（`SHK-T005`）、`match e { p => { ブロックの残り }, _ => b }` と同じ意味を持つ。常に一致する `p` は `SHK-M002`。ラベル付きの `break` と `continue` はその名前を持つ最も内側のループを対象にし、関数・クロージャー・`defer` の境界を越えない（存在しなければ `SHK-T005`）。値付きの `break` の対象は `loop` に限る。型を省略したクロージャーの引数は期待される関数型から決め、決まらなければ `SHK-T003`。最上位の `const` は大文字で始まり、`Int`、`F64`、`Bool`、`Char`、`String` の定数式（他の定数を含む）をコンパイル時に評価して、式とパターンの参照をその値のリテラルに置き換える。循環は `SHK-C004`。
 
 ## v1.1 の総称型と反復
 

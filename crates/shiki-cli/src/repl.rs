@@ -7,7 +7,13 @@ use std::{
 fn incomplete(code: &str) -> bool {
     let tokens = match shiki_syntax::lex(code) {
         Ok(tokens) => tokens,
-        Err(d) => return d.message == "unterminated comment",
+        // A multiline string continues on the next input line (ADR 0099).
+        Err(d) => {
+            return d.message == "unterminated comment"
+                || d.message.starts_with("unterminated multiline string")
+                || d.message
+                    .starts_with("unterminated raw string; close it with \"\"\"");
+        }
     };
     let mut stack = vec![];
     for token in tokens {

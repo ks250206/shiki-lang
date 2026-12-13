@@ -71,6 +71,10 @@ fn examples() {
     for (name, expected) in [
         ("hello", "Hello, Shiki!\n"),
         ("modules/main", "25\n"),
+        (
+            "constants/main",
+            "3\n[empty, batch full, batch full, partial]\n",
+        ),
         ("traits", "42\n"),
         ("dyn_shapes", "(円, 3)\n(長方形, 6)\n9\n"),
         ("collections", "Some(2)\n2\n15\n"),

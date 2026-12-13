@@ -436,6 +436,18 @@ impl Vc<'_> {
                 test.push(')');
                 Ok(self.define(test, Sort::Bool))
             }
+            // Without bindings an or-pattern is the disjunction of its tests.
+            PatKind::Or(alternatives) if pattern.bindings().is_empty() => {
+                let mut test = String::from("(or");
+                for alt in alternatives {
+                    write!(test, " {}", self.pattern(alt, term, sort, parent)?).unwrap();
+                }
+                test.push(')');
+                Ok(self.define(test, Sort::Bool))
+            }
+            PatKind::Or(_) => {
+                Err("or-patterns that bind variables are unsupported by the verifier")
+            }
         }
     }
 

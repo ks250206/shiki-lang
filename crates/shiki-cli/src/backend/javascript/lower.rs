@@ -67,6 +67,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         locals: HashMap::new(),
         counter: 0,
         current_loop: String::new(),
+        loop_labels: vec![],
         inference: false,
         host: false,
         bytes: false,
@@ -145,6 +146,8 @@ struct Lower<'a> {
     locals: HashMap<String, String>,
     counter: usize,
     current_loop: String,
+    // Source loop labels and the ids of their JavaScript loops (ADR 0099).
+    loop_labels: Vec<(String, String)>,
     inference: bool,
     host: bool,
     bytes: bool,
@@ -206,9 +209,9 @@ impl Lower<'_> {
         id
     }
 
-    fn params(&mut self, params: &[(Name, Type)]) -> String {
+    fn params<'n>(&mut self, params: impl Iterator<Item = &'n Name>) -> String {
         std::iter::once("$parent".into())
-            .chain(params.iter().map(|(n, _)| self.bind(n)))
+            .chain(params.map(|n| self.bind(n)))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -225,7 +228,7 @@ impl Lower<'_> {
         }
         self.host |= bindings::has_host(f);
         self.locals.clear();
-        let params = self.params(&f.params);
+        let params = self.params(f.params.iter().map(|(n, _)| n));
         let prefix = if f.asynchronous { "async " } else { "" };
         self.module
             .line(span, format!("{prefix}function {id}({params}) {{"));
@@ -298,6 +301,32 @@ impl Lower<'_> {
                     tests.push(self.pattern(part, &format!("{value}.fields[{i}]"))?);
                 }
                 tests.join(" && ")
+            }
+            // A binding refers to the payload of the first alternative that
+            // matches; the tests are pure, so it re-tests them on each use.
+            PatKind::Or(alternatives) => {
+                let mut tests = vec![];
+                let mut sources: Vec<(String, Vec<String>)> = vec![];
+                for alt in alternatives {
+                    let saved = self.locals.clone();
+                    let test = format!("({})", self.pattern(alt, value)?);
+                    let paths = pat
+                        .bindings()
+                        .iter()
+                        .map(|n| self.locals.get(&n.text).cloned().unwrap_or_default())
+                        .collect();
+                    self.locals = saved;
+                    sources.push((test.clone(), paths));
+                    tests.push(test);
+                }
+                for (i, name) in pat.bindings().iter().enumerate() {
+                    let mut chosen = String::from("undefined");
+                    for (test, paths) in sources.iter().rev() {
+                        chosen = format!("({test} ? {} : {chosen})", paths[i]);
+                    }
+                    self.locals.insert(name.text.clone(), chosen);
+                }
+                format!("({})", tests.join(" || "))
             }
         })
     }
@@ -791,7 +820,7 @@ impl Lower<'_> {
                 let captures = captures.join(", ");
                 let saved = self.locals.clone();
                 let id = self.fresh();
-                let params = self.params(&c.params);
+                let params = self.params(c.params.iter().map(|(n, _)| n));
                 self.module
                     .line(s, format!("const {id} = aggregate(({params}) => {{"));
                 self.module
@@ -973,19 +1002,28 @@ impl Lower<'_> {
                     .line(s, format!("$result = {value}; break $exit;"));
                 return Ok("undefined".into());
             }
-            Break(_) | Continue => {
-                if let Break(Some(value)) = &e.kind {
+            Break(label, _) | Continue(label) => {
+                // A labeled exit names the JavaScript label of its loop.
+                let id = match label {
+                    None => self.current_loop.clone(),
+                    Some(label) => self
+                        .loop_labels
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| *name == label.text)
+                        .map(|(_, id)| id.clone())
+                        .ok_or_else(|| unsupported(label.span, "a label outside this function"))?,
+                };
+                if let Break(_, Some(value)) = &e.kind {
                     let output = self.expr(value)?;
-                    self.module
-                        .line(s, format!("out{} = {output};", self.current_loop));
+                    self.module.line(s, format!("out{id} = {output};"));
                 }
-                let target = if matches!(e.kind, Break(_)) {
+                let target = if matches!(e.kind, Break(..)) {
                     "loop"
                 } else {
                     "step"
                 };
-                self.module
-                    .line(s, format!("break {target}{};", self.current_loop));
+                self.module.line(s, format!("break {target}{id};"));
                 return Ok("undefined".into());
             }
             While(cond, spec, body) => {
@@ -1007,7 +1045,7 @@ impl Lower<'_> {
                         ),
                     );
                 }
-                self.loop_body(&id, body)?;
+                self.loop_body(&id, spec, body)?;
                 self.guards(&spec.invariants, "invariant")?;
                 if let Some(m) = &spec.decreases {
                     let value = self.expr(m)?;
@@ -1042,7 +1080,7 @@ impl Lower<'_> {
                         format!("prev{id} = decrease({value}, prev{id}, {});", site(m.span)),
                     );
                 }
-                self.loop_body(&id, body)?;
+                self.loop_body(&id, spec, body)?;
                 self.module.line(s, "}");
                 self.locals = saved;
                 return Ok("undefined".into());
@@ -1051,12 +1089,18 @@ impl Lower<'_> {
         Ok(self.temp(s, code))
     }
 
-    fn loop_body(&mut self, id: &str, body: &Expr) -> Fallible<()> {
+    fn loop_body(&mut self, id: &str, spec: &LoopSpec, body: &Expr) -> Fallible<()> {
         let saved = std::mem::replace(&mut self.current_loop, id.into());
+        if let Some(label) = &spec.label {
+            self.loop_labels.push((label.text.clone(), id.into()));
+        }
         self.module.line(body.span, format!("step{id}: {{"));
-        self.expr(body)?;
+        let result = self.expr(body);
         self.module.line(body.span, "}");
+        if spec.label.is_some() {
+            self.loop_labels.pop();
+        }
         self.current_loop = saved;
-        Ok(())
+        result.map(|_| ())
     }
 }

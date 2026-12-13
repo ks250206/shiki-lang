@@ -10,6 +10,8 @@ pub enum Kind {
     Float,
     String,
     Char,
+    /// A loop label such as `'outer` (ADR 0099).
+    Label,
     Symbol,
     Eof,
 }
@@ -120,6 +122,55 @@ pub(crate) fn lex_with_file(
                 }
                 Kind::Trivia
             }
+            // `r"..."`, `r#"..."#` and `r"""..."""`: raw text (ADR 0099). An
+            // identifier `r` directly before a quote was always a syntax error.
+            'r' if raw_string_start(&bytes[pos..]).is_some() => {
+                let hashes = raw_string_start(&bytes[pos..]).unwrap();
+                pos += hashes + 1;
+                let multiline = bytes.get(pos..pos + 2) == Some(b"\"\"");
+                let mut close = String::from(if multiline { "\"\"\"" } else { "\"" });
+                close.push_str(&"#".repeat(hashes));
+                if multiline {
+                    pos += 2;
+                }
+                match source[pos..].find(close.as_str()) {
+                    Some(n) if multiline || !source[pos..pos + n].contains(['\n', '\r']) => {
+                        pos += n + close.len();
+                        Kind::String
+                    }
+                    Some(n) => {
+                        let line = pos + source[pos..pos + n].find(['\n', '\r']).unwrap();
+                        report(error(
+                            line,
+                            "newline in raw string; use r\"\"\"...\"\"\" for multiline raw text",
+                        ))?;
+                        pos = line;
+                        Kind::Symbol
+                    }
+                    None if !multiline && source[pos..].contains(['\n', '\r']) => {
+                        let line = pos + source[pos..].find(['\n', '\r']).unwrap();
+                        report(error(
+                            line,
+                            "newline in raw string; use r\"\"\"...\"\"\" for multiline raw text",
+                        ))?;
+                        pos = line;
+                        Kind::Symbol
+                    }
+                    None => {
+                        report(Diagnostic::new(
+                            "SHK-L001",
+                            Span {
+                                file,
+                                start,
+                                end: source.len(),
+                            },
+                            format!("unterminated raw string; close it with {close}"),
+                        ))?;
+                        pos = source.len();
+                        Kind::Symbol
+                    }
+                }
+            }
             '_' | 'a'..='z' | 'A'..='Z' => Kind::Ident,
             c if !c.is_ascii() && is_xid_start(c) => Kind::Ident,
             // A positional field consumes one decimal index. The next dot
@@ -135,6 +186,34 @@ pub(crate) fn lex_with_file(
                 pos = start + len;
                 kind
             }
+            // `"""` starts a multiline string, which ends at the next unescaped
+            // `"""`. Before Edition 2026 adopted it, `""` could never be directly
+            // followed by another string literal.
+            '"' if input.starts_with("\"\"\"") => {
+                pos = start + 3;
+                let mut escaped = false;
+                loop {
+                    if !escaped && bytes.get(pos..pos + 3) == Some(b"\"\"\"") {
+                        pos += 3;
+                        break Kind::String;
+                    }
+                    let Some(next) = source[pos..].chars().next() else {
+                        report(error(
+                            pos,
+                            "unterminated multiline string; close it with \"\"\"",
+                        ))?;
+                        break Kind::Symbol;
+                    };
+                    pos += next.len_utf8();
+                    escaped = !escaped && next == '\\';
+                }
+            }
+            // `'name` not closed by a quote is a loop label. A character
+            // literal such as `'a'` or `'_'` still closes after one character.
+            '\'' if label_end(input).is_some() => {
+                pos = start + label_end(input).unwrap();
+                Kind::Label
+            }
             '"' | '\'' => {
                 let mut escaped = false;
                 loop {
@@ -143,7 +222,14 @@ pub(crate) fn lex_with_file(
                         break Kind::Symbol;
                     };
                     if matches!(next, '\r' | '\n') {
-                        report(error(pos, "newline in literal"))?;
+                        report(error(
+                            pos,
+                            if c == '"' {
+                                "newline in literal; use \\n or a multiline \"\"\"...\"\"\" string"
+                            } else {
+                                "newline in literal"
+                            },
+                        ))?;
                         break Kind::Symbol;
                     }
                     pos += next.len_utf8();
@@ -278,6 +364,77 @@ pub(crate) fn lex_with_file(
     Ok(tokens)
 }
 
+/// The number of `#` after an `r` that starts a raw string.
+fn raw_string_start(rest: &[u8]) -> Option<usize> {
+    let hashes = rest.iter().take_while(|&&b| b == b'#').count();
+    (hashes <= 255 && rest.get(hashes) == Some(&b'"')).then_some(hashes)
+}
+
+/// The byte length of a loop label at the start of `input` (which starts
+/// with a quote), or `None` for a character literal.
+fn label_end(input: &str) -> Option<usize> {
+    let mut chars = input[1..].char_indices();
+    let (_, first) = chars.next()?;
+    if !(first == '_' || first.is_ascii_alphabetic() || (!first.is_ascii() && is_xid_start(first)))
+    {
+        return None;
+    }
+    let end = chars
+        .find(|&(_, c)| {
+            !(c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && is_xid_continue(c)))
+        })
+        .map_or(input.len(), |(i, _)| i + 1);
+    (input.as_bytes().get(end) != Some(&b'\'')).then_some(end)
+}
+
+/// Remove the indentation of a multiline string body (ADR 0099): an
+/// opening line break, the closing delimiter's own line, and the longest
+/// whitespace prefix common to the non-blank lines and that closing line.
+/// Whitespace-only lines become empty. Line breaks are normalized to LF.
+fn dedent(body: &str) -> String {
+    let text = body.replace("\r\n", "\n").replace('\r', "\n");
+    // A single line (`"""  hi"""`) is kept verbatim, spaces included.
+    if !text.contains('\n') {
+        return text;
+    }
+    let blank = |l: &str| l.bytes().all(|b| b == b' ' || b == b'\t');
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() > 1 && blank(lines[0]) {
+        lines.remove(0);
+    }
+    let closing = if lines.len() > 1 && blank(lines[lines.len() - 1]) {
+        lines.pop()
+    } else {
+        None
+    };
+    let mut prefix = closing;
+    for line in lines.iter().filter(|l| !blank(l)) {
+        let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+        prefix = Some(match prefix {
+            None => indent,
+            Some(p) => {
+                let n = p
+                    .bytes()
+                    .zip(indent.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                &p[..n]
+            }
+        });
+    }
+    let strip = prefix.map_or(0, str::len);
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if !blank(line) {
+            out.push_str(&line[strip..]);
+        }
+    }
+    out
+}
+
 fn number(s: &str) -> (usize, Kind) {
     let bytes = s.as_bytes();
     let digits = |i: &mut usize| {
@@ -317,8 +474,24 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
     let s = token.text(source);
     let err = || Diagnostic::new("SHK-L002", token.span, "invalid or out-of-range literal");
     Ok(match token.kind {
+        Kind::String if s.starts_with('r') => {
+            let hashes = s[1..].bytes().take_while(|&b| b == b'#').count();
+            let body = &s[1 + hashes..s.len() - hashes];
+            Literal::String(if body.len() >= 6 && body.starts_with("\"\"\"") {
+                dedent(&body[3..body.len() - 3])
+            } else {
+                body[1..body.len() - 1].to_owned()
+            })
+        }
         Kind::String | Kind::Char => {
-            let inner = &s[1..s.len() - 1];
+            let multiline = s.len() >= 6 && s.starts_with("\"\"\"");
+            let dedented;
+            let inner = if multiline {
+                dedented = dedent(&s[3..s.len() - 3]);
+                dedented.as_str()
+            } else {
+                &s[1..s.len() - 1]
+            };
             let text = if !inner.contains('\\') {
                 inner.to_owned()
             } else {

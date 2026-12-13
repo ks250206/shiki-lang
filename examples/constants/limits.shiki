@@ -1,0 +1,11 @@
+module limits
+
+/// The capacity of one batch.
+pub const BATCH: Int = 4 * STEP
+pub const LABEL: String = "batch"
+pub const EMPTY: Int = 0
+const STEP: Int = 2
+
+pub fn batches(items: Int) -> Int {
+  (items + BATCH - 1) / BATCH
+}

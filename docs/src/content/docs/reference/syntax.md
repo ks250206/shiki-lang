@@ -12,6 +12,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `fn main() effects { Console } { ... }` | 端末に出力するエントリーポイント |
 | `let x = 42` | [型を推論する束縛](../../guide/values/) |
 | `let mut x: Int = 0` | 型を指定し、更新を許す束縛 |
+| `pub const MAX: Int = 4 * 256` | [コンパイル時の定数](../../guide/values/#定数を宣言する) |
 | `struct Point { x: Int, y: Int }` | [構造体](../../guide/data/) |
 | `newtype Ready = Unit` | [名前で区別する型](../../guide/typestate/) |
 | `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
@@ -76,6 +77,11 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let b: U8 = 200` | [幅を指定した整数にリテラルを書く](../../guide/values/#整数の幅と範囲を選ぶ) |
 | `match x { Some(n) => n, None => 0 }` | [パターンで分岐する](../../guide/match/) |
 | `n if n > 0 => n` | 分岐にガードを付ける |
+| `A \| B => ...`、`Some(1 \| 2)` | [複数のパターンをまとめる](../../guide/match/#複数のパターンをまとめる) |
+| `let Some(v) = x else { return }` | [一致しなければ抜ける](../../guide/match/#一致しなければ抜ける) |
+| `'outer: for ...`、`break 'outer`、`continue 'outer` | [外側のループを抜ける](../../guide/match/#外側のループを抜ける) |
+| `xs.iter().map(fn(x) { x * 2 })` | [引数の型を省略したクロージャー](../../guide/functions/#引数の型を省略したクロージャー) |
+| `"""..."""`、`r"C:\dir"`、`r#"a "b""#` | [複数行の文字列と生文字列](../../guide/text/#複数行の文字列と生文字列) |
 | `return x` | 関数から早く戻る |
 | `x \|> f(a)` | `f(x, a)` を呼ぶ |
 | `Point { x: 1, y: 2 }`、`p.x` | 構造体を作る、フィールドを読む |

@@ -1,0 +1,12 @@
+// SHK-M004
+enum Reading {
+  Exact(Int),
+  Range(Int, Int),
+  Missing,
+}
+fn low(r: Reading) -> Int {
+  match r {
+    Reading.Exact(v) | Reading.Range(v, _) | Reading.Missing => v,
+  }
+}
+fn main() {}

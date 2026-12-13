@@ -299,7 +299,8 @@ fn infer_program<'a>(
                 record_invariant: f.name.text.ends_with("@try_from"),
                 ghost: f.ghost,
                 measure: false,
-                in_loop: LoopTarget::Outside,
+                loops: vec![],
+                inferred_params: HashSet::new(),
                 moved: HashSet::new(),
                 repeat_base: 0,
                 locals: Vec::with_capacity(16),
@@ -511,14 +512,14 @@ fn infer_program<'a>(
                 };
                 erased |= ty.mentions_dyn();
                 if ty.ambiguous() {
-                    record_err(
-                        span,
-                        Diagnostic::new(
-                            "SHK-T003",
-                            span,
-                            format!("cannot infer {ty}; add a type annotation"),
-                        ),
-                    );
+                    let message = if checker.inferred_params.contains(&span) {
+                        format!(
+                            "cannot infer the type of this closure parameter from its context ({ty}); annotate it, as in fn(x: Int) {{ ... }}"
+                        )
+                    } else {
+                        format!("cannot infer {ty}; add a type annotation")
+                    };
+                    record_err(span, Diagnostic::new("SHK-T003", span, message));
                     continue;
                 }
                 if let Err(d) = ty.check_shapes(span) {
@@ -642,13 +643,14 @@ fn infer_program<'a>(
 
 pub(crate) const MAX_TASKS: usize = 32;
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 enum LoopTarget {
-    #[default]
-    Outside,
     Unit,
     Value(Ty),
 }
+
+/// An enclosing loop: its label, if any, and what a `break` to it carries.
+type LoopFrame = (Option<String>, LoopTarget);
 
 struct Checker<'a> {
     recovery: &'a Recovery,
@@ -696,7 +698,11 @@ struct Checker<'a> {
     ghost: bool,
     // A runtime measure, evaluated to enforce termination.
     measure: bool,
-    in_loop: LoopTarget,
+    // Enclosing loops of this body, innermost last. A closure or defer
+    // body starts a new, empty stack: no break leaves it (ADR 0099).
+    loops: Vec<LoopFrame>,
+    // Closure parameters whose type comes from the expected function type.
+    inferred_params: HashSet<Span>,
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
     repeat_base: usize,
@@ -728,7 +734,7 @@ struct Snapshot {
     moved: HashSet<Span>,
     result: Ty,
     effects: EffectRow,
-    in_loop: LoopTarget,
+    loops: Vec<LoopFrame>,
     flags: [bool; 7],
     repeat_base: usize,
     generator_or_defer: Option<Span>,
@@ -1121,8 +1127,20 @@ impl Checker<'_> {
     fn set_hint(&mut self, expected: &Ty) {
         let erased = self.inf.mentions_dyn_ref(expected);
         self.erased |= erased;
-        self.hint =
-            (erased || self.inf.literal_target_ref(expected)).then(|| self.inf.resolve(expected));
+        // A function type lets a closure omit its parameter types (ADR 0099).
+        let callback = self.callback_target(expected);
+        self.hint = (erased || callback || self.inf.literal_target_ref(expected))
+            .then(|| self.inf.resolve(expected));
+    }
+
+    /// A function type, or an array of them, as expected by a closure or
+    /// an array literal of closures.
+    fn callback_target(&self, t: &Ty) -> bool {
+        match self.inf.follow(t) {
+            Ty::Function(..) => true,
+            Ty::Array(item) => self.callback_target(item),
+            _ => false,
+        }
     }
 
     // An in-range literal takes the expected width; any other is SHK-T001.
@@ -1265,7 +1283,7 @@ impl Checker<'_> {
             moved: self.moved.clone(),
             result: self.result.clone(),
             effects: self.effects.clone(),
-            in_loop: self.in_loop.clone(),
+            loops: self.loops.clone(),
             flags: [
                 self.asynchronous,
                 self.deferred,
@@ -1302,7 +1320,7 @@ impl Checker<'_> {
         self.moved = s.moved;
         self.result = s.result;
         self.effects = s.effects;
-        self.in_loop = s.in_loop;
+        self.loops = s.loops;
         [
             self.asynchronous,
             self.deferred,
@@ -1429,7 +1447,11 @@ impl Checker<'_> {
                         self.expr(value)?
                     };
                     self.bind_pattern(pattern, &ty)?;
-                    coverage::irrefutable(self.globals, pattern)?;
+                    coverage::irrefutable(
+                        self.globals,
+                        pattern,
+                        "let pattern must match every value; handle the other cases with let-else (`let pattern = value else { return }`) or match",
+                    )?;
                     ty
                 }
                 Statement::Let {
@@ -2915,7 +2937,7 @@ impl Checker<'_> {
         self.apply(name, Ty::pure_fn(params, Box::new(result)), args)
     }
 
-    fn closure(&mut self, span: Span, c: &Closure) -> Fallible<Ty> {
+    fn closure(&mut self, span: Span, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
         // A closure may forward the enclosing variable, never bind a new one.
         if c.effects.tail.is_some() && c.effects.tail != self.effects.tail {
             return Err(Diagnostic::new(
@@ -2928,20 +2950,63 @@ impl Checker<'_> {
         self.closures.push((span, base));
         let mut names = HashSet::new();
         let mut params = vec![];
-        for (name, t) in &c.params {
+        // `fn(x) { ... }` takes each omitted parameter type, and an omitted
+        // result, from the function type its context expects (ADR 0099).
+        // The expected result also reaches a closure with annotated or no
+        // parameters, so a closure it returns can omit its own types.
+        let omitted = c.params.iter().any(|(_, t)| t.is_none());
+        let context = match hint.map(|t| self.inf.resolve(t)) {
+            Some(Ty::Function(params, result, _)) => Some((params, *result)),
+            _ => None,
+        };
+        if omitted
+            && let Some((expected, result)) = &context
+            && expected.len() != c.params.len()
+        {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                span,
+                format!(
+                    "this closure takes {} parameter(s), but the expected function type {} takes {}",
+                    c.params.len(),
+                    Ty::pure_fn(expected.clone(), Box::new(result.clone())),
+                    expected.len()
+                ),
+            ));
+        }
+        // With another arity, unification reports the annotated mismatch.
+        let context = context.filter(|(expected, _)| expected.len() == c.params.len());
+        for (i, (name, t)) in c.params.iter().enumerate() {
             unique(&mut names, name)?;
-            let ty = self.globals.ty(t, self.scope)?;
+            let ty = match (t, &context) {
+                (Some(t), _) => self.globals.ty(t, self.scope)?,
+                (None, Some((expected, _))) => {
+                    self.inferred_params.insert(name.span);
+                    expected[i].clone()
+                }
+                (None, None) => {
+                    return Err(Diagnostic::new(
+                        "SHK-T003",
+                        name.span,
+                        format!(
+                            "cannot infer the type of closure parameter '{0}': nothing here expects a function type; annotate it, as in fn({0}: Int) {{ ... }}, or give the binding a function type, as in let f: fn(Int) -> Int = fn({0}) {{ ... }}",
+                            name.text
+                        ),
+                    ));
+                }
+            };
             self.bind(name, ty.clone(), false);
             params.push(ty);
         }
-        let expected = match &c.result {
-            Some(t) => self.globals.ty(t, self.scope)?,
-            None => self.inf.fresh(),
+        let expected = match (&c.result, context) {
+            (Some(t), _) => self.globals.ty(t, self.scope)?,
+            (None, Some((_, result))) => result,
+            (None, None) => self.inf.fresh(),
         };
         let result = std::mem::replace(&mut self.result, expected.clone());
 
         let contract = std::mem::replace(&mut self.contract, false);
-        let outer_loop = std::mem::take(&mut self.in_loop);
+        let outer_loops = std::mem::take(&mut self.loops);
         let deferred = std::mem::take(&mut self.deferred);
         let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
         let outer_async = std::mem::take(&mut self.asynchronous);
@@ -2949,7 +3014,7 @@ impl Checker<'_> {
         self.asynchronous = outer_async;
         self.effects = outer_effects;
         self.deferred = deferred;
-        self.in_loop = outer_loop;
+        self.loops = outer_loops;
         self.result = result;
 
         self.contract = contract;
@@ -2960,6 +3025,39 @@ impl Checker<'_> {
             Box::new(self.inf.resolve(&expected)),
             c.effects.clone(),
         ))
+    }
+
+    /// The innermost enclosing loop, or the innermost one with this label.
+    fn loop_target(&self, label: Option<&Name>) -> Fallible<usize> {
+        let Some(label) = label else {
+            return Ok(self.loops.len().saturating_sub(1));
+        };
+        self.loops
+            .iter()
+            .rposition(|(l, _)| l.as_deref() == Some(label.text.as_str()))
+            .ok_or_else(|| {
+                let known: Vec<&str> = self.loops.iter().filter_map(|(l, _)| l.as_deref()).collect();
+                let hint = match shiki_syntax::suggest::closest(&label.text, known.iter().copied()) {
+                    Some(close) => format!("; did you mean the label '{close}?"),
+                    None if known.is_empty() => format!(
+                        "; label an enclosing loop, as in '{}: for x in xs {{ ... }} (a closure or defer body cannot leave an outer loop)",
+                        label.text
+                    ),
+                    None => format!(
+                        "; enclosing loop labels: {}",
+                        known
+                            .iter()
+                            .map(|l| format!("'{l}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                Diagnostic::new(
+                    "SHK-T005",
+                    label.span,
+                    format!("unknown loop label '{}{hint}", label.text),
+                )
+            })
     }
 
     fn bind_pattern(&mut self, pat: &Pattern, ty: &Ty) -> Fallible<()> {
@@ -2984,8 +3082,74 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            PatKind::Variant(..) => self.pattern(pat, ty, &mut HashSet::new()),
+            PatKind::Variant(..) | PatKind::Or(_) => self.pattern(pat, ty, &mut HashSet::new()),
         }
+    }
+
+    /// `p | q | ...`: each alternative must bind the same names at the same
+    /// types (ADR 0099). The first alternative's bindings stay in scope; a
+    /// match by any alternative binds the same names at run time.
+    fn or_pattern(
+        &mut self,
+        alternatives: &[Pattern],
+        ty: &Ty,
+        names: &mut HashSet<String>,
+    ) -> Fallible<()> {
+        // The names bound by the first alternative, with their types and
+        // declarations, and every name of the pattern seen so far.
+        type Bound = Vec<(String, Ty, Span)>;
+        let mut first: Option<(Bound, HashSet<String>)> = None;
+        for alt in alternatives {
+            let start = self.locals.len();
+            let mut seen = names.clone();
+            self.pattern(alt, ty, &mut seen)?;
+            let bound: Bound = self.locals[start..]
+                .iter()
+                .map(|(n, t, _, s)| (n.clone(), t.clone(), *s))
+                .collect();
+            let Some((expected, _)) = &first else {
+                first = Some((bound, seen));
+                continue;
+            };
+            for (name, _, _) in expected {
+                if !bound.iter().any(|(n, _, _)| n == name) {
+                    return Err(Diagnostic::new(
+                        "SHK-M004",
+                        alt.span,
+                        format!(
+                            "variable '{name}' is bound by the first alternative of this or-pattern but not by this one; bind it in every alternative or use _ in all of them"
+                        ),
+                    ));
+                }
+            }
+            for (name, actual, span) in &bound {
+                let Some((_, wanted, _)) = expected.iter().find(|(n, _, _)| n == name) else {
+                    return Err(Diagnostic::new(
+                        "SHK-M004",
+                        *span,
+                        format!(
+                            "variable '{name}' is not bound by the first alternative of this or-pattern; every alternative must bind the same names"
+                        ),
+                    ));
+                };
+                if !self.inf.try_unify(wanted, actual) {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        *span,
+                        format!(
+                            "variable '{name}' has type {} in the first alternative of this or-pattern but {} here",
+                            self.inf.resolve(wanted),
+                            self.inf.resolve(actual)
+                        ),
+                    ));
+                }
+            }
+            self.locals.truncate(start);
+        }
+        if let Some((_, seen)) = first {
+            *names = seen;
+        }
+        Ok(())
     }
 
     fn pattern(&mut self, pat: &Pattern, ty: &Ty, names: &mut HashSet<String>) -> Fallible<()> {
@@ -3004,6 +3168,7 @@ impl Checker<'_> {
                     self.pattern(p, &self.inf.resolve(&t), names)?;
                 }
             }
+            PatKind::Or(alternatives) => self.or_pattern(alternatives, ty, names)?,
         }
         Ok(())
     }
@@ -3193,7 +3358,7 @@ impl Checker<'_> {
                 }
             },
             Call(name, args) => self.call(name, args, hint.as_ref())?,
-            Closure(c) => self.closure(span, c)?,
+            Closure(c) => self.closure(span, c, hint.as_ref())?,
             Apply(f, args) => {
                 let ty = self.expr(f)?;
                 self.apply(
@@ -3371,11 +3536,11 @@ impl Checker<'_> {
                     return Err(Diagnostic::new("SHK-T005", span, "defer in contract"));
                 }
                 self.generator_or_defer.get_or_insert(span);
-                let outer_loop = std::mem::take(&mut self.in_loop);
+                let outer_loops = std::mem::take(&mut self.loops);
                 let deferred = std::mem::replace(&mut self.deferred, true);
                 self.expect(v, &Ty::Unit)?;
                 self.deferred = deferred;
-                self.in_loop = outer_loop;
+                self.loops = outer_loops;
                 Ty::Unit
             }
             Unary(op, v) if op == "await" => {
@@ -3453,16 +3618,23 @@ impl Checker<'_> {
                     result
                 }
             }
-            Break(_) | Continue => {
-                if self.contract || matches!(self.in_loop, LoopTarget::Outside) {
+            Break(label, _) | Continue(label) => {
+                if !self.contract
+                    && self.loops.is_empty()
+                    && let Some(label) = label
+                {
+                    self.loop_target(Some(label))?;
+                }
+                if self.contract || self.loops.is_empty() {
                     return Err(Diagnostic::new(
                         "SHK-T005",
                         span,
                         "break and continue require a loop body outside contracts",
                     ));
                 }
-                if let Break(value) = &expr.kind {
-                    if matches!(self.in_loop, LoopTarget::Unit) && value.is_some() {
+                let target = self.loop_target(label.as_ref())?;
+                if let Break(_, value) = &expr.kind {
+                    if matches!(self.loops[target].1, LoopTarget::Unit) && value.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-T005",
                             span,
@@ -3473,9 +3645,9 @@ impl Checker<'_> {
                         Some(v) => self.expr(v)?,
                         None => Ty::Unit,
                     };
-                    if let LoopTarget::Value(previous) = &self.in_loop {
+                    if let LoopTarget::Value(previous) = &self.loops[target].1 {
                         let joined = self.join(previous.clone(), ty, span)?;
-                        self.in_loop = LoopTarget::Value(joined);
+                        self.loops[target].1 = LoopTarget::Value(joined);
                     }
                 }
                 Ty::Never
@@ -3502,12 +3674,19 @@ impl Checker<'_> {
                 let base = self.locals.len();
                 let previous = std::mem::replace(&mut self.repeat_base, base);
                 self.bind_pattern(pattern, element)?;
-                coverage::irrefutable(self.globals, pattern)?;
+                coverage::irrefutable(
+                    self.globals,
+                    pattern,
+                    "for pattern must match every element",
+                )?;
                 self.loop_spec(spec)?;
-                let outer_loop = std::mem::replace(&mut self.in_loop, LoopTarget::Unit);
+                self.loops.push((
+                    spec.label.as_ref().map(|l| l.text.clone()),
+                    LoopTarget::Unit,
+                ));
                 self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
-                self.in_loop = outer_loop;
+                self.loops.pop();
                 self.locals.truncate(base);
                 if source == Ty::Never {
                     Ty::Never
@@ -3531,12 +3710,13 @@ impl Checker<'_> {
                 } else {
                     LoopTarget::Unit
                 };
-                let outer_loop = std::mem::replace(&mut self.in_loop, target);
+                self.loops
+                    .push((spec.label.as_ref().map(|l| l.text.clone()), target));
                 self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
-                match std::mem::replace(&mut self.in_loop, outer_loop) {
+                match self.loops.pop().map(|(_, target)| target) {
                     _ if cond_ty == Ty::Never => Ty::Never,
-                    LoopTarget::Value(result) => result,
+                    Some(LoopTarget::Value(result)) => result,
                     _ => Ty::Unit,
                 }
             }
@@ -3557,6 +3737,16 @@ impl Checker<'_> {
                     }
                     self.hint.clone_from(&hint);
                     let body = self.flow_expr(&arm.body, item)?;
+                    if arm.let_else && body != Ty::Never {
+                        return Err(Diagnostic::new(
+                            "SHK-T005",
+                            arm.body.span,
+                            format!(
+                                "the else block of let-else must diverge, but it can finish with {}; end it with return, break or continue (or a call that returns Never), or use match to supply a value",
+                                self.inf.resolve(&body)
+                            ),
+                        ));
+                    }
                     if body != Ty::Never {
                         after.extend(self.moved.drain());
                     }

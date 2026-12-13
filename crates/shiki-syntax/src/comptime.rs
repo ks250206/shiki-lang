@@ -20,12 +20,17 @@ pub(super) struct Context {
     imports: HashMap<String, Library>,
     generated: usize,
     pub expansions: Vec<MacroExpansion>,
+    /// This module's evaluated constants and whether each is public.
+    pub consts: HashMap<String, (bool, Literal)>,
 }
 
 // Keep the validated slot tree in the defining module. Import aliases
 // share it, without copying templates or re-exporting transitive imports.
 #[derive(Clone)]
-pub(super) struct Library(Arc<HashMap<String, Template>>);
+pub(super) struct Library(
+    Arc<HashMap<String, Template>>,
+    Arc<HashMap<String, (bool, Literal)>>,
+);
 
 struct Template {
     signature: Arc<Prototype>,
@@ -376,11 +381,41 @@ impl<'a> Validator<'a> {
 
 impl Context {
     pub(super) fn library(self) -> Library {
-        Library(Arc::new(self.macros))
+        Library(Arc::new(self.macros), Arc::new(self.consts))
     }
 
     pub(super) fn import(&mut self, alias: &str, library: &Library) {
         self.imports.insert(alias.to_string(), library.clone());
+    }
+
+    /// Whether the module loader resolved this import alias.
+    pub fn imports(&self, alias: &str) -> bool {
+        self.imports.contains_key(alias)
+    }
+
+    /// Whether `alias::NAME` names a constant of an imported module.
+    pub fn imports_const(&self, name: &str) -> bool {
+        name.split_once("::")
+            .and_then(|(alias, member)| self.imports.get(alias).map(|l| (l, member)))
+            .is_some_and(|(library, member)| library.1.contains_key(member))
+    }
+
+    /// The value of an imported constant `alias::NAME`, if it is one.
+    pub fn imported_const(&self, name: &Name) -> Fallible<Option<Literal>> {
+        let Some((alias, member)) = name.text.split_once("::") else {
+            return Ok(None);
+        };
+        let Some((public, value)) = self.imports.get(alias).and_then(|l| l.1.get(member)) else {
+            return Ok(None);
+        };
+        if !public {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                name.span,
+                format!("const '{alias}.{member}' is private; declare it with pub const"),
+            ));
+        }
+        Ok(Some(value.clone()))
     }
 
     pub fn contains(&self, name: &str) -> bool {

@@ -1,5 +1,6 @@
 //! Byte spans always refer to the original UTF-8 input, including BOM and CRLF.
 mod comptime;
+mod constant;
 pub use comptime::MacroExpansion;
 mod format;
 pub use format::format_source;
@@ -79,6 +80,17 @@ pub struct Program {
     pub proofs: Vec<Theorem>,
     pub structs: Vec<Struct>,
     pub enums: Vec<Enum>,
+    /// Module-level constants. Every use was already replaced by its value
+    /// during parsing (ADR 0099); these remain for tooling and exports.
+    pub consts: Vec<Const>,
+}
+
+/// `const NAME: Type = expr` evaluated at compile time (ADR 0099).
+#[derive(Debug, Clone)]
+pub struct Const {
+    pub name: Name,
+    pub ty: Type,
+    pub value: Literal,
 }
 
 impl Program {
@@ -100,6 +112,7 @@ impl Program {
                     .iter()
                     .flat_map(|e| e.variants.iter().map(|(v, _)| v)),
             )
+            .chain(self.consts.iter().map(|c| &c.name))
     }
 }
 
@@ -270,7 +283,9 @@ impl Type {
 #[derive(Debug)]
 pub struct Closure {
     pub effects: EffectRow,
-    pub params: Vec<(Name, Type)>,
+    /// `None` is an omitted annotation, inferred from the expected
+    /// function type (ADR 0099).
+    pub params: Vec<(Name, Option<Type>)>,
     pub result: Option<Type>,
     pub body: Expr,
 }
@@ -440,6 +455,8 @@ pub enum LoopForm {
 #[derive(Debug, Default)]
 pub struct LoopSpec {
     pub form: LoopForm,
+    /// `'name: while ...`: the target of `break 'name` and `continue 'name`.
+    pub label: Option<Name>,
     pub invariants: Vec<Expr>,
     pub decreases: Option<Expr>,
 }
@@ -501,8 +518,8 @@ impl Expr {
             | Field(x, _)
             | Try(x)
             | Return(Some(x))
-            | Break(Some(x)) => visit(x),
-            Break(None) | Continue | Lit(_) | Var(_) | Return(None) => false,
+            | Break(_, Some(x)) => visit(x),
+            Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => false,
         }
     }
 }
@@ -532,8 +549,9 @@ impl std::ops::Deref for Callee {
 
 #[derive(Debug)]
 pub enum ExprKind {
-    Break(Option<Box<Expr>>),
-    Continue,
+    /// `break`, `break value`, `break 'label` or `break 'label value`.
+    Break(Option<Name>, Option<Box<Expr>>),
+    Continue(Option<Name>),
     Construct(Numeric, Box<Expr>, bool),
     Lit(Literal),
     Var(Name),
@@ -606,21 +624,48 @@ impl Place {
 pub struct Arm {
     /// The implicit failure path of if let / while let can be unreachable.
     pub implicit: bool,
+    /// The `else` block of `let pattern = value else { ... }`, which must
+    /// diverge (ADR 0099). The statements after the `let` form the other arm.
+    pub let_else: bool,
     pub pattern: Pattern,
     pub guard: Option<Expr>,
     pub body: Expr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Pattern {
     pub span: Span,
     pub kind: PatKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PatKind {
     Wild,
     Bind(Name),
     Lit(Literal),
     Variant(Name, Vec<Pattern>),
+    /// `p | q`: every alternative binds the same names at the same types.
+    Or(Vec<Pattern>),
+}
+
+impl Pattern {
+    /// The names this pattern binds, in source order of the first
+    /// alternative of each or-pattern.
+    pub fn bindings(&self) -> Vec<&Name> {
+        fn walk<'a>(p: &'a Pattern, out: &mut Vec<&'a Name>) {
+            match &p.kind {
+                PatKind::Bind(n) if n.text != "_" => out.push(n),
+                PatKind::Variant(_, args) => args.iter().for_each(|a| walk(a, out)),
+                PatKind::Or(alts) => {
+                    if let Some(first) = alts.first() {
+                        walk(first, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        walk(self, &mut out);
+        out
+    }
 }

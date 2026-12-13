@@ -119,11 +119,14 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-L001" | "SHK-L002" => "Check literal ranges, delimiters and escape sequences.",
         "SHK-F001" => "The formatter could not preserve the token stream. Check the syntax.",
         "SHK-P001" => "Check delimiters, separators and the syntax of the enclosing declaration.",
-        "SHK-C001" => "Use closed, pure Int or Bool expressions and immutable local bindings.",
+        "SHK-C001" => {
+            "Use closed, pure expressions: literals, operators, immutable local bindings and, in a const initializer, other consts."
+        }
         "SHK-C002" => {
             "Reduce the size or nesting of compile-time expressions and macro expansions."
         }
         "SHK-C003" => "Check compile-time division, shift counts and Int overflow.",
+        "SHK-C004" => "Break the cycle between const initializers with a literal value.",
         "SHK-N001" => "Check the declaration, spelling, qualification and imports for the name.",
         "SHK-N002" => "Rename the duplicate declaration or binding.",
         "SHK-N004" => "Check the public visibility of the referenced item.",
@@ -147,6 +150,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-M001" | "SHK-M002" => {
             "Check pattern coverage, unreachable alternatives or model transitions."
         }
+        "SHK-M004" => "Bind the same names in every alternative of an or-pattern.",
         "SHK-K001" => "Check the proof goal and the types of its dependent indices.",
         "SHK-K002" => "Check the complete source revision and regenerate the certificate.",
         "SHK-H001" | "SHK-H002" => "Inspect unresolved holes and the patch revision.",

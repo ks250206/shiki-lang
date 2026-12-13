@@ -1426,7 +1426,10 @@ impl<'a> Vc<'a> {
                 self.for_vc(pattern, items, spec, b)
             }
             Return(value) if !self.in_spec => self.early_return(value.as_deref()),
-            Break(None) if !self.in_spec => {
+            Break(Some(_), _) | Continue(Some(_)) => {
+                Err("labeled break and continue are unsupported by the verifier")
+            }
+            Break(None, None) if !self.in_spec => {
                 let state = (self.env.clone(), self.arrays.clone(), self.path.clone());
                 self.breaks
                     .last_mut()

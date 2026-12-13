@@ -207,6 +207,7 @@ fn compare_execution_and_trap_spans() {
         "permutations",
         "records",
         "dyn-trait",
+        "syntax-completion",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -216,6 +217,7 @@ fn compare_execution_and_trap_spans() {
         "map",
         "collections",
         "modules/main",
+        "constants/main",
         "verified",
         "tree",
         "neutrality",

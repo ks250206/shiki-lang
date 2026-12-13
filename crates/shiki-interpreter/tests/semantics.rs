@@ -657,3 +657,123 @@ fn generic_updates_keep_the_type_and_generators_assign_fields() {
     fn main() { let p = Pair { a: 1, b: \"x\" }; let q = Pair { b: 2, ..p } }";
     assert_eq!(run(changed).unwrap_err().code, "SHK-T001");
 }
+
+// ADR 0099: the completed syntax runs in the interpreter with the semantics
+// every backend shares (see tests/conformance/syntax-completion.shiki).
+#[test]
+fn labeled_exits_unwind_defers_and_carry_loop_values() {
+    let src = "fn main() effects { Console } {
+        'a: for i in 0..<3 {
+            defer { println(format(\"leave {}\", i)) }
+            for j in 0..<3 {
+                if j == 1 { continue 'a }
+                if i == 2 { break 'a }
+                println(i * 10 + j)
+            }
+        }
+        let mut n = 0
+        let found = 'outer: loop {
+            while true {
+                n += 1
+                if n == 4 { break 'outer n * 100 }
+            }
+        }
+        println(found)
+        // An inner label may shadow an outer one; the innermost wins.
+        let mut hits = 0
+        'x: for i in 0..<2 {
+            'x: for j in 0..<5 { hits += 1
+                if j == 1 { break 'x } }
+        }
+        println(hits)
+    }";
+    assert_eq!(
+        run(src).unwrap(),
+        "0\nleave 0\n10\nleave 1\nleave 2\n400\n4\n"
+    );
+}
+
+#[test]
+fn or_patterns_let_else_and_inferred_closures_run() {
+    let src = "enum Shape { Circle(Int), Square(Int), Point }
+    affine struct Key { id: Int }
+    affine enum Slot { Full(Key), Empty }
+    fn size(s: Shape) -> Int {
+        match s { Shape.Circle(r) | Shape.Square(r) => r, Shape.Point => 0 }
+    }
+    fn open(s: Slot) -> Int {
+        let Slot.Full(k) = s else { return -1 }
+        k.id
+    }
+    fn evens(xs: Array[Option[Int]]) -> Int {
+        let mut total = 0
+        for x in xs {
+            let Some(v) = x else { continue }
+            if let 2 | 4 | 6 = v { total += v }
+        }
+        total
+    }
+    struct Holder { f: fn(Int) -> Int }
+    fn apply(f: fn(Int, Int) -> Int, a: Int, b: Int) -> Int { f(a, b) }
+    fn adder() -> fn(Int) -> Int { fn(x) { x + 100 } }
+    fn main() effects { Console } {
+        println([size(Shape.Circle(2)), size(Shape.Square(3)), size(Shape.Point)])
+        println([open(Slot.Full(Key { id: 7 })), open(Slot.Empty)])
+        println(evens([Some(2), None, Some(3), Some(4)]))
+        println([1, 2, 3].iter().map(fn(x) { x * x }).filter(fn(x) { x > 1 }).collect())
+        println([1, 2, 3].iter().fold(0, fn(acc, x) { acc + x }))
+        println(apply(fn(a, b) { a * b }, 6, 7))
+        let inc: fn(Int) -> Int = fn(x) { x + 1 }
+        println(inc(1) + adder()(0))
+        let fs: Array[fn(Int) -> Int] = [fn(x) { x }, fn(y) { y + 10 }]
+        let h = Holder { f: fn(x) { x * 3 } }
+        println((h.f)(fs[1](1)))
+        println(\"\"\"
+            a
+              b
+            \"\"\" + r#\"|\\n\"|\"#)
+    }";
+    assert_eq!(
+        run(src).unwrap(),
+        "[2, 3, 0]\n[7, -1]\n6\n[4, 9]\n6\n42\n102\n33\na\n  b|\\n\"|\n"
+    );
+}
+
+#[test]
+fn constants_are_literals_in_expressions_and_patterns() {
+    let src = "const LIMIT: Int = 3 * WIDTH
+    const WIDTH: Int = 4
+    const NAME: String = \"shiki\"
+    const RATE: F64 = 0.5
+    const MASK: Int = (1 << WIDTH) - 1
+    fn label(n: Int) -> String {
+        match n { LIMIT => \"limit\", 0 | WIDTH => \"edge\", _ => \"other\" }
+    }
+    fn main() effects { Console } {
+        println([label(12), label(4), label(0), label(5)])
+        println(format(\"{} {} {} {}\", LIMIT, NAME, RATE * 4.0, MASK))
+        let LIMIT = 1
+        println(LIMIT)
+    }";
+    assert_eq!(
+        run(src).unwrap(),
+        "[limit, edge, edge, other]\n12 shiki 2 15\n1\n"
+    );
+}
+
+#[test]
+fn nested_closures_infer_through_annotated_and_nullary_outer_closures() {
+    let src = "const LIMIT: Int = 3
+    fn f(n: Int) -> Int {
+        let LIMIT = 0
+        match n { LIMIT => 1, _ => LIMIT + 2 }
+    }
+    fn main() effects { Console } {
+        let mk: fn(Int) -> fn(Int) -> Int = fn(a: Int) { fn(b) { a + b } }
+        let zero: fn() -> fn(Int) -> Int = fn() { fn(x) { x + 1 } }
+        println([mk(40)(2), zero()(41)])
+        println([f(3), f(0)])
+        println(\"\"\"  hi\"\"\" + \"|\")
+    }";
+    assert_eq!(run(src).unwrap(), "[42, 42]\n[1, 2]\n  hi|\n");
+}

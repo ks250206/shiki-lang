@@ -9,6 +9,11 @@ fn significant<'a>(tokens: &'a [Token], source: &'a str) -> impl Iterator<Item =
         .filter(|s| !s.trim().is_empty())
 }
 
+/// A loop label such as `'outer` (a character literal also ends with `'`).
+fn label(word: &str) -> bool {
+    word.len() > 1 && word.starts_with('\'') && !word.ends_with('\'')
+}
+
 fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
     if prefix
         || matches!(prev, "" | "(" | "[" | "." | "@" | ".." | "..<" | "..=")
@@ -39,68 +44,71 @@ fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
                     | "ensures"
                     | "invariant"
                     | "decreases"
-            ) || prev
-                .chars()
-                .last()
-                .is_none_or(|c| !unicode_ident::is_xid_continue(c)));
+            ) || label(prev)
+                || prev
+                    .chars()
+                    .last()
+                    .is_none_or(|c| !unicode_ident::is_xid_continue(c)));
     }
     true
 }
 
 fn unary(prev: &str) -> bool {
-    matches!(
-        prev,
-        "" | "("
-            | "["
-            | "{"
-            | ","
-            | ";"
-            | ":"
-            | "="
-            | "+"
-            | "-"
-            | "*"
-            | "**"
-            | "/"
-            | "%"
-            | "!"
-            | "~"
-            | "&&"
-            | "||"
-            | "|"
-            | "&"
-            | "^"
-            | "=="
-            | "!="
-            | "<"
-            | ">"
-            | "<="
-            | ">="
-            | "<<"
-            | ">>"
-            | "+="
-            | "-="
-            | "*="
-            | "/="
-            | "%="
-            | ".."
-            | "..<"
-            | "..="
-            | "|>"
-            | "=>"
-            | "if"
-            | "while"
-            | "break"
-            | "return"
-            | "yield"
-            | "in"
-            | "match"
-            | "assert"
-            | "requires"
-            | "ensures"
-            | "invariant"
-            | "decreases"
-    )
+    // `break 'outer -1`: an operand follows a label.
+    label(prev)
+        || matches!(
+            prev,
+            "" | "("
+                | "["
+                | "{"
+                | ","
+                | ";"
+                | ":"
+                | "="
+                | "+"
+                | "-"
+                | "*"
+                | "**"
+                | "/"
+                | "%"
+                | "!"
+                | "~"
+                | "&&"
+                | "||"
+                | "|"
+                | "&"
+                | "^"
+                | "=="
+                | "!="
+                | "<"
+                | ">"
+                | "<="
+                | ">="
+                | "<<"
+                | ">>"
+                | "+="
+                | "-="
+                | "*="
+                | "/="
+                | "%="
+                | ".."
+                | "..<"
+                | "..="
+                | "|>"
+                | "=>"
+                | "if"
+                | "while"
+                | "break"
+                | "return"
+                | "yield"
+                | "in"
+                | "match"
+                | "assert"
+                | "requires"
+                | "ensures"
+                | "invariant"
+                | "decreases"
+        )
 }
 
 /// The same formatter is used by the native CLI, language server and WASI.
@@ -140,10 +148,10 @@ pub fn format_source(source: &str) -> Fallible<String> {
                 breaks = breaks.max(1);
             }
         } else if prev == "{"
-            && matches!(
+            && (matches!(
                 word,
                 "let" | "assert" | "while" | "loop" | "for" | "return" | "yield" | "defer"
-            )
+            ) || token.kind == Kind::Label && code != "break" && code != "continue")
         {
             breaks = breaks.max(1);
         }

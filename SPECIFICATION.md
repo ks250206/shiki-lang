@@ -60,7 +60,8 @@ Shiki は、MoonBit に着想を得た静的型付き・式指向の汎用言語
 - コメント: `//` 行コメント、`/* ... */` 入れ子可能、`///` ドキュメント。文字列中ではコメント開始を認識しない。
 - 文の区切り: 括弧外の改行または semicolon。行が文法的に継続を要求する場合は改行を無視する。後置呼び出し等の改行曖昧性を避けるため、formatter が正規形を生成する。ブロック末尾のセミコロンなし式が値。セミコロン付き式は Unit を返す。
 - リテラル: 10/2/8/16 進整数、桁区切り underscore、指数付き浮動小数点、型サフィックス（例 `42i64`, `1.0f32`, `1.0bf16`）、bool、UTF-8 String、Unicode scalar Char、Byte、raw string、バイト列。デフォルト整数 Int、浮動 F64（文脈型がある場合はその型）。範囲外リテラルはエラー。
-- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。補間は後期機能（構文 TBD）。
+- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。`"""..."""` は改行を含められる複数行文字列で、開始直後の改行、終わりの `"""` だけの行、共通の字下げを除く。`r"..."`、`r#"..."#`（`#` は 0〜255 個）はエスケープを処理しない生文字列で、`r"""..."""` は複数行の生文字列（[ADR 0099](specification/0099-syntax-completion.md)）。文字列補間は採用せず、`format` を使う。
+- ラベル: `'名前` は `for`・`while`・`loop` に付けるラベルで、`'a'` のように 1 文字の後に `'` が続く場合は Char。
 - 可視性: private が既定、`pub` を明示。トップレベル実行文は Notebook / REPL に限定。
 - 識別子規約: 型・コンストラクタ UpperCamelCase、値・モジュール snake_case（lint で検査）。
 
@@ -100,7 +101,7 @@ type_decl     = "type", ident, [ generics ], "=", type,
 trait_decl    = "trait", ident, [ generics ], "{", { declaration }, "}" ;
 impl_decl     = "impl", [ generics ], type, [ "for", type ],
                 "{", { declaration }, "}" ;
-const_decl    = "const", ident, [ ":", type ], "=", expr, sep ;
+const_decl    = "const", ident, ":", type, "=", expr, sep ;
 theorem_decl  = ( "theorem" | "lemma" ), ident, [ generics ],
                 "(", [ params ], ")", ":", expr, "by", proof_block ;
 type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
@@ -111,6 +112,7 @@ type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
 type_arg      = type | const_expr ;
 block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
+              | "let", pattern, "=", expr, "else", block
               | "ghost", "let", ident, "=", expr
               | "assert", expr | assignment | expr ;
 assignment    = ident, { ".", ident | "[", expr, "]" },
@@ -121,16 +123,22 @@ postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
                         | "[", expr, "]" | "?" } ;
 primary       = literal | path | tuple | array | struct_literal | block
               | if_expr | match_expr | loop_expr | closure | hole | quantifier
-              | "break", [ expr ] | "continue" | "return", [ expr ] ;
+              | "break", [ label ], [ expr ] | "continue", [ label ]
+              | "return", [ expr ] ;
+label         = "'", ident ;
 quantifier    = ( "forall" | "exists" ), ident, ":", type, "::", expr ;
 condition     = [ "let", pattern, "=" ], expr ;
 if_expr       = "if", condition, block, [ "else", ( block | if_expr ) ] ;
 match_expr    = "match", expr, "{",
                 { pattern, [ "if", expr ], "=>", expr, sep }, "}" ;
-loop_expr     = "while", condition, { invariant | contract }, block
-              | "for", pattern, "in", expr, { invariant | contract }, block
-              | "loop", { invariant | contract }, block ;
-closure       = "fn", "(", [ params ], ")", [ "->", type ], block ;
+loop_expr     = [ label, ":" ],
+                ( "while", condition, { invariant | contract }, block
+                | "for", pattern, "in", expr, { invariant | contract }, block
+                | "loop", { invariant | contract }, block ) ;
+pattern       = single_pattern, { "|", single_pattern } ;
+closure       = "fn", "(", [ closure_param, { ",", closure_param } ], ")",
+                [ "->", type ], [ effect_clause ], block ;
+closure_param = ident, [ ":", type ] ;
 struct_literal = path, "{", { ident, ":", expr, sep },
                  [ "..", expr, [ sep ] ], "}" ;
 args          = expr, { ",", expr }, [ "," ] ;
@@ -179,6 +187,8 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 if、match、ブロックは式。両分岐の型が一致するか Never から変換可能でなければならない。else がない if は Unit のみ。while / for は Unit、loop は break の値の統一型。return は Never として制御移動。match は順序付きで最初に一致するアームを選ぶ。到達不能アームは診断し、網羅性が証明できない場合はエラー（ガード付きアームは一般に網羅性に寄与しない）。
 
 `if let PAT = EXPR` は値を一度評価して `PAT` と照合する。束縛は成功したブロックでのみ有効。失敗時には `else` を選び、省略時には `Unit` を返す。`while let` は反復ごとに再評価し、不一致で終了する。通常の `match` と同じ移動検査を行い、反復による外側のアフィン値の重複消費は認めない。
+
+`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。最上位の `[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String` の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。
 
 `break` は最内のループを抜ける。`break expr` は `loop` だけに使え、`expr` はクリーンアップより前に一度評価する。値のない `break` は `Unit`、脱出しない `loop` は `Never`。選択された関数を静的に検証するとき、`if let` は `match` と同様に扱う。`while let`、`loop`、`**` と下記の追加メソッドは検証対象外で、`unknown` と式の位置を返す。
 

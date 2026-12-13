@@ -1,0 +1,25 @@
+4 12 15 hello, shiki 0.5 true *
+[1, 2, 3, 0]
+[tiny, small, small, limit, large]
+[Some(0), Some(1), None]
+[one or two, other, none]
+[42, -1, -2, -3]
+6
+(4, 3)
+0
+leave 0
+10
+leave 1
+leave 2
+7
+[4, 16]
+312
+42
+42
+roses
+  are
+red
+C:\shiki\bin
+quote: "raw"
+\d+\.\d+
+"kept"

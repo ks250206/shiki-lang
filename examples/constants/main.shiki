@@ -1,0 +1,18 @@
+module main
+import limits
+
+// Constants are evaluated while compiling and may come from other modules.
+const DOUBLE: Int = limits.BATCH * 2
+
+fn describe(n: Int) -> String {
+  match n {
+    limits.EMPTY => "empty",
+    limits.BATCH | DOUBLE => format("{} full", limits.LABEL),
+    _ => "partial",
+  }
+}
+
+fn main() effects { Console } {
+  println(limits.batches(17))
+  println([describe(0), describe(8), describe(16), describe(5)])
+}
