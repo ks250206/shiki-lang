@@ -550,6 +550,14 @@ impl Lower<'_> {
             }
             Statement::Discard(e) => format!("let _={};", self.expr(e)),
             Statement::Assert(e) if self.checked.globals.ghost_clause(e) => String::new(),
+            Statement::Assert(Expr {
+                kind: ExprKind::Binary(op, l, r),
+                span,
+            }) if crate::value::is_comparison(op) => format!(
+                "assertion({op:?},{},{},{span:?})?;",
+                self.expr(l),
+                self.expr(r)
+            ),
             Statement::Assert(e) => format!(
                 "guard({},\"SHK-R003\",\"assertion failed\",{:?})?;",
                 self.expr(e),

@@ -10,9 +10,27 @@ use tempfile::{NamedTempFile, tempdir};
 
 const USAGE: &str =
     "usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400]";
+const HELP: &str = "Usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400]
+
+Run FILE.shiki with the default policy, or read standard input with -, and
+write its single plot.publication figure to a new file. The output of
+plot.show and plot.svg is not accepted.
+
+Options:
+  -o FILE    Output path. The extension selects the format; the file must not exist.
+  --dpi N    Resolution for png and tiff, 72..2400 (default 600).
+
+External tools:
+  svg              None.
+  pdf, eps, png    Inkscape 1.x as `inkscape` on PATH.
+  tiff             Inkscape 1.x, and ImageMagick as `convert` on PATH.";
 const MAX_INPUT: usize = 2 * 1024 * 1024 + 2;
 
 pub fn command(args: &[String]) -> ExitCode {
+    if matches!(args, [flag] if flag == "-h" || flag == "--help") {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
     match export(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -53,7 +71,18 @@ fn convert(program: &str, dir: &Path, args: &[&str]) -> Result<(), String> {
         .args(args)
         .current_dir(dir)
         .output()
-        .map_err(|e| format!("cannot run {program}: {e}"))?;
+        .map_err(|e| {
+            let needed = if program == "inkscape" {
+                "pdf, eps, png and tiff output requires Inkscape 1.x on PATH; svg needs no external tool"
+            } else {
+                "tiff output also requires ImageMagick's convert on PATH"
+            };
+            if e.kind() == io::ErrorKind::NotFound {
+                format!("{program} not found; {needed}")
+            } else {
+                format!("cannot run {program}: {e}")
+            }
+        })?;
     if !out.status.success() {
         return Err(format!(
             "{program} failed: {}",

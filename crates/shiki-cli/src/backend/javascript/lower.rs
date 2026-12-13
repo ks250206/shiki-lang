@@ -334,6 +334,28 @@ impl Lower<'_> {
                 self.module.line(n.span, format!("{id} = {rhs};"));
             }
             Statement::Assert(e) if self.checked.ghost_clause(e) => {}
+            // A failed comparison shows both operands, as the interpreter does.
+            Statement::Assert(
+                e @ Expr {
+                    kind: ExprKind::Binary(op, l, r),
+                    ..
+                },
+            ) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+                let (left, right) = (self.fresh(), self.fresh());
+                let value = self.expr(l)?;
+                self.module.line(e.span, format!("const {left} = {value};"));
+                let value = self.expr(r)?;
+                self.module
+                    .line(e.span, format!("const {right} = {value};"));
+                let bits = width(self.checked.type_at(l.span));
+                let (op, at) = (quote(op), site(e.span));
+                self.module.line(
+                    e.span,
+                    format!(
+                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {left}, {right}));"
+                    ),
+                );
+            }
             Statement::Assert(e) => {
                 let value = self.expr(e)?;
                 self.module.line(

@@ -562,6 +562,18 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
         ),
         ("fn main() { let mut a = [1]; a[1] = 1 / 0 }", "SHK-R007"),
         ("fn main() { assert false }", "SHK-R003"),
+        // Failed comparisons print both operands identically on every target.
+        ("fn main() { assert 1 + 1 == 3 }", "SHK-R003"),
+        (
+            "fn main() { let a = [1.5, 2.0]; assert a[0] >= 2.0 }",
+            "SHK-R003",
+        ),
+        ("fn main() { assert [1, 2] == [1, 3] }", "SHK-R003"),
+        ("fn main() { assert \"abc\" < \"abb\" }", "SHK-R003"),
+        (
+            "fn main() { assert Some(\"日本\".repeat(50)) == None }",
+            "SHK-R003",
+        ),
         ("fn main() { let _ = Int.MAX + 1 }", "SHK-R001"),
         ("fn main() { let _ = -Int.MIN }", "SHK-R001"),
         ("fn main() { let _ = Int.MIN % -1 }", "SHK-R001"),

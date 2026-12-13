@@ -118,6 +118,14 @@ function numberText(value) {
   return (value < 0 ? "-" : "") + (point <= 0 ? "0." + "0".repeat(-point) + digits :
     point >= digits.length ? digits.padEnd(point, "0") : digits.slice(0, point) + "." + digits.slice(point));
 }
+// Operands of a failed assertion, cut as the native backends cut them.
+function preview(value) {
+  const chars = Array.from(display(value));
+  return chars.length > 80 ? chars.slice(0, 80).join("") + "..." : chars.join("");
+}
+function assertion(op, left, right) {
+  return "assertion failed: left " + op + " right; left: " + preview(left) + ", right: " + preview(right);
+}
 function display(value) {
   if (value === undefined) return "()";
   if (typeof value === "function") return "<function>";

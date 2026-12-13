@@ -307,6 +307,17 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
     Ok((module, imports))
 }
 
+const ARG_ATTRIBUTES: &[&str] = &[
+    "short",
+    "long",
+    "default",
+    "env",
+    "positional",
+    "count",
+    "subcommand",
+];
+const TACTICS: &[&str] = &["exact", "apply", "trans", "symm", "rfl", "simp"];
+
 fn declarations(
     p: &mut Parser<'_>,
     module: Option<String>,
@@ -332,7 +343,12 @@ fn declarations(
                     match key {
                         "name" => cli.name = Some(p.attribute_value()?),
                         "version" => cli.version = Some(p.attribute_value()?),
-                        _ => return p.error("unknown @command attribute"),
+                        _ => {
+                            return p.error(format!(
+                                "unknown @command attribute '{key}'; {}",
+                                crate::suggest::unknown_value(key, &["name", "version"])
+                            ));
+                        }
                     }
                     Ok(())
                 })?;
@@ -492,7 +508,12 @@ fn declarations(
                                         "positional" => arg.positional = true,
                                         "count" => arg.count = true,
                                         "subcommand" => arg.subcommand = true,
-                                        _ => return p.error("unknown @arg attribute"),
+                                        _ => {
+                                            return p.error(format!(
+                                                "unknown @arg attribute '{key}'; {}",
+                                                crate::suggest::unknown_value(key, ARG_ATTRIBUTES)
+                                            ));
+                                        }
                                     }
                                     Ok(())
                                 })?;
@@ -1167,7 +1188,16 @@ impl<'a> Parser<'a> {
                 let target = match op.text.as_str() {
                     "exact" | "apply" | "trans" => Some(p.name()?),
                     "symm" | "rfl" | "simp" => None,
-                    _ => return Err(Diagnostic::new("SHK-K001", op.span, "unknown tactic")),
+                    other => {
+                        return Err(Diagnostic::new(
+                            "SHK-K001",
+                            op.span,
+                            format!(
+                                "unknown tactic '{other}'; {}",
+                                crate::suggest::unknown_value(other, TACTICS)
+                            ),
+                        ));
+                    }
                 };
                 let args = if target.is_some() && p.eat("(") {
                     p.list(")", Self::name)?

@@ -229,10 +229,31 @@ fn ints(v: &Value) -> Vec<i64> {
     array(v).iter().map(Value::integer).collect()
 }
 
+/// Serde names an unknown field or variant and lists the expected ones.
+/// Add the closest expected name, which a long field list can hide.
+fn with_closest(message: String) -> String {
+    let Some(rest) = message
+        .strip_prefix("unknown field `")
+        .or_else(|| message.strip_prefix("unknown variant `"))
+    else {
+        return message;
+    };
+    let Some((found, rest)) = rest.split_once('`') else {
+        return message;
+    };
+    let listed = rest.split(" at line ").next().unwrap_or(rest);
+    let expected = listed.split('`').skip(1).step_by(2);
+    match shiki_syntax::suggest::closest(found, expected) {
+        Some(name) => format!("{message}; did you mean '{name}'?"),
+        None => message,
+    }
+}
+
 impl Policy {
     pub fn load(path: &str) -> std::result::Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let mut policy: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let mut policy: Self =
+            serde_json::from_slice(&bytes).map_err(|e| with_closest(e.to_string()))?;
         let base = Path::new(path).parent().unwrap_or(Path::new("."));
         for grant in policy.c_functions.values_mut() {
             grant.resolve(base).map_err(|e| e.to_string())?;

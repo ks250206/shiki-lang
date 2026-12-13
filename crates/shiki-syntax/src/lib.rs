@@ -6,7 +6,7 @@ pub use format::format_source;
 mod lexer;
 mod link;
 mod parser;
-pub use link::{load, load_package, standard_module, with_standard_module};
+pub use link::{STANDARD_MODULES, load, load_package, standard_module, with_standard_module};
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{
@@ -16,6 +16,7 @@ pub use parser::{
 pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
 
 mod core_types;
+pub mod suggest;
 pub use core_types::*;
 
 #[derive(Debug)]

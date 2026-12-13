@@ -277,6 +277,20 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "rounded.shiki", true);
+    // Failed comparisons show both operands exactly as the interpreter does.
+    for test in [
+        "1 + 1 == 3",
+        "[1.5, 2.0] != [1.5, 2.0]",
+        "\"abc\" < \"abb\"",
+        "Some(\"日本\".repeat(50)) == None",
+    ] {
+        fs::write(
+            dir.join("assertion.shiki"),
+            format!("fn main() {{ assert {test} }}"),
+        )
+        .unwrap();
+        compare(dir, "assertion.shiki", false);
+    }
     for expr in [
         "1.to_f64_round(\"bad\")",
         "Int.MAX.to_f64().to_int_round(\"RTZ\")",

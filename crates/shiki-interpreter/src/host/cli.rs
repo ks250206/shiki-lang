@@ -365,7 +365,19 @@ impl Policy {
                     "magenta" => 35,
                     "cyan" => 36,
                     "white" => 37,
-                    _ => return Err("unknown terminal color".into()),
+                    other => {
+                        return Err(format!(
+                            "unknown terminal color; {}",
+                            shiki_syntax::suggest::unknown_value(
+                                other,
+                                &[
+                                    "black", "red", "green", "yellow", "blue", "magenta", "cyan",
+                                    "white"
+                                ]
+                            )
+                        )
+                        .into());
+                    }
                 };
                 let value = text(&args[0]);
                 Ok(string(

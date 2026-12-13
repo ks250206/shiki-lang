@@ -371,9 +371,32 @@ impl Checked<'_> {
         check_main_result(sig.function, &sig.result, value)
     }
 
+    /// Run the @test functions in order and stop at the first failure.
     pub fn tests(&self, out: &mut dyn Write) -> Fallible<usize> {
         let mut count = 0;
         for f in self.program.functions.iter().filter(|f| f.test) {
+            self.run_test(f, out)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Run every @test function in order, continuing after a failure. Each
+    /// result carries the test's source name.
+    pub fn run_tests(&self, out: &mut dyn Write) -> Vec<(String, Fallible<()>)> {
+        self.program
+            .functions
+            .iter()
+            .filter(|f| f.test)
+            .map(|f| {
+                let name = crate::types::display_name(&f.name.text);
+                (name, self.run_test(f, out))
+            })
+            .collect()
+    }
+
+    fn run_test(&self, f: &Function, out: &mut dyn Write) -> Fallible<()> {
+        {
             Vm {
                 globals: &self.globals,
                 #[cfg(not(target_family = "wasm"))]
@@ -390,9 +413,8 @@ impl Checked<'_> {
                 measures: vec![],
             }
             .invoke(f, vec![])?;
-            count += 1;
         }
-        Ok(count)
+        Ok(())
     }
 }
 
@@ -800,8 +822,27 @@ impl Vm<'_> {
                     *slot = new;
                 }
             }
+            Statement::Assert(test) if self.globals.ghost_clause(test) => {}
+            // Keep both operands of a comparison to show them on failure.
+            Statement::Assert(
+                test @ Expr {
+                    kind: ExprKind::Binary(op, l, r),
+                    span,
+                },
+            ) if crate::value::is_comparison(op) => {
+                #[cfg(not(target_family = "wasm"))]
+                self.visit(test, env)?;
+                #[cfg(target_family = "wasm")]
+                crate::portable::check(test.span)?;
+                let left = self.expr(l, env)?;
+                let right = self.expr(r, env)?;
+                if !left.compare(op, &right, *span)? {
+                    let message = crate::value::assertion_failed(op, &left, &right);
+                    return Err(Diagnostic::new("SHK-R003", *span, message).into());
+                }
+            }
             Statement::Assert(test) => {
-                if !self.globals.ghost_clause(test) && !self.expr(test, env)?.truth() {
+                if !self.expr(test, env)?.truth() {
                     return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
                 }
             }

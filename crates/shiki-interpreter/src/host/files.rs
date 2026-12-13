@@ -347,7 +347,13 @@ impl Files {
                 "read" => 0,
                 "create" => 1,
                 "modify" => 2,
-                _ => return Err(format!("unknown file permission '{name}'").into()),
+                _ => {
+                    return Err(format!(
+                        "unknown file permission '{name}'; {}",
+                        shiki_syntax::suggest::unknown_value(name, &["read", "create", "modify"])
+                    )
+                    .into());
+                }
             };
             if std::mem::replace(&mut allowed[slot], true) {
                 return Err(format!("duplicate file permission '{name}'").into());
