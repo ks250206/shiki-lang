@@ -336,6 +336,58 @@ fn main() effects { Console } { println(run()) }
 
 #[test]
 #[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_gp_and_linalg_factor_reuse_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.gp
+import std.linalg
+
+fn forrester(x: Array[F64]) -> F64 {
+  let t = 6.0 * x[0] - 2.0
+  t * t * (12.0 * x[0] - 4.0).sin()
+}
+
+fn run() -> Result[String, String] {
+  let a = linalg.from_rows([[4.0, 2.0, 0.6], [2.0, 5.0, 1.0], [0.6, 1.0, 3.0]])?
+  let l = linalg.cholesky(a)?
+  let x = linalg.cholesky_solve(l, [1.0, 2.0, 3.0])?
+  let y = linalg.solve_upper(l.transpose()?, linalg.solve_lower(l, [1.0, 2.0, 3.0])?)?
+  assert (x[2] - y[2]).abs() < 1e-12
+  assert l.row(1).unwrap_or([]).len() == 3 && l.col(0) == Some([l.get(0, 0).unwrap_or(0.0), l.get(1, 0).unwrap_or(0.0), l.get(2, 0).unwrap_or(0.0)])
+  let xs = [[0.0], [0.2], [0.4], [0.6], [0.8], [1.0]]
+  let mut ys: Array[F64] = []
+  for p in xs { ys = ys.push(forrester(p)) }
+  let m = gp.fit_tuned(xs, ys, gp.matern52(0.2, 10.0)?, 0.0)?
+  let (mean, variance) = gp.predict(m, [0.4])?
+  assert (mean - ys[2]).abs() < 1e-6 && variance < 1e-6
+  let ei = gp.expected_improvement(0.0, 1.0, 0.0, 0.0)?
+  let r = gp.minimize(forrester, [(0.0, 1.0)], gp.bayes_options(5, 12, gp.ExpectedImprovement, 4)?)?
+  Ok(ei.to_fixed(6).unwrap_or("?") + " " + r.best_y.to_fixed(3).unwrap_or("?") + " " + r.best_x[0].to_fixed(3).unwrap_or("?") + " " + m.log_marginal_likelihood().to_fixed(6).unwrap_or("?"))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(0.398942 -6.021 0.757 -19.767971)\n");
+    }
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_adr0067_conformance_agrees() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -660,4 +712,243 @@ fn main() effects { Console } { println(run()) }
         first.unwrap(),
         b"Ok(56,68,80,92,106, 0000a626,662666a6,266666a6,666666a6,333333bf, 500)\n".to_vec()
     );
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_ode_trajectories_events_and_symplectic_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.numeric as num
+import std.plot as plot
+
+fn run() -> Result[String, String] {
+  let drag = fn(t: F64, s: Array[F64]) {
+    let speed = (s[2] * s[2] + s[3] * s[3]).sqrt()
+    [s[2], s[3], -0.02 * speed * s[2], -9.81 - 0.02 * speed * s[3]]
+  }
+  let ground = num.OdeEventSpec { eval: fn(t: F64, s: Array[F64]) { s[1] }, direction: num.Falling, terminal: true }
+  let apex = num.OdeEventSpec { eval: fn(t: F64, s: Array[F64]) { s[3] }, direction: num.Any, terminal: false }
+  let opts = num.OdeOptions { atol: 1.0e-12, rtol: 1.0e-12 }
+  let v = 30.0 / 2.0.sqrt()
+  let sol = num.rk45_solve(drag, 0.0, 100.0, [0.0, 0.0, v, v], [ground, apex], opts)?
+  let times = (0..<9).map(fn(i: Int) { 0.5 * i.to_f64() }).collect()
+  let path = num.rk45_path(drag, times, [0.0, 0.0, v, v], [ground], opts)?
+  let (t, x) = path.series(0)?
+  let svg = plot.svg("flight", [plot.auto_panel("t", "x", [plot.line("x", ("s", t), ("m", x))], false, false)?])?
+  let orbit = num.leapfrog(fn(t: F64, q: Array[F64]) { [-q[0].sin()] }, 0.0, 100.0, [2.0], [0.0], 1000, 500)?
+  let kick = num.verlet(fn(t: F64, q: Array[F64]) { [-q[0].sin()] }, 0.0, 100.0, [2.0], [0.0], 1000, 1000)?
+  Ok(format("{} {:.9f} {:.9f} {:.6f} {} {} {} {:.9f} {:.9f}",
+    sol.terminated, sol.events[0].t, sol.events[1].t, sol.events[1].y[0],
+    path.t.len(), path.terminated, svg.starts_with("<svg"),
+    orbit.q[2][0], kick.v[1][0]))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut first: Option<Vec<u8>> = None;
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with("Ok(true 1.538497533 3.365159786 41.553487 8 true true "),
+            "{target}: {text}"
+        );
+        match &first {
+            Some(expected) => assert_eq!(&output.stdout, expected, "{target}"),
+            None => first = Some(output.stdout),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_vector_search_chunking_and_bm25_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.vector
+
+fn ids(hits: Array[vector.SearchHit]) -> String {
+  hits.iter().map(fn(h: vector.SearchHit) { h.id + "=" + h.score.to_fixed(6).unwrap_or("?") }).collect().join(",")
+}
+
+fn run() -> Result[String, String] {
+  let mut ids_in: Array[String] = []
+  let mut rows: Array[Array[F64]] = []
+  for i in 0..<60 {
+    let t = i.to_f64()
+    ids_in = ids_in.push("p" + i.to_string())
+    rows = rows.push([(t * 0.37).sin(), (t * 0.11).cos(), (t * 0.05) - 1.0, 0.25])
+  }
+  let exact = vector.index(4, vector.Cosine)?.add_batch(ids_in, rows)?
+  let config = vector.HnswConfig { m: 4, ef_construction: 16, ef_search: 16, seed: 2026 }
+  let approx = vector.hnsw(4, vector.Cosine, config)?.add_batch(ids_in, rows)?.remove("p3")?
+  let restored = vector.hnsw_from_json(approx.to_json()?)?
+  assert restored.to_json()? == approx.to_json()?
+  assert vector.from_json(exact.to_json()?)?.to_json()? == exact.to_json()?
+  let q = [0.3, 0.9, -0.5, 0.25]
+  let chunks = vector.texts(vector.chunk_sentences("吾輩は猫である。名前はまだ無い。どこで生れたか見当がつかぬ！Is it? Yes.", 18, 1)?)
+  let bm = vector.bm25(vector.bm25_options())?.add_batch(["a", "b", "c"], ["東京の天気は晴れ", "大阪の天気は雨", "quick brown fox"])?
+  let fused = vector.hybrid_search(exact.search(q, 5)?, approx.search(q, 5)?, 4)?
+  Ok([
+    vector.cosine([1.0, 2.0], [2.0, 1.0])?.to_fixed(12).unwrap_or("?"),
+    vector.l2([0.0, 0.0], [3.0, 4.0])?.to_string(),
+    ids(exact.search(q, 3)?),
+    ids(restored.search_ef(q, 3, 60)?),
+    chunks.join("|"),
+    bm.search("天気", 2)?.len().to_string(),
+    bm.search("東京", 2)?[0].id,
+    ids(fused),
+  ].join("\n"))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut outputs = vec![];
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push(String::from_utf8(output.stdout).unwrap());
+    }
+    assert_eq!(
+        outputs[0],
+        "Ok(0.800000000000\n5\n\
+p1=0.969202,p8=0.969000,p2=0.958246\n\
+p1=0.969202,p8=0.969000,p2=0.958246\n\
+吾輩は猫である。名前はまだ無い。|どこで生れたか見当がつかぬ！|Is it? Yes.\n\
+2\na\n\
+p1=0.032787,p8=0.032258,p2=0.031746,p7=0.031250)\n"
+    );
+    assert_eq!(outputs[1], outputs[0], "native");
+    assert_eq!(outputs[2], outputs[0], "wasm");
+}
+
+#[test]
+fn smtp_sending_reports_a_clear_error_outside_the_interpreter() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.email
+async fn main() effects { Console, Async, Network } {
+  let from = email.address("", "a@example.com").unwrap()
+  let m = email.message(from, [from], "hi").with_text("x")
+  println(await email.send(email.smtp_server("mail.test", "127.0.0.1:2525"), m))
+}"#,
+    )
+    .unwrap();
+    for args in [
+        &["run", "main.shiki", "--target", "native", "--format=json"][..],
+        &["run", "main.shiki", "--target", "wasm", "--format=json"],
+        &["build", "main.shiki", "--target", "js", "--format=json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-B001", "{args:?}: {diagnostic}");
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("Smtp.send"),
+            "{diagnostic}"
+        );
+    }
+    assert!(!dir.path().join("main.js").exists());
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_email_formatting_and_parsing_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.email
+import std.hash
+
+fn run() -> Result[String, String] {
+  assert email.is_valid_address("\"Doe, J.\" <j@example.com>")
+  assert !email.is_valid_address("a@b.com\r\nBcc: c@d.com")
+  let from = email.address("山田 太郎", "taro@example.jp")?
+  let to = email.validate_address("Bob <bob@example.com>")?
+  let file = email.attachment("報告書.csv", "text/csv; charset=utf-8", Bytes.utf8("a,b\n1,2\n")?)?
+  let m = email.message(from, [to], "【重要】日本語の件名 🎉").with_text("こんにちは\n.dot\n").with_html("<p>Hi</p>").with_attachment(file).with_date(email.format_date(1797132105, 540)?).with_message_id("<p1@example.jp>")
+  let raw = email.format_message(m)?
+  let p = email.parse_message(raw)?
+  assert p.subject == Some("【重要】日本語の件名 🎉")
+  assert p.text == Some("こんにちは\n.dot\n")
+  assert p.html == Some("<p>Hi</p>")
+  assert p.attachments[0].filename == Some("報告書.csv")
+  assert email.decode_header("=?iso-2022-jp?B?GyRCRnxLXDhsGyhC?= =?ISO-8859-1?Q?Andr=E9?=") == "日本語André"
+  assert email.decode_quoted_printable("caf=C3=A9=\r\n!")? == Bytes.utf8("café!")?
+  assert email.parse_message("Subject: x\r\nContent-Type: multipart/mixed\r\n\r\n").is_err()
+  // Bodies past the 64 KiB per-call Bytes limit of Wasm.
+  let mut sjis: Array[Int] = [177]
+  for i in 0..<12000 { sjis = sjis.concat([147, 250, 150, 123, 140, 234]) }
+  let big_sjis = "Subject: x\r\nContent-Type: text/plain; charset=Shift_JIS\r\nContent-Transfer-Encoding: base64\r\n\r\n" + email.base64_lines(sjis)?
+  assert email.parse_message(big_sjis)?.text == Some("ｱ" + "日本語".repeat(12000))
+  let mut latin: Array[Int] = []
+  for i in 0..<20000 { latin = latin.concat([67, 97, 102, 233]) }
+  assert email.decode_charset(latin, "iso-8859-1") == Some("Café".repeat(20000))
+  let html = "<p>" + "あ".repeat(25000) + "</p>"
+  let big = email.format_message(email.message(from, [to], "big").with_html(html))?
+  assert email.parse_message(big)?.html == Some(html)
+  Ok(p.from.unwrap().to_string() + " " + hash.sha256(Bytes.utf8(raw)?)? + " " + hash.sha256(Bytes.utf8(big.substring(0, 2000).unwrap_or(""))?)?)
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut outputs = vec![];
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.starts_with("Ok(山田 太郎 <taro@example.jp> "),
+            "{target}: {text}"
+        );
+        outputs.push(text);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], outputs[2]);
 }

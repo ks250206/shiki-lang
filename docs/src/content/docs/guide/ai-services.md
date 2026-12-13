@@ -54,7 +54,7 @@ Err(permission denied: Ai.stream)
 permission denied: Ai.tool
 ```
 
-`Ai.embed` は 1 件の文章を `Array[F64]` に変換します。この例ではベクトルの次元数を表示します。`Ai.rerank` は検索語と候補の配列を受け取り、関連度の高い順に「元の位置とスコア」の組を返します。例えば `Ok([(1, 0.9), (0, 0.1)])` なら、先頭が 0 なので 1 位の候補は `"umbrella"` です。
+`Ai.embed` は 1 件の文章を `Array[F64]` に変換します。この例ではベクトルの次元数を表示します。複数の文章をまとめて変換する場合は `Ai.embed_batch([...])` を使います。1〜256 件を 1 回の要求で送り、入力と同じ順の `Array[Array[F64]]` を返します。検索への使い方は [ベクトル検索と RAG](../rag/) を参照してください。`Ai.rerank` は検索語と候補の配列を受け取り、関連度の高い順に「元の位置とスコア」の組を返します。例えば `Ok([(1, 0.9), (0, 0.1)])` なら、先頭が 0 なので 1 位の候補は `"umbrella"` です。
 
 ## 使うサービスだけを許可する
 
@@ -91,6 +91,7 @@ shiki run examples/ai-services.shiki --policy examples/ai-services-policy.json
 | 操作 | HTTP POST の送信先 | 受け取る形式 |
 | --- | --- | --- |
 | `Ai.embed` | `/v1/embeddings` | `data[0].embedding` に 1〜8192 個の有限な数値 |
+| `Ai.embed_batch` | `/v1/embeddings` | 入力と同数の `data` に、`index` が重複しない同じ次元の `embedding` |
 | `Ai.rerank` | `/v1/rerank` | `results` の各要素に `index` と `relevance_score` |
 | `Ai.stream` | `/v1/chat/completions` | Server-Sent Events の `delta.content` |
 | `Ai.tool` | `/v1/chat/completions` | `message.tool_calls` に指定した関数の呼び出し候補 1 件 |

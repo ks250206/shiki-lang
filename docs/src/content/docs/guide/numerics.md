@@ -120,6 +120,97 @@ A 0.7158  B 9.186e-6  C 0.2842
 
 `rk45` も、試行した段の値が発散した場合は刻みを縮めて再試行します。刻みの上限や下限に達したときのエラーには、硬い問題の可能性を示す文言が付きます。
 
+## 軌道を記録してイベントで止める
+
+`rk45` は終点の状態だけを返します。途中の軌道が必要な場合は `rk45_solve(f, a, b, initial, events, opts)` を使います。受理したすべての刻みの時刻と状態を `OdeSolution` で返します。`rk45_path(f, times, initial, events, opts)` は、狭義単調な時刻の列の各点での状態を返します。最初の時刻が初期時刻です。各刻みの 4 次の連続出力（dense output）で補間するので、出力する時刻の数や位置は刻み幅に影響しません。どちらも時間を逆向きにも積分できます。
+
+イベントは `OdeEventSpec` で指定します。`eval` は g(t, y) を返す関数、`direction` は検出する符号変化の向き（`Any`、負から 0 以上への `Rising`、正から 0 以下への `Falling`）、`terminal` が `true` なら根で積分を止めます。受理した各刻みの両端で g の符号を比べ、変化があれば連続出力上で Brent 法により根を倍精度の限界まで求めます。向きは積分の進む向きで判定します。初期時刻で g = 0 の点はイベントに数えません。次の例では、空気抵抗を受けて地面（y = 0）から打ち上げた物体の最高点と着地点を求め、着地で止めます。
+
+```shiki
+import std.numeric as num
+import std.plot as plot
+
+// State [x, y, vx, vy] with quadratic air drag k |v| v (k = 0.02 1/m).
+fn flight(t: F64, s: Array[F64]) -> Array[F64] {
+  let speed = (s[2] * s[2] + s[3] * s[3]).sqrt()
+  [s[2], s[3], -0.02 * speed * s[2], -9.81 - 0.02 * speed * s[3]]
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let ground = num.OdeEventSpec { eval: fn(t: F64, s: Array[F64]) { s[1] }, direction: num.Falling, terminal: true }
+  let top = num.OdeEventSpec { eval: fn(t: F64, s: Array[F64]) { s[3] }, direction: num.Any, terminal: false }
+  let v = 30.0 / 2.0.sqrt()
+  let opts = num.OdeOptions { atol: 1.0e-10, rtol: 1.0e-10 }
+  let sol = num.rk45_solve(flight, 0.0, 100.0, [0.0, 0.0, v, v], [ground, top], opts)?
+  for e in sol.events {
+    println(format("event {} at t = {:.4f} s: x = {:.3f} m, y = {:.3f} m", e.index, e.t, e.y[0], e.y[1]))
+  }
+  println(format("{} steps, terminated: {}", sol.steps, sol.terminated))
+  // Sample the same flight every 0.25 s for a plot.
+  let times = (0..<41).map(fn(i: Int) { 0.25 * i.to_f64() }).collect()
+  let path = num.rk45_path(flight, times, [0.0, 0.0, v, v], [ground], opts)?
+  let (t, height) = path.series(1)?
+  let panel = plot.auto_panel("t", "y", [plot.line("height", ("s", t), ("m", height))], false, false)?
+  println(format("{} points up to t = {:.4f} s", t.len(), t[t.len() - 1]))
+  println(plot.svg("flight", [panel])?.starts_with("<svg"))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+event 1 at t = 1.5385 s: x = 23.823 m, y = 14.079 m
+event 0 at t = 3.3652 s: x = 41.553 m, y = 0.000 m
+67 steps, terminated: true
+15 points up to t = 3.3652 s
+true
+```
+
+| フィールド | 意味 |
+| --- | --- |
+| `t`、`y` | 出力時刻と各時刻の状態。`t[0]` は初期時刻。終了イベントが起きると、その根を最後の点として追加する |
+| `events` | 時刻順の `OdeEvent`。`index` は `events` 引数での位置、`t` と `y` は根の時刻と状態 |
+| `steps`、`terminated` | 受理した刻みの数と、終了イベントで止まったかどうか |
+
+`sol.series(i)` は時刻と第 i 成分の組を返し、そのまま `plot.line` に渡せます。`sol.component(i)` は第 i 成分の列、`sol.event_times(k)` は k 番目のイベント関数の根の時刻です。1 つの刻みの中で g が 2 回符号を変えると検出できません。イベントの間隔が短い場合は許容誤差を厳しくしてください。刻みの選び方は `rk45` と異なり、最初の刻みを問題の尺度から推定し、各刻みで 0.2〜10 倍に調整します。保存する状態の値は合計 4,194,304 個まで、イベント関数は 64 個までです。
+
+## エネルギーを保つ長時間積分
+
+惑星の軌道や分子動力学のように、ハミルトン系を長時間積分すると、`rk4` や `rk45` ではエネルギーの誤差が時間とともに蓄積します。`verlet(accel, a, b, q0, v0, steps, every)` と `leapfrog(accel, a, b, q0, v0, steps, every)` はシンプレクティック積分法で、エネルギーの誤差が刻み幅の 2 乗程度で振動し、増え続けません。`accel(t, q)` は位置 q での加速度を返します。`verlet` は速度 Verlet 法（kick–drift–kick）で、1 刻みに加速度を 1 回評価します。`leapfrog` は drift–kick–drift 形式で、刻みの中点で加速度を評価します。いずれも 2 次精度で時間反転について対称です。
+
+```shiki
+import std.numeric as num
+
+fn energy(q: F64, v: F64) -> F64 { 0.5 * v * v - q.cos() }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  // Pendulum q'' = -sin q released at 2 rad. 10,000 steps of 0.1 s.
+  let pendulum = fn(t: F64, q: Array[F64]) { [-q[0].sin()] }
+  let sol = num.verlet(pendulum, 0.0, 1000.0, [2.0], [0.0], 10000, 1)?
+  let e0 = energy(2.0, 0.0)
+  let mut early = 0.0
+  let mut late = 0.0
+  for i in 0..<sol.t.len() {
+    let error = (energy(sol.q[i][0], sol.v[i][0]) - e0).abs()
+    if sol.t[i] <= 100.0 { early = early.max(error) }
+    if sol.t[i] >= 900.0 { late = late.max(error) }
+  }
+  println(format("Verlet: max |E - E0| = {:.2e} (0-100 s), {:.2e} (900-1000 s)", early, late))
+  // RK45 with a similar number of derivative evaluations drifts steadily.
+  let f = fn(t: F64, s: Array[F64]) { [s[1], -s[0].sin()] }
+  let rk = num.rk45_path(f, [0.0, 100.0, 1000.0], [2.0, 0.0], [], num.OdeOptions { atol: 1.0e-4, rtol: 1.0e-4 })?
+  let drift = rk.y.iter().map(fn(s: Array[F64]) { (energy(s[0], s[1]) - e0).abs() }).collect()
+  println(format("RK45:   |E - E0| = {:.2e} (100 s), {:.2e} (1000 s) in {} steps", drift[1], drift[2], rk.steps))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+Verlet: max |E - E0| = 2.71e-3 (0-100 s), 2.71e-3 (900-1000 s)
+RK45:   |E - E0| = 2.56e-3 (100 s), 1.69e-2 (1000 s) in 1324 steps
+```
+
+`steps` は等間隔の刻みの数（1〜16,777,216）、`every` は何刻みごとに状態を記録するかです。最後の状態は常に記録します。戻り値の `SymplecticSolution` は `t`、位置 `q`、速度 `v`、`steps` を持ちます。`position(i)` と `velocity(i)` は時刻との組、`phase(i)` は位相図用の位置と速度の組を返します。保存する値は合計 4,194,304 個までです。
+
 ## ピークを非線形最小二乗で当てはめる
 
 `curve_fit(model, x, y, initial)` は Levenberg–Marquardt 法で `y ≈ model(x, p)` となるパラメーター `p` を求めます。モデルは `fn(F64, Array[F64]) -> F64` です。各点のヤコビ行列は[自動微分](../autodiff/)で計算するので、微分できる演算（`exp`、`pow`、`atan2` など）を自由に使えます。XRD や XPS のピーク、減衰曲線、速度式の当てはめに向いています。

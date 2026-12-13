@@ -1,0 +1,1646 @@
+module std.vector
+
+// Vector search and retrieval building blocks for RAG, in portable Shiki.
+//
+// - Vector math with validated dimensions and finite components.
+// - `Index`: exact (brute-force) search over a dense row-major matrix.
+// - `HnswIndex`: approximate search on a deterministic, seeded HNSW graph.
+//   Both expose the same `add`, `add_batch`, `remove`, `len`, `search`,
+//   `to_json` methods and return `Array[SearchHit]`.
+// - Text chunking by characters, words, separators and sentences
+//   (Japanese/CJK aware), with overlap and character offsets.
+// - `Bm25Index`: Okapi BM25 with whitespace, CJK bigram or CJK unigram terms.
+// - Reciprocal Rank Fusion (`rrf`, `hybrid_search`) over any rankings.
+//
+// Every value is persistent: `add` and `remove` return a new index and leave
+// the original unchanged, so they copy the stored rows. Prefer `add_batch`
+// for bulk loading. Scores are always "higher is better": cosine similarity,
+// dot product, or the negated Euclidean distance for `L2`. Equal scores are
+// ordered by id, so results do not depend on insertion order.
+
+// --- Budgets -----------------------------------------------------------------
+
+fn max_dim() -> Int { 8192 }
+fn max_rows() -> Int { 65536 }
+fn max_values() -> Int { 4194304 }
+fn max_k() -> Int { 4096 }
+fn max_id_chars() -> Int { 256 }
+fn max_text_chars() -> Int { 1048576 }
+fn max_chunks() -> Int { 65536 }
+fn max_postings() -> Int { 4194304 }
+fn max_hnsw_level() -> Int { 16 }
+fn format_name() -> String { "shiki-vector" }
+fn format_version() -> Int { 1 }
+
+fn inf() -> F64 { 1.0 / 0.0 }
+
+// --- Vector math -------------------------------------------------------------
+
+fn check_vector(a: Array[F64]) -> Result[Unit, String] {
+  if a.is_empty() || a.len() > max_dim() {
+    return Err("expected a vector of 1..=8192 dimensions")
+  }
+  for x in a {
+    if !x.is_finite() {
+      return Err("non-finite vector component")
+    }
+  }
+  Ok(())
+}
+
+fn check_pair(a: Array[F64], b: Array[F64]) -> Result[Unit, String] {
+  check_vector(a)?
+  check_vector(b)?
+  if a.len() != b.len() {
+    return Err("dimension mismatch: " + a.len().to_string() + " vs " + b.len().to_string())
+  }
+  Ok(())
+}
+
+fn finite_result(x: F64) -> Result[F64, String] {
+  if x.is_finite() { Ok(x) } else { Err("vector arithmetic overflowed") }
+}
+
+fn raw_dot(a: Array[F64], b: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<a.len() { s += a[i] * b[i] }
+  s
+}
+
+fn max_abs(a: Array[F64]) -> F64 {
+  let mut m = 0.0
+  for x in a {
+    let y = x.abs()
+    if y > m { m = y }
+  }
+  m
+}
+
+// Scale by the largest magnitude first so that the squares cannot overflow.
+fn scaled_norm(a: Array[F64]) -> F64 {
+  let m = max_abs(a)
+  if m == 0.0 {
+    return 0.0
+  }
+  let mut s = 0.0
+  for x in a {
+    let y = x / m
+    s += y * y
+  }
+  m * s.sqrt()
+}
+
+pub fn dot(a: Array[F64], b: Array[F64]) -> Result[F64, String] {
+  check_pair(a, b)?
+  finite_result(raw_dot(a, b))
+}
+
+pub fn l2_squared(a: Array[F64], b: Array[F64]) -> Result[F64, String] {
+  check_pair(a, b)?
+  let mut s = 0.0
+  for i in 0..<a.len() {
+    let d = a[i] - b[i]
+    s += d * d
+  }
+  finite_result(s)
+}
+
+pub fn l2(a: Array[F64], b: Array[F64]) -> Result[F64, String] {
+  check_pair(a, b)?
+  let mut diff: Array[F64] = []
+  for i in 0..<a.len() { diff = diff.push(a[i] - b[i]) }
+  // `a - b` itself overflows only for differences beyond F64.MAX.
+  for d in diff {
+    if !d.is_finite() {
+      return Err("vector arithmetic overflowed")
+    }
+  }
+  finite_result(scaled_norm(diff))
+}
+
+pub fn norm(a: Array[F64]) -> Result[F64, String] {
+  check_vector(a)?
+  finite_result(scaled_norm(a))
+}
+
+fn unit(a: Array[F64]) -> Option[Array[F64]] {
+  let m = max_abs(a)
+  if m == 0.0 {
+    return None
+  }
+  let mut s = 0.0
+  for x in a {
+    let y = x / m
+    s += y * y
+  }
+  let n = s.sqrt()
+  let mut out: Array[F64] = []
+  for x in a { out = out.push((x / m) / n) }
+  Some(out)
+}
+
+// A zero vector has no direction: normalize returns Err for it.
+pub fn normalize(a: Array[F64]) -> Result[Array[F64], String] {
+  check_vector(a)?
+  unit(a).ok_or("cannot normalize a zero vector")
+}
+
+// Cosine similarity in [-1, 1]. A zero vector is orthogonal to every vector,
+// so its similarity is 0.0 rather than NaN.
+pub fn cosine(a: Array[F64], b: Array[F64]) -> Result[F64, String] {
+  check_pair(a, b)?
+  let ma = max_abs(a)
+  let mb = max_abs(b)
+  if ma == 0.0 || mb == 0.0 {
+    return Ok(0.0)
+  }
+  let mut d = 0.0
+  let mut na = 0.0
+  let mut nb = 0.0
+  for i in 0..<a.len() {
+    let x = a[i] / ma
+    let y = b[i] / mb
+    d += x * y
+    na += x * x
+    nb += y * y
+  }
+  Ok((d / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0))
+}
+
+// --- Shared index types -------------------------------------------------------
+
+pub enum Metric { Cosine, Dot, L2 }
+
+pub struct SearchHit {
+  pub id: String,
+  pub score: F64,
+}
+
+fn metric_name(m: Metric) -> String {
+  match m {
+    Cosine => "cosine",
+    Dot => "dot",
+    L2 => "l2",
+  }
+}
+
+fn metric_from(name: String) -> Result[Metric, String] {
+  if name == "cosine" {
+    return Ok(Cosine)
+  }
+  if name == "dot" {
+    return Ok(Dot)
+  }
+  if name == "l2" {
+    return Ok(L2)
+  }
+  Err("unknown metric")
+}
+
+fn is_cosine(m: Metric) -> Bool {
+  match m {
+    Cosine => true,
+    _ => false,
+  }
+}
+
+fn is_l2(m: Metric) -> Bool {
+  match m {
+    L2 => true,
+    _ => false,
+  }
+}
+
+fn check_dim(dim: Int) -> Result[Unit, String] {
+  if dim < 1 || dim > max_dim() {
+    return Err("dimension must be in 1..=8192")
+  }
+  Ok(())
+}
+
+fn check_id(id: String) -> Result[Unit, String] {
+  if id.is_empty() || id.len() > max_id_chars() {
+    return Err("id must have 1..=256 characters")
+  }
+  Ok(())
+}
+
+fn check_k(k: Int) -> Result[Unit, String] {
+  if k < 1 || k > max_k() {
+    return Err("k must be in 1..=4096")
+  }
+  Ok(())
+}
+
+// Validate a vector for an index and normalize it for cosine similarity.
+fn prepare(metric: Metric, dim: Int, v: Array[F64]) -> Result[Array[F64], String] {
+  check_vector(v)?
+  if v.len() != dim {
+    return Err("dimension mismatch: expected " + dim.to_string() + ", got " + v.len().to_string())
+  }
+  if is_cosine(metric) {
+    return unit(v).ok_or("a zero vector has no cosine direction")
+  }
+  Ok(v)
+}
+
+fn row_dot(vectors: Array[F64], dim: Int, row: Int, q: Array[F64]) -> F64 {
+  let base = row * dim
+  let mut s = 0.0
+  for d in 0..<dim { s += vectors[base + d] * q[d] }
+  s
+}
+
+// Euclidean distance between a[pa..pa + dim] and b[pb..pb + dim]. The
+// squares are summed directly; only when that overflows are the differences
+// rescaled by the largest one, as `l2` does. Infinity means the distance
+// itself (or a difference) exceeds F64.
+fn l2_between(a: Array[F64], pa: Int, b: Array[F64], pb: Int, dim: Int) -> F64 {
+  let mut s = 0.0
+  for d in 0..<dim {
+    let x = a[pa + d] - b[pb + d]
+    s += x * x
+  }
+  if s.is_finite() {
+    return s.sqrt()
+  }
+  let mut m = 0.0
+  for d in 0..<dim {
+    let x = (a[pa + d] - b[pb + d]).abs()
+    if x > m { m = x }
+  }
+  if !m.is_finite() {
+    return 1.0 / 0.0
+  }
+  let mut t = 0.0
+  for d in 0..<dim {
+    let y = (a[pa + d] - b[pb + d]) / m
+    t += y * y
+  }
+  m * t.sqrt()
+}
+
+// Higher is better for every metric.
+fn row_score(metric: Metric, vectors: Array[F64], dim: Int, row: Int, q: Array[F64]) -> F64 {
+  match metric {
+    Cosine => row_dot(vectors, dim, row, q).clamp(-1.0, 1.0),
+    Dot => row_dot(vectors, dim, row, q),
+    L2 => 0.0 - l2_between(vectors, row * dim, q, 0, dim),
+  }
+}
+
+fn row_of(vectors: Array[F64], dim: Int, row: Int) -> Array[F64] {
+  vectors.slice(row * dim, row * dim + dim).unwrap_or([])
+}
+
+fn ranks_before(s1: F64, id1: String, s2: F64, id2: String) -> Bool {
+  s1 > s2 || (s1 == s2 && id1 < id2)
+}
+
+// Keep the best `k` hits sorted by descending score, then ascending id.
+fn offer(hits: Array[SearchHit], k: Int, id: String, score: F64) -> Array[SearchHit] {
+  let n = hits.len()
+  if n == k && !ranks_before(score, id, hits[n - 1].score, hits[n - 1].id) {
+    return hits
+  }
+  let hit = SearchHit { id: id, score: score }
+  let mut out = hits
+  if n < k { out = out.push(hit) }
+  let mut pos = out.len() - 1
+  while pos > 0 && ranks_before(score, id, out[pos - 1].score, out[pos - 1].id) {
+    out[pos] = out[pos - 1]
+    pos -= 1
+  }
+  out[pos] = hit
+  out
+}
+
+fn check_budget(rows: Int, dim: Int) -> Result[Unit, String] {
+  if rows > max_rows() {
+    return Err("index exceeds 65536 vectors")
+  }
+  if rows * dim > max_values() {
+    return Err("index exceeds 4194304 stored values")
+  }
+  Ok(())
+}
+
+// --- Exact index ---------------------------------------------------------------
+
+pub struct Index {
+  pub dim: Int,
+  pub metric: Metric,
+  labels: Array[String],
+  vectors: Array[F64],
+  rows: Map[String, Int],
+}
+
+pub fn index(dim: Int, metric: Metric) -> Result[Index, String] {
+  check_dim(dim)?
+  Ok(Index { dim: dim, metric: metric, labels: [], vectors: [], rows: Map.new() })
+}
+
+fn exact_add_all(ix: Index, ids: Array[String], vectors: Array[Array[F64]]) -> Result[Index, String] {
+  if ids.len() != vectors.len() {
+    return Err("ids and vectors differ in length")
+  }
+  check_budget(ix.labels.len() + ids.len(), ix.dim)?
+  let mut rows = ix.rows
+  let mut prepared: Array[Array[F64]] = []
+  for i in 0..<ids.len() {
+    check_id(ids[i])?
+    if rows.contains_key(ids[i]) {
+      return Err("duplicate vector id: " + ids[i])
+    }
+    rows = rows.insert(ids[i], ix.labels.len() + i)
+    prepared = prepared.push(prepare(ix.metric, ix.dim, vectors[i])?)
+  }
+  let mut all_ids = ix.labels
+  let mut values = ix.vectors
+  for i in 0..<ids.len() {
+    all_ids = all_ids.push(ids[i])
+    for x in prepared[i] { values = values.push(x) }
+  }
+  Ok(Index { dim: ix.dim, metric: ix.metric, labels: all_ids, vectors: values, rows: rows })
+}
+
+fn exact_search(ix: Index, query: Array[F64], k: Int) -> Result[Array[SearchHit], String] {
+  check_k(k)?
+  let q = prepare(ix.metric, ix.dim, query)?
+  let mut hits: Array[SearchHit] = []
+  for r in 0..<ix.labels.len() {
+    let s = row_score(ix.metric, ix.vectors, ix.dim, r, q)
+    if !s.is_finite() {
+      return Err("non-finite similarity score")
+    }
+    hits = offer(hits, k, ix.labels[r], s)
+  }
+  Ok(hits)
+}
+
+impl Index {
+  pub fn len(self: Self) -> Int { self.labels.len() }
+  pub fn is_empty(self: Self) -> Bool { self.labels.is_empty() }
+  pub fn contains(self: Self, id: String) -> Bool { self.rows.contains_key(id) }
+
+  // Ids in storage order. Removal moves the last row into the freed slot.
+  pub fn ids(self: Self) -> Array[String] { self.labels }
+
+  // The stored vector; cosine indexes store the unit vector.
+  pub fn get(self: Self, id: String) -> Option[Array[F64]] {
+    self.rows.get(id).map(fn(r: Int) { row_of(self.vectors, self.dim, r) })
+  }
+
+  pub fn add(self: Self, id: String, vec: Array[F64]) -> Result[Self, String] {
+    exact_add_all(self, [id], [vec])
+  }
+
+  // All or nothing: a single invalid entry leaves the index unchanged.
+  pub fn add_batch(self: Self, ids: Array[String], vectors: Array[Array[F64]]) -> Result[Self, String] {
+    exact_add_all(self, ids, vectors)
+  }
+
+  pub fn remove(self: Self, id: String) -> Result[Self, String] {
+    let r = self.rows.get(id).ok_or("unknown vector id: " + id)?
+    let last = self.labels.len() - 1
+    let dim = self.dim
+    let mut ids = self.labels
+    let mut values = self.vectors
+    let mut rows = self.rows.remove(id)
+    if r != last {
+      ids[r] = ids[last]
+      for d in 0..<dim { values[r * dim + d] = values[last * dim + d] }
+      rows = rows.insert(ids[r], r)
+    }
+    Ok(Index {
+        dim: dim,
+        metric: self.metric,
+        labels: ids.slice(0, last).unwrap_or([]),
+        vectors: values.slice(0, last * dim).unwrap_or([]),
+        rows: rows,
+      })
+  }
+
+  // Exact top-k. Returns fewer than k hits only when the index is smaller.
+  pub fn search(self: Self, query: Array[F64], k: Int) -> Result[Array[SearchHit], String] {
+    exact_search(self, query, k)
+  }
+
+  pub fn to_json(self: Self) -> Result[String, String] {
+    Json.encode(FlatDoc {
+        format: format_name(),
+        version: format_version(),
+        kind: "flat",
+        metric: metric_name(self.metric),
+        dim: self.dim,
+        ids: self.labels,
+        vectors: self.vectors,
+      })
+  }
+}
+
+// --- HNSW ------------------------------------------------------------------------
+
+// `m` links per node (2*m on layer 0), candidate list sizes for building and
+// searching, and the Park–Miller seed that fixes every node level.
+pub struct HnswConfig {
+  pub m: Int,
+  pub ef_construction: Int,
+  pub ef_search: Int,
+  pub seed: Int,
+}
+
+pub fn hnsw_config(seed: Int) -> HnswConfig {
+  HnswConfig { m: 16, ef_construction: 64, ef_search: 64, seed: seed }
+}
+
+fn check_config(c: HnswConfig) -> Result[Unit, String] {
+  if c.m < 2 || c.m > 64 {
+    return Err("hnsw m must be in 2..=64")
+  }
+  if c.ef_construction < c.m || c.ef_construction > 1024 {
+    return Err("hnsw ef_construction must be in m..=1024")
+  }
+  if c.ef_search < 1 || c.ef_search > max_k() {
+    return Err("hnsw ef_search must be in 1..=4096")
+  }
+  Ok(())
+}
+
+fn pm_modulus() -> Int { 2147483647 }
+
+fn pm_seed(seed: Int) -> Int {
+  let s = seed % (pm_modulus() - 1)
+  (if s < 0 { s + pm_modulus() - 1 } else { s }) + 1
+}
+
+fn pm_next(state: Int) -> Int { (state * 48271) % pm_modulus() }
+
+// P(level >= l) = m^-l. Comparing against powers avoids `ln`, so levels are
+// bit-for-bit identical on every target.
+fn draw_level(state: Int, m: Int) -> Int {
+  let u = state.to_f64() / pm_modulus().to_f64()
+  let base = m.to_f64()
+  let mut level = 0
+  let mut p = 1.0 / base
+  while level < max_hnsw_level() && u < p {
+    level += 1
+    p = p / base
+  }
+  level
+}
+
+// The graph pieces that search needs, kept together while inserting.
+struct Graph {
+  l2: Bool,
+  dim: Int,
+  vectors: Array[F64],
+  levels: Array[Int],
+  base: Array[Int],
+  links: Array[Array[Int]],
+}
+
+pub struct HnswIndex {
+  pub dim: Int,
+  pub metric: Metric,
+  pub config: HnswConfig,
+  labels: Array[String],
+  vectors: Array[F64],
+  levels: Array[Int],
+  base: Array[Int],
+  links: Array[Array[Int]],
+  deleted: Array[Bool],
+  rows: Map[String, Int],
+  entry: Int,
+  top: Int,
+  state: Int,
+  live: Int,
+}
+
+pub fn hnsw(dim: Int, metric: Metric, config: HnswConfig) -> Result[HnswIndex, String] {
+  check_dim(dim)?
+  check_config(config)?
+  Ok(HnswIndex {
+      dim: dim,
+      metric: metric,
+      config: config,
+      labels: [],
+      vectors: [],
+      levels: [],
+      base: [],
+      links: [],
+      deleted: [],
+      rows: Map.new(),
+      entry: -1,
+      top: 0,
+      state: pm_seed(config.seed),
+      live: 0,
+    })
+}
+
+// Lower is closer: the Euclidean distance for L2 (not its square, so that
+// distances too large to square still order correctly), otherwise the
+// negated dot product. NaN (only from overflowing dot products) sorts last.
+fn dist_to(g: Graph, node: Int, q: Array[F64]) -> F64 {
+  let dim = g.dim
+  let vs = g.vectors
+  let p = node * dim
+  if g.l2 {
+    return l2_between(vs, p, q, 0, dim)
+  }
+  let mut s = 0.0
+  for d in 0..<dim { s -= vs[p + d] * q[d] }
+  if s != s { 1.0 / 0.0 } else { s }
+}
+
+fn dist_nodes(g: Graph, a: Int, b: Int) -> F64 {
+  let dim = g.dim
+  let vs = g.vectors
+  let pa = a * dim
+  let pb = b * dim
+  if g.l2 {
+    return l2_between(vs, pa, vs, pb, dim)
+  }
+  let mut s = 0.0
+  for d in 0..<dim { s -= vs[pa + d] * vs[pb + d] }
+  if s != s { 1.0 / 0.0 } else { s }
+}
+
+fn neighbors(g: Graph, node: Int, layer: Int) -> Array[Int] {
+  if layer > g.levels[node] {
+    return []
+  }
+  g.links[g.base[node] + layer]
+}
+
+// Best-first search on one layer. Returns up to `ef` (distance, node) pairs,
+// closest first.
+fn search_layer(g: Graph, q: Array[F64], entries: Array[Int], ef: Int, layer: Int) -> Array[(F64, Int)] {
+  let infinity = 1.0 / 0.0
+  let empty: Array[(F64, Int)] = []
+  let mut visited: Set[Int] = Set.new()
+  let mut candidates = empty.iter().to_min_heap_by_key(fn(x: (F64, Int)) { x.0 })
+  let mut found = empty.iter().to_max_heap_by_key(fn(x: (F64, Int)) { x.0 })
+  for e in entries {
+    if !visited.contains(e) {
+      visited = visited.insert(e)
+      let d = dist_to(g, e, q)
+      candidates = candidates.push((d, e))
+      found = found.push((d, e))
+    }
+  }
+  while found.len() > ef {
+    match found.pop() {
+      Some((_, rest)) => { found = rest },
+      None => (),
+    }
+  }
+  let mut far = match found.peek() {
+    Some(p) => p.0,
+    None => infinity,
+  }
+  while let Some((current, rest)) = candidates.pop() {
+    candidates = rest
+    if current.0 > far && found.len() >= ef { break }
+    for e in neighbors(g, current.1, layer) {
+      if !visited.contains(e) {
+        visited = visited.insert(e)
+        let d = dist_to(g, e, q)
+        if found.len() < ef || d < far {
+          candidates = candidates.push((d, e))
+          found = found.push((d, e))
+          if found.len() > ef {
+            match found.pop() {
+              Some((_, rest)) => { found = rest },
+              None => (),
+            }
+          }
+          far = match found.peek() {
+            Some(p) => p.0,
+            None => infinity,
+          }
+        }
+      }
+    }
+  }
+  // A max-heap iterates farthest first.
+  found.iter().collect().reverse()
+}
+
+// Malkov & Yashunin's heuristic (keeping pruned connections): prefer
+// candidates closer to the base than to any already selected neighbour.
+fn select_neighbors(g: Graph, sorted: Array[(F64, Int)], m: Int) -> Array[Int] {
+  let mut chosen: Array[Int] = []
+  let mut pruned: Array[Int] = []
+  for c in sorted {
+    if chosen.len() >= m { break }
+    let mut good = true
+    for r in chosen {
+      if dist_nodes(g, c.1, r) < c.0 {
+        good = false
+        break
+      }
+    }
+    if good { chosen = chosen.push(c.1) } else { pruned = pruned.push(c.1) }
+  }
+  for p in pruned {
+    if chosen.len() >= m { break }
+    chosen = chosen.push(p)
+  }
+  chosen
+}
+
+fn hnsw_insert(h: HnswIndex, id: String, v: Array[F64]) -> HnswIndex {
+  let node = h.labels.len()
+  let state = pm_next(h.state)
+  let level = draw_level(state, h.config.m)
+  let mut links = h.links
+  let mut base = h.base
+  base = base.push(links.len())
+  for _ in 0..=level { links = links.push([]) }
+  let levels = h.levels.push(level)
+  let mut vectors = h.vectors
+  for x in v { vectors = vectors.push(x) }
+  let ids = h.labels.push(id)
+  let deleted = h.deleted.push(false)
+  let rows = h.rows.insert(id, node)
+  if h.entry < 0 {
+    return HnswIndex {
+      dim: h.dim, metric: h.metric, config: h.config,
+      labels: ids, vectors: vectors, levels: levels, base: base, links: links,
+      deleted: deleted, rows: rows, entry: node, top: level, state: state, live: h.live + 1,
+    }
+  }
+  let mut g = Graph { l2: is_l2(h.metric), dim: h.dim, vectors: vectors, levels: levels, base: base, links: links }
+  let mut entries = [h.entry]
+  let mut layer = h.top
+  while layer > level {
+    let near = search_layer(g, v, entries, 1, layer)
+    if !near.is_empty() { entries = [near[0].1] }
+    layer -= 1
+  }
+  let mut l = if level < h.top { level } else { h.top }
+  while l >= 0 {
+    let found = search_layer(g, v, entries, h.config.ef_construction, l)
+    let chosen = select_neighbors(g, found, h.config.m)
+    let limit = if l == 0 { 2 * h.config.m } else { h.config.m }
+    links = g.links
+    links[base[node] + l] = chosen
+    for e in chosen {
+      let slot = base[e] + l
+      let mut list = links[slot].push(node)
+      if list.len() > limit {
+        // Overflowing lists keep their closest links: the full heuristic
+        // here would cost O(limit^2) distances per neighbour.
+        let mut scored: Array[(F64, Int)] = []
+        for x in list { scored = scored.push((dist_nodes(g, x, e), x)) }
+        list = scored.sort_by_key(fn(p: (F64, Int)) { p.0 }).slice(0, limit).unwrap_or([]).iter().map(fn(p: (F64, Int)) { p.1 }).collect()
+      }
+      links[slot] = list
+    }
+    g = Graph { l2: is_l2(h.metric), dim: h.dim, vectors: vectors, levels: levels, base: base, links: links }
+    entries = found.iter().map(fn(p: (F64, Int)) { p.1 }).collect()
+    l -= 1
+  }
+  let raise = level > h.top
+  HnswIndex {
+    dim: h.dim, metric: h.metric, config: h.config,
+    labels: ids, vectors: vectors, levels: levels, base: base, links: g.links,
+    deleted: deleted, rows: rows,
+    entry: if raise { node } else { h.entry },
+    top: if raise { level } else { h.top },
+    state: state, live: h.live + 1,
+  }
+}
+
+fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) -> Result[HnswIndex, String] {
+  if ids.len() != vectors.len() {
+    return Err("ids and vectors differ in length")
+  }
+  check_budget(h.labels.len() + ids.len(), h.dim)?
+  let mut seen = h.rows
+  let mut prepared: Array[Array[F64]] = []
+  for i in 0..<ids.len() {
+    check_id(ids[i])?
+    if seen.contains_key(ids[i]) {
+      return Err("duplicate vector id: " + ids[i])
+    }
+    seen = seen.insert(ids[i], i)
+    prepared = prepared.push(prepare(h.metric, h.dim, vectors[i])?)
+  }
+  let mut out = h
+  for i in 0..<ids.len() { out = hnsw_insert(out, ids[i], prepared[i]) }
+  Ok(out)
+}
+
+fn graph_of(h: HnswIndex) -> Graph {
+  Graph { l2: is_l2(h.metric), dim: h.dim, vectors: h.vectors, levels: h.levels, base: h.base, links: h.links }
+}
+
+fn hnsw_search(h: HnswIndex, query: Array[F64], k: Int, ef_min: Int) -> Result[Array[SearchHit], String] {
+  check_k(k)?
+  let q = prepare(h.metric, h.dim, query)?
+  if h.live == 0 {
+    return Ok([])
+  }
+  let want = if k < h.live { k } else { h.live }
+  let g = graph_of(h)
+  let total = h.labels.len()
+  let mut entries = [h.entry]
+  let mut layer = h.top
+  while layer > 0 {
+    let near = search_layer(g, q, entries, 1, layer)
+    if !near.is_empty() { entries = [near[0].1] }
+    layer -= 1
+  }
+  let mut ef = if ef_min > k { ef_min } else { k }
+  while true {
+    let found = search_layer(g, q, entries, ef, 0)
+    let mut hits: Array[SearchHit] = []
+    let mut count = 0
+    for p in found {
+      if !h.deleted[p.1] {
+        let s = row_score(h.metric, h.vectors, h.dim, p.1, q)
+        if !s.is_finite() {
+          return Err("non-finite similarity score")
+        }
+        hits = offer(hits, want, h.labels[p.1], s)
+        count += 1
+      }
+    }
+    if count >= want {
+      return Ok(hits)
+    }
+    if ef >= total { break }
+    ef = if ef * 2 < total { ef * 2 } else { total }
+  }
+  // Tombstones or a disconnected graph hid live nodes: fall back to exact.
+  let mut hits: Array[SearchHit] = []
+  for r in 0..<total {
+    if !h.deleted[r] {
+      let s = row_score(h.metric, h.vectors, h.dim, r, q)
+      if !s.is_finite() {
+        return Err("non-finite similarity score")
+      }
+      hits = offer(hits, want, h.labels[r], s)
+    }
+  }
+  Ok(hits)
+}
+
+impl HnswIndex {
+  pub fn len(self: Self) -> Int { self.live }
+  pub fn is_empty(self: Self) -> Bool { self.live == 0 }
+  pub fn contains(self: Self, id: String) -> Bool { self.rows.contains_key(id) }
+
+  // Graph nodes, including removed ones that still route searches.
+  pub fn node_count(self: Self) -> Int { self.labels.len() }
+
+  pub fn ids(self: Self) -> Array[String] {
+    let mut out: Array[String] = []
+    for i in 0..<self.labels.len() {
+      if !self.deleted[i] { out = out.push(self.labels[i]) }
+    }
+    out
+  }
+
+  pub fn get(self: Self, id: String) -> Option[Array[F64]] {
+    self.rows.get(id).map(fn(r: Int) { row_of(self.vectors, self.dim, r) })
+  }
+
+  pub fn add(self: Self, id: String, vec: Array[F64]) -> Result[Self, String] {
+    hnsw_add_all(self, [id], [vec])
+  }
+
+  pub fn add_batch(self: Self, ids: Array[String], vectors: Array[Array[F64]]) -> Result[Self, String] {
+    hnsw_add_all(self, ids, vectors)
+  }
+
+  // Removal leaves a tombstone that still routes searches. Call `compact`
+  // after many removals to rebuild the graph from the live vectors.
+  pub fn remove(self: Self, id: String) -> Result[Self, String] {
+    let r = self.rows.get(id).ok_or("unknown vector id: " + id)?
+    let mut deleted = self.deleted
+    deleted[r] = true
+    Ok(HnswIndex {
+        dim: self.dim, metric: self.metric, config: self.config,
+        labels: self.labels, vectors: self.vectors, levels: self.levels, base: self.base,
+        links: self.links, deleted: deleted, rows: self.rows.remove(id),
+        entry: self.entry, top: self.top, state: self.state, live: self.live - 1,
+      })
+  }
+
+  // Rebuild from the live vectors in insertion order with the original seed.
+  pub fn compact(self: Self) -> Result[Self, String] {
+    let mut ids: Array[String] = []
+    let mut vectors: Array[Array[F64]] = []
+    for i in 0..<self.labels.len() {
+      if !self.deleted[i] {
+        ids = ids.push(self.labels[i])
+        vectors = vectors.push(row_of(self.vectors, self.dim, i))
+      }
+    }
+    hnsw(self.dim, self.metric, self.config)?.add_batch(ids, vectors)
+  }
+
+  // Approximate top-k with `ef = max(config.ef_search, k)`.
+  pub fn search(self: Self, query: Array[F64], k: Int) -> Result[Array[SearchHit], String] {
+    hnsw_search(self, query, k, self.config.ef_search)
+  }
+
+  // A larger `ef` trades speed for recall.
+  pub fn search_ef(self: Self, query: Array[F64], k: Int, ef: Int) -> Result[Array[SearchHit], String] {
+    if ef < 1 || ef > max_k() {
+      return Err("ef must be in 1..=4096")
+    }
+    hnsw_search(self, query, k, ef)
+  }
+
+  pub fn to_json(self: Self) -> Result[String, String] {
+    Json.encode(HnswDoc {
+        format: format_name(),
+        version: format_version(),
+        kind: "hnsw",
+        metric: metric_name(self.metric),
+        dim: self.dim,
+        m: self.config.m,
+        ef_construction: self.config.ef_construction,
+        ef_search: self.config.ef_search,
+        seed: self.config.seed,
+        state: self.state,
+        entry: self.entry,
+        top: self.top,
+        ids: self.labels,
+        vectors: self.vectors,
+        levels: self.levels,
+        links: self.links,
+        deleted: self.deleted,
+      })
+  }
+}
+
+// --- Persistence -------------------------------------------------------------------
+//
+// Portable JSON with a format name and version. Decoding is strict: unknown
+// fields, wrong types, inconsistent lengths, out-of-range links, non-finite or
+// non-normalized vectors are rejected. The JSON codec bounds input and output
+// to 4 MiB, so malformed data cannot exhaust memory.
+
+struct FlatDoc {
+  format: String,
+  version: Int,
+  kind: String,
+  metric: String,
+  dim: Int,
+  ids: Array[String],
+  vectors: Array[F64],
+}
+
+struct HnswDoc {
+  format: String,
+  version: Int,
+  kind: String,
+  metric: String,
+  dim: Int,
+  m: Int,
+  ef_construction: Int,
+  ef_search: Int,
+  seed: Int,
+  state: Int,
+  entry: Int,
+  top: Int,
+  ids: Array[String],
+  vectors: Array[F64],
+  levels: Array[Int],
+  links: Array[Array[Int]],
+  deleted: Array[Bool],
+}
+
+fn check_header(format: String, version: Int, kind: String, expected: String) -> Result[Unit, String] {
+  if format != format_name() {
+    return Err("not a shiki-vector document")
+  }
+  if version != format_version() {
+    return Err("unsupported shiki-vector version")
+  }
+  if kind != expected {
+    return Err("expected a " + expected + " index, found " + kind)
+  }
+  Ok(())
+}
+
+fn check_rows(metric: Metric, dim: Int, count: Int, vectors: Array[F64]) -> Result[Unit, String] {
+  check_dim(dim)?
+  check_budget(count, dim)?
+  if vectors.len() != count * dim {
+    return Err("vector data does not match ids and dimension")
+  }
+  for x in vectors {
+    if !x.is_finite() {
+      return Err("non-finite vector component")
+    }
+  }
+  if is_cosine(metric) {
+    for r in 0..<count {
+      let n = row_dot(vectors, dim, r, row_of(vectors, dim, r))
+      // Written so that a NaN norm is rejected too.
+      if !((n - 1.0).abs() <= 0.000001) {
+        return Err("cosine index holds a non-unit vector")
+      }
+    }
+  }
+  Ok(())
+}
+
+pub fn from_json(text: String) -> Result[Index, String] {
+  let decoded: Result[FlatDoc, String] = Json.decode(text)
+  let doc = decoded?
+  check_header(doc.format, doc.version, doc.kind, "flat")?
+  let metric = metric_from(doc.metric)?
+  let n = doc.ids.len()
+  check_rows(metric, doc.dim, n, doc.vectors)?
+  let mut rows: Map[String, Int] = Map.new()
+  for i in 0..<n {
+    check_id(doc.ids[i])?
+    if rows.contains_key(doc.ids[i]) {
+      return Err("duplicate vector id: " + doc.ids[i])
+    }
+    rows = rows.insert(doc.ids[i], i)
+  }
+  Ok(Index { dim: doc.dim, metric: metric, labels: doc.ids, vectors: doc.vectors, rows: rows })
+}
+
+pub fn hnsw_from_json(text: String) -> Result[HnswIndex, String] {
+  let decoded: Result[HnswDoc, String] = Json.decode(text)
+  let doc = decoded?
+  check_header(doc.format, doc.version, doc.kind, "hnsw")?
+  let metric = metric_from(doc.metric)?
+  let config = HnswConfig { m: doc.m, ef_construction: doc.ef_construction, ef_search: doc.ef_search, seed: doc.seed }
+  check_config(config)?
+  let n = doc.ids.len()
+  check_rows(metric, doc.dim, n, doc.vectors)?
+  if doc.levels.len() != n || doc.deleted.len() != n {
+    return Err("node tables differ in length")
+  }
+  if doc.state < 1 || doc.state >= pm_modulus() {
+    return Err("invalid hnsw random state")
+  }
+  let mut base: Array[Int] = []
+  let mut total = 0
+  let mut top = 0
+  for lv in doc.levels {
+    if lv < 0 || lv > max_hnsw_level() {
+      return Err("hnsw level out of range")
+    }
+    base = base.push(total)
+    total += lv + 1
+    if lv > top { top = lv }
+  }
+  if doc.links.len() != total {
+    return Err("hnsw link table does not match levels")
+  }
+  if n == 0 {
+    if doc.entry != -1 || doc.top != 0 {
+      return Err("empty hnsw index has an entry point")
+    }
+  } else if doc.entry < 0 || doc.entry >= n || doc.top != top || doc.levels[doc.entry] != top {
+    return Err("invalid hnsw entry point")
+  }
+  for node in 0..<n {
+    for l in 0..=doc.levels[node] {
+      let list = doc.links[base[node] + l]
+      let limit = if l == 0 { 2 * doc.m } else { doc.m }
+      if list.len() > limit {
+        return Err("hnsw node has too many links")
+      }
+      let mut seen: Set[Int] = Set.new()
+      for e in list {
+        if e < 0 || e >= n || e == node || doc.levels[e] < l {
+          return Err("hnsw link out of range")
+        }
+        if seen.contains(e) {
+          return Err("hnsw node links to the same neighbour twice")
+        }
+        seen = seen.insert(e)
+      }
+    }
+  }
+  let mut rows: Map[String, Int] = Map.new()
+  let mut live = 0
+  for i in 0..<n {
+    check_id(doc.ids[i])?
+    if !doc.deleted[i] {
+      if rows.contains_key(doc.ids[i]) {
+        return Err("duplicate vector id: " + doc.ids[i])
+      }
+      rows = rows.insert(doc.ids[i], i)
+      live += 1
+    }
+  }
+  Ok(HnswIndex {
+      dim: doc.dim, metric: metric, config: config,
+      labels: doc.ids, vectors: doc.vectors, levels: doc.levels, base: base, links: doc.links,
+      deleted: doc.deleted, rows: rows, entry: doc.entry, top: doc.top, state: doc.state, live: live,
+    })
+}
+
+// --- Text chunking ----------------------------------------------------------------
+
+// `start` and `end` are character offsets into the original text, end
+// exclusive. Chunk text keeps the original spacing between pieces.
+pub struct Chunk {
+  pub text: String,
+  pub start: Int,
+  pub end: Int,
+}
+
+pub fn texts(chunks: Array[Chunk]) -> Array[String] {
+  chunks.iter().map(fn(c: Chunk) { c.text }).collect()
+}
+
+fn check_text(text: String) -> Result[Unit, String] {
+  if text.len() > max_text_chars() {
+    return Err("text exceeds 1048576 characters")
+  }
+  Ok(())
+}
+
+fn check_window(size: Int, overlap: Int) -> Result[Unit, String] {
+  if size < 1 || size > 65536 {
+    return Err("chunk size must be in 1..=65536")
+  }
+  if overlap < 0 || overlap >= size {
+    return Err("overlap must be in 0..size")
+  }
+  Ok(())
+}
+
+fn char_strings(text: String) -> Array[String] {
+  text.chars().map(fn(c: Char) { c.to_string() }).collect()
+}
+
+fn make_chunk(strs: Array[String], start: Int, end: Int) -> Chunk {
+  Chunk { text: strs.slice(start, end).unwrap_or([]).join(""), start: start, end: end }
+}
+
+fn is_space(c: Char) -> Bool {
+  c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\u{3000}' || c == '\u{000B}' ||
+  c == '\u{000C}' || c == '\u{00A0}'
+}
+
+// Fixed windows of `size` characters; consecutive chunks share `overlap`.
+pub fn chunk_chars(text: String, size: Int, overlap: Int) -> Result[Array[Chunk], String] {
+  check_text(text)?
+  check_window(size, overlap)?
+  let strs = char_strings(text)
+  let n = strs.len()
+  let step = size - overlap
+  if n > 0 && (n - 1) / step + 1 > max_chunks() {
+    return Err("text yields more than 65536 chunks")
+  }
+  let mut out: Array[Chunk] = []
+  let mut start = 0
+  while start < n {
+    let end = if start + size < n { start + size } else { n }
+    out = out.push(make_chunk(strs, start, end))
+    if end == n { break }
+    start += step
+  }
+  Ok(out)
+}
+
+// Pack consecutive spans while the chunk stays within `size` characters.
+// `overlap` spans of each chunk start the next one, and every chunk advances.
+fn pack(strs: Array[String], spans: Array[(Int, Int)], size: Int, overlap: Int) -> Result[Array[Chunk], String] {
+  let mut pieces: Array[(Int, Int)] = []
+  for s in spans {
+    let mut a = s.0
+    while s.1 - a > size {
+      pieces = pieces.push((a, a + size))
+      a += size
+    }
+    if s.1 > a { pieces = pieces.push((a, s.1)) }
+  }
+  let n = pieces.len()
+  let mut out: Array[Chunk] = []
+  let mut covered = 0
+  let mut i = 0
+  while i < n {
+    let start = pieces[i].0
+    let mut j = i + 1
+    while j < n && pieces[j].1 - start <= size { j += 1 }
+    if j <= covered {
+      // The overlap leaves no room for a new piece: start fresh instead of
+      // emitting a chunk that the previous one already contains.
+      i = covered
+    } else {
+      if out.len() >= max_chunks() {
+        return Err("text yields more than 65536 chunks")
+      }
+      out = out.push(make_chunk(strs, start, pieces[j - 1].1))
+      covered = j
+      if j >= n { break }
+      let back = j - overlap
+      i = if back > i { back } else { i + 1 }
+    }
+  }
+  Ok(out)
+}
+
+fn word_spans(text: String) -> Array[(Int, Int)] {
+  let cs = text.chars().collect()
+  let mut spans: Array[(Int, Int)] = []
+  let mut start = -1
+  for i in 0..<cs.len() {
+    if is_space(cs[i]) {
+      if start >= 0 {
+        spans = spans.push((start, i))
+        start = -1
+      }
+    } else if start < 0 {
+      start = i
+    }
+  }
+  if start >= 0 { spans = spans.push((start, cs.len())) }
+  spans
+}
+
+// Windows of `size` whitespace-separated words; `overlap` words are shared.
+pub fn chunk_words(text: String, size: Int, overlap: Int) -> Result[Array[Chunk], String] {
+  check_text(text)?
+  check_window(size, overlap)?
+  let strs = char_strings(text)
+  let spans = word_spans(text)
+  let n = spans.len()
+  let step = size - overlap
+  if n > 0 && (n - 1) / step + 1 > max_chunks() {
+    return Err("text yields more than 65536 chunks")
+  }
+  let mut out: Array[Chunk] = []
+  let mut i = 0
+  while i < n {
+    let j = if i + size < n { i + size } else { n }
+    out = out.push(make_chunk(strs, spans[i].0, spans[j - 1].1))
+    if j == n { break }
+    i += step
+  }
+  Ok(out)
+}
+
+fn trimmed(cs: Array[Char], start: Int, end: Int) -> Option[(Int, Int)] {
+  let mut a = start
+  let mut b = end
+  while a < b && is_space(cs[a]) { a += 1 }
+  while b > a && is_space(cs[b - 1]) { b -= 1 }
+  if a < b { Some((a, b)) } else { None }
+}
+
+// Split on `separator` and pack pieces into chunks of at most `size`
+// characters. `overlap` counts pieces; longer pieces are split by characters.
+pub fn chunk_separator(text: String, separator: String, size: Int, overlap: Int) -> Result[Array[Chunk], String] {
+  check_text(text)?
+  check_window(size, overlap)?
+  if separator.is_empty() {
+    return Err("separator must not be empty")
+  }
+  let strs = char_strings(text)
+  let cs = text.chars().collect()
+  let sep = separator.chars().collect()
+  let n = cs.len()
+  let w = sep.len()
+  let mut spans: Array[(Int, Int)] = []
+  let mut start = 0
+  let mut i = 0
+  while i + w <= n {
+    let mut hit = true
+    for k in 0..<w {
+      if cs[i + k] != sep[k] {
+        hit = false
+        break
+      }
+    }
+    if hit {
+      match trimmed(cs, start, i) {
+        Some(s) => { spans = spans.push(s) },
+        None => (),
+      }
+      i += w
+      start = i
+    } else {
+      i += 1
+    }
+  }
+  match trimmed(cs, start, n) {
+    Some(s) => { spans = spans.push(s) },
+    None => (),
+  }
+  pack(strs, spans, size, overlap)
+}
+
+fn is_terminal(c: Char) -> Bool {
+  c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '．' || c == '\n'
+}
+
+fn is_opener(c: Char) -> Bool {
+  c == '「' || c == '『' || c == '（' || c == '(' || c == '【' || c == '〔' || c == '['
+}
+
+fn is_closer(c: Char) -> Bool {
+  c == '」' || c == '』' || c == '）' || c == ')' || c == '"' || c == '\'' || c == '”' ||
+  c == '’' || c == '】' || c == '〕' || c == ']'
+}
+
+fn sentence_spans(cs: Array[Char]) -> Array[(Int, Int)] {
+  let n = cs.len()
+  let mut spans: Array[(Int, Int)] = []
+  let mut start = 0
+  let mut depth = 0
+  let mut i = 0
+  while i < n {
+    let c = cs[i]
+    if is_opener(c) { depth += 1 }
+    if is_closer(c) && c != '"' && c != '\'' && depth > 0 { depth -= 1 }
+    if c == '\n' { depth = 0 }
+    // A period ends a sentence only before space, a closer or the end, so
+    // "3.14" and "example.com" stay whole. Terminators inside 「」 or ()
+    // belong to the quoted text, but a newline always ends a sentence.
+    let period = c == '.' && (i + 1 >= n || is_space(cs[i + 1]) || is_closer(cs[i + 1]))
+    let ends = c == '\n' || (depth == 0 && (is_terminal(c) || period))
+    if ends {
+      let mut j = i + 1
+      if c != '\n' {
+        while j < n && (is_terminal(cs[j]) && cs[j] != '\n' || cs[j] == '.' || is_closer(cs[j])) {
+          if is_closer(cs[j]) && depth > 0 { depth -= 1 }
+          j += 1
+        }
+      }
+      match trimmed(cs, start, j) {
+        Some(s) => { spans = spans.push(s) },
+        None => (),
+      }
+      start = j
+      i = j
+    } else {
+      i += 1
+    }
+  }
+  match trimmed(cs, start, n) {
+    Some(s) => { spans = spans.push(s) },
+    None => (),
+  }
+  spans
+}
+
+// Sentences end at 。！？!?． and newlines, and at "." before whitespace.
+// Closing quotes and brackets stay with their sentence.
+pub fn sentences(text: String) -> Result[Array[Chunk], String] {
+  check_text(text)?
+  let strs = char_strings(text)
+  let spans = sentence_spans(text.chars().collect())
+  if spans.len() > max_chunks() {
+    return Err("text yields more than 65536 chunks")
+  }
+  Ok(spans.iter().map(fn(s: (Int, Int)) { make_chunk(strs, s.0, s.1) }).collect())
+}
+
+// Pack whole sentences into chunks of at most `size` characters. `overlap`
+// sentences are repeated at the start of the next chunk.
+pub fn chunk_sentences(text: String, size: Int, overlap: Int) -> Result[Array[Chunk], String] {
+  check_text(text)?
+  check_window(size, overlap)?
+  let strs = char_strings(text)
+  pack(strs, sentence_spans(text.chars().collect()), size, overlap)
+}
+
+// --- Tokenization ---------------------------------------------------------------------
+
+// `Whitespace` splits on whitespace and strips surrounding punctuation.
+// `Bigram` and `Unigram` lowercase Latin/number runs as words. `Bigram`
+// turns runs of kana, kanji and hangul into each character and each
+// overlapping pair, so one-character queries still match; `Unigram` keeps
+// only the characters.
+pub enum Analyzer { Whitespace, Bigram, Unigram }
+
+fn is_cjk(c: Char) -> Bool {
+  (c >= '\u{3040}' && c <= '\u{30FF}' && c != '\u{30FB}') ||
+  (c >= '\u{3400}' && c <= '\u{4DBF}') ||
+  (c >= '\u{4E00}' && c <= '\u{9FFF}') ||
+  (c >= '\u{F900}' && c <= '\u{FAFF}') ||
+  (c >= '\u{AC00}' && c <= '\u{D7AF}') ||
+  (c >= '\u{1100}' && c <= '\u{11FF}') ||
+  (c >= '\u{FF66}' && c <= '\u{FF9F}') ||
+  (c >= '\u{20000}' && c <= '\u{3FFFF}')
+}
+
+fn is_separator(c: Char) -> Bool {
+  c <= ' ' ||
+  (c >= '!' && c <= '/') ||
+  (c >= ':' && c <= '@') ||
+  (c >= '[' && c <= '`') ||
+  (c >= '{' && c <= '\u{BF}') ||
+  (c >= '\u{2000}' && c <= '\u{206F}') ||
+  (c >= '\u{3000}' && c <= '\u{303F}') ||
+  c == '\u{30FB}' ||
+  (c >= '\u{FF01}' && c <= '\u{FF0F}') ||
+  (c >= '\u{FF1A}' && c <= '\u{FF20}') ||
+  (c >= '\u{FF3B}' && c <= '\u{FF40}') ||
+  (c >= '\u{FF5B}' && c <= '\u{FF65}')
+}
+
+fn emit_cjk(out: Array[String], run: Array[String], bigram: Bool) -> Array[String] {
+  let mut acc = out
+  for i in 0..<run.len() {
+    acc = acc.push(run[i])
+    if bigram && i + 1 < run.len() { acc = acc.push(run[i] + run[i + 1]) }
+  }
+  acc
+}
+
+pub fn tokenize(text: String, analyzer: Analyzer) -> Array[String] {
+  let lower = text.to_lower()
+  let bigram = match analyzer {
+    Whitespace => {
+      let mut out: Array[String] = []
+      for w in lower.split_whitespace() {
+        let cs = w.chars().collect()
+        let mut a = 0
+        let mut b = cs.len()
+        while a < b && is_separator(cs[a]) { a += 1 }
+        while b > a && is_separator(cs[b - 1]) { b -= 1 }
+        if a < b { out = out.push(cs.slice(a, b).unwrap_or([]).iter().map(fn(c: Char) { c.to_string() }).collect().join("")) }
+      }
+      return out
+    },
+    Bigram => true,
+    Unigram => false,
+  }
+  let mut out: Array[String] = []
+  let mut word: Array[String] = []
+  let mut run: Array[String] = []
+  for c in lower.chars() {
+    if is_cjk(c) {
+      if !word.is_empty() {
+        out = out.push(word.join(""))
+        word = []
+      }
+      run = run.push(c.to_string())
+    } else {
+      if !run.is_empty() {
+        out = emit_cjk(out, run, bigram)
+        run = []
+      }
+      if is_separator(c) {
+        if !word.is_empty() {
+          out = out.push(word.join(""))
+          word = []
+        }
+      } else {
+        word = word.push(c.to_string())
+      }
+    }
+  }
+  if !word.is_empty() { out = out.push(word.join("")) }
+  if !run.is_empty() { out = emit_cjk(out, run, bigram) }
+  out
+}
+
+// --- BM25 ---------------------------------------------------------------------------------
+
+pub struct Bm25Options {
+  pub k1: F64,
+  pub b: F64,
+  pub analyzer: Analyzer,
+}
+
+pub fn bm25_options() -> Bm25Options {
+  Bm25Options { k1: 1.5, b: 0.75, analyzer: Bigram }
+}
+
+pub struct Bm25Index {
+  pub options: Bm25Options,
+  labels: Array[String],
+  lengths: Array[Int],
+  terms: Array[Array[String]],
+  live: Array[Bool],
+  rows: Map[String, Int],
+  // term -> flattened (slot, term frequency) pairs
+  postings: Map[String, Array[Int]],
+  total_length: Int,
+  total_postings: Int,
+  count: Int,
+}
+
+pub fn bm25(options: Bm25Options) -> Result[Bm25Index, String] {
+  if !options.k1.is_finite() || options.k1 < 0.0 || options.k1 > 100.0 {
+    return Err("bm25 k1 must be in 0..=100")
+  }
+  if !options.b.is_finite() || options.b < 0.0 || options.b > 1.0 {
+    return Err("bm25 b must be in 0..=1")
+  }
+  Ok(Bm25Index {
+      options: options,
+      labels: [],
+      lengths: [],
+      terms: [],
+      live: [],
+      rows: Map.new(),
+      postings: Map.new(),
+      total_length: 0,
+      total_postings: 0,
+      count: 0,
+    })
+}
+
+fn bm25_add_all(ix: Bm25Index, ids: Array[String], texts: Array[String]) -> Result[Bm25Index, String] {
+  if ids.len() != texts.len() {
+    return Err("ids and texts differ in length")
+  }
+  if ix.labels.len() + ids.len() > max_rows() {
+    return Err("index exceeds 65536 documents")
+  }
+  let mut seen = ix.rows
+  for i in 0..<ids.len() {
+    check_id(ids[i])?
+    check_text(texts[i])?
+    if seen.contains_key(ids[i]) {
+      return Err("duplicate document id: " + ids[i])
+    }
+    seen = seen.insert(ids[i], i)
+  }
+  let mut all_ids = ix.labels
+  let mut lengths = ix.lengths
+  let mut terms = ix.terms
+  let mut live = ix.live
+  let mut rows = ix.rows
+  let mut postings = ix.postings
+  let mut total_length = ix.total_length
+  let mut total_postings = ix.total_postings
+  for i in 0..<ids.len() {
+    let slot = all_ids.len()
+    let tokens = tokenize(texts[i], ix.options.analyzer)
+    let mut tf: Map[String, Int] = Map.new()
+    for t in tokens { tf = tf.insert(t, tf.get(t).unwrap_or(0) + 1) }
+    total_postings += tf.len()
+    if total_postings > max_postings() {
+      return Err("index exceeds 4194304 postings")
+    }
+    let mut unique: Array[String] = []
+    for (t, f) in tf.entries() {
+      unique = unique.push(t)
+      postings = postings.insert(t, postings.get(t).unwrap_or([]).push(slot).push(f))
+    }
+    all_ids = all_ids.push(ids[i])
+    lengths = lengths.push(tokens.len())
+    terms = terms.push(unique)
+    live = live.push(true)
+    rows = rows.insert(ids[i], slot)
+    total_length += tokens.len()
+  }
+  Ok(Bm25Index {
+      options: ix.options,
+      labels: all_ids,
+      lengths: lengths,
+      terms: terms,
+      live: live,
+      rows: rows,
+      postings: postings,
+      total_length: total_length,
+      total_postings: total_postings,
+      count: ix.count + ids.len(),
+    })
+}
+
+fn bm25_search(ix: Bm25Index, query: String, k: Int) -> Result[Array[SearchHit], String] {
+  check_k(k)?
+  if query.len() > 65536 {
+    return Err("query exceeds 65536 characters")
+  }
+  if ix.count == 0 || ix.total_length == 0 {
+    return Ok([])
+  }
+  let n = ix.count.to_f64()
+  let avgdl = ix.total_length.to_f64() / n
+  let k1 = ix.options.k1
+  let b = ix.options.b
+  let mut seen: Set[String] = Set.new()
+  let mut scores: Map[Int, F64] = Map.new()
+  for t in tokenize(query, ix.options.analyzer) {
+    if !seen.contains(t) {
+      seen = seen.insert(t)
+      match ix.postings.get(t) {
+        Some(list) => {
+          let df = (list.len() / 2).to_f64()
+          let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+          let mut p = 0
+          while p < list.len() {
+            let slot = list[p]
+            let f = list[p + 1].to_f64()
+            let dl = ix.lengths[slot].to_f64()
+            let s = idf * f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * dl / avgdl))
+            scores = scores.insert(slot, scores.get(slot).unwrap_or(0.0) + s)
+            p += 2
+          }
+        },
+        None => (),
+      }
+    }
+  }
+  let mut hits: Array[SearchHit] = []
+  for (slot, s) in scores.entries() {
+    hits = offer(hits, k, ix.labels[slot], s)
+  }
+  Ok(hits)
+}
+
+impl Bm25Index {
+  pub fn len(self: Self) -> Int { self.count }
+  pub fn is_empty(self: Self) -> Bool { self.count == 0 }
+  pub fn contains(self: Self, id: String) -> Bool { self.rows.contains_key(id) }
+
+  pub fn add(self: Self, id: String, text: String) -> Result[Self, String] {
+    bm25_add_all(self, [id], [text])
+  }
+
+  // All or nothing, like `Index.add_batch`.
+  pub fn add_batch(self: Self, ids: Array[String], texts: Array[String]) -> Result[Self, String] {
+    bm25_add_all(self, ids, texts)
+  }
+
+  pub fn remove(self: Self, id: String) -> Result[Self, String] {
+    let slot = self.rows.get(id).ok_or("unknown document id: " + id)?
+    let mut postings = self.postings
+    for t in self.terms[slot] {
+      let list = postings.get(t).unwrap_or([])
+      let mut kept: Array[Int] = []
+      let mut p = 0
+      while p < list.len() {
+        if list[p] != slot { kept = kept.push(list[p]).push(list[p + 1]) }
+        p += 2
+      }
+      postings = if kept.is_empty() { postings.remove(t) } else { postings.insert(t, kept) }
+    }
+    let mut terms = self.terms
+    let mut live = self.live
+    let removed = terms[slot].len()
+    terms[slot] = []
+    live[slot] = false
+    Ok(Bm25Index {
+        options: self.options,
+        labels: self.labels,
+        lengths: self.lengths,
+        terms: terms,
+        live: live,
+        rows: self.rows.remove(id),
+        postings: postings,
+        total_length: self.total_length - self.lengths[slot],
+        total_postings: self.total_postings - removed,
+        count: self.count - 1,
+      })
+  }
+
+  // Okapi BM25 with idf = ln(1 + (N - df + 0.5) / (df + 0.5)). Only
+  // documents sharing at least one term with the query are returned.
+  pub fn search(self: Self, query: String, k: Int) -> Result[Array[SearchHit], String] {
+    bm25_search(self, query, k)
+  }
+}
+
+// --- Rank fusion ------------------------------------------------------------------------------
+
+// Reciprocal Rank Fusion: each ranking adds 1 / (constant + rank) to an id,
+// with ranks starting at 1. Only the first occurrence of an id in a ranking
+// counts. Scores ignore the original score scales, so vector similarities
+// and BM25 scores combine directly.
+pub fn rrf(rankings: Array[Array[SearchHit]], constant: Int, limit: Int) -> Result[Array[SearchHit], String] {
+  check_k(limit)?
+  if constant < 0 || constant > 1000000 {
+    return Err("rrf constant must be in 0..=1000000")
+  }
+  if rankings.len() > 64 {
+    return Err("rrf accepts at most 64 rankings")
+  }
+  let mut fused: Map[String, F64] = Map.new()
+  for ranking in rankings {
+    if ranking.len() > max_rows() {
+      return Err("ranking exceeds 65536 hits")
+    }
+    let mut seen: Set[String] = Set.new()
+    let mut rank = 0
+    for hit in ranking {
+      if !seen.contains(hit.id) {
+        seen = seen.insert(hit.id)
+        rank += 1
+        let add = 1.0 / (constant + rank).to_f64()
+        fused = fused.insert(hit.id, fused.get(hit.id).unwrap_or(0.0) + add)
+      }
+    }
+  }
+  let mut hits: Array[SearchHit] = []
+  for (id, s) in fused.entries() { hits = offer(hits, limit, id, s) }
+  Ok(hits)
+}
+
+// RRF with the customary constant 60 over a vector and a keyword ranking.
+pub fn hybrid_search(vector_hits: Array[SearchHit], keyword_hits: Array[SearchHit], limit: Int) -> Result[Array[SearchHit], String] {
+  rrf([vector_hits, keyword_hits], 60, limit)
+}

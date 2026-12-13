@@ -1,0 +1,757 @@
+module std.gp
+
+import std.linalg
+import std.random
+
+// Gaussian process regression, acquisition functions and bounded Bayesian
+// optimization in portable Shiki. Every function is deterministic: random
+// draws come from SplitMix64 streams derived from an explicit `seed`.
+
+// Stationary isotropic covariance families of the distance r = |a - b|.
+//   Rbf:      variance * exp(-r^2 / (2 l^2))
+//   Matern32: variance * (1 + s) * exp(-s),           s = sqrt(3) r / l
+//   Matern52: variance * (1 + s + s^2 / 3) * exp(-s), s = sqrt(5) r / l
+pub enum KernelKind {
+  Rbf,
+  Matern32,
+  Matern52,
+}
+
+pub struct Kernel {
+  pub kind: KernelKind,
+  pub length_scale: F64,
+  pub variance: F64,
+  invariant length_scale > 0.0 && length_scale.is_finite() && variance > 0.0 && variance.is_finite()
+}
+
+pub fn kernel(kind: KernelKind, length_scale: F64, variance: F64) -> Result[Kernel, String] {
+  if !(length_scale > 0.0) || !length_scale.is_finite() {
+    return Err("length_scale must be finite and > 0")
+  }
+  if !(variance > 0.0) || !variance.is_finite() {
+    return Err("variance must be finite and > 0")
+  }
+  Kernel.try_from(kind, length_scale, variance)
+}
+
+pub fn rbf(length_scale: F64, variance: F64) -> Result[Kernel, String] {
+  kernel(Rbf, length_scale, variance)
+}
+
+pub fn matern32(length_scale: F64, variance: F64) -> Result[Kernel, String] {
+  kernel(Matern32, length_scale, variance)
+}
+
+pub fn matern52(length_scale: F64, variance: F64) -> Result[Kernel, String] {
+  kernel(Matern52, length_scale, variance)
+}
+
+impl Kernel {
+  // Covariance k(a, b) between two finite points of the same dimension.
+  pub fn covariance(self: Self, a: Array[F64], b: Array[F64]) -> Result[F64, String] {
+    if a.is_empty() || a.len() != b.len() {
+      return Err("points must have the same nonzero dimension")
+    }
+    check_point(a)?
+    check_point(b)?
+    Ok(kernel_value(self, dist(a, b)))
+  }
+}
+
+// A fitted GP with constant prior mean (the sample mean of y). Fitting factors
+// K + noise * I = L * L^T once (O(N^3)) and stores alpha = (L L^T)^{-1} (y - mean),
+// so each prediction costs O(N^2) through one triangular solve.
+pub struct GpModel {
+  x: Array[Array[F64]],
+  y: Array[F64],
+  kern: Kernel,
+  noise_var: F64,
+  mean: F64,
+  l: linalg.Matrix,
+  weights: Array[F64],
+  lml: F64,
+}
+
+impl GpModel {
+  pub fn len(self: Self) -> Int { self.x.len() }
+  pub fn dim(self: Self) -> Int { self.x[0].len() }
+  pub fn train_x(self: Self) -> Array[Array[F64]] { self.x }
+  pub fn train_y(self: Self) -> Array[F64] { self.y }
+  pub fn kernel(self: Self) -> Kernel { self.kern }
+  // Diagonal term actually added to K: the requested noise plus any jitter.
+  pub fn noise(self: Self) -> F64 { self.noise_var }
+  pub fn prior_mean(self: Self) -> F64 { self.mean }
+  pub fn cholesky_factor(self: Self) -> linalg.Matrix { self.l }
+  pub fn alpha(self: Self) -> Array[F64] { self.weights }
+  pub fn log_marginal_likelihood(self: Self) -> F64 { self.lml }
+}
+
+// Fits a GP to N points x[i] (each of dimension D) with targets y[i].
+// Requires 1 <= N <= 256, D >= 1, finite inputs and a finite noise variance
+// >= 0. A jitter of 1e-10 * variance (at least 1e-300) is always added to the
+// diagonal and grown by 100x (up to 1e-2 * variance) until the Cholesky
+// factorization succeeds with finite weights and likelihood. Targets whose
+// deviations from their mean overflow are rejected.
+pub fn fit(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
+  check_data(x, y)?
+  check_noise(noise)?
+  fit_checked(x, y, kernel, noise)
+}
+
+// Posterior (mean, variance) of the latent function at x_star. The variance
+// excludes observation noise; add `model.noise()` for a new noisy observation.
+pub fn predict(model: GpModel, x_star: Array[F64]) -> Result[(F64, F64), String] {
+  if x_star.len() != model.x[0].len() { return Err("x_star dimension mismatch") }
+  check_point(x_star)?
+  predict_checked(model, x_star)
+}
+
+pub fn predict_many(model: GpModel, xs: Array[Array[F64]]) -> Result[Array[(F64, F64)], String] {
+  let mut out: Array[(F64, F64)] = []
+  for p in xs { out = out.push(predict(model, p)?) }
+  Ok(out)
+}
+
+// log p(y | X) = -1/2 (y - m)^T alpha - sum(ln L_ii) - N/2 ln(2 pi), with the
+// same constant mean and jitter rule as `fit`.
+pub fn log_marginal_likelihood(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> Result[F64, String] {
+  Ok(fit(x, y, kernel, noise)?.lml)
+}
+
+pub struct Hyperparameters {
+  pub kernel: Kernel,
+  pub noise: F64,
+  pub log_marginal_likelihood: F64,
+  pub evaluations: Int,
+  invariant noise >= 0.0 && evaluations >= 1
+}
+
+// Maximizes the log marginal likelihood over ln(length_scale) and
+// ln(variance) (and ln(noise) when noise > 0; noise = 0 stays noise-free) by
+// deterministic compass search from three starts (the given length scale and
+// 0.1x / 10x of it). Search box: length_scale in [1e-3, 1e3] x initial,
+// variance in [1e-4, 1e4] x initial, noise in [1e-6, 1e4] x initial.
+// The result is never worse than the starting hyperparameters.
+pub fn optimize_hyperparameters(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> Result[Hyperparameters, String] {
+  check_data(x, y)?
+  check_noise(noise)?
+  let tune_noise = noise > 0.0
+  let ln_ls = kernel.length_scale.ln()
+  let ln_var = kernel.variance.ln()
+  let mut lower = [ln_ls - 6.907755278982137, ln_var - 9.210340371976184]
+  let mut upper = [ln_ls + 6.907755278982137, ln_var + 9.210340371976184]
+  let mut start = [ln_ls, ln_var]
+  if tune_noise {
+    let ln_noise = noise.ln()
+    lower = lower.push(ln_noise - 13.815510557964274)
+    upper = upper.push(ln_noise + 9.210340371976184)
+    start = start.push(ln_noise)
+  }
+  let kind = kernel.kind
+  let objective = fn(p: Array[F64]) { lml_at(x, y, kind, p, noise) }
+  let mut best = start
+  let mut best_value = objective(start)
+  let mut evaluations = 1
+  for shift in [0.0, -2.302585092994046, 2.302585092994046] {
+    let mut s = start
+    s[0] = (ln_ls + shift).max(lower[0]).min(upper[0])
+    let (p, value, used) = compass_maximize(objective, s, lower, upper, 1.0, 1e-3, 400)
+    evaluations += used
+    if value > best_value {
+      best = p
+      best_value = value
+    }
+  }
+  if !(best_value > -1.0e300) { return Err("log marginal likelihood is not finite") }
+  let tuned = Kernel.try_from(kind, best[0].exp(), best[1].exp())?
+  let tuned_noise = if tune_noise { best[2].exp() } else { 0.0 }
+  Hyperparameters.try_from(tuned, tuned_noise, best_value, evaluations)
+}
+
+// `optimize_hyperparameters` followed by `fit` with the tuned values.
+pub fn fit_tuned(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
+  let h = optimize_hyperparameters(x, y, kernel, noise)?
+  fit_checked(x, y, h.kernel, h.noise)
+}
+
+// --- Acquisition functions -------------------------------------------------
+// All acquisitions assume minimization and are "larger is better". `mean` and
+// `variance` come from `predict`, `best` is the lowest observed value, and
+// xi >= 0 is the required improvement margin.
+
+// EI = E[max(best - xi - f, 0)] = d * Phi(z) + s * phi(z), z = d / s.
+pub fn expected_improvement(mean: F64, variance: F64, best: F64, xi: F64) -> Result[F64, String] {
+  check_acquisition(mean, variance, best, xi)?
+  let improvement = best - mean - xi
+  if !improvement.is_finite() { return Err("best - mean - xi overflows") }
+  let s = variance.sqrt()
+  if s == 0.0 { return Ok(improvement.max(0.0)) }
+  let z = improvement / s
+  // Phi(z) rounds to 1 and s * phi(z) is negligible above 40; EI underflows below -39.
+  if z > 40.0 { return Ok(improvement) }
+  if z < -39.0 { return Ok(0.0) }
+  Ok(s * ei_core(z))
+}
+
+// PI = P(f < best - xi) = Phi((best - xi - mean) / s). An improvement beyond
+// the F64 range still has a well-defined probability (0 or 1).
+pub fn probability_of_improvement(mean: F64, variance: F64, best: F64, xi: F64) -> Result[F64, String] {
+  check_acquisition(mean, variance, best, xi)?
+  let improvement = best - mean - xi
+  let s = variance.sqrt()
+  if s == 0.0 { return Ok(if improvement > 0.0 { 1.0 } else { 0.0 }) }
+  Ok(normal_cdf(improvement / s))
+}
+
+// Negated lower confidence bound: kappa * s - mean (kappa >= 0).
+pub fn upper_confidence_bound(mean: F64, variance: F64, kappa: F64) -> Result[F64, String] {
+  check_acquisition(mean, variance, 0.0, kappa)?
+  let value = kappa * variance.sqrt() - mean
+  if !value.is_finite() { return Err("kappa * sd - mean overflows") }
+  Ok(value)
+}
+
+// --- Bayesian optimization ---------------------------------------------------
+
+pub enum Acquisition {
+  ExpectedImprovement,
+  ProbabilityOfImprovement,
+  UpperConfidenceBound,
+}
+
+// `kernel` holds the initial hyperparameters in unit-cube coordinates with
+// standardized targets; `noise` is relative to the standardized targets.
+// `evaluations` is the total objective budget including `initial_samples`.
+// `candidates` (1..=65536) random points are scored per step and the best three are
+// refined by compass search. With `tune`, hyperparameters are re-estimated by
+// maximum likelihood before every step.
+pub struct BayesOptions {
+  pub initial_samples: Int,
+  pub evaluations: Int,
+  pub acquisition: Acquisition,
+  pub kernel: Kernel,
+  pub noise: F64,
+  pub xi: F64,
+  pub kappa: F64,
+  pub candidates: Int,
+  pub tune: Bool,
+  pub seed: Int,
+  invariant initial_samples >= 1 && evaluations >= initial_samples && evaluations <= 256 && noise >= 0.0 && noise.is_finite() && xi >= 0.0 && xi.is_finite() && kappa >= 0.0 && kappa.is_finite() && candidates >= 1 && candidates <= 65536
+}
+
+// 8 Latin hypercube samples, 30 evaluations, EI (xi = 0), Matern 5/2 with
+// length scale 0.2, noise 1e-6, kappa 2, 512 candidates and tuning enabled.
+pub fn default_bayes_options(seed: Int) -> BayesOptions {
+  BayesOptions.try_from(8, 30, ExpectedImprovement, Kernel.try_from(Matern52, 0.2, 1.0).unwrap(), 1e-6, 0.0, 2.0, 512, true, seed).unwrap()
+}
+
+// The defaults above with the given budget and acquisition. PI uses xi = 0.01
+// because PI with xi = 0 keeps sampling next to the incumbent.
+pub fn bayes_options(initial_samples: Int, evaluations: Int, acquisition: Acquisition, seed: Int) -> Result[BayesOptions, String] {
+  let d = default_bayes_options(seed)
+  let xi = match acquisition {
+    ProbabilityOfImprovement => 0.01,
+    _ => 0.0,
+  }
+  BayesOptions.try_from(initial_samples, evaluations, acquisition, d.kernel, d.noise, xi, d.kappa, d.candidates, d.tune, seed)
+}
+
+pub struct BayesResult {
+  pub best_x: Array[F64],
+  pub best_y: F64,
+  pub history_x: Array[Array[F64]],
+  pub history_y: Array[F64],
+  pub evaluations: Int,
+  invariant evaluations >= 1 && history_x.len() == evaluations && history_y.len() == evaluations
+}
+
+// Deterministic Latin hypercube design: n points, one per stratum along every
+// axis, inside `bounds` (lower < upper, finite, 1..=32 dimensions, n <= 65536).
+pub fn latin_hypercube(n: Int, bounds: Array[(F64, F64)], seed: Int) -> Result[Array[Array[F64]], String] {
+  check_bounds(bounds)?
+  if n < 1 || n > 65536 { return Err("sample count must be in 1..=65536") }
+  let d = bounds.len()
+  // One stream per axis keeps every draw within std.random's count limit.
+  let mut offsets: Array[Array[F64]] = []
+  for j in 0..<d { offsets = offsets.push(random.uniform(seed.wrapping_add(-j), n)?) }
+  let mut strata: Array[Int] = []
+  for i in 0..<n { strata = strata.push(i) }
+  let mut perms: Array[Array[Int]] = []
+  for j in 0..<d {
+    perms = perms.push(random.shuffle(seed.wrapping_add(j + 1), strata)?)
+  }
+  let scale = 1.0 / n.to_f64()
+  let mut out: Array[Array[F64]] = []
+  for i in 0..<n {
+    let mut p: Array[F64] = []
+    for j in 0..<d {
+      let (lo, hi) = bounds[j]
+      let u = (perms[j][i].to_f64() + offsets[j][i]) * scale
+      p = p.push(lerp_bound(lo, hi, u))
+    }
+    out = out.push(p)
+  }
+  Ok(out)
+}
+
+// Minimizes `f` over the box `bounds` with GP-based Bayesian optimization.
+// The design starts with a seeded Latin hypercube, then each step fits a GP to
+// the unit-cube inputs and standardized outputs and evaluates `f` where the
+// chosen acquisition is largest. Returns Err if `f` yields a non-finite value.
+pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: BayesOptions) -> Result[BayesResult, String] {
+  check_bounds(bounds)?
+  let d = bounds.len()
+  let mut unit: Array[(F64, F64)] = []
+  for _ in 0..<d { unit = unit.push((0.0, 1.0)) }
+  let design = latin_hypercube(opts.initial_samples, unit, opts.seed)?
+  let mut hist_u: Array[Array[F64]] = []
+  let mut hist_x: Array[Array[F64]] = []
+  let mut hist_y: Array[F64] = []
+  for u in design {
+    let x = from_unit(u, bounds)
+    let y = f(x)
+    if !y.is_finite() { return Err("objective returned a non-finite value") }
+    hist_u = hist_u.push(u)
+    hist_x = hist_x.push(x)
+    hist_y = hist_y.push(y)
+  }
+  let mut kern = opts.kernel
+  let lower = [-4.605170185988091, -4.605170185988091]
+  let upper = [2.302585092994046, 4.605170185988091]
+  for step in opts.initial_samples..<opts.evaluations {
+    let ys = standardize(hist_y)
+    if opts.tune {
+      let kind = kern.kind
+      let noise = opts.noise
+      let design_u = hist_u
+      let objective = fn(p: Array[F64]) { lml_at(design_u, ys, kind, p, noise) }
+      let start = [kern.length_scale.ln().max(lower[0]).min(upper[0]), kern.variance.ln().max(lower[1]).min(upper[1])]
+      let (p, value, _) = compass_maximize(objective, start, lower, upper, 0.5, 0.05, 40)
+      if value > -1.0e300 { kern = Kernel.try_from(kind, p[0].exp(), p[1].exp())? }
+    }
+    let model = fit_checked(hist_u, ys, kern, opts.noise)?
+    let mut lowest = ys[0]
+    for v in ys { lowest = lowest.min(v) }
+    let best = lowest
+    let acq = opts.acquisition
+    let xi = opts.xi
+    let kappa = opts.kappa
+    let score = fn(u: Array[F64]) { acquisition_value(model, u, best, acq, xi, kappa) }
+    // Three quarters of the candidates are uniform in the unit cube; the rest
+    // perturb the incumbent (standard deviation 0.05) to sharpen exploitation.
+    let step_seed = opts.seed.wrapping_add(7919 * (step + 1))
+    let local = opts.candidates / 4
+    let global = opts.candidates - local
+    let mut draws: Array[Array[F64]] = []
+    let mut nudges: Array[Array[F64]] = []
+    for j in 0..<d {
+      draws = draws.push(random.uniform(step_seed.wrapping_add(2 * j), global)?)
+      nudges = nudges.push(random.normal(step_seed.wrapping_add(2 * j + 1), local + 1, 0.0, 0.05)?)
+    }
+    let mut incumbent = hist_u[0]
+    for i in 0..<ys.len() {
+      if ys[i] == best { incumbent = hist_u[i] }
+    }
+    let mut cand: Array[Array[F64]] = []
+    let mut cand_score: Array[F64] = []
+    for c in 0..<opts.candidates {
+      let mut u: Array[F64] = []
+      for j in 0..<d {
+        let v = if c < global { draws[j][c] } else { incumbent[j] + nudges[j][c - global] }
+        u = u.push(v.max(0.0).min(1.0))
+      }
+      cand_score = cand_score.push(score(u))
+      cand = cand.push(u)
+    }
+    // Refine the three best candidates, then keep the best point that is not
+    // already in the design.
+    let mut chosen: Array[F64] = []
+    let mut chosen_score = -1.0e308
+    let mut used: Array[Bool] = []
+    for _ in 0..<opts.candidates { used = used.push(false) }
+    for _ in 0..<3.min(opts.candidates) {
+      let mut top = -1
+      for c in 0..<opts.candidates {
+        if !used[c] && (top < 0 || cand_score[c] > cand_score[top]) { top = c }
+      }
+      used[top] = true
+      let (u, value, _) = compass_maximize(score, cand[top], zeros_like(d, 0.0), zeros_like(d, 1.0), 0.05, 1e-3, 60)
+      if value > chosen_score && min_distance(u, hist_u) > 1e-9 {
+        chosen = u
+        chosen_score = value
+      }
+    }
+    if chosen.is_empty() {
+      for c in 0..<opts.candidates {
+        if cand_score[c] > chosen_score && min_distance(cand[c], hist_u) > 1e-9 {
+          chosen = cand[c]
+          chosen_score = cand_score[c]
+        }
+      }
+    }
+    if chosen.is_empty() { chosen = cand[0] }
+    let x = from_unit(chosen, bounds)
+    let y = f(x)
+    if !y.is_finite() { return Err("objective returned a non-finite value") }
+    hist_u = hist_u.push(chosen)
+    hist_x = hist_x.push(x)
+    hist_y = hist_y.push(y)
+  }
+  let mut best_i = 0
+  for i in 1..<hist_y.len() {
+    if hist_y[i] < hist_y[best_i] { best_i = i }
+  }
+  BayesResult.try_from(hist_x[best_i], hist_y[best_i], hist_x, hist_y, hist_y.len())
+}
+
+// --- Internals -----------------------------------------------------------------
+
+// Covariance at Euclidean distance r >= 0 (possibly +inf). Never NaN: r = 0
+// gives the variance exactly, and far distances give 0 instead of inf * 0.
+fn kernel_value(k: Kernel, r: F64) -> F64 {
+  if r == 0.0 { return k.variance }
+  let u = r / k.length_scale
+  match k.kind {
+    Rbf => k.variance * (-0.5 * u * u).exp(),
+    Matern32 => {
+      let s = 1.7320508075688772 * u
+      if !(s <= 1000.0) { return 0.0 }
+      k.variance * ((1.0 + s) * (-s).exp())
+    },
+    Matern52 => {
+      let s = 2.23606797749979 * u
+      if !(s <= 1000.0) { return 0.0 }
+      k.variance * ((1.0 + s + s * s / 3.0) * (-s).exp())
+    },
+  }
+}
+
+// Euclidean distance between finite points. Squares that overflow or
+// underflow fall back to rescaling by the largest component difference; a
+// difference beyond the F64 range is +inf.
+fn dist(a: Array[F64], b: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<a.len() {
+    let t = a[i] - b[i]
+    s += t * t
+  }
+  if s.is_finite() && s >= 1e-280 { return s.sqrt() }
+  let mut peak = 0.0
+  for i in 0..<a.len() {
+    let t = (a[i] - b[i]).abs()
+    if !t.is_finite() { return t }
+    peak = peak.max(t)
+  }
+  if peak == 0.0 { return 0.0 }
+  let mut q = 0.0
+  for i in 0..<a.len() {
+    let t = (a[i] - b[i]) / peak
+    q += t * t
+  }
+  peak * q.sqrt()
+}
+
+// Arithmetic mean that cannot overflow for finite inputs.
+fn safe_mean(ys: Array[F64]) -> F64 {
+  let n = ys.len().to_f64()
+  let mut sum = 0.0
+  for v in ys { sum += v }
+  if sum.is_finite() { return sum / n }
+  let mut peak = 0.0
+  for v in ys { peak = peak.max(v.abs()) }
+  let mut scaled = 0.0
+  for v in ys { scaled += v / peak }
+  peak * (scaled / n)
+}
+
+fn check_point(p: Array[F64]) -> Result[Unit, String] {
+  for v in p {
+    if !v.is_finite() { return Err("inputs must be finite") }
+  }
+  Ok(())
+}
+
+fn check_data(x: Array[Array[F64]], y: Array[F64]) -> Result[Unit, String] {
+  let n = x.len()
+  if n == 0 || n > 256 { return Err("expected 1..=256 training points") }
+  if y.len() != n { return Err("x and y length mismatch") }
+  let d = x[0].len()
+  if d == 0 { return Err("training points must have nonzero dimension") }
+  for p in x {
+    if p.len() != d { return Err("training points must share one dimension") }
+    check_point(p)?
+  }
+  for v in y {
+    if !v.is_finite() { return Err("targets must be finite") }
+  }
+  Ok(())
+}
+
+fn check_noise(noise: F64) -> Result[Unit, String] {
+  if !(noise >= 0.0) || !noise.is_finite() { return Err("noise must be finite and >= 0") }
+  Ok(())
+}
+
+fn check_bounds(bounds: Array[(F64, F64)]) -> Result[Unit, String] {
+  if bounds.is_empty() || bounds.len() > 32 { return Err("bounds must have 1..=32 dimensions") }
+  for b in bounds {
+    let (lo, hi) = b
+    if !lo.is_finite() || !hi.is_finite() || !(lo < hi) {
+      return Err("each bound must be finite with lower < upper")
+    }
+  }
+  Ok(())
+}
+
+fn check_acquisition(mean: F64, variance: F64, best: F64, param: F64) -> Result[Unit, String] {
+  if !mean.is_finite() || !best.is_finite() { return Err("mean and best must be finite") }
+  if !(variance >= 0.0) || !variance.is_finite() { return Err("variance must be finite and >= 0") }
+  if !(param >= 0.0) || !param.is_finite() { return Err("exploration parameter must be finite and >= 0") }
+  Ok(())
+}
+
+// Assumes validated data and noise.
+fn fit_checked(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
+  let n = x.len()
+  let mean = safe_mean(y)
+  let mut centered: Array[F64] = []
+  for v in y {
+    let c = v - mean
+    if !c.is_finite() { return Err("targets are too widely spread to fit") }
+    centered = centered.push(c)
+  }
+  let mut base: Array[F64] = []
+  for _ in 0..<(n * n) { base = base.push(0.0) }
+  for i in 0..<n {
+    base[i * n + i] = kernel.variance
+    for j in 0..<i {
+      let v = kernel_value(kernel, dist(x[i], x[j]))
+      base[i * n + j] = v
+      base[j * n + i] = v
+    }
+  }
+  // The floor keeps the jitter positive when 1e-10 * variance underflows.
+  let mut jitter = (1e-10 * kernel.variance).max(1e-300)
+  for _ in 0..<5 {
+    let diag = noise + jitter
+    let mut data = base
+    for i in 0..<n { data[i * n + i] = data[i * n + i] + diag }
+    match linalg.cholesky(linalg.from_flat(n, n, data)?) {
+      Ok(l) => {
+        // A factor whose solve or likelihood overflows counts as a failed
+        // attempt, so a larger jitter is tried next.
+        match linalg.cholesky_solve(l, centered) {
+          Ok(alpha) => {
+            let ld = l.to_flat()
+            let mut fit_term = 0.0
+            let mut log_det = 0.0
+            for i in 0..<n {
+              fit_term += centered[i] * alpha[i]
+              log_det += ld[i * n + i].ln()
+            }
+            let lml = -0.5 * fit_term - log_det - 0.5 * n.to_f64() * 1.8378770664093453
+            if lml.is_finite() {
+              return Ok(GpModel { x: x, y: y, kern: kernel, noise_var: diag, mean: mean, l: l, weights: alpha, lml: lml })
+            }
+          },
+          Err(_) => (),
+        }
+      },
+      Err(_) => (),
+    }
+    jitter = jitter * 100.0
+  }
+  Err("covariance matrix is not positive definite, or the fit overflows, even with jitter")
+}
+
+fn predict_checked(model: GpModel, x_star: Array[F64]) -> Result[(F64, F64), String] {
+  let n = model.x.len()
+  let mut ks: Array[F64] = []
+  let mut mean = model.mean
+  for i in 0..<n {
+    let k = kernel_value(model.kern, dist(model.x[i], x_star))
+    mean += k * model.weights[i]
+    ks = ks.push(k)
+  }
+  if !mean.is_finite() { return Err("posterior mean overflows") }
+  let v = linalg.solve_lower(model.l, ks)?
+  let mut explained = 0.0
+  for t in v { explained += t * t }
+  Ok((mean, (model.kern.variance - explained).max(0.0)))
+}
+
+// Log marginal likelihood at log-parameters p = [ln l, ln variance, (ln noise)];
+// failures map to -1e300 so searches move away from them.
+fn lml_at(x: Array[Array[F64]], y: Array[F64], kind: KernelKind, p: Array[F64], noise: F64) -> F64 {
+  let k = match Kernel.try_from(kind, p[0].exp(), p[1].exp()) {
+    Ok(k) => k,
+    Err(_) => { return -1.0e300 },
+  }
+  let nz = if p.len() > 2 { p[2].exp() } else { noise }
+  match fit_checked(x, y, k, nz) {
+    Ok(m) => if m.lml.is_finite() { m.lml } else { -1.0e300 },
+    Err(_) => -1.0e300,
+  }
+}
+
+fn acquisition_value(model: GpModel, u: Array[F64], best: F64, acq: Acquisition, xi: F64, kappa: F64) -> F64 {
+  let (mean, variance) = match predict_checked(model, u) {
+    Ok(p) => p,
+    Err(_) => { return -1.0e300 },
+  }
+  let value = match acq {
+    ExpectedImprovement => expected_improvement(mean, variance, best, xi),
+    ProbabilityOfImprovement => probability_of_improvement(mean, variance, best, xi),
+    UpperConfidenceBound => upper_confidence_bound(mean, variance, kappa),
+  }
+  value.unwrap_or(-1.0e300)
+}
+
+// Deterministic bounded compass (pattern) search maximizing f. Returns the
+// best point, its value and the number of evaluations.
+fn compass_maximize(f: fn(Array[F64]) -> F64, x0: Array[F64], lower: Array[F64], upper: Array[F64], step0: F64, tol: F64, max_evals: Int) -> (Array[F64], F64, Int) {
+  let n = x0.len()
+  let mut x = x0
+  for i in 0..<n { x[i] = x[i].max(lower[i]).min(upper[i]) }
+  let mut fx = f(x)
+  let mut evals = 1
+  let mut step = step0
+  while step > tol && evals < max_evals {
+    let mut improved = false
+    for i in 0..<n {
+      for dir in [1.0, -1.0] {
+        let moved = (x[i] + dir * step).max(lower[i]).min(upper[i])
+        if moved != x[i] && evals < max_evals {
+          let mut trial = x
+          trial[i] = moved
+          let ft = f(trial)
+          evals += 1
+          if ft > fx {
+            x = trial
+            fx = ft
+            improved = true
+          }
+        }
+      }
+    }
+    if !improved { step = step * 0.5 }
+  }
+  (x, fx, evals)
+}
+
+// (y - mean) / sd for finite inputs of any magnitude. Halved deviations
+// cannot overflow, and scaling by the largest one keeps the sum of squares
+// finite and the result free of 0 * inf. Constant inputs map to zeros.
+fn standardize(ys: Array[F64]) -> Array[F64] {
+  let n = ys.len().to_f64()
+  let mean = safe_mean(ys)
+  let mut devs: Array[F64] = []
+  let mut peak = 0.0
+  for v in ys {
+    let dv = 0.5 * v - 0.5 * mean
+    devs = devs.push(dv)
+    peak = peak.max(dv.abs())
+  }
+  let mut out: Array[F64] = []
+  if peak == 0.0 {
+    for _ in ys { out = out.push(0.0) }
+    return out
+  }
+  let mut ss = 0.0
+  for dv in devs {
+    let t = dv / peak
+    ss += t * t
+  }
+  let sd = peak * (ss / n).sqrt()
+  for dv in devs { out = out.push(dv / sd) }
+  out
+}
+
+fn from_unit(u: Array[F64], bounds: Array[(F64, F64)]) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for j in 0..<u.len() {
+    let (lo, hi) = bounds[j]
+    out = out.push(lerp_bound(lo, hi, u[j]))
+  }
+  out
+}
+
+// lo + u (hi - lo) for u in [0, 1] without overflowing hi - lo, clamped to [lo, hi].
+fn lerp_bound(lo: F64, hi: F64, u: F64) -> F64 {
+  ((1.0 - u) * lo + u * hi).max(lo).min(hi)
+}
+
+fn zeros_like(n: Int, value: F64) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for _ in 0..<n { out = out.push(value) }
+  out
+}
+
+fn min_distance(u: Array[F64], points: Array[Array[F64]]) -> F64 {
+  let mut m = 1.0e308
+  for p in points { m = m.min(dist(u, p)) }
+  m
+}
+
+fn normal_pdf(z: F64) -> F64 {
+  0.3989422804014327 * (-0.5 * z * z).exp()
+}
+
+// Standard normal CDF with full relative accuracy in the lower tail:
+// Phi(z) = erfc(-z / sqrt 2) / 2.
+fn normal_cdf(z: F64) -> F64 {
+  let t = z * 0.7071067811865476
+  if t < 0.0 { 0.5 * erfc_pos(-t) } else { 1.0 - 0.5 * erfc_pos(t) }
+}
+
+// erfc(x) for x >= 0: positive-term erf series below 1 (erfc > 0.15 there, so
+// 1 - erf loses no relative accuracy), continued fraction from 1 upward.
+fn erfc_pos(x: F64) -> F64 {
+  if x < 1.0 {
+    let x2 = x * x
+    let mut term = x
+    let mut sum = x
+    let mut k = 0.0
+    for _ in 0..<200 {
+      k += 1.0
+      term = term * 2.0 * x2 / (2.0 * k + 1.0)
+      sum += term
+      if term <= sum * 1e-17 { break }
+    }
+    return 1.0 - 1.1283791670955126 * (-x2).exp() * sum
+  }
+  if x > 27.0 { return 0.0 }
+  0.5641895835477563 * (-(x * x)).exp() / erfc_fraction(x)
+}
+
+// f(x) = x + (1/2) / (x + 1 / (x + (3/2) / (x + ...))) so erfc(x) = e^{-x^2} / (sqrt(pi) f(x)).
+fn erfc_fraction(x: F64) -> F64 {
+  let tiny = 1e-300
+  let mut f = x
+  let mut c = x
+  let mut d = 0.0
+  for k in 1..=500 {
+    let a = 0.5 * k.to_f64()
+    d = x + a * d
+    if d.abs() < tiny { d = tiny }
+    d = 1.0 / d
+    c = x + a / c
+    if c.abs() < tiny { c = tiny }
+    let delta = c * d
+    f = f * delta
+    if (delta - 1.0).abs() < 1e-16 { break }
+  }
+  f
+}
+
+// z * Phi(z) + phi(z), using the Mills ratio Phi(z) = phi(z) / (sqrt 2 f(-z / sqrt 2))
+// in the far lower tail to avoid cancellation.
+fn ei_core(z: F64) -> F64 {
+  if z < -39.0 { return 0.0 }
+  if z < -6.0 {
+    let t = -z
+    let mills = 1.0 / (1.4142135623730951 * erfc_fraction(t * 0.7071067811865476))
+    return (normal_pdf(z) * (1.0 - t * mills)).max(0.0)
+  }
+  (z * normal_cdf(z) + normal_pdf(z)).max(0.0)
+}

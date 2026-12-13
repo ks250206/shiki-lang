@@ -79,6 +79,7 @@ fn new_services_require_independent_loopback_and_network_grants() {
         struct Args { station: String, days: Int }
         async fn main() effects { Async, LLM, Network, Console } {
             println(await Ai.embed("secret"))
+            println(await Ai.embed_batch(["secret"]))
             println(await Ai.rerank("secret", ["paper"]))
             println(await Ai.stream("secret"))
             let v: Result[Args,String] = await Ai.tool("forecast","secret")
@@ -104,7 +105,7 @@ fn new_services_require_independent_loopback_and_network_grants() {
         let policy = serde_json::from_value(settings).unwrap();
         assert_eq!(
             run(all, &policy),
-            "Err(permission denied: Ai.embed)\nErr(permission denied: Ai.rerank)\nErr(permission denied: Ai.stream)\nErr(permission denied: Ai.tool)\n"
+            "Err(permission denied: Ai.embed)\nErr(permission denied: Ai.embed_batch)\nErr(permission denied: Ai.rerank)\nErr(permission denied: Ai.stream)\nErr(permission denied: Ai.tool)\n"
         );
     }
     grants["network"] = json!([addr]);
@@ -152,6 +153,64 @@ fn one_finite_embedding_is_required() {
         assert_eq!(run(EMBED, &grant), "Err(invalid AI embedding)\n");
     }
     server.join().unwrap();
+}
+
+const EMBED_BATCH: &str = r#"
+    async fn main() effects { Async, LLM, Network, Console } {
+        let v: Result[Array[Array[F64]], String] = await Ai.embed_batch(["式", "雨", "rain"])
+        println(v)
+    }
+"#;
+
+#[test]
+fn batch_embeddings_return_one_finite_row_per_input_in_input_order() {
+    let (socket, addr) = listener();
+    let grant = policy(addr, "ai_embed");
+    let replies = vec![
+        // Servers may answer out of order; rows follow the input order.
+        r#"{"object":"list","data":[{"index":2,"embedding":[3,0.5]},{"index":0,"embedding":[1,-1]},{"index":1,"embedding":[0.25,2]}],"usage":{}}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2]}]}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[2]},{"index":2,"embedding":[3]}]}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2,3]},{"index":2,"embedding":[3]}]}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[1e400]},{"index":2,"embedding":[3]}]}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[]},{"index":2,"embedding":[3]}]}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2]},{"index":3,"embedding":[3]}]}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2]},{"index":2,"embedding":[3]}],"error":{}}"#.into(),
+        r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2]},{"index":2,"embedding":[3]},{"index":3,"embedding":[4]}]}"#.into(),
+    ];
+    let count = replies.len();
+    let server = http::serve(socket, replies, |path, body| {
+        assert_eq!(path, "POST /v1/embeddings HTTP/1.1");
+        assert_eq!(
+            body,
+            &json!({"model":"fixture","input":["式","雨","rain"],"encoding_format":"float"})
+        );
+    });
+    assert_eq!(
+        run(EMBED_BATCH, &grant),
+        "Ok([[1, -1], [0.25, 2], [3, 0.5]])\n"
+    );
+    for _ in 1..count {
+        assert_eq!(run(EMBED_BATCH, &grant), "Err(invalid AI embedding)\n");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn batch_embedding_inputs_are_checked_before_connecting() {
+    let (socket, addr) = listener();
+    let embed = policy(addr, "ai_embed");
+    let many = format!("[{}]", vec!["\"q\""; 257].join(", "));
+    let big = format!("[\"{}\", \"{}\"]", "q".repeat(40000), "q".repeat(40000));
+    for inputs in ["[]", r#"["a", ""]"#, many.as_str(), big.as_str()] {
+        let source = EMBED_BATCH.replace(r#"["式", "雨", "rain"]"#, inputs);
+        assert!(run(&source, &embed).starts_with("Err("), "{inputs:.40}");
+    }
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
@@ -512,6 +571,7 @@ fn timeout_explicit_cancel_and_last_reference_release_the_socket() {
 fn typed_services_are_opaque_and_require_both_effects() {
     for call in [
         r#"let _ = await Ai.embed("q")"#,
+        r#"let _ = await Ai.embed_batch(["q"])"#,
         r#"let _ = await Ai.rerank("q",["a"])"#,
         r#"let _ = await Ai.stream("q")"#,
         r#"let _ = await Ai.next(s)"#,

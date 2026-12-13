@@ -15,6 +15,8 @@ mod stream;
 pub(super) use stream::Streaming;
 
 const CHAT: &str = "/v1/chat/completions";
+/// Inputs per `Ai.embed_batch` request, matching the `Ai.rerank` document cap.
+const EMBED_BATCH: usize = 256;
 
 // Serde structs also accept positional arrays. These protocols require
 // named fields, and reading the map directly preserves duplicate key checks.
@@ -102,6 +104,28 @@ impl Policy {
                     .await?,
                 )
             }
+            "Ai.embed_batch" => {
+                let service = self.ai_embed.as_ref().ok_or_else(|| denied(name))?;
+                self.ai_grant(name, service.address, &service.model)?;
+                let texts = array(&args[0]);
+                if !(1..=EMBED_BATCH).contains(&texts.len()) {
+                    return Err("expected 1..256 embedding inputs".into());
+                }
+                let texts = texts.iter().map(input).collect::<Result<Vec<_>>>()?;
+                // request_body also bounds the whole JSON body to 64 KiB.
+                let body = json!({"model":service.model,"input":texts,
+                                  "encoding_format":"float"});
+                embeddings(
+                    &post(
+                        service.address,
+                        "/v1/embeddings",
+                        body,
+                        self.receive_limit.0,
+                    )
+                    .await?,
+                    texts.len(),
+                )
+            }
             "Ai.rerank" => {
                 let service = self.ai_rerank.as_ref().ok_or_else(|| denied(name))?;
                 self.ai_grant(name, service.address, &service.model)?;
@@ -171,14 +195,54 @@ fn embedding(response: &str) -> Result<Value> {
     {
         return Err("invalid AI embedding".into());
     }
+    floats(row.embedding)
+}
+
+#[derive(Deserialize)]
+struct EmbeddingBatch {
+    data: Vec<Object<Embedding>>,
+    error: Option<IgnoredAny>,
+}
+
+fn floats(row: Vec<f64>) -> Result<Value> {
     Value::array(
-        row.embedding
-            .into_iter()
+        row.into_iter()
             .map(|x| Value::Lit(Literal::Float(x)))
             .collect(),
         Span::default(),
     )
     .map_err(|e| e.message.into())
+}
+
+// One row per input, each index exactly once, all with the same dimension.
+// Rows are returned in input order whatever order the server used.
+fn embeddings(response: &str, count: usize) -> Result<Value> {
+    let invalid = || -> Error { "invalid AI embedding".into() };
+    let Object(EmbeddingBatch { data, error }) =
+        serde_json::from_str(response).map_err(|_| invalid())?;
+    if error.is_some() || data.len() != count {
+        return Err(invalid());
+    }
+    let mut rows: Vec<Option<Vec<f64>>> = vec![None; count];
+    let mut width = None;
+    for Object(row) in data {
+        let n = row.embedding.len();
+        if row.index >= count
+            || rows[row.index].is_some()
+            || !(1..=8192).contains(&n)
+            || width.is_some_and(|w| w != n)
+            || !row.embedding.iter().all(|x| x.is_finite())
+        {
+            return Err(invalid());
+        }
+        width = Some(n);
+        rows[row.index] = Some(row.embedding);
+    }
+    let rows = rows
+        .into_iter()
+        .map(|row| floats(row.expect("every index was seen once")))
+        .collect::<Result<Vec<_>>>()?;
+    Value::array(rows, Span::default()).map_err(|e| e.message.into())
 }
 
 #[derive(Deserialize)]

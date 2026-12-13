@@ -54,7 +54,8 @@ const descriptions = {
   geometry: ['science', '2D/3D ベクトル、クォータニオン回転、境界ボックス、凸包、多角形判定と 3D 空間格子。'],
   audio: ['audio', 'WAV（PCM 8/16/24/32 ビット、IEEE 32 ビット浮動小数点、WAVE_FORMAT_EXTENSIBLE）の読み書きと、不変条件つきの音声サンプル列 Audio。std.dsp と組み合わせます。'],
   dsp: ['timeseries', 'Butterworth IIR・ゼロ位相フィルタ、畳み込み、窓関数、Welch PSD、STFT とリサンプリング。'],
-  linalg: ['linear', '密行列の LU・Cholesky・QR・Jacobi 固有値分解、行列式、逆行列と最小二乗法。'],
+  linalg: ['linear', '密行列の LU・Cholesky・QR・Jacobi 固有値分解、前進・後退代入と分解済み Cholesky 因子による求解、行列式、逆行列と最小二乗法。'],
+  gp: ['gaussian-process', 'RBF・Matern カーネルのガウス過程回帰、対数周辺尤度によるハイパーパラメーター調整、EI・PI・UCB 獲得関数とラテン超方格から始める範囲付きベイズ最適化。'],
   spectroscopy: ['eis', 'ピーク形状（Gaussian/Lorentzian/擬 Voigt/GL 積/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
   xps: ['xps', 'XPS スペクトルの VAMAS・CSV 読み込み、Shirley・Tougaard 背景、ダブレットの当てはめ、相対感度係数による定量と図。'],
   crystal: ['crystal', 'CIF の読み込み、230 空間群の対称操作と原子位置の展開、周期境界を含む原子間距離、消滅則と多重度つきの反射、構造因子と粉末回折強度。'],
@@ -78,12 +79,14 @@ const descriptions = {
   schema: ['formats', 'std.serde.Value に対する純粋な JSON Schema バリデーターと構造化エラー経路報告。'],
   ip: ['http-server', 'IPv4/IPv6 アドレスと CIDR サブネットのパース、RFC 5952 圧縮表記、アドレス種別判定と包含検査。'],
   otp: ['crypto', 'RFC 4648 Base32、RFC 4226 HOTP・RFC 6238 TOTP（SHA-1/SHA-256）の定数時間検証と otpauth URI 変換。'],
+  email: ['email', 'RFC 5322 のアドレス検証、日本語ヘッダー（RFC 2047）と添付を含むメッセージの組み立て・解析、ポリシーで許可した SMTP サーバーへの送信。'],
   mime: ['http-server', 'MIME メディア型のパース、拡張子からの推定、RFC 9110 Accept ヘッダーの品質値付きネゴシエーション。'],
   cache: ['web-apps', '明示時刻ベースの純粋 TTL+LRU キャッシュ、Cache-Control ヘッダー解析と ETag 生成・照合。'],
   ini: ['formats', 'セクション・コメント・引用値に対応する純粋な INI / .cfg 設定ファイルのパースとシリアライズ。'],
   expr: ['numerics', '安全な数式パーサー、変数評価、記号微分、代数簡約と括弧最小化フォーマット。'],
   fsm: ['typestate', '決定性有限状態機械の遷移検証、実行トレース、到達可能性・デッドロック解析と Mermaid 出力。'],
   diag: ['development', 'ソーススパン追跡、行・列番号計算とキャレット下線付きのコンパイラ風診断メッセージ整形。'],
+  vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
 }
 
 export function catalog() {

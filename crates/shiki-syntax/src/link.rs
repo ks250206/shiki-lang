@@ -59,6 +59,7 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.geometry" => Some(include_str!("../std/geometry.shiki")),
         "std.dsp" => Some(include_str!("../std/dsp.shiki")),
         "std.linalg" => Some(include_str!("../std/linalg.shiki")),
+        "std.gp" => Some(include_str!("../std/gp.shiki")),
         "std.spectroscopy" => Some(include_str!("../std/spectroscopy.shiki")),
         "std.xps" => Some(include_str!("../std/xps.shiki")),
         "std.crystal" => Some(include_str!("../std/crystal.shiki")),
@@ -83,11 +84,13 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.ip" => Some(include_str!("../std/ip.shiki")),
         "std.otp" => Some(include_str!("../std/otp.shiki")),
         "std.mime" => Some(include_str!("../std/mime.shiki")),
+        "std.email" => Some(include_str!("../std/email.shiki")),
         "std.cache" => Some(include_str!("../std/cache.shiki")),
         "std.ini" => Some(include_str!("../std/ini.shiki")),
         "std.expr" => Some(include_str!("../std/expr.shiki")),
         "std.fsm" => Some(include_str!("../std/fsm.shiki")),
         "std.diag" => Some(include_str!("../std/diag.shiki")),
+        "std.vector" => Some(include_str!("../std/vector.shiki")),
         _ => None,
     }
 }

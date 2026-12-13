@@ -69,6 +69,8 @@ pub struct Policy {
     listen: Vec<SocketAddr>,
     http_clients: network::HttpClients,
     tls: Vec<network::Endpoint>,
+    /// SMTP submission servers, their security and credential sources (ADR 0076).
+    smtp: Vec<network::SmtpGrant>,
     tls_listen: Vec<network::Identity>,
     ai: Option<Ai>,
     ai_embed: Option<Ai>,
@@ -332,6 +334,7 @@ impl Policy {
                     | "WebSocket"
                     | "Rpc"
                     | "Dns"
+                    | "Smtp"
                     | "Ai"
                     | "WebRtc"
             )
@@ -520,6 +523,9 @@ impl Policy {
         if matches!(name, "Process.run" | "Process.spawn") {
             return self.process(ctrl, name, a).await;
         }
+        if name == "Smtp.send" {
+            return self.smtp_send(ctrl, a).await;
+        }
         tokio::select! {
             biased;
             _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
@@ -551,7 +557,10 @@ impl Policy {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             return Ok(Value::Lit(Literal::Unit));
         }
-        if matches!(name, "Ai.embed" | "Ai.rerank" | "Ai.tool") {
+        if matches!(
+            name,
+            "Ai.embed" | "Ai.embed_batch" | "Ai.rerank" | "Ai.tool"
+        ) {
             return self.ai_request(name, a, schema).await;
         }
         if matches!(name, "Ai.generate_int" | "Ai.generate" | "Ai.chat") {

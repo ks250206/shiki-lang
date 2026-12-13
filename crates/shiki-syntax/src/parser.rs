@@ -2180,6 +2180,7 @@ impl<'a> Parser<'a> {
                         | "Semaphore"
                         | "Atomic"
                         | "Dns"
+                        | "Smtp"
                         | "Https"
                         | "Http2"
                         | "Http3"
