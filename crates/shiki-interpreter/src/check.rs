@@ -805,7 +805,7 @@ fn infer_program<'a>(
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
     globals.rewrites = rewrites;
-    check_default_cycles(program, &globals)?;
+    check_default_cycles(program, &globals, &types)?;
     let checked = Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
@@ -821,15 +821,74 @@ fn infer_program<'a>(
     Ok(checked)
 }
 
-/// Reject cyclic struct default field values at compile time (ADR 0111).
-fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()> {
+/// Split a witness descriptor like `Wrap[A,B]` into `("Wrap", ["A", "B"])`.
+fn split_descriptor(desc: &str) -> (&str, Vec<&str>) {
+    let Some(open) = desc.find('[') else {
+        return (desc, vec![]);
+    };
+    let head = &desc[..open];
+    let inner = desc[open + 1..].strip_suffix(']').unwrap_or("");
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        args.push(&inner[start..]);
+    }
+    (head, args)
+}
+
+/// Evaluate a witness descriptor expression (string literal, witness `@T`, or `+`).
+fn resolve_witness(e: &Expr, witnesses: &HashMap<String, String>) -> Option<String> {
+    match &e.kind {
+        ExprKind::Lit(Literal::String(s)) => Some(s.clone()),
+        ExprKind::Var(n) => witnesses.get(&n.text).cloned(),
+        ExprKind::Binary(op, l, r) if op == "+" => Some(format!(
+            "{}{}",
+            resolve_witness(l, witnesses)?,
+            resolve_witness(r, witnesses)?
+        )),
+        _ => None,
+    }
+}
+
+fn witness_cache_key(witnesses: &HashMap<String, String>) -> String {
+    if witnesses.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<_> = witnesses.iter().collect();
+    pairs.sort_by_key(|(k, _)| *k);
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Reject cyclic struct default field values at compile time (ADR 0111),
+/// including cycles through closures, method calls, and generic `Default` wrappers.
+fn check_default_cycles(
+    program: &Program,
+    globals: &Globals<'_>,
+    types: &HashMap<Span, Ty>,
+) -> Fallible<()> {
     let mut nodes: Vec<(&str, Span)> = Vec::new();
     for s in &program.structs {
         for (f, _) in &s.fields {
-            if let Some(default_expr) = s.defaults.get(&f.text) {
+            if let Some(&span) = s.defaults.get(&f.text) {
                 let helper = format!("{}@default${}", s.name.text, f.text);
                 if let Some((key, _)) = globals.functions.get_key_value(&helper) {
-                    nodes.push((key.as_str(), default_expr.span));
+                    nodes.push((key.as_str(), span));
                 }
             }
         }
@@ -845,11 +904,59 @@ fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()
             display_name(key)
         }
     };
+
+    fn walk_static_default<'a>(
+        desc: &str,
+        globals: &'a Globals<'a>,
+        types: &HashMap<Span, Ty>,
+        node_set: &HashSet<&'a str>,
+        visited_fns: &mut HashSet<(String, String)>,
+        deps: &mut Vec<&'a str>,
+    ) {
+        if visited_fns.len() >= 256 {
+            return;
+        }
+        let (head, type_args) = split_descriptor(desc);
+        if head == "@tuple" {
+            for arg in type_args {
+                walk_static_default(arg, globals, types, node_set, visited_fns, deps);
+            }
+            return;
+        }
+        let default_name = format!("{head}.@default");
+        if let Some((key, sig)) = globals.functions.get_key_value(&default_name) {
+            let mut child_witnesses = HashMap::new();
+            let hidden: Vec<&str> = sig
+                .function
+                .params
+                .iter()
+                .filter_map(|(n, _)| n.text.starts_with('@').then_some(n.text.as_str()))
+                .collect();
+            for (param, arg) in hidden.into_iter().zip(type_args) {
+                child_witnesses.insert(param.to_owned(), arg.to_owned());
+            }
+            let visit_key = (key.clone(), witness_cache_key(&child_witnesses));
+            if visited_fns.insert(visit_key) {
+                collect_deps(
+                    &sig.function.body,
+                    globals,
+                    types,
+                    node_set,
+                    &child_witnesses,
+                    visited_fns,
+                    deps,
+                );
+            }
+        }
+    }
+
     fn collect_deps<'a>(
         e: &'a Expr,
         globals: &'a Globals<'a>,
+        types: &HashMap<Span, Ty>,
         node_set: &HashSet<&'a str>,
-        visited_fns: &mut HashSet<&'a str>,
+        witnesses: &HashMap<String, String>,
+        visited_fns: &mut HashSet<(String, String)>,
         deps: &mut Vec<&'a str>,
     ) {
         let e = globals
@@ -857,7 +964,17 @@ fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()
             .get(&(std::ptr::from_ref(e) as usize))
             .unwrap_or(e);
         use ExprKind::*;
-        let mut go = |child: &'a Expr| collect_deps(child, globals, node_set, visited_fns, deps);
+        let mut go = |child: &'a Expr| {
+            collect_deps(
+                child,
+                globals,
+                types,
+                node_set,
+                witnesses,
+                visited_fns,
+                deps,
+            )
+        };
         match &e.kind {
             Call(callee, args) => {
                 for a in args {
@@ -868,10 +985,7 @@ fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()
                     deps.push(node);
                 } else if name == "@static"
                     && let [
-                        Expr {
-                            kind: Lit(Literal::String(ty_desc)),
-                            ..
-                        },
+                        ty_arg,
                         Expr {
                             kind: Lit(Literal::String(hook)),
                             ..
@@ -879,21 +993,61 @@ fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()
                         ..,
                     ] = args.as_slice()
                     && hook == "@default"
+                    && let Some(desc) = resolve_witness(ty_arg, witnesses)
                 {
-                    let target = ty_desc.split('[').next().unwrap_or(ty_desc);
-                    let default_name = format!("{target}.@default");
-                    if let Some((key, sig)) = globals.functions.get_key_value(&default_name)
-                        && visited_fns.insert(key.as_str())
-                    {
-                        collect_deps(&sig.function.body, globals, node_set, visited_fns, deps);
+                    walk_static_default(&desc, globals, types, node_set, visited_fns, deps);
+                } else if visited_fns.len() < 256
+                    && let Some((key, sig)) = globals.functions.get_key_value(name)
+                {
+                    let mut child_witnesses = HashMap::new();
+                    for ((param, _), arg) in sig.function.params.iter().zip(args) {
+                        if param.text.starts_with('@')
+                            && let Some(val) = resolve_witness(arg, witnesses)
+                        {
+                            child_witnesses.insert(param.text.clone(), val);
+                        }
                     }
-                } else if let Some((key, sig)) = globals.functions.get_key_value(name)
-                    && visited_fns.insert(key.as_str())
-                {
-                    collect_deps(&sig.function.body, globals, node_set, visited_fns, deps);
+                    let visit_key = (key.clone(), witness_cache_key(&child_witnesses));
+                    if visited_fns.insert(visit_key) {
+                        collect_deps(
+                            &sig.function.body,
+                            globals,
+                            types,
+                            node_set,
+                            &child_witnesses,
+                            visited_fns,
+                            deps,
+                        );
+                    }
                 }
             }
-            Apply(f, args) | Method(f, _, args) => {
+            Method(base, method_name, args) => {
+                go(base);
+                for a in args {
+                    go(a);
+                }
+                if visited_fns.len() < 256
+                    && let Some(Ty::Named(owner, _)) = types.get(&base.span)
+                    && let Some(sig) = globals
+                        .methods
+                        .get(owner)
+                        .and_then(|m| m.get(&method_name.text))
+                {
+                    let visit_key = (format!("{owner}.{}", method_name.text), String::new());
+                    if visited_fns.insert(visit_key) {
+                        collect_deps(
+                            &sig.function.body,
+                            globals,
+                            types,
+                            node_set,
+                            &HashMap::new(),
+                            visited_fns,
+                            deps,
+                        );
+                    }
+                }
+            }
+            Apply(f, args) => {
                 go(f);
                 for a in args {
                     go(a);
@@ -960,22 +1114,18 @@ fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()
                     go(t);
                 }
             }
+            Closure(c) => go(&c.body),
             Construct(_, x, _)
             | Unary(_, x)
             | Field(x, _)
             | Try(x)
             | Return(Some(x))
             | Break(_, Some(x)) => go(x),
-            Closure(_)
-            | Quantifier(..)
-            | Break(_, None)
-            | Continue(_)
-            | Lit(_)
-            | Var(_)
-            | Return(None) => {}
+            Quantifier(..) | Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
         }
     }
     let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let empty_witnesses = HashMap::new();
     for &(node, _) in &nodes {
         let sig = &globals.functions[node];
         let mut visited_fns = HashSet::new();
@@ -983,7 +1133,9 @@ fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()
         collect_deps(
             &sig.function.body,
             globals,
+            types,
             &node_set,
+            &empty_witnesses,
             &mut visited_fns,
             &mut deps,
         );

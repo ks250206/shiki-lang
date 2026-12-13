@@ -10,7 +10,7 @@ use super::*;
 pub(super) enum Shape<'a> {
     Record {
         fields: &'a [(Name, Type)],
-        defaults: &'a std::collections::BTreeMap<String, Expr>,
+        defaults: &'a std::collections::BTreeMap<String, Span>,
         has_invariant: bool,
     },
     Variants(&'a [(Name, Vec<Type>)]),
@@ -365,7 +365,7 @@ impl Builder<'_> {
     fn default_record(
         &self,
         fields: &[(Name, Type)],
-        defaults: &std::collections::BTreeMap<String, Expr>,
+        defaults: &std::collections::BTreeMap<String, Span>,
         has_invariant: bool,
     ) -> Function {
         let values = fields

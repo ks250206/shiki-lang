@@ -216,7 +216,7 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
         .functions
         .iter()
         .enumerate()
-        .filter(|&(i, f)| !f.ghost && reachable[i])
+        .filter(|&(i, f)| !f.ghost && reachable[i] && !f.name.text.contains("@default$"))
     {
         if f.generator || f.asynchronous {
             return Err((f.name.span, "generators and async functions".into()));
@@ -373,7 +373,8 @@ impl Direct<'_> {
     fn expression(&self, e: &Expr) -> Option<String> {
         use ExprKind::*;
         // Standard-trait elaboration (ADR 0104) needs the full runtime.
-        if self.checked.rewrite(e).is_some() {
+        // A struct literal with defaults (ADR 0111) is "a struct value".
+        if !matches!(e.kind, DefaultStruct(..)) && self.checked.rewrite(e).is_some() {
             return self.miss(e.span, "standard traits");
         }
         let ty = self.checked.type_at(e.span)?;

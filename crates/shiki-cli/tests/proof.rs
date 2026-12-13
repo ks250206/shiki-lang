@@ -3158,3 +3158,133 @@ fn make(x: Int) -> Int
         .unwrap_or_else(|| panic!("{report2}"));
     assert_eq!(row2["status"], "unknown", "{report2}");
 }
+
+#[test]
+fn prove_default_field_soundness_and_filters() {
+    // Regression test for P0-2: local array inside a default body must NOT
+    // clobber a caller's array binding `a`.
+    let array_shadow = r#"
+struct S {
+  x: Int = {
+    let a = [99]
+    a[0]
+  }
+}
+fn bad(a: Array[Int]) -> Int
+  requires a.len() == 1 && a[0] == 1
+  ensures result == 99
+{
+  let _ = S { .. }
+  a[0]
+}
+"#;
+    let out = run(array_shadow, &["prove"], true);
+    assert!(!out.status.success(), "unsound proof succeeded: {out:?}");
+    let report = result(&out);
+    let row = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "bad")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_ne!(row["status"], "proven", "{report}");
+
+    // Regression test for P0-3: `return` inside a default body must NOT act as
+    // an early return for the caller and prove an invalid postcondition.
+    let return_in_default = r#"
+struct S {
+  x: Int = {
+    if true { return 42 }
+    0
+  }
+}
+fn bad() -> Int
+  ensures result == 42
+{
+  let _ = S { .. }
+  0
+}
+"#;
+    let out2 = run(return_in_default, &["prove"], true);
+    assert!(
+        !out2.status.success(),
+        "unsound return proof succeeded: {out2:?}"
+    );
+    let report2 = result(&out2);
+    let row2 = report2["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "bad")
+        .unwrap_or_else(|| panic!("{report2}"));
+    assert_eq!(row2["status"], "unknown", "{report2}");
+    assert!(
+        row2["reason"]
+            .as_str()
+            .unwrap()
+            .contains("early return in default field value is unsupported"),
+        "{report2}"
+    );
+
+    // Regression test for P1-6: `--strict` and `--proof-terms` filter out both
+    // `@default$` helpers and auto-`Default` derived impls (including generic `Bag[T]`).
+    let strict_src = r#"
+struct Bag[T] {
+  items: Array[T] = [],
+}
+struct Opts {
+  tol: Int = 10,
+  extra: Int,
+}
+fn add(x: Int) -> Int
+  requires x >= 0 && x <= 100
+  ensures result == x + 10
+{
+  let o = Opts { extra: x, .. }
+  o.tol + o.extra
+}
+"#;
+    let out3 = run(strict_src, &["prove", "--profile", "strict"], true);
+    let report3 = result(&out3);
+    let fns: Vec<&str> = report3["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["function"].as_str())
+        .collect();
+    assert_eq!(fns, vec!["add"], "{report3}");
+
+    // `--proof-terms` (including with `--profile strict`) must skip `@default$`
+    // and auto-`Default` methods on `Bag[T]` and `Opts`, proving `inc` cleanly.
+    let terms_src = r#"
+struct Bag[T] {
+  items: Array[T] = [],
+}
+struct Opts {
+  tol: Int = 10,
+}
+fn inc(x: Int) -> Int
+  requires x >= 0 && x <= 100
+  ensures result == x + 1
+{
+  x + 1
+}
+"#;
+    let out4 = run(
+        terms_src,
+        &["prove", "--profile", "strict", "--proof-terms"],
+        true,
+    );
+    let report4 = result(&out4);
+    assert!(
+        out4.status.success(),
+        "prove --profile strict --proof-terms failed: {report4}"
+    );
+    let term_fns: Vec<&str> = report4["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["function"].as_str())
+        .collect();
+    assert_eq!(term_fns, vec!["inc"], "{report4}");
+}

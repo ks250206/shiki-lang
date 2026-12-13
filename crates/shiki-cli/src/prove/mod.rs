@@ -590,7 +590,12 @@ pub fn run(
         .functions
         .iter()
         .filter(|f| !f.name.text.contains("@default$"))
-        .chain(p.impls.iter().flat_map(|i| &i.methods))
+        .chain(
+            p.impls
+                .iter()
+                .filter(|i| !i.derived)
+                .flat_map(|i| &i.methods),
+        )
     {
         // Layout conversions (ADR 0108) have no source text to report.
         if f.name.span.is_synthetic() {

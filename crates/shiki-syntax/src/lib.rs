@@ -351,8 +351,9 @@ pub struct Struct {
     pub csv_names: std::collections::BTreeMap<String, String>,
     /// JSON wire attributes keyed by the local field name (ADR 0078).
     pub json: std::collections::BTreeMap<String, JsonAttrs>,
-    /// Default field value expressions keyed by the local field name (ADR 0111).
-    pub defaults: std::collections::BTreeMap<String, Expr>,
+    /// Spans of default field value expressions keyed by the local field name (ADR 0111).
+    /// Each expression itself lives in its synthesized `S@default$f` helper function.
+    pub defaults: std::collections::BTreeMap<String, Span>,
     /// The bit layout of an `@bitfield` record (ADR 0108). The parser
     /// generates its constructor and conversions; the verifier reads it.
     pub bitfield: Option<Bitfield>,

@@ -331,9 +331,29 @@ impl<'a> Vc<'a> {
                     .iter()
                     .find(|f| f.name.text == helper)
                     .ok_or("missing default field helper")?;
-                let saved = std::mem::take(&mut self.env);
+                if self.callers.iter().any(|c| std::ptr::eq(*c, f)) {
+                    return Err("cyclic default field value");
+                }
+                if self.callers.len() >= 16 || self.calls >= 128 {
+                    return Err("verification call limit");
+                }
+                if f.body.any(&mut |e| matches!(e.kind, ExprKind::Return(_))) {
+                    return Err("early return in default field value is unsupported");
+                }
+                self.erased(f)?;
+                self.calls += 1;
+                let outer_env = std::mem::take(&mut self.env);
+                let outer_arrays = std::mem::take(&mut self.arrays);
+                let was_spec = std::mem::replace(&mut self.in_spec, false);
+                let caller_measure = self.measure.take();
+                self.callers.push(self.f);
+                self.f = f;
                 let val = self.expr(&f.body);
-                self.env = saved;
+                self.env = outer_env;
+                self.arrays = outer_arrays;
+                self.f = self.callers.pop().unwrap();
+                self.in_spec = was_spec;
+                self.measure = caller_measure;
                 val?
             };
             write!(term, " {arg}").unwrap();

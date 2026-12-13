@@ -570,10 +570,6 @@ impl Scope<'_> {
             for (_, t) in &mut s.fields {
                 self.ty(t)?;
             }
-            for e in s.defaults.values_mut() {
-                self.expr(e)?;
-                self.clear_locals();
-            }
         }
         for e in &mut p.enums {
             self.declare(&mut e.name);

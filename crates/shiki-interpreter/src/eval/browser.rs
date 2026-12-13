@@ -34,6 +34,7 @@ impl Checked<'_> {
             measures: vec![],
             numeric_cache: std::collections::HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         }
         .invoke_async(sig.function, vec![])
         .await?;
@@ -127,6 +128,7 @@ impl<'a> Vm<'a> {
                             handlers: vec![],
                             numeric_cache: std::collections::HashMap::new(),
                             envs: Vec::new(),
+                            fuel: None,
                         }
                         .invoke_async(f, args)
                         .await

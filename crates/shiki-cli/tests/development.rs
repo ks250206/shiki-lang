@@ -190,3 +190,39 @@ fn newtype_helpers_are_not_source_functions_and_methods_have_owners() {
         "{report}"
     );
 }
+
+#[test]
+fn doc_and_coverage_exclude_synthesized_default_helpers_and_auto_defaults() {
+    // Regression tests for P1-5 (`shiki doc`) and P2-8 (`shiki test --coverage-lcov`).
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let src = "pub struct Opts {\n  pub tol: F64 = 1e-8,\n}\npub fn run() -> Opts { Opts { .. } }\n@test fn check_opts() {\n  let o = run()\n  assert o.tol == 1e-8\n}\n";
+    fs::write(d.join("a.shiki"), src).unwrap();
+
+    let report = value(cli(d, &["doc", "a.shiki", "--format=json"], 0));
+    let names: Vec<&str> = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["run"], "{report}");
+
+    let lcov_path = d.join("cov.lcov");
+    cli(
+        d,
+        &[
+            "test",
+            "a.shiki",
+            "--coverage-lcov",
+            lcov_path.to_str().unwrap(),
+        ],
+        0,
+    );
+    let lcov = fs::read_to_string(&lcov_path).unwrap();
+    // Line 1 is `pub struct Opts {`: no probe may be emitted for auto-Default on line 1.
+    assert!(
+        !lcov.lines().any(|line| line.starts_with("DA:1,")),
+        "unexpected coverage probe on struct declaration line:\n{lcov}"
+    );
+}

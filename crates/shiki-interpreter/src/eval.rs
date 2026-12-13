@@ -437,6 +437,7 @@ impl Checked<'_> {
             measures: vec![],
             numeric_cache: HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         }
         .invoke(sig.function, vec![]);
         // Every task scope has joined. Temporary entries the program did not
@@ -576,6 +577,7 @@ impl Checked<'_> {
             measures: vec![],
             numeric_cache: HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         }
         .invoke(f, args);
         #[cfg(target_family = "wasm")]
@@ -629,15 +631,10 @@ impl Checked<'_> {
                 .function;
             let eval_fn = |f: &Function, args: Vec<Value>| -> Fallible<Value> {
                 let mut sink = std::io::sink();
-                #[cfg(not(target_family = "wasm"))]
-                let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
                 Vm {
                     globals: &self.globals,
                     #[cfg(not(target_family = "wasm"))]
-                    control: crate::host::Control {
-                        deadlines: vec![crate::host::Deadline::new(end)],
-                        ..Default::default()
-                    },
+                    control: crate::host::Control::default(),
                     cells: None,
                     widgets: None,
                     captures: &self.captures,
@@ -651,6 +648,7 @@ impl Checked<'_> {
                     measures: vec![],
                     numeric_cache: HashMap::new(),
                     envs: Vec::new(),
+                    fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
                 }
                 .invoke(f, args)
             };
@@ -756,6 +754,30 @@ fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible
     Ok(())
 }
 
+const INVARIANT_STEP_BUDGET: u32 = 10_000;
+const INVARIANT_COLLECTION_LIMIT: usize = 4_096;
+const INVARIANT_STRING_LIMIT: usize = 65_536;
+
+fn check_comptime_size(val: &Value, span: Span) -> Result<(), Exit> {
+    let too_large = match val {
+        Value::Lit(Literal::String(s)) => s.len() > INVARIANT_STRING_LIMIT,
+        Value::Array(b, _) => b.len() > INVARIANT_COLLECTION_LIMIT,
+        Value::Map(m, _) => m.len() > INVARIANT_COLLECTION_LIMIT,
+        Value::Set(s) => s.len() > INVARIANT_COLLECTION_LIMIT,
+        Value::Queue(q, _) => q.len() > INVARIANT_COLLECTION_LIMIT,
+        _ => false,
+    };
+    if too_large {
+        return Err(Diagnostic::new(
+            "SHK-R009",
+            span,
+            "compile-time invariant check exceeded allocation limit",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 struct Vm<'a> {
     #[cfg(not(target_family = "wasm"))]
     control: crate::host::Control,
@@ -774,6 +796,9 @@ struct Vm<'a> {
     handlers: Vec<(String, Value)>,
     numeric_cache: numeric::Cache,
     envs: Vec<Env>,
+    /// Deterministic step & size budget used during compile-time invariant
+    /// validation on both native and wasm targets (ADR 0111).
+    fuel: Option<std::cell::Cell<u32>>,
 }
 
 impl Vm<'_> {
@@ -927,6 +952,7 @@ impl Vm<'_> {
 impl<'a> Operations for Vm<'a> {
     type Error = Exit;
     fn check_cancelled(&self, span: Span) -> Result<(), Exit> {
+        self.consume_fuel(span)?;
         #[cfg(not(target_family = "wasm"))]
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", span, "task cancelled").into());
@@ -1068,6 +1094,31 @@ impl Vm<'_> {
             && let Some(identity) = self.globals.identities.get(&name.span)
         {
             args.push(Value::Lit(identity.clone()));
+        }
+        if self.fuel.is_some() {
+            match (op, &base, args.as_slice()) {
+                ("concat" | "extend", Value::Array(a, _), [Value::Array(b, _)])
+                    if a.len().saturating_add(b.len()) > INVARIANT_COLLECTION_LIMIT =>
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-R009",
+                        span,
+                        "compile-time invariant check exceeded allocation limit",
+                    )
+                    .into());
+                }
+                ("repeat", Value::Lit(Literal::String(s)), [Value::Lit(Literal::Int(n))])
+                    if *n > 0 && s.len().saturating_mul(*n as usize) > INVARIANT_STRING_LIMIT =>
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-R009",
+                        span,
+                        "compile-time invariant check exceeded allocation limit",
+                    )
+                    .into());
+                }
+                _ => {}
+            }
         }
         self.builtin(base, op, args, span)
     }
@@ -1311,12 +1362,41 @@ impl Vm<'_> {
                     return Ok(false);
                 }
                 let rhs = self.expr(rhs, env)?;
+                if self.fuel.is_some()
+                    && let (Value::Lit(Literal::String(lhs)), Value::Lit(Literal::String(added))) =
+                        (lookup(env, name), &rhs)
+                    && lhs.len().saturating_add(added.len()) > INVARIANT_STRING_LIMIT
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-R009",
+                        value.span,
+                        "compile-time invariant check exceeded allocation limit",
+                    )
+                    .into());
+                }
                 lookup(env, name).string_append_in_place(rhs);
                 Ok(true)
             }
             SelfMut::Method(op, args) => match (lookup(env, name), op, args.len()) {
                 (Value::Array(..), "push" | "concat" | "extend", 1) => {
                     let arg = self.expr(&args[0], env)?;
+                    if self.fuel.is_some()
+                        && let Value::Array(lhs, _) = lookup(env, name)
+                    {
+                        let added = match (op, &arg) {
+                            ("push", _) => 1,
+                            ("concat" | "extend", Value::Array(rhs, _)) => rhs.len(),
+                            _ => 0,
+                        };
+                        if lhs.len().saturating_add(added) > INVARIANT_COLLECTION_LIMIT {
+                            return Err(Diagnostic::new(
+                                "SHK-R009",
+                                value.span,
+                                "compile-time invariant check exceeded allocation limit",
+                            )
+                            .into());
+                        }
+                    }
                     lookup(env, name).grow_in_place(op, arg, value.span)?;
                     Ok(true)
                 }
@@ -1412,7 +1492,24 @@ impl Vm<'_> {
         Ok(true)
     }
 
+    fn consume_fuel(&self, span: Span) -> Result<(), Exit> {
+        if let Some(fuel) = &self.fuel {
+            let remaining = fuel.get();
+            if remaining == 0 {
+                return Err(Diagnostic::new(
+                    "SHK-R009",
+                    span,
+                    "compile-time invariant check exceeded step budget",
+                )
+                .into());
+            }
+            fuel.set(remaining - 1);
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
+        self.consume_fuel(expr.span)?;
         #[cfg(not(target_family = "wasm"))]
         self.visit(expr, env)?;
         #[cfg(target_family = "wasm")]
@@ -1426,6 +1523,11 @@ impl Vm<'_> {
             self.eval(expr, env)
         };
         self.expr_depth -= 1;
+        if self.fuel.is_some()
+            && let Ok(ref value) = res
+        {
+            check_comptime_size(value, expr.span)?;
+        }
         res
     }
 
@@ -1556,12 +1658,13 @@ impl Vm<'_> {
         }
         let span = expr.span;
         #[cfg(not(target_family = "wasm"))]
-        let fast_numeric = self.control.debugger.is_none()
+        let fast_numeric = self.fuel.is_none()
+            && self.control.debugger.is_none()
             && self.control.coverage.is_none()
             && self.control.deadlines.is_empty()
             && self.control.groups.is_empty();
         #[cfg(target_family = "wasm")]
-        let fast_numeric = true;
+        let fast_numeric = self.fuel.is_none();
         if matches!(expr.kind, For(..) | While(..))
             && fast_numeric
             && let Some(result) = numeric::run(
@@ -1769,7 +1872,23 @@ impl Vm<'_> {
                     "&&" if !left.truth() => left,
                     "||" if left.truth() => left,
                     "&&" | "||" => self.expr(r, env)?,
-                    _ => crate::standard::exact::binary(left, op, self.expr(r, env)?, span)?,
+                    _ => {
+                        let right = self.expr(r, env)?;
+                        if self.fuel.is_some()
+                            && op == "+"
+                            && let (Value::Lit(Literal::String(a)), Value::Lit(Literal::String(b))) =
+                                (&left, &right)
+                            && a.len().saturating_add(b.len()) > INVARIANT_STRING_LIMIT
+                        {
+                            return Err(Diagnostic::new(
+                                "SHK-R009",
+                                span,
+                                "compile-time invariant check exceeded allocation limit",
+                            )
+                            .into());
+                        }
+                        crate::standard::exact::binary(left, op, right, span)?
+                    }
                 }
             }
             Block(stmts, tail) => self.block(stmts, tail.as_deref(), env)?,
@@ -2040,6 +2159,7 @@ impl Session {
             measures: vec![],
             numeric_cache: HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         };
         let new = &stmts[start..];
         let eval = if let (Some(_), Some((Statement::Discard(last), rest))) =

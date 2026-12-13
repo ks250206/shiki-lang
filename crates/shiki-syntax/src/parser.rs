@@ -704,14 +704,14 @@ fn declarations(
                     if p.eat("=") {
                         let default_expr = p.expr(0, true)?;
                         if !field_defaults.contains_key(&field.text) {
+                            field_defaults.insert(field.text.clone(), default_expr.span);
                             default_fns.push(default_field_fn(
                                 &name,
                                 &generics,
                                 &field,
                                 &ty,
-                                default_expr.clone(),
+                                default_expr,
                             ));
-                            field_defaults.insert(field.text.clone(), default_expr);
                         }
                     }
                     if annotated || !arg.help.is_empty() {
@@ -1056,15 +1056,7 @@ fn declarations(
     )?;
     derive::auto_defaults(&structs, &traits, &functions, &mut impls);
     derive::witnesses(&traits, &mut functions, &mut impls);
-    let consts = resolve_constants(
-        p,
-        consts,
-        &mut functions,
-        &mut impls,
-        &mut traits,
-        &mut structs,
-        &enums,
-    )?;
+    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
@@ -1090,7 +1082,6 @@ fn resolve_constants(
     functions: &mut [Function],
     impls: &mut [Impl],
     traits: &mut [Trait],
-    structs: &mut [Struct],
     enums: &[Enum],
 ) -> Fallible<Vec<Const>> {
     if pending.is_empty() && p.const_uses.is_empty() {
@@ -1182,11 +1173,6 @@ fn resolve_constants(
                 .chain(&mut f.decreases)
                 .chain([&mut f.body])
             {
-                constant::substitute(e, uses, &lookup)?;
-            }
-        }
-        for s in structs.iter_mut() {
-            for e in s.defaults.values_mut() {
                 constant::substitute(e, uses, &lookup)?;
             }
         }

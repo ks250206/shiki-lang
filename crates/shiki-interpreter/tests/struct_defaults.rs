@@ -560,3 +560,199 @@ fn main() effects { Console } {
 "#;
     assert_eq!(run_linked(&[], src), "all stdlib options match\n");
 }
+
+#[test]
+fn closure_in_struct_default_with_const_and_linking_does_not_panic() {
+    // Regression test for P0-1: Arc::get_mut("fresh syntax") panic when a
+    // default expression contains a closure and const substitution or linking runs.
+    let lib = r#"
+const STEP: Int = 3
+pub struct Pipeline {
+  pub f: fn(Int) -> Int = fn(x: Int) -> Int { x + STEP },
+  pub scale: Int = 2,
+}
+"#;
+    let main_src = r#"
+import lib
+const BASE: Int = 10
+struct Local {
+  pub g: fn(Int) -> Int = fn(x: Int) -> Int { x * BASE },
+}
+fn main() effects { Console } {
+  let p = lib.Pipeline { .. }
+  let l = Local { .. }
+  println(((p.f)(4), (l.g)(5)))
+}
+"#;
+    assert_eq!(run_linked(&[("lib", lib)], main_src), "(7, 50)\n");
+
+    let standalone = r#"
+const STEP: Int = 1
+struct Runner {
+  pub f: fn(Int) -> Int = fn(x: Int) -> Int { x + STEP },
+}
+fn main() effects { Console } {
+  let r = Runner { .. }
+  println((r.f)(41))
+}
+"#;
+    assert_eq!(run(standalone), "42\n");
+}
+
+#[test]
+fn invariant_default_check_enforces_deterministic_step_and_allocation_budgets() {
+    // Regression test for P0-4: infinite loops and OOM doubling loops in guarded
+    // struct defaults must terminate deterministically with SHK-T012 in <100ms.
+    let cases = [
+        (
+            "infinite_loop",
+            r#"
+fn spin() -> Int {
+  while true {}
+  1
+}
+struct Bad {
+  pub x: Int = spin(),
+  invariant x > 0
+}
+fn main() {}
+"#,
+            "step budget",
+        ),
+        (
+            "doubling_array",
+            r#"
+fn blow_array() -> Int {
+  let mut a = [1]
+  while true {
+    a = a.concat(a)
+  }
+  a.len()
+}
+struct Bad {
+  pub x: Int = blow_array(),
+  invariant x > 0
+}
+fn main() {}
+"#,
+            "allocation limit",
+        ),
+        (
+            "doubling_string",
+            r#"
+fn blow_string() -> Int {
+  let mut s = "x"
+  while true {
+    s = s + s
+  }
+  s.len()
+}
+struct Bad {
+  pub x: Int = blow_string(),
+  invariant x > 0
+}
+fn main() {}
+"#,
+            "allocation limit",
+        ),
+    ];
+    for (label, src, expected_reason) in cases {
+        let start = std::time::Instant::now();
+        let err = check_err(src);
+        let elapsed = start.elapsed();
+        assert_eq!(err.code, "SHK-T012", "{label}: {err:?}");
+        assert!(
+            err.message.contains(expected_reason),
+            "{label}: expected '{expected_reason}' in {err:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "{label}: took too long ({elapsed:?})"
+        );
+    }
+}
+
+#[test]
+fn cycle_check_catches_closures_methods_and_generic_default_wrappers() {
+    // Regression test for P1-7: cycles via immediately-invoked closure,
+    // inherent method, and generic `[T: Default]` wrapper.
+    let closure_cycle = r#"
+struct A {
+  next: Option[A] = (fn() -> Option[A] { Some(A { .. }) })(),
+}
+fn main() {}
+"#;
+    let err = check_err(closure_cycle);
+    assert_eq!(err.code, "SHK-C004", "{err:?}");
+    assert!(
+        err.message.contains("cyclic default field value"),
+        "{err:?}"
+    );
+
+    let method_cycle = r#"
+struct Factory {}
+impl Factory {
+  fn make(self: Self) -> Option[M] { Some(M { .. }) }
+}
+struct M {
+  next: Option[M] = Factory {}.make(),
+}
+fn main() {}
+"#;
+    let err = check_err(method_cycle);
+    assert_eq!(err.code, "SHK-C004", "{err:?}");
+
+    let generic_wrapper_cycle = r#"
+fn mk[T: Default]() -> T { T.default() }
+struct B {
+  next: Option[B] = Some(mk()),
+}
+fn main() {}
+"#;
+    let err = check_err(generic_wrapper_cycle);
+    assert_eq!(err.code, "SHK-C004", "{err:?}");
+}
+
+#[test]
+fn direct_lowering_explains_default_struct_as_struct_value() {
+    // Regression test for P2-9: `Opts { .. }` without standard traits reports
+    // the exact same struct fallback reason as `Opts { x: 1 }`, never
+    // "standard traits" or "impl blocks", and an unused defaulted struct does
+    // not kick `main` out of direct lowering.
+    let bound_struct = r#"
+struct Opts {
+  pub x: Int = 1,
+}
+fn main() {
+  let _ = Opts { .. }
+}
+"#;
+    let plain_struct = r#"
+struct Opts {
+  pub x: Int = 1,
+}
+fn main() {
+  let _ = Opts { x: 1 }
+}
+"#;
+    let p_def = parse(bound_struct).unwrap();
+    let c_def = check(&p_def).unwrap();
+    let p_plain = parse(plain_struct).unwrap();
+    let c_plain = check(&p_plain).unwrap();
+    let reason_def = c_def.explain_native().unwrap().unwrap().1;
+    let reason_plain = c_plain.explain_native().unwrap().unwrap().1;
+    assert_eq!(reason_def, reason_plain);
+    assert_eq!(reason_def, "a value of type Opts");
+
+    let unused_struct = r#"
+struct Opts {
+  pub x: Int = 1,
+}
+fn main() effects { Console } {
+  println(1)
+}
+"#;
+    let p_unused = parse(unused_struct).unwrap();
+    let c_unused = check(&p_unused).unwrap();
+    assert_eq!(c_unused.explain_native().unwrap(), None);
+}
