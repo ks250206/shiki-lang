@@ -123,9 +123,27 @@ impl Machine {
   pub fn run(self: Self, events: Array[String]) -> Result[Array[String], String] {
     let mut cur = self.initial
     let mut trace = [cur]
+    if events.len() <= 1 {
+      for ev in events {
+        cur = self.step(cur, ev)?
+        trace = trace.push(cur)
+      }
+      return Ok(trace)
+    }
+    let mut table: Map[String, String] = Map.new()
+    for t in self.transitions {
+      let key = t.from.len().to_string() + ":" + t.from + ":" + t.event
+      table = table.insert(key, t.to)
+    }
     for ev in events {
-      cur = self.step(cur, ev)?
-      trace = trace.push(cur)
+      let key = cur.len().to_string() + ":" + cur + ":" + ev
+      match table.get(key) {
+        Some(next) => {
+          cur = next
+          trace = trace.push(cur)
+        }
+        None => return Err("no transition from '" + cur + "' on event '" + ev + "'"),
+      }
     }
     Ok(trace)
   }
@@ -134,18 +152,20 @@ impl Machine {
     let n = self.states.len()
     let mut id_map: Map[String, Int] = Map.new()
     for i in 0..<n { id_map = id_map.insert(self.states[i], i) }
-    let mut adj: Array[Array[Int]] = []
-    let mut seen: Array[Bool] = []
-    for _ in 0..<n {
-      adj = adj.push([])
-      seen = seen.push(false)
-    }
-    for t in self.transitions {
+    let mut head_edge: Array[Int] = (0..<n).map(fn(i: Int) { -1 }).collect()
+    let mut seen: Array[Bool] = (0..<n).map(fn(i: Int) { false }).collect()
+    let m = self.transitions.len()
+    let mut edge_to: Array[Int] = (0..<m).map(fn(i: Int) { 0 }).collect()
+    let mut edge_next: Array[Int] = (0..<m).map(fn(i: Int) { -1 }).collect()
+    let mut e = m - 1
+    while e >= 0 {
+      let t = self.transitions[e]
       let u = id_map.get(t.from).unwrap_or(0)
       let v = id_map.get(t.to).unwrap_or(0)
-      let mut row = adj[u]
-      row = row.push(v)
-      adj[u] = row
+      edge_to[e] = v
+      edge_next[e] = head_edge[u]
+      head_edge[u] = e
+      e -= 1
     }
     let start = id_map.get(self.initial).unwrap_or(0)
     seen[start] = true
@@ -155,12 +175,15 @@ impl Machine {
     while head < q.len() {
       let cur = q[head]
       head += 1
-      for nxt in adj[cur] {
+      let mut idx = head_edge[cur]
+      while idx >= 0 {
+        let nxt = edge_to[idx]
         if !seen[nxt] {
           seen[nxt] = true
           visited = visited.push(self.states[nxt])
           q = q.push(nxt)
         }
+        idx = edge_next[idx]
       }
     }
     visited

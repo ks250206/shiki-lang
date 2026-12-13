@@ -57,11 +57,11 @@ impl Checker<'_> {
                     .is_some_and(|(decl, _)| self.definitions.get(&name.span) == Some(decl)) => {}
             ExprKind::Closure(_) => {
                 for name in self.captures.get(&expr.span).into_iter().flatten() {
-                    let (ty, _, _) = self
+                    let (_, ty, _, _) = self
                         .locals
                         .iter()
                         .rev()
-                        .find_map(|scope| scope.get(name))
+                        .find(|(local, ..)| local == name)
                         .expect("resolved capture");
                     self.transfers.push((expr.span, ty.clone(), true));
                 }
@@ -124,7 +124,7 @@ impl Checker<'_> {
         if !matches!(&ty, Ty::Function(_, _, row) if row.async_callback) {
             return Err(expected());
         }
-        self.types.insert(arg.span, ty.clone());
+        self.types.push((arg.span, ty.clone()));
         Ok(ty)
     }
 

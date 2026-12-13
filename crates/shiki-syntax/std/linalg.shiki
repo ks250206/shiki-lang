@@ -226,9 +226,11 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
   let mut pivots: Array[Int] = []
   for i in 0..<n { pivots = pivots.push(i) }
   let mut sign = 1.0
+  let mut singular = false
   for k in 0..<n {
+    let row_k = k * n
     let mut piv = k
-    let mut max_val = u[k * n + k].abs()
+    let mut max_val = u[row_k + k].abs()
     for i in (k + 1)..<n {
       let v = u[i * n + k].abs()
       if v > max_val {
@@ -236,32 +238,39 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
         piv = i
       }
     }
-    if max_val <= tiny || max_val == 0.0 { return Err("matrix is singular") }
+    if max_val <= tiny || max_val == 0.0 {
+      singular = true
+      break
+    }
     if piv != k {
+      let row_piv = piv * n
       sign = -sign
       let tp = pivots[k]
       pivots[k] = pivots[piv]
       pivots[piv] = tp
       for j in 0..<n {
-        let tu = u[k * n + j]
-        u[k * n + j] = u[piv * n + j]
-        u[piv * n + j] = tu
+        let tu = u[row_k + j]
+        u[row_k + j] = u[row_piv + j]
+        u[row_piv + j] = tu
       }
       for j in 0..<k {
-        let tl = l[k * n + j]
-        l[k * n + j] = l[piv * n + j]
-        l[piv * n + j] = tl
+        let tl = l[row_k + j]
+        l[row_k + j] = l[row_piv + j]
+        l[row_piv + j] = tl
       }
     }
+    let diag = u[row_k + k]
     for i in (k + 1)..<n {
-      let factor = u[i * n + k] / u[k * n + k]
-      l[i * n + k] = factor
-      u[i * n + k] = 0.0
+      let row_i = i * n
+      let factor = u[row_i + k] / diag
+      l[row_i + k] = factor
+      u[row_i + k] = 0.0
       for j in (k + 1)..<n {
-        u[i * n + j] = u[i * n + j] - factor * u[k * n + j]
+        u[row_i + j] = u[row_i + j] - factor * u[row_k + j]
       }
     }
   }
+  if singular { return Err("matrix is singular") }
   Ok(LuFactor {
     l: Matrix.try_from(n, n, l)?,
     u: Matrix.try_from(n, n, u)?,
@@ -284,24 +293,32 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
   let ld = f.l.data
   let ud = f.u.data
   let mut y: Array[F64] = []
+  let mut x: Array[F64] = []
+  for _ in 0..<n {
+    y = y.push(0.0)
+    x = x.push(0.0)
+  }
   for i in 0..<n {
     let row = i * n
     let mut sum = b[piv[i]]
     for j in 0..<i { sum -= ld[row + j] * y[j] }
-    y = y.push(sum)
+    y[i] = sum
   }
-  let mut x: Array[F64] = []
-  for _ in 0..<n { x = x.push(0.0) }
+  let mut singular = false
   let mut i = n - 1
   while i >= 0 {
     let row = i * n
     let mut sum = y[i]
     for j in (i + 1)..<n { sum -= ud[row + j] * x[j] }
     let diag = ud[row + i]
-    if diag == 0.0 { return Err("matrix is singular") }
+    if diag == 0.0 {
+      singular = true
+      break
+    }
     x[i] = sum / diag
     i -= 1
   }
+  if singular { return Err("matrix is singular") }
   Ok(x)
 }
 
@@ -339,6 +356,7 @@ pub fn inv(a: Matrix) -> Result[Matrix, String] {
     y = y.push(0.0)
     x = x.push(0.0)
   }
+  let mut singular = false
   for col in 0..<n {
     for i in 0..<n {
       let row = i * n
@@ -352,12 +370,17 @@ pub fn inv(a: Matrix) -> Result[Matrix, String] {
       let mut sum = y[i]
       for j in (i + 1)..<n { sum -= ud[row + j] * x[j] }
       let diag = ud[row + i]
-      if diag == 0.0 { return Err("matrix is singular") }
+      if diag == 0.0 {
+        singular = true
+        break
+      }
       x[i] = sum / diag
       i -= 1
     }
+    if singular { break }
     for i in 0..<n { data[i * n + col] = x[i] }
   }
+  if singular { return Err("matrix is singular") }
   Matrix.try_from(n, n, data)
 }
 
@@ -503,6 +526,7 @@ fn check_rhs(b: Array[F64], n: Int) -> Result[Unit, String] {
 
 fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64], String] {
   let mut y: Array[F64] = []
+  for _ in 0..<n { y = y.push(0.0) }
   let mut err = 0
   for i in 0..<n {
     let row = i * n
@@ -522,7 +546,7 @@ fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64
       err = 3
       break
     }
-    y = y.push(v)
+    y[i] = v
   }
   if err == 1 { return Err("matrix entries must be finite") }
   if err == 2 { return Err("matrix is singular") }
@@ -537,24 +561,24 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
   if m < n { return Err("QR requires rows >= cols") }
   let mut r = a.data
   let mut q_mat = identity(m)?.data
+  let mut v: Array[F64] = []
+  for _ in 0..<m { v = v.push(0.0) }
   for k in 0..<n {
     let mut norm2 = 0.0
     for i in k..<m {
-      let v = r[i * n + k]
-      norm2 += v * v
+      let val = r[i * n + k]
+      norm2 += val * val
     }
     let norm = norm2.sqrt()
     if norm > 0.0 {
       let rk = r[k * n + k]
       let sign = if rk >= 0.0 { 1.0 } else { -1.0 }
       let u0 = rk + sign * norm
-      let mut v: Array[F64] = []
-      for _ in 0..<k { v = v.push(0.0) }
-      v = v.push(1.0)
+      v[k] = 1.0
       let mut vnorm2 = 1.0
       for i in (k + 1)..<m {
         let vi = r[i * n + k] / u0
-        v = v.push(vi)
+        v[i] = vi
         vnorm2 += vi * vi
       }
       let beta = 2.0 / vnorm2
@@ -604,16 +628,21 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   let tiny = max_abs(a.data) * m.to_f64() * 1e-15
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
+  let mut rank_def = false
   let mut i = n - 1
   while i >= 0 {
     let row = i * n
     let mut sum = rhs[i]
     for j in (i + 1)..<n { sum -= rd[row + j] * x[j] }
     let diag = rd[row + i]
-    if diag.abs() <= tiny || diag == 0.0 { return Err("rank-deficient matrix in least_squares") }
+    if diag.abs() <= tiny || diag == 0.0 {
+      rank_def = true
+      break
+    }
     x[i] = sum / diag
     i -= 1
   }
+  if rank_def { return Err("rank-deficient matrix in least_squares") }
   Ok(x)
 }
 

@@ -52,6 +52,8 @@ pub struct Wire {
     /// Values for absent keys, keyed by field name.
     pub default: BTreeMap<String, Fallback>,
     lookup: BTreeMap<String, String>,
+    /// Field names pre-sorted by external wire key (only populated when `rename` is non-empty).
+    lexical_order: Vec<String>,
 }
 
 impl Wire {
@@ -61,11 +63,23 @@ impl Wire {
         default: BTreeMap<String, Fallback>,
     ) -> Self {
         let lookup = rename.iter().map(|(f, k)| (k.clone(), f.clone())).collect();
+        let lexical_order = if rename.is_empty() {
+            vec![]
+        } else {
+            let mut sorted = order.clone();
+            sorted.sort_by(|a, b| {
+                let ka = rename.get(a).map_or(a.as_str(), String::as_str);
+                let kb = rename.get(b).map_or(b.as_str(), String::as_str);
+                ka.cmp(kb)
+            });
+            sorted
+        };
         Self {
             order,
             rename,
             default,
             lookup,
+            lexical_order,
         }
     }
     pub fn is_plain(&self) -> bool {
@@ -464,18 +478,46 @@ impl<'a> Reader<'a> {
             Shape::Array(item) => {
                 self.expect('[')?;
                 self.space();
-                let mut values = vec![];
-                if !self.eat(']') {
-                    loop {
-                        values.push(self.json(item)?);
-                        self.space();
-                        if self.eat(']') {
-                            break;
+                let packed_kind = match item.as_ref() {
+                    Shape::Int => Some(crate::array::Kind::Int),
+                    Shape::Float => Some(crate::array::Kind::Float),
+                    Shape::Bool => Some(crate::array::Kind::Bool),
+                    _ => None,
+                };
+                if let Some(kind) = packed_kind {
+                    let mut words = vec![];
+                    if !self.eat(']') {
+                        loop {
+                            let val = self.json(item)?;
+                            let word = match kind {
+                                crate::array::Kind::Int => val.integer() as u64,
+                                crate::array::Kind::Float => val.float().unwrap().to_bits(),
+                                crate::array::Kind::Bool => u64::from(val.truth()),
+                                crate::array::Kind::Char => unreachable!("packed char"),
+                            };
+                            words.push(word);
+                            self.space();
+                            if self.eat(']') {
+                                break;
+                            }
+                            self.expect(',')?;
                         }
-                        self.expect(',')?;
                     }
+                    Ok(V::Array(crate::array::Buffer::packed(kind, words), 1))
+                } else {
+                    let mut values = vec![];
+                    if !self.eat(']') {
+                        loop {
+                            values.push(self.json(item)?);
+                            self.space();
+                            if self.eat(']') {
+                                break;
+                            }
+                            self.expect(',')?;
+                        }
+                    }
+                    checked(V::array(values, Span::default()))
                 }
-                checked(V::array(values, Span::default()))
             }
             Shape::Tuple(fields) => variant(TUPLE, self.json_fields(fields)?),
             Shape::Record(name, fields, wire) => {
@@ -706,6 +748,25 @@ impl Shape {
                         out.push(':');
                         field.write(value, out, declared)?;
                     }
+                } else if wire.declared(fields, declared) {
+                    for (i, field) in wire.order.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        quote(wire.key(field), out)?;
+                        out.push(':');
+                        fields[field].write(&values[field], out, declared)?;
+                    }
+                } else if !wire.lexical_order.is_empty() && wire.lexical_order.len() == fields.len()
+                {
+                    for (i, field) in wire.lexical_order.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        quote(wire.key(field), out)?;
+                        out.push(':');
+                        fields[field].write(&values[field], out, declared)?;
+                    }
                 } else {
                     for (i, field) in wire.keys(fields, declared).into_iter().enumerate() {
                         if i > 0 {
@@ -870,7 +931,9 @@ impl<'a> Reader<'a> {
     fn columns(&mut self, delimiter: char) -> Data<V> {
         let names = self.header(delimiter, None)?;
         let width = names.len();
-        let mut columns = vec![Vec::new(); width];
+        let max_rows = 65_536 / width;
+        let est_rows = (self.rest.len() / (width * 6).max(8)).clamp(16, max_rows);
+        let mut columns: Vec<Vec<V>> = (0..width).map(|_| Vec::with_capacity(est_rows)).collect();
         let mut cells = Vec::with_capacity(width);
         while !self.rest.is_empty() {
             let n = columns[0].len();
@@ -1311,7 +1374,15 @@ impl Shape {
                     decimal: options.decimal,
                     header: options.header,
                 };
-                let mut output = String::with_capacity(256);
+                let row_count = match &args[0] {
+                    V::Array(rows, _) => rows.len(),
+                    _ => 0,
+                };
+                let cap = row_count
+                    .saturating_mul(columns.len())
+                    .saturating_mul(8)
+                    .clamp(256, MAX_BYTES);
+                let mut output = String::with_capacity(cap);
                 if options.bom {
                     output.push('\u{feff}');
                 }

@@ -251,8 +251,22 @@ fn array(v: &Value) -> &[Value] {
     };
     v
 }
+fn array_buffer(v: &Value) -> &crate::array::Buffer {
+    let Value::Array(v, _) = v else {
+        unreachable!("checked array")
+    };
+    v
+}
+fn array_len(v: &Value) -> usize {
+    array_buffer(v).len()
+}
 fn ints(v: &Value) -> Vec<i64> {
-    array(v).iter().map(Value::integer).collect()
+    match array_buffer(v) {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+            p.data.iter().map(|&w| w as i64).collect()
+        }
+        buf => buf.iter().map(Value::integer).collect(),
+    }
 }
 
 /// Serde names an unknown field or variant and lists the expected ones.

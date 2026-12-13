@@ -11,31 +11,91 @@ pub struct CacheEntry[V] {
   pub expires_at_ms: Int,
 }
 
-fn has_unique_keys[V](entries: Array[CacheEntry[V]]) -> Bool {
-  entries.iter().map(fn(e: CacheEntry[V]) { e.key }).to_sorted_set().len() == entries.len()
-}
-
+// Internal sequence counters track recency in O(log n); structural `==`
+// compares private metadata as well as entries, so compare `keys`/`peek` for
+// logical equivalence.
 pub struct TtlCache[V] {
-  entries: Array[CacheEntry[V]],
+  items: Map[String, (Int, Int, V)],
+  order: Map[Int, String],
+  expiries: Map[Int, Array[String]],
+  next_seq: Int,
   max_entries: Int,
-  invariant max_entries >= 1 && max_entries <= 65536 && entries.len() <= max_entries && has_unique_keys(entries)
+  invariant max_entries >= 1 && max_entries <= 65536 && items.len() <= max_entries && items.len() == order.len()
 }
 
 pub fn ttl_cache[V](capacity: Int) -> Result[TtlCache[V], String] {
   if capacity < 1 || capacity > 65536 {
     return Err("ttl_cache capacity must be in 1..=65536")
   }
-  TtlCache.try_from[V]([], capacity)
+  TtlCache.try_from[V](Map.new(), Map.new(), Map.new(), 0, capacity)
+}
+
+fn drop_expiry(expiries: Map[Int, Array[String]], exp: Int, key: String) -> Map[Int, Array[String]] {
+  match expiries.get(exp) {
+    Some(bucket) => {
+      if bucket.len() == 1 && bucket[0] == key {
+        return expiries.remove(exp)
+      }
+      let mut kept: Array[String] = []
+      for k in bucket {
+        if k != key { kept = kept.push(k) }
+      }
+      if kept.is_empty() { expiries.remove(exp) } else { expiries.insert(exp, kept) }
+    }
+    None => expiries,
+  }
+}
+
+fn add_expiry(expiries: Map[Int, Array[String]], exp: Int, key: String) -> Map[Int, Array[String]] {
+  match expiries.get(exp) {
+    Some(bucket) => expiries.insert(exp, bucket.push(key)),
+    None => expiries.insert(exp, [key]),
+  }
+}
+
+fn prune_maps[V](
+  items_in: Map[String, (Int, Int, V)],
+  order_in: Map[Int, String],
+  expiries_in: Map[Int, Array[String]],
+  now_ms: Int,
+) -> (Map[String, (Int, Int, V)], Map[Int, String], Map[Int, Array[String]], Bool) {
+  let mut items = items_in
+  let mut order = order_in
+  let mut expiries = expiries_in
+  let mut changed = false
+  while true {
+    match expiries.min() {
+      Some((exp, bucket)) => {
+        if exp > now_ms { break }
+        changed = true
+        expiries = expiries.remove(exp)
+        for k in bucket {
+          match items.get(k) {
+            Some((seq, cur_exp, _)) => {
+              if cur_exp == exp {
+                items = items.remove(k)
+                order = order.remove(seq)
+              }
+            }
+            None => (),
+          }
+        }
+      }
+      None => break,
+    }
+  }
+  (items, order, expiries, changed)
 }
 
 impl[V] TtlCache[V] {
-  pub fn len(self: Self) -> Int { self.entries.len() }
-  pub fn is_empty(self: Self) -> Bool { self.entries.is_empty() }
+  pub fn len(self: Self) -> Int { self.items.len() }
+  pub fn is_empty(self: Self) -> Bool { self.items.is_empty() }
   pub fn capacity(self: Self) -> Int { self.max_entries }
 
   pub fn prune(self: Self, now_ms: Int) -> Self {
-    let kept = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.expires_at_ms > now_ms }).collect()
-    TtlCache.try_from[V](kept, self.max_entries).unwrap()
+    let (items, order, expiries, changed) = prune_maps(self.items, self.order, self.expiries, now_ms)
+    if !changed { return self }
+    TtlCache.try_from[V](items, order, expiries, self.next_seq, self.max_entries).unwrap()
   }
 
   pub fn put(self: Self, key: String, value: V, ttl_ms: Int, now_ms: Int) -> Result[Self, String] {
@@ -46,49 +106,87 @@ impl[V] TtlCache[V] {
       return Err("cache expiration timestamp overflow")
     }
     let expires_at = now_ms + ttl_ms
-    let mut kept = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.key != key && e.expires_at_ms > now_ms }).collect()
-    if kept.len() >= self.max_entries {
-      kept = kept.slice(1, kept.len()).unwrap_or([])
+    let (items0, order0, expiries0, _) = prune_maps(self.items, self.order, self.expiries, now_ms)
+    let mut items = items0
+    let mut order = order0
+    let mut expiries = expiries0
+    match items.get(key) {
+      Some((old_seq, old_exp, _)) => {
+        order = order.remove(old_seq)
+        expiries = drop_expiry(expiries, old_exp, key)
+      }
+      None => {
+        if items.len() >= self.max_entries {
+          match order.min() {
+            Some((evict_seq, evict_key)) => {
+              order = order.remove(evict_seq)
+              match items.get(evict_key) {
+                Some((_, evict_exp, _)) => {
+                  expiries = drop_expiry(expiries, evict_exp, evict_key)
+                }
+                None => (),
+              }
+              items = items.remove(evict_key)
+            }
+            None => (),
+          }
+        }
+      }
     }
-    kept = kept.push(CacheEntry { key: key, value: value, expires_at_ms: expires_at })
-    TtlCache.try_from[V](kept, self.max_entries)
+    let seq = self.next_seq
+    items = items.insert(key, (seq, expires_at, value))
+    order = order.insert(seq, key)
+    expiries = add_expiry(expiries, expires_at, key)
+    TtlCache.try_from[V](items, order, expiries, seq + 1, self.max_entries)
   }
 
   pub fn peek(self: Self, key: String, now_ms: Int) -> Option[V] {
-    for e in self.entries {
-      if e.key == key {
-        if e.expires_at_ms > now_ms { return Some(e.value) }
-        return None
-      }
+    match self.items.get(key) {
+      Some((_, exp, v)) => if exp > now_ms { Some(v) } else { None },
+      None => None,
     }
-    None
   }
 
   pub fn get(self: Self, key: String, now_ms: Int) -> (Option[V], Self) {
-    let mut found: Option[CacheEntry[V]] = None
-    for e in self.entries {
-      if e.key == key {
-        if e.expires_at_ms > now_ms { found = Some(e) }
-        break
+    let (items0, order0, expiries, changed) = prune_maps(self.items, self.order, self.expiries, now_ms)
+    match items0.get(key) {
+      Some((old_seq, exp, v)) => {
+        if !changed && order0.max_key() == Some(old_seq) {
+          return (Some(v), self)
+        }
+        let seq = self.next_seq
+        let order = order0.remove(old_seq).insert(seq, key)
+        let items = items0.insert(key, (seq, exp, v))
+        (Some(v), TtlCache.try_from[V](items, order, expiries, seq + 1, self.max_entries).unwrap())
       }
-    }
-    let rest = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.key != key && e.expires_at_ms > now_ms }).collect()
-    match found {
-      Some(hit) => {
-        let updated = rest.push(hit)
-        (Some(hit.value), TtlCache.try_from[V](updated, self.max_entries).unwrap())
+      None => {
+        if !changed { return (None, self) }
+        (None, TtlCache.try_from[V](items0, order0, expiries, self.next_seq, self.max_entries).unwrap())
       }
-      None => (None, TtlCache.try_from[V](rest, self.max_entries).unwrap()),
     }
   }
 
   pub fn remove(self: Self, key: String) -> Self {
-    let kept = self.entries.iter().filter(fn(e: CacheEntry[V]) { e.key != key }).collect()
-    TtlCache.try_from[V](kept, self.max_entries).unwrap()
+    match self.items.get(key) {
+      Some((old_seq, old_exp, _)) => {
+        let items = self.items.remove(key)
+        let order = self.order.remove(old_seq)
+        let expiries = drop_expiry(self.expiries, old_exp, key)
+        TtlCache.try_from[V](items, order, expiries, self.next_seq, self.max_entries).unwrap()
+      }
+      None => self,
+    }
   }
 
   pub fn keys(self: Self, now_ms: Int) -> Array[String] {
-    self.entries.iter().filter(fn(e: CacheEntry[V]) { e.expires_at_ms > now_ms }).map(fn(e: CacheEntry[V]) { e.key }).collect()
+    let mut out: Array[String] = []
+    for k in self.order.values() {
+      match self.items.get(k) {
+        Some((_, exp, _)) => if exp > now_ms { out = out.push(k) },
+        None => (),
+      }
+    }
+    out
   }
 }
 

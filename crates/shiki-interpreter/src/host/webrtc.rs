@@ -29,7 +29,7 @@ impl Policy {
 
 #[cfg(feature = "webrtc")]
 mod data {
-    use super::super::{LIMIT, Result, Span, Value, array, int, string, text};
+    use super::super::{LIMIT, Result, Span, Value, array, array_buffer, array_len, string, text};
     use std::{net::SocketAddr, time::Instant};
     use str0m::{
         Candidate, Event, Input, Output, Rtc,
@@ -52,11 +52,7 @@ mod data {
         frames
             .iter()
             .map(|v| {
-                let len = if binary {
-                    array(v).len()
-                } else {
-                    text(v).len()
-                };
+                let len = if binary { array_len(v) } else { text(v).len() };
                 // This SCTP backend does not deliver zero-length writes.
                 if len == 0 {
                     return Err("WebRTC messages must not be empty".into());
@@ -66,13 +62,23 @@ mod data {
                 }
                 total += len;
                 if binary {
-                    array(v)
-                        .iter()
-                        .map(|n| {
-                            u8::try_from(n.integer())
-                                .map_err(|_| "WebRTC expects bytes in 0..255".into())
-                        })
-                        .collect()
+                    match array_buffer(v) {
+                        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => p
+                            .data
+                            .iter()
+                            .map(|&w| {
+                                u8::try_from(w as i64)
+                                    .map_err(|_| "WebRTC expects bytes in 0..255".into())
+                            })
+                            .collect(),
+                        buf => buf
+                            .iter()
+                            .map(|n| {
+                                u8::try_from(n.integer())
+                                    .map_err(|_| "WebRTC expects bytes in 0..255".into())
+                            })
+                            .collect(),
+                    }
                 } else {
                     Ok(text(v).as_bytes().to_vec())
                 }
@@ -85,11 +91,7 @@ mod data {
             .into_iter()
             .map(|frame| -> Result<Value> {
                 if binary {
-                    Value::array(
-                        frame.into_iter().map(|v| int(i64::from(v))).collect(),
-                        Span::default(),
-                    )
-                    .map_err(|d| d.message.into())
+                    Ok(Value::packed_bytes(&frame))
                 } else {
                     Ok(string(String::from_utf8(frame)?))
                 }

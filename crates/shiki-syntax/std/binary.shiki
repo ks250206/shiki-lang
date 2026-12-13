@@ -140,20 +140,15 @@ impl Reader {
   }
 }
 
-fn concat_range(chunks: Array[Array[Int]], lo: Int, hi: Int) -> Array[Int] {
-  let count = hi - lo
-  if count <= 0 { return [] }
-  if count == 1 { return chunks[lo] }
-  let mid = lo + count / 2
-  concat_range(chunks, lo, mid).concat(concat_range(chunks, mid, hi))
-}
-
 impl Writer {
   pub fn len(self: Self) -> Int { self.total_len }
   pub fn to_bytes(self: Self) -> Array[Int] {
     if self.total_len == 0 { return [] }
-    let arr = self.chunks.iter().collect()
-    concat_range(arr, 0, arr.len())
+    let mut out: Array[Int] = []
+    for chunk in self.chunks.iter() {
+      out = out.concat(chunk)
+    }
+    out
   }
 
   pub fn write_bytes(self: Self, chunk: Array[Int]) -> Result[Self, String] {

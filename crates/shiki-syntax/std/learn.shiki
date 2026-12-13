@@ -153,7 +153,10 @@ fn pow2_scale(m: F64) -> F64 {
 }
 
 fn scaled(xs: Array[F64], s: F64) -> Array[F64] {
-  xs.iter().map(fn(v: F64) { v / s }).collect()
+  let n = xs.len()
+  let mut out: Array[F64] = []
+  for i in 0..<n { out = out.push(xs[i] / s) }
+  out
 }
 
 // Squared distance between row i of x (width d) and row j of c.
@@ -169,11 +172,15 @@ fn dist2(x: Array[F64], i: Int, c: Array[F64], j: Int, d: Int) -> F64 {
 }
 
 fn zeros(n: Int) -> Array[F64] {
-  (0..<n).map(fn(i: Int) { 0.0 }).collect()
+  let mut out: Array[F64] = []
+  for _ in 0..<n { out = out.push(0.0) }
+  out
 }
 
 fn izeros(n: Int) -> Array[Int] {
-  (0..<n).map(fn(i: Int) { 0 }).collect()
+  let mut out: Array[Int] = []
+  for _ in 0..<n { out = out.push(0) }
+  out
 }
 
 fn argmax(xs: Array[F64]) -> Int {
@@ -230,8 +237,8 @@ fn pexp(x: F64) -> F64 {
 fn pln(x: F64) -> F64 {
   let mut m = x
   let mut k = 0
-  let big = pow2(64)
-  let small = pow2(-64)
+  let big = 18446744073709551616.0
+  let small = 1.0 / big
   while m >= big {
     m = m * small
     k += 64
@@ -561,20 +568,46 @@ pub fn dbscan(rows: Array[Array[F64]], eps: F64, min_samples: Int) -> Result[Dbs
   let s = pow2_scale(max_abs(t.x))
   let x = scaled(t.x, s)
   let radius = eps / s
-  let mut neighbors: Array[Array[Int]] = []
-  let mut total = 0
-  for i in 0..<n {
-    let mut near: Array[Int] = []
-    for j in 0..<n {
-      if dist2(x, i, x, j, d).sqrt() <= radius { near = near.push(j) }
-    }
-    total += near.len()
-    if total > max_values() {
-      return Err("DBSCAN neighbourhoods exceed 4194304 pairs; decrease eps")
-    }
-    neighbors = neighbors.push(near)
+  let mut pairs_u: Array[Int] = []
+  let mut pairs_v: Array[Int] = []
+  let mut deg: Array[Int] = (0..<n).map(fn(i: Int) { 1 }).collect()
+  let mut total = n
+  if total > max_values() {
+    return Err("DBSCAN neighbourhoods exceed 4194304 pairs; decrease eps")
   }
-  let core: Array[Bool] = neighbors.iter().map(fn(v: Array[Int]) { v.len() >= min_samples }).collect()
+  for i in 0..<n {
+    for j in (i + 1)..<n {
+      if dist2(x, i, x, j, d).sqrt() <= radius {
+        total += 2
+        if total > max_values() {
+          return Err("DBSCAN neighbourhoods exceed 4194304 pairs; decrease eps")
+        }
+        deg[i] += 1
+        deg[j] += 1
+        pairs_u = pairs_u.push(i)
+        pairs_v = pairs_v.push(j)
+      }
+    }
+  }
+  let mut off = izeros(n + 1)
+  for i in 0..<n { off[i + 1] = off[i] + deg[i] }
+  let mut adj = izeros(total)
+  let mut cur = off.slice(0, n).unwrap_or([])
+  let mut p_idx = 0
+  let p_len = pairs_u.len()
+  for i in 0..<n {
+    adj[cur[i]] = i
+    cur[i] += 1
+    while p_idx < p_len && pairs_u[p_idx] == i {
+      let j = pairs_v[p_idx]
+      adj[cur[i]] = j
+      cur[i] += 1
+      adj[cur[j]] = i
+      cur[j] += 1
+      p_idx += 1
+    }
+  }
+  let core: Array[Bool] = deg.iter().map(fn(c: Int) { c >= min_samples }).collect()
   let mut labels: Array[Int] = (0..<n).map(fn(i: Int) { -1 }).collect()
   let mut clusters = 0
   for i in 0..<n {
@@ -588,7 +621,8 @@ pub fn dbscan(rows: Array[Array[F64]], eps: F64, min_samples: Int) -> Result[Dbs
         let p = queue[head]
         head += 1
         if core[p] {
-          for q in neighbors[p] {
+          for e in off[p]..<off[p + 1] {
+            let q = adj[e]
             if labels[q] < 0 {
               labels[q] = id
               queue = queue.push(q)
@@ -815,16 +849,17 @@ fn best_split(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes:
   let idx = orders[0]
   let m = idx.len()
   let mut best_f = -1
-  let mut best_t = 0.0
+  let mut best_a = 0.0
+  let mut best_b = 0.0
   let mut best_gain = 0.0
   if classes == 0 {
     let mut mean = 0.0
-    for i in idx { mean += y[i] }
+    for k in 0..<m { mean += y[idx[k]] }
     mean = mean / m.to_f64()
     let mut tot = 0.0
     let mut tot2 = 0.0
-    for i in idx {
-      let r = y[i] - mean
+    for k in 0..<m {
+      let r = y[idx[k]] - mean
       tot += r
       tot2 += r * r
     }
@@ -833,17 +868,20 @@ fn best_split(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes:
       return (-1, 0.0, 0.0)
     }
     let floor = parent * 1.0e-12
-    for f in features {
+    for fi in 0..<features.len() {
+      let f = features[fi]
       let order = orders[f]
       let mut s1 = 0.0
       let mut s2 = 0.0
+      let mut prev_i = order[0]
+      let mut prev_a = x[prev_i * d + f]
       for p in 1..<m {
-        let r = y[order[p - 1]] - mean
+        let r = y[prev_i] - mean
         s1 += r
         s2 += r * r
-        let a = x[order[p - 1] * d + f]
-        let b = x[order[p] * d + f]
-        if a < b && p >= leaf && m - p >= leaf {
+        let cur_i = order[p]
+        let b = x[cur_i * d + f]
+        if prev_a < b && p >= leaf && m - p >= leaf {
           let nl = p.to_f64()
           let nr = (m - p).to_f64()
           let r1 = tot - s1
@@ -852,63 +890,76 @@ fn best_split(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes:
           let gain = parent - child
           if gain > best_gain && gain > floor {
             best_f = f
-            best_t = midpoint(a, b)
+            best_a = prev_a
+            best_b = b
             best_gain = gain
           }
         }
+        prev_i = cur_i
+        prev_a = b
       }
     }
+    let best_t = if best_f >= 0 { midpoint(best_a, best_b) } else { 0.0 }
     return (best_f, best_t, best_gain)
   }
   let mut counts = izeros(classes)
-  for i in idx { counts[labels[i]] += 1 }
+  for k in 0..<m { counts[labels[idx[k]]] += 1 }
   let mut sq = 0
-  for c in counts { sq += c * c }
+  for c in 0..<classes { sq += counts[c] * counts[c] }
   let parent = m.to_f64() - sq.to_f64() / m.to_f64()
   if sq == m * m {
     return (-1, 0.0, 0.0)
   }
   let floor = parent * 1.0e-12
-  for f in features {
+  for fi in 0..<features.len() {
+    let f = features[fi]
     let order = orders[f]
     let mut left = izeros(classes)
     let mut right = counts
     let mut sl = 0
     let mut sr = sq
+    let mut prev_i = order[0]
+    let mut prev_a = x[prev_i * d + f]
     for p in 1..<m {
-      let c = labels[order[p - 1]]
+      let c = labels[prev_i]
       sl += 2 * left[c] + 1
       left[c] += 1
       sr -= 2 * right[c] - 1
       right[c] -= 1
-      let a = x[order[p - 1] * d + f]
-      let b = x[order[p] * d + f]
-      if a < b && p >= leaf && m - p >= leaf {
+      let cur_i = order[p]
+      let b = x[cur_i * d + f]
+      if prev_a < b && p >= leaf && m - p >= leaf {
         let nl = p.to_f64()
         let nr = (m - p).to_f64()
         let child = (nl - sl.to_f64() / nl) + (nr - sr.to_f64() / nr)
         let gain = parent - child
         if gain > best_gain && gain > floor {
           best_f = f
-          best_t = midpoint(a, b)
+          best_a = prev_a
+          best_b = b
           best_gain = gain
         }
       }
+      prev_i = cur_i
+      prev_a = b
     }
   }
+  let best_t = if best_f >= 0 { midpoint(best_a, best_b) } else { 0.0 }
   (best_f, best_t, best_gain)
 }
 
 fn leaf_value(y: Array[F64], labels: Array[Int], classes: Int, idx: Array[Int]) -> Array[F64] {
-  let m = idx.len().to_f64()
+  let m = idx.len()
+  let mf = m.to_f64()
   if classes == 0 {
     let mut s = 0.0
-    for i in idx { s += y[i] }
-    return [s / m]
+    for k in 0..<m { s += y[idx[k]] }
+    return [s / mf]
   }
   let mut counts = zeros(classes)
-  for i in idx { counts[labels[i]] += 1.0 }
-  counts.iter().map(fn(c: F64) { c / m }).collect()
+  for k in 0..<m { counts[labels[idx[k]]] += 1.0 }
+  for c in 0..<classes { counts[c] = counts[c] / mf }
+  counts
 }
 
 // Grow a tree on `samples` with an explicit stack (left subtree first).
@@ -918,15 +969,23 @@ fn grow(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes: Int, 
   let width = if classes == 0 { 1 } else { classes }
   let n = x.len() / d
   let mut copies = izeros(n)
-  for i in samples { copies[i] += 1 }
-  let mult = copies
-  let root: Array[Array[Int]] = sorted.iter().map(fn(order: Array[Int]) {
-      let mut out: Array[Int] = []
-      for i in order {
-        for _ in 0..<mult[i] { out = out.push(i) }
-      }
-      out
-    }).collect()
+  let mut unique_count = 0
+  for i in samples {
+    if copies[i] == 0 { unique_count += 1 }
+    copies[i] += 1
+  }
+  let root: Array[Array[Int]] = if samples.len() == n && unique_count == n {
+    sorted
+  } else {
+    let mult = copies
+    sorted.iter().map(fn(order: Array[Int]) {
+        let mut out: Array[Int] = []
+        for i in order {
+          for _ in 0..<mult[i] { out = out.push(i) }
+        }
+        out
+      }).collect()
+  }
   let mut rng = r
   let mut feature = [-1]
   let mut threshold = [0.0]
@@ -935,25 +994,29 @@ fn grow(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes: Int, 
   let mut value = zeros(width)
   let mut importance = zeros(d)
   // stamp[i] == node marks row i as going left at that node.
-  let mut stamp: Array[Int] = (0..<n).map(fn(i: Int) { -1 }).collect()
+  let mut stamp: Array[Int] = []
+  for _ in 0..<n { stamp = stamp.push(-1) }
   let mut stack_node = [0]
   let mut stack_depth = [0]
   let mut stack_orders = [root]
+  let mut sp = 1
   let all = all_rows(d)
-  while !stack_node.is_empty() {
-    let top = stack_node.len() - 1
-    let node = stack_node[top]
-    let depth = stack_depth[top]
-    let orders = stack_orders[top]
-    stack_node = stack_node.slice(0, top).unwrap_or([])
-    stack_depth = stack_depth.slice(0, top).unwrap_or([])
-    stack_orders = stack_orders.slice(0, top).unwrap_or([])
+  while sp > 0 {
+    sp -= 1
+    let node = stack_node[sp]
+    let depth = stack_depth[sp]
+    let orders = stack_orders[sp]
+    stack_orders[sp] = []
     let idx = orders[0]
-    let v = leaf_value(y, labels, classes, idx)
-    for c in 0..<width {
-      value[node * width + c] = if classes == 0 { v[c] * unscale } else { v[c] }
-    }
     let m = idx.len()
+    if classes == 0 {
+      let mut s = 0.0
+      for k in 0..<m { s += y[idx[k]] }
+      value[node] = s / m.to_f64() * unscale
+    } else {
+      let v = leaf_value(y, labels, classes, idx)
+      for c in 0..<width { value[node * width + c] = v[c] }
+    }
     if depth < o.max_depth && m >= o.min_samples_split && m >= 2 * o.min_samples_leaf {
       let mut candidates = all
       if o.max_features > 0 && o.max_features < d {
@@ -963,17 +1026,22 @@ fn grow(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes: Int, 
       }
       let (f, t, gain) = best_split(x, d, y, labels, classes, orders, candidates, o.min_samples_leaf)
       if f >= 0 {
-        for i in idx {
-          if x[i * d + f] <= t { stamp[i] = node }
+        for k in 0..<m {
+          let row = idx[k]
+          if x[row * d + f] <= t { stamp[row] = node }
         }
         let marks = stamp
+        let part_count = if depth + 1 >= o.max_depth { 1 } else { orders.len() }
         let mut lo: Array[Array[Int]] = []
         let mut ro: Array[Array[Int]] = []
-        for order in orders {
+        for oi in 0..<part_count {
+          let order = orders[oi]
+          let olen = order.len()
           let mut a: Array[Int] = []
           let mut b: Array[Int] = []
-          for i in order {
-            if marks[i] == node { a = a.push(i) } else { b = b.push(i) }
+          for k in 0..<olen {
+            let row = order[k]
+            if marks[row] == node { a = a.push(row) } else { b = b.push(row) }
           }
           lo = lo.push(a)
           ro = ro.push(b)
@@ -991,12 +1059,26 @@ fn grow(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes: Int, 
           right = right.push(-1)
           for c in 0..<width { value = value.push(0.0) }
         }
-        stack_node = stack_node.push(l + 1)
-        stack_depth = stack_depth.push(depth + 1)
-        stack_orders = stack_orders.push(ro)
-        stack_node = stack_node.push(l)
-        stack_depth = stack_depth.push(depth + 1)
-        stack_orders = stack_orders.push(lo)
+        if sp < stack_node.len() {
+          stack_node[sp] = l + 1
+          stack_depth[sp] = depth + 1
+          stack_orders[sp] = ro
+        } else {
+          stack_node = stack_node.push(l + 1)
+          stack_depth = stack_depth.push(depth + 1)
+          stack_orders = stack_orders.push(ro)
+        }
+        sp += 1
+        if sp < stack_node.len() {
+          stack_node[sp] = l
+          stack_depth[sp] = depth + 1
+          stack_orders[sp] = lo
+        } else {
+          stack_node = stack_node.push(l)
+          stack_depth = stack_depth.push(depth + 1)
+          stack_orders = stack_orders.push(lo)
+        }
+        sp += 1
       }
     }
   }
@@ -1022,6 +1104,23 @@ fn leaf_of(tree: Tree, x: Array[F64], i: Int, d: Int) -> Int {
   node
 }
 
+fn leaves_of(tree: Tree, x: Array[F64], n: Int, d: Int) -> Array[Int] {
+  let tf = tree.feature
+  let tt = tree.threshold
+  let tl = tree.left
+  let tr = tree.right
+  let mut out: Array[Int] = []
+  for i in 0..<n {
+    let base = i * d
+    let mut node = 0
+    while tf[node] >= 0 {
+      if x[base + tf[node]] <= tt[node] { node = tl[node] } else { node = tr[node] }
+    }
+    out = out.push(node)
+  }
+  out
+}
+
 fn tree_output(tree: Tree, row: Array[F64]) -> Array[F64] {
   let node = leaf_of(tree, row, 0, row.len())
   let w = if tree.classes == 0 { 1 } else { tree.classes }
@@ -1029,7 +1128,9 @@ fn tree_output(tree: Tree, row: Array[F64]) -> Array[F64] {
 }
 
 fn all_rows(n: Int) -> Array[Int] {
-  (0..<n).map(fn(i: Int) { i }).collect()
+  let mut out: Array[Int] = []
+  for i in 0..<n { out = out.push(i) }
+  out
 }
 
 pub fn fit_tree_regressor(rows: Array[Array[F64]], y: Array[F64], options: TreeOptions) -> Result[Tree, String] {
@@ -1288,20 +1389,25 @@ pub fn fit_boosting_regressor(rows: Array[Array[F64]], y: Array[F64], options: B
   let ys = scaled(y, s)
   let base = mean_of(ys)
   let sorted = presort(t.x, n, t.d)
-  let mut f: Array[F64] = (0..<n).map(fn(i: Int) { base }).collect()
+  let full_rows = all_rows(n)
+  let mut f: Array[F64] = []
+  for _ in 0..<n { f = f.push(base) }
   let mut rng = random.rng(options.seed)
   let mut trees: Array[Tree] = []
   let mut losses: Array[F64] = []
+  let lr = options.learning_rate
   for round in 0..<options.rounds {
-    let (sample, next) = round_rows(n, options.subsample, rng)?
-    let fitted = f
-    let residual: Array[F64] = (0..<n).map(fn(i: Int) { ys[i] - fitted[i] }).collect()
+    let (sample, next) = if options.subsample >= 1.0 { (full_rows, rng) } else { round_rows(n, options.subsample, rng)? }
+    let mut residual: Array[F64] = []
+    for i in 0..<n { residual = residual.push(ys[i] - f[i]) }
     let rs = pow2_scale(max_abs(residual))
     let (tree, after) = grow(t.x, t.d, scaled(residual, rs), [], 0, sample, sorted, to, rs, next)?
     rng = after
+    let leaves = leaves_of(tree, t.x, n, t.d)
+    let tv = tree.value
     let mut sq = 0.0
     for i in 0..<n {
-      f[i] += options.learning_rate * tree.value[leaf_of(tree, t.x, i, t.d)]
+      f[i] += lr * tv[leaves[i]]
       let e = ys[i] - f[i]
       sq += e * e
     }
@@ -1335,64 +1441,201 @@ pub fn fit_boosting_classifier(rows: Array[Array[F64]], labels: Array[Int], clas
   let nf = n.to_f64()
   let init: Array[F64] = if k == 1 { [pln(counts[1] / counts[0])] } else { counts.iter().map(fn(c: F64) { pln(c / nf) }).collect() }
   let sorted = presort(t.x, n, t.d)
-  let mut f: Array[F64] = (0..<(n * k)).map(fn(i: Int) { init[i % k] }).collect()
+  let full_rows = all_rows(n)
+  let mut f: Array[F64] = []
+  for i in 0..<(n * k) { f = f.push(init[i % k]) }
   let mut rng = random.rng(options.seed)
   let mut trees: Array[Tree] = []
   let mut losses: Array[F64] = []
   let newton = if k == 1 { 1.0 } else { (k - 1).to_f64() / k.to_f64() }
+  let lr = options.learning_rate
+  let init_prob: Array[F64] = if k == 1 { [sigmoid(init[0])] } else { softmax(init) }
+  let mut probs: Array[F64] = []
+  for i in 0..<(n * k) { probs = probs.push(init_prob[i % k]) }
   for round in 0..<options.rounds {
-    let (sample, next) = round_rows(n, options.subsample, rng)?
+    let (sample, next) = if options.subsample >= 1.0 { (full_rows, rng) } else { round_rows(n, options.subsample, rng)? }
     rng = next
-    let scores = f
-    let probs: Array[Array[F64]] = (0..<n).map(fn(i: Int) {
-        if k == 1 { [sigmoid(scores[i])] } else { softmax(scores.slice(i * k, i * k + k).unwrap_or([])) }
-      }).collect()
     let mut updates: Array[Tree] = []
+    let mut round_leaves: Array[Array[Int]] = []
     for c in 0..<k {
       let target = if k == 1 { 1 } else { c }
-      let residual: Array[F64] = (0..<n).map(fn(i: Int) { (if labels[i] == target { 1.0 } else { 0.0 }) - probs[i][c] }).collect()
+      let mut residual: Array[F64] = []
+      for i in 0..<n {
+        let mut y_t = 0.0
+        if labels[i] == target { y_t = 1.0 }
+        residual = residual.push(y_t - probs[i * k + c])
+      }
       let (tree, after) = grow(t.x, t.d, residual, [], 0, sample, sorted, to, 1.0, rng)?
       rng = after
+      let leaves = leaves_of(tree, t.x, n, t.d)
+      let tf = tree.feature
+      let n_nodes = tf.len()
       // One Newton step per leaf over the rows of this round.
-      let mut num = zeros(tree.feature.len())
-      let mut den = zeros(tree.feature.len())
-      for i in sample {
-        let leaf = leaf_of(tree, t.x, i, t.d)
-        let r = residual[i]
+      let mut num = zeros(n_nodes)
+      let mut den = zeros(n_nodes)
+      let slen = sample.len()
+      for si in 0..<slen {
+        let row = sample[si]
+        let leaf = leaves[row]
+        let r = residual[row]
         num[leaf] += r
         den[leaf] += r.abs() * (1.0 - r.abs())
       }
       let mut value = tree.value
-      for node in 0..<tree.feature.len() {
-        if tree.feature[node] < 0 {
-          value[node] = if den[node].abs() < 1.0e-150 { 0.0 } else { newton * num[node] / den[node] }
+      for node in 0..<n_nodes {
+        if tf[node] < 0 {
+          if den[node].abs() < 1.0e-150 {
+            value[node] = 0.0
+          } else {
+            value[node] = newton * num[node] / den[node]
+          }
         }
       }
-      for v in value {
-        if !v.is_finite() {
-          return Err("non-finite boosting leaf value")
-        }
+      let mut ok = true
+      for node in 0..<n_nodes {
+        if !value[node].is_finite() { ok = false; break }
       }
-      updates = updates.push(Tree { classes: 0, features: t.d, feature: tree.feature, threshold: tree.threshold, left: tree.left, right: tree.right, value: value, importance: tree.importance })
+      if !ok {
+        return Err("non-finite boosting leaf value")
+      }
+      updates = updates.push(Tree { classes: 0, features: t.d, feature: tf, threshold: tree.threshold, left: tree.left, right: tree.right, value: value, importance: tree.importance })
+      round_leaves = round_leaves.push(leaves)
+    }
+    for c in 0..<k {
+      let tv = updates[c].value
+      let leaves = round_leaves[c]
+      for i in 0..<n {
+        f[i * k + c] += lr * tv[leaves[i]]
+      }
     }
     let mut total = 0.0
-    for i in 0..<n {
-      for c in 0..<k {
-        let tree = updates[c]
-        f[i * k + c] += options.learning_rate * tree.value[leaf_of(tree, t.x, i, t.d)]
+    if k == 1 {
+      let big = 18446744073709551616.0
+      let small = 1.0 / big
+      let lo_prob = 1.0e-15
+      let hi_prob = 1.0 - 1.0e-15
+      for i in 0..<n {
+        let z = f[i]
+        let mut ex_in = z
+        if z >= 0.0 { ex_in = 0.0 - z }
+        let mut ev = 0.0
+        if ex_in > 709.782712893384 {
+          ev = 1.0 / 0.0
+        } else if ex_in >= -745.1332191019411 {
+          let mut adj = 0.5
+          if ex_in < 0.0 { adj = -0.5 }
+          let kf = (ex_in * 1.44269504088896338700e+00 + adj).trunc()
+          let hi = ex_in - kf * 6.93147180369123816490e-01
+          let lo = kf * 1.90821492927058770002e-10
+          let r = hi - lo
+          let t2 = r * r
+          let c = r - t2 * (1.66666666666666019037e-01 + t2 * (-2.77777777770155933842e-03 + t2 * (6.61375632143793436117e-05 + t2 * (-1.65339022054652515390e-06 + t2 * 4.13813679705723846039e-08))))
+          let yv = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+          if kf > 1023.0 {
+            let mut p1 = 1.0
+            let mut b1 = 2.0
+            let mut r1 = 1023.0
+            while r1 >= 1.0 {
+              let h1 = (r1 * 0.5).floor()
+              if r1 > 2.0 * h1 { p1 = p1 * b1 }
+              b1 = b1 * b1
+              r1 = h1
+            }
+            let mut p2 = 1.0
+            let mut b2 = 2.0
+            let mut r2 = kf - 1023.0
+            while r2 >= 1.0 {
+              let h2 = (r2 * 0.5).floor()
+              if r2 > 2.0 * h2 { p2 = p2 * b2 }
+              b2 = b2 * b2
+              r2 = h2
+            }
+            ev = yv * p1 * p2
+          } else if kf < -1000.0 {
+            let mut p1 = 1.0
+            let mut b1 = 0.5
+            let mut r1 = -(kf + 1000.0)
+            while r1 >= 1.0 {
+              let h1 = (r1 * 0.5).floor()
+              if r1 > 2.0 * h1 { p1 = p1 * b1 }
+              b1 = b1 * b1
+              r1 = h1
+            }
+            let mut p2 = 1.0
+            let mut b2 = 0.5
+            let mut r2 = 1000.0
+            while r2 >= 1.0 {
+              let h2 = (r2 * 0.5).floor()
+              if r2 > 2.0 * h2 { p2 = p2 * b2 }
+              b2 = b2 * b2
+              r2 = h2
+            }
+            ev = yv * p1 * p2
+          } else {
+            let mut base2 = 2.0
+            let mut rem = kf
+            if kf < 0.0 {
+              base2 = 0.5
+              rem = -kf
+            }
+            let mut p2 = 1.0
+            while rem >= 1.0 {
+              let h2 = (rem * 0.5).floor()
+              if rem > 2.0 * h2 { p2 = p2 * base2 }
+              base2 = base2 * base2
+              rem = h2
+            }
+            ev = yv * p2
+          }
+        }
+        let mut q = 0.0
+        if z >= 0.0 { q = 1.0 / (1.0 + ev) } else { q = ev / (1.0 + ev) }
+        probs[i] = q
+        let mut p = 1.0 - q
+        if labels[i] == 1 { p = q }
+        let mut m = p.max(lo_prob).min(hi_prob)
+        let mut lk = 0
+        while m >= big {
+          m = m * small
+          lk += 64
+        }
+        while m < small {
+          m = m * big
+          lk -= 64
+        }
+        while m >= 1.4142135623730951 {
+          m = m * 0.5
+          lk += 1
+        }
+        while m < 0.7071067811865476 {
+          m = m * 2.0
+          lk -= 1
+        }
+        let fl = m - 1.0
+        let dk = lk.to_f64()
+        let sl = fl / (2.0 + fl)
+        let zl = sl * sl
+        let wl = zl * zl
+        let lt1 = wl * (3.999999999940941908e-01 + wl * (2.222219843214978396e-01 + wl * 1.531383769920937332e-01))
+        let lt2 = zl * (6.666666666666735130e-01 + zl * (2.857142874366239149e-01 + zl * (1.818357216161805012e-01 + wl * 1.479819860511658591e-01)))
+        let lr_v = lt2 + lt1
+        let hfsq = 0.5 * fl * fl
+        let lnp = dk * 6.93147180369123816490e-01 - ((hfsq - (sl * (hfsq + lr_v) + dk * 1.90821492927058770002e-10)) - fl)
+        total += 0.0 - lnp
       }
-      let p = if k == 1 {
-        let q = sigmoid(f[i])
-        if labels[i] == 1 { q } else { 1.0 - q }
-      } else {
-        softmax(f.slice(i * k, i * k + k).unwrap_or([]))[labels[i]]
+    } else {
+      for i in 0..<n {
+        let row_p = softmax(f.slice(i * k, i * k + k).unwrap_or([]))
+        for c in 0..<k { probs[i * k + c] = row_p[c] }
+        total += 0.0 - pln(clamp_probability(row_p[labels[i]]))
       }
-      total += 0.0 - pln(clamp_probability(p))
     }
+    let mut f_ok = true
     for i in 0..<(n * k) {
-      if !f[i].is_finite() {
-        return Err("non-finite boosting score")
-      }
+      if !f[i].is_finite() { f_ok = false; break }
+    }
+    if !f_ok {
+      return Err("non-finite boosting score")
     }
     losses = losses.push(total / nf)
     for tree in updates { trees = trees.push(tree) }

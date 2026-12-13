@@ -161,7 +161,8 @@ pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
     else {
         return left.binary(op, right, span);
     };
-    let args = [string(exact_text(a).into()), string(exact_text(b).into())];
+    let left_s = exact_text(a);
+    let right_s = exact_text(b);
     let method = match op {
         "+" => "add",
         "-" => "sub",
@@ -171,8 +172,9 @@ pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
         _ => "compare",
     };
     let value = match kind {
-        "BigInt" => integer_op(method, &args),
-        _ => ratio_op(kind, method, &args),
+        "BigInt" => integer_binary(method, left_s, right_s),
+        "Decimal" => decimal_binary(method, left_s, right_s),
+        _ => rational_binary(method, left_s, right_s),
     };
     let value = value.map_err(|message| {
         let code = if message == "division by zero" {
@@ -198,13 +200,99 @@ pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
 /// Compare two values for `assert l OP r`, dispatching `std.exact` ordering
 /// without dropping the operands needed for an assertion diff (ADR 0086).
 pub(crate) fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
-    if let (V::Record(name, _, _), V::Record(..)) = (left, right)
-        && exact_kind(name).is_some_and(|k| k != "BigFloat")
+    if let (V::Record(name, a, _), V::Record(_, b, _)) = (left, right)
+        && let Some(kind) = exact_kind(name).filter(|k| *k != "BigFloat")
         && !matches!(op, "==" | "!=")
     {
-        return Ok(binary(left.clone(), op, right.clone(), span)?.truth());
+        let left_s = exact_text(a);
+        let right_s = exact_text(b);
+        let value = match kind {
+            "BigInt" => integer_binary("compare", left_s, right_s),
+            "Decimal" => decimal_binary("compare", left_s, right_s),
+            _ => rational_binary("compare", left_s, right_s),
+        }
+        .map_err(|message| Diagnostic::new("SHK-R001", span, message))?;
+        let order = value.integer();
+        return Ok(match op {
+            "<" => order < 0,
+            "<=" => order <= 0,
+            ">" => order > 0,
+            _ => order >= 0,
+        });
     }
     left.compare(op, right, span)
+}
+
+fn integer_binary(op: &str, left: &str, right: &str) -> Data<V> {
+    let x = integer(left)?;
+    let y = integer(right)?;
+    match op {
+        "compare" => Ok(int(x.cmp(&y) as i64)),
+        "add" => encode((x + y).to_string()),
+        "sub" => encode((x - y).to_string()),
+        "mul" => encode((x * y).to_string()),
+        "div" if y.is_zero() => Err("division by zero".into()),
+        "rem" if y.is_zero() => Err("division by zero".into()),
+        "div" => encode((x / y).to_string()),
+        "rem" => encode((x % y).to_string()),
+        _ => unreachable!(),
+    }
+}
+
+fn rational_binary(op: &str, left: &str, right: &str) -> Data<V> {
+    let x = rational(left)?;
+    let y = rational(right)?;
+    match op {
+        "compare" => Ok(int(x.cmp(&y) as i64)),
+        "add" => encode((x + y).to_string()),
+        "sub" => encode((x - y).to_string()),
+        "mul" => encode((x * y).to_string()),
+        "div" if y.is_zero() => Err("division by zero".into()),
+        "div" => encode((x / y).to_string()),
+        _ => unreachable!(),
+    }
+}
+
+fn decimal_scaled(s: &str) -> Data<(BigInt, u32)> {
+    let (mantissa, n) = decimal_parts(bounded(s)?)?;
+    scale(n.into())?;
+    Ok((mantissa, n))
+}
+
+fn align_decimals(mut mx: BigInt, sx: u32, mut my: BigInt, sy: u32) -> (BigInt, BigInt, u32) {
+    if sx < sy {
+        mx *= power(sy - sx);
+        (mx, my, sy)
+    } else if sy < sx {
+        my *= power(sx - sy);
+        (mx, my, sx)
+    } else {
+        (mx, my, sx)
+    }
+}
+
+fn decimal_binary(op: &str, left: &str, right: &str) -> Data<V> {
+    let (mx, sx) = decimal_scaled(left)?;
+    let (my, sy) = decimal_scaled(right)?;
+    match op {
+        "compare" => {
+            let (mx, my, _) = align_decimals(mx, sx, my, sy);
+            Ok(int(mx.cmp(&my) as i64))
+        }
+        "add" => {
+            let (mx, my, n) = align_decimals(mx, sx, my, sy);
+            encode(format_decimal(mx + my, n))
+        }
+        "sub" => {
+            let (mx, my, n) = align_decimals(mx, sx, my, sy);
+            encode(format_decimal(mx - my, n))
+        }
+        "mul" => {
+            let n = scale(i64::from(sx) + i64::from(sy))?;
+            encode(format_decimal(mx * my, n))
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn rational(s: &str) -> Data<Ratio> {
@@ -225,7 +313,11 @@ fn scale(n: i64) -> Data<u32> {
 }
 
 fn power(n: u32) -> BigInt {
-    BigInt::from(10).pow(n)
+    if n <= 18 {
+        BigInt::from(10u64.pow(n))
+    } else {
+        BigInt::from(10u8).pow(n)
+    }
 }
 
 // Each caller first bounds the full input, including any exponent.
@@ -238,15 +330,19 @@ fn decimal_parts(s: &str) -> Data<(BigInt, u32)> {
     if !digits(whole.strip_prefix(['-', '+']).unwrap_or(whole)) {
         return Err("invalid decimal".into());
     }
-    let mantissa = format!("{whole}{fraction}")
-        .parse()
-        .map_err(|_| "invalid decimal")?;
+    let mantissa = if fraction.is_empty() {
+        whole.parse().map_err(|_| "invalid decimal")?
+    } else {
+        let mut combined = String::with_capacity(whole.len() + fraction.len());
+        combined.push_str(whole);
+        combined.push_str(fraction);
+        combined.parse().map_err(|_| "invalid decimal")?
+    };
     Ok((mantissa, fraction.len() as u32))
 }
 
 fn decimal(s: &str) -> Data<(Ratio, u32)> {
-    let (mantissa, n) = decimal_parts(bounded(s)?)?;
-    scale(n.into())?;
+    let (mantissa, n) = decimal_scaled(s)?;
     Ok((Ratio::new(mantissa, power(n)), n))
 }
 
@@ -254,7 +350,7 @@ fn decimal(s: &str) -> Data<(Ratio, u32)> {
 // numerator. This handles negative ties and avoids printing a negative zero.
 fn round_integer(units: BigInt, denom: &BigInt, mode: &str) -> Data<BigInt> {
     let mut q = &units / denom;
-    let rem = &units % denom;
+    let rem = &units - &q * denom;
     let step = match mode {
         "toward_zero" => false,
         "floor" => rem.is_negative(),
@@ -355,7 +451,64 @@ fn round_float(value: Ratio, bits: i64, mode: &str) -> Data<V> {
     Ok(string(format_decimal(digits, k)))
 }
 
+fn decimal_op(op: &str, a: &[V]) -> Data<V> {
+    match op {
+        "parse" => {
+            let (mx, sx) = decimal_scaled(text(&a[0]))?;
+            encode(format_decimal(mx, sx))
+        }
+        "round" | "to_decimal" => {
+            let (mx, sx) = decimal_scaled(text(&a[0]))?;
+            let target = scale(a[1].integer())?;
+            let mode = text(&a[2]);
+            if !matches!(mode, "toward_zero" | "floor" | "ceil" | "half_even") {
+                return Err("unknown rounding mode".into());
+            }
+            if target >= sx {
+                let scaled = if target == sx {
+                    mx
+                } else {
+                    mx * power(target - sx)
+                };
+                encode(format_decimal(scaled, target))
+            } else {
+                let q = round_integer(mx, &power(sx - target), mode)?;
+                encode(format_decimal(q, target))
+            }
+        }
+        "to_bigfloat" => {
+            let (x, _) = decimal(text(&a[0]))?;
+            round_float(x, a[1].integer(), text(&a[2]))
+        }
+        "compare" | "add" | "sub" | "mul" => decimal_binary(op, text(&a[0]), text(&a[1])),
+        "div" => {
+            let (mut mx, sx) = decimal_scaled(text(&a[0]))?;
+            let (mut my, sy) = decimal_scaled(text(&a[1]))?;
+            if my.is_zero() {
+                return Err("division by zero".into());
+            }
+            let target = scale(a[2].integer())?;
+            let mode = text(&a[3]);
+            if my.is_negative() {
+                mx = -mx;
+                my = -my;
+            }
+            let shift = i64::from(target) + i64::from(sy) - i64::from(sx);
+            let q = if shift >= 0 {
+                round_integer(mx * power(shift as u32), &my, mode)?
+            } else {
+                round_integer(mx, &(my * power((-shift) as u32)), mode)?
+            };
+            encode(format_decimal(q, target))
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn ratio_op(kind: &str, op: &str, a: &[V]) -> Data<V> {
+    if kind == "Decimal" {
+        return decimal_op(op, a);
+    }
     let parse = |value| match kind {
         "Rational" => rational(text(value)).map(|r| (r, 0)),
         "BigFloat" => float_input(text(value)).map(|r| (r, 0)),

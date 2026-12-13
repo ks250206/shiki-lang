@@ -108,10 +108,7 @@ fn mapped(f: fn(F64) -> F64, kind: Int, base: F64, t: F64) -> Result[F64, String
 }
 
 // One 15-point Kronrod estimate on [lo, hi] and |K15 - G7| as its error.
-fn kronrod(f: fn(F64) -> F64, kind: Int, base: F64, lo: F64, hi: F64) -> Result[(F64, F64), String] {
-  let xs = kronrod_nodes()
-  let wk = kronrod_weights()
-  let wg = gauss_weights()
+fn kronrod(f: fn(F64) -> F64, kind: Int, base: F64, lo: F64, hi: F64, xs: Array[F64], wk: Array[F64], wg: Array[F64]) -> Result[(F64, F64), String] {
   // Halves first: hi - lo can overflow for finite endpoints near F64.MAX.
   let center = 0.5 * lo + 0.5 * hi
   let half = 0.5 * hi - 0.5 * lo
@@ -157,35 +154,57 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
   } else {
     (3, 0.0, -1.0, 1.0)
   }
-  let (v0, e0) = kronrod(f, kind, base, lo, hi)?
+  let xs = kronrod_nodes()
+  let wk = kronrod_weights()
+  let wg = gauss_weights()
+  let (v0, e0) = kronrod(f, kind, base, lo, hi, xs, wk, wg)?
   let mut lows = [lo]
   let mut highs = [hi]
   let mut values = [v0]
   let mut errors = [e0]
+  let mut heap_err = [e0]
+  let mut heap_idx = [0]
+  let mut approx_total = v0
+  let mut approx_error = e0
+  let mut val_cond = v0.abs()
+  let mut err_cond = e0
   loop {
-    let mut total = 0.0
-    let mut error = 0.0
-    let mut worst = 0
-    for i in 0..<values.len() {
-      total += values[i]
-      error += errors[i]
-      if errors[i] > errors[worst] { worst = i }
+    let err_slack = err_cond * 1e-13
+    let val_slack = val_cond * 1e-13
+    let need_exact = !approx_total.is_finite() || !approx_error.is_finite() || !err_cond.is_finite() || !val_cond.is_finite() || approx_error - err_slack <= tol.max(tol * (approx_total.abs() + val_slack)) || values.len() >= quad_limit()
+    if need_exact {
+      let mut total = 0.0
+      let mut abs_sum = 0.0
+      let mut error = 0.0
+      for i in 0..<values.len() {
+        total += values[i]
+        abs_sum += values[i].abs()
+        error += errors[i]
+      }
+      if !total.is_finite() || !error.is_finite() {
+        return Err("quad integral overflows")
+      }
+      if error <= tol.max(tol * total.abs()) { return Ok((total, error)) }
+      if values.len() >= quad_limit() {
+        return Err("quad did not converge in 2000 subintervals; error estimate " + error.to_string())
+      }
+      approx_total = total
+      approx_error = error
+      val_cond = abs_sum
+      err_cond = error
     }
-    if !total.is_finite() || !error.is_finite() {
-      return Err("quad integral overflows")
-    }
-    if error <= tol.max(tol * total.abs()) { return Ok((total, error)) }
-    if values.len() >= quad_limit() {
-      return Err("quad did not converge in 2000 subintervals; error estimate " + error.to_string())
-    }
+    let worst = heap_idx[0]
     let l = lows[worst]
     let h = highs[worst]
     let mid = 0.5 * l + 0.5 * h
     if mid <= l || mid >= h {
       return Err("quad cannot subdivide below machine precision")
     }
-    let (lv, le) = kronrod(f, kind, base, l, mid)?
-    let (rv, re) = kronrod(f, kind, base, mid, h)?
+    let (lv, le) = kronrod(f, kind, base, l, mid, xs, wk, wg)?
+    let (rv, re) = kronrod(f, kind, base, mid, h, xs, wk, wg)?
+    let old_v = values[worst]
+    let old_e = errors[worst]
+    let next_idx = values.len()
     highs[worst] = mid
     values[worst] = lv
     errors[worst] = le
@@ -193,6 +212,57 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
     highs = highs.push(h)
     values = values.push(rv)
     errors = errors.push(re)
+    approx_total = approx_total - old_v + lv + rv
+    approx_error = approx_error - old_e + le + re
+    val_cond = val_cond + old_v.abs() + lv.abs() + rv.abs()
+    err_cond = err_cond + old_e + le + re
+    // Replace root with (le, worst) and sift down in O(log M) without closures.
+    let mut pos = 0
+    let mut hsize = heap_err.len()
+    while true {
+      let left = pos * 2 + 1
+      if left >= hsize { break }
+      let right = left + 1
+      let mut best = left
+      let mut best_e = heap_err[left]
+      let mut best_i = heap_idx[left]
+      if right < hsize {
+        let re_c = heap_err[right]
+        let ri_c = heap_idx[right]
+        if re_c > best_e || (re_c == best_e && ri_c < best_i) {
+          best = right
+          best_e = re_c
+          best_i = ri_c
+        }
+      }
+      if best_e > le || (best_e == le && best_i < worst) {
+        heap_err[pos] = best_e
+        heap_idx[pos] = best_i
+        pos = best
+      } else {
+        break
+      }
+    }
+    heap_err[pos] = le
+    heap_idx[pos] = worst
+    // Append (re, next_idx) and sift up in O(log M).
+    heap_err = heap_err.push(re)
+    heap_idx = heap_idx.push(next_idx)
+    let mut up = hsize
+    while up > 0 {
+      let parent = (up - 1) / 2
+      let pe = heap_err[parent]
+      let pi = heap_idx[parent]
+      if re > pe || (re == pe && next_idx < pi) {
+        heap_err[up] = pe
+        heap_idx[up] = pi
+        up = parent
+      } else {
+        break
+      }
+    }
+    heap_err[up] = re
+    heap_idx[up] = next_idx
   }
 }
 

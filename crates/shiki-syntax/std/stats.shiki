@@ -24,10 +24,15 @@ fn sample(xs: Array[F64], least: Int) -> Result[Unit, String] {
   if xs.len() < least || xs.len() > 1048576 {
     return Err("expected " + least.to_string() + " to 1048576 samples")
   }
-  for x in xs {
-    if !x.is_finite() {
-      return Err("non-finite sample")
+  let mut ok = true
+  for i in 0..<xs.len() {
+    if !xs[i].is_finite() {
+      ok = false
+      break
     }
+  }
+  if !ok {
+    return Err("non-finite sample")
   }
   Ok(())
 }
@@ -45,11 +50,16 @@ fn running_mean(xs: Array[F64], least: Int) -> Result[F64, String] {
   }
   // Running mean avoids overflow of the plain sum for large finite values.
   let mut m = 0.0
+  let mut ok = true
   for i in 0..<xs.len() {
     let x = xs[i]
-    if !x.is_finite() { return Err("non-finite sample") }
+    if !x.is_finite() {
+      ok = false
+      break
+    }
     m += (x - m) / (i + 1).to_f64()
   }
+  if !ok { return Err("non-finite sample") }
   finite(m, "mean")
 }
 
@@ -63,13 +73,18 @@ fn mean_and_variance(xs: Array[F64], ddof: Int) -> Result[(F64, F64), String] {
   }
   let mut m = 0.0
   let mut m2 = 0.0
+  let mut ok = true
   for i in 0..<xs.len() {
     let x = xs[i]
-    if !x.is_finite() { return Err("non-finite sample") }
+    if !x.is_finite() {
+      ok = false
+      break
+    }
     let d = x - m
     m += d / (i + 1).to_f64()
     m2 += d * (x - m)
   }
+  if !ok { return Err("non-finite sample") }
   let v = finite(m2 / (xs.len() - ddof).to_f64(), "variance")?
   Ok((finite(m, "mean")?, v))
 }
@@ -115,12 +130,18 @@ pub fn median(xs: Array[F64]) -> Result[F64, String] {
 // Ranks from 1, averaging the ranks of tied values.
 pub fn rank(xs: Array[F64]) -> Result[Array[F64], String] {
   sample(xs, 1)?
-  let order = (0..<xs.len()).collect().sort_by_key(fn(i: Int) { xs[i] })
-  let mut ranks = (0..<xs.len()).map(fn(i: Int) { 0.0 }).collect()
+  let n = xs.len()
+  let mut order: Array[Int] = []
+  let mut ranks: Array[F64] = []
+  for i in 0..<n {
+    order = order.push(i)
+    ranks = ranks.push(0.0)
+  }
+  order = order.sort_by_key(fn(i: Int) { xs[i] })
   let mut i = 0
-  while i < order.len() {
+  while i < n {
     let mut j = i
-    while j + 1 < order.len() && xs[order[j + 1]] == xs[order[i]] { j += 1 }
+    while j + 1 < n && xs[order[j + 1]] == xs[order[i]] { j += 1 }
     let average = (i + j + 2).to_f64() / 2.0
     for k in i..=j { ranks[order[k]] = average }
     i = j + 1
@@ -153,6 +174,7 @@ fn beta_fraction(a: F64, b: F64, x: F64) -> Result[F64, String] {
   if d.abs() < tiny { d = tiny }
   d = 1.0 / d
   let mut h = d
+  let mut converged = false
   for m in 1..=10000 {
     let k = m.to_f64()
     let even = k * (b - k) * x / ((a + 2.0 * k - 1.0) * (a + 2.0 * k))
@@ -171,10 +193,15 @@ fn beta_fraction(a: F64, b: F64, x: F64) -> Result[F64, String] {
     let delta = d * c
     h *= delta
     if (delta - 1.0).abs() < 1.0e-15 {
-      return Ok(h)
+      converged = true
+      break
     }
   }
-  Err("incomplete beta did not converge")
+  if converged {
+    Ok(h)
+  } else {
+    Err("incomplete beta did not converge")
+  }
 }
 
 // Regularized incomplete beta I_x(a, b).
@@ -205,13 +232,18 @@ pub fn gamma_inc(a: F64, x: F64) -> Result[F64, String] {
     let mut term = 1.0 / a
     let mut sum = term
     let mut n = a
+    let mut converged = false
     for i in 0..<10000 {
       n += 1.0
       term *= x / n
       sum += term
       if term.abs() < sum.abs() * 1.0e-16 {
-        return Ok(sum * lead.exp())
+        converged = true
+        break
       }
+    }
+    if converged {
+      return Ok(sum * lead.exp())
     }
     return Err("incomplete gamma did not converge")
   }
@@ -220,6 +252,7 @@ pub fn gamma_inc(a: F64, x: F64) -> Result[F64, String] {
   let mut c = 1.0 / tiny
   let mut d = 1.0 / b
   let mut h = d
+  let mut converged = false
   for i in 1..=10000 {
     let an = -i.to_f64() * (i.to_f64() - a)
     b += 2.0
@@ -231,10 +264,15 @@ pub fn gamma_inc(a: F64, x: F64) -> Result[F64, String] {
     let delta = d * c
     h *= delta
     if (delta - 1.0).abs() < 1.0e-15 {
-      return Ok(1.0 - lead.exp() * h)
+      converged = true
+      break
     }
   }
-  Err("incomplete gamma did not converge")
+  if converged {
+    Ok(1.0 - lead.exp() * h)
+  } else {
+    Err("incomplete gamma did not converge")
+  }
 }
 
 // Standard normal cumulative distribution Φ(z).
@@ -303,7 +341,9 @@ pub fn ttest_rel(a: Array[F64], b: Array[F64]) -> Result[Test, String] {
   if a.len() != b.len() {
     return Err("paired samples differ in length")
   }
-  ttest_1samp((0..<a.len()).map(fn(i: Int) { a[i] - b[i] }).collect(), 0.0)
+  let mut diffs: Array[F64] = []
+  for i in 0..<a.len() { diffs = diffs.push(a[i] - b[i]) }
+  ttest_1samp(diffs, 0.0)
 }
 
 fn moments(x: Array[F64], y: Array[F64]) -> Result[(F64, F64, F64, F64, F64), String] {
@@ -315,7 +355,8 @@ fn moments(x: Array[F64], y: Array[F64]) -> Result[(F64, F64, F64, F64, F64), St
   let mut syy = 0.0
   let mut sxy = 0.0
   for i in 0..<x.len() {
-    let (dx, dy) = (x[i] - mx, y[i] - my)
+    let dx = x[i] - mx
+    let dy = y[i] - my
     sxx += dx * dx
     syy += dy * dy
     sxy += dx * dy

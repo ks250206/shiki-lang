@@ -167,10 +167,15 @@ fn samples(y: Array[F64]) -> Result[Unit, String] {
   if y.is_empty() || y.len() > 65536 {
     return Err("expected 1..65536 samples")
   }
-  for value in y {
-    if !value.is_finite() {
-      return Err("non-finite sample")
+  let mut ok = true
+  for i in 0..<y.len() {
+    if !y[i].is_finite() {
+      ok = false
+      break
     }
+  }
+  if !ok {
+    return Err("non-finite sample")
   }
   Ok(())
 }
@@ -179,11 +184,13 @@ fn samples(y: Array[F64]) -> Result[Unit, String] {
 // up to the next strictly higher point, so equal peaks can share a basin.
 fn floors(y: Array[F64], reverse: Bool) -> Array[F64] {
   let n = y.len()
-  let mut stack = (0..<n).map(fn(i: Int) { 0 }).collect()
+  let mut stack: Array[Int] = []
+  for _ in 0..<n { stack = stack.push(0) }
   let mut low = y
   let mut count = 0
   for j in 0..<n {
-    let i = if reverse { n - j - 1 } else { j }
+    let mut i = j
+    if reverse { i = n - j - 1 }
     let mut bottom = y[i]
     while count > 0 && y[stack[count - 1]] <= y[i] {
       count -= 1
@@ -202,11 +209,13 @@ fn floors(y: Array[F64], reverse: Bool) -> Array[F64] {
 // many equal peaks within O(n log n).
 fn crossings(y: Array[F64], levels: Array[F64], reverse: Bool) -> Array[F64] {
   let n = y.len()
-  let mut stack = (0..<n).map(fn(i: Int) { 0 }).collect()
+  let mut stack: Array[Int] = []
+  for _ in 0..<n { stack = stack.push(0) }
   let mut out = levels
   let mut count = 0
   for j in 0..<n {
-    let i = if reverse { n - j - 1 } else { j }
+    let mut i = j
+    if reverse { i = n - j - 1 }
     let level = levels[i]
     if level < y[i] {
       let mut lo = 0
@@ -217,7 +226,8 @@ fn crossings(y: Array[F64], levels: Array[F64], reverse: Bool) -> Array[F64] {
       }
       if lo > 0 {
         let a = stack[lo - 1]
-        let b = if reverse { a - 1 } else { a + 1 }
+        let mut b = a + 1
+        if reverse { b = a - 1 }
         let fraction = (level - y[a]) / (y[b] - y[a])
         out[i] = a.to_f64() + (b - a).to_f64() * fraction
       }
@@ -238,14 +248,20 @@ pub fn find_peaks(y: Array[F64], min_height: F64, min_width: F64, min_prominence
   let b = floors(y, true)
   let mut levels = y
   let mut prominences = y
+  let mut ok = true
   for i in 0..<y.len() {
-    let base = if a[i] > b[i] { a[i] } else { b[i] }
+    let mut base = b[i]
+    if a[i] > base { base = a[i] }
     let prominence = y[i] - base
     if !prominence.is_finite() {
-      return Err("non-finite prominence")
+      ok = false
+      break
     }
     prominences[i] = prominence
     levels[i] = y[i] - 0.5 * prominence
+  }
+  if !ok {
+    return Err("non-finite prominence")
   }
   let left = crossings(y, levels, false)
   let right = crossings(y, levels, true)
@@ -349,15 +365,41 @@ pub fn savitzky_golay(y: Array[F64], window: Int, degree: Int, order: Int, step:
   if !spacing.is_finite() {
     return Err("non-finite window span")
   }
-  let t = (0..<window).map(fn(i: Int) { (i - h).to_f64() / h.to_f64() }).collect()
+  let mut t: Array[F64] = []
+  let hf = h.to_f64()
+  for i in 0..<window { t = t.push((i - h).to_f64() / hf) }
   let modes = basis(t, degree)?
   let center = kernel(modes, 0.0, order, spacing)
+  let n = y.len()
   let mut out = y
-  for i in 0..<y.len() {
-    let start = if i < h { 0 } else if i + h >= y.len() { y.len() - window } else { i - h }
-    let weights = if i - start == h { center } else { kernel(modes, t[i - start], order, spacing) }
+  for i in 0..<h {
+    let weights = kernel(modes, t[i], order, spacing)
     let mut value = 0.0
-    for j in 0..<window { value += weights[j] * y[start + j] }
+    for j in 0..<window { value += weights[j] * y[j] }
+    if !value.is_finite() {
+      return Err("non-finite filtered value")
+    }
+    out[i] = value
+  }
+  let mut ok = true
+  for i in h..<(n - h) {
+    let start = i - h
+    let mut value = 0.0
+    for j in 0..<window { value += center[j] * y[start + j] }
+    if !value.is_finite() {
+      ok = false
+      break
+    }
+    out[i] = value
+  }
+  if !ok {
+    return Err("non-finite filtered value")
+  }
+  let right_start = n - window
+  for i in (n - h)..<n {
+    let weights = kernel(modes, t[i - right_start], order, spacing)
+    let mut value = 0.0
+    for j in 0..<window { value += weights[j] * y[right_start + j] }
     if !value.is_finite() {
       return Err("non-finite filtered value")
     }
@@ -390,22 +432,34 @@ pub fn subtract_baseline(x: Array[F64], y: Array[F64], anchors: Array[Int], degr
   if scale <= 0.0 {
     return Err("constant baseline coordinates")
   }
-  let t = anchors.iter().map(fn(i: Int) { (x[i] - center) / scale }).collect()
+  let mut t: Array[F64] = []
+  for j in 0..<anchors.len() { t = t.push((x[anchors[j]] - center) / scale) }
   let modes = basis(t, degree)?
-  let mut powers = (0..<(degree + 1)).map(fn(i: Int) { 0.0 }).collect()
+  let mut powers: Array[F64] = []
+  for _ in 0..<(degree + 1) { powers = powers.push(0.0) }
   for p in modes {
     let mut sum = 0.0
     for j in 0..<anchors.len() { sum += p.values[j] * y[anchors[j]] }
     let factor = sum / p.norm_squared
     for j in 0..<powers.len() { powers[j] += factor * p.powers[j] }
   }
+  let plen = powers.len()
   let mut out = y
+  let mut ok = true
   for i in 0..<x.len() {
-    let at = if degree == 0 { 0.0 } else { (x[i] - center) / scale }
-    out[i] = y[i] - polynomial(powers, at, 0)
-    if !out[i].is_finite() {
-      return Err("non-finite baseline residual")
+    let mut at = 0.0
+    if degree != 0 { at = (x[i] - center) / scale }
+    let mut poly = 0.0
+    for k in 0..<plen { poly = poly * at + powers[plen - 1 - k] }
+    let v = y[i] - poly
+    if !v.is_finite() {
+      ok = false
+      break
     }
+    out[i] = v
+  }
+  if !ok {
+    return Err("non-finite baseline residual")
   }
   Ok(out)
 }

@@ -13,10 +13,14 @@ pub enum Block {
 }
 
 fn is_ordered_item(line: String) -> Option[String] {
+  match line.get(0) {
+    Some(c) if c >= '0' && c <= '9' => (),
+    _ => return None,
+  }
   let cs = line.chars().collect()
-  let mut i = 0
+  let mut i = 1
   while i < cs.len() && cs[i] >= '0' && cs[i] <= '9' { i += 1 }
-  if i == 0 || i + 1 >= cs.len() { return None }
+  if i + 1 >= cs.len() { return None }
   if cs[i] == '.' && cs[i + 1] == ' ' {
     Some(line.substring(i + 2, line.len()).unwrap_or("").trim())
   } else {
@@ -48,21 +52,29 @@ pub fn parse(source: String) -> Result[Array[Block], String] {
       blocks = blocks.push(ThematicBreak)
       i += 1
     } else if trimmed.starts_with("#") {
-      let cs = trimmed.chars().collect()
       let mut level = 0
-      while level < cs.len() && level < 6 && cs[level] == '#' { level += 1 }
-      if level < cs.len() && cs[level] == ' ' {
-        let heading = trimmed.substring(level + 1, trimmed.len()).unwrap_or("").trim()
-        blocks = blocks.push(Heading(level, heading))
-        i += 1
-      } else {
-        blocks = blocks.push(Paragraph(trimmed))
-        i += 1
+      while level < 6 {
+        match trimmed.get(level) {
+          Some(c) if c == '#' => { level += 1 },
+          _ => break,
+        }
+      }
+      match trimmed.get(level) {
+        Some(c) if c == ' ' => {
+          let heading = trimmed.substring(level + 1, trimmed.len()).unwrap_or("").trim()
+          blocks = blocks.push(Heading(level, heading))
+          i += 1
+        }
+        _ => {
+          blocks = blocks.push(Paragraph(trimmed))
+          i += 1
+        }
       }
     } else if trimmed.starts_with(">") {
       let mut q_lines: Array[String] = []
-      while i < lines.len() && lines[i].trim().starts_with(">") {
+      while i < lines.len() {
         let t = lines[i].trim()
+        if !t.starts_with(">") { break }
         let content = if t.starts_with("> ") { t.substring(2, t.len()).unwrap_or("") } else { t.substring(1, t.len()).unwrap_or("") }
         q_lines = q_lines.push(content)
         i += 1
@@ -70,8 +82,9 @@ pub fn parse(source: String) -> Result[Array[Block], String] {
       blocks = blocks.push(Quote(q_lines.join("\n")))
     } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
       let mut items: Array[String] = []
-      while i < lines.len() && (lines[i].trim().starts_with("- ") || lines[i].trim().starts_with("* ")) {
+      while i < lines.len() {
         let t = lines[i].trim()
+        if !t.starts_with("- ") && !t.starts_with("* ") { break }
         items = items.push(t.substring(2, t.len()).unwrap_or("").trim())
         i += 1
       }
@@ -120,6 +133,9 @@ fn slice_text(src: String, is_ascii: Bool, cs: Array[Char], start: Int, end: Int
 // Render inline Markdown (`code`, **bold**, *italic*, [text](safe_url)) with HTML escaping.
 // Runs in linear time: batches maximal plain-text runs and caches missing delimiters.
 fn render_inline(text: String) -> String {
+  if !text.contains("`") && !text.contains("*") && !text.contains("[") {
+    return html.escape(text)
+  }
   let is_ascii = text.len() == text.byte_len()
   let cs = text.chars().collect()
   let n = cs.len()

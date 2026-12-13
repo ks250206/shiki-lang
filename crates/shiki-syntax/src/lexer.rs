@@ -27,7 +27,15 @@ impl Token {
     /// The NFC spelling used for identifiers during name resolution.
     pub fn identifier(self, source: &str) -> Option<String> {
         use unicode_normalization::UnicodeNormalization;
-        (self.kind == Kind::Ident).then(|| self.text(source).nfc().collect())
+        if self.kind != Kind::Ident {
+            return None;
+        }
+        let text = self.text(source);
+        Some(if text.is_ascii() {
+            text.to_owned()
+        } else {
+            text.nfc().collect()
+        })
     }
 }
 
@@ -37,6 +45,14 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
 
 pub(crate) fn lex_with(
     source: &str,
+    diagnostics: Option<&mut Vec<Diagnostic>>,
+) -> Fallible<Vec<Token>> {
+    lex_with_file(source, 0, diagnostics)
+}
+
+pub(crate) fn lex_with_file(
+    source: &str,
+    file: usize,
     mut diagnostics: Option<&mut Vec<Diagnostic>>,
 ) -> Fallible<Vec<Token>> {
     let mut report = |d| match &mut diagnostics {
@@ -46,25 +62,22 @@ pub(crate) fn lex_with(
         }
         None => Err(d),
     };
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(source.len() / 4 + 8);
+    let bytes = source.as_bytes();
     let mut pos = 0;
     let mut after_dot = false;
-    while pos < source.len() {
+    while pos < bytes.len() {
         let start = pos;
-        let input = &source[start..];
-        let c = input.chars().next().unwrap();
-        pos += c.len_utf8();
-        let error = |end, msg| {
-            Diagnostic::new(
-                "SHK-L001",
-                Span {
-                    file: 0,
-                    start,
-                    end,
-                },
-                msg,
-            )
+        let b0 = bytes[start];
+        let (c, len0) = if b0 < 0x80 {
+            (b0 as char, 1)
+        } else {
+            let ch = source[start..].chars().next().unwrap();
+            (ch, ch.len_utf8())
         };
+        pos += len0;
+        let input = &source[start..];
+        let error = |end, msg| Diagnostic::new("SHK-L001", Span { file, start, end }, msg);
         let kind = match c {
             '\u{feff}' if start == 0 => Kind::Trivia,
             '\r' | '\n' => {
@@ -72,6 +85,12 @@ pub(crate) fn lex_with(
                     pos += 1;
                 }
                 Kind::Newline
+            }
+            ' ' | '\t' => {
+                while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                    pos += 1;
+                }
+                Kind::Trivia
             }
             c if c.is_whitespace() => Kind::Trivia,
             '/' if input.starts_with("//") => {
@@ -101,8 +120,8 @@ pub(crate) fn lex_with(
                 }
                 Kind::Trivia
             }
-            '_' => Kind::Ident,
-            c if is_xid_start(c) => Kind::Ident,
+            '_' | 'a'..='z' | 'A'..='Z' => Kind::Ident,
+            c if !c.is_ascii() && is_xid_start(c) => Kind::Ident,
             // A positional field consumes one decimal index. The next dot
             // starts another projection, even in the absence of whitespace.
             '0'..='9' if after_dot => {
@@ -134,17 +153,80 @@ pub(crate) fn lex_with(
                     escaped = !escaped && next == '\\';
                 }
             }
-            _ if "()[]{}:;,.+-*/%<>=!|&^~?@".contains(c) => {
-                if let Some(op) = [
-                    "==>", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "|>", "+=", "-=", "*=",
-                    "/=", "%=", "**", "<<", ">>", "..<", "..=", "::",
-                    // Only a struct update spreads its base with `..`.
-                    "..",
-                ]
-                .iter()
-                .find(|op| input.starts_with(**op))
-                {
-                    pos = start + op.len();
+            '(' | ')' | '[' | ']' | '{' | '}' | ';' | ',' | '^' | '~' | '?' | '@' => Kind::Symbol,
+            '=' => {
+                if bytes.get(start..start + 3) == Some(b"==>") {
+                    pos = start + 3;
+                } else if matches!(bytes.get(start + 1), Some(b'=' | b'>')) {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '.' => {
+                if matches!(bytes.get(start..start + 3), Some(b"..<" | b"..=")) {
+                    pos = start + 3;
+                } else if bytes.get(start + 1) == Some(&b'.') {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '-' => {
+                if matches!(bytes.get(start + 1), Some(b'>' | b'=')) {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '!' => {
+                if bytes.get(start + 1) == Some(&b'=') {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '<' => {
+                if matches!(bytes.get(start + 1), Some(b'=' | b'<')) {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '>' => {
+                if matches!(bytes.get(start + 1), Some(b'=' | b'>')) {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '&' => {
+                if bytes.get(start + 1) == Some(&b'&') {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '|' => {
+                if matches!(bytes.get(start + 1), Some(b'|' | b'>')) {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '+' => {
+                if bytes.get(start + 1) == Some(&b'=') {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '*' => {
+                if matches!(bytes.get(start + 1), Some(b'=' | b'*')) {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            '/' | '%' => {
+                if bytes.get(start + 1) == Some(&b'=') {
+                    pos = start + 2;
+                }
+                Kind::Symbol
+            }
+            ':' => {
+                if bytes.get(start + 1) == Some(&b':') {
+                    pos = start + 2;
                 }
                 Kind::Symbol
             }
@@ -154,12 +236,23 @@ pub(crate) fn lex_with(
             }
         };
         if kind == Kind::Ident {
-            while let Some(next) = source[pos..]
-                .chars()
-                .next()
-                .filter(|&ch| is_xid_continue(ch))
-            {
-                pos += next.len_utf8();
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b < 0x80 {
+                    if b.is_ascii_alphanumeric() || b == b'_' {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                } else if let Some(next) = source[pos..]
+                    .chars()
+                    .next()
+                    .filter(|&ch| is_xid_continue(ch))
+                {
+                    pos += next.len_utf8();
+                } else {
+                    break;
+                }
             }
         }
         if !matches!(kind, Kind::Trivia | Kind::Newline) {
@@ -168,7 +261,7 @@ pub(crate) fn lex_with(
         tokens.push(Token {
             kind,
             span: Span {
-                file: 0,
+                file,
                 start,
                 end: pos,
             },
@@ -177,7 +270,7 @@ pub(crate) fn lex_with(
     tokens.push(Token {
         kind: Kind::Eof,
         span: Span {
-            file: 0,
+            file,
             start: pos,
             end: pos,
         },
@@ -225,36 +318,44 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
     let err = || Diagnostic::new("SHK-L002", token.span, "invalid or out-of-range literal");
     Ok(match token.kind {
         Kind::String | Kind::Char => {
-            let mut chars = s[1..s.len() - 1].chars();
-            let mut text = String::new();
-            while let Some(c) = chars.next() {
-                if c != '\\' {
-                    text.push(c);
-                    continue;
-                }
-                text.push(match chars.next().ok_or_else(err)? {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '0' => '\0',
-                    c @ ('\\' | '"' | '\'') => c,
-                    'u' if chars.next() == Some('{') => {
-                        let mut hex = String::new();
-                        loop {
-                            match chars.next() {
-                                Some('}') => break,
-                                Some(d) if d.is_ascii_hexdigit() && hex.len() < 6 => hex.push(d),
-                                _ => return Err(err()),
-                            }
-                        }
-                        u32::from_str_radix(&hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .ok_or_else(err)?
+            let inner = &s[1..s.len() - 1];
+            let text = if !inner.contains('\\') {
+                inner.to_owned()
+            } else {
+                let mut chars = inner.chars();
+                let mut text = String::with_capacity(inner.len());
+                while let Some(c) = chars.next() {
+                    if c != '\\' {
+                        text.push(c);
+                        continue;
                     }
-                    _ => return Err(err()),
-                });
-            }
+                    text.push(match chars.next().ok_or_else(err)? {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '0' => '\0',
+                        c @ ('\\' | '"' | '\'') => c,
+                        'u' if chars.next() == Some('{') => {
+                            let mut hex = String::new();
+                            loop {
+                                match chars.next() {
+                                    Some('}') => break,
+                                    Some(d) if d.is_ascii_hexdigit() && hex.len() < 6 => {
+                                        hex.push(d)
+                                    }
+                                    _ => return Err(err()),
+                                }
+                            }
+                            u32::from_str_radix(&hex, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .ok_or_else(err)?
+                        }
+                        _ => return Err(err()),
+                    });
+                }
+                text
+            };
             if token.kind == Kind::Char {
                 let mut it = text.chars();
                 let c = it.next().ok_or_else(err)?;
@@ -312,10 +413,20 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
                     return Err(err());
                 }
             }
-            let mut repr = digits.replace('_', "");
-            if negative {
-                repr.insert(0, '-');
-            }
+            let repr: std::borrow::Cow<'_, str> = if !negative && !digits.contains('_') {
+                std::borrow::Cow::Borrowed(digits)
+            } else {
+                let mut buf = String::with_capacity(digits.len() + usize::from(negative));
+                if negative {
+                    buf.push('-');
+                }
+                for b in digits.bytes() {
+                    if b != b'_' {
+                        buf.push(b as char);
+                    }
+                }
+                std::borrow::Cow::Owned(buf)
+            };
             if float {
                 let f = dtype.round(repr.parse::<f64>().map_err(|_| err())?);
                 if !f.is_finite() {

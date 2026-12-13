@@ -146,101 +146,93 @@ impl BitSet {
 }
 
 // --- Bounded LRU Cache (string keys, most-recently-used at tail) ---
+// Internal sequence counters track recency in O(log n); structural `==`
+// compares private metadata as well as entries, so compare `keys`/`peek` for
+// logical equivalence.
 
 pub struct LruCache[V] {
   cap: Int,
-  entries: Array[(String, V)],
-  invariant cap > 0 && entries.len() <= cap
+  items: Map[String, (Int, V)],
+  order: Map[Int, String],
+  next_seq: Int,
+  invariant cap > 0 && items.len() <= cap && items.len() == order.len()
 }
 
 pub fn lru_cache[V](capacity: Int) -> Result[LruCache[V], String] {
   if capacity < 1 || capacity > 4096 { return Err("lru_cache capacity must be in 1..=4096") }
-  LruCache.try_from[V](capacity, [])
+  LruCache.try_from[V](capacity, Map.new(), Map.new(), 0)
 }
 
 impl[V] LruCache[V] {
-  pub fn len(self: Self) -> Int { self.entries.len() }
+  pub fn len(self: Self) -> Int { self.items.len() }
   pub fn capacity(self: Self) -> Int { self.cap }
-  pub fn is_empty(self: Self) -> Bool { self.entries.is_empty() }
+  pub fn is_empty(self: Self) -> Bool { self.items.is_empty() }
 
   pub fn contains_key(self: Self, key: String) -> Bool {
-    for pair in self.entries {
-      if pair.0 == key { return true }
-    }
-    false
+    self.items.contains_key(key)
   }
 
   pub fn peek(self: Self, key: String) -> Option[V] {
-    for pair in self.entries {
-      if pair.0 == key { return Some(pair.1) }
+    match self.items.get(key) {
+      Some((_, v)) => Some(v),
+      None => None,
     }
-    None
   }
 
   // Returns (value, updated_cache) promoting key to most-recently-used.
   pub fn get(self: Self, key: String) -> (Option[V], Self) {
-    let n = self.entries.len()
-    let mut idx = -1
-    for i in 0..<n {
-      if self.entries[i].0 == key {
-        idx = i
-        break
+    match self.items.get(key) {
+      None => (None, self),
+      Some((old_seq, v)) => {
+        if self.order.max_key() == Some(old_seq) {
+          return (Some(v), self)
+        }
+        let seq = self.next_seq
+        let order = self.order.remove(old_seq).insert(seq, key)
+        let items = self.items.insert(key, (seq, v))
+        (Some(v), LruCache.try_from[V](self.cap, items, order, seq + 1).unwrap())
       }
     }
-    if idx < 0 { return (None, self) }
-    let v = self.entries[idx].1
-    if idx == n - 1 { return (Some(v), self) }
-    let mut next = self.entries
-    for i in idx..<(n - 1) { next[i] = next[i + 1] }
-    next[n - 1] = (key, v)
-    (Some(v), LruCache.try_from[V](self.cap, next).unwrap())
   }
 
   pub fn put(self: Self, key: String, value: V) -> Self {
-    let n = self.entries.len()
-    let mut idx = -1
-    for i in 0..<n {
-      if self.entries[i].0 == key {
-        idx = i
-        break
+    let mut items = self.items
+    let mut order = self.order
+    match items.get(key) {
+      Some((old_seq, _)) => {
+        order = order.remove(old_seq)
+      }
+      None => {
+        if items.len() >= self.cap {
+          match order.min() {
+            Some((evict_seq, evict_key)) => {
+              order = order.remove(evict_seq)
+              items = items.remove(evict_key)
+            }
+            None => (),
+          }
+        }
       }
     }
-    if idx >= 0 {
-      let mut next = self.entries
-      for i in idx..<(n - 1) { next[i] = next[i + 1] }
-      next[n - 1] = (key, value)
-      return LruCache.try_from[V](self.cap, next).unwrap()
-    }
-    let next = if n >= self.cap {
-      let mut shifted = self.entries
-      for i in 0..<(n - 1) { shifted[i] = shifted[i + 1] }
-      shifted[n - 1] = (key, value)
-      shifted
-    } else {
-      self.entries.push((key, value))
-    }
-    LruCache.try_from[V](self.cap, next).unwrap()
+    let seq = self.next_seq
+    items = items.insert(key, (seq, value))
+    order = order.insert(seq, key)
+    LruCache.try_from[V](self.cap, items, order, seq + 1).unwrap()
   }
 
   pub fn remove(self: Self, key: String) -> Self {
-    let n = self.entries.len()
-    let mut idx = -1
-    for i in 0..<n {
-      if self.entries[i].0 == key {
-        idx = i
-        break
+    match self.items.get(key) {
+      None => self,
+      Some((old_seq, _)) => {
+        let items = self.items.remove(key)
+        let order = self.order.remove(old_seq)
+        LruCache.try_from[V](self.cap, items, order, self.next_seq).unwrap()
       }
     }
-    if idx < 0 { return self }
-    let before = self.entries.slice(0, idx).unwrap_or([])
-    let after = self.entries.slice(idx + 1, n).unwrap_or([])
-    LruCache.try_from[V](self.cap, before.concat(after)).unwrap()
   }
 
   pub fn keys(self: Self) -> Array[String] {
-    let mut out: Array[String] = []
-    for pair in self.entries { out = out.push(pair.0) }
-    out
+    self.order.values().collect()
   }
 }
 

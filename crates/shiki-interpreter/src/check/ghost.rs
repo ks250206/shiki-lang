@@ -171,7 +171,7 @@ impl Checker<'_> {
                     .functions
                     .get(name)
                     .is_some_and(|sig| sig.function.ghost)
-                    && !self.locals.iter().any(|scope| scope.contains_key(name))
+                    && !self.locals.iter().any(|(local, ..)| local == name)
                     && !self.globals.operations.contains_key(name)
             }
             _ => false,

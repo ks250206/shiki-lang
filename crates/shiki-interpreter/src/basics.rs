@@ -295,20 +295,42 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
             if end <= s.len() && s.as_bytes()[..end].is_ascii() {
                 return optional(Some(text(s[start..end].to_owned())), span);
             }
+            let bytes = s.as_bytes();
             if start == end {
-                let valid = start == 0 || s.chars().nth(start - 1).is_some();
+                let valid = if start == 0 {
+                    true
+                } else {
+                    let mut count = 0usize;
+                    let mut ok = false;
+                    for &b in bytes {
+                        if (b & 0xC0) != 0x80 {
+                            count += 1;
+                            if count == start {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    ok
+                };
                 return optional(valid.then(|| text(String::new())), span);
             }
             let mut start_byte = if start == 0 { Some(0) } else { None };
             let mut end_byte = None;
-            for (ci, (bi, ch)) in s.char_indices().enumerate() {
-                if ci == start {
-                    start_byte = Some(bi);
+            let mut ci = 0usize;
+            for (bi, &b) in bytes.iter().enumerate() {
+                if (b & 0xC0) != 0x80 {
+                    if ci == start {
+                        start_byte = Some(bi);
+                    } else if ci == end {
+                        end_byte = Some(bi);
+                        break;
+                    }
+                    ci += 1;
                 }
-                if ci + 1 == end {
-                    end_byte = Some(bi + ch.len_utf8());
-                    break;
-                }
+            }
+            if end_byte.is_none() && ci == end {
+                end_byte = Some(bytes.len());
             }
             return optional(
                 match (start_byte, end_byte) {
@@ -321,8 +343,24 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
         "split_whitespace" => {
             return V::array(s.split_whitespace().map(|w| text(w.into())).collect(), span);
         }
-        "to_upper" => s.to_uppercase(),
-        "to_lower" => s.to_lowercase(),
+        "to_upper" => {
+            if s.is_ascii() {
+                if s.len() > LIMIT {
+                    return Err(too_long());
+                }
+                return Ok(text(s.to_ascii_uppercase()));
+            }
+            s.to_uppercase()
+        }
+        "to_lower" => {
+            if s.is_ascii() {
+                if s.len() > LIMIT {
+                    return Err(too_long());
+                }
+                return Ok(text(s.to_ascii_lowercase()));
+            }
+            s.to_lowercase()
+        }
         "replace" | "replacen" => {
             let (from, to) = (text_arg(args), text_arg(&args[1..]));
             let limit = if op == "replacen" {
@@ -330,9 +368,18 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
             } else {
                 usize::MAX
             };
+            let mut matches = s.match_indices(from).take(limit);
+            let Some((first_i, first_part)) = matches.next() else {
+                if s.len() > LIMIT {
+                    return Err(too_long());
+                }
+                return Ok(text(s.to_owned()));
+            };
             let mut out = String::with_capacity(s.len().min(LIMIT));
-            let mut end = 0;
-            for (i, part) in s.match_indices(from).take(limit) {
+            append(&mut out, &s[..first_i]).ok_or_else(too_long)?;
+            append(&mut out, to).ok_or_else(too_long)?;
+            let mut end = first_i + first_part.len();
+            for (i, part) in matches {
                 append(&mut out, &s[end..i]).ok_or_else(too_long)?;
                 append(&mut out, to).ok_or_else(too_long)?;
                 end = i + part.len();

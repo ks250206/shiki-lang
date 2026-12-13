@@ -36,12 +36,15 @@ pub fn build_query(fields: Array[(String, String)]) -> Result[String, String] {
 
 fn valid_scheme(s: String) -> Bool {
   if s.is_empty() || s.len() > 32 { return false }
-  let cs = s.chars().collect()
-  let c0 = cs[0]
-  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
-  for c in cs {
-    let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
-    if !ok { return false }
+  let mut first = true
+  for c in s.chars() {
+    if first {
+      first = false
+      if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false }
+    } else {
+      let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+      if !ok { return false }
+    }
   }
   true
 }
@@ -51,11 +54,11 @@ fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
     return Err("invalid URL authority")
   }
   if authority.starts_with("[") {
-    match authority.find("]") {
+    match authority.split_once("]") {
       None => return Err("unterminated IPv6 host"),
-      Some(end) => {
-        let host = authority.substring(0, end + 1).unwrap_or("")
-        let tail = authority.substring(end + 1, authority.len()).unwrap_or("")
+      Some(parts) => {
+        let host = parts.0 + "]"
+        let tail = parts.1
         if tail.is_empty() {
           return Ok((host, None))
         }
@@ -66,11 +69,11 @@ fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
       }
     }
   }
-  match authority.find(":") {
+  match authority.split_once(":") {
     None => Ok((authority.to_lower(), None)),
-    Some(idx) => {
-      let host = authority.substring(0, idx).unwrap_or("").to_lower()
-      let port_str = authority.substring(idx + 1, authority.len()).unwrap_or("")
+    Some(parts) => {
+      let host = parts.0.to_lower()
+      let port_str = parts.1
       if host.is_empty() || port_str.contains(":") { return Err("invalid URL authority") }
       let p = port_str.to_int().ok_or("invalid port")?
       if p < 1 || p > 65535 { return Err("port out of range") }
@@ -81,28 +84,28 @@ fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
 
 pub fn parse(raw: String) -> Result[Url, String] {
   if raw.byte_len() > 8192 { return Err("URL too large") }
-  let sep = raw.find("://").ok_or("expected scheme:// in URL")?
-  let scheme = raw.substring(0, sep).unwrap_or("").to_lower()
+  let (scheme_raw, after_scheme) = raw.split_once("://").ok_or("expected scheme:// in URL")?
+  let scheme = scheme_raw.to_lower()
   if !valid_scheme(scheme) { return Err("invalid URL scheme") }
-  let mut rest = raw.substring(sep + 3, raw.len()).unwrap_or("")
+  let mut rest = after_scheme
   let mut fragment: Option[String] = None
-  match rest.find("#") {
-    Some(idx) => {
-      fragment = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
-      rest = rest.substring(0, idx).unwrap_or("")
+  match rest.split_once("#") {
+    Some(parts) => {
+      rest = parts.0
+      fragment = Some(parts.1)
     }
     None => (),
   }
   let mut query: Option[String] = None
-  match rest.find("?") {
-    Some(idx) => {
-      query = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
-      rest = rest.substring(0, idx).unwrap_or("")
+  match rest.split_once("?") {
+    Some(parts) => {
+      rest = parts.0
+      query = Some(parts.1)
     }
     None => (),
   }
-  let (authority, path) = match rest.find("/") {
-    Some(idx) => (rest.substring(0, idx).unwrap_or(""), rest.substring(idx, rest.len()).unwrap_or("/")),
+  let (authority, path) = match rest.split_once("/") {
+    Some(parts) => (parts.0, "/" + parts.1),
     None => (rest, "/"),
   }
   let (host, port) = parse_authority(authority)?

@@ -51,7 +51,7 @@ async fn deliver(item: Incoming, reply: http.Response) -> Option[String] effects
   match await respond(item, reply) {
     Ok(()) => None,
     Err(message) => {
-      let fallback = await respond(item, http.empty(500))
+      let fallback = await respond(item, http.StatusInternalServerError.empty())
       Some(message)
     },
   }
@@ -97,7 +97,7 @@ pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> R
         let failure = match await handle(item.request) {
           Ok(reply) => await deliver(item, reply),
           Err(message) => {
-            let sent = await respond(item, http.empty(500))
+            let sent = await respond(item, http.StatusInternalServerError.empty())
             Some(message)
           },
         }
@@ -143,7 +143,7 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
           let failure = match await handle(item.request) {
             Ok(reply) => await deliver(item, reply),
             Err(message) => {
-              let sent = await respond(item, http.empty(500))
+              let sent = await respond(item, http.StatusInternalServerError.empty())
               Some(message)
             },
           }
@@ -283,7 +283,7 @@ pub async fn static_file(req: http.Request) -> Result[http.Response, String] eff
 // body_limit: a larger reply could not be sent and becomes a 500.
 pub async fn static_file_limit(req: http.Request, max_bytes: Int) -> Result[http.Response, String] effects { Async, FileSystem } {
   if max_bytes < 1 || max_bytes > 1048576 { return Err("max_bytes must be in 1..1048576") }
-  if req.method != "GET" && req.method != "HEAD" { return Ok(http.empty(405)) }
+  if req.method != "GET" && req.method != "HEAD" { return Ok(http.StatusMethodNotAllowed.empty()) }
   if req.path.byte_len() > 8192 || !req.path.starts_with("/") || req.path.contains("#") { return Err("invalid file target") }
   let mut names: Array[String] = []
   for part in req.path.split("?")[0].split("/").iter().skip(1) {
@@ -295,7 +295,7 @@ pub async fn static_file_limit(req: http.Request, max_bytes: Int) -> Result[http
   }
   let path = names.join("/")
   let data = (await Fs.read_bytes(path))?
-  if data.len() > max_bytes { return Ok(http.empty(413)) }
+  if data.len() > max_bytes { return Ok(http.StatusPayloadTooLarge.empty()) }
   let headers = [("content-type", media_type(path)), ("x-content-type-options", "nosniff")]
-  Ok(http.Response { status: 200, headers: headers, body: if req.method == "HEAD" { [] } else { data } })
+  Ok(http.Response { status: http.StatusOk.code(), headers: headers, body: if req.method == "HEAD" { [] } else { data } })
 }

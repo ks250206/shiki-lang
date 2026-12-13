@@ -63,6 +63,7 @@ impl Kernel {
 // so each prediction costs O(N^2) through one triangular solve.
 pub struct GpModel {
   x: Array[Array[F64]],
+  x_flat: Array[F64],
   y: Array[F64],
   kern: Kernel,
   noise_var: F64,
@@ -320,6 +321,7 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
   for _ in 0..<d { unit = unit.push((0.0, 1.0)) }
   let design = latin_hypercube(opts.initial_samples, unit, opts.seed)?
   let mut hist_u: Array[Array[F64]] = []
+  let mut hist_u_flat: Array[F64] = []
   let mut hist_x: Array[Array[F64]] = []
   let mut hist_y: Array[F64] = []
   for u in design {
@@ -327,16 +329,25 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
     let y = f(x)
     if !y.is_finite() { return Err("objective returned a non-finite value") }
     hist_u = hist_u.push(u)
+    for j in 0..<d { hist_u_flat = hist_u_flat.push(u[j]) }
     hist_x = hist_x.push(x)
     hist_y = hist_y.push(y)
   }
+  let mut dists = pairwise_dists(hist_u)
   let mut kern = opts.kernel
   let lower = [-4.605170185988091, -4.605170185988091]
   let upper = [2.302585092994046, 4.605170185988091]
+  let unit_lo = zeros_like(d, 0.0)
+  let unit_hi = zeros_like(d, 1.0)
+  let acq_code = match opts.acquisition {
+    ExpectedImprovement => 0,
+    ProbabilityOfImprovement => 1,
+    UpperConfidenceBound => 2,
+  }
   for step in opts.initial_samples..<opts.evaluations {
     let ys = standardize(hist_y)
     let n_step = hist_u.len()
-    let dists = pairwise_dists(hist_u)
+    let step_dists = dists
     let mean_y = safe_mean(ys)
     let mut centered_y: Array[F64] = []
     for v in ys {
@@ -353,12 +364,12 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
         Matern52 => 2,
       }
       let noise = opts.noise
-      let objective = fn(p: Array[F64]) { lml_from_dists(n_step, dists, centered_snap, kind_code, p, noise) }
+      let objective = fn(p: Array[F64]) { lml_from_dists(n_step, step_dists, centered_snap, kind_code, p, noise) }
       let start = [kern.length_scale.ln().max(lower[0]).min(upper[0]), kern.variance.ln().max(lower[1]).min(upper[1])]
       let (p, value, _) = compass_maximize(objective, start, lower, upper, 0.5, 0.05, 40)
       if value > -1.0e300 { kern = Kernel.try_from(kind, p[0].exp(), p[1].exp())? }
     }
-    let model = fit_with_dists(hist_u, ys, dists, mean_y, centered_snap, kern, opts.noise)?
+    let model = fit_with_dists_flat(hist_u, hist_u_flat, ys, step_dists, mean_y, centered_snap, kern, opts.noise)?
     let mut lowest = ys[0]
     for v in ys { lowest = lowest.min(v) }
     let best = lowest
@@ -381,48 +392,73 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
     for i in 0..<ys.len() {
       if ys[i] == best { incumbent = hist_u[i] }
     }
-    let mut cand: Array[Array[F64]] = []
-    let mut cand_score: Array[F64] = []
-    for c in 0..<opts.candidates {
-      let mut u: Array[F64] = []
-      for j in 0..<d {
-        let v = if c < global { draws[j][c] } else { incumbent[j] + nudges[j][c - global] }
-        u = u.push(v.max(0.0).min(1.0))
+    let num_cand = opts.candidates
+    let mut cand_flat: Array[F64] = []
+    for _ in 0..<(num_cand * d) { cand_flat = cand_flat.push(0.0) }
+    for j in 0..<d {
+      let dj = draws[j]
+      let nj = nudges[j]
+      let inc_j = incumbent[j]
+      for c in 0..<global {
+        cand_flat[c * d + j] = dj[c].max(0.0).min(1.0)
       }
-      cand_score = cand_score.push(score(u))
-      cand = cand.push(u)
+      for c in global..<num_cand {
+        cand_flat[c * d + j] = (inc_j + nj[c - global]).max(0.0).min(1.0)
+      }
     }
+    let kind_code = match kern.kind {
+      Rbf => 0,
+      Matern32 => 1,
+      Matern52 => 2,
+    }
+    let cand_score = score_candidates_flat(n_step, d, hist_u_flat, model.l.to_flat(), model.weights, model.mean, kind_code, kern.length_scale, kern.variance, num_cand, cand_flat, best, acq_code, xi, kappa)
     // Refine the three best candidates, then keep the best point that is not
     // already in the design.
     let mut chosen: Array[F64] = []
     let mut chosen_score = -1.0e308
     let mut used: Array[Bool] = []
-    for _ in 0..<opts.candidates { used = used.push(false) }
-    for _ in 0..<3.min(opts.candidates) {
+    for _ in 0..<num_cand { used = used.push(false) }
+    for _ in 0..<3.min(num_cand) {
       let mut top = -1
-      for c in 0..<opts.candidates {
+      for c in 0..<num_cand {
         if !used[c] && (top < 0 || cand_score[c] > cand_score[top]) { top = c }
       }
       used[top] = true
-      let (u, value, _) = compass_maximize(score, cand[top], zeros_like(d, 0.0), zeros_like(d, 1.0), 0.05, 1e-3, 60)
+      let mut top_pt: Array[F64] = []
+      let base_c = top * d
+      for j in 0..<d { top_pt = top_pt.push(cand_flat[base_c + j]) }
+      let (u, value, _) = compass_maximize(score, top_pt, unit_lo, unit_hi, 0.05, 1e-3, 60)
       if value > chosen_score && min_distance(u, hist_u) > 1e-9 {
         chosen = u
         chosen_score = value
       }
     }
     if chosen.is_empty() {
-      for c in 0..<opts.candidates {
-        if cand_score[c] > chosen_score && min_distance(cand[c], hist_u) > 1e-9 {
-          chosen = cand[c]
-          chosen_score = cand_score[c]
+      for c in 0..<num_cand {
+        if cand_score[c] > chosen_score {
+          let mut pt: Array[F64] = []
+          let base_c = c * d
+          for j in 0..<d { pt = pt.push(cand_flat[base_c + j]) }
+          if min_distance(pt, hist_u) > 1e-9 {
+            chosen = pt
+            chosen_score = cand_score[c]
+          }
         }
       }
     }
-    if chosen.is_empty() { chosen = cand[0] }
+    if chosen.is_empty() {
+      let mut pt: Array[F64] = []
+      for j in 0..<d { pt = pt.push(cand_flat[j]) }
+      chosen = pt
+    }
     let x = from_unit(chosen, bounds)
     let y = f(x)
     if !y.is_finite() { return Err("objective returned a non-finite value") }
+    if step + 1 < opts.evaluations {
+      dists = append_pairwise_dists(n_step, dists, hist_u, chosen)
+    }
     hist_u = hist_u.push(chosen)
+    for j in 0..<d { hist_u_flat = hist_u_flat.push(chosen[j]) }
     hist_x = hist_x.push(x)
     hist_y = hist_y.push(y)
   }
@@ -539,6 +575,26 @@ fn check_acquisition(mean: F64, variance: F64, best: F64, param: F64) -> Result[
   Ok(())
 }
 
+fn append_pairwise_dists(prev_n: Int, prev: Array[F64], hist_u: Array[Array[F64]], chosen: Array[F64]) -> Array[F64] {
+  let new_n = prev_n + 1
+  let mut next: Array[F64] = []
+  for _ in 0..<(new_n * new_n) { next = next.push(0.0) }
+  for i in 0..<prev_n {
+    let old_row = i * prev_n
+    let new_row = i * new_n
+    for j in 0..<prev_n {
+      next[new_row + j] = prev[old_row + j]
+    }
+  }
+  let last_row = prev_n * new_n
+  for i in 0..<prev_n {
+    let d = dist(chosen, hist_u[i])
+    next[last_row + i] = d
+    next[i * new_n + prev_n] = d
+  }
+  next
+}
+
 fn pairwise_dists(x: Array[Array[F64]]) -> Array[F64] {
   let n = x.len()
   let mut dists: Array[F64] = []
@@ -590,6 +646,17 @@ fn build_kernel_matrix(n: Int, dists: Array[F64], kind_code: Int, ls: F64, varia
   base
 }
 
+fn flatten_points(x: Array[Array[F64]]) -> Array[F64] {
+  let n = x.len()
+  let d = x[0].len()
+  let mut flat: Array[F64] = []
+  for i in 0..<n {
+    let row = x[i]
+    for j in 0..<d { flat = flat.push(row[j]) }
+  }
+  flat
+}
+
 // Assumes validated data and noise.
 fn fit_checked(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
   let mean = safe_mean(y)
@@ -600,45 +667,104 @@ fn fit_checked(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) 
     centered = centered.push(c)
   }
   let dists = pairwise_dists(x)
-  fit_with_dists(x, y, dists, mean, centered, kernel, noise)
+  let x_flat = flatten_points(x)
+  fit_with_dists_flat(x, x_flat, y, dists, mean, centered, kernel, noise)
 }
 
-fn fit_with_dists(x: Array[Array[F64]], y: Array[F64], dists: Array[F64], mean: F64, centered: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
+fn fit_with_dists_flat(x: Array[Array[F64]], x_flat: Array[F64], y: Array[F64], dists: Array[F64], mean: F64, centered: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
   let n = x.len()
   let kind_code = match kernel.kind {
     Rbf => 0,
     Matern32 => 1,
     Matern52 => 2,
   }
-  let mut base = build_kernel_matrix(n, dists, kind_code, kernel.length_scale, kernel.variance)
+  let base = build_kernel_matrix(n, dists, kind_code, kernel.length_scale, kernel.variance)
+  let mut l_flat: Array[F64] = []
+  for _ in 0..<(n * n) { l_flat = l_flat.push(0.0) }
+  let mut y_buf: Array[F64] = []
+  let mut alpha: Array[F64] = []
+  for _ in 0..<n {
+    y_buf = y_buf.push(0.0)
+    alpha = alpha.push(0.0)
+  }
   // The floor keeps the jitter positive when 1e-10 * variance underflows.
   let mut jitter = (1e-10 * kernel.variance).max(1e-300)
+  let variance = kernel.variance
+  let nf = n.to_f64()
   for _ in 0..<5 {
     let diag = noise + jitter
-    let diag_val = kernel.variance + diag
-    for i in 0..<n { base[i * n + i] = diag_val }
-    match linalg.cholesky(linalg.from_flat(n, n, base)?) {
-      Ok(l) => {
-        // A factor whose solve or likelihood overflows counts as a failed
-        // attempt, so a larger jitter is tried next.
-        match linalg.cholesky_solve(l, centered) {
-          Ok(alpha) => {
-            let ld = l.to_flat()
-            let mut fit_term = 0.0
-            let mut log_det = 0.0
-            for i in 0..<n {
-              fit_term += centered[i] * alpha[i]
-              log_det += ld[i * n + i].ln()
+    let diag_val = variance + diag
+    if diag_val.is_finite() {
+      let mut ok = true
+      for i in 0..<n {
+        let row_i = i * n
+        for j in 0..=i {
+          let row_j = j * n
+          let mut sum = base[row_i + j]
+          if i == j { sum = diag_val }
+          for k in 0..<j { sum -= l_flat[row_i + k] * l_flat[row_j + k] }
+          if i == j {
+            if !(sum > 0.0) || !sum.is_finite() {
+              ok = false
+              break
             }
-            let lml = -0.5 * fit_term - log_det - 0.5 * n.to_f64() * 1.8378770664093453
-            if lml.is_finite() {
-              return Ok(GpModel { x: x, y: y, kern: kernel, noise_var: diag, mean: mean, l: l, weights: alpha, lml: lml })
+            let r = sum.sqrt()
+            if !r.is_finite() || r == 0.0 {
+              ok = false
+              break
             }
-          },
-          Err(_) => (),
+            l_flat[row_i + j] = r
+          } else {
+            let lij = sum / l_flat[row_j + j]
+            if !lij.is_finite() {
+              ok = false
+              break
+            }
+            l_flat[row_i + j] = lij
+          }
         }
-      },
-      Err(_) => (),
+        if !ok { break }
+      }
+      if ok {
+        for i in 0..<n {
+          let row_i = i * n
+          let mut sum = centered[i]
+          for j in 0..<i { sum -= l_flat[row_i + j] * y_buf[j] }
+          let v = sum / l_flat[row_i + i]
+          if !v.is_finite() {
+            ok = false
+            break
+          }
+          y_buf[i] = v
+        }
+      }
+      if ok {
+        let mut i = n - 1
+        while i >= 0 {
+          let mut sum = y_buf[i]
+          for j in (i + 1)..<n { sum -= l_flat[j * n + i] * alpha[j] }
+          let v = sum / l_flat[i * n + i]
+          if !v.is_finite() {
+            ok = false
+            break
+          }
+          alpha[i] = v
+          i -= 1
+        }
+      }
+      if ok {
+        let mut fit_term = 0.0
+        let mut log_det = 0.0
+        for i in 0..<n {
+          fit_term += centered[i] * alpha[i]
+          log_det += l_flat[i * n + i].ln()
+        }
+        let lml = -0.5 * fit_term - log_det - 0.5 * nf * 1.8378770664093453
+        if lml.is_finite() {
+          let l_mat = linalg.from_flat(n, n, l_flat)?
+          return Ok(GpModel { x: x, x_flat: x_flat, y: y, kern: kernel, noise_var: diag, mean: mean, l: l_mat, weights: alpha, lml: lml })
+        }
+      }
     }
     jitter = jitter * 100.0
   }
@@ -647,18 +773,315 @@ fn fit_with_dists(x: Array[Array[F64]], y: Array[F64], dists: Array[F64], mean: 
 
 fn predict_checked(model: GpModel, x_star: Array[F64]) -> Result[(F64, F64), String] {
   let n = model.x.len()
+  let d = x_star.len()
+  let x_flat = model.x_flat
+  let ld = model.l.to_flat()
+  let alpha = model.weights
+  let ls = model.kern.length_scale
+  let variance = model.kern.variance
+  let kind_code = match model.kern.kind {
+    Rbf => 0,
+    Matern32 => 1,
+    Matern52 => 2,
+  }
   let mut ks: Array[F64] = []
+  for _ in 0..<n { ks = ks.push(0.0) }
   let mut mean = model.mean
   for i in 0..<n {
-    let k = kernel_value(model.kern, dist(model.x[i], x_star))
-    mean += k * model.weights[i]
-    ks = ks.push(k)
+    let base_i = i * d
+    let mut s2 = 0.0
+    for j in 0..<d {
+      let t = x_flat[base_i + j] - x_star[j]
+      s2 += t * t
+    }
+    let mut r = 0.0
+    if s2.is_finite() && s2 >= 1e-280 {
+      r = s2.sqrt()
+    } else {
+      let mut peak = 0.0
+      let mut inf_found = false
+      for j in 0..<d {
+        let t = (x_flat[base_i + j] - x_star[j]).abs()
+        if !t.is_finite() {
+          r = t
+          inf_found = true
+          break
+        }
+        if t > peak { peak = t }
+      }
+      if !inf_found && peak > 0.0 {
+        let mut q = 0.0
+        for j in 0..<d {
+          let t = (x_flat[base_i + j] - x_star[j]) / peak
+          q += t * t
+        }
+        r = peak * q.sqrt()
+      }
+    }
+    let mut k = variance
+    if r != 0.0 {
+      let u = r / ls
+      if kind_code == 0 {
+        k = variance * (-0.5 * u * u).exp()
+      } else if kind_code == 1 {
+        let s = 1.7320508075688772 * u
+        if !(s <= 1000.0) {
+          k = 0.0
+        } else {
+          k = variance * ((1.0 + s) * (-s).exp())
+        }
+      } else {
+        let s = 2.23606797749979 * u
+        if !(s <= 1000.0) {
+          k = 0.0
+        } else {
+          k = variance * ((1.0 + s + s * s / 3.0) * (-s).exp())
+        }
+      }
+    }
+    mean += k * alpha[i]
+    ks[i] = k
   }
   if !mean.is_finite() { return Err("posterior mean overflows") }
-  let v = linalg.solve_lower(model.l, ks)?
   let mut explained = 0.0
-  for i in 0..<v.len() { explained += v[i] * v[i] }
-  Ok((mean, (model.kern.variance - explained).max(0.0)))
+  let mut err = 0
+  for i in 0..<n {
+    let row = i * n
+    let mut sum = ks[i]
+    for j in 0..<i { sum -= ld[row + j] * ks[j] }
+    let diag = ld[row + i]
+    if !diag.is_finite() {
+      err = 1
+      break
+    }
+    if diag == 0.0 {
+      err = 2
+      break
+    }
+    let v = sum / diag
+    if !v.is_finite() {
+      err = 3
+      break
+    }
+    ks[i] = v
+    explained += v * v
+  }
+  if err == 1 { return Err("matrix entries must be finite") }
+  if err == 2 { return Err("matrix is singular") }
+  if err == 3 { return Err("triangular solve produced a non-finite value") }
+  Ok((mean, (variance - explained).max(0.0)))
+}
+
+fn score_candidates_flat(n: Int, d: Int, x_flat: Array[F64], ld: Array[F64], alpha: Array[F64], prior_mean: F64, kind_code: Int, ls: F64, variance: F64, num_cand: Int, cand_flat: Array[F64], best: F64, acq_code: Int, xi: F64, kappa: F64) -> Array[F64] {
+  let mut scores: Array[F64] = []
+  for _ in 0..<num_cand { scores = scores.push(-1.0e300) }
+  let mut ks: Array[F64] = []
+  for _ in 0..<n { ks = ks.push(0.0) }
+  let tiny = 1e-300
+  for c in 0..<num_cand {
+    let base_c = c * d
+    let mut mean = prior_mean
+    for i in 0..<n {
+      let base_i = i * d
+      let mut s2 = 0.0
+      for j in 0..<d {
+        let t = x_flat[base_i + j] - cand_flat[base_c + j]
+        s2 += t * t
+      }
+      let mut r = 0.0
+      if s2.is_finite() && s2 >= 1e-280 {
+        r = s2.sqrt()
+      } else {
+        let mut peak = 0.0
+        let mut inf_found = false
+        for j in 0..<d {
+          let t = (x_flat[base_i + j] - cand_flat[base_c + j]).abs()
+          if !t.is_finite() {
+            r = t
+            inf_found = true
+            break
+          }
+          if t > peak { peak = t }
+        }
+        if !inf_found && peak > 0.0 {
+          let mut q = 0.0
+          for j in 0..<d {
+            let t = (x_flat[base_i + j] - cand_flat[base_c + j]) / peak
+            q += t * t
+          }
+          r = peak * q.sqrt()
+        }
+      }
+      let mut k = variance
+      if r != 0.0 {
+        let u = r / ls
+        if kind_code == 0 {
+          k = variance * (-0.5 * u * u).exp()
+        } else if kind_code == 1 {
+          let s = 1.7320508075688772 * u
+          if !(s <= 1000.0) {
+            k = 0.0
+          } else {
+            k = variance * ((1.0 + s) * (-s).exp())
+          }
+        } else {
+          let s = 2.23606797749979 * u
+          if !(s <= 1000.0) {
+            k = 0.0
+          } else {
+            k = variance * ((1.0 + s + s * s / 3.0) * (-s).exp())
+          }
+        }
+      }
+      mean += k * alpha[i]
+      ks[i] = k
+    }
+    if mean.is_finite() {
+      let mut explained = 0.0
+      let mut ok = true
+      for i in 0..<n {
+        let row = i * n
+        let mut sum = ks[i]
+        for j in 0..<i { sum -= ld[row + j] * ks[j] }
+        let diag = ld[row + i]
+        if !diag.is_finite() || diag == 0.0 {
+          ok = false
+          break
+        }
+        let v = sum / diag
+        if !v.is_finite() {
+          ok = false
+          break
+        }
+        ks[i] = v
+        explained += v * v
+      }
+      if ok {
+        let var = (variance - explained).max(0.0)
+        if var.is_finite() {
+          if acq_code == 2 {
+            let val = kappa * var.sqrt() - mean
+            if val.is_finite() { scores[c] = val }
+          } else if acq_code == 0 {
+            let improvement = best - mean - xi
+            if improvement.is_finite() {
+              let sd = var.sqrt()
+              if sd == 0.0 {
+                scores[c] = improvement.max(0.0)
+              } else {
+                let z = improvement / sd
+                if z > 40.0 {
+                  scores[c] = improvement
+                } else if z < -39.0 {
+                  scores[c] = 0.0
+                } else if z < -6.0 {
+                  let tx = -z * 0.7071067811865476
+                  let mut f = tx
+                  let mut cf = tx
+                  let mut df = 0.0
+                  for k in 1..=500 {
+                    let a = 0.5 * k.to_f64()
+                    df = tx + a * df
+                    if df.abs() < tiny { df = tiny }
+                    df = 1.0 / df
+                    cf = tx + a / cf
+                    if cf.abs() < tiny { cf = tiny }
+                    let delta = cf * df
+                    f = f * delta
+                    if (delta - 1.0).abs() < 1e-16 { break }
+                  }
+                  let mills = 1.0 / (1.4142135623730951 * f)
+                  let pdf = 0.3989422804014327 * (-0.5 * z * z).exp()
+                  scores[c] = sd * (pdf * (1.0 + z * mills)).max(0.0)
+                } else {
+                  let t = z * 0.7071067811865476
+                  let mut ax = t
+                  if t < 0.0 { ax = -t }
+                  let mut erfc_v = 0.0
+                  if ax < 1.0 {
+                    let x2 = ax * ax
+                    let mut term = ax
+                    let mut esum = ax
+                    let mut ek = 0.0
+                    for _ in 0..<200 {
+                      ek += 1.0
+                      term = term * 2.0 * x2 / (2.0 * ek + 1.0)
+                      esum += term
+                      if term <= esum * 1e-17 { break }
+                    }
+                    erfc_v = 1.0 - 1.1283791670955126 * (-x2).exp() * esum
+                  } else if ax <= 27.0 {
+                    let mut f = ax
+                    let mut cf = ax
+                    let mut df = 0.0
+                    for k in 1..=500 {
+                      let a = 0.5 * k.to_f64()
+                      df = ax + a * df
+                      if df.abs() < tiny { df = tiny }
+                      df = 1.0 / df
+                      cf = ax + a / cf
+                      if cf.abs() < tiny { cf = tiny }
+                      let delta = cf * df
+                      f = f * delta
+                      if (delta - 1.0).abs() < 1e-16 { break }
+                    }
+                    erfc_v = 0.5641895835477563 * (-(ax * ax)).exp() / f
+                  }
+                  let mut cdf = 1.0 - 0.5 * erfc_v
+                  if t < 0.0 { cdf = 0.5 * erfc_v }
+                  let pdf = 0.3989422804014327 * (-0.5 * z * z).exp()
+                  scores[c] = sd * (z * cdf + pdf).max(0.0)
+                }
+              }
+            }
+          } else {
+            let improvement = best - mean - xi
+            let sd = var.sqrt()
+            if sd == 0.0 {
+              if improvement > 0.0 { scores[c] = 1.0 } else { scores[c] = 0.0 }
+            } else {
+              let z = improvement / sd
+              let t = z * 0.7071067811865476
+              let mut ax = t
+              if t < 0.0 { ax = -t }
+              let mut erfc_v = 0.0
+              if ax < 1.0 {
+                let x2 = ax * ax
+                let mut term = ax
+                let mut esum = ax
+                let mut ek = 0.0
+                for _ in 0..<200 {
+                  ek += 1.0
+                  term = term * 2.0 * x2 / (2.0 * ek + 1.0)
+                  esum += term
+                  if term <= esum * 1e-17 { break }
+                }
+                erfc_v = 1.0 - 1.1283791670955126 * (-x2).exp() * esum
+              } else if ax <= 27.0 {
+                let mut f = ax
+                let mut cf = ax
+                let mut df = 0.0
+                for k in 1..=500 {
+                  let a = 0.5 * k.to_f64()
+                  df = ax + a * df
+                  if df.abs() < tiny { df = tiny }
+                  df = 1.0 / df
+                  cf = ax + a / cf
+                  if cf.abs() < tiny { cf = tiny }
+                  let delta = cf * df
+                  f = f * delta
+                  if (delta - 1.0).abs() < 1e-16 { break }
+                }
+                erfc_v = 0.5641895835477563 * (-(ax * ax)).exp() / f
+              }
+              if t < 0.0 { scores[c] = 0.5 * erfc_v } else { scores[c] = 1.0 - 0.5 * erfc_v }
+            }
+          }
+        }
+      }
+    }
+  }
+  scores
 }
 
 // Log marginal likelihood at log-parameters p = [ln l, ln variance, (ln noise)]
@@ -671,35 +1094,96 @@ fn lml_from_dists(n: Int, dists: Array[F64], centered: Array[F64], kind_code: In
   }
   let nz = if p.len() > 2 { p[2].exp() } else { noise }
   if !(nz >= 0.0) || !nz.is_finite() { return -1.0e300 }
-  let mut base = build_kernel_matrix(n, dists, kind_code, ls, variance)
+  let base = build_kernel_matrix(n, dists, kind_code, ls, variance)
+  let mut l_flat: Array[F64] = []
+  for _ in 0..<(n * n) { l_flat = l_flat.push(0.0) }
+  let mut y_buf: Array[F64] = []
+  let mut alpha: Array[F64] = []
+  for _ in 0..<n {
+    y_buf = y_buf.push(0.0)
+    alpha = alpha.push(0.0)
+  }
   let mut jitter = (1e-10 * variance).max(1e-300)
+  let nf = n.to_f64()
+  let mut result = -1.0e300
   for _ in 0..<5 {
     let diag = nz + jitter
     let diag_val = variance + diag
-    for i in 0..<n { base[i * n + i] = diag_val }
-    match linalg.from_flat(n, n, base) {
-      Ok(mat) => match linalg.cholesky(mat) {
-        Ok(l) => match linalg.cholesky_solve(l, centered) {
-          Ok(alpha) => {
-            let ld = l.to_flat()
-            let mut fit_term = 0.0
-            let mut log_det = 0.0
-            for i in 0..<n {
-              fit_term += centered[i] * alpha[i]
-              log_det += ld[i * n + i].ln()
+    if diag_val.is_finite() {
+      let mut ok = true
+      for i in 0..<n {
+        let row_i = i * n
+        for j in 0..=i {
+          let row_j = j * n
+          let mut sum = base[row_i + j]
+          if i == j { sum = diag_val }
+          for k in 0..<j { sum -= l_flat[row_i + k] * l_flat[row_j + k] }
+          if i == j {
+            if !(sum > 0.0) || !sum.is_finite() {
+              ok = false
+              break
             }
-            let lml = -0.5 * fit_term - log_det - 0.5 * n.to_f64() * 1.8378770664093453
-            if lml.is_finite() { return lml }
-          },
-          Err(_) => (),
-        },
-        Err(_) => (),
-      },
-      Err(_) => (),
+            let r = sum.sqrt()
+            if !r.is_finite() || r == 0.0 {
+              ok = false
+              break
+            }
+            l_flat[row_i + j] = r
+          } else {
+            let lij = sum / l_flat[row_j + j]
+            if !lij.is_finite() {
+              ok = false
+              break
+            }
+            l_flat[row_i + j] = lij
+          }
+        }
+        if !ok { break }
+      }
+      if ok {
+        for i in 0..<n {
+          let row_i = i * n
+          let mut sum = centered[i]
+          for j in 0..<i { sum -= l_flat[row_i + j] * y_buf[j] }
+          let v = sum / l_flat[row_i + i]
+          if !v.is_finite() {
+            ok = false
+            break
+          }
+          y_buf[i] = v
+        }
+      }
+      if ok {
+        let mut i = n - 1
+        while i >= 0 {
+          let mut sum = y_buf[i]
+          for j in (i + 1)..<n { sum -= l_flat[j * n + i] * alpha[j] }
+          let v = sum / l_flat[i * n + i]
+          if !v.is_finite() {
+            ok = false
+            break
+          }
+          alpha[i] = v
+          i -= 1
+        }
+      }
+      if ok {
+        let mut fit_term = 0.0
+        let mut log_det = 0.0
+        for i in 0..<n {
+          fit_term += centered[i] * alpha[i]
+          log_det += l_flat[i * n + i].ln()
+        }
+        let lml = -0.5 * fit_term - log_det - 0.5 * nf * 1.8378770664093453
+        if lml.is_finite() {
+          result = lml
+          break
+        }
+      }
     }
     jitter = jitter * 100.0
   }
-  -1.0e300
+  result
 }
 
 fn acquisition_value(model: GpModel, u: Array[F64], best: F64, acq: Acquisition, xi: F64, kappa: F64) -> F64 {
@@ -727,7 +1211,8 @@ fn compass_maximize(f: fn(Array[F64]) -> F64, x0: Array[F64], lower: Array[F64],
   while step > tol && evals < max_evals {
     let mut improved = false
     for i in 0..<n {
-      for dir in [1.0, -1.0] {
+      for di in 0..<2 {
+        let dir = if di == 0 { 1.0 } else { -1.0 }
         let moved = (x[i] + dir * step).max(lower[i]).min(upper[i])
         if moved != x[i] && evals < max_evals {
           let mut trial = x

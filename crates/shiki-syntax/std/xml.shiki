@@ -12,12 +12,25 @@ pub enum Node {
 }
 
 pub fn escape(s: String) -> String {
-  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+  let mut out = s
+  if out.contains("&") { out = out.replace("&", "&amp;") }
+  if out.contains("<") { out = out.replace("<", "&lt;") }
+  if out.contains(">") { out = out.replace(">", "&gt;") }
+  if out.contains("\"") { out = out.replace("\"", "&quot;") }
+  if out.contains("'") { out = out.replace("'", "&apos;") }
+  out
 }
 
 pub fn unescape(s: String) -> String {
   if !s.contains("&") { return s }
-  s.replace("&apos;", "'").replace("&#39;", "'").replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
+  let mut out = s
+  if out.contains("&apos;") { out = out.replace("&apos;", "'") }
+  if out.contains("&#39;") { out = out.replace("&#39;", "'") }
+  if out.contains("&quot;") { out = out.replace("&quot;", "\"") }
+  if out.contains("&gt;") { out = out.replace("&gt;", ">") }
+  if out.contains("&lt;") { out = out.replace("&lt;", "<") }
+  if out.contains("&amp;") { out = out.replace("&amp;", "&") }
+  out
 }
 
 impl Element {
@@ -250,17 +263,39 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
   }
 }
 
+fn split_blocks(s: String, len: Int, block: Int, out: Array[String]) -> Array[String] {
+  if len <= block { return out.push(s) }
+  let half_blocks = (len + block - 1) / block / 2
+  let mid = half_blocks * block
+  let left = s.substring(0, mid).unwrap_or("")
+  let right = s.substring(mid, len).unwrap_or("")
+  let out1 = split_blocks(left, mid, block, out)
+  split_blocks(right, len - mid, block, out1)
+}
+
 pub fn parse(text: String) -> Result[Element, String] {
   if text.byte_len() > 262144 { return Err("XML input exceeds 256 KiB") }
   let is_ascii = text.len() == text.byte_len()
   let cs = text.chars().collect()
-  let slice = if is_ascii {
+  let n = cs.len()
+  let slice = if (is_ascii && n <= 32768) || n <= 512 {
     fn(a: Int, b: Int) { if a >= b { "" } else { text.substring(a, b).unwrap_or("") } }
   } else {
+    let block = if is_ascii { 8192 } else { 512 }
+    let chunks = split_blocks(text, n, block, [])
     fn(a: Int, b: Int) {
-      let mut out = ""
-      for k in a..<b { out = out + cs[k].to_string() }
-      out
+      if a >= b { return "" }
+      let bi = a / block
+      let bj = (b - 1) / block
+      let off_a = a - bi * block
+      let off_b = b - bj * block
+      if bi == bj {
+        return chunks[bi].substring(off_a, off_b).unwrap_or("")
+      }
+      let mut parts: Array[String] = [chunks[bi].substring(off_a, block).unwrap_or("")]
+      for k in (bi + 1)..<bj { parts = parts.push(chunks[k]) }
+      parts = parts.push(chunks[bj].substring(0, off_b).unwrap_or(""))
+      parts.join("")
     }
   }
   let start = skip_misc(cs, 0)?

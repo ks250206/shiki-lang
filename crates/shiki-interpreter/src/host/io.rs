@@ -102,9 +102,9 @@ pub(super) fn read(
                 return Ok(None);
             }
             let n = buffer.len().min(size);
-            let data = buffer[..n].to_vec();
+            let out = standard::array_slice(&buffer[..n])?;
             source.consume(n);
-            Ok(Some(standard::array(data)?))
+            Ok(Some(out))
         }
         "Io.read_until" => {
             let delimiter = delimiter(&args[1])?;
@@ -152,10 +152,10 @@ pub(super) fn unit() -> Value {
 }
 
 /// `Io.write` data: UTF-8 text or bytes of 0..255.
-pub(super) fn data(value: &Value) -> Result<Vec<u8>> {
+pub(super) fn data(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>> {
     match value {
-        Value::Lit(Literal::String(s)) => Ok(s.as_bytes().to_vec()),
-        _ => Ok(standard::bytes(value)?),
+        Value::Lit(Literal::String(s)) => Ok(std::borrow::Cow::Borrowed(s.as_bytes())),
+        _ => Ok(std::borrow::Cow::Owned(standard::bytes(value)?)),
     }
 }
 

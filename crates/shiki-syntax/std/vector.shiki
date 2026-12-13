@@ -1,5 +1,7 @@
 module std.vector
 
+import std.order
+
 // Vector search and retrieval building blocks for RAG, in portable Shiki.
 //
 // - Vector math with validated dimensions and finite components.
@@ -297,22 +299,26 @@ fn ranks_before(s1: F64, id1: String, s2: F64, id2: String) -> Bool {
   s1 > s2 || (s1 == s2 && id1 < id2)
 }
 
-// Keep the best `k` hits sorted by descending score, then ascending id.
-fn offer(hits: Array[SearchHit], k: Int, id: String, score: F64) -> Array[SearchHit] {
-  let n = hits.len()
-  if n == k && !ranks_before(score, id, hits[n - 1].score, hits[n - 1].id) {
-    return hits
+fn empty_hit_heap() -> BinaryHeap[SearchHit] {
+  let empty: Array[SearchHit] = []
+  empty.iter().to_min_heap_by_key(fn(h: SearchHit) { (h.score + 0.0, order.Reverse(h.id)) })
+}
+
+// Keep the best `k` hits in a bounded min-heap (worst hit at the root).
+fn offer_heap(heap: BinaryHeap[SearchHit], k: Int, id: String, score: F64) -> BinaryHeap[SearchHit] {
+  if heap.len() == k {
+    let worst = heap.peek().unwrap()
+    if !ranks_before(score, id, worst.score, worst.id) {
+      return heap
+    }
+    let (_, popped) = heap.pop().unwrap()
+    return popped.push(SearchHit { id: id, score: score })
   }
-  let hit = SearchHit { id: id, score: score }
-  let mut out = hits
-  if n < k { out = out.push(hit) }
-  let mut pos = out.len() - 1
-  while pos > 0 && ranks_before(score, id, out[pos - 1].score, out[pos - 1].id) {
-    out[pos] = out[pos - 1]
-    pos -= 1
-  }
-  out[pos] = hit
-  out
+  heap.push(SearchHit { id: id, score: score })
+}
+
+fn finish_hits(heap: BinaryHeap[SearchHit]) -> Array[SearchHit] {
+  heap.iter().collect().reverse()
 }
 
 fn check_budget(rows: Int, dim: Int) -> Result[Unit, String] {
@@ -367,15 +373,15 @@ fn exact_add_all(ix: Index, ids: Array[String], vectors: Array[Array[F64]]) -> R
 fn exact_search(ix: Index, query: Array[F64], k: Int) -> Result[Array[SearchHit], String] {
   check_k(k)?
   let q = prepare(ix.metric, ix.dim, query)?
-  let mut hits: Array[SearchHit] = []
+  let mut hits = empty_hit_heap()
   for r in 0..<ix.labels.len() {
     let s = row_score(ix.metric, ix.vectors, ix.dim, r, q)
     if !s.is_finite() {
       return Err("non-finite similarity score")
     }
-    hits = offer(hits, k, ix.labels[r], s)
+    hits = offer_heap(hits, k, ix.labels[r], s)
   }
-  Ok(hits)
+  Ok(finish_hits(hits))
 }
 
 impl Index {
@@ -791,7 +797,7 @@ fn hnsw_search(h: HnswIndex, query: Array[F64], k: Int, ef_min: Int) -> Result[A
   let mut ef = if ef_min > k { ef_min } else { k }
   while true {
     let found = search_layer(g, q, entries, ef, 0)
-    let mut hits: Array[SearchHit] = []
+    let mut hits = empty_hit_heap()
     let mut count = 0
     for p in found {
       if !h.deleted[p.1] {
@@ -799,28 +805,28 @@ fn hnsw_search(h: HnswIndex, query: Array[F64], k: Int, ef_min: Int) -> Result[A
         if !s.is_finite() {
           return Err("non-finite similarity score")
         }
-        hits = offer(hits, want, h.labels[p.1], s)
+        hits = offer_heap(hits, want, h.labels[p.1], s)
         count += 1
       }
     }
     if count >= want {
-      return Ok(hits)
+      return Ok(finish_hits(hits))
     }
     if ef >= total { break }
     ef = if ef * 2 < total { ef * 2 } else { total }
   }
   // Tombstones or a disconnected graph hid live nodes: fall back to exact.
-  let mut hits: Array[SearchHit] = []
+  let mut hits = empty_hit_heap()
   for r in 0..<total {
     if !h.deleted[r] {
       let s = row_score(h.metric, h.vectors, h.dim, r, q)
       if !s.is_finite() {
         return Err("non-finite similarity score")
       }
-      hits = offer(hits, want, h.labels[r], s)
+      hits = offer_heap(hits, want, h.labels[r], s)
     }
   }
-  Ok(hits)
+  Ok(finish_hits(hits))
 }
 
 impl HnswIndex {
@@ -1592,10 +1598,7 @@ fn bm25_search(ix: Bm25Index, query: String, k: Int) -> Result[Array[SearchHit],
       }
     }
   }
-  let mut hits: Array[SearchHit] = []
-  for (slot, s) in scores.entries() {
-    hits = offer(hits, k, ix.labels[slot], s)
-  }
+  let hits = scores.entries().map(fn(e: (Int, F64)) { SearchHit { id: ix.labels[e.0], score: e.1 } }).top_k_by_key(k, fn(h: SearchHit) { (h.score + 0.0, order.Reverse(h.id)) })
   Ok(hits)
 }
 
@@ -1689,8 +1692,7 @@ pub fn rrf(rankings: Array[Array[SearchHit]], constant: Int, limit: Int) -> Resu
       }
     }
   }
-  let mut hits: Array[SearchHit] = []
-  for (id, s) in fused.entries() { hits = offer(hits, limit, id, s) }
+  let hits = fused.entries().map(fn(e: (String, F64)) { SearchHit { id: e.0, score: e.1 } }).top_k_by_key(limit, fn(h: SearchHit) { (h.score + 0.0, order.Reverse(h.id)) })
   Ok(hits)
 }
 

@@ -1,7 +1,7 @@
 //! A live WebSocket owns its reactor, TLS state and partially read frames.
 //! Nothing runs between guest operations. Dropping the last alias releases
 //! the socket and its quota slot even without an explicit close.
-use super::{Control, Error, LIMIT, Policy, Result, Value, array, string, sync::handle, text};
+use super::{Control, Error, LIMIT, Policy, Result, Value, array_len, string, sync::handle, text};
 use futures_util::{SinkExt, StreamExt};
 use shiki_syntax::{Literal, Span, TUPLE};
 use std::{
@@ -195,7 +195,7 @@ impl Policy {
                 connection.io(ctrl, op, Some(Message::text(data.to_owned())))
             }
             "WebSocket.send_binary" => {
-                if array(&args[1]).len() > LIMIT {
+                if array_len(&args[1]) > LIMIT {
                     return Err("WebSocket payload exceeds 64 KiB".into());
                 }
                 let data = crate::standard::bytes(&args[1])?;

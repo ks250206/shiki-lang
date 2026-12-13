@@ -218,9 +218,10 @@ pub fn median_filter(signal: Array[F64], window: Int) -> Result[Array[F64], Stri
 pub fn hann_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
   let denom = (n - 1).to_f64()
+  let tau = math.tau()
   let mut out: Array[F64] = []
   for i in 0..<n {
-    out = out.push(0.5 * (1.0 - (math.tau() * i.to_f64() / denom).cos()))
+    out = out.push(0.5 * (1.0 - (tau * i.to_f64() / denom).cos()))
   }
   Ok(out)
 }
@@ -228,9 +229,10 @@ pub fn hann_window(n: Int) -> Result[Array[F64], String] {
 pub fn hamming_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
   let denom = (n - 1).to_f64()
+  let tau = math.tau()
   let mut out: Array[F64] = []
   for i in 0..<n {
-    out = out.push(0.54 - 0.46 * (math.tau() * i.to_f64() / denom).cos())
+    out = out.push(0.54 - 0.46 * (tau * i.to_f64() / denom).cos())
   }
   Ok(out)
 }
@@ -238,9 +240,10 @@ pub fn hamming_window(n: Int) -> Result[Array[F64], String] {
 pub fn blackman_window(n: Int) -> Result[Array[F64], String] {
   if n < 2 || n > 65536 { return Err("window length must be in 2..=65536") }
   let denom = (n - 1).to_f64()
+  let tau = math.tau()
   let mut out: Array[F64] = []
   for i in 0..<n {
-    let a = math.tau() * i.to_f64() / denom
+    let a = tau * i.to_f64() / denom
     out = out.push(0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos())
   }
   Ok(out)

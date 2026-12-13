@@ -258,20 +258,32 @@ impl Buffer {
 
 impl PartialEq for Buffer {
     fn eq(&self, other: &Self) -> bool {
-        if let (Self::Packed(a), Self::Packed(b)) = (self, other)
-            && a.kind == b.kind
-        {
-            return if a.kind == Kind::Float {
-                a.data.len() == b.data.len()
-                    && a.data
+        if self.len() != other.len() {
+            return false;
+        }
+        match (self, other) {
+            (Self::Packed(a), Self::Packed(b)) if a.kind == b.kind => {
+                if a.kind == Kind::Float {
+                    a.data
                         .iter()
                         .zip(&b.data)
                         .all(|(&x, &y)| f64::from_bits(x) == f64::from_bits(y))
-            } else {
-                a.data == b.data
-            };
+                } else {
+                    Arc::ptr_eq(a, b) || a.data == b.data
+                }
+            }
+            (Self::Packed(a), Self::Packed(b)) => a
+                .data
+                .iter()
+                .zip(&b.data)
+                .all(|(&x, &y)| a.kind.value(x) == b.kind.value(y)),
+            (Self::Packed(p), Self::Values(v)) | (Self::Values(v), Self::Packed(p)) => p
+                .data
+                .iter()
+                .zip(v.iter())
+                .all(|(&w, val)| p.kind.value(w) == *val),
+            (Self::Values(a), Self::Values(b)) => a == b,
         }
-        **self == **other
     }
 }
 

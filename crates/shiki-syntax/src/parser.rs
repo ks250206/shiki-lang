@@ -93,43 +93,39 @@ pub fn parse(source: &str) -> Fallible<Program> {
 
 fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     let mut diagnostics = recover.then(Vec::new);
-    let mut tokens = lexer::lex_with(source, diagnostics.as_mut()).map_err(|mut d| {
-        d.span.file = file;
-        d
-    })?;
-    if let Some(errors) = &mut diagnostics {
-        for d in errors {
-            d.span.file = file;
-        }
-    }
-    for token in &mut tokens {
-        token.span.file = file;
-    }
+    let tokens = lexer::lex_with_file(source, file, diagnostics.as_mut())?;
     // Empty literals lack a field name and colon. Notice empty record
     // declarations even when they follow their users. A record with
     // fields must not take precedence over an empty cleanup block.
     let mut contextual_records = std::collections::HashSet::new();
-    let mut words = tokens
-        .iter()
-        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
-        .map(|t| t.text(source));
-    while let Some(word) = words.next() {
-        if word == "struct"
-            && let Some(name @ ("comptime" | "defer" | "yield")) = words.next()
-            && words.any(|w| w == "{")
-            && words.find(|&w| !matches!(w, "," | ";")) == Some("}")
-        {
-            contextual_records.insert(name);
+    if source.contains("struct")
+        && (source.contains("comptime") || source.contains("defer") || source.contains("yield"))
+    {
+        let mut words = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(source));
+        while let Some(word) = words.next() {
+            if word == "struct"
+                && let Some(name @ ("comptime" | "defer" | "yield")) = words.next()
+                && words.any(|w| w == "{")
+                && words.find(|&w| !matches!(w, "," | ";")) == Some("}")
+            {
+                contextual_records.insert(name);
+            }
         }
     }
     // A function's effect row can precede the operation declaration.
     let mut operation_names = std::collections::HashSet::new();
-    let mut words = tokens.iter().filter(|t| t.kind != Kind::Trivia).peekable();
-    while let Some(token) = words.next() {
-        if token.text(source) == "effect"
-            && let Some(name) = words.peek().and_then(|t| t.identifier(source))
-        {
-            operation_names.insert(name);
+    if source.contains("effect") {
+        let mut words = tokens.iter().filter(|t| t.kind != Kind::Trivia).peekable();
+        while let Some(token) = words.next() {
+            if token.kind == Kind::Ident
+                && token.text(source) == "effect"
+                && let Some(name) = words.peek().and_then(|t| t.identifier(source))
+            {
+                operation_names.insert(name);
+            }
         }
     }
     let mut p = Parser {
@@ -147,7 +143,9 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         in_generator: false,
         locals: vec![],
         pos: 0,
+        build_cst: true,
         elements: vec![],
+        heights: vec![],
         delimiters: vec![],
         depth: 0,
     };
@@ -163,6 +161,8 @@ pub fn parse_expression(source: &str) -> Fallible<Expr> {
 /// including qualified struct literals such as `geo.Point { x: 5 }`.
 pub fn parse_expression_with_imports(source: &str, imports: &[Import]) -> Fallible<Expr> {
     let mut p = parser(source, 0, false)?;
+    p.build_cst = false;
+    p.elements.clear();
     p.aliases
         .extend(imports.iter().map(|i| i.alias.text.clone()));
     let expr = p.expr(0, true)?;
@@ -217,6 +217,8 @@ pub struct ModuleInfo {
 
 pub fn module_info(source: &str) -> Fallible<ModuleInfo> {
     let mut p = parser(source, 0, false)?;
+    p.build_cst = false;
+    p.elements.clear();
     p.inspect = true;
     let program = file_body(&mut p)?;
     Ok(ModuleInfo {
@@ -240,6 +242,10 @@ pub(super) fn linked_file(
     resolve: impl FnOnce(Option<&str>, &[Import], &mut comptime::Context) -> Fallible<()>,
 ) -> Fallible<(Program, comptime::Library)> {
     let mut p = parser(source, file, false)?;
+    if file != 0 {
+        p.build_cst = false;
+        p.elements.clear();
+    }
     let (module, imports) = header(&mut p)?;
     resolve(module.as_deref(), &imports, &mut p.meta)?;
     let program = declarations(&mut p, module, imports)?;
@@ -254,6 +260,8 @@ fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
 /// Read dependency edges without evaluating the file or expanding any macros.
 pub fn parse_imports(source: &str) -> Fallible<Vec<Import>> {
     let mut p = parser(source, 0, false)?;
+    p.build_cst = false;
+    p.elements.clear();
     header(&mut p).map(|(_, imports)| imports)
 }
 
@@ -335,10 +343,8 @@ fn declarations(
     while !p.at("") {
         p.item(true, |p| {
             let mark = p.mark();
-            let mut cli = CommandAttrs {
-                about: p.documentation(),
-                ..Default::default()
-            };
+            let doc_pos = p.pos;
+            let mut cli = CommandAttrs::default();
             if p.at("@") && p.next_text() == "command" {
                 p.attributes("command", |p, key| {
                     match key {
@@ -595,6 +601,7 @@ fn declarations(
                     functions.push(checked_record(&name, &generics, &fields, predicate));
                 }
                 p.expect("}")?;
+                cli.about = p.documentation_at(doc_pos);
                 structs.push(Struct {
                     affine,
                     name,
@@ -767,7 +774,9 @@ struct Parser<'a> {
     locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
+    build_cst: bool,
     elements: Vec<Element>,
+    heights: Vec<u16>,
     delimiters: Vec<&'a str>,
     depth: usize,
 }
@@ -890,13 +899,17 @@ impl<'a> Parser<'a> {
             }
             self.take();
         }
-        self.elements.truncate(mark);
-        self.elements.extend(
-            self.tokens[start..self.pos]
-                .iter()
-                .copied()
-                .map(Element::Token),
-        );
+        if self.build_cst {
+            self.elements.truncate(mark);
+            self.elements.extend(
+                self.tokens[start..self.pos]
+                    .iter()
+                    .copied()
+                    .map(Element::Token),
+            );
+        } else {
+            self.heights.truncate(mark);
+        }
         self.finish(mark, "Error")?;
         self.separators();
         Ok(())
@@ -939,15 +952,27 @@ impl<'a> Parser<'a> {
     }
     // Wrap all tokens and already finished nodes since the checkpoint.
     fn mark(&self) -> usize {
-        self.elements.len()
+        if self.build_cst {
+            self.elements.len()
+        } else {
+            self.heights.len()
+        }
     }
     fn finish(&mut self, mark: usize, kind: &'static str) -> Fallible<()> {
         // Left-associated expressions grow the tree without making recursive parser calls.
-        let node = Cst::new(kind, self.elements.split_off(mark));
-        if node.height > 256 {
-            return self.error("syntax tree depth limit exceeded");
+        if self.build_cst {
+            let node = Cst::new(kind, self.elements.split_off(mark));
+            if node.height > 256 {
+                return self.error("syntax tree depth limit exceeded");
+            }
+            self.elements.push(Element::Node(node));
+        } else {
+            let height = 1 + self.heights.drain(mark..).max().unwrap_or(0);
+            if height > 256 {
+                return self.error("syntax tree depth limit exceeded");
+            }
+            self.heights.push(height);
         }
-        self.elements.push(Element::Node(node));
         Ok(())
     }
     fn span(&self, start: usize) -> Span {
@@ -963,7 +988,9 @@ impl<'a> Parser<'a> {
         }
     }
     fn take(&mut self) {
-        self.elements.push(Element::Token(self.token()));
+        if self.build_cst {
+            self.elements.push(Element::Token(self.token()));
+        }
         self.pos += 1;
     }
     fn trivia(&mut self) {
@@ -1084,7 +1111,7 @@ impl<'a> Parser<'a> {
         })
     }
     fn name(&mut self) -> Fallible<Name> {
-        if self.token().kind != Kind::Ident || RESERVED.contains(&self.text()) {
+        if self.token().kind != Kind::Ident || RESERVED.binary_search(&self.text()).is_ok() {
             return self.error("expected identifier");
         }
         let text = self.token().identifier(self.source).unwrap();
@@ -1096,7 +1123,10 @@ impl<'a> Parser<'a> {
     }
     // Only contiguous full-line doc comments immediately above a declaration.
     fn documentation(&self) -> String {
-        let mut above = self.tokens[..self.pos].iter().rev().filter(|t| {
+        self.documentation_at(self.pos)
+    }
+    fn documentation_at(&self, pos: usize) -> String {
+        let mut above = self.tokens[..pos].iter().rev().filter(|t| {
             t.kind != Kind::Trivia
                 || !t
                     .text(self.source)
@@ -1690,7 +1720,7 @@ impl<'a> Parser<'a> {
             .find(|t| t.kind != Kind::Trivia)
             .map_or("", |t| t.text(self.source));
         token.kind == Kind::Ident
-            && !RESERVED.contains(&text)
+            && RESERVED.binary_search(&text).is_err()
             && !self.declaration_start_at(i)
             && !(text == "extern" && next.starts_with('"'))
     }
@@ -2481,7 +2511,11 @@ impl<'a> Parser<'a> {
             return types;
         }
         self.pos = pos;
-        self.elements.truncate(mark);
+        if self.build_cst {
+            self.elements.truncate(mark);
+        } else {
+            self.heights.truncate(mark);
+        }
         self.delimiters.truncate(level);
         vec![]
     }
@@ -2492,25 +2526,37 @@ impl<'a> Parser<'a> {
 
     fn qualified_name(&mut self, in_expression: bool) -> Fallible<Name> {
         let mut name = self.name()?;
+        if !self.at(".") {
+            return Ok(name);
+        }
         // A local I8.MIN is a field access. Leave the dot for the postfix
         // parser so field visibility, captures and source spans are preserved.
         if in_expression
-            && self.at(".")
+            && name
+                .text
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_uppercase)
             && ((matches!(self.next_text(), "MIN" | "MAX") && Width::named(&name.text).is_some())
                 || (name.text == "F64" && matches!(self.next_text(), "PI" | "E")))
             && self.locals.contains(&name.text)
         {
             return Ok(name);
         }
-        if self.operation_names.contains(&name.text) && self.at(".") && self.next_text() == "handle"
+        if !self.operation_names.is_empty()
+            && self.operation_names.contains(&name.text)
+            && self.next_text() == "handle"
         {
             return Ok(name);
         }
-        if self.aliases.contains(&name.text) && self.eat(".") {
+        if !self.aliases.is_empty() && self.aliases.contains(&name.text) && self.eat(".") {
             let member = self.name()?;
             name.text.push_str("::");
             name.text.push_str(&member.text);
             name.span.end = member.span.end;
+            if !self.at(".") {
+                return Ok(name);
+            }
         }
         if name
             .text
@@ -2518,7 +2564,6 @@ impl<'a> Parser<'a> {
             .next()
             .unwrap()
             .starts_with(char::is_uppercase)
-            && self.at(".")
             && self.next_text() == "try_from"
         {
             self.bump();
@@ -2526,7 +2571,11 @@ impl<'a> Parser<'a> {
             name.text.push_str("@try_from");
             return Ok(name);
         }
-        if self.at(".")
+        if name
+            .text
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
             && (!self.locals.contains(&name.text)
                 && matches!(
                     name.text.as_str(),
@@ -2952,4 +3001,21 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
             kind: ExprKind::Lit(Literal::Unit),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RESERVED;
+
+    #[test]
+    fn reserved_keywords_are_strictly_sorted_for_binary_search() {
+        for pair in RESERVED.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "RESERVED must stay strictly sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
 }
