@@ -240,7 +240,13 @@ function nominal(v) {
 function callHook(ctx, v, op, args, span) {
   const owner = v?.tag !== undefined ? "variant:" + v.tag : v?.name !== undefined && v?.fields ? "record:" + v.name : null;
   const fn = owner && HOOKS.get(owner + "|" + op);
-  return fn ? fn(ctx, v, ...args) : builtinHook(ctx, v, op, args, span);
+  if (!fn) return builtinHook(ctx, v, op, args, span);
+  try { return fn(ctx, v, ...args); }
+  catch (e) {
+    if (ctx.depth <= 4 && e instanceof RangeError && !e.code)
+      fail(span, "SHK-R005", "call depth limit exceeded");
+    throw e;
+  }
 }
 function builtinHook(ctx, v, op, args, span) {
   const [a, b] = args;
@@ -1188,7 +1194,7 @@ function method(ctx, v, op, args, bits, span) {
       *iterate(ctx) {
         // Rust implements entries as a zip of ordered keys and values.
         if (op === "entries" && v.size) childCursor(ctx, span);
-        for (const item of iterable(v))
+        for (const item of iterable(v, ctx, span))
           yield op === "entries" ? variant("@tuple", [item, v.get(item)], span) :
             op === "values" ? v.get(item) : item;
       }

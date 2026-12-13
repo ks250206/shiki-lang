@@ -798,12 +798,13 @@ fn main() effects { Console } {
   let items: Array[dyn Display] = [Tag { name: "ok" }, Custom { n: 9 }, 42]
   for item in items {
     println(format("[{}]", item))
+    println(item)
   }
 }
 "#;
     assert_eq!(
         output(dyn_std),
-        "io\nNone\nwrap\nSome(root)\n[Tag { name: ok }]\n[C#9]\n[42]\n"
+        "io\nNone\nwrap\nSome(root)\n[Tag { name: ok }]\nTag { name: ok }\n[C#9]\nC#9\n[42]\n42\n"
     );
     reject(
         "fn f(x: dyn Ord) {}\nfn main() {}\n",
@@ -867,6 +868,36 @@ fn main() effects { Console } {
 }
 "#;
     assert_eq!(output(const_and_variant), "3\nOk(42)\n");
+
+    // P1-6 (linked multi-module): unit enum variants inside and across modules
+    // calling inherent `.parse` resolve in the value namespace.
+    let linked_variant = load(
+        r#"
+import a
+fn main() effects { Console } {
+  println(a.local_call("hello"))
+  println(a.Fast.parse("xy"))
+}
+"#,
+        |path, _| {
+            if path == "a" {
+                Ok(r#"
+pub enum Mode { Fast }
+impl Mode {
+  pub fn parse(self: Mode, s: String) -> Int { s.len() }
+}
+pub fn local_call(s: String) -> Int { Fast.parse(s) }
+"#
+                .to_owned())
+            } else {
+                Err(ErrorKind::NotFound.into())
+            }
+        },
+    )
+    .unwrap();
+    let mut out = vec![];
+    check(&linked_variant).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "5\n2\n");
 
     // P1-8: non-operator traits on built-in types are rejected cleanly.
     reject(

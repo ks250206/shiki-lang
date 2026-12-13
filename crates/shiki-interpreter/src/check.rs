@@ -3525,7 +3525,7 @@ impl Checker<'_> {
                     ) => {
                         self.comparisons.push((name.span, *t.clone()));
                     }
-                    (Ty::Map(k, _), "insert" | "get" | "contains" | "remove")
+                    (Ty::Map(k, _), "insert" | "get" | "contains_key" | "remove")
                     | (Ty::Set(k), "insert" | "contains" | "remove") => {
                         self.keys.push((name.span, *k.clone(), false));
                     }

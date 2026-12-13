@@ -718,8 +718,32 @@ impl Scope<'_> {
                             text: owner.to_owned(),
                             ..n.name.clone()
                         };
-                        self.resolve(&mut ty, "type")?;
-                        n.name.text = format!("{}@{member}", ty.text);
+                        let resolved = match self.resolve(&mut ty, "type") {
+                            Ok(()) if ty.text != owner => ty.text,
+                            Ok(()) => {
+                                let mut val = Name {
+                                    text: owner.to_owned(),
+                                    ..n.name.clone()
+                                };
+                                if self.resolve(&mut val, "value").is_ok() && val.text != owner {
+                                    val.text
+                                } else {
+                                    ty.text
+                                }
+                            }
+                            Err(err) => {
+                                let mut val = Name {
+                                    text: owner.to_owned(),
+                                    ..n.name.clone()
+                                };
+                                if self.resolve(&mut val, "value").is_ok() {
+                                    val.text
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        };
+                        n.name.text = format!("{resolved}@{member}");
                     }
                 } else if !n
                     .text

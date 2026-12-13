@@ -1129,6 +1129,7 @@ impl Checker<'_> {
                 .get(n)
                 .is_some_and(|m| m.contains_key("@to_string")),
             Ty::Param(p) => self.standard_bound(p, "Display"),
+            Ty::Dyn(t, _) => t == "Display",
             _ => false,
         };
         if custom || always {

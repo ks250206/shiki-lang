@@ -1361,6 +1361,46 @@ fn main() effects { Console } {
     let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(diag["code"], "SHK-R005", "{diag}");
 
+    // P0-5 (BinaryHeap.iter): recursive Ord.cmp through heap.iter() must also
+    // trigger SHK-R005 on JS instead of a V8 stack overflow.
+    // Push(1), Push(2), Push(3) only compare with 1 (no recursion); `h.iter()`
+    // pops 1 and sifts 2 against 3, triggering recursive `h.iter().count()`.
+    fs::write(
+        dir.join("rec_heap_iter.shiki"),
+        r#"
+@derive(Eq)
+struct Bad { x: Int }
+impl Ord for Bad {
+  fn cmp(self: Bad, other: Bad) -> Int {
+    if self.x == 1 || other.x == 1 {
+      self.x.cmp(other.x)
+    } else {
+      let h = BinaryHeap.min().push(Bad { x: 1 }).push(Bad { x: 2 }).push(Bad { x: 3 })
+      h.iter().count()
+    }
+  }
+}
+fn main() effects { Console } {
+  let h = BinaryHeap.min().push(Bad { x: 1 }).push(Bad { x: 2 }).push(Bad { x: 3 })
+  println(h.iter().count())
+}
+"#,
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &[
+            "run",
+            "rec_heap_iter.shiki",
+            "--target",
+            "js",
+            "--format=json",
+        ],
+    );
+    assert!(!out.status.success());
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "SHK-R005", "{diag}");
+
     // P0-6: Map.range_inclusive on nominal keys with non-alphabetical Ord
     // fields must match Interpreter (structural key order).
     fs::write(
