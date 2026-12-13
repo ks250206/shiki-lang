@@ -82,7 +82,7 @@ const descriptions = {
   nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD・Adam・AdamW、畳み込みモデルの分類と平均二乗誤差による回帰の学習。uniform はシードから再現できる擬似乱数です。'],
   numeric: ['numerics', 'スプライン補間、シンプソン積分と無限区間にも使える適応型 Gauss–Kronrod 積分（quad）、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲と固定パラメーターを指定できる非線形最小二乗（curve_fit）と CSR 形式の疎行列積。'],
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
-  stats: ['numerics', '平均・分散・分位点、t 検定、Pearson・Spearman 相関、誤差付きの単回帰と t 分布・正規分布。p 値は両側です。'],
+  stats: ['numerics', '平均・分散・分位点、連続・離散確率分布の共通トレイト、t 検定・カイ二乗検定・分散分析・ノンパラメトリック検定・KS 検定、多重比較補正、KDE、ブートストラップ信頼区間、MCMC（Metropolis–Hastings・HMC）、相関と単回帰。'],
   sparse: ['pde', 'CSR・COO、帯行列、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
   pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式。'],
   plot: ['plot', '対数軸、誤差棒、帯、等高線、複数パネル。物理寸法と組版を指定した図を SVG、PDF、EPS、PNG、TIFF に出力できます。'],

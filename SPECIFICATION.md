@@ -565,7 +565,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP（`StatusCode` enum を含む、ADR 0093）、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
-| std.math, std.units, std.stats | 数値、単位、統計、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
+| std.math, std.units, std.stats | 数値、単位、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・最適化（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.tensor, std.simd, std.linalg | Tensor、SIMD、線形代数 |
 | std.optimize, std.gp, std.signal, std.autodiff | 最適化、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
