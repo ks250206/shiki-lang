@@ -283,6 +283,13 @@ fn lenient_json_skips_only_well_formed_bounded_values() {
             "]".repeat(depth)
         )
     };
+    let nested_empty = |depth: usize| {
+        format!(
+            "{{\"a\":1,\"skip\":{}{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
     let many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(262_140));
     let too_many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(262_141));
     let huge = format!("{{\"a\":1,\"skip\":\"{}\"}}", "x".repeat(4 * 1024 * 1024));
@@ -293,7 +300,9 @@ enum E {{ V(A) }}
 fn lenient(s: String) -> Result[A, String] {{ Json.decode_lenient(s) }}
 fn main() {{
   assert lenient({ok:?}) == Ok(A {{ a: 1 }})
-  assert lenient({deep:?}) == Err("JSON byte 79: skip: ignored value nests too deeply")
+  assert lenient({deep:?}) == Err("JSON byte 78: skip: ignored value nests too deeply")
+  assert lenient({ok_empty:?}) == Ok(A {{ a: 1 }})
+  assert lenient({deep_empty:?}) == Err("JSON byte 78: skip: ignored value nests too deeply")
   assert lenient({many:?}) == Ok(A {{ a: 1 }})
   assert lenient({too_many:?}) == Err("JSON byte 524297: skip: too many values")
   assert lenient({huge:?}) == Err("input exceeds 4 MiB")
@@ -311,6 +320,8 @@ fn main() {{
 }}"#,
         ok = nested(64),
         deep = nested(65),
+        ok_empty = nested_empty(64),
+        deep_empty = nested_empty(65),
     );
     run(&source).unwrap();
 }
@@ -339,6 +350,7 @@ fn json_attributes_are_checked_at_the_declaration() {
             "SHK-P001",
         ),
         ("struct A { @json(default = -\"x\") a: String }", "SHK-P001"),
+        ("struct A { @json() a: Int }", "SHK-P001"),
         ("struct A { @json(other = \"x\") a: Int }", "SHK-P001"),
         (
             "struct A { @json(rename = \"x\", rename = \"y\") a: Int }",

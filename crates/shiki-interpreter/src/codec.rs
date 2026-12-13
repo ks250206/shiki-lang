@@ -366,12 +366,12 @@ impl<'a> Reader<'a> {
                 }
             };
             if let Some(closer) = open {
+                if closers.len() == MAX_IGNORED_DEPTH {
+                    return Err("ignored value nests too deeply".into());
+                }
                 self.rest = &self.rest[1..];
                 self.space();
                 if !self.eat(closer) {
-                    if closers.len() == MAX_IGNORED_DEPTH {
-                        return Err("ignored value nests too deeply".into());
-                    }
                     closers.push(closer);
                     if closer == '}' {
                         self.quoted_cow()?;

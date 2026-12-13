@@ -507,6 +507,9 @@ fn declarations(
                                     }
                                     Ok(())
                                 })?;
+                                if attrs.rename.is_none() && attrs.default.is_none() {
+                                    return p.error("expected rename or default in @json");
+                                }
                                 json = Some(attrs);
                             }
                             "csv" if alias.is_none() => {
