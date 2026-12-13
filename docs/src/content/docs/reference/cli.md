@@ -23,11 +23,11 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
-| `shiki lint file.shiki` / `--fix` | [未使用引数と整形を検査し、指定時に整形](../../guide/development/) |
-| `shiki doc file.shiki` | API と契約を Markdown または JSON に出力 |
+| `shiki lint file.shiki` / `--fix` | [未使用の引数・ローカル変数・`import`、再代入されない `let mut`、整形を検査し、指定時に整形](../../guide/development/)。ディレクトリではすべてのモジュールを検査 |
+| `shiki doc file.shiki` | `pub` の関数・型・トレイト・定数の API と契約を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki bench file.shiki --iterations 30` | 実行時間の最小値・中央値・最大値を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 4 例を計測](../../guide/profile/) |
-| `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示 |
+| `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
@@ -63,6 +63,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
+| `shiki test tests/` / `shiki check tests/` | `shiki.toml` のないディレクトリでは、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
 | `shiki fmt file.shiki` | ファイルを整形して上書き |
 | `shiki fmt --check src` | ファイルを変更せず、整形が必要なら終了コード 1 |
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |

@@ -9,7 +9,7 @@ description: コードの点検、契約を含む API 文書の生成、ベン�
 
 ```shiki title="calibrate.shiki"
 /// 測定値に整数の補正を加える。
-fn correct(x: Int, offset: Int) -> Int
+pub fn correct(x: Int, offset: Int) -> Int
   requires x >= 0 && offset >= 0
   requires x <= Int.MAX - offset
   ensures result >= x
@@ -34,20 +34,20 @@ shiki doc calibrate.shiki --format json
 shiki explain SHK-T001
 ```
 
-`lint` はエントリーファイルの未使用引数を `SHK-W001`、整形の差を `SHK-W002` で報告します。試しに本体を `x` に変えると、ここでは契約に `offset` が残っているため未使用にはなりません。契約も外すと警告が出ます。意図的な未使用引数は名前を `_` で始めます。宣言の直前の行で `// shiki-allow SHK-W001 外部の呼び出し規約を維持するため` のように理由を書くと、JSON の `suppressed` で確認できます。
+`lint` は未使用引数を `SHK-W001`、整形の差を `SHK-W002`、読まれないローカルの `let` を `SHK-W003`、再代入されない `let mut` を `SHK-W004`、使われない `import` を `SHK-W005` で報告します。警告は `check` と同じ `calibrate.shiki:2:11: warning[SHK-W001]: unused parameter offset` の形で標準エラーに出ます。ディレクトリを指定すると、パッケージなら `src/` のすべてのモジュール、`shiki.toml` のないディレクトリならその下のすべての `.shiki` ファイルを点検します。試しに本体を `x` に変えると、ここでは契約に `offset` が残っているため未使用にはなりません。契約も外すと警告が出ます。意図的に使わない引数や変数は名前を `_` で始めます。宣言の直前の行で `// shiki-allow SHK-W001 外部の呼び出し規約を維持するため` のように理由を書くと（`let` なら `let` の直前の行にそのコードで書きます）、JSON の `suppressed` で確認できます。
 
 `lint --fix` は整形のみを適用し、型検査後にファイルを書き換えます。警告が残ると終了コードは 1 です。
 
-`doc` は関数とメソッドについて `///` コメント、引数、結果型、副作用、契約を出力します。型検査済みの関数は `typed`、カーネルで検査した定理は `kernel_checked`、公理に依存する定理は `assumed` です。関数の事後条件を確かめるには [prove](../proof/) を使います。
+`doc` は `pub` の関数、構造体、列挙型、トレイト、型の別名、定数と、公開された型のメソッドについて `///` コメント、宣言、結果型、副作用、契約を出力します。`pub` でない項目は含みません。JSON では関数が `functions`、型が `types`、定数が `constants` に入ります。パッケージのディレクトリを指定すると `src/` のすべてのモジュールを `# Module` ごとにまとめます。型検査済みの関数は `typed`、カーネルで検査した定理は `kernel_checked`、公理に依存する定理は `assumed` です。関数の事後条件を確かめるには [prove](../proof/) を使います。
 
 ## 途中の値を追う
 
 ```sh
-shiki debug calibrate.shiki --interactive --break 11
+shiki debug calibrate.shiki --interactive --break 12
 shiki debug calibrate.shiki --steps 100 --format json
 ```
 
-行番号は 1 から始まります。対話モードで 11 行目に到達すると `sample` の値が表示されます。`s` は次の式、`c` は次の停止位置まで進み、`q` で終了します。行番号を省くと最初の式から確認できます。複合値は `<compound>`、文字列は先頭 120 文字まで表示されます。
+行番号は 1 から始まります。停止するのはその行の式を評価する直前です。対話モードで 12 行目に到達すると、11 行目で束縛した `sample` の値が表示されます（11 行目で止めると、まだ `sample` は束縛されていません）。ファイルの行数を超える行を指定すると `SHK-D002` で終了します。`s` は次の式、`c` は次の停止位置まで進み、`q` で終了します。行番号を省くと最初の式から確認できます。複合値は `<compound>`、文字列は先頭 120 文字まで表示されます。
 
 JSON では、評価直前のファイル、行、バイト位置、呼び出しの深さ、ローカル変数を 1 行に 1 件ずつ出力します。指定した行だけを記録するには `--break` を併用します。評価ステップが上限を超えると `SHK-D001` で終了します。既定の上限は 10,000 です。
 
