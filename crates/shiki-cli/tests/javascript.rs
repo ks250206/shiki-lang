@@ -243,6 +243,7 @@ fn compare_execution_and_trap_spans() {
         "induction",
         "bitfields",
         "prove-bitfields",
+        "layouts/main",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }

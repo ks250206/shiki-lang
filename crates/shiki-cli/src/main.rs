@@ -818,6 +818,12 @@ fn line_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 fn line_prefix(text: &str, byte: usize) -> (usize, &str) {
+    // A synthetic span of generated code (ADR 0108) lies past the end, and
+    // a stale offset may split a character: use the nearest earlier one.
+    let mut byte = byte.min(text.len());
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
     let (line, offset) = line_starts(text)
         .take_while(|&i| i <= byte)
         .enumerate()

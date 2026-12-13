@@ -160,7 +160,8 @@ impl<'a> Vc<'a> {
         let result = match slot.ty {
             Some(w) if slot.width < bits::layout(w).0 => {
                 let (bits, _) = bits::layout(w);
-                let message = text::literal(&Bitfield::range_message(&record.name.text, slot))?;
+                let message =
+                    text::literal(&Bitfield::range_message(spelled(&record.name.text), slot))?;
                 format!(
                     "(ite (bvule {value} {}) {built} (c{r}_{err} {message}))",
                     literal(mask_bits(slot.width), bits)
@@ -217,7 +218,7 @@ impl<'a> Vc<'a> {
             built
         } else {
             let n = layout.backing_bits();
-            let message = text::literal(&layout.unused_message(&record.name.text))?;
+            let message = text::literal(&layout.unused_message(spelled(&record.name.text)))?;
             format!(
                 "(ite (= (bvand {b} {}) {}) {built} (c{r}_{err} {message}))",
                 literal(unused, n),
@@ -226,6 +227,13 @@ impl<'a> Vc<'a> {
         };
         Ok(self.define(result, Sort::Data(r)))
     }
+}
+
+/// The record name as the generated code spells it in its messages: the
+/// parser writes them before linking qualifies the name (`@::Flags`,
+/// `net::Flags`).
+fn spelled(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
 }
 
 #[cfg(test)]

@@ -59,6 +59,7 @@ fn differential_execution() {
     cases.push(root.join("examples/precision.shiki"));
     cases.push(root.join("examples/bitfields.shiki"));
     cases.push(root.join("examples/prove-bitfields.shiki"));
+    cases.push(root.join("examples/layouts/main.shiki"));
     cases.push(root.join("examples/neutrality.shiki"));
     cases.push(root.join("examples/bounds.shiki"));
     cases.push(root.join("examples/typestate/main.shiki"));

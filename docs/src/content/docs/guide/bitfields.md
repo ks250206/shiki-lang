@@ -55,6 +55,8 @@ Err(Status: unused bits must be zero (mask 0x30))
 
 `Status { ready: true, mode: 9, channel: 0 }` のように直接書くと、範囲の検査を飛ばすので `SHK-T012` になります。
 
+`pub struct` の `with_<フィールド>` は、そのフィールドも `pub` のときだけ他のモジュールから呼べます。非公開のフィールドは、宣言したモジュールの中でだけ書き換えられます。
+
 配置の誤りはコンパイル時に `SHK-T001` で報告します。
 
 | 誤り | 例 |

@@ -4,12 +4,13 @@
 //! `from_bytes` and `byte_len`. Every backend runs that code unchanged.
 //!
 //! The generated nodes have no source text. Checkers and backends key the
-//! type of an expression by its span, so each node gets an empty span
-//! (`start == end`) inside the file that no parsed expression can have, and
-//! nodes share one only when they have the same type. Editors never select
-//! an empty span, and the generated code never reports a diagnostic.
+//! type of an expression by its span, so each node gets an empty synthetic
+//! span at or beyond [`Span::SYNTHETIC`], far past the end of any source
+//! file, and nodes share one only when they have the same type. Tools that
+//! read the source skip synthetic spans or map them to the record through
+//! [`Program::origin`].
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) enum Attr {
     Bitfield { backing: Name, msb0: bool },
@@ -27,7 +28,6 @@ pub(super) struct Pending {
     attr: Attr,
     record: usize,
     bits: Vec<Option<Bits>>,
-    region: (usize, usize),
 }
 
 impl Parser<'_> {
@@ -115,15 +115,8 @@ impl Parser<'_> {
         attr: Attr,
         record: usize,
         bits: Vec<Option<Bits>>,
-        start: usize,
     ) -> Pending {
-        let end = self.span(start).end;
-        Pending {
-            attr,
-            record,
-            bits,
-            region: (start, end),
-        }
+        Pending { attr, record, bits }
     }
 }
 
@@ -135,11 +128,12 @@ pub(super) fn resolve(
     functions: &mut Vec<Function>,
     impls: &mut Vec<Impl>,
     declared: &HashSet<String>,
+    origins: &mut Vec<(Span, Span)>,
 ) -> Fallible<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    let mut used = HashSet::new();
+    let mut next = Span::SYNTHETIC;
     let mut generated = vec![];
     // Layout records of this module by name: bitfields first, since a
     // packet may contain one; packets resolve in declaration order and may
@@ -150,13 +144,13 @@ pub(super) fn resolve(
         .partition(|l| matches!(l.attr, Attr::Bitfield { .. }));
     for layout in bitfields.into_iter().chain(packets) {
         let name = structs[layout.record].name.text.clone();
+        let origin = structs[layout.record].name.span;
+        let first = next;
         let mut g = Gen {
-            file: structs[layout.record].name.span.file,
-            region: layout.region,
-            len: p.source.len(),
-            next: layout.region.0,
-            used: &mut used,
+            file: origin.file,
+            next: &mut next,
             tags: HashMap::new(),
+            types: BTreeSet::new(),
         };
         let result = match &layout.attr {
             Attr::Bitfield { backing, msb0 } => bitfield(
@@ -176,6 +170,27 @@ pub(super) fn resolve(
             )
             .map(|(generated, bytes)| (generated, Some(bytes))),
         };
+        // The generated code names built-in types, which a declaration of
+        // this module would replace.
+        let shadowed = g.types.iter().find(|t| declared.contains(**t)).copied();
+        let result = match shadowed {
+            Some(t) if result.is_ok() => Err(Diagnostic::new(
+                "SHK-T001",
+                origin,
+                format!(
+                    "this module declares its own type '{t}'; the code generated for {name} needs the built-in one"
+                ),
+            )),
+            _ => result,
+        };
+        origins.push((
+            Span {
+                file: origin.file,
+                start: first,
+                end: next,
+            },
+            origin,
+        ));
         match result {
             Ok(((fns, methods), bytes)) => {
                 sizes.insert(name, bytes);
@@ -242,37 +257,22 @@ impl T {
 
 struct Gen<'u> {
     file: usize,
-    region: (usize, usize),
-    len: usize,
-    next: usize,
-    used: &'u mut HashSet<usize>,
+    /// The next synthetic offset of this file.
+    next: &'u mut usize,
     tags: HashMap<String, Span>,
+    /// The built-in types the generated code names.
+    types: BTreeSet<&'static str>,
 }
 
 impl Gen<'_> {
-    /// An empty span no other generated node of this file uses: first in
-    /// the declaration, then anywhere else in the file.
+    /// An empty synthetic span no other node of this file uses.
     fn fresh(&mut self) -> Span {
-        for _ in 0..=self.len {
-            let k = self.next;
-            self.next = if self.next >= self.len {
-                0
-            } else {
-                self.next + 1
-            };
-            if self.used.insert(k) {
-                return Span {
-                    file: self.file,
-                    start: k,
-                    end: k,
-                };
-            }
-        }
-        // More generated nodes than bytes: share the declaration start.
+        let start = *self.next;
+        *self.next += 1;
         Span {
             file: self.file,
-            start: self.region.0,
-            end: self.region.0,
+            start,
+            end: start,
         }
     }
 
@@ -436,6 +436,23 @@ impl Gen<'_> {
 
     fn syntax(&mut self, ty: &T) -> Type {
         let span = self.at(&format!("type {}", ty.tag()));
+        let builtin = match ty {
+            T::Int | T::Array => "Int",
+            T::Bool => "Bool",
+            T::Str => "String",
+            T::Fixed(w) => w.name(),
+            T::Record(_) => "",
+            T::Option(_) => "Option",
+            T::Result(_) => "Result",
+        };
+        if !builtin.is_empty() {
+            self.types.insert(builtin);
+        }
+        match ty {
+            T::Array => self.types.insert("Array"),
+            T::Result(_) => self.types.insert("String"),
+            _ => false,
+        };
         let named = |text: &str, args| {
             Type::Named(
                 Name {
@@ -490,13 +507,20 @@ fn builtin<'n>(name: &'n Name, declared: &HashSet<String>) -> Fallible<&'n str> 
         || name.text == "Int"
         || Width::named(&name.text).is_some()
         || crate::endian_type(&name.text).is_some();
-    if scalar && declared.contains(&name.text) {
+    // `U16Be` stands for `U16`, and `I64Be` for `Int`: the generated code
+    // names the base type, so a declaration of either replaces it.
+    let base =
+        crate::endian_type(&name.text).map(|(base, _)| if base == "I64" { "Int" } else { base });
+    let shadowed = [Some(name.text.as_str()), base]
+        .into_iter()
+        .flatten()
+        .find(|t| declared.contains(*t));
+    if let Some(t) = shadowed.filter(|_| scalar) {
         return Err(Diagnostic::new(
             "SHK-T001",
             name.span,
             format!(
-                "this module declares its own type '{}'; a layout field needs the built-in one",
-                name.text
+                "this module declares its own type '{t}'; a layout field needs the built-in one"
             ),
         ));
     }
@@ -757,8 +781,10 @@ fn bitfield(
         body,
     ));
 
-    // with_<field>(self, v) -> Result[T, String]
-    for s in slots {
+    // with_<field>(self, v) -> Result[T, String]: as visible as the field,
+    // so a private field stays read-only outside the module.
+    let field_public: Vec<bool> = record.fields.iter().map(|(f, _)| f.public).collect();
+    for (s, field_public) in slots.iter().zip(field_public) {
         let ty = field_ty(s);
         let mut values = vec![];
         for other in slots {
@@ -783,7 +809,7 @@ fn bitfield(
         }
         methods.push(g.function(
             format!("with_{}", s.name),
-            public,
+            public && field_public,
             vec![("self", me.clone()), ("value", ty)],
             &result,
             body,
@@ -998,7 +1024,16 @@ fn packet(
                 ("I8", _) => Slot::Byte(Some(Width::I8)),
                 (_, Some(("I64", big))) => Slot::Int(big),
                 (_, Some((base, big))) => Slot::Fixed(Width::named(base).expect("width"), big),
-                ("U16" | "U32" | "U64" | "I16" | "I32" | "I64" | "Int" | "U128" | "I128", None) => {
+                ("U128" | "I128", None) => {
+                    return invalid(
+                        name.span,
+                        format!(
+                            "a packet field cannot be a 128-bit integer; use U8, I8 or a 16-, 32- or 64-bit endian integer such as U64Be (field '{}')",
+                            field.text
+                        ),
+                    );
+                }
+                ("U16" | "U32" | "U64" | "I16" | "I32" | "I64" | "Int", None) => {
                     return invalid(
                         name.span,
                         format!(
@@ -1013,7 +1048,8 @@ fn packet(
                         name.span,
                         format!(
                             "a packet field is U8, I8, Bool, an endian integer such as U16Be, or an earlier @bitfield or @packet record of this module; found {}",
-                            name.text
+                            // `net.Flags`, as written, not the linked `net::Flags`.
+                            name.text.replace("::", ".")
                         ),
                     );
                 }

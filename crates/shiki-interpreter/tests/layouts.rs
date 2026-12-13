@@ -21,6 +21,10 @@ fn rejected(src: &str, code: &str, message: &str) {
     assert!(error.message.contains(message), "{src}: {}", error.message);
     // Every layout diagnostic points at source text.
     assert!(error.span.end > error.span.start, "{src}: {error:?}");
+    assert!(
+        !error.span.is_synthetic() && error.span.end <= src.len(),
+        "{src}: {error:?}"
+    );
 }
 
 const FLAGS: &str =
@@ -379,5 +383,133 @@ fn main() effects { Console } {
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "[1, 11, 1, 44]\n300\n4\nErr(Flags: unused bits must be zero (mask 0xf0))\n"
+    );
+}
+
+#[test]
+fn shadowed_base_and_prelude_types_are_reported_at_the_layout() {
+    for (src, message) in [
+        // `U16Be` is generated as `U16`, and `I64Le` as `Int`.
+        (
+            "struct U16 { x: Int }\n@bitfield(U16Be, msb0)\nstruct H { @bits(4) v: U8 }",
+            "declares its own type 'U16'; a layout field needs the built-in one",
+        ),
+        (
+            "struct Int { x: Bool }\n@packet\nstruct P { a: I64Le }",
+            "declares its own type 'Int'",
+        ),
+        // Types the generated conversions name.
+        (
+            "struct Result { x: Int }\n@bitfield(U8, msb0)\nstruct H { @bits(4) v: U8 }",
+            "declares its own type 'Result'; the code generated for H needs the built-in one",
+        ),
+        (
+            "struct String { x: Int }\n@packet\nstruct P { a: U8 }",
+            "declares its own type 'String'; the code generated for P",
+        ),
+        (
+            "struct Array { x: Int }\n@packet\nstruct P { a: U8 }",
+            "declares its own type 'Array'; the code generated for P",
+        ),
+    ] {
+        rejected(src, "SHK-T001", message);
+    }
+}
+
+fn linked(module: &str, main: &str) -> Result<String, Diagnostic> {
+    let program = shiki_syntax::load(main, |name, _| {
+        assert!(name.ends_with("net.shiki") || name == "net", "{name}");
+        Ok(module.to_owned())
+    })?;
+    let mut out = vec![];
+    check(&program)?.run(&mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn packet_diagnostics_name_types_as_written() {
+    let error = run("@packet\nstruct P { a: U128 }\nfn main() {}").unwrap_err();
+    assert!(
+        error.message.contains("cannot be a 128-bit integer") && !error.message.contains("U128Be"),
+        "{error:?}"
+    );
+    // Another module's record is spelled as the source spells it.
+    let net = "@packet\npub struct Inner { pub a: U8 }";
+    let error = linked(
+        net,
+        "import net\n@packet\nstruct Outer { inner: net.Inner }\nfn main() {}",
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("found net.Inner") && !error.message.contains("::"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn private_fields_have_no_public_setter() {
+    let net = "@bitfield(U8, lsb0)\npub struct Flags {\n  pub a: Bool,\n  @bits(3) b: U8,\n}\npub fn flags() -> Flags { Flags.try_from(true, 5).unwrap() }";
+    let out = linked(
+        net,
+        "import net\nfn main() effects { Console } {\n  println(net.flags().with_a(false).unwrap().to_bits())\n}",
+    )
+    .unwrap();
+    assert_eq!(out, "10\n");
+    let error = linked(
+        net,
+        "import net\nfn main() effects { Console } {\n  println(net.flags().with_b(1u8))\n}",
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "SHK-N004", "{error:?}");
+    // The module itself may still write the private field.
+    let out = main(
+        "@bitfield(U8, lsb0)\npub struct Flags {\n  pub a: Bool,\n  @bits(3) b: U8,\n}",
+        "println(Flags.try_from(true, 5).unwrap().with_b(1u8).unwrap().to_bits())",
+    )
+    .unwrap();
+    assert_eq!(out, "3\n");
+}
+
+/// Compact layouts: fewer source bytes than generated nodes (ADR 0108).
+const CHAIN: &str = "@packet struct P{a:U16Be}\n@packet struct Q{a:P}\n@packet struct R{a:Q}\n@packet pub struct S{a:R}";
+const COMPACT: &str = "@packet pub struct A{a:U8,b:U16Be,c:U32Be,d:U64Be,e:I16Le,f:I32Le,g:I64Le}\n@bitfield(U8,lsb0) pub struct B{pub x:Bool,@bits(3) pub y:U8}\n@packet pub struct C{pub b:B,pub h:U16Le}";
+
+#[test]
+fn compact_modules_have_more_generated_nodes_than_bytes() {
+    // Every generated node still gets a span, and so a type, of its own.
+    let main = "import chain\nimport compact\nfn main() effects { Console } {\n  println(chain.S.from_bytes([1, 2]).unwrap().to_bytes())\n  println(chain.S.byte_len())\n  let bytes = [1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 251, 255, 250, 255, 255, 255, 249, 255, 255, 255, 255, 255, 255, 255]\n  let a = compact.A.from_bytes(bytes).unwrap()\n  println(a.to_bytes() == bytes)\n  println(compact.A.from_bytes(bytes.take(28)))\n  let c = compact.C { b: compact.B.try_from(true, 6).unwrap(), h: 258 }\n  println(c.to_bytes())\n  println(compact.C.from_bytes([13, 2, 1]).unwrap() == c)\n  println(compact.C.from_bytes([16, 2, 1]))\n}";
+    let program = shiki_syntax::load(main, |name, _| {
+        Ok(if name.contains("chain") {
+            CHAIN
+        } else {
+            COMPACT
+        }
+        .to_owned())
+    })
+    .unwrap();
+    let file = program
+        .structs
+        .iter()
+        .find(|s| s.name.text.ends_with("::S"))
+        .unwrap()
+        .name
+        .span
+        .file;
+    let generated: usize = program
+        .synthetic
+        .iter()
+        .filter(|(range, _)| range.file == file)
+        .map(|(range, _)| range.end - range.start)
+        .sum();
+    assert!(
+        generated > CHAIN.len() + 1,
+        "{generated} <= {}",
+        CHAIN.len()
+    );
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "[1, 2]\n2\ntrue\nErr(A: expected 29 bytes, got 28)\n[13, 2, 1]\ntrue\nErr(B: unused bits must be zero (mask 0xf0))\n"
     );
 }

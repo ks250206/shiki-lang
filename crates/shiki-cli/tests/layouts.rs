@@ -1,0 +1,176 @@
+//! Tools over `@bitfield` and `@packet` records (ADR 0108). Their generated
+//! code has synthetic spans with no source text: no tool may slice the
+//! source with them, list them, or report them.
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+
+fn shiki(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// Multi-byte comments around and inside the layouts: an offset counted
+/// into the declaration would split a character.
+const UTF8: &str = "// ヘッダー：日本語のコメント
+@bitfield(U8, lsb0)
+pub struct Flags {
+  pub a: Bool, // 旗
+  @bits(3) pub b: U8,
+}
+
+// パケット
+@packet
+pub struct Frame {
+  pub flags: Flags,
+  pub length: U16Be,
+}
+
+/// 長さを返す
+fn length(f: Frame) -> U16 {
+  f.length
+}
+
+fn main() effects { Console } {
+  let f = Frame { flags: Flags.try_from(true, 5).unwrap(), length: 300 }
+  println(f.to_bytes())
+  println(Frame.from_bytes(f.to_bytes()).unwrap() == f)
+  println(length(f))
+}
+";
+
+/// Decode the segments of a Source Map v3 `mappings` string into
+/// `(source, line, column)` triples.
+fn mappings(text: &str) -> Vec<(i64, i64, i64)> {
+    let digit = |c: char| {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            .find(c)
+            .unwrap() as i64
+    };
+    let mut state = [0i64; 3];
+    let mut out = vec![];
+    for line in text.split(';') {
+        for segment in line.split(',').filter(|s| !s.is_empty()) {
+            let mut values = vec![];
+            let (mut value, mut shift) = (0, 0);
+            for c in segment.chars() {
+                let d = digit(c);
+                value += (d & 31) << shift;
+                shift += 5;
+                if d & 32 == 0 {
+                    values.push(if value & 1 == 1 {
+                        -(value >> 1)
+                    } else {
+                        value >> 1
+                    });
+                    (value, shift) = (0, 0);
+                }
+            }
+            for (state, delta) in state.iter_mut().zip(&values[1..]) {
+                *state += delta;
+            }
+            out.push((state[0], state[1], state[2]));
+        }
+    }
+    out
+}
+
+#[test]
+fn javascript_source_maps_stay_inside_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), UTF8).unwrap();
+    let (ok, _, err) = shiki(
+        dir.path(),
+        &["build", "main.shiki", "--target", "js", "-o", "out.js"],
+    );
+    assert!(ok, "{err}");
+    let map: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("out.js.map")).unwrap()).unwrap();
+    let lines: Vec<&str> = UTF8.lines().collect();
+    let segments = mappings(map["mappings"].as_str().unwrap());
+    assert!(!segments.is_empty());
+    for (source, line, column) in segments {
+        assert_eq!(source, 0);
+        let line = usize::try_from(line).unwrap();
+        assert!(line < lines.len(), "line {line}");
+        let utf16 = lines[line].encode_utf16().count();
+        assert!(usize::try_from(column).unwrap() <= utf16, "{line}:{column}");
+    }
+}
+
+#[test]
+fn lint_and_doc_list_only_written_functions() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), UTF8).unwrap();
+    // A single-field bitfield: its `with_x` ignores `self`.
+    fs::write(
+        dir.path().join("only.shiki"),
+        "fn main() {}\n@bitfield(U8, lsb0)\nstruct Only { @bits(4) x: U8 }\n",
+    )
+    .unwrap();
+    for file in ["main.shiki", "only.shiki"] {
+        let (ok, out, err) = shiki(dir.path(), &["lint", file, "--format", "json"]);
+        assert!(ok, "{file}: {out}{err}");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["diagnostics"],
+            serde_json::json!([]),
+            "{file}: {out}"
+        );
+        let (ok, out, err) = shiki(dir.path(), &["doc", file, "--format", "json"]);
+        assert!(ok, "{file}: {err}");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        let names: Vec<_> = report["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .collect();
+        let expected: &[&str] = if file == "main.shiki" {
+            &["length", "main"]
+        } else {
+            &["main"]
+        };
+        assert_eq!(names, expected, "{file}: {out}");
+        assert!(out.contains("長さを返す") || file == "only.shiki", "{out}");
+    }
+    // The text format renders the same entries.
+    let (ok, out, err) = shiki(dir.path(), &["doc", "main.shiki"]);
+    assert!(ok, "{err}");
+    assert!(!out.contains("to_bits") && !out.contains('@'), "{out}");
+}
+
+#[test]
+fn interpreter_runs_layouts_next_to_multibyte_text() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), UTF8).unwrap();
+    let (ok, out, err) = shiki(dir.path(), &["run", "main.shiki"]);
+    assert!(ok, "{err}");
+    assert_eq!(out, "[11, 1, 44]\ntrue\n300\n");
+}
+
+/// Compact layouts in modules shorter than their generated code; the
+/// differential suites run the same program on every backend.
+#[test]
+fn compact_modules_run_in_the_interpreter() {
+    let main = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/layouts/main.shiki"
+    );
+    let chain = Path::new(main).with_file_name("chain.shiki");
+    // The module is shorter than the code generated for it.
+    assert!(fs::read_to_string(chain).unwrap().len() < 100);
+    let (ok, out, err) = shiki(Path::new("."), &["run", main]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out,
+        "[1, 2]\n2\ntrue\nErr(A: expected 29 bytes, got 28)\n[13, 2, 1]\ntrue\nErr(B: unused bits must be zero (mask 0xf0))\n[11, 1, 44]\ntrue\n"
+    );
+}

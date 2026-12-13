@@ -47,7 +47,7 @@ pub struct TcpControl {
 
 ### 生成する API
 
-`T` をビットフィールド、`B` を背後の型（エンディアン付きなら対応する `U16` など）とする。可視性は構造体に従う。
+`T` をビットフィールド、`B` を背後の型（エンディアン付きなら対応する `U16` など）とする。可視性は構造体に従い、`with_f` は構造体とフィールド `f` の両方が `pub` のときだけ `pub` になる（非公開のフィールドは他のモジュールから書き換えられず、呼び出しは `SHK-N004`）。
 
 | API | 型 | 意味 |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ pub struct Ipv4Header {
 ```
 
 - フィールドの型は `U8`、`I8`、`Bool`（バイト 0 または 1）、エンディアン付き整数、または同じモジュールで先に宣言した `@bitfield`（エンディアン付きの背後の型を持つもの）・`@packet` の構造体。宣言順にすき間なく並べる。
-- `U16` や `Int` のようにバイト順の決まらない型は `a packet field needs a byte order: use U16Be or U16Le (field 'x')`、バイト順のないビットフィールドは `bitfield A has no byte order; back it with an endian type such as U16Be`（どちらも `SHK-T001`）。
+- `U128` と `I128` は `a packet field cannot be a 128-bit integer; use U8, I8 or a 16-, 32- or 64-bit endian integer such as U64Be (field 'x')`、他のモジュールの通常の構造体は書いたとおりの名前で `found net.Inner` と報告する。`U16` や `Int` のようにバイト順の決まらない型は `a packet field needs a byte order: use U16Be or U16Le (field 'x')`、バイト順のないビットフィールドは `bitfield A has no byte order; back it with an endian type such as U16Be`（どちらも `SHK-T001`）。
 - 生成する API は `x.to_bytes() -> Array[Int]`、`T.from_bytes(bytes) -> Result[T, String]`、`T.byte_len() -> Int`。`from_bytes` は長さ、各バイトの範囲、`Bool` のバイト（`T.f: expected byte 0 or 1`）、入れ子のビットフィールドの未使用ビット・幅を順に検査し、最初の誤りを `Err` で返す。
 - パケットの構造体は不変条件を持たないので、構造体リテラルと更新構文（`Ipv4Header { ttl: 63, ..h }`）を使える。エンディアン付きのフィールドの値は対応する整数型の値なので、範囲外の値は通常の型検査（`SHK-T001`）で拒否される。
 
@@ -88,6 +88,7 @@ pub struct Ipv4Header {
 - `U16Be` などは組み込みの透過的な型の別名である。`U16Be`・`U16Le` は `U16`、`U32Be`・`U32Le` は `U32`、`U64Be`・`U64Le` は `U64`、`I16Be`・`I16Le` は `I16`、`I32Be`・`I32Le` は `I32`、`I64Be`・`I64Le` は `I64`（= `Int`）と同じ型で、演算、比較、メソッドはそのまま使える。
 - バイト順はビットフィールドとパケットの配置にだけ意味を持つ。値にバイト順の印は付かず、`let n: U16Be = 80` は `U16` の 80 である。バイト順の異なる値を取り違える誤りは、配置の宣言の側で防ぐ。
 - 別名は、モジュールが同じ名前の型（構造体、列挙型、型の別名、トレイト）を宣言していないときだけ解決する。予約語にも prelude の型名にも加えない。
+- 配置の宣言では組み込みの型が要る。フィールドや背後の型に書いた名前（`U16Be` ならその基になる `U16`、`I64Be`・`I64Le` なら `Int`）をモジュールが自分で宣言していれば、その名前の位置で `this module declares its own type 'U16'; a layout field needs the built-in one`（`SHK-T001`）。生成したコードが使う `Int`、`Bool`、`String`、`Array`、`Result` などを宣言していれば、構造体の名前の位置で `this module declares its own type 'Result'; the code generated for H needs the built-in one`（`SHK-T001`）。
 
 ### `std.binary` との関係
 
@@ -110,7 +111,14 @@ Shiki に関連関数はないので、`T.from_bits(...)`、`T.from_bytes(...)`�
 - 読み出しの範囲：ビットフィールド型の入力には、既存の `invariant` の仮定（[0092](0092-prove-rich-types.md)）として各フィールドの上限が付く。`c.data_offset <= 15u8` は証明できる。
 - `to_bits()`、`with_f(v)`、`T.from_bits(b)` は、生成した本体を展開せず、配置の情報から直接ビットベクトルの式にする。`to_bits` はフィールドをゼロ拡張してシフトした値の論理和、`from_bits` は未使用ビットの検査と `extract`、`with_f` は範囲の検査と 1 フィールドの差し替えである。`from_bits(to_bits(c)) == Ok(c)`、すべての `bits` について `from_bits(bits)` が `Ok` なら `to_bits` が `bits` に戻ること、`with_f` が `Ok` になる条件はどれも `proven` になる（`examples/prove-bitfields.shiki`）。
 - バイト列との変換（`to_bytes`、`from_bytes`）は配列の要素ごとの式になるので、これまでどおり本体を解析し、扱えない場合は `unknown` にする。
-- 生成した関数自体は報告に出さない。
+- 生成した関数自体は報告に出さない。エラーメッセージの型名は、リンクで修飾した名前（`@::Flags`、`net::Flags`）ではなく、実行時と同じ `Flags` にする。
+
+## 6. 生成したコードの位置
+
+型検査とバックエンドは式の型を位置（span）で引くので、生成した各ノードには型ごとに異なる位置が要る。生成したノードには、ソースの外にある空の合成位置（`Span::SYNTHETIC` = 2^31 以上のオフセット。32 ビットの `usize` でも表せ、生成した Rust に埋め込める）をファイルごとの通し番号で割り当てる。ソースの長さや文字の境界に依らないので、1 行に詰めた短いモジュールでも、マルチバイト文字の隣でも、位置が重なったり文字の途中を指したりしない。
+
+- `Program::synthetic` は配置ごとの合成位置の範囲と構造体の名前の位置を持ち、`Program::origin` は合成位置を構造体の名前に写す。型検査の診断、LSP の定義へ移動と参照はこれを使う。
+- ソースを位置で切り出すツールは合成位置を除く。`shiki lint` と `shiki doc` は生成した関数を列挙せず、LSP のホバーは型だけを示し、シグネチャヘルプは `fn Header.from_bytes(bytes: Array[Int]) -> ...` のように呼び出しの形で示す。JavaScript のソースマップ、カバレッジ、デバッガーは生成したコードに行を割り当てない。行と列の計算は範囲外の位置をファイルの末尾に丸める。
 
 ## 互換性
 
@@ -128,7 +136,9 @@ Shiki に関連関数はないので、`T.from_bits(...)`、`T.from_bytes(...)`�
 - `crates/shiki-interpreter/tests/layouts.rs`：配置の検査、診断、読み書き、往復、モジュールをまたぐ利用。
 - `tests/compile-fail/bitfield_overlap.shiki`、`packet_byte_order.shiki`、`bitfield_literal.shiki`。
 - `crates/shiki-cli/tests/proof.rs`（Z3）と `prove/vc/layout.rs` の単体テスト。
-- `crates/shiki-cli/tests/lsp.rs`：生成したコードがホバー、定義へ移動、診断に現れない。
+- `crates/shiki-cli/tests/lsp.rs`：マルチバイト文字の隣の配置で、生成した関数・メソッドの定義へ移動が構造体の名前を指し、ホバー、シグネチャヘルプ、参照、診断が生成したコードの位置を出さない。
+- `examples/layouts/`：ソースより長いコードを生成する 1 行のモジュールとマルチバイト文字のコメント。4 つのターゲットの出力が一致する。
+- `crates/shiki-cli/tests/layouts.rs`：JavaScript のソースマップがソースの中だけを指し、`shiki lint` と `shiki doc` が生成した関数を列挙しない。
 
 ## 制限
 

@@ -179,6 +179,7 @@ pub fn load_package(
         entry.enums.extend(dep.enums);
         entry.traits.extend(dep.traits);
         entry.impls.extend(dep.impls);
+        entry.synthetic.extend(dep.synthetic);
     }
     Ok(entry)
 }

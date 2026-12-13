@@ -676,13 +676,15 @@ fn field_writes_and_updates_resolve_fields_and_rename_their_variables() {
 
 #[test]
 fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
-    // ADR 0108: generated conversions have empty spans, so editors never
-    // select them; layout errors are ordinary, recoverable diagnostics.
+    // ADR 0108: generated conversions have synthetic spans past the end of
+    // the file, so editors never select them and go to the record instead;
+    // layout errors are ordinary, recoverable diagnostics. Multi-byte text
+    // around the layout must not split a character.
     let dir = std::env::temp_dir().join("shiki LSP bitfield");
     let main = Url::from_file_path(dir.join("main.shiki"))
         .unwrap()
         .to_string();
-    let text = "@bitfield(U16Be, msb0)\nstruct Ctl {\n  @bits(4) offset: U8,\n  syn: Bool,\n}\nfn main() { let c = Ctl.from_bits(4096u16).unwrap(); let n = c.offset; let b = c.to_bits(); let w: U32Le = 1 }";
+    let text = "// ヘッダー：日本語\n@bitfield(U16Be, msb0)\nstruct Ctl {\n  @bits(4) offset: U8, // 長さ\n  syn: Bool,\n}\nfn main() { let c = Ctl.from_bits(4096u16).unwrap(); let n = c.offset; let b = c.to_bits(); let w: U32Le = 1; let d = c.with_syn(true) }";
     let at = |needle: &str| {
         let (head, _) = text.split_once(needle).unwrap();
         json!({"line":head.matches('\n').count(),"character":head.rsplit('\n').next().unwrap().encode_utf16().count()})
@@ -701,6 +703,10 @@ fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
         json!({"id":6,"method":"textDocument/completion","params":params("U32Le")}),
         json!({"id":7,"method":"textDocument/formatting","params":{"textDocument":{"uri":main}}}),
         json!({"id":8,"method":"textDocument/hover","params":params("w: U32Le")}),
+        json!({"id":10,"method":"textDocument/definition","params":params("with_syn(")}),
+        json!({"id":11,"method":"textDocument/signatureHelp","params":params("4096u16")}),
+        json!({"id":12,"method":"textDocument/hover","params":params("from_bits(")}),
+        json!({"id":13,"method":"textDocument/references","params":{"textDocument":{"uri":main},"position":at("from_bits("),"context":{"includeDeclaration":true}}}),
         json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main,"version":2},"contentChanges":[{"text":broken}]}}),
         json!({"id":9,"method":"shutdown","params":null}),
         json!({"method":"exit"}),
@@ -710,12 +716,26 @@ fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
     assert!(result(3).is_null(), "{}", result(3));
     assert_eq!(result(4)["contents"]["value"], "b: U16");
     assert_eq!(result(8)["contents"]["value"], "w: U32");
-    // The static call leads into the declaration of the record.
-    let target = &result(5);
-    assert_eq!(target["uri"], main);
+    // Generated functions and methods lead to the name of the record.
+    let record = json!({"start":{"line":2,"character":7},"end":{"line":2,"character":10}});
+    for id in [5, 10] {
+        assert_eq!(result(id)["uri"], main);
+        assert_eq!(result(id)["range"], record, "{}", result(id));
+    }
+    let signature = result(11)["signatures"][0]["label"].as_str().unwrap();
     assert!(
-        target["range"]["start"]["line"].as_u64().unwrap() <= 4,
-        "{target}"
+        signature.starts_with("fn Ctl.from_bits(bits: U16) -> Result["),
+        "{signature}"
+    );
+    let hover = result(12)["contents"]["value"].as_str().unwrap();
+    assert!(hover.contains("U16") && !hover.contains('@'), "{hover}");
+    let sites = result(13).as_array().unwrap();
+    assert!(sites.iter().any(|s| s["range"] == record), "{sites:?}");
+    assert!(
+        sites
+            .iter()
+            .all(|s| s["range"]["start"]["line"].as_u64().unwrap() <= 6),
+        "{sites:?}"
     );
     let labels: Vec<_> = result(6)
         .as_array()
@@ -744,5 +764,5 @@ fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
         overlap["message"].as_str().unwrap().contains("overlaps"),
         "{overlap}"
     );
-    assert_eq!(overlap["range"]["start"]["line"], 3, "{overlap}");
+    assert_eq!(overlap["range"]["start"]["line"], 4, "{overlap}");
 }

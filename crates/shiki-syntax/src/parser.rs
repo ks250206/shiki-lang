@@ -394,7 +394,6 @@ fn declarations(
         p.item(true, |p| {
             let mark = p.mark();
             let doc_pos = p.pos;
-            let layout_start = p.token().span.start;
             let mut cli = CommandAttrs::default();
             // `@bitfield(U16Be, msb0)` and `@packet` (ADR 0108). Any other
             // attribute name keeps its Edition 2026 meaning.
@@ -706,7 +705,7 @@ fn declarations(
                             "a @bitfield or @packet record needs an uppercase name",
                         ));
                     }
-                    layouts.push(p.pending_layout(attr, structs.len(), field_bits, layout_start));
+                    layouts.push(p.pending_layout(attr, structs.len(), field_bits));
                 }
                 structs.push(Struct {
                     affine,
@@ -876,6 +875,7 @@ fn declarations(
         .chain(traits.iter().map(|t| &t.name))
         .map(|n| n.text.clone())
         .collect();
+    let mut synthetic = vec![];
     layout::resolve(
         p,
         layouts,
@@ -883,6 +883,7 @@ fn declarations(
         &mut functions,
         &mut impls,
         &declared,
+        &mut synthetic,
     )?;
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &enums)?;
     Ok(Program {
@@ -899,6 +900,7 @@ fn declarations(
         structs,
         enums,
         consts,
+        synthetic,
     })
 }
 

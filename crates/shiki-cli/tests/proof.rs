@@ -1735,6 +1735,63 @@ fn nonlinear_timeouts_suggest_a_longer_limit_and_a_lemma() {
 
 #[test]
 #[ignore = "requires z3 (CI)"]
+fn bitfield_errors_are_proven_with_the_runtime_spelling_of_the_record() {
+    // With an import, linking qualifies the record as `@::Flags`; the
+    // runtime messages still say `Flags`, and so must the proof.
+    let layout = "import std.binary\n@bitfield(U8, lsb0)\nstruct Flags {\n  a: Bool,\n  @bits(3) b: U8,\n}\n";
+    for (message, status) in [
+        ("Flags: unused bits must be zero (mask 0xf0)", "proven"),
+        (
+            "@::Flags: unused bits must be zero (mask 0xf0)",
+            "disproven",
+        ),
+    ] {
+        let source = format!(
+            "{layout}fn f(bits: U8) -> Bool\n  requires bits == 16u8\n  ensures result\n{{\n  match Flags.from_bits(bits) {{\n    Ok(_) => false,\n    Err(e) => e == \"{message}\",\n  }}\n}}\n"
+        );
+        let out = run(&source, &["prove"], false);
+        assert_eq!(
+            result(&out)["functions"][0]["status"],
+            status,
+            "{message} {}",
+            result(&out)
+        );
+    }
+    for (message, status) in [
+        ("Flags.b: value does not fit in 3 bits", "proven"),
+        ("@::Flags.b: value does not fit in 3 bits", "disproven"),
+    ] {
+        let source = format!(
+            "{layout}fn f(x: Flags) -> Bool\n  ensures result\n{{\n  match x.with_b(8u8) {{\n    Ok(_) => false,\n    Err(e) => e == \"{message}\",\n  }}\n}}\n"
+        );
+        let out = run(&source, &["prove"], false);
+        assert_eq!(
+            result(&out)["functions"][0]["status"],
+            status,
+            "{message} {}",
+            result(&out)
+        );
+    }
+    // The program prints the same messages.
+    let main = format!(
+        "{layout}fn main() effects {{ Console }} {{\n  println(Flags.from_bits(16u8))\n  println(Flags.try_from(true, 1).unwrap().with_b(8u8))\n}}\n"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("main.shiki");
+    fs::write(&path, main).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Err(Flags: unused bits must be zero (mask 0xf0))\nErr(Flags.b: value does not fit in 3 bits)\n"
+    );
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
 fn bitfield_example_verifies_bounds_packing_and_round_trips() {
     let source = include_str!("../../../examples/prove-bitfields.shiki");
     let out = run(source, &["prove"], false);

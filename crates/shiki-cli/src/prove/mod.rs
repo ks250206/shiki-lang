@@ -563,8 +563,8 @@ fn synthesized(f: &shiki_syntax::Function) -> bool {
     use shiki_syntax::ExprKind;
     f.name.text.ends_with("@try_from")
         // The conversions of `@bitfield` and `@packet` records (ADR 0108):
-        // generated with no source text, so their names have empty spans.
-        || f.name.span.start == f.name.span.end
+        // generated with no source text, so their names are synthetic.
+        || f.name.span.is_synthetic()
         || matches!(&f.body.kind, ExprKind::Validated(..))
         || matches!(&f.body.kind, ExprKind::Field(_, field) if field.text == "@inner")
 }
@@ -592,7 +592,7 @@ pub fn run(
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
         // Layout conversions (ADR 0108) have no source text to report.
-        if f.name.span.start == f.name.span.end {
+        if f.name.span.is_synthetic() {
             continue;
         }
         let selected = selected(f, checked, strict);

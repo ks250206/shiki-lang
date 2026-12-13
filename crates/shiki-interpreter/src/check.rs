@@ -134,7 +134,8 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
 
 pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fallible<Checked<'_>> {
     let mut holes = vec![];
-    let result = infer_program(program, layout, &mut holes, None)?;
+    let result =
+        infer_program(program, layout, &mut holes, None).map_err(|d| located(program, d))?;
     if let Some(hole) = holes.first() {
         return Err(hole_error(hole));
     }
@@ -151,8 +152,16 @@ pub struct Hole {
 /// Incomplete programs never escape this API as executable Checked values.
 pub fn inspect(program: &Program) -> Fallible<Vec<Hole>> {
     let mut holes = vec![];
-    infer_program(program, ModuleLayout::ByFile, &mut holes, None)?;
+    infer_program(program, ModuleLayout::ByFile, &mut holes, None)
+        .map_err(|d| located(program, d))?;
     Ok(holes)
+}
+
+/// Report an error in generated layout code at the record that produced it
+/// (ADR 0108), never at a synthetic span without source text.
+fn located(program: &Program, mut d: Diagnostic) -> Diagnostic {
+    d.span = program.origin(d.span);
+    d
 }
 
 fn hole_error(hole: &Hole) -> Diagnostic {
@@ -172,6 +181,7 @@ pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
         errors.push(d);
     }
     errors.extend(holes.iter().map(hole_error));
+    let mut errors: Vec<_> = errors.into_iter().map(|d| located(program, d)).collect();
     errors.sort_by_key(|d| d.span);
     errors
 }

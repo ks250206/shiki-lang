@@ -5,6 +5,18 @@ pub struct Span {
     pub end: usize,
 }
 
+impl Span {
+    /// The first offset of compiler-generated code (ADR 0108): far beyond
+    /// the end of any source file, yet a valid 32-bit `usize`, since
+    /// generated Rust embeds spans and also builds for wasm32.
+    pub const SYNTHETIC: usize = 1 << 31;
+
+    /// Whether the span belongs to generated code and has no source text.
+    pub fn is_synthetic(&self) -> bool {
+        self.start >= Self::SYNTHETIC
+    }
+}
+
 #[derive(Debug)]
 pub struct Diagnostic {
     pub code: &'static str,
@@ -62,6 +74,10 @@ macro_rules! fixed_widths {
             }
             pub fn suffix(self) -> &'static str {
                 match self { $(Self::$tag => stringify!($repr)),+ }
+            }
+            /// The type name, such as `U16`.
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$tag => stringify!($tag)),+ }
             }
             pub fn parse(self, digits: &str, radix: u32) -> Option<Fixed> {
                 match self {

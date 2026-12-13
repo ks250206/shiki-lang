@@ -214,6 +214,10 @@ pub(crate) fn run(
             .map(|(path, source)| local(path).then(|| super::line_starts(source).collect()))
             .collect();
         checked.coverage_probes(|span| {
+            // Generated layout code (ADR 0108) has no line to cover.
+            if span.is_synthetic() {
+                return None;
+            }
             let starts = starts.get(span.file)?.as_ref()?;
             Some(starts.partition_point(|&start| start <= span.start))
         })

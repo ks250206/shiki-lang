@@ -83,6 +83,9 @@ pub struct Program {
     /// Module-level constants. Every use was already replaced by its value
     /// during parsing (ADR 0099); these remain for tooling and exports.
     pub consts: Vec<Const>,
+    /// The synthetic spans of generated layout code (ADR 0108), each range
+    /// with the name of the record that produced it.
+    pub synthetic: Vec<(Span, Span)>,
 }
 
 /// `const NAME: Type = expr` evaluated at compile time (ADR 0099).
@@ -94,6 +97,19 @@ pub struct Const {
 }
 
 impl Program {
+    /// The source span that stands for `span`: the record name for the
+    /// synthetic span of generated layout code, otherwise `span` itself.
+    pub fn origin(&self, span: Span) -> Span {
+        if !span.is_synthetic() {
+            return span;
+        }
+        self.synthetic
+            .iter()
+            .find(|(range, _)| {
+                range.file == span.file && range.start <= span.start && span.start < range.end
+            })
+            .map_or(span, |&(_, origin)| origin)
+    }
     pub fn type_names(&self) -> impl Iterator<Item = &Name> {
         self.structs
             .iter()
