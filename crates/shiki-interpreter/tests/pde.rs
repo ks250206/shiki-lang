@@ -127,7 +127,7 @@ fn main() -> Result[Unit, String] {
     assert (steady.x[0]+1.0).abs() < 1.0e-12 && (steady.x[2]-1.0).abs() < 1.0e-12
   }
   assert p.poisson(cycle,[1.0,1.0,1.0,1.0],1.0e-9,8,sp.Jacobi).is_err()
-  assert p.grid3d(100,100,100,1.0,1.0,1.0).is_err()
+  assert p.grid3d(128,128,128,1.0,1.0,1.0).is_err()
   assert p.grid2d(0,1,1.0,1.0).is_err()
   assert p.laplacian1d(1,1.0,[t,d]).is_err()
   assert p.laplacian2d(g,[d,d]).is_err()
@@ -229,4 +229,181 @@ fn example_reports_midpoint_errors() {
     let errors: Vec<f64> = out.lines().map(|s| s.parse().unwrap()).collect();
     assert_eq!(errors.len(), 2);
     assert!(errors[0] < 3e-4 && errors[1] < 9e-4);
+}
+
+#[test]
+fn matrix_free_stencils_match_assembled_operators() {
+    run(r#"
+import std.pde as p
+import std.sparse as sp
+fn main() -> Result[Unit, String] {
+  let d = p.Dirichlet(0.5)
+  let q = p.Neumann(-1.0)
+  let t = p.Periodic
+  let g = p.grid2d(5,4,0.2,0.25)?
+  let u = g.sample(fn(x: F64, y: F64) { (3.0 * x).sin() + x * y * y })?
+  for faces in [[d,q,t,t],[q,d,d,q],[t,t,d,d],[t,t,t,t]] {
+    let op = g.laplacian(faces)?
+    let ku = sp.mul(op.matrix,u)?
+    let lap = g.laplace(u,faces)?
+    assert lap == p.laplace2d(g,u,faces)?
+    for i in 0..<u.len() { assert (lap[i] + ku[i] - op.load[i]).abs() < 1.0e-9 }
+  }
+  let line = [1.0,2.0,4.0]
+  let one = p.laplacian1d(3,0.5,[d,q])?
+  let ku = sp.mul(one.matrix,line)?
+  let lap = p.laplace1d(line,0.5,[d,q])?
+  for i in 0..<3 { assert (lap[i] + ku[i] - one.load[i]).abs() < 1.0e-12 }
+  // Ghost cells: Dirichlet mirrors through the face, Neumann adds h * q.
+  let small = p.grid2d(2,2,0.5,0.25)?
+  let v = [1.0,2.0,3.0,4.0]
+  assert p.neighbor2d(small,v,-1,0,[d,q,t,t])? == [-0.0,1.0,-2.0,3.0]
+  assert p.neighbor2d(small,v,1,0,[d,q,t,t])? == [2.0,1.5,4.0,3.5]
+  assert p.neighbor2d(small,v,0,1,[d,q,t,t])? == [3.0,4.0,1.0,2.0]
+  assert p.neighbor2d(small,v,0,-1,[d,d,q,q])? == [0.75,1.75,1.0,2.0]
+  assert p.neighbor2d(small,v,1,1,[d,d,d,d]).is_err()
+  assert p.neighbor2d(small,v,0,0,[d,d,d,d]).is_err()
+  assert p.laplace2d(small,[1.0],[d,d,d,d]).is_err()
+  assert p.laplace2d(small,v,[t,d,d,d]).is_err()
+  assert p.laplace2d(small,v,[d,d,d]).is_err()
+  assert p.laplace2d(small,[1.0,0.0 / 0.0,1.0,1.0],[d,d,d,d]).is_err()
+  assert p.laplace1d(v,0.5,[d]).is_err()
+  // Grids hold up to 1,048,576 cells; assembled operators up to 262,144.
+  assert p.grid2d(1024,1024,1.0,1.0).is_ok() && p.grid2d(1025,1024,1.0,1.0).is_err()
+  assert p.grid3d(100,100,100,1.0,1.0,1.0).is_ok()
+  assert p.grid2d(512,512,1.0,1.0)?.laplacian([d,d,d,d]).is_ok()
+  assert p.grid2d(513,512,1.0,1.0)?.laplacian([d,d,d,d]).is_err()
+  Ok(())
+}
+"#);
+}
+
+#[test]
+fn upwind_advection_is_first_order_and_steppers_reach_their_order() {
+    let out = run(r#"
+import std.pde as p
+fn main() -> Result[Unit, String] effects { Console } {
+  let pi = 3.141592653589793
+  let t = p.Periodic
+  // One revolution of a periodic sine at Courant number 0.5.
+  for n in [50,100,200] {
+    let h = 1.0 / n.to_f64()
+    let g = p.grid2d(n,1,h,h)?
+    let wave = (0..<n).map(fn(i: Int) { (2.0 * pi * (i.to_f64() + 0.5) * h).sin() }).collect()
+    let c = (0..<n).map(fn(i: Int) { 1.0 }).collect()
+    let dt = p.upwind_dt(g,c,wave.scale(0.0),0.5)?
+    let rhs = fn(v: Array[F64]) { p.advect_upwind1d(v,c,h,[t,t]) }
+    let u = p.ssprk3_steps(wave,dt,2 * n,rhs)?
+    println(u.sub(wave))
+    // The same flow in two dimensions, moving along x only.
+    let plane = p.grid2d(n,2,h,h)?
+    let u2 = wave.concat(wave)
+    let vx = c.concat(c)
+    let vy = vx.scale(0.0)
+    let w = p.ssprk3_steps(u2,dt,2 * n,fn(v: Array[F64]) { plane.advect_upwind(v,vx,vy,[t,t,t,t]) })?
+    assert w == u.concat(u)
+  }
+  // The logistic equation u' = u (1 - u) up to t = 1.
+  for steps in [10,20,40] {
+    let dt = 1.0 / steps.to_f64()
+    let u0 = [0.1,0.5,0.9]
+    let rhs = fn(v: Array[F64]) { Ok(v.sub(v.mul(v))) }
+    println(p.euler_steps(u0,dt,steps,rhs)?)
+    println(p.ssprk2_steps(u0,dt,steps,rhs)?)
+    println(p.ssprk3_steps(u0,dt,steps,rhs)?)
+  }
+  let rhs = fn(v: Array[F64]) { Ok(v) }
+  assert p.euler_steps([1.0],0.0,1,rhs).is_err()
+  assert p.euler_steps([1.0],0.1,-1,rhs).is_err()
+  assert p.euler_steps([],0.1,1,rhs).is_err()
+  assert p.euler_steps([1.0],0.1,1,fn(v: Array[F64]) { Ok([1.0,2.0]) }).is_err()
+  assert p.ssprk3_steps([1.0],0.1,1,fn(v: Array[F64]) { Err("stop") }) == Err("stop")
+  assert p.ssprk2_steps([1.0e300],1.0e10,3,rhs).is_err()
+  assert p.euler_steps([1.0],0.1,0,rhs)? == [1.0]
+  let g = p.grid2d(2,1,1.0,1.0)?
+  assert p.upwind_dt(g,[0.0,0.0],[0.0,0.0],0.5).is_err()
+  assert p.upwind_dt(g,[1.0,-2.0],[0.0,0.0],1.5).is_err()
+  assert p.upwind_dt(g,[1.0,-2.0],[0.5,0.0],0.5)? == 0.25
+  Ok(())
+}
+"#);
+    let mut lines = out.lines();
+    let mut errors = vec![];
+    for n in [50, 100, 200] {
+        errors.push(error(lines.next().unwrap(), |_| 0.0, n));
+    }
+    println!("upwind max error: {errors:?}");
+    for pair in errors.windows(2) {
+        let order = (pair[0] / pair[1]).log2();
+        assert!((0.8..1.2).contains(&order), "order {order} from {errors:?}");
+    }
+    let exact = |i: usize| {
+        let u0 = [0.1, 0.5, 0.9][i];
+        1.0 / (1.0 + (1.0 / u0 - 1.0) * (-1.0f64).exp())
+    };
+    let mut by_method = [vec![], vec![], vec![]];
+    for _ in 0..3 {
+        for method in &mut by_method {
+            method.push(error(lines.next().unwrap(), exact, 3));
+        }
+    }
+    println!("logistic max error (Euler, SSP-RK2, SSP-RK3): {by_method:?}");
+    for (expected, errors) in [1.0, 2.0, 3.0].iter().zip(&by_method) {
+        for pair in errors.windows(2) {
+            let order = (pair[0] / pair[1]).log2();
+            assert!(
+                (order - expected).abs() < 0.15,
+                "order {order} from {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stencil_and_advection_inputs_are_validated() {
+    // Each case used to succeed with a wrong answer or trap (issue #137).
+    run(r#"
+import std.pde as p
+fn main() -> Result[Unit, String] {
+  let d = p.Dirichlet(0.5)
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let small = p.grid2d(2,2,0.5,0.25)?
+  let v = [1.0,2.0,3.0,4.0]
+  // Offsets are compared without arithmetic, so extremes are errors.
+  let unit = Err("expected a unit offset along one axis")
+  assert p.neighbor2d(small,v,Int.MIN,0,[d,d,d,d]) == unit
+  assert p.neighbor2d(small,v,Int.MAX,Int.MIN,[d,d,d,d]) == unit
+  assert p.neighbor2d(small,v,0,Int.MIN,[d,d,d,d]) == unit
+  assert p.neighbor2d(small,v,-1,1,[d,d,d,d]) == unit
+  assert p.neighbor2d(small,v,0,-1,[d,d,d,d]).is_ok()
+  // Non-finite fields and boundary values are rejected even where the
+  // result does not read them.
+  assert p.neighbor2d(small,[inf,2.0,3.0,4.0],1,0,[d,d,d,d]) == Err("non-finite field value")
+  let bad = Err("non-finite boundary value")
+  assert p.neighbor2d(small,v,0,1,[p.Dirichlet(nan),d,d,d]) == bad
+  assert p.laplace2d(small,v,[d,d,p.Neumann(inf),d]) == bad
+  let ones = [1.0,1.0,1.0,1.0]
+  assert p.advect_upwind2d(small,v,ones,ones,[d,p.Dirichlet(nan),d,d]) == bad
+  assert p.laplace1d([1.0,2.0],0.5,[d,p.Neumann(nan)]) == bad
+  // Laplacian weights 1 / h^2 must be finite and nonzero, as for laplacian*.
+  let spacing = Err("invalid cell spacing")
+  assert p.laplace1d([1.0,2.0,3.0],1.0e200,[d,d]) == spacing
+  let assembled = match p.laplacian1d(3,1.0e200,[d,d]) { Ok(_) => "ok", Err(e) => e }
+  assert assembled == "invalid cell spacing"
+  let wide = p.grid2d(2,2,1.0,1.0e200)?
+  assert p.laplace2d(wide,v,[d,d,d,d]) == spacing
+  assert wide.laplacian([d,d,d,d]).is_err()
+  let fine = p.grid2d(2,2,1.0e-200,1.0)?
+  assert p.laplace2d(fine,v,[d,d,d,d]) == spacing
+  assert fine.laplacian([d,d,d,d]).is_err()
+  // upwind_dt checks the grid and never returns a zero step.
+  let flat = p.Grid2D { nx: 2, ny: 1, hx: 0.0, hy: 1.0 }
+  assert p.upwind_dt(flat,[1.0,1.0],[0.0,0.0],0.5) == Err("invalid two-dimensional grid")
+  let tiny = p.grid2d(2,1,1.0e-10,1.0)?
+  assert p.upwind_dt(tiny,[1.0e300,0.0],[0.0,0.0],0.5) == Err("non-finite time step")
+  assert p.upwind_dt(tiny,[1.0,0.0],[0.0,0.0],0.5)? == 0.5e-10
+  Ok(())
+}
+"#);
 }

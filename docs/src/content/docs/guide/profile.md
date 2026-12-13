@@ -67,6 +67,22 @@ fn main() effects { Console } {
 
 インタプリタは通常の `Array[F64]` と `Array[Int]` を 1 要素 8 バイトの連続した領域に保持します。自動微分の追跡中の要素には、計算の履歴も保持できる表現を使います。汎用の処理で値の一覧が必要になると、読み取り用の一覧を追加で作る場合があります。数値だけのループでは、変数の位置と演算を先に決めて反復中に再利用します。ブレークポイントやタスクのキャンセルを監視する場合などは、各式を順に評価します。
 
+## クロージャーと一括演算のステンシルを比較する
+
+`benchmarks/stencil` には 2 つの問題を 2 通りの書き方で置いています。名前に `_bulk` が付かない例は境界条件をクロージャーにまとめて格子を読み、`_bulk` の例は [配列の一括演算](../../next/arrays/) を使います。どちらも同じ演算を同じ順に行うので、出力は同じビット列です。
+
+| 名前 | 計算 | 確認する結果 |
+| --- | --- | --- |
+| `cavity`、`cavity_bulk` | 31 × 31 節点の lid-driven cavity（渦度と流れ関数、Re = 100）を 1,500 ステップ進める | `psi -5.950955997272e-2 w -9.485547127511e-1` |
+| `diffusion2d`、`diffusion2d_bulk` | 64 × 64 格子の熱方程式を陽解法で 1,000 ステップ進める | `center 3.865297755944e-4 edge 1.945631296764e-4` |
+
+```sh
+cargo build --release --locked -p shiki-cli
+python3 scripts/bench_stencil.py --check --iterations 3
+```
+
+`--baseline` に以前の CLI を渡すと、クロージャー版を以前の CLI でも測り、速度の比を表示します。`--reference` は同じ演算順の NumPy 版と、`diffusion2d` の Python の二重ループを測り、出力が一致することも確かめます。NumPy が入っていない場合は `uv run --with numpy python3 scripts/bench_stencil.py --reference` のように実行できます。Apple M シリーズでの結果は [ADR 0090](https://github.com/ks250206/shiki-lang/blob/main/specification/0090-fast-closures-and-stencils.md) にあります。
+
 ## Map と Set の更新を比較する
 
 `m = m.insert(k, v)`、`m = m.remove(k)`、`s = s.insert(x)`、`s = s.remove(x)` のように同じ変数へ代入し直す更新は、インタプリタとネイティブ版のどちらでも変数自身の Map や Set をその場で変更します。ほかの変数が同じ値を共有しているときだけ一度コピーするため、`let before = m` で残した値は変わりません。キーが無い `remove` や既にある要素の `insert` は共有中の値をコピーしません。更新の回数に比例した時間で終わります。

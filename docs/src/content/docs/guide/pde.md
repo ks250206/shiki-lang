@@ -1,6 +1,6 @@
 ---
 title: 疎行列と偏微分方程式
-description: 実行時に決まる格子で熱の拡散とポアソン方程式を解き、解析解との誤差を測ります。
+description: 実行時に決まる格子で熱の拡散とポアソン方程式を解き、移流と非線形の項を陽的に進めます。
 ---
 
 ## 熱の拡散とポアソン方程式を解く
@@ -62,6 +62,57 @@ fn main() -> Result[Unit, String] effects { Console } {
 - `explicit_steps(op, u, k, dt, steps)` は陽的 Euler 法です。安全側の条件として、K の各行の絶対値和に `k dt` を掛けた値が 2 を超える場合は `Err` を返します。1 次元では `k dt / h² ≤ 1/2` が目安です。
 - `crank_nicolson_steps(op, u, k, dt, steps, tol, max_iter, pc)` は `(I + r K) u次 = (I − r K) u現在 + 2r c` を解きます。`r = k dt / 2` として、左辺と前処理を全ステップで再利用します。時間刻みを大きくすると時間方向の誤差も増えます。
 
+## 移流と非線形の項を陽的に進める
+
+行列を組み立てない関数は、格子の値の配列を受け取り、同じ大きさの配列を返します。境界の面の順と仮想セルは `laplacian2d` と同じです。
+
+- `laplace2d(g, u, faces)` と `laplace1d(u, h, faces)` は 5 点（1 次元では 3 点）のラプラシアン `Δu` です。`laplacian2d` の演算子では `−(K u − c)` にあたります。
+- `advect_upwind2d(g, u, vx, vy, faces)` と `advect_upwind1d(u, c, h, faces)` は、セルごとの速度で `−(vx ∂u/∂x + vy ∂u/∂y)` を一次風上差分で近似します。`upwind_dt(g, vx, vy, courant)` は安定な時間刻み `courant / max(|vx|/hx + |vy|/hy)` を返します。
+- `neighbor2d(g, u, dx, dy, faces)` は隣のセルの値を、境界の外では仮想セルの値を並べます。独自の差分を書くときに使えます。
+- `euler_steps(u, dt, steps, rhs)`、`ssprk2_steps`、`ssprk3_steps` は `du/dt = rhs(u)` を前進 Euler 法、2 段と 3 段の強安定性保存 Runge–Kutta 法で進めます。`rhs` は `fn(Array[F64]) -> Result[Array[F64], String]` です。各段で大きさが変わった場合、値が有限でなくなった場合、`rhs` が `Err` を返した場合は `Err` を返します。
+
+次の例は周期境界の正方形で、x 方向の流れ、拡散、ロジスティック増殖 `u (1 − u)` を 3 段の Runge–Kutta 法で 0.5 の時間だけ進めます。山は x = 0.25 から 0.75 付近に移ります。
+
+```shiki
+import std.pde as pde
+
+// 移流・拡散とロジスティック増殖 u (1 − u) の和
+fn rate(g: pde.Grid2D, u: Array[F64], vx: Array[F64], vy: Array[F64], k: F64) -> Result[Array[F64], String] {
+  let t = pde.Periodic
+  let flow = g.advect_upwind(u, vx, vy, [t, t, t, t])?
+  let spread = g.laplace(u, [t, t, t, t])?
+  Ok(flow.add_scaled(k, spread).add(u.sub(u.mul(u))))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let n = 32
+  let h = 1.0 / n.to_f64()
+  let g = pde.grid2d(n, n, h, h)?
+  let u0 = g.sample(fn(x: F64, y: F64) {
+    let r2 = (x - 0.25) * (x - 0.25) + (y - 0.5) * (y - 0.5)
+    0.5 * (-r2 / 0.01).exp()
+  })?
+  let vx = g.sample(fn(x: F64, y: F64) { 1.0 })?
+  let vy = g.sample(fn(x: F64, y: F64) { 0.0 })?
+  let dt = pde.upwind_dt(g, vx, vy, 0.5)?
+  let u = pde.ssprk3_steps(u0, dt, 32, fn(v: Array[F64]) { rate(g, v, vx, vy, 0.002) })?
+  let mut peak = 0
+  for i in 0..<u.len() {
+    if u[i] > u[peak] { peak = i }
+  }
+  println(format("dt {:.4f}, total {:.4f} -> {:.4f}", dt, u0.iter().sum() * h * h, u.iter().sum() * h * h))
+  println(format("peak {:.3f} at x = {:.3f}", u[peak], (peak % n).to_f64() * h + 0.5 * h))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+dt 0.0156, total 0.0157 -> 0.0237
+peak 0.283 at x = 0.734
+```
+
+クロージャーの中では `?` を使えないので、`Result` を返す処理は名前付きの関数にまとめ、クロージャーから呼び出します。配列の一括演算（`add_scaled`、`stencil2d` など）は [配列とイテレータ](../../next/arrays/) を参照してください。
+
 ## 行列の性質から解法を選ぶ
 
 実行時に形状が決まる密行列は [std.numpy の NDArray](../data-science/) で表します。`np.solve(a, b)` は正方行列、`np.least_squares(a, b)` は行数が列数以上で列が一次独立な行列に使います。どちらも列ピボット付き QR 分解で解きます。係数が `[m,n]`、右辺が `[m]` または `[m,k]` なら、解は `[n]` または `[n,k]` です。転置やスライスしたビューも渡せます。
@@ -96,7 +147,7 @@ fn main() -> Result[Unit, String] {
 
 ## 規模と収束の確認
 
-CPU 上の F64 を使い、インタプリタ、ネイティブ、WASI で実行できます。密配列は 65,536 要素まで、疎行列は各辺 65,536、入力の非零要素は 524,288 個まで、格子全体は 65,536 セルまでです。反復数とステップ数にはそれぞれ 100 万の上限があり、行数と非零要素数の和に実行回数を掛けた値も 10 億以内に制限します。
+CPU 上の F64 を使い、インタプリタ、ネイティブ、WASI で実行できます。密配列は 65,536 要素まで、疎行列は各辺 262,144、入力の非零要素は 2,097,152 個までです。格子は 1,048,576 セル（1024 × 1024）まで作れます。行列を組み立てる `laplacian1d`、`laplacian2d`、`laplacian3d` は 262,144 セル（512 × 512、64³）までです。反復数とステップ数にはそれぞれ 100 万の上限があり、行数と非零要素数の和に実行回数を掛けた値も 10 億以内に制限します。陽的な時間発展の関数では、ステップ数とセル数の積を 10 億以内に制限します。
 
 `cargo test -p shiki-interpreter --test pde -- --nocapture` で全セルの最大絶対誤差を確認できます。格子幅を半分にしたとき、1 次元拡散では陽解法の時間刻みを 1/4、Crank–Nicolson 法では 1/2 にします。これらと 2 次元ポアソン問題の誤差はそれぞれ約 1/4 になります。
 

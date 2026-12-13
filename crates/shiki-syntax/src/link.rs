@@ -107,6 +107,8 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.zarr", include_str!("../std/zarr.shiki")),
     ("std.msgpack", include_str!("../std/msgpack.shiki")),
     ("std.protobuf", include_str!("../std/protobuf.shiki")),
+    ("std.proof.int", include_str!("../std/proof/int.shiki")),
+    ("std.proof.array", include_str!("../std/proof/array.shiki")),
 ];
 
 /// Provide the standard modules only when normal resolution found no

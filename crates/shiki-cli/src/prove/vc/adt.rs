@@ -9,6 +9,8 @@ pub(super) enum Sort {
     Text,
     F64,
     Data(usize),
+    /// A fixed-width integer: a bitvector of its width (ADR 0092).
+    Bits(Width),
 }
 
 impl Sort {
@@ -19,24 +21,42 @@ impl Sort {
             Self::Text => "String".into(),
             Self::F64 => "(_ FloatingPoint 11 53)".into(),
             Self::Data(i) => format!("D{i}"),
+            Self::Bits(w) => format!("(_ BitVec {})", bits::layout(w).0),
         }
     }
     pub(super) fn domain(self, value: &str) -> Option<String> {
         match self {
             Self::Int => Some(bounded(value)),
-            Self::Bool | Self::Text | Self::F64 => None,
+            // Every character occupies at least one byte: no string that
+            // exists has more than Int.MAX characters (ADR 0092). Only real
+            // values get this fact: ghost terms are mathematical strings.
+            Self::Text => Some(format!("(<= (str.len {value}) 9223372036854775807)")),
+            Self::Bool | Self::F64 | Self::Bits(_) => None,
             Self::Data(i) => Some(format!("(valid{i} {value})")),
         }
     }
 }
 
 pub(super) struct Data {
-    ty: Ty,
+    pub(super) ty: Ty,
     fields: Option<Vec<String>>,
-    variants: Vec<(String, Vec<Sort>)>,
+    pub(super) variants: Vec<(String, Vec<Sort>)>,
+    /// The sorts of a map or a set (ADR 0092).
+    pub(super) table: Option<tables::Table>,
 }
 
-impl Vc<'_> {
+impl Data {
+    pub(super) fn table(ty: Ty, table: tables::Table) -> Self {
+        Self {
+            ty,
+            fields: None,
+            variants: vec![],
+            table: Some(table),
+        }
+    }
+}
+
+impl<'a> Vc<'a> {
     pub(super) fn sort(&mut self, span: Span) -> Result<Sort> {
         let ty = self.checked.type_at(span).ok_or("unresolved type")?;
         self.data_sort(ty, 0)
@@ -48,6 +68,7 @@ impl Vc<'_> {
             Ty::F64 if depth == 0 => return Ok(Sort::F64),
             Ty::Bool => return Ok(Sort::Bool),
             Ty::String => return Ok(Sort::Text),
+            Ty::Fixed(w) => return Ok(Sort::Bits(*w)),
             Ty::Dyn(..) => return Err(TRAIT_OBJECTS),
             _ => {}
         }
@@ -56,6 +77,9 @@ impl Vc<'_> {
         }
         if depth >= 16 || self.data.len() >= 256 {
             return Err("recursive or excessively large datatype");
+        }
+        if matches!(ty, Ty::Map(..) | Ty::Set(_)) {
+            return self.table_sort(ty, depth);
         }
         let mut fields = None;
         let constructors = match ty {
@@ -69,9 +93,11 @@ impl Vc<'_> {
                 if let Some(variants) = self.checked.enum_variants(ty) {
                     variants
                 } else {
-                    let record = self
+                    // Records with an invariant and newtypes too: their
+                    // values come only from try_from (ADR 0092).
+                    let (record, _) = self
                         .checked
-                        .record_fields(ty)
+                        .binding_record(ty)
                         .ok_or("expected a plain algebraic type")?;
                     let (names, types) = record.into_iter().unzip();
                     fields = Some(names);
@@ -140,11 +166,12 @@ impl Vc<'_> {
             ty: ty.clone(),
             fields,
             variants,
+            table: None,
         });
         Ok(Sort::Data(id))
     }
 
-    fn variant(&self, id: usize, name: &str) -> Result<usize> {
+    pub(super) fn variant(&self, id: usize, name: &str) -> Result<usize> {
         let tag = name.rsplit('.').next().unwrap();
         self.data[id]
             .variants
@@ -163,14 +190,21 @@ impl Vc<'_> {
             return Err("wrong constructor arity");
         }
         if args.is_empty() {
-            return Ok(format!("c{i}_{k}"));
+            let term = format!("c{i}_{k}");
+            self.size(i, k, &term, &[]);
+            return Ok(term);
         }
         let mut term = format!("(c{i}_{k}");
+        let mut fields = vec![];
         for arg in args {
-            write!(term, " {}", self.expr(arg)?).unwrap();
+            let field = self.expr(arg)?;
+            write!(term, " {field}").unwrap();
+            fields.push(field);
         }
         term.push(')');
-        Ok(self.define(term, sort))
+        let value = self.define(term, sort);
+        self.size(i, k, &value, &fields);
+        Ok(value)
     }
 
     pub(super) fn inspect_tag(&mut self, base: &Expr, method: &str) -> Result<String> {
@@ -318,12 +352,10 @@ impl Vc<'_> {
             current_sort = field_sort;
         }
         let mut new = self.expr(rhs)?;
-        // Records exclude floats (see data_sort), so only Int remains.
+        // Records exclude floats (see data_sort): Int, fixed-width
+        // integers and strings remain.
         if op != "=" {
-            if current_sort != Sort::Int {
-                return Err("compound assignments require Int or F64");
-            }
-            new = self.arithmetic(&op[..1], &current, &new, name.span)?;
+            new = self.compound(op, &current, &new, current_sort, name.span)?;
         }
         // Reload `name` after evaluating `rhs`, because `rhs` may itself have
         // mutated sibling fields or reassigned `name` (matches eval.rs).
@@ -409,8 +441,14 @@ impl Vc<'_> {
                 Ok("true".into())
             }
             PatKind::Lit(Literal::Bool(b)) => Ok(format!("(= {term} {b})")),
-            PatKind::Lit(Literal::String(s)) => Ok(format!("(= {term} {})", text_literal(s))),
-            PatKind::Lit(Literal::Int(n)) => Ok(format!("(= {term} {})", integer(*n))),
+            PatKind::Lit(Literal::String(s)) => Ok(format!("(= {term} {})", text::literal(s)?)),
+            PatKind::Lit(Literal::Int(n)) => match sort {
+                Sort::Bits(w) => Ok(format!("(= {term} {})", self.fixed_int(*n, w)?)),
+                _ => Ok(format!("(= {term} {})", integer(*n))),
+            },
+            PatKind::Lit(Literal::Fixed(n)) => {
+                Ok(format!("(= {term} {})", bits::fixed_literal(n)?))
+            }
             PatKind::Lit(_) => Err("unsupported pattern literal"),
             PatKind::Variant(name, fields) => {
                 let Sort::Data(i) = sort else {
@@ -422,17 +460,24 @@ impl Vc<'_> {
                     return Err("wrong pattern arity");
                 }
                 let active = format!("(and {parent} ((_ is c{i}_{k}) {term}))");
+                let mut values = vec![];
                 for (j, field) in fields.iter().enumerate() {
                     let sort = self.data[i].variants[k].1[j];
                     let value = self.define(format!("(s{i}_{k}_{j} {term})"), sort);
                     // Recursive children can only be observed through a
                     // pattern. Constrain the next layer under *all* enclosing
                     // constructor tests, never on an unspecified selector.
-                    if sort == Sort::Data(i) {
+                    // Only values of the executed body are real: a contract
+                    // or ghost term may hold unexecuted, unbounded fields.
+                    if sort == Sort::Data(i) && self.executed() {
                         self.assume(&format!("(=> {active} (valid{i} {value}))"));
                     }
                     write!(test, " {}", self.pattern(field, &value, sort, &active)?).unwrap();
+                    values.push(value);
                 }
+                // A matched value is one constructor larger than its
+                // children of the same type (ADR 0089).
+                self.size(i, k, term, &values);
                 test.push(')');
                 Ok(self.define(test, Sort::Bool))
             }
@@ -486,5 +531,189 @@ impl Vc<'_> {
             result = self.define(format!("(ite {test} {body} {result})"), output);
         }
         Ok(result)
+    }
+
+    /// `o.unwrap()` and `o.expect(m)` on an Option or a Result: the value
+    /// must be `Some` or `Ok`, otherwise the runtime traps (SHK-R003).
+    pub(super) fn unwrap(&mut self, base: &Expr, args: &[Expr], span: Span) -> Result<String> {
+        let tag = match self.checked.type_at(base.span) {
+            Some(Ty::Option(_)) => "Some",
+            Some(Ty::Result(..)) => "Ok",
+            _ => return Err("unsupported unwrap method"),
+        };
+        let Sort::Data(i) = self.sort(base.span)? else {
+            return Err("expected a datatype");
+        };
+        let k = self.variant(i, tag)?;
+        let value = self.expr(base)?;
+        // The message of expect is evaluated before the test.
+        for arg in args {
+            self.expr(arg)?;
+        }
+        self.require(format!("((_ is c{i}_{k}) {value})"), span, "unwrap");
+        let sort = self.data[i].variants[k].1[0];
+        Ok(self.define(format!("(s{i}_{k}_0 {value})"), sort))
+    }
+
+    /// The body of `S.try_from(...)` for a record or newtype with an
+    /// invariant (ADR 0092): `Ok(S { .. })` when the predicate holds and
+    /// `Err(message)` otherwise. The parser generates the body with one span
+    /// for every node, so the sorts come from the call site, never from the
+    /// generated nodes. The parameters are bound in the environment.
+    pub(super) fn validated(&mut self, callee: &Function, site: Span) -> Result<Option<String>> {
+        if !callee.name.text.ends_with("@try_from") {
+            return Ok(None);
+        }
+        let ExprKind::If(predicate, ok, Some(err)) = &callee.body.kind else {
+            return Err("unsupported validated constructor");
+        };
+        let (ExprKind::Call(ok_name, ok_args), ExprKind::Call(err_name, err_args)) =
+            (&ok.kind, &err.kind)
+        else {
+            return Err("unsupported validated constructor");
+        };
+        let ([record], [message]) = (ok_args.as_slice(), err_args.as_slice()) else {
+            return Err("unsupported validated constructor");
+        };
+        let (ExprKind::Validated(_, values), ExprKind::Lit(Literal::String(message))) =
+            (&record.kind, &message.kind)
+        else {
+            return Err("unsupported validated constructor");
+        };
+        if ok_name.name.text != "Ok" || err_name.name.text != "Err" {
+            return Err("unsupported validated constructor");
+        }
+        let Sort::Data(r) = self.result_sort(site)? else {
+            return Err("expected a Result");
+        };
+        let (ok, err) = (self.variant(r, "Ok")?, self.variant(r, "Err")?);
+        let Sort::Data(a) = self.data[r].variants[ok].1[0] else {
+            return Err("expected a record");
+        };
+        let test = self.expr(predicate)?;
+        let mut fields = BTreeMap::new();
+        for (name, value) in values {
+            fields.insert(name.text.clone(), self.expr(value)?);
+        }
+        let order = self.data[a].fields.clone().ok_or("expected a record")?;
+        let parts = order
+            .iter()
+            .map(|name| fields.remove(name).ok_or("missing field"))
+            .collect::<Result<Vec<_>>>()?;
+        let record = self.rebuild(a, parts);
+        let message = text::literal(message)?;
+        Ok(Some(self.define(
+            format!("(ite {test} (c{r}_{ok} {record}) (c{r}_{err} {message}))"),
+            Sort::Data(r),
+        )))
+    }
+
+    /// The generated `try_from` of a record or newtype with an invariant.
+    pub(super) fn guard_of(&self, i: usize) -> Option<&'a Function> {
+        let Ty::Named(name, _) = &self.data[i].ty else {
+            return None;
+        };
+        let ctor = format!("{name}@try_from");
+        self.program.functions.iter().find(|f| f.name.text == ctor)
+    }
+
+    /// Assume the invariant of an opaque value of a guarded type: every
+    /// such value was built by a `try_from` that returned `Ok`, so its
+    /// predicate evaluated to true without trapping. Only its runtime trap
+    /// checks are facts: a callee contract or any other obligation is not
+    /// established by that run (ghost clauses are erased), so such a
+    /// predicate is never assumed. Returns false when it cannot be stated.
+    pub(super) fn assume_invariant(&mut self, term: &str, i: usize) -> bool {
+        let Some(ctor) = self.guard_of(i) else {
+            return true;
+        };
+        let ExprKind::If(predicate, ok, _) = &ctor.body.kind else {
+            return false;
+        };
+        let ExprKind::Call(_, args) = &ok.kind else {
+            return false;
+        };
+        let Some(ExprKind::Validated(_, values)) = args.first().map(|e| &e.kind) else {
+            return false;
+        };
+        if self.invariant || !ctor.generics.is_empty() {
+            return false;
+        }
+        let Some(order) = self.data[i].fields.clone() else {
+            return false;
+        };
+        // Parameters of try_from name the fields through `Validated`.
+        let mut env = Env::new();
+        for (field, value) in values {
+            let (ExprKind::Var(param), Some(j)) =
+                (&value.kind, order.iter().position(|n| n == &field.text))
+            else {
+                return false;
+            };
+            let sort = self.data[i].variants[0].1[j];
+            env.insert(
+                param.text.clone(),
+                (format!("(s{i}_0_{j} {term})"), sort, false),
+            );
+        }
+        let saved = (
+            std::mem::replace(&mut self.env, env),
+            std::mem::take(&mut self.arrays),
+            std::mem::replace(&mut self.in_spec, true),
+            std::mem::replace(&mut self.summary, false),
+            std::mem::replace(&mut self.unexecuted, false),
+            self.measure.take(),
+            self.path.clone(),
+            self.failure,
+        );
+        self.invariant = true;
+        self.untrusted = false;
+        self.callers.push(self.f);
+        self.f = ctor;
+        let test = self.expr(predicate).and_then(|test| {
+            if self.untrusted {
+                Err("an invariant whose checks are not runtime traps")
+            } else {
+                Ok(test)
+            }
+        });
+        self.f = self.callers.pop().expect("caller");
+        self.invariant = false;
+        self.untrusted = false;
+        let (env, arrays, in_spec, summary, unexecuted, measure, path, failure) = saved;
+        (
+            self.env,
+            self.arrays,
+            self.in_spec,
+            self.summary,
+            self.unexecuted,
+            self.measure,
+        ) = (env, arrays, in_spec, summary, unexecuted, measure);
+        match test {
+            Ok(test) => {
+                self.assume(&test);
+                self.assumed_invariants = true;
+                true
+            }
+            Err(_) => {
+                // Forget facts of a partial translation.
+                self.path = path;
+                self.failure = failure;
+                false
+            }
+        }
+    }
+
+    /// `n.value()` of a newtype: its only field.
+    pub(super) fn newtype_value(&mut self, base: &Expr) -> Result<String> {
+        let Sort::Data(i) = self.sort(base.span)? else {
+            return Err("unsupported method");
+        };
+        if self.data[i].fields.as_deref() != Some(&["@inner".to_string()][..]) {
+            return Err("unsupported method");
+        }
+        let sort = self.data[i].variants[0].1[0];
+        let term = self.expr(base)?;
+        Ok(self.define(format!("(s{i}_0_0 {term})"), sort))
     }
 }

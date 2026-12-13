@@ -78,7 +78,7 @@ declaration   = { attribute }, [ "pub" ],
                 ( fn_decl | struct_decl | enum_decl | type_decl
                 | trait_decl | impl_decl | const_decl | theorem_decl ) ;
 attribute     = "@", ident, [ "(", args, ")" ] ;
-fn_decl       = [ "async" | "ghost" ], "fn", ident, [ generics ],
+fn_decl       = [ "async" | "ghost" | "lemma" ], "fn", ident, [ generics ],
                 "(", [ params ], ")", [ "->", type ],
                 [ effect_clause ], { contract }, ( block | sep ) ;
 generics      = "[", generic, { ",", generic }, "]" ;
@@ -173,6 +173,8 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 `forall x: T :: e` と `exists x: T :: e`（`T` は `Int` か `Bool`）は契約、ループ不変条件、`assert` の中だけで使える検証用の式で、本体は右へできるだけ長く取る。`forall` と `exists` は予約語ではなく、この形の場合だけ量化子になる。実行時には評価せず真とする（[ADR 0073](specification/0073-quantifiers-and-loops.md)）。
 
 `ghost fn` は検証だけに使う純粋な関数で、契約、ループ不変条件、`assert`、量化子の本体、他の `ghost fn` から呼べる。再帰するなら `decreases` が要り、ループと作用は書けない。どのバックエンドも生成せず、`ghost fn` を呼ぶ節は実行時に評価しない（[ADR 0074](specification/0074-ghost-functions.md)）。
+
+`lemma fn` は結果の型を持たない `ghost fn` で、`ensures` に書いた性質を本体（場合分け、`assert`、他の補題の呼び出し、帰納法の仮定としての再帰呼び出し）で証明する。補題は実行時の関数の本体と補題の本体から呼べ、呼び出しは `requires` を示したうえで `ensures` を仮定する証明の 1 歩になる。どのバックエンドでも補題の呼び出しは引数を評価せずに Unit となる。`decreases` には `Int` のほか列挙型の値を書け、再帰呼び出しのたびに構成子の数（同じ型の欄を通じて数える大きさ）が減ることを `shiki prove` が示す。列挙型の尺度は実行時には比べない（[ADR 0089](specification/0089-structural-induction-and-lemmas.md)）。
 
 `x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
@@ -390,7 +392,15 @@ async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn 
 
 v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各要素に対する条件、再帰とループの `decreases`、`newtype T = Int where ...` などの動的検査を提供する。`shiki prove` は純粋な整数・真偽値の関数を対象に、条件分岐・直接再帰・不変条件のある `while` から検証条件を生成する。[ADR 0007](specification/0007-verification.md) の対象外は未証明として扱う。
 
+`shiki prove` は、`List` や二分木のような再帰的な列挙型について構造帰納法で性質を示せる。`decreases l` の列挙型の値は大きさ（構成子の数）で比べ、`lemma fn` の再帰呼び出しは帰納法の仮定になる。補題を呼ぶ関数は、補題が個別に証明されてはじめて証明済みになる（[ADR 0089](specification/0089-structural-induction-and-lemmas.md)）。
+
+`std.proof.int` と `std.proof.array` は、`shiki prove` が証明した整数と `Array[Int]` の補題（除算と剰余の範囲、`abs`・`min`・`max`・`clamp`・`pow`、先頭 `n` 要素の和・個数・最大・最小、ソート済み、置換など）を持つ。`math.gcd`、`bytes.starts_with`・`ends_with`、`numeric.inf` は証明済みの `ensures` を持ち、呼び出し側はその結果について契約を仮定できる。再帰または早期 `return` のため契約だけで扱う呼び出し先に `ensures` がなく、証明に失敗したときは、その行に `hints`（テキストでは `hint:`）で呼び出し先を示す（[ADR 0094](specification/0094-verified-stdlib-contracts.md)）。
+
 `shiki prove` は、要素が `Int` と `Bool` の配列を作る・書き換えるコードも検証する。対象は配列リテラル、`push`、`concat`、`slice`、`let mut` の配列、`a[j] = v` である。配列は値で、仮引数は常に入力の値を表す。`a.is_permutation_of(b)` は、同じ要素が同じ個数ずつあることを表す述語で、実行時にも評価する。検証では多重集合を公理なしの 1 段の展開で扱う（[ADR 0083](specification/0083-prove-arrays.md)）。
+
+`shiki prove` は、文字列、`Map` と `Set`、固定幅整数とビット演算、invariant 付きの構造体と `newtype` も扱う。文字列は Unicode 文字列の理論で表し、`s.len()` は UTF-8 のバイト数ではなくスカラー値の個数として実行時と一致させる。`Map` と `Set` は表と長さの組で、長さはキーの有無が変わるときだけ変わる。固定幅整数はその幅のビットベクトルで、桁あふれ、ゼロ除算、範囲外のシフトを実行時と同じ検証条件にする。`S.try_from(...)` は不変条件が成り立つときだけ `Ok` になり、`unwrap` は `Some`／`Ok` であることを検証条件にする。反例は、入力の Map・Set を実在する有限の値に制限して確かめたものだけを報告する（[ADR 0092](specification/0092-prove-rich-types.md)）。
+
+`shiki prove --proof-terms --trust checked|solver` は、線形整数のカーネルで閉じない VC（非線形算術、量化子、配列、列挙型、再帰関数）にも独立に検査した証拠を求める。関数ごとに `kernel`、`lean-checked`（出力した Lean 4 の定理をタクティクで閉じた）、`proof-tree-checked`（Z3 の証明木を Shiki が推論ごとに再検査した）、`solver-trusted`（`--solver z3|cvc5|z3,cvc5` の全ソルバーが unsat）の最も強い段階を報告し、スキーマ 3 の証明書に記録する。カーネル以外を `kernel_checked` と表示することはない。`--emit-lean` は一般の VC も Lean 4 の定理として出力し、閉じなかった定理だけを `sorry` にして数を報告する。`formal/Shiki/Semantics.lean` は純粋な整数・真偽値・分岐の核について、VC の妥当性から事後条件の成立を導く健全性定理を `sorry` なしで示す（[ADR 0095](specification/0095-proof-terms-and-lean4-export.md)）。
 
 | 構文 | 意味 |
 | --- | --- |
@@ -398,11 +408,11 @@ v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各�
 | ensures Q | 正常に戻るとき Q が成立する。result を参照可 |
 | invariant I | 型の安定境界またはループ開始・各反復で I |
 | assert P | そのプログラム点の証明義務 |
-| decreases t | well-founded measure による停止性 |
+| decreases t | well-founded measure による停止性。t は Int または列挙型の値（構成子の数、ADR 0089） |
 | modifies r | 変更できる外部状態の範囲（frame condition） |
 | old(e) | 関数開始時点の e。可変状態の論理スナップショット |
 | ghost | 証明専用、実行結果に影響できない（`ghost fn`、ADR 0074） |
-| theorem / lemma | 命題と証明 |
+| theorem / lemma | 命題と証明（`lemma fn` は Z3 で示す補題、ADR 0089） |
 | forall / exists | 量化式 |
 | by | 明示証明ブロック |
 | assume / axiom | 信頼境界として明示。通常の verified プロファイルで禁止 |
@@ -504,6 +514,7 @@ let power: Quantity[F64, Watt] = voltage * current
 - v1.11 開発版では純粋な関数について、F64 とその配列を入力とするスカラー損失の逆モード自動微分を実装した。微分不能点と停止規則は [ADR 0024](specification/0024-autodiff.md) に従う。
 - v1.12 開発版では静的形状のテンソル、行列積と勾配を扱う。規則と GPU 対応範囲は [ADR 0025](specification/0025-tensor-grad.md) を参照。
 - v1.13 開発版は純粋な Shiki の [標準モジュール](specification/0026-standard-modules.md) で学習、数値計算、回帰を提供する。
+- `Array[F64]` の一括演算（`add`、`sub`、`mul`、`div`、`scale`、`add_scaled`）、ずらした配列（`shift`、`shift2d`、`roll2d`）、マスクによる選択（`Array[Bool].select`）、行優先の 2 次元格子の 3 × 3 ステンシル（`stencil2d`）を提供する。各要素は決まった順の IEEE 754 演算で計算し、全バックエンドで同じビット列になる。変更しない値だけを捕捉するクロージャーは、インタプリタの数値高速経路で呼び出し先に展開し、ネイティブの direct 経路でも Rust のクロージャーとしてコンパイルする。`std.pde` は行列を組み立てないラプラシアン、一次風上差分の移流、非線形問題の陽的時間発展（Euler、SSP-RK2、SSP-RK3）を持つ。格子は 1,048,576 セル、組み立てた演算子と疎行列は 262,144 行・非零要素 2,097,152 個まで（[ADR 0090](specification/0090-fast-closures-and-stencils.md)）。
 - 自動微分: forward/reverse、純粋な関数を対象とし、不連続点、custom derivative、stop-gradient の意味を明示。GPU カーネルは制限された subset（GC allocation・任意 IO・動的 trait dispatch 等を禁止）。初期は CPU backend、WebGPU/CUDA/Metal を段階提供。同期、device transfer、in-place aliasing、mixed precision accumulation を明示。
 - 並列 reduction の演算順、FMA、アルゴリズム、backend、seed を記録可能にする。bitwise reproducibility は明示プロファイルで対応し、異種 GPU 間に無条件で保証しない。
 
@@ -568,8 +579,9 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
 | std.math, std.units, std.stats | 数値、単位（ファイルの単位文字列の解析と Quantity への変換、[ADR 0100](specification/0100-scientific-and-binary-formats.md)）、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
+| std.proof.int, std.proof.array | `shiki prove` が証明した整数と配列の補題・ghost fn（[ADR 0094](specification/0094-verified-stdlib-contracts.md)） |
 | std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
-| std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法（[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
+| std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法・ステンシル・風上移流（[ADR 0090](specification/0090-fast-closures-and-stencils.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.optimize, std.gp, std.signal, std.autodiff | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)）、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
 | std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |
 | std.tiff, std.parquet, std.netcdf, std.zarr | 多ページ TIFF、Parquet（std.data と std.columnar に接続）、NetCDF classic、Zarr v2/v3 の純粋な読み書き（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |

@@ -299,6 +299,9 @@ impl<'a> Vc<'a> {
                     self.query
                         .ghost_rewrites
                         .push((start..self.query.smt.len(), String::new()));
+                    if formals.sorts.iter().any(|sort| sort.starts_with('D')) {
+                        self.query.datatype_axioms.push(start..self.query.smt.len());
+                    }
                 }
             }
         }
@@ -362,6 +365,15 @@ impl<'a> Vc<'a> {
         if induction && !self.frames.is_empty() {
             return Err("recursive ghost calls inside quantifiers are unsupported");
         }
+        // A ghost fn not yet defined (an induction hypothesis, or a
+        // recursive call in a contract) describes its result only by its
+        // contract: a table or guarded value in it may be unreal.
+        if !self.ghosts[&callee.name.text].defined
+            && let Sort::Data(i) = output
+            && self.holds_table(i, &mut BTreeSet::new())
+        {
+            self.query.relaxed = true;
+        }
         let outer = std::mem::replace(&mut self.env, next);
         let outer_arrays = std::mem::replace(&mut self.arrays, arrays);
         let was_spec = std::mem::replace(&mut self.in_spec, true);
@@ -380,7 +392,7 @@ impl<'a> Vc<'a> {
                 let (Some(m), Some(prev)) = (&callee.decreases, self.measure.clone()) else {
                     return Err("recursive call requires decreases");
                 };
-                let next = self.expr(m)?;
+                let next = self.measure_term(m)?;
                 self.require(
                     format!("(and (>= {next} 0) (< {next} {prev}))"),
                     site,

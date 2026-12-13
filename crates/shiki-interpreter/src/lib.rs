@@ -3,6 +3,7 @@ mod affine;
 mod array;
 mod autodiff;
 mod basics;
+mod bulk;
 mod check;
 mod cli;
 mod codec;

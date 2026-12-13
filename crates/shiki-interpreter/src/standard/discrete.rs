@@ -17,7 +17,7 @@ fn index(v: &V) -> Data<usize> {
 fn dimension(v: &V) -> Data<usize> {
     let n = index(v)?;
     if !(1..=N).contains(&n) {
-        return Err("expected 1..65536 rows or columns".into());
+        return Err(format!("expected 1..{N} rows or columns"));
     }
     Ok(n)
 }

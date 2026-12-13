@@ -1,0 +1,51 @@
+// The lid-driven cavity of cavity.shiki written with whole-array operations
+// (ADR 0090): shifted copies for the neighbours, a mask for the interior and
+// short loops only for the wall vorticity. Every array expression evaluates
+// in the same order as the closure version, so both print the same bits.
+fn main() effects { Console } {
+  let n = 31
+  let h = 1.0 / (n - 1).to_f64()
+  let nu = 0.01
+  let dt = 0.004
+  let lid = 1.0
+  let cells = n * n
+  let mut psi = (0..<cells).map(fn(k: Int) { 0.0 }).collect()
+  let mut w = psi
+  let interior = (0..<cells).map(fn(k: Int) {
+    let i = k % n
+    let j = k / n
+    i > 0 && j > 0 && i < n - 1 && j < n - 1
+  }).collect()
+  let two_h = (0..<cells).map(fn(k: Int) { 2.0 * h }).collect()
+  let hh = (0..<cells).map(fn(k: Int) { h * h }).collect()
+  for step in 0..<1500 {
+    // Wall vorticity from Thom's formula; the lid moves along y = 1.
+    let mut v = w
+    for i in 0..<n {
+      v[i] = -2.0 * psi[i + n] / (h * h)
+      v[i + (n - 1) * n] = -2.0 * psi[i + (n - 2) * n] / (h * h) - 2.0 * lid / h
+    }
+    for j in 1..<(n - 1) {
+      v[j * n] = -2.0 * psi[1 + j * n] / (h * h)
+      v[n - 1 + j * n] = -2.0 * psi[n - 2 + j * n] / (h * h)
+    }
+    let u = psi.shift(n, 0.0).sub(psi.shift(-n, 0.0)).div(two_h)
+    let vy = psi.shift(1, 0.0).sub(psi.shift(-1, 0.0)).div(two_h).scale(-1.0)
+    let east = v.shift(1, 0.0)
+    let west = v.shift(-1, 0.0)
+    let north = v.shift(n, 0.0)
+    let south = v.shift(-n, 0.0)
+    let dwx = east.sub(west).div(two_h)
+    let dwy = north.sub(south).div(two_h)
+    let lap = east.add(west).add(north).add(south).sub(v.scale(4.0)).div(hh)
+    let rate = lap.scale(nu).sub(u.mul(dwx)).sub(vy.mul(dwy))
+    w = interior.select(v.add_scaled(dt, rate), w)
+    // Jacobi sweeps for -lap(psi) = w.
+    for sweep in 0..<4 {
+      let sum = psi.shift(1, 0.0).add(psi.shift(-1, 0.0)).add(psi.shift(n, 0.0)).add(psi.shift(-n, 0.0))
+      psi = interior.select(sum.add(w.scale(h * h)).scale(0.25), psi)
+    }
+  }
+  let c = n / 2 + (n / 2) * n
+  println(format("psi {:.12e} w {:.12e}", psi[c], w[c]))
+}

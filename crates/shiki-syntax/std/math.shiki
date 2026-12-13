@@ -301,17 +301,28 @@ pub fn regularized_incomplete_beta(a: F64, b: F64, x: F64) -> Result[F64, String
   }
 }
 
-pub fn gcd(a: Int, b: Int) -> Result[Int, String] {
+// The greatest common divisor, never negative; 0 only for gcd(0, 0). It
+// fails only when the answer is 2^63: gcd(Int.MIN, 0), gcd(0, Int.MIN) or gcd(Int.MIN, Int.MIN).
+// The contract is proven by `shiki prove` (ADR 0094).
+pub fn gcd(a: Int, b: Int) -> Result[Int, String]
+  ensures result.unwrap_or(0) >= 0
+  ensures (result.unwrap_or(-1) == 0) == (a == 0 && b == 0)
+  ensures result.is_err() ==> a == Int.MIN || b == Int.MIN
+{
   // Compute in the negative half-plane so Int.MIN does not overflow mid-loop.
   let mut x = if a > 0 { -a } else { a }
   let mut y = if b > 0 { -b } else { b }
-  while y != 0 {
+  while y != 0
+    invariant x <= 0 && y <= 0
+    invariant (x == 0 && y == 0) == (a == 0 && b == 0)
+    invariant (x == Int.MIN ==> a == Int.MIN || b == Int.MIN) && (y == Int.MIN ==> b == Int.MIN)
+  {
     if y == -1 { return Ok(1) }
     let t = x % y
     x = y
     y = t
   }
-  0.checked_sub(x).ok_or("gcd overflow")
+  if x == Int.MIN { Err("gcd overflow") } else { Ok(-x) }
 }
 
 pub fn lcm(a: Int, b: Int) -> Result[Int, String] {
@@ -359,7 +370,10 @@ pub fn is_prime(n: Int) -> Bool {
   miller_rabin(n)
 }
 
-fn small_primes() -> Array[Int] {
+fn small_primes() -> Array[Int]
+  ensures result.len() == 12
+  ensures forall i: Int :: 0 <= i && i < result.len() ==> result[i] >= 2
+{
   [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
 }
 
@@ -375,7 +389,10 @@ fn add_mod(a: Int, c: Int, m: Int) -> Int {
   if a >= m - c { a - (m - c) } else { a + c }
 }
 
-fn reduce(a: Int, m: Int) -> Int {
+fn reduce(a: Int, m: Int) -> Int
+  requires m > 0
+  ensures 0 <= result && result < m
+{
   let r = a % m
   if r < 0 { r + m } else { r }
 }
@@ -453,10 +470,17 @@ pub fn mod_inverse(a: Int, modulus: Int) -> Result[Int, String] {
   Ok(reduce(t0, modulus))
 }
 
-fn gcd_nonnegative(a: Int, b: Int) -> Int {
+fn gcd_nonnegative(a: Int, b: Int) -> Int
+  requires a >= 0 && b >= 0
+  ensures result >= 0
+  ensures (result == 0) == (a == 0 && b == 0)
+{
   let mut x = a
   let mut y = b
-  while y != 0 {
+  while y != 0
+    invariant x >= 0 && y >= 0
+    invariant (x == 0 && y == 0) == (a == 0 && b == 0)
+  {
     let t = x % y
     x = y
     y = t

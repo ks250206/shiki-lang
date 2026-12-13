@@ -1,0 +1,188 @@
+module std.proof.int
+
+// Verified facts about integers for `shiki prove` (ADR 0094).
+//
+//   import std.proof.int as ints
+//
+// The ghost fns define `abs`, `min`, `max`, `clamp`, `sign` and `pow` on
+// mathematical integers for specifications. Each lemma states a fact with
+// `ensures`; call it in a function body (`ints.rem_bounds(x, 10)`) to assume
+// the fact at that point. `shiki prove` proves every lemma here, and the
+// calls are erased: nothing in this module runs on any target.
+//
+// `/` and `%` truncate toward zero, as at run time: `-7 / 2 == -3` and
+// `-7 % 2 == -1`. `floor_mod` is the remainder in `0..<abs(b)`.
+
+pub ghost fn abs(x: Int) -> Int { if x < 0 { -x } else { x } }
+
+pub ghost fn min(a: Int, b: Int) -> Int { if a <= b { a } else { b } }
+
+pub ghost fn max(a: Int, b: Int) -> Int { if a >= b { a } else { b } }
+
+// `lo` when x is below `lo`, `hi` when above `hi`; meaningful for lo <= hi.
+pub ghost fn clamp(x: Int, lo: Int, hi: Int) -> Int {
+  if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub ghost fn sign(x: Int) -> Int { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+
+pub ghost fn floor_mod(a: Int, b: Int) -> Int
+  requires b != 0
+{
+  if a % b < 0 { a % b + abs(b) } else { a % b }
+}
+
+pub ghost fn pow(base: Int, exp: Int) -> Int
+  requires exp >= 0
+  decreases exp
+{
+  if exp == 0 { 1 } else { base * pow(base, exp - 1) }
+}
+
+// --- Division and remainder ---
+
+pub lemma fn div_rem(a: Int, b: Int)
+  requires b != 0
+  requires !(a == Int.MIN && b == -1)
+  ensures (a / b) * b + a % b == a
+  ensures abs(a % b) < abs(b)
+  ensures a % b == 0 || sign(a % b) == sign(a)
+{}
+
+pub lemma fn rem_bounds(a: Int, b: Int)
+  requires b > 0
+  ensures -b < a % b && a % b < b
+  ensures a >= 0 ==> 0 <= a % b
+  ensures a <= 0 ==> a % b <= 0
+{}
+
+pub lemma fn div_bounds(a: Int, b: Int)
+  requires a >= 0 && b > 0
+  ensures 0 <= a / b && a / b <= a
+  ensures (a / b) * b <= a && a < (a / b) * b + b
+  ensures b > 1 && a > 0 ==> a / b < a
+{}
+
+pub lemma fn div_monotone(a: Int, c: Int, b: Int)
+  requires 0 <= a && a <= c && b > 0
+  ensures a / b <= c / b
+{}
+
+// floor_mod differs from % by a multiple of b: zero or abs(b).
+pub lemma fn floor_mod_bounds(a: Int, b: Int)
+  requires b != 0
+  ensures 0 <= floor_mod(a, b) && floor_mod(a, b) < abs(b)
+  ensures floor_mod(a, b) == a % b || floor_mod(a, b) == a % b + abs(b)
+  ensures a >= 0 ==> floor_mod(a, b) == a % b
+{}
+
+// --- Absolute value and sign ---
+
+pub lemma fn abs_nonneg(x: Int)
+  ensures abs(x) >= 0
+  ensures abs(x) == x || abs(x) == -x
+  ensures abs(x) == 0 ==> x == 0
+  ensures abs(-x) == abs(x)
+{}
+
+pub lemma fn abs_triangle(a: Int, b: Int)
+  ensures abs(a + b) <= abs(a) + abs(b)
+  ensures abs(a - b) <= abs(a) + abs(b)
+  ensures abs(abs(a) - abs(b)) <= abs(a - b)
+{}
+
+pub lemma fn abs_mul(a: Int, b: Int)
+  ensures abs(a * b) == abs(a) * abs(b)
+{}
+
+pub lemma fn sign_mul(a: Int, b: Int)
+  ensures sign(a * b) == sign(a) * sign(b)
+  ensures sign(a) * abs(a) == a
+{}
+
+// --- Minimum, maximum and clamp ---
+
+pub lemma fn min_max(a: Int, b: Int)
+  ensures min(a, b) <= a && min(a, b) <= b
+  ensures max(a, b) >= a && max(a, b) >= b
+  ensures min(a, b) == a || min(a, b) == b
+  ensures max(a, b) == a || max(a, b) == b
+  ensures min(a, b) + max(a, b) == a + b
+  ensures min(a, b) == min(b, a) && max(a, b) == max(b, a)
+{}
+
+pub lemma fn clamp_bounds(x: Int, lo: Int, hi: Int)
+  requires lo <= hi
+  ensures lo <= clamp(x, lo, hi) && clamp(x, lo, hi) <= hi
+  ensures lo <= x && x <= hi ==> clamp(x, lo, hi) == x
+  ensures clamp(x, lo, hi) == max(lo, min(x, hi))
+{}
+
+pub lemma fn clamp_monotone(x: Int, y: Int, lo: Int, hi: Int)
+  requires lo <= hi && x <= y
+  ensures clamp(x, lo, hi) <= clamp(y, lo, hi)
+{}
+
+// --- Monotonicity of arithmetic ---
+
+pub lemma fn add_monotone(a: Int, b: Int, c: Int, d: Int)
+  requires a <= b && c <= d
+  ensures a + c <= b + d
+{}
+
+pub lemma fn mul_nonneg(a: Int, b: Int)
+  requires a >= 0 && b >= 0
+  ensures a * b >= 0
+{}
+
+pub lemma fn mul_monotone(a: Int, b: Int, c: Int)
+  requires a <= b && c >= 0
+  ensures a * c <= b * c
+{}
+
+pub lemma fn mul_strict_monotone(a: Int, b: Int, c: Int)
+  requires a < b && c > 0
+  ensures a * c < b * c
+{}
+
+pub lemma fn square_nonneg(x: Int)
+  ensures x * x >= 0
+  ensures x * x == abs(x) * abs(x)
+{}
+
+// --- Powers (by induction on the exponent) ---
+
+pub lemma fn pow_positive(base: Int, exp: Int)
+  requires base > 0 && exp >= 0
+  decreases exp
+  ensures pow(base, exp) > 0
+{
+  if exp > 0 { pow_positive(base, exp - 1) }
+}
+
+pub lemma fn pow_nonneg(base: Int, exp: Int)
+  requires base >= 0 && exp >= 0
+  decreases exp
+  ensures pow(base, exp) >= 0
+{
+  if exp > 0 { pow_nonneg(base, exp - 1) }
+}
+
+pub lemma fn pow_add(base: Int, m: Int, n: Int)
+  requires m >= 0 && n >= 0
+  decreases m
+  ensures pow(base, m + n) == pow(base, m) * pow(base, n)
+{
+  if m > 0 { pow_add(base, m - 1, n) }
+}
+
+pub lemma fn pow_monotone(base: Int, m: Int, n: Int)
+  requires base >= 1 && 0 <= m && m <= n
+  decreases n - m
+  ensures pow(base, m) <= pow(base, n)
+{
+  if m < n {
+    pow_monotone(base, m, n - 1)
+    pow_positive(base, n - 1)
+  }
+}

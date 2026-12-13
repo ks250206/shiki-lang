@@ -1,0 +1,13 @@
+// diffusion2d.shiki with one stencil2d call per step (ADR 0090). The stencil
+// adds the same terms in the same order, so both print the same bits.
+fn main() effects { Console } {
+  let n = 64
+  let r = 0.2
+  let five = [0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0]
+  let mut u = (0..<(n * n)).map(fn(k: Int) { if k == n / 2 + (n / 2) * n { 1.0 } else { 0.0 } }).collect()
+  for step in 0..<1000 {
+    u = u.add_scaled(r, u.stencil2d(n, five, 0.0))
+  }
+  let c = n / 2 + (n / 2) * n
+  println(format("center {:.12e} edge {:.12e}", u[c], u[c + 20]))
+}

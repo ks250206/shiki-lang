@@ -153,6 +153,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki <check|prove> [file.shiki|directory] --profile verified|strict
                  [--proof-terms] [--emit-certificate | --certificate FILE]
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
+       shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
+                 [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N]
@@ -208,6 +210,18 @@ struct RunInput {
     stdin: bool,
 }
 
+/// The weakest evidence `--proof-terms` accepts for an obligation (ADR 0095).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Trust {
+    /// Only the arithmetic kernel's own certificates (ADR 0052).
+    #[default]
+    Kernel,
+    /// Also Lean-checked statements and independently replayed solver proofs.
+    Checked,
+    /// Also unsat answers of the selected solvers.
+    Solver,
+}
+
 #[derive(Default)]
 struct ProofOptions {
     strict: bool,
@@ -215,6 +229,10 @@ struct ProofOptions {
     lean: bool,
     emit: bool,
     replay: Option<String>,
+    trust: Trust,
+    trust_set: bool,
+    /// Solvers asked for solver-trusted answers; all available must agree.
+    solvers: Option<Vec<String>>,
 }
 
 fn main() -> ExitCode {
@@ -366,6 +384,33 @@ fn main() -> ExitCode {
             }
             "--proof-terms" if !proof.terms => proof.terms = true,
             "--emit-lean" if !proof.lean => proof.lean = true,
+            "--trust" if !proof.trust_set => {
+                const LEVELS: &[&str] = &["kernel", "checked", "solver"];
+                proof.trust = match args.next().as_deref() {
+                    Some("kernel") => Trust::Kernel,
+                    Some("checked") => Trust::Checked,
+                    Some("solver") => Trust::Solver,
+                    value => return invalid_value("--trust", value, LEVELS),
+                };
+                proof.trust_set = true;
+            }
+            "--solver" if proof.solvers.is_none() => {
+                const SOLVERS: &[&str] = &["z3", "cvc5", "z3,cvc5"];
+                match args.next() {
+                    Some(value)
+                        if !value.is_empty()
+                            && value.split(',').all(|s| matches!(s, "z3" | "cvc5"))
+                            && value.split(',').count()
+                                == value
+                                    .split(',')
+                                    .collect::<std::collections::BTreeSet<_>>()
+                                    .len() =>
+                    {
+                        proof.solvers = Some(value.split(',').map(str::to_owned).collect());
+                    }
+                    value => return invalid_value("--solver", value.as_deref(), SOLVERS),
+                }
+            }
             "--emit-certificate" if !proof.emit && proof.replay.is_none() => proof.emit = true,
             "--certificate" if !proof.emit && proof.replay.is_none() => {
                 let Some(path) = args.next().filter(|p| !p.starts_with('-')) else {
@@ -496,7 +541,11 @@ fn main() -> ExitCode {
         }
         positional[0] = "prove".into();
     }
-    if proof.lean && (!proof.terms || proof.emit || json) || proof.terms && timeout.is_some() {
+    if proof.lean && (!proof.terms || proof.emit || json)
+        || proof.terms && proof.trust == Trust::Kernel && timeout.is_some()
+        || (proof.trust_set || proof.solvers.is_some()) && !proof.terms
+        || proof.solvers.is_some() && proof.trust == Trust::Kernel
+    {
         return usage();
     }
     if (proof.emit || proof.terms || proof.replay.is_some())
@@ -898,6 +947,8 @@ const OPTIONS: &[&str] = &[
     "--profile",
     "--proof-terms",
     "--emit-lean",
+    "--trust",
+    "--solver",
     "--emit-certificate",
     "--certificate",
     "--target",

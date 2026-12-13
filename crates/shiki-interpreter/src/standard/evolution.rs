@@ -20,7 +20,7 @@ pub(super) fn laplacian(
     for (axis, &n) in dims.iter().enumerate() {
         cells = cells.saturating_mul(n);
         if n == 0 || cells > N {
-            return Err("expected 1..65536 grid cells".into());
+            return Err(format!("expected 1..{N} grid cells"));
         }
         let (lo, hi) = (modes[2 * axis], modes[2 * axis + 1]);
         if lo > 2 || hi > 2 || (lo == 2) != (hi == 2) {

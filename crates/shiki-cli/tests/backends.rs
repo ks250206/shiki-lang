@@ -77,6 +77,7 @@ fn differential_execution() {
     cases.push(root.join("examples/equality.shiki"));
     cases.push(root.join("examples/ghost-functions.shiki"));
     cases.push(root.join("examples/prove-arrays.shiki"));
+    cases.push(root.join("examples/induction.shiki"));
     cases.push(fixture.clone());
     for path in &cases {
         let file = path.to_str().unwrap();
@@ -391,9 +392,59 @@ fn native_lowering_requires_a_closed_checked_program() {
     );
     // Array.take/skip are part of the direct subset (issue #121).
     assert_eq!(explain(TAKE_SKIP_DIRECT), None);
+    // Immutable-capture closures, function-typed parameters, named functions
+    // passed as values and bulk array operations stay direct (issue #137).
+    assert_eq!(
+        explain(include_str!(
+            "../../../tests/conformance/closure-kernels.shiki"
+        )),
+        None
+    );
+    assert_eq!(
+        explain(include_str!("../../../benchmarks/stencil/cavity.shiki")),
+        None
+    );
+    assert_eq!(
+        explain(
+            "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
+        ),
+        Some(("adder".into(), "the return type fn(F64) -> F64".into()))
+    );
     assert_eq!(
         explain("fn main() effects { Console } { println([1, 2]) }"),
         Some(("println([1, 2])".into(), "the call to 'println'".into()))
+    );
+    // Closures named like builtins stay direct and call the closure; the
+    // differential test below checks what they print.
+    for program in [SHADOWED_PRINT, SHADOWED_PRINT_PARAM] {
+        assert_eq!(explain(program), None, "{program}");
+    }
+    // A function type with function-typed parameters needs a higher-ranked
+    // Rust closure type: it uses the full runtime instead (issue #137).
+    assert_eq!(
+        explain(HIGHER_ORDER),
+        Some((
+            "f".into(),
+            "a parameter of type fn(fn(Int) -> Int) -> Int".into()
+        ))
+    );
+    assert_eq!(
+        explain(
+            "fn main() effects { Console } {\n  let h = fn(g: fn(Int) -> Int) { g(5) }\n  println(h(fn(x: Int) { x * 2 }))\n}"
+        )
+        .map(|(_, why)| why),
+        Some("a value of type fn(fn(Int) -> Int) -> Int".into())
+    );
+    // Generators, async functions and defer leave the subset only where
+    // they are reachable from main (ADR 0090).
+    assert_eq!(explain(UNREACHABLE_RUNTIME_ONLY), None);
+    assert_eq!(
+        explain(&UNREACHABLE_RUNTIME_ONLY.replace("println(1)", "println(1)\n  let _ = tidy()")),
+        Some(("defer { println(\"x\") }".into(), "defer".into()))
+    );
+    assert_eq!(
+        explain(&UNREACHABLE_RUNTIME_ONLY.replace("println(1)", "for x in pair(1) { println(x) }")),
+        Some(("pair".into(), "generators and async functions".into()))
     );
     assert_eq!(
         explain(
@@ -411,6 +462,39 @@ fn native_lowering_requires_a_closed_checked_program() {
         assert!(fallback.contains("mod science") && !optimize, "{program}");
     }
 }
+
+const SHADOWED_PRINT: &str = r#"fn main() effects { Console } {
+  let println = fn(x: Int) { }
+  println(42)
+  let format = fn(x: Int) { x * 2 }
+  print(format(21))
+}"#;
+
+const SHADOWED_PRINT_PARAM: &str = r#"fn run(print: fn(Int) -> Int) -> Int { print(1) }
+fn main() effects { Console } {
+  println(run(fn(x: Int) { x + 1 }))
+}"#;
+
+const HIGHER_ORDER: &str = r#"fn apply(f: fn(fn(Int) -> Int) -> Int) -> Int { f(fn(x: Int) { x + 1 }) }
+fn twice(g: fn(Int) -> Int) -> Int { g(g(1)) }
+fn main() effects { Console } {
+  println(apply(twice))
+  let h = fn(g: fn(Int) -> Int) { g(5) }
+  println(h(fn(x: Int) { x * 2 }))
+}"#;
+
+const UNREACHABLE_RUNTIME_ONLY: &str = r#"generator fn pair(n: Int) -> Iterator[Int] {
+  yield n
+  yield n + 1
+}
+async fn later() -> Int effects { Async } { 1 }
+fn tidy() effects { Console } {
+  defer { println("x") }
+  println("y")
+}
+fn main() effects { Console } {
+  println(1)
+}"#;
 
 const TAKE_SKIP_DIRECT: &str = r#"fn main() effects { Console } {
   let xs = [5, 3, 8, 1, 9]
@@ -632,6 +716,12 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
             "",
         ),
         ("fn main() effects { Console } { println((1, 2)) }", ""),
+        // Closures named like builtins, higher-order function types and
+        // unreachable generators, async functions and defer (issue #137).
+        (SHADOWED_PRINT, ""),
+        (SHADOWED_PRINT_PARAM, ""),
+        (HIGHER_ORDER, ""),
+        (UNREACHABLE_RUNTIME_ONLY, ""),
         (
             r#"fn main() effects { Console } { println(format("{:.2f} {}", 0.0 / 0.0, { println("later"); 1 })) }"#,
             "SHK-R007",

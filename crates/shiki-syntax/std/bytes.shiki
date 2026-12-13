@@ -83,18 +83,30 @@ pub fn slice(data: Array[Int], start: Int, end: Int) -> Result[Array[Int], Strin
   data.slice(start, end).ok_or("byte slice out of bounds")
 }
 
-pub fn starts_with(data: Array[Int], prefix: Array[Int]) -> Bool {
+// The contracts of starts_with and ends_with are proven by `shiki prove`
+// (ADR 0094).
+pub fn starts_with(data: Array[Int], prefix: Array[Int]) -> Bool
+  ensures result ==> prefix.len() <= data.len() && forall i: Int :: 0 <= i && i < prefix.len() ==> data[i] == prefix[i]
+  ensures !result ==> prefix.len() > data.len() || exists i: Int :: 0 <= i && i < prefix.len() && data[i] != prefix[i]
+{
   if prefix.len() > data.len() { return false }
-  for i in 0..<prefix.len() {
+  for i in 0..<prefix.len()
+    invariant forall k: Int :: 0 <= k && k < i ==> data[k] == prefix[k]
+  {
     if data[i] != prefix[i] { return false }
   }
   true
 }
 
-pub fn ends_with(data: Array[Int], suffix: Array[Int]) -> Bool {
+pub fn ends_with(data: Array[Int], suffix: Array[Int]) -> Bool
+  ensures result ==> suffix.len() <= data.len() && forall i: Int :: 0 <= i && i < suffix.len() ==> data[data.len() - suffix.len() + i] == suffix[i]
+  ensures !result ==> suffix.len() > data.len() || exists i: Int :: 0 <= i && i < suffix.len() && data[data.len() - suffix.len() + i] != suffix[i]
+{
   if suffix.len() > data.len() { return false }
   let offset = data.len() - suffix.len()
-  for i in 0..<suffix.len() {
+  for i in 0..<suffix.len()
+    invariant forall k: Int :: 0 <= k && k < i ==> data[offset + k] == suffix[k]
+  {
     if data[offset + i] != suffix[i] { return false }
   }
   true

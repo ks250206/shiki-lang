@@ -157,6 +157,9 @@ impl<'a> Vc<'a> {
             storage_sort(sort)
         )
         .unwrap();
+        if self.executed() {
+            self.real_arrays.insert(name.clone());
+        }
         name
     }
 
@@ -226,6 +229,10 @@ impl<'a> Vc<'a> {
             storage_sort(sort)
         )
         .unwrap();
+        // Loop-carried arrays and call results of the executed body exist.
+        if !self.unexecuted && !self.mathematical() {
+            self.real_arrays.insert(storage.clone());
+        }
         let len = self.fresh(Sort::Int);
         writeln!(self.query.smt, "(assert (>= {len} 0))").unwrap();
         let bag = self.bags.then(|| self.prefix(sort, &storage, &len));
@@ -424,7 +431,10 @@ impl<'a> Vc<'a> {
     // fails at run time (out of memory, outside the verified properties).
     fn grown(&mut self, len: String) -> String {
         let len = self.define(len, Sort::Int);
-        self.assume(&bounded(&len));
+        // Only an array that is built exists (ADR 0092).
+        if self.executed() {
+            self.assume(&bounded(&len));
+        }
         len
     }
 
@@ -595,7 +605,7 @@ impl<'a> Vc<'a> {
             None
         } else {
             let value = self.define(format!("(select {} {i})", current.storage), current.sort);
-            if current.sort == Sort::Int && !self.root.ghost {
+            if self.machine_elements(&current) {
                 self.assume(&bounded(&value));
             }
             Some(value)
@@ -605,7 +615,7 @@ impl<'a> Vc<'a> {
             if current.sort != Sort::Int {
                 return Err("compound assignments require Int or F64");
             }
-            item = self.arithmetic(&op[..1], &old, &item, name.span)?;
+            item = self.arithmetic(op.strip_suffix('=').unwrap_or(op), &old, &item, name.span)?;
         }
         let (target, _) = self.arrays[&name.text].clone();
         if target != current {

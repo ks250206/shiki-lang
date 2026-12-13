@@ -490,7 +490,85 @@ function zipIterator(left, right, span) {
   }}, [left, right], span);
 }
 
+// Bulk Array[F64] kernels and Array[Bool].select (ADR 0090), mirroring
+// shiki-interpreter/src/bulk.rs operation for operation.
+const BULK = new Set(["add", "sub", "mul", "div", "scale", "add_scaled", "shift", "shift2d", "roll2d", "stencil2d", "select"]);
+function bulkSame(n, m, span) {
+  if (n !== m) fail(span, "SHK-R007", "array lengths differ: " + n + " and " + m);
+  return n;
+}
+function bulkRows(nx, len, span) {
+  if (nx <= 0n || BigInt(len) % nx !== 0n) fail(span, "SHK-R007", "invalid grid width " + nx + " for " + len + " elements");
+  return len / Number(nx);
+}
+// An offset of at least the length behaves like the length itself.
+function bulkOffset(d, n) { return d > BigInt(n) ? n : d < -BigInt(n) ? -n : Number(d); }
+function bulk(v, op, args, span) {
+  const [a, b, c, d] = args;
+  const n = v.length, out = new Array(n);
+  switch (op) {
+    case "add": case "sub": case "mul": case "div": {
+      bulkSame(n, a.length, span);
+      for (let i = 0; i < n; i++) {
+        const x = v[i], y = a[i];
+        out[i] = op === "add" ? x + y : op === "sub" ? x - y : op === "mul" ? x * y : x / y;
+      }
+      break;
+    }
+    case "scale": for (let i = 0; i < n; i++) out[i] = v[i] * a; break;
+    case "add_scaled": {
+      bulkSame(n, b.length, span);
+      for (let i = 0; i < n; i++) out[i] = v[i] + a * b[i];
+      break;
+    }
+    case "select": {
+      bulkSame(a.length, b.length, span);
+      bulkSame(n, a.length, span);
+      for (let i = 0; i < n; i++) out[i] = v[i] ? a[i] : b[i];
+      break;
+    }
+    case "shift": {
+      const k = bulkOffset(a, n);
+      for (let i = 0; i < n; i++) out[i] = i + k >= 0 && i + k < n ? v[i + k] : b;
+      break;
+    }
+    case "shift2d": {
+      const ny = bulkRows(a, n, span), w = n / Math.max(ny, 1), dx = bulkOffset(b, w), dy = bulkOffset(c, ny);
+      for (let y = 0; y < ny; y++) for (let x = 0; x < w; x++) {
+        const r = y + dy, q = x + dx;
+        out[y * w + x] = r >= 0 && r < ny && q >= 0 && q < w ? v[r * w + q] : d;
+      }
+      break;
+    }
+    case "roll2d": {
+      const ny = bulkRows(a, n, span);
+      if (n === 0) break;
+      const w = n / ny;
+      const sx = Number(((b % BigInt(w)) + BigInt(w)) % BigInt(w)), sy = Number(((c % BigInt(ny)) + BigInt(ny)) % BigInt(ny));
+      for (let y = 0; y < ny; y++) for (let x = 0; x < w; x++) out[y * w + x] = v[((y + sy) % ny) * w + (x + sx) % w];
+      break;
+    }
+    case "stencil2d": {
+      const ny = bulkRows(a, n, span);
+      if (b.length !== 9) fail(span, "SHK-R007", "expected 9 stencil weights, got " + b.length);
+      const w = n / Math.max(ny, 1), terms = [];
+      for (let k = 0; k < 9; k++) if (b[k] !== 0) terms.push([Math.floor(k / 3) - 1, (k % 3) - 1, b[k]]);
+      for (let y = 0; y < ny; y++) for (let x = 0; x < w; x++) {
+        if (x === 0 || y === 0 || x + 1 === w || y + 1 === ny) { out[y * w + x] = c; continue; }
+        let sum;
+        for (const [dy, dx, weight] of terms) {
+          const term = weight * v[(y + dy) * w + x + dx];
+          sum = sum === undefined ? term : sum + term;
+        }
+        out[y * w + x] = sum === undefined ? 0 : sum;
+      }
+      break;
+    }
+  }
+  return array(out, span);
+}
 function method(ctx, v, op, args, bits, span) {
+  if (Array.isArray(v) && BULK.has(op)) return bulk(v, op, args, span);
   if (v?.iterate) ctx = { ...ctx, cursorSite: span };
   const [a, b] = args;
   const some = x => variant("Some", [x], span);

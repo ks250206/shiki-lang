@@ -33,6 +33,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: std::collections::HashMap::new(),
+            envs: Vec::new(),
         }
         .invoke_async(sig.function, vec![])
         .await?;
@@ -125,6 +126,7 @@ impl<'a> Vm<'a> {
                             console: vec![],
                             handlers: vec![],
                             numeric_cache: std::collections::HashMap::new(),
+                            envs: Vec::new(),
                         }
                         .invoke_async(f, args)
                         .await
@@ -344,6 +346,8 @@ impl<'a> Vm<'a> {
                     *csv,
                     span,
                 )?,
+                // A lemma call is a proof step, never run (ADR 0089).
+                Call(..) if self.globals.erased_call(expr) => UNIT,
                 Call(name, args) => {
                     let local = env.iter().rev().find_map(|s| s.get(&name.text)).cloned();
                     let args = self.arguments(args, env).await?;

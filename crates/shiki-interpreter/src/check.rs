@@ -10,8 +10,6 @@ use std::collections::{HashMap, HashSet};
 pub struct Checked<'a> {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) runtime: std::collections::BTreeSet<&'static str>,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) generator_or_defer: Option<Span>,
     pub proofs: Vec<crate::kernel::Judgment>,
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
@@ -38,9 +36,16 @@ impl Checked<'_> {
     }
 
     /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
-    /// calls a ghost fn. Execution and code generation skip it (ADR 0074).
+    /// calls a ghost fn (ADR 0074), or a structural measure (ADR 0089).
+    /// Execution and code generation skip it.
     pub fn ghost_clause(&self, clause: &Expr) -> bool {
         self.globals.ghost_clause(clause)
+    }
+
+    /// A call of a lemma fn in a runtime body: proven by `shiki prove`,
+    /// evaluated to Unit without evaluating its arguments (ADR 0089).
+    pub fn erased_call(&self, call: &Expr) -> bool {
+        self.globals.erased_call(call)
     }
 
     /// Find the tightest typed expression or resolved reference at a UTF-8 byte position.
@@ -221,7 +226,6 @@ fn infer_program<'a>(
     let mut globals = Globals::collect(program, layout)?;
     let mut runtime = std::collections::BTreeSet::new();
     let mut imported_plot = HashSet::new();
-    let mut generator_or_defer = None;
     let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
     let mut identities = HashMap::new();
@@ -292,15 +296,16 @@ fn infer_program<'a>(
                 holes: vec![],
                 effects: f.effects.clone(),
                 asynchronous: f.asynchronous,
-                generator_or_defer: &mut generator_or_defer,
                 deferred: false,
                 contract: true,
                 asserting: false,
                 record_invariant: f.name.text.ends_with("@try_from"),
                 ghost: f.ghost,
+                proof: false,
                 measure: false,
                 loops: vec![],
                 inferred_params: HashSet::new(),
+                in_spec_closure: false,
                 moved: HashSet::new(),
                 repeat_base: 0,
                 locals: Vec::with_capacity(16),
@@ -309,18 +314,19 @@ fn infer_program<'a>(
                 dyn_markers: vec![],
                 erased: false,
             };
+            let kind = if f.lemma { "lemma" } else { "ghost function" };
             if f.ghost && !f.effects.is_empty() {
                 return Err(Diagnostic::new(
                     "SHK-E001",
                     f.name.span,
-                    "ghost functions must be pure",
+                    format!("{kind}s must be pure"),
                 ));
             }
             if f.ghost && matches!(f.name.text.as_str(), "main" | "@::main") {
                 return Err(Diagnostic::new(
                     "SHK-T005",
                     f.name.span,
-                    "main cannot be a ghost function",
+                    format!("main cannot be a {kind}"),
                 ));
             }
             for ((name, _), ty) in f.params.iter().zip(&sig.params) {
@@ -331,7 +337,17 @@ fn infer_program<'a>(
             }
             if let Some(m) = &f.decreases {
                 checker.measure = !f.ghost;
-                checker.expect(m, &Ty::Int)?;
+                // An Int, or an enum value that every recursive call
+                // replaces by one with fewer constructors (ADR 0089).
+                checker.set_hint(&Ty::Int);
+                let ty = checker.expr(m)?;
+                let structural = matches!(
+                    checker.inf.resolve(&ty),
+                    Ty::Named(name, _) if checker.globals.enums.contains_key(&name)
+                );
+                if !structural && ty != Ty::Never {
+                    checker.inf.unify(&Ty::Int, &ty, m.span)?;
+                }
                 checker.measure = false;
             }
             let ensures_base = checker.locals.len();
@@ -344,10 +360,10 @@ fn infer_program<'a>(
             checker.locals.truncate(ensures_base);
             // A ghost body is a specification expression (ADR 0074).
             checker.contract = f.ghost || f.name.text.ends_with("@try_from");
+            checker.proof = f.lemma;
             if f.extern_c {
                 check_c_import(sig)?;
             } else if f.generator {
-                checker.generator_or_defer.get_or_insert(f.name.span);
                 let Ty::Iterator(item) = &sig.result else {
                     return Err(Diagnostic::new(
                         "SHK-T001",
@@ -618,7 +634,8 @@ fn infer_program<'a>(
         return Err(d);
     }
     ghost::recursion(program, &definitions)?;
-    globals.ghost_clauses = ghost::clauses(program, &definitions);
+    globals.ghost_clauses = ghost::clauses(program, &definitions, &types, &globals.enums);
+    globals.lemma_calls = ghost::lemma_calls(program, &definitions);
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.identities = identities;
@@ -629,8 +646,6 @@ fn infer_program<'a>(
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
-        #[cfg(not(target_family = "wasm"))]
-        generator_or_defer,
         proofs,
         globals,
         program,
@@ -687,7 +702,6 @@ struct Checker<'a> {
     holes: Vec<Hole>,
     effects: EffectRow,
     asynchronous: bool,
-    generator_or_defer: &'a mut Option<Span>,
     deferred: bool,
     contract: bool,
     // Quantifiers are ghost: allowed in contracts, loop invariants and
@@ -696,6 +710,9 @@ struct Checker<'a> {
     record_invariant: bool,
     // Inside a ghost fn: its contracts, measure and body (ADR 0074).
     ghost: bool,
+    // Inside the body of a lemma fn, where lemma calls are proof steps
+    // (ADR 0089). Its contracts and measure are specifications.
+    proof: bool,
     // A runtime measure, evaluated to enforce termination.
     measure: bool,
     // Enclosing loops of this body, innermost last. A closure or defer
@@ -703,6 +720,8 @@ struct Checker<'a> {
     loops: Vec<LoopFrame>,
     // Closure parameters whose type comes from the expected function type.
     inferred_params: HashSet<Span>,
+    // Inside a closure nested within a contract, assertion, measure or invariant.
+    in_spec_closure: bool,
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
     repeat_base: usize,
@@ -735,9 +754,8 @@ struct Snapshot {
     result: Ty,
     effects: EffectRow,
     loops: Vec<LoopFrame>,
-    flags: [bool; 7],
+    flags: [bool; 9],
     repeat_base: usize,
-    generator_or_defer: Option<Span>,
     lengths: [usize; 12],
 }
 
@@ -1291,10 +1309,11 @@ impl Checker<'_> {
                 self.asserting,
                 self.record_invariant,
                 self.ghost,
+                self.proof,
                 self.measure,
+                self.in_spec_closure,
             ],
             repeat_base: self.repeat_base,
-            generator_or_defer: *self.generator_or_defer,
             lengths: [
                 self.closures.len(),
                 self.comparisons.len(),
@@ -1328,10 +1347,11 @@ impl Checker<'_> {
             self.asserting,
             self.record_invariant,
             self.ghost,
+            self.proof,
             self.measure,
+            self.in_spec_closure,
         ] = s.flags;
         self.repeat_base = s.repeat_base;
-        *self.generator_or_defer = s.generator_or_defer;
         let [
             closures,
             comparisons,
@@ -2459,6 +2479,9 @@ impl Checker<'_> {
             self.globals.check_constructor(&result, name.span)?;
             Ty::pure_fn(params, Box::new(result))
         };
+        if sig.is_some_and(|sig| sig.function.lemma) {
+            return self.lemma_arguments(name, ty, args);
+        }
         self.adopted(ty, hint, |c, ty| c.apply_declared(name, ty, args))
     }
 
@@ -3005,6 +3028,12 @@ impl Checker<'_> {
         };
         let result = std::mem::replace(&mut self.result, expected.clone());
 
+        let next_in_spec = self.in_spec_closure
+            || self.contract
+            || self.asserting
+            || self.measure
+            || self.record_invariant;
+        let in_spec_closure = std::mem::replace(&mut self.in_spec_closure, next_in_spec);
         let contract = std::mem::replace(&mut self.contract, false);
         let outer_loops = std::mem::take(&mut self.loops);
         let deferred = std::mem::take(&mut self.deferred);
@@ -3018,6 +3047,7 @@ impl Checker<'_> {
         self.result = result;
 
         self.contract = contract;
+        self.in_spec_closure = in_spec_closure;
         self.locals.truncate(base);
         self.closures.pop();
         Ok(Ty::Function(
@@ -3535,7 +3565,6 @@ impl Checker<'_> {
                 if self.contract {
                     return Err(Diagnostic::new("SHK-T005", span, "defer in contract"));
                 }
-                self.generator_or_defer.get_or_insert(span);
                 let outer_loops = std::mem::take(&mut self.loops);
                 let deferred = std::mem::replace(&mut self.deferred, true);
                 self.expect(v, &Ty::Unit)?;

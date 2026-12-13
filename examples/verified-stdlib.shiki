@@ -1,0 +1,86 @@
+// Verified lemma modules and standard library contracts (ADR 0094).
+// shiki prove examples/verified-stdlib.shiki
+//
+// std.proof.int and std.proof.array hold lemmas that `shiki prove` proves
+// with every run. Calling a lemma in a function body assumes its ensures
+// from there on. math.gcd and bytes.starts_with carry proven contracts, so
+// a caller relies on what they promise about their results.
+
+import std.bytes as bytes
+import std.math as math
+import std.proof.array as arrays
+import std.proof.int as ints
+
+fn midpoint(a: Int, b: Int) -> Int
+  requires 0 <= a && a <= 1000000 && 0 <= b && b <= 1000000
+  ensures ints.min(a, b) <= result && result <= ints.max(a, b)
+{
+  ints.min_max(a, b)
+  (a + b) / 2
+}
+
+fn last_digit(x: Int) -> Int
+  requires x >= 0
+  ensures 0 <= result && result < 10
+{
+  ints.rem_bounds(x, 10)
+  x % 10
+}
+
+// The loop computes the definition; the lemma adds that the result bounds
+// every element.
+fn largest(a: Array[Int]) -> Int
+  requires a.len() >= 1
+  ensures result == arrays.max_of(a, a.len())
+  ensures forall i: Int :: 0 <= i && i < a.len() ==> a[i] <= result
+{
+  let mut best = a[0]
+  for i in 1..<a.len()
+    invariant best == arrays.max_of(a, i)
+  {
+    if a[i] > best {
+      best = a[i]
+    }
+  }
+  arrays.max_upper_bound(a, a.len())
+  best
+}
+
+fn total(scores: Array[Int]) -> Int
+  requires scores.len() <= 1000000
+  requires forall i: Int :: 0 <= i && i < scores.len() ==> 0 <= scores[i] && scores[i] <= 100
+  ensures result == arrays.sum(scores, scores.len())
+  ensures 0 <= result && result <= 100 * scores.len()
+{
+  let mut s = 0
+  for i in 0..<scores.len()
+    invariant s == arrays.sum(scores, i)
+    invariant 0 <= s && s <= 100 * i
+  {
+    s += scores[i]
+  }
+  s
+}
+
+// gcd's contract says the divisor is positive here: no division by zero.
+fn reduced_denominator(n: Int, d: Int) -> Int
+  requires d > 0
+  ensures result >= 0
+{
+  match math.gcd(n, d) {
+    Ok(g) => d / g,
+    Err(_) => d,
+  }
+}
+
+fn is_png(data: Array[Int]) -> Bool
+  ensures result ==> data.len() >= 4 && data[1] == 80 && data[2] == 78 && data[3] == 71
+{
+  bytes.starts_with(data, [137, 80, 78, 71])
+}
+
+fn main() effects { Console } {
+  println((midpoint(3, 8), last_digit(1234), largest([3, 9, 4])))
+  println((total([70, 85, 90]), reduced_denominator(6, 8), reduced_denominator(Int.MIN, 4)))
+  println((is_png([137, 80, 78, 71, 13]), is_png([255, 216])))
+}

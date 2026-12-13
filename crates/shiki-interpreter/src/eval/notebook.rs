@@ -648,6 +648,7 @@ impl Notebook {
                     handlers: vec![],
                     measures: vec![],
                     numeric_cache: std::collections::HashMap::new(),
+                    envs: Vec::new(),
                     out: &mut out,
                     #[cfg(not(target_family = "wasm"))]
                     control: crate::host::Control {
