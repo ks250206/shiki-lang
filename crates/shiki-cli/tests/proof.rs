@@ -3062,3 +3062,31 @@ fn bad_subset(a: EnumSet[Perm], b: EnumSet[Perm]) -> Bool
     assert_eq!(report["functions"][3]["status"], "proven", "{report}");
     assert_eq!(report["functions"][4]["status"], "disproven", "{report}");
 }
+
+#[test]
+fn standard_trait_rewrites_report_unsupported_in_prove() {
+    let source = r#"
+@derive(Eq, Ord)
+struct Meter { v: Int }
+fn ordered(a: Meter, b: Meter) -> Bool
+  ensures result == true || result == false
+{ a < b }
+"#;
+    let out = run(source, &["prove"], true);
+    assert!(!out.status.success());
+    let report = result(&out);
+    let row = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "ordered")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(row["status"], "unknown", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap()
+            .contains("standard trait operations are unsupported"),
+        "{report}"
+    );
+}

@@ -412,8 +412,35 @@ impl Scope<'_> {
     }
 
     fn resolve_trait(&self, n: &mut Name) -> Fallible<()> {
-        // Only a trait declaration shadows a built-in marker in a bound.
-        if matches!(n.text.as_str(), "Send" | "Sync") && !self.traits.contains(&n.text) {
+        // Only a trait declaration shadows a built-in marker, stream or
+        // standard trait (ADR 0082, ADR 0104). A struct/enum of the same
+        // name (e.g. `pub enum Error`) must not hijack `impl Error for Error`.
+        if matches!(
+            n.text.as_str(),
+            "Send"
+                | "Sync"
+                | "Reader"
+                | "Writer"
+                | "Eq"
+                | "Hash"
+                | "Ord"
+                | "Display"
+                | "Default"
+                | "From"
+                | "TryFrom"
+                | "Parse"
+                | "Iterator"
+                | "IntoIterator"
+                | "Add"
+                | "Sub"
+                | "Mul"
+                | "Div"
+                | "Rem"
+                | "Neg"
+                | "Index"
+                | "Error"
+        ) && !self.traits.contains(&n.text)
+        {
             return Ok(());
         }
         self.resolve(n, "type")

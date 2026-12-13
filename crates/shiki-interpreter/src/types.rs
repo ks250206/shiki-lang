@@ -818,6 +818,40 @@ impl<'a> Globals<'a> {
                 ));
             }
         }
+        // Standard traits are available as `dyn Trait` when object-safe
+        // (Display, Error) and report object-safety errors otherwise. Source
+        // trait declarations of the same name overwrite these entries below.
+        for &(name, reason) in &[
+            ("Display", None),
+            ("Error", None),
+            (
+                "Eq",
+                Some("method 'eq' takes Self in a parameter other than self"),
+            ),
+            ("Hash", Some("Hash requires Eq, which is not object-safe")),
+            (
+                "Ord",
+                Some("method 'cmp' takes Self in a parameter other than self"),
+            ),
+            ("Default", Some("method 'default' returns Self")),
+            ("From", Some("method 'from' returns Self")),
+            ("TryFrom", Some("it declares the associated type 'Error'")),
+            ("Parse", Some("it declares the associated type 'Error'")),
+            ("Iterator", Some("it declares the associated type 'Item'")),
+            (
+                "IntoIterator",
+                Some("it declares the associated type 'Item'"),
+            ),
+            ("Add", Some("it declares the associated type 'Output'")),
+            ("Sub", Some("it declares the associated type 'Output'")),
+            ("Mul", Some("it declares the associated type 'Output'")),
+            ("Div", Some("it declares the associated type 'Output'")),
+            ("Rem", Some("it declares the associated type 'Output'")),
+            ("Neg", Some("it declares the associated type 'Output'")),
+            ("Index", Some("it declares the associated type 'Output'")),
+        ] {
+            g.dyn_traits.insert(name.into(), reason.map(str::to_owned));
+        }
         // Field and alias types may name a trait object before the traits
         // themselves are collected. Object safety is purely syntactic.
         for t in &program.traits {
@@ -2073,6 +2107,18 @@ impl<'a> Globals<'a> {
         }
 
         for i in &program.impls {
+            if let Some(n) = &i.interface
+                && i.derived
+                && !self.standard(&n.text)
+            {
+                return Err(trait_error(
+                    n,
+                    format!(
+                        "cannot derive '{}': a declared trait with that name shadows the standard trait",
+                        display_name(&n.text)
+                    ),
+                ));
+            }
             if let Some(n) = &i.interface
                 && self.standard(&n.text)
             {

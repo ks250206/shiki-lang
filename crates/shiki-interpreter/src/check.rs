@@ -1480,6 +1480,21 @@ impl Checker<'_> {
                 ));
                 Ok(target.clone())
             }
+            _ if self.globals.standard(name)
+                && self.globals.implements(&source, name, self.bounds) =>
+            {
+                for (marker, promised) in [("Send", markers.send), ("Sync", markers.sync)] {
+                    if promised {
+                        self.dyn_markers.push((span, source.clone(), marker));
+                    }
+                }
+                self.inf.copy_required.push((
+                    source,
+                    span,
+                    "a trait object cannot hold an affine value",
+                ));
+                Ok(target.clone())
+            }
             _ => Err(Diagnostic::new(
                 "SHK-T007",
                 span,
@@ -2871,7 +2886,7 @@ impl Checker<'_> {
                     // as its string (ADR 0104); built-in arguments keep the
                     // Edition 2026 scalar rule.
                     let user = match &ty {
-                        Ty::Param(_) => true,
+                        Ty::Param(_) | Ty::Dyn(..) => true,
                         Ty::Named(n, _) => n != TUPLE && crate::value::exact_kind(n).is_none(),
                         _ => false,
                     };
@@ -3244,7 +3259,23 @@ impl Checker<'_> {
                         format!("method '{}' is private", name.text),
                     ));
                 }
-                Some(req.for_receiver(&ty, None))
+                let sig = req.for_receiver(&ty, None);
+                if self.globals.standard(interface) {
+                    let result =
+                        self.adopted(sig, hint, |c, ty| c.apply_declared(name, ty, args))?;
+                    let span = here.map_or(name.span, |(_, s)| s);
+                    let replacement = traits::method(
+                        self.elaborated(base),
+                        &crate::types::hook(&name.text, None),
+                        span,
+                        self.elaborated_all(args),
+                    );
+                    if let Some((site, _)) = here {
+                        self.rewrites.insert(site, replacement);
+                    }
+                    return Ok(result);
+                }
+                Some(sig)
             }
             _ => None,
         };
@@ -3493,6 +3524,10 @@ impl Checker<'_> {
                         "dedup" | "unique" | "contains" | "index_of" | "is_permutation_of",
                     ) => {
                         self.comparisons.push((name.span, *t.clone()));
+                    }
+                    (Ty::Map(k, _), "insert" | "get" | "contains" | "remove")
+                    | (Ty::Set(k), "insert" | "contains" | "remove") => {
+                        self.keys.push((name.span, *k.clone(), false));
                     }
                     (Ty::Iterator(t), "to_min_heap" | "to_max_heap") => {
                         self.heap_keys.push((name.span, *t.clone()));

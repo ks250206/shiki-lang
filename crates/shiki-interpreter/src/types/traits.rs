@@ -324,19 +324,22 @@ impl Globals<'_> {
                 "Eq" | "Hash" | "Ord" | "Display" | "Default" | "Parse" | "Add"
             ),
             Ty::Unit => matches!(required, "Eq" | "Hash" | "Ord" | "Display" | "Default"),
-            // Arrays and Option are not ordered keys (ADR 0091).
-            Ty::Array(t) | Ty::Option(t) => {
-                matches!(required, "Eq" | "Hash" | "Display" | "Default") && all(&[t])
-            }
+            // Arrays and Option are not ordered keys (ADR 0091). Their
+            // Default values (`[]`, `None`) need no T: Default.
+            Ty::Array(t) | Ty::Option(t) => match required {
+                "Eq" | "Hash" | "Display" => all(&[t]),
+                "Default" => true,
+                _ => false,
+            },
             Ty::Result(a, b) => matches!(required, "Eq" | "Hash" | "Display") && all(&[a, b]),
             Ty::Set(t) => match required {
                 "Eq" | "Display" => all(&[t]),
-                "Default" => true,
+                "Default" => self.check_key(t, available, Span::default()).is_ok(),
                 _ => false,
             },
             Ty::Map(k, v) => match required {
                 "Eq" | "Display" => all(&[k, v]),
-                "Default" => true,
+                "Default" => self.check_key(k, available, Span::default()).is_ok(),
                 _ => false,
             },
             Ty::Deque(t) => matches!(required, "Eq" | "Display") && all(&[t]),
@@ -539,14 +542,25 @@ impl<'a> Globals<'a> {
                     trait_error(n, format!("{argument} cannot be a trait argument"))
                 })?)
             };
-        if builtin.is_some() && (key.is_none() || !self.mentions_local(&argument, n.span)) {
-            return Err(trait_error(
-                &i.target,
-                format!(
-                    "an impl for the built-in type {} needs a trait argument defined in this module, as in impl Mul[Vec2] for F64",
-                    display_name(target)
-                ),
-            ));
+        if builtin.is_some() {
+            if !matches!(name, "Add" | "Sub" | "Mul" | "Div" | "Rem") {
+                return Err(trait_error(
+                    &i.target,
+                    format!(
+                        "only binary operator traits (Add, Sub, Mul, Div, Rem) can be implemented for the built-in type {}",
+                        display_name(target)
+                    ),
+                ));
+            }
+            if key.is_none() || !self.mentions_local(&argument, n.span) {
+                return Err(trait_error(
+                    &i.target,
+                    format!(
+                        "an impl for the built-in type {} needs a trait argument defined in this module, as in impl Mul[Vec2] for F64",
+                        display_name(target)
+                    ),
+                ));
+            }
         }
         let owner = builtin
             .as_ref()
@@ -743,6 +757,91 @@ impl<'a> Globals<'a> {
                     )
                 };
                 return Err(trait_error(n, message));
+            }
+        }
+        self.check_declared_keys(program)
+    }
+
+    /// Validate concrete `Map[K, V]` / `Set[K]` keys across all declarations
+    /// now that all trait implementations have been collected (ADR 0104).
+    fn check_declared_keys(&self, program: &Program) -> Fallible<()> {
+        fn visit(g: &Globals<'_>, ty: &Ty, span: Span) -> Fallible<()> {
+            match ty {
+                Ty::Map(k, v) => {
+                    if !mentions_param(k) {
+                        g.check_key(k, &[], span)?;
+                    }
+                    visit(g, k, span)?;
+                    visit(g, v, span)?;
+                }
+                Ty::Set(k) => {
+                    if !mentions_param(k) {
+                        g.check_key(k, &[], span)?;
+                    }
+                    visit(g, k, span)?;
+                }
+                Ty::Array(t)
+                | Ty::Option(t)
+                | Ty::Deque(t)
+                | Ty::BinaryHeap(t)
+                | Ty::Iterator(t)
+                | Ty::Shared(_, t) => visit(g, t, span)?,
+                Ty::Result(a, b) => {
+                    visit(g, a, span)?;
+                    visit(g, b, span)?;
+                }
+                Ty::Named(_, args) | Ty::Shape(_, args) => {
+                    for a in args {
+                        visit(g, a, span)?;
+                    }
+                }
+                Ty::Function(params, result, _) => {
+                    for p in params {
+                        visit(g, p, span)?;
+                    }
+                    visit(g, result, span)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        for s in &program.structs {
+            if let Some(fields) = self.records.get(&s.name.text) {
+                for (name, _) in &s.fields {
+                    if let Some(ty) = fields.get(&name.text) {
+                        visit(self, ty, name.span)?;
+                    }
+                }
+            }
+        }
+        for e in &program.enums {
+            for (v, _) in &e.variants {
+                if let Some((_, fields)) = self.variants.get(&v.text) {
+                    for ty in fields {
+                        visit(self, ty, v.span)?;
+                    }
+                }
+            }
+        }
+        for f in &program.functions {
+            if let Some(sig) = self.functions.get(&f.name.text) {
+                for ((n, _), ty) in f.params.iter().zip(&sig.params) {
+                    visit(self, ty, n.span)?;
+                }
+                visit(self, &sig.result, f.name.span)?;
+            }
+        }
+        for i in &program.impls {
+            let owner = i.target.text.as_str();
+            if let Some(methods) = self.methods.get(owner) {
+                for m in &i.methods {
+                    if let Some(sig) = methods.get(&m.name.text) {
+                        for ((n, _), ty) in m.params.iter().zip(&sig.params) {
+                            visit(self, ty, n.span)?;
+                        }
+                        visit(self, &sig.result, m.name.span)?;
+                    }
+                }
             }
         }
         Ok(())

@@ -631,3 +631,298 @@ fn main() effects { Console } {
 "#;
     assert_eq!(output(program), "P { a: 0 }\ntrue\n");
 }
+
+#[test]
+fn review_regressions_p0_and_p1() {
+    // P0-1: string literals starting with `\u{0}` must not collide with
+    // deferred witness placeholders.
+    let nul_strings = r#"
+fn make[T: Default](s: String) -> (T, String) { (T.default(), s) }
+fn main() effects { Console } {
+  let a = make("\u{0}hello")
+  let a0: Int = a.0
+  let b = make("\u{0}0")
+  let b0: Int = b.0
+  println((a0, a.1.len(), b0, b.1.len(), b.1 == "\u{0}0"))
+}
+"#;
+    assert_eq!(output(nul_strings), "(0, 6, 0, 2, true)\n");
+
+    // P0-2: generic `From` impl bounds must be checked at conversion sites.
+    reject(
+        r#"
+struct Box[T] { v: T }
+impl[T: Default] From[Int] for Box[T] {
+  fn from(_: Int) -> Box[T] { Box { v: T.default() } }
+}
+struct NoDefault { x: Int }
+fn main() {
+  let b: Box[NoDefault] = 1.into()
+}
+"#,
+        "SHK-T007",
+        "Box[NoDefault] does not implement From",
+    );
+
+    // P0-3: Map/Set key Hash requirements cannot be bypassed via Default or
+    // struct field declarations.
+    reject(
+        r#"
+struct BadKey { x: F64 }
+@derive(Default)
+struct Holder { m: Map[BadKey, Int] }
+fn main() { let h = Holder.default() }
+"#,
+        "SHK-T008",
+        "BadKey",
+    );
+    reject(
+        r#"
+struct BadKey { x: F64 }
+fn empty[T: Default]() -> T { T.default() }
+fn main() { let m: Map[BadKey, Int] = empty() }
+"#,
+        "SHK-T007",
+        "Map[BadKey, Int] does not implement Default",
+    );
+    reject(
+        r#"
+@derive(Default)
+struct BadKey { x: F64 }
+@derive(Default)
+struct Box[K] { m: Map[K, Int] }
+fn main() { let b: Box[BadKey] = Box.default() }
+"#,
+        "SHK-T007",
+        "Map[K, Int] does not implement Default",
+    );
+
+    // P1-1: imported module declaring a type named `Error` or `Display` must
+    // not hijack the standard trait of the same name.
+    let linked = load(
+        r#"
+import mylib
+fn main() effects { Console } {
+  let e = mylib.Error.NotFound
+  println(e.message())
+  println(mylib.Display { x: 7 }.to_string())
+}
+"#,
+        |path, _| {
+            if path == "mylib" {
+                Ok(r#"
+pub enum Error { NotFound, BadInput }
+impl Error for Error {
+  fn message(self: Error) -> String { "not found" }
+}
+@derive(Display)
+pub struct Display { pub x: Int }
+"#
+                .to_owned())
+            } else {
+                Err(ErrorKind::NotFound.into())
+            }
+        },
+    )
+    .unwrap();
+    let mut out = vec![];
+    check(&linked).unwrap().run(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "not found\nDisplay { x: 7 }\n"
+    );
+
+    // P1-2: user-defined `trait Default` / `trait Parse` are not treated as
+    // standard witness-requiring traits, so functions bounded by them remain
+    // first-class values.
+    let shadowed_default = r#"
+trait Default { fn val(self: Self) -> Int }
+struct S { n: Int }
+impl Default for S { fn val(self: S) -> Int { self.n } }
+fn read[T: Default](x: T) -> Int { x.val() }
+fn apply(f: fn(S) -> Int, s: S) -> Int { f(s) }
+fn main() effects { Console } {
+  println(apply(read, S { n: 42 }))
+}
+"#;
+    assert_eq!(output(shadowed_default), "42\n");
+
+    // P1-3: `@derive(Ord)` must not collide with struct fields or inherent
+    // methods named `cmp`.
+    let cmp_collision = r#"
+@derive(Eq, Ord)
+struct FieldCmp { cmp: Int }
+@derive(Eq, Ord)
+struct Outer1 { inner: FieldCmp }
+
+@derive(Eq, Ord)
+struct MethodCmp { v: Int }
+impl MethodCmp {
+  fn cmp(self: MethodCmp, other: MethodCmp) -> String { "inherent" }
+}
+@derive(Eq, Ord)
+struct Outer2 { inner: MethodCmp }
+
+fn main() effects { Console } {
+  println(Outer1 { inner: FieldCmp { cmp: 1 } } < Outer1 { inner: FieldCmp { cmp: 2 } })
+  println(Outer2 { inner: MethodCmp { v: 1 } } < Outer2 { inner: MethodCmp { v: 2 } })
+  println(MethodCmp { v: 1 }.cmp(MethodCmp { v: 2 }))
+}
+"#;
+    assert_eq!(output(cmp_collision), "true\ntrue\ninherent\n");
+
+    // P1-4: `dyn Error` and `dyn Display` are object-safe; non-object-safe
+    // standard traits report an object-safety SHK-T007 error.
+    let dyn_std = r#"
+struct IoErr { msg: String }
+impl Error for IoErr {
+  fn message(self: IoErr) -> String { self.msg }
+}
+struct WrapErr { msg: String, cause: String }
+impl Error for WrapErr {
+  fn message(self: WrapErr) -> String { self.msg }
+  fn source(self: WrapErr) -> Option[String] { Some(self.cause) }
+}
+@derive(Display)
+struct Tag { name: String }
+struct Custom { n: Int }
+impl Display for Custom {
+  fn to_string(self: Custom) -> String { "C#" + self.n.to_string() }
+}
+fn main() effects { Console } {
+  let errs: Array[dyn Error] = [IoErr { msg: "io" }, WrapErr { msg: "wrap", cause: "root" }]
+  for e in errs {
+    println(e.message())
+    println(e.source())
+  }
+  let items: Array[dyn Display] = [Tag { name: "ok" }, Custom { n: 9 }, 42]
+  for item in items {
+    println(format("[{}]", item))
+  }
+}
+"#;
+    assert_eq!(
+        output(dyn_std),
+        "io\nNone\nwrap\nSome(root)\n[Tag { name: ok }]\n[C#9]\n[42]\n"
+    );
+    reject(
+        "fn f(x: dyn Ord) {}\nfn main() {}\n",
+        "SHK-T007",
+        "cannot be used as dyn Ord",
+    );
+
+    // P1-5: custom Iterator supports sum, product, min, max, flat_map,
+    // to_sorted_map, and min/max on user Ord elements.
+    let custom_iter_all = r#"
+struct Countdown { n: Int }
+impl Iterator for Countdown {
+  type Item = Int
+  fn next(self: Countdown) -> Option[(Int, Countdown)] {
+    if self.n <= 0 { None } else { Some((self.n, Countdown { n: self.n - 1 })) }
+  }
+}
+struct Pairs { n: Int }
+impl Iterator for Pairs {
+  type Item = (String, Int)
+  fn next(self: Pairs) -> Option[((String, Int), Pairs)] {
+    if self.n <= 0 { None } else { Some((("k" + self.n.to_string(), self.n), Pairs { n: self.n - 1 })) }
+  }
+}
+@derive(Eq, Ord)
+struct Score { v: Int }
+struct Scores { n: Int }
+impl Iterator for Scores {
+  type Item = Score
+  fn next(self: Scores) -> Option[(Score, Scores)] {
+    if self.n <= 0 { None } else { Some((Score { v: self.n }, Scores { n: self.n - 1 })) }
+  }
+}
+fn main() effects { Console } {
+  println(Countdown { n: 4 }.sum())
+  println(Countdown { n: 4 }.product())
+  println(Countdown { n: 4 }.min())
+  println(Countdown { n: 4 }.max())
+  println(Countdown { n: 2 }.flat_map(fn(x: Int) { [x, x * 10] }).collect())
+  println(Pairs { n: 2 }.to_sorted_map().len())
+  println(Scores { n: 3 }.min().map(fn(s: Score) { s.v }))
+  println(Scores { n: 3 }.max().map(fn(s: Score) { s.v }))
+}
+"#;
+    assert_eq!(
+        output(custom_iter_all),
+        "10\n24\nSome(1)\nSome(4)\n[2, 20, 1, 10]\n2\nSome(1)\nSome(3)\n"
+    );
+
+    // P1-6: uppercase `const` and unit enum variants calling `.parse`
+    // must not be rewritten into static trait calls.
+    let const_and_variant = r#"
+enum Mode { Fast }
+impl Mode {
+  fn parse(self: Mode, s: String) -> Int { s.len() }
+}
+const RAW: String = "42"
+fn main() effects { Console } {
+  println(Fast.parse("abc"))
+  println(RAW.parse[Int]())
+}
+"#;
+    assert_eq!(output(const_and_variant), "3\nOk(42)\n");
+
+    // P1-8: non-operator traits on built-in types are rejected cleanly.
+    reject(
+        r#"
+struct Local { x: Int }
+impl From[Local] for Int { fn from(l: Local) -> Int { l.x } }
+fn main() {}
+"#,
+        "SHK-T007",
+        "only binary operator traits",
+    );
+
+    // P2-1: tuples of user Ord types work in `.sorted()`, `.min()`, `.max()`.
+    let tuple_ord = r#"
+@derive(Eq, Ord)
+struct Key { v: Int }
+fn main() effects { Console } {
+  let xs = [(Key { v: 2 }, 1), (Key { v: 1 }, 9), (Key { v: 2 }, 0)]
+  println(xs.sorted().iter().map(fn(p: (Key, Int)) { (p.0.v, p.1) }).collect())
+  println(xs.iter().min().map(fn(p: (Key, Int)) { (p.0.v, p.1) }))
+}
+"#;
+    assert_eq!(
+        output(tuple_ord),
+        "[(1, 9), (2, 0), (2, 1)]\nSome((1, 9))\n"
+    );
+
+    // P2-2: `@derive` on `affine struct` reports SHK-T007, not a parse error.
+    reject(
+        "@derive(Eq)\naffine struct S { x: Int }\nfn main() {}\n",
+        "SHK-T007",
+        "@derive requires a copyable struct or enum, not an affine one",
+    );
+
+    // P2-3: `@derive(Eq, Ord)` on empty enum compiles cleanly.
+    let empty_enum =
+        "@derive(Eq, Ord)\nenum Empty {}\nfn main() effects { Console } { println(1) }\n";
+    assert_eq!(output(empty_enum), "1\n");
+
+    // P2-4: `@derive(Display)` when `trait Display` shadows the standard trait
+    // is rejected cleanly.
+    reject(
+        "trait Display { fn show(self: Self) -> String }\n@derive(Display)\nstruct S { x: Int }\nfn main() {}\n",
+        "SHK-T007",
+        "shadows the standard trait",
+    );
+
+    // P2-5: `Array[NoDefault]` and `Option[NoDefault]` implement `Default`.
+    let container_default = r#"
+struct NoDefault { x: Int }
+@derive(Default)
+struct Holder { xs: Array[NoDefault], opt: Option[NoDefault] }
+fn main() effects { Console } {
+  let h = Holder.default()
+  println((h.xs.len(), h.opt.is_none()))
+}
+"#;
+    assert_eq!(output(container_default), "(0, true)\n");
+}

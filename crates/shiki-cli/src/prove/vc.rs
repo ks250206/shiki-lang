@@ -1567,6 +1567,9 @@ impl<'a> Vc<'a> {
         if self.id > 20000 {
             return Err("verification term limit");
         }
+        if self.checked.rewrite(e).is_some() {
+            return Err("standard trait operations are unsupported by the verifier");
+        }
         match &e.kind {
             Lit(Literal::Unit) => Ok("true".into()),
             Lit(Literal::Bool(b)) => Ok(b.to_string()),

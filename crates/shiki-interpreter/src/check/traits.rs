@@ -176,7 +176,7 @@ impl Checker<'_> {
         rebuild(e, &|x| self.rewrites.get(&site(x)).cloned())
     }
 
-    fn elaborated_all(&self, args: &[Expr]) -> Vec<Expr> {
+    pub(super) fn elaborated_all(&self, args: &[Expr]) -> Vec<Expr> {
         args.iter().map(|a| self.elaborated(a)).collect()
     }
 
@@ -287,8 +287,10 @@ impl Checker<'_> {
         let error: std::cell::RefCell<Option<Diagnostic>> = std::cell::RefCell::new(None);
         for v in rewrites.values_mut() {
             *v = rebuild(v, &|x| match &x.kind {
-                ExprKind::Lit(Literal::String(s)) if s.starts_with(WITNESS) => {
-                    match &descriptors[s] {
+                ExprKind::Lit(Literal::String(s))
+                    if x.span.start == x.span.end && s.starts_with(WITNESS) =>
+                {
+                    match descriptors.get(s)? {
                         Ok(e) => Some(e.clone()),
                         Err(d) => {
                             let mut slot = error.borrow_mut();
@@ -320,7 +322,8 @@ impl Checker<'_> {
                         .globals
                         .records
                         .get(n)
-                        .is_some_and(|f| f.contains_key(method))
+                        .and_then(|f| f.get(method))
+                        .is_some_and(|t| matches!(self.globals.specialize(ty, t), Ty::Function(..)))
             }
             Ty::Param(p) => self.bounds.iter().any(|(q, b)| {
                 q.text == *p
@@ -342,9 +345,21 @@ impl Checker<'_> {
 
     /// An associated type of a standard trait implemented by `ty`.
     fn item(&mut self, ty: &Ty, interface: &str, item: &str, span: Span) -> Ty {
-        match ty {
+        let ty = self.inf.resolve(ty);
+        match &ty {
             Ty::Param(p) => Ty::Projection(p.clone(), interface.into(), item.into()),
-            _ => self.inf.project(ty.clone(), interface, item, span),
+            Ty::Named(n, _) if n != TUPLE => {
+                if let Some(resolved) = self.globals.slot_item(&ty, n, interface, item) {
+                    return self.inf.resolve(&resolved);
+                }
+                self.inf.project(ty, interface, item, span)
+            }
+            _ => {
+                if let Some(resolved) = self.globals.builtin_item(&ty, interface, item) {
+                    return resolved;
+                }
+                self.inf.project(ty, interface, item, span)
+            }
         }
     }
 
@@ -360,6 +375,32 @@ impl Checker<'_> {
     ) -> Fallible<Resolved> {
         let ty = self.inf.resolve(ty);
         let text = method_name.text.as_str();
+        // Synthesized `@cmp` from `@derive(Ord)` bypasses inherent `cmp`
+        // methods and record fields named `cmp` (ADR 0104).
+        if text == "@cmp" && self.globals.standard("Ord") {
+            arity(method_name, 1, args.len())?;
+            let other = self.expr(&args[0])?;
+            self.inf.unify(&ty, &other, args[0].span)?;
+            if !self.globals.head_implements(&ty, "Ord", self.bounds) {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    method_name.span,
+                    format!("{ty} does not implement Ord"),
+                ));
+            }
+            self.inf
+                .obligations
+                .push((ty.clone(), "Ord".into(), method_name.span));
+            let span = here.map_or(method_name.span, |(_, s)| s);
+            let replacement = method(
+                self.elaborated(base),
+                "@cmp",
+                span,
+                self.elaborated_all(args),
+            );
+            self.record(here, replacement);
+            return Ok(Resolved::Done(Ty::Int));
+        }
         if matches!(text, "into" | "try_into") && args.is_empty() && !self.has_method(&ty, text) {
             let value = self.elaborated(base);
             let span = here.map_or(method_name.span, |(_, s)| s);
@@ -369,10 +410,10 @@ impl Checker<'_> {
         if self.has_method(&ty, text) {
             return Ok(Resolved::No);
         }
-        // Ordering helpers on elements that implement Ord.
+        // Ordering helpers on elements (including tuples) that implement Ord.
         match (&ty, text) {
             (Ty::Array(t), "sorted") | (Ty::Iterator(t), "min" | "max")
-                if user(&self.inf.resolve(t)) =>
+                if !self.inf.resolve(t).ordered() && self.globals.standard("Ord") =>
             {
                 arity(method_name, 0, args.len())?;
                 let t = self.inf.resolve(t);
@@ -401,21 +442,44 @@ impl Checker<'_> {
             .collect();
         let interface = match candidates.as_slice() {
             [] => {
-                // A custom iterator offers every lazy Iterator method.
-                if user(&ty)
-                    && self.globals.head_implements(&ty, "Iterator", self.bounds)
-                    && crate::prelude::signature(&Ty::Iterator(Box::new(Ty::Unit)), text, |_| {
-                        Ty::Unit
-                    })
-                    .is_some()
-                {
-                    self.inf
-                        .obligations
-                        .push((ty.clone(), "Iterator".into(), base.span));
+                // A custom iterator offers every lazy Iterator method,
+                // including flat_map, sum, product, min, max and to_sorted_map.
+                if user(&ty) && self.globals.head_implements(&ty, "Iterator", self.bounds) {
                     let element = self.item(&ty, "Iterator", "Item", base.span);
-                    let iterate = call("@iterate", at_end(base.span), vec![self.elaborated(base)]);
-                    self.rewrites.insert(site(base), iterate);
-                    return Ok(Resolved::Receiver(Ty::Iterator(Box::new(element))));
+                    let resolved_el = self.inf.resolve(&element);
+                    let iterator = Ty::Iterator(Box::new(element.clone()));
+                    if matches!(text, "min" | "max")
+                        && !resolved_el.ordered()
+                        && self.globals.standard("Ord")
+                        && self
+                            .globals
+                            .head_implements(&resolved_el, "Ord", self.bounds)
+                    {
+                        arity(method_name, 0, args.len())?;
+                        self.inf
+                            .obligations
+                            .push((ty.clone(), "Iterator".into(), base.span));
+                        self.inf.obligations.push((
+                            resolved_el.clone(),
+                            "Ord".into(),
+                            method_name.span,
+                        ));
+                        let iterate =
+                            call("@iterate", at_end(base.span), vec![self.elaborated(base)]);
+                        self.rewrites.insert(site(base), iterate);
+                        return Ok(Resolved::Done(Ty::Option(Box::new(resolved_el))));
+                    }
+                    if text == "flat_map"
+                        || crate::prelude::signature(&iterator, text, |_| Ty::Unit).is_some()
+                    {
+                        self.inf
+                            .obligations
+                            .push((ty.clone(), "Iterator".into(), base.span));
+                        let iterate =
+                            call("@iterate", at_end(base.span), vec![self.elaborated(base)]);
+                        self.rewrites.insert(site(base), iterate);
+                        return Ok(Resolved::Receiver(iterator));
+                    }
                 }
                 return Ok(Resolved::No);
             }
@@ -559,6 +623,11 @@ impl Checker<'_> {
         let slot = key
             .as_ref()
             .map_or_else(|| interface.to_owned(), |k| format!("{interface}#{k}"));
+        if matches!(target, Ty::Named(..)) {
+            self.inf
+                .obligations
+                .push((target.clone(), slot.clone(), span));
+        }
         let error = if fallible {
             self.globals
                 .slot_item(target, &owner, &slot, "Error")
@@ -645,7 +714,29 @@ impl Checker<'_> {
         }
         let span = here.map_or(callee.span, |(_, s)| s);
         let ty = match owner {
-            Some(owner) => self.static_owner(owner, callee.span)?,
+            Some(owner) => {
+                let is_type = self
+                    .scope
+                    .params
+                    .iter()
+                    .any(|p| p.text == owner && !p.constant)
+                    || self.globals.type_parameters(owner).is_some()
+                    || builtin_target(owner).is_some();
+                if !is_type && self.globals.variants.contains_key(owner) {
+                    // An unqualified unit enum variant calling an inherent
+                    // method (`Fast.parse("x")`): fall back to a method call.
+                    let base_expr = Expr {
+                        span: at_end(callee.span),
+                        kind: ExprKind::Var(name(owner, callee.span)),
+                    };
+                    let mname = name(member, callee.span);
+                    let result = self.method(&base_expr, &mname, args, None)?;
+                    let replacement = method(base_expr, member, span, self.elaborated_all(args));
+                    self.record(here, replacement);
+                    return Ok(Some(result));
+                }
+                self.static_owner(owner, callee.span)?
+            }
             None => {
                 if callee.type_args.len() != 1 {
                     return Err(Diagnostic::new(

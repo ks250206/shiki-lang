@@ -143,11 +143,12 @@ impl Builder<'_> {
             body,
         }
     }
-    /// `left.cmp(right)`
+    /// `left.@cmp(right)` — calls standard `Ord` directly without colliding
+    /// with inherent `cmp` methods or record fields named `cmp`.
     fn cmp(&self, left: Expr, right: Expr) -> Expr {
         self.expr(ExprKind::Method(
             Box::new(left),
-            self.name("cmp"),
+            self.name("@cmp"),
             vec![right],
         ))
     }
@@ -244,6 +245,9 @@ impl Builder<'_> {
     /// Variants compare in declaration order, then their payloads from the
     /// left: `let i = <index of self>; let j = <index of other>`.
     fn cmp_variants(&self, variants: &[(Name, Vec<Type>)]) -> Function {
+        if variants.is_empty() {
+            return self.comparison(self.int(0));
+        }
         let index = |value: &str| {
             let arms = variants
                 .iter()
@@ -381,7 +385,7 @@ pub const STATIC_BOUNDS: &[&str] = &["Default", "Parse"];
 /// receiver to carry its type arguments, takes one for every type parameter
 /// of its impl; a free function takes one for every parameter with a static
 /// bound. They follow the declared parameters and never appear in source.
-pub(super) fn witnesses(functions: &mut [Function], impls: &mut [Impl]) {
+pub(super) fn witnesses(traits: &[Trait], functions: &mut [Function], impls: &mut [Impl]) {
     fn hidden(param: &Name) -> (Name, Type) {
         let string = Name {
             public: false,
@@ -395,11 +399,14 @@ pub(super) fn witnesses(functions: &mut [Function], impls: &mut [Impl]) {
         };
         (name, Type::Named(string, vec![]))
     }
+    let shadowed = |name: &str| traits.iter().any(|t| t.name.text == name);
     for f in functions.iter_mut().filter(|f| !f.extern_c) {
         let mut seen = vec![];
         for (param, bound) in &f.bounds {
-            let base = bound.text.rsplit("::").next().unwrap_or_default();
-            if STATIC_BOUNDS.contains(&base) && !seen.contains(&param.text) {
+            if STATIC_BOUNDS.contains(&bound.text.as_str())
+                && !shadowed(&bound.text)
+                && !seen.contains(&param.text)
+            {
                 seen.push(param.text.clone());
             }
         }
@@ -410,6 +417,13 @@ pub(super) fn witnesses(functions: &mut [Function], impls: &mut [Impl]) {
         }
     }
     for imp in impls {
+        let static_standard = imp.interface.as_ref().is_some_and(|i| {
+            matches!(i.text.as_str(), "Default" | "Parse" | "From" | "TryFrom")
+                && !shadowed(&i.text)
+        });
+        if !static_standard {
+            continue;
+        }
         for m in &mut imp.methods {
             if m.params.first().is_none_or(|(n, _)| n.text != "self") {
                 for g in imp.generics.iter().filter(|g| !g.constant) {

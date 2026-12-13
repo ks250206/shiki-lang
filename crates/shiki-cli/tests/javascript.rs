@@ -1294,3 +1294,152 @@ fn float_byte_helpers_lower_to_javascript() {
     assert!(code.contains("floatBytes(\"Bytes.f64_to_le\""));
     assert!(code.contains("function floatBytes("));
 }
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn standard_traits_js_review_regressions() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+
+    // P0-4: cross-module nominal keys with identical short names must not
+    // collide in JS key interning.
+    fs::write(
+        dir.join("a.shiki"),
+        "@derive(Eq, Hash)\npub enum Tag { A }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.shiki"),
+        "@derive(Eq, Hash)\npub enum Tag { A }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("intern.shiki"),
+        r#"
+import a
+import b
+fn main() effects { Console } {
+  let sa = Set.new().insert(a.Tag.A)
+  let sb = Set.new().insert(b.Tag.A)
+  for x in sa { match x { a.Tag.A => println("a") } }
+  for x in sb { match x { b.Tag.A => println("b") } }
+}
+"#,
+    )
+    .unwrap();
+    let interp = success(cli(
+        dir,
+        &["run", "intern.shiki", "--target", "interpreter"],
+    ));
+    let js = success(cli(dir, &["run", "intern.shiki", "--target", "js"]));
+    assert_eq!(interp, "a\nb\n");
+    assert_eq!(js, interp);
+
+    // P0-5: recursive Ord.cmp must trigger SHK-R005 call depth limit on JS
+    // instead of a V8 stack overflow.
+    fs::write(
+        dir.join("rec_ord.shiki"),
+        r#"
+@derive(Eq)
+struct Bad { x: Int }
+impl Ord for Bad {
+  fn cmp(self: Bad, other: Bad) -> Int {
+    if self < other { -1 } else { 0 }
+  }
+}
+fn main() effects { Console } {
+  println(Bad { x: 1 } < Bad { x: 2 })
+}
+"#,
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &["run", "rec_ord.shiki", "--target", "js", "--format=json"],
+    );
+    assert!(!out.status.success());
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "SHK-R005", "{diag}");
+
+    // P0-6: Map.range_inclusive on nominal keys with non-alphabetical Ord
+    // fields must match Interpreter (structural key order).
+    fs::write(
+        dir.join("range_ord.shiki"),
+        r#"
+@derive(Eq, Hash, Ord)
+struct K { z: Int, a: Int }
+fn main() effects { Console } {
+  let m = Map.new().insert(K { z: 2, a: 1 }, "first").insert(K { z: 1, a: 2 }, "second")
+  println(m.range_inclusive(K { z: 2, a: 1 }, K { z: 1, a: 2 }).collect())
+}
+"#,
+    )
+    .unwrap();
+    let interp = success(cli(
+        dir,
+        &["run", "range_ord.shiki", "--target", "interpreter"],
+    ));
+    let js = success(cli(dir, &["run", "range_ord.shiki", "--target", "js"]));
+    assert_eq!(js, interp);
+
+    // P1-4: dyn Error and dyn Display match Interpreter on JS.
+    fs::write(
+        dir.join("dyn_std.shiki"),
+        r#"
+struct E1 { m: String }
+impl Error for E1 { fn message(self: E1) -> String { self.m } }
+struct E2 { m: String, c: String }
+impl Error for E2 {
+  fn message(self: E2) -> String { self.m }
+  fn source(self: E2) -> Option[String] { Some(self.c) }
+}
+fn main() effects { Console } {
+  let xs: Array[dyn Error] = [E1 { m: "a" }, E2 { m: "b", c: "c" }]
+  for e in xs { println((e.message(), e.source())) }
+}
+"#,
+    )
+    .unwrap();
+    let interp = success(cli(
+        dir,
+        &["run", "dyn_std.shiki", "--target", "interpreter"],
+    ));
+    let js = success(cli(dir, &["run", "dyn_std.shiki", "--target", "js"]));
+    assert_eq!(interp, "(a, None)\n(b, Some(c))\n");
+    assert_eq!(js, interp);
+
+    // P1-7: deferred generic static hook rolled back on JS fails cleanly with
+    // SHK-B001 instead of an uncaught TypeError.
+    fs::write(
+        dir.join("deferred_parse.shiki"),
+        r#"
+import std.time
+fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
+fn main() effects { Console } {
+  let r: Result[time.Timestamp, String] = read("1970-01-01T00:00:00Z")
+  println(r.is_ok())
+}
+"#,
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &[
+            "run",
+            "deferred_parse.shiki",
+            "--target",
+            "js",
+            "--format=json",
+        ],
+    );
+    assert!(!out.status.success());
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "SHK-R003", "{diag}");
+    assert!(
+        diag["message"]
+            .as_str()
+            .unwrap()
+            .contains("not supported on the JavaScript target"),
+        "{diag}"
+    );
+}

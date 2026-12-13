@@ -450,7 +450,8 @@ fn declarations(
             if !derives.is_empty()
                 && !(p.at("struct")
                     || p.at("enum")
-                    || p.at("pub") && matches!(p.next_text(), "struct" | "enum"))
+                    || (p.at("affine") && matches!(p.next_text(), "struct" | "enum"))
+                    || (p.at("pub") && matches!(p.next_text(), "struct" | "enum" | "affine")))
             {
                 return p.error("@derive expects a struct or enum");
             }
@@ -1026,7 +1027,7 @@ fn declarations(
         &declared,
         &mut synthetic,
     )?;
-    derive::witnesses(&mut functions, &mut impls);
+    derive::witnesses(&traits, &mut functions, &mut impls);
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
@@ -3409,6 +3410,7 @@ impl<'a> Parser<'a> {
                 .unwrap()
                 .starts_with(char::is_uppercase)
             && !self.locals.contains(&name.text)
+            && !self.const_names.contains(&name.text)
             && matches!(self.next_text(), "default" | "parse" | "from")
             && self.nth_text(2) == "("
         {
