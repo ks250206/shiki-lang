@@ -174,7 +174,9 @@ impl<'a> Vm<'a> {
                 };
                 let rhs = self.suspend(value, env).await?;
                 let new = match old {
-                    Some(old) if op != "=" => old.binary(&op[..1], rhs, name.span)?,
+                    Some(old) if op != "=" => {
+                        crate::standard::exact::binary(old, &op[..1], rhs, name.span)?
+                    }
                     _ => rhs,
                 };
                 let slot = lookup(env, name);
@@ -348,7 +350,12 @@ impl<'a> Vm<'a> {
                         "&&" if !left.truth() => left,
                         "||" if left.truth() => left,
                         "&&" | "||" => self.suspend(r, env).await?,
-                        _ => left.binary(op, self.suspend(r, env).await?, span)?,
+                        _ => crate::standard::exact::binary(
+                            left,
+                            op,
+                            self.suspend(r, env).await?,
+                            span,
+                        )?,
                     }
                 }
                 Block(stmts, tail) => self.async_block(stmts, tail.as_deref(), env).await?,

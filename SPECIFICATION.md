@@ -465,7 +465,7 @@ v0.5 開発版は `Quantity[F64, U]`、固定形状の `Tensor[F32, ...]` と `T
 
 ### 8.1 数値計算
 
-整数意味論は第5.3節に従う。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
+整数意味論は第5.3節に従う。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。`std.exact` の BigInt・Rational・Decimal は同じ型どうしの四則（Decimal の除算は scale と丸めを明示するメソッドのみ）・比較演算子と数としての表示を持ち、0 除算と 4,096 バイトの上限超過はトラップ。汎用の数式処理は標準の中核に含めない（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)）。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
 
 ### 8.2 物理量・単位
 
@@ -545,7 +545,8 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
-| std.math, std.units, std.stats | 数値、単位、統計 |
+| std.math, std.units, std.stats | 数値、単位、統計、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
+| std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・最適化（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.tensor, std.simd, std.linalg | Tensor、SIMD、線形代数 |
 | std.optimize, std.gp, std.signal, std.autodiff | 最適化、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
 | std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |

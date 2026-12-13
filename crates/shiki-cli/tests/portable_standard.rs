@@ -94,6 +94,96 @@ fn main() effects { Console } { println(run()) }
 
 #[test]
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_exact_operators_number_theory_and_quad_agree() {
+    // ADR 0086. The integrands use only +, -, *, / and sqrt, which IEEE 754
+    // rounds identically everywhere, so values and error estimates match.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.exact as e
+import std.math
+import std.numeric
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let a = e.bigint("123456789012345678901234567890")?
+  let b = e.bigint_from_int(-97)
+  println([a + b, a - b, a * b, a / b, a % b, -a])
+  println([a < b, a >= b, a == a, a != b])
+  let mut f = e.bigint_from_int(1)
+  for i in 1..=30 { f *= e.bigint_from_int(i) }
+  f = f + e.bigint_from_int(0)
+  println(f)
+  println(e.bigint_from_int(2).pow(200)?)
+  println(e.bigint_from_int(2).pow(100000000))
+  println(e.bigint("1000000000000000000000")?.isqrt()?.to_string() + " " + e.bigint_from_int(-48).gcd(e.bigint_from_int(18))?.to_string())
+  println((e.bigint_from_int(Int.MAX) + e.bigint_from_int(1)).to_int())
+  let half = e.ratio(1, 2)?
+  let third = e.ratio(-2, -6)?
+  println([half + third, half - third, half * third, half / third, -half])
+  println(third < half)
+  let d = e.decimal("0.10")? + e.decimal("0.20")?
+  println([d, d * e.decimal("1.5")?, -d])
+  println([d == e.decimal("0.3")?, d < e.decimal("0.31")?])
+  println(math.mod_pow(123456789, 987654321, 9223372036854775783))
+  println(math.mod_pow(3, Int.MIN, 7))
+  println(math.mod_inverse(Int.MIN, Int.MAX))
+  println(math.factorize(Int.MAX))
+  println(math.factorize(1000000016000000063))
+  println(math.is_prime(9223372036854775783))
+  println(math.primes_up_to(60))
+  let inf = numeric.inf()
+  println(numeric.quad_error(fn(x: F64) { 1.0 / x.sqrt() }, 0.0, 1.0, 1e-10))
+  println(numeric.quad_error(fn(x: F64) { 1.0 / (1.0 + x * x) }, -inf, inf, 1e-12))
+  println(numeric.quad_error(fn(x: F64) { 1.0 / (x * x) }, 1.0, inf, 1e-12))
+  println(numeric.quad(fn(x: F64) { 1.0 / x }, -1.0, 1.0, 1e-10))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut outputs = vec![];
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push(String::from_utf8(output.stdout).unwrap());
+    }
+    let first = outputs[0].lines().collect::<Vec<_>>();
+    assert_eq!(
+        first[0],
+        "[123456789012345678901234567793, 123456789012345678901234567987, -11975308534197530853419753085330, -1272750402189130710322005854, 52, -123456789012345678901234567890]"
+    );
+    assert_eq!(first[1], "[false, true, true, true]");
+    assert_eq!(first[2], "265252859812191058636308480000000");
+    assert_eq!(first[4], "Err(exact number exceeds 4096 bytes)");
+    assert_eq!(first[5], "31622776601 6");
+    assert_eq!(first[7], "[5/6, 1/6, 1/6, 3/2, -1/2]");
+    assert_eq!(first[9], "[0.30, 0.450, -0.30]");
+    assert_eq!(first[10], "[false, true]");
+    assert_eq!(first[11], "Ok(7304489514424542795)");
+    assert_eq!(first[14], "Ok([7, 7, 73, 127, 337, 92737, 649657])");
+    assert_eq!(first[15], "Ok([1000000007, 1000000009])");
+    assert_eq!(first[20], "Ok((1, 0))");
+    assert_eq!(first[21], "Err(quad integrand is not finite at x = 0)");
+    assert_eq!(
+        outputs[1], outputs[0],
+        "native differs from the interpreter"
+    );
+    assert_eq!(outputs[2], outputs[0], "wasm differs from the interpreter");
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_expanded_stdlib_modules_agree() {
     let dir = tempdir().unwrap();
     fs::write(

@@ -65,6 +65,7 @@
     ["Thread safety", "supported", "v1.33 Structural Send and Sync bounds for worker arguments and results"],
     ["Extended proof models", "supported", "Recursive enums, independent linear Int/Bool and closed IEEE witnesses, Lean 4 export and solver-checked symbolic IEEE operations"],
     ["BigFloat", "supported", "v1.39 Binary precision from 2 to 4096 bits, four rounding modes and checked arithmetic"],
+    ["Exact operators and quadrature", "supported", "Operators and numeric display for BigInt, Rational and Decimal, overflow-free modular arithmetic, factorization, sieving and adaptive Gauss\u2013Kronrod integration over finite and infinite intervals"],
     ["Signal data", "supported", "Time series, Savitzky\u2013Golay filters, peaks, baselines, HDF5 exchange and policy-scoped serial ports"],
     ["Database transactions", "supported", "Typed SQLite transactions, append-only versioned events, snapshots, ordered subscriptions, projections and document storage"],
     ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],

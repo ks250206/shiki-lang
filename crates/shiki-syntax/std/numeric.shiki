@@ -52,6 +52,153 @@ pub fn simpson(f: fn(F64) -> F64, a: F64, b: F64, n: Int) -> Result[F64, String]
   number(s * h / 3.0)
 }
 
+// Positive infinity, for quad endpoints: quad(f, 0.0, numeric.inf(), tol).
+pub fn inf() -> F64 {
+  1.0 / 0.0
+}
+
+// Gauss-Kronrod 15-point nodes on [0, 1] (the last is the centre) and their
+// Kronrod weights, then the weights of the embedded 7-point Gauss rule for
+// nodes 1, 3, 5 and the centre (QUADPACK qk15).
+fn kronrod_nodes() -> Array[F64] {
+  [0.991455371120812639206854697526329, 0.949107912342758524526189684047851,
+   0.864864423359769072789712788640926, 0.741531185599394439863864773280788,
+   0.586087235467691130294144845693013, 0.405845151377397166906606412076961,
+   0.207784955007898467600689403773245, 0.0]
+}
+
+fn kronrod_weights() -> Array[F64] {
+  [0.022935322010529224963732008058970, 0.063092092629978553290700663189204,
+   0.104790010322250183839876322541518, 0.140653259715525918745189590510238,
+   0.169004726639267902826583426598550, 0.190350578064785409913256402421014,
+   0.204432940075298892414161999234649, 0.209482141084727828012999174891714]
+}
+
+fn gauss_weights() -> Array[F64] {
+  [0.129484966168869693270611432679082, 0.279705391489276667901467771423780,
+   0.381830050505118944950369775488975, 0.417959183673469387755102040816327]
+}
+
+// The integrand after the change of variables for `kind`:
+// 0 finite, x = t; 1 [base, +inf), x = base + t / (1 - t);
+// 2 (-inf, base], x = base - t / (1 - t); 3 (-inf, +inf), x = t / (1 - t^2).
+fn mapped(f: fn(F64) -> F64, kind: Int, base: F64, t: F64) -> Result[F64, String] {
+  let (x, jacobian) = if kind == 0 {
+    (t, 1.0)
+  } else if kind == 3 {
+    let s = 1.0 - t * t
+    (t / s, (1.0 + t * t) / (s * s))
+  } else {
+    let s = 1.0 - t
+    let u = t / s
+    (if kind == 1 { base + u } else { base - u }, 1.0 / (s * s))
+  }
+  if !x.is_finite() || !jacobian.is_finite() {
+    return Err("quad cannot resolve the integrand near an infinite endpoint")
+  }
+  let y = f(x)
+  if !y.is_finite() {
+    return Err("quad integrand is not finite at x = " + x.to_string())
+  }
+  let v = y * jacobian
+  if !v.is_finite() {
+    return Err("quad integrand does not decay near an infinite endpoint")
+  }
+  Ok(v)
+}
+
+// One 15-point Kronrod estimate on [lo, hi] and |K15 - G7| as its error.
+fn kronrod(f: fn(F64) -> F64, kind: Int, base: F64, lo: F64, hi: F64) -> Result[(F64, F64), String] {
+  let xs = kronrod_nodes()
+  let wk = kronrod_weights()
+  let wg = gauss_weights()
+  // Halves first: hi - lo can overflow for finite endpoints near F64.MAX.
+  let center = 0.5 * lo + 0.5 * hi
+  let half = 0.5 * hi - 0.5 * lo
+  let fc = mapped(f, kind, base, center)?
+  let mut k = wk[7] * fc
+  let mut g = wg[3] * fc
+  for j in 0..<7 {
+    let dx = half * xs[j]
+    let pair = mapped(f, kind, base, center - dx)? + mapped(f, kind, base, center + dx)?
+    k += wk[j] * pair
+    if j % 2 == 1 { g += wg[j / 2] * pair }
+  }
+  let value = k * half
+  let error = ((k - g) * half).abs()
+  if !value.is_finite() || !error.is_finite() {
+    return Err("quad integral overflows")
+  }
+  Ok((value, error))
+}
+
+fn quad_limit() -> Int { 2000 }
+
+// Adaptive Gauss-Kronrod (G7-K15) quadrature of f over [a, b], returning the
+// integral and its error estimate. Either endpoint may be infinite; a > b
+// negates and a == b is 0. The interval with the largest error is bisected
+// until the summed estimate is at most max(tol, tol * |integral|); 2000
+// subintervals (60000 evaluations) bound the work, and running out is an
+// Err rather than an inaccurate value. A non-finite integrand value is an Err.
+pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F64), String] {
+  if a != a || b != b { return Err("quad endpoints must not be NaN") }
+  if !tol.is_finite() || tol <= 0.0 { return Err("quad tolerance must be finite and positive") }
+  if a == b { return Ok((0.0, 0.0)) }
+  if a > b {
+    let (value, error) = quad_error(f, b, a, tol)?
+    return Ok((-value, error))
+  }
+  let (kind, base, lo, hi) = if a.is_finite() && b.is_finite() {
+    (0, 0.0, a, b)
+  } else if a.is_finite() {
+    (1, a, 0.0, 1.0)
+  } else if b.is_finite() {
+    (2, b, 0.0, 1.0)
+  } else {
+    (3, 0.0, -1.0, 1.0)
+  }
+  let (v0, e0) = kronrod(f, kind, base, lo, hi)?
+  let mut lows = [lo]
+  let mut highs = [hi]
+  let mut values = [v0]
+  let mut errors = [e0]
+  loop {
+    let mut total = 0.0
+    let mut error = 0.0
+    let mut worst = 0
+    for i in 0..<values.len() {
+      total += values[i]
+      error += errors[i]
+      if errors[i] > errors[worst] { worst = i }
+    }
+    if error <= tol.max(tol * total.abs()) { return Ok((total, error)) }
+    if values.len() >= quad_limit() {
+      return Err("quad did not converge in 2000 subintervals; error estimate " + error.to_string())
+    }
+    let l = lows[worst]
+    let h = highs[worst]
+    let mid = 0.5 * l + 0.5 * h
+    if mid <= l || mid >= h {
+      return Err("quad cannot subdivide below machine precision")
+    }
+    let (lv, le) = kronrod(f, kind, base, l, mid)?
+    let (rv, re) = kronrod(f, kind, base, mid, h)?
+    highs[worst] = mid
+    values[worst] = lv
+    errors[worst] = le
+    lows = lows.push(mid)
+    highs = highs.push(h)
+    values = values.push(rv)
+    errors = errors.push(re)
+  }
+}
+
+// The integral of f over [a, b] from quad_error; see there.
+pub fn quad(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[F64, String] {
+  let (value, _) = quad_error(f, a, b, tol)?
+  Ok(value)
+}
+
 // Scalar y' = f(t,y), returning the endpoint y(b).
 pub fn rk4(f: fn(F64, F64) -> F64, a: F64, b: F64, initial: F64, n: Int) -> Result[F64, String] {
   let h = delta(a, b, n)?

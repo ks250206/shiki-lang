@@ -11,7 +11,7 @@ mod digest;
 mod discrete;
 mod eis;
 mod evolution;
-mod exact;
+pub(crate) mod exact;
 mod formats;
 mod inference;
 mod onnx;
@@ -346,7 +346,9 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         }
         "Uuid.v7" => (vec![Int, bytes()], Str),
         "Uuid.parse" | "BigInt.parse" | "Rational.parse" | "Decimal.parse" => (vec![Str], Str),
-        "BigInt.add" | "BigInt.sub" | "BigInt.mul" | "BigInt.div" | "BigInt.rem"
+        "BigInt.isqrt" => (vec![Str], Str),
+        "BigInt.pow" => (vec![Str, Int], Str),
+        "BigInt.add" | "BigInt.sub" | "BigInt.mul" | "BigInt.div" | "BigInt.rem" | "BigInt.gcd"
         | "Rational.add" | "Rational.sub" | "Rational.mul" | "Rational.div" | "Decimal.add"
         | "Decimal.sub" | "Decimal.mul" => (vec![Str, Str], Str),
         "BigInt.compare" | "Rational.compare" | "Decimal.compare" | "BigFloat.compare" => {

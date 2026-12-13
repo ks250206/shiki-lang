@@ -143,6 +143,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [スレッド安全性](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Send・Sync による並行タスクの引数と結果の検査 | 非公開フィールド、入れ子のタスク、総称制約と移動を検査 |
 | [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | 再帰列挙型、線形整数・真偽値と閉じた浮動小数点演算の証拠の独立検査、Lean 4 出力、記号的 IEEE 演算のソルバー検証 | ソルバーなしの再検査、改変の拒否と Lean での算術証明を確認 |
 | [多倍長浮動小数点](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 2〜4096 ビットの二進浮動小数点、4 種類の丸めと検査付き四則演算 | MPFR の参照値と十進表現を照合し指数の限界を検査 |
+| [多倍長数の演算子と数値積分](crates/shiki-interpreter/tests/exact_arithmetic.rs) | `supported` | 多倍長整数・有理数・十進数の演算子と数としての表示、溢れない剰余演算、素因数分解、篩、有限・無限区間の適応型 Gauss–Kronrod 積分 | 演算子とメソッドの一致、トラップ、サイズ上限、Python の冪剰余、63 ビットの半素数、閉じた形の積分を照合し、インタプリタ・native・WASI の出力を比較 |
 | [信号と時系列](crates/shiki-cli/tests/hdf5.rs) | `supported` | 時系列、Savitzky–Golay 平滑化・微分、ピーク検出、ベースライン補正、HDF5 入出力と許可したシリアルポート | 時刻と欠測を検査し、HDF5 ファイルの往復と不正な構造の拒否を確認 |
 | [データベースのトランザクション](crates/shiki-interpreter/tests/database.rs) | `supported` | 型付き SQLite トランザクション、版付きイベントの追記、スナップショット、順序付き購読、射影と文書の保存 | 確定、失敗・中止時の取り消し、引数の数と結果の型を検査 |
 | [AI サービスの拡張](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 許可したローカル接続先での埋め込み、再順位付け、逐次応答と型付きツール要求 | ローカルで応答の逐次受信、引数の型、許可されていない操作の拒否と中止を検査 |

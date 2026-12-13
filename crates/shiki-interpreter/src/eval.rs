@@ -812,7 +812,9 @@ impl Vm<'_> {
                 };
                 let rhs = self.expr(value, env)?;
                 let new = match old {
-                    Some(old) if op != "=" => old.binary(&op[..1], rhs, name.span)?,
+                    Some(old) if op != "=" => {
+                        crate::standard::exact::binary(old, &op[..1], rhs, name.span)?
+                    }
                     _ => rhs,
                 };
                 let slot = lookup(env, name);
@@ -1172,7 +1174,7 @@ impl Vm<'_> {
                     "&&" if !left.truth() => left,
                     "||" if left.truth() => left,
                     "&&" | "||" => self.expr(r, env)?,
-                    _ => left.binary(op, self.expr(r, env)?, span)?,
+                    _ => crate::standard::exact::binary(left, op, self.expr(r, env)?, span)?,
                 }
             }
             Block(stmts, tail) => self.block(stmts, tail.as_deref(), env)?,

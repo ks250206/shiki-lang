@@ -1,13 +1,18 @@
 //! Shiki's public wrappers keep their canonical encodings private. Validate
 //! even direct primitive calls, and never use binary floats to parse decimals.
 use super::{Data, int, string, text};
-use crate::value::Value as V;
+use crate::value::{Value as V, exact_kind, exact_text};
 use num_bigint::BigInt;
 use num_rational::BigRational as Ratio;
-use num_traits::{Signed, ToPrimitive, Zero};
-use shiki_syntax::{Fallible, Literal, Span, TUPLE};
+use num_traits::{One, Signed, ToPrimitive, Zero};
+use shiki_syntax::{Diagnostic, Fallible, Literal, Span, TUPLE};
+use std::{collections::BTreeMap, sync::Arc};
 
 const LIMIT: usize = 4096;
+// Every canonical value has at most LIMIT bytes, so at most 4096 decimal
+// digits: below 13_607 bits. A power whose lower bound exceeds this is
+// rejected before any multiplication runs.
+const LIMIT_BITS: u64 = 13_607;
 const MAX_SCALE: i64 = 1024;
 
 pub(crate) fn call(name: &str, a: &[V], span: Span) -> Fallible<V> {
@@ -47,8 +52,12 @@ fn integer(s: &str) -> Data<BigInt> {
 
 fn integer_op(op: &str, a: &[V]) -> Data<V> {
     let x = integer(text(&a[0]))?;
-    if op == "parse" {
-        return encode(x.to_string());
+    match op {
+        "parse" => return encode(x.to_string()),
+        "isqrt" if x.is_negative() => return Err("isqrt of a negative number".into()),
+        "isqrt" => return encode(x.sqrt().to_string()),
+        "pow" => return encode(power_bounded(x, a[1].integer())?.to_string()),
+        _ => {}
     }
     let y = integer(text(&a[1]))?;
     let z = match op {
@@ -59,9 +68,87 @@ fn integer_op(op: &str, a: &[V]) -> Data<V> {
         "div" | "rem" if y.is_zero() => return Err("division by zero".into()),
         "div" => x / y,
         "rem" => x % y,
+        "gcd" => gcd(x, y),
         _ => unreachable!(),
     };
     encode(z.to_string())
+}
+
+// Reject an exponent from the bit length of the base before multiplying:
+// `2.pow(100000000)` fails at once with no allocation (ADR 0086).
+fn power_bounded(x: BigInt, e: i64) -> Data<BigInt> {
+    if e < 0 {
+        return Err("negative exponent".into());
+    }
+    if x.bits() <= 1 {
+        // 0, 1 and -1 have bounded powers for every exponent; 0^0 = 1.
+        return Ok(if e == 0 || x.is_negative() && e % 2 == 0 {
+            BigInt::one()
+        } else {
+            x
+        });
+    }
+    // |x| >= 2, so |x|^e >= 2^((bits-1)*e).
+    if (x.bits() - 1).saturating_mul(e as u64) > LIMIT_BITS {
+        return Err("exact number exceeds 4096 bytes".into());
+    }
+    Ok(x.pow(e as u32))
+}
+
+// Euclid on magnitudes; inputs are bounded, so the loop is too.
+fn gcd(mut x: BigInt, mut y: BigInt) -> BigInt {
+    while !y.is_zero() {
+        let r = &x % &y;
+        x = y;
+        y = r;
+    }
+    x.abs()
+}
+
+/// Evaluate a binary operator. `std.exact` records take exact arithmetic
+/// and ordering here; every other operand keeps the scalar rules. Division
+/// by zero traps with SHK-R002, a result over the size cap with SHK-R001.
+pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
+    let (V::Record(name, a, depth), V::Record(_, b, _)) = (&left, &right) else {
+        return left.binary(op, right, span);
+    };
+    // BigFloat has no operators (ADR 0053), and `==` stays structural.
+    let Some(kind) = exact_kind(name).filter(|k| *k != "BigFloat" && !matches!(op, "==" | "!="))
+    else {
+        return left.binary(op, right, span);
+    };
+    let args = [string(exact_text(a).into()), string(exact_text(b).into())];
+    let method = match op {
+        "+" => "add",
+        "-" => "sub",
+        "*" => "mul",
+        "/" => "div",
+        "%" => "rem",
+        _ => "compare",
+    };
+    let value = match kind {
+        "BigInt" => integer_op(method, &args),
+        _ => ratio_op(kind, method, &args),
+    };
+    let value = value.map_err(|message| {
+        let code = if message == "division by zero" {
+            "SHK-R002"
+        } else {
+            "SHK-R001"
+        };
+        Diagnostic::new(code, span, message)
+    })?;
+    if method == "compare" {
+        let order = value.integer();
+        return Ok(V::Lit(Literal::Bool(match op {
+            "<" => order < 0,
+            "<=" => order <= 0,
+            ">" => order > 0,
+            _ => order >= 0,
+        })));
+    }
+    let fields = BTreeMap::from([("canonical".to_owned(), value)]);
+    Ok(V::Record(name.clone(), Arc::new(fields), *depth))
 }
 
 fn rational(s: &str) -> Data<Ratio> {

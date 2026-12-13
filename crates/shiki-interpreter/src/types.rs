@@ -146,6 +146,8 @@ impl Ty {
                 self,
                 Self::Numeric(Numeric::Complex(_) | Numeric::Quantity(_))
             )
+            || matches!(self, Self::Named(name, args) if args.is_empty()
+                && matches!(crate::value::exact_kind(name), Some("BigInt" | "Rational" | "Decimal")))
     }
     pub fn complex(&self, span: Span) -> Fallible<Ty> {
         Ok(Ty::Numeric(Numeric::Complex(match self {

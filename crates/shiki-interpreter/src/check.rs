@@ -1079,8 +1079,12 @@ impl Checker<'_> {
                         ty
                     };
                     let actual = self.expect(value, &ty)?;
-                    if op != "=" && !self.inf.resolve(&ty).numeric() {
-                        return Err(invalid(name.span, op, &ty));
+                    let resolved = self.inf.resolve(&ty);
+                    if op != "=" && !resolved.numeric() {
+                        match exact_operator(&op[..1], &resolved, name.span) {
+                            Some(result) => _ = result?,
+                            None => return Err(invalid(name.span, op, &ty)),
+                        }
                     }
                     if diverges { Ty::Never } else { actual }
                 }
@@ -2448,6 +2452,10 @@ impl Checker<'_> {
         if ty == Ty::Never {
             return Ok(ty);
         }
+        if let Some(result) = exact_operator(op, &ty, right.span) {
+            let result = result?;
+            return Ok(if diverges { Ty::Never } else { result });
+        }
         let result = match op {
             "==" | "!=" => {
                 self.comparisons.push((left.span, ty));
@@ -2987,4 +2995,26 @@ fn check_c_import(signature: &Signature<'_>) -> Fallible<()> {
         ));
     }
     Ok(())
+}
+
+/// Operators on `std.exact` numbers (ADR 0086): both operands have the same
+/// exact type, arithmetic keeps it and ordering gives Bool. `None` leaves
+/// the operator to the ordinary rules (including structural `==`).
+fn exact_operator(op: &str, ty: &Ty, span: Span) -> Option<Fallible<Ty>> {
+    let Ty::Named(name, args) = ty else {
+        return None;
+    };
+    let kind = crate::value::exact_kind(name).filter(|k| *k != "BigFloat" && args.is_empty())?;
+    Some(match (op, kind) {
+        ("+" | "-" | "*", _) | ("/", "BigInt" | "Rational") | ("%", "BigInt") => Ok(ty.clone()),
+        ("<" | "<=" | ">" | ">=", _) => Ok(Ty::Bool),
+        ("/" | "%", "Decimal") => Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!(
+                "operator '{op}' needs an explicit scale and rounding for std.exact.Decimal; use div(other, scale, rounding)"
+            ),
+        )),
+        _ => return None,
+    })
 }

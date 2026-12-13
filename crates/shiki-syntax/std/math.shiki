@@ -346,16 +346,234 @@ pub fn binomial(n: Int, k: Int) -> Result[Int, String] {
   Ok(acc)
 }
 
+// Deterministic for every Int: trial division by the primes below 41, then
+// strong probable-prime tests to the first twelve prime bases, which have no
+// common pseudoprime below 3.3e24 (ADR 0086).
 pub fn is_prime(n: Int) -> Bool {
   if n < 2 { return false }
-  if n == 2 || n == 3 { return true }
-  if n % 2 == 0 || n % 3 == 0 { return false }
-  let mut d = 5
-  while d <= n / d {
-    if n % d == 0 || n % (d + 2) == 0 { return false }
-    d += 6
+  for p in small_primes() {
+    if n == p { return true }
+    if n % p == 0 { return false }
+  }
+  if n < 1681 { return true }
+  miller_rabin(n)
+}
+
+fn small_primes() -> Array[Int] {
+  [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+}
+
+// 0 <= a, b < m. Below 3037000500 the Int product cannot overflow; above it
+// the I128 product stays below 2^126 and the remainder fits an Int.
+fn mul_mod(a: Int, b: Int, m: Int) -> Int {
+  if m <= 3037000500 { return a * b % m }
+  (a.to_i128().unwrap() * b.to_i128().unwrap() % m.to_i128().unwrap()).to_int().unwrap()
+}
+
+// 0 <= a < m and 0 <= c < m: a + c mod m without overflow near Int.MAX.
+fn add_mod(a: Int, c: Int, m: Int) -> Int {
+  if a >= m - c { a - (m - c) } else { a + c }
+}
+
+fn reduce(a: Int, m: Int) -> Int {
+  let r = a % m
+  if r < 0 { r + m } else { r }
+}
+
+// 0 <= base < m, exponent >= 0, m >= 2.
+fn pow_mod(base: Int, exponent: Int, m: Int) -> Int {
+  let mut result = 1
+  let mut b = base
+  let mut e = exponent
+  while e > 0 {
+    if e % 2 == 1 { result = mul_mod(result, b, m) }
+    b = mul_mod(b, b, m)
+    e = e / 2
+  }
+  result
+}
+
+// n is odd and greater than every base.
+fn miller_rabin(n: Int) -> Bool {
+  let mut d = n - 1
+  let mut s = 0
+  while d % 2 == 0 {
+    d = d / 2
+    s += 1
+  }
+  for a in small_primes() {
+    let mut x = pow_mod(a, d, n)
+    if x != 1 && x != n - 1 {
+      let mut witness = true
+      for _ in 1..<s {
+        x = mul_mod(x, x, n)
+        if x == n - 1 {
+          witness = false
+          break
+        }
+      }
+      if witness { return false }
+    }
   }
   true
+}
+
+// (base ^ exponent) mod modulus, in 0..<modulus. Intermediate products use
+// I128, so every Int input is exact. A negative exponent raises the modular
+// inverse and fails when base and modulus are not coprime.
+pub fn mod_pow(base: Int, exponent: Int, modulus: Int) -> Result[Int, String] {
+  if modulus <= 0 { return Err("modulus must be positive") }
+  if modulus == 1 { return Ok(0) }
+  let b = reduce(base, modulus)
+  if exponent >= 0 { return Ok(pow_mod(b, exponent, modulus)) }
+  let inverse = mod_inverse(b, modulus)?
+  // -(exponent + 1) cannot overflow, even for Int.MIN.
+  Ok(mul_mod(pow_mod(inverse, -(exponent + 1), modulus), inverse, modulus))
+}
+
+// The x in 0..<modulus with a * x = 1 (mod modulus). Extended Euclid keeps
+// every coefficient within the modulus, so no step overflows.
+pub fn mod_inverse(a: Int, modulus: Int) -> Result[Int, String] {
+  if modulus <= 0 { return Err("modulus must be positive") }
+  if modulus == 1 { return Ok(0) }
+  let mut r0 = modulus
+  let mut r1 = reduce(a, modulus)
+  let mut t0 = 0
+  let mut t1 = 1
+  while r1 != 0 {
+    let q = r0 / r1
+    let r2 = r0 - q * r1
+    r0 = r1
+    r1 = r2
+    let t2 = t0 - q * t1
+    t0 = t1
+    t1 = t2
+  }
+  if r0 != 1 { return Err("no modular inverse: value and modulus are not coprime") }
+  Ok(reduce(t0, modulus))
+}
+
+fn gcd_nonnegative(a: Int, b: Int) -> Int {
+  let mut x = a
+  let mut y = b
+  while y != 0 {
+    let t = x % y
+    x = y
+    y = t
+  }
+  x
+}
+
+// Brent's cycle search for x -> x^2 + c (mod n), with products of 128
+// differences per gcd. The state stays in I128: x^2 + c < 2^127 for n < 2^63.
+// Returns n when this c finds no proper divisor within the step budget; the
+// caller then tries the next c.
+fn rho(n: Int, c: Int) -> Int {
+  let m = n.to_i128().unwrap()
+  let inc = c.to_i128().unwrap()
+  let mut y = 2i128
+  let mut x = 2i128
+  let mut ys = 2i128
+  let mut q = 1i128
+  let mut g = 1
+  let mut r = 1
+  while g == 1 {
+    x = y
+    for _ in 0..<r { y = (y * y + inc) % m }
+    let mut k = 0
+    while k < r && g == 1 {
+      ys = y
+      let steps = if r - k < 128 { r - k } else { 128 }
+      for _ in 0..<steps {
+        y = (y * y + inc) % m
+        q = q * (if x > y { x - y } else { y - x }) % m
+      }
+      g = gcd_nonnegative(q.to_int().unwrap(), n)
+      k += 128
+    }
+    r *= 2
+    if g == 1 && r > 1048576 { return n }
+  }
+  if g == n {
+    // The batch overshot: replay it one difference at a time.
+    g = 1
+    let mut steps = 0
+    while g == 1 && steps < 128 {
+      ys = (ys * ys + inc) % m
+      g = gcd_nonnegative((if x > ys { x - ys } else { ys - x }).to_int().unwrap(), n)
+      steps += 1
+    }
+  }
+  g
+}
+
+fn proper_divisor(n: Int) -> Result[Int, String] {
+  for c in 1..=32 {
+    let d = rho(n, c)
+    if d != 1 && d != n { return Ok(d) }
+  }
+  Err("factorize: no divisor found within the step budget")
+}
+
+// Prime factors with multiplicity, ascending: factorize(12) is [2, 2, 3].
+// factorize(1) is []. Trial division removes factors below 1000; deterministic
+// Miller-Rabin and Pollard-Brent rho split the rest, so every Int, including
+// 63-bit primes and semiprimes, finishes in bounded time.
+pub fn factorize(n: Int) -> Result[Array[Int], String] {
+  if n < 1 { return Err("factorize requires a positive integer") }
+  let mut factors: Array[Int] = []
+  let mut m = n
+  let mut d = 2
+  while d < 1000 && d * d <= m {
+    while m % d == 0 {
+      factors = factors.push(d)
+      m = m / d
+    }
+    d += if d == 2 { 1 } else { 2 }
+  }
+  if m == 1 { return Ok(factors) }
+  if d * d > m { return Ok(factors.push(m)) }
+  let mut work = [m]
+  let mut i = 0
+  while i < work.len() {
+    let x = work[i]
+    i += 1
+    if is_prime(x) {
+      factors = factors.push(x)
+    } else {
+      let f = proper_divisor(x)?
+      work = work.push(f).push(x / f)
+    }
+  }
+  Ok(factors.sorted())
+}
+
+// The primes p <= n in ascending order, by an odd-only sieve of Eratosthenes.
+// n is capped at 10_000_000 to bound memory; n < 2 gives [].
+pub fn primes_up_to(n: Int) -> Result[Array[Int], String] {
+  if n > 10000000 { return Err("primes_up_to supports n <= 10000000") }
+  if n < 2 { return Ok([]) }
+  // composite[i] describes the odd number 2 * i + 3.
+  let size = (n - 1) / 2
+  let mut composite: Array[Bool] = []
+  for _ in 0..<size { composite = composite.push(false) }
+  let mut i = 0
+  while (2 * i + 3) * (2 * i + 3) <= n {
+    if !composite[i] {
+      let p = 2 * i + 3
+      let mut j = (p * p - 3) / 2
+      while j < size {
+        composite[j] = true
+        j += p
+      }
+    }
+    i += 1
+  }
+  let mut primes = [2]
+  for k in 0..<size {
+    if !composite[k] { primes = primes.push(2 * k + 3) }
+  }
+  Ok(primes)
 }
 
 pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String] {

@@ -97,6 +97,42 @@ Ok(340282366920938463463374607431768211456 0.333333 6.65)
 
 `BigInt`、`Rational`、`Decimal` の入力と表示結果は、それぞれ符号や区切りを含めて 4,096 バイトまでです。`compare` は数値の大小を −1、0、1 で返します。十進数の `1.0` と `1.00` は `compare` で等しく、`==` では桁数が異なるため別の値です。小数桁数は 0〜1,024 です。
 
+### 演算子で計算する
+
+`BigInt`、`Rational`、`Decimal` は、同じ型どうしなら `Int` と同じ演算子で計算できます。`println` は `12345`、`3/4`、`12.30` のように数として表示します。
+
+```shiki
+import std.exact as e
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let big = e.bigint("18446744073709551616")?
+  println(big * big + e.bigint_from_int(1))
+  println((big / e.bigint_from_int(3)).to_int())
+  println(e.bigint_from_int(2).pow(64)? == big)
+  let mut total = e.decimal_from_int(0)
+  for price in ["19.95", "0.05", "3.10"] {
+    total += e.decimal(price)?
+  }
+  println(total)
+  println(e.ratio(1, 3)? + e.ratio(1, 6)? < e.ratio(2, 3)?)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+340282366920938463463374607431768211457
+Some(6148914691236517205)
+true
+23.10
+true
+```
+
+- `+`、`-`、`*`、単項 `-`、`<`、`<=`、`>`、`>=` は 3 つの型すべてで使えます。`/` は `BigInt`（0 方向に切り捨て）と `Rational`（正確な商）、`%` は `BigInt` だけです。`Decimal` の除算は結果の桁数と丸め方を決める必要があるので、`div(other, scale, rounding)` を使います。
+- 0 で割ると `SHK-R002`、結果が 4,096 バイトを超えると `SHK-R001` で止まります。`Int` のオーバーフローと同じ扱いです。失敗を `Result` で受け取りたい場合は `add` や `div` などのメソッドを使います。
+- 型の異なる値や `Int` とは直接計算できません。`bigint_from_int`、`rational_from_int`、`decimal_from_int`、`ratio(分子, 分母)` で変換し、`to_int()` で `Option[Int]` に戻します。`Rational` の `numerator()` と `denominator()`、`Decimal` の `scale()` と `to_rational()` もあります。
+- `BigInt` の `pow(指数)`、`gcd(other)`、`isqrt()` は `Result` を返します。`pow` は掛け算を始める前に結果の大きさを見積もり、`2` の `100000000` 乗のような上限を超える計算をすぐに `Err` にします。
+- 比較演算子は数値の大小を比べます。`==` は従来どおり `Decimal` の桁数も比べるので、`0.30` と `0.3` は `<=` と `>=` の両方を満たしても `!=` です。`BigFloat` には演算子がありません（[精度と丸め](../bigfloat/)を参照）。
+
 ### ちょうど中間の値
 
 `HalfEven` は最も近い値を選び、ちょうど中間なら最後の桁が偶数の方へ丸めます。`TowardZero` は 0 方向、`Floor` は負の無限大方向、`Ceil` は正の無限大方向です。

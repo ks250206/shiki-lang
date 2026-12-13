@@ -9,6 +9,7 @@ description: std.numeric と std.stats の純粋な関数を解析解や SciPy �
 | --- | --- |
 | `interpolate(x, y, at)` | 昇順の標本を線形補間。点 (1, 3) と (2, 5) の中点は 4。範囲外はエラー |
 | `simpson(f, a, b, n)` | 偶数の区間に分けて積分。0 から 2 までの x³ の積分は 4 |
+| `quad(f, a, b, tol)` | 区間を自動で分ける Gauss–Kronrod 積分。端点に `inf()` を指定でき、`quad_error` は推定誤差も返す |
 | `minimize(f, a, b, tolerance)` | 区間に谷が一つある関数の最小点を黄金分割で探索。128 回以内に指定した区間幅に達しない場合はエラー |
 | `rk4(f, a, b, initial, n)` | スカラーの初期値問題を古典的 4 次 Runge–Kutta 法で解き、終点の値を返す |
 | `csr_mul(offsets, columns, values, x)` | 行を圧縮した疎行列に列ベクトルを掛ける。列番号は 0 から始まり、同じ位置の値は加算 |
@@ -60,6 +61,70 @@ fn main() effects { Console } {
 ```
 
 `simpson` と `rk4` の分割数は 1 から 65,536 の固定値です。必要な精度に対して刻みが十分小さいか、分割数を変えて検査してください。
+
+## 区間を自動で分けて積分する
+
+`quad(f, a, b, tol)` は 15 点の Gauss–Kronrod 則で積分し、埋め込まれた 7 点 Gauss 則との差を誤差とみなします。誤差が最も大きい区間を二分し、推定誤差の合計が `tol` と `tol × |積分値|` の大きい方以下になるまで続けます。節点は端点に置かないので、`1/√x` のような端点の特異点も積分できます。端点には `num.inf()` とその符号を反転した値を指定できます。
+
+```shiki
+import std.numeric as num
+fn main() -> Result[Unit, String] effects { Console } {
+  let inf = num.inf()
+  let (value, error) = num.quad_error(fn(x: F64) { 1.0 / x.sqrt() }, 0.0, 1.0, 1e-10)?
+  println(value.to_fixed(8).unwrap_or("?"))
+  println(error < 1e-9)
+  println(num.quad(fn(x: F64) { 1.0 / (1.0 + x * x) }, -inf, inf, 1e-12)?)
+  println(num.quad(fn(x: F64) { (-x).exp() }, 0.0, inf, 1e-12)?)
+  println(num.quad(fn(x: F64) { 1.0 / x }, -1.0, 1.0, 1e-10))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+2.00000000
+true
+3.141592653589793
+1
+Err(quad integrand is not finite at x = 0)
+```
+
+- 無限区間は `t` の有限区間に変換します。`[a, ∞)` は `x = a + t/(1−t)`、`(−∞, b]` は `x = b − t/(1−t)`、`(−∞, ∞)` は `x = t/(1−t²)` です。減衰しない関数は `Err` になります。
+- `a > b` は符号を反転した値、`a == b` は 0 です。端点の NaN、正でない `tol`、有限でない被積分関数の値は `Err` です。区間の内部の特異点（主値積分）は扱いません。
+- 区間は 2,000 個（関数の評価は約 6 万回）までです。それまでに収束しなければ、推定誤差を添えて `Err` を返します。精度の足りない値は返しません。
+
+## 冪剰余と素因数分解
+
+`std.math` の整数論の関数は、`Int` のすべての値でオーバーフローせずに結果を返します。
+
+```shiki
+import std.math
+fn main() -> Result[Unit, String] effects { Console } {
+  println(math.mod_pow(2, 100, 1000000007)?)
+  println(math.mod_inverse(3, 11)?)
+  println(math.factorize(1000000016000000063)?)
+  println(math.primes_up_to(30)?)
+  println(math.mod_pow(2, -1, 4))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+976371285
+4
+[1000000007, 1000000009]
+[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+Err(no modular inverse: value and modulus are not coprime)
+```
+
+| 関数 | 内容 |
+| --- | --- |
+| `mod_pow(base, exponent, modulus)` | `0..<modulus` の冪剰余。積は必要なら `I128` で計算する。負の指数は逆元の冪。法が 0 以下なら `Err`、1 なら 0 |
+| `mod_inverse(a, modulus)` | `a × x ≡ 1` となる `0..<modulus` の `x`。互いに素でなければ `Err` |
+| `factorize(n)` | 重複を含む素因数の昇順。`factorize(1)` は `[]`、0 以下は `Err`。試し割り、決定的 Miller–Rabin 法、Pollard の ρ 法を組み合わせ、63 ビットの半素数も短時間で分解する |
+| `primes_up_to(n)` | `n` 以下の素数。奇数だけのエラトステネスの篩。メモリを抑えるため `n` は 10,000,000 まで |
+| `is_prime(n)` | 決定的 Miller–Rabin 法。すべての `Int` で正確 |
+
+多倍長整数の冪・最大公約数・平方根は [`std.exact` の `BigInt`](../standard/) を使います。
 
 ## 刻みを自動で選んで振動を解く
 
