@@ -707,6 +707,7 @@ fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
         json!({"id":11,"method":"textDocument/signatureHelp","params":params("4096u16")}),
         json!({"id":12,"method":"textDocument/hover","params":params("from_bits(")}),
         json!({"id":13,"method":"textDocument/references","params":{"textDocument":{"uri":main},"position":at("from_bits("),"context":{"includeDeclaration":true}}}),
+        json!({"id":14,"method":"textDocument/rename","params":{"textDocument":{"uri":main},"position":at("n = c"),"newName":"longer_count"}}),
         json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main,"version":2},"contentChanges":[{"text":broken}]}}),
         json!({"id":9,"method":"shutdown","params":null}),
         json!({"method":"exit"}),
@@ -736,6 +737,15 @@ fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
             .iter()
             .all(|s| s["range"]["start"]["line"].as_u64().unwrap() <= 6),
         "{sites:?}"
+    );
+    // Length-changing rename in a file declaring `@bitfield` must keep
+    // synthetic spans unshifted so the rename succeeds.
+    let rename = result(14);
+    assert!(
+        rename["changes"][&main]
+            .as_array()
+            .is_some_and(|edits| !edits.is_empty()),
+        "{rename}"
     );
     let labels: Vec<_> = result(6)
         .as_array()

@@ -549,7 +549,7 @@ fn bitfield(
                 backing.span,
                 format!(
                     "a bitfield is backed by U8, U16, U32 or U64, or by U16Be, U16Le, U32Be, U32Le, U64Be or U64Le for byte conversions; found {}",
-                    backing.text
+                    backing.text.replace("::", ".")
                 ),
             );
         }
@@ -580,7 +580,7 @@ fn bitfield(
                         ty_name.span,
                         format!(
                             "a bitfield field is Bool, U8, U16, U32 or U64; found {}",
-                            ty_name.text
+                            ty_name.text.replace("::", ".")
                         ),
                     );
                 }
@@ -608,7 +608,7 @@ fn bitfield(
                     "field '{}' needs bits {start}..{} but {} has {n} bits",
                     field.text,
                     start + width - 1,
-                    backing.text
+                    backing.text.replace("::", ".")
                 ),
             );
         }

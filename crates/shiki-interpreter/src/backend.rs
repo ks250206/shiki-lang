@@ -153,7 +153,8 @@ impl Checked<'_> {
     /// program compiles to the direct subset, otherwise the first construct
     /// outside it (`shiki build --explain`).
     pub fn explain_native(&self) -> Fallible<Option<(Span, String)>> {
-        Ok(direct::explain(self, self.entry()?))
+        Ok(direct::explain(self, self.entry()?)
+            .map(|(span, reason)| (self.program.origin(span), reason)))
     }
 
     /// Standalone library source, with no command entry or process exits.

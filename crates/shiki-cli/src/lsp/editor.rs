@@ -90,7 +90,7 @@ impl Server {
             updated + (pos - old)
         };
         let shift = |mut s: Span| {
-            if s.file == 0 {
+            if s.file == 0 && !s.is_synthetic() {
                 s.start = map(s.start);
                 s.end = map(s.end);
             }

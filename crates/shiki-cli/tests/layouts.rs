@@ -174,3 +174,25 @@ fn compact_modules_run_in_the_interpreter() {
         "[1, 2]\n2\ntrue\nErr(A: expected 29 bytes, got 28)\n[13, 2, 1]\ntrue\nErr(B: unused bits must be zero (mask 0xf0))\n[11, 1, 44]\ntrue\n"
     );
 }
+
+#[test]
+fn wit_export_skips_synthetic_layout_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("lib.shiki"),
+        r#"@bitfield(U8, lsb0)
+pub struct Flags { @bits(4) pub lo: U8 }
+
+@packet
+pub struct Frame { pub a: U8, pub b: U16Be }
+
+pub fn measure(x: Int) -> Int { x + 1 }
+"#,
+    )
+    .unwrap();
+    let (ok, out, err) = shiki(dir.path(), &["build", "lib.shiki", "--target", "wit"]);
+    assert!(ok, "{out}{err}");
+    let wit = fs::read_to_string(dir.path().join("lib.wit")).unwrap();
+    assert!(wit.contains("measure"), "{wit}");
+    assert!(!wit.contains('@'), "{wit}");
+}

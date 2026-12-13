@@ -1226,6 +1226,7 @@ fn execute(
                 let functions = stats
                     .iter()
                     .map(|(span, stat)| {
+                        let span = program.origin(*span);
                         json!({
                             "name":stat.name,"file":sources[span.file].0,"startByte":span.start,
                             "calls":stat.calls,"inclusiveNs":stat.inclusive.as_nanos(),
