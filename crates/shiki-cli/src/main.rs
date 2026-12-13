@@ -109,6 +109,48 @@ impl Project {
         files
     }
 
+    /// Spell linked dependency paths (`#1.lib.f`, `#1.math.f`) in a message
+    /// with the alias the dependent uses (`plib.f`, `plib.math.f`).
+    fn user_names(&self, message: &str) -> String {
+        let alias = |id: usize| {
+            self.packages
+                .iter()
+                .find_map(|p| p.deps.iter().find(|(_, d)| **d == id).map(|(a, _)| a))
+        };
+        let mut out = String::with_capacity(message.len());
+        let mut rest = message;
+        while let Some(at) = rest.find('#') {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 1..];
+            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+            let linked = digits > 0 && tail[digits..].starts_with('.');
+            match tail[..digits]
+                .parse()
+                .ok()
+                .filter(|_| linked)
+                .and_then(alias)
+            {
+                Some(name) => {
+                    out.push_str(name);
+                    let module = &tail[digits..];
+                    // `import plib` names the dependency's lib module.
+                    rest = match module.strip_prefix(".lib") {
+                        Some(after) if after.is_empty() || after.starts_with(['.', ':', '\'']) => {
+                            after
+                        }
+                        _ => module,
+                    };
+                }
+                None => {
+                    out.push('#');
+                    rest = tail;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn module_file(&self, package: usize, module: &str) -> PathBuf {
         self.packages[package]
             .src
@@ -811,7 +853,8 @@ fn main() -> ExitCode {
         &tests,
     ) {
         Ok(code) => code,
-        Err(d) => {
+        Err(mut d) => {
+            d.message = project.user_names(&d.message);
             let (path, source) = &sources[d.span.file];
             report(path, source, d, json)
         }
@@ -1212,7 +1255,8 @@ fn execute(
     let result = load(project, sources);
     if all {
         let mut status = ExitCode::SUCCESS;
-        for d in collect_diagnostics(result, sources) {
+        for mut d in collect_diagnostics(result, sources) {
+            d.message = project.user_names(&d.message);
             let (path, source) = &sources[d.span.file];
             status = report(path, source, d, json);
         }

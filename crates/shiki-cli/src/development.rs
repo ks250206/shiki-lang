@@ -107,7 +107,8 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
-        Err(e) => {
+        Err(mut e) => {
+            e.message = project.user_names(&e.message);
             let (path, src) = &sources[e.span.file];
             report(path, src, e, opts.json)
         }

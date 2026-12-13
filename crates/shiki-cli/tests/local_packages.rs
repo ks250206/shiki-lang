@@ -288,3 +288,43 @@ fn new_templates_are_formatted_lint_clean_and_announced() {
             .contains("name = \"my_dir\"")
     );
 }
+
+#[test]
+fn diagnostics_spell_dependencies_with_their_alias() {
+    let temp = Temp::new("aliases");
+    let root = &temp.0;
+    invoke(root, &["new", "app"], true);
+    invoke(root, &["new", "lib", "--lib"], true);
+    fs::write(
+        root.join("lib/src/lib.shiki"),
+        "fn priv_fn() -> Int { 1 }\npub fn x() -> Int { 2 }\n",
+    )
+    .unwrap();
+    fs::write(root.join("lib/src/math.shiki"), "pub fn m() -> Int { 3 }\n").unwrap();
+    let app = root.join("app");
+    invoke(&app, &["add", "plib", "--path", "../lib"], true);
+    for (call, message) in [
+        (
+            "plib.priv_fn()",
+            "error[SHK-N004]: 'plib.priv_fn' is private",
+        ),
+        ("plib.nope()", "error[SHK-N001]: unknown value 'plib.nope'"),
+        (
+            "plib.x(1)",
+            "error[SHK-T002]: 'plib.x' expects 0 argument(s), found 1",
+        ),
+        ("math.zz()", "error[SHK-N001]: unknown value 'plib.math.zz'"),
+    ] {
+        fs::write(
+            app.join("src/main.shiki"),
+            format!("import plib\nimport plib.math\nfn main() effects {{ Console }} {{ println({call}) }}\n"),
+        )
+        .unwrap();
+        for args in [&["check"][..], &["check", "--all"]] {
+            let out = invoke(&app, args, false);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.trim_end().ends_with(message), "{call}: {stderr}");
+            assert!(!stderr.contains('#'), "{call}: {stderr}");
+        }
+    }
+}
