@@ -912,12 +912,6 @@ impl Lower<'_> {
                 quote(op),
                 site(span)
             )),
-            // Struct of arrays (ADR 0109): only `to_array` is new.
-            "to_array" if matches!(ty, Some(Ty::Soa(_))) => Ok(format!(
-                "method($ctx, {v}, {}, [{args}], {bits}, {})",
-                quote(op),
-                site(span)
-            )),
             // Sorting helpers (ADR 0091) share the runtime's method dispatch.
             "binary_search"
             | "binary_search_by_key"

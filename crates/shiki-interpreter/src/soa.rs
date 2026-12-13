@@ -293,6 +293,7 @@ impl Soa {
                 None => Cow::Owned(empty_column()),
             }),
             Step::Index(i, span) => Ok(Cow::Owned(self.at(*i, *span)?)),
+            Step::EnumKey(_) => unreachable!("checked place"),
         }
     }
 

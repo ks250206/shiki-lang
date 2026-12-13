@@ -1679,9 +1679,15 @@ impl Globals<'_> {
             | Ty::F64
             | Ty::Bool
             | Ty::Char
-            | Ty::String => true,
-            Ty::Array(t) | Ty::Set(t) | Ty::Deque(t) | Ty::Option(t) => self.plain_data(t, seen),
-            Ty::Map(k, v) | Ty::Result(k, v) => {
+            | Ty::String
+            | Ty::EnumSet(_) => true,
+            Ty::Array(t)
+            | Ty::Sized(t, _)
+            | Ty::Soa(t)
+            | Ty::Set(t)
+            | Ty::Deque(t)
+            | Ty::Option(t) => self.plain_data(t, seen),
+            Ty::Map(k, v) | Ty::EnumMap(k, v) | Ty::Result(k, v) => {
                 self.plain_data(k, seen) && self.plain_data(v, seen)
             }
             Ty::Named(n, args) => {

@@ -425,6 +425,7 @@ impl Gen<'_> {
             asynchronous: false,
             extern_c: false,
             generator: false,
+            no_alloc: false,
             generics: vec![],
             bounds: vec![],
             effects: EffectRow::default(),

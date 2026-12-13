@@ -883,7 +883,9 @@ impl Value {
                     Cow::Borrowed(Self::Array(crate::array::Buffer::Values(xs), _)),
                 ) => Cow::Borrowed(&xs[crate::array::offset(*i, xs.len(), *span)?]),
                 (step, Cow::Borrowed(Self::Soa(soa, _))) => soa.read_step(step)?,
-                (step, Cow::Owned(value)) => Cow::Owned(value.reach(&[*step])?.into_owned()),
+                (step, Cow::Owned(value)) => {
+                    Cow::Owned(value.reach(std::slice::from_ref(step))?.into_owned())
+                }
                 // Packed elements are scalars, which have no projections.
                 _ => unreachable!("checked place"),
             };
@@ -910,7 +912,7 @@ impl Value {
             Step::Field(name) => Ok(container.field(name)),
             Step::Index(i, span) => container.at(*i, *span),
             Step::EnumKey(tag) => {
-                let Self::EnumMap(m, _) = container else {
+                let Self::EnumMap(m, _) = &*container else {
                     unreachable!("checked enum map")
                 };
                 Ok(m.get_tag(tag))

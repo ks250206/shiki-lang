@@ -91,7 +91,7 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
         let mut pass = Liveness::new(definitions, f, false);
         pass.function(f);
         if !pass.poisoned {
-            out.extend(pass.moves);
+            out.extend(pass.moves.into_iter().filter(|s| !s.is_synthetic()));
         }
     }
     out
@@ -102,7 +102,7 @@ fn runtime_functions(program: &Program) -> impl Iterator<Item = &Function> {
         .functions
         .iter()
         .chain(program.impls.iter().flat_map(|i| &i.methods))
-        .filter(|f| !f.ghost && !f.extern_c)
+        .filter(|f| !f.ghost && !f.extern_c && !f.name.span.is_synthetic())
 }
 
 /// Every name read or written in `e`, including closure bodies, contracts
@@ -885,7 +885,7 @@ pub(crate) fn report(
     let mut notes = HashMap::new();
     let mut facts: HashMap<(usize, usize), Vec<Fact>> = HashMap::new();
     for (index, f) in all.iter().enumerate() {
-        if f.ghost || f.extern_c || f.name.text == "@session" {
+        if f.ghost || f.extern_c || f.name.text == "@session" || f.name.span.is_synthetic() {
             continue;
         }
         let mut pass = Liveness::new(definitions, f, true);

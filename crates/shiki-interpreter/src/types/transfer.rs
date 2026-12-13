@@ -87,9 +87,7 @@ impl Globals<'_> {
                 | Ty::EnumSet(t)
                 | Ty::Array(t)
                 | Ty::Sized(t, _)
-                | Ty::Soa(t) => {
-                    pending.push((t, template, required))
-                }
+                | Ty::Soa(t) => pending.push((t, template, required)),
                 // Workers only share the synchronized handle. Its contents
                 // cross the lock by value, so even for Sync require only Send.
                 Ty::Shared(_, t) => pending.push((t, template, "Send")),
