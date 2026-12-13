@@ -140,10 +140,13 @@ impl Bundle {
 pub fn registry_manifest(text: &str, file: &Path) -> Result<DocumentMut> {
     let doc = text.parse::<DocumentMut>().map_err(|e| error(file, e))?;
     let deps = dependencies(&doc, file)?;
-    if deps.values().any(|d| matches!(d, Dependency::Path(_))) {
+    if deps
+        .values()
+        .any(|d| matches!(d, Dependency::Path(_) | Dependency::Git(_)))
+    {
         return Err(error(
             file,
-            "registry packages cannot contain path dependencies",
+            "registry packages cannot contain path or git dependencies",
         ));
     }
     if doc["package"]["version"].as_str().unwrap().contains('+') {

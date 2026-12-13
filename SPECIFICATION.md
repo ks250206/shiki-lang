@@ -60,7 +60,8 @@ Shiki は、MoonBit に着想を得た静的型付き・式指向の汎用言語
 - コメント: `//` 行コメント、`/* ... */` 入れ子可能、`///` ドキュメント。文字列中ではコメント開始を認識しない。
 - 文の区切り: 括弧外の改行または semicolon。行が文法的に継続を要求する場合は改行を無視する。後置呼び出し等の改行曖昧性を避けるため、formatter が正規形を生成する。ブロック末尾のセミコロンなし式が値。セミコロン付き式は Unit を返す。
 - リテラル: 10/2/8/16 進整数、桁区切り underscore、指数付き浮動小数点、型サフィックス（例 `42i64`, `1.0f32`, `1.0bf16`）、bool、UTF-8 String、Unicode scalar Char、Byte、raw string、バイト列。デフォルト整数 Int、浮動 F64（文脈型がある場合はその型）。範囲外リテラルはエラー。
-- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。補間は後期機能（構文 TBD）。
+- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。`"""..."""` は改行を含められる複数行文字列で、開始直後の改行、終わりの `"""` だけの行、共通の字下げを除く。`r"..."`、`r#"..."#`（`#` は 0〜255 個）はエスケープを処理しない生文字列で、`r"""..."""` は複数行の生文字列（[ADR 0099](specification/0099-syntax-completion.md)）。文字列補間は採用せず、`format` を使う。
+- ラベル: `'名前` は `for`・`while`・`loop` に付けるラベルで、`'a'` のように 1 文字の後に `'` が続く場合は Char。
 - 可視性: private が既定、`pub` を明示。トップレベル実行文は Notebook / REPL に限定。
 - 識別子規約: 型・コンストラクタ UpperCamelCase、値・モジュール snake_case（lint で検査）。
 
@@ -100,7 +101,7 @@ type_decl     = "type", ident, [ generics ], "=", type,
 trait_decl    = "trait", ident, [ generics ], "{", { declaration }, "}" ;
 impl_decl     = "impl", [ generics ], type, [ "for", type ],
                 "{", { declaration }, "}" ;
-const_decl    = "const", ident, [ ":", type ], "=", expr, sep ;
+const_decl    = "const", ident, ":", type, "=", expr, sep ;
 theorem_decl  = ( "theorem" | "lemma" ), ident, [ generics ],
                 "(", [ params ], ")", ":", expr, "by", proof_block ;
 type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
@@ -111,6 +112,7 @@ type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
 type_arg      = type | const_expr ;
 block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
+              | "let", pattern, "=", expr, "else", block
               | "ghost", "let", ident, "=", expr
               | "assert", expr | assignment | expr ;
 assignment    = ident, { ".", ident | "[", expr, "]" },
@@ -121,16 +123,22 @@ postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
                         | "[", expr, "]" | "?" } ;
 primary       = literal | path | tuple | array | struct_literal | block
               | if_expr | match_expr | loop_expr | closure | hole | quantifier
-              | "break", [ expr ] | "continue" | "return", [ expr ] ;
+              | "break", [ label ], [ expr ] | "continue", [ label ]
+              | "return", [ expr ] ;
+label         = "'", ident ;
 quantifier    = ( "forall" | "exists" ), ident, ":", type, "::", expr ;
 condition     = [ "let", pattern, "=" ], expr ;
 if_expr       = "if", condition, block, [ "else", ( block | if_expr ) ] ;
 match_expr    = "match", expr, "{",
                 { pattern, [ "if", expr ], "=>", expr, sep }, "}" ;
-loop_expr     = "while", condition, { invariant | contract }, block
-              | "for", pattern, "in", expr, { invariant | contract }, block
-              | "loop", { invariant | contract }, block ;
-closure       = "fn", "(", [ params ], ")", [ "->", type ], block ;
+loop_expr     = [ label, ":" ],
+                ( "while", condition, { invariant | contract }, block
+                | "for", pattern, "in", expr, { invariant | contract }, block
+                | "loop", { invariant | contract }, block ) ;
+pattern       = single_pattern, { "|", single_pattern } ;
+closure       = "fn", "(", [ closure_param, { ",", closure_param } ], ")",
+                [ "->", type ], [ effect_clause ], block ;
+closure_param = ident, [ ":", type ] ;
 struct_literal = path, "{", { ident, ":", expr, sep },
                  [ "..", expr, [ sep ] ], "}" ;
 args          = expr, { ",", expr }, [ "," ] ;
@@ -179,6 +187,8 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 if、match、ブロックは式。両分岐の型が一致するか Never から変換可能でなければならない。else がない if は Unit のみ。while / for は Unit、loop は break の値の統一型。return は Never として制御移動。match は順序付きで最初に一致するアームを選ぶ。到達不能アームは診断し、網羅性が証明できない場合はエラー（ガード付きアームは一般に網羅性に寄与しない）。
 
 `if let PAT = EXPR` は値を一度評価して `PAT` と照合する。束縛は成功したブロックでのみ有効。失敗時には `else` を選び、省略時には `Unit` を返す。`while let` は反復ごとに再評価し、不一致で終了する。通常の `match` と同じ移動検査を行い、反復による外側のアフィン値の重複消費は認めない。
+
+`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。最上位の `[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String` の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。
 
 `break` は最内のループを抜ける。`break expr` は `loop` だけに使え、`expr` はクリーンアップより前に一度評価する。値のない `break` は `Unit`、脱出しない `loop` は `Never`。選択された関数を静的に検証するとき、`if let` は `match` と同様に扱う。`while let`、`loop`、`**` と下記の追加メソッドは検証対象外で、`unknown` と式の位置を返す。
 
@@ -530,6 +540,8 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 実行中のホストの情報（プラットフォーム、ホスト名、PID、作業・ホーム・一時ディレクトリ）、`files.root` の中に作る一時ファイルと一時ディレクトリ、SIGINT・SIGTERM・SIGHUP の待機と HTTP サーバーの段階的な停止は [ADR 0081](specification/0081-os-system-signals.md) に従う。いずれもポリシーで項目ごとに許可し、対応しない実行環境ではビルド時に拒否する。
 
+科学データとバイナリ形式（TIFF の多ページ読み込みと書き出し、Parquet、NetCDF classic・64 ビットオフセット、Zarr v2/v3、MessagePack、Protocol Buffers）、ファイルの単位文字列から静的な単位を持つ `Quantity` への変換、`std.geo` の EPSG 地図投影（UTM、Web メルカトル、横メルカトル、ランベルト正角円錐、アルベルス正積円錐）は [ADR 0100](specification/0100-scientific-and-binary-formats.md) に従う。新しい依存は加えず、パスを受け取る関数はすべて FileSystem 効果とファイル方針を通る。
+
 独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
 ### 9.1 レイヤー
@@ -549,16 +561,20 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
 | std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
+| std.ui | Notebook のウィジェット（既定値を返す純粋関数）と表・画像・Markdown 出力（[ADR 0101](specification/0101-interactive-notebook.md)） |
 | std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |
 | std.async, std.sync | Task、Channel、Cancellation、同期 |
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP（`StatusCode` enum を含む、ADR 0093）、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
-| std.math, std.units, std.stats | 数値、単位、統計、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
-| std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・最適化（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
-| std.tensor, std.simd, std.linalg | Tensor、SIMD、線形代数 |
-| std.optimize, std.gp, std.signal, std.autodiff | 最適化、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
+| std.math, std.units, std.stats | 数値、単位（ファイルの単位文字列の解析と Quantity への変換、[ADR 0100](specification/0100-scientific-and-binary-formats.md)）、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
+| std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
+| std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法（[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
+| std.optimize, std.gp, std.signal, std.autodiff | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)）、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
 | std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |
+| std.tiff, std.parquet, std.netcdf, std.zarr | 多ページ TIFF、Parquet（std.data と std.columnar に接続）、NetCDF classic、Zarr v2/v3 の純粋な読み書き（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
+| std.msgpack, std.protobuf | MessagePack、Protocol Buffers のワイヤー形式と `.proto` スキーマ（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
+| std.geo | 緯度経度、Geohash、GeoJSON、WGS 84・GRS80 楕円体と EPSG 地図投影（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
 | std.proof | 論理、定理、証明 tactic、契約 |
 | std.test, std.log, std.trace | testing、property test、structured log、trace |
 | std.ai, std.mcp | LLM、embedding、tool calling、MCP |
@@ -736,13 +752,15 @@ v0.2 開発版では [Starlight ガイドの Playground](docs/src/content/docs/p
 
 marimo 風リアクティブ notebook と Lean InfoView 風の proof panel。セルは宣言・式・markdown・可視化を表現し、静的に read/write symbol dependency DAG を構築。セルの変更で依存するセルのみ invalidate/recompute。循環依存・重複定義は診断。純粋なセルは入力・コード・環境 fingerprint によるキャッシュを許容。Effect のあるセルは自動再実行を既定禁止し、明示実行・承認・キャンセル、トランザクションや idempotency の情報を表示。出力に型・単位・shape・証明状態・反例を付与。Notebook は plain-text diff 可能なソース＋セル metadata（具体フォーマット TBD）を canonical とし、計算結果は別キャッシュ。秘密情報を保存しない。Notebook と通常プロジェクトの間で関数・型を共有。
 
+`shiki notebook serve FILE` は `127.0.0.1` だけで待ち受けるトークン保護のローカル Notebook を提供する（[ADR 0101](specification/0101-interactive-notebook.md)）。形式は通常の `.shiki` のままで、引数のない関数がセル、直上の `///` がその説明、行頭の `//!` の連続が Markdown セルになる。ブラウザーでセルの編集・追加・削除・並べ替え・保存（書式とコメントを保持）を行い、外部での変更を検出して読み直す。セルの結果はソース・定義・モジュール・依存セルの値・ウィジェット値から成る内容アドレスの LRU キャッシュで再利用し、変更したセルと推移的な依存先だけを再計算する。セル数の上限は 1024。`std.ui` のスライダー・選択・テキスト・数値・チェックボックスは `shiki run` では既定値を返し、`serve` ではブラウザーの値に束縛される。表（`std.data` を含む）・グラフ・画像・Markdown を HTML として解釈せずに描画する。`--policy` と `--approve` による承認と Policy の判定は従来どおりで、`--app` はコードを隠した読み取り専用表示、`shiki notebook FILE --ipynb` は nbformat 4.5 への一方向の書き出し。`main` がなく、`module` を宣言せず、`//!` の Markdown セルか `import std.ui` を持つファイルは Notebook として `shiki run` で全セルを依存順に実行し、実行されなかったセルがあれば失敗する。それ以外の `main` のないファイルは従来どおり `SHK-N001` になる。
+
 Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を動かすことを目標とする。無限ループ・大量メモリ・外部通信を制限。エディタとコンパイラは同じバージョン。LSP/solver のブラウザ制約は UI に明記する。公式ガイドは Astro Starlight で静的に生成し、GitHub Actions から GitHub Pages に公開する。
 
 ## 12. パッケージと配布
 
 v0.2 開発版のネイティブ CLI は `shiki new`、`init`、`add <alias> --path <directory>`、`remove <alias>` とパッケージ単位の `check`、`run`、`test` を提供する。マニフェストの `[dependencies]` で `numbers = { path = "../numbers" }` のようにローカルパスを記述する。`import numbers` は依存先の `src/lib.shiki` を指す。各パッケージは自分の `src` と直接依存だけから import を解決する。
 
-v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。以下は将来の拡張を含む設計案である。
+v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。さらに [ADR 0098](specification/0098-git-dependencies.md) により、中央レジストリなしで Git / GitHub リポジトリを直接依存として指定できる（`shiki add <alias> --git <url> [--tag|--rev|--branch|--version] [--subdir]`）。コミットハッシュとパッケージ内容の SHA-256 の両方を `shiki.lock` に記録し、`--locked` でリタグ改ざんを検出、`--offline` でキャッシュのみから解決し、`shiki add` 時に要求される効果と権限の要約を表示する。以下は将来の拡張を含む設計案である。
 
 Semantic Versioning、workspace、依存解決、lockfile、再現可能ビルド、内容 hash、署名・provenance を設計に含める。source package を基本にし、prebuilt native/Wasm artifact は target・ABI・compiler version・features を記録。registry は namespaced package name（owner/name を候補）。依存は registry/git/path、git は commit pin。build script/macro は既定無権限で実行し、外部 IO を要求する場合は manifest で宣言して明示承認。依存パッケージが要求する effect と capability の一覧を表示し、lock 更新で権限が増える場合は警告。
 
@@ -866,7 +884,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | 数値 | Tensor shape 表現、単位 kind、GPU subset、autodiff の制約 |
 | ライブラリ | 公式拡張の実体・依存、SQL schema introspection、GPU/ML backend |
 | パッケージ | registry URL、namespace/edition、依存 solver、署名 |
-| Notebook | cell ファイル形式、front-end stack、ブラウザ solver |
+| Notebook | ブラウザ solver（cell ファイル形式と front-end は [ADR 0101](specification/0101-interactive-notebook.md) で決定） |
 | ブランド | 既存 Shiki 名との区別、商標・レジストリ名 |
 | 言語仕様の形式化 | Lean 側定義と Rust 実装の対応証明の範囲 |
 

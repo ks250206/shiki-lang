@@ -110,3 +110,101 @@ fn main() effects { Console } {
 ```
 
 複数の `break` から値を返すときは型をそろえます。値を書かない `break` は `Unit` を返します。`while`、`while let`、`for` では値なしの `break` を使います。
+
+## 複数のパターンをまとめる
+
+`|` で区切ったパターンは、どれか一つに一致すれば一致します。入れ子の位置にも書けます。すべての選択肢で同じ名前を同じ型で束縛します。束縛する名前がそろっていないと `SHK-M004`、型が違うと `SHK-T001` になります。
+
+```shiki
+enum Shape {
+  Circle(Int),
+  Square(Int),
+  Point,
+}
+
+fn size(s: Shape) -> Int {
+  match s {
+    Shape.Circle(n) | Shape.Square(n) => n,
+    Shape.Point => 0,
+  }
+}
+
+fn kind(c: Char) -> String {
+  match c {
+    'a' | 'e' | 'i' | 'o' | 'u' => "母音",
+    _ => "その他",
+  }
+}
+
+fn main() effects { Console } {
+  println(size(Shape.Square(3)))
+  println(kind('e'))
+  println(if let Some(1 | 2) = Some(2) { "小さい" } else { "大きい" })
+}
+```
+
+```text title="実行結果"
+3
+母音
+小さい
+```
+
+前の分岐や前の選択肢がすでに一致する選択肢は `SHK-M002` になります。
+
+## 一致しなければ抜ける
+
+`let パターン = 値 else { ... }` は、一致すればパターンの名前をブロックの残りで使え、一致しなければ `else` のブロックを実行します。`else` のブロックは `return`、`break`、`continue` などで必ず抜けます。抜けずに終わると `SHK-T005` です。
+
+```shiki
+fn add_pair(text: String) -> Int {
+  let Some((left, right)) = text.split_once(",") else {
+    return -1
+  }
+  let Some(a) = left.to_int() else {
+    return -2
+  }
+  let Some(b) = right.to_int() else {
+    return -3
+  }
+  a + b
+}
+
+fn main() effects { Console } {
+  println(add_pair("20,22"))
+  println(add_pair("20"))
+  println(add_pair("x,1"))
+}
+```
+
+```text title="実行結果"
+42
+-1
+-2
+```
+
+いつも一致するパターン（`let v = x else { ... }`）は `else` を実行できないので `SHK-M002` になります。`else` のない `let` に `Some(v)` のようなパターンを書くと `SHK-M001` で let-else が案内されます。
+
+## 外側のループを抜ける
+
+ループの前に `'名前:` と書くと、`break '名前` と `continue '名前` で内側のループからそのループを対象にできます。途中の `defer` は通常の `break` と同じく内側から実行されます。値付きの `break '名前 値` は対象が `loop` のときに使えます。
+
+```shiki
+fn main() effects { Console } {
+  let grid = [[1, 2, 0], [3, -1, 4], [5, 6, 7]]
+  let mut total = 0
+  'rows: for row in grid {
+    for cell in row {
+      if cell == 0 { continue 'rows }
+      if cell < 0 { break 'rows }
+      total += cell
+    }
+  }
+  println(total)
+}
+```
+
+```text title="実行結果"
+6
+```
+
+ラベルは関数、クロージャー、`defer` の本体の外には届きません。存在しないラベルは `SHK-T005` で、近い名前の候補を示します。

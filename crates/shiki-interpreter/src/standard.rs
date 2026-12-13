@@ -14,13 +14,17 @@ mod evolution;
 pub(crate) mod exact;
 mod formats;
 mod inference;
+mod netcdf;
 mod onnx;
+mod parquet;
 mod pattern;
 pub(crate) mod plot;
 mod random;
 mod raster;
 mod safetensors;
+mod sciformat;
 mod sparse;
+mod tiff;
 mod webform;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
@@ -92,6 +96,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Plot" => "plot",
         "Raster" => "raster",
         "Safetensors" => "safetensors",
+        "SciFormat" => "sciformat",
         "Digest" | "Ident" => "digest",
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Compress" => "compress",
@@ -125,6 +130,14 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Linear.solve" | "Linear.least_squares" => {
             (vec![bytes(), floats(), bytes(), floats()], floats())
         }
+        "Linear.svd" => (
+            vec![Int, Int, floats()],
+            Ty::Named(TUPLE.into(), vec![floats(), floats(), floats()]),
+        ),
+        "Linear.eig" => (
+            vec![Int, floats(), Bool],
+            Ty::Named(TUPLE.into(), vec![floats(), floats(), floats(), floats()]),
+        ),
         "Linear.tridiagonal" => (vec![floats(), floats(), floats(), floats()], floats()),
         "Linear.banded" => (vec![Int, Int, floats(), floats()], floats()),
         "Linear.csr" | "Linear.coo" => (
@@ -136,6 +149,30 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             vec![csr(), floats(), F64, Int, Int],
             Ty::Named(TUPLE.into(), vec![floats(), Int, F64]),
         ),
+        "Linear.sparse_ordering" => (vec![csr(), Int], bytes()),
+        "Linear.sparse_cholesky" => (
+            vec![csr(), Int],
+            Ty::Named(TUPLE.into(), vec![bytes(), bytes(), floats(), bytes()]),
+        ),
+        "Linear.sparse_cholesky_solve" => (vec![csr(), bytes(), floats()], floats()),
+        "Linear.sparse_lu" => (
+            vec![csr(), Int],
+            Ty::Named(
+                TUPLE.into(),
+                vec![
+                    bytes(),
+                    bytes(),
+                    floats(),
+                    bytes(),
+                    bytes(),
+                    floats(),
+                    bytes(),
+                    bytes(),
+                ],
+            ),
+        ),
+        "Linear.sparse_lu_solve" => (vec![csr(), csr(), bytes(), bytes(), floats()], floats()),
+        "Linear.mean_zero_direct" => (vec![csr(), floats(), Int], floats()),
         "Linear.laplacian" => (
             vec![bytes(), floats(), bytes(), floats()],
             Ty::Named(TUPLE.into(), vec![bytes(), bytes(), floats(), floats()]),
@@ -380,7 +417,114 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             vec![bytes(), Str],
             Ty::Named(TUPLE.into(), vec![Str, bytes(), Array(Box::new(F64))]),
         ),
-        _ => return raster_signature(name),
+        _ => return raster_signature(name).or_else(|| sciformat_signature(name)),
+    })
+}
+
+fn sciformat_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
+    use Ty::{Array, Bool, F64, Int, Named, String as Str};
+    let arr = |t: Ty| Array(Box::new(t));
+    let tup = |ts: Vec<Ty>| Named(TUPLE.into(), ts);
+    let bytes = || arr(Int);
+    let floats = || arr(F64);
+    let pairs = || arr(tup(vec![Str, Str]));
+    // (name, type, numbers, text): NetCDF attributes and TIFF tags share a shape.
+    let attr = || tup(vec![Str, Str, floats(), Str]);
+    let tag = tup(vec![Int, Int, floats(), Str]);
+    let dim = || tup(vec![Str, Int, Bool]);
+    Some(match name {
+        "SciFormat.tiff_decode" => (
+            vec![bytes(), Int],
+            arr(tup(vec![
+                Int,
+                Int,
+                Int,
+                Int,
+                Str,
+                Int,
+                Int,
+                Int,
+                arr(tag),
+                floats(),
+            ])),
+        ),
+        "SciFormat.tiff_encode" => (
+            vec![
+                arr(tup(vec![Int, Int, Int, Int, Str, Str, floats()])),
+                Str,
+                Bool,
+            ],
+            bytes(),
+        ),
+        "SciFormat.parquet_decode" => (
+            vec![bytes()],
+            tup(vec![
+                Int,
+                arr(tup(vec![
+                    Str,
+                    Str,
+                    Str,
+                    Str,
+                    Bool,
+                    arr(Bool),
+                    arr(Int),
+                    floats(),
+                    arr(Str),
+                    arr(Bool),
+                ])),
+                pairs(),
+                Str,
+            ]),
+        ),
+        "SciFormat.parquet_encode" => (
+            vec![
+                arr(tup(vec![
+                    Str,
+                    Str,
+                    Bool,
+                    arr(Bool),
+                    arr(Int),
+                    floats(),
+                    arr(Str),
+                    arr(Bool),
+                ])),
+                Str,
+                Bool,
+                pairs(),
+            ],
+            bytes(),
+        ),
+        "SciFormat.netcdf_decode" => (
+            vec![bytes()],
+            tup(vec![
+                Int,
+                arr(dim()),
+                arr(attr()),
+                arr(tup(vec![
+                    Str,
+                    arr(Int),
+                    arr(Int),
+                    arr(attr()),
+                    Str,
+                    floats(),
+                    Str,
+                ])),
+            ]),
+        ),
+        "SciFormat.netcdf_encode" => (
+            vec![
+                Int,
+                arr(dim()),
+                arr(attr()),
+                arr(tup(vec![Str, arr(Int), arr(attr()), Str, floats(), Str])),
+            ],
+            bytes(),
+        ),
+        "SciFormat.unpack" => (vec![bytes(), Str], floats()),
+        "SciFormat.unpack_int" => (vec![bytes(), Str], arr(Int)),
+        "SciFormat.pack" => (vec![floats(), Str], bytes()),
+        "SciFormat.pack_int" => (vec![arr(Int), Str], bytes()),
+        _ => return None,
     })
 }
 
@@ -423,6 +567,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),
         "safetensors" => safetensors::call(name, args, span),
+        "sciformat" => sciformat::call(name, args, span),
         "plot" => plot::call(name, args, span),
         "pattern" => pattern::call(name, args, span),
         "exact" => exact::call(name, args, span),

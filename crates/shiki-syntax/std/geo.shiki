@@ -23,11 +23,13 @@ pub fn lat_lon(lat: F64, lon: F64) -> Result[LatLon, String] {
   LatLon.try_from(lat, lon)
 }
 
+// Longitude in [-180, 180] in constant time, even for huge finite inputs.
 fn normalize_lon(lon: F64) -> F64 {
-  let mut x = lon
-  while x > 180.0 { x -= 360.0 }
-  while x < -180.0 { x += 360.0 }
-  x
+  if lon >= -180.0 && lon <= 180.0 { return lon }
+  if !lon.is_finite() { return lon }
+  let r = (lon + 180.0) % 360.0
+  let wrapped = (if r < 0.0 { r + 360.0 } else { r }) - 180.0
+  wrapped.max(-180.0).min(180.0)
 }
 
 fn geohash_alphabet() -> String { "0123456789bcdefghjkmnpqrstuvwxyz" }
@@ -186,4 +188,433 @@ pub fn from_geohash(hash: String) -> Result[GeohashBox, String] {
   }
   let center = LatLon.try_from(0.5 * (lat_lo + lat_hi), 0.5 * (lon_lo + lon_hi))?
   GeohashBox.try_from(center, 0.5 * (lat_hi - lat_lo), 0.5 * (lon_hi - lon_lo))
+}
+
+// ---------------------------------------------------------------------------
+// Map projections (ADR 0100). Ellipsoidal forward and inverse projections
+// between geodetic latitude/longitude in degrees and projected easting and
+// northing in meters, following EPSG Guidance Note 7-2. Transverse Mercator
+// uses the 6th-order Krüger series (Karney 2011), as PROJ does, so UTM and
+// other TM grids agree with PROJ to well below a millimeter inside their
+// zones. No datum shift is applied: WGS 84, NAD83, ETRS89, GDA94, RGF93 and
+// JGD2011 coordinates are taken as given on the CRS's ellipsoid.
+
+pub struct Ellipsoid {
+  pub a: F64,
+  pub inverse_flattening: F64,
+}
+
+pub fn wgs84() -> Ellipsoid { Ellipsoid { a: 6378137.0, inverse_flattening: 298.257223563 } }
+
+pub fn grs80() -> Ellipsoid { Ellipsoid { a: 6378137.0, inverse_flattening: 298.257222101 } }
+
+// Transverse Mercator: origin latitude/longitude (degrees), scale factor and false origin (m).
+pub struct TmParams {
+  pub lat0: F64,
+  pub lon0: F64,
+  pub k0: F64,
+  pub false_easting: F64,
+  pub false_northing: F64,
+}
+
+// Two-standard-parallel conic projections (Lambert conformal, Albers equal-area).
+pub struct ConicParams {
+  pub lat1: F64,
+  pub lat2: F64,
+  pub lat0: F64,
+  pub lon0: F64,
+  pub false_easting: F64,
+  pub false_northing: F64,
+}
+
+pub enum Projection {
+  Geographic,
+  WebMercator,
+  Mercator,
+  TransverseMercator(TmParams),
+  LambertConformalConic(ConicParams),
+  AlbersEqualArea(ConicParams),
+}
+
+pub struct Crs {
+  pub code: Int,
+  pub name: String,
+  pub ellipsoid: Ellipsoid,
+  pub projection: Projection,
+}
+
+// Projected coordinates in meters. For geographic CRSs (EPSG:4326) easting
+// is the longitude and northing the latitude, in degrees.
+pub struct Projected {
+  pub easting: F64,
+  pub northing: F64,
+}
+
+fn rad(deg: F64) -> F64 { deg * F64.PI / 180.0 }
+fn deg(r: F64) -> F64 { r * 180.0 / F64.PI }
+fn atanh_(x: F64) -> F64 { 0.5 * ((1.0 + x) / (1.0 - x)).ln() }
+fn asinh_(x: F64) -> F64 { if x < 0.0 { -asinh_(-x) } else { (x + (x * x + 1.0).sqrt()).ln() } }
+
+fn flattening(e: Ellipsoid) -> F64 { 1.0 / e.inverse_flattening }
+fn ecc2(e: Ellipsoid) -> F64 { let f = flattening(e)
+  f * (2.0 - f) }
+fn ecc(e: Ellipsoid) -> F64 { ecc2(e).sqrt() }
+
+fn lon_wrap(lon: F64) -> F64 { normalize_lon(lon) }
+
+// ----- Transverse Mercator (Krüger n-series to n^6)
+
+fn tm_alpha(n: F64) -> Array[F64] {
+  let n2 = n * n
+  let n3 = n2 * n
+  let n4 = n3 * n
+  let n5 = n4 * n
+  let n6 = n5 * n
+  [
+    n / 2.0 - 2.0 * n2 / 3.0 + 5.0 * n3 / 16.0 + 41.0 * n4 / 180.0 - 127.0 * n5 / 288.0 + 7891.0 * n6 / 37800.0,
+    13.0 * n2 / 48.0 - 3.0 * n3 / 5.0 + 557.0 * n4 / 1440.0 + 281.0 * n5 / 630.0 - 1983433.0 * n6 / 1935360.0,
+    61.0 * n3 / 240.0 - 103.0 * n4 / 140.0 + 15061.0 * n5 / 26880.0 + 167603.0 * n6 / 181440.0,
+    49561.0 * n4 / 161280.0 - 179.0 * n5 / 168.0 + 6601661.0 * n6 / 7257600.0,
+    34729.0 * n5 / 80640.0 - 3418889.0 * n6 / 1995840.0,
+    212378941.0 * n6 / 319334400.0,
+  ]
+}
+
+fn tm_beta(n: F64) -> Array[F64] {
+  let n2 = n * n
+  let n3 = n2 * n
+  let n4 = n3 * n
+  let n5 = n4 * n
+  let n6 = n5 * n
+  [
+    n / 2.0 - 2.0 * n2 / 3.0 + 37.0 * n3 / 96.0 - n4 / 360.0 - 81.0 * n5 / 512.0 + 96199.0 * n6 / 604800.0,
+    n2 / 48.0 + n3 / 15.0 - 437.0 * n4 / 1440.0 + 46.0 * n5 / 105.0 - 1118711.0 * n6 / 3870720.0,
+    17.0 * n3 / 480.0 - 37.0 * n4 / 840.0 - 209.0 * n5 / 4480.0 + 5569.0 * n6 / 90720.0,
+    4397.0 * n4 / 161280.0 - 11.0 * n5 / 504.0 - 830251.0 * n6 / 7257600.0,
+    4583.0 * n5 / 161280.0 - 108847.0 * n6 / 3991680.0,
+    20648693.0 * n6 / 638668800.0,
+  ]
+}
+
+fn tm_rectifying_radius(el: Ellipsoid) -> F64 {
+  let f = flattening(el)
+  let n = f / (2.0 - f)
+  let n2 = n * n
+  el.a / (1.0 + n) * (1.0 + n2 / 4.0 + n2 * n2 / 64.0 + n2 * n2 * n2 / 256.0)
+}
+
+// Conformal latitude as tan: τ' from τ = tan φ.
+fn conformal_tau(tau: F64, e: F64) -> F64 {
+  let s = (e * atanh_(e * tau / (1.0 + tau * tau).sqrt())).sinh()
+  tau * (1.0 + s * s).sqrt() - s * (1.0 + tau * tau).sqrt()
+}
+
+// Inverse of conformal_tau by Newton's method (Karney 2011, eq. 19-21).
+fn geodetic_tau(taup: F64, e: F64) -> F64 {
+  let e2 = e * e
+  let mut tau = taup
+  for _ in 0..<12 {
+    let tp = conformal_tau(tau, e)
+    let dtau = (taup - tp) / (1.0 + tp * tp).sqrt() * (1.0 + (1.0 - e2) * tau * tau) / ((1.0 - e2) * (1.0 + tau * tau).sqrt())
+    tau += dtau
+    if dtau.abs() < 1e-14 * (1.0 + tau.abs()) { break }
+  }
+  tau
+}
+
+fn tm_xi0(el: Ellipsoid, lat0: F64) -> F64 {
+  let alpha = tm_alpha(flattening(el) / (2.0 - flattening(el)))
+  let xip = conformal_tau(rad(lat0).tan(), ecc(el)).atan()
+  let mut xi = xip
+  for j in 1..=6 { xi += alpha[j - 1] * (2.0 * j.to_f64() * xip).sin() }
+  xi
+}
+
+fn tm_forward(el: Ellipsoid, p: TmParams, lat: F64, lon: F64) -> Result[Projected, String] {
+  let dlon = rad(lon_wrap(lon - p.lon0))
+  if dlon.abs() > F64.PI / 2.0 { return Err("point is more than 90° from the central meridian") }
+  let e = ecc(el)
+  let alpha = tm_alpha(flattening(el) / (2.0 - flattening(el)))
+  let phi = rad(lat)
+  let taup = if lat.abs() == 90.0 { if lat > 0.0 { 1e300 } else { -1e300 } } else { conformal_tau(phi.tan(), e) }
+  let xip = taup.atan2(dlon.cos())
+  let etap = asinh_(dlon.sin() / (taup * taup + dlon.cos() * dlon.cos()).sqrt())
+  let mut xi = xip
+  let mut eta = etap
+  for j in 1..=6 {
+    let k = 2.0 * j.to_f64()
+    xi += alpha[j - 1] * (k * xip).sin() * (k * etap).cosh()
+    eta += alpha[j - 1] * (k * xip).cos() * (k * etap).sinh()
+  }
+  let big_a = tm_rectifying_radius(el)
+  let xi0 = tm_xi0(el, p.lat0)
+  Ok(Projected { easting: p.false_easting + p.k0 * big_a * eta, northing: p.false_northing + p.k0 * big_a * (xi - xi0) })
+}
+
+fn tm_inverse(el: Ellipsoid, p: TmParams, x: F64, y: F64) -> Result[LatLon, String] {
+  let e = ecc(el)
+  let beta = tm_beta(flattening(el) / (2.0 - flattening(el)))
+  let big_a = tm_rectifying_radius(el)
+  let xi = (y - p.false_northing) / (p.k0 * big_a) + tm_xi0(el, p.lat0)
+  let eta = (x - p.false_easting) / (p.k0 * big_a)
+  let mut xip = xi
+  let mut etap = eta
+  for j in 1..=6 {
+    let k = 2.0 * j.to_f64()
+    xip -= beta[j - 1] * (k * xi).sin() * (k * eta).cosh()
+    etap -= beta[j - 1] * (k * xi).cos() * (k * eta).sinh()
+  }
+  let s = etap.sinh()
+  let c = xip.cos()
+  let r = (s * s + c * c).sqrt()
+  let lam = s.atan2(c)
+  // At a pole sinh(η') and cos(ξ') both vanish and the longitude is arbitrary.
+  if r == 0.0 || !(xip.sin() / r).is_finite() {
+    return LatLon.try_from(if xip.sin() < 0.0 { -90.0 } else { 90.0 }, lon_wrap(p.lon0))
+  }
+  let taup = xip.sin() / r
+  let lat = deg(geodetic_tau(taup, e).atan())
+  LatLon.try_from(lat.max(-90.0).min(90.0), lon_wrap(p.lon0 + deg(lam)))
+}
+
+// ----- Mercator (spherical Web Mercator and ellipsoidal World Mercator)
+
+fn merc_forward(el: Ellipsoid, spherical: Bool, lat: F64, lon: F64) -> Result[Projected, String] {
+  if lat.abs() >= 90.0 { return Err("Mercator is undefined at the poles") }
+  let phi = rad(lat)
+  let x = el.a * rad(lon)
+  if spherical {
+    return Ok(Projected { easting: x, northing: el.a * (F64.PI / 4.0 + phi / 2.0).tan().ln() })
+  }
+  let e = ecc(el)
+  Ok(Projected { easting: x, northing: el.a * asinh_(conformal_tau(phi.tan(), e)) })
+}
+
+fn merc_inverse(el: Ellipsoid, spherical: Bool, x: F64, y: F64) -> Result[LatLon, String] {
+  let lon = lon_wrap(deg(x / el.a))
+  if spherical {
+    return LatLon.try_from(deg(F64.PI / 2.0 - 2.0 * (-y / el.a).exp().atan()), lon)
+  }
+  let taup = (y / el.a).sinh()
+  LatLon.try_from(deg(geodetic_tau(taup, ecc(el)).atan()), lon)
+}
+
+// ----- Lambert Conformal Conic (EPSG method 9802, 2SP)
+
+fn lcc_m(phi: F64, e: F64) -> F64 { phi.cos() / (1.0 - e * e * phi.sin() * phi.sin()).sqrt() }
+
+fn lcc_t(phi: F64, e: F64) -> F64 {
+  let s = e * phi.sin()
+  (F64.PI / 4.0 - phi / 2.0).tan() / ((1.0 - s) / (1.0 + s)).pow(e / 2.0)
+}
+
+fn lcc_constants(el: Ellipsoid, p: ConicParams) -> (F64, F64, F64) {
+  let e = ecc(el)
+  let (p1, p2) = (rad(p.lat1), rad(p.lat2))
+  let n = if p.lat1 == p.lat2 { p1.sin() } else {
+    (lcc_m(p1, e).ln() - lcc_m(p2, e).ln()) / (lcc_t(p1, e).ln() - lcc_t(p2, e).ln())
+  }
+  let big_f = lcc_m(p1, e) / (n * lcc_t(p1, e).pow(n))
+  let r0 = el.a * big_f * lcc_t(rad(p.lat0), e).pow(n)
+  (n, big_f, r0)
+}
+
+fn lcc_forward(el: Ellipsoid, p: ConicParams, lat: F64, lon: F64) -> Result[Projected, String] {
+  let (n, big_f, r0) = lcc_constants(el, p)
+  if lat.abs() == 90.0 && (lat > 0.0) != (n > 0.0) { return Err("Lambert conic is undefined at the opposite pole") }
+  // The pole on the cone's own side is its apex.
+  let r = if lat.abs() == 90.0 { 0.0 } else { el.a * big_f * lcc_t(rad(lat), ecc(el)).pow(n) }
+  let theta = n * rad(lon_wrap(lon - p.lon0))
+  Ok(Projected { easting: p.false_easting + r * theta.sin(), northing: p.false_northing + r0 - r * theta.cos() })
+}
+
+fn lcc_inverse(el: Ellipsoid, p: ConicParams, x: F64, y: F64) -> Result[LatLon, String] {
+  let (n, big_f, r0) = lcc_constants(el, p)
+  let e = ecc(el)
+  let dx = x - p.false_easting
+  let dy = r0 - (y - p.false_northing)
+  let sign = if n < 0.0 { -1.0 } else { 1.0 }
+  let r = sign * (dx * dx + dy * dy).sqrt()
+  let t = (r / (el.a * big_f)).pow(1.0 / n)
+  let theta = (sign * dx).atan2(sign * dy)
+  let mut phi = F64.PI / 2.0 - 2.0 * t.atan()
+  for _ in 0..<15 {
+    let s = e * phi.sin()
+    let next = F64.PI / 2.0 - 2.0 * (t * ((1.0 - s) / (1.0 + s)).pow(e / 2.0)).atan()
+    let done = (next - phi).abs() < 1e-15
+    phi = next
+    if done { break }
+  }
+  LatLon.try_from(deg(phi).max(-90.0).min(90.0), lon_wrap(deg(theta / n) + p.lon0))
+}
+
+// ----- Albers Equal-Area (EPSG method 9822)
+
+fn albers_q(phi: F64, e: F64) -> F64 {
+  let s = phi.sin()
+  (1.0 - e * e) * (s / (1.0 - e * e * s * s) - 1.0 / (2.0 * e) * ((1.0 - e * s) / (1.0 + e * s)).ln())
+}
+
+fn albers_constants(el: Ellipsoid, p: ConicParams) -> (F64, F64, F64) {
+  let e = ecc(el)
+  let (p1, p2) = (rad(p.lat1), rad(p.lat2))
+  let (m1, m2) = (lcc_m(p1, e), lcc_m(p2, e))
+  let (q1, q2) = (albers_q(p1, e), albers_q(p2, e))
+  let n = if p.lat1 == p.lat2 { p1.sin() } else { (m1 * m1 - m2 * m2) / (q2 - q1) }
+  let c = m1 * m1 + n * q1
+  let rho0 = el.a * (c - n * albers_q(rad(p.lat0), e)).sqrt() / n
+  (n, c, rho0)
+}
+
+fn albers_forward(el: Ellipsoid, p: ConicParams, lat: F64, lon: F64) -> Result[Projected, String] {
+  let (n, c, rho0) = albers_constants(el, p)
+  let rho = el.a * (c - n * albers_q(rad(lat), ecc(el))).sqrt() / n
+  let theta = n * rad(lon_wrap(lon - p.lon0))
+  Ok(Projected { easting: p.false_easting + rho * theta.sin(), northing: p.false_northing + rho0 - rho * theta.cos() })
+}
+
+fn albers_inverse(el: Ellipsoid, p: ConicParams, x: F64, y: F64) -> Result[LatLon, String] {
+  let (n, c, rho0) = albers_constants(el, p)
+  let e = ecc(el)
+  let dx = x - p.false_easting
+  let dy = rho0 - (y - p.false_northing)
+  let sign = if n < 0.0 { -1.0 } else { 1.0 }
+  let rho = (dx * dx + dy * dy).sqrt()
+  let q = (c - rho * rho * n * n / (el.a * el.a)) / n
+  let theta = (sign * dx).atan2(sign * dy)
+  let lon = lon_wrap(deg(theta / n) + p.lon0)
+  // |q| reaches q_pole at the poles; beyond it the point is off the map.
+  let q_pole = albers_q(F64.PI / 2.0, e)
+  if q.abs() > q_pole * (1.0 + 1e-9) || !q.is_finite() { return Err("point is outside the Albers projection domain") }
+  if q.abs() >= q_pole * (1.0 - 1e-12) { return LatLon.try_from(if q > 0.0 { 90.0 } else { -90.0 }, lon) }
+  let mut phi = (q / 2.0).max(-1.0).min(1.0).asin()
+  for _ in 0..<25 {
+    let s = phi.sin()
+    let w = 1.0 - e * e * s * s
+    let dphi = w * w / (2.0 * phi.cos()) * (q / (1.0 - e * e) - s / w + 1.0 / (2.0 * e) * ((1.0 - e * s) / (1.0 + e * s)).ln())
+    phi += dphi
+    if dphi.abs() < 1e-15 { break }
+  }
+  if !phi.is_finite() { return Err("point is outside the Albers projection domain") }
+  LatLon.try_from(deg(phi).max(-90.0).min(90.0), lon)
+}
+
+// ----- registry
+
+fn tm_crs(code: Int, name: String, el: Ellipsoid, lat0: F64, lon0: F64, k0: F64, fe: F64, fn_: F64) -> Crs {
+  Crs { code: code, name: name, ellipsoid: el, projection: TransverseMercator(TmParams { lat0: lat0, lon0: lon0, k0: k0, false_easting: fe, false_northing: fn_ }) }
+}
+
+fn conic(lat1: F64, lat2: F64, lat0: F64, lon0: F64, fe: F64, fn_: F64) -> ConicParams {
+  ConicParams { lat1: lat1, lat2: lat2, lat0: lat0, lon0: lon0, false_easting: fe, false_northing: fn_ }
+}
+
+fn roman(n: Int) -> String {
+  ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX"][n - 1]
+}
+
+// JGD2011 Japan Plane Rectangular CS origins (latitude, longitude) for zones I..XIX.
+fn japan_origin(zone: Int) -> (F64, F64) {
+  [
+    (33.0, 129.5), (33.0, 131.0), (36.0, 132.0 + 1.0 / 6.0), (33.0, 133.5), (36.0, 134.0 + 1.0 / 3.0),
+    (36.0, 136.0), (36.0, 137.0 + 1.0 / 6.0), (36.0, 138.5), (36.0, 139.0 + 5.0 / 6.0), (40.0, 140.0 + 5.0 / 6.0),
+    (44.0, 140.25), (44.0, 142.25), (44.0, 144.25), (26.0, 142.0), (26.0, 127.5),
+    (26.0, 124.0), (26.0, 131.0), (20.0, 136.0), (26.0, 154.0),
+  ][zone - 1]
+}
+
+// UTM zone 1..60 on WGS 84, north or south hemisphere (EPSG:326zz / 327zz).
+pub fn utm(zone: Int, north: Bool) -> Result[Crs, String] {
+  if zone < 1 || zone > 60 { return Err("UTM zone must be in 1..=60") }
+  let code = (if north { 32600 } else { 32700 }) + zone
+  let name = "WGS 84 / UTM zone " + zone.to_string() + (if north { "N" } else { "S" })
+  Ok(tm_crs(code, name, wgs84(), 0.0, (zone * 6 - 183).to_f64(), 0.9996, 500000.0, if north { 0.0 } else { 10000000.0 }))
+}
+
+// Standard UTM zone of a position, including the Norway and Svalbard exceptions.
+pub fn utm_zone(pos: LatLon) -> Int {
+  let lon = if pos.lon >= 180.0 { -180.0 } else { pos.lon }
+  let mut zone = ((lon + 180.0) / 6.0).floor().to_int().unwrap_or(0) + 1
+  if pos.lat >= 56.0 && pos.lat < 64.0 && lon >= 3.0 && lon < 12.0 { zone = 32 }
+  if pos.lat >= 72.0 && pos.lat < 84.0 {
+    if lon >= 0.0 && lon < 9.0 { zone = 31 }
+    else if lon >= 9.0 && lon < 21.0 { zone = 33 }
+    else if lon >= 21.0 && lon < 33.0 { zone = 35 }
+    else if lon >= 33.0 && lon < 42.0 { zone = 37 }
+  }
+  zone
+}
+
+pub fn utm_for(pos: LatLon) -> Result[Crs, String] { utm(utm_zone(pos), pos.lat >= 0.0) }
+
+// Supported EPSG codes: 4326 (WGS 84), 3857 (Web Mercator), 3395 (World
+// Mercator), 32601–32660 / 32701–32760 (UTM), 6669–6687 (JGD2011 Japan
+// Plane Rectangular CS I–XIX), 2154 (RGF93 / Lambert-93), 3112 (GDA94 /
+// Geoscience Australia Lambert), 5070 (NAD83 / Conus Albers) and 3005
+// (NAD83 / BC Albers).
+pub fn epsg(code: Int) -> Result[Crs, String] {
+  if code == 4326 { return Ok(Crs { code: 4326, name: "WGS 84", ellipsoid: wgs84(), projection: Geographic }) }
+  if code == 3857 { return Ok(Crs { code: 3857, name: "WGS 84 / Pseudo-Mercator", ellipsoid: wgs84(), projection: WebMercator }) }
+  if code == 3395 { return Ok(Crs { code: 3395, name: "WGS 84 / World Mercator", ellipsoid: wgs84(), projection: Mercator }) }
+  if code >= 32601 && code <= 32660 { return utm(code - 32600, true) }
+  if code >= 32701 && code <= 32760 { return utm(code - 32700, false) }
+  if code >= 6669 && code <= 6687 {
+    let zone = code - 6668
+    let (lat0, lon0) = japan_origin(zone)
+    return Ok(tm_crs(code, "JGD2011 / Japan Plane Rectangular CS " + roman(zone), grs80(), lat0, lon0, 0.9999, 0.0, 0.0))
+  }
+  if code == 2154 {
+    return Ok(Crs { code: 2154, name: "RGF93 v1 / Lambert-93", ellipsoid: grs80(), projection: LambertConformalConic(conic(49.0, 44.0, 46.5, 3.0, 700000.0, 6600000.0)) })
+  }
+  if code == 3112 {
+    return Ok(Crs { code: 3112, name: "GDA94 / Geoscience Australia Lambert", ellipsoid: grs80(), projection: LambertConformalConic(conic(-18.0, -36.0, 0.0, 134.0, 0.0, 0.0)) })
+  }
+  if code == 5070 {
+    return Ok(Crs { code: 5070, name: "NAD83 / Conus Albers", ellipsoid: grs80(), projection: AlbersEqualArea(conic(29.5, 45.5, 23.0, -96.0, 0.0, 0.0)) })
+  }
+  if code == 3005 {
+    return Ok(Crs { code: 3005, name: "NAD83 / BC Albers", ellipsoid: grs80(), projection: AlbersEqualArea(conic(50.0, 58.5, 45.0, -126.0, 1000000.0, 0.0)) })
+  }
+  Err("unsupported EPSG code: " + code.to_string())
+}
+
+// Parse "EPSG:3857" (case-insensitive) into a CRS.
+pub fn crs(id: String) -> Result[Crs, String] {
+  let upper = id.trim().to_upper()
+  let code = upper.strip_prefix("EPSG:").ok_or("expected EPSG:<code>")?
+  epsg(code.to_int().ok_or("invalid EPSG code: " + id)?)
+}
+
+pub fn transverse_mercator(el: Ellipsoid, p: TmParams) -> Crs { Crs { code: 0, name: "Transverse Mercator", ellipsoid: el, projection: TransverseMercator(p) } }
+pub fn lambert_conformal_conic(el: Ellipsoid, p: ConicParams) -> Crs { Crs { code: 0, name: "Lambert Conformal Conic", ellipsoid: el, projection: LambertConformalConic(p) } }
+pub fn albers_equal_area(el: Ellipsoid, p: ConicParams) -> Crs { Crs { code: 0, name: "Albers Equal Area", ellipsoid: el, projection: AlbersEqualArea(p) } }
+
+// Geodetic position to projected coordinates.
+pub fn project(c: Crs, pos: LatLon) -> Result[Projected, String] {
+  match c.projection {
+    Geographic => Ok(Projected { easting: pos.lon, northing: pos.lat }),
+    WebMercator => merc_forward(c.ellipsoid, true, pos.lat, pos.lon),
+    Mercator => merc_forward(c.ellipsoid, false, pos.lat, pos.lon),
+    TransverseMercator(p) => tm_forward(c.ellipsoid, p, pos.lat, pos.lon),
+    LambertConformalConic(p) => lcc_forward(c.ellipsoid, p, pos.lat, pos.lon),
+    AlbersEqualArea(p) => albers_forward(c.ellipsoid, p, pos.lat, pos.lon),
+  }
+}
+
+// Projected coordinates back to a geodetic position.
+pub fn unproject(c: Crs, xy: Projected) -> Result[LatLon, String] {
+  if !xy.easting.is_finite() || !xy.northing.is_finite() { return Err("projected coordinates must be finite") }
+  match c.projection {
+    Geographic => LatLon.try_from(xy.northing, xy.easting),
+    WebMercator => merc_inverse(c.ellipsoid, true, xy.easting, xy.northing),
+    Mercator => merc_inverse(c.ellipsoid, false, xy.easting, xy.northing),
+    TransverseMercator(p) => tm_inverse(c.ellipsoid, p, xy.easting, xy.northing),
+    LambertConformalConic(p) => lcc_inverse(c.ellipsoid, p, xy.easting, xy.northing),
+    AlbersEqualArea(p) => albers_inverse(c.ellipsoid, p, xy.easting, xy.northing),
+  }
+}
+
+// Reproject between two CRSs through geodetic coordinates (no datum shift).
+pub fn transform(from: Crs, to: Crs, xy: Projected) -> Result[Projected, String] {
+  project(to, unproject(from, xy)?)
 }

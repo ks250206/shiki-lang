@@ -1,6 +1,7 @@
 //! Source packages. All dependency metadata is validated before linking.
 //! Only source files reached through imports are passed to the interpreter.
 mod bundle;
+mod git;
 mod graph;
 mod mirror;
 use super::Project;
@@ -32,6 +33,16 @@ pub struct Error {
     pub message: String,
 }
 type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Default, Debug)]
+pub struct AddGit {
+    pub url: String,
+    pub tag: Option<String>,
+    pub rev: Option<String>,
+    pub branch: Option<String>,
+    pub version: Option<String>,
+    pub subdir: Option<String>,
+}
 
 fn error(path: &Path, reason: impl std::fmt::Display) -> Error {
     Error {
@@ -71,6 +82,20 @@ fn create_file(path: &Path, content: &str) -> Result<()> {
     if let Err(e) = file.write_all(content.as_bytes()) {
         let _ = fs::remove_file(path);
         return Err(error(path, e));
+    }
+    Ok(())
+}
+
+fn write_manifest_atomic(root: &Path, file: &Path, content: &str) -> Result<()> {
+    if file.is_symlink() {
+        return Err(error(file, "cannot replace a symlinked manifest"));
+    }
+    let tmp = root.join(format!(".shiki-{}.tmp", std::process::id()));
+    let permissions = file.metadata().map_err(|e| error(file, e))?.permissions();
+    create_file(&tmp, content)?;
+    if let Err(e) = fs::set_permissions(&tmp, permissions).and_then(|()| fs::rename(&tmp, file)) {
+        let _ = fs::remove_file(tmp);
+        return Err(error(file, e));
     }
     Ok(())
 }
@@ -132,6 +157,7 @@ fn read_manifest(root: &Path) -> Result<DocumentMut> {
 enum Dependency {
     Path(PathBuf),
     Registry(String, VersionReq),
+    Git(git::GitSpec),
 }
 
 fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Dependency>> {
@@ -174,7 +200,55 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
             }
             let table = item.as_table_like();
             let get = |name: &str| table.and_then(|t| t.get(name)).and_then(Item::as_str);
-            let dep = if let Some(path) =
+            let dep = if let Some(git_raw) = get("git") {
+                let t = table.unwrap();
+                let url = git::normalize_url(git_raw, file)?;
+                let subdir = match get("subdir") {
+                    Some(s) => Some(git::normalize_subdir(s, file)?),
+                    None => None,
+                };
+                let tag = get("tag");
+                let rev = get("rev");
+                let branch = get("branch");
+                let version = get("version");
+                let selector_count = usize::from(tag.is_some())
+                    + usize::from(rev.is_some())
+                    + usize::from(branch.is_some())
+                    + usize::from(version.is_some());
+                if selector_count > 1 {
+                    return Err(error(
+                        file,
+                        format!(
+                            "dependency '{alias}': specify at most one of tag, rev, branch, or version"
+                        ),
+                    ));
+                }
+                let expected_len = 1 + usize::from(subdir.is_some()) + selector_count;
+                if t.len() != expected_len {
+                    return Err(error(
+                        file,
+                        format!("invalid git dependency '{alias}': unexpected or non-string field"),
+                    ));
+                }
+                let selector = if let Some(tag) = tag {
+                    git::validate_ref_name(tag, "tag", file)?;
+                    git::GitSelector::Tag(tag.to_owned())
+                } else if let Some(rev) = rev {
+                    git::GitSelector::Rev(git::validate_rev(rev, file)?)
+                } else if let Some(branch) = branch {
+                    git::validate_ref_name(branch, "branch", file)?;
+                    git::GitSelector::Branch(branch.to_owned())
+                } else if let Some(req) = version {
+                    git::GitSelector::Version(VersionReq::parse(req).map_err(|e| error(file, e))?)
+                } else {
+                    git::GitSelector::DefaultHead
+                };
+                Dependency::Git(git::GitSpec {
+                    url,
+                    selector,
+                    subdir,
+                })
+            } else if let Some(path) =
                 get("path").filter(|s| !s.is_empty() && table.is_some_and(|t| t.len() == 1))
             {
                 Dependency::Path(PathBuf::from(path))
@@ -192,7 +266,7 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
             } else {
                 return Err(error(
                     file,
-                    format!("dependency '{alias}' needs a path or version"),
+                    format!("dependency '{alias}' needs a path, version, or git"),
                 ));
             };
             deps.insert(alias.to_owned(), dep);
@@ -212,6 +286,135 @@ pub fn publish(dir: Option<&Path>, options: &Options) -> Result<()> {
     bundle::publish(&root(dir)?, options.registry()?)
 }
 
+fn print_effect_summary(
+    effects: &shiki_syntax::Effects,
+    permissions: &[String],
+    transitive_effects: &[(String, String, shiki_syntax::Effects)],
+    transitive_permissions: &[(String, String, Vec<String>)],
+) {
+    if effects.is_empty() {
+        println!("  effects: none (pure)");
+    } else {
+        let list = effects.iter().cloned().collect::<Vec<_>>().join(", ");
+        println!("  effects: {list}");
+    }
+    if permissions.is_empty() {
+        println!("  permissions: none");
+    } else {
+        println!("  permissions: {}", permissions.join(", "));
+    }
+    for (name, ver, effs) in transitive_effects {
+        let list = effs.iter().cloned().collect::<Vec<_>>().join(", ");
+        println!(
+            "  transitive effects ({} {}): {list}",
+            git::sanitize_terminal(name),
+            git::sanitize_terminal(ver)
+        );
+    }
+    for (name, ver, perms) in transitive_permissions {
+        println!(
+            "  transitive permissions ({} {}): {}",
+            git::sanitize_terminal(name),
+            git::sanitize_terminal(ver),
+            perms.join(", ")
+        );
+    }
+}
+
+pub fn add_git(alias: &str, spec: &AddGit, options: &Options) -> Result<()> {
+    let root = locate()?;
+    let file = root.join(MANIFEST);
+    let mut doc = read_manifest(&root)?;
+    if !valid_alias(alias) {
+        return Err(error(&file, "invalid import alias"));
+    }
+    let url = git::normalize_url(&spec.url, &file)?;
+    let subdir = match &spec.subdir {
+        Some(s) => Some(git::normalize_subdir(s, &file)?),
+        None => None,
+    };
+    let selector_count = usize::from(spec.tag.is_some())
+        + usize::from(spec.rev.is_some())
+        + usize::from(spec.branch.is_some())
+        + usize::from(spec.version.is_some());
+    if selector_count > 1 {
+        return Err(error(
+            &file,
+            "specify at most one of --tag, --rev, --branch, or --version",
+        ));
+    }
+    let normalized_rev = match &spec.rev {
+        Some(r) => Some(git::validate_rev(r, &file)?),
+        None => None,
+    };
+    if let Some(tag) = &spec.tag {
+        git::validate_ref_name(tag, "tag", &file)?;
+    }
+    if let Some(branch) = &spec.branch {
+        git::validate_ref_name(branch, "branch", &file)?;
+    }
+    if let Some(req) = &spec.version {
+        VersionReq::parse(req).map_err(|e| error(&file, e))?;
+    }
+
+    let deps = doc
+        .entry("dependencies")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| error(&file, "expected [dependencies] table"))?;
+    if deps.contains_key(alias) {
+        return Err(error(&file, "dependency already exists"));
+    }
+
+    let mut dep = InlineTable::new();
+    dep.insert("git", url.as_str().into());
+    if let Some(tag) = &spec.tag {
+        dep.insert("tag", tag.as_str().into());
+    }
+    if let Some(rev) = &normalized_rev {
+        dep.insert("rev", rev.as_str().into());
+    }
+    if let Some(branch) = &spec.branch {
+        dep.insert("branch", branch.as_str().into());
+    }
+    if let Some(ver) = &spec.version {
+        dep.insert("version", ver.as_str().into());
+    }
+    if let Some(sub) = &subdir {
+        dep.insert("subdir", sub.as_str().into());
+    }
+    deps.insert(alias, value(dep));
+
+    let outcome = graph::prepare_add_git(&root, &doc, alias, options)?;
+    write_manifest_atomic(&root, &file, &doc.to_string())?;
+    let locked = outcome.commit_lock(&root)?;
+
+    let short_rev = &outcome.commit[..12.min(outcome.commit.len())];
+    let short_sha = &outcome.sha256[..12.min(outcome.sha256.len())];
+    let mut details = format!("git {} @ {short_rev}", git::sanitize_terminal(&outcome.url));
+    if let Some(tag) = &outcome.tag {
+        details.push_str(&format!(" (tag {})", git::sanitize_terminal(tag)));
+    }
+    if let Some(sub) = &outcome.subdir {
+        details.push_str(&format!(", subdir {}", git::sanitize_terminal(sub)));
+    }
+    println!(
+        "Added {alias} ({} {}, {details}, sha256 {short_sha})",
+        git::sanitize_terminal(&outcome.name),
+        git::sanitize_terminal(&outcome.version)
+    );
+    print_effect_summary(
+        &outcome.effects,
+        &outcome.permissions,
+        &outcome.transitive_effects,
+        &outcome.transitive_permissions,
+    );
+    if !locked {
+        eprintln!("note: run shiki lock --registry DIR to update shiki.lock");
+    }
+    Ok(())
+}
+
 pub fn edit(alias: &str, add: Option<&Path>, version: Option<&str>) -> Result<()> {
     let root = locate()?;
     let file = root.join(MANIFEST);
@@ -227,31 +430,42 @@ pub fn edit(alias: &str, add: Option<&Path>, version: Option<&str>) -> Result<()
     if (add.is_some() || version.is_some()) && deps.contains_key(alias) {
         return Err(error(&file, "dependency already exists"));
     }
+    let mut added_local: Option<(PathBuf, String)> = None;
     if let Some(req) = version {
         deps.insert(alias, value(req));
     } else if let Some(dir) = add {
         let dir = dir.canonicalize().map_err(|e| error(dir, e))?;
-        let relative = pathdiff::diff_paths(&dir, &root).unwrap_or(dir);
+        let relative = pathdiff::diff_paths(&dir, &root).unwrap_or_else(|| dir.clone());
         let mut dep = InlineTable::new();
         let path = relative
             .to_str()
             .ok_or_else(|| error(&file, "expected UTF-8 dependency path"))?;
-        dep.insert("path", if path.is_empty() { "." } else { path }.into());
+        let shown = if path.is_empty() { "." } else { path };
+        dep.insert("path", shown.into());
         deps.insert(alias, value(dep));
+        added_local = Some((dir, shown.to_owned()));
     } else if deps.remove(alias).is_none() {
         return Err(error(&file, "unknown dependency"));
     }
     // Validate first, then atomically replace the manifest without reformatting unrelated entries.
     graph::validate_edit(&root, &doc)?;
-    if file.is_symlink() {
-        return Err(error(&file, "cannot replace a symlinked manifest"));
-    }
-    let tmp = root.join(format!(".shiki-{}.tmp", std::process::id()));
-    let permissions = file.metadata().map_err(|e| error(&file, e))?.permissions();
-    create_file(&tmp, &doc.to_string())?;
-    if let Err(e) = fs::set_permissions(&tmp, permissions).and_then(|()| fs::rename(&tmp, &file)) {
-        let _ = fs::remove_file(tmp);
-        return Err(error(&file, e));
+    write_manifest_atomic(&root, &file, &doc.to_string())?;
+
+    if let Some((dir, shown)) = added_local
+        && let Ok(dep_doc) = read_manifest(&dir)
+        && let Ok(bundle) = bundle::Bundle::local(&dir, dep_doc.to_string())
+        && let Ok(effects) = bundle.effects(&dir.join(MANIFEST))
+    {
+        let name = dep_doc["package"]["name"].as_str().unwrap_or(alias);
+        let ver = dep_doc["package"]["version"].as_str().unwrap_or("0.0.0");
+        let permissions = git::declared_permissions(&dep_doc);
+        println!(
+            "Added {alias} ({} {}, path {})",
+            git::sanitize_terminal(name),
+            git::sanitize_terminal(ver),
+            git::sanitize_terminal(&shown)
+        );
+        print_effect_summary(&effects, &permissions, &[], &[]);
     }
     Ok(())
 }

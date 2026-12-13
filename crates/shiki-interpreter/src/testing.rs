@@ -436,8 +436,8 @@ fn walk<'e>(e: &'e Expr, ghost: &dyn Fn(&Expr) -> bool, visit: &mut dyn FnMut(&'
         | Field(x, _)
         | Try(x)
         | Return(Some(x))
-        | Break(Some(x)) => go(x),
-        Quantifier(..) | Break(None) | Continue | Lit(_) | Var(_) | Return(None) => {}
+        | Break(_, Some(x)) => go(x),
+        Quantifier(..) | Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
     }
 }
 

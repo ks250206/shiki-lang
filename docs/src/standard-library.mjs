@@ -15,13 +15,13 @@ const DOCS_CONTENT_ROOT = [
 
 export const CATEGORIES = [
   { id: 'core', title: 'コア・文字列・コレクション', description: 'バイト列、テキスト処理、正規表現、高精度数値、データ構造・グラフ・状態機械' },
-  { id: 'formats', title: 'データ形式・シリアライズ', description: 'JSON/serde、CSV、XML、INI、Markdown、アーカイブ、CBOR、スキーマ検証' },
+  { id: 'formats', title: 'データ形式・シリアライズ', description: 'JSON/serde、CSV、XML、INI、Markdown、アーカイブ、CBOR、MessagePack、Protocol Buffers、スキーマ検証' },
   { id: 'web', title: 'Web・HTTP・ネットワーク', description: 'HTTP ルーティング、URL・HTML・テンプレート、Cookie、IP/CIDR、MIME、キャッシュ、メール' },
   { id: 'system', title: 'システム・並行・開発支援', description: 'CLI、ファイル・パス、日時・cron、ログ、リトライ、SQLite、並行プリミティブ、テスト・診断' },
   { id: 'crypto', title: '暗号・ハッシュ・認証・ID', description: '暗号プリミティブ、ハッシュ関数、JWT、OTP、再現可能な乱数、UUID・ULID・NanoID' },
   { id: 'math', title: '数値計算・線形代数・統計', description: '特殊関数、数値積分・ODE、最適化・補間、行列分解、疎行列、統計検定、不確かさ伝播' },
-  { id: 'data_ml', title: 'データ科学・機械学習・AI', description: 'DataFrame、多次元配列、古典 ML、ガウス過程、ニューラルネット、ベクトル検索・RAG、プロンプト' },
-  { id: 'science', title: '科学計算・信号・画像・可視化', description: '物理定数、PDE、信号処理・DSP、音声 WAV、画像、グラフ描画・色空間、分光・XPS・結晶・地理' },
+  { id: 'data_ml', title: 'データ科学・機械学習・AI', description: 'DataFrame、Parquet、多次元配列、古典 ML、ガウス過程、ニューラルネット、ベクトル検索・RAG、プロンプト' },
+  { id: 'science', title: '科学計算・信号・画像・可視化', description: '物理定数・単位、PDE、信号処理・DSP、音声 WAV、画像・TIFF、NetCDF・Zarr、グラフ描画・色空間、分光・XPS・結晶・地理・地図投影' },
 ]
 
 const MODULE_CATEGORY = {
@@ -30,7 +30,8 @@ const MODULE_CATEGORY = {
   fsm: 'core', graph: 'core', order: 'core', regex: 'core', semver: 'core', text: 'core',
   // formats
   archive: 'formats', binary: 'formats', csv: 'formats', ini: 'formats',
-  markdown: 'formats', schema: 'formats', serde: 'formats', xml: 'formats',
+  markdown: 'formats', msgpack: 'formats', protobuf: 'formats', schema: 'formats',
+  serde: 'formats', xml: 'formats',
   // web
   cache: 'web', email: 'web', html: 'web', http: 'web', ip: 'web',
   mime: 'web', net: 'web', session: 'web', template: 'web', url: 'web', web: 'web',
@@ -48,12 +49,12 @@ const MODULE_CATEGORY = {
   // data_ml
   ai: 'data_ml', columnar: 'data_ml', data: 'data_ml', gp: 'data_ml',
   learn: 'data_ml', ml: 'data_ml', nn: 'data_ml', numpy: 'data_ml',
-  prompt: 'data_ml', safetensors: 'data_ml', vector: 'data_ml',
+  parquet: 'data_ml', prompt: 'data_ml', safetensors: 'data_ml', ui: 'data_ml', vector: 'data_ml',
   // science
   audio: 'science', color: 'science', constants: 'science', crystal: 'science',
   dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
-  image: 'science', pde: 'science', plot: 'science', signal: 'science',
-  spectroscopy: 'science', xps: 'science',
+  image: 'science', netcdf: 'science', pde: 'science', plot: 'science', signal: 'science',
+  spectroscopy: 'science', tiff: 'science', units: 'science', xps: 'science', zarr: 'science',
 }
 
 const descriptions = {
@@ -66,7 +67,7 @@ const descriptions = {
   bytes: ['standard', 'UTF-8・16 進数・Base64 とバイト列の変換、Latin-1・Windows-1252・Shift_JIS の復号。各バイトは 0〜255 の Int です。'],
   cli: ['cli-tools', '構造体と列挙型から cli.parse がコマンドの引数とヘルプを生成します。行単位の標準入力、端末の色・進捗表示、終了コードにも対応します。'],
   constants: ['science', '単位を持つボルツマン定数、ファラデー定数、気体定数、電気素量、アボガドロ定数など。'],
-  columnar: ['data-science', 'Arrow と Parquet の読み書き。CLI で Python と PyArrow を起動する許可が必要です。'],
+  columnar: ['data-science', 'Arrow と Parquet の読み書き。from_parquet・to_parquet は std.parquet で処理し、read・write は CLI で Python と PyArrow を起動する許可が必要です。'],
   crypto: ['crypto', 'HMAC、HKDF、AES-256-GCM、Ed25519、パスワードのハッシュと照合。CLI のインタプリタで使います。'],
   eventstore: ['eventstore', 'SQLite に版付きのイベントとスナップショットを保存し、射影を構築します。キーごとの文書も扱えます。'],
   data: ['data-science', 'CSV の列推定、欠損値を含む列と表の作成、選択、結合、グループ集計と JSON 変換。'],
@@ -80,11 +81,11 @@ const descriptions = {
   ml: ['classification', '訓練と評価の分割、標準化、回帰と多クラス分類、元の単位の係数、評価指標とモデル保存。'],
   learn: ['classification', 'k-means++ と DBSCAN のクラスタリング、主成分分析、決定木・ランダムフォレスト・勾配ブースティングの回帰と分類、k 近傍法、混同行列・適合率・再現率・F1・ROC AUC。乱数は std.random の Rng で、全環境でビット単位に一致します。'],
   nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD・Adam・AdamW、畳み込みモデルの分類と平均二乗誤差による回帰の学習。uniform はシードから再現できる擬似乱数です。'],
-  numeric: ['numerics', 'スプライン補間、シンプソン積分と無限区間にも使える適応型 Gauss–Kronrod 積分（quad）、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲と固定パラメーターを指定できる非線形最小二乗（curve_fit）と CSR 形式の疎行列積。'],
+  numeric: ['numerics', 'スプライン補間、シンプソン積分と無限区間にも使える適応型 Gauss–Kronrod 積分（quad）、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲・共分散・相関行列付きの非線形最小二乗（curve_fit / curve_fit_bounded）と CSR 形式の疎行列積。'],
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
-  stats: ['numerics', '平均・分散・分位点、t 検定、Pearson・Spearman 相関、誤差付きの単回帰と t 分布・正規分布。p 値は両側です。'],
-  sparse: ['pde', 'CSR・COO、帯行列、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
-  pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式。'],
+  stats: ['numerics', '平均・分散・分位点、連続・離散確率分布の共通トレイト、t 検定・カイ二乗検定・分散分析・ノンパラメトリック検定・KS 検定、多重比較補正、KDE、ブートストラップ信頼区間、MCMC（Metropolis–Hastings・HMC）、相関と単回帰。'],
+  sparse: ['pde', 'CSR・COO、帯行列、RCM・最小次数による並び替えと疎直接 Cholesky・LU 分解、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
+  pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式の反復・疎直接解法。'],
   plot: ['plot', '対数軸、誤差棒、帯、等高線、複数パネル。物理寸法と組版を指定した図を SVG、PDF、EPS、PNG、TIFF に出力できます。'],
   process: ['async', '許可されたコマンドを実行し、終了コードが 0 のとき標準出力を返します。spawns と従来の processes に対応します。'],
   random: ['crypto', 'シードを固定して再現できる一様分布、正規分布、ベルヌーイ分布、指数分布、ポアソン分布、重み付き抽出、非復元抽出とシャッフル。状態を受け渡す生成器 Rng も使えます。暗号用の乱数には使えません。'],
@@ -109,11 +110,11 @@ const descriptions = {
   sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],
   sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
   uncertain: ['numerics', 'GUM 準拠の標準不確かさと誤差伝播（独立・相関・自動微分・モンテカルロ）。'],
-  optimize: ['numerics', '求根（二分法・Brent・Newton）、準ニュートン法 BFGS、Nelder–Mead、差分進化と単体法。'],
+  optimize: ['numerics', '求根（二分法・Brent・Newton）、準ニュートン法 BFGS・範囲制約付き L-BFGS-B、等式・不等式制約付き最適化（拡張ラグランジュ法）、Nelder–Mead、差分進化と単体法。'],
   geometry: ['science', '2D/3D ベクトル、クォータニオン回転、境界ボックス、凸包、多角形判定と 3D 空間格子。'],
   audio: ['audio', 'WAV（PCM 8/16/24/32 ビット、IEEE 32 ビット浮動小数点、WAVE_FORMAT_EXTENSIBLE）の読み書きと、不変条件つきの音声サンプル列 Audio。std.dsp と組み合わせます。'],
   dsp: ['timeseries', 'Butterworth IIR・ゼロ位相フィルタ、畳み込み、窓関数、Welch PSD、STFT とリサンプリング。'],
-  linalg: ['linear', '密行列の LU・Cholesky・QR・Jacobi 固有値分解、前進・後退代入と分解済み Cholesky 因子による求解、行列式、逆行列と最小二乗法。'],
+  linalg: ['linear', '密行列の LU・Cholesky・QR・対称 Jacobi 固有値・一般非対称固有値（eig/eigvals）・SVD・擬似逆行列（pinv）・数値ランク・条件数、前進・後退代入と分解済み Cholesky 因子による求解、行列式、逆行列と最小二乗法。'],
   gp: ['gaussian-process', 'RBF・Matern カーネルのガウス過程回帰、対数周辺尤度によるハイパーパラメーター調整、EI・PI・UCB 獲得関数とラテン超方格から始める範囲付きベイズ最適化。'],
   spectroscopy: ['eis', 'ピーク形状（Gaussian/Lorentzian/擬 Voigt/GL 積/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
   xps: ['xps', 'XPS スペクトルの VAMAS・CSV 読み込み、Shirley・Tougaard 背景、ダブレットの当てはめ、相対感度係数による定量と図。'],
@@ -135,7 +136,14 @@ const descriptions = {
   interp: ['numerics', '単調 PCHIP・Akima 補間、2 次元格子（双線形・双三次）、Chebyshev 近似と薄板スプライン RBF 補間。'],
   polynomial: ['numerics', '多項式の四則・除算・微積分、最小二乗当てはめ、実根（Brent）および複素全根（Durand–Kerner）探索。'],
   color: ['plot', 'sRGB・HEX・HSL・OKLab 相互変換、WCAG コントラスト比、知覚均等混色と科学向けカラーマップ（Viridis/Plasma/Inferno/Cividis/Coolwarm）。'],
-  geo: ['science', '緯度経度（WGS84 球面）の Haversine 距離・方位角・目的地計算、Geohash 符号化・復号と GeoJSON 変換。'],
+  geo: ['scientific-formats', '緯度経度（WGS84 球面）の Haversine 距離・方位角・目的地計算、Geohash 符号化・復号と GeoJSON 変換。WGS 84・GRS80 楕円体の EPSG 地図投影（UTM、Web メルカトル、横メルカトル、ランベルト正角円錐、アルベルス正積円錐、平面直角座標系）の順変換・逆変換。'],
+  tiff: ['scientific-formats', '多ページ TIFF（II/MM、ストリップとタイル、非圧縮・Deflate・PackBits・LZW、8〜64 ビットの整数と浮動小数点、グレースケール・RGB・RGBA）の読み込みと書き出し、z スタックの集約。'],
+  parquet: ['scientific-formats', 'Python なしの Parquet 読み書き。SNAPPY・GZIP、辞書符号化、v1/v2 データページ、欠損値を std.data の DataFrame と相互変換します。'],
+  netcdf: ['scientific-formats', 'NetCDF classic と 64 ビットオフセット形式の次元・属性・変数の読み書き、無制限次元、_FillValue と scale_factor、units 属性から Quantity への変換。'],
+  zarr: ['scientific-formats', 'Zarr v2・v3 のチャンク配列をメモリ上のストアやディレクトリで読み書きします。zlib・gzip、両バイト順、fill_value と属性の単位に対応します。'],
+  msgpack: ['scientific-formats', 'MessagePack の全型（拡張型とタイムスタンプを含む）の符号化・復号。深さと長さの上限を検査し、std.serde.Value と相互変換します。'],
+  protobuf: ['scientific-formats', 'Protocol Buffers のワイヤー形式（varint、zigzag、fixed、packed、入れ子）と .proto 定義（proto2/proto3、enum、oneof、map）による型付きの符号化・復号。'],
+  units: ['scientific-formats', 'ファイルの単位文字列（UDUNITS・CF）を SI の倍率と次元に解析し、次元を確かめて静的な単位を持つ Quantity に変換します。'],
   schema: ['formats', 'std.serde.Value に対する純粋な JSON Schema バリデーターと構造化エラー経路報告。'],
   ip: ['http-server', 'IPv4/IPv6 アドレスと CIDR サブネットのパース、RFC 5952 圧縮表記、アドレス種別判定と包含検査。'],
   otp: ['crypto', 'RFC 4648 Base32、RFC 4226 HOTP・RFC 6238 TOTP（SHA-1/SHA-256）の定数時間検証と otpauth URI 変換。'],
@@ -146,6 +154,7 @@ const descriptions = {
   expr: ['numerics', '安全な数式パーサー、変数評価、記号微分、代数簡約と括弧最小化フォーマット。'],
   fsm: ['typestate', '決定性有限状態機械の遷移検証、実行トレース、到達可能性・デッドロック解析と Mermaid 出力。'],
   diag: ['development', 'ソーススパン追跡、行・列番号計算とキャレット下線付きのコンパイラ風診断メッセージ整形。'],
+  ui: ['notebook', 'Notebook のスライダー・選択・テキスト・数値・チェックボックスのウィジェット（shiki run では既定値）と、表・DataFrame・SVG・PNG・Markdown のリッチ出力。'],
   sys: ['system', 'ポリシーで許可したプラットフォーム・ホスト名・PID・作業ディレクトリなどの取得、defer で片付く一時ファイルと一時ディレクトリ、SIGINT・SIGTERM の待機とシェル慣習の終了コード。'],
   vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
 }

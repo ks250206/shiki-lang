@@ -432,6 +432,7 @@ impl Server {
                 "invariant",
                 "newtype",
                 "where",
+                "const",
                 "true",
                 "false",
             ] {

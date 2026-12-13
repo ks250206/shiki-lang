@@ -756,7 +756,7 @@ fn describe(checked: &Checked<'_>, e: &Expr) -> String {
         Closure(_) => "a closure outside range.map(...).collect()".into(),
         Match(..) => "match".into(),
         Try(_) => "the ? operator".into(),
-        Return(_) | Break(_) | Continue => "early exit (return, break, continue)".into(),
+        Return(_) | Break(..) | Continue(_) => "early exit (return, break, continue)".into(),
         Field(..) => "field access".into(),
         Struct(..) | Validated(..) | Update(..) => "a struct value".into(),
         Unary(op, _) => format!("the operator '{op}'"),

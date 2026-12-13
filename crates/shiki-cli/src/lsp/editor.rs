@@ -118,7 +118,47 @@ pub(super) fn hints(text: &str, checked: &Checked<'_>, requested: &Value) -> Opt
     let end = offset(text, &requested["end"])?;
     let tokens = tokens(text)?;
     let mut hints = vec![];
+    let mut hint = |name: Token| {
+        if let Some(ty) = checked.type_at(name.span) {
+            hints.push(
+                json!({"kind":1,"position":position(text,name.span.end),"label":format!(": {ty}")}),
+            );
+        }
+    };
     for (i, token) in tokens.iter().enumerate() {
+        // `fn(x, y) { ... }`: the types inferred for unannotated closure
+        // parameters (ADR 0099).
+        if token.text(text) == "fn" && tokens.get(i + 1).is_some_and(|t| t.text(text) == "(") {
+            let mut index = i + 2;
+            while let Some(name) = tokens.get(index) {
+                let next = tokens.get(index + 1).map_or("", |t| t.text(text));
+                if name.kind != Kind::Ident || !matches!(next, "," | ")" | ":") {
+                    break;
+                }
+                if next != ":" && (start..end).contains(&name.span.end) {
+                    hint(*name);
+                }
+                // Skip an annotation up to the next top-level separator.
+                let mut depth = 0usize;
+                index += 1;
+                while let Some(t) = tokens.get(index) {
+                    match t.text(text) {
+                        // `fn(f: fn() -> Unit effects { A, B }, x)`
+                        "(" | "[" | "{" => depth += 1,
+                        ")" if depth == 0 => break,
+                        ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                        "," if depth == 0 => break,
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                if tokens.get(index).is_none_or(|t| t.text(text) != ",") {
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
         if token.text(text) != "let" {
             continue;
         }
@@ -133,11 +173,7 @@ pub(super) fn hints(text: &str, checked: &Checked<'_>, requested: &Value) -> Opt
         {
             continue;
         }
-        if let Some(ty) = checked.type_at(name.span) {
-            hints.push(
-                json!({"kind":1,"position":position(text,name.span.end),"label":format!(": {ty}")}),
-            );
-        }
+        hint(name);
     }
     Some(Value::Array(hints))
 }

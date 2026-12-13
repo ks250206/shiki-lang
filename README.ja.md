@@ -110,8 +110,8 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 物理寸法、複数パネル、誤差棒・帯・等高線とヒートマップ、SVG・PDF・EPS・PNG・TIFF 出力 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
 | [画像処理](crates/shiki-cli/tests/backends.rs) | `supported` | RGB と単一チャネルの濃淡画像、データ拡張、NCHW・NHWC、CNN 学習、Safetensors と逐次 ONNX 推論 | PNG往復・JPEG寸法・不正入力を3環境で照合 |
 | [データ形式と日時](crates/shiki-cli/tests/backends.rs) | `supported` | 型付き TOML・YAML、ミリ秒 3 桁にも対応した RFC 3339、IANA 地域の暦日計算と CLDR の 13 言語 | 変換・暦・タイムゾーンを3環境で照合 |
-| [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | RK45、積分、スプライン、最適化、QR と勾配法による回帰、元の単位の係数、評価指標、モデル保存と AdamW | 未学習の点の予測・ラベル・確率の和を検査 |
-| [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | 密行列・動的形状の QR、LU・コレスキー・固有値・SVD、帯行列・疎行列の反復解法、偏微分方程式の離散化と時間発展 | 残差・ランク不足・形状エラーを検査 |
+| [科学計算モジュール](crates/shiki-interpreter/tests/stdlib.rs) | `supported` | RK45、積分、スプライン、制約なし・制約付き最適化（L-BFGS-B・拡張ラグランジュ法）、範囲・共分散付き曲線当てはめ、QR と勾配法による回帰、元の単位の係数、評価指標、モデル保存と AdamW | 未学習の点の予測・ラベル・確率の和を検査 |
+| [線形代数](crates/shiki-interpreter/tests/linear.rs) | `supported` | 密行列・動的形状の QR、LU・コレスキー・対称/非対称固有値・SVD・擬似逆行列・ランク・条件数、帯行列・疎行列の反復法と fill-in 削減付き疎直接 Cholesky/LU、偏微分方程式の離散化と時間発展 | 残差・ランク不足・形状エラーを検査 |
 | [信号処理](crates/shiki-interpreter/tests/fft.rs) | `supported` | 単位を保つ長さ 1〜65,536 の FFT と逆変換、実数の片側変換と 4 種類の窓関数 | 直接DFTとの照合と不正な長さの拒否を検査 |
 | [インピーダンス解析](crates/shiki-cli/tests/eis.rs) | `supported` | std.eis の Nyquist・Bode データ、RC 推定、重み付き複素 LM 法による等価回路の推定、残差と標準誤差 | 合成スペクトルと不正入力を検査 |
 | [証明カーネル](crates/shiki-cli/tests/kernel.rs) | `supported` | 自然数の等式・長さ付きベクトルと有限添字・タクティクス・公理追跡・証明項の再検査と消去 | 依存する引数の代入と不正な証明項の拒否を検査 |

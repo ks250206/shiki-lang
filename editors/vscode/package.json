@@ -20,7 +20,9 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onLanguage:shiki"
+    "onLanguage:shiki",
+    "onCommand:shiki.openNotebook",
+    "onCommand:shiki.openNotebookApp"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -56,6 +58,11 @@
           "default": "shiki",
           "scope": "machine",
           "description": "Shiki CLI executable on PATH or an absolute path. Reload the window after changing this setting."
+        },
+        "shiki.notebook.openInBrowser": {
+          "type": "boolean",
+          "default": false,
+          "description": "Open `Shiki: Open Notebook` in the system browser instead of the Simple Browser panel."
         }
       }
     },
@@ -65,6 +72,50 @@
         "editor.insertSpaces": true,
         "editor.tabSize": 2
       }
+    },
+    "commands": [
+      {
+        "command": "shiki.openNotebook",
+        "title": "Open Notebook",
+        "category": "Shiki",
+        "icon": "$(notebook)"
+      },
+      {
+        "command": "shiki.openNotebookApp",
+        "title": "Open Notebook as App",
+        "category": "Shiki"
+      },
+      {
+        "command": "shiki.stopNotebooks",
+        "title": "Stop Notebook Servers",
+        "category": "Shiki"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "shiki.openNotebook",
+          "when": "resourceLangId == shiki",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "shiki.openNotebook",
+          "when": "resourceExtname == .shiki",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "shiki.openNotebook",
+          "when": "editorLangId == shiki"
+        },
+        {
+          "command": "shiki.openNotebookApp",
+          "when": "editorLangId == shiki"
+        }
+      ]
     }
   },
   "scripts": {

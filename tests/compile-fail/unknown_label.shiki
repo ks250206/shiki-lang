@@ -1,0 +1,8 @@
+// SHK-T005
+fn main() {
+  'rows: for i in 0..<3 {
+    for j in 0..<3 {
+      continue 'row
+    }
+  }
+}

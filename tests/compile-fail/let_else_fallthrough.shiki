@@ -1,0 +1,8 @@
+// SHK-T005
+fn first(xs: Array[Int]) -> Int {
+  let Some(x) = xs.first() else {
+    let fallback = 0
+  }
+  x
+}
+fn main() {}

@@ -1,0 +1,4 @@
+// SHK-T003
+fn main() {
+  let twice = fn(x) { x * 2 }
+}

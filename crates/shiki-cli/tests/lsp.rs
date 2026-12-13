@@ -417,6 +417,47 @@ fn inlay_hints_use_inferred_types_and_requested_utf16_range() {
     assert_eq!(result[1][0]["label"], ": Int");
     assert_eq!(result[1][0]["position"], loc(src, "=3;let xs"));
     assert_eq!(result[1][1]["label"], ": Array[Int]");
+    // Closure parameters without annotations show their inferred types (ADR 0099).
+    let src = "fn main(){let n=[1].iter().fold(0, fn(acc, x: Int) { acc + x })}";
+    let result = editor_session(
+        src,
+        false,
+        vec![(
+            "textDocument/inlayHint",
+            json!({"range":{"start":loc(src,"fn main"),"end":loc(src,"})}")}}),
+        )],
+    );
+    let labels: Vec<_> = result[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["label"].as_str().unwrap(), h["position"].clone()))
+        .collect();
+    assert_eq!(
+        labels,
+        [(": Int", loc(src, "=[1]")), (": Int", loc(src, ", x: Int"))]
+    );
+    // A comma inside an effect row in an annotation does not end the scan.
+    let src = "fn run(f: fn(fn() -> Unit effects { Console, Clock }, Int) -> Int) -> Int { 0 }
+fn main(){let r=run(fn(g: fn() -> Unit effects { Console, Clock }, n) { n })}";
+    let result = editor_session(
+        src,
+        false,
+        vec![(
+            "textDocument/inlayHint",
+            json!({"range":{"start":loc(src,"fn main"),"end":loc(src,"n })}")}}),
+        )],
+    );
+    let labels: Vec<_> = result[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["label"].as_str().unwrap(), h["position"].clone()))
+        .collect();
+    assert!(
+        labels.contains(&(": Int", loc(src, ") { n })"))),
+        "{labels:?}"
+    );
 }
 
 #[test]

@@ -1,0 +1,5 @@
+// SHK-L001
+fn main() {
+  let text = """
+    never closed
+}

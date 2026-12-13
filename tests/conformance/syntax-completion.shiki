@@ -1,0 +1,148 @@
+// ADR 0099: multiline and raw strings, or-patterns, inferred closure
+// parameters, let-else, loop labels and module-level constants.
+const WIDTH: Int = 4
+const LIMIT: Int = WIDTH * 3
+const MASK: Int = (1 << WIDTH) - 1
+const GREETING: String = "hello" + ", " + "shiki"
+const HALF: F64 = 1.0 / 2.0
+const SMALL: Bool = LIMIT < 100 && MASK == 15
+const MARK: Char = '*'
+
+enum Shape {
+  Circle(Int),
+  Square(Int),
+  Rect(Int, Int),
+  Point,
+}
+
+fn side(s: Shape) -> Int {
+  match s {
+    Shape.Circle(n) | Shape.Square(n) | Shape.Rect(n, _) => n,
+    Shape.Point => 0,
+  }
+}
+
+fn bucket(n: Int) -> String {
+  match n {
+    0 | 1 => "tiny",
+    LIMIT => "limit",
+    2 | 3 | WIDTH => "small",
+    _ => "large",
+  }
+}
+
+fn digit(c: Char) -> Option[Int] {
+  match c {
+    '0' | 'o' | 'O' => Some(0),
+    '1' | 'l' | 'I' => Some(1),
+    _ => None,
+  }
+}
+
+fn nested(v: Option[Result[Int, String]]) -> String {
+  match v {
+    Some(Ok(1 | 2)) => "one or two",
+    Some(Ok(_) | Err(_)) => "other",
+    None => "none",
+  }
+}
+
+fn parse_pair(text: String) -> Int {
+  let Some((left, right)) = text.split_once(",") else {
+    return -1
+  }
+  let Some(a) = left.to_int() else {
+    return -2
+  }
+  let Some(b) = right.to_int() else {
+    return -3
+  }
+  a + b
+}
+
+fn sum_present(xs: Array[Option[Int]]) -> Int {
+  let mut total = 0
+  for x in xs {
+    let Some(v) = x else {
+      continue
+    }
+    total += v
+  }
+  total
+}
+
+fn first_pair(target: Int) -> (Int, Int) {
+  let mut found = (-1, -1)
+  'rows: for i in 0..<10 {
+    for j in 0..<10 {
+      if j > i {
+        continue 'rows
+      }
+      if i * j == target {
+        found = (i, j)
+        break 'rows
+      }
+    }
+  }
+  found
+}
+
+fn apply(f: fn(Int, Int) -> Int, a: Int, b: Int) -> Int {
+  f(a, b)
+}
+
+fn offset(by: Int) -> fn(Int) -> Int {
+  fn(x) { x + by }
+}
+
+fn main() effects { Console } {
+  println(format("{} {} {} {} {} {} {}", WIDTH, LIMIT, MASK, GREETING, HALF, SMALL, MARK))
+  println([side(Shape.Circle(1)), side(Shape.Square(2)), side(Shape.Rect(3, 9)), side(Shape.Point)])
+  println([bucket(0), bucket(3), bucket(4), bucket(12), bucket(13)])
+  println([digit('O'), digit('l'), digit('x')])
+  println([nested(Some(Ok(2))), nested(Some(Err("e"))), nested(None)])
+  println([parse_pair("20,22"), parse_pair("x"), parse_pair("a,1"), parse_pair("1,b")])
+  println(sum_present([Some(1), None, Some(5)]))
+  println(first_pair(12))
+  'outer: for i in 0..<3 {
+    defer { println(format("leave {}", i)) }
+    for j in 0..<3 {
+      if j == 1 {
+        continue 'outer
+      }
+      if i == 2 {
+        break 'outer
+      }
+      println(i * 10 + j)
+    }
+  }
+  let mut n = 0
+  let steps = 'search: loop {
+    while true {
+      n += 1
+      if n % 7 == 0 {
+        break 'search n
+      }
+    }
+  }
+  println(steps)
+  let squares = [1, 2, 3, 4].iter().map(fn(x) { x * x }).filter(fn(x) { x % 2 == 0 }).collect()
+  println(squares)
+  println([3, 1, 2].iter().fold(0, fn(acc, x) { acc * 10 + x }))
+  println(apply(fn(a, b) { a - b }, 50, 8))
+  let double: fn(Int) -> Int = fn(x) { x * 2 }
+  println(double(offset(1)(20)))
+  let poem = """
+    roses
+      are
+    red
+    """
+  println(poem)
+  println(r"C:\shiki\bin")
+  println(r#"quote: "raw""#)
+  let pattern = r"""
+    \d+\.\d+
+    "kept"
+    """
+  println(pattern)
+}

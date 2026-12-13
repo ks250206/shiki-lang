@@ -646,3 +646,711 @@ impl Solver {
         Err("BiCGSTAB iteration limit reached".into())
     }
 }
+
+fn symmetric_adjacency(a: &Matrix) -> Vec<Vec<usize>> {
+    let n = a.cols;
+    let mut adj = vec![Vec::<usize>::new(); n];
+    for i in 0..n {
+        for k in a.row(i) {
+            let j = a.columns[k];
+            if i != j {
+                adj[i].push(j);
+                adj[j].push(i);
+            }
+        }
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    adj
+}
+
+fn rcm_ordering(adj: &[Vec<usize>]) -> Vec<usize> {
+    use std::collections::VecDeque;
+    let n = adj.len();
+    let mut visited = vec![false; n];
+    let mut dist = vec![0usize; n];
+    let mut seen_stamp = vec![0usize; n];
+    let mut stamp = 0usize;
+    let mut queue = VecDeque::new();
+    let mut perm = Vec::with_capacity(n);
+
+    // Process every connected component independently.
+    for seed in 0..n {
+        if visited[seed] {
+            continue;
+        }
+        // George-Liu pseudo-peripheral start node search.
+        let mut start = seed;
+        let mut best_depth = 0usize;
+        for _ in 0..6 {
+            stamp += 1;
+            queue.clear();
+            seen_stamp[start] = stamp;
+            dist[start] = 0;
+            queue.push_back(start);
+            let mut max_d = 0usize;
+            let mut candidate = start;
+            let mut cand_deg = usize::MAX;
+            while let Some(u) = queue.pop_front() {
+                let du = dist[u];
+                if du > max_d {
+                    max_d = du;
+                    candidate = u;
+                    cand_deg = adj[u].len();
+                } else if du == max_d
+                    && (adj[u].len() < cand_deg || (adj[u].len() == cand_deg && u < candidate))
+                {
+                    candidate = u;
+                    cand_deg = adj[u].len();
+                }
+                for &v in &adj[u] {
+                    if !visited[v] && seen_stamp[v] != stamp {
+                        seen_stamp[v] = stamp;
+                        dist[v] = du + 1;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            if max_d > best_depth {
+                best_depth = max_d;
+                start = candidate;
+            } else {
+                break;
+            }
+        }
+
+        // Cuthill-McKee BFS ordering, then reverse for RCM.
+        let comp_start = perm.len();
+        queue.clear();
+        visited[start] = true;
+        queue.push_back(start);
+        let mut nbr_buf = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            perm.push(u);
+            nbr_buf.clear();
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    nbr_buf.push(v);
+                }
+            }
+            nbr_buf.sort_unstable_by_key(|&v| (adj[v].len(), v));
+            for &v in &nbr_buf {
+                queue.push_back(v);
+            }
+        }
+        perm[comp_start..].reverse();
+    }
+    perm
+}
+
+fn min_degree_ordering(mut adj: Vec<Vec<usize>>) -> Vec<usize> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let n = adj.len();
+    let mut eliminated = vec![false; n];
+    let mut heap = BinaryHeap::with_capacity(n);
+    for (u, nbrs) in adj.iter().enumerate() {
+        heap.push(Reverse((nbrs.len(), u)));
+    }
+    let mut perm = Vec::with_capacity(n);
+    let mut merged = Vec::new();
+    let mut work = 0usize;
+    let work_cap = WORK / 16;
+
+    while let Some(Reverse((deg, u))) = heap.pop() {
+        if eliminated[u] || adj[u].len() != deg {
+            continue;
+        }
+        if deg > 512 || work > work_cap {
+            // Fall back cleanly for dense fill-in graphs: append remaining nodes by degree.
+            let mut rest: Vec<usize> = (0..n).filter(|&i| !eliminated[i]).collect();
+            rest.sort_unstable_by_key(|&i| (adj[i].len(), i));
+            perm.extend(rest);
+            break;
+        }
+        eliminated[u] = true;
+        perm.push(u);
+        let nbrs = std::mem::take(&mut adj[u]);
+        for &v in &nbrs {
+            if eliminated[v] {
+                continue;
+            }
+            // Merge sorted adj[v] (without u) and nbrs (without v).
+            let old = &adj[v];
+            work += old.len() + nbrs.len() + 1;
+            merged.clear();
+            merged.reserve(old.len() + nbrs.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < old.len() && j < nbrs.len() {
+                let a = old[i];
+                let b = nbrs[j];
+                if a == u || eliminated[a] {
+                    i += 1;
+                    continue;
+                }
+                if b == v || eliminated[b] {
+                    j += 1;
+                    continue;
+                }
+                if a < b {
+                    merged.push(a);
+                    i += 1;
+                } else if b < a {
+                    merged.push(b);
+                    j += 1;
+                } else {
+                    merged.push(a);
+                    i += 1;
+                    j += 1;
+                }
+            }
+            while i < old.len() {
+                let a = old[i];
+                if a != u && !eliminated[a] {
+                    merged.push(a);
+                }
+                i += 1;
+            }
+            while j < nbrs.len() {
+                let b = nbrs[j];
+                if b != v && !eliminated[b] {
+                    merged.push(b);
+                }
+                j += 1;
+            }
+            adj[v].clear();
+            adj[v].extend_from_slice(&merged);
+            heap.push(Reverse((adj[v].len(), v)));
+        }
+    }
+    perm
+}
+
+pub(super) fn compute_ordering(a: &Matrix, mode: i64) -> Data<Vec<usize>> {
+    if a.rows() != a.cols {
+        return Err("expected square sparse matrix".into());
+    }
+    let n = a.cols;
+    match mode {
+        0 => Ok((0..n).collect()),
+        1 => Ok(rcm_ordering(&symmetric_adjacency(a))),
+        2 => Ok(min_degree_ordering(symmetric_adjacency(a))),
+        _ => Err("unknown sparse ordering".into()),
+    }
+}
+
+fn check_permutation(perm: &[usize], n: usize) -> Data<()> {
+    if perm.len() != n {
+        return Err("sparse permutation length mismatch".into());
+    }
+    let mut seen = vec![false; n];
+    for &p in perm {
+        if p >= n || seen[p] {
+            return Err("invalid sparse permutation".into());
+        }
+        seen[p] = true;
+    }
+    Ok(())
+}
+
+pub(super) struct CholeskyFactor {
+    pub(super) l: Matrix,
+    pub(super) perm: Vec<usize>,
+}
+
+// Up-looking sparse Cholesky factorization P A P^T = L L^T for SPD CSR matrices.
+pub(super) fn sparse_cholesky(a: &Matrix, ordering: i64) -> Data<CholeskyFactor> {
+    if a.rows() != a.cols {
+        return Err("sparse Cholesky requires a square matrix".into());
+    }
+    a.symmetric()?;
+    let n = a.cols;
+    let perm = compute_ordering(a, ordering)?;
+    let mut inv_perm = vec![0usize; n];
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        inv_perm[old_i] = new_i;
+    }
+
+    // Build upper triangle of B = P A P^T by column (i <= j) and extract diagonals.
+    let mut b_upper = vec![Vec::<(usize, f64)>::new(); n];
+    let mut b_diag = vec![0.0_f64; n];
+    for old_i in 0..n {
+        let ni = inv_perm[old_i];
+        for k in a.row(old_i) {
+            let nj = inv_perm[a.columns[k]];
+            let val = finite(a.values[k])?;
+            if ni == nj {
+                b_diag[ni] = val;
+            } else if ni < nj {
+                b_upper[nj].push((ni, val));
+            }
+        }
+    }
+    for col in &mut b_upper {
+        col.sort_unstable_by_key(|&(i, _)| i);
+    }
+    if b_diag.iter().any(|&d| d <= 0.0) {
+        return Err("matrix is not positive definite".into());
+    }
+
+    // Elimination tree parent[0..n] via path compression (Liu 1990).
+    let mut parent = vec![usize::MAX; n];
+    let mut ancestor = vec![usize::MAX; n];
+    for (k, col) in b_upper.iter().enumerate() {
+        for &(i, _) in col {
+            let mut r = i;
+            while r != usize::MAX && r < k {
+                let next = ancestor[r];
+                ancestor[r] = k;
+                if next == usize::MAX {
+                    parent[r] = k;
+                }
+                r = next;
+            }
+        }
+    }
+
+    // Up-looking Cholesky: compute row k of L in sorted CSR order while maintaining
+    // strictly lower columns of L for O(flops) sparse forward substitution.
+    let mut l_col = vec![Vec::<(usize, f64)>::new(); n];
+    let mut l_diag = vec![0.0_f64; n];
+    let mut l_offsets = Vec::with_capacity(n + 1);
+    l_offsets.push(0);
+    let mut l_cols = Vec::with_capacity(a.values.len());
+    let mut l_vals = Vec::with_capacity(a.values.len());
+
+    let mut x = vec![0.0_f64; n];
+    let mut mark = vec![0usize; n];
+    let mut pattern = Vec::new();
+    let mut work = 0usize;
+
+    for k in 0..n {
+        pattern.clear();
+        let stamp = k + 1;
+        for &(i, val) in &b_upper[k] {
+            x[i] = val;
+            let mut r = i;
+            while r != usize::MAX && r < k && mark[r] != stamp {
+                mark[r] = stamp;
+                pattern.push(r);
+                r = parent[r];
+            }
+        }
+        pattern.sort_unstable();
+
+        let mut d = b_diag[k];
+        for &j in &pattern {
+            let l_kj = finite(x[j] / l_diag[j])?;
+            x[j] = 0.0;
+            work += l_col[j].len() + 1;
+            if work > WORK {
+                return Err("sparse Cholesky work limit exceeded".into());
+            }
+            for &(r, l_rj) in &l_col[j] {
+                x[r] -= l_rj * l_kj;
+            }
+            d -= l_kj * l_kj;
+            if l_kj != 0.0 {
+                l_col[j].push((k, l_kj));
+                l_cols.push(j);
+                l_vals.push(l_kj);
+            }
+        }
+        if !d.is_finite() || d <= 0.0 {
+            return Err("matrix is not positive definite".into());
+        }
+        let dk = finite(d.sqrt())?;
+        l_diag[k] = dk;
+        l_cols.push(k);
+        l_vals.push(dk);
+        if l_vals.len() > NNZ {
+            return Err("sparse Cholesky fill-in limit exceeded".into());
+        }
+        l_offsets.push(l_vals.len());
+    }
+
+    Ok(CholeskyFactor {
+        l: Matrix {
+            cols: n,
+            offsets: l_offsets,
+            columns: l_cols,
+            values: l_vals,
+        },
+        perm,
+    })
+}
+
+pub(super) fn sparse_cholesky_solve(l: &Matrix, perm: &[usize], b: &[f64]) -> Data<Vec<f64>> {
+    if l.rows() != l.cols {
+        return Err("sparse Cholesky factor must be square".into());
+    }
+    let n = l.cols;
+    check_permutation(perm, n)?;
+    if b.len() != n {
+        return Err("right-hand side size mismatch".into());
+    }
+    let mut y = vec![0.0_f64; n];
+    for i in 0..n {
+        y[i] = finite(b[perm[i]])?;
+    }
+    // Forward solve L * y = P * b.
+    for i in 0..n {
+        let range = l.row(i);
+        if range.is_empty() || l.columns[range.end - 1] != i {
+            return Err("expected lower triangular sparse Cholesky factor with diagonal".into());
+        }
+        let mut sum = y[i];
+        for k in range.start..range.end - 1 {
+            sum -= l.values[k] * y[l.columns[k]];
+        }
+        let diag = l.values[range.end - 1];
+        if diag == 0.0 || !diag.is_finite() {
+            return Err("singular sparse Cholesky factor".into());
+        }
+        y[i] = finite(sum / diag)?;
+    }
+    // Back solve L^T * z = y.
+    for i in (0..n).rev() {
+        let range = l.row(i);
+        let diag = l.values[range.end - 1];
+        let zi = finite(y[i] / diag)?;
+        y[i] = zi;
+        for k in range.start..range.end - 1 {
+            y[l.columns[k]] -= l.values[k] * zi;
+        }
+    }
+    let mut x = vec![0.0_f64; n];
+    for i in 0..n {
+        x[perm[i]] = finite(y[i])?;
+    }
+    Ok(x)
+}
+
+pub(super) struct LuFactor {
+    pub(super) l: Matrix,
+    pub(super) u: Matrix,
+    pub(super) row_perm: Vec<usize>,
+    pub(super) col_perm: Vec<usize>,
+}
+
+fn csc_to_csr(n: usize, cols: &[Vec<(usize, f64)>]) -> Data<Matrix> {
+    let mut row_counts = vec![0usize; n];
+    let mut total = 0usize;
+    for col in cols {
+        for &(r, _) in col {
+            row_counts[r] += 1;
+            total += 1;
+        }
+    }
+    if total > NNZ {
+        return Err("sparse LU fill-in limit exceeded".into());
+    }
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut acc = 0usize;
+    for &c in &row_counts {
+        offsets.push(acc);
+        acc += c;
+    }
+    offsets.push(acc);
+    let mut pos = offsets[..n].to_vec();
+    let mut csr_cols = vec![0usize; total];
+    let mut csr_vals = vec![0.0_f64; total];
+    for (j, col) in cols.iter().enumerate() {
+        for &(r, v) in col {
+            let idx = pos[r];
+            csr_cols[idx] = j;
+            csr_vals[idx] = v;
+            pos[r] += 1;
+        }
+    }
+    Ok(Matrix {
+        cols: n,
+        offsets,
+        columns: csr_cols,
+        values: csr_vals,
+    })
+}
+
+// Gilbert-Peierls left-looking sparse LU factorization with partial pivoting:
+// P_r * A * P_c = L * U, where P_c is a fill-reducing ordering.
+pub(super) fn sparse_lu(a: &Matrix, ordering: i64) -> Data<LuFactor> {
+    if a.rows() != a.cols {
+        return Err("sparse LU requires a square matrix".into());
+    }
+    let n = a.cols;
+    let max_a = a.values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if max_a == 0.0 || !max_a.is_finite() {
+        return Err("sparse matrix is singular".into());
+    }
+    let tiny = max_a * (n as f64) * 1e-15;
+    let perm = compute_ordering(a, ordering)?;
+    let mut inv_perm = vec![0usize; n];
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        inv_perm[old_i] = new_i;
+    }
+
+    // Build CSC of B = P A P^T (symmetric pre-ordering keeps diagonal dominance intact).
+    let mut b_col = vec![Vec::<(usize, f64)>::new(); n];
+    for old_i in 0..n {
+        let ni = inv_perm[old_i];
+        for k in a.row(old_i) {
+            let nj = inv_perm[a.columns[k]];
+            b_col[nj].push((ni, finite(a.values[k])?));
+        }
+    }
+
+    let mut l_col = vec![Vec::<(usize, f64)>::new(); n];
+    let mut u_col = vec![Vec::<(usize, f64)>::new(); n];
+    let mut pinv = vec![usize::MAX; n];
+    let mut col_to_row = vec![0usize; n];
+
+    let mut x = vec![0.0_f64; n];
+    let mut in_x = vec![usize::MAX; n];
+    let mut touched = Vec::new();
+    let mut dfs_mark = vec![usize::MAX; n];
+    let mut dfs_iter = vec![0usize; n];
+    let mut dfs_stack = Vec::new();
+    let mut xi = Vec::new();
+    let mut work = 0usize;
+    let mut nnz_l = n; // include unit diagonals
+    let mut nnz_u = 0usize;
+
+    for k in 0..n {
+        xi.clear();
+        touched.clear();
+
+        // Scatter column k of B and run iterative DFS reach over already-factored L[:, 0..k].
+        for &(r, v) in &b_col[k] {
+            if in_x[r] != k {
+                in_x[r] = k;
+                touched.push(r);
+            }
+            x[r] += v;
+            let p = pinv[r];
+            if p != usize::MAX && dfs_mark[p] != k {
+                dfs_mark[p] = k;
+                dfs_iter[p] = 0;
+                dfs_stack.push(p);
+                while let Some(&cur) = dfs_stack.last() {
+                    let mut pushed = false;
+                    let col_l = &l_col[cur];
+                    while dfs_iter[cur] < col_l.len() {
+                        let next_r = col_l[dfs_iter[cur]].0;
+                        dfs_iter[cur] += 1;
+                        let next_p = pinv[next_r];
+                        if next_p != usize::MAX && dfs_mark[next_p] != k {
+                            dfs_mark[next_p] = k;
+                            dfs_iter[next_p] = 0;
+                            dfs_stack.push(next_p);
+                            pushed = true;
+                            break;
+                        }
+                    }
+                    if !pushed {
+                        dfs_stack.pop();
+                        xi.push(cur);
+                    }
+                }
+            }
+        }
+
+        // Sparse forward substitution in topological order (reverse of DFS postorder).
+        for &j in xi.iter().rev() {
+            let p_row = col_to_row[j];
+            let xj = x[p_row];
+            if xj == 0.0 {
+                continue;
+            }
+            work += l_col[j].len() + 1;
+            if work > WORK {
+                return Err("sparse LU work limit exceeded".into());
+            }
+            for &(r, l_rj) in &l_col[j] {
+                if in_x[r] != k {
+                    in_x[r] = k;
+                    touched.push(r);
+                }
+                x[r] -= l_rj * xj;
+            }
+        }
+
+        // Partial pivoting over unpivoted nonzero entries.
+        let mut piv_row = usize::MAX;
+        let mut piv_abs = 0.0_f64;
+        for &r in &touched {
+            if pinv[r] == usize::MAX {
+                let mag = x[r].abs();
+                if mag > piv_abs || (mag == piv_abs && r == k) {
+                    piv_abs = mag;
+                    piv_row = r;
+                }
+            }
+        }
+        if piv_row == usize::MAX || !piv_abs.is_finite() || piv_abs <= tiny {
+            return Err("sparse matrix is singular".into());
+        }
+
+        let u_kk = finite(x[piv_row])?;
+        pinv[piv_row] = k;
+        col_to_row[k] = piv_row;
+
+        let mut u_entries = Vec::new();
+        let mut l_entries = Vec::new();
+        for &r in &touched {
+            let val = x[r];
+            x[r] = 0.0;
+            if r == piv_row {
+                u_entries.push((k, u_kk));
+            } else if pinv[r] != usize::MAX {
+                if val != 0.0 {
+                    u_entries.push((pinv[r], finite(val)?));
+                }
+            } else if val != 0.0 {
+                l_entries.push((r, finite(val / u_kk)?));
+            }
+        }
+        u_entries.sort_unstable_by_key(|&(row, _)| row);
+        nnz_u += u_entries.len();
+        nnz_l += l_entries.len();
+        if nnz_u > NNZ || nnz_l > NNZ {
+            return Err("sparse LU fill-in limit exceeded".into());
+        }
+        u_col[k] = u_entries;
+        l_col[k] = l_entries;
+    }
+
+    // Re-index L rows by pinv and insert explicit unit diagonals.
+    let mut l_final = Vec::with_capacity(n);
+    for (k, col) in l_col.into_iter().enumerate() {
+        let mut mapped = Vec::with_capacity(col.len() + 1);
+        mapped.push((k, 1.0));
+        for (old_r, v) in col {
+            mapped.push((pinv[old_r], v));
+        }
+        mapped.sort_unstable_by_key(|&(row, _)| row);
+        l_final.push(mapped);
+    }
+    let l = csc_to_csr(n, &l_final)?;
+    let u = csc_to_csr(n, &u_col)?;
+
+    let mut row_perm = Vec::with_capacity(n);
+    for &b_row in &col_to_row {
+        row_perm.push(perm[b_row]);
+    }
+    Ok(LuFactor {
+        l,
+        u,
+        row_perm,
+        col_perm: perm,
+    })
+}
+
+pub(super) fn sparse_lu_solve(
+    l: &Matrix,
+    u: &Matrix,
+    row_perm: &[usize],
+    col_perm: &[usize],
+    b: &[f64],
+) -> Data<Vec<f64>> {
+    if l.rows() != l.cols || u.rows() != u.cols || l.cols != u.cols {
+        return Err("sparse LU factors must be square and matching size".into());
+    }
+    let n = l.cols;
+    check_permutation(row_perm, n)?;
+    check_permutation(col_perm, n)?;
+    if b.len() != n {
+        return Err("right-hand side size mismatch".into());
+    }
+    let mut y = vec![0.0_f64; n];
+    for i in 0..n {
+        y[i] = finite(b[row_perm[i]])?;
+    }
+    // Forward substitution L * y = P_r * b.
+    for i in 0..n {
+        let range = l.row(i);
+        if range.is_empty() || l.columns[range.end - 1] != i {
+            return Err("expected lower triangular sparse L factor".into());
+        }
+        let mut sum = y[i];
+        for k in range.start..range.end - 1 {
+            sum -= l.values[k] * y[l.columns[k]];
+        }
+        let diag = l.values[range.end - 1];
+        if diag == 0.0 || !diag.is_finite() {
+            return Err("singular sparse L factor".into());
+        }
+        y[i] = finite(sum / diag)?;
+    }
+    // Back substitution U * z = y.
+    for i in (0..n).rev() {
+        let range = u.row(i);
+        if range.is_empty() || u.columns[range.start] != i {
+            return Err("expected upper triangular sparse U factor".into());
+        }
+        let mut sum = y[i];
+        for k in range.start + 1..range.end {
+            sum -= u.values[k] * y[u.columns[k]];
+        }
+        let diag = u.values[range.start];
+        if diag == 0.0 || !diag.is_finite() {
+            return Err("singular sparse U factor".into());
+        }
+        y[i] = finite(sum / diag)?;
+    }
+    let mut x = vec![0.0_f64; n];
+    for i in 0..n {
+        x[col_perm[i]] = finite(y[i])?;
+    }
+    Ok(x)
+}
+
+// Direct sparse Cholesky solve for mean-zero singular symmetric PSD operators
+// (pure Neumann/Periodic PDE Laplacians). Pins cell 0 to zero, solves the
+// (n - 1) x (n - 1) SPD principal submatrix, and projects out the mean.
+pub(super) fn sparse_mean_zero_direct(a: &Matrix, b: &[f64], ordering: i64) -> Data<Vec<f64>> {
+    if a.rows() != a.cols {
+        return Err("expected square sparse matrix".into());
+    }
+    let n = a.cols;
+    if b.len() != n {
+        return Err("right-hand side size mismatch".into());
+    }
+    a.symmetric()?;
+    if !(0..=2).contains(&ordering) {
+        return Err("unknown sparse ordering".into());
+    }
+    let length = norm(b)?;
+    if length == 0.0 {
+        return Ok(vec![0.0; n]);
+    }
+    if mean(b)?.abs() * (n as f64).sqrt() > 1e-12 * length {
+        return Err("Poisson source plus boundary load must have zero mean".into());
+    }
+    if n == 1 {
+        return Ok(vec![0.0]);
+    }
+    // Build (n - 1) x (n - 1) principal submatrix dropping row 0 and col 0.
+    let m = n - 1;
+    let mut sub = Matrix::new(m);
+    let mut row_buf = Vec::new();
+    for i in 1..n {
+        row_buf.clear();
+        for k in a.row(i) {
+            let j = a.columns[k];
+            if j > 0 {
+                row_buf.push((j - 1, a.values[k]));
+            }
+        }
+        sub.push(&mut row_buf)?;
+    }
+    let factor = sparse_cholesky(&sub, ordering)?;
+    let u_sub = sparse_cholesky_solve(&factor.l, &factor.perm, &b[1..])?;
+    let mut u = Vec::with_capacity(n);
+    u.push(0.0);
+    u.extend(u_sub);
+    project(&mut u)?;
+    Ok(u)
+}

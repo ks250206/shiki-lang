@@ -184,3 +184,111 @@ fn run_tests_continues_after_a_failure() {
     // The original API still stops at the first failure.
     assert_eq!(checked.tests(&mut vec![]).unwrap_err().code, "SHK-R003");
 }
+
+// ADR 0099: each new construct explains the alternative when it is misused.
+#[test]
+fn completed_syntax_diagnostics_suggest_a_fix() {
+    for (source, code, fragment) in [
+        (
+            "fn main() { let f = fn(x) { x + 1 } }",
+            "SHK-T003",
+            "annotate it, as in fn(x: Int)",
+        ),
+        (
+            "fn apply(f: fn(Int, Int) -> Int) -> Int { f(1, 2) }\nfn main() { let _ = apply(fn(x) { x }) }",
+            "SHK-T002",
+            "this closure takes 1 parameter(s), but the expected function type fn(Int, Int) -> Int takes 2",
+        ),
+        (
+            "fn f(o: Option[Int]) -> Int { match o { Some(1 | 1) => 0, _ => 1 } }\nfn main() {}",
+            "SHK-M002",
+            "unreachable alternative",
+        ),
+        (
+            "fn f(o: Option[Int]) -> Int { match o { Some(1) => 0, Some(1 | 2) => 2, _ => 1 } }\nfn main() {}",
+            "SHK-M002",
+            "unreachable alternative",
+        ),
+        (
+            "fn f(o: Option[Int]) -> Int {\n  let Some(v) = o else { 0 }\n  v\n}\nfn main() {}",
+            "SHK-T005",
+            "the else block of let-else must diverge",
+        ),
+        (
+            "fn f(n: Int) -> Int {\n  let v = n else { return 0 }\n  v\n}\nfn main() {}",
+            "SHK-M002",
+            "always matches, so its else block can never run",
+        ),
+        (
+            "fn f(o: Option[Int]) -> Int {\n  let Some(v) = o\n  v\n}\nfn main() {}",
+            "SHK-M001",
+            "let-else",
+        ),
+        (
+            "enum E { A(Int), B(Int), C }\nfn f(e: E) -> Int { match e { E.A(x) | E.C => 1, _ => 2 } }\nfn main() {}",
+            "SHK-M004",
+            "variable 'x' is bound by the first alternative",
+        ),
+        (
+            "enum E { A(Int), B(String) }\nfn f(e: E) -> Int { match e { E.A(x) | E.B(x) => 1 } }\nfn main() {}",
+            "SHK-T001",
+            "has type Int in the first alternative of this or-pattern but String here",
+        ),
+        (
+            "fn f(n: Int) -> Int { match n { 1 | 2 | 1 => 0, _ => 1 } }\nfn main() {}",
+            "SHK-M002",
+            "unreachable alternative",
+        ),
+        (
+            "fn main() { 'outer: for i in 0..<2 { for j in 0..<2 { break 'outr } } }",
+            "SHK-T005",
+            "unknown loop label 'outr; did you mean the label 'outer?",
+        ),
+        (
+            "fn main() { for i in 0..<2 { let f = fn() { break 'x } } }",
+            "SHK-T005",
+            "a closure or defer body cannot leave an outer loop",
+        ),
+        (
+            "fn main() { 'a: for i in 0..<2 { break 'a 5 } }",
+            "SHK-T005",
+            "only loop accepts a break value",
+        ),
+        (
+            "const A: Int = B\nconst B: Int = A + 1\nfn main() {}",
+            "SHK-C004",
+            "cyclic const initializer",
+        ),
+        (
+            "const N: Int = len()\nfn len() -> Int { 1 }\nfn main() {}",
+            "SHK-C001",
+            "a call is not a constant expression",
+        ),
+    ] {
+        let (actual, message) = message(source);
+        assert_eq!(actual, code, "{source}: {message}");
+        assert!(message.contains(fragment), "{source}: {message}");
+        // No inference variable leaks into an arity message.
+        assert!(code != "SHK-T002" || !message.contains('?'), "{message}");
+    }
+    // Live alternatives nested inside outer or-patterns stay accepted.
+    for fine in [
+        "fn f(o: Option[Int]) -> Int { match o { Some(1 | 2) | None => 0, Some(_) => 1 } }\nfn main() {}",
+        "fn f(o: Option[Int]) -> Int { match o { Some(1 | 2) | Some(_) => 0, None => 1 } }\nfn main() {}",
+        "fn f(o: Option[Int]) -> Int { match o { Some(1 | 2) | _ => 0 } }\nfn main() {}",
+    ] {
+        assert!(
+            shiki_interpreter::check(&shiki_syntax::parse(fine).unwrap()).is_ok(),
+            "{fine}"
+        );
+    }
+    // Dead alternatives inside nested or-patterns are caught even with live siblings.
+    for bad in [
+        "fn f(o: Option[Int]) -> Int { match o { Some(1) => 0, None | Some(1 | 2) => 1, _ => 2 } }\nfn main() {}",
+        "fn f(o: Option[Int]) -> Int { match o { Some(1) | Some(1 | 2) => 0, _ => 1 } }\nfn main() {}",
+        "fn f(o: Option[Int]) -> Int { match o { Some(1 | 2) | Some(2 | 3) => 0, _ => 1 } }\nfn main() {}",
+    ] {
+        let (actual, _) = message(bad);
+        assert_eq!(actual, "SHK-M002", "{bad}");
+    }
+}

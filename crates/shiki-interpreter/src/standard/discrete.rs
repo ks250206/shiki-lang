@@ -126,10 +126,42 @@ fn dense(args: &[V], least: bool) -> Data<V> {
     vector(crate::linear::solve(Dtype::F64, m, n, &a, &b)?)
 }
 
+fn int_vec(xs: Vec<usize>) -> V {
+    V::packed_ints(xs.into_iter().map(|i| i as i64).collect())
+}
+
 fn run(name: &str, args: &[V]) -> Data<V> {
     let vec_at = |i: usize| values(&args[i], N);
     match name {
         "Linear.solve" | "Linear.least_squares" => dense(args, name == "Linear.least_squares"),
+        "Linear.svd" => {
+            let m = dimension(&args[0])?;
+            let n = dimension(&args[1])?;
+            let a = values(&args[2], N)?;
+            if m.checked_mul(n) != Some(a.len()) {
+                return Err("invalid matrix dimensions".into());
+            }
+            match crate::linear::factor(Dtype::F64, m, n, &a, "svd")? {
+                crate::linear::Factors::Svd(u, s, vt) => {
+                    tuple(vec![vector(u)?, vector(s)?, vector(vt)?])
+                }
+                _ => unreachable!("svd factor"),
+            }
+        }
+        "Linear.eig" => {
+            let n = dimension(&args[0])?;
+            let a = values(&args[1], N)?;
+            if n.checked_mul(n) != Some(a.len()) {
+                return Err("invalid matrix dimensions".into());
+            }
+            let e = crate::linear::eig(&a, n, args[2].truth())?;
+            tuple(vec![
+                vector(e.values_re)?,
+                vector(e.values_im)?,
+                vector(e.vectors_re)?,
+                vector(e.vectors_im)?,
+            ])
+        }
         "Linear.tridiagonal" => vector(sparse::thomas(
             &vec_at(0)?,
             &vec_at(1)?,
@@ -179,6 +211,46 @@ fn run(name: &str, args: &[V]) -> Data<V> {
                 int(s.iterations as i64),
                 float(s.relative),
             ])
+        }
+        "Linear.sparse_ordering" => {
+            let a = matrix(&args[0])?;
+            Ok(int_vec(sparse::compute_ordering(&a, args[1].integer())?))
+        }
+        "Linear.sparse_cholesky" => {
+            let a = matrix(&args[0])?;
+            let f = sparse::sparse_cholesky(&a, args[1].integer())?;
+            let mut out = fields(f.l)?;
+            out.push(int_vec(f.perm));
+            tuple(out)
+        }
+        "Linear.sparse_cholesky_solve" => {
+            let l = matrix(&args[0])?;
+            let perm = indices(&args[1], N)?;
+            vector(sparse::sparse_cholesky_solve(&l, &perm, &vec_at(2)?)?)
+        }
+        "Linear.sparse_lu" => {
+            let a = matrix(&args[0])?;
+            let f = sparse::sparse_lu(&a, args[1].integer())?;
+            let mut out = fields(f.l)?;
+            out.extend(fields(f.u)?);
+            out.push(int_vec(f.row_perm));
+            out.push(int_vec(f.col_perm));
+            tuple(out)
+        }
+        "Linear.sparse_lu_solve" => {
+            let l = matrix(&args[0])?;
+            let u = matrix(&args[1])?;
+            let rp = indices(&args[2], N)?;
+            let cp = indices(&args[3], N)?;
+            vector(sparse::sparse_lu_solve(&l, &u, &rp, &cp, &vec_at(4)?)?)
+        }
+        "Linear.mean_zero_direct" => {
+            let a = matrix(&args[0])?;
+            vector(sparse::sparse_mean_zero_direct(
+                &a,
+                &vec_at(1)?,
+                args[2].integer(),
+            )?)
         }
         "Linear.laplacian" => {
             let (a, load) = laplacian(

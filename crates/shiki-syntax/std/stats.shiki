@@ -1,5 +1,7 @@
 module std.stats
 
+import std.random
+
 // Descriptive statistics, correlation, regression and t-tests on F64 samples.
 // Every input must be finite. p-values are two-sided and use the Student t
 // distribution through the regularized incomplete beta function.
@@ -441,4 +443,2477 @@ impl Regression {
     if !y.is_finite() { return Err("non-finite prediction") }
     Ok(y)
   }
+}
+
+// ============================================================================
+// Internal numerical helpers for distributions, tests, KDE, bootstrap and MCMC
+// ============================================================================
+
+fn finite_all(xs: Array[F64]) -> Bool {
+  for x in xs {
+    if !x.is_finite() { return false }
+  }
+  true
+}
+
+fn expm1_f64(x: F64) -> F64 {
+  if x.abs() < 1.0e-5 {
+    let x2 = x * x
+    return x + 0.5 * x2 + (x2 * x) / 6.0 + (x2 * x2) / 24.0
+  }
+  let u = x.exp()
+  if u == 1.0 { return x }
+  if x.abs() >= 1.0 || u == 0.0 || !u.is_finite() { return u - 1.0 }
+  (u - 1.0) * x / u.ln()
+}
+
+fn ln_1p_f64(x: F64) -> F64 {
+  if x.abs() < 1.0e-5 {
+    let x2 = x * x
+    return x - 0.5 * x2 + (x2 * x) / 3.0 - (x2 * x2) / 4.0
+  }
+  let u = 1.0 + x
+  if u == 1.0 { return x }
+  u.ln() * (x / (u - 1.0))
+}
+
+fn ln_beta(a: F64, b: F64) -> Result[F64, String] {
+  Ok(ln_gamma(a)? + ln_gamma(b)? - ln_gamma(a + b)?)
+}
+
+// Regularized lower P(a, x) and upper Q(a, x) incomplete gamma without tail cancellation.
+fn gamma_inc_pq(a: F64, x: F64) -> Result[(F64, F64), String] {
+  if !(a > 0.0) || !a.is_finite() || !(x >= 0.0) || !x.is_finite() {
+    return Err("expected a > 0 and finite x >= 0")
+  }
+  if x == 0.0 {
+    return Ok((0.0, 1.0))
+  }
+  let lead = -x + a * x.ln() - ln_gamma(a)?
+  if x < a + 1.0 {
+    let mut term = 1.0 / a
+    let mut sum = term
+    let mut n = a
+    let mut converged = false
+    for _ in 0..<10000 {
+      n += 1.0
+      term *= x / n
+      sum += term
+      if term.abs() < sum.abs() * 1.0e-16 {
+        converged = true
+        break
+      }
+    }
+    if !converged {
+      return Err("incomplete gamma did not converge")
+    }
+    let p = if lead < -745.0 { 0.0 } else { (sum * lead.exp()).clamp(0.0, 1.0) }
+    return Ok((p, (1.0 - p).clamp(0.0, 1.0)))
+  }
+  let tiny = 1.0e-300
+  let mut b = x + 1.0 - a
+  let mut c = 1.0 / tiny
+  let mut d = 1.0 / b
+  let mut h = d
+  let mut converged = false
+  for i in 1..=10000 {
+    let fi = i.to_f64()
+    let an = -fi * (fi - a)
+    b += 2.0
+    d = an * d + b
+    if d.abs() < tiny { d = tiny }
+    c = b + an / c
+    if c.abs() < tiny { c = tiny }
+    d = 1.0 / d
+    let delta = d * c
+    h *= delta
+    if (delta - 1.0).abs() < 1.0e-15 {
+      converged = true
+      break
+    }
+  }
+  if !converged {
+    return Err("incomplete gamma did not converge")
+  }
+  let q = if lead < -745.0 { 0.0 } else { (lead.exp() * h).clamp(0.0, 1.0) }
+  Ok(((1.0 - q).clamp(0.0, 1.0), q))
+}
+
+fn gamma_inc_q(a: F64, x: F64) -> Result[F64, String] {
+  Ok(gamma_inc_pq(a, x)?.1)
+}
+
+// Standard normal (CDF, SF) pair preserving tail accuracy.
+fn normal_cdf_sf(z: F64) -> Result[(F64, F64), String] {
+  let x = finite(z, "argument")?
+  if x > 40.0 { return Ok((1.0, 0.0)) }
+  if x < -40.0 { return Ok((0.0, 1.0)) }
+  let (p_g, q_g) = gamma_inc_pq(0.5, 0.5 * x * x)?
+  if x >= 0.0 {
+    Ok(((0.5 + 0.5 * p_g).clamp(0.0, 1.0), (0.5 * q_g).clamp(0.0, 1.0)))
+  } else {
+    Ok(((0.5 * q_g).clamp(0.0, 1.0), (0.5 + 0.5 * p_g).clamp(0.0, 1.0)))
+  }
+}
+
+// Inverse standard normal CDF via Acklam's rational approximation + 2 Halley steps.
+fn normal_ppf_std(p: F64) -> Result[F64, String] {
+  if !p.is_finite() || !(p > 0.0 && p < 1.0) {
+    return Err("expected probability strictly in (0, 1)")
+  }
+  let a1 = -3.969683028665376e1
+  let a2 = 2.209460984245205e2
+  let a3 = -2.759285104469687e2
+  let a4 = 1.383577518672690e2
+  let a5 = -3.066479806614716e1
+  let a6 = 2.506628277459239e0
+
+  let b1 = -5.447609879822406e1
+  let b2 = 1.615858368580409e2
+  let b3 = -1.556989798598866e2
+  let b4 = 6.680131188771972e1
+  let b5 = -1.328068155288572e1
+
+  let c1 = -7.784894002430293e-3
+  let c2 = -3.223964580411365e-1
+  let c3 = -2.400758277161838e0
+  let c4 = -2.549732539343734e0
+  let c5 = 4.374664141464968e0
+  let c6 = 2.938163982698783e0
+
+  let d1 = 7.784695709041462e-3
+  let d2 = 3.224671290700398e-1
+  let d3 = 2.445134137142996e0
+  let d4 = 3.754408661907416e0
+
+  let p_low = 0.02425
+  let p_high = 1.0 - p_low
+  let mut x = if p < p_low {
+    let q = (-2.0 * p.ln()).sqrt()
+    (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0)
+  } else if p <= p_high {
+    let q = p - 0.5
+    let r = q * q
+    (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0)
+  } else {
+    let q = (-2.0 * (1.0 - p).ln()).sqrt()
+    -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0)
+  }
+
+  let inv_sqrt_2pi = 1.0 / (2.0 * F64.PI).sqrt()
+  for _ in 0..<2 {
+    let (cdf_v, sf_v) = normal_cdf_sf(x)?
+    let err = if p <= 0.5 { cdf_v - p } else { (1.0 - p) - sf_v }
+    let pdf_v = inv_sqrt_2pi * (-0.5 * x * x).exp()
+    if pdf_v == 0.0 { break }
+    let u = err / pdf_v
+    x -= u / (1.0 + 0.5 * x * u)
+  }
+  finite(x, "normal ppf")
+}
+
+// Inverse regularized lower incomplete gamma P(a, x) = p for a > 0, 0 < p < 1.
+fn gamma_inc_inv(a: F64, p: F64) -> Result[F64, String] {
+  if !(a > 0.0) || !a.is_finite() || !p.is_finite() || !(p > 0.0 && p < 1.0) {
+    return Err("gamma_inc_inv expects a > 0 and 0 < p < 1")
+  }
+  if a == 1.0 {
+    return Ok(-ln_1p_f64(-p))
+  }
+  let lga = ln_gamma(a)?
+  let mut x = if a > 1.0 {
+    let z = normal_ppf_std(p)?
+    let t = 1.0 - 1.0 / (9.0 * a) + z / (9.0 * a).sqrt()
+    if t > 0.0 {
+      a * t * t * t
+    } else {
+      let log_x = (p.ln() + a.ln() + lga) / a
+      if log_x > -700.0 { log_x.exp() } else { 1.0e-300 }
+    }
+  } else {
+    let log_x = (p.ln() + a.ln() + lga) / a
+    let raw = if log_x > -700.0 { log_x.exp() } else { 1.0e-300 }
+    if !raw.is_finite() || raw > a + 10.0 { a + 1.0 } else { raw }
+  }
+  if !x.is_finite() || x <= 0.0 { x = 1.0e-300 }
+
+  let p_scale = p.min(1.0 - p)
+  let (cdf0, sf0) = gamma_inc_pq(a, x)?
+  let f0 = if p <= 0.5 { cdf0 - p } else { (1.0 - p) - sf0 }
+  if f0.abs() <= 1.0e-15 * p_scale {
+    return finite(x, "gamma ppf")
+  }
+  let mut lo = x
+  let mut hi = x
+  if f0 < 0.0 {
+    let mut step = a.sqrt().max(0.1 * x).max(1.0e-300)
+    hi = (x + step).min(1.0e300)
+    while hi < 1.0e300 {
+      let (c_hi, s_hi) = gamma_inc_pq(a, hi)?
+      let f_hi = if p <= 0.5 { c_hi - p } else { (1.0 - p) - s_hi }
+      if f_hi >= 0.0 { break }
+      lo = hi
+      step *= 2.0
+      hi = (lo + step).min(1.0e300)
+    }
+  } else {
+    let step = a.sqrt().max(0.1 * x).max(1.0e-300)
+    lo = if x > step { x - step } else { 0.5 * x }
+    while lo > 1.0e-300 {
+      let (c_lo, s_lo) = gamma_inc_pq(a, lo)?
+      let f_lo = if p <= 0.5 { c_lo - p } else { (1.0 - p) - s_lo }
+      if f_lo <= 0.0 { break }
+      hi = lo
+      lo *= 0.5
+    }
+    if lo <= 1.0e-300 {
+      let (c_lo, s_lo) = gamma_inc_pq(a, lo)?
+      let f_lo = if p <= 0.5 { c_lo - p } else { (1.0 - p) - s_lo }
+      if f_lo > 0.0 { lo = 0.0 }
+    }
+  }
+
+  let mut cur = if lo <= x && x <= hi {
+    x
+  } else if lo > 0.0 && hi / lo > 10.0 {
+    (lo * hi).sqrt()
+  } else {
+    0.5 * (lo + hi)
+  }
+
+  let mut prev_step = hi - lo
+  for _ in 0..<100 {
+    let (cdf_v, sf_v) = gamma_inc_pq(a, cur)?
+    let f = if p <= 0.5 { cdf_v - p } else { (1.0 - p) - sf_v }
+    if f < 0.0 {
+      if cur > lo { lo = cur }
+    } else {
+      if cur < hi { hi = cur }
+    }
+    if f.abs() <= 1.0e-15 * p_scale || hi - lo <= 1.0e-15 * cur.max(1.0e-300) {
+      return finite(cur, "gamma ppf")
+    }
+    let log_fp = (a - 1.0) * cur.ln() - cur - lga
+    let mut stepped = false
+    if log_fp > -700.0 && log_fp < 700.0 {
+      let fp = log_fp.exp()
+      if fp > 0.0 && 2.0 * f.abs() <= prev_step * fp {
+        let u = f / fp
+        let ratio = (a - 1.0) / cur - 1.0
+        let ht = 0.5 * u * ratio
+        let step = if ht.abs() < 0.5 { u / (1.0 - ht) } else { u }
+        let cand = cur - step
+        if cand > lo && cand < hi {
+          prev_step = step.abs()
+          cur = cand
+          stepped = true
+        }
+      }
+    }
+    if !stepped {
+      prev_step = hi - lo
+      cur = if lo > 0.0 && hi / lo > 10.0 { (lo * hi).sqrt() } else { 0.5 * (lo + hi) }
+    }
+  }
+  finite(cur, "gamma ppf")
+}
+
+// Inverse regularized incomplete beta I_x(a, b) = p for a, b > 0, 0 < p < 1.
+fn beta_inc_inv(a: F64, b: F64, p: F64) -> Result[F64, String] {
+  if !(a > 0.0) || !(b > 0.0) || !a.is_finite() || !b.is_finite() || !p.is_finite() || !(p > 0.0 && p < 1.0) {
+    return Err("beta_inc_inv expects a, b > 0 and 0 < p < 1")
+  }
+  if p > 0.5 {
+    return Ok(1.0 - beta_inc_inv(b, a, 1.0 - p)?)
+  }
+  if a == 1.0 {
+    return Ok(-expm1_f64(ln_1p_f64(-p) / b))
+  }
+  if b == 1.0 {
+    return Ok(p.pow(1.0 / a))
+  }
+  let lb = ln_beta(a, b)?
+  let mut x = if a >= 1.0 && b >= 1.0 {
+    let y = -normal_ppf_std(p)?
+    let t = (y * y - 3.0) / 6.0
+    let h = 2.0 / (1.0 / (2.0 * a - 1.0) + 1.0 / (2.0 * b - 1.0))
+    let w = (y * (h + t).sqrt()) / h - (1.0 / (2.0 * b - 1.0) - 1.0 / (2.0 * a - 1.0)) * (t + 5.0 / 6.0 - 2.0 / (3.0 * h))
+    let exp_2w = if 2.0 * w < 700.0 { (2.0 * w).exp() } else { 1.0e300 }
+    a / (a + b * exp_2w)
+  } else {
+    let log_x = (p.ln() + a.ln() + lb) / a
+    if log_x > -700.0 { log_x.exp() } else { 1.0e-300 }
+  }
+  if !x.is_finite() || x <= 0.0 || x >= 1.0 {
+    x = a / (a + b)
+  }
+
+  let f0 = beta_inc(a, b, x)? - p
+  if f0.abs() <= 1.0e-15 * p {
+    return finite(x, "beta ppf")
+  }
+  let mut lo = x
+  let mut hi = x
+  if f0 < 0.0 {
+    let mut delta = (0.05 * x.min(1.0 - x)).max(1.0e-15 * x)
+    hi = (x + delta).min(1.0)
+    while hi < 1.0 && beta_inc(a, b, hi)? < p {
+      lo = hi
+      delta *= 2.0
+      hi = (lo + delta).min(1.0)
+      if 1.0 - hi < 1.0e-16 {
+        hi = 1.0
+        break
+      }
+    }
+  } else {
+    let delta = (0.05 * x.min(1.0 - x)).max(1.0e-15 * x)
+    lo = if x > delta { x - delta } else { 0.5 * x }
+    while lo > 1.0e-300 && beta_inc(a, b, lo)? > p {
+      hi = lo
+      lo *= 0.5
+    }
+    if lo <= 1.0e-300 && beta_inc(a, b, lo)? > p { lo = 0.0 }
+  }
+
+  let mut cur = if lo <= x && x <= hi {
+    x
+  } else if lo > 0.0 && hi / lo > 10.0 {
+    (lo * hi).sqrt()
+  } else {
+    0.5 * (lo + hi)
+  }
+
+  let mut prev_step = hi - lo
+  for _ in 0..<100 {
+    let cdf_v = beta_inc(a, b, cur)?
+    let f = cdf_v - p
+    if f < 0.0 {
+      if cur > lo { lo = cur }
+    } else {
+      if cur < hi { hi = cur }
+    }
+    if f.abs() <= 1.0e-15 * p || hi - lo <= 1.0e-15 * cur.max(1.0e-300) {
+      return finite(cur, "beta ppf")
+    }
+    let log_fp = (a - 1.0) * cur.ln() + (b - 1.0) * ln_1p_f64(-cur) - lb
+    let mut stepped = false
+    if log_fp > -700.0 && log_fp < 700.0 {
+      let fp = log_fp.exp()
+      if fp > 0.0 && 2.0 * f.abs() <= prev_step * fp {
+        let u = f / fp
+        let ratio = (a - 1.0) / cur - (b - 1.0) / (1.0 - cur)
+        let ht = 0.5 * u * ratio
+        let step = if ht.abs() < 0.5 { u / (1.0 - ht) } else { u }
+        let cand = cur - step
+        if cand > lo && cand < hi {
+          prev_step = step.abs()
+          cur = cand
+          stepped = true
+        }
+      }
+    }
+    if !stepped {
+      prev_step = hi - lo
+      cur = if lo > 0.0 && hi / lo > 10.0 { (lo * hi).sqrt() } else { 0.5 * (lo + hi) }
+    }
+  }
+  finite(cur, "beta ppf")
+}
+
+// Marsaglia & Tsang (2000) sampler for Gamma(shape, rate = 1).
+fn sample_gamma_unit(shape: F64, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+  if !(shape > 0.0) || !shape.is_finite() {
+    return Err("gamma shape must be positive and finite")
+  }
+  if shape < 1.0 {
+    let (g1, r1) = sample_gamma_unit(shape + 1.0, rng)?
+    let (u, r2) = r1.next_f64()
+    let u_pos = 1.0 - u
+    return Ok((g1 * u_pos.pow(1.0 / shape), r2))
+  }
+  let d = shape - 1.0 / 3.0
+  let c = 1.0 / (9.0 * d).sqrt()
+  let mut r = rng
+  for _ in 0..<10000 {
+    let (z, r1) = r.next_normal(0.0, 1.0)?
+    let v_base = 1.0 + c * z
+    if v_base <= 0.0 {
+      r = r1
+      continue
+    }
+    let v = v_base * v_base * v_base
+    let (u, r2) = r1.next_f64()
+    r = r2
+    let u_pos = 1.0 - u
+    let z2 = z * z
+    if u_pos < 1.0 - 0.0331 * z2 * z2 {
+      return Ok((d * v, r))
+    }
+    if u_pos.ln() < 0.5 * z2 + d * (1.0 - v + v.ln()) {
+      return Ok((d * v, r))
+    }
+  }
+  Err("gamma sampler rejection limit exceeded")
+}
+
+// ============================================================================
+// Common probability distribution traits (ADR 0096)
+// ============================================================================
+
+// Shared moment interface implemented by both continuous and discrete distributions.
+// Object-safe: supports both generic bounds `[D: Distribution]` and `dyn Distribution`.
+pub trait Distribution {
+  fn mean(self: Self) -> Result[F64, String]
+  fn variance(self: Self) -> Result[F64, String]
+}
+
+// Common interface for continuous probability distributions on F64.
+// Object-safe: supports `[D: ContinuousDistribution]` and `dyn ContinuousDistribution`.
+pub trait ContinuousDistribution {
+  fn pdf(self: Self, x: F64) -> Result[F64, String]
+  fn log_pdf(self: Self, x: F64) -> Result[F64, String]
+  fn cdf(self: Self, x: F64) -> Result[F64, String]
+  fn ppf(self: Self, p: F64) -> Result[F64, String]
+  fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String]
+}
+
+// Common interface for discrete probability distributions on Int.
+// Object-safe: supports `[D: DiscreteDistribution]` and `dyn DiscreteDistribution`.
+pub trait DiscreteDistribution {
+  fn pmf(self: Self, k: Int) -> Result[F64, String]
+  fn log_pmf(self: Self, k: Int) -> Result[F64, String]
+  fn cdf(self: Self, k: Int) -> Result[F64, String]
+  fn ppf(self: Self, p: F64) -> Result[Int, String]
+  fn sample(self: Self, rng: random.Rng) -> Result[(Int, random.Rng), String]
+}
+
+// Draw `count` independent samples from any continuous distribution with `rng`.
+pub fn sample_continuous[D: ContinuousDistribution](dist: D, count: Int, rng: random.Rng) -> Result[(Array[F64], random.Rng), String] {
+  if count < 0 || count > 1048576 {
+    return Err("sample count must be in 0..=1048576")
+  }
+  let mut out: Array[F64] = []
+  let mut r = rng
+  for _ in 0..<count {
+    let (v, next) = dist.sample(r)?
+    out = out.push(v)
+    r = next
+  }
+  Ok((out, r))
+}
+
+// Draw `count` independent samples from any discrete distribution with `rng`.
+pub fn sample_discrete[D: DiscreteDistribution](dist: D, count: Int, rng: random.Rng) -> Result[(Array[Int], random.Rng), String] {
+  if count < 0 || count > 1048576 {
+    return Err("sample count must be in 0..=1048576")
+  }
+  let mut out: Array[Int] = []
+  let mut r = rng
+  for _ in 0..<count {
+    let (v, next) = dist.sample(r)?
+    out = out.push(v)
+    r = next
+  }
+  Ok((out, r))
+}
+
+// ============================================================================
+// Continuous distributions
+// ============================================================================
+
+// Normal (Gaussian) distribution N(mu, sigma^2) with sigma > 0.
+pub struct Normal {
+  pub mu: F64,
+  pub sigma: F64,
+  invariant mu.is_finite() && sigma.is_finite() && sigma > 0.0
+}
+
+pub fn normal(mu: F64, sigma: F64) -> Result[Normal, String] {
+  if !mu.is_finite() || !sigma.is_finite() || !(sigma > 0.0) {
+    return Err("Normal requires finite mu and sigma > 0")
+  }
+  Normal.try_from(mu, sigma)
+}
+
+pub fn standard_normal() -> Normal {
+  Normal.try_from(0.0, 1.0).unwrap()
+}
+
+impl Distribution for Normal {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    Ok(self.mu)
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    finite(self.sigma * self.sigma, "variance")
+  }
+}
+
+impl ContinuousDistribution for Normal {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let z = (xv - self.mu) / self.sigma
+    finite(-0.5 * (2.0 * F64.PI).ln() - self.sigma.ln() - 0.5 * z * z, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let z = (xv - self.mu) / self.sigma
+    if !z.is_finite() { return Ok(0.0) }
+    let lp = -0.5 * (2.0 * F64.PI).ln() - self.sigma.ln() - 0.5 * z * z
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let z = (xv - self.mu) / self.sigma
+    if !z.is_finite() {
+      return Ok(if xv >= self.mu { 1.0 } else { 0.0 })
+    }
+    Ok(normal_cdf_sf(z)?.0)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p > 0.0 && p < 1.0) {
+      return Err("Normal ppf expects 0 < p < 1")
+    }
+    finite(self.mu + self.sigma * normal_ppf_std(p)?, "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    rng.next_normal(self.mu, self.sigma)
+  }
+}
+
+// Student's t distribution with df > 0 degrees of freedom.
+pub struct StudentT {
+  pub df: F64,
+  invariant df.is_finite() && df > 0.0
+}
+
+pub fn student_t(df: F64) -> Result[StudentT, String] {
+  if !df.is_finite() || !(df > 0.0) {
+    return Err("StudentT requires finite df > 0")
+  }
+  StudentT.try_from(df)
+}
+
+impl Distribution for StudentT {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    if self.df <= 1.0 {
+      return Err("StudentT mean is undefined for df <= 1")
+    }
+    Ok(0.0)
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    if self.df <= 2.0 {
+      return Err("StudentT variance is undefined for df <= 2")
+    }
+    finite(self.df / (self.df - 2.0), "variance")
+  }
+}
+
+impl ContinuousDistribution for StudentT {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let v = self.df
+    let q = xv / v.sqrt()
+    let log_term = if q.is_finite() && (q * q).is_finite() {
+      ln_1p_f64(q * q)
+    } else {
+      2.0 * xv.abs().ln() - v.ln()
+    }
+    let lp = ln_gamma(0.5 * (v + 1.0))? - ln_gamma(0.5 * v)? - 0.5 * (v * F64.PI).ln() - 0.5 * (v + 1.0) * log_term
+    finite(lp, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let v = self.df
+    let q = xv / v.sqrt()
+    let log_term = if q.is_finite() && (q * q).is_finite() {
+      ln_1p_f64(q * q)
+    } else {
+      2.0 * xv.abs().ln() - v.ln()
+    }
+    let lp = ln_gamma(0.5 * (v + 1.0))? - ln_gamma(0.5 * v)? - 0.5 * (v * F64.PI).ln() - 0.5 * (v + 1.0) * log_term
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    t_cdf(x, self.df)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p > 0.0 && p < 1.0) {
+      return Err("StudentT ppf expects 0 < p < 1")
+    }
+    if p == 0.5 { return Ok(0.0) }
+    if self.df == 1.0 {
+      return finite(((p - 0.5) * F64.PI).tan(), "ppf")
+    }
+    if self.df == 2.0 {
+      return finite((2.0 * p - 1.0) / (2.0 * p * (1.0 - p)).sqrt(), "ppf")
+    }
+    let q = if p < 0.5 { 2.0 * p } else { 2.0 * (1.0 - p) }
+    let w = beta_inc_inv(0.5 * self.df, 0.5, q)?
+    let mag = (self.df * (1.0 - w) / w).sqrt()
+    finite(if p < 0.5 { -mag } else { mag }, "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    let (z, r1) = rng.next_normal(0.0, 1.0)?
+    let (g, r2) = sample_gamma_unit(0.5 * self.df, r1)?
+    let chi2_draw = 2.0 * g
+    if chi2_draw <= 0.0 {
+      return Err("StudentT sample underflow")
+    }
+    Ok((finite(z / (chi2_draw / self.df).sqrt(), "sample")?, r2))
+  }
+}
+
+// Chi-squared distribution with df > 0 degrees of freedom.
+pub struct Chi2 {
+  pub df: F64,
+  invariant df.is_finite() && df > 0.0
+}
+
+pub fn chi2(df: F64) -> Result[Chi2, String] {
+  if !df.is_finite() || !(df > 0.0) {
+    return Err("Chi2 requires finite df > 0")
+  }
+  Chi2.try_from(df)
+}
+
+impl Distribution for Chi2 {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    Ok(self.df)
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    finite(2.0 * self.df, "variance")
+  }
+}
+
+impl ContinuousDistribution for Chi2 {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let k = 0.5 * self.df
+    if xv < 0.0 {
+      return Err("x outside Chi2 support")
+    }
+    if xv == 0.0 {
+      if self.df == 2.0 { return Ok((0.5).ln()) }
+      return Err("Chi2 log_pdf undefined at x = 0 for df != 2")
+    }
+    let lp = (k - 1.0) * xv.ln() - 0.5 * xv - k * (2.0).ln() - ln_gamma(k)?
+    finite(lp, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 { return Ok(0.0) }
+    if xv == 0.0 {
+      if self.df > 2.0 { return Ok(0.0) }
+      if self.df == 2.0 { return Ok(0.5) }
+      return Err("Chi2 pdf diverges at x = 0 for df < 2")
+    }
+    let k = 0.5 * self.df
+    let lp = (k - 1.0) * xv.ln() - 0.5 * xv - k * (2.0).ln() - ln_gamma(k)?
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Ok(0.0) }
+    Ok(gamma_inc_pq(0.5 * self.df, 0.5 * xv)?.0)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("Chi2 ppf expects 0 <= p < 1")
+    }
+    if p == 0.0 { return Ok(0.0) }
+    if p == 1.0 { return Err("Chi2 ppf(1.0) is infinite") }
+    finite(2.0 * gamma_inc_inv(0.5 * self.df, p)?, "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    let (g, next) = sample_gamma_unit(0.5 * self.df, rng)?
+    Ok((finite(2.0 * g, "sample")?, next))
+  }
+}
+
+// Fisher-Snedecor F distribution with dfn > 0 and dfd > 0 degrees of freedom.
+pub struct FDist {
+  pub dfn: F64,
+  pub dfd: F64,
+  invariant dfn.is_finite() && dfd.is_finite() && dfn > 0.0 && dfd > 0.0
+}
+
+pub fn f_dist(dfn: F64, dfd: F64) -> Result[FDist, String] {
+  if !dfn.is_finite() || !dfd.is_finite() || !(dfn > 0.0) || !(dfd > 0.0) {
+    return Err("FDist requires finite dfn > 0 and dfd > 0")
+  }
+  FDist.try_from(dfn, dfd)
+}
+
+impl Distribution for FDist {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    if self.dfd <= 2.0 {
+      return Err("FDist mean is undefined for dfd <= 2")
+    }
+    finite(self.dfd / (self.dfd - 2.0), "mean")
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    if self.dfd <= 4.0 {
+      return Err("FDist variance is undefined for dfd <= 4")
+    }
+    let d1 = self.dfn
+    let d2 = self.dfd
+    let num = 2.0 * d2 * d2 * (d1 + d2 - 2.0)
+    let den = d1 * (d2 - 2.0) * (d2 - 2.0) * (d2 - 4.0)
+    finite(num / den, "variance")
+  }
+}
+
+impl ContinuousDistribution for FDist {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 { return Err("x outside FDist support") }
+    if xv == 0.0 {
+      if self.dfn == 2.0 { return Ok(0.0) }
+      return Err("FDist log_pdf undefined at x = 0 for dfn != 2")
+    }
+    let d1 = self.dfn
+    let d2 = self.dfd
+    let prod = d1 * xv
+    let log_sum = if prod.is_finite() && (prod + d2).is_finite() {
+      (prod + d2).ln()
+    } else {
+      d1.ln() + xv.ln() + ln_1p_f64((d2 / xv) / d1)
+    }
+    let lp = 0.5 * (d1 * d1.ln() + d2 * d2.ln()) + (0.5 * d1 - 1.0) * xv.ln() - 0.5 * (d1 + d2) * log_sum - ln_beta(0.5 * d1, 0.5 * d2)?
+    finite(lp, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 { return Ok(0.0) }
+    if xv == 0.0 {
+      if self.dfn > 2.0 { return Ok(0.0) }
+      if self.dfn == 2.0 { return Ok(1.0) }
+      return Err("FDist pdf diverges at x = 0 for dfn < 2")
+    }
+    let d1 = self.dfn
+    let d2 = self.dfd
+    let prod = d1 * xv
+    let log_sum = if prod.is_finite() && (prod + d2).is_finite() {
+      (prod + d2).ln()
+    } else {
+      d1.ln() + xv.ln() + ln_1p_f64((d2 / xv) / d1)
+    }
+    let lp = 0.5 * (d1 * d1.ln() + d2 * d2.ln()) + (0.5 * d1 - 1.0) * xv.ln() - 0.5 * (d1 + d2) * log_sum - ln_beta(0.5 * d1, 0.5 * d2)?
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Ok(0.0) }
+    let prod = self.dfn * xv
+    let z = if prod.is_finite() && (prod + self.dfd).is_finite() {
+      prod / (prod + self.dfd)
+    } else {
+      let r = (self.dfd / xv) / self.dfn
+      if !r.is_finite() { 0.0 } else { 1.0 / (1.0 + r) }
+    }
+    if z <= 0.0 { return Ok(0.0) }
+    if z >= 1.0 { return Ok(1.0) }
+    beta_inc(0.5 * self.dfn, 0.5 * self.dfd, z)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("FDist ppf expects 0 <= p < 1")
+    }
+    if p == 0.0 { return Ok(0.0) }
+    if p == 1.0 { return Err("FDist ppf(1.0) is infinite") }
+    let w = beta_inc_inv(0.5 * self.dfn, 0.5 * self.dfd, p)?
+    finite((self.dfd * w) / (self.dfn * (1.0 - w)), "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    let (g1, r1) = sample_gamma_unit(0.5 * self.dfn, rng)?
+    let (g2, r2) = sample_gamma_unit(0.5 * self.dfd, r1)?
+    if g2 <= 0.0 { return Err("FDist sample underflow") }
+    Ok((finite((g1 / self.dfn) / (g2 / self.dfd), "sample")?, r2))
+  }
+}
+
+// Gamma distribution parameterized by shape > 0 and rate > 0 (mean = shape / rate).
+pub struct Gamma {
+  pub shape: F64,
+  pub rate: F64,
+  invariant shape.is_finite() && rate.is_finite() && shape > 0.0 && rate > 0.0
+}
+
+pub fn gamma_dist(shape: F64, rate: F64) -> Result[Gamma, String] {
+  if !shape.is_finite() || !rate.is_finite() || !(shape > 0.0) || !(rate > 0.0) {
+    return Err("Gamma requires finite shape > 0 and rate > 0")
+  }
+  Gamma.try_from(shape, rate)
+}
+
+// Convenience constructor using (shape, scale) parameterization (rate = 1 / scale).
+pub fn gamma_scale(shape: F64, scale: F64) -> Result[Gamma, String] {
+  if !shape.is_finite() || !scale.is_finite() || !(shape > 0.0) || !(scale > 0.0) {
+    return Err("Gamma requires finite shape > 0 and scale > 0")
+  }
+  gamma_dist(shape, 1.0 / scale)
+}
+
+impl Distribution for Gamma {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    finite(self.shape / self.rate, "mean")
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    finite(self.shape / (self.rate * self.rate), "variance")
+  }
+}
+
+impl ContinuousDistribution for Gamma {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 { return Err("x outside Gamma support") }
+    if xv == 0.0 {
+      if self.shape == 1.0 { return Ok(self.rate.ln()) }
+      return Err("Gamma log_pdf undefined at x = 0 for shape != 1")
+    }
+    let lp = self.shape * self.rate.ln() - ln_gamma(self.shape)? + (self.shape - 1.0) * xv.ln() - self.rate * xv
+    finite(lp, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 { return Ok(0.0) }
+    if xv == 0.0 {
+      if self.shape > 1.0 { return Ok(0.0) }
+      if self.shape == 1.0 { return Ok(self.rate) }
+      return Err("Gamma pdf diverges at x = 0 for shape < 1")
+    }
+    let rx = self.rate * xv
+    if !rx.is_finite() { return Ok(0.0) }
+    let lp = self.shape * self.rate.ln() - ln_gamma(self.shape)? + (self.shape - 1.0) * xv.ln() - rx
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Ok(0.0) }
+    let rx = self.rate * xv
+    if !rx.is_finite() { return Ok(1.0) }
+    Ok(gamma_inc_pq(self.shape, rx)?.0)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("Gamma ppf expects 0 <= p < 1")
+    }
+    if p == 0.0 { return Ok(0.0) }
+    if p == 1.0 { return Err("Gamma ppf(1.0) is infinite") }
+    finite(gamma_inc_inv(self.shape, p)? / self.rate, "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    let (g, next) = sample_gamma_unit(self.shape, rng)?
+    Ok((finite(g / self.rate, "sample")?, next))
+  }
+}
+
+// Beta distribution on [0, 1] with shape parameters alpha > 0 and beta > 0.
+pub struct Beta {
+  pub alpha: F64,
+  pub beta: F64,
+  invariant alpha.is_finite() && beta.is_finite() && alpha > 0.0 && beta > 0.0
+}
+
+pub fn beta_dist(alpha: F64, beta: F64) -> Result[Beta, String] {
+  if !alpha.is_finite() || !beta.is_finite() || !(alpha > 0.0) || !(beta > 0.0) {
+    return Err("Beta requires finite alpha > 0 and beta > 0")
+  }
+  Beta.try_from(alpha, beta)
+}
+
+impl Distribution for Beta {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    Ok(self.alpha / (self.alpha + self.beta))
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    let s = self.alpha + self.beta
+    finite((self.alpha * self.beta) / (s * s * (s + 1.0)), "variance")
+  }
+}
+
+impl ContinuousDistribution for Beta {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 || xv > 1.0 { return Err("x outside Beta support [0, 1]") }
+    if xv == 0.0 {
+      if self.alpha == 1.0 { return Ok(self.beta.ln()) }
+      return Err("Beta log_pdf undefined at x = 0 for alpha != 1")
+    }
+    if xv == 1.0 {
+      if self.beta == 1.0 { return Ok(self.alpha.ln()) }
+      return Err("Beta log_pdf undefined at x = 1 for beta != 1")
+    }
+    let lp = (self.alpha - 1.0) * xv.ln() + (self.beta - 1.0) * ln_1p_f64(-xv) - ln_beta(self.alpha, self.beta)?
+    finite(lp, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 || xv > 1.0 { return Ok(0.0) }
+    if xv == 0.0 {
+      if self.alpha > 1.0 { return Ok(0.0) }
+      if self.alpha == 1.0 { return Ok(self.beta) }
+      return Err("Beta pdf diverges at x = 0 for alpha < 1")
+    }
+    if xv == 1.0 {
+      if self.beta > 1.0 { return Ok(0.0) }
+      if self.beta == 1.0 { return Ok(self.alpha) }
+      return Err("Beta pdf diverges at x = 1 for beta < 1")
+    }
+    let lp = (self.alpha - 1.0) * xv.ln() + (self.beta - 1.0) * ln_1p_f64(-xv) - ln_beta(self.alpha, self.beta)?
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Ok(0.0) }
+    if xv >= 1.0 { return Ok(1.0) }
+    beta_inc(self.alpha, self.beta, xv)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("Beta ppf expects 0 <= p <= 1")
+    }
+    if p == 0.0 { return Ok(0.0) }
+    if p == 1.0 { return Ok(1.0) }
+    beta_inc_inv(self.alpha, self.beta, p)
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    let mut r = rng
+    for _ in 0..<64 {
+      let (x, r1) = sample_gamma_unit(self.alpha, r)?
+      let (y, r2) = sample_gamma_unit(self.beta, r1)?
+      r = r2
+      if x + y > 0.0 {
+        return Ok((x / (x + y), r))
+      }
+    }
+    Err("Beta sample underflow")
+  }
+}
+
+// Exponential distribution with rate > 0 (mean = 1 / rate).
+pub struct Exponential {
+  pub rate: F64,
+  invariant rate.is_finite() && rate > 0.0
+}
+
+pub fn exponential(rate: F64) -> Result[Exponential, String] {
+  if !rate.is_finite() || !(rate > 0.0) {
+    return Err("Exponential requires finite rate > 0")
+  }
+  Exponential.try_from(rate)
+}
+
+impl Distribution for Exponential {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    finite(1.0 / self.rate, "mean")
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    finite(1.0 / (self.rate * self.rate), "variance")
+  }
+}
+
+impl ContinuousDistribution for Exponential {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 { return Err("x outside Exponential support") }
+    finite(self.rate.ln() - self.rate * xv, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < 0.0 { return Ok(0.0) }
+    Ok(self.rate * (-self.rate * xv).exp())
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Ok(0.0) }
+    Ok((-expm1_f64(-self.rate * xv)).clamp(0.0, 1.0))
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("Exponential ppf expects 0 <= p < 1")
+    }
+    if p == 0.0 { return Ok(0.0) }
+    if p == 1.0 { return Err("Exponential ppf(1.0) is infinite") }
+    finite(-ln_1p_f64(-p) / self.rate, "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    rng.next_exponential(self.rate)
+  }
+}
+
+// Log-normal distribution where ln(X) ~ Normal(mu, sigma^2).
+pub struct LogNormal {
+  pub mu: F64,
+  pub sigma: F64,
+  invariant mu.is_finite() && sigma.is_finite() && sigma > 0.0
+}
+
+pub fn log_normal(mu: F64, sigma: F64) -> Result[LogNormal, String] {
+  if !mu.is_finite() || !sigma.is_finite() || !(sigma > 0.0) {
+    return Err("LogNormal requires finite mu and sigma > 0")
+  }
+  LogNormal.try_from(mu, sigma)
+}
+
+impl Distribution for LogNormal {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    finite((self.mu + 0.5 * self.sigma * self.sigma).exp(), "mean")
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    let s2 = self.sigma * self.sigma
+    finite(expm1_f64(s2) * (2.0 * self.mu + s2).exp(), "variance")
+  }
+}
+
+impl ContinuousDistribution for LogNormal {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Err("x outside LogNormal support (x > 0)") }
+    let lnx = xv.ln()
+    let z = (lnx - self.mu) / self.sigma
+    finite(-lnx - self.sigma.ln() - 0.5 * (2.0 * F64.PI).ln() - 0.5 * z * z, "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Ok(0.0) }
+    let lnx = xv.ln()
+    let z = (lnx - self.mu) / self.sigma
+    if !z.is_finite() { return Ok(0.0) }
+    let lp = -lnx - self.sigma.ln() - 0.5 * (2.0 * F64.PI).ln() - 0.5 * z * z
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= 0.0 { return Ok(0.0) }
+    let lnx = xv.ln()
+    let z = (lnx - self.mu) / self.sigma
+    if !z.is_finite() {
+      return Ok(if lnx >= self.mu { 1.0 } else { 0.0 })
+    }
+    Ok(normal_cdf_sf(z)?.0)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("LogNormal ppf expects 0 <= p < 1")
+    }
+    if p == 0.0 { return Ok(0.0) }
+    if p == 1.0 { return Err("LogNormal ppf(1.0) is infinite") }
+    finite((self.mu + self.sigma * normal_ppf_std(p)?).exp(), "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    let (z, next) = rng.next_normal(self.mu, self.sigma)?
+    Ok((finite(z.exp(), "sample")?, next))
+  }
+}
+
+// Continuous uniform distribution on [low, high] with low < high.
+pub struct Uniform {
+  pub low: F64,
+  pub high: F64,
+  invariant low.is_finite() && high.is_finite() && low < high
+}
+
+pub fn uniform_dist(low: F64, high: F64) -> Result[Uniform, String] {
+  if !low.is_finite() || !high.is_finite() || !(low < high) {
+    return Err("Uniform requires finite low < high")
+  }
+  Uniform.try_from(low, high)
+}
+
+impl Distribution for Uniform {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    finite(self.low + 0.5 * (self.high - self.low), "mean")
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    let w = self.high - self.low
+    finite(w * w / 12.0, "variance")
+  }
+}
+
+impl ContinuousDistribution for Uniform {
+  pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < self.low || xv > self.high {
+      return Err("x outside Uniform support")
+    }
+    finite(-(self.high - self.low).ln(), "log_pdf")
+  }
+
+  pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv < self.low || xv > self.high { return Ok(0.0) }
+    finite(1.0 / (self.high - self.low), "pdf")
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    if xv <= self.low { return Ok(0.0) }
+    if xv >= self.high { return Ok(1.0) }
+    Ok((xv - self.low) / (self.high - self.low))
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("Uniform ppf expects 0 <= p <= 1")
+    }
+    if p == 0.0 { return Ok(self.low) }
+    if p == 1.0 { return Ok(self.high) }
+    finite(self.low + p * (self.high - self.low), "ppf")
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    rng.next_range(self.low, self.high)
+  }
+}
+
+// ============================================================================
+// Discrete distributions
+// ============================================================================
+
+// Binomial distribution Binomial(n, p) on {0, ..., n}.
+pub struct Binomial {
+  pub n: Int,
+  pub p: F64,
+  invariant n >= 0 && p.is_finite() && p >= 0.0 && p <= 1.0
+}
+
+pub fn binomial(n: Int, p: F64) -> Result[Binomial, String] {
+  if n < 0 || !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+    return Err("Binomial requires n >= 0 and 0 <= p <= 1")
+  }
+  Binomial.try_from(n, p)
+}
+
+impl Distribution for Binomial {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    Ok(self.n.to_f64() * self.p)
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    Ok(self.n.to_f64() * self.p * (1.0 - self.p))
+  }
+}
+
+impl DiscreteDistribution for Binomial {
+  pub fn log_pmf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 0 || k > self.n {
+      return Err("k outside Binomial support 0..=n")
+    }
+    if self.p == 0.0 {
+      return if k == 0 { Ok(0.0) } else { Err("zero probability for k > 0 when p = 0") }
+    }
+    if self.p == 1.0 {
+      return if k == self.n { Ok(0.0) } else { Err("zero probability for k < n when p = 1") }
+    }
+    let nf = self.n.to_f64()
+    let kf = k.to_f64()
+    let lp = ln_gamma(nf + 1.0)? - ln_gamma(kf + 1.0)? - ln_gamma(nf - kf + 1.0)? + kf * self.p.ln() + (nf - kf) * ln_1p_f64(-self.p)
+    finite(lp, "log_pmf")
+  }
+
+  pub fn pmf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 0 || k > self.n { return Ok(0.0) }
+    if self.p == 0.0 { return Ok(if k == 0 { 1.0 } else { 0.0 }) }
+    if self.p == 1.0 { return Ok(if k == self.n { 1.0 } else { 0.0 }) }
+    Ok(self.log_pmf(k)?.exp())
+  }
+
+  pub fn cdf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 0 { return Ok(0.0) }
+    if k >= self.n { return Ok(1.0) }
+    if self.p == 0.0 { return Ok(1.0) }
+    if self.p == 1.0 { return Ok(0.0) }
+    beta_inc((self.n - k).to_f64(), (k + 1).to_f64(), 1.0 - self.p)
+  }
+
+  pub fn ppf(self: Self, q: F64) -> Result[Int, String] {
+    if !q.is_finite() || !(q >= 0.0 && q <= 1.0) {
+      return Err("Binomial ppf expects 0 <= p <= 1")
+    }
+    if self.n == 0 || self.p == 0.0 { return Ok(0) }
+    if self.p == 1.0 { return Ok(self.n) }
+    if q == 0.0 { return Ok(0) }
+    if q == 1.0 { return Ok(self.n) }
+    let mut lo = 0
+    let mut hi = self.n
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if self.cdf(mid)? >= q {
+        hi = mid
+      } else {
+        lo = mid + 1
+      }
+    }
+    Ok(lo)
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(Int, random.Rng), String] {
+    if self.n == 0 || self.p == 0.0 { return Ok((0, rng)) }
+    if self.p == 1.0 { return Ok((self.n, rng)) }
+    let (u, next) = rng.next_f64()
+    // Exact inverse CDF search for smallest k with F(k) > u.
+    let mut lo = 0
+    let mut hi = self.n
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if self.cdf(mid)? > u {
+        hi = mid
+      } else {
+        lo = mid + 1
+      }
+    }
+    Ok((lo, next))
+  }
+}
+
+// Poisson distribution with rate lambda > 0 on {0, 1, 2, ...}.
+pub struct Poisson {
+  pub lambda: F64,
+  invariant lambda.is_finite() && lambda > 0.0
+}
+
+pub fn poisson(lambda: F64) -> Result[Poisson, String] {
+  if !lambda.is_finite() || !(lambda > 0.0) {
+    return Err("Poisson requires finite lambda > 0")
+  }
+  Poisson.try_from(lambda)
+}
+
+impl Distribution for Poisson {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    Ok(self.lambda)
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    Ok(self.lambda)
+  }
+}
+
+impl DiscreteDistribution for Poisson {
+  pub fn log_pmf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 0 { return Err("k outside Poisson support (k >= 0)") }
+    let kf = k.to_f64()
+    finite(kf * self.lambda.ln() - self.lambda - ln_gamma(kf + 1.0)?, "log_pmf")
+  }
+
+  pub fn pmf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 0 { return Ok(0.0) }
+    Ok(self.log_pmf(k)?.exp())
+  }
+
+  pub fn cdf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 0 { return Ok(0.0) }
+    gamma_inc_q((k + 1).to_f64(), self.lambda)
+  }
+
+  pub fn ppf(self: Self, p: F64) -> Result[Int, String] {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("Poisson ppf expects 0 <= p < 1")
+    }
+    if p == 0.0 { return Ok(0) }
+    if p == 1.0 { return Err("Poisson ppf(1.0) is infinite") }
+    let mut lo = 0
+    let mut hi = (self.lambda + 6.0 * self.lambda.sqrt()).ceil().to_int().unwrap_or(1)
+    if hi < 1 { hi = 1 }
+    while self.cdf(hi)? < p {
+      lo = hi
+      if hi > 1073741824 { return Err("Poisson ppf overflow") }
+      hi *= 2
+    }
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if self.cdf(mid)? >= p {
+        hi = mid
+      } else {
+        lo = mid + 1
+      }
+    }
+    Ok(lo)
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(Int, random.Rng), String] {
+    rng.next_poisson(self.lambda)
+  }
+}
+
+// Geometric distribution on {1, 2, 3, ...}: trials until the first success (SciPy `geom`).
+pub struct Geometric {
+  pub p: F64,
+  invariant p.is_finite() && p > 0.0 && p <= 1.0
+}
+
+pub fn geometric(p: F64) -> Result[Geometric, String] {
+  if !p.is_finite() || !(p > 0.0 && p <= 1.0) {
+    return Err("Geometric requires finite 0 < p <= 1")
+  }
+  Geometric.try_from(p)
+}
+
+impl Distribution for Geometric {
+  pub fn mean(self: Self) -> Result[F64, String] {
+    finite(1.0 / self.p, "mean")
+  }
+
+  pub fn variance(self: Self) -> Result[F64, String] {
+    finite((1.0 - self.p) / (self.p * self.p), "variance")
+  }
+}
+
+impl DiscreteDistribution for Geometric {
+  pub fn log_pmf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 1 { return Err("k outside Geometric support (k >= 1)") }
+    if self.p == 1.0 {
+      return if k == 1 { Ok(0.0) } else { Err("zero probability for k > 1 when p = 1") }
+    }
+    finite((k - 1).to_f64() * ln_1p_f64(-self.p) + self.p.ln(), "log_pmf")
+  }
+
+  pub fn pmf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 1 { return Ok(0.0) }
+    if self.p == 1.0 { return Ok(if k == 1 { 1.0 } else { 0.0 }) }
+    Ok(self.log_pmf(k)?.exp())
+  }
+
+  pub fn cdf(self: Self, k: Int) -> Result[F64, String] {
+    if k < 1 { return Ok(0.0) }
+    if self.p == 1.0 { return Ok(1.0) }
+    Ok((-expm1_f64(k.to_f64() * ln_1p_f64(-self.p))).clamp(0.0, 1.0))
+  }
+
+  pub fn ppf(self: Self, q: F64) -> Result[Int, String] {
+    if !q.is_finite() || !(q >= 0.0 && q <= 1.0) {
+      return Err("Geometric ppf expects 0 <= p < 1")
+    }
+    if q == 0.0 || self.p == 1.0 { return Ok(1) }
+    if q == 1.0 { return Err("Geometric ppf(1.0) is infinite for p < 1") }
+    let raw = (ln_1p_f64(-q) / ln_1p_f64(-self.p)).ceil()
+    let mut k = raw.to_int().ok_or("Geometric ppf overflow")?
+    if k < 1 { k = 1 }
+    while k > 1 && self.cdf(k - 1)? >= q { k -= 1 }
+    while self.cdf(k)? < q { k += 1 }
+    Ok(k)
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(Int, random.Rng), String] {
+    if self.p == 1.0 { return Ok((1, rng)) }
+    let (u, next) = rng.next_f64()
+    let u_pos = 1.0 - u
+    let raw = (u_pos.ln() / ln_1p_f64(-self.p)).floor()
+    let k = 1 + raw.to_int().ok_or("Geometric sample overflow")?
+    Ok((k, next))
+  }
+}
+
+// ============================================================================
+// Statistical hypothesis tests (ADR 0096)
+// ============================================================================
+
+// Pearson chi-squared goodness-of-fit test with `ddof` estimated parameters.
+pub fn chi2_gof_ddof(observed: Array[F64], expected: Array[F64], ddof: Int) -> Result[Test, String] {
+  if observed.len() != expected.len() {
+    return Err("observed and expected must have equal length")
+  }
+  let k = observed.len()
+  if k < 2 || k > 1048576 {
+    return Err("expected 2 to 1048576 categories")
+  }
+  if ddof < 0 || k - 1 - ddof <= 0 {
+    return Err("invalid ddof: degrees of freedom must be positive")
+  }
+  let mut sum_obs = 0.0
+  let mut sum_exp = 0.0
+  let mut stat = 0.0
+  for i in 0..<k {
+    let o = observed[i]
+    let e = expected[i]
+    if !o.is_finite() || o < 0.0 {
+      return Err("observed counts must be finite and non-negative")
+    }
+    if !e.is_finite() || e <= 0.0 {
+      return Err("expected counts must be finite and positive")
+    }
+    sum_obs += o
+    sum_exp += e
+    let d = o - e
+    stat += (d * d) / e
+  }
+  if !sum_obs.is_finite() || !sum_exp.is_finite() {
+    return Err("frequency totals must be finite")
+  }
+  if sum_obs <= 0.0 {
+    return Err("observed counts must have positive total")
+  }
+  let scale = sum_obs.max(sum_exp)
+  if (sum_obs - sum_exp).abs() > 1.0e-8 * scale {
+    return Err("sum of observed and expected frequencies must match")
+  }
+  let dof = (k - 1 - ddof).to_f64()
+  let s = finite(stat, "chi2 statistic")?
+  let p = gamma_inc_q(0.5 * dof, 0.5 * s)?
+  Ok(Test { statistic: s, p_value: p, dof: dof })
+}
+
+// Pearson chi-squared goodness-of-fit test (ddof = 0).
+pub fn chi2_gof(observed: Array[F64], expected: Array[F64]) -> Result[Test, String] {
+  chi2_gof_ddof(observed, expected, 0)
+}
+
+// Pearson chi-squared test of independence on an r x c contingency table.
+// Set `yates = true` to apply Yates' continuity correction on 2 x 2 tables.
+pub fn chi2_independence_with(table: Array[Array[F64]], yates: Bool) -> Result[Test, String] {
+  let rows = table.len()
+  if rows < 2 {
+    return Err("contingency table requires at least 2 rows")
+  }
+  let cols = table[0].len()
+  if cols < 2 {
+    return Err("contingency table requires at least 2 columns")
+  }
+  if rows * cols > 1048576 {
+    return Err("contingency table exceeds maximum size")
+  }
+  let mut row_sums: Array[F64] = []
+  let mut col_sums: Array[F64] = []
+  for _ in 0..<cols { col_sums = col_sums.push(0.0) }
+  let mut total = 0.0
+  for i in 0..<rows {
+    if table[i].len() != cols {
+      return Err("contingency table must be rectangular")
+    }
+    let mut rs = 0.0
+    for j in 0..<cols {
+      let v = table[i][j]
+      if !v.is_finite() || v < 0.0 {
+        return Err("contingency table entries must be finite and non-negative")
+      }
+      rs += v
+      col_sums[j] += v
+    }
+    if rs <= 0.0 {
+      return Err("contingency table row sum must be positive")
+    }
+    row_sums = row_sums.push(rs)
+    total += rs
+  }
+  for j in 0..<cols {
+    if col_sums[j] <= 0.0 {
+      return Err("contingency table column sum must be positive")
+    }
+  }
+  let apply_yates = yates && rows == 2 && cols == 2
+  let mut stat = 0.0
+  for i in 0..<rows {
+    for j in 0..<cols {
+      let expected = (row_sums[i] * col_sums[j]) / total
+      let diff = (table[i][j] - expected).abs()
+      let adj = if apply_yates { (diff - 0.5).max(0.0) } else { diff }
+      stat += (adj * adj) / expected
+    }
+  }
+  let dof = ((rows - 1) * (cols - 1)).to_f64()
+  let s = finite(stat, "chi2 statistic")?
+  let p = gamma_inc_q(0.5 * dof, 0.5 * s)?
+  Ok(Test { statistic: s, p_value: p, dof: dof })
+}
+
+// Pearson chi-squared test of independence (without Yates' correction).
+pub fn chi2_independence(table: Array[Array[F64]]) -> Result[Test, String] {
+  chi2_independence_with(table, false)
+}
+
+// One-way ANOVA F-test across k >= 2 independent groups.
+// `Test.dof` records the between-groups degrees of freedom (k - 1).
+pub fn anova_oneway(groups: Array[Array[F64]]) -> Result[Test, String] {
+  let k = groups.len()
+  if k < 2 {
+    return Err("anova_oneway requires at least 2 groups")
+  }
+  let mut total_n = 0
+  let mut grand_mean = 0.0
+  let mut group_means: Array[F64] = []
+  let mut ssw = 0.0
+  for g in 0..<k {
+    let xs = groups[g]
+    if xs.is_empty() {
+      return Err("each group must be non-empty")
+    }
+    if total_n + xs.len() > 1048576 {
+      return Err("total sample count exceeds 1048576")
+    }
+    let mut gm = 0.0
+    let mut gm2 = 0.0
+    for i in 0..<xs.len() {
+      let x = xs[i]
+      if !x.is_finite() {
+        return Err("non-finite sample")
+      }
+      total_n += 1
+      grand_mean += (x - grand_mean) / total_n.to_f64()
+      let d = x - gm
+      gm += d / (i + 1).to_f64()
+      gm2 += d * (x - gm)
+    }
+    group_means = group_means.push(gm)
+    ssw += gm2
+  }
+  if total_n <= k {
+    return Err("anova_oneway requires more total samples than groups")
+  }
+  let mut ssb = 0.0
+  for g in 0..<k {
+    let d = group_means[g] - grand_mean
+    ssb += groups[g].len().to_f64() * d * d
+  }
+  let df1 = (k - 1).to_f64()
+  let df2 = (total_n - k).to_f64()
+  if ssw == 0.0 {
+    return Err(if ssb == 0.0 { "zero variance" } else { "zero within-group variance" })
+  }
+  let f_stat = finite((ssb / df1) / (ssw / df2), "F statistic")?
+  let p = beta_inc(0.5 * df2, 0.5 * df1, df2 / (df2 + df1 * f_stat))?
+  Ok(Test { statistic: f_stat, p_value: p, dof: df1 })
+}
+
+// Compute 1-based average ranks and tie sum T = sum(t^3 - t).
+fn ranks_and_tie_sum(xs: Array[F64]) -> Result[(Array[F64], F64, Bool), String] {
+  sample(xs, 1)?
+  let n = xs.len()
+  let mut order: Array[Int] = []
+  let mut ranks: Array[F64] = []
+  for i in 0..<n {
+    order = order.push(i)
+    ranks = ranks.push(0.0)
+  }
+  order = order.sort_by_key(fn(i: Int) { xs[i] })
+  let mut tie_sum = 0.0
+  let mut has_ties = false
+  let mut i = 0
+  while i < n {
+    let mut j = i
+    while j + 1 < n && xs[order[j + 1]] == xs[order[i]] { j += 1 }
+    let average = (i + j + 2).to_f64() / 2.0
+    for k in i..=j { ranks[order[k]] = average }
+    if j > i {
+      has_ties = true
+      let t = (j - i + 1).to_f64()
+      tie_sum += t * t * t - t
+    }
+    i = j + 1
+  }
+  Ok((ranks, tie_sum, has_ties))
+}
+
+// Exact two-sided Mann-Whitney U p-value for small untied samples (n1, n2 <= 8).
+fn mann_whitney_exact_p(n1: Int, n2: Int, u1: Int) -> F64 {
+  let u_max = n1 * n2
+  let stride = u_max + 1
+  let mut dp: Array[F64] = []
+  for _ in 0..<((n1 + 1) * stride) { dp = dp.push(0.0) }
+  dp[0] = 1.0
+  let total_n = n1 + n2
+  for pos in 1..=total_n {
+    let k_hi = if pos < n1 { pos } else { n1 }
+    let mut k = k_hi
+    while k >= 1 {
+      let add = pos - k
+      let mut u = u_max
+      while u >= add {
+        dp[k * stride + u] += dp[(k - 1) * stride + (u - add)]
+        u -= 1
+      }
+      k -= 1
+    }
+  }
+  let mut total_ways = 0.0
+  for u in 0..=u_max { total_ways += dp[n1 * stride + u] }
+  let u_min = if u1 < u_max - u1 { u1 } else { u_max - u1 }
+  let mut tail = 0.0
+  for u in 0..=u_min { tail += dp[n1 * stride + u] }
+  (2.0 * tail / total_ways).clamp(0.0, 1.0)
+}
+
+// Two-sided Mann-Whitney U test (matches SciPy `mannwhitneyu` auto exact/asymptotic).
+pub fn mann_whitney_u(a: Array[F64], b: Array[F64]) -> Result[Test, String] {
+  sample(a, 1)?
+  sample(b, 1)?
+  let n1 = a.len()
+  let n2 = b.len()
+  if n1 + n2 > 1048576 {
+    return Err("combined sample exceeds 1048576")
+  }
+  let pooled = a.concat(b)
+  let (ranks, tie_sum, has_ties) = ranks_and_tie_sum(pooled)?
+  let mut r1 = 0.0
+  for i in 0..<n1 { r1 += ranks[i] }
+  let n1f = n1.to_f64()
+  let n2f = n2.to_f64()
+  let u1 = r1 - 0.5 * n1f * (n1f + 1.0)
+  if !has_ties && n1 <= 8 && n2 <= 8 {
+    let u_int = u1.round().to_int().unwrap_or(0)
+    return Ok(Test { statistic: u1, p_value: mann_whitney_exact_p(n1, n2, u_int), dof: 0.0 })
+  }
+  let nf = (n1 + n2).to_f64()
+  let mu = 0.5 * n1f * n2f
+  let var_u = (n1f * n2f / 12.0) * ((nf + 1.0) - tie_sum / (nf * (nf - 1.0)))
+  if var_u <= 0.0 {
+    return Ok(Test { statistic: u1, p_value: 1.0, dof: 0.0 })
+  }
+  let sigma = var_u.sqrt()
+  let z = ((u1 - mu).abs() - 0.5).max(0.0) / sigma
+  let p = (2.0 * normal_cdf_sf(z)?.1).clamp(0.0, 1.0)
+  Ok(Test { statistic: u1, p_value: p, dof: 0.0 })
+}
+
+// Exact two-sided Wilcoxon signed-rank p-value for untied n <= 25.
+fn wilcoxon_exact_p(n: Int, w: Int) -> F64 {
+  let s_max = (n * (n + 1)) / 2
+  let mut dp: Array[F64] = []
+  for _ in 0..=(s_max) { dp = dp.push(0.0) }
+  dp[0] = 1.0
+  for k in 1..=n {
+    let mut s = s_max
+    while s >= k {
+      dp[s] += dp[s - k]
+      s -= 1
+    }
+  }
+  let mut total = 1.0
+  for _ in 0..<n { total *= 2.0 }
+  let w_min = if w < s_max - w { w } else { s_max - w }
+  let mut tail = 0.0
+  for s in 0..=w_min { tail += dp[s] }
+  (2.0 * tail / total).clamp(0.0, 1.0)
+}
+
+// Two-sided one-sample Wilcoxon signed-rank test against zero.
+pub fn wilcoxon_1samp(diffs: Array[F64]) -> Result[Test, String] {
+  sample(diffs, 1)?
+  let mut nz_abs: Array[F64] = []
+  let mut nz_pos: Array[Bool] = []
+  for d in diffs {
+    if d != 0.0 {
+      nz_abs = nz_abs.push(d.abs())
+      nz_pos = nz_pos.push(d > 0.0)
+    }
+  }
+  let n = nz_abs.len()
+  if n == 0 {
+    return Err("all differences are zero")
+  }
+  let (ranks, tie_sum, has_ties) = ranks_and_tie_sum(nz_abs)?
+  let mut w_plus = 0.0
+  let mut w_minus = 0.0
+  for i in 0..<n {
+    if nz_pos[i] { w_plus += ranks[i] } else { w_minus += ranks[i] }
+  }
+  let w = w_plus.min(w_minus)
+  if !has_ties && n <= 25 {
+    let w_int = w.round().to_int().unwrap_or(0)
+    return Ok(Test { statistic: w, p_value: wilcoxon_exact_p(n, w_int), dof: 0.0 })
+  }
+  let nf = n.to_f64()
+  let mu = 0.25 * nf * (nf + 1.0)
+  let var_w = (nf * (nf + 1.0) * (2.0 * nf + 1.0)) / 24.0 - tie_sum / 48.0
+  if var_w <= 0.0 {
+    return Ok(Test { statistic: w, p_value: 1.0, dof: 0.0 })
+  }
+  let z = (w - mu).abs() / var_w.sqrt()
+  let p = (2.0 * normal_cdf_sf(z)?.1).clamp(0.0, 1.0)
+  Ok(Test { statistic: w, p_value: p, dof: 0.0 })
+}
+
+// Two-sided paired Wilcoxon signed-rank test on differences a[i] - b[i].
+pub fn wilcoxon(a: Array[F64], b: Array[F64]) -> Result[Test, String] {
+  if a.len() != b.len() {
+    return Err("paired samples differ in length")
+  }
+  sample(a, 1)?
+  sample(b, 1)?
+  let mut diffs: Array[F64] = []
+  for i in 0..<a.len() { diffs = diffs.push(a[i] - b[i]) }
+  wilcoxon_1samp(diffs)
+}
+
+// Kruskal-Wallis H test across k >= 2 independent groups (with tie correction).
+pub fn kruskal_wallis(groups: Array[Array[F64]]) -> Result[Test, String] {
+  let k = groups.len()
+  if k < 2 {
+    return Err("kruskal_wallis requires at least 2 groups")
+  }
+  let mut pooled: Array[F64] = []
+  for g in 0..<k {
+    let xs = groups[g]
+    sample(xs, 1)?
+    if pooled.len() + xs.len() > 1048576 {
+      return Err("total sample count exceeds 1048576")
+    }
+    pooled = pooled.concat(xs)
+  }
+  let n = pooled.len()
+  let nf = n.to_f64()
+  let (ranks, tie_sum, _) = ranks_and_tie_sum(pooled)?
+  let tie_denom = nf * nf * nf - nf
+  let c_tie = 1.0 - tie_sum / tie_denom
+  if c_tie <= 0.0 {
+    return Err("all values are identical")
+  }
+  let mut sum_sq = 0.0
+  let mut offset = 0
+  for g in 0..<k {
+    let ng = groups[g].len()
+    let mut rg = 0.0
+    for i in 0..<ng { rg += ranks[offset + i] }
+    sum_sq += (rg * rg) / ng.to_f64()
+    offset += ng
+  }
+  let h_raw = (12.0 / (nf * (nf + 1.0))) * sum_sq - 3.0 * (nf + 1.0)
+  let h = (h_raw / c_tie).max(0.0)
+  let dof = (k - 1).to_f64()
+  let s = finite(h, "H statistic")?
+  let p = gamma_inc_q(0.5 * dof, 0.5 * s)?
+  Ok(Test { statistic: s, p_value: p, dof: dof })
+}
+
+// Asymptotic Kolmogorov distribution survival function P(K >= x).
+fn ks_asymp_sf(x: F64) -> F64 {
+  if x <= 0.0 { return 1.0 }
+  if x >= 6.0 { return 0.0 }
+  if x < 0.27 {
+    let c = (2.0 * F64.PI).sqrt() / x
+    let base = -(F64.PI * F64.PI) / (8.0 * x * x)
+    let mut sum = 0.0
+    for k in 1..=20 {
+      let odd = (2 * k - 1).to_f64()
+      let term = (odd * odd * base).exp()
+      sum += term
+      if term < 1.0e-16 * sum { break }
+    }
+    return (1.0 - c * sum).clamp(0.0, 1.0)
+  }
+  let mut sum = 0.0
+  let mut sign = 1.0
+  let x2 = -2.0 * x * x
+  for k in 1..=100 {
+    let kf = k.to_f64()
+    let term = (kf * kf * x2).exp()
+    sum += sign * term
+    sign = -sign
+    if term < 1.0e-16 { break }
+  }
+  (2.0 * sum).clamp(0.0, 1.0)
+}
+
+// Flat m x m matrix multiplication for Marsaglia-Tsang-Wang KS exact p-value.
+fn ks_matmul(a: Array[F64], b: Array[F64], m: Int) -> Array[F64] {
+  let mut c: Array[F64] = []
+  for _ in 0..<(m * m) { c = c.push(0.0) }
+  for i in 0..<m {
+    let row = i * m
+    for l in 0..<m {
+      let ail = a[row + l]
+      if ail == 0.0 { continue }
+      let brow = l * m
+      for j in 0..<m {
+        c[row + j] += ail * b[brow + j]
+      }
+    }
+  }
+  c
+}
+
+fn ks_rescale(mat: Array[F64], m: Int, pivot: Int, exp10: Int) -> (Array[F64], Int) {
+  let v = mat[pivot]
+  if v > 1.0e140 {
+    let mut out = mat
+    for i in 0..<(m * m) { out[i] *= 1.0e-140 }
+    return (out, exp10 + 140)
+  }
+  if v > 0.0 && v < 1.0e-140 {
+    let mut out = mat
+    for i in 0..<(m * m) { out[i] *= 1.0e140 }
+    return (out, exp10 - 140)
+  }
+  (mat, exp10)
+}
+
+// Exact two-sided one-sample KS p-value via Marsaglia, Tsang & Wang (2003).
+fn ks_1samp_exact_sf(n: Int, d: F64) -> F64 {
+  if d <= 0.0 { return 1.0 }
+  if d >= 1.0 { return 0.0 }
+  let nf = n.to_f64()
+  let k = (nf * d).floor().to_int().unwrap_or(0) + 1
+  let m = 2 * k - 1
+  let h = k.to_f64() - nf * d
+  let mut mat: Array[F64] = []
+  for _ in 0..<(m * m) { mat = mat.push(0.0) }
+  for i in 0..<m {
+    for j in 0..<m {
+      if i - j + 1 >= 0 {
+        mat[i * m + j] = 1.0
+      }
+    }
+  }
+  for i in 0..<m {
+    mat[i * m] -= h.powi(i + 1)
+    mat[(m - 1) * m + i] -= h.powi(m - i)
+  }
+  if 2.0 * h - 1.0 > 0.0 {
+    mat[(m - 1) * m] += (2.0 * h - 1.0).powi(m)
+  }
+  for i in 0..<m {
+    for j in 0..<m {
+      if i - j + 1 > 0 {
+        let mut g = 1
+        while g <= i - j + 1 {
+          mat[i * m + j] /= g.to_f64()
+          g += 1
+        }
+      }
+    }
+  }
+  let pivot = (k - 1) * m + (k - 1)
+  let mut res: Array[F64] = []
+  for i in 0..<m {
+    for j in 0..<m { res = res.push(if i == j { 1.0 } else { 0.0 }) }
+  }
+  let mut e_res = 0
+  let mut base = mat
+  let mut e_base = 0
+  let mut exp_n = n
+  while exp_n > 0 {
+    if exp_n % 2 == 1 {
+      let (r1, e1) = ks_rescale(ks_matmul(res, base, m), m, pivot, e_res + e_base)
+      res = r1
+      e_res = e1
+    }
+    exp_n = exp_n / 2
+    if exp_n > 0 {
+      let (b1, e2) = ks_rescale(ks_matmul(base, base, m), m, pivot, e_base * 2)
+      base = b1
+      e_base = e2
+    }
+  }
+  let mut s = res[pivot]
+  for i in 1..=n {
+    s = s * i.to_f64() / nf
+    if s > 0.0 && s < 1.0e-140 {
+      s *= 1.0e140
+      e_res -= 140
+    }
+  }
+  let cdf_v = s * (10.0).powi(e_res)
+  (1.0 - cdf_v).clamp(0.0, 1.0)
+}
+
+// Exact two-sided two-sample KS p-value via Hodges (1958) lattice path counting (n1, n2 <= 50).
+fn ks_2samp_exact_sf(n1: Int, n2: Int, d: F64) -> F64 {
+  if d <= 0.0 { return 1.0 }
+  if d > 1.0 { return 0.0 }
+  let thresh = d * (n1 * n2).to_f64() - 1.0e-9
+  let mut dp: Array[F64] = []
+  for _ in 0..=n2 { dp = dp.push(0.0) }
+  for i in 0..=n1 {
+    let mut next_dp: Array[F64] = []
+    for _ in 0..=n2 { next_dp = next_dp.push(0.0) }
+    for j in 0..=n2 {
+      let diff = (i * n2 - j * n1).to_f64().abs()
+      if diff < thresh {
+        if i == 0 && j == 0 {
+          next_dp[j] = 1.0
+        } else {
+          let mut v = 0.0
+          if i > 0 { v += dp[j] }
+          if j > 0 { v += next_dp[j - 1] }
+          next_dp[j] = v
+        }
+      }
+    }
+    dp = next_dp
+  }
+  // Binomial coefficient C(n1 + n2, min(n1, n2)) in F64 (exact/accurate up to n1=n2=50 < 1e30).
+  let r = if n1 < n2 { n1 } else { n2 }
+  let mut total = 1.0
+  for i in 1..=r {
+    total = total * (n1 + n2 - r + i).to_f64() / i.to_f64()
+  }
+  (1.0 - dp[n2] / total).clamp(0.0, 1.0)
+}
+
+// One-sample two-sided Kolmogorov-Smirnov goodness-of-fit test against a continuous distribution.
+pub fn ks_1samp[D: ContinuousDistribution](xs: Array[F64], dist: D) -> Result[Test, String] {
+  sample(xs, 1)?
+  let n = xs.len()
+  let nf = n.to_f64()
+  let s = xs.sorted()
+  let mut d_max = 0.0
+  for i in 0..<n {
+    let f = dist.cdf(s[i])?
+    let d_plus = ((i + 1).to_f64() / nf) - f
+    let d_minus = f - (i.to_f64() / nf)
+    if d_plus > d_max { d_max = d_plus }
+    if d_minus > d_max { d_max = d_minus }
+  }
+  let k_dim = 2 * ((nf * d_max).floor().to_int().unwrap_or(0) + 1) - 1
+  let p = if n <= 40 && k_dim <= 45 {
+    ks_1samp_exact_sf(n, d_max)
+  } else {
+    let en = nf.sqrt()
+    ks_asymp_sf((en + 0.12 + 0.11 / en) * d_max)
+  }
+  Ok(Test { statistic: d_max, p_value: p, dof: 0.0 })
+}
+
+// Two-sample two-sided Kolmogorov-Smirnov test comparing two empirical distributions.
+pub fn ks_2samp(a: Array[F64], b: Array[F64]) -> Result[Test, String] {
+  sample(a, 1)?
+  sample(b, 1)?
+  let n1 = a.len()
+  let n2 = b.len()
+  let sa = a.sorted()
+  let sb = b.sorted()
+  let n1f = n1.to_f64()
+  let n2f = n2.to_f64()
+  let mut i = 0
+  let mut j = 0
+  let mut d_max = 0.0
+  while i < n1 || j < n2 {
+    let cur = if i >= n1 {
+      sb[j]
+    } else if j >= n2 {
+      sa[i]
+    } else if sa[i] < sb[j] {
+      sa[i]
+    } else {
+      sb[j]
+    }
+    while i < n1 && sa[i] == cur { i += 1 }
+    while j < n2 && sb[j] == cur { j += 1 }
+    let diff = (i.to_f64() / n1f - j.to_f64() / n2f).abs()
+    if diff > d_max { d_max = diff }
+  }
+  let p = if n1 <= 50 && n2 <= 50 {
+    ks_2samp_exact_sf(n1, n2, d_max)
+  } else {
+    let n_eff = (n1f * n2f) / (n1f + n2f)
+    let en = n_eff.sqrt()
+    ks_asymp_sf((en + 0.12 + 0.11 / en) * d_max)
+  }
+  Ok(Test { statistic: d_max, p_value: p, dof: 0.0 })
+}
+
+// ============================================================================
+// Multiple-testing p-value corrections (ADR 0096)
+// ============================================================================
+
+fn validate_p_values(ps: Array[F64]) -> Result[Unit, String] {
+  if ps.is_empty() || ps.len() > 1048576 {
+    return Err("expected 1 to 1048576 p-values")
+  }
+  for p in ps {
+    if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
+      return Err("p-values must be finite and in [0, 1]")
+    }
+  }
+  Ok(())
+}
+
+// Bonferroni family-wise error rate adjustment: min(1, m * p_i).
+pub fn bonferroni(p_values: Array[F64]) -> Result[Array[F64], String] {
+  validate_p_values(p_values)?
+  let m = p_values.len().to_f64()
+  Ok(p_values.iter().map(fn(p: F64) { (m * p).min(1.0) }).collect())
+}
+
+// Holm-Bonferroni step-down family-wise error rate adjustment.
+pub fn holm(p_values: Array[F64]) -> Result[Array[F64], String] {
+  validate_p_values(p_values)?
+  let m = p_values.len()
+  let mut order: Array[Int] = []
+  let mut out: Array[F64] = []
+  for i in 0..<m {
+    order = order.push(i)
+    out = out.push(0.0)
+  }
+  order = order.sort_by_key(fn(i: Int) { p_values[i] })
+  let mut prev = 0.0
+  for k in 0..<m {
+    let idx = order[k]
+    let adj = ((m - k).to_f64() * p_values[idx]).max(prev).min(1.0)
+    out[idx] = adj
+    prev = adj
+  }
+  Ok(out)
+}
+
+// Benjamini-Hochberg step-up false discovery rate (FDR) adjustment.
+pub fn benjamini_hochberg(p_values: Array[F64]) -> Result[Array[F64], String] {
+  validate_p_values(p_values)?
+  let m = p_values.len()
+  let mf = m.to_f64()
+  let mut order: Array[Int] = []
+  let mut out: Array[F64] = []
+  for i in 0..<m {
+    order = order.push(i)
+    out = out.push(0.0)
+  }
+  order = order.sort_by_key(fn(i: Int) { p_values[i] })
+  let mut next_val = 1.0
+  let mut k = m - 1
+  while k >= 0 {
+    let idx = order[k]
+    let adj = ((mf / (k + 1).to_f64()) * p_values[idx]).min(next_val).min(1.0)
+    out[idx] = adj
+    next_val = adj
+    k -= 1
+  }
+  Ok(out)
+}
+
+// ============================================================================
+// Kernel Density Estimation (Gaussian kernel, Scott & Silverman rules)
+// ============================================================================
+
+pub enum BandwidthRule {
+  Scott,
+  Silverman,
+  Fixed(F64),
+}
+
+pub struct Kde {
+  pub samples: Array[F64],
+  pub bandwidth: F64,
+  invariant samples.len() >= 2 && samples.len() <= 65536 && bandwidth.is_finite() && bandwidth > 0.0 && finite_all(samples)
+}
+
+// Fit a 1D Gaussian kernel density estimator using Scott, Silverman, or fixed bandwidth.
+// Scott: h = s * n^(-1/5). Silverman (SciPy gaussian_kde): h = s * (3n/4)^(-1/5).
+pub fn kde(xs: Array[F64], rule: BandwidthRule) -> Result[Kde, String] {
+  if xs.len() < 2 || xs.len() > 65536 {
+    return Err("kde requires 2 to 65536 samples")
+  }
+  sample(xs, 2)?
+  let nf = xs.len().to_f64()
+  let h = match rule {
+    Scott => {
+      let s = std(xs, 1)?
+      if s == 0.0 { return Err("zero variance for automatic bandwidth") }
+      s * nf.pow(-0.2)
+    },
+    Silverman => {
+      let s = std(xs, 1)?
+      if s == 0.0 { return Err("zero variance for automatic bandwidth") }
+      s * (0.75 * nf).pow(-0.2)
+    },
+    Fixed(bw) => {
+      if !bw.is_finite() || !(bw > 0.0) {
+        return Err("fixed bandwidth must be positive and finite")
+      }
+      bw
+    },
+  }
+  Kde.try_from(xs, finite(h, "bandwidth")?)
+}
+
+impl Kde {
+  pub fn log_evaluate(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let n = self.samples.len()
+    let mut max_q = -1.0 / 0.0
+    let mut qs: Array[F64] = []
+    for i in 0..<n {
+      let z = (xv - self.samples[i]) / self.bandwidth
+      let q = if z.is_finite() { -0.5 * z * z } else { -1.0 / 0.0 }
+      if q > max_q { max_q = q }
+      qs = qs.push(q)
+    }
+    if !max_q.is_finite() {
+      return Err("Kde log_evaluate underflow")
+    }
+    let mut sum_exp = 0.0
+    for q in qs {
+      let d = q - max_q
+      if d > -745.0 { sum_exp += d.exp() }
+    }
+    let norm = n.to_f64().ln() + self.bandwidth.ln() + 0.5 * (2.0 * F64.PI).ln()
+    finite(max_q + sum_exp.ln() - norm, "log_evaluate")
+  }
+
+  pub fn evaluate(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let n = self.samples.len()
+    let mut max_q = -1.0 / 0.0
+    let mut qs: Array[F64] = []
+    for i in 0..<n {
+      let z = (xv - self.samples[i]) / self.bandwidth
+      let q = if z.is_finite() { -0.5 * z * z } else { -1.0 / 0.0 }
+      if q > max_q { max_q = q }
+      qs = qs.push(q)
+    }
+    if !max_q.is_finite() {
+      return Ok(0.0)
+    }
+    let mut sum_exp = 0.0
+    for q in qs {
+      let d = q - max_q
+      if d > -745.0 { sum_exp += d.exp() }
+    }
+    let norm = n.to_f64().ln() + self.bandwidth.ln() + 0.5 * (2.0 * F64.PI).ln()
+    let lp = max_q + sum_exp.ln() - norm
+    if lp < -745.0 { return Ok(0.0) }
+    finite(lp.exp(), "evaluate")
+  }
+
+  pub fn evaluate_many(self: Self, points: Array[F64]) -> Result[Array[F64], String] {
+    let mut out: Array[F64] = []
+    for x in points {
+      out = out.push(self.evaluate(x)?)
+    }
+    Ok(out)
+  }
+
+  pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
+    let xv = finite(x, "x")?
+    let n = self.samples.len()
+    let mut sum = 0.0
+    for i in 0..<n {
+      let z = (xv - self.samples[i]) / self.bandwidth
+      if !z.is_finite() {
+        if xv >= self.samples[i] { sum += 1.0 }
+      } else {
+        sum += normal_cdf_sf(z)?.0
+      }
+    }
+    Ok((sum / n.to_f64()).clamp(0.0, 1.0))
+  }
+
+  pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
+    let (idx, r1) = rng.next_index(self.samples.len())?
+    let (z, r2) = r1.next_normal(0.0, self.bandwidth)?
+    Ok((finite(self.samples[idx] + z, "sample")?, r2))
+  }
+}
+
+// ============================================================================
+// Bootstrap confidence intervals (ADR 0096)
+// ============================================================================
+
+pub struct BootstrapInterval {
+  pub estimate: F64,
+  pub lower: F64,
+  pub upper: F64,
+  pub std_error: F64,
+  pub confidence: F64,
+  pub resamples: Int,
+}
+
+// Nonparametric percentile bootstrap confidence interval using an explicit `std.random.Rng`.
+pub fn bootstrap_ci(
+  xs: Array[F64],
+  statistic: fn(Array[F64]) -> Result[F64, String],
+  resamples: Int,
+  confidence: F64,
+  rng: random.Rng,
+) -> Result[(BootstrapInterval, random.Rng), String] {
+  if xs.len() < 2 || xs.len() > 65536 {
+    return Err("bootstrap_ci requires 2 to 65536 samples")
+  }
+  sample(xs, 2)?
+  if resamples < 2 || resamples > 100000 {
+    return Err("resamples must be in 2..=100000")
+  }
+  if !confidence.is_finite() || !(confidence > 0.0 && confidence < 1.0) {
+    return Err("confidence must be finite and in (0, 1)")
+  }
+  let estimate = finite(statistic(xs)?, "bootstrap estimate")?
+  let n = xs.len()
+  let mut boots: Array[F64] = []
+  let mut r = rng
+  for _ in 0..<resamples {
+    let mut draw: Array[F64] = []
+    for _ in 0..<n {
+      let (idx, next) = r.next_index(n)?
+      draw = draw.push(xs[idx])
+      r = next
+    }
+    let val = finite(statistic(draw)?, "bootstrap resample")?
+    boots = boots.push(val)
+  }
+  let alpha = 1.0 - confidence
+  let lower = quantile(boots, 0.5 * alpha)?
+  let upper = quantile(boots, 1.0 - 0.5 * alpha)?
+  let se = std(boots, 1)?
+  Ok((
+    BootstrapInterval {
+      estimate: estimate,
+      lower: lower,
+      upper: upper,
+      std_error: se,
+      confidence: confidence,
+      resamples: resamples,
+    },
+    r,
+  ))
+}
+
+// ============================================================================
+// MCMC: Metropolis-Hastings and basic HMC (ADR 0096)
+// ============================================================================
+
+pub struct McmcOptions {
+  pub samples: Int,
+  pub burn_in: Int,
+  pub thin: Int,
+  pub proposal_std: F64,
+  invariant samples >= 1 && samples <= 100000 && burn_in >= 0 && burn_in <= 100000 && thin >= 1 && thin <= 1000 && proposal_std.is_finite() && proposal_std > 0.0
+}
+
+pub fn mcmc_options(samples: Int, burn_in: Int, thin: Int, proposal_std: F64) -> Result[McmcOptions, String] {
+  if samples < 1 || samples > 100000 || burn_in < 0 || burn_in > 100000 || thin < 1 || thin > 1000 {
+    return Err("invalid MCMC step parameters")
+  }
+  if !proposal_std.is_finite() || !(proposal_std > 0.0) {
+    return Err("proposal_std must be positive and finite")
+  }
+  McmcOptions.try_from(samples, burn_in, thin, proposal_std)
+}
+
+pub struct McmcChain {
+  pub samples: Array[Array[F64]],
+  pub log_probs: Array[F64],
+  pub acceptance_rate: F64,
+}
+
+// Random-walk Metropolis-Hastings with isotropic Gaussian proposal and explicit `Rng`.
+// Proposals where `log_density` returns `Err` (outside support) are rejected cleanly.
+pub fn metropolis_hastings(
+  log_density: fn(Array[F64]) -> Result[F64, String],
+  initial: Array[F64],
+  options: McmcOptions,
+  rng: random.Rng,
+) -> Result[(McmcChain, random.Rng), String] {
+  if initial.is_empty() || initial.len() > 1024 {
+    return Err("initial state must have 1 to 1024 dimensions")
+  }
+  sample(initial, 1)?
+  let total_steps = options.burn_in + options.samples * options.thin
+  if total_steps > 500000 {
+    return Err("total MCMC steps exceed 500000 limit")
+  }
+  let dim = initial.len()
+  let mut cur = initial
+  let mut cur_lp = finite(log_density(cur)?, "initial log density")?
+  let mut r = rng
+  let mut accepted = 0
+  let mut kept_samples: Array[Array[F64]] = []
+  let mut kept_lps: Array[F64] = []
+  for step in 0..<total_steps {
+    let mut prop: Array[F64] = []
+    for j in 0..<dim {
+      let (eps, next) = r.next_normal(0.0, options.proposal_std)?
+      prop = prop.push(cur[j] + eps)
+      r = next
+    }
+    let (u, r_after) = r.next_f64()
+    r = r_after
+    match log_density(prop) {
+      Ok(prop_lp) => {
+        if prop_lp.is_finite() {
+          let log_alpha = prop_lp - cur_lp
+          if log_alpha >= 0.0 || (1.0 - u).ln() < log_alpha {
+            cur = prop
+            cur_lp = prop_lp
+            accepted += 1
+          }
+        }
+      },
+      Err(_) => {},
+    }
+    if step >= options.burn_in && (step - options.burn_in) % options.thin == 0 {
+      kept_samples = kept_samples.push(cur)
+      kept_lps = kept_lps.push(cur_lp)
+    }
+  }
+  let rate = accepted.to_f64() / total_steps.to_f64()
+  Ok((McmcChain { samples: kept_samples, log_probs: kept_lps, acceptance_rate: rate }, r))
+}
+
+pub struct HmcOptions {
+  pub samples: Int,
+  pub burn_in: Int,
+  pub step_size: F64,
+  pub leapfrog_steps: Int,
+  invariant samples >= 1 && samples <= 50000 && burn_in >= 0 && burn_in <= 50000 && step_size.is_finite() && step_size > 0.0 && leapfrog_steps >= 1 && leapfrog_steps <= 200
+}
+
+pub fn hmc_options(samples: Int, burn_in: Int, step_size: F64, leapfrog_steps: Int) -> Result[HmcOptions, String] {
+  if samples < 1 || samples > 50000 || burn_in < 0 || burn_in > 50000 || leapfrog_steps < 1 || leapfrog_steps > 200 {
+    return Err("invalid HMC step parameters")
+  }
+  if !step_size.is_finite() || !(step_size > 0.0) {
+    return Err("step_size must be positive and finite")
+  }
+  HmcOptions.try_from(samples, burn_in, step_size, leapfrog_steps)
+}
+
+// Basic Hamiltonian Monte Carlo using Shiki's reverse-mode autodiff (`value_and_grad`)
+// with fixed leapfrog step size and unit identity mass matrix.
+pub fn hmc(
+  log_density: fn(Array[F64]) -> F64,
+  initial: Array[F64],
+  options: HmcOptions,
+  rng: random.Rng,
+) -> Result[(McmcChain, random.Rng), String] {
+  if initial.is_empty() || initial.len() > 256 {
+    return Err("initial state must have 1 to 256 dimensions")
+  }
+  sample(initial, 1)?
+  let total_steps = options.burn_in + options.samples
+  if total_steps > 50000 {
+    return Err("total HMC steps exceed 50000 limit")
+  }
+  let dim = initial.len()
+  let (init_lp, init_grad) = initial.value_and_grad(log_density)?
+  if !finite_all(init_grad) {
+    return Err("initial gradient must be finite")
+  }
+  let mut cur_q = initial
+  let mut cur_lp = finite(init_lp, "initial log density")?
+  let mut cur_grad = init_grad
+  let mut r = rng
+  let mut accepted = 0
+  let mut kept_samples: Array[Array[F64]] = []
+  let mut kept_lps: Array[F64] = []
+  let eps = options.step_size
+  for step in 0..<total_steps {
+    let mut p: Array[F64] = []
+    let mut k0 = 0.0
+    for _ in 0..<dim {
+      let (pj, next) = r.next_normal(0.0, 1.0)?
+      p = p.push(pj)
+      k0 += 0.5 * pj * pj
+      r = next
+    }
+    let mut q = cur_q
+    let mut g = cur_grad
+    let mut lp = cur_lp
+    let mut valid = true
+    // Initial half-step for momentum
+    for j in 0..<dim { p[j] += 0.5 * eps * g[j] }
+    for l in 0..<options.leapfrog_steps {
+      for j in 0..<dim { q[j] += eps * p[j] }
+      if !finite_all(q) {
+        valid = false
+        break
+      }
+      match q.value_and_grad(log_density) {
+        Ok(vg) => {
+          let next_lp = vg.0
+          let next_g = vg.1
+          if !finite_all(q) || !next_lp.is_finite() || !finite_all(next_g) {
+            valid = false
+            break
+          }
+          lp = next_lp
+          g = next_g
+          if l + 1 < options.leapfrog_steps {
+            for j in 0..<dim { p[j] += eps * g[j] }
+          } else {
+            for j in 0..<dim { p[j] += 0.5 * eps * g[j] }
+          }
+        },
+        Err(_) => {
+          valid = false
+          break
+        },
+      }
+    }
+    let (u, r_after) = r.next_f64()
+    r = r_after
+    if valid {
+      let mut k1 = 0.0
+      for j in 0..<dim { k1 += 0.5 * p[j] * p[j] }
+      let log_alpha = (lp - cur_lp) + (k0 - k1)
+      if log_alpha.is_finite() && (log_alpha >= 0.0 || (1.0 - u).ln() < log_alpha) {
+        cur_q = q
+        cur_lp = lp
+        cur_grad = g
+        accepted += 1
+      }
+    }
+    if step >= options.burn_in {
+      kept_samples = kept_samples.push(cur_q)
+      kept_lps = kept_lps.push(cur_lp)
+    }
+  }
+  let rate = accepted.to_f64() / total_steps.to_f64()
+  Ok((McmcChain { samples: kept_samples, log_probs: kept_lps, acceptance_rate: rate }, r))
+}
+
+// ============================================================================
+// Dimensionless Quantity helpers (ADR 0096)
+// ============================================================================
+
+// Extract finite F64 values from dimensionless quantities (`Quantity[F64, One]`).
+pub fn from_dimensionless(xs: Array[Quantity[F64, One]]) -> Result[Array[F64], String] {
+  let mut out: Array[F64] = []
+  for q in xs {
+    let v = finite(q.to(One), "dimensionless quantity")?
+    out = out.push(v)
+  }
+  Ok(out)
+}
+
+// Wrap a finite dimensionless scalar (e.g. a test statistic or p-value) as `Quantity[F64, One]`.
+pub fn as_dimensionless(x: F64) -> Result[Quantity[F64, One], String] {
+  Ok(Quantity[F64, One](finite(x, "dimensionless value")?))
 }

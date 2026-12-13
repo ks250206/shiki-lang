@@ -1,0 +1,652 @@
+module std.zarr
+
+import std.bytes
+import std.fs
+import std.numpy as np
+import std.serde
+import std.units as unitlib
+
+// Zarr v2 and v3 chunked N-dimensional arrays (ADR 0100). Arrays live in a
+// key/value `Store` (in memory) or in a directory reached through the
+// FileSystem effect. Supported: regular C-order chunk grids, the "."/"/"
+// (v2) and "default"/"v2" (v3) chunk key encodings, boolean, integer and
+// float data types in either byte order, no compression, zlib and gzip
+// (v2 compressors; v3 "bytes" + "gzip" codecs), fill values for missing
+// chunks and `.zattrs` / v3 `attributes`. Values are F64 in C order;
+// 64-bit integers beyond ±2^53 round.
+
+pub enum ZarrCodec { NoCodec, ZlibCodec, GzipCodec }
+
+pub struct ArrayMeta {
+  pub zarr_format: Int,
+  pub shape: Array[Int],
+  pub chunks: Array[Int],
+  pub dtype: String,
+  pub big_endian: Bool,
+  pub codec: ZarrCodec,
+  pub level: Int,
+  pub fill_value: F64,
+  pub separator: String,
+  pub prefix: String,
+  pub attributes: Array[(String, serde.Value)],
+  pub dimension_names: Array[String],
+}
+
+pub struct ZArray {
+  pub meta: ArrayMeta,
+  pub values: Array[F64],
+}
+
+pub struct Store {
+  pub entries: Map[String, Array[Int]],
+}
+
+pub fn max_elements() -> Int { 1048576 }
+
+pub fn store() -> Store { Store { entries: Map.new() } }
+
+impl Store {
+  pub fn set(self: Self, key: String, value: Array[Int]) -> Store {
+    Store { entries: self.entries.insert(key, value) }
+  }
+  pub fn get(self: Self, key: String) -> Option[Array[Int]] { self.entries.get(key) }
+  pub fn keys(self: Self) -> Array[String] { self.entries.keys().collect() }
+}
+
+fn product(xs: Array[Int]) -> Result[Int, String] {
+  let mut n = 1
+  for x in xs {
+    // Checked per dimension too: a zero elsewhere must not hide a huge one.
+    if x > max_elements() { return Err("Zarr array exceeds element limit") }
+    n = n.checked_mul(x).ok_or("Zarr array too large")?
+    if n > max_elements() { return Err("Zarr array exceeds element limit") }
+  }
+  Ok(n)
+}
+
+// Chunk keys become file paths below the array directory. The Zarr specs
+// only allow "." and "/" as separators and the fixed "c" prefix of the v3
+// default encoding, so nothing else may reach a key.
+fn check_keys(m: ArrayMeta) -> Result[Unit, String] {
+  if m.separator != "." && m.separator != "/" { return Err("Zarr chunk key separator must be \".\" or \"/\"") }
+  if m.prefix != "" && m.prefix != "c" { return Err("Zarr chunk key prefix must be empty or \"c\"") }
+  if m.zarr_format == 2 && !m.prefix.is_empty() { return Err("Zarr v2 chunk keys have no prefix") }
+  if m.zarr_format != 2 && m.zarr_format != 3 { return Err("unsupported zarr_format") }
+  Ok(())
+}
+
+fn checked(m: ArrayMeta) -> Result[ArrayMeta, String] {
+  check_keys(m)?
+  check_layout(m.shape, m.chunks)?
+  Ok(m)
+}
+
+fn check_layout(shape: Array[Int], chunks: Array[Int]) -> Result[Unit, String] {
+  if shape.len() != chunks.len() { return Err("Zarr chunk rank does not match shape") }
+  if shape.len() > 32 { return Err("Zarr rank exceeds 32") }
+  for i in 0..<shape.len() {
+    if shape[i] < 0 { return Err("negative Zarr dimension") }
+    if chunks[i] < 1 { return Err("Zarr chunk sizes must be positive") }
+  }
+  product(shape)?
+  product(chunks)?
+  Ok(())
+}
+
+fn v3_name(dtype: String) -> Result[(String, Bool), String] {
+  let big = dtype.starts_with(">")
+  let body = if dtype.starts_with(">") || dtype.starts_with("<") || dtype.starts_with("|") { dtype.substring(1, dtype.len()).unwrap_or("") } else { dtype }
+  let table = [("b1", "bool"), ("i1", "int8"), ("i2", "int16"), ("i4", "int32"), ("i8", "int64"), ("u1", "uint8"), ("u2", "uint16"), ("u4", "uint32"), ("u8", "uint64"), ("f2", "float16"), ("f4", "float32"), ("f8", "float64")]
+  for pair in table {
+    if pair.0 == body || pair.1 == body { return Ok((pair.1, big)) }
+  }
+  Err("unsupported Zarr data type: " + dtype)
+}
+
+fn item_size(name: String) -> Int {
+  if name == "bool" || name.ends_with("int8") { 1 } else if name.ends_with("16") { 2 } else if name.ends_with("32") { 4 } else { 8 }
+}
+
+fn is_float(name: String) -> Bool { name.starts_with("float") }
+
+// The dtype string the native packer reads: "float64" or ">float64".
+fn native_dtype(meta: ArrayMeta) -> Result[String, String] {
+  let (name, _) = v3_name(meta.dtype)?
+  Ok(if meta.big_endian { ">" + name } else { name })
+}
+
+// Zarr v2 array metadata. `dtype` is a NumPy type string such as "<f8",
+// ">i2" or "|u1"; the fill value defaults to 0.
+pub fn array_v2(shape: Array[Int], chunks: Array[Int], dtype: String, codec: ZarrCodec) -> Result[ArrayMeta, String] {
+  check_layout(shape, chunks)?
+  let (_, big) = v3_name(dtype)?
+  Ok(ArrayMeta {
+    zarr_format: 2, shape: shape, chunks: chunks, dtype: dtype, big_endian: big, codec: codec, level: 5,
+    fill_value: 0.0, separator: ".", prefix: "", attributes: [], dimension_names: [],
+  })
+}
+
+// Zarr v3 array metadata. `data_type` is "float64", "int16", "uint8", ...
+pub fn array_v3(shape: Array[Int], chunks: Array[Int], data_type: String, codec: ZarrCodec) -> Result[ArrayMeta, String] {
+  check_layout(shape, chunks)?
+  let (name, _) = v3_name(data_type)?
+  if codec == ZlibCodec { return Err("Zarr v3 supports the gzip codec, not zlib") }
+  Ok(ArrayMeta {
+    zarr_format: 3, shape: shape, chunks: chunks, dtype: name, big_endian: false, codec: codec, level: 5,
+    fill_value: 0.0, separator: "/", prefix: "c", attributes: [], dimension_names: [],
+  })
+}
+
+impl ArrayMeta {
+  pub fn with_fill_value(self: Self, fill: F64) -> Self {
+    let mut m = self
+    m.fill_value = fill
+    m
+  }
+
+  pub fn with_attribute(self: Self, key: String, value: serde.Value) -> Self {
+    let mut m = self
+    m.attributes = serde.merge(self.attributes, [(key, value)])
+    m
+  }
+
+  pub fn with_units(self: Self, units: String) -> Self { self.with_attribute("units", serde.Text(units)) }
+
+  pub fn with_dimension_names(self: Self, names: Array[String]) -> Self {
+    let mut m = self
+    m.dimension_names = names
+    m
+  }
+
+  pub fn with_big_endian(self: Self, big: Bool) -> Self {
+    let mut m = self
+    m.big_endian = big
+    if m.zarr_format == 2 {
+      let (name, _) = v3_name(self.dtype).unwrap_or(("float64", false))
+      let short = [("bool", "b1"), ("int8", "i1"), ("int16", "i2"), ("int32", "i4"), ("int64", "i8"), ("uint8", "u1"), ("uint16", "u2"), ("uint32", "u4"), ("uint64", "u8"), ("float16", "f2"), ("float32", "f4"), ("float64", "f8")]
+      for pair in short {
+        if pair.0 == name {
+          let order = if item_size(name) == 1 { "|" } else if big { ">" } else { "<" }
+          m.dtype = order + pair.1
+        }
+      }
+    }
+    m
+  }
+
+  // "." or "/" only (Zarr v2 dimension_separator, v3 chunk key separator).
+  pub fn with_separator(self: Self, separator: String) -> Result[Self, String] {
+    let mut m = self
+    m.separator = separator
+    checked(m)
+  }
+
+  pub fn attribute(self: Self, key: String) -> Option[serde.Value] {
+    match self.attributes.iter().find(fn(p: (String, serde.Value)) { p.0 == key }) {
+      Some(p) => Some(p.1),
+      None => None,
+    }
+  }
+
+  pub fn units(self: Self) -> Option[String] {
+    match self.attribute("units") {
+      Some(serde.Text(s)) => Some(s),
+      _ => None,
+    }
+  }
+
+  pub fn element_count(self: Self) -> Int { product(self.shape).unwrap_or(0) }
+
+  fn grid(self: Self) -> Array[Int] {
+    let mut g: Array[Int] = []
+    for i in 0..<self.shape.len() {
+      g = g.push((self.shape[i] + self.chunks[i] - 1) / self.chunks[i])
+    }
+    g
+  }
+
+  pub fn chunk_key(self: Self, index: Array[Int]) -> String {
+    let parts = index.iter().map(fn(i: Int) { i.to_string() }).collect()
+    if self.zarr_format == 3 {
+      if self.prefix.is_empty() {
+        if parts.is_empty() { "0" } else { parts.join(self.separator) }
+      } else if parts.is_empty() {
+        self.prefix
+      } else {
+        self.prefix + self.separator + parts.join(self.separator)
+      }
+    } else if parts.is_empty() {
+      "0"
+    } else {
+      parts.join(self.separator)
+    }
+  }
+}
+
+// ----- metadata JSON
+
+fn number_json(x: F64, float: Bool) -> serde.Value {
+  if x != x { return serde.Text("NaN") }
+  if x == 1.0 / 0.0 { return serde.Text("Infinity") }
+  if x == -1.0 / 0.0 { return serde.Text("-Infinity") }
+  if !float {
+    match x.to_int() {
+      Some(n) => return serde.Int(n),
+      None => (),
+    }
+  }
+  serde.Float(x)
+}
+
+fn ints_json(xs: Array[Int]) -> serde.Value { serde.List(xs.iter().map(fn(x: Int) { serde.Int(x) }).collect()) }
+
+fn codec_json2(m: ArrayMeta) -> serde.Value {
+  match m.codec {
+    NoCodec => serde.Null,
+    ZlibCodec => serde.Object([("id", serde.Text("zlib")), ("level", serde.Int(m.level))]),
+    GzipCodec => serde.Object([("id", serde.Text("gzip")), ("level", serde.Int(m.level))]),
+  }
+}
+
+// `.zarray` (v2) or `zarr.json` (v3) text.
+pub fn metadata_json(m: ArrayMeta) -> Result[String, String] {
+  let (name, _) = v3_name(m.dtype)?
+  let fill = if name == "bool" { serde.Bool(m.fill_value != 0.0) } else { number_json(m.fill_value, is_float(name)) }
+  if m.zarr_format == 2 {
+    let mut fields = [
+      ("chunks", ints_json(m.chunks)),
+      ("compressor", codec_json2(m)),
+      ("dtype", serde.Text(m.dtype)),
+      ("fill_value", fill),
+      ("filters", serde.Null),
+      ("order", serde.Text("C")),
+      ("shape", ints_json(m.shape)),
+      ("zarr_format", serde.Int(2)),
+    ]
+    if m.separator != "." { fields = fields.push(("dimension_separator", serde.Text(m.separator))) }
+    return serde.pretty_json(serde.Object(fields), 4)
+  }
+  let endian = if m.big_endian { "big" } else { "little" }
+  let mut codecs = [serde.Object([("name", serde.Text("bytes")), ("configuration", serde.Object([("endian", serde.Text(endian))]))])]
+  match m.codec {
+    GzipCodec => { codecs = codecs.push(serde.Object([("name", serde.Text("gzip")), ("configuration", serde.Object([("level", serde.Int(m.level))]))])) },
+    ZlibCodec => return Err("Zarr v3 supports the gzip codec, not zlib"),
+    NoCodec => (),
+  }
+  let encoding = if m.prefix.is_empty() { "v2" } else { "default" }
+  let mut fields = [
+    ("zarr_format", serde.Int(3)),
+    ("node_type", serde.Text("array")),
+    ("shape", ints_json(m.shape)),
+    ("data_type", serde.Text(name)),
+    ("chunk_grid", serde.Object([("name", serde.Text("regular")), ("configuration", serde.Object([("chunk_shape", ints_json(m.chunks))]))])),
+    ("chunk_key_encoding", serde.Object([("name", serde.Text(encoding)), ("configuration", serde.Object([("separator", serde.Text(m.separator))]))])),
+    ("fill_value", fill),
+    ("codecs", serde.List(codecs)),
+    ("attributes", serde.Object(m.attributes)),
+  ]
+  if !m.dimension_names.is_empty() {
+    fields = fields.push(("dimension_names", serde.List(m.dimension_names.iter().map(fn(s: String) { serde.Text(s) }).collect())))
+  }
+  serde.pretty_json(serde.Object(fields), 2)
+}
+
+fn ints_of(v: Option[serde.Value], what: String) -> Result[Array[Int], String] {
+  match v {
+    Some(serde.List(xs)) => {
+      let mut out: Array[Int] = []
+      for x in xs {
+        match x {
+          serde.Int(n) => { out = out.push(n) },
+          _ => return Err("expected integers in Zarr " + what),
+        }
+      }
+      Ok(out)
+    }
+    _ => Err("missing Zarr " + what),
+  }
+}
+
+fn text_of(v: Option[serde.Value]) -> Option[String] {
+  match v {
+    Some(serde.Text(s)) => Some(s),
+    _ => None,
+  }
+}
+
+fn fill_of(v: Option[serde.Value], float: Bool) -> Result[F64, String] {
+  match v {
+    Some(serde.Int(n)) => Ok(n.to_f64()),
+    Some(serde.Float(x)) => Ok(x),
+    Some(serde.Bool(b)) => Ok(if b { 1.0 } else { 0.0 }),
+    Some(serde.Text("NaN")) => Ok(0.0 / 0.0),
+    Some(serde.Text("Infinity")) => Ok(1.0 / 0.0),
+    Some(serde.Text("-Infinity")) => Ok(-1.0 / 0.0),
+    Some(serde.Null) => Ok(if float { 0.0 / 0.0 } else { 0.0 }),
+    None => Ok(0.0),
+    _ => Err("unsupported Zarr fill_value"),
+  }
+}
+
+fn codec_of(name: String, level: Option[serde.Value]) -> Result[(ZarrCodec, Int), String] {
+  let lv = match level {
+    Some(serde.Int(n)) => n,
+    _ => 5,
+  }
+  if name == "zlib" { return Ok((ZlibCodec, lv)) }
+  if name == "gzip" { return Ok((GzipCodec, lv)) }
+  Err("unsupported Zarr compressor: " + name)
+}
+
+fn attributes_of(v: Option[serde.Value]) -> Result[Array[(String, serde.Value)], String] {
+  match v {
+    Some(serde.Object(fields)) => Ok(fields),
+    None => Ok([]),
+    Some(serde.Null) => Ok([]),
+    _ => Err("Zarr attributes must be an object"),
+  }
+}
+
+// Parse `.zarray` (with optional `.zattrs` text, "" if absent) or `zarr.json`.
+pub fn parse_metadata(text: String, attrs: String) -> Result[ArrayMeta, String] {
+  if text.byte_len() > 65536 || attrs.byte_len() > 65536 { return Err("Zarr metadata exceeds 64 KiB") }
+  let root = serde.parse_json(text)?
+  match serde.get_field(root, "zarr_format") {
+    Some(serde.Int(2)) => {
+      let shape = ints_of(serde.get_field(root, "shape"), "shape")?
+      let chunks = ints_of(serde.get_field(root, "chunks"), "chunks")?
+      check_layout(shape, chunks)?
+      let dtype = text_of(serde.get_field(root, "dtype")).ok_or("missing Zarr dtype")?
+      let (name, big) = v3_name(dtype)?
+      if text_of(serde.get_field(root, "order")).unwrap_or("C") != "C" { return Err("Fortran-order Zarr arrays are unsupported") }
+      match serde.get_field(root, "filters") {
+        Some(serde.List(xs)) if !xs.is_empty() => return Err("Zarr filters are unsupported"),
+        _ => (),
+      }
+      let (codec, level) = match serde.get_field(root, "compressor") {
+        Some(serde.Null) => (NoCodec, 0),
+        None => (NoCodec, 0),
+        Some(c) => codec_of(text_of(serde.get_field(c, "id")).unwrap_or("?"), serde.get_field(c, "level"))?,
+      }
+      let separator = text_of(serde.get_field(root, "dimension_separator")).unwrap_or(".")
+      let attributes = if attrs.trim().is_empty() { [] } else { attributes_of(Some(serde.parse_json(attrs)?))? }
+      checked(ArrayMeta {
+        zarr_format: 2, shape: shape, chunks: chunks, dtype: dtype, big_endian: big, codec: codec, level: level,
+        fill_value: fill_of(serde.get_field(root, "fill_value"), is_float(name))?, separator: separator, prefix: "",
+        attributes: attributes, dimension_names: [],
+      })
+    }
+    Some(serde.Int(3)) => {
+      if text_of(serde.get_field(root, "node_type")) != Some("array") { return Err("Zarr node is not an array") }
+      let shape = ints_of(serde.get_field(root, "shape"), "shape")?
+      let grid = serde.get_field(root, "chunk_grid").ok_or("missing Zarr chunk_grid")?
+      if text_of(serde.get_field(grid, "name")) != Some("regular") { return Err("only regular Zarr chunk grids are supported") }
+      let chunks = ints_of(serde.get_path(grid, "/configuration/chunk_shape")?, "chunk_shape")?
+      check_layout(shape, chunks)?
+      let data_type = text_of(serde.get_field(root, "data_type")).ok_or("missing Zarr data_type")?
+      let (name, _) = v3_name(data_type)?
+      let mut big = false
+      let mut codec = NoCodec
+      let mut level = 0
+      let mut seen_bytes = false
+      let mut seen_compressor = false
+      match serde.get_field(root, "codecs") {
+        Some(serde.List(cs)) => {
+          for c in cs {
+            let cname = text_of(serde.get_field(c, "name")).unwrap_or("?")
+            if cname == "bytes" {
+              if seen_bytes || seen_compressor { return Err("Zarr v3 needs exactly one bytes codec before compression") }
+              seen_bytes = true
+              big = text_of(serde.get_path(c, "/configuration/endian")?) == Some("big")
+            } else if cname == "zlib" {
+              return Err("Zarr v3 supports the gzip codec, not zlib")
+            } else {
+              let (k, l) = codec_of(cname, serde.get_path(c, "/configuration/level")?)?
+              if seen_compressor { return Err("Zarr v3 arrays with more than one compression codec are unsupported") }
+              if !seen_bytes { return Err("Zarr v3 needs exactly one bytes codec before compression") }
+              seen_compressor = true
+              codec = k
+              level = l
+            }
+          }
+          if !seen_bytes { return Err("Zarr v3 needs exactly one bytes codec before compression") }
+        }
+        _ => return Err("missing Zarr codecs"),
+      }
+      let enc = serde.get_field(root, "chunk_key_encoding")
+      let (prefix, separator) = match enc {
+        Some(e) => {
+          let ename = text_of(serde.get_field(e, "name")).unwrap_or("default")
+          let default_sep = if ename == "v2" { "." } else { "/" }
+          let sep = text_of(serde.get_path(e, "/configuration/separator")?).unwrap_or(default_sep)
+          if ename == "v2" { ("", sep) } else if ename == "default" { ("c", sep) } else { return Err("unsupported Zarr chunk key encoding: " + ename) }
+        }
+        None => ("c", "/"),
+      }
+      let names = match serde.get_field(root, "dimension_names") {
+        Some(serde.List(xs)) => xs.iter().map(fn(x: serde.Value) { match x { serde.Text(s) => s, _ => "" } }).collect(),
+        _ => [],
+      }
+      checked(ArrayMeta {
+        zarr_format: 3, shape: shape, chunks: chunks, dtype: name, big_endian: big, codec: codec, level: level,
+        fill_value: fill_of(serde.get_field(root, "fill_value"), is_float(name))?, separator: separator, prefix: prefix,
+        attributes: attributes_of(serde.get_field(root, "attributes"))?, dimension_names: names,
+      })
+    }
+    _ => Err("unsupported zarr_format"),
+  }
+}
+
+// ----- chunks
+
+fn chunk_index(id: Int, grid: Array[Int]) -> Array[Int] {
+  let mut index = grid
+  let mut rem = id
+  for j in 0..<grid.len() {
+    let d = grid.len() - 1 - j
+    index[d] = rem % grid[d]
+    rem = rem / grid[d]
+  }
+  index
+}
+
+fn strides(shape: Array[Int]) -> Array[Int] {
+  let mut s = shape
+  let mut step = 1
+  for j in 0..<shape.len() {
+    let d = shape.len() - 1 - j
+    s[d] = step
+    step *= shape[d]
+  }
+  s
+}
+
+fn chunk_positions(m: ArrayMeta, index: Array[Int]) -> Array[Int] {
+  // Flat array position of every chunk element, or -1 outside the array.
+  let n = product(m.chunks).unwrap_or(0)
+  let gs = strides(m.shape)
+  let rank = m.shape.len()
+  let mut out: Array[Int] = []
+  for k in 0..<n {
+    let mut rem = k
+    let mut pos = 0
+    let mut inside = true
+    for j in 0..<rank {
+      let d = rank - 1 - j
+      let local = rem % m.chunks[d]
+      rem = rem / m.chunks[d]
+      let g = index[d] * m.chunks[d] + local
+      if g >= m.shape[d] { inside = false }
+      pos += g * gs[d]
+    }
+    out = out.push(if inside { pos } else { -1 })
+  }
+  out
+}
+
+fn compress(m: ArrayMeta, raw: Array[Int]) -> Result[Array[Int], String] {
+  match m.codec {
+    NoCodec => Ok(raw),
+    ZlibCodec => Compress.zlib_compress(raw),
+    GzipCodec => Compress.gzip_compress(raw),
+  }
+}
+
+fn decompress(m: ArrayMeta, data: Array[Int], size: Int) -> Result[Array[Int], String] {
+  let raw = match m.codec {
+    NoCodec => data,
+    ZlibCodec => Compress.zlib_decompress(data, size.max(1))?,
+    GzipCodec => Compress.gzip_decompress(data, size.max(1))?,
+  }
+  if raw.len() != size { return Err("Zarr chunk has the wrong decoded size") }
+  Ok(raw)
+}
+
+fn path_key(path: String, key: String) -> String {
+  if path.is_empty() { key } else { path + "/" + key }
+}
+
+fn meta_key(m: ArrayMeta) -> String { if m.zarr_format == 3 { "zarr.json" } else { ".zarray" } }
+
+// Every key and value `write` would store, without a Store.
+pub fn encode_entries(m: ArrayMeta, values: Array[F64]) -> Result[Array[(String, Array[Int])], String] {
+  check_keys(m)?
+  check_layout(m.shape, m.chunks)?
+  if values.len() != product(m.shape)? { return Err("Zarr values do not match the shape") }
+  let dtype = native_dtype(m)?
+  let grid = m.grid()
+  let total = product(grid)?
+  let mut out: Array[(String, Array[Int])] = [(meta_key(m), bytes.utf8(metadata_json(m)?)?)]
+  if m.zarr_format == 2 && !m.attributes.is_empty() {
+    out = out.push((".zattrs", bytes.utf8(serde.pretty_json(serde.Object(m.attributes), 4)?)?))
+  }
+  for id in 0..<total {
+    let index = chunk_index(id, grid)
+    let mut chunk: Array[F64] = []
+    for pos in chunk_positions(m, index) {
+      chunk = chunk.push(if pos < 0 { m.fill_value } else { values[pos] })
+    }
+    let raw = SciFormat.pack(chunk, dtype)?
+    out = out.push((m.chunk_key(index), compress(m, raw)?))
+  }
+  Ok(out)
+}
+
+pub fn write(s: Store, path: String, m: ArrayMeta, values: Array[F64]) -> Result[Store, String] {
+  let mut out = s
+  for entry in encode_entries(m, values)? {
+    out = out.set(path_key(path, entry.0), entry.1)
+  }
+  Ok(out)
+}
+
+fn assemble(m: ArrayMeta, chunk: fn(String) -> Option[Array[Int]]) -> Result[Array[F64], String] {
+  check_keys(m)?
+  check_layout(m.shape, m.chunks)?
+  let dtype = native_dtype(m)?
+  let (name, _) = v3_name(m.dtype)?
+  let n = product(m.shape)?
+  let chunk_len = product(m.chunks)?
+  let size = chunk_len * item_size(name)
+  let mut out: Array[F64] = []
+  for _ in 0..<n { out = out.push(m.fill_value) }
+  let grid = m.grid()
+  for id in 0..<product(grid)? {
+    let index = chunk_index(id, grid)
+    match chunk(m.chunk_key(index)) {
+      None => (),
+      Some(data) => {
+        let vals = SciFormat.unpack(decompress(m, data, size)?, dtype)?
+        let positions = chunk_positions(m, index)
+        for k in 0..<positions.len() {
+          if positions[k] >= 0 { out[positions[k]] = vals[k] }
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+pub fn read(s: Store, path: String) -> Result[ZArray, String] {
+  let meta = match s.get(path_key(path, "zarr.json")) {
+    Some(text) => parse_metadata(bytes.from_utf8(text)?, "")?,
+    None => {
+      let text = s.get(path_key(path, ".zarray")).ok_or("no Zarr array at " + path)?
+      let attrs = match s.get(path_key(path, ".zattrs")) {
+        Some(a) => bytes.from_utf8(a)?,
+        None => "",
+      }
+      parse_metadata(bytes.from_utf8(text)?, attrs)?
+    }
+  }
+  let values = assemble(meta, fn(key: String) { s.get(path_key(path, key)) })?
+  Ok(ZArray { meta: meta, values: values })
+}
+
+// ----- directories (FileSystem effect and policy)
+
+pub async fn read_dir(dir: String) -> Result[ZArray, String] effects { Async, FileSystem } {
+  let v3 = dir + "/zarr.json"
+  let meta = if (await Fs.exists(v3))? {
+    parse_metadata((await Fs.read_text(v3))?, "")?
+  } else {
+    let attrs_path = dir + "/.zattrs"
+    let attrs = if (await Fs.exists(attrs_path))? { (await Fs.read_text(attrs_path))? } else { "" }
+    parse_metadata((await Fs.read_text(dir + "/.zarray"))?, attrs)?
+  }
+  let mut chunks: Map[String, Array[Int]] = Map.new()
+  let grid = meta.grid()
+  for id in 0..<product(grid)? {
+    let key = meta.chunk_key(chunk_index(id, grid))
+    if !safe_key(key) { return Err("unsafe Zarr key: " + key) }
+    let file = dir + "/" + key
+    if (await Fs.exists(file))? {
+      chunks = chunks.insert(key, (await Fs.read_bytes(file))?)
+    }
+  }
+  let found = chunks
+  let values = assemble(meta, fn(key: String) { found.get(key) })?
+  Ok(ZArray { meta: meta, values: values })
+}
+
+fn safe_key(key: String) -> Bool {
+  for part in key.split("/") {
+    if part.is_empty() || part == "." || part == ".." || part.contains("\\") || part.contains(":") || part.contains("\u{0}") { return false }
+  }
+  true
+}
+
+pub async fn write_dir(dir: String, m: ArrayMeta, values: Array[F64]) -> Result[Unit, String] effects { Async, FileSystem } {
+  check_keys(m)?
+  for entry in encode_entries(m, values)? {
+    if !safe_key(entry.0) { return Err("unsafe Zarr key: " + entry.0) }
+    let file = dir + "/" + entry.0
+    match file.parent() {
+      Some(parent) => (await fs.create_dir_all(parent))?,
+      None => (),
+    }
+    (await Fs.write_bytes(file, entry.1))?
+  }
+  Ok(())
+}
+
+impl ZArray {
+  pub fn shape(self: Self) -> Array[Int] { self.meta.shape }
+
+  pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] {
+    if index.len() != self.meta.shape.len() { return Err("index rank mismatch") }
+    let mut pos = 0
+    for i in 0..<index.len() {
+      if index[i] < 0 || index[i] >= self.meta.shape[i] { return Err("index out of bounds") }
+      pos = pos * self.meta.shape[i] + index[i]
+    }
+    Ok(self.values[pos])
+  }
+
+  pub fn units(self: Self) -> Option[String] { self.meta.units() }
+
+  // Parsed `units` attribute; dimensionless when absent.
+  pub fn unit(self: Self) -> Result[unitlib.UnitInfo, String] { unitlib.parse(self.meta.units().unwrap_or("")) }
+
+  pub fn to_ndarray(self: Self) -> Result[np.NDArray, String] { np.array(self.values, self.meta.shape) }
+}

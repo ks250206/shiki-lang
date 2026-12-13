@@ -83,8 +83,19 @@ impl<'a> Machine<'a> {
 
     fn unwind(&mut self, vm: &mut Vm<'a>, mut exit: Exit) -> Result<(), Exit> {
         while let Some(frame) = self.frames.pop() {
-            let at_loop = matches!(frame, Frame::While(..) | Frame::For(..));
-            if at_loop && matches!(exit, Exit::Continue) {
+            // The loop this frame runs and its label, if any (ADR 0099).
+            let own = match &frame {
+                Frame::While(e, _) | Frame::For(e, ..) => match &e.kind {
+                    ExprKind::While(_, spec, _) | ExprKind::For(_, _, spec, _) => {
+                        Some(spec.label.as_ref())
+                    }
+                    _ => unreachable!("loop frame"),
+                },
+                _ => None,
+            };
+            if let (Some(label), Exit::Continue(target)) = (own, &exit)
+                && super::own_exit(target, label)
+            {
                 self.frames.push(frame);
                 return Ok(());
             }
@@ -93,7 +104,9 @@ impl<'a> Machine<'a> {
             {
                 exit = error;
             }
-            if at_loop && matches!(exit, Exit::Break(_)) {
+            if let (Some(label), Exit::Break(target, _)) = (own, &exit)
+                && super::own_exit(target, label)
+            {
                 return Ok(());
             }
         }

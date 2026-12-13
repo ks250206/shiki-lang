@@ -18,6 +18,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki patch file.shiki edit.json` | 1つ以上のファイルの Hole を補い、全体を再検査して変更案を表示 |
 | `shiki notebook file.shiki [--modules modules.json]` | 指定したモジュールを読み、関数をセルとして依存順に計算 |
 | `shiki notebook file.shiki --html` | [対話型の図](../../guide/plot/) を含む自己完結した HTML を標準出力に書く |
+| `shiki notebook file.shiki --ipynb [-o out.ipynb]` | 実行結果を含む Jupyter nbformat 4.5 に一方向で書き出す |
+| `shiki notebook serve file.shiki [--port N] [--app] [--policy FILE] [--approve NAME]` | `127.0.0.1` だけで待ち受けるトークン付きのローカル Notebook を起動する（[ADR 0101](https://github.com/ks250206/shiki-lang/blob/main/specification/0101-interactive-notebook.md)） |
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
@@ -49,6 +51,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki init` | 現在のディレクトリを初期化 |
 | `shiki add numbers --path ../numbers` | ローカル依存を登録 |
 | `shiki add numbers --version '^0.1'` | バージョン条件を登録 |
+| `shiki add math --git github.com/owner/repo --tag v1.2.0` | Git リポジトリ依存を登録（`--rev`, `--branch`, `--version`, `--subdir` に対応） |
 | `shiki remove numbers` | 依存の登録を削除 |
 | `shiki publish numbers --registry store` | [ディレクトリにライブラリを公開](../../guide/distribution/) |
 | `shiki mirror URL NAME VERSION ED25519_HEX --registry DIR` | [配布元の署名を検査して取り込む](../../guide/distribution/) |
@@ -91,14 +94,16 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-T005` | `?` の内側と外側の型、契約内の制御移動 |
 | `SHK-T006` | クロージャが捕捉する可変変数 |
 | `SHK-T007` | トレイトの制約、メソッドの不足や型の違い |
-| `SHK-C001` / `SHK-C002` / `SHK-C003` | [コンパイル時の計算](../../guide/comptime/)の純粋性、式や展開の上限、算術エラー |
+| `SHK-C001` / `SHK-C002` / `SHK-C003` | [コンパイル時の計算](../../guide/comptime/)と `const` の初期化式の純粋性、式や展開の上限、算術エラー |
+| `SHK-C004` | `const` どうしの循環参照 |
 | `SHK-T008` | 辞書のキー、集合の要素の型 |
 | `SHK-T009` / `SHK-T010` | テンソルの形状・精度と物理量の単位 |
 | `SHK-T011` | [CSV または JSON](../../guide/data-exchange/) で扱えない型。具体的な型と各フィールドを確認 |
 | `SHK-T013` | [アフィン型の値](../../guide/typestate/) の再使用、複製可能な場所への保存 |
 | `SHK-T012` | 不変条件のある構造体は [型名.try_from](../../guide/checked-records/) で作成 |
 | `SHK-R008` | 配列の長さとテンソルの要素数 |
-| `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐 |
+| `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐、常に一致する let-else |
+| `SHK-M004` | or パターンの選択肢ごとに束縛する名前の違い |
 | `SHK-K001` / `SHK-K002` | 証明規則と証明書の対応 |
 | `SHK-M001` | 状態名、遷移先、時相条件の宣言 |
 | `SHK-H001` / `SHK-H002` | 未実装の式・パッチの対象やリビジョン |

@@ -638,6 +638,74 @@ pub fn curve_fit(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64]
   curve_fit_with(model, x, y, initial, fit_options(initial.len()))
 }
 
+// Build `FitOptions` with explicit parameter box bounds `[lower[i], upper[i]]`,
+// all parameters free, and unit weights (ADR 0097).
+pub fn fit_options_bounded(lower: Array[F64], upper: Array[F64]) -> Result[FitOptions, String] {
+  let count = lower.len()
+  if count == 0 || count > 64 || upper.len() != count {
+    return Err("expected 1 to 64 equal-length parameter bounds")
+  }
+  for i in 0..<count {
+    let lo = lower[i]
+    let hi = upper[i]
+    if !(lo <= hi) || (lo > 0.0 && !lo.is_finite()) || (hi < 0.0 && !hi.is_finite()) {
+      return Err("invalid parameter bounds")
+    }
+  }
+  Ok(FitOptions {
+    lower: lower,
+    upper: upper,
+    vary: (0..<count).map(fn(_i: Int) { true }).collect(),
+    sigma: [],
+    max_iterations: 200,
+    tolerance: 1.0e-10,
+  })
+}
+
+// Box-constrained nonlinear least squares returning parameters, `(J^T J)^{-1} * s^2`
+// covariance matrix, and 1-sigma standard-error uncertainties (ADR 0097).
+pub fn curve_fit_bounded(
+  model: fn(F64, Array[F64]) -> F64,
+  x: Array[F64],
+  y: Array[F64],
+  initial: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+) -> Result[CurveFit, String] {
+  let opts = fit_options_bounded(lower, upper)?
+  curve_fit_with(model, x, y, initial, opts)
+}
+
+impl CurveFit {
+  // 1-sigma parameter standard errors (`sqrt(diag(covariance))`).
+  pub fn standard_errors(self: Self) -> Array[F64] {
+    self.errors
+  }
+
+  // Normalized parameter correlation matrix `cov[i][j] / (err[i] * err[j])`.
+  // Fixed or zero-variance parameters produce 0.0 entries.
+  pub fn correlation(self: Self) -> Array[Array[F64]] {
+    let n = self.errors.len()
+    let mut out: Array[Array[F64]] = []
+    for i in 0..<n {
+      let mut row: Array[F64] = []
+      let ei = self.errors[i]
+      for j in 0..<n {
+        let ej = self.errors[j]
+        if i == j {
+          row = row.push(if ei > 0.0 { 1.0 } else { 0.0 })
+        } else if ei > 0.0 && ej > 0.0 {
+          row = row.push((self.covariance[i][j] / (ei * ej)).clamp(-1.0, 1.0))
+        } else {
+          row = row.push(0.0)
+        }
+      }
+      out = out.push(row)
+    }
+    out
+  }
+}
+
 // Solve a flat row-major n x n linear system a*z = b by Gaussian elimination
 // with partial pivoting. Preserves exact badly-scaled parameter behavior.
 fn factor_flat(n: Int, a: Array[F64]) -> Result[(Array[F64], Array[Int]), String] {

@@ -1,6 +1,17 @@
 module std.columnar
 import std.process
 import std.data as data
+import std.parquet as parquet
+
+// Pure Parquet without Python (ADR 0100): the same flat tables as the
+// bridge below, decoded and encoded in process by std.parquet.
+pub fn from_parquet(bytes: Array[Int]) -> Result[data.DataFrame, String] {
+  parquet.decode_frame(bytes)
+}
+
+pub fn to_parquet(table: data.DataFrame) -> Result[Array[Int], String] {
+  parquet.encode_frame(table, parquet.default_options())
+}
 
 // Native, explicit PyArrow adapter. The host checks the executable and
 // entire argument list against the host policy. The caller owns staging files.

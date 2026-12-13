@@ -8,6 +8,14 @@ use std::{
     fmt::Write,
 };
 
+/// `stop(body)` for a loop, or `stop_at(body, label)` for a labeled one.
+fn stop_call(body: &str, label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("stop_at({body},{label})"),
+        None => format!("stop({body})"),
+    }
+}
+
 fn local(n: &str) -> String {
     let mut s = String::from("v");
     for b in n.bytes() {
@@ -48,9 +56,17 @@ impl Checked<'_> {
     /// Only these closed, compiler-selected runtime features need Cargo.
     pub fn runtime_features(&self) -> Vec<&'static str> {
         // Only modules with external standalone dependencies need Cargo features.
-        self.runtime
+        // The pure-Rust format codecs only need flate2, which `compress` enables.
+        let mut features: Vec<&'static str> = self
+            .runtime
             .iter()
-            .copied()
+            .map(|&name| {
+                if name == "sciformat" {
+                    "compress"
+                } else {
+                    name
+                }
+            })
             .filter(|&name| {
                 !matches!(
                     name,
@@ -64,7 +80,10 @@ impl Checked<'_> {
                         | "webform"
                 )
             })
-            .collect()
+            .collect();
+        features.sort_unstable();
+        features.dedup();
+        features
     }
 
     fn require_portable(&self) -> Fallible<()> {
@@ -187,6 +206,16 @@ impl Checked<'_> {
                 )
                 .unwrap();
             }
+            if self.runtime.contains("sciformat") {
+                writeln!(
+                    out,
+                    "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}",
+                    include_str!("standard/tiff.rs"),
+                    include_str!("standard/parquet.rs"),
+                    include_str!("standard/netcdf.rs")
+                )
+                .unwrap();
+            }
             for name in &self.runtime {
                 if *name == "cnn" {
                     writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
@@ -203,6 +232,7 @@ impl Checked<'_> {
                     "exact" => include_str!("standard/exact.rs"),
                     "raster" => include_str!("standard/raster.rs"),
                     "safetensors" => include_str!("standard/safetensors.rs"),
+                    "sciformat" => include_str!("standard/sciformat.rs"),
                     "discrete" => include_str!("standard/discrete.rs"),
                     "eis" => include_str!("standard/eis.rs"),
                     "inference" => include_str!("standard/inference.rs"),
@@ -358,11 +388,11 @@ impl Lower<'_> {
         }
         local(&n.text)
     }
-    fn params(&mut self, params: &[(Name, Type)]) -> String {
+    fn params<'n>(&mut self, params: impl ExactSizeIterator<Item = &'n Name>) -> String {
         let mut s = String::new();
-        if !params.is_empty() {
+        if params.len() != 0 {
             writeln!(s, "let mut _args=args.into_iter();").unwrap();
-            for (n, _) in params {
+            for n in params {
                 writeln!(s, "let {}=_args.next().unwrap();", self.bind(n)).unwrap();
             }
         }
@@ -400,7 +430,7 @@ impl Lower<'_> {
             out,
             "{prefix}fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{enter(d,{:?})?;{}",
             f.name.span,
-            self.params(&f.params)
+            self.params(f.params.iter().map(|(n, _)| n))
         )
         .unwrap();
         for e in &f.requires {
@@ -542,6 +572,24 @@ impl Lower<'_> {
                     write!(check, "&&({cond})").unwrap();
                 }
                 check
+            }
+            // The checks are pure, so the bindings re-test the alternatives
+            // to copy the payloads of the one that matched.
+            PatKind::Or(alternatives) => {
+                let names: Vec<String> = p.bindings().iter().map(|n| self.bind(n)).collect();
+                let tuple = format!("({},)", names.join(","));
+                let mut checks = vec![];
+                let mut select = String::new();
+                for alt in alternatives {
+                    let mut inner = String::new();
+                    let cond = self.pattern(alt, v, &mut inner);
+                    write!(select, "if {cond}{{{inner}{tuple}}}else ").unwrap();
+                    checks.push(format!("({cond})"));
+                }
+                if !names.is_empty() {
+                    writeln!(bindings, "let {tuple}={select}{{unreachable!()}};").unwrap();
+                }
+                checks.join("||")
             }
         }
     }
@@ -816,7 +864,7 @@ impl Lower<'_> {
                     write!(captures, "({n:?}.into(),{id}.clone()),").unwrap();
                     write!(reads, "let {id}=cap[{n:?}].clone();").unwrap();
                 }
-                let params = self.params(&c.params);
+                let params = self.params(c.params.iter().map(|(n, _)| n));
                 let mode = std::mem::replace(&mut self.mode, Mode::Sync);
                 let body = self.expr(&c.body);
                 self.mode = mode;
@@ -909,11 +957,19 @@ impl Lower<'_> {
                 self.expr(y),
                 self.opt(n.as_deref())
             ),
-            Break(v) => format!(
+            Break(None, v) => format!(
                 "{{return Err(Flow::Break({}));UNIT}}",
                 self.opt(v.as_deref())
             ),
-            Continue => "{return Err(Flow::Continue);UNIT}".into(),
+            Break(Some(label), v) => format!(
+                "{{return Err(Flow::BreakTo({:?},{}));UNIT}}",
+                label.text,
+                self.opt(v.as_deref())
+            ),
+            Continue(None) => "{return Err(Flow::Continue);UNIT}".into(),
+            Continue(Some(label)) => {
+                format!("{{return Err(Flow::ContinueTo({:?}));UNIT}}", label.text)
+            }
             While(c, spec, b) => {
                 let mut inv = String::new();
                 for e in &spec.invariants {
@@ -929,13 +985,18 @@ impl Lower<'_> {
                 let body = self.expr(b);
                 let body = self.region(&body);
                 let check = self.checkpoint(s);
+                let labeled = spec.label.as_ref().map(|l| format!("{:?}", l.text));
                 if spec.form == LoopForm::Loop {
+                    let own = labeled.map_or_else(String::new, |l| {
+                        format!("Err(Flow::BreakTo({l},value))=>break value,Err(Flow::ContinueTo({l}))=>{{}},")
+                    });
                     return format!(
-                        "{{{inv}loop{{{check}{before}match {body}{{Err(Flow::Break(value))=>break value,Ok(_)|Err(Flow::Continue)=>{{}},Err(e)=>return Err(e)}}{inv}{after}}}}}"
+                        "{{{inv}loop{{{check}{before}match {body}{{Err(Flow::Break(value))=>break value,{own}Ok(_)|Err(Flow::Continue)=>{{}},Err(e)=>return Err(e)}}{inv}{after}}}}}"
                     );
                 }
+                let stop = stop_call(&body, labeled.as_deref());
                 format!(
-                    "{{{inv}while ({condition}).truth(){{{check}{before}if stop({body})?{{break;}}{inv}{after}}} UNIT}}"
+                    "{{{inv}while ({condition}).truth(){{{check}{before}if {stop}?{{break;}}{inv}{after}}} UNIT}}"
                 )
             }
             For(p, items, spec, b) => {
@@ -959,7 +1020,9 @@ impl Lower<'_> {
                 let body = self.region(&body);
                 self.locals = saved;
                 let check = self.checkpoint(s);
-                let run=self.region(&format!("{{let mut prev:Option<i64>=None;while let Some(item)=cursor.next()?{{{check}{bind}if stop({body})?{{break;}}}}UNIT}}"));
+                let labeled = spec.label.as_ref().map(|l| format!("{:?}", l.text));
+                let stop = stop_call(&body, labeled.as_deref());
+                let run=self.region(&format!("{{let mut prev:Option<i64>=None;while let Some(item)=cursor.next()?{{{check}{bind}if {stop}?{{break;}}}}UNIT}}"));
                 format!(
                     "{{let (p,_)=({items}).pipeline();let mut cursor=Cursor::new(&p,d,{s:?});let pending={run}; cleaned(pending,cursor.close())?}}"
                 )

@@ -1,0 +1,503 @@
+//! ADR 0099: multiline and raw strings, or-patterns, closure parameter
+//! inference, let-else, loop labels and module-level constants.
+use shiki_syntax::*;
+
+fn string(source: &str) -> String {
+    match parse_expression(source).unwrap().kind {
+        ExprKind::Lit(Literal::String(s)) => s,
+        other => panic!("{source}: {other:?}"),
+    }
+}
+
+fn body<'a>(program: &'a Program, name: &str) -> &'a Expr {
+    &program
+        .functions
+        .iter()
+        .find(|f| f.name.text == name)
+        .unwrap()
+        .body
+}
+
+fn error(source: &str) -> Diagnostic {
+    parse(source).expect_err(source)
+}
+
+#[test]
+fn multiline_strings_strip_common_indentation() {
+    // The opening line break and the closing delimiter's line are not text.
+    assert_eq!(
+        string("\"\"\"\n    one\n      two\n    \"\"\""),
+        "one\n  two"
+    );
+    // The closing delimiter's indentation counts toward the common prefix.
+    assert_eq!(string("\"\"\"\n    one\n  \"\"\""), "  one");
+    // A closing delimiter after text keeps the last line, without a newline.
+    assert_eq!(string("\"\"\"\n  a\n  b\"\"\""), "a\nb");
+    // Blank lines become empty and do not limit the indentation.
+    assert_eq!(
+        string("\"\"\"\n    a\n\n      \n    b\n    \"\"\""),
+        "a\n\n\nb"
+    );
+    // An empty line before the closing delimiter is a trailing newline.
+    assert_eq!(string("\"\"\"\n  a\n\n  \"\"\""), "a\n");
+    // A single line is kept verbatim; quotes need no escapes.
+    assert_eq!(string("\"\"\"say \"hi\" \"\"\""), "say \"hi\" ");
+    assert_eq!(string("\"\"\"\"\"\""), "");
+    // Escapes are processed after the indentation is removed.
+    assert_eq!(
+        string("\"\"\"\n  a\\tb\\n\n  \\u{3042}\n  \"\"\""),
+        "a\tb\n\nあ"
+    );
+    // CRLF source lines become LF in the value.
+    assert_eq!(string("\"\"\"\r\n  x\r\n  y\r\n  \"\"\""), "x\ny");
+    // Tabs and spaces are compared literally.
+    assert_eq!(string("\"\"\"\n\tx\n\t\ty\n\t\"\"\""), "x\n\ty");
+}
+
+#[test]
+fn raw_strings_keep_backslashes_and_quotes() {
+    assert_eq!(string(r#"r"C:\temp\n""#), r"C:\temp\n");
+    assert_eq!(string(r##"r#"say "hi""#"##), r#"say "hi""#);
+    assert_eq!(string(r###"r##"a "# b"##"###), r##"a "# b"##);
+    assert_eq!(string(r#"r"""#), "");
+    assert_eq!(
+        string("r\"\"\"\n  \\d+\n    \"q\"\n  \"\"\""),
+        "\\d+\n  \"q\""
+    );
+    // `r` stays an identifier everywhere else.
+    assert!(matches!(
+        parse_expression("r + 1").unwrap().kind,
+        ExprKind::Binary(..)
+    ));
+}
+
+#[test]
+fn unclosed_or_misplaced_strings_suggest_the_new_forms() {
+    for (source, message) in [
+        ("fn f() { \"\"\"\nabc }", "unterminated multiline string"),
+        (
+            "fn f() { r\"abc }",
+            "unterminated raw string; close it with \"",
+        ),
+        (
+            "fn f() { r#\"abc\" }",
+            "unterminated raw string; close it with \"#",
+        ),
+        ("fn f() { r\"a\nb\" }", "newline in raw string; use r\"\"\""),
+        (
+            "fn f() { \"a\nb\" }",
+            "newline in literal; use \\n or a multiline",
+        ),
+    ] {
+        let d = error(source);
+        assert_eq!(d.code, "SHK-L001", "{source}");
+        assert!(d.message.starts_with(message), "{source}: {}", d.message);
+    }
+}
+
+#[test]
+fn labels_are_distinct_from_character_literals() {
+    let source = "'outer 'a' '_' 'é' 'x";
+    let kinds: Vec<_> = lex(source)
+        .unwrap()
+        .into_iter()
+        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Eof))
+        .map(|t| (t.kind, t.text(source)))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (Kind::Label, "'outer"),
+            (Kind::Char, "'a'"),
+            (Kind::Char, "'_'"),
+            (Kind::Char, "'é'"),
+            (Kind::Label, "'x"),
+        ]
+    );
+}
+
+#[test]
+fn labeled_loops_and_exits_parse() {
+    let p = parse(
+        "fn f() -> Int {\n  'rows: for i in 0..<3 {\n    'cols: while true {\n      if i == 1 { continue 'rows }\n      break 'cols\n    }\n  }\n  'search: loop { break 'search 7 }\n}",
+    )
+    .unwrap();
+    let ExprKind::Block(stmts, Some(tail)) = &body(&p, "f").kind else {
+        panic!()
+    };
+    let Statement::Discard(Expr {
+        kind: ExprKind::For(_, _, spec, inner),
+        ..
+    }) = &stmts[0]
+    else {
+        panic!("{:?}", stmts[0])
+    };
+    assert_eq!(spec.label.as_ref().unwrap().text, "rows");
+    assert!(inner.any(&mut |e| matches!(&e.kind, ExprKind::Continue(Some(l)) if l.text == "rows")));
+    assert!(
+        inner.any(&mut |e| matches!(&e.kind, ExprKind::Break(Some(l), None) if l.text == "cols"))
+    );
+    let ExprKind::While(_, spec, body) = &tail.kind else {
+        panic!()
+    };
+    assert_eq!(spec.form, LoopForm::Loop);
+    assert_eq!(spec.label.as_ref().unwrap().text, "search");
+    assert!(body.any(&mut |e| matches!(&e.kind, ExprKind::Break(Some(_), Some(_)))));
+    let d = error("fn f() { 'a: if true {} }");
+    assert_eq!(d.code, "SHK-P001");
+    assert!(d.message.contains("while, for or loop"), "{}", d.message);
+}
+
+#[test]
+fn or_patterns_nest_and_bind_their_first_alternative() {
+    let p = parse(
+        "fn f(x: Option[Int]) -> Int {\n  match x {\n    Some(1 | 2) | None => 0,\n    Some(n) => n,\n  }\n}",
+    )
+    .unwrap();
+    let ExprKind::Block(_, Some(tail)) = &body(&p, "f").kind else {
+        panic!()
+    };
+    let ExprKind::Match(_, arms) = &tail.kind else {
+        panic!()
+    };
+    let PatKind::Or(alternatives) = &arms[0].pattern.kind else {
+        panic!("{:?}", arms[0].pattern)
+    };
+    assert_eq!(alternatives.len(), 2);
+    let PatKind::Variant(_, fields) = &alternatives[0].kind else {
+        panic!()
+    };
+    assert!(matches!(&fields[0].kind, PatKind::Or(inner) if inner.len() == 2));
+    let both =
+        parse("fn f(p: (Int, Int)) -> Int { match p { (a, 0) | (0, a) => a, _ => 0 } }").unwrap();
+    let ExprKind::Block(_, Some(tail)) = &body(&both, "f").kind else {
+        panic!()
+    };
+    let ExprKind::Match(_, arms) = &tail.kind else {
+        panic!()
+    };
+    let names: Vec<_> = arms[0]
+        .pattern
+        .bindings()
+        .iter()
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(names, ["a"]);
+}
+
+#[test]
+fn closure_parameters_may_omit_their_types() {
+    let e = parse_expression("fn(a, b: Int) { a + b }").unwrap();
+    let ExprKind::Closure(c) = &e.kind else {
+        panic!()
+    };
+    assert!(c.params[0].1.is_none());
+    assert!(c.params[1].1.is_some());
+    assert!(c.result.is_none());
+}
+
+#[test]
+fn let_else_guards_the_rest_of_its_block() {
+    let p = parse(
+        "fn f(o: Option[Int]) -> Int {\n  let a = 1\n  let Some(v) = o else { return 0 }\n  let w = v + a\n  w\n}",
+    )
+    .unwrap();
+    let ExprKind::Block(stmts, Some(tail)) = &body(&p, "f").kind else {
+        panic!()
+    };
+    // `let a` stays; the rest moves into the matching arm.
+    assert_eq!(stmts.len(), 1);
+    let ExprKind::Match(_, arms) = &tail.kind else {
+        panic!("{tail:?}")
+    };
+    assert!(matches!(&arms[0].pattern.kind, PatKind::Variant(n, _) if n.text == "Some"));
+    assert!(!arms[0].let_else && arms[1].let_else);
+    assert!(matches!(arms[1].pattern.kind, PatKind::Wild));
+    let ExprKind::Block(rest, Some(_)) = &arms[0].body.kind else {
+        panic!()
+    };
+    assert_eq!(rest.len(), 1);
+    // Unit variants, qualified variants, literals and alternatives.
+    for source in [
+        "fn f(o: Option[Int]) { let None = o else { return } }",
+        "fn f(c: C) { let C.Red = c else { return } }",
+        "fn f(n: Int) { let 0 | 1 = n else { return } }",
+        "fn f(n: Int) { let -1 = n else { return } }",
+        "fn f(p: (Int, Int)) { let (0, y) = p else { return }\n  let z = y }",
+    ] {
+        parse(source).unwrap_or_else(|d| panic!("{source}: {d:?}"));
+    }
+    for (source, message) in [
+        (
+            "fn f(o: Option[Int]) { let mut Some(v) = o else { return } }",
+            "expected '='",
+        ),
+        (
+            "fn f(o: Option[Int]) { let mut v = o else { return } }",
+            "let mut cannot have an else block",
+        ),
+        (
+            "fn f(o: Option[Int]) { let v: Int = o else { return } }",
+            "remove the type annotation",
+        ),
+    ] {
+        let d = error(source);
+        assert!(d.message.contains(message), "{source}: {}", d.message);
+    }
+    // An expression ending in `if` keeps its else (`let x = if c {} else {}`).
+    let p = parse("fn f(c: Bool) -> Int { let x = if c { 1 } else { 2 }\n x }").unwrap();
+    let ExprKind::Block(stmts, _) = &body(&p, "f").kind else {
+        panic!()
+    };
+    assert!(matches!(stmts[0], Statement::Let { .. }));
+}
+
+fn loader(
+    files: &'static [(&'static str, &'static str)],
+) -> impl FnMut(&str, usize) -> std::io::Result<String> {
+    move |path, _| {
+        files
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, source)| source.to_string())
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+}
+
+#[test]
+fn constants_are_evaluated_and_substituted_while_parsing() {
+    let p = parse(
+        "const B: Int = A * 2 + 1\nconst A: Int = 1 << 4\npub const T: String = \"x\" + \"y\"\nconst H: F64 = 1.0 / 4.0\nconst Q: Bool = A > 3 && !(B == 0)\nconst C: Char = 'c'\nconst P: Int = if A > 10 { -A } else { A }\nconst M: Int = Int.MAX - I64.MAX\nconst E: Bool = F64.PI > F64.E\nfn f(n: Int) -> Int {\n  match n {\n    A => B,\n    _ => A,\n  }\n}\nfn g(A: Int) -> Int { A }\n",
+    )
+    .unwrap();
+    let values: Vec<_> = p
+        .consts
+        .iter()
+        .map(|c| (c.name.text.as_str(), c.value.clone()))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("B", Literal::Int(33)),
+            ("A", Literal::Int(16)),
+            ("T", Literal::String("xy".into())),
+            ("H", Literal::Float(0.25)),
+            ("Q", Literal::Bool(true)),
+            ("C", Literal::Char('c')),
+            ("P", Literal::Int(-16)),
+            ("M", Literal::Int(0)),
+            ("E", Literal::Bool(true)),
+        ]
+    );
+    assert!(p.consts[2].name.public);
+    let ExprKind::Block(_, Some(tail)) = &body(&p, "f").kind else {
+        panic!()
+    };
+    let ExprKind::Match(_, arms) = &tail.kind else {
+        panic!()
+    };
+    assert!(matches!(
+        arms[0].pattern.kind,
+        PatKind::Lit(Literal::Int(16))
+    ));
+    assert!(matches!(arms[0].body.kind, ExprKind::Lit(Literal::Int(33))));
+    // A parameter or local with the same name shadows the constant.
+    let ExprKind::Block(_, Some(tail)) = &body(&p, "g").kind else {
+        panic!()
+    };
+    assert!(matches!(&tail.kind, ExprKind::Var(n) if n.text == "A"));
+    // `[const N: Nat]` stays a type parameter.
+    parse("fn h[const N: Nat](xs: Tensor[F64, N]) {}").unwrap();
+}
+
+#[test]
+fn constant_errors_explain_the_fix() {
+    for (source, code, message) in [
+        (
+            "const X: Int = f()\nfn f() -> Int { 1 }",
+            "SHK-C001",
+            "a call is not a constant expression",
+        ),
+        (
+            "const X: Int = y",
+            "SHK-C001",
+            "'y' is not a constant expression",
+        ),
+        (
+            "const A: Int = B\nconst B: Int = A",
+            "SHK-C004",
+            "cyclic const initializer: A -> B -> A",
+        ),
+        ("const X: Int = Int.MAX + 1", "SHK-C003", "overflow"),
+        ("const X: Int = Int.MIN * -1", "SHK-C003", "overflow"),
+        ("const X: Int = 1 / 0", "SHK-C003", "division by zero"),
+        (
+            "const X: F64 = 1",
+            "SHK-T001",
+            "expected F64, found Int; write 1.0",
+        ),
+        (
+            "const X: Int = 1 + true",
+            "SHK-T001",
+            "operands of one type",
+        ),
+        (
+            "const X: Array[Int] = 1",
+            "SHK-T001",
+            "Int, F64, Bool, Char or String",
+        ),
+        (
+            "const X: Int = 1\nconst X: Int = 2",
+            "SHK-N002",
+            "duplicate const",
+        ),
+        (
+            "const X: Int = 1\nfn X() {}",
+            "SHK-N002",
+            "conflicts with a function",
+        ),
+        (
+            "const Red: Int = 1\nenum C { Red, Blue }",
+            "SHK-N002",
+            "conflicts with an enum variant",
+        ),
+        (
+            "const None: Int = 1",
+            "SHK-N002",
+            "conflicts with a prelude constructor",
+        ),
+        ("const lower: Int = 1", "SHK-P001", "uppercase"),
+        (
+            "const H: F64 = 0.5\nfn f(x: F64) { match x { H => {}, _ => {} } }",
+            "SHK-P001",
+            "float patterns",
+        ),
+    ] {
+        let d = error(source);
+        assert_eq!(d.code, code, "{source}: {d:?}");
+        assert!(d.message.contains(message), "{source}: {}", d.message);
+    }
+}
+
+#[test]
+fn imported_constants_resolve_through_the_loader() {
+    let files: &'static [(&str, &str)] = &[(
+        "lib",
+        "module lib\npub const LIMIT: Int = 4 * STEP\nconst STEP: Int = 2\n",
+    )];
+    let p = load(
+        "import lib\nconst TWICE: Int = lib.LIMIT * 2\nfn f(n: Int) -> Int { match n { lib.LIMIT => TWICE, _ => lib.LIMIT } }",
+        loader(files),
+    )
+    .unwrap();
+    assert_eq!(p.consts[0].value, Literal::Int(16));
+    let f = p
+        .functions
+        .iter()
+        .find(|f| f.name.text.ends_with("f"))
+        .unwrap();
+    assert!(
+        !f.body
+            .any(&mut |e| matches!(&e.kind, ExprKind::Var(n) if n.text != "n"))
+    );
+    let d = load("import lib\nfn f() -> Int { lib.STEP }", loader(files)).unwrap_err();
+    assert_eq!(d.code, "SHK-N004");
+    assert!(d.message.contains("pub const"), "{}", d.message);
+    // Without the loader only metadata clients can read such a module.
+    let source = "import lib\nconst TWICE: Int = lib.LIMIT * 2\n";
+    assert_eq!(parse(source).unwrap_err().code, "SHK-I002");
+    let info = module_info(source).unwrap();
+    assert!(info.values.iter().any(|n| n.text == "TWICE"));
+    assert_eq!(format_source(source).unwrap(), source);
+}
+
+#[test]
+fn formatter_keeps_new_syntax_stable() {
+    let src = "pub   const   MAX :Int=2+3\nfn f(o:Option[Int])->Int{\nlet Some(v)=o else{return 0}\nlet s=\"\"\"\n   keep   this\n     exactly\n   \"\"\"\n'outer:for i in 0..<3{for j in 0..<3{if j==1{continue 'outer}}}\nlet g=fn(x){x+MAX}\nmatch v{1|2=>g(r#\"a\"b\"#.len()),_=>v}}\n";
+    let formatted = format_source(src).unwrap();
+    assert_eq!(
+        formatted,
+        "pub const MAX: Int = 2 + 3\nfn f(o: Option[Int]) -> Int {\n  let Some(v) = o else {\n    return 0\n  }\n  let s = \"\"\"\n   keep   this\n     exactly\n   \"\"\"\n  'outer: for i in 0..<3 {\n    for j in 0..<3 { if j == 1 { continue 'outer } }\n  }\n  let g = fn(x) { x + MAX }\n  match v { 1 | 2 => g(r#\"a\"b\"#.len()), _ => v }\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn new_syntax_recovers_and_preserves_every_byte() {
+    let source = "const N: Int = 3\nfn f(o: Option[Int]) -> Int {\n  let Some(v) = o else { return N }\n  'a: for i in 0..<v { if i == 2 { break 'a } }\n  let s = r#\"x\"#\n  let t = \"\"\"\n    y\n    \"\"\"\n  match v { 1 | 2 => 0, _ => [1].iter().map(fn(x) { x }).count() }\n}\n";
+    parse(source).unwrap();
+    for (end, _) in source.char_indices() {
+        let prefix = &source[..end];
+        let (tree, _) = parse_recovering(prefix, 0);
+        assert_eq!(tree.text(prefix), prefix);
+        if let Err(d) = parse(prefix) {
+            assert!(prefix.get(d.span.start..d.span.end).is_some());
+        }
+    }
+}
+
+// Review follow-ups to ADR 0099.
+
+#[test]
+fn single_line_triple_quoted_strings_keep_their_spaces() {
+    assert_eq!(string("\"\"\"  hello\"\"\""), "  hello");
+    assert_eq!(string("\"\"\"   \"\"\""), "   ");
+    assert_eq!(string("r\"\"\" a\\b \"\"\""), " a\\b ");
+}
+
+#[test]
+fn formatter_spaces_operands_after_a_break_label() {
+    for (body, expected) in [
+        ("break 'outer (1, 2)", "break 'outer (1, 2)"),
+        ("break 'outer -1", "break 'outer -1"),
+        ("break 'outer !flag", "break 'outer !flag"),
+        ("break 'outer [1][0]", "break 'outer [1][0]"),
+    ] {
+        let src = format!("fn f(flag: Bool) {{\n  'outer: loop {{\n    {body}\n  }}\n}}\n");
+        let formatted = format_source(&src).unwrap();
+        assert!(
+            formatted.contains(&format!("    {expected}\n")),
+            "{body}: {formatted}"
+        );
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+}
+
+#[test]
+fn metadata_parses_skip_const_evaluation_and_strings_are_bounded() {
+    // Formatting and completion only read names, even of invalid constants.
+    let invalid = "const X: Int = 1 / 0\nconst Y: Int = Y\nconst Red: Int = 1\nenum C { Red }\n";
+    assert!(parse(invalid).is_err());
+    let info = module_info(invalid).unwrap();
+    assert!(info.values.iter().any(|n| n.text == "X"));
+    assert_eq!(format_source(invalid).unwrap(), invalid);
+    // Repeated doubling stops at 1 MiB instead of exhausting memory.
+    let mut source = format!("const S0: String = \"{}\"\n", "x".repeat(1024));
+    for i in 1..=64 {
+        source.push_str(&format!("const S{i}: String = S{0} + S{0}\n", i - 1));
+    }
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("1 MiB"), "{}", d.message);
+    assert!(module_info(&source).is_ok());
+}
+
+#[test]
+fn uppercase_locals_do_not_hide_constants_in_patterns() {
+    let p = parse(
+        "const LIMIT: Int = 3\nfn f(n: Int) -> Int {\n  let LIMIT = 0\n  match n { LIMIT => 1, _ => LIMIT }\n}\n",
+    )
+    .unwrap();
+    let ExprKind::Block(_, Some(tail)) = &body(&p, "f").kind else {
+        panic!()
+    };
+    let ExprKind::Match(_, arms) = &tail.kind else {
+        panic!()
+    };
+    // The pattern is the constant; the expression is the local.
+    assert!(matches!(
+        arms[0].pattern.kind,
+        PatKind::Lit(Literal::Int(3))
+    ));
+    assert!(matches!(&arms[1].body.kind, ExprKind::Var(n) if n.text == "LIMIT"));
+}

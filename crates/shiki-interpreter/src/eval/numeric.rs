@@ -246,6 +246,7 @@ struct Capture<'a> {
 }
 
 struct LoopCtx {
+    label: Option<String>,
     local_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
@@ -541,6 +542,17 @@ impl<'a> Compiler<'a, '_> {
         self.emit(Op::Load(d.id, a.id, i.id, span));
         Some(d)
     }
+    /// The compiled loop a `break` or `continue` leaves (ADR 0099 labels).
+    fn loop_index(&self, label: Option<&Name>) -> Option<usize> {
+        match label {
+            None => self.loops.len().checked_sub(1),
+            Some(l) => self
+                .loops
+                .iter()
+                .rposition(|c| c.label.as_deref() == Some(l.text.as_str())),
+        }
+    }
+
     fn release_since(&mut self, depth: usize) {
         for i in (depth..self.locals.len()).rev() {
             let r = self.locals[i].1;
@@ -655,19 +667,23 @@ impl<'a> Compiler<'a, '_> {
                     self.patch(branch);
                 }
             }
-            Break(None) => {
-                let loop_depth = self.loops.last()?.local_depth;
+            // A labeled exit to a loop outside this compiled region keeps
+            // the general evaluator.
+            Break(label, None) => {
+                let target = self.loop_index(label.as_ref())?;
+                let loop_depth = self.loops[target].local_depth;
                 self.release_since(loop_depth);
                 let j = self.pc();
                 self.emit(Op::Jump(0, e.span));
-                self.loops.last_mut().unwrap().breaks.push(j);
+                self.loops[target].breaks.push(j);
             }
-            Continue => {
-                let loop_depth = self.loops.last()?.local_depth;
+            Continue(label) => {
+                let target = self.loop_index(label.as_ref())?;
+                let loop_depth = self.loops[target].local_depth;
                 self.release_since(loop_depth);
                 let j = self.pc();
                 self.emit(Op::Jump(0, e.span));
-                self.loops.last_mut().unwrap().continues.push(j);
+                self.loops[target].continues.push(j);
             }
             For(p, items, s, body)
                 if s.form == LoopForm::Ordinary
@@ -693,6 +709,7 @@ impl<'a> Compiler<'a, '_> {
                 }
                 let loop_local_depth = self.locals.len();
                 self.loops.push(LoopCtx {
+                    label: s.label.as_ref().map(|l| l.text.clone()),
                     local_depth: loop_local_depth,
                     breaks: vec![],
                     continues: vec![],
@@ -737,6 +754,7 @@ impl<'a> Compiler<'a, '_> {
             {
                 let loop_local_depth = self.locals.len();
                 self.loops.push(LoopCtx {
+                    label: s.label.as_ref().map(|l| l.text.clone()),
                     local_depth: loop_local_depth,
                     breaks: vec![],
                     continues: vec![],

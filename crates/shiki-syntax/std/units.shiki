@@ -1,0 +1,289 @@
+module std.units
+
+// Runtime unit strings from data files (ADR 0100). NetCDF/CF, Zarr and
+// Parquet metadata carry units as text such as "km", "m s-1", "W m^-2",
+// "degC", "hPa" or "days since 1970-01-01". `parse` reads the UDUNITS-2
+// product syntax into an SI scale, an offset and the exponents of the seven
+// SI base dimensions. The typed helpers then check the dimension at run time
+// and return compile-time `Quantity` values, so the unit checker applies
+// from that point on.
+
+// Exponents of kg, m, s, A, K, mol, cd.
+pub struct UnitInfo {
+  pub text: String,
+  pub scale: F64,
+  pub offset: F64,
+  pub dims: Array[Int],
+  pub epoch: Option[String],
+}
+
+fn none() -> Array[Int] { [0, 0, 0, 0, 0, 0, 0] }
+
+// (names, scale to SI, offset to SI, exponents of kg, m, s, A, K, mol, cd)
+fn unit_table() -> Array[(Array[String], F64, F64, Array[Int])] {
+  [
+    (["1", "one"], 1.0, 0.0, [0, 0, 0, 0, 0, 0, 0]),
+    (["%", "percent"], 0.01, 0.0, [0, 0, 0, 0, 0, 0, 0]),
+    (["ppm"], 0.000001, 0.0, [0, 0, 0, 0, 0, 0, 0]),
+    (["ppb"], 0.000000001, 0.0, [0, 0, 0, 0, 0, 0, 0]),
+    (["rad", "radian", "radians"], 1.0, 0.0, [0, 0, 0, 0, 0, 0, 0]),
+    (["deg", "degree", "degrees", "arc_degree", "degrees_north", "degree_north", "degree_N", "degrees_N", "degreeN", "degrees_east", "degree_east", "degree_E", "degrees_E", "degreeE", "degrees_south", "degrees_west"], 0.017453292519943295, 0.0, [0, 0, 0, 0, 0, 0, 0]),
+    (["sr", "steradian"], 1.0, 0.0, [0, 0, 0, 0, 0, 0, 0]),
+    (["m", "meter", "meters", "metre", "metres"], 1.0, 0.0, [0, 1, 0, 0, 0, 0, 0]),
+    (["g", "gram", "grams", "gramme"], 0.001, 0.0, [1, 0, 0, 0, 0, 0, 0]),
+    (["t", "tonne", "tonnes"], 1000.0, 0.0, [1, 0, 0, 0, 0, 0, 0]),
+    (["s", "sec", "second", "seconds"], 1.0, 0.0, [0, 0, 1, 0, 0, 0, 0]),
+    (["min", "minute", "minutes"], 60.0, 0.0, [0, 0, 1, 0, 0, 0, 0]),
+    (["h", "hr", "hour", "hours"], 3600.0, 0.0, [0, 0, 1, 0, 0, 0, 0]),
+    (["d", "day", "days"], 86400.0, 0.0, [0, 0, 1, 0, 0, 0, 0]),
+    (["A", "ampere", "amperes"], 1.0, 0.0, [0, 0, 0, 1, 0, 0, 0]),
+    (["K", "kelvin", "kelvins", "degK", "deg_K"], 1.0, 0.0, [0, 0, 0, 0, 1, 0, 0]),
+    (["degC", "deg_C", "celsius", "degree_Celsius", "degrees_Celsius", "°C"], 1.0, 273.15, [0, 0, 0, 0, 1, 0, 0]),
+    (["degF", "deg_F", "fahrenheit", "degree_Fahrenheit", "degrees_Fahrenheit", "°F"], 5.0 / 9.0, 459.67 * 5.0 / 9.0, [0, 0, 0, 0, 1, 0, 0]),
+    (["mol", "mole", "moles"], 1.0, 0.0, [0, 0, 0, 0, 0, 1, 0]),
+    (["cd", "candela"], 1.0, 0.0, [0, 0, 0, 0, 0, 0, 1]),
+    (["Hz", "hertz"], 1.0, 0.0, [0, 0, -1, 0, 0, 0, 0]),
+    (["N", "newton", "newtons"], 1.0, 0.0, [1, 1, -2, 0, 0, 0, 0]),
+    (["Pa", "pascal", "pascals"], 1.0, 0.0, [1, -1, -2, 0, 0, 0, 0]),
+    (["bar"], 100000.0, 0.0, [1, -1, -2, 0, 0, 0, 0]),
+    (["atm"], 101325.0, 0.0, [1, -1, -2, 0, 0, 0, 0]),
+    (["J", "joule", "joules"], 1.0, 0.0, [1, 2, -2, 0, 0, 0, 0]),
+    (["W", "watt", "watts"], 1.0, 0.0, [1, 2, -3, 0, 0, 0, 0]),
+    (["C", "coulomb", "coulombs"], 1.0, 0.0, [0, 0, 1, 1, 0, 0, 0]),
+    (["V", "volt", "volts"], 1.0, 0.0, [1, 2, -3, -1, 0, 0, 0]),
+    (["ohm", "ohms", "Ω"], 1.0, 0.0, [1, 2, -3, -2, 0, 0, 0]),
+    (["S", "siemens"], 1.0, 0.0, [-1, -2, 3, 2, 0, 0, 0]),
+    (["F", "farad", "farads"], 1.0, 0.0, [-1, -2, 4, 2, 0, 0, 0]),
+    (["T", "tesla"], 1.0, 0.0, [1, 0, -2, -1, 0, 0, 0]),
+    (["Wb", "weber"], 1.0, 0.0, [1, 2, -2, -1, 0, 0, 0]),
+    (["H", "henry"], 1.0, 0.0, [1, 2, -2, -2, 0, 0, 0]),
+    (["L", "l", "liter", "liters", "litre", "litres"], 0.001, 0.0, [0, 3, 0, 0, 0, 0, 0]),
+    (["eV"], 1.602176634e-19, 0.0, [1, 2, -2, 0, 0, 0, 0]),
+    (["M", "molar"], 1000.0, 0.0, [0, -3, 0, 0, 0, 1, 0]),
+    (["Bq", "becquerel"], 1.0, 0.0, [0, 0, -1, 0, 0, 0, 0]),
+    (["Gy", "gray", "Sv", "sievert"], 1.0, 0.0, [0, 2, -2, 0, 0, 0, 0]),
+    (["lm", "lumen"], 1.0, 0.0, [0, 0, 0, 0, 0, 0, 1]),
+    (["lx", "lux"], 1.0, 0.0, [0, -2, 0, 0, 0, 0, 1]),
+  ]
+}
+
+fn prefix_table() -> Array[(Array[String], F64)] {
+  [
+    (["Y", "yotta"], 1e24),
+    (["Z", "zetta"], 1e21),
+    (["E", "exa"], 1e18),
+    (["P", "peta"], 1e15),
+    (["T", "tera"], 1e12),
+    (["G", "giga"], 1e9),
+    (["M", "mega"], 1e6),
+    (["k", "kilo"], 1e3),
+    (["h", "hecto"], 1e2),
+    (["da", "deka", "deca"], 1e1),
+    (["d", "deci"], 1e-1),
+    (["c", "centi"], 1e-2),
+    (["m", "milli"], 1e-3),
+    (["u", "µ", "μ", "micro"], 1e-6),
+    (["n", "nano"], 1e-9),
+    (["p", "pico"], 1e-12),
+    (["f", "femto"], 1e-15),
+    (["a", "atto"], 1e-18),
+    (["z", "zepto"], 1e-21),
+    (["y", "yocto"], 1e-24),
+  ]
+}
+
+fn named(name: String) -> Option[(F64, F64, Array[Int])] {
+  for row in unit_table() {
+    if row.0.contains(name) { return Some((row.1, row.2, row.3)) }
+  }
+  None
+}
+
+fn prefix(p: String) -> Option[F64] {
+  for row in prefix_table() {
+    if row.0.contains(p) { return Some(row.1) }
+  }
+  None
+}
+
+// A unit symbol or name, optionally with an SI prefix ("km", "hPa", "kilometer").
+fn lookup(name: String) -> Result[(F64, F64, Array[Int]), String] {
+  match named(name) {
+    Some(u) => return Ok(u),
+    None => (),
+  }
+  let n = name.len()
+  for k in [5, 4, 3, 2, 1] {
+    if n > k {
+      let head = name.substring(0, k).unwrap_or("")
+      let rest = name.substring(k, n).unwrap_or("")
+      match (prefix(head), named(rest)) {
+        (Some(p), Some(u)) => {
+          if u.1 != 0.0 { return Err("prefixed offset unit: " + name) }
+          return Ok((p * u.0, 0.0, u.2))
+        }
+        _ => (),
+      }
+    }
+  }
+  Err("unknown unit: " + name)
+}
+
+fn digit_or_sign(c: Char) -> Bool { (c >= '0' && c <= '9') || c == '-' || c == '+' }
+
+// Split "m2", "m^2", "m**-1", "s-1" into the name and the integer exponent.
+fn split_power(token: String) -> Result[(String, Int), String] {
+  let t = token.replace("**", "^")
+  match t.split_once("^") {
+    Some((name, power)) => {
+      return Ok((name, exponent(power, token)?))
+    }
+    None => (),
+  }
+  let cs = t.chars().collect()
+  let mut i = cs.len()
+  while i > 0 && digit_or_sign(cs[i - 1]) { i -= 1 }
+  if i == cs.len() || i == 0 { return Ok((t, 1)) }
+  let name = t.substring(0, i).unwrap_or(t)
+  let power = t.substring(i, cs.len()).unwrap_or("1")
+  Ok((name, exponent(power, token)?))
+}
+
+fn exponent(power: String, token: String) -> Result[Int, String] {
+  let p = power.to_int().ok_or("invalid unit exponent: " + token)?
+  if p < -16 || p > 16 { return Err("unit exponent outside -16..16: " + token) }
+  Ok(p)
+}
+
+// Parse a UDUNITS-2/CF unit string. Factors are separated by spaces, `*` or
+// `.`; `/` divides by the next factor; exponents are written `m2`, `m^2`,
+// `m**2` or `m-1`; a leading number scales. Offsets (degC, degF) are only
+// valid alone. "<unit> since <time>" keeps the reference time in `epoch`.
+pub fn parse(text: String) -> Result[UnitInfo, String] {
+  let trimmed = text.trim()
+  if trimmed.byte_len() > 256 { return Err("unit string exceeds 256 bytes") }
+  let (unit_text, epoch) = match trimmed.split_once(" since ") {
+    Some((u, e)) => (u.trim(), Some(e.trim())),
+    None => (trimmed, None),
+  }
+  if unit_text.is_empty() {
+    return Ok(UnitInfo { text: trimmed, scale: 1.0, offset: 0.0, dims: none(), epoch: epoch })
+  }
+  if unit_text.contains("(") || unit_text.contains(")") {
+    return Err("parenthesized unit expressions are unsupported")
+  }
+  let spaced = unit_text.replace("**", "^").replace("/", " / ").replace("*", " * ").replace("·", " ")
+  let mut scale = 1.0
+  let mut offset = 0.0
+  let mut dims = none()
+  let mut divide = false
+  let mut factors = 0
+  for raw in spaced.split_whitespace() {
+    if raw == "/" { divide = true; continue }
+    if raw == "*" { continue }
+    let pieces = match raw.to_f64() {
+      Some(_) => [raw],
+      None => raw.split("."),
+    }
+    for piece in pieces {
+      if piece.is_empty() { continue }
+      let (factor, shift, d, power) = match piece.to_f64() {
+        Some(x) => (x, 0.0, none(), 1),
+        None => {
+          let (name, p) = split_power(piece)?
+          let (f, o, d0) = lookup(name)?
+          (f, o, d0, p)
+        }
+      }
+      let sign = if divide { -1 } else { 1 }
+      if shift != 0.0 {
+        if factors > 0 || power != 1 || divide { return Err("offset unit must stand alone: " + text) }
+        offset = shift
+      }
+      scale *= factor.powi(power * sign)
+      for i in 0..<7 { dims[i] = dims[i] + d[i] * power * sign }
+      divide = false
+      factors += 1
+    }
+  }
+  if offset != 0.0 && factors != 1 { return Err("offset unit must stand alone: " + text) }
+  if !scale.is_finite() || scale == 0.0 { return Err("invalid unit scale: " + text) }
+  Ok(UnitInfo { text: trimmed, scale: scale, offset: offset, dims: dims, epoch: epoch })
+}
+
+impl UnitInfo {
+  // Value in coherent SI units (K for temperatures, s for times).
+  pub fn to_si(self: Self, x: F64) -> F64 { x * self.scale + self.offset }
+  pub fn from_si(self: Self, x: F64) -> F64 { (x - self.offset) / self.scale }
+  pub fn is_dimensionless(self: Self) -> Bool { self.dims == none() }
+  pub fn same_dimension(self: Self, other: Self) -> Bool { self.dims == other.dims }
+}
+
+// Convert values between two compatible unit strings ("km" -> "m", "degC" -> "K").
+pub fn convert(values: Array[F64], from: String, to: String) -> Result[Array[F64], String] {
+  let a = parse(from)?
+  let b = parse(to)?
+  if a.dims != b.dims { return Err("incompatible units: " + from + " and " + to) }
+  if a.epoch != b.epoch { return Err("units have different reference times: " + from + " and " + to) }
+  Ok(values.iter().map(fn(x: F64) { b.from_si(a.to_si(x)) }).collect())
+}
+
+fn require(u: UnitInfo, dims: Array[Int], what: String) -> Result[Unit, String] {
+  if u.dims != dims { return Err("expected " + what + " units, got " + u.text) }
+  Ok(())
+}
+
+pub fn meters(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Meter]], String] {
+  require(u, [0, 1, 0, 0, 0, 0, 0], "length")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Meter](u.to_si(x)) }).collect())
+}
+
+pub fn seconds(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Second]], String] {
+  require(u, [0, 0, 1, 0, 0, 0, 0], "time")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Second](u.to_si(x)) }).collect())
+}
+
+pub fn kelvins(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Kelvin]], String] {
+  require(u, [0, 0, 0, 0, 1, 0, 0], "temperature")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Kelvin](u.to_si(x)) }).collect())
+}
+
+pub fn kilograms(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Kilogram]], String] {
+  require(u, [1, 0, 0, 0, 0, 0, 0], "mass")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Kilogram](u.to_si(x)) }).collect())
+}
+
+pub fn pascals(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Pascal]], String] {
+  require(u, [1, -1, -2, 0, 0, 0, 0], "pressure")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Pascal](u.to_si(x)) }).collect())
+}
+
+pub fn meters_per_second(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, MeterPerSecond]], String] {
+  require(u, [0, 1, -1, 0, 0, 0, 0], "velocity")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, MeterPerSecond](u.to_si(x)) }).collect())
+}
+
+pub fn volts(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Volt]], String] {
+  require(u, [1, 2, -3, -1, 0, 0, 0], "voltage")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Volt](u.to_si(x)) }).collect())
+}
+
+pub fn amperes(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Ampere]], String] {
+  require(u, [0, 0, 0, 1, 0, 0, 0], "current")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Ampere](u.to_si(x)) }).collect())
+}
+
+pub fn watts(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Watt]], String] {
+  require(u, [1, 2, -3, 0, 0, 0, 0], "power")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Watt](u.to_si(x)) }).collect())
+}
+
+pub fn joules(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Joule]], String] {
+  require(u, [1, 2, -2, 0, 0, 0, 0], "energy")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Joule](u.to_si(x)) }).collect())
+}
+
+pub fn hertz(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Hertz]], String] {
+  require(u, [0, 0, -1, 0, 0, 0, 0], "frequency")?
+  Ok(values.iter().map(fn(x: F64) { Quantity[F64, Hertz](u.to_si(x)) }).collect())
+}

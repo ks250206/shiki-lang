@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Shiki Notebook</title>
+<style>
+:root { color-scheme: light dark; --ink: #202020; --muted: #666; --line: #d8d4c8; --paper: #fffefa; --panel: #f5f2e9; --accent: #126b70; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --ink: #e8e6e1; --muted: #a29f97; --line: #3b3a36; --paper: #1b1b19; --panel: #262623; --accent: #5cc3c9; --bad: #ff8a80; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 980px; margin: auto; padding: 16px; }
+header.nb-bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 0; background: var(--paper); border-bottom: 1px solid var(--line); }
+header.nb-bar h1 { font-size: 17px; margin: 0 auto 0 0; }
+button, select, input { font: inherit; color: inherit; }
+button { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+.nb-banner { margin: 8px 0; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--bad); color: var(--bad); white-space: pre-wrap; }
+.nb-segment { margin: 14px 0; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--paper); }
+.nb-segment.nb-markdown { border-style: dashed; }
+.nb-app .nb-segment { border: 0; padding: 0 2px; }
+.nb-head { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
+.nb-head .nb-name { font-weight: 600; color: var(--ink); margin-right: auto; font-family: ui-monospace, monospace; }
+.nb-status { border-radius: 999px; padding: 0 8px; border: 1px solid var(--line); }
+.nb-status.computed, .nb-status.cached { border-color: var(--accent); color: var(--accent); }
+.nb-status.error, .nb-status.blocked, .nb-status.approval_required { border-color: var(--bad); color: var(--bad); }
+textarea.nb-code { width: 100%; margin: 6px 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; tab-size: 2; }
+pre { margin: 6px 0; padding: 8px; background: var(--panel); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, monospace; }
+pre.nb-error { color: var(--bad); }
+.nb-widgets { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; align-items: center; margin: 6px 0; }
+.nb-widgets output { font-family: ui-monospace, monospace; margin-left: 8px; }
+.nb-table { overflow: auto; max-height: 480px; margin: 6px 0; }
+.nb-table table { border-collapse: collapse; font-size: 13px; }
+.nb-table th, .nb-table td { border: 1px solid var(--line); padding: 2px 8px; text-align: left; }
+.nb-table th button { border: 0; background: none; padding: 0; font-weight: 600; }
+.nb-doc h1, .nb-doc h2, .nb-doc h3 { margin: 6px 0; line-height: 1.25; }
+.nb-doc code { background: var(--panel); border-radius: 4px; padding: 0 3px; }
+.nb-doc blockquote { margin: 6px 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
+img.nb-image { max-width: 100%; height: auto; background: #fff; }
+.nb-add { display: flex; gap: 6px; justify-content: center; opacity: .55; }
+.nb-add:hover { opacity: 1; }
+.nb-meta { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main id="book"><p>Loading…</p></main>
+<script type="module" nonce="{{NONCE}}">
+{{SCRIPT}}
+</script>
+</body>
+</html>

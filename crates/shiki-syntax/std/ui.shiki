@@ -1,0 +1,135 @@
+module std.ui
+
+import std.data
+
+// Notebook widgets and rich outputs (ADR 0101).
+//
+// A widget call returns its `value` argument. `shiki run` and
+// `shiki notebook FILE` therefore see the default, while
+// `shiki notebook serve` binds the call, identified by its cell and label,
+// to a browser control and substitutes the value chosen there.
+
+/// An integer slider from `low` to `high` inclusive.
+pub fn slider(label: String, low: Int, high: Int, value: Int) -> Int {
+  value
+}
+
+/// A real-valued slider from `low` to `high` in steps of `step`.
+pub fn range(label: String, low: F64, high: F64, step: F64, value: F64) -> F64 {
+  value
+}
+
+/// A free numeric input.
+pub fn number(label: String, value: F64) -> F64 {
+  value
+}
+
+/// A free integer input.
+pub fn integer(label: String, value: Int) -> Int {
+  value
+}
+
+/// A single-line text input.
+pub fn text(label: String, value: String) -> String {
+  value
+}
+
+/// A drop-down choice among `options`.
+pub fn select(label: String, options: Array[String], value: String) -> String {
+  value
+}
+
+/// A check box.
+pub fn checkbox(label: String, value: Bool) -> Bool {
+  value
+}
+
+struct Table {
+  shiki_table: Int,
+  columns: Array[String],
+  rows: Array[Array[String]],
+}
+
+struct Image {
+  shiki_image: Int,
+  mime: String,
+  data: String,
+}
+
+struct Markdown {
+  shiki_markdown: Int,
+  text: String,
+}
+
+/// A table output. Every row must have one entry per column.
+pub fn table(columns: Array[String], rows: Array[Array[String]]) -> Result[String, String] {
+  if columns.is_empty() || columns.len() > 256 || rows.len() > 10000 {
+    return Err("expected 1 to 256 columns and at most 10000 rows")
+  }
+  for row in rows {
+    if row.len() != columns.len() {
+      return Err("every row needs one entry per column")
+    }
+  }
+  Json.encode(Table { shiki_table: 1, columns: columns, rows: rows })
+}
+
+fn cell_text(c: data.Cell) -> String {
+  match c {
+    data.TextCell(v) => v.unwrap_or(""),
+    data.IntCell(v) => match v {
+      Some(n) => n.to_string(),
+      None => "",
+    },
+    data.FloatCell(v) => match v {
+      Some(x) => x.to_string(),
+      None => "",
+    },
+    data.BoolCell(v) => match v {
+      Some(b) => b.to_string(),
+      None => "",
+    },
+  }
+}
+
+/// The first `max_rows` rows of a data frame as a table output, at most
+/// 10000 like `table`.
+pub fn frame(df: data.DataFrame, max_rows: Int) -> Result[String, String] {
+  if max_rows < 0 {
+    return Err("negative row count")
+  }
+  let limit = if max_rows < 10000 { max_rows } else { 10000 }
+  let mut columns: Array[String] = []
+  for f in df.schema {
+    columns = columns.push(f.name)
+  }
+  let mut rows: Array[Array[String]] = []
+  let shown = if df.rows < limit { df.rows } else { limit }
+  for i in 0..<shown {
+    let mut row: Array[String] = []
+    for c in data.row(df, i)? {
+      row = row.push(cell_text(c))
+    }
+    rows = rows.push(row)
+  }
+  table(columns, rows)
+}
+
+/// An SVG image output. The notebook shows it as an image, so scripts and
+/// external resources inside the markup never run or load.
+pub fn svg(markup: String) -> Result[String, String] {
+  if !markup.trim().starts_with("<svg") && !markup.trim().starts_with("<?xml") {
+    return Err("expected SVG markup")
+  }
+  Json.encode(Image { shiki_image: 1, mime: "image/svg+xml", data: markup })
+}
+
+/// A PNG image output from its encoded bytes.
+pub fn png(bytes: Array[Int]) -> Result[String, String] {
+  Json.encode(Image { shiki_image: 1, mime: "image/png", data: Bytes.base64(bytes)? })
+}
+
+/// A Markdown output. The notebook renders it without raw HTML.
+pub fn markdown(text: String) -> Result[String, String] {
+  Json.encode(Markdown { shiki_markdown: 1, text: text })
+}
