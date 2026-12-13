@@ -556,6 +556,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.plot | 単位付き座標軸、静的な図の出力、Notebook と Playground での対話的な可視化 |
 | std.image | 画像の読み書き、色変換、リサイズ、畳み込み、Tensor 変換 |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
+| std.learn | k-means・DBSCAN、PCA、決定木・ランダムフォレスト・勾配ブースティング（回帰・分類）、k 近傍法、混同行列・適合率・再現率・F1・ROC AUC。std.random の Rng で再現可能 |
 | std.notebook | リアクティブセル、可視化、UI widget |
 | std.ffi | 明示的な外部関数、WIT、handle |
 

@@ -1,0 +1,1824 @@
+module std.learn
+
+// Classical machine learning in portable Shiki (issue #133).
+//
+// - Clustering: `kmeans` (k-means++ seeding, Lloyd iterations, restarts) and
+//   `dbscan` (density-based, noise label -1).
+// - Dimensionality reduction: `pca` on the covariance matrix with
+//   `std.linalg.jacobi_eigen`.
+// - Trees: CART `fit_tree_regressor` / `fit_tree_classifier`, random forests
+//   (`fit_forest_regressor` / `fit_forest_classifier`) and gradient boosting
+//   (`fit_boosting_regressor` / `fit_boosting_classifier`).
+// - k-nearest neighbours over an exact `std.vector.Index`.
+// - Metrics: confusion matrix, precision, recall, F1, ROC curve and ROC AUC.
+//
+// Rows are `Array[Array[F64]]`, one observation per row, all of equal length
+// and finite. Every random choice draws from a `std.random.Rng` (SplitMix64)
+// started at the caller's seed, and all arithmetic is plain IEEE-754 (the
+// exponential and logarithm used by boosting are computed here, not by the
+// platform libm), so the same inputs give bit-identical results in the
+// interpreter, native and Wasm builds. Ties are always broken towards the
+// lower row, feature, cluster or class index.
+//
+// Distances and impurities are computed after dividing the data by a power
+// of two, which is exact, so very large or very small features neither
+// overflow nor lose precision. Results that would still not be finite are
+// reported as `Err`, never returned as NaN or infinity.
+
+import std.random
+import std.linalg
+import std.vector
+
+// --- Budgets -----------------------------------------------------------------
+
+fn max_rows() -> Int { 65536 }
+fn max_cols() -> Int { 4096 }
+fn max_values() -> Int { 4194304 }
+fn max_pair_work() -> Int { 4294967296 }
+fn max_classes() -> Int { 1024 }
+fn max_labels() -> Int { 4194304 }
+fn max_depth_limit() -> Int { 64 }
+fn max_trees() -> Int { 1024 }
+fn max_rounds() -> Int { 10000 }
+fn max_pca_features() -> Int { 256 }
+fn max_k() -> Int { 4096 }
+
+// --- Shared helpers ------------------------------------------------------------
+
+// Row-major copy of the training rows with n rows and d columns.
+struct Table {
+  n: Int,
+  d: Int,
+  x: Array[F64],
+}
+
+fn table(rows: Array[Array[F64]]) -> Result[Table, String] {
+  if rows.is_empty() {
+    return Err("expected at least one row")
+  }
+  let n = rows.len()
+  let d = rows[0].len()
+  if d == 0 {
+    return Err("expected at least one feature")
+  }
+  if n > max_rows() {
+    return Err("expected at most 65536 rows")
+  }
+  if d > max_cols() {
+    return Err("expected at most 4096 features")
+  }
+  if n * d > max_values() {
+    return Err("expected at most 4194304 feature values")
+  }
+  let mut x: Array[F64] = []
+  for i in 0..<n {
+    let row = rows[i]
+    if row.len() != d {
+      return Err("row " + i.to_string() + " has " + row.len().to_string() + " features, expected " + d.to_string())
+    }
+    for v in row {
+      if !v.is_finite() {
+        return Err("non-finite feature in row " + i.to_string())
+      }
+      x = x.push(v)
+    }
+  }
+  Ok(Table { n: n, d: d, x: x })
+}
+
+fn check_row(row: Array[F64], d: Int) -> Result[Unit, String] {
+  if row.len() != d {
+    return Err("expected " + d.to_string() + " features, got " + row.len().to_string())
+  }
+  for v in row {
+    if !v.is_finite() {
+      return Err("non-finite feature")
+    }
+  }
+  Ok(())
+}
+
+fn check_targets(y: Array[F64], n: Int) -> Result[Unit, String] {
+  if y.len() != n {
+    return Err("expected one target per row")
+  }
+  for v in y {
+    if !v.is_finite() {
+      return Err("non-finite target")
+    }
+  }
+  Ok(())
+}
+
+fn check_labels(labels: Array[Int], n: Int, classes: Int) -> Result[Unit, String] {
+  if classes < 2 || classes > max_classes() {
+    return Err("expected 2..=1024 classes")
+  }
+  if labels.len() != n {
+    return Err("expected one label per row")
+  }
+  for c in labels {
+    if c < 0 || c >= classes {
+      return Err("label " + c.to_string() + " is outside 0..<" + classes.to_string())
+    }
+  }
+  Ok(())
+}
+
+fn max_abs(xs: Array[F64]) -> F64 {
+  let mut m = 0.0
+  for x in xs {
+    let a = x.abs()
+    if a > m { m = a }
+  }
+  m
+}
+
+// Smallest power of two s with m <= s (s = 2^1023 at most); 1 when m == 0.
+// Dividing by s is exact, so scaled values keep every bit.
+fn pow2_scale(m: F64) -> F64 {
+  if m == 0.0 {
+    return 1.0
+  }
+  let mut s = 1.0
+  while m > s {
+    let t = s * 2.0
+    if !t.is_finite() { break }
+    s = t
+  }
+  while m <= s * 0.5 {
+    s = s * 0.5
+  }
+  s
+}
+
+fn scaled(xs: Array[F64], s: F64) -> Array[F64] {
+  let inv = 1.0 / s
+  xs.iter().map(fn(v: F64) { v * inv }).collect()
+}
+
+// Squared distance between row i of x (width d) and row j of c.
+fn dist2(x: Array[F64], i: Int, c: Array[F64], j: Int, d: Int) -> F64 {
+  let a = i * d
+  let b = j * d
+  let mut s = 0.0
+  for f in 0..<d {
+    let t = x[a + f] - c[b + f]
+    s += t * t
+  }
+  s
+}
+
+fn zeros(n: Int) -> Array[F64] {
+  (0..<n).map(fn(i: Int) { 0.0 }).collect()
+}
+
+fn izeros(n: Int) -> Array[Int] {
+  (0..<n).map(fn(i: Int) { 0 }).collect()
+}
+
+fn argmax(xs: Array[F64]) -> Int {
+  let mut best = 0
+  for i in 1..<xs.len() {
+    if xs[i] > xs[best] { best = i }
+  }
+  best
+}
+
+fn rows_of(x: Array[F64], n: Int, d: Int) -> Array[Array[F64]] {
+  (0..<n).map(fn(i: Int) { x.slice(i * d, i * d + d).unwrap_or([]) }).collect()
+}
+
+// 2^k for -1074 <= k <= 1023 by exact repeated squaring.
+fn pow2(k: Int) -> F64 {
+  let mut base = if k < 0 { 0.5 } else { 2.0 }
+  let mut e = k.abs()
+  let mut out = 1.0
+  while e > 0 {
+    if e % 2 == 1 { out = out * base }
+    base = base * base
+    e = e / 2
+  }
+  out
+}
+
+// fdlibm's exp written with IEEE arithmetic only, so every target rounds alike.
+fn pexp(x: F64) -> F64 {
+  if x > 709.782712893384 {
+    return 1.0 / 0.0
+  }
+  if x < -745.1332191019411 {
+    return 0.0
+  }
+  let k = (x * 1.44269504088896338700e+00 + (if x < 0.0 { -0.5 } else { 0.5 })).trunc()
+  let hi = x - k * 6.93147180369123816490e-01
+  let lo = k * 1.90821492927058770002e-10
+  let r = hi - lo
+  let t = r * r
+  let c = r - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))))
+  let y = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+  let ki = k.to_int().unwrap_or(0)
+  if ki > 1023 {
+    return y * pow2(1023) * pow2(ki - 1023)
+  }
+  if ki < -1000 {
+    return y * pow2(ki + 1000) * pow2(-1000)
+  }
+  y * pow2(ki)
+}
+
+// fdlibm's log for finite x > 0, with IEEE arithmetic only.
+fn pln(x: F64) -> F64 {
+  let mut m = x
+  let mut k = 0
+  let big = pow2(64)
+  let small = pow2(-64)
+  while m >= big {
+    m = m * small
+    k += 64
+  }
+  while m < small {
+    m = m * big
+    k -= 64
+  }
+  while m >= 1.4142135623730951 {
+    m = m * 0.5
+    k += 1
+  }
+  while m < 0.7071067811865476 {
+    m = m * 2.0
+    k -= 1
+  }
+  let f = m - 1.0
+  let dk = k.to_f64()
+  let s = f / (2.0 + f)
+  let z = s * s
+  let w = z * z
+  let t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+  let t2 = z * (6.666666666666735130e-01 + z * (2.857142874366239149e-01 + z * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+  let r = t2 + t1
+  let hfsq = 0.5 * f * f
+  dk * 6.93147180369123816490e-01 - ((hfsq - (s * (hfsq + r) + dk * 1.90821492927058770002e-10)) - f)
+}
+
+fn sigmoid(z: F64) -> F64 {
+  if z >= 0.0 {
+    1.0 / (1.0 + pexp(0.0 - z))
+  } else {
+    let e = pexp(z)
+    e / (1.0 + e)
+  }
+}
+
+fn softmax(z: Array[F64]) -> Array[F64] {
+  let top = z[argmax(z)]
+  let e: Array[F64] = z.iter().map(fn(v: F64) { pexp(v - top) }).collect()
+  let mut sum = 0.0
+  for v in e { sum += v }
+  let total = sum
+  e.iter().map(fn(v: F64) { v / total }).collect()
+}
+
+fn mean_of(xs: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for v in xs { s += v }
+  s / xs.len().to_f64()
+}
+
+// --- k-means -------------------------------------------------------------------
+
+// `tolerance` is the largest centroid movement, measured after dividing the
+// data by a power of two so that every |feature| <= 1, that still counts as
+// converged. `restarts` independent k-means++ seedings run from one stream
+// started at `seed`; the lowest inertia wins (the earliest on ties).
+pub struct KMeansOptions {
+  pub k: Int,
+  pub max_iter: Int,
+  pub tolerance: F64,
+  pub restarts: Int,
+  pub seed: Int,
+}
+
+pub fn kmeans_options(k: Int, seed: Int) -> KMeansOptions {
+  KMeansOptions { k: k, max_iter: 300, tolerance: 1.0e-10, restarts: 4, seed: seed }
+}
+
+pub struct KMeans {
+  pub centroids: Array[Array[F64]],
+  pub labels: Array[Int],
+  pub inertia: F64,
+  pub iterations: Int,
+  pub converged: Bool,
+  scale: F64,
+  centers: Array[F64],
+}
+
+fn nearest(x: Array[F64], i: Int, c: Array[F64], k: Int, d: Int) -> (Int, F64) {
+  let mut best = 0
+  let mut best_d = dist2(x, i, c, 0, d)
+  for j in 1..<k {
+    let dj = dist2(x, i, c, j, d)
+    if dj < best_d {
+      best = j
+      best_d = dj
+    }
+  }
+  (best, best_d)
+}
+
+fn assign(x: Array[F64], n: Int, d: Int, c: Array[F64], k: Int) -> Array[Int] {
+  (0..<n).map(fn(i: Int) { nearest(x, i, c, k, d).0 }).collect()
+}
+
+// k-means++ seeding: the first centre uniformly, each next one with
+// probability proportional to the squared distance to the nearest centre.
+fn plus_plus(x: Array[F64], n: Int, d: Int, k: Int, r: random.Rng) -> Result[(Array[F64], random.Rng), String] {
+  let (first, r1) = r.next_index(n)?
+  let mut rng = r1
+  let seed_row = x.slice(first * d, first * d + d).unwrap_or([])
+  let mut centers = seed_row
+  let mut closest: Array[F64] = (0..<n).map(fn(i: Int) { dist2(x, i, seed_row, 0, d) }).collect()
+  for j in 1..<k {
+    let mut total = 0.0
+    for v in closest { total += v }
+    if total == 0.0 {
+      return Err("k-means needs at least k distinct rows")
+    }
+    let (pick, next) = rng.next_weighted_index(closest)?
+    rng = next
+    for f in 0..<d { centers = centers.push(x[pick * d + f]) }
+    for i in 0..<n {
+      let dj = dist2(x, i, centers, j, d)
+      if dj < closest[i] { closest[i] = dj }
+    }
+  }
+  Ok((centers, rng))
+}
+
+// New centroids from the assignments. An empty cluster takes the row that is
+// farthest from its own centroid (lowest row on ties) and keeps it.
+fn update(x: Array[F64], n: Int, d: Int, k: Int, labels: Array[Int], old: Array[F64]) -> (Array[F64], Array[Int]) {
+  let mut sums = zeros(k * d)
+  let mut counts = izeros(k)
+  for i in 0..<n {
+    let c = labels[i]
+    counts[c] += 1
+    for f in 0..<d { sums[c * d + f] += x[i * d + f] }
+  }
+  let mut out = labels
+  let mut taken: Array[Bool] = (0..<n).map(fn(i: Int) { false }).collect()
+  for c in 0..<k {
+    if counts[c] == 0 {
+      let mut far = -1
+      let mut far_d = -1.0
+      for i in 0..<n {
+        if !taken[i] && counts[out[i]] > 1 {
+          let di = dist2(x, i, old, out[i], d)
+          if di > far_d {
+            far = i
+            far_d = di
+          }
+        }
+      }
+      if far >= 0 {
+        taken[far] = true
+        let from = out[far]
+        counts[from] -= 1
+        for f in 0..<d { sums[from * d + f] -= x[far * d + f] }
+        out[far] = c
+        counts[c] = 1
+        for f in 0..<d { sums[c * d + f] = x[far * d + f] }
+      }
+    }
+  }
+  let mut centers = old
+  for c in 0..<k {
+    if counts[c] > 0 {
+      let m = counts[c].to_f64()
+      for f in 0..<d { centers[c * d + f] = sums[c * d + f] / m }
+    }
+  }
+  (centers, out)
+}
+
+fn inertia_of(x: Array[F64], n: Int, d: Int, c: Array[F64], labels: Array[Int]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<n { s += dist2(x, i, c, labels[i], d) }
+  s
+}
+
+// Number clusters by the first row that belongs to them.
+fn canonical(labels: Array[Int], centers: Array[F64], k: Int, d: Int) -> (Array[Int], Array[F64]) {
+  let mut map: Array[Int] = (0..<k).map(fn(i: Int) { -1 }).collect()
+  let mut next = 0
+  for c in labels {
+    if map[c] < 0 {
+      map[c] = next
+      next += 1
+    }
+  }
+  for c in 0..<k {
+    if map[c] < 0 {
+      map[c] = next
+      next += 1
+    }
+  }
+  let mut out = centers
+  for c in 0..<k {
+    for f in 0..<d { out[map[c] * d + f] = centers[c * d + f] }
+  }
+  let order = map
+  (labels.iter().map(fn(c: Int) { order[c] }).collect(), out)
+}
+
+pub fn kmeans(rows: Array[Array[F64]], options: KMeansOptions) -> Result[KMeans, String] {
+  let t = table(rows)?
+  let n = t.n
+  let d = t.d
+  let k = options.k
+  if k < 1 || k > n || k > max_k() {
+    return Err("expected 1 <= k <= min(rows, 4096)")
+  }
+  if options.max_iter < 1 || options.max_iter > 10000 {
+    return Err("expected max_iter in 1..=10000")
+  }
+  if !options.tolerance.is_finite() || options.tolerance < 0.0 {
+    return Err("expected a finite tolerance >= 0")
+  }
+  if options.restarts < 1 || options.restarts > 64 {
+    return Err("expected restarts in 1..=64")
+  }
+  if n * d * k > max_pair_work() {
+    return Err("k-means work budget exceeded")
+  }
+  let s = pow2_scale(max_abs(t.x))
+  let x = scaled(t.x, s)
+  let mut rng = random.rng(options.seed)
+  let mut best_centers: Array[F64] = []
+  let mut best_labels: Array[Int] = []
+  let mut best_inertia = 0.0
+  let mut best_iter = 0
+  let mut best_conv = false
+  for attempt in 0..<options.restarts {
+    let (init, next) = plus_plus(x, n, d, k, rng)?
+    rng = next
+    let mut centers = init
+    let mut labels = assign(x, n, d, centers, k)
+    let mut iterations = 0
+    let mut converged = false
+    for it in 1..=options.max_iter {
+      iterations = it
+      let (moved, kept) = update(x, n, d, k, labels, centers)
+      let mut shift = 0.0
+      for c in 0..<k {
+        let sc = dist2(moved, c, centers, c, d).sqrt()
+        if sc > shift { shift = sc }
+      }
+      centers = moved
+      let fresh = assign(x, n, d, centers, k)
+      let changed = fresh != kept || kept != labels
+      labels = fresh
+      if !changed || shift <= options.tolerance {
+        converged = true
+        break
+      }
+    }
+    let inertia = inertia_of(x, n, d, centers, labels)
+    if attempt == 0 || inertia < best_inertia {
+      best_centers = centers
+      best_labels = labels
+      best_inertia = inertia
+      best_iter = iterations
+      best_conv = converged
+    }
+  }
+  let (labels, centers) = canonical(best_labels, best_centers, k, d)
+  let inertia = best_inertia * s * s
+  if !inertia.is_finite() {
+    return Err("k-means inertia overflowed")
+  }
+  let original: Array[F64] = centers.iter().map(fn(v: F64) { v * s }).collect()
+  Ok(KMeans {
+      centroids: rows_of(original, k, d),
+      labels: labels,
+      inertia: inertia,
+      iterations: best_iter,
+      converged: best_conv,
+      scale: s,
+      centers: centers,
+    })
+}
+
+impl KMeans {
+  // Index of the nearest centroid (lowest index on ties).
+  pub fn predict(self: Self, row: Array[F64]) -> Result[Int, String] {
+    let d = self.centroids[0].len()
+    check_row(row, d)?
+    Ok(nearest(scaled(row, self.scale), 0, self.centers, self.centroids.len(), d).0)
+  }
+
+  pub fn predict_rows(self: Self, rows: Array[Array[F64]]) -> Result[Array[Int], String] {
+    let mut out: Array[Int] = []
+    for row in rows { out = out.push(self.predict(row)?) }
+    Ok(out)
+  }
+}
+
+// --- DBSCAN --------------------------------------------------------------------
+
+// `labels[i]` is the cluster of row i, numbered in the order the clusters are
+// found while scanning rows in order, or -1 for noise. A row is a core row
+// when at least `min_samples` rows, itself included, lie within Euclidean
+// distance `eps`. A border row joins the first cluster that reaches it.
+pub struct Dbscan {
+  pub labels: Array[Int],
+  pub clusters: Int,
+  pub core: Array[Bool],
+  pub noise: Int,
+}
+
+pub fn dbscan(rows: Array[Array[F64]], eps: F64, min_samples: Int) -> Result[Dbscan, String] {
+  let t = table(rows)?
+  let n = t.n
+  let d = t.d
+  if !eps.is_finite() || eps <= 0.0 {
+    return Err("expected a finite eps > 0")
+  }
+  if min_samples < 1 || min_samples > max_rows() {
+    return Err("expected min_samples in 1..=65536")
+  }
+  if n * n * d > max_pair_work() {
+    return Err("DBSCAN work budget exceeded")
+  }
+  let s = pow2_scale(max_abs(t.x))
+  let x = scaled(t.x, s)
+  let radius = eps / s
+  let mut neighbors: Array[Array[Int]] = []
+  let mut total = 0
+  for i in 0..<n {
+    let mut near: Array[Int] = []
+    for j in 0..<n {
+      if dist2(x, i, x, j, d).sqrt() <= radius { near = near.push(j) }
+    }
+    total += near.len()
+    if total > max_values() {
+      return Err("DBSCAN neighbourhoods exceed 4194304 pairs; decrease eps")
+    }
+    neighbors = neighbors.push(near)
+  }
+  let core: Array[Bool] = neighbors.iter().map(fn(v: Array[Int]) { v.len() >= min_samples }).collect()
+  let mut labels: Array[Int] = (0..<n).map(fn(i: Int) { -1 }).collect()
+  let mut clusters = 0
+  for i in 0..<n {
+    if core[i] && labels[i] < 0 {
+      let id = clusters
+      clusters += 1
+      labels[i] = id
+      let mut queue = [i]
+      let mut head = 0
+      while head < queue.len() {
+        let p = queue[head]
+        head += 1
+        if core[p] {
+          for q in neighbors[p] {
+            if labels[q] < 0 {
+              labels[q] = id
+              queue = queue.push(q)
+            }
+          }
+        }
+      }
+    }
+  }
+  let mut noise = 0
+  for l in labels {
+    if l < 0 { noise += 1 }
+  }
+  Ok(Dbscan { labels: labels, clusters: clusters, core: core, noise: noise })
+}
+
+// --- PCA -----------------------------------------------------------------------
+
+// Principal axes of the sample covariance (divisor N - 1). `components` holds
+// unit row vectors ordered by decreasing variance; each is signed so that its
+// largest-magnitude entry is positive (the first such entry on ties).
+pub struct Pca {
+  pub mean: Array[F64],
+  pub components: Array[Array[F64]],
+  pub explained_variance: Array[F64],
+  pub explained_variance_ratio: Array[F64],
+  pub total_variance: F64,
+  scale: F64,
+  center: Array[F64],
+}
+
+pub fn pca(rows: Array[Array[F64]], components: Int) -> Result[Pca, String] {
+  let t = table(rows)?
+  let n = t.n
+  let d = t.d
+  if n < 2 {
+    return Err("PCA needs at least two rows")
+  }
+  if d > max_pca_features() {
+    return Err("PCA supports at most 256 features")
+  }
+  if components < 1 || components > d {
+    return Err("expected 1 <= components <= features")
+  }
+  let s = pow2_scale(max_abs(t.x))
+  let x = scaled(t.x, s)
+  let mut center = zeros(d)
+  for i in 0..<n {
+    for f in 0..<d { center[f] += x[i * d + f] }
+  }
+  for f in 0..<d { center[f] = center[f] / n.to_f64() }
+  let mut cov = zeros(d * d)
+  let denom = (n - 1).to_f64()
+  for a in 0..<d {
+    for b in a..<d {
+      let mut acc = 0.0
+      for i in 0..<n { acc += (x[i * d + a] - center[a]) * (x[i * d + b] - center[b]) }
+      let v = acc / denom
+      cov[a * d + b] = v
+      cov[b * d + a] = v
+    }
+  }
+  let mut trace = 0.0
+  for f in 0..<d { trace += cov[f * d + f] }
+  if trace <= 0.0 {
+    return Err("PCA needs rows with non-zero variance")
+  }
+  let m = linalg.from_flat(d, d, cov)?
+  let tol = (m.frobenius_norm() * 1.0e-13).max(1.0e-300)
+  let eig = linalg.jacobi_eigen(m, 50 * d * d + 50, tol)?
+  let vectors = eig.vectors.to_flat()
+  let mut total = 0.0
+  for v in eig.values { total += v.max(0.0) }
+  let mut comps: Array[Array[F64]] = []
+  let mut variance: Array[F64] = []
+  let mut ratio: Array[F64] = []
+  for c in 0..<components {
+    let mut v: Array[F64] = (0..<d).map(fn(f: Int) { vectors[f * d + c] }).collect()
+    let mut top = 0
+    for f in 1..<d {
+      if v[f].abs() > v[top].abs() { top = f }
+    }
+    if v[top] < 0.0 {
+      v = v.iter().map(fn(e: F64) { 0.0 - e }).collect()
+    }
+    let lambda = eig.values[c].max(0.0)
+    let ev = lambda * s * s
+    if !ev.is_finite() {
+      return Err("PCA variance overflowed")
+    }
+    comps = comps.push(v)
+    variance = variance.push(ev)
+    ratio = ratio.push(lambda / total)
+  }
+  let tv = total * s * s
+  if !tv.is_finite() {
+    return Err("PCA variance overflowed")
+  }
+  let fixed = center
+  Ok(Pca {
+      mean: fixed.iter().map(fn(v: F64) { v * s }).collect(),
+      components: comps,
+      explained_variance: variance,
+      explained_variance_ratio: ratio,
+      total_variance: tv,
+      scale: s,
+      center: center,
+    })
+}
+
+impl Pca {
+  // Coordinates of `row` along each component.
+  pub fn transform(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
+    let d = self.mean.len()
+    check_row(row, d)?
+    let inv = 1.0 / self.scale
+    let mut out: Array[F64] = []
+    for comp in self.components {
+      let mut acc = 0.0
+      for f in 0..<d { acc += (row[f] * inv - self.center[f]) * comp[f] }
+      let z = acc * self.scale
+      if !z.is_finite() {
+        return Err("PCA projection overflowed")
+      }
+      out = out.push(z)
+    }
+    Ok(out)
+  }
+
+  pub fn transform_rows(self: Self, rows: Array[Array[F64]]) -> Result[Array[Array[F64]], String] {
+    let mut out: Array[Array[F64]] = []
+    for row in rows { out = out.push(self.transform(row)?) }
+    Ok(out)
+  }
+
+  // Map component coordinates back to the original feature space.
+  pub fn inverse_transform(self: Self, coords: Array[F64]) -> Result[Array[F64], String] {
+    check_row(coords, self.components.len())?
+    let d = self.mean.len()
+    let inv = 1.0 / self.scale
+    let mut out: Array[F64] = []
+    for f in 0..<d {
+      let mut acc = self.center[f]
+      for c in 0..<coords.len() { acc += coords[c] * inv * self.components[c][f] }
+      let v = acc * self.scale
+      if !v.is_finite() {
+        return Err("PCA reconstruction overflowed")
+      }
+      out = out.push(v)
+    }
+    Ok(out)
+  }
+}
+
+// --- Decision trees ------------------------------------------------------------
+
+// `max_features` = 0 considers every feature at each split; otherwise that
+// many distinct features are drawn per node from the `seed` stream. A split
+// sends `row[feature] <= threshold` to the left child; thresholds are
+// midpoints between adjacent distinct training values.
+pub struct TreeOptions {
+  pub max_depth: Int,
+  pub min_samples_split: Int,
+  pub min_samples_leaf: Int,
+  pub max_features: Int,
+  pub seed: Int,
+}
+
+pub fn tree_options() -> TreeOptions {
+  TreeOptions { max_depth: 16, min_samples_split: 2, min_samples_leaf: 1, max_features: 0, seed: 0 }
+}
+
+// A fitted CART tree. `classes` is 0 for regression. Leaves of a classifier
+// hold class frequencies; leaves of a regressor hold the mean target.
+pub struct Tree {
+  pub classes: Int,
+  pub features: Int,
+  feature: Array[Int],
+  threshold: Array[F64],
+  left: Array[Int],
+  right: Array[Int],
+  value: Array[F64],
+  importance: Array[F64],
+}
+
+fn check_tree_options(o: TreeOptions, d: Int) -> Result[Unit, String] {
+  if o.max_depth < 1 || o.max_depth > max_depth_limit() {
+    return Err("expected max_depth in 1..=64")
+  }
+  if o.min_samples_split < 2 {
+    return Err("expected min_samples_split >= 2")
+  }
+  if o.min_samples_leaf < 1 {
+    return Err("expected min_samples_leaf >= 1")
+  }
+  if o.max_features < 0 || o.max_features > d {
+    return Err("expected max_features in 0..=features")
+  }
+  Ok(())
+}
+
+// For each feature, every row ordered by (value, row). Computed once per fit;
+// each node then keeps these orders by stable partitioning.
+fn presort(x: Array[F64], n: Int, d: Int) -> Array[Array[Int]] {
+  let rows = all_rows(n)
+  (0..<d).map(fn(f: Int) {
+      rows.sort_by(fn(a: Int, b: Int) {
+          let va = x[a * d + f]
+          let vb = x[b * d + f]
+          if va < vb { -1 } else if va > vb { 1 } else if a < b { -1 } else if a > b { 1 } else { 0 }
+        })
+    }).collect()
+}
+
+fn midpoint(a: F64, b: F64) -> F64 {
+  let t = a * 0.5 + b * 0.5
+  if t >= b || t < a { a } else { t }
+}
+
+// Best split of the samples (duplicates allowed), given in `orders[f]`
+// sorted by feature f, as
+// (feature, threshold, gain, left count); feature -1 when none helps.
+// Regression uses the sum of squared errors of `y` (already scaled to |y| <= 1);
+// classification the Gini impurity weighted by counts, kept in integers.
+fn best_split(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes: Int, orders: Array[Array[Int]], features: Array[Int], leaf: Int) -> (Int, F64, F64) {
+  let idx = orders[0]
+  let m = idx.len()
+  let mut best_f = -1
+  let mut best_t = 0.0
+  let mut best_gain = 0.0
+  if classes == 0 {
+    let mut mean = 0.0
+    for i in idx { mean += y[i] }
+    mean = mean / m.to_f64()
+    let mut tot = 0.0
+    let mut tot2 = 0.0
+    for i in idx {
+      let r = y[i] - mean
+      tot += r
+      tot2 += r * r
+    }
+    let parent = tot2 - tot * tot / m.to_f64()
+    if parent <= 0.0 {
+      return (-1, 0.0, 0.0)
+    }
+    let floor = parent * 1.0e-12
+    for f in features {
+      let order = orders[f]
+      let mut s1 = 0.0
+      let mut s2 = 0.0
+      for p in 1..<m {
+        let r = y[order[p - 1]] - mean
+        s1 += r
+        s2 += r * r
+        let a = x[order[p - 1] * d + f]
+        let b = x[order[p] * d + f]
+        if a < b && p >= leaf && m - p >= leaf {
+          let nl = p.to_f64()
+          let nr = (m - p).to_f64()
+          let r1 = tot - s1
+          let r2 = tot2 - s2
+          let child = (s2 - s1 * s1 / nl) + (r2 - r1 * r1 / nr)
+          let gain = parent - child
+          if gain > best_gain && gain > floor {
+            best_f = f
+            best_t = midpoint(a, b)
+            best_gain = gain
+          }
+        }
+      }
+    }
+    return (best_f, best_t, best_gain)
+  }
+  let mut counts = izeros(classes)
+  for i in idx { counts[labels[i]] += 1 }
+  let mut sq = 0
+  for c in counts { sq += c * c }
+  let parent = m.to_f64() - sq.to_f64() / m.to_f64()
+  if sq == m * m {
+    return (-1, 0.0, 0.0)
+  }
+  let floor = parent * 1.0e-12
+  for f in features {
+    let order = orders[f]
+    let mut left = izeros(classes)
+    let mut right = counts
+    let mut sl = 0
+    let mut sr = sq
+    for p in 1..<m {
+      let c = labels[order[p - 1]]
+      sl += 2 * left[c] + 1
+      left[c] += 1
+      sr -= 2 * right[c] - 1
+      right[c] -= 1
+      let a = x[order[p - 1] * d + f]
+      let b = x[order[p] * d + f]
+      if a < b && p >= leaf && m - p >= leaf {
+        let nl = p.to_f64()
+        let nr = (m - p).to_f64()
+        let child = (nl - sl.to_f64() / nl) + (nr - sr.to_f64() / nr)
+        let gain = parent - child
+        if gain > best_gain && gain > floor {
+          best_f = f
+          best_t = midpoint(a, b)
+          best_gain = gain
+        }
+      }
+    }
+  }
+  (best_f, best_t, best_gain)
+}
+
+fn leaf_value(y: Array[F64], labels: Array[Int], classes: Int, idx: Array[Int]) -> Array[F64] {
+  let m = idx.len().to_f64()
+  if classes == 0 {
+    let mut s = 0.0
+    for i in idx { s += y[i] }
+    return [s / m]
+  }
+  let mut counts = zeros(classes)
+  for i in idx { counts[labels[i]] += 1.0 }
+  counts.iter().map(fn(c: F64) { c / m }).collect()
+}
+
+// Grow a tree on `samples` with an explicit stack (left subtree first).
+// `sorted` comes from `presort` over all rows. Regression targets `y` must
+// already satisfy |y| <= 1; leaf means are multiplied by `unscale`.
+fn grow(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes: Int, samples: Array[Int], sorted: Array[Array[Int]], o: TreeOptions, unscale: F64, r: random.Rng) -> Result[(Tree, random.Rng), String] {
+  let width = if classes == 0 { 1 } else { classes }
+  let n = x.len() / d
+  let mut copies = izeros(n)
+  for i in samples { copies[i] += 1 }
+  let mult = copies
+  let root: Array[Array[Int]] = sorted.iter().map(fn(order: Array[Int]) {
+      let mut out: Array[Int] = []
+      for i in order {
+        for _ in 0..<mult[i] { out = out.push(i) }
+      }
+      out
+    }).collect()
+  let mut rng = r
+  let mut feature = [-1]
+  let mut threshold = [0.0]
+  let mut left = [-1]
+  let mut right = [-1]
+  let mut value = zeros(width)
+  let mut importance = zeros(d)
+  // stamp[i] == node marks row i as going left at that node.
+  let mut stamp: Array[Int] = (0..<n).map(fn(i: Int) { -1 }).collect()
+  let mut stack_node = [0]
+  let mut stack_depth = [0]
+  let mut stack_orders = [root]
+  let all = all_rows(d)
+  while !stack_node.is_empty() {
+    let top = stack_node.len() - 1
+    let node = stack_node[top]
+    let depth = stack_depth[top]
+    let orders = stack_orders[top]
+    stack_node = stack_node.slice(0, top).unwrap_or([])
+    stack_depth = stack_depth.slice(0, top).unwrap_or([])
+    stack_orders = stack_orders.slice(0, top).unwrap_or([])
+    let idx = orders[0]
+    let v = leaf_value(y, labels, classes, idx)
+    for c in 0..<width {
+      value[node * width + c] = if classes == 0 { v[c] * unscale } else { v[c] }
+    }
+    let m = idx.len()
+    if depth < o.max_depth && m >= o.min_samples_split && m >= 2 * o.min_samples_leaf {
+      let mut candidates = all
+      if o.max_features > 0 && o.max_features < d {
+        let (drawn, next) = rng.fill_sample_indices(d, o.max_features)?
+        rng = next
+        candidates = drawn.sorted()
+      }
+      let (f, t, gain) = best_split(x, d, y, labels, classes, orders, candidates, o.min_samples_leaf)
+      if f >= 0 {
+        for i in idx {
+          if x[i * d + f] <= t { stamp[i] = node }
+        }
+        let marks = stamp
+        let mut lo: Array[Array[Int]] = []
+        let mut ro: Array[Array[Int]] = []
+        for order in orders {
+          let mut a: Array[Int] = []
+          let mut b: Array[Int] = []
+          for i in order {
+            if marks[i] == node { a = a.push(i) } else { b = b.push(i) }
+          }
+          lo = lo.push(a)
+          ro = ro.push(b)
+        }
+        let l = feature.len()
+        feature[node] = f
+        threshold[node] = t
+        left[node] = l
+        right[node] = l + 1
+        importance[f] += gain
+        for _ in 0..<2 {
+          feature = feature.push(-1)
+          threshold = threshold.push(0.0)
+          left = left.push(-1)
+          right = right.push(-1)
+          for c in 0..<width { value = value.push(0.0) }
+        }
+        stack_node = stack_node.push(l + 1)
+        stack_depth = stack_depth.push(depth + 1)
+        stack_orders = stack_orders.push(ro)
+        stack_node = stack_node.push(l)
+        stack_depth = stack_depth.push(depth + 1)
+        stack_orders = stack_orders.push(lo)
+      }
+    }
+  }
+  let mut gains = 0.0
+  for g in importance { gains += g }
+  let total = gains
+  if total > 0.0 {
+    importance = importance.iter().map(fn(g: F64) { g / total }).collect()
+  }
+  for v in value {
+    if !v.is_finite() {
+      return Err("non-finite tree leaf value")
+    }
+  }
+  Ok((Tree { classes: classes, features: d, feature: feature, threshold: threshold, left: left, right: right, value: value, importance: importance }, rng))
+}
+
+fn leaf_of(tree: Tree, x: Array[F64], i: Int, d: Int) -> Int {
+  let mut node = 0
+  while tree.feature[node] >= 0 {
+    node = if x[i * d + tree.feature[node]] <= tree.threshold[node] { tree.left[node] } else { tree.right[node] }
+  }
+  node
+}
+
+fn tree_output(tree: Tree, row: Array[F64]) -> Array[F64] {
+  let node = leaf_of(tree, row, 0, row.len())
+  let w = if tree.classes == 0 { 1 } else { tree.classes }
+  tree.value.slice(node * w, node * w + w).unwrap_or([])
+}
+
+fn all_rows(n: Int) -> Array[Int] {
+  (0..<n).map(fn(i: Int) { i }).collect()
+}
+
+pub fn fit_tree_regressor(rows: Array[Array[F64]], y: Array[F64], options: TreeOptions) -> Result[Tree, String] {
+  let t = table(rows)?
+  check_targets(y, t.n)?
+  check_tree_options(options, t.d)?
+  let s = pow2_scale(max_abs(y))
+  let (tree, r) = grow(t.x, t.d, scaled(y, s), [], 0, all_rows(t.n), presort(t.x, t.n, t.d), options, s, random.rng(options.seed))?
+  Ok(tree)
+}
+
+pub fn fit_tree_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, options: TreeOptions) -> Result[Tree, String] {
+  let t = table(rows)?
+  check_labels(labels, t.n, classes)?
+  check_tree_options(options, t.d)?
+  let (tree, r) = grow(t.x, t.d, [], labels, classes, all_rows(t.n), presort(t.x, t.n, t.d), options, 1.0, random.rng(options.seed))?
+  Ok(tree)
+}
+
+impl Tree {
+  pub fn node_count(self: Self) -> Int { self.feature.len() }
+
+  pub fn leaf_count(self: Self) -> Int {
+    let mut c = 0
+    for f in self.feature {
+      if f < 0 { c += 1 }
+    }
+    c
+  }
+
+  // Number of splits on the longest root-to-leaf path.
+  pub fn depth(self: Self) -> Int {
+    let mut depth: Array[Int] = izeros(self.feature.len())
+    let mut best = 0
+    for node in 0..<self.feature.len() {
+      if self.feature[node] >= 0 {
+        depth[self.left[node]] = depth[node] + 1
+        depth[self.right[node]] = depth[node] + 1
+      }
+      if depth[node] > best { best = depth[node] }
+    }
+    best
+  }
+
+  // Normalised total impurity decrease per feature (all zero for a stump).
+  pub fn feature_importances(self: Self) -> Array[F64] { self.importance }
+
+  pub fn predict(self: Self, row: Array[F64]) -> Result[F64, String] {
+    if self.classes != 0 {
+      return Err("predict needs a regression tree; use classify")
+    }
+    check_row(row, self.features)?
+    Ok(tree_output(self, row)[0])
+  }
+
+  pub fn probabilities(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
+    if self.classes == 0 {
+      return Err("probabilities needs a classification tree")
+    }
+    check_row(row, self.features)?
+    Ok(tree_output(self, row))
+  }
+
+  pub fn classify(self: Self, row: Array[F64]) -> Result[Int, String] {
+    Ok(argmax(self.probabilities(row)?))
+  }
+}
+
+// --- Random forests ------------------------------------------------------------
+
+// `max_features` = 0 picks floor(sqrt(features)) for classification and
+// max(1, features / 3) for regression. Each tree draws its own seed from the
+// `seed` stream, then (with `bootstrap`) N rows with replacement.
+pub struct ForestOptions {
+  pub trees: Int,
+  pub max_depth: Int,
+  pub min_samples_leaf: Int,
+  pub max_features: Int,
+  pub bootstrap: Bool,
+  pub seed: Int,
+}
+
+pub fn forest_options(seed: Int) -> ForestOptions {
+  ForestOptions { trees: 100, max_depth: 16, min_samples_leaf: 1, max_features: 0, bootstrap: true, seed: seed }
+}
+
+pub struct Forest {
+  pub classes: Int,
+  pub features: Int,
+  trees: Array[Tree],
+  scale: F64,
+}
+
+fn isqrt(n: Int) -> Int {
+  let mut r = 0
+  while (r + 1) * (r + 1) <= n { r += 1 }
+  r
+}
+
+fn fit_forest(t: Table, y: Array[F64], labels: Array[Int], classes: Int, o: ForestOptions) -> Result[Forest, String] {
+  if o.trees < 1 || o.trees > max_trees() {
+    return Err("expected 1..=1024 trees")
+  }
+  let d = t.d
+  let mf = if o.max_features != 0 { o.max_features } else if classes == 0 { (d / 3).max(1) } else { isqrt(d).max(1) }
+  let to = TreeOptions { max_depth: o.max_depth, min_samples_split: 2, min_samples_leaf: o.min_samples_leaf, max_features: if mf >= d { 0 } else { mf }, seed: 0 }
+  check_tree_options(to, d)?
+  if o.max_features < 0 || o.max_features > d {
+    return Err("expected max_features in 0..=features")
+  }
+  let s = if classes == 0 { pow2_scale(max_abs(y)) } else { 1.0 }
+  let ys = if classes == 0 { scaled(y, s) } else { y }
+  let sorted = presort(t.x, t.n, d)
+  let mut rng = random.rng(o.seed)
+  let mut trees: Array[Tree] = []
+  for b in 0..<o.trees {
+    let (seed, next) = rng.next_u64()
+    rng = next
+    let mut tr = random.rng(seed)
+    let mut samples = all_rows(t.n)
+    if o.bootstrap {
+      let (drawn, after) = tr.fill_integers(t.n, 0, t.n)?
+      samples = drawn
+      tr = after
+    }
+    let (tree, after) = grow(t.x, d, ys, labels, classes, samples, sorted, to, s, tr)?
+    trees = trees.push(tree)
+  }
+  Ok(Forest { classes: classes, features: d, trees: trees, scale: s })
+}
+
+pub fn fit_forest_regressor(rows: Array[Array[F64]], y: Array[F64], options: ForestOptions) -> Result[Forest, String] {
+  let t = table(rows)?
+  check_targets(y, t.n)?
+  fit_forest(t, y, [], 0, options)
+}
+
+pub fn fit_forest_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, options: ForestOptions) -> Result[Forest, String] {
+  let t = table(rows)?
+  check_labels(labels, t.n, classes)?
+  fit_forest(t, [], labels, classes, options)
+}
+
+impl Forest {
+  pub fn tree_count(self: Self) -> Int { self.trees.len() }
+
+  // The fitted trees in training order.
+  pub fn estimators(self: Self) -> Array[Tree] { self.trees }
+
+  // Mean of the trees' prediction (regression).
+  pub fn predict(self: Self, row: Array[F64]) -> Result[F64, String] {
+    if self.classes != 0 {
+      return Err("predict needs a regression forest; use classify")
+    }
+    check_row(row, self.features)?
+    let s = self.scale
+    let mut acc = 0.0
+    for tree in self.trees { acc += tree_output(tree, row)[0] / s }
+    Ok(acc / self.trees.len().to_f64() * s)
+  }
+
+  // Mean of the trees' class frequencies.
+  pub fn probabilities(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
+    if self.classes == 0 {
+      return Err("probabilities needs a classification forest")
+    }
+    check_row(row, self.features)?
+    let mut acc = zeros(self.classes)
+    for tree in self.trees {
+      let p = tree_output(tree, row)
+      for c in 0..<self.classes { acc[c] += p[c] }
+    }
+    let m = self.trees.len().to_f64()
+    Ok(acc.iter().map(fn(v: F64) { v / m }).collect())
+  }
+
+  pub fn classify(self: Self, row: Array[F64]) -> Result[Int, String] {
+    Ok(argmax(self.probabilities(row)?))
+  }
+
+  pub fn feature_importances(self: Self) -> Array[F64] {
+    let mut acc = zeros(self.features)
+    for tree in self.trees {
+      for f in 0..<self.features { acc[f] += tree.importance[f] }
+    }
+    let mut sum = 0.0
+    for v in acc { sum += v }
+    let total = sum
+    if total > 0.0 { acc.iter().map(fn(v: F64) { v / total }).collect() } else { acc }
+  }
+}
+
+// --- Gradient boosting ---------------------------------------------------------
+
+// Regression minimises squared error; two classes use the logistic loss with
+// one tree per round; more classes the softmax loss with one tree per class
+// and round. Classification leaves take one Newton step. `subsample` < 1
+// fits each round on floor(subsample * N) rows drawn without replacement.
+pub struct BoostingOptions {
+  pub rounds: Int,
+  pub learning_rate: F64,
+  pub max_depth: Int,
+  pub min_samples_leaf: Int,
+  pub subsample: F64,
+  pub max_features: Int,
+  pub seed: Int,
+}
+
+pub fn boosting_options(seed: Int) -> BoostingOptions {
+  BoostingOptions { rounds: 100, learning_rate: 0.1, max_depth: 3, min_samples_leaf: 1, subsample: 1.0, max_features: 0, seed: seed }
+}
+
+// `train_loss[r]` is the training loss after round r: the mean squared error
+// for regression, the mean log loss for classification.
+pub struct GradientBoosting {
+  pub classes: Int,
+  pub features: Int,
+  pub rounds: Int,
+  pub learning_rate: F64,
+  pub train_loss: Array[F64],
+  init: Array[F64],
+  trees: Array[Tree],
+  scale: F64,
+}
+
+fn check_boosting(o: BoostingOptions, d: Int, outputs: Int) -> Result[TreeOptions, String] {
+  if o.rounds < 1 || o.rounds > max_rounds() || o.rounds * outputs > 100000 {
+    return Err("expected 1..=10000 rounds and at most 100000 trees")
+  }
+  if !o.learning_rate.is_finite() || o.learning_rate <= 0.0 || o.learning_rate > 1.0 {
+    return Err("expected a learning rate in (0, 1]")
+  }
+  if !o.subsample.is_finite() || o.subsample <= 0.0 || o.subsample > 1.0 {
+    return Err("expected subsample in (0, 1]")
+  }
+  let to = TreeOptions { max_depth: o.max_depth, min_samples_split: 2, min_samples_leaf: o.min_samples_leaf, max_features: o.max_features, seed: 0 }
+  check_tree_options(to, d)?
+  Ok(to)
+}
+
+fn round_rows(n: Int, subsample: F64, r: random.Rng) -> Result[(Array[Int], random.Rng), String] {
+  if subsample >= 1.0 {
+    return Ok((all_rows(n), r))
+  }
+  let count = (subsample * n.to_f64()).floor().to_int().unwrap_or(1).max(1)
+  let (drawn, next) = r.fill_sample_indices(n, count)?
+  Ok((drawn.sorted(), next))
+}
+
+pub fn fit_boosting_regressor(rows: Array[Array[F64]], y: Array[F64], options: BoostingOptions) -> Result[GradientBoosting, String] {
+  let t = table(rows)?
+  check_targets(y, t.n)?
+  let to = check_boosting(options, t.d, 1)?
+  let n = t.n
+  let s = pow2_scale(max_abs(y))
+  let ys = scaled(y, s)
+  let base = mean_of(ys)
+  let sorted = presort(t.x, n, t.d)
+  let mut f: Array[F64] = (0..<n).map(fn(i: Int) { base }).collect()
+  let mut rng = random.rng(options.seed)
+  let mut trees: Array[Tree] = []
+  let mut losses: Array[F64] = []
+  for round in 0..<options.rounds {
+    let (sample, next) = round_rows(n, options.subsample, rng)?
+    let fitted = f
+    let residual: Array[F64] = (0..<n).map(fn(i: Int) { ys[i] - fitted[i] }).collect()
+    let rs = pow2_scale(max_abs(residual))
+    let (tree, after) = grow(t.x, t.d, scaled(residual, rs), [], 0, sample, sorted, to, rs, next)?
+    rng = after
+    let mut sq = 0.0
+    for i in 0..<n {
+      f[i] += options.learning_rate * tree.value[leaf_of(tree, t.x, i, t.d)]
+      let e = ys[i] - f[i]
+      sq += e * e
+    }
+    let loss = sq / n.to_f64() * s * s
+    if !loss.is_finite() {
+      return Err("boosting loss overflowed")
+    }
+    losses = losses.push(loss)
+    trees = trees.push(tree)
+  }
+  Ok(GradientBoosting { classes: 0, features: t.d, rounds: options.rounds, learning_rate: options.learning_rate, train_loss: losses, init: [base], trees: trees, scale: s })
+}
+
+fn clamp_probability(p: F64) -> F64 {
+  p.max(1.0e-15).min(1.0 - 1.0e-15)
+}
+
+pub fn fit_boosting_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, options: BoostingOptions) -> Result[GradientBoosting, String] {
+  let t = table(rows)?
+  check_labels(labels, t.n, classes)?
+  let n = t.n
+  let k = if classes == 2 { 1 } else { classes }
+  let to = check_boosting(options, t.d, k)?
+  let mut counts = zeros(classes)
+  for c in labels { counts[c] += 1.0 }
+  for c in counts {
+    if c == 0.0 {
+      return Err("gradient boosting needs every class in the training labels")
+    }
+  }
+  let nf = n.to_f64()
+  let init: Array[F64] = if k == 1 { [pln(counts[1] / counts[0])] } else { counts.iter().map(fn(c: F64) { pln(c / nf) }).collect() }
+  let sorted = presort(t.x, n, t.d)
+  let mut f: Array[F64] = (0..<(n * k)).map(fn(i: Int) { init[i % k] }).collect()
+  let mut rng = random.rng(options.seed)
+  let mut trees: Array[Tree] = []
+  let mut losses: Array[F64] = []
+  let newton = if k == 1 { 1.0 } else { (k - 1).to_f64() / k.to_f64() }
+  for round in 0..<options.rounds {
+    let (sample, next) = round_rows(n, options.subsample, rng)?
+    rng = next
+    let scores = f
+    let probs: Array[Array[F64]] = (0..<n).map(fn(i: Int) {
+        if k == 1 { [sigmoid(scores[i])] } else { softmax(scores.slice(i * k, i * k + k).unwrap_or([])) }
+      }).collect()
+    let mut updates: Array[Tree] = []
+    for c in 0..<k {
+      let target = if k == 1 { 1 } else { c }
+      let residual: Array[F64] = (0..<n).map(fn(i: Int) { (if labels[i] == target { 1.0 } else { 0.0 }) - probs[i][c] }).collect()
+      let (tree, after) = grow(t.x, t.d, residual, [], 0, sample, sorted, to, 1.0, rng)?
+      rng = after
+      // One Newton step per leaf over the rows of this round.
+      let mut num = zeros(tree.feature.len())
+      let mut den = zeros(tree.feature.len())
+      for i in sample {
+        let leaf = leaf_of(tree, t.x, i, t.d)
+        let r = residual[i]
+        num[leaf] += r
+        den[leaf] += r.abs() * (1.0 - r.abs())
+      }
+      let mut value = tree.value
+      for node in 0..<tree.feature.len() {
+        if tree.feature[node] < 0 {
+          value[node] = if den[node].abs() < 1.0e-150 { 0.0 } else { newton * num[node] / den[node] }
+        }
+      }
+      for v in value {
+        if !v.is_finite() {
+          return Err("non-finite boosting leaf value")
+        }
+      }
+      updates = updates.push(Tree { classes: 0, features: t.d, feature: tree.feature, threshold: tree.threshold, left: tree.left, right: tree.right, value: value, importance: tree.importance })
+    }
+    let mut total = 0.0
+    for i in 0..<n {
+      for c in 0..<k {
+        let tree = updates[c]
+        f[i * k + c] += options.learning_rate * tree.value[leaf_of(tree, t.x, i, t.d)]
+      }
+      let p = if k == 1 {
+        let q = sigmoid(f[i])
+        if labels[i] == 1 { q } else { 1.0 - q }
+      } else {
+        softmax(f.slice(i * k, i * k + k).unwrap_or([]))[labels[i]]
+      }
+      total += 0.0 - pln(clamp_probability(p))
+    }
+    for i in 0..<(n * k) {
+      if !f[i].is_finite() {
+        return Err("non-finite boosting score")
+      }
+    }
+    losses = losses.push(total / nf)
+    for tree in updates { trees = trees.push(tree) }
+  }
+  Ok(GradientBoosting { classes: classes, features: t.d, rounds: options.rounds, learning_rate: options.learning_rate, train_loss: losses, init: init, trees: trees, scale: 1.0 })
+}
+
+fn raw_scores(m: GradientBoosting, row: Array[F64]) -> Array[F64] {
+  let k = m.init.len()
+  let mut f = m.init
+  for i in 0..<m.trees.len() {
+    f[i % k] += m.learning_rate * tree_output(m.trees[i], row)[0]
+  }
+  f
+}
+
+impl GradientBoosting {
+  pub fn tree_count(self: Self) -> Int { self.trees.len() }
+
+  pub fn predict(self: Self, row: Array[F64]) -> Result[F64, String] {
+    if self.classes != 0 {
+      return Err("predict needs a regression model; use classify")
+    }
+    check_row(row, self.features)?
+    let v = raw_scores(self, row)[0] * self.scale
+    if !v.is_finite() {
+      return Err("boosting prediction overflowed")
+    }
+    Ok(v)
+  }
+
+  // Raw additive scores before the link function: the log-odds of class 1
+  // for two classes, one score per class otherwise.
+  pub fn decision_function(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
+    if self.classes == 0 {
+      return Err("decision_function needs a classification model")
+    }
+    check_row(row, self.features)?
+    Ok(raw_scores(self, row))
+  }
+
+  pub fn probabilities(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
+    let z = self.decision_function(row)?
+    if self.classes == 2 {
+      let p = sigmoid(z[0])
+      return Ok([1.0 - p, p])
+    }
+    Ok(softmax(z))
+  }
+
+  pub fn classify(self: Self, row: Array[F64]) -> Result[Int, String] {
+    Ok(argmax(self.probabilities(row)?))
+  }
+}
+
+// --- k-nearest neighbours ------------------------------------------------------
+
+// `Uniform` gives each of the k neighbours one vote; `InverseDistance`
+// weights them by 1 / distance, and when some neighbours coincide with the
+// query exactly only those vote.
+pub enum KnnWeights { Uniform, InverseDistance }
+
+pub struct Neighbor {
+  pub row: Int,
+  pub distance: F64,
+}
+
+// Training rows live in an exact `std.vector.Index` with the L2 metric.
+// Neighbours are ordered by distance, then by training row.
+pub struct Knn {
+  pub k: Int,
+  pub classes: Int,
+  pub features: Int,
+  pub weights: KnnWeights,
+  index: vector.Index,
+  rows: Map[String, Int],
+  labels: Array[Int],
+  targets: Array[F64],
+  scale: F64,
+}
+
+fn row_id(i: Int) -> String { i.to_string().pad_start(8, "0") }
+
+fn knn_index(t: Table, k: Int) -> Result[(vector.Index, Map[String, Int]), String] {
+  if k < 1 || k > max_k() {
+    return Err("expected k in 1..=4096")
+  }
+  let ids: Array[String] = (0..<t.n).map(fn(i: Int) { row_id(i) }).collect()
+  let mut rows: Map[String, Int] = Map.new()
+  for i in 0..<t.n { rows = rows.insert(ids[i], i) }
+  let ix = vector.index(t.d, vector.L2)?.add_batch(ids, rows_of(t.x, t.n, t.d))?
+  Ok((ix, rows))
+}
+
+pub fn knn_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, k: Int, weights: KnnWeights) -> Result[Knn, String] {
+  let t = table(rows)?
+  check_labels(labels, t.n, classes)?
+  let (ix, ids) = knn_index(t, k)?
+  Ok(Knn { k: k, classes: classes, features: t.d, weights: weights, index: ix, rows: ids, labels: labels, targets: [], scale: 1.0 })
+}
+
+pub fn knn_regressor(rows: Array[Array[F64]], y: Array[F64], k: Int, weights: KnnWeights) -> Result[Knn, String] {
+  let t = table(rows)?
+  check_targets(y, t.n)?
+  let (ix, ids) = knn_index(t, k)?
+  let s = pow2_scale(max_abs(y))
+  Ok(Knn { k: k, classes: 0, features: t.d, weights: weights, index: ix, rows: ids, labels: [], targets: scaled(y, s), scale: s })
+}
+
+fn vote_weights(m: Knn, found: Array[Neighbor]) -> Array[F64] {
+  match m.weights {
+    Uniform => found.iter().map(fn(n: Neighbor) { 1.0 }).collect(),
+    InverseDistance => {
+      let nearest = found[0].distance
+      if nearest == 0.0 {
+        found.iter().map(fn(n: Neighbor) { if n.distance == 0.0 { 1.0 } else { 0.0 } }).collect()
+      } else {
+        found.iter().map(fn(n: Neighbor) { nearest / n.distance }).collect()
+      }
+    },
+  }
+}
+
+impl Knn {
+  // The k nearest training rows (fewer when there are fewer rows).
+  pub fn neighbors(self: Self, row: Array[F64]) -> Result[Array[Neighbor], String] {
+    check_row(row, self.features)?
+    let hits = self.index.search(row, self.k)?
+    let mut out: Array[Neighbor] = []
+    for h in hits {
+      out = out.push(Neighbor { row: self.rows.get(h.id).unwrap_or(-1), distance: 0.0 - h.score })
+    }
+    Ok(out)
+  }
+
+  pub fn probabilities(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
+    if self.classes == 0 {
+      return Err("probabilities needs a k-NN classifier")
+    }
+    let found = self.neighbors(row)?
+    let w = vote_weights(self, found)
+    let mut votes = zeros(self.classes)
+    let mut sum = 0.0
+    for i in 0..<found.len() {
+      votes[self.labels[found[i].row]] += w[i]
+      sum += w[i]
+    }
+    let total = sum
+    Ok(votes.iter().map(fn(v: F64) { v / total }).collect())
+  }
+
+  // Majority (or weighted) vote; the lowest class wins ties.
+  pub fn classify(self: Self, row: Array[F64]) -> Result[Int, String] {
+    Ok(argmax(self.probabilities(row)?))
+  }
+
+  // Mean (or inverse-distance weighted mean) of the neighbours' targets.
+  pub fn predict(self: Self, row: Array[F64]) -> Result[F64, String] {
+    if self.classes != 0 {
+      return Err("predict needs a k-NN regressor; use classify")
+    }
+    let found = self.neighbors(row)?
+    let w = vote_weights(self, found)
+    let mut acc = 0.0
+    let mut total = 0.0
+    for i in 0..<found.len() {
+      acc += w[i] * self.targets[found[i].row]
+      total += w[i]
+    }
+    Ok(acc / total * self.scale)
+  }
+}
+
+// --- Classification metrics ----------------------------------------------------
+
+// `counts[t][p]` counts rows whose true class is t and predicted class is p.
+pub struct ConfusionMatrix {
+  pub classes: Int,
+  pub counts: Array[Array[Int]],
+}
+
+// Per-class precision, recall and F1 (a metric whose denominator is zero is
+// 0), their unweighted (macro) means, the support-weighted F1 and accuracy.
+pub struct ClassMetrics {
+  pub precision: Array[F64],
+  pub recall: Array[F64],
+  pub f1: Array[F64],
+  pub support: Array[Int],
+  pub accuracy: F64,
+  pub macro_precision: F64,
+  pub macro_recall: F64,
+  pub macro_f1: F64,
+  pub weighted_f1: F64,
+}
+
+fn check_pairs(truth: Array[Int], predicted: Array[Int]) -> Result[Unit, String] {
+  if truth.is_empty() {
+    return Err("expected at least one label")
+  }
+  if truth.len() != predicted.len() {
+    return Err("truth and predictions differ in length")
+  }
+  if truth.len() > max_labels() {
+    return Err("expected at most 4194304 labels")
+  }
+  Ok(())
+}
+
+pub fn confusion_matrix(truth: Array[Int], predicted: Array[Int], classes: Int) -> Result[ConfusionMatrix, String] {
+  check_pairs(truth, predicted)?
+  check_labels(truth, truth.len(), classes)?
+  check_labels(predicted, truth.len(), classes)?
+  let mut flat = izeros(classes * classes)
+  for i in 0..<truth.len() { flat[truth[i] * classes + predicted[i]] += 1 }
+  let cells = flat
+  let counts: Array[Array[Int]] = (0..<classes).map(fn(r: Int) { cells.slice(r * classes, r * classes + classes).unwrap_or([]) }).collect()
+  Ok(ConfusionMatrix { classes: classes, counts: counts })
+}
+
+fn ratio(a: Int, b: Int) -> F64 {
+  if b == 0 { 0.0 } else { a.to_f64() / b.to_f64() }
+}
+
+impl ConfusionMatrix {
+  pub fn total(self: Self) -> Int {
+    let mut s = 0
+    for row in self.counts {
+      for v in row { s += v }
+    }
+    s
+  }
+
+  pub fn accuracy(self: Self) -> F64 {
+    let mut hit = 0
+    for c in 0..<self.classes { hit += self.counts[c][c] }
+    ratio(hit, self.total())
+  }
+
+  pub fn report(self: Self) -> ClassMetrics {
+    let k = self.classes
+    let mut precision: Array[F64] = []
+    let mut recall: Array[F64] = []
+    let mut f1: Array[F64] = []
+    let mut support: Array[Int] = []
+    let mut mp = 0.0
+    let mut mr = 0.0
+    let mut mf = 0.0
+    let mut wf = 0.0
+    let total = self.total()
+    for c in 0..<k {
+      let tp = self.counts[c][c]
+      let mut predicted = 0
+      let mut actual = 0
+      for o in 0..<k {
+        predicted += self.counts[o][c]
+        actual += self.counts[c][o]
+      }
+      let p = ratio(tp, predicted)
+      let r = ratio(tp, actual)
+      let f = ratio(2 * tp, predicted + actual)
+      precision = precision.push(p)
+      recall = recall.push(r)
+      f1 = f1.push(f)
+      support = support.push(actual)
+      mp += p
+      mr += r
+      mf += f
+      wf += f * actual.to_f64()
+    }
+    let kf = k.to_f64()
+    ClassMetrics {
+      precision: precision,
+      recall: recall,
+      f1: f1,
+      support: support,
+      accuracy: self.accuracy(),
+      macro_precision: mp / kf,
+      macro_recall: mr / kf,
+      macro_f1: mf / kf,
+      weighted_f1: if total == 0 { 0.0 } else { wf / total.to_f64() },
+    }
+  }
+}
+
+pub fn classification_report(truth: Array[Int], predicted: Array[Int], classes: Int) -> Result[ClassMetrics, String] {
+  Ok(confusion_matrix(truth, predicted, classes)?.report())
+}
+
+pub fn accuracy(truth: Array[Int], predicted: Array[Int]) -> Result[F64, String] {
+  check_pairs(truth, predicted)?
+  let mut hit = 0
+  for i in 0..<truth.len() {
+    if truth[i] == predicted[i] { hit += 1 }
+  }
+  Ok(ratio(hit, truth.len()))
+}
+
+// (true positives, predicted positives, actual positives) for one class.
+fn positives(truth: Array[Int], predicted: Array[Int], positive: Int) -> Result[(Int, Int, Int), String] {
+  check_pairs(truth, predicted)?
+  let mut tp = 0
+  let mut pp = 0
+  let mut ap = 0
+  for i in 0..<truth.len() {
+    let t = truth[i] == positive
+    let p = predicted[i] == positive
+    if t && p { tp += 1 }
+    if p { pp += 1 }
+    if t { ap += 1 }
+  }
+  Ok((tp, pp, ap))
+}
+
+// One-vs-rest scores for the class `positive`; 0 when the denominator is 0.
+pub fn precision(truth: Array[Int], predicted: Array[Int], positive: Int) -> Result[F64, String] {
+  let (tp, pp, ap) = positives(truth, predicted, positive)?
+  Ok(ratio(tp, pp))
+}
+
+pub fn recall(truth: Array[Int], predicted: Array[Int], positive: Int) -> Result[F64, String] {
+  let (tp, pp, ap) = positives(truth, predicted, positive)?
+  Ok(ratio(tp, ap))
+}
+
+pub fn f1(truth: Array[Int], predicted: Array[Int], positive: Int) -> Result[F64, String] {
+  let (tp, pp, ap) = positives(truth, predicted, positive)?
+  Ok(ratio(2 * tp, pp + ap))
+}
+
+// One point per distinct score, from the highest: predicting positive when
+// `score >= threshold` gives false and true positive rates `fpr` and `tpr`.
+// The curve starts at (0, 0) before the first point and ends at (1, 1).
+pub struct RocPoint {
+  pub threshold: F64,
+  pub fpr: F64,
+  pub tpr: F64,
+}
+
+fn check_binary_scores(truth: Array[Int], scores: Array[F64]) -> Result[(Int, Int), String] {
+  if truth.is_empty() {
+    return Err("expected at least one label")
+  }
+  if truth.len() != scores.len() {
+    return Err("truth and scores differ in length")
+  }
+  if truth.len() > max_labels() {
+    return Err("expected at most 4194304 labels")
+  }
+  let mut pos = 0
+  for i in 0..<truth.len() {
+    if truth[i] != 0 && truth[i] != 1 {
+      return Err("expected binary labels 0 or 1")
+    }
+    if !scores[i].is_finite() {
+      return Err("non-finite score")
+    }
+    pos += truth[i]
+  }
+  let neg = truth.len() - pos
+  if pos == 0 || neg == 0 {
+    return Err("ROC is undefined without both positive and negative labels")
+  }
+  Ok((pos, neg))
+}
+
+fn descending(scores: Array[F64]) -> Array[Int] {
+  let idx: Array[Int] = all_rows(scores.len())
+  idx.sort_by(fn(a: Int, b: Int) {
+      if scores[a] > scores[b] { -1 } else if scores[a] < scores[b] { 1 } else if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+}
+
+pub fn roc_curve(truth: Array[Int], scores: Array[F64]) -> Result[Array[RocPoint], String] {
+  let (pos, neg) = check_binary_scores(truth, scores)?
+  let order = descending(scores)
+  let mut tp = 0
+  let mut fp = 0
+  let mut out: Array[RocPoint] = []
+  let mut i = 0
+  while i < order.len() {
+    let s = scores[order[i]]
+    while i < order.len() && scores[order[i]] == s {
+      if truth[order[i]] == 1 { tp += 1 } else { fp += 1 }
+      i += 1
+    }
+    out = out.push(RocPoint { threshold: s, fpr: ratio(fp, neg), tpr: ratio(tp, pos) })
+  }
+  Ok(out)
+}
+
+// Area under the ROC curve: the probability that a random positive scores
+// above a random negative, counting ties as one half. Constant scores give
+// 0.5. Needs both classes and finite scores.
+pub fn roc_auc(truth: Array[Int], scores: Array[F64]) -> Result[F64, String] {
+  let (pos, neg) = check_binary_scores(truth, scores)?
+  let order = descending(scores)
+  // Count, in integers, pairs where the positive is ranked above (twice) or
+  // tied with (once) the negative.
+  let mut wins = 0
+  let mut neg_above = 0
+  let mut i = 0
+  while i < order.len() {
+    let s = scores[order[i]]
+    let mut gp = 0
+    let mut gn = 0
+    while i < order.len() && scores[order[i]] == s {
+      if truth[order[i]] == 1 { gp += 1 } else { gn += 1 }
+      i += 1
+    }
+    wins += 2 * gp * (neg - neg_above - gn) + gp * gn
+    neg_above += gn
+  }
+  Ok(wins.to_f64() / (2.0 * pos.to_f64() * neg.to_f64()))
+}
+
+// Macro-averaged one-vs-rest ROC AUC from per-row class scores, e.g. the
+// output of `probabilities`. Every class must occur and not be the only one.
+pub fn roc_auc_ovr(truth: Array[Int], scores: Array[Array[F64]], classes: Int) -> Result[F64, String] {
+  if truth.is_empty() || truth.len() != scores.len() {
+    return Err("truth and scores differ in length")
+  }
+  check_labels(truth, truth.len(), classes)?
+  for row in scores {
+    if row.len() != classes {
+      return Err("expected one score per class")
+    }
+  }
+  let mut total = 0.0
+  for c in 0..<classes {
+    let t: Array[Int] = truth.iter().map(fn(v: Int) { if v == c { 1 } else { 0 } }).collect()
+    let s: Array[F64] = scores.iter().map(fn(row: Array[F64]) { row[c] }).collect()
+    total += roc_auc(t, s)?
+  }
+  Ok(total / classes.to_f64())
+}

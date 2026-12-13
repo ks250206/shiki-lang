@@ -171,6 +171,10 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             vec![Int, bytes(), bytes(), floats(), floats(), bytes()],
             Ty::Named(TUPLE.into(), vec![F64, floats(), floats()]),
         ),
+        "Cnn.backward_mse" => (
+            vec![Int, bytes(), bytes(), floats(), floats(), floats()],
+            Ty::Named(TUPLE.into(), vec![F64, floats(), floats()]),
+        ),
         "Cnn.train" => (
             vec![
                 Int,
@@ -181,6 +185,21 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
                 bytes(),
                 floats(),
                 bytes(),
+                bytes(),
+                F64,
+            ],
+            Ty::Named(TUPLE.into(), vec![floats(), floats(), floats()]),
+        ),
+        "Cnn.train_regression" => (
+            vec![
+                Int,
+                bytes(),
+                bytes(),
+                floats(),
+                floats(),
+                floats(),
+                floats(),
+                floats(),
                 bytes(),
                 F64,
             ],

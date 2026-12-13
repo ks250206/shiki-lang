@@ -53,7 +53,7 @@ cargo install --locked --path crates/shiki-cli
 | [画像の読み込み・加工・正規化](https://ks250206.github.io/shiki-lang/guide/images/) | `examples/images.shiki` |
 | [測定値と残差を描く](https://ks250206.github.io/shiki-lang/guide/plot/) | `examples/plot/main.shiki` |
 
-ニューラルネットワークの例では Adam で XOR を学習します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
+ニューラルネットワークの例では Adam で XOR を学習します。`std.learn` は k-means、DBSCAN、主成分分析、決定木、ランダムフォレスト、勾配ブースティング、k 近傍法と分類の評価指標を提供し、シードを固定すれば全環境でビット単位に一致します。`nn.train_regression` は平均二乗誤差で連続値を回帰します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
 
 標準モジュールの公開 API は [標準ライブラリリファレンス](https://ks250206.github.io/shiki-lang/reference/std/) と [ADR 0067（標準 API の設計規約案）](specification/0067-stdlib-api.md) を参照してください。ADR 0067 に沿い、値の構築・復元はモジュール関数、値に固有の操作は `impl` メソッド（例: `d.add_months(1)?`、`img.to_gray()?.resize(4, 2)?`、`df.group_by("k")?.mean("v")?`、`req.with_header(...)`）、複数設定を受け取る関数では名前付きフィールドのオプション構造体（`CropRect`、`PeakOptions`、`SolveOptions`、`OdeOptions`、`CorsOptions` など）を推奨の入口としつつ、既存のモジュール関数も後方互換として維持しています。
 

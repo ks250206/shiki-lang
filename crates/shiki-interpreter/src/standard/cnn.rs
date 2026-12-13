@@ -1,4 +1,4 @@
-//! Bounded sequential classifiers. NCHW storage, OIHW cross-correlation,
+//! Bounded sequential classifiers and regressors. NCHW storage, OIHW cross-correlation,
 //! explicit reverse-mode gradients, and the same GEMM backend as Tensor.
 use super::{Data, int, result};
 use crate::{
@@ -259,6 +259,12 @@ impl Plan {
         }
         Ok(())
     }
+    fn regressor(&self) -> Data<()> {
+        if self.output.image {
+            return Err("expected a feature-vector output for regression".into());
+        }
+        Ok(())
+    }
     fn backward(
         &self,
         input: &[f64],
@@ -266,8 +272,28 @@ impl Plan {
         labels: &[usize],
     ) -> Data<(f64, Vec<f64>, Vec<f64>)> {
         self.classifier()?;
+        self.propagate(input, w, Target::Labels(labels))
+    }
+    fn backward_mse(
+        &self,
+        input: &[f64],
+        w: &mut [f64],
+        targets: &[f64],
+    ) -> Data<(f64, Vec<f64>, Vec<f64>)> {
+        self.regressor()?;
+        self.propagate(input, w, Target::Values(targets))
+    }
+    fn propagate(
+        &self,
+        input: &[f64],
+        w: &mut [f64],
+        target: Target,
+    ) -> Data<(f64, Vec<f64>, Vec<f64>)> {
         let tape = self.run(input, w, true)?;
-        let (loss, mut dy) = cross_entropy(tape.last().unwrap(), labels, self.output.c)?;
+        let (loss, mut dy) = match target {
+            Target::Labels(labels) => cross_entropy(tape.last().unwrap(), labels, self.output.c)?,
+            Target::Values(targets) => squared_error(tape.last().unwrap(), targets)?,
+        };
         let mut dw = vec![0.; w.len()];
         for (i, layer) in self.layers.iter().enumerate().rev() {
             dy = layer.backward(
@@ -282,6 +308,33 @@ impl Plan {
         finite(&dw)?;
         Ok((loss, dw, dy))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Labels(&'a [usize]),
+    Values(&'a [f64]),
+}
+
+// Mean squared error over every output element, as `nn.mse` defines it,
+// and its gradient with respect to the outputs.
+fn squared_error(y: &[f64], targets: &[f64]) -> Data<(f64, Vec<f64>)> {
+    if y.is_empty() || y.len() != targets.len() {
+        return Err("regression target count mismatch".into());
+    }
+    let inv_n = 1.0 / y.len() as f64;
+    let mut gradient = Vec::with_capacity(y.len());
+    let mut loss = 0.;
+    for (&v, &t) in y.iter().zip(targets) {
+        let d = v - t;
+        loss += d * d;
+        gradient.push(2. * d * inv_n);
+    }
+    if !loss.is_finite() {
+        return Err("non-finite squared error".into());
+    }
+    finite(&gradient)?;
+    Ok((loss * inv_n, gradient))
 }
 
 fn softmax(x: &[f64], classes: usize) -> Vec<f64> {
@@ -651,6 +704,31 @@ struct Dataset {
     values: Vec<f64>,
     labels: Vec<usize>,
 }
+struct Regression {
+    values: Vec<f64>,
+    targets: Vec<f64>,
+    count: usize,
+}
+impl Regression {
+    fn read(plan: &Plan, x: &V, targets: &V) -> Data<Self> {
+        let targets = floats(targets, plan.limit)?;
+        let width = plan.output.c;
+        if targets.is_empty() || !targets.len().is_multiple_of(width) {
+            return Err("regression targets must be [N, outputs]".into());
+        }
+        let count = targets.len() / width;
+        let len = size(&[plan.input.len(), count], plan.limit)?;
+        let values = floats(x, plan.limit)?;
+        if values.len() != len {
+            return Err("input and target count mismatch".into());
+        }
+        Ok(Self {
+            values,
+            targets,
+            count,
+        })
+    }
+}
 impl Dataset {
     fn read(plan: &Plan, x: &V, labels: &V) -> Data<Self> {
         let labels = indices(labels, plan.limit)?;
@@ -732,6 +810,77 @@ impl Plan {
             scores.push(correct as f64 / test.labels.len() as f64);
         }
         finite(&losses)?;
+        tuple(vec![out(w)?, out(losses)?, out(scores)?])
+    }
+}
+
+impl Plan {
+    // Same shuffling, batching and plain SGD as `train`, with the mean
+    // squared error loss. Reports the mean training loss and the
+    // validation MSE after each epoch.
+    fn train_regression(
+        &self,
+        mut w: Vec<f64>,
+        train: Regression,
+        test: Regression,
+        options: &[usize],
+        rate: f64,
+    ) -> Data<V> {
+        self.regressor()?;
+        let &[batch, epochs, seed] = options else {
+            return Err("expected batch size, epochs and seed".into());
+        };
+        if batch == 0 || batch > self.limit || !(1..=10000).contains(&epochs) || rate <= 0. {
+            return Err("invalid training options".into());
+        }
+        let mut rng = Random::new(seed as i64)?;
+        let n = train.count;
+        let d = self.input.len();
+        let c = self.output.c;
+        let work = (self.work as u64) * (n + test.count) as u64;
+        if work > (1u64 << 33) / epochs as u64 {
+            return Err("CNN training work limit exceeded".into());
+        }
+        let mut order: Vec<_> = (0..n).collect();
+        let mut losses = Vec::with_capacity(epochs);
+        let mut scores = Vec::with_capacity(epochs);
+        let mut data = Vec::with_capacity(batch.min(n) * d);
+        let mut targets = Vec::with_capacity(batch.min(n) * c);
+        for _ in 0..epochs {
+            rng.shuffle(&mut order);
+            let mut total = 0.;
+            for rows in order.chunks(batch) {
+                data.clear();
+                targets.clear();
+                for &i in rows {
+                    data.extend_from_slice(&train.values[i * d..(i + 1) * d]);
+                    targets.extend_from_slice(&train.targets[i * c..(i + 1) * c]);
+                }
+                let (loss, grad, _) = self.backward_mse(&data, &mut w, &targets)?;
+                total += loss * rows.len() as f64;
+                for (weight, g) in w.iter_mut().zip(grad) {
+                    *weight -= rate * g;
+                }
+                finite(&w)?;
+            }
+            let rows = batch.min(test.count);
+            let mut squared = 0.;
+            for (values, expected) in test
+                .values
+                .chunks(rows * d)
+                .zip(test.targets.chunks(rows * c))
+            {
+                let tape = self.run(values, &mut w, false)?;
+                for (&v, &t) in tape.last().unwrap().iter().zip(expected) {
+                    let e = v - t;
+                    squared += e * e;
+                }
+            }
+            losses.push(total / n as f64);
+            scores.push(squared * (1.0 / test.targets.len() as f64));
+        }
+        finite(&losses)?;
+        finite(&scores)?;
         tuple(vec![out(w)?, out(losses)?, out(scores)?])
     }
 }
@@ -925,6 +1074,11 @@ fn run(name: &str, args: &[V]) -> Data<V> {
         let test = Dataset::read(&plan, &args[6], &args[7])?;
         return plan.train(w, train, test, &indices(&args[8], 3)?, scalar(&args[9])?);
     }
+    if name == "Cnn.train_regression" {
+        let train = Regression::read(&plan, &args[4], &args[5])?;
+        let test = Regression::read(&plan, &args[6], &args[7])?;
+        return plan.train_regression(w, train, test, &indices(&args[8], 3)?, scalar(&args[9])?);
+    }
     let x = floats(&args[4], limit)?;
     if x.is_empty() || !x.len().is_multiple_of(count) {
         return Err("CNN input size mismatch".into());
@@ -936,6 +1090,10 @@ fn run(name: &str, args: &[V]) -> Data<V> {
         }
         "Cnn.backward" => {
             let (loss, dw, dx) = plan.backward(&x, &mut w, &indices(&args[5], limit)?)?;
+            tuple(vec![float(loss), out(dw)?, out(dx)?])
+        }
+        "Cnn.backward_mse" => {
+            let (loss, dw, dx) = plan.backward_mse(&x, &mut w, &floats(&args[5], limit)?)?;
             tuple(vec![float(loss), out(dw)?, out(dx)?])
         }
         _ => unreachable!("checked CNN operation"),
