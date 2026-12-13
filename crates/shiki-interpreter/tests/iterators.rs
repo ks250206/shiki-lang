@@ -366,3 +366,109 @@ fn deep_chains_are_bounded_even_when_a_callback_builds_fresh_recipes() {
     .unwrap_err();
     assert_eq!(error.code, "SHK-R005");
 }
+
+#[test]
+fn array_parity_fixture_agrees_with_its_golden_output() {
+    assert_eq!(
+        program(include_str!(
+            "../../../tests/conformance/array-iterator-parity.shiki"
+        ))
+        .unwrap(),
+        include_str!("../../../tests/conformance/array-iterator-parity.stdout")
+    );
+}
+
+#[test]
+fn array_take_and_skip_are_bounded_eager_copies() {
+    assert_eq!(
+        run(r#"
+        let xs = [4, 5, 6]
+        println((xs.take(2), xs.skip(2), xs.take(0), xs.skip(3), xs.take(Int.MAX), xs.skip(Int.MAX)))
+        println((["a", "b"].skip(1), [[1], [2]].take(1), [0.5].skip(0)))
+        let e: Array[Int] = []
+        println((e.take(1), e.skip(1)))
+        assert xs.skip(1).take(1) == xs.iter().skip(1).take(1).collect()
+        println(xs)
+    "#)
+        .unwrap(),
+        "([4, 5], [6], [], [], [4, 5, 6], [])\n([b], [[1]], [0.5])\n([], [])\n[4, 5, 6]\n"
+    );
+    // Same fail-closed count rule as Iterator.take/skip, after the receiver.
+    for (call, message) in [
+        ("[1].take(-1)", "invalid take count"),
+        ("[1].skip(Int.MIN)", "invalid skip count"),
+        ("[\"a\"].take(-1)", "invalid take count"),
+        ("[1].iter().take(-1)", "invalid take count"),
+    ] {
+        let error = run(&format!("let _ = {call}")).unwrap_err();
+        assert_eq!((error.code, error.message.as_str()), ("SHK-R007", message));
+    }
+}
+
+#[test]
+fn wrong_side_methods_name_the_explicit_conversion() {
+    let diagnose = |call: &str| {
+        let source =
+            format!("fn main() {{ let xs = [3, 1, 2]; let it = xs.iter(); let _ = {call} }}");
+        let error = check(&parse(&source).unwrap()).err().unwrap();
+        assert_eq!(error.code, "SHK-T001", "{call}");
+        error.message
+    };
+    for (call, expected) in [
+        ("it.len()", "use .count() to traverse it, or .collect()"),
+        ("it.sorted()", "call .collect() first"),
+        ("it.sort_by_key(fn(x: Int) { x })", "call .collect() first"),
+        (
+            "it.sort_by(fn(a: Int, b: Int) { a - b })",
+            "call .collect() first",
+        ),
+        ("it.windows(2)", "call .collect() first"),
+        ("it.chunks(2)", "call .collect() first"),
+        ("it.dedup()", "call .collect() first"),
+        ("it.get(0)", "use .nth(i)"),
+        ("it[0]", "use .nth(i), or .collect()"),
+        ("it.is_empty()", ".first().is_none()"),
+        ("it.reverse()", "use .rev()"),
+        ("it.contains(1)", ".any(fn(x: Int) { x == item })"),
+        ("it.index_of(1)", ".position(fn(x: Int) { x == item })"),
+        ("it.concat(it)", ".chain(other)"),
+        ("it.iter()", "remove .iter()"),
+        (
+            "xs.map(fn(x: Int) { x })",
+            "call .iter() first, then .collect()",
+        ),
+        (
+            "xs.filter(fn(x: Int) { x > 1 })",
+            "call .iter() first, then .collect()",
+        ),
+        ("xs.enumerate()", "call .iter() first, then .collect()"),
+        ("xs.step_by(2)", "call .iter() first, then .collect()"),
+        ("xs.take_while(fn(x: Int) { x > 1 })", "call .iter() first"),
+        ("xs.sum()", "sum is an Iterator method; call .iter() first"),
+        (
+            "xs.fold(0, fn(a: Int, x: Int) { a + x })",
+            "call .iter() first",
+        ),
+        ("xs.any(fn(x: Int) { x > 1 })", "call .iter() first"),
+        ("xs.min()", "call .iter() first"),
+        (
+            "xs.rev()",
+            "use .reverse() for a reversed Array, or .iter().rev()",
+        ),
+        ("xs.count()", "use .len()"),
+        ("xs.nth(0)", "use .get(i)"),
+        ("xs.collect()", "remove .collect()"),
+    ] {
+        let message = diagnose(call);
+        assert!(message.contains(expected), "{call}: {message}");
+    }
+    // Methods neither side defines keep the generic diagnostic.
+    assert_eq!(
+        diagnose("xs.frobnicate()"),
+        "operator 'frobnicate' is not defined for Array[Int]"
+    );
+    assert_eq!(
+        diagnose("[\"a\"].sum()"),
+        "operator 'sum' is not defined for Array[String]"
+    );
+}

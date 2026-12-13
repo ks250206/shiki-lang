@@ -587,6 +587,9 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String | Array(_) | Map(..) | Set(_), "is_empty") => (vec![], Bool),
         (Array(t), "push") => (vec![*t.clone()], ty.clone()),
         (Array(_), "slice") => (vec![Int, Int], Ty::Option(Box::new(ty.clone()))),
+        // Eager prefix/suffix of a finite Array: the result never has more
+        // elements than the receiver. A negative count fails closed (SHK-R007).
+        (Array(_), "take" | "skip") => (vec![Int], ty.clone()),
         (Array(t), "sorted") if t.ordered() => (vec![], ty.clone()),
         (Array(t), "sort_by_key") | (Iterator(t), "min_by_key" | "max_by_key") => {
             let key = Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")));

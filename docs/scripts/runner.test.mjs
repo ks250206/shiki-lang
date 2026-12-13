@@ -117,6 +117,24 @@ test('async main failures and privileged operations retain source locations', as
   assert.match(unsupported.stderr, /main.shiki:2:17:.*SHK-B001.*Random.bytes/)
 })
 
+test('Array take/skip and Array/Iterator diagnostics match the host', async () => {
+  const fixture = '../tests/conformance/array-iterator-parity'
+  assert.deepEqual(await execute(module, {[main]: readFileSync(fixture + '.shiki', 'utf8')}, 'run'),
+    {code:0, stdout:readFileSync(fixture + '.stdout', 'utf8'), stderr:''})
+  // An async main runs on the suspending browser evaluator.
+  const trapped = await execute(module, {[main]: `async fn main() effects { Async, Console } {
+  let xs = [1, 2, 3]
+  println((xs.take(2), xs.skip(2), xs.take(Int.MAX), xs.skip(Int.MAX)))
+  let _ = xs.skip(-1)
+}`}, 'run')
+  assert.equal(trapped.code, 1)
+  assert.equal(trapped.stdout, '([1, 2], [3], [1, 2, 3], [])\n')
+  assert.match(trapped.stderr, /main.shiki:4:11:.*SHK-R007.*invalid skip count/)
+  const wrong = await execute(module, {[main]: 'fn main() { let _ = [1].iter().len() }'}, 'check')
+  assert.equal(wrong.code, 1)
+  assert.match(wrong.stderr, /SHK-T001.*\.count\(\).*\.collect\(\)/)
+})
+
 test('matrix theorem and strict contracts can be checked without running a main', async () => {
   const files = {[main]: source('strict')}
   assert.deepEqual(await execute(module, files, 'check'), {code:0, stdout:'', stderr:''})

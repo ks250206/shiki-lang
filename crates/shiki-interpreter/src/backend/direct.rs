@@ -360,6 +360,15 @@ impl Direct<'_> {
                         self.expr(a)?,
                         self.expr(&args[0])?
                     ),
+                    // operations.rs: receiver first, then the count; a
+                    // negative count traps, a large one saturates at len.
+                    ("take" | "skip", Ty::Array(_)) => format!(
+                        "{{let xs={};let n={};if n<0{{trap({at},\"SHK-R007\",\"invalid {} count\")}}let n=usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());Rc::new(xs[{}].to_vec())}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?,
+                        name.text,
+                        if name.text == "take" { "..n" } else { "n.." }
+                    ),
                     ("concat" | "extend", Ty::Array(_)) => format!(
                         "{{let mut out=(*({})).clone();out.extend_from_slice(&({}));Rc::new(out)}}",
                         self.expr(a)?,

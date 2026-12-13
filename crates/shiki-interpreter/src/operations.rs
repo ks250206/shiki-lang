@@ -641,6 +641,20 @@ pub(crate) trait Operations: Sized {
                 };
                 optional(sliced, span)?
             }
+            (Value::Array(xs, _), "take" | "skip") => {
+                // Same count rule as Iterator.take/skip; the count saturates
+                // at the length, so the copy never exceeds the receiver.
+                let n = usize::try_from(count_arg(&args[0], op, span, false)?)
+                    .unwrap_or(usize::MAX)
+                    .min(xs.len());
+                let range = if op == "take" { 0..n } else { n..xs.len() };
+                match xs {
+                    Buffer::Packed(p) => {
+                        Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1)
+                    }
+                    Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
+                }
+            }
             (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, &args, span)?,
             (Value::Array(xs, _), "zip") => {
                 let Value::Array(ys, _) = &args[0] else {

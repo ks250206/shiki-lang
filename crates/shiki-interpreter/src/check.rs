@@ -621,6 +621,82 @@ fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
     )
 }
 
+/// An unknown method. Array and Iterator split eager, sized operations from
+/// lazy, single-pass ones; a call on the wrong side names the explicit
+/// conversion (`.iter()` or `.collect()`) or the existing equivalent.
+fn missing_method(name: &Name, ty: &Ty) -> Option<Diagnostic> {
+    let method = name.text.as_str();
+    // The other side's signature for the same element type, if any.
+    let other =
+        |receiver: Ty| crate::prelude::signature(&receiver, method, |p| Ty::Param(p.into()));
+    let hint = match ty {
+        Ty::Iterator(t) => match method {
+            "iter" => Some("the receiver is already an Iterator; remove .iter()".to_owned()),
+            "len" => Some(
+                "an Iterator has no stored length; use .count() to traverse it, \
+                 or .collect() to materialize an Array"
+                    .to_owned(),
+            ),
+            "is_empty" => {
+                Some("use .first().is_none(), or .collect() to materialize an Array".to_owned())
+            }
+            "get" => Some("use .nth(i), or .collect() to materialize an Array".to_owned()),
+            "reverse" => Some("use .rev() to reverse an Iterator lazily".to_owned()),
+            "contains" | "index_of" => Some(format!(
+                "use .{}(fn(x: {t}) {{ x == item }}), or .collect() to materialize an Array",
+                if method == "contains" {
+                    "any"
+                } else {
+                    "position"
+                }
+            )),
+            "concat" | "extend" => Some(
+                "use .chain(other) to stay lazy, or .collect() to materialize an Array".to_owned(),
+            ),
+            "sorted" | "sort_by" | "sort_by_key" | "dedup" | "unique"
+                if other(Ty::Array(t.clone())).is_some() =>
+            {
+                Some(format!(
+                    "{method} needs every element at once; call .collect() first to \
+                     materialize a finite Array explicitly"
+                ))
+            }
+            _ if other(Ty::Array(t.clone())).is_some() => Some(format!(
+                "{method} is an Array method; call .collect() first to materialize an Array"
+            )),
+            _ => None,
+        },
+        Ty::Array(t) => match method {
+            "collect" => Some("the receiver is already an Array; remove .collect()".to_owned()),
+            "count" => Some("use .len() for the length of an Array".to_owned()),
+            "nth" => Some("use .get(i) for an Array element".to_owned()),
+            "rev" => Some(
+                "use .reverse() for a reversed Array, or .iter().rev() to stay lazy".to_owned(),
+            ),
+            _ => match other(Ty::Iterator(t.clone())) {
+                Some(Ty::Function(_, result, _)) if matches!(*result, Ty::Iterator(_)) => {
+                    Some(format!(
+                        "{method} is a lazy Iterator method; call .iter() first, \
+                         then .collect() for an Array"
+                    ))
+                }
+                Some(_) => Some(format!(
+                    "{method} is an Iterator method; call .iter() first"
+                )),
+                None => None,
+            },
+        },
+        _ => None,
+    };
+    hint.map(|hint| {
+        Diagnostic::new(
+            "SHK-T001",
+            name.span,
+            format!("method '{method}' is not defined for {ty}; {hint}"),
+        )
+    })
+}
+
 fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
     let fail = || {
         Diagnostic::new(
@@ -2131,7 +2207,9 @@ impl Checker<'_> {
                     }
                     fresh
                 })
-                .ok_or_else(|| self.unknown_method(name, &ty))?;
+                .ok_or_else(|| {
+                    missing_method(name, &ty).unwrap_or_else(|| self.unknown_method(name, &ty))
+                })?;
                 let result = self.apply(name, signature, args)?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
@@ -2459,6 +2537,16 @@ impl Checker<'_> {
                         }
                     }
                     Ty::Never => Ty::Never,
+                    Ty::Iterator(_) => {
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            base.span,
+                            format!(
+                                "indexing is not defined for {ty}; use .nth(i), \
+                                 or .collect() to materialize an Array"
+                            ),
+                        ));
+                    }
                     _ => return Err(invalid(base.span, "[]", &ty)),
                 }
             }

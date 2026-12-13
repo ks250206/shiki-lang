@@ -634,6 +634,12 @@ function method(ctx, v, op, args, bits, span) {
       return pipeline;
     }
     case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+      // Array.take/skip are eager copies bounded by the receiver's length.
+      if (Array.isArray(v)) {
+        if (a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+        const n = a < BigInt(v.length) ? Number(a) : v.length;
+        return array(op === "take" ? v.slice(0, n) : v.slice(n), span);
+      }
       const pipeline = aggregate({ *iterate(ctx, reverse = false) {
         let index = 0n, skipping = true;
         if (op === "take" && a === 0n) return;
