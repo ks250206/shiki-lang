@@ -693,13 +693,8 @@ impl Lower<'_> {
                 }
                 write!(body, "let rhs={};", self.expr(rhs)).unwrap();
                 if op != "=" {
-                    write!(
-                        body,
-                        "let rhs=old.binary({:?},rhs,{:?})?;",
-                        &op[..1],
-                        n.span
-                    )
-                    .unwrap();
+                    let rhs = self.binary("old", &op[..1], "rhs", n.span);
+                    write!(body, "let rhs={rhs};").unwrap();
                 }
                 write!(body, "{id}.assign_place(&steps,rhs,{:?})?;}}", n.span).unwrap();
                 body

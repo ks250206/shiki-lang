@@ -77,13 +77,20 @@ impl Project {
     ) -> Vec<(PathBuf, Option<String>)> {
         let mut files: Vec<(PathBuf, Option<String>)> = sources
             .iter()
-            .map(|(path, text)| {
+            .filter_map(|(path, text)| {
                 let path = PathBuf::from(path);
+                if self
+                    .packages
+                    .iter()
+                    .any(|p| p.registry && path.starts_with(&p.src))
+                {
+                    return None;
+                }
                 let snapshot = self
                     .packages
                     .iter()
                     .any(|p| p.snapshot.is_some() && path.starts_with(&p.src));
-                (path, (!snapshot).then(|| text.clone()))
+                Some((path, (!snapshot).then(|| text.clone())))
             })
             .collect();
         if package {
@@ -93,7 +100,10 @@ impl Project {
                 }
             }
             if let Some(root) = self.packages[0].src.parent() {
-                files.push((root.join("shiki.lock"), None));
+                let lock = root.join("shiki.lock");
+                if lock.is_file() {
+                    files.push((lock, None));
+                }
             }
         }
         files

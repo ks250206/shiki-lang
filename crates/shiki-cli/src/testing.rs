@@ -967,11 +967,13 @@ pub(crate) fn watch(
     loop {
         let mut before: Vec<Option<u64>> = known.iter().map(disk).collect();
         for (path, text) in run() {
-            if known.contains(&path) || !path.is_file() {
+            if known.contains(&path) || path.is_dir() {
                 continue;
             }
             // A file seen for the first time: the text this run used, which
-            // also catches an edit made after it was read.
+            // also catches an edit made after it was read. Missing paths are
+            // retained with a `None` fingerprint so creating them triggers a
+            // new run.
             let now = disk(&path);
             before.push(match text {
                 Some(text) if now.is_some() => Some(hash(text.as_bytes())),

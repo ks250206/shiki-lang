@@ -278,7 +278,16 @@ def smoke(work, version, target):
     require("renderNotebook" in notebook and "histogram" in notebook, "missing notebook plot")
     tests = subprocess.run([work / EXE, "test", "examples/factorial.shiki", "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
-    require(json.loads(tests.stderr) == {"schemaVersion": 1, "passed": 1}, "test discovery failed")
+    summary = json.loads(tests.stderr)
+    require(
+        summary.get("schemaVersion") == 1
+        and summary.get("passed") == 1
+        and summary.get("skipped") == 0
+        and "failed" not in summary
+        and len(summary.get("tests", [])) == 1
+        and summary["tests"][0].get("status") == "passed",
+        "test discovery failed",
+    )
     for backend in ("interpreter", "native"):
         output = cli("run", "examples/text.shiki", "--target", backend)
         require(output == "Some(42)\nNone\nNone\n", f"wrong {backend} result")

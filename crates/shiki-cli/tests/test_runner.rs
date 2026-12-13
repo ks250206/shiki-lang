@@ -423,6 +423,18 @@ fn watch_reruns_after_a_source_change() {
 }
 
 #[test]
+fn watch_recovers_when_missing_source_file_is_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("later.shiki");
+    let mut watch = Watch::start(dir.path(), &["test", "later.shiki", "--watch"]);
+    watch.wait_for("error[SHK-I001]");
+    watch.wait_for("watching 1 file(s) for changes");
+    fs::write(&file, "@test\nfn created() { assert 2 + 2 == 4 }\n").unwrap();
+    watch.wait_for("changed:");
+    watch.wait_for("1 test(s) passed");
+}
+
+#[test]
 fn watch_resolves_locked_local_dependencies_for_every_run() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
