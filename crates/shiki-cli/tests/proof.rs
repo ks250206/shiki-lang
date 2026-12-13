@@ -2914,12 +2914,12 @@ fn insert_remove_diff(s: EnumSet[Perm], p: Perm) -> Bool
 {
   let empty: EnumSet[Perm] = EnumSet.empty()
   let all: EnumSet[Perm] = EnumSet.all()
-  empty.is_subset(s)
-    && s.is_subset(all)
-    && s.insert(p).contains(p)
-    && !s.remove(p).contains(p)
-    && s.intersection(all) == s
-    && s.difference(all).is_empty()
+  empty.is_subset(s) &&
+    s.is_subset(all) &&
+    s.insert(p).contains(p) &&
+    !s.remove(p).contains(p) &&
+    s.intersection(all) == s &&
+    s.difference(all).is_empty()
 }
 
 fn map_set_read(m: EnumMap[Perm, Int], k: Perm, v: Int) -> Int
