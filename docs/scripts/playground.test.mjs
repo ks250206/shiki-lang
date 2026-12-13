@@ -142,7 +142,7 @@ test('standard library search, public declarations and deep links', async t => {
     await page.locator('#std-exact-BigInt-add').waitFor()
     const input = page.locator('#find-api')
     const matches = page.locator('[data-api]:visible')
-    const modules = readdirSync('../crates/shiki-syntax/std').filter(f => f.endsWith('.shiki'))
+    const modules = readdirSync('../crates/shiki-syntax/std', {recursive: true}).filter(f => f.endsWith('.shiki'))
     assert.equal(await page.locator('#modules details').count(), modules.length)
     const api = JSON.parse(readFileSync('../specification/edition-2026.json'))
     assert.equal(await page.locator('#methods [data-api]').count(), Object.keys(api.methods).length)
