@@ -240,3 +240,28 @@ fn local_values_shadow_width_limits_only_in_their_scope() {
     assert_eq!(out, b"-128\n17\n23\n23\n127\n");
     assert!(run("let U8 = 42; println(U8.MIN)").is_err());
 }
+
+#[test]
+fn narrow_floats_display_the_shortest_decimal_of_their_width() {
+    let out = run(r#"
+        println(0.1f32)
+        println(1.0f32 / 3.0f32)
+        println((0.1f16, 1.0f16 / 3.0f16, 0.1bf16, 65504.0f16, 1.0e-7f32))
+        println([Some(0.2f32)])
+        println(Tensor[F16, 2]([0.1, 0.2]))
+        println(format("{} {:.10}", 0.1f32, 0.1f32))
+        println(0.3f32.to_string())
+    "#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "0.1\n0.33333334\n(0.1, 0.3333, 0.1, 65500, 0.0000001)\n[Some(0.2)]\n\
+         Tensor[F16, 2] [0.1, 0.2]\n0.1 0.1000000015\n0.3\n"
+    );
+    // Every F16 value reads back from the digits it shows.
+    for bits in (0u16..0x7c00).step_by(7) {
+        let x = f64::from(f32::from_bits(u32::from(bits) << 13) * 2f32.powi(-112));
+        let shown = Dtype::F16.shortest(x);
+        assert_eq!(Dtype::F16.round(shown), x, "{bits:#x}");
+    }
+}

@@ -877,6 +877,26 @@ impl Dtype {
         }
     }
 
+    /// The shortest decimal that rounds back to `x` at this width, as a
+    /// binary64 whose own shortest form (F64 display) is that decimal:
+    /// `0.1f32` shows as `0.1`, not `0.10000000149011612`.
+    pub fn shortest(self, x: f64) -> f64 {
+        if self == Self::F64 || !x.is_finite() || x == 0.0 {
+            return x;
+        }
+        if self == Self::F32 {
+            return format!("{}", x as f32).parse().unwrap_or(x);
+        }
+        // `{:.ne}` has n + 1 significant digits.
+        for n in 0..17 {
+            let y: f64 = format!("{x:.n$e}").parse().unwrap_or(x);
+            if self.round(y) == x {
+                return y;
+            }
+        }
+        x
+    }
+
     // Round binary64 directly to the target grid, without a binary32
     // intermediate that could turn a near-tie into an exact midpoint.
     pub fn round(self, x: f64) -> f64 {

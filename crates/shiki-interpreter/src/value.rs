@@ -438,6 +438,10 @@ impl fmt::Display for Value {
                         write!(f, "{x} {unit}")
                     }
                 }
+                shiki_syntax::Numeric::Tensor(dt, _) if *dt != shiki_syntax::Dtype::F64 => {
+                    let values: Vec<f64> = d.values.iter().map(|x| dt.shortest(*x)).collect();
+                    write!(f, "{} {values:?}", d.spec)
+                }
                 ty => write!(f, "{ty} {:?}", d.values),
             },
             Self::Tracked(x, _) => x.fmt(f),
@@ -445,7 +449,8 @@ impl fmt::Display for Value {
                 Unit => f.write_str("()"),
                 Int(i) => i.fmt(f),
                 Fixed(n) => n.fmt(f),
-                Narrow(_, n) | Float(n) => n.fmt(f),
+                Narrow(dt, n) => dt.shortest(*n).fmt(f),
+                Float(n) => n.fmt(f),
                 Bool(b) => b.fmt(f),
                 String(s) => s.fmt(f),
                 Char(c) => c.fmt(f),

@@ -615,10 +615,12 @@ impl Lower<'_> {
                     .line(e.span, format!("const {right} = {value};"));
                 let bits = width(self.checked.type_at(l.span));
                 let (op, at) = (quote(op), site(e.span));
+                let (shown_left, shown_right) =
+                    (self.shown(l, left.clone()), self.shown(r, right.clone()));
                 self.module.line(
                     e.span,
                     format!(
-                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {left}, {right}));"
+                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {shown_left}, {shown_right}));"
                     ),
                 );
             }
@@ -694,8 +696,36 @@ impl Lower<'_> {
         }
     }
 
+    /// `code` with its narrow floats in shortest form for display (see
+    /// `shown` in science.mjs), when the type of `e` holds any.
+    fn shown(&self, e: &Expr, code: String) -> String {
+        match self.checked.type_at(e.span).and_then(narrow_shape) {
+            Some(shape) => format!("shown({code}, {shape})"),
+            None => code,
+        }
+    }
+
+    /// Arguments of println, format and the like, shown as displayed. A
+    /// narrow float field of `format` keeps its exact value for `{:.2}`.
+    fn shown_args(&mut self, args: &[Expr], format: bool) -> Fallible<String> {
+        let mut out = vec![];
+        for arg in args {
+            let code = self.expr(arg)?;
+            out.push(match self.checked.type_at(arg.span) {
+                Some(Ty::Narrow(dt)) if format => format!("{{ narrow: {code}, dtype: '{dt:?}' }}"),
+                _ => self.shown(arg, code),
+            });
+        }
+        Ok(out.join(", "))
+    }
+
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
         let v = self.expr(base)?;
+        let v = if name.text == "to_string" {
+            self.shown(base, v)
+        } else {
+            v
+        };
         let args = self.args(args)?;
         let op = name.text.as_str();
         // An elaborated receiver (`@iterate(c)`) has the replacement's type.
@@ -1140,7 +1170,11 @@ impl Lower<'_> {
             Call(n, args) => {
                 let name = n.text.as_str();
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
-                let a = self.args(args)?;
+                let a = if matches!(name, "format" | "print" | "println" | "eprintln") {
+                    self.shown_args(args, name == "format")?
+                } else {
+                    self.args(args)?
+                };
                 let tag = name.rsplit('.').next().unwrap();
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
@@ -1576,5 +1610,30 @@ impl Lower<'_> {
         }
         self.current_loop = saved;
         result.map(|_| ())
+    }
+}
+
+/// Where a value of this type holds narrow floats, for `shown`: `'F32'`,
+/// `['a', d]` for each element, `['v', d]` for each variant field,
+/// `['r', ok, err]` and `['t', [d, ...]]`. None when it holds none.
+fn narrow_shape(ty: &Ty) -> Option<String> {
+    let or_null = |d: Option<String>| d.unwrap_or_else(|| "null".into());
+    match ty {
+        Ty::Narrow(dt) => Some(format!("'{dt:?}'")),
+        Ty::Array(t) | Ty::Sized(t, _) => narrow_shape(t).map(|d| format!("['a', {d}]")),
+        Ty::Option(t) => narrow_shape(t).map(|d| format!("['v', {d}]")),
+        Ty::Result(ok, err) => {
+            let (ok, err) = (narrow_shape(ok), narrow_shape(err));
+            (ok.is_some() || err.is_some())
+                .then(|| format!("['r', {}, {}]", or_null(ok), or_null(err)))
+        }
+        Ty::Named(n, items) if n == TUPLE => {
+            let items: Vec<_> = items.iter().map(narrow_shape).collect();
+            items.iter().any(Option::is_some).then(|| {
+                let items: Vec<_> = items.into_iter().map(or_null).collect();
+                format!("['t', [{}]]", items.join(", "))
+            })
+        }
+        _ => None,
     }
 }

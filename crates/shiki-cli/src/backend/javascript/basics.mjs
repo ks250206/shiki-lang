@@ -77,6 +77,9 @@ function formatField(value, spec) {
   const radix = { x: 16, X: 16, b: 2, o: 8 }[mode];
   if (radix && precision !== undefined) return null;
   const n = Number(precision ?? 6);
+  // A narrow float shows its shortest form; precision uses its exact value.
+  if (value?.narrow !== undefined)
+    value = precision !== undefined || mode ? value.narrow : shown(value.narrow, value.dtype);
   const integer = typeof value === "bigint", float = typeof value === "number";
   let negative = false, s;
   const split = text => text.startsWith("-") ? (negative = true, text.slice(1)) : text;

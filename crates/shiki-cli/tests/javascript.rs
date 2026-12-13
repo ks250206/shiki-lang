@@ -292,6 +292,10 @@ fn main() effects { Console } {
   println(format("[{:05}] [{:+}] [{:x}] [{:#X}] [{:b}] [{:#o}] [{:#010b}]", -42, 3, -255, 255u8, 5, 8, 5))
   println(format("[{:<5}] [{:>8}] [{:^7}] [{:*^6}] [{:式<3}] {1}", "ab", "cd", "ef", 1, 'x'))
   println(format("[{:>08.2f}] [{:<+9.1e}] [{:+}] [{:.1}]", -3.14159, 1234.5, 0.0 / 0.0, 2.5f32))
+  println((0.1f32, 1.0f32 / 3.0f32, 0.1f16, 0.1bf16, [Some(0.2f32)], 0.3f32.to_string()))
+  println(format("{} {:.10} {:+08}", 0.1f32, 0.1f32, 1.5f16))
+  let r: Result[F32, String] = Ok(0.3f32)
+  println((r, Tensor[F16, 2]([0.1, 0.2])))
   let spec = "+08.3"
   println((1.5.format(spec), 255.format("+x"), 1.5.format("x"), 1.format(".2")))
 }
