@@ -182,7 +182,7 @@ fn temporal_properties_cover_all_paths_and_report_finite_or_repeating_witnesses(
         m["temporal"] = json!([prop]);
         let bad = model(&m);
         assert!(!bad.status.success());
-        assert!(String::from_utf8_lossy(&bad.stderr).contains("SHK-M001"));
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("SHK-M005"));
     }
 }
 

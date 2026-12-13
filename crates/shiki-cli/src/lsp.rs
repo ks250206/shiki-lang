@@ -260,12 +260,13 @@ impl Server {
             let (file, source) = &files[target.file];
             return Some(json!({"uri":file,"range":range(source,target)}));
         }
-        let checked = shiki_interpreter::check(&program).ok()?;
+        let checked = match shiki_interpreter::check(&program) {
+            Ok(checked) => checked,
+            // Still answer from the declarations while the file has errors.
+            Err(_) => return self.unchecked(method, text, &program, &files, cursor),
+        };
         if method == "shiki/proof" {
             return editor::proof(&files, &program, &checked, cursor);
-        }
-        if matches!(method, "textDocument/rename" | "textDocument/prepareRename") {
-            return self.rename(&path, &program, &checked, cursor, method, p);
         }
         let (span, decl, ty) = checked.symbol_at(0, cursor)?;
         if method == "textDocument/references" {
@@ -631,10 +632,15 @@ fn protocol() -> io::Result<()> {
                         Response::new_ok(req.id, Value::Null)
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
+                    "textDocument/prepareRename" | "textDocument/rename" => {
+                        match state.rename_request(method, &req.params) {
+                            Ok(result) => Response::new_ok(req.id, result),
+                            // RequestFailed: the client shows the reason.
+                            Err(message) => Response::new_err(req.id, -32803, message),
+                        }
+                    }
                     "shiki/source"
                     | "shiki/proof"
-                    | "textDocument/prepareRename"
-                    | "textDocument/rename"
                     | "textDocument/inlayHint"
                     | "textDocument/signatureHelp"
                     | "textDocument/hover"

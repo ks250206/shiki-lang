@@ -1524,6 +1524,17 @@ fn synchronous_main_result_sets_the_exit_status_on_every_target() {
             "fine\n",
             Some(0),
         ),
+        // Any error type and `None` fail as well (ADR 0114).
+        (
+            "enum E { Boom }\nfn main() -> Result[Int, E] effects { Console } {\n  println(\"closed\")\n  Err(Boom)\n}\n",
+            "closed\n",
+            Some(1),
+        ),
+        (
+            "fn main() -> Option[Int] effects { Console } {\n  println(\"closed\")\n  None\n}\n",
+            "closed\n",
+            Some(1),
+        ),
     ];
     for (source, expected, code) in fixtures {
         fs::write(&path, source).unwrap();
@@ -1532,7 +1543,12 @@ fn synchronous_main_result_sets_the_exit_status_on_every_target() {
         assert_eq!(reference.stdout, expected.as_bytes(), "{reference:?}");
         let stderr = String::from_utf8_lossy(&reference.stderr);
         if code == Some(1) {
-            assert!(stderr.contains("error[SHK-R011]: boom"), "{reference:?}");
+            assert!(
+                stderr.contains("error[SHK-R011]: Boom")
+                    || stderr.contains("error[SHK-R011]: boom")
+                    || stderr.contains("error[SHK-R011]: main returned None"),
+                "{reference:?}"
+            );
         } else {
             assert!(stderr.is_empty(), "{reference:?}");
         }

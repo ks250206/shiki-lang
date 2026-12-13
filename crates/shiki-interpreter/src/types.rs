@@ -1113,10 +1113,25 @@ impl<'a> Globals<'a> {
                     ));
                 }
             }
-            g.functions.insert(
-                f.name.text.clone(),
-                g.signature(f, f.name.public, HashMap::new())?,
-            );
+            let signature = g.signature(f, f.name.public, HashMap::new())?;
+            // Only these results tell success from failure (ADR 0114).
+            if matches!(f.name.text.as_str(), "main" | "@::main")
+                && !f.generator
+                && !matches!(
+                    signature.result,
+                    Ty::Unit | Ty::Never | Ty::Result(..) | Ty::Option(_)
+                )
+            {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    f.name.span,
+                    format!(
+                        "main must return Unit, Result[T, E] or Option[T], not {}",
+                        signature.result
+                    ),
+                ));
+            }
+            g.functions.insert(f.name.text.clone(), signature);
         }
         g.guarded_records = g
             .functions

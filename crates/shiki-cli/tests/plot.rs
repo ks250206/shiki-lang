@@ -124,6 +124,42 @@ fn physical_svg_snapshot_and_grid_features() {
 }
 
 #[test]
+fn export_replaces_existing_output_only_with_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("chart.svg");
+    fs::write(&target, "old").unwrap();
+    let refused = export("publication.shiki", &target, "600");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("output already exists; pass --force to replace it")
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+    let forced = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/plot"))
+        .args(["plot", "publication.shiki", "--force", "-o"])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(fs::read_to_string(&target).unwrap().starts_with("<svg"));
+    let directory = dir.path().join("dir.svg");
+    fs::create_dir(&directory).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/plot"))
+        .args(["plot", "publication.shiki", "--force", "-o"])
+        .arg(&directory)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(directory.is_dir());
+}
+
+#[test]
 fn export_rejects_invalid_options_and_forged_graphics() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("chart.svg");

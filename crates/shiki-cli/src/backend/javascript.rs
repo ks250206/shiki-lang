@@ -216,10 +216,7 @@ pub fn compile(
     ) {
         return Err(err("expected a .js or .mjs output file"));
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = super::output_parent(&path)?;
     let file = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -248,12 +245,14 @@ pub fn compile(
         if dest == input || dest.is_symlink() || dest.is_dir() {
             return Err(err("refusing to overwrite source, symlink or directory"));
         }
-        let file = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
-        fs::write(file.path(), content).map_err(io)?;
+        let file =
+            tempfile::NamedTempFile::new_in(parent).map_err(|e| super::output_error(dest, e))?;
+        fs::write(file.path(), content).map_err(|e| super::output_error(dest, e))?;
         staged.push((file, dest));
     }
     for (file, dest) in staged {
-        file.persist(dest).map_err(|e| io(e.error))?;
+        file.persist(dest)
+            .map_err(|e| super::output_error(dest, e.error))?;
     }
     if json {
         println!(

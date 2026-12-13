@@ -108,7 +108,12 @@ fn javascript_source_maps_stay_inside_the_source() {
 #[test]
 fn lint_and_doc_list_only_written_functions() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("main.shiki"), UTF8).unwrap();
+    // Only pub items are documented.
+    fs::write(
+        dir.path().join("main.shiki"),
+        UTF8.replace("fn length", "pub fn length"),
+    )
+    .unwrap();
     // A single-field bitfield: its `with_x` ignores `self`.
     fs::write(
         dir.path().join("only.shiki"),
@@ -134,9 +139,9 @@ fn lint_and_doc_list_only_written_functions() {
             .map(|f| f["name"].as_str().unwrap().to_owned())
             .collect();
         let expected: &[&str] = if file == "main.shiki" {
-            &["length", "main"]
+            &["length"]
         } else {
-            &["main"]
+            &[]
         };
         assert_eq!(names, expected, "{file}: {out}");
         assert!(out.contains("長さを返す") || file == "only.shiki", "{out}");
@@ -144,7 +149,10 @@ fn lint_and_doc_list_only_written_functions() {
     // The text format renders the same entries.
     let (ok, out, err) = shiki(dir.path(), &["doc", "main.shiki"]);
     assert!(ok, "{err}");
-    assert!(!out.contains("to_bits") && !out.contains('@'), "{out}");
+    assert!(
+        !out.contains("to_bits") && !out.contains("Flags@") && !out.contains("Frame@"),
+        "{out}"
+    );
 }
 
 #[test]

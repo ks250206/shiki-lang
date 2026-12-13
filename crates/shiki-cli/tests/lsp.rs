@@ -226,7 +226,12 @@ fn editor_session(source: &str, versioned: bool, requests: Vec<(&str, Value)>) -
     (0..=n)
         .map(|i| {
             let r = responses.iter().find(|r| r["id"] == i).unwrap();
-            assert!(r["error"].is_null(), "{r}");
+            // A refused rename is an error with a message.
+            if !r["error"].is_null() {
+                assert_eq!(r["error"]["code"], -32803, "{r}");
+                assert!(r["error"]["message"].is_string(), "{r}");
+                return json!({"error": r["error"]});
+            }
             r["result"].clone()
         })
         .collect()
@@ -283,9 +288,20 @@ fn rename_checks_identity_in_both_directions_and_preserves_shadowing() {
         assert_eq!(edit["newText"], "測定値");
         assert_eq!(edit["range"]["start"], loc(src, needle));
     }
-    for rejected in &result[3..] {
-        assert!(rejected.is_null(), "{rejected}");
+    for (rejected, reason) in result[3..8].iter().zip([
+        "would change what names refer to",
+        "would change what names refer to",
+        "'let' is not a valid identifier",
+        "'a b' is not a valid identifier",
+        "'_' is not a valid identifier",
+    ]) {
+        let message = rejected["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
     }
+    // A top-level function of a single-file program is renamed with its uses.
+    let edits = result[8]["documentChanges"][0]["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 1, "{}", result[8]);
+    assert_eq!(edits[0]["newText"], "sum");
     // Even a new declaration that captures an unrelated outer reference fails.
     let src = "fn main(){let a=1;let b=2;assert a+b==3}";
     let result = editor_session(
@@ -302,7 +318,7 @@ fn rename_checks_identity_in_both_directions_and_preserves_shadowing() {
             ),
         ],
     );
-    assert!(result[1].is_null());
+    assert!(result[1]["error"]["message"].is_string(), "{}", result[1]);
     assert_eq!(
         result[2]["changes"]
             .as_object()
@@ -660,7 +676,14 @@ fn field_writes_and_updates_resolve_fields_and_rename_their_variables() {
             loc(src, "p }")
         ]
     );
-    assert!(result[6].is_null());
+    assert!(
+        result[6]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be renamed"),
+        "{}",
+        result[6]
+    );
     assert_eq!(result[7]["contents"]["value"], "x: Int");
     let labels: Vec<_> = result[8]
         .as_array()
@@ -847,5 +870,99 @@ fn struct_default_field_values_support_hover_definition_completion_and_diagnosti
     assert!(
         diags[0]["message"].as_str().unwrap().contains("verbose"),
         "{diags:?}"
+    );
+}
+
+#[test]
+fn top_level_items_rename_and_refusals_carry_a_reason() {
+    let src = "struct Point { x: Int }\nconst LIMIT: Int = 3\nfn make(n: Int) -> Point { Point { x: n + LIMIT } }\nfn main() { let p = make(1); assert p.x == 4 }\n";
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"make(1)"),"newName":"build"}),
+            ),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"Point {"),"newName":"Spot"}),
+            ),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"main"),"newName":"start"}),
+            ),
+            (
+                "textDocument/prepareRename",
+                json!({"position":loc(src,"== 4")}),
+            ),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"LIMIT }"),"newName":"BOUND"}),
+            ),
+        ],
+    );
+    let edits = |i: usize| -> Vec<Value> {
+        result[i]["changes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["range"]["start"].clone())
+            .collect()
+    };
+    assert_eq!(edits(1), [loc(src, "make(n"), loc(src, "make(1)")]);
+    let point: Vec<_> = src
+        .match_indices("Point")
+        .map(|(i, _)| loc(src, &src[i..]))
+        .collect();
+    assert_eq!(edits(2), point);
+    assert_eq!(edits(5), [loc(src, "LIMIT:"), loc(src, "LIMIT }")]);
+    assert_eq!(
+        result[3]["error"]["message"],
+        "main is the entry point and cannot be renamed"
+    );
+    assert!(result[4]["error"]["message"].is_string(), "{}", result[4]);
+}
+
+#[test]
+fn hover_and_definition_survive_type_errors() {
+    let src = "struct Point { x: Int }\n/// Doubles.\nfn twice(n: Int) -> Int { n * 2 }\nfn main() { let p: Point = Point { x: twice(2) }; let bad: Bool = 1 }\n";
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"twice(2)")}),
+            ),
+            (
+                "textDocument/hover",
+                json!({"position":loc(src,"twice(2)")}),
+            ),
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"Point = ")}),
+            ),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"twice(2)"),"newName":"double"}),
+            ),
+        ],
+    );
+    assert_eq!(result[1]["range"]["start"], loc(src, "twice(n"));
+    assert_eq!(result[2]["contents"]["value"], "fn twice(n: Int) -> Int");
+    assert_eq!(result[3]["range"]["start"], loc(src, "Point {"));
+    assert!(
+        result[4]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot rename while the file has errors"),
+        "{}",
+        result[4]
     );
 }
