@@ -678,10 +678,12 @@ impl Lower<'_> {
             {
                 let id = local(&n.text);
                 match kind {
+                    // Only a string appends in place: any other `+`, including a
+                    // user `Add` the checker elaborated, takes the ordinary path.
                     crate::eval::SelfMut::StringAdd(arg) => format!(
-                        "{{let arg={};if matches!({id},V::Lit(Literal::String(_))){{{id}.string_append_in_place(arg);}}else{{{id}={};}}}}",
+                        "{{if matches!({id},V::Lit(Literal::String(_))){{let arg={};{id}.string_append_in_place(arg);}}else{{{id}={};}}}}",
                         self.expr(arg),
-                        self.binary(&format!("{id}.clone()"), "+", "arg", rhs.span)
+                        self.expr(rhs)
                     ),
                     crate::eval::SelfMut::Method(method, args) if args.len() == 2 => format!(
                         "{{let k={};let v={};match &{id}{{V::Map(..)=>{{{id}.map_insert_in_place(k,v,{:?})?;}},V::EnumMap(..)=>{{{id}.enum_map_set_in_place(k,v,{:?})?;}},_=>{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}}}",
