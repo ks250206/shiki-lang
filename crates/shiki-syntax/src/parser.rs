@@ -2251,6 +2251,8 @@ impl<'a> Parser<'a> {
                         | "Compress"
                         | "WebFormat"
                         | "Hash"
+                        | "Digest"
+                        | "Ident"
                         | "Regex"
                         | "Safetensors"
                         | "Linear"

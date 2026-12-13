@@ -17,6 +17,8 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.random" => Some(include_str!("../std/random.shiki")),
         "std.hash" => Some(include_str!("../std/hash.shiki")),
         "std.uuid" => Some(include_str!("../std/uuid.shiki")),
+        "std.ulid" => Some(include_str!("../std/ulid.shiki")),
+        "std.nanoid" => Some(include_str!("../std/nanoid.shiki")),
         "std.regex" => Some(include_str!("../std/regex.shiki")),
         "std.process" => Some(include_str!("../std/process.shiki")),
         "std.eventstore" => Some(include_str!("../std/eventstore.shiki")),

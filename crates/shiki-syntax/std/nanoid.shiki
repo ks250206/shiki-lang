@@ -1,0 +1,44 @@
+module std.nanoid
+
+// Compact random identifiers following nanoid's `customRandom`: each random
+// byte is masked to the smallest 2^k - 1 covering the alphabet and values
+// past the alphabet are discarded, so every character is equally likely
+// (no modulo bias). Alphabets have 2..=256 unique characters; lengths are
+// 1..=1024. The default 21 URL-safe characters carry about 126 random bits.
+
+// nanoid's URL-safe alphabet (A-Z, a-z, 0-9, `_` and `-`).
+pub fn url_alphabet() -> String {
+  "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+}
+
+// Random bytes requested per round for `alphabet` and `size`.
+pub fn step(alphabet: String, size: Int) -> Result[Int, String] {
+  Ident.nanoid_step(alphabet, size)
+}
+
+// Deterministic core: consumes `random` in rounds of `step(alphabet, size)`
+// bytes, reading each round from its last byte to its first exactly as the
+// reference does. Ok(None) means the bytes ran out before `size` characters
+// were accepted; supply more.
+pub fn from_random(alphabet: String, size: Int, random: Array[Int]) -> Result[Option[String], String] {
+  Ident.nanoid(alphabet, size, random)
+}
+
+// An identifier drawn from OS entropy.
+pub async fn generate(alphabet: String, size: Int) -> Result[String, String] effects { Async, Random } {
+  let round = step(alphabet, size)?
+  let mut pool: Array[Int] = []
+  for attempt in 0..<64 {
+    pool = pool.concat((await Random.bytes(round))?)
+    match from_random(alphabet, size, pool)? {
+      Some(id) => return Ok(id),
+      None => {},
+    }
+  }
+  Err("nanoid: random source rejected too many bytes")
+}
+
+// 21 characters from `url_alphabet()`.
+pub async fn new() -> Result[String, String] effects { Async, Random } {
+  await generate(url_alphabet(), 21)
+}

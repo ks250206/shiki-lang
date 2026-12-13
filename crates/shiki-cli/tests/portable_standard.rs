@@ -952,3 +952,85 @@ fn main() effects { Console } { println(run()) }
     assert_eq!(outputs[0], outputs[1]);
     assert_eq!(outputs[0], outputs[2]);
 }
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js"]
+fn portable_hashes_and_identifiers_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"import std.bytes
+import std.hash
+import std.uuid
+import std.ulid
+import std.nanoid
+
+fn run() -> Result[String, String] {
+  let abc = bytes.utf8("abc")?
+  let mut data: Array[Int] = []
+  for i in 0..<3000 { data = data.push(i % 251) }
+  let mut out: Array[String] = []
+  for alg in [hash.Md5, hash.Sha1, hash.Sha256, hash.Sha512, hash.Sha3_256, hash.Sha3_512, hash.Blake3, hash.Xxh64, hash.Xxh3_128] {
+    let mut h = hash.hasher(alg)
+    for piece in data.chunks(700) { h = h.update(piece)? }
+    let streamed = h.finish_hex()?
+    assert streamed == hash.digest_hex(alg, data)?
+    out = out.push(hash.name(alg) + "=" + hash.digest_hex(alg, abc)? + "/" + streamed)
+  }
+  out = out.push(bytes.hex(hash.hmac_sha512(bytes.utf8("Jefe")?, bytes.utf8("what do ya want for nothing?")?)?)?)
+  out = out.push(hash.siphash24([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], abc)?.to_string())
+  out = out.push(hash.xxh64(abc, 2654435761)?.to_string() + " " + hash.xxh3_128(data, -7046029288634856819)?)
+  out = out.push(bytes.hex(hash.blake3_keyed(bytes.utf8("whats the Elvish word for friend")?, abc)?)?)
+  out = out.push(bytes.hex(hash.blake3_derive_key("ctx", abc)?)? + " " + bytes.hex(hash.blake3_xof(abc, 40)?)?)
+  out = out.push(uuid.v5_text(uuid.namespace_dns(), "www.example.com")?.to_string() + " " + uuid.v3_text(uuid.namespace_dns(), "www.example.com")?.to_string())
+  out = out.push(uuid.v4_from([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16])?.to_string() + " " + uuid.max().version().to_string())
+  let (a, g) = ulid.monotonic().next(1469918176385, [247, 189, 239, 123, 222, 247, 189, 239, 123, 222])?
+  let (b, _) = g.next(1469918176385, [0,0,0,0,0,0,0,0,0,0])?
+  out = out.push(a.to_string() + " " + b.to_string() + " " + ulid.parse("01aryz6s41yyyyyyyyyyyyyyyy")?.timestamp_millis().to_string())
+  out = out.push(nanoid.from_random("abcde", 4, [2, 255, 3, 7, 7, 7, 7, 7, 0, 2, 255, 3, 7, 7, 7, 7, 7, 0])?.unwrap_or("?"))
+  assert Digest.finish([1, 2, 3]).is_err()
+  Ok(out.join("\n"))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let expected = concat!(
+        "Ok(md5=900150983cd24fb0d6963f7d28e17f72/a216503cb86d01a23e71e047d4ccf001\n",
+        "sha1=a9993e364706816aba3e25717850c26c9cd0d89d/5e25a94c1eb80894140b670c6ae18f72d3358eec\n",
+        "sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/e8ca4bf83f56152c01649f88bd7c91b15ae8137d9a709572e04fae55894ea75e\n",
+        "sha512=ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f/6be2d416221e4e20109412f5ebea5595eff4a0deb9d6bb2ebf31cf3bd02cd76ef1c85b2c8a963f018f1f1431b34527ca914dd799d27c7ed7cd3d579907015951\n",
+        "sha3-256=3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532/509bb1395d62e87a72110a36149d925343c18da098f0971c8fc3a09d87a3b60c\n",
+        "sha3-512=b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0/1b91fdbb3ee5a4a37dca493c141d9a6e82a913458805f3fb5b61e432492960ca428241de6ad19a59629c18e2e2c08c8ac83de936c4ce34574058d26b39ade07f\n",
+        "blake3=6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85/5fade288bf27444bee55ba2babb98c3c922c1e84c2e445e7d1f6da24756f5060\n",
+        "xxh64=44bc2cf5ad770999/0bf839809bf7d3b8\n",
+        "xxh3-128=06b05ab6733a618578af5f94892f3950/d324b9e72fa9fb271b846747012c24aa\n",
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737\n",
+        "6754548778392356773\n",
+        "1376095083568989693 8676f3d301d6543eec45d7fb421534af\n",
+        "157f8b4b104070014ab0b3b7aff364f794e010e92b1c976318e892f380b53406\n",
+        "51b03b2a289e3f32acf87f00c3620dd6cc2c29706de6f8184386550dab656d36 6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d851fb250ae7393f5d0\n",
+        "2ed6657d-e927-568b-95e1-2665a8aea6a2 5df41881-3aed-3515-88a7-2f4a814cf09e\n",
+        "01020304-0506-4708-890a-0b0c0d0e0f10 15\n",
+        "01ARYZ6S41YYYYYYYYYYYYYYYY 01ARYZ6S41YYYYYYYYYYYYYYYZ 1469918176385\n",
+        "adca)\n",
+    );
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{target}"
+        );
+    }
+}
