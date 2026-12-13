@@ -77,7 +77,7 @@ Ok(7)
 
 ## 装置の列名と小数点に合わせる
 
-`@csv("time/s")` を付けると、Shiki では `time` というフィールド名を使いながら、CSV では `time/s` という見出しを読み書きできます。ラベルは空にできず、別名のないフィールドも含めて列ごとに異なる名前が必要です。JSON では引き続き Shiki のフィールド名を使います。
+`@csv("time/s")` を付けると、Shiki では `time` というフィールド名を使いながら、CSV では `time/s` という見出しを読み書きできます。ラベルは空にできず、別名のないフィールドも含めて列ごとに異なる名前が必要です。JSON のキーは `@csv` の影響を受けません。JSON で別の名前を使うには [`@json(rename = ...)`](#外部の-json-に合わせる) を付けます。
 
 ```shiki title="examples/instrument-csv.shiki"
 import std.data as data
@@ -132,10 +132,45 @@ fn main() effects { Console } {
 {"label":"電池B","note":null,"state":{"Ready":[3]}}
 ```
 
-構造体はオブジェクト、配列とタプルは配列、列挙型はバリアント名をキーとするオブジェクトです。引数のない `Pending` は `{"Pending":[]}` です。`Option` フィールドは省略または `null` なら `None` です。未知のキー、重複キー、必須項目の欠落、型の不一致は `Err` になります。
+構造体はオブジェクト、配列とタプルは配列、列挙型はバリアント名をキーとするオブジェクトです。引数のない `Pending` は `{"Pending":[]}` です。`Option` フィールドは省略または `null` なら `None` です。未知のキー、重複キー、必須項目の欠落、型の不一致は `Err` になります。`Json.encode` はキーを名前の昇順に並べます。
+
+## 外部の JSON に合わせる
+
+Web API の応答のように、キーの綴りや項目の数を自分で決められない JSON には、フィールドの `@json(...)` と 2 つの関数を使います（[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md)）。
+
+```shiki
+struct User {
+  @json(rename = "user-id") id: Int,
+  name: String,
+  @json(default = []) tags: Array[String],
+  @json(default = 0.0) score: F64,
+  email: Option[String],
+}
+
+fn main() effects { Console } {
+  let text = "{\"name\":\"式\",\"user-id\":7,\"created\":\"2026-01-01\"}"
+  let strict: Result[User, String] = Json.decode(text)
+  println(strict)
+  let user: Result[User, String] = Json.decode_lenient(text)
+  println(user)
+  println(Json.encode_declared(user.unwrap_or(User { id: 0, name: "", tags: [], score: 0.0, email: None })))
+}
+```
+
+```text title="実行結果"
+Err(JSON byte 35: unknown field "created")
+Ok(User { email: None, id: 7, name: 式, score: 0, tags: [] })
+Ok({"user-id":7,"name":"式","tags":[],"score":0.0,"email":null})
+```
+
+- `@json(rename = "user-id")` は JSON のキーだけを変えます。読み書きの両方で `user-id` を使い、元の `id` というキーは受け付けません。外部名は空にできず、構造体の中で一意である必要があります。
+- `@json(default = ...)` はキーが無いときの値です。`Int`、`F64`、`Bool`、`Char`、`String` のリテラルと、配列の `[]` を書けます。式は書けません。`null` は値なので、`Option` でないフィールドに `null` があれば `Err` です。`Option` のフィールドは省略すると `None` になるため、既定値を書けません。
+- `Json.decode_lenient(text)` は構造体の未知のキーを読み飛ばします。読み飛ばす値も JSON として正しい必要があり、入れ子は 64 段まで、値の数は読み込み全体の上限に含まれます。`Json.decode` は従来どおり未知のキーを拒否します。
+- `Json.encode_declared(value)` はキーをフィールドの宣言順に並べます。`Json.encode` は従来どおり（別名があれば別名の）昇順です。
+- `@csv` と `@json` は 1 つのフィールドに両方書けます。CSV の見出しは `@csv`、JSON のキーは `@json` で決まります。
 
 ## 対応範囲
 
-変換部分は Playground、CLI のインタプリタ、ネイティブと Wasm の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。
+変換部分は Playground、CLI のインタプリタ、ネイティブと Wasm の各ターゲットで共通です。JavaScript ターゲットは `Json` に対応していません。ファイルを使うサンプル全体は CLI のインタプリタで実行します。
 
 入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。具体化済みの型を使ってください。再帰型、二重の `Option`、関数、`Map`、`newtype` や物理量の直接変換には対応していません。制約付きの型を作るときは基底型に読み込み、`try_from` を呼びます。

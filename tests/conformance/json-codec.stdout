@@ -1,0 +1,19 @@
+{"hidden":true,"item-id":7,"label":"a\"b","level":{"High":[3]},"mark":"m","note":null,"tags":["x","y"],"weight":2.0}
+{"item-id":7,"label":"a\"b","weight":2.0,"tags":["x","y"],"mark":"m","hidden":true,"note":null,"level":{"High":[3]}}
+{"alpha":[{"hidden":true,"item-id":7,"label":"a\"b","level":{"High":[3]},"mark":"m","note":null,"tags":["x","y"],"weight":2.0}],"count":1,"zeta":1}
+{"zeta":1,"alpha":[{"item-id":7,"label":"a\"b","weight":2.0,"tags":["x","y"],"mark":"m","hidden":true,"note":null,"level":{"High":[3]}}],"count":1}
+Ok(Item { hidden: false, id: 1, label: m, labels: [], level: Low, mark: x, note: None, weight: 1.5 })
+Err(JSON byte 47: unknown field "v")
+Ok(Item { hidden: false, id: 1, label: m, labels: [], level: Low, mark: x, note: None, weight: 1.5 })
+Ok(Envelope { count: 0, items: [], zeta: 2 })
+Err(JSON byte 39: missing field item-id)
+Err(JSON byte 22: duplicate field item-id)
+Err(JSON byte 53: duplicate field v)
+Err(JSON byte 51: v: expected JSON value)
+Err(JSON byte 54: v: expected ',')
+Err(JSON byte 48: v: expected JSON value)
+Err(JSON byte 49: expected ',')
+Err(JSON byte 51: v: invalid string escape)
+Err(JSON byte 32: missing field item-id)
+Err(JSON byte 42: level: expected '}')
+Err(JSON byte 34: weight: expected decimal digits)

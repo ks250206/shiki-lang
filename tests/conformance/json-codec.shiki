@@ -1,0 +1,70 @@
+enum Level { Low, High(Int) }
+
+struct Item {
+  @json(rename = "item-id") id: Int,
+  label: String,
+  @json(default = 1.5) weight: F64,
+  @json(rename = "tags", default = []) labels: Array[String],
+  @json(default = 'x') mark: Char,
+  @json(default = false) hidden: Bool,
+  note: Option[String],
+  level: Level,
+}
+
+struct Envelope { zeta: Int, @json(rename = "alpha") items: Array[Item], count: Int }
+
+fn strict(text: String) -> Result[Item, String] {
+  Json.decode(text)
+}
+
+fn lenient(text: String) -> Result[Item, String] {
+  Json.decode_lenient(text)
+}
+
+fn envelope(text: String) -> Result[Envelope, String] {
+  Json.decode_lenient(text)
+}
+
+fn main() effects { Console } {
+  let item = Item {
+    id: 7,
+    label: "a\"b",
+    weight: 2.0,
+    labels: ["x", "y"],
+    mark: 'm',
+    hidden: true,
+    note: None,
+    level: High(3)
+  }
+  let sorted = Json.encode(item).unwrap_or("")
+  let declared = Json.encode_declared(item).unwrap_or("")
+  println(sorted)
+  println(declared)
+  assert strict(sorted) == Ok(item)
+  assert strict(declared) == Ok(item)
+  assert lenient(declared) == Ok(item)
+  let doc = Envelope { zeta: 1, items: [item], count: 1 }
+  println(Json.encode(doc).unwrap_or(""))
+  println(Json.encode_declared(doc).unwrap_or(""))
+  let minimal = "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]}}"
+  println(strict(minimal))
+  let extra = "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]},\"v\":{\"a\":[1,-2.5e3,true,null,\"\\u00e9\"]}}"
+  println(strict(extra))
+  println(lenient(extra))
+  println(envelope("{\"extra\":[],\"zeta\":2,\"alpha\":[],\"count\":0}"))
+  for text in [
+    "{\"id\":1,\"label\":\"m\",\"level\":{\"Low\":[]}}",
+    "{\"item-id\":1,\"item-id\":2,\"label\":\"m\",\"level\":{\"Low\":[]}}",
+    "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]},\"v\":1,\"v\":2}",
+    "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]},\"v\":[1,}",
+    "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]},\"v\":{\"a\":1]}",
+    "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]},\"v\":NaN}",
+    "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]},\"v\":01}",
+    "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[]},\"v\":\"\\q\"}",
+    "{\"label\":\"m\",\"level\":{\"Low\":[]}}",
+    "{\"item-id\":1,\"label\":\"m\",\"level\":{\"Low\":[],\"x\":1}}",
+    "{\"item-id\":1,\"label\":\"m\",\"weight\":null,\"level\":{\"Low\":[]}}"
+  ] {
+    println(lenient(text))
+  }
+}

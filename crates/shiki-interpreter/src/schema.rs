@@ -1,15 +1,15 @@
 //! Reduce fully inferred types to closed data schemas, before execution.
 use crate::{Ty, codec::Shape, types::Globals};
-use shiki_syntax::{Diagnostic, Fallible, Name, Span, TUPLE};
+use shiki_syntax::{Diagnostic, Fallible, Literal, Name, Span, TUPLE};
 use std::collections::BTreeMap;
 
 impl Globals<'_> {
-    // JSON, SQL and other codecs retain their existing field mappings.
-    // Only the CSV adapter consumes declaration order and external labels.
+    // SQL and other codecs retain their existing field mappings. The CSV
+    // adapter consumes these labels; JSON carries its own wire form.
     pub fn csv_columns(&self, op: &str, shape: &Shape) -> &[(&str, &str)] {
         if op.starts_with("Csv.")
             && let Shape::Array(row) = shape
-            && let Shape::Record(name, _) = row.as_ref()
+            && let Shape::Record(name, _, _) = row.as_ref()
         {
             return &self.csv_fields[name];
         }
@@ -74,7 +74,8 @@ impl Globals<'_> {
                     )?;
                     fields.insert(key.clone(), child(&self.specialize(ty, field))?);
                 }
-                Shape::Record(name.clone(), fields)
+                let wire = self.json_wire.get(name).cloned().unwrap_or_default();
+                Shape::Record(name.clone(), fields, Box::new(wire))
             }
             Ty::Named(name, _) if self.enums.contains_key(name) => {
                 let mut variants = BTreeMap::new();
@@ -122,8 +123,9 @@ fn bounded(ty: &Ty, budget: &mut usize) -> bool {
 
 impl Shape {
     pub(crate) fn tool_arguments(&self) -> bool {
-        matches!(self, Self::Record(_, fields)
-            if fields.len() <= 64 && fields.values().all(|t|
+        // Tool arguments are matched by field name, never by a JSON alias.
+        matches!(self, Self::Record(_, fields, wire)
+            if wire.is_plain() && fields.len() <= 64 && fields.values().all(|t|
                 matches!(t, Self::Int | Self::Float | Self::Text | Self::Char | Self::Bool)))
     }
 
@@ -131,7 +133,7 @@ impl Shape {
         let Self::Array(row) = self else {
             return false;
         };
-        let Self::Record(_, fields) = row.as_ref() else {
+        let Self::Record(_, fields, _) = row.as_ref() else {
             return false;
         };
         !fields.is_empty()
@@ -178,12 +180,63 @@ impl Shape {
             Self::Maybe(t) => format!("Maybe(Box::new({}))", t.source()),
             Self::Array(t) => format!("Array(Box::new({}))", t.source()),
             Self::Tuple(ts) => format!("Tuple({})", list(ts)),
-            Self::Record(n, fields) => {
-                format!("Record({n:?}.into(),{})", map(fields, Shape::source))
+            Self::Record(n, fields, wire) => {
+                format!(
+                    "Record({n:?}.into(),{},Box::new({}))",
+                    map(fields, Shape::source),
+                    wire.source()
+                )
             }
             Self::Variants(v) => format!("Variants({})", map(v, |fields| list(fields))),
         };
         format!("codec::Shape::{body}")
+    }
+}
+
+impl crate::codec::Wire {
+    #[cfg(not(target_family = "wasm"))]
+    fn source(&self) -> String {
+        use crate::codec::Fallback;
+        if *self == Self::default() {
+            return "codec::Wire::default()".into();
+        }
+        let order = self
+            .order
+            .iter()
+            .map(|f| format!("{f:?}.into()"))
+            .collect::<Vec<_>>();
+        let rename = self
+            .rename
+            .iter()
+            .map(|(f, k)| format!("({f:?}.into(),{k:?}.into())"))
+            .collect::<Vec<_>>();
+        let default = self
+            .default
+            .iter()
+            .map(|(f, d)| {
+                let value = match d {
+                    Fallback::Empty => "Empty".into(),
+                    Fallback::Lit(lit) => format!(
+                        "Lit(Literal::{})",
+                        match lit {
+                            Literal::Int(i) => format!("Int({i})"),
+                            Literal::Float(x) => format!("Float(f64::from_bits({}))", x.to_bits()),
+                            Literal::Bool(b) => format!("Bool({b})"),
+                            Literal::Char(c) => format!("Char({c:?})"),
+                            Literal::String(s) => format!("String({s:?}.into())"),
+                            _ => unreachable!("checked JSON default"),
+                        }
+                    ),
+                };
+                format!("({f:?}.into(),codec::Fallback::{value})")
+            })
+            .collect::<Vec<_>>();
+        format!(
+            "codec::Wire::new(vec![{}],std::collections::BTreeMap::from([{}]),std::collections::BTreeMap::from([{}]))",
+            order.join(","),
+            rename.join(","),
+            default.join(",")
+        )
     }
 }
 

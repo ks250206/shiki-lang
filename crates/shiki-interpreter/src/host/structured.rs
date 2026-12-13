@@ -92,10 +92,13 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
         Shape::Maybe(t) => json!({"anyOf":[json_schema(t), {"type":"null"}]}),
         Shape::Array(t) => json!({"type":"array","items":json_schema(t)}),
         Shape::Tuple(fields) => tuple(fields),
-        Shape::Record(_, fields) => {
-            let properties: BTreeMap<_, _> =
-                fields.iter().map(|(k, v)| (k, json_schema(v))).collect();
-            json!({"type":"object","properties":properties,"required":fields.keys().collect::<Vec<_>>(),
+        // Structured outputs require every external key, even with defaults.
+        Shape::Record(_, fields, wire) => {
+            let properties: BTreeMap<_, _> = fields
+                .iter()
+                .map(|(k, v)| (wire.key(k), json_schema(v)))
+                .collect();
+            json!({"type":"object","properties":properties,"required":properties.keys().collect::<Vec<_>>(),
                    "additionalProperties":false})
         }
         Shape::Variants(tags) => {
@@ -144,7 +147,7 @@ pub(super) fn rows(
     let Shape::Array(row) = shape else {
         unreachable!("checked table")
     };
-    let Shape::Record(name, fields) = row.as_ref() else {
+    let Shape::Record(name, fields, _) = row.as_ref() else {
         unreachable!("checked row")
     };
     let mut indices = BTreeMap::new();
@@ -205,4 +208,24 @@ pub(super) fn rpc_request(method: &str, shape: &Shape, input: &Value) -> Result<
         return Err("request exceeds 64 KiB".into());
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{Fallback, Wire};
+
+    #[test]
+    fn schemas_name_external_keys_and_require_defaulted_fields() {
+        let wire = Wire::new(
+            vec!["id".into(), "n".into()],
+            BTreeMap::from([("id".into(), "user-id".into())]),
+            BTreeMap::from([("n".into(), Fallback::Lit(Literal::Int(0)))]),
+        );
+        let fields = BTreeMap::from([("id".into(), Shape::Int), ("n".into(), Shape::Int)]);
+        let schema = json_schema(&Shape::Record("R".into(), fields, Box::new(wire)));
+        assert_eq!(schema["required"], json!(["n", "user-id"]));
+        assert!(schema["properties"]["user-id"].is_object());
+        assert!(schema["properties"]["id"].is_null());
+    }
 }

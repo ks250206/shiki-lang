@@ -300,6 +300,22 @@ pub struct Struct {
     pub fields: Vec<(Name, Type)>,
     /// Explicit CSV labels keyed by the local field name.
     pub csv_names: std::collections::BTreeMap<String, String>,
+    /// JSON wire attributes keyed by the local field name (ADR 0078).
+    pub json: std::collections::BTreeMap<String, JsonAttrs>,
+}
+
+/// `@json(rename = "key", default = literal)` on one record field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JsonAttrs {
+    pub rename: Option<String>,
+    pub default: Option<JsonDefault>,
+}
+
+/// A closed, side-effect-free default: a scalar literal or `[]`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonDefault {
+    Value(Literal),
+    EmptyArray,
 }
 
 #[derive(Debug)]

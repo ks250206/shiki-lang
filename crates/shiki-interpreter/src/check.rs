@@ -1508,6 +1508,8 @@ impl Checker<'_> {
                 name.text.as_str(),
                 "Json.encode"
                     | "Json.decode"
+                    | "Json.encode_declared"
+                    | "Json.decode_lenient"
                     | "Csv.encode"
                     | "Csv.decode"
                     | "Csv.encode_sorted"
@@ -1522,7 +1524,10 @@ impl Checker<'_> {
             arity(name, if dialect { 3 } else { 1 }, args.len())?;
             let data = self.inf.fresh();
             let encode = name.text.ends_with(".encode")
-                || matches!(name.text.as_str(), "Csv.encode_with" | "Csv.encode_sorted");
+                || matches!(
+                    name.text.as_str(),
+                    "Csv.encode_with" | "Csv.encode_sorted" | "Json.encode_declared"
+                );
             let input = if encode { &data } else { &Ty::String };
             if self.expect(&args[0], input)? == Ty::Never {
                 return Ok(Ty::Never);

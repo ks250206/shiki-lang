@@ -553,7 +553,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.notebook | リアクティブセル、可視化、UI widget |
 | std.ffi | 明示的な外部関数、WIT、handle |
 
-JSON/YAML/TOML の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。派生（derive）で codec を生成できる。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。UUID は RFC 準拠の parse/format、v4/v7 を候補。MD5 はセキュリティ用途を警告。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
+JSON/YAML/TOML の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。JSON は `@json(rename = "key", default = リテラル)` で外部名と既定値を指定し、未知のキーの読み飛ばしは `Json.decode_lenient`、宣言順の出力は `Json.encode_declared` で呼び出し側が選ぶ（[ADR 0078](specification/0078-json-codec.md)）。派生（derive）で codec を生成できる。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。UUID は RFC 準拠の parse/format、v4/v7 を候補。MD5 はセキュリティ用途を警告。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
 
 ### 9.2 AI ネイティブ実行
 

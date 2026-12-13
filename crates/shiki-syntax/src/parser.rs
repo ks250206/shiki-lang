@@ -468,52 +468,82 @@ fn declarations(
                 p.open_block()?;
                 let mut fields = vec![];
                 let mut csv_names = std::collections::BTreeMap::new();
+                let mut json_fields = std::collections::BTreeMap::new();
                 while !p.at("}") && !p.at("invariant") {
                     let mut arg = ArgAttrs {
                         help: p.documentation(),
                         ..Default::default()
                     };
                     let mut public = p.eat("pub");
-                    let annotated = p.at("@") && p.next_text() == "arg";
-                    if annotated {
-                        p.attributes("arg", |p, key| {
-                            match key {
-                                "short" => arg.short = Some(p.attribute_value()?),
-                                "long" => arg.long = Some(p.attribute_value()?),
-                                "default" => arg.default = Some(p.attribute_value()?),
-                                "env" => arg.env = Some(p.attribute_value()?),
-                                "positional" => arg.positional = true,
-                                "count" => arg.count = true,
-                                "subcommand" => arg.subcommand = true,
-                                _ => return p.error("unknown @arg attribute"),
+                    let mut annotated = false;
+                    let mut alias = None;
+                    let mut json: Option<JsonAttrs> = None;
+                    // Field attributes may appear in any order, each at most once.
+                    while p.at("@") {
+                        match p.next_text() {
+                            "arg" if !annotated => {
+                                annotated = true;
+                                p.attributes("arg", |p, key| {
+                                    match key {
+                                        "short" => arg.short = Some(p.attribute_value()?),
+                                        "long" => arg.long = Some(p.attribute_value()?),
+                                        "default" => arg.default = Some(p.attribute_value()?),
+                                        "env" => arg.env = Some(p.attribute_value()?),
+                                        "positional" => arg.positional = true,
+                                        "count" => arg.count = true,
+                                        "subcommand" => arg.subcommand = true,
+                                        _ => return p.error("unknown @arg attribute"),
+                                    }
+                                    Ok(())
+                                })?;
                             }
-                            Ok(())
-                        })?;
+                            "json" if json.is_none() => {
+                                let mut attrs = JsonAttrs::default();
+                                p.attributes("json", |p, key| {
+                                    match key {
+                                        "rename" => attrs.rename = Some(p.attribute_value()?),
+                                        "default" => attrs.default = Some(p.json_default()?),
+                                        _ => return p.error("unknown @json attribute"),
+                                    }
+                                    Ok(())
+                                })?;
+                                json = Some(attrs);
+                            }
+                            "csv" if alias.is_none() => {
+                                p.expect("@")?;
+                                p.expect("csv")?;
+                                p.expect("(")?;
+                                if p.token().kind != Kind::String {
+                                    return p.error("expected a CSV header string");
+                                }
+                                let Literal::String(label) =
+                                    lexer::literal(p.bump(), p.source, false)?
+                                else {
+                                    unreachable!()
+                                };
+                                p.expect(")")?;
+                                p.nl();
+                                alias = Some(label);
+                            }
+                            "arg" | "json" | "csv" => {
+                                return p.error("duplicate field attribute");
+                            }
+                            _ => {
+                                p.expect("@")?;
+                                return p.error("expected @arg, @csv or @json");
+                            }
+                        }
                         public = public || p.eat("pub");
                     }
-                    let alias = if p.eat("@") {
-                        p.expect("csv")?;
-                        p.expect("(")?;
-                        if p.token().kind != Kind::String {
-                            return p.error("expected a CSV header string");
-                        }
-                        let Literal::String(label) = lexer::literal(p.bump(), p.source, false)?
-                        else {
-                            unreachable!()
-                        };
-                        p.expect(")")?;
-                        p.nl();
-                        public = public || p.eat("pub");
-                        Some(label)
-                    } else {
-                        None
-                    };
                     let (mut field, ty) = p.parameter()?;
                     if annotated || !arg.help.is_empty() {
                         cli.args.insert(field.text.clone(), arg);
                     }
                     if let Some(label) = alias {
                         csv_names.insert(field.text.clone(), label);
+                    }
+                    if let Some(attrs) = json {
+                        json_fields.insert(field.text.clone(), attrs);
                     }
                     field.public = public;
                     fields.push((field, ty));
@@ -542,6 +572,7 @@ fn declarations(
                     generics,
                     fields,
                     csv_names,
+                    json: json_fields,
                     cli,
                 });
                 p.finish(mark, "Struct")?;
@@ -1040,6 +1071,31 @@ impl<'a> Parser<'a> {
         })?;
         self.nl();
         Ok(())
+    }
+    // A JSON default is a literal, never an evaluated expression (ADR 0078).
+    fn json_default(&mut self) -> Fallible<JsonDefault> {
+        self.expect("=")?;
+        if self.eat("[") {
+            self.expect("]")?;
+            return Ok(JsonDefault::EmptyArray);
+        }
+        for word in ["true", "false"] {
+            if self.eat(word) {
+                return Ok(JsonDefault::Value(Literal::Bool(word == "true")));
+            }
+        }
+        let negative = self.eat("-");
+        let kind = self.token().kind;
+        if negative && !matches!(kind, Kind::Int | Kind::Float)
+            || !matches!(kind, Kind::Int | Kind::Float | Kind::String | Kind::Char)
+        {
+            return self.error("expected a literal or [] JSON default");
+        }
+        Ok(JsonDefault::Value(lexer::literal(
+            self.bump(),
+            self.source,
+            negative,
+        )?))
     }
     fn attribute_value(&mut self) -> Fallible<String> {
         self.expect("=")?;
@@ -2231,6 +2287,9 @@ impl<'a> Parser<'a> {
                     )
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")
+                || name.text == "Json"
+                    && !self.locals.contains(&name.text)
+                    && matches!(self.next_text(), "encode_declared" | "decode_lenient")
                 || matches!(
                     name.text.as_str(),
                     "Task"
@@ -2428,6 +2487,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
         csv_names: Default::default(),
+        json: Default::default(),
         cli: Default::default(),
     };
     let wrapped = expr(ExprKind::Validated(

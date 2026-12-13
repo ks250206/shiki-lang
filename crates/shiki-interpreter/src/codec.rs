@@ -8,6 +8,8 @@ use std::fmt::Write;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VALUES: usize = 262144;
+// Ignored values have no schema to bound their nesting (ADR 0078).
+const MAX_IGNORED_DEPTH: usize = 64;
 type Data<T> = Result<T, String>;
 
 pub enum Shape {
@@ -19,8 +21,88 @@ pub enum Shape {
     Maybe(Box<Self>),
     Array(Box<Self>),
     Tuple(Vec<Self>),
-    Record(String, BTreeMap<String, Self>),
+    Record(String, BTreeMap<String, Self>, Box<Wire>),
     Variants(BTreeMap<String, Vec<Self>>),
+}
+
+/// A constant used when a JSON key is absent (ADR 0078).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fallback {
+    Lit(L),
+    Empty,
+}
+
+impl Fallback {
+    fn value(&self) -> Data<V> {
+        match self {
+            Self::Lit(lit) => Ok(V::Lit(lit.clone())),
+            Self::Empty => checked(V::array(vec![], Span::default())),
+        }
+    }
+}
+
+/// The JSON form of one record declaration (ADR 0078). Host records have no
+/// declaration, so they keep lexical order and their field names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wire {
+    /// Field names in declaration order; empty means lexical order.
+    pub order: Vec<String>,
+    /// External keys of renamed fields, keyed by field name.
+    pub rename: BTreeMap<String, String>,
+    /// Values for absent keys, keyed by field name.
+    pub default: BTreeMap<String, Fallback>,
+    lookup: BTreeMap<String, String>,
+}
+
+impl Wire {
+    pub fn new(
+        order: Vec<String>,
+        rename: BTreeMap<String, String>,
+        default: BTreeMap<String, Fallback>,
+    ) -> Self {
+        let lookup = rename.iter().map(|(f, k)| (k.clone(), f.clone())).collect();
+        Self {
+            order,
+            rename,
+            default,
+            lookup,
+        }
+    }
+    pub fn is_plain(&self) -> bool {
+        self.rename.is_empty() && self.default.is_empty()
+    }
+    pub fn key<'s>(&'s self, field: &'s str) -> &'s str {
+        self.rename.get(field).map_or(field, String::as_str)
+    }
+    // A renamed field answers only to its external key.
+    fn field<'s>(
+        &self,
+        key: &str,
+        fields: &'s BTreeMap<String, Shape>,
+    ) -> Option<(&'s String, &'s Shape)> {
+        match self.lookup.get(key) {
+            Some(name) => fields.get_key_value(name),
+            None if self.rename.contains_key(key) => None,
+            None => fields.get_key_value(key),
+        }
+    }
+    fn declared(&self, fields: &BTreeMap<String, Shape>, declared: bool) -> bool {
+        declared && self.order.len() == fields.len()
+    }
+    fn lexical(&self, fields: &BTreeMap<String, Shape>, declared: bool) -> bool {
+        self.rename.is_empty() && !self.declared(fields, declared)
+    }
+    // Lexical order sorts external keys; declared order follows the source.
+    fn keys<'s>(&'s self, fields: &'s BTreeMap<String, Shape>, declared: bool) -> Vec<&'s str> {
+        if self.declared(fields, declared) {
+            return self.order.iter().map(String::as_str).collect();
+        }
+        let mut keys = fields.keys().map(String::as_str).collect::<Vec<_>>();
+        if !self.rename.is_empty() {
+            keys.sort_by_key(|f| self.key(f));
+        }
+        keys
+    }
 }
 
 fn unknown(kind: &str, key: &str) -> String {
@@ -49,12 +131,15 @@ impl Shape {
         span: Span,
     ) -> Fallible<V> {
         let result = match name {
-            "Json.encode" => {
+            "Json.encode" | "Json.encode_declared" => {
                 let mut output = String::with_capacity(256);
-                self.write_json(&args[0], &mut output)
+                self.write(&args[0], &mut output, name == "Json.encode_declared")
                     .map(|()| string(output))
             }
-            "Json.decode" => Reader::input(&args[0]).and_then(|mut r| r.document(self)),
+            "Json.decode" | "Json.decode_lenient" => Reader::input(&args[0]).and_then(|mut r| {
+                r.lenient = name == "Json.decode_lenient";
+                r.document(self)
+            }),
             _ => self.csv_run(name, args, columns),
         };
         match result {
@@ -69,6 +154,7 @@ impl Shape {
             rest: text,
             remaining: MAX_VALUES,
             require_all,
+            lenient: false,
         }
         .document(self)
     }
@@ -102,6 +188,7 @@ struct Reader<'a> {
     rest: &'a str,
     remaining: usize,
     require_all: bool,
+    lenient: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -116,6 +203,7 @@ impl<'a> Reader<'a> {
             rest: text,
             remaining: MAX_VALUES,
             require_all: false,
+            lenient: false,
         })
     }
 
@@ -234,6 +322,91 @@ impl<'a> Reader<'a> {
         self.rest = &self.rest[i..];
         Ok(())
     }
+    fn number(&mut self) -> Data<&'a str> {
+        let start = self.rest;
+        self.eat('-');
+        if !self.eat('0') {
+            self.digits()?;
+        }
+        if self.eat('.') {
+            self.digits()?;
+        }
+        if self.eat('e') || self.eat('E') {
+            if !self.eat('-') {
+                self.eat('+');
+            }
+            self.digits()?;
+        }
+        Ok(&start[..start.len() - self.rest.len()])
+    }
+
+    // Validate and discard one value under an unknown key. Every nested
+    // value counts against the budget; nesting is bounded explicitly.
+    fn skip(&mut self) -> Data<()> {
+        let mut closers = Vec::new();
+        loop {
+            self.count()?;
+            self.space();
+            let open = match self.rest.as_bytes().first() {
+                Some(b'{') => Some('}'),
+                Some(b'[') => Some(']'),
+                Some(b'"') => {
+                    self.quoted_cow()?;
+                    None
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    self.number()?;
+                    None
+                }
+                _ => {
+                    if !["true", "false", "null"].iter().any(|w| self.eat_word(w)) {
+                        return Err("expected JSON value".into());
+                    }
+                    None
+                }
+            };
+            if let Some(closer) = open {
+                self.rest = &self.rest[1..];
+                self.space();
+                if !self.eat(closer) {
+                    if closers.len() == MAX_IGNORED_DEPTH {
+                        return Err("ignored value nests too deeply".into());
+                    }
+                    closers.push(closer);
+                    if closer == '}' {
+                        self.quoted_cow()?;
+                        self.expect(':')?;
+                    }
+                    continue;
+                }
+            }
+            loop {
+                let Some(&closer) = closers.last() else {
+                    return Ok(());
+                };
+                self.space();
+                if self.eat(closer) {
+                    closers.pop();
+                    continue;
+                }
+                self.expect(',')?;
+                if closer == '}' {
+                    self.quoted_cow()?;
+                    self.expect(':')?;
+                }
+                break;
+            }
+        }
+    }
+    fn eat_word(&mut self, word: &str) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(word) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+
     fn json_fields(&mut self, fields: &[Shape]) -> Data<Vec<V>> {
         self.expect('[')?;
         let mut values = vec![];
@@ -277,21 +450,8 @@ impl<'a> Reader<'a> {
                 Err("expected true or false".into())
             }
             Shape::Int | Shape::Float => {
-                let start = self.rest;
-                self.eat('-');
-                if !self.eat('0') {
-                    self.digits()?;
-                }
-                if self.eat('.') {
-                    self.digits()?;
-                }
-                if self.eat('e') || self.eat('E') {
-                    if !self.eat('-') {
-                        self.eat('+');
-                    }
-                    self.digits()?;
-                }
-                shape.scalar(&start[..start.len() - self.rest.len()])
+                let token = self.number()?;
+                shape.scalar(token)
             }
             Shape::Maybe(inner) => {
                 if let Some(rest) = self.rest.strip_prefix("null") {
@@ -318,22 +478,33 @@ impl<'a> Reader<'a> {
                 checked(V::array(values, Span::default()))
             }
             Shape::Tuple(fields) => variant(TUPLE, self.json_fields(fields)?),
-            Shape::Record(name, fields) => {
+            Shape::Record(name, fields, wire) => {
                 self.expect('{')?;
                 self.space();
                 let mut values = BTreeMap::new();
+                // Keys stay unique even when their values are ignored.
+                let mut ignored = std::collections::BTreeSet::new();
                 if !self.eat('}') {
                     loop {
                         let key = self.quoted_cow()?;
-                        let field = fields
-                            .get(key.as_ref())
-                            .ok_or_else(|| unknown("field", &key))?;
-                        if values.contains_key(key.as_ref()) {
-                            return Err(format!("duplicate field {key}"));
+                        match wire.field(&key, fields) {
+                            Some((field, shape)) => {
+                                if values.contains_key(field) {
+                                    return Err(format!("duplicate field {key}"));
+                                }
+                                self.expect(':')?;
+                                let v = self.json(shape).map_err(|e| format!("{key}: {e}"))?;
+                                values.insert(field.clone(), v);
+                            }
+                            None if self.lenient => {
+                                if !ignored.insert(key.clone()) {
+                                    return Err(format!("duplicate field {key}"));
+                                }
+                                self.expect(':')?;
+                                self.skip().map_err(|e| format!("{key}: {e}"))?;
+                            }
+                            None => return Err(unknown("field", &key)),
                         }
-                        self.expect(':')?;
-                        let v = self.json(field).map_err(|e| format!("{key}: {e}"))?;
-                        values.insert(key.into_owned(), v);
                         self.space();
                         if self.eat('}') {
                             break;
@@ -342,14 +513,19 @@ impl<'a> Reader<'a> {
                     }
                 }
                 if values.len() < fields.len() {
-                    for (key, field) in fields {
-                        if !values.contains_key(key) {
-                            if self.require_all || !matches!(field, Shape::Maybe(_)) {
-                                return Err(format!("missing field {key}"));
-                            }
-                            self.count()?;
-                            values.insert(key.clone(), variant("None", vec![])?);
+                    for (field, shape) in fields {
+                        if values.contains_key(field) {
+                            continue;
                         }
+                        let value = match wire.default.get(field) {
+                            Some(fallback) if !self.require_all => fallback.value()?,
+                            _ if self.require_all || !matches!(shape, Shape::Maybe(_)) => {
+                                return Err(format!("missing field {}", wire.key(field)));
+                            }
+                            _ => variant("None", vec![])?,
+                        };
+                        self.count()?;
+                        values.insert(field.clone(), value);
                     }
                 }
                 checked(V::record(name, values, Span::default()))
@@ -431,13 +607,13 @@ fn number_or_bool(v: &V, out: &mut String) -> Data<()> {
     limit(out)
 }
 
-fn write_fields(shapes: &[Shape], values: &[V], out: &mut String) -> Data<()> {
+fn write_fields(shapes: &[Shape], values: &[V], out: &mut String, declared: bool) -> Data<()> {
     out.push('[');
     for (i, (shape, v)) in shapes.iter().zip(values).enumerate() {
         if i > 0 {
             out.push(',');
         }
-        shape.write_json(v, out)?;
+        shape.write(v, out, declared)?;
     }
     out.push(']');
     limit(out)
@@ -445,6 +621,10 @@ fn write_fields(shapes: &[Shape], values: &[V], out: &mut String) -> Data<()> {
 
 impl Shape {
     pub(crate) fn write_json(&self, value: &V, out: &mut String) -> Data<()> {
+        self.write(value, out, false)
+    }
+
+    fn write(&self, value: &V, out: &mut String, declared: bool) -> Data<()> {
         match (self, value) {
             (Self::Text, V::Lit(L::String(s))) => quote(s, out)?,
             (Self::Char, V::Lit(L::Char(c))) => {
@@ -454,7 +634,7 @@ impl Shape {
             (Self::Bool | Self::Int | Self::Float, _) => number_or_bool(value, out)?,
             (Self::Maybe(inner), V::Variant(_, fields, _)) => {
                 if let Some(v) = fields.first() {
-                    inner.write_json(v, out)?;
+                    inner.write(v, out, declared)?;
                 } else {
                     out.push_str("null");
                 }
@@ -504,22 +684,37 @@ impl Shape {
                             if i > 0 {
                                 out.push(',');
                             }
-                            item.write_json(v, out)?;
+                            item.write(v, out, declared)?;
                         }
                     }
                 }
                 out.push(']');
             }
-            (Self::Tuple(fields), V::Variant(_, values, _)) => write_fields(fields, values, out)?,
-            (Self::Record(_, fields), V::Record(_, values, _)) => {
+            (Self::Tuple(fields), V::Variant(_, values, _)) => {
+                write_fields(fields, values, out, declared)?
+            }
+            (Self::Record(_, fields, wire), V::Record(_, values, _)) => {
                 out.push('{');
-                for (i, ((key, field), value)) in fields.iter().zip(values.values()).enumerate() {
-                    if i > 0 {
-                        out.push(',');
+                if wire.lexical(fields, declared) {
+                    // Both maps share the field-name order.
+                    for (i, ((key, field), value)) in fields.iter().zip(values.values()).enumerate()
+                    {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        quote(key, out)?;
+                        out.push(':');
+                        field.write(value, out, declared)?;
                     }
-                    quote(key, out)?;
-                    out.push(':');
-                    field.write_json(value, out)?;
+                } else {
+                    for (i, field) in wire.keys(fields, declared).into_iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        quote(wire.key(field), out)?;
+                        out.push(':');
+                        fields[field].write(&values[field], out, declared)?;
+                    }
                 }
                 out.push('}');
             }
@@ -527,7 +722,7 @@ impl Shape {
                 out.push('{');
                 quote(short(tag), out)?;
                 out.push(':');
-                write_fields(&tags[tag], values, out)?;
+                write_fields(&tags[tag], values, out, declared)?;
                 out.push('}');
             }
             _ => unreachable!("checked shape"),
@@ -698,7 +893,7 @@ impl<'a> Reader<'a> {
         let Shape::Array(row) = shape else {
             unreachable!()
         };
-        let Shape::Record(name, fields) = row.as_ref() else {
+        let Shape::Record(name, fields, _) = row.as_ref() else {
             unreachable!()
         };
         let labels = columns

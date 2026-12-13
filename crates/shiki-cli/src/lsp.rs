@@ -480,7 +480,8 @@ impl Server {
                     "decode_with",
                     "encode_sorted",
                 ],
-                "Json" | "Toml" | "Yaml" => &["encode", "decode"],
+                "Json" => &["encode", "decode", "encode_declared", "decode_lenient"],
+                "Toml" | "Yaml" => &["encode", "decode"],
                 "Cli" => &["args", "stdin", "stderr"],
                 "Env" => &["get", "list"],
                 "Random" => &[

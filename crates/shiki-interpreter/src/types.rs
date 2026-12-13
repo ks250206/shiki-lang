@@ -406,6 +406,8 @@ pub struct Globals<'a> {
     pub(crate) ghost_clauses: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
+    /// JSON wire form of each source record (ADR 0078).
+    pub json_wire: HashMap<String, crate::codec::Wire>,
     pub enums: HashMap<String, Vec<String>>,
     parameters: HashMap<String, Vec<String>>,
     const_slots: HashMap<String, Vec<bool>>,
@@ -615,6 +617,8 @@ impl<'a> Globals<'a> {
                 }
                 fields.insert(field.text.clone(), ty);
             }
+            let wire = json_wire(s, &fields)?;
+            g.json_wire.insert(s.name.text.clone(), wire);
             g.csv_fields.insert(s.name.text.clone(), columns);
             g.records.insert(s.name.text.clone(), fields);
         }
@@ -1448,4 +1452,62 @@ impl<'a> Globals<'a> {
         }
         Ok(())
     }
+}
+
+// Check `@json` attributes at the declaration: external keys are nonempty
+// and unique, and each default is a literal of its field type (ADR 0078).
+fn json_wire(
+    s: &shiki_syntax::Struct,
+    types: &HashMap<String, Ty>,
+) -> Fallible<crate::codec::Wire> {
+    use crate::codec::Fallback;
+    use shiki_syntax::JsonDefault;
+    let error = |span, msg: &str| Diagnostic::new("SHK-T011", span, msg.to_string());
+    let mut keys = HashSet::new();
+    let mut rename = std::collections::BTreeMap::new();
+    let mut default = std::collections::BTreeMap::new();
+    for (field, _) in &s.fields {
+        let attrs = s.json.get(&field.text);
+        let key = match attrs.and_then(|a| a.rename.as_ref()) {
+            Some(key) => {
+                rename.insert(field.text.clone(), key.clone());
+                key
+            }
+            None => &field.text,
+        };
+        if key.is_empty() || !keys.insert(key.as_str()) {
+            return Err(error(field.span, "JSON keys must be nonempty and unique"));
+        }
+        let Some(value) = attrs.and_then(|a| a.default.as_ref()) else {
+            continue;
+        };
+        let fallback = match (&types[&field.text], value) {
+            (Ty::Option(_), _) => {
+                return Err(error(
+                    field.span,
+                    "an absent Option field is already None; remove the JSON default",
+                ));
+            }
+            (Ty::Array(_), JsonDefault::EmptyArray) => Fallback::Empty,
+            (Ty::Int, JsonDefault::Value(lit @ Literal::Int(_)))
+            | (Ty::F64, JsonDefault::Value(lit @ Literal::Float(_)))
+            | (Ty::Bool, JsonDefault::Value(lit @ Literal::Bool(_)))
+            | (Ty::Char, JsonDefault::Value(lit @ Literal::Char(_)))
+            | (Ty::String, JsonDefault::Value(lit @ Literal::String(_))) => {
+                Fallback::Lit(lit.clone())
+            }
+            (ty, _) => {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    field.span,
+                    format!(
+                        "JSON default for {ty} must be a literal of that type, or [] for an Array"
+                    ),
+                ));
+            }
+        };
+        default.insert(field.text.clone(), fallback);
+    }
+    let order = s.fields.iter().map(|(f, _)| f.text.clone()).collect();
+    Ok(crate::codec::Wire::new(order, rename, default))
 }
