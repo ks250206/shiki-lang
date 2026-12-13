@@ -79,7 +79,10 @@ fn owned_local_updates_lower_to_in_place_helpers() {
 ",
     )
     .unwrap();
-    success(cli(dir, &["build", "grow.shiki", "--target", "js", "-o", "grow.mjs"]));
+    success(cli(
+        dir,
+        &["build", "grow.shiki", "--target", "js", "-o", "grow.mjs"],
+    ));
     let js = fs::read_to_string(dir.join("grow.mjs")).unwrap();
     let main = &js[js.rfind("function f0(").unwrap()..];
     assert!(main.contains("ownedMethod($ctx, "), "{main}");

@@ -366,7 +366,11 @@ impl Lower<'_> {
         {
             return None;
         }
-        let ok = match (self.checked.type_at(base.span)?, method.text.as_str(), args.len()) {
+        let ok = match (
+            self.checked.type_at(base.span)?,
+            method.text.as_str(),
+            args.len(),
+        ) {
             (Ty::Array(_), "push" | "concat" | "extend", 1) => true,
             (Ty::Map(..), "insert", 2) | (Ty::Map(..) | Ty::Set(_), "remove", 1) => true,
             (Ty::Set(_), "insert", 1) => true,
@@ -1358,7 +1362,12 @@ impl Lower<'_> {
                 return Ok(id);
             }
             Array(values) => format!("array([{}], {pos})", self.args(values)?),
-            Index(v, i) => format!("at({}, {}, {})", self.unshared(v)?, self.expr(i)?, site(i.span)),
+            Index(v, i) => format!(
+                "at({}, {}, {})",
+                self.unshared(v)?,
+                self.expr(i)?,
+                site(i.span)
+            ),
             Method(v, n, args) => self.method(v, n, args, s)?,
             Struct(n, fields) | Validated(n, fields) => {
                 if let Some(slots) = self.checked.enum_map_slots(n.span) {
