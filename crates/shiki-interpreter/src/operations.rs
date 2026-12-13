@@ -16,6 +16,34 @@ pub(super) fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagno
     }
 }
 
+/// `count_ones`, `rotate_left`, `bit` and the other width-aware integer
+/// bit methods. Every target shares shiki_syntax::bit_method.
+fn bit_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
+    use shiki_syntax::BitOutcome;
+    let n = args.first().map_or(0, Value::integer);
+    let flag = args.get(1).is_some_and(Value::truth);
+    let outcome = match base {
+        Value::Lit(Literal::Int(x)) => shiki_syntax::bit_method(*x, op, n, flag).map(|r| match r {
+            BitOutcome::Int(c) => BitOutcome::Int(c),
+            BitOutcome::Bool(b) => BitOutcome::Bool(b),
+            BitOutcome::Value(v) => BitOutcome::Value(Literal::Int(v)),
+        }),
+        Value::Lit(Literal::Fixed(x)) => x.bit_method(op, n, flag).map(|r| match r {
+            BitOutcome::Int(c) => BitOutcome::Int(c),
+            BitOutcome::Bool(b) => BitOutcome::Bool(b),
+            BitOutcome::Value(v) => BitOutcome::Value(Literal::Fixed(Box::new(v))),
+        }),
+        _ => unreachable!("checked integer receiver"),
+    };
+    Ok(Value::Lit(
+        match outcome.ok_or_else(|| Diagnostic::new("SHK-R001", span, "bit index out of range"))? {
+            BitOutcome::Int(c) => Literal::Int(c),
+            BitOutcome::Bool(b) => Literal::Bool(b),
+            BitOutcome::Value(v) => v,
+        },
+    ))
+}
+
 pub(super) fn text_arg(args: &[Value]) -> &str {
     let Value::Lit(Literal::String(s)) = &args[0] else {
         unreachable!("checked String argument")
@@ -427,6 +455,11 @@ pub(crate) trait Operations: Sized {
                 self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?
             }
             (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
+            (Value::Lit(Literal::Int(_) | Literal::Fixed(_)), op)
+                if shiki_syntax::BIT_METHODS.contains(&op) =>
+            {
+                bit_method(&base, op, &args, span)?
+            }
             (Value::Lit(Literal::Int(x)), "to_f64_round") => {
                 let mode = shiki_syntax::Rounding::parse(text_arg(&args), span)?;
                 Value::Lit(Literal::Float(mode.to_f64(*x)))

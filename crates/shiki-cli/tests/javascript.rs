@@ -199,6 +199,7 @@ fn compare_execution_and_trap_spans() {
         "formatting",
         "generic-contracts",
         "text",
+        "bits",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

@@ -1952,7 +1952,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Lit(lexer::literal(self.bump(), self.source, true)?)
             }
-            "-" | "!" | "await" => {
+            "-" | "!" | "~" | "await" => {
                 let op = self.bump().text(self.source);
                 Unary(op.to_string(), Box::new(self.expr(15, allow_struct)?))
             }

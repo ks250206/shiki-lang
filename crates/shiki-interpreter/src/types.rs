@@ -402,6 +402,8 @@ pub struct Globals<'a> {
     pub codecs: HashMap<Span, crate::codec::Shape>,
     // Keep the typed identity even when a traversal yields no elements.
     pub identities: HashMap<Span, Literal>,
+    /// Unsuffixed integer literals typed at a fixed width by their context.
+    pub literals: HashMap<Span, Width>,
     /// Runtime clauses that call a ghost fn (ADR 0074).
     pub(crate) ghost_clauses: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
@@ -762,6 +764,17 @@ impl<'a> Globals<'a> {
                 .records
                 .get(record)
                 .is_some_and(|fields| !fields.contains_key("@inner"))
+    }
+    /// A literal as checked: an unsuffixed integer that the context typed
+    /// at a fixed width (`let b: U8 = 200`) becomes a value of that width.
+    pub fn literal(&self, literal: &Literal, span: Span) -> Literal {
+        if let Literal::Int(n) = literal
+            && !self.literals.is_empty()
+            && let Some(width) = self.literals.get(&span)
+        {
+            return Literal::Fixed(Box::new(width.from_int(*n).expect("checked literal range")));
+        }
+        literal.clone()
     }
     // These names are contextual. Existing user declarations keep precedence.
     pub fn fixed_limit(&self, path: &str) -> Option<Fixed> {

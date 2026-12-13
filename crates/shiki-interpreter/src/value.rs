@@ -505,6 +505,8 @@ impl Value {
             ("-", Self::Lit(Narrow(dt, n))) => Narrow(dt, -n),
             ("-", Self::Lit(Float(n))) => Float(-n),
             ("!", Self::Lit(Bool(b))) => Bool(!b),
+            ("~", Self::Lit(Int(n))) => Int(!n),
+            ("~", Self::Lit(Fixed(n))) => Fixed(Box::new(!*n)),
             _ => unreachable!("checked unary operator"),
         }))
     }

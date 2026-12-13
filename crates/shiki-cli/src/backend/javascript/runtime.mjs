@@ -158,6 +158,40 @@ function display(value) {
 function wrap(value, bits) {
   return bits < 0 ? BigInt.asIntN(-bits, value) : BigInt.asUintN(bits, value);
 }
+// Width-aware bit methods (shiki_syntax::bit_method). `bits` is negative
+// for a signed type. Rotation counts are modular, so every count is valid.
+function bitMethod(v, op, a, b, bits, span) {
+  const width = BigInt(bits < 0 ? -bits : bits);
+  const pattern = BigInt.asUintN(Number(width), v);
+  let ones = 0n;
+  for (let x = pattern; x; x >>= 1n) ones += x & 1n;
+  switch (op) {
+    case "count_ones": return ones;
+    case "count_zeros": return width - ones;
+    case "leading_zeros": return width - BigInt(pattern.toString(2).length) + (pattern ? 0n : 1n);
+    case "trailing_zeros": {
+      if (!pattern) return width;
+      let zeros = 0n;
+      for (let x = pattern; !(x & 1n); x >>= 1n) zeros++;
+      return zeros;
+    }
+    case "rotate_left": case "rotate_right": {
+      let k = ((a % width) + width) % width;
+      if (op === "rotate_right") k = (width - k) % width;
+      return wrap((pattern << k) | (pattern >> (width - k)), bits);
+    }
+    case "swap_bytes": {
+      let out = 0n;
+      for (let i = 0n; i < width; i += 8n) out = (out << 8n) | ((pattern >> i) & 0xffn);
+      return wrap(out, bits);
+    }
+    case "bit": case "with_bit": {
+      if (a < 0n || a >= width) fail(span, "SHK-R001", "bit index out of range");
+      if (op === "bit") return ((pattern >> a) & 1n) === 1n;
+      return wrap(b ? pattern | (1n << a) : pattern & ~(1n << a), bits);
+    }
+  }
+}
 function convertInteger(value, bits, span) {
   if (typeof value === "string") {
     const digits = bits < 0 ? /^[+-]?[0-9]+$/u : /^\+?[0-9]+$/u;
@@ -410,6 +444,9 @@ function method(ctx, v, op, args, bits, span) {
     return result === null ? none() : some(result);
   }
   switch (op) {
+    case "count_ones": case "count_zeros": case "leading_zeros": case "trailing_zeros":
+    case "rotate_left": case "rotate_right": case "swap_bytes": case "bit": case "with_bit":
+      return bitMethod(v, op, a, b, bits, span);
     case "wrapping_add": return wrap(v + a, bits);
     case "saturating_add": {
       const upper = (1n << BigInt(bits < 0 ? -bits - 1 : bits)) - 1n;

@@ -208,6 +208,7 @@ fn infer_program<'a>(
     let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
     let mut identities = HashMap::new();
+    let mut literals = HashMap::new();
     let mut types = BTreeMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
@@ -256,6 +257,8 @@ fn infer_program<'a>(
                 runtime: &mut required,
                 codecs: vec![],
                 identities: &mut identities,
+                literals: &mut literals,
+                hint: None,
                 tool_args: HashSet::new(),
                 sql_inputs: HashMap::new(),
                 keys: vec![],
@@ -508,6 +511,10 @@ fn infer_program<'a>(
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.identities = identities;
+    globals.literals = literals
+        .into_iter()
+        .filter_map(|(span, width)| Some((span, width?)))
+        .collect();
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
@@ -547,6 +554,12 @@ struct Checker<'a> {
     cli_requests: Vec<(Span, Ty)>,
     codecs: Vec<(Span, Ty, bool)>,
     identities: &'a mut HashMap<Span, Literal>,
+    // The width of every unsuffixed integer literal: None keeps Int, a
+    // fixed width comes from the expected type (`let b: U8 = 200`).
+    literals: &'a mut HashMap<Span, Option<Width>>,
+    // The expected type of the next inferred expression, if it can make an
+    // integer literal fixed-width. infer() always takes it first.
+    hint: Option<Ty>,
     tool_args: HashSet<Span>,
     sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
@@ -928,11 +941,61 @@ impl Checker<'_> {
     }
 
     fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
+        self.set_hint(expected);
         let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
             self.inf.unify(expected, &actual, expr.span)?;
         }
         Ok(actual)
+    }
+
+    /// Infer an argument, letting a fixed-width parameter type an unsuffixed
+    /// integer literal. Unification with the parameter stays with the caller.
+    pub(super) fn hinted(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
+        self.set_hint(expected);
+        self.expr(expr)
+    }
+
+    fn set_hint(&mut self, expected: &Ty) {
+        fn literal_target(ty: &Ty) -> bool {
+            match ty {
+                Ty::Fixed(_) => true,
+                Ty::Array(item) => literal_target(item),
+                _ => false,
+            }
+        }
+        let expected = self.inf.resolve(expected);
+        self.hint = literal_target(&expected).then_some(expected);
+    }
+
+    // An in-range literal takes the expected width; any other is SHK-T001.
+    fn integer_literal(&mut self, n: i64, span: Span, hint: Option<&Ty>) -> Fallible<Ty> {
+        let width = match hint {
+            Some(Ty::Fixed(w)) => {
+                if w.from_int(n).is_none() {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        span,
+                        format!(
+                            "integer literal {n} is out of range for {w:?} ({}..={})",
+                            w.limit("MIN").unwrap(),
+                            w.limit("MAX").unwrap()
+                        ),
+                    ));
+                }
+                Some(*w)
+            }
+            _ => None,
+        };
+        // Expansions can repeat a literal's span; all must agree on its width.
+        if *self.literals.entry(span).or_insert(width) != width {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                span,
+                "this integer literal is expanded at different integer types; add a type suffix",
+            ));
+        }
+        Ok(width.map_or(Ty::Int, Ty::Fixed))
     }
 
     fn join(&mut self, a: Ty, b: Ty, span: Span) -> Fallible<Ty> {
@@ -950,6 +1013,7 @@ impl Checker<'_> {
         statements: &[Statement],
         tail: Option<&Expr>,
         item: Option<&Ty>,
+        hint: Option<Ty>,
     ) -> Fallible<Ty> {
         self.locals.push(HashMap::new());
         let mut diverges = false;
@@ -1045,6 +1109,7 @@ impl Checker<'_> {
             diverges |= ty == Ty::Never;
         }
         let result = if let Some(t) = tail {
+            self.hint = hint;
             self.flow_expr(t, item)?
         } else {
             Ty::Unit
@@ -2413,6 +2478,7 @@ impl Checker<'_> {
     fn infer(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
         use ExprKind::*;
         let span = expr.span;
+        let hint = self.hint.take();
         let ty = match &expr.kind {
             Construct(spec, input, csv) => {
                 let output = Ty::Numeric(spec.clone());
@@ -2448,6 +2514,7 @@ impl Checker<'_> {
                     }
                 }
             }
+            Lit(Literal::Int(n)) => self.integer_literal(*n, span, hint.as_ref())?,
             Lit(l) => Ty::of(l),
             Var(n) if n.text.starts_with('?') => {
                 let ty = self.inf.fresh();
@@ -2514,7 +2581,10 @@ impl Checker<'_> {
                 .method(base, name, args)
                 .map_err(|d| self.module_hint(d, expr))?,
             Array(items) => {
-                let element = self.inf.fresh();
+                let element = match hint {
+                    Some(Ty::Array(element)) => *element,
+                    _ => self.inf.fresh(),
+                };
                 let mut diverges = false;
                 for item in items {
                     diverges |= self.expect(item, &element)? == Ty::Never;
@@ -2646,6 +2716,15 @@ impl Checker<'_> {
                 self.require("Async", span)?;
                 self.task(v, true)?
             }
+            Unary(op, v) if op == "~" => {
+                // `let mask: U8 = ~0x0f` complements a U8 literal.
+                self.hint = hint.filter(|t| matches!(t, Ty::Fixed(_)));
+                let t = self.expr(v)?;
+                if !matches!(t, Ty::Int | Ty::Fixed(_) | Ty::Never) {
+                    return Err(invalid(span, op, &t));
+                }
+                t
+            }
             Unary(op, v) if op == "!" => {
                 if self.expect(v, &Ty::Bool)? == Ty::Never {
                     Ty::Never
@@ -2663,13 +2742,23 @@ impl Checker<'_> {
                 t
             }
             Binary(op, l, r) => self.binary(op, l, r)?,
-            Block(stmts, tail) => self.block(stmts, tail.as_deref(), item)?,
+            Block(stmts, tail) => {
+                // A macro expansion's tail lies in the template, outside the
+                // call; it keeps the type that the macro declares.
+                let inside = |t: &Expr| {
+                    t.span.file == span.file && span.start <= t.span.start && t.span.end <= span.end
+                };
+                let hint = hint.filter(|_| tail.as_deref().is_some_and(inside));
+                self.block(stmts, tail.as_deref(), item, hint)?
+            }
             If(cond, yes, no) => {
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
                 let before = self.moved.clone();
+                self.hint.clone_from(&hint);
                 let a = self.flow_expr(yes, item)?;
                 let yes_moves = std::mem::replace(&mut self.moved, before.clone());
                 let (b, site) = if let Some(no) = no {
+                    self.hint = hint;
                     (self.flow_expr(no, item)?, no.span)
                 } else {
                     (Ty::Unit, yes.span)
@@ -2790,6 +2879,7 @@ impl Checker<'_> {
                         self.expect(g, &Ty::Bool)?;
                         self.repeat_base = previous;
                     }
+                    self.hint.clone_from(&hint);
                     let body = self.flow_expr(&arm.body, item)?;
                     if body != Ty::Never {
                         after.extend(self.moved.drain());

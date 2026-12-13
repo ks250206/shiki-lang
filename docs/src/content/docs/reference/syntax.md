@@ -68,6 +68,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `while let Some(n) = xs.get(i) { ... }` | 一致する間だけ繰り返す |
 | `let n = loop { ... break value }` | [ループの終了時に値を返す](../../guide/match/) |
 | `2 ** 3` | べき乗を求める |
+| `~x`、`x.count_ones()` | [ビットを反転する、数える](../../guide/values/#ビットを操作する) |
+| `let b: U8 = 200` | [幅を指定した整数にリテラルを書く](../../guide/values/#整数の幅と範囲を選ぶ) |
 | `match x { Some(n) => n, None => 0 }` | [パターンで分岐する](../../guide/match/) |
 | `n if n > 0 => n` | 分岐にガードを付ける |
 | `return x` | 関数から早く戻る |

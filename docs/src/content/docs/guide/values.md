@@ -46,7 +46,7 @@ fn main() effects { Console } {
 
 ```shiki
 fn main() effects { Console } {
-  let channel: U8 = 250u8
+  let channel: U8 = 250
   println(channel.saturating_add(10u8))
   println(channel.checked_add(10u8))
   println(channel.wrapping_add(10u8))
@@ -62,8 +62,43 @@ None
 ```
 
 - 符号付きは `I8`、`I16`、`I32`、`I64`、`I128`、符号なしは `U8`、`U16`、`U32`、`U64`、`U128` です。リテラルに小文字の接尾辞を付けます。例えば `-128i8`、`0xffu8`、`1_000u16` です。上下限は `I8.MIN`、`U8.MAX` のように参照します。
+- 型が決まっている位置では、接尾辞のない整数リテラルをそのまま書けます。`let b: U8 = 200`、`let x: I16 = -32768`、引数、構造体のフィールド、`Array[U8]` の要素、戻り値、`if` や `match` の分岐の値が対象です。範囲外の `let b: U8 = 256` や `let x: I8 = 128` は実行前に `SHK-T001` になります。リテラルは `Int` の範囲で書くため、`Int.MAX` を超える `U64` や `U128` の値には `18446744073709551615u64` のように接尾辞を付けます。`1 + 2` のような式や `Some(3)` の中身は `Int` のままです。
 - 同じ型どうしで演算します。`channel + 10` は `U8` と `Int` が混ざるので型エラー、`channel + 10u8` は実行時にオーバーフローします。加減乗除と剰余の失敗を受け取るには [checked 系メソッド](../text/) を使います。
 - `Int` と十進文字列は `to_u8()` や `to_i128()` で指定した型へ、追加の整数型は `to_int()` で `Int` へ変換できます。結果は `Option` で、範囲外なら `None` です。
+
+## ビットを操作する
+
+`~x` はすべてのビットを反転します。`Int` と幅を指定した整数に使え、結果は元の型の幅で解釈します。`U8` の `~0x0f` は 240、`Int` の `~0` は -1 です。
+
+```shiki
+fn main() effects { Console } {
+  let flags: U8 = 0b1100_1000
+  println(~flags)
+  println(flags.count_ones())
+  println(flags.leading_zeros())
+  println(flags.trailing_zeros())
+  println(0x81u8.rotate_left(1))
+  println(0x1234u16.swap_bytes())
+  println(flags.bit(3))
+  println(flags.with_bit(0, true))
+}
+```
+
+```text title="実行結果"
+55
+3
+0
+3
+3
+13330
+true
+201
+```
+
+- `count_ones` と `count_zeros` は 1 と 0 のビット数、`leading_zeros` と `trailing_zeros` は上位と下位から続く 0 の数を `Int` で返します。0 ならどれも型の幅（`U8` なら 8、`Int` なら 64）です。符号付きの型は 2 の補数のビット列を数えます。
+- `rotate_left(n)` と `rotate_right(n)` は押し出したビットを反対側に戻します。回転数は幅で割った余りを使います。負の数は逆向きに回し、`0x81u8.rotate_left(9)` と `rotate_left(1)`、`rotate_left(-1)` と `rotate_right(1)` は同じ結果です。
+- `swap_bytes()` はバイト順を逆にします。`U8` と `I8` では値が変わりません。
+- `bit(i)` は i 番目のビット（最下位が 0）を `Bool` で返し、`with_bit(i, on)` はそのビットを設定した値を返します。`i` が 0 以上幅未満でなければ `SHK-R001` になります。
 
 ## 浮動小数点数の精度を選ぶ
 

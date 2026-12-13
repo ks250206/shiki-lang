@@ -1,0 +1,2 @@
+// SHK-T001
+fn flip(b: Bool) -> Bool { ~b }

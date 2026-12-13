@@ -1142,6 +1142,9 @@ impl<'a> Vc<'a> {
         match &e.kind {
             Lit(Literal::Unit) => Ok("true".into()),
             Lit(Literal::Bool(b)) => Ok(b.to_string()),
+            Lit(Literal::Int(_)) if matches!(self.checked.type_at(e.span), Some(Ty::Fixed(_))) => {
+                Err("unsupported fixed-width integer")
+            }
             Lit(Literal::Int(i)) => Ok(integer(*i)),
             Lit(Literal::Float(x)) => Ok(ground::literal(*x)),
             Lit(Literal::String(s)) => Ok(text_literal(s)),
@@ -1156,6 +1159,14 @@ impl<'a> Vc<'a> {
             Block(stmts, tail) => self.block(stmts, tail.as_deref()),
             Unary(op, _) if matches!(op.as_str(), "yield" | "defer") => {
                 Err("unsupported generator or defer statement")
+            }
+            Unary(op, x) if op == "~" => {
+                if self.checked.type_at(x.span) != Some(&Ty::Int) {
+                    return Err("unsupported fixed-width integer");
+                }
+                // ~x = -1 - x for a 64-bit two's-complement Int, never overflowing.
+                let t = self.expr(x)?;
+                Ok(self.define(format!("(- (- 1) {t})"), Sort::Int))
             }
             Unary(op, x) => {
                 let t = self.expr(x)?;

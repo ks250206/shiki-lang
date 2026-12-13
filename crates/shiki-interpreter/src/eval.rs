@@ -1019,7 +1019,7 @@ impl Vm<'_> {
         let fast_numeric = true;
         if matches!(expr.kind, For(..) | While(..))
             && fast_numeric
-            && let Some(result) = numeric::run(expr, env)
+            && let Some(result) = numeric::run(expr, env, &self.globals.literals)
         {
             result?;
             return Ok(UNIT);
@@ -1030,7 +1030,7 @@ impl Vm<'_> {
             }
             // Ghost: only the verifier reads a quantifier (ADR 0073).
             Quantifier(..) => Value::Lit(Literal::Bool(true)),
-            Lit(l) => Value::Lit(l.clone()),
+            Lit(l) => Value::Lit(self.globals.literal(l, span)),
             Var(n) => {
                 if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
                     v.clone()
