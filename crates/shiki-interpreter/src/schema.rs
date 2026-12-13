@@ -119,6 +119,7 @@ fn bounded(ty: &Ty, budget: &mut usize) -> bool {
         Ty::Named(_, args) => args.iter().all(|t| bounded(t, budget)),
         Ty::Option(t)
         | Ty::Array(t)
+        | Ty::Sized(t, _)
         | Ty::Deque(t)
         | Ty::BinaryHeap(t)
         | Ty::Set(t)

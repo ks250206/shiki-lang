@@ -663,6 +663,7 @@ impl Value {
     pub fn unary(self, op: &str, span: Span) -> Fallible<Value> {
         use Literal::*;
         Ok(Self::Lit(match (op, self) {
+            ("-", Self::Array(xs, _)) => return crate::operations::negate_all(&xs, span),
             ("-", Self::Lit(Int(n))) => Int(n.checked_neg().ok_or_else(|| overflow(span))?),
             ("-", Self::Data(d)) => return Ok(d.scale("*", -1.0)),
             ("-", Self::Tracked(x, i)) => return Ok(crate::autodiff::unary(-x, i, -1.)),
@@ -719,6 +720,10 @@ impl Value {
         use Value::Lit;
         if op == "==" || op == "!=" {
             return Ok(Lit(Bool((self == other) == (op == "=="))));
+        }
+        // Arrays, vectors and matrices combine element by element (ADR 0107).
+        if matches!(self, Self::Array(..)) || matches!(other, Self::Array(..)) {
+            return crate::operations::elementwise(self, op, other, span);
         }
         if op == "**"
             && let Self::Data(d) = &self

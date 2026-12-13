@@ -70,6 +70,7 @@ impl Globals<'_> {
                     | Ty::BinaryHeap(t)
                     | Ty::Set(t)
                     | Ty::Array(t)
+                    | Ty::Sized(t, _)
                     | Ty::Iterator(t) => child(t, Context::Copy),
                     _ => {}
                 }
@@ -179,6 +180,7 @@ impl Globals<'_> {
             Ty::Named(_, args) => args.iter().try_for_each(reusable),
             Ty::Shared("Mutex", t)
             | Ty::Array(t)
+            | Ty::Sized(t, _)
             | Ty::Iterator(t)
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)

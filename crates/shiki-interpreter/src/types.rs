@@ -29,6 +29,11 @@ pub enum Ty {
     Named(String, Vec<Ty>),
     Param(String),
     Array(Box<Ty>),
+    /// `Vector[T, N]` (one dimension) or `Matrix[T, M, N]` (rows, columns)
+    /// (ADR 0107). Dimensions are `Nat`, a const parameter or a variable.
+    /// At run time a vector is an `Array[T]` of length N and a matrix an
+    /// `Array[Array[T]]` of M rows with N elements each.
+    Sized(Box<Ty>, Vec<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
     Deque(Box<Ty>),
@@ -93,6 +98,18 @@ impl fmt::Display for Ty {
             Self::BinaryHeap(t) => write!(f, "BinaryHeap[{t}]"),
             Self::Set(t) => write!(f, "Set[{t}]"),
             Self::Array(t) => write!(f, "Array[{t}]"),
+            Self::Sized(t, dims) => {
+                f.write_str(if dims.len() == 1 {
+                    "Vector["
+                } else {
+                    "Matrix["
+                })?;
+                write!(f, "{t}")?;
+                for d in dims {
+                    write!(f, ", {d}")?;
+                }
+                f.write_str("]")
+            }
             Self::Iterator(t) => write!(f, "Iterator[{t}]"),
             Self::Function(params, result, row) => {
                 if row.async_callback {
@@ -215,6 +232,10 @@ impl Ty {
             Self::BinaryHeap(t) => Self::BinaryHeap(Box::new(sub(t))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
             Self::Array(t) => Self::Array(Box::new(sub(t))),
+            Self::Sized(t, dims) => {
+                let t = sub(t);
+                Self::Sized(Box::new(t), dims.iter().map(sub).collect())
+            }
             Self::Shared(name, t) => Self::Shared(name, Box::new(sub(t))),
             Self::Iterator(t) => Self::Iterator(Box::new(sub(t))),
             Self::Option(t) => Self::Option(Box::new(sub(t))),
@@ -230,6 +251,7 @@ impl Ty {
     fn any_var(&self, pred: impl Fn(usize) -> bool + Copy) -> bool {
         match self {
             Self::Shape(_, args) | Self::Named(_, args) => args.iter().any(|t| t.any_var(pred)),
+            Self::Sized(t, dims) => t.any_var(pred) || dims.iter().any(|d| d.any_var(pred)),
             Self::Var(i) => pred(*i),
             Self::Deque(t)
             | Self::BinaryHeap(t)
@@ -252,6 +274,7 @@ impl Ty {
         match self {
             Self::Dyn(..) => true,
             Self::Shape(_, args) | Self::Named(_, args) => args.iter().any(Self::mentions_dyn),
+            Self::Sized(t, _) => t.mentions_dyn(),
             Self::Deque(t)
             | Self::BinaryHeap(t)
             | Self::Set(t)
@@ -311,6 +334,7 @@ impl Inference {
             | Ty::Iterator(a)
             | Ty::Shared(_, a) => self.occurs(var, a),
             Ty::Named(_, args) | Ty::Shape(_, args) => args.iter().any(|a| self.occurs(var, a)),
+            Ty::Sized(t, dims) => self.occurs(var, t) || dims.iter().any(|d| self.occurs(var, d)),
             Ty::Function(params, result, _) => {
                 params.iter().any(|p| self.occurs(var, p)) || self.occurs(var, result)
             }
@@ -339,6 +363,11 @@ impl Inference {
             (Ty::Shape(dx, xs), Ty::Shape(dy, ys)) => {
                 dx == dy && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same(x, y))
             }
+            (Ty::Sized(x, xs), Ty::Sized(y, ys)) => {
+                self.same(x, y)
+                    && xs.len() == ys.len()
+                    && xs.iter().zip(ys).all(|(a, b)| self.same(a, b))
+            }
             (Ty::Function(px, rx, ex), Ty::Function(py, ry, ey)) => {
                 ex == ey
                     && px.len() == py.len()
@@ -360,6 +389,7 @@ impl Inference {
             Ty::Shape(_, args) | Ty::Named(_, args) => {
                 args.iter().any(|a| self.mentions_dyn_ref(a))
             }
+            Ty::Sized(a, _) => self.mentions_dyn_ref(a),
             Ty::Deque(a)
             | Ty::BinaryHeap(a)
             | Ty::Set(a)
@@ -379,7 +409,9 @@ impl Inference {
 
     pub fn literal_target_ref(&self, t: &Ty) -> bool {
         match self.follow(t) {
-            Ty::Fixed(_) => true,
+            // An array literal checks its length against a vector or a
+            // matrix it is expected to be (ADR 0107).
+            Ty::Fixed(_) | Ty::Sized(..) => true,
             Ty::Array(item) => self.literal_target_ref(item),
             _ => false,
         }
@@ -429,6 +461,26 @@ impl Inference {
             | (Ty::Array(a), Ty::Array(b))
             | (Ty::Iterator(a), Ty::Iterator(b)) => self.unify(a, b, span),
             (Ty::Shared(n, a), Ty::Shared(m, b)) if n == m => self.unify(a, b, span),
+            (Ty::Sized(a, xs), Ty::Sized(b, ys)) if xs.len() == ys.len() => {
+                // Known sizes that differ are a shape error, as for tensors.
+                if xs
+                    .iter()
+                    .zip(ys)
+                    .any(|(x, y)| matches!((self.follow(x), self.follow(y)), (Ty::Nat(m), Ty::Nat(n)) if m != n))
+                {
+                    let l = self.resolve(left);
+                    let r = self.resolve(right);
+                    return Err(Diagnostic::new(
+                        "SHK-T009",
+                        span,
+                        format!("expected {l}, found {r}"),
+                    ));
+                }
+                for (x, y) in xs.iter().zip(ys) {
+                    self.unify(x, y, span)?;
+                }
+                self.unify(a, b, span)
+            }
             (Ty::Named(n, a), Ty::Named(m, b)) if n == m && a.len() == b.len() => {
                 for (x, y) in a.iter().zip(b) {
                     self.unify(x, y, span)?;
@@ -1155,6 +1207,9 @@ impl<'a> Globals<'a> {
         }
         if !self.names.contains(name) {
             // User declarations and type parameters retain precedence.
+            if matches!(name.as_str(), "Vector" | "Matrix") {
+                return self.sized(name, args, span, scope);
+            }
             if matches!(
                 name.as_str(),
                 "Deque" | "BinaryHeap" | "SortedMap" | "SortedSet"
@@ -1446,7 +1501,9 @@ impl Globals<'_> {
             | Ty::Iterator(_)
             | Ty::Dyn(..)
             | Ty::Function(..) => false,
-            Ty::Deque(t) | Ty::Map(_, t) | Ty::Array(t) | Ty::Option(t) => self.equatable(t, seen),
+            Ty::Deque(t) | Ty::Map(_, t) | Ty::Array(t) | Ty::Sized(t, _) | Ty::Option(t) => {
+                self.equatable(t, seen)
+            }
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
             Ty::Named(n, args) => {
                 if !args.iter().all(|t| self.equatable(t, seen)) {

@@ -285,12 +285,14 @@ function integer(a, op, b, bits) {
   return wrap(value, bits) === value ? value : null;
 }
 function negate(value, bits, span) {
+  if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
 }
-function binary(a, op, b, bits, span, unit) {
+function binary(a, op, b, bits, span, unit, dtype) {
   if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
+  if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
   if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") {
     const end = op === "..=" ? b + 1n : b;
@@ -319,6 +321,57 @@ function binary(a, op, b, bits, span, unit) {
     case "**": return a === 1 || (a === -1 && Math.abs(b) === Infinity) ? 1 : a ** b;
     case "/": return a / b;
     case "%": return a % b;
+    default: throw new Error("invalid operation");
+  }
+}
+
+// ADR 0107: `+ - * /` and `< <= > >=` element by element, broadcasting a
+// scalar operand, with the scalar rules for each pair (integer overflow,
+// units, narrow-float rounding). Lengths that differ are SHK-R007.
+function elementwise(a, op, b, bits, span, unit, dtype) {
+  const each = (x, y) => Array.isArray(x) || Array.isArray(y)
+    ? elementwise(x, op, y, bits, span, unit, dtype)
+    : narrowed(dtype, op, binary(x, op, y, bits, span, unit));
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) fail(span, "SHK-R007", "array lengths differ: " + a.length + " and " + b.length);
+    return array(a.map((x, i) => each(x, b[i])), span);
+  }
+  return array(Array.isArray(a) ? a.map(x => each(x, b)) : b.map(y => each(a, y)), span);
+}
+function narrowed(dtype, op, x) {
+  return dtype && dtype !== "F64" && "+-*/".includes(op) ? rounded(dtype, x) : x;
+}
+// Methods of Vector[T, N] and Matrix[T, M, N] (ADR 0107): arrays and arrays
+// of rows. Sums run from the first term, left to right, as on every target.
+function sizedMethod(v, op, [a], bits, span, unit, dtype) {
+  const mul = (x, y) => narrowed(dtype, "*", binary(x, "*", y, bits, span, unit));
+  const add = (x, y) => narrowed(dtype, "+", binary(x, "+", y, bits, span, unit));
+  const dot = (x, y) => {
+    if (x.length !== y.length) fail(span, "SHK-R007", "array lengths differ: " + x.length + " and " + y.length);
+    let sum;
+    for (let i = 0; i < x.length; i++) {
+      const term = mul(x[i], y[i]);
+      sum = i === 0 ? term : add(sum, term);
+    }
+    return sum ?? 0;
+  };
+  switch (op) {
+    case "to_array": return v;
+    case "rows": return BigInt(v.length);
+    case "cols": return BigInt(v.length ? v[0].length : 0);
+    case "sum": return v.reduce((s, x) => add(s, x));
+    case "dot": return dot(v, a);
+    case "norm": {
+      const squares = dot(v, v);
+      return squares?.unit !== undefined ? { unit, value: Math.sqrt(squares.value) } : Math.sqrt(squares);
+    }
+    case "transpose":
+      return array((v[0] ?? []).map((_, j) => array(v.map(row => row[j]), span)), span);
+    case "mul_vec": return array(v.map(row => dot(row, a)), span);
+    case "matmul": {
+      const columns = (a[0] ?? []).map((_, j) => a.map(row => row[j]));
+      return array(v.map(row => array(columns.map(c => dot(row, c)), span)), span);
+    }
     default: throw new Error("invalid operation");
   }
 }

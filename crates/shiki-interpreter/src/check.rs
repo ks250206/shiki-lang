@@ -1,5 +1,6 @@
 mod csv;
 pub(crate) mod effects;
+mod elementwise;
 mod ghost;
 mod no_alloc;
 mod shared;
@@ -863,6 +864,16 @@ fn arity(name: &Name, expected: usize, found: usize) -> Fallible<()> {
     Ok(())
 }
 
+/// An element of a vector, or a row of a matrix (ADR 0107).
+fn sized_item(item: Ty, mut dims: Vec<Ty>) -> Ty {
+    if dims.len() > 1 {
+        dims.remove(0);
+        Ty::Sized(Box::new(item), dims)
+    } else {
+        item
+    }
+}
+
 fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
     Diagnostic::new(
         "SHK-T001",
@@ -1587,23 +1598,45 @@ impl Checker<'_> {
                         ty = match step {
                             Place::Index(i) => {
                                 diverges |= self.expect(i, &Ty::Int)? == Ty::Never;
-                                let Ty::Array(elem) = ty else {
-                                    return Err(invalid(name.span, "[]", &ty));
-                                };
-                                *elem
+                                match ty {
+                                    Ty::Array(elem) => *elem,
+                                    Ty::Sized(elem, dims) => sized_item(*elem, dims),
+                                    _ => return Err(invalid(name.span, "[]", &ty)),
+                                }
                             }
                             Place::Field(field) => self.assigned_field(&ty, field)?,
                         };
                     }
-                    let actual = self.expect(value, &ty)?;
                     let resolved = self.inf.resolve(&ty);
-                    if op != "=" && !resolved.numeric() {
-                        match exact_operator(&op[..1], &resolved, name.span) {
-                            Some(result) => _ = result?,
-                            None => return Err(invalid(name.span, op, &ty)),
+                    // `xs += ys` and `xs *= k` combine element by element
+                    // and must keep the target's type (ADR 0107).
+                    if op != "=" && elementwise::container(&resolved) {
+                        // Code generators read the target's type here.
+                        self.types.push((name.span, resolved.clone()));
+                        let operator = &op[..op.len() - 1];
+                        if !matches!(operator, "+" | "-" | "*" | "/") {
+                            return Err(invalid(name.span, op, &ty));
                         }
+                        let rhs = self.shaped_operand(value, &resolved)?;
+                        if rhs != Ty::Never {
+                            let result = self.lift(operator, &resolved, &rhs, value.span)?;
+                            self.inf.unify(&resolved, &result, value.span)?;
+                        }
+                        if diverges || rhs == Ty::Never {
+                            Ty::Never
+                        } else {
+                            rhs
+                        }
+                    } else {
+                        let actual = self.expect(value, &ty)?;
+                        if op != "=" && !resolved.numeric() {
+                            match exact_operator(&op[..1], &resolved, name.span) {
+                                Some(result) => _ = result?,
+                                None => return Err(invalid(name.span, op, &ty)),
+                            }
+                        }
+                        if diverges { Ty::Never } else { actual }
                     }
-                    if diverges { Ty::Never } else { actual }
                 }
                 Statement::Assert(e) => {
                     // An assert that calls a ghost fn is a specification
@@ -2856,6 +2889,9 @@ impl Checker<'_> {
                 Ty::String
             });
         }
+        if let Ty::Sized(item, dims) = self.inf.resolve(&ty) {
+            return self.sized_method(&ty, &item, &dims, name, args);
+        }
         if name.text == "matmul"
             && let Some((dtype, shape)) = ty.shape()
         {
@@ -3304,8 +3340,27 @@ impl Checker<'_> {
             self.expect(right, &Ty::Bool)?;
             return Ok(lhs);
         }
-        let a = self.expr(left)?;
-        let b = self.expr(right)?;
+        // An array literal operand takes the shape of a vector or matrix on
+        // the other side (`v + [1.0, 0.0]`, ADR 0107).
+        let literal = |e: &Expr| matches!(e.kind, ExprKind::Array(_));
+        let (a, b) = if literal(left) && !literal(right) {
+            let b = self.expr(right)?;
+            (self.shaped_operand(left, &b)?, b)
+        } else {
+            let a = self.expr(left)?;
+            let b = self.shaped_operand(right, &a)?;
+            (a, b)
+        };
+        // Arrays, vectors and matrices combine element by element (ADR 0107).
+        if elementwise::lifted(op) {
+            let (ra, rb) = (self.inf.resolve(&a), self.inf.resolve(&b));
+            if elementwise::container(&ra) || elementwise::container(&rb) {
+                if ra == Ty::Never || rb == Ty::Never {
+                    return Ok(Ty::Never);
+                }
+                return self.lift(op, &ra, &rb, right.span);
+            }
+        }
         if let Ty::Numeric(Numeric::Quantity(x)) = &a {
             if op == "**" {
                 return quantity_power(*x, right);
@@ -3498,6 +3553,9 @@ impl Checker<'_> {
             Method(base, name, args) => self
                 .method(base, name, args, hint.as_ref())
                 .map_err(|d| self.module_hint(d, expr))?,
+            Array(items) if let Some(Ty::Sized(item, dims)) = &hint => {
+                self.sized_literal(items, item, dims, span)?
+            }
             Array(items) => {
                 // Each element of `[Circle {..}, Rect {..}]` enters the
                 // expected element type on its own (ADR 0080).
@@ -3526,6 +3584,9 @@ impl Checker<'_> {
                             *t
                         }
                     }
+                    // A matrix row is a vector (ADR 0107).
+                    Ty::Sized(..) if idx == Ty::Never => Ty::Never,
+                    Ty::Sized(t, dims) => sized_item(*t, dims),
                     Ty::Never => Ty::Never,
                     Ty::Iterator(_) => {
                         return Err(Diagnostic::new(
@@ -3695,12 +3756,22 @@ impl Checker<'_> {
             }
             Unary(op, v) => {
                 let t = self.expr(v)?;
-                if op == "-" && matches!(t, Ty::Var(_)) {
-                    self.numeric_operands.push((span, t.clone()));
-                } else if !(t == Ty::Never || op == "-" && t.negatable()) {
-                    return Err(invalid(span, op, &t));
+                let resolved = self.inf.resolve(&t);
+                if op == "-" && elementwise::container(&resolved) {
+                    // Negation maps over the elements (ADR 0107).
+                    let item = elementwise::leaf(&resolved);
+                    if !elementwise::scalar(item) || !item.negatable() {
+                        return Err(invalid(span, op, &t));
+                    }
+                    resolved
+                } else {
+                    if op == "-" && matches!(t, Ty::Var(_)) {
+                        self.numeric_operands.push((span, t.clone()));
+                    } else if !(t == Ty::Never || op == "-" && t.negatable()) {
+                        return Err(invalid(span, op, &t));
+                    }
+                    t
                 }
-                t
             }
             Binary(op, l, r) => self.binary(op, l, r)?,
             Block(stmts, tail) => {
@@ -3784,7 +3855,12 @@ impl Checker<'_> {
                     ));
                 }
                 let source = self.expr(items)?;
+                let row;
                 let element = match &source {
+                    Ty::Sized(t, dims) => {
+                        row = sized_item(*t.clone(), dims.clone());
+                        &row
+                    }
                     Ty::Array(t)
                     | Ty::Iterator(t)
                     | Ty::Deque(t)

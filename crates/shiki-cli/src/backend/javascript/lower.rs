@@ -155,6 +155,29 @@ struct Lower<'a> {
 }
 
 // Negative widths are signed, positive widths unsigned.
+/// The innermost element of an array, vector or matrix: elementwise
+/// operators apply the scalar rules of this type (ADR 0107).
+fn leaf(ty: Option<&Ty>) -> Option<&Ty> {
+    match ty {
+        Some(Ty::Array(t) | Ty::Sized(t, _)) => leaf(Some(t)),
+        _ => ty,
+    }
+}
+
+/// The unit and narrow float type of the elements of an elementwise result
+/// as trailing runtime arguments: `, unit, dtype`, or nothing for scalars.
+fn element_extras(ty: Option<&Ty>) -> String {
+    let unit = match leaf(ty) {
+        Some(Ty::Numeric(Numeric::Quantity(dim))) => quote(&dim.to_string()),
+        _ => "undefined".into(),
+    };
+    match leaf(ty) {
+        Some(Ty::Narrow(dt)) => format!(", {unit}, '{dt:?}'"),
+        _ if unit != "undefined" => format!(", {unit}"),
+        _ => String::new(),
+    }
+}
+
 pub(super) fn width(ty: Option<&Ty>) -> i32 {
     match ty {
         Some(Ty::Int) => -64,
@@ -362,13 +385,28 @@ impl Lower<'_> {
                 };
                 let mut rhs = self.expr(e)?;
                 if op != "=" {
-                    let bits = width(self.checked.type_at(e.span));
+                    let target = self.checked.type_at(n.span);
+                    let container = matches!(target, Some(Ty::Array(_) | Ty::Sized(..)));
+                    let ty = if container {
+                        target
+                    } else {
+                        self.checked.type_at(e.span)
+                    };
+                    let bits = width(leaf(ty));
                     let code = format!(
-                        "binary({old}, {}, {rhs}, {bits}, {})",
+                        "binary({old}, {}, {rhs}, {bits}, {}{})",
                         quote(&op[..1]),
-                        site(n.span)
+                        site(n.span),
+                        element_extras(ty)
                     );
-                    rhs = self.temp(n.span, self.round(e.span, code));
+                    rhs = self.temp(
+                        n.span,
+                        if container {
+                            code
+                        } else {
+                            self.round(e.span, code)
+                        },
+                    );
                 }
                 if let (Some(i), Some(expr)) = (idx, index) {
                     rhs = format!("replace({id}, {i}, {rhs}, {})", site(expr.span));
@@ -402,13 +440,28 @@ impl Lower<'_> {
                     (op != "=").then(|| self.temp(n.span, format!("readPlace({id}, {place})")));
                 let mut rhs = self.expr(e)?;
                 if let Some(old) = old {
-                    let bits = width(self.checked.type_at(e.span));
+                    let target = self.checked.type_at(n.span);
+                    let container = matches!(target, Some(Ty::Array(_) | Ty::Sized(..)));
+                    let ty = if container {
+                        target
+                    } else {
+                        self.checked.type_at(e.span)
+                    };
+                    let bits = width(leaf(ty));
                     let code = format!(
-                        "binary({old}, {}, {rhs}, {bits}, {})",
+                        "binary({old}, {}, {rhs}, {bits}, {}{})",
                         quote(&op[..1]),
-                        site(n.span)
+                        site(n.span),
+                        element_extras(ty)
                     );
-                    rhs = self.temp(n.span, self.round(e.span, code));
+                    rhs = self.temp(
+                        n.span,
+                        if container {
+                            code
+                        } else {
+                            self.round(e.span, code)
+                        },
+                    );
                 }
                 self.module.line(
                     n.span,
@@ -565,6 +618,31 @@ impl Lower<'_> {
                     "({{{fields}}})[{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name]($ctx, {v}, {args})"
                 ));
             }
+        }
+        // Vectors and matrices are arrays and arrays of rows (ADR 0107).
+        if let Some(Ty::Sized(..)) = ty {
+            let bits = width(leaf(ty));
+            return Ok(match op {
+                "len" | "get" | "iter" => format!(
+                    "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                    quote(op),
+                    site(span)
+                ),
+                _ => {
+                    // The unit of a result element; `norm` keeps the element unit.
+                    let extras = element_extras(self.checked.type_at(span));
+                    let extras = if extras.is_empty() {
+                        ", undefined".into()
+                    } else {
+                        extras
+                    };
+                    format!(
+                        "sizedMethod({v}, {}, [{args}], {bits}, {}{extras})",
+                        quote(op),
+                        site(span)
+                    )
+                }
+            });
         }
         if let Some(Ty::Named(_, _)) = ty {
             // A checked call without a nominal method invokes a function field.
@@ -879,7 +957,7 @@ impl Lower<'_> {
             Unary(op, v) if op == "-" => format!(
                 "negate({}, {}, {pos})",
                 self.expr(v)?,
-                width(self.checked.type_at(s))
+                width(leaf(self.checked.type_at(s)))
             ),
             // BigInt `~` is two's complement; wrap restores an unsigned range.
             Unary(op, v) if op == "~" => format!(
@@ -903,13 +981,16 @@ impl Lower<'_> {
             Binary(op, l, r) => {
                 let left = self.expr(l)?;
                 let right = self.expr(r)?;
-                let bits = width(self.checked.type_at(l.span));
-                let unit =
-                    if let Some(Ty::Numeric(Numeric::Quantity(unit))) = self.checked.type_at(s) {
-                        format!(", {}", quote(&unit.to_string()))
-                    } else {
-                        String::new()
-                    };
+                let (lt, rt) = (self.checked.type_at(l.span), self.checked.type_at(r.span));
+                let lifted = |t: Option<&Ty>| matches!(t, Some(Ty::Array(_) | Ty::Sized(..)));
+                let bits = width(leaf(if lifted(lt) { lt } else { rt }));
+                let unit = if lifted(lt) || lifted(rt) {
+                    element_extras(self.checked.type_at(s))
+                } else if let Some(Ty::Numeric(Numeric::Quantity(unit))) = self.checked.type_at(s) {
+                    format!(", {}", quote(&unit.to_string()))
+                } else {
+                    String::new()
+                };
                 self.round(
                     s,
                     format!(

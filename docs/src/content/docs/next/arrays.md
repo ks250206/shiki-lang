@@ -103,6 +103,48 @@ fn main() effects { Console } {
 
 境界条件を関数にまとめて `let at = fn(i: Int, j: Int) { ... }` と書く方法も速く動きます。インタプリタは数値のループから呼ぶクロージャーを展開し、ネイティブコードも値を箱詰めしない経路（[ビルド](../../guide/build/)）に入ります。偏微分方程式の時間発展は [std.pde](../../guide/pde/) の関数も使えます。
 
+## 要素ごとの演算子と Vector・Matrix
+
+`+ - * /` と単項の `-` は配列の要素ごとに計算します。片方がスカラーなら、すべての要素に同じ値を使います。`< <= > >=` は `Bool` の配列を返します。`==` と `!=` は今までどおり配列全体を比べ、`Bool` を 1 つ返します。
+
+`Vector[T, N]` は長さ `N` の配列、`Matrix[T, M, N]` は `M` 行 `N` 列の行列で、長さを型で検査します。行列積は `matmul`、行列とベクトルの積は `mul_vec` で書きます。単位付きの量の配列は、要素ごとに次元を組み合わせます。
+
+```shiki
+fn main() effects { Console } {
+  let a = [1.0, 2.0, 3.0]
+  let b = [0.5, 0.25, 4.0]
+  println(a + b)
+  println(2.0 * a - 1.0)
+  println(a < b)
+  println(a == [1.0, 2.0, 3.0])
+  let mut acc = a
+  acc *= 10.0
+  println(acc)
+  let v: Vector[F64, 3] = [1.0, 2.0, 2.0]
+  println((v.dot(v), v.norm()))
+  let m: Matrix[F64, 2, 3] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  println(m.mul_vec(v))
+  println(m.matmul(m.transpose()))
+  let d = [Quantity[F64, Meter](1.0), Quantity[F64, Meter](3.0)]
+  let t = [Quantity[F64, Second](2.0), Quantity[F64, Second](4.0)]
+  println(d / t)
+}
+```
+
+```text title="実行結果"
+[1.5, 2.25, 7]
+[1, 3, 5]
+[false, false, true]
+true
+[10, 20, 30]
+(9, 3)
+[11, 26]
+[[14, 32], [32, 77]]
+[0.5 MeterPerSecond, 0.75 MeterPerSecond]
+```
+
+`Vector` と `Matrix` の形状が合わない式は型エラー `SHK-T009` です。`Array` どうしの長さの違いは実行時エラー `SHK-R007` です。`Vector` と、リテラル以外の `Array` を混ぜるときは `to_array()` で変換します。演算子はクロージャーを使わずに一括で計算するので、上の一括演算のメソッドと同じくらい速く、全ターゲットで同じビット列になります（[ADR 0107](https://github.com/ks250206/shiki-lang/blob/main/specification/0107-elementwise-vectors-matrices.md)）。
+
 ## 遅延評価
 
 `iter()` はその時点の配列を基にイテレータを作ります。`map` と `filter` は変換や絞り込みを登録し、`collect` や `fold` で必要な要素だけを順に処理します。

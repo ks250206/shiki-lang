@@ -94,7 +94,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データ・再帰列挙型の構造帰納法と補題・配列の構築と並べ替え・文字列・Map と Set・固定幅整数とビット演算・invariant 付きの構造体を検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、構造帰納法、反例、Unicode の文字列長、Map の長さ、シフトと桁あふれの罠、try_from の不変条件、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
-| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
+| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート、スカラーを広げる要素ごとの演算子、固定長の Vector[T, N] と Matrix[T, M, N] | 更新前の値の保持と範囲外の拒否を検査 |
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価の zip・chain・flat_map・rev・step_by、短絡検索、数値集計、キーによる最小・最大、fold・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |

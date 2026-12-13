@@ -135,6 +135,7 @@ impl Globals<'_> {
             }
             Ty::Option(t)
             | Ty::Array(t)
+            | Ty::Sized(t, _)
             | Ty::Iterator(t)
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)
