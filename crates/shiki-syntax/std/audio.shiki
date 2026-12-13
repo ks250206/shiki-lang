@@ -386,7 +386,10 @@ fn pow2(k: Int) -> F64 {
 // integer significand and a power of two; infinities and NaNs are rejected.
 fn decode_float32(d: Array[Int], start: Int, count: Int) -> Result[Array[F64], String] {
   let mut scales: Array[F64] = []
-  for e in 0..<255 { scales = scales.push(pow2(if e == 0 { -149 } else { e - 150 })) }
+  for e in 0..<255 {
+    let exp = if e == 0 { -149 } else { e - 150 }
+    scales = scales.push(pow2(exp))
+  }
   let mut special = false
   let mut out: Array[F64] = []
   let mut p = start

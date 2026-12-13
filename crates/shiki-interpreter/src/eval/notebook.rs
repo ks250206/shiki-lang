@@ -260,9 +260,12 @@ impl Notebook {
                     cells: Some(&values),
                     depth: 0,
                     expr_depth: 0,
+                    #[cfg(not(target_family = "wasm"))]
+                    visit_ticks: 0,
                     console: vec![],
                     handlers: vec![],
                     measures: vec![],
+                    numeric_cache: std::collections::HashMap::new(),
                     out: &mut out,
                     #[cfg(not(target_family = "wasm"))]
                     control: crate::host::Control {

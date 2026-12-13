@@ -340,12 +340,14 @@ impl Vm<'_> {
                 policy,
                 depth,
                 expr_depth: 0,
+                visit_ticks: 0,
                 console: vec![],
                 handlers: handlers.clone(),
                 measures: measures.clone(),
                 control: control.clone(),
                 cells: None,
                 out: &mut out,
+                numeric_cache: std::collections::HashMap::new(),
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.start(t)))
                 .unwrap_or_else(|_| Err(error()));

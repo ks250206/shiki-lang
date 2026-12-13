@@ -11,12 +11,13 @@ use shiki_syntax::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Type {
     Scalar(Kind),
     Array(Kind),
+    EmptyArray,
 }
-use Type::{Array, Scalar};
+use Type::{Array, EmptyArray, Scalar};
 
 #[derive(Clone, Copy)]
 struct Reg {
@@ -100,127 +101,141 @@ fn overflow(span: Span) -> Diagnostic {
 
 impl Frame {
     fn execute(&mut self) -> Fallible<()> {
-        use Op::*;
-        let Self {
-            words: w,
-            arrays: a,
-            code,
-        } = self;
-        let mut pc = 0;
-        #[cfg(target_family = "wasm")]
-        let mut ticks: u8 = 0;
-        while pc < code.len() {
-            let op = code[pc];
-            pc += 1;
-            match op {
-                Copy(d, s) => w[d] = w[s],
-                Alias(d, s) => a[d] = a[s].clone(),
-                Release(d) => a[d] = None,
-                Len(d, s) => w[d] = a[s].as_ref().unwrap().data.len() as u64,
-                Load(d, s, i, span) => {
-                    let xs = &a[s].as_ref().unwrap().data;
-                    w[d] = xs[offset(w[i] as i64, xs.len(), span)?];
-                }
-                Store(d, i, s) => Packed::write(a[d].as_mut().unwrap(), w[i] as usize, w[s]),
-                Push(d, s) => {
-                    let packed = Arc::make_mut(a[d].as_mut().unwrap());
-                    packed.push_word(w[s]);
-                }
-                IncI64(d) => w[d] = w[d].wrapping_add(1),
-                AddI64(d, x, y, span) => {
-                    w[d] = (w[x] as i64)
-                        .checked_add(w[y] as i64)
-                        .ok_or_else(|| overflow(span))? as u64;
-                }
-                SubI64(d, x, y, span) => {
-                    w[d] = (w[x] as i64)
-                        .checked_sub(w[y] as i64)
-                        .ok_or_else(|| overflow(span))? as u64;
-                }
-                MulI64(d, x, y, span) => {
-                    w[d] = (w[x] as i64)
-                        .checked_mul(w[y] as i64)
-                        .ok_or_else(|| overflow(span))? as u64;
-                }
-                DivI64(d, x, y, span) => {
-                    if w[y] == 0 {
-                        return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
-                    }
-                    w[d] = (w[x] as i64)
-                        .checked_div(w[y] as i64)
-                        .ok_or_else(|| overflow(span))? as u64;
-                }
-                RemI64(d, x, y, span) => {
-                    if w[y] == 0 {
-                        return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
-                    }
-                    w[d] = (w[x] as i64)
-                        .checked_rem(w[y] as i64)
-                        .ok_or_else(|| overflow(span))? as u64;
-                }
-                AbsI64(d, x, span) => {
-                    w[d] = (w[x] as i64).checked_abs().ok_or_else(|| overflow(span))? as u64;
-                }
-                BitAnd(d, x, y) => w[d] = w[x] & w[y],
-                BitOr(d, x, y) => w[d] = w[x] | w[y],
-                BitXor(d, x, y) => w[d] = w[x] ^ w[y],
-                LtI64(d, x, y) => w[d] = u64::from((w[x] as i64) < (w[y] as i64)),
-                LeI64(d, x, y) => w[d] = u64::from((w[x] as i64) <= (w[y] as i64)),
-                GtI64(d, x, y) => w[d] = u64::from((w[x] as i64) > (w[y] as i64)),
-                GeI64(d, x, y) => w[d] = u64::from((w[x] as i64) >= (w[y] as i64)),
-                EqU64(d, x, y) => w[d] = u64::from(w[x] == w[y]),
-                NeU64(d, x, y) => w[d] = u64::from(w[x] != w[y]),
-                NotBool(d, x) => w[d] = w[x] ^ 1,
-                IntToF64(d, x) => w[d] = (w[x] as i64 as f64).to_bits(),
-                AddF64(d, x, y) => w[d] = (f(w[x]) + f(w[y])).to_bits(),
-                SubF64(d, x, y) => w[d] = (f(w[x]) - f(w[y])).to_bits(),
-                MulF64(d, x, y) => w[d] = (f(w[x]) * f(w[y])).to_bits(),
-                DivF64(d, x, y) => w[d] = (f(w[x]) / f(w[y])).to_bits(),
-                RemF64(d, x, y) => w[d] = (f(w[x]) % f(w[y])).to_bits(),
-                MinF64(d, x, y) => {
-                    let (a, b) = (f(w[x]), f(w[y]));
-                    w[d] = (if a.is_nan() || b < a { b } else { a }).to_bits();
-                }
-                MaxF64(d, x, y) => {
-                    let (a, b) = (f(w[x]), f(w[y]));
-                    w[d] = (if a.is_nan() || b > a { b } else { a }).to_bits();
-                }
-                LtF64(d, x, y) => w[d] = u64::from(f(w[x]) < f(w[y])),
-                LeF64(d, x, y) => w[d] = u64::from(f(w[x]) <= f(w[y])),
-                GtF64(d, x, y) => w[d] = u64::from(f(w[x]) > f(w[y])),
-                GeF64(d, x, y) => w[d] = u64::from(f(w[x]) >= f(w[y])),
-                EqF64(d, x, y) => w[d] = u64::from(f(w[x]) == f(w[y])),
-                NeF64(d, x, y) => w[d] = u64::from(f(w[x]) != f(w[y])),
-                NegF64(d, x) => w[d] = (-f(w[x])).to_bits(),
-                AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
-                SqrtF64(d, x) => w[d] = f(w[x]).sqrt().to_bits(),
-                SinF64(d, x) => w[d] = f(w[x]).sin().to_bits(),
-                CosF64(d, x) => w[d] = f(w[x]).cos().to_bits(),
-                ExpF64(d, x) => w[d] = f(w[x]).exp().to_bits(),
-                LnF64(d, x) => w[d] = f(w[x]).ln().to_bits(),
-                TanhF64(d, x) => w[d] = f(w[x]).tanh().to_bits(),
-                FloorF64(d, x) => w[d] = f(w[x]).floor().to_bits(),
-                CeilF64(d, x) => w[d] = f(w[x]).ceil().to_bits(),
-                RoundF64(d, x) => w[d] = f(w[x]).round().to_bits(),
-                TruncF64(d, x) => w[d] = f(w[x]).trunc().to_bits(),
-                IsFiniteF64(d, x) => w[d] = u64::from(f(w[x]).is_finite()),
-                Branch(i, b, target) if (w[i] != 0) == b => pc = target,
-                Branch(..) => {}
-                Jump(target, _span) => {
-                    #[cfg(target_family = "wasm")]
-                    if target < pc {
-                        ticks = ticks.wrapping_add(1);
-                        if ticks == 0 {
-                            crate::portable::check(_span)?;
-                        }
-                    }
-                    pc = target;
-                }
-            }
-        }
-        Ok(())
+        execute_ops(&self.code, &mut self.words, &mut self.arrays)
     }
 }
+
+fn execute_ops(code: &[Op], w: &mut [u64], a: &mut [Option<Arc<Packed>>]) -> Fallible<()> {
+    use Op::*;
+    let mut pc = 0;
+    #[cfg(target_family = "wasm")]
+    let mut ticks: u8 = 0;
+    while pc < code.len() {
+        let op = code[pc];
+        pc += 1;
+        match op {
+            Copy(d, s) => w[d] = w[s],
+            Alias(d, s) => a[d] = a[s].clone(),
+            Release(d) => a[d] = None,
+            Len(d, s) => w[d] = a[s].as_ref().map_or(0, |p| p.data.len()) as u64,
+            Load(d, s, i, span) => {
+                let xs = &a[s].as_ref().unwrap().data;
+                w[d] = xs[offset(w[i] as i64, xs.len(), span)?];
+            }
+            Store(d, i, s) => Packed::write(a[d].as_mut().unwrap(), w[i] as usize, w[s]),
+            Push(d, s) => {
+                let packed = Arc::make_mut(a[d].as_mut().unwrap());
+                packed.push_word(w[s]);
+            }
+            IncI64(d) => w[d] = w[d].wrapping_add(1),
+            AddI64(d, x, y, span) => {
+                w[d] = (w[x] as i64)
+                    .checked_add(w[y] as i64)
+                    .ok_or_else(|| overflow(span))? as u64;
+            }
+            SubI64(d, x, y, span) => {
+                w[d] = (w[x] as i64)
+                    .checked_sub(w[y] as i64)
+                    .ok_or_else(|| overflow(span))? as u64;
+            }
+            MulI64(d, x, y, span) => {
+                w[d] = (w[x] as i64)
+                    .checked_mul(w[y] as i64)
+                    .ok_or_else(|| overflow(span))? as u64;
+            }
+            DivI64(d, x, y, span) => {
+                if w[y] == 0 {
+                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                }
+                w[d] = (w[x] as i64)
+                    .checked_div(w[y] as i64)
+                    .ok_or_else(|| overflow(span))? as u64;
+            }
+            RemI64(d, x, y, span) => {
+                if w[y] == 0 {
+                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                }
+                w[d] = (w[x] as i64)
+                    .checked_rem(w[y] as i64)
+                    .ok_or_else(|| overflow(span))? as u64;
+            }
+            AbsI64(d, x, span) => {
+                w[d] = (w[x] as i64).checked_abs().ok_or_else(|| overflow(span))? as u64;
+            }
+            BitAnd(d, x, y) => w[d] = w[x] & w[y],
+            BitOr(d, x, y) => w[d] = w[x] | w[y],
+            BitXor(d, x, y) => w[d] = w[x] ^ w[y],
+            LtI64(d, x, y) => w[d] = u64::from((w[x] as i64) < (w[y] as i64)),
+            LeI64(d, x, y) => w[d] = u64::from((w[x] as i64) <= (w[y] as i64)),
+            GtI64(d, x, y) => w[d] = u64::from((w[x] as i64) > (w[y] as i64)),
+            GeI64(d, x, y) => w[d] = u64::from((w[x] as i64) >= (w[y] as i64)),
+            EqU64(d, x, y) => w[d] = u64::from(w[x] == w[y]),
+            NeU64(d, x, y) => w[d] = u64::from(w[x] != w[y]),
+            NotBool(d, x) => w[d] = w[x] ^ 1,
+            IntToF64(d, x) => w[d] = (w[x] as i64 as f64).to_bits(),
+            AddF64(d, x, y) => w[d] = (f(w[x]) + f(w[y])).to_bits(),
+            SubF64(d, x, y) => w[d] = (f(w[x]) - f(w[y])).to_bits(),
+            MulF64(d, x, y) => w[d] = (f(w[x]) * f(w[y])).to_bits(),
+            DivF64(d, x, y) => w[d] = (f(w[x]) / f(w[y])).to_bits(),
+            RemF64(d, x, y) => w[d] = (f(w[x]) % f(w[y])).to_bits(),
+            MinF64(d, x, y) => {
+                let (a, b) = (f(w[x]), f(w[y]));
+                w[d] = (if a.is_nan() || b < a { b } else { a }).to_bits();
+            }
+            MaxF64(d, x, y) => {
+                let (a, b) = (f(w[x]), f(w[y]));
+                w[d] = (if a.is_nan() || b > a { b } else { a }).to_bits();
+            }
+            LtF64(d, x, y) => w[d] = u64::from(f(w[x]) < f(w[y])),
+            LeF64(d, x, y) => w[d] = u64::from(f(w[x]) <= f(w[y])),
+            GtF64(d, x, y) => w[d] = u64::from(f(w[x]) > f(w[y])),
+            GeF64(d, x, y) => w[d] = u64::from(f(w[x]) >= f(w[y])),
+            EqF64(d, x, y) => w[d] = u64::from(f(w[x]) == f(w[y])),
+            NeF64(d, x, y) => w[d] = u64::from(f(w[x]) != f(w[y])),
+            NegF64(d, x) => w[d] = (-f(w[x])).to_bits(),
+            AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
+            SqrtF64(d, x) => w[d] = f(w[x]).sqrt().to_bits(),
+            SinF64(d, x) => w[d] = f(w[x]).sin().to_bits(),
+            CosF64(d, x) => w[d] = f(w[x]).cos().to_bits(),
+            ExpF64(d, x) => w[d] = f(w[x]).exp().to_bits(),
+            LnF64(d, x) => w[d] = f(w[x]).ln().to_bits(),
+            TanhF64(d, x) => w[d] = f(w[x]).tanh().to_bits(),
+            FloorF64(d, x) => w[d] = f(w[x]).floor().to_bits(),
+            CeilF64(d, x) => w[d] = f(w[x]).ceil().to_bits(),
+            RoundF64(d, x) => w[d] = f(w[x]).round().to_bits(),
+            TruncF64(d, x) => w[d] = f(w[x]).trunc().to_bits(),
+            IsFiniteF64(d, x) => w[d] = u64::from(f(w[x]).is_finite()),
+            Branch(i, b, target) if (w[i] != 0) == b => pc = target,
+            Branch(..) => {}
+            Jump(target, _span) => {
+                #[cfg(target_family = "wasm")]
+                if target < pc {
+                    ticks = ticks.wrapping_add(1);
+                    if ticks == 0 {
+                        crate::portable::check(_span)?;
+                    }
+                }
+                pc = target;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(super) struct Template {
+    code: Vec<Op>,
+    init_words: Vec<u64>,
+    num_arrays: usize,
+    captures: Vec<(String, Reg)>,
+}
+
+pub(super) enum CacheEntry {
+    Reject,
+    Compiled(Template),
+}
+
+pub(super) type Cache = HashMap<(usize, Span), CacheEntry>;
 
 #[derive(Clone, Copy)]
 struct Capture<'a> {
@@ -243,13 +258,102 @@ struct Compiler<'a, 'e> {
     captures: Vec<Capture<'a>>,
     loops: Vec<LoopCtx>,
     frame: Frame,
+    dynamic_reject: bool,
+}
+
+fn execute_template(tmpl: &Template, env: &mut Env) -> Option<Fallible<()>> {
+    // Resolve every capture in `env` and verify its runtime type matches the template.
+    let mut resolved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
+    let mut words = tmpl.init_words.clone();
+    for (name, reg) in &tmpl.captures {
+        let (scope, value) = env
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| s.get(name.as_str()).map(|v| (i, v)))?;
+        match reg.ty {
+            Array(k) => {
+                if matches!(env[scope], super::ScopeFrame::Shared(_)) {
+                    return None;
+                }
+                match value {
+                    Value::Array(Buffer::Packed(xs), 1) if xs.kind == k => {}
+                    Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => {}
+                    _ => return None,
+                }
+            }
+            EmptyArray => {
+                if matches!(env[scope], super::ScopeFrame::Shared(_)) {
+                    return None;
+                }
+                match value {
+                    Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => {}
+                    _ => return None,
+                }
+            }
+            Scalar(k) => {
+                let (actual_k, w) = Kind::scalar(value)?;
+                if actual_k != k {
+                    return None;
+                }
+                words[reg.id] = w;
+            }
+        }
+        resolved.push((scope, name.as_str(), *reg));
+    }
+
+    let mut arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
+    for &(scope, name, reg) in &resolved {
+        if let Array(k) = reg.ty {
+            let value = env[scope].get_mut(name).unwrap();
+            let taken = std::mem::replace(value, UNIT);
+            let packed = match taken {
+                Value::Array(Buffer::Packed(xs), 1) => xs,
+                Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => Arc::new(Packed::empty(k)),
+                _ => unreachable!(),
+            };
+            arrays[reg.id] = Some(packed);
+        }
+    }
+
+    let result = execute_ops(&tmpl.code, &mut words, &mut arrays);
+
+    for (scope, name, reg) in resolved {
+        if let Some(slot) = env[scope].get_mut(name) {
+            match reg.ty {
+                Array(_) => {
+                    let packed = arrays[reg.id].take().unwrap();
+                    *slot = if packed.data.is_empty() {
+                        Value::Array(Buffer::Values(Arc::new(Vec::new())), 1)
+                    } else {
+                        Value::Array(Buffer::Packed(packed), 1)
+                    };
+                }
+                EmptyArray => {}
+                Scalar(k) => *slot = k.value(words[reg.id]),
+            }
+        }
+    }
+    Some(result)
 }
 
 pub(super) fn run(
     expr: &Expr,
     env: &mut Env,
     literals: &HashMap<Span, Width>,
+    cache: &mut Cache,
 ) -> Option<Fallible<()>> {
+    let key = (expr as *const Expr as usize, expr.span);
+    if let Some(entry) = cache.get(&key) {
+        match entry {
+            CacheEntry::Reject => return None,
+            CacheEntry::Compiled(tmpl) => {
+                if let Some(res) = execute_template(tmpl, env) {
+                    return Some(res);
+                }
+            }
+        }
+    }
     let mut compiler = Compiler {
         env,
         literals,
@@ -257,31 +361,57 @@ pub(super) fn run(
         captures: vec![],
         loops: vec![],
         frame: Frame::default(),
+        dynamic_reject: false,
     };
-    compiler.statement_expr(expr)?;
+    if compiler.statement_expr(expr).is_none() {
+        if !compiler.dynamic_reject {
+            cache.insert(key, CacheEntry::Reject);
+        }
+        return None;
+    }
     let Compiler {
         captures,
         mut frame,
         ..
     } = compiler;
+    let tmpl = Template {
+        code: frame.code.clone(),
+        init_words: frame.words.clone(),
+        num_arrays: frame.arrays.len(),
+        captures: captures
+            .iter()
+            .map(|c| (c.name.to_owned(), c.reg))
+            .collect(),
+    };
+    cache.insert(key, CacheEntry::Compiled(tmpl));
     // Move (don't clone) captures into registers: a uniquely held array must
     // stay unique. Restore every binding on errors too, for outer defers.
     for c in &captures {
-        if let Array(_) = c.reg.ty {
+        if let Array(k) = c.reg.ty {
             let value = env[c.scope].get_mut(c.name).unwrap();
-            let Value::Array(Buffer::Packed(xs), _) = std::mem::replace(value, UNIT) else {
-                unreachable!()
+            let packed = match std::mem::replace(value, UNIT) {
+                Value::Array(Buffer::Packed(xs), 1) => xs,
+                Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => Arc::new(Packed::empty(k)),
+                _ => unreachable!(),
             };
-            frame.arrays[c.reg.id] = Some(xs);
+            frame.arrays[c.reg.id] = Some(packed);
         }
     }
     let result = frame.execute();
     for c in captures {
         if let Some(slot) = env[c.scope].get_mut(c.name) {
-            *slot = match c.reg.ty {
-                Array(_) => Value::Array(Buffer::Packed(frame.arrays[c.reg.id].take().unwrap()), 1),
-                Scalar(k) => k.value(frame.words[c.reg.id]),
-            };
+            match c.reg.ty {
+                Array(_) => {
+                    let packed = frame.arrays[c.reg.id].take().unwrap();
+                    *slot = if packed.data.is_empty() {
+                        Value::Array(Buffer::Values(Arc::new(Vec::new())), 1)
+                    } else {
+                        Value::Array(Buffer::Packed(packed), 1)
+                    };
+                }
+                EmptyArray => {}
+                Scalar(k) => *slot = k.value(frame.words[c.reg.id]),
+            }
         }
     }
     Some(result)
@@ -309,7 +439,7 @@ impl<'a> Compiler<'a, '_> {
     }
     fn reg(&mut self, ty: Type) -> Reg {
         let id = match ty {
-            Array(_) => {
+            Array(_) | EmptyArray => {
                 self.frame.arrays.push(None);
                 self.frame.arrays.len() - 1
             }
@@ -343,12 +473,23 @@ impl<'a> Compiler<'a, '_> {
             Value::Array(Buffer::Packed(xs), 1) => {
                 // Only capture mutable arrays if their frame is writable (not Shared).
                 if matches!(self.env[scope], super::ScopeFrame::Shared(_)) {
+                    self.dynamic_reject = true;
                     return None;
                 }
                 self.reg(Array(xs.kind))
             }
+            Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => {
+                if matches!(self.env[scope], super::ScopeFrame::Shared(_)) {
+                    self.dynamic_reject = true;
+                    return None;
+                }
+                self.reg(EmptyArray)
+            }
             _ => {
-                let (k, w) = Kind::scalar(value)?;
+                let Some((k, w)) = Kind::scalar(value) else {
+                    self.dynamic_reject = true;
+                    return None;
+                };
                 self.constant(k, w)
             }
         };
@@ -356,12 +497,13 @@ impl<'a> Compiler<'a, '_> {
         Some(reg)
     }
     fn assign(&mut self, d: Reg, s: Reg) -> Option<()> {
-        if d.ty != s.ty {
+        if d.ty != s.ty || d.ty == EmptyArray {
             return None;
         }
         self.emit(match d.ty {
             Scalar(_) => Op::Copy(d.id, s.id),
             Array(_) => Op::Alias(d.id, s.id),
+            EmptyArray => unreachable!(),
         });
         Some(())
     }
@@ -406,10 +548,28 @@ impl<'a> Compiler<'a, '_> {
                     && matches!(&base.kind, ExprKind::Var(v) if v.text == n.text) =>
             {
                 let d = self.lookup(n)?;
-                let Array(k) = d.ty else { return None };
                 let item = self.expr(&args[0])?;
-                if item.ty != Scalar(k) {
+                let Scalar(item_k) = item.ty else {
                     return None;
+                };
+                match d.ty {
+                    Array(k) if k == item_k => {}
+                    EmptyArray => {
+                        let new_ty = Array(item_k);
+                        if let Some(c) = self
+                            .captures
+                            .iter_mut()
+                            .find(|c| c.reg.id == d.id && c.reg.ty == EmptyArray)
+                        {
+                            c.reg.ty = new_ty;
+                        }
+                        for (_, r) in &mut self.locals {
+                            if r.id == d.id && r.ty == EmptyArray {
+                                r.ty = new_ty;
+                            }
+                        }
+                    }
+                    _ => return None,
                 }
                 self.emit(Op::Push(d.id, item.id));
             }
@@ -646,7 +806,7 @@ impl<'a> Compiler<'a, '_> {
             Method(x, n, args) if args.is_empty() => {
                 let x = self.expr(x)?;
                 match (x.ty, n.text.as_str()) {
-                    (Type::Array(_), "len") => {
+                    (Type::Array(_) | Type::EmptyArray, "len") => {
                         let d = self.reg(Scalar(Int));
                         self.emit(Op::Len(d.id, x.id));
                         Some(d)

@@ -363,9 +363,12 @@ impl Checked<'_> {
             policy,
             depth: 0,
             expr_depth: 0,
+            #[cfg(not(target_family = "wasm"))]
+            visit_ticks: 0,
             console: vec![],
             handlers: vec![],
             measures: vec![],
+            numeric_cache: HashMap::new(),
         }
         .invoke(sig.function, vec![])?;
         check_main_result(sig.function, &sig.result, value)
@@ -408,9 +411,12 @@ impl Checked<'_> {
                 policy: &crate::Policy::default(),
                 depth: 0,
                 expr_depth: 0,
+                #[cfg(not(target_family = "wasm"))]
+                visit_ticks: 0,
                 console: vec![],
                 handlers: vec![],
                 measures: vec![],
+                numeric_cache: HashMap::new(),
             }
             .invoke(f, vec![])?;
         }
@@ -443,9 +449,12 @@ struct Vm<'a> {
     out: &'a mut dyn Write,
     depth: usize,
     expr_depth: usize,
+    #[cfg(not(target_family = "wasm"))]
+    visit_ticks: u8,
     measures: Vec<(Span, i64)>,
     console: Vec<Console>,
     handlers: Vec<(String, Value)>,
+    numeric_cache: numeric::Cache,
 }
 
 impl Vm<'_> {
@@ -710,7 +719,9 @@ impl Vm<'_> {
             args.insert(0, base);
             return Ok(self.invoke(sig.function, args)?);
         }
-        if let Some(identity) = self.globals.identities.get(&name.span) {
+        if !self.globals.identities.is_empty()
+            && let Some(identity) = self.globals.identities.get(&name.span)
+        {
             args.push(Value::Lit(identity.clone()));
         }
         self.builtin(base, op, args, span)
@@ -856,8 +867,13 @@ impl Vm<'_> {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn visit(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
-        self.check_cancelled(expr.span)?;
+    fn visit(&mut self, expr: &Expr, env: &Env) -> Result<(), Exit> {
+        if !self.control.deadlines.is_empty() || !self.control.groups.is_empty() {
+            self.visit_ticks = self.visit_ticks.wrapping_add(1);
+            if self.visit_ticks == 0 {
+                self.check_cancelled(expr.span)?;
+            }
+        }
         if let Some(debugger) = &self.control.debugger {
             let mut locals = BTreeMap::new();
             for frame in env {
@@ -952,17 +968,21 @@ impl Vm<'_> {
         if let Some(fun) = local {
             return self.apply(&fun, args, span);
         }
-        if self.globals.operations.contains_key(&n.text) {
+        if !self.globals.operations.is_empty() && self.globals.operations.contains_key(&n.text) {
             return self.perform(&n.text, args, span);
         }
-        if let Some(schema) = self.globals.codecs.get(&n.span) {
+        if !self.globals.codecs.is_empty()
+            && let Some(schema) = self.globals.codecs.get(&n.span)
+        {
             if crate::standard::is_format(&n.text) {
                 return Ok(crate::standard::convert(schema, &n.text, &args[0], span)?);
             }
             let columns = self.globals.csv_columns(&n.text, schema);
             return Ok(schema.run_args(&n.text, &args, columns, span)?);
         }
-        if let Some(result) = crate::standard::call(&n.text, &args, span) {
+        if n.text.contains('.')
+            && let Some(result) = crate::standard::call(&n.text, &args, span)
+        {
             return Ok(result?);
         }
         Ok(match n.text.as_str() {
@@ -1021,7 +1041,8 @@ impl Vm<'_> {
         let fast_numeric = true;
         if matches!(expr.kind, For(..) | While(..))
             && fast_numeric
-            && let Some(result) = numeric::run(expr, env, &self.globals.literals)
+            && let Some(result) =
+                numeric::run(expr, env, &self.globals.literals, &mut self.numeric_cache)
         {
             result?;
             return Ok(UNIT);
@@ -1420,9 +1441,12 @@ impl Session {
             out,
             depth: 0,
             expr_depth: 0,
+            #[cfg(not(target_family = "wasm"))]
+            visit_ticks: 0,
             console: vec![],
             handlers: vec![],
             measures: vec![],
+            numeric_cache: HashMap::new(),
         };
         let new = &stmts[start..];
         let eval = if let (Some(_), Some((Statement::Discard(last), rest))) =
@@ -1505,6 +1529,15 @@ fn cannot_assign(e: &Expr) -> bool {
         | ExprKind::Unary(_, a)
         | ExprKind::Construct(_, a, _)
         | ExprKind::Try(a) => cannot_assign(a),
+        ExprKind::If(c, yes, no) => {
+            cannot_assign(c) && cannot_assign(yes) && no.as_deref().is_none_or(cannot_assign)
+        }
+        ExprKind::Match(v, arms) => {
+            cannot_assign(v)
+                && arms
+                    .iter()
+                    .all(|a| a.guard.as_ref().is_none_or(cannot_assign) && cannot_assign(&a.body))
+        }
         _ => false,
     }
 }

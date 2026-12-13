@@ -558,7 +558,15 @@ impl Keccak {
 // BLAKE3, following the reference implementation's chunk and tree logic.
 
 const B3_IV: [u32; 8] = SHA256_IV;
-const B3_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const B3_SCHEDULE: [[usize; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
 const B3_CHUNK_START: u32 = 1;
 const B3_CHUNK_END: u32 = 2;
 const B3_PARENT: u32 = 4;
@@ -570,6 +578,7 @@ const B3_CHUNK: usize = 1024;
 /// 2^54 chunks of 1 KiB cover the whole 64-bit length space.
 const B3_STACK: usize = 54;
 
+#[inline(always)]
 fn b3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
     s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
     s[d] = (s[d] ^ s[a]).rotate_right(16);
@@ -600,22 +609,15 @@ fn b3_compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flags: 
         len,
         flags,
     ];
-    let mut m = *block;
-    for round in 0..7 {
-        b3_g(&mut s, 0, 4, 8, 12, m[0], m[1]);
-        b3_g(&mut s, 1, 5, 9, 13, m[2], m[3]);
-        b3_g(&mut s, 2, 6, 10, 14, m[4], m[5]);
-        b3_g(&mut s, 3, 7, 11, 15, m[6], m[7]);
-        b3_g(&mut s, 0, 5, 10, 15, m[8], m[9]);
-        b3_g(&mut s, 1, 6, 11, 12, m[10], m[11]);
-        b3_g(&mut s, 2, 7, 8, 13, m[12], m[13]);
-        b3_g(&mut s, 3, 4, 9, 14, m[14], m[15]);
-        if round < 6 {
-            let old = m;
-            for (dst, &src) in m.iter_mut().zip(&B3_PERM) {
-                *dst = old[src];
-            }
-        }
+    for sched in &B3_SCHEDULE {
+        b3_g(&mut s, 0, 4, 8, 12, block[sched[0]], block[sched[1]]);
+        b3_g(&mut s, 1, 5, 9, 13, block[sched[2]], block[sched[3]]);
+        b3_g(&mut s, 2, 6, 10, 14, block[sched[4]], block[sched[5]]);
+        b3_g(&mut s, 3, 7, 11, 15, block[sched[6]], block[sched[7]]);
+        b3_g(&mut s, 0, 5, 10, 15, block[sched[8]], block[sched[9]]);
+        b3_g(&mut s, 1, 6, 11, 12, block[sched[10]], block[sched[11]]);
+        b3_g(&mut s, 2, 7, 8, 13, block[sched[12]], block[sched[13]]);
+        b3_g(&mut s, 3, 4, 9, 14, block[sched[14]], block[sched[15]]);
     }
     for i in 0..8 {
         s[i] ^= s[i + 8];
@@ -1139,23 +1141,88 @@ impl Xxh3 {
     }
 
     fn feed(&mut self, data: &[u8], total_after: u64) {
-        self.buf.extend_from_slice(data);
         if total_after <= XXH3_MIDSIZE as u64 {
+            self.buf.extend_from_slice(data);
             return;
         }
-        let mut offset = 0;
-        while self.buf.len() - offset > XXH3_STRIPE {
-            let stripe = &self.buf[offset..offset + XXH3_STRIPE];
+        let mut last_stripe: Option<[u8; XXH3_STRIPE]> = None;
+        // Flush any buffered bytes first when combined with `data` they exceed one stripe.
+        let mut rest = data;
+        if !self.buf.is_empty() {
+            if self.buf.len() + rest.len() > XXH3_STRIPE {
+                if self.buf.len() <= XXH3_STRIPE {
+                    let take = XXH3_STRIPE - self.buf.len();
+                    self.buf.extend_from_slice(&rest[..take]);
+                    rest = &rest[take..];
+                    xxh3_accumulate(&mut self.acc, &self.buf, &self.secret[self.stripes * 8..]);
+                    self.stripes += 1;
+                    if self.stripes == XXH3_STRIPES_PER_BLOCK {
+                        xxh3_scramble(&mut self.acc, &self.secret[192 - XXH3_STRIPE..]);
+                        self.stripes = 0;
+                    }
+                    let mut saved = [0u8; XXH3_STRIPE];
+                    saved.copy_from_slice(&self.buf);
+                    last_stripe = Some(saved);
+                    self.buf.clear();
+                } else {
+                    // Buffered > 64 bytes from short-input phase; drain full stripes.
+                    let mut offset = 0;
+                    while self.buf.len() - offset + rest.len() > XXH3_STRIPE
+                        && self.buf.len() - offset >= XXH3_STRIPE
+                    {
+                        let stripe = &self.buf[offset..offset + XXH3_STRIPE];
+                        xxh3_accumulate(&mut self.acc, stripe, &self.secret[self.stripes * 8..]);
+                        self.stripes += 1;
+                        if self.stripes == XXH3_STRIPES_PER_BLOCK {
+                            xxh3_scramble(&mut self.acc, &self.secret[192 - XXH3_STRIPE..]);
+                            self.stripes = 0;
+                        }
+                        let mut saved = [0u8; XXH3_STRIPE];
+                        saved.copy_from_slice(stripe);
+                        last_stripe = Some(saved);
+                        offset += XXH3_STRIPE;
+                    }
+                    self.buf.drain(..offset);
+                    if !self.buf.is_empty() && self.buf.len() + rest.len() > XXH3_STRIPE {
+                        let take = XXH3_STRIPE - self.buf.len();
+                        self.buf.extend_from_slice(&rest[..take]);
+                        rest = &rest[take..];
+                        xxh3_accumulate(&mut self.acc, &self.buf, &self.secret[self.stripes * 8..]);
+                        self.stripes += 1;
+                        if self.stripes == XXH3_STRIPES_PER_BLOCK {
+                            xxh3_scramble(&mut self.acc, &self.secret[192 - XXH3_STRIPE..]);
+                            self.stripes = 0;
+                        }
+                        let mut saved = [0u8; XXH3_STRIPE];
+                        saved.copy_from_slice(&self.buf);
+                        last_stripe = Some(saved);
+                        self.buf.clear();
+                    }
+                }
+            } else {
+                self.buf.extend_from_slice(rest);
+                return;
+            }
+        }
+        // Stream full stripes directly from `rest` without copying into `self.buf`.
+        let mut last_ref: Option<&[u8]> = None;
+        while rest.len() > XXH3_STRIPE {
+            let (stripe, tail) = rest.split_at(XXH3_STRIPE);
             xxh3_accumulate(&mut self.acc, stripe, &self.secret[self.stripes * 8..]);
             self.stripes += 1;
             if self.stripes == XXH3_STRIPES_PER_BLOCK {
                 xxh3_scramble(&mut self.acc, &self.secret[192 - XXH3_STRIPE..]);
                 self.stripes = 0;
             }
-            self.prev.copy_from_slice(stripe);
-            offset += XXH3_STRIPE;
+            last_ref = Some(stripe);
+            rest = tail;
         }
-        self.buf.drain(..offset);
+        if let Some(stripe) = last_ref {
+            self.prev.copy_from_slice(stripe);
+        } else if let Some(saved) = last_stripe {
+            self.prev = saved;
+        }
+        self.buf.extend_from_slice(rest);
     }
 
     fn finish(&self, total: u64) -> (u64, u64) {

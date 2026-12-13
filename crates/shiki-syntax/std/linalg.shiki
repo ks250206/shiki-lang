@@ -59,9 +59,8 @@ pub fn zeros(rows: Int, cols: Int) -> Result[Matrix, String] {
 pub fn identity(n: Int) -> Result[Matrix, String] {
   if n <= 0 || n * n > 65536 { return Err("invalid identity size") }
   let mut data: Array[F64] = []
-  for i in 0..<n {
-    for j in 0..<n { data = data.push(if i == j { 1.0 } else { 0.0 }) }
-  }
+  for _ in 0..<(n * n) { data = data.push(0.0) }
+  for i in 0..<n { data[i * n + i] = 1.0 }
   Matrix.try_from(n, n, data)
 }
 
@@ -69,9 +68,8 @@ pub fn diagonal(diag: Array[F64]) -> Result[Matrix, String] {
   let n = diag.len()
   if n == 0 || n * n > 65536 { return Err("invalid diagonal size") }
   let mut data: Array[F64] = []
-  for i in 0..<n {
-    for j in 0..<n { data = data.push(if i == j { diag[i] } else { 0.0 }) }
-  }
+  for _ in 0..<(n * n) { data = data.push(0.0) }
+  for i in 0..<n { data[i * n + i] = diag[i] }
   Matrix.try_from(n, n, data)
 }
 
@@ -223,9 +221,8 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
   // not depend on the unit the entries are measured in.
   let tiny = max_abs(a.data) * n.to_f64() * 1e-15
   let mut l: Array[F64] = []
-  for i in 0..<n {
-    for j in 0..<n { l = l.push(if i == j { 1.0 } else { 0.0 }) }
-  }
+  for _ in 0..<(n * n) { l = l.push(0.0) }
+  for i in 0..<n { l[i * n + i] = 1.0 }
   let mut pivots: Array[Int] = []
   for i in 0..<n { pivots = pivots.push(i) }
   let mut sign = 1.0
@@ -371,23 +368,33 @@ pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
   let ad = a.data
   let mut l: Array[F64] = []
   for _ in 0..<(n * n) { l = l.push(0.0) }
+  let mut err = 0
   for i in 0..<n {
     let row_i = i * n
     for j in 0..=i {
       let row_j = j * n
-      if !nearly_equal(ad[row_i + j], ad[row_j + i]) {
-        return Err("Cholesky requires a symmetric matrix")
+      let aij = ad[row_i + j]
+      let aji = ad[row_j + i]
+      if !((aij - aji).abs() <= 1e-10 * aij.abs().max(aji.abs()).max(1e-290)) {
+        err = 1
+        break
       }
-      let mut sum = ad[row_i + j]
+      let mut sum = aij
       for k in 0..<j { sum -= l[row_i + k] * l[row_j + k] }
       if i == j {
-        if sum <= 0.0 { return Err("matrix is not positive definite") }
+        if sum <= 0.0 {
+          err = 2
+          break
+        }
         l[row_i + j] = sum.sqrt()
       } else {
         l[row_i + j] = sum / l[row_j + j]
       }
     }
+    if err != 0 { break }
   }
+  if err == 1 { return Err("Cholesky requires a symmetric matrix") }
+  if err == 2 { return Err("matrix is not positive definite") }
   Matrix.try_from(n, n, l)
 }
 
@@ -412,14 +419,32 @@ pub fn solve_upper(u: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   let ud = u.data
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
+  let mut err = 0
   let mut i = n - 1
   while i >= 0 {
     let row = i * n
     let mut sum = b[i]
     for j in (i + 1)..<n { sum -= ud[row + j] * x[j] }
-    x[i] = triangular_entry(sum, ud[row + i])?
+    let diag = ud[row + i]
+    if !diag.is_finite() {
+      err = 1
+      break
+    }
+    if diag == 0.0 {
+      err = 2
+      break
+    }
+    let v = sum / diag
+    if !v.is_finite() {
+      err = 3
+      break
+    }
+    x[i] = v
     i -= 1
   }
+  if err == 1 { return Err("matrix entries must be finite") }
+  if err == 2 { return Err("matrix is singular") }
+  if err == 3 { return Err("triangular solve produced a non-finite value") }
   Ok(x)
 }
 
@@ -435,42 +460,73 @@ pub fn cholesky_solve(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   // Back substitution with L^T, reading column i of L as row i of L^T.
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
+  let mut err = 0
   let mut i = n - 1
   while i >= 0 {
     let mut sum = y[i]
     for j in (i + 1)..<n { sum -= ld[j * n + i] * x[j] }
-    x[i] = triangular_entry(sum, ld[i * n + i])?
+    let diag = ld[i * n + i]
+    if !diag.is_finite() {
+      err = 1
+      break
+    }
+    if diag == 0.0 {
+      err = 2
+      break
+    }
+    let v = sum / diag
+    if !v.is_finite() {
+      err = 3
+      break
+    }
+    x[i] = v
     i -= 1
   }
+  if err == 1 { return Err("matrix entries must be finite") }
+  if err == 2 { return Err("matrix is singular") }
+  if err == 3 { return Err("triangular solve produced a non-finite value") }
   Ok(x)
 }
 
 fn check_rhs(b: Array[F64], n: Int) -> Result[Unit, String] {
   if b.len() != n { return Err("RHS length mismatch") }
-  for v in b {
-    if !v.is_finite() { return Err("RHS must be finite") }
+  let mut ok = true
+  for i in 0..<n {
+    if !b[i].is_finite() {
+      ok = false
+      break
+    }
   }
+  if !ok { return Err("RHS must be finite") }
   Ok(())
-}
-
-// One solved entry sum / diag, rejecting zero or non-finite pivots and
-// non-finite results (overflow, or non-finite off-diagonal entries).
-fn triangular_entry(sum: F64, diag: F64) -> Result[F64, String] {
-  if !diag.is_finite() { return Err("matrix entries must be finite") }
-  if diag == 0.0 { return Err("matrix is singular") }
-  let v = sum / diag
-  if !v.is_finite() { return Err("triangular solve produced a non-finite value") }
-  Ok(v)
 }
 
 fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64], String] {
   let mut y: Array[F64] = []
+  let mut err = 0
   for i in 0..<n {
     let row = i * n
     let mut sum = b[i]
     for j in 0..<i { sum -= ld[row + j] * y[j] }
-    y = y.push(triangular_entry(sum, ld[row + i])?)
+    let diag = ld[row + i]
+    if !diag.is_finite() {
+      err = 1
+      break
+    }
+    if diag == 0.0 {
+      err = 2
+      break
+    }
+    let v = sum / diag
+    if !v.is_finite() {
+      err = 3
+      break
+    }
+    y = y.push(v)
   }
+  if err == 1 { return Err("matrix entries must be finite") }
+  if err == 2 { return Err("matrix is singular") }
+  if err == 3 { return Err("triangular solve produced a non-finite value") }
   Ok(y)
 }
 

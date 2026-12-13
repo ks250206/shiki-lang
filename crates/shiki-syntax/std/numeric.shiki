@@ -570,9 +570,9 @@ pub fn curve_fit(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64]
 
 // Solve a flat row-major n x n linear system a*z = b by Gaussian elimination
 // with partial pivoting. Preserves exact badly-scaled parameter behavior.
-fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
+fn factor_flat(n: Int, a: Array[F64]) -> Result[(Array[F64], Array[Int]), String] {
   let mut m = a
-  let mut v = b
+  let mut pivots: Array[Int] = []
   for col in 0..<n {
     let mut pivot = col
     let mut max_abs = m[col * n + col].abs()
@@ -587,6 +587,7 @@ fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String
     if piv_val == 0.0 || !piv_val.is_finite() {
       return Err("singular normal matrix")
     }
+    pivots = pivots.push(pivot)
     if pivot != col {
       let r1 = col * n
       let r2 = pivot * n
@@ -595,19 +596,33 @@ fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String
         m[r1 + c] = m[r2 + c]
         m[r2 + c] = tmp
       }
-      let t = v[col]
-      v[col] = v[pivot]
-      v[pivot] = t
     }
     let pbase = col * n
     let diag = m[pbase + col]
     for r in (col + 1)..<n {
       let rbase = r * n
       let f = m[rbase + col] / diag
+      m[rbase + col] = f
       if f != 0.0 {
-        for c in col..<n { m[rbase + c] -= f * m[pbase + c] }
-        v[r] -= f * v[col]
+        for c in (col + 1)..<n { m[rbase + c] -= f * m[pbase + c] }
       }
+    }
+  }
+  Ok((m, pivots))
+}
+
+fn apply_flat(n: Int, m: Array[F64], pivots: Array[Int], b: Array[F64]) -> Result[Array[F64], String] {
+  let mut v = b
+  for col in 0..<n {
+    let pivot = pivots[col]
+    if pivot != col {
+      let t = v[col]
+      v[col] = v[pivot]
+      v[pivot] = t
+    }
+    for r in (col + 1)..<n {
+      let f = m[r * n + col]
+      if f != 0.0 { v[r] -= f * v[col] }
     }
   }
   let mut z = v
@@ -624,6 +639,11 @@ fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String
     }
   }
   Ok(z)
+}
+
+fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
+  let (lu, pivots) = factor_flat(n, a)?
+  apply_flat(n, lu, pivots, b)
 }
 
 fn clip(p: Array[F64], options: FitOptions) -> Array[F64] {
@@ -828,10 +848,14 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
     for _ in 0..<count { row = row.push(0.0) }
     covariance = covariance.push(row)
   }
+  let (last_lu, last_pivots) = factor_flat(k, last_a).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
   for u in 0..<k {
     let mut unit: Array[F64] = []
-    for i in 0..<k { unit = unit.push(if i == u { 1.0 } else { 0.0 }) }
-    let column = solve_flat(k, last_a, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
+    for i in 0..<k {
+      let e = if i == u { 1.0 } else { 0.0 }
+      unit = unit.push(e)
+    }
+    let column = apply_flat(k, last_lu, last_pivots, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
     for v in 0..<k {
       let rv = free[v]
       let mut line = covariance[rv]
@@ -956,50 +980,55 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
     for i in 0..<m_dim {
       let base = i * m_dim
       for j in 0..<m_dim {
-        mat = mat.push((if i == j { 1.0 } else { 0.0 }) - gh * jac[base + j])
+        let diag = if i == j { 1.0 } else { 0.0 }
+        let entry = diag - gh * jac[base + j]
+        mat = mat.push(entry)
       }
     }
     let mut accepted = false
     let mut shrink = 0.5
-    match solve_flat(m_dim, mat, fz) {
+    match factor_flat(m_dim, mat) {
       Err(_e) => (),
-      Ok(k1) => {
-        let mut mid: Array[F64] = []
-        for i in 0..<n { mid = mid.push(z[i] + h * k1[i]) }
-        mid = mid.push(target)
-        let f2 = augmented(f, mid)?
-        let mut rhs: Array[F64] = []
-        for i in 0..<m_dim { rhs = rhs.push(f2[i] - 2.0 * k1[i]) }
-        match solve_flat(m_dim, mat, rhs) {
-          Err(_e) => (),
-          Ok(k2) => {
-            let mut next: Array[F64] = []
-            let mut finite = true
-            let mut error = 0.0
-            for i in 0..<n {
-              let nv = z[i] + h * (1.5 * k1[i] + 0.5 * k2[i])
-              if !nv.is_finite() { finite = false }
-              next = next.push(nv)
-              let scale = number(atol + rtol * z[i].abs().max(nv.abs()))?
-              let e = 0.5 * h * (k1[i] + k2[i]) / scale
-              error += e * e
-            }
-            next = next.push(target)
-            if !target.is_finite() { finite = false }
-            error = (error / n.to_f64()).sqrt()
-            if finite && error.is_finite() && error <= 1.0 {
-              z = next
-              accepted = true
-              need_eval = true
-              need_jac = true
-              if target == b {
-                return Ok(z.slice(0, n).unwrap_or([]))
+      Ok((lu, pivots)) => match apply_flat(m_dim, lu, pivots, fz) {
+        Err(_e) => (),
+        Ok(k1) => {
+          let mut mid: Array[F64] = []
+          for i in 0..<n { mid = mid.push(z[i] + h * k1[i]) }
+          mid = mid.push(target)
+          let f2 = augmented(f, mid)?
+          let mut rhs: Array[F64] = []
+          for i in 0..<m_dim { rhs = rhs.push(f2[i] - 2.0 * k1[i]) }
+          match apply_flat(m_dim, lu, pivots, rhs) {
+            Err(_e) => (),
+            Ok(k2) => {
+              let mut next: Array[F64] = []
+              let mut finite = true
+              let mut error = 0.0
+              for i in 0..<n {
+                let nv = z[i] + h * (1.5 * k1[i] + 0.5 * k2[i])
+                if !nv.is_finite() { finite = false }
+                next = next.push(nv)
+                let scale = number(atol + rtol * z[i].abs().max(nv.abs()))?
+                let e = 0.5 * h * (k1[i] + k2[i]) / scale
+                error += e * e
               }
-            }
-            let factor = if error.is_finite() && error > 0.0 { (0.9 / error.sqrt()).clamp(0.2, 5.0) } else if error == 0.0 { 5.0 } else { 0.2 }
-            if accepted { h *= factor } else { shrink = factor.min(0.5) }
-          },
-        }
+              next = next.push(target)
+              if !target.is_finite() { finite = false }
+              error = (error / n.to_f64()).sqrt()
+              if finite && error.is_finite() && error <= 1.0 {
+                z = next
+                accepted = true
+                need_eval = true
+                need_jac = true
+                if target == b {
+                  return Ok(z.slice(0, n).unwrap_or([]))
+                }
+              }
+              let factor = if error.is_finite() && error > 0.0 { (0.9 / error.sqrt()).clamp(0.2, 5.0) } else if error == 0.0 { 5.0 } else { 0.2 }
+              if accepted { h *= factor } else { shrink = factor.min(0.5) }
+            },
+          }
+        },
       },
     }
     if !accepted {

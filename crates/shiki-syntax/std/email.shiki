@@ -791,19 +791,21 @@ fn qp_line(line: String) -> Result[String, String] {
   ascii(out)
 }
 
-fn qp_decode_line(line: String, out: Array[Int]) -> Result[(Array[Int], Bool), String] {
+fn qp_decode_line(line: String) -> Result[(Array[Int], Bool), String] {
   let b = utf8(line)?
   let mut e = b.len()
-  while e > 0 && is_ws(b[e - 1]) { e -= 1 }
+  while e > 0 && (b[e - 1] == 32 || b[e - 1] == 9) { e -= 1 }
   let soft = e > 0 && b[e - 1] == 61
   if soft { e -= 1 }
-  let mut acc = out
+  let mut acc: Array[Int] = []
   let mut i = 0
   while i < e {
     let c = b[i]
     if c == 61 && i + 2 < e {
-      let hi = hex_value(b[i + 1])
-      let lo = hex_value(b[i + 2])
+      let b1 = b[i + 1]
+      let b2 = b[i + 2]
+      let hi = if b1 >= 48 && b1 <= 57 { b1 - 48 } else if b1 >= 65 && b1 <= 70 { b1 - 55 } else if b1 >= 97 && b1 <= 102 { b1 - 87 } else { -1 }
+      let lo = if b2 >= 48 && b2 <= 57 { b2 - 48 } else if b2 >= 65 && b2 <= 70 { b2 - 55 } else if b2 >= 97 && b2 <= 102 { b2 - 87 } else { -1 }
       if hi >= 0 && lo >= 0 {
         acc = acc.push(hi * 16 + lo)
         i += 3
@@ -825,20 +827,30 @@ pub fn decode_quoted_printable(text: String) -> Result[Array[Int], String] {
 fn qp_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
   let mut out: Array[Int] = []
   for i in s..<e {
-    let step = qp_decode_line(lines[i], out)?
-    out = step.0
+    let step = qp_decode_line(lines[i])?
+    out = out.concat(step.0)
     if !step.1 && i + 1 < e { out = out.concat([13, 10]) }
   }
   Ok(out)
 }
 
 // Base64 with CRLF line breaks every 76 characters (RFC 2045 §6.8).
+// Encodes in batches of 45600 bytes (= 800 lines of 76 base64 chars, under the
+// 60000-byte per-call Wasm cap) so large bodies avoid thousands of FFI calls.
 pub fn base64_lines(data: Array[Int]) -> Result[String, String] {
   let mut lines: Array[String] = []
+  let batch_bytes = 45600
   let mut i = 0
   while i < data.len() {
-    let end = (i + 57).min(data.len())
-    lines = lines.push(Bytes.base64(sub(data, i, end))?)
+    let end = (i + batch_bytes).min(data.len())
+    let encoded = Bytes.base64(sub(data, i, end))?
+    let mut pos = 0
+    let elen = encoded.len()
+    while pos < elen {
+      let next = (pos + 76).min(elen)
+      lines = lines.push(encoded.substring(pos, next).unwrap_or(""))
+      pos = next
+    }
     i = end
   }
   Ok(lines.join("\r\n"))
@@ -846,28 +858,58 @@ pub fn base64_lines(data: Array[Int]) -> Result[String, String] {
 
 fn b64_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
   let mut out: Array[Int] = []
-  // Characters left over from earlier lines (fewer than 4).
-  let mut carry = ""
+  let mut buf_parts: Array[String] = []
+  let mut buf_len = 0
+  // Batch cleaned lines into chunks of up to 60000 chars before calling Bytes.from_base64.
   for i in s..<e {
     let line = lines[i].trim().replace(" ", "").replace("\t", "")
     if line.is_empty() { continue }
-    let text = carry + line
+    let line_len = line.len()
+    if buf_len + line_len > chunk_limit() && buf_len >= 4 {
+      let text = buf_parts.join("")
+      let whole = text.len() - text.len() % 4
+      let mut j = 0
+      while j < whole {
+        let end = (j + chunk_limit()).min(whole)
+        let slice = if j == 0 && end == text.len() { text } else { text.substring(j, end).unwrap_or("") }
+        let piece = match Bytes.from_base64(slice) {
+          Ok(p) => p,
+          Err(_) => { return Err("invalid base64 in MIME body") },
+        }
+        out = out.concat(piece)
+        j = end
+      }
+      let rem = text.substring(whole, text.len()).unwrap_or("")
+      buf_parts = if rem.is_empty() { [] } else { [rem] }
+      buf_len = rem.len()
+    }
+    buf_parts = buf_parts.push(line)
+    buf_len += line_len
+  }
+  if buf_len > 0 {
+    let text = buf_parts.join("")
     let n = text.len()
     let whole = n - n % 4
-    // Decode whole quanta in slices of at most 60000 characters.
     let mut j = 0
     while j < whole {
       let end = (j + chunk_limit()).min(whole)
       let slice = if j == 0 && end == n { text } else { text.substring(j, end).unwrap_or("") }
-      let piece = Bytes.from_base64(slice).map_err(fn(e: String) { "invalid base64 in MIME body" })?
+      let piece = match Bytes.from_base64(slice) {
+        Ok(p) => p,
+        Err(_) => { return Err("invalid base64 in MIME body") },
+      }
       out = out.concat(piece)
       j = end
     }
-    carry = text.substring(whole, n).unwrap_or("")
-  }
-  if !carry.is_empty() {
-    if carry.len() == 1 { return Err("invalid base64 in MIME body") }
-    out = out.concat(Bytes.from_base64(pad_base64(carry)).map_err(fn(e: String) { "invalid base64 in MIME body" })?)
+    let carry = text.substring(whole, n).unwrap_or("")
+    if !carry.is_empty() {
+      if carry.len() == 1 { return Err("invalid base64 in MIME body") }
+      let piece = match Bytes.from_base64(pad_base64(carry)) {
+        Ok(p) => p,
+        Err(_) => { return Err("invalid base64 in MIME body") },
+      }
+      out = out.concat(piece)
+    }
   }
   Ok(out)
 }

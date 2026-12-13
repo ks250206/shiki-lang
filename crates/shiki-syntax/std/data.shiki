@@ -162,7 +162,8 @@ fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Col
                 if n > 9007199254740992 || n < -9007199254740992 {
                   floats = false
                 } else {
-                  float_vals = float_vals.push(Some(if n == 0 && text.starts_with("-") { -0.0 } else { n.to_f64() }))
+                  let fv = if n == 0 && text.starts_with("-") { -0.0 } else { n.to_f64() }
+                  float_vals = float_vals.push(Some(fv))
                 }
               }
             },
@@ -299,7 +300,10 @@ fn keys(df: DataFrame, name: String) -> Result[Array[Option[String]], String] {
 
 fn outer_take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
   let mut values: Array[Option[T]] = []
-  for i in indices { values = values.push(if i < 0 { None } else { s.values[i] }) }
+  for i in indices {
+    let v = if i < 0 { None } else { s.values[i] }
+    values = values.push(v)
+  }
   nullable(s.name, values)
 }
 
@@ -786,21 +790,23 @@ fn table(df: DataFrame, max_rows: Int) -> String {
     let c = df.columns[j]
     let mut cells: Array[String] = [table_cell(df.schema[j].name)]
     for v in cell_texts(c, '.', shown) {
-      cells = cells.push(match v {
+      let cell = match v {
         Some(s) => table_cell(s),
         None => "null",
-      })
+      }
+      cells = cells.push(cell)
     }
     if truncated { cells = cells.push("...") }
     let mut width = 3
     for s in cells { width = width.max(txt.display_width(s)) }
     columns = columns.push(cells)
     widths = widths.push(width)
-    right = right.push(match c {
+    let is_num = match c {
       Ints(_) => true,
       Floats(_) => true,
       _ => false,
-    })
+    }
+    right = right.push(is_num)
   }
   let mut lines: Array[String] = []
   let height = shown + 1 + if truncated { 1 } else { 0 }
@@ -813,7 +819,8 @@ fn table(df: DataFrame, max_rows: Int) -> String {
     if i == 0 {
       let mut rule: Array[String] = []
       for j in 0..<columns.len() {
-        rule = rule.push(if right[j] { "-".repeat(widths[j] - 1) + ":" } else { ":" + "-".repeat(widths[j] - 1) })
+        let cell_rule = if right[j] { "-".repeat(widths[j] - 1) + ":" } else { ":" + "-".repeat(widths[j] - 1) }
+        rule = rule.push(cell_rule)
       }
       lines = lines.push("| " + rule.join(" | ") + " |")
     }
@@ -853,10 +860,11 @@ pub fn zip_with[A, B, C](a: Series[A], b: Series[B], name: String, f: fn(A, B) -
   }
   let mut values: Array[Option[C]] = []
   for i in 0..<a.values.len() {
-    values = values.push(match a.values[i] {
+    let combined = match a.values[i] {
       Some(x) => b.values[i].map(fn(y: B) { f(x, y) }),
       None => None,
-    })
+    }
+    values = values.push(combined)
   }
   Ok(Series { name: name, nullable: a.nullable || b.nullable, values: values })
 }
