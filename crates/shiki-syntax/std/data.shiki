@@ -1,5 +1,7 @@
 module std.data
 
+import std.text as txt
+
 pub struct Series[T] {
   pub name: String,
   pub nullable: Bool,
@@ -578,9 +580,25 @@ pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
   Ok(Groups { source: df, key: key_column, buckets: buckets, size: first.len() })
 }
 
-enum Aggregate { Sum, Count, Min, Max, Mean }
+// Aggregations accepted by `agg`. The single-measure helpers below keep the
+// measure's name; `agg` names each output `<column>_<op>`, e.g. `qty_mean`.
+pub enum Aggregate { Sum, Count, Min, Max, Mean }
+
+fn aggregate_label(op: Aggregate) -> String {
+  match op {
+    Sum => "sum",
+    Count => "count",
+    Min => "min",
+    Max => "max",
+    Mean => "mean",
+  }
+}
 
 fn aggregate(g: Groups, name: String, op: Aggregate) -> Result[DataFrame, String] {
+  frame([g.key, aggregate_column(g, name, op, name)?])
+}
+
+fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String) -> Result[Column, String] {
   let c = column(g.source, name)?
   let mut counts = (0..<g.size).map(fn(i: Int) { 0 }).collect()
   let mut whole: Array[Option[Int]] = (0..<g.size).map(fn(i: Int) { None }).collect()
@@ -624,10 +642,9 @@ fn aggregate(g: Groups, name: String, op: Aggregate) -> Result[DataFrame, String
       else { real[j] = Some(old) }
     }
   }
-  let output = if op == Count { Ints(series(name, counts)) }
-  else if is_int && op != Mean { Ints(nullable(name, whole)) }
-  else { Floats(nullable(name, real)) }
-  frame([g.key, output])
+  Ok(if op == Count { Ints(series(output_name, counts)) }
+  else if is_int && op != Mean { Ints(nullable(output_name, whole)) }
+  else { Floats(nullable(output_name, real)) })
 }
 
 pub fn sum(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Sum) }
@@ -657,6 +674,284 @@ pub fn read_csv_options(text: String, opts: CsvOptions) -> Result[DataFrame, Str
   read_csv_with(text, opts.delimiter, opts.decimal)
 }
 
+// ---- Writing CSV ----
+// The output is RFC 4180 with CRLF line ends, like `Csv.encode`. A missing
+// cell is an unquoted empty field and an empty string is `""`, so
+// `read_csv_options` reads back the same values. F64 cells always carry a
+// decimal mark so they are inferred as F64 again.
+
+fn csv_field(s: String, delimiter: Char) -> String {
+  let quote = s.is_empty() || s.starts_with("\u{feff}") || s.contains(delimiter.to_string()) || s.contains("\"") || s.contains("\r") || s.contains("\n")
+  if quote { "\"" + s.replace("\"", "\"\"") + "\"" } else { s }
+}
+
+// `F64.to_string` is the shortest spelling that round-trips and never uses an
+// exponent, so a whole number only lacks the fraction.
+fn float_text(x: F64, decimal: Char) -> String {
+  let s = x.to_string()
+  let s = if s.contains(".") { s } else { s + ".0" }
+  if decimal == ',' { s.replace(".", ",") } else { s }
+}
+
+fn cell_texts(c: Column, decimal: Char, n: Int) -> Array[Option[String]] {
+  let mut out: Array[Option[String]] = []
+  match c {
+    Strings(s) => {
+      for i in 0..<n { out = out.push(s.values[i]) }
+    },
+    Ints(s) => {
+      for i in 0..<n { out = out.push(s.values[i].map(fn(x: Int) { x.to_string() })) }
+    },
+    Floats(s) => {
+      for i in 0..<n { out = out.push(s.values[i].map(fn(x: F64) { float_text(x, decimal) })) }
+    },
+    Bools(s) => {
+      for i in 0..<n { out = out.push(s.values[i].map(fn(x: Bool) { x.to_string() })) }
+    },
+  }
+  out
+}
+
+pub fn to_csv(df: DataFrame) -> Result[String, String] {
+  to_csv_options(df, default_csv_options())
+}
+
+pub fn to_csv_options(df: DataFrame, opts: CsvOptions) -> Result[String, String] {
+  let delimiter = opts.delimiter
+  if (opts.decimal != '.' && opts.decimal != ',') || delimiter == opts.decimal {
+    return Err("invalid CSV delimiter or decimal separator")
+  }
+  if delimiter == '"' || delimiter == '\r' || delimiter == '\n' || delimiter == '\u{0}' || delimiter == '\u{feff}' {
+    return Err("invalid CSV delimiter")
+  }
+  let sep = delimiter.to_string()
+  let mut columns: Array[Array[Option[String]]] = []
+  for c in df.columns { columns = columns.push(cell_texts(c, opts.decimal, df.rows)) }
+  let header = df.schema.iter().map(fn(f: Field) { csv_field(f.name, delimiter) }).collect().join(sep)
+  let mut lines: Array[String] = [header]
+  let mut size = header.byte_len() + 2
+  for i in 0..<df.rows {
+    let mut cells: Array[String] = []
+    for values in columns {
+      cells = cells.push(match values[i] {
+        Some(s) => csv_field(s, delimiter),
+        None => "",
+      })
+    }
+    let line = cells.join(sep)
+    size += line.byte_len() + 2
+    if size > 4194304 {
+      return Err("CSV output exceeds 4 MiB")
+    }
+    lines = lines.push(line)
+  }
+  Ok(lines.join("\r\n") + "\r\n")
+}
+
+// ---- Text tables ----
+// ASCII pipe tables (GitHub Markdown compatible). Widths follow
+// `std.text.display_width`, so East Asian wide characters take two columns.
+
+fn table_cell(s: String) -> String {
+  let escaped = s.replace("|", "\\|").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+  if txt.display_width(escaped) <= 40 {
+    return escaped
+  }
+  let mut kept: Array[String] = []
+  let mut width = 0
+  for c in escaped.chars().collect() {
+    let w = txt.display_width(c.to_string())
+    if width + w > 37 { break }
+    kept = kept.push(c.to_string())
+    width += w
+  }
+  kept.join("") + "..."
+}
+
+fn table_pad(s: String, width: Int, right: Bool) -> String {
+  let fill = " ".repeat(width - txt.display_width(s))
+  if right { fill + s } else { s + fill }
+}
+
+fn table(df: DataFrame, max_rows: Int) -> String {
+  let shown = max_rows.min(df.rows)
+  let truncated = shown < df.rows
+  let mut columns: Array[Array[String]] = []
+  let mut widths: Array[Int] = []
+  let mut right: Array[Bool] = []
+  for j in 0..<df.columns.len() {
+    let c = df.columns[j]
+    let mut cells: Array[String] = [table_cell(df.schema[j].name)]
+    for v in cell_texts(c, '.', shown) {
+      cells = cells.push(match v {
+        Some(s) => table_cell(s),
+        None => "null",
+      })
+    }
+    if truncated { cells = cells.push("...") }
+    let mut width = 3
+    for s in cells { width = width.max(txt.display_width(s)) }
+    columns = columns.push(cells)
+    widths = widths.push(width)
+    right = right.push(match c {
+      Ints(_) => true,
+      Floats(_) => true,
+      _ => false,
+    })
+  }
+  let mut lines: Array[String] = []
+  let height = shown + 1 + if truncated { 1 } else { 0 }
+  for i in 0..<height {
+    let mut parts: Array[String] = []
+    for j in 0..<columns.len() {
+      parts = parts.push(table_pad(columns[j][i], widths[j], right[j]))
+    }
+    lines = lines.push("| " + parts.join(" | ") + " |")
+    if i == 0 {
+      let mut rule: Array[String] = []
+      for j in 0..<columns.len() {
+        rule = rule.push(if right[j] { "-".repeat(widths[j] - 1) + ":" } else { ":" + "-".repeat(widths[j] - 1) })
+      }
+      lines = lines.push("| " + rule.join(" | ") + " |")
+    }
+  }
+  if truncated {
+    lines = lines.push("(" + shown.to_string() + " of " + df.rows.to_string() + " rows)")
+  }
+  lines.join("\n")
+}
+
+pub fn to_table(df: DataFrame, max_rows: Int) -> Result[String, String] {
+  if max_rows < 0 {
+    return Err("negative row count")
+  }
+  Ok(table(df, max_rows))
+}
+
+// ---- Columns without missing values ----
+
+pub fn int_values(df: DataFrame, name: String) -> Result[Array[Int], String] { ints(df, name)?.to_values() }
+pub fn float_values(df: DataFrame, name: String) -> Result[Array[F64], String] { floats(df, name)?.to_values() }
+pub fn string_values(df: DataFrame, name: String) -> Result[Array[String], String] { strings(df, name)?.to_values() }
+pub fn bool_values(df: DataFrame, name: String) -> Result[Array[Bool], String] { bools(df, name)?.to_values() }
+
+// ---- Element-wise operations ----
+// A missing input gives a missing output; `f` only sees present values.
+
+pub fn map[T, U](s: Series[T], name: String, f: fn(T) -> U) -> Series[U] {
+  let mut values: Array[Option[U]] = []
+  for v in s.values { values = values.push(v.map(f)) }
+  Series { name: name, nullable: s.nullable, values: values }
+}
+
+pub fn zip_with[A, B, C](a: Series[A], b: Series[B], name: String, f: fn(A, B) -> C) -> Result[Series[C], String] {
+  if a.values.len() != b.values.len() {
+    return Err("series length mismatch: " + a.name + ", " + b.name)
+  }
+  let mut values: Array[Option[C]] = []
+  for i in 0..<a.values.len() {
+    values = values.push(match a.values[i] {
+      Some(x) => b.values[i].map(fn(y: B) { f(x, y) }),
+      None => None,
+    })
+  }
+  Ok(Series { name: name, nullable: a.nullable || b.nullable, values: values })
+}
+
+enum Arithmetic { AddOp, SubOp, MulOp, DivOp }
+
+// Mixed Int/F64 arithmetic converts the Int side only when it is exact.
+fn exact_floats(s: Series[Int]) -> Result[Series[F64], String] {
+  let mut values: Array[Option[F64]] = []
+  for v in s.values {
+    match v {
+      Some(n) => {
+        if n > 9007199254740992 || n < -9007199254740992 {
+          return Err("Int value is not exact as F64: " + s.name)
+        }
+        values = values.push(Some(n.to_f64()))
+      },
+      None => { values = values.push(None) },
+    }
+  }
+  Ok(Series { name: s.name, nullable: s.nullable, values: values })
+}
+
+fn int_arithmetic(a: Series[Int], b: Series[Int], name: String, op: Arithmetic) -> Result[Column, String] {
+  if a.values.len() != b.values.len() {
+    return Err("column length mismatch: " + a.name + ", " + b.name)
+  }
+  let mut values: Array[Option[Int]] = []
+  for i in 0..<a.values.len() {
+    match (a.values[i], b.values[i]) {
+      (Some(x), Some(y)) => {
+        let r = if op == AddOp { x.checked_add(y) } else if op == SubOp { x.checked_sub(y) } else { x.checked_mul(y) }
+        values = values.push(Some(r.ok_or("integer overflow: " + name)?))
+      },
+      _ => { values = values.push(None) },
+    }
+  }
+  Ok(Ints(Series { name: name, nullable: a.nullable || b.nullable, values: values }))
+}
+
+fn float_arithmetic(a: Series[F64], b: Series[F64], name: String, op: Arithmetic) -> Result[Column, String] {
+  if a.values.len() != b.values.len() {
+    return Err("column length mismatch: " + a.name + ", " + b.name)
+  }
+  let mut values: Array[Option[F64]] = []
+  for i in 0..<a.values.len() {
+    match (a.values[i], b.values[i]) {
+      (Some(x), Some(y)) => {
+        if op == DivOp && y == 0.0 {
+          return Err("division by zero: " + name)
+        }
+        let r = if op == AddOp { x + y } else if op == SubOp { x - y } else if op == MulOp { x * y } else { x / y }
+        if !r.is_finite() {
+          return Err("non-finite result: " + name)
+        }
+        values = values.push(Some(r))
+      },
+      _ => { values = values.push(None) },
+    }
+  }
+  Ok(Floats(Series { name: name, nullable: a.nullable || b.nullable, values: values }))
+}
+
+fn arithmetic(a: Column, b: Column, name: String, op: Arithmetic) -> Result[Column, String] {
+  match a {
+    Ints(x) => match b {
+      Ints(y) => if op == DivOp { float_arithmetic(exact_floats(x)?, exact_floats(y)?, name, op) } else { int_arithmetic(x, y, name, op) },
+      Floats(y) => float_arithmetic(exact_floats(x)?, y, name, op),
+      _ => Err("expected Int or F64 column: " + b.name()),
+    },
+    Floats(x) => match b {
+      Ints(y) => float_arithmetic(x, exact_floats(y)?, name, op),
+      Floats(y) => float_arithmetic(x, y, name, op),
+      _ => Err("expected Int or F64 column: " + b.name()),
+    },
+    _ => Err("expected Int or F64 column: " + a.name()),
+  }
+}
+
+pub fn add(a: Column, b: Column, name: String) -> Result[Column, String] { arithmetic(a, b, name, AddOp) }
+pub fn sub(a: Column, b: Column, name: String) -> Result[Column, String] { arithmetic(a, b, name, SubOp) }
+pub fn mul(a: Column, b: Column, name: String) -> Result[Column, String] { arithmetic(a, b, name, MulOp) }
+pub fn div(a: Column, b: Column, name: String) -> Result[Column, String] { arithmetic(a, b, name, DivOp) }
+
+// ---- Several aggregations at once ----
+
+pub fn agg(g: Groups, specs: Array[(String, Aggregate)]) -> Result[DataFrame, String] {
+  if specs.is_empty() || specs.len() > 63 {
+    return Err("expected 1..63 aggregations")
+  }
+  let mut columns: Array[Column] = [g.key]
+  for spec in specs {
+    let (name, op) = spec
+    columns = columns.push(aggregate_column(g, name, op, name + "_" + aggregate_label(op))?)
+  }
+  frame(columns)
+}
+
 impl[T] Series[T] {
   pub fn len(self: Self) -> Int { self.values.len() }
   pub fn is_empty(self: Self) -> Bool { self.values.is_empty() }
@@ -668,6 +963,52 @@ impl[T] Series[T] {
     }
     n
   }
+
+  // All values in order, or `Err` if any value is missing.
+  pub fn to_values(self: Self) -> Result[Array[T], String] {
+    let mut out: Array[T] = []
+    for v in self.values {
+      match v {
+        Some(x) => { out = out.push(x) },
+        None => return Err("null in column: " + self.name),
+      }
+    }
+    Ok(out)
+  }
+}
+
+impl Column {
+  pub fn name(self: Self) -> String {
+    match self {
+      Strings(s) => s.name,
+      Ints(s) => s.name,
+      Floats(s) => s.name,
+      Bools(s) => s.name,
+    }
+  }
+
+  pub fn dtype(self: Self) -> String {
+    match self {
+      Strings(_) => "String",
+      Ints(_) => "Int",
+      Floats(_) => "F64",
+      Bools(_) => "Bool",
+    }
+  }
+
+  pub fn len(self: Self) -> Int {
+    match self {
+      Strings(s) => s.values.len(),
+      Ints(s) => s.values.len(),
+      Floats(s) => s.values.len(),
+      Bools(s) => s.values.len(),
+    }
+  }
+
+  pub fn add(self: Self, other: Column, name: String) -> Result[Column, String] { add(self, other, name) }
+  pub fn sub(self: Self, other: Column, name: String) -> Result[Column, String] { sub(self, other, name) }
+  pub fn mul(self: Self, other: Column, name: String) -> Result[Column, String] { mul(self, other, name) }
+  pub fn div(self: Self, other: Column, name: String) -> Result[Column, String] { div(self, other, name) }
 }
 
 impl DataFrame {
@@ -698,6 +1039,15 @@ impl DataFrame {
   pub fn rename(self: Self, name: String, replacement: String) -> Result[Self, String] { rename(self, name, replacement) }
   pub fn group_by(self: Self, key: String) -> Result[Groups, String] { group_by(self, key) }
   pub fn to_json(self: Self) -> Result[String, String] { to_json(self) }
+  pub fn to_csv(self: Self) -> Result[String, String] { to_csv(self) }
+  pub fn to_csv_options(self: Self, opts: CsvOptions) -> Result[String, String] { to_csv_options(self, opts) }
+  pub fn to_table(self: Self, max_rows: Int) -> Result[String, String] { to_table(self, max_rows) }
+  // The first 10 rows as `to_table(10)` formats them.
+  pub fn to_string(self: Self) -> String { table(self, 10) }
+  pub fn int_values(self: Self, name: String) -> Result[Array[Int], String] { int_values(self, name) }
+  pub fn float_values(self: Self, name: String) -> Result[Array[F64], String] { float_values(self, name) }
+  pub fn string_values(self: Self, name: String) -> Result[Array[String], String] { string_values(self, name) }
+  pub fn bool_values(self: Self, name: String) -> Result[Array[Bool], String] { bool_values(self, name) }
 }
 
 impl Groups {
@@ -706,4 +1056,5 @@ impl Groups {
   pub fn min(self: Self, name: String) -> Result[DataFrame, String] { min(self, name) }
   pub fn max(self: Self, name: String) -> Result[DataFrame, String] { max(self, name) }
   pub fn mean(self: Self, name: String) -> Result[DataFrame, String] { mean(self, name) }
+  pub fn agg(self: Self, specs: Array[(String, Aggregate)]) -> Result[DataFrame, String] { agg(self, specs) }
 }

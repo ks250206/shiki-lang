@@ -140,6 +140,102 @@ fn main() -> Result[Unit, String] effects { Console } {
 - `group_by` と `inner_join`、`left_join` のキーは String または Int です。結合する左右の型を揃えます。重複は左の各行について右の順に全件を返し、欠損キーは一致しません。左外部結合では該当のない左の行も残し、右側の追加列を欠損可能にします。
 - 集計はキーが現れた順で、欠損キーと欠損値を除きます。Int と F64 に対し `sum`、`min`、`max` は元の型、`mean` は F64、`count` は Int です。値が全件欠損なら件数は 0、ほかは `None` です。整数の合計が範囲を超えれば `Err` です。
 
+### 表を表示して CSV に書き出す
+
+```shiki
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let df = data.frame([
+    data.Strings(data.nullable("地点", [Some("海"), Some("山, 北"), None, Some("")])),
+    data.Floats(data.nullable("気温", [Some(12.5), Some(-3.0), None, Some(20.0)])),
+    data.Ints(data.series("日数", [3, 10, 7, 1])),
+  ])?
+  println(df.to_table(3)?)
+  let csv = df.to_csv()?
+  print(csv.replace("\r\n", "\n"))
+  assert data.read_csv(csv)? == df
+  let semicolon = data.CsvOptions { delimiter: ';', decimal: ',' }
+  assert data.read_csv_options(df.to_csv_options(semicolon)?, semicolon)? == df
+  Ok(())
+}
+```
+
+```text title="実行結果"
+| 地点   | 気温 | 日数 |
+| :----- | ---: | ---: |
+| 海     | 12.5 |    3 |
+| 山, 北 | -3.0 |   10 |
+| null   | null |    7 |
+| ...    |  ... |  ... |
+(3 of 4 rows)
+地点,気温,日数
+海,12.5,3
+"山, 北",-3.0,10
+,,7
+"",20.0,1
+```
+
+- `to_table(max_rows)` は先頭から最大 `max_rows` 行を Markdown 互換の表にします。漢字や全角文字は 2 桁として `std.text.display_width` で幅を揃えます。数値の列は右寄せ、欠損は `null` です。行を省いた場合は `...` の行と `(表示行数 of 全行数 rows)` を加えます。セル内の `|`、改行、タブは `\|`、`\n`、`\t` と表示し、40 桁を超えるセルは末尾を `...` で省きます。`max_rows` が負なら `Err` です。`df.to_string()` は `to_table(10)` と同じ文字列を返します。`println(df)` は構造体をそのまま表示するため、表として見るときはこのどちらかを使います。
+- `to_csv()` はカンマ区切りと小数点 `.`、`to_csv_options(opts)` は `read_csv_options` と同じ `CsvOptions` を使います。RFC 4180 に従って区切り文字、二重引用符、改行を含むセルと空文字列を引用し、`"` は `""` にします。行末は `Csv.encode` と同じ CRLF です。
+- 欠損は引用しない空欄、長さ 0 の文字列は `""` です。F64 は常に小数点を付けて書くため、`1.0` や `-0.0` も F64 として読み戻せます。Int と Bool はそのままの表記です。出力が 4 MiB を超える場合や、読み込みでも拒否する区切り文字の組み合わせは `Err` です。
+- 書き出した CSV を `read_csv_options` で読むと値と列の順序が戻ります。ただし型は内容から推定し直します。`"007"` のように数値だけの文字列の列は Int に、全件欠損の列や 0 行の表の列は String になります。欠損を許すかどうかも、実際に欠損があるかで決まります。型を固定したい場合は `validate` で比較するか、[構造体を使った CSV](../data-exchange/) を使います。
+
+### 欠損のない列と列どうしの計算
+
+```shiki
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let df = data.read_csv("item,price,qty\nA,120.5,2\nB,80,\nC,99.5,4")?
+  println(df.float_values("price")?)
+  println(df.int_values("qty"))
+  let total = data.mul(df.column("price")?, df.column("qty")?, "total")?
+  let with_tax = data.Floats(data.map(df.floats("price")?, "with_tax", fn(p: F64) { p * 1.1 }))
+  let out = df.with_column(total)?.with_column(with_tax)?
+  println(data.floats(out, "total")?.values)
+  println(data.div(df.column("qty")?, data.Ints(data.series("zero", [1, 1, 0])), "ratio"))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[120.5, 80, 99.5]
+Err(null in column: qty)
+[Some(241), None, Some(398)]
+Err(division by zero: ratio)
+```
+
+- `int_values`、`float_values`、`string_values`、`bool_values` は `Option` を外した `Result[Array[T], String]` を返します。モジュール関数 `data.int_values(df, name)` も同じです。列がない、型が違う、欠損が 1 つでもある場合は `Err` です。`Series` からは `s.to_values()` で同じ変換ができます。
+- `data.add`、`sub`、`mul`、`div` は 2 つの Int または F64 の列から、指定した名前の新しい `Column` を作ります。`a.add(b, name)` のメソッド形式も使えます。どちらかが欠損の行は欠損です。Int 同士の `add`、`sub`、`mul` は Int で、範囲を超えれば `Err` です。`div` と F64 を含む計算は F64 です。F64 との計算に使う Int の絶対値は 2⁵³ 以下とします。長さの違い、0 での除算、非有限の結果、数値以外の列は `Err` です。
+- `data.map(series, name, f)` は欠損でない各値に `f` を適用します。`data.zip_with(a, b, name, f)` は同じ位置の値を組み合わせ、長さが違えば `Err` です。結果の `Series` は `data.Floats(...)` などで包んでから `with_column` に渡します。`frame` と同じく非有限の F64 はそこで拒否されます。`Column` の `name()`、`dtype()`、`len()` で列の情報を調べられます。
+
+### 複数の集計をまとめる
+
+```shiki
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let sales = data.read_csv("store,revenue,qty\n東,30,3\n西,50.5,5\n東,41,\n西,7.5,1")?
+  let summary = sales.group_by("store")?.agg([
+    ("revenue", data.Sum),
+    ("revenue", data.Mean),
+    ("qty", data.Count),
+  ])?
+  println(summary.to_string())
+  Ok(())
+}
+```
+
+```text title="実行結果"
+| store | revenue_sum | revenue_mean | qty_count |
+| :---- | ----------: | -----------: | --------: |
+| 東    |        71.0 |         35.5 |         1 |
+| 西    |        58.0 |         29.0 |         2 |
+```
+
+`agg` は列名と `data.Aggregate`（`Sum`、`Count`、`Min`、`Max`、`Mean`）の組を 1〜63 個受け取ります。結果はキーの列に続けて、指定した順に `<列名>_<集計>` の列を並べます。同じ列の合計と平均も別の名前になります。同じ組を 2 回指定した場合や、キーの列名と重なる場合は `Err` です。各集計の型と欠損の扱いは `sum` などの単独の集計と同じです。単独の集計は結果の列に元の列名を使います。
+
 ## Arrow IPC と Parquet で受け渡す
 
 `std.columnar` は CLI の `Process.run` から付属の `scripts/columnar.py` を起動します。PyArrow が Arrow IPC ファイルと Parquet ファイルを読み書きします。型は String、Int、F64、Bool で、列の順番と欠損の可否を保ちます。

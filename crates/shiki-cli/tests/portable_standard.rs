@@ -430,3 +430,70 @@ fn main() effects { Console } { println(run()) }
         assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":7})\n");
     }
 }
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_data_frame_csv_tables_and_aggregations_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.data as d
+
+fn run() -> Result[String, String] {
+  let df = d.frame([
+    d.Strings(d.nullable("地点", [Some("海"), Some("a,\"b\"\nc"), None, Some("")])),
+    d.Ints(d.series("n", [3, -20, 9223372036854775807, 4])),
+    d.Floats(d.nullable("x", [Some(1.0), Some(-0.0), None, Some(0.30000000000000004)])),
+    d.Bools(d.series("ok", [true, false, true, false])),
+  ])?
+  let opts = d.CsvOptions { delimiter: ';', decimal: ',' }
+  let csv = df.to_csv_options(opts)?
+  assert d.read_csv_options(csv, opts)? == df && d.read_csv(df.to_csv()?)? == df
+  assert df.float_values("x").is_err() && df.int_values("n")?[2] == 9223372036854775807
+  let ratio = d.div(df.column("x")?, d.Floats(d.series("w", [4.0, 2.0, 1.0, 1.0])), "ratio")?
+  let scaled = d.Ints(d.map(df.ints("n")?, "scaled", fn(v: Int) { v / 2 }))
+  let wide = df.with_column(ratio)?.with_column(scaled)?
+  assert d.add(df.column("n")?, df.column("n")?, "o").is_err()
+  let g = d.frame([
+    d.Strings(d.series("k", ["東", "西", "東"])),
+    d.Floats(d.series("v", [1.5, 2.0, 4.0])),
+  ])?.group_by("k")?
+  let summary = g.agg([("v", d.Sum), ("v", d.Mean), ("v", d.Count)])?
+  Ok(csv + wide.to_table(3)? + "\n" + summary.to_string())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let expected = "Ok(地点;n;x;ok\r\n海;3;1,0;true\r\n\"a,\"\"b\"\"\nc\";-20;-0,0;false\r\n;9223372036854775807;;true\r\n\"\";4;0,30000000000000004;false\r\n\
+| 地点     |                   n |    x | ok    | ratio |              scaled |
+| :------- | ------------------: | ---: | :---- | ----: | ------------------: |
+| 海       |                   3 |  1.0 | true  |  0.25 |                   1 |
+| a,\"b\"\\nc |                 -20 | -0.0 | false |  -0.0 |                 -10 |
+| null     | 9223372036854775807 | null | true  |  null | 4611686018427387903 |
+| ...      |                 ... |  ... | ...   |   ... |                 ... |
+(3 of 4 rows)
+| k   | v_sum | v_mean | v_count |
+| :-- | ----: | -----: | ------: |
+| 東  |   5.5 |   2.75 |       2 |
+| 西  |   2.0 |    2.0 |       1 |)\n";
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{target}"
+        );
+    }
+}
