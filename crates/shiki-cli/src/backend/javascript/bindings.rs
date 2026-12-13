@@ -186,8 +186,8 @@ pub(super) fn export(
         .map(|t| binding(t, span))
         .collect::<Fallible<Vec<_>>>()?;
     let shapes = args.iter().map(|b| &b.shape).collect::<Vec<_>>();
-    let exit_status = f.asynchronous
-        && matches!(result.as_ref(), Ty::Result(t,e) if **t == Ty::Unit && **e == Ty::String);
+    let exit_status =
+        matches!(result.as_ref(), Ty::Result(t,e) if **t == Ty::Unit && **e == Ty::String);
     let result = binding(result, span)?;
     let api = format!("$api{}", module.exports.len());
     let signature = json!([shapes, result.shape]);
@@ -218,7 +218,7 @@ pub(super) fn export(
     .unwrap();
     module.exports.push(name.to_owned());
     if name == "main" {
-        // Only execution treats an async Result[Unit, String] error as
+        // Only execution treats a Result[Unit, String] error from main as
         // process failure. Imported functions return the ordinary result.
         let options = if host { "await cliHost()" } else { "" };
         module.main = Some(if exit_status {

@@ -60,7 +60,7 @@ async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { 
 }
 ```
 
-各操作は `Task[Result[T, String]]` を返します。`await` には `Async` と表の効果を宣言します。`?` は失敗を呼び出し元に返します。`async fn main() -> Result[Unit, String]` の `Err` は `SHK-R011` になります。
+各操作は `Task[Result[T, String]]` を返します。`await` には `Async` と表の効果を宣言します。`?` は失敗を呼び出し元に返します。`main`（`fn` と `async fn` のどちらでも）が `Result[Unit, String]` の `Err` を返すと `SHK-R011` になり、終了コードは 1 です。
 
 | 操作 | 成功時の値 | 効果と条件 |
 | --- | --- | --- |
