@@ -1380,9 +1380,14 @@ impl Ord for Bad {
     }
   }
 }
+fn wrap(n: Int) -> Int {
+  if n > 0 { wrap(n - 1) } else {
+    let h = BinaryHeap.min().push(Bad { x: 1 }).push(Bad { x: 2 }).push(Bad { x: 3 })
+    h.iter().count()
+  }
+}
 fn main() effects { Console } {
-  let h = BinaryHeap.min().push(Bad { x: 1 }).push(Bad { x: 2 }).push(Bad { x: 3 })
-  println(h.iter().count())
+  println(wrap(8))
 }
 "#,
     )

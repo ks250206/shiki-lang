@@ -237,16 +237,18 @@ function nominal(v) {
   if (v.tag !== undefined) return !["@tuple", "Some", "None", "Ok", "Err"].includes(v.tag) && !isReverse(v.tag);
   return v.name !== undefined && v.fields !== undefined && !EXACT_KINDS.includes(v.name);
 }
+let hookDepth = 0;
 function callHook(ctx, v, op, args, span) {
   const owner = v?.tag !== undefined ? "variant:" + v.tag : v?.name !== undefined && v?.fields ? "record:" + v.name : null;
   const fn = owner && HOOKS.get(owner + "|" + op);
   if (!fn) return builtinHook(ctx, v, op, args, span);
+  hookDepth++;
   try { return fn(ctx, v, ...args); }
   catch (e) {
-    if (ctx.depth <= 4 && e instanceof RangeError && !e.code)
+    if (hookDepth === 1 && e instanceof RangeError && !e.code && /stack|recursion/i.test(e.message))
       fail(span, "SHK-R005", "call depth limit exceeded");
     throw e;
-  }
+  } finally { hookDepth--; }
 }
 function builtinHook(ctx, v, op, args, span) {
   const [a, b] = args;
