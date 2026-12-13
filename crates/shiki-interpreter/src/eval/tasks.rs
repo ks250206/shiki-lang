@@ -382,6 +382,7 @@ impl Vm<'_> {
                 widgets: None,
                 out: &mut out,
                 numeric_cache: std::collections::HashMap::new(),
+                envs: Vec::new(),
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.start(t)))
                 .unwrap_or_else(|_| Err(error()));

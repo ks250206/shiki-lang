@@ -1,0 +1,103 @@
+// shiki prove examples/prove-rich-types.shiki (ADR 0092)
+struct Account {
+  owner: String,
+  balance: Int,
+  invariant balance >= 0 && !owner.is_empty()
+}
+
+// Strings: len() counts Unicode scalar values, not UTF-8 bytes.
+fn greet(name: String) -> String
+  requires !name.is_empty()
+  requires name.len() < 1000
+  ensures result.starts_with("こんにちは、")
+  ensures result.ends_with(name)
+  ensures result.len() == name.len() + 6
+{
+  "こんにちは、" + name
+}
+
+fn initials(name: String) -> String
+  requires name.len() >= 2
+  ensures result.len() == 2
+  ensures name.starts_with(result)
+{
+  name.substring(0, 2).unwrap()
+}
+
+// Maps and sets: the length changes only when a key appears or disappears.
+fn count_word(counts: Map[String, Int], word: String) -> Map[String, Int]
+  requires counts.len() < 1000000
+  requires !counts.contains_key(word)
+  ensures result.len() == counts.len() + 1
+  ensures result.get(word) == Some(1)
+{
+  counts.insert(word, 1)
+}
+
+fn tags() -> Int
+  ensures result == 2
+{
+  let seen: Set[String] = Set.new()
+  seen.insert("赤").insert("青").insert("赤").len()
+}
+
+fn forget(seen: Set[Int], x: Int) -> Set[Int]
+  ensures !result.contains(x)
+  ensures result.len() <= seen.len()
+{
+  seen.remove(x)
+}
+
+// Fixed-width integers and bitwise operators.
+fn high_nibble(x: U8) -> U8
+  ensures result <= 15u8
+  ensures (result << 4u8) & 0x0Fu8 == 0u8
+{
+  x >> 4u8
+}
+
+fn low_byte(x: Int) -> Int
+  ensures result >= 0 && result <= 255
+{
+  x & 0xFF
+}
+
+fn pack(hi: Int, lo: Int) -> Int
+  requires 0 <= hi && hi < 256
+  requires 0 <= lo && lo < 256
+  ensures result >= 0 && result < 65536
+  ensures result & 0xFF == lo
+{
+  (hi << 8) | lo
+}
+
+// Records with an invariant: try_from returns Ok exactly when it holds.
+fn open(owner: String, amount: Int) -> Account
+  requires !owner.is_empty()
+  requires amount >= 0
+  ensures result.balance == amount
+{
+  Account.try_from(owner, amount).unwrap()
+}
+
+fn withdraw(account: Account, amount: Int) -> Result[Account, String]
+  requires amount >= 0
+  ensures result.is_ok() == (amount <= account.balance)
+{
+  Account.try_from(account.owner, account.balance - amount)
+}
+
+fn main() effects { Console } {
+  println(greet("世界"))
+  println(initials("Shiki"))
+  let counts: Map[String, Int] = Map.new()
+  println(count_word(counts, "語").len())
+  println(tags())
+  println(forget(Set.new().insert(1).insert(2), 1).len())
+  println(high_nibble(0xF3u8))
+  println(low_byte(-1))
+  println(pack(1, 2))
+  let account = open("ada", 100)
+  println(withdraw(account, 30).is_ok())
+  println(withdraw(account, 130).is_ok())
+}

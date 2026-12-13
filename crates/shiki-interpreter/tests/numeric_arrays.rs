@@ -163,3 +163,275 @@ fn numeric_cache_handles_empty_first_call_and_in_place_if_push() {
     checked.run(&mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "0\n150\n");
 }
+
+/// Runs a whole program on the numeric fast path and on the debugging
+/// reference evaluator, asserts they agree, and returns the output and the
+/// trap code and source text, if any.
+fn agree(src: &str) -> (String, Option<(String, String)>) {
+    let program = parse(src).unwrap();
+    let checked = check(&program).unwrap();
+    let mut results = vec![];
+    for debug in [false, true] {
+        let mut out = vec![];
+        let result = if debug {
+            checked.debug(&mut out, Arc::new(|_, _, _| true))
+        } else {
+            checked.run(&mut out)
+        };
+        let trap = result
+            .err()
+            .map(|e| (e.code.to_string(), src[e.span.start..e.span.end].to_owned()));
+        results.push((String::from_utf8(out).unwrap(), trap));
+    }
+    assert_eq!(results[0], results[1], "{src}");
+    results.pop().unwrap()
+}
+
+#[test]
+fn inlined_closures_capture_by_value_and_nest() {
+    // Closures called from numeric loops are inlined (issue #137): captures
+    // are read from the closure value, not from a later shadowing binding,
+    // nested calls and block bodies with lets work, and loops inside the
+    // closure keep their own break/continue targets.
+    compare(
+        r#"
+        let n = 4
+        let xs = [1.0, 2.0, 3.0, 4.0]
+        let w = 0.5
+        let at = fn(i: Int) { xs[i] * w }
+        let xs = [100.0, 100.0, 100.0, 100.0]
+        let pair = fn(i: Int, j: Int) {
+          let a = at(i)
+          let b = at(j)
+          a * b + xs[0]
+        }
+        let first_big = fn(limit: F64) {
+          let mut k = 0
+          for i in 0..<n {
+            if at(i) > limit { break }
+            k += 1
+          }
+          k
+        }
+        let mut total = 0.0
+        let mut count = 0
+        for j in 0..<n {
+          for i in 0..<n {
+            total += pair(i, j)
+            if i == j { continue }
+            count += first_big(i.to_f64() * 0.5)
+          }
+        }
+        println(total)
+        println(count)
+        let mut grid = [0.0, 0.0, 0.0, 0.0]
+        let f = fn(i: Int) { if i % 2 == 0 { xs[i] } else { -at(i) } }
+        for i in 0..<n { grid[i] = f(i) }
+        println(grid)
+    "#,
+        "1625\n18\n[100, -1, 100, -2]\n",
+        None,
+    );
+}
+
+#[test]
+fn inlined_closure_traps_keep_closure_spans() {
+    for (call, code, at) in [
+        ("hit(5)", "SHK-R007", "k + 1"),
+        ("div(0)", "SHK-R002", "10 / d"),
+        ("grow(Int.MAX)", "SHK-R001", "x + 1"),
+    ] {
+        let body = format!(
+            "
+          let xs = [1, 2, 3]
+          let hit = fn(k: Int) {{ xs[k + 1] }}
+          let div = fn(d: Int) {{ 10 / d }}
+          let grow = fn(x: Int) {{ x + 1 }}
+          let mut out = [0]
+          let mut seen = 0
+          defer {{ println(seen); println(out) }}
+          for i in 0..<3 {{
+            out[0] += hit(i - 1)
+            seen += 1
+            if i == 2 {{ out[0] = {call} }}
+          }}
+        "
+        );
+        compare(&body, "3\n[6]\n", Some((code, at)));
+    }
+}
+
+#[test]
+fn rebound_closures_and_changed_captures_are_not_reused() {
+    // The same loop sees a different closure value (and different captured
+    // values) on each outer iteration; cached code must not reuse a stale one.
+    compare(
+        r#"
+        let xs = [1.0, 2.0, 3.0]
+        let mut results = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for t in 0..<6 {
+          let k = t.to_f64()
+          let g = if t % 2 == 0 {
+            fn(i: Int) { xs[i] * k }
+          } else {
+            fn(i: Int) { xs[i] + k }
+          }
+          let mut s = 0.0
+          for i in 0..<xs.len() { s += g(i) }
+          results[t] = s
+        }
+        println(results)
+        let mut h = fn(i: Int) { i * 2 }
+        let mut acc = 0
+        for i in 0..<4 {
+          acc += h(i)
+          h = fn(j: Int) { j * 3 }
+        }
+        println(acc)
+    "#,
+        "[0, 9, 12, 15, 24, 21]\n18\n",
+        None,
+    );
+}
+
+#[test]
+fn inlined_closures_respect_the_call_depth_limit() {
+    // Near the 512-frame limit a numeric loop that calls closures must trap
+    // exactly where the tree-walking evaluator does.
+    let mut traps = 0;
+    for n in [505, 508, 509, 510, 511, 512] {
+        let src = format!(
+            r#"
+fn deep(n: Int, xs: Array[F64]) -> F64 {{
+  if n == 0 {{
+    let w = 2.0
+    let inner = fn(i: Int) {{ xs[i] * w }}
+    let outer = fn(i: Int) {{ inner(i) + 1.0 }}
+    let mut s = 0.0
+    for i in 0..<xs.len() {{ s += outer(i) }}
+    s
+  }} else {{
+    deep(n - 1, xs)
+  }}
+}}
+fn main() effects {{ Console }} {{
+  println(deep({n}, [1.0, 2.0, 3.0]))
+}}
+"#
+        );
+        let (out, trap) = agree(&src);
+        match trap {
+            Some((code, _)) => {
+                assert_eq!(code, "SHK-R005");
+                assert!(out.is_empty());
+                traps += 1;
+            }
+            None => assert_eq!(out, "15\n"),
+        }
+    }
+    // The boundary lies inside the tested range.
+    assert!(traps > 0 && traps < 6, "{traps}");
+}
+
+#[test]
+fn shared_arrays_are_read_only_on_the_numeric_path() {
+    // Arrays captured by closures or held by other frames can be read by the
+    // compiled loop but never written in place.
+    compare(
+        r#"
+        let base = [1.0, 2.0, 3.0]
+        let read = fn(i: Int) { base[i] }
+        let mut copy = base
+        for i in 0..<copy.len() {
+          copy[i] = read(i) * 10.0 + base[i]
+        }
+        println(base)
+        println(copy)
+        let scale = fn(k: F64) {
+          let mut local = base
+          for i in 0..<local.len() { local[i] = local[i] * k }
+          local[2]
+        }
+        let mut s = 0.0
+        for i in 0..<3 { s += scale(i.to_f64()) }
+        println(s)
+        println(base)
+    "#,
+        "[1, 2, 3]\n[11, 22, 33]\n9\n[1, 2, 3]\n",
+        None,
+    );
+}
+
+#[test]
+fn bulk_operations_reject_mismatched_shapes() {
+    for (call, message) in [
+        ("a.add([1.0])", "array lengths differ: 4 and 1"),
+        ("a.add_scaled(2.0, [])", "array lengths differ: 4 and 0"),
+        ("[true].select(a, a)", "array lengths differ: 1 and 4"),
+        (
+            "a.shift2d(3, 1, 0, 0.0)",
+            "invalid grid width 3 for 4 elements",
+        ),
+        ("a.roll2d(0, 1, 1)", "invalid grid width 0 for 4 elements"),
+        (
+            "a.stencil2d(2, [1.0], 0.0)",
+            "expected 9 stencil weights, got 1",
+        ),
+    ] {
+        let src = format!(
+            "fn main() effects {{ Console }} {{\n  let a = [1.0, 2.0, 3.0, 4.0]\n  println(a.scale(2.0))\n  let b = {call}\n  println(b)\n}}\n"
+        );
+        let program = parse(&src).unwrap();
+        let checked = check(&program).unwrap();
+        let mut out = vec![];
+        let error = checked.run(&mut out).unwrap_err();
+        assert_eq!(error.code, "SHK-R007");
+        assert_eq!(&src[error.span.start..error.span.end], call);
+        assert!(error.message.contains(message), "{}", error.message);
+        assert_eq!(String::from_utf8(out).unwrap(), "[2, 4, 6, 8]\n");
+    }
+}
+
+#[test]
+fn bulk_operations_report_derivatives_and_wide_empty_grids() {
+    compare(
+        r#"
+        println([2.0].grad(fn(x: Array[F64]) { [1.0, 2.0].scale(x[0])[1] }).is_err())
+        println([2.0].grad(fn(x: Array[F64]) { x.add([1.0])[0] }).is_err())
+        println([3.0].grad(fn(x: Array[F64]) { x[0] * x[0] }))
+        let empty: Array[F64] = []
+        println(empty.shift2d(Int.MAX, 1, 1, 0.0))
+        println(empty.stencil2d(Int.MAX, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 0.0))
+        println(empty.roll2d(Int.MAX, -1, Int.MIN))
+        println([1.0, 2.0].roll2d(1, Int.MIN, Int.MAX))
+    "#,
+        "true\ntrue\nOk([6])\n[]\n[]\n[]\n[2, 1]\n",
+        None,
+    );
+}
+
+#[test]
+fn nested_blocks_in_expressions_keep_evaluation_order() {
+    // A block in expression position may only bind lets: an assignment in a
+    // nested block (here after `x` was read, or to the index being written)
+    // must leave the numeric path rather than run out of order.
+    compare(
+        r#"
+        let mut x = 10
+        let mut y = 0
+        for _ in 0..<1 { y = x + { { x = 20; 1 } } }
+        println(y)
+        println(x)
+        let mut xs = [1.0, 2.0]
+        let mut i = 0
+        for _ in 0..<1 { xs[i] = { { i = 100; 9.0 } } }
+        println(xs)
+        println(i)
+        let mut z = 0.0
+        for k in 0..<3 { z += { let a = k.to_f64(); { let b = a * 2.0; b + 1.0 } } }
+        println(z)
+    "#,
+        "11\n20\n[9, 2]\n100\n9\n",
+        None,
+    );
+}

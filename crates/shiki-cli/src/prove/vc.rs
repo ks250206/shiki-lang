@@ -3,9 +3,13 @@
 //! machine bounds. Unknown constructs never become unconstrained successes.
 mod adt;
 mod arrays;
+mod bits;
 mod ghost;
 mod ground;
 mod ieee;
+mod induction;
+mod tables;
+mod text;
 use adt::{Data, Sort};
 use arrays::{ArrayTerm, Arrays, Bound, Value};
 use shiki_interpreter::{Checked, Ty};
@@ -27,18 +31,42 @@ pub struct Query {
     divisions: Vec<(std::ops::Range<usize>, String)>,
     ghost_rewrites: Vec<(std::ops::Range<usize>, String)>,
     ghost_unfoldings: Vec<String>,
+    // Postcondition axioms of ghost fns quantified over a datatype, in
+    // order (ADR 0089).
+    datatype_axioms: Vec<std::ops::Range<usize>>,
     pub ground: Vec<String>,
     pub dependencies: BTreeSet<String>,
     pub admissible: Option<String>,
+    /// The admissibility query with every opaque input map and set made a
+    /// real finite one (ADR 0092): a model of the plain query may be an
+    /// input that cannot exist.
+    pub admissible_concrete: Option<String>,
+    /// An input holds a value whose model may be unreal (nested maps or
+    /// sets, invariants that could not be stated): a model of the
+    /// admissibility query is no legal input.
+    pub admissible_relaxed: bool,
     pub inputs: Vec<String>,
     pub constructors: BTreeMap<String, String>,
     pub obligations: Vec<(&'static str, Span)>,
     /// Ghost calls outside quantifiers: function, call site and SMT term,
     /// whose model values accompany a counterexample (ADR 0074).
     pub calls: Vec<(String, Span, String)>,
+    /// Calls whose result is described only by the callee's postconditions
+    /// (a recursive or early-return callee) although the callee declares
+    /// none: function and first call site (ADR 0094).
+    pub uncontracted: Vec<(String, Span)>,
     /// The query reasons about multisets of arrays (ADR 0083): if the
     /// disjunction of all obligations stalls, check them one at a time.
     split: bool,
+    /// The query multiplies two non-constant integers or divides by a
+    /// non-constant: a timeout gets guidance for nonlinear arithmetic.
+    pub nonlinear: bool,
+    /// Facts that make each opaque top-level map or set a real finite one
+    /// (ADR 0092), asserted only when reading a counterexample.
+    witnesses: Vec<String>,
+    /// An opaque value holds a map or set inside another value: a model
+    /// may give it a length that no real value has.
+    pub relaxed: bool,
 }
 impl Query {
     /// One query per obligation: the same assertions with `badK` asserted
@@ -59,6 +87,21 @@ impl Query {
     // Retain all IEEE comparisons, special values and rounding semantics.
     // Only relax the result of division, leaving extra possible values. Thus
     // UNSAT proves the original property, but a SAT result needs exact replay.
+    /// `script` with every opaque map and set restricted to a real finite
+    /// value of at most a few entries (ADR 0092). A model of it is a genuine
+    /// counterexample; UNSAT only means none of that size exists.
+    pub fn concrete(&self, script: &str) -> Option<String> {
+        if self.witnesses.is_empty() {
+            return None;
+        }
+        let at = script.rfind("(check-sat)")?;
+        Some(format!(
+            "{}{}{}",
+            &script[..at],
+            self.witnesses.concat(),
+            &script[at..]
+        ))
+    }
     pub fn interval_query(&self) -> Option<String> {
         if self.divisions.is_empty() {
             return None;
@@ -97,6 +140,34 @@ impl Query {
         }
         out.push_str(&self.smt[check..]);
         Some(out)
+    }
+}
+impl Query {
+    /// The same query without the postcondition axioms of ghost fns that
+    /// quantify over a datatype (ADR 0089). Z3 4.8 rarely builds a model
+    /// for such an axiom next to a recursive definition, so a refutable
+    /// query ran out of time. Dropping hypotheses keeps UNSAT a proof. A
+    /// model still interprets every ghost fn by its definition, so each
+    /// violated obligation is evaluated on concrete values.
+    pub fn strip_datatype_axioms(&self, smt: &str) -> String {
+        let mut out = String::with_capacity(smt.len());
+        let mut next = 0;
+        for range in &self.datatype_axioms {
+            if range.start >= smt.len() {
+                break;
+            }
+            out.push_str(&smt[next..range.start]);
+            next = range.end.min(smt.len());
+        }
+        out.push_str(&smt[next..]);
+        out
+    }
+
+    pub fn refutation_query(&self) -> Option<String> {
+        if self.datatype_axioms.is_empty() {
+            return None;
+        }
+        Some(self.strip_datatype_axioms(&self.smt))
     }
 }
 pub struct Unsupported {
@@ -159,24 +230,50 @@ struct Vc<'a> {
     // (recursive or early return). Its own proof shows that evaluating them
     // cannot fail, so their internal checks are facts here (ADR 0083).
     summary: bool,
+    // The program has an enum measure: constructors and patterns of
+    // recursive datatypes assert the size of their values (ADR 0089).
+    structural: bool,
+    // Datatypes whose size function `rank<i>` is declared.
+    ranks: BTreeSet<usize>,
+    // Ground facts about sizes, each asserted once.
+    facts: BTreeSet<String>,
+    // The body calls a lemma.
+    steps: bool,
+    // The 64-bit vector tied to each Int term of a bitwise operator.
+    int_vectors: BTreeMap<String, String>,
+    // Translating the invariant of an opaque guarded value (ADR 0092).
+    invariant: bool,
+    // That invariant has an obligation that is not a runtime trap.
+    untrusted: bool,
+    // Translating code that never runs: a helper inlined into a contract,
+    // or a ghost `assert`. Its values may be mathematical (a ghost result,
+    // an unbuilt `s + s`), so no fact that only real values satisfy holds.
+    unexecuted: bool,
+    // Storage of arrays that exist at run time (parameters of a runtime
+    // function, arrays the executed body builds or receives): their Int
+    // elements are machine integers wherever they are read (ADR 0092).
+    real_arrays: BTreeSet<String>,
+    // Invariants of opaque inputs were assumed: `--strict` checks that
+    // some input satisfies them (an admissibility query).
+    assumed_invariants: bool,
 }
+
+/// Checks whose failure traps at run time: a `try_from` that returned `Ok`
+/// evaluated its predicate past every one of them (ADR 0092).
+const TRAPS: [&str; 6] = [
+    "overflow",
+    "zero divisor",
+    "shift amount",
+    "array bounds",
+    "slice bounds",
+    "unwrap",
+];
 fn integer(n: i64) -> String {
     if n < 0 {
         format!("(- {})", n.unsigned_abs())
     } else {
         n.to_string()
     }
-}
-
-// UTF-8 hex is injective and never contains SMT escapes. Only equality,
-// disequality and patterns can observe a string in the verification subset.
-fn text_literal(value: &str) -> String {
-    let mut term = String::from("\"");
-    for b in value.as_bytes() {
-        write!(term, "{b:02x}").unwrap();
-    }
-    term.push('"');
-    term
 }
 
 fn finite(v: &str) -> String {
@@ -212,14 +309,21 @@ pub fn generate(
             divisions: vec![],
             ghost_rewrites: vec![],
             ghost_unfoldings: vec![],
+            datatype_axioms: vec![],
             ground: vec![],
             dependencies: BTreeSet::new(),
             admissible: None,
+            admissible_concrete: None,
+            admissible_relaxed: false,
             inputs: vec![],
             constructors: BTreeMap::new(),
             obligations: vec![],
             calls: vec![],
+            uncontracted: vec![],
             split: false,
+            nonlinear: false,
+            witnesses: vec![],
+            relaxed: false,
         },
         id: 0,
         env: Env::new(),
@@ -237,6 +341,21 @@ pub fn generate(
         prefixes: BTreeSet::new(),
         multisets: (false, false),
         summary: false,
+        structural: program
+            .functions
+            .iter()
+            .chain(program.impls.iter().flat_map(|i| &i.methods))
+            .filter_map(|f| f.decreases.as_ref())
+            .any(|m| matches!(checked.type_at(m.span), Some(Ty::Named(..)))),
+        ranks: BTreeSet::new(),
+        facts: BTreeSet::new(),
+        steps: false,
+        int_vectors: BTreeMap::new(),
+        invariant: false,
+        untrusted: false,
+        unexecuted: false,
+        real_arrays: BTreeSet::new(),
+        assumed_invariants: false,
     };
     build(&mut v).map_err(|reason| Unsupported {
         reason,
@@ -288,6 +407,9 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
                 sort.name()
             )
             .unwrap();
+            if !f.ghost {
+                v.real_arrays.insert(storage.clone());
+            }
             let array = v.parameter_array(sort, len, storage, true);
             v.arrays.insert(n.text.clone(), (array, false));
             continue;
@@ -301,16 +423,22 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
         let t = v.expr(e)?;
         v.assume(&t);
     }
-    if strict && !f.requires.is_empty() {
-        v.query.admissible = Some(format!(
+    // Assumed invariants of inputs are preconditions too: an unsatisfiable
+    // invariant makes every obligation vacuous (ADR 0092).
+    if strict && (!f.requires.is_empty() || v.assumed_invariants) {
+        let prefix = v.query.strip_datatype_axioms(&v.query.smt);
+        let pre = format!(
             "{}{}(assert {})\n(check-sat)\n",
-            v.query.smt,
+            prefix,
             v.prefix_equations(),
             v.path
-        ));
+        );
+        v.query.admissible_concrete = v.query.concrete(&pre);
+        v.query.admissible_relaxed = v.query.relaxed;
+        v.query.admissible = Some(pre);
     }
     if let Some(m) = &f.decreases {
-        let term = v.expr(m)?;
+        let term = v.measure_term(m)?;
         v.require(format!("(>= {term} 0)"), m.span, "nonnegative measure");
         v.measure = Some(term);
     }
@@ -340,10 +468,14 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     if v.query.ground.len() > 256 {
         return Err("closed IEEE evidence limit");
     }
-    if (strict || f.ghost) && v.query.obligations.is_empty() {
+    if (strict || f.ghost || v.steps) && v.query.obligations.is_empty() {
         // Every node was lowered successfully and no operation could trap.
-        let kind = if f.ghost {
+        let kind = if f.lemma {
+            "lemma"
+        } else if f.ghost {
             "ghost definition"
+        } else if v.steps {
+            "lemma call"
         } else {
             "total expression"
         };
@@ -389,14 +521,39 @@ impl<'a> Vc<'a> {
             self.sort(span)
         }
     }
+    /// Whether values built here exist at run time: the executed body, or
+    /// the predicate of a `try_from` that returned `Ok`. Contracts, code
+    /// inlined into them, ghost asserts, ghost fns and quantifiers may hold
+    /// mathematical values (ADR 0092).
+    fn executed(&self) -> bool {
+        (!self.in_spec || self.invariant) && !self.unexecuted && !self.mathematical()
+    }
+    /// Whether Int elements of `array` read here are machine integers.
+    fn machine_elements(&self, array: &arrays::ArrayTerm) -> bool {
+        array.sort == Sort::Int && !self.root.ghost && self.real_arrays.contains(&array.storage)
+    }
     fn fresh(&mut self, sort: Sort) -> String {
-        let term = self.unbounded(sort);
+        // A loop or call result inside code that never runs may hold
+        // mathematical values: no domain, and no model is an execution.
+        if self.unexecuted {
+            let term = self.declare(sort);
+            self.query.relaxed = true;
+            self.track_opaque(&term, sort, false);
+            return term;
+        }
+        let term = self.declare(sort);
         if let Some(test) = sort.domain(&term) {
             writeln!(self.query.smt, "(assert {test})").unwrap();
         }
+        self.track_opaque(&term, sort, true);
         term
     }
     fn unbounded(&mut self, sort: Sort) -> String {
+        let term = self.declare(sort);
+        self.track_opaque(&term, sort, false);
+        term
+    }
+    fn declare(&mut self, sort: Sort) -> String {
         let term = format!("v{}", self.id);
         self.id += 1;
         writeln!(self.query.smt, "(declare-const {term} {})", sort.name()).unwrap();
@@ -436,6 +593,13 @@ impl<'a> Vc<'a> {
     fn require(&mut self, term: String, s: Span, desc: &'static str) {
         // A definition's obligations belong to the ghost fn's own proof.
         if self.defining {
+            return;
+        }
+        // The invariant of an opaque value: its trap checks passed when it
+        // was built; anything else was never checked (ADR 0092).
+        if self.invariant {
+            self.untrusted |= !TRAPS.contains(&desc);
+            self.assume(&term);
             return;
         }
         if self.summary {
@@ -554,8 +718,27 @@ impl<'a> Vc<'a> {
         }
         Ok(result)
     }
+    /// `x op= v` on a binding or a field of the given sort.
+    fn compound(&mut self, op: &str, old: &str, new: &str, sort: Sort, s: Span) -> Result<String> {
+        let op = op.strip_suffix('=').unwrap_or(op);
+        match sort {
+            Sort::Int => self.arithmetic(op, old, new, s),
+            Sort::F64 => self.float(op, old, new, s),
+            Sort::Bits(w) => self.fixed_binary(op, old, new, w, s),
+            _ => Err("compound assignments require a number"),
+        }
+    }
     fn arithmetic(&mut self, op: &str, l: &str, r: &str, s: Span) -> Result<String> {
+        // Products of two unknowns, and quotients by an unknown, are
+        // nonlinear: Z3 may need more time or a lemma (ADR 0092).
+        let constant = |t: &str| ground::signed(t).is_some();
+        match op {
+            "*" if !constant(l) && !constant(r) => self.query.nonlinear = true,
+            "/" | "%" if !constant(r) => self.query.nonlinear = true,
+            _ => {}
+        }
         let value = match op {
+            "&" | "|" | "^" | "<<" | ">>" => return self.int_bitwise(op, l, r, s),
             "+" | "-" | "*" => format!("({op} {l} {r})"),
             "/" | "%" => {
                 self.require(format!("(not (= {r} 0))"), s, "zero divisor");
@@ -708,17 +891,29 @@ impl<'a> Vc<'a> {
                     let (old, b, m) = self.env.get(&n.text).cloned().ok_or("unbound assignment")?;
                     let mut new = self.expr(rhs)?;
                     if op != "=" {
-                        new = match b {
-                            Sort::Int => self.arithmetic(&op[..1], &old, &new, n.span)?,
-                            Sort::F64 => self.float(&op[..1], &old, &new, n.span)?,
-                            _ => return Err("compound assignments require Int or F64"),
-                        };
+                        new = self.compound(op, &old, &new, b, n.span)?;
                     }
                     self.env.insert(n.text.clone(), (new, b, m));
                 }
                 Statement::Assert(e) => {
-                    let t = self.expr(e)?;
-                    self.require(t, e.span, "assertion");
+                    // A ghost assert is erased at run time: its values are
+                    // never built (ADR 0092).
+                    // So is a quantifier: it evaluates to true at run time,
+                    // and the rest of a `||` or `if` around it never runs.
+                    // Entering spec mode for a runtime ghost/quantified assert
+                    // also blocks direct assignments and early exits inside it.
+                    let ghost = self.checked.ghost_clause(e)
+                        || e.any(&mut |n| matches!(n.kind, ExprKind::Quantifier(..)));
+                    let unexecuted = self.unexecuted;
+                    let in_spec = self.in_spec;
+                    self.unexecuted |= ghost;
+                    if ghost && !self.f.ghost {
+                        self.in_spec = true;
+                    }
+                    let t = self.expr(e);
+                    self.unexecuted = unexecuted;
+                    self.in_spec = in_spec;
+                    self.require(t?, e.span, "assertion");
                 }
                 Statement::Discard(e) => {
                     self.value(e)?;
@@ -788,8 +983,8 @@ impl<'a> Vc<'a> {
         }
         (self.env, self.arrays, self.path) = head;
         self.assume(&format!("(not {test})"));
-        self.exits(breaks);
         self.in_spec = false;
+        self.exits(breaks);
         Ok("true".into())
     }
 
@@ -950,8 +1145,10 @@ impl<'a> Vc<'a> {
         let head = (self.env.clone(), self.arrays.clone(), self.path.clone());
         self.assume(&format!("(< {k} {hi})"));
         self.bind_loop(pattern, &k, array.as_ref())?;
+        // Elements of a real array are machine integers; inside code that
+        // never runs (a helper inlined into a contract) an array may be mathematical.
         if let Some(a) = &array
-            && a.sort == Sort::Int
+            && self.machine_elements(a)
         {
             let element = format!("(select {} {k})", a.storage);
             self.assume(&bounded(&element));
@@ -988,6 +1185,7 @@ impl<'a> Vc<'a> {
         self.unbind_loop(pattern);
         (self.env, self.arrays, self.path) = head;
         self.assume(&format!("(= {k} {hi})"));
+        self.in_spec = false;
         self.exits(breaks);
         // Without iterations the loop changes nothing.
         self.join_arrays(&before_arrays, &guard);
@@ -1008,7 +1206,6 @@ impl<'a> Vc<'a> {
                 Sort::Bool,
             )
         };
-        self.in_spec = false;
         Ok("true".into())
     }
 
@@ -1161,6 +1358,20 @@ impl<'a> Vc<'a> {
         {
             return Err("expected a direct pure call");
         }
+        // A contract or lemma of a callee of an invariant is not established by the
+        // run of `try_from` (its ghost clauses are erased, ADR 0092).
+        if self.invariant
+            && (callee.ghost
+                || callee.lemma
+                || !callee.requires.is_empty()
+                || !callee.ensures.is_empty()
+                || callee.decreases.is_some())
+        {
+            return Err("invariants calling functions with contracts are not assumed");
+        }
+        if callee.lemma {
+            return self.lemma_call(callee, args, site).map(Value::Scalar);
+        }
         if callee.ghost {
             return self.ghost_call(callee, args, site).map(Value::Scalar);
         }
@@ -1177,6 +1388,16 @@ impl<'a> Vc<'a> {
         let early = callee
             .body
             .any(&mut |n| matches!(n.kind, ExprKind::Return(_)));
+        // An early-return callee becomes an unconstrained result here: an
+        // invariant using it cannot be stated (ADR 0092).
+        if self.invariant && early {
+            return Err("invariants calling early-return functions are not assumed");
+        }
+        // Its contract was proven for real arguments only; one in a contract
+        // may be mathematical (a ghost result, an unbuilt `s + s`).
+        if early && (self.in_spec || self.unexecuted) {
+            return Err("early-return calls in contracts are unsupported");
+        }
         let direct = std::ptr::eq(self.f, callee);
         let recursive = direct || callee.decreases.is_some() && self.reaches(callee);
         // Inside a quantifier a call is inlined into one closed term. A
@@ -1187,7 +1408,7 @@ impl<'a> Vc<'a> {
             );
         }
         if recursive {
-            if self.in_spec {
+            if self.in_spec || self.unexecuted {
                 return Err("recursive calls in contracts are unsupported");
             }
             if self.measure.is_none() || callee.decreases.is_none() {
@@ -1207,12 +1428,15 @@ impl<'a> Vc<'a> {
         // switching to an environment containing only the callee's parameters.
         let mut next = Env::new();
         let mut arrays = Arrays::new();
+        // Types come from the arguments: generated functions (a newtype's
+        // `try_from`) give their parameters the span of the type's name,
+        // which also carries other types (ADR 0092).
         for ((param, _), arg) in callee.params.iter().zip(args) {
-            if matches!(self.checked.type_at(param.span), Some(Ty::Array(_))) {
+            if matches!(self.checked.type_at(arg.span), Some(Ty::Array(_))) {
                 arrays.insert(param.text.clone(), (self.array(arg)?, false));
             } else {
                 let term = self.expr(arg)?;
-                next.insert(param.text.clone(), (term, self.sort(param.span)?, false));
+                next.insert(param.text.clone(), (term, self.sort(arg.span)?, false));
             }
         }
         let outer = std::mem::replace(&mut self.env, next);
@@ -1234,7 +1458,7 @@ impl<'a> Vc<'a> {
             );
         }
         if let Some(m) = &callee.decreases {
-            let next = self.expr(m)?;
+            let next = self.measure_term(m)?;
             if recursive {
                 let prev = caller_measure
                     .as_ref()
@@ -1255,6 +1479,20 @@ impl<'a> Vc<'a> {
         self.erased(callee)?;
         let result = if recursive || early {
             self.query.dependencies.insert(callee.name.text.clone());
+            // Nothing is known about this result. Name the callee when the
+            // proof fails (ADR 0094).
+            if callee.ensures.is_empty()
+                && self.checked.type_at(site) != Some(&Ty::Unit)
+                && !self
+                    .query
+                    .uncontracted
+                    .iter()
+                    .any(|(n, _)| *n == callee.name.text)
+            {
+                self.query
+                    .uncontracted
+                    .push((callee.name.text.clone(), site));
+            }
             match output {
                 Ok(sort) => Value::Scalar(self.fresh(sort)),
                 Err(element) => Value::Array(self.opaque(element)),
@@ -1263,7 +1501,17 @@ impl<'a> Vc<'a> {
             let initial = self.env.clone();
             let initial_arrays = self.arrays.clone();
             self.in_spec = false;
-            let result = self.value(&callee.body)?;
+            // A helper called from a contract never runs; one called from
+            // an invariant ran inside `try_from` (ADR 0092).
+            let unexecuted = self.unexecuted;
+            self.unexecuted |= was_spec && !self.invariant;
+            let result = match self.validated(callee, site) {
+                Ok(Some(term)) => Ok(Value::Scalar(term)),
+                Ok(None) => self.value(&callee.body),
+                Err(e) => Err(e),
+            };
+            self.unexecuted = unexecuted;
+            let result = result?;
             self.in_spec = true;
             self.env = initial;
             self.arrays = initial_arrays;
@@ -1313,23 +1561,32 @@ impl<'a> Vc<'a> {
         match &e.kind {
             Lit(Literal::Unit) => Ok("true".into()),
             Lit(Literal::Bool(b)) => Ok(b.to_string()),
-            Lit(Literal::Int(_)) if matches!(self.checked.type_at(e.span), Some(Ty::Fixed(_))) => {
-                Err("unsupported fixed-width integer")
-            }
-            Lit(Literal::Int(i)) => Ok(integer(*i)),
+            Lit(Literal::Int(i)) => match self.fixed(e.span) {
+                Some(w) => self.fixed_int(*i, w),
+                None => Ok(integer(*i)),
+            },
+            Lit(Literal::Fixed(n)) if !self.terms => bits::fixed_literal(n),
             Lit(Literal::Float(x)) => Ok(ground::literal(*x)),
-            Lit(Literal::String(s)) => Ok(text_literal(s)),
+            Lit(Literal::String(s)) => text::literal(s),
             Var(n) => match n.text.as_str() {
                 "Int.MIN" | "I64.MIN" => Ok("(- 9223372036854775808)".into()),
                 "Int.MAX" | "I64.MAX" => Ok("9223372036854775807".into()),
                 _ => match self.env.get(&n.text) {
                     Some(entry) => Ok(entry.0.clone()),
-                    None => self.construct(e.span, n, &[]),
+                    None => match self.fixed_limit(&n.text) {
+                        Some(limit) if !self.terms => Ok(limit),
+                        _ => self.construct(e.span, n, &[]),
+                    },
                 },
             },
             Block(stmts, tail) => self.block(stmts, tail.as_deref()),
             Unary(op, _) if matches!(op.as_str(), "yield" | "defer") => {
                 Err("unsupported generator or defer statement")
+            }
+            Unary(op, x) if matches!(op.as_str(), "~" | "-") && self.fixed(x.span).is_some() => {
+                let w = self.fixed(x.span).expect("fixed width");
+                let t = self.expr(x)?;
+                self.fixed_unary(op, &t, w, e.span)
             }
             Unary(op, x) if op == "~" => {
                 if self.checked.type_at(x.span) != Some(&Ty::Int) {
@@ -1371,9 +1628,11 @@ impl<'a> Vc<'a> {
             }
             Binary(op, l, r) => {
                 if self.checked.type_at(l.span) == Some(&Ty::String)
-                    && !matches!(op.as_str(), "==" | "!=")
+                    && !matches!(op.as_str(), "==" | "!=" | "+")
                 {
-                    return Err("strings only support equality in the verifier");
+                    return Err(
+                        "strings support ==, != and + in the verifier; ordering is outside the subset",
+                    );
                 }
                 let a = self.expr(l)?;
                 if op == "&&" || op == "||" {
@@ -1388,6 +1647,21 @@ impl<'a> Vc<'a> {
                 let b = self.expr(r)?;
                 if self.checked.type_at(l.span) == Some(&Ty::F64) {
                     return self.float(op, &a, &b, e.span);
+                }
+                if let Some(w) = self.fixed(l.span) {
+                    return self.fixed_binary(op, &a, &b, w, e.span);
+                }
+                if self.checked.type_at(l.span) == Some(&Ty::String) && op == "+" {
+                    if self.terms {
+                        return Err("string operations are unsupported in proof terms");
+                    }
+                    let joined = self.define(format!("(str.++ {a} {b})"), Sort::Text);
+                    // An executed concatenation built a string that exists;
+                    // one in a contract or a ghost term is never built.
+                    if self.executed() {
+                        self.assume(&format!("(<= (str.len {joined}) 9223372036854775807)"));
+                    }
+                    return Ok(joined);
                 }
                 let op = match op.as_str() {
                     "==" => "=",
@@ -1444,6 +1718,16 @@ impl<'a> Vc<'a> {
             Method(base, _, _) if matches!(self.checked.type_at(base.span), Some(Ty::Dyn(..))) => {
                 Err(DYNAMIC_DISPATCH)
             }
+            Method(base, name, args)
+                if matches!(
+                    self.checked.type_at(base.span),
+                    Some(Ty::Option(_) | Ty::Result(..))
+                ) && (name.text == "unwrap" && args.is_empty()
+                    || name.text == "expect" && args.len() == 1)
+                    && !self.is_slice(base) =>
+            {
+                self.unwrap(base, args, e.span)
+            }
             Method(base, name, _)
                 if matches!(
                     self.checked.type_at(base.span),
@@ -1476,6 +1760,12 @@ impl<'a> Vc<'a> {
             Method(..) if self.is_slice(e) => Err(
                 "a slice must be unwrapped with unwrap, expect or unwrap_or, or tested with is_some or is_none",
             ),
+            Method(base, name, args) if self.checked.type_at(base.span) == Some(&Ty::String) => {
+                self.text_method(base, &name.text, args, e.span)
+            }
+            Method(base, name, args) if self.is_table(base) => {
+                self.table_method(base, &name.text, args)
+            }
             Method(base, name, args)
                 if args.is_empty() && matches!(name.text.as_str(), "len" | "is_empty") =>
             {
@@ -1498,6 +1788,9 @@ impl<'a> Vc<'a> {
             Method(base, name, args) if name.text == "unwrap_or" && args.len() == 1 => {
                 self.unwrap_or(base, &args[0])
             }
+            Method(base, name, args) if args.is_empty() && name.text == "value" => {
+                self.newtype_value(base)
+            }
             Method(base, name, args) if args.is_empty() => self.inspect_tag(base, &name.text),
             Index(base, index) => {
                 let array = self.array(base)?;
@@ -1519,8 +1812,9 @@ impl<'a> Vc<'a> {
                 );
                 let value = self.define(format!("(select {} {i})", array.storage), array.sort);
                 // Elements of real arrays are machine integers. A ghost fn's
-                // array parameters are mathematical (ADR 0074).
-                if array.sort == Sort::Int && !self.root.ghost {
+                // array parameters (ADR 0074) and arrays built by code that
+                // never runs (ADR 0092) are mathematical.
+                if self.machine_elements(&array) {
                     self.assume(&bounded(&value));
                 }
                 Ok(value)
@@ -1530,6 +1824,11 @@ impl<'a> Vc<'a> {
                     Value::Scalar(term) => Ok(term),
                     Value::Array(_) => Err("expected a scalar result"),
                 }
+            }
+            Call(n, args)
+                if args.is_empty() && matches!(n.text.as_str(), "Map.new" | "Set.new") =>
+            {
+                self.empty_table(e.span)
             }
             Call(n, args) => self.construct(e.span, n, args),
             _ => Err("outside the supported verification subset"),

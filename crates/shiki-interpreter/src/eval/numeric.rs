@@ -100,12 +100,6 @@ fn overflow(span: Span) -> Diagnostic {
     Diagnostic::new("SHK-R001", span, "integer overflow")
 }
 
-impl Frame {
-    fn execute(&mut self) -> Fallible<()> {
-        execute_ops(&self.code, &mut self.words, &mut self.arrays)
-    }
-}
-
 fn execute_ops(code: &[Op], w: &mut [u64], a: &mut [Option<Arc<Packed>>]) -> Fallible<()> {
     use Op::*;
     let mut pc = 0;
@@ -223,27 +217,52 @@ fn execute_ops(code: &[Op], w: &mut [u64], a: &mut [Option<Arc<Packed>>]) -> Fal
     Ok(())
 }
 
+/// Where a template finds a value each time it runs.
+#[derive(Clone)]
+enum Source {
+    /// An environment binding. A writable binding is moved into its register
+    /// and written back; one in an immutable captured frame is only read.
+    Local(String, bool),
+    /// A value captured by an inlined closure: the closure is the
+    /// environment binding `path[0]`, then each further name in its captures.
+    Captured(Vec<String>, String),
+}
+
+fn same(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (Source::Local(x, _), Source::Local(y, _)) => x == y,
+        (Source::Captured(p, x), Source::Captured(q, y)) => p == q && x == y,
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Template {
     code: Vec<Op>,
     init_words: Vec<u64>,
     num_arrays: usize,
-    captures: Vec<(String, Reg)>,
+    captures: Vec<(Source, Reg)>,
+    /// Inlined closures by path and definition (ADR 0090).
+    guards: Vec<(Vec<String>, usize)>,
+    /// Nesting of inlined calls: the evaluator's depth limit still applies.
+    calls: usize,
 }
 
 pub(super) enum CacheEntry {
     Reject,
     Compiled(Vec<Template>),
+    /// Attempts that failed only because a called closure could not be
+    /// inlined. The same closure usually comes back, so give up after a few.
+    Uninlined(u8),
 }
+
+// Compile attempts for a loop whose closure calls keep failing to inline.
+const INLINE_RETRIES: u8 = 8;
+
+/// The evaluator's call depth limit (SHK-R005).
+const MAX_DEPTH: usize = 512;
 
 pub(super) type Cache = HashMap<(usize, Span), CacheEntry>;
-
-#[derive(Clone, Copy)]
-struct Capture<'a> {
-    scope: usize,
-    name: &'a str,
-    reg: Reg,
-}
 
 struct LoopCtx {
     label: Option<String>,
@@ -252,64 +271,118 @@ struct LoopCtx {
     continues: Vec<usize>,
 }
 
-struct Compiler<'a, 'e> {
+/// An inlined closure body: its parameters and lets are the locals from
+/// `barrier`, and every other name is one of its captures.
+struct Inline<'e> {
+    path: Vec<String>,
+    captures: &'e super::Scope,
+    barrier: usize,
+}
+
+// Closures inlined within one another: deeper calls use the evaluator.
+const INLINE_DEPTH: usize = 4;
+
+struct Compiler<'e> {
     env: &'e Env,
     // Fixed-width literals (`let b: U8 = 200`) stay in the evaluator.
     literals: &'e HashMap<Span, Width>,
-    locals: Vec<(&'a str, Reg)>,
-    captures: Vec<Capture<'a>>,
+    locals: Vec<(&'e str, Reg)>,
+    captures: Vec<(Source, Reg)>,
+    guards: Vec<(Vec<String>, usize)>,
+    inlines: Vec<Inline<'e>>,
+    calls: usize,
+    // Array registers that only alias immutable values and are never written.
+    borrowed: Vec<usize>,
     loops: Vec<LoopCtx>,
     frame: Frame,
     dynamic_reject: bool,
+    // Set when inlining a closure call failed (ADR 0090).
+    uninlined: bool,
 }
 
-fn execute_template(tmpl: &Template, env: &mut Env) -> Option<Fallible<()>> {
-    // Resolve every capture in `env` and verify its runtime type matches the template.
-    let mut resolved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
-    let mut words = tmpl.init_words.clone();
-    for (name, reg) in &tmpl.captures {
-        let (scope, value) = env
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, s)| s.get(name.as_str()).map(|v| (i, v)))?;
-        match reg.ty {
-            Array(k) => {
-                if matches!(env[scope], super::ScopeFrame::Shared(_)) {
-                    return None;
-                }
-                match value {
-                    Value::Array(Buffer::Packed(xs), 1) if xs.kind == k => {}
-                    Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => {}
-                    _ => return None,
-                }
-            }
-            EmptyArray => {
-                if matches!(env[scope], super::ScopeFrame::Shared(_)) {
-                    return None;
-                }
-                match value {
-                    Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => {}
-                    _ => return None,
-                }
-            }
-            Scalar(k) => {
-                let (actual_k, w) = Kind::scalar(value)?;
-                if actual_k != k {
-                    return None;
-                }
-                words[reg.id] = w;
-            }
-        }
-        resolved.push((scope, name.as_str(), *reg));
+fn closure<'v>(env: &'v Env, path: &[String]) -> Option<&'v Value> {
+    let (first, rest) = path.split_first()?;
+    let mut value = env.iter().rev().find_map(|s| s.get(first))?;
+    for name in rest {
+        let Value::Closure(_, captures, _) = value else {
+            return None;
+        };
+        value = captures.get(name)?;
     }
+    Some(value)
+}
 
+/// The register type of a value, or None outside the numeric subset.
+fn kind_of(value: &Value) -> Option<Type> {
+    match value {
+        Value::Array(Buffer::Packed(xs), 1) => Some(Array(xs.kind)),
+        Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => Some(EmptyArray),
+        _ => Kind::scalar(value).map(|(k, _)| Scalar(k)),
+    }
+}
+
+fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fallible<()>> {
+    // A call at the evaluator's depth limit must trap as it would there.
+    if depth + tmpl.calls > MAX_DEPTH {
+        return None;
+    }
+    for (path, id) in &tmpl.guards {
+        match closure(env, path)? {
+            Value::Closure(c, ..) if Arc::as_ptr(c) as usize == *id => {}
+            _ => return None,
+        }
+    }
+    // Resolve every capture in `env` and verify its runtime type matches the template.
+    let mut words = tmpl.init_words.clone();
     let mut arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
-    for &(scope, name, reg) in &resolved {
+    let mut moved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
+    for (source, reg) in &tmpl.captures {
+        let (value, writable) = match source {
+            Source::Local(name, shared) => {
+                let (scope, value) = env
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, s)| s.get(name.as_str()).map(|v| (i, v)))?;
+                if matches!(env[scope], super::ScopeFrame::Shared(_)) != *shared {
+                    return None;
+                }
+                if !*shared {
+                    moved.push((scope, name.as_str(), *reg));
+                }
+                (value, !*shared)
+            }
+            Source::Captured(path, name) => {
+                let Value::Closure(_, captures, _) = closure(env, path)? else {
+                    return None;
+                };
+                (captures.get(name)?, false)
+            }
+        };
+        let ty = kind_of(value)?;
+        match (reg.ty, ty) {
+            (Array(k), Array(actual)) if k == actual => {
+                if !writable {
+                    let Value::Array(Buffer::Packed(xs), 1) = value else {
+                        unreachable!()
+                    };
+                    arrays[reg.id] = Some(Arc::clone(xs));
+                }
+            }
+            (Array(_), EmptyArray) if writable => {}
+            (EmptyArray, EmptyArray) => {}
+            (Scalar(k), Scalar(actual)) if k == actual => {
+                words[reg.id] = Kind::scalar(value)?.1;
+            }
+            _ => return None,
+        }
+    }
+    // Move (don't clone) writable arrays into registers: a uniquely held
+    // array must stay unique. Restore every binding on errors too, for outer defers.
+    for &(scope, name, reg) in &moved {
         if let Array(k) = reg.ty {
             let value = env[scope].get_mut(name).unwrap();
-            let taken = std::mem::replace(value, UNIT);
-            let packed = match taken {
+            let packed = match std::mem::replace(value, UNIT) {
                 Value::Array(Buffer::Packed(xs), 1) => xs,
                 Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => Arc::new(Packed::empty(k)),
                 _ => unreachable!(),
@@ -317,10 +390,8 @@ fn execute_template(tmpl: &Template, env: &mut Env) -> Option<Fallible<()>> {
             arrays[reg.id] = Some(packed);
         }
     }
-
     let result = execute_ops(&tmpl.code, &mut words, &mut arrays);
-
-    for (scope, name, reg) in resolved {
+    for (scope, name, reg) in moved {
         if let Some(slot) = env[scope].get_mut(name) {
             match reg.ty {
                 Array(_) => {
@@ -344,6 +415,7 @@ pub(super) fn run(
     env: &mut Env,
     literals: &HashMap<Span, Width>,
     cache: &mut Cache,
+    depth: usize,
 ) -> Option<Fallible<()>> {
     let key = (expr as *const Expr as usize, expr.span);
     if let Some(entry) = cache.get(&key) {
@@ -351,87 +423,83 @@ pub(super) fn run(
             CacheEntry::Reject => return None,
             CacheEntry::Compiled(tmpls) => {
                 for tmpl in tmpls {
-                    if let Some(res) = execute_template(tmpl, env) {
+                    if let Some(res) = execute_template(tmpl, env, depth) {
                         return Some(res);
                     }
                 }
+                // Near the call depth limit no template runs; recompiling
+                // would only add another that does not either.
+                if tmpls.iter().all(|t| depth + t.calls > MAX_DEPTH) {
+                    return None;
+                }
             }
+            CacheEntry::Uninlined(_) => {}
         }
     }
+    #[cfg(test)]
+    tests::COMPILES.with(|c| c.set(c.get() + 1));
     let mut compiler = Compiler {
         env,
         literals,
         locals: vec![],
         captures: vec![],
+        guards: vec![],
+        inlines: vec![],
+        calls: 0,
+        borrowed: vec![],
         loops: vec![],
         frame: Frame::default(),
         dynamic_reject: false,
+        uninlined: false,
     };
     if compiler.statement_expr(expr).is_none() {
-        if !compiler.dynamic_reject && !cache.contains_key(&key) {
+        let tries = match cache.get(&key) {
+            Some(CacheEntry::Compiled(_) | CacheEntry::Reject) => return None,
+            Some(CacheEntry::Uninlined(n)) => *n + 1,
+            None => 1,
+        };
+        if !compiler.dynamic_reject || (compiler.uninlined && tries >= INLINE_RETRIES) {
             cache.insert(key, CacheEntry::Reject);
+        } else if compiler.uninlined {
+            cache.insert(key, CacheEntry::Uninlined(tries));
         }
         return None;
     }
     let Compiler {
         captures,
-        mut frame,
+        guards,
+        calls,
+        frame,
         ..
     } = compiler;
     let tmpl = Template {
-        code: frame.code.clone(),
-        init_words: frame.words.clone(),
+        code: frame.code,
+        init_words: frame.words,
         num_arrays: frame.arrays.len(),
-        captures: captures
-            .iter()
-            .map(|c| (c.name.to_owned(), c.reg))
-            .collect(),
+        captures,
+        guards,
+        calls,
     };
+    // A fresh template fails only at the call depth limit. Keep the first
+    // one for shallower calls, but never evict a working one for it.
+    let result = execute_template(&tmpl, env, depth);
     match cache.get_mut(&key) {
         Some(CacheEntry::Compiled(tmpls)) => {
-            if tmpls.len() >= 4 {
-                tmpls.remove(0);
+            if result.is_some() {
+                if tmpls.len() >= 4 {
+                    tmpls.remove(0);
+                }
+                tmpls.push(tmpl);
             }
-            tmpls.push(tmpl);
         }
         _ => {
             cache.insert(key, CacheEntry::Compiled(vec![tmpl]));
         }
     }
-    // Move (don't clone) captures into registers: a uniquely held array must
-    // stay unique. Restore every binding on errors too, for outer defers.
-    for c in &captures {
-        if let Array(k) = c.reg.ty {
-            let value = env[c.scope].get_mut(c.name).unwrap();
-            let packed = match std::mem::replace(value, UNIT) {
-                Value::Array(Buffer::Packed(xs), 1) => xs,
-                Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => Arc::new(Packed::empty(k)),
-                _ => unreachable!(),
-            };
-            frame.arrays[c.reg.id] = Some(packed);
-        }
-    }
-    let result = frame.execute();
-    for c in captures {
-        if let Some(slot) = env[c.scope].get_mut(c.name) {
-            match c.reg.ty {
-                Array(_) => {
-                    let packed = frame.arrays[c.reg.id].take().unwrap();
-                    *slot = if packed.data.is_empty() {
-                        Value::Array(Buffer::Values(Arc::new(Vec::new())), 1)
-                    } else {
-                        Value::Array(Buffer::Packed(packed), 1)
-                    };
-                }
-                EmptyArray => {}
-                Scalar(k) => *slot = k.value(frame.words[c.reg.id]),
-            }
-        }
-    }
-    Some(result)
+    result
 }
 
-impl<'a> Compiler<'a, '_> {
+impl<'e> Compiler<'e> {
     fn emit(&mut self, op: Op) {
         self.frame.code.push(op);
     }
@@ -469,46 +537,157 @@ impl<'a> Compiler<'a, '_> {
         self.frame.words[r.id] = word;
         r
     }
-    fn lookup(&mut self, name: &'a Name) -> Option<Reg> {
+    fn lookup(&mut self, name: &'e Name) -> Option<Reg> {
         let name = name.text.as_str();
-        if let Some((_, r)) = self.locals.iter().rev().find(|(n, _)| *n == name) {
+        let barrier = self.inlines.last().map_or(0, |i| i.barrier);
+        if let Some((_, r)) = self.locals[barrier..]
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == name)
+        {
             return Some(*r);
         }
-        if let Some(c) = self.captures.iter().find(|c| c.name == name) {
-            return Some(c.reg);
-        }
-        let (scope, value) = self
-            .env
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, s)| s.get(name).map(|v| (i, v)))?;
-        let reg = match value {
-            Value::Array(Buffer::Packed(xs), 1) => {
-                // Only capture mutable arrays if their frame is writable (not Shared).
-                if matches!(self.env[scope], super::ScopeFrame::Shared(_)) {
-                    self.dynamic_reject = true;
-                    return None;
-                }
-                self.reg(Array(xs.kind))
-            }
-            Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => {
-                if matches!(self.env[scope], super::ScopeFrame::Shared(_)) {
-                    self.dynamic_reject = true;
-                    return None;
-                }
-                self.reg(EmptyArray)
-            }
-            _ => {
-                let Some((k, w)) = Kind::scalar(value) else {
-                    self.dynamic_reject = true;
-                    return None;
-                };
-                self.constant(k, w)
-            }
+        // Inside an inlined closure every other name is one of its captures.
+        let (source, value, shared) = if let Some(inline) = self.inlines.last() {
+            let source = Source::Captured(inline.path.clone(), name.to_owned());
+            (source, inline.captures.get(name)?, true)
+        } else {
+            let (scope, value) = self
+                .env
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, s)| s.get(name).map(|v| (i, v)))?;
+            let shared = matches!(self.env[scope], super::ScopeFrame::Shared(_));
+            (Source::Local(name.to_owned(), shared), value, shared)
         };
-        self.captures.push(Capture { scope, name, reg });
+        if let Some((_, r)) = self.captures.iter().find(|(s, _)| same(s, &source)) {
+            return Some(*r);
+        }
+        let Some(ty) = kind_of(value) else {
+            return self.type_reject();
+        };
+        let reg = match ty {
+            Scalar(k) => self.constant(k, Kind::scalar(value)?.1),
+            _ => self.reg(ty),
+        };
+        // An immutable array is aliased and must never be written.
+        if shared && !matches!(ty, Scalar(_)) {
+            self.borrowed.push(reg.id);
+        }
+        self.captures.push((source, reg));
         Some(reg)
+    }
+    fn writable(&mut self, r: Reg) -> Option<()> {
+        if !matches!(r.ty, Scalar(_)) && self.borrowed.contains(&r.id) {
+            return self.type_reject();
+        }
+        Some(())
+    }
+    /// The closure a call names, if it can be inlined: its runtime path, AST
+    /// and captured values.
+    fn callee(
+        &mut self,
+        name: &'e Name,
+    ) -> Option<(Vec<String>, &'e shiki_syntax::Closure, &'e super::Scope)> {
+        let text = name.text.as_str();
+        let barrier = self.inlines.last().map_or(0, |i| i.barrier);
+        // A numeric local is never a function.
+        if self.locals[barrier..].iter().any(|(n, _)| *n == text) {
+            return None;
+        }
+        let (path, value) = if let Some(inline) = self.inlines.last() {
+            let mut path = inline.path.clone();
+            path.push(text.to_owned());
+            (path, inline.captures.get(text)?)
+        } else {
+            let value = self.env.iter().rev().find_map(|s| s.get(text))?;
+            (vec![text.to_owned()], value)
+        };
+        // A named function or a too-deep nesting is usually there again next
+        // time: count it as an inlining failure, so the loop is given up on.
+        let Value::Closure(c, captures, _) = value else {
+            self.uninlined = true;
+            return self.type_reject();
+        };
+        if self.inlines.len() >= INLINE_DEPTH {
+            self.uninlined = true;
+            return self.type_reject();
+        }
+        Some((path, c.as_ref(), captures.as_ref()))
+    }
+    /// Inline a call to a closure value. Arguments are evaluated in order in
+    /// the caller's scope; the body sees only its parameters and captures.
+    fn inline(&mut self, name: &'e Name, args: &'e [Expr]) -> Option<Reg> {
+        let (path, c, captures) = self.callee(name)?;
+        if c.params.len() != args.len() {
+            return None;
+        }
+        let mut regs = Vec::with_capacity(args.len());
+        for arg in args {
+            regs.push(self.expr(arg)?);
+        }
+        let id = c as *const shiki_syntax::Closure as usize;
+        if !self.guards.iter().any(|(p, g)| *g == id && *p == path) {
+            self.guards.push((path.clone(), id));
+        }
+        // Parameters are immutable, so they share the argument registers.
+        let barrier = self.locals.len();
+        for ((p, _), r) in c.params.iter().zip(regs) {
+            self.locals.push((p.text.as_str(), r));
+        }
+        self.inlines.push(Inline {
+            path,
+            captures,
+            barrier,
+        });
+        self.calls = self.calls.max(self.inlines.len());
+        let loops = std::mem::take(&mut self.loops);
+        let result = self.value(&c.body);
+        self.loops = loops;
+        // Another closure may be bound to the same name next time.
+        if result.is_none() {
+            self.dynamic_reject = true;
+            self.uninlined = true;
+        }
+        self.inlines.pop();
+        self.locals.truncate(barrier);
+        result
+    }
+    /// The body of an inlined closure. Its statements may assign only the
+    /// closure's own locals, so they run in order like a function body.
+    fn value(&mut self, e: &'e Expr) -> Option<Reg> {
+        let ExprKind::Block(stmts, Some(tail)) = &e.kind else {
+            return self.expr(e);
+        };
+        self.block(stmts, tail, false)
+    }
+    /// A block that yields a value: its lets are released at the end, so the
+    /// result is first copied to a fresh register. In expression position
+    /// (`pure`) the enclosing expression may already have read a register,
+    /// so only `let` is allowed and nested blocks are checked again.
+    fn block(&mut self, stmts: &'e [Statement], tail: &'e Expr, pure: bool) -> Option<Reg> {
+        let depth = self.locals.len();
+        for s in stmts {
+            if pure && !matches!(s, Statement::Let { .. }) {
+                return None;
+            }
+            self.statement(s)?;
+        }
+        let r = if pure {
+            self.expr(tail)?
+        } else {
+            self.value(tail)?
+        };
+        let d = self.reg(r.ty);
+        self.assign(d, r)?;
+        while self.locals.len() > depth {
+            let (_, r) = self.locals.pop().unwrap();
+            if matches!(r.ty, Type::Array(_)) {
+                self.emit(Op::Release(r.id));
+            }
+        }
+        Some(d)
     }
     fn type_reject<T>(&mut self) -> Option<T> {
         self.dynamic_reject = true;
@@ -525,7 +704,7 @@ impl<'a> Compiler<'a, '_> {
         });
         Some(())
     }
-    fn snapshot(&mut self, e: &'a Expr) -> Option<Reg> {
+    fn snapshot(&mut self, e: &'e Expr) -> Option<Reg> {
         let s = self.expr(e)?;
         let d = self.reg(s.ty);
         self.assign(d, s)?;
@@ -561,7 +740,7 @@ impl<'a> Compiler<'a, '_> {
             }
         }
     }
-    fn statement(&mut self, stmt: &'a Statement) -> Option<()> {
+    fn statement(&mut self, stmt: &'e Statement) -> Option<()> {
         match stmt {
             Statement::Let { name, value, .. } => {
                 if name.text == "_" {
@@ -580,6 +759,7 @@ impl<'a> Compiler<'a, '_> {
                     && matches!(&base.kind, ExprKind::Var(v) if v.text == n.text) =>
             {
                 let d = self.lookup(n)?;
+                self.writable(d)?;
                 let item = self.expr(&args[0])?;
                 let Scalar(item_k) = item.ty else {
                     return self.type_reject();
@@ -588,12 +768,12 @@ impl<'a> Compiler<'a, '_> {
                     Array(k) if k == item_k => {}
                     EmptyArray => {
                         let new_ty = Array(item_k);
-                        if let Some(c) = self
+                        if let Some((_, reg)) = self
                             .captures
                             .iter_mut()
-                            .find(|c| c.reg.id == d.id && c.reg.ty == EmptyArray)
+                            .find(|(_, r)| r.id == d.id && r.ty == EmptyArray)
                         {
-                            c.reg.ty = new_ty;
+                            reg.ty = new_ty;
                         }
                         for (_, r) in &mut self.locals {
                             if r.id == d.id && r.ty == EmptyArray {
@@ -607,6 +787,7 @@ impl<'a> Compiler<'a, '_> {
             }
             Statement::Assign(n, path, op, rhs) => {
                 let d = self.lookup(n)?;
+                self.writable(d)?;
                 // Struct fields and nested elements use the ordinary evaluator.
                 let index = match path.as_slice() {
                     [] => None,
@@ -639,10 +820,10 @@ impl<'a> Compiler<'a, '_> {
         }
         Some(())
     }
-    fn statement_expr(&mut self, e: &'a Expr) -> Option<()> {
+    fn statement_expr(&mut self, e: &'e Expr) -> Option<()> {
         stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.control(e))
     }
-    fn control(&mut self, e: &'a Expr) -> Option<()> {
+    fn control(&mut self, e: &'e Expr) -> Option<()> {
         use ExprKind::*;
         let depth = self.locals.len();
         match &e.kind {
@@ -788,7 +969,7 @@ impl<'a> Compiler<'a, '_> {
         }
         Some(())
     }
-    fn condition(&mut self, c: &'a Expr) -> Option<usize> {
+    fn condition(&mut self, c: &'e Expr) -> Option<usize> {
         let r = self.expr(c)?;
         if r.ty != Scalar(Bool) {
             return self.type_reject();
@@ -798,10 +979,10 @@ impl<'a> Compiler<'a, '_> {
         Some(pc)
     }
     // Expression operands are pure; no assignments, blocks or callbacks.
-    fn expr(&mut self, e: &'a Expr) -> Option<Reg> {
+    fn expr(&mut self, e: &'e Expr) -> Option<Reg> {
         stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.expression(e))
     }
-    fn expression(&mut self, e: &'a Expr) -> Option<Reg> {
+    fn expression(&mut self, e: &'e Expr) -> Option<Reg> {
         use ExprKind::*;
         match &e.kind {
             Lit(l) => {
@@ -812,6 +993,8 @@ impl<'a> Compiler<'a, '_> {
                 Some(self.constant(k, w))
             }
             Var(n) => self.lookup(n),
+            Call(n, args) => self.inline(n, args),
+            Block(stmts, Some(tail)) => self.block(stmts, tail, true),
             Index(xs, index) => {
                 let a = self.expr(xs)?;
                 let i = self.expr(index)?;
@@ -1005,5 +1188,90 @@ impl<'a> Compiler<'a, '_> {
         };
         self.emit(inst);
         Some(d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Compile attempts on this thread, to catch cache churn.
+        pub(super) static COMPILES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Runs `src` and returns its output, whether it trapped, and the
+    /// number of compile attempts.
+    fn compiles(src: &str) -> (String, bool, usize) {
+        let program = shiki_syntax::parse(src).unwrap();
+        let checked = crate::check(&program).unwrap();
+        let mut out = vec![];
+        COMPILES.with(|c| c.set(0));
+        let trapped = checked.run(&mut out).is_err();
+        (
+            String::from_utf8(out).unwrap(),
+            trapped,
+            COMPILES.with(Cell::get),
+        )
+    }
+
+    #[test]
+    fn named_functions_in_loops_stop_recompiling() {
+        // `f` holds a named function, which is never inlined: the loop must
+        // be given up on after a few attempts, not recompiled on every call.
+        let (out, trapped, n) = compiles(
+            r#"
+fn sq(x: F64) -> F64 { x * x }
+fn sum(f: fn(F64) -> F64, n: Int) -> F64 {
+  let mut s = 0.0
+  for i in 0..<n { s += f(i.to_f64()) }
+  s
+}
+fn main() effects { Console } {
+  let mut t = 0.0
+  for _ in 0..<100 { t += sum(sq, 3) }
+  println(t)
+}
+"#,
+        );
+        assert_eq!((out.as_str(), trapped), ("500\n", false));
+        assert!(n <= 2 + super::INLINE_RETRIES as usize, "{n}");
+    }
+
+    #[test]
+    fn calls_at_the_depth_limit_do_not_churn_the_cache() {
+        // Near the limit the template is refused (its call could exceed the
+        // depth) though the call is never made: compile it once, then leave
+        // the loop to the evaluator instead of recompiling on every call.
+        let mut refused = 0;
+        for depth in 505..=512 {
+            let (out, trapped, n) = compiles(&format!(
+                r#"
+fn deep(n: Int, xs: Array[F64]) -> F64 {{
+  if n == 0 {{
+    let w = 2.0
+    let f = fn(i: Int) {{ xs[i] * w }}
+    let mut s = 0.0
+    for i in 0..<xs.len() {{ if i < 0 {{ s += f(i) }} else {{ s += xs[i] }} }}
+    s
+  }} else {{
+    deep(n - 1, xs)
+  }}
+}}
+fn main() effects {{ Console }} {{
+  let mut t = 0.0
+  for _ in 0..<50 {{ t += deep({depth}, [1.0, 2.0]) }}
+  println(t)
+}}
+"#
+            ));
+            if trapped {
+                continue;
+            }
+            assert_eq!(out, "150\n");
+            assert!(n <= 3, "{depth}: {n}");
+            refused += 1;
+        }
+        assert!(refused > 0);
     }
 }

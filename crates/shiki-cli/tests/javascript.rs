@@ -208,6 +208,9 @@ fn compare_execution_and_trap_spans() {
         "records",
         "dyn-trait",
         "syntax-completion",
+        "lemmas",
+        "bulk-arrays",
+        "closure-kernels",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -234,6 +237,7 @@ fn compare_execution_and_trap_spans() {
         "numerics",
         "traits",
         "prove-arrays",
+        "induction",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }

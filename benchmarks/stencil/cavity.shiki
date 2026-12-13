@@ -1,0 +1,57 @@
+// Lid-driven cavity flow (vorticity and stream function), 31 x 31 nodes,
+// Re = 100, 1500 explicit steps, 4 Jacobi sweeps of the stream function per
+// step. Every grid read goes through a closure that applies the wall
+// conditions, about 30 million calls in all (issue #137, ADR 0090).
+fn main() effects { Console } {
+  let n = 31
+  let h = 1.0 / (n - 1).to_f64()
+  let nu = 0.01
+  let dt = 0.004
+  let lid = 1.0
+  let mut psi = (0..<(n * n)).map(fn(k: Int) { 0.0 }).collect()
+  let mut w = psi
+  for step in 0..<1500 {
+    let p = psi
+    let q = w
+    // The stream function vanishes on the walls.
+    let s = fn(i: Int, j: Int) -> F64 {
+      if i == 0 || j == 0 || i == n - 1 || j == n - 1 { 0.0 } else { p[i + j * n] }
+    }
+    // Wall vorticity from Thom's formula; the lid moves along y = 1.
+    let v = fn(i: Int, j: Int) -> F64 {
+      if j == n - 1 { -2.0 * s(i, n - 2) / (h * h) - 2.0 * lid / h }
+      else if j == 0 { -2.0 * s(i, 1) / (h * h) }
+      else if i == 0 { -2.0 * s(1, j) / (h * h) }
+      else if i == n - 1 { -2.0 * s(n - 2, j) / (h * h) }
+      else { q[i + j * n] }
+    }
+    let mut next = q
+    for j in 1..<(n - 1) {
+      for i in 1..<(n - 1) {
+        let u = (s(i, j + 1) - s(i, j - 1)) / (2.0 * h)
+        let vy = -(s(i + 1, j) - s(i - 1, j)) / (2.0 * h)
+        let dwx = (v(i + 1, j) - v(i - 1, j)) / (2.0 * h)
+        let dwy = (v(i, j + 1) - v(i, j - 1)) / (2.0 * h)
+        let lap = (v(i + 1, j) + v(i - 1, j) + v(i, j + 1) + v(i, j - 1) - 4.0 * v(i, j)) / (h * h)
+        next[i + j * n] = v(i, j) + dt * (nu * lap - u * dwx - vy * dwy)
+      }
+    }
+    w = next
+    // Jacobi sweeps for -lap(psi) = w.
+    for sweep in 0..<4 {
+      let old = psi
+      let at = fn(i: Int, j: Int) -> F64 {
+        if i == 0 || j == 0 || i == n - 1 || j == n - 1 { 0.0 } else { old[i + j * n] }
+      }
+      let mut fresh = old
+      for j in 1..<(n - 1) {
+        for i in 1..<(n - 1) {
+          fresh[i + j * n] = 0.25 * (at(i + 1, j) + at(i - 1, j) + at(i, j + 1) + at(i, j - 1) + h * h * w[i + j * n])
+        }
+      }
+      psi = fresh
+    }
+  }
+  let c = n / 2 + (n / 2) * n
+  println(format("psi {:.12e} w {:.12e}", psi[c], w[c]))
+}

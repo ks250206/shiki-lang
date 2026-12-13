@@ -211,7 +211,15 @@ fn describe(module: &str, src: &str) -> Value {
             return;
         }
         let signature = src[name.span.start..f.body.span.start].trim_end();
-        let prefix = if f.asynchronous { "async fn" } else { "fn" };
+        let prefix = if f.lemma {
+            "lemma fn"
+        } else if f.ghost {
+            "ghost fn"
+        } else if f.asynchronous {
+            "async fn"
+        } else {
+            "fn"
+        };
         let kind = match (owner.is_some(), f.asynchronous) {
             (true, true) => "async_method",
             (true, false) => "method",
@@ -253,14 +261,33 @@ fn describe(module: &str, src: &str) -> Value {
     json!({"entries": entries, "imports": imports, "doc": module_doc(&lines)})
 }
 
+/// Every bundled source with its module name: `std/math.shiki` is `std.math`
+/// and `std/proof/int.shiki` is `std.proof.int`.
+fn standard_files() -> Vec<String> {
+    fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+        for file in fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            if path.is_dir() {
+                walk(&path, &format!("{prefix}.{stem}"), out);
+            } else if path.extension().is_some_and(|ext| ext == "shiki") {
+                out.push(format!("{prefix}.{stem}"));
+            }
+        }
+    }
+    let mut names = vec![];
+    walk(
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std")),
+        "std",
+        &mut names,
+    );
+    names.sort();
+    names
+}
+
 fn main() {
     let mut modules = BTreeMap::new();
-    for file in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/std")).unwrap() {
-        let path = file.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "shiki") {
-            continue;
-        }
-        let name = format!("std.{}", path.file_stem().unwrap().to_str().unwrap());
+    for name in standard_files() {
         let src = standard_module(&name).expect("standard module must be registered");
         modules.insert(name.clone(), describe(&name, src));
     }
@@ -294,12 +321,19 @@ fn keeps_overloads_effects_and_public_fields() {
                 .any(|e| e["name"] == method)
         );
     }
-    for file in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/std")).unwrap() {
-        let path = file.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "shiki") {
-            continue;
-        }
-        let name = format!("std.{}", path.file_stem().unwrap().to_str().unwrap());
+    let names = standard_files();
+    assert_eq!(names.len(), shiki_syntax::STANDARD_MODULES.len());
+    let lemmas = module("std.proof.int");
+    let lemma = lemmas
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "abs_nonneg")
+        .unwrap();
+    // A lemma's facts are its contract, shown with the signature.
+    let signature = lemma["signature"].as_str().unwrap();
+    assert!(signature.starts_with("lemma fn abs_nonneg(x: Int)\n  ensures abs(x) >= 0"));
+    for name in names {
         let src = standard_module(&name).unwrap();
         let desc = describe(&name, src);
         for item in desc["entries"].as_array().unwrap() {

@@ -1,0 +1,84 @@
+// Lemmas and structural measures are erased on every target (ADR 0089):
+// a lemma call evaluates to Unit without evaluating its arguments, and an
+// enum measure is never compared at run time.
+enum Nat {
+  Zero,
+  Succ(Nat),
+}
+
+ghost fn value(n: Nat) -> Int
+  decreases n
+  ensures result >= 0
+{
+  match n {
+    Zero => 0,
+    Succ(m) => value(m) + 1,
+  }
+}
+
+pub lemma fn nonnegative(n: Nat)
+  ensures value(n) >= 0
+{
+}
+
+lemma fn positive(n: Nat)
+  requires value(n) > 0
+  ensures n != Zero
+{
+}
+
+// A runtime function with a structural measure.
+fn to_int(n: Nat) -> Int
+  requires value(n) < 1000
+  decreases n
+  ensures result == value(n)
+{
+  match n {
+    Zero => 0,
+    Succ(m) => {
+      nonnegative(m)
+      to_int(m) + 1
+    },
+  }
+}
+
+fn from_int(k: Int) -> Nat
+  requires 0 <= k && k < 1000
+  decreases k
+  ensures value(result) == k
+{
+  if k == 0 { Zero } else { Succ(from_int(k - 1)) }
+}
+
+fn trap_if_run(xs: Array[Int]) -> Int {
+  // Evaluating the argument would index out of bounds.
+  nonnegative(from_int(xs[10]))
+  xs.len()
+}
+
+fn tail_calls(n: Nat) -> Int {
+  let a = if to_int(n) > 2 { positive(n) } else { nonnegative(n) }
+  let b = match n {
+    Zero => nonnegative(n),
+    Succ(_) => positive(n),
+  }
+  let mut total = 0
+  for i in 0..<3 {
+    nonnegative(n)
+    total += i
+  }
+  let step = fn(k: Int) -> Int {
+    nonnegative(n)
+    k * 2
+  }
+  if a == b { step(total) } else { -1 }
+}
+
+fn main() effects { Console } {
+  let three = Succ(Succ(Succ(Zero)))
+  println(to_int(three))
+  println(to_int(from_int(7)))
+  println(trap_if_run([1, 2, 3]))
+  println(tail_calls(three))
+  println(tail_calls(Zero))
+}

@@ -7,7 +7,9 @@ use shiki_syntax::{Dtype, Numeric, Width};
 pub const METHODS: &[&str] = &[
     "abs",
     "acos",
+    "add",
     "add_bias",
+    "add_scaled",
     "all",
     "and_then",
     "any",
@@ -42,6 +44,7 @@ pub const METHODS: &[&str] = &[
     "count_ones",
     "count_zeros",
     "dedup",
+    "div",
     "ends_with",
     "entries",
     "enumerate",
@@ -114,6 +117,7 @@ pub const METHODS: &[&str] = &[
     "min",
     "min_by_key",
     "min_key",
+    "mul",
     "nth",
     "ok",
     "ok_or",
@@ -145,12 +149,17 @@ pub const METHODS: &[&str] = &[
     "rev",
     "reverse",
     "rfind",
+    "roll2d",
     "rotate_left",
     "rotate_right",
     "round",
     "rsplit_once",
     "saturating_add",
+    "scale",
     "second_derivative",
+    "select",
+    "shift",
+    "shift2d",
     "signum",
     "sin",
     "sinh",
@@ -166,10 +175,12 @@ pub const METHODS: &[&str] = &[
     "splitn",
     "sqrt",
     "starts_with",
+    "stencil2d",
     "step_by",
     "stop_gradient",
     "strip_prefix",
     "strip_suffix",
+    "sub",
     "substring",
     "sum",
     "swap_bytes",
@@ -226,6 +237,20 @@ pub const METHODS: &[&str] = &[
     "zip",
 ];
 
+/// Bulk `Array[F64]` methods (ADR 0090); `Array[Bool].select` picks elements.
+const BULK: [&str; 10] = [
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "scale",
+    "add_scaled",
+    "shift",
+    "shift2d",
+    "roll2d",
+    "stencil2d",
+];
+
 pub fn signatures() -> std::collections::BTreeMap<String, String> {
     let param = |s: &str| Box::new(Ty::Param(s.into()));
     let mut api = std::collections::BTreeMap::new();
@@ -276,7 +301,10 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             "hvp",
             "value_and_grad",
             "coordinates",
-        ] {
+        ]
+        .into_iter()
+        .chain(BULK)
+        {
             if let Some(method) = signature(&array, name, |_| unreachable!()) {
                 api.insert(format!("{array}.{name}"), method.to_string());
             }
@@ -316,6 +344,13 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     api.insert(
         format!("{pairs}.to_sorted_map"),
         signature(&pairs, "to_sorted_map", |_| unreachable!())
+            .unwrap()
+            .to_string(),
+    );
+    let mask = Array(Box::new(Bool));
+    api.insert(
+        format!("{mask}.select"),
+        signature(&mask, "select", |_| unreachable!())
             .unwrap()
             .to_string(),
     );
@@ -665,6 +700,20 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         ),
         (Array(t), "contains") => (vec![*t.clone()], Bool),
         (Array(_), "is_permutation_of") => (vec![ty.clone()], Bool),
+        // Bulk F64 kernels (ADR 0090): a length or grid mismatch traps.
+        (Array(t), "add" | "sub" | "mul" | "div") if **t == Ty::F64 => {
+            (vec![ty.clone()], ty.clone())
+        }
+        (Array(t), "scale") if **t == Ty::F64 => (vec![Ty::F64], ty.clone()),
+        (Array(t), "add_scaled") if **t == Ty::F64 => (vec![Ty::F64, ty.clone()], ty.clone()),
+        (Array(t), "shift") if **t == Ty::F64 => (vec![Int, Ty::F64], ty.clone()),
+        (Array(t), "shift2d") if **t == Ty::F64 => (vec![Int, Int, Int, Ty::F64], ty.clone()),
+        (Array(t), "roll2d") if **t == Ty::F64 => (vec![Int, Int, Int], ty.clone()),
+        (Array(t), "stencil2d") if **t == Ty::F64 => (vec![Int, ty.clone(), Ty::F64], ty.clone()),
+        (Array(t), "select") if **t == Bool => {
+            let floats = Array(Box::new(Ty::F64));
+            (vec![floats.clone(), floats.clone()], floats)
+        }
         (Array(t), "index_of") => (vec![*t.clone()], Ty::Option(Box::new(Int))),
         (Array(_), "dedup" | "unique" | "reverse") => (vec![], ty.clone()),
         (Array(_), "windows" | "chunks") => (vec![Int], Array(Box::new(ty.clone()))),

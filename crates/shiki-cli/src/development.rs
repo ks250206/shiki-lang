@@ -282,7 +282,13 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
         let signature = format!(
             "{}{}{}fn {}",
             if f.name.public { "pub " } else { "" },
-            if f.ghost { "ghost " } else { "" },
+            if f.lemma {
+                "lemma "
+            } else if f.ghost {
+                "ghost "
+            } else {
+                ""
+            },
             if f.asynchronous { "async " } else { "" },
             body.trim_end()
         );

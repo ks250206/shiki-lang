@@ -317,6 +317,61 @@ fn ghost_functions_parse_format_and_keep_ghost_reserved() {
 }
 
 #[test]
+fn lemma_functions_parse_format_and_keep_lemma_reserved() {
+    // ADR 0089: `lemma` was already reserved in Edition 2026.
+    let src = "enum L { N, C(Int, L) }\npub lemma fn step(l:L,n:Int)\nrequires n>=0\nensures n+1>0\ndecreases l\n{match l {N=>{},C(_,t)=>step(t,n)}}\nghost fn g()->Int {1}\nfn plain() {}";
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let (lemma, ghost, plain) = (
+        &program.functions[0],
+        &program.functions[1],
+        &program.functions[2],
+    );
+    assert!(lemma.lemma && lemma.ghost && lemma.name.public);
+    assert!(lemma.result.is_none() && lemma.decreases.is_some());
+    assert!(ghost.ghost && !ghost.lemma);
+    assert!(!plain.ghost && !plain.lemma);
+    let formatted = format_source(src).unwrap();
+    assert!(
+        formatted.contains(
+            "pub lemma fn step(l: L, n: Int)\n  requires n >= 0\n  ensures n + 1 > 0\n  decreases l\n"
+        ),
+        "{formatted}"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    for bad in [
+        "fn lemma() {}",
+        "fn f() { let lemma = 1 }",
+        "lemma f(n: Int): n == n by { rfl }",
+        "lemma fn f() -> Bool { true }",
+        "lemma fn f() -> Unit {}",
+        "lemma ghost fn f() {}",
+        "ghost lemma fn f() {}",
+        "lemma async fn f() effects { Async } {}",
+        "@test lemma fn f() {}",
+        "lemma struct S {}",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    let error = parse("lemma fn f() -> Int { 1 }").unwrap_err();
+    assert_eq!(error.code, "SHK-P001");
+    assert!(
+        error.message.contains("no result type"),
+        "{}",
+        error.message
+    );
+    // A broken declaration resynchronizes at the next lemma fn.
+    let src = "fn broken() { let = 1 }\nlemma fn ok() {}";
+    let (tree, errors) = parse_recovering(src, 0);
+    assert_eq!(tree.text(src), src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(tree.children.iter().any(|child| matches!(
+        child,
+        Element::Node(n) if n.kind == "Function" && n.text(src).starts_with("lemma fn ok")
+    )));
+}
+
+#[test]
 fn bitwise_complement_is_a_prefix_operator_with_canonical_spacing() {
     let src = include_str!("../../../tests/conformance/bits.shiki");
     assert_eq!(parse(src).unwrap().cst.text(src), src);

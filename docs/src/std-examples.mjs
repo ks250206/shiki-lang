@@ -12,8 +12,23 @@ export const BUILTIN_META = {
   Array: {
     category: 'collections',
     guide: 'next/arrays',
-    description: '同じ型の要素を並べた可変長配列。添字アクセス、並べ替え、スライス、ウィンドウ処理に加え、.iter() で遅延イテレータに変換できます。',
+    description: '同じ型の要素を並べた可変長配列。添字アクセス、並べ替え、スライス、ウィンドウ処理、Array[F64] の一括演算と 2 次元ステンシルに加え、.iter() で遅延イテレータに変換できます。',
     examples: [
+      {
+        title: '一括演算・ずらした配列・マスクによる選択',
+        code: `fn main() effects { Console } {
+  let a = [1.0, 2.0, 3.0, 4.0]
+  let b = [0.5, 0.5, 2.0, 2.0]
+  println(a.add(b))
+  println(a.mul(b).scale(10.0))
+  println(a.add_scaled(-2.0, b))
+  println(a.shift(1, 0.0))
+  let big = a.iter().map(fn(x: F64) { x > 2.5 }).collect()
+  println(big.select(a, b))
+}`,
+        output: `[1.5, 2.5, 5, 6]\n[5, 10, 60, 80]\n[0, 1, -1, 0]\n[2, 3, 4, 0]\n[0.5, 0.5, 3, 4]`,
+        runnable: true,
+      },
       {
         title: '並べ替え・スライス・イテレータ変換',
         code: `fn main() effects { Console } {

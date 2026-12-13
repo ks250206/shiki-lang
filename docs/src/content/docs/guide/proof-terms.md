@@ -61,6 +61,37 @@ shiki prove examples/proof-terms.shiki --profile strict --proof-terms --certific
 
 Lean で確認できるのは生成した定理です。Shiki のソースを検証条件へ変換する処理や、Rust 実装と Lean モデルの同値性には別途検証が必要です。`--emit-lean` は実行時の関数の検証条件を出力します。[自然数の定理](../kernel/)は Shiki の等式カーネルで検査します。
 
+## カーネルで閉じない検証条件の証拠
+
+変数同士の積、量化子、配列、列挙型を含む検証条件は、`--trust` で証拠の強さを選んで検査できます。次の `square` は積 `x * x` を含むため、既定の `--proof-terms` では失敗します。
+
+```shiki
+fn square(x: Int) -> Int
+  requires x >= 0
+  requires x <= 1000
+  ensures result >= 0
+{
+  x * x
+}
+```
+
+```sh
+shiki prove square.shiki --proof-terms --trust checked --format json
+```
+
+関数ごとに、次の段階のうち最も強いものを報告します。
+
+| `trust` | `status` | 根拠 |
+| --- | --- | --- |
+| `kernel` | `kernel_checked` | 上で説明した不等式の係数 |
+| `lean-checked` | `lean_checked` | 出力した Lean 4 の定理を、この実行中に Lean がタクティクで閉じた |
+| `proof-tree-checked` | `proof_tree_checked` | Z3 の証明木を、Shiki が推論ごとに Z3 なしで再検査した |
+| `solver-trusted` | `verified` | `--solver z3,cvc5` などで選んだ全ソルバーが unsat と答えた |
+
+`--trust checked` は上の 3 段まで、`--trust solver` は 4 段すべてを受け入れます。要求より弱い証拠しかない関数は失敗し、`reason` に各段の理由（`Lean: unavailable` など）が並びます。カーネル以外の証拠を `kernel_checked` と表示することはありません。`--emit-certificate` はスキーマ 3 の証明書を書き、証明木を含めます。`--trust checked --certificate` で再検査すると、証明木は Z3 を起動せずに検査されます。
+
+`--emit-lean` を付けると、一般の検証条件も Lean 4 の定理として出力します。Lean が見つかれば一度だけ検査し、タクティクで閉じなかった定理だけを `sorry` にします。ファイル末尾のコメントに、閉じた数と `sorry` の数をまとめます。Lean は実行したディレクトリの `lean-toolchain` に従うので、`formal/` で実行すると、そこで検査するのと同じ版でタクティクを試します。
+
 ## 再帰するリストの2番目の要素を調べる
 
 再帰する列挙型の検証には、Z3 を使う通常の `prove` を使います。次の関数は 2 番目の値が正ならその値を返し、それ以外の場合は 0 を返します。

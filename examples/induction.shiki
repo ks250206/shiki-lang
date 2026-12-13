@@ -1,0 +1,221 @@
+// Structural induction over recursive enums, and lemmas (ADR 0089).
+// shiki prove examples/induction.shiki
+//
+// `decreases l` on an enum value means: every recursive call passes a value
+// with fewer constructors, such as a field bound by `match`. A `lemma fn`
+// states facts with `ensures` and proves them in its body; recursive calls
+// in that body are induction hypotheses. Calling a lemma proves its
+// `requires` and then assumes its `ensures`. Lemmas and their calls are
+// erased: they never run on any target.
+
+enum List {
+  Nil,
+  Cons(Int, List),
+}
+
+ghost fn length(l: List) -> Int
+  decreases l
+  ensures result >= 0
+{
+  match l {
+    Nil => 0,
+    Cons(_, rest) => 1 + length(rest),
+  }
+}
+
+ghost fn append(xs: List, ys: List) -> List
+  decreases xs
+{
+  match xs {
+    Nil => ys,
+    Cons(h, t) => Cons(h, append(t, ys)),
+  }
+}
+
+ghost fn reverse(l: List) -> List
+  decreases l
+{
+  match l {
+    Nil => Nil,
+    Cons(h, t) => append(reverse(t), Cons(h, Nil)),
+  }
+}
+
+// Each proof follows the definition of `append`: nothing to show for `Nil`,
+// and the induction hypothesis for the tail of a `Cons`.
+lemma fn append_length(xs: List, ys: List)
+  decreases xs
+  ensures length(append(xs, ys)) == length(xs) + length(ys)
+{
+  match xs {
+    Nil => {},
+    Cons(_, t) => append_length(t, ys),
+  }
+}
+
+lemma fn append_nil(xs: List)
+  decreases xs
+  ensures append(xs, Nil) == xs
+{
+  match xs {
+    Nil => {},
+    Cons(_, t) => append_nil(t),
+  }
+}
+
+lemma fn append_assoc(xs: List, ys: List, zs: List)
+  decreases xs
+  ensures append(append(xs, ys), zs) == append(xs, append(ys, zs))
+{
+  match xs {
+    Nil => {},
+    Cons(_, t) => append_assoc(t, ys, zs),
+  }
+}
+
+// Reversing a list with one more element at the end puts it in front.
+lemma fn reverse_snoc(xs: List, x: Int)
+  decreases xs
+  ensures reverse(append(xs, Cons(x, Nil))) == Cons(x, reverse(xs))
+{
+  match xs {
+    Nil => {},
+    Cons(_, t) => reverse_snoc(t, x),
+  }
+}
+
+// The helper lemma applies to `reverse(t)`, which is not a subterm of `l`;
+// only the recursive call needs a smaller argument.
+lemma fn reverse_reverse(l: List)
+  decreases l
+  ensures reverse(reverse(l)) == l
+{
+  match l {
+    Nil => {},
+    Cons(h, t) => {
+      reverse_snoc(reverse(t), h)
+      reverse_reverse(t)
+    },
+  }
+}
+
+enum Tree {
+  Leaf,
+  Node(Tree, Int, Tree),
+}
+
+ghost fn size(t: Tree) -> Int
+  decreases t
+  ensures result >= 0
+{
+  match t {
+    Leaf => 0,
+    Node(l, _, r) => size(l) + 1 + size(r),
+  }
+}
+
+ghost fn mirror(t: Tree) -> Tree
+  decreases t
+{
+  match t {
+    Leaf => Leaf,
+    Node(l, x, r) => Node(mirror(r), x, mirror(l)),
+  }
+}
+
+// Two recursive children: one induction hypothesis for each.
+lemma fn mirror_mirror(t: Tree)
+  decreases t
+  ensures mirror(mirror(t)) == t
+{
+  match t {
+    Leaf => {},
+    Node(l, _, r) => {
+      mirror_mirror(l)
+      mirror_mirror(r)
+    },
+  }
+}
+
+lemma fn mirror_size(t: Tree)
+  decreases t
+  ensures size(mirror(t)) == size(t)
+{
+  match t {
+    Leaf => {},
+    Node(l, _, r) => {
+      mirror_size(l)
+      mirror_size(r)
+    },
+  }
+}
+
+// Runtime functions: the same structural measure, proven by `shiki prove`
+// and skipped at run time. Their postconditions relate them to the ghost
+// definitions above.
+fn len(l: List) -> Int
+  requires length(l) < Int.MAX
+  decreases l
+  ensures result == length(l)
+{
+  match l {
+    Nil => 0,
+    Cons(_, rest) => 1 + len(rest),
+  }
+}
+
+fn concat(xs: List, ys: List) -> List
+  decreases xs
+  ensures result == append(xs, ys)
+{
+  match xs {
+    Nil => ys,
+    Cons(h, t) => Cons(h, concat(t, ys)),
+  }
+}
+
+fn count(t: Tree) -> Int
+  requires size(t) < Int.MAX
+  decreases t
+  ensures result == size(t)
+{
+  match t {
+    Leaf => 0,
+    Node(l, _, r) => count(l) + 1 + count(r),
+  }
+}
+
+fn flip(t: Tree) -> Tree
+  decreases t
+  ensures result == mirror(t)
+{
+  match t {
+    Leaf => Leaf,
+    Node(l, x, r) => Node(flip(r), x, flip(l)),
+  }
+}
+
+// A lemma call is a statement: it costs nothing at run time and gives the
+// verifier `length(append(xs, ys)) == length(xs) + length(ys)` here.
+fn total_length(xs: List, ys: List) -> Int
+  requires length(xs) <= 1000000
+  requires length(ys) <= 1000000
+  ensures result == length(xs) + length(ys)
+{
+  append_length(xs, ys)
+  len(concat(xs, ys))
+}
+
+fn flip_twice(t: Tree) -> Tree
+  ensures result == t
+{
+  mirror_mirror(t)
+  flip(flip(t))
+}
+
+fn main() effects { Console } {
+  let xs = Cons(1, Cons(2, Nil))
+  let ys = Cons(3, Nil)
+  let t = Node(Node(Leaf, 1, Leaf), 2, Node(Leaf, 3, Node(Leaf, 4, Leaf)))
+  println((total_length(xs, ys), count(t), flip_twice(t) == t, flip(t) == t))
+}

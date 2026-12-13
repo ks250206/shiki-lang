@@ -90,7 +90,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
-| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データ・配列の構築と並べ替えを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
+| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データ・再帰列挙型の構造帰納法と補題・配列の構築と並べ替え・文字列・Map と Set・固定幅整数とビット演算・invariant 付きの構造体を検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、構造帰納法、反例、Unicode の文字列長、Map の長さ、シフトと桁あふれの罠、try_from の不変条件、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
 | [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
@@ -145,7 +145,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [汎用の循環参照回収](crates/shiki-interpreter/tests/gc.rs) | `supported` | v1.37 ネイティブの管理ヒープ、循環参照の自動・手動回収、弱参照と FFI 固定 | 到達不能な循環、失効した参照、上限と固定バッファの寿命を検査 |
 | [エフェクトハンドラー](crates/shiki-interpreter/tests/host_effects.rs) | `supported` | 多相エフェクト、Console の捕捉、独自操作の宣言と特定のホスト操作の差し替え | エフェクトの推論、入れ子のハンドラー、出力上限を検査 |
 | [スレッド安全性](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Send・Sync による並行タスクの引数と結果の検査 | 非公開フィールド、入れ子のタスク、総称制約と移動を検査 |
-| [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | 再帰列挙型、線形整数・真偽値と閉じた浮動小数点演算の証拠の独立検査、Lean 4 出力、記号的 IEEE 演算のソルバー検証 | ソルバーなしの再検査、改変の拒否と Lean での算術証明を確認 |
+| [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | 再帰列挙型、線形整数・真偽値と閉じた浮動小数点演算の証拠の独立検査、Lean 4 出力、記号的 IEEE 演算のソルバー検証。一般の VC は信頼の段階（Lean 検査済み、Z3 証明木の独立再検査、cvc5 も選べるソルバー信頼）と、タクティクで閉じて sorry を数える Lean 4 出力 | ソルバーなしでの反駁と Z3 証明木の再検査、改変と信頼の詐称の拒否、線形・非線形・量化子・配列・列挙型の VC の出力を Lean で型検査 |
 | [多倍長浮動小数点](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 2〜4096 ビットの二進浮動小数点、4 種類の丸めと検査付き四則演算 | MPFR の参照値と十進表現を照合し指数の限界を検査 |
 | [多倍長数の演算子と数値積分](crates/shiki-interpreter/tests/exact_arithmetic.rs) | `supported` | 多倍長整数・有理数・十進数の演算子と数としての表示、溢れない剰余演算、素因数分解、篩、有限・無限区間の適応型 Gauss–Kronrod 積分 | 演算子とメソッドの一致、トラップ、サイズ上限、Python の冪剰余、63 ビットの半素数、閉じた形の積分を照合し、インタプリタ・native・WASI の出力を比較 |
 | [信号と時系列](crates/shiki-cli/tests/hdf5.rs) | `supported` | 時系列、Savitzky–Golay 平滑化・微分、ピーク検出、ベースライン補正、HDF5 入出力と許可したシリアルポート | 時刻と欠測を検査し、HDF5 ファイルの往復と不正な構造の拒否を確認 |
@@ -218,6 +218,6 @@ cargo run --locked -- fmt --check examples tests/conformance
 python3 scripts/update_readme.py
 ~~~
 
-対応状況を変更する際は `capabilities.json` と `specification/support.json` を更新し、日英両方の表を再生成してください。Lean を導入後に `(cd formal && lake build)` で[形式モデル](formal/Shiki.lean)も検査できます。Rust 実装との同値性は未証明です。
+対応状況を変更する際は `capabilities.json` と `specification/support.json` を更新し、日英両方の表を再生成してください。Lean を導入後に `(cd formal && lake build)` で[形式モデル](formal/Shiki.lean)と、純粋な整数・真偽値の核の [VC 健全性定理](formal/Shiki/Semantics.lean)（ADR 0095）も検査できます。Rust 実装との同値性は未証明です。
 
 本プロジェクトは同名のシンタックスハイライターとは無関係です。[ライセンス](LICENSE)

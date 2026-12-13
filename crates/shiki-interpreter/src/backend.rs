@@ -130,12 +130,11 @@ impl Checked<'_> {
     /// Use Rust scalars for a closed subset. The entry point and every
     /// function have already passed the same checks as the full backend.
     /// The flag requests LLVM optimization only for direct units with loops.
+    /// Generators, async functions and `defer` are rejected only where they
+    /// are reachable from the entry (ADR 0090).
     pub fn lower_native(&self) -> Fallible<(String, bool)> {
         let name = self.entry()?;
-        if self.generator_or_defer.is_none()
-            && !self.program.functions.iter().any(|f| f.asynchronous)
-            && let Some(code) = direct::lower(self, name)
-        {
+        if let Some(code) = direct::lower(self, name) {
             return Ok(code);
         }
         Ok((self.lower_runtime(Some(name))?, false))
@@ -145,14 +144,7 @@ impl Checked<'_> {
     /// program compiles to the direct subset, otherwise the first construct
     /// outside it (`shiki build --explain`).
     pub fn explain_native(&self) -> Fallible<Option<(Span, String)>> {
-        let name = self.entry()?;
-        if let Some(span) = self.generator_or_defer {
-            return Ok(Some((span, "generators and defer".into())));
-        }
-        if let Some(f) = self.program.functions.iter().find(|f| f.asynchronous) {
-            return Ok(Some((f.name.span, "async functions".into())));
-        }
-        Ok(direct::explain(self, name))
+        Ok(direct::explain(self, self.entry()?))
     }
 
     /// Standalone library source, with no command entry or process exits.
@@ -177,6 +169,7 @@ impl Checked<'_> {
         for (name, body) in [
             ("value", include_str!("value.rs")),
             ("array", include_str!("array.rs")),
+            ("bulk", include_str!("bulk.rs")),
             ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
             ("autodiff", include_str!("autodiff.rs")),
@@ -436,7 +429,10 @@ impl Lower<'_> {
         for e in &f.requires {
             self.contract(out, e, "precondition")
         }
-        if let Some(m) = &f.decreases {
+        // A structural measure is proven, never run (ADR 0089).
+        if let Some(m) = &f.decreases
+            && !self.checked.globals.ghost_clause(m)
+        {
             let value = self.expr(m);
             writeln!(
                 out,
@@ -791,6 +787,8 @@ impl Lower<'_> {
                 }
                 id => format!("V::variant({:?},vec![],{s:?})?", tag(id)),
             },
+            // A lemma call is a proof step, never run (ADR 0089).
+            Call(..) if self.checked.globals.erased_call(e) => lit(&Literal::Unit),
             Call(n, a) => {
                 let args = self.args(a);
                 let id = n.text.as_str();

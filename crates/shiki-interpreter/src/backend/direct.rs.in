@@ -99,3 +99,11 @@ fn fixed(x:f64,n:usize,mode:u8,at:&str)->String {
         _ => format!("{x:.n$}"),
     }
 }
+
+// A bulk kernel's length or grid mismatch traps like an index (ADR 0090).
+fn bulk_ok<T>(result:Result<Vec<T>,String>, at:&str)->Rc<Vec<T>> {
+    match result {
+        Ok(items) => Rc::new(items),
+        Err(message) => trap(at,"SHK-R007",message),
+    }
+}

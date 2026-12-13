@@ -21,7 +21,7 @@ impl Vc<'_> {
         let mut choices = vec![];
         let mut mode = String::from("RNE");
         for (name, _) in Rounding::MODES {
-            let test = format!("(= {value} {})", text_literal(name));
+            let test = format!("(= {value} {})", text::literal(name)?);
             mode = format!("(ite {test} {name} {mode})");
             choices.push(test);
         }

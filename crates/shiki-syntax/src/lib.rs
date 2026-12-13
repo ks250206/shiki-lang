@@ -419,6 +419,10 @@ pub struct Function {
     pub testing: Option<Box<TestAttrs>>,
     /// A specification-only function: verified and erased (ADR 0074).
     pub ghost: bool,
+    /// A `lemma fn`: a ghost fn with a Unit result whose postconditions are
+    /// proven facts, called as a statement and erased at run time (ADR 0089).
+    /// Every lemma is also `ghost`.
+    pub lemma: bool,
     pub asynchronous: bool,
     /// A host-authorized C declaration has no Shiki implementation.
     pub extern_c: bool,

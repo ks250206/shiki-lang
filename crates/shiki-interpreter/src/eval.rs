@@ -22,11 +22,16 @@ type Eval = Result<Value, Exit>;
 const UNIT: Value = Value::Lit(Literal::Unit);
 
 const SMALL_SCOPE_LIMIT: usize = 8;
+// Environments kept for closure calls; deeper recursion allocates as before.
+const ENV_POOL: usize = 64;
 
 pub(super) enum ScopeFrame {
     Small(Vec<(String, Value)>),
     Large(Scope),
     Shared(Arc<Scope>),
+    /// Closure arguments by position. The names stay in the closure's
+    /// definition, so a call never copies parameter names (ADR 0090).
+    Args(Arc<Closure>, Vec<Value>),
 }
 
 impl ScopeFrame {
@@ -60,7 +65,15 @@ impl ScopeFrame {
             Self::Small(v) => v.is_empty(),
             Self::Large(m) => m.is_empty(),
             Self::Shared(m) => m.is_empty(),
+            Self::Args(_, v) => v.is_empty(),
         }
+    }
+
+    /// The position of a closure parameter. A repeated name resolves to the
+    /// last one, as inserting the arguments in order would.
+    #[inline]
+    fn arg(c: &Closure, key: &str) -> Option<usize> {
+        c.params.iter().rposition(|(n, _)| n.text == key)
     }
 
     #[inline]
@@ -69,6 +82,7 @@ impl ScopeFrame {
             Self::Small(v) => v.iter().find_map(|(k, val)| (k == key).then_some(val)),
             Self::Large(m) => m.get(key),
             Self::Shared(m) => m.get(key),
+            Self::Args(c, v) => Self::arg(c, key).and_then(|i| v.get(i)),
         }
     }
 
@@ -78,7 +92,17 @@ impl ScopeFrame {
             Self::Small(v) => v.iter_mut().find_map(|(k, val)| (k == key).then_some(val)),
             Self::Large(m) => m.get_mut(key),
             Self::Shared(_) => None,
+            Self::Args(c, v) => Self::arg(c, key).and_then(|i| v.get_mut(i)),
         }
+    }
+
+    /// Name each argument, for the rare frame that gains another binding.
+    fn named(c: &Closure, values: Vec<Value>) -> Self {
+        let mut frame = Self::with_capacity(values.len());
+        for ((n, _), v) in c.params.iter().zip(values) {
+            frame.insert(n.text.clone(), v);
+        }
+        frame
     }
 
     #[inline]
@@ -106,6 +130,16 @@ impl ScopeFrame {
                 m.insert(key, value);
             }
             Self::Shared(_) => unreachable!("immutable shared capture frame"),
+            Self::Args(c, v) => {
+                if let Some(i) = Self::arg(c, &key) {
+                    v[i] = value;
+                } else {
+                    let c = Arc::clone(c);
+                    let values = std::mem::take(v);
+                    *self = Self::named(&c, values);
+                    self.insert(key, value);
+                }
+            }
         }
     }
 
@@ -114,7 +148,7 @@ impl ScopeFrame {
         match self {
             Self::Small(v) => v.clear(),
             Self::Large(m) => m.clear(),
-            Self::Shared(_) => *self = Self::Small(Vec::new()),
+            Self::Shared(_) | Self::Args(..) => *self = Self::Small(Vec::new()),
         }
     }
 
@@ -135,6 +169,7 @@ impl ScopeFrame {
                     self.insert(k.clone(), val.clone());
                 }
             }
+            Self::Args(c, v) => self.extend_from(Self::named(&c, v)),
         }
     }
 
@@ -143,6 +178,7 @@ impl ScopeFrame {
             Self::Small(v) => v.iter().cloned().collect(),
             Self::Large(m) => m.clone(),
             Self::Shared(m) => (**m).clone(),
+            Self::Args(c, v) => Self::named(c, v.clone()).into_map(),
         }
     }
 
@@ -151,6 +187,7 @@ impl ScopeFrame {
             Self::Small(v) => v.into_iter().collect(),
             Self::Large(m) => m,
             Self::Shared(m) => (*m).clone(),
+            Self::Args(c, v) => Self::named(&c, v).into_map(),
         }
     }
 
@@ -159,6 +196,7 @@ impl ScopeFrame {
             Self::Small(v) => Value::depth(v.iter().map(|(_, val)| val), span),
             Self::Large(m) => Value::depth(m.values(), span),
             Self::Shared(m) => Value::depth(m.values(), span),
+            Self::Args(_, v) => Value::depth(v.iter(), span),
         }
     }
 
@@ -178,6 +216,11 @@ impl ScopeFrame {
             Self::Shared(m) => {
                 for (k, val) in m.iter() {
                     f(k, val);
+                }
+            }
+            Self::Args(c, v) => {
+                for ((n, _), val) in c.params.iter().zip(v) {
+                    f(&n.text, val);
                 }
             }
         }
@@ -383,6 +426,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            envs: Vec::new(),
         }
         .invoke(sig.function, vec![]);
         // Every task scope has joined. Temporary entries the program did not
@@ -521,6 +565,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            envs: Vec::new(),
         }
         .invoke(f, args);
         #[cfg(target_family = "wasm")]
@@ -589,6 +634,7 @@ struct Vm<'a> {
     console: Vec<Console>,
     handlers: Vec<(String, Value)>,
     numeric_cache: numeric::Cache,
+    envs: Vec<Env>,
 }
 
 impl Vm<'_> {
@@ -680,7 +726,10 @@ impl Vm<'_> {
         let mut env = Vec::with_capacity(4);
         env.push(params);
         self.contract(&f.requires, &mut env, "precondition")?;
-        if let Some(m) = &f.decreases {
+        // A structural measure is proven, never run (ADR 0089).
+        if let Some(m) = &f.decreases
+            && !self.globals.ghost_clause(m)
+        {
             let previous = self
                 .measures
                 .iter()
@@ -793,16 +842,18 @@ impl<'a> Operations for Vm<'a> {
                     );
                 }
                 self.depth += 1;
-                let mut params = ScopeFrame::with_capacity(c.params.len());
-                for ((n, _), v) in c.params.iter().zip(args) {
-                    params.insert(n.text.clone(), v);
-                }
-                let mut env = Vec::with_capacity(if captures.is_empty() { 2 } else { 3 });
+                // Reuse an environment vector and keep the arguments by
+                // position: a call allocates neither frames nor names.
+                let mut env = self.envs.pop().unwrap_or_default();
                 if !captures.is_empty() {
                     env.push(ScopeFrame::shared(Arc::clone(captures)));
                 }
-                env.push(params);
+                env.push(ScopeFrame::Args(Arc::clone(c), args));
                 let result = self.expr(&c.body, &mut env);
+                env.clear();
+                if self.envs.len() < ENV_POOL {
+                    self.envs.push(env);
+                }
                 self.depth -= 1;
                 match result {
                     Err(Exit::Return(v)) => Ok(v),
@@ -1223,8 +1274,13 @@ impl Vm<'_> {
         let fast_numeric = true;
         if matches!(expr.kind, For(..) | While(..))
             && fast_numeric
-            && let Some(result) =
-                numeric::run(expr, env, &self.globals.literals, &mut self.numeric_cache)
+            && let Some(result) = numeric::run(
+                expr,
+                env,
+                &self.globals.literals,
+                &mut self.numeric_cache,
+                self.depth,
+            )
         {
             result?;
             return Ok(UNIT);
@@ -1335,6 +1391,8 @@ impl Vm<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 self.apply(&fun, args, span)?
             }
+            // A lemma call is a proof step, never run (ADR 0089).
+            Call(..) if self.globals.erased_call(expr) => UNIT,
             Call(n, args) => {
                 let local = env
                     .iter()
@@ -1642,6 +1700,7 @@ impl Session {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            envs: Vec::new(),
         };
         let new = &stmts[start..];
         let eval = if let (Some(_), Some((Statement::Discard(last), rest))) =

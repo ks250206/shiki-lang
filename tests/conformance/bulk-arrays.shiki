@@ -1,0 +1,47 @@
+// Elementwise array arithmetic, shifted views, masks and 2D stencils.
+// Every backend must print the same bits, including signed zeros and
+// non-finite values.
+fn laplacian(u: Array[F64], nx: Int) -> Array[F64] {
+  u.stencil2d(nx, [0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0], 0.0)
+}
+
+fn main() effects { Console } {
+  let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+  let b = [0.5, -1.0, 2.0, 0.0, 3.0, -0.0]
+  println(a.add(b))
+  println(a.sub(b))
+  println(a.mul(b))
+  println(a.div(b))
+  println(a.scale(0.1))
+  println(a.scale(-0.0))
+  println(a.add_scaled(0.1, b))
+  println(a.shift(1, 0.0))
+  println(a.shift(-2, 9.0))
+  println(a.shift(10, -1.0))
+  println(a.shift2d(3, 1, 0, -1.0))
+  println(a.shift2d(3, 0, -1, -1.0))
+  println(a.roll2d(3, 1, 1))
+  println(a.roll2d(2, -1, 4))
+  let mask = a.iter().map(fn(x: F64) { x > 2.5 }).collect()
+  println(mask.select(a, b))
+  let g = (0..<16).map(fn(k: Int) { (k * k).to_f64() }).collect()
+  println(laplacian(g, 4))
+  println(g.stencil2d(4, [0.0, 0.0, 0.0, -0.5, 0.0, 0.5, 0.0, 0.0, 0.0], -0.0))
+  let inf = [1.0 / 0.0, -1.0 / 0.0, 0.0]
+  println(inf.add(inf))
+  println(inf.mul([0.0, 2.0, -1.0]))
+  let empty: Array[F64] = []
+  println(empty.add(empty))
+  println(empty.shift(3, 1.0))
+  println(empty.shift2d(5, 1, 1, 0.0))
+  // Widths and offsets beyond any length behave the same on 32-bit targets.
+  println(empty.shift2d(Int.MAX, 1, 1, 0.0))
+  println(a.roll2d(1, Int.MIN, Int.MAX))
+  println(a.shift(Int.MIN, 7.0))
+  // A forward-Euler diffusion step written with bulk operations.
+  let mut u = (0..<25).map(fn(k: Int) { if k == 12 { 1.0 } else { 0.0 } }).collect()
+  for _ in 0..<3 {
+    u = u.add_scaled(0.2, laplacian(u, 5))
+  }
+  println(u)
+}

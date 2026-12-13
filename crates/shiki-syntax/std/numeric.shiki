@@ -53,7 +53,9 @@ pub fn simpson(f: fn(F64) -> F64, a: F64, b: F64, n: Int) -> Result[F64, String]
 }
 
 // Positive infinity, for quad endpoints: quad(f, 0.0, numeric.inf(), tol).
-pub fn inf() -> F64 {
+pub fn inf() -> F64
+  ensures result > 0.0 && !result.is_finite()
+{
   1.0 / 0.0
 }
 

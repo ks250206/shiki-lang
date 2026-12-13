@@ -568,9 +568,16 @@ impl ModuleLayout {
 
 impl Globals<'_> {
     /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
-    /// calls a ghost fn. Execution and code generation skip it (ADR 0074).
+    /// calls a ghost fn (ADR 0074), or the structural measure of a runtime
+    /// function (ADR 0089). Execution and code generation skip it.
     pub fn ghost_clause(&self, clause: &Expr) -> bool {
         !self.ghost_clauses.is_empty() && self.ghost_clauses.contains(&clause.span)
+    }
+
+    /// A call of a lemma fn in a runtime body. It is a proof step: execution
+    /// and code generation produce Unit without evaluating it (ADR 0089).
+    pub fn erased_call(&self, call: &Expr) -> bool {
+        !self.lemma_calls.is_empty() && self.lemma_calls.contains(&call.span)
     }
 }
 
@@ -592,8 +599,11 @@ pub struct Globals<'a> {
     pub identities: HashMap<Span, Literal>,
     /// Unsuffixed integer literals typed at a fixed width by their context.
     pub literals: HashMap<Span, Width>,
-    /// Runtime clauses that call a ghost fn (ADR 0074).
+    /// Runtime clauses that call a ghost fn (ADR 0074) and structural
+    /// measures of runtime functions (ADR 0089).
     pub(crate) ghost_clauses: HashSet<Span>,
+    /// Lemma calls in runtime bodies (ADR 0089).
+    pub(crate) lemma_calls: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
     /// JSON wire form of each source record (ADR 0078).

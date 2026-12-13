@@ -97,18 +97,27 @@ impl Sexp {
                     stack.last_mut().unwrap().push(Sexp::List(list));
                 }
                 c if c.is_whitespace() || c == ')' => {}
+                '"' | '|' => {
+                    // A quoted string or symbol. Inside a string literal a
+                    // doubled `""` is one quote character (SMT-LIB 2.6).
+                    let mut atom = String::from(c);
+                    while let Some(next) = chars.next() {
+                        atom.push(next);
+                        if next == c {
+                            if c == '"' && chars.peek() == Some(&'"') {
+                                atom.push('"');
+                                chars.next();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    stack.last_mut().unwrap().push(Sexp::Atom(atom));
+                }
                 c => {
                     let mut atom = String::from(c);
-                    let quote = match c {
-                        '"' | '|' => Some(c),
-                        _ => None,
-                    };
                     while let Some(&next) = chars.peek() {
-                        let done = match quote {
-                            Some(q) => atom.len() > 1 && atom.ends_with(q),
-                            None => next.is_whitespace() || next == '(' || next == ')',
-                        };
-                        if done {
+                        if next.is_whitespace() || next == '(' || next == ')' {
                             break;
                         }
                         atom.push(next);
@@ -150,15 +159,47 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     let timeout = || {
         if q.smt.contains("(_ FloatingPoint 11 53)") || q.smt.contains("(_ to_fp 11 53)") {
             json!({"status":"timeout","reason": format!("IEEE 754 verification exceeded {ms} ms. Increase --timeout-ms (for example --timeout-ms {}).",ms.saturating_mul(4).max(1000))})
+        } else if q.nonlinear {
+            json!({"status":"timeout","reason": nonlinear_hint(&format!("exceeded {ms} ms"), ms)})
+        } else if q.smt.contains("(str.len ") {
+            // A string may have up to Int.MAX characters: a violation that
+            // needs a longer one than Z3 can build never settles (ADR 0092).
+            json!({"status":"timeout","reason": format!("string verification exceeded {ms} ms. A violation may need a very long string: bound the lengths (for example requires s.len() <= 1000) or increase --timeout-ms (for example --timeout-ms {}).", ms.saturating_mul(4).max(1000))})
         } else {
             json!({"status":"timeout"})
+        }
+    };
+    let unknown = || {
+        if q.nonlinear {
+            json!({"status":"unknown","reason": nonlinear_hint("returned unknown", ms)})
+        } else {
+            json!({"status":"unknown","reason":"solver returned unknown"})
         }
     };
     let start = Instant::now();
     let run = |s: &str| solve(s, start, Duration::from_millis(ms.into()));
     if let Some(pre) = &q.admissible {
         match run(pre)?.as_deref().map(str::trim) {
-            Some("sat") => (),
+            // A model may hold maps, sets or guarded values that no input
+            // has: only a real finite input is a legal one (ADR 0092).
+            Some("sat") if q.admissible_relaxed => {
+                return Ok(
+                    json!({"status":"unknown","reason":"could not establish a legal input: an input holds nested maps, sets or invariants the verifier cannot state"}),
+                );
+            }
+            Some("sat") => {
+                if let Some(concrete) = &q.admissible_concrete {
+                    match run(concrete)?.as_deref().map(str::trim) {
+                        Some("sat") => (),
+                        None => return Ok(timeout()),
+                        _ => {
+                            return Ok(
+                                json!({"status":"unknown","reason":"could not establish a legal input with small maps and sets"}),
+                            );
+                        }
+                    }
+                }
+            }
             Some("unsat") => {
                 return Ok(
                     json!({"status":"inconsistent","reason":"no input satisfies the preconditions"}),
@@ -208,6 +249,19 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     {
         return Ok(json!({"status":"proven"}));
     }
+    // Without the postcondition axioms over datatypes, Z3 settles most
+    // refutable induction queries at once (ADR 0089). UNSAT stays a proof.
+    if let Some(query) = q.refutation_query()
+        && let Some(left) = budget.checked_sub(start.elapsed())
+        && left >= Duration::from_millis(50)
+    {
+        let limit = budget - left + (left / 4).min(Duration::from_millis(1000));
+        match solve(&query, start, limit)?.as_deref().map(str::trim) {
+            Some("unsat") => return Ok(json!({"status":"proven"})),
+            Some("sat") => return disprove(q, &query, &run, &timeout),
+            _ => {}
+        }
+    }
     // A multiset query whose disjunction stalls gets a quarter of what is
     // left before its obligations are checked one at a time (ADR 0083).
     let split = q.split_queries();
@@ -224,9 +278,7 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
                 Split::Proven => Ok(json!({"status":"proven"})),
                 Split::Sat(i) => disprove(q, &split[i], &run, &timeout),
                 Split::Timeout => Ok(timeout()),
-                Split::Unknown => {
-                    Ok(json!({"status":"unknown","reason":"solver returned unknown"}))
-                }
+                Split::Unknown => Ok(unknown()),
             };
         }
         Some(out) => out,
@@ -235,9 +287,23 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     match output.trim() {
         "unsat" => Ok(json!({"status":"proven"})),
         "sat" => disprove(q, &q.smt, &run, &timeout),
-        "unknown" => Ok(json!({"status":"unknown","reason":"solver returned unknown"})),
+        "unknown" => Ok(unknown()),
         _ => Ok(json!({"status":"unknown","reason":"invalid solver response"})),
     }
+}
+
+/// Guidance when Z3 does not settle nonlinear integer arithmetic (a product
+/// of two unknowns, or a quotient or remainder by an unknown). Nonlinear
+/// integer arithmetic is undecidable, so no solver option makes every such
+/// query terminate; the time limit or a smaller step is what helps.
+fn nonlinear_hint(outcome: &str, ms: u32) -> String {
+    format!(
+        "nonlinear integer arithmetic (x * y, x / y or x % y with unknown y): Z3 {outcome}. \
+         Increase --timeout-ms (for example --timeout-ms {}), or state an intermediate fact \
+         with assert (such as a bound on a product) or a ghost fn lemma with ensures, so \
+         each query needs a smaller nonlinear step.",
+        ms.saturating_mul(4).max(1000)
+    )
 }
 
 /// The outcome of checking each obligation of a split query on its own.
@@ -310,6 +376,9 @@ fn split_solve(scripts: &[String], start: Instant, budget: Duration) -> io::Resu
     })
 }
 
+const RELAXED_TABLES: &str = "the solver found a violation, but it involves a value that may be no real one (a map, set or value with an invariant inside another input, a ghost fn parameter, an induction hypothesis or an invariant the verifier cannot assume, or a loop or call result in code that never runs); no counterexample is reported";
+const SMALL_TABLES: &str = "the solver found a violation, but none with input maps and sets of at most 8 entries whose length is their number of keys, and with every Int operand of a bitwise operator in a contract within 64 bits; no counterexample is reported";
+
 /// Read a counterexample from a satisfiable `script`: the input values,
 /// every violated obligation and the ghost calls in one model.
 fn disprove(
@@ -318,6 +387,20 @@ fn disprove(
     run: &dyn Fn(&str) -> io::Result<Option<String>>,
     timeout: &dyn Fn() -> Value,
 ) -> io::Result<Value> {
+    // A table known only by its contract may have a length that no real
+    // map has: read the model with real finite input tables (ADR 0092).
+    if q.relaxed {
+        return Ok(json!({"status":"unknown","reason":RELAXED_TABLES}));
+    }
+    let concrete = q.concrete(script);
+    if let Some(concrete) = &concrete {
+        match run(concrete)?.as_deref().map(str::trim) {
+            Some("sat") => {}
+            None => return Ok(timeout()),
+            Some(_) => return Ok(json!({"status":"unknown","reason":SMALL_TABLES})),
+        }
+    }
+    let script = concrete.as_deref().unwrap_or(script);
     let names = q
         .inputs
         .iter()
@@ -330,7 +413,12 @@ fn disprove(
         return Ok(timeout());
     };
     if !values.starts_with("sat\n") {
-        return Ok(json!({"status":"unknown","reason":"no model"}));
+        let reason = if concrete.is_some() {
+            SMALL_TABLES
+        } else {
+            "no model"
+        };
+        return Ok(json!({"status":"unknown","reason":reason}));
     }
     let failures = q
         .obligations
@@ -406,6 +494,31 @@ fn verify_group(
     Ok(result)
 }
 
+/// When a proof fails, name each callee whose result the prover could only
+/// describe by a contract that does not exist (ADR 0094). The hint adds a
+/// field; the status and every other field are unchanged.
+fn hint(report: &mut Value, q: &vc::Query) {
+    if report["status"] == "proven"
+        || report.get("dependency").is_some()
+        || q.uncontracted.is_empty()
+    {
+        return;
+    }
+    report["hints"] = q
+        .uncontracted
+        .iter()
+        .map(|(name, site)| {
+            let message = format!(
+                "'{name}' has no ensures clause, so nothing is known about its result here: \
+                 a recursive or early-return callee is used only through its contract. \
+                 Add `ensures` to '{name}', or prove the fact you need with a lemma fn and call it"
+            );
+            json!({"kind":"callee without contract","function":name,
+                "file":site.file,"startByte":site.start,"message":message})
+        })
+        .collect();
+}
+
 /// On-demand editor query. Callers supply an already checked document.
 pub fn function(
     f: &shiki_syntax::Function,
@@ -417,6 +530,7 @@ pub fn function(
         Ok(q) => {
             let mut result = verify_group(f, &q, p, checked, false, ms)
                 .unwrap_or_else(|e| json!({"status":"unknown","reason":format!("Z3: {e}")}));
+            hint(&mut result, &q);
             result["obligations"] = json!(q.obligations.len());
             result
         }
@@ -424,14 +538,32 @@ pub fn function(
     }
 }
 
-fn selected(f: &shiki_syntax::Function, strict: bool) -> bool {
-    // A ghost fn is defined in SMT only after its own proof (ADR 0074).
-    strict
-        || f.ghost
-        || !f.requires.is_empty()
-        || !f.ensures.is_empty()
-        || f.decreases.is_some()
-        || annotated(&f.body)
+fn selected(
+    f: &shiki_syntax::Function,
+    checked: &shiki_interpreter::Checked<'_>,
+    strict: bool,
+) -> bool {
+    // A ghost fn is defined in SMT only after its own proof (ADR 0074). A
+    // lemma call must establish the lemma's preconditions (ADR 0089).
+    !synthesized(f)
+        && (strict
+            || f.ghost
+            || !f.requires.is_empty()
+            || !f.ensures.is_empty()
+            || f.decreases.is_some()
+            || annotated(&f.body)
+            || f.body.any(&mut |e| checked.erased_call(e)))
+}
+
+/// The `try_from`, constructor and `value()` the compiler generates for a
+/// record with an invariant or a newtype. They have no contracts, and every
+/// call is translated at its call site, where the predicate's checks are
+/// obligations of the caller (ADR 0092).
+fn synthesized(f: &shiki_syntax::Function) -> bool {
+    use shiki_syntax::ExprKind;
+    f.name.text.ends_with("@try_from")
+        || matches!(&f.body.kind, ExprKind::Validated(..))
+        || matches!(&f.body.kind, ExprKind::Field(_, field) if field.text == "@inner")
 }
 
 pub fn run(
@@ -443,7 +575,7 @@ pub fn run(
     sources: &[(String, String)],
 ) -> bool {
     if options.terms {
-        return terms::run(p, checked, json_output, options, sources);
+        return terms::run(p, checked, json_output, options, sources, ms);
     }
     let strict = options.strict;
     let certificate = options.emit || options.replay.is_some();
@@ -456,7 +588,7 @@ pub fn run(
         .iter()
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
-        let selected = selected(f, strict);
+        let selected = selected(f, checked, strict);
         let mut row = if !selected {
             json!({"status":"typed"})
         } else {
@@ -474,6 +606,7 @@ pub fn run(
                             queries.push(json!({"name":f.name.text,"file":f.name.span.file,
                             "preconditions":q.admissible, "smtlib":q.smt}));
                         }
+                        hint(&mut result, &q);
                         result["obligations"] = json!(q.obligations.len());
                         result
                     }
@@ -588,6 +721,9 @@ pub fn run(
             if let Some(model) = row.get("counterexample") {
                 println!("  {} {model}", row["violations"]);
             }
+            for hint in row["hints"].as_array().into_iter().flatten() {
+                println!("  hint: {}", hint["message"].as_str().unwrap_or_default());
+            }
         }
         for p in proofs {
             if p.assumptions.is_empty() {
@@ -601,4 +737,25 @@ pub fn run(
         }
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_value;
+
+    #[test]
+    fn model_values_keep_doubled_quotes_inside_string_literals() {
+        // SMT-LIB 2.6 writes a quote inside a string literal as `""`.
+        let response = r#"((v0 "say ""hi"" (now)") (v1 |a b|) (v2 (- 3)))"#;
+        assert_eq!(
+            model_value(response, "v0").as_deref(),
+            Some(r#""say ""hi"" (now)""#)
+        );
+        assert_eq!(model_value(response, "v1").as_deref(), Some("|a b|"));
+        assert_eq!(model_value(response, "v2").as_deref(), Some("(- 3)"));
+        assert_eq!(
+            model_value(r#"((v0 """") (v1 1))"#, "v1").as_deref(),
+            Some("1")
+        );
+    }
 }

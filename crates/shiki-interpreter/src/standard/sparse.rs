@@ -1,8 +1,10 @@
 //! Compact row storage. All internal rows are sorted with unique columns.
 use super::Data;
 
-pub(super) const N: usize = 65_536;
-pub(super) const NNZ: usize = 524_288;
+// Enough for 512 x 512 five-point and 64^3 seven-point operators (ADR 0090);
+// WORK still bounds the time of every solve and time step.
+pub(super) const N: usize = 262_144;
+pub(super) const NNZ: usize = 2_097_152;
 pub(super) const WORK: usize = 1_000_000_000;
 pub(super) const NONFINITE: &str = "non-finite linear algebra result";
 

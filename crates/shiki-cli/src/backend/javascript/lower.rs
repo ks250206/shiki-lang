@@ -237,7 +237,10 @@ impl Lower<'_> {
             format!("const $ctx = enter($parent, {});", site(span)),
         );
         self.guards(&f.requires, "precondition")?;
-        if let Some(e) = &f.decreases {
+        // A structural measure is proven, never run (ADR 0089).
+        if let Some(e) = &f.decreases
+            && !self.checked.ghost_clause(e)
+        {
             let measure = self.expr(e)?;
             self.module.line(
                 e.span,
@@ -661,13 +664,13 @@ impl Lower<'_> {
             | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "rfind"
             | "splitn" | "replacen" | "is_ascii" | "eq_ignore_case" | "count_ones"
             | "count_zeros" | "leading_zeros" | "trailing_zeros" | "rotate_left"
-            | "rotate_right" | "swap_bytes" | "bit" | "with_bit" | "is_permutation_of" => {
-                Ok(format!(
-                    "method($ctx, {v}, {}, [{args}], {bits}, {})",
-                    quote(op),
-                    site(span)
-                ))
-            }
+            | "rotate_right" | "swap_bytes" | "bit" | "with_bit" | "is_permutation_of" | "add"
+            | "sub" | "mul" | "div" | "scale" | "add_scaled" | "shift" | "shift2d" | "roll2d"
+            | "stencil2d" | "select" => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
             // Sorting helpers (ADR 0091) share the runtime's method dispatch.
             "binary_search"
             | "binary_search_by_key"
@@ -740,6 +743,8 @@ impl Lower<'_> {
                     return Err(unsupported(s, name));
                 }
             }
+            // A lemma call is a proof step, never run (ADR 0089).
+            Call(..) if self.checked.erased_call(e) => "undefined".into(),
             Call(n, args) => {
                 let name = n.text.as_str();
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));

@@ -55,6 +55,83 @@ fn relative_path(s: &str) -> bool {
     !s.contains(['\\', ':', '\0']) && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// The F64 elements of an array as packed words. A float tracked by an
+/// active derivative is detached, and the derivative reports it.
+fn floats(xs: &Buffer) -> std::borrow::Cow<'_, [u64]> {
+    match xs {
+        Buffer::Packed(p) => std::borrow::Cow::Borrowed(&p.data),
+        Buffer::Values(vs) => {
+            if vs.iter().any(|v| matches!(v, Value::Tracked(..))) {
+                crate::autodiff::unsupported();
+            }
+            vs.iter()
+                .map(|v| v.float().expect("checked F64 array").to_bits())
+                .collect()
+        }
+    }
+}
+
+fn array_arg(v: &Value) -> &Buffer {
+    let Value::Array(xs, _) = v else {
+        unreachable!("checked array argument")
+    };
+    xs
+}
+
+/// Bulk `Array[F64]` methods and `Array[Bool].select` (ADR 0090).
+fn bulk(xs: &Buffer, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
+    use crate::bulk as k;
+    // A tracked scalar argument would lose its derivative: report it.
+    if args.iter().any(|v| matches!(v, Value::Tracked(..))) {
+        crate::autodiff::unsupported();
+    }
+    let float = |i: usize| args[i].float().expect("checked F64 argument");
+    let out = f64::to_bits;
+    let words = match op {
+        "add" | "sub" | "mul" | "div" => {
+            k::zip(&*floats(xs), &*floats(array_arg(&args[0])), op, out)
+        }
+        "scale" => Ok(k::scale(&*floats(xs), float(0), out)),
+        "add_scaled" => k::add_scaled(&*floats(xs), float(0), &*floats(array_arg(&args[1])), out),
+        "shift" => Ok(k::shift(&*floats(xs), args[0].integer(), float(1), out)),
+        "shift2d" => k::shift2d(
+            &*floats(xs),
+            args[0].integer(),
+            args[1].integer(),
+            args[2].integer(),
+            float(3),
+            out,
+        ),
+        "roll2d" => k::roll2d(
+            &*floats(xs),
+            args[0].integer(),
+            args[1].integer(),
+            args[2].integer(),
+            out,
+        ),
+        "stencil2d" => k::stencil2d(
+            &*floats(xs),
+            args[0].integer(),
+            &*floats(array_arg(&args[1])),
+            float(2),
+            out,
+        ),
+        _ => {
+            let mask = (0..xs.len())
+                .map(|i| matches!(xs.item(i), Value::Lit(Literal::Bool(true))))
+                .collect::<Vec<_>>();
+            k::select(
+                &mask,
+                &*floats(array_arg(&args[0])),
+                &*floats(array_arg(&args[1])),
+                out,
+            )
+        }
+    }
+    .map_err(|message| Diagnostic::new("SHK-R007", span, message))?;
+    Ok(Value::Array(Buffer::packed(Kind::Float, words), 1))
+}
+
 /// `xs.is_permutation_of(ys)` (ADR 0083): equal lengths and a one-to-one
 /// pairing of elements that are `==`. An element that is not equal to
 /// itself (a NaN, or a value containing one) pairs with nothing.
@@ -1009,6 +1086,11 @@ pub(crate) trait Operations: Sized {
                     optional(pos.map(|i| Value::Lit(Literal::Int(i as i64))), span)?
                 }
             }
+            (
+                Value::Array(xs, _),
+                "add" | "sub" | "mul" | "div" | "scale" | "add_scaled" | "shift" | "shift2d"
+                | "roll2d" | "stencil2d" | "select",
+            ) => bulk(xs, op, &args, span)?,
             (Value::Array(xs, _), "is_permutation_of") => {
                 let Value::Array(ys, _) = &args[0] else {
                     unreachable!("checked array argument")

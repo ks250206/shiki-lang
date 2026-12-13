@@ -4,19 +4,21 @@ import std.sparse as sp
 pub struct Grid2D { pub nx: Int, pub ny: Int, pub hx: F64, pub hy: F64 }
 pub struct Grid3D { pub nx: Int, pub ny: Int, pub nz: Int, pub hx: F64, pub hy: F64, pub hz: F64 }
 
+// Grids hold up to 1,048,576 cells for the matrix-free helpers (ADR 0090);
+// assembled operators and solvers accept up to 262,144 cells.
 fn axis(n: Int, h: F64) -> Bool {
-  n > 0 && n <= 65536 && h.is_finite() && h > 0.0 && (n.to_f64() * h).is_finite()
+  n > 0 && n <= 1048576 && h.is_finite() && h > 0.0 && (n.to_f64() * h).is_finite()
 }
 
 pub fn grid2d(nx: Int, ny: Int, hx: F64, hy: F64) -> Result[Grid2D, String] {
-  if !axis(nx, hx) || !axis(ny, hy) || nx * ny > 65536 {
+  if !axis(nx, hx) || !axis(ny, hy) || nx * ny > 1048576 {
     return Err("invalid two-dimensional grid")
   }
   Ok(Grid2D { nx: nx, ny: ny, hx: hx, hy: hy })
 }
 
 pub fn grid3d(nx: Int, ny: Int, nz: Int, hx: F64, hy: F64, hz: F64) -> Result[Grid3D, String] {
-  if !axis(nx, hx) || !axis(ny, hy) || !axis(nz, hz) || nx * ny * nz > 65536 {
+  if !axis(nx, hx) || !axis(ny, hy) || !axis(nz, hz) || nx * ny * nz > 1048576 {
     return Err("invalid three-dimensional grid")
   }
   Ok(Grid3D { nx: nx, ny: ny, nz: nz, hx: hx, hy: hy, hz: hz })
@@ -39,9 +41,12 @@ pub fn index3d(g: Grid3D, x: Int, y: Int, z: Int) -> Result[Int, String] {
 }
 
 fn field(values: Array[F64]) -> Result[Array[F64], String] {
-  for v in values {
-    if !v.is_finite() { return Err("non-finite field value") }
+  // A counted loop without early exit stays on the numeric fast path.
+  let mut finite = true
+  for i in 0..<values.len() {
+    finite = finite && values[i].is_finite()
   }
+  if !finite { return Err("non-finite field value") }
   Ok(values)
 }
 
@@ -101,7 +106,7 @@ pub fn laplacian3d(g: Grid3D, faces: Array[Boundary]) -> Result[Operator, String
 }
 
 pub fn poisson(op: Operator, f: Array[F64], tol: F64, max_iter: Int, pc: sp.Preconditioner) -> Result[sp.Solution, String] {
-  if f.len() != op.load.len() || f.len() > 65536 {
+  if f.len() != op.load.len() || f.len() > 262144 {
     return Err("source size mismatch")
   }
   let mut b = f
@@ -139,6 +144,244 @@ pub fn explicit_steps(op: Operator, u: Array[F64], k: F64, dt: F64, steps: Int) 
 
 pub fn crank_nicolson_steps(op: Operator, u: Array[F64], k: F64, dt: F64, steps: Int, tol: F64, max_iter: Int, pc: sp.Preconditioner) -> Result[Array[F64], String] {
   Linear.evolve(sp.parts(op.matrix), op.load, u, k, dt, steps, true, tol, max_iter, sp.preconditioner_code(pc))
+}
+
+// Matrix-free stencils and upwind advection (ADR 0090). Faces follow the
+// laplacian order (x low, x high, y low, y high) and the same ghost cells:
+// Dirichlet(d) mirrors to 2d - u, Neumann(q) adds h * q, Periodic wraps.
+
+fn faces2d(g: Grid2D, u: Array[F64], faces: Array[Boundary]) -> Result[Unit, String] {
+  grid2d(g.nx, g.ny, g.hx, g.hy)?
+  if u.len() != g.nx * g.ny {
+    return Err("field size does not match the grid")
+  }
+  field(u)?
+  if faces.len() != 4 {
+    return Err("expected two boundary faces per axis")
+  }
+  for face in faces {
+    let finite = match face {
+      Dirichlet(d) => d.is_finite(),
+      Neumann(q) => q.is_finite(),
+      Periodic => true,
+    }
+    if !finite {
+      return Err("non-finite boundary value")
+    }
+  }
+  for axis in 0..<2 {
+    let low = match faces[2 * axis] { Periodic => true, _ => false }
+    let high = match faces[2 * axis + 1] { Periodic => true, _ => false }
+    if low != high {
+      return Err("periodic faces must come in pairs")
+    }
+  }
+  Ok(())
+}
+
+// The Laplacian weight 1 / h^2 must be finite and nonzero, as for laplacian*.
+fn spacing(h: F64) -> Result[F64, String] {
+  let w = 1.0 / (h * h)
+  if !(w.is_finite() && w > 0.0) {
+    return Err("invalid cell spacing")
+  }
+  Ok(w)
+}
+
+fn outside(face: Boundary, edge: F64, h: F64) -> F64 {
+  match face {
+    Dirichlet(d) => 2.0 * d - edge,
+    Neumann(q) => edge + h * q,
+    Periodic => edge,
+  }
+}
+
+fn shifted(g: Grid2D, u: Array[F64], dx: Int, dy: Int, faces: Array[Boundary]) -> Array[F64] {
+  let side = if dx < 0 { 0 } else if dx > 0 { 1 } else if dy < 0 { 2 } else { 3 }
+  let face = faces[side]
+  let periodic = match face { Periodic => true, _ => false }
+  if periodic {
+    return u.roll2d(g.nx, dx, dy)
+  }
+  let mut v = u.shift2d(g.nx, dx, dy, 0.0)
+  if dx != 0 {
+    let x = if dx < 0 { 0 } else { g.nx - 1 }
+    for y in 0..<g.ny {
+      let k = x + g.nx * y
+      v[k] = outside(face, u[k], g.hx)
+    }
+  } else {
+    let y = if dy < 0 { 0 } else { g.ny - 1 }
+    for x in 0..<g.nx {
+      let k = x + g.nx * y
+      v[k] = outside(face, u[k], g.hy)
+    }
+  }
+  v
+}
+
+// The value of the neighbouring cell (x + dx, y + dy) for every cell, with
+// ghost values outside the grid. Exactly one of dx, dy is -1 or 1.
+pub fn neighbor2d(g: Grid2D, u: Array[F64], dx: Int, dy: Int, faces: Array[Boundary]) -> Result[Array[F64], String] {
+  faces2d(g, u, faces)?
+  // Compared without arithmetic: |Int.MIN| would overflow.
+  if !((dx == 0 && (dy == -1 || dy == 1)) || (dy == 0 && (dx == -1 || dx == 1))) {
+    return Err("expected a unit offset along one axis")
+  }
+  field(shifted(g, u, dx, dy, faces))
+}
+
+// The five-point Laplacian of u, the same discretisation as laplacian2d
+// without assembling a matrix: (W - 2u + E) / hx^2 + (S - 2u + N) / hy^2.
+pub fn laplace2d(g: Grid2D, u: Array[F64], faces: Array[Boundary]) -> Result[Array[F64], String] {
+  faces2d(g, u, faces)?
+  let wx = spacing(g.hx)?
+  let wy = spacing(g.hy)?
+  let west = shifted(g, u, -1, 0, faces)
+  let east = shifted(g, u, 1, 0, faces)
+  let south = shifted(g, u, 0, -1, faces)
+  let north = shifted(g, u, 0, 1, faces)
+  let xx = west.add(east).add_scaled(-2.0, u).scale(wx)
+  let yy = south.add(north).add_scaled(-2.0, u).scale(wy)
+  field(xx.add(yy))
+}
+
+fn velocity(g: Grid2D, v: Array[F64]) -> Result[Array[Bool], String] {
+  if v.len() != g.nx * g.ny {
+    return Err("velocity size does not match the grid")
+  }
+  field(v)?
+  let mut positive: Array[Bool] = []
+  for i in 0..<v.len() {
+    positive = positive.push(v[i] > 0.0)
+  }
+  Ok(positive)
+}
+
+// First-order upwind approximation of -(vx du/dx + vy du/dy) with cell
+// velocities vx, vy: a backward difference where the velocity is positive
+// and a forward difference otherwise.
+pub fn advect_upwind2d(g: Grid2D, u: Array[F64], vx: Array[F64], vy: Array[F64], faces: Array[Boundary]) -> Result[Array[F64], String] {
+  faces2d(g, u, faces)?
+  let px = velocity(g, vx)?
+  let py = velocity(g, vy)?
+  let west = shifted(g, u, -1, 0, faces)
+  let east = shifted(g, u, 1, 0, faces)
+  let south = shifted(g, u, 0, -1, faces)
+  let north = shifted(g, u, 0, 1, faces)
+  let ux = px.select(u.sub(west), east.sub(u)).scale(1.0 / g.hx)
+  let uy = py.select(u.sub(south), north.sub(u)).scale(1.0 / g.hy)
+  field(vx.mul(ux).add(vy.mul(uy)).scale(-1.0))
+}
+
+fn line(u: Array[F64], h: F64, faces: Array[Boundary]) -> Result[(Grid2D, Array[Boundary]), String] {
+  if faces.len() != 2 {
+    return Err("expected two boundary faces per axis")
+  }
+  let g = grid2d(u.len(), 1, h, h)?
+  Ok((g, [faces[0], faces[1], Periodic, Periodic]))
+}
+
+// The three-point Laplacian (W - 2u + E) / h^2 of a one-dimensional field.
+pub fn laplace1d(u: Array[F64], h: F64, faces: Array[Boundary]) -> Result[Array[F64], String] {
+  let (g, all) = line(u, h, faces)?
+  faces2d(g, u, all)?
+  let w = spacing(h)?
+  let west = shifted(g, u, -1, 0, all)
+  let east = shifted(g, u, 1, 0, all)
+  field(west.add(east).add_scaled(-2.0, u).scale(w))
+}
+
+// First-order upwind approximation of -c du/dx with cell velocities c.
+pub fn advect_upwind1d(u: Array[F64], c: Array[F64], h: F64, faces: Array[Boundary]) -> Result[Array[F64], String] {
+  let (g, all) = line(u, h, faces)?
+  faces2d(g, u, all)?
+  let pc = velocity(g, c)?
+  let west = shifted(g, u, -1, 0, all)
+  let east = shifted(g, u, 1, 0, all)
+  field(c.mul(pc.select(u.sub(west), east.sub(u)).scale(1.0 / h)).scale(-1.0))
+}
+
+// The largest stable upwind time step: courant / max(|vx| / hx + |vy| / hy).
+pub fn upwind_dt(g: Grid2D, vx: Array[F64], vy: Array[F64], courant: F64) -> Result[F64, String] {
+  grid2d(g.nx, g.ny, g.hx, g.hy)?
+  velocity(g, vx)?
+  velocity(g, vy)?
+  if !(courant > 0.0 && courant <= 1.0) {
+    return Err("expected a Courant number in (0, 1]")
+  }
+  let mut rate = 0.0
+  for i in 0..<vx.len() {
+    rate = rate.max(vx[i].abs() / g.hx + vy[i].abs() / g.hy)
+  }
+  if rate == 0.0 {
+    return Err("velocity field is zero")
+  }
+  // A rate that overflows to infinity would give a zero time step.
+  let dt = courant / rate
+  if !rate.is_finite() || !(dt.is_finite() && dt > 0.0) {
+    return Err("non-finite time step")
+  }
+  Ok(dt)
+}
+
+// Explicit steppers: steps up to 1,000,000 and steps * cells up to 10^9.
+fn stepping(u: Array[F64], dt: F64, steps: Int) -> Result[Unit, String] {
+  if !(dt.is_finite() && dt > 0.0) || steps < 0 || steps > 1000000 {
+    return Err("invalid time step")
+  }
+  if u.is_empty() || u.len() > 1048576 || steps * u.len() > 1000000000 {
+    return Err("expected 1..1048576 cells and at most 10^9 cell updates")
+  }
+  field(u)?
+  Ok(())
+}
+
+fn stage(rhs: fn(Array[F64]) -> Result[Array[F64], String], u: Array[F64]) -> Result[Array[F64], String] {
+  let k = rhs(u)?
+  if k.len() != u.len() {
+    return Err("right-hand side changed the field size")
+  }
+  field(k)
+}
+
+// Explicit integration of du/dt = rhs(u) for nonlinear problems by forward
+// Euler, u + dt f(u). The right-hand side returns the tendency or an error;
+// every stage must keep the size and stay finite. Steps run up to 1,000,000
+// and steps * cells up to 10^9.
+pub fn euler_steps(u: Array[F64], dt: F64, steps: Int, rhs: fn(Array[F64]) -> Result[Array[F64], String]) -> Result[Array[F64], String] {
+  stepping(u, dt, steps)?
+  let mut v = u
+  for _ in 0..<steps {
+    v = field(v.add_scaled(dt, stage(rhs, v)?))?
+  }
+  Ok(v)
+}
+
+// Heun's method, the strong-stability-preserving two-stage Runge-Kutta
+// scheme: u1 = u + dt f(u), u' = (u + u1 + dt f(u1)) / 2.
+pub fn ssprk2_steps(u: Array[F64], dt: F64, steps: Int, rhs: fn(Array[F64]) -> Result[Array[F64], String]) -> Result[Array[F64], String] {
+  stepping(u, dt, steps)?
+  let mut v = u
+  for _ in 0..<steps {
+    let u1 = field(v.add_scaled(dt, stage(rhs, v)?))?
+    v = field(v.add(u1.add_scaled(dt, stage(rhs, u1)?)).scale(0.5))?
+  }
+  Ok(v)
+}
+
+// The three-stage SSP Runge-Kutta scheme of Shu and Osher:
+// u1 = u + dt f(u), u2 = 3/4 u + 1/4 (u1 + dt f(u1)),
+// u' = 1/3 u + 2/3 (u2 + dt f(u2)).
+pub fn ssprk3_steps(u: Array[F64], dt: F64, steps: Int, rhs: fn(Array[F64]) -> Result[Array[F64], String]) -> Result[Array[F64], String] {
+  stepping(u, dt, steps)?
+  let mut v = u
+  for _ in 0..<steps {
+    let u1 = field(v.add_scaled(dt, stage(rhs, v)?))?
+    let u2 = field(v.scale(0.75).add_scaled(0.25, u1.add_scaled(dt, stage(rhs, u1)?)))?
+    v = field(v.scale(1.0 / 3.0).add_scaled(2.0 / 3.0, u2.add_scaled(dt, stage(rhs, u2)?)))?
+  }
+  Ok(v)
 }
 
 // Named configuration structs (ADR 0067) to replace long same-type positional lists.
@@ -193,6 +436,8 @@ impl Grid2D {
   pub fn index(self: Self, x: Int, y: Int) -> Result[Int, String] { index2d(self, x, y) }
   pub fn sample(self: Self, f: fn(F64, F64) -> F64) -> Result[Array[F64], String] { sample2d(self, f) }
   pub fn laplacian(self: Self, faces: Array[Boundary]) -> Result[Operator, String] { laplacian2d(self, faces) }
+  pub fn laplace(self: Self, u: Array[F64], faces: Array[Boundary]) -> Result[Array[F64], String] { laplace2d(self, u, faces) }
+  pub fn advect_upwind(self: Self, u: Array[F64], vx: Array[F64], vy: Array[F64], faces: Array[Boundary]) -> Result[Array[F64], String] { advect_upwind2d(self, u, vx, vy, faces) }
 }
 
 impl Grid3D {

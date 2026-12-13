@@ -196,6 +196,156 @@ shiki prove examples/ghost-functions.shiki --format json
 
 配列の合計・個数・最大値、相互再帰する `even`/`odd` の例は `examples/ghost-functions.shiki` にあります。
 
+## 補題を帰納法で証明して使う
+
+リストや二分木のような再帰的な列挙型の性質は、構造帰納法で示します。`decreases` に列挙型の値を書くと、再帰呼び出しのたびに値が小さくなる（構成子の数が減る）ことを検証します。`lemma fn` は `ensures` に書いた性質を本体で証明する補題で、本体の再帰呼び出しは帰納法の仮定になります（[ADR 0089](https://github.com/ks250206/shiki-lang/blob/main/specification/0089-structural-induction-and-lemmas.md)）。
+
+```shiki
+enum List {
+  Nil,
+  Cons(Int, List),
+}
+
+ghost fn length(l: List) -> Int
+  decreases l
+  ensures result >= 0
+{
+  match l {
+    Nil => 0,
+    Cons(_, rest) => 1 + length(rest),
+  }
+}
+
+ghost fn append(xs: List, ys: List) -> List
+  decreases xs
+{
+  match xs {
+    Nil => ys,
+    Cons(h, t) => Cons(h, append(t, ys)),
+  }
+}
+
+// Nil なら定義から明らか。Cons なら末尾についての帰納法の仮定を使う。
+lemma fn append_length(xs: List, ys: List)
+  decreases xs
+  ensures length(append(xs, ys)) == length(xs) + length(ys)
+{
+  match xs {
+    Nil => {},
+    Cons(_, t) => append_length(t, ys),
+  }
+}
+
+// 実行時の関数も列挙型の値で停止性を示せる。
+fn len(l: List) -> Int
+  requires length(l) < Int.MAX
+  decreases l
+  ensures result == length(l)
+{
+  match l {
+    Nil => 0,
+    Cons(_, rest) => 1 + len(rest),
+  }
+}
+
+fn concat(xs: List, ys: List) -> List
+  decreases xs
+  ensures result == append(xs, ys)
+{
+  match xs {
+    Nil => ys,
+    Cons(h, t) => Cons(h, concat(t, ys)),
+  }
+}
+
+// 補題の呼び出しは文として書く。実行時には何もしない。
+fn total_length(xs: List, ys: List) -> Int
+  requires length(xs) <= 1000000
+  requires length(ys) <= 1000000
+  ensures result == length(xs) + length(ys)
+{
+  append_length(xs, ys)
+  len(concat(xs, ys))
+}
+```
+
+```sh
+shiki prove examples/induction.shiki
+```
+
+- 補題は結果の型を持たない `ghost fn` です。純粋で、ループと代入を書けず、再帰（相互再帰を含む）するなら `decreases` が必須です。本体では場合分け、`let`、`assert`、他の補題の呼び出しで証明を組み立てます。
+- 補題は実行時の関数の本体と補題の本体から呼べます。`requires`・`ensures`・`invariant`・`assert`・`ghost fn` の本体からは呼べません（`SHK-T005`）。
+- 呼び出しは証明の 1 歩です。呼び出し位置で `requires` を示し（反例の種類は `lemma precondition`）、以降は `ensures` を仮定します。使った補題が証明できないと、呼び出し側は `unknown`（`dependency` に補題の名前）になり、証明されていない補題が黙って使われることはありません。
+- 補題の宣言と呼び出しは、インタープリター、ネイティブ、WASM、JavaScript のどれでも実行されません。呼び出しは引数を評価せずに Unit になるので、引数には代入、`?`、作用などを書けません。
+- `decreases` の列挙型の値は、同じ型の欄を通じて数えた構成子の数で比べます。`match` で取り出した部分（`Cons(_, rest)` の `rest`、`Cons(_, Cons(_, rest))` の `rest`）は小さくなります。`l` 自身や、同じ大きさで作り直した値を渡すと `recursive decreases` の反例になります。
+- 実行時の関数でも列挙型の尺度を使えます。実行時には比べず、停止性は `shiki prove` で示します。ループの `decreases` は `Int` のままです。
+- 証明に途中の事実が要るときは、補助の補題を呼びます。`reverse(reverse(l)) == l` は、`reverse(append(xs, [x]))` についての補題を `reverse(t)` に使って示します。
+
+リストの長さ・連結・結合律・反転、二分木の大きさと鏡像の例は `examples/induction.shiki` にあります。
+
+## 標準の補題と契約を使う
+
+よく使う事実は、証明済みの補題として標準ライブラリにあります（[ADR 0094](https://github.com/ks250206/shiki-lang/blob/main/specification/0094-verified-stdlib-contracts.md)）。`std.proof.int` は整数（除算と剰余の範囲、`abs`・`min`・`max`・`clamp`・`sign`・`pow`）、`std.proof.array` は `Array[Int]`（先頭 `n` 要素の和・個数・最大・最小、ソート済み、置換、`push`・`concat`・`slice`）の補題です。`math.gcd` や `bytes.starts_with` のように契約（`ensures`）を持つ標準の関数は、呼び出し側がその結果について契約を仮定できます。
+
+```shiki
+import std.math as math
+import std.proof.array as arrays
+import std.proof.int as ints
+
+fn last_digit(x: Int) -> Int
+  requires x >= 0
+  ensures 0 <= result && result < 10
+{
+  ints.rem_bounds(x, 10)
+  x % 10
+}
+
+// ループは定義どおりに計算し、補題が「すべての要素以上」を加える。
+fn largest(a: Array[Int]) -> Int
+  requires a.len() >= 1
+  ensures forall i: Int :: 0 <= i && i < a.len() ==> a[i] <= result
+{
+  let mut best = a[0]
+  for i in 1..<a.len()
+    invariant best == arrays.max_of(a, i)
+  {
+    if a[i] > best {
+      best = a[i]
+    }
+  }
+  arrays.max_upper_bound(a, a.len())
+  best
+}
+
+// gcd の契約から、ここでの約数は正なので 0 で割らない。
+fn reduced_denominator(n: Int, d: Int) -> Int
+  requires d > 0
+  ensures result >= 0
+{
+  match math.gcd(n, d) {
+    Ok(g) => d / g,
+    Err(_) => d,
+  }
+}
+
+fn main() effects { Console } {
+  println((last_digit(1234), largest([3, 9, 4]), reduced_denominator(6, 8)))
+}
+```
+
+```text title="実行結果"
+(4, 9, 4)
+```
+
+```sh
+shiki prove examples/verified-stdlib.shiki
+```
+
+- 補題は `shiki prove` のたびに証明され、結果の行（`std::proof::int::rem_bounds` など）に現れます。呼び出しは実行時には何もしません。
+- `std.proof.array` の `sum(a, n)`・`count(a, n, x)`・`max_of(a, n)`・`min_of(a, n)` は先頭 `n` 要素についての ghost fn です。配列全体には `a.len()` を渡します。
+- 契約を持つ標準の関数（`math.gcd`、`bytes.starts_with`、`bytes.ends_with`、`numeric.inf` など）は、それを import したプログラムを `shiki prove` するときにあわせて証明されます。
+- 再帰する関数や早期 `return` を持つ関数の呼び出しは、本体を展開せず契約だけで扱います。そのような関数に `ensures` がないと結果について何もわからないので、証明に失敗した行に `hint`（JSON では `hints`）が付き、契約を書くか補題で示すよう案内します。
+
 ## 列挙型の各分岐を検証する
 
 欠測と異常値を 0 に置き換え、正常な値だけを返す関数です。次の例を `reading.shiki` に保存します。
@@ -226,7 +376,7 @@ fn main() effects { Console } {
 
 `shiki prove reading.shiki --format json` で契約を検証できます。`if n > 0` を削ると負の測定値が反例になります。`counterexample.constructors` でモデル内の記号と列挙子の対応を確認できます。
 
-検証器は上から順にパターンを調べ、一致した場合だけガードの式を検査します。`Option`、`Result`、タプル、通常の構造体、型引数が確定した列挙型を組み合わせられます。文字列は等値比較とパターンに使えます。型引数が確定した[直接再帰の列挙型](../proof-terms/)も扱えます。相互再帰型、アフィンな型、不変条件付きの構造体の直接の検証は対象外で、判定は `unknown` になります。
+検証器は上から順にパターンを調べ、一致した場合だけガードの式を検査します。`Option`、`Result`、タプル、通常の構造体、不変条件付きの構造体、型引数が確定した列挙型を組み合わせられます。文字列の操作は後の節で説明します。型引数が確定した[直接再帰の列挙型](../proof-terms/)も扱えます。相互再帰型とアフィンな型の検証は対象外で、判定は `unknown` になります。
 
 ## 条件を満たす値だけを作る
 
@@ -248,6 +398,98 @@ fn main() effects { Console } {
 42
 Err(Positive refinement failed)
 ```
+
+`shiki prove` は `try_from` を「条件が成り立てば `Ok`、成り立たなければ `Err`」として扱います。`unwrap()` と `expect(...)` は `Ok`（`Some`）であることを検証条件 `unwrap` にするので、事前条件が条件を含意すれば証明でき、含意しなければ反例になります。不変条件付きの型の仮引数は、`try_from` でしか作れないので条件を満たすと仮定します。
+
+```shiki
+struct Account {
+  owner: String,
+  balance: Int,
+  invariant balance >= 0 && !owner.is_empty()
+}
+
+fn open(owner: String, amount: Int) -> Account
+  requires !owner.is_empty()
+  requires amount >= 0
+  ensures result.balance == amount
+{
+  Account.try_from(owner, amount).unwrap()
+}
+
+fn withdraw(account: Account, amount: Int) -> Result[Account, String]
+  requires amount >= 0
+  ensures result.is_ok() == (amount <= account.balance)
+{
+  Account.try_from(account.owner, account.balance - amount)
+}
+
+fn main() effects { Console } {
+  let account = open("ada", 100)
+  println(withdraw(account, 30).is_ok())
+  println(withdraw(account, 130))
+}
+```
+
+```text title="実行結果"
+true
+Err(Account invariant failed)
+```
+
+`open` の `requires amount >= 0` を消すと、`amount` が負の反例で `unwrap` の違反になります。
+
+## 文字列・Map・Set・ビット演算を検証する
+
+文字列、`Map`、`Set`、固定幅整数とビット演算を含む関数も検証できます（[ADR 0092](https://github.com/ks250206/shiki-lang/blob/main/specification/0092-prove-rich-types.md)）。
+
+```shiki
+fn greet(name: String) -> String
+  requires !name.is_empty()
+  requires name.len() < 1000
+  ensures result.starts_with("こんにちは、")
+  ensures result.len() == name.len() + 6
+{
+  "こんにちは、" + name
+}
+
+fn count_word(counts: Map[String, Int], word: String) -> Map[String, Int]
+  requires counts.len() < 1000000
+  requires !counts.contains_key(word)
+  ensures result.len() == counts.len() + 1
+  ensures result.get(word) == Some(1)
+{
+  counts.insert(word, 1)
+}
+
+fn pack(hi: Int, lo: Int) -> Int
+  requires 0 <= hi && hi < 256
+  requires 0 <= lo && lo < 256
+  ensures result >= 0 && result < 65536
+  ensures result & 0xFF == lo
+{
+  (hi << 8) | lo
+}
+
+fn main() effects { Console } {
+  println(greet("世界").len())
+  let counts: Map[String, Int] = Map.new()
+  println(count_word(counts, "語").get("語"))
+  println(pack(1, 2))
+}
+```
+
+```text title="実行結果"
+8
+Some(1)
+258
+```
+
+- 文字列の `len()` は UTF-8 のバイト数ではなく文字（Unicode スカラー値）の個数で、`"こんにちは、"` は 6 です。`+`、`==`、`is_empty`、`starts_with`、`ends_with`、`contains`、`substring` を扱えます。`byte_len` と文字列の大小比較は `unknown` になります。
+- 文字列の長さは `Int.MAX` まであり得るので、`name.len() + 6` には長さの上限が要ります。上限がないと Z3 は巨大な文字列を作れずに時間切れになり、理由に上限の書き方が出ます。
+- `Map` と `Set` の長さは、キーが増えたときだけ 1 増え、消えたときだけ 1 減ります。同じキーへの `insert` は長さを変えません。反例は、入力の `Map`・`Set` を 8 個以下のキーを持つ実在の値に制限して確かめたものだけを出します。見つからなければ `unknown` です。
+- `U8` などの固定幅整数は、その幅のビット列として桁あふれ、ゼロ除算、`MIN / -1` を実行時と同じく検査します。`<<` と `>>` は、`Int` でも固定幅でも、シフト量が `0` 以上ビット幅未満であることを `shift amount` として検査します。
+- 2 つの未知数の積や未知数による割り算（非線形算術）で時間切れになると、`--timeout-ms` の目安と、`assert` や `ghost fn` の補題で中間の事実を示す案内が理由に出ます。
+
+全体の例は `examples/prove-rich-types.shiki` にあります。
 
 
 ## 分岐内の代入を追う

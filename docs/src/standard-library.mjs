@@ -46,6 +46,7 @@ const MODULE_CATEGORY = {
   control: 'math', expr: 'math', geometry: 'math', interp: 'math', linalg: 'math',
   math: 'math', numeric: 'math', optimize: 'math', polynomial: 'math',
   sparse: 'math', stats: 'math', uncertain: 'math',
+  'proof.int': 'math', 'proof.array': 'math',
   // data_ml
   ai: 'data_ml', columnar: 'data_ml', data: 'data_ml', gp: 'data_ml',
   learn: 'data_ml', ml: 'data_ml', nn: 'data_ml', numpy: 'data_ml',
@@ -85,7 +86,7 @@ const descriptions = {
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
   stats: ['numerics', '平均・分散・分位点、連続・離散確率分布の共通トレイト、t 検定・カイ二乗検定・分散分析・ノンパラメトリック検定・KS 検定、多重比較補正、KDE、ブートストラップ信頼区間、MCMC（Metropolis–Hastings・HMC）、相関と単回帰。'],
   sparse: ['pde', 'CSR・COO、帯行列、RCM・最小次数による並び替えと疎直接 Cholesky・LU 分解、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
-  pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式の反復・疎直接解法。'],
+  pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式の反復・疎直接解法、行列を組み立てないステンシル、風上差分の移流と非線形問題の陽的な時間発展。'],
   plot: ['plot', '対数軸、誤差棒、帯、等高線、複数パネル。物理寸法と組版を指定した図を SVG、PDF、EPS、PNG、TIFF に出力できます。'],
   process: ['async', '許可されたコマンドを実行し、終了コードが 0 のとき標準出力を返します。spawns と従来の processes に対応します。'],
   random: ['crypto', 'シードを固定して再現できる一様分布、正規分布、ベルヌーイ分布、指数分布、ポアソン分布、重み付き抽出、非復元抽出とシャッフル。状態を受け渡す生成器 Rng も使えます。暗号用の乱数には使えません。'],
@@ -156,6 +157,8 @@ const descriptions = {
   diag: ['development', 'ソーススパン追跡、行・列番号計算とキャレット下線付きのコンパイラ風診断メッセージ整形。'],
   ui: ['notebook', 'Notebook のスライダー・選択・テキスト・数値・チェックボックスのウィジェット（shiki run では既定値）と、表・DataFrame・SVG・PNG・Markdown のリッチ出力。'],
   sys: ['system', 'ポリシーで許可したプラットフォーム・ホスト名・PID・作業ディレクトリなどの取得、defer で片付く一時ファイルと一時ディレクトリ、SIGINT・SIGTERM の待機とシェル慣習の終了コード。'],
+  'proof.int': ['proof', '`shiki prove` が証明した整数の補題。truncation の除算・剰余の範囲と恒等式、abs・min・max・clamp・sign・pow の ghost fn と、絶対値の三角不等式や乗算の単調性。実行時には何もしません。'],
+  'proof.array': ['proof', '`shiki prove` が証明した Array[Int] の補題。先頭 n 要素の和・個数・最大・最小の ghost fn と、その範囲・単調性、ソート済み・置換・push・concat・slice の性質。実行時には何もしません。'],
   vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
 }
 
@@ -174,7 +177,7 @@ function isPlaygroundRunnable(code) {
   if (/\b(Fs|Http|Https|Http2|Http3|Tcp|Dns|WebSocket|WebRtc|Sql|Process|Env|Cli|Crypto|Smtp|Ai|Serial)\./.test(code)) {
     return false
   }
-  const imports = [...code.matchAll(/^import\s+std\.([a-z0-9_]+)/gm)].map(m => m[1])
+  const imports = [...code.matchAll(/^import\s+std\.([a-z0-9_]+(?:\.[a-z0-9_]+)*)/gm)].map(m => m[1])
   if (imports.some(m => CLI_ONLY_MODULES.has(m))) return false
   return code.length <= 3500
 }
@@ -210,7 +213,7 @@ function extractGuideExamples() {
         const headings = [...before.matchAll(/^#{2,3}\s+(.+)$/gm)]
         const title = headings.length ? headings[headings.length - 1][1].trim() : pageTitle
 
-        const imports = [...new Set([...code.matchAll(/^import\s+std\.([a-z0-9_]+)/gm)].map(x => x[1]))]
+        const imports = [...new Set([...code.matchAll(/^import\s+std\.([a-z0-9_]+(?:\.[a-z0-9_]+)*)/gm)].map(x => x[1]))]
         for (const mod of imports) {
           if (!byModule.has(mod)) byModule.set(mod, [])
           const list = byModule.get(mod)
@@ -347,7 +350,8 @@ export function catalog() {
       description,
       moduleDoc: mod.doc || '',
       imports: mod.imports || {},
-      file: slug + '.shiki',
+      // std.proof.int lives in std/proof/int.shiki.
+      file: slug.replaceAll('.', '/') + '.shiki',
       entries,
       types,
       orphanImpls,

@@ -37,6 +37,30 @@ fn repr(ty: &Ty) -> Option<String> {
     }
 }
 
+/// A function-typed parameter borrows its closure: it can be called and
+/// passed on, but never returned or stored, so it cannot escape (ADR 0090).
+/// The leading arguments are the call depth and the call site: a closure
+/// checks the depth there, a named function at its own declaration.
+/// Its own parameters are plain values: a nested `&dyn Fn` parameter would
+/// need a higher-ranked closure type that rustc does not infer, so
+/// higher-order function types use the full runtime.
+fn callable(ty: &Ty) -> Option<String> {
+    let Ty::Function(params, result, _) = ty else {
+        return None;
+    };
+    let mut code = String::from("&dyn Fn(usize,&'static str");
+    for p in params {
+        write!(code, ",{}", repr(p)?).unwrap();
+    }
+    write!(code, ")->{}", repr(result)?).unwrap();
+    Some(code)
+}
+
+/// A parameter or argument: a direct value or a borrowed closure.
+fn argument(ty: &Ty) -> Option<String> {
+    callable(ty).or_else(|| repr(ty))
+}
+
 fn location(s: Span) -> String {
     format!("\"{}:{}:{}\"", s.file, s.start, s.end)
 }
@@ -44,6 +68,8 @@ fn location(s: Span) -> String {
 struct Direct<'a> {
     checked: &'a Checked<'a>,
     functions: HashMap<&'a str, usize>,
+    /// Function-typed locals in scope: closures and closure parameters.
+    callables: RefCell<Vec<String>>,
     loops: Cell<bool>,
     /// The first (innermost) construct outside the direct subset, for
     /// `shiki build --explain`.
@@ -71,14 +97,12 @@ pub(super) fn explain(checked: &Checked<'_>, entry: &str) -> Option<(Span, Strin
 
 fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool), (Span, String)> {
     let program = checked.program;
-    if let Some(feature) = checked.runtime.iter().next() {
-        return Err((Span::default(), format!("the runtime feature '{feature}'")));
-    }
-    if let Some(imp) = program.impls.first() {
-        return Err((imp.target.span, "impl blocks".into()));
-    }
+    // Only functions reachable from the entry are lowered: an imported module
+    // may define others the direct subset cannot express (ADR 0090). A call
+    // to a runtime builtin or a method from an impl block is itself rejected.
     let direct = Direct {
         checked,
+        callables: RefCell::new(vec![]),
         reason: RefCell::new(None),
         loops: Cell::new(false),
         functions: program
@@ -96,13 +120,19 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
             .unwrap_or((span, why.into()))
     };
     let mut code = String::from(include_str!("direct.rs.in"));
+    // The bulk Array[F64] kernels are the interpreter's own (ADR 0090).
+    writeln!(code, "mod bulk {{\n{}\n}}", include_str!("../bulk.rs")).unwrap();
+    let reachable = reachable(program, &direct.functions, direct.functions[entry]);
     // Ghost fns are never executed (ADR 0074).
     for (i, f) in program
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.ghost)
+        .filter(|&(i, f)| !f.ghost && reachable[i])
     {
+        if f.generator || f.asynchronous {
+            return Err((f.name.span, "generators and async functions".into()));
+        }
         if !f.generics.is_empty() {
             return Err((f.name.span, "generic functions".into()));
         }
@@ -114,15 +144,19 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
         }
         let sig = &checked.globals.functions[&f.name.text];
         write!(code, "fn f{i}(d:usize").unwrap();
+        direct.callables.borrow_mut().clear();
         for ((n, _), ty) in f.params.iter().zip(&sig.params) {
             let id = if n.text == "_" {
                 "_".into()
             } else {
                 local(&n.text)
             };
-            let Some(rust) = repr(ty) else {
+            let Some(rust) = argument(ty) else {
                 return Err((n.span, format!("a parameter of type {ty}")));
             };
+            if matches!(ty, Ty::Function(..)) {
+                direct.callables.borrow_mut().push(n.text.clone());
+            }
             write!(code, ",{id}:{rust}").unwrap();
         }
         let Some(result) = repr(&sig.result) else {
@@ -143,7 +177,101 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
     Ok((code, direct.loops.get()))
 }
 
+/// Functions the entry can call or name, directly or through other functions.
+fn reachable(program: &Program, functions: &HashMap<&str, usize>, entry: usize) -> Vec<bool> {
+    let mut seen = vec![false; program.functions.len()];
+    let mut pending = vec![entry];
+    seen[entry] = true;
+    while let Some(i) = pending.pop() {
+        let f = &program.functions[i];
+        let mut found = vec![];
+        let mut visit = |e: &Expr| {
+            let name = match &e.kind {
+                ExprKind::Call(n, _) => Some(n.text.as_str()),
+                ExprKind::Var(n) => Some(n.text.as_str()),
+                _ => None,
+            };
+            if let Some(&j) = name.and_then(|n| functions.get(n)) {
+                found.push(j);
+            }
+            false
+        };
+        for e in f
+            .requires
+            .iter()
+            .chain(&f.ensures)
+            .chain(&f.decreases)
+            .chain([&f.body])
+        {
+            e.any(&mut visit);
+        }
+        for j in found {
+            if !seen[j] {
+                seen[j] = true;
+                pending.push(j);
+            }
+        }
+    }
+    seen
+}
+
 impl Direct<'_> {
+    fn is_callable(&self, name: &str) -> bool {
+        self.callables.borrow().iter().any(|n| n == name)
+    }
+
+    /// A closure literal: a `move` Rust closure over clones of its captures,
+    /// which are immutable in Shiki. The caller supplies the call depth.
+    fn closure(&self, e: &Expr, c: &Closure) -> Option<String> {
+        let Some(Ty::Function(params, result, _)) = self.checked.type_at(e.span) else {
+            return None;
+        };
+        let mut captures: Vec<&str> = self.checked.closure_captures(e.span).collect();
+        captures.sort_unstable();
+        let mut code = String::from("{");
+        for name in captures {
+            write!(code, "let {0}={0}.clone();", local(name)).unwrap();
+        }
+        code.push_str("move |d:usize,at:&'static str");
+        // Like `callable`, its parameters are plain values (no closures).
+        for ((n, _), ty) in c.params.iter().zip(params) {
+            let id = if n.text == "_" {
+                "_".into()
+            } else {
+                local(&n.text)
+            };
+            write!(code, ",{id}:{}", repr(ty)?).unwrap();
+        }
+        let body = self.expr(&c.body)?;
+        write!(code, "|->{} {{ enter(d,at); {} }}}}", repr(result)?, body).unwrap();
+        Some(code)
+    }
+
+    /// A top-level function used as a value becomes a closure that calls it.
+    fn named(&self, n: &Name, ty: &Ty) -> Option<String> {
+        let Ty::Function(params, result, _) = ty else {
+            return None;
+        };
+        let index = self.functions.get(n.text.as_str())?;
+        let mut code = String::from("(move |d:usize,_:&'static str");
+        let mut args = String::new();
+        for (i, p) in params.iter().enumerate() {
+            write!(code, ",a{i}:{}", repr(p)?).unwrap();
+            write!(args, ",a{i}").unwrap();
+        }
+        write!(code, "|->{} {{ f{index}(d{args}) }})", repr(result)?).unwrap();
+        Some(code)
+    }
+
+    /// An argument for a parameter: closures are passed by reference.
+    fn argument(&self, arg: &Expr) -> Option<String> {
+        let code = self.expr(arg)?;
+        Some(match self.checked.type_at(arg.span)? {
+            Ty::Function(..) => format!("&({code})"),
+            _ => code,
+        })
+    }
+
     fn expr(&self, e: &Expr) -> Option<String> {
         let code = stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.expression(e));
         if code.is_none() {
@@ -155,8 +283,18 @@ impl Direct<'_> {
     fn expression(&self, e: &Expr) -> Option<String> {
         use ExprKind::*;
         let ty = self.checked.type_at(e.span)?;
-        let rust = repr(ty)?;
         let at = location(e.span);
+        // A function value is only named or written as a literal; branches
+        // would join distinct Rust closure types.
+        if matches!(ty, Ty::Function(..)) {
+            return match &e.kind {
+                Closure(c) => self.closure(e, c),
+                Var(n) if self.is_callable(&n.text) => Some(format!("{}.clone()", local(&n.text))),
+                Var(n) => self.named(n, ty),
+                _ => None,
+            };
+        }
+        let rust = repr(ty)?;
         Some(match &e.kind {
             Lit(Literal::Unit) => "()".into(),
             Lit(Literal::Bool(b)) => b.to_string(),
@@ -171,6 +309,21 @@ impl Direct<'_> {
                 "Int.MAX" | "I64.MAX" => "i64::MAX".into(),
                 _ => format!("{}.clone()", local(&n.text)),
             },
+            // A lemma call is a proof step, never run (ADR 0089).
+            Call(..) if self.checked.erased_call(e) => "()".into(),
+            // A closure: the depth check is at the call, as in the interpreter,
+            // after the arguments are evaluated in order. A local closure or
+            // parameter hides a builtin of the same name (print, format).
+            Call(n, a) if self.is_callable(&n.text) => {
+                let mut code = format!("{{let f={}.clone();", local(&n.text));
+                let mut args = String::new();
+                for (i, arg) in a.iter().enumerate() {
+                    write!(code, "let x{i}={};", self.argument(arg)?).unwrap();
+                    write!(args, ",x{i}").unwrap();
+                }
+                write!(code, "f(d+1,{at}{args})}}").unwrap();
+                code
+            }
             Call(n, a)
                 if matches!(n.text.as_str(), "print" | "println")
                     && !self.functions.contains_key(n.text.as_str()) =>
@@ -191,19 +344,25 @@ impl Direct<'_> {
             Call(n, a) => {
                 let mut code = format!("f{}(d+1", self.functions.get(n.text.as_str())?);
                 for arg in a {
-                    write!(code, ",{}", self.expr(arg)?).unwrap();
+                    write!(code, ",{}", self.argument(arg)?).unwrap();
                 }
                 code.push(')');
                 code
             }
             Block(stmts, tail) => {
                 let mut code = String::from("{\n");
-                for stmt in stmts {
-                    writeln!(code, "{}", self.stmt(stmt)?).unwrap();
-                }
-                if let Some(tail) = tail {
-                    code.push_str(&self.expr(tail)?);
-                }
+                let depth = self.callables.borrow().len();
+                let body = (|| {
+                    for stmt in stmts {
+                        writeln!(code, "{}", self.stmt(stmt)?).unwrap();
+                    }
+                    if let Some(tail) = tail {
+                        code.push_str(&self.expr(tail)?);
+                    }
+                    Some(())
+                })();
+                self.callables.borrow_mut().truncate(depth);
+                body?;
                 code.push('}');
                 code
             }
@@ -335,6 +494,27 @@ impl Direct<'_> {
                     }
                     _ => return None,
                 }
+            }
+            Method(a, name, args) if is_bulk(self.checked.type_at(a.span)?, &name.text) => {
+                // Receiver first, then each argument, as every other target.
+                let mut code = format!("{{let a={};", self.expr(a)?);
+                for (i, arg) in args.iter().enumerate() {
+                    write!(code, "let x{i}={};", self.expr(arg)?).unwrap();
+                }
+                let call = match name.text.as_str() {
+                    op @ ("add" | "sub" | "mul" | "div") => {
+                        format!("bulk::zip(&a[..],&x0[..],{op:?},|x|x)")
+                    }
+                    "scale" => "Ok(bulk::scale(&a[..],x0,|x|x))".into(),
+                    "add_scaled" => "bulk::add_scaled(&a[..],x0,&x1[..],|x|x)".into(),
+                    "shift" => "Ok(bulk::shift(&a[..],x0,x1,|x|x))".into(),
+                    "shift2d" => "bulk::shift2d(&a[..],x0,x1,x2,x3,|x|x)".into(),
+                    "roll2d" => "bulk::roll2d(&a[..],x0,x1,x2,|x|x)".into(),
+                    "stencil2d" => "bulk::stencil2d(&a[..],x0,&x1[..],x2,|x|x)".into(),
+                    _ => "bulk::select(&a[..],&x0[..],&x1[..],|x|x)".into(),
+                };
+                write!(code, "bulk_ok({call},{at})}}").unwrap();
+                code
             }
             Method(a, name, args) if args.len() == 1 => {
                 let receiver = self.checked.type_at(a.span)?;
@@ -537,7 +717,18 @@ impl Direct<'_> {
                 format!("let _={};", self.expr(value)?)
             }
             Statement::Let { name, value, .. } => {
-                format!("let mut {}={};", local(&name.text), self.expr(value)?)
+                let code = format!("let mut {}={};", local(&name.text), self.expr(value)?);
+                if matches!(self.checked.type_at(value.span), Some(Ty::Function(..))) {
+                    // A local closure must not hide a function of the same name.
+                    if self.functions.contains_key(name.text.as_str()) {
+                        return None;
+                    }
+                    self.callables.borrow_mut().push(name.text.clone());
+                } else if self.is_callable(&name.text) {
+                    // A later value of another type would hide the closure.
+                    return None;
+                }
+                code
             }
             Statement::Discard(e) => format!("let _={};", self.expr(e)?),
             Statement::Assert(e) if self.checked.ghost_clause(e) => String::new(),
@@ -568,6 +759,12 @@ impl Direct<'_> {
                 self.expr(e)?,
                 location(e.span)
             ),
+            // Each Rust closure has its own type: a closure is never reassigned.
+            Statement::Assign(_, _, _, rhs)
+                if matches!(self.checked.type_at(rhs.span), Some(Ty::Function(..))) =>
+            {
+                return None;
+            }
             Statement::Assign(n, path, op, rhs) => {
                 // Evaluate and check the index before the RHS. A rebind in
                 // the RHS can change the length, so recheck before writing.
@@ -658,6 +855,27 @@ impl Direct<'_> {
                 )
             }
         })
+    }
+}
+
+/// Bulk `Array[F64]` methods and `Array[Bool].select` (ADR 0090).
+fn is_bulk(receiver: &Ty, name: &str) -> bool {
+    match receiver {
+        Ty::Array(item) if **item == Ty::F64 => matches!(
+            name,
+            "add"
+                | "sub"
+                | "mul"
+                | "div"
+                | "scale"
+                | "add_scaled"
+                | "shift"
+                | "shift2d"
+                | "roll2d"
+                | "stencil2d"
+        ),
+        Ty::Array(item) => **item == Ty::Bool && name == "select",
+        _ => false,
     }
 }
 
@@ -753,12 +971,13 @@ fn describe(checked: &Checked<'_>, e: &Expr) -> String {
             "a loop with invariants or a decreases clause".into()
         }
         For(..) => "a for loop that is not over a range".into(),
-        Closure(_) => "a closure outside range.map(...).collect()".into(),
+        Closure(_) => "a closure that is not bound with let or passed to a function".into(),
         Match(..) => "match".into(),
         Try(_) => "the ? operator".into(),
         Return(_) | Break(..) | Continue(_) => "early exit (return, break, continue)".into(),
         Field(..) => "field access".into(),
         Struct(..) | Validated(..) | Update(..) => "a struct value".into(),
+        Unary(op, _) if op == "defer" => "defer".into(),
         Unary(op, _) => format!("the operator '{op}'"),
         Binary(op, _, _) => format!("the operator '{op}'"),
         Apply(..) => "a call through a function value".into(),

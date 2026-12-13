@@ -398,9 +398,13 @@ fn declarations(
             }
             let (test, testing) = p.test_attributes(&[])?;
             let public = p.eat("pub");
-            // `ghost` is reserved in Edition 2026, so no existing source can
-            // start a declaration with it (ADR 0074).
-            let ghost = p.eat("ghost");
+            // `ghost` and `lemma` are reserved in Edition 2026, so no existing
+            // source can start a declaration with them (ADR 0074, ADR 0089).
+            let lemma = p.eat("lemma");
+            if lemma && (test || !p.at("fn")) {
+                return p.error("lemma must be followed by fn and cannot be a test");
+            }
+            let ghost = lemma || p.eat("ghost");
             if ghost && (test || !p.at("fn")) {
                 return p.error("ghost must be followed by fn and cannot be a test");
             }
@@ -413,6 +417,15 @@ fn declarations(
                 p.in_generator = false;
                 let mut f = parsed?;
                 f.ghost = ghost;
+                f.lemma = lemma;
+                // A lemma states facts with ensures; it has no value.
+                if lemma && f.result.is_some() {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        f.name.span,
+                        "a lemma fn has no result type; state its facts with ensures",
+                    ));
+                }
                 f.asynchronous = asynchronous;
                 f.generator = generator;
                 f.testing = testing;
@@ -998,6 +1011,7 @@ impl<'a> Parser<'a> {
             "@" | "pub"
                 | "const"
                 | "ghost"
+                | "lemma"
                 | "async"
                 | "theorem"
                 | "axiom"
@@ -2058,6 +2072,7 @@ impl<'a> Parser<'a> {
             test,
             testing: None,
             ghost: false,
+            lemma: false,
             asynchronous: false,
             extern_c: false,
             generator: false,
@@ -3192,6 +3207,7 @@ fn checked_record(
         test: false,
         testing: None,
         ghost: false,
+        lemma: false,
         asynchronous: false,
         extern_c: false,
         generator: false,
@@ -3236,6 +3252,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         test: false,
         testing: None,
         ghost: false,
+        lemma: false,
         effects: EffectRow::default(),
         asynchronous: false,
         extern_c: false,
@@ -3329,6 +3346,7 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
         test: false,
         testing: None,
         ghost: false,
+        lemma: false,
         asynchronous: true,
         extern_c: true,
         generator: false,

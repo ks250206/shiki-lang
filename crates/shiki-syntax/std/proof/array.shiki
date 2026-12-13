@@ -1,0 +1,224 @@
+module std.proof.array
+
+import std.proof.int as ints
+
+// Verified facts about Array[Int] for `shiki prove` (ADR 0094).
+//
+//   import std.proof.array as arrays
+//
+// `sum(a, n)`, `count(a, n, x)`, `max_of(a, n)` and `min_of(a, n)` describe
+// the prefix `a[0..<n]`; pass `a.len()` for the whole array. `is_sorted(a)`
+// means ascending order. Call a lemma in a function body to assume its
+// `ensures` there. `shiki prove` proves every lemma here (most by induction
+// on the prefix length), and nothing in this module runs on any target.
+
+pub ghost fn sum(a: Array[Int], n: Int) -> Int
+  requires 0 <= n && n <= a.len()
+  decreases n
+{
+  if n == 0 { 0 } else { sum(a, n - 1) + a[n - 1] }
+}
+
+pub ghost fn count(a: Array[Int], n: Int, x: Int) -> Int
+  requires 0 <= n && n <= a.len()
+  decreases n
+  ensures 0 <= result && result <= n
+{
+  if n == 0 { 0 } else { count(a, n - 1, x) + if a[n - 1] == x { 1 } else { 0 } }
+}
+
+pub ghost fn max_of(a: Array[Int], n: Int) -> Int
+  requires 1 <= n && n <= a.len()
+  decreases n
+{
+  if n == 1 { a[0] } else { ints.max(max_of(a, n - 1), a[n - 1]) }
+}
+
+pub ghost fn min_of(a: Array[Int], n: Int) -> Int
+  requires 1 <= n && n <= a.len()
+  decreases n
+{
+  if n == 1 { a[0] } else { ints.min(min_of(a, n - 1), a[n - 1]) }
+}
+
+pub ghost fn is_sorted(a: Array[Int]) -> Bool {
+  forall i: Int :: forall j: Int :: 0 <= i && i < j && j < a.len() ==> a[i] <= a[j]
+}
+
+// --- Sums ---
+
+// Prefixes that agree elementwise have the same sum.
+pub lemma fn sum_agree(a: Array[Int], b: Array[Int], n: Int)
+  requires 0 <= n && n <= a.len() && n <= b.len()
+  requires forall i: Int :: 0 <= i && i < n ==> a[i] == b[i]
+  decreases n
+  ensures sum(a, n) == sum(b, n)
+{
+  if n > 0 { sum_agree(a, b, n - 1) }
+}
+
+pub lemma fn sum_push(a: Array[Int], x: Int)
+  ensures sum(a.push(x), a.len() + 1) == sum(a, a.len()) + x
+{
+  sum_agree(a.push(x), a, a.len())
+}
+
+pub lemma fn sum_nonneg(a: Array[Int], n: Int)
+  requires 0 <= n && n <= a.len()
+  requires forall i: Int :: 0 <= i && i < n ==> a[i] >= 0
+  decreases n
+  ensures sum(a, n) >= 0
+{
+  if n > 0 { sum_nonneg(a, n - 1) }
+}
+
+pub lemma fn sum_bounds(a: Array[Int], n: Int, lo: Int, hi: Int)
+  requires 0 <= n && n <= a.len()
+  requires forall i: Int :: 0 <= i && i < n ==> lo <= a[i] && a[i] <= hi
+  decreases n
+  ensures n * lo <= sum(a, n) && sum(a, n) <= n * hi
+{
+  if n > 0 { sum_bounds(a, n - 1, lo, hi) }
+}
+
+// With no negative element, a longer prefix never has a smaller sum.
+pub lemma fn sum_monotone(a: Array[Int], m: Int, n: Int)
+  requires 0 <= m && m <= n && n <= a.len()
+  requires forall i: Int :: 0 <= i && i < n ==> a[i] >= 0
+  decreases n - m
+  ensures sum(a, m) <= sum(a, n)
+{
+  if m < n { sum_monotone(a, m, n - 1) }
+}
+
+// --- Counts ---
+
+pub lemma fn count_agree(a: Array[Int], b: Array[Int], n: Int, x: Int)
+  requires 0 <= n && n <= a.len() && n <= b.len()
+  requires forall i: Int :: 0 <= i && i < n ==> a[i] == b[i]
+  decreases n
+  ensures count(a, n, x) == count(b, n, x)
+{
+  if n > 0 { count_agree(a, b, n - 1, x) }
+}
+
+pub lemma fn count_push(a: Array[Int], y: Int, x: Int)
+  ensures count(a.push(y), a.len() + 1, x) == count(a, a.len(), x) + if y == x { 1 } else { 0 }
+{
+  count_agree(a.push(y), a, a.len(), x)
+}
+
+// No occurrence in the prefix means count 0, and the converse.
+pub lemma fn count_zero(a: Array[Int], n: Int, x: Int)
+  requires 0 <= n && n <= a.len()
+  decreases n
+  ensures (count(a, n, x) == 0) == (forall i: Int :: 0 <= i && i < n ==> a[i] != x)
+{
+  if n > 0 { count_zero(a, n - 1, x) }
+}
+
+// --- Maximum and minimum ---
+
+pub lemma fn max_upper_bound(a: Array[Int], n: Int)
+  requires 1 <= n && n <= a.len()
+  decreases n
+  ensures forall i: Int :: 0 <= i && i < n ==> a[i] <= max_of(a, n)
+  ensures exists i: Int :: 0 <= i && i < n && a[i] == max_of(a, n)
+{
+  if n > 1 { max_upper_bound(a, n - 1) }
+}
+
+pub lemma fn min_lower_bound(a: Array[Int], n: Int)
+  requires 1 <= n && n <= a.len()
+  decreases n
+  ensures forall i: Int :: 0 <= i && i < n ==> min_of(a, n) <= a[i]
+  ensures exists i: Int :: 0 <= i && i < n && a[i] == min_of(a, n)
+{
+  if n > 1 { min_lower_bound(a, n - 1) }
+}
+
+pub lemma fn min_le_max(a: Array[Int], n: Int)
+  requires 1 <= n && n <= a.len()
+  ensures min_of(a, n) <= max_of(a, n)
+{
+  max_upper_bound(a, n)
+  min_lower_bound(a, n)
+}
+
+// --- Sorted arrays ---
+
+pub lemma fn sorted_bounds(a: Array[Int])
+  requires is_sorted(a) && a.len() > 0
+  ensures forall i: Int :: 0 <= i && i < a.len() ==> a[0] <= a[i] && a[i] <= a[a.len() - 1]
+{}
+
+pub lemma fn sorted_slice(a: Array[Int], lo: Int, hi: Int)
+  requires is_sorted(a)
+  requires 0 <= lo && lo <= hi && hi <= a.len()
+  ensures is_sorted(a.slice(lo, hi).unwrap())
+{}
+
+pub lemma fn sorted_push(a: Array[Int], x: Int)
+  requires is_sorted(a)
+  requires a.len() == 0 || a[a.len() - 1] <= x
+  ensures is_sorted(a.push(x))
+{}
+
+pub lemma fn sorted_concat(a: Array[Int], b: Array[Int])
+  requires is_sorted(a) && is_sorted(b)
+  requires a.len() == 0 || b.len() == 0 || a[a.len() - 1] <= b[0]
+  ensures is_sorted(a.concat(b))
+{}
+
+// --- Permutations (same elements with the same multiplicities) ---
+
+pub lemma fn permutation_len(a: Array[Int], b: Array[Int])
+  requires a.is_permutation_of(b)
+  ensures a.len() == b.len()
+{}
+
+pub lemma fn permutation_refl(a: Array[Int])
+  ensures a.is_permutation_of(a)
+{}
+
+pub lemma fn permutation_symm(a: Array[Int], b: Array[Int])
+  requires a.is_permutation_of(b)
+  ensures b.is_permutation_of(a)
+{}
+
+pub lemma fn permutation_trans(a: Array[Int], b: Array[Int], c: Array[Int])
+  requires a.is_permutation_of(b) && b.is_permutation_of(c)
+  ensures a.is_permutation_of(c)
+{}
+
+pub lemma fn permutation_concat(a: Array[Int], b: Array[Int])
+  ensures a.concat(b).is_permutation_of(b.concat(a))
+{}
+
+// --- Length and elements of push, concat and slice ---
+
+pub lemma fn push_elements(a: Array[Int], x: Int)
+  ensures a.push(x).len() == a.len() + 1
+  ensures a.push(x)[a.len()] == x
+  ensures forall i: Int :: 0 <= i && i < a.len() ==> a.push(x)[i] == a[i]
+{}
+
+pub lemma fn concat_elements(a: Array[Int], b: Array[Int])
+  ensures a.concat(b).len() == a.len() + b.len()
+  ensures forall i: Int :: 0 <= i && i < a.len() ==> a.concat(b)[i] == a[i]
+  ensures forall i: Int :: 0 <= i && i < b.len() ==> a.concat(b)[a.len() + i] == b[i]
+{}
+
+pub lemma fn slice_elements(a: Array[Int], lo: Int, hi: Int)
+  requires 0 <= lo && lo <= hi && hi <= a.len()
+  ensures a.slice(lo, hi).unwrap().len() == hi - lo
+  ensures forall i: Int :: 0 <= i && i < hi - lo ==> a.slice(lo, hi).unwrap()[i] == a[lo + i]
+{}
+
+// Splitting at k and joining the halves gives back the same elements.
+pub lemma fn split_concat(a: Array[Int], k: Int)
+  requires 0 <= k && k <= a.len()
+  ensures a.slice(0, k).unwrap().concat(a.slice(k, a.len()).unwrap()).len() == a.len()
+  ensures forall i: Int :: 0 <= i && i < a.len() ==> a.slice(0, k).unwrap().concat(a.slice(k, a.len()).unwrap())[i] == a[i]
+  ensures a.slice(0, k).unwrap().concat(a.slice(k, a.len()).unwrap()).is_permutation_of(a)
+{}

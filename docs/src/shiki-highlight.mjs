@@ -2,7 +2,7 @@
 // for API signatures, code examples, and doc comments in the official reference.
 
 const KEYWORDS = new Set([
-  'pub', 'fn', 'async', 'await', 'generator', 'yield', 'defer', 'ghost',
+  'pub', 'fn', 'async', 'await', 'generator', 'yield', 'defer', 'ghost', 'lemma',
   'struct', 'enum', 'trait', 'impl', 'type', 'macro', 'module', 'import', 'as',
   'let', 'mut', 'if', 'else', 'match', 'for', 'in', 'while', 'loop', 'break',
   'continue', 'return', 'assert', 'requires', 'ensures', 'invariant', 'decreases',

@@ -1,9 +1,15 @@
 //! Explicit linear refutations, entirely separate from solver-trusted replay.
 //! Search is optional. A supplied proof is checked without running it again.
+mod entail;
+mod export;
 mod lean;
 mod linear;
+mod mixed;
+mod script;
 mod search;
+mod sexp;
 mod smt;
+mod tree;
 
 use super::{selected, vc};
 use crate::ProofOptions;
@@ -19,7 +25,7 @@ const MAX_CERTIFICATE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Certificate {
+pub(super) struct Certificate {
     schema_version: u32,
     compiler: String,
     profile: String,
@@ -28,9 +34,9 @@ struct Certificate {
     queries: Vec<Proof>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Proof {
+pub(super) struct Proof {
     name: String,
     file: usize,
     smtlib: String,
@@ -39,6 +45,28 @@ struct Proof {
     preconditions: Option<String>,
     witness: Option<Vec<i64>>,
     refutations: Vec<Vec<u64>>,
+    // Schema 3 only (ADR 0095): the trust level of this query and its
+    // evidence. Schema 2 certificates never carry these fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lean: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    solvers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    precondition_trust: Option<String>,
+}
+
+impl Proof {
+    fn kernel_only(&self) -> bool {
+        self.trust.as_deref().is_none_or(|t| t == "kernel")
+            && self.proof_tree.is_none()
+            && self.lean.is_none()
+            && self.solvers.is_none()
+            && self.precondition_trust.is_none()
+    }
 }
 
 impl Certificate {
@@ -63,11 +91,21 @@ impl Certificate {
         {
             return Err("proof term certificate header or source mismatch");
         }
+        // Schema 2 is kernel-only; schema 3 names the trust of every query.
+        if cert.queries.iter().any(|q| {
+            if self.schema_version == 2 {
+                q.trust.is_some() || !q.kernel_only()
+            } else {
+                q.trust.is_none()
+            }
+        }) {
+            return Err("proof term certificate trust mismatch");
+        }
         Ok(cert.queries)
     }
 }
 
-fn check(
+pub(super) fn check(
     f: &Function,
     vc: vc::Query,
     supplied: Option<Proof>,
@@ -79,6 +117,9 @@ fn check(
     let q = smt::lower(&vc.smt)?;
     let pre = vc.admissible.as_deref().map(smt::lower).transpose()?;
     let proof = if let Some(p) = supplied {
+        if !p.kernel_only() {
+            return Err("proof term query mismatch");
+        }
         if p.name != f.name.text
             || p.file != f.name.span.file
             || p.smtlib != vc.smt
@@ -100,6 +141,11 @@ fn check(
                 .map(|q| search::witness(&q.branches, q.vars))
                 .transpose()?,
             refutations: search::prove(&q.branches, q.vars)?,
+            trust: None,
+            proof_tree: None,
+            lean: None,
+            solvers: None,
+            precondition_trust: None,
         }
     };
     match (&pre, proof.witness.as_deref()) {
@@ -183,7 +229,7 @@ fn verify(
         .iter()
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
-        if !selected(f, options.strict) {
+        if !selected(f, checked, options.strict) {
             rows.push(json!({"function":f.name.text,"status":"typed"}));
             continue;
         }
@@ -222,7 +268,11 @@ pub fn run(
     json: bool,
     options: &ProofOptions,
     sources: &[(String, String)],
+    ms: u32,
 ) -> bool {
+    if options.trust != crate::Trust::Kernel {
+        return mixed::run(p, checked, json, options, sources, ms);
+    }
     let (cert, rows, lean) = match verify(p, checked, options, sources) {
         Ok(result) => result,
         Err(reason) => {

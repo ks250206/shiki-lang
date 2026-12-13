@@ -1,4 +1,7 @@
 import Shiki.Linear
+import Shiki.Core
+import Shiki.Arrays
+import Shiki.Semantics
 
 /- A starting model of the pure, simply typed core. Contexts use de Bruijn
    indices. Both endpoints of a Step carry the same type by construction. -/

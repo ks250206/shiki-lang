@@ -1,0 +1,73 @@
+// Closures and helper functions as numeric kernels: immutable captures,
+// closures returned from helpers, function values passed to higher-order
+// helpers and bulk array operations. The output is scalar only, so native
+// builds keep this program on the direct path.
+fn sweep(f: fn(Int, Int) -> F64, n: Int) -> F64 {
+  let mut total = 0.0
+  for j in 0..<n {
+    for i in 0..<n {
+      total = total + f(i, j)
+    }
+  }
+  total
+}
+
+fn twice(g: fn(F64) -> F64, x: F64) -> F64 {
+  g(g(x))
+}
+
+fn square(x: F64) -> F64 {
+  x * x
+}
+
+fn grid(n: Int) -> Array[F64] {
+  let h = 1.0 / (n - 1).to_f64()
+  let mut u: Array[F64] = []
+  for j in 0..<n {
+    for i in 0..<n {
+      let x = i.to_f64() * h
+      let y = j.to_f64() * h
+      u = u.push(x * (1.0 - x) * y * (1.0 - y))
+    }
+  }
+  u
+}
+
+fn main() effects { Console } {
+  let n = 9
+  let u = grid(n)
+  let at = fn(i: Int, j: Int) { u[j * n + i] }
+  let interior = fn(i: Int, j: Int) {
+    if i == 0 || j == 0 || i == n - 1 || j == n - 1 {
+      0.0
+    } else {
+      at(i - 1, j) + at(i + 1, j) + at(i, j - 1) + at(i, j + 1) - 4.0 * at(i, j)
+    }
+  }
+  println(format("{:.12e}", sweep(at, n)))
+  println(format("{:.12e}", sweep(interior, n)))
+  println(format("{:.6e}", twice(square, 1.5)))
+  let offset = 0.25
+  println(format("{:.6e}", twice(fn(x: F64) { x + offset }, 1.0)))
+  let lap = u.stencil2d(n, [0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0], 0.0)
+  let mut total = 0.0
+  for j in 0..<n {
+    for i in 0..<n {
+      total = total + lap[j * n + i]
+    }
+  }
+  println(format("{:.12e}", total))
+  let v = u.add_scaled(0.5, lap).mul(u).sub(u.scale(0.25))
+  let mut norm = 0.0
+  for k in 0..<v.len() {
+    norm = norm + v[k] * v[k]
+  }
+  println(format("{:.12e}", norm))
+  let mut steps = 0
+  let mut w = u
+  while steps < 20 {
+    w = w.add_scaled(0.2, w.stencil2d(n, [0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0], 0.0))
+    steps = steps + 1
+  }
+  println(format("{:.12e}", w[4 * n + 4]))
+}

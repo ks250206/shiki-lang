@@ -395,6 +395,8 @@ impl Server {
                 "macro",
                 "comptime",
                 "theorem",
+                "ghost",
+                "lemma",
                 "by",
                 "symm",
                 "rfl",
