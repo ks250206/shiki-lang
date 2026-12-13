@@ -1089,10 +1089,6 @@ impl Checker<'_> {
         self.hint = (erased || literal_target(&expected)).then_some(expected);
     }
 
-    fn steer(&mut self, expected: &Ty) {
-        self.set_hint(expected);
-    }
-
     // An in-range literal takes the expected width; any other is SHK-T001.
     fn integer_literal(&mut self, n: i64, span: Span, hint: Option<&Ty>) -> Fallible<Ty> {
         let width = match hint {
@@ -1855,7 +1851,10 @@ impl Checker<'_> {
                 vec![Ty::Resource("HttpExchange"), Int, headers(), ints()],
                 Ty::Unit,
             ),
-            "Http.close" => ("Network", vec![Ty::Resource("HttpServer")], Ty::Unit),
+            "Http.close" | "Http.shutdown" => {
+                ("Network", vec![Ty::Resource("HttpServer")], Ty::Unit)
+            }
+            "Http.drain" => ("Network", vec![Ty::Resource("HttpServer"), Int], Ty::Bool),
             "Dns.resolve" => ("Network", vec![Str, Int], Ty::Array(Box::new(Str))),
             "Https.get" => ("Network", vec![Str, Str, Str], Str),
             "Smtp.send" => (
@@ -2088,6 +2087,16 @@ impl Checker<'_> {
             "Fs.write_text" | "Fs.replace_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
+            // ADR 0081: temporary entries inside files.temp, and the host facts.
+            "Fs.create_temp_dir" => ("FileSystem", vec![Str], Str),
+            "Fs.create_temp_file" => ("FileSystem", vec![Str, Str], Str),
+            "Fs.remove_temp" => ("FileSystem", vec![Str], Ty::Unit),
+            "Sys.platform" => ("Environment", vec![], Ty::Named(PLATFORM.into(), vec![])),
+            "Sys.hostname" | "Sys.cwd" | "Sys.temp_dir" => ("Environment", vec![], Str),
+            "Sys.pid" => ("Environment", vec![], Int),
+            "Sys.home_dir" => ("Environment", vec![], Ty::Option(Box::new(Str))),
+            "Signal.listen" => ("Process", vec![], Ty::Unit),
+            "Signal.next" => ("Process", vec![], Str),
             "Env.get" => ("Environment", vec![Str], Ty::Option(Box::new(Str))),
             "Env.list" => (
                 "Environment",

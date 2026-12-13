@@ -17,6 +17,20 @@ struct Task {
     span: Span,
 }
 
+impl Task {
+    /// A direct `Signal.next()` task. When the VM drops its value unseen,
+    /// the signal is queued again (ADR 0081).
+    fn waits_for_signal(&self) -> bool {
+        matches!(&self.job, Job::Call { callee, .. } if callee.text == "Signal.next")
+    }
+}
+
+fn discard(signal: bool, value: &Value) {
+    if signal {
+        crate::host::requeue_signal(value);
+    }
+}
+
 enum Job {
     Call { callee: Name, args: Vec<Value> },
     Group { tasks: Vec<Task>, select: bool },
@@ -117,6 +131,7 @@ impl Vm<'_> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
+        let signal = t.waits_for_signal();
         let value = match t.job {
             Job::Group { tasks, select } => self.group(tasks, select, t.span)?,
             Job::Handled(task, handlers) => {
@@ -249,6 +264,7 @@ impl Vm<'_> {
         // A suspended operation can finish because its enclosing scope was
         // cancelled. Don't hand its host error back to a cancelled continuation.
         if self.control.cancelled() {
+            discard(signal, &value);
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
         Ok(value)
@@ -288,6 +304,7 @@ impl Vm<'_> {
         {
             let ms = self.expr(&args[0], env)?.integer();
             let task = self.prepare(&args[1], env)?;
+            let signal = task.waits_for_signal();
             let Ok(ms) = u64::try_from(ms) else {
                 return Ok(crate::host::outcome(
                     Err("negative timeout".into()),
@@ -311,10 +328,18 @@ impl Vm<'_> {
             let result = match value {
                 // Only the deadline installed by this scope becomes Err(timeout).
                 Err(e) if e.code != "SHK-R009" => return Err(e.into()),
-                _ if self.control.cancelled() => {
+                value if self.control.cancelled() => {
+                    if let Ok(value) = &value {
+                        discard(signal, value);
+                    }
                     return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
                 }
-                _ if Instant::now() >= end => Err("timeout".into()),
+                value if Instant::now() >= end => {
+                    if let Ok(value) = &value {
+                        discard(signal, value);
+                    }
+                    Err("timeout".into())
+                }
                 other => Ok(other?),
             };
             Ok(crate::host::outcome(result, expr.span)?)
@@ -331,6 +356,7 @@ impl Vm<'_> {
         if width > self.control.worker_limit() {
             return Err(Diagnostic::new("SHK-R005", span, WORKER_LIMIT));
         }
+        let signals: Vec<bool> = tasks.iter().map(Task::waits_for_signal).collect();
         let stop = Arc::new(OnceLock::new());
         let mut control = self.control.clone();
         control.groups.push((stop.clone(), width));
@@ -393,6 +419,7 @@ impl Vm<'_> {
             Ok(results)
         })?;
         let mut values = Vec::with_capacity(width);
+        let mut kept = Vec::with_capacity(width);
         let mut failure: Option<Diagnostic> = None;
         let first = winner.load(Ordering::Acquire);
         for (i, (result, bytes)) in jobs.into_iter().enumerate() {
@@ -400,8 +427,12 @@ impl Vm<'_> {
                 .write_all(&bytes)
                 .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
             match result {
-                Ok(value) if !select || i == first => values.push(value),
-                Ok(_) => {}
+                Ok(value) if !select || i == first => {
+                    kept.push(signals[i]);
+                    values.push(value)
+                }
+                // A losing branch's value is dropped; a signal goes back.
+                Ok(value) => discard(signals[i], &value),
                 Err(e) if select && i != first && e.code == "SHK-R009" => {}
                 // A sibling observing cancellation must never hide the cause.
                 Err(e) if failure.as_ref().is_none_or(|d| d.code == "SHK-R009") => {
@@ -411,7 +442,12 @@ impl Vm<'_> {
             }
         }
         match failure {
-            Some(e) => Err(e),
+            Some(e) => {
+                for (signal, value) in kept.into_iter().zip(&values) {
+                    discard(signal, value);
+                }
+                Err(e)
+            }
             None if select => {
                 values.insert(0, Value::Lit(Literal::Int(first as i64)));
                 Value::variant(TUPLE, values, span)

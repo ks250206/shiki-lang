@@ -126,8 +126,10 @@ pub fn serve_options() -> ServeOptions {
 }
 
 // One lane: claim a request slot, then accept, handle and answer one request,
-// until the budget is spent. Several lanes share the server's queue.
-async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+// until the budget is spent. Several lanes share the server's queue. Once
+// serve_until_signal has begun stopping (stopped is not 0), the end of the
+// queue ends the lane normally and keeps the first handler failure.
+async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
   let mut first: Option[String] = None
   while true {
     if count > 0 {
@@ -136,8 +138,8 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
     }
     let mut served = false
     while !served {
-      match (await accept(server))? {
-        Some(item) => {
+      match await accept(server) {
+        Ok(Some(item)) => {
           let failure = match await handle(item.request) {
             Ok(reply) => await deliver(item, reply),
             Err(message) => {
@@ -148,7 +150,11 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
           if first.is_none() { first = failure }
           served = true
         },
-        None => (),
+        Ok(None) => (),
+        Err(message) => {
+          if (await Atomic.load(stopped))? != 0 { return Ok(first) }
+          return Err(message)
+        },
       }
     }
   }
@@ -156,12 +162,12 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
 }
 
 // Split only while the enclosing task groups leave room for both children.
-async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
+async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
   if n <= 1 || (await Http.worker_limit(server))? < 2 {
-    return await lane(server, handle, count, claimed)
+    return await lane(server, handle, count, claimed, stopped)
   }
   let half = n / 2
-  let both = await Task.join(lanes(server, handle, count, claimed, half), lanes(server, handle, count, claimed, n - half))
+  let both = await Task.join(lanes(server, handle, count, claimed, stopped, half), lanes(server, handle, count, claimed, stopped, n - half))
   let mut first: Option[String] = None
   for result in both {
     let found = result?
@@ -179,11 +185,78 @@ pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request)
     return Err("invalid serve options: count must be >= 0 and limit in 1..32")
   }
   let claimed = (await Atomic.new(0))?
+  let stopped = (await Atomic.new(0))?
   let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
-  let result = (await Http.while_open(server, lanes(server, handle, options.count, claimed, n)))?
+  let result = (await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n)))?
   match result? {
     Some(message) => Err(message),
     None => Ok(()),
+  }
+}
+
+// The first task of serve_until_signal: serve until the lanes end, by the
+// request count or because a stopped server has drained. Ok carries the first
+// handler failure, so a handler's message never reads as a server state.
+async fn serving(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let claimed = (await Atomic.new(0))?
+  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  (await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n)))?
+}
+
+// The second task: wait for interrupt or terminate, record its number, stop
+// accepting and wait until every received request is answered, for at most
+// grace_ms measured on the monotonic clock. A drained server ends serving,
+// which then wins the select with its own result; returning first means the
+// grace period ran out (or the signal wait failed).
+async fn stopping(server: HttpServer, grace_ms: Int, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Clock, Network, Process } {
+  let mut name = (await Signal.next())?
+  while name == "hangup" {
+    name = (await Signal.next())?
+  }
+  (await Atomic.store(stopped, if name == "interrupt" { 2 } else { 15 }))?
+  (await Http.shutdown(server))?
+  let start = (await Clock.monotonic_nanos())?
+  let mut drained = false
+  while !drained {
+    let left = grace_ms - ((await Clock.monotonic_nanos())? - start) / 1000000
+    let step = if left > 10000 { 10000 } else if left < 0 { 0 } else { left }
+    drained = (await Http.drain(server, step))?
+    if !drained && left <= 10000 {
+      return Err("graceful shutdown after " + name + " exceeded " + grace_ms.to_string() + " ms")
+    }
+  }
+  loop {
+    (await Task.sleep(10000))?
+  }
+}
+
+// Serve like serve_concurrent until SIGINT or SIGTERM (ADR 0081). On a
+// signal, stop accepting connections, let requests already received finish
+// for up to grace_ms (0..600000), then close the server. Returns the signal
+// name, None when serving ended otherwise (options.count reached), or Err
+// when a handler failed, the grace period ran out or signals are not granted.
+// The server is always closed on return, also on invalid arguments and when
+// the caller is cancelled.
+pub async fn serve_until_signal(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions, grace_ms: Int) -> Result[Option[String], String] effects { Async, Clock, Network, Process | e } {
+  defer {
+    let _ = await Http.close(server)
+  }
+  if grace_ms < 0 || grace_ms > 600000 {
+    return Err("grace_ms must be in 0..600000")
+  }
+  if options.count < 0 || options.limit < 1 || options.limit > 32 {
+    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
+  }
+  let stopped = (await Atomic.new(0))?
+  (await Signal.listen())?
+  let (_, outcome) = await Task.select(serving(server, handle, options, stopped), stopping(server, grace_ms, stopped))
+  let closed = await Http.close(server)
+  let number = (await Atomic.load(stopped))?
+  let failure = outcome?
+  closed?
+  match failure {
+    Some(message) => Err(message),
+    None => Ok(if number == 2 { Some("interrupt") } else if number == 15 { Some("terminate") } else { None }),
   }
 }
 

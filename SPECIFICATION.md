@@ -528,6 +528,8 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 開発版の再現可能な乱数、OS 乱数および暗号処理は [ADR 0059](specification/0059-crypto.md) に従う。HTTP のメッセージ、接続、TLS 終端と HTTP/2 を [ADR 0061](specification/0061-http.md)、WebSocket のセッションを [ADR 0062](specification/0062-websocket.md) に定める。
 
+実行中のホストの情報（プラットフォーム、ホスト名、PID、作業・ホーム・一時ディレクトリ）、`files.root` の中に作る一時ファイルと一時ディレクトリ、SIGINT・SIGTERM・SIGHUP の待機と HTTP サーバーの段階的な停止は [ADR 0081](specification/0081-os-system-signals.md) に従う。いずれもポリシーで項目ごとに許可し、対応しない実行環境ではビルド時に拒否する。
+
 独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
 ### 9.1 レイヤー
@@ -547,6 +549,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
 | std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
+| std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |
 | std.async, std.sync | Task、Channel、Cancellation、同期 |
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |

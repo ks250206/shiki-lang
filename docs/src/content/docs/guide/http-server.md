@@ -72,6 +72,7 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 
 - `await web.serve(server, app, 2)` は 2 件処理すると戻ります。第 3 引数を `0` にすると待受を継続します。ハンドラーは順に実行されます。送信できない応答は 500 に置き換え、待受を止めません。
 - 要求ごとに非同期の処理を挟むときは `await web.accept(server)` を繰り返します。1 秒間要求がなければ `Ok(None)`、`Ok(Some(item))` なら `item.request` を読み、10 秒以内に `await web.respond(item, reply)` で一度だけ応答します。終了時は `await Http.close(server)` が新規接続の受付を止め、進行中の接続を最大 2 秒待ちます。
+- Ctrl-C や SIGTERM を受けて処理中の要求を返し終えてから止めるには、`web.serve_until_signal` か `Http.shutdown` を使います（[OS の情報・一時ファイル・シグナル](../system/#http-サーバーを段階的に止める)）。
 - 単発の送信には `await web.request(address, req)` または `await web.https(name, address, req)` が使えます。受信できた 404 や 500 も `Ok` の中の `status` で区別します。接続や変換の失敗は `Err` です。
 
 ## TLS を終端して HTTP/2 で接続する

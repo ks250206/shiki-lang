@@ -116,6 +116,9 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
         "fn main() { let x = Complex(1.0,2.0); }",
         "async fn main() effects { Async, Network } { let x = await Tcp.exchange(\"127.0.0.1:9\", \"\"); }",
         "async fn main() effects { Async } { let t = await Task.timeout(10, main()); }",
+        "async fn main() effects { Async, Environment } { let p = await Sys.platform(); }",
+        "async fn main() effects { Async, Process } { let s = await Signal.next(); }",
+        "async fn main() effects { Async, FileSystem } { let d = await Fs.create_temp_dir(\"x\"); }",
         "pub fn then() { }",
     ] {
         check(source, &[], "SHK-B001");

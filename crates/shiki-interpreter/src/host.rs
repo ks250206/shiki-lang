@@ -14,8 +14,10 @@ mod process;
 mod serial;
 mod structured;
 mod sync;
+mod system;
 pub(crate) use sync::Cell;
 mod web;
+pub(crate) use system::requeue as requeue_signal;
 pub(crate) use web::server_stop;
 mod webrtc;
 mod websocket;
@@ -54,6 +56,10 @@ pub struct Policy {
     arguments: Vec<String>,
     serial_ports: Vec<String>,
     environment: Vec<String>,
+    /// Host facts readable through Sys (ADR 0081).
+    system: system::Facts,
+    /// Signals the program may intercept with Signal.listen/next (ADR 0081).
+    signals: system::Signals,
     random: bool,
     #[serde(skip)]
     input: Option<String>,
@@ -134,6 +140,8 @@ pub(super) struct Control {
     pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,
     pub deadlines: Vec<Deadline>,
     pub cleaning: Option<Cleanup>,
+    /// Temporary entries of this execution, shared by its tasks (ADR 0081).
+    pub temporaries: files::Temporaries,
 }
 
 // Cancellation belongs to the timeout or task group, not to any particular
@@ -203,6 +211,14 @@ impl Control {
         let limit =
             tokio::time::Instant::now() + self.host_timeout.unwrap_or(Duration::from_secs(10));
         while !self.cancelled() && tokio::time::Instant::now() < limit {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+
+    /// Resolve only on cancellation. Waits with their own bounded duration
+    /// (Task.sleep, Http.drain) must not race the implicit host deadline.
+    pub(super) async fn cancellation(&self) {
+        while !self.cancelled() {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
     }
@@ -400,7 +416,8 @@ impl Policy {
             }
             "Http.request" | "Https.request" | "Http.connect" | "Https.connect"
             | "Http2.connect" | "Http.send" | "Http.protocol" | "Http.disconnect"
-            | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close" => {
+            | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close"
+            | "Http.shutdown" | "Http.drain" => {
                 return self.web_call(ctrl, name, a);
             }
             _ if name.starts_with("Serial.") => return self.serial_op(ctrl, name, a),
@@ -503,6 +520,11 @@ impl Policy {
             _ if name.starts_with("Io.") && !tcp_stream_io(name, a) => {
                 return self.io_op(ctrl, name, a);
             }
+            "Fs.create_temp_dir" | "Fs.create_temp_file" | "Fs.remove_temp" => {
+                return self.files.temporary(name, a, &ctrl.temporaries);
+            }
+            _ if name.starts_with("Sys.") => return system::sys(&self.system, name),
+            "Signal.listen" | "Signal.next" => return system::signal(ctrl, &self.signals, name),
             "Sql.transaction" | "Sql.transaction_params" => {
                 return self.database.as_ref().ok_or_else(denied)?.run(
                     ctrl,
@@ -567,6 +589,18 @@ impl Policy {
         if name == "Smtp.send" {
             return self.smtp_send(ctrl, a).await;
         }
+        if name == "Task.sleep" {
+            let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
+            if ms > 10000 {
+                return Err("duration exceeds 10 seconds".into());
+            }
+            // The duration bounds the wait; only cancellation ends it early.
+            return tokio::select! {
+                biased;
+                _ = ctrl.cancellation() => Err("timeout or cancellation".into()),
+                _ = tokio::time::sleep(Duration::from_millis(ms)) => Ok(Value::Lit(Literal::Unit)),
+            };
+        }
         tokio::select! {
             biased;
             _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
@@ -589,14 +623,6 @@ impl Policy {
         }
         if matches!(name, "WebRtc.loopback" | "WebRtc.loopback_bytes") {
             return self.webrtc_loopback(name, a).await;
-        }
-        if name == "Task.sleep" {
-            let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
-            if ms > 10000 {
-                return Err("duration exceeds 10 seconds".into());
-            }
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            return Ok(Value::Lit(Literal::Unit));
         }
         if matches!(
             name,

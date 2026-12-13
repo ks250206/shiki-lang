@@ -23,11 +23,11 @@ description: 12 種類の組み込みエフェクトを型検査と実行権限�
 | `Console` | `print`、`println`、`Cli.stdin` | 標準出力に追加指定は不要。標準入力には `--stdin` |
 | `Clock` | `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` | 追加指定は不要 |
 | `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |
-| `Environment` | `Env.get`、`Env.list` | `environment` に変数名を列挙 |
-| `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove` | [`files` の `root` と許可（`read`・`create`・`modify`）](../../guide/files/) |
-| `Network` | `Http.get`、`Https.get`、`Http.serve_once`、`Smtp.send` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen`、`smtp` |
+| `Environment` | `Env.get`、`Env.list`、`Sys.platform`、`Sys.cwd` | `Env` は `environment` に変数名を、`Sys` は [`system` に項目名](../../guide/system/)を列挙 |
+| `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove`、`Fs.create_temp_dir` | [`files` の `root` と許可（`read`・`create`・`modify`）](../../guide/files/)。一時項目には [`files.temp`](../../guide/system/) も必要 |
+| `Network` | `Http.get`、`Https.get`、`Http.serve_once`、`Http.shutdown`、`Smtp.send` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen`、`smtp` |
 | `Database` | `Sql.query_params`、`Sql.transaction_params` | インメモリの `sqlite` または [永続データベースの database](../../guide/database/) |
-| `Process` | `Process.run`、`Process.spawn` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定 |
+| `Process` | `Process.run`、`Process.spawn`、`Signal.next` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定。シグナルは [`signals`](../../guide/system/) に名前を列挙 |
 | `Serial` | `Serial.open`、`Serial.read`、`Serial.write` | [使用するポート名](../../guide/serial/)を `serial_ports` に列挙 |
 | `LLM` | `Ai.generate`、`Ai.embed`、`Ai.embed_batch`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |
 | `Unsafe` | `C.abs`、`extern "C"`、`Wit.apply`、`Wit.call` | [C 関数](../../guide/async/)は `c_abs`・`c_functions`、[WIT](../../guide/wit/) は `wit`・`wit_modules` |

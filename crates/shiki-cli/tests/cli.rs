@@ -250,3 +250,138 @@ fn plot_help_names_external_tools() {
     assert!(text.contains("pdf, eps, png    Inkscape 1.x as `inkscape` on PATH."));
     assert!(text.contains("plot.publication"));
 }
+
+/// ADR 0081: `shiki run` receives SIGTERM through Signal.next, exits with the
+/// conventional status and removes the temporary entries it created.
+#[cfg(unix)]
+#[test]
+fn sigterm_reaches_the_program_and_temporary_entries_are_removed() {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("work")).unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(
+        &policy,
+        r#"{"files":{"root":"work","allow":["read","create","modify"],"temp":".tmp"},"signals":["interrupt","terminate"]}"#,
+    )
+    .unwrap();
+    let main = dir.path().join("main.shiki");
+    fs::write(
+        &main,
+        r#"import std.sys
+async fn main() effects { Async, Console, FileSystem, Process } {
+  let d = (await Fs.create_temp_dir("run-")).unwrap_or("")
+  println(await Fs.write_text(d + "/partial.txt", "x"))
+  println(await sys.listen_signals())
+  println("ready")
+  let name = (await sys.wait_for_shutdown()).unwrap_or("")
+  println(name)
+  await Cli.exit(sys.exit_status(name))
+}"#,
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["run", main.to_str().unwrap(), "--policy"])
+        .arg(&policy)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || lines.next().unwrap().unwrap();
+    assert_eq!([next(), next(), next()], ["Ok(())", "Ok(())", "ready"]);
+    let area = dir.path().join("work/.tmp");
+    assert!(area.join("run-1/partial.txt").is_file());
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = child.wait().unwrap();
+    assert_eq!(next(), "terminate");
+    assert_eq!(status.code(), Some(143));
+    assert_eq!(fs::read_dir(&area).unwrap().count(), 0);
+}
+
+/// A second signal of the same kind while the first is undelivered restores
+/// the default action, so a program that never waits can still be stopped.
+#[cfg(unix)]
+#[test]
+fn a_repeated_signal_ends_a_program_that_does_not_wait() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(&policy, r#"{"signals":["terminate"]}"#).unwrap();
+    let main = dir.path().join("main.shiki");
+    fs::write(
+        &main,
+        r#"async fn main() effects { Async, Clock, Console, Process } {
+  println(await Signal.listen())
+  let mut n = 0
+  while n < 300 {
+    let _ = await Task.sleep(100)
+    n += 1
+  }
+  println("not stopped")
+}"#,
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["run", main.to_str().unwrap(), "--policy"])
+        .arg(&policy)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "Ok(())");
+    let pid = child.id().to_string();
+    let term = || Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(term().success());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the first one is queued"
+    );
+    assert!(term().success());
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(15));
+    assert!(lines.next().is_none());
+}
+
+// Host directories are reported only as absolute paths; a relative or empty
+// HOME or TMPDIR is an error instead of a path that resolves elsewhere
+// (review P2#7).
+#[cfg(unix)]
+#[test]
+fn host_directories_must_be_absolute_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(&policy, r#"{"system":["cwd","home_dir","temp_dir"]}"#).unwrap();
+    let main = dir.path().join("main.shiki");
+    fs::write(
+        &main,
+        "async fn main() effects { Async, Console, Environment } {\n  println(await Sys.home_dir())\n  println(await Sys.temp_dir())\n  println((await Sys.cwd()).is_ok())\n}\n",
+    )
+    .unwrap();
+    let run = |home: &str, tmp: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["run", main.to_str().unwrap(), "--policy"])
+            .arg(&policy)
+            .env("HOME", home)
+            .env("TMPDIR", tmp)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        run("relative/home", "tmp"),
+        "Err(home directory is not an absolute path)\n\
+         Err(temporary directory is not an absolute path)\ntrue\n"
+    );
+    assert_eq!(
+        run("/srv/home", ""),
+        "Ok(Some(/srv/home))\nErr(temporary directory is not an absolute path)\ntrue\n"
+    );
+}

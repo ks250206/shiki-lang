@@ -2537,6 +2537,8 @@ impl<'a> Parser<'a> {
                         | "Atomic"
                         | "Dns"
                         | "Smtp"
+                        | "Sys"
+                        | "Signal"
                         | "Https"
                         | "Http2"
                         | "Http3"

@@ -493,6 +493,7 @@ pub struct Globals<'a> {
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
 pub(crate) const PROCESS_OUTPUT: &str = "@host::ProcessOutput";
 pub(crate) const FILE_METADATA: &str = "@host::FileMetadata";
+pub(crate) const PLATFORM: &str = "@host::Platform";
 
 pub fn display_name(name: &str) -> String {
     let name = name.strip_prefix("@host::").unwrap_or(name);
@@ -608,7 +609,7 @@ impl<'a> Globals<'a> {
         for (name, fields) in [
             (
                 PROCESS_OUTPUT,
-                [
+                vec![
                     ("code", Ty::Int),
                     ("stdout", Ty::String),
                     ("stderr", Ty::String),
@@ -616,10 +617,20 @@ impl<'a> Globals<'a> {
             ),
             (
                 FILE_METADATA,
-                [
+                vec![
                     ("size", Ty::Int),
                     ("modified_ms", Ty::Int),
                     ("kind", Ty::String),
+                ],
+            ),
+            // ADR 0081: the executing host, read through Sys.platform.
+            (
+                PLATFORM,
+                vec![
+                    ("os", Ty::String),
+                    ("arch", Ty::String),
+                    ("family", Ty::String),
+                    ("cpu_count", Ty::Int),
                 ],
             ),
         ] {
@@ -1055,7 +1066,7 @@ impl<'a> Globals<'a> {
             }
             if args.is_empty() {
                 // User declarations and type parameters retain precedence.
-                if let Some(record) = [PROCESS_OUTPUT, FILE_METADATA]
+                if let Some(record) = [PROCESS_OUTPUT, FILE_METADATA, PLATFORM]
                     .into_iter()
                     .find(|record| display_name(record) == *name)
                 {

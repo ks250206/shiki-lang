@@ -1,0 +1,112 @@
+module std.sys
+
+// ADR 0081: facts about the executing host, temporary entries inside the file
+// root and process signals. Nothing here is pure: every value depends on the
+// host, and each operation needs its own policy grant (`system`,
+// `files.temp`, `signals`). Paths from cwd, home_dir and temp_dir are absolute
+// host paths for display; Fs rejects them, so they never widen file access.
+
+pub async fn platform() -> Result[Platform, String] effects { Async, Environment } {
+  await Sys.platform()
+}
+
+pub async fn hostname() -> Result[String, String] effects { Async, Environment } {
+  await Sys.hostname()
+}
+
+pub async fn pid() -> Result[Int, String] effects { Async, Environment } {
+  await Sys.pid()
+}
+
+pub async fn cwd() -> Result[String, String] effects { Async, Environment } {
+  await Sys.cwd()
+}
+
+// Ok(None) when the host has no home directory for this user.
+pub async fn home_dir() -> Result[Option[String], String] effects { Async, Environment } {
+  await Sys.home_dir()
+}
+
+// The OS temporary directory, for display. Create temporary files with
+// create_temp_dir or create_temp_file, which stay inside the file root.
+pub async fn temp_dir() -> Result[String, String] effects { Async, Environment } {
+  await Sys.temp_dir()
+}
+
+pub fn is_unix(p: Platform) -> Bool {
+  p.family == "unix"
+}
+
+pub fn is_windows(p: Platform) -> Bool {
+  p.family == "windows"
+}
+
+// A new directory below the policy's files.temp. The path is relative to
+// files.root and works with every Fs operation.
+pub async fn create_temp_dir(prefix: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.create_temp_dir(prefix)
+}
+
+// A new empty file below files.temp. Write it with Fs.replace_text.
+pub async fn create_temp_file(prefix: String, suffix: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.create_temp_file(prefix, suffix)
+}
+
+// Remove an entry returned by create_temp_dir or create_temp_file, with its
+// contents. Entries still present when main finishes are removed by the host.
+pub async fn remove_temp(path: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.remove_temp(path)
+}
+
+// Run body with a fresh temporary directory and remove the directory
+// afterwards, also when body fails or its task is cancelled.
+pub async fn with_temp_dir[T](prefix: String, body: async fn(String) -> Result[T, String] effects { Async | e }) -> Result[T, String] effects { Async, FileSystem | e } {
+  let dir = (await Fs.create_temp_dir(prefix))?
+  defer {
+    let _ = await Fs.remove_temp(dir)
+  }
+  await body(dir)
+}
+
+// From now on the granted signals are queued for next_signal instead of
+// ending the process.
+pub async fn listen_signals() -> Result[Unit, String] effects { Async, Process } {
+  await Signal.listen()
+}
+
+// "interrupt", "terminate" or "hangup", whichever granted signal arrives.
+pub async fn next_signal() -> Result[String, String] effects { Async, Process } {
+  await Signal.next()
+}
+
+// Wait for interrupt or terminate. A hangup, often a request to reload
+// configuration, is consumed and waiting continues.
+pub async fn wait_for_shutdown() -> Result[String, String] effects { Async, Process } {
+  loop {
+    let name = (await Signal.next())?
+    if name != "hangup" {
+      return Ok(name)
+    }
+  }
+}
+
+pub fn signal_number(name: String) -> Option[Int] {
+  if name == "hangup" {
+    Some(1)
+  } else if name == "interrupt" {
+    Some(2)
+  } else if name == "terminate" {
+    Some(15)
+  } else {
+    None
+  }
+}
+
+// The conventional status of a process stopped by a signal, 128 plus its
+// number: 130 for interrupt, 143 for terminate and 129 for hangup.
+pub fn exit_status(name: String) -> Int {
+  match signal_number(name) {
+    Some(n) => 128 + n,
+    None => 1,
+  }
+}

@@ -352,6 +352,9 @@ impl Checked<'_> {
         if sig.function.asynchronous {
             return crate::portable::run_with(self.run_playground(), out, sig.function.name.span);
         }
+        // Dropping the last handle also cleans up when evaluation panics.
+        #[cfg(not(target_family = "wasm"))]
+        let temporaries = control.temporaries.clone();
         let value = Vm {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
@@ -368,8 +371,12 @@ impl Checked<'_> {
             measures: vec![],
             numeric_cache: HashMap::new(),
         }
-        .invoke(sig.function, vec![])?;
-        check_main_result(sig.function, &sig.result, value)
+        .invoke(sig.function, vec![]);
+        // Every task scope has joined. Temporary entries the program did not
+        // remove go now, whether main returned, failed or called Cli.exit.
+        #[cfg(not(target_family = "wasm"))]
+        temporaries.release();
+        check_main_result(sig.function, &sig.result, value?)
     }
 
     /// Run the tests in order and stop at the first failure.

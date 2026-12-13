@@ -759,6 +759,52 @@ fn unsupported_host_task_preserves_the_operation_span() {
     }
 }
 
+/// ADR 0081: compiled targets have no policy, process or signals, so the
+/// system operations fail closed before any toolchain runs.
+#[test]
+fn system_operations_fail_closed_on_compiled_targets() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    for (effects, call) in [
+        ("Environment", "Sys.platform()"),
+        ("Environment", "Sys.cwd()"),
+        ("FileSystem", "Fs.create_temp_dir(\"x\")"),
+        ("FileSystem", "Fs.remove_temp(\"x\")"),
+        ("Process", "Signal.next()"),
+        ("Network", "Http.shutdown(server)"),
+        ("Network", "Http.drain(server, 0)"),
+    ] {
+        let src = if call.contains("server") {
+            format!(
+                "async fn main() -> Result[Unit, String] effects {{ Async, {effects} }} {{\n  let server = (await Http.listen(\"127.0.0.1:9\"))?\n  let value = (await {call})?\n  Ok(())\n}}"
+            )
+        } else {
+            format!(
+                "async fn main() effects {{ Async, {effects} }} {{\n  let value = await {call}\n}}"
+            )
+        };
+        fs::write(&path, &src).unwrap();
+        let op = call.split('(').next().unwrap();
+        for target in ["native", "wasm"] {
+            let out = cli(&[
+                "build",
+                path.to_str().unwrap(),
+                "--target",
+                target,
+                "--format",
+                "json",
+            ]);
+            assert!(!out.status.success());
+            let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-B001", "{d}");
+            if !op.starts_with("Http.") {
+                assert_eq!(d["span"]["startByte"], src.find(op).unwrap(), "{d}");
+                assert!(d["message"].as_str().unwrap().contains(op), "{target}: {d}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn suspended_control_flow_matches_the_interpreter() {
