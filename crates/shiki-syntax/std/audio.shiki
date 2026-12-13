@@ -233,10 +233,10 @@ impl Audio {
     // Scale by the peak so large finite samples do not overflow the sum of squares.
     let p = self.peak()
     if p == 0.0 { return 0.0 }
-    let inv = 1.0 / p
+    // Divide rather than multiply by 1 / p, which overflows for subnormal peaks.
     let mut acc = 0.0
     for x in self.samples {
-      let y = x * inv
+      let y = x / p
       acc += y * y
     }
     p * (acc / n.to_f64()).sqrt()

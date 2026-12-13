@@ -459,6 +459,8 @@ fn audio_values_keep_their_invariant_and_helpers_work() {
   println(a.gain(0.0 / 0.0).is_err())
   println(audio.mono(1, [3.0, -3.0])?.rms())
   println(audio.mono(1, [1.0e200, -1.0e200])?.rms() == 1.0e200)
+  let tiny = audio.mono(1, [5.0e-324, 0.0])?.rms()
+  println(tiny.is_finite() && tiny > 0.0)
   println(a.map_channels(fn(x: Array[F64]) { x.reverse() })?.channel(0)?)
   println(a.map_channels(fn(x: Array[F64]) { [0.0] }).is_err())
   println(a.try_map_channels(fn(x: Array[F64]) { dsp.moving_average(x, 7) }).is_err())
@@ -484,6 +486,7 @@ fn audio_values_keep_their_invariant_and_helpers_work() {
             "2",
             "true",
             "3",
+            "true",
             "true",
             "[0.25, -1, -0.5, 0, 0.5, 1]",
             "true",
