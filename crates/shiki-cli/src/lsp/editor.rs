@@ -35,7 +35,20 @@ fn valid_identifier(name: &str) -> bool {
 }
 
 impl Server {
-    pub(super) fn rename(
+    /// `textDocument/prepareRename` and `textDocument/rename`. A rename
+    /// that cannot be done safely is an error with the reason, not null.
+    pub(super) fn rename_request(&self, method: &str, params: &Value) -> Result<Value, String> {
+        let path = file(params).ok_or("expected a file URI")?;
+        let doc = self.docs.get(&path).ok_or("the document is not open")?;
+        let cursor = offset(&doc.text, &params["position"]).ok_or("invalid position")?;
+        let blocked =
+            |d: Diagnostic| format!("cannot rename while the file has errors: {}", d.message);
+        let program = self.program(&path, &mut vec![]).map_err(blocked)?;
+        let checked = shiki_interpreter::check(&program).map_err(blocked)?;
+        self.rename(&path, &program, &checked, cursor, method, params)
+    }
+
+    fn rename(
         &self,
         path: &Path,
         program: &Program,
@@ -43,41 +56,110 @@ impl Server {
         cursor: usize,
         method: &str,
         params: &Value,
-    ) -> Option<Value> {
+    ) -> Result<Value, String> {
         let doc = &self.docs[path];
         let text = &doc.text;
-        let (site, decl, _) = checked.symbol_at(0, cursor)?;
-        let decl = decl?;
+        let nothing =
+            || "there is no local variable, function, type or constant here to rename".to_owned();
+        // Types and constants have no resolved uses (constants are folded
+        // while parsing), so their uses are the identifier tokens that spell
+        // them; the recheck below rejects a rename that changes meaning.
+        let spelled = tokens(text).and_then(|tokens| {
+            let token = *tokens
+                .iter()
+                .find(|t| t.kind == Kind::Ident && t.span.start <= cursor && cursor < t.span.end)?;
+            let word = token.text(text);
+            let decl = program
+                .structs
+                .iter()
+                .map(|s| &s.name)
+                .chain(program.enums.iter().map(|e| &e.name))
+                .chain(program.traits.iter().map(|t| &t.name))
+                .chain(program.aliases.iter().map(|a| &a.name))
+                .chain(program.consts.iter().map(|c| &c.name))
+                .find(|n| {
+                    n.span.file == 0
+                        && !n.span.is_synthetic()
+                        && text.get(n.span.start..n.span.end) == Some(word)
+                })?
+                .span;
+            let uses = tokens
+                .iter()
+                .filter(|t| t.kind == Kind::Ident && t.text(text) == word && t.span != decl)
+                .map(|t| t.span)
+                .collect::<Vec<_>>();
+            Some((token.span, decl, uses))
+        });
+        let symbol = checked
+            .symbol_at(0, cursor)
+            .and_then(|(site, decl, _)| Some((site, decl?)));
+        let (site, decl, uses) = match (symbol, spelled) {
+            (Some((site, decl)), _) => (site, decl, checked.references(decl)),
+            (None, Some(spelled)) => spelled,
+            (None, None) => return Err(nothing()),
+        };
+        if decl.file != 0 {
+            return Err("only names declared in this file can be renamed".into());
+        }
+        let name = text.get(decl.start..decl.end).ok_or_else(nothing)?;
         let local = functions(program).any(|f| {
             f.name.span.file == 0 && f.name.span.end <= decl.start && decl.end <= f.body.span.end
         });
-        if decl.file != 0 || !local || !valid_identifier(text.get(decl.start..decl.end)?) {
-            return None;
+        // Top-level items of this file (ADR 0099 consts included). A pub
+        // item of a package or of a directory with other modules may be
+        // used by another file, which this rename cannot see.
+        let item = program
+            .functions
+            .iter()
+            .filter(|f| !f.test)
+            .map(|f| &f.name)
+            .chain(program.structs.iter().map(|s| &s.name))
+            .chain(program.enums.iter().map(|e| &e.name))
+            .chain(program.traits.iter().map(|t| &t.name))
+            .chain(program.aliases.iter().map(|a| &a.name))
+            .chain(program.consts.iter().map(|c| &c.name))
+            .find(|n| n.span == decl && !n.span.is_synthetic());
+        if !local && item.is_none() {
+            return Err(format!(
+                "'{name}' cannot be renamed: only local variables and top-level functions, types and constants can"
+            ));
+        }
+        if let Some(item) = item {
+            if matches!(item.text.as_str(), "main" | "@::main") {
+                return Err("main is the entry point and cannot be renamed".into());
+            }
+            if item.public && self.shared(path) {
+                return Err(format!(
+                    "'{name}' is pub and other files may use it; renaming across files is not supported"
+                ));
+            }
+        }
+        if !valid_identifier(name) {
+            return Err(format!("'{name}' cannot be renamed"));
         }
         if method == "textDocument/prepareRename" {
-            return Some(
-                json!({"range":range(text,site),"placeholder":&text[site.start..site.end]}),
-            );
+            return Ok(json!({"range":range(text,site),"placeholder":&text[site.start..site.end]}));
         }
-        let replacement = params["newName"].as_str()?;
+        let replacement = params["newName"].as_str().ok_or("expected newName")?;
         if !valid_identifier(replacement) {
-            return None;
+            return Err(format!("'{replacement}' is not a valid identifier"));
         }
 
         // Map byte endpoints into the new source. Rechecking only the type
         // would miss a capture by an unrelated binding of the very same type.
-        let mut sites = checked.references(decl);
+        let mut sites = uses;
         sites.push(decl);
         sites.sort_unstable();
+        sites.dedup();
         let mut edits = vec![];
         let mut new = String::new();
         let mut previous = 0;
         let mut shifts = vec![(0, 0)];
         for site in &sites {
             if site.file != 0 {
-                return None;
+                return Err(format!("'{name}' is used in another file"));
             }
-            new.push_str(text.get(previous..site.start)?);
+            new.push_str(text.get(previous..site.start).ok_or_else(nothing)?);
             new.push_str(replacement);
             previous = site.end;
             shifts.push((previous, new.len()));
@@ -96,21 +178,95 @@ impl Server {
             }
             s
         };
-        let candidate = self.program_source(path, &new, &mut vec![]).ok()?;
-        let after = shiki_interpreter::check(&candidate).ok()?;
+        let conflict =
+            || format!("renaming '{name}' to '{replacement}' would change what names refer to");
+        let candidate = self
+            .program_source(path, &new, &mut vec![])
+            .map_err(|_| conflict())?;
+        let after = shiki_interpreter::check(&candidate).map_err(|_| conflict())?;
         let original = checked
             .resolved_bindings()
             .map(|(s, d)| (shift(s), shift(d)))
             .collect::<BTreeMap<_, _>>();
         if original != after.resolved_bindings().collect() {
-            return None;
+            return Err(conflict());
         }
-        let url = params["textDocument"]["uri"].as_str()?;
-        Some(if self.versioned_edits {
+        let url = params["textDocument"]["uri"]
+            .as_str()
+            .ok_or("expected a file URI")?;
+        Ok(if self.versioned_edits {
             json!({"documentChanges":[{"textDocument":{"uri":url,"version":doc.version},"edits":edits}]})
         } else {
             json!({"changes":{(url):edits}})
         })
+    }
+
+    /// Whether other files may import the items of `path`: it belongs to a
+    /// package or shares its directory with other modules.
+    fn shared(&self, path: &Path) -> bool {
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|dir| dir.join("shiki.toml").is_file())
+        {
+            return true;
+        }
+        let Some(dir) = path.parent() else {
+            return false;
+        };
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                let other = e.path();
+                other != path && other.extension().is_some_and(|x| x == "shiki")
+            })
+        }) || self
+            .docs
+            .keys()
+            .any(|other| other != path && other.parent() == Some(dir))
+    }
+
+    /// Hover and definition from the parsed declarations, for a document
+    /// that does not type-check: top-level names resolve by their text.
+    pub(super) fn unchecked(
+        &self,
+        method: &str,
+        text: &str,
+        program: &Program,
+        files: &Sources,
+        cursor: usize,
+    ) -> Option<Value> {
+        let token = tokens(text)?
+            .into_iter()
+            .find(|t| t.kind == Kind::Ident && t.span.start <= cursor && cursor < t.span.end)?;
+        let word = token.text(text);
+        let mut names: Vec<&shiki_syntax::Name> = program
+            .functions
+            .iter()
+            .map(|f| &f.name)
+            .chain(program.structs.iter().map(|s| &s.name))
+            .chain(program.enums.iter().map(|e| &e.name))
+            .chain(program.traits.iter().map(|t| &t.name))
+            .chain(program.aliases.iter().map(|a| &a.name))
+            .chain(program.consts.iter().map(|c| &c.name))
+            .filter(|n| {
+                !n.span.is_synthetic()
+                    && files[n.span.file].1.get(n.span.start..n.span.end) == Some(word)
+            })
+            .collect();
+        // This file's own declaration wins over an imported one.
+        names.sort_by_key(|n| n.span.file != 0);
+        let target = names.first()?.span;
+        let (uri, source) = &files[target.file];
+        if method == "textDocument/definition" {
+            return Some(json!({"uri":uri,"range":range(source,target)}));
+        }
+        if method != "textDocument/hover" {
+            return None;
+        }
+        let start = source[..target.start].rfind('\n').map_or(0, |i| i + 1);
+        let line = source[start..].lines().next().unwrap_or("");
+        let line = line.split_once('{').map_or(line, |(head, _)| head).trim();
+        Some(json!({"contents":{"kind":"plaintext","value":line},"range":range(text,token.span)}))
     }
 }
 
