@@ -437,15 +437,16 @@ impl Notebook {
                 "notebooks support up to 1024 function cells only",
             ));
         }
-        // Top-level type aliases and macros can alter a cell's value or
-        // result type without changing its text (including folded macros).
+        // Top-level constants, type aliases, effects, and macros can alter a
+        // cell's value or result type without changing its text (including
+        // folded macros and substituted constants).
         let definitions: Vec<_> = program
             .cst
             .children
             .iter()
             .filter_map(|item| {
                 if let Element::Node(node) = item
-                    && matches!(node.kind, "Macro" | "TypeAlias" | "Effect")
+                    && matches!(node.kind, "Macro" | "TypeAlias" | "Effect" | "Const")
                 {
                     Some(node.text(src))
                 } else {

@@ -288,13 +288,13 @@ impl Session {
         state
     }
 
-    fn poll(&mut self) -> Result<bool> {
+    fn poll(&mut self, unsaved: bool) -> Result<bool> {
         let text = read_source(&self.path)?;
         let known = self.external.as_ref().unwrap_or(&self.disk);
         if text == *known {
             return Ok(false);
         }
-        if self.source() == self.disk {
+        if !unsaved && self.source() == self.disk {
             self.disk = text.clone();
             self.external = None;
             self.set_source(text);
@@ -415,7 +415,7 @@ impl Session {
         }
         match (method, route) {
             ("GET", "/api/state") => Reply(200, self.state()),
-            ("GET", "/api/poll") => match self.poll() {
+            ("GET", "/api/poll") => match self.poll(body["unsaved"] == true) {
                 Ok(changed) => {
                     let mut state = if changed {
                         self.state()
@@ -822,6 +822,12 @@ impl Server {
                 Ok(v) => v,
                 Err(_) => return respond_json(&stream, fail(400, "invalid JSON")),
             }
+        } else if head
+            .query
+            .get("unsaved")
+            .is_some_and(|v| v == "1" || v == "true")
+        {
+            json!({"unsaved": true})
         } else {
             Value::Null
         };

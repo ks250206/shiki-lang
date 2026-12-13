@@ -232,6 +232,9 @@ export function startNotebook(root, {token, app}) {
   let state = null
   let shape = ''
   let busy = false
+  let editors = []
+  let localConflict = false
+  let keptDom = false
   const views = new Map()
   const api = async (method, path, body) => {
     busy = true
@@ -246,8 +249,29 @@ export function startNotebook(root, {token, app}) {
       return data
     } finally { busy = false }
   }
-  const act = async (method, path, body) => {
-    try { apply(await api(method, path, body)) } catch (e) { notice(e.message) }
+  const act = async (method, path, body, opts) => {
+    try { apply(await api(method, path, body), opts) } catch (e) { notice(e.message) }
+  }
+  const collectDrafts = () => editors
+    .filter(area => area.value !== area.dataset.orig)
+    .map(area => ({
+      index: Number(area.dataset.index),
+      kind: area.dataset.kind,
+      name: area.dataset.name || null,
+      orig: area.dataset.orig,
+      value: area.value,
+      focused: document.activeElement === area,
+      selection: [area.selectionStart, area.selectionEnd],
+    }))
+  const commitDrafts = async () => {
+    if (keptDom) {
+      keptDom = false
+      await act('POST', '/api/source', {source: editors.map(a => a.value).join('')}, {discardDrafts: true})
+      return
+    }
+    for (const area of [...editors]) {
+      if (area.value !== area.dataset.orig) await area.commit()
+    }
   }
   let banner = null
   const notice = message => {
@@ -262,16 +286,24 @@ export function startNotebook(root, {token, app}) {
   const title = nbEl(bar, 'h1', 'Shiki Notebook')
   const meta = nbEl(bar, 'span', '', 'nb-meta')
   if (!app) {
-    nbEl(bar, 'button', 'Run all').onclick = () => act('POST', '/api/run', {force: true})
-    nbEl(bar, 'button', 'Save').onclick = () => act('POST', '/api/save', {})
+    nbEl(bar, 'button', 'Run all').onclick = async () => { await commitDrafts(); await act('POST', '/api/run', {force: true}) }
+    nbEl(bar, 'button', 'Save').onclick = async () => { await commitDrafts(); await act('POST', '/api/save', {}) }
   }
   banner = nbEl(root, 'div', '', 'nb-banner')
   banner.hidden = true
   const conflict = nbEl(root, 'div', null, 'nb-banner')
   conflict.hidden = true
   nbEl(conflict, 'span', 'The file changed on disk while this page has unsaved edits. ')
-  nbEl(conflict, 'button', 'Reload from disk').onclick = () => act('POST', '/api/reload', {})
-  nbEl(conflict, 'button', 'Overwrite with my version').onclick = () => act('POST', '/api/save', {force: true})
+  nbEl(conflict, 'button', 'Reload from disk').onclick = () => {
+    localConflict = false
+    keptDom = false
+    act('POST', '/api/reload', {}, {discardDrafts: true})
+  }
+  nbEl(conflict, 'button', 'Overwrite with my version').onclick = async () => {
+    localConflict = false
+    await commitDrafts()
+    await act('POST', '/api/save', {force: true})
+  }
   const list = nbEl(root, 'div')
 
   const insertTemplate = kind => {
@@ -286,13 +318,20 @@ export function startNotebook(root, {token, app}) {
     nbEl(row, 'button', '+ Markdown').onclick = () => act('POST', '/api/edit', {op: 'insert', index, text: insertTemplate('markdown')})
   }
 
-  const editor = (box, index, text) => {
+  const editor = (box, index, seg, draft) => {
+    const text = seg.text
+    const value = draft ? draft.value : text
     const area = nbEl(box, 'textarea', null, 'nb-code')
-    area.value = text
+    area.value = value
     area.spellcheck = false
-    area.dataset.index = index
-    area.rows = Math.min(30, Math.max(2, text.split('\n').length))
-    const commit = () => area.value !== text ? act('POST', '/api/edit', {op: 'replace', index, text: area.value}) : Promise.resolve()
+    area.dataset.index = String(index)
+    area.dataset.orig = text
+    area.dataset.kind = seg.kind
+    if (seg.name) area.dataset.name = seg.name
+    area.rows = Math.min(30, Math.max(2, value.split('\n').length))
+    const commit = () => area.value !== area.dataset.orig
+      ? act('POST', '/api/edit', {op: 'replace', index, text: area.value})
+      : Promise.resolve()
     area.onchange = commit
     area.commit = commit
     area.onkeydown = e => {
@@ -301,10 +340,11 @@ export function startNotebook(root, {token, app}) {
         area.setRangeText('  ', area.selectionStart, area.selectionEnd, 'end')
       } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault()
-        if (area.value !== text) commit()
+        if (area.value !== area.dataset.orig) commit()
         else act('POST', '/api/run', {force: true})
       }
     }
+    editors.push(area)
     return area
   }
 
@@ -354,15 +394,18 @@ export function startNotebook(root, {token, app}) {
     }
   }
 
-  const build = () => {
-    const focus = document.activeElement?.dataset?.index
-    const selection = focus !== undefined ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null
+  const build = (restored = new Map(), focusedTarget = null) => {
+    const focus = focusedTarget ? String(focusedTarget.index) : document.activeElement?.dataset?.index
+    const selection = focusedTarget ? focusedTarget.selection
+      : (focus !== undefined ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null)
     list.replaceChildren()
     views.clear()
+    editors = []
     const segments = state.segments
     if (!app) adder(0)
     segments.forEach((s, index) => {
       if (app && s.kind === 'code') return
+      const draft = restored.get(index) || null
       const box = nbEl(list, 'section', null, 'nb-segment nb-' + s.kind)
       if (s.kind === 'markdown') {
         if (s.markdown) renderMarkdown(box, s.markdown)
@@ -370,13 +413,13 @@ export function startNotebook(root, {token, app}) {
           const head = nbEl(box, 'div', null, 'nb-head')
           nbEl(head, 'span', 'Markdown', 'nb-name')
           tools(head, index, segments.length)
-          editor(box, index, s.text)
+          editor(box, index, s, draft)
         }
       } else if (s.kind === 'code') {
         const head = nbEl(box, 'div', null, 'nb-head')
         nbEl(head, 'span', 'Shared declarations', 'nb-name')
         tools(head, index, segments.length)
-        editor(box, index, s.text)
+        editor(box, index, s, draft)
       } else {
         if (s.doc) renderMarkdown(box, s.doc)
         const view = {name: s.name, widgets: null, out: null, specs: null, output: null}
@@ -391,7 +434,7 @@ export function startNotebook(root, {token, app}) {
           view.approve = {box: approve, input}
           view.status = nbEl(head, 'span', '', 'nb-status')
           tools(head, index, segments.length)
-          editor(box, index, s.text)
+          editor(box, index, s, draft)
         }
         view.widgets = nbEl(box, 'div', null, 'nb-widgets')
         view.out = nbEl(box, 'div')
@@ -400,21 +443,52 @@ export function startNotebook(root, {token, app}) {
       if (!app) adder(index + 1)
     })
     if (focus !== undefined) {
-      const area = list.querySelector('textarea[data-index="' + CSS.escape(focus) + '"]')
-      if (area) { area.focus(); if (selection) area.setSelectionRange(...selection) }
+      const area = editors.find(e => e.dataset.index === focus)
+      if (area) { area.focus?.(); if (selection) area.setSelectionRange?.(...selection) }
     }
   }
 
-  const apply = next => {
+  const apply = (next, opts = {}) => {
+    const drafts = opts.discardDrafts ? [] : collectDrafts()
+    const nextShape = JSON.stringify(next.segments)
+    let restored = new Map()
+    let focusedTarget = null
+    let keepDom = false
+    if (nextShape !== shape && drafts.length > 0) {
+      const used = new Set()
+      for (const draft of drafts) {
+        let target = -1
+        if (draft.kind === 'cell' && draft.name) {
+          target = next.segments.findIndex((s, i) => !used.has(i) && s.kind === 'cell' && s.name === draft.name)
+        } else if (next.segments[draft.index]?.kind === draft.kind && !used.has(draft.index)) {
+          target = draft.index
+        }
+        if (target < 0) {
+          if (opts.fromPoll) {
+            keepDom = true
+            keptDom = true
+            localConflict = true
+          }
+          break
+        }
+        used.add(target)
+        const serverText = next.segments[target].text
+        if (serverText !== draft.value) {
+          restored.set(target, draft)
+          if (opts.fromPoll && serverText !== draft.orig) localConflict = true
+        }
+        if (draft.focused) focusedTarget = {index: target, selection: draft.selection}
+      }
+    }
     state = next
-    title.textContent = (next.file || 'Shiki Notebook') + (next.dirty ? ' •' : '')
+    const hasDrafts = keepDom ? drafts.length > 0 : restored.size > 0
+    title.textContent = (next.file || 'Shiki Notebook') + ((next.dirty || hasDrafts) ? ' •' : '')
     document.title = title.textContent + ' — Shiki Notebook'
     const c = next.cache || {}
     meta.textContent = (app ? 'app · ' : '') + 'cache ' + (c.hits || 0) + ' hits / ' + (c.misses || 0) + ' runs'
-    notice(next.error)
-    conflict.hidden = !next.conflict
-    const nextShape = JSON.stringify(next.segments)
-    if (nextShape !== shape) { shape = nextShape; build() }
+    notice(next.error || (localConflict && !next.conflict ? 'The file changed on disk while you had unsubmitted edits; your draft was kept in the editor.' : ''))
+    conflict.hidden = !(next.conflict || localConflict)
+    if (nextShape !== shape && !keepDom) { keptDom = false; shape = nextShape; build(restored, focusedTarget) }
     const byName = new Map(next.cells.map(cell => [cell.name, cell]))
     for (const [name, view] of views) fillCell(view, byName.get(name))
   }
@@ -422,7 +496,7 @@ export function startNotebook(root, {token, app}) {
   addEventListener('keydown', async e => {
     if (!app && e.key === 's' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault()
-      await document.activeElement?.commit?.()
+      await commitDrafts()
       await act('POST', '/api/save', {})
     }
   })
@@ -430,8 +504,9 @@ export function startNotebook(root, {token, app}) {
   setInterval(async () => {
     if (busy || !state) return
     try {
-      const next = await api('GET', '/api/poll')
-      if (next.changed) apply(next)
+      const suffix = !app && collectDrafts().length > 0 ? '?unsaved=1' : ''
+      const next = await api('GET', '/api/poll' + suffix)
+      if (next.changed) apply(next, {fromPoll: true})
     } catch (e) { notice(e.message) }
   }, 1000)
 }

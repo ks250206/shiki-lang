@@ -1033,3 +1033,170 @@ fn widgets_with_invalid_bounds_get_no_control() {
     );
     assert_eq!(cell(&moved, "d")["value"], "9223372036854775807");
 }
+
+#[test]
+fn top_level_const_changes_invalidate_cached_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = "const Limit: Int = 1\n\nfn answer() -> Int {\n  Limit\n}\n";
+    fs::write(dir.path().join("book.shiki"), book).unwrap();
+    let server = serve(dir.path(), "book.shiki", &[]);
+    let initial = server.get("/api/state").json();
+    assert_eq!(cell(&initial, "answer")["status"], "computed");
+    assert_eq!(cell(&initial, "answer")["value"], "1");
+
+    // Changing only the top-level const initializer must miss the cache and recompute `answer`.
+    let updated = server.ok(
+        "/api/edit",
+        json!({"op":"replace","index":0,"text":"const Limit: Int = 2\n\n"}),
+    );
+    assert_eq!(cell(&updated, "answer")["status"], "computed");
+    assert_eq!(cell(&updated, "answer")["value"], "2");
+}
+
+#[test]
+fn poll_with_unsaved_client_drafts_flags_conflict_without_reloading() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.shiki");
+    fs::write(&path, "fn a() -> Int { 1 }\n").unwrap();
+    let server = serve(dir.path(), "book.shiki", &[]);
+    let initial = server.get("/api/state").json();
+    assert_eq!(cell(&initial, "a")["value"], "1");
+
+    // External edit on disk while the browser holds an unsubmitted textarea draft.
+    fs::write(&path, "fn a() -> Int { 99 }\n").unwrap();
+    let polled = server.get("/api/poll?unsaved=1").json();
+    assert_eq!(polled["changed"], true);
+    assert_eq!(polled["conflict"], true);
+    assert_eq!(cell(&polled, "a")["value"], "1");
+    assert_eq!(polled["source"], "fn a() -> Int { 1 }\n");
+
+    // Reloading explicitly picks up the disk version and clears the conflict.
+    let reloaded = server.ok("/api/reload", json!({}));
+    assert_eq!(reloaded["conflict"], false);
+    assert_eq!(cell(&reloaded, "a")["value"], "99");
+}
+
+#[test]
+fn ui_preserves_unsubmitted_editor_drafts_across_external_poll() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not found; skipping the notebook UI draft check");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src/");
+    let script = format!(
+        "{}\n{}\n{}",
+        fs::read_to_string(format!("{root}plot.mjs")).unwrap(),
+        fs::read_to_string(format!("{root}notebook/ui.mjs")).unwrap(),
+        r##"
+class El {
+  constructor(tag) {
+    this.tag = tag; this.kids = []; this.style = {}; this.attrs = {};
+    this.dataset = {}; this.classList = { add() {} }; this.hidden = false;
+    this.selectionStart = 0; this.selectionEnd = 0;
+  }
+  append(...xs) { this.kids.push(...xs) }
+  replaceChildren() { this.kids = [] }
+  setAttribute(k, v) { this.attrs[k] = String(v) }
+  focus() { globalThis.document.activeElement = this }
+  setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b }
+  set textContent(t) { this.kids = [{text: String(t)}] }
+  get textContent() { return this.kids.map(k => k.text ?? k.textContent).join('') }
+  findAll(pred, out = []) {
+    if (pred(this)) out.push(this)
+    for (const k of this.kids) if (k instanceof El) k.findAll(pred, out)
+    return out
+  }
+}
+globalThis.document = {
+  title: '', activeElement: null,
+  createElement: t => new El(t),
+  createElementNS: (_, t) => new El(t),
+  createTextNode: t => ({text: String(t)}),
+}
+globalThis.history = { replaceState() {} }
+globalThis.location = { pathname: '/' }
+globalThis.addEventListener = () => {}
+let pollFn = null
+globalThis.setInterval = fn => { pollFn = fn; return 1 }
+
+const calls = []
+const baseState = {
+  file: 'book.shiki', dirty: false, conflict: false, error: null,
+  cache: {hits: 0, misses: 1}, approved: [],
+  segments: [
+    {kind: 'cell', name: 'a', text: 'fn a() -> Int { 1 }\n'},
+    {kind: 'cell', name: 'b', text: 'fn b() -> Int { 2 }\n'},
+  ],
+  cells: [
+    {name: 'a', status: 'computed', value: '1'},
+    {name: 'b', status: 'computed', value: '2'},
+  ],
+}
+let pollResponse = {changed: false}
+globalThis.fetch = async (path, opts) => {
+  calls.push({method: opts.method, path})
+  if (path === '/api/state') return {ok: true, json: async () => structuredClone(baseState)}
+  if (path.startsWith('/api/poll')) return {ok: true, json: async () => structuredClone(pollResponse)}
+  if (path === '/api/reload') {
+    const reloaded = structuredClone(baseState)
+    reloaded.segments[0].text = 'fn a() -> Int { 77 }\n'
+    return {ok: true, json: async () => reloaded}
+  }
+  return {ok: true, json: async () => structuredClone(baseState)}
+}
+
+const root = new El('div')
+startNotebook(root, {token: 'tok', app: false})
+await new Promise(r => setTimeout(r, 10))
+
+// User types into cell `a` without triggering `change`.
+let areas = root.findAll(e => e.tag === 'textarea')
+areas[0].focus()
+areas[0].value = 'fn a() -> Int { 42 }\n'
+areas[0].setSelectionRange(16, 18)
+
+// Simulate an in-flight poll that returns updated segments from disk (including cell `a` changed).
+pollResponse = structuredClone(baseState)
+pollResponse.changed = true
+pollResponse.segments[0].text = 'fn a() -> Int { 77 }\n'
+pollResponse.segments[1].text = 'fn b() -> Int { 88 }\n'
+await pollFn()
+
+areas = root.findAll(e => e.tag === 'textarea')
+const banners = root.findAll(e => e.className === 'nb-banner')
+const reloadBtn = root.findAll(e => e.tag === 'button' && e.textContent === 'Reload from disk')[0]
+const kept = {
+  pollPath: calls[calls.length - 1].path,
+  aValue: areas[0].value,
+  bValue: areas[1].value,
+  focusedIndex: document.activeElement?.dataset?.index,
+  selection: [areas[0].selectionStart, areas[0].selectionEnd],
+  conflictVisible: !banners[1].hidden,
+}
+
+// Explicit Reload from disk discards the draft.
+reloadBtn.onclick()
+await new Promise(r => setTimeout(r, 10))
+areas = root.findAll(e => e.tag === 'textarea')
+kept.afterReload = areas[0].value
+console.log(JSON.stringify(kept))
+"##
+    );
+    let file = dir.path().join("drafts.mjs");
+    fs::write(&file, script).unwrap();
+    let out = Command::new("node").arg(&file).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["pollPath"], "/api/poll?unsaved=1");
+    assert_eq!(report["aValue"], "fn a() -> Int { 42 }\n");
+    assert_eq!(report["bValue"], "fn b() -> Int { 88 }\n");
+    assert_eq!(report["focusedIndex"], "0");
+    assert_eq!(report["selection"], json!([16, 18]));
+    assert_eq!(report["conflictVisible"], true);
+    assert_eq!(report["afterReload"], "fn a() -> Int { 77 }\n");
+}
