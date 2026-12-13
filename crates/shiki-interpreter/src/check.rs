@@ -1380,6 +1380,69 @@ fn sized_item(item: Ty, mut dims: Vec<Ty>) -> Ty {
     }
 }
 
+/// A literal `format` template must parse, use every argument, and give
+/// each field a value it can render: the runtime would report SHK-R007.
+fn check_template(
+    template: &str,
+    args: &[Expr],
+    classes: &[Option<crate::basics::FormatClass>],
+) -> Fallible<()> {
+    use crate::basics::{Piece, parse_template, uses_all};
+    let Some(pieces) = parse_template(template) else {
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            args[0].span,
+            "invalid format template; a field is {}, {0} or {:spec}, and braces are written {{ and }}",
+        ));
+    };
+    let fields = pieces
+        .iter()
+        .filter(|p| matches!(p, Piece::Field(..)))
+        .count();
+    if !uses_all(&pieces, classes.len()) {
+        let highest = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Field(i, _) => Some(*i + 1),
+                Piece::Text(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let message = if highest > classes.len() {
+            format!(
+                "format template needs {highest} argument(s), found {}",
+                classes.len()
+            )
+        } else {
+            format!(
+                "format template has {fields} field(s) but not every one of the {} argument(s) is used",
+                classes.len()
+            )
+        };
+        return Err(Diagnostic::new("SHK-T002", args[0].span, message));
+    }
+    for piece in &pieces {
+        if let Piece::Field(i, spec) = piece
+            && let Some(class) = classes[*i]
+            && !spec.accepts(class)
+        {
+            let wanted = match spec.kind {
+                crate::basics::FormatKind::Fixed | crate::basics::FormatKind::Exponent(_) => {
+                    "a floating-point value"
+                }
+                crate::basics::FormatKind::Display if !spec.alternate => "a number",
+                _ => "an integer",
+            };
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                args[*i + 1].span,
+                format!("this format field expects {wanted}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
     // A user type gains an arithmetic operator through its trait (ADR 0104).
     let hint = match t {
@@ -3247,9 +3310,16 @@ impl Checker<'_> {
                 arity(name, 1, 0)?;
             }
             let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
+            let mut classes = vec![];
             for arg in &args[1..] {
                 let ty = self.expr(arg)?;
                 let ty = self.inf.resolve(&ty);
+                classes.push(match ty {
+                    Ty::Int | Ty::Fixed(_) => Some(crate::basics::FormatClass::Integer),
+                    Ty::F64 | Ty::Narrow(_) => Some(crate::basics::FormatClass::Float),
+                    Ty::Never => None,
+                    _ => Some(crate::basics::FormatClass::Other),
+                });
                 if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
                     // A user type or parameter that implements Display formats
                     // as its string (ADR 0104); built-in arguments keep the
@@ -3268,6 +3338,9 @@ impl Checker<'_> {
                     self.display_argument(arg, &ty, true);
                 }
                 diverges |= ty == Ty::Never;
+            }
+            if let ExprKind::Lit(Literal::String(template)) = &args[0].kind {
+                check_template(template, args, &classes)?;
             }
             return Ok(if diverges { Ty::Never } else { Ty::String });
         }

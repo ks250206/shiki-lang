@@ -67,37 +67,62 @@ function scientificText(x, precision, symbol) {
   const digits = String(rounded).padStart(precision + 1, "0");
   return (bits >> 63n ? "-" : "") + digits[0] + (precision ? "." + digits.slice(1) : "") + symbol + e;
 }
+// `[[fill]align][+][#][0][width][.precision][type]`, as basics::FormatSpec.
 function formatField(value, spec) {
-  const parts = /^([0-9]*)(?:\.([0-9]+))?([eEf])?$/u.exec(spec);
+  const parts = /^(?:(.)?([<>^]))?(\+)?(#)?(0)?([0-9]*)(?:\.([0-9]+))?([eEfxXbo])?$/su.exec(spec);
   if (!parts) return null;
-  const [, width, precision, mode] = parts;
+  let [, fill = " ", align, plus, alternate, zero, width, precision, mode] = parts;
+  if (align === undefined && fill !== " ") return null;
+  if (Number(width) > textLimit || (precision !== undefined && Number(precision) > 18)) return null;
+  const radix = { x: 16, X: 16, b: 2, o: 8 }[mode];
+  if (radix && precision !== undefined) return null;
   const n = Number(precision ?? 6);
-  let s;
-  if (precision !== undefined || mode) {
-    if (!Number.isFinite(value) || n > 18) return null;
-    s = mode === "e" || mode === "E" ? scientificText(value, n, mode) : fixed(value, BigInt(n));
-  } else s = display(value);
-  const pad = Math.max(0, Number(width) - Array.from(s).length);
-  return pad + textSize(s) > textLimit ? null : " ".repeat(pad) + s;
+  const integer = typeof value === "bigint", float = typeof value === "number";
+  let negative = false, s;
+  const split = text => text.startsWith("-") ? (negative = true, text.slice(1)) : text;
+  if (precision !== undefined || mode === "f" || mode === "e" || mode === "E") {
+    if (!float || !Number.isFinite(value) || alternate) return null;
+    s = split(mode === "e" || mode === "E" ? scientificText(value, n, mode) : fixed(value, BigInt(n)));
+  } else if (radix) {
+    if (!integer) return null;
+    s = split(value.toString(radix));
+    if (mode === "X") s = s.toUpperCase();
+    if (alternate) s = { 16: "0x", 2: "0b", 8: "0o" }[radix] + s;
+  } else {
+    if (alternate || ((plus || zero) && !integer && !float)) return null;
+    s = integer || float ? split(display(value)) : display(value);
+  }
+  const sign = negative ? "-" : plus && s !== "NaN" ? "+" : "";
+  const pad = Math.max(0, Number(width) - Array.from(sign + s).length);
+  if (pad * textSize(fill) + textSize(sign + s) > textLimit) return null;
+  if (zero) {
+    const at = alternate ? 2 : 0;
+    return sign + s.slice(0, at) + "0".repeat(pad) + s.slice(at);
+  }
+  const before = align === "<" ? 0 : align === "^" ? Math.floor(pad / 2) : pad;
+  return fill.repeat(before) + sign + s + fill.repeat(pad - before);
 }
 function formatValues([template, ...args], span) {
   const invalid = () => fail(span, "SHK-R007", "invalid format, argument count or output length");
-  let result = "", index = 0, offset = 0;
-  for (const match of template.matchAll(/\{\{|\}\}|\{(?::([^{}]*))?\}|[{}]|[^{}]+/gu)) {
+  let result = "", next = 0, offset = 0;
+  const used = args.map(() => false);
+  for (const match of template.matchAll(/\{\{|\}\}|\{([0-9]*)(?::([^{}]*))?\}|[{}]|[^{}]+/gu)) {
     const token = match[0];
     if (token === "{" || token === "}") invalid();
     let part = token;
     if (token === "{{" || token === "}}") part = token[0];
     else if (token.startsWith("{")) {
+      const index = match[1] === "" ? next++ : Number(match[1]);
       if (index >= args.length) invalid();
-      part = formatField(args[index++], match[1] ?? "");
+      used[index] = true;
+      part = formatField(args[index], match[2] ?? "");
       if (part === null) invalid();
     }
     offset += textSize(part);
     if (offset > textLimit) invalid();
     result += part;
   }
-  if (index !== args.length) invalid();
+  if (used.includes(false)) invalid();
   return result;
 }
 

@@ -289,6 +289,11 @@ fn main() effects { Console } {
   println((-0.0).to_fixed(3))
   println(1 << 63)
   println(U8.MAX.wrapping_add(1u8))
+  println(format("[{:05}] [{:+}] [{:x}] [{:#X}] [{:b}] [{:#o}] [{:#010b}]", -42, 3, -255, 255u8, 5, 8, 5))
+  println(format("[{:<5}] [{:>8}] [{:^7}] [{:*^6}] [{:式<3}] {1}", "ab", "cd", "ef", 1, 'x'))
+  println(format("[{:>08.2f}] [{:<+9.1e}] [{:+}] [{:.1}]", -3.14159, 1234.5, 0.0 / 0.0, 2.5f32))
+  let spec = "+08.3"
+  println((1.5.format(spec), 255.format("+x"), 1.5.format("x"), 1.format(".2")))
 }
 "#,
     )
