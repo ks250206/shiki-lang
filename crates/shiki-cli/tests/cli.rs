@@ -631,3 +631,43 @@ fn a_closed_stdout_pipe_ends_every_command_quietly() {
         assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
     }
 }
+
+#[test]
+fn plain_directories_check_and_test_every_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tests = dir.path().join("tests");
+    fs::create_dir_all(tests.join("account")).unwrap();
+    fs::write(
+        tests.join("basic.shiki"),
+        "@test fn one() { assert 1 == 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        tests.join("account/deposit.shiki"),
+        "fn main() effects { Console } { println(1) }\n@test fn adds() { assert 1 + 1 == 2 }\n@test fn fails() { assert 1 == 2 }\n",
+    )
+    .unwrap();
+    let path = tests.to_str().unwrap();
+    let out = shiki(&["test", path]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.ends_with("2 test(s) passed, 1 failed: account.deposit.fails\n"),
+        "{stderr}"
+    );
+    let out = shiki(&["test", "--filter", "account.deposit.adds", path]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).ends_with("1 test(s) passed; 2 skipped\n"));
+    let out = shiki(&["check", path]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    fs::write(tests.join("broken.shiki"), "fn f() -> Int { true }\n").unwrap();
+    let out = shiki(&["check", path]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("broken.shiki:1:"));
+    let out = shiki(&["run", path]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{path}: error[SHK-I004]: directory has no shiki.toml; pass a file\n")
+    );
+}

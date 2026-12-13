@@ -49,6 +49,9 @@ struct Package {
 struct Project {
     entry: PathBuf,
     packages: Vec<Package>,
+    /// The generated entry of a directory without shiki.toml, which imports
+    /// every module in it.
+    source: Option<String>,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -63,7 +66,52 @@ impl Project {
                 #[cfg(not(target_family = "wasm"))]
                 registry: false,
             }],
+            source: None,
         }
+    }
+
+    /// A directory without shiki.toml: `check`, `prove` and `test` cover
+    /// every `.shiki` file below it, each imported as a module named by its
+    /// path from the directory (`tests/account/deposit.shiki` is
+    /// `account.deposit`).
+    #[cfg(not(target_family = "wasm"))]
+    fn directory(dir: &Path, cmd: &str) -> Result<Self, package::Error> {
+        let error = |file: &Path, message: &str| package::Error {
+            file: file.to_owned(),
+            message: message.to_owned(),
+        };
+        if !matches!(cmd, "check" | "test" | "prove") {
+            return Err(error(dir, "directory has no shiki.toml; pass a file"));
+        }
+        let mut source = String::new();
+        for (i, file) in shiki_files(dir).iter().enumerate() {
+            let relative = file.strip_prefix(dir).unwrap_or(file).with_extension("");
+            let module = relative
+                .components()
+                .map(|c| c.as_os_str().to_str().unwrap_or("-"))
+                .collect::<Vec<_>>()
+                .join(".");
+            if shiki_syntax::parse(&format!("import {module}"))
+                .ok()
+                .is_none_or(|p| p.imports.len() != 1 || p.imports[0].path != module)
+            {
+                return Err(error(
+                    file,
+                    "the file name is not a module name; rename it or pass the file",
+                ));
+            }
+            source.push_str(&format!("import {module} as module{i}\n"));
+        }
+        if source.is_empty() {
+            return Err(error(
+                dir,
+                "directory has no shiki.toml and no .shiki files",
+            ));
+        }
+        let mut project = Self::file(&dir.join("(directory)").display().to_string());
+        project.packages[0].src = dir.to_owned();
+        project.source = Some(source);
+        Ok(project)
     }
     /// The files that `shiki test --watch` polls after a run, each with the
     /// text the run read from it. A source of a locked dependency comes from
@@ -79,6 +127,10 @@ impl Project {
             .iter()
             .filter_map(|(path, text)| {
                 let path = PathBuf::from(path);
+                // The generated entry of a directory has no file.
+                if self.source.is_some() && path == self.entry {
+                    return None;
+                }
                 if self
                     .packages
                     .iter()
@@ -785,7 +837,7 @@ fn main() -> ExitCode {
         [file] if !file.starts_with('-') && !Path::new(file).is_dir() => Project::file(file),
         #[cfg(not(target_family = "wasm"))]
         [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
-            match package::resolve(rest.first().map(Path::new), &opts, cmd) {
+            match open_project(rest.first().copied(), &opts, cmd) {
                 Ok(project) => project,
                 Err(e) => return package_error(e, json),
             }
@@ -802,7 +854,7 @@ fn main() -> ExitCode {
             let project = if single {
                 Project::file(rest[0])
             } else {
-                match package::resolve(rest.first().map(Path::new), &opts, cmd) {
+                match open_project(rest.first().copied(), &opts, cmd) {
                     Ok(project) => project,
                     Err(e) => {
                         let _ = package_error(e, json);
@@ -832,7 +884,7 @@ fn main() -> ExitCode {
                 let (path, source) = &sources[d.span.file];
                 let _ = report(path, source, d, json);
             }
-            project.watched(&sources, !single)
+            project.watched(&sources, !single && project.source.is_none())
         });
     }
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
@@ -1207,9 +1259,56 @@ fn collect_diagnostics(
 }
 
 fn load(project: &Project, sources: &mut Vec<(String, String)>) -> Fallible<shiki_syntax::Program> {
-    let source = fs::read_to_string(&project.entry)
-        .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+    let source = match &project.source {
+        Some(source) => source.clone(),
+        None => fs::read_to_string(&project.entry)
+            .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?,
+    };
     load_source(project, sources, source)
+}
+
+/// The `.shiki` files below `dir` in path order, without hidden
+/// directories and snapshot directories.
+#[cfg(not(target_family = "wasm"))]
+fn shiki_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && !name.starts_with('.') && name != "__snapshots__" {
+                pending.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "shiki") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The project for a command's optional file or directory argument.
+#[cfg(not(target_family = "wasm"))]
+fn open_project(
+    path: Option<&str>,
+    options: &package::Options,
+    cmd: &str,
+) -> Result<Project, package::Error> {
+    if let Some(dir) = path.map(Path::new)
+        && dir.is_dir()
+        && !dir.join("shiki.toml").is_file()
+    {
+        return Project::directory(dir, cmd);
+    }
+    package::resolve(path.map(Path::new), options, cmd)
 }
 
 fn load_source(

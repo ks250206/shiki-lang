@@ -1143,5 +1143,6 @@ fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
     Ok(Project {
         entry,
         packages: graph.packages,
+        source: None,
     })
 }
