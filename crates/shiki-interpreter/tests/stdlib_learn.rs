@@ -544,3 +544,42 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn review_fixes_subnormal_scale_huge_query_and_infinite_distance() {
+    verify(
+        r#"
+import std.learn as learn
+
+fn main() {
+  // Subnormal training data must not overflow 1.0 / scale into NaN.
+  let sub = [[0.0, 0.0], [1.0e-315, 0.0], [1.0e-315, 1.0e-315], [0.0, 1.0e-315]]
+  let km_sub = learn.kmeans(sub, learn.kmeans_options(2, 7)).unwrap()
+  assert km_sub.inertia.is_finite()
+  assert km_sub.predict([0.0, 0.0]).is_ok()
+  let p_sub = learn.pca(sub, 1).unwrap()
+  let z = p_sub.transform([1.0e-315, 0.0]).unwrap()
+  assert z[0].is_finite()
+  let rec = p_sub.inverse_transform(z).unwrap()
+  assert rec[0].is_finite() && rec[1].is_finite()
+
+  // Huge test query against small training centroids must not overflow dist2.
+  let small = [[0.0, 0.0], [0.1, 0.0], [10.0, 0.0], [10.1, 0.0]]
+  let km = learn.kmeans(small, learn.kmeans_options(2, 1)).unwrap()
+  let c0 = km.predict([0.0, 0.0]).unwrap()
+  let c1 = km.predict([10.0, 0.0]).unwrap()
+  assert c0 != c1
+  assert km.predict([1.0e10, 0.0]).unwrap() == c1
+  assert km.predict([-1.0e10, 0.0]).unwrap() == c0
+  assert km_sub.predict([1.0e200, 0.0]).is_ok()
+
+  // Huge L2 distance in k-NN fails closed cleanly (Err) rather than producing NaN.
+  let far = learn.knn_classifier([[-1.0e308]], [1], 2, 1, learn.InverseDistance).unwrap()
+  assert far.probabilities([1.0e308]).is_err()
+  let large = learn.knn_classifier([[0.0], [1.0e300]], [0, 1], 2, 2, learn.InverseDistance).unwrap()
+  let probs = large.probabilities([0.5e300]).unwrap()
+  assert probs[0].is_finite() && probs[1].is_finite()
+}
+"#,
+    );
+}

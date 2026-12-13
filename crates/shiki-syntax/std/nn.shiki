@@ -424,7 +424,7 @@ pub fn select_regression(data: RegressionDataset, indices: Array[Int]) -> Result
   let n = x.shape[0]
   let d = x.values.len() / n
   let c = data.outputs
-  if indices.is_empty() || indices.len() > x.limit / d || data.targets.len() != n * c {
+  if indices.is_empty() || c <= 0 || indices.len() > x.limit / d || indices.len() > x.limit / c || data.targets.len() != n * c {
     return Err("invalid sample selection")
   }
   for i in indices {

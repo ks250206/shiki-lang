@@ -153,8 +153,7 @@ fn pow2_scale(m: F64) -> F64 {
 }
 
 fn scaled(xs: Array[F64], s: F64) -> Array[F64] {
-  let inv = 1.0 / s
-  xs.iter().map(fn(v: F64) { v * inv }).collect()
+  xs.iter().map(fn(v: F64) { v / s }).collect()
 }
 
 // Squared distance between row i of x (width d) and row j of c.
@@ -514,7 +513,16 @@ impl KMeans {
   pub fn predict(self: Self, row: Array[F64]) -> Result[Int, String] {
     let d = self.centroids[0].len()
     check_row(row, d)?
-    Ok(nearest(scaled(row, self.scale), 0, self.centers, self.centroids.len(), d).0)
+    let row_scale = pow2_scale(max_abs(row))
+    if row_scale <= self.scale {
+      Ok(nearest(scaled(row, self.scale), 0, self.centers, self.centroids.len(), d).0)
+    } else {
+      let mut flat: Array[F64] = []
+      for c in self.centroids {
+        for v in c { flat = flat.push(v / row_scale) }
+      }
+      Ok(nearest(scaled(row, row_scale), 0, flat, self.centroids.len(), d).0)
+    }
   }
 
   pub fn predict_rows(self: Self, rows: Array[Array[F64]]) -> Result[Array[Int], String] {
@@ -696,11 +704,10 @@ impl Pca {
   pub fn transform(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
     let d = self.mean.len()
     check_row(row, d)?
-    let inv = 1.0 / self.scale
     let mut out: Array[F64] = []
     for comp in self.components {
       let mut acc = 0.0
-      for f in 0..<d { acc += (row[f] * inv - self.center[f]) * comp[f] }
+      for f in 0..<d { acc += (row[f] / self.scale - self.center[f]) * comp[f] }
       let z = acc * self.scale
       if !z.is_finite() {
         return Err("PCA projection overflowed")
@@ -720,11 +727,10 @@ impl Pca {
   pub fn inverse_transform(self: Self, coords: Array[F64]) -> Result[Array[F64], String] {
     check_row(coords, self.components.len())?
     let d = self.mean.len()
-    let inv = 1.0 / self.scale
     let mut out: Array[F64] = []
     for f in 0..<d {
       let mut acc = self.center[f]
-      for c in 0..<coords.len() { acc += coords[c] * inv * self.components[c][f] }
+      for c in 0..<coords.len() { acc += (coords[c] / self.scale) * self.components[c][f] }
       let v = acc * self.scale
       if !v.is_finite() {
         return Err("PCA reconstruction overflowed")
@@ -1503,6 +1509,8 @@ fn vote_weights(m: Knn, found: Array[Neighbor]) -> Array[F64] {
       let nearest = found[0].distance
       if nearest == 0.0 {
         found.iter().map(fn(n: Neighbor) { if n.distance == 0.0 { 1.0 } else { 0.0 } }).collect()
+      } else if !nearest.is_finite() {
+        found.iter().map(fn(n: Neighbor) { 1.0 }).collect()
       } else {
         found.iter().map(fn(n: Neighbor) { nearest / n.distance }).collect()
       }
