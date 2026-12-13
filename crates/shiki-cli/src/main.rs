@@ -173,7 +173,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki new <directory> [--lib]
        shiki init [directory] [--lib]
        shiki add <alias> --path <directory>
-       shiki add <alias> --version <requirement>
+       shiki add <alias> --version <requirement> [--registry DIR]
        shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH]
        shiki remove <alias>
        shiki publish [directory] --registry DIR
@@ -640,13 +640,13 @@ fn main() -> ExitCode {
                 Some(package::scaffold(Path::new(dir), true, args.len() == 3))
             }
             ["add", alias, "--path", dir] if !dir.starts_with('-') => {
-                Some(package::edit(alias, Some(Path::new(dir)), None))
+                Some(package::edit(alias, Some(Path::new(dir)), None, &opts))
             }
-            ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req))),
+            ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req), &opts)),
             ["add", alias, rest @ ..] if !alias.starts_with('-') => {
                 parse_add_git(rest).map(|spec| package::add_git(alias, &spec, &opts))
             }
-            ["remove", alias] => Some(package::edit(alias, None, None)),
+            ["remove", alias] => Some(package::edit(alias, None, None, &opts)),
             ["mirror", base, name, version, key] => {
                 Some(package::mirror(base, name, version, key, &opts))
             }
@@ -848,6 +848,9 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
 fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
     if json {
         eprintln!("{}", diagnostic_json(path, &d));
+    } else if source.is_empty() && d.span == Span::default() {
+        // A manifest, lock, policy or directory: no source position.
+        eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
         let (line, column) = line_column(source, d.span.start);
         eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);

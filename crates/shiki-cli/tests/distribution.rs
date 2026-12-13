@@ -33,7 +33,17 @@ fn fixture() -> tempfile::TempDir {
     run(dir, &["new", "app"]);
     run(dir, &["new", "numbers", "--lib"]);
     run(dir, &["publish", "numbers", "--registry", "store"]);
-    run(&dir.join("app"), &["add", "numbers", "--version", "^0.1"]);
+    run(
+        &dir.join("app"),
+        &[
+            "add",
+            "numbers",
+            "--version",
+            "^0.1",
+            "--registry",
+            "../store",
+        ],
+    );
     fs::write(
         dir.join("app/src/main.shiki"),
         "import numbers\nfn main() effects { Console } { println(numbers.double(21)) }",
@@ -130,7 +140,14 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
     run(dir, &["new", "wrapper", "--lib"]);
     run(
         &dir.join("wrapper"),
-        &["add", "numbers", "--version", "0.1"],
+        &[
+            "add",
+            "numbers",
+            "--version",
+            "0.1",
+            "--registry",
+            "../store",
+        ],
     );
     fs::write(
         dir.join("wrapper/src/lib.shiki"),
@@ -138,7 +155,17 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
     )
     .unwrap();
     run(dir, &["publish", "wrapper", "--registry", "store"]);
-    run(app, &["add", "wrapper", "--version", "=0.1.0"]);
+    run(
+        app,
+        &[
+            "add",
+            "wrapper",
+            "--version",
+            "=0.1.0",
+            "--registry",
+            "../store",
+        ],
+    );
     run(app, &["add", "other", "--path", "../wrapper"]);
     fs::write(app.join("src/main.shiki"),"import wrapper\nimport other\nfn main() effects { Console } { println(wrapper.f()+other.f()) }").unwrap();
     run(app, LOCK);
@@ -158,9 +185,17 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
     run(app, LOCK);
     fs::write(app.join("src/main.shiki"), "fn main() {}").unwrap();
     run(app, &["run", "--offline"]);
+    // `remove` refreshes the existing lock, keeping the registry pins.
+    let pinned = fs::read_to_string(app.join("shiki.lock")).unwrap();
     run(app, &["remove", "other"]);
-    invoke(app, &["run", "--locked"], false);
+    run(app, &["run", "--locked"]);
+    let relocked = fs::read_to_string(app.join("shiki.lock")).unwrap();
+    assert_ne!(relocked, pinned);
     run(app, LOCK);
+    assert_eq!(
+        fs::read_to_string(app.join("shiki.lock")).unwrap(),
+        relocked
+    );
 }
 #[test]
 fn refuses_unsafe_registry_inputs() {

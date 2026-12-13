@@ -415,9 +415,22 @@ pub fn add_git(alias: &str, spec: &AddGit, options: &Options) -> Result<()> {
     Ok(())
 }
 
-pub fn edit(alias: &str, add: Option<&Path>, version: Option<&str>) -> Result<()> {
+pub fn edit(
+    alias: &str,
+    add: Option<&Path>,
+    version: Option<&str>,
+    options: &Options,
+) -> Result<()> {
     let root = locate()?;
     let file = root.join(MANIFEST);
+    // A version requirement is only resolvable against a registry, so name
+    // the missing registry now instead of at the next `shiki lock`.
+    if version.is_some() && options.registry.is_none() {
+        return Err(error(
+            &file,
+            "no registry configured; pass --registry DIR or set SHIKI_REGISTRY",
+        ));
+    }
     let mut doc = read_manifest(&root)?;
     if !valid_alias(alias) {
         return Err(error(&file, "invalid import alias"));
@@ -449,7 +462,20 @@ pub fn edit(alias: &str, add: Option<&Path>, version: Option<&str>) -> Result<()
     }
     // Validate first, then atomically replace the manifest without reformatting unrelated entries.
     graph::validate_edit(&root, &doc)?;
+    if let Some(req) = version {
+        graph::check_registry(&root, alias, req, options)?;
+    }
+    // An existing lock follows the manifest, so the next plain command does
+    // not fail with a stale lock.
+    let relock = graph::Relock::prepare(&root, Some(&doc), options)?;
     write_manifest_atomic(&root, &file, &doc.to_string())?;
+    match relock {
+        Some(relock) => relock.write(&root)?,
+        None if root.join("shiki.lock").is_file() => {
+            eprintln!("note: run shiki lock --registry DIR to update shiki.lock");
+        }
+        None => {}
+    }
 
     if let Some((dir, shown)) = added_local
         && let Ok(dep_doc) = read_manifest(&dir)

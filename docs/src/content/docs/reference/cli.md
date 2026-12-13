@@ -49,10 +49,10 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki test --coverage-lcov FILE` / `--junit FILE` | [行カバレッジを LCOV、結果を JUnit XML に書き出す](../../guide/contracts/#カバレッジと-ci-向けの出力) |
 | `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/) |
 | `shiki init` | 現在のディレクトリを初期化 |
-| `shiki add numbers --path ../numbers` | ローカル依存を登録 |
-| `shiki add numbers --version '^0.1'` | バージョン条件を登録 |
+| `shiki add numbers --path ../numbers` | ローカル依存を登録（`shiki.lock` があれば更新） |
+| `shiki add numbers --version '^0.1' --registry DIR` | レジストリで版を確かめて条件を登録 |
 | `shiki add math --git github.com/owner/repo --tag v1.2.0` | Git リポジトリ依存を登録（`--rev`, `--branch`, `--version`, `--subdir` に対応） |
-| `shiki remove numbers` | 依存の登録を削除 |
+| `shiki remove numbers` | 依存の登録を削除（`shiki.lock` があれば更新） |
 | `shiki publish numbers --registry store` | [ディレクトリにライブラリを公開](../../guide/distribution/) |
 | `shiki mirror URL NAME VERSION ED25519_HEX --registry DIR` | [配布元の署名を検査して取り込む](../../guide/distribution/) |
 | `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |

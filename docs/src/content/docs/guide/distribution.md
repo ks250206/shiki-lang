@@ -30,11 +30,11 @@ pub fn double(n: Int) -> Int { n * 2 }
 
 ```sh
 cd demo
-shiki add numbers --version '^0.1'
+shiki add numbers --version '^0.1' --registry ../store
 shiki lock --registry ../store
 ```
 
-`add` は `shiki.toml` に `numbers = "^0.1"` を書き込みます。`lock` が条件を満たす最新の通常版を選びます。ここでは `0.1.0` 以上、`0.2.0` 未満が対象です。特定の版だけを許すなら `=0.1.0` を使います。公開名にハイフンが入るときは `numbers = { package = "my-numbers", version = "^0.1" }` のように別名を指定できます。
+`add` はレジストリに条件を満たす版があることを確かめてから、`shiki.toml` に `numbers = "^0.1"` を書き込みます。版の条件はレジストリなしには解決できないため、`--registry DIR` も環境変数 `SHIKI_REGISTRY` もないときは `no registry configured` で失敗します。`lock` が条件を満たす最新の通常版を選びます。ここでは `0.1.0` 以上、`0.2.0` 未満が対象です。特定の版だけを許すなら `=0.1.0` を使います。公開名にハイフンが入るときは `numbers = { package = "my-numbers", version = "^0.1" }` のように別名を指定できます。
 
 ```shiki title="demo/src/main.shiki"
 import numbers
@@ -76,7 +76,9 @@ shiki run --offline
 
 ## 変更が検出されたとき
 
-`SHK-I004` が出たら、マニフェストや [パス依存](../../next/packages/) の変更を確認します。アプリ自身のソースは自由に編集できます。ロックの作成後に `add` や `remove` を実行した場合はもう一度 `shiki lock` を実行してください。
+`SHK-I004` が出たら、マニフェストや [パス依存](../../next/packages/) の変更を確認します。アプリ自身のソースは自由に編集できます。ロックがあるときの `add` と `remove` は、ほかの依存の固定を保ったまま `shiki.lock` も更新します。未固定のレジストリ依存の解決にレジストリが必要なのに指定がない場合は、`shiki lock --registry DIR` を促す注記を表示します。
+
+[パス依存](../../next/packages/) のソースを編集してロックが古くなった場合、`--locked` も `--offline` もない `check`・`run`・`test` などはロックを更新して続行し、`note: refreshed …/shiki.lock for changed path dependencies` を表示します。レジストリ依存や Git 依存、アプリ自身の `shiki.toml` の変更は自動では更新しません。`--locked` を付けると、パス依存の変更でもこれまでどおり失敗します。
 
 ハッシュが一致しない場合は作業を止め、信頼できるロックと配布元を確認します。壊れたキャッシュだけを退避して `--locked --registry ../store` で取り直せます。ハッシュの一致だけでは作者の身元やコードの安全性は確認できません。
 
