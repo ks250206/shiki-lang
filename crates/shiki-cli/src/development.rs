@@ -174,6 +174,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B004" => {
             "The noted construct keeps native code on the full runtime. Scalars, flat arrays, tuples, ranges and simple formats stay on the direct path."
         }
+        "SHK-B005" => {
+            "The noted update copies a collection or struct because another binding, closure, loop iteration or caller still uses the old value. Values are never changed through an alias; drop the other use to update in place."
+        }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",
@@ -182,7 +185,8 @@ fn explain(code: &str) -> Option<&'static str> {
     })
 }
 
-// Synthetic newtype functions point at the type name, not a source body.
+// Synthetic newtype functions point at the type name, not a source body,
+// and generated layout code (ADR 0108) has no source text at all.
 fn source_functions(p: &Program) -> impl Iterator<Item = (Option<Span>, &shiki_syntax::Function)> {
     p.functions
         .iter()
@@ -192,7 +196,11 @@ fn source_functions(p: &Program) -> impl Iterator<Item = (Option<Span>, &shiki_s
                 .iter()
                 .flat_map(|i| i.methods.iter().map(|f| (Some(i.target.span), f))),
         )
-        .filter(|(_, f)| f.name.span.file == 0 && f.body.span.start >= f.name.span.end)
+        .filter(|(_, f)| {
+            f.name.span.file == 0
+                && !f.name.span.is_synthetic()
+                && f.body.span.start >= f.name.span.end
+        })
 }
 
 fn lint(
@@ -507,6 +515,10 @@ fn debug(sources: &[(String, String)], checked: &Checked<'_>, o: &Options) -> Fa
                 return false;
             }
             *count += 1;
+            // Generated layout code (ADR 0108) has no line to stop at.
+            if span.is_synthetic() {
+                return true;
+            }
             let (file, starts) = &index[span.file];
             let line = starts.partition_point(|offset| *offset <= span.start);
             let stop = span.file == 0 && Some(line) == breakpoint && *last != line;

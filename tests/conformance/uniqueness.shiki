@@ -1,0 +1,103 @@
+// Uniqueness inference (ADR 0105): updates reuse storage only when no other
+// binding can observe the old value. Every line must match on all targets.
+struct Point { x: Int, y: Int }
+struct Inventory { items: Array[String], counts: Map[String, Int], tags: Set[String] }
+
+fn appended(xs: Array[Int], x: Int) -> Array[Int] {
+  xs.push(x)
+}
+
+fn stock(inventory: Inventory, item: String) -> Inventory {
+  let mut next = inventory
+  next.items = next.items.push(item)
+  next.counts = next.counts.insert(item, next.counts.get(item).unwrap_or(0) + 1)
+  next.tags = next.tags.insert(item)
+  next
+}
+
+fn shifted(p: Point, dx: Int) -> Point {
+  Point { x: p.x + dx, ..p }
+}
+
+fn total(xs: Array[Int]) -> Int {
+  let mut sum = 0
+  for x in xs {
+    sum += x
+  }
+  sum
+}
+
+fn main() effects { Console } {
+  let base = [1, 2, 3]
+  let alias = base
+  let grown = appended(base, 4)
+  println((alias, grown))
+
+  let xs = [10, 20]
+  let ys = xs.push(30)
+  let zs = xs.push(40)
+  println((xs, ys, zs))
+  let ws = zs.push(zs.len())
+  println(ws)
+
+  let snapshot = fn() { ys }
+  let mut acc = ys
+  acc = acc.push(99)
+  println((snapshot(), acc))
+
+  let mut inventory = Inventory { items: [], counts: Map.new(), tags: Set.new() }
+  let before = inventory
+  for item in ["apple", "pear", "apple"] {
+    inventory = stock(inventory, item)
+  }
+  println(before)
+  println(inventory)
+
+  let mut grid = [[1], [2]]
+  let rows = grid
+  for i in 0..<2 {
+    grid[i] = grid[i].push(i * 10)
+  }
+  grid[0] = grid[0].concat([7, 8])
+  println((rows, grid))
+
+  let seed = [0]
+  let mut outs = []
+  for i in 0..<3 {
+    outs = outs.push(seed.push(i))
+  }
+  println((seed, outs))
+
+  let p = Point { x: 1, y: 2 }
+  let q = shifted(p, 5)
+  println((p, q))
+  let maybe = Some([1, 2])
+  let out = match maybe {
+    Some(v) => v.push(3),
+    None => [],
+  }
+  println((maybe, out))
+  let moved = match Some([4]) {
+    Some(v) => v.push(5),
+    None => [],
+  }
+  println(moved)
+
+  let mut queue: Deque[Int] = Deque.new()
+  queue = queue.push_back(1)
+  let kept = queue
+  queue = queue.push_front(0)
+  println((kept, queue))
+
+  let mut n = 0
+  let mut trail = [0]
+  while n < 3 {
+    let step = trail.push(n)
+    if n == 1 {
+      println(step)
+    }
+    trail = step
+    n += 1
+  }
+  println((trail, total(grown)))
+}

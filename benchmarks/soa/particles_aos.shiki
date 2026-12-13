@@ -1,0 +1,45 @@
+// Particle update, array of structs (ADR 0109): each step rebuilds every
+// particle from its fields. particles_soa.shiki performs the same IEEE
+// operations column by column and prints the same bits.
+struct Particle { x: F64, y: F64, vx: F64, vy: F64, mass: F64 }
+
+fn initial(n: Int) -> Array[Particle] {
+  let mut ps: Array[Particle] = []
+  for i in 0..<n {
+    let t = i.to_f64()
+    ps = ps.push(Particle {
+      x: t * 0.001,
+      y: 1.0 + (t * 0.37).sin(),
+      vx: (t * 0.11).cos(),
+      vy: (t * 0.07).sin() * 2.0,
+      mass: 1.0 + t * 0.0001,
+    })
+  }
+  ps
+}
+
+fn main() effects { Console } {
+  let n = 4096
+  let steps = 250
+  let dt = 0.001
+  let drag = 1.0 - dt * 0.1
+  let gravity = -9.81 * dt
+  let mut ps = initial(n)
+  for _ in 0..<steps {
+    for i in 0..<n {
+      let p = ps[i]
+      let vx = p.vx * drag
+      let vy = p.vy * drag + gravity
+      ps[i] = Particle { x: p.x + dt * vx, y: p.y + dt * vy, vx: vx, vy: vy, mass: p.mass }
+    }
+  }
+  let mut sx = 0.0
+  let mut sy = 0.0
+  let mut m = 0.0
+  for i in 0..<n {
+    sx = sx + ps[i].x
+    sy = sy + ps[i].y
+    m = m + ps[i].mass
+  }
+  println(format("x {:.12e} y {:.12e} mass {:.12e}", sx, sy, m))
+}

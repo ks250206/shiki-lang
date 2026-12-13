@@ -295,6 +295,11 @@ impl<'a> Vm<'a> {
                     lookup(env, name).enum_map_set_in_place(k, v, value.span)?;
                     Ok(true)
                 }
+                (Value::Soa(..), "push", 1) => {
+                    let row = self.suspend(&args[0], env).await?;
+                    lookup(env, name).soa_push_in_place(row, value.span)?;
+                    Ok(true)
+                }
                 (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
                     let item = self.suspend(&args[0], env).await?;
                     let mut q = std::mem::replace(lookup(env, name), UNIT);
@@ -369,16 +374,28 @@ impl<'a> Vm<'a> {
                     let args = self.arguments(args, env).await?;
                     self.apply(&fun, args, span)?
                 }
+                // A variable receiver is read after arguments that cannot
+                // assign, as in `Vm::eval`: unobservable, and its last use
+                // then moves the value (ADR 0105).
+                Method(base, n, args) if crate::uniqueness::late_receiver(base, args) => {
+                    let args = self.arguments(args, env).await?;
+                    let receiver = self.suspend(base, env).await?;
+                    self.method(receiver, n, args, span)?
+                }
                 Method(base, n, args) => {
                     let receiver = self.suspend(base, env).await?;
                     let args = self.arguments(args, env).await?;
                     self.method(receiver, n, args, span)?
                 }
                 Array(items) => Value::array(self.arguments(items, env).await?, span)?,
+                Index(base, i) if crate::uniqueness::late_base(base, i) => {
+                    let idx = self.suspend(i, env).await?;
+                    self.suspend(base, env).await?.into_index(&idx, i.span)?
+                }
                 Index(base, i) => {
                     let a = self.suspend(base, env).await?;
                     let idx = self.suspend(i, env).await?;
-                    a.index(&idx, i.span)?
+                    a.into_index(&idx, i.span)?
                 }
                 Struct(n, fields) | Validated(n, fields) => {
                     if let Some(slots) = self.globals.enum_map_slots.get(&n.span) {
@@ -403,7 +420,7 @@ impl<'a> Vm<'a> {
                     }
                     self.suspend(base, env).await?.update_record(values, span)?
                 }
-                Field(base, n) => self.suspend(base, env).await?.field(&n.text),
+                Field(base, n) => self.suspend(base, env).await?.into_field(&n.text),
                 Unary(op, v) if op == "await" => {
                     let task = self.prepare(v, env).await?;
                     task.await?

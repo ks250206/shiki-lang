@@ -1,0 +1,11 @@
+// SHK-T012
+// A bitfield literal would skip the range check of its fields.
+@bitfield(U8, msb0)
+struct Version {
+  @bits(4) major: U8,
+  @bits(4) minor: U8,
+}
+
+fn make() -> Version {
+  Version { major: 16, minor: 0 }
+}

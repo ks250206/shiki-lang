@@ -10,13 +10,14 @@
     ["Expressions", "supported", "Blocks, if let, while let, for, loop with break values, assignment, return, pipes, recursion and Option/Result combinators"],
     ["Data", "supported", "Structs with field assignment and update syntax, positional enums, guarded and nested match, Option, Result, ?"],
     ["Runtime", "supported", "Immutable sharing, checked arithmetic, declared effects and scoped cyclic graphs"],
+    ["Value updates", "supported", "Inferred last-use moves update uniquely owned arrays, maps, sets, queues and structs in place on every target; build --explain reports each copy and its reason"],
     ["Typestate", "supported", "Nominal types and branch-aware moves through affine generic structs, enums and built-in sum types"],
     ["Contracts", "supported", "Runtime assertions, requires, ensures, loop invariants, decreases, refinements and checked generic records"],
     ["Allocation-free functions", "supported", "@no_alloc functions, methods and trait methods, checked transitively through inferred callees, bounds and trait objects with located reasons on every command"],
     ["Verification", "supported", "Z3 verifies contracts, mutual recursion, bounds, algebraic data, structural induction and lemmas over recursive enums, code that builds, updates and permutes arrays, strings, maps, sets, fixed-width and bitwise integers and records with invariants, with conservative interval reasoning for IEEE 754 quotients"],
     ["Tooling", "supported", "CLI, typed arguments and completions, streaming stdin, exit codes, JSON diagnostics, fmt, REPL, LSP and VS Code"],
     ["Generics", "supported", "Inferred and explicit arguments on direct calls, pure function types and immutable closures"],
-    ["Array", "supported", "Packed Int/F64 arrays and copy-on-write updates, search, deduplication, windows, chunks, stable key or comparator sorting, elementwise operators with scalar broadcast and fixed-size Vector[T, N] and Matrix[T, M, N]"],
+    ["Array", "supported", "Packed Int/F64 arrays, struct-of-arrays Soa[T] columns and copy-on-write updates, search, deduplication, windows, chunks, stable key or comparator sorting, elementwise operators with scalar broadcast and fixed-size Vector[T, N] and Matrix[T, M, N]"],
     ["Iterator", "supported", "Lazy zip, chain, flat_map, rev and step_by, short-circuit search, numeric reductions, extrema by key, fold and try_fold"],
     ["Modules", "supported", "Local dotted imports and aliases, pub declarations, fields and methods"],
     ["Traits", "supported", "Struct and enum methods, generic impls and multiple trait bounds per parameter"],
@@ -76,6 +77,7 @@
     ["Database drivers", "supported", "Policy-named statements on SQLite and PostgreSQL (v3 protocol, TLS, SCRAM-SHA-256, pooling) through one Db API, typed parameters and rows, transactions and an in-memory Db.handle mock"],
     ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],
     ["Accelerated inference", "supported", "WebGPU F32 multi-head attention and single-head inference with F32 or packed INT8 weights"],
-    ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"]
+    ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"],
+    ["Bitfields and packets", "supported", "Checked @bitfield layouts in LSB0 or MSB0 order, @packet byte headers and U16Be-style endian integers on every backend, with exact bit packing in shiki prove"]
   ]
 }

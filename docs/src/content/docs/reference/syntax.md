@@ -50,6 +50,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](../../next/functions/) |
 | `id[Int](3)` | 関数の型引数を明示する |
 | `Batch.try_from[Int]([1, 2])` | [総称型の不変条件を確かめる](../../guide/checked-records/) |
+| `@bitfield(U16Be, msb0) struct F { @bits(4) x: U8, ... }` | [ビットの配置を宣言する](../../guide/bitfields/) |
+| `@packet struct H { len: U16Be, ... }`、`H.from_bytes(bytes)` | [固定長のバイト列と変換する](../../guide/bitfields/#パケットを読み書きする) |
 | `fn(x: Int) { x * 2 }` | クロージャを作る |
 | `xs.iter().find(p)` | [条件を満たす最初の値を探す](../../next/iterator-search/) |
 | `xs.iter().try_fold(0, f)` | [最初のエラーで集約を止める](../../next/iterator-search/) |

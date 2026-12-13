@@ -39,7 +39,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build lib.shiki --target browser` | ブラウザ向けライブラリを生成 |
 | `shiki build lib.shiki --bindings python` / `--bindings rust` | 検査済み関数と CPU テンソルのライブラリを生成 |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
-| `shiki build file.shiki --target native --explain` | [ネイティブコードが速い経路に入ったかを表示](../../guide/build/) |
+| `shiki build file.shiki --target native --explain` | [ネイティブコードが速い経路に入ったか、更新がコピーになる箇所を表示](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |
 | `shiki test --filter TEXT` / `--failed` | [名前に `TEXT` を含むテスト、前回失敗したテストだけを実行](../../guide/contracts/#テストを選んで実行する) |
@@ -124,6 +124,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 `SHK-B003` は互換性の基準が読み取れない場合や、仕様上の差分が検出された場合に返ります。
 
 `SHK-B004` は `--explain` の注記で、ネイティブコードが完全な実行時の経路になった原因の位置を示します。エラーではありません。
+
+`SHK-B005` も `--explain` の注記で、配列・Map・Set・キュー・構造体の更新が上書きでなくコピーになる箇所と、その理由を示します。JSON では `copy` フィールドに `variable`、`update`、`reason`、`related` が入ります。
 
 ## JSON と終了コード
 

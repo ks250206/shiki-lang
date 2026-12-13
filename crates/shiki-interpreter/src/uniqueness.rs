@@ -1,0 +1,1470 @@
+//! Uniqueness inference (ADR 0105): which reads of a local are its last use.
+//!
+//! Every compound value is reference counted and written with copy-on-write,
+//! so an update happens in place exactly when nothing else refers to the
+//! value. A read that is the last use of its binding on every path *moves*
+//! the value out of the binding instead of adding a reference. The consumer
+//! (a method receiver, an argument, a struct update base, another binding)
+//! then holds the only reference unless the value is genuinely shared.
+//!
+//! The analysis decides only when a binding gives up its reference. The
+//! reference count still decides every write, so a shared value is never
+//! updated in place whatever this module concludes, and value semantics
+//! cannot change. A wrong "last use" would read a moved-out binding, so the
+//! analysis is conservative: loops keep every outer binding they mention
+//! live, `defer` bodies and postconditions pin what they read, contracts and
+//! captured bindings never move, and the REPL keeps all of its bindings.
+//! The checker then keeps only the moves of plain data
+//! (`Globals::plain_data`): releasing a closure, iterator, task or host
+//! resource at its last use instead of at scope exit would be observable.
+//!
+//! Evaluation order matters. A method whose receiver is a plain variable and
+//! whose arguments cannot assign a local reads the receiver *after* the
+//! arguments (see [`late_receiver`]); every evaluator and backend does so
+//! whenever that receiver moves. An index with a plain variable base reads
+//! the base after the index in the same way. `x = x.push(v)` and `s = s + t`
+//! update the target where it is stored after evaluating the rest of the
+//! right-hand side, so no read in it moves.
+use crate::eval::cannot_assign;
+use shiki_syntax::*;
+use std::collections::{HashMap, HashSet};
+
+/// A local binding, identified by the span of its declaring name.
+type Binding = Span;
+
+/// Why a binding is still live after a point: its next read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    Use(Span),
+    /// Read by a later iteration of the enclosing loop, first at this span.
+    Iteration(Span),
+}
+
+type Live = HashMap<Binding, Next>;
+
+/// Why a read of a local keeps its reference instead of moving it.
+#[derive(Clone, Copy, Debug)]
+enum Why {
+    Live(Next),
+    /// Read later by the `defer` body or postcondition at this span.
+    Pinned(Span, bool),
+    /// A captured binding read inside the closure at this span.
+    Captured(Span),
+    Contract,
+    Ambiguous,
+}
+
+/// Collection methods that return an updated receiver. They update a
+/// uniquely owned receiver in place and copy a shared one once.
+pub(crate) const CONSUMING: &[&str] = &[
+    "push",
+    "concat",
+    "extend",
+    "insert",
+    "remove",
+    "push_front",
+    "push_back",
+];
+
+/// `base.m(args)` with a plain variable receiver and arguments that cannot
+/// assign a local: the receiver is read after the arguments when it moves.
+/// Reading a variable has no effect, so the order is unobservable; it lets
+/// `m = m.insert(k, m.get(k)...)` move `m` into the update.
+pub(crate) fn late_receiver(base: &Expr, args: &[Expr]) -> bool {
+    matches!(base.kind, ExprKind::Var(_)) && args.iter().all(cannot_assign)
+}
+
+/// `base[i]` with a plain variable base and an index that cannot assign:
+/// the index is evaluated first (the interpreter's borrowing fast path).
+pub(crate) fn late_base(base: &Expr, index: &Expr) -> bool {
+    matches!(base.kind, ExprKind::Var(_)) && cannot_assign(index)
+}
+
+/// The spans of `Var` names whose read moves the value (ADR 0105).
+pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> HashSet<Span> {
+    let mut out = HashSet::new();
+    for f in runtime_functions(program) {
+        // The REPL keeps every binding for later submissions.
+        if f.name.text == "@session" {
+            continue;
+        }
+        let mut pass = Liveness::new(definitions, f, false);
+        pass.function(f);
+        if !pass.poisoned {
+            out.extend(pass.moves.into_iter().filter(|s| !s.is_synthetic()));
+        }
+    }
+    out
+}
+
+fn runtime_functions(program: &Program) -> impl Iterator<Item = &Function> {
+    program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .filter(|f| !f.ghost && !f.extern_c && !f.name.span.is_synthetic())
+}
+
+/// Every name read or written in `e`, including closure bodies, contracts
+/// and assignment targets.
+fn each_name(e: &Expr, f: &mut impl FnMut(&Name)) {
+    e.any(&mut |x| {
+        match &x.kind {
+            ExprKind::Var(n) => f(n),
+            ExprKind::Call(n, _) => f(&n.name),
+            ExprKind::Block(stmts, _) => {
+                for s in stmts {
+                    if let Statement::Assign(n, ..) = s {
+                        f(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    });
+}
+
+/// Every name a pattern binds, in every alternative of an or-pattern.
+fn pattern_names<'p>(p: &'p Pattern, out: &mut Vec<&'p Name>) {
+    match &p.kind {
+        PatKind::Bind(n) if n.text != "_" => out.push(n),
+        PatKind::Variant(_, items) => items.iter().for_each(|q| pattern_names(q, out)),
+        PatKind::Or(alts) => alts.iter().for_each(|q| pattern_names(q, out)),
+        _ => {}
+    }
+}
+
+fn decls(p: &Pattern) -> Vec<Binding> {
+    let mut names = vec![];
+    pattern_names(p, &mut names);
+    names.iter().map(|n| n.span).collect()
+}
+
+/// Every binding declared in `e`, including closure parameters.
+fn each_decl(e: &Expr, f: &mut impl FnMut(&Name)) {
+    let bind = |p: &Pattern, f: &mut dyn FnMut(&Name)| {
+        let mut names = vec![];
+        pattern_names(p, &mut names);
+        names.into_iter().for_each(f);
+    };
+    e.any(&mut |x| {
+        match &x.kind {
+            ExprKind::Block(stmts, _) => {
+                for s in stmts {
+                    match s {
+                        Statement::Let { name, .. } if name.text != "_" => f(name),
+                        Statement::Bind(p, ..) => bind(p, f),
+                        _ => {}
+                    }
+                }
+            }
+            ExprKind::For(p, ..) => bind(p, f),
+            ExprKind::Match(_, arms) => arms.iter().for_each(|a| bind(&a.pattern, f)),
+            ExprKind::Closure(c) => c.params.iter().for_each(|(n, _)| f(n)),
+            _ => {}
+        }
+        false
+    });
+}
+
+fn contains(outer: Span, inner: Span) -> bool {
+    outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn union(mut a: Live, b: Live) -> Live {
+    for (k, v) in b {
+        a.entry(k).or_insert(v);
+    }
+    a
+}
+
+struct Loop {
+    label: Option<String>,
+    after: Live,
+    back: Live,
+}
+
+/// Where a consuming update or a place assignment reads its operand.
+#[derive(Clone)]
+struct Site {
+    /// The update expression or assignment target.
+    span: Span,
+    /// The operand's read (a `Var` span) or the assignment target.
+    read: Span,
+    binding: Binding,
+    variable: String,
+    update: String,
+    /// A place assignment never moves its target.
+    place: bool,
+    /// Bindings live after the update, with their next read.
+    after: Live,
+}
+
+/// Backward liveness over one function and its closures.
+struct Liveness<'a> {
+    definitions: &'a HashMap<Span, Span>,
+    locals: HashSet<Binding>,
+    pinned: HashMap<Binding, (Span, bool)>,
+    moves: HashSet<Span>,
+    why: HashMap<Span, Why>,
+    loops: Vec<Loop>,
+    closures: Vec<Span>,
+    contract: usize,
+    poisoned: bool,
+    record: bool,
+    sites: Vec<Site>,
+    /// The right-hand side of `x = x.push(v)`, which updates `x` where it
+    /// is stored.
+    in_place: Option<Span>,
+}
+
+impl<'a> Liveness<'a> {
+    fn new(definitions: &'a HashMap<Span, Span>, f: &Function, record: bool) -> Self {
+        let mut locals: HashSet<Binding> = f.params.iter().map(|(n, _)| n.span).collect();
+        let mut pinned = HashMap::new();
+        for e in f
+            .requires
+            .iter()
+            .chain(&f.ensures)
+            .chain(&f.decreases)
+            .chain([&f.body])
+        {
+            each_decl(e, &mut |n| {
+                locals.insert(n.span);
+            });
+        }
+        // Postconditions read the parameters after the body returns.
+        for e in &f.ensures {
+            each_name(e, &mut |n| {
+                if let Some(&d) = definitions.get(&n.span) {
+                    pinned.entry(d).or_insert((e.span, false));
+                }
+            });
+        }
+        // A `defer` body runs when its scope ends, on every exit path.
+        f.body.any(&mut |x| {
+            if let ExprKind::Unary(op, body) = &x.kind
+                && op == "defer"
+            {
+                each_name(body, &mut |n| {
+                    if let Some(&d) = definitions.get(&n.span) {
+                        pinned.entry(d).or_insert((x.span, true));
+                    }
+                });
+            }
+            false
+        });
+        Self {
+            definitions,
+            locals,
+            pinned,
+            moves: HashSet::new(),
+            why: HashMap::new(),
+            loops: vec![],
+            closures: vec![],
+            contract: 0,
+            poisoned: false,
+            record,
+            sites: vec![],
+            in_place: None,
+        }
+    }
+
+    fn local(&self, n: &Name) -> Option<Binding> {
+        self.definitions
+            .get(&n.span)
+            .copied()
+            .filter(|d| self.locals.contains(d))
+    }
+
+    fn function(&mut self, f: &Function) {
+        let live = self.expr(&f.body, Live::new());
+        let live = f.decreases.iter().fold(live, |l, m| self.contract(m, l));
+        f.requires
+            .iter()
+            .rev()
+            .fold(live, |l, r| self.contract(r, l));
+    }
+
+    fn contract(&mut self, e: &Expr, live: Live) -> Live {
+        self.contract += 1;
+        let live = self.expr(e, live);
+        self.contract -= 1;
+        live
+    }
+
+    /// The closure, if any, that captures this binding at the current point.
+    fn captured(&self, b: Binding) -> Option<Span> {
+        self.closures.last().copied().filter(|c| !contains(*c, b))
+    }
+
+    fn read(&mut self, n: &Name, live: &mut Live) {
+        let Some(b) = self.local(n) else { return };
+        let why = if self.why.contains_key(&n.span) || self.moves.contains(&n.span) {
+            // Two nodes share a span: neither may move.
+            self.moves.remove(&n.span);
+            Some(Why::Ambiguous)
+        } else if self.contract > 0 {
+            Some(Why::Contract)
+        } else if let Some(&(at, defer)) = self.pinned.get(&b) {
+            Some(Why::Pinned(at, defer))
+        } else if let Some(c) = self.captured(b) {
+            Some(Why::Captured(c))
+        } else {
+            live.get(&b).map(|next| Why::Live(*next))
+        };
+        match why {
+            Some(why) => {
+                self.why.insert(n.span, why);
+            }
+            None => {
+                self.moves.insert(n.span);
+            }
+        }
+        live.insert(b, Next::Use(n.span));
+    }
+
+    /// Bindings declared outside `scope` that `parts` mention: a loop keeps
+    /// them all live across its back edge (a sound over-approximation of the
+    /// fixpoint, computed in one pass).
+    fn outer_uses<'e>(&self, scope: Span, parts: impl IntoIterator<Item = &'e Expr>) -> Live {
+        let mut live = Live::new();
+        for e in parts {
+            each_name(e, &mut |n| {
+                if let Some(b) = self.local(n)
+                    && !contains(scope, b)
+                {
+                    match live.get(&b) {
+                        Some(Next::Iteration(s)) if s.start <= n.span.start => {}
+                        _ => {
+                            live.insert(b, Next::Iteration(n.span));
+                        }
+                    }
+                }
+            });
+        }
+        live
+    }
+
+    fn target(&mut self, label: &Option<Name>) -> Option<&Loop> {
+        let found = match label {
+            Some(l) => self
+                .loops
+                .iter()
+                .rposition(|lp| lp.label.as_deref() == Some(l.text.as_str())),
+            None => self.loops.len().checked_sub(1),
+        };
+        if found.is_none() {
+            self.poisoned = true;
+        }
+        found.map(|i| &self.loops[i])
+    }
+
+    fn site(&mut self, span: Span, read: &Name, update: String, place: bool, after: &Live) {
+        if !self.record || self.contract > 0 {
+            return;
+        }
+        if let Some(binding) = self.local(read) {
+            self.sites.push(Site {
+                span,
+                read: read.span,
+                binding,
+                variable: read.text.clone(),
+                update,
+                place,
+                after: after.clone(),
+            });
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, live: Live) -> Live {
+        stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.eval(e, live))
+    }
+
+    fn eval(&mut self, e: &Expr, mut live: Live) -> Live {
+        use ExprKind::*;
+        match &e.kind {
+            Lit(_) | Quantifier(..) => live,
+            Var(n) => {
+                self.read(n, &mut live);
+                live
+            }
+            Construct(_, v, _) | Field(v, _) | Try(v) => self.expr(v, live),
+            // Registering a cleanup reads nothing; its body is pinned.
+            Unary(op, _) if op == "defer" => live,
+            Unary(_, v) => self.expr(v, live),
+            // A lemma call is never evaluated (ADR 0089). Treating it as a
+            // call only keeps more bindings live; a move it marks never runs
+            // and leaves the binding in place.
+            Call(n, args) => {
+                for a in args.iter().rev() {
+                    live = self.expr(a, live);
+                }
+                if let Some(b) = self.local(n) {
+                    live.insert(b, Next::Use(n.span));
+                }
+                live
+            }
+            Apply(f, args) => {
+                for a in args.iter().rev() {
+                    live = self.expr(a, live);
+                }
+                self.expr(f, live)
+            }
+            Array(items) => {
+                for a in items.iter().rev() {
+                    live = self.expr(a, live);
+                }
+                live
+            }
+            Index(base, i) if late_base(base, i) => {
+                live = self.expr(base, live);
+                self.expr(i, live)
+            }
+            Index(base, i) => {
+                live = self.expr(i, live);
+                self.expr(base, live)
+            }
+            Method(base, name, args) => {
+                if let Var(v) = &base.kind
+                    && CONSUMING.contains(&name.text.as_str())
+                {
+                    let update = format!("{}.{}(..)", v.text, name.text);
+                    self.site(e.span, v, update, self.in_place == Some(e.span), &live);
+                }
+                if late_receiver(base, args) {
+                    live = self.expr(base, live);
+                    for a in args.iter().rev() {
+                        live = self.expr(a, live);
+                    }
+                    live
+                } else {
+                    for a in args.iter().rev() {
+                        live = self.expr(a, live);
+                    }
+                    self.expr(base, live)
+                }
+            }
+            Struct(_, fields) | Validated(_, fields) => {
+                for (_, v) in fields.iter().rev() {
+                    live = self.expr(v, live);
+                }
+                live
+            }
+            Update(name, fields, base) => {
+                if let Var(v) = &base.kind {
+                    let update = format!(
+                        "{} {{ ..{} }}",
+                        crate::types::display_name(&name.text),
+                        v.text
+                    );
+                    self.site(e.span, v, update, false, &live);
+                }
+                live = self.expr(base, live);
+                for (_, v) in fields.iter().rev() {
+                    live = self.expr(v, live);
+                }
+                live
+            }
+            Binary(op, l, r) if op == "&&" || op == "||" => {
+                let right = self.expr(r, live.clone());
+                self.expr(l, union(right, live))
+            }
+            Binary(_, l, r) => {
+                live = self.expr(r, live);
+                self.expr(l, live)
+            }
+            Block(stmts, tail) => {
+                if let Some(t) = tail {
+                    live = self.expr(t, live);
+                }
+                for s in stmts.iter().rev() {
+                    live = self.statement(s, live);
+                }
+                live
+            }
+            If(c, yes, no) => {
+                let a = self.expr(yes, live.clone());
+                let b = match no {
+                    Some(no) => self.expr(no, live),
+                    None => live,
+                };
+                self.expr(c, union(a, b))
+            }
+            While(c, spec, body) => {
+                let after = live;
+                let mut parts = vec![&**c, &**body];
+                parts.extend(&spec.invariants);
+                parts.extend(&spec.decreases);
+                let back = union(after.clone(), self.outer_uses(e.span, parts));
+                self.loops.push(Loop {
+                    label: spec.label.as_ref().map(|l| l.text.clone()),
+                    after: after.clone(),
+                    back: back.clone(),
+                });
+                let mut body_in = self.expr(body, back);
+                if let Some(m) = &spec.decreases {
+                    body_in = self.contract(m, body_in);
+                }
+                self.loops.pop();
+                let mut head = self.expr(c, union(body_in, after));
+                for clause in &spec.invariants {
+                    head = self.contract(clause, head);
+                }
+                head
+            }
+            For(p, items, spec, body) => {
+                let after = live;
+                let mut parts = vec![&**body];
+                parts.extend(&spec.invariants);
+                parts.extend(&spec.decreases);
+                let back = union(after.clone(), self.outer_uses(e.span, parts));
+                self.loops.push(Loop {
+                    label: spec.label.as_ref().map(|l| l.text.clone()),
+                    after: after.clone(),
+                    back: back.clone(),
+                });
+                let mut body_in = self.expr(body, back);
+                for clause in spec.invariants.iter().chain(&spec.decreases) {
+                    body_in = self.contract(clause, body_in);
+                }
+                self.loops.pop();
+                for b in decls(p) {
+                    body_in.remove(&b);
+                }
+                self.expr(items, union(body_in, after))
+            }
+            Match(v, arms) => {
+                let mut next = Live::new();
+                for arm in arms.iter().rev() {
+                    let body = self.expr(&arm.body, live.clone());
+                    let mut arm_in = match &arm.guard {
+                        Some(g) => self.expr(g, union(body, next.clone())),
+                        None => body,
+                    };
+                    for b in decls(&arm.pattern) {
+                        arm_in.remove(&b);
+                    }
+                    next = union(arm_in, next);
+                }
+                self.expr(v, next)
+            }
+            Return(x) => match x {
+                Some(x) => self.expr(x, Live::new()),
+                None => Live::new(),
+            },
+            Break(label, v) => {
+                let after = self
+                    .target(label)
+                    .map(|l| l.after.clone())
+                    .unwrap_or_default();
+                match v {
+                    Some(v) => self.expr(v, after),
+                    None => after,
+                }
+            }
+            Continue(label) => self
+                .target(label)
+                .map(|l| l.back.clone())
+                .unwrap_or_default(),
+            Closure(c) => {
+                let loops = std::mem::take(&mut self.loops);
+                self.closures.push(e.span);
+                self.expr(&c.body, Live::new());
+                self.closures.pop();
+                self.loops = loops;
+                // Creating the closure copies every captured binding.
+                let mut captured = vec![];
+                each_name(&c.body, &mut |n| {
+                    if let Some(b) = self.local(n)
+                        && !contains(e.span, b)
+                    {
+                        captured.push(b);
+                    }
+                });
+                for b in captured {
+                    live.insert(b, Next::Use(e.span));
+                }
+                live
+            }
+        }
+    }
+
+    fn statement(&mut self, s: &Statement, mut live: Live) -> Live {
+        match s {
+            Statement::Let { name, value, .. } => {
+                live.remove(&name.span);
+                self.expr(value, live)
+            }
+            Statement::Bind(p, _, value) => {
+                for b in decls(p) {
+                    live.remove(&b);
+                }
+                self.expr(value, live)
+            }
+            Statement::Assign(n, path, op, rhs) if path.is_empty() && op == "=" => {
+                let b = self.local(n);
+                if let Some(b) = b {
+                    live.remove(&b);
+                }
+                // `x = x.push(v)` and `s = s + t` evaluate the arguments,
+                // then update the target where it is stored
+                // (`Vm::mutate_in_place`), so no read in them moves.
+                if crate::eval::self_mutate(n, rhs).is_some() {
+                    if let Some(b) = b {
+                        live.insert(b, Next::Use(n.span));
+                    }
+                    self.in_place = Some(rhs.span);
+                }
+                self.expr(rhs, live)
+            }
+            // A compound or place assignment reads and writes the target
+            // after its right-hand side, and checks it after each index.
+            Statement::Assign(n, path, op, rhs) => {
+                let b = self.local(n);
+                if !path.is_empty() {
+                    let mut place = n.text.clone();
+                    for step in path {
+                        match step {
+                            Place::Field(f) => {
+                                place.push('.');
+                                place.push_str(&f.text);
+                            }
+                            Place::Index(_) => place.push_str("[_]"),
+                        }
+                    }
+                    self.site(n.span, n, format!("{place} {op} .."), true, &live);
+                }
+                if let Some(b) = b {
+                    live.insert(b, Next::Use(n.span));
+                }
+                live = self.expr(rhs, live);
+                for step in path.iter().rev() {
+                    if let Place::Index(i) = step {
+                        if let Some(b) = b {
+                            live.insert(b, Next::Use(n.span));
+                        }
+                        live = self.expr(i, live);
+                    }
+                }
+                if let Some(b) = b {
+                    live.insert(b, Next::Use(n.span));
+                }
+                live
+            }
+            Statement::Assert(e) => self.contract(e, live),
+            Statement::Discard(e) => self.expr(e, live),
+        }
+    }
+}
+
+/// Why an update copies its operand instead of writing it in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyReason {
+    /// The operand is read again at this span.
+    UsedLater(Span),
+    /// A later iteration of the loop reads the operand, first at this span.
+    NextIteration(Span),
+    /// The `defer` block at this span reads the operand when its scope ends.
+    Deferred(Span),
+    /// The postcondition at this span reads the parameter.
+    Postcondition(Span),
+    /// The operand is captured by the closure at this span; every call of
+    /// the closure shares the captured value.
+    Captured(Span),
+    /// The `for` loop at this span iterates over the operand's old value.
+    Iterated(Span),
+    /// The operand, declared at this span, holds closures, iterators, tasks
+    /// or host resources, so it is released only at the end of its scope.
+    Resource(Span),
+    /// The operand shares its value with another binding, made to share at
+    /// `at` and read again at `next`.
+    Shared { with: String, at: Span, next: Span },
+    /// The operand still holds a parameter's value, and the call (or task)
+    /// at `call` passes `arg`, which the caller keeps for the reason given.
+    Argument {
+        call: Span,
+        arg: String,
+        task: bool,
+        because: Box<CopyReason>,
+    },
+}
+
+/// One update that copies its operand, for `shiki build --explain`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyNote {
+    /// The update: a collection method call, a struct update or the
+    /// target of a field or element assignment.
+    pub span: Span,
+    pub variable: String,
+    /// How the update is written, such as `xs.push(..)` or `p.items[_] = ..`.
+    pub update: String,
+    pub reason: CopyReason,
+}
+
+impl CopyReason {
+    /// A stable machine-readable name of the reason.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::UsedLater(_) => "used-later",
+            Self::NextIteration(_) => "next-iteration",
+            Self::Deferred(_) => "defer",
+            Self::Postcondition(_) => "postcondition",
+            Self::Captured(_) => "captured",
+            Self::Iterated(_) => "iterated",
+            Self::Resource(_) => "resource",
+            Self::Shared { .. } => "shared",
+            Self::Argument { task: false, .. } => "argument",
+            Self::Argument { task: true, .. } => "task-argument",
+        }
+    }
+
+    /// The source position the reason points at.
+    pub fn related(&self) -> Span {
+        match self {
+            Self::UsedLater(s)
+            | Self::NextIteration(s)
+            | Self::Deferred(s)
+            | Self::Postcondition(s)
+            | Self::Captured(s)
+            | Self::Iterated(s)
+            | Self::Resource(s) => *s,
+            Self::Shared { next, .. } => *next,
+            Self::Argument { call, .. } => *call,
+        }
+    }
+
+    /// Why `variable` keeps another reference, given each span's line.
+    pub fn describe(&self, variable: &str, line: &dyn Fn(Span) -> usize) -> String {
+        match self {
+            Self::UsedLater(s) => format!("'{variable}' is used again at line {}", line(*s)),
+            Self::NextIteration(s) => format!(
+                "the next iteration of the loop uses '{variable}' again (line {})",
+                line(*s)
+            ),
+            Self::Deferred(s) => {
+                format!("the defer block at line {} reads '{variable}'", line(*s))
+            }
+            Self::Postcondition(s) => {
+                format!("the postcondition at line {} reads '{variable}'", line(*s))
+            }
+            Self::Captured(s) => format!(
+                "'{variable}' is captured by the closure at line {}, and every call shares the captured value",
+                line(*s)
+            ),
+            Self::Iterated(s) => format!(
+                "the for loop at line {} still iterates over the old value of '{variable}'",
+                line(*s)
+            ),
+            Self::Resource(s) => format!(
+                "'{variable}' (line {}) holds closures, iterators, tasks or host resources, which are released only at the end of its scope",
+                line(*s)
+            ),
+            Self::Shared { with, at, next } => format!(
+                "'{variable}' shares its value with '{with}' (line {}), which is used again at line {}",
+                line(*at),
+                line(*next)
+            ),
+            Self::Argument {
+                call,
+                arg,
+                task,
+                because,
+            } => format!(
+                "the {} at line {} passes '{arg}', and {}",
+                if *task { "task started" } else { "call" },
+                line(*call),
+                because.describe(arg, line)
+            ),
+        }
+    }
+}
+
+impl Why {
+    fn reason(self) -> Option<CopyReason> {
+        Some(match self {
+            Why::Live(Next::Use(s)) => CopyReason::UsedLater(s),
+            Why::Live(Next::Iteration(s)) => CopyReason::NextIteration(s),
+            Why::Pinned(s, true) => CopyReason::Deferred(s),
+            Why::Pinned(s, false) => CopyReason::Postcondition(s),
+            Why::Captured(s) => CopyReason::Captured(s),
+            Why::Contract | Why::Ambiguous => return None,
+        })
+    }
+}
+
+/// Another holder of a binding's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// Shared with this binding since this span.
+    Holder(Binding, Span),
+    /// Still the value passed for parameter `.1` of function `.0`.
+    Param(usize, usize),
+}
+
+type Sources = HashMap<Binding, Vec<Source>>;
+
+/// The bindings whose values an expression's result may contain.
+#[derive(Default)]
+struct Flow {
+    /// Read without moving: the result shares with these bindings.
+    shared: Vec<Binding>,
+    /// Moved in: the result takes over these bindings' sources.
+    moved: Vec<Binding>,
+    inherited: Vec<Source>,
+}
+
+impl Flow {
+    fn join(&mut self, other: Flow) {
+        self.shared.extend(other.shared);
+        self.moved.extend(other.moved);
+        self.inherited.extend(other.inherited);
+    }
+}
+
+/// Methods whose result is part of the receiver.
+const PROJECTIONS: &[&str] = &[
+    "get",
+    "first",
+    "last",
+    "unwrap",
+    "unwrap_or",
+    "expect",
+    "iter",
+    "values",
+    "keys",
+    "entries",
+    "peek",
+    "front",
+    "back",
+    "min",
+    "max",
+    "slice",
+];
+
+/// A parameter that receives a shared argument, or forwards its own.
+enum Fact {
+    Direct(CopyReason),
+    Forward(usize, usize, Span, String, bool),
+}
+
+struct Report<'a, 'c> {
+    checked: &'c crate::Checked<'a>,
+    functions: &'c HashMap<&'c str, usize>,
+    pass: Liveness<'c>,
+    sites: HashMap<Span, Site>,
+    names: HashMap<Binding, String>,
+    state: Sources,
+    iterated: Vec<(Binding, Span)>,
+    task: bool,
+    notes: HashMap<Span, (CopyNote, Option<(usize, usize)>)>,
+    facts: HashMap<(usize, usize), Vec<Fact>>,
+}
+
+/// The updates that copy their operand, with the reason (ADR 0105). Only
+/// functions in files accepted by `include` are reported; calls from every
+/// function count for parameter reasons.
+pub(crate) fn report(
+    checked: &crate::Checked<'_>,
+    definitions: &HashMap<Span, Span>,
+    include: &dyn Fn(usize) -> bool,
+) -> Vec<CopyNote> {
+    let program = checked.program;
+    let all: Vec<&Function> = program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .collect();
+    let functions: HashMap<&str, usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.text.as_str(), i))
+        .collect();
+    let mut notes = HashMap::new();
+    let mut facts: HashMap<(usize, usize), Vec<Fact>> = HashMap::new();
+    for (index, f) in all.iter().enumerate() {
+        if f.ghost || f.extern_c || f.name.text == "@session" || f.name.span.is_synthetic() {
+            continue;
+        }
+        let mut pass = Liveness::new(definitions, f, true);
+        pass.function(f);
+        if pass.poisoned {
+            continue;
+        }
+        let sites = std::mem::take(&mut pass.sites)
+            .into_iter()
+            .map(|s| (s.read, s))
+            .collect();
+        let mut names = HashMap::new();
+        for (n, _) in &f.params {
+            names.insert(n.span, n.text.clone());
+        }
+        each_decl(&f.body, &mut |n| {
+            names.insert(n.span, n.text.clone());
+        });
+        let mut r = Report {
+            checked,
+            functions: &functions,
+            pass,
+            sites,
+            names,
+            state: Sources::new(),
+            iterated: vec![],
+            task: false,
+            notes: HashMap::new(),
+            facts: HashMap::new(),
+        };
+        for (i, (n, _)) in f.params.iter().enumerate() {
+            r.state.insert(n.span, vec![Source::Param(index, i)]);
+        }
+        r.expr(&f.body);
+        for (key, mut list) in r.facts {
+            facts.entry(key).or_default().append(&mut list);
+        }
+        if include(f.name.span.file) {
+            notes.extend(r.notes);
+        }
+    }
+    // A parameter copies when any caller passes a shared value, directly or
+    // through its own parameter.
+    let mut resolved: HashMap<(usize, usize), CopyReason> = HashMap::new();
+    loop {
+        let mut changed = false;
+        for (key, list) in &facts {
+            if resolved.contains_key(key) {
+                continue;
+            }
+            for fact in list {
+                let found = match fact {
+                    Fact::Direct(reason) => Some(reason.clone()),
+                    Fact::Forward(f, p, call, arg, task) => {
+                        resolved.get(&(*f, *p)).map(|inner| CopyReason::Argument {
+                            call: *call,
+                            arg: arg.clone(),
+                            task: *task,
+                            because: Box::new(inner.clone()),
+                        })
+                    }
+                };
+                if let Some(reason) = found {
+                    resolved.insert(*key, reason);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out: Vec<CopyNote> = notes
+        .into_values()
+        .filter_map(|(mut note, param)| {
+            if let Some(key) = param {
+                note.reason = resolved.get(&key)?.clone();
+            }
+            Some(note)
+        })
+        .collect();
+    out.sort_by_key(|n| (n.span.file, n.span.start, n.span.end));
+    out
+}
+
+impl Report<'_, '_> {
+    /// The moves the runtimes perform: last uses of plain data.
+    fn moved(&self, span: Span) -> bool {
+        self.checked.globals.moves.contains(&span)
+    }
+
+    fn name(&self, b: Binding) -> String {
+        self.names.get(&b).cloned().unwrap_or_default()
+    }
+
+    /// Record that `holder` now holds (part of) the value described by `flow`.
+    fn bind(&mut self, holder: Binding, flow: Flow, at: Span) {
+        let mut sources = flow.inherited;
+        for &old in &flow.moved {
+            for list in self.state.values_mut() {
+                for s in list.iter_mut() {
+                    if let Source::Holder(b, _) = s
+                        && *b == old
+                    {
+                        *b = holder;
+                    }
+                }
+            }
+            self.state.remove(&old);
+        }
+        for &other in &flow.shared {
+            if other == holder {
+                continue;
+            }
+            sources.push(Source::Holder(other, at));
+            let list = self.state.entry(other).or_default();
+            if !list.contains(&Source::Holder(holder, at)) {
+                list.push(Source::Holder(holder, at));
+            }
+        }
+        sources.retain(|s| !matches!(s, Source::Holder(b, _) if *b == holder));
+        sources.dedup();
+        self.state.insert(holder, sources);
+    }
+
+    /// `holder = ...`: the binding gives up its old value.
+    fn release(&mut self, holder: Binding) {
+        self.state.remove(&holder);
+        for list in self.state.values_mut() {
+            list.retain(|s| !matches!(s, Source::Holder(b, _) if *b == holder));
+        }
+    }
+
+    fn check(&mut self, read: Span) {
+        let Some(site) = self.sites.get(&read).cloned() else {
+            return;
+        };
+        if self.notes.contains_key(&site.span) {
+            return;
+        }
+        if !site.place {
+            match self.pass.why.get(&read).copied() {
+                Some(why) => {
+                    if let Some(reason) = why.reason() {
+                        self.note(&site, reason, None);
+                    }
+                    return;
+                }
+                None if self.moved(read) => {}
+                None => {
+                    // A last use that keeps a resource-holding value.
+                    if self.pass.moves.contains(&read) {
+                        self.note(&site, CopyReason::Resource(site.binding), None);
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(&(_, at)) = self.iterated.iter().rev().find(|(b, _)| *b == site.binding) {
+            self.note(&site, CopyReason::Iterated(at), None);
+            return;
+        }
+        let sources = self.state.get(&site.binding).cloned().unwrap_or_default();
+        for s in &sources {
+            if let Source::Holder(h, at) = *s
+                && let Some(next) = site.after.get(&h)
+            {
+                let next = match next {
+                    Next::Use(s) | Next::Iteration(s) => *s,
+                };
+                let reason = CopyReason::Shared {
+                    with: self.name(h),
+                    at,
+                    next,
+                };
+                self.note(&site, reason, None);
+                return;
+            }
+        }
+        for s in sources {
+            if let Source::Param(f, p) = s {
+                // Resolved once every caller has been seen.
+                self.note(&site, CopyReason::UsedLater(site.span), Some((f, p)));
+                return;
+            }
+        }
+    }
+
+    fn note(&mut self, site: &Site, reason: CopyReason, param: Option<(usize, usize)>) {
+        self.notes.insert(
+            site.span,
+            (
+                CopyNote {
+                    span: site.span,
+                    variable: site.variable.clone(),
+                    update: site.update.clone(),
+                    reason,
+                },
+                param,
+            ),
+        );
+    }
+
+    /// A call of function `callee`: record how each argument reaches the
+    /// parameter it is passed to.
+    fn call(&mut self, callee: usize, args: &[&Expr]) {
+        for (i, arg) in args.iter().enumerate() {
+            let ExprKind::Var(y) = &arg.kind else {
+                continue;
+            };
+            let Some(b) = self.pass.local(y) else {
+                continue;
+            };
+            let fact = match self.pass.why.get(&y.span).and_then(|w| w.reason()) {
+                Some(reason) => Some(Fact::Direct(CopyReason::Argument {
+                    call: arg.span,
+                    arg: y.text.clone(),
+                    task: self.task,
+                    because: Box::new(reason),
+                })),
+                None if self.moved(y.span) => self.state.get(&b).and_then(|list| {
+                    list.iter().find_map(|s| match *s {
+                        Source::Param(f, p) => {
+                            Some(Fact::Forward(f, p, arg.span, y.text.clone(), self.task))
+                        }
+                        Source::Holder(..) => None,
+                    })
+                }),
+                None if self.pass.moves.contains(&y.span) => {
+                    Some(Fact::Direct(CopyReason::Argument {
+                        call: arg.span,
+                        arg: y.text.clone(),
+                        task: self.task,
+                        because: Box::new(CopyReason::Resource(b)),
+                    }))
+                }
+                None => None,
+            };
+            if let Some(fact) = fact {
+                self.facts.entry((callee, i)).or_default().push(fact);
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Sources) {
+        for (b, list) in other {
+            let entry = self.state.entry(b).or_default();
+            for s in list {
+                if !entry.contains(&s) {
+                    entry.push(s);
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) -> Flow {
+        stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.eval(e))
+    }
+
+    fn eval(&mut self, e: &Expr) -> Flow {
+        use ExprKind::*;
+        match &e.kind {
+            Lit(_) | Quantifier(..) | Continue(_) => Flow::default(),
+            Var(n) => {
+                let Some(b) = self.pass.local(n) else {
+                    return Flow::default();
+                };
+                let sources = self.state.get(&b).cloned().unwrap_or_default();
+                if self.moved(n.span) {
+                    Flow {
+                        moved: vec![b],
+                        inherited: sources,
+                        ..Flow::default()
+                    }
+                } else {
+                    let mut shared = vec![b];
+                    let mut inherited = vec![];
+                    for s in sources {
+                        match s {
+                            Source::Holder(h, _) => shared.push(h),
+                            param @ Source::Param(..) => inherited.push(param),
+                        }
+                    }
+                    Flow {
+                        shared,
+                        inherited,
+                        ..Flow::default()
+                    }
+                }
+            }
+            Field(v, _) | Try(v) => self.expr(v),
+            Construct(_, v, _) => {
+                self.expr(v);
+                Flow::default()
+            }
+            Unary(op, _) if op == "defer" => Flow::default(),
+            Unary(op, v) if op == "await" => {
+                let task = std::mem::replace(&mut self.task, true);
+                let flow = self.expr(v);
+                self.task = task;
+                flow
+            }
+            Unary(_, v) => {
+                self.expr(v);
+                Flow::default()
+            }
+            Call(n, args) => {
+                let mut flow = Flow::default();
+                for a in args {
+                    flow.join(self.expr(a));
+                }
+                if self.pass.local(n).is_none()
+                    && let Some(&callee) = self.functions.get(n.text.as_str())
+                {
+                    let args: Vec<&Expr> = args.iter().collect();
+                    self.call(callee, &args);
+                }
+                if matches!(n.text.as_str(), "print" | "println" | "eprintln" | "format") {
+                    return Flow::default();
+                }
+                flow
+            }
+            Apply(f, args) => {
+                let mut flow = self.expr(f);
+                for a in args {
+                    flow.join(self.expr(a));
+                }
+                flow
+            }
+            Array(items) => {
+                let mut flow = Flow::default();
+                for a in items {
+                    flow.join(self.expr(a));
+                }
+                flow
+            }
+            Index(base, i) => {
+                let flow = self.expr(base);
+                self.expr(i);
+                flow
+            }
+            Method(base, name, args) => {
+                let late = late_receiver(base, args);
+                let mut receiver = if late {
+                    Flow::default()
+                } else {
+                    self.expr(base)
+                };
+                let mut values = Flow::default();
+                for a in args {
+                    values.join(self.expr(a));
+                }
+                if late {
+                    receiver = self.expr(base);
+                }
+                if let Var(v) = &base.kind {
+                    self.check(v.span);
+                }
+                if let Some(callee) = self.method(base, name) {
+                    let mut all = vec![&**base];
+                    all.extend(args.iter());
+                    self.call(callee, &all);
+                    receiver.join(values);
+                    return receiver;
+                }
+                let op = name.text.as_str();
+                if CONSUMING.contains(&op) {
+                    values
+                } else if PROJECTIONS.contains(&op) {
+                    receiver
+                } else {
+                    Flow::default()
+                }
+            }
+            Struct(_, fields) | Validated(_, fields) => {
+                let mut flow = Flow::default();
+                for (_, v) in fields {
+                    flow.join(self.expr(v));
+                }
+                flow
+            }
+            Update(_, fields, base) => {
+                let mut flow = Flow::default();
+                for (_, v) in fields {
+                    flow.join(self.expr(v));
+                }
+                self.expr(base);
+                if let Var(v) = &base.kind {
+                    self.check(v.span);
+                }
+                flow
+            }
+            Binary(_, l, r) => {
+                self.expr(l);
+                self.expr(r);
+                Flow::default()
+            }
+            Block(stmts, tail) => {
+                for s in stmts {
+                    self.statement(s);
+                }
+                tail.as_deref().map(|t| self.expr(t)).unwrap_or_default()
+            }
+            If(c, yes, no) => {
+                self.expr(c);
+                let before = self.state.clone();
+                let mut flow = self.expr(yes);
+                let after = std::mem::replace(&mut self.state, before);
+                if let Some(no) = no {
+                    flow.join(self.expr(no));
+                }
+                self.merge(after);
+                flow
+            }
+            Match(v, arms) => {
+                let scrutinee = self.expr(v);
+                let before = self.state.clone();
+                let mut flow = Flow::default();
+                let mut merged = Sources::new();
+                for arm in arms {
+                    self.state = before.clone();
+                    for d in decls(&arm.pattern) {
+                        let part = Flow {
+                            shared: scrutinee.shared.clone(),
+                            moved: vec![],
+                            inherited: scrutinee.inherited.clone(),
+                        };
+                        self.bind(d, part, arm.pattern.span);
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.expr(g);
+                    }
+                    flow.join(self.expr(&arm.body));
+                    let state = std::mem::take(&mut self.state);
+                    for (b, list) in state {
+                        let entry = merged.entry(b).or_default();
+                        for s in list {
+                            if !entry.contains(&s) {
+                                entry.push(s);
+                            }
+                        }
+                    }
+                }
+                self.state = merged;
+                flow
+            }
+            While(c, _, body) => {
+                for _ in 0..2 {
+                    let before = self.state.clone();
+                    self.expr(c);
+                    self.expr(body);
+                    self.merge(before);
+                }
+                Flow::default()
+            }
+            For(p, items, _, body) => {
+                let source = self.expr(items);
+                let pushed = source.shared.len();
+                for &b in &source.shared {
+                    self.iterated.push((b, e.span));
+                }
+                for _ in 0..2 {
+                    let before = self.state.clone();
+                    for d in decls(p) {
+                        let part = Flow {
+                            shared: source.shared.clone(),
+                            moved: vec![],
+                            inherited: source.inherited.clone(),
+                        };
+                        self.bind(d, part, p.span);
+                    }
+                    self.expr(body);
+                    self.merge(before);
+                }
+                self.iterated.truncate(self.iterated.len() - pushed);
+                Flow::default()
+            }
+            Return(x) | Break(_, x) => {
+                if let Some(x) = x {
+                    self.expr(x);
+                }
+                Flow::default()
+            }
+            Closure(c) => {
+                let saved = std::mem::take(&mut self.state);
+                let iterated = std::mem::take(&mut self.iterated);
+                self.expr(&c.body);
+                self.state = saved;
+                self.iterated = iterated;
+                let mut shared = vec![];
+                each_name(&c.body, &mut |n| {
+                    if let Some(b) = self.pass.local(n)
+                        && !contains(e.span, b)
+                        && !shared.contains(&b)
+                    {
+                        shared.push(b);
+                    }
+                });
+                Flow {
+                    shared,
+                    ..Flow::default()
+                }
+            }
+        }
+    }
+
+    /// The impl method a method call resolves to, as an index after the
+    /// free functions.
+    fn method(&self, base: &Expr, name: &Name) -> Option<usize> {
+        let Some(crate::Ty::Named(owner, _)) = self.checked.type_at(base.span) else {
+            return None;
+        };
+        let program = self.checked.program;
+        let mut index = program.functions.len();
+        for imp in &program.impls {
+            for m in &imp.methods {
+                if &imp.target.text == owner && m.name.text == name.text {
+                    return Some(index);
+                }
+                index += 1;
+            }
+        }
+        None
+    }
+
+    fn statement(&mut self, s: &Statement) {
+        match s {
+            Statement::Let { name, value, .. } => {
+                let flow = self.expr(value);
+                if name.text != "_" {
+                    self.bind(name.span, flow, name.span);
+                }
+            }
+            Statement::Bind(p, _, value) => {
+                let flow = self.expr(value);
+                for d in decls(p) {
+                    let part = Flow {
+                        shared: flow.shared.clone(),
+                        moved: flow.moved.clone(),
+                        inherited: flow.inherited.clone(),
+                    };
+                    self.bind(d, part, p.span);
+                }
+            }
+            Statement::Assign(n, path, op, rhs) if path.is_empty() && op == "=" => {
+                let flow = self.expr(rhs);
+                if let Some(b) = self.pass.local(n) {
+                    self.release(b);
+                    self.bind(b, flow, n.span);
+                }
+            }
+            Statement::Assign(n, path, _, rhs) => {
+                for step in path {
+                    if let Place::Index(i) = step {
+                        self.expr(i);
+                    }
+                }
+                let flow = self.expr(rhs);
+                self.check(n.span);
+                if let Some(b) = self.pass.local(n) {
+                    // The stored value now also lives inside the target.
+                    let mut sources = self.state.remove(&b).unwrap_or_default();
+                    for &other in &flow.shared {
+                        if other != b {
+                            sources.push(Source::Holder(other, n.span));
+                            self.state
+                                .entry(other)
+                                .or_default()
+                                .push(Source::Holder(b, n.span));
+                        }
+                    }
+                    self.state.insert(b, sources);
+                }
+            }
+            Statement::Assert(_) => {}
+            Statement::Discard(e) => {
+                self.expr(e);
+            }
+        }
+    }
+}

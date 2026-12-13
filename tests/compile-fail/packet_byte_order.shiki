@@ -1,0 +1,6 @@
+// SHK-T001
+// A multi-byte packet field must state its byte order.
+@packet
+struct Header {
+  length: U16,
+}

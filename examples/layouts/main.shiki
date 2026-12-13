@@ -1,0 +1,34 @@
+// Compact layouts (ADR 0108): modules shorter than the code generated for
+// them, next to multi-byte text. Every backend prints the same bytes.
+import chain
+import compact
+
+// ヘッダー：日本語のコメント
+@bitfield(U8, lsb0)
+pub struct Flags {
+  pub a: Bool, // 旗
+  @bits(3) pub b: U8,
+}
+
+// パケット
+@packet
+pub struct Frame {
+  pub flags: Flags,
+  pub length: U16Be,
+}
+
+fn main() effects { Console } {
+  println(chain.S.from_bytes([1, 2]).unwrap().to_bytes())
+  println(chain.S.byte_len())
+  let bytes = [1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 251, 255, 250, 255, 255, 255, 249, 255, 255, 255, 255, 255, 255, 255]
+  let a = compact.A.from_bytes(bytes).unwrap()
+  println(a.to_bytes() == bytes)
+  println(compact.A.from_bytes(bytes.take(28)))
+  let c = compact.C { b: compact.B.try_from(true, 6).unwrap(), h: 258 }
+  println(c.to_bytes())
+  println(compact.C.from_bytes([13, 2, 1]).unwrap() == c)
+  println(compact.C.from_bytes([16, 2, 1]))
+  let f = Frame { flags: Flags.try_from(true, 5).unwrap(), length: 300 }
+  println(f.to_bytes())
+  println(Frame.from_bytes(f.to_bytes()).unwrap() == f)
+}

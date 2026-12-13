@@ -260,6 +260,10 @@ const BULK: [&str; 10] = [
     "stencil2d",
 ];
 
+/// Receiver methods of `Soa[T]` (ADR 0109). Soa is not a prelude type of
+/// Edition 2026, so these stay out of the compatibility snapshot.
+pub const SOA_METHODS: &[&str] = &["get", "is_empty", "iter", "len", "pop", "push", "to_array"];
+
 pub fn signatures() -> std::collections::BTreeMap<String, String> {
     let param = |s: &str| Box::new(Ty::Param(s.into()));
     let mut api = std::collections::BTreeMap::new();
@@ -815,6 +819,21 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             ))),
         ),
         (Ty::Deque(t) | Ty::BinaryHeap(t), "iter") => (vec![], Iterator(t.clone())),
+        // Struct of arrays (ADR 0109): rows in, rows out. Columns are read
+        // and written as fields (`xs.x`), not through methods.
+        (Ty::Soa(_), "len") => (vec![], Int),
+        (Ty::Soa(_), "is_empty") => (vec![], Bool),
+        (Ty::Soa(t), "get") => (vec![Int], Ty::Option(t.clone())),
+        (Ty::Soa(t), "push") => (vec![*t.clone()], ty.clone()),
+        (Ty::Soa(t), "pop") => (
+            vec![],
+            Ty::Option(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![*t.clone(), ty.clone()],
+            ))),
+        ),
+        (Ty::Soa(t), "iter") => (vec![], Iterator(t.clone())),
+        (Ty::Soa(t), "to_array") => (vec![], Array(t.clone())),
         (Iterator(t), "to_deque") => (vec![], Ty::Deque(t.clone())),
         (Iterator(t), "to_min_heap" | "to_max_heap") => (vec![], Ty::BinaryHeap(t.clone())),
         (Iterator(t), "to_min_heap_by_key" | "to_max_heap_by_key") => (
@@ -1234,6 +1253,7 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
         "EnumSet" => &["empty", "all", "single", "from_array"],
         "EnumMap" => &["from_fn", "filled"],
         "BinaryHeap" => &["new", "min", "max", "min_by_key", "max_by_key"],
+        "Soa" => &["new", "with_capacity", "from_array", "from_columns"],
         _ => &[],
     }
 }

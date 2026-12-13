@@ -1081,14 +1081,13 @@ pub(crate) trait Operations: Sized {
                 }
                 Value::Lit(Literal::String(out))
             }
-            (Value::Array(xs, d), "push") => {
-                // Copy the storage once (it is shared with the receiver) and
-                // append, without re-deriving the depth or the element kind.
-                let item = args.pop().unwrap();
-                let depth = (*d).max(Value::depth(std::iter::once(&item), span)?);
-                let mut ys = xs.clone();
-                ys.push(item);
-                Value::Array(ys, depth)
+            // The receiver is consumed: a uniquely owned array (one moved at
+            // its last use, ADR 0105) grows in place; a shared one is copied
+            // once, without re-deriving the depth or the element kind.
+            (Value::Array(..), "push" | "concat" | "extend") => {
+                let mut out = base;
+                out.grow_in_place(op, args.pop().unwrap(), span)?;
+                out
             }
             (Value::Array(xs, _), "slice") => {
                 let index = |n: usize| usize::try_from(args[n].integer()).ok();
@@ -1358,14 +1357,6 @@ pub(crate) trait Operations: Sized {
                     *d,
                 ),
             },
-            (Value::Array(xs, d), "concat" | "extend") => {
-                let Value::Array(ys, e) = &args[0] else {
-                    unreachable!()
-                };
-                let mut out = xs.clone();
-                out.extend(ys);
-                Value::Array(out, (*d).max(*e))
-            }
             (Value::Array(xs, _), "windows" | "chunks") => {
                 let width =
                     usize::try_from(count_arg(&args[0], op, span, true)?).unwrap_or(usize::MAX);
@@ -1415,7 +1406,18 @@ pub(crate) trait Operations: Sized {
                 let index = usize::try_from(args[0].integer()).ok();
                 optional(index.filter(|&i| i < xs.len()).map(|i| xs.item(i)), span)?
             }
+            (Value::Queue(..), "push" | "push_front" | "push_back") => {
+                let mut out = base;
+                out.queue_push_in_place(self, op, args.pop().unwrap(), span)?;
+                out
+            }
             (Value::Queue(queue, _), op) if op != "iter" => queue.method(self, op, args, span)?,
+            (Value::Soa(..), op) if op != "iter" => {
+                let Value::Soa(soa, _) = base else {
+                    unreachable!("checked Soa")
+                };
+                crate::soa::Soa::method(soa, op, args, span)?
+            }
             (Value::Map(m, _), "min" | "max" | "min_key" | "max_key") => {
                 let pair = if op.starts_with("min") {
                     m.first_key_value()
@@ -1567,7 +1569,14 @@ pub(crate) trait Operations: Sized {
             (Value::Map(m, d), "values") => {
                 Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
             }
-            (Value::Array(..) | Value::Set(_) | Value::EnumSet(_) | Value::Queue(..), "iter")
+            (
+                Value::Array(..)
+                | Value::Set(_)
+                | Value::EnumSet(_)
+                | Value::Queue(..)
+                | Value::Soa(..),
+                "iter",
+            )
             | (Value::Map(..) | Value::EnumMap(..), "keys") => {
                 let (p, d) = base.pipeline();
                 Value::Iterator(p, d)

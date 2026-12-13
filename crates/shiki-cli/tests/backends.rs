@@ -57,6 +57,9 @@ fn differential_execution() {
     cases.push(root.join("examples/cycles.shiki"));
     cases.push(root.join("examples/science.shiki"));
     cases.push(root.join("examples/precision.shiki"));
+    cases.push(root.join("examples/bitfields.shiki"));
+    cases.push(root.join("examples/prove-bitfields.shiki"));
+    cases.push(root.join("examples/layouts/main.shiki"));
     cases.push(root.join("examples/neutrality.shiki"));
     cases.push(root.join("examples/bounds.shiki"));
     cases.push(root.join("examples/typestate/main.shiki"));
@@ -412,6 +415,17 @@ fn native_lowering_requires_a_closed_checked_program() {
         None
     );
     assert_eq!(explain(ELEMENTWISE_DIRECT), None);
+    // A Soa of a flat scalar struct lowers to one Vec per field, and both
+    // halves of the particle benchmark stay direct (ADR 0109).
+    for program in [
+        include_str!("../../../tests/conformance/soa-direct.shiki"),
+        include_str!("../../../benchmarks/soa/particles_aos.shiki"),
+        include_str!("../../../benchmarks/soa/particles_soa.shiki"),
+        include_str!("../../../benchmarks/soa/particles_soa_loop.shiki"),
+        SOA_TRAPS,
+    ] {
+        assert_eq!(explain(program), None, "{program}");
+    }
     assert_eq!(
         explain(
             "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
@@ -676,6 +690,97 @@ fn main() effects { Console } {
     }
 }
 
+const SOA_TRAPS: &str = r#"struct P { x: F64, id: Int }
+fn main() effects { Console } {
+  let mut xs = Soa.from_array([P { x: 1.0, id: 1 }, P { x: 2.0, id: 2 }])
+  println(xs.len())
+  xs.id[0] += 1
+  println(xs.x[1] + xs[0].id.to_f64())
+}"#;
+
+/// Struct-of-arrays bounds, column lengths, capacities and overflow trap
+/// with the same message on the interpreter, native (direct path and full
+/// runtime), WASM and JavaScript (ADR 0109).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn soa_traps_agree_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("soa.shiki");
+    let file = file.to_str().unwrap();
+    let full = SOA_TRAPS
+        .replace("x: F64, id: Int", "x: F64, id: Int, tag: Option[Int]")
+        .replace("id: 1 }", "id: 1, tag: Some(1) }")
+        .replace("id: 2 }", "id: 2, tag: None }");
+    let mut cases = vec![
+        (SOA_TRAPS.to_owned(), true),
+        (full.clone(), true),
+        (
+            r#"struct P { x: Int }
+fn main() effects { Console } {
+  let xs: Soa[P] = Soa.with_capacity(5000000000)
+  println(xs.len())
+}"#
+            .to_owned(),
+            true,
+        ),
+        (
+            r#"struct S { toString: Int }
+fn main() effects { Console } {
+  let empty: Soa[S] = Soa.new()
+  println(empty.toString.len())
+  let one = empty.push(S { toString: 42 })
+  println(one.toString)
+}"#
+            .to_owned(),
+            true,
+        ),
+    ];
+    for (from, to) in [
+        ("xs.id[0] += 1", "println(xs[2].id)"),
+        ("xs.id[0] += 1", "xs[-1] = xs[0]"),
+        ("xs.id[0] += 1", "xs.x = [1.0, 2.0, 3.0]"),
+        ("xs.id[0] += 1", "xs.id[5] = 1"),
+        ("xs.id[0] += 1", "xs[3].x = 1.0"),
+        ("xs.id[0] += 1", "let e: Soa[P] = Soa.with_capacity(-2)"),
+        ("xs.id[0] += 1", "xs.id[0] += Int.MAX"),
+        // The same writes inside numeric loops (the interpreter's fast path).
+        ("xs.id[0] += 1", "for i in 0..<3 { xs.id[i] = i }"),
+        (
+            "xs.id[0] += 1",
+            "for i in 0..<2 { xs.id[1 - i] += Int.MAX }",
+        ),
+        (
+            "xs.id[0] += 1",
+            "for i in 0..<3 { xs.x[0] = xs.x[0] + xs.x[i] }",
+        ),
+        (
+            "xs.id[0] += 1",
+            "let c = Soa.from_columns(P { x: [1.0], id: [1, 2] })",
+        ),
+    ] {
+        cases.push((SOA_TRAPS.replace(from, to), false));
+        if !to.contains("from_columns") {
+            cases.push((full.replace(from, to), false));
+        }
+    }
+    for (source, ok) in cases {
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        assert_eq!(reference.status.success(), ok, "{source}");
+        for target in ["native", "wasm", "js"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
+    }
+}
+
 const SORTING: &str = r#"import std.order
 fn main() effects { Console } {
   let xs = [5, 1, 4, 1, 5, 9, 2, 6]
@@ -756,6 +861,112 @@ fn native_map_and_set_self_updates_lower_in_place() {
             assert!(code.contains(call), "{call} in {source}");
         }
     }
+}
+
+/// ADR 0105: native code moves a local at its last use, so a uniquely
+/// owned value is updated in place; shared and resource-holding values are
+/// still cloned. (`xs` is `v7873`, `ys` is `v7973` and `fs` is `v6673`.)
+#[test]
+fn native_lowering_moves_last_uses_of_plain_data() {
+    let lower = |input: &str| {
+        let program = shiki_syntax::parse(input).unwrap();
+        shiki_interpreter::check(&program)
+            .unwrap()
+            .lower_native()
+            .unwrap()
+    };
+    let (full, _) = lower(
+        r#"struct Bag { items: Array[Int] }
+        fn grown(xs: Array[Int]) -> Array[Int] { xs.push(1) }
+        fn main() effects { Console } {
+          let xs = [1]
+          let ys = xs.push(2)
+          println(xs)
+          let mut b = Bag { items: grown(ys) }
+          b.items = b.items.push(3)
+          println(b)
+        }"#,
+    );
+    assert!(full.contains("std::mem::replace(&mut v7873,UNIT)"));
+    assert!(full.contains("method(v7873.clone(),\"push\""));
+    assert!(full.contains("std::mem::replace(&mut v7973,UNIT)"));
+    assert!(full.contains(".modify_place(&steps,"));
+    let (direct, _) = lower(
+        r#"fn grown(xs: Array[Int]) -> Array[Int] { xs.push(xs.len()) }
+        fn main() effects { Console } {
+          let xs = [1]
+          let ys = grown(xs)
+          println(ys.len())
+        }"#,
+    );
+    assert!(!direct.contains("mod science"));
+    assert!(direct.contains("mut v7873:"));
+    assert!(
+        direct.contains("let mut out=std::mem::take(&mut v7873);Rc::make_mut(&mut out).push(x)")
+    );
+    let (closures, _) = lower(
+        r#"fn main() effects { Console } {
+          let f = fn() { 1 }
+          let fs = [f]
+          let gs = fs.push(f)
+          println(gs.len())
+        }"#,
+    );
+    assert!(!closures.contains("&mut v6673"));
+}
+
+/// `shiki build --explain` reports each update that copies, with the reason,
+/// as text and as JSON Lines, after the unchanged SHK-B004 note.
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn explain_reports_copies_with_reasons() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("copies.shiki");
+    let exe = dir.path().join("copies.exe");
+    fs::write(
+        &file,
+        "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println((xs, ys))\n}\n",
+    )
+    .unwrap();
+    let (file, exe) = (file.to_str().unwrap(), exe.to_str().unwrap());
+    let out = cli(&["build", file, "--target", "native", "--explain", "-o", exe]);
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(lines[0].contains("note[SHK-B004]"), "{stderr}");
+    assert_eq!(
+        lines[1],
+        format!(
+            "{file}:3:12: note[SHK-B005]: xs.push(..) copies 'xs' instead of updating it in place: 'xs' is used again at line 4"
+        )
+    );
+    let out = cli(&[
+        "build",
+        file,
+        "--target",
+        "native",
+        "--explain",
+        "--format",
+        "json",
+        "-o",
+        exe,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let notes: Vec<serde_json::Value> = String::from_utf8(out.stderr)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(notes[0]["code"], "SHK-B004");
+    let copy = &notes[1];
+    assert_eq!(copy["code"], "SHK-B005");
+    assert_eq!(copy["severity"], "note");
+    assert_eq!(copy["span"]["startByte"], 58);
+    assert_eq!(copy["copy"]["variable"], "xs");
+    assert_eq!(copy["copy"]["update"], "xs.push(..)");
+    assert_eq!(copy["copy"]["reason"], "used-later");
+    assert_eq!(copy["copy"]["related"]["line"], 4);
+    assert_eq!(notes.len(), 2);
 }
 
 #[test]

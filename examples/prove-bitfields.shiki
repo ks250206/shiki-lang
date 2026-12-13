@@ -1,0 +1,87 @@
+// Proofs over bitfield fields (ADR 0108). `shiki prove` reads the layout:
+// a field never exceeds its bits, to_bits packs the fields exactly, and
+// from_bits and with_<field> fail precisely where the runtime fails.
+
+@bitfield(U16Be, msb0)
+pub struct TcpControl {
+  @bits(4) pub data_offset: U8,
+  @bits(3) reserved: U8,
+  pub ns: Bool,
+  pub cwr: Bool,
+  pub ece: Bool,
+  pub urg: Bool,
+  pub ack: Bool,
+  pub psh: Bool,
+  pub rst: Bool,
+  pub syn: Bool,
+  pub fin: Bool,
+}
+
+// 0 <= data_offset < 2^4 holds for every value of the type.
+fn header_words(c: TcpControl) -> U8
+  ensures result <= 15u8
+{
+  c.data_offset
+}
+
+// The data offset is the top nibble of the 16-bit word.
+fn offset_nibble(c: TcpControl) -> U16
+  ensures result <= 15u16
+{
+  c.to_bits() >> 12u16
+}
+
+// from_bits(to_bits(c)) is c.
+fn round_trip(c: TcpControl) -> Bool
+  ensures result
+{
+  match TcpControl.from_bits(c.to_bits()) {
+    Ok(d) => d == c,
+    Err(_) => false,
+  }
+}
+
+// Every 16-bit word decodes, and encodes back to itself.
+fn decode_encode(bits: U16) -> Bool
+  ensures result
+{
+  match TcpControl.from_bits(bits) {
+    Ok(c) => c.to_bits() == bits,
+    Err(_) => false,
+  }
+}
+
+// The SYN flag is bit 1 of the word.
+fn syn_bit(c: TcpControl) -> Bool
+  ensures result == c.syn
+{
+  c.to_bits() & 2u16 != 0u16
+}
+
+// A write succeeds exactly when the value fits and changes one field.
+fn set_offset(c: TcpControl, words: U8) -> Bool
+  ensures result == (words <= 15u8)
+{
+  match c.with_data_offset(words) {
+    Ok(d) => d.data_offset == words && d.syn == c.syn && d.fin == c.fin,
+    Err(_) => false,
+  }
+}
+
+// Construction checks the same bound.
+fn handshake(words: U8) -> TcpControl
+  requires 5u8 <= words && words <= 15u8
+  ensures result.syn && result.data_offset == words
+{
+  TcpControl.try_from(words, 0, false, false, false, false, false, false, false, true, false).unwrap()
+}
+
+fn main() effects { Console } {
+  let c = handshake(5u8)
+  println(header_words(c))
+  println(offset_nibble(c))
+  println(round_trip(c))
+  println(decode_encode(20498u16))
+  println(syn_bit(c))
+  println(set_offset(c, 16u8))
+}

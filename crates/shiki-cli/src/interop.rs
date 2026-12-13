@@ -83,6 +83,7 @@ fn exports<'a>(program: &'a Program, checked: &'a Checked<'_>) -> Fallible<Vec<E
         // It runs during lifting and must never become a second public export.
         if !f.name.public
             || f.name.span.file != 0
+            || f.name.span.is_synthetic()
             || f.test
             || f.ghost
             || f.name.text.ends_with("@try_from")

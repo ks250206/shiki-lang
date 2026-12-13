@@ -88,13 +88,14 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック、if let、while let、for、値を返す loop、代入、return、パイプ、再帰、Option・Result の合成 | 評価順・早期終了・トラップを検査 |
 | [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体とそのフィールド代入・更新構文・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否、フィールド代入が別名に波及しないことを検査 |
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
+| [値の更新](crates/shiki-interpreter/tests/uniqueness.rs) | `supported` | 最後の使用の推論による移動で、一意な配列・Map・Set・キュー・構造体を全ターゲットで上書き更新し、build --explain がコピーと理由を報告 | 別名・クロージャー・ループ・タスクの引数の値を保ち、呼び出しとフィールドを通した10万回の更新を線形時間で行い、各コピーの理由を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
 | [ヒープ割り当てのない関数](crates/shiki-interpreter/tests/no_alloc.rs) | `supported` | 関数・メソッド・トレイトのメソッドの @no_alloc。推論した呼び出し先・型の制約・トレイトオブジェクトを通して推移的に検査し、全コマンドで位置と理由を示す | 割り当てのない計算核を実行し、文字列・配列・クロージャ・列挙型の値・動的ディスパッチ・割り当てる呼び出し先を位置付きで拒否 |
 | [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データ・再帰列挙型の構造帰納法と補題・配列の構築と並べ替え・文字列・Map と Set・固定幅整数とビット演算・invariant 付きの構造体を検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、構造帰納法、反例、Unicode の文字列長、Map の長さ、シフトと桁あふれの罠、try_from の不変条件、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
-| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート、スカラーを広げる要素ごとの演算子、固定長の Vector[T, N] と Matrix[T, M, N] | 更新前の値の保持と範囲外の拒否を検査 |
+| [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納、構造体を列ごとに持つ Soa[T] と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート、スカラーを広げる要素ごとの演算子、固定長の Vector[T, N] と Matrix[T, M, N] | 更新前の値の保持と範囲外の拒否を検査 |
 | [イテレータ](crates/shiki-interpreter/tests/iterators.rs) | `supported` | 遅延評価の zip・chain・flat_map・rev・step_by、短絡検索、数値集計、キーによる最小・最大、fold・try_fold | 短絡評価・空入力・コールバック型を検査 |
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
@@ -155,6 +156,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [AI サービスの拡張](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 許可したローカル接続先での埋め込み、再順位付け、逐次応答と型付きツール要求 | ローカルで応答の逐次受信、引数の型、許可されていない操作の拒否と中止を検査 |
 | [推論の高速化](crates/shiki-interpreter/tests/gpu_inference.rs) | `supported` | WebGPU の F32 多頭注意と F32・INT8 重みによる単一ヘッド推論 | CPU と GPU のスコアと生成結果を比較し、圧縮した重みと不正な形状を検査 |
 | [C# 連携](crates/shiki-cli/tests/csharp.rs) | `supported` | .NET 8 向けのレコード・列挙型・配列・Option・Result のバインディング | 生成コードを .NET 8 でコンパイル・実行し、値の受け渡しと契約違反を検査 |
+| [ビットフィールドとパケット](crates/shiki-interpreter/tests/layouts.rs) | `supported` | LSB0・MSB0 のビット配置、範囲を検査する構築・書き込み・復号、エンディアン付き整数による固定長のバイト列との変換と、shiki prove でのビットの詰め込みの検証 | 重なり・幅の超過・バイト順のない配置の拒否、ビットとバイトの往復、未使用ビットと長さの誤りの拒否、4 つのバックエンドでの std.binary とのバイト単位の一致を検査 |
 <!-- capabilities:end -->
 
 ## CLI とコード生成

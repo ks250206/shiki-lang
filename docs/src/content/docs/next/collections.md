@@ -1,6 +1,6 @@
 ---
 title: Map・Set、優先度付きキューと両端キュー
-description: 辞書と集合をキー順に検索し、両端キューで順序を保ち、優先度付きキューでダイクストラ法を実装します。
+description: 辞書と集合をキー順に検索し、両端キューで順序を保ち、構造体の配列を列ごとに持ち、優先度付きキューでダイクストラ法を実装します。
 ---
 
 「赤、青、赤」という記録から、赤が何回出たか、何種類の色があるかを調べます。回数はキーに値を対応させる `Map` に、色の種類は重複を取り除く `Set` に記録します。
@@ -163,6 +163,39 @@ fn main() effects { Console } {
 ```
 
 `front()`、`back()`、`get(i)` は要素を取り出さずに参照し、対象の要素がなければ `None` を返します。`iter()` と `for` は先頭から末尾に進みます。`iterator.to_deque()` はその順に並べた両端キューを作ります。
+
+## 構造体の配列を列ごとに持つ
+
+`Soa[T]` は構造体 `T` の行を、フィールドごとの配列（列）に分けて持ちます。行として読み書きでき、`xs.x` で列を `Array[F64]` として取り出せます。列は複製せずに記憶域を共有するので、配列の一括演算をそのまま使えます。
+
+```shiki
+struct Particle { x: F64, vx: F64, id: Int }
+
+fn main() effects { Console } {
+  let mut ps: Soa[Particle] = Soa.new()
+  for i in 0..<3 {
+    ps = ps.push(Particle { x: i.to_f64(), vx: 0.5, id: i })
+  }
+  let before = ps
+  ps.x = ps.x.add_scaled(2.0, ps.vx)
+  ps[1].id = 10
+  println(ps.x)
+  println(ps[1])
+  println(before.x)
+}
+```
+
+```text title="実行結果"
+[1, 2, 3]
+Particle { id: 10, vx: 0.5, x: 2 }
+[0, 1, 2]
+```
+
+- `Soa.from_array(rows)` は配列の行から、`Soa.from_columns(Particle { x: xs, vx: vs, id: ids })` は列から作ります。列の長さが異なると実行時エラーです。
+- `xs.f = column` は 1 本の列だけを置き換え、他の列は以前の値と共有したままにします。長さが行数と異なると実行時エラーです。
+- `len()`、`is_empty()`、`get(i)`、`push(row)`、`pop()`、`iter()`、`for`、`to_array()`、`==` は配列と同じ意味です。
+- `T` は構造体に限ります。`Soa` は prelude の型ではないので、同じ名前の型を宣言するとそちらが優先されます。
+- `DataFrame` との変換は `data.series("x", ps.x)` と `Soa.from_columns(... df.float_values("x")? ...)` で列のまま行えます。詳しくは [ADR 0109](https://github.com/ks250206/shiki-lang/blob/main/specification/0109-soa-layout.md) を参照してください。
 
 ## 優先度付きキューで最短距離を求める
 

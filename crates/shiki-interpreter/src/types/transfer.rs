@@ -81,9 +81,13 @@ impl Globals<'_> {
                     (k.as_ref(), template, required),
                     (v.as_ref(), template, required),
                 ]),
-                Ty::Option(t) | Ty::Set(t) | Ty::EnumSet(t) | Ty::Array(t) | Ty::Sized(t, _) => {
-                    pending.push((t, template, required))
-                }
+                // A struct of arrays is its columns, each an Array (ADR 0109).
+                Ty::Option(t)
+                | Ty::Set(t)
+                | Ty::EnumSet(t)
+                | Ty::Array(t)
+                | Ty::Sized(t, _)
+                | Ty::Soa(t) => pending.push((t, template, required)),
                 // Workers only share the synchronized handle. Its contents
                 // cross the lock by value, so even for Sync require only Send.
                 Ty::Shared(_, t) => pending.push((t, template, "Send")),

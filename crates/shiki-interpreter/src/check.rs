@@ -110,6 +110,13 @@ impl Checked<'_> {
         self.types.get(&span)
     }
 
+    /// Updates of collections and structs that copy their operand, with
+    /// the reason, in the functions of files accepted by `include`
+    /// (`shiki build --explain`, ADR 0105).
+    pub fn copy_report(&self, include: &dyn Fn(usize) -> bool) -> Vec<crate::CopyNote> {
+        crate::uniqueness::report(self, &self.definitions, include)
+    }
+
     /// Free variables captured at this closure, including values forwarded
     /// to nested closures. The iteration order is unspecified.
     pub fn closure_captures(&self, span: Span) -> impl Iterator<Item = &str> {
@@ -127,7 +134,8 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
 
 pub(crate) fn check_with_layout(program: &Program, layout: ModuleLayout) -> Fallible<Checked<'_>> {
     let mut holes = vec![];
-    let result = infer_program(program, layout, &mut holes, None)?;
+    let result =
+        infer_program(program, layout, &mut holes, None).map_err(|d| located(program, d))?;
     if let Some(hole) = holes.first() {
         return Err(hole_error(hole));
     }
@@ -144,8 +152,16 @@ pub struct Hole {
 /// Incomplete programs never escape this API as executable Checked values.
 pub fn inspect(program: &Program) -> Fallible<Vec<Hole>> {
     let mut holes = vec![];
-    infer_program(program, ModuleLayout::ByFile, &mut holes, None)?;
+    infer_program(program, ModuleLayout::ByFile, &mut holes, None)
+        .map_err(|d| located(program, d))?;
     Ok(holes)
+}
+
+/// Report an error in generated layout code at the record that produced it
+/// (ADR 0108), never at a synthetic span without source text.
+fn located(program: &Program, mut d: Diagnostic) -> Diagnostic {
+    d.span = program.origin(d.span);
+    d
 }
 
 fn hole_error(hole: &Hole) -> Diagnostic {
@@ -165,6 +181,7 @@ pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
         errors.push(d);
     }
     errors.extend(holes.iter().map(hole_error));
+    let mut errors: Vec<_> = errors.into_iter().map(|d| located(program, d)).collect();
     errors.sort_by_key(|d| d.span);
     errors
 }
@@ -593,6 +610,10 @@ fn infer_program<'a>(
                     record_err(span, d);
                     continue;
                 }
+                if let Err(d) = globals.soa_rows(&ty, span) {
+                    record_err(span, d);
+                    continue;
+                }
                 types.insert(span, ty);
             }
             if let Some((_, err)) = first_err {
@@ -711,6 +732,15 @@ fn infer_program<'a>(
         }
         return Err(first);
     }
+    // Only plain data moves: releasing a resource, closure or iterator at
+    // its last use instead of at scope exit would be observable.
+    let mut moves = crate::uniqueness::moves(program, &definitions);
+    moves.retain(|span| {
+        types
+            .get(span)
+            .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
+    });
+    globals.moves = moves;
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.enum_layouts = enum_layouts;
@@ -837,6 +867,7 @@ fn builds(expected: &Ty, method: &str) -> bool {
             )
             | (Ty::EnumMap(..), "set" | "with")
             | (Ty::Deque(_), "push_back" | "push_front")
+            | (Ty::Soa(_), "push")
     )
 }
 
@@ -1045,7 +1076,12 @@ impl Checker<'_> {
             .chain(self.globals.operations.keys())
             .map(|k| display_name(k));
         if let Some((owner, member)) = target.rsplit_once('.') {
-            let builtin = crate::prelude::namespace_members(owner);
+            // A user's own `Soa` type replaces the built-in one (ADR 0109).
+            let builtin = if owner == "Soa" && self.globals.declares(owner) {
+                &[]
+            } else {
+                crate::prelude::namespace_members(owner)
+            };
             let prefix = format!("{owner}.");
             let mut members: Vec<String> = builtin.iter().map(|m| (*m).to_owned()).collect();
             members.extend(declared.filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned)));
@@ -1146,6 +1182,7 @@ impl Checker<'_> {
         }
         let mut methods: Vec<&str> = crate::prelude::METHODS
             .iter()
+            .chain(crate::prelude::SOA_METHODS)
             .copied()
             .filter(|m| crate::prelude::signature(ty, m, |_| Ty::Unit).is_some())
             .collect();
@@ -1639,6 +1676,10 @@ impl Checker<'_> {
                             format!("'{}' is immutable", name.text),
                         ));
                     }
+                    // Code generators choose a place's lowering by its type.
+                    if !path.is_empty() {
+                        self.types.push((name.span, ty.clone()));
+                    }
                     // Projections are checked left to right, matching the
                     // order in which their indices are evaluated.
                     let mut diverges = false;
@@ -1647,7 +1688,8 @@ impl Checker<'_> {
                         ty = self.inf.resolve(&ty);
                         ty = match step {
                             Place::Index(i) => match ty {
-                                Ty::Array(elem) => {
+                                // `xs[i] = row` writes one element per column.
+                                Ty::Array(elem) | Ty::Soa(elem) => {
                                     diverges |= self.expect(i, &Ty::Int)? == Ty::Never;
                                     *elem
                                 }
@@ -2581,6 +2623,9 @@ impl Checker<'_> {
             let sig = Ty::pure_fn(vec![Ty::Int], Box::new(Ty::Option(Box::new(Ty::Char))));
             return self.apply(name, sig, args);
         }
+        if name.text.starts_with("Soa.") && !self.globals.declares("Soa") {
+            return self.soa_constructor(name, args, hint);
+        }
         if name.text == "Deque.new" {
             arity(name, 0, args.len())?;
             return Ok(Ty::Deque(Box::new(self.inf.fresh())));
@@ -2772,6 +2817,10 @@ impl Checker<'_> {
     }
 
     fn field_type(&self, owner: &Ty, field: &Name) -> Fallible<Ty> {
+        // A field of a struct of arrays is its column (ADR 0109).
+        if let Ty::Soa(row) = owner {
+            return Ok(Ty::Array(Box::new(self.field_type(row, field)?)));
+        }
         let Ty::Named(record, args) = owner else {
             return Err(invalid(field.span, ".", owner));
         };
@@ -2807,6 +2856,23 @@ impl Checker<'_> {
     /// records only change through `try_from`, affine records and records
     /// with private fields only in their module. Tuples are rebuilt whole.
     fn assigned_field(&mut self, owner: &Ty, field: &Name) -> Fallible<Ty> {
+        // Replacing a column writes that field of every row, so it obeys the
+        // rules of a field assignment of the row (ADR 0109).
+        if let Ty::Soa(row) = owner {
+            if let Ty::Named(record, _) = row.as_ref()
+                && self.globals.guarded(record)
+            {
+                return Err(Diagnostic::new(
+                    "SHK-T012",
+                    field.span,
+                    format!(
+                        "a column write skips the invariant of {}; assign whole rows validated by try_from",
+                        display_name(record)
+                    ),
+                ));
+            }
+            return Ok(Ty::Array(Box::new(self.assigned_field(row, field)?)));
+        }
         let Ty::Named(record, _) = owner else {
             return Err(invalid(field.span, ".", owner));
         };
@@ -2837,6 +2903,85 @@ impl Checker<'_> {
         Ok(ty)
     }
 
+    /// `Soa.new()`, `Soa.with_capacity(n)`, `Soa.from_array(rows)` and
+    /// `Soa.from_columns(S { f: column, .. })` (ADR 0109). The row type is
+    /// checked to be a struct once inference resolves it.
+    fn soa_constructor(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {
+        let row = self.inf.fresh();
+        if let Some(Ty::Soa(expected)) = hint.map(|t| self.inf.resolve(t)) {
+            self.inf.try_unify(&expected, &row);
+        }
+        let soa = Ty::Soa(Box::new(row.clone()));
+        match name.text.as_str() {
+            "Soa.new" => {
+                arity(name, 0, args.len())?;
+                Ok(soa)
+            }
+            "Soa.with_capacity" => {
+                self.apply(name, Ty::pure_fn(vec![Ty::Int], Box::new(soa)), args)
+            }
+            "Soa.from_array" => {
+                let rows = Ty::Array(Box::new(row));
+                self.apply(name, Ty::pure_fn(vec![rows], Box::new(soa)), args)
+            }
+            "Soa.from_columns" => {
+                arity(name, 1, args.len())?;
+                let arg = &args[0];
+                let ExprKind::Struct(n, fields) = &arg.kind else {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        arg.span,
+                        "Soa.from_columns expects a struct literal whose fields are columns, as in Soa.from_columns(P { x: xs, y: ys })",
+                    ));
+                };
+                let Some(record) = self.globals.records.get(&n.text) else {
+                    return Err(unknown(n));
+                };
+                // Columns skip the invariant of every row, as column writes do.
+                if self.globals.guarded(&n.text) {
+                    return Err(Diagnostic::new(
+                        "SHK-T012",
+                        n.span,
+                        format!(
+                            "columns cannot be checked by the invariant of {0}; use Soa.from_array with rows built by {0}.try_from",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                self.record_literal(&n.text, n.span)?;
+                let missing = record.keys().cloned().collect::<Vec<_>>();
+                let owner = if n.type_args.is_empty() {
+                    self.globals.instantiate(&n.text, &mut self.inf)
+                } else {
+                    self.globals.ty(
+                        &Type::Named(n.name.clone(), n.type_args.clone()),
+                        self.scope,
+                    )?
+                };
+                self.inf.unify(&row, &owner, n.span)?;
+                let mut seen = HashSet::new();
+                let mut diverges = false;
+                for (field, value) in fields {
+                    unique(&mut seen, field)?;
+                    let column = Ty::Array(Box::new(self.field_type(&owner, field)?));
+                    self.field_reference(&owner, field, &column);
+                    diverges |= self.expect(value, &column)? == Ty::Never;
+                }
+                if let Some(missing) = missing.iter().filter(|k| !seen.contains(*k)).min() {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        arg.span,
+                        format!("missing column '{missing}'"),
+                    ));
+                }
+                let soa = self.inf.resolve(&soa);
+                self.types.push((arg.span, soa.clone()));
+                Ok(if diverges { Ty::Never } else { soa })
+            }
+            _ => Err(unknown(name)),
+        }
+    }
+
     /// Literals, updates and field writes construct a value of `record`.
     fn record_literal(&self, record: &str, site: Span) -> Fallible<()> {
         if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
@@ -2862,6 +3007,10 @@ impl Checker<'_> {
     /// Resolve a field name to its declaration and type for editors. A
     /// field written by a statement has no enclosing expression of its own.
     fn field_reference(&mut self, owner: &Ty, field: &Name, ty: &Ty) {
+        let owner = match owner {
+            Ty::Soa(row) => row.as_ref(),
+            _ => owner,
+        };
         if let Ty::Named(record, _) = owner
             && let Some(decl) = self.globals.field_declaration(record, &field.text)
         {
@@ -3739,7 +3888,8 @@ impl Checker<'_> {
                         let idx = self.expect(index, &key)?;
                         if idx == Ty::Never { Ty::Never } else { *val }
                     }
-                    Ty::Array(t) => {
+                    // `xs[i]` of a struct of arrays reassembles the row.
+                    Ty::Array(t) | Ty::Soa(t) => {
                         let idx = self.expect(index, &Ty::Int)?;
                         if idx == Ty::Never { Ty::Never } else { *t }
                     }
@@ -4044,6 +4194,7 @@ impl Checker<'_> {
                     | Ty::Iterator(t)
                     | Ty::Deque(t)
                     | Ty::BinaryHeap(t)
+                    | Ty::Soa(t)
                     | Ty::Set(t)
                     | Ty::EnumSet(t)
                     | Ty::Map(t, _)

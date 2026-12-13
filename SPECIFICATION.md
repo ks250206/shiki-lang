@@ -186,6 +186,8 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 接尾辞のない整数リテラルは、`let b: U8 = 200`、引数、構造体のフィールド、戻り値、配列の要素、`if` と `match` の分岐の値のように期待される型が固定幅整数なら、範囲内のときその型になる。範囲外（`let b: U8 = 256`、`let x: I8 = 128`）は `SHK-T001`。`-128` のように負号を伴うリテラルは符号を含めて検査する。リテラルは `Int` の範囲で書くため、`Int.MAX` を超える値には接尾辞が要る。演算子のオペランドとマクロの戻り値は対象外で、同じ型どうしの演算を求める規則は変えない。
 
+ビットとバイトの配置は宣言で書く。`@bitfield(U16Be, msb0)` の構造体は背後の符号なし整数（`U8`〜`U64`、またはエンディアン付きの `U16Be` など）とビット順（`lsb0`／`msb0`）を指定し、`Bool` と `U8`〜`U64` のフィールドを `@bits(幅)`・`@bits(幅, at = 位置)` で並べる。幅の超過、背後の型からのはみ出し、重なりはコンパイル時の `SHK-T001`。値は `T.try_from(...)`、`T.from_bits(b)`、`x.with_f(v)`、`T.from_bytes(bytes)` が `Result[T, String]` で作り、収まらない値や 0 でない未使用ビットを黙って切り捨てずに `Err` にする。構造体リテラルは `SHK-T012`。`x.to_bits()` は背後の型の値、エンディアン付きなら `x.to_bytes()` が固定長の `Array[Int]` を返す。`@packet` の構造体は `U8`、`I8`、`Bool`、エンディアン付き整数、先に宣言したビットフィールドとパケットをバイト境界に並べ、`to_bytes`、長さと各バイトを検査する `T.from_bytes`、`T.byte_len()` を持つ。`U16Be`、`U16Le`、`U32Be`、`U32Le`、`U64Be`、`U64Le`、`I16Be`、`I16Le`、`I32Be`、`I32Le`、`I64Be`、`I64Le` は対応する固定幅整数の透過的な別名で、バイト順は配置の宣言にだけ意味を持つ（同名の型を宣言したモジュールではその型を指す）。バイト列は `std.binary` の `read_uN_be` などと同じ並び（[ADR 0108](specification/0108-bitfields-and-endian-integers.md)）。
+
 ### 2.4 式と制御
 
 if、match、ブロックは式。両分岐の型が一致するか Never から変換可能でなければならない。else がない if は Unit のみ。while / for は Unit、loop は break の値の統一型。return は Never として制御移動。match は順序付きで最初に一致するアームを選ぶ。到達不能アームは診断し、網羅性が証明できない場合はエラー（ガード付きアームは一般に網羅性に寄与しない）。
@@ -273,6 +275,8 @@ v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを�
 
 Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械で遅延走査を行う（0048）。無限ストリームの collect は利用者が有限性を管理する。
 
+`Soa[T]` は構造体 `T` の行の並びを、フィールドごとの配列（列）で持つ組み込みの総称型である（Edition 2026 の prelude の外）。`Soa.new()`、`Soa.with_capacity(n)`、`Soa.from_array(rows)`、`Soa.from_columns(T { f: column, … })` で作り、行の `xs[i]`、`get`、`push`、`pop`、`iter`、`to_array`、`==` と、列の `xs.f`（記憶域を共有する `Array[F]`）、`xs.f = column`、`xs.f[i] = v` を持つ。書き込みは変更した列だけを複製し、別名とスナップショットは変わらない。`T` は affine でない具体的な構造体に限り、不変条件を持つ構造体の列は書き換えられない。`std.data` の `DataFrame` とは列のまま受け渡す（[ADR 0109](specification/0109-soa-layout.md)）。
+
 ## 4. 関数・データ・モジュール
 
 関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは immutable 値を値として捕捉し、可変状態の共有は明示 Cell 等に制限する。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
@@ -326,7 +330,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 | Tensor/Buffer | GC 管理ハンドル＋連続メモリ。CPU/GPU の大領域は専用 allocator |
 | Resource[T] | file/socket/device 等の明示的クローズ、GC finalizer に依存しない |
 
-実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
+実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。処理系は局所変数を最後に読む箇所で値を移動し、ほかに持ち主のない配列・Map・Set・キュー・構造体を上書き更新する（`push`、`insert`、フィールドや要素への代入、更新構文）。最後の使用は関数ごとの生存解析で推論し、分岐、ループの次の反復、クロージャーの捕捉、`defer`、事後条件、関数やタスクへの引数を考慮する。コピーの要否は実行時の参照の数で決まるので、推論は性能だけに影響する。解放が観測できる値（クロージャー、イテレーター、リソース、型引数）は移動せず、有効範囲の終わりまで保持する。一意性の注釈はユーザーのコードにも標準ライブラリにも設けない。`shiki build --target native --explain` は更新がコピーになる箇所と理由を `SHK-B005` で示す（[ADR 0105](specification/0105-uniqueness-inference.md)）。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
 
 決定論的リソース管理には `using`/ `defer`（0048）またはスコープ付き API を用いる。解放は正常終了・エラー伝播・キャンセルで実行する。二重 close/use-after-close を防ぐため、リソースに限定してアフィン型（消費は高々一度）を使う。GC と型によるリソース管理は共存する。
 
@@ -400,7 +404,7 @@ v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各�
 
 `shiki prove` は、要素が `Int` と `Bool` の配列を作る・書き換えるコードも検証する。対象は配列リテラル、`push`、`concat`、`slice`、`let mut` の配列、`a[j] = v` である。配列は値で、仮引数は常に入力の値を表す。`a.is_permutation_of(b)` は、同じ要素が同じ個数ずつあることを表す述語で、実行時にも評価する。検証では多重集合を公理なしの 1 段の展開で扱う（[ADR 0083](specification/0083-prove-arrays.md)）。
 
-`shiki prove` は、文字列、`Map` と `Set`、`EnumSet` と `EnumMap`、固定幅整数とビット演算、invariant 付きの構造体と `newtype` も扱う。文字列は Unicode 文字列の理論で表し、`s.len()` は UTF-8 のバイト数ではなくスカラー値の個数として実行時と一致させる。`Map` と `Set` は表と長さの組で、長さはキーの有無が変わるときだけ変わる。`EnumSet[E]` は列挙子数 `N` のビットベクトル `(_ BitVec N)` で、`EnumMap[E, T]` は有限定義域 `D_e` 上の配列 `(Array D_e V)` で正確に表し、`m[e]` は常にトラップしない。固定幅整数はその幅のビットベクトルで、桁あふれ、ゼロ除算、範囲外のシフトを実行時と同じ検証条件にする。`S.try_from(...)` は不変条件が成り立つときだけ `Ok` になり、`unwrap` は `Some`／`Ok` であることを検証条件にする。反例は、入力の Map・Set を実在する有限の値に制限して確かめたものだけを報告する（[ADR 0092](specification/0092-prove-rich-types.md)、[ADR 0110](specification/0110-enum-set-and-map.md)）。
+`shiki prove` は、文字列、`Map` と `Set`、`EnumSet` と `EnumMap`、固定幅整数とビット演算、invariant 付きの構造体と `newtype` も扱う。文字列は Unicode 文字列の理論で表し、`s.len()` は UTF-8 のバイト数ではなくスカラー値の個数として実行時と一致させる。`Map` と `Set` は表と長さの組で、長さはキーの有無が変わるときだけ変わる。`EnumSet[E]` は列挙子数 `N` のビットベクトル `(_ BitVec N)` で、`EnumMap[E, T]` は有限定義域 `D_e` 上の配列 `(Array D_e V)` で正確に表し、`m[e]` は常にトラップしない。固定幅整数はその幅のビットベクトルで、桁あふれ、ゼロ除算、範囲外のシフトを実行時と同じ検証条件にする。`S.try_from(...)` は不変条件が成り立つときだけ `Ok` になり、`unwrap` は `Some`／`Ok` であることを検証条件にする。反例は、入力の Map・Set を実在する有限の値に制限して確かめたものだけを報告する（[ADR 0092](specification/0092-prove-rich-types.md)、[ADR 0110](specification/0110-enum-set-and-map.md)）。ビットフィールドの入力はフィールドの上限を仮定し、`to_bits`、`from_bits`、`with_<フィールド>` は配置から直接ビットベクトルの式にするので、往復や書き込みの成否を証明できる（[ADR 0108](specification/0108-bitfields-and-endian-integers.md)）。
 
 `shiki prove --proof-terms --trust checked|solver` は、線形整数のカーネルで閉じない VC（非線形算術、量化子、配列、列挙型、再帰関数）にも独立に検査した証拠を求める。関数ごとに `kernel`、`lean-checked`（出力した Lean 4 の定理をタクティクで閉じた）、`proof-tree-checked`（Z3 の証明木を Shiki が推論ごとに再検査した）、`solver-trusted`（`--solver z3|cvc5|z3,cvc5` の全ソルバーが unsat）の最も強い段階を報告し、スキーマ 3 の証明書に記録する。カーネル以外を `kernel_checked` と表示することはない。`--emit-lean` は一般の VC も Lean 4 の定理として出力し、閉じなかった定理だけを `sorry` にして数を報告する。`formal/Shiki/Semantics.lean` は純粋な整数・真偽値・分岐の核について、VC の妥当性から事後条件の成立を導く健全性定理を `sorry` なしで示す（[ADR 0095](specification/0095-proof-terms-and-lean4-export.md)）。
 

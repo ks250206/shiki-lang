@@ -274,6 +274,14 @@ impl Server {
             if p["context"]["includeDeclaration"] == true {
                 refs.insert(0, target);
             }
+            // Generated layout code (ADR 0108) stands for its record.
+            let mut sites: Vec<Span> = vec![];
+            for site in refs.into_iter().map(|s| program.origin(s)) {
+                if !sites.contains(&site) {
+                    sites.push(site);
+                }
+            }
+            let refs = sites;
             return Some(Value::Array(
                 refs.into_iter()
                     .map(|s| {
@@ -284,11 +292,13 @@ impl Server {
             ));
         }
         if method == "textDocument/definition" {
-            let target = decl?;
+            let target = program.origin(decl?);
             let (file, source) = &files[target.file];
             return Some(json!({"uri":file,"range":range(source,target)}));
         }
-        let label = decl.map(|d| &files[d.file].1[d.start..d.end]);
+        let label = decl
+            .filter(|d| !d.is_synthetic())
+            .and_then(|d| files[d.file].1.get(d.start..d.end));
         let ty = ty?;
         let detail = match label {
             Some(n) => format!("{n}: {ty}"),
@@ -471,6 +481,7 @@ impl Server {
                 "EnumMap",
                 "Deque",
                 "BinaryHeap",
+                "Soa",
                 "Csv",
                 "Json",
                 "Toml",
@@ -534,7 +545,10 @@ impl Server {
                 "Mutex",
                 "Semaphore",
                 "Atomic",
-            ] {
+            ]
+            .into_iter()
+            .chain(shiki_syntax::ENDIAN_TYPES.iter().copied())
+            {
                 add(name, 7);
             }
             for name in [

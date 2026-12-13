@@ -211,6 +211,11 @@ fn compare_execution_and_trap_spans() {
         "lemmas",
         "bulk-arrays",
         "closure-kernels",
+        "uniqueness",
+        "uniqueness-direct",
+        "bitfields",
+        "soa",
+        "soa-direct",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -238,6 +243,9 @@ fn compare_execution_and_trap_spans() {
         "traits",
         "prove-arrays",
         "induction",
+        "bitfields",
+        "prove-bitfields",
+        "layouts/main",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }

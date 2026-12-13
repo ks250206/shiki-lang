@@ -1,0 +1,65 @@
+// Uniqueness inference (ADR 0105) on the typed native lowering: arrays and
+// strings move at their last use and grow in place only when unshared.
+fn appended(xs: Array[Int], x: Int) -> Array[Int] {
+  xs.push(x)
+}
+
+fn joined(xs: Array[Int], ys: Array[Int]) -> Array[Int] {
+  xs.concat(ys)
+}
+
+fn show(xs: Array[Int]) -> String {
+  let mut text = "["
+  let mut i = 0
+  while i < xs.len() {
+    if i > 0 {
+      text = text + ", "
+    }
+    text = text + xs[i].to_string()
+    i += 1
+  }
+  text + "]"
+}
+
+fn label(name: String, n: Int) -> String {
+  let prefix = name
+  prefix + "#" + n.to_string()
+}
+
+fn main() effects { Console } {
+  let base = [1, 2, 3]
+  let alias = base
+  let grown = appended(base, 4)
+  println(show(alias))
+  println(show(grown))
+
+  let xs = [10, 20]
+  let ys = xs.push(30)
+  let zs = xs.push(40)
+  println(show(xs) + " " + show(ys) + " " + show(zs))
+  let ws = zs.push(zs.len())
+  println(show(ws))
+  let first = ws.take(ws.len() - 1)
+  println(show(first))
+
+  let mut acc = []
+  for i in 0..<5 {
+    acc = appended(acc, i * i)
+  }
+  let both = joined(acc, acc)
+  println(show(acc) + " " + show(both))
+
+  let seed = [7]
+  let mut outs = 0
+  for i in 0..<3 {
+    let next = seed.push(i)
+    outs += next.len()
+  }
+  println(show(seed) + " " + outs.to_string())
+
+  let name = "node"
+  let tagged = label(name, 3)
+  println(name + " " + tagged)
+  let last = grown[grown.len() - 1]
+  println(last)
+}

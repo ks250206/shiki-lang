@@ -57,6 +57,26 @@ square.shiki:3:3: note[SHK-B004]: native code uses the full runtime because of a
 
 この例では、配列を直接回す `for x in xs` を `for i in 0..<xs.len()` に書き換えると速い経路に入ります。
 
+## 値のコピーが起きる場所を確かめる
+
+配列や構造体は値なので、更新しても別の変数から見た値は変わりません。処理系は変数を最後に使う箇所で値を移動し、ほかに持ち主がいなければ `push` や `insert`、フィールドへの代入をコピーせずにその場で行います。関数に渡した配列や、ループで更新する構造体のフィールドも対象です。注釈は要りません。
+
+`--explain` は、更新がコピーになる箇所と理由を `SHK-B005` の注記で示します。
+
+```shiki
+fn main() effects { Console } {
+  let xs = [1, 2]
+  let ys = xs.push(3)
+  println((xs, ys))
+}
+```
+
+```text
+copies.shiki:3:12: note[SHK-B005]: xs.push(..) copies 'xs' instead of updating it in place: 'xs' is used again at line 4
+```
+
+理由には、後でまた使う（`used-later`）、ループの次の反復で使う（`next-iteration`）、別の変数と共有している（`shared`）、呼び出し元がまだ使う引数（`argument`）、`for` が古い値を走査中（`iterated`）、クロージャーの捕捉、`defer`、事後条件などがあります。`--format json` では各行が診断の JSON で、`copy` フィールドに変数、更新、理由、関係する位置が入ります。コピーしても結果は同じなので、注記は性能を調べるときだけ気にすれば十分です。詳しい規則は [ADR 0105](https://github.com/ks250206/shiki-lang/blob/main/specification/0105-uniqueness-inference.md) にあります。
+
 [実行時間の測定と ABI](../profile/) では、ビルド時の情報を JSON に保存して照合する方法を紹介します。
 
 ## 変更のないネイティブビルドを省く

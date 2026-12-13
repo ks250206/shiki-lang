@@ -1,0 +1,140 @@
+// Struct of arrays (ADR 0109): rows in, rows out, one Array per field.
+// Every write copies only the column it changes, so aliases and snapshots
+// never observe it. All four targets must print the same text.
+import std.data as data
+
+struct Particle { x: F64, y: F64, vx: F64, vy: F64, id: Int }
+struct Tag { name: String, on: Bool, mark: Char }
+struct Point { x: Int, y: Int }
+struct Body { pos: Point, label: String }
+struct Pair[A, B] { left: A, right: B }
+struct World { ps: Soa[Particle], step: Int }
+
+fn particle(i: Int) -> Particle {
+  let t = i.to_f64()
+  Particle { x: t, y: t * 2.0, vx: 0.5, vy: -0.25, id: i }
+}
+
+fn step(ps: Soa[Particle], dt: F64) -> Soa[Particle] {
+  let mut next = ps
+  next.x = next.x.add_scaled(dt, next.vx)
+  next.y = next.y.add_scaled(dt, next.vy)
+  next
+}
+
+fn main() effects { Console } {
+  // Construction: empty, by capacity, from rows and from columns.
+  let empty: Soa[Particle] = Soa.new()
+  println((empty, empty.len(), empty.is_empty(), empty.x, empty.get(0)))
+  let mut ps: Soa[Particle] = Soa.with_capacity(8)
+  for i in 0..<4 {
+    ps = ps.push(particle(i))
+  }
+  println(ps)
+  println((ps.len(), ps.is_empty(), ps[2], ps.get(3), ps.get(4), ps.get(-1)))
+  let rows = Soa.from_array([particle(7), particle(8)])
+  let cols = Soa.from_columns(Particle { x: [7.0, 8.0], y: [14.0, 16.0], vx: [0.5, 0.5], vy: [-0.25, -0.25], id: [7, 8] })
+  println((rows == cols, rows != cols, rows.to_array() == [particle(7), particle(8)]))
+  println(Soa.from_array([]) == empty)
+
+  // Columns are arrays that share storage; bulk operations apply directly.
+  let snapshot = ps
+  let xs = ps.x
+  ps = step(ps, 0.5)
+  println((ps.x, ps.y, xs, snapshot.x))
+  println((ps.vx.scale(2.0), ps.x.add(ps.y), ps.id))
+  ps.vx = ps.vx.scale(-1.0)
+  println((ps.vx, snapshot.vx))
+
+  // Row, column and element writes, also through a row.
+  ps[0] = Particle { x: -1.0, y: -2.0, vx: 0.0, vy: 0.0, id: 100 }
+  ps[1].id += 10
+  ps[2].x = 9.5
+  ps.id[3] *= 7
+  ps.y[3] -= 0.5
+  println(ps)
+  println(snapshot)
+
+  // Iteration, conversion and the persistent pop.
+  let mut total = 0
+  for p in ps {
+    total += p.id
+  }
+  println(total)
+  println(ps.iter().map(fn(p: Particle) { p.x + p.y }).collect())
+  println(ps.iter().filter(fn(p: Particle) { p.id > 10 }).count())
+  match ps.pop() {
+    Some((last, rest)) => println((last.id, rest.len(), ps.len())),
+    None => println("empty"),
+  }
+  let mut drained = ps
+  while let Some((p, rest)) = drained.pop() {
+    print(p.id)
+    print(" ")
+    drained = rest
+  }
+  println(drained.len())
+  println(drained.push(particle(5)))
+
+  // Equality compares rows: NaN never equals itself, -0.0 equals 0.0.
+  let nan = Soa.from_columns(Point { x: [1], y: [2] })
+  println((nan == Soa.from_array([Point { x: 1, y: 2 }]), nan == nan))
+  let floats = Soa.from_array([Particle { x: 0.0 / 0.0, y: -0.0, vx: 0.0, vy: 0.0, id: 0 }])
+  println((floats == floats, floats.y == [0.0]))
+
+  // Any field type: strings, booleans, chars, nested structs, generics.
+  let mut tags = Soa.from_array([Tag { name: "a", on: true, mark: 'x' }, Tag { name: "b", on: false, mark: 'y' }])
+  tags.name[1] = tags.name[1] + "!"
+  tags[0].on = false
+  println((tags, tags.on, tags.mark))
+  let mut bodies = Soa.from_array([Body { pos: Point { x: 1, y: 2 }, label: "p" }])
+  bodies[0].pos.x += 40
+  bodies.pos[0].y = 7
+  println((bodies, bodies.pos))
+  let pairs = Soa.from_array([Pair { left: 1, right: "one" }, Pair { left: 2, right: "two" }])
+  println((pairs.left, pairs.right, pairs[1]))
+
+  // Scalar loops read and write single column elements in place; a
+  // snapshot taken before the loop keeps the old columns.
+  let mut grid = Soa.from_columns(Point { x: [1, 2, 3, 4], y: [10, 20, 30, 40] })
+  let kept = grid
+  let mut acc = 0
+  for i in 0..<grid.x.len() {
+    grid.x[i] = grid.x[i] * 2 + grid.y[i]
+    grid.y[i] += 1
+    acc += grid.x[i]
+  }
+  let read = fn(k: Int) { kept.y[k] }
+  let mut seen = 0
+  for k in 0..<4 {
+    seen += read(k)
+  }
+  let mut heat = Soa.from_array([particle(1), particle(2), particle(3)])
+  for _ in 0..<3 {
+    for i in 0..<3 {
+      heat.vx[i] = heat.vx[i] * 0.5 - heat.x[i]
+    }
+  }
+  println((grid, kept, acc, seen, heat.vx, heat.x))
+
+  // A Soa inside a struct is written through the struct.
+  let mut world = World { ps: Soa.from_array([particle(1), particle(2)]), step: 0 }
+  let before = world
+  world.ps.x = world.ps.x.scale(10.0)
+  world.ps[1].id = 42
+  world.step += 1
+  println((world.ps.x, world.ps.id, world.step, before.ps.x, before.ps.id))
+
+  // Columns move between a Soa and a std.data DataFrame without rows.
+  let frame = data.frame([
+      data.Floats(data.series("x", ps.x)),
+      data.Ints(data.series("id", ps.id)),
+    ])
+  match frame {
+    Ok(df) => {
+      let loaded = Soa.from_columns(Point { x: df.int_values("id").unwrap(), y: df.int_values("id").unwrap() })
+      println((df.row_count(), df.column_names(), loaded.x, loaded.len()))
+    },
+    Err(e) => println(e),
+  }
+}

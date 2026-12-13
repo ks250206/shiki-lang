@@ -86,6 +86,16 @@ impl ScopeFrame {
         }
     }
 
+    /// Move a binding's value out at its last use (ADR 0105), leaving Unit.
+    /// A shared capture frame is immutable, so its value is copied.
+    #[inline]
+    pub(super) fn take(&mut self, key: &str) -> Option<Value> {
+        match self {
+            Self::Shared(m) => m.get(key).cloned(),
+            other => other.get_mut(key).map(|slot| std::mem::replace(slot, UNIT)),
+        }
+    }
+
     #[inline]
     pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         match self {
@@ -1000,6 +1010,11 @@ impl Vm<'_> {
                     && path.is_empty()
                     && !self.records_coverage()
                     && self.mutate_in_place(name, value, env)? => {}
+            Statement::Assign(name, path, op, value)
+                if op == "="
+                    && !path.is_empty()
+                    && !self.records_coverage()
+                    && self.mutate_place(name, path, value, env)? => {}
             Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
                 let index = if let Some(i) = index {
                     Some((self.expr(i, env)?, i.span))
@@ -1121,6 +1136,17 @@ impl Vm<'_> {
         Ok(())
     }
 
+    /// Whether this read is the last use of a local and moves its value
+    /// (ADR 0105). The debugger shows every binding, so it keeps them.
+    #[inline]
+    fn moves(&self, n: &Name) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.debugger.is_some() {
+            return false;
+        }
+        !self.globals.moves.is_empty() && self.globals.moves.contains(&n.span)
+    }
+
     /// Whether `shiki test --coverage-lcov` counts the evaluated expressions.
     fn records_coverage(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
@@ -1177,6 +1203,11 @@ impl Vm<'_> {
                     lookup(env, name).enum_map_set_in_place(k, v, value.span)?;
                     Ok(true)
                 }
+                (Value::Soa(..), "push", 1) => {
+                    let row = self.expr(&args[0], env)?;
+                    lookup(env, name).soa_push_in_place(row, value.span)?;
+                    Ok(true)
+                }
                 (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
                     let item = self.expr(&args[0], env)?;
                     let mut q = std::mem::replace(lookup(env, name), UNIT);
@@ -1188,6 +1219,53 @@ impl Vm<'_> {
                 _ => Ok(false),
             },
         }
+    }
+
+    /// `x.f[i] = x.f[i].push(v)` and the other updates of
+    /// [`Self::mutate_in_place`] on a field or an element (ADR 0105). The
+    /// containers on the path are copied only if shared, so the part is
+    /// updated in place exactly when the variable owns it uniquely.
+    fn mutate_place(
+        &mut self,
+        name: &Name,
+        path: &[Place],
+        value: &Expr,
+        env: &mut Env,
+    ) -> Result<bool, Exit> {
+        let Some((op, args)) = place_mutate(name, path, value) else {
+            return Ok(false);
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.debugger.is_some() {
+            return Ok(false);
+        }
+        // The indices are variables or literals, so evaluating them again
+        // on the general path below is unobservable.
+        let mut steps = Vec::with_capacity(path.len());
+        for place in path {
+            match place {
+                Place::Field(field) => steps.push(Step::Field(&field.text)),
+                Place::Index(i) => {
+                    steps.push(Step::Index(self.expr(i, env)?.integer(), i.span));
+                    lookup(env, name).check_place(&steps)?;
+                }
+            }
+        }
+        let supported = lookup(env, name)
+            .part(&steps)
+            .is_some_and(|part| part.updates_in_place(op, args.len()));
+        if !supported {
+            return Ok(false);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.expr(arg, env)?);
+        }
+        let span = value.span;
+        lookup(env, name).modify_place(&steps, span, |part| {
+            part.update_in_place(self, op, values, span)
+        })?;
+        Ok(true)
     }
 
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
@@ -1284,6 +1362,9 @@ impl Vm<'_> {
             | "BinaryHeap.max"
             | "BinaryHeap.min_by_key"
             | "BinaryHeap.max_by_key" => crate::queue::Queue::empty(&n.text, &args, span)?.value(),
+            "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
+                crate::soa::Soa::construct(&n.text, &args, span)?
+            }
             "Console.capture" | "Console.handle" => {
                 self.console.push(Console::new(&args));
                 let result = self.apply(&args[0], vec![], span);
@@ -1349,7 +1430,11 @@ impl Vm<'_> {
             Quantifier(..) => Value::Lit(Literal::Bool(true)),
             Lit(l) => Value::Lit(self.globals.literal(l, span)),
             Var(n) => {
-                if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
+                if self.moves(n)
+                    && let Some(v) = take(env, n)
+                {
+                    v
+                } else if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
                     v.clone()
                 } else {
                     match n.text.as_str() {
@@ -1387,12 +1472,16 @@ impl Vm<'_> {
                     && env.iter().rev().any(|s| s.get(&n.text).is_some())
                 {
                     let idx = self.expr(i, env)?;
-                    let container = env.iter().rev().find_map(|s| s.get(&n.text)).unwrap();
-                    container.index(&idx, i.span)?
+                    if self.moves(n) {
+                        take(env, n).unwrap().into_index(&idx, i.span)?
+                    } else {
+                        let container = env.iter().rev().find_map(|s| s.get(&n.text)).unwrap();
+                        container.index(&idx, i.span)?
+                    }
                 } else {
                     let container = self.expr(base, env)?;
                     let idx = self.expr(i, env)?;
-                    container.index(&idx, i.span)?
+                    container.into_index(&idx, i.span)?
                 }
             }
             Method(base, name, args) => {
@@ -1418,6 +1507,17 @@ impl Vm<'_> {
                         unreachable!()
                     };
                     crate::operations::string_method(s, &name.text, &eval_args, span)?
+                } else if let Var(v) = &base.kind
+                    && self.moves(v)
+                    && crate::uniqueness::late_receiver(base, args)
+                {
+                    // The receiver's last use follows the arguments (ADR 0105).
+                    let args = args
+                        .iter()
+                        .map(|arg| self.expr(arg, env))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let receiver = self.expr(base, env)?;
+                    self.method(receiver, name, args, span)?
                 } else {
                     let receiver = self.expr(base, env)?;
                     let args = args
@@ -1492,11 +1592,17 @@ impl Vm<'_> {
                 let no_dbg = true;
                 if no_dbg
                     && let Var(v) = &base.kind
+                    && self.moves(v)
+                    && let Some(val) = take(env, v)
+                {
+                    val.into_field(&n.text)
+                } else if no_dbg
+                    && let Var(v) = &base.kind
                     && let Some(val) = env.iter().rev().find_map(|s| s.get(&v.text))
                 {
                     val.field(&n.text)
                 } else {
-                    self.expr(base, env)?.field(&n.text)
+                    self.expr(base, env)?.into_field(&n.text)
                 }
             }
             #[cfg(not(target_family = "wasm"))]
@@ -1553,6 +1659,7 @@ impl Vm<'_> {
                         reusable.clear();
                         let matched = matches_pattern(pattern, &item, &mut reusable);
                         debug_assert!(matched, "checked irrefutable pattern");
+                        drop(item);
                     }
                     env.push(std::mem::replace(&mut reusable, ScopeFrame::new()));
                     vm.contract(&spec.invariants, env, "invariant")?;
@@ -1600,6 +1707,7 @@ impl Vm<'_> {
             Match(value, arms) => {
                 let v = self.expr(value, env)?;
                 let mut bindings = ScopeFrame::new();
+                let mut chosen = None;
                 for arm in arms {
                     bindings.clear();
                     if !matches_pattern(&arm.pattern, &v, &mut bindings) {
@@ -1617,13 +1725,18 @@ impl Vm<'_> {
                         }
                         continue;
                     }
-                    let result = self.expr(&arm.body, env);
-                    if pushed {
-                        env.pop();
-                    }
-                    return result;
+                    chosen = Some((arm, pushed));
+                    break;
                 }
-                unreachable!("checked exhaustive match")
+                let (arm, pushed) = chosen.expect("checked exhaustive match");
+                // The bindings hold their own references: release the
+                // scrutinee so that a bound payload can be updated in place.
+                drop(v);
+                let result = self.expr(&arm.body, env);
+                if pushed {
+                    env.pop();
+                }
+                return result;
             }
             Try(value) => {
                 let v = self.expr(value, env)?;
@@ -1645,6 +1758,11 @@ impl Vm<'_> {
             }
         })
     }
+}
+
+/// Move a local out of the innermost binding of its name (ADR 0105).
+fn take(env: &mut Env, name: &Name) -> Option<Value> {
+    env.iter_mut().rev().find_map(|s| s.take(&name.text))
 }
 
 fn lookup<'a>(env: &'a mut Env, name: &Name) -> &'a mut Value {
@@ -1809,19 +1927,7 @@ pub(crate) fn self_mutate<'a>(name: &Name, value: &'a Expr) -> Option<SelfMut<'a
             if matches!(&base.kind, ExprKind::Var(v) if v.text == name.text)
                 && args.iter().all(cannot_assign) =>
         {
-            let op = match (method.text.as_str(), args.len()) {
-                ("push", 1) => "push",
-                ("concat", 1) => "concat",
-                ("extend", 1) => "extend",
-                ("push_front", 1) => "push_front",
-                ("push_back", 1) => "push_back",
-                ("insert", 1 | 2) => "insert",
-                ("remove", 1) => "remove",
-                ("set", 2) => "set",
-                ("with", 2) => "with",
-                _ => return None,
-            };
-            Some(SelfMut::Method(op, args))
+            Some(SelfMut::Method(consuming(&method.text, args.len())?, args))
         }
         ExprKind::Binary(op, lhs, rhs)
             if op == "+"
@@ -1834,10 +1940,62 @@ pub(crate) fn self_mutate<'a>(name: &Name, value: &'a Expr) -> Option<SelfMut<'a
     }
 }
 
+/// The builtin updates that consume their receiver and can reuse its storage.
+fn consuming(method: &str, args: usize) -> Option<&'static str> {
+    Some(match (method, args) {
+        ("push", 1) => "push",
+        ("concat", 1) => "concat",
+        ("extend", 1) => "extend",
+        ("push_front", 1) => "push_front",
+        ("push_back", 1) => "push_back",
+        ("insert", 1 | 2) => "insert",
+        ("remove", 1) => "remove",
+        ("set", 2) => "set",
+        ("with", 2) => "with",
+        _ => return None,
+    })
+}
+
+/// Recognize `x.f[i] = x.f[i].push(...)` and the other updates of
+/// [`self_mutate`] on a field or an element of `x` (ADR 0105). Both sides
+/// must spell the same place, with variable or literal indices, so reading
+/// it twice is unobservable; the arguments cannot assign to a local.
+pub(crate) fn place_mutate<'a>(
+    name: &Name,
+    path: &[Place],
+    value: &'a Expr,
+) -> Option<(&'static str, &'a [Expr])> {
+    let ExprKind::Method(base, method, args) = &value.kind else {
+        return None;
+    };
+    if !args.iter().all(cannot_assign) || !same_place(name, path, base) {
+        return None;
+    }
+    Some((consuming(&method.text, args.len())?, args))
+}
+
+fn same_place(name: &Name, path: &[Place], e: &Expr) -> bool {
+    match (path.split_last(), &e.kind) {
+        (None, ExprKind::Var(v)) => v.text == name.text,
+        (Some((Place::Field(f), rest)), ExprKind::Field(inner, g)) => {
+            f.text == g.text && same_place(name, rest, inner)
+        }
+        (Some((Place::Index(i), rest)), ExprKind::Index(inner, j)) => {
+            let same = match (&i.kind, &j.kind) {
+                (ExprKind::Var(a), ExprKind::Var(b)) => a.text == b.text,
+                (ExprKind::Lit(Literal::Int(a)), ExprKind::Lit(Literal::Int(b))) => a == b,
+                _ => false,
+            };
+            same && same_place(name, rest, inner)
+        }
+        _ => false,
+    }
+}
+
 /// Expressions that cannot change a local variable while they are evaluated:
 /// no statements, loops or assignments (closures cannot capture mutable locals;
 /// pure single-tail blocks, `if` and `match` are allowed).
-fn cannot_assign(e: &Expr) -> bool {
+pub(crate) fn cannot_assign(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Closure(_) | ExprKind::Continue(_) => true,
         ExprKind::Call(_, args) | ExprKind::Array(args) => args.iter().all(cannot_assign),

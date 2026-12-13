@@ -14,6 +14,7 @@ const RUNTIME: &str = concat!(
     include_str!("javascript/runtime.mjs"),
     include_str!("javascript/basics.mjs"),
     include_str!("javascript/queue.mjs"),
+    include_str!("javascript/soa.mjs"),
     include_str!("javascript/science.mjs")
 );
 
@@ -76,6 +77,11 @@ impl Module {
         let mut mappings = ";".repeat(RUNTIME.lines().count());
         let mut previous = [0; 3];
         for span in &self.positions {
+            // Generated layout code (ADR 0108) has no source position.
+            if span.is_synthetic() {
+                mappings.push(';');
+                continue;
+            }
             let starts = &lines[span.file];
             let row = starts.partition_point(|&offset| offset <= span.start) - 1;
             let column = contents[span.file][starts[row]..span.start]

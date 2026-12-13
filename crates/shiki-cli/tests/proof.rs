@@ -1735,6 +1735,118 @@ fn nonlinear_timeouts_suggest_a_longer_limit_and_a_lemma() {
 
 #[test]
 #[ignore = "requires z3 (CI)"]
+fn bitfield_errors_are_proven_with_the_runtime_spelling_of_the_record() {
+    // With an import, linking qualifies the record as `@::Flags`; the
+    // runtime messages still say `Flags`, and so must the proof.
+    let layout = "import std.binary\n@bitfield(U8, lsb0)\nstruct Flags {\n  a: Bool,\n  @bits(3) b: U8,\n}\n";
+    for (message, status) in [
+        ("Flags: unused bits must be zero (mask 0xf0)", "proven"),
+        (
+            "@::Flags: unused bits must be zero (mask 0xf0)",
+            "disproven",
+        ),
+    ] {
+        let source = format!(
+            "{layout}fn f(bits: U8) -> Bool\n  requires bits == 16u8\n  ensures result\n{{\n  match Flags.from_bits(bits) {{\n    Ok(_) => false,\n    Err(e) => e == \"{message}\",\n  }}\n}}\n"
+        );
+        let out = run(&source, &["prove"], false);
+        assert_eq!(
+            result(&out)["functions"][0]["status"],
+            status,
+            "{message} {}",
+            result(&out)
+        );
+    }
+    for (message, status) in [
+        ("Flags.b: value does not fit in 3 bits", "proven"),
+        ("@::Flags.b: value does not fit in 3 bits", "disproven"),
+    ] {
+        let source = format!(
+            "{layout}fn f(x: Flags) -> Bool\n  ensures result\n{{\n  match x.with_b(8u8) {{\n    Ok(_) => false,\n    Err(e) => e == \"{message}\",\n  }}\n}}\n"
+        );
+        let out = run(&source, &["prove"], false);
+        assert_eq!(
+            result(&out)["functions"][0]["status"],
+            status,
+            "{message} {}",
+            result(&out)
+        );
+    }
+    // The program prints the same messages.
+    let main = format!(
+        "{layout}fn main() effects {{ Console }} {{\n  println(Flags.from_bits(16u8))\n  println(Flags.try_from(true, 1).unwrap().with_b(8u8))\n}}\n"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("main.shiki");
+    fs::write(&path, main).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Err(Flags: unused bits must be zero (mask 0xf0))\nErr(Flags.b: value does not fit in 3 bits)\n"
+    );
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn bitfield_example_verifies_bounds_packing_and_round_trips() {
+    let source = include_str!("../../../examples/prove-bitfields.shiki");
+    let out = run(source, &["prove"], false);
+    assert!(out.status.success(), "{}", result(&out));
+    let report = result(&out);
+    assert_eq!(report["status"], "verified");
+    let rows = report["functions"].as_array().unwrap();
+    let proven = rows.iter().filter(|r| r["status"] == "proven").count();
+    assert_eq!(proven, 7, "{report}");
+    // Generated conversions have no source and are not reported.
+    assert!(
+        rows.iter().all(|r| {
+            let name = r["function"].as_str().unwrap();
+            !name.contains("@from") && !name.contains("bits") && !name.starts_with("with_")
+        }),
+        "{report}"
+    );
+    // Wrong claims about the layout have real counterexamples.
+    let layout = &source[..source.find("// 0 <=").unwrap()];
+    for (claim, model) in [
+        // data_offset 8 sets the top bit.
+        (
+            "fn f(c: TcpControl) -> U16\nensures result < 32768u16\n{ c.to_bits() }",
+            "#x08",
+        ),
+        // Bit 0 is FIN, not SYN.
+        (
+            "fn f(c: TcpControl) -> Bool\nensures result == c.syn\n{ c.to_bits() & 1u16 != 0u16 }",
+            "c0_0",
+        ),
+        // with_ fails for 16.
+        (
+            "fn f(c: TcpControl, v: U8) -> Bool\nensures result\n{ c.with_data_offset(v).is_ok() }",
+            "c0_0",
+        ),
+    ] {
+        let out = run(&format!("{layout}{claim}"), &["prove"], false);
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "disproven", "{claim} {row}");
+        assert!(
+            row["counterexample"]["model"]
+                .as_str()
+                .unwrap()
+                .contains(model),
+            "{claim} {row}"
+        );
+    }
+    // Packets are byte arrays: their conversions are not modeled.
+    let packet = "@packet\nstruct P { a: U16Be }\nfn f(p: P) -> Int\nensures result == 2\n{ p.to_bytes().len() }";
+    let out = run(packet, &["prove"], false);
+    assert_eq!(result(&out)["functions"][0]["status"], "unknown");
+}
+
+#[test]
+#[ignore = "requires z3 (CI)"]
 fn rich_type_example_verifies() {
     let out = run(
         include_str!("../../../examples/prove-rich-types.shiki"),

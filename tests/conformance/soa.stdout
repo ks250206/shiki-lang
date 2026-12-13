@@ -1,0 +1,24 @@
+(Soa[], 0, true, [], None)
+Soa[Particle { id: 0, vx: 0.5, vy: -0.25, x: 0, y: 0 }, Particle { id: 1, vx: 0.5, vy: -0.25, x: 1, y: 2 }, Particle { id: 2, vx: 0.5, vy: -0.25, x: 2, y: 4 }, Particle { id: 3, vx: 0.5, vy: -0.25, x: 3, y: 6 }]
+(4, false, Particle { id: 2, vx: 0.5, vy: -0.25, x: 2, y: 4 }, Some(Particle { id: 3, vx: 0.5, vy: -0.25, x: 3, y: 6 }), None, None)
+(true, false, true)
+true
+([0.25, 1.25, 2.25, 3.25], [-0.125, 1.875, 3.875, 5.875], [0, 1, 2, 3], [0, 1, 2, 3])
+([1, 1, 1, 1], [0.125, 3.125, 6.125, 9.125], [0, 1, 2, 3])
+([-0.5, -0.5, -0.5, -0.5], [0.5, 0.5, 0.5, 0.5])
+Soa[Particle { id: 100, vx: 0, vy: 0, x: -1, y: -2 }, Particle { id: 11, vx: -0.5, vy: -0.25, x: 1.25, y: 1.875 }, Particle { id: 2, vx: -0.5, vy: -0.25, x: 9.5, y: 3.875 }, Particle { id: 21, vx: -0.5, vy: -0.25, x: 3.25, y: 5.375 }]
+Soa[Particle { id: 0, vx: 0.5, vy: -0.25, x: 0, y: 0 }, Particle { id: 1, vx: 0.5, vy: -0.25, x: 1, y: 2 }, Particle { id: 2, vx: 0.5, vy: -0.25, x: 2, y: 4 }, Particle { id: 3, vx: 0.5, vy: -0.25, x: 3, y: 6 }]
+134
+[-3, 3.125, 13.375, 8.625]
+3
+(21, 3, 4)
+21 2 11 100 0
+Soa[Particle { id: 5, vx: 0.5, vy: -0.25, x: 5, y: 10 }]
+(true, true)
+(false, true)
+(Soa[Tag { mark: x, name: a, on: false }, Tag { mark: y, name: b!, on: false }], [false, false], [x, y])
+(Soa[Body { label: p, pos: Point { x: 41, y: 7 } }], [Point { x: 41, y: 7 }])
+([1, 2], [one, two], Pair { left: 2, right: two })
+(Soa[Point { x: 12, y: 11 }, Point { x: 24, y: 21 }, Point { x: 36, y: 31 }, Point { x: 48, y: 41 }], Soa[Point { x: 1, y: 10 }, Point { x: 2, y: 20 }, Point { x: 3, y: 30 }, Point { x: 4, y: 40 }], 120, 100, [-1.6875, -3.4375, -5.1875], [1, 2, 3])
+([10, 20], [1, 42], 1, [1, 2], [1, 2])
+(4, [x, id], [100, 11, 2, 21], 4)

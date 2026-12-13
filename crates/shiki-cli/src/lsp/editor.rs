@@ -19,7 +19,8 @@ fn functions(program: &Program) -> impl Iterator<Item = &Function> {
         .functions
         .iter()
         .chain(program.impls.iter().flat_map(|i| &i.methods))
-        .filter(|f| f.body.span.end > f.name.span.end)
+        // Generated layout code (ADR 0108) has no source to edit or prove.
+        .filter(|f| !f.name.span.is_synthetic() && f.body.span.end > f.name.span.end)
 }
 
 fn valid_identifier(name: &str) -> bool {
@@ -89,7 +90,7 @@ impl Server {
             updated + (pos - old)
         };
         let shift = |mut s: Span| {
-            if s.file == 0 {
+            if s.file == 0 && !s.is_synthetic() {
                 s.start = map(s.start);
                 s.end = map(s.end);
             }
@@ -234,11 +235,19 @@ fn help(
     let Ty::Function(params, ret, _) = checked.type_at(f.name.span)? else {
         return None;
     };
-    let head = source
-        .get(f.name.span.start..f.body.span.start)?
-        .split_once('(')?
-        .0
-        .trim();
+    let head = if f.name.span.is_synthetic() {
+        // Generated layout code (ADR 0108): `Header@from_bytes` is called
+        // as `Header.from_bytes`.
+        let name = f.name.text.rsplit("::").next().unwrap_or(&f.name.text);
+        format!("fn {}", name.replace('@', "."))
+    } else {
+        source
+            .get(f.name.span.start..f.body.span.start)?
+            .split_once('(')?
+            .0
+            .trim()
+            .to_owned()
+    };
     let labels: Vec<_> = f
         .params
         .iter()
@@ -269,7 +278,11 @@ impl Server {
         {
             let (_, decl, _) = checked.symbol_at(0, name.span.start)?;
             let target = decl?;
-            let f = functions(&program).find(|f| f.name.span == target)?;
+            let f = program
+                .functions
+                .iter()
+                .chain(program.impls.iter().flat_map(|i| &i.methods))
+                .find(|f| f.name.span == target)?;
             let method = program
                 .impls
                 .iter()

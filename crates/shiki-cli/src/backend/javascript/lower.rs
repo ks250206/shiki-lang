@@ -85,7 +85,9 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         let id = format!("f{i}");
         lower.function(f, &id)?;
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
-        if name == "main" || f.name.public && !name.ends_with("@try_from") {
+        // Generated functions (`T@try_from`, `T@from_bytes`, ...) have no
+        // JavaScript name.
+        if name == "main" || f.name.public && !name.contains('@') {
             bindings::export(&mut lower.module, checked, f, &id, name)?;
         }
     }
@@ -1036,6 +1038,9 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
+                            format!("soaConstruct({}, [{a}][0], {pos})", quote(name))
+                        }
                         // Pure SplitMix64 draws; `Random.bytes` stays a host effect.
                         _ if name.starts_with("Random.")
                             && !matches!(name, "Random.bytes" | "Random.handle") =>
@@ -1158,6 +1163,10 @@ impl Lower<'_> {
                 }
                 let base = self.expr(base)?;
                 format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "))
+            }
+            // A field of a struct of arrays is its column (ADR 0109).
+            Field(v, n) if matches!(self.checked.type_at(v.span), Some(Ty::Soa(_))) => {
+                format!("soaColumn({}, {})", self.expr(v)?, quote(&n.text))
             }
             Field(v, n) => format!("{}.fields[{}]", self.expr(v)?, quote(&n.text)),
             Unary(op, v) if op == "yield" => {

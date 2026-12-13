@@ -20,12 +20,96 @@ fn scalar(ty: &Ty) -> Option<&'static str> {
     })
 }
 
+thread_local! {
+    /// The flat structs of the program being lowered: every field a direct
+    /// scalar, in field (name) order. A row is a Rust tuple in this order,
+    /// and a `Soa[T]` a tuple of one `Rc<Vec<_>>` column per field (ADR 0109).
+    static FLAT: RefCell<HashMap<String, Vec<(String, Ty)>>> = RefCell::new(HashMap::new());
+}
+
+/// Clears [`FLAT`] when lowering ends, also on an early return.
+struct FlatScope;
+
+impl FlatScope {
+    fn enter(checked: &Checked<'_>) -> Self {
+        let globals = &checked.globals;
+        let flat = globals
+            .records
+            .iter()
+            .filter(|(name, fields)| {
+                // Host records, affine and checked structs, exact numbers and
+                // newtypes keep the full runtime.
+                !name.starts_with('@')
+                    && !globals.affine.contains(*name)
+                    && !globals.guarded(name)
+                    && crate::value::exact_kind(name).is_none()
+                    && (1..=12).contains(&fields.len())
+                    && fields
+                        .iter()
+                        .all(|(k, t)| !k.starts_with('@') && scalar(t).is_some())
+            })
+            .map(|(name, fields)| {
+                let mut fields: Vec<_> =
+                    fields.iter().map(|(k, t)| (k.clone(), t.clone())).collect();
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                (name.clone(), fields)
+            })
+            .collect();
+        FLAT.with(|f| *f.borrow_mut() = flat);
+        Self
+    }
+}
+
+impl Drop for FlatScope {
+    fn drop(&mut self) {
+        FLAT.with(|f| f.borrow_mut().clear());
+    }
+}
+
+/// The fields of a flat struct type, in tuple order.
+fn flat(ty: &Ty) -> Option<Vec<(String, Ty)>> {
+    let Ty::Named(name, args) = ty else {
+        return None;
+    };
+    if !args.is_empty() || name == TUPLE {
+        return None;
+    }
+    FLAT.with(|f| f.borrow().get(name).cloned())
+}
+
+/// The tuple position of `field` in a flat struct, or in the row of a Soa.
+fn slot(ty: &Ty, field: &str) -> Option<usize> {
+    let row = match ty {
+        Ty::Soa(row) => row.as_ref(),
+        _ => ty,
+    };
+    flat(row)?.iter().position(|(k, _)| k == field)
+}
+
+/// A flat struct row as a Rust tuple type.
+fn row(ty: &Ty) -> Option<String> {
+    let fields = flat(ty)?;
+    let items: Vec<_> = fields.iter().map(|(_, t)| scalar(t).unwrap()).collect();
+    Some(format!("({},)", items.join(",")))
+}
+
 fn repr(ty: &Ty) -> Option<String> {
     match ty {
-        Ty::Array(item) => Some(format!("Rc<Vec<{}>>", scalar(item)?)),
+        Ty::Array(item) => Some(format!(
+            "Rc<Vec<{}>>",
+            scalar(item).map(String::from).or_else(|| row(item))?
+        )),
         // A vector is an array of its length (ADR 0107). A matrix is an
         // array of rows, outside the direct subset.
         Ty::Sized(item, dims) if dims.len() == 1 => Some(format!("Rc<Vec<{}>>", scalar(item)?)),
+        Ty::Soa(item) => {
+            let columns: Vec<_> = flat(item)?
+                .iter()
+                .map(|(_, t)| format!("Rc<Vec<{}>>", scalar(t).unwrap()))
+                .collect();
+            Some(format!("({},)", columns.join(",")))
+        }
+        Ty::Named(name, _) if name != TUPLE => row(ty),
         // Tuples of direct values are Rust tuples: returning several values
         // (an array and a scalar, say) no longer leaves the direct subset.
         Ty::Named(name, items) if name == TUPLE => {
@@ -100,6 +184,7 @@ pub(super) fn explain(checked: &Checked<'_>, entry: &str) -> Option<(Span, Strin
 
 fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool), (Span, String)> {
     let program = checked.program;
+    let _flat = FlatScope::enter(checked);
     // Only functions reachable from the entry are lowered: an imported module
     // may define others the direct subset cannot express (ADR 0090). A call
     // to a runtime builtin or a method from an impl block is itself rejected.
@@ -160,6 +245,8 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
             if matches!(ty, Ty::Function(..)) {
                 direct.callables.borrow_mut().push(n.text.clone());
             }
+            // A parameter's last use can move it (ADR 0105).
+            let id = if id == "_" { id } else { format!("mut {id}") };
             write!(code, ",{id}:{rust}").unwrap();
         }
         let Some(result) = repr(&sig.result) else {
@@ -241,7 +328,7 @@ impl Direct<'_> {
             let id = if n.text == "_" {
                 "_".into()
             } else {
-                local(&n.text)
+                format!("mut {}", local(&n.text))
             };
             write!(code, ",{id}:{}", repr(ty)?).unwrap();
         }
@@ -310,6 +397,8 @@ impl Direct<'_> {
                 "F64.E" => "std::f64::consts::E".into(),
                 "Int.MIN" | "I64.MIN" => "i64::MIN".into(),
                 "Int.MAX" | "I64.MAX" => "i64::MAX".into(),
+                // The last use of an array or string moves it (ADR 0105).
+                _ if self.moved(e) => format!("std::mem::take(&mut {})", local(&n.text)),
                 _ => format!("{}.clone()", local(&n.text)),
             },
             // A lemma call is a proof step, never run (ADR 0089).
@@ -343,6 +432,12 @@ impl Direct<'_> {
             }
             Call(n, a) if n.text == "format" && !self.functions.contains_key("format") => {
                 self.format(a, &at)?
+            }
+            Call(n, a)
+                if n.text.starts_with("Soa.") && !self.functions.contains_key(n.text.as_str()) =>
+            {
+                // Typed, so an unused empty Soa still has column types.
+                format!("{{let s:{rust}={};s}}", self.soa_new(&n.text, a, ty, &at)?)
             }
             Call(n, a) => {
                 let mut code = format!("f{}(d+1", self.functions.get(n.text.as_str())?);
@@ -381,14 +476,34 @@ impl Direct<'_> {
                 )
             }
             Field(base, n) => {
-                let Some(Ty::Named(name, _)) = self.checked.type_at(base.span) else {
-                    return None;
-                };
-                if name != TUPLE {
-                    return None;
+                let owner = self.checked.type_at(base.span)?;
+                if let Ty::Named(name, _) = owner
+                    && name == TUPLE
+                {
+                    let idx: usize = n.text.parse().ok()?;
+                    format!("(({}).{idx}.clone())", self.expr(base)?)
+                } else {
+                    // A field of a flat struct, or a column of a Soa (ADR 0109).
+                    let idx = slot(owner, &n.text)?;
+                    let base = if let Var(v) = &base.kind {
+                        local(&v.text)
+                    } else {
+                        format!("({})", self.expr(base)?)
+                    };
+                    format!("({base}.{idx}.clone())")
                 }
-                let idx: usize = n.text.parse().ok()?;
-                format!("(({}).{idx}.clone())", self.expr(base)?)
+            }
+            Struct(_, fields) => {
+                // Fields run in source order; the tuple is in field order.
+                let order = flat(ty)?;
+                let mut code = String::from("{");
+                for (field, value) in fields {
+                    let k = order.iter().position(|(f, _)| *f == field.text)?;
+                    write!(code, "let a{k}={};", self.expr(value)?).unwrap();
+                }
+                let items: Vec<_> = (0..order.len()).map(|k| format!("a{k}")).collect();
+                write!(code, "({},)}}", items.join(",")).unwrap();
+                code
             }
             While(c, spec, body) if plain(spec) => {
                 self.loops.set(true);
@@ -401,8 +516,8 @@ impl Direct<'_> {
             For(p, items, spec, body) if plain(spec) => {
                 self.loops.set(true);
                 let name = match &p.kind {
-                    PatKind::Bind(n) => local(&n.text),
-                    PatKind::Wild => "_".into(),
+                    PatKind::Bind(n) if n.text != "_" => format!("mut {}", local(&n.text)),
+                    PatKind::Bind(_) | PatKind::Wild => "_".into(),
                     _ => return None,
                 };
                 if let Binary(op, a, b) = &items.kind
@@ -413,6 +528,14 @@ impl Direct<'_> {
                         "{{for {name} in ({}){range}({}) {{let _={};}}}}",
                         self.expr(a)?,
                         self.expr(b)?,
+                        self.expr(body)?
+                    )
+                } else if let Some(Ty::Soa(item)) = self.checked.type_at(items.span) {
+                    // Rows are reassembled one at a time (ADR 0109).
+                    format!(
+                        "{{let _s={};for _j in 0.._s.0.len() {{let {name}={};let _={};}}}}",
+                        self.expr(items)?,
+                        soa_row(item, "_s", "_j")?,
                         self.expr(body)?
                     )
                 } else if matches!(
@@ -463,11 +586,28 @@ impl Direct<'_> {
                     .collect::<Option<Vec<_>>>()?;
                 format!("{{let a:{rust}=Rc::new(vec![{}]);a}}", elements.join(","))
             }
+            Index(a, i) if let Some(Ty::Soa(item)) = self.checked.type_at(a.span) => {
+                let base = if let Var(n) = &a.kind
+                    && pure_except(i, None)
+                {
+                    local(&n.text)
+                } else {
+                    self.expr(a)?
+                };
+                format!(
+                    "{{let s=&({base});let j=offset({},s.0.len(),{});{}}}",
+                    self.expr(i)?,
+                    location(i.span),
+                    soa_row(item, "s", "j")?
+                )
+            }
             Index(a, i) => {
                 // Borrow only across a pure index. A block can replace the
                 // base while computing the index, requiring the old snapshot.
+                // A moved base is read after its index (ADR 0105), which
+                // then cannot assign, so it is borrowed as well.
                 let base = if let Var(n) = &a.kind
-                    && pure_except(i, None)
+                    && (pure_except(i, None) || crate::uniqueness::late_base(a, i) && self.moved(a))
                 {
                     local(&n.text)
                 } else {
@@ -506,6 +646,21 @@ impl Direct<'_> {
                     ) => {
                         format!("({}).{}()", self.expr(a)?, name.text)
                     }
+                    ("len" | "is_empty" | "to_array", Ty::Soa(item)) => {
+                        let base = if let Var(n) = &a.kind {
+                            local(&n.text)
+                        } else {
+                            format!("({})", self.expr(a)?)
+                        };
+                        match name.text.as_str() {
+                            "len" => format!("({base}.0.len() as i64)"),
+                            "is_empty" => format!("{base}.0.is_empty()"),
+                            _ => format!(
+                                "{{let s=&{base};let rows:{rust}=Rc::new((0..s.0.len()).map(|j|{}).collect());rows}}",
+                                soa_row(item, "s", "j")?
+                            ),
+                        }
+                    }
                     ("len", Ty::Array(_)) => {
                         let base = if let Var(n) = &a.kind {
                             local(&n.text)
@@ -527,7 +682,7 @@ impl Direct<'_> {
             }
             Method(a, name, args) if is_bulk(self.checked.type_at(a.span)?, &name.text) => {
                 // Receiver first, then each argument, as every other target.
-                let mut code = format!("{{let a={};", self.expr(a)?);
+                let mut code = format!("{{let a={};", self.receiver(a)?);
                 for (i, arg) in args.iter().enumerate() {
                     write!(code, "let x{i}={};", self.expr(arg)?).unwrap();
                 }
@@ -586,25 +741,25 @@ impl Direct<'_> {
                         name.text,
                         self.expr(&args[0])?
                     ),
-                    ("push", Ty::Array(_)) => format!(
-                        "{{let mut out=(*({})).clone();out.push({});Rc::new(out)}}",
+                    ("push", Ty::Soa(item)) => format!(
+                        "{{let mut s={};let r={};{}s}}",
                         self.expr(a)?,
-                        self.expr(&args[0])?
+                        self.expr(&args[0])?,
+                        soa_push(item, "s", "r")?
                     ),
+                    ("push", Ty::Array(_)) => self.grow(a, &args[0], "push(x)")?,
                     // operations.rs: receiver first, then the count; a
                     // negative count traps, a large one saturates at len.
                     ("take" | "skip", Ty::Array(_)) => format!(
                         "{{let xs={};let n={};if n<0{{trap({at},\"SHK-R007\",\"invalid {} count\")}}let n=usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());Rc::new(xs[{}].to_vec())}}",
-                        self.expr(a)?,
+                        self.receiver(a)?,
                         self.expr(&args[0])?,
                         name.text,
                         if name.text == "take" { "..n" } else { "n.." }
                     ),
-                    ("concat" | "extend", Ty::Array(_)) => format!(
-                        "{{let mut out=(*({})).clone();out.extend_from_slice(&({}));Rc::new(out)}}",
-                        self.expr(a)?,
-                        self.expr(&args[0])?
-                    ),
+                    ("concat" | "extend", Ty::Array(_)) => {
+                        self.grow(a, &args[0], "extend_from_slice(&x)")?
+                    }
                     _ => return None,
                 }
             }
@@ -633,6 +788,41 @@ impl Direct<'_> {
             ),
             _ => return None,
         })
+    }
+
+    /// Whether `e` reads an array or string local at its last use, which
+    /// moves the value (ADR 0105).
+    fn moved(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Var(n) if self.checked.globals.moves.contains(&n.span))
+            && matches!(
+                self.checked.type_at(e.span),
+                Some(Ty::Array(_) | Ty::String)
+            )
+    }
+
+    /// A receiver evaluated before its arguments. Its last use follows
+    /// arguments that cannot assign (ADR 0105), so it is shared, not moved.
+    fn receiver(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Var(n) if self.moved(e) => Some(format!("{}.clone()", local(&n.text))),
+            _ => self.expr(e),
+        }
+    }
+
+    /// `xs.push(x)` or `xs.concat(ys)`: the receiver's storage is reused
+    /// when it is uniquely owned, as after a move (ADR 0105). A moved
+    /// variable receiver is read after the argument, as in the interpreter.
+    fn grow(&self, receiver: &Expr, arg: &Expr, update: &str) -> Option<String> {
+        let (base, x) = (self.expr(receiver)?, self.expr(arg)?);
+        Some(
+            if crate::uniqueness::late_receiver(receiver, std::slice::from_ref(arg))
+                && self.moved(receiver)
+            {
+                format!("{{let x={x};let mut out={base};Rc::make_mut(&mut out).{update};out}}")
+            } else {
+                format!("{{let mut out={base};let x={x};Rc::make_mut(&mut out).{update};out}}")
+            },
+        )
     }
 
     // A range immediately mapped and collected has a single traversal.
@@ -818,6 +1008,13 @@ impl Direct<'_> {
             {
                 return None;
             }
+            Statement::Assign(n, path, op, rhs)
+                if !path.is_empty()
+                    && (Place::element(path).is_none()
+                        || matches!(self.checked.type_at(n.span), Some(Ty::Soa(_)))) =>
+            {
+                self.assign_place(n, path, op, rhs)?
+            }
             Statement::Assign(n, path, op, rhs) => {
                 // Evaluate and check the index before the RHS. A rebind in
                 // the RHS can change the length, so recheck before writing.
@@ -832,6 +1029,13 @@ impl Direct<'_> {
                                 return Some(format!(
                                     "{{let arg={};{id}.push_str(&arg);}}",
                                     self.expr(arg)?
+                                ));
+                            }
+                            (crate::eval::SelfMut::Method("push", args), Ty::Soa(item)) => {
+                                return Some(format!(
+                                    "{{let r={};{}}}",
+                                    self.expr(&args[0])?,
+                                    soa_push(item, &id, "r")?
                                 ));
                             }
                             (crate::eval::SelfMut::Method("push", args), Ty::Array(_)) => {
@@ -913,6 +1117,169 @@ impl Direct<'_> {
                     self.expr(rhs)?
                 )
             }
+        })
+    }
+}
+
+/// Row `j` of the Soa `s` as a tuple expression (ADR 0109).
+fn soa_row(item: &Ty, s: &str, j: &str) -> Option<String> {
+    let items: Vec<_> = (0..flat(item)?.len())
+        .map(|k| format!("{s}.{k}[{j}].clone()"))
+        .collect();
+    Some(format!("({},)", items.join(",")))
+}
+
+/// Append the row `r` to the Soa place `s`, copying only shared columns.
+fn soa_push(item: &Ty, s: &str, r: &str) -> Option<String> {
+    let mut code = String::new();
+    for k in 0..flat(item)?.len() {
+        write!(code, "Rc::make_mut(&mut {s}.{k}).push({r}.{k});").unwrap();
+    }
+    Some(code)
+}
+
+impl Direct<'_> {
+    /// `Soa.new()`, `Soa.with_capacity(n)`, `Soa.from_array(rows)` and
+    /// `Soa.from_columns(S { .. })`, with the runtime's traps (soa.rs).
+    fn soa_new(&self, name: &str, args: &[Expr], ty: &Ty, at: &str) -> Option<String> {
+        let Ty::Soa(item) = ty else {
+            return None;
+        };
+        let fields = flat(item)?;
+        let n = fields.len();
+        let columns = |each: &dyn Fn(usize) -> String| -> String {
+            let items: Vec<_> = (0..n).map(each).collect();
+            format!("({},)", items.join(","))
+        };
+        Some(match name {
+            "Soa.new" => columns(&|_| "Rc::new(Vec::new())".into()),
+            "Soa.with_capacity" => format!(
+                "{{let n={};if n<0{{trap({at},\"SHK-R007\",format_args!(\"invalid capacity {{}}\",n))}}let c=(n as u64).min(65536) as usize;{}}}",
+                self.expr(&args[0])?,
+                columns(&|_| "Rc::new(Vec::with_capacity(c))".into())
+            ),
+            "Soa.from_array" => {
+                let mut code = format!("{{let rows={};", self.expr(&args[0])?);
+                for k in 0..n {
+                    write!(code, "let mut c{k}=Vec::with_capacity(rows.len());").unwrap();
+                }
+                code.push_str("for r in rows.iter(){");
+                for k in 0..n {
+                    write!(code, "c{k}.push(r.{k}.clone());").unwrap();
+                }
+                write!(code, "}}{}}}", columns(&|k| format!("Rc::new(c{k})"))).unwrap();
+                code
+            }
+            "Soa.from_columns" => {
+                let ExprKind::Struct(_, given) = &args.first()?.kind else {
+                    return None;
+                };
+                let mut code = String::from("{");
+                for (field, value) in given {
+                    let k = fields.iter().position(|(f, _)| *f == field.text)?;
+                    write!(code, "let a{k}={};", self.expr(value)?).unwrap();
+                }
+                for (k, (key, _)) in fields.iter().enumerate().skip(1) {
+                    write!(
+                        code,
+                        "if a{k}.len()!=a0.len(){{trap({at},\"SHK-R007\",format_args!(\"column '{{}}' has length {{}}, but column '{{}}' has length {{}}\",{key:?},a{k}.len(),{:?},a0.len()))}}",
+                        fields[0].0
+                    )
+                    .unwrap();
+                }
+                write!(code, "{}}}", columns(&|k| format!("a{k}"))).unwrap();
+                code
+            }
+            _ => return None,
+        })
+    }
+
+    /// Field and element writes through a flat struct, an array of flat
+    /// structs or a Soa (ADR 0088, 0109). Indices are checked when they are
+    /// evaluated and again before the write, as in the interpreter.
+    fn assign_place(&self, n: &Name, path: &[Place], op: &str, rhs: &Expr) -> Option<String> {
+        let id = local(&n.text);
+        let owner = self.checked.type_at(n.span)?;
+        let next = if op == "=" {
+            "rhs".to_owned()
+        } else {
+            binary(
+                self.checked.type_at(rhs.span)?,
+                &op[..1],
+                "old",
+                "rhs",
+                n.span,
+            )?
+        };
+        let index =
+            |i: &Expr| -> Option<(String, String)> { Some((self.expr(i)?, location(i.span))) };
+        Some(match (owner, path) {
+            // `xs[i] = row`: one write per column.
+            (Ty::Soa(item), [Place::Index(i)]) if op == "=" => {
+                let (i, at) = index(i)?;
+                let mut code = format!(
+                    "{{let i={i};offset(i,{id}.0.len(),{at});let rhs={};let j=offset(i,{id}.0.len(),{at});",
+                    self.expr(rhs)?
+                );
+                for k in 0..flat(item)?.len() {
+                    write!(code, "Rc::make_mut(&mut {id}.{k})[j]=rhs.{k};").unwrap();
+                }
+                code.push('}');
+                code
+            }
+            // `xs.f = column`: the column must keep every row.
+            (Ty::Soa(_), [Place::Field(f)]) if op == "=" => {
+                let k = slot(owner, &f.text)?;
+                format!(
+                    "{{let rhs={};if rhs.len()!={id}.0.len(){{trap({},\"SHK-R007\",format_args!(\"column '{{}}' has length {{}}, but the struct of arrays has {{}} rows\",{:?},rhs.len(),{id}.0.len()))}}{id}.{k}=rhs;}}",
+                    self.expr(rhs)?,
+                    location(n.span),
+                    f.text
+                )
+            }
+            // `xs.f[i] = v` and `xs[i].f = v` write one column element.
+            (Ty::Soa(_), [Place::Field(f), Place::Index(i)])
+            | (Ty::Soa(_), [Place::Index(i), Place::Field(f)]) => {
+                let k = slot(owner, &f.text)?;
+                let (i, at) = index(i)?;
+                let old = if op == "=" {
+                    String::new()
+                } else {
+                    format!("let old=read(&{id}.{k},i,{at});")
+                };
+                format!(
+                    "{{let i={i};offset(i,{id}.{k}.len(),{at});{old}let rhs={};let next={next};let j=offset(i,{id}.{k}.len(),{at});Rc::make_mut(&mut {id}.{k})[j]=next;}}",
+                    self.expr(rhs)?
+                )
+            }
+            // `ps[i].f = v` on an array of flat structs.
+            (Ty::Array(item), [Place::Index(i), Place::Field(f)]) => {
+                let k = slot(item, &f.text)?;
+                let (i, at) = index(i)?;
+                let old = if op == "=" {
+                    String::new()
+                } else {
+                    format!("let old=read(&{id},i,{at}).{k};")
+                };
+                format!(
+                    "{{let i={i};offset(i,{id}.len(),{at});{old}let rhs={};let next={next};let j=offset(i,{id}.len(),{at});Rc::make_mut(&mut {id})[j].{k}=next;}}",
+                    self.expr(rhs)?
+                )
+            }
+            // `p.f = v` on a flat struct.
+            (Ty::Named(..), [Place::Field(f)]) => {
+                let k = slot(owner, &f.text)?;
+                let old = if op == "=" {
+                    String::new()
+                } else {
+                    format!("let old={id}.{k}.clone();")
+                };
+                format!(
+                    "{{{old}let rhs={};let next={next};{id}.{k}=next;}}",
+                    self.expr(rhs)?
+                )
+            }
+            _ => return None,
         })
     }
 }
