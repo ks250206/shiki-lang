@@ -130,7 +130,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 `sort_by(fn(T, T) -> Int)` は比較結果の符号が負なら左、正なら右を優先し、0 なら同順位とする。比較関数には一貫した順序を指定する。長さ1の列から始めて隣り合う列を左から順に併合し、各段階で列の長さを倍にする。比較中のトラップは直ちに伝播する。いずれの整列も同順位の入力順を保つ。
 
-順序を持つキー（[ADR 0088](0088-sorting-helpers.md)）は上の型に加え、順序を持つキーを要素とするタプルと `std.order.Reverse` で包んだ順序を持つキーとする。タプルは左の要素から順に比べ、最初に異なる要素の順序に従う。`Reverse(x)` は `x` の順序を逆にし、同順位は変えない。`sorted()`、`sort_by_key`、`min()`、`max()`、`min_by_key`、`max_by_key`、`to_min_heap(_by_key)`、`to_max_heap(_by_key)` と下の補助はこの順序を使う。比較演算子 `<`、`<=`、`>`、`>=` の対象は変えない。
+順序を持つキー（[ADR 0091](0091-sorting-helpers.md)）は上の型に加え、順序を持つキーを要素とするタプルと `std.order.Reverse` で包んだ順序を持つキーとする。タプルは左の要素から順に比べ、最初に異なる要素の順序に従う。`Reverse(x)` は `x` の順序を逆にし、同順位は変えない。`sorted()`、`sort_by_key`、`min()`、`max()`、`min_by_key`、`max_by_key`、`to_min_heap(_by_key)`、`to_max_heap(_by_key)` と下の補助はこの順序を使う。比較演算子 `<`、`<=`、`>`、`>=` の対象は変えない。
 
 - `Array[T].binary_search(x)` と `binary_search_by_key(k, f)` は区間 `[lo, hi)` を `[0, len)` から始め、`mid = lo + (hi - lo) / 2` のキーが目標より小さければ `lo = mid + 1`、そうでなければ `hi = mid` とする。`lo == hi` で止まり、最後に `hi` を動かした比較が同順位なら `Ok(lo)`、それ以外は `Err(lo)` を返す。整列済みの入力では最も左の一致または挿入位置になる。`f` は調べた位置でだけ呼ぶ。
 - `top_k(k)` と `top_k_by_key(k, f)` はキーの降順、`bottom_k(k)` と `bottom_k_by_key(k, f)` は昇順に最大 `k` 個を返し、同順位は入力順とする。`xs.bottom_k(k) == xs.sorted().take(k)`、`xs.top_k(k) == xs.sort_by_key(fn(x: T) { order.Reverse(x) }).take(k)` が成り立つ。キーは入力順に各要素で1回計算し、保持する要素は `k` 個以下とする。`k = 0` では入力を読まずキーも計算しない。負の `k` は呼び出し時に `SHK-R007`。`Array[T]` と `Iterator[T]` の両方に定義し、結果は配列とする。

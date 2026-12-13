@@ -263,6 +263,7 @@ fn infer_program<'a>(
                 sql_inputs: HashMap::new(),
                 keys: vec![],
                 heap_keys: vec![],
+                ordered_keys: vec![],
                 holes: vec![],
                 effects: f.effects.clone(),
                 asynchronous: f.asynchronous,
@@ -402,6 +403,12 @@ fn infer_program<'a>(
                 let key = checker.inf.resolve(&key);
                 if !key.ambiguous() && !key.ordered() {
                     return Err(invalid(span, "heap ordering", &key));
+                }
+            }
+            for (span, op, key) in checker.ordered_keys {
+                let key = checker.inf.resolve(&key);
+                if !key.ambiguous() && !key.ordered() {
+                    return Err(invalid(span, &op, &key));
                 }
             }
             for (span, key) in checker.keys {
@@ -564,6 +571,7 @@ struct Checker<'a> {
     sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     heap_keys: Vec<(Span, Ty)>,
+    ordered_keys: Vec<(Span, String, Ty)>,
     holes: Vec<Hole>,
     effects: EffectRow,
     asynchronous: bool,
@@ -2296,14 +2304,13 @@ impl Checker<'_> {
                 if let Some(key) = group_key {
                     self.comparisons.push((name.span, key));
                 }
-                // Element-ordered sorting helpers (ADR 0088), like `sorted`.
+                // Element-ordered sorting helpers (ADR 0091), deferred until
+                // inference resolves any element type variables.
                 if let (Array(t) | Ty::Iterator(t), "binary_search" | "top_k" | "bottom_k") =
                     (&ty, name.text.as_str())
                 {
-                    let element = self.inf.resolve(t);
-                    if !element.ambiguous() && !element.ordered() {
-                        return Err(invalid(name.span, &name.text, &element));
-                    }
+                    self.ordered_keys
+                        .push((name.span, name.text.clone(), *t.clone()));
                 }
                 match (&ty, name.text.as_str()) {
                     (

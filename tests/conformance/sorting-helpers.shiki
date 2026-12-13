@@ -1,4 +1,4 @@
-// Sorting helpers (ADR 0088): binary search, partition, consecutive groups,
+// Sorting helpers (ADR 0091): binary search, partition, consecutive groups,
 // top/bottom k with a bounded heap, and multi-key, descending ordered keys.
 import std.order
 

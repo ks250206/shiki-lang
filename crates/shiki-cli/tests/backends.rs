@@ -468,7 +468,7 @@ fn main() effects { Console } {
   println(s.binary_search_by_key(4, fn(x: Int) { 12 / (x - 5) }))
 }"#;
 
-/// The sorting helpers (ADR 0088) agree on the interpreter, native, WASM
+/// The sorting helpers (ADR 0091) agree on the interpreter, native, WASM
 /// and JavaScript, including a negative k and a trap inside a key callback.
 #[test]
 #[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]

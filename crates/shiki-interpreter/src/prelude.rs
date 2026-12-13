@@ -626,7 +626,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             };
             (vec![key], output)
         }
-        // Sorting helpers (ADR 0088). The element or key must be an ordered
+        // Sorting helpers (ADR 0091). The element or key must be an ordered
         // key; the checker enforces it so the snapshot keeps one generic entry.
         (Array(t), "binary_search") => (vec![*t.clone()], Ty::Result(Box::new(Int), Box::new(Int))),
         (Array(t), "binary_search_by_key") => {

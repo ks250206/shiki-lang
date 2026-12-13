@@ -1,4 +1,4 @@
-//! Sorting helpers (ADR 0088): binary search, partition, consecutive groups,
+//! Sorting helpers (ADR 0091): binary search, partition, consecutive groups,
 //! bounded top/bottom k, and ordered keys built from tuples and Reverse.
 use shiki_interpreter::check;
 use shiki_syntax::{Diagnostic, Fallible, load};
@@ -159,4 +159,83 @@ fn ordered_keys_are_checked_statically() {
     // group_by_key compares keys with `==`.
     let e = error("let _ = [1].group_by_key(fn(x: Int) { fn(y: Int) { x + y } })");
     assert!(e.message.contains("equality"), "{}", e.message);
+
+    // Deferred ordered-key checks catch unordered elements resolved after the call.
+    for deferred in [
+        "let xs = [None, None]\nlet r = xs.top_k(1)\nlet _: Array[Option[Int]] = r",
+        "let xs = [(1, []), (1, [])]\nlet r = xs.binary_search((1, []))\nlet _: Array[(Int, Array[Int])] = xs",
+        "let xs = [None, None]\nlet r = xs.bottom_k(1)\nlet _: Array[Option[Int]] = r",
+    ] {
+        let e = error(deferred);
+        assert_eq!(e.code, "SHK-T001", "{deferred}: {}", e.message);
+    }
+    let bad_empty =
+        shiki_syntax::parse("fn bad() -> Array[Array[Int]] { [].top_k(1) }\nfn main() {}").unwrap();
+    let e = shiki_interpreter::check(&bad_empty).err().unwrap();
+    assert_eq!(e.code, "SHK-T001", "{}", e.message);
+
+    // Local user-defined Reverse is NOT treated as std.order.Reverse.
+    let local_rev = shiki_syntax::parse(
+        "enum Reverse[T] { Reverse(T) }\nfn main() { let _ = [Reverse(1)].top_k(1) }",
+    )
+    .unwrap();
+    let e = shiki_interpreter::check(&local_rev).err().unwrap();
+    assert_eq!(e.code, "SHK-T001", "{}", e.message);
+}
+
+#[test]
+fn reverse_floats_nested_and_edge_cases() {
+    assert!(shiki_syntax::is_reverse("std::order::Reverse"));
+    assert!(shiki_syntax::is_reverse("#1::std::order::Reverse"));
+    assert!(!shiki_syntax::is_reverse("Reverse"));
+    assert!(!shiki_syntax::is_reverse("#x::std::order::Reverse"));
+
+    let out = main(
+        r#"
+        let nan = 0.0 / 0.0
+        let fs = [1.0, -0.0, nan, 0.0, -1.0]
+        let rev = fs.sort_by_key(fn(x: F64) { order.Reverse(x) })
+        assert rev[0] != rev[0]
+        assert rev[1] == 1.0
+        assert (1.0 / rev[2]) > 0.0
+        assert (1.0 / rev[3]) < 0.0
+        assert rev[4] == -1.0
+
+        // Nested Reverse inside tuple inside Reverse.
+        let pairs = [(1, 10), (1, 20), (2, 10), (2, 20)]
+        assert pairs.sort_by_key(fn(p: (Int, Int)) { order.Reverse((p.0, order.Reverse(p.1))) }) == [(2, 10), (2, 20), (1, 10), (1, 20)]
+
+        // Single-element binary_search: before, hit, after.
+        assert [10].binary_search(5) == Err(0)
+        assert [10].binary_search(10) == Ok(0)
+        assert [10].binary_search(15) == Err(1)
+
+        // Non-scalar tuple keys in group_by_key.
+        let grouped = [(1, "a", 10), (1, "a", 20), (1, "b", 30)].group_by_key(fn(x: (Int, String, Int)) { (x.0, x.1) })
+        assert grouped.len() == 2
+        assert grouped[0].1.len() == 2
+        assert grouped[1].1.len() == 1
+        println("ok")
+    "#,
+    )
+    .unwrap();
+    assert_eq!(out, "ok\n");
+
+    // Truly infinite generator with top_k(0) terminates without pulling any element.
+    let inf = run(r#"
+        generator fn naturals() -> Iterator[Int] {
+          let mut i = 0
+          while true {
+            yield i
+            i += 1
+          }
+        }
+        fn main() effects { Console } {
+          assert naturals().top_k(0) == []
+          assert naturals().bottom_k(0) == []
+          println("ok")
+        }
+    "#)
+    .unwrap();
+    assert_eq!(inf, "ok\n");
 }

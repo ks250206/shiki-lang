@@ -572,7 +572,7 @@ impl Lower<'_> {
                     site(span)
                 ))
             }
-            // Sorting helpers (ADR 0088) share the runtime's method dispatch.
+            // Sorting helpers (ADR 0091) share the runtime's method dispatch.
             "binary_search"
             | "binary_search_by_key"
             | "partition"

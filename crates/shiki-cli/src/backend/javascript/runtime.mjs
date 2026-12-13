@@ -81,7 +81,7 @@ function replace(values, index, value, span) {
   copy[index] = value;
   return array(copy, span);
 }
-// Ordered keys (ADR 0088): sortable() turns a tuple into an array of its
+// Ordered keys (ADR 0091): sortable() turns a tuple into an array of its
 // fields and std.order.Reverse into a Descending wrapper.
 class Descending { constructor(key) { this.key = key; } }
 function compare(a, b) {
@@ -352,9 +352,12 @@ function fixed(value, places) {
   const digits = String(rounded).padStart(n + 1, "0");
   return (bits >> 63n ? "-" : "") + (n ? digits.slice(0, -n) + "." + digits.slice(-n) : digits);
 }
+function isReverse(tag) {
+  return tag === "std::order::Reverse" || (typeof tag === "string" && /^#\d+::std::order::Reverse$/.test(tag));
+}
 function sortable(value) {
   if (value?.tag === "@tuple") return value.fields.map(sortable);
-  if (value?.tag === "std::order::Reverse") return new Descending(sortable(value.fields[0]));
+  if (isReverse(value?.tag) && value.fields?.length === 1) return new Descending(sortable(value.fields[0]));
   if (typeof value !== "number") return value;
   if (Number.isNaN(value)) return 1n << 64n;
   const bits = floatBits(value);
@@ -395,7 +398,7 @@ function reduceNumbers(ctx, values, op, bits, dtype, span) {
 }
 
 // Match the reference merge order, including which call traps first.
-// ADR 0088: the k best elements by the ranks of operations.rs (better key
+// ADR 0091: the k best elements by the ranks of operations.rs (better key
 // first, then the earlier element). A max-heap of ranks keeps the worst kept
 // element at its root, so each element costs O(log k).
 function bestOf(ctx, v, op, k, selector, span) {

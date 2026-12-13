@@ -128,7 +128,7 @@ fn cmp_f64(x: f64, y: f64) -> Ordering {
 // Group all NaNs last; total_cmp retains -0 before +0 for finite values.
 pub(super) fn order(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
-        // Ordered keys (ADR 0088): tuples compare field by field from the
+        // Ordered keys (ADR 0091): tuples compare field by field from the
         // left; std.order.Reverse inverts the wrapped key's order.
         (Value::Variant(tag, xs, _), Value::Variant(_, ys, _)) if tag == shiki_syntax::TUPLE => xs
             .iter()
@@ -136,7 +136,12 @@ pub(super) fn order(a: &Value, b: &Value) -> Ordering {
             .map(|(x, y)| order(x, y))
             .find(|o| o.is_ne())
             .unwrap_or_else(|| xs.len().cmp(&ys.len())),
-        (Value::Variant(tag, xs, _), Value::Variant(_, ys, _)) if tag == shiki_syntax::REVERSE => {
+        (Value::Variant(tag, xs, _), Value::Variant(tag2, ys, _))
+            if shiki_syntax::is_reverse(tag)
+                && shiki_syntax::is_reverse(tag2)
+                && xs.len() == 1
+                && ys.len() == 1 =>
+        {
             order(&ys[0], &xs[0])
         }
         (Value::Lit(Literal::Int(x)), Value::Lit(Literal::Int(y))) => x.cmp(y),
@@ -182,7 +187,7 @@ fn sort_by<E>(
     Ok(order.into_iter().map(|i| xs[i].clone()).collect())
 }
 
-/// One candidate of `top_k`/`bottom_k` (ADR 0088). Ranks order the better
+/// One candidate of `top_k`/`bottom_k` (ADR 0091). Ranks order the better
 /// key first and, among equal keys, the earlier element first, so the
 /// result never depends on the heap's internal layout.
 struct Ranked {
@@ -251,7 +256,7 @@ impl Best {
     }
 }
 
-/// Consecutive runs of `==` keys for `group_by_key` (ADR 0088).
+/// Consecutive runs of `==` keys for `group_by_key` (ADR 0091).
 fn group(groups: &mut Vec<(Value, Vec<Value>)>, key: Value, item: Value) {
     match groups.last_mut() {
         Some((last, items)) if *last == key => items.push(item),
@@ -901,7 +906,7 @@ pub(crate) trait Operations: Sized {
             }
             (Value::Array(xs, _), "binary_search" | "binary_search_by_key") => {
                 // Leftmost match or insertion point under the ordered-key
-                // order (ADR 0088); one key call per probe, at most
+                // order (ADR 0091); one key call per probe, at most
                 // ceil(log2(len + 1)) probes, at the same midpoints everywhere.
                 let (mut lo, mut hi, mut hit) = (0, xs.len(), false);
                 while lo < hi {
