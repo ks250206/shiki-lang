@@ -1849,6 +1849,18 @@ pub(crate) trait Operations: Sized {
                     best_by_hooks(self, op, k, pairs, span)?
                 }
             }
+            (Value::Iterator(p, _), "nth")
+                if p.stages.is_empty()
+                    && let Some(rest) =
+                        p.source.jump("skip", count_arg(&args[0], op, span, false)?) =>
+            {
+                let mut found = None;
+                self.traverse(&rest.pipeline(), span, |_, v| {
+                    found = Some(v);
+                    Ok(true)
+                })?;
+                optional(found, span)?
+            }
             (Value::Iterator(p, _), "nth") => {
                 let mut index = count_arg(&args[0], op, span, false)?;
                 let mut found = None;
@@ -1962,6 +1974,14 @@ pub(crate) trait Operations: Sized {
                     _ => Source::Reverse(p.clone()),
                 };
                 Value::Iterator(source.pipeline(), depth)
+            }
+            (Value::Iterator(p, _), "skip" | "step_by")
+                if p.stages.is_empty()
+                    && let Some(source) = p
+                        .source
+                        .jump(op, count_arg(&args[0], op, span, op == "step_by")?) =>
+            {
+                Value::Iterator(source.pipeline(), 1)
             }
             (Value::Iterator(p, _), _) => {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;

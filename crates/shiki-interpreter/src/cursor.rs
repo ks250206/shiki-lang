@@ -43,7 +43,11 @@ impl<P> Cursor<P> {
         if let Source::Reverse(source) = &p.source
             && matches!(
                 source.source,
-                Source::Array(_) | Source::Chars(_) | Source::Range(_) | Source::Inclusive(_)
+                Source::Array(_)
+                    | Source::Chars(_)
+                    | Source::Range(_)
+                    | Source::Inclusive(_)
+                    | Source::Stepped { .. }
             )
             && source
                 .stages
@@ -253,6 +257,13 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
         }
         Source::Range(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
         Source::Inclusive(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
+        Source::Stepped { start, step, count } => direction(
+            (0..count).map(move |i| {
+                let n = i128::from(start) + i128::from(i) * i128::from(step);
+                Value::Lit(Literal::Int(n as i64))
+            }),
+            rev,
+        ),
         Source::Keys(map) | Source::Values(map) | Source::Entries(map) => {
             let mode = match source {
                 Source::Keys(_) => 0u8,
@@ -403,6 +414,7 @@ pub(crate) fn upper_bound(p: &Pipeline) -> Option<u128> {
         Source::Inclusive(r) => {
             Some((i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128)
         }
+        Source::Stepped { count, .. } => Some(u128::from(*count)),
         Source::Reverse(before) => upper_bound(before),
         _ => None,
     };
@@ -427,6 +439,7 @@ pub(crate) fn exact_len(p: &Pipeline) -> Option<u128> {
         }
         Source::Range(r) => (i128::from(r.end) - i128::from(r.start)).max(0) as u128,
         Source::Inclusive(r) => (i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128,
+        Source::Stepped { count, .. } => u128::from(*count),
         Source::Reverse(before) => exact_len(before)?,
         Source::Zip(a, b) => exact_len(a)?.min(exact_len(b)?),
         Source::Chain(a, b) => exact_len(a)?.checked_add(exact_len(b)?)?,

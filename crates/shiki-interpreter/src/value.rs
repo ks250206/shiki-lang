@@ -327,12 +327,50 @@ pub enum Source {
     EnumMapEntries(Arc<EnumMap>),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
+    /// `count` integers from `start`, `step` apart: a range after `skip`
+    /// and `step_by`, which jump instead of visiting skipped integers.
+    Stepped {
+        start: i64,
+        step: u64,
+        count: u64,
+    },
     // A value implementing the standard Iterator trait (ADR 0104). Each
     // traversal starts from this state and calls its `next` hook.
     Unfold(Value),
 }
 
 impl Source {
+    /// An integer range as `(first, step, count)`.
+    fn progression(&self) -> Option<(i64, u64, u64)> {
+        let count = |a: i64, b: i128| (b - i128::from(a)).clamp(0, i128::from(u64::MAX)) as u64;
+        match self {
+            Self::Range(r) => Some((r.start, 1, count(r.start, r.end.into()))),
+            Self::Inclusive(r) => {
+                Some((*r.start(), 1, count(*r.start(), i128::from(*r.end()) + 1)))
+            }
+            Self::Stepped { start, step, count } => Some((*start, *step, *count)),
+            _ => None,
+        }
+    }
+
+    /// `skip(n)` or `step_by(n)` of an integer range with no other stage,
+    /// computed in O(1) (`(0..=Int.MAX).step_by(Int.MAX)` has two items).
+    pub(crate) fn jump(&self, op: &str, n: u64) -> Option<Self> {
+        let (start, step, count) = self.progression()?;
+        let (start, step, count) = match op {
+            "skip" => {
+                let skipped = n.min(count);
+                let start = i128::from(start) + i128::from(skipped) * i128::from(step);
+                // An empty remainder keeps the last start, which is in range.
+                let start = i64::try_from(start).unwrap_or(start.signum() as i64 * i64::MAX);
+                (start, step, count - skipped)
+            }
+            "step_by" => (start, step.saturating_mul(n), count.div_ceil(n)),
+            _ => return None,
+        };
+        Some(Self::Stepped { start, step, count })
+    }
+
     pub fn pipeline(self) -> Arc<Pipeline> {
         Arc::new(Pipeline {
             source: self,
