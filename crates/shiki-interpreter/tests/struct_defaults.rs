@@ -756,3 +756,41 @@ fn main() effects { Console } {
     let c_unused = check(&p_unused).unwrap();
     assert_eq!(c_unused.explain_native().unwrap(), None);
 }
+
+#[test]
+fn invariant_default_check_blocks_iterator_join_and_random_oom_bypasses() {
+    let iter_collect = r#"
+struct IterBomb {
+  pub x: Int = (0..<100000000).collect().len(),
+  invariant x >= 0
+}
+fn main() {}
+"#;
+    let err = check_err(iter_collect);
+    assert_eq!(err.code, "SHK-T012", "{err:?}");
+
+    let join_bomb = r#"
+struct JoinBomb {
+  pub x: Int = {
+    let s = "a".repeat(65536)
+    let mut a = [s]
+    for _ in 0..<12 { a = a.concat(a) }
+    a.join(s).len()
+  },
+  invariant x >= 0
+}
+fn main() {}
+"#;
+    let err = check_err(join_bomb);
+    assert_eq!(err.code, "SHK-T012", "{err:?}");
+
+    let random_bomb = r#"
+struct RandBomb {
+  pub x: Int = Random.fill_uniform(0, 16777216).unwrap().0.len(),
+  invariant x >= 0
+}
+fn main() {}
+"#;
+    let err = check_err(random_bomb);
+    assert_eq!(err.code, "SHK-T012", "{err:?}");
+}

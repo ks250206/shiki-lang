@@ -116,7 +116,7 @@ impl<P> Cursor<P> {
                 // A single request can skip billions of raw values without
                 // running any guest expressions or yielding an item.
                 *ticks = ticks.wrapping_add(1);
-                if *ticks == 0 {
+                if *ticks == 0 || vm.comptime_budget() {
                     vm.check_cancelled(span)?;
                 }
                 Ok(items.next())

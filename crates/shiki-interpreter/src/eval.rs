@@ -757,23 +757,62 @@ fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible
 const INVARIANT_STEP_BUDGET: u32 = 10_000;
 const INVARIANT_COLLECTION_LIMIT: usize = 4_096;
 const INVARIANT_STRING_LIMIT: usize = 65_536;
+const INVARIANT_BYTES_LIMIT: usize = 262_144;
+
+fn comptime_oom(span: Span) -> Exit {
+    Diagnostic::new(
+        "SHK-R009",
+        span,
+        "compile-time invariant check exceeded allocation limit",
+    )
+    .into()
+}
+
+fn value_bytes(val: &Value, budget: &mut usize) -> bool {
+    let charge = |b: &mut usize, n: usize| -> bool {
+        *b = b.saturating_add(n);
+        *b <= INVARIANT_BYTES_LIMIT
+    };
+    match val {
+        Value::Lit(Literal::String(s)) => {
+            s.len() <= INVARIANT_STRING_LIMIT && charge(budget, s.len().max(16))
+        }
+        Value::Array(b, _) => {
+            if b.len() > INVARIANT_COLLECTION_LIMIT || !charge(budget, b.len().saturating_mul(8)) {
+                return false;
+            }
+            match b {
+                crate::array::Buffer::Values(xs) => xs.iter().all(|v| value_bytes(v, budget)),
+                crate::array::Buffer::Packed(_) => true,
+            }
+        }
+        Value::Map(m, _) => {
+            m.len() <= INVARIANT_COLLECTION_LIMIT
+                && charge(budget, m.len().saturating_mul(16))
+                && m.values().all(|v| value_bytes(v, budget))
+        }
+        Value::Set(s) => {
+            s.len() <= INVARIANT_COLLECTION_LIMIT && charge(budget, s.len().saturating_mul(16))
+        }
+        Value::Queue(q, _) => {
+            q.len() <= INVARIANT_COLLECTION_LIMIT && charge(budget, q.len().saturating_mul(16))
+        }
+        Value::Record(_, fields, _) => {
+            charge(budget, fields.len().saturating_mul(8))
+                && fields.values().all(|v| value_bytes(v, budget))
+        }
+        Value::Variant(_, fields, _) => {
+            charge(budget, fields.len().saturating_mul(8))
+                && fields.iter().all(|v| value_bytes(v, budget))
+        }
+        _ => charge(budget, 8),
+    }
+}
 
 fn check_comptime_size(val: &Value, span: Span) -> Result<(), Exit> {
-    let too_large = match val {
-        Value::Lit(Literal::String(s)) => s.len() > INVARIANT_STRING_LIMIT,
-        Value::Array(b, _) => b.len() > INVARIANT_COLLECTION_LIMIT,
-        Value::Map(m, _) => m.len() > INVARIANT_COLLECTION_LIMIT,
-        Value::Set(s) => s.len() > INVARIANT_COLLECTION_LIMIT,
-        Value::Queue(q, _) => q.len() > INVARIANT_COLLECTION_LIMIT,
-        _ => false,
-    };
-    if too_large {
-        return Err(Diagnostic::new(
-            "SHK-R009",
-            span,
-            "compile-time invariant check exceeded allocation limit",
-        )
-        .into());
+    let mut used = 0usize;
+    if !value_bytes(val, &mut used) {
+        return Err(comptime_oom(span));
     }
     Ok(())
 }
@@ -961,6 +1000,15 @@ impl<'a> Operations for Vm<'a> {
         crate::portable::check(span)?;
         Ok(())
     }
+    fn comptime_budget(&self) -> bool {
+        self.fuel.is_some()
+    }
+    fn check_comptime_len(&self, len: usize, span: Span) -> Result<(), Exit> {
+        if self.fuel.is_some() && len > INVARIANT_COLLECTION_LIMIT {
+            return Err(comptime_oom(span));
+        }
+        Ok(())
+    }
     type Producer = generator::Machine<'a>;
 
     fn on_stack<T>(f: impl FnOnce() -> T) -> T {
@@ -1097,25 +1145,35 @@ impl Vm<'_> {
         }
         if self.fuel.is_some() {
             match (op, &base, args.as_slice()) {
-                ("concat" | "extend", Value::Array(a, _), [Value::Array(b, _)])
-                    if a.len().saturating_add(b.len()) > INVARIANT_COLLECTION_LIMIT =>
-                {
-                    return Err(Diagnostic::new(
-                        "SHK-R009",
-                        span,
-                        "compile-time invariant check exceeded allocation limit",
-                    )
-                    .into());
+                ("concat" | "extend", Value::Array(a, _), [Value::Array(b, _)]) => {
+                    if a.len().saturating_add(b.len()) > INVARIANT_COLLECTION_LIMIT {
+                        return Err(comptime_oom(span));
+                    }
+                    let mut used = 0usize;
+                    if !value_bytes(&base, &mut used) || !value_bytes(&args[0], &mut used) {
+                        return Err(comptime_oom(span));
+                    }
                 }
                 ("repeat", Value::Lit(Literal::String(s)), [Value::Lit(Literal::Int(n))])
                     if *n > 0 && s.len().saturating_mul(*n as usize) > INVARIANT_STRING_LIMIT =>
                 {
-                    return Err(Diagnostic::new(
-                        "SHK-R009",
-                        span,
-                        "compile-time invariant check exceeded allocation limit",
-                    )
-                    .into());
+                    return Err(comptime_oom(span));
+                }
+                ("join", Value::Array(xs, _), [Value::Lit(Literal::String(sep))]) => {
+                    let mut total = xs.len().saturating_sub(1).saturating_mul(sep.len());
+                    if total > INVARIANT_STRING_LIMIT {
+                        return Err(comptime_oom(span));
+                    }
+                    if let crate::array::Buffer::Values(items) = xs {
+                        for item in items.iter() {
+                            if let Value::Lit(Literal::String(s)) = item {
+                                total = total.saturating_add(s.len());
+                                if total > INVARIANT_STRING_LIMIT {
+                                    return Err(comptime_oom(span));
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1546,6 +1604,14 @@ impl Vm<'_> {
             }
             let columns = self.globals.csv_columns(&n.text, schema);
             return Ok(schema.run_args(&n.text, &args, columns, span)?);
+        }
+        if self.fuel.is_some()
+            && let Some(member) = n.text.strip_prefix("Random.")
+            && !member.starts_with("next_")
+            && let Some(Value::Lit(Literal::Int(count))) = args.get(1)
+            && *count > INVARIANT_COLLECTION_LIMIT as i64
+        {
+            return Err(comptime_oom(span));
         }
         if n.text.contains('.')
             && let Some(result) = crate::standard::call(&n.text, &args, span)

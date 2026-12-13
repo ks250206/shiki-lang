@@ -824,6 +824,12 @@ impl Console {
 pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn check_cancelled(&self, span: Span) -> Result<(), Self::Error>;
+    fn comptime_budget(&self) -> bool {
+        false
+    }
+    fn check_comptime_len(&self, _len: usize, _span: Span) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
     /// A method call with dynamic dispatch, as `base.name(args)` (ADR 0104).
     fn call_method(
@@ -1686,8 +1692,9 @@ pub(crate) trait Operations: Sized {
             (Value::Iterator(p, _), "to_sorted_set") => {
                 #[allow(clippy::mutable_key_type)] // see `unique`
                 let mut set = BTreeSet::new();
-                self.traverse(p, span, |_, v| {
+                self.traverse(p, span, |vm, v| {
                     set.insert(Key::into_key(v));
+                    vm.check_comptime_len(set.len(), span)?;
                     Ok(false)
                 })?;
                 Value::Set(Arc::new(set))
@@ -1697,7 +1704,7 @@ pub(crate) trait Operations: Sized {
                 let mut map = std::collections::BTreeMap::new();
                 let mut depth = 1usize;
                 let mut overwritten = false;
-                self.traverse(p, span, |_, v| {
+                self.traverse(p, span, |vm, v| {
                     let Value::Variant(_, fields, _) = v else {
                         unreachable!()
                     };
@@ -1706,6 +1713,7 @@ pub(crate) trait Operations: Sized {
                     if map.insert(Key::from_value(&fields[0]), val).is_some() {
                         overwritten = true;
                     }
+                    vm.check_comptime_len(map.len(), span)?;
                     Ok(false)
                 })?;
                 if overwritten && depth > 1 {
@@ -1721,6 +1729,7 @@ pub(crate) trait Operations: Sized {
                 let mut queue = crate::queue::Queue::empty(op, &args, span)?;
                 self.traverse(p, span, |vm, v| {
                     queue.push_in_place(vm, v, false, span)?;
+                    vm.check_comptime_len(queue.len(), span)?;
                     Ok(false)
                 })?;
                 queue.value()
@@ -1728,21 +1737,29 @@ pub(crate) trait Operations: Sized {
             (Value::Iterator(p, d), "collect") => {
                 if p.stages.is_empty() {
                     if let Source::Chars(s) = &p.source {
+                        self.check_comptime_len(s.len(), span)?;
                         let data: Vec<u64> = s.chars().map(|c| u64::from(c as u32)).collect();
                         return Ok(Value::Array(Buffer::packed(Kind::Char, data), 1));
                     }
                     if let Source::Array(xs) = &p.source {
+                        self.check_comptime_len(xs.len(), span)?;
                         return Ok(Value::Array(xs.clone(), *d));
                     }
                 }
+                let cap_max = if self.comptime_budget() {
+                    4_096
+                } else {
+                    65_536
+                };
                 let hint = crate::cursor::upper_bound(p)
-                    .map(|n| n.min(65_536) as usize)
+                    .map(|n| n.min(cap_max) as usize)
                     .unwrap_or(0);
                 let mut buf = Buffer::Values(Arc::new(Vec::new()));
                 let mut depth = 1usize;
-                self.traverse(p, span, |_, v| {
+                self.traverse(p, span, |vm, v| {
                     depth = depth.max(Value::depth(std::iter::once(&v), span)?);
                     buf.push_with_capacity(v, hint);
+                    vm.check_comptime_len(buf.len(), span)?;
                     Ok(false)
                 })?;
                 Value::Array(buf, depth)
