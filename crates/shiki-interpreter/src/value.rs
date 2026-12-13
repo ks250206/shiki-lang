@@ -147,6 +147,41 @@ impl PartialEq for Value {
     }
 }
 
+/// The closed set of `std.exact` value types that print as numbers and take
+/// operators (ADR 0086). Each is a record with one private canonical string.
+pub fn exact_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "std::exact::BigInt" => Some("BigInt"),
+        "std::exact::Rational" => Some("Rational"),
+        "std::exact::Decimal" => Some("Decimal"),
+        "std::exact::BigFloat" => Some("BigFloat"),
+        _ => None,
+    }
+}
+
+/// The canonical encoding of an exact record, or "" for a malformed one.
+pub fn exact_text(fields: &BTreeMap<String, Value>) -> &str {
+    match fields.get("canonical") {
+        Some(Value::Lit(Literal::String(s))) => s,
+        _ => "",
+    }
+}
+
+/// Exact negation is a sign flip on the canonical text: no arithmetic, no
+/// allocation beyond one string, and zero (of any scale) stays unsigned.
+fn negate_exact(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix('-') {
+        return rest.to_owned();
+    }
+    let zero = s
+        .split('/')
+        .next()
+        .unwrap_or(s)
+        .bytes()
+        .all(|b| b == b'0' || b == b'.');
+    if zero { s.to_owned() } else { format!("-{s}") }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use Literal::*;
@@ -236,6 +271,10 @@ impl fmt::Display for Value {
                     f.write_str(")")?;
                 }
                 Ok(())
+            }
+            // Exact numbers print as numbers: 12345, 3/4, 12.34.
+            Self::Record(name, fields, _) if exact_kind(name).is_some() => {
+                f.write_str(exact_text(fields))
             }
             Self::Record(name, fields, _) => {
                 write!(f, "{} {{ ", name.rsplit("::").next().unwrap())?;
@@ -503,8 +542,23 @@ impl Value {
                 Fixed(Box::new(n.checked_neg().ok_or_else(|| overflow(span))?))
             }
             ("-", Self::Lit(Narrow(dt, n))) => Narrow(dt, -n),
+            ("-", Self::Record(name, fields, depth)) if exact_kind(&name).is_some() => {
+                let mut fields = (*fields).clone();
+                let text = negate_exact(exact_text(&fields));
+                if text.len() > 4096 {
+                    return Err(Diagnostic::new(
+                        "SHK-R001",
+                        span,
+                        "exact number exceeds 4096 bytes",
+                    ));
+                }
+                fields.insert("canonical".into(), Self::Lit(String(text)));
+                return Ok(Self::Record(name, fields.into(), depth));
+            }
             ("-", Self::Lit(Float(n))) => Float(-n),
             ("!", Self::Lit(Bool(b))) => Bool(!b),
+            ("~", Self::Lit(Int(n))) => Int(!n),
+            ("~", Self::Lit(Fixed(n))) => Fixed(Box::new(!*n)),
             _ => unreachable!("checked unary operator"),
         }))
     }

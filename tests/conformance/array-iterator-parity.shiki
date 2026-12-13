@@ -1,0 +1,37 @@
+// Array keeps eager, sized operations; Iterator keeps lazy, single-pass ones.
+// take/skip exist on both: an Array copy is bounded by its length, while
+// the Iterator stage stays lazy and composes with an unbounded generator.
+struct Row { id: String, rank: Int }
+
+generator fn naturals() -> Iterator[Int] {
+  let mut n = 0
+  loop {
+    yield n
+    n = n + 1
+  }
+}
+
+fn rank(r: Row) -> Int { r.rank }
+
+fn main() effects { Console } {
+  let xs = [5, 3, 8, 1, 9]
+  println((xs.take(2), xs.skip(3), xs.take(0), xs.skip(0)))
+  println((xs.take(Int.MAX), xs.skip(Int.MAX), xs.skip(5), xs.take(5)))
+  let empty: Array[String] = []
+  println((empty.take(1), empty.skip(1)))
+  println((["a", "b", "c"].skip(1), ['x', 'y'].take(1), [true, false].skip(1)))
+  println(([0.5, -0.0, 2.5].take(2), [[1], [2, 3], []].skip(1)))
+  let rows = [Row { id: "A", rank: 2 }, Row { id: "B", rank: 1 }, Row { id: "C", rank: 3 }]
+  println(rows.sort_by_key(rank).take(2).iter().map(fn(r: Row) { r.id }).collect())
+  // Eager and lazy forms agree on every finite receiver.
+  assert xs.take(3) == xs.iter().take(3).collect()
+  assert xs.skip(2) == xs.iter().skip(2).collect()
+  assert xs.skip(1).take(3) == xs.iter().skip(1).take(3).collect()
+  // Sorting needs the whole sequence: collect explicitly, then sort.
+  println(naturals().map(fn(n: Int) { (n * 7) % 10 }).take(5).collect().sorted())
+  // Positional pairs stay lazy until collected.
+  println(xs.iter().enumerate().skip(3).collect())
+  println(xs.zip(["p", "q"]))
+  println((xs.windows(4), xs.chunks(2).take(2)))
+  println((xs.iter().count(), xs.len(), xs.iter().nth(1), xs.get(1)))
+}

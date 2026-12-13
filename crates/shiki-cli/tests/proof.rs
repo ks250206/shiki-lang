@@ -157,7 +157,6 @@ fn immutable_array_bounds_and_direct_calls_are_verified_on_reachable_paths() {
 fn verification_rejects_unsupported_arrays_and_call_cycles_without_a_solver() {
     for src in [
         "fn f(a:Array[F64])->Int\nensures result>=0\n{a.len()}",
-        "fn f(a:Array[Int])->Int\nensures result>=0\n{let mut b=a\nb[0]=2\nb.len()}",
         "fn f(x:Int)->Int\nensures result==x\n{g(x)}\nfn g(y:Int)->Int{f(y)}",
     ] {
         let out = run(src, &["prove"], true);
@@ -171,6 +170,218 @@ fn verification_rejects_unsupported_arrays_and_call_cycles_without_a_solver() {
                 .as_str()
                 .unwrap()
                 .contains("Z3")
+        );
+    }
+    // Constructed and mutated arrays are modelled (ADR 0083); what remains
+    // outside the subset fails closed with a specific reason.
+    for (src, reason) in [
+        (
+            "fn f(a:Array[String])->Int\nensures result>=0\n{let mut b=a\nb=b.push(\"x\")\nb.len()}",
+            "only Int and Bool array elements",
+        ),
+        (
+            "fn f(a:Array[Int],b:Array[Int])->Bool\nensures result\n{a==b}",
+            "array equality is unsupported",
+        ),
+        (
+            "fn f(a:Array[Int])->Int\nensures result>=0\n{match a.slice(0,1) {Some(s)=>s.len(), None=>0}}",
+            "a slice must be unwrapped",
+        ),
+        (
+            "fn f(a:Array[Int])->Option[Array[Int]]\nensures true\n{a.slice(0,1)}",
+            "a slice must be unwrapped",
+        ),
+    ] {
+        let out = run(src, &["prove"], true);
+        assert!(!out.status.success());
+        let report = result(&out);
+        let row = &report["functions"][0];
+        assert_eq!(row["status"], "unknown", "{src} {report}");
+        assert!(row["reason"].as_str().unwrap().contains(reason), "{report}");
+    }
+    let out = run(
+        "fn f(a:Array[Int])->Bool\nensures result\n{a.is_permutation_of(a)}",
+        &["prove", "--proof-terms"],
+        true,
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("permutations are unsupported in proof terms")
+    );
+    let out = run(
+        "fn f(a:Array[Int])->Array[Int]\nensures result.len()==a.len()+1\n{a.push(0)}",
+        &["prove", "--proof-terms"],
+        true,
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("array construction is unsupported in proof terms")
+    );
+}
+
+/// Arrays built and rewritten by the program, and permutations (ADR 0083).
+const ARRAY_OK: &[&str] = &[
+    include_str!("../../../examples/prove-arrays.shiki"),
+    // Value semantics: writing through the copy leaves the parameter alone.
+    "fn f(xs:Array[Int])->Int\nrequires xs.len()>0\nensures result==xs[0]\n{let mut ys=xs\nys[0]=ys[0]/2+1\nxs[0]}",
+    "fn f(xs:Array[Int],i:Int,v:Int)->Array[Int]\nrequires 0<=i && i<xs.len()\nensures result.len()==xs.len() && result[i]==v\nensures forall k: Int :: 0<=k && k<xs.len() && k!=i ==> result[k]==xs[k]\n{let mut ys=xs\nys[i]=v\nys}",
+    "fn f(b:Bool)->Array[Int]\nensures result.len()==2 && result[1]==7\n{let mut xs=[1,2]\nif b {xs[0]=5} else {xs=[0,0]}\nxs[1]=7\nxs}",
+    "fn f()->Array[Bool]\nensures result.len()==3 && !result[1] && result.is_permutation_of([true,true,false])\n{[true,false,true]}",
+    "fn f(a:Array[Int],b:Array[Int])->Array[Int]\nensures result.len()==a.len()+b.len()\nensures result.is_permutation_of(b.concat(a))\nensures forall k: Int :: 0<=k && k<a.len() ==> result[k]==a[k]\n{a.concat(b)}",
+    "fn f(a:Array[Int],i:Int)->Bool\nrequires 0<=i && i<=a.len()\nensures result\n{a.slice(0,i).unwrap().concat(a.slice(i,a.len()).unwrap()).is_permutation_of(a)}",
+    "fn f(a:Array[Int],i:Int)->Bool\nensures result == (0<=i && i<=a.len())\n{a.slice(0,i).is_some()}",
+    "fn f(xs:Array[Int],i:Int,j:Int)->Array[Int]\nrequires 0<=i && i<xs.len() && 0<=j && j<xs.len()\nensures result.is_permutation_of(xs)\n{let mut ys=xs\nlet t=ys[i]\nys[i]=ys[j]\nys[j]=t\nys}",
+    "fn grow(a:Array[Int])->Array[Int]\nensures result.len()==a.len()+1 && result.is_permutation_of(a.push(0))\n{a.push(0)}\nfn f(a:Array[Int])->Array[Int]\nensures result.len()==a.len()+2\n{grow(grow(a))}",
+    "fn f(n:Int)->Array[Int]\nrequires n>=0 && n<100\nensures result.len()==n\nensures forall k: Int :: 0<=k && k<n ==> result[k]==k\n{let mut out=[]\nfor i in 0..<n\ninvariant out.len()==i\ninvariant forall k: Int :: 0<=k && k<i ==> out[k]==k\n{out=out.push(i)}\nout}",
+    "fn f(xs:Array[Int])->Array[Int]\nensures result.len()<=xs.len()\nensures forall k: Int :: 0<=k && k<result.len() ==> result[k]>0\n{let mut out=[]\nfor i in 0..<xs.len()\ninvariant out.len()<=i\ninvariant forall k: Int :: 0<=k && k<out.len() ==> out[k]>0\n{if xs[i]>0 {out=out.push(xs[i])}}\nout}",
+    "fn f()->Int\nensures result==3\n{let mut a=[1]\na[{a[0]=2\n0}]+=1\na[0]}",
+];
+
+/// Wrong array programs: never `proven`, each with the violated obligation.
+const ARRAY_BAD: &[(&str, &str)] = &[
+    (
+        "fn f(xs:Array[Int])->Array[Int]\nensures result.len()==xs.len()\n{let n=xs.len()\nlet mut out=[]\nlet mut i=0\nwhile i<n\ninvariant 0<=i && i<=n && out.len()==i\ndecreases n-i\n{out=out.push(xs[n-i])\ni+=1}\nout}",
+        "array bounds",
+    ),
+    (
+        "fn f(xs:Array[Int])->Array[Int]\nensures result.is_permutation_of(xs)\n{let mut ys=xs\nif ys.len()>1 {ys[0]=ys[1]}\nys}",
+        "postcondition",
+    ),
+    (
+        "fn f(xs:Array[Int])->Array[Int]\nensures result.len()==xs.len()\nensures forall k: Int :: 0<=k && k+1<result.len() ==> result[k]<=result[k+1]\n{let mut ys=xs\nlet mut i=0\nwhile i<ys.len()-1\ninvariant 0<=i\ninvariant ys.len()==xs.len()\ndecreases ys.len()-i\n{if ys[i]>ys[i+1] {let t=ys[i]\nys[i]=ys[i+1]\nys[i+1]=t}\ni+=1}\nys}",
+        "postcondition",
+    ),
+    (
+        "fn f(xs:Array[Int])->Array[Int]\nensures result.len()==xs.len()\n{let mut ys=xs\nys[ys.len()]=0\nys}",
+        "array bounds",
+    ),
+    (
+        "fn f(xs:Array[Int])->Array[Int]\nensures result.len()==xs.len()\n{let mut ys=xs\nys[0]=1\nys}",
+        "array bounds",
+    ),
+    (
+        "fn f(xs:Array[Int],v:Int)->Array[Int]\nrequires xs.len()>0\n{let mut ys=xs\nys[0]={ys=[]\nv}\nys}",
+        "array bounds",
+    ),
+    (
+        "fn f(xs:Array[Int])->Array[Int]\nrequires xs.len()>0\n{let mut ys=xs\nys[0]+=1\nys}",
+        "overflow",
+    ),
+    (
+        "fn f(a:Array[Int],i:Int)->Array[Int]\nensures result.len()<=a.len()\n{a.slice(i,a.len()).unwrap()}",
+        "slice bounds",
+    ),
+    (
+        "fn f(xs:Array[Int])->Int\nrequires xs.len()>0\nensures result==xs[0]\n{let mut ys=xs\nys[0]=ys[0]/2+1\nys[0]}",
+        "postcondition",
+    ),
+    (
+        "fn f()->Bool\nensures result\n{[1,2,2].is_permutation_of([1,1,2])}",
+        "postcondition",
+    ),
+    (
+        "fn f(a:Array[Int],b:Array[Int])->Bool\nensures result\n{a.concat(b).is_permutation_of(b.concat(a).push(0))}",
+        "postcondition",
+    ),
+    (
+        "fn f(b:Bool)->Array[Int]\nensures result.len()==2\n{let mut xs=[1,2]\nif b {xs=[0]}\nxs}",
+        "postcondition",
+    ),
+    (
+        "fn f(xs:Array[Int])->Array[Int]\nensures result.len()==xs.len()\n{let mut out=[]\nfor x in xs\ninvariant out.len()<=xs.len()\n{out=out.push(x)}\nout}",
+        "postcondition",
+    ),
+    (
+        "fn grow(a:Array[Int])->Array[Int]\nensures result.len()==a.len()+1\n{a.push(0)}\nfn f(a:Array[Int])->Array[Int]\nensures result.is_permutation_of(a)\n{grow(a)}",
+        "postcondition",
+    ),
+    (
+        "fn f()\n{let mut a=[1]\na[{a[0]=2\n0}]+=1\nassert a[0]==2}",
+        "assertion",
+    ),
+    (
+        "fn f()->Array[Int] ensures result.len() >= 0\n{let mut a=[1]\na[{a=[]\n0}]=2\na}",
+        "array bounds",
+    ),
+];
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn arrays_built_and_rewritten_by_the_program_verify_or_are_disproven() {
+    for source in ARRAY_OK {
+        let out = run(source, &["prove"], false);
+        assert!(out.status.success(), "{source}: {}", result(&out));
+    }
+    for (src, kind) in ARRAY_BAD {
+        let out = run(src, &["prove"], false);
+        assert!(!out.status.success(), "{src}");
+        let report = result(&out);
+        let row = report["functions"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["status"], "disproven", "{src} {row}");
+        assert!(
+            row["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["kind"] == *kind),
+            "{src} {row}"
+        );
+    }
+}
+
+/// One-line mutations of `examples/prove-arrays.shiki`: wrong programs.
+const MUTATIONS: &[(&str, &str)] = &[
+    // reverse: off by one (reads past the end), or copies the wrong end.
+    ("out = out.push(xs[n - 1 - i])", "out = out.push(xs[n - i])"),
+    ("out = out.push(xs[n - 1 - i])", "out = out.push(xs[i])"),
+    ("out = out.push(xs[n - 1 - i])", "out = out.push(xs[0])"),
+    // insertion_sort: a lost element, a reversed comparison, a skipped
+    // swap half.
+    ("a[j - 1] = t", "a[j - 1] = a[j]"),
+    (
+        "while j > 0 && a[j - 1] > a[j]",
+        "while j > 0 && a[j - 1] < a[j]",
+    ),
+    ("      a[j] = a[j - 1]\n", "\n"),
+    ("let mut a = xs", "let mut a = xs.push(0)"),
+    // insert_sorted: drops an element, inserts a different value.
+    (
+        "concat(a.slice(lo, a.len()).unwrap())",
+        "concat(a.slice(lo + 1, a.len()).unwrap_or([]))",
+    ),
+    (".push(x).concat", ".push(lo).concat"),
+    (".push(x).concat", ".concat"),
+];
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn broken_reverse_and_sort_are_never_proven() {
+    // Each line replaces one line of the verified example; every mutation
+    // must be disproven (a counterexample), never proven or unknown.
+    let example = include_str!("../../../examples/prove-arrays.shiki");
+    for (good, bad) in MUTATIONS {
+        assert!(example.contains(good), "{good}");
+        let source = example.replacen(good, bad, 1);
+        let out = run(&source, &["prove"], false);
+        assert!(!out.status.success(), "{bad}");
+        let report = result(&out);
+        assert!(
+            report["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["status"] == "disproven"),
+            "{bad} {report}"
+        );
+        assert!(
+            report["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["status"] != "unknown"),
+            "{bad} {report}"
         );
     }
 }

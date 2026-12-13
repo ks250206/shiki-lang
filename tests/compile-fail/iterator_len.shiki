@@ -1,0 +1,2 @@
+// SHK-T001
+fn bad() -> Int { [1, 2].iter().len() }

@@ -95,6 +95,7 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.fsm", include_str!("../std/fsm.shiki")),
     ("std.diag", include_str!("../std/diag.shiki")),
     ("std.vector", include_str!("../std/vector.shiki")),
+    ("std.learn", include_str!("../std/learn.shiki")),
 ];
 
 /// Provide the standard modules only when normal resolution found no

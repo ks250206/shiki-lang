@@ -315,3 +315,65 @@ fn ghost_functions_parse_format_and_keep_ghost_reserved() {
         Element::Node(n) if n.kind == "Function" && n.text(src).starts_with("ghost fn ok")
     )));
 }
+
+#[test]
+fn bitwise_complement_is_a_prefix_operator_with_canonical_spacing() {
+    let src = include_str!("../../../tests/conformance/bits.shiki");
+    assert_eq!(parse(src).unwrap().cst.text(src), src);
+    assert_eq!(format_source(src).unwrap(), src);
+    // `~` binds like the other prefix operators: before `**` and `&`.
+    let e = parse_expression("~x ** 2 & ~-1").unwrap();
+    let ExprKind::Binary(and, power, rhs) = e.kind else {
+        panic!()
+    };
+    let ExprKind::Binary(pow, base, _) = power.kind else {
+        panic!()
+    };
+    assert_eq!((and.as_str(), pow.as_str()), ("&", "**"));
+    assert!(matches!(base.kind, ExprKind::Unary(op, _) if op == "~"));
+    assert!(matches!(&rhs.kind, ExprKind::Unary(op, x)
+        if op == "~" && matches!(x.kind, ExprKind::Lit(Literal::Int(-1)))));
+    let formatted = format_source("fn f(y: Int) -> Int { y&~ y+(~ -y) }").unwrap();
+    assert!(formatted.contains("y & ~y + (~-y)"), "{formatted}");
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    for src in ["x ~ y", "~", "x ~= 1"] {
+        assert!(parse_expression(src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn bit_methods_use_the_two_complement_width() {
+    for (op, n) in [
+        ("count_ones", 0),
+        ("leading_zeros", 0),
+        ("trailing_zeros", 0),
+    ] {
+        assert_eq!(
+            bit_method(0u8, op, n, false),
+            Some(BitOutcome::Int(if op == "count_ones" { 0 } else { 8 }))
+        );
+    }
+    assert_eq!(
+        bit_method(-1i8, "count_zeros", 0, false),
+        Some(BitOutcome::Int(0))
+    );
+    assert_eq!(
+        bit_method(0x81u8, "rotate_left", -1, false),
+        Some(BitOutcome::Value(0xc0))
+    );
+    // Int.MIN + 1 is 1 modulo 64.
+    assert_eq!(
+        bit_method(1i64, "rotate_right", i64::MIN + 1, false),
+        Some(BitOutcome::Value(i64::MIN))
+    );
+    assert_eq!(
+        bit_method(0u128, "with_bit", 127, true),
+        Some(BitOutcome::Value(1 << 127))
+    );
+    for index in [-1, 8, i64::MAX, i64::MIN] {
+        assert_eq!(bit_method(0u8, "bit", index, false), None);
+        assert_eq!(bit_method(0i8, "with_bit", index, true), None);
+    }
+    assert_eq!(!Fixed::U8(0x0f), Fixed::U8(0xf0));
+    assert_eq!(!Fixed::I128(5), Fixed::I128(-6));
+}

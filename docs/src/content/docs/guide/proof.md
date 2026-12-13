@@ -64,7 +64,7 @@ fn next(x: Int) -> Int
 | `timeout` | 制限時間を超過。`--timeout-ms 5000` で関数ごとに設定可能 |
 | `typed` | 型検査のみ。証明対象外 |
 
-対象には純粋な `Int` と `Bool` の式、条件分岐、`assert`、不変条件を指定した `while` と `for`、量化子、停止性の尺度を指定した再帰などが含まれます。[不変配列の添字と純粋関数の直接呼び出し](../checked-records/)も検査できます。[F64 の演算と型変換](../strict/)にも対応しています。間接呼び出しは対象外です。静的検証に成功した後も実行時検査を行います。
+対象には純粋な `Int` と `Bool` の式、条件分岐、`assert`、不変条件を指定した `while` と `for`、量化子、停止性の尺度を指定した再帰などが含まれます。[配列の添字と純粋関数の直接呼び出し](../checked-records/)と、配列を作る・書き換えるコード（「配列を作り、書き換える」の節）も検査できます。[F64 の演算と型変換](../strict/)にも対応しています。間接呼び出しは対象外です。静的検証に成功した後も実行時検査を行います。
 
 ## 配列全体の性質を書く
 
@@ -95,6 +95,52 @@ fn find(a: Array[Int], x: Int) -> Int
 - `a[i]` の形の添字は Z3 のトリガー（量化子を具体化する手がかり）として使います。
 - 証明項（`--proof-terms`）と Lean 4 の出力は、量化子を含む関数にまだ対応していません。
 - `return` を含む関数を呼び出す側では、呼び出し先の `ensures` を前提として使います。呼び出し先は個別に検証します。`continue` は未対応です。
+
+## 配列を作り、書き換える
+
+要素が `Int` と `Bool` の配列は、作る・書き換えるコードも検証できます。配列リテラル、`push`、`concat`、`slice`、`let mut` の配列、`a[j] = v` が使えます（[ADR 0083](https://github.com/ks250206/shiki-lang/blob/main/specification/0083-prove-arrays.md)）。`a.is_permutation_of(b)` は「`a` は `b` の並べ替え」（同じ要素が同じ個数ずつある）という意味の述語で、実行時にも評価します。
+
+```shiki
+fn insertion_sort(xs: Array[Int]) -> Array[Int]
+  ensures result.is_permutation_of(xs)
+  ensures forall i: Int :: forall j: Int :: 0 <= i && i < j && j < result.len() ==> result[i] <= result[j]
+{
+  let mut a = xs
+  let n = a.len()
+  for i in 0..<n
+    invariant a.len() == n
+    invariant a.is_permutation_of(xs)
+    invariant forall p: Int :: forall q: Int :: 0 <= p && p < q && q < i ==> a[p] <= a[q]
+  {
+    let mut j = i
+    while j > 0 && a[j - 1] > a[j]
+      invariant 0 <= j && j <= i
+      invariant a.len() == n
+      invariant a.is_permutation_of(xs)
+      invariant forall p: Int :: forall q: Int :: 0 <= p && p < q && q <= i && q != j ==> a[p] <= a[q]
+      decreases j
+    {
+      let t = a[j]
+      a[j] = a[j - 1]
+      a[j - 1] = t
+      j -= 1
+    }
+  }
+  a
+}
+```
+
+```sh
+shiki prove examples/prove-arrays.shiki --format json
+```
+
+- 配列は値です。`let mut a = xs` の後で `a` を書き換えても `xs` は変わりません。仮引数には再代入できないので、`ensures` の中の `xs` は常に入力の値です。
+- `a[j] = v` は、右辺の前後で `0 <= j && j < a.len()` を示します（`array bounds`）。`a.slice(lo, hi).unwrap()` は `0 <= lo && lo <= hi && hi <= a.len()` を示します（`slice bounds`）。`unwrap_or`、`is_some`、`is_none` も使えます。
+- ループの中で書き換える配列は、ループの先頭では不変条件に書いたことしか分かりません。長さ（`a.len() == n`）も不変条件に書きます。
+- `is_permutation_of` は `==` で要素を比べます。`-0.0` と `0.0` は同じ要素です。NaN はどの値とも等しくないので、NaN を含む配列はどの配列の並べ替えでもありません。
+- 検証できるのは要素が `Int` と `Bool` の配列です。それ以外の要素、配列どうしの `==`、`slice` の結果を `match` で調べることは、理由を付けて `unknown` になります。証明項（`--proof-terms`）は配列の構築と `is_permutation_of` にまだ対応していません。
+
+反転、挿入ソート、二分探索による挿入の例は `examples/prove-arrays.shiki` にあります。
 
 ## 仕様だけで使う関数を定義する
 

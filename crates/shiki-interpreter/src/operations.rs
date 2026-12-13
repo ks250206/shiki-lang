@@ -16,6 +16,34 @@ pub(super) fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagno
     }
 }
 
+/// `count_ones`, `rotate_left`, `bit` and the other width-aware integer
+/// bit methods. Every target shares shiki_syntax::bit_method.
+fn bit_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
+    use shiki_syntax::BitOutcome;
+    let n = args.first().map_or(0, Value::integer);
+    let flag = args.get(1).is_some_and(Value::truth);
+    let outcome = match base {
+        Value::Lit(Literal::Int(x)) => shiki_syntax::bit_method(*x, op, n, flag).map(|r| match r {
+            BitOutcome::Int(c) => BitOutcome::Int(c),
+            BitOutcome::Bool(b) => BitOutcome::Bool(b),
+            BitOutcome::Value(v) => BitOutcome::Value(Literal::Int(v)),
+        }),
+        Value::Lit(Literal::Fixed(x)) => x.bit_method(op, n, flag).map(|r| match r {
+            BitOutcome::Int(c) => BitOutcome::Int(c),
+            BitOutcome::Bool(b) => BitOutcome::Bool(b),
+            BitOutcome::Value(v) => BitOutcome::Value(Literal::Fixed(Box::new(v))),
+        }),
+        _ => unreachable!("checked integer receiver"),
+    };
+    Ok(Value::Lit(
+        match outcome.ok_or_else(|| Diagnostic::new("SHK-R001", span, "bit index out of range"))? {
+            BitOutcome::Int(c) => Literal::Int(c),
+            BitOutcome::Bool(b) => Literal::Bool(b),
+            BitOutcome::Value(v) => v,
+        },
+    ))
+}
+
 pub(super) fn text_arg(args: &[Value]) -> &str {
     let Value::Lit(Literal::String(s)) = &args[0] else {
         unreachable!("checked String argument")
@@ -25,6 +53,66 @@ pub(super) fn text_arg(args: &[Value]) -> &str {
 
 fn relative_path(s: &str) -> bool {
     !s.contains(['\\', ':', '\0']) && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// `xs.is_permutation_of(ys)` (ADR 0083): equal lengths and a one-to-one
+/// pairing of elements that are `==`. An element that is not equal to
+/// itself (a NaN, or a value containing one) pairs with nothing.
+pub(crate) fn permutation(xs: &Buffer, ys: &Buffer) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    if let (Buffer::Packed(a), Buffer::Packed(b)) = (xs, ys)
+        && a.kind == b.kind
+    {
+        // Equal words are equal values, except that -0.0 == +0.0 and a NaN
+        // equals nothing.
+        let float = a.kind == Kind::Float;
+        let sorted = |words: &[u64]| {
+            let mut keys = Vec::with_capacity(words.len());
+            for &w in words {
+                if float {
+                    let x = f64::from_bits(w);
+                    if x.is_nan() {
+                        return None;
+                    }
+                    keys.push(if x == 0.0 { 0 } else { w });
+                } else {
+                    keys.push(w);
+                }
+            }
+            keys.sort_unstable();
+            Some(keys)
+        };
+        return matches!((sorted(&a.data), sorted(&b.data)), (Some(x), Some(y)) if x == y);
+    }
+    let text = |b: &Buffer| -> Option<Vec<String>> {
+        (0..b.len())
+            .map(|i| match b.item(i) {
+                Value::Lit(Literal::String(s)) => Some(s),
+                _ => None,
+            })
+            .collect()
+    };
+    if let (Some(mut a), Some(mut b)) = (text(xs), text(ys)) {
+        a.sort_unstable();
+        b.sort_unstable();
+        return a == b;
+    }
+    // Any other element type: pair each element with an unused equal one.
+    // `==` is an equivalence on the values equal to themselves, so the
+    // choice of partner never matters.
+    let mut unused: Vec<Value> = (0..ys.len()).map(|i| ys.item(i)).collect();
+    for i in 0..xs.len() {
+        let x = xs.item(i);
+        match unused.iter().position(|y| &x == y) {
+            Some(j) => {
+                unused.swap_remove(j);
+            }
+            None => return false,
+        }
+    }
+    true
 }
 
 #[inline]
@@ -427,6 +515,11 @@ pub(crate) trait Operations: Sized {
                 self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?
             }
             (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
+            (Value::Lit(Literal::Int(_) | Literal::Fixed(_)), op)
+                if shiki_syntax::BIT_METHODS.contains(&op) =>
+            {
+                bit_method(&base, op, &args, span)?
+            }
             (Value::Lit(Literal::Int(x)), "to_f64_round") => {
                 let mode = shiki_syntax::Rounding::parse(text_arg(&args), span)?;
                 Value::Lit(Literal::Float(mode.to_f64(*x)))
@@ -641,6 +734,20 @@ pub(crate) trait Operations: Sized {
                 };
                 optional(sliced, span)?
             }
+            (Value::Array(xs, _), "take" | "skip") => {
+                // Same count rule as Iterator.take/skip; the count saturates
+                // at the length, so the copy never exceeds the receiver.
+                let n = usize::try_from(count_arg(&args[0], op, span, false)?)
+                    .unwrap_or(usize::MAX)
+                    .min(xs.len());
+                let range = if op == "take" { 0..n } else { n..xs.len() };
+                match xs {
+                    Buffer::Packed(p) => {
+                        Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1)
+                    }
+                    Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
+                }
+            }
             (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, &args, span)?,
             (Value::Array(xs, _), "zip") => {
                 let Value::Array(ys, _) = &args[0] else {
@@ -735,6 +842,12 @@ pub(crate) trait Operations: Sized {
                 } else {
                     optional(pos.map(|i| Value::Lit(Literal::Int(i as i64))), span)?
                 }
+            }
+            (Value::Array(xs, _), "is_permutation_of") => {
+                let Value::Array(ys, _) = &args[0] else {
+                    unreachable!("checked array argument")
+                };
+                Value::Lit(Literal::Bool(permutation(xs, ys)))
             }
             (Value::Array(xs, _), "dedup") => match xs {
                 Buffer::Packed(p) => {

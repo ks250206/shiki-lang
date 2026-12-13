@@ -55,6 +55,51 @@ echo '{"files":{"root":"weights","allow":["read","create"]}}' > weights-policy.j
 
 `nn.adamw(p, 0.9, 0.999, 1.0e-8, 0.01)?` は勾配の移動平均に減衰分を混ぜず、各重みに `1 − 学習率 × 0.01` を掛けてから更新量を引きます。引数の末尾が減衰率です。学習率は `nn.step` ごとに変えられます。
 
+## 連続値を回帰する
+
+`nn.train_regression` は平均二乗誤差でネットワークを学習します。正解は `nn.regression_dataset(batch, targets)` に [件数、出力数] の行優先で渡します。出力数はモデルの最後の層の幅と同じにし、最後の層には `Softmax` を置かずに値をそのまま出力します。分類用の `nn.dataset` と `nn.train` は変わりません。
+
+```shiki
+import std.nn as nn
+
+// y = x^2 sampled on [-1, 1]; every fourth point is held out.
+fn curve(start: Int) -> Result[nn.RegressionDataset, String] {
+  let mut xs: Array[F64] = []
+  let mut ys: Array[F64] = []
+  for i in 0..<40 {
+    if (i % 4 == 3) == (start == 1) {
+      let x = -1.0 + 2.0 * i.to_f64() / 39.0
+      xs = xs.push(x)
+      ys = ys.push(x * x)
+    }
+  }
+  nn.regression_dataset(nn.batch([xs.len(), 1], xs)?, ys)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let train = curve(0)?
+  let valid = curve(1)?
+  let model = nn.sequential([1], [nn.Linear(16), nn.Relu, nn.Linear(1)], 42)?
+  let result = nn.train_regression(model, train, valid, 8, 200, 7, 0.05)?
+  println(result.loss[0] > result.loss[199])
+  println(result.validation_mse[199] < 0.01)
+  let y = nn.predict(result.model, nn.batch([1, 1], [0.5])?)?
+  println(y[0].to_fixed(1).unwrap_or("?"))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+true
+true
+0.3
+```
+
+- シャッフル、ミニバッチ、確率的勾配降下法、シードの範囲（1〜2147483646）、上限は `nn.train` と同じです。各エポックの訓練中の平均損失を `loss`、更新後の検証用データの平均二乗誤差を `validation_mse` に返します。`model.train_regression_with(train, valid, options)` は `TrainOptions` を受け取ります。
+- 損失は `nn.mse` と同じく全出力値の平均です。勾配は `nn.backward_mse(model, x, targets)?` で求めます。`nn.select_regression` または `data.select(indices)` で入力と正解を同じ順に取り出せます。`nn.predict(model, x)?` は [件数、出力数] の予測値を返します。
+- 画像のまま出力するモデルは `Err` です。`Flatten` と `Linear` で特徴量ベクトルにしてください。
+- `Linear`、`Conv2d`、プーリング、`Relu`、`BatchNorm2d` だけのモデルは、インタプリタ、ネイティブ、Wasm で同じ重みに学習します。`Tanh` と `Sigmoid` は各環境の数学ライブラリを使うため、分類の学習と同様に最下位の桁が異なることがあります。
+
 ## 畳み込みで線の向きを見分ける
 
 `shiki run examples/cnn.shiki` で、ノイズを加えた 8 × 8 の画像を縦線と横線に分類します。訓練には 40 枚を使い、別の 20 枚で正解率が 95% 以上になることを確かめます。線の位置と画素の明るさを変えて、訓練と検証で同じ画像を使わないようにしています。

@@ -107,6 +107,32 @@ function equal(a, b) {
   return a.tag === b.tag && a.name === b.name &&
     Object.keys(a.fields).every(k => equal(a.fields[k], b.fields[k]));
 }
+// ADR 0083: equal lengths and a one-to-one pairing of equal elements. A
+// NaN (or a value containing one) is not equal to itself and pairs with
+// nothing. Scalars are counted (+0 and -0 share a key); other values are
+// paired with an unused equal partner.
+function permutationOf(a, b) {
+  if (a.length !== b.length) return false;
+  const counts = new Map(), left = [], right = [];
+  for (const x of a) {
+    if (typeof x === "object") { left.push(x); continue; }
+    if (Number.isNaN(x)) return false;
+    const key = Object.is(x, -0) ? 0 : x;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const y of b) {
+    if (typeof y === "object") { right.push(y); continue; }
+    const key = Object.is(y, -0) ? 0 : y, n = counts.get(key);
+    if (!n) return false;
+    counts.set(key, n - 1);
+  }
+  for (const x of left) {
+    const i = right.findIndex(y => equal(x, y));
+    if (i < 0) return false;
+    right.splice(i, 1);
+  }
+  return right.length === 0;
+}
 function numberText(value) {
   if (Object.is(value, -0)) return "-0";
   if (value === Infinity) return "inf";
@@ -157,6 +183,40 @@ function display(value) {
 // bits but reject counts outside the declared width, just as checked_shl.
 function wrap(value, bits) {
   return bits < 0 ? BigInt.asIntN(-bits, value) : BigInt.asUintN(bits, value);
+}
+// Width-aware bit methods (shiki_syntax::bit_method). `bits` is negative
+// for a signed type. Rotation counts are modular, so every count is valid.
+function bitMethod(v, op, a, b, bits, span) {
+  const width = BigInt(bits < 0 ? -bits : bits);
+  const pattern = BigInt.asUintN(Number(width), v);
+  let ones = 0n;
+  for (let x = pattern; x; x >>= 1n) ones += x & 1n;
+  switch (op) {
+    case "count_ones": return ones;
+    case "count_zeros": return width - ones;
+    case "leading_zeros": return width - BigInt(pattern.toString(2).length) + (pattern ? 0n : 1n);
+    case "trailing_zeros": {
+      if (!pattern) return width;
+      let zeros = 0n;
+      for (let x = pattern; !(x & 1n); x >>= 1n) zeros++;
+      return zeros;
+    }
+    case "rotate_left": case "rotate_right": {
+      let k = ((a % width) + width) % width;
+      if (op === "rotate_right") k = (width - k) % width;
+      return wrap((pattern << k) | (pattern >> (width - k)), bits);
+    }
+    case "swap_bytes": {
+      let out = 0n;
+      for (let i = 0n; i < width; i += 8n) out = (out << 8n) | ((pattern >> i) & 0xffn);
+      return wrap(out, bits);
+    }
+    case "bit": case "with_bit": {
+      if (a < 0n || a >= width) fail(span, "SHK-R001", "bit index out of range");
+      if (op === "bit") return ((pattern >> a) & 1n) === 1n;
+      return wrap(b ? pattern | (1n << a) : pattern & ~(1n << a), bits);
+    }
+  }
 }
 function convertInteger(value, bits, span) {
   if (typeof value === "string") {
@@ -410,6 +470,9 @@ function method(ctx, v, op, args, bits, span) {
     return result === null ? none() : some(result);
   }
   switch (op) {
+    case "count_ones": case "count_zeros": case "leading_zeros": case "trailing_zeros":
+    case "rotate_left": case "rotate_right": case "swap_bytes": case "bit": case "with_bit":
+      return bitMethod(v, op, a, b, bits, span);
     case "wrapping_add": return wrap(v + a, bits);
     case "saturating_add": {
       const upper = (1n << BigInt(bits < 0 ? -bits - 1 : bits)) - 1n;
@@ -492,6 +555,7 @@ function method(ctx, v, op, args, bits, span) {
       const i = v.findIndex(x => equal(x, a));
       return i < 0 ? none() : some(BigInt(i));
     }
+    case "is_permutation_of": return permutationOf(v, a);
     case "starts_with": return v.startsWith(a);
     case "ends_with": return v.endsWith(a);
     case "byte_len": return BigInt(new TextEncoder().encode(v).length);
@@ -634,6 +698,12 @@ function method(ctx, v, op, args, bits, span) {
       return pipeline;
     }
     case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+      // Array.take/skip are eager copies bounded by the receiver's length.
+      if (Array.isArray(v)) {
+        if (a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+        const n = a < BigInt(v.length) ? Number(a) : v.length;
+        return array(op === "take" ? v.slice(0, n) : v.slice(n), span);
+      }
       const pipeline = aggregate({ *iterate(ctx, reverse = false) {
         let index = 0n, skipping = true;
         if (op === "take" && a === 0n) return;

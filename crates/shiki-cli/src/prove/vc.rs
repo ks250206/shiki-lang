@@ -2,10 +2,12 @@
 //! a *reachable violation*. Arithmetic uses mathematical Int plus explicit
 //! machine bounds. Unknown constructs never become unconstrained successes.
 mod adt;
+mod arrays;
 mod ghost;
 mod ground;
 mod ieee;
 use adt::{Data, Sort};
+use arrays::{ArrayTerm, Arrays, Bound, Value};
 use shiki_interpreter::{Checked, Ty};
 use shiki_syntax::*;
 use std::{
@@ -30,8 +32,26 @@ pub struct Query {
     /// Ghost calls outside quantifiers: function, call site and SMT term,
     /// whose model values accompany a counterexample (ADR 0074).
     pub calls: Vec<(String, Span, String)>,
+    /// The query reasons about multisets of arrays (ADR 0083): if the
+    /// disjunction of all obligations stalls, check them one at a time.
+    split: bool,
 }
 impl Query {
+    /// One query per obligation: the same assertions with `badK` asserted
+    /// instead of the disjunction. The disjunction is UNSAT exactly when
+    /// every one of these is, and a model of one is a model of the
+    /// disjunction, so both answers carry over unchanged (ADR 0083).
+    pub fn split_queries(&self) -> Vec<String> {
+        let Some(at) = self.smt.rfind("(assert (or") else {
+            return vec![];
+        };
+        if !self.split || self.obligations.len() < 2 {
+            return vec![];
+        }
+        (0..self.obligations.len())
+            .map(|i| format!("{}(assert bad{i})\n(check-sat)\n", &self.smt[..at]))
+            .collect()
+    }
     // Retain all IEEE comparisons, special values and rounding semantics.
     // Only relax the result of division, leaving extra possible values. Thus
     // UNSAT proves the original property, but a SAT result needs exact replay.
@@ -75,12 +95,6 @@ impl Query {
         Some(out)
     }
 }
-#[derive(Clone)]
-struct ArrayTerm {
-    storage: String,
-    len: String,
-    sort: Sort,
-}
 pub struct Unsupported {
     pub reason: &'static str,
     pub span: Span,
@@ -99,7 +113,7 @@ struct Vc<'a> {
     root: &'a Function,
     f: &'a Function,
     program: &'a Program,
-    arrays: BTreeMap<String, ArrayTerm>,
+    arrays: Arrays,
     data: Vec<Data>,
     callers: Vec<&'a Function>,
     calls: usize,
@@ -115,10 +129,11 @@ struct Vc<'a> {
     terms: bool,
     // Parameters, for postconditions at an early return.
     params: Env,
+    param_arrays: Arrays,
     // Open quantifiers, innermost last; terms inside are inlined.
     frames: Vec<Frame>,
     // Environments and paths at each break of the enclosing loops.
-    breaks: Vec<Vec<(Env, String)>>,
+    breaks: Vec<Vec<(Env, Arrays, String)>>,
     // A quantifier was translated: Z3 cannot evaluate quantified
     // definitions in a model, so later obligations become constants that
     // imply their violation. Some obligation must hold (final assert), and a
@@ -129,6 +144,17 @@ struct Vc<'a> {
     // Translating a ghost definition or postcondition axiom to one closed
     // term: no global definitions, assumptions or obligations.
     defining: bool,
+    // The program uses is_permutation_of: arrays carry multisets (ADR 0083).
+    bags: bool,
+    // Ground prefix-multiset terms (Bool elements, storage, length), each
+    // with one definitional unfolding before the final query.
+    prefixes: BTreeSet<(bool, String, String)>,
+    // Whether ms.Int and ms.Bool are declared.
+    multisets: (bool, bool),
+    // Assuming the postconditions of a callee that is verified on its own
+    // (recursive or early return). Its own proof shows that evaluating them
+    // cannot fail, so their internal checks are facts here (ADR 0083).
+    summary: bool,
 }
 fn integer(n: i64) -> String {
     if n < 0 {
@@ -189,6 +215,7 @@ pub fn generate(
             constructors: BTreeMap::new(),
             obligations: vec![],
             calls: vec![],
+            split: false,
         },
         id: 0,
         env: Env::new(),
@@ -196,11 +223,16 @@ pub fn generate(
         measure: None,
         in_spec: true,
         params: Env::new(),
+        param_arrays: Arrays::new(),
         frames: vec![],
         breaks: vec![],
         quantified: false,
         ghosts: BTreeMap::new(),
         defining: false,
+        bags: !terms && arrays::uses_permutations(program),
+        prefixes: BTreeSet::new(),
+        multisets: (false, false),
+        summary: false,
     };
     build(&mut v).map_err(|reason| Unsupported {
         reason,
@@ -232,12 +264,8 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
         }
     };
     for (n, _) in &f.params {
-        if let Some(Ty::Array(element)) = checked.type_at(n.span) {
-            let sort = match element.as_ref() {
-                Ty::Int => Sort::Int,
-                Ty::Bool => Sort::Bool,
-                _ => return Err("only immutable Int/Bool array parameters are supported"),
-            };
+        if let Some(sort) = v.array_sort(n.span) {
+            let sort = sort?;
             let len = input(v, Sort::Int);
             v.assume(&format!("(>= {len} 0)"));
             v.query.inputs.push(format!("{}.len={len}", n.text));
@@ -249,8 +277,8 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
                 sort.name()
             )
             .unwrap();
-            v.arrays
-                .insert(n.text.clone(), ArrayTerm { storage, len, sort });
+            let array = v.parameter_array(sort, len, storage, true);
+            v.arrays.insert(n.text.clone(), (array, false));
             continue;
         }
         let sort = v.sort(n.span)?;
@@ -263,7 +291,12 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
         v.assume(&t);
     }
     if strict && !f.requires.is_empty() {
-        v.query.admissible = Some(format!("{}(assert {})\n(check-sat)\n", v.query.smt, v.path));
+        v.query.admissible = Some(format!(
+            "{}{}(assert {})\n(check-sat)\n",
+            v.query.smt,
+            v.prefix_equations(),
+            v.path
+        ));
     }
     if let Some(m) = &f.decreases {
         let term = v.expr(m)?;
@@ -271,15 +304,22 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
         v.measure = Some(term);
     }
     let params = v.env.clone();
+    let inputs = v.arrays.clone();
     v.params = params.clone();
+    v.param_arrays = inputs.clone();
     v.in_spec = false;
-    let result = v.expr(&f.body)?;
+    let never = checked.type_at(f.body.span) == Some(&Ty::Never);
+    let result = if never {
+        Value::Scalar(v.expr(&f.body)?)
+    } else {
+        v.value(&f.body)?
+    };
     v.in_spec = true;
     v.env = params;
+    v.arrays = inputs;
     // A body that always returns early has checked its postconditions there.
-    if checked.type_at(f.body.span) != Some(&Ty::Never) {
-        let sort = v.result_sort(f.body.span)?;
-        v.env.insert("result".into(), (result, sort, false));
+    if !never {
+        v.bind_result(result, f.body.span)?;
         for e in &f.ensures {
             let term = v.expr(e)?;
             v.require(term, e.span, "postcondition");
@@ -300,6 +340,9 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     if v.query.obligations.is_empty() {
         return Err("no proof obligations");
     }
+    let equations = v.prefix_equations();
+    v.query.smt.push_str(&equations);
+    v.query.split = v.multisets != (false, false);
     v.query.smt.push_str("(assert (or");
     for i in 0..v.query.obligations.len() {
         write!(v.query.smt, " bad{i}").unwrap();
@@ -363,6 +406,10 @@ impl<'a> Vc<'a> {
     fn require(&mut self, term: String, s: Span, desc: &'static str) {
         // A definition's obligations belong to the ghost fn's own proof.
         if self.defining {
+            return;
+        }
+        if self.summary {
+            self.assume(&term);
             return;
         }
         if let Some(frame) = self.frames.last_mut() {
@@ -505,12 +552,36 @@ impl<'a> Vc<'a> {
         }
         Ok(t)
     }
+    fn bind_result(&mut self, result: Value, span: Span) -> Result<()> {
+        match result {
+            Value::Scalar(term) => {
+                let sort = self.result_sort(span)?;
+                self.arrays.remove("result");
+                self.env.insert("result".into(), (term, sort, false));
+            }
+            Value::Array(array) => {
+                self.env.remove("result");
+                self.arrays.insert("result".into(), (array, false));
+            }
+        }
+        Ok(())
+    }
     fn branch(&mut self, e: &Expr, path: &str) -> Result<String> {
+        self.branch_with(e, path, |v, e| v.expr(e))
+    }
+    fn branch_with<T>(
+        &mut self,
+        e: &Expr,
+        path: &str,
+        arm: impl FnOnce(&mut Self, &Expr) -> Result<T>,
+    ) -> Result<T> {
         let before = self.env.clone();
+        let arrays = self.arrays.clone();
         let old = self.path.clone();
         self.assume(path);
         let active = self.path.clone();
-        let value = self.expr(e)?;
+        let value = arm(self, e)?;
+        self.join_arrays(&arrays, path);
         // Merge *only* mutable bindings that were visible before this arm.
         // Later guards and the fallback arm see these guarded updates, so
         // side effects in a failed guard survive into the following arm.
@@ -533,11 +604,38 @@ impl<'a> Vc<'a> {
         Ok(value)
     }
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>) -> Result<String> {
+        match tail {
+            Some(e) => self.block_with(stmts, e, |v, e| v.expr(e)),
+            None => self.block_with(stmts, &(), |_, _| Ok("true".to_string())),
+        }
+    }
+    fn block_with<E: ?Sized, T: Bound>(
+        &mut self,
+        stmts: &[Statement],
+        tail: &E,
+        value: impl FnOnce(&mut Self, &E) -> Result<T>,
+    ) -> Result<T> {
         let outer = self.env.clone();
+        let outer_arrays = self.arrays.clone();
         let mut lets = vec![];
         for st in stmts {
             match st {
                 Statement::Bind(pattern, _, value) => self.destructure(pattern, value)?,
+                Statement::Let {
+                    name,
+                    value,
+                    mutable,
+                    ..
+                } if self.array_sort(value.span).is_some() => {
+                    let array = self.array(value)?;
+                    if name.text != "_" {
+                        if self.env.contains_key(&name.text) || self.arrays.contains_key(&name.text)
+                        {
+                            return Err("shadowing in verification scope");
+                        }
+                        self.arrays.insert(name.text.clone(), (array, *mutable));
+                    }
+                }
                 Statement::Let {
                     name,
                     value,
@@ -563,6 +661,11 @@ impl<'a> Vc<'a> {
                         }
                     }
                 }
+                Statement::Assign(n, index, op, rhs)
+                    if !self.in_spec && self.arrays.contains_key(&n.text) =>
+                {
+                    self.assign_array(n, index.as_deref(), op, rhs)?;
+                }
                 Statement::Assign(n, None, op, rhs) if !self.in_spec => {
                     let (old, b, m) = self.env.get(&n.text).cloned().ok_or("unbound assignment")?;
                     let mut new = self.expr(rhs)?;
@@ -580,20 +683,17 @@ impl<'a> Vc<'a> {
                     self.require(t, e.span, "assertion");
                 }
                 Statement::Discard(e) => {
-                    self.expr(e)?;
+                    self.value(e)?;
                 }
                 _ => return Err("unsupported statement"),
             }
         }
-        let mut result = if let Some(e) = tail {
-            self.expr(e)?
-        } else {
-            "true".into()
-        };
+        let mut result = value(self, tail)?;
         for (local, term) in lets.into_iter().rev() {
-            result = format!("(let (({local} {term})) {result})");
+            result = result.wrap(&local, &term);
         }
         self.env.retain(|k, _| outer.contains_key(k));
+        self.arrays.retain(|k, _| outer_arrays.contains_key(k));
         Ok(result)
     }
     fn loop_vc(&mut self, cond: &Expr, spec: &LoopSpec, body: &Expr) -> Result<String> {
@@ -615,12 +715,13 @@ impl<'a> Vc<'a> {
                 self.env.insert(key, (t, sort, true));
             }
         }
+        self.havoc_arrays();
         for inv in &spec.invariants {
             let t = self.expr(inv)?;
             self.assume(&t);
         }
         let test = self.expr(cond)?;
-        let head = (self.env.clone(), self.path.clone());
+        let head = (self.env.clone(), self.arrays.clone(), self.path.clone());
         self.assume(&test);
         let prev = if let Some(m) = &spec.decreases {
             let t = self.expr(m)?;
@@ -647,7 +748,7 @@ impl<'a> Vc<'a> {
                 "loop decreases",
             );
         }
-        (self.env, self.path) = head;
+        (self.env, self.arrays, self.path) = head;
         self.assume(&format!("(not {test})"));
         self.exits(breaks);
         self.in_spec = false;
@@ -655,18 +756,18 @@ impl<'a> Vc<'a> {
     }
 
     // After a loop: the normal exit (current state) or any break.
-    fn exits(&mut self, breaks: Vec<(Env, String)>) {
+    fn exits(&mut self, breaks: Vec<(Env, Arrays, String)>) {
         if breaks.is_empty() {
             return;
         }
         let mut paths = vec![self.path.clone()];
-        paths.extend(breaks.iter().map(|(_, p)| p.clone()));
+        paths.extend(breaks.iter().map(|(_, _, p)| p.clone()));
         for (name, (now, sort, mutable)) in self.env.clone() {
             if !mutable {
                 continue;
             }
             let mut value = now;
-            for (env, path) in &breaks {
+            for (env, _, path) in &breaks {
                 if let Some((then, _, _)) = env.get(&name)
                     && *then != value
                 {
@@ -674,6 +775,18 @@ impl<'a> Vc<'a> {
                 }
             }
             self.env.insert(name, (value, sort, true));
+        }
+        for (name, (now, mutable)) in self.arrays.clone() {
+            if !mutable {
+                continue;
+            }
+            let mut value = now;
+            for (_, arrays, path) in &breaks {
+                if let Some((then, _)) = arrays.get(&name) {
+                    value = self.choose(path, then.clone(), value);
+                }
+            }
+            self.arrays.insert(name, (value, true));
         }
         self.path = self.define(format!("(or {})", paths.join(" ")), Sort::Bool);
     }
@@ -759,7 +872,7 @@ impl<'a> Vc<'a> {
                 let a = self.array(base)?;
                 ("0".to_string(), a.len.clone(), Some(a))
             }
-            Var(_) => {
+            _ if self.array_sort(items.span).is_some() => {
                 let a = self.array(items)?;
                 ("0".to_string(), a.len.clone(), Some(a))
             }
@@ -770,6 +883,7 @@ impl<'a> Vc<'a> {
         }
         let guard = self.define(format!("(< {lo} {hi})"), Sort::Bool);
         let before = self.env.clone();
+        let before_arrays = self.arrays.clone();
         let outer = self.path.clone();
         self.assume(&guard);
         let active = self.path.clone();
@@ -786,6 +900,7 @@ impl<'a> Vc<'a> {
                 self.env.insert(key, (t, sort, true));
             }
         }
+        self.havoc_arrays();
         let k = self.fresh(Sort::Int);
         self.assume(&format!("(and (<= {lo} {k}) (<= {k} {hi}))"));
         self.bind_loop(pattern, &k, array.as_ref())?;
@@ -794,7 +909,7 @@ impl<'a> Vc<'a> {
             self.assume(&t);
         }
         self.unbind_loop(pattern);
-        let head = (self.env.clone(), self.path.clone());
+        let head = (self.env.clone(), self.arrays.clone(), self.path.clone());
         self.assume(&format!("(< {k} {hi})"));
         self.bind_loop(pattern, &k, array.as_ref())?;
         if let Some(a) = &array
@@ -833,10 +948,11 @@ impl<'a> Vc<'a> {
             );
         }
         self.unbind_loop(pattern);
-        (self.env, self.path) = head;
+        (self.env, self.arrays, self.path) = head;
         self.assume(&format!("(= {k} {hi})"));
         self.exits(breaks);
         // Without iterations the loop changes nothing.
+        self.join_arrays(&before_arrays, &guard);
         for (name, (old, sort, mutable)) in before {
             if mutable {
                 let now = self.env[&name].0.clone();
@@ -864,15 +980,22 @@ impl<'a> Vc<'a> {
         if !self.callers.is_empty() {
             return Err("early return in an inlined call");
         }
-        let (v, sort) = match value {
-            // The returned value has the declared result type; the body
-            // itself may be Never when every path returns.
-            Some(x) => (self.expr(x)?, self.result_sort(x.span)?),
-            None => ("true".into(), Sort::Bool),
-        };
         let f = self.f;
+        // The returned value has the declared result type; the body
+        // itself may be Never when every path returns.
+        let v = match value {
+            Some(x) => Some((self.value(x)?, x.span)),
+            None => None,
+        };
         let saved = std::mem::replace(&mut self.env, self.params.clone());
-        self.env.insert("result".into(), (v, sort, false));
+        let arrays = std::mem::replace(&mut self.arrays, self.param_arrays.clone());
+        match v {
+            Some((v, span)) => self.bind_result(v, span)?,
+            None => {
+                self.env
+                    .insert("result".into(), ("true".into(), Sort::Bool, false));
+            }
+        }
         let was = std::mem::replace(&mut self.in_spec, true);
         for e in &f.ensures {
             let term = self.expr(e)?;
@@ -880,6 +1003,7 @@ impl<'a> Vc<'a> {
         }
         self.in_spec = was;
         self.env = saved;
+        self.arrays = arrays;
         self.assume("false");
         Ok("true".into())
     }
@@ -936,21 +1060,6 @@ impl<'a> Vc<'a> {
         let q = if universal { "forall" } else { "exists" };
         Ok(self.define(format!("({q} {binder} {annotated})"), Sort::Bool))
     }
-    fn array(&self, e: &Expr) -> Result<ArrayTerm> {
-        let ExprKind::Var(name) = &e.kind else {
-            return Err("array access requires an immutable array parameter");
-        };
-        if !matches!(self.checked.type_at(e.span), Some(Ty::Array(_)))
-            || self.env.contains_key(&name.text)
-        {
-            return Err("expected an unshadowed array parameter");
-        }
-        self.arrays
-            .get(&name.text)
-            .cloned()
-            .ok_or("unsupported array reference")
-    }
-
     // An edge caller -> callee belongs to a recursive component exactly
     // when callee can reach caller. Include contracts, guards and nested
     // statements so that recursion through a specification cannot escape.
@@ -999,7 +1108,7 @@ impl<'a> Vc<'a> {
         })
     }
 
-    fn invoke(&mut self, name: &Name, args: &[Expr], site: Span) -> Result<String> {
+    fn invoke(&mut self, name: &Name, args: &[Expr], site: Span) -> Result<Value> {
         let program = self.program;
         let callee = program
             .functions
@@ -1015,12 +1124,16 @@ impl<'a> Vc<'a> {
             return Err("expected a direct pure call");
         }
         if callee.ghost {
-            return self.ghost_call(callee, args, site);
+            return self.ghost_call(callee, args, site).map(Value::Scalar);
         }
         if self.defining {
             return Err("ghost functions can only call ghost functions");
         }
-        let output = self.result_sort(site)?;
+        // The element sort of an array result, or the sort of a scalar one.
+        let output = match self.array_sort(site) {
+            Some(element) => Err(element?),
+            None => Ok(self.result_sort(site)?),
+        };
         // A callee with an early return is used through its contract; it is
         // verified on its own.
         let early = callee
@@ -1055,10 +1168,10 @@ impl<'a> Vc<'a> {
         // Arguments can mutate the caller. Evaluate them in order before
         // switching to an environment containing only the callee's parameters.
         let mut next = Env::new();
-        let mut arrays = BTreeMap::new();
+        let mut arrays = Arrays::new();
         for ((param, _), arg) in callee.params.iter().zip(args) {
             if matches!(self.checked.type_at(param.span), Some(Ty::Array(_))) {
-                arrays.insert(param.text.clone(), self.array(arg)?);
+                arrays.insert(param.text.clone(), (self.array(arg)?, false));
             } else {
                 let term = self.expr(arg)?;
                 next.insert(param.text.clone(), (term, self.sort(param.span)?, false));
@@ -1100,19 +1213,35 @@ impl<'a> Vc<'a> {
         }
         let result = if recursive || early {
             self.query.dependencies.insert(callee.name.text.clone());
-            self.fresh(output)
+            match output {
+                Ok(sort) => Value::Scalar(self.fresh(sort)),
+                Err(element) => Value::Array(self.opaque(element)),
+            }
         } else {
             let initial = self.env.clone();
+            let initial_arrays = self.arrays.clone();
             self.in_spec = false;
-            let result = self.expr(&callee.body)?;
+            let result = self.value(&callee.body)?;
             self.in_spec = true;
             self.env = initial;
+            self.arrays = initial_arrays;
             result
         };
-        self.env
-            .insert("result".into(), (result.clone(), output, false));
+        match &result {
+            Value::Scalar(term) => {
+                let sort = output.map_err(|_| "expected an array result")?;
+                self.env
+                    .insert("result".into(), (term.clone(), sort, false));
+            }
+            Value::Array(array) => {
+                self.arrays.insert("result".into(), (array.clone(), false));
+            }
+        }
         for post in &callee.ensures {
-            let term = self.expr(post)?;
+            let summary = std::mem::replace(&mut self.summary, recursive || early);
+            let term = self.expr(post);
+            self.summary = summary;
+            let term = term?;
             if recursive || early {
                 self.assume(&term);
             } else {
@@ -1142,6 +1271,9 @@ impl<'a> Vc<'a> {
         match &e.kind {
             Lit(Literal::Unit) => Ok("true".into()),
             Lit(Literal::Bool(b)) => Ok(b.to_string()),
+            Lit(Literal::Int(_)) if matches!(self.checked.type_at(e.span), Some(Ty::Fixed(_))) => {
+                Err("unsupported fixed-width integer")
+            }
             Lit(Literal::Int(i)) => Ok(integer(*i)),
             Lit(Literal::Float(x)) => Ok(ground::literal(*x)),
             Lit(Literal::String(s)) => Ok(text_literal(s)),
@@ -1156,6 +1288,14 @@ impl<'a> Vc<'a> {
             Block(stmts, tail) => self.block(stmts, tail.as_deref()),
             Unary(op, _) if matches!(op.as_str(), "yield" | "defer") => {
                 Err("unsupported generator or defer statement")
+            }
+            Unary(op, x) if op == "~" => {
+                if self.checked.type_at(x.span) != Some(&Ty::Int) {
+                    return Err("unsupported fixed-width integer");
+                }
+                // ~x = -1 - x for a 64-bit two's-complement Int, never overflowing.
+                let t = self.expr(x)?;
+                Ok(self.define(format!("(- (- 1) {t})"), Sort::Int))
             }
             Unary(op, x) => {
                 let t = self.expr(x)?;
@@ -1180,6 +1320,13 @@ impl<'a> Vc<'a> {
                 }
             }
             Binary(op, _, _) if op == "**" => Err("unsupported exponentiation"),
+            Binary(op, l, _) if self.array_sort(l.span).is_some() => {
+                Err(if op == "==" || op == "!=" {
+                    "array equality is unsupported; compare len() and elements, or use is_permutation_of"
+                } else {
+                    "unsupported array operation"
+                })
+            }
             Binary(op, l, r) => {
                 if self.checked.type_at(l.span) == Some(&Ty::String)
                     && !matches!(op.as_str(), "==" | "!=")
@@ -1238,7 +1385,7 @@ impl<'a> Vc<'a> {
             }
             Return(value) if !self.in_spec => self.early_return(value.as_deref()),
             Break(None) if !self.in_spec => {
-                let state = (self.env.clone(), self.path.clone());
+                let state = (self.env.clone(), self.arrays.clone(), self.path.clone());
                 self.breaks
                     .last_mut()
                     .ok_or("break outside a verified loop")?
@@ -1266,6 +1413,19 @@ impl<'a> Vc<'a> {
             {
                 Err("unsupported Option or Result operation")
             }
+            Method(base, name, args) if name.text == "is_permutation_of" && args.len() == 1 => {
+                self.permutation(base, &args[0])
+            }
+            Method(base, name, args)
+                if args.is_empty()
+                    && matches!(name.text.as_str(), "is_some" | "is_none")
+                    && self.is_slice(base) =>
+            {
+                self.slice_test(base, &name.text)
+            }
+            Method(..) if self.is_slice(e) => Err(
+                "a slice must be unwrapped with unwrap, expect or unwrap_or, or tested with is_some or is_none",
+            ),
             Method(base, name, args)
                 if args.is_empty() && matches!(name.text.as_str(), "len" | "is_empty") =>
             {
@@ -1292,7 +1452,10 @@ impl<'a> Vc<'a> {
                 let array = self.array(base)?;
                 let i = self.expr(index)?;
                 // The quantifier binding the index, possibly an outer one.
-                if let Some(frame) = self.frames.iter_mut().rev().find(|frame| i == frame.var) {
+                // Only a named storage forms a valid trigger.
+                if !array.storage.contains('(')
+                    && let Some(frame) = self.frames.iter_mut().rev().find(|frame| i == frame.var)
+                {
                     let trigger = format!("(select {} {i})", array.storage);
                     if !frame.patterns.contains(&trigger) {
                         frame.patterns.push(trigger);
@@ -1312,7 +1475,10 @@ impl<'a> Vc<'a> {
                 Ok(value)
             }
             Call(n, args) if self.program.functions.iter().any(|f| f.name.text == n.text) => {
-                self.invoke(n, args, e.span)
+                match self.invoke(n, args, e.span)? {
+                    Value::Scalar(term) => Ok(term),
+                    Value::Array(_) => Err("expected a scalar result"),
+                }
             }
             Call(n, args) => self.construct(e.span, n, args),
             _ => Err("outside the supported verification subset"),

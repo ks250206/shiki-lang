@@ -1,6 +1,6 @@
 ---
 title: 配列とイテレータ
-description: Array の値セマンティクスと map、filter、take、fold の遅延評価。
+description: Array の値セマンティクス、map、filter、take、fold の遅延評価、配列とイテレータの使い分け。
 ---
 
 ## 配列の作成と更新
@@ -81,6 +81,69 @@ fn main() effects { Console } {
 | `fold(init, f)` | 初期値から順に `f(累積値, 要素)` を適用した結果 |
 
 条件を満たす最初の値を探す場合や、エラーで処理を止めたい場合は [イテレータの検索と集約](../iterator-search/) に進んでください。
+
+## 配列とイテレータの使い分け
+
+`Array[T]` は長さが決まった有限の値です。操作はすぐに実行され、結果も新しい配列になるので、どこでメモリを確保するかがコードから読み取れます。`Iterator[T]` は処理の手順だけを持ち、要素は `collect`、`fold`、`for` などで必要になったときに1つずつ作られます。ジェネレータは終わらない列も表せるため、全要素を先に揃える必要がある並べ替えや長さ、添字はイテレータにはありません。`collect()` で明示的に配列へ変えてから使います。
+
+```shiki
+generator fn naturals() -> Iterator[Int] {
+  let mut n = 0
+  loop {
+    yield n
+    n = n + 1
+  }
+}
+
+fn main() effects { Console } {
+  let xs = [5, 3, 8, 1, 9]
+  println((xs.take(2), xs.skip(3), xs.take(10)))
+  println(xs.iter().enumerate().skip(3).collect())
+  let digits = naturals().map(fn(n: Int) { (n * 7) % 10 }).take(5)
+  println(digits.collect().sorted())
+}
+```
+
+```text title="実行結果"
+([5, 3], [1, 9], [5, 3, 8, 1, 9])
+[(3, 1), (4, 9)]
+[0, 1, 4, 7, 8]
+```
+
+配列の `take(n)` と `skip(n)` は先頭の `n` 個、または先頭の `n` 個を除いた残りを新しい配列で返します。`n` が長さより大きければ長さで止まるので、結果が元の配列より長くなることはありません。負の個数はイテレータと同じく実行時エラー `SHK-R007` です。無限のジェネレータには `take` で上限を付けてから `collect` します。
+
+| やりたいこと | `Array[T]`（即時・長さあり） | `Iterator[T]`（遅延・先頭から順に） |
+| --- | --- | --- |
+| 要素数 | `len()`、`is_empty()` | `count()`（最後まで走査） |
+| 位置で取り出す | `xs[i]`、`get(i)` | `nth(i)` |
+| 先頭と末尾 | `first()`、`last()` | `first()`、`last()` |
+| 先頭から `n` 個、`n` 個を飛ばす | `take(n)`、`skip(n)`（新しい配列） | `take(n)`、`skip(n)`（遅延） |
+| 範囲を切り出す | `slice(a, b)` | `skip(a).take(b - a)` |
+| 条件で区切る | ― | `take_while(p)`、`skip_while(p)` |
+| 変換と絞り込み | ― | `map`、`filter`、`filter_map`、`flat_map` |
+| 番号を付ける | ― | `enumerate()` |
+| 2つを組にする | `zip(ys)` で `Array[(T, U)]` | `zip(it)` で `Iterator[(T, U)]` |
+| 逆順 | `reverse()` | `rev()` |
+| つなげる | `push(x)`、`concat(ys)`、`extend(ys)` | `chain(it)` |
+| 間引く | ― | `step_by(n)` |
+| 並べ替え | `sorted()`、`sort_by(f)`、`sort_by_key(f)` | ―（`collect()` してから） |
+| 重複を除く | `dedup()`、`unique()` | ―（`collect()` してから） |
+| 部分配列に区切る | `windows(n)`、`chunks(n)` | ―（`collect()` してから） |
+| 探す | `contains(x)`、`index_of(x)` | `any`、`all`、`find`、`position`、`find_map` |
+| 集約する | ―（`iter()` してから） | `sum`、`product`、`min`、`max`、`min_by_key`、`max_by_key`、`fold`、`reduce`、`try_fold` |
+| 相手の型へ変える | `iter()` | `collect()`、`to_sorted_set()` など |
+
+一方にしかないメソッドを呼ぶと、型検査が `SHK-T001` で `.iter()` や `.collect()`、または対応する既存のメソッドを提案します。
+
+```text title="診断"
+method 'len' is not defined for Iterator[Int]; an Iterator has no stored length; use .count() to traverse it, or .collect() to materialize an Array
+method 'sort_by_key' is not defined for Iterator[Row]; sort_by_key needs every element at once; call .collect() first to materialize a finite Array explicitly
+method 'map' is not defined for Array[Int]; map is a lazy Iterator method; call .iter() first, then .collect() for an Array
+method 'rev' is not defined for Array[Int]; use .reverse() for a reversed Array, or .iter().rev() to stay lazy
+indexing is not defined for Iterator[Int]; use .nth(i), or .collect() to materialize an Array
+```
+
+変換を何段も重ねるときは `xs.iter()` から始めて最後に1回だけ `collect()` すると、途中の配列を作りません。結果を何度も使う、長さや添字が必要、並べ替える、といった場合は配列のまま扱います。
 
 ## 要素型を変換する
 

@@ -7,9 +7,9 @@ use super::{Env, UNIT, Value};
 use crate::array::{Buffer, Kind, Packed, offset};
 use Kind::{Bool, Float, Int};
 use shiki_syntax::{
-    Diagnostic, Expr, ExprKind, Fallible, Literal, LoopForm, Name, PatKind, Span, Statement,
+    Diagnostic, Expr, ExprKind, Fallible, Literal, LoopForm, Name, PatKind, Span, Statement, Width,
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Type {
@@ -237,15 +237,22 @@ struct LoopCtx {
 
 struct Compiler<'a, 'e> {
     env: &'e Env,
+    // Fixed-width literals (`let b: U8 = 200`) stay in the evaluator.
+    literals: &'e HashMap<Span, Width>,
     locals: Vec<(&'a str, Reg)>,
     captures: Vec<Capture<'a>>,
     loops: Vec<LoopCtx>,
     frame: Frame,
 }
 
-pub(super) fn run(expr: &Expr, env: &mut Env) -> Option<Fallible<()>> {
+pub(super) fn run(
+    expr: &Expr,
+    env: &mut Env,
+    literals: &HashMap<Span, Width>,
+) -> Option<Fallible<()>> {
     let mut compiler = Compiler {
         env,
+        literals,
         locals: vec![],
         captures: vec![],
         loops: vec![],
@@ -594,6 +601,9 @@ impl<'a> Compiler<'a, '_> {
         use ExprKind::*;
         match &e.kind {
             Lit(l) => {
+                if self.literals.contains_key(&e.span) {
+                    return None;
+                }
                 let (k, w) = Kind::scalar(&Value::Lit(l.clone()))?;
                 Some(self.constant(k, w))
             }
@@ -699,6 +709,10 @@ impl<'a> Compiler<'a, '_> {
                     (Scalar(Int), "-") => {
                         let zero = self.constant(Int, 0);
                         self.binary("-", zero, x, e.span)
+                    }
+                    (Scalar(Int), "~") => {
+                        let ones = self.constant(Int, u64::MAX);
+                        self.binary("^", x, ones, e.span)
                     }
                     _ => None,
                 }

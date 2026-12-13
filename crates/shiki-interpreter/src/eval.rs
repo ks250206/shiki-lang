@@ -812,7 +812,9 @@ impl Vm<'_> {
                 };
                 let rhs = self.expr(value, env)?;
                 let new = match old {
-                    Some(old) if op != "=" => old.binary(&op[..1], rhs, name.span)?,
+                    Some(old) if op != "=" => {
+                        crate::standard::exact::binary(old, &op[..1], rhs, name.span)?
+                    }
                     _ => rhs,
                 };
                 let slot = lookup(env, name);
@@ -836,7 +838,7 @@ impl Vm<'_> {
                 crate::portable::check(test.span)?;
                 let left = self.expr(l, env)?;
                 let right = self.expr(r, env)?;
-                if !left.compare(op, &right, *span)? {
+                if !crate::standard::exact::compare(&left, op, &right, *span)? {
                     let message = crate::value::assertion_failed(op, &left, &right);
                     return Err(Diagnostic::new("SHK-R003", *span, message).into());
                 }
@@ -1019,7 +1021,7 @@ impl Vm<'_> {
         let fast_numeric = true;
         if matches!(expr.kind, For(..) | While(..))
             && fast_numeric
-            && let Some(result) = numeric::run(expr, env)
+            && let Some(result) = numeric::run(expr, env, &self.globals.literals)
         {
             result?;
             return Ok(UNIT);
@@ -1030,7 +1032,7 @@ impl Vm<'_> {
             }
             // Ghost: only the verifier reads a quantifier (ADR 0073).
             Quantifier(..) => Value::Lit(Literal::Bool(true)),
-            Lit(l) => Value::Lit(l.clone()),
+            Lit(l) => Value::Lit(self.globals.literal(l, span)),
             Var(n) => {
                 if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
                     v.clone()
@@ -1172,7 +1174,7 @@ impl Vm<'_> {
                     "&&" if !left.truth() => left,
                     "||" if left.truth() => left,
                     "&&" | "||" => self.expr(r, env)?,
-                    _ => left.binary(op, self.expr(r, env)?, span)?,
+                    _ => crate::standard::exact::binary(left, op, self.expr(r, env)?, span)?,
                 }
             }
             Block(stmts, tail) => self.block(stmts, tail.as_deref(), env)?,

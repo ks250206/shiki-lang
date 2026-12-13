@@ -1,0 +1,87 @@
+// Building and updating arrays, and permutations (ADR 0083).
+// shiki prove examples/prove-arrays.shiki
+//
+// Arrays are values: `push`, `concat`, `slice` and `a[j] = v` make a new
+// value, so a parameter always means its input. `a.is_permutation_of(b)`
+// holds when both have the same elements with the same multiplicities.
+
+// Reverse by appending from the back. The permutation invariant compares
+// the output with the suffix of the input that has been copied.
+fn reverse(xs: Array[Int]) -> Array[Int]
+  ensures result.len() == xs.len()
+  ensures forall i: Int :: 0 <= i && i < xs.len() ==> result[i] == xs[xs.len() - 1 - i]
+  ensures result.is_permutation_of(xs)
+{
+  let n = xs.len()
+  let mut out: Array[Int] = []
+  for i in 0..<n
+    invariant out.len() == i
+    invariant forall k: Int :: 0 <= k && k < i ==> out[k] == xs[n - 1 - k]
+    invariant out.is_permutation_of(xs.slice(n - i, n).unwrap())
+  {
+    out = out.push(xs[n - 1 - i])
+  }
+  out
+}
+
+// Sort a copy in place. Swapping two elements keeps the multiset, so
+// `a.is_permutation_of(xs)` survives every step of both loops.
+fn insertion_sort(xs: Array[Int]) -> Array[Int]
+  ensures result.is_permutation_of(xs)
+  ensures forall i: Int :: forall j: Int :: 0 <= i && i < j && j < result.len() ==> result[i] <= result[j]
+{
+  let mut a = xs
+  let n = a.len()
+  for i in 0..<n
+    invariant a.len() == n
+    invariant a.is_permutation_of(xs)
+    invariant forall p: Int :: forall q: Int :: 0 <= p && p < q && q < i ==> a[p] <= a[q]
+  {
+    let mut j = i
+    while j > 0 && a[j - 1] > a[j]
+      invariant 0 <= j && j <= i
+      invariant a.len() == n
+      invariant a.is_permutation_of(xs)
+      invariant forall p: Int :: forall q: Int :: 0 <= p && p < q && q <= i && q != j ==> a[p] <= a[q]
+      decreases j
+    {
+      let t = a[j]
+      a[j] = a[j - 1]
+      a[j - 1] = t
+      j -= 1
+    }
+  }
+  a
+}
+
+// Find the insertion point by binary search, then split, insert and join.
+fn insert_sorted(a: Array[Int], x: Int) -> Array[Int]
+  requires forall i: Int :: forall j: Int :: 0 <= i && i < j && j < a.len() ==> a[i] <= a[j]
+  ensures result.len() == a.len() + 1
+  ensures result.is_permutation_of(a.push(x))
+  ensures forall i: Int :: forall j: Int :: 0 <= i && i < j && j < result.len() ==> result[i] <= result[j]
+{
+  let mut lo = 0
+  let mut hi = a.len()
+  while lo < hi
+    invariant 0 <= lo && lo <= hi && hi <= a.len()
+    invariant forall i: Int :: 0 <= i && i < lo ==> a[i] <= x
+    invariant forall i: Int :: hi <= i && i < a.len() ==> x < a[i]
+    decreases hi - lo
+  {
+    let mid = lo + (hi - lo) / 2
+    if a[mid] <= x {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  a.slice(0, lo).unwrap().push(x).concat(a.slice(lo, a.len()).unwrap())
+}
+
+fn main() effects { Console } {
+  let xs = [5, 2, 9, 1, 5]
+  let sorted = insertion_sort(xs)
+  println((reverse(xs), sorted, insert_sorted(sorted, 4)))
+  println(sorted.is_permutation_of(xs))
+}

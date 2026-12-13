@@ -24,6 +24,24 @@ pub fn bigint(text: String) -> Result[BigInt, String] {
   Ok(BigInt { canonical: BigInt.parse(text)? })
 }
 
+// Every Int is a canonical BigInt, Rational and Decimal: no parse, no failure.
+pub fn bigint_from_int(n: Int) -> BigInt {
+  BigInt { canonical: n.to_string() }
+}
+
+pub fn rational_from_int(n: Int) -> Rational {
+  Rational { canonical: n.to_string() }
+}
+
+pub fn decimal_from_int(n: Int) -> Decimal {
+  Decimal { canonical: n.to_string() }
+}
+
+// numerator / denominator, reduced to lowest terms with a positive denominator.
+pub fn ratio(numerator: Int, denominator: Int) -> Result[Rational, String] {
+  rational(numerator.to_string() + "/" + denominator.to_string())
+}
+
 impl BigInt {
   pub fn format(self: Self) -> String {
     self.canonical
@@ -55,6 +73,39 @@ impl BigInt {
 
   pub fn rem(self: Self, other: Self) -> Result[Self, String] {
     Ok(Self { canonical: BigInt.rem(self.canonical, other.canonical)? })
+  }
+
+  // None when the value is outside Int.MIN..=Int.MAX.
+  pub fn to_int(self: Self) -> Option[Int] {
+    self.canonical.to_int()
+  }
+
+  pub fn to_rational(self: Self) -> Rational {
+    Rational { canonical: self.canonical }
+  }
+
+  pub fn to_decimal(self: Self) -> Decimal {
+    Decimal { canonical: self.canonical }
+  }
+
+  pub fn abs(self: Self) -> Self {
+    Self { canonical: self.canonical.strip_prefix("-").unwrap_or(self.canonical) }
+  }
+
+  // A negative exponent, or a result over the 4096-digit cap, is an Err
+  // before any multiplication runs. 0.pow(0) is 1.
+  pub fn pow(self: Self, exponent: Int) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.pow(self.canonical, exponent)? })
+  }
+
+  // Non-negative; gcd(0, 0) is 0.
+  pub fn gcd(self: Self, other: Self) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.gcd(self.canonical, other.canonical)? })
+  }
+
+  // floor(sqrt(self)); Err for a negative value.
+  pub fn isqrt(self: Self) -> Result[Self, String] {
+    Ok(Self { canonical: BigInt.isqrt(self.canonical)? })
   }
 }
 
@@ -102,6 +153,25 @@ impl Rational {
   pub fn to_bigfloat(self: Self, bits: Int, rounding: Rounding) -> Result[BigFloat, String] {
     let value = Rational.to_bigfloat(self.canonical, bits, mode(rounding))?
     Ok(BigFloat { canonical: value, bits: bits })
+  }
+
+  pub fn numerator(self: Self) -> BigInt {
+    match self.canonical.split_once("/") {
+      Some((n, _)) => BigInt { canonical: n },
+      None => BigInt { canonical: self.canonical },
+    }
+  }
+
+  // Always positive.
+  pub fn denominator(self: Self) -> BigInt {
+    match self.canonical.split_once("/") {
+      Some((_, d)) => BigInt { canonical: d },
+      None => BigInt { canonical: "1" },
+    }
+  }
+
+  pub fn abs(self: Self) -> Self {
+    Self { canonical: self.canonical.strip_prefix("-").unwrap_or(self.canonical) }
   }
 }
 
@@ -201,6 +271,26 @@ impl Decimal {
 
   pub fn round(self: Self, scale: Int, rounding: Rounding) -> Result[Self, String] {
     Ok(Self { canonical: Decimal.round(self.canonical, scale, mode(rounding))? })
+  }
+
+  // Digits after the decimal point: 2 for 12.30.
+  pub fn scale(self: Self) -> Int {
+    match self.canonical.split_once(".") {
+      Some((_, fraction)) => fraction.len(),
+      None => 0,
+    }
+  }
+
+  // The exact value as a reduced fraction: 12.30 is 123/10.
+  pub fn to_rational(self: Self) -> Result[Rational, String] {
+    match self.canonical.split_once(".") {
+      Some((whole, fraction)) => rational(whole + fraction + "/1" + "0".repeat(fraction.len())),
+      None => rational(self.canonical),
+    }
+  }
+
+  pub fn abs(self: Self) -> Self {
+    Self { canonical: self.canonical.strip_prefix("-").unwrap_or(self.canonical) }
   }
 }
 

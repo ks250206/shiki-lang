@@ -12,6 +12,6 @@ export default {
     { name: 'constant.numeric', match: '\\b(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)(?:[iu](?:8|16|32|64|128)|bf16|f(?:16|32|64))?' },
     { name: 'entity.name.function', match: '\\b[a-z_][a-z0-9_]*(?=\\s*\\()' },
     { name: 'entity.name.type', match: '\\b[A-Z]\\w*' },
-    { name: 'keyword.operator', match: '[-+*/%=|&<>!?^]+' },
+    { name: 'keyword.operator', match: '[-+*/%=|&<>!?^~]+' },
   ],
 }

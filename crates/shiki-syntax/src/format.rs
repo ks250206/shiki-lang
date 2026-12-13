@@ -64,6 +64,7 @@ fn unary(prev: &str) -> bool {
             | "/"
             | "%"
             | "!"
+            | "~"
             | "&&"
             | "||"
             | "|"
@@ -177,7 +178,8 @@ pub fn format_source(source: &str) -> Fallible<String> {
         }
         if !comment {
             after_statement = word == ";";
-            prefix = word == "!" || (matches!(word, "-" | "?") && (unary(code) || breaks > 0));
+            prefix = matches!(word, "!" | "~")
+                || (matches!(word, "-" | "?") && (unary(code) || breaks > 0));
             code = word;
         }
         formatted.push_str(word);

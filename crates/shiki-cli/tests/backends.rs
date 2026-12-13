@@ -75,6 +75,7 @@ fn differential_execution() {
     cases.push(root.join("examples/kernel.shiki"));
     cases.push(root.join("examples/equality.shiki"));
     cases.push(root.join("examples/ghost-functions.shiki"));
+    cases.push(root.join("examples/prove-arrays.shiki"));
     cases.push(fixture.clone());
     for path in &cases {
         let file = path.to_str().unwrap();
@@ -387,6 +388,8 @@ fn native_lowering_requires_a_closed_checked_program() {
             "a for loop that is not over a range".into()
         ))
     );
+    // Array.take/skip are part of the direct subset (issue #121).
+    assert_eq!(explain(TAKE_SKIP_DIRECT), None);
     assert_eq!(
         explain("fn main() effects { Console } { println([1, 2]) }"),
         Some(("println([1, 2])".into(), "the call to 'println'".into()))
@@ -405,6 +408,51 @@ fn native_lowering_requires_a_closed_checked_program() {
     ] {
         let (fallback, optimize) = source(program);
         assert!(fallback.contains("mod science") && !optimize, "{program}");
+    }
+}
+
+const TAKE_SKIP_DIRECT: &str = r#"fn main() effects { Console } {
+  let xs = [5, 3, 8, 1, 9]
+  let ys = xs.skip(1).take(3)
+  for y in ys { println(y) }
+  println(xs.take(0).len() + xs.skip(99).len())
+  println(xs.take(Int.MAX).len() + xs.skip(0).len())
+  let fs = [0.5, 1.5]
+  println(fs.skip(1)[0])
+  let names = ["a", "b"]
+  println(names.take(1)[0] + names.skip(1)[0])
+}"#;
+
+/// Array.take/skip agree on the interpreter, both native paths (the direct
+/// subset and the full runtime), WASM and JavaScript, including the trap.
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn array_take_and_skip_agree_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("take.shiki");
+    let file = file.to_str().unwrap();
+    let full = "fn main() effects { Console } {\n  println(([[1], [2, 3]].skip(1), [\"a\"].take(5)))\n  println([1].take(1))\n}";
+    for (source, ok) in [
+        (TAKE_SKIP_DIRECT.to_owned(), true),
+        (full.to_owned(), true),
+        (TAKE_SKIP_DIRECT.replace("skip(99)", "skip(-1)"), false),
+        (TAKE_SKIP_DIRECT.replace("take(0)", "take(Int.MIN)"), false),
+        (full.replace("take(5)", "take(-5)"), false),
+    ] {
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        assert_eq!(reference.status.success(), ok, "{source}");
+        for target in ["native", "wasm", "js"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
     }
 }
 

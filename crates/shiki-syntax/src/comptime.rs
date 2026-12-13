@@ -250,7 +250,7 @@ impl<'a> Validator<'a> {
                 let slot = self.lookup(name)?;
                 (self.locals[slot].1, Node::Slot(slot, name.span))
             }
-            Unary(op, arg) if matches!(op.as_str(), "!" | "-") => {
+            Unary(op, arg) if matches!(op.as_str(), "!" | "-" | "~") => {
                 let arg = self.check(arg, depth + 1)?;
                 let ty = if op == "!" { BOOL } else { INT };
                 arg.ty.expect(ty, arg.span)?;
@@ -576,6 +576,7 @@ impl Tree {
             Node::Unary(op, a) => match (op.as_str(), a.eval(eval)?) {
                 ("-", Int(n)) => Int(n.checked_neg().ok_or_else(overflow)?),
                 ("!", Bool(b)) => Bool(!b),
+                ("~", Int(n)) => Int(!n),
                 _ => unreachable!("validated unary operator"),
             },
             Node::Binary(op, a, b) => {

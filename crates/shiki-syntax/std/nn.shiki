@@ -396,6 +396,87 @@ pub fn train(model: Model, training: Dataset, validation: Dataset, batch_size: I
   Ok(Training { model: trained, loss: losses, validation_accuracy: scores })
 }
 
+// Regression (issue #133): continuous F64 targets and the mean squared
+// error loss. `targets` is row-major [N, outputs] and must match the width of
+// the model's last layer, which must output a feature vector (no Softmax is
+// needed; any final layer is allowed). Classification with `dataset` and
+// `train` is unchanged.
+pub struct RegressionDataset {
+  pub inputs: Batch,
+  pub targets: Array[F64],
+  pub outputs: Int,
+}
+
+pub fn regression_dataset(x: Batch, targets: Array[F64]) -> Result[RegressionDataset, String] {
+  let n = x.shape[0]
+  if targets.is_empty() || targets.len() % n != 0 {
+    return Err("expected [N, outputs] regression targets")
+  }
+  if !finite(targets) {
+    return Err("non-finite regression target")
+  }
+  Ok(RegressionDataset { inputs: x, targets: targets, outputs: targets.len() / n })
+}
+
+// Gather a mini-batch in the requested order, keeping inputs and targets paired.
+pub fn select_regression(data: RegressionDataset, indices: Array[Int]) -> Result[RegressionDataset, String] {
+  let x = data.inputs
+  let n = x.shape[0]
+  let d = x.values.len() / n
+  let c = data.outputs
+  if indices.is_empty() || c <= 0 || indices.len() > x.limit / d || indices.len() > x.limit / c || data.targets.len() != n * c {
+    return Err("invalid sample selection")
+  }
+  for i in indices {
+    if i < 0 || i >= n {
+      return Err("invalid sample index")
+    }
+  }
+  let values = (0..<(d * indices.len())).map(fn(i: Int) { x.values[indices[i / d] * d + i % d] }).collect()
+  let targets = (0..<(c * indices.len())).map(fn(i: Int) { data.targets[indices[i / c] * c + i % c] }).collect()
+  let mut shape = x.shape
+  shape[0] = indices.len()
+  regression_dataset(batch_with_limit(shape, values, x.limit)?, targets)
+}
+
+// Mean squared error over all N * outputs values, like `mse`, with gradients
+// for every weight and input value. The model is not changed.
+pub fn backward_mse(model: Model, x: Batch, targets: Array[F64]) -> Result[Gradients, String] {
+  if sample_shape(x) != model.input {
+    return Err("model and sample shapes differ")
+  }
+  let (loss, dw, dx) = Cnn.backward_mse(model.limit, model.input, describe(model.layers)?, model.weights, x.values, targets)?
+  let grad = Batch { shape: x.shape, values: dx, limit: x.limit }
+  Ok(Gradients { loss: loss, weights: dw, input: grad })
+}
+
+pub struct RegressionTraining {
+  pub model: Model,
+  pub loss: Array[F64],
+  pub validation_mse: Array[F64],
+}
+
+// Mini-batch SGD on the mean squared error. Shuffling, batching and the
+// seed range (1..=2147483646) are identical to `train`. `loss` holds the mean
+// training loss and `validation_mse` the validation MSE after each epoch.
+pub fn train_regression(model: Model, training: RegressionDataset, validation: RegressionDataset, batch_size: Int, epochs: Int, seed: Int, rate: F64) -> Result[RegressionTraining, String] {
+  if sample_shape(training.inputs) != model.input || sample_shape(validation.inputs) != model.input {
+    return Err("model and sample shapes differ")
+  }
+  if training.outputs != validation.outputs {
+    return Err("training and validation target widths differ")
+  }
+  let options = [batch_size, epochs, seed]
+  let (w, losses, scores) = Cnn.train_regression(model.limit, model.input, describe(model.layers)?, model.weights, training.inputs.values, training.targets, validation.inputs.values, validation.targets, options, rate)?
+  let trained = Model { input: model.input, layers: model.layers, weights: w, limit: model.limit }
+  Ok(RegressionTraining { model: trained, loss: losses, validation_mse: scores })
+}
+
+// Forward pass that returns the row-major [N, outputs] predictions.
+pub fn predict(model: Model, x: Batch) -> Result[Array[F64], String] {
+  Ok(forward(model, x)?.values)
+}
+
 pub struct Onnx {
   pub batch_size: Int,
   pub input: Array[Int],
@@ -476,6 +557,15 @@ impl Model {
   pub fn train_with(self: Self, training: Dataset, validation: Dataset, opts: TrainOptions) -> Result[Training, String] {
     train(self, training, validation, opts.batch_size, opts.epochs, opts.seed, opts.rate)
   }
+  pub fn backward_mse(self: Self, x: Batch, targets: Array[F64]) -> Result[Gradients, String] { backward_mse(self, x, targets) }
+  pub fn train_regression_with(self: Self, training: RegressionDataset, validation: RegressionDataset, opts: TrainOptions) -> Result[RegressionTraining, String] {
+    train_regression(self, training, validation, opts.batch_size, opts.epochs, opts.seed, opts.rate)
+  }
+  pub fn predict(self: Self, x: Batch) -> Result[Array[F64], String] { predict(self, x) }
+}
+
+impl RegressionDataset {
+  pub fn select(self: Self, indices: Array[Int]) -> Result[Self, String] { select_regression(self, indices) }
 }
 
 impl Dataset {

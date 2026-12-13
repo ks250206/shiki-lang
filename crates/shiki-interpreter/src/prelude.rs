@@ -15,6 +15,7 @@ pub const METHODS: &[&str] = &[
     "atan",
     "atan2",
     "back",
+    "bit",
     "byte_len",
     "ceil",
     "chain",
@@ -34,6 +35,8 @@ pub const METHODS: &[&str] = &[
     "cos",
     "cosh",
     "count",
+    "count_ones",
+    "count_zeros",
     "dedup",
     "ends_with",
     "entries",
@@ -83,6 +86,7 @@ pub const METHODS: &[&str] = &[
     "is_none",
     "is_numeric",
     "is_ok",
+    "is_permutation_of",
     "is_some",
     "is_uppercase",
     "is_whitespace",
@@ -91,6 +95,7 @@ pub const METHODS: &[&str] = &[
     "join_path",
     "keys",
     "last",
+    "leading_zeros",
     "len",
     "lines",
     "ln",
@@ -134,6 +139,8 @@ pub const METHODS: &[&str] = &[
     "rev",
     "reverse",
     "rfind",
+    "rotate_left",
+    "rotate_right",
     "round",
     "rsplit_once",
     "saturating_add",
@@ -159,6 +166,7 @@ pub const METHODS: &[&str] = &[
     "strip_suffix",
     "substring",
     "sum",
+    "swap_bytes",
     "take",
     "take_while",
     "tan",
@@ -191,6 +199,7 @@ pub const METHODS: &[&str] = &[
     "to_u64",
     "to_u8",
     "to_upper",
+    "trailing_zeros",
     "trim",
     "trim_end",
     "trim_matches",
@@ -204,6 +213,7 @@ pub const METHODS: &[&str] = &[
     "value_and_grad",
     "values",
     "windows",
+    "with_bit",
     "wrapping_add",
     "zip",
 ];
@@ -580,6 +590,14 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem",
         ) => (vec![ty.clone()], Ty::Option(Box::new(ty.clone()))),
         (Int | Ty::Fixed(_), "wrapping_add" | "saturating_add") => (vec![ty.clone()], ty.clone()),
+        // Width-aware bit methods (shiki_syntax::bit_method).
+        (Int | Ty::Fixed(_), "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros") => {
+            (vec![], Int)
+        }
+        (Int | Ty::Fixed(_), "rotate_left" | "rotate_right") => (vec![Int], ty.clone()),
+        (Int | Ty::Fixed(_), "swap_bytes") => (vec![], ty.clone()),
+        (Int | Ty::Fixed(_), "bit") => (vec![Int], Bool),
+        (Int | Ty::Fixed(_), "with_bit") => (vec![Int, Bool], ty.clone()),
         (Ty::Option(_), "is_some" | "is_none") | (Ty::Result(..), "is_ok" | "is_err") => {
             (vec![], Bool)
         }
@@ -587,6 +605,9 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String | Array(_) | Map(..) | Set(_), "is_empty") => (vec![], Bool),
         (Array(t), "push") => (vec![*t.clone()], ty.clone()),
         (Array(_), "slice") => (vec![Int, Int], Ty::Option(Box::new(ty.clone()))),
+        // Eager prefix/suffix of a finite Array: the result never has more
+        // elements than the receiver. A negative count fails closed (SHK-R007).
+        (Array(_), "take" | "skip") => (vec![Int], ty.clone()),
         (Array(t), "sorted") if t.ordered() => (vec![], ty.clone()),
         (Array(t), "sort_by_key") | (Iterator(t), "min_by_key" | "max_by_key") => {
             let key = Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")));
@@ -602,6 +623,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             ty.clone(),
         ),
         (Array(t), "contains") => (vec![*t.clone()], Bool),
+        (Array(_), "is_permutation_of") => (vec![ty.clone()], Bool),
         (Array(t), "index_of") => (vec![*t.clone()], Ty::Option(Box::new(Int))),
         (Array(_), "dedup" | "unique" | "reverse") => (vec![], ty.clone()),
         (Array(_), "windows" | "chunks") => (vec![Int], Array(Box::new(ty.clone()))),

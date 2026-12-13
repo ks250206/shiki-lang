@@ -94,6 +94,96 @@ fn main() effects { Console } { println(run()) }
 
 #[test]
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_exact_operators_number_theory_and_quad_agree() {
+    // ADR 0086. The integrands use only +, -, *, / and sqrt, which IEEE 754
+    // rounds identically everywhere, so values and error estimates match.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.exact as e
+import std.math
+import std.numeric
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let a = e.bigint("123456789012345678901234567890")?
+  let b = e.bigint_from_int(-97)
+  println([a + b, a - b, a * b, a / b, a % b, -a])
+  println([a < b, a >= b, a == a, a != b])
+  let mut f = e.bigint_from_int(1)
+  for i in 1..=30 { f *= e.bigint_from_int(i) }
+  f = f + e.bigint_from_int(0)
+  println(f)
+  println(e.bigint_from_int(2).pow(200)?)
+  println(e.bigint_from_int(2).pow(100000000))
+  println(e.bigint("1000000000000000000000")?.isqrt()?.to_string() + " " + e.bigint_from_int(-48).gcd(e.bigint_from_int(18))?.to_string())
+  println((e.bigint_from_int(Int.MAX) + e.bigint_from_int(1)).to_int())
+  let half = e.ratio(1, 2)?
+  let third = e.ratio(-2, -6)?
+  println([half + third, half - third, half * third, half / third, -half])
+  println(third < half)
+  let d = e.decimal("0.10")? + e.decimal("0.20")?
+  println([d, d * e.decimal("1.5")?, -d])
+  println([d == e.decimal("0.3")?, d < e.decimal("0.31")?])
+  println(math.mod_pow(123456789, 987654321, 9223372036854775783))
+  println(math.mod_pow(3, Int.MIN, 7))
+  println(math.mod_inverse(Int.MIN, Int.MAX))
+  println(math.factorize(Int.MAX))
+  println(math.factorize(1000000016000000063))
+  println(math.is_prime(9223372036854775783))
+  println(math.primes_up_to(60))
+  let inf = numeric.inf()
+  println(numeric.quad_error(fn(x: F64) { 1.0 / x.sqrt() }, 0.0, 1.0, 1e-10))
+  println(numeric.quad_error(fn(x: F64) { 1.0 / (1.0 + x * x) }, -inf, inf, 1e-12))
+  println(numeric.quad_error(fn(x: F64) { 1.0 / (x * x) }, 1.0, inf, 1e-12))
+  println(numeric.quad(fn(x: F64) { 1.0 / x }, -1.0, 1.0, 1e-10))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut outputs = vec![];
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push(String::from_utf8(output.stdout).unwrap());
+    }
+    let first = outputs[0].lines().collect::<Vec<_>>();
+    assert_eq!(
+        first[0],
+        "[123456789012345678901234567793, 123456789012345678901234567987, -11975308534197530853419753085330, -1272750402189130710322005854, 52, -123456789012345678901234567890]"
+    );
+    assert_eq!(first[1], "[false, true, true, true]");
+    assert_eq!(first[2], "265252859812191058636308480000000");
+    assert_eq!(first[4], "Err(exact number exceeds 4096 bytes)");
+    assert_eq!(first[5], "31622776601 6");
+    assert_eq!(first[7], "[5/6, 1/6, 1/6, 3/2, -1/2]");
+    assert_eq!(first[9], "[0.30, 0.450, -0.30]");
+    assert_eq!(first[10], "[false, true]");
+    assert_eq!(first[11], "Ok(7304489514424542795)");
+    assert_eq!(first[14], "Ok([7, 7, 73, 127, 337, 92737, 649657])");
+    assert_eq!(first[15], "Ok([1000000007, 1000000009])");
+    assert_eq!(first[20], "Ok((1, 0))");
+    assert_eq!(first[21], "Err(quad integrand is not finite at x = 0)");
+    assert_eq!(
+        outputs[1], outputs[0],
+        "native differs from the interpreter"
+    );
+    assert_eq!(outputs[2], outputs[0], "wasm differs from the interpreter");
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_expanded_stdlib_modules_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -1030,6 +1120,150 @@ fn main() effects { Console } { println(run()) }
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             expected,
+            "{target}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_classical_ml_agrees_bit_for_bit() {
+    // Issue #133: std.learn draws from std.random (SplitMix64) and computes its
+    // own exp/log, so clustering, PCA, trees, forests, boosting, k-NN and the
+    // metrics match exactly on every target, not within a tolerance.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.learn
+import std.random
+
+fn blobs(seed: Int, per: Int) -> Result[(Array[Array[F64]], Array[Int]), String] {
+  let centers = [[0.0, 0.0], [4.0, 4.0], [0.0, 5.0]]
+  let mut r = random.rng(seed)
+  let mut rows: Array[Array[F64]] = []
+  let mut labels: Array[Int] = []
+  for c in 0..<3 {
+    for i in 0..<per {
+      let (a, r1) = r.next_normal(centers[c][0], 1.2)?
+      let (b, r2) = r1.next_normal(centers[c][1], 1.2)?
+      r = r2
+      rows = rows.push([a, b])
+      labels = labels.push(c)
+    }
+  }
+  Ok((rows, labels))
+}
+
+fn run() -> Result[String, String] effects { Console } {
+  let (rows, labels) = blobs(2026, 12)?
+  let km = learn.kmeans(rows, learn.kmeans_options(3, 7))?
+  println("kmeans " + km.inertia.to_string() + " " + km.iterations.to_string() + " " + km.centroids[0][0].to_string())
+  let db = learn.dbscan(rows, 1.1, 4)?
+  println("dbscan " + db.clusters.to_string() + " " + db.noise.to_string())
+  let p = learn.pca(rows, 2)?
+  println("pca " + p.explained_variance[0].to_string() + " " + p.components[0][1].to_string() + " " + p.transform(rows[3])?[1].to_string())
+  let tree = learn.fit_tree_classifier(rows, labels, 3, learn.TreeOptions { max_depth: 4, min_samples_split: 2, min_samples_leaf: 2, max_features: 1, seed: 3 })?
+  println("tree " + tree.node_count().to_string() + " " + tree.feature_importances()[0].to_string())
+  let ys: Array[F64] = rows.iter().map(fn(r: Array[F64]) { r[0] * r[1] - r[1] }).collect()
+  let forest = learn.fit_forest_regressor(rows, ys, learn.ForestOptions { trees: 8, max_depth: 5, min_samples_leaf: 1, max_features: 1, bootstrap: true, seed: 11 })?
+  println("forest " + forest.predict([1.5, 2.5])?.to_string())
+  let fc = learn.fit_forest_classifier(rows, labels, 3, learn.ForestOptions { trees: 8, max_depth: 5, min_samples_leaf: 1, max_features: 0, bootstrap: true, seed: 12 })?
+  println("forest_cls " + fc.probabilities([2.0, 2.5])?[1].to_string())
+  let bo = learn.BoostingOptions { rounds: 6, learning_rate: 0.3, max_depth: 2, min_samples_leaf: 1, subsample: 0.8, max_features: 0, seed: 5 }
+  let gr = learn.fit_boosting_regressor(rows, ys, bo)?
+  println("gb_reg " + gr.train_loss[5].to_string() + " " + gr.predict([1.0, 1.0])?.to_string())
+  let gc = learn.fit_boosting_classifier(rows, labels, 3, bo)?
+  println("gb_cls " + gc.train_loss[5].to_string() + " " + gc.probabilities([2.0, 2.5])?[2].to_string())
+  let bin: Array[Int] = labels.iter().map(fn(c: Int) { if c == 1 { 1 } else { 0 } }).collect()
+  let gb = learn.fit_boosting_classifier(rows, bin, 2, bo)?
+  println("gb_bin " + gb.decision_function([2.0, 2.5])?[0].to_string())
+  let knn = learn.knn_regressor(rows, ys, 4, learn.InverseDistance)?
+  println("knn " + knn.predict([1.5, 2.5])?.to_string() + " " + learn.knn_classifier(rows, labels, 3, 5, learn.Uniform)?.classify([2.0, 2.5])?.to_string())
+  let mut pred: Array[Int] = []
+  for row in rows { pred = pred.push(fc.classify(row)?) }
+  let rep = learn.classification_report(labels, pred, 3)?
+  let scores: Array[F64] = rows.iter().map(fn(r: Array[F64]) { r[0] + r[1] }).collect()
+  println("metrics " + rep.macro_f1.to_string() + " " + learn.roc_auc(bin, scores)?.to_string() + " " + learn.roc_auc_ovr(labels, rows.iter().map(fn(r: Array[F64]) { fc.probabilities(r).unwrap_or([0.0, 0.0, 0.0]) }).collect(), 3)?.to_string())
+  println(learn.roc_auc([1, 1], [0.0, 1.0]))
+  Ok("done")
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "js", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "kmeans 90.23860762717368 2 -0.8052103147991757\ndbscan 4 16\npca 8.337404157725542 0.7731654864690691 0.5322388228587019\ntree 11 0.15979672501411632\nforest 2.0072633273482485\nforest_cls 0.75\ngb_reg 9.968958053560346 -0.40869912223971405\ngb_cls 0.09959982393473024 0.08778068206262057\ngb_bin 0.5898291538174658\nknn 4.777445600118261 1\nmetrics 1 0.9166666666666666 1\nErr(ROC is undefined without both positive and negative labels)\nOk(done)\n",
+            "{target}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc and wasm32-wasip1"]
+fn portable_nn_regression_agrees_bit_for_bit() {
+    // Issue #133: MSE training shares the CNN runtime, so a ReLU network trains
+    // to the same weights in the interpreter, native and Wasm builds.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.nn as nn
+
+fn data(n: Int, phase: F64) -> Result[nn.RegressionDataset, String] {
+  let mut xs: Array[F64] = []
+  let mut ys: Array[F64] = []
+  for i in 0..<n {
+    let x = -1.0 + 2.0 * (i.to_f64() + phase) / n.to_f64()
+    xs = xs.push(x)
+    xs = xs.push(x * 0.5)
+    ys = ys.push(x * x - 0.5 * x)
+    ys = ys.push(1.0 - x)
+  }
+  nn.regression_dataset(nn.batch([n, 2], xs)?, ys)
+}
+
+fn run() -> Result[String, String] {
+  let train = data(32, 0.0)?
+  let valid = data(8, 0.5)?
+  let model = nn.sequential([2], [nn.Linear(16), nn.Relu, nn.Linear(8), nn.Relu, nn.Linear(2)], 42)?
+  let r = nn.train_regression(model, train, valid, 8, 40, 7, 0.05)?
+  let g = nn.backward_mse(r.model, valid.inputs, valid.targets)?
+  let p = nn.predict(r.model, valid.inputs)?
+  Ok(r.loss[0].to_string() + " " + r.loss[39].to_string() + " " + r.validation_mse[39].to_string() + " " + g.weights[3].to_string() + " " + p[5].to_string())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "Ok(0.7428356572926678 0.02779489368362891 0.022830920242837727 0.0025843695439817576 1.416251556918016)\n",
             "{target}"
         );
     }

@@ -269,6 +269,8 @@ impl Direct<'_> {
             Unary(op, x) if matches!(op.as_str(), "-" | "!") => {
                 format!("({op}({}))", self.expr(x)?)
             }
+            // Rust spells the bitwise complement of an integer `!`.
+            Unary(op, x) if op == "~" && ty == &Ty::Int => format!("(!({}))", self.expr(x)?),
             Binary(op, a, b) => binary(ty, op, &self.expr(a)?, &self.expr(b)?, e.span)?,
             Array(items) => {
                 let elements = items
@@ -300,6 +302,13 @@ impl Direct<'_> {
                     ("abs", Ty::Int) => {
                         format!("integer(({}).checked_abs(), {at})", self.expr(a)?)
                     }
+                    (
+                        "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros",
+                        Ty::Int,
+                    ) => {
+                        format!("(({}).{}() as i64)", self.expr(a)?, name.text)
+                    }
+                    ("swap_bytes", Ty::Int) => format!("({}).swap_bytes()", self.expr(a)?),
                     (
                         "abs" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh"
                         | "cosh" | "tanh" | "exp" | "ln" | "log2" | "log10" | "round" | "floor"
@@ -340,6 +349,18 @@ impl Direct<'_> {
                         self.expr(a)?,
                         self.expr(&args[0])?
                     ),
+                    // Modular counts, as shiki_syntax::bit_method.
+                    ("rotate_left" | "rotate_right", Ty::Int) => format!(
+                        "({}).{}(({}).rem_euclid(64) as u32)",
+                        self.expr(a)?,
+                        name.text,
+                        self.expr(&args[0])?
+                    ),
+                    ("bit", Ty::Int) => format!(
+                        "{{let x={};let i={};if !(0..64).contains(&i){{trap({at},\"SHK-R001\",\"bit index out of range\")}}(x>>i)&1==1}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
                     ("min" | "max", Ty::Int) => format!(
                         "({}).{}({})",
                         self.expr(a)?,
@@ -359,6 +380,15 @@ impl Direct<'_> {
                         "{{let mut out=(*({})).clone();out.push({});Rc::new(out)}}",
                         self.expr(a)?,
                         self.expr(&args[0])?
+                    ),
+                    // operations.rs: receiver first, then the count; a
+                    // negative count traps, a large one saturates at len.
+                    ("take" | "skip", Ty::Array(_)) => format!(
+                        "{{let xs={};let n={};if n<0{{trap({at},\"SHK-R007\",\"invalid {} count\")}}let n=usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());Rc::new(xs[{}].to_vec())}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?,
+                        name.text,
+                        if name.text == "take" { "..n" } else { "n.." }
                     ),
                     ("concat" | "extend", Ty::Array(_)) => format!(
                         "{{let mut out=(*({})).clone();out.extend_from_slice(&({}));Rc::new(out)}}",

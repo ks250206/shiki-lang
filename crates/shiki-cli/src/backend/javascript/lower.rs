@@ -563,11 +563,15 @@ impl Lower<'_> {
             | "to_min_heap_by_key" | "to_max_heap_by_key" | "min_by_key" | "max_by_key" | "rev"
             | "chain" | "flat_map" | "step_by" | "trim_start" | "trim_end" | "trim_matches"
             | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "rfind"
-            | "splitn" | "replacen" | "is_ascii" | "eq_ignore_case" => Ok(format!(
-                "method($ctx, {v}, {}, [{args}], {bits}, {})",
-                quote(op),
-                site(span)
-            )),
+            | "splitn" | "replacen" | "is_ascii" | "eq_ignore_case" | "count_ones"
+            | "count_zeros" | "leading_zeros" | "trailing_zeros" | "rotate_left"
+            | "rotate_right" | "swap_bytes" | "bit" | "with_bit" | "is_permutation_of" => {
+                Ok(format!(
+                    "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                    quote(op),
+                    site(span)
+                ))
+            }
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
         }
     }
@@ -742,6 +746,12 @@ impl Lower<'_> {
             Unary(op, v) if op == "!" => format!("!{}", self.expr(v)?),
             Unary(op, v) if op == "-" => format!(
                 "negate({}, {}, {pos})",
+                self.expr(v)?,
+                width(self.checked.type_at(s))
+            ),
+            // BigInt `~` is two's complement; wrap restores an unsigned range.
+            Unary(op, v) if op == "~" => format!(
+                "wrap(~{}, {})",
                 self.expr(v)?,
                 width(self.checked.type_at(s))
             ),

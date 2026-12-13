@@ -172,7 +172,7 @@ impl Checker<'_> {
             {
                 self.async_argument(arg)?
             } else {
-                self.expr(arg)?
+                self.hinted(arg, &param)?
             };
             if actual == Ty::Never {
                 diverges = true;

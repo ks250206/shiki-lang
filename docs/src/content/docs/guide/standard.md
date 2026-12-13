@@ -52,7 +52,7 @@ Ok(試料X)
 ```
 
 - `regex.is_match` は一致の有無、`regex.find_all` は重なりのない一致を順番に返します。`replace_all` は置換文字列をそのまま使います。パターンは UTF-8 で 1,024 バイト、対象と置換結果はそれぞれ 64 KiB、全件検索と置換は 1,024 件までです。
-- `std.bytes` では `utf8` と `from_utf8`、`hex` と `from_hex`、`base64` と `from_base64` が対になります。バイト列は [画像](../images/)や `Fs.read_bytes` と同じ `Array[Int]` です。0〜255 の範囲外の値、不正な UTF-8 や Base64 は `Err` になります。
+- `std.bytes` では `utf8` と `from_utf8`、`hex` と `from_hex`、`base64` と `from_base64` が対になります。バイト列は [画像](../images/)や `Fs.read_bytes` と同じ `Array[Int]` です。0〜255 の範囲外の値、不正な UTF-8 や Base64 は `Err` になります。`i64_to_be` と `i64_to_le` は失敗しないため値を直接返します。互換性のため、`f64_to_be` と `f64_to_le` は失敗しませんが `Result` を返します。
 - Latin-1、Windows-1252、Shift_JIS のバイト列は、それぞれ `bytes.from_latin1`、`bytes.from_windows1252`、`bytes.from_shift_jis` で変換します。例えば `bytes.from_latin1([181, 65])` は `Ok("µA")`、`bytes.from_windows1252([128])` は `Ok("€")`、`bytes.from_shift_jis([147, 250, 150, 123])` は `Ok("日本")` です。Latin-1 では 128 は制御文字です。不完全な Shift_JIS は `Err` になります。大きなファイルは [行単位で読み取れます](../files/)。
 - `hash.sha256` と `hash.sha512` は小文字の 16 進文字列を返します。表示上同じ文字でも、元のバイト列が異なるとハッシュが変わります。
 - `uuid.parse` と `uuid.format` はハイフン付きの文字列、`uuid.from_bytes` と `uuid.bytes` は 16 バイトの配列を扱います。値に対するメソッド `id.to_string()`、`id.to_bytes()?` でも同じ結果を得られます。`uuid.v7(millis, random)` には Unix 時刻のミリ秒と 10 バイトの乱数を渡します。同じ引数なら同じ UUID になります。
@@ -96,6 +96,42 @@ Ok(340282366920938463463374607431768211456 0.333333 6.65)
 | `Interval` | 有限な `F64` を両端とする閉区間です。下端を低い側、上端を高い側へ必要に応じて丸めます。0 を含む区間で割るとエラーです。 |
 
 `BigInt`、`Rational`、`Decimal` の入力と表示結果は、それぞれ符号や区切りを含めて 4,096 バイトまでです。`compare` は数値の大小を −1、0、1 で返します。十進数の `1.0` と `1.00` は `compare` で等しく、`==` では桁数が異なるため別の値です。小数桁数は 0〜1,024 です。
+
+### 演算子で計算する
+
+`BigInt`、`Rational`、`Decimal` は、同じ型どうしなら `Int` と同じ演算子で計算できます。`println` は `12345`、`3/4`、`12.30` のように数として表示します。
+
+```shiki
+import std.exact as e
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let big = e.bigint("18446744073709551616")?
+  println(big * big + e.bigint_from_int(1))
+  println((big / e.bigint_from_int(3)).to_int())
+  println(e.bigint_from_int(2).pow(64)? == big)
+  let mut total = e.decimal_from_int(0)
+  for price in ["19.95", "0.05", "3.10"] {
+    total += e.decimal(price)?
+  }
+  println(total)
+  println(e.ratio(1, 3)? + e.ratio(1, 6)? < e.ratio(2, 3)?)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+340282366920938463463374607431768211457
+Some(6148914691236517205)
+true
+23.10
+true
+```
+
+- `+`、`-`、`*`、単項 `-`、`<`、`<=`、`>`、`>=` は 3 つの型すべてで使えます。`/` は `BigInt`（0 方向に切り捨て）と `Rational`（正確な商）、`%` は `BigInt` だけです。`Decimal` の除算は結果の桁数と丸め方を決める必要があるので、`div(other, scale, rounding)` を使います。
+- 0 で割ると `SHK-R002`、結果が 4,096 バイトを超えると `SHK-R001` で止まります。`Int` のオーバーフローと同じ扱いです。失敗を `Result` で受け取りたい場合は `add` や `div` などのメソッドを使います。
+- 型の異なる値や `Int` とは直接計算できません。`bigint_from_int`、`rational_from_int`、`decimal_from_int`、`ratio(分子, 分母)` で変換し、`to_int()` で `Option[Int]` に戻します。`Rational` の `numerator()` と `denominator()`、`Decimal` の `scale()` と `to_rational()` もあります。
+- `BigInt` の `pow(指数)`、`gcd(other)`、`isqrt()` は `Result` を返します。`pow` は掛け算を始める前に結果の大きさを見積もり、`2` の `100000000` 乗のような上限を超える計算をすぐに `Err` にします。
+- 比較演算子は数値の大小を比べます。`==` は従来どおり `Decimal` の桁数も比べるので、`0.30` と `0.3` は `<=` と `>=` の両方を満たしても `!=` です。`BigFloat` には演算子がありません（[精度と丸め](../bigfloat/)を参照）。
 
 ### ちょうど中間の値
 

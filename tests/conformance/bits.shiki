@@ -1,0 +1,60 @@
+// Bitwise complement, width-aware bit methods and unsuffixed literals at
+// fixed widths. Every backend must print the same bits.
+struct Header {
+  tag: U8,
+  length: U16,
+  offset: I32,
+}
+
+fn low_nibble(x: U8) -> U8 {
+  x & 15u8
+}
+
+fn extreme(low: Bool) -> I16 {
+  if low { -32768 } else { 32767 }
+}
+
+fn width_of(kind: Int) -> I8 {
+  match kind {
+    0 => -128,
+    _ => 127,
+  }
+}
+
+fn main() effects { Console } {
+  let b: U8 = 200
+  let x: I16 = -32768
+  let y: I8 = -128
+  let z: I32 = -2147483648
+  let w: I128 = -9223372036854775808
+  let big: U64 = 18446744073709551615u64
+  let xs: Array[U8] = [0, 127, 255]
+  let grid: Array[Array[I8]] = [[-1, 1], [-128]]
+  let h = Header { tag: 7, length: 1500, offset: -1 }
+  let mask: U8 = ~0x0f
+  println((b, x, y, z, w, big))
+  println(xs)
+  println(grid)
+  println((h.tag, h.length, h.offset))
+  println((low_nibble(0xab), extreme(true), extreme(false), width_of(0), width_of(1)))
+  println((~0, ~b, mask, ~0u16, ~(-1i8), ~127i8, ~0u128, ~5i128))
+  println((~-1, ~Int.MAX, ~Int.MIN, ~~123))
+
+  println((b.count_ones(), b.count_zeros(), b.leading_zeros(), b.trailing_zeros()))
+  println(((-1).count_ones(), 0.count_zeros(), 0.leading_zeros(), 0.trailing_zeros()))
+  println((y.count_ones(), y.leading_zeros(), y.trailing_zeros()))
+  println((U128.MAX.count_ones(), I128.MIN.trailing_zeros(), 1u128.leading_zeros()))
+  println((0u16.trailing_zeros(), 0i32.leading_zeros(), 0u64.count_zeros()))
+
+  println((0x81u8.rotate_left(1), 0x81u8.rotate_right(1), 0x81u8.rotate_left(-1), 0x81u8.rotate_left(9)))
+  println((1.rotate_right(1), Int.MIN.rotate_left(1), 6.rotate_left(Int.MIN), 6.rotate_right(-130)))
+  println((y.rotate_left(1), (-2i8).rotate_right(1), 0x8000u16.rotate_left(17)))
+  println((1u128.rotate_right(1), (-1i32).rotate_left(5), 0x80000000u32.rotate_left(33)))
+
+  println((0x1234u16.swap_bytes(), 0x12345678i32.swap_bytes(), 0x0102030405060708.swap_bytes()))
+  println((0xabu8.swap_bytes(), (-2i8).swap_bytes(), 1u128.swap_bytes(), 0xffu64.swap_bytes()))
+
+  println((b.bit(7), b.bit(0), y.bit(7), (-1).bit(63), 0u128.bit(127)))
+  println((b.with_bit(0, true), b.with_bit(7, false), 0.with_bit(63, true)))
+  println(((-1i8).with_bit(7, false), 0u16.with_bit(15, true), I128.MIN.with_bit(127, false)))
+}

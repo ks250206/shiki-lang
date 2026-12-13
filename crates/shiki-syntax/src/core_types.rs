@@ -92,6 +92,16 @@ macro_rules! fixed_widths {
             pub fn checked_neg(self) -> Option<Self> {
                 match self { $(Self::$tag(x) => x.checked_neg().map(Self::$tag)),+ }
             }
+            /// See [`bit_method`]. `None` reports a bit index outside the width.
+            pub fn bit_method(self, op: &str, n: i64, flag: bool) -> Option<BitOutcome<Self>> {
+                match self {
+                    $(Self::$tag(x) => bit_method(x, op, n, flag).map(|r| match r {
+                        BitOutcome::Int(n) => BitOutcome::Int(n),
+                        BitOutcome::Bool(b) => BitOutcome::Bool(b),
+                        BitOutcome::Value(v) => BitOutcome::Value(Self::$tag(v)),
+                    }),)+
+                }
+            }
             pub fn binary(self, op: &str, rhs: Self) -> Option<Self> {
                 match (self, rhs) {
                     $((Self::$tag(x), Self::$tag(y)) => match op {
@@ -113,6 +123,13 @@ macro_rules! fixed_widths {
                 }
             }
         }
+        /// Two's-complement bitwise complement at this width (`~x`).
+        impl std::ops::Not for Fixed {
+            type Output = Self;
+            fn not(self) -> Self {
+                match self { $(Self::$tag(x) => Self::$tag(!x)),+ }
+            }
+        }
         impl std::fmt::Display for Fixed {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 match self { $(Self::$tag(x) => x.fmt(f)),+ }
@@ -123,6 +140,97 @@ macro_rules! fixed_widths {
 
 fixed_widths!(I8: i8, I16: i16, I32: i32, I128: i128,
               U8: u8, U16: u16, U32: u32, U64: u64, U128: u128);
+
+/// Integer methods that inspect or rearrange the two's-complement bits of a
+/// value at its own width (`Int` has 64 bits). Every runtime calls these.
+pub const BIT_METHODS: &[&str] = &[
+    "bit",
+    "count_ones",
+    "count_zeros",
+    "leading_zeros",
+    "rotate_left",
+    "rotate_right",
+    "swap_bytes",
+    "trailing_zeros",
+    "with_bit",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitOutcome<T> {
+    Int(i64),
+    Bool(bool),
+    Value(T),
+}
+
+pub trait BitOps: Copy {
+    const BITS: u32;
+    fn count_ones(self) -> u32;
+    fn leading_zeros(self) -> u32;
+    fn trailing_zeros(self) -> u32;
+    fn rotate_left(self, n: u32) -> Self;
+    fn rotate_right(self, n: u32) -> Self;
+    fn swap_bytes(self) -> Self;
+    fn with_bit(self, i: u32, on: bool) -> Self;
+    fn bit(self, i: u32) -> bool;
+}
+
+macro_rules! bit_ops {
+    ($($t:ty),+) => {$(
+        impl BitOps for $t {
+            const BITS: u32 = <$t>::BITS;
+            fn count_ones(self) -> u32 { <$t>::count_ones(self) }
+            fn leading_zeros(self) -> u32 { <$t>::leading_zeros(self) }
+            fn trailing_zeros(self) -> u32 { <$t>::trailing_zeros(self) }
+            fn rotate_left(self, n: u32) -> Self { <$t>::rotate_left(self, n) }
+            fn rotate_right(self, n: u32) -> Self { <$t>::rotate_right(self, n) }
+            fn swap_bytes(self) -> Self { <$t>::swap_bytes(self) }
+            fn with_bit(self, i: u32, on: bool) -> Self {
+                let mask: $t = 1 << i;
+                if on { self | mask } else { self & !mask }
+            }
+            fn bit(self, i: u32) -> bool { (self >> i) & 1 == 1 }
+        }
+    )+};
+}
+bit_ops!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
+
+/// One of [`BIT_METHODS`]. `n` is the Int argument of `rotate_left`,
+/// `rotate_right`, `bit` and `with_bit`, and `flag` the Bool argument of
+/// `with_bit`. A rotation is modular: the count is reduced with the Euclidean
+/// remainder by the width, so a negative count rotates the other way and any
+/// count is valid. A bit index outside `0..width` is `None` (SHK-R001).
+pub fn bit_method<T: BitOps>(x: T, op: &str, n: i64, flag: bool) -> Option<BitOutcome<T>> {
+    let width = i64::from(T::BITS);
+    let count = |c: u32| BitOutcome::Int(i64::from(c));
+    Some(match op {
+        "count_ones" => count(x.count_ones()),
+        "count_zeros" => count(T::BITS - x.count_ones()),
+        "leading_zeros" => count(x.leading_zeros()),
+        "trailing_zeros" => count(x.trailing_zeros()),
+        "rotate_left" | "rotate_right" => {
+            // The remainder lies in 0..width and therefore fits u32.
+            let k = n.rem_euclid(width) as u32;
+            BitOutcome::Value(if op == "rotate_left" {
+                x.rotate_left(k)
+            } else {
+                x.rotate_right(k)
+            })
+        }
+        "swap_bytes" => BitOutcome::Value(x.swap_bytes()),
+        "bit" | "with_bit" => {
+            if !(0..width).contains(&n) {
+                return None;
+            }
+            let i = n as u32;
+            if op == "bit" {
+                BitOutcome::Bool(x.bit(i))
+            } else {
+                BitOutcome::Value(x.with_bit(i, flag))
+            }
+        }
+        _ => unreachable!("checked bit method"),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {

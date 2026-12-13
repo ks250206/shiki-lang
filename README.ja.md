@@ -53,7 +53,7 @@ cargo install --locked --path crates/shiki-cli
 | [画像の読み込み・加工・正規化](https://ks250206.github.io/shiki-lang/guide/images/) | `examples/images.shiki` |
 | [測定値と残差を描く](https://ks250206.github.io/shiki-lang/guide/plot/) | `examples/plot/main.shiki` |
 
-ニューラルネットワークの例では Adam で XOR を学習します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
+ニューラルネットワークの例では Adam で XOR を学習します。`std.learn` は k-means、DBSCAN、主成分分析、決定木、ランダムフォレスト、勾配ブースティング、k 近傍法と分類の評価指標を提供し、シードを固定すれば全環境でビット単位に一致します。`nn.train_regression` は平均二乗誤差で連続値を回帰します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
 
 標準モジュールの公開 API は [標準ライブラリリファレンス](https://ks250206.github.io/shiki-lang/reference/std/) と [ADR 0067（標準 API の設計規約案）](specification/0067-stdlib-api.md) を参照してください。ADR 0067 に沿い、値の構築・復元はモジュール関数、値に固有の操作は `impl` メソッド（例: `d.add_months(1)?`、`img.to_gray()?.resize(4, 2)?`、`df.group_by("k")?.mean("v")?`、`req.with_header(...)`）、複数設定を受け取る関数では名前付きフィールドのオプション構造体（`CropRect`、`PeakOptions`、`SolveOptions`、`OdeOptions`、`CorsOptions` など）を推奨の入口としつつ、既存のモジュール関数も後方互換として維持しています。
 
@@ -90,7 +90,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
-| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
+| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データ・配列の構築と並べ替えを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
 | [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
@@ -143,6 +143,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [スレッド安全性](crates/shiki-interpreter/tests/transfer.rs) | `supported` | v1.33 Send・Sync による並行タスクの引数と結果の検査 | 非公開フィールド、入れ子のタスク、総称制約と移動を検査 |
 | [証明モデルの拡張](crates/shiki-cli/tests/proof_terms.rs) | `supported` | 再帰列挙型、線形整数・真偽値と閉じた浮動小数点演算の証拠の独立検査、Lean 4 出力、記号的 IEEE 演算のソルバー検証 | ソルバーなしの再検査、改変の拒否と Lean での算術証明を確認 |
 | [多倍長浮動小数点](crates/shiki-interpreter/tests/bigfloat.rs) | `supported` | v1.39 2〜4096 ビットの二進浮動小数点、4 種類の丸めと検査付き四則演算 | MPFR の参照値と十進表現を照合し指数の限界を検査 |
+| [多倍長数の演算子と数値積分](crates/shiki-interpreter/tests/exact_arithmetic.rs) | `supported` | 多倍長整数・有理数・十進数の演算子と数としての表示、溢れない剰余演算、素因数分解、篩、有限・無限区間の適応型 Gauss–Kronrod 積分 | 演算子とメソッドの一致、トラップ、サイズ上限、Python の冪剰余、63 ビットの半素数、閉じた形の積分を照合し、インタプリタ・native・WASI の出力を比較 |
 | [信号と時系列](crates/shiki-cli/tests/hdf5.rs) | `supported` | 時系列、Savitzky–Golay 平滑化・微分、ピーク検出、ベースライン補正、HDF5 入出力と許可したシリアルポート | 時刻と欠測を検査し、HDF5 ファイルの往復と不正な構造の拒否を確認 |
 | [データベースのトランザクション](crates/shiki-interpreter/tests/database.rs) | `supported` | 型付き SQLite トランザクション、版付きイベントの追記、スナップショット、順序付き購読、射影と文書の保存 | 確定、失敗・中止時の取り消し、引数の数と結果の型を検査 |
 | [AI サービスの拡張](crates/shiki-interpreter/tests/ai_services.rs) | `supported` | v1.42 許可したローカル接続先での埋め込み、再順位付け、逐次応答と型付きツール要求 | ローカルで応答の逐次受信、引数の型、許可されていない操作の拒否と中止を検査 |
@@ -170,6 +171,7 @@ GPU 版は `cargo run --locked --features gpu -- run examples/curvature.shiki --
 ## 検証とホスト連携
 
 - [契約](https://ks250206.github.io/shiki-lang/guide/proof/)は実行時に検査します。Z3 を用意すると `shiki prove examples/verified.shiki` で整数ループの証明を試せます。[検証の前提](specification/0007-verification.md)も確認してください。
+- `shiki prove examples/prove-arrays.shiki` は配列を作る・書き換えるコードを証明します。反転と、結果が整列済みで入力の並べ替え（`a.is_permutation_of(b)`）になる挿入ソートが対象です（[ADR 0083](specification/0083-prove-arrays.md)）。
 - `shiki kernel examples/equality.shiki` は Z3 なしで自然数の等式を検査します。`shiki model examples/workflow.json` は有限グラフを探索します。
 - [開発支援](https://ks250206.github.io/shiki-lang/guide/assist/)では型付き穴や MCP を利用できます。[非同期処理](https://ks250206.github.io/shiki-lang/guide/async/)ではホストへのアクセスに権限を明示します。
 - `shiki new demo` でアプリ、`shiki new numbers --lib` でライブラリを作成できます。`demo` 内で `shiki add numbers --path ../numbers` を実行すると依存を追加できます。

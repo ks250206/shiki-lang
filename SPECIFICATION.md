@@ -113,7 +113,7 @@ statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
               | "ghost", "let", ident, "=", expr
               | "assert", expr | assignment | expr ;
 expr          = prefix_expr, { infix_op, prefix_expr } ;
-prefix_expr   = { "-" | "!" | "await" }, postfix_expr ;
+prefix_expr   = { "-" | "!" | "~" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
                         | "[", expr, "]" | "?" } ;
 primary       = literal | path | tuple | array | struct_literal | block
@@ -141,7 +141,7 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 | 優先順位 | 演算子 | 結合 |
 | --- | --- | --- |
 | 15 | 呼び出し、メンバー、添字、後置 ? | 左 |
-| 14 | 単項 - ! await、続いてべき乗 `**` | 右 |
+| 14 | 単項 - ! ~ await、続いてべき乗 `**` | 右 |
 | 13 | * / % | 左 |
 | 12 | + - | 左 |
 | 11 | << >> | 左 |
@@ -164,6 +164,10 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 `x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
 `**` は同じ型の `Int` 同士または `F64` 同士に使える。単項の後で、乗除の前に右結合する。`-2 ** 2` は `(-2) ** 2`、`2 ** 3 ** 2` は `2 ** (3 ** 2)`。整数の指数は非負で、負なら `SHK-R007`、結果が範囲外なら `SHK-R001`。ゼロのゼロ乗は 1。`F64` は負の指数や小数の指数も受け取る。`^` は引き続きビット XOR。
+
+単項 `~` は `Int` と固定幅整数のビット反転で、結果は同じ型の 2 の補数として解釈する（`U8` の `~0x0f` は 240）。`!` は Bool 専用。整数型には幅に応じたビット操作メソッドがある。`count_ones`、`count_zeros`、`leading_zeros`、`trailing_zeros` は `Int` を返し、0 の場合は型の幅になる。`rotate_left(n)` と `rotate_right(n)` は回転数を幅で割った非負の剰余で回すため、どの `n` も有効で、負の数は逆向きに回る。`swap_bytes()` はバイト順を反転する。`bit(i)` は `Bool`、`with_bit(i, on)` はビットを設定した値を返し、`i` が `0..<幅` の外なら `SHK-R001`。
+
+接尾辞のない整数リテラルは、`let b: U8 = 200`、引数、構造体のフィールド、戻り値、配列の要素、`if` と `match` の分岐の値のように期待される型が固定幅整数なら、範囲内のときその型になる。範囲外（`let b: U8 = 256`、`let x: I8 = 128`）は `SHK-T001`。`-128` のように負号を伴うリテラルは符号を含めて検査する。リテラルは `Int` の範囲で書くため、`Int.MAX` を超える値には接尾辞が要る。演算子のオペランドとマクロの戻り値は対象外で、同じ型どうしの演算を求める規則は変えない。
 
 ### 2.4 式と制御
 
@@ -371,6 +375,8 @@ async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn 
 
 v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各要素に対する条件、再帰とループの `decreases`、`newtype T = Int where ...` などの動的検査を提供する。`shiki prove` は純粋な整数・真偽値の関数を対象に、条件分岐・直接再帰・不変条件のある `while` から検証条件を生成する。[ADR 0007](specification/0007-verification.md) の対象外は未証明として扱う。
 
+`shiki prove` は、要素が `Int` と `Bool` の配列を作る・書き換えるコードも検証する。対象は配列リテラル、`push`、`concat`、`slice`、`let mut` の配列、`a[j] = v` である。配列は値で、仮引数は常に入力の値を表す。`a.is_permutation_of(b)` は、同じ要素が同じ個数ずつあることを表す述語で、実行時にも評価する。検証では多重集合を公理なしの 1 段の展開で扱う（[ADR 0083](specification/0083-prove-arrays.md)）。
+
 | 構文 | 意味 |
 | --- | --- |
 | requires P | 呼出時に P を成立させる |
@@ -459,7 +465,7 @@ v0.5 開発版は `Quantity[F64, U]`、固定形状の `Tensor[F32, ...]` と `T
 
 ### 8.1 数値計算
 
-整数意味論は第5.3節に従う。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
+整数意味論は第5.3節に従う。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。`std.exact` の BigInt・Rational・Decimal は同じ型どうしの四則（Decimal の除算は scale と丸めを明示するメソッドのみ）・比較演算子と数としての表示を持ち、0 除算と 4,096 バイトの上限超過はトラップ。汎用の数式処理は標準の中核に含めない（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)）。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
 
 ### 8.2 物理量・単位
 
@@ -539,7 +545,8 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
-| std.math, std.units, std.stats | 数値、単位、統計 |
+| std.math, std.units, std.stats | 数値、単位、統計、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
+| std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・最適化（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.tensor, std.simd, std.linalg | Tensor、SIMD、線形代数 |
 | std.optimize, std.gp, std.signal, std.autodiff | 最適化、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
 | std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |
@@ -550,6 +557,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.plot | 単位付き座標軸、静的な図の出力、Notebook と Playground での対話的な可視化 |
 | std.image | 画像の読み書き、色変換、リサイズ、畳み込み、Tensor 変換 |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
+| std.learn | k-means・DBSCAN、PCA、決定木・ランダムフォレスト・勾配ブースティング（回帰・分類）、k 近傍法、混同行列・適合率・再現率・F1・ROC AUC。std.random の Rng で再現可能 |
 | std.notebook | リアクティブセル、可視化、UI widget |
 | std.ffi | 明示的な外部関数、WIT、handle |
 

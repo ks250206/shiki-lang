@@ -23,7 +23,16 @@ fn annotated(e: &Expr) -> bool {
 }
 
 fn solve(script: &str, start: Instant, limit: Duration) -> io::Result<Option<String>> {
-    if start.elapsed() >= limit {
+    solve_until(script, start, limit, &|| false)
+}
+/// `solve`, abandoned (as a timeout) as soon as `stop` holds.
+fn solve_until(
+    script: &str,
+    start: Instant,
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Option<String>> {
+    if start.elapsed() >= limit || stop() {
         return Ok(None);
     }
     let mut input = tempfile::NamedTempFile::new()?;
@@ -55,7 +64,7 @@ fn solve(script: &str, start: Instant, limit: Duration) -> io::Result<Option<Str
             }
             return Ok(Some(data));
         }
-        if start.elapsed() >= limit {
+        if start.elapsed() >= limit || stop() {
             let _ = child.kill();
             child.wait()?;
             return Ok(None);
@@ -199,47 +208,152 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     {
         return Ok(json!({"status":"proven"}));
     }
-    let Some(output) = run(&q.smt)? else {
-        return Ok(timeout());
+    // A multiset query whose disjunction stalls gets a quarter of what is
+    // left before its obligations are checked one at a time (ADR 0083).
+    let split = q.split_queries();
+    let output = if split.is_empty() {
+        run(&q.smt)?
+    } else {
+        let left = budget.saturating_sub(start.elapsed());
+        solve(&q.smt, start, budget - left + left / 4)?
+    };
+    let output = match output {
+        Some(out) if matches!(out.trim(), "sat" | "unsat") => out,
+        _ if !split.is_empty() => {
+            return match split_solve(&split, start, budget)? {
+                Split::Proven => Ok(json!({"status":"proven"})),
+                Split::Sat(i) => disprove(q, &split[i], &run, &timeout),
+                Split::Timeout => Ok(timeout()),
+                Split::Unknown => {
+                    Ok(json!({"status":"unknown","reason":"solver returned unknown"}))
+                }
+            };
+        }
+        Some(out) => out,
+        None => return Ok(timeout()),
     };
     match output.trim() {
         "unsat" => Ok(json!({"status":"proven"})),
-        "sat" => {
-            let names = q
-                .inputs
-                .iter()
-                .filter_map(|i| i.split_once('=').map(|(_, v)| v.to_string()))
-                .chain((0..q.obligations.len()).map(|i| format!("bad{i}")))
-                .chain(q.calls.iter().map(|(_, _, term)| term.clone()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let Some(values) = run(&format!("{}(get-value ({}))\n", q.smt, names))? else {
-                return Ok(timeout());
-            };
-            if !values.starts_with("sat\n") {
-                return Ok(json!({"status":"unknown","reason":"no model"}));
-            }
-            let failures=q.obligations.iter().enumerate().filter(|(i,_)|values.contains(&format!("(bad{i} true)")))
-                .map(|(_, (kind,span))|json!({"kind":kind,"file":span.file,"startByte":span.start})).collect::<Vec<_>>();
-            let model = values[4..].trim();
-            let mut counterexample =
-                json!({"parameters":q.inputs,"constructors":q.constructors,"model":model});
-            if !q.calls.is_empty() {
-                // Ghost calls with their values in this model (ADR 0074).
-                counterexample["calls"] = q
-                    .calls
-                    .iter()
-                    .map(|(name, span, term)| {
-                        json!({"function":name,"file":span.file,"startByte":span.start,
-                            "term":term,"value":model_value(model, term)})
-                    })
-                    .collect();
-            }
-            Ok(json!({"status":"disproven","violations":failures,"counterexample":counterexample}))
-        }
+        "sat" => disprove(q, &q.smt, &run, &timeout),
         "unknown" => Ok(json!({"status":"unknown","reason":"solver returned unknown"})),
         _ => Ok(json!({"status":"unknown","reason":"invalid solver response"})),
     }
+}
+
+/// The outcome of checking each obligation of a split query on its own.
+enum Split {
+    Proven,
+    /// The first obligation with a model.
+    Sat(usize),
+    Timeout,
+    Unknown,
+}
+
+/// Check one query per obligation on a few Z3 processes. Every UNSAT proves
+/// the disjunction; any SAT is a genuine model of it (ADR 0083). The first
+/// model found stops the other solvers: one obligation that never settles
+/// must not use up the time left to read the counterexample.
+fn split_solve(scripts: &[String], start: Instant, budget: Duration) -> io::Result<Split> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let next = AtomicUsize::new(0);
+    let first = AtomicUsize::new(usize::MAX);
+    let outcome = Mutex::new((false, false, None::<io::Error>));
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 4)
+        .min(scripts.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let found = || first.load(Ordering::SeqCst) != usize::MAX;
+                    if i >= scripts.len() || found() {
+                        break;
+                    }
+                    let answer = solve_until(&scripts[i], start, budget, &found);
+                    let mut state = outcome.lock().unwrap_or_else(|e| e.into_inner());
+                    match answer.as_ref().map(|a| a.as_deref().map(str::trim)) {
+                        Ok(Some("unsat")) => {}
+                        Ok(Some("sat")) => {
+                            first.fetch_min(i, Ordering::SeqCst);
+                        }
+                        Ok(None) => state.0 = true,
+                        Ok(Some(_)) => state.1 = true,
+                        Err(_) => {
+                            if let Err(e) = answer {
+                                state.2.get_or_insert(e);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let (timed_out, unknown, error) = outcome.into_inner().unwrap_or_else(|e| e.into_inner());
+    let first = first.into_inner();
+    if first != usize::MAX {
+        return Ok(Split::Sat(first));
+    }
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok(if timed_out {
+        Split::Timeout
+    } else if unknown {
+        Split::Unknown
+    } else {
+        Split::Proven
+    })
+}
+
+/// Read a counterexample from a satisfiable `script`: the input values,
+/// every violated obligation and the ghost calls in one model.
+fn disprove(
+    q: &vc::Query,
+    script: &str,
+    run: &dyn Fn(&str) -> io::Result<Option<String>>,
+    timeout: &dyn Fn() -> Value,
+) -> io::Result<Value> {
+    let names = q
+        .inputs
+        .iter()
+        .filter_map(|i| i.split_once('=').map(|(_, v)| v.to_string()))
+        .chain((0..q.obligations.len()).map(|i| format!("bad{i}")))
+        .chain(q.calls.iter().map(|(_, _, term)| term.clone()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some(values) = run(&format!("{script}(get-value ({names}))\n"))? else {
+        return Ok(timeout());
+    };
+    if !values.starts_with("sat\n") {
+        return Ok(json!({"status":"unknown","reason":"no model"}));
+    }
+    let failures = q
+        .obligations
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| values.contains(&format!("(bad{i} true)")))
+        .map(|(_, (kind, span))| json!({"kind":kind,"file":span.file,"startByte":span.start}))
+        .collect::<Vec<_>>();
+    let model = values[4..].trim();
+    let mut counterexample =
+        json!({"parameters":q.inputs,"constructors":q.constructors,"model":model});
+    if !q.calls.is_empty() {
+        // Ghost calls with their values in this model (ADR 0074).
+        counterexample["calls"] = q
+            .calls
+            .iter()
+            .map(|(name, span, term)| {
+                json!({"function":name,"file":span.file,"startByte":span.start,
+                            "term":term,"value":model_value(model, term)})
+            })
+            .collect();
+    }
+    Ok(json!({"status":"disproven","violations":failures,"counterexample":counterexample}))
 }
 // A recursive summary is an induction hypothesis. Check each dependency
 // with *fresh* parameters, even for an editor query about only one member.

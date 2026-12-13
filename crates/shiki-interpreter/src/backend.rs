@@ -343,6 +343,15 @@ fn fail(d: Diagnostic) -> ! {
     }
 }
 impl Lower<'_> {
+    /// One binary operation. Only a program that uses `std.exact` carries
+    /// its runtime, so only it dispatches exact records (ADR 0086).
+    fn binary(&self, l: &str, op: &str, r: &str, s: Span) -> String {
+        if self.checked.runtime.contains("exact") {
+            format!("standard::exact::binary({l},{op:?},{r},{s:?})?")
+        } else {
+            format!("({l}).binary({op:?},{r},{s:?})?")
+        }
+    }
     fn bind(&mut self, n: &Name) -> String {
         if n.text != "_" {
             self.locals.insert(n.text.clone());
@@ -553,11 +562,21 @@ impl Lower<'_> {
             Statement::Assert(Expr {
                 kind: ExprKind::Binary(op, l, r),
                 span,
-            }) if crate::value::is_comparison(op) => format!(
-                "assertion({op:?},{},{},{span:?})?;",
-                self.expr(l),
-                self.expr(r)
-            ),
+            }) if crate::value::is_comparison(op) => {
+                if self.checked.runtime.contains("exact") {
+                    format!(
+                        "{{let l={};let r={};let ok=standard::exact::compare(&l,{op:?},&r,{span:?})?;assertion_check({op:?},ok,&l,&r,{span:?})?;}}",
+                        self.expr(l),
+                        self.expr(r)
+                    )
+                } else {
+                    format!(
+                        "assertion({op:?},{},{},{span:?})?;",
+                        self.expr(l),
+                        self.expr(r)
+                    )
+                }
+            }
             Statement::Assert(e) => format!(
                 "guard({},\"SHK-R003\",\"assertion failed\",{:?})?;",
                 self.expr(e),
@@ -570,9 +589,9 @@ impl Lower<'_> {
                 let id = local(&n.text);
                 match kind {
                     crate::eval::SelfMut::StringAdd(arg) => format!(
-                        "{{let arg={};if matches!({id},V::Lit(Literal::String(_))){{{id}.string_append_in_place(arg);}}else{{{id}={id}.clone().binary(\"+\",arg,{:?})?;}}}}",
+                        "{{let arg={};if matches!({id},V::Lit(Literal::String(_))){{{id}.string_append_in_place(arg);}}else{{{id}={};}}}}",
                         self.expr(arg),
-                        rhs.span
+                        self.binary(&format!("{id}.clone()"), "+", "arg", rhs.span)
                     ),
                     crate::eval::SelfMut::Method(method, args) if args.len() == 2 => format!(
                         "{{let k={};let v={};if matches!({id},V::Map(..)){{{id}.map_insert_in_place(k,v,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}",
@@ -637,13 +656,8 @@ impl Lower<'_> {
                 }
                 write!(body, "let rhs={};", self.expr(rhs)).unwrap();
                 if op != "=" {
-                    write!(
-                        body,
-                        "let rhs=old.binary({:?},rhs,{:?})?;",
-                        &op[..1],
-                        n.span
-                    )
-                    .unwrap();
+                    let rhs = self.binary("old", &op[..1], "rhs", n.span);
+                    write!(body, "let rhs={rhs};").unwrap();
                 }
                 if let Some(i) = index {
                     write!(body, "{id}.replace_item(idx,rhs,{:?})?;", i.span).unwrap();
@@ -680,7 +694,7 @@ impl Lower<'_> {
                 };
                 format!("science::construct({target},{},{csv},{s:?})?", self.expr(v))
             }
-            Lit(l) => lit(l),
+            Lit(l) => lit(&self.checked.globals.literal(l, s)),
             // Ghost: only the verifier reads a quantifier (ADR 0073).
             Quantifier(..) => lit(&Literal::Bool(true)),
             Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
@@ -814,7 +828,8 @@ impl Lower<'_> {
                 self.expr(r)
             ),
             Binary(op, l, r) => {
-                format!("({}).binary({op:?},{},{s:?})?", self.expr(l), self.expr(r))
+                let (l, r) = (self.expr(l), self.expr(r));
+                self.binary(&l, op, &r, s)
             }
             Block(stmts, tail) => {
                 let saved = self.locals.clone();
