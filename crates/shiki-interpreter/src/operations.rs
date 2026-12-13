@@ -1412,7 +1412,10 @@ pub(crate) trait Operations: Sized {
                 out
             }
             (Value::Queue(queue, _), op) if op != "iter" => queue.method(self, op, args, span)?,
-            (Value::Soa(soa, _), op) if op != "iter" => {
+            (Value::Soa(..), op) if op != "iter" => {
+                let Value::Soa(soa, _) = base else {
+                    unreachable!("checked Soa")
+                };
                 crate::soa::Soa::method(soa, op, args, span)?
             }
             (Value::Map(m, _), "min" | "max" | "min_key" | "max_key") => {

@@ -1,4 +1,4 @@
-@packet struct P{a:U16Be}
-@packet struct Q{a:P}
-@packet struct R{a:Q}
-@packet pub struct S{a:R}
+@packet struct P { a: U16Be }
+@packet struct Q { a: P }
+@packet struct R { a: Q }
+@packet pub struct S { a: R }

@@ -166,7 +166,7 @@ fn compact_modules_run_in_the_interpreter() {
     );
     let chain = Path::new(main).with_file_name("chain.shiki");
     // The module is shorter than the code generated for it.
-    assert!(fs::read_to_string(chain).unwrap().len() < 100);
+    assert!(fs::read_to_string(chain).unwrap().len() < 128);
     let (ok, out, err) = shiki(Path::new("."), &["run", main]);
     assert!(ok, "{err}");
     assert_eq!(

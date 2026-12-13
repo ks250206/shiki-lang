@@ -1,4 +1,4 @@
 // 一行のレイアウト：生成されるコードはソースより長い。
-@packet pub struct A{a:U8,b:U16Be,c:U32Be,d:U64Be,e:I16Le,f:I32Le,g:I64Le}
-@bitfield(U8,lsb0) pub struct B{pub x:Bool,@bits(3) pub y:U8}
-@packet pub struct C{pub b:B,pub h:U16Le}
+@packet pub struct A { a: U8, b: U16Be, c: U32Be, d: U64Be, e: I16Le, f: I32Le, g: I64Le }
+@bitfield(U8, lsb0) pub struct B { pub x: Bool, @bits(3) pub y: U8 }
+@packet pub struct C { pub b: B, pub h: U16Le }

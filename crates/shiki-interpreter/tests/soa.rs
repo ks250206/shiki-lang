@@ -310,3 +310,19 @@ fn main() effects { Console } {
 "#;
     assert_eq!(run(src).unwrap(), "(999, 888, 2000, 1, 2)\n");
 }
+
+#[test]
+fn unique_soa_push_and_pop_through_helper_reuse_storage() {
+    let src = r#"
+struct P { x: Int, y: F64 }
+fn append(xs: Soa[P], p: P) -> Soa[P] { xs.push(p) }
+fn main() effects { Console } {
+  let mut xs: Soa[P] = Soa.new()
+  for i in 0..<10000 { xs = append(xs, P { x: i, y: i.to_f64() }) }
+  let snap = xs
+  let Some((_, shorter)) = xs.pop() else { return }
+  println((xs.len(), snap.len(), shorter.len(), shorter[9998].x, snap[9999].x))
+}
+"#;
+    assert_eq!(run(src).unwrap(), "(10000, 10000, 9999, 9998, 9999)\n");
+}

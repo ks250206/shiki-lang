@@ -312,7 +312,12 @@ impl Soa {
     }
 
     /// Receiver methods other than `iter` (ADR 0109).
-    pub fn method(this: &Arc<Self>, op: &str, mut args: Vec<Value>, span: Span) -> Fallible<Value> {
+    pub fn method(
+        mut this: Arc<Self>,
+        op: &str,
+        mut args: Vec<Value>,
+        span: Span,
+    ) -> Fallible<Value> {
         use shiki_syntax::Literal;
         Ok(match op {
             "len" => Value::Lit(Literal::Int(this.len as i64)),
@@ -326,22 +331,20 @@ impl Soa {
                 crate::operations::optional(row, span)?
             }
             "push" => {
-                let mut soa = this.clone();
-                Arc::make_mut(&mut soa).push(args.pop().unwrap(), span)?;
-                let depth = soa.depth(span)?;
-                Value::Soa(soa, depth)
+                Arc::make_mut(&mut this).push(args.pop().unwrap(), span)?;
+                let depth = this.depth(span)?;
+                Value::Soa(this, depth)
             }
             "pop" => {
                 if this.len == 0 {
                     return crate::operations::optional(None, span);
                 }
                 let last = this.row(this.len - 1, span)?;
-                let mut soa = this.clone();
-                Arc::make_mut(&mut soa).truncate_last();
-                let depth = soa.depth(span)?;
+                Arc::make_mut(&mut this).truncate_last();
+                let depth = this.depth(span)?;
                 let pair = Value::variant(
                     shiki_syntax::TUPLE,
-                    vec![last, Value::Soa(soa, depth)],
+                    vec![last, Value::Soa(this, depth)],
                     span,
                 )?;
                 crate::operations::optional(Some(pair), span)?
