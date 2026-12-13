@@ -1,0 +1,10 @@
+// Insert into and remove from a large Set by rebinding the variable.
+fn main() effects { Console } {
+  let n = 400000
+  let mut s: Set[Int] = Set.new()
+  for i in 0..<n { s = s.insert((i * 7919) % n) }
+  let snapshot = s
+  for i in 0..<n { if i % 3 == 0 { s = s.remove(i) } }
+  for i in 0..<n { s = s.insert(i % 1000) }
+  println(s.len() * 10 + snapshot.len())
+}

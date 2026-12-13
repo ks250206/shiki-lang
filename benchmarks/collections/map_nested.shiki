@@ -1,0 +1,9 @@
+// Map values that are arrays: removing the deepest value must not rescan.
+fn main() effects { Console } {
+  let n = 200000
+  let mut m: Map[Int, Array[Int]] = Map.new()
+  for i in 0..<n { m = m.insert(i, [i, i + 1]) }
+  for i in 0..<n { if i % 4 != 0 { m = m.remove(i) } }
+  for i in 0..<n { m = m.insert(i % 1000, [i]) }
+  println(m.len() + m.get(999).unwrap_or([]).len())
+}

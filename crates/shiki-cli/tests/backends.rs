@@ -407,6 +407,79 @@ fn native_lowering_requires_a_closed_checked_program() {
     }
 }
 
+const COLLECTIONS: [&str; 4] = [
+    include_str!("../../../benchmarks/collections/map_accumulate.shiki"),
+    include_str!("../../../benchmarks/collections/map_remove.shiki"),
+    include_str!("../../../benchmarks/collections/set_update.shiki"),
+    include_str!("../../../benchmarks/collections/map_nested.shiki"),
+];
+
+/// Issue #115: native code updates `m = m.insert/remove(..)` and
+/// `s = s.insert/remove(..)` in the variable's own storage instead of
+/// calling the copying method on a clone.
+#[test]
+fn native_map_and_set_self_updates_lower_in_place() {
+    let lower = |input: &str| {
+        let program = shiki_syntax::parse(input).unwrap();
+        shiki_interpreter::check(&program)
+            .unwrap()
+            .lower_native()
+            .unwrap()
+            .0
+    };
+    for (source, calls) in COLLECTIONS.iter().zip([
+        &[".map_insert_in_place(k,v,"][..],
+        &[".map_insert_in_place(k,v,", ".map_remove_in_place(arg,"],
+        &[
+            ".set_mutate_in_place(\"insert\",arg)",
+            ".set_mutate_in_place(\"remove\",arg)",
+        ],
+        &[".map_insert_in_place(k,v,", ".map_remove_in_place(arg,"],
+    ]) {
+        let code = lower(source);
+        for call in calls {
+            assert!(code.contains(call), "{call} in {source}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn native_map_and_set_self_updates_match_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("collections.shiki");
+    let snapshots = r#"fn main() effects { Console } {
+      let mut m: Map[Int, Array[Int]] = Map.new()
+      for i in 0..<50 { m = m.insert(i, [i]) }
+      let before = m
+      m = m.remove(3)
+      m = m.remove(-1)
+      m = m.insert(4, [40, 41])
+      let mut s: Set[Int] = Set.new()
+      for i in 0..<50 { s = s.insert(i) }
+      let all = s
+      s = s.remove(7)
+      s = s.insert(7)
+      s = s.remove(8)
+      println(before.get(3))
+      println(m.get(3))
+      println(before.get(4))
+      println(m.get(4))
+      println(m.len() * 100 + before.len())
+      println(all.contains(8) && !s.contains(8) && s.contains(7))
+      println(s.len() * 100 + all.len())
+    }"#;
+    for source in COLLECTIONS.iter().chain([&snapshots]) {
+        fs::write(&file, source).unwrap();
+        let run = |target| cli(&["run", file.to_str().unwrap(), "--target", target]);
+        let reference = run("interpreter");
+        assert!(reference.status.success(), "{source}: {reference:?}");
+        let actual = run("native");
+        assert!(actual.status.success(), "{source}: {actual:?}");
+        assert_eq!(actual.stdout, reference.stdout, "{source}");
+    }
+}
+
 #[test]
 #[ignore = "requires rustc (run in CI)"]
 fn native_scalars_preserve_checks_spans_order_and_array_copies() {
