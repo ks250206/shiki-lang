@@ -465,10 +465,10 @@ fn wrong_side_methods_name_the_explicit_conversion() {
     // Methods neither side defines keep the generic diagnostic.
     assert_eq!(
         diagnose("xs.frobnicate()"),
-        "operator 'frobnicate' is not defined for Array[Int]"
+        "no method 'frobnicate' on Array[Int]"
     );
     assert_eq!(
         diagnose("[\"a\"].sum()"),
-        "operator 'sum' is not defined for Array[String]"
+        "no method 'sum' on Array[String]"
     );
 }

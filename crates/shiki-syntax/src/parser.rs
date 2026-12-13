@@ -1097,6 +1097,8 @@ fn declarations(
                     derived: false,
                 });
                 p.finish(mark, "Impl")?;
+            } else if p.at("import") {
+                return p.error("imports must come before other declarations");
             } else {
                 return p.error(
                     "expected a function, struct, enum, trait, impl or const declaration",
@@ -1452,7 +1454,46 @@ impl<'a> Parser<'a> {
             .map_or("", |t| t.text(self.source))
     }
     fn error<T>(&self, msg: impl Into<String>) -> Fallible<T> {
-        Err(Diagnostic::new("SHK-P001", self.token().span, msg))
+        let token = self.token();
+        if token.kind == Kind::Eof
+            && let Some(open) = self.unclosed()
+        {
+            let (line, column) = line_column(self.source, open.span.start);
+            let text = open.text(self.source);
+            return Err(Diagnostic::new(
+                "SHK-P001",
+                token.span,
+                format!("unclosed '{text}' opened at {line}:{column}"),
+            ));
+        }
+        Err(Diagnostic::new("SHK-P001", token.span, msg))
+    }
+    /// The innermost bracket that no token closes, at the end of the file.
+    fn unclosed(&self) -> Option<Token> {
+        let mut open = vec![];
+        for t in &self.tokens {
+            if t.kind != Kind::Symbol || t.span.file != self.token().span.file {
+                continue;
+            }
+            match t.text(self.source) {
+                "{" | "(" | "[" => open.push(*t),
+                close @ ("}" | ")" | "]") => {
+                    let opener = match close {
+                        "}" => "{",
+                        ")" => "(",
+                        _ => "[",
+                    };
+                    match open.last() {
+                        Some(o) if o.text(self.source) == opener => _ = open.pop(),
+                        // A stray closer: the brackets do not nest, so no
+                        // single opener is to blame.
+                        _ => return None,
+                    }
+                }
+                _ => {}
+            }
+        }
+        open.pop()
     }
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Fallible<T>) -> Fallible<T> {
         if self.depth >= 96 {
@@ -1537,6 +1578,8 @@ impl<'a> Parser<'a> {
     fn expect(&mut self, s: &str) -> Fallible<()> {
         if self.eat(s) {
             Ok(())
+        } else if s == "{" && self.at("=") {
+            self.error("expected '{'; use == to compare values in a condition")
         } else {
             self.error(format!("expected '{s}'"))
         }
@@ -2568,12 +2611,23 @@ impl<'a> Parser<'a> {
             if !(imported
                 || EFFECTS.contains(&effect.text.as_str())
                 || self.operation_names.contains(&effect.text))
-                || !row.labels.insert(effect.text)
             {
+                let known = EFFECTS
+                    .iter()
+                    .copied()
+                    .chain(self.operation_names.iter().map(String::as_str));
+                let hint = crate::suggest::did_you_mean(&effect.text, known);
                 return Err(Diagnostic::new(
                     "SHK-E001",
                     effect.span,
-                    "unsupported or duplicate effect",
+                    format!("unknown effect '{}'{hint}", effect.text),
+                ));
+            }
+            if !row.labels.insert(effect.text.clone()) {
+                return Err(Diagnostic::new(
+                    "SHK-E001",
+                    effect.span,
+                    format!("duplicate effect '{}'", effect.text),
                 ));
             }
             if !self.separators() && !self.at("}") && !self.at("|") {
@@ -3147,6 +3201,11 @@ impl<'a> Parser<'a> {
                     };
                     p.expect("=>")?;
                     let body = p.expr(0, true)?;
+                    if matches!(p.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+                        return p.error(
+                            "an assignment is a statement, not a match arm value; wrap it in braces: => { x = value }",
+                        );
+                    }
                     p.locals.truncate(base);
                     Ok(Arm {
                         implicit: false,
@@ -4169,6 +4228,14 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
             kind: ExprKind::Lit(Literal::Unit),
         },
     })
+}
+
+/// 1-based line and column (in Unicode scalars) of a byte offset.
+fn line_column(source: &str, offset: usize) -> (usize, usize) {
+    let before = &source[..offset.min(source.len())];
+    let line = before.matches('\n').count() + 1;
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    (line, before[start..].chars().count() + 1)
 }
 
 #[cfg(test)]

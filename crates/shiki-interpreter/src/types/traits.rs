@@ -397,14 +397,15 @@ impl Globals<'_> {
     /// type that implements `Hash`, which requires a derived `Eq`.
     pub fn check_key(&self, key: &Ty, available: &[(Name, Name)], span: Span) -> Fallible<()> {
         let nominal = matches!(key, Ty::Named(n, _) if n != TUPLE);
+        let hashed = |d| hashed_key(key, d);
         if !nominal && !matches!(key, Ty::Param(_)) {
-            return key.check_key(span);
+            return key.check_key(span).map_err(hashed);
         }
         if self.standard("Hash") && self.implements(key, "Hash", available) {
             return Ok(());
         }
         if !nominal {
-            return key.check_key(span);
+            return key.check_key(span).map_err(hashed);
         }
         Err(Diagnostic::new(
             "SHK-T008",
@@ -980,7 +981,24 @@ impl Globals<'_> {
         match key {
             Ty::Named(n, _) if n != TUPLE => Ok(()),
             Ty::Param(_) => Ok(()),
-            _ => key.check_key(span),
+            _ => key.check_key(span).map_err(|d| hashed_key(key, d)),
         }
+    }
+}
+
+/// The key rule of a Map or Set: a built-in key, or a struct or enum that
+/// implements Hash. A tuple must become a struct.
+fn hashed_key(key: &Ty, d: Diagnostic) -> Diagnostic {
+    let tuple = matches!(key, Ty::Named(n, _) if n == TUPLE);
+    Diagnostic {
+        message: format!(
+            "expected an integer, Bool, Char, String, or a struct or enum with @derive(Eq, Hash) as collection key, found {key}{}",
+            if tuple {
+                "; a tuple is not a key, so wrap its items in a struct with @derive(Eq, Hash)"
+            } else {
+                ""
+            }
+        ),
+        ..d
     }
 }

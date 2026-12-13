@@ -132,19 +132,19 @@ fn ordered_keys_are_checked_statically() {
     for (body, expected) in [
         (
             "let _ = [[1]].top_k(1)",
-            "operator 'top_k' is not defined for Array[Int]",
+            "Array[Int] does not implement Ord, which 'top_k' needs",
         ),
         (
             "let _ = [[1]].binary_search([1])",
-            "operator 'binary_search' is not defined for Array[Int]",
+            "Array[Int] does not implement Ord, which 'binary_search' needs",
         ),
         (
             "let _ = [1].sort_by_key(fn(x: Int) { (x, [x]) })",
-            "operator 'sort_by_key' is not defined for (Int, Array[Int])",
+            "(Int, Array[Int]) does not implement Ord, which 'sort_by_key' needs",
         ),
         (
             "let _ = [1].iter().max_by_key(fn(x: Int) { order.Reverse([x]) })",
-            "operator 'max_by_key' is not defined",
+            "does not implement Ord, which 'max_by_key' needs",
         ),
         (
             "let _ = [1].iter().binary_search(1)",

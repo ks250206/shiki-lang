@@ -232,11 +232,11 @@ fn main() effects { Console } {
 一方にしかないメソッドを呼ぶと、型検査が `SHK-T001` で `.iter()` や `.collect()`、または対応する既存のメソッドを提案します。
 
 ```text title="診断"
-method 'len' is not defined for Iterator[Int]; an Iterator has no stored length; use .count() to traverse it, or .collect() to materialize an Array
-method 'sort_by_key' is not defined for Iterator[Row]; sort_by_key needs every element at once; call .collect() first to materialize a finite Array explicitly
-method 'binary_search' is not defined for Iterator[Int]; binary_search needs random access to a sorted Array; call .collect() first, then sort it
-method 'map' is not defined for Array[Int]; map is a lazy Iterator method; call .iter() first, then .collect() for an Array
-method 'rev' is not defined for Array[Int]; use .reverse() for a reversed Array, or .iter().rev() to stay lazy
+no method 'len' on Iterator[Int]; an Iterator has no stored length; use .count() to traverse it, or .collect() to materialize an Array
+no method 'sort_by_key' on Iterator[Row]; sort_by_key needs every element at once; call .collect() first to materialize a finite Array explicitly
+no method 'binary_search' on Iterator[Int]; binary_search needs random access to a sorted Array; call .collect() first, then sort it
+no method 'map' on Array[Int]; map is a lazy Iterator method; call .iter() first, then .collect() for an Array
+no method 'rev' on Array[Int]; use .reverse() for a reversed Array, or .iter().rev() to stay lazy
 indexing is not defined for Iterator[Int]; use .nth(i), or .collect() to materialize an Array
 ```
 

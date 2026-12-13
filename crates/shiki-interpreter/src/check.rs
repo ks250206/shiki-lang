@@ -376,6 +376,7 @@ fn infer_program<'a>(
                 enum_map_slots: &mut enum_map_slots,
                 holes: vec![],
                 effects: f.effects.clone(),
+                function: &f.name.text,
                 asynchronous: f.asynchronous,
                 deferred: false,
                 contract: true,
@@ -556,13 +557,13 @@ fn infer_program<'a>(
             for (span, key) in checker.heap_keys {
                 let key = checker.inf.resolve(&key);
                 if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
-                    return Err(invalid(span, "heap ordering", &key));
+                    return Err(unordered(span, "a binary heap", &key));
                 }
             }
             for (span, op, key) in checker.ordered_keys {
                 let key = checker.inf.resolve(&key);
                 if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
-                    return Err(invalid(span, &op, &key));
+                    return Err(unordered(span, &format!("'{op}'"), &key));
                 }
             }
             for (span, key, sorted) in checker.keys {
@@ -1237,6 +1238,8 @@ struct Checker<'a> {
     enum_map_slots: &'a mut HashMap<Span, Vec<usize>>,
     holes: Vec<Hole>,
     effects: EffectRow,
+    // The function or method whose body this is, as written in source.
+    function: &'a str,
     asynchronous: bool,
     deferred: bool,
     contract: bool,
@@ -1443,6 +1446,15 @@ fn check_template(
     Ok(())
 }
 
+/// A sort, heap or search over values that have no order.
+fn unordered(span: Span, user: &str, key: &Ty) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-T001",
+        span,
+        format!("{key} does not implement Ord, which {user} needs to compare its elements"),
+    )
+}
+
 fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
     // A user type gains an arithmetic operator through its trait (ADR 0104).
     let hint = match t {
@@ -1539,7 +1551,7 @@ fn missing_method(name: &Name, ty: &Ty) -> Option<Diagnostic> {
         Diagnostic::new(
             "SHK-T001",
             name.span,
-            format!("method '{method}' is not defined for {ty}; {hint}"),
+            format!("no method '{method}' on {ty}; {hint}"),
         )
     })
 }
@@ -1581,12 +1593,26 @@ impl Checker<'_> {
             .chain(self.globals.operations.keys())
             .map(|k| display_name(k));
         if let Some((owner, member)) = target.rsplit_once('.') {
-            // A user's own `Soa` type replaces the built-in one (ADR 0109).
-            let builtin = if owner == "Soa" && self.globals.declares(owner) {
-                &[]
-            } else {
-                crate::prelude::namespace_members(owner)
-            };
+            // The variants of a source enum, in declaration order.
+            let variants: Vec<String> = self
+                .globals
+                .enums
+                .iter()
+                .find(|(name, _)| display_name(name) == owner)
+                .map(|(_, tags)| {
+                    tags.iter()
+                        .map(|t| t.rsplit("::").next().unwrap_or(t).to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // A user's own type replaces a built-in namespace of the same
+            // name, such as `Soa` (ADR 0109) or an enum `C`.
+            let builtin =
+                if !variants.is_empty() || (owner == "Soa" && self.globals.declares(owner)) {
+                    &[]
+                } else {
+                    crate::prelude::namespace_members(owner)
+                };
             let prefix = format!("{owner}.");
             let mut members: Vec<String> = builtin.iter().map(|m| (*m).to_owned()).collect();
             members.extend(declared.filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned)));
@@ -1602,6 +1628,11 @@ impl Checker<'_> {
             {
                 return format!("; did you mean '{owner}.{c}'?");
             }
+            if !variants.is_empty() && variants.len() <= 8 {
+                let all: Vec<String> = variants.iter().map(|v| format!("{owner}.{v}")).collect();
+                let all: Vec<&str> = all.iter().map(String::as_str).collect();
+                return format!("; {}", shiki_syntax::suggest::one_of(&all));
+            }
             // A small built-in namespace is listed in full.
             if !builtin.is_empty() && builtin.len() <= 8 && !builtin.contains(&member) {
                 let all: Vec<String> = builtin.iter().map(|m| format!("{owner}.{m}")).collect();
@@ -1612,6 +1643,13 @@ impl Checker<'_> {
         }
         if target == "std" {
             return "; import a standard module first, as in 'import std.stats as stats'".into();
+        }
+        // A type is not a value: `Pair[String].default()` needs the type
+        // arguments on the binding instead.
+        if self.globals.records.contains_key(target) || self.globals.enums.contains_key(target) {
+            return format!(
+                "; {target} is a type, not a value; write its type arguments on the binding, as in 'let x: {target}[...] = {target}.default()'"
+            );
         }
         let mut names: Vec<String> = self.locals.iter().map(|(n, ..)| n.clone()).collect();
         names.extend(declared.filter(|k| !k.contains('.')));
@@ -1681,7 +1719,23 @@ impl Checker<'_> {
 
     /// An undefined method, with the closest method the receiver has.
     fn unknown_method(&self, name: &Name, ty: &Ty) -> Diagnostic {
-        let d = invalid(name.span, &name.text, ty);
+        // An ordering method exists for ordered elements only.
+        if let Ty::Array(t) | Ty::Iterator(t) = ty
+            && matches!(
+                name.text.as_str(),
+                "sorted" | "min" | "max" | "top_k" | "bottom_k" | "binary_search"
+            )
+            && !t.ambiguous()
+            && crate::prelude::signature(&Ty::Array(Box::new(Ty::Int)), &name.text, |_| Ty::Unit)
+                .is_some()
+        {
+            return unordered(name.span, &format!("'{}'", name.text), t);
+        }
+        let d = Diagnostic::new(
+            "SHK-T001",
+            name.span,
+            format!("no method '{}' on {ty}", name.text),
+        );
         if ty.ambiguous() {
             return d;
         }
@@ -2324,13 +2378,20 @@ impl Checker<'_> {
 
     fn require(&self, effect: &str, span: Span) -> Fallible<()> {
         if self.contract || !self.effects.labels.contains(effect) {
+            let effect = display_name(effect);
+            let fix = if self.contract {
+                "; contracts cannot perform effects".to_owned()
+            } else if !self.closures.is_empty() {
+                format!("; declare it on the closure: fn(...) effects {{ {effect} }} {{ ... }}")
+            } else {
+                let name = display_name(self.function);
+                let name = name.rsplit("::").next().unwrap_or(&name).to_owned();
+                format!("; add effects {{ {effect} }} to the signature of fn {name}")
+            };
             return Err(Diagnostic::new(
                 "SHK-E001",
                 span,
-                format!(
-                    "call requires the {} effect outside contracts and pure closures",
-                    display_name(effect)
-                ),
+                format!("call requires the {effect} effect{fix}"),
             ));
         }
         Ok(())
@@ -3417,8 +3478,17 @@ impl Checker<'_> {
                 fields.map(|(name, _)| name.as_str()),
             );
             if d.code == "SHK-N001" {
+                let kind = if self.globals.records.contains_key(record) {
+                    "struct"
+                } else {
+                    "type"
+                };
                 Diagnostic {
-                    message: d.message + &hint,
+                    message: format!(
+                        "{kind} {} has no field '{}'{hint}",
+                        display_name(record),
+                        field.text
+                    ),
                     ..d
                 }
             } else {
@@ -3740,7 +3810,7 @@ impl Checker<'_> {
             && record != TUPLE
         {
             let field = self.field_type(&ty, name).map_err(|d| {
-                if d.code != "SHK-N001" || d.message.contains(';') {
+                if d.code != "SHK-N001" {
                     return d;
                 }
                 let methods = self.globals.methods.get(record).into_iter().flatten();
@@ -3749,7 +3819,7 @@ impl Checker<'_> {
                     methods.map(|(m, _)| m.as_str()),
                 );
                 Diagnostic {
-                    message: d.message + &hint,
+                    message: format!("no method '{}' on {ty}{hint}", name.text),
                     ..d
                 }
             })?;
@@ -3946,7 +4016,7 @@ impl Checker<'_> {
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
                     if !self.globals.ordered(&key, self.bounds) {
-                        return Err(invalid(name.span, &name.text, &key));
+                        return Err(unordered(name.span, &format!("'{}'", name.text), &key));
                     }
                 }
                 if let Some(key) = group_key {
@@ -4327,7 +4397,19 @@ impl Checker<'_> {
             ));
         }
         let diverges = a == Ty::Never || b == Ty::Never;
-        let ty = self.join(a, b, right.span)?;
+        // `"n=" + 1`: text joins text only.
+        let text = op == "+" && (a == Ty::String) != (b == Ty::String);
+        let ty = self.join(a, b, right.span).map_err(|d| {
+            if text && d.code == "SHK-T001" {
+                Diagnostic {
+                    message: d.message
+                        + "; convert the other operand with .to_string(), or use format(\"{}{}\", a, b)",
+                    ..d
+                }
+            } else {
+                d
+            }
+        })?;
         if ty == Ty::Never {
             return Ok(ty);
         }
@@ -4544,6 +4626,18 @@ impl Checker<'_> {
                                 "indexing is not defined for {ty}; use .nth(i), \
                                  or .collect() to materialize an Array"
                             ),
+                        ));
+                    }
+                    resolved @ (Ty::Map(..) | Ty::Set(_) | Ty::String) => {
+                        let hint = match resolved {
+                            Ty::Map(..) => "use .get(key), which returns an Option",
+                            Ty::Set(_) => "use .contains(item)",
+                            _ => "use .get(i) for a character or .substring(start, end)",
+                        };
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            base.span,
+                            format!("{resolved} does not support indexing; {hint}"),
                         ));
                     }
                     _ => {
@@ -4945,7 +5039,21 @@ impl Checker<'_> {
                     | Ty::Map(t, _)
                     | Ty::EnumMap(t, _) => t.as_ref(),
                     Ty::Never => &Ty::Never,
-                    _ => return Err(invalid(items.span, "for", &source)),
+                    _ => {
+                        let hint = match &source {
+                            Ty::String => {
+                                "; use .chars() for its characters, .lines() or .split(sep)"
+                            }
+                            Ty::Option(_) => "; use if let Some(x) = ... or match",
+                            Ty::Int => "; use a range such as 0..<n",
+                            _ => "",
+                        };
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            items.span,
+                            format!("cannot iterate over {source}{hint}"),
+                        ));
+                    }
                 };
                 let base = self.locals.len();
                 let previous = std::mem::replace(&mut self.repeat_base, base);
@@ -5033,8 +5141,19 @@ impl Checker<'_> {
                 // Join after all arms, so an arm that is a trait object
                 // also draws in the arms before it.
                 let result = self.join_all(bodies)?;
-                coverage::check(self.globals, arms, span)?;
-                if ty == Ty::Never { Ty::Never } else { result }
+                // An enum without variants has no values: `match v { }`
+                // covers them all and never finishes.
+                let uninhabited = arms.is_empty()
+                    && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
+                        if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
+                if !uninhabited {
+                    coverage::check(self.globals, arms, span)?;
+                }
+                if ty == Ty::Never || uninhabited {
+                    Ty::Never
+                } else {
+                    result
+                }
             }
             Try(_) | Return(_) if self.deferred => {
                 return Err(Diagnostic::new(

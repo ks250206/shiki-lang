@@ -419,7 +419,7 @@ impl Checker<'_> {
                 arity(method_name, 0, args.len())?;
                 let t = self.inf.resolve(t);
                 if !self.globals.head_implements(&t, "Ord", self.bounds) {
-                    return Err(invalid(method_name.span, text, &ty));
+                    return Err(super::unordered(method_name.span, &format!("'{text}'"), &t));
                 }
                 self.inf
                     .obligations
@@ -735,6 +735,23 @@ impl Checker<'_> {
                     let replacement = method(base_expr, member, span, self.elaborated_all(args));
                     self.record(here, replacement);
                     return Ok(Some(result));
+                }
+                let builtin = crate::prelude::namespace_members(owner);
+                if !is_type && !builtin.is_empty() {
+                    // A built-in namespace such as `Set` without this member.
+                    let mut hint =
+                        shiki_syntax::suggest::did_you_mean(member, builtin.iter().copied());
+                    if hint.is_empty() && builtin.len() <= 8 {
+                        let all: Vec<String> =
+                            builtin.iter().map(|m| format!("{owner}.{m}")).collect();
+                        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+                        hint = format!("; {}", shiki_syntax::suggest::one_of(&all));
+                    }
+                    return Err(Diagnostic::new(
+                        "SHK-N001",
+                        callee.span,
+                        format!("no associated function '{member}' on {owner}{hint}"),
+                    ));
                 }
                 self.static_owner(owner, callee.span)?
             }

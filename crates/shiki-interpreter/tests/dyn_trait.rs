@@ -154,7 +154,7 @@ fn objects_expose_only_trait_methods() {
         (
             "fn main() { let s: dyn Shape = Circle { r: 1.0 }; let _ = s.diameter() }",
             "SHK-T001",
-            "'diameter' is not defined for dyn Shape",
+            "no method 'diameter' on dyn Shape",
         ),
         (
             "fn main() { let s: dyn Shape = Circle { r: 1.0 }; let _ = s.r }",
