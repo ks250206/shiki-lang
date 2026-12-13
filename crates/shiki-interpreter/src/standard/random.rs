@@ -122,7 +122,7 @@ impl SplitMix64 {
                 continue;
             }
             if fdlibm::ln(v) + fdlibm::ln(invalpha) - fdlibm::ln(a / (us * us) + b)
-                <= -lambda + k * loglam - log_gamma(k + 1.0)
+                <= poisson_log_pmf(k, lambda, loglam)
             {
                 return Ok(k as i64);
             }
@@ -131,10 +131,10 @@ impl SplitMix64 {
     }
 }
 
-// ln Γ(x) for x ≥ 1 from a Stirling series shifted to x ≥ 7, using only
-// arithmetic and ln so every backend evaluates the same expression.
+// Stirling remainder R(x) = ln Γ(x) - ((x - 1/2) ln x - x + (1/2) ln(2π))
+// for x ≥ 7, using only arithmetic so every backend matches bit-for-bit.
 #[allow(clippy::excessive_precision)]
-fn log_gamma(x: f64) -> f64 {
+fn stirling_remainder(x: f64) -> f64 {
     const A: [f64; 10] = [
         8.333333333333333e-02,
         -2.777777777777778e-03,
@@ -147,18 +147,25 @@ fn log_gamma(x: f64) -> f64 {
         1.796443723688307e-01,
         -1.39243221690590e+00,
     ];
-    if x == 1.0 || x == 2.0 {
-        return 0.0;
-    }
-    let n = if x < 7.0 { (7.0 - x).floor() } else { 0.0 };
-    let mut x0 = x + n;
-    let x2 = (1.0 / x0) * (1.0 / x0);
+    let x2 = (1.0 / x) * (1.0 / x);
     let mut gl0 = A[9];
     for k in (0..9).rev() {
         gl0 *= x2;
         gl0 += A[k];
     }
-    let mut gl = gl0 / x0 + 0.5 * 1.8378770664093453 + (x0 - 0.5) * fdlibm::ln(x0) - x0;
+    gl0 / x
+}
+
+// ln Γ(x) for x ≥ 1 from a Stirling series shifted to x ≥ 7, using only
+// arithmetic and ln so every backend evaluates the same expression.
+fn log_gamma(x: f64) -> f64 {
+    if x == 1.0 || x == 2.0 {
+        return 0.0;
+    }
+    let n = if x < 7.0 { (7.0 - x).floor() } else { 0.0 };
+    let mut x0 = x + n;
+    let mut gl =
+        stirling_remainder(x0) + 0.5 * 1.8378770664093453 + (x0 - 0.5) * fdlibm::ln(x0) - x0;
     let mut i = 0.0;
     while i < n {
         gl -= fdlibm::ln(x0 - 1.0);
@@ -166,6 +173,35 @@ fn log_gamma(x: f64) -> f64 {
         i += 1.0;
     }
     gl
+}
+
+// Numerically stable log PMF: -lambda + k ln(lambda) - ln(k!).
+// For k >= 10, express via Loader's deviance so large lambda up to 2^52 does
+// not suffer catastrophic cancellation between lambda, k ln(lambda) and ln(k!).
+fn poisson_log_pmf(k: f64, lambda: f64, loglam: f64) -> f64 {
+    if k < 10.0 {
+        return -lambda + k * loglam - log_gamma(k + 1.0);
+    }
+    let d = k - lambda;
+    let sum = k + lambda;
+    let deviance = if d.abs() < 0.1 * sum {
+        let v = d / sum;
+        let v2 = v * v;
+        let mut ej = 2.0 * k * v;
+        let mut s = d * v;
+        for j in 1..20 {
+            ej *= v2;
+            let next = s + ej / (2 * j + 1) as f64;
+            if next == s {
+                break;
+            }
+            s = next;
+        }
+        s
+    } else {
+        k * fdlibm::ln(k / lambda) - d
+    };
+    -deviance - 0.5 * (1.8378770664093453 + fdlibm::ln(k)) - stirling_remainder(k)
 }
 
 fn count(v: &V) -> Data<usize> {

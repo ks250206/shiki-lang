@@ -64,7 +64,7 @@ class SplitMix64 {
       if (us >= 0.07 && v <= vr) return BigInt(k);
       if (us < 0.013 && v > us) continue;
       if (fdlibmLn(v) + fdlibmLn(invalpha) - fdlibmLn(a / (us * us) + b)
-          <= -lambda + k * loglam - randomLogGamma(k + 1)) return BigInt(k);
+          <= randomPoissonLogPmf(k, lambda, loglam)) return BigInt(k);
     }
     randomFail("random rejection limit exceeded");
   }
@@ -96,16 +96,41 @@ const randomGammaSeries = [8.333333333333333e-02, -2.777777777777778e-03,
   7.936507936507937e-04, -5.952380952380952e-04, 8.417508417508418e-04,
   -1.917526917526918e-03, 6.410256410256410e-03, -2.955065359477124e-02,
   1.796443723688307e-01, -1.39243221690590e+00];
+function randomStirlingRemainder(x) {
+  const x2 = (1 / x) * (1 / x);
+  let gl0 = randomGammaSeries[9];
+  for (let k = 8; k >= 0; k--) { gl0 *= x2; gl0 += randomGammaSeries[k]; }
+  return gl0 / x;
+}
 function randomLogGamma(x) {
   if (x === 1 || x === 2) return 0;
   const n = x < 7 ? Math.floor(7 - x) : 0;
   let x0 = x + n;
-  const x2 = (1 / x0) * (1 / x0);
-  let gl0 = randomGammaSeries[9];
-  for (let k = 8; k >= 0; k--) { gl0 *= x2; gl0 += randomGammaSeries[k]; }
-  let gl = gl0 / x0 + 0.5 * 1.8378770664093453 + (x0 - 0.5) * fdlibmLn(x0) - x0;
+  let gl = randomStirlingRemainder(x0) + 0.5 * 1.8378770664093453 + (x0 - 0.5) * fdlibmLn(x0) - x0;
   for (let i = 0; i < n; i++) { gl -= fdlibmLn(x0 - 1); x0 -= 1; }
   return gl;
+}
+function randomPoissonLogPmf(k, lambda, loglam) {
+  if (k < 10) return -lambda + k * loglam - randomLogGamma(k + 1);
+  const d = k - lambda;
+  const sum = k + lambda;
+  let deviance;
+  if (Math.abs(d) < 0.1 * sum) {
+    const v = d / sum;
+    const v2 = v * v;
+    let ej = 2 * k * v;
+    let s = d * v;
+    for (let j = 1; j < 20; j++) {
+      ej *= v2;
+      const next = s + ej / (2 * j + 1);
+      if (next === s) break;
+      s = next;
+    }
+    deviance = s;
+  } else {
+    deviance = k * fdlibmLn(k / lambda) - d;
+  }
+  return -deviance - 0.5 * (1.8378770664093453 + fdlibmLn(k)) - randomStirlingRemainder(k);
 }
 function randomCount(n) {
   if (n < 0n || n > BigInt(randomCountLimit)) randomFail("expected a count in 0..=16777216");

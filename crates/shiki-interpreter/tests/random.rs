@@ -159,21 +159,29 @@ fn distributions_have_the_expected_moments() {
         r#"
   let n = 200000
   let nf = n.to_f64()
-  for lam in [0.5, 4.5, 9.99, 10.0, 37.5, 1000.0, 1.0e6] {
+  for lam in [0.5, 4.5, 9.99, 10.0, 37.5, 1000.0, 1.0e6, 4503599627370496.0] {
     let ks = random.poisson(3, n, lam).unwrap()
     let mut s = 0.0
     let mut q = 0.0
+    let mut tail3 = 0
+    let bound3 = 3.0 * lam.sqrt()
     for k in ks {
       assert k >= 0
       let x = k.to_f64() - lam
       s = s + x
       q = q + x * x
+      if x.abs() > bound3 { tail3 = tail3 + 1 }
     }
     let mean = s / nf
     let variance = q / nf - mean * mean
     // Five standard errors of the mean and a 3% relative variance band.
     assert mean.abs() < 5.0 * (lam / nf).sqrt()
     assert (variance / lam - 1.0).abs() < 0.03
+    if lam >= 1000.0 {
+      // Three-sigma tail frequency of a large-mean Poisson is ~0.0027.
+      let freq = tail3.to_f64() / nf
+      assert (freq - 0.0027).abs() < 0.0008
+    }
   }
   for rate in [0.25, 1.0, 8.0] {
     let xs = random.exponential(4, n, rate).unwrap()
