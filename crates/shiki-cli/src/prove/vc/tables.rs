@@ -608,6 +608,16 @@ mod tests {
             "fn f(n: Int) -> Array[Int]\nrequires n >= 0 && n <= 3\nensures result.len() > 0 && result[0] + 0 == result[0]\n{ let mut a = [1]\nfor i in 0..<n\n  invariant a.len() > 0\n{ a = a.push(i) }\na }",
         );
         assert!(assumed_bounds(&q) > 0, "{}", q.smt);
+        // Erased lemma arguments never run, so reads and helpers inside them
+        // must not assume runtime machine bounds on ghost/mathematical values.
+        for source in [
+            "ghost fn gm() -> Map[Int, Int] { Map.new().insert(0, Int.MAX + 1) }\nlemma fn ignore(x: Option[Int]) {}\nfn f() -> Int\nensures false\n{ ignore(gm().get(0))\n0 }",
+            "ghost fn gm() -> Map[Int, Int] { Map.new().insert(0, Int.MAX + 1) }\nfn read(m: Map[Int, Int]) -> Option[Int] { m.get(0) }\nlemma fn ignore(x: Option[Int]) {}\nfn f() -> Int\nensures false\n{ ignore(read(gm()))\n0 }",
+        ] {
+            let q = query(source);
+            assert_eq!(real_value_facts(&q), 0, "{source}\n{}", q.smt);
+            assert!(!q.smt.contains("(assert (valid"), "{source}\n{}", q.smt);
+        }
     }
 
     #[test]

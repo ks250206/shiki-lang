@@ -554,172 +554,41 @@ fn general_goals_are_never_labelled_beyond_the_evidence() {
     );
 }
 
-/// A directory holding only a link to `tool` from the caller's `PATH`.
-fn only(tool: &str, dir: &Path) -> std::path::PathBuf {
-    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|p| p.join(tool))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| panic!("{tool} not on PATH"));
-    let bin = dir.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
-    bin
-}
-
 #[test]
-#[ignore = "requires Z3"]
-fn proof_trees_are_rechecked_on_replay_without_z3() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("square.shiki");
-    let cert = dir.path().join("terms.json");
-    fs::write(&src, SQUARE).unwrap();
-    let bin = only("z3", dir.path());
-    let emit = Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .env("PATH", &bin)
-        .env_remove("SHIKI_LEAN")
-        .args([
-            "prove",
-            src.to_str().unwrap(),
-            "--profile",
-            "strict",
-            "--proof-terms",
-        ])
-        .args(["--trust", "checked", "--emit-certificate"])
-        .output()
-        .unwrap();
-    let mut p = ok(emit);
-    assert_eq!(p["queries"][0]["trust"], "proof-tree-checked");
-    let tree = p["queries"][0]["proofTree"].as_str().unwrap().to_owned();
-    assert!(tree.contains("asserted"));
-    fs::write(&cert, p.to_string()).unwrap();
-    let replay = [
-        "--trust",
-        "checked",
-        "--certificate",
-        cert.to_str().unwrap(),
-    ];
-    let report = ok(run(&src, &[&replay[..], &["--format", "json"]].concat()));
-    assert_eq!(report["status"], "proof_tree_checked");
-    assert_eq!(report["trust"], "proof-tree-checked");
-    assert_eq!(report["certificateReplayed"], true);
-    // A tree whose conclusion is not justified by its premises is rejected.
-    for forged in [
-        tree.replacen("asserted", "hypothesis", 1),
-        tree.replacen("(<= ", "(>= ", 1),
-        "((proof (asserted false)))".to_owned(),
-    ] {
-        p["queries"][0]["proofTree"] = json!(forged);
-        fs::write(&cert, p.to_string()).unwrap();
-        let out = run(&src, &[&replay[..], &["--format", "json"]].concat());
-        assert!(!out.status.success(), "{forged}");
-    }
-    // Evidence of another level, or a changed precondition record.
-    p["queries"][0]["proofTree"] = json!(tree);
-    for (field, value) in [
-        ("lean", json!("sha256:00")),
-        ("solvers", json!(["Z3 version 4.8.12"])),
-        ("preconditionTrust", json!("solver-trusted")),
-        ("witness", json!([-1])),
-    ] {
-        let mut forged = p.clone();
-        forged["queries"][0][field] = value;
-        fs::write(&cert, forged.to_string()).unwrap();
-        let out = run(&src, &[&replay[..], &["--format", "json"]].concat());
-        assert!(!out.status.success(), "{field}");
-    }
-    // A proof tree replays without Z3 even where Lean is installed: Lean
-    // is not consulted for a level the certificate does not claim.
-    #[cfg(unix)]
-    {
-        fs::write(&cert, p.to_string()).unwrap();
-        let lean = fake_lean(dir.path(), "echo 'SHIKI_LEAN_EOF'; exit 0");
-        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
-            .env("PATH", dir.path().join("none"))
-            .env("SHIKI_LEAN", &lean)
-            .args([
-                "prove",
-                src.to_str().unwrap(),
-                "--profile",
-                "strict",
-                "--proof-terms",
-            ])
-            .args(replay)
-            .args(["--format", "json"])
-            .output()
-            .unwrap();
-        let report = ok(out);
-        assert_eq!(report["status"], "proof_tree_checked");
-    }
-}
-
-#[test]
-#[ignore = "requires Z3"]
-fn solver_trusted_preconditions_round_trip() {
-    // The goal has a proof tree, but only a solver shows the nonlinear
-    // precondition satisfiable: the query is solver-trusted, recorded with
-    // solver evidence as its replay re-establishes it.
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("f.shiki");
-    let cert = dir.path().join("terms.json");
-    fs::write(
-        &src,
-        "fn f(x:Int)->Int\nrequires x>=0\nrequires x<=1000\nrequires x*x>=4\nensures result>=x\n{x+1}",
-    )
-    .unwrap();
-    let bin = only("z3", dir.path());
-    let prove = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_shiki"))
-            .env("PATH", &bin)
-            .env_remove("SHIKI_LEAN")
-            .args(["prove", src.to_str().unwrap(), "--profile", "strict"])
-            .args(["--proof-terms", "--trust", "solver"])
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let p = ok(prove(&["--emit-certificate"]));
-    let q = &p["queries"][0];
-    assert_eq!(q["trust"], "solver-trusted");
-    assert_eq!(q["preconditionTrust"], "solver-trusted");
-    assert!(q["solvers"][0].as_str().unwrap().starts_with("Z3"), "{q}");
-    assert!(
-        q.get("proofTree").is_none() && q.get("lean").is_none(),
-        "{q}"
-    );
-    fs::write(&cert, p.to_string()).unwrap();
-    let cert = cert.to_str().unwrap();
-    let report = ok(prove(&["--certificate", cert, "--format", "json"]));
-    assert_eq!(report["status"], "verified");
-    assert_eq!(report["solver"], "z3");
-}
-
-#[test]
-#[ignore = "requires Lean 4 and Z3"]
+#[ignore = "requires Lean 4 (CI)"]
 fn lean_export_of_general_queries_typechecks() {
     let formal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal");
     let dir = tempfile::tempdir().unwrap();
-    let sources = [
-        ("linear", BRANCH),
-        ("nonlinear", SQUARE),
-        (
-            "quantified",
-            "fn first(a: Array[Int]) -> Int\nrequires a.len() > 0\nrequires a.len() < 1000\n\
-             requires forall i: Int :: 0 <= i && i < a.len() ==> a[i] >= 0\nensures result >= 0\n{a[0]}",
-        ),
-        (
-            "array",
-            "fn put(a: Array[Int]) -> Array[Int]\nrequires a.len() > 2\nrequires a.len() < 1000\n\
-             ensures result.len() == a.len()\nensures result[1] == 7\n\
-             {let mut b = a\nb[1] = 7\nb}",
-        ),
+    let has_z3 = std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join("z3").is_file()));
+    let mut sources = vec![
+        ("linear", BRANCH, "checked"),
+        ("nonlinear", SQUARE, "checked"),
         (
             "enum",
             "enum Shape {\n  Dot,\n  Box(Int),\n}\nfn area(s: Shape) -> Int\nensures result >= 0\n\
              {match s {\n Box(n) if n > 0 => n,\n _ => 0,\n}}",
+            "checked",
         ),
     ];
-    for (name, source) in sources {
+    // Quantified and array goals fall back to Z3 when Lean tactics leave an
+    // obligation open; run them whenever Z3 is available alongside Lean.
+    if has_z3 {
+        sources.push((
+            "quantified",
+            "fn first(a: Array[Int]) -> Int\nrequires a.len() > 0\nrequires a.len() < 1000\n\
+             requires forall i: Int :: 0 <= i && i < a.len() ==> a[i] >= 0\nensures result >= 0\n{a[0]}",
+            "solver",
+        ));
+        sources.push((
+            "array",
+            "fn put(a: Array[Int]) -> Array[Int]\nrequires a.len() > 2\nrequires a.len() < 1000\n\
+             ensures result.len() == a.len()\nensures result[1] == 7\n\
+             {let mut b = a\nb[1] = 7\nb}",
+            "solver",
+        ));
+    }
+    for (name, source, trust) in sources {
         let src = dir.path().join(format!("{name}.shiki"));
         fs::write(&src, source).unwrap();
         // Lean runs where the export will be checked, so the toolchain of
@@ -727,7 +596,7 @@ fn lean_export_of_general_queries_typechecks() {
         let export = Command::new(env!("CARGO_BIN_EXE_shiki"))
             .current_dir(&formal)
             .args(["prove", src.to_str().unwrap(), "--proof-terms"])
-            .args(["--trust", "solver", "--emit-lean"])
+            .args(["--trust", trust, "--emit-lean"])
             .output()
             .unwrap();
         assert!(export.status.success(), "{name}: {export:?}");

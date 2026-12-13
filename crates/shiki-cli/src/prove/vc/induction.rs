@@ -98,21 +98,35 @@ impl<'a> Vc<'a> {
         if callee.name.text != root {
             self.query.dependencies.insert(callee.name.text.clone());
         }
-        // Arguments are evaluated in the caller, in order.
-        let mut next = Env::new();
-        let mut arrays = Arrays::new();
-        for ((param, _), arg) in callee.params.iter().zip(args) {
-            if matches!(self.checked.type_at(param.span), Some(Ty::Array(_))) {
-                arrays.insert(param.text.clone(), (self.array(arg)?, false));
-            } else {
-                let term = self.expr(arg)?;
-                next.insert(param.text.clone(), (term, self.sort(param.span)?, false));
+        // Lemma calls and their arguments are erased at run time, so translating
+        // them must not introduce runtime-only facts (such as map/ADT/string
+        // machine bounds) or mutate caller locals (ADR 0089, ADR 0092).
+        let was_spec = std::mem::replace(&mut self.in_spec, true);
+        let was_unexecuted = std::mem::replace(&mut self.unexecuted, true);
+        let arg_result = (|| -> Result<(Env, Arrays)> {
+            let mut next = Env::new();
+            let mut arrays = Arrays::new();
+            for ((param, _), arg) in callee.params.iter().zip(args) {
+                if matches!(self.checked.type_at(param.span), Some(Ty::Array(_))) {
+                    arrays.insert(param.text.clone(), (self.array(arg)?, false));
+                } else {
+                    let term = self.expr(arg)?;
+                    next.insert(param.text.clone(), (term, self.sort(param.span)?, false));
+                }
             }
-        }
+            Ok((next, arrays))
+        })();
+        let (next, arrays) = match arg_result {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.in_spec = was_spec;
+                self.unexecuted = was_unexecuted;
+                return Err(e);
+            }
+        };
         self.steps = true;
         let outer = std::mem::replace(&mut self.env, next);
         let outer_arrays = std::mem::replace(&mut self.arrays, arrays);
-        let was_spec = std::mem::replace(&mut self.in_spec, true);
         let caller = std::mem::replace(&mut self.f, callee);
         let checked = (|| -> Result<()> {
             for pre in &callee.requires {
@@ -151,6 +165,7 @@ impl<'a> Vc<'a> {
         self.env = outer;
         self.arrays = outer_arrays;
         self.in_spec = was_spec;
+        self.unexecuted = was_unexecuted;
         self.f = caller;
         checked?;
         Ok("true".into())
