@@ -452,6 +452,10 @@ fn from_toml_value(shape: &Shape, value: toml::Value, remaining: &mut usize) -> 
                                 return Err("TOML: non-finite number".into());
                             }
                             T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                            T::Table(_) => {
+                                count(remaining)?;
+                                return Err("expected TOML table".into());
+                            }
                             T::Integer(n) => {
                                 count(remaining)?;
                                 words.push(n as u64);
@@ -472,6 +476,10 @@ fn from_toml_value(shape: &Shape, value: toml::Value, remaining: &mut usize) -> 
                                 return Err("TOML: non-finite number".into());
                             }
                             T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                            T::Table(_) => {
+                                count(remaining)?;
+                                return Err("expected TOML table".into());
+                            }
                             T::Float(n) => {
                                 count(remaining)?;
                                 words.push(n.to_bits());
@@ -496,6 +504,10 @@ fn from_toml_value(shape: &Shape, value: toml::Value, remaining: &mut usize) -> 
                                 return Err("TOML: non-finite number".into());
                             }
                             T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                            T::Table(_) => {
+                                count(remaining)?;
+                                return Err("expected TOML table".into());
+                            }
                             T::Boolean(b) => {
                                 count(remaining)?;
                                 words.push(b as u64);

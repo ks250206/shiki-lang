@@ -815,6 +815,7 @@ fn batch2_perf_tuning_edge_cases() {
 import std.gp
 import std.learn
 import std.linalg
+import std.numeric
 import std.stats
 import std.signal
 import std.dsp
@@ -964,7 +965,37 @@ fn main() {
   assert s.substring(6, 6) == None
   assert "Hello123!".to_lower() == "hello123!" && "Hello123!".to_upper() == "HELLO123!"
   assert "unchanged".replace("zzz", "yyy") == "unchanged"
+
+  // 10. Opus review regression: quad_error with severe cancellation (1e9 scale).
+  let (qval, qerr) = numeric.quad_error(
+    fn(x: F64) { 1.0e9 * (1.0 / (1.0e-4 + (x - 0.31) * (x - 0.31)) - 1.0 / (1.0e-4 + (x - 0.69) * (x - 0.69))) },
+    0.0,
+    1.0,
+    1.0e-6,
+  ).unwrap()
+  assert qval.abs() < 1.0e-3 && qerr <= 1.0e-6
+
+  // 11. Opus review regression: StatusCustom out-of-range rejected by fallible builders.
+  assert http.StatusCustom(5).text("x").is_err()
+  assert http.StatusCustom(1000).json("{}").is_err()
+  assert http.StatusCustom(99).html("<p/>").is_err()
+  assert http.StatusCustom(299).text("ok").is_ok()
+
+  // 12. Opus review regression: TOML table inside Array[Int] keeps exact error message.
+  let bad_toml: Result[PackedCfg, String] = Toml.decode("name = \"a\"\nints = [{ a = 1 }]\nfloats = []\nbools = []\n")
+  match bad_toml {
+    Err(msg) => { assert msg.contains("expected TOML table") },
+    Ok(_) => { assert false },
+  }
 }
 "##,
     );
+    // 13. Opus review regression: SHK-T003 reports the smallest ambiguous span (matches BTreeMap order).
+    let ambig = load("fn main() {\n  let x = None\n}\n", |_, _| {
+        Err(ErrorKind::NotFound.into())
+    })
+    .unwrap();
+    let diag = check(&ambig).err().expect("ambiguous None must fail");
+    assert_eq!(diag.code, "SHK-T003");
+    assert_eq!(diag.span.start, 18, "should point at `x`, not `None`");
 }

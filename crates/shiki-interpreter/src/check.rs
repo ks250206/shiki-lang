@@ -481,6 +481,12 @@ fn infer_program<'a>(
             checker.inf.check_moves(&globals)?;
             let mut erased =
                 checker.erased || sig.params.iter().chain([&sig.result]).any(Ty::mentions_dyn);
+            let mut first_err: Option<(Span, Diagnostic)> = None;
+            let mut record_err = |span: Span, err: Diagnostic| {
+                if first_err.as_ref().is_none_or(|(best, _)| span < *best) {
+                    first_err = Some((span, err));
+                }
+            };
             for (span, ty) in checker.types {
                 let is_simple_scalar = matches!(
                     ty,
@@ -505,16 +511,32 @@ fn infer_program<'a>(
                 };
                 erased |= ty.mentions_dyn();
                 if ty.ambiguous() {
-                    return Err(Diagnostic::new(
-                        "SHK-T003",
+                    record_err(
                         span,
-                        format!("cannot infer {ty}; add a type annotation"),
-                    ));
+                        Diagnostic::new(
+                            "SHK-T003",
+                            span,
+                            format!("cannot infer {ty}; add a type annotation"),
+                        ),
+                    );
+                    continue;
                 }
-                ty.check_shapes(span)?;
-                globals.shared_types(&ty, span, &f.bounds)?;
-                globals.storage(&ty, span)?;
+                if let Err(d) = ty.check_shapes(span) {
+                    record_err(span, d);
+                    continue;
+                }
+                if let Err(d) = globals.shared_types(&ty, span, &f.bounds) {
+                    record_err(span, d);
+                    continue;
+                }
+                if let Err(d) = globals.storage(&ty, span) {
+                    record_err(span, d);
+                    continue;
+                }
                 types.insert(span, ty);
+            }
+            if let Some((_, err)) = first_err {
+                return Err(err);
             }
             if erased {
                 trait_objects.insert(f.name.span);

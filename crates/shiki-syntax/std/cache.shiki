@@ -11,6 +11,9 @@ pub struct CacheEntry[V] {
   pub expires_at_ms: Int,
 }
 
+// Internal sequence counters track recency in O(log n); structural `==`
+// compares private metadata as well as entries, so compare `keys`/`peek` for
+// logical equivalence.
 pub struct TtlCache[V] {
   items: Map[String, (Int, Int, V)],
   order: Map[Int, String],

@@ -146,6 +146,9 @@ impl BitSet {
 }
 
 // --- Bounded LRU Cache (string keys, most-recently-used at tail) ---
+// Internal sequence counters track recency in O(log n); structural `==`
+// compares private metadata as well as entries, so compare `keys`/`peek` for
+// logical equivalence.
 
 pub struct LruCache[V] {
   cap: Int,

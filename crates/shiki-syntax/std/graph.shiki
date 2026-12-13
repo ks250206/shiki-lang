@@ -206,6 +206,9 @@ pub fn shortest_path(g: Graph, start: Int, goal: Int) -> Result[Option[Array[Int
   Ok(Some(rev.reverse()))
 }
 
+// Single-source shortest paths for non-negative finite weights. When multiple
+// shortest paths tie in total distance, ties break deterministically by lowest
+// node index.
 pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
   let n = g.nodes
   if start < 0 || start >= n { return Err("graph node index out of bounds") }

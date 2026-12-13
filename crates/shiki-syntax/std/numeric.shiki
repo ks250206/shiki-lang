@@ -165,10 +165,13 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
   let mut heap_err = [e0]
   let mut heap_idx = [0]
   let mut approx_total = v0
-  let mut approx_abs = v0.abs()
   let mut approx_error = e0
+  let mut val_cond = v0.abs()
+  let mut err_cond = e0
   loop {
-    let need_exact = !approx_total.is_finite() || !approx_abs.is_finite() || !approx_error.is_finite() || approx_error <= 2.0 * tol.max(tol * approx_total.abs()) || values.len() >= quad_limit()
+    let err_slack = err_cond * 1e-13
+    let val_slack = val_cond * 1e-13
+    let need_exact = !approx_total.is_finite() || !approx_error.is_finite() || !err_cond.is_finite() || !val_cond.is_finite() || approx_error - err_slack <= tol.max(tol * (approx_total.abs() + val_slack)) || values.len() >= quad_limit()
     if need_exact {
       let mut total = 0.0
       let mut abs_sum = 0.0
@@ -186,8 +189,9 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
         return Err("quad did not converge in 2000 subintervals; error estimate " + error.to_string())
       }
       approx_total = total
-      approx_abs = abs_sum
       approx_error = error
+      val_cond = abs_sum
+      err_cond = error
     }
     let worst = heap_idx[0]
     let l = lows[worst]
@@ -209,8 +213,9 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
     values = values.push(rv)
     errors = errors.push(re)
     approx_total = approx_total - old_v + lv + rv
-    approx_abs = approx_abs - old_v.abs() + lv.abs() + rv.abs()
     approx_error = approx_error - old_e + le + re
+    val_cond = val_cond + old_v.abs() + lv.abs() + rv.abs()
+    err_cond = err_cond + old_e + le + re
     // Replace root with (le, worst) and sift down in O(log M) without closures.
     let mut pos = 0
     let mut hsize = heap_err.len()

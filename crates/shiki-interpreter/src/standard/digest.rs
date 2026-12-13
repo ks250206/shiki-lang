@@ -1579,15 +1579,20 @@ fn block_size(alg: Alg) -> Data<usize> {
 }
 
 fn hmac(alg: Alg, key: &[u8], msg: &[u8]) -> Data<Vec<u8>> {
+    const MAX_HMAC_BLOCK: usize = 136;
     let block = block_size(alg)?;
-    let mut k = [0u8; 136];
+    assert!(
+        block <= MAX_HMAC_BLOCK,
+        "HMAC block size {block} exceeds stack buffer {MAX_HMAC_BLOCK}"
+    );
+    let mut k = [0u8; MAX_HMAC_BLOCK];
     if key.len() > block {
         let hashed = digest(alg, 0, key);
         k[..hashed.len()].copy_from_slice(&hashed);
     } else {
         k[..key.len()].copy_from_slice(key);
     }
-    let mut pad = [0u8; 136];
+    let mut pad = [0u8; MAX_HMAC_BLOCK];
     for i in 0..block {
         pad[i] = k[i] ^ 0x36;
     }

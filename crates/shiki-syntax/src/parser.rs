@@ -3002,3 +3002,20 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RESERVED;
+
+    #[test]
+    fn reserved_keywords_are_strictly_sorted_for_binary_search() {
+        for pair in RESERVED.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "RESERVED must stay strictly sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}
