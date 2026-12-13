@@ -1430,3 +1430,34 @@ fn main() { let _: Result[Bad, String] = Json.decode("{}") }
     .unwrap_err();
     assert_eq!(err.code, "SHK-T011");
 }
+
+#[test]
+fn db_query_rejects_serde_skip_and_flatten_rows() {
+    let skip_src = r#"
+struct Row {
+  @serde(skip)
+  id: Int,
+  name: String,
+}
+async fn f() -> Result[Array[Row], String] effects { Async, Database } {
+  await Db.query("a", "b", ())
+}
+fn main() {}
+"#;
+    let err = run(skip_src).unwrap_err();
+    assert_eq!(err.code, "SHK-T011", "{err:?}");
+
+    let flat_src = r#"
+struct Inner { x: Int }
+struct Row {
+  @serde(flatten)
+  inner: Inner,
+}
+async fn f() -> Result[Array[Row], String] effects { Async, Database } {
+  await Db.query("a", "b", ())
+}
+fn main() {}
+"#;
+    let err = run(flat_src).unwrap_err();
+    assert_eq!(err.code, "SHK-T011", "{err:?}");
+}

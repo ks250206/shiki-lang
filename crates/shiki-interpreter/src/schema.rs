@@ -341,10 +341,12 @@ impl Shape {
         let Self::Array(row) = self else {
             return false;
         };
-        let Self::Record(_, fields, _) = row.as_ref() else {
+        let Self::Record(_, fields, wire) = row.as_ref() else {
             return false;
         };
-        !fields.is_empty()
+        wire.skip.is_empty()
+            && wire.flatten.is_empty()
+            && !fields.is_empty()
             && fields.values().all(|ty| {
                 let t = if let Self::Maybe(t) = ty {
                     t.as_ref()
