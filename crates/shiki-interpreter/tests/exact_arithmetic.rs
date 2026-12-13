@@ -418,3 +418,44 @@ async fn main() effects { Async, Console } {
 "#;
     assert_eq!(run(source).unwrap(), "284\ntrue\n");
 }
+
+#[test]
+fn review_fixes_negate_cap_and_quad_sum_overflow() {
+    // Negating a 4096-digit positive BigInt would be 4097 bytes and must trap SHK-R001.
+    let err = run(r#"
+import std.exact as e
+fn main() {
+  let big = e.bigint("9".repeat(4096)).unwrap()
+  let _ = -big
+}
+"#)
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-R001");
+
+    // Negating a 4095-digit BigInt stays within 4096 bytes and succeeds.
+    assert_eq!(
+        run(r#"
+import std.exact as e
+fn main() effects { Console } {
+  let big = e.bigint("9".repeat(4095)).unwrap()
+  let neg = -big
+  println(neg.format().len())
+}
+"#)
+        .unwrap(),
+        "4096\n"
+    );
+
+    // quad_error must reject non-finite total sums instead of returning Ok((inf, err)).
+    assert_eq!(
+        run(r#"
+import std.numeric as num
+fn main() effects { Console } {
+  let r = num.quad_error(fn(x: F64) { if x < 0.5 { 1.0e308 } else { 1.0e308 } }, 0.0, 2.0, 1.0e-6)
+  println(r.is_err())
+}
+"#)
+        .unwrap(),
+        "true\n"
+    );
+}

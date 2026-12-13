@@ -171,6 +171,9 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
       error += errors[i]
       if errors[i] > errors[worst] { worst = i }
     }
+    if !total.is_finite() || !error.is_finite() {
+      return Err("quad integral overflows")
+    }
     if error <= tol.max(tol * total.abs()) { return Ok((total, error)) }
     if values.len() >= quad_limit() {
       return Err("quad did not converge in 2000 subintervals; error estimate " + error.to_string())

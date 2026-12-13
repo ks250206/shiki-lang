@@ -545,6 +545,13 @@ impl Value {
             ("-", Self::Record(name, fields, depth)) if exact_kind(&name).is_some() => {
                 let mut fields = (*fields).clone();
                 let text = negate_exact(exact_text(&fields));
+                if text.len() > 4096 {
+                    return Err(Diagnostic::new(
+                        "SHK-R001",
+                        span,
+                        "exact number exceeds 4096 bytes",
+                    ));
+                }
                 fields.insert("canonical".into(), Self::Lit(String(text)));
                 return Ok(Self::Record(name, fields.into(), depth));
             }
