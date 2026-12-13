@@ -30,7 +30,7 @@ function soaFromRows(rows, span) {
   for (const key of Object.keys(rows[0].fields)) fields[key] = array(rows.map(r => r.fields[key]), span);
   return soaValue(rows[0].name, rows.length, fields, span);
 }
-function soaColumn(v, key) { return v.fields[key] ?? array([]); }
+function soaColumn(v, key) { return Object.hasOwn(v.fields, key) ? v.fields[key] : array([]); }
 function soaRow(v, i, span) {
   const fields = {};
   for (const key of Object.keys(v.fields)) fields[key] = v.fields[key][i];
@@ -45,7 +45,7 @@ function soaBounds(v, index, span) {
 function soaPush(v, row, span) {
   const fields = {};
   const keys = v.len || v.row ? Object.keys(v.fields) : Object.keys(row.fields);
-  for (const key of keys) fields[key] = array([...(v.fields[key] ?? []), row.fields[key]], span);
+  for (const key of keys) fields[key] = array([...(Object.hasOwn(v.fields, key) ? v.fields[key] : []), row.fields[key]], span);
   return soaValue(v.len || v.row ? v.row : row.name, v.len + 1, fields, span);
 }
 function soaPop(v, span) {
@@ -67,7 +67,7 @@ function soaSetColumn(v, key, column, span) {
   if (column.length !== v.len)
     fail(span, "SHK-R007", "column '" + key + "' has length " + column.length + ", but the struct of arrays has " + v.len + " rows");
   // An empty Soa that has not seen a row has no columns to replace.
-  if (!(key in v.fields)) return v;
+  if (!Object.hasOwn(v.fields, key)) return v;
   return soaValue(v.row, v.len, { ...v.fields, [key]: column }, span);
 }
 // A path is a list of field names and [index, site] pairs (assignPlace).

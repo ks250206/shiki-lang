@@ -290,3 +290,23 @@ fn main() -> Result[Unit, String] effects { Console } {
         "[1.5, 3.5, 5.5]\nsensor,t,value,ok\r\na,0.0,1.5,true\r\nb,0.5,2.5,false\r\na,1.0,3.5,true\r\ntrue\n"
     );
 }
+
+#[test]
+fn in_place_column_writes_and_large_capacity_and_object_keys() {
+    // Uniquely owned `xs[i].x = ...` and `xs.x[i] = ...` outside the numeric
+    // fast path update the column buffer in place while preserving COW when
+    // aliased.
+    let src = r#"
+struct Row { name: String, x: Int }
+fn main() effects { Console } {
+  let mut xs: Soa[Row] = Soa.with_capacity(5000000000)
+  for i in 0..<2000 { xs = xs.push(Row { name: "a", x: i }) }
+  for i in 0..<2000 { xs[i].x = i + 1 }
+  let snap = xs
+  xs[0].x = 999
+  xs.x[1] = 888
+  println((xs[0].x, xs[1].x, xs[1999].x, snap[0].x, snap[1].x))
+}
+"#;
+    assert_eq!(run(src).unwrap(), "(999, 888, 2000, 1, 2)\n");
+}

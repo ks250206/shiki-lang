@@ -708,10 +708,33 @@ fn soa_traps_agree_on_every_target() {
     let file = dir.path().join("soa.shiki");
     let file = file.to_str().unwrap();
     let full = SOA_TRAPS
-        .replace("x: F64, id: Int", "x: F64, id: Int, name: String")
-        .replace("id: 1 }", "id: 1, name: \"a\" }")
-        .replace("id: 2 }", "id: 2, name: \"b\" }");
-    let mut cases = vec![(SOA_TRAPS.to_owned(), true), (full.clone(), true)];
+        .replace("x: F64, id: Int", "x: F64, id: Int, tag: Option[Int]")
+        .replace("id: 1 }", "id: 1, tag: Some(1) }")
+        .replace("id: 2 }", "id: 2, tag: None }");
+    let mut cases = vec![
+        (SOA_TRAPS.to_owned(), true),
+        (full.clone(), true),
+        (
+            r#"struct P { x: Int }
+fn main() effects { Console } {
+  let xs: Soa[P] = Soa.with_capacity(5000000000)
+  println(xs.len())
+}"#
+            .to_owned(),
+            true,
+        ),
+        (
+            r#"struct S { toString: Int }
+fn main() effects { Console } {
+  let empty: Soa[S] = Soa.new()
+  println(empty.toString.len())
+  let one = empty.push(S { toString: 42 })
+  println(one.toString)
+}"#
+            .to_owned(),
+            true,
+        ),
+    ];
     for (from, to) in [
         ("xs.id[0] += 1", "println(xs[2].id)"),
         ("xs.id[0] += 1", "xs[-1] = xs[0]"),

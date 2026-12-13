@@ -51,15 +51,15 @@ impl Soa {
         match op {
             "Soa.with_capacity" => {
                 let n = args[0].integer();
-                let Ok(n) = usize::try_from(n) else {
+                if n < 0 {
                     return Err(Diagnostic::new(
                         "SHK-R007",
                         span,
                         format!("invalid capacity {n}"),
                     ));
-                };
+                }
                 Self {
-                    capacity: n.min(MAX_CAPACITY_HINT),
+                    capacity: (n as u64).min(MAX_CAPACITY_HINT as u64) as usize,
                     ..Self::default()
                 }
                 .value(span)
@@ -262,24 +262,22 @@ impl Soa {
     pub fn write_place(&mut self, path: &[Step<'_>], item: Value, span: Span) -> Fallible<()> {
         match path {
             [Step::Field(field)] => self.set_column(field, item, span),
-            // `xs.f[i] = v` and deeper: an element write never changes the
-            // length of the column.
-            [Step::Field(field), rest @ ..] => {
-                let mut column = self.column(field);
-                column.write_place(rest, item, span)?;
-                self.columns.insert((*field).to_owned(), column);
-                Ok(())
-            }
+            // `xs.f[i] = v` and deeper: mutate the existing column slot in
+            // place when uniquely owned, so element writes stay O(1).
+            [Step::Field(field), rest @ ..] => match self.columns.get_mut(*field) {
+                Some(column) => column.write_place(rest, item, span),
+                None => empty_column().write_place(rest, item, span),
+            },
             [Step::Index(i, at)] => self.set_row(*i, item, *at),
             // `xs[i].f ...` is `xs.f[i] ...`: only that column is written.
             [Step::Index(i, at), Step::Field(field), rest @ ..] => {
                 crate::array::offset(*i, self.len, *at)?;
-                let mut column = self.column(field);
                 let mut steps = vec![Step::Index(*i, *at)];
                 steps.extend_from_slice(rest);
-                column.write_place(&steps, item, span)?;
-                self.columns.insert((*field).to_owned(), column);
-                Ok(())
+                match self.columns.get_mut(*field) {
+                    Some(column) => column.write_place(&steps, item, span),
+                    None => empty_column().write_place(&steps, item, span),
+                }
             }
             _ => unreachable!("checked place"),
         }
