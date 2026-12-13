@@ -184,7 +184,7 @@ fn violation<'a>(
 }
 
 fn model(file: &str) -> Result<(Value, bool)> {
-    let m: Machine = serde_json::from_str(&read(file)?).map_err(|e| format!("SHK-M001 {e}"))?;
+    let m: Machine = serde_json::from_str(&read(file)?).map_err(|e| format!("SHK-M005 {e}"))?;
     let mut edges: BTreeMap<&str, Vec<&str>> =
         m.states.iter().map(|n| (n.as_str(), vec![])).collect();
     if m.schema_version != 1
@@ -197,7 +197,7 @@ fn model(file: &str) -> Result<(Value, bool)> {
             .iter()
             .any(|p| p.states.is_empty() || p.states.len() > 65536)
     {
-        return Err("SHK-M001 invalid schema, duplicate or empty state, or model too large".into());
+        return Err("SHK-M005 invalid schema, duplicate or empty state, or model too large".into());
     }
     let terminal: BTreeSet<_> = m.terminal.iter().map(String::as_str).collect();
     let forbidden: BTreeSet<_> = m.forbidden.iter().map(String::as_str).collect();
@@ -210,12 +210,12 @@ fn model(file: &str) -> Result<(Value, bool)> {
         .chain(m.transitions.iter().flatten())
     {
         if !edges.contains_key(n.as_str()) {
-            return Err(format!("SHK-M001 unknown state '{n}'"));
+            return Err(format!("SHK-M005 unknown state '{n}'"));
         }
     }
     for [from, to] in &m.transitions {
         if terminal.contains(from.as_str()) {
-            return Err("SHK-M001 terminal state has outgoing transitions".into());
+            return Err("SHK-M005 terminal state has outgoing transitions".into());
         }
         edges.get_mut(from.as_str()).unwrap().push(to);
     }

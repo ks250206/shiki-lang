@@ -212,7 +212,15 @@ fn explain(code: &str) -> Option<&'static str> {
             "A @no_alloc function or one of its callees may allocate. Read the noted operation or call chain."
         }
         "SHK-M001" | "SHK-M002" => {
-            "Check pattern coverage, unreachable alternatives or model transitions."
+            "Check pattern coverage and unreachable alternatives; use let-else for a refutable let."
+        }
+        "SHK-M003" => "Simplify the match: pattern coverage analysis exceeded its limit.",
+        "SHK-M005" => {
+            "Check the state machine: state names, transition targets and temporal properties."
+        }
+        "SHK-N003" => "Start enum variant names with an uppercase letter.",
+        "SHK-R006" => {
+            "An input or output operation failed (console, files, sockets, processes). Check the message, paths and permissions."
         }
         "SHK-M004" => "Bind the same names in every alternative of an or-pattern.",
         "SHK-K001" => "Check the proof goal and the types of its dependent indices.",
@@ -241,6 +249,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",
+        "SHK-W003" => "Remove the unused local binding or prefix its name with _.",
+        "SHK-W004" => "Remove mut from a binding that is never reassigned.",
+        "SHK-W005" => "Remove the unused import.",
         "SHK-D001" => "The debugger stopped. Increase --steps to inspect a longer trace.",
         "SHK-D002" => "Choose a --break line within the entry file.",
         _ => return None,

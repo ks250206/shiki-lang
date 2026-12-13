@@ -343,3 +343,51 @@ fn doc_and_coverage_exclude_synthesized_default_helpers_and_auto_defaults() {
         "unexpected coverage probe on struct declaration line:\n{lcov}"
     );
 }
+
+/// Every diagnostic code that the implementation can emit has advice.
+#[test]
+fn every_emitted_code_is_explainable() {
+    fn scan(dir: &Path, codes: &mut std::collections::BTreeSet<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, codes);
+            } else if path
+                .extension()
+                .is_some_and(|e| ["rs", "in", "mjs", "py", "cs"].iter().any(|x| e == *x))
+            {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                for (i, _) in text.match_indices("SHK-") {
+                    let code = &text.as_bytes()[i + 4..];
+                    if code.len() >= 4
+                        && code[0].is_ascii_uppercase()
+                        && code[1..4].iter().all(u8::is_ascii_digit)
+                        && code.get(4).is_none_or(|b| !b.is_ascii_alphanumeric())
+                    {
+                        codes.insert(text[i..i + 8].to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut codes = std::collections::BTreeSet::new();
+    for krate in ["shiki-cli/src", "shiki-interpreter/src", "shiki-syntax/src"] {
+        scan(&root.join(krate), &mut codes);
+    }
+    assert!(codes.len() > 50, "{codes:?}");
+    let dir = tempdir().unwrap();
+    let missing: Vec<_> = codes
+        .iter()
+        .filter(|code| {
+            !Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir.path())
+                .args(["explain", code.as_str()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        })
+        .collect();
+    assert!(missing.is_empty(), "codes without advice: {missing:?}");
+}
