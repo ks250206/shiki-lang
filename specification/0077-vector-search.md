@@ -1,4 +1,4 @@
-# 0074 — std.vector：ベクトル検索と RAG の部品
+# 0077 — std.vector：ベクトル検索と RAG の部品
 
 採用。`Ai.embed`、`Ai.rerank`、`Ai.generate` に加えて、検索拡張生成（RAG）に必要な部品を移植可能な純 Shiki のモジュール `std.vector` と、ホスト操作 `Ai.embed_batch` で提供する。`std.vector` はホスト操作も Cargo の追加機能も使わない（`runtime_features()` は空）。インタプリタ・ネイティブ・Wasm で同じ結果になる。新しいクレートは追加しない。
 

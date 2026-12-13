@@ -84,6 +84,7 @@ const descriptions = {
   expr: ['numerics', '安全な数式パーサー、変数評価、記号微分、代数簡約と括弧最小化フォーマット。'],
   fsm: ['typestate', '決定性有限状態機械の遷移検証、実行トレース、到達可能性・デッドロック解析と Mermaid 出力。'],
   diag: ['development', 'ソーススパン追跡、行・列番号計算とキャレット下線付きのコンパイラ風診断メッセージ整形。'],
+  vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
 }
 
 export function catalog() {

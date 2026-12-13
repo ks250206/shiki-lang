@@ -251,14 +251,33 @@ fn row_dot(vectors: Array[F64], dim: Int, row: Int, q: Array[F64]) -> F64 {
   s
 }
 
-fn row_l2_squared(vectors: Array[F64], dim: Int, row: Int, q: Array[F64]) -> F64 {
-  let base = row * dim
+// Euclidean distance between a[pa..pa + dim] and b[pb..pb + dim]. The
+// squares are summed directly; only when that overflows are the differences
+// rescaled by the largest one, as `l2` does. Infinity means the distance
+// itself (or a difference) exceeds F64.
+fn l2_between(a: Array[F64], pa: Int, b: Array[F64], pb: Int, dim: Int) -> F64 {
   let mut s = 0.0
   for d in 0..<dim {
-    let x = vectors[base + d] - q[d]
+    let x = a[pa + d] - b[pb + d]
     s += x * x
   }
-  s
+  if s.is_finite() {
+    return s.sqrt()
+  }
+  let mut m = 0.0
+  for d in 0..<dim {
+    let x = (a[pa + d] - b[pb + d]).abs()
+    if x > m { m = x }
+  }
+  if !m.is_finite() {
+    return 1.0 / 0.0
+  }
+  let mut t = 0.0
+  for d in 0..<dim {
+    let y = (a[pa + d] - b[pb + d]) / m
+    t += y * y
+  }
+  m * t.sqrt()
 }
 
 // Higher is better for every metric.
@@ -266,7 +285,7 @@ fn row_score(metric: Metric, vectors: Array[F64], dim: Int, row: Int, q: Array[F
   match metric {
     Cosine => row_dot(vectors, dim, row, q).clamp(-1.0, 1.0),
     Dot => row_dot(vectors, dim, row, q),
-    L2 => 0.0 - row_l2_squared(vectors, dim, row, q).sqrt(),
+    L2 => 0.0 - l2_between(vectors, row * dim, q, 0, dim),
   }
 }
 
@@ -519,20 +538,18 @@ pub fn hnsw(dim: Int, metric: Metric, config: HnswConfig) -> Result[HnswIndex, S
     })
 }
 
-// Lower is closer. NaN (only from overflowing sums) sorts last.
+// Lower is closer: the Euclidean distance for L2 (not its square, so that
+// distances too large to square still order correctly), otherwise the
+// negated dot product. NaN (only from overflowing dot products) sorts last.
 fn dist_to(g: Graph, node: Int, q: Array[F64]) -> F64 {
   let dim = g.dim
   let vs = g.vectors
   let p = node * dim
-  let mut s = 0.0
   if g.l2 {
-    for d in 0..<dim {
-      let x = vs[p + d] - q[d]
-      s += x * x
-    }
-  } else {
-    for d in 0..<dim { s -= vs[p + d] * q[d] }
+    return l2_between(vs, p, q, 0, dim)
   }
+  let mut s = 0.0
+  for d in 0..<dim { s -= vs[p + d] * q[d] }
   if s != s { 1.0 / 0.0 } else { s }
 }
 
@@ -541,15 +558,11 @@ fn dist_nodes(g: Graph, a: Int, b: Int) -> F64 {
   let vs = g.vectors
   let pa = a * dim
   let pb = b * dim
-  let mut s = 0.0
   if g.l2 {
-    for d in 0..<dim {
-      let x = vs[pa + d] - vs[pb + d]
-      s += x * x
-    }
-  } else {
-    for d in 0..<dim { s -= vs[pa + d] * vs[pb + d] }
+    return l2_between(vs, pa, vs, pb, dim)
   }
+  let mut s = 0.0
+  for d in 0..<dim { s -= vs[pa + d] * vs[pb + d] }
   if s != s { 1.0 / 0.0 } else { s }
 }
 
@@ -930,7 +943,8 @@ fn check_rows(metric: Metric, dim: Int, count: Int, vectors: Array[F64]) -> Resu
   if is_cosine(metric) {
     for r in 0..<count {
       let n = row_dot(vectors, dim, r, row_of(vectors, dim, r))
-      if (n - 1.0).abs() > 0.000001 {
+      // Written so that a NaN norm is rejected too.
+      if !((n - 1.0).abs() <= 0.000001) {
         return Err("cosine index holds a non-unit vector")
       }
     }
@@ -999,10 +1013,15 @@ pub fn hnsw_from_json(text: String) -> Result[HnswIndex, String] {
       if list.len() > limit {
         return Err("hnsw node has too many links")
       }
+      let mut seen: Set[Int] = Set.new()
       for e in list {
         if e < 0 || e >= n || e == node || doc.levels[e] < l {
           return Err("hnsw link out of range")
         }
+        if seen.contains(e) {
+          return Err("hnsw node links to the same neighbour twice")
+        }
+        seen = seen.insert(e)
       }
     }
   }

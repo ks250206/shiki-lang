@@ -134,6 +134,23 @@ fn main() {
   assert ids(near) == ["o", "near", "far"]
   assert near[0].score == 0.0 && near[2].score == -5.0
 
+  // Distances whose squares overflow still rank, and agree with vector.l2.
+  let huge_ids = ["origin", "mid", "far"]
+  let huge = [[0.0, 0.0], [1e200, 0.0], [3e200, 4e200]]
+  let wide = vector.index(2, vector.L2).unwrap().add_batch(huge_ids, huge).unwrap()
+  let wide_hits = wide.search([0.0, 0.0], 3).unwrap()
+  assert ids(wide_hits) == ["origin", "mid", "far"]
+  assert wide_hits[1].score == 0.0 - vector.l2([1e200, 0.0], [0.0, 0.0]).unwrap()
+  assert wide_hits[1].score == -1e200
+  assert test.approx_eq(wide_hits[2].score / 1e200, -5.0, 1e-12)
+  let wide_h = vector.hnsw(2, vector.L2, vector.hnsw_config(3)).unwrap().add_batch(huge_ids, huge).unwrap()
+  assert wide_h.search([0.0, 0.0], 3).unwrap() == wide_hits
+  assert wide_h.search([2.9e200, 4e200], 1).unwrap()[0].id == "far"
+  // A difference beyond F64 is an error, as in vector.l2.
+  let edge = vector.index(1, vector.L2).unwrap().add("max", [1.7e308]).unwrap()
+  assert vector.l2([1.7e308], [-1.7e308]).is_err()
+  assert edge.search([-1.7e308], 1).is_err()
+
   // Invalid entries leave the index unchanged: batches are all or nothing.
   assert ix.add("east", [1.0, 1.0]).is_err()
   assert ix.add("", [1.0, 1.0]).is_err()
@@ -452,6 +469,7 @@ fn main() effects { Console } {
     hj.replace("\"links\":[[11,", "\"links\":[[-1,"),
     hj.replace("\"links\":[[11,", "\"links\":[[0,"),
     hj.replace("[18,6,24]", "[18,6,1]"),
+    hj.replace("\"links\":[[11,22,", "\"links\":[[11,11,"),
     hj.replace("\"links\":[[", "\"links\":[[],["),
     hj.replace("\"levels\":[7,", "\"levels\":[17,"),
     hj.replace("\"levels\":[7,", "\"levels\":[-1,"),
@@ -492,6 +510,7 @@ hnsw link out of range
 hnsw link out of range
 hnsw link out of range
 hnsw link out of range
+hnsw node links to the same neighbour twice
 hnsw link table does not match levels
 hnsw level out of range
 hnsw level out of range

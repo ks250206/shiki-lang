@@ -546,6 +546,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.proof | 論理、定理、証明 tactic、契約 |
 | std.test, std.log, std.trace | testing、property test、structured log、trace |
 | std.ai, std.mcp | LLM、embedding、tool calling、MCP |
+| std.vector | ベクトル演算、厳密・HNSW 近似検索、チャンク分割、BM25、RRF（[ADR 0077](specification/0077-vector-search.md)） |
 | std.plot | 単位付き座標軸、静的な図の出力、Notebook と Playground での対話的な可視化 |
 | std.image | 画像の読み書き、色変換、リサイズ、畳み込み、Tensor 変換 |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
