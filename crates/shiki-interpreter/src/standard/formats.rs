@@ -1,5 +1,10 @@
 use super::{Data, result, string, text};
-use crate::{codec::Shape, value::Value as V};
+use crate::{
+    array::{Buffer, Kind},
+    codec::Shape,
+    value::Value as V,
+};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use shiki_syntax::{Fallible, Literal as L, Span, TUPLE};
 use std::collections::BTreeMap;
 
@@ -32,133 +37,167 @@ fn charge(bytes: &mut usize, add: usize) -> Data<()> {
     Ok(())
 }
 
-fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json::Value> {
-    use serde_json::{Map, Number, Value as J};
-    Ok(match (shape, value) {
-        (Shape::Text, V::Lit(L::String(s))) => {
-            charge(bytes, s.len())?;
-            J::String(s.clone())
-        }
-        (Shape::Char, V::Lit(L::Char(c))) => {
-            charge(bytes, c.len_utf8())?;
-            J::String(c.to_string())
-        }
-        (Shape::Bool, V::Lit(L::Bool(b))) => {
-            charge(bytes, if *b { 4 } else { 5 })?;
-            J::Bool(*b)
-        }
-        (Shape::Int, V::Lit(L::Int(n))) => {
-            charge(bytes, if *n < 0 { 2 } else { 1 })?;
-            J::Number((*n).into())
-        }
+fn validate_and_charge(shape: &Shape, value: &V, bytes: &mut usize) -> Data<()> {
+    match (shape, value) {
+        (Shape::Text, V::Lit(L::String(s))) => charge(bytes, s.len())?,
+        (Shape::Char, V::Lit(L::Char(c))) => charge(bytes, c.len_utf8())?,
+        (Shape::Bool, V::Lit(L::Bool(b))) => charge(bytes, if *b { 4 } else { 5 })?,
+        (Shape::Int, V::Lit(L::Int(n))) => charge(bytes, if *n < 0 { 2 } else { 1 })?,
         (Shape::Float, V::Tracked(n, _)) => {
             crate::autodiff::unsupported();
             charge(bytes, 1)?;
-            J::Number(
-                Number::from_f64(*n)
-                    .ok_or_else(|| "expected finite number or boolean".to_string())?,
-            )
+            if !n.is_finite() {
+                return Err("expected finite number or boolean".into());
+            }
         }
         (Shape::Float, V::Lit(L::Float(n))) => {
             charge(bytes, 1)?;
-            J::Number(
-                Number::from_f64(*n)
-                    .ok_or_else(|| "expected finite number or boolean".to_string())?,
-            )
+            if !n.is_finite() {
+                return Err("expected finite number or boolean".into());
+            }
         }
         (Shape::Maybe(inner), V::Variant(_, fields, _)) => match fields.first() {
-            Some(v) => to_json_value(inner, v, bytes)?,
-            None => {
-                charge(bytes, 4)?;
-                J::Null
+            Some(v) => validate_and_charge(inner, v, bytes)?,
+            None => charge(bytes, 4)?,
+        },
+        (Shape::Array(item), V::Array(values, _)) => match (item.as_ref(), values) {
+            (Shape::Int, Buffer::Packed(p)) if p.kind == Kind::Int => {
+                charge(bytes, values.len().saturating_mul(2).max(2))?;
+            }
+            (Shape::Float, Buffer::Packed(p)) if p.kind == Kind::Float => {
+                charge(bytes, values.len().saturating_mul(2).max(2))?;
+                for &w in &p.data {
+                    if !f64::from_bits(w).is_finite() {
+                        return Err("expected finite number or boolean".into());
+                    }
+                }
+            }
+            (Shape::Bool, Buffer::Packed(p)) if p.kind == Kind::Bool => {
+                charge(bytes, values.len().saturating_mul(5).max(2))?;
+            }
+            _ => {
+                charge(bytes, values.len().saturating_add(1).max(2))?;
+                for v in values.iter() {
+                    validate_and_charge(item, v, bytes)?;
+                }
             }
         },
-        (Shape::Array(item), V::Array(values, _)) => {
-            let out = match (item.as_ref(), values) {
-                (Shape::Int, crate::array::Buffer::Packed(p))
-                    if p.kind == crate::array::Kind::Int =>
-                {
-                    // Each packed int takes at least 1 digit + 1 separator byte.
-                    charge(bytes, values.len().saturating_mul(2).max(2))?;
-                    let mut out = Vec::with_capacity(values.len());
-                    for &w in &p.data {
-                        out.push(J::Number((w as i64).into()));
-                    }
-                    out
-                }
-                (Shape::Float, crate::array::Buffer::Packed(p))
-                    if p.kind == crate::array::Kind::Float =>
-                {
-                    charge(bytes, values.len().saturating_mul(2).max(2))?;
-                    let mut out = Vec::with_capacity(values.len());
-                    for &w in &p.data {
-                        let n = f64::from_bits(w);
-                        out.push(J::Number(Number::from_f64(n).ok_or_else(|| {
-                            "expected finite number or boolean".to_string()
-                        })?));
-                    }
-                    out
-                }
-                (Shape::Bool, crate::array::Buffer::Packed(p))
-                    if p.kind == crate::array::Kind::Bool =>
-                {
-                    charge(bytes, values.len().saturating_mul(5).max(2))?;
-                    let mut out = Vec::with_capacity(values.len());
-                    for &w in &p.data {
-                        out.push(J::Bool(w != 0));
-                    }
-                    out
-                }
-                _ => {
-                    // Only charge container/separator overhead; elements charge themselves below.
-                    charge(bytes, values.len().saturating_add(1).max(2))?;
-                    let mut out = Vec::with_capacity(values.len());
-                    for v in values.iter() {
-                        out.push(to_json_value(item, v, bytes)?);
-                    }
-                    out
-                }
-            };
-            J::Array(out)
-        }
         (Shape::Tuple(fields), V::Variant(_, values, _)) => {
             charge(bytes, fields.len().saturating_add(1).max(2))?;
-            let mut out = Vec::with_capacity(fields.len());
             for (s, v) in fields.iter().zip(values.iter()) {
-                out.push(to_json_value(s, v, bytes)?);
+                validate_and_charge(s, v, bytes)?;
             }
-            J::Array(out)
         }
         (Shape::Record(_, fields, _), V::Record(_, values, _)) => {
             charge(bytes, 2)?;
-            let mut map = Map::with_capacity(fields.len());
             for ((k, field), v) in fields.iter().zip(values.values()) {
                 charge(bytes, k.len() + 2)?;
-                map.insert(k.clone(), to_json_value(field, v, bytes)?);
+                validate_and_charge(field, v, bytes)?;
             }
-            J::Object(map)
         }
         (Shape::Variants(tags), V::Variant(tag, values, _)) => {
             let short_tag = short(tag);
             charge(bytes, short_tag.len() + 2)?;
-            let mut arr = Vec::with_capacity(values.len());
             for (s, v) in tags[tag].iter().zip(values.iter()) {
-                arr.push(to_json_value(s, v, bytes)?);
+                validate_and_charge(s, v, bytes)?;
             }
-            let mut map = Map::with_capacity(1);
-            map.insert(short_tag.to_owned(), J::Array(arr));
-            J::Object(map)
         }
         _ => return Err("expected finite number or boolean".into()),
-    })
+    }
+    Ok(())
 }
 
-fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usize) -> Data<V> {
+struct SerializeValue<'a>(&'a Shape, &'a V);
+
+struct SerializeVariantPayload<'a>(&'a [Shape], &'a [V]);
+
+impl Serialize for SerializeVariantPayload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.1.len()))?;
+        for (s, v) in self.0.iter().zip(self.1.iter()) {
+            seq.serialize_element(&SerializeValue(s, v))?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for SerializeValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match (self.0, self.1) {
+            (Shape::Text, V::Lit(L::String(s))) => serializer.serialize_str(s),
+            (Shape::Char, V::Lit(L::Char(c))) => {
+                let mut buf = [0u8; 4];
+                serializer.serialize_str(c.encode_utf8(&mut buf))
+            }
+            (Shape::Bool, V::Lit(L::Bool(b))) => serializer.serialize_bool(*b),
+            (Shape::Int, V::Lit(L::Int(n))) => serializer.serialize_i64(*n),
+            (Shape::Float, V::Tracked(n, _)) | (Shape::Float, V::Lit(L::Float(n))) => {
+                serializer.serialize_f64(*n)
+            }
+            (Shape::Maybe(inner), V::Variant(_, fields, _)) => match fields.first() {
+                Some(v) => SerializeValue(inner, v).serialize(serializer),
+                None => serializer.serialize_unit(),
+            },
+            (Shape::Array(item), V::Array(values, _)) => match (item.as_ref(), values) {
+                (Shape::Int, Buffer::Packed(p)) if p.kind == Kind::Int => {
+                    let mut seq = serializer.serialize_seq(Some(p.data.len()))?;
+                    for &w in &p.data {
+                        seq.serialize_element(&(w as i64))?;
+                    }
+                    seq.end()
+                }
+                (Shape::Float, Buffer::Packed(p)) if p.kind == Kind::Float => {
+                    let mut seq = serializer.serialize_seq(Some(p.data.len()))?;
+                    for &w in &p.data {
+                        seq.serialize_element(&f64::from_bits(w))?;
+                    }
+                    seq.end()
+                }
+                (Shape::Bool, Buffer::Packed(p)) if p.kind == Kind::Bool => {
+                    let mut seq = serializer.serialize_seq(Some(p.data.len()))?;
+                    for &w in &p.data {
+                        seq.serialize_element(&(w != 0))?;
+                    }
+                    seq.end()
+                }
+                _ => {
+                    let mut seq = serializer.serialize_seq(Some(values.len()))?;
+                    for v in values.iter() {
+                        seq.serialize_element(&SerializeValue(item, v))?;
+                    }
+                    seq.end()
+                }
+            },
+            (Shape::Tuple(fields), V::Variant(_, values, _)) => {
+                let mut seq = serializer.serialize_seq(Some(fields.len()))?;
+                for (s, v) in fields.iter().zip(values.iter()) {
+                    seq.serialize_element(&SerializeValue(s, v))?;
+                }
+                seq.end()
+            }
+            (Shape::Record(_, fields, _), V::Record(_, values, _)) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for ((k, field), v) in fields.iter().zip(values.values()) {
+                    map.serialize_entry(k, &SerializeValue(field, v))?;
+                }
+                map.end()
+            }
+            (Shape::Variants(tags), V::Variant(tag, values, _)) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(short(tag), &SerializeVariantPayload(&tags[tag], values))?;
+                map.end()
+            }
+            _ => unreachable!("validated before serialization"),
+        }
+    }
+}
+
+fn from_json_value(shape: &Shape, value: serde_json::Value, remaining: &mut usize) -> Data<V> {
     use serde_json::Value as J;
     count(remaining)?;
     match shape {
         Shape::Text => match value {
-            J::String(s) => Ok(string(s.clone())),
+            J::String(s) => Ok(string(s)),
             _ => Err("expected '\"'".into()),
         },
         Shape::Char => match value {
@@ -173,7 +212,7 @@ fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usi
             _ => Err("expected '\"'".into()),
         },
         Shape::Bool => match value {
-            J::Bool(b) => Ok(V::Lit(L::Bool(*b))),
+            J::Bool(b) => Ok(V::Lit(L::Bool(b))),
             _ => Err("expected true or false".into()),
         },
         Shape::Int => match value {
@@ -196,13 +235,59 @@ fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usi
             other => variant("Some", vec![from_json_value(inner, other, remaining)?]),
         },
         Shape::Array(item) => match value {
-            J::Array(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
-                    out.push(from_json_value(item, x, remaining)?);
+            J::Array(xs) => match item.as_ref() {
+                Shape::Int if !xs.is_empty() => {
+                    let mut words = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        count(remaining)?;
+                        match x {
+                            J::Number(n) => {
+                                let v = n
+                                    .as_i64()
+                                    .ok_or_else(|| "expected signed 64-bit integer".to_string())?;
+                                words.push(v as u64);
+                            }
+                            _ => return Err("expected decimal digits".into()),
+                        }
+                    }
+                    Ok(V::Array(Buffer::packed(Kind::Int, words), 1))
                 }
-                V::array(out, Span::default()).map_err(|d| d.message)
-            }
+                Shape::Float if !xs.is_empty() => {
+                    let mut words = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        count(remaining)?;
+                        match x {
+                            J::Number(n) => {
+                                let v = n
+                                    .as_f64()
+                                    .filter(|f| f.is_finite())
+                                    .ok_or_else(|| "expected finite F64".to_string())?;
+                                words.push(v.to_bits());
+                            }
+                            _ => return Err("expected decimal digits".into()),
+                        }
+                    }
+                    Ok(V::Array(Buffer::packed(Kind::Float, words), 1))
+                }
+                Shape::Bool if !xs.is_empty() => {
+                    let mut words = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        count(remaining)?;
+                        match x {
+                            J::Bool(b) => words.push(b as u64),
+                            _ => return Err("expected true or false".into()),
+                        }
+                    }
+                    Ok(V::Array(Buffer::packed(Kind::Bool, words), 1))
+                }
+                _ => {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        out.push(from_json_value(item, x, remaining)?);
+                    }
+                    V::array(out, Span::default()).map_err(|d| d.message)
+                }
+            },
             _ => Err("expected '['".into()),
         },
         Shape::Tuple(fields) => match value {
@@ -219,10 +304,10 @@ fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usi
             J::Object(map) => {
                 let mut values = BTreeMap::new();
                 for (k, v) in map {
-                    let field = fields.get(k).ok_or_else(|| unknown("field", k))?;
+                    let field = fields.get(&k).ok_or_else(|| unknown("field", &k))?;
                     let parsed =
                         from_json_value(field, v, remaining).map_err(|e| format!("{k}: {e}"))?;
-                    values.insert(k.clone(), parsed);
+                    values.insert(k, parsed);
                 }
                 if values.len() < fields.len() {
                     for (k, field) in fields {
@@ -241,11 +326,11 @@ fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usi
         },
         Shape::Variants(tags) => match value {
             J::Object(map) if map.len() == 1 => {
-                let (k, v) = map.iter().next().unwrap();
+                let (k, v) = map.into_iter().next().unwrap();
                 let (tag, fields) = tags
                     .iter()
                     .find(|(t, _)| short(t) == k.as_str())
-                    .ok_or_else(|| unknown("variant", k))?;
+                    .ok_or_else(|| unknown("variant", &k))?;
                 let J::Array(xs) = v else {
                     return Err("expected '['".into());
                 };
@@ -263,7 +348,7 @@ fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usi
     }
 }
 
-fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) -> Data<V> {
+fn from_toml_table(shape: &Shape, table: toml::Table, remaining: &mut usize) -> Data<V> {
     if let Shape::Maybe(inner) = shape {
         count(remaining)?;
         return variant("Some", vec![from_toml_table(inner, table, remaining)?]);
@@ -273,10 +358,10 @@ fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) ->
         Shape::Record(name, fields, _) => {
             let mut values = BTreeMap::new();
             for (k, v) in table {
-                let field = fields.get(k).ok_or_else(|| unknown("field", k))?;
+                let field = fields.get(&k).ok_or_else(|| unknown("field", &k))?;
                 let parsed =
                     from_toml_value(field, v, remaining).map_err(|e| format!("{k}: {e}"))?;
-                values.insert(k.clone(), parsed);
+                values.insert(k, parsed);
             }
             if values.len() < fields.len() {
                 for (k, field) in fields {
@@ -292,11 +377,11 @@ fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) ->
             V::record(name, values, Span::default()).map_err(|d| d.message)
         }
         Shape::Variants(tags) if table.len() == 1 => {
-            let (k, v) = table.iter().next().unwrap();
+            let (k, v) = table.into_iter().next().unwrap();
             let (tag, fields) = tags
                 .iter()
                 .find(|(t, _)| short(t) == k.as_str())
-                .ok_or_else(|| unknown("variant", k))?;
+                .ok_or_else(|| unknown("variant", &k))?;
             let toml::Value::Array(xs) = v else {
                 return Err("expected '['".into());
             };
@@ -313,9 +398,9 @@ fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) ->
     }
 }
 
-fn from_toml_value(shape: &Shape, value: &toml::Value, remaining: &mut usize) -> Data<V> {
+fn from_toml_value(shape: &Shape, value: toml::Value, remaining: &mut usize) -> Data<V> {
     use toml::Value as T;
-    match value {
+    match &value {
         T::Float(n) if !n.is_finite() => return Err("TOML: non-finite number".into()),
         T::Datetime(_) => return Err("TOML: quote dates and times".into()),
         _ => {}
@@ -330,7 +415,7 @@ fn from_toml_value(shape: &Shape, value: &toml::Value, remaining: &mut usize) ->
     count(remaining)?;
     match shape {
         Shape::Text => match value {
-            T::String(s) => Ok(string(s.clone())),
+            T::String(s) => Ok(string(s)),
             _ => Err("expected '\"'".into()),
         },
         Shape::Char => match value {
@@ -345,26 +430,92 @@ fn from_toml_value(shape: &Shape, value: &toml::Value, remaining: &mut usize) ->
             _ => Err("expected '\"'".into()),
         },
         Shape::Bool => match value {
-            T::Boolean(b) => Ok(V::Lit(L::Bool(*b))),
+            T::Boolean(b) => Ok(V::Lit(L::Bool(b))),
             _ => Err("expected true or false".into()),
         },
         Shape::Int => match value {
-            T::Integer(n) => Ok(V::Lit(L::Int(*n))),
+            T::Integer(n) => Ok(V::Lit(L::Int(n))),
             _ => Err("expected signed 64-bit integer".into()),
         },
         Shape::Float => match value {
-            T::Float(n) => Ok(V::Lit(L::Float(*n))),
-            T::Integer(n) => Ok(V::Lit(L::Float(*n as f64))),
+            T::Float(n) => Ok(V::Lit(L::Float(n))),
+            T::Integer(n) => Ok(V::Lit(L::Float(n as f64))),
             _ => Err("expected finite F64".into()),
         },
         Shape::Array(item) => match value {
-            T::Array(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
-                    out.push(from_toml_value(item, x, remaining)?);
+            T::Array(xs) => match item.as_ref() {
+                Shape::Int if !xs.is_empty() => {
+                    let mut words = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        match x {
+                            T::Float(n) if !n.is_finite() => {
+                                return Err("TOML: non-finite number".into());
+                            }
+                            T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                            T::Integer(n) => {
+                                count(remaining)?;
+                                words.push(n as u64);
+                            }
+                            _ => {
+                                count(remaining)?;
+                                return Err("expected signed 64-bit integer".into());
+                            }
+                        }
+                    }
+                    Ok(V::Array(Buffer::packed(Kind::Int, words), 1))
                 }
-                V::array(out, Span::default()).map_err(|d| d.message)
-            }
+                Shape::Float if !xs.is_empty() => {
+                    let mut words = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        match x {
+                            T::Float(n) if !n.is_finite() => {
+                                return Err("TOML: non-finite number".into());
+                            }
+                            T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                            T::Float(n) => {
+                                count(remaining)?;
+                                words.push(n.to_bits());
+                            }
+                            T::Integer(n) => {
+                                count(remaining)?;
+                                words.push((n as f64).to_bits());
+                            }
+                            _ => {
+                                count(remaining)?;
+                                return Err("expected finite F64".into());
+                            }
+                        }
+                    }
+                    Ok(V::Array(Buffer::packed(Kind::Float, words), 1))
+                }
+                Shape::Bool if !xs.is_empty() => {
+                    let mut words = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        match x {
+                            T::Float(n) if !n.is_finite() => {
+                                return Err("TOML: non-finite number".into());
+                            }
+                            T::Datetime(_) => return Err("TOML: quote dates and times".into()),
+                            T::Boolean(b) => {
+                                count(remaining)?;
+                                words.push(b as u64);
+                            }
+                            _ => {
+                                count(remaining)?;
+                                return Err("expected true or false".into());
+                            }
+                        }
+                    }
+                    Ok(V::Array(Buffer::packed(Kind::Bool, words), 1))
+                }
+                _ => {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        out.push(from_toml_value(item, x, remaining)?);
+                    }
+                    V::array(out, Span::default()).map_err(|d| d.message)
+                }
+            },
             _ => Err("expected '['".into()),
         },
         Shape::Tuple(fields) => match value {
@@ -409,7 +560,7 @@ fn decode_direct(shape: &Shape, raw: &str, yaml: bool) -> Data<V> {
                     e.to_string().chars().take(256).collect::<String>()
                 )
             })?;
-        from_json_value(shape, &value, &mut remaining)
+        from_json_value(shape, value, &mut remaining)
     } else {
         let doc: toml::Table = toml::from_str(raw).map_err(|e| format!("TOML: {}", e.message()))?;
         // Reject non-finite floats and native datetimes before shape validation
@@ -426,17 +577,18 @@ fn decode_direct(shape: &Shape, raw: &str, yaml: bool) -> Data<V> {
                 _ => {}
             }
         }
-        from_toml_table(shape, &doc, &mut remaining)
+        from_toml_table(shape, doc, &mut remaining)
     }
 }
 
 fn encode_direct(shape: &Shape, input: &V, yaml: bool) -> Data<V> {
     let mut est_bytes = 0usize;
-    let value = to_json_value(shape, input, &mut est_bytes)?;
+    validate_and_charge(shape, input, &mut est_bytes)?;
+    let adapter = SerializeValue(shape, input);
     let out = if yaml {
-        serde_saphyr::to_string(&value).map_err(|e| e.to_string())?
+        serde_saphyr::to_string(&adapter).map_err(|e| e.to_string())?
     } else {
-        toml::to_string(&value).map_err(|e| e.to_string())?
+        toml::to_string(&adapter).map_err(|e| e.to_string())?
     };
     if out.len() > MAX_BYTES {
         return Err("encoded document exceeds 4 MiB".into());

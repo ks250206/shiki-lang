@@ -1580,20 +1580,29 @@ fn block_size(alg: Alg) -> Data<usize> {
 
 fn hmac(alg: Alg, key: &[u8], msg: &[u8]) -> Data<Vec<u8>> {
     let block = block_size(alg)?;
-    let mut k = if key.len() > block {
-        digest(alg, 0, key)
+    let mut k = [0u8; 136];
+    if key.len() > block {
+        let hashed = digest(alg, 0, key);
+        k[..hashed.len()].copy_from_slice(&hashed);
     } else {
-        key.to_vec()
-    };
-    k.resize(block, 0);
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut pad = [0u8; 136];
+    for i in 0..block {
+        pad[i] = k[i] ^ 0x36;
+    }
     let mut inner = Hasher::new(alg, 0);
-    inner.update(&k.iter().map(|b| b ^ 0x36).collect::<Vec<_>>())?;
+    inner.update(&pad[..block])?;
     inner.update(msg)?;
     let inner = inner.finish();
+    for i in 0..block {
+        pad[i] = k[i] ^ 0x5c;
+    }
     let mut outer = Hasher::new(alg, 0);
-    outer.update(&k.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>())?;
+    outer.update(&pad[..block])?;
     outer.update(&inner)?;
     k.fill(0);
+    pad.fill(0);
     Ok(outer.finish())
 }
 
@@ -1606,6 +1615,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // Identifiers: ULID, UUID stamping and name-based UUIDs, nanoid.
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CROCKFORD_DECODE: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let mut i = 0usize;
+    while i < 32 {
+        let b = CROCKFORD[i];
+        table[b as usize] = i as u8;
+        if b >= b'A' && b <= b'Z' {
+            table[(b + 32) as usize] = i as u8;
+        }
+        i += 1;
+    }
+    table
+};
 
 fn ulid_encode(value: u128) -> String {
     (0..26)
@@ -1619,16 +1641,15 @@ fn ulid_decode(s: &str) -> Data<u128> {
         return Err("expected a 26-character ULID".into());
     }
     let mut value = 0u128;
-    for (i, c) in s.bytes().enumerate() {
-        let c = c.to_ascii_uppercase();
-        let digit = CROCKFORD
-            .iter()
-            .position(|&d| d == c)
-            .ok_or("ULID contains a character outside Crockford Base32")?;
+    for (i, b) in s.bytes().enumerate() {
+        let digit = CROCKFORD_DECODE[b as usize];
+        if digit == 0xff {
+            return Err("ULID contains a character outside Crockford Base32".into());
+        }
         if i == 0 && digit > 7 {
             return Err("ULID exceeds 128 bits".into());
         }
-        value = (value << 5) | digit as u128;
+        value = (value << 5) | u128::from(digit);
     }
     Ok(value)
 }

@@ -104,6 +104,9 @@ fn useful(
 }
 
 pub fn irrefutable(globals: &Globals, pattern: &Pattern) -> Fallible<()> {
+    if matches!(pattern.kind, PatKind::Wild | PatKind::Bind(_)) {
+        return Ok(());
+    }
     let mut budget = 100_000;
     match useful(globals, &[vec![cell(pattern)]], vec![None], &mut budget, 0) {
         Some(false) => Ok(()),
@@ -120,7 +123,96 @@ pub fn irrefutable(globals: &Globals, pattern: &Pattern) -> Fallible<()> {
     }
 }
 
+fn is_flat_pattern(p: &Pattern) -> bool {
+    match &p.kind {
+        PatKind::Wild | PatKind::Bind(_) => true,
+        PatKind::Lit(
+            Literal::Unit
+            | Literal::Bool(_)
+            | Literal::Int(_)
+            | Literal::Char(_)
+            | Literal::String(_),
+        ) => true,
+        PatKind::Lit(_) => false,
+        PatKind::Variant(_, args) => args
+            .iter()
+            .all(|a| matches!(a.kind, PatKind::Wild | PatKind::Bind(_))),
+    }
+}
+
+fn check_flat(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
+    let mut covered_all = false;
+    let mut seen_bools = 0u8;
+    let mut seen_ints: HashSet<i64> = HashSet::new();
+    let mut seen_chars: HashSet<char> = HashSet::new();
+    let mut seen_strs: HashSet<&str> = HashSet::new();
+    let mut seen_variants: HashSet<&str> = HashSet::new();
+    for arm in arms {
+        let redundant = if covered_all {
+            true
+        } else {
+            match &arm.pattern.kind {
+                PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(Literal::Unit) => false,
+                PatKind::Lit(Literal::Bool(b)) => (seen_bools & (1 << (*b as u8))) != 0,
+                PatKind::Lit(Literal::Int(n)) => seen_ints.contains(n),
+                PatKind::Lit(Literal::Char(c)) => seen_chars.contains(c),
+                PatKind::Lit(Literal::String(s)) => seen_strs.contains(s.as_str()),
+                PatKind::Lit(_) => unreachable!(),
+                PatKind::Variant(n, _) => seen_variants.contains(tag(&n.text)),
+            }
+        };
+        if !arm.implicit && redundant {
+            return Err(Diagnostic::new(
+                "SHK-M002",
+                arm.pattern.span,
+                "unreachable match arm",
+            ));
+        }
+        if arm.guard.is_none() && !covered_all {
+            match &arm.pattern.kind {
+                PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(Literal::Unit) => {
+                    covered_all = true;
+                }
+                PatKind::Lit(Literal::Bool(b)) => {
+                    seen_bools |= 1 << (*b as u8);
+                    if seen_bools == 3 {
+                        covered_all = true;
+                    }
+                }
+                PatKind::Lit(Literal::Int(n)) => {
+                    seen_ints.insert(*n);
+                }
+                PatKind::Lit(Literal::Char(c)) => {
+                    seen_chars.insert(*c);
+                }
+                PatKind::Lit(Literal::String(s)) => {
+                    seen_strs.insert(s.as_str());
+                }
+                PatKind::Lit(_) => unreachable!(),
+                PatKind::Variant(n, _) => {
+                    let t = tag(&n.text);
+                    seen_variants.insert(t);
+                    if seen_variants.len() == globals.variant_count(t) {
+                        covered_all = true;
+                    }
+                }
+            }
+        }
+    }
+    if !covered_all {
+        return Err(Diagnostic::new(
+            "SHK-M001",
+            span,
+            "non-exhaustive match; add a missing case or an unguarded wildcard",
+        ));
+    }
+    Ok(())
+}
+
 pub fn check(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
+    if arms.len() < 10_000 && arms.iter().all(|a| is_flat_pattern(&a.pattern)) {
+        return check_flat(globals, arms, span);
+    }
     let mut rows = vec![];
     let mut budget = 100_000;
     let limit = || Diagnostic::new("SHK-M003", span, "pattern coverage analysis limit exceeded");

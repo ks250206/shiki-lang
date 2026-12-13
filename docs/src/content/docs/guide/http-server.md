@@ -48,6 +48,8 @@ Ok({"error":"missing"})
 
 `http.json` は JSON 文字列に Content-Type を付けます。値の変換は `std.serde`（`serde.parse_json`・`val.to_json()`）や `Json` で行います。同じ名前のヘッダーは `Array[(String, String)]` に繰り返し追加でき、`reply.header("x-example")` や `reply.header_values("X-Example")` で大文字・小文字を区別せず取得できます。新しいコードでは `req.with_header(...)` や `reply.with_header(...).with_cors_options(http.cors_options("https://example.com"))?` のメソッド形式を推奨します。本文は `Array[Int]` です。画像などのバイナリもそのまま渡せます。
 
+ステータスコードには数値の代わりに `http.StatusCode` enum（`http.StatusOk`、`http.StatusCreated`、`http.StatusNoContent`、`http.StatusNotFound`、`http.StatusInternalServerError` など全 61 種の標準コードと `http.StatusCustom(Int)`）も使えます。`http.StatusOk.text("hello")?`、`http.StatusNotFound.empty()`、`http.StatusSeeOther.redirect("/notes")?` のように応答を組み立てたり、`reply.status_code()?` を `match` で分岐したりできます。
+
 ## 同じ関数でサーバーを動かす
 
 標準インタプリタで `std.web` を使います。通信する関数には `effects { Async, Network }` とポリシーによる許可が必要です。リポジトリのルートで[サーバー](https://github.com/ks250206/shiki-lang/blob/main/examples/web/server.shiki)を起動します。

@@ -1,6 +1,6 @@
 //! Bounded in-memory Safetensors reader. Validate the whole file, including
 //! tensors the caller did not select, before returning any weights.
-use super::{Data, bytes, int, result, string, text};
+use super::{Data, bytes, result, string, text};
 use crate::value::Value as V;
 use serde::{
     Deserialize, Deserializer,
@@ -104,7 +104,12 @@ fn load(input: &[u8], wanted: &str, cnn: bool) -> Data<V> {
             return Err("tensor offset or byte count mismatch".into());
         }
         cursor = end;
-        let mut values = Vec::new();
+        let collect_wanted = name == wanted;
+        let mut values = if collect_wanted {
+            Vec::with_capacity((end - start) / width)
+        } else {
+            Vec::new()
+        };
         for chunk in data[start..end].chunks_exact(width) {
             let v = match width {
                 4 => f32::from_le_bytes(chunk.try_into().unwrap()) as f64,
@@ -113,11 +118,11 @@ fn load(input: &[u8], wanted: &str, cnn: bool) -> Data<V> {
             if !v.is_finite() {
                 return Err("non-finite weight".into());
             }
-            if name == wanted {
-                values.push(V::Lit(L::Float(v)));
+            if collect_wanted {
+                values.push(v);
             }
         }
-        if name == wanted {
+        if collect_wanted {
             found = Some((tensor, values));
         }
     }
@@ -125,19 +130,26 @@ fn load(input: &[u8], wanted: &str, cnn: bool) -> Data<V> {
         return Err("unreferenced Safetensors data".into());
     }
     let (tensor, values) = found.ok_or("tensor name not found")?;
-    let array = |v| V::array(v, Span::default()).map_err(|e| e.message);
     if cnn {
         if tensor.shape != [values.len()] || tensor.dtype != "F64" {
             return Err("expected a flat F64 parameter tensor".into());
         }
         let spec = architecture.ok_or("missing shiki.cnn metadata")?;
-        return V::variant(TUPLE, vec![string(spec), array(values)?], Span::default())
-            .map_err(|e| e.message);
+        return V::variant(
+            TUPLE,
+            vec![string(spec), V::packed_floats(values)],
+            Span::default(),
+        )
+        .map_err(|e| e.message);
     }
-    let shape = tensor.shape.into_iter().map(|d| int(d as i64)).collect();
+    let shape = tensor.shape.into_iter().map(|d| d as i64).collect();
     V::variant(
         TUPLE,
-        vec![string(tensor.dtype), array(shape)?, array(values)?],
+        vec![
+            string(tensor.dtype),
+            V::packed_ints(shape),
+            V::packed_floats(values),
+        ],
         Span::default(),
     )
     .map_err(|e| e.message)
@@ -162,16 +174,30 @@ fn save_cnn(architecture: &str, values: &V) -> Data<V> {
     if header.len() > 65_536 || 8 + header.len() + n * 8 > super::BYTE_LIMIT {
         return Err("CNN checkpoint exceeds Safetensors limit".into());
     }
-    let mut data = (header.len() as u64).to_le_bytes().to_vec();
-    data.extend(header.as_bytes());
-    for v in values.iter() {
-        let V::Lit(L::Float(x)) = v else {
-            return Err("expected untracked model weights".into());
-        };
-        if !x.is_finite() {
-            return Err("non-finite weight".into());
+    let mut data = Vec::with_capacity(8 + header.len() + n * 8);
+    data.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    data.extend_from_slice(header.as_bytes());
+    match values {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Float => {
+            for &w in &p.data {
+                let x = f64::from_bits(w);
+                if !x.is_finite() {
+                    return Err("non-finite weight".into());
+                }
+                data.extend_from_slice(&x.to_le_bytes());
+            }
         }
-        data.extend(x.to_le_bytes());
+        _ => {
+            for v in values.iter() {
+                let V::Lit(L::Float(x)) = v else {
+                    return Err("expected untracked model weights".into());
+                };
+                if !x.is_finite() {
+                    return Err("non-finite weight".into());
+                }
+                data.extend_from_slice(&x.to_le_bytes());
+            }
+        }
     }
     super::array(data)
 }

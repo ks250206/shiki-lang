@@ -123,7 +123,7 @@ impl Inference {
                                 format!("no associated type {} for {owner}", p.item),
                             ));
                         };
-                        let vars = &g.implemented[&key].generics;
+                        let vars = &g.implemented[&key.0][&key.1].generics;
                         binding.substitute(&mut |t| match t {
                             Ty::Param(n) | Ty::ConstParam(n) => vars
                                 .iter()

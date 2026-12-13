@@ -15,6 +15,224 @@ pub struct Response {
   pub body: Array[Int],
 }
 
+// Standard HTTP response status codes (RFC 9110 / IANA registry) plus
+// `StatusCustom(Int)` for extension codes in 100..=999 (ADR 0093).
+pub enum StatusCode {
+  // 1xx Informational
+  StatusContinue,
+  StatusSwitchingProtocols,
+  StatusProcessing,
+  StatusEarlyHints,
+  // 2xx Success
+  StatusOk,
+  StatusCreated,
+  StatusAccepted,
+  StatusNonAuthoritativeInfo,
+  StatusNoContent,
+  StatusResetContent,
+  StatusPartialContent,
+  StatusMultiStatus,
+  StatusAlreadyReported,
+  StatusImUsed,
+  // 3xx Redirection
+  StatusMultipleChoices,
+  StatusMovedPermanently,
+  StatusFound,
+  StatusSeeOther,
+  StatusNotModified,
+  StatusUseProxy,
+  StatusTemporaryRedirect,
+  StatusPermanentRedirect,
+  // 4xx Client Error
+  StatusBadRequest,
+  StatusUnauthorized,
+  StatusPaymentRequired,
+  StatusForbidden,
+  StatusNotFound,
+  StatusMethodNotAllowed,
+  StatusNotAcceptable,
+  StatusProxyAuthRequired,
+  StatusRequestTimeout,
+  StatusConflict,
+  StatusGone,
+  StatusLengthRequired,
+  StatusPreconditionFailed,
+  StatusPayloadTooLarge,
+  StatusUriTooLong,
+  StatusUnsupportedMediaType,
+  StatusRangeNotSatisfiable,
+  StatusExpectationFailed,
+  StatusImATeapot,
+  StatusMisdirectedRequest,
+  StatusUnprocessableEntity,
+  StatusLocked,
+  StatusFailedDependency,
+  StatusTooEarly,
+  StatusUpgradeRequired,
+  StatusPreconditionRequired,
+  StatusTooManyRequests,
+  StatusRequestHeaderFieldsTooLarge,
+  StatusUnavailableForLegalReasons,
+  // 5xx Server Error
+  StatusInternalServerError,
+  StatusNotImplemented,
+  StatusBadGateway,
+  StatusServiceUnavailable,
+  StatusGatewayTimeout,
+  StatusHttpVersionNotSupported,
+  StatusVariantAlsoNegotiates,
+  StatusInsufficientStorage,
+  StatusLoopDetected,
+  StatusNotExtended,
+  StatusNetworkAuthenticationRequired,
+  // Non-standard extension status code (validated to 100..=999 by `status_from_code`).
+  StatusCustom(Int),
+}
+
+// Convert a 3-digit HTTP status code (100..=999) into its canonical `StatusCode`.
+pub fn status_from_code(code: Int) -> Result[StatusCode, String] {
+  if code < 100 || code > 999 {
+    return Err("HTTP status code must be in 100..=999")
+  }
+  Ok(match code {
+    100 => StatusContinue,
+    101 => StatusSwitchingProtocols,
+    102 => StatusProcessing,
+    103 => StatusEarlyHints,
+    200 => StatusOk,
+    201 => StatusCreated,
+    202 => StatusAccepted,
+    203 => StatusNonAuthoritativeInfo,
+    204 => StatusNoContent,
+    205 => StatusResetContent,
+    206 => StatusPartialContent,
+    207 => StatusMultiStatus,
+    208 => StatusAlreadyReported,
+    226 => StatusImUsed,
+    300 => StatusMultipleChoices,
+    301 => StatusMovedPermanently,
+    302 => StatusFound,
+    303 => StatusSeeOther,
+    304 => StatusNotModified,
+    305 => StatusUseProxy,
+    307 => StatusTemporaryRedirect,
+    308 => StatusPermanentRedirect,
+    400 => StatusBadRequest,
+    401 => StatusUnauthorized,
+    402 => StatusPaymentRequired,
+    403 => StatusForbidden,
+    404 => StatusNotFound,
+    405 => StatusMethodNotAllowed,
+    406 => StatusNotAcceptable,
+    407 => StatusProxyAuthRequired,
+    408 => StatusRequestTimeout,
+    409 => StatusConflict,
+    410 => StatusGone,
+    411 => StatusLengthRequired,
+    412 => StatusPreconditionFailed,
+    413 => StatusPayloadTooLarge,
+    414 => StatusUriTooLong,
+    415 => StatusUnsupportedMediaType,
+    416 => StatusRangeNotSatisfiable,
+    417 => StatusExpectationFailed,
+    418 => StatusImATeapot,
+    421 => StatusMisdirectedRequest,
+    422 => StatusUnprocessableEntity,
+    423 => StatusLocked,
+    424 => StatusFailedDependency,
+    425 => StatusTooEarly,
+    426 => StatusUpgradeRequired,
+    428 => StatusPreconditionRequired,
+    429 => StatusTooManyRequests,
+    431 => StatusRequestHeaderFieldsTooLarge,
+    451 => StatusUnavailableForLegalReasons,
+    500 => StatusInternalServerError,
+    501 => StatusNotImplemented,
+    502 => StatusBadGateway,
+    503 => StatusServiceUnavailable,
+    504 => StatusGatewayTimeout,
+    505 => StatusHttpVersionNotSupported,
+    506 => StatusVariantAlsoNegotiates,
+    507 => StatusInsufficientStorage,
+    508 => StatusLoopDetected,
+    510 => StatusNotExtended,
+    511 => StatusNetworkAuthenticationRequired,
+    _ => StatusCustom(code),
+  })
+}
+
+pub fn status_code(status: StatusCode) -> Int {
+  match status {
+    StatusContinue => 100,
+    StatusSwitchingProtocols => 101,
+    StatusProcessing => 102,
+    StatusEarlyHints => 103,
+    StatusOk => 200,
+    StatusCreated => 201,
+    StatusAccepted => 202,
+    StatusNonAuthoritativeInfo => 203,
+    StatusNoContent => 204,
+    StatusResetContent => 205,
+    StatusPartialContent => 206,
+    StatusMultiStatus => 207,
+    StatusAlreadyReported => 208,
+    StatusImUsed => 226,
+    StatusMultipleChoices => 300,
+    StatusMovedPermanently => 301,
+    StatusFound => 302,
+    StatusSeeOther => 303,
+    StatusNotModified => 304,
+    StatusUseProxy => 305,
+    StatusTemporaryRedirect => 307,
+    StatusPermanentRedirect => 308,
+    StatusBadRequest => 400,
+    StatusUnauthorized => 401,
+    StatusPaymentRequired => 402,
+    StatusForbidden => 403,
+    StatusNotFound => 404,
+    StatusMethodNotAllowed => 405,
+    StatusNotAcceptable => 406,
+    StatusProxyAuthRequired => 407,
+    StatusRequestTimeout => 408,
+    StatusConflict => 409,
+    StatusGone => 410,
+    StatusLengthRequired => 411,
+    StatusPreconditionFailed => 412,
+    StatusPayloadTooLarge => 413,
+    StatusUriTooLong => 414,
+    StatusUnsupportedMediaType => 415,
+    StatusRangeNotSatisfiable => 416,
+    StatusExpectationFailed => 417,
+    StatusImATeapot => 418,
+    StatusMisdirectedRequest => 421,
+    StatusUnprocessableEntity => 422,
+    StatusLocked => 423,
+    StatusFailedDependency => 424,
+    StatusTooEarly => 425,
+    StatusUpgradeRequired => 426,
+    StatusPreconditionRequired => 428,
+    StatusTooManyRequests => 429,
+    StatusRequestHeaderFieldsTooLarge => 431,
+    StatusUnavailableForLegalReasons => 451,
+    StatusInternalServerError => 500,
+    StatusNotImplemented => 501,
+    StatusBadGateway => 502,
+    StatusServiceUnavailable => 503,
+    StatusGatewayTimeout => 504,
+    StatusHttpVersionNotSupported => 505,
+    StatusVariantAlsoNegotiates => 506,
+    StatusInsufficientStorage => 507,
+    StatusLoopDetected => 508,
+    StatusNotExtended => 510,
+    StatusNetworkAuthenticationRequired => 511,
+    StatusCustom(code) => code,
+  }
+}
+
+pub fn response(status: StatusCode, body: Array[Int]) -> Response {
+  Response { status: status_code(status), headers: [], body: body }
+}
+
 pub fn request(method: String, path: String) -> Request {
   Request { method: method, path: path, headers: [], body: [] }
 }
@@ -38,6 +256,7 @@ pub fn with_header(response: Response, name: String, value: String) -> Response 
 }
 
 fn ascii_lower(text: String) -> String {
+  if text.is_ascii() && text.byte_len() <= 524288 { return text.to_lower() }
   let mut raw = bytes.utf8(text).unwrap_or([])
   let mut changed = false
   for i in 0..<raw.len() {
@@ -51,19 +270,31 @@ fn ascii_lower(text: String) -> String {
 }
 
 pub fn header_values(headers: Array[(String, String)], name: String) -> Array[String] {
-  let key = ascii_lower(name)
-  let mut result: Deque[String] = Deque.new()
+  let name_ascii = name.is_ascii()
+  let key = if name_ascii { "" } else { ascii_lower(name) }
+  let mut result: Array[String] = []
   for pair in headers {
-    if ascii_lower(pair.0) == key {
-      result = result.push_back(pair.1)
+    let matched = if name_ascii && pair.0.is_ascii() {
+      pair.0.eq_ignore_case(name)
+    } else if name_ascii {
+      ascii_lower(pair.0) == ascii_lower(name)
+    } else {
+      ascii_lower(pair.0) == key
+    }
+    if matched {
+      result = result.push(pair.1)
     }
   }
-  result.iter().collect()
+  result
 }
 
 pub fn route(method: String, path: String, handle: fn(Request) -> Response, fallback: fn(Request) -> Response) -> fn(Request) -> Response {
   fn(req: Request) {
-    if req.method == method && req.path.split("?")[0] == path {
+    let req_path = match req.path.split_once("?") {
+      Some(p) => p.0,
+      None => req.path,
+    }
+    if req.method == method && req_path == path {
       handle(req)
     } else {
       fallback(req)
@@ -109,20 +340,10 @@ fn component(s: String, form: Bool) -> Result[String, String] {
 
 pub fn query(req: Request) -> Result[Array[(String, String)], String] {
   if req.path.byte_len() > 8192 || req.path.contains("#") { return Err("invalid request target") }
-  let parts = req.path.split("?")
-  if parts.len() <= 1 { return Ok([]) }
-  let mut fields: Deque[(String, String)] = Deque.new()
-  let tail = parts.iter().skip(1).collect().join("?")
-  for part in tail.split("&") {
-    if !part.is_empty() {
-      if fields.len() >= 256 { return Err("too many query parameters") }
-      let pair = part.split("=")
-      let key = component(pair[0], true)?
-      let value = component(pair.iter().skip(1).collect().join("="), true)?
-      fields = fields.push_back((key, value))
-    }
+  match req.path.split_once("?") {
+    None => Ok([]),
+    Some(parts) => WebFormat.query(parts.1),
   }
-  Ok(fields.iter().collect())
 }
 
 pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String, String)]], String] {
@@ -131,29 +352,33 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
   }
   if !req.path.starts_with("/") || req.path.byte_len() > 8192 || req.path.contains("#") { return Err("invalid request target") }
   let keys = pattern.split("/")
-  let values = req.path.split("?")[0].split("/")
+  let req_path = match req.path.split_once("?") {
+    Some(p) => p.0,
+    None => req.path,
+  }
+  let values = req_path.split("/")
   let mut matched = keys.len() == values.len()
-  let mut fields: Deque[(String, String)] = Deque.new()
+  let mut fields: Array[(String, String)] = []
   for i in 0..<keys.len() {
     let key = keys[i]
-    let value = component(values.get(i).unwrap_or(""), false)?
+    let raw_val = values.get(i).unwrap_or("")
+    let value = if raw_val.contains("%") { WebFormat.decode(raw_val)? } else { raw_val }
     if key.contains("{") || key.contains("}") {
-      let raw = bytes.utf8(key)?
-      if raw.len() < 3 || raw[0] != 123 || raw[raw.len() - 1] != 125 { return Err("invalid path parameter") }
-      let name = bytes.from_utf8(raw.iter().skip(1).take(raw.len() - 2).collect())?
+      if !key.starts_with("{") || !key.ends_with("}") || key.byte_len() < 3 { return Err("invalid path parameter") }
+      let name = key.substring(1, key.len() - 1).unwrap_or("")
       if name.contains("{") || name.contains("}") || name.trim() != name { return Err("invalid path parameter") }
       if fields.len() >= 256 { return Err("too many path parameters") }
-      for field in fields.iter() {
+      for field in fields {
         if field.0 == name { return Err("duplicate path parameter") }
       }
       if value.is_empty() { matched = false }
-      fields = fields.push_back((name, value))
+      fields = fields.push((name, value))
     } else if key != value {
       matched = false
     }
   }
   if !matched { return Ok(None) }
-  Ok(Some(fields.iter().collect()))
+  Ok(Some(fields))
 }
 
 pub fn route_params(method: String, pattern: String, handle: fn(Request, Array[(String, String)]) -> Response, fallback: fn(Request) -> Response) -> fn(Request) -> Response {
@@ -219,20 +444,24 @@ pub fn form(req: Request, limit: Int) -> Result[Array[Part], String] {
 }
 
 pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
-  let mut out: Deque[(String, String)] = Deque.new()
+  let mut out: Array[(String, String)] = []
   let mut size = 0
   for field in header_values(req.headers, "cookie") {
     size += field.byte_len()
     if size > 8192 { return Err("cookie headers too large") }
     for part in field.split(";") {
-      let fields = part.trim().split("=")
-      if fields.len() < 2 || out.len() >= 128 { return Err("invalid cookie header") }
-      let value = fields.iter().skip(1).collect().join("=")
-      let _ = WebFormat.cookie(fields[0], value)?
-      out = out.push_back((fields[0], value))
+      let trimmed = part.trim()
+      match trimmed.split_once("=") {
+        None => return Err("invalid cookie header"),
+        Some(pair) => {
+          if out.len() >= 128 { return Err("invalid cookie header") }
+          let _ = WebFormat.cookie(pair.0, pair.1)?
+          out = out.push(pair)
+        }
+      }
     }
   }
-  Ok(out.iter().collect())
+  Ok(out)
 }
 
 pub fn set_cookie(response: Response, name: String, value: String, max_age: Int) -> Result[Response, String] {
@@ -309,9 +538,17 @@ pub fn with_json_body(req: Request, encoded: String) -> Result[Request, String] 
 }
 
 pub fn header(headers: Array[(String, String)], name: String) -> Option[String] {
-  let key = ascii_lower(name)
+  let name_ascii = name.is_ascii()
+  let key = if name_ascii { "" } else { ascii_lower(name) }
   for pair in headers {
-    if ascii_lower(pair.0) == key {
+    let matched = if name_ascii && pair.0.is_ascii() {
+      pair.0.eq_ignore_case(name)
+    } else if name_ascii {
+      ascii_lower(pair.0) == ascii_lower(name)
+    } else {
+      ascii_lower(pair.0) == key
+    }
+    if matched {
       return Some(pair.1)
     }
   }
@@ -330,25 +567,71 @@ pub fn with_cors(response: Response, allow_origin: String, allow_methods: String
 }
 
 pub fn status_text(status: Int) -> String {
-  if status == 200 { return "OK" }
-  if status == 201 { return "Created" }
-  if status == 204 { return "No Content" }
-  if status == 301 { return "Moved Permanently" }
-  if status == 302 { return "Found" }
-  if status == 304 { return "Not Modified" }
-  if status == 400 { return "Bad Request" }
-  if status == 401 { return "Unauthorized" }
-  if status == 403 { return "Forbidden" }
-  if status == 404 { return "Not Found" }
-  if status == 405 { return "Method Not Allowed" }
-  if status == 409 { return "Conflict" }
-  if status == 413 { return "Payload Too Large" }
-  if status == 422 { return "Unprocessable Entity" }
-  if status == 429 { return "Too Many Requests" }
-  if status == 500 { return "Internal Server Error" }
-  if status == 502 { return "Bad Gateway" }
-  if status == 503 { return "Service Unavailable" }
-  "Unknown"
+  match status {
+    100 => "Continue",
+    101 => "Switching Protocols",
+    102 => "Processing",
+    103 => "Early Hints",
+    200 => "OK",
+    201 => "Created",
+    202 => "Accepted",
+    203 => "Non-Authoritative Information",
+    204 => "No Content",
+    205 => "Reset Content",
+    206 => "Partial Content",
+    207 => "Multi-Status",
+    208 => "Already Reported",
+    226 => "IM Used",
+    300 => "Multiple Choices",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    305 => "Use Proxy",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    402 => "Payment Required",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    406 => "Not Acceptable",
+    407 => "Proxy Authentication Required",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    410 => "Gone",
+    411 => "Length Required",
+    412 => "Precondition Failed",
+    413 => "Payload Too Large",
+    414 => "URI Too Long",
+    415 => "Unsupported Media Type",
+    416 => "Range Not Satisfiable",
+    417 => "Expectation Failed",
+    418 => "I'm a teapot",
+    421 => "Misdirected Request",
+    422 => "Unprocessable Entity",
+    423 => "Locked",
+    424 => "Failed Dependency",
+    425 => "Too Early",
+    426 => "Upgrade Required",
+    428 => "Precondition Required",
+    429 => "Too Many Requests",
+    431 => "Request Header Fields Too Large",
+    451 => "Unavailable For Legal Reasons",
+    500 => "Internal Server Error",
+    501 => "Not Implemented",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    504 => "Gateway Timeout",
+    505 => "HTTP Version Not Supported",
+    506 => "Variant Also Negotiates",
+    507 => "Insufficient Storage",
+    508 => "Loop Detected",
+    510 => "Not Extended",
+    511 => "Network Authentication Required",
+    _ => "Unknown",
+  }
 }
 
 pub struct CorsOptions {
@@ -386,10 +669,64 @@ impl Request {
   pub fn with_json_body(self: Self, encoded: String) -> Result[Self, String] { with_json_body(self, encoded) }
 }
 
+impl StatusCode {
+  pub fn code(self: Self) -> Int { status_code(self) }
+  pub fn normalize(self: Self) -> Result[Self, String] { status_from_code(status_code(self)) }
+  pub fn reason(self: Self) -> String { status_text(status_code(self)) }
+  pub fn is_informational(self: Self) -> Bool {
+    let c = status_code(self)
+    c >= 100 && c < 200
+  }
+  pub fn is_success(self: Self) -> Bool {
+    let c = status_code(self)
+    c >= 200 && c < 300
+  }
+  pub fn is_redirection(self: Self) -> Bool {
+    let c = status_code(self)
+    c >= 300 && c < 400
+  }
+  pub fn is_client_error(self: Self) -> Bool {
+    let c = status_code(self)
+    c >= 400 && c < 500
+  }
+  pub fn is_server_error(self: Self) -> Bool {
+    let c = status_code(self)
+    c >= 500 && c < 600
+  }
+  pub fn is_error(self: Self) -> Bool {
+    let c = status_code(self)
+    c >= 400 && c < 600
+  }
+  pub fn allows_body(self: Self) -> Bool {
+    let c = status_code(self)
+    c >= 200 && c <= 999 && c != 204 && c != 205 && c != 304
+  }
+  pub fn to_string(self: Self) -> String {
+    let c = status_code(self)
+    let r = status_text(c)
+    if r == "Unknown" { c.to_string() } else { c.to_string() + " " + r }
+  }
+  pub fn empty(self: Self) -> Response { empty(status_code(self)) }
+  pub fn text(self: Self, value: String) -> Result[Response, String] { text(status_code(self), value) }
+  pub fn json(self: Self, encoded: String) -> Result[Response, String] { json(status_code(self), encoded) }
+  pub fn html(self: Self, value: String) -> Result[Response, String] { html(status_code(self), value) }
+  pub fn redirect(self: Self, location: String) -> Result[Response, String] { redirect(status_code(self), location) }
+}
+
 impl Response {
+  pub fn status_code(self: Self) -> Result[StatusCode, String] { status_from_code(self.status) }
+  pub fn status_text(self: Self) -> String { status_text(self.status) }
   pub fn header(self: Self, name: String) -> Option[String] { header(self.headers, name) }
   pub fn header_values(self: Self, name: String) -> Array[String] { header_values(self.headers, name) }
+  pub fn is_informational(self: Self) -> Bool { self.status >= 100 && self.status < 200 }
   pub fn is_success(self: Self) -> Bool { self.status >= 200 && self.status < 300 }
+  pub fn is_redirection(self: Self) -> Bool { self.status >= 300 && self.status < 400 }
+  pub fn is_client_error(self: Self) -> Bool { self.status >= 400 && self.status < 500 }
+  pub fn is_server_error(self: Self) -> Bool { self.status >= 500 && self.status < 600 }
+  pub fn is_error(self: Self) -> Bool { self.status >= 400 && self.status < 600 }
+  pub fn with_status(self: Self, status: StatusCode) -> Self {
+    Response { status: status_code(status), headers: self.headers, body: self.body }
+  }
   pub fn with_header(self: Self, name: String, value: String) -> Self { with_header(self, name, value) }
   pub fn set_cookie(self: Self, name: String, value: String, max_age: Int) -> Result[Self, String] { set_cookie(self, name, value, max_age) }
   pub fn set_cookie_with(self: Self, name: String, value: String, opts: CookieOptions) -> Result[Self, String] { set_cookie_with(self, name, value, opts) }

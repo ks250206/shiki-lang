@@ -1,7 +1,7 @@
 //! Keep a nonblocking OS socket between calls. Each task attaches a clone
 //! to its own reactor, so shutdown on any alias also wakes active readers.
 use crate::host::{
-    Control, LIMIT, Policy, Result, Value, array,
+    Control, LIMIT, Policy, Result, Value, array_len,
     io::{self, Scan},
     string,
     sync::handle,
@@ -140,7 +140,7 @@ impl Stream {
         let data = if let Value::Lit(Literal::String(s)) = value {
             s.as_bytes()
         } else {
-            if array(value).len() > LIMIT {
+            if array_len(value) > LIMIT {
                 return Err("write exceeds 64 KiB".into());
             }
             owned = crate::standard::bytes(value)?;

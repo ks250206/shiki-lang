@@ -551,7 +551,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
 | std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |
 | std.async, std.sync | Task、Channel、Cancellation、同期 |
-| std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP、WS クライアント/サーバー |
+| std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP（`StatusCode` enum を含む、ADR 0093）、WS クライアント/サーバー |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
 | std.math, std.units, std.stats | 数値、単位、統計、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |

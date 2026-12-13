@@ -5,7 +5,7 @@ mod shared;
 pub(crate) mod streams;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 pub struct Checked<'a> {
     #[cfg(not(target_family = "wasm"))]
@@ -16,7 +16,7 @@ pub struct Checked<'a> {
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
     pub(crate) program: &'a Program,
-    types: BTreeMap<Span, Ty>,
+    types: HashMap<Span, Ty>,
     definitions: HashMap<Span, Span>,
     trait_objects: HashSet<Span>,
 }
@@ -226,7 +226,7 @@ fn infer_program<'a>(
     let mut codecs = HashMap::new();
     let mut identities = HashMap::new();
     let mut literals = HashMap::new();
-    let mut types = BTreeMap::new();
+    let mut types = HashMap::with_capacity(program.functions.len() * 24 + 64);
     let mut trait_objects = HashSet::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
@@ -302,9 +302,9 @@ fn infer_program<'a>(
                 in_loop: LoopTarget::Outside,
                 moved: HashSet::new(),
                 repeat_base: 0,
-                locals: vec![HashMap::new()],
+                locals: Vec::with_capacity(16),
                 inf: Inference::default(),
-                types: BTreeMap::new(),
+                types: Vec::with_capacity(32),
                 dyn_markers: vec![],
                 erased: false,
             };
@@ -333,16 +333,14 @@ fn infer_program<'a>(
                 checker.expect(m, &Ty::Int)?;
                 checker.measure = false;
             }
-            checker.locals.push(HashMap::new());
+            let ensures_base = checker.locals.len();
             checker
                 .locals
-                .last_mut()
-                .unwrap()
-                .insert("result".into(), (sig.result.clone(), false, f.name.span));
+                .push(("result".into(), sig.result.clone(), false, f.name.span));
             for post in &f.ensures {
                 checker.expect(post, &Ty::Bool)?;
             }
-            checker.locals.pop();
+            checker.locals.truncate(ensures_base);
             // A ghost body is a specification expression (ADR 0074).
             checker.contract = f.ghost || f.name.text.ends_with("@try_from");
             if f.extern_c {
@@ -484,7 +482,27 @@ fn infer_program<'a>(
             let mut erased =
                 checker.erased || sig.params.iter().chain([&sig.result]).any(Ty::mentions_dyn);
             for (span, ty) in checker.types {
-                let ty = checker.inf.resolve(&ty);
+                let is_simple_scalar = matches!(
+                    ty,
+                    Ty::Int
+                        | Ty::F64
+                        | Ty::Bool
+                        | Ty::Char
+                        | Ty::String
+                        | Ty::Unit
+                        | Ty::Never
+                        | Ty::Fixed(_)
+                        | Ty::Narrow(_)
+                );
+                if is_simple_scalar {
+                    types.insert(span, ty);
+                    continue;
+                }
+                let ty = if ty.ambiguous() {
+                    checker.inf.resolve(&ty)
+                } else {
+                    ty
+                };
                 erased |= ty.mentions_dyn();
                 if ty.ambiguous() {
                     return Err(Diagnostic::new(
@@ -661,9 +679,9 @@ struct Checker<'a> {
     moved: HashSet<Span>,
     repeat_base: usize,
     definitions: &'a mut HashMap<Span, Span>,
-    locals: Vec<HashMap<String, (Ty, bool, Span)>>,
+    locals: Vec<(String, Ty, bool, Span)>,
     inf: Inference,
-    types: BTreeMap<Span, Ty>,
+    types: Vec<(Span, Ty)>,
     // Send and Sync promised by trait objects, checked after inference.
     dyn_markers: Vec<(Span, Ty, &'static str)>,
     // Some expected type or coercion in this function mentioned a trait
@@ -684,7 +702,7 @@ fn builds(expected: &Ty, method: &str) -> bool {
 // Checker state a speculative call may change (see `adopted`).
 struct Snapshot {
     inf: Inference,
-    locals: Vec<HashMap<String, (Ty, bool, Span)>>,
+    locals: Vec<(String, Ty, bool, Span)>,
     moved: HashSet<Span>,
     result: Ty,
     effects: EffectRow,
@@ -692,7 +710,7 @@ struct Snapshot {
     flags: [bool; 7],
     repeat_base: usize,
     generator_or_defer: Option<Span>,
-    lengths: [usize; 11],
+    lengths: [usize; 12],
 }
 
 // A single value binds one parameter, Unit binds none. Each statement
@@ -885,11 +903,7 @@ impl Checker<'_> {
         if target == "std" {
             return "; import a standard module first, as in 'import std.stats as stats'".into();
         }
-        let mut names: Vec<String> = self
-            .locals
-            .iter()
-            .flat_map(|scope| scope.keys().cloned())
-            .collect();
+        let mut names: Vec<String> = self.locals.iter().map(|(n, ..)| n.clone()).collect();
         names.extend(declared.filter(|k| !k.contains('.')));
         names.extend(self.globals.variants.keys().cloned());
         // Internal bindings are never spelled in source.
@@ -999,21 +1013,28 @@ impl Checker<'_> {
             ));
         }
         if name.text != "_" {
-            self.types.insert(name.span, ty.clone());
+            self.types.push((name.span, ty.clone()));
             self.definitions.insert(name.span, name.span);
             self.locals
-                .last_mut()
-                .unwrap()
-                .insert(name.text.clone(), (ty, mutable, name.span));
+                .push((name.text.clone(), ty, mutable, name.span));
         }
     }
+    fn expr_type(&self, span: Span) -> &Ty {
+        &self
+            .types
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == span)
+            .expect("checked expression type")
+            .1
+    }
     fn lookup(&mut self, name: &Name) -> Fallible<Option<(Ty, bool)>> {
-        let Some((level, (ty, mutable, decl))) = self
+        let Some((level, (_, ty, mutable, decl))) = self
             .locals
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(i, s)| s.get(&name.text).map(|binding| (i, binding)))
+            .find(|(_, (n, ..))| n == &name.text)
         else {
             return Ok(None);
         };
@@ -1076,17 +1097,10 @@ impl Checker<'_> {
     }
 
     fn set_hint(&mut self, expected: &Ty) {
-        fn literal_target(ty: &Ty) -> bool {
-            match ty {
-                Ty::Fixed(_) => true,
-                Ty::Array(item) => literal_target(item),
-                _ => false,
-            }
-        }
-        let expected = self.inf.resolve(expected);
-        let erased = expected.mentions_dyn();
+        let erased = self.inf.mentions_dyn_ref(expected);
         self.erased |= erased;
-        self.hint = (erased || literal_target(&expected)).then_some(expected);
+        self.hint =
+            (erased || self.inf.literal_target_ref(expected)).then(|| self.inf.resolve(expected));
     }
 
     // An in-range literal takes the expected width; any other is SHK-T001.
@@ -1253,12 +1267,13 @@ impl Checker<'_> {
                 self.ordered_keys.len(),
                 self.holes.len(),
                 self.dyn_markers.len(),
+                self.types.len(),
             ],
         }
     }
 
-    // Span-keyed tables (types, definitions, captures) are overwritten when
-    // the same expressions are checked again.
+    // Span-keyed tables (definitions, captures) are overwritten when
+    // the same expressions are checked again; `types` is truncated cleanly.
     fn restore(&mut self, s: Snapshot) {
         self.inf = s.inf;
         self.locals = s.locals;
@@ -1289,6 +1304,7 @@ impl Checker<'_> {
             ordered,
             holes,
             markers,
+            types_len,
         ] = s.lengths;
         self.closures.truncate(closures);
         self.comparisons.truncate(comparisons);
@@ -1301,11 +1317,27 @@ impl Checker<'_> {
         self.ordered_keys.truncate(ordered);
         self.holes.truncate(holes);
         self.dyn_markers.truncate(markers);
+        self.types.truncate(types_len);
         self.hint = None;
     }
 
     fn join(&mut self, a: Ty, b: Ty, span: Span) -> Fallible<Ty> {
-        self.join_all(vec![(a, span), (b, span)])
+        if a == b && !matches!(a, Ty::Var(_) | Ty::Dyn(..)) {
+            return Ok(a);
+        }
+        if a == Ty::Never {
+            return Ok(b);
+        }
+        if b == Ty::Never {
+            return Ok(a);
+        }
+        let ra = self.inf.follow(&a);
+        let rb = self.inf.follow(&b);
+        if matches!(ra, Ty::Dyn(..)) || matches!(rb, Ty::Dyn(..)) {
+            return self.join_all(vec![(a, span), (b, span)]);
+        }
+        self.inf.unify(&a, &b, span)?;
+        Ok(self.inf.resolve(&a))
     }
 
     // The common type of several branches, in order. A branch that already
@@ -1358,7 +1390,7 @@ impl Checker<'_> {
         item: Option<&Ty>,
         hint: Option<Ty>,
     ) -> Fallible<Ty> {
-        self.locals.push(HashMap::new());
+        let base = self.locals.len();
         let mut diverges = false;
         for stmt in statements {
             if !self.recovery.skipped.is_empty()
@@ -1374,7 +1406,7 @@ impl Checker<'_> {
                     } else {
                         self.expr(value)?
                     };
-                    self.pattern(pattern, &ty, &mut HashSet::new())?;
+                    self.bind_pattern(pattern, &ty)?;
                     coverage::irrefutable(self.globals, pattern)?;
                     ty
                 }
@@ -1468,7 +1500,7 @@ impl Checker<'_> {
         } else {
             Ty::Unit
         };
-        self.locals.pop();
+        self.locals.truncate(base);
         Ok(if diverges { Ty::Never } else { result })
     }
 
@@ -1528,7 +1560,7 @@ impl Checker<'_> {
             ExprKind::Call(_, args)
                 if guarded
                     && matches!(
-                        self.inf.resolve(&self.types[&args[0].span]),
+                        self.inf.resolve(self.expr_type(args[0].span)),
                         Ty::Shared("Mutex", _)
                     ) =>
             {
@@ -1545,7 +1577,8 @@ impl Checker<'_> {
         for arg in args {
             // Named async callbacks have no captures. Ordinary function
             // values may close over non-transferable resources.
-            if matches!(&self.types[&arg.span], Ty::Function(_,_,row) if row.async_callback)
+            let arg_ty = self.expr_type(arg.span);
+            if matches!(arg_ty, Ty::Function(_,_,row) if row.async_callback)
                 && let ExprKind::Var(n) = &arg.kind
                 && self.globals.functions.get(&n.text).is_some_and(|sig| {
                     self.definitions.get(&n.span) == Some(&sig.function.name.span)
@@ -1553,8 +1586,7 @@ impl Checker<'_> {
             {
                 continue;
             }
-            self.transfers
-                .push((arg.span, self.types[&arg.span].clone(), true));
+            self.transfers.push((arg.span, arg_ty.clone(), true));
         }
         self.transfers.push((expr.span, result.clone(), false));
         Ok(result)
@@ -2481,7 +2513,7 @@ impl Checker<'_> {
             && let Some(decl) = self.globals.field_declaration(record, &field.text)
         {
             self.definitions.insert(field.span, decl);
-            self.types.insert(field.span, ty.clone());
+            self.types.push((field.span, ty.clone()));
         }
     }
 
@@ -2870,8 +2902,8 @@ impl Checker<'_> {
                 "closure uses an unbound effect row",
             ));
         }
-        self.closures.push((span, self.locals.len()));
-        self.locals.push(HashMap::new());
+        let base = self.locals.len();
+        self.closures.push((span, base));
         let mut names = HashSet::new();
         let mut params = vec![];
         for (name, t) in &c.params {
@@ -2899,13 +2931,39 @@ impl Checker<'_> {
         self.result = result;
 
         self.contract = contract;
-        self.locals.pop();
+        self.locals.truncate(base);
         self.closures.pop();
         Ok(Ty::Function(
             params,
             Box::new(self.inf.resolve(&expected)),
             c.effects.clone(),
         ))
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern, ty: &Ty) -> Fallible<()> {
+        match &pat.kind {
+            PatKind::Wild => Ok(()),
+            PatKind::Bind(n) => {
+                self.bind(n, ty.clone(), false);
+                Ok(())
+            }
+            PatKind::Lit(l) => self.inf.unify(ty, &Ty::of(l), pat.span),
+            PatKind::Variant(n, fields)
+                if fields.len() <= 1
+                    && fields.iter().all(|f| {
+                        matches!(f.kind, PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_))
+                    }) =>
+            {
+                let (owner, params) = self.globals.constructor(n, &mut self.inf, fields.len())?;
+                self.inf.unify(ty, &owner, pat.span)?;
+                arity(n, params.len(), fields.len())?;
+                for (p, t) in fields.iter().zip(params) {
+                    self.bind_pattern(p, &self.inf.resolve(&t))?;
+                }
+                Ok(())
+            }
+            PatKind::Variant(..) => self.pattern(pat, ty, &mut HashSet::new()),
+        }
     }
 
     fn pattern(&mut self, pat: &Pattern, ty: &Ty, names: &mut HashSet<String>) -> Fallible<()> {
@@ -3092,7 +3150,7 @@ impl Checker<'_> {
                     self.definitions.insert(n.span, sig.function.name.span);
                     sig.instantiate(&mut self.inf, n.span, &[])
                 }
-                Some((ty, _)) => self.inf.resolve(&ty),
+                Some((ty, _)) => ty,
                 None if matches!(
                     n.text.as_str(),
                     "Int.MIN" | "Int.MAX" | "I64.MIN" | "I64.MAX"
@@ -3419,16 +3477,16 @@ impl Checker<'_> {
                     Ty::Never => &Ty::Never,
                     _ => return Err(invalid(items.span, "for", &source)),
                 };
-                self.locals.push(HashMap::new());
-                let previous = std::mem::replace(&mut self.repeat_base, self.locals.len() - 1);
-                self.pattern(pattern, element, &mut HashSet::new())?;
+                let base = self.locals.len();
+                let previous = std::mem::replace(&mut self.repeat_base, base);
+                self.bind_pattern(pattern, element)?;
                 coverage::irrefutable(self.globals, pattern)?;
                 self.loop_spec(spec)?;
                 let outer_loop = std::mem::replace(&mut self.in_loop, LoopTarget::Unit);
                 self.expect_flow(body, &Ty::Unit, item)?;
                 self.repeat_base = previous;
                 self.in_loop = outer_loop;
-                self.locals.pop();
+                self.locals.truncate(base);
                 if source == Ty::Never {
                     Ty::Never
                 } else {
@@ -3467,8 +3525,8 @@ impl Checker<'_> {
                 let mut after = before.clone();
                 for arm in arms {
                     self.moved.clone_from(&before);
-                    self.locals.push(HashMap::new());
-                    self.pattern(&arm.pattern, &ty, &mut HashSet::new())?;
+                    let base = self.locals.len();
+                    self.bind_pattern(&arm.pattern, &ty)?;
                     if let Some(g) = &arm.guard {
                         // A failed guard may rebind the same payload in the next arm.
                         let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
@@ -3481,7 +3539,7 @@ impl Checker<'_> {
                         after.extend(self.moved.drain());
                     }
                     bodies.push((body, arm.body.span));
-                    self.locals.pop();
+                    self.locals.truncate(base);
                 }
                 self.moved = after;
                 // Join after all arms, so an arm that is a trait object
@@ -3532,12 +3590,12 @@ impl Checker<'_> {
                 }
                 // The body is a specification even inside assert: it must not
                 // change executable state, because execution skips it.
-                self.locals.push(HashMap::new());
+                let base = self.locals.len();
                 self.bind(name, bound, false);
                 let before = std::mem::replace(&mut self.contract, true);
                 let body_ty = self.expect(body, &Ty::Bool);
                 self.contract = before;
-                self.locals.pop();
+                self.locals.truncate(base);
                 body_ty?;
                 Ty::Bool
             }
@@ -3555,7 +3613,7 @@ impl Checker<'_> {
         };
         // The expression keeps its concrete type. Its context sees the
         // trait object it was coerced to (ADR 0080).
-        self.types.insert(span, ty.clone());
+        self.types.push((span, ty.clone()));
         match hint {
             Some(target) => self.coerce(&target, ty, span),
             None => Ok(ty),

@@ -11,20 +11,15 @@ fn is_ascii_lower(c: Char) -> Bool { c >= 'a' && c <= 'z' }
 fn is_ascii_digit(c: Char) -> Bool { c >= '0' && c <= '9' }
 fn is_ascii_alnum(c: Char) -> Bool { is_ascii_upper(c) || is_ascii_lower(c) || is_ascii_digit(c) }
 
-fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
-  if start >= end { return "" }
-  cs.slice(start, end).unwrap().iter().map(fn(c: Char) { c.to_string() }).collect().join("")
-}
-
 fn split_words(s: String) -> Array[String] {
   let cs = s.chars().collect()
-  let mut words: Deque[String] = Deque.new()
+  let mut words: Array[String] = []
   let mut start = -1
   for i in 0..<cs.len() {
     let c = cs[i]
     if !is_ascii_alnum(c) {
       if start >= 0 {
-        words = words.push_back(slice_chars(cs, start, i))
+        words = words.push(s.substring(start, i).unwrap_or(""))
         start = -1
       }
     } else {
@@ -33,7 +28,7 @@ fn split_words(s: String) -> Array[String] {
         (i > 0 && is_ascii_upper(cs[i - 1]) && i + 1 < cs.len() && is_ascii_lower(cs[i + 1]))
       )
       if split_camel {
-        words = words.push_back(slice_chars(cs, start, i))
+        words = words.push(s.substring(start, i).unwrap_or(""))
         start = i
       } else if start < 0 {
         start = i
@@ -41,9 +36,9 @@ fn split_words(s: String) -> Array[String] {
     }
   }
   if start >= 0 {
-    words = words.push_back(slice_chars(cs, start, cs.len()))
+    words = words.push(s.substring(start, cs.len()).unwrap_or(""))
   }
-  words.iter().collect()
+  words
 }
 
 fn capitalize(word: String) -> String {
@@ -121,7 +116,7 @@ fn char_display_width(c: Char) -> Int {
 
 pub fn display_width(s: String) -> Int {
   let mut width = 0
-  for c in s.chars().collect() {
+  for c in s.chars() {
     width += char_display_width(c)
   }
   width
@@ -254,6 +249,7 @@ pub fn diff_lines(old_lines: Array[String], new_lines: Array[String]) -> Result[
 
 // Natural sort comparator: compares embedded non-negative integers numerically (e.g. "file2" < "file10").
 pub fn natural_compare(a: String, b: String) -> Int {
+  if a == b { return 0 }
   let ac = a.chars().collect()
   let bc = b.chars().collect()
   let mut i = 0
@@ -264,16 +260,31 @@ pub fn natural_compare(a: String, b: String) -> Int {
       while ni < ac.len() && is_ascii_digit(ac[ni]) { ni += 1 }
       let mut nj = j
       while nj < bc.len() && is_ascii_digit(bc[nj]) { nj += 1 }
-      let sa = a.substring(i, ni).unwrap_or("")
-      let sb = b.substring(j, nj).unwrap_or("")
-      match (sa.to_int(), sb.to_int()) {
-        (Some(va), Some(vb)) => {
-          if va < vb { return -1 }
-          if va > vb { return 1 }
+      if ni - i <= 18 && nj - j <= 18 {
+        let mut i0 = i
+        while i0 < ni && ac[i0] == '0' { i0 += 1 }
+        let mut j0 = j
+        while j0 < nj && bc[j0] == '0' { j0 += 1 }
+        let la = ni - i0
+        let lb = nj - j0
+        if la < lb { return -1 }
+        if la > lb { return 1 }
+        for k in 0..<la {
+          if ac[i0 + k] < bc[j0 + k] { return -1 }
+          if ac[i0 + k] > bc[j0 + k] { return 1 }
         }
-        _ => {
-          if sa < sb { return -1 }
-          if sa > sb { return 1 }
+      } else {
+        let sa = a.substring(i, ni).unwrap_or("")
+        let sb = b.substring(j, nj).unwrap_or("")
+        match (sa.to_int(), sb.to_int()) {
+          (Some(va), Some(vb)) => {
+            if va < vb { return -1 }
+            if va > vb { return 1 }
+          }
+          _ => {
+            if sa < sb { return -1 }
+            if sa > sb { return 1 }
+          }
         }
       }
       i = ni

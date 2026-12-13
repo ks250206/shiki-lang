@@ -52,6 +52,45 @@ fn field[T](s: Series[T], dtype: String, n: Int) -> Result[Field, String] {
   Ok(Field { name: s.name, dtype: dtype, nullable: s.nullable })
 }
 
+// Schema-only frame builder for operations whose columns already come from
+// validated DataFrames (select, filter, head, sort_by, join, drop, rename).
+fn trusted_frame(columns: Array[Column]) -> Result[DataFrame, String] {
+  if columns.is_empty() || columns.len() > 64 {
+    return Err("expected 1..64 columns")
+  }
+  let n = match columns[0] {
+    Strings(s) => s.values.len(),
+    Ints(s) => s.values.len(),
+    Floats(s) => s.values.len(),
+    Bools(s) => s.values.len(),
+  }
+  if n > 65536 / columns.len() {
+    return Err("table exceeds 65536 cells")
+  }
+  let mut names: Set[String] = Set.new()
+  let mut fields: Array[Field] = []
+  for c in columns {
+    let (name, dtype, nullable, len) = match c {
+      Strings(s) => (s.name, "String", s.nullable, s.values.len()),
+      Ints(s) => (s.name, "Int", s.nullable, s.values.len()),
+      Floats(s) => (s.name, "F64", s.nullable, s.values.len()),
+      Bools(s) => (s.name, "Bool", s.nullable, s.values.len()),
+    }
+    if name.is_empty() || name.byte_len() > 256 {
+      return Err("invalid column name")
+    }
+    if len != n {
+      return Err("column length mismatch: " + name)
+    }
+    if names.contains(name) {
+      return Err("duplicate column: " + name)
+    }
+    names = names.insert(name)
+    fields = fields.push(Field { name: name, dtype: dtype, nullable: nullable })
+  }
+  Ok(DataFrame { columns: columns, schema: fields, rows: n })
+}
+
 pub fn frame(columns: Array[Column]) -> Result[DataFrame, String] {
   if columns.is_empty() || columns.len() > 64 {
     return Err("expected 1..64 columns")
@@ -134,12 +173,13 @@ fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Col
   let mut int_vals: Array[Option[Int]] = []
   let mut float_vals: Array[Option[F64]] = []
   let mut bool_vals: Array[Option[Bool]] = []
-  for value in values {
+  for idx in 0..<values.len() {
+    let value = values[idx]
     match value {
       None => {
         missing = true
         if integers { int_vals = int_vals.push(None) }
-        if floats { float_vals = float_vals.push(None) }
+        if !integers && floats { float_vals = float_vals.push(None) }
         if booleans { bool_vals = bool_vals.push(None) }
       },
       Some(text) => {
@@ -153,18 +193,13 @@ fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Col
             booleans = false
           }
         }
-        if integers || floats {
+        if integers {
           match text.to_int() {
             Some(n) => {
-              if integers { int_vals = int_vals.push(Some(n)) }
+              int_vals = int_vals.push(Some(n))
               // Avoid rounding large integral identifiers in mixed columns.
-              if floats {
-                if n > 9007199254740992 || n < -9007199254740992 {
-                  floats = false
-                } else {
-                  let fv = if n == 0 && text.starts_with("-") { -0.0 } else { n.to_f64() }
-                  float_vals = float_vals.push(Some(fv))
-                }
+              if floats && (n > 9007199254740992 || n < -9007199254740992) {
+                floats = false
               }
             },
             None => {
@@ -175,9 +210,43 @@ fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Col
                   floats = false
                 } else {
                   match csv_float(text, decimal) {
-                    Some(x) => { float_vals = float_vals.push(Some(x)) },
+                    Some(x) => {
+                      // Lazily backfill prior integer rows into float_vals once.
+                      for k in 0..<idx {
+                        match int_vals[k] {
+                          None => { float_vals = float_vals.push(None) },
+                          Some(n) => {
+                            let fv = if n == 0 && values[k].unwrap_or("").starts_with("-") { -0.0 } else { n.to_f64() }
+                            float_vals = float_vals.push(Some(fv))
+                          },
+                        }
+                      }
+                      float_vals = float_vals.push(Some(x))
+                    },
                     None => { floats = false },
                   }
+                }
+              }
+            },
+          }
+        } else if floats {
+          match text.to_int() {
+            Some(n) => {
+              if n > 9007199254740992 || n < -9007199254740992 {
+                floats = false
+              } else {
+                let fv = if n == 0 && text.starts_with("-") { -0.0 } else { n.to_f64() }
+                float_vals = float_vals.push(Some(fv))
+              }
+            },
+            None => {
+              let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
+              if !fraction {
+                floats = false
+              } else {
+                match csv_float(text, decimal) {
+                  Some(x) => { float_vals = float_vals.push(Some(x)) },
+                  None => { floats = false },
                 }
               }
             },
@@ -248,7 +317,7 @@ pub fn select(df: DataFrame, names: Array[String]) -> Result[DataFrame, String] 
   }
   let mut columns: Array[Column] = []
   for name in names { columns = columns.push(column(df, name)?) }
-  frame(columns)
+  trusted_frame(columns)
 }
 
 fn take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
@@ -276,7 +345,7 @@ pub fn filter(df: DataFrame, mask: Array[Bool]) -> Result[DataFrame, String] {
   }
   let mut cols: Array[Column] = []
   for c in df.columns { cols = cols.push(gather(c, indices)) }
-  frame(cols)
+  trusted_frame(cols)
 }
 
 // A key column always has one dtype. Canonical decimal encoding keeps
@@ -325,66 +394,129 @@ pub fn left_join(left: DataFrame, right: DataFrame, key: String) -> Result[DataF
 }
 
 fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[DataFrame, String] {
-  let a = keys(left, key)?
-  let b = keys(right, key)?
-  if strings(left, key).is_ok() != strings(right, key).is_ok() {
-    return Err("join key type mismatch")
+  let lc = column(left, key)?
+  let left_ok = match lc {
+    Strings(_) => true,
+    Ints(_) => true,
+    _ => false,
   }
+  if !left_ok { return Err("expected String or Int key") }
+  let rc = column(right, key)?
+  let right_ok = match rc {
+    Strings(_) => true,
+    Ints(_) => true,
+    _ => false,
+  }
+  if !right_ok { return Err("expected String or Int key") }
   let width = left.schema.len() + right.schema.len() - 1
-  if width > 64 {
-    return Err("too many joined columns")
-  }
-  for f in right.schema {
-    if f.name != key && column(left, f.name).is_ok() {
-      return Err("duplicate column: " + f.name)
-    }
-  }
-  // Build a chain per key in reverse order. Compute the output size before
-  // materializing the row indices, even for many-to-many joins.
-  let mut index: Map[String, (Int, Int)] = Map.new()
-  let mut next: Array[Int] = []
-  for _ in 0..<b.len() { next = next.push(-1) }
-  for j in 0..<b.len() {
-    let i = b.len() - j - 1
-    match b[i] {
-      Some(k) => {
-        let (head, size) = index.get(k).unwrap_or((-1, 0))
-        next[i] = head
-        index = index.insert(k, (i, size + 1))
-      },
-      None => (),
-    }
-  }
-  let mut n = 0
-  for value in a {
-    let matches = match value {
-      Some(k) => index.get(k).unwrap_or((-1, 0)).1,
-      None => 0,
-    }
-    n += if matches == 0 && outer { 1 } else { matches }
-    if n > 65536 / width {
-      return Err("join exceeds 65536 cells")
-    }
-  }
   let mut li: Array[Int] = []
   let mut ri: Array[Int] = []
-  for i in 0..<a.len() {
-    let before = li.len()
-    match a[i] {
-      Some(k) => {
-        let mut j = index.get(k).unwrap_or((-1, 0)).0
-        while j >= 0 {
-          li = li.push(i)
-          ri = ri.push(j)
-          j = next[j]
+  match (lc, rc) {
+    (Strings(ls), Strings(rs)) => {
+      if width > 64 { return Err("too many joined columns") }
+      for f in right.schema {
+        if f.name != key && column(left, f.name).is_ok() {
+          return Err("duplicate column: " + f.name)
         }
-      },
-      None => (),
-    }
-    if outer && before == li.len() {
-      li = li.push(i)
-      ri = ri.push(-1)
-    }
+      }
+      let a = ls.values
+      let b = rs.values
+      let mut index: Map[String, (Int, Int)] = Map.new()
+      let mut next: Array[Int] = []
+      for _ in 0..<b.len() { next = next.push(-1) }
+      for j in 0..<b.len() {
+        let i = b.len() - j - 1
+        match b[i] {
+          Some(k) => {
+            let (head, size) = index.get(k).unwrap_or((-1, 0))
+            next[i] = head
+            index = index.insert(k, (i, size + 1))
+          },
+          None => (),
+        }
+      }
+      let mut n = 0
+      let cap = 65536 / width
+      for value in a {
+        let matches = match value {
+          Some(k) => index.get(k).unwrap_or((-1, 0)).1,
+          None => 0,
+        }
+        n += if matches == 0 && outer { 1 } else { matches }
+        if n > cap { return Err("join exceeds 65536 cells") }
+      }
+      for i in 0..<a.len() {
+        let before = li.len()
+        match a[i] {
+          Some(k) => {
+            let mut j = index.get(k).unwrap_or((-1, 0)).0
+            while j >= 0 {
+              li = li.push(i)
+              ri = ri.push(j)
+              j = next[j]
+            }
+          },
+          None => (),
+        }
+        if outer && before == li.len() {
+          li = li.push(i)
+          ri = ri.push(-1)
+        }
+      }
+    },
+    (Ints(ls), Ints(rs)) => {
+      if width > 64 { return Err("too many joined columns") }
+      for f in right.schema {
+        if f.name != key && column(left, f.name).is_ok() {
+          return Err("duplicate column: " + f.name)
+        }
+      }
+      let a = ls.values
+      let b = rs.values
+      let mut index: Map[Int, (Int, Int)] = Map.new()
+      let mut next: Array[Int] = []
+      for _ in 0..<b.len() { next = next.push(-1) }
+      for j in 0..<b.len() {
+        let i = b.len() - j - 1
+        match b[i] {
+          Some(k) => {
+            let (head, size) = index.get(k).unwrap_or((-1, 0))
+            next[i] = head
+            index = index.insert(k, (i, size + 1))
+          },
+          None => (),
+        }
+      }
+      let mut n = 0
+      let cap = 65536 / width
+      for value in a {
+        let matches = match value {
+          Some(k) => index.get(k).unwrap_or((-1, 0)).1,
+          None => 0,
+        }
+        n += if matches == 0 && outer { 1 } else { matches }
+        if n > cap { return Err("join exceeds 65536 cells") }
+      }
+      for i in 0..<a.len() {
+        let before = li.len()
+        match a[i] {
+          Some(k) => {
+            let mut j = index.get(k).unwrap_or((-1, 0)).0
+            while j >= 0 {
+              li = li.push(i)
+              ri = ri.push(j)
+              j = next[j]
+            }
+          },
+          None => (),
+        }
+        if outer && before == li.len() {
+          li = li.push(i)
+          ri = ri.push(-1)
+        }
+      }
+    },
+    _ => return Err("join key type mismatch"),
   }
   let mut out: Array[Column] = []
   for c in left.columns { out = out.push(gather(c, li)) }
@@ -394,7 +526,7 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
       out = out.push(if outer { outer_gather(c, ri) } else { gather(c, ri) })
     }
   }
-  frame(out)
+  trusted_frame(out)
 }
 
 // The wire representation uses tagged columns with explicit nullability.
@@ -431,7 +563,7 @@ pub fn row(df: DataFrame, index: Int) -> Result[Array[Cell], String] {
 fn ordered(df: DataFrame, indices: Array[Int]) -> Result[DataFrame, String] {
   let mut cols: Array[Column] = []
   for c in df.columns { cols = cols.push(gather(c, indices)) }
-  frame(cols)
+  trusted_frame(cols)
 }
 
 pub fn head(df: DataFrame, n: Int) -> Result[DataFrame, String] {
@@ -447,39 +579,54 @@ pub fn head(df: DataFrame, n: Int) -> Result[DataFrame, String] {
 }
 
 fn sorted_strings(s: Series[String], descending: Bool) -> Array[Int] {
+  let n = s.values.len()
   let mut present: Array[Int] = []
   let mut nulls: Array[Int] = []
-  for i in 0..<s.values.len() {
-    if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+  if !s.nullable {
+    for i in 0..<n { present = present.push(i) }
+  } else {
+    for i in 0..<n {
+      if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+    }
   }
   if descending { present = present.reverse() }
   present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or("") })
   if descending { present = present.reverse() }
-  present.concat(nulls)
+  if nulls.is_empty() { present } else { present.concat(nulls) }
 }
 
 fn sorted_ints(s: Series[Int], descending: Bool) -> Array[Int] {
+  let n = s.values.len()
   let mut present: Array[Int] = []
   let mut nulls: Array[Int] = []
-  for i in 0..<s.values.len() {
-    if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+  if !s.nullable {
+    for i in 0..<n { present = present.push(i) }
+  } else {
+    for i in 0..<n {
+      if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+    }
   }
   if descending { present = present.reverse() }
   present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0) })
   if descending { present = present.reverse() }
-  present.concat(nulls)
+  if nulls.is_empty() { present } else { present.concat(nulls) }
 }
 
 fn sorted_floats(s: Series[F64], descending: Bool) -> Array[Int] {
+  let n = s.values.len()
   let mut present: Array[Int] = []
   let mut nulls: Array[Int] = []
-  for i in 0..<s.values.len() {
-    if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+  if !s.nullable {
+    for i in 0..<n { present = present.push(i) }
+  } else {
+    for i in 0..<n {
+      if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+    }
   }
   if descending { present = present.reverse() }
   present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0.0) + 0.0 })
   if descending { present = present.reverse() }
-  present.concat(nulls)
+  if nulls.is_empty() { present } else { present.concat(nulls) }
 }
 
 fn sorted_bools(s: Series[Bool], descending: Bool) -> Array[Int] {
@@ -546,7 +693,7 @@ pub fn rename(df: DataFrame, name: String, replacement: String) -> Result[DataFr
         Floats(s) => Floats(named(s, replacement)),
         Bools(s) => Bools(named(s, replacement)),
       }
-      return frame(columns)
+      return trusted_frame(columns)
     }
   }
   Err("unknown column: " + name)
@@ -560,28 +707,60 @@ pub struct Groups {
 }
 
 pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
-  let raw = keys(df, key)?
-  // Map each unique key to its first row index in O(N log N) without per-row Map clones.
   let rows = df.rows
-  let first_map = (0..<rows).map(fn(r: Int) { rows - 1 - r }).filter(fn(i: Int) { raw[i].is_some() }).map(fn(i: Int) { (raw[i].unwrap_or(""), i) }).to_sorted_map()
-  if first_map.len() > 32768 {
-    return Err("aggregate exceeds 65536 cells")
+  match column(df, key)? {
+    Strings(s) => {
+      let vals = s.values
+      let mut index: Map[String, Int] = Map.new()
+      let mut first_vals: Array[Option[String]] = []
+      let mut buckets: Array[Int] = []
+      for i in 0..<rows {
+        match vals[i] {
+          Some(k) => {
+            match index.get(k) {
+              Some(b) => { buckets = buckets.push(b) },
+              None => {
+                let b = first_vals.len()
+                if b >= 32768 { return Err("aggregate exceeds 65536 cells") }
+                index = index.insert(k, b)
+                first_vals = first_vals.push(Some(k))
+                buckets = buckets.push(b)
+              },
+            }
+          },
+          None => { buckets = buckets.push(-1) },
+        }
+      }
+      let key_column = Strings(Series { name: key, nullable: false, values: first_vals })
+      Ok(Groups { source: df, key: key_column, buckets: buckets, size: first_vals.len() })
+    },
+    Ints(s) => {
+      let vals = s.values
+      let mut index: Map[Int, Int] = Map.new()
+      let mut first_vals: Array[Option[Int]] = []
+      let mut buckets: Array[Int] = []
+      for i in 0..<rows {
+        match vals[i] {
+          Some(k) => {
+            match index.get(k) {
+              Some(b) => { buckets = buckets.push(b) },
+              None => {
+                let b = first_vals.len()
+                if b >= 32768 { return Err("aggregate exceeds 65536 cells") }
+                index = index.insert(k, b)
+                first_vals = first_vals.push(Some(k))
+                buckets = buckets.push(b)
+              },
+            }
+          },
+          None => { buckets = buckets.push(-1) },
+        }
+      }
+      let key_column = Ints(Series { name: key, nullable: false, values: first_vals })
+      Ok(Groups { source: df, key: key_column, buckets: buckets, size: first_vals.len() })
+    },
+    _ => Err("expected String or Int key"),
   }
-  let ordered = first_map.iter().collect().sort_by_key(fn(p: (String, Int)) { p.1 })
-  let first = ordered.iter().map(fn(p: (String, Int)) { p.1 }).collect()
-  let bucket_of = (0..<ordered.len()).map(fn(g: Int) { (ordered[g].0, g) }).to_sorted_map()
-  let buckets = (0..<rows).map(fn(i: Int) {
-    match raw[i] {
-      Some(k) => bucket_of.get(k).unwrap_or(-1),
-      None => -1,
-    }
-  }).collect()
-  let key_column = match column(df, key)? {
-    Strings(s) => Strings(series(key, first.iter().map(fn(i: Int) { s.values[i].unwrap_or("") }).collect())),
-    Ints(s) => Ints(series(key, first.iter().map(fn(i: Int) { s.values[i].unwrap_or(0) }).collect())),
-    _ => return Err("expected String or Int key"),
-  }
-  Ok(Groups { source: df, key: key_column, buckets: buckets, size: first.len() })
 }
 
 // Aggregations accepted by `agg`. The single-measure helpers below keep the
@@ -604,51 +783,117 @@ fn aggregate(g: Groups, name: String, op: Aggregate) -> Result[DataFrame, String
 
 fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String) -> Result[Column, String] {
   let c = column(g.source, name)?
-  let mut counts = (0..<g.size).map(fn(i: Int) { 0 }).collect()
-  let mut whole: Array[Option[Int]] = (0..<g.size).map(fn(i: Int) { None }).collect()
-  let mut real: Array[Option[F64]] = (0..<g.size).map(fn(i: Int) { None }).collect()
-  let is_int = match c {
-    Ints(s) => true,
-    Floats(s) => false,
-    _ => return Err("expected Int or F64 measure"),
-  }
-  for i in 0..<g.source.rows {
-    let j = g.buckets[i]
-    if j < 0 { continue }
-    let mut x = 0.0
-    match c {
-      Ints(s) => {
-        if s.values[i].is_none() { continue }
-        let v = s.values[i].unwrap_or(0)
-        if op != Count && op != Mean {
-          let old = whole[j].unwrap_or(v)
-          if op == Sum { whole[j] = Some(whole[j].unwrap_or(0).checked_add(v).ok_or("integer sum overflow")?) }
-          else if (op == Max && v > old) || (op == Min && v < old) { whole[j] = Some(v) }
-          else { whole[j] = Some(old) }
+  let sz = g.size
+  let rows = g.source.rows
+  let buckets = g.buckets
+  match c {
+    Ints(s) => {
+      let vals = s.values
+      if op == Count {
+        let mut counts: Array[Int] = []
+        for _ in 0..<sz { counts = counts.push(0) }
+        for i in 0..<rows {
+          let j = buckets[i]
+          if j >= 0 && vals[i].is_some() { counts[j] += 1 }
         }
-        x = v.to_f64()
-      },
-      Floats(s) => {
-        if s.values[i].is_none() { continue }
-        x = s.values[i].unwrap_or(0.0)
-      },
-      _ => return Err("expected numeric measure"),
-    }
-    counts[j] += 1
-    let old = real[j].unwrap_or(x)
-    if op == Mean {
-      let n = counts[j].to_f64()
-      let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
-      real[j] = Some(avg)
-    } else if !is_int && op != Count {
-      if op == Sum { real[j] = Some(real[j].unwrap_or(0.0) + x) }
-      else if (op == Max && x > old) || (op == Min && x < old) { real[j] = Some(x) }
-      else { real[j] = Some(old) }
-    }
+        return Ok(Ints(series(output_name, counts)))
+      }
+      if op == Mean {
+        let mut counts: Array[Int] = []
+        let mut real: Array[Option[F64]] = []
+        for _ in 0..<sz {
+          counts = counts.push(0)
+          real = real.push(None)
+        }
+        for i in 0..<rows {
+          let j = buckets[i]
+          if j < 0 { continue }
+          match vals[i] {
+            None => continue,
+            Some(v) => {
+              let x = v.to_f64()
+              counts[j] += 1
+              let old = real[j].unwrap_or(x)
+              let n = counts[j].to_f64()
+              let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
+              real[j] = Some(avg)
+            },
+          }
+        }
+        return Ok(Floats(nullable(output_name, real)))
+      }
+      let mut whole: Array[Option[Int]] = []
+      for _ in 0..<sz { whole = whole.push(None) }
+      for i in 0..<rows {
+        let j = buckets[i]
+        if j < 0 { continue }
+        match vals[i] {
+          None => continue,
+          Some(v) => {
+            if op == Sum {
+              whole[j] = Some(whole[j].unwrap_or(0).checked_add(v).ok_or("integer sum overflow")?)
+            } else {
+              let old = whole[j].unwrap_or(v)
+              if (op == Max && v > old) || (op == Min && v < old) { whole[j] = Some(v) }
+              else { whole[j] = Some(old) }
+            }
+          },
+        }
+      }
+      Ok(Ints(nullable(output_name, whole)))
+    },
+    Floats(s) => {
+      let vals = s.values
+      if op == Count {
+        let mut counts: Array[Int] = []
+        for _ in 0..<sz { counts = counts.push(0) }
+        for i in 0..<rows {
+          let j = buckets[i]
+          if j >= 0 && vals[i].is_some() { counts[j] += 1 }
+        }
+        return Ok(Ints(series(output_name, counts)))
+      }
+      let mut real: Array[Option[F64]] = []
+      for _ in 0..<sz { real = real.push(None) }
+      if op == Mean {
+        let mut counts: Array[Int] = []
+        for _ in 0..<sz { counts = counts.push(0) }
+        for i in 0..<rows {
+          let j = buckets[i]
+          if j < 0 { continue }
+          match vals[i] {
+            None => continue,
+            Some(x) => {
+              counts[j] += 1
+              let old = real[j].unwrap_or(x)
+              let n = counts[j].to_f64()
+              let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
+              real[j] = Some(avg)
+            },
+          }
+        }
+        return Ok(Floats(nullable(output_name, real)))
+      }
+      for i in 0..<rows {
+        let j = buckets[i]
+        if j < 0 { continue }
+        match vals[i] {
+          None => continue,
+          Some(x) => {
+            if op == Sum {
+              real[j] = Some(real[j].unwrap_or(0.0) + x)
+            } else {
+              let old = real[j].unwrap_or(x)
+              if (op == Max && x > old) || (op == Min && x < old) { real[j] = Some(x) }
+              else { real[j] = Some(old) }
+            }
+          },
+        }
+      }
+      Ok(Floats(nullable(output_name, real)))
+    },
+    _ => Err("expected Int or F64 measure"),
   }
-  Ok(if op == Count { Ints(series(output_name, counts)) }
-  else if is_int && op != Mean { Ints(nullable(output_name, whole)) }
-  else { Floats(nullable(output_name, real)) })
 }
 
 pub fn sum(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Sum) }
@@ -684,8 +929,8 @@ pub fn read_csv_options(text: String, opts: CsvOptions) -> Result[DataFrame, Str
 // `read_csv_options` reads back the same values. F64 cells always carry a
 // decimal mark so they are inferred as F64 again.
 
-fn csv_field(s: String, delimiter: Char) -> String {
-  let quote = s.is_empty() || s.starts_with("\u{feff}") || s.contains(delimiter.to_string()) || s.contains("\"") || s.contains("\r") || s.contains("\n")
+fn csv_field_sep(s: String, sep: String) -> String {
+  let quote = s.is_empty() || s.starts_with("\u{feff}") || s.contains(sep) || s.contains("\"") || s.contains("\r") || s.contains("\n")
   if quote { "\"" + s.replace("\"", "\"\"") + "\"" } else { s }
 }
 
@@ -701,16 +946,81 @@ fn cell_texts(c: Column, decimal: Char, n: Int) -> Array[Option[String]] {
   let mut out: Array[Option[String]] = []
   match c {
     Strings(s) => {
+      if n == s.values.len() { return s.values }
       for i in 0..<n { out = out.push(s.values[i]) }
     },
     Ints(s) => {
-      for i in 0..<n { out = out.push(s.values[i].map(fn(x: Int) { x.to_string() })) }
+      for i in 0..<n {
+        out = out.push(match s.values[i] {
+          Some(x) => Some(x.to_string()),
+          None => None,
+        })
+      }
     },
     Floats(s) => {
-      for i in 0..<n { out = out.push(s.values[i].map(fn(x: F64) { float_text(x, decimal) })) }
+      for i in 0..<n {
+        out = out.push(match s.values[i] {
+          Some(x) => Some(float_text(x, decimal)),
+          None => None,
+        })
+      }
     },
     Bools(s) => {
-      for i in 0..<n { out = out.push(s.values[i].map(fn(x: Bool) { x.to_string() })) }
+      for i in 0..<n {
+        out = out.push(match s.values[i] {
+          Some(x) => Some(if x { "true" } else { "false" }),
+          None => None,
+        })
+      }
+    },
+  }
+  out
+}
+
+fn csv_column_cells(c: Column, decimal: Char, delimiter: Char, sep: String, n: Int) -> Array[String] {
+  let safe_scalar = !(delimiter >= '0' && delimiter <= '9') && delimiter != '-' && delimiter != '.' && delimiter != ',' && delimiter != 'e' && delimiter != 'E' && delimiter != 't' && delimiter != 'r' && delimiter != 'u' && delimiter != 'f' && delimiter != 'a' && delimiter != 'l' && delimiter != 's'
+  let mut out: Array[String] = []
+  match c {
+    Strings(s) => {
+      for i in 0..<n {
+        out = out.push(match s.values[i] {
+          Some(t) => csv_field_sep(t, sep),
+          None => "",
+        })
+      }
+    },
+    Ints(s) => {
+      for i in 0..<n {
+        out = out.push(match s.values[i] {
+          Some(x) => {
+            let t = x.to_string()
+            if safe_scalar { t } else { csv_field_sep(t, sep) }
+          },
+          None => "",
+        })
+      }
+    },
+    Floats(s) => {
+      for i in 0..<n {
+        out = out.push(match s.values[i] {
+          Some(x) => {
+            let t = float_text(x, decimal)
+            if safe_scalar { t } else { csv_field_sep(t, sep) }
+          },
+          None => "",
+        })
+      }
+    },
+    Bools(s) => {
+      for i in 0..<n {
+        out = out.push(match s.values[i] {
+          Some(x) => {
+            let t = if x { "true" } else { "false" }
+            if safe_scalar { t } else { csv_field_sep(t, sep) }
+          },
+          None => "",
+        })
+      }
     },
   }
   out
@@ -729,9 +1039,11 @@ pub fn to_csv_options(df: DataFrame, opts: CsvOptions) -> Result[String, String]
     return Err("invalid CSV delimiter")
   }
   let sep = delimiter.to_string()
-  let mut columns: Array[Array[Option[String]]] = []
-  for c in df.columns { columns = columns.push(cell_texts(c, opts.decimal, df.rows)) }
-  let header = df.schema.iter().map(fn(f: Field) { csv_field(f.name, delimiter) }).collect().join(sep)
+  let mut columns: Array[Array[String]] = []
+  for c in df.columns { columns = columns.push(csv_column_cells(c, opts.decimal, delimiter, sep, df.rows)) }
+  let mut header_cells: Array[String] = []
+  for f in df.schema { header_cells = header_cells.push(csv_field_sep(f.name, sep)) }
+  let header = header_cells.join(sep)
   let mut lines: Array[String] = [header]
   let mut size = header.byte_len() + 2
   if size > 4194304 {
@@ -740,10 +1052,7 @@ pub fn to_csv_options(df: DataFrame, opts: CsvOptions) -> Result[String, String]
   for i in 0..<df.rows {
     let mut cells: Array[String] = []
     for values in columns {
-      cells = cells.push(match values[i] {
-        Some(s) => csv_field(s, delimiter),
-        None => "",
-      })
+      cells = cells.push(values[i])
     }
     let line = cells.join(sep)
     size += line.byte_len() + 2
@@ -760,16 +1069,21 @@ pub fn to_csv_options(df: DataFrame, opts: CsvOptions) -> Result[String, String]
 // `std.text.display_width`, so East Asian wide characters take two columns.
 
 fn table_cell(s: String) -> String {
-  let escaped = s.replace("|", "\\|").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+  let mut escaped = s
+  if escaped.contains("|") { escaped = escaped.replace("|", "\\|") }
+  if escaped.contains("\r") { escaped = escaped.replace("\r", "\\r") }
+  if escaped.contains("\n") { escaped = escaped.replace("\n", "\\n") }
+  if escaped.contains("\t") { escaped = escaped.replace("\t", "\\t") }
   if txt.display_width(escaped) <= 40 {
     return escaped
   }
   let mut kept: Array[String] = []
   let mut width = 0
-  for c in escaped.chars().collect() {
-    let w = txt.display_width(c.to_string())
+  for c in escaped.chars() {
+    let cs = c.to_string()
+    let w = txt.display_width(cs)
     if width + w > 37 { break }
-    kept = kept.push(c.to_string())
+    kept = kept.push(cs)
     width += w
   }
   kept.join("") + "..."

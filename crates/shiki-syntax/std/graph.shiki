@@ -46,9 +46,15 @@ pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, Stri
     return Err("graph node index out of bounds")
   }
   let mut adj = g.adjacency
-  adj[from] = adj[from].push((to, weight))
+  let mut row = adj[from]
+  adj[from] = []
+  row = row.push((to, weight))
+  adj[from] = row
   if !g.directed && from != to {
-    adj[to] = adj[to].push((from, weight))
+    let mut rev = adj[to]
+    adj[to] = []
+    rev = rev.push((from, weight))
+    adj[to] = rev
   }
   Graph.try_from(g.nodes, g.directed, adj)
 }
@@ -209,38 +215,39 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
       if edge.1 < 0.0 { return Err("dijkstra requires non-negative edge weights") }
     }
   }
-  let mut dist: Array[Option[F64]] = []
-  let mut pred: Array[Option[Int]] = []
+  let mut dist_val: Array[F64] = []
+  let mut has_dist: Array[Bool] = []
+  let mut pred_id: Array[Int] = []
   for _ in 0..<n {
-    dist = dist.push(None)
-    pred = pred.push(None)
+    dist_val = dist_val.push(0.0)
+    has_dist = has_dist.push(false)
+    pred_id = pred_id.push(-1)
   }
-  dist[start] = Some(0.0)
-  let mut heap = [(0.0, start)].iter().to_min_heap_by_key(fn(x: (F64, Int)) { x.0 })
+  has_dist[start] = true
+  let mut heap: BinaryHeap[(F64, Int)] = BinaryHeap.min().push((0.0, start))
   while let Some((entry, next_h)) = heap.pop() {
     heap = next_h
     let d = entry.0
     let u = entry.1
-    let skip = match dist[u] {
-      Some(best) => d > best,
-      None => true,
-    }
-    if !skip {
+    if d <= dist_val[u] {
       for edge in adj[u] {
         let v = edge.0
         let cand = d + edge.1
         if !cand.is_finite() { return Err("non-finite path distance") }
-        let better = match dist[v] {
-          Some(cur) => cand < cur,
-          None => true,
-        }
-        if better {
-          dist[v] = Some(cand)
-          pred[v] = Some(u)
+        if !has_dist[v] || cand < dist_val[v] {
+          has_dist[v] = true
+          dist_val[v] = cand
+          pred_id[v] = u
           heap = heap.push((cand, v))
         }
       }
     }
+  }
+  let mut dist: Array[Option[F64]] = []
+  let mut pred: Array[Option[Int]] = []
+  for i in 0..<n {
+    dist = dist.push(if has_dist[i] { Some(dist_val[i]) } else { None })
+    pred = pred.push(if pred_id[i] >= 0 { Some(pred_id[i]) } else { None })
   }
   Ok(ShortestPaths { distances: dist, predecessors: pred })
 }

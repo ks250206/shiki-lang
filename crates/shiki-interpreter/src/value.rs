@@ -146,7 +146,7 @@ impl PartialEq for Value {
             (Self::Map(a, _), Self::Map(b, _)) => a == b,
             (Self::Set(a), Self::Set(b)) => a == b,
             (Self::Queue(a, _), Self::Queue(b, _)) => {
-                !a.is_heap() && !b.is_heap() && a.items() == b.items()
+                !a.is_heap() && !b.is_heap() && a.len() == b.len() && a.items() == b.items()
             }
             (Self::Record(n, a, _), Self::Record(m, b, _)) => n == m && a == b,
             (Self::Variant(n, a, _), Self::Variant(m, b, _)) => n == m && a == b,
@@ -256,11 +256,30 @@ impl fmt::Display for Value {
             }
             Self::Array(xs, _) => {
                 f.write_str("[")?;
-                for (i, v) in xs.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
+                match xs {
+                    crate::array::Buffer::Packed(p) => {
+                        for (i, &w) in p.data.iter().enumerate() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            match p.kind {
+                                crate::array::Kind::Int => (w as i64).fmt(f)?,
+                                crate::array::Kind::Float => f64::from_bits(w).fmt(f)?,
+                                crate::array::Kind::Bool => (w != 0).fmt(f)?,
+                                crate::array::Kind::Char => {
+                                    char::from_u32(w as u32).unwrap().fmt(f)?;
+                                }
+                            }
+                        }
                     }
-                    v.fmt(f)?;
+                    crate::array::Buffer::Values(vs) => {
+                        for (i, v) in vs.iter().enumerate() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            v.fmt(f)?;
+                        }
+                    }
                 }
                 f.write_str("]")
             }

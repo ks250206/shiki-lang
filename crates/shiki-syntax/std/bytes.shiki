@@ -60,14 +60,6 @@ fn check_byte(b: Int) -> Result[Int, String] {
   if b < 0 || b > 255 { Err("byte outside 0..255") } else { Ok(b) }
 }
 
-fn concat_range(chunks: Array[Array[Int]], lo: Int, hi: Int) -> Array[Int] {
-  let count = hi - lo
-  if count <= 0 { return [] }
-  if count == 1 { return chunks[lo] }
-  let mid = lo + count / 2
-  concat_range(chunks, lo, mid).concat(concat_range(chunks, mid, hi))
-}
-
 pub fn concat(chunks: Array[Array[Int]]) -> Result[Array[Int], String] {
   let mut total = 0
   for chunk in chunks {
@@ -78,7 +70,13 @@ pub fn concat(chunks: Array[Array[Int]]) -> Result[Array[Int], String] {
     }
   }
   if total == 0 { return Ok([]) }
-  Ok(concat_range(chunks, 0, chunks.len()))
+  let mut out: Array[Int] = []
+  for chunk in chunks {
+    if !chunk.is_empty() {
+      out = out.concat(chunk)
+    }
+  }
+  Ok(out)
 }
 
 pub fn slice(data: Array[Int], start: Int, end: Int) -> Result[Array[Int], String] {

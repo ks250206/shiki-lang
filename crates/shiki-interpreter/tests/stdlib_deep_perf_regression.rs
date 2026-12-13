@@ -686,3 +686,285 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn comprehensive_perf_tuning_edge_cases() {
+    verify(
+        r#"
+import std.cache
+import std.collections as col
+import std.email
+import std.fsm
+import std.vector as vec
+import std.bytes
+import std.binary
+import std.exact as ex
+
+fn main() {
+  // 1. Packed array equality (empty, mismatched, NaN, Display) without materializing view.
+  let packed = [1.0, 2.0, 3.0]
+  let empty: Array[F64] = []
+  assert packed != empty && empty != packed
+  assert packed == [1.0, 2.0, 3.0]
+  let nan = 0.0 / 0.0
+  let with_nan = [nan]
+  assert with_nan != with_nan
+
+  // 2. TtlCache exact expiry boundary (exp == now_ms), MRU get, LRU eviction & keys order.
+  let mut tc = cache.ttl_cache(2).unwrap()
+  tc = tc.put("a", 1, 100, 0).unwrap()
+  tc = tc.put("b", 2, 200, 0).unwrap()
+  assert tc.peek("a", 99) == Some(1)
+  assert tc.peek("a", 100) == None
+  assert tc.keys(99) == ["a", "b"]
+  assert tc.keys(100) == ["b"]
+  let (hit_a, tc2) = tc.get("a", 50)
+  assert hit_a == Some(1) && tc2.keys(50) == ["b", "a"]
+  // MRU repeat get preserves order and value.
+  let (hit_a2, tc3) = tc2.get("a", 50)
+  assert hit_a2 == Some(1) && tc3.keys(50) == ["b", "a"]
+  // Evicts LRU ("b") when full.
+  let tc4 = tc3.put("c", 3, 100, 50).unwrap()
+  assert tc4.keys(50) == ["a", "c"] && tc4.peek("b", 50) == None
+  // Updating existing key refreshes expiry and moves to MRU.
+  let tc5 = tc4.put("a", 10, 500, 60).unwrap()
+  assert tc5.keys(60) == ["c", "a"] && tc5.peek("a", 559) == Some(10)
+
+  // 3. LruCache MRU, eviction, remove, keys order.
+  let mut lc = col.lru_cache(2).unwrap()
+  lc = lc.put("x", 10).put("y", 20)
+  let (gx, lc2) = lc.get("x")
+  assert gx == Some(10) && lc2.keys() == ["y", "x"]
+  let (gx2, lc3) = lc2.get("x")
+  assert gx2 == Some(10) && lc3.keys() == ["y", "x"]
+  let lc4 = lc3.put("z", 30)
+  assert lc4.keys() == ["x", "z"] && !lc4.contains_key("y")
+  assert lc4.remove("x").keys() == ["z"]
+
+  // 4. std.vector heap top-k exact tie-breaking (-0.0 vs +0.0 and ascending id).
+  let ix = vec.index(2, vec.Dot).unwrap().add_batch(["c", "a", "b", "d"], [[0.0, 0.0], [-0.0, 0.0], [0.0, 0.0], [1.0, 0.0]]).unwrap()
+  let hits = ix.search([1.0, 0.0], 3).unwrap()
+  assert hits.len() == 3 && hits[0].id == "d" && hits[1].id == "a" && hits[2].id == "b"
+
+  // 5. std.fsm CSR reachable_states BFS order and Map-indexed run errors.
+  let m = fsm.machine("s0", ["s0", "s1", "s2", "s3"], [
+    fsm.Transition { from: "s0", event: "e1", to: "s1" },
+    fsm.Transition { from: "s0", event: "e2", to: "s2" },
+    fsm.Transition { from: "s1", event: "e3", to: "s3" },
+  ]).unwrap()
+  assert m.reachable_states() == ["s0", "s1", "s2", "s3"]
+  assert m.run(["e1", "e3"]).unwrap() == ["s0", "s1", "s3"]
+  assert m.run(["e1", "missing"]).is_err()
+
+  // 6. std.email multibyte UTF-8 encode_header boundary and recipient dedup order.
+  let a1 = email.address("", "a@example.com").unwrap()
+  let a2 = email.address("", "b@example.com").unwrap()
+  let msg = email.message(a1, [a2, a1, a2], "あ".repeat(20)).with_cc([a1, a2]).with_text("ok")
+  assert msg.recipients() == ["b@example.com", "a@example.com"]
+  let raw = email.format_message(msg).unwrap()
+  let parsed = email.parse_message(raw).unwrap()
+  assert parsed.subject == Some("あ".repeat(20))
+
+  // 7. std.bytes.concat & std.binary.Writer linear concat parity.
+  let chunks = [[1, 2], [], [3], [4, 5, 6]]
+  assert bytes.concat(chunks).unwrap() == [1, 2, 3, 4, 5, 6]
+  let w = binary.writer().write_bytes([1, 2]).unwrap().write_bytes([3]).unwrap().write_bytes([4, 5, 6]).unwrap()
+  assert w.to_bytes() == [1, 2, 3, 4, 5, 6]
+
+  // 8. std.exact.Decimal direct scaled-mantissa ops (add/sub/mul/div/round/compare + negatives).
+  let d1 = ex.decimal("-12.340").unwrap()
+  let d2 = ex.decimal("0.06").unwrap()
+  assert (d1 + d2).format() == "-12.280"
+  assert (d1 - d2).format() == "-12.400"
+  assert (d1 * d2).format() == "-0.74040"
+  assert d1.div(ex.decimal("-0.5").unwrap(), 4, ex.HalfEven).unwrap().format() == "24.6800"
+  assert d1.round(2, ex.HalfEven).unwrap().format() == "-12.34"
+  assert d1.round(5, ex.HalfEven).unwrap().format() == "-12.34000"
+  assert d1 < d2 && !(d2 < d1)
+}
+"#,
+    );
+    // Packed Array Display across all 4 packed kinds (Int, Float, Bool, Char).
+    let program = load(
+        r#"
+fn main() effects { Console } {
+  println([1, 2, 3])
+  println([1.5, 2.5])
+  println([true, false])
+  println(['a', 'b'])
+}
+"#,
+        |_, _| Err(ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    let checked = check(&program).unwrap();
+    let mut out = Vec::new();
+    checked
+        .run_with(&mut out, &serde_json::from_value(json!({})).unwrap())
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "[1, 2, 3]\n[1.5, 2.5]\n[true, false]\n[a, b]\n"
+    );
+}
+
+#[test]
+fn batch2_perf_tuning_edge_cases() {
+    verify(
+        r##"
+import std.gp
+import std.learn
+import std.linalg
+import std.stats
+import std.signal
+import std.dsp
+import std.graph
+import std.data
+import std.http
+import std.markdown
+import std.html
+import std.xml
+import std.serde
+import std.text
+import std.url
+
+struct PackedCfg {
+  name: String,
+  ints: Array[Int],
+  floats: Array[F64],
+  bools: Array[Bool],
+  note: Option[String],
+}
+
+fn main() {
+  // 1. std.gp: predict_checked, lml_from_dists, and score_candidates_flat across EI/PI/UCB.
+  let k = gp.matern52(0.5, 1.0).unwrap()
+  let m = gp.fit([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], [0.0, 1.0, 1.0, 2.0], k, 1e-6).unwrap()
+  let (pm, pv) = gp.predict(m, [0.5, 0.5]).unwrap()
+  assert (pm - 1.0).abs() < 0.15 && pv >= 0.0
+  for acq in [gp.ExpectedImprovement, gp.ProbabilityOfImprovement, gp.UpperConfidenceBound] {
+    let opts = gp.bayes_options(4, 7, acq, 11).unwrap()
+    let res = gp.minimize(fn(x: Array[F64]) { (x[0] - 0.5) * (x[0] - 0.5) }, [(0.0, 1.0)], opts).unwrap()
+    assert res.evaluations == 7 && res.best_y.is_finite()
+  }
+
+  // 2. std.learn: binary & multiclass boosting with compiled leaves_of and inlined fdlibm pexp/pln.
+  let mut lx: Array[Array[F64]] = []
+  let mut ly: Array[Int] = []
+  for i in 0..<24 {
+    let v = i.to_f64() * 0.1
+    lx = lx.push([v, v * v])
+    ly = ly.push(if i < 12 { 0 } else { 1 })
+  }
+  let mut bopt = learn.boosting_options(7)
+  bopt.rounds = 12
+  bopt.max_depth = 2
+  let bm = learn.fit_boosting_classifier(lx, ly, 2, bopt).unwrap()
+  assert bm.classify([0.1, 0.01]).unwrap() == 0
+  assert bm.classify([2.2, 4.84]).unwrap() == 1
+  assert bm.train_loss[11] < bm.train_loss[0]
+
+  // 3. std.stats + std.signal + std.dsp numeric VM paths.
+  let reg = stats.linregress([1.0, 2.0, 3.0, 4.0, 5.0], [3.0, 5.0, 7.0, 9.0, 11.0]).unwrap()
+  assert (reg.slope - 2.0).abs() < 1e-12 && (reg.intercept - 1.0).abs() < 1e-12
+  assert stats.rank([3.0, 1.0, 2.0, 1.0]).unwrap() == [4.0, 1.5, 3.0, 1.5]
+  assert stats.ttest_rel([1.0, 2.0, 3.0, 4.0], [0.5, 1.4, 2.6, 3.5]).unwrap().p_value < 0.05
+  let sg = signal.savitzky_golay([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], 5, 2, 0, 1.0).unwrap()
+  assert (sg[3] - 4.0).abs() < 1e-12
+  let bl0 = signal.subtract_baseline([0.0, 1.0, 2.0, 3.0], [5.0, 6.0, 5.0, 6.0], [0, 2], 0).unwrap()
+  assert (bl0[0]).abs() < 1e-12 && (bl0[1] - 1.0).abs() < 1e-12
+  let bl1 = signal.subtract_linear_baseline([0.0, 1.0, 2.0, 3.0], [1.0, 3.5, 5.0, 7.0], 0, 3).unwrap()
+  assert bl1[0].abs() < 1e-12 && (bl1[1] - 0.5).abs() < 1e-12 && bl1[3].abs() < 1e-12
+  assert dsp.hamming_window(5).unwrap().len() == 5 && dsp.blackman_window(5).unwrap().len() == 5
+
+  // 4. std.graph: swap-out add_edge and BinaryHeap.min dijkstra.
+  let mut g = graph.undirected(4).unwrap()
+  g = graph.add_edge(g, 0, 1, 1.5).unwrap()
+  g = graph.add_edge(g, 1, 2, 2.0).unwrap()
+  g = graph.add_edge(g, 0, 2, 10.0).unwrap()
+  g = graph.add_edge(g, 2, 3, 0.5).unwrap()
+  let sp = graph.dijkstra(g, 0).unwrap()
+  assert sp.distances[3] == Some(4.0)
+  assert graph.reconstruct_path(sp, 0, 3).unwrap() == Some([0, 1, 2, 3])
+
+  // 5. std.data: lazy float backfill (-0 + large int), single-pass group_by (Int & String),
+  //    Int/String join, trusted_frame ops, and CSV delimiter edge cases.
+  let df = data.read_csv("id,grp,val\n1,a,-0\n2,b,1.5\n3,a,2.5\n").unwrap()
+  let v0 = data.floats(df, "val").unwrap().values[0].unwrap()
+  assert v0 == 0.0 && (1.0 / v0) < 0.0
+  let big_df = data.read_csv("k\n9007199254740993\n1.5\n").unwrap()
+  assert data.strings(big_df, "k").is_ok()
+  let gs = df.group_by("grp").unwrap().sum("val").unwrap()
+  assert data.strings(gs, "grp").unwrap().values == [Some("a"), Some("b")]
+  let gi = df.group_by("id").unwrap().count("val").unwrap()
+  assert data.ints(gi, "id").unwrap().values == [Some(1), Some(2), Some(3)]
+  let right = data.frame([
+    data.Ints(data.series("id", [1, 3])),
+    data.Strings(data.series("tag", ["x", "z"])),
+  ]).unwrap()
+  let ij = df.inner_join(right, "id").unwrap()
+  assert ij.row_count() == 2 && data.strings(ij, "tag").unwrap().values == [Some("x"), Some("z")]
+  let lj = df.left_join(right, "id").unwrap()
+  assert lj.row_count() == 3 && data.strings(lj, "tag").unwrap().values == [Some("x"), None, Some("z")]
+  let renamed = df.rename("grp", "g").unwrap()
+  assert renamed.rename("g", "").is_err() && renamed.rename("g", "id").is_err()
+  let csv_custom = data.to_csv_options(df, data.CsvOptions { delimiter: '1', decimal: '.' }).unwrap()
+  assert csv_custom.contains("\"1\"")
+
+  // 6. std.http: ASCII + non-ASCII header case folding, query/path_params/cookies.
+  let req = http.Request {
+    method: "GET",
+    path: "/u/hello%20world?x=1+2&y=a%3Db",
+    headers: [("X-Custom", "v1"), ("K-Key", "v2"), ("Cookie", "a=1=2; b=3")],
+    body: [],
+  }
+  assert http.header(req.headers, "x-custom") == Some("v1")
+  // Unicode Kelvin sign U+212A must NOT match ASCII 'K' under ASCII-only header matching.
+  assert http.header(req.headers, "\u{212A}-key") == None
+  assert http.query(req).unwrap() == [("x", "1 2"), ("y", "a=b")]
+  assert http.path_params("/u/{name}", req).unwrap() == Some([("name", "hello world")])
+  assert http.cookies(req).unwrap() == [("a", "1=2"), ("b", "3")]
+
+  // 7. std.html, std.markdown, std.text, std.url, std.serde, std.xml edge cases.
+  assert html.render_named("{{a{{b}}", [("a{{b", "<ok>")]).unwrap() == "&lt;ok&gt;"
+  assert html.render_named("{{x}}", [("x", "first"), ("x", "second")]).unwrap() == "first"
+  assert html.render_named("{{unterminated", []).is_err()
+  assert markdown.to_html("# H1\n\nPlain text\n\n1. one\n2. two").unwrap().contains("<ol>")
+  assert text.natural_compare("a01", "a1") == 0
+  assert text.natural_compare("a2", "a10") < 0
+  assert text.natural_compare("n99999999999999999999", "n2") > 0
+  assert text.display_width("aあb") == 4
+  let u6 = url.parse("https://[::1]:8443/p?q=1#f").unwrap()
+  assert u6.host == "[::1]" && u6.port == Some(8443) && u6.path == "/p" && u6.query == Some("q=1") && u6.fragment == Some("f")
+  // Non-ASCII > 512 chars triggers block slicing in serde.parse_json and xml.parse.
+  let wide = "あ".repeat(600)
+  let jv = serde.parse_json("{\"msg\":\"" + wide + "\",\"n\":42}").unwrap()
+  assert serde.get_path(jv, "/msg").unwrap() == Some(serde.Text(wide))
+  let xv = xml.parse("<r><t>" + wide + "</t></r>").unwrap()
+  assert xv.text_content() == wide
+
+  // 8. Yaml/Toml direct Serialize + packed decode round-trip + None handling.
+  let cfg = PackedCfg { name: "ok", ints: [1, -2, 3], floats: [1.5, 2.5], bools: [true, false], note: Some("hi") }
+  let y_out = Yaml.encode(cfg).unwrap()
+  let y_back: PackedCfg = Yaml.decode(y_out).unwrap()
+  assert y_back == cfg
+  let t_out = Toml.encode(cfg).unwrap()
+  let t_back: PackedCfg = Toml.decode(t_out).unwrap()
+  assert t_back == cfg
+  let cfg_none = PackedCfg { name: "ok", ints: [], floats: [], bools: [], note: None }
+  let y_none = Yaml.encode(cfg_none).unwrap()
+  let y_none_back: PackedCfg = Yaml.decode(y_none).unwrap()
+  assert y_none_back == cfg_none
+  assert Toml.encode(cfg_none).is_err()
+
+  // 9. basics.rs String non-ASCII substring + ASCII to_upper/to_lower + 0-match replace.
+  let s = "aあbいc"
+  assert s.substring(1, 4) == Some("あbい")
+  assert s.substring(5, 5) == Some("")
+  assert s.substring(6, 6) == None
+  assert "Hello123!".to_lower() == "hello123!" && "Hello123!".to_upper() == "HELLO123!"
+  assert "unchanged".replace("zzz", "yyy") == "unchanged"
+}
+"##,
+    );
+}

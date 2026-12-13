@@ -540,18 +540,27 @@ pub fn encode_header(text: String) -> String {
 }
 
 fn encode_words(text: String, separator: String) -> String {
-  let mut words: Array[String] = []
-  let mut chunk: Array[Int] = []
-  for c in text.chars() {
-    let cb = utf8(c.to_string()).unwrap_or([])
-    if chunk.len() + cb.len() > 45 && !chunk.is_empty() {
-      words = words.push("=?UTF-8?B?" + Bytes.base64(chunk).unwrap_or("") + "?=")
-      chunk = []
-    }
-    chunk = chunk.concat(cb)
+  let raw = utf8(text).unwrap_or([])
+  if raw.is_empty() {
+    return "=?UTF-8?B??="
   }
-  if !chunk.is_empty() || words.is_empty() {
+  let mut words: Array[String] = []
+  let mut start = 0
+  let n = raw.len()
+  while start < n {
+    let mut end = start
+    while end < n {
+      let b = raw[end]
+      let char_len = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+      let next_end = if end + char_len <= n { end + char_len } else { n }
+      if next_end - start > 45 && end > start {
+        break
+      }
+      end = next_end
+    }
+    let chunk = raw.slice(start, end).unwrap_or([])
     words = words.push("=?UTF-8?B?" + Bytes.base64(chunk).unwrap_or("") + "?=")
+    start = end
   }
   words.join(separator)
 }
@@ -1092,9 +1101,27 @@ impl Message {
   // Envelope recipients: To, Cc and Bcc, without duplicates.
   pub fn recipients(self: Self) -> Array[String] {
     let mut out: Array[String] = []
-    for a in self.to.concat(self.cc).concat(self.bcc) {
+    let mut seen: Set[String] = Set.new()
+    for a in self.to {
       let e = a.email()
-      if !out.contains(e) { out = out.push(e) }
+      if !seen.contains(e) {
+        seen = seen.insert(e)
+        out = out.push(e)
+      }
+    }
+    for a in self.cc {
+      let e = a.email()
+      if !seen.contains(e) {
+        seen = seen.insert(e)
+        out = out.push(e)
+      }
+    }
+    for a in self.bcc {
+      let e = a.email()
+      if !seen.contains(e) {
+        seen = seen.insert(e)
+        out = out.push(e)
+      }
     }
     out
   }
@@ -1128,7 +1155,8 @@ fn fold(name: String, value: String) -> Result[String, String] {
       lines = lines.push(cur)
       cur = ""
     }
-    cur = cur + " " + w
+    cur = cur + " "
+    cur = cur + w
     fresh = false
   }
   lines = lines.push(cur)

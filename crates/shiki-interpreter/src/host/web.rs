@@ -1,6 +1,6 @@
 //! Transport adapters for std.web. The wire boundary only sees validated
 //! HTTP values. Connection drivers never store a Shiki closure or a VM.
-use super::{LIMIT, Result, Value, array, int, string, text};
+use super::{LIMIT, Result, Value, array, array_buffer, int, string, text};
 use hyper::{
     HeaderMap, Request, Response, Uri,
     header::{HOST, HeaderName, HeaderValue},
@@ -16,14 +16,21 @@ pub(super) fn list(items: Vec<Value>) -> Result<Value> {
 }
 
 fn limited_payload(input: &Value, limit: usize) -> Result<Vec<u8>> {
-    let input = array(input);
-    if input.len() > limit {
+    let buf = array_buffer(input);
+    if buf.len() > limit {
         return Err(format!("HTTP body exceeds {limit} bytes").into());
     }
-    input
-        .iter()
-        .map(|v| u8::try_from(v.integer()).map_err(|_| "expected bytes in 0..255".into()))
-        .collect()
+    match buf {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => p
+            .data
+            .iter()
+            .map(|&w| u8::try_from(w as i64).map_err(|_| "expected bytes in 0..255".into()))
+            .collect(),
+        _ => buf
+            .iter()
+            .map(|v| u8::try_from(v.integer()).map_err(|_| "expected bytes in 0..255".into()))
+            .collect(),
+    }
 }
 
 fn headers(input: &Value) -> Result<HeaderMap> {
@@ -94,10 +101,7 @@ fn fields(map: &HeaderMap, body: &[u8]) -> Result<[Value; 2]> {
             ])
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok([
-        list(headers)?,
-        list(body.iter().map(|v| int(i64::from(*v))).collect())?,
-    ])
+    Ok([list(headers)?, Value::packed_bytes(body)])
 }
 
 fn supported_method(method: &str) -> bool {

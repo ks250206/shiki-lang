@@ -146,6 +146,67 @@ fn main() {
   assert resp.header("set-cookie").is_some()
   assert http.empty(200).with_cors_options(http.cors_options("https://evil.com\r\nX-Inject: 1")).is_err()
 
+  // std.http.StatusCode enum (ADR 0093): canonical round-trip, predicates, builders, Response helpers
+  let codes = [
+    100, 101, 102, 103,
+    200, 201, 202, 203, 204, 205, 206, 207, 208, 226,
+    300, 301, 302, 303, 304, 305, 307, 308,
+    400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414,
+    415, 416, 417, 418, 421, 422, 423, 424, 425, 426, 428, 429, 431, 451,
+    500, 501, 502, 503, 504, 505, 506, 507, 508, 510, 511,
+  ]
+  for c in codes {
+    let sc = http.status_from_code(c).unwrap()
+    assert sc.code() == c
+    assert http.status_code(sc) == c
+    assert sc.reason() != "Unknown"
+    assert sc.to_string() == c.to_string() + " " + sc.reason()
+    match sc {
+      http.StatusCustom(_) => { assert false },
+      _ => (),
+    }
+  }
+  assert http.status_from_code(99).is_err()
+  assert http.status_from_code(1000).is_err()
+  let custom = http.status_from_code(599).unwrap()
+  assert custom == http.StatusCustom(599)
+  assert custom.code() == 599
+  assert custom.reason() == "Unknown"
+  assert custom.to_string() == "599"
+  assert custom.is_server_error() && custom.is_error() && !custom.is_success()
+  assert http.StatusCustom(200).normalize() == Ok(http.StatusOk)
+  assert http.StatusCustom(200).reason() == "OK"
+  assert http.StatusCustom(42).normalize().is_err()
+  assert !http.StatusCustom(42).allows_body()
+
+  assert http.StatusContinue.is_informational() && !http.StatusContinue.allows_body()
+  assert http.StatusOk.is_success() && http.StatusOk.allows_body()
+  assert http.StatusNoContent.is_success() && !http.StatusNoContent.allows_body()
+  assert http.StatusResetContent.is_success() && !http.StatusResetContent.allows_body()
+  assert http.StatusFound.is_redirection() && http.StatusFound.allows_body()
+  assert http.StatusNotModified.is_redirection() && !http.StatusNotModified.allows_body()
+  assert http.StatusNotFound.is_client_error() && http.StatusNotFound.is_error()
+  assert http.StatusInternalServerError.is_server_error() && http.StatusInternalServerError.is_error()
+
+  let r_ok = http.StatusOk.text("hello").unwrap()
+  assert r_ok.status == 200 && r_ok.status_code() == Ok(http.StatusOk) && r_ok.status_text() == "OK"
+  assert r_ok.is_success() && !r_ok.is_error()
+  let r_created = http.StatusCreated.json("{\"ok\":true}").unwrap()
+  assert r_created.status == 201 && r_created.status_code() == Ok(http.StatusCreated)
+  let r_html = http.StatusAccepted.html("<p>ok</p>").unwrap()
+  assert r_html.status == 202 && r_html.header("content-type") == Some("text/html; charset=utf-8")
+  let r_empty = http.StatusNoContent.empty()
+  assert r_empty.status == 204 && r_empty.body.is_empty()
+  let r_redir = http.StatusSeeOther.redirect("/next").unwrap()
+  assert r_redir.status == 303 && r_redir.is_redirection() && r_redir.header("location") == Some("/next")
+  assert http.StatusOk.redirect("/next").is_err()
+  let r_raw = http.response(http.StatusImATeapot, [1, 2, 3])
+  assert r_raw.status == 418 && r_raw.is_client_error() && r_raw.body == [1, 2, 3]
+  let r_updated = r_ok.with_status(http.StatusNotFound)
+  assert r_updated.status == 404 && r_updated.status_code() == Ok(http.StatusNotFound) && r_updated.is_client_error() && r_updated.is_error()
+  let r_bad = http.empty(42)
+  assert r_bad.status_code().is_err() && r_bad.status_text() == "Unknown"
+
   // std.cli
   let parsed = cli.parse_flags(["--verbose", "--out", "a.csv", "input.txt"], ["out"]).unwrap()
   assert parsed.has_flag("verbose")

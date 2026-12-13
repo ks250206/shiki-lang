@@ -520,8 +520,9 @@ fn run() -> Result[String, String] {
   assert exact.interval(1.0, 5.0)?.midpoint() == 3.0
   let g = graph.directed(2)?.add_edge(0, 1, 3.0)?
   assert g.dijkstra(0)?.distance(1)? == Some(3.0)
-  let resp = http.text(200, "ok")?.with_cors_options(http.cors_options("https://example.com"))?
-  assert resp.is_success() && resp.header("access-control-allow-origin") == Some("https://example.com")
+  let resp = http.StatusOk.text("ok")?.with_cors_options(http.cors_options("https://example.com"))?
+  assert resp.is_success() && resp.status_code()? == http.StatusOk && resp.header("access-control-allow-origin") == Some("https://example.com")
+  assert http.status_from_code(418)? == http.StatusImATeapot && http.StatusNotFound.empty().is_client_error()
   assert cli.parse_flags(["--v"], [])?.has_flag("v")
   let rec = log.record(log.Info, "svc", "hi", []).with_field("k", "v")
   assert rec.to_json().contains("\"k\":\"v\"")

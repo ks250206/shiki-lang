@@ -170,13 +170,31 @@ pub fn load_package(
 
 type Symbols = HashMap<String, bool>;
 
+struct Exports {
+    prefix: String,
+    types: Symbols,
+    values: Symbols,
+    operations: Symbols,
+    intrinsic_parse: bool,
+}
+
+impl Exports {
+    fn map(&self, kind: &str) -> &Symbols {
+        match kind {
+            "type" => &self.types,
+            "effect" => &self.operations,
+            _ => &self.values,
+        }
+    }
+}
+
 type ReadModule<'a> = dyn FnMut(usize, &str, usize) -> std::io::Result<String> + 'a;
 
 struct Loader<'a> {
     read: &'a mut ReadModule<'a>,
     resolve: &'a dyn Fn(usize, &str) -> (usize, String),
     active: HashSet<String>,
-    exports: HashMap<String, Symbols>,
+    exports: HashMap<String, Exports>,
     libraries: HashMap<String, comptime::Library>,
     files: Vec<Program>,
     next_id: usize,
@@ -270,8 +288,9 @@ impl Loader<'_> {
         let symbol = |n: &Name| (n.text.clone(), n.public);
         let types = p.type_names().map(symbol).collect();
         let values = p.value_names().map(symbol).collect();
+        let prefix = qualified_prefix(path);
         let mut scope = Scope {
-            path,
+            prefix,
             aliases,
             exports: &self.exports,
             types,
@@ -279,26 +298,21 @@ impl Loader<'_> {
             values,
             operations: p.operations.iter().map(|op| symbol(&op.name)).collect(),
             locals: vec![],
+            local_counts: HashMap::new(),
         };
         scope.link(&mut p)?;
-        let mut public = Symbols::new();
         // The concrete return type of cli.parse determines its schema and
         // whether Environment is required. Export the intrinsic only from the
         // bundled source, even inside a package with a nonzero package ID.
-        if expected.is_some_and(|(module, _)| module == "std.cli")
-            && Some(source) == standard_module("std.cli")
-        {
-            public.insert("intrinsic:parse".into(), true);
-        }
-        for (kind, names) in [
-            ("type", scope.types),
-            ("value", scope.values),
-            ("effect", scope.operations),
-        ] {
-            for (name, visible) in names {
-                public.insert(format!("{kind}:{name}"), visible);
-            }
-        }
+        let intrinsic_parse = expected.is_some_and(|(module, _)| module == "std.cli")
+            && Some(source) == standard_module("std.cli");
+        let public = Exports {
+            prefix: scope.prefix,
+            types: scope.types,
+            values: scope.values,
+            operations: scope.operations,
+            intrinsic_parse,
+        };
         self.exports.insert(path.into(), public);
         self.libraries.insert(path.into(), library);
         Ok(p)
@@ -306,23 +320,67 @@ impl Loader<'_> {
 }
 
 struct Scope<'a> {
-    path: &'a str,
+    prefix: String,
     aliases: HashMap<String, String>,
-    exports: &'a HashMap<String, Symbols>,
+    exports: &'a HashMap<String, Exports>,
     types: Symbols,
     traits: HashSet<String>,
     values: Symbols,
     operations: Symbols,
     locals: Vec<String>,
+    local_counts: HashMap<String, usize>,
 }
 
-fn qualified(path: &str, name: &str) -> String {
-    format!("{}::{name}", path.replace('.', "::"))
+fn qualified_prefix(path: &str) -> String {
+    let mut out =
+        String::with_capacity(path.len() + path.bytes().filter(|&b| b == b'.').count() + 2);
+    for (i, part) in path.split('.').enumerate() {
+        if i > 0 {
+            out.push_str("::");
+        }
+        out.push_str(part);
+    }
+    out.push_str("::");
+    out
+}
+
+fn with_prefix(prefix: &str, name: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + name.len());
+    out.push_str(prefix);
+    out.push_str(name);
+    out
 }
 
 impl Scope<'_> {
     fn declare(&self, n: &mut Name) {
-        n.text = qualified(self.path, &n.text);
+        n.text = with_prefix(&self.prefix, &n.text);
+    }
+
+    fn push_local(&mut self, name: String) {
+        *self.local_counts.entry(name.clone()).or_insert(0) += 1;
+        self.locals.push(name);
+    }
+
+    fn pop_local(&mut self) {
+        if let Some(name) = self.locals.pop()
+            && let Some(count) = self.local_counts.get_mut(&name)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.local_counts.remove(&name);
+            }
+        }
+    }
+
+    fn truncate_locals(&mut self, base: usize) {
+        while self.locals.len() > base {
+            self.pop_local();
+        }
+    }
+
+    fn clear_locals(&mut self) {
+        self.locals.clear();
+        self.local_counts.clear();
     }
 
     fn bind(&mut self, n: &Name) -> Fallible<()> {
@@ -333,7 +391,7 @@ impl Scope<'_> {
                 "binding conflicts with import alias",
             ));
         }
-        self.locals.push(n.text.clone());
+        self.push_local(n.text.clone());
         Ok(())
     }
 
@@ -352,12 +410,11 @@ impl Scope<'_> {
         };
         let member = |name: &str, kind: &str| -> Fallible<String> {
             if let Some(path) = path {
-                match self.exports[path].get(&format!("{kind}:{name}")) {
-                    Some(true) => Ok(qualified(path, name)),
-                    None if kind == "value"
-                        && name == "parse"
-                        && self.exports[path].contains_key("intrinsic:parse") =>
-                    {
+                let exported = &self.exports[path];
+                let table = exported.map(kind);
+                match table.get(name) {
+                    Some(true) => Ok(with_prefix(&exported.prefix, name)),
+                    None if kind == "value" && name == "parse" && exported.intrinsic_parse => {
                         Ok("Cli.parse".into())
                     }
                     Some(false) => Err(Diagnostic::new(
@@ -366,11 +423,10 @@ impl Scope<'_> {
                         format!("'{path}.{name}' is private"),
                     )),
                     None => {
-                        let prefix = format!("{kind}:");
-                        let visible = self.exports[path]
+                        let visible = table
                             .iter()
                             .filter(|(_, visible)| **visible)
-                            .filter_map(|(key, _)| key.strip_prefix(&prefix));
+                            .map(|(key, _)| key.as_str());
                         let hint = crate::suggest::closest(name, visible)
                             .map(|c| format!("; did you mean '{path}.{c}'?"))
                             .unwrap_or_default();
@@ -390,19 +446,31 @@ impl Scope<'_> {
                     &self.values
                 };
                 Ok(if own.contains_key(name) {
-                    qualified(self.path, name)
+                    with_prefix(&self.prefix, name)
                 } else {
                     name.to_owned()
                 })
             }
         };
-        n.text = if let Some((owner, tag)) = raw.split_once('.') {
-            format!("{}.{}", member(owner, "type")?, member(tag, "value")?)
-        } else if path.is_none() && kind == "value" && self.locals.iter().any(|s| s == raw) {
-            return Ok(());
+        if let Some((owner, tag)) = raw.split_once('.') {
+            n.text = format!("{}.{}", member(owner, "type")?, member(tag, "value")?);
+        } else if path.is_none() {
+            if kind == "value" && self.local_counts.contains_key(raw) {
+                return Ok(());
+            }
+            let own = if kind == "type" {
+                &self.types
+            } else if kind == "effect" {
+                &self.operations
+            } else {
+                &self.values
+            };
+            if own.contains_key(raw) {
+                n.text = with_prefix(&self.prefix, raw);
+            }
         } else {
-            member(raw, kind)?
-        };
+            n.text = member(raw, kind)?;
+        }
         Ok(())
     }
 
@@ -538,13 +606,13 @@ impl Scope<'_> {
         if let Some(m) = &mut f.decreases {
             self.expr(m)?;
         }
-        self.locals.push("result".into());
+        self.push_local("result".into());
         for e in &mut f.ensures {
             self.expr(e)?;
         }
-        self.locals.pop();
+        self.pop_local();
         self.expr(&mut f.body)?;
-        self.locals.clear();
+        self.clear_locals();
         Ok(())
     }
     fn pattern(&mut self, p: &mut Pattern) -> Fallible<()> {
@@ -670,7 +738,7 @@ impl Scope<'_> {
                         self.expr(g)?;
                     }
                     self.expr(&mut arm.body)?;
-                    self.locals.truncate(base);
+                    self.truncate_locals(base);
                 }
             }
             Block(stmts, tail) => {
@@ -711,7 +779,7 @@ impl Scope<'_> {
                 }
             }
         }
-        self.locals.truncate(base);
+        self.truncate_locals(base);
         Ok(())
     }
 }

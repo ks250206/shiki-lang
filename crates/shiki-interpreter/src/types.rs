@@ -280,27 +280,136 @@ impl Inference {
         Ty::Var(self.variables.len() - 1)
     }
 
+    pub fn follow<'a>(&'a self, mut t: &'a Ty) -> &'a Ty {
+        while let Ty::Var(i) = t {
+            match &self.variables[*i] {
+                Some(v) => t = v,
+                None => break,
+            }
+        }
+        t
+    }
+
     pub fn resolve(&self, t: &Ty) -> Ty {
+        if !t.any_var(|i| self.variables[i].is_some()) {
+            return t.clone();
+        }
         t.substitute(&mut |leaf| match leaf {
             Ty::Var(i) => self.variables[*i].as_ref().map(|v| self.resolve(v)),
             _ => None,
         })
     }
 
+    fn occurs(&self, var: usize, t: &Ty) -> bool {
+        match self.follow(t) {
+            Ty::Var(i) => *i == var,
+            Ty::Option(a)
+            | Ty::Deque(a)
+            | Ty::BinaryHeap(a)
+            | Ty::Set(a)
+            | Ty::Array(a)
+            | Ty::Iterator(a)
+            | Ty::Shared(_, a) => self.occurs(var, a),
+            Ty::Named(_, args) | Ty::Shape(_, args) => args.iter().any(|a| self.occurs(var, a)),
+            Ty::Function(params, result, _) => {
+                params.iter().any(|p| self.occurs(var, p)) || self.occurs(var, result)
+            }
+            Ty::Result(a, b) | Ty::Map(a, b) => self.occurs(var, a) || self.occurs(var, b),
+            _ => false,
+        }
+    }
+
+    fn same(&self, a: &Ty, b: &Ty) -> bool {
+        let a = self.follow(a);
+        let b = self.follow(b);
+        if std::ptr::eq(a, b) {
+            return true;
+        }
+        match (a, b) {
+            (Ty::Option(x), Ty::Option(y))
+            | (Ty::Deque(x), Ty::Deque(y))
+            | (Ty::BinaryHeap(x), Ty::BinaryHeap(y))
+            | (Ty::Set(x), Ty::Set(y))
+            | (Ty::Array(x), Ty::Array(y))
+            | (Ty::Iterator(x), Ty::Iterator(y)) => self.same(x, y),
+            (Ty::Shared(n, x), Ty::Shared(m, y)) => n == m && self.same(x, y),
+            (Ty::Named(n, xs), Ty::Named(m, ys)) => {
+                n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same(x, y))
+            }
+            (Ty::Shape(dx, xs), Ty::Shape(dy, ys)) => {
+                dx == dy && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same(x, y))
+            }
+            (Ty::Function(px, rx, ex), Ty::Function(py, ry, ey)) => {
+                ex == ey
+                    && px.len() == py.len()
+                    && px.iter().zip(py).all(|(x, y)| self.same(x, y))
+                    && self.same(rx, ry)
+            }
+            (Ty::Result(x1, x2), Ty::Result(y1, y2)) | (Ty::Map(x1, x2), Ty::Map(y1, y2)) => {
+                self.same(x1, y1) && self.same(x2, y2)
+            }
+            (Ty::Var(i), Ty::Var(j)) => i == j,
+            (Ty::Var(_), _) | (_, Ty::Var(_)) => false,
+            _ => a == b,
+        }
+    }
+
+    pub fn mentions_dyn_ref(&self, t: &Ty) -> bool {
+        match self.follow(t) {
+            Ty::Dyn(..) => true,
+            Ty::Shape(_, args) | Ty::Named(_, args) => {
+                args.iter().any(|a| self.mentions_dyn_ref(a))
+            }
+            Ty::Deque(a)
+            | Ty::BinaryHeap(a)
+            | Ty::Set(a)
+            | Ty::Option(a)
+            | Ty::Array(a)
+            | Ty::Iterator(a)
+            | Ty::Shared(_, a) => self.mentions_dyn_ref(a),
+            Ty::Result(a, b) | Ty::Map(a, b) => {
+                self.mentions_dyn_ref(a) || self.mentions_dyn_ref(b)
+            }
+            Ty::Function(params, result, _) => {
+                params.iter().any(|p| self.mentions_dyn_ref(p)) || self.mentions_dyn_ref(result)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn literal_target_ref(&self, t: &Ty) -> bool {
+        match self.follow(t) {
+            Ty::Fixed(_) => true,
+            Ty::Array(item) => self.literal_target_ref(item),
+            _ => false,
+        }
+    }
+
     pub fn unify(&mut self, expected: &Ty, actual: &Ty, span: Span) -> Fallible<()> {
-        let left = self.resolve(expected);
-        let right = self.resolve(actual);
-        if left == right {
+        if self.same(expected, actual) {
             return Ok(());
         }
+        let left_bound = matches!(expected, Ty::Var(_));
+        let right_bound = matches!(actual, Ty::Var(_));
+        if left_bound || right_bound {
+            let left = self.follow(expected).clone();
+            let right = self.follow(actual).clone();
+            return self.unify_resolved(&left, &right, span);
+        }
+        self.unify_resolved(expected, actual, span)
+    }
+
+    fn unify_resolved(&mut self, left: &Ty, right: &Ty, span: Span) -> Fallible<()> {
         if (matches!(left, Ty::Shape(..)) || matches!(right, Ty::Shape(..)))
             && let (Some((dt, a)), Some((other, b))) = (left.shape(), right.shape())
         {
             if dt != other || a.len() != b.len() {
+                let l = self.resolve(left);
+                let r = self.resolve(right);
                 return Err(Diagnostic::new(
                     "SHK-T009",
                     span,
-                    format!("expected {left}, found {right}"),
+                    format!("expected {l}, found {r}"),
                 ));
             }
             for (x, y) in a.iter().zip(&b) {
@@ -308,9 +417,9 @@ impl Inference {
             }
             return Ok(());
         }
-        match (&left, &right) {
-            (Ty::Var(i), t) | (t, Ty::Var(i)) if !t.any_var(|j| j == *i) => {
-                self.variables[*i] = Some(t.clone());
+        match (left, right) {
+            (Ty::Var(i), t) | (t, Ty::Var(i)) if !self.occurs(*i, t) => {
+                self.variables[*i] = Some(self.resolve(t));
                 Ok(())
             }
             (Ty::Option(a), Ty::Option(b))
@@ -330,10 +439,12 @@ impl Inference {
                 // Storage and higher-order arguments are invariant. Only a
                 // direct callback argument may widen its declared effects.
                 if e != f {
+                    let l = self.resolve(left);
+                    let r = self.resolve(right);
                     return Err(Diagnostic::new(
                         "SHK-E001",
                         span,
-                        format!("expected {left}, found {right}"),
+                        format!("expected {l}, found {r}"),
                     ));
                 }
                 for (x, y) in a.iter().zip(b) {
@@ -345,11 +456,15 @@ impl Inference {
                 self.unify(a, b, span)?;
                 self.unify(e, f, span)
             }
-            _ => Err(Diagnostic::new(
-                "SHK-T001",
-                span,
-                format!("expected {left}, found {right}"),
-            )),
+            _ => {
+                let l = self.resolve(left);
+                let r = self.resolve(right);
+                Err(Diagnostic::new(
+                    "SHK-T001",
+                    span,
+                    format!("expected {l}, found {r}"),
+                ))
+            }
         }
     }
 
@@ -377,6 +492,13 @@ pub struct Signature<'a> {
 impl Signature<'_> {
     pub fn instantiate(&self, inf: &mut Inference, span: Span, explicit: &[Ty]) -> Ty {
         debug_assert!(explicit.is_empty() || explicit.len() == self.function.generics.len());
+        if self.function.generics.is_empty() && self.function.bounds.is_empty() {
+            return Ty::Function(
+                self.params.clone(),
+                Box::new(self.result.clone()),
+                self.function.effects.clone(),
+            );
+        }
         let vars: HashMap<_, _> = self
             .function
             .generics
@@ -461,7 +583,7 @@ pub struct Globals<'a> {
     /// Every declared trait, with the reason it cannot be a trait object
     /// (`None` when it can). Known before any type is lowered (ADR 0080).
     dyn_traits: HashMap<String, Option<String>>,
-    implemented: HashMap<(String, String), &'a Impl>,
+    implemented: HashMap<String, HashMap<String, &'a Impl>>,
     pub operations: HashMap<String, (Span, Ty)>,
     pub functions: HashMap<String, Signature<'a>>,
     pub cli_commands: HashMap<Span, crate::cli::Command>,
@@ -487,7 +609,9 @@ pub struct Globals<'a> {
     owners: HashMap<String, usize>,
     private_fields: HashMap<String, HashSet<String>>,
     /// Source declarations of record fields, for editor navigation.
-    field_spans: HashMap<(String, String), Span>,
+    field_spans: HashMap<String, HashMap<String, Span>>,
+    /// Records guarded by a `@try_from` invariant (excluding scalar newtypes).
+    guarded_records: HashSet<String>,
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
@@ -686,7 +810,9 @@ impl<'a> Globals<'a> {
                 columns.push((field.text.as_str(), label));
                 if !field.text.starts_with('@') {
                     g.field_spans
-                        .insert((s.name.text.clone(), field.text.clone()), field.span);
+                        .entry(s.name.text.clone())
+                        .or_default()
+                        .insert(field.text.clone(), field.span);
                 }
                 if !field.public {
                     g.private_fields
@@ -802,6 +928,17 @@ impl<'a> Globals<'a> {
                 g.signature(f, f.name.public, HashMap::new())?,
             );
         }
+        g.guarded_records = g
+            .functions
+            .keys()
+            .filter_map(|k| k.strip_suffix("@try_from"))
+            .filter(|record| {
+                g.records
+                    .get(*record)
+                    .is_some_and(|fields| !fields.contains_key("@inner"))
+            })
+            .map(str::to_owned)
+            .collect();
         crate::testing::validate(&g, program)?;
         Ok(g)
     }
@@ -841,11 +978,7 @@ impl<'a> Globals<'a> {
     pub fn guarded(&self, record: &str) -> bool {
         // Scalar newtypes already reject literals through the inaccessible
         // @inner field. Keep their existing missing-field diagnostic.
-        self.functions.contains_key(&format!("{record}@try_from"))
-            && self
-                .records
-                .get(record)
-                .is_some_and(|fields| !fields.contains_key("@inner"))
+        self.guarded_records.contains(record)
     }
     /// A literal as checked: an unsuffixed integer that the context typed
     /// at a fixed width (`let b: U8 = 200`) becomes a value of that width.
@@ -1168,6 +1301,9 @@ impl<'a> Globals<'a> {
         let Ty::Named(name, args) = owner else {
             unreachable!()
         };
+        if args.is_empty() {
+            return field.clone();
+        }
         let params = &self.parameters[name];
         field.substitute(&mut |ty| match ty {
             Ty::Param(p) | Ty::ConstParam(p) => {
@@ -1254,12 +1390,15 @@ impl Globals<'_> {
     }
 
     pub fn field_declarations(&self) -> impl Iterator<Item = Span> + '_ {
-        self.field_spans.values().copied()
+        self.field_spans
+            .values()
+            .flat_map(|fields| fields.values().copied())
     }
 
     pub fn field_declaration(&self, record: &str, field: &str) -> Option<Span> {
         self.field_spans
-            .get(&(record.to_owned(), field.to_owned()))
+            .get(record)
+            .and_then(|fields| fields.get(field))
             .copied()
     }
 
@@ -1404,7 +1543,11 @@ impl<'a> Globals<'a> {
                     }
                 }
                 Ty::Named(name, args) => {
-                    let Some(imp) = self.implemented.get(&(name.clone(), required.to_owned()))
+                    let Some(imp) = self
+                        .implemented
+                        .get(name.as_str())
+                        .and_then(|traits| traits.get(required))
+                        .copied()
                     else {
                         return false;
                     };
@@ -1549,7 +1692,9 @@ impl<'a> Globals<'a> {
                 let t = self.traits.get(&n.text).ok_or_else(|| unknown(n))?;
                 if self
                     .implemented
-                    .insert((target.clone(), n.text.clone()), i)
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(n.text.clone(), i)
                     .is_some()
                 {
                     return Err(trait_error(n, "duplicate trait implementation"));

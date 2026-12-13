@@ -205,13 +205,7 @@ struct EmbeddingBatch {
 }
 
 fn floats(row: Vec<f64>) -> Result<Value> {
-    Value::array(
-        row.into_iter()
-            .map(|x| Value::Lit(Literal::Float(x)))
-            .collect(),
-        Span::default(),
-    )
-    .map_err(|e| e.message.into())
+    Ok(Value::packed_floats(row))
 }
 
 // One row per input, each index exactly once, all with the same dimension.
