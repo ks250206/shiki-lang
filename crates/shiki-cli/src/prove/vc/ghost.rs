@@ -252,9 +252,9 @@ impl<'a> Vc<'a> {
                 bodies.join(" ")
             )
             .unwrap();
-            // Postconditions hold wherever the function is applied. The only
-            // trigger is the application, so an axiom is instantiated just
-            // for the terms the query mentions.
+            // Postconditions hold wherever the function is applied. Each
+            // `ensures` clause becomes its own axiom triggered only by the
+            // application, so Z3 can instantiate them independently.
             for (g, symbol, formals, result) in &defined {
                 if g.ensures.is_empty() {
                     continue;
@@ -264,21 +264,27 @@ impl<'a> Vc<'a> {
                 } else {
                     format!("({symbol} {})", formals.names.join(" "))
                 };
-                let (pre, post) = self.closed(g, formals, true, |v| {
+                let (pre, posts) = self.closed(g, formals, true, |v| {
                     let pre = v.conjunction(&g.requires, &formals.lengths)?;
                     v.env.insert("result".into(), (app.clone(), *result, false));
-                    Ok((pre, v.conjunction(&g.ensures, &[])?))
+                    let mut posts = Vec::with_capacity(g.ensures.len());
+                    for clause in &g.ensures {
+                        posts.push(v.expr(clause)?);
+                    }
+                    Ok((pre, posts))
                 })?;
-                let axiom = format!("(=> {pre} {post})");
-                if formals.binders.is_empty() {
-                    writeln!(self.query.smt, "(assert {axiom})").unwrap();
-                } else {
-                    writeln!(
-                        self.query.smt,
-                        "(assert (forall ({}) (! {axiom} :pattern ({app}))))",
-                        formals.binders.join(" ")
-                    )
-                    .unwrap();
+                for post in posts {
+                    let axiom = format!("(=> {pre} {post})");
+                    if formals.binders.is_empty() {
+                        writeln!(self.query.smt, "(assert {axiom})").unwrap();
+                    } else {
+                        writeln!(
+                            self.query.smt,
+                            "(assert (forall ({}) (! {axiom} :pattern ({app}))))",
+                            formals.binders.join(" ")
+                        )
+                        .unwrap();
+                    }
                 }
             }
         }
@@ -464,5 +470,18 @@ mod tests {
             query(src, "bad").err(),
             Some("recursive ghost calls inside quantifiers are unsupported")
         );
+    }
+
+    #[test]
+    fn ghost_definition_lets_share_recursive_calls() {
+        let src = "ghost fn max_of(a: Array[Int], n: Int) -> Int\nrequires 1 <= n && n <= a.len()\ndecreases n\nensures forall j: Int :: 0 <= j && j < n ==> a[j] <= result\nensures exists j: Int :: 0 <= j && j < n && a[j] == result\n{if n == 1 {a[0]} else {let m = max_of(a, n - 1); if a[n - 1] > m {a[n - 1]} else {m}}}\nfn f(a: Array[Int]) -> Int\nrequires a.len() > 0\nensures result == max_of(a, a.len())\n{a[0]}";
+        let q = query(src, "f").unwrap();
+        let def = q
+            .smt
+            .lines()
+            .find(|l| l.starts_with("(define-funs-rec "))
+            .unwrap();
+        assert!(def.contains("(let ((l"), "{def}");
+        assert_eq!(def.matches("(g0 ").count(), 2, "{def}");
     }
 }

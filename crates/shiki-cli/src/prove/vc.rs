@@ -505,6 +505,7 @@ impl<'a> Vc<'a> {
     }
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>) -> Result<String> {
         let outer = self.env.clone();
+        let mut lets = vec![];
         for st in stmts {
             match st {
                 Statement::Bind(pattern, _, value) => self.destructure(pattern, value)?,
@@ -521,7 +522,16 @@ impl<'a> Vc<'a> {
                             return Err("shadowing in verification scope");
                         }
                         let sort = self.sort(value.span)?;
-                        self.env.insert(name.text.clone(), (term, sort, *mutable));
+                        if self.defining && self.frames.is_empty() {
+                            // Bind locals with SMT `let` in ghost definitions so
+                            // recursive calls are not duplicated across branches.
+                            let local = format!("l{}", self.id);
+                            self.id += 1;
+                            lets.push((local.clone(), term));
+                            self.env.insert(name.text.clone(), (local, sort, *mutable));
+                        } else {
+                            self.env.insert(name.text.clone(), (term, sort, *mutable));
+                        }
                     }
                 }
                 Statement::Assign(n, None, op, rhs) if !self.in_spec => {
@@ -546,11 +556,14 @@ impl<'a> Vc<'a> {
                 _ => return Err("unsupported statement"),
             }
         }
-        let result = if let Some(e) = tail {
+        let mut result = if let Some(e) = tail {
             self.expr(e)?
         } else {
             "true".into()
         };
+        for (local, term) in lets.into_iter().rev() {
+            result = format!("(let (({local} {term})) {result})");
+        }
         self.env.retain(|k, _| outer.contains_key(k));
         Ok(result)
     }
