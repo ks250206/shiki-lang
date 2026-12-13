@@ -45,6 +45,34 @@ fn transcript() -> String {
 
 ## 手元のコードを試す
 
-Playground の実行形式を「Notebook」に切り替えます。初期サンプルを開いたまま切り替えると、セルの例が開きます。セルは最大 128 個で、スカラー、単位付き数、テンソル、`Unit` を返せます。循環する依存関係は実行前にエラーになります。ファイルやネットワークへのアクセスはできません。
+Playground の実行形式を「Notebook」に切り替えます。初期サンプルを開いたまま切り替えると、セルの例が開きます。セルは最大 1024 個で、スカラー、単位付き数、テンソル、`Unit` を返せます。循環する依存関係は実行前にエラーになります。ファイルやネットワークへのアクセスはできません。
 
 計算はブラウザ内で行います。1 回の実行は最長 3 秒です。サンプルや実行形式を切り替えたとき、停止したとき、ページを再読み込みしたときは計算結果のキャッシュが消えます。編集内容は再読み込みで失われるので、残したいコードは手元に保存してください。[CLI での再計算と HTML の保存](../assist/)も利用できます。
+
+## 手元のファイルを Notebook として開く
+
+`shiki notebook serve book.shiki` を実行し、表示された `http://127.0.0.1:…/?token=…` をブラウザーで開きます。セルの編集・追加・削除・並べ替えと保存ができ、保存先は元の `.shiki` ファイルのままです。ほかのエディタでファイルを変更すると、ページが自動で読み直します。保存の直前にもファイルを読み直し、まだ取り込んでいない変更があれば上書きせずに知らせます。VS Code では「Shiki: Open Notebook」で同じ画面を開けます。
+
+```shiki title="book.shiki"
+//! # 周波数の確認
+//! スライダーを動かすと、依存するセルだけが再計算されます。
+
+import std.ui as ui
+
+/// 周波数 [Hz]
+fn freq() -> Int { ui.slider("周波数", 1, 100, 10) }
+
+fn period_ms() -> F64 { 1000.0 / freq().to_f64() }
+
+fn summary() -> String {
+  ui.table(["項目", "値"], [["周波数", freq().to_string()], ["周期 ms", period_ms().to_string()]]).unwrap_or("")
+}
+```
+
+- 行頭の `//!` の連続は Markdown セル、関数の直上の `///` はそのセルの説明として表示します。HTML は解釈せず、文字として表示します。
+- `std.ui` のウィジェットは `shiki run` では既定値を返します。`main` のない Notebook も `shiki run book.shiki` で全セルを依存順に実行できます。このとき、ファイルが `//!` の Markdown セルを持つか `import std.ui` を含み、`module` を宣言していないことが条件で、それ以外のファイルは従来どおり `SHK-N001`（`main` がない）になります。失敗したセルや実行されなかったセルがあれば、コマンドは失敗します。
+- 表（`ui.table`、DataFrame は `ui.frame`）、[グラフ](../plot/)、画像（`ui.svg`、`ui.png`）、Markdown（`ui.markdown`）を出力として表示します。
+- ファイルやネットワークを使うセルには `--policy policy.json` と `--approve セル名` が必要です。承認したセルも Policy の範囲でしか動きません。
+- `--app` を付けると、コードを隠した読み取り専用の画面になります。`shiki notebook book.shiki --ipynb -o book.ipynb` は Jupyter 形式に書き出します（読み込みはできません）。
+
+詳しい仕様は [ADR 0101](https://github.com/ks250206/shiki-lang/blob/main/specification/0101-interactive-notebook.md) にあります。

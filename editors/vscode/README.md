@@ -6,6 +6,10 @@ Shiki（式）の公式 VS Code 拡張です。拡張子が `.shiki` のファ�
 2. VS Code のコマンドパレットで「拡張機能: VSIX からのインストール」を選び、`shiki-lang.vsix` を指定します。
 3. 信頼したワークスペースで `.shiki` ファイルを開きます。CLI にパスが通っていない場合は、ユーザー設定の `shiki.executablePath` に実行ファイルの絶対パスを指定し、ウィンドウを再読み込みします。
 
+## Notebook
+
+`.shiki` を開いてエディタ右上の Notebook アイコン、またはコマンドパレットの「Shiki: Open Notebook」を選ぶと、`shiki notebook serve` を起動して Simple Browser にセルの編集・リアクティブ実行・ウィジェット・保存の画面を開きます。「Shiki: Open Notebook as App」はコードを隠した閲覧用の表示です。サーバーは `127.0.0.1` だけで待ち受け、起動ごとのトークンを持つ URL からしか操作できません。システムのブラウザーで開くには `shiki.notebook.openInBrowser` を有効にします。拡張は新しい npm 依存を追加しません。
+
 [公式ガイド](https://ks250206.github.io/shiki-lang/guide/tools/)に開発環境の構築手順を掲載しています。
 
 ## 開発

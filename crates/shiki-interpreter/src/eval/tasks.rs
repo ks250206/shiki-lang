@@ -379,6 +379,7 @@ impl Vm<'_> {
                 measures: measures.clone(),
                 control: control.clone(),
                 cells: None,
+                widgets: None,
                 out: &mut out,
                 numeric_cache: std::collections::HashMap::new(),
             };

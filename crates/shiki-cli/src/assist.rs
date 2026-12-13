@@ -1,5 +1,5 @@
 //! In-memory compiler tools and notebook transport.
-use crate::notebook::{cells, diagnostic, modules, update};
+use crate::notebook::{diagnostic, modules, update};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 mod snapshot;
@@ -121,44 +121,8 @@ fn run(args: &[&str]) -> Result<()> {
     match args {
         ["mcp"] | ["mcp", "--stdio"] => serve(true)?,
         ["notebook", "--stdio"] => serve(false)?,
-        ["notebook", file, flags @ ..] => {
-            let mut approved = BTreeSet::new();
-            let html = flags.first() == Some(&"--html");
-            let flags = if html { &flags[1..] } else { flags };
-            let mut modules = None;
-            for pair in flags.chunks(2) {
-                if let ["--modules", path] = pair
-                    && modules.is_none()
-                {
-                    modules =
-                        Some(serde_json::from_str(&read(path)?).map_err(|_| "invalid modules")?);
-                    continue;
-                }
-                let ["--approve", name] = pair else {
-                    return Err("expected --approve NAME or --modules FILE".into());
-                };
-                approved.insert(name.to_string());
-            }
-            let output = cells(
-                &mut Notebook::default(),
-                &read(file)?,
-                modules.unwrap_or_default(),
-                approved,
-            )?;
-            if html {
-                let data = output.to_string().replace('<', r"\u003c");
-                println!(
-                    r#"<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Shiki Notebook</title><main id="book" style="max-width:940px;margin:auto;padding:16px;font:16px system-ui"><h1>Shiki Notebook</h1></main><script type="module">
-{}
-renderNotebook(document.getElementById("book"),{});
-</script></html>"#,
-                    include_str!("plot.mjs"),
-                    data
-                );
-            } else {
-                println!("{output}");
-            }
-        }
+        ["notebook", "serve", rest @ ..] => crate::notebook::serve::command(rest)?,
+        ["notebook", file, flags @ ..] => export(file, flags)?,
         ["inspect", file] | ["inspect", file, "--format", "json"] => {
             println!("{}", snapshot(file)?.describe())
         }
@@ -172,6 +136,69 @@ renderNotebook(document.getElementById("book"),{});
             }
         }
         _ => return Err("invalid arguments, see shiki --help".into()),
+    }
+    Ok(())
+}
+
+/// `shiki notebook FILE [--html | --ipynb] [-o OUT]` with the shared run flags.
+fn export(file: &str, flags: &[&str]) -> Result<()> {
+    use crate::notebook::{cell, document::split, ipynb, serve};
+    let mut settings = serve::Settings::default();
+    let (mut html, mut jupyter, mut out) = (false, false, None);
+    let mut rest = flags.iter().copied();
+    while let Some(flag) = rest.next() {
+        match flag {
+            "--html" if !html && !jupyter => html = true,
+            "--ipynb" if !jupyter && !html => jupyter = true,
+            "-o" if out.is_none() => out = Some(rest.next().ok_or("-o expects a path")?),
+            _ if settings.flag(flag, &mut rest)? => {}
+            _ => {
+                return Err(
+                    "expected --approve NAME, --modules FILE, --policy FILE, --timeout-ms N, --html, --ipynb or -o FILE"
+                        .into(),
+                );
+            }
+        }
+    }
+    let source = fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let mut options = settings.options(settings.approved.clone());
+    // The JSON and HTML reports keep failing on the first runtime error.
+    options.isolate_errors = jupyter;
+    let cells = Notebook::default()
+        .run(&source, options)
+        .map_err(diagnostic)?
+        .iter()
+        .map(cell)
+        .collect::<Vec<_>>();
+    let segments = split(&source).unwrap_or_default();
+    let text = if jupyter {
+        let name = std::path::Path::new(file)
+            .file_name()
+            .map_or(file.into(), |n| n.to_string_lossy());
+        let book = ipynb::export(&name, &segments, &cells);
+        serde_json::to_string_pretty(&book).map_err(|e| e.to_string())?
+    } else {
+        let report = json!({"schemaVersion":1,"cells":cells,
+            "segments":serve::segments_json(&segments, false)});
+        if html {
+            let data = report.to_string().replace('<', r"\u003c");
+            format!(
+                r#"<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Shiki Notebook</title><main id="book" style="max-width:940px;margin:auto;padding:16px;font:16px system-ui"><h1>Shiki Notebook</h1></main><script type="module">
+{}
+{}
+renderNotebook(document.getElementById("book"),{},renderBook);
+</script></html>"#,
+                include_str!("plot.mjs"),
+                include_str!("notebook/ui.mjs"),
+                data
+            )
+        } else {
+            report.to_string()
+        }
+    };
+    match out {
+        Some(path) => fs::write(path, text + "\n").map_err(|e| e.to_string())?,
+        None => println!("{text}"),
     }
     Ok(())
 }

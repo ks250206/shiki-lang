@@ -18,6 +18,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki patch file.shiki edit.json` | 1つ以上のファイルの Hole を補い、全体を再検査して変更案を表示 |
 | `shiki notebook file.shiki [--modules modules.json]` | 指定したモジュールを読み、関数をセルとして依存順に計算 |
 | `shiki notebook file.shiki --html` | [対話型の図](../../guide/plot/) を含む自己完結した HTML を標準出力に書く |
+| `shiki notebook file.shiki --ipynb [-o out.ipynb]` | 実行結果を含む Jupyter nbformat 4.5 に一方向で書き出す |
+| `shiki notebook serve file.shiki [--port N] [--app] [--policy FILE] [--approve NAME]` | `127.0.0.1` だけで待ち受けるトークン付きのローカル Notebook を起動する（[ADR 0101](https://github.com/ks250206/shiki-lang/blob/main/specification/0101-interactive-notebook.md)） |
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |

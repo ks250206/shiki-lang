@@ -530,3 +530,40 @@ fn notebook_refreshes_folded_macros_when_library_snapshots_change() {
         assert_eq!(cells[0].value.as_deref(), Some(result));
     }
 }
+
+#[test]
+fn notebook_effect_runs_are_reused_only_under_the_same_key_and_policy() {
+    use shiki_interpreter::{Notebook, NotebookOptions};
+    let source = r#"import std.time as time
+        async fn t() -> Int effects { Async, Clock } {
+          (await time.monotonic_nanos()).unwrap_or(0)
+        }
+    "#;
+    let mut book = Notebook::default();
+    let mut step = |approved: bool, reuse: bool, policy: &[u8]| {
+        let opts = NotebookOptions {
+            approved: approved.then(|| "t".to_owned()).into_iter().collect(),
+            reuse_effects: reuse,
+            policy_fingerprint: policy.to_vec(),
+            ..Default::default()
+        };
+        let cell = book.run(source, opts).unwrap().remove(0);
+        (cell.state, cell.value)
+    };
+    let (state, first) = step(true, true, b"a");
+    assert_eq!(state, "computed");
+    assert_eq!(step(true, true, b"a"), ("cached", first.clone()));
+    // A forced run replaces the last run instead of leaving it to come back.
+    let (state, forced) = step(true, false, b"a");
+    assert_eq!(state, "computed");
+    assert_ne!(forced, first);
+    assert_eq!(step(true, true, b"a"), ("cached", forced.clone()));
+    // Another Policy never reuses a run made under the old one.
+    let (state, other) = step(true, true, b"b");
+    assert_eq!(state, "computed");
+    assert_ne!(other, forced);
+    assert_eq!(step(true, true, b"a").0, "computed");
+    // Revoking approval forgets the run.
+    assert_eq!(step(false, true, b"a"), ("approval_required", None));
+    assert_eq!(step(true, true, b"a").0, "computed");
+}

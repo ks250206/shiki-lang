@@ -231,7 +231,9 @@ impl From<Diagnostic> for Exit {
 mod notebook;
 #[cfg(not(target_family = "wasm"))]
 mod tasks;
-pub use notebook::{Cell, Notebook};
+pub use notebook::{
+    CacheStats, Cell, MAX_CELLS, Notebook, Options as NotebookOptions, Widget, WidgetInput,
+};
 
 #[cfg(not(target_family = "wasm"))]
 #[derive(Default, Clone)]
@@ -370,6 +372,7 @@ impl Checked<'_> {
             #[cfg(not(target_family = "wasm"))]
             control,
             cells: None,
+            widgets: None,
             captures: &self.captures,
             out,
             #[cfg(not(target_family = "wasm"))]
@@ -507,6 +510,7 @@ impl Checked<'_> {
                 ..Default::default()
             },
             cells: None,
+            widgets: None,
             captures: &self.captures,
             out,
             #[cfg(not(target_family = "wasm"))]
@@ -572,6 +576,8 @@ struct Vm<'a> {
     #[cfg(not(target_family = "wasm"))]
     control: crate::host::Control,
     cells: Option<&'a Scope>,
+    /// `std.ui` bindings of the notebook cell being evaluated (ADR 0101).
+    widgets: Option<&'a std::cell::RefCell<notebook::Widgets>>,
     #[cfg(not(target_family = "wasm"))]
     policy: &'a crate::Policy,
     globals: &'a Globals<'a>,
@@ -608,6 +614,12 @@ impl Vm<'_> {
         }
         if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
             return Ok(v.clone());
+        }
+        if let Some(widgets) = self.widgets
+            && let Some(kind) = f.name.text.strip_prefix("std::ui::")
+            && let Some(v) = widgets.borrow_mut().bind(kind, &args)
+        {
+            return Ok(v);
         }
         if self.depth >= 512 {
             return Err(Diagnostic::new(
@@ -1619,6 +1631,7 @@ impl Session {
             #[cfg(not(target_family = "wasm"))]
             control: Default::default(),
             cells: None,
+            widgets: None,
             #[cfg(not(target_family = "wasm"))]
             policy: &crate::Policy::default(),
             captures: &checked.captures,

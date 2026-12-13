@@ -559,6 +559,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
 | std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
+| std.ui | Notebook のウィジェット（既定値を返す純粋関数）と表・画像・Markdown 出力（[ADR 0101](specification/0101-interactive-notebook.md)） |
 | std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |
 | std.async, std.sync | Task、Channel、Cancellation、同期 |
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP（`StatusCode` enum を含む、ADR 0093）、WS クライアント/サーバー |
@@ -746,6 +747,8 @@ v0.2 開発版では [Starlight ガイドの Playground](docs/src/content/docs/p
 
 marimo 風リアクティブ notebook と Lean InfoView 風の proof panel。セルは宣言・式・markdown・可視化を表現し、静的に read/write symbol dependency DAG を構築。セルの変更で依存するセルのみ invalidate/recompute。循環依存・重複定義は診断。純粋なセルは入力・コード・環境 fingerprint によるキャッシュを許容。Effect のあるセルは自動再実行を既定禁止し、明示実行・承認・キャンセル、トランザクションや idempotency の情報を表示。出力に型・単位・shape・証明状態・反例を付与。Notebook は plain-text diff 可能なソース＋セル metadata（具体フォーマット TBD）を canonical とし、計算結果は別キャッシュ。秘密情報を保存しない。Notebook と通常プロジェクトの間で関数・型を共有。
 
+`shiki notebook serve FILE` は `127.0.0.1` だけで待ち受けるトークン保護のローカル Notebook を提供する（[ADR 0101](specification/0101-interactive-notebook.md)）。形式は通常の `.shiki` のままで、引数のない関数がセル、直上の `///` がその説明、行頭の `//!` の連続が Markdown セルになる。ブラウザーでセルの編集・追加・削除・並べ替え・保存（書式とコメントを保持）を行い、外部での変更を検出して読み直す。セルの結果はソース・定義・モジュール・依存セルの値・ウィジェット値から成る内容アドレスの LRU キャッシュで再利用し、変更したセルと推移的な依存先だけを再計算する。セル数の上限は 1024。`std.ui` のスライダー・選択・テキスト・数値・チェックボックスは `shiki run` では既定値を返し、`serve` ではブラウザーの値に束縛される。表（`std.data` を含む）・グラフ・画像・Markdown を HTML として解釈せずに描画する。`--policy` と `--approve` による承認と Policy の判定は従来どおりで、`--app` はコードを隠した読み取り専用表示、`shiki notebook FILE --ipynb` は nbformat 4.5 への一方向の書き出し。`main` がなく、`module` を宣言せず、`//!` の Markdown セルか `import std.ui` を持つファイルは Notebook として `shiki run` で全セルを依存順に実行し、実行されなかったセルがあれば失敗する。それ以外の `main` のないファイルは従来どおり `SHK-N001` になる。
+
 Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を動かすことを目標とする。無限ループ・大量メモリ・外部通信を制限。エディタとコンパイラは同じバージョン。LSP/solver のブラウザ制約は UI に明記する。公式ガイドは Astro Starlight で静的に生成し、GitHub Actions から GitHub Pages に公開する。
 
 ## 12. パッケージと配布
@@ -876,7 +879,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | 数値 | Tensor shape 表現、単位 kind、GPU subset、autodiff の制約 |
 | ライブラリ | 公式拡張の実体・依存、SQL schema introspection、GPU/ML backend |
 | パッケージ | registry URL、namespace/edition、依存 solver、署名 |
-| Notebook | cell ファイル形式、front-end stack、ブラウザ solver |
+| Notebook | ブラウザ solver（cell ファイル形式と front-end は [ADR 0101](specification/0101-interactive-notebook.md) で決定） |
 | ブランド | 既存 Shiki 名との区別、商標・レジストリ名 |
 | 言語仕様の形式化 | Lean 側定義と Rust 実装の対応証明の範囲 |
 

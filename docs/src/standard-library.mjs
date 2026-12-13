@@ -48,7 +48,7 @@ const MODULE_CATEGORY = {
   // data_ml
   ai: 'data_ml', columnar: 'data_ml', data: 'data_ml', gp: 'data_ml',
   learn: 'data_ml', ml: 'data_ml', nn: 'data_ml', numpy: 'data_ml',
-  prompt: 'data_ml', safetensors: 'data_ml', vector: 'data_ml',
+  prompt: 'data_ml', safetensors: 'data_ml', ui: 'data_ml', vector: 'data_ml',
   // science
   audio: 'science', color: 'science', constants: 'science', crystal: 'science',
   dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
@@ -146,6 +146,7 @@ const descriptions = {
   expr: ['numerics', '安全な数式パーサー、変数評価、記号微分、代数簡約と括弧最小化フォーマット。'],
   fsm: ['typestate', '決定性有限状態機械の遷移検証、実行トレース、到達可能性・デッドロック解析と Mermaid 出力。'],
   diag: ['development', 'ソーススパン追跡、行・列番号計算とキャレット下線付きのコンパイラ風診断メッセージ整形。'],
+  ui: ['notebook', 'Notebook のスライダー・選択・テキスト・数値・チェックボックスのウィジェット（shiki run では既定値）と、表・DataFrame・SVG・PNG・Markdown のリッチ出力。'],
   sys: ['system', 'ポリシーで許可したプラットフォーム・ホスト名・PID・作業ディレクトリなどの取得、defer で片付く一時ファイルと一時ディレクトリ、SIGINT・SIGTERM の待機とシェル慣習の終了コード。'],
   vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
 }

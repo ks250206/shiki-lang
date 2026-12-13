@@ -24,6 +24,7 @@ impl Checked<'_> {
         let value = Vm {
             globals: &self.globals,
             cells: None,
+            widgets: None,
             captures: &self.captures,
             out: &mut Output,
             depth: 0,
@@ -119,6 +120,7 @@ impl<'a> Vm<'a> {
                             expr_depth: 0,
                             measures,
                             cells: None,
+                            widgets: None,
                             out: &mut Output,
                             console: vec![],
                             handlers: vec![],

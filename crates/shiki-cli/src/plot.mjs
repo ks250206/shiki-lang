@@ -266,7 +266,9 @@ function download(fig,views,save) {
   img.src=url
 }
 
-export function renderNotebook(parent,book) {
+// The CLI export passes the richer Notebook renderer (ADR 0101) as `render`.
+export function renderNotebook(parent,book,render) {
+  if (render) return render(parent,book)
   for (const cell of book.cells) {
     const section=node(parent,'section',null,'margin-bottom:24px')
     node(section,'h2',cell.name + ' · ' + cell.status,'font-size:16px')

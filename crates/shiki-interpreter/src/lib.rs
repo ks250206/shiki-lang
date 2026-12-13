@@ -43,7 +43,10 @@ mod linear;
 mod science;
 mod tensor;
 mod value;
-pub use eval::{Cell, Notebook, Session, TestOptions};
+pub use eval::{
+    CacheStats, Cell, MAX_CELLS, Notebook, NotebookOptions, Session, TestOptions, Widget,
+    WidgetInput,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use eval::{CliOutcome, Debugger, FunctionStats};
 

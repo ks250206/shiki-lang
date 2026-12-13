@@ -188,7 +188,10 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki model MACHINE.json
        shiki inspect FILE [--format json]
        shiki patch FILE PATCH.json
-       shiki notebook FILE [--html] [--modules FILE.json] [--approve NAME ...] | notebook --stdio
+       shiki notebook FILE [--html | --ipynb] [-o FILE] [--modules FILE.json] [--policy FILE]
+                 [--approve NAME ...] [--timeout-ms N] | notebook --stdio
+       shiki notebook serve FILE [--port N] [--app] [--policy FILE] [--approve NAME ...]
+                 [--modules FILE.json] [--timeout-ms N]
        shiki mcp [--stdio]
        shiki lsp
        shiki repl
@@ -1150,6 +1153,21 @@ fn execute(
             let policy = policy
                 .with_cli(input.args, input.stdin, !json)
                 .map_err(|e| Diagnostic::new("SHK-I005", Span::default(), e))?;
+            // A file without main that marks itself as a notebook runs as a
+            // script: every cell in dependency order, under this Policy
+            // alone (ADR 0101). Other files still report the missing main.
+            #[cfg(not(target_family = "wasm"))]
+            if cmd == "run"
+                && !program
+                    .functions
+                    .iter()
+                    .any(|f| matches!(f.name.text.as_str(), "main" | "@::main"))
+                && program.imports.iter().all(|i| i.path.starts_with("std."))
+                && let Some(result) =
+                    notebook::run_script(&program, &sources[0].1, &policy, &mut io::stdout().lock())
+            {
+                return result;
+            }
             #[cfg(not(target_family = "wasm"))]
             match checked.run_cli(&mut io::stdout().lock(), &policy)? {
                 shiki_interpreter::CliOutcome::Exit(code) => return Ok(ExitCode::from(code)),
