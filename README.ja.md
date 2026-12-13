@@ -86,7 +86,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [Edition 2026](scripts/edition_review.py) | `supported` | 規範文法・標準API・CLI・ABI 3とv0.9／v1.0開発版からの移行 | 実装に参加していないAIがLinuxとWASIで互換性122件を検査 |
 | [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode 文字列の検索・幅揃え、文字列と数値の書式、検査付き整数演算、有限な F64 の変換、三角関数とべき乗 | Unicodeとオーバーフローの結果を独立計算と照合 |
 | [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック、if let、while let、for、値を返す loop、代入、return、パイプ、再帰、Option・Result の合成 | 評価順・早期終了・トラップを検査 |
-| [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体とそのフィールド代入・更新構文・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否、フィールド代入が別名に波及しないことを検査 |
+| [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体の既定値・フィールド代入・更新/省略構築構文（..）・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否、フィールド代入が別名に波及しないことを検査 |
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [値の更新](crates/shiki-interpreter/tests/uniqueness.rs) | `supported` | 最後の使用の推論による移動で、一意な配列・Map・Set・キュー・構造体を全ターゲットで上書き更新し、build --explain がコピーと理由を報告 | 別名・クロージャー・ループ・タスクの引数の値を保ち、呼び出しとフィールドを通した10万回の更新を線形時間で行い、各コピーの理由を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
@@ -100,13 +100,14 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [モジュール](crates/shiki-interpreter/tests/packages.rs) | `supported` | ローカルのドット区切りインポート・別名・公開範囲 | 読み込みと非公開項目へのアクセス拒否を検査 |
 | [トレイト](crates/shiki-interpreter/tests/generics.rs) | `supported` | 構造体と列挙型のメソッド・総称実装・型引数ごとの複数制約 | 全制約の充足とメソッドの曖昧さを検査 |
 | [トレイトオブジェクト](crates/shiki-interpreter/tests/dyn_trait.rs) | `supported` | Send・Sync を指定できる dyn Trait を配列・フィールド・引数・戻り値に使い、オブジェクト安全性の検査と全ターゲットでのメソッド呼び出し | 変換の場所とオブジェクト安全性、アフィン値と等価比較の拒否、4 ターゲットでの呼び出し結果の一致を検査 |
+| [標準トレイト](crates/shiki-interpreter/tests/standard_traits.rs) | `supported` | Eq・Hash・Ord・Display・Default・From/TryFrom・Parse・Iterator・演算子・Error のトレイトと @derive、トレイトの既定実装、利用者の型の Map・Set のキーと並べ替えを全ターゲットで | 導出、右辺と結果の型を持つ演算子、変換、解析、独自のイテレーター、診断、標準ライブラリの実装を検査し、適合性の例を 4 ターゲットで比較 |
 | [Playground](docs/scripts/runner.test.mjs) | `supported` | ブラウザでの整形・検査・実行とイベントループに制御を返す非同期タスク | ブラウザ用の実行例と診断を検査 |
 | [マップと集合](crates/shiki-interpreter/tests/semantics.rs) | `supported` | キー範囲・最小と最大、順序付き Map・Set、永続的な二分ヒープ・両端キューとイテレーター変換 | キーの一意性・値の保持・不正なキーを検査 |
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
 | [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | MIR、ネイティブ・WASI のジェネレーター、defer と単一スレッドのタスク、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
-| [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | CSV 列の別名、宣言順、区切り・引用符・小数点の指定、見出しのないファイル、ファイルのレコード単位の逐次読み込み（`std.csv`）、列の型推定と JSON の別名・既定値・未知キーの読み飛ばし | 往復変換、RFC 4180 に反する入力の拒否、ターゲット間のレコードの一致を検査 |
+| [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | JSON・TOML・YAML・CSV 共通の `@serde(...)` 属性（改名・既定値・省略・平坦化・カスタム変換・列挙型タグ表現・物理量単位）、CSV 方言とファイル逐次読み込み（`std.csv`）、JSON 固有の上書きと未知キー読み飛ばし | JSON・TOML・YAML・CSV の往復変換、不正入力の拒否、ターゲット間のレコード一致を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI・組立単位、接頭辞と温度の換算、物理定数、複素数、形状検査付き CPU テンソル | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 物理寸法、複数パネル、誤差棒・帯・等高線とヒートマップ、SVG・PDF・EPS・PNG・TIFF 出力 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |

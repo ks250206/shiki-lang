@@ -1,11 +1,18 @@
 use shiki_syntax::*;
 mod extensions;
+mod serde;
+mod traits;
 mod transfer;
 use extensions::Projection;
 pub(crate) use extensions::TypeScope;
+pub(crate) use serde::{CustomFieldSpec, default_fallback};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+};
+pub(crate) use traits::{
+    ARGUMENT, Arity, OPERATOR_TRAITS, STANDARD, builtin_conversion, builtin_target, descriptor,
+    hook, trait_arity,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,12 +576,32 @@ pub struct Signature<'a> {
     pub exported: bool,
     pub params: Vec<Ty>,
     pub result: Ty,
+    /// The type parameters and bounds instantiated at a call: the
+    /// function's own, or the impl's for an inherited default method.
+    pub generics: &'a [TypeParam],
+    pub bounds: &'a [(Name, Name)],
+}
+
+/// Where an impl method of a standard trait runs (ADR 0104): the runtime
+/// owner and hook name. Every such method is also a function named
+/// `{owner}.{name}`; a method with a receiver is dispatched as a method too.
+#[derive(Clone, Debug)]
+pub struct Hook {
+    pub owner: String,
+    pub name: String,
+    pub receiver: bool,
+}
+
+impl Hook {
+    pub fn function(&self) -> String {
+        format!("{}.{}", self.owner, self.name)
+    }
 }
 
 impl Signature<'_> {
     pub fn instantiate(&self, inf: &mut Inference, span: Span, explicit: &[Ty]) -> Ty {
-        debug_assert!(explicit.is_empty() || explicit.len() == self.function.generics.len());
-        if self.function.generics.is_empty() && self.function.bounds.is_empty() {
+        debug_assert!(explicit.is_empty() || explicit.len() == self.generics.len());
+        if self.generics.is_empty() && self.bounds.is_empty() {
             return Ty::Function(
                 self.params.clone(),
                 Box::new(self.result.clone()),
@@ -582,7 +609,6 @@ impl Signature<'_> {
             );
         }
         let vars: HashMap<_, _> = self
-            .function
             .generics
             .iter()
             .enumerate()
@@ -593,7 +619,7 @@ impl Signature<'_> {
                 )
             })
             .collect();
-        for param in &self.function.generics {
+        for param in self.generics {
             if param.constant {
                 inf.constants.push((vars[&param.text].clone(), span));
                 continue;
@@ -604,7 +630,7 @@ impl Signature<'_> {
                 "generic function arguments must be copyable",
             ));
         }
-        for (param, bound) in &self.function.bounds {
+        for (param, bound) in self.bounds {
             inf.obligations
                 .push((vars[&param.text].clone(), bound.text.clone(), span));
         }
@@ -690,9 +716,18 @@ pub struct Globals<'a> {
     /// the binding (ADR 0105).
     pub(crate) moves: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
-    pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
-    /// JSON wire form of each source record (ADR 0078).
+    /// Declared field order for each record, used to fill omitted defaults (ADR 0111).
+    pub record_order: HashMap<String, Vec<String>>,
+    /// Fields that declare a default value, keyed by record name (ADR 0111).
+    pub record_defaults: HashMap<String, HashSet<String>>,
+    /// Unified wire form of each source record (ADR 0078, ADR 0112).
     pub json_wire: HashMap<String, crate::codec::Wire>,
+    /// Unified wire form of each source enum (ADR 0112).
+    pub enum_wire: HashMap<String, crate::codec::EnumWire>,
+    /// Fixed target units from `@serde(unit = "...")` keyed by `(struct, field)`.
+    pub field_units: HashMap<(String, String), crate::codec::UnitSpec>,
+    /// Custom `with` / `serialize`+`deserialize` specs keyed by `(struct, field)`.
+    pub field_custom: HashMap<(String, String), CustomFieldSpec>,
     pub enums: HashMap<String, Vec<String>>,
     /// Declaration-order variants and first payload-bearing variant (if any) per enum,
     /// populated before resolving aliases/structs so `EnumSet[E]`/`EnumMap[E, T]` can be
@@ -718,6 +753,17 @@ pub struct Globals<'a> {
     /// Every struct, known before any field type is lowered, so `Soa[T]`
     /// can reject non-struct rows anywhere (ADR 0109).
     struct_names: HashSet<String>,
+    /// Standard-trait impl methods by the address of their declaration.
+    pub hooks: HashMap<usize, Hook>,
+    /// Default methods of source traits that an impl does not override:
+    /// (target, method, default body), in declaration order.
+    pub inherited: Vec<(String, String, &'a Function)>,
+    /// Checked default bodies of source traits, by (trait, method).
+    pub defaults: Vec<Signature<'a>>,
+    /// Expressions elaborated by the checker (ADR 0104), keyed by the
+    /// address of the source expression they replace. Every backend lowers
+    /// the replacement, which uses only existing expression forms.
+    pub rewrites: HashMap<usize, Expr>,
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
@@ -782,6 +828,40 @@ impl<'a> Globals<'a> {
                     format!("reserved name '{local}'"),
                 ));
             }
+        }
+        // Standard traits are available as `dyn Trait` when object-safe
+        // (Display, Error) and report object-safety errors otherwise. Source
+        // trait declarations of the same name overwrite these entries below.
+        for &(name, reason) in &[
+            ("Display", None),
+            ("Error", None),
+            (
+                "Eq",
+                Some("method 'eq' takes Self in a parameter other than self"),
+            ),
+            ("Hash", Some("Hash requires Eq, which is not object-safe")),
+            (
+                "Ord",
+                Some("method 'cmp' takes Self in a parameter other than self"),
+            ),
+            ("Default", Some("method 'default' returns Self")),
+            ("From", Some("method 'from' returns Self")),
+            ("TryFrom", Some("it declares the associated type 'Error'")),
+            ("Parse", Some("it declares the associated type 'Error'")),
+            ("Iterator", Some("it declares the associated type 'Item'")),
+            (
+                "IntoIterator",
+                Some("it declares the associated type 'Item'"),
+            ),
+            ("Add", Some("it declares the associated type 'Output'")),
+            ("Sub", Some("it declares the associated type 'Output'")),
+            ("Mul", Some("it declares the associated type 'Output'")),
+            ("Div", Some("it declares the associated type 'Output'")),
+            ("Rem", Some("it declares the associated type 'Output'")),
+            ("Neg", Some("it declares the associated type 'Output'")),
+            ("Index", Some("it declares the associated type 'Output'")),
+        ] {
+            g.dyn_traits.insert(name.into(), reason.map(str::to_owned));
         }
         // Field and alias types may name a trait object before the traits
         // themselves are collected. Object safety is purely syntactic.
@@ -867,11 +947,10 @@ impl<'a> Globals<'a> {
             ),
         ] {
             g.parameters.insert(name.into(), vec![]);
-            // Host records have no source declaration or column aliases.
-            // Preserve their previous lexicographic CSV order.
-            let mut columns: Vec<_> = fields.iter().map(|&(key, _)| (key, key)).collect();
-            columns.sort_unstable();
-            g.csv_fields.insert(name.into(), columns);
+            g.record_order.insert(
+                name.into(),
+                fields.iter().map(|&(key, _)| key.into()).collect(),
+            );
             g.records.insert(
                 name.into(),
                 fields
@@ -912,19 +991,8 @@ impl<'a> Globals<'a> {
         for s in &program.structs {
             let mut fields = HashMap::new();
             let mut seen = HashSet::new();
-            let mut columns = vec![];
-            let mut labels = HashSet::new();
             for (field, ty) in &s.fields {
                 unique(&mut seen, field)?;
-                let label = s.csv_names.get(&field.text).unwrap_or(&field.text).as_str();
-                if label.is_empty() || !labels.insert(label) {
-                    return Err(Diagnostic::new(
-                        "SHK-T011",
-                        field.span,
-                        "CSV headers must be nonempty and unique",
-                    ));
-                }
-                columns.push((field.text.as_str(), label));
                 if !field.text.starts_with('@') {
                     g.field_spans
                         .entry(s.name.text.clone())
@@ -950,9 +1018,14 @@ impl<'a> Globals<'a> {
                 }
                 fields.insert(field.text.clone(), ty);
             }
-            let wire = json_wire(s, &fields)?;
-            g.json_wire.insert(s.name.text.clone(), wire);
-            g.csv_fields.insert(s.name.text.clone(), columns);
+            g.record_order.insert(
+                s.name.text.clone(),
+                s.fields.iter().map(|(f, _)| f.text.clone()).collect(),
+            );
+            if !s.defaults.is_empty() {
+                g.record_defaults
+                    .insert(s.name.text.clone(), s.defaults.keys().cloned().collect());
+            }
             g.records.insert(s.name.text.clone(), fields);
         }
         for e in &program.enums {
@@ -1056,6 +1129,7 @@ impl<'a> Globals<'a> {
             })
             .map(str::to_owned)
             .collect();
+        g.collect_serde(program)?;
         crate::testing::validate(&g, program)?;
         Ok(g)
     }
@@ -1089,6 +1163,8 @@ impl<'a> Globals<'a> {
             exported,
             params,
             result,
+            generics: &f.generics,
+            bounds: &f.bounds,
         })
     }
 
@@ -1437,12 +1513,12 @@ impl<'a> Globals<'a> {
             ("Result", [t, e]) => Ty::Result(Box::new(resolve(t)?), Box::new(resolve(e)?)),
             ("Map", [k, v]) => {
                 let key = resolve(k)?;
-                key.check_key(span)?;
+                self.declared_key(&key, span)?;
                 Ty::Map(Box::new(key), Box::new(resolve(v)?))
             }
             ("Set", [t]) => {
                 let key = resolve(t)?;
-                key.check_key(span)?;
+                self.declared_key(&key, span)?;
                 Ty::Set(Box::new(key))
             }
             ("Array", [t]) => Ty::Array(Box::new(resolve(t)?)),
@@ -1766,6 +1842,8 @@ impl Globals<'_> {
 
 pub struct Interface {
     intrinsic: bool,
+    /// A standard trait (ADR 0104), not shadowed by a source trait.
+    pub standard: bool,
     items: HashSet<String>,
     public: bool,
     /// The module that declares the trait; a private trait's methods are
@@ -1776,11 +1854,43 @@ pub struct Interface {
 
 pub struct Requirement {
     signature: Ty,
+    /// Whether the method takes `self` (else a static method, ADR 0104).
+    pub receiver: bool,
+    /// Whether the trait provides a default implementation.
+    pub provided: bool,
 }
 
 impl Requirement {
     pub fn for_receiver(&self, receiver: &Ty, items: Option<&HashMap<String, Ty>>) -> Ty {
+        self.with_argument(receiver, items, receiver)
+    }
+
+    /// The requirement at a use with a concrete receiver: `item` supplies
+    /// each associated type of the receiver (ADR 0104).
+    pub fn instantiate(
+        &self,
+        receiver: &Ty,
+        argument: &Ty,
+        item: &mut impl FnMut(&str, &str) -> Ty,
+    ) -> Ty {
         self.signature.substitute(&mut |t| match t {
+            Ty::Param(p) if p == ARGUMENT => Some(argument.clone()),
+            Ty::Param(_) => Some(receiver.clone()),
+            Ty::Projection(_, interface, name) => Some(item(interface, name)),
+            _ => None,
+        })
+    }
+
+    /// The requirement for one implementation: `Self` is the receiver and
+    /// the trait argument (`Add[Rhs]`) is `argument`.
+    pub fn with_argument(
+        &self,
+        receiver: &Ty,
+        items: Option<&HashMap<String, Ty>>,
+        argument: &Ty,
+    ) -> Ty {
+        self.signature.substitute(&mut |t| match t {
+            Ty::Param(p) if p == ARGUMENT => Some(argument.clone()),
             Ty::Param(_) => Some(receiver.clone()),
             Ty::Projection(_, interface, item) => match receiver {
                 Ty::Param(n) => Some(Ty::Projection(n.clone(), interface.clone(), item.clone())),
@@ -1838,6 +1948,12 @@ impl<'a> Globals<'a> {
                 }
                 continue;
             }
+            if let Some(decided) = self.standard_implements(ty, required, available) {
+                if !decided {
+                    return false;
+                }
+                continue;
+            }
             match ty {
                 Ty::Param(param) => {
                     if !available
@@ -1885,12 +2001,17 @@ impl<'a> Globals<'a> {
                 name.into(),
                 Interface {
                     intrinsic: true,
+                    standard: false,
                     public: true,
                     module: 0,
                     items: HashSet::new(),
                     methods: HashMap::new(),
                 },
             );
+        }
+        for name in STANDARD {
+            self.traits
+                .insert((*name).into(), Interface::standard(name).unwrap());
         }
         for t in &program.traits {
             unique(&mut names, &t.name)?;
@@ -1942,13 +2063,20 @@ impl<'a> Globals<'a> {
                             Box::new(result),
                             m.effects.clone(),
                         ),
+                        receiver: true,
+                        provided: t.defaults.iter().any(|d| d.name.text == m.name.text),
                     },
                 );
+            }
+            for d in &t.defaults {
+                let sig = self.signature(d, t.name.public, placeholders.clone())?;
+                self.defaults.push(sig);
             }
             self.traits.insert(
                 t.name.text.clone(),
                 Interface {
                     intrinsic: false,
+                    standard: false,
                     items,
                     public: t.name.public,
                     module: self.layout.module(t.name.span),
@@ -1967,6 +2095,16 @@ impl<'a> Globals<'a> {
                 if !self.traits.contains_key(&bound.text) {
                     return Err(unknown(bound));
                 }
+                if self.standard(&bound.text) && trait_arity(&bound.text) == traits::Arity::Required
+                {
+                    return Err(trait_error(
+                        bound,
+                        format!(
+                            "a bound on {} needs a type argument, which bounds do not take yet (ADR 0104)",
+                            bound.text
+                        ),
+                    ));
+                }
                 if !bounds.insert((&parameter.text, &bound.text)) {
                     return Err(trait_error(bound, "duplicate trait bound"));
                 }
@@ -1974,6 +2112,43 @@ impl<'a> Globals<'a> {
         }
 
         for i in &program.impls {
+            if let Some(n) = &i.interface
+                && i.derived
+                && !self.standard(&n.text)
+            {
+                return Err(trait_error(
+                    n,
+                    format!(
+                        "cannot derive '{}': a declared trait with that name shadows the standard trait",
+                        display_name(&n.text)
+                    ),
+                ));
+            }
+            if let Some(n) = &i.interface
+                && self.standard(&n.text)
+            {
+                // A refined type already answers `T.try_from` with its
+                // checked constructor (ADR 0031); a second meaning would
+                // depend on the spelling of the call.
+                let target = &i.target.text;
+                if n.text == "TryFrom"
+                    && program
+                        .functions
+                        .iter()
+                        .any(|f| f.name.text.strip_suffix("@try_from") == Some(target.as_str()))
+                {
+                    return Err(trait_error(
+                        n,
+                        format!(
+                            "{} has an invariant, so {}.try_from is its checked constructor; convert with a named function instead of implementing TryFrom (ADR 0104)",
+                            display_name(target),
+                            display_name(target)
+                        ),
+                    ));
+                }
+                self.standard_impl(i, n, &names)?;
+                continue;
+            }
             let target = &i.target.text;
             if !self.owns(target, i.target.span) {
                 return Err(trait_error(
@@ -1994,7 +2169,20 @@ impl<'a> Globals<'a> {
                         "Send and Sync are derived from fields and cannot be implemented explicitly",
                     ));
                 }
-                let t = self.traits.get(&n.text).ok_or_else(|| unknown(n))?;
+                let t = self.traits.get(&n.text).ok_or_else(|| match n.text.as_str() {
+                    // Conversions are implemented once, in the target (ADR 0104).
+                    "Into" | "TryInto" => {
+                        let base = if n.text == "Into" { "From" } else { "TryFrom" };
+                        trait_error(
+                            n,
+                            format!(
+                                "{} is provided for every {base} implementation; implement {base} for the target type instead",
+                                n.text
+                            ),
+                        )
+                    }
+                    _ => unknown(n),
+                })?;
                 if self
                     .implemented
                     .entry(target.clone())
@@ -2104,11 +2292,51 @@ impl<'a> Globals<'a> {
                     return Err(trait_error(&m.name, format!("duplicate member '{name}'")));
                 }
             }
+            if let (Some(t), Some(n)) = (interface, &i.interface) {
+                let declaration = program
+                    .traits
+                    .iter()
+                    .find(|d| d.name.text == n.text)
+                    .expect("declared trait");
+                for d in &declaration.defaults {
+                    if !required.remove(&d.name.text) {
+                        continue;
+                    }
+                    let req = &t.methods[&d.name.text];
+                    let Ty::Function(params, result, _) = req.for_receiver(&receiver, Some(&items))
+                    else {
+                        unreachable!("method signature")
+                    };
+                    let sig = Signature {
+                        items: items.clone(),
+                        function: d,
+                        exported: t.public,
+                        params: std::iter::once(receiver.clone()).chain(params).collect(),
+                        result: *result,
+                        generics: &i.generics,
+                        bounds: &i.bounds,
+                    };
+                    if self
+                        .methods
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(d.name.text.clone(), sig)
+                        .is_some()
+                    {
+                        return Err(trait_error(
+                            &d.name,
+                            format!("duplicate member '{}'", d.name.text),
+                        ));
+                    }
+                    self.inherited
+                        .push((target.clone(), d.name.text.clone(), d));
+                }
+            }
             if let Some(name) = required.first() {
                 return Err(trait_error(&i.target, format!("missing method '{name}'")));
             }
         }
-        Ok(())
+        self.check_derived(program)
     }
 }
 
@@ -2142,62 +2370,4 @@ fn mentions_self(ty: &Type) -> bool {
         Type::Tensor(_, dims, _) => dims.iter().any(mentions_self),
         Type::Numeric(_) | Type::Const(..) | Type::Dyn(..) => false,
     }
-}
-
-// Check `@json` attributes at the declaration: external keys are nonempty
-// and unique, and each default is a literal of its field type (ADR 0078).
-fn json_wire(
-    s: &shiki_syntax::Struct,
-    types: &HashMap<String, Ty>,
-) -> Fallible<crate::codec::Wire> {
-    use crate::codec::Fallback;
-    use shiki_syntax::JsonDefault;
-    let error = |span, msg: &str| Diagnostic::new("SHK-T011", span, msg.to_string());
-    let mut keys = HashSet::new();
-    let mut rename = std::collections::BTreeMap::new();
-    let mut default = std::collections::BTreeMap::new();
-    for (field, _) in &s.fields {
-        let attrs = s.json.get(&field.text);
-        let key = match attrs.and_then(|a| a.rename.as_ref()) {
-            Some(key) => {
-                rename.insert(field.text.clone(), key.clone());
-                key
-            }
-            None => &field.text,
-        };
-        if key.is_empty() || !keys.insert(key.as_str()) {
-            return Err(error(field.span, "JSON keys must be nonempty and unique"));
-        }
-        let Some(value) = attrs.and_then(|a| a.default.as_ref()) else {
-            continue;
-        };
-        let fallback = match (&types[&field.text], value) {
-            (Ty::Option(_), _) => {
-                return Err(error(
-                    field.span,
-                    "an absent Option field is already None; remove the JSON default",
-                ));
-            }
-            (Ty::Array(_), JsonDefault::EmptyArray) => Fallback::Empty,
-            (Ty::Int, JsonDefault::Value(lit @ Literal::Int(_)))
-            | (Ty::F64, JsonDefault::Value(lit @ Literal::Float(_)))
-            | (Ty::Bool, JsonDefault::Value(lit @ Literal::Bool(_)))
-            | (Ty::Char, JsonDefault::Value(lit @ Literal::Char(_)))
-            | (Ty::String, JsonDefault::Value(lit @ Literal::String(_))) => {
-                Fallback::Lit(lit.clone())
-            }
-            (ty, _) => {
-                return Err(Diagnostic::new(
-                    "SHK-T011",
-                    field.span,
-                    format!(
-                        "JSON default for {ty} must be a literal of that type, or [] for an Array"
-                    ),
-                ));
-            }
-        };
-        default.insert(field.text.clone(), fallback);
-    }
-    let order = s.fields.iter().map(|(f, _)| f.text.clone()).collect();
-    Ok(crate::codec::Wire::new(order, rename, default))
 }

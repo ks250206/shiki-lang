@@ -370,13 +370,13 @@ pub fn generate_sampled(m: Transformer, prompt: String, count: Int, temperature:
 // Named sampling options (ADR 0067). Uses std.random (SplitMix64) with `seed`.
 // `top_k: None` samples over the entire vocabulary; `Some(k)` restricts to top-k tokens (1..=vocab).
 pub struct SampleOptions {
-  pub temperature: F64,
-  pub top_k: Option[Int],
+  pub temperature: F64 = 1.0,
+  pub top_k: Option[Int] = None,
   pub seed: Int,
 }
 
 pub fn default_sample_options(seed: Int) -> SampleOptions {
-  SampleOptions { temperature: 1.0, top_k: None, seed: seed }
+  SampleOptions { seed: seed, .. }
 }
 
 pub fn sample_with(scores: Array[F64], opts: SampleOptions) -> Result[Int, String] {

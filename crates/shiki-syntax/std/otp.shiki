@@ -13,10 +13,10 @@ pub enum Algorithm {
 }
 
 pub struct TotpOptions {
-  pub digits: Int,
-  pub period_secs: Int,
-  pub skew_steps: Int,
-  pub algorithm: Algorithm,
+  pub digits: Int = 6,
+  pub period_secs: Int = 30,
+  pub skew_steps: Int = 1,
+  pub algorithm: Algorithm = Sha1,
   invariant digits >= 6 && digits <= 8 && period_secs > 0 && skew_steps >= 0 && skew_steps <= 10
 }
 
@@ -33,7 +33,7 @@ pub struct OtpAuthUri {
 }
 
 pub fn default_totp_options() -> Result[TotpOptions, String] {
-  TotpOptions.try_from(6, 30, 1, Sha1)
+  Ok(TotpOptions.default())
 }
 
 // --- RFC 4648 Base32 ---

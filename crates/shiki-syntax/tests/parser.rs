@@ -491,14 +491,15 @@ fn field_paths_and_struct_updates_parse_format_and_recover() {
         "fn f() { let q = S { ..p, x: 1 } }",
         "fn f() { let q = S { ..p ..r } }",
         "fn f() { let q = S { x: 1 ..p } }",
-        "fn f() { let q = S { .. } }",
+        "fn f() { let q = S { .., x: 1 } }",
         "fn f() { let r = 0..5 }",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
     // Each broken update is reported where it goes wrong, and recovery
     // reaches the following declaration.
-    let src = "fn f() {\n  let q = S { ..p, x: 1 }\n  p.x = 2\n}\nfn g() { let r = S { .. } }";
+    let src =
+        "fn f() {\n  let q = S { ..p, x: 1 }\n  p.x = 2\n}\nfn g() { let r = S { .., y: 1 } }";
     let (tree, errors) = parse_recovering(src, 0);
     assert_eq!(tree.text(src), src);
     let found: Vec<_> = errors
@@ -513,7 +514,7 @@ fn field_paths_and_struct_updates_parse_format_and_recover() {
         "{found:?}"
     );
     assert!(
-        found.contains(&(src.rfind("} }").unwrap(), "expected identifier")),
+        found.contains(&(src.find("y: 1").unwrap(), "expected '}' after '..'")),
         "{found:?}"
     );
 }
@@ -860,4 +861,197 @@ fn no_alloc_attributes_parse_format_and_stay_unreserved() {
         cst.text("@no_alloc\nstruct S {}\n@no_alloc\nfn ok() {}\n")
             .contains("fn ok")
     );
+}
+
+#[test]
+fn struct_default_field_values_parse_format_and_recover() {
+    let src = r#"struct Opts {
+  pub tol: F64 = 1e-8,
+  pub max_iter: Int = 100,
+  pub verbose: Bool,
+}
+fn main() {
+  let a = Opts { verbose: true, .. }
+  let b = Opts { tol: 1e-6, verbose: false, .., }
+  let c = Opts {
+    tol: 1e-4,
+    ..b
+  }
+  let d = Opts {
+    verbose: true,
+    ..
+  }
+  let e = Opts { .. }
+}
+"#;
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    assert_eq!(program.structs[0].defaults.len(), 2);
+    assert!(program.structs[0].defaults.contains_key("tol"));
+    assert!(program.structs[0].defaults.contains_key("max_iter"));
+    assert!(!program.structs[0].defaults.contains_key("verbose"));
+    // Synthesized @default$ helpers are excluded from module_info().values.
+    let info = module_info(src).unwrap();
+    assert!(
+        !info.values.iter().any(|n| n.text.contains("@default$")),
+        "{:?}",
+        info.values
+    );
+
+    let formatted = format_source(
+        "struct Opts{\npub tol:F64=1e-8,\npub max_iter:Int=-1,\npub verbose:Bool,\n}\nfn f(){\nlet a=Opts{verbose:true,..}\nlet b=Opts{..}\nlet c=Opts{tol:1e-6,..  a}\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        formatted,
+        "struct Opts {\n  pub tol: F64 = 1e-8,\n  pub max_iter: Int = -1,\n  pub verbose: Bool,\n}\nfn f() {\n  let a = Opts { verbose: true, .. }\n  let b = Opts { .. }\n  let c = Opts { tol: 1e-6, ..a }\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+
+    // Invalid placement of `..` and recovery.
+    for bad in [
+        "fn f() { let q = Opts { .., tol: 1e-6 } }",
+        "fn f() { let q = Opts {\n  ..\n  tol: 1e-6\n} }",
+        "fn f() { let q = Opts { .., ..b } }",
+        "fn f() { let q = Opts { ..b, .. } }",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    let broken = "fn f() {\n  let q = Opts { .., tol: 1e-6 }\n}\nfn g() { let r = Opts { .. } }";
+    let (tree, errors) = parse_recovering(broken, 0);
+    assert_eq!(tree.text(broken), broken);
+    assert!(
+        errors.iter().any(|d| {
+            d.span.start == broken.find("tol: 1e-6").unwrap()
+                && d.message == "expected '}' after '..'"
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn serde_attributes_parse_format_and_reject_invalid_syntax() {
+    let src = r#"@derive(Eq, Default)
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct Config {
+  @serde(rename = "cfg-id") id: Int,
+  @serde(default) retries: Int,
+  @serde(default = -1.5) offset: F64,
+  @serde(default = []) tags: Array[String],
+  @serde(default = default_name) name: String,
+  @serde(skip) internal: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(flatten) meta: Meta,
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(with = "hex") digest: Int,
+  @serde(serialize = enc, deserialize = dec) custom: Int,
+}
+
+@serde(rename_all = "snake_case", unit = "string")
+enum SensorKind {
+  Voltage,
+  @serde(rename = "temp_c")
+  Temperature,
+}
+
+@serde(tag = "type", content = "value")
+enum Event {
+  Ping,
+  Data(Int),
+  Pair(Int, String),
+}
+
+@serde(untagged)
+enum AnyVal {
+  Num(Int),
+  Text(String),
+}
+"#;
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    assert!(program.structs[0].serde.is_some());
+    assert_eq!(program.structs[0].serde_fields.len(), 11);
+    assert!(program.enums[0].serde.is_some());
+    assert_eq!(program.enums[0].serde_variants.len(), 1);
+    // Formatting is clean and idempotent.
+    let formatted = format_source(src).unwrap();
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    assert!(formatted.contains("@serde(rename_all = \"camelCase\", allow_unknown_fields)"));
+    assert!(formatted.contains("@serde(default = -1.5)"));
+    assert!(formatted.contains("@serde(tag = \"type\", content = \"value\")"));
+    assert!(formatted.contains("@serde(rename = \"temp_c\")"));
+    // Parse-level rejections (SHK-P001).
+    for bad in [
+        "@serde() struct A { x: Int }",
+        "@serde(bogus = \"x\") struct A { x: Int }",
+        "@serde(allow_unknown_fields) @serde(deny_unknown_fields) struct A { x: Int }",
+        "@serde(rename_all = \"camelCase\") fn f() {}",
+        "struct A { @serde() x: Int }",
+        "struct A { @serde(bogus) x: Int }",
+        "struct A { @serde(skip) @serde(default) x: Int }",
+        "enum E { @serde() V }",
+        "enum E { @serde(skip) V }",
+    ] {
+        assert_eq!(parse(bad).unwrap_err().code, "SHK-P001", "{bad}");
+    }
+}
+
+#[test]
+fn serde_case_and_unit_string_parser_cover_all_forms() {
+    assert_eq!(SerdeCase::Snake.apply("userId"), "user_id");
+    assert_eq!(SerdeCase::Snake.apply("HTTPServer"), "http_server");
+    assert_eq!(SerdeCase::Camel.apply("user_id"), "userId");
+    assert_eq!(SerdeCase::Camel.apply("SampleRate"), "sampleRate");
+    assert_eq!(SerdeCase::Pascal.apply("user_id"), "UserId");
+    assert_eq!(SerdeCase::Kebab.apply("user_id"), "user-id");
+    assert_eq!(SerdeCase::Kebab.apply("SampleRate"), "sample-rate");
+    assert_eq!(SerdeCase::ScreamingSnake.apply("userId"), "USER_ID");
+
+    let km = parse_unit_str("km").unwrap();
+    assert_eq!(km.dim, Dimension::named("Meter").unwrap());
+    assert_eq!(km.scale, 1000.0);
+    assert_eq!(km.offset, 0.0);
+
+    let ms = parse_unit_str("ms").unwrap();
+    assert_eq!(ms.dim, Dimension::named("Second").unwrap());
+    assert_eq!(ms.scale, 1e-3);
+
+    let c = parse_unit_str("°C").unwrap();
+    assert_eq!(c.dim, Dimension::named("Kelvin").unwrap());
+    assert!(c.dim.absolute);
+    assert_eq!(c.offset, 273.15);
+
+    let coulomb = parse_unit_str("C").unwrap();
+    assert_eq!(coulomb.dim, Dimension::named("Coulomb").unwrap());
+
+    let dc = parse_unit_str("Δ°C").unwrap();
+    assert_eq!(dc.dim, Dimension::named("DeltaKelvin").unwrap());
+    assert!(!dc.dim.absolute);
+    assert_eq!(dc.offset, 0.0);
+
+    let vel = parse_unit_str("km/h").unwrap();
+    assert_eq!(vel.dim, Dimension::named("MeterPerSecond").unwrap());
+    assert!((vel.scale - 1000.0 / 3600.0).abs() < 1e-12);
+
+    let accel = parse_unit_str("m/s^2").unwrap();
+    let sym = accel.dim.canonical_symbol();
+    let rt = parse_unit_str(&sym).unwrap();
+    assert_eq!(rt.dim, accel.dim);
+    assert_eq!(rt.scale, 1.0);
+
+    assert!(parse_unit_str("").is_err());
+    assert!(parse_unit_str("furlongs").is_err());
+    assert!(parse_unit_str("J/°C").is_err());
+}
+
+#[test]
+fn bounds_serde_default_some_nesting_depth() {
+    let depth = 500;
+    let src = format!(
+        "struct Deep {{ @serde(default = {}1{}) x: Option[Int] }}",
+        "Some(".repeat(depth),
+        ")".repeat(depth),
+    );
+    let err = parse(&src).unwrap_err();
+    assert_eq!(err.code, "SHK-P001");
 }

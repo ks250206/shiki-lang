@@ -1,0 +1,83 @@
+// Differential conformance for struct default field values and `Opts { .. }` (ADR 0111).
+import std.math
+import std.numeric
+import std.optimize
+import std.sparse
+
+const DEFAULT_ITER: Int = 100
+fn default_tol() -> F64 { 1e-8 }
+
+struct Opts {
+  pub tol: F64 = default_tol(),
+  pub max_iter: Int = DEFAULT_ITER,
+  pub verbose: Bool = false,
+}
+
+struct Mixed {
+  pub name: String,
+  pub retries: Int = 3,
+  pub tags: Array[String] = ["a"],
+}
+
+@derive(Default)
+struct DerivedMix {
+  pub a: Int = 10,
+  pub b: Int,
+  pub c: String = "ok",
+}
+
+struct ManualDef {
+  pub x: Int = 1,
+  pub y: Int = 2,
+}
+
+impl Default for ManualDef {
+  fn default() -> ManualDef { ManualDef { x: 9, y: 8 } }
+}
+
+struct NoDef { pub id: Int }
+
+struct Bag[T] {
+  pub items: Array[T] = [],
+  pub tag: String = "bag",
+}
+
+struct Guarded {
+  pub limit: Int = 64,
+  pub step: Int = 4,
+  invariant limit >= step && step > 0
+}
+
+fn via_bound[T: Default]() -> T { T.default() }
+
+fn main() effects { Console } {
+  let o1 = Opts { .. }
+  let o2 = Opts { tol: 1e-6, .. }
+  let o3 = Opts { max_iter: 25, ..o2 }
+  let o4: Opts = via_bound()
+  println((o1.tol, o1.max_iter, o1.verbose, o1 == o4))
+  println((o2.tol, o2.max_iter, o2.verbose))
+  println((o3.tol, o3.max_iter, o3.verbose))
+
+  let m = Mixed { name: "job", .. }
+  println((m.name, m.retries, m.tags))
+
+  let d: DerivedMix = via_bound()
+  println((d.a, d.b, d.c))
+
+  let md_trait: ManualDef = via_bound()
+  let md_lit = ManualDef { .. }
+  println((md_trait.x, md_trait.y, md_lit.x, md_lit.y))
+
+  let bag: Bag[NoDef] = Bag.default()
+  println((bag.items.len(), bag.tag))
+
+  let g: Guarded = via_bound()
+  println((g.limit, g.step))
+
+  let close_eq = math.CloseOptions { .. } == math.default_close_options()
+  let ode_eq = numeric.OdeOptions { .. } == numeric.default_ode_options()
+  let root_eq = optimize.RootOptions.default() == optimize.default_root_options()
+  let solve_eq = sparse.SolveOptions { .. } == sparse.default_solve_options()
+  println((close_eq, ode_eq, root_eq, solve_eq))
+}

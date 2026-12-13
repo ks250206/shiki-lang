@@ -1,0 +1,541 @@
+//! Runtime side of the standard traits (ADR 0104), shared by the reference
+//! evaluator and the ahead-of-time runtime. The checker turns every use of a
+//! standard trait into a call of a hook method (`@cmp`, `@add#F64`) or of a
+//! static intrinsic (`@static`). A source implementation answers a hook
+//! first; the built-in behaviour below answers every other value.
+use crate::operations::{Operations, optional, order};
+use crate::value::Value;
+use shiki_syntax::{Diagnostic, Dtype, Literal, Span, TUPLE, Width};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const UNIT: Value = Value::Lit(Literal::Unit);
+
+/// Whether `op` names a standard-trait hook, as opposed to another internal
+/// method such as the unit conversion `@to` (ADR 0017).
+pub fn is_hook(op: &str) -> bool {
+    let Some(name) = op.strip_prefix('@') else {
+        return false;
+    };
+    matches!(
+        name.split('#').next().unwrap_or(name),
+        "eq" | "ne"
+            | "hash"
+            | "cmp"
+            | "lt"
+            | "le"
+            | "gt"
+            | "ge"
+            | "min"
+            | "max"
+            | "clamp"
+            | "to_string"
+            | "default"
+            | "from"
+            | "try_from"
+            | "parse"
+            | "next"
+            | "into_iter"
+            | "add"
+            | "sub"
+            | "mul"
+            | "div"
+            | "rem"
+            | "neg"
+            | "index"
+            | "message"
+            | "source"
+    )
+}
+
+/// The last segment of a qualified type or variant name.
+fn short(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// Whether `v` belongs to a nominal type, whose standard-trait behaviour
+/// may come from a source implementation.
+pub(crate) fn nominal(v: &Value) -> bool {
+    match v {
+        Value::Record(name, ..) => crate::value::exact_kind(name).is_none(),
+        Value::Variant(tag, ..) => {
+            !matches!(tag.as_str(), TUPLE | "Some" | "None" | "Ok" | "Err")
+                && !shiki_syntax::is_reverse(tag)
+        }
+        _ => false,
+    }
+}
+
+/// Whether ordering `v` may run a source `cmp` implementation.
+pub(crate) fn hooked(v: &Value) -> bool {
+    match v {
+        _ if nominal(v) => true,
+        Value::Variant(_, xs, _) => xs.iter().any(hooked),
+        Value::Array(xs, _) => (0..xs.len()).any(|i| hooked(&xs.item(i))),
+        _ => false,
+    }
+}
+
+/// The order of `Ord` (ADR 0104): a source `cmp` for nominal values, then
+/// tuples, arrays, `Option` and `Result` from the left, then the built-in
+/// order of ADR 0091 for every other value.
+pub(crate) fn compare<M: Operations>(
+    vm: &mut M,
+    a: &Value,
+    b: &Value,
+    span: Span,
+) -> Result<Ordering, M::Error> {
+    if nominal(a) {
+        let result = vm.call_method(a.clone(), "@cmp", vec![b.clone()], span)?;
+        return Ok(result.integer().cmp(&0));
+    }
+    nested(vm, a, b, span)
+}
+
+fn lexicographic<M: Operations>(
+    vm: &mut M,
+    xs: impl ExactSizeIterator<Item = Value>,
+    ys: impl ExactSizeIterator<Item = Value>,
+    span: Span,
+) -> Result<Ordering, M::Error> {
+    let (n, m) = (xs.len(), ys.len());
+    for (x, y) in xs.zip(ys) {
+        let o = compare(vm, &x, &y, span)?;
+        if o.is_ne() {
+            return Ok(o);
+        }
+    }
+    Ok(n.cmp(&m))
+}
+
+/// The rank of a built-in variant: `None < Some`, `Ok < Err`.
+fn rank(tag: &str) -> u8 {
+    u8::from(matches!(tag, "Some" | "Err"))
+}
+
+fn nested<M: Operations>(
+    vm: &mut M,
+    a: &Value,
+    b: &Value,
+    span: Span,
+) -> Result<Ordering, M::Error> {
+    match (a, b) {
+        (Value::Variant(tag, xs, _), Value::Variant(_, ys, _))
+            if shiki_syntax::is_reverse(tag) && xs.len() == 1 && ys.len() == 1 =>
+        {
+            compare(vm, &ys[0], &xs[0], span)
+        }
+        (Value::Variant(t, xs, _), Value::Variant(u, ys, _)) if !nominal(a) => {
+            let by_tag = rank(t).cmp(&rank(u));
+            if by_tag.is_ne() {
+                return Ok(by_tag);
+            }
+            lexicographic(vm, xs.iter().cloned(), ys.iter().cloned(), span)
+        }
+        (Value::Array(xs, _), Value::Array(ys, _)) => lexicographic(
+            vm,
+            (0..xs.len()).map(|i| xs.item(i)),
+            (0..ys.len()).map(|i| ys.item(i)),
+            span,
+        ),
+        (Value::Lit(Literal::Unit), Value::Lit(Literal::Unit)) => Ok(Ordering::Equal),
+        _ if nominal(a) => Ok(structural(a, b)),
+        _ => Ok(order(a, b)),
+    }
+}
+
+/// The canonical order of hashable values: Map and Set keys of nominal
+/// types iterate in this order on every target. Names compare by their
+/// last segment, record fields by name, then values from the left.
+pub(crate) fn structural(a: &Value, b: &Value) -> Ordering {
+    fn all(
+        xs: impl ExactSizeIterator<Item = Value>,
+        ys: impl ExactSizeIterator<Item = Value>,
+    ) -> Ordering {
+        let (n, m) = (xs.len(), ys.len());
+        xs.zip(ys)
+            .map(|(x, y)| structural(&x, &y))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| n.cmp(&m))
+    }
+    match (a, b) {
+        (Value::Record(n, xs, _), Value::Record(m, ys, _)) => {
+            short(n).cmp(short(m)).then_with(|| {
+                xs.iter()
+                    .zip(ys.iter())
+                    .map(|((k, x), (l, y))| k.cmp(l).then_with(|| structural(x, y)))
+                    .find(|o| o.is_ne())
+                    .unwrap_or_else(|| xs.len().cmp(&ys.len()))
+            })
+        }
+        (Value::Variant(n, xs, _), Value::Variant(m, ys, _)) => short(n)
+            .cmp(short(m))
+            .then_with(|| all(xs.iter().cloned(), ys.iter().cloned())),
+        (Value::Array(xs, _), Value::Array(ys, _)) => all(
+            (0..xs.len()).map(|i| xs.item(i)),
+            (0..ys.len()).map(|i| ys.item(i)),
+        ),
+        (Value::Lit(Literal::Unit), Value::Lit(Literal::Unit)) => Ordering::Equal,
+        (Value::Lit(_), Value::Lit(_)) => order(a, b),
+        // Not hashable: only reached by an unchecked comparison.
+        _ => Ordering::Equal,
+    }
+}
+
+/// The canonical text of a hashable value, identical on every target.
+fn canonical(v: &Value, out: &mut String) {
+    use std::fmt::Write;
+    match v {
+        Value::Lit(Literal::Int(n)) => write!(out, "i{n};").unwrap(),
+        Value::Lit(Literal::Fixed(n)) => write!(out, "i{n};").unwrap(),
+        Value::Lit(Literal::Bool(b)) => out.push_str(if *b { "t;" } else { "f;" }),
+        Value::Lit(Literal::Char(c)) => write!(out, "s1:{c}").unwrap(),
+        Value::Lit(Literal::String(s)) => write!(out, "s{}:{s}", s.chars().count()).unwrap(),
+        Value::Lit(Literal::Unit) => out.push_str("u;"),
+        Value::Record(name, fields, _) => {
+            write!(out, "r{}{{", short(name)).unwrap();
+            for (k, x) in fields.iter() {
+                write!(out, "{k}=").unwrap();
+                canonical(x, out);
+            }
+            out.push('}');
+        }
+        Value::Variant(tag, xs, _) => {
+            write!(out, "v{}(", short(tag)).unwrap();
+            for x in xs.iter() {
+                canonical(x, out);
+            }
+            out.push(')');
+        }
+        Value::Array(xs, _) => {
+            out.push('[');
+            for i in 0..xs.len() {
+                canonical(&xs.item(i), out);
+            }
+            out.push(']');
+        }
+        _ => out.push('?'),
+    }
+}
+
+/// `Hash.hash`: 64-bit FNV-1a of the canonical text, as a signed Int.
+pub(crate) fn hash(v: &Value) -> i64 {
+    let mut text = String::new();
+    canonical(v, &mut text);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h as i64
+}
+
+/// The built-in answer to a hook method that no source implementation
+/// provides (ADR 0104).
+pub(crate) fn builtin<M: Operations>(
+    vm: &mut M,
+    base: Value,
+    op: &str,
+    args: Vec<Value>,
+    span: Span,
+) -> Result<Value, M::Error> {
+    let name = op.split('#').next().unwrap_or(op);
+    let int = |n: i64| Value::Lit(Literal::Int(n));
+    let bool = |b: bool| Value::Lit(Literal::Bool(b));
+    Ok(match name {
+        "@cmp" => {
+            // Reached for nominal values only without a `cmp`: never for a
+            // checked program, but never recursive either.
+            let o = if nominal(&base) {
+                structural(&base, &args[0])
+            } else {
+                nested(vm, &base, &args[0], span)?
+            };
+            int(o as i64)
+        }
+        "@lt" | "@le" | "@gt" | "@ge" => {
+            let o = compare(vm, &base, &args[0], span)?;
+            bool(match name {
+                "@lt" => o.is_lt(),
+                "@le" => o.is_le(),
+                "@gt" => o.is_gt(),
+                _ => o.is_ge(),
+            })
+        }
+        "@eq" => bool(base == args[0]),
+        "@ne" => bool(base != args[0]),
+        "@hash" => int(hash(&base)),
+        "@to_string" => Value::Lit(Literal::String(base.to_string())),
+        "@min" => {
+            let other = args.into_iter().next().unwrap();
+            if compare(vm, &other, &base, span)?.is_lt() {
+                other
+            } else {
+                base
+            }
+        }
+        "@max" => {
+            let other = args.into_iter().next().unwrap();
+            if compare(vm, &other, &base, span)?.is_lt() {
+                base
+            } else {
+                other
+            }
+        }
+        "@clamp" => {
+            let mut args = args.into_iter();
+            let (low, high) = (args.next().unwrap(), args.next().unwrap());
+            if compare(vm, &low, &high, span)?.is_gt() {
+                return Err(Diagnostic::new("SHK-R003", span, "clamp bounds out of order").into());
+            }
+            if compare(vm, &base, &low, span)?.is_lt() {
+                low
+            } else if compare(vm, &base, &high, span)?.is_gt() {
+                high
+            } else {
+                base
+            }
+        }
+        "@source" => optional(None, span)?,
+        "@add" | "@sub" | "@mul" | "@div" | "@rem" => {
+            let symbol = match name {
+                "@add" => "+",
+                "@sub" => "-",
+                "@mul" => "*",
+                "@div" => "/",
+                _ => "%",
+            };
+            vm.arithmetic(base, symbol, args.into_iter().next().unwrap(), span)?
+        }
+        "@neg" => base.unary("-", span)?,
+        _ => unreachable!("checked hook {op}"),
+    })
+}
+
+/// A type descriptor of the checker: `Int`, `Array[Int]`, `@tuple[A,B]`
+/// or a nominal type with its arguments.
+fn parse_descriptor(desc: &str) -> (&str, Vec<&str>) {
+    let Some(open) = desc.find('[') else {
+        return (desc, vec![]);
+    };
+    let inner = &desc[open + 1..desc.len() - 1];
+    let mut args = vec![];
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    (&desc[..open], args)
+}
+
+fn text(v: &Value) -> &str {
+    match v {
+        Value::Lit(Literal::String(s)) => s,
+        _ => unreachable!("checked descriptor"),
+    }
+}
+
+fn ok(v: Value, span: Span) -> Result<Value, Diagnostic> {
+    Value::variant("Ok", vec![v], span)
+}
+
+fn err(message: String, span: Span) -> Result<Value, Diagnostic> {
+    Value::variant("Err", vec![Value::Lit(Literal::String(message))], span)
+}
+
+/// `T.default()`, `T.parse(s)` and the built-in `From`/`TryFrom`
+/// conversions, for the type that `desc` describes.
+pub(crate) fn static_call<M: Operations>(
+    vm: &mut M,
+    mut args: Vec<Value>,
+    span: Span,
+) -> Result<Value, M::Error> {
+    let rest = args.split_off(2);
+    let (desc, member) = (text(&args[0]).to_owned(), text(&args[1]).to_owned());
+    let (head, params) = parse_descriptor(&desc);
+    let lit = Value::Lit;
+    Ok(match member.as_str() {
+        "@default" => match head {
+            "Int" => lit(Literal::Int(0)),
+            "F64" => lit(Literal::Float(0.0)),
+            "Bool" => lit(Literal::Bool(false)),
+            "Char" => lit(Literal::Char('\0')),
+            "String" => lit(Literal::String(String::new())),
+            "Unit" => UNIT,
+            "Array" => Value::array(vec![], span)?,
+            "Option" => optional(None, span)?,
+            "Map" => Value::Map(Arc::new(BTreeMap::new()), 1),
+            "Set" => Value::Set(Default::default()),
+            TUPLE => {
+                let mut items = vec![];
+                for p in params {
+                    let d = Value::Lit(Literal::String(p.into()));
+                    let m = Value::Lit(Literal::String("@default".into()));
+                    items.push(static_call(vm, vec![d, m], span)?);
+                }
+                Value::variant(TUPLE, items, span)?
+            }
+            _ if let Some(w) = Width::named(head) => {
+                lit(Literal::Fixed(Box::new(w.from_int(0).unwrap())))
+            }
+            _ if let Some(dt) = Dtype::named(head) => lit(Literal::Narrow(dt, 0.0)),
+            _ => user(vm, head, &params, "@default", rest, span)?,
+        },
+        "@parse" => {
+            let s = text(&rest[0]).to_owned();
+            let parsed = match head {
+                "Int" => s.parse::<i64>().ok().map(|n| lit(Literal::Int(n))),
+                "F64" => s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .map(|x| lit(Literal::Float(x))),
+                "Bool" => match s.as_str() {
+                    "true" => Some(lit(Literal::Bool(true))),
+                    "false" => Some(lit(Literal::Bool(false))),
+                    _ => None,
+                },
+                "Char" => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Some(lit(Literal::Char(c))),
+                        _ => None,
+                    }
+                }
+                "String" => Some(lit(Literal::String(s.clone()))),
+                _ if let Some(w) = Width::named(head) => {
+                    w.parse(&s, 10).map(|x| lit(Literal::Fixed(Box::new(x))))
+                }
+                _ if let Some(dt) = Dtype::named(head) => s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .map(|x| lit(Literal::Narrow(dt, dt.round(x)))),
+                _ => return user(vm, head, &params, "@parse", rest, span),
+            };
+            match parsed {
+                Some(v) => ok(v, span)?,
+                None => err(format!("cannot parse '{s}' as {head}"), span)?,
+            }
+        }
+        "@from" => match (&rest[0], head) {
+            (Value::Lit(Literal::Fixed(x)), "Int") => lit(Literal::Int(x.to_int().unwrap())),
+            (Value::Lit(Literal::Fixed(x)), "F64") => lit(Literal::Float(x.to_f64())),
+            (Value::Lit(Literal::Char(c)), "String") => lit(Literal::String(c.to_string())),
+            _ => unreachable!("checked conversion"),
+        },
+        "@try_from" => {
+            let (shown, converted) = match (&rest[0], head) {
+                (Value::Lit(Literal::Int(n)), _) => (
+                    n.to_string(),
+                    Width::named(head)
+                        .and_then(|w| w.from_int(*n))
+                        .map(|x| lit(Literal::Fixed(Box::new(x)))),
+                ),
+                (Value::Lit(Literal::Fixed(x)), "Int") => {
+                    (x.to_string(), x.to_int().map(|n| lit(Literal::Int(n))))
+                }
+                (Value::Lit(Literal::Fixed(x)), _) => (
+                    x.to_string(),
+                    Width::named(head)
+                        .and_then(|w| w.parse(&x.to_string(), 10))
+                        .map(|x| lit(Literal::Fixed(Box::new(x)))),
+                ),
+                _ => unreachable!("checked conversion"),
+            };
+            match converted {
+                Some(v) => ok(v, span)?,
+                None => err(format!("{shown} is out of range for {head}"), span)?,
+            }
+        }
+        _ => unreachable!("checked static call"),
+    })
+}
+
+/// A static method of a source implementation, with the witnesses of the
+/// receiver's type arguments (const arguments carry none).
+fn user<M: Operations>(
+    vm: &mut M,
+    head: &str,
+    params: &[&str],
+    member: &str,
+    mut args: Vec<Value>,
+    span: Span,
+) -> Result<Value, M::Error> {
+    for p in params {
+        if !p.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+            args.push(Value::Lit(Literal::String((*p).into())));
+        }
+    }
+    vm.apply(&Value::NamedFn(format!("{head}.{member}")), args, span)
+}
+
+/// Map and Set keys of nominal types, ordered by [`structural`].
+#[derive(Clone)]
+pub struct Data(pub Value);
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        structural(&self.0, &other.0).is_eq()
+    }
+}
+impl Eq for Data {}
+impl PartialOrd for Data {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Data {
+    fn cmp(&self, other: &Self) -> Ordering {
+        structural(&self.0, &other.0)
+    }
+}
+
+/// The runtime owner of a built-in value, for standard-trait impls whose
+/// target is a built-in type (`impl Mul[Vec2] for F64`).
+pub(crate) fn literal_owner(l: &Literal) -> Option<&'static str> {
+    Some(match l {
+        Literal::Int(_) => "Int",
+        Literal::Float(_) => "F64",
+        Literal::Bool(_) => "Bool",
+        Literal::Char(_) => "Char",
+        Literal::String(_) => "String",
+        Literal::Unit => "Unit",
+        Literal::Fixed(x) => fixed_owner(x.width()),
+        _ => return None,
+    })
+}
+
+fn fixed_owner(w: Width) -> &'static str {
+    match w {
+        Width::I8 => "I8",
+        Width::I16 => "I16",
+        Width::I32 => "I32",
+        Width::I128 => "I128",
+        Width::U8 => "U8",
+        Width::U16 => "U16",
+        Width::U32 => "U32",
+        Width::U64 => "U64",
+        Width::U128 => "U128",
+    }
+}
+
+/// `@iterate(v)`: a lazy `Iterator` over a value whose type implements the
+/// standard `Iterator` trait. Each step calls its `next` (ADR 0104).
+pub(crate) fn iterate(mut args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+    let state = args.pop().unwrap();
+    let depth = Value::depth(std::iter::once(&state), span)?;
+    Ok(Value::Iterator(
+        crate::value::Source::Unfold(state).pipeline(),
+        depth,
+    ))
+}

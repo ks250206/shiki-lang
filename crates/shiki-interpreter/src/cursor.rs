@@ -25,6 +25,7 @@ enum Input<P> {
     Chain(Option<Box<Cursor<P>>>, Box<Cursor<P>>),
     FlatMap(Box<Cursor<P>>, Value, Option<Box<Cursor<P>>>),
     Reverse(Arc<Pipeline>),
+    Unfold(Option<Value>),
 }
 
 impl<P> Cursor<P> {
@@ -62,6 +63,7 @@ impl<P> Cursor<P> {
             Source::Chain(a, b) => Input::Chain(Some(child(a)), child(b)),
             Source::FlatMap(a, f) => Input::FlatMap(child(a), f.clone(), None),
             Source::Reverse(p) => Input::Reverse(p.clone()),
+            Source::Unfold(state) => Input::Unfold(Some(state.clone())),
             source => Input::Items(owned_items(source, false), 0),
         };
         Self {
@@ -114,12 +116,30 @@ impl<P> Cursor<P> {
                 // A single request can skip billions of raw values without
                 // running any guest expressions or yielding an item.
                 *ticks = ticks.wrapping_add(1);
-                if *ticks == 0 {
+                if *ticks == 0 || vm.comptime_budget() {
                     vm.check_cancelled(span)?;
                 }
                 Ok(items.next())
             }
             Input::Producer(producer) => vm.resume(producer, span),
+            Input::Unfold(state) => {
+                let Some(current) = state.take() else {
+                    return Ok(None);
+                };
+                let Value::Variant(tag, fields, _) =
+                    vm.call_method(current, "@next", vec![], span)?
+                else {
+                    unreachable!("checked Option")
+                };
+                if tag != "Some" {
+                    return Ok(None);
+                }
+                let Value::Variant(_, pair, _) = &fields[0] else {
+                    unreachable!("checked tuple")
+                };
+                *state = Some(pair[1].clone());
+                Ok(Some(pair[0].clone()))
+            }
             Input::Zip(left, right, remaining) => {
                 if *remaining == Some(0) {
                     return Ok(None);

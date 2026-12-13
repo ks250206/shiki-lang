@@ -1,0 +1,260 @@
+// Standard traits and @derive (ADR 0104): derived Eq/Hash/Ord/Default/
+// Display, conversions, Parse, operator traits with Rhs and Output, Index,
+// Error, custom iterators, trait default methods, user Ord in sorting and
+// heaps, user Map/Set keys, and std.time trait implementations, identical
+// on every backend.
+import std.time
+
+@derive(Eq, Hash, Ord, Default, Display)
+struct Pair[T] {
+  a: T,
+  b: T,
+}
+
+struct Meters { value: Int }
+
+impl From[Int] for Meters {
+  fn from(value: Int) -> Meters { Meters { value: value } }
+}
+
+impl Display for Meters {
+  fn to_string(self: Meters) -> String { self.value.to_string() + "m" }
+}
+
+struct Percent { value: Int }
+
+impl TryFrom[Int] for Percent {
+  type Error = String
+  fn try_from(value: Int) -> Result[Percent, String] {
+    if value < 0 || value > 100 { Err("out of range") } else { Ok(Percent { value: value }) }
+  }
+}
+
+@derive(Eq, Hash, Display)
+struct Rgb { r: Int, g: Int, b: Int }
+
+impl Parse for Rgb {
+  type Error = String
+  fn parse(text: String) -> Result[Rgb, String] {
+    let parts = text.split(",")
+    if parts.len() != 3 {
+      return Err("expected r,g,b")
+    }
+    let r = parts[0].parse[Int]()?
+    let g = parts[1].parse[Int]()?
+    let b = parts[2].parse[Int]()?
+    Ok(Rgb { r: r, g: g, b: b })
+  }
+}
+
+struct Grid { cells: Array[Int], width: Int }
+
+impl Index[(Int, Int)] for Grid {
+  type Output = Int
+  fn index(self: Grid, at: (Int, Int)) -> Int { self.cells[at.0 * self.width + at.1] }
+}
+
+struct Money { cents: Int }
+
+impl Neg for Money {
+  type Output = Money
+  fn neg(self: Money) -> Money { Money { cents: -self.cents } }
+}
+
+impl Add for Money {
+  type Output = Money
+  fn add(self: Money, other: Money) -> Money { Money { cents: self.cents + other.cents } }
+}
+
+struct NotFound { key: String }
+
+impl Error for NotFound {
+  fn message(self: NotFound) -> String { "missing " + self.key }
+}
+
+struct Bag { items: Array[String] }
+
+impl IntoIterator for Bag {
+  type Item = String
+  fn into_iter(self: Bag) -> Iterator[String] { self.items.iter() }
+}
+
+trait Describe {
+  fn name(self: Self) -> String
+  fn describe(self: Self) -> String { "<" + self.name() + ">" }
+}
+
+impl Describe for Meters {
+  fn name(self: Meters) -> String { "meters" }
+}
+
+fn show[T: Display](x: T) -> String { "[" + x.to_string() + "]" }
+
+fn fresh[T: Default]() -> T { T.default() }
+
+fn read[T: Parse](text: String) -> Result[T, T.Error] { text.parse[T]() }
+
+fn sum2[T: Add](a: T, b: T) -> T.Output { a + b }
+
+fn biggest[T: Ord](xs: Array[T]) -> Option[T] { xs.iter().max() }
+
+@derive(Eq)
+struct Job {
+  cost: Int,
+  name: String,
+}
+
+impl Ord for Job {
+  fn cmp(self: Job, other: Job) -> Int { other.cost.cmp(self.cost) }
+}
+
+@derive(Eq, Hash, Ord, Display)
+enum Suit { Clubs, Diamonds(Int), Hearts }
+
+struct Countdown { n: Int }
+
+impl Iterator for Countdown {
+  type Item = Int
+  fn next(self: Countdown) -> Option[(Int, Countdown)] {
+    if self.n == 0 { None } else { Some((self.n, Countdown { n: self.n - 1 })) }
+  }
+}
+
+@derive(Eq, Display)
+struct Vec2 { x: F64, y: F64 }
+
+impl Add for Vec2 {
+  type Output = Vec2
+  fn add(self: Vec2, other: Vec2) -> Vec2 { Vec2 { x: self.x + other.x, y: self.y + other.y } }
+}
+
+impl Sub for Vec2 {
+  type Output = Vec2
+  fn sub(self: Vec2, other: Vec2) -> Vec2 { Vec2 { x: self.x - other.x, y: self.y - other.y } }
+}
+
+impl Mul[F64] for Vec2 {
+  type Output = Vec2
+  fn mul(self: Vec2, k: F64) -> Vec2 { Vec2 { x: self.x * k, y: self.y * k } }
+}
+
+impl Mul[Vec2] for F64 {
+  type Output = Vec2
+  fn mul(self: F64, v: Vec2) -> Vec2 { v * self }
+}
+
+impl Div[F64] for Vec2 {
+  type Output = Vec2
+  fn div(self: Vec2, k: F64) -> Vec2 { Vec2 { x: self.x / k, y: self.y / k } }
+}
+
+struct Clock { minutes: Int }
+
+impl Rem[Int] for Clock {
+  type Output = Int
+  fn rem(self: Clock, m: Int) -> Int { self.minutes % m }
+}
+
+fn main() effects { Console } {
+  let p: Pair[Int] = Pair.default()
+  println(p)
+  let q = Pair { a: 2, b: 1 }
+  println(p < q)
+  println(Pair { a: "x", b: "y" }.hash() == Pair { a: "x", b: "y" }.hash())
+  println(Pair { a: 1, b: 2 }.hash())
+  let m: Meters = 5.into()
+  println(m)
+  println(Meters.from(7))
+  println(show(m))
+  println(show(42))
+  println(show(q))
+  println(m.describe())
+  println(Percent.try_from(50).is_ok())
+  println(Percent.try_from(500).err())
+  let r: Result[Percent, String] = 120.try_into()
+  println(r.is_err())
+  println("1,2,3".parse[Rgb]())
+  println("1,2".parse[Rgb]())
+  println(Rgb.parse("4,5,x"))
+  let read_int: Result[Int, String] = read("12")
+  println(read_int)
+  let read_rgb: Result[Rgb, String] = read("7,8,9")
+  println(read_rgb)
+  let z: Int = fresh()
+  let s: String = fresh()
+  let zp: Pair[Bool] = fresh()
+  println(z)
+  println(s.len())
+  println(zp)
+  let g = Grid { cells: [1, 2, 3, 4, 5, 6], width: 3 }
+  println(g[(1, 2)])
+  let loss = -Money { cents: 250 }
+  println(loss.cents)
+  println((Money { cents: 1 } + Money { cents: 2 }).cents)
+  println(sum2(Money { cents: 10 }, Money { cents: 5 }).cents)
+  println(sum2(1.5, 2.25))
+  println(sum2("a", "b"))
+  let e = NotFound { key: "k" }
+  println(e.message())
+  println(e.source())
+  let bag = Bag { items: ["x", "y"] }
+  for item in bag { print(item) }
+  println("")
+  println(biggest([Pair { a: 1, b: 9 }, Pair { a: 3, b: 0 }, Pair { a: 2, b: 2 }]))
+  println(biggest([4, 8, 1]))
+  let colors = Map.new().insert(Rgb { r: 0, g: 0, b: 255 }, "blue").insert(Rgb { r: 255, g: 0, b: 0 }, "red")
+  println(colors.get(Rgb { r: 255, g: 0, b: 0 }))
+  println(colors.contains_key(Rgb { r: 1, g: 1, b: 1 }))
+  println(colors)
+  println(colors.remove(Rgb { r: 0, g: 0, b: 255 }).len())
+  println(format("{} and {}", m, q))
+  println(U8.try_from(255))
+  println(I8.try_from(-129))
+  println("x".parse[Int]())
+  println("2.5".parse[F64]())
+  println("true".parse[Bool]())
+  println("é".parse[Char]())
+  println("300".parse[U8]())
+  println(Int.default())
+  println(String.default().len())
+  let small: U16 = 9.to_u16().unwrap()
+  let wide: Int = small.into()
+  println(wide)
+  println(Pair { a: 5, b: 1 }.clamp(Pair { a: 1, b: 1 }, Pair { a: 3, b: 3 }))
+  println(Pair { a: 1, b: 1 }.min(Pair { a: 0, b: 9 }))
+  // User Ord in heaps, sorting and selection; user Hash in Set.
+  let heap = BinaryHeap.max().push(Job { cost: 5, name: "a" }).push(Job { cost: 1, name: "b" }).push(Job { cost: 3, name: "c" })
+  println(heap)
+  println(heap.peek())
+  let jobs = [Job { cost: 4, name: "x" }, Job { cost: 2, name: "y" }, Job { cost: 9, name: "z" }]
+  println(jobs.sorted())
+  println(jobs.iter().max())
+  println(jobs.top_k(2))
+  let s = Set.new().insert(Suit.Hearts).insert(Suit.Clubs).insert(Suit.Diamonds(2)).insert(Suit.Clubs)
+  println(s)
+  println(s.len())
+  println(Suit.Clubs < Suit.Hearts)
+  println(Suit.Diamonds(3).max(Suit.Diamonds(1)))
+  let c = Countdown { n: 3 }
+  for x in c { print(x) }
+  println("")
+  println(Countdown { n: 4 }.map(fn(x: Int) { x * 10 }).collect())
+  println(Suit.Hearts.hash() == Suit.Hearts.hash())
+  println(Suit.Hearts.to_string())
+  // Operator traits with a right-hand side and an output type.
+  let v = Vec2 { x: 1.0, y: 2.0 }
+  let w = Vec2 { x: 0.5, y: -1.0 }
+  println(v + w)
+  println(v - w)
+  println(v * 2.0)
+  println(3.0 * v)
+  println(v / 4.0)
+  println(Clock { minutes: 135 } % 60)
+  println(2.0 * 3.0)
+  println(v == Vec2 { x: 1.0, y: 2.0 })
+  // std.time implements Eq, Hash and Ord.
+  let ds = [time.millis(30), time.millis(5), time.millis(12)]
+  println(ds.sorted())
+  println(time.millis(5) < time.millis(9))
+  println(Map.new().insert(time.millis(5), "five").insert(time.millis(1), "one"))
+}

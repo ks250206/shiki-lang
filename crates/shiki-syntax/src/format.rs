@@ -16,7 +16,8 @@ fn label(word: &str) -> bool {
 
 fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
     if prefix
-        || matches!(prev, "" | "(" | "[" | "." | "@" | ".." | "..<" | "..=")
+        || matches!(prev, "" | "(" | "[" | "." | "@" | "..<" | "..=")
+        || (prev == ".." && current != "}")
         || matches!(
             current,
             ")" | "]" | "." | "," | ";" | ":" | "?" | "..<" | "..="

@@ -139,6 +139,9 @@ impl Operations for Engine {
     fn check_cancelled(&self, span: Span) -> Result<(), Flow> {
         Ok(portable::check(span)?)
     }
+    fn call_method(&mut self, base: V, name: &str, args: Vec<V>, s: Span) -> Eval {
+        method(base, name, args, self.0 + 1, s)
+    }
     fn apply(&mut self, f: &V, args: Vec<V>, s: Span) -> Eval {
         enter(self.0 + 1, s)?;
         Ok(match f {

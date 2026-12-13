@@ -1,0 +1,73 @@
+Pair { a: 0, b: 0 }
+true
+true
+2315675664283041733
+5m
+7m
+[5m]
+[42]
+[Pair { a: 2, b: 1 }]
+<meters>
+true
+Some(out of range)
+true
+Ok(Rgb { b: 3, g: 2, r: 1 })
+Err(expected r,g,b)
+Err(cannot parse 'x' as Int)
+Ok(12)
+Ok(Rgb { b: 9, g: 8, r: 7 })
+0
+0
+Pair { a: false, b: false }
+6
+-250
+3
+15
+3.75
+ab
+missing k
+None
+xy
+Some(Pair { a: 3, b: 0 })
+Some(8)
+Some(red)
+false
+Map{Rgb { b: 0, g: 0, r: 255 }: red, Rgb { b: 255, g: 0, r: 0 }: blue}
+1
+5m and Pair { a: 2, b: 1 }
+Ok(255)
+Err(-129 is out of range for I8)
+Err(cannot parse 'x' as Int)
+Ok(2.5)
+Ok(true)
+Ok(é)
+Err(cannot parse '300' as U8)
+0
+0
+9
+Pair { a: 3, b: 3 }
+Pair { a: 0, b: 9 }
+BinaryHeap[Job { cost: 1, name: b }, Job { cost: 3, name: c }, Job { cost: 5, name: a }]
+Some(Job { cost: 1, name: b })
+[Job { cost: 9, name: z }, Job { cost: 4, name: x }, Job { cost: 2, name: y }]
+Some(Job { cost: 2, name: y })
+[Job { cost: 2, name: y }, Job { cost: 4, name: x }]
+Set{Clubs, Diamonds(2), Hearts}
+3
+true
+Diamonds(3)
+321
+[40, 30, 20, 10]
+true
+Hearts
+Vec2 { x: 1.5, y: 1 }
+Vec2 { x: 0.5, y: 3 }
+Vec2 { x: 2, y: 4 }
+Vec2 { x: 3, y: 6 }
+Vec2 { x: 0.25, y: 0.5 }
+15
+6
+true
+[Duration { millis: 5 }, Duration { millis: 12 }, Duration { millis: 30 }]
+true
+Map{Duration { millis: 1 }: one, Duration { millis: 5 }: five}

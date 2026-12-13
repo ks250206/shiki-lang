@@ -299,6 +299,69 @@ impl<'a> Vc<'a> {
         Ok(self.define(term, sort))
     }
 
+    /// `S { f: v, .. }` (ADR 0111): listed fields in source order, then omitted
+    /// fields from their synthesized `S@default$f` helper bodies.
+    pub(super) fn default_record(
+        &mut self,
+        span: Span,
+        callee: &Callee,
+        fields: &[(Name, Expr)],
+    ) -> Result<String> {
+        let sort = self.sort(span)?;
+        let Sort::Data(i) = sort else {
+            return Err("expected a record");
+        };
+        let mut values = BTreeMap::new();
+        for (name, value) in fields {
+            values.insert(name.text.clone(), self.expr(value)?);
+        }
+        let order = self.data[i].fields.clone().ok_or("expected a record")?;
+        if order.is_empty() {
+            return Ok(format!("c{i}_0"));
+        }
+        let mut term = format!("(c{i}_0");
+        for name in &order {
+            let arg = if let Some(val) = values.remove(name) {
+                val
+            } else {
+                let helper = format!("{}@default${name}", callee.text);
+                let f = self
+                    .program
+                    .functions
+                    .iter()
+                    .find(|f| f.name.text == helper)
+                    .ok_or("missing default field helper")?;
+                if self.callers.iter().any(|c| std::ptr::eq(*c, f)) {
+                    return Err("cyclic default field value");
+                }
+                if self.callers.len() >= 16 || self.calls >= 128 {
+                    return Err("verification call limit");
+                }
+                if f.body.any(&mut |e| matches!(e.kind, ExprKind::Return(_))) {
+                    return Err("early return in default field value is unsupported");
+                }
+                self.erased(f)?;
+                self.calls += 1;
+                let outer_env = std::mem::take(&mut self.env);
+                let outer_arrays = std::mem::take(&mut self.arrays);
+                let was_spec = std::mem::replace(&mut self.in_spec, false);
+                let caller_measure = self.measure.take();
+                self.callers.push(self.f);
+                self.f = f;
+                let val = self.expr(&f.body);
+                self.env = outer_env;
+                self.arrays = outer_arrays;
+                self.f = self.callers.pop().unwrap();
+                self.in_spec = was_spec;
+                self.measure = caller_measure;
+                val?
+            };
+            write!(term, " {arg}").unwrap();
+        }
+        term.push(')');
+        Ok(self.define(term, sort))
+    }
+
     /// `S { f: v, ..base }`: the listed fields in source order, then the
     /// base, whose selectors supply the remaining fields.
     pub(super) fn update(

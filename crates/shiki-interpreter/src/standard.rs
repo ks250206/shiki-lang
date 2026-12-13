@@ -33,7 +33,7 @@ pub(crate) use binary::TextEncoding;
 pub(crate) use common::array_slice;
 use common::*;
 pub(crate) use common::{BYTE_LIMIT, array, bytes};
-pub use formats::convert;
+pub(crate) use formats::convert;
 use shiki_syntax::{Fallible, Span, TUPLE};
 
 pub fn is_format(name: &str) -> bool {

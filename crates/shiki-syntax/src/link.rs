@@ -412,8 +412,35 @@ impl Scope<'_> {
     }
 
     fn resolve_trait(&self, n: &mut Name) -> Fallible<()> {
-        // Only a trait declaration shadows a built-in marker in a bound.
-        if matches!(n.text.as_str(), "Send" | "Sync") && !self.traits.contains(&n.text) {
+        // Only a trait declaration shadows a built-in marker, stream or
+        // standard trait (ADR 0082, ADR 0104). A struct/enum of the same
+        // name (e.g. `pub enum Error`) must not hijack `impl Error for Error`.
+        if matches!(
+            n.text.as_str(),
+            "Send"
+                | "Sync"
+                | "Reader"
+                | "Writer"
+                | "Eq"
+                | "Hash"
+                | "Ord"
+                | "Display"
+                | "Default"
+                | "From"
+                | "TryFrom"
+                | "Parse"
+                | "Iterator"
+                | "IntoIterator"
+                | "Add"
+                | "Sub"
+                | "Mul"
+                | "Div"
+                | "Rem"
+                | "Neg"
+                | "Index"
+                | "Error"
+        ) && !self.traits.contains(&n.text)
+        {
             return Ok(());
         }
         self.resolve(n, "type")
@@ -533,6 +560,70 @@ impl Scope<'_> {
         Ok(())
     }
 
+    fn resolve_serde_value(&self, n: &mut Name) -> Fallible<()> {
+        if let Some((alias, raw)) = n.text.split_once("::") {
+            if !self.aliases.contains_key(alias) {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    n.span,
+                    format!("unknown module '{alias}' in @serde attribute"),
+                ));
+            }
+            if raw.contains("::") || raw.is_empty() {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    n.span,
+                    format!("invalid function path '{}' in @serde attribute", n.text),
+                ));
+            }
+            return self.resolve(n, "value");
+        }
+        if self.values.contains_key(&n.text) {
+            n.text = with_prefix(&self.prefix, &n.text);
+        }
+        Ok(())
+    }
+
+    fn resolve_serde_default(&self, def: &mut SerdeDefault) -> Fallible<()> {
+        match def {
+            SerdeDefault::Fn(n) => self.resolve_serde_value(n),
+            SerdeDefault::SomeValue(inner, _) => self.resolve_serde_default(inner),
+            SerdeDefault::Quoted {
+                raw, resolution, ..
+            } => {
+                // `::` is never valid user syntax for module paths; do not resolve it.
+                if raw.contains("::") {
+                    *resolution = SerdeQuotedResolution::Unresolved;
+                } else if let Some((alias, member)) = raw.split_once('.') {
+                    if let Some(path) = self.aliases.get(alias)
+                        && !member.contains('.')
+                        && !member.is_empty()
+                    {
+                        let exported = &self.exports[path];
+                        *resolution = match exported.values.get(member) {
+                            Some(true) => SerdeQuotedResolution::Resolved(with_prefix(
+                                &exported.prefix,
+                                member,
+                            )),
+                            Some(false) => {
+                                SerdeQuotedResolution::Private(format!("{path}.{member}"))
+                            }
+                            None => SerdeQuotedResolution::Unresolved,
+                        };
+                    } else {
+                        *resolution = SerdeQuotedResolution::Unresolved;
+                    }
+                } else if self.values.contains_key(raw.as_str()) {
+                    *resolution = SerdeQuotedResolution::Resolved(with_prefix(&self.prefix, raw));
+                } else {
+                    *resolution = SerdeQuotedResolution::Unresolved;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn link(&mut self, p: &mut Program) -> Fallible<()> {
         for a in &mut p.aliases {
             self.declare(&mut a.name);
@@ -543,11 +634,82 @@ impl Scope<'_> {
             for (_, t) in &mut s.fields {
                 self.ty(t)?;
             }
+            for attrs in s.serde_fields.values_mut() {
+                if let Some(def) = &mut attrs.default {
+                    self.resolve_serde_default(def)?;
+                }
+                if let Some(with) = &attrs.with {
+                    if attrs.serialize.is_some() || attrs.deserialize.is_some() {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            with.name.span,
+                            "@serde(with = ...) cannot be combined with serialize or deserialize",
+                        ));
+                    }
+                    if with.name.text.is_empty() {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            with.name.span,
+                            "@serde(with = ...) must be nonempty",
+                        ));
+                    }
+                    let (mut enc, mut dec) = if self.aliases.contains_key(&with.name.text) {
+                        (
+                            Name {
+                                public: false,
+                                text: format!("{}::encode", with.name.text),
+                                span: with.name.span,
+                            },
+                            Name {
+                                public: false,
+                                text: format!("{}::decode", with.name.text),
+                                span: with.name.span,
+                            },
+                        )
+                    } else {
+                        (
+                            Name {
+                                public: false,
+                                text: format!("{}_encode", with.name.text),
+                                span: with.name.span,
+                            },
+                            Name {
+                                public: false,
+                                text: format!("{}_decode", with.name.text),
+                                span: with.name.span,
+                            },
+                        )
+                    };
+                    self.resolve_serde_value(&mut enc)?;
+                    self.resolve_serde_value(&mut dec)?;
+                    attrs.serialize = Some(SerdeRef {
+                        name: enc,
+                        quoted: with.quoted,
+                    });
+                    attrs.deserialize = Some(SerdeRef {
+                        name: dec,
+                        quoted: with.quoted,
+                    });
+                    attrs.with = None;
+                } else {
+                    if let Some(ser) = &mut attrs.serialize {
+                        self.resolve_serde_value(&mut ser.name)?;
+                    }
+                    if let Some(de) = &mut attrs.deserialize {
+                        self.resolve_serde_value(&mut de.name)?;
+                    }
+                }
+            }
         }
         for e in &mut p.enums {
             self.declare(&mut e.name);
+            let old_variants = std::mem::take(&mut e.serde_variants);
             for (v, fields) in &mut e.variants {
+                let raw_name = v.text.clone();
                 self.declare(v);
+                if let Some(attrs) = old_variants.get(&raw_name) {
+                    e.serde_variants.insert(v.text.clone(), attrs.clone());
+                }
                 for t in fields {
                     self.ty(t)?;
                 }
@@ -573,9 +735,15 @@ impl Scope<'_> {
                     self.ty(r)?;
                 }
             }
+            for d in &mut t.defaults {
+                self.function(d)?;
+            }
         }
         for i in &mut p.impls {
             self.resolve(&mut i.target, "type")?;
+            for ty in &mut i.interface_args {
+                self.ty(ty)?;
+            }
             for (_, bound) in &mut i.bounds {
                 self.resolve_trait(bound)?;
             }
@@ -666,7 +834,53 @@ impl Scope<'_> {
             Break(_, Some(v)) => self.expr(v)?,
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
-                if !n
+                // `P@default`, `P@parse`, `P@from` and `P@try_from` call a
+                // static standard-trait method (ADR 0104) unless a checked
+                // record declares its own `P@try_from` constructor.
+                let statics = n.text.split_once('@').filter(|(owner, member)| {
+                    !owner.is_empty()
+                        && matches!(*member, "default" | "parse" | "from" | "try_from")
+                });
+                if let Some((owner, member)) = statics {
+                    let mut value = n.name.clone();
+                    let declared =
+                        self.resolve(&mut value, "value").is_ok() && value.text != n.text;
+                    if declared {
+                        n.name = value;
+                    } else {
+                        let member = member.to_owned();
+                        let mut ty = Name {
+                            text: owner.to_owned(),
+                            ..n.name.clone()
+                        };
+                        let resolved = match self.resolve(&mut ty, "type") {
+                            Ok(()) if ty.text != owner => ty.text,
+                            Ok(()) => {
+                                let mut val = Name {
+                                    text: owner.to_owned(),
+                                    ..n.name.clone()
+                                };
+                                if self.resolve(&mut val, "value").is_ok() && val.text != owner {
+                                    val.text
+                                } else {
+                                    ty.text
+                                }
+                            }
+                            Err(err) => {
+                                let mut val = Name {
+                                    text: owner.to_owned(),
+                                    ..n.name.clone()
+                                };
+                                if self.resolve(&mut val, "value").is_ok() {
+                                    val.text
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        };
+                        n.name.text = format!("{resolved}@{member}");
+                    }
+                } else if !n
                     .text
                     .split_once('.')
                     .is_some_and(|(_, member)| member.starts_with(char::is_lowercase))
@@ -705,7 +919,7 @@ impl Scope<'_> {
                 }
                 self.expr(&mut c.body)?;
             }
-            Struct(n, fields) | Validated(n, fields) => {
+            Struct(n, fields) | Validated(n, fields) | DefaultStruct(n, fields) => {
                 self.resolve(&mut n.name, "type")?;
                 for ty in &mut n.type_args {
                     self.ty(ty)?;

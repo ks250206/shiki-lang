@@ -500,14 +500,14 @@ pub fn infer_onnx(model: Onnx, x: Batch) -> Result[Batch, String] {
 // Named configuration structs (ADR 0067) to replace consecutive same-type parameters.
 // `beta1`, `beta2` in [0, 1); `epsilon > 0`; decoupled `weight_decay >= 0`.
 pub struct AdamOptions {
-  pub beta1: F64,
-  pub beta2: F64,
-  pub epsilon: F64,
-  pub weight_decay: F64,
+  pub beta1: F64 = 0.9,
+  pub beta2: F64 = 0.999,
+  pub epsilon: F64 = 1.0e-8,
+  pub weight_decay: F64 = 0.0,
 }
 
 pub fn default_adam_options() -> AdamOptions {
-  AdamOptions { beta1: 0.9, beta2: 0.999, epsilon: 1.0e-8, weight_decay: 0.0 }
+  AdamOptions { .. }
 }
 
 pub fn adamw_with(p: Array[F64], opts: AdamOptions) -> Result[Adam, String] {
@@ -527,14 +527,14 @@ pub fn conv2d_with(x: Batch, weights: Array[F64], bias: Array[F64], opts: Conv2d
 
 // Mini-batch SGD training options. Shuffles batches deterministically with `seed` (Park-Miller LCG).
 pub struct TrainOptions {
-  pub batch_size: Int,
-  pub epochs: Int,
+  pub batch_size: Int = 16,
+  pub epochs: Int = 10,
   pub seed: Int,
-  pub rate: F64,
+  pub rate: F64 = 0.01,
 }
 
 pub fn default_train_options(seed: Int) -> TrainOptions {
-  TrainOptions { batch_size: 16, epochs: 10, seed: seed, rate: 0.01 }
+  TrainOptions { seed: seed, .. }
 }
 
 impl Adam {

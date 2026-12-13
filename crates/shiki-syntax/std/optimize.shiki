@@ -3,13 +3,13 @@ module std.optimize
 import std.random
 
 pub struct RootOptions {
-  pub tol: F64,
-  pub max_iter: Int,
+  pub tol: F64 = 1e-12,
+  pub max_iter: Int = 200,
   invariant tol > 0.0 && max_iter >= 1 && max_iter <= 100000
 }
 
 pub fn default_root_options() -> RootOptions {
-  RootOptions.try_from(1e-12, 200).unwrap()
+  RootOptions.default()
 }
 
 pub struct RootResult {
@@ -20,13 +20,13 @@ pub struct RootResult {
 }
 
 pub struct MinimizeOptions {
-  pub tol: F64,
-  pub max_iter: Int,
+  pub tol: F64 = 1e-8,
+  pub max_iter: Int = 500,
   invariant tol > 0.0 && max_iter >= 1 && max_iter <= 50000
 }
 
 pub fn default_minimize_options() -> MinimizeOptions {
-  MinimizeOptions.try_from(1e-8, 500).unwrap()
+  MinimizeOptions.default()
 }
 
 pub struct OptResult {

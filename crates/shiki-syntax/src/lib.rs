@@ -11,8 +11,8 @@ pub use link::{STANDARD_MODULES, load, load_package, standard_module, with_stand
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{
-    EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file, parse_imports,
-    parse_recovering, parse_submission,
+    DERIVABLE, EDITION, EFFECTS, OPERATORS, RESERVED, STATIC_BOUNDS, parse, parse_expression,
+    parse_file, parse_imports, parse_recovering, parse_submission,
 };
 pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
 
@@ -206,7 +206,11 @@ pub struct TypeAlias {
 pub struct Trait {
     pub name: Name,
     pub associated: Vec<Name>,
+    /// Every method signature, including those with a default body.
     pub methods: Vec<Prototype>,
+    /// Default bodies (ADR 0104): an implementation that omits one of
+    /// these methods uses the body here, checked once with `Self: Trait`.
+    pub defaults: Vec<Function>,
 }
 
 #[derive(Debug)]
@@ -215,8 +219,14 @@ pub struct Impl {
     pub bounds: Vec<(Name, Name)>,
     pub target: Name,
     pub interface: Option<Name>,
+    /// The type arguments of a generic standard trait, as in
+    /// `impl From[Celsius] for Fahrenheit` (ADR 0104).
+    pub interface_args: Vec<Type>,
     pub associated: Vec<(Name, Type)>,
     pub methods: Vec<Function>,
+    /// Synthesized by `@derive(...)`; the interface name spans the
+    /// argument of the attribute (ADR 0104).
+    pub derived: bool,
 }
 
 pub type Effects = std::collections::BTreeSet<String>;
@@ -300,7 +310,7 @@ impl Type {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Closure {
     pub effects: EffectRow,
     /// `None` is an omitted annotation, inferred from the expected
@@ -341,9 +351,16 @@ pub struct Struct {
     pub csv_names: std::collections::BTreeMap<String, String>,
     /// JSON wire attributes keyed by the local field name (ADR 0078).
     pub json: std::collections::BTreeMap<String, JsonAttrs>,
+    /// Spans of default field value expressions keyed by the local field name (ADR 0111).
+    /// Each expression itself lives in its synthesized `S@default$f` helper function.
+    pub defaults: std::collections::BTreeMap<String, Span>,
     /// The bit layout of an `@bitfield` record (ADR 0108). The parser
     /// generates its constructor and conversions; the verifier reads it.
     pub bitfield: Option<Bitfield>,
+    /// Type-level `@serde(...)` attributes (ADR 0112).
+    pub serde: Option<SerdeTypeAttrs>,
+    /// Field-level `@serde(...)` attributes keyed by the local field name (ADR 0112).
+    pub serde_fields: std::collections::BTreeMap<String, SerdeFieldAttrs>,
 }
 
 /// An `@bitfield(Backing, lsb0 | msb0)` record (ADR 0108): every field is
@@ -425,12 +442,197 @@ pub enum JsonDefault {
     EmptyArray,
 }
 
+/// Case conventions supported by `@serde(rename_all = "...")` (ADR 0112).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerdeCase {
+    Snake,
+    Camel,
+    Pascal,
+    Kebab,
+    ScreamingSnake,
+}
+
+impl SerdeCase {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "snake_case" => Some(Self::Snake),
+            "camelCase" => Some(Self::Camel),
+            "PascalCase" => Some(Self::Pascal),
+            "kebab-case" => Some(Self::Kebab),
+            "SCREAMING_SNAKE_CASE" => Some(Self::ScreamingSnake),
+            _ => None,
+        }
+    }
+
+    pub fn apply(self, ident: &str) -> String {
+        let words = split_ident_words(ident);
+        if words.is_empty() {
+            return ident.to_owned();
+        }
+        match self {
+            Self::Snake => words.join("_"),
+            Self::Kebab => words.join("-"),
+            Self::ScreamingSnake => words
+                .iter()
+                .map(|w| w.to_uppercase())
+                .collect::<Vec<_>>()
+                .join("_"),
+            Self::Pascal => words.iter().map(|w| capitalize(w)).collect(),
+            Self::Camel => {
+                let mut out = String::new();
+                for (i, w) in words.iter().enumerate() {
+                    if i == 0 {
+                        out.push_str(w);
+                    } else {
+                        out.push_str(&capitalize(w));
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for c in first.to_uppercase() {
+        out.push(c);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn split_ident_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for segment in ident.split(['_', '-']).filter(|s| !s.is_empty()) {
+        let chars: Vec<char> = segment.chars().collect();
+        let mut current = String::new();
+        for i in 0..chars.len() {
+            let c = chars[i];
+            if i > 0 && c.is_uppercase() {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+                if (!prev.is_uppercase() || next_lower) && !current.is_empty() {
+                    words.push(current.to_lowercase());
+                    current.clear();
+                }
+            }
+            current.push(c);
+        }
+        if !current.is_empty() {
+            words.push(current.to_lowercase());
+        }
+    }
+    words
+}
+
+/// Type-level `@serde(...)` options on a `struct` or `enum` (ADR 0112).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SerdeTypeAttrs {
+    pub span: Span,
+    pub rename_all: Option<(String, Span)>,
+    pub deny_unknown_fields: Option<Span>,
+    pub allow_unknown_fields: Option<Span>,
+    pub tag: Option<(String, Span)>,
+    pub content: Option<(String, Span)>,
+    pub untagged: Option<Span>,
+    pub unit: Option<(String, Span)>,
+}
+
+/// Linker resolution state for `@serde(default = "...")` (ADR 0112).
+#[derive(Clone, Debug)]
+pub enum SerdeQuotedResolution {
+    /// Single-file program where module linking did not run.
+    Unlinked,
+    /// Linked and resolved to an accessible function in this module's scope.
+    Resolved(String),
+    /// Linked and matched a private item in an imported module (`SHK-N004` if used as a function).
+    Private(String),
+    /// Linked and did not match any visible function in this module's scope.
+    Unresolved,
+}
+
+/// A default source specified in `@serde(default)` or `@serde(default = ...)` (ADR 0112).
+#[derive(Clone, Debug)]
+pub enum SerdeDefault {
+    /// `@serde(default)`: use the field type's `Default` trait.
+    Trait(Span),
+    /// `@serde(default = literal)` (Int, F64, Bool, Char, String).
+    Literal(Literal, Span),
+    /// `@serde(default = [])`: empty array.
+    EmptyArray(Span),
+    /// `@serde(default = None)`: `Option::None`.
+    NoneValue(Span),
+    /// `@serde(default = Some(lit_or_empty))`: `Option::Some(...)`.
+    SomeValue(Box<SerdeDefault>, Span),
+    /// `@serde(default = fn_name)` or `@serde(default = mod.fn_name)`: unquoted function path.
+    Fn(Name),
+    /// `@serde(default = "text")`: literal for String/Option[String] (unless matching a 0-arg fn),
+    /// or function name for non-String types.
+    Quoted {
+        raw: String,
+        resolution: SerdeQuotedResolution,
+        span: Span,
+    },
+}
+
+impl SerdeDefault {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Trait(s)
+            | Self::Literal(_, s)
+            | Self::EmptyArray(s)
+            | Self::NoneValue(s)
+            | Self::SomeValue(_, s)
+            | Self::Quoted { span: s, .. } => *s,
+            Self::Fn(n) => n.span,
+        }
+    }
+}
+
+/// Reference to a function or module prefix in `@serde(with / serialize / deserialize)` (ADR 0112).
+#[derive(Clone, Debug)]
+pub struct SerdeRef {
+    pub name: Name,
+    pub quoted: bool,
+}
+
+/// Field-level `@serde(...)` options on a `struct` field (ADR 0112).
+#[derive(Clone, Debug, Default)]
+pub struct SerdeFieldAttrs {
+    pub span: Span,
+    pub rename: Option<(String, Span)>,
+    pub default: Option<SerdeDefault>,
+    pub skip: Option<Span>,
+    pub skip_if_none: Option<Span>,
+    pub flatten: Option<Span>,
+    pub unit: Option<(String, Span)>,
+    pub with: Option<SerdeRef>,
+    pub serialize: Option<SerdeRef>,
+    pub deserialize: Option<SerdeRef>,
+}
+
+/// Variant-level `@serde(...)` options on an `enum` variant (ADR 0112).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SerdeVariantAttrs {
+    pub span: Span,
+    pub rename: Option<(String, Span)>,
+}
+
 #[derive(Debug)]
 pub struct Enum {
     pub affine: bool,
     pub generics: Vec<TypeParam>,
     pub name: Name,
     pub variants: Vec<(Name, Vec<Type>)>,
+    /// Type-level `@serde(...)` attributes (ADR 0112).
+    pub serde: Option<SerdeTypeAttrs>,
+    /// Variant-level `@serde(...)` attributes keyed by the variant's declared name (ADR 0112).
+    pub serde_variants: std::collections::BTreeMap<String, SerdeVariantAttrs>,
 }
 
 /// The test-runner role of a test item (ADR 0087).
@@ -539,7 +741,7 @@ impl Function {
 
 /// All three forms use the same checked loop body and cleanup path.
 /// Only an unconditional `loop` can produce a value via `break expr`.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum LoopForm {
     #[default]
     Ordinary,
@@ -547,7 +749,7 @@ pub enum LoopForm {
     Loop,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct LoopSpec {
     pub form: LoopForm,
     /// `'name: while ...`: the target of `break 'name` and `continue 'name`.
@@ -556,7 +758,7 @@ pub struct LoopSpec {
     pub decreases: Option<Expr>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Expr {
     pub span: Span,
     pub kind: ExprKind,
@@ -601,7 +803,9 @@ impl Expr {
                         .iter()
                         .any(|a| visit(&a.body) || a.guard.as_ref().is_some_and(&mut visit))
             }
-            Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| visit(v)),
+            Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+                fields.iter().any(|(_, v)| visit(v))
+            }
             Update(_, fields, base) => fields.iter().any(|(_, v)| visit(v)) || visit(base),
             Call(_, a) | Array(a) => a.iter().any(visit),
             Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
@@ -620,7 +824,7 @@ impl Expr {
 }
 
 /// Named calls and constructors erase their type arguments after checking.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Callee {
     pub name: Name,
     pub type_args: Vec<Type>,
@@ -642,7 +846,7 @@ impl std::ops::Deref for Callee {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ExprKind {
     /// `break`, `break value`, `break 'label` or `break 'label value`.
     Break(Option<Name>, Option<Box<Expr>>),
@@ -659,6 +863,9 @@ pub enum ExprKind {
     Struct(Callee, Vec<(Name, Expr)>),
     /// Emitted only in the success branch of a checked constructor.
     Validated(Callee, Vec<(Name, Expr)>),
+    /// `S { f: v, .. }` or `S { .. }`: omitted fields take their declared
+    /// default values (ADR 0111).
+    DefaultStruct(Callee, Vec<(Name, Expr)>),
     /// `S { f: v, ..base }`: a copy of `base` with the listed fields replaced.
     /// The fields are evaluated in source order, then the base.
     Update(Callee, Vec<(Name, Expr)>, Box<Expr>),
@@ -679,7 +886,7 @@ pub enum ExprKind {
     Quantifier(bool, Name, Type, Box<Expr>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Statement {
     Bind(Pattern, Option<Type>, Expr),
     Let {
@@ -697,7 +904,7 @@ pub enum Statement {
 
 /// One projection of an assignment target. Writing through it replaces the
 /// projected part of a copy-on-write value, never storage shared by an alias.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Place {
     Field(Name),
     Index(Expr),
@@ -715,7 +922,7 @@ impl Place {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Arm {
     /// The implicit failure path of if let / while let can be unreachable.
     pub implicit: bool,

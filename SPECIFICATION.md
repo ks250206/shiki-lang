@@ -176,9 +176,9 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 `lemma fn` は結果の型を持たない `ghost fn` で、`ensures` に書いた性質を本体（場合分け、`assert`、他の補題の呼び出し、帰納法の仮定としての再帰呼び出し）で証明する。補題は実行時の関数の本体と補題の本体から呼べ、呼び出しは `requires` を示したうえで `ensures` を仮定する証明の 1 歩になる。どのバックエンドでも補題の呼び出しは引数を評価せずに Unit となる。`decreases` には `Int` のほか列挙型の値を書け、再帰呼び出しのたびに構成子の数（同じ型の欄を通じて数える大きさ）が減ることを `shiki prove` が示す。列挙型の尺度は実行時には比べない（[ADR 0089](specification/0089-structural-induction-and-lemmas.md)）。
 
-`@no_alloc` を付けた関数・メソッド・トレイトのメソッドは、正常に戻るどの実行経路でも新しいヒープの値（文字列・配列・Map・Set・構造体・タプル・列挙型の値・クロージャー・関数値・反復子・タスク）を作らないことを型検査器が示す。既存の値の読み出しと受け渡し、スカラーの演算、範囲と配列の `for`、割り当てない関数の呼び出しだけを許し、属性のない呼び出し先は本体から推論する（再帰は最大不動点）。型の制約やトレイトオブジェクトを通した呼び出しはトレイトのメソッドが `@no_alloc` のときだけ許し、その実装にも属性を求める。クロージャーや関数値の呼び出し、ホスト呼び出し、トレイトオブジェクトへの変換は拒否する。トラップの診断を作る割り当ては対象外で、エラーの値を作る経路は検査する。違反は最初の操作または呼び出しの位置に理由を付けて `SHK-T014` とし、`check`・`run`・`build` で同じに扱う。`no_alloc` は予約語ではない（[ADR 0106](specification/0106-no-alloc.md)）。
+`@no_alloc` を付けた関数・メソッド・トレイトのメソッドは、正常に戻るどの実行経路でも新しいヒープの値（文字列・配列・Map・Set・構造体・タプル・列挙型の値・クロージャー・関数値・反復子・タスク）を作らないことを型検査器が示す。既存の値の読み出しと受け渡し、スカラーの演算、範囲と配列の `for`、割り当てない関数の呼び出しだけを許し、属性のない呼び出し先は本体から推論する（再帰は最大不動点）。型の制約やトレイトオブジェクトを通した呼び出しはトレイトのメソッドが `@no_alloc` のときだけ許し、その実装にも属性を求める。クロージャーや関数値の呼び出し、ホスト呼び出し、トレイトオブジェクトへの変換は拒否する。トラップの診断を作る割り当ては対象外で、エラーの値を作る経路は検査する。利用者の型の標準トレイトによる演算・比較・添字（[ADR 0104](specification/0104-standard-traits-and-derive.md)）は実装を辿らずに拒否し、`S { .. }` は構造体の構築として拒否する。違反は最初の操作または呼び出しの位置に理由を付けて `SHK-T014` とし、`check`・`run`・`build` で同じに扱う。`no_alloc` は予約語ではない（[ADR 0106](specification/0106-no-alloc.md)）。
 
-`x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
+`x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。利用者の型の `+ - * / %`・単項 `-`・読み出しの添字 `v[i]`・大小比較は、標準トレイト `Add`・`Sub`・`Mul`・`Div`・`Rem`・`Neg`・`Index`・`Ord` の実装で定義する（`impl Mul[Vec2] for F64` のように右辺の型と結果の型 `Output` を選べる。[ADR 0104](specification/0104-standard-traits-and-derive.md)）。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
 `**` は同じ型の `Int` 同士または `F64` 同士に使える。単項の後で、乗除の前に右結合する。`-2 ** 2` は `(-2) ** 2`、`2 ** 3 ** 2` は `2 ** (3 ** 2)`。整数の指数は非負で、負なら `SHK-R007`、結果が範囲外なら `SHK-R001`。ゼロのゼロ乗は 1。`F64` は負の指数や小数の指数も受け取る。`^` は引き続きビット XOR。
 
@@ -186,7 +186,7 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 接尾辞のない整数リテラルは、`let b: U8 = 200`、引数、構造体のフィールド、戻り値、配列の要素、`if` と `match` の分岐の値のように期待される型が固定幅整数なら、範囲内のときその型になる。範囲外（`let b: U8 = 256`、`let x: I8 = 128`）は `SHK-T001`。`-128` のように負号を伴うリテラルは符号を含めて検査する。リテラルは `Int` の範囲で書くため、`Int.MAX` を超える値には接尾辞が要る。演算子のオペランドとマクロの戻り値は対象外で、同じ型どうしの演算を求める規則は変えない。
 
-ビットとバイトの配置は宣言で書く。`@bitfield(U16Be, msb0)` の構造体は背後の符号なし整数（`U8`〜`U64`、またはエンディアン付きの `U16Be` など）とビット順（`lsb0`／`msb0`）を指定し、`Bool` と `U8`〜`U64` のフィールドを `@bits(幅)`・`@bits(幅, at = 位置)` で並べる。幅の超過、背後の型からのはみ出し、重なりはコンパイル時の `SHK-T001`。値は `T.try_from(...)`、`T.from_bits(b)`、`x.with_f(v)`、`T.from_bytes(bytes)` が `Result[T, String]` で作り、収まらない値や 0 でない未使用ビットを黙って切り捨てずに `Err` にする。構造体リテラルは `SHK-T012`。`x.to_bits()` は背後の型の値、エンディアン付きなら `x.to_bytes()` が固定長の `Array[Int]` を返す。`@packet` の構造体は `U8`、`I8`、`Bool`、エンディアン付き整数、先に宣言したビットフィールドとパケットをバイト境界に並べ、`to_bytes`、長さと各バイトを検査する `T.from_bytes`、`T.byte_len()` を持つ。`U16Be`、`U16Le`、`U32Be`、`U32Le`、`U64Be`、`U64Le`、`I16Be`、`I16Le`、`I32Be`、`I32Le`、`I64Be`、`I64Le` は対応する固定幅整数の透過的な別名で、バイト順は配置の宣言にだけ意味を持つ（同名の型を宣言したモジュールではその型を指す）。バイト列は `std.binary` の `read_uN_be` などと同じ並び（[ADR 0108](specification/0108-bitfields-and-endian-integers.md)）。
+ビットとバイトの配置は宣言で書く。`@bitfield(U16Be, msb0)` の構造体は背後の符号なし整数（`U8`〜`U64`、またはエンディアン付きの `U16Be` など）とビット順（`lsb0`／`msb0`）を指定し、`Bool` と `U8`〜`U64` のフィールドを `@bits(幅)`・`@bits(幅, at = 位置)` で並べる。幅の超過、背後の型からのはみ出し、重なりはコンパイル時の `SHK-T001`。値は `T.try_from(...)`、`T.from_bits(b)`、`x.with_f(v)`、`T.from_bytes(bytes)` が `Result[T, String]` で作り、収まらない値や 0 でない未使用ビットを黙って切り捨てずに `Err` にする。構造体リテラルは `SHK-T012`。`x.to_bits()` は背後の型の値、エンディアン付きなら `x.to_bytes()` が固定長の `Array[Int]` を返す。`@packet` の構造体は `U8`、`I8`、`Bool`、エンディアン付き整数、先に宣言したビットフィールドとパケットをバイト境界に並べ、`to_bytes`、長さと各バイトを検査する `T.from_bytes`、`T.byte_len()` を持つ。`U16Be`、`U16Le`、`U32Be`、`U32Le`、`U64Be`、`U64Le`、`I16Be`、`I16Le`、`I32Be`、`I32Le`、`I64Be`、`I64Le` は対応する固定幅整数の透過的な別名で、バイト順は配置の宣言にだけ意味を持つ（同名の型を宣言したモジュールではその型を指す）。バイト列は `std.binary` の `read_uN_be` などと同じ並び（[ADR 0108](specification/0108-bitfields-and-endian-integers.md)）。`@bitfield`・`@packet` の構造体には `@derive` を付けられず、`@bitfield` のフィールドは既定値を持てない（`@packet` は持てる）。
 
 ### 2.4 式と制御
 
@@ -271,7 +271,7 @@ struct Point[T] {
 
 ### 3.3 コレクション
 
-v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを生成する。`insert` と `remove` は更新後の値を返す。キーは `Int`、`Bool`、`Char`、`String` に限定する。`for` は一度だけ評価した配列、集合、辞書のキー、イテレータを順に走査する。整数範囲 `a..<b` と `a..=b` は、それぞれ上端を除外、包含する `Iterator[Int]` である。詳細は [ADR 0004](specification/0004-collections-packages.md) に従う。
+v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを生成する。`insert` と `remove` は更新後の値を返す。キーは `Int`、`Bool`、`Char`、`String` と、`@derive(Eq, Hash)` で `Hash` を実装した構造体・列挙型に限定する（[ADR 0104](specification/0104-standard-traits-and-derive.md)）。`for` は一度だけ評価した配列、集合、辞書のキー、イテレータを順に走査する。整数範囲 `a..<b` と `a..=b` は、それぞれ上端を除外、包含する `Iterator[Int]` である。詳細は [ADR 0004](specification/0004-collections-packages.md) に従う。
 
 Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械で遅延走査を行う（0048）。無限ストリームの collect は利用者が有限性を管理する。
 
@@ -303,8 +303,8 @@ fn main() effects { Console } {
 }
 ~~~
 
-- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
-- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型、既定実装を段階導入する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
+- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。フィールド宣言に純粋な既定値（`tol: F64 = 1e-8`）を書け、`S { tol: 1e-6, .. }` と `S { .. }` で省略したフィールドを既定値で埋められる。全フィールドに既定値を持つ非アフィン構造体は標準トレイト `Default` を自動で実装し、`invariant` を持つ構造体の既定値の組はコンパイル時に不変条件を検証する（[ADR 0111](specification/0111-struct-default-field-values.md)）。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
+- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型（`type Item`、`Self.Item`、`T.Item`）と既定実装（本体を持つトレイトのメソッド）を持ち、`impl From[Int] for Meters` のように型引数を持つトレイトを実装できる。標準トレイト `Eq`・`Hash`・`Ord`・`Display`・`Default`・`From`/`TryFrom`・`Parse`・`Iterator`/`IntoIterator`・演算子・`Error` と、構造体・列挙型の宣言に付ける `@derive(Eq, Hash, Ord, Default, Display)` は [ADR 0104](specification/0104-standard-traits-and-derive.md) に従う。`F64` は `Ord`・`Hash` を持たず、`?` は `From` でエラーを変換しない。標準トレイトは prelude の名前を増やさず、同名の利用者のトレイトが優先する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
 - import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
 - コンパイル時評価 `comptime`（0049）は純粋・停止性制限付き。型付き・衛生的マクロは AST と型情報の公式 API を使用し、名前捕捉や arbitrary IO を既定禁止。マクロ展開元の source span を追跡する。文字列置換マクロは採用しない。
@@ -608,7 +608,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.notebook | リアクティブセル、可視化、UI widget |
 | std.ffi | 明示的な外部関数、WIT、handle |
 
-JSON/YAML/TOML の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。JSON は `@json(rename = "key", default = リテラル)` で外部名と既定値を指定し、未知のキーの読み飛ばしは `Json.decode_lenient`、宣言順の出力は `Json.encode_declared` で呼び出し側が選ぶ（[ADR 0078](specification/0078-json-codec.md)）。派生（derive）で codec を生成できる。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。UUID は RFC 9562 準拠の parse/format と v3/v4/v5/v7・nil・max。ULID と nanoid は時刻と乱数を引数で受け取る純粋な構築関数と、Clock・Random 効果を宣言する生成関数を分け、nanoid は棄却法で剰余の偏りを避ける。MD5・SHA-1 は互換性専用としてセキュリティ用途を警告する。逐次ハッシュの状態は不変値で、合計長の上限を超える前に Err を返す。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
+JSON/YAML/TOML/CSV の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。形式非依存の `@serde(...)` 属性により、JSON・TOML・YAML・CSV の全 4 形式で `rename`・`rename_all`・`default`（`Default` トレイトおよび既定関数）・`skip`・`skip_if_none`・`flatten`・`with`/`serialize`/`deserialize`・`allow_unknown_fields`/`deny_unknown_fields`・列挙型のタグ表現（外部・内部・隣接・タグなし・単位文字列）・物理量 `Quantity`（単位付き形式および `@serde(unit = "...")`）を統一的に指定できる（[ADR 0112](specification/0112-unified-serde-attributes.md)）。従来の JSON 専用の `@json(rename = "key", default = リテラル)`、`Json.decode_lenient`、`Json.encode_declared`（[ADR 0078](specification/0078-json-codec.md)）および CSV 専用の `@csv("...")`（[ADR 0079](specification/0079-csv-stream.md)）は形式固有の上書きとして互換性を保つ。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。UUID は RFC 9562 準拠の parse/format と v3/v4/v5/v7・nil・max。ULID と nanoid は時刻と乱数を引数で受け取る純粋な構築関数と、Clock・Random 効果を宣言する生成関数を分け、nanoid は棄却法で剰余の偏りを避ける。MD5・SHA-1 は互換性専用としてセキュリティ用途を警告する。逐次ハッシュの状態は不変値で、合計長の上限を超える前に Err を返す。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
 
 ### 9.2 AI ネイティブ実行
 

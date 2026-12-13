@@ -394,6 +394,460 @@ impl std::fmt::Display for Dimension {
     }
 }
 
+impl Dimension {
+    /// Canonical SI symbol that always round-trips through [`parse_unit_str`]
+    /// with scale 1.0 and offset 0.0.
+    pub fn canonical_symbol(self) -> String {
+        if let Some((name, _)) = UNITS.iter().find(|(_, d)| d == &self.exponents) {
+            let sym = match *name {
+                "One" => "1",
+                "Kilogram" => "kg",
+                "Meter" => "m",
+                "Second" => "s",
+                "Ampere" => "A",
+                "Kelvin" => {
+                    if self.absolute {
+                        "K"
+                    } else {
+                        "ΔK"
+                    }
+                }
+                "Mole" => "mol",
+                "Candela" => "cd",
+                "Hertz" | "Hz" => "Hz",
+                "Newton" => "N",
+                "Joule" => "J",
+                "Watt" => "W",
+                "Volt" => "V",
+                "Ohm" => "Ω",
+                "Farad" => "F",
+                "Siemens" => "S",
+                "SiemensPerMeter" => "S/m",
+                "Henry" => "H",
+                "Coulomb" => "C",
+                "Pascal" => "Pa",
+                "SquareMeter" => "m²",
+                "CubicMeter" => "m³",
+                "MeterPerSecond" => "m/s",
+                _ => unreachable!(),
+            };
+            return sym.to_owned();
+        }
+        let bases = ["kg", "m", "s", "A", "K", "mol", "cd"];
+        let mut num = Vec::new();
+        let mut den = Vec::new();
+        for (sym, e) in bases.iter().zip(self.exponents) {
+            if e > 0 {
+                if e == 1 {
+                    num.push((*sym).to_owned());
+                } else {
+                    num.push(format!("{sym}^{e}"));
+                }
+            } else if e < 0 {
+                let p = -(e as i32);
+                if p == 1 {
+                    den.push((*sym).to_owned());
+                } else {
+                    den.push(format!("{sym}^{p}"));
+                }
+            }
+        }
+        match (num.is_empty(), den.is_empty()) {
+            (true, true) => "1".into(),
+            (false, true) => num.join("*"),
+            (true, false) => {
+                if den.len() == 1 {
+                    format!("1/{}", den[0])
+                } else {
+                    format!("1/({})", den.join("*"))
+                }
+            }
+            (false, false) => {
+                let n = num.join("*");
+                if den.len() == 1 {
+                    format!("{n}/{}", den[0])
+                } else {
+                    format!("{n}/({})", den.join("*"))
+                }
+            }
+        }
+    }
+}
+
+/// A parsed physical unit with its SI dimension and affine map `si = value * scale + offset`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedUnit {
+    pub dim: Dimension,
+    pub scale: f64,
+    pub offset: f64,
+    pub symbol: String,
+}
+
+fn si_symbol_prefix(s: &str) -> Option<(f64, &str)> {
+    if let Some(rest) = s.strip_prefix("da") {
+        return Some((1e1, rest));
+    }
+    let ch = s.chars().next()?;
+    let rest = &s[ch.len_utf8()..];
+    if rest.is_empty() {
+        return None;
+    }
+    let factor = match ch {
+        'q' => 1e-30,
+        'r' => 1e-27,
+        'y' => 1e-24,
+        'z' => 1e-21,
+        'a' => 1e-18,
+        'f' => 1e-15,
+        'p' => 1e-12,
+        'n' => 1e-9,
+        'u' | 'µ' | 'μ' => 1e-6,
+        'm' => 1e-3,
+        'c' => 1e-2,
+        'd' => 1e-1,
+        'h' => 1e2,
+        'k' => 1e3,
+        'M' => 1e6,
+        'G' => 1e9,
+        'T' => 1e12,
+        'P' => 1e15,
+        'E' => 1e18,
+        'Z' => 1e21,
+        'Y' => 1e24,
+        'R' => 1e27,
+        'Q' => 1e30,
+        _ => return None,
+    };
+    Some((factor, rest))
+}
+
+fn lookup_exact_unit(atom: &str) -> Option<ParsedUnit> {
+    let make = |base: &str, scale: f64, offset: f64, sym: &str| -> Option<ParsedUnit> {
+        Some(ParsedUnit {
+            dim: Dimension::named(base)?,
+            scale,
+            offset,
+            symbol: sym.to_owned(),
+        })
+    };
+    match atom {
+        "1" | "One" => make("One", 1.0, 0.0, "1"),
+        "kg" | "Kilogram" => make("Kilogram", 1.0, 0.0, "kg"),
+        "g" | "Gram" => make("Kilogram", 1e-3, 0.0, "g"),
+        "m" | "Meter" => make("Meter", 1.0, 0.0, "m"),
+        "s" | "Second" => make("Second", 1.0, 0.0, "s"),
+        "min" | "Minute" => make("Second", 60.0, 0.0, "min"),
+        "h" | "Hour" => make("Second", 3600.0, 0.0, "h"),
+        "d" | "Day" => make("Second", 86400.0, 0.0, "d"),
+        "A" | "Ampere" => make("Ampere", 1.0, 0.0, "A"),
+        "K" | "Kelvin" => make("Kelvin", 1.0, 0.0, "K"),
+        "°C" | "degC" | "Celsius" => make("Kelvin", 1.0, 273.15, "°C"),
+        "°F" | "degF" | "Fahrenheit" => {
+            make("Kelvin", 5.0 / 9.0, 273.15 - 32.0 * (5.0 / 9.0), "°F")
+        }
+        "ΔK" | "dK" | "DeltaKelvin" => make("DeltaKelvin", 1.0, 0.0, "ΔK"),
+        "Δ°C" | "DeltaCelsius" => make("DeltaKelvin", 1.0, 0.0, "Δ°C"),
+        "Δ°F" | "DeltaFahrenheit" => make("DeltaKelvin", 5.0 / 9.0, 0.0, "Δ°F"),
+        "mol" | "Mole" => make("Mole", 1.0, 0.0, "mol"),
+        "cd" | "Candela" => make("Candela", 1.0, 0.0, "cd"),
+        "Hz" | "Hertz" => make("Hertz", 1.0, 0.0, "Hz"),
+        "N" | "Newton" => make("Newton", 1.0, 0.0, "N"),
+        "J" | "Joule" => make("Joule", 1.0, 0.0, "J"),
+        "W" | "Watt" => make("Watt", 1.0, 0.0, "W"),
+        "V" | "Volt" => make("Volt", 1.0, 0.0, "V"),
+        "Ω" | "Ohm" | "ohm" => make("Ohm", 1.0, 0.0, "Ω"),
+        "F" | "Farad" => make("Farad", 1.0, 0.0, "F"),
+        "S" | "Siemens" => make("Siemens", 1.0, 0.0, "S"),
+        "SiemensPerMeter" => make("SiemensPerMeter", 1.0, 0.0, "S/m"),
+        "H" | "Henry" => make("Henry", 1.0, 0.0, "H"),
+        "C" | "Coulomb" => make("Coulomb", 1.0, 0.0, "C"),
+        "Pa" | "Pascal" => make("Pascal", 1.0, 0.0, "Pa"),
+        "SquareMeter" => make("SquareMeter", 1.0, 0.0, "m²"),
+        "CubicMeter" => make("CubicMeter", 1.0, 0.0, "m³"),
+        "MeterPerSecond" => make("MeterPerSecond", 1.0, 0.0, "m/s"),
+        "L" | "l" | "Liter" | "Litre" => make("CubicMeter", 1e-3, 0.0, "L"),
+        "eV" | "ElectronVolt" => make("Joule", 1.602_176_634e-19, 0.0, "eV"),
+        "Å" | "Angstrom" => make("Meter", 1e-10, 0.0, "Å"),
+        "atm" | "Atmosphere" => make("Pascal", 101325.0, 0.0, "atm"),
+        "bar" | "Bar" => make("Pascal", 1e5, 0.0, "bar"),
+        "Wh" => make("Joule", 3600.0, 0.0, "Wh"),
+        "Ah" => make("Coulomb", 3600.0, 0.0, "Ah"),
+        _ => None,
+    }
+}
+
+fn lookup_prefixed_base(base: &str) -> Option<(Dimension, f64)> {
+    let (dim_name, scale) = match base {
+        "g" => ("Kilogram", 1e-3),
+        "m" => ("Meter", 1.0),
+        "s" => ("Second", 1.0),
+        "A" => ("Ampere", 1.0),
+        "K" => ("Kelvin", 1.0),
+        "mol" => ("Mole", 1.0),
+        "cd" => ("Candela", 1.0),
+        "Hz" => ("Hertz", 1.0),
+        "N" => ("Newton", 1.0),
+        "J" => ("Joule", 1.0),
+        "W" => ("Watt", 1.0),
+        "V" => ("Volt", 1.0),
+        "Ω" | "Ohm" | "ohm" => ("Ohm", 1.0),
+        "F" => ("Farad", 1.0),
+        "S" => ("Siemens", 1.0),
+        "H" => ("Henry", 1.0),
+        "C" => ("Coulomb", 1.0),
+        "Pa" => ("Pascal", 1.0),
+        "L" | "l" => ("CubicMeter", 1e-3),
+        "eV" => ("Joule", 1.602_176_634e-19),
+        "bar" => ("Pascal", 1e5),
+        "Wh" => ("Joule", 3600.0),
+        "Ah" => ("Coulomb", 3600.0),
+        _ => return None,
+    };
+    Some((Dimension::named(dim_name)?, scale))
+}
+
+struct UnitStrParser<'a> {
+    rest: &'a str,
+    depth: usize,
+}
+
+impl<'a> UnitStrParser<'a> {
+    fn skip_ws(&mut self) {
+        self.rest = self.rest.trim_start();
+    }
+
+    fn eat(&mut self, ch: char) -> bool {
+        if let Some(r) = self.rest.strip_prefix(ch) {
+            self.rest = r;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn check_linear(u: &ParsedUnit) -> Result<(), String> {
+        if u.offset != 0.0 {
+            return Err("use Kelvin or a temperature difference in a compound unit".into());
+        }
+        Ok(())
+    }
+
+    fn check_scale(scale: f64) -> Result<(), String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err("unit scale outside F64 range".into());
+        }
+        Ok(())
+    }
+
+    fn parse_superscript_exp(&mut self) -> Option<i16> {
+        let mut s = self.rest;
+        let neg = if let Some(r) = s.strip_prefix('⁻') {
+            s = r;
+            true
+        } else {
+            false
+        };
+        let mut digits = String::new();
+        while let Some(c) = s.chars().next() {
+            let d = match c {
+                '⁰' => '0',
+                '¹' => '1',
+                '²' => '2',
+                '³' => '3',
+                '⁴' => '4',
+                '⁵' => '5',
+                '⁶' => '6',
+                '⁷' => '7',
+                '⁸' => '8',
+                '⁹' => '9',
+                _ => break,
+            };
+            digits.push(d);
+            s = &s[c.len_utf8()..];
+        }
+        if digits.is_empty() {
+            return None;
+        }
+        let n = digits.parse::<i32>().ok()?;
+        let signed = if neg { n.checked_neg()? } else { n };
+        let exp = i16::try_from(signed).ok()?;
+        self.rest = s;
+        Some(exp)
+    }
+
+    fn parse_atom(&mut self) -> Result<ParsedUnit, String> {
+        self.skip_ws();
+        let bytes = self.rest;
+        let mut end = 0;
+        for (i, c) in bytes.char_indices() {
+            if c.is_whitespace()
+                || matches!(
+                    c,
+                    '*' | '·'
+                        | '/'
+                        | '^'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '⁻'
+                        | '⁰'
+                        | '¹'
+                        | '²'
+                        | '³'
+                        | '⁴'
+                        | '⁵'
+                        | '⁶'
+                        | '⁷'
+                        | '⁸'
+                        | '⁹'
+                )
+            {
+                break;
+            }
+            end = i + c.len_utf8();
+        }
+        if end == 0 {
+            return Err("expected unit name or symbol".into());
+        }
+        let token = &self.rest[..end];
+        self.rest = &self.rest[end..];
+        // Shiki prefix syntax: e.g. Kilo[Meter], Milli[Second]
+        if self.eat('[') {
+            let (factor, _) = si_prefix(&token.to_ascii_lowercase())
+                .ok_or_else(|| format!("unknown SI prefix '{token}'"))?;
+            self.depth += 1;
+            if self.depth > 16 {
+                return Err("unit expression nests too deeply".into());
+            }
+            let mut inner = self.parse_expr()?;
+            self.depth -= 1;
+            self.skip_ws();
+            if !self.eat(']') {
+                return Err("expected ']' in unit expression".into());
+            }
+            Self::check_linear(&inner)?;
+            inner.scale *= factor;
+            Self::check_scale(inner.scale)?;
+            inner.symbol = format!("{token}[{}]", inner.symbol);
+            return Ok(inner);
+        }
+        if let Some(u) = lookup_exact_unit(token) {
+            return Ok(u);
+        }
+        if let Some((factor, base)) = si_symbol_prefix(token)
+            && let Some((dim, base_scale)) = lookup_prefixed_base(base)
+        {
+            let scale = factor * base_scale;
+            Self::check_scale(scale)?;
+            return Ok(ParsedUnit {
+                dim,
+                scale,
+                offset: 0.0,
+                symbol: token.to_owned(),
+            });
+        }
+        Err(format!("unknown SI unit '{token}'"))
+    }
+
+    fn parse_factor(&mut self) -> Result<ParsedUnit, String> {
+        self.skip_ws();
+        let mut u = if self.eat('(') {
+            self.depth += 1;
+            if self.depth > 16 {
+                return Err("unit expression nests too deeply".into());
+            }
+            let inner = self.parse_expr()?;
+            self.depth -= 1;
+            self.skip_ws();
+            if !self.eat(')') {
+                return Err("expected ')' in unit expression".into());
+            }
+            inner
+        } else {
+            self.parse_atom()?
+        };
+        let exp = if self.eat('^') {
+            let sign = if self.eat('-') { -1 } else { 1 };
+            let start = self.rest;
+            let mut len = 0;
+            while len < start.len() && start.as_bytes()[len].is_ascii_digit() {
+                len += 1;
+            }
+            if len == 0 {
+                return Err("expected integer exponent in unit".into());
+            }
+            let n = start[..len]
+                .parse::<i32>()
+                .ok()
+                .and_then(|v| v.checked_mul(sign))
+                .and_then(|v| i16::try_from(v).ok())
+                .ok_or_else(|| "expected a signed 16-bit exponent".to_string())?;
+            self.rest = &start[len..];
+            Some(n)
+        } else {
+            self.parse_superscript_exp()
+        };
+        if let Some(n) = exp {
+            Self::check_linear(&u)?;
+            u.dim = u
+                .dim
+                .pow(n)
+                .ok_or_else(|| "dimension exponent overflow".to_string())?;
+            u.scale = u.scale.powi(i32::from(n));
+            Self::check_scale(u.scale)?;
+        }
+        Ok(u)
+    }
+
+    fn parse_expr(&mut self) -> Result<ParsedUnit, String> {
+        let mut lhs = self.parse_factor()?;
+        loop {
+            self.skip_ws();
+            let op = if self.eat('*') || self.eat('·') {
+                "*"
+            } else if self.eat('/') {
+                "/"
+            } else {
+                break;
+            };
+            let rhs = self.parse_factor()?;
+            Self::check_linear(&lhs)?;
+            Self::check_linear(&rhs)?;
+            lhs.dim = lhs
+                .dim
+                .combine(op, rhs.dim)
+                .ok_or_else(|| "dimension exponent overflow".to_string())?;
+            if op == "*" {
+                lhs.scale *= rhs.scale;
+            } else {
+                lhs.scale /= rhs.scale;
+            }
+            Self::check_scale(lhs.scale)?;
+        }
+        Ok(lhs)
+    }
+}
+
+/// Parse an SI unit string (such as `"km"`, `"ms"`, `"m/s^2"`, `"°C"`, `"Kilo[Meter]"`).
+pub fn parse_unit_str(input: &str) -> Result<ParsedUnit, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("unit string must be nonempty".into());
+    }
+    let mut parser = UnitStrParser {
+        rest: trimmed,
+        depth: 0,
+    };
+    let mut unit = parser.parse_expr()?;
+    parser.skip_ws();
+    if !parser.rest.is_empty() {
+        return Err(format!("unexpected trailing unit text {:?}", parser.rest));
+    }
+    unit.symbol = trimmed.to_owned();
+    Ok(unit)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dtype {
     F16,

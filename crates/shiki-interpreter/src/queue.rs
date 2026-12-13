@@ -2,6 +2,11 @@
 //! elements as the right or one more. Odd indices live on the left, even
 //! nonzero indices on the right. A push or pop copies O(log n) nodes and
 //! shares the rest, even when the previous queue is still live.
+//!
+//! A heap keeps its items in a persistent treap ordered by priority, then
+//! by insertion. Only an insertion compares priorities, through the hooks
+//! of the standard `Ord` trait for nominal values (ADR 0104), so popping,
+//! iterating and printing a heap never run guest code.
 use crate::operations::{Operations, optional, order};
 use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Fallible, Literal, Span, TUPLE};
@@ -22,18 +27,8 @@ struct Item {
 }
 
 impl Item {
-    // Key functions run once on insertion. Equal priorities are FIFO.
-    fn before(&self, other: &Self, mode: Mode) -> bool {
-        let cmp = order(
-            self.key.as_ref().unwrap_or(&self.value),
-            other.key.as_ref().unwrap_or(&other.value),
-        );
-        let priority = if mode == Mode::Max {
-            cmp.reverse()
-        } else {
-            cmp
-        };
-        priority.then(self.serial.cmp(&other.serial)).is_lt()
+    fn priority(&self) -> &V {
+        self.key.as_ref().unwrap_or(&self.value)
     }
 }
 
@@ -60,20 +55,17 @@ fn branch(item: Arc<Item>, left: Tree, right: Tree) -> Arc<Node> {
     })
 }
 
-fn append_mut(tree: &mut Tree, i: usize, mut item: Arc<Item>, mode: Mode) {
+fn append_mut(tree: &mut Tree, i: usize, item: Arc<Item>) {
     let Some(root_arc) = tree else {
         debug_assert_eq!(i, 0);
         *tree = Some(branch(item, None, None));
         return;
     };
     let root = Arc::make_mut(root_arc);
-    if mode != Mode::Deque && item.before(&root.item, mode) {
-        std::mem::swap(&mut item, &mut root.item);
-    }
     if i % 2 == 1 {
-        append_mut(&mut root.left, i / 2, item, mode);
+        append_mut(&mut root.left, i / 2, item);
     } else {
-        append_mut(&mut root.right, (i - 1) / 2, item, mode);
+        append_mut(&mut root.right, (i - 1) / 2, item);
     }
     root.depth = root
         .item
@@ -139,37 +131,129 @@ fn remove_first_mut(tree: &mut Tree) {
         .max(depth(&root.right));
 }
 
-fn sift_mut(tree: &mut Tree, item: Arc<Item>, mode: Mode) {
-    let root = Arc::make_mut(tree.as_mut().unwrap());
-    let go_left = if let Some(a) = &root.left {
-        a.item.before(&item, mode)
-            && root
-                .right
-                .as_ref()
-                .is_none_or(|b| a.item.before(&b.item, mode))
-    } else {
-        false
+type Link = Option<Arc<Heap>>;
+struct Heap {
+    item: Arc<Item>,
+    weight: u64,
+    left: Link,
+    right: Link,
+    depth: usize,
+}
+
+fn link_depth(link: &Link) -> usize {
+    link.as_ref().map_or(0, |n| n.depth)
+}
+
+fn heap_node(item: Arc<Item>, weight: u64, left: Link, right: Link) -> Arc<Heap> {
+    let depth = item.depth.max(link_depth(&left)).max(link_depth(&right));
+    Arc::new(Heap {
+        item,
+        weight,
+        left,
+        right,
+        depth,
+    })
+}
+
+/// A deterministic treap weight (SplitMix64 of the insertion serial).
+fn weight(serial: u64) -> u64 {
+    let mut z = serial.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+type Before<'f, E> = dyn FnMut(&Item, &Item) -> Result<bool, E> + 'f;
+
+fn insert<E>(
+    link: &Link,
+    item: Arc<Item>,
+    w: u64,
+    before: &mut Before<'_, E>,
+) -> Result<Arc<Heap>, E> {
+    let Some(n) = link else {
+        return Ok(heap_node(item, w, None, None));
     };
-    if go_left {
-        let a_item = root.left.as_ref().unwrap().item.clone();
-        root.item = a_item;
-        sift_mut(&mut root.left, item, mode);
-    } else if root
-        .right
-        .as_ref()
-        .is_some_and(|b| b.item.before(&item, mode))
-    {
-        let b_item = root.right.as_ref().unwrap().item.clone();
-        root.item = b_item;
-        sift_mut(&mut root.right, item, mode);
-    } else {
-        root.item = item;
+    if w > n.weight {
+        let (left, right) = split(link, &item, before)?;
+        return Ok(heap_node(item, w, left, right));
     }
-    root.depth = root
-        .item
-        .depth
-        .max(depth(&root.left))
-        .max(depth(&root.right));
+    Ok(if before(&item, &n.item)? {
+        let left = insert(&n.left, item, w, before)?;
+        heap_node(n.item.clone(), n.weight, Some(left), n.right.clone())
+    } else {
+        let right = insert(&n.right, item, w, before)?;
+        heap_node(n.item.clone(), n.weight, n.left.clone(), Some(right))
+    })
+}
+
+/// The items before `item` and the items after it.
+fn split<E>(link: &Link, item: &Item, before: &mut Before<'_, E>) -> Result<(Link, Link), E> {
+    let Some(n) = link else {
+        return Ok((None, None));
+    };
+    Ok(if before(item, &n.item)? {
+        let (left, right) = split(&n.left, item, before)?;
+        (
+            left,
+            Some(heap_node(n.item.clone(), n.weight, right, n.right.clone())),
+        )
+    } else {
+        let (left, right) = split(&n.right, item, before)?;
+        (
+            Some(heap_node(n.item.clone(), n.weight, n.left.clone(), left)),
+            right,
+        )
+    })
+}
+
+/// Remove the first (or last) item in priority order.
+fn take_end(n: &Arc<Heap>, last: bool) -> (Arc<Item>, Link) {
+    let (near, far) = if last {
+        (&n.right, &n.left)
+    } else {
+        (&n.left, &n.right)
+    };
+    match near {
+        None => (n.item.clone(), far.clone()),
+        Some(child) => {
+            let (item, rest) = take_end(child, last);
+            let (left, right) = if last {
+                (n.left.clone(), rest)
+            } else {
+                (rest, n.right.clone())
+            };
+            (item, Some(heap_node(n.item.clone(), n.weight, left, right)))
+        }
+    }
+}
+
+/// The items of a heap in priority order, without comparisons.
+struct InOrder {
+    stack: Vec<Arc<Heap>>,
+}
+
+impl InOrder {
+    fn new(root: &Link) -> Self {
+        let mut walk = Self { stack: vec![] };
+        walk.descend(root.clone());
+        walk
+    }
+    fn descend(&mut self, mut link: Link) {
+        while let Some(n) = link {
+            link = n.left.clone();
+            self.stack.push(n);
+        }
+    }
+}
+
+impl Iterator for InOrder {
+    type Item = V;
+    fn next(&mut self) -> Option<V> {
+        let n = self.stack.pop()?;
+        self.descend(n.right.clone());
+        Some(n.item.value.clone())
+    }
 }
 
 #[derive(Clone)]
@@ -178,6 +262,7 @@ pub struct Queue {
     selector: Option<V>,
     selector_depth: usize,
     tree: Tree,
+    heap: Link,
     len: usize,
     serial: u64,
 }
@@ -196,13 +281,16 @@ impl Queue {
             selector: args.first().cloned(),
             selector_depth: V::depth(args.iter(), span)?,
             tree: None,
+            heap: None,
             len: 0,
             serial: 0,
         })
     }
 
     pub(crate) fn depth(&self) -> usize {
-        self.selector_depth.max(depth(&self.tree))
+        self.selector_depth
+            .max(depth(&self.tree))
+            .max(link_depth(&self.heap))
     }
 
     pub(crate) fn value(self) -> V {
@@ -218,13 +306,15 @@ impl Queue {
         self.len
     }
 
-    // Each traversal removes only the requested items from a private copy.
+    // A traversal walks the shared treap; it copies nothing.
     pub(crate) fn priority_order(&self) -> impl Iterator<Item = V> + use<> {
-        let mut heap = self.clone();
-        std::iter::from_fn(move || heap.pop_mut(false))
+        InOrder::new(&self.heap)
     }
 
     fn get(&self, mut i: usize) -> Option<V> {
+        if self.is_heap() {
+            return self.priority_order().nth(i);
+        }
         let mut tree = &self.tree;
         while let Some(node) = tree {
             if i == 0 {
@@ -259,10 +349,23 @@ impl Queue {
             serial,
             depth,
         });
-        if front {
+        if self.is_heap() {
+            let mode = self.mode;
+            let mut before = |a: &Item, b: &Item| -> Result<bool, M::Error> {
+                let (x, y) = (a.priority(), b.priority());
+                let o = if crate::hooks::hooked(x) {
+                    crate::hooks::compare(vm, x, y, span)?
+                } else {
+                    order(x, y)
+                };
+                let o = if mode == Mode::Max { o.reverse() } else { o };
+                Ok(o.then(a.serial.cmp(&b.serial)).is_lt())
+            };
+            self.heap = Some(insert(&self.heap, item, weight(serial), &mut before)?);
+        } else if front {
             prepend_mut(&mut self.tree, item);
         } else {
-            append_mut(&mut self.tree, self.len, item, self.mode);
+            append_mut(&mut self.tree, self.len, item);
         }
         self.len += 1;
         self.serial = serial;
@@ -282,20 +385,16 @@ impl Queue {
     }
 
     fn pop_mut(&mut self, back: bool) -> Option<V> {
-        self.tree.as_ref()?;
-        let len = self.len - 1;
-        let item = if back {
+        let len = self.len.checked_sub(1)?;
+        let item = if self.is_heap() {
+            let (item, rest) = take_end(self.heap.as_ref()?, back);
+            self.heap = rest;
+            item
+        } else if back {
             remove_last_mut(&mut self.tree, len)
-        } else if self.mode == Mode::Deque {
-            let head = self.tree.as_ref().unwrap().item.clone();
-            remove_first_mut(&mut self.tree);
-            head
         } else {
-            let head = self.tree.as_ref().unwrap().item.clone();
-            let tail = remove_last_mut(&mut self.tree, len);
-            if self.tree.is_some() {
-                sift_mut(&mut self.tree, tail, self.mode);
-            }
+            let head = self.tree.as_ref()?.item.clone();
+            remove_first_mut(&mut self.tree);
             head
         };
         self.len = len;

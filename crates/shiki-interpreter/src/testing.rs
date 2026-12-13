@@ -404,7 +404,7 @@ fn walk<'e>(e: &'e Expr, ghost: &dyn Fn(&Expr) -> bool, visit: &mut dyn FnMut(&'
                 go(&a.body);
             }
         }
-        Struct(_, fields) | Validated(_, fields) => {
+        Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
             for (_, v) in fields {
                 go(v);
             }
@@ -450,9 +450,14 @@ pub(crate) fn probes(
 ) -> Vec<(Span, usize)> {
     let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
-    let methods = program.impls.iter().flat_map(|i| &i.methods);
+    let methods = program
+        .impls
+        .iter()
+        .filter(|i| !i.derived)
+        .flat_map(|i| &i.methods);
     for f in program.functions.iter().chain(methods) {
-        if f.ghost || f.extern_c || f.name.span.is_synthetic() {
+        if f.ghost || f.extern_c || f.name.span.is_synthetic() || f.name.text.contains("@default$")
+        {
             continue;
         }
         // The body block marks the declaration line (the function name, even

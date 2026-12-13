@@ -893,13 +893,13 @@ pub fn fold_with(n: Int, opts: FoldOptions) -> Result[Split, String] {
 
 // Gradient-descent training options: `rate > 0`, `steps >= 1`, `tolerance >= 0`.
 pub struct TrainOptions {
-  pub rate: F64,
-  pub steps: Int,
-  pub tolerance: F64,
+  pub rate: F64 = 0.1,
+  pub steps: Int = 200,
+  pub tolerance: F64 = 0.0,
 }
 
 pub fn default_train_options() -> TrainOptions {
-  TrainOptions { rate: 0.1, steps: 200, tolerance: 0.0 }
+  TrainOptions { .. }
 }
 
 pub fn fit_linear_with(rows: Array[Array[F64]], y: Array[F64], opts: TrainOptions) -> Result[Regressor, String] {

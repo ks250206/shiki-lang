@@ -389,3 +389,67 @@ fn host_directories_must_be_absolute_paths() {
         "Ok(Some(/srv/home))\nErr(temporary directory is not an absolute path)\ntrue\n"
     );
 }
+
+#[test]
+fn prove_and_fmt_handle_serde_annotated_structs_and_enums() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("serde_prove.shiki");
+    let src = r#"@derive(Eq, Default)
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct Packet {
+  @serde(rename = "pkt-id") id: Int,
+  @serde(default = 1) retries: Int,
+  @serde(skip) local_tag: Int,
+  @serde(skip_if_none) note: Option[String],
+}
+
+@serde(rename_all = "snake_case", unit = "string")
+enum Mode {
+  Fast,
+  @serde(rename = "safe_mode")
+  Safe,
+}
+
+fn check_packet(p: Packet) -> Int
+  requires p.id >= 0
+  ensures result >= 0
+{
+  p.id
+}
+
+fn mode_code(m: Mode) -> Int
+  ensures result >= 0
+{
+  match m {
+    Fast => 1,
+    Safe => 2,
+  }
+}
+
+fn main() {}
+"#;
+    fs::write(&main, src).unwrap();
+    // `shiki fmt --check` should succeed (or `shiki fmt` should be idempotent).
+    let fmt1 = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["fmt", main.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fmt1.status.success(), "{fmt1:?}");
+    let fmt2 = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["fmt", "--check", main.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fmt2.status.success(), "{fmt2:?}");
+    // `shiki prove` must not panic on `@serde(...)` structs and enums (whether Z3 is installed or not).
+    let prove = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["prove", main.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&prove.stdout);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&stdout).is_ok(),
+        "prove produced non-JSON or panicked: status={:?} stdout={stdout} stderr={}",
+        prove.status,
+        String::from_utf8_lossy(&prove.stderr)
+    );
+}

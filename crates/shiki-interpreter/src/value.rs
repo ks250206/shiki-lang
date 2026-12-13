@@ -251,7 +251,8 @@ impl<'a> Step<'a> {
     }
 }
 
-// Only types with total equality are accepted by Ty::check_key.
+// Only types with total equality are accepted by Ty::check_key. A value
+// of a nominal type implementing Hash (ADR 0104) is a structural key.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Int(i64),
@@ -259,6 +260,7 @@ pub enum Key {
     Bool(bool),
     Char(char),
     String(String),
+    Data(Box<crate::hooks::Data>),
 }
 
 impl Key {
@@ -269,7 +271,7 @@ impl Key {
             Value::Lit(Literal::Bool(b)) => Self::Bool(*b),
             Value::Lit(Literal::Char(c)) => Self::Char(*c),
             Value::Lit(Literal::String(s)) => Self::String(s.clone()),
-            _ => unreachable!("checked key"),
+            _ => Self::Data(Box::new(crate::hooks::Data(value.clone()))),
         }
     }
     pub fn into_key(value: Value) -> Self {
@@ -279,7 +281,7 @@ impl Key {
             Value::Lit(Literal::Bool(b)) => Self::Bool(b),
             Value::Lit(Literal::Char(c)) => Self::Char(c),
             Value::Lit(Literal::String(s)) => Self::String(s),
-            _ => unreachable!("checked key"),
+            value => Self::Data(Box::new(crate::hooks::Data(value))),
         }
     }
     pub(crate) fn value(&self) -> Value {
@@ -289,6 +291,7 @@ impl Key {
             Self::Bool(b) => Literal::Bool(*b),
             Self::Char(c) => Literal::Char(*c),
             Self::String(s) => Literal::String(s.clone()),
+            Self::Data(d) => return d.0.clone(),
         })
     }
 }
@@ -324,6 +327,9 @@ pub enum Source {
     EnumMapEntries(Arc<EnumMap>),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
+    // A value implementing the standard Iterator trait (ADR 0104). Each
+    // traversal starts from this state and calls its `next` hook.
+    Unfold(Value),
 }
 
 impl Source {

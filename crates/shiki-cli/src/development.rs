@@ -190,15 +190,18 @@ fn explain(code: &str) -> Option<&'static str> {
 fn source_functions(p: &Program) -> impl Iterator<Item = (Option<Span>, &shiki_syntax::Function)> {
     p.functions
         .iter()
+        .filter(|f| !f.name.text.contains("@default$"))
         .map(|f| (None, f))
         .chain(
             p.impls
                 .iter()
+                .filter(|i| !i.derived)
                 .flat_map(|i| i.methods.iter().map(|f| (Some(i.target.span), f))),
         )
         .filter(|(_, f)| {
             f.name.span.file == 0
                 && !f.name.span.is_synthetic()
+                && f.name.span.start < f.name.span.end
                 && f.body.span.start >= f.name.span.end
         })
 }

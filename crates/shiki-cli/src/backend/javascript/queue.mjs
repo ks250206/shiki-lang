@@ -11,15 +11,15 @@ function queueNode(item, left, right) {
 function queueChange(v, root, size, serial, span) {
   return aggregate({...v, root, size, serial}, [v.selector, root], span);
 }
-function priority(v, x, y) {
-  return v.direction * compare(x.key, y.key) || compare(x.serial, y.serial);
+function priority(v, x, y, ctx, span) {
+  return v.direction * compare(x.key, y.key, ctx, span) || compare(x.serial, y.serial, ctx, span);
 }
 function queuePush(ctx, v, value, front, span) {
   function insert(n, i, item) {
     if (!n) return queueNode(item, null, null);
     if (front) return queueNode(item, insert(n.right, 0, n.item), n.left);
     let head = n.item;
-    if (v.queue === "BinaryHeap" && priority(v, item, head) < 0) [head, item] = [item, head];
+    if (v.queue === "BinaryHeap" && priority(v, item, head, ctx, span) < 0) [head, item] = [item, head];
     return i % 2 ? queueNode(head, insert(n.left, (i - 1) / 2, item), n.right)
       : queueNode(head, n.left, insert(n.right, (i - 2) / 2, item));
   }
@@ -28,7 +28,7 @@ function queuePush(ctx, v, value, front, span) {
   const root = insert(v.root, v.size, {value, key, serial});
   return queueChange(v, root, v.size + 1, serial, span);
 }
-function queuePop(v, back, span) {
+function queuePop(v, back, span, ctx = hookRoot) {
   function removeFirst(n) {
     return n.left ? queueNode(n.left.item, n.right, removeFirst(n.left)) : null;
   }
@@ -39,9 +39,9 @@ function queuePop(v, back, span) {
       : queueNode(n.item, n.left, removeLast(n.right, (i - 2) / 2));
   }
   function sift({left, right}) {
-    if (left && priority(v, left.item, last) < 0 && (!right || priority(v, left.item, right.item) < 0))
+    if (left && priority(v, left.item, last, ctx, span) < 0 && (!right || priority(v, left.item, right.item, ctx, span) < 0))
       return queueNode(left.item, sift(left), right);
-    if (right && priority(v, right.item, last) < 0)
+    if (right && priority(v, right.item, last, ctx, span) < 0)
       return queueNode(right.item, left, sift(right));
     return queueNode(last, left, right);
   }
@@ -50,15 +50,15 @@ function queuePop(v, back, span) {
   const next = queueChange(v, root, v.size - 1, v.serial, span);
   return [(back ? last : v.root.item).value, next];
 }
-function* priorityOrder(v) {
+function* priorityOrder(v, ctx = hookRoot, span = "0:0:0") {
   while (v.size) {
-    const [item, rest] = queuePop(v, false);
+    const [item, rest] = queuePop(v, false, span, ctx);
     yield item;
     v = rest;
   }
 }
-function queueItems(v) {
-  if (v.queue === "BinaryHeap") return [...priorityOrder(v)];
+function queueItems(v, ctx = hookRoot, span = "0:0:0") {
+  if (v.queue === "BinaryHeap") return [...priorityOrder(v, ctx, span)];
   const items = new Array(v.size);
   function fill(n, i, step) {
     if (!n) return;
@@ -86,6 +86,6 @@ function queueMethod(ctx, v, op, a, span, some, none) {
     }
     case "push": case "push_front": case "push_back": return queuePush(ctx, v, a, op === "push_front", span);
     case "pop": case "pop_front": case "pop_back":
-      return v.size ? some(variant("@tuple", queuePop(v, op === "pop_back", span), span)) : none();
+      return v.size ? some(variant("@tuple", queuePop(v, op === "pop_back", span, ctx), span)) : none();
   }
 }

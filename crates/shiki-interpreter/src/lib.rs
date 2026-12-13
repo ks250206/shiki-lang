@@ -27,6 +27,8 @@ pub use standard::plot::render_plot_json;
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 pub struct Policy;
+mod hooks;
+pub use hooks::is_hook;
 mod operations;
 #[cfg(target_family = "wasm")]
 mod portable;

@@ -407,3 +407,1057 @@ fn csv_options_codecs_check_schema_options_and_arity() {
     )
     .unwrap();
 }
+
+// --- ADR 0112: Unified format-agnostic `@serde(...)` attributes ---
+
+#[test]
+fn serde_field_options_rename_default_skip_skip_if_none_and_precedence() {
+    run(r#"
+@derive(Eq, Default)
+struct Inner {
+  count: Int,
+  label: String,
+}
+
+fn default_port() -> Int { 8080 }
+fn default_host() -> String { "localhost" }
+fn default_opt() -> Option[Int] { Some(77) }
+
+@serde(rename_all = "camelCase")
+struct Service {
+  service_name: String,
+  @serde(rename = "svc-port", default = "default_port") port: Int,
+  @serde(default = default_host) host: String,
+  @serde(default = "literal-fallback") tag: String,
+  @serde(default) inner: Inner,
+  @serde(default = 42) opt_lit: Option[Int],
+  @serde(default = Some(99)) opt_some: Option[Int],
+  @serde(default = default_opt) opt_fn: Option[Int],
+  @serde(default = None, skip_if_none) opt_none: Option[Int],
+  @serde(skip) internal_zero: Int,
+  @serde(skip, default = 123) internal_fixed: Int,
+  @serde(skip_if_none) note: Option[String],
+}
+
+// Precedence: @json overrides @serde for JSON only; @csv overrides @serde for CSV only.
+@serde(rename_all = "camelCase")
+struct OverrideRow {
+  @serde(rename = "user_id") @json(rename = "uid") @csv("UserID") id: Int,
+  @serde(default = 10) @json(default = 20) score: Int,
+}
+
+// Generic struct with `@serde(default)` resolved upon specialization.
+struct Boxed[T] {
+  @serde(default) item: T,
+}
+
+fn main() {
+  let decoded: Result[Service, String] = Json.decode("{\"serviceName\":\"api\"}")
+  let expected = Service {
+    service_name: "api",
+    port: 8080,
+    host: "localhost",
+    tag: "literal-fallback",
+    inner: Inner { count: 0, label: "" },
+    opt_lit: Some(42),
+    opt_some: Some(99),
+    opt_fn: Some(77),
+    opt_none: None,
+    internal_zero: 0,
+    internal_fixed: 123,
+    note: None,
+  }
+  assert decoded == Ok(expected)
+  let encoded = Json.encode(expected).unwrap()
+  assert !encoded.contains("internalZero")
+  assert !encoded.contains("internal_zero")
+  assert !encoded.contains("internalFixed")
+  assert !encoded.contains("\"note\"")
+  assert encoded.contains("\"serviceName\":\"api\"")
+  assert encoded.contains("\"svc-port\":8080")
+  // Passing a skipped field key on the wire is rejected as unknown.
+  let bad_skip: Result[Service, String] = Json.decode("{\"serviceName\":\"api\",\"internal_zero\":5}")
+  assert bad_skip.is_err()
+  // With note = Some("hi"), `note` IS emitted.
+  let with_note = Service { note: Some("hi"), ..expected }
+  assert Json.encode(with_note).unwrap().contains("\"note\":\"hi\"")
+  assert Json.decode(Json.encode(with_note).unwrap()) == Ok(with_note)
+  // Same struct in YAML and TOML!
+  let y = Yaml.encode(expected).unwrap()
+  assert !y.contains("note:")
+  assert !y.contains("internal")
+  assert Yaml.decode(y) == Ok(expected)
+  let t = Toml.encode(expected).unwrap()
+  assert !t.contains("note")
+  assert !t.contains("internal")
+  assert Toml.decode(t) == Ok(expected)
+
+  // Precedence checks across JSON, TOML, YAML, CSV.
+  let ov_j: Result[OverrideRow, String] = Json.decode("{\"uid\":5}")
+  assert ov_j == Ok(OverrideRow { id: 5, score: 20 })
+  assert Json.encode(ov_j.unwrap()) == Ok("{\"score\":20,\"uid\":5}")
+  let ov_t: Result[OverrideRow, String] = Toml.decode("user_id = 5\n")
+  assert ov_t == Ok(OverrideRow { id: 5, score: 10 })
+  assert Toml.encode(ov_t.unwrap()).unwrap().contains("user_id = 5")
+  let ov_y: Result[OverrideRow, String] = Yaml.decode("user_id: 5\n")
+  assert ov_y == Ok(OverrideRow { id: 5, score: 10 })
+  let ov_c: Result[Array[OverrideRow], String] = Csv.decode("UserID\n5\n")
+  assert ov_c == Ok([OverrideRow { id: 5, score: 10 }])
+  assert Csv.encode(ov_c.unwrap()) == Ok("UserID,score\r\n5,10\r\n")
+
+  // Generic `@serde(default)` specialization.
+  let b1: Result[Boxed[Int], String] = Json.decode("{}")
+  assert b1 == Ok(Boxed { item: 0 })
+  let b2: Result[Boxed[Inner], String] = Json.decode("{}")
+  assert b2 == Ok(Boxed { item: Inner { count: 0, label: "" } })
+}
+"#)
+    .unwrap();
+}
+
+#[test]
+fn serde_flatten_and_custom_with_and_unknown_fields() {
+    run(r#"
+struct Meta {
+  @serde(rename = "created-at") created_at: Int,
+  author: String,
+}
+
+struct Envelope {
+  id: Int,
+  @serde(flatten) meta: Meta,
+  @serde(flatten) extra: Map[String, Int],
+}
+
+// Custom converter with prefix (`double_encode` / `double_decode`) and explicit `serialize`/`deserialize`.
+fn double_encode(n: Int) -> Int { n * 2 }
+fn double_decode(n: Int) -> Result[Int, String] {
+  if n % 2 != 0 { return Err("expected even number") }
+  Ok(n / 2)
+}
+
+newtype Positive = Int where self > 0
+fn pos_ser(p: Positive) -> Int { p.value() }
+fn pos_de(n: Int) -> Result[Positive, String] { Positive.try_from(n) }
+
+struct CustomRec {
+  @serde(with = "double") half: Int,
+  @serde(serialize = pos_ser, deserialize = pos_de) pos: Positive,
+}
+
+@serde(allow_unknown_fields)
+struct Open { x: Int }
+
+@serde(deny_unknown_fields)
+struct Strict { x: Int }
+
+fn main() {
+  let env = Envelope {
+    id: 1,
+    meta: Meta { created_at: 100, author: "ada" },
+    extra: Map.new().insert("k1", 10).insert("k2", 20),
+  }
+  let j = Json.encode(env).unwrap()
+  assert j == "{\"author\":\"ada\",\"created-at\":100,\"id\":1,\"k1\":10,\"k2\":20}"
+  assert Json.decode(j) == Ok(env)
+  let t = Toml.encode(env).unwrap()
+  assert Toml.decode(t) == Ok(env)
+  let y = Yaml.encode(env).unwrap()
+  assert Yaml.decode(y) == Ok(env)
+
+  // Runtime map key collision with static struct field fails cleanly.
+  let collide = Envelope {
+    id: 1,
+    meta: Meta { created_at: 100, author: "ada" },
+    extra: Map.new().insert("id", 99),
+  }
+  assert Json.encode(collide).is_err()
+  assert Toml.encode(collide).is_err()
+  assert Yaml.encode(collide).is_err()
+
+  // Custom `with` and `serialize`/`deserialize` including newtype!
+  let c = CustomRec { half: 21, pos: Positive.try_from(5).unwrap() }
+  assert Json.encode(c) == Ok("{\"half\":42,\"pos\":5}")
+  assert Json.decode("{\"half\":42,\"pos\":5}") == Ok(c)
+  assert Toml.decode(Toml.encode(c).unwrap()) == Ok(c)
+  assert Yaml.decode(Yaml.encode(c).unwrap()) == Ok(c)
+  assert Csv.decode(Csv.encode([c]).unwrap()) == Ok([c])
+  let bad_even: Result[CustomRec, String] = Json.decode("{\"half\":3,\"pos\":5}")
+  assert bad_even.is_err()
+  let bad_pos: Result[CustomRec, String] = Json.decode("{\"half\":4,\"pos\":-1}")
+  assert bad_pos.is_err()
+
+  // Unknown-field policies across all formats & Json.decode_lenient.
+  let o1: Result[Open, String] = Json.decode("{\"x\":1,\"extra\":{\"nested\":[1,2]}}")
+  assert o1 == Ok(Open { x: 1 })
+  let o2: Result[Open, String] = Toml.decode("x = 1\nextra = 99\n")
+  assert o2 == Ok(Open { x: 1 })
+  let o3: Result[Open, String] = Yaml.decode("x: 1\nextra: true\n")
+  assert o3 == Ok(Open { x: 1 })
+  let o4: Result[Array[Open], String] = Csv.decode("x,extra\n1,abc\n")
+  assert o4 == Ok([Open { x: 1 }])
+
+  let s1: Result[Strict, String] = Json.decode_lenient("{\"x\":1,\"extra\":2}")
+  assert s1.is_err()
+}
+"#)
+    .unwrap();
+}
+
+#[test]
+fn serde_all_rename_all_cases_and_enum_representations_across_formats() {
+    run(r#"
+@serde(rename_all = "snake_case")
+struct SnakeS { user_id: Int }
+@serde(rename_all = "camelCase")
+struct CamelS { user_id: Int }
+@serde(rename_all = "PascalCase")
+struct PascalS { user_id: Int }
+@serde(rename_all = "kebab-case")
+struct KebabS { user_id: Int }
+@serde(rename_all = "SCREAMING_SNAKE_CASE")
+struct ScreamS { user_id: Int }
+
+// 1. Unit-as-string enum (with rename_all + variant rename)
+@serde(rename_all = "snake_case", unit = "string")
+enum SensorKind {
+  Voltage,
+  SampleRate,
+  @serde(rename = "temp_c")
+  Temperature,
+}
+
+// 2. Mixed external + unit = "string"
+@serde(unit = "string")
+enum Mixed {
+  Empty,
+  Pair(Int, String),
+}
+
+// 3. Internally tagged enum
+struct ClickData { x: Int, y: Int }
+@serde(tag = "type", rename_all = "snake_case")
+enum UiEvent {
+  Ping,
+  MouseClick(ClickData),
+  @serde(rename = "raw")
+  Meta(Map[String, Int]),
+}
+
+// 4. Adjacently tagged enum
+@serde(tag = "kind", content = "data", rename_all = "kebab-case")
+enum Packet {
+  Heartbeat,
+  Metric(Int),
+  Coord(Int, Int),
+}
+
+// 5. Untagged enum (declaration order)
+@serde(untagged, unit = "string")
+enum Flex {
+  Blank,
+  Num(Int),
+  Text(String),
+  Two(Int, Int),
+}
+
+struct Wrap {
+  sensor: SensorKind,
+  mixed: Mixed,
+  ev: UiEvent,
+  pkt: Packet,
+  flex: Flex,
+}
+
+fn main() {
+  assert Json.encode(SnakeS { user_id: 1 }) == Ok("{\"user_id\":1}")
+  assert Json.encode(CamelS { user_id: 1 }) == Ok("{\"userId\":1}")
+  assert Json.encode(PascalS { user_id: 1 }) == Ok("{\"UserId\":1}")
+  assert Json.encode(KebabS { user_id: 1 }) == Ok("{\"user-id\":1}")
+  assert Json.encode(ScreamS { user_id: 1 }) == Ok("{\"USER_ID\":1}")
+
+  // Unit-as-string
+  assert Json.encode(Voltage) == Ok("\"voltage\"")
+  assert Json.encode(SampleRate) == Ok("\"sample_rate\"")
+  assert Json.encode(Temperature) == Ok("\"temp_c\"")
+  assert Json.decode("\"temp_c\"") == Ok(Temperature)
+  let bad_obj: Result[SensorKind, String] = Json.decode("{\"voltage\":[]}")
+  assert bad_obj.is_err()
+
+  // Mixed external + unit string
+  assert Json.encode(Empty) == Ok("\"Empty\"")
+  assert Json.encode(Pair(1, "a")) == Ok("{\"Pair\":[1,\"a\"]}")
+  assert Json.decode("\"Empty\"") == Ok(Empty)
+  assert Json.decode("{\"Pair\":[1,\"a\"]}") == Ok(Pair(1, "a"))
+
+  // Internal tagging (including tag in middle/end of object!)
+  assert Json.encode(Ping) == Ok("{\"type\":\"ping\"}")
+  assert Json.encode(MouseClick(ClickData { x: 3, y: 4 })) == Ok("{\"type\":\"mouse_click\",\"x\":3,\"y\":4}")
+  let mid: Result[UiEvent, String] = Json.decode("{\"y\":4,\"type\":\"mouse_click\",\"x\":3}")
+  assert mid == Ok(MouseClick(ClickData { x: 3, y: 4 }))
+  let raw_ev = Meta(Map.new().insert("a", 7))
+  assert Json.decode(Json.encode(raw_ev).unwrap()) == Ok(raw_ev)
+
+  // Adjacent tagging (including content before tag!)
+  assert Json.encode(Heartbeat) == Ok("{\"kind\":\"heartbeat\"}")
+  assert Json.encode(Metric(9)) == Ok("{\"data\":9,\"kind\":\"metric\"}")
+  assert Json.encode(Coord(1, 2)) == Ok("{\"data\":[1,2],\"kind\":\"coord\"}")
+  let rev_adj: Result[Packet, String] = Json.decode("{\"data\":9,\"kind\":\"metric\"}")
+  assert rev_adj == Ok(Metric(9))
+  let bad_unit_content: Result[Packet, String] = Json.decode("{\"kind\":\"heartbeat\",\"data\":1}")
+  assert bad_unit_content.is_err()
+
+  // Untagged
+  assert Json.encode(Blank) == Ok("\"Blank\"")
+  assert Json.encode(Num(5)) == Ok("5")
+  assert Json.encode(Text("hi")) == Ok("\"hi\"")
+  assert Json.encode(Two(1, 2)) == Ok("[1,2]")
+  assert Json.decode("\"Blank\"") == Ok(Blank)
+  assert Json.decode("5") == Ok(Num(5))
+  assert Json.decode("\"hi\"") == Ok(Text("hi"))
+  assert Json.decode("[1,2]") == Ok(Two(1, 2))
+  let no_match: Result[Flex, String] = Json.decode("true")
+  assert no_match.is_err()
+
+  // Round-trip all enum kinds inside a struct across JSON, TOML, and YAML!
+  let w = Wrap {
+    sensor: Temperature,
+    mixed: Pair(2, "ok"),
+    ev: MouseClick(ClickData { x: 10, y: 20 }),
+    pkt: Coord(3, 4),
+    flex: Num(42),
+  }
+  assert Json.decode(Json.encode(w).unwrap()) == Ok(w)
+  assert Toml.decode(Toml.encode(w).unwrap()) == Ok(w)
+  assert Yaml.decode(Yaml.encode(w).unwrap()) == Ok(w)
+}
+"#)
+    .unwrap();
+}
+
+#[test]
+fn serde_quantity_serialization_and_dimension_validation() {
+    run(r#"
+struct Measurement {
+  // Structured / string form (no fixed unit)
+  dist: Quantity[F64, Meter],
+  // Fixed-unit numeric forms
+  @serde(unit = "km") range_km: Quantity[F64, Meter],
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(unit = "°C") temp: Quantity[F64, Kelvin],
+  @serde(unit = "Δ°C") delta_t: Quantity[F64, DeltaKelvin],
+  @serde(unit = "mV") opt_v: Option[Quantity[F64, Volt]],
+}
+
+fn main() {
+  let m = Measurement {
+    dist: Quantity[F64, Meter](12.5),
+    range_km: Quantity[F64, Meter](2500.0),
+    latency: Quantity[F64, Second](0.045),
+    temp: Quantity[F64, Kelvin](298.15),
+    delta_t: Quantity[F64, DeltaKelvin](5.0),
+    opt_v: Some(Quantity[F64, Volt](0.25)),
+  }
+  let j = Json.encode(m).unwrap()
+  assert j.contains("\"dist\":{\"unit\":\"m\",\"value\":12.5}")
+  assert j.contains("\"range_km\":2.5")
+  assert j.contains("\"latency\":45.0")
+  assert j.contains("\"temp\":25.0")
+  assert j.contains("\"delta_t\":5.0")
+  assert j.contains("\"opt_v\":250.0")
+
+  let m2: Measurement = Json.decode(j).unwrap()
+  assert (m2.dist.value() - 12.5).abs() < 1e-9
+  assert (m2.range_km.value() - 2500.0).abs() < 1e-9
+  assert (m2.latency.value() - 0.045).abs() < 1e-9
+  assert (m2.temp.value() - 298.15).abs() < 1e-9
+  assert (m2.delta_t.value() - 5.0).abs() < 1e-9
+  assert (m2.opt_v.unwrap().value() - 0.25).abs() < 1e-9
+
+  // Decode unstructured Quantity from alternate compatible units (object AND string form)!
+  let from_km: Result[Quantity[F64, Meter], String] = Json.decode("{\"value\":1.5,\"unit\":\"km\"}")
+  assert (from_km.unwrap().value() - 1500.0).abs() < 1e-9
+  let from_str: Result[Quantity[F64, Meter], String] = Json.decode("\"250 cm\"")
+  assert (from_str.unwrap().value() - 2.5).abs() < 1e-9
+  let from_c: Result[Quantity[F64, Kelvin], String] = Json.decode("{\"value\":0.0,\"unit\":\"°C\"}")
+  assert (from_c.unwrap().value() - 273.15).abs() < 1e-9
+  let from_f: Result[Quantity[F64, Kelvin], String] = Json.decode("\"32 °F\"")
+  assert (from_f.unwrap().value() - 273.15).abs() < 1e-9
+
+  // Dimension mismatch errors at runtime!
+  let bad_dim: Result[Quantity[F64, Meter], String] = Json.decode("{\"value\":10.0,\"unit\":\"s\"}")
+  assert bad_dim.is_err()
+  let bad_temp_kind: Result[Quantity[F64, Kelvin], String] = Json.decode("{\"value\":10.0,\"unit\":\"Δ°C\"}")
+  assert bad_temp_kind.is_err()
+  let bad_unit: Result[Quantity[F64, Meter], String] = Json.decode("\"10 lightyears\"")
+  assert bad_unit.is_err()
+
+  // Same Measurement struct across TOML, YAML, AND CSV!
+  let t = Toml.encode(m).unwrap()
+  let mt: Measurement = Toml.decode(t).unwrap()
+  assert (mt.temp.value() - 298.15).abs() < 1e-9
+  assert (mt.range_km.value() - 2500.0).abs() < 1e-9
+
+  let y = Yaml.encode(m).unwrap()
+  let my: Measurement = Yaml.decode(y).unwrap()
+  assert (my.temp.value() - 298.15).abs() < 1e-9
+
+  let c = Csv.encode([m]).unwrap()
+  assert c.contains("12.5 m")
+  let mc: Array[Measurement] = Csv.decode(c).unwrap()
+  assert mc.len() == 1
+  assert (mc[0].dist.value() - 12.5).abs() < 1e-9
+  assert (mc[0].temp.value() - 298.15).abs() < 1e-9
+  assert (mc[0].latency.value() - 0.045).abs() < 1e-9
+}
+"#)
+    .unwrap();
+}
+
+#[test]
+fn serde_cross_format_equivalence_json_toml_yaml_csv() {
+    run(r#"
+@serde(rename_all = "snake_case", unit = "string")
+enum ChannelKind {
+  Voltage,
+  @serde(rename = "temp_c")
+  Temperature,
+}
+
+struct Meta {
+  @serde(rename = "site-id") site_id: String,
+  batch: Int,
+}
+
+fn default_retries() -> Int { 3 }
+fn scale_encode(n: Int) -> Int { n * 10 }
+fn scale_decode(n: Int) -> Result[Int, String] {
+  if n % 10 != 0 { return Err("must be multiple of 10") }
+  Ok(n / 10)
+}
+
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct SampleRecord {
+  @serde(flatten) meta: Meta,
+  sensor_kind: ChannelKind,
+  @serde(unit = "ms") elapsed: Quantity[F64, Second],
+  @serde(unit = "°C") temp: Quantity[F64, Kelvin],
+  @serde(default = default_retries) retries: Int,
+  @serde(with = "scale") level: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(skip) local_seq: Int,
+}
+
+fn main() {
+  let row = SampleRecord {
+    meta: Meta { site_id: "lab-7", batch: 4 },
+    sensor_kind: Temperature,
+    elapsed: Quantity[F64, Second](0.25),
+    temp: Quantity[F64, Kelvin](298.15),
+    retries: 3,
+    level: 5,
+    note: None,
+    local_seq: 0,
+  }
+  let r_json: SampleRecord = Json.decode(Json.encode(row).unwrap()).unwrap()
+  let r_toml: SampleRecord = Toml.decode(Toml.encode(row).unwrap()).unwrap()
+  let r_yaml: SampleRecord = Yaml.decode(Yaml.encode(row).unwrap()).unwrap()
+  let r_csv: Array[SampleRecord] = Csv.decode(Csv.encode([row]).unwrap()).unwrap()
+
+  assert r_json == row
+  assert r_toml == row
+  assert r_yaml == row
+  assert r_csv == [row]
+
+  // Verify the exact same wire keys and values are emitted across all 4 formats!
+  let j = Json.encode(row).unwrap()
+  let t = Toml.encode(row).unwrap()
+  let y = Yaml.encode(row).unwrap()
+  let c = Csv.encode([row]).unwrap()
+  for key in ["site-id", "batch", "sensorKind", "elapsed", "temp", "retries", "level"] {
+    assert j.contains(key)
+    assert t.contains(key)
+    assert y.contains(key)
+    assert c.contains(key)
+  }
+  assert !j.contains("localSeq")
+  assert !t.contains("localSeq")
+  assert !y.contains("localSeq")
+  assert !c.contains("localSeq")
+  assert !j.contains("note")
+  assert !t.contains("note")
+  assert !y.contains("note")
+}
+"#)
+    .unwrap();
+}
+
+#[test]
+fn serde_multi_module_with_and_default_functions() {
+    let source = r#"
+import my_codec
+struct Rec {
+  @serde(with = my_codec) v: Int,
+  @serde(default = my_codec.fallback) extra: Int,
+}
+fn main() {
+  let r = Rec { v: 7, extra: 42 }
+  assert Json.encode(r) == Ok("{\"extra\":42,\"v\":\"7\"}")
+  assert Json.decode("{\"v\":\"7\"}") == Ok(r)
+  assert Toml.decode("v = \"7\"\n") == Ok(r)
+  assert Yaml.decode("v: \"7\"\n") == Ok(r)
+  assert Csv.decode("v\n7\n") == Ok([r])
+}
+"#;
+    let mod_src = r#"
+pub fn encode(n: Int) -> String { n.to_string() }
+pub fn decode(s: String) -> Result[Int, String] { s.parse[Int]() }
+pub fn fallback() -> Int { 42 }
+"#;
+    let program = load(source, |name, _| {
+        if name == "my_codec" {
+            Ok(mod_src.to_string())
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    })
+    .unwrap();
+    check(&program).unwrap().run(&mut vec![]).unwrap();
+}
+
+#[test]
+fn serde_invalid_attributes_are_rejected_at_compile_time() {
+    for (source, code) in [
+        // Invalid rename_all case
+        (
+            "@serde(rename_all = \"spongeCase\") struct A { x: Int }",
+            "SHK-T011",
+        ),
+        // Conflicting unknown_fields flags
+        (
+            "@serde(allow_unknown_fields, deny_unknown_fields) struct A { x: Int }",
+            "SHK-T011",
+        ),
+        // Enum-only option on struct
+        ("@serde(tag = \"t\") struct A { x: Int }", "SHK-T011"),
+        ("@serde(untagged) struct A { x: Int }", "SHK-T011"),
+        ("@serde(unit = \"string\") struct A { x: Int }", "SHK-T011"),
+        // Empty / duplicate rename
+        ("struct A { @serde(rename = \"\") x: Int }", "SHK-T011"),
+        (
+            "struct A { @serde(rename = \"y\") x: Int, y: Int }",
+            "SHK-T011",
+        ),
+        (
+            "@serde(rename_all = \"camelCase\") struct A { user_id: Int, userId: Int }",
+            "SHK-T011",
+        ),
+        // `@serde(default)` without Default impl
+        (
+            "struct NoDef { x: Int }\nstruct A { @serde(default) d: NoDef }",
+            "SHK-T011",
+        ),
+        // `@serde(skip)` without Default impl or default = ...
+        (
+            "struct NoDef { x: Int }\nstruct A { @serde(skip) d: NoDef }",
+            "SHK-T011",
+        ),
+        // `@serde(skip)` combined with rename / flatten / skip_if_none
+        (
+            "struct A { @serde(skip, rename = \"x\") x: Int }",
+            "SHK-T011",
+        ),
+        (
+            "struct B { a: Int }\nstruct A { @serde(skip, flatten) b: B }",
+            "SHK-T011",
+        ),
+        (
+            "struct A { @serde(skip, skip_if_none) x: Option[Int] }",
+            "SHK-T011",
+        ),
+        // `@serde(skip_if_none)` on non-Option
+        ("struct A { @serde(skip_if_none) x: Int }", "SHK-T011"),
+        // Default function errors (missing, wrong arity, wrong return type, impure)
+        (
+            "struct A { @serde(default = missing_fn) x: Int }",
+            "SHK-T011",
+        ),
+        (
+            "fn f(a: Int) -> Int { a }\nstruct A { @serde(default = f) x: Int }",
+            "SHK-T011",
+        ),
+        (
+            "fn f() -> String { \"a\" }\nstruct A { @serde(default = f) x: Int }",
+            "SHK-T011",
+        ),
+        (
+            "fn f() -> Int effects { Console } { println(1); 1 }\nstruct A { @serde(default = f) x: Int }",
+            "SHK-T011",
+        ),
+        // Flatten errors (non-struct/map, key collision, cycle, multiple maps)
+        ("struct A { @serde(flatten) x: Int }", "SHK-T011"),
+        ("struct A { @serde(flatten) x: Map[Int, Int] }", "SHK-T011"),
+        (
+            "struct B { x: Int }\nstruct A { x: Int, @serde(flatten) b: B }",
+            "SHK-T011",
+        ),
+        (
+            "struct A { @serde(flatten) a: Map[String, Int], @serde(flatten) b: Map[String, Int] }",
+            "SHK-T011",
+        ),
+        // Custom with / serialize / deserialize errors
+        (
+            "fn enc(x: Int) -> String { \"\" }\nstruct A { @serde(serialize = enc) x: Int }",
+            "SHK-T011",
+        ),
+        (
+            "fn enc(x: Int) -> String { \"\" }\nfn dec(s: Int) -> Int { s }\nstruct A { @serde(serialize = enc, deserialize = dec) x: Int }",
+            "SHK-T011",
+        ),
+        (
+            "fn enc(x: Int) -> String effects { Console } { println(x); \"\" }\nfn dec(s: String) -> Int { 0 }\nstruct A { @serde(serialize = enc, deserialize = dec) x: Int }",
+            "SHK-T011",
+        ),
+        // Enum tagging errors
+        ("@serde(content = \"c\") enum E { A }", "SHK-T011"),
+        (
+            "@serde(tag = \"t\", content = \"t\") enum E { A }",
+            "SHK-T011",
+        ),
+        ("@serde(tag = \"\") enum E { A }", "SHK-T011"),
+        ("@serde(untagged, tag = \"t\") enum E { A }", "SHK-T011"),
+        (
+            "@serde(tag = \"t\", unit = \"string\") enum E { A }",
+            "SHK-T011",
+        ),
+        ("@serde(unit = \"bogus\") enum E { A }", "SHK-T011"),
+        ("@serde(tag = \"t\") enum E { Bad(Int) }", "SHK-T011"),
+        ("@serde(tag = \"t\") enum E { Bad(Int, Int) }", "SHK-T011"),
+        (
+            "struct S { t: Int }\n@serde(tag = \"t\") enum E { Clash(S) }",
+            "SHK-T011",
+        ),
+        ("enum E { @serde(rename = \"\") A }", "SHK-T011"),
+        ("enum E { @serde(rename = \"B\") A, B }", "SHK-T011"),
+        // Quantity unit errors (SHK-T010 for unit/dimension mismatch, SHK-T011 for non-Quantity field)
+        ("struct A { @serde(unit = \"km\") x: Int }", "SHK-T011"),
+        (
+            "struct A { @serde(unit = \"s\") d: Quantity[F64, Meter] }",
+            "SHK-T010",
+        ),
+        (
+            "struct A { @serde(unit = \"°C\") d: Quantity[F64, DeltaKelvin] }",
+            "SHK-T010",
+        ),
+        (
+            "struct A { @serde(unit = \"J/°C\") d: Quantity[F64, Joule / Kelvin] }",
+            "SHK-T010",
+        ),
+        (
+            "struct A { @serde(unit = \"bogusunit\") d: Quantity[F64, Meter] }",
+            "SHK-T010",
+        ),
+        // CSV-incompatible serde shapes
+        (
+            "struct A { @serde(skip) x: Int }\nfn f(xs: Array[A]) -> Result[String, String] { Csv.encode(xs) }",
+            "SHK-T011",
+        ),
+        (
+            "struct A { @serde(flatten) m: Map[String, Int] }\nfn f(xs: Array[A]) -> Result[String, String] { Csv.encode(xs) }",
+            "SHK-T011",
+        ),
+        (
+            "@serde(tag = \"t\") enum E { A }\nstruct R { e: E }\nfn f(xs: Array[R]) -> Result[String, String] { Csv.encode(xs) }",
+            "SHK-T011",
+        ),
+    ] {
+        assert_eq!(run(source).unwrap_err().code, code, "{source}");
+    }
+}
+
+fn run_linked(entry: &str, modules: &[(&str, &str)]) -> Fallible<String> {
+    let program = load(entry, |path, _| {
+        modules
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, source)| (*source).to_string())
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    })?;
+    let mut output = vec![];
+    check(&program)?.run(&mut output)?;
+    Ok(String::from_utf8(output).unwrap())
+}
+
+#[test]
+fn serde_flatten_and_internal_tag_with_builtin_host_record() {
+    // Valid flatten + internal tag referencing built-in Platform must not panic and round-trips cleanly.
+    let out = run(r#"
+struct HostReport {
+  id: Int,
+  @serde(flatten)
+  plat: Platform,
+}
+
+@serde(tag = "type")
+enum HostEv {
+  Host(Platform),
+  Ping,
+}
+
+fn main() effects { Console } {
+  let raw = "{\"id\":7,\"os\":\"macos\",\"arch\":\"arm64\",\"family\":\"unix\",\"cpu_count\":8}"
+  let r: HostReport = Json.decode(raw).unwrap()
+  println(r.id)
+  println(r.plat.os)
+  println(r.plat.cpu_count)
+  let ev_raw = "{\"type\":\"Host\",\"os\":\"linux\",\"arch\":\"x86_64\",\"family\":\"unix\",\"cpu_count\":4}"
+  let ev: HostEv = Json.decode(ev_raw).unwrap()
+  let re = Json.encode(ev).unwrap()
+  println(re)
+}
+"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "7\nmacos\n8\n{\"arch\":\"x86_64\",\"cpu_count\":4,\"family\":\"unix\",\"os\":\"linux\",\"type\":\"Host\"}\n"
+    );
+
+    // Colliding field or tag with Platform fields is cleanly rejected with SHK-T011 (no panic).
+    assert_eq!(
+        run("struct Bad { os: String, @serde(flatten) plat: Platform }")
+            .unwrap_err()
+            .code,
+        "SHK-T011"
+    );
+    assert_eq!(
+        run("@serde(tag = \"os\") enum BadEv { Host(Platform) }")
+            .unwrap_err()
+            .code,
+        "SHK-T011"
+    );
+}
+
+#[test]
+fn serde_quoted_default_enforces_module_privacy_and_string_literals() {
+    let secret = r#"
+fn private_token() -> Int { 999 }
+fn key() -> String { "LEAKED" }
+pub fn pub_token() -> Int { 42 }
+"#;
+    let mid = r#"
+import secret
+pub fn ping() -> Int { secret.pub_token() }
+"#;
+
+    // `::` path in quoted default must NEVER bypass privacy on non-String fields.
+    let err = run_linked(
+        r#"
+import secret
+struct S { @serde(default = "secret::private_token") x: Int }
+fn main() { let _: Result[S, String] = Json.decode("{}") }
+"#,
+        &[("secret", secret)],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-T011");
+
+    // Transitive (non-imported) module path must NEVER resolve.
+    let err = run_linked(
+        r#"
+import mid
+struct S { @serde(default = "secret.private_token") x: Int }
+fn main() { let _: Result[S, String] = Json.decode("{}") }
+"#,
+        &[("mid", mid), ("secret", secret)],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-T011");
+
+    // Internal `@::` entry prefix must NEVER resolve.
+    let err = run_linked(
+        r#"
+import secret
+fn private_main_fn() -> Int { 77 }
+struct S { @serde(default = "@::private_main_fn") x: Int }
+fn main() { let _: Result[S, String] = Json.decode("{}") }
+"#,
+        &[("secret", secret)],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-T011");
+
+    // Direct private item in imported module on non-String field reports SHK-N004.
+    let err = run_linked(
+        r#"
+import secret
+struct S { @serde(default = "secret.private_token") x: Int }
+fn main() { let _: Result[S, String] = Json.decode("{}") }
+"#,
+        &[("secret", secret)],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-N004");
+
+    // On a String field, `"secret.key"` and `"secret::key"` decode as literal strings
+    // without a false-positive SHK-N004 and without calling the private function.
+    let out = run_linked(
+        r#"
+import secret
+struct Config {
+  @serde(default = "secret.key")
+  a: String,
+  @serde(default = "secret::key")
+  b: String,
+  @serde(default = "secret.pub_token")
+  c: Int,
+}
+fn main() effects { Console } {
+  let cfg: Config = Json.decode("{}").unwrap()
+  println(cfg.a)
+  println(cfg.b)
+  println(cfg.c)
+}
+"#,
+        &[("secret", secret)],
+    )
+    .unwrap();
+    assert_eq!(out, "secret.key\nsecret::key\n42\n");
+}
+
+#[test]
+fn serde_json_encode_enforces_cumulative_byte_limit() {
+    // Flattened Map[String, String] exceeding 4 MiB fails fast with size-limit error.
+    let out = run(r#"
+struct Bag {
+  @serde(flatten)
+  extra: Map[String, String],
+}
+
+@serde(tag = "kind")
+enum TaggedBag {
+  Items(Map[String, String]),
+}
+
+fn big_chunk() -> String {
+  let mut s = "0123456789abcdef"
+  let mut i = 0
+  while i < 14 {
+    s = s + s
+    i = i + 1
+  }
+  s
+}
+
+fn main() effects { Console } {
+  let chunk = big_chunk()
+  let mut m: Map[String, String] = Map.new()
+  let mut i = 0
+  while i < 20 {
+    m = m.insert("k" + i.to_string(), chunk)
+    i = i + 1
+  }
+  match Json.encode(Bag { extra: m }) {
+    Ok(_) => println("unexpected_ok"),
+    Err(e) => println(e),
+  }
+  match Json.encode(TaggedBag.Items(m)) {
+    Ok(_) => println("unexpected_ok"),
+    Err(e) => println(e),
+  }
+}
+"#)
+    .unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("4 MiB"), "got: {}", lines[0]);
+    assert!(lines[1].contains("4 MiB"), "got: {}", lines[1]);
+}
+
+#[test]
+fn serde_custom_codec_option_skip_if_none_roundtrip_all_formats() {
+    let out = run(r#"
+fn enc_note(v: Option[Int]) -> String {
+  match v {
+    None => "",
+    Some(n) => "n:" + n.to_string(),
+  }
+}
+
+fn dec_note(s: String) -> Result[Option[Int], String] {
+  if s == "" {
+    Ok(None)
+  } else if s == "n:7" {
+    Ok(Some(7))
+  } else {
+    Err("bad note: " + s)
+  }
+}
+
+struct Item {
+  id: Int,
+  @serde(skip_if_none, serialize = enc_note, deserialize = dec_note)
+  note: Option[Int],
+}
+
+fn show(x: Item) -> String {
+  let n = match x.note {
+    None => "none",
+    Some(v) => v.to_string(),
+  }
+  x.id.to_string() + ":" + n
+}
+
+fn main() effects { Console } {
+  let a = Item { id: 1, note: None }
+  let b = Item { id: 2, note: Some(7) }
+
+  // JSON
+  let ja = Json.encode(a).unwrap()
+  let jb = Json.encode(b).unwrap()
+  println(ja)
+  println(jb)
+  let ja_rt: Item = Json.decode(ja).unwrap()
+  let jb_rt: Item = Json.decode(jb).unwrap()
+  println(show(ja_rt) + "|" + show(jb_rt))
+
+  // TOML
+  let ta = Toml.encode(a).unwrap()
+  let tb = Toml.encode(b).unwrap()
+  let ta_rt: Item = Toml.decode(ta).unwrap()
+  let tb_rt: Item = Toml.decode(tb).unwrap()
+  println(show(ta_rt) + "|" + show(tb_rt))
+
+  // YAML
+  let ya = Yaml.encode(a).unwrap()
+  let yb = Yaml.encode(b).unwrap()
+  let ya_rt: Item = Yaml.decode(ya).unwrap()
+  let yb_rt: Item = Yaml.decode(yb).unwrap()
+  println(show(ya_rt) + "|" + show(yb_rt))
+
+  // CSV (both full table and omitted optional column)
+  let csv_text = Csv.encode([a, b]).unwrap()
+  let rows: Array[Item] = Csv.decode(csv_text).unwrap()
+  println(show(rows[0]) + "|" + show(rows[1]))
+  let omitted: Array[Item] = Csv.decode("id\n10\n").unwrap()
+  println(show(omitted[0]))
+}
+"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "{\"id\":1}\n{\"id\":2,\"note\":\"n:7\"}\n1:none|2:7\n1:none|2:7\n1:none|2:7\n1:none|2:7\n10:none\n"
+    );
+}
+
+#[test]
+fn serde_rejects_nested_generic_flattened_maps_and_csv_collisions() {
+    // Two flattened maps hidden inside generic wrapper structs must be rejected with SHK-T011.
+    let err = run(r#"
+struct Wrap[T] { @serde(flatten) inner: T }
+struct HasMap { @serde(flatten) m: Map[String, Int] }
+struct Outer {
+  @serde(flatten) a: Wrap[HasMap],
+  @serde(flatten) b: Wrap[HasMap],
+}
+fn main() {
+  let _: Result[Outer, String] = Json.decode("{}")
+}
+"#)
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-T011");
+
+    // Generic flatten CSV column collision must be rejected with SHK-T011.
+    let err = run(r#"
+struct Inner { @csv("k") y: Int }
+struct Wrap[T] {
+  @csv("k") x: Int,
+  @serde(flatten) inner: T,
+}
+fn f(xs: Array[Wrap[Inner]]) -> Result[String, String] {
+  Csv.encode(xs)
+}
+"#)
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-T011");
+}
+
+#[test]
+fn serde_default_and_skip_on_quantity_containers() {
+    let out = run(r#"
+struct Telemetry {
+  @serde(default)
+  samples: Array[Quantity[F64, Meter]],
+  @serde(default)
+  peak: Option[Quantity[F64, Kelvin]],
+  @serde(default)
+  by_name: Map[String, Quantity[F64, Second]],
+  @serde(skip)
+  skipped_q: Array[Quantity[F64, Volt]],
+}
+
+struct Boxed[T] {
+  @serde(default)
+  items: T,
+}
+
+fn main() effects { Console } {
+  let t: Telemetry = Json.decode("{}").unwrap()
+  println(t.samples.len())
+  println(match t.peak { None => "none", Some(_) => "some" })
+  println(t.by_name.len())
+  println(t.skipped_q.len())
+
+  let b: Boxed[Array[Quantity[F64, Meter]]] = Json.decode("{}").unwrap()
+  println(b.items.len())
+}
+"#)
+    .unwrap();
+    assert_eq!(out, "0\nnone\n0\n0\n0\n");
+}
+
+#[test]
+fn serde_rejects_empty_with_in_linked_program() {
+    let err = run_linked(
+        r#"
+import helper
+fn _encode(x: Int) -> Int { x }
+fn _decode(x: Int) -> Int { x }
+struct Bad { @serde(with = "") x: Int }
+fn main() { let _: Result[Bad, String] = Json.decode("{}") }
+"#,
+        &[("helper", "pub fn ok() -> Int { 1 }")],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-T011");
+}
+
+#[test]
+fn db_query_rejects_serde_skip_and_flatten_rows() {
+    let skip_src = r#"
+struct Row {
+  @serde(skip)
+  id: Int,
+  name: String,
+}
+async fn f() -> Result[Array[Row], String] effects { Async, Database } {
+  await Db.query("a", "b", ())
+}
+fn main() {}
+"#;
+    let err = run(skip_src).unwrap_err();
+    assert_eq!(err.code, "SHK-T011", "{err:?}");
+
+    let flat_src = r#"
+struct Inner { x: Int }
+struct Row {
+  @serde(flatten)
+  inner: Inner,
+}
+async fn f() -> Result[Array[Row], String] effects { Async, Database } {
+  await Db.query("a", "b", ())
+}
+fn main() {}
+"#;
+    let err = run(flat_src).unwrap_err();
+    assert_eq!(err.code, "SHK-T011", "{err:?}");
+}

@@ -363,7 +363,7 @@ fn visit(
             let c = std::sync::Arc::get_mut(c).expect("fresh syntax");
             go(&mut c.body)?;
         }
-        Struct(_, fields) | Validated(_, fields) => {
+        Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
             for (_, v) in fields {
                 go(v)?;
             }

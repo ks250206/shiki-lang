@@ -51,6 +51,8 @@ struct Context<'a> {
     definitions: &'a HashMap<Span, Span>,
     captures: &'a HashMap<Span, HashSet<String>>,
     dyn_coercions: &'a HashMap<Span, (Ty, Ty)>,
+    /// Standard-trait elaborations (ADR 0104), by source expression address.
+    rewrites: &'a HashMap<usize, Expr>,
 }
 
 /// What one body does: its first allocating operation, in source order,
@@ -70,6 +72,7 @@ pub(super) fn check(
     definitions: &HashMap<Span, Span>,
     captures: &HashMap<Span, HashSet<String>>,
     dyn_coercions: &HashMap<Span, (Ty, Ty)>,
+    rewrites: &HashMap<usize, Expr>,
 ) -> Vec<Diagnostic> {
     let annotated_trait = program
         .traits
@@ -132,6 +135,7 @@ pub(super) fn check(
         definitions,
         captures,
         dyn_coercions,
+        rewrites,
     };
     let mut errors = vec![];
     // An implementation of a `@no_alloc` trait method carries the attribute,
@@ -370,6 +374,21 @@ impl Walk<'_, '_> {
             return;
         }
         use ExprKind::*;
+        // A standard-trait use (ADR 0104) runs a user hook such as `cmp` or
+        // `add` that the analysis cannot follow from the elaborated call.
+        // A struct literal with defaults (ADR 0111) is rejected below.
+        if !matches!(e.kind, DefaultStruct(..))
+            && self
+                .cx
+                .rewrites
+                .contains_key(&(std::ptr::from_ref(e) as usize))
+        {
+            self.fail(
+                e.span,
+                "a standard-trait operation calls a user implementation that is not known to be allocation-free".into(),
+            );
+            return;
+        }
         match &e.kind {
             Break(_, value) => {
                 if let Some(v) = value {
@@ -445,7 +464,10 @@ impl Walk<'_, '_> {
                 }
             }
             Method(base, name, args) => self.method(e, base, name, args),
-            Struct(callee, _) | Validated(callee, _) | Update(callee, ..) => self.fail(
+            Struct(callee, _)
+            | Validated(callee, _)
+            | DefaultStruct(callee, _)
+            | Update(callee, ..) => self.fail(
                 e.span,
                 format!(
                     "constructing the record '{}' allocates",
@@ -457,7 +479,7 @@ impl Walk<'_, '_> {
                 "await" => self.fail(e.span, "await suspends into an allocated task".into()),
                 "defer" => self.fail(e.span, "defer allocates its cleanup closure".into()),
                 "yield" => self.fail(e.span, "yield suspends a generator".into()),
-                _ if self.is_scalar(e.span) => self.expr(operand),
+                _ if self.is_scalar(e.span) && self.is_scalar(operand.span) => self.expr(operand),
                 _ => {
                     let ty = self.shown(e.span);
                     self.fail(e.span, format!("'{op}' builds a new {ty}"));

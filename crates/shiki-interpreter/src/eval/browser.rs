@@ -34,6 +34,7 @@ impl Checked<'_> {
             measures: vec![],
             numeric_cache: std::collections::HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         }
         .invoke_async(sig.function, vec![])
         .await?;
@@ -127,6 +128,7 @@ impl<'a> Vm<'a> {
                             handlers: vec![],
                             numeric_cache: std::collections::HashMap::new(),
                             envs: Vec::new(),
+                            fuel: None,
                         }
                         .invoke_async(f, args)
                         .await
@@ -350,6 +352,13 @@ impl<'a> Vm<'a> {
     fn suspend<'b>(&'b mut self, expr: &'b Expr, env: &'b mut Env) -> Suspended<'b, Value> {
         Box::pin(async move {
             use ExprKind::*;
+            let globals = self.globals;
+            if !globals.rewrites.is_empty()
+                && let Some(replacement) =
+                    globals.rewrites.get(&(std::ptr::from_ref(expr) as usize))
+            {
+                return self.suspend(replacement, env).await;
+            }
             let span = expr.span;
             portable::check(span)?;
             Ok(match &expr.kind {
@@ -413,6 +422,7 @@ impl<'a> Vm<'a> {
                         Value::record(&n.text, values, span)?
                     }
                 }
+                DefaultStruct(..) => unreachable!("elaborated by checker"),
                 Update(_, fields, base) => {
                     let mut values = Vec::with_capacity(fields.len());
                     for (name, e) in fields {

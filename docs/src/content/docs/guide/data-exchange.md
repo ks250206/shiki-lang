@@ -259,8 +259,28 @@ Ok({"user-id":7,"name":"式","tags":[],"score":0.0,"email":null})
 - `Json.encode_declared(value)` はキーをフィールドの宣言順に並べます。`Json.encode` は従来どおり（別名があれば別名の）昇順です。
 - `@csv` と `@json` は 1 つのフィールドに両方書けます。CSV の見出しは `@csv`、JSON のキーは `@json` で決まります。
 
+## 形式非依存の `@serde(...)` 属性
+
+JSON・TOML・YAML・CSV の全 4 形式で同じ変換規則を共有するには、構造体・列挙型・フィールド・バリアントに `@serde(...)` を付けます（[ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)）。既存の `@json(...)` と `@csv(...)` はそれぞれ JSON・CSV の上書きとして引き続き使えます。
+
+```shiki
+@derive(Eq)
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct Reading {
+  device_id: String,
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(default) retries: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(skip) internal_seq: Int,
+}
+```
+
+- **フィールド**: `rename`、`default`（`Default` トレイトまたはリテラル・`[]`・`None`・`Some(...)`・純粋 0 引数関数）、`skip`、`skip_if_none`、`flatten`（入れ子構造体または `Map[String, V]`）、`unit = "..."`（物理量 `Quantity` の固定単位変換）、`with = "..."` / `serialize = ..., deserialize = ...`（純粋なカスタム変換関数）。
+- **型・列挙型**: `rename_all`（`snake_case`・`camelCase`・`PascalCase`・`kebab-case`・`SCREAMING_SNAKE_CASE`）、`allow_unknown_fields` / `deny_unknown_fields`、列挙型の外部タグ（既定）・内部タグ `tag = "type"`・隣接タグ `tag = "type", content = "value"`・タグなし `untagged`・単位バリアント文字列 `unit = "string"`、およびバリアントの `@serde(rename = "...")`。
+- **物理量 `Quantity`**: `@serde(unit = "km")` のように固定単位を指定すると数値として変換し（次元不一致は `SHK-T010`）、指定しない場合は JSON/TOML/YAML では `{"unit":"m","value":10.0}`、CSV では `"10.0 m"` として次元検証付きで往復します。
+
 ## 対応範囲
 
-変換部分は Playground、CLI のインタプリタ、ネイティブと Wasm の各ターゲットで共通です。JavaScript ターゲットは `Json` と `Csv` に対応していません。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。詳細は [ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md) と [ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
+変換部分は Playground、CLI のインタプリタ、ネイティブと Wasm の各ターゲットで共通です。JavaScript ターゲットは `Json` と `Csv` に対応していません。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
 
-入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。具体化済みの型を使ってください。再帰型、二重の `Option`、関数、`Map`、`newtype` や物理量の直接変換には対応していません。制約付きの型を作るときは基底型に読み込み、`try_from` を呼びます。
+入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。具体化済みの型を使ってください。再帰型、二重の `Option`、関数、非 `String` キーの `Map`、`newtype` の直接変換には対応していません（カスタム変換には `@serde(with = ...)` を使用できます）。制約付きの型を作るときは基底型に読み込み、`try_from` を呼びます。

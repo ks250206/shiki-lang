@@ -227,7 +227,13 @@ fn verify(
     for f in p
         .functions
         .iter()
-        .chain(p.impls.iter().flat_map(|i| &i.methods))
+        .filter(|f| !f.name.text.contains("@default$"))
+        .chain(
+            p.impls
+                .iter()
+                .filter(|i| !i.derived)
+                .flat_map(|i| &i.methods),
+        )
     {
         if !selected(f, checked, options.strict) {
             rows.push(json!({"function":f.name.text,"status":"typed"}));

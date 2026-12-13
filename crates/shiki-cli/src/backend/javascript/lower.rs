@@ -18,6 +18,14 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         .collect();
     let mut methods = HashMap::new();
     let mut implementers = HashMap::<&str, HashSet<&str>>::new();
+    // Standard-trait impls (ADR 0104): receiver methods dispatch under their
+    // hook names, and every method is also callable by name.
+    let mut statics = HashMap::new();
+    let mut hooks = vec![];
+    // Static hooks of imported modules (`Date.parse`) may wrap host
+    // operations this target cannot run: lower them only once emitted code
+    // names them or dispatches statics generically.
+    let mut deferred = vec![];
     for (i, imp) in program.impls.iter().enumerate() {
         if let Some(interface) = &imp.interface {
             implementers
@@ -26,11 +34,36 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
                 .insert(imp.target.text.as_str());
         }
         for (j, f) in imp.methods.iter().enumerate() {
-            methods.insert(
-                (imp.target.text.as_str(), f.name.text.as_str()),
-                format!("m{i}_{j}"),
-            );
+            let id = format!("m{i}_{j}");
+            match checked.hook(f) {
+                Some((owner, name, receiver)) => {
+                    if !receiver && f.name.span.file != 0 {
+                        deferred.push(id.clone());
+                    }
+                    statics.insert(format!("{owner}.{name}"), id.clone());
+                    hooks.push((format!("static:{owner}.{name}"), id.clone()));
+                    if receiver {
+                        methods.insert((owner, name), id.clone());
+                        hooks.push((format!("{owner}|{name}"), id));
+                    }
+                }
+                None => {
+                    methods.insert((imp.target.text.as_str(), f.name.text.as_str()), id);
+                }
+            }
         }
+    }
+    let mut defaults = vec![];
+    for (owner, name, f) in checked.inherited() {
+        let key = std::ptr::from_ref(f) as usize;
+        let index = match defaults.iter().position(|(k, _)| *k == key) {
+            Some(index) => index,
+            None => {
+                defaults.push((key, f));
+                defaults.len() - 1
+            }
+        };
+        methods.insert((owner, name), format!("t{index}"));
     }
     let mut variants = BTreeMap::from([
         ("Some", "Option"),
@@ -44,6 +77,22 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             variants.insert(v.text.rsplit('.').next().unwrap(), &e.name.text);
         }
     }
+    // Hook keys name the runtime owner: a record type or each variant tag.
+    let hooks: Vec<(String, String)> = hooks
+        .into_iter()
+        .flat_map(|(key, id)| match key.split_once('|') {
+            Some((owner, name)) => {
+                let mut keys = vec![(format!("record:{owner}|{name}"), id.clone())];
+                for (&tag, &enumeration) in &variants {
+                    if enumeration == owner {
+                        keys.push((format!("variant:{tag}|{name}"), id.clone()));
+                    }
+                }
+                keys
+            }
+            None => vec![(key, id)],
+        })
+        .collect();
     let mut lower = Lower {
         checked,
         module: Module {
@@ -60,8 +109,14 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             .map(|f| f.name.span.file == 0)
             .collect(),
         pending: Vec::new(),
-        used_methods: HashSet::new(),
+        used_methods: hooks
+            .iter()
+            .filter(|(_, id)| !deferred.contains(id))
+            .map(|(_, id)| id.clone())
+            .collect(),
+        generic_statics: false,
         methods,
+        statics,
         implementers,
         variants,
         locals: HashMap::new(),
@@ -95,26 +150,56 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     // also wrap host operations this target cannot run, so lower a method only
     // once emitted code calls it. Methods of the program itself are lowered.
     let mut lowered = HashSet::new();
-    loop {
-        let mut progressed = false;
-        for imp in &program.impls {
-            for f in &imp.methods {
-                let id = lower.methods[&(imp.target.text.as_str(), f.name.text.as_str())].clone();
-                if (f.name.span.file == 0 || lower.used_methods.contains(&id))
-                    && lowered.insert(id.clone())
-                {
-                    lower.function(f, &id)?;
-                    progressed = true;
-                }
-            }
-        }
-        while let Some(i) = lower.pending.pop() {
-            lower.function(&program.functions[i], &format!("f{i}"))?;
-            progressed = true;
-        }
-        if !progressed {
+    settle(&mut lower, program, &defaults, &mut lowered)?;
+    // A static hook reached only through a generic witness (`T.parse(s)`)
+    // is registered when this target can run it; an imported one that wraps
+    // an unsupported host operation stays out instead of failing the build.
+    let mut tried = HashSet::new();
+    while lower.generic_statics {
+        let Some(id) = deferred
+            .iter()
+            .find(|id| !lower.used_methods.contains(*id) && tried.insert((*id).clone()))
+        else {
             break;
+        };
+        let saved = (
+            lower.module.code.len(),
+            lower.module.positions.len(),
+            lower.needed.clone(),
+            lower.used_methods.clone(),
+            lowered.clone(),
+            (lower.inference, lower.host, lower.bytes, lower.random),
+        );
+        lower.used_methods.insert(id.clone());
+        match settle(&mut lower, program, &defaults, &mut lowered) {
+            Ok(()) => {}
+            Err(d) if d.code == "SHK-B001" => {
+                let (code, positions, needed, used, done, flags) = saved;
+                lower.module.code.truncate(code);
+                lower.module.positions.truncate(positions);
+                lower.needed = needed;
+                lower.pending.clear();
+                lower.used_methods = used;
+                lowered = done;
+                (lower.inference, lower.host, lower.bytes, lower.random) = flags;
+            }
+            Err(d) => return Err(d),
         }
+    }
+    let hooks: Vec<_> = hooks
+        .iter()
+        .filter(|(_, id)| lowered.contains(id))
+        .collect();
+    if !hooks.is_empty() {
+        let entries = hooks
+            .iter()
+            .map(|(key, id)| format!("[{}, {id}]", quote(key)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lower
+            .module
+            .code
+            .push_str(&format!("registerHooks([{entries}]);\n"));
     }
     // Append the dependency-free CPU implementation only for callers of
     // the local model primitives, after all source-mapped statements.
@@ -133,6 +218,43 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     Ok(lower.module)
 }
 
+/// Lower every function and method that emitted code reaches.
+fn settle(
+    lower: &mut Lower<'_>,
+    program: &Program,
+    defaults: &[(usize, &Function)],
+    lowered: &mut HashSet<String>,
+) -> Fallible<()> {
+    loop {
+        let mut progressed = false;
+        for (i, imp) in program.impls.iter().enumerate() {
+            for (j, f) in imp.methods.iter().enumerate() {
+                let id = format!("m{i}_{j}");
+                if (f.name.span.file == 0 || lower.used_methods.contains(&id))
+                    && lowered.insert(id.clone())
+                {
+                    lower.function(f, &id)?;
+                    progressed = true;
+                }
+            }
+        }
+        for (k, (_, f)) in defaults.iter().enumerate() {
+            let id = format!("t{k}");
+            if lower.used_methods.contains(&id) && lowered.insert(id.clone()) {
+                lower.function(f, &id)?;
+                progressed = true;
+            }
+        }
+        while let Some(i) = lower.pending.pop() {
+            lower.function(&program.functions[i], &format!("f{i}"))?;
+            progressed = true;
+        }
+        if !progressed {
+            return Ok(());
+        }
+    }
+}
+
 struct Lower<'a> {
     checked: &'a Checked<'a>,
     module: Module,
@@ -141,7 +263,11 @@ struct Lower<'a> {
     pending: Vec<usize>,
     /// Method IDs referenced by emitted code (see the lowering loop).
     used_methods: HashSet<String>,
+    /// Whether emitted code dispatches a static hook by witness (ADR 0104).
+    generic_statics: bool,
     methods: HashMap<(&'a str, &'a str), String>,
+    /// Standard-trait impl methods by name, as `Point.@default` (ADR 0104).
+    statics: HashMap<String, String>,
     /// The types that implement each trait, by its resolved name.
     implementers: HashMap<&'a str, HashSet<&'a str>>,
     variants: BTreeMap<&'a str, &'a str>,
@@ -572,7 +698,27 @@ impl Lower<'_> {
         let v = self.expr(base)?;
         let args = self.args(args)?;
         let op = name.text.as_str();
-        let ty = self.checked.type_at(base.span);
+        // An elaborated receiver (`@iterate(c)`) has the replacement's type.
+        let ty = match self.checked.rewrite(base) {
+            Some(replacement) => self.checked.type_at(replacement.span),
+            None => self.checked.type_at(base.span),
+        };
+        // A standard-trait hook (ADR 0104): a source impl of the static
+        // owner, else dynamic dispatch with the built-in behaviour.
+        if shiki_interpreter::is_hook(op) {
+            let checked = self.checked;
+            if let Some(owner) = ty.and_then(|t| checked.hook_owner(t))
+                && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
+            {
+                self.used_methods.insert(id.clone());
+                return Ok(format!("{id}($ctx, {v}, {args})"));
+            }
+            return Ok(format!(
+                "callHook($ctx, {v}, {}, [{args}], {})",
+                quote(op),
+                site(span)
+            ));
+        }
         if let Some(Ty::Named(owner, _)) = ty
             && let Some(id) = self.methods.get(&(owner.as_str(), op))
         {
@@ -942,6 +1088,11 @@ impl Lower<'_> {
 
     fn expr(&mut self, e: &Expr) -> Fallible<String> {
         use ExprKind::*;
+        // The checker's elaboration of a standard-trait use (ADR 0104).
+        let checked = self.checked;
+        if let Some(replacement) = checked.rewrite(e) {
+            return self.expr(replacement);
+        }
         let s = e.span;
         let pos = site(s);
         let code = match &e.kind {
@@ -995,6 +1146,14 @@ impl Lower<'_> {
                     format!("invoke($ctx, {id}, {pos}, {a})")
                 } else if let Some(id) = self.reference(name) {
                     format!("{id}($ctx, {a})")
+                } else if let Some(id) = self.statics.get(name).cloned() {
+                    self.used_methods.insert(id.clone());
+                    format!("{id}($ctx, {a})")
+                } else if name == "@static" {
+                    self.generic_statics = true;
+                    format!("staticCall($ctx, {pos}, {a})")
+                } else if name == "@iterate" {
+                    format!("iterateValue({a}, {pos})")
                 } else if self.variants.contains_key(tag) {
                     format!("variant({}, [{a}], {pos})", quote(tag))
                 } else {
@@ -1152,6 +1311,7 @@ impl Lower<'_> {
                     )
                 }
             }
+            DefaultStruct(..) => unreachable!("elaborated by checker"),
             // Fields first, in source order, then the base. Hoist each field so
             // a pure trapping expression (e.g. `1 / 0`) runs before `base`.
             Update(_, fields, base) => {

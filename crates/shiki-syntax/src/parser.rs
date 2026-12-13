@@ -1,8 +1,13 @@
 use super::*;
+mod derive;
 mod layout;
 mod units;
+pub use derive::{DERIVABLE, STATIC_BOUNDS};
 
 pub const EDITION: &str = "2026";
+/// A layout record's value is its bits (ADR 0108); derived comparisons,
+/// hashing and defaults (ADR 0104) would see the fields instead.
+const LAYOUT_DERIVE: &str = "@derive cannot be combined with @bitfield or @packet";
 pub const RESERVED: &[&str] = &[
     "as",
     "assert",
@@ -271,7 +276,11 @@ pub fn module_info(source: &str) -> Fallible<ModuleInfo> {
     let program = file_body(&mut p)?;
     Ok(ModuleInfo {
         types: program.type_names().cloned().collect(),
-        values: program.value_names().cloned().collect(),
+        values: program
+            .value_names()
+            .filter(|n| !n.text.contains("@default$"))
+            .cloned()
+            .collect(),
         macros: p.macro_names,
         effects: program
             .functions
@@ -400,27 +409,89 @@ fn declarations(
             let mut layout = None;
             if p.at("@") && matches!(p.next_text(), "bitfield" | "packet") {
                 layout = Some(p.layout_attribute()?);
+                if p.at("@") && p.next_text() == "derive" {
+                    return p.error(LAYOUT_DERIVE);
+                }
                 if !(p.at("struct") || p.at("pub") && p.next_text() == "struct") {
                     return p.error("@bitfield and @packet expect a struct");
                 }
             }
-            if p.at("@") && p.next_text() == "command" {
-                p.attributes("command", |p, key| {
-                    match key {
-                        "name" => cli.name = Some(p.attribute_value()?),
-                        "version" => cli.version = Some(p.attribute_value()?),
-                        _ => {
-                            return p.error(format!(
-                                "unknown @command attribute '{key}'; {}",
-                                crate::suggest::unknown_value(key, &["name", "version"])
-                            ));
-                        }
+            let mut has_command = false;
+            let mut derives: Vec<Name> = vec![];
+            let mut serde_type: Option<SerdeTypeAttrs> = None;
+            // `@command`, `@derive`, and `@serde` may appear before a struct or
+            // enum in any order (ADR 0104, ADR 0112).
+            while p.at("@")
+                && matches!(p.next_text(), "command" | "derive" | "serde")
+            {
+                match p.next_text() {
+                    "command" if !has_command => {
+                        has_command = true;
+                        p.attributes("command", |p, key| {
+                            match key {
+                                "name" => cli.name = Some(p.attribute_value()?),
+                                "version" => cli.version = Some(p.attribute_value()?),
+                                _ => {
+                                    return p.error(format!(
+                                        "unknown @command attribute '{key}'; {}",
+                                        crate::suggest::unknown_value(key, &["name", "version"])
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        })?;
                     }
-                    Ok(())
-                })?;
-                if !(p.at("struct") || p.at("pub") && p.next_text() == "struct") {
-                    return p.error("@command expects a struct");
+                    "command" => return p.error("duplicate @command attribute"),
+                    "derive" => {
+                        p.expect("@")?;
+                        p.expect("derive")?;
+                        p.expect("(")?;
+                        let names = p.list(")", Parser::name)?;
+                        if names.is_empty() {
+                            return p.error("expected a trait to derive");
+                        }
+                        for name in names {
+                            if derives.iter().any(|d| d.text == name.text) {
+                                return Err(Diagnostic::new(
+                                    "SHK-T007",
+                                    name.span,
+                                    format!("duplicate derive '{}'", name.text),
+                                ));
+                            }
+                            derives.push(name);
+                        }
+                        p.nl();
+                    }
+                    "serde" if serde_type.is_none() => {
+                        serde_type = Some(p.serde_type_attrs()?);
+                    }
+                    "serde" => return p.error("duplicate @serde attribute"),
+                    _ => unreachable!(),
                 }
+            }
+            if has_command
+                && !(p.at("struct") || p.at("pub") && p.next_text() == "struct")
+            {
+                return p.error("@command expects a struct");
+            }
+            if !derives.is_empty() && p.at("@") && matches!(p.next_text(), "bitfield" | "packet") {
+                return p.error(LAYOUT_DERIVE);
+            }
+            if !derives.is_empty()
+                && !(p.at("struct")
+                    || p.at("enum")
+                    || (p.at("affine") && matches!(p.next_text(), "struct" | "enum"))
+                    || (p.at("pub") && matches!(p.next_text(), "struct" | "enum" | "affine")))
+            {
+                return p.error("@derive expects a struct or enum");
+            }
+            if serde_type.is_some()
+                && !(p.at("struct")
+                    || p.at("enum")
+                    || (p.at("affine") && matches!(p.next_text(), "struct" | "enum"))
+                    || (p.at("pub") && matches!(p.next_text(), "struct" | "enum" | "affine")))
+            {
+                return p.error("@serde expects a struct or enum");
             }
             // `@describe("name") { ... }` groups test items (ADR 0087).
             if p.at("@") && p.next_text() == "describe" {
@@ -575,6 +646,9 @@ fn declarations(
                 let mut field_bits = vec![];
                 let mut csv_names = std::collections::BTreeMap::new();
                 let mut json_fields = std::collections::BTreeMap::new();
+                let mut field_defaults = std::collections::BTreeMap::new();
+                let mut default_fns = vec![];
+                let mut serde_fields = std::collections::BTreeMap::new();
                 while !p.at("}") && !p.at("invariant") {
                     let mut arg = ArgAttrs {
                         help: p.documentation(),
@@ -585,6 +659,7 @@ fn declarations(
                     let mut alias = None;
                     let mut json: Option<JsonAttrs> = None;
                     let mut bits = None;
+                    let mut serde_field: Option<SerdeFieldAttrs> = None;
                     // Field attributes may appear in any order, each at most once.
                     while p.at("@") {
                         match p.next_text() {
@@ -631,6 +706,9 @@ fn declarations(
                                 }
                                 json = Some(attrs);
                             }
+                            "serde" if serde_field.is_none() => {
+                                serde_field = Some(p.serde_field_attrs()?);
+                            }
                             "csv" if alias.is_none() => {
                                 p.expect("@")?;
                                 p.expect("csv")?;
@@ -647,21 +725,41 @@ fn declarations(
                                 p.nl();
                                 alias = Some(label);
                             }
-                            "arg" | "json" | "csv" | "bits" => {
+                            "arg" | "json" | "csv" | "bits" | "serde" => {
                                 return p.error("duplicate field attribute");
                             }
                             _ => {
                                 p.expect("@")?;
                                 return p.error(if layout.is_some() {
-                                    "expected @bits, @arg, @csv or @json"
+                                    "expected @bits, @arg, @csv, @json or @serde"
                                 } else {
-                                    "expected @arg, @csv or @json"
+                                    "expected @arg, @csv, @json or @serde"
                                 });
                             }
                         }
                         public = public || p.eat("pub");
                     }
                     let (mut field, ty) = p.parameter()?;
+                    // A bitfield is built only by its checked conversions
+                    // (ADR 0108), never by a literal that could use defaults.
+                    if p.at("=") && matches!(layout, Some(layout::Attr::Bitfield { .. })) {
+                        return p.error(
+                            "a @bitfield record cannot declare default field values; build it with from_bits",
+                        );
+                    }
+                    if p.eat("=") {
+                        let default_expr = p.expr(0, true)?;
+                        if !field_defaults.contains_key(&field.text) {
+                            field_defaults.insert(field.text.clone(), default_expr.span);
+                            default_fns.push(default_field_fn(
+                                &name,
+                                &generics,
+                                &field,
+                                &ty,
+                                default_expr,
+                            ));
+                        }
+                    }
                     if annotated || !arg.help.is_empty() {
                         cli.args.insert(field.text.clone(), arg);
                     }
@@ -670,6 +768,9 @@ fn declarations(
                     }
                     if let Some(attrs) = json {
                         json_fields.insert(field.text.clone(), attrs);
+                    }
+                    if let Some(attrs) = serde_field {
+                        serde_fields.insert(field.text.clone(), attrs);
                     }
                     field.public = public;
                     fields.push((field, ty));
@@ -681,6 +782,7 @@ fn declarations(
                 if layout.is_some() && p.at("invariant") {
                     return p.error("a @bitfield or @packet record cannot declare an invariant; its layout decides which values exist");
                 }
+                let mut has_invariant = false;
                 if p.eat("invariant") {
                     if affine {
                         return p.error("affine records cannot declare an invariant");
@@ -694,7 +796,9 @@ fn declarations(
                     p.locals.truncate(base);
                     p.separators();
                     functions.push(checked_record(&name, &generics, &fields, predicate));
+                    has_invariant = true;
                 }
+                functions.extend(default_fns);
                 p.expect("}")?;
                 cli.about = p.documentation_at(doc_pos);
                 if let Some(attr) = layout {
@@ -707,6 +811,25 @@ fn declarations(
                     }
                     layouts.push(p.pending_layout(attr, structs.len(), field_bits));
                 }
+                if !derives.is_empty() {
+                    if affine {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            derives[0].span,
+                            "@derive requires a copyable struct or enum, not an affine one",
+                        ));
+                    }
+                    impls.extend(derive::impls(
+                        &derives,
+                        &name,
+                        &generics,
+                        derive::Shape::Record {
+                            fields: &fields,
+                            defaults: &field_defaults,
+                            has_invariant,
+                        },
+                    )?);
+                }
                 structs.push(Struct {
                     affine,
                     name,
@@ -714,6 +837,9 @@ fn declarations(
                     fields,
                     csv_names,
                     json: json_fields,
+                    defaults: field_defaults,
+                    serde: serde_type,
+                    serde_fields,
                     cli,
                     bitfield: None,
                 });
@@ -725,9 +851,26 @@ fn declarations(
                 name.public = public;
                 let generics = p.type_parameters()?;
                 p.open_block()?;
+                let mut serde_variants = std::collections::BTreeMap::new();
                 let variants = p.members(|p| {
+                    let mut v_serde: Option<SerdeVariantAttrs> = None;
+                    while p.at("@") {
+                        match p.next_text() {
+                            "serde" if v_serde.is_none() => {
+                                v_serde = Some(p.serde_variant_attrs()?);
+                            }
+                            "serde" => return p.error("duplicate @serde attribute"),
+                            _ => {
+                                p.expect("@")?;
+                                return p.error("expected @serde");
+                            }
+                        }
+                    }
                     let mut name = p.name()?;
                     name.public = public;
+                    if let Some(attrs) = v_serde {
+                        serde_variants.insert(name.text.clone(), attrs);
+                    }
                     let fields = if p.eat("(") {
                         p.list(")", |p| p.ty())?
                     } else {
@@ -735,11 +878,28 @@ fn declarations(
                     };
                     Ok((name, fields))
                 })?;
+                if !derives.is_empty() {
+                    if affine {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            derives[0].span,
+                            "@derive requires a copyable struct or enum, not an affine one",
+                        ));
+                    }
+                    impls.extend(derive::impls(
+                        &derives,
+                        &name,
+                        &generics,
+                        derive::Shape::Variants(&variants),
+                    )?);
+                }
                 enums.push(Enum {
                     affine,
                     name,
                     generics,
                     variants,
+                    serde: serde_type,
+                    serde_variants,
                 });
                 p.finish(mark, "Enum")?;
             } else if !test && !ghost && p.eat("const") {
@@ -764,19 +924,70 @@ fn declarations(
             } else if !test && p.eat("trait") {
                 let mut name = p.name()?;
                 name.public = public;
+                let interface = name.clone();
                 p.open_block()?;
                 let mut methods = vec![];
                 let mut associated = vec![];
+                let mut defaults = vec![];
                 p.members(|p| {
                     if p.eat("type") {
                         associated.push(p.name()?);
                     } else {
+                        let mark = p.mark();
                         let no_alloc = p.no_alloc_attribute()?;
                         p.expect("fn")?;
                         let name = p.name()?;
-                        let mut method = p.prototype(name)?;
-                        method.no_alloc = no_alloc;
-                        methods.push(method);
+                        let mut prototype = p.prototype(name)?;
+                        prototype.no_alloc = no_alloc;
+                        // A body on the same line is a default (ADR 0104).
+                        if p.at("{") {
+                            let base = p.locals.len();
+                            p.locals
+                                .extend(prototype.params.iter().map(|(n, _)| n.text.clone()));
+                            let body = p.block()?;
+                            p.locals.truncate(base);
+                            defaults.push(Function {
+                                name: prototype.name.clone(),
+                                test: false,
+                                testing: None,
+                                ghost: false,
+                                lemma: false,
+                                no_alloc,
+                                asynchronous: false,
+                                extern_c: false,
+                                generator: false,
+                                // Checked once, generically over the
+                                // implementing type (ADR 0104).
+                                generics: vec![TypeParam {
+                                    name: Name {
+                                        public: false,
+                                        text: "Self".into(),
+                                        span: prototype.name.span,
+                                    },
+                                    constant: false,
+                                }],
+                                bounds: vec![(
+                                    Name {
+                                        public: false,
+                                        text: "Self".into(),
+                                        span: prototype.name.span,
+                                    },
+                                    Name {
+                                        public: false,
+                                        ..interface.clone()
+                                    },
+                                )],
+                                params: prototype.params.clone(),
+                                result: prototype.result.clone(),
+                                effects: prototype.effects.clone(),
+                                requires: vec![],
+                                ensures: vec![],
+                                decreases: None,
+                                body,
+                            });
+                            p.finish(mark, "Method")?;
+                        }
+                        methods.push(prototype);
                     }
                     Ok(())
                 })?;
@@ -784,24 +995,50 @@ fn declarations(
                     name,
                     methods,
                     associated,
+                    defaults,
                 });
                 p.finish(mark, "Trait")?;
             } else if !test && !public && p.eat("impl") {
                 let mut bounds = vec![];
                 let generics = p.generic_parameters(&mut bounds)?;
                 let first = p.path()?;
-                let (interface, target) = if p.eat("for") {
-                    (Some(first), p.path()?)
-                } else {
-                    (None, first)
-                };
-                let arguments = if p.eat("[") {
+                // `impl From[Celsius] for Fahrenheit` passes type arguments to
+                // a generic standard trait (ADR 0104); `impl[T] Box[T]` names
+                // the receiver parameters of an inherent implementation.
+                let leading = if p.eat("[") {
                     if p.at("]") {
                         return p.error("expected receiver argument");
                     }
-                    p.list("]", Parser::name)?
+                    p.list("]", Parser::ty)?
                 } else {
                     vec![]
+                };
+                let (interface, interface_args, target, arguments) = if p.eat("for") {
+                    let target = p.path()?;
+                    let arguments = if p.eat("[") {
+                        if p.at("]") {
+                            return p.error("expected receiver argument");
+                        }
+                        p.list("]", Parser::name)?
+                    } else {
+                        vec![]
+                    };
+                    (Some(first), leading, target, arguments)
+                } else {
+                    let mut arguments = vec![];
+                    for ty in leading {
+                        match ty {
+                            Type::Named(n, args) if args.is_empty() => arguments.push(n),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    "SHK-P001",
+                                    other.span().unwrap_or(first.span),
+                                    "expected identifier",
+                                ));
+                            }
+                        }
+                    }
+                    (None, vec![], first, arguments)
                 };
                 if !generics
                     .iter()
@@ -854,8 +1091,10 @@ fn declarations(
                     bounds,
                     target,
                     interface,
+                    interface_args,
                     associated,
                     methods,
+                    derived: false,
                 });
                 p.finish(mark, "Impl")?;
             } else {
@@ -885,7 +1124,9 @@ fn declarations(
         &declared,
         &mut synthetic,
     )?;
-    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &enums)?;
+    derive::auto_defaults(&structs, &traits, &functions, &mut impls);
+    derive::witnesses(&traits, &mut functions, &mut impls);
+    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
@@ -910,6 +1151,7 @@ fn resolve_constants(
     pending: Vec<constant::Pending>,
     functions: &mut [Function],
     impls: &mut [Impl],
+    traits: &mut [Trait],
     enums: &[Enum],
 ) -> Fallible<Vec<Const>> {
     if pending.is_empty() && p.const_uses.is_empty() {
@@ -992,6 +1234,7 @@ fn resolve_constants(
         for f in functions
             .iter_mut()
             .chain(impls.iter_mut().flat_map(|i| &mut i.methods))
+            .chain(traits.iter_mut().flat_map(|t| &mut t.defaults))
         {
             for e in f
                 .requires
@@ -1350,21 +1593,55 @@ impl<'a> Parser<'a> {
         }
         Ok(items)
     }
+    /// Whether `..` followed by a newline ends the spread (either closing `}` /
+    /// separator or a misplaced `field:` on the next line) rather than naming a
+    /// struct update base expression.
+    fn spread_ends(&self) -> bool {
+        let mut rest = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline));
+        let Some(first) = rest.next() else {
+            return true;
+        };
+        let text = first.text(self.source);
+        if matches!(text, "}" | "," | ";") {
+            return true;
+        }
+        first.kind == Kind::Ident
+            && RESERVED.binary_search(&text).is_err()
+            && rest.next().is_some_and(|t| t.text(self.source) == ":")
+    }
     /// The fields of a struct literal after its `{`, optionally ending in
-    /// `..base`. Kept out of the recursive expression parser so that each
-    /// level of nesting does not reserve stack space for these locals.
+    /// `..base` (ADR 0088) or `..` (ADR 0111). Kept out of the recursive
+    /// expression parser so that each level of nesting does not reserve stack
+    /// space for these locals.
     #[inline(never)]
     fn struct_body(&mut self, constructor: Callee) -> Fallible<ExprKind> {
+        enum Spread {
+            None,
+            Base(Box<Expr>),
+            Defaults,
+        }
         let mut fields = vec![];
-        let mut base = None;
+        let mut spread_kind = Spread::None;
         while !self.eat("}") {
-            if base.is_some() {
-                return self.error("expected '}' after the struct update base");
+            match spread_kind {
+                Spread::Base(_) => return self.error("expected '}' after the struct update base"),
+                Spread::Defaults => return self.error("expected '}' after '..'"),
+                Spread::None => {}
             }
             if self.at("..") {
                 let spread = self.mark();
                 self.bump();
-                base = Some(Box::new(self.expr(0, true)?));
+                let omitted = self.at("}")
+                    || self.at(",")
+                    || self.at(";")
+                    || (self.token().kind == Kind::Newline && self.spread_ends());
+                if omitted {
+                    spread_kind = Spread::Defaults;
+                } else {
+                    spread_kind = Spread::Base(Box::new(self.expr(0, true)?));
+                }
                 self.finish(spread, "Spread")?;
             } else {
                 let field = if constructor.text == "EnumMap" {
@@ -1379,9 +1656,10 @@ impl<'a> Parser<'a> {
                 return self.error("expected separator or '}'");
             }
         }
-        Ok(match base {
-            Some(base) => ExprKind::Update(constructor, fields, base),
-            None => ExprKind::Struct(constructor, fields),
+        Ok(match spread_kind {
+            Spread::Base(base) => ExprKind::Update(constructor, fields, base),
+            Spread::Defaults => ExprKind::DefaultStruct(constructor, fields),
+            Spread::None => ExprKind::Struct(constructor, fields),
         })
     }
     fn name(&mut self) -> Fallible<Name> {
@@ -1428,6 +1706,14 @@ impl<'a> Parser<'a> {
         name: &str,
         mut parse: impl FnMut(&mut Self, &str) -> Fallible<()>,
     ) -> Fallible<()> {
+        self.attributes_spanned(name, |p, key| parse(p, &key.text))
+    }
+
+    fn attributes_spanned(
+        &mut self,
+        name: &str,
+        mut parse: impl FnMut(&mut Self, &Name) -> Fallible<()>,
+    ) -> Fallible<()> {
         self.expect("@")?;
         self.expect(name)?;
         self.expect("(")?;
@@ -1437,7 +1723,7 @@ impl<'a> Parser<'a> {
             if !seen.insert(key.text.clone()) {
                 return p.error("duplicate attribute");
             }
-            parse(p, &key.text)
+            parse(p, &key)
         })?;
         self.nl();
         Ok(())
@@ -1694,6 +1980,220 @@ impl<'a> Parser<'a> {
             unreachable!()
         };
         Ok(value)
+    }
+
+    fn serde_type_attrs(&mut self) -> Fallible<SerdeTypeAttrs> {
+        let start = self.token().span.start;
+        let mut attrs = SerdeTypeAttrs::default();
+        let mut count = 0usize;
+        self.attributes_spanned("serde", |p, key| {
+            count += 1;
+            match key.text.as_str() {
+                "rename_all" => attrs.rename_all = Some((p.attribute_value()?, key.span)),
+                "deny_unknown_fields" => attrs.deny_unknown_fields = Some(key.span),
+                "allow_unknown_fields" => attrs.allow_unknown_fields = Some(key.span),
+                "tag" => attrs.tag = Some((p.attribute_value()?, key.span)),
+                "content" => attrs.content = Some((p.attribute_value()?, key.span)),
+                "untagged" => attrs.untagged = Some(key.span),
+                "unit" => attrs.unit = Some((p.attribute_value()?, key.span)),
+                _ => {
+                    return p.error(format!(
+                        "unknown type-level @serde attribute '{}'",
+                        key.text
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        attrs.span = self.span(start);
+        if count == 0 {
+            return Err(Diagnostic::new(
+                "SHK-P001",
+                attrs.span,
+                "expected at least one option in @serde(...)",
+            ));
+        }
+        Ok(attrs)
+    }
+
+    fn serde_field_attrs(&mut self) -> Fallible<SerdeFieldAttrs> {
+        let start = self.token().span.start;
+        let mut attrs = SerdeFieldAttrs::default();
+        let mut count = 0usize;
+        self.attributes_spanned("serde", |p, key| {
+            count += 1;
+            match key.text.as_str() {
+                "rename" => attrs.rename = Some((p.attribute_value()?, key.span)),
+                "default" => attrs.default = Some(p.serde_default(key.span)?),
+                "skip" => attrs.skip = Some(key.span),
+                "skip_if_none" => attrs.skip_if_none = Some(key.span),
+                "flatten" => attrs.flatten = Some(key.span),
+                "unit" => attrs.unit = Some((p.attribute_value()?, key.span)),
+                "with" => attrs.with = Some(p.serde_ref()?),
+                "serialize" => attrs.serialize = Some(p.serde_ref()?),
+                "deserialize" => attrs.deserialize = Some(p.serde_ref()?),
+                _ => {
+                    return p.error(format!(
+                        "unknown field-level @serde attribute '{}'",
+                        key.text
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        attrs.span = self.span(start);
+        if count == 0 {
+            return Err(Diagnostic::new(
+                "SHK-P001",
+                attrs.span,
+                "expected at least one option in @serde(...)",
+            ));
+        }
+        Ok(attrs)
+    }
+
+    fn serde_variant_attrs(&mut self) -> Fallible<SerdeVariantAttrs> {
+        let start = self.token().span.start;
+        let mut attrs = SerdeVariantAttrs::default();
+        let mut count = 0usize;
+        self.attributes_spanned("serde", |p, key| {
+            count += 1;
+            match key.text.as_str() {
+                "rename" => attrs.rename = Some((p.attribute_value()?, key.span)),
+                _ => {
+                    return p.error(format!(
+                        "unknown variant-level @serde attribute '{}'",
+                        key.text
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        attrs.span = self.span(start);
+        if count == 0 {
+            return Err(Diagnostic::new(
+                "SHK-P001",
+                attrs.span,
+                "expected at least one option in @serde(...)",
+            ));
+        }
+        Ok(attrs)
+    }
+
+    fn serde_ref(&mut self) -> Fallible<SerdeRef> {
+        self.expect("=")?;
+        if self.token().kind == Kind::String {
+            let span = self.token().span;
+            let Literal::String(raw) = lexer::literal(self.bump(), self.source, false)? else {
+                unreachable!()
+            };
+            if raw.is_empty() {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    span,
+                    "@serde function or module reference must be nonempty",
+                ));
+            }
+            if raw.contains("::") {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    span,
+                    format!(
+                        "invalid function path {raw:?} in @serde attribute; use '.' for module paths"
+                    ),
+                ));
+            }
+            let normalized = raw.replace('.', "::");
+            return Ok(SerdeRef {
+                name: Name {
+                    public: false,
+                    text: normalized,
+                    span,
+                },
+                quoted: true,
+            });
+        }
+        let mut first = self.name()?;
+        if self.eat(".") {
+            let second = self.name()?;
+            first.span.end = second.span.end;
+            first.text = format!("{}::{}", first.text, second.text);
+        }
+        Ok(SerdeRef {
+            name: first,
+            quoted: false,
+        })
+    }
+
+    fn serde_default(&mut self, key_span: Span) -> Fallible<SerdeDefault> {
+        if !self.eat("=") {
+            return Ok(SerdeDefault::Trait(key_span));
+        }
+        self.serde_default_value()
+    }
+
+    fn serde_default_value(&mut self) -> Fallible<SerdeDefault> {
+        let start = self.token().span.start;
+        if self.eat("[") {
+            self.expect("]")?;
+            return Ok(SerdeDefault::EmptyArray(self.span(start)));
+        }
+        if self.eat("true") {
+            return Ok(SerdeDefault::Literal(Literal::Bool(true), self.span(start)));
+        }
+        if self.eat("false") {
+            return Ok(SerdeDefault::Literal(
+                Literal::Bool(false),
+                self.span(start),
+            ));
+        }
+        if self.eat("None") {
+            return Ok(SerdeDefault::NoneValue(self.span(start)));
+        }
+        if self.at("Some") && self.next_text() == "(" {
+            self.bump();
+            self.expect("(")?;
+            let inner = self.nested(Self::serde_default_value)?;
+            self.expect(")")?;
+            return Ok(SerdeDefault::SomeValue(Box::new(inner), self.span(start)));
+        }
+        if self.token().kind == Kind::String {
+            let span = self.token().span;
+            let Literal::String(raw) = lexer::literal(self.bump(), self.source, false)? else {
+                unreachable!()
+            };
+            return Ok(SerdeDefault::Quoted {
+                raw,
+                resolution: SerdeQuotedResolution::Unlinked,
+                span,
+            });
+        }
+        if self.token().kind == Kind::Char {
+            let span = self.token().span;
+            let lit = lexer::literal(self.bump(), self.source, false)?;
+            return Ok(SerdeDefault::Literal(lit, span));
+        }
+        if self.at("-") || matches!(self.token().kind, Kind::Int | Kind::Float) {
+            let negative = self.eat("-");
+            let kind = self.token().kind;
+            if negative && !matches!(kind, Kind::Int | Kind::Float) {
+                return self.error("expected a numeric literal after '-' in @serde(default = ...)");
+            }
+            let lit = lexer::literal(self.bump(), self.source, negative)?;
+            return Ok(SerdeDefault::Literal(lit, self.span(start)));
+        }
+        if self.token().kind == Kind::Ident {
+            let mut first = self.name()?;
+            if self.eat(".") {
+                let second = self.name()?;
+                first.span.end = second.span.end;
+                first.text = format!("{}::{}", first.text, second.text);
+            }
+            return Ok(SerdeDefault::Fn(first));
+        }
+        self.error(
+            "expected a literal, [], None, Some(...), or function name for @serde(default = ...)",
+        )
     }
     fn theorem(&mut self) -> Fallible<Theorem> {
         let axiom = self.at("axiom");
@@ -2138,7 +2638,16 @@ impl<'a> Parser<'a> {
             let param = p.type_param()?;
             if !param.constant && p.eat(":") {
                 loop {
-                    bounds.push((param.name.clone(), p.path()?));
+                    let bound = p.path()?;
+                    // A bound names a whole trait: `From[Int]` or
+                    // `Add[Rhs]` would need the argument (ADR 0104).
+                    if p.at("[") {
+                        return p.error(format!(
+                            "a bound names a trait without type arguments; '{}[...]' is not supported as a bound (ADR 0104)",
+                            bound.text
+                        ));
+                    }
+                    bounds.push((param.name.clone(), bound));
                     if !p.eat("+") {
                         break;
                     }
@@ -2806,7 +3315,25 @@ impl<'a> Parser<'a> {
                     } else {
                         self.name()?
                     };
-                    if self.eat("(") {
+                    // `s.parse[T]()`, `x.into[T]()` and `x.try_into[T]()` name
+                    // their target type (ADR 0104). They become intrinsic calls
+                    // whose first argument is the receiver.
+                    let type_args = if matches!(method.text.as_str(), "parse" | "into" | "try_into")
+                    {
+                        self.method_types()
+                    } else {
+                        vec![]
+                    };
+                    if !type_args.is_empty() {
+                        self.expect("(")?;
+                        let mut args = vec![lhs];
+                        args.extend(self.list(")", |p| p.expr(0, true))?);
+                        let name = Name {
+                            text: format!("@{}", method.text),
+                            ..method
+                        };
+                        Call(Callee { name, type_args }, args)
+                    } else if self.eat("(") {
                         let args = self.method_args(&mut method)?;
                         Method(Box::new(lhs), method, args)
                     } else {
@@ -2984,6 +3511,35 @@ impl<'a> Parser<'a> {
                         .unwrap()
                         .starts_with(char::is_uppercase))
         {
+            return types;
+        }
+        self.pos = pos;
+        if self.build_cst {
+            self.elements.truncate(mark);
+        } else {
+            self.heights.truncate(mark);
+        }
+        self.delimiters.truncate(level);
+        vec![]
+    }
+
+    /// `[T](` after `.parse`, `.into` or `.try_into`. A bracket holding a
+    /// local or constant name stays an index of the field (`x.parse[i](y)`).
+    fn method_types(&mut self) -> Vec<Type> {
+        let (pos, mark, level) = (self.pos, self.mark(), self.delimiters.len());
+        let types = self.call_types(
+            &Name {
+                text: String::new(),
+                public: false,
+                span: Span::default(),
+            },
+            false,
+        );
+        let indexes = types.iter().any(|t| {
+            matches!(t, Type::Named(n, args) if args.is_empty()
+                && (self.locals.contains(&n.text) || self.const_names.contains(&n.text)))
+        });
+        if !indexes {
             return types;
         }
         self.pos = pos;
@@ -3198,6 +3754,28 @@ impl<'a> Parser<'a> {
             name.text.push_str(&method.text);
             return Ok(name);
         }
+        // `T.default()`, `P.parse(text)` and `P.from(value)` call a static
+        // method of a standard trait (ADR 0104) on a type or type parameter.
+        // Like `P.try_from`, the callee is spelled `P@default`.
+        if in_expression
+            && name
+                .text
+                .rsplit("::")
+                .next()
+                .unwrap()
+                .starts_with(char::is_uppercase)
+            && !self.locals.contains(&name.text)
+            && !self.const_names.contains(&name.text)
+            && matches!(self.next_text(), "default" | "parse" | "from")
+            && self.nth_text(2) == "("
+        {
+            self.bump();
+            let method = self.name()?;
+            name.span.end = method.span.end;
+            name.text.push('@');
+            name.text.push_str(&method.text);
+            return Ok(name);
+        }
         if name
             .text
             .rsplit("::")
@@ -3396,6 +3974,47 @@ fn checked_record(
     }
 }
 
+fn default_field_fn(
+    record: &Name,
+    generics: &[TypeParam],
+    field: &Name,
+    ty: &Type,
+    body: Expr,
+) -> Function {
+    let mut name = record.clone();
+    name.public = false;
+    name.text = format!("{}@default${}", record.text, field.text);
+    // Zero-width span at the end of the field name preserves file ownership
+    // without overwriting the field's hover/definition span in LSP.
+    name.span = Span {
+        start: field.span.end,
+        end: field.span.end,
+        file: field.span.file,
+    };
+    Function {
+        name,
+        test: false,
+        testing: None,
+        ghost: false,
+        lemma: false,
+        asynchronous: false,
+        extern_c: false,
+        generator: false,
+        // A default helper is never `@no_alloc` itself; a `@no_alloc`
+        // caller rejects the struct literal that would call it (ADR 0106).
+        no_alloc: false,
+        generics: generics.to_vec(),
+        bounds: vec![],
+        params: vec![],
+        result: Some(ty.clone()),
+        effects: EffectRow::default(),
+        requires: vec![],
+        ensures: vec![],
+        decreases: None,
+        body,
+    }
+}
+
 fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function, Impl) {
     let span = name.span;
     let named = |s: &str| Name {
@@ -3414,6 +4033,9 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         fields: vec![(field.clone(), ty(&base))],
         csv_names: Default::default(),
         json: Default::default(),
+        defaults: Default::default(),
+        serde: None,
+        serde_fields: Default::default(),
         cli: Default::default(),
         bitfield: None,
     };
@@ -3481,9 +4103,11 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
             generics: vec![],
             bounds: vec![],
             interface: None,
+            interface_args: vec![],
             associated: vec![],
             target: name,
             methods: vec![get],
+            derived: false,
         },
     )
 }

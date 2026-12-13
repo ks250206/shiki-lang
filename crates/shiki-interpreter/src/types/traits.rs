@@ -1,0 +1,986 @@
+//! Standard traits (ADR 0104). They live in the trait namespace like the
+//! `Send`/`Sync` markers and the `Reader`/`Writer` streams (ADR 0082), so
+//! they add no prelude type or value names and a source trait of the same
+//! name still shadows one. Their methods run under hook names (`@cmp`,
+//! `@add#F64`), so an inherent method such as `Duration.add` never collides
+//! with the implementation of `Add` for the same type.
+use super::*;
+
+/// Every standard trait, in documentation order.
+pub(crate) const STANDARD: &[&str] = &[
+    "Eq",
+    "Hash",
+    "Ord",
+    "Display",
+    "Default",
+    "From",
+    "TryFrom",
+    "Parse",
+    "Iterator",
+    "IntoIterator",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Rem",
+    "Neg",
+    "Index",
+    "Error",
+];
+
+/// The binary operators backed by a standard trait, with its method.
+pub(crate) const OPERATOR_TRAITS: &[(&str, &str, &str)] = &[
+    ("+", "Add", "add"),
+    ("-", "Sub", "sub"),
+    ("*", "Mul", "mul"),
+    ("/", "Div", "div"),
+    ("%", "Rem", "rem"),
+];
+
+/// The type argument of a generic standard trait inside its requirements.
+pub(crate) const ARGUMENT: &str = "@Arg";
+
+/// Whether a standard trait takes a type argument.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Arity {
+    None,
+    /// `Add[Rhs]`: the argument defaults to the implementing type.
+    Optional,
+    /// `From[T]`, `TryFrom[T]`, `Index[Idx]`.
+    Required,
+}
+
+pub(crate) fn trait_arity(name: &str) -> Arity {
+    match name {
+        "Add" | "Sub" | "Mul" | "Div" | "Rem" => Arity::Optional,
+        "From" | "TryFrom" | "Index" => Arity::Required,
+        _ => Arity::None,
+    }
+}
+
+/// The runtime name of a standard trait method: `@cmp`, or `@mul#F64` when
+/// the trait argument is not the implementing type itself.
+pub(crate) fn hook(method: &str, argument: Option<&str>) -> String {
+    match argument {
+        Some(key) => format!("@{method}#{key}"),
+        None => format!("@{method}"),
+    }
+}
+
+/// A trait bound `T: Ord` also provides the traits it requires.
+pub(crate) fn implies(bound: &str, required: &str) -> bool {
+    bound == required || (matches!(bound, "Ord" | "Hash") && required == "Eq")
+}
+
+impl Interface {
+    /// The interface of a standard trait. Its requirements use `Self` for
+    /// the implementing type and [`ARGUMENT`] for the trait argument.
+    pub(crate) fn standard(name: &str) -> Option<Self> {
+        let me = || Ty::Param("Self".into());
+        let arg = || Ty::Param(ARGUMENT.into());
+        let item = |i: &str| Ty::Projection("Self".into(), name.into(), i.into());
+        let f = |params: Vec<Ty>, result: Ty| Ty::pure_fn(params, Box::new(result));
+        // (method, receiver, provided, signature without the receiver)
+        type Method<'m> = (&'m str, bool, bool, Ty);
+        let (items, methods): (&[&str], Vec<Method>) = match name {
+            "Eq" => (
+                &[],
+                vec![
+                    ("eq", true, true, f(vec![me()], Ty::Bool)),
+                    ("ne", true, true, f(vec![me()], Ty::Bool)),
+                ],
+            ),
+            "Hash" => (&[], vec![("hash", true, true, f(vec![], Ty::Int))]),
+            "Ord" => (
+                &[],
+                vec![
+                    ("cmp", true, false, f(vec![me()], Ty::Int)),
+                    ("min", true, true, f(vec![me()], me())),
+                    ("max", true, true, f(vec![me()], me())),
+                    ("clamp", true, true, f(vec![me(), me()], me())),
+                ],
+            ),
+            "Display" => (&[], vec![("to_string", true, true, f(vec![], Ty::String))]),
+            "Default" => (&[], vec![("default", false, false, f(vec![], me()))]),
+            "From" => (&[], vec![("from", false, false, f(vec![arg()], me()))]),
+            "TryFrom" => (
+                &["Error"],
+                vec![(
+                    "try_from",
+                    false,
+                    false,
+                    f(
+                        vec![arg()],
+                        Ty::Result(Box::new(me()), Box::new(item("Error"))),
+                    ),
+                )],
+            ),
+            "Parse" => (
+                &["Error"],
+                vec![(
+                    "parse",
+                    false,
+                    false,
+                    f(
+                        vec![Ty::String],
+                        Ty::Result(Box::new(me()), Box::new(item("Error"))),
+                    ),
+                )],
+            ),
+            "Iterator" => (
+                &["Item"],
+                vec![(
+                    "next",
+                    true,
+                    false,
+                    f(
+                        vec![],
+                        Ty::Option(Box::new(Ty::Named(TUPLE.into(), vec![item("Item"), me()]))),
+                    ),
+                )],
+            ),
+            "IntoIterator" => (
+                &["Item"],
+                vec![(
+                    "into_iter",
+                    true,
+                    false,
+                    f(vec![], Ty::Iterator(Box::new(item("Item")))),
+                )],
+            ),
+            "Add" | "Sub" | "Mul" | "Div" | "Rem" => {
+                let method = OPERATOR_TRAITS
+                    .iter()
+                    .find(|(_, t, _)| *t == name)
+                    .unwrap()
+                    .2;
+                (
+                    &["Output"],
+                    vec![(method, true, false, f(vec![arg()], item("Output")))],
+                )
+            }
+            "Neg" => (
+                &["Output"],
+                vec![("neg", true, false, f(vec![], item("Output")))],
+            ),
+            "Index" => (
+                &["Output"],
+                vec![("index", true, false, f(vec![arg()], item("Output")))],
+            ),
+            "Error" => (
+                &[],
+                vec![
+                    ("message", true, false, f(vec![], Ty::String)),
+                    (
+                        "source",
+                        true,
+                        true,
+                        f(vec![], Ty::Option(Box::new(Ty::String))),
+                    ),
+                ],
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            intrinsic: false,
+            standard: true,
+            items: items.iter().map(|s| (*s).to_owned()).collect(),
+            public: true,
+            module: 0,
+            methods: methods
+                .into_iter()
+                .map(|(m, receiver, provided, signature)| {
+                    (
+                        m.to_owned(),
+                        Requirement {
+                            signature,
+                            receiver,
+                            provided,
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+}
+
+/// A built-in type usable as the target of a standard trait implementation
+/// whose argument is a local type, such as `impl Mul[Vec2] for F64`.
+pub(crate) fn builtin_target(name: &str) -> Option<Ty> {
+    Some(match name {
+        "Int" | "I64" => Ty::Int,
+        "F64" => Ty::F64,
+        "Bool" => Ty::Bool,
+        "Char" => Ty::Char,
+        "String" => Ty::String,
+        "Unit" => Ty::Unit,
+        _ => Ty::Fixed(Width::named(name)?),
+    })
+}
+
+/// The runtime owner name of a built-in target, matching [`builtin_target`].
+pub(crate) fn builtin_owner(ty: &Ty) -> Option<String> {
+    Some(match ty {
+        Ty::Int => "Int".into(),
+        Ty::F64 => "F64".into(),
+        Ty::Bool => "Bool".into(),
+        Ty::Char => "Char".into(),
+        Ty::String => "String".into(),
+        Ty::Unit => "Unit".into(),
+        Ty::Fixed(w) => format!("{w:?}"),
+        _ => return None,
+    })
+}
+
+/// The type descriptor of a concrete type: the runtime witness of a static
+/// call (`"Int"`, `"@::Pair[Int]"`) and the key of a trait argument.
+/// `None` when the type still mentions a parameter or is not describable.
+pub(crate) fn descriptor(ty: &Ty) -> Option<String> {
+    let list = |args: &[Ty]| -> Option<String> {
+        let parts = args.iter().map(descriptor).collect::<Option<Vec<_>>>()?;
+        Some(parts.join(","))
+    };
+    Some(match ty {
+        Ty::Named(n, args) if n == TUPLE => format!("@tuple[{}]", list(args)?),
+        Ty::Named(n, args) if args.is_empty() => n.clone(),
+        Ty::Named(n, args) => format!("{n}[{}]", list(args)?),
+        Ty::Array(t) => format!("Array[{}]", descriptor(t)?),
+        Ty::Option(t) => format!("Option[{}]", descriptor(t)?),
+        Ty::Set(t) => format!("Set[{}]", descriptor(t)?),
+        Ty::Deque(t) => format!("Deque[{}]", descriptor(t)?),
+        Ty::Result(a, b) => format!("Result[{},{}]", descriptor(a)?, descriptor(b)?),
+        Ty::Map(a, b) => format!("Map[{},{}]", descriptor(a)?, descriptor(b)?),
+        Ty::Narrow(d) => format!("{d:?}"),
+        Ty::Nat(n) => n.to_string(),
+        _ => builtin_owner(ty)?,
+    })
+}
+
+impl Globals<'_> {
+    /// Whether `name` resolves to the standard trait rather than a source
+    /// trait that shadows it.
+    pub(crate) fn standard(&self, name: &str) -> bool {
+        self.traits.get(name).is_some_and(|t| t.standard)
+    }
+
+    /// Whether a built-in type implements a standard trait. `None` for
+    /// nominal types and parameters, which the impl table decides.
+    fn builtin_implements(
+        &self,
+        ty: &Ty,
+        required: &str,
+        available: &[(Name, Name)],
+    ) -> Option<bool> {
+        let all = |items: &[&Ty]| {
+            items
+                .iter()
+                .all(|t| self.implements(t, required, available))
+        };
+        let structural = matches!(required, "Eq" | "Hash" | "Ord" | "Display" | "Default");
+        Some(match ty {
+            Ty::Param(_) | Ty::Dyn(..) | Ty::Var(_) | Ty::Projection(..) => return None,
+            Ty::Named(n, args) if n == TUPLE => structural && all(&args.iter().collect::<Vec<_>>()),
+            // Exact numbers keep their built-in operators and ordering
+            // (ADR 0086); operator and Ord bounds over them are Phase 2.
+            Ty::Named(n, args) if args.is_empty() && crate::value::exact_kind(n).is_some() => {
+                matches!(required, "Eq" | "Display")
+            }
+            Ty::Named(..) => return None,
+            Ty::Never => true,
+            Ty::Int => !matches!(
+                required,
+                "Iterator" | "IntoIterator" | "Index" | "Error" | "From" | "TryFrom"
+            ),
+            // Fixed-width and narrow values keep their built-in operators but
+            // satisfy no operator-trait bound yet: a generic body could not
+            // know their width on every target (ADR 0104).
+            Ty::Fixed(_) => matches!(
+                required,
+                "Eq" | "Hash" | "Ord" | "Display" | "Default" | "Parse"
+            ),
+            Ty::F64 => matches!(
+                required,
+                "Eq" | "Display"
+                    | "Default"
+                    | "Parse"
+                    | "Add"
+                    | "Sub"
+                    | "Mul"
+                    | "Div"
+                    | "Rem"
+                    | "Neg"
+            ),
+            Ty::Narrow(_) => matches!(required, "Eq" | "Display" | "Default" | "Parse"),
+            Ty::Bool => matches!(
+                required,
+                "Eq" | "Hash" | "Ord" | "Display" | "Default" | "Parse"
+            ),
+            Ty::Char => matches!(
+                required,
+                "Eq" | "Hash" | "Ord" | "Display" | "Default" | "Parse"
+            ),
+            Ty::String => matches!(
+                required,
+                "Eq" | "Hash" | "Ord" | "Display" | "Default" | "Parse" | "Add"
+            ),
+            Ty::Unit => matches!(required, "Eq" | "Hash" | "Ord" | "Display" | "Default"),
+            // Arrays and Option are not ordered keys (ADR 0091). Their
+            // Default values (`[]`, `None`) need no T: Default.
+            Ty::Array(t) | Ty::Option(t) => match required {
+                "Eq" | "Hash" | "Display" => all(&[t]),
+                "Default" => true,
+                _ => false,
+            },
+            Ty::Result(a, b) => matches!(required, "Eq" | "Hash" | "Display") && all(&[a, b]),
+            Ty::Set(t) => match required {
+                "Eq" | "Display" => all(&[t]),
+                "Default" => self.check_key(t, available, Span::default()).is_ok(),
+                _ => false,
+            },
+            Ty::Map(k, v) => match required {
+                "Eq" | "Display" => all(&[k, v]),
+                "Default" => self.check_key(k, available, Span::default()).is_ok(),
+                _ => false,
+            },
+            Ty::Deque(t) => matches!(required, "Eq" | "Display") && all(&[t]),
+            // Vectors and matrices (ADR 0107), structs of arrays (ADR 0109)
+            // and enum-indexed collections (ADR 0110) compare and print
+            // structurally, so a derived Eq or Display covers a field of
+            // these types. They are not hashed keys and have no Default.
+            Ty::Sized(t, _) | Ty::Soa(t) | Ty::EnumMap(_, t) => {
+                matches!(required, "Eq" | "Display") && all(&[t])
+            }
+            Ty::EnumSet(_) => matches!(required, "Eq" | "Display"),
+            // Quantities and complex numbers keep their built-in operators
+            // (ADR 0017); units are checked statically.
+            Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_)) => {
+                matches!(required, "Eq" | "Display")
+            }
+            Ty::Numeric(_) | Ty::Shape(..) => matches!(required, "Display"),
+            _ => false,
+        })
+    }
+
+    /// The associated type of a built-in implementation: `Int.Output` is
+    /// `Int`, `Int.Error` (Parse) is `String`.
+    pub(crate) fn builtin_item(&self, owner: &Ty, interface: &str, item: &str) -> Option<Ty> {
+        if !self.standard(interface) || self.builtin_implements(owner, interface, &[]) != Some(true)
+        {
+            return None;
+        }
+        match (interface, item) {
+            ("Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg", "Output") => Some(owner.clone()),
+            ("Parse" | "TryFrom", "Error") => Some(Ty::String),
+            _ => None,
+        }
+    }
+
+    /// Standard-trait part of [`Globals::implements`]: `Some` when decided.
+    pub(super) fn standard_implements(
+        &self,
+        ty: &Ty,
+        required: &str,
+        available: &[(Name, Name)],
+    ) -> Option<bool> {
+        if !self.standard(required) {
+            return None;
+        }
+        if let Ty::Param(param) = ty {
+            return Some(available.iter().any(|(p, b)| {
+                p.text == *param && self.standard(&b.text) && implies(&b.text, required)
+            }));
+        }
+        self.builtin_implements(ty, required, available)
+    }
+
+    /// A Map key or Set element (ADR 0104): a built-in hashable type or a
+    /// type that implements `Hash`, which requires a derived `Eq`.
+    pub fn check_key(&self, key: &Ty, available: &[(Name, Name)], span: Span) -> Fallible<()> {
+        let nominal = matches!(key, Ty::Named(n, _) if n != TUPLE);
+        if !nominal && !matches!(key, Ty::Param(_)) {
+            return key.check_key(span);
+        }
+        if self.standard("Hash") && self.implements(key, "Hash", available) {
+            return Ok(());
+        }
+        if !nominal {
+            return key.check_key(span);
+        }
+        Err(Diagnostic::new(
+            "SHK-T008",
+            span,
+            format!(
+                "expected an integer, Bool, Char, String or a type that implements Hash as collection key, found {key}; add @derive(Eq, Hash) to its declaration"
+            ),
+        ))
+    }
+
+    /// An ordered value for `<`, `sorted()` and heaps: the built-in ordered
+    /// keys of ADR 0091, or a type that implements `Ord`.
+    pub(crate) fn ordered(&self, ty: &Ty, available: &[(Name, Name)]) -> bool {
+        ty.ordered() || (self.standard("Ord") && self.implements(ty, "Ord", available))
+    }
+}
+
+fn mentions_param(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.substitute(&mut |t| {
+        found |= matches!(t, Ty::Param(_) | Ty::ConstParam(_));
+        None
+    });
+    found
+}
+
+impl<'a> Globals<'a> {
+    fn mentions_local(&self, ty: &Ty, span: Span) -> bool {
+        let mut found = false;
+        ty.substitute(&mut |t| {
+            if let Ty::Named(n, _) = t {
+                found |= self.owns(n, span);
+            }
+            None
+        });
+        // substitute() does not visit nominal types themselves.
+        if let Ty::Named(n, args) = ty {
+            found |= self.owns(n, span) || args.iter().any(|a| self.mentions_local(a, span));
+        }
+        found
+    }
+
+    /// Validate and register an implementation of a standard trait.
+    pub(super) fn standard_impl(
+        &mut self,
+        i: &'a Impl,
+        n: &Name,
+        names: &HashSet<String>,
+    ) -> Fallible<()> {
+        let name = n.text.as_str();
+        let interface = Interface::standard(name).expect("standard trait");
+        if matches!(name, "Eq" | "Hash") && !i.derived {
+            return Err(trait_error(
+                n,
+                format!(
+                    "{name} is structural and cannot be implemented by hand; add @derive({name}) to the declaration (ADR 0104)"
+                ),
+            ));
+        }
+        let mut params = HashSet::new();
+        for param in &i.generics {
+            unique(&mut params, param)?;
+            if param.text == "Self" || names.contains(&param.text) {
+                return Err(trait_error(param, "invalid or shadowed impl parameter"));
+            }
+        }
+        let target = &i.target.text;
+        let builtin = (!self.owners.contains_key(target))
+            .then(|| builtin_target(target))
+            .flatten();
+        let receiver = if let Some(ty) = &builtin {
+            if !i.generics.is_empty() {
+                return Err(trait_error(
+                    &i.target,
+                    "a built-in type takes no impl parameters",
+                ));
+            }
+            ty.clone()
+        } else {
+            if !self.owns(target, i.target.span) {
+                return Err(trait_error(
+                    &i.target,
+                    "impl requires a struct or enum defined in this module",
+                ));
+            }
+            if !self.const_slots[target]
+                .iter()
+                .copied()
+                .eq(i.generics.iter().map(|p| p.constant))
+            {
+                return Err(trait_error(
+                    &i.target,
+                    "impl must bind all receiver type parameters",
+                ));
+            }
+            Ty::Named(
+                target.clone(),
+                i.generics
+                    .iter()
+                    .map(|p| {
+                        if p.constant {
+                            Ty::ConstParam(p.text.clone())
+                        } else {
+                            Ty::Param(p.text.clone())
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let arity = trait_arity(name);
+        let argument = match (arity, i.interface_args.as_slice()) {
+            (Arity::None | Arity::Optional, []) => receiver.clone(),
+            (Arity::Optional | Arity::Required, [arg]) => {
+                self.ty(arg, TypeScope::plain(&i.generics))?
+            }
+            (Arity::Required, []) => {
+                return Err(trait_error(
+                    n,
+                    format!(
+                        "{name} needs a type argument, as in impl {name}[Int] for {}",
+                        display_name(target)
+                    ),
+                ));
+            }
+            _ => {
+                return Err(trait_error(
+                    n,
+                    format!("{name} takes at most one type argument"),
+                ));
+            }
+        };
+        let key =
+            if argument == receiver {
+                None
+            } else {
+                if mentions_param(&argument) {
+                    return Err(trait_error(
+                        n,
+                        "a trait argument cannot mention impl type parameters yet (ADR 0104)",
+                    ));
+                }
+                Some(descriptor(&argument).ok_or_else(|| {
+                    trait_error(n, format!("{argument} cannot be a trait argument"))
+                })?)
+            };
+        if builtin.is_some() {
+            if !matches!(name, "Add" | "Sub" | "Mul" | "Div" | "Rem") {
+                return Err(trait_error(
+                    &i.target,
+                    format!(
+                        "only binary operator traits (Add, Sub, Mul, Div, Rem) can be implemented for the built-in type {}",
+                        display_name(target)
+                    ),
+                ));
+            }
+            if key.is_none() || !self.mentions_local(&argument, n.span) {
+                return Err(trait_error(
+                    &i.target,
+                    format!(
+                        "an impl for the built-in type {} needs a trait argument defined in this module, as in impl Mul[Vec2] for F64",
+                        display_name(target)
+                    ),
+                ));
+            }
+        }
+        let owner = builtin
+            .as_ref()
+            .and_then(builtin_owner)
+            .unwrap_or_else(|| target.clone());
+        let slot = key
+            .as_ref()
+            .map_or_else(|| name.to_owned(), |k| format!("{name}#{k}"));
+        if self
+            .implemented
+            .entry(owner.clone())
+            .or_default()
+            .insert(slot.clone(), i)
+            .is_some()
+        {
+            return Err(trait_error(n, "duplicate trait implementation"));
+        }
+        let mut items = HashMap::new();
+        for (item, binding) in &i.associated {
+            if !interface.items.contains(&item.text) {
+                return Err(trait_error(item, "unknown associated type"));
+            }
+            let ty = self.ty(binding, TypeScope::plain(&i.generics))?;
+            self.copyable(&ty, item.span, "associated types must be copyable")?;
+            if items.insert(item.text.clone(), ty).is_some() {
+                return Err(trait_error(item, "duplicate associated type binding"));
+            }
+        }
+        if let Some(missing) = interface
+            .items
+            .iter()
+            .filter(|s| !items.contains_key(*s))
+            .min()
+        {
+            return Err(trait_error(
+                &i.target,
+                format!("missing associated type '{missing}'"),
+            ));
+        }
+        self.associated.insert((owner.clone(), slot), items.clone());
+        let hidden = i.generics.iter().filter(|g| !g.constant).count();
+        let mut defined = HashSet::new();
+        for m in &i.methods {
+            let method = &m.name.text;
+            let Some(req) = interface.methods.get(method) else {
+                return Err(trait_error(
+                    &m.name,
+                    format!("method '{method}' is not declared in {name}"),
+                ));
+            };
+            if !defined.insert(method.clone()) {
+                return Err(trait_error(&m.name, format!("duplicate member '{method}'")));
+            }
+            let sig = self.signature(m, true, items.clone())?;
+            let expected = req.with_argument(&receiver, Some(&items), &argument);
+            let Ty::Function(params, result, _) = &expected else {
+                unreachable!("method signature")
+            };
+            let has_self = m.params.first().is_some_and(|(p, _)| p.text == "self");
+            let declared = if req.receiver {
+                if !has_self || sig.params.first() != Some(&receiver) {
+                    return Err(trait_error(
+                        &m.name,
+                        "expected self with the implementing type",
+                    ));
+                }
+                &sig.params[1..]
+            } else {
+                if has_self {
+                    return Err(trait_error(
+                        &m.name,
+                        format!("'{method}' is a static method of {name}; remove self"),
+                    ));
+                }
+                &sig.params[..sig.params.len() - hidden]
+            };
+            if declared != params.as_slice() || sig.result != **result || !m.effects.is_empty() {
+                let shown = expected.to_string().replace("@Arg", "Rhs");
+                return Err(trait_error(
+                    &m.name,
+                    format!(
+                        "method '{method}' must match the trait signature {}: {shown}",
+                        display_name(name)
+                    ),
+                ));
+            }
+            let hook = Hook {
+                owner: owner.clone(),
+                name: hook(method, key.as_deref()),
+                receiver: req.receiver,
+            };
+            if self
+                .functions
+                .insert(hook.function(), self.signature(m, true, items.clone())?)
+                .is_some()
+            {
+                return Err(trait_error(&m.name, format!("duplicate member '{method}'")));
+            }
+            if req.receiver {
+                self.methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(hook.name.clone(), sig);
+            }
+            self.hooks.insert(std::ptr::from_ref(m) as usize, hook);
+        }
+        let mut missing = interface
+            .methods
+            .iter()
+            .filter(|(m, req)| !req.provided && !defined.contains(*m))
+            .map(|(m, _)| m.as_str())
+            .collect::<Vec<_>>();
+        missing.sort_unstable();
+        if let Some(m) = missing.first() {
+            return Err(trait_error(&i.target, format!("missing method '{m}'")));
+        }
+        Ok(())
+    }
+
+    /// Checks that need every implementation: `Ord` and `Hash` require
+    /// `Eq`, and a derive requires its trait of every field (ADR 0104).
+    pub(super) fn check_derived(&self, program: &Program) -> Fallible<()> {
+        for i in &program.impls {
+            let Some(n) = &i.interface else { continue };
+            if !self.standard(&n.text) {
+                continue;
+            }
+            let target = &i.target.text;
+            if matches!(n.text.as_str(), "Ord" | "Hash")
+                && !self
+                    .implemented
+                    .get(target)
+                    .is_some_and(|t| t.contains_key("Eq"))
+            {
+                return Err(trait_error(
+                    n,
+                    format!(
+                        "{} requires Eq; add @derive(Eq) to {}",
+                        n.text,
+                        display_name(target)
+                    ),
+                ));
+            }
+            if !i.derived || !matches!(n.text.as_str(), "Eq" | "Hash" | "Ord") {
+                continue;
+            }
+            let fields: Vec<(String, Ty)> = if let Some(fields) = self.records.get(target) {
+                let mut fields: Vec<_> = fields
+                    .iter()
+                    .filter(|(f, _)| !f.starts_with('@') || f.as_str() == "@inner")
+                    .map(|(f, t)| (f.clone(), t.clone()))
+                    .collect();
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                fields
+            } else {
+                self.enums[target]
+                    .iter()
+                    .flat_map(|tag| {
+                        self.variants[tag]
+                            .1
+                            .iter()
+                            .map(move |t| (display_name(tag), t.clone()))
+                    })
+                    .collect()
+            };
+            for (field, ty) in fields {
+                if self.implements(&ty, &n.text, &i.bounds) {
+                    continue;
+                }
+                let floating = {
+                    let mut found = false;
+                    ty.substitute(&mut |t| {
+                        found |= matches!(t, Ty::F64 | Ty::Narrow(_));
+                        None
+                    });
+                    found
+                };
+                let message = if floating && n.text == "Ord" {
+                    format!(
+                        "cannot derive Ord for {}: '{field}' has type {ty}, and F64 has no total order; implement Ord by hand, comparing with F64.total_cmp",
+                        display_name(target),
+                    )
+                } else if floating && n.text == "Hash" {
+                    format!(
+                        "cannot derive Hash for {}: '{field}' has type {ty}, and F64 has no hash consistent with ==; store an Int or String key (such as a fixed-point value) instead",
+                        display_name(target),
+                    )
+                } else {
+                    format!(
+                        "cannot derive {} for {}: '{field}' has type {ty}, which does not implement {}",
+                        n.text,
+                        display_name(target),
+                        n.text
+                    )
+                };
+                return Err(trait_error(n, message));
+            }
+        }
+        self.check_declared_keys(program)
+    }
+
+    /// Validate concrete `Map[K, V]` / `Set[K]` keys across all declarations
+    /// now that all trait implementations have been collected (ADR 0104).
+    fn check_declared_keys(&self, program: &Program) -> Fallible<()> {
+        fn visit(g: &Globals<'_>, ty: &Ty, span: Span) -> Fallible<()> {
+            match ty {
+                Ty::Map(k, v) => {
+                    if !mentions_param(k) {
+                        g.check_key(k, &[], span)?;
+                    }
+                    visit(g, k, span)?;
+                    visit(g, v, span)?;
+                }
+                Ty::Set(k) => {
+                    if !mentions_param(k) {
+                        g.check_key(k, &[], span)?;
+                    }
+                    visit(g, k, span)?;
+                }
+                Ty::Array(t)
+                | Ty::Option(t)
+                | Ty::Deque(t)
+                | Ty::BinaryHeap(t)
+                | Ty::Iterator(t)
+                | Ty::Shared(_, t) => visit(g, t, span)?,
+                Ty::Result(a, b) => {
+                    visit(g, a, span)?;
+                    visit(g, b, span)?;
+                }
+                Ty::Named(_, args) | Ty::Shape(_, args) => {
+                    for a in args {
+                        visit(g, a, span)?;
+                    }
+                }
+                Ty::Function(params, result, _) => {
+                    for p in params {
+                        visit(g, p, span)?;
+                    }
+                    visit(g, result, span)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        for s in &program.structs {
+            if let Some(fields) = self.records.get(&s.name.text) {
+                for (name, _) in &s.fields {
+                    if let Some(ty) = fields.get(&name.text) {
+                        visit(self, ty, name.span)?;
+                    }
+                }
+            }
+        }
+        for e in &program.enums {
+            for (v, _) in &e.variants {
+                if let Some((_, fields)) = self.variants.get(&v.text) {
+                    for ty in fields {
+                        visit(self, ty, v.span)?;
+                    }
+                }
+            }
+        }
+        for f in &program.functions {
+            if let Some(sig) = self.functions.get(&f.name.text) {
+                for ((n, _), ty) in f.params.iter().zip(&sig.params) {
+                    visit(self, ty, n.span)?;
+                }
+                visit(self, &sig.result, f.name.span)?;
+            }
+        }
+        for i in &program.impls {
+            let owner = i.target.text.as_str();
+            if let Some(methods) = self.methods.get(owner) {
+                for m in &i.methods {
+                    if let Some(sig) = methods.get(&m.name.text) {
+                        for ((n, _), ty) in m.params.iter().zip(&sig.params) {
+                            visit(self, ty, n.span)?;
+                        }
+                        visit(self, &sig.result, m.name.span)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Globals<'_> {
+    /// The runtime owner of a type that can carry trait implementations.
+    pub(crate) fn owner_of(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Named(n, _) if n != TUPLE => Some(n.clone()),
+            _ => builtin_owner(ty),
+        }
+    }
+
+    /// The implementations of a standard trait for `owner`: `None` for the
+    /// one whose argument is the implementing type, else the argument key.
+    pub(crate) fn slots(&self, owner: &str, interface: &str) -> Vec<Option<String>> {
+        let Some(table) = self.implemented.get(owner) else {
+            return vec![];
+        };
+        let mut slots: Vec<Option<String>> = table
+            .keys()
+            .filter_map(|k| {
+                if k == interface {
+                    Some(None)
+                } else {
+                    k.strip_prefix(interface)
+                        .and_then(|rest| rest.strip_prefix('#'))
+                        .map(|key| Some(key.to_owned()))
+                }
+            })
+            .collect();
+        slots.sort();
+        slots
+    }
+
+    /// An associated type of the implementation in `slot`, specialized to
+    /// the type arguments of `receiver`.
+    pub(crate) fn slot_item(
+        &self,
+        receiver: &Ty,
+        owner: &str,
+        slot: &str,
+        item: &str,
+    ) -> Option<Ty> {
+        let binding = self
+            .associated
+            .get(&(owner.to_owned(), slot.to_owned()))?
+            .get(item)?;
+        let args = match receiver {
+            Ty::Named(_, args) => args.as_slice(),
+            _ => &[],
+        };
+        let vars = &self.implemented.get(owner)?.get(slot)?.generics;
+        Some(binding.substitute(&mut |t| {
+            match t {
+                Ty::Param(n) | Ty::ConstParam(n) => vars
+                    .iter()
+                    .position(|p| p.text == *n)
+                    .and_then(|i| args.get(i).cloned()),
+                _ => None,
+            }
+        }))
+    }
+
+    /// The declared type parameters of a struct or enum.
+    pub(crate) fn type_parameters(&self, name: &str) -> Option<&[String]> {
+        self.parameters.get(name).map(Vec::as_slice)
+    }
+
+    /// Whether the head of `ty` implements a standard trait. Type arguments
+    /// are checked later through an obligation.
+    pub(crate) fn head_implements(
+        &self,
+        ty: &Ty,
+        interface: &str,
+        available: &[(Name, Name)],
+    ) -> bool {
+        if !self.standard(interface) {
+            return false;
+        }
+        match ty {
+            Ty::Named(n, _) if n != TUPLE && crate::value::exact_kind(n).is_none() => self
+                .implemented
+                .get(n)
+                .is_some_and(|t| t.contains_key(interface)),
+            Ty::Named(_, args) => {
+                matches!(interface, "Eq" | "Hash" | "Ord" | "Display" | "Default")
+                    && args.iter().all(|a| {
+                        matches!(a, Ty::Var(_)) || self.head_implements(a, interface, available)
+                    })
+            }
+            Ty::Array(_) | Ty::Option(_) => {
+                matches!(interface, "Eq" | "Hash" | "Display" | "Default")
+            }
+            Ty::Result(..) => matches!(interface, "Eq" | "Hash" | "Display"),
+            Ty::Map(..) | Ty::Set(_) => matches!(interface, "Eq" | "Display" | "Default"),
+            _ => self.implements(ty, interface, available),
+        }
+    }
+}
+
+/// Whether a builtin conversion `From`/`TryFrom` exists (ADR 0104): exact
+/// widening into `Int` and `F64`, and checked narrowing between `Int` and
+/// every fixed-width integer.
+pub(crate) fn builtin_conversion(from: &Ty, to: &Ty, fallible: bool) -> bool {
+    let small = |w: &Width| {
+        matches!(
+            w,
+            Width::U8 | Width::U16 | Width::U32 | Width::I8 | Width::I16 | Width::I32
+        )
+    };
+    match (from, to, fallible) {
+        (Ty::Fixed(w), Ty::Int | Ty::F64, false) => small(w),
+        (Ty::Char, Ty::String, false) => true,
+        (Ty::Int, Ty::Fixed(_), true) | (Ty::Fixed(_), Ty::Int, true) => true,
+        (Ty::Fixed(a), Ty::Fixed(b), true) => a != b,
+        _ => false,
+    }
+}
+
+impl Globals<'_> {
+    /// A key type written in a declaration. Implementations may not be
+    /// collected yet, so a nominal or parameter key is accepted here and
+    /// checked where a Map or Set is created (ADR 0104).
+    pub(super) fn declared_key(&self, key: &Ty, span: Span) -> Fallible<()> {
+        match key {
+            Ty::Named(n, _) if n != TUPLE => Ok(()),
+            Ty::Param(_) => Ok(()),
+            _ => key.check_key(span),
+        }
+    }
+}

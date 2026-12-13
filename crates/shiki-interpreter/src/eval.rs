@@ -437,6 +437,7 @@ impl Checked<'_> {
             measures: vec![],
             numeric_cache: HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         }
         .invoke(sig.function, vec![]);
         // Every task scope has joined. Temporary entries the program did not
@@ -576,6 +577,7 @@ impl Checked<'_> {
             measures: vec![],
             numeric_cache: HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         }
         .invoke(f, args);
         #[cfg(target_family = "wasm")]
@@ -599,6 +601,131 @@ impl Checked<'_> {
             ));
         }
         result
+    }
+
+    /// Compile-time verification of default field values on guarded structs
+    /// with `invariant` clauses (ADR 0111).
+    pub(crate) fn verify_default_invariants(&self) -> Fallible<()> {
+        for s in &self.program.structs {
+            if !self.globals.guarded(&s.name.text) || !s.generics.is_empty() {
+                continue;
+            }
+            let all_defaulted = !s.fields.is_empty()
+                && s.defaults.len() == s.fields.len()
+                && s.fields
+                    .iter()
+                    .all(|(f, _)| s.defaults.contains_key(&f.text));
+            let derived_default = self.program.impls.iter().any(|i| {
+                i.derived
+                    && i.target.text == s.name.text
+                    && i.interface.as_ref().is_some_and(|n| n.text == "Default")
+            });
+            if !all_defaulted && !derived_default {
+                continue;
+            }
+            let try_from = self
+                .globals
+                .functions
+                .get(&format!("{}@try_from", s.name.text))
+                .expect("guarded record has @try_from")
+                .function;
+            let eval_fn = |f: &Function, args: Vec<Value>| -> Fallible<Value> {
+                let mut sink = std::io::sink();
+                Vm {
+                    globals: &self.globals,
+                    #[cfg(not(target_family = "wasm"))]
+                    control: crate::host::Control::default(),
+                    cells: None,
+                    widgets: None,
+                    captures: &self.captures,
+                    out: &mut sink,
+                    #[cfg(not(target_family = "wasm"))]
+                    policy: &crate::Policy::default(),
+                    depth: 0,
+                    expr_depth: 0,
+                    console: vec![],
+                    handlers: vec![],
+                    measures: vec![],
+                    numeric_cache: HashMap::new(),
+                    envs: Vec::new(),
+                    fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
+                }
+                .invoke(f, args)
+            };
+            let field_values: Vec<Value> = if derived_default {
+                let default_fn = self
+                    .globals
+                    .functions
+                    .get(&format!("{}.@default", s.name.text))
+                    .expect("derived Default has .@default")
+                    .function;
+                let value = eval_fn(default_fn, vec![]).map_err(|d| {
+                    Diagnostic::new(
+                        "SHK-T012",
+                        s.name.span,
+                        format!(
+                            "could not evaluate default field values for {}: {}",
+                            crate::types::display_name(&s.name.text),
+                            d.message
+                        ),
+                    )
+                })?;
+                let Value::Record(_, map, _) = value else {
+                    unreachable!("Default for record produces a record");
+                };
+                s.fields.iter().map(|(f, _)| map[&f.text].clone()).collect()
+            } else {
+                let mut vals = Vec::with_capacity(s.fields.len());
+                for (f, _) in &s.fields {
+                    let helper = self
+                        .globals
+                        .functions
+                        .get(&format!("{}@default${}", s.name.text, f.text))
+                        .expect("defaulted field has helper")
+                        .function;
+                    let v = eval_fn(helper, vec![]).map_err(|d| {
+                        Diagnostic::new(
+                            "SHK-T012",
+                            s.name.span,
+                            format!(
+                                "could not evaluate default for '{}.{}': {}",
+                                crate::types::display_name(&s.name.text),
+                                f.text,
+                                d.message
+                            ),
+                        )
+                    })?;
+                    vals.push(v);
+                }
+                vals
+            };
+            let checked = eval_fn(try_from, field_values).map_err(|d| {
+                Diagnostic::new(
+                    "SHK-T012",
+                    s.name.span,
+                    format!(
+                        "could not verify invariant for default field values of {}: {}",
+                        crate::types::display_name(&s.name.text),
+                        d.message
+                    ),
+                )
+            })?;
+            match checked {
+                Value::Variant(tag, _, _) if tag == "Ok" => {}
+                Value::Variant(tag, _, _) if tag == "Err" => {
+                    return Err(Diagnostic::new(
+                        "SHK-T012",
+                        s.name.span,
+                        format!(
+                            "default field values for {} violate its invariant",
+                            crate::types::display_name(&s.name.text)
+                        ),
+                    ));
+                }
+                _ => unreachable!("@try_from returns Result"),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -627,6 +754,69 @@ fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible
     Ok(())
 }
 
+const INVARIANT_STEP_BUDGET: u32 = 10_000;
+const INVARIANT_COLLECTION_LIMIT: usize = 4_096;
+const INVARIANT_STRING_LIMIT: usize = 65_536;
+const INVARIANT_BYTES_LIMIT: usize = 262_144;
+
+fn comptime_oom(span: Span) -> Exit {
+    Diagnostic::new(
+        "SHK-R009",
+        span,
+        "compile-time invariant check exceeded allocation limit",
+    )
+    .into()
+}
+
+fn value_bytes(val: &Value, budget: &mut usize) -> bool {
+    let charge = |b: &mut usize, n: usize| -> bool {
+        *b = b.saturating_add(n);
+        *b <= INVARIANT_BYTES_LIMIT
+    };
+    match val {
+        Value::Lit(Literal::String(s)) => {
+            s.len() <= INVARIANT_STRING_LIMIT && charge(budget, s.len().max(16))
+        }
+        Value::Array(b, _) => {
+            if b.len() > INVARIANT_COLLECTION_LIMIT || !charge(budget, b.len().saturating_mul(8)) {
+                return false;
+            }
+            match b {
+                crate::array::Buffer::Values(xs) => xs.iter().all(|v| value_bytes(v, budget)),
+                crate::array::Buffer::Packed(_) => true,
+            }
+        }
+        Value::Map(m, _) => {
+            m.len() <= INVARIANT_COLLECTION_LIMIT
+                && charge(budget, m.len().saturating_mul(16))
+                && m.values().all(|v| value_bytes(v, budget))
+        }
+        Value::Set(s) => {
+            s.len() <= INVARIANT_COLLECTION_LIMIT && charge(budget, s.len().saturating_mul(16))
+        }
+        Value::Queue(q, _) => {
+            q.len() <= INVARIANT_COLLECTION_LIMIT && charge(budget, q.len().saturating_mul(16))
+        }
+        Value::Record(_, fields, _) => {
+            charge(budget, fields.len().saturating_mul(8))
+                && fields.values().all(|v| value_bytes(v, budget))
+        }
+        Value::Variant(_, fields, _) => {
+            charge(budget, fields.len().saturating_mul(8))
+                && fields.iter().all(|v| value_bytes(v, budget))
+        }
+        _ => charge(budget, 8),
+    }
+}
+
+fn check_comptime_size(val: &Value, span: Span) -> Result<(), Exit> {
+    let mut used = 0usize;
+    if !value_bytes(val, &mut used) {
+        return Err(comptime_oom(span));
+    }
+    Ok(())
+}
+
 struct Vm<'a> {
     #[cfg(not(target_family = "wasm"))]
     control: crate::host::Control,
@@ -645,6 +835,9 @@ struct Vm<'a> {
     handlers: Vec<(String, Value)>,
     numeric_cache: numeric::Cache,
     envs: Vec<Env>,
+    /// Deterministic step & size budget used during compile-time invariant
+    /// validation on both native and wasm targets (ADR 0111).
+    fuel: Option<std::cell::Cell<u32>>,
 }
 
 impl Vm<'_> {
@@ -798,12 +991,22 @@ impl Vm<'_> {
 impl<'a> Operations for Vm<'a> {
     type Error = Exit;
     fn check_cancelled(&self, span: Span) -> Result<(), Exit> {
+        self.consume_fuel(span)?;
         #[cfg(not(target_family = "wasm"))]
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", span, "task cancelled").into());
         }
         #[cfg(target_family = "wasm")]
         crate::portable::check(span)?;
+        Ok(())
+    }
+    fn comptime_budget(&self) -> bool {
+        self.fuel.is_some()
+    }
+    fn check_comptime_len(&self, len: usize, span: Span) -> Result<(), Exit> {
+        if self.fuel.is_some() && len > INVARIANT_COLLECTION_LIMIT {
+            return Err(comptime_oom(span));
+        }
         Ok(())
     }
     type Producer = generator::Machine<'a>;
@@ -837,6 +1040,19 @@ impl<'a> Operations for Vm<'a> {
         consume: impl FnMut(&mut Self, Value) -> Result<bool, Exit>,
     ) -> Result<(), Exit> {
         generator::traverse(self, pipeline, span, consume)
+    }
+
+    fn call_method(&mut self, base: Value, name: &str, args: Vec<Value>, span: Span) -> Eval {
+        let name = Name {
+            public: false,
+            text: name.into(),
+            span,
+        };
+        self.method(base, &name, args, span)
+    }
+
+    fn arithmetic(&mut self, left: Value, op: &str, right: Value, span: Span) -> Eval {
+        Ok(crate::standard::exact::binary(left, op, right, span)?)
     }
 
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Eval {
@@ -911,6 +1127,8 @@ impl Vm<'_> {
         let owner = match &base {
             Value::Record(name, ..) => Some(name.as_str()),
             Value::Variant(tag, ..) => self.globals.variant_owner(tag),
+            // Standard-trait impls for built-in targets (ADR 0104).
+            Value::Lit(l) if crate::hooks::is_hook(op) => crate::hooks::literal_owner(l),
             _ => None,
         };
         if let Some(sig) = owner
@@ -924,6 +1142,41 @@ impl Vm<'_> {
             && let Some(identity) = self.globals.identities.get(&name.span)
         {
             args.push(Value::Lit(identity.clone()));
+        }
+        if self.fuel.is_some() {
+            match (op, &base, args.as_slice()) {
+                ("concat" | "extend", Value::Array(a, _), [Value::Array(b, _)]) => {
+                    if a.len().saturating_add(b.len()) > INVARIANT_COLLECTION_LIMIT {
+                        return Err(comptime_oom(span));
+                    }
+                    let mut used = 0usize;
+                    if !value_bytes(&base, &mut used) || !value_bytes(&args[0], &mut used) {
+                        return Err(comptime_oom(span));
+                    }
+                }
+                ("repeat", Value::Lit(Literal::String(s)), [Value::Lit(Literal::Int(n))])
+                    if *n > 0 && s.len().saturating_mul(*n as usize) > INVARIANT_STRING_LIMIT =>
+                {
+                    return Err(comptime_oom(span));
+                }
+                ("join", Value::Array(xs, _), [Value::Lit(Literal::String(sep))]) => {
+                    let mut total = xs.len().saturating_sub(1).saturating_mul(sep.len());
+                    if total > INVARIANT_STRING_LIMIT {
+                        return Err(comptime_oom(span));
+                    }
+                    if let crate::array::Buffer::Values(items) = xs {
+                        for item in items.iter() {
+                            if let Value::Lit(Literal::String(s)) = item {
+                                total = total.saturating_add(s.len());
+                                if total > INVARIANT_STRING_LIMIT {
+                                    return Err(comptime_oom(span));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         self.builtin(base, op, args, span)
     }
@@ -1167,12 +1420,41 @@ impl Vm<'_> {
                     return Ok(false);
                 }
                 let rhs = self.expr(rhs, env)?;
+                if self.fuel.is_some()
+                    && let (Value::Lit(Literal::String(lhs)), Value::Lit(Literal::String(added))) =
+                        (lookup(env, name), &rhs)
+                    && lhs.len().saturating_add(added.len()) > INVARIANT_STRING_LIMIT
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-R009",
+                        value.span,
+                        "compile-time invariant check exceeded allocation limit",
+                    )
+                    .into());
+                }
                 lookup(env, name).string_append_in_place(rhs);
                 Ok(true)
             }
             SelfMut::Method(op, args) => match (lookup(env, name), op, args.len()) {
                 (Value::Array(..), "push" | "concat" | "extend", 1) => {
                     let arg = self.expr(&args[0], env)?;
+                    if self.fuel.is_some()
+                        && let Value::Array(lhs, _) = lookup(env, name)
+                    {
+                        let added = match (op, &arg) {
+                            ("push", _) => 1,
+                            ("concat" | "extend", Value::Array(rhs, _)) => rhs.len(),
+                            _ => 0,
+                        };
+                        if lhs.len().saturating_add(added) > INVARIANT_COLLECTION_LIMIT {
+                            return Err(Diagnostic::new(
+                                "SHK-R009",
+                                value.span,
+                                "compile-time invariant check exceeded allocation limit",
+                            )
+                            .into());
+                        }
+                    }
                     lookup(env, name).grow_in_place(op, arg, value.span)?;
                     Ok(true)
                 }
@@ -1268,7 +1550,24 @@ impl Vm<'_> {
         Ok(true)
     }
 
+    fn consume_fuel(&self, span: Span) -> Result<(), Exit> {
+        if let Some(fuel) = &self.fuel {
+            let remaining = fuel.get();
+            if remaining == 0 {
+                return Err(Diagnostic::new(
+                    "SHK-R009",
+                    span,
+                    "compile-time invariant check exceeded step budget",
+                )
+                .into());
+            }
+            fuel.set(remaining - 1);
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
+        self.consume_fuel(expr.span)?;
         #[cfg(not(target_family = "wasm"))]
         self.visit(expr, env)?;
         #[cfg(target_family = "wasm")]
@@ -1282,6 +1581,11 @@ impl Vm<'_> {
             self.eval(expr, env)
         };
         self.expr_depth -= 1;
+        if self.fuel.is_some()
+            && let Ok(ref value) = res
+        {
+            check_comptime_size(value, expr.span)?;
+        }
         res
     }
 
@@ -1296,10 +1600,17 @@ impl Vm<'_> {
             && let Some(schema) = self.globals.codecs.get(&n.span)
         {
             if crate::standard::is_format(&n.text) {
-                return Ok(crate::standard::convert(schema, &n.text, &args[0], span)?);
+                return crate::standard::convert(self, schema, &n.text, &args[0], span);
             }
-            let columns = self.globals.csv_columns(&n.text, schema);
-            return Ok(schema.run_args(&n.text, &args, columns, span)?);
+            return schema.run_args(self, &n.text, &args, span);
+        }
+        if self.fuel.is_some()
+            && let Some(member) = n.text.strip_prefix("Random.")
+            && !member.starts_with("next_")
+            && let Some(Value::Lit(Literal::Int(count))) = args.get(1)
+            && *count > INVARIANT_COLLECTION_LIMIT as i64
+        {
+            return Err(comptime_oom(span));
         }
         if n.text.contains('.')
             && let Some(result) = crate::standard::call(&n.text, &args, span)
@@ -1307,6 +1618,8 @@ impl Vm<'_> {
             return Ok(result?);
         }
         Ok(match n.text.as_str() {
+            "@static" => crate::hooks::static_call(self, args, span)?,
+            "@iterate" => crate::hooks::iterate(args, span)?,
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
             "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,
             "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),
@@ -1401,14 +1714,22 @@ impl Vm<'_> {
 
     fn eval(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         use ExprKind::*;
+        // The checker's elaboration of a standard-trait use (ADR 0104).
+        let globals = self.globals;
+        if !globals.rewrites.is_empty()
+            && let Some(replacement) = globals.rewrites.get(&(std::ptr::from_ref(expr) as usize))
+        {
+            return self.eval(replacement, env);
+        }
         let span = expr.span;
         #[cfg(not(target_family = "wasm"))]
-        let fast_numeric = self.control.debugger.is_none()
+        let fast_numeric = self.fuel.is_none()
+            && self.control.debugger.is_none()
             && self.control.coverage.is_none()
             && self.control.deadlines.is_empty()
             && self.control.groups.is_empty();
         #[cfg(target_family = "wasm")]
-        let fast_numeric = true;
+        let fast_numeric = self.fuel.is_none();
         if matches!(expr.kind, For(..) | While(..))
             && fast_numeric
             && let Some(result) = numeric::run(
@@ -1490,6 +1811,7 @@ impl Vm<'_> {
                 #[cfg(target_family = "wasm")]
                 let no_dbg = true;
                 if no_dbg
+                    && !name.text.starts_with('@')
                     && let Var(v) = &base.kind
                     && args.iter().all(cannot_assign)
                     && matches!(
@@ -1578,6 +1900,7 @@ impl Vm<'_> {
                     Value::record(&name.text, values, span)?
                 }
             }
+            DefaultStruct(..) => unreachable!("elaborated by checker"),
             Update(_, fields, base) => {
                 let mut values = Vec::with_capacity(fields.len());
                 for (n, e) in fields {
@@ -1614,7 +1937,23 @@ impl Vm<'_> {
                     "&&" if !left.truth() => left,
                     "||" if left.truth() => left,
                     "&&" | "||" => self.expr(r, env)?,
-                    _ => crate::standard::exact::binary(left, op, self.expr(r, env)?, span)?,
+                    _ => {
+                        let right = self.expr(r, env)?;
+                        if self.fuel.is_some()
+                            && op == "+"
+                            && let (Value::Lit(Literal::String(a)), Value::Lit(Literal::String(b))) =
+                                (&left, &right)
+                            && a.len().saturating_add(b.len()) > INVARIANT_STRING_LIMIT
+                        {
+                            return Err(Diagnostic::new(
+                                "SHK-R009",
+                                span,
+                                "compile-time invariant check exceeded allocation limit",
+                            )
+                            .into());
+                        }
+                        crate::standard::exact::binary(left, op, right, span)?
+                    }
                 }
             }
             Block(stmts, tail) => self.block(stmts, tail.as_deref(), env)?,
@@ -1885,6 +2224,7 @@ impl Session {
             measures: vec![],
             numeric_cache: HashMap::new(),
             envs: Vec::new(),
+            fuel: None,
         };
         let new = &stmts[start..];
         let eval = if let (Some(_), Some((Statement::Discard(last), rest))) =
@@ -2002,9 +2342,9 @@ pub(crate) fn cannot_assign(e: &Expr) -> bool {
         ExprKind::Apply(f, args) | ExprKind::Method(f, _, args) => {
             cannot_assign(f) && args.iter().all(cannot_assign)
         }
-        ExprKind::Struct(_, fields) | ExprKind::Validated(_, fields) => {
-            fields.iter().all(|(_, v)| cannot_assign(v))
-        }
+        ExprKind::Struct(_, fields)
+        | ExprKind::Validated(_, fields)
+        | ExprKind::DefaultStruct(_, fields) => fields.iter().all(|(_, v)| cannot_assign(v)),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => cannot_assign(a) && cannot_assign(b),
         ExprKind::Field(a, _)
         | ExprKind::Unary(_, a)

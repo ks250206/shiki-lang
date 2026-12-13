@@ -5,6 +5,7 @@ mod ghost;
 mod no_alloc;
 mod shared;
 pub(crate) mod streams;
+mod traits;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{HashMap, HashSet};
@@ -115,6 +116,39 @@ impl Checked<'_> {
     /// (`shiki build --explain`, ADR 0105).
     pub fn copy_report(&self, include: &dyn Fn(usize) -> bool) -> Vec<crate::CopyNote> {
         crate::uniqueness::report(self, &self.definitions, include)
+    }
+
+    /// The checker's elaboration of a standard-trait use (ADR 0104): every
+    /// backend lowers this replacement instead of `e`.
+    pub fn rewrite(&self, e: &Expr) -> Option<&Expr> {
+        if self.globals.rewrites.is_empty() {
+            return None;
+        }
+        self.globals.rewrites.get(&(std::ptr::from_ref(e) as usize))
+    }
+
+    /// The runtime owner and hook name of a standard-trait impl method, and
+    /// whether it takes `self` (ADR 0104).
+    pub fn hook(&self, f: &Function) -> Option<(&str, &str, bool)> {
+        self.globals
+            .hooks
+            .get(&(std::ptr::from_ref(f) as usize))
+            .map(|h| (h.owner.as_str(), h.name.as_str(), h.receiver))
+    }
+
+    /// Trait default methods inherited by an impl: owner, method name and
+    /// the shared default body.
+    pub fn inherited(&self) -> impl Iterator<Item = (&str, &str, &Function)> {
+        self.globals
+            .inherited
+            .iter()
+            .map(|(owner, name, f)| (owner.as_str(), name.as_str(), *f))
+    }
+
+    /// The runtime owner of a type for standard-trait hooks: a nominal
+    /// type's name or a built-in target such as `F64`.
+    pub fn hook_owner(&self, ty: &Ty) -> Option<String> {
+        self.globals.owner_of(ty)
     }
 
     /// Free variables captured at this closure, including values forwarded
@@ -283,11 +317,19 @@ fn infer_program<'a>(
         .iter()
         .map(|f| (&globals.functions[&f.name.text], f.name.span.file != 0));
     let methods = program.impls.iter().flat_map(|i| {
-        i.methods
-            .iter()
-            .map(|m| (&globals.methods[&i.target.text][&m.name.text], false))
+        i.methods.iter().map(|m| {
+            let sig = match globals.hooks.get(&(std::ptr::from_ref(m) as usize)) {
+                Some(hook) if hook.receiver => &globals.methods[&hook.owner][&hook.name],
+                Some(hook) => &globals.functions[&hook.function()],
+                None => &globals.methods[&i.target.text][&m.name.text],
+            };
+            (sig, false)
+        })
     });
-    for (sig, imported) in functions.chain(methods) {
+    // A default method of a source trait is checked once, generically.
+    let defaults = globals.defaults.iter().map(|sig| (sig, false));
+    let mut rewrites = HashMap::new();
+    for (sig, imported) in functions.chain(methods).chain(defaults) {
         let f = sig.function;
         let mut required = std::collections::BTreeSet::new();
         for ty in sig.params.iter().chain([&sig.result]) {
@@ -309,7 +351,7 @@ fn infer_program<'a>(
                 globals: &globals,
                 result: sig.result.clone(),
                 scope: TypeScope::signature(sig),
-                bounds: &f.bounds,
+                bounds: sig.bounds,
                 closures: vec![],
                 captures: &mut captures,
                 comparisons: vec![],
@@ -353,6 +395,9 @@ fn infer_program<'a>(
                 dyn_markers: vec![],
                 dyn_coercions: vec![],
                 erased: false,
+                rewrites: HashMap::new(),
+                site: None,
+                witnesses: vec![],
             };
             let kind = if f.lemma { "lemma" } else { "ghost function" };
             if f.ghost && !f.effects.is_empty() {
@@ -454,6 +499,7 @@ fn infer_program<'a>(
                     ));
                 }
             }
+            rewrites.extend(checker.finish_rewrites()?);
             // A generic stream function's I/O is attributed to the caller
             // that chose the concrete handle (ADR 0082).
             for (ty, bound, span, row) in &checker.stream_calls {
@@ -509,20 +555,26 @@ fn infer_program<'a>(
             }
             for (span, key) in checker.heap_keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() && !key.ordered() {
+                if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
                     return Err(invalid(span, "heap ordering", &key));
                 }
             }
             for (span, op, key) in checker.ordered_keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() && !key.ordered() {
+                if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
                     return Err(invalid(span, &op, &key));
                 }
             }
-            for (span, key) in checker.keys {
+            for (span, key, sorted) in checker.keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() {
+                if key.ambiguous() {
+                    continue;
+                }
+                // A sorted collection orders built-in keys only (ADR 0104).
+                if sorted {
                     key.check_key(span)?;
+                } else {
+                    globals.check_key(&key, sig.bounds, span)?;
                 }
             }
             for (span, key, container) in checker.enum_sites {
@@ -551,7 +603,9 @@ fn infer_program<'a>(
                         ),
                     ));
                 }
-                if !globals.equatable(&ty, &mut HashSet::new()) {
+                if !globals.equatable(&ty, &mut HashSet::new())
+                    && !(globals.standard("Eq") && globals.implements(&ty, "Eq", sig.bounds))
+                {
                     return Err(invalid(span, "equality", &ty));
                 }
             }
@@ -724,6 +778,7 @@ fn infer_program<'a>(
         &definitions,
         &captures,
         &dyn_coercions,
+        &rewrites,
     )
     .into_iter();
     if let Some(first) = allocations.next() {
@@ -750,7 +805,9 @@ fn infer_program<'a>(
         .into_iter()
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
-    Ok(Checked {
+    globals.rewrites = rewrites;
+    check_default_cycles(program, &globals, &types)?;
+    let checked = Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
         proofs,
@@ -760,7 +817,374 @@ fn infer_program<'a>(
         types,
         definitions,
         trait_objects,
-    })
+    };
+    checked.verify_default_invariants()?;
+    Ok(checked)
+}
+
+/// Split a witness descriptor like `Wrap[A,B]` into `("Wrap", ["A", "B"])`.
+fn split_descriptor(desc: &str) -> (&str, Vec<&str>) {
+    let Some(open) = desc.find('[') else {
+        return (desc, vec![]);
+    };
+    let head = &desc[..open];
+    let inner = desc[open + 1..].strip_suffix(']').unwrap_or("");
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        args.push(&inner[start..]);
+    }
+    (head, args)
+}
+
+/// Evaluate a witness descriptor expression (string literal, witness `@T`, or `+`).
+fn resolve_witness(e: &Expr, witnesses: &HashMap<String, String>) -> Option<String> {
+    match &e.kind {
+        ExprKind::Lit(Literal::String(s)) => Some(s.clone()),
+        ExprKind::Var(n) => witnesses.get(&n.text).cloned(),
+        ExprKind::Binary(op, l, r) if op == "+" => Some(format!(
+            "{}{}",
+            resolve_witness(l, witnesses)?,
+            resolve_witness(r, witnesses)?
+        )),
+        _ => None,
+    }
+}
+
+fn witness_cache_key(witnesses: &HashMap<String, String>) -> String {
+    if witnesses.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<_> = witnesses.iter().collect();
+    pairs.sort_by_key(|(k, _)| *k);
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Reject cyclic struct default field values at compile time (ADR 0111),
+/// including cycles through closures, method calls, and generic `Default` wrappers.
+fn check_default_cycles(
+    program: &Program,
+    globals: &Globals<'_>,
+    types: &HashMap<Span, Ty>,
+) -> Fallible<()> {
+    let mut nodes: Vec<(&str, Span)> = Vec::new();
+    for s in &program.structs {
+        for (f, _) in &s.fields {
+            if let Some(&span) = s.defaults.get(&f.text) {
+                let helper = format!("{}@default${}", s.name.text, f.text);
+                if let Some((key, _)) = globals.functions.get_key_value(&helper) {
+                    nodes.push((key.as_str(), span));
+                }
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let node_set: HashSet<&str> = nodes.iter().map(|(k, _)| *k).collect();
+    let display_node = |key: &str| -> String {
+        if let Some((s, f)) = key.split_once("@default$") {
+            format!("{}.{f}", display_name(s))
+        } else {
+            display_name(key)
+        }
+    };
+
+    fn walk_static_default<'a>(
+        desc: &str,
+        globals: &'a Globals<'a>,
+        types: &HashMap<Span, Ty>,
+        node_set: &HashSet<&'a str>,
+        visited_fns: &mut HashSet<(String, String)>,
+        deps: &mut Vec<&'a str>,
+    ) {
+        if visited_fns.len() >= 256 {
+            return;
+        }
+        let (head, type_args) = split_descriptor(desc);
+        if head == "@tuple" {
+            for arg in type_args {
+                walk_static_default(arg, globals, types, node_set, visited_fns, deps);
+            }
+            return;
+        }
+        let default_name = format!("{head}.@default");
+        if let Some((key, sig)) = globals.functions.get_key_value(&default_name) {
+            let mut child_witnesses = HashMap::new();
+            let hidden: Vec<&str> = sig
+                .function
+                .params
+                .iter()
+                .filter_map(|(n, _)| n.text.starts_with('@').then_some(n.text.as_str()))
+                .collect();
+            for (param, arg) in hidden.into_iter().zip(type_args) {
+                child_witnesses.insert(param.to_owned(), arg.to_owned());
+            }
+            let visit_key = (key.clone(), witness_cache_key(&child_witnesses));
+            if visited_fns.insert(visit_key) {
+                collect_deps(
+                    &sig.function.body,
+                    globals,
+                    types,
+                    node_set,
+                    &child_witnesses,
+                    visited_fns,
+                    deps,
+                );
+            }
+        }
+    }
+
+    fn collect_deps<'a>(
+        e: &'a Expr,
+        globals: &'a Globals<'a>,
+        types: &HashMap<Span, Ty>,
+        node_set: &HashSet<&'a str>,
+        witnesses: &HashMap<String, String>,
+        visited_fns: &mut HashSet<(String, String)>,
+        deps: &mut Vec<&'a str>,
+    ) {
+        let e = globals
+            .rewrites
+            .get(&(std::ptr::from_ref(e) as usize))
+            .unwrap_or(e);
+        use ExprKind::*;
+        let mut go = |child: &'a Expr| {
+            collect_deps(
+                child,
+                globals,
+                types,
+                node_set,
+                witnesses,
+                visited_fns,
+                deps,
+            )
+        };
+        match &e.kind {
+            Call(callee, args) => {
+                for a in args {
+                    go(a);
+                }
+                let name = callee.text.as_str();
+                if let Some(&node) = node_set.get(name) {
+                    deps.push(node);
+                } else if name == "@static"
+                    && let [
+                        ty_arg,
+                        Expr {
+                            kind: Lit(Literal::String(hook)),
+                            ..
+                        },
+                        ..,
+                    ] = args.as_slice()
+                    && hook == "@default"
+                    && let Some(desc) = resolve_witness(ty_arg, witnesses)
+                {
+                    walk_static_default(&desc, globals, types, node_set, visited_fns, deps);
+                } else if visited_fns.len() < 256
+                    && let Some((key, sig)) = globals.functions.get_key_value(name)
+                {
+                    let mut child_witnesses = HashMap::new();
+                    for ((param, _), arg) in sig.function.params.iter().zip(args) {
+                        if param.text.starts_with('@')
+                            && let Some(val) = resolve_witness(arg, witnesses)
+                        {
+                            child_witnesses.insert(param.text.clone(), val);
+                        }
+                    }
+                    let visit_key = (key.clone(), witness_cache_key(&child_witnesses));
+                    if visited_fns.insert(visit_key) {
+                        collect_deps(
+                            &sig.function.body,
+                            globals,
+                            types,
+                            node_set,
+                            &child_witnesses,
+                            visited_fns,
+                            deps,
+                        );
+                    }
+                }
+            }
+            Method(base, method_name, args) => {
+                go(base);
+                for a in args {
+                    go(a);
+                }
+                if visited_fns.len() < 256
+                    && let Some(Ty::Named(owner, _)) = types.get(&base.span)
+                    && let Some(sig) = globals
+                        .methods
+                        .get(owner)
+                        .and_then(|m| m.get(&method_name.text))
+                {
+                    let visit_key = (format!("{owner}.{}", method_name.text), String::new());
+                    if visited_fns.insert(visit_key) {
+                        collect_deps(
+                            &sig.function.body,
+                            globals,
+                            types,
+                            node_set,
+                            &HashMap::new(),
+                            visited_fns,
+                            deps,
+                        );
+                    }
+                }
+            }
+            Apply(f, args) => {
+                go(f);
+                for a in args {
+                    go(a);
+                }
+            }
+            Array(xs) => {
+                for x in xs {
+                    go(x);
+                }
+            }
+            Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+                for (_, v) in fields {
+                    go(v);
+                }
+            }
+            Update(_, fields, base) => {
+                for (_, v) in fields {
+                    go(v);
+                }
+                go(base);
+            }
+            Index(a, b) | Binary(_, a, b) => {
+                go(a);
+                go(b);
+            }
+            If(c, y, n) => {
+                go(c);
+                go(y);
+                if let Some(n) = n {
+                    go(n);
+                }
+            }
+            While(c, _, body) | For(_, c, _, body) => {
+                go(c);
+                go(body);
+            }
+            Match(v, arms) => {
+                go(v);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        go(g);
+                    }
+                    go(&arm.body);
+                }
+            }
+            Block(stmts, tail) => {
+                for stmt in stmts {
+                    match stmt {
+                        Statement::Assert(v)
+                        | Statement::Bind(_, _, v)
+                        | Statement::Let { value: v, .. }
+                        | Statement::Discard(v) => go(v),
+                        Statement::Assign(_, path, _, v) => {
+                            for step in path {
+                                if let Place::Index(i) = step {
+                                    go(i);
+                                }
+                            }
+                            go(v);
+                        }
+                    }
+                }
+                if let Some(t) = tail {
+                    go(t);
+                }
+            }
+            Closure(c) => go(&c.body),
+            Construct(_, x, _)
+            | Unary(_, x)
+            | Field(x, _)
+            | Try(x)
+            | Return(Some(x))
+            | Break(_, Some(x)) => go(x),
+            Quantifier(..) | Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
+        }
+    }
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let empty_witnesses = HashMap::new();
+    for &(node, _) in &nodes {
+        let sig = &globals.functions[node];
+        let mut visited_fns = HashSet::new();
+        let mut deps = Vec::new();
+        collect_deps(
+            &sig.function.body,
+            globals,
+            types,
+            &node_set,
+            &empty_witnesses,
+            &mut visited_fns,
+            &mut deps,
+        );
+        edges.insert(node, deps);
+    }
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    fn dfs<'a>(
+        u: &'a str,
+        span: Span,
+        edges: &HashMap<&'a str, Vec<&'a str>>,
+        state: &mut HashMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+        display_node: &dyn Fn(&str) -> String,
+    ) -> Fallible<()> {
+        state.insert(u, 1);
+        stack.push(u);
+        if let Some(nexts) = edges.get(u) {
+            for &v in nexts {
+                match state.get(v).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&n| n == v).unwrap();
+                        let cycle: Vec<String> = stack[start..]
+                            .iter()
+                            .chain([&v])
+                            .map(|n| display_node(n))
+                            .collect();
+                        return Err(Diagnostic::new(
+                            "SHK-C004",
+                            span,
+                            format!("cyclic default field value: {}", cycle.join(" -> ")),
+                        ));
+                    }
+                    0 => dfs(v, span, edges, state, stack, display_node)?,
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(u, 2);
+        Ok(())
+    }
+    for &(node, span) in &nodes {
+        if state.get(node).copied().unwrap_or(0) == 0 {
+            dfs(node, span, &edges, &mut state, &mut stack, &display_node)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) const MAX_TASKS: usize = 32;
@@ -806,7 +1230,7 @@ struct Checker<'a> {
     // Parameter types of `Db.*` calls and the spans whose rows are decoded (ADR 0102).
     db_inputs: Vec<(Span, Ty)>,
     db_tables: HashSet<Span>,
-    keys: Vec<(Span, Ty)>,
+    keys: Vec<(Span, Ty, bool)>,
     heap_keys: Vec<(Span, Ty)>,
     ordered_keys: Vec<(Span, String, Ty)>,
     enum_sites: Vec<(Span, Ty, &'static str)>,
@@ -848,6 +1272,11 @@ struct Checker<'a> {
     // Some expected type or coercion in this function mentioned a trait
     // object, even where no binding keeps it (`let _: dyn S = ...`).
     erased: bool,
+    // Standard-trait elaborations of this body (ADR 0104), by expression
+    // address; the expression being inferred; deferred witnesses.
+    rewrites: HashMap<usize, Expr>,
+    site: Option<(usize, Span)>,
+    witnesses: Vec<(String, Ty, Span)>,
 }
 
 // Builder methods that return their receiver's collection type.
@@ -952,10 +1381,23 @@ fn sized_item(item: Ty, mut dims: Vec<Ty>) -> Ty {
 }
 
 fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
+    // A user type gains an arithmetic operator through its trait (ADR 0104).
+    let hint = match t {
+        Ty::Named(n, _) if n != TUPLE && crate::value::exact_kind(n).is_none() => {
+            crate::types::OPERATOR_TRAITS
+                .iter()
+                .find(|(o, ..)| *o == op)
+                .map(|(_, interface, _)| format!("; implement {interface} for {t}"))
+        }
+        _ => None,
+    };
     Diagnostic::new(
         "SHK-T001",
         span,
-        format!("operator '{op}' is not defined for {t}"),
+        format!(
+            "operator '{op}' is not defined for {t}{}",
+            hint.unwrap_or_default()
+        ),
     )
 }
 
@@ -1288,6 +1730,7 @@ impl Checker<'_> {
 
     fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
         self.set_hint(expected);
+        self.conversion_hint(expr, expected);
         let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
             self.inf.unify(expected, &actual, expr.span)?;
@@ -1299,7 +1742,20 @@ impl Checker<'_> {
     /// steer literals and coercions. Unification stays with the caller.
     pub(super) fn hinted(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
         self.set_hint(expected);
+        self.conversion_hint(expr, expected);
         self.expr(expr)
+    }
+
+    /// `value.into()` and `value.try_into()` take their target from the
+    /// expected type (ADR 0104).
+    fn conversion_hint(&mut self, expr: &Expr, expected: &Ty) {
+        if self.hint.is_none()
+            && let ExprKind::Method(_, name, args) = &expr.kind
+            && args.is_empty()
+            && matches!(name.text.as_str(), "into" | "try_into")
+        {
+            self.hint = Some(self.inf.resolve(expected));
+        }
     }
 
     fn set_hint(&mut self, expected: &Ty) {
@@ -1381,6 +1837,21 @@ impl Checker<'_> {
                     .push((source.clone(), name.clone(), span));
                 self.dyn_coercions
                     .push((span, source.clone(), target.clone()));
+                for (marker, promised) in [("Send", markers.send), ("Sync", markers.sync)] {
+                    if promised {
+                        self.dyn_markers.push((span, source.clone(), marker));
+                    }
+                }
+                self.inf.copy_required.push((
+                    source,
+                    span,
+                    "a trait object cannot hold an affine value",
+                ));
+                Ok(target.clone())
+            }
+            _ if self.globals.standard(name)
+                && self.globals.implements(&source, name, self.bounds) =>
+            {
                 for (marker, promised) in [("Send", markers.send), ("Sync", markers.sync)] {
                     if promised {
                         self.dyn_markers.push((span, source.clone(), marker));
@@ -2526,6 +2997,7 @@ impl Checker<'_> {
     }
 
     fn call(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {
+        let here = self.site.take();
         let local = self.lookup(name)?;
         let enum_builtin = matches!(
             name.text.as_str(),
@@ -2536,6 +3008,11 @@ impl Checker<'_> {
                 | "EnumMap.from_fn"
                 | "EnumMap.filled"
         );
+        if local.is_none()
+            && let Some(result) = self.static_call(name, args, here)?
+        {
+            return Ok(result);
+        }
         if !name.type_args.is_empty()
             && (local.is_some()
                 || (!self.globals.functions.contains_key(&name.text) && !enum_builtin))
@@ -2649,7 +3126,8 @@ impl Checker<'_> {
         ) {
             arity(name, 0, args.len())?;
             let key = self.inf.fresh();
-            self.keys.push((name.span, key.clone()));
+            self.keys
+                .push((name.span, key.clone(), name.text.starts_with("Sorted")));
             return Ok(if name.text.ends_with("Map.new") {
                 Ty::Map(Box::new(key), Box::new(self.inf.fresh()))
             } else {
@@ -2771,8 +3249,23 @@ impl Checker<'_> {
             let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
             for arg in &args[1..] {
                 let ty = self.expr(arg)?;
+                let ty = self.inf.resolve(&ty);
                 if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
-                    return Err(invalid(arg.span, "format", &ty));
+                    // A user type or parameter that implements Display formats
+                    // as its string (ADR 0104); built-in arguments keep the
+                    // Edition 2026 scalar rule.
+                    let user = match &ty {
+                        Ty::Param(_) | Ty::Dyn(..) => true,
+                        Ty::Named(n, _) => n != TUPLE && crate::value::exact_kind(n).is_none(),
+                        _ => false,
+                    };
+                    if !user
+                        || !self.globals.standard("Display")
+                        || !self.globals.head_implements(&ty, "Display", self.bounds)
+                    {
+                        return Err(invalid(arg.span, "format", &ty));
+                    }
+                    self.display_argument(arg, &ty, true);
                 }
                 diverges |= ty == Ty::Never;
             }
@@ -2792,11 +3285,22 @@ impl Checker<'_> {
         }
         if print {
             arity(name, 1, args.len())?;
-            return Ok(if self.expr(&args[0])? == Ty::Never {
-                Ty::Never
-            } else {
-                Ty::Unit
-            });
+            let ty = self.expr(&args[0])?;
+            if self.globals.standard("Display") {
+                self.display_argument(&args[0], &ty, false);
+            }
+            return Ok(if ty == Ty::Never { Ty::Never } else { Ty::Unit });
+        }
+        if let Some(sig) = sig
+            && sig
+                .function
+                .params
+                .iter()
+                .any(|(p, _)| p.text.starts_with('@'))
+        {
+            self.ghost_reference(name, sig.function, false)?;
+            self.definitions.insert(name.span, sig.function.name.span);
+            return self.witnessed_call(name, sig, args, hint, here);
         }
         let ty = if let Some(sig) = sig {
             self.ghost_reference(name, sig.function, false)?;
@@ -3053,10 +3557,16 @@ impl Checker<'_> {
         {
             self.hint = Some(expected.clone());
         }
+        let here = self.site.take();
         let ty = self.expr(base)?;
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
         }
+        let ty = match self.trait_method(base, &ty, name, args, hint, here)? {
+            traits::Resolved::Done(result) => return Ok(result),
+            traits::Resolved::Receiver(receiver) => receiver,
+            traits::Resolved::No => ty,
+        };
         let method = match &ty {
             Ty::Named(record, _) => {
                 if let Some(sig) = self
@@ -3118,7 +3628,23 @@ impl Checker<'_> {
                         format!("method '{}' is private", name.text),
                     ));
                 }
-                Some(req.for_receiver(&ty, None))
+                let sig = req.for_receiver(&ty, None);
+                if self.globals.standard(interface) {
+                    let result =
+                        self.adopted(sig, hint, |c, ty| c.apply_declared(name, ty, args))?;
+                    let span = here.map_or(name.span, |(_, s)| s);
+                    let replacement = traits::method(
+                        self.elaborated(base),
+                        &crate::types::hook(&name.text, None),
+                        span,
+                        self.elaborated_all(args),
+                    );
+                    if let Some((site, _)) = here {
+                        self.rewrites.insert(site, replacement);
+                    }
+                    return Ok(result);
+                }
+                Some(sig)
             }
             _ => None,
         };
@@ -3346,7 +3872,7 @@ impl Checker<'_> {
                 let result = self.adopted(signature, hint, |c, ty| c.apply(name, ty, args))?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
-                    if !key.ordered() {
+                    if !self.globals.ordered(&key, self.bounds) {
                         return Err(invalid(name.span, &name.text, &key));
                     }
                 }
@@ -3368,15 +3894,19 @@ impl Checker<'_> {
                     ) => {
                         self.comparisons.push((name.span, *t.clone()));
                     }
+                    (Ty::Map(k, _), "insert" | "get" | "contains_key" | "remove")
+                    | (Ty::Set(k), "insert" | "contains" | "remove") => {
+                        self.keys.push((name.span, *k.clone(), false));
+                    }
                     (Ty::Iterator(t), "to_min_heap" | "to_max_heap") => {
                         self.heap_keys.push((name.span, *t.clone()));
                     }
                     (Ty::Iterator(t), "to_sorted_set") => {
-                        self.keys.push((name.span, *t.clone()));
+                        self.keys.push((name.span, *t.clone(), true));
                     }
                     (Ty::Iterator(_), "to_sorted_map") => {
                         if let Ty::Map(k, _) = &result {
-                            self.keys.push((name.span, *k.clone()));
+                            self.keys.push((name.span, *k.clone(), true));
                         }
                     }
                     (Ty::Iterator(t), "sum" | "product") => {
@@ -3648,6 +4178,7 @@ impl Checker<'_> {
             self.expect(right, &Ty::Bool)?;
             return Ok(lhs);
         }
+        let here = self.site.take();
         // An array literal operand takes the shape of a vector or matrix on
         // the other side (`v + [1.0, 0.0]`, ADR 0107).
         let literal = |e: &Expr| matches!(e.kind, ExprKind::Array(_));
@@ -3659,6 +4190,11 @@ impl Checker<'_> {
             let b = self.shaped_operand(right, &a)?;
             (a, b)
         };
+        // A user type's operator trait (ADR 0104) applies before the
+        // built-in element-by-element lifting, which never sees user types.
+        if let Some(result) = self.trait_binary(op, left, right, &a, &b, here)? {
+            return Ok(result);
+        }
         // Arrays, vectors and matrices combine element by element (ADR 0107).
         if elementwise::lifted(op) {
             let (ra, rb) = (self.inf.resolve(&a), self.inf.resolve(&b));
@@ -3813,6 +4349,18 @@ impl Checker<'_> {
                 }
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
+                    if sig
+                        .function
+                        .params
+                        .iter()
+                        .any(|(p, _)| p.text.starts_with('@'))
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            n.span,
+                            "a function with Default or Parse bounds must be called directly (ADR 0104)",
+                        ));
+                    }
                     if sig.function.asynchronous || sig.function.effects.tail.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-E001",
@@ -3844,7 +4392,10 @@ impl Checker<'_> {
                     owner
                 }
             },
-            Call(name, args) => self.call(name, args, hint.as_ref())?,
+            Call(name, args) => {
+                self.site = Some((traits::site(expr), span));
+                self.call(name, args, hint.as_ref())?
+            }
             Closure(c) => self.closure(span, c, hint.as_ref())?,
             Apply(f, args) => {
                 let ty = self.expr(f)?;
@@ -3858,9 +4409,11 @@ impl Checker<'_> {
                     args,
                 )?
             }
-            Method(base, name, args) => self
-                .method(base, name, args, hint.as_ref())
-                .map_err(|d| self.module_hint(d, expr))?,
+            Method(base, name, args) => {
+                self.site = Some((traits::site(expr), span));
+                self.method(base, name, args, hint.as_ref())
+                    .map_err(|d| self.module_hint(d, expr))?
+            }
             Array(items) if let Some(Ty::Sized(item, dims)) = &hint => {
                 self.sized_literal(items, item, dims, span)?
             }
@@ -3883,7 +4436,10 @@ impl Checker<'_> {
             }
             Index(base, index) => {
                 let ty = self.expr(base)?;
+                let custom =
+                    self.trait_index(base, index, &ty, Some((traits::site(expr), span)))?;
                 match self.inf.resolve(&ty) {
+                    _ if let Some(output) = custom => output,
                     Ty::EnumMap(key, val) => {
                         let idx = self.expect(index, &key)?;
                         if idx == Ty::Never { Ty::Never } else { *val }
@@ -3977,6 +4533,110 @@ impl Checker<'_> {
                     && !self.globals.has_type_name(&n.text) =>
             {
                 self.enum_map_literal(n, fields, span, hint.as_ref())?
+            }
+            DefaultStruct(n, fields) => {
+                self.record_literal(&n.text, n.span)?;
+                let record = self
+                    .globals
+                    .records
+                    .get(&n.text)
+                    .ok_or_else(|| unknown(n))?;
+                let mut seen = HashSet::new();
+                let mut diverges = false;
+                let owner = if n.type_args.is_empty() {
+                    self.globals.instantiate(&n.text, &mut self.inf)
+                } else {
+                    self.globals.ty(
+                        &Type::Named(n.name.clone(), n.type_args.clone()),
+                        self.scope,
+                    )?
+                };
+                if let Some(expected @ Ty::Named(record, _)) = &hint
+                    && *record == n.text
+                {
+                    self.inf.try_unify(expected, &owner);
+                }
+                let mut elaborated_fields = Vec::with_capacity(record.len());
+                for (field, value) in fields {
+                    unique(&mut seen, field)?;
+                    let expected = self.field_type(&owner, field)?;
+                    self.field_reference(&owner, field, &expected);
+                    diverges |= self.expect(value, &expected)? == Ty::Never;
+                    elaborated_fields.push((field.clone(), self.elaborated(value)));
+                }
+                let order = self
+                    .globals
+                    .record_order
+                    .get(&n.text)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let defaults = self.globals.record_defaults.get(&n.text);
+                if let Some(hidden) = order
+                    .iter()
+                    .filter(|k| !seen.contains(*k))
+                    .find(|k| self.globals.private_field(&n.text, k, span))
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-N004",
+                        span,
+                        format!(
+                            "cannot construct {} with '..' because field '{hidden}' is private",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                if let Some(missing) = order
+                    .iter()
+                    .filter(|k| !seen.contains(*k))
+                    .find(|k| !defaults.is_some_and(|d| d.contains(*k)))
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        format!(
+                            "missing required field '{missing}' of {} (no default value declared)",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                let synth = traits::at_end(span);
+                for field_name in order.iter().filter(|k| !seen.contains(*k)) {
+                    let helper = format!("{}@default${field_name}", n.text);
+                    let call_expr = Expr {
+                        span: synth,
+                        kind: ExprKind::Call(
+                            Callee {
+                                name: Name {
+                                    public: false,
+                                    text: helper,
+                                    span: synth,
+                                },
+                                type_args: vec![],
+                            },
+                            vec![],
+                        ),
+                    };
+                    elaborated_fields.push((
+                        Name {
+                            public: false,
+                            text: field_name.clone(),
+                            span: synth,
+                        },
+                        call_expr,
+                    ));
+                }
+                self.rewrites.insert(
+                    traits::site(expr),
+                    Expr {
+                        span,
+                        kind: ExprKind::Struct(n.clone(), elaborated_fields),
+                    },
+                );
+                if diverges {
+                    Ty::Never
+                } else {
+                    self.inf.resolve(&owner)
+                }
             }
             Struct(n, fields) | Validated(n, fields) => {
                 // Only a checked constructor emits Validated literals.
@@ -4085,8 +4745,15 @@ impl Checker<'_> {
             }
             Unary(op, v) => {
                 let t = self.expr(v)?;
+                let neg = if op == "-" {
+                    self.trait_neg(v, &t, Some((traits::site(expr), span)))?
+                } else {
+                    None
+                };
                 let resolved = self.inf.resolve(&t);
-                if op == "-" && elementwise::container(&resolved) {
+                if let Some(output) = neg {
+                    output
+                } else if op == "-" && elementwise::container(&resolved) {
                     // Negation maps over the elements (ADR 0107).
                     let item = elementwise::leaf(&resolved);
                     if !elementwise::scalar(item) || !item.negatable() {
@@ -4102,7 +4769,10 @@ impl Checker<'_> {
                     t
                 }
             }
-            Binary(op, l, r) => self.binary(op, l, r)?,
+            Binary(op, l, r) => {
+                self.site = Some((traits::site(expr), span));
+                self.binary(op, l, r)?
+            }
             Block(stmts, tail) => {
                 // A macro expansion's tail lies in the template, outside the
                 // call; it keeps the type that the macro declares.
@@ -4184,8 +4854,10 @@ impl Checker<'_> {
                     ));
                 }
                 let source = self.expr(items)?;
+                let custom = self.trait_iterable(items, &source)?;
                 let row;
                 let element = match &source {
+                    _ if let Some(element) = &custom => element,
                     Ty::Sized(t, dims) => {
                         row = sized_item(*t.clone(), dims.clone());
                         &row

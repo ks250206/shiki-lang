@@ -513,3 +513,30 @@ fn compact_modules_have_more_generated_nodes_than_bytes() {
         "[1, 2]\n2\ntrue\nErr(A: expected 29 bytes, got 28)\n[13, 2, 1]\ntrue\nErr(B: unused bits must be zero (mask 0xf0))\n"
     );
 }
+
+#[test]
+fn layouts_reject_derives_and_bitfield_defaults() {
+    // ADR 0104 and ADR 0111 meet ADR 0108: a layout record's value is its
+    // bits, so derives are rejected; a bitfield has no literal for defaults.
+    for src in [
+        "@derive(Eq)\n@packet\nstruct P { a: U8 }",
+        "@bitfield(U8, lsb0)\n@derive(Eq)\nstruct F { a: Bool }",
+    ] {
+        rejected(
+            src,
+            "SHK-P001",
+            "@derive cannot be combined with @bitfield or @packet",
+        );
+    }
+    rejected(
+        "@bitfield(U8, lsb0)\nstruct F {\n  a: Bool = true,\n}",
+        "SHK-P001",
+        "cannot declare default field values",
+    );
+    // A packet is an ordinary record, so its fields may have defaults.
+    let out = main(
+        "@packet\nstruct H {\n  kind: U8 = 1u8,\n  len: U16Be,\n}",
+        "println(H { len: 3u16, .. }.to_bytes())",
+    );
+    assert_eq!(out.unwrap(), "[1, 0, 3]\n");
+}

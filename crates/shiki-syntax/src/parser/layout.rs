@@ -204,8 +204,10 @@ pub(super) fn resolve(
                         ..target
                     },
                     interface: None,
+                    interface_args: vec![],
                     associated: vec![],
                     methods,
+                    derived: false,
                 });
             }
             Err(d) => match p.diagnostics.as_mut() {

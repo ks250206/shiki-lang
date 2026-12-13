@@ -776,3 +776,76 @@ fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
     );
     assert_eq!(overlap["range"]["start"]["line"], 4, "{overlap}");
 }
+
+#[test]
+fn struct_default_field_values_support_hover_definition_completion_and_diagnostics() {
+    let src = "fn base_tol() -> F64 { 1e-8 }\nstruct Opts {\n  tol: F64 = base_tol(),\n  max_iter: Int = 100,\n  verbose: Bool,\n}\nfn main() {\n  let o = Opts { verbose: true, .. }\n  assert o.max_iter == 100\n}";
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"base_tol()")}),
+            ),
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"verbose: true")}),
+            ),
+            (
+                "textDocument/hover",
+                json!({"position":loc(src,"verbose: true")}),
+            ),
+            (
+                "textDocument/hover",
+                json!({"position":loc(src,"max_iter == 100")}),
+            ),
+            (
+                "textDocument/completion",
+                json!({"position":loc(src,".. }")}),
+            ),
+        ],
+    );
+    // Definition inside a default expression resolves to `fn base_tol`.
+    assert_eq!(result[1]["range"]["start"], loc(src, "base_tol() ->"));
+    // Definition on a field inside `Opts { verbose: true, .. }` resolves to the field declaration.
+    assert_eq!(result[2]["range"]["start"], loc(src, "verbose: Bool"));
+    assert_eq!(result[3]["contents"]["value"], "verbose: Bool");
+    assert_eq!(result[4]["contents"]["value"], "max_iter: Int");
+    // Completion never leaks synthesized `@default$` helpers.
+    let labels: Vec<_> = result[5]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect();
+    assert!(
+        !labels.iter().any(|l| l.contains("@default$")),
+        "{labels:?}"
+    );
+
+    // Diagnostics report missing required fields with `..`.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = Url::from_file_path(dir.path().join("bad.shiki"))
+        .unwrap()
+        .to_string();
+    let bad = "struct Opts { tol: F64 = 1e-8, verbose: Bool }\nfn main() { let _ = Opts { tol: 1e-6, .. } }\n";
+    let responses = session(vec![
+        json!({"id":0,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":bad,"version":1}}}),
+        json!({"id":1,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let report = responses
+        .iter()
+        .find(|r| r["method"] == "textDocument/publishDiagnostics" && r["params"]["uri"] == uri)
+        .unwrap();
+    let diags = report["params"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0]["code"], "SHK-T002");
+    assert!(
+        diags[0]["message"].as_str().unwrap().contains("verbose"),
+        "{diags:?}"
+    );
+}

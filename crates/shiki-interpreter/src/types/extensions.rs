@@ -18,8 +18,8 @@ impl<'a> TypeScope<'a> {
     }
     pub fn signature(sig: &'a Signature<'_>) -> Self {
         Self {
-            params: &sig.function.generics,
-            bounds: &sig.function.bounds,
+            params: sig.generics,
+            bounds: sig.bounds,
             items: Some(&sig.items),
         }
     }
@@ -122,6 +122,19 @@ pub(super) struct Projection {
 }
 
 impl Inference {
+    /// A fresh type equal to `owner.item` of `interface`, solved later.
+    pub fn project(&mut self, owner: Ty, interface: &str, item: &str, span: Span) -> Ty {
+        let output = self.fresh();
+        self.projections.push(Projection {
+            owner,
+            interface: interface.into(),
+            item: item.into(),
+            output: output.clone(),
+            span,
+        });
+        output
+    }
+
     pub fn solve_items(&mut self, g: &Globals<'_>) -> Fallible<()> {
         if self.projections.is_empty() {
             return Ok(());
@@ -156,6 +169,7 @@ impl Inference {
                             _ => None,
                         })
                     }
+                    _ if let Some(item) = g.builtin_item(&owner, &p.interface, &p.item) => item,
                     _ => {
                         return Err(Diagnostic::new(
                             "SHK-T007",

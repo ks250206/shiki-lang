@@ -18,6 +18,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
 | `affine enum Slot[T] { Full(T), Vacant }` | [ハンドルを格納する列挙型](../../guide/typestate/#ハンドルを入れ物ごと渡す) |
 | `enum Color { Red, Green, Blue }` | 列挙型 |
+| `@derive(Eq, Hash, Ord, Default, Display)` | [標準トレイトの実装を生成する](../../next/traits/#標準トレイトと-derive) |
 | `@test` | [テスト関数の指定](../../guide/contracts/) |
 | `@test(cases = [(1, 2), (3, 4)], timeout_ms = 500, snapshot)` | [パラメーター化・タイムアウト・スナップショット](../../guide/contracts/#パラメーター化テスト) |
 | `@describe("name") { ... }` | [テストのグループ](../../guide/contracts/#グループと前後処理) |
@@ -61,6 +62,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `impl[T] Box[T] { ... }` | 総称型にメソッドを定義する |
 | `fn show[T: Named + Counted](x: T) { ... }` | 複数のトレイトを要求する |
 | `impl Rect { ... }` | 型固有のメソッドを定義する |
+| `impl From[Int] for Meters { ... }` | [型引数を持つトレイトを実装する](../../next/traits/#変換解析反復) |
+| `impl Mul[Vec2] for F64 { type Output = Vec2 ... }` | [演算子を定義する](../../next/traits/#演算子を定義する) |
+| `"42".parse[Int]()` / `T.default()` | [文字列の解析と既定値](../../next/traits/#標準トレイトと-derive) |
 | `fn measure[T: Area](x: T) -> Int { x.area() }` | 型パラメータに制約を付ける |
 | `let xs: Array[dyn Area] = [Rect { ... }, Square { ... }]` | [異なる型の値を 1 つの配列にまとめる](../../next/traits/#異なる型を-1-つの配列にまとめる) |
 

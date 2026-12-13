@@ -154,15 +154,22 @@ function assignPlace(value, path, item, span) {
   return array(copy, span);
 }
 function updateRecord(base, fields, span) { return record(base.name, { ...base.fields, ...fields }, span); }
-function compare(a, b) {
+function compare(a, b, ctx = hookRoot, span = "0:0:0") {
+  // Standard Ord (ADR 0104): a source `cmp` orders nominal values.
+  if (nominal(a)) return Number(callHook(ctx, a, "@cmp", [b], span));
+  if (a?.tag !== undefined && b?.tag !== undefined) {
+    if (isReverse(a.tag)) return compare(b.fields[0], a.fields[0], ctx, span);
+    const rank = tag => tag === "Some" || tag === "Err" ? 1 : 0;
+    return (a.tag === "@tuple" ? 0 : rank(a.tag) - rank(b.tag)) || compare(a.fields, b.fields, ctx, span);
+  }
   if (Array.isArray(a)) {
     for (let i = 0; i < Math.min(a.length, b.length); i++) {
-      const c = compare(a[i], b[i]);
+      const c = compare(a[i], b[i], ctx, span);
       if (c) return c;
     }
     return a.length - b.length;
   }
-  if (a instanceof Descending) return compare(b.key, a.key);
+  if (a instanceof Descending) return compare(b.key, a.key, ctx, span);
   if (typeof a === "string") {
     const left = Array.from(a), right = Array.from(b);
     for (let i = 0; i < Math.min(left.length, right.length); i++) {
@@ -216,6 +223,197 @@ function permutationOf(a, b) {
     right.splice(i, 1);
   }
   return right.length === 0;
+}
+// Standard traits (ADR 0104). Source impls register their hook methods
+// (`@cmp`, `@add#F64`) and static methods; builtinHook answers the rest,
+// as hooks.rs does for the native targets.
+const HOOKS = new Map();
+function registerHooks(entries) { for (const [key, fn] of entries) HOOKS.set(key, fn); }
+const hookRoot = { depth: 0, workers: 1, emit: text => writeOutput(text) };
+const EXACT_KINDS = ["std::exact::BigInt", "std::exact::Rational", "std::exact::Decimal", "std::exact::BigFloat"];
+function shortName(name) { return name.split("::").at(-1); }
+function nominal(v) {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  if (v.tag !== undefined) return !["@tuple", "Some", "None", "Ok", "Err"].includes(v.tag) && !isReverse(v.tag);
+  return v.name !== undefined && v.fields !== undefined && !EXACT_KINDS.includes(v.name);
+}
+let hookDepth = 0;
+function callHook(ctx, v, op, args, span) {
+  const owner = v?.tag !== undefined ? "variant:" + v.tag : v?.name !== undefined && v?.fields ? "record:" + v.name : null;
+  const fn = owner && HOOKS.get(owner + "|" + op);
+  if (!fn) return builtinHook(ctx, v, op, args, span);
+  hookDepth++;
+  try { return fn(ctx, v, ...args); }
+  catch (e) {
+    if (hookDepth === 1 && e instanceof RangeError && !e.code && /stack|recursion/i.test(e.message))
+      fail(span, "SHK-R005", "call depth limit exceeded");
+    throw e;
+  } finally { hookDepth--; }
+}
+function builtinHook(ctx, v, op, args, span) {
+  const [a, b] = args;
+  switch (op.split("#")[0]) {
+    case "@cmp": return BigInt(Math.sign(nominal(v) ? structural(v, a) : compare(sortable(v), sortable(a), ctx, span)));
+    case "@lt": return compare(sortable(v), sortable(a), ctx, span) < 0;
+    case "@le": return compare(sortable(v), sortable(a), ctx, span) <= 0;
+    case "@gt": return compare(sortable(v), sortable(a), ctx, span) > 0;
+    case "@ge": return compare(sortable(v), sortable(a), ctx, span) >= 0;
+    case "@eq": return equal(v, a);
+    case "@ne": return !equal(v, a);
+    case "@hash": return hashValue(v);
+    case "@to_string": return display(v);
+    case "@min": return compare(sortable(a), sortable(v), ctx, span) < 0 ? a : v;
+    case "@max": return compare(sortable(a), sortable(v), ctx, span) < 0 ? v : a;
+    case "@clamp":
+      if (compare(sortable(a), sortable(b), ctx, span) > 0) fail(span, "SHK-R003", "clamp bounds out of order");
+      return compare(sortable(v), sortable(a), ctx, span) < 0 ? a : compare(sortable(v), sortable(b), ctx, span) > 0 ? b : v;
+    case "@source": return variant("None", [], span);
+    case "@add": case "@sub": case "@mul": case "@div": case "@rem": {
+      const symbol = { "@add": "+", "@sub": "-", "@mul": "*", "@div": "/", "@rem": "%" }[op.split("#")[0]];
+      return binary(v, symbol, a, typeof v === "bigint" ? -64 : 0, span);
+    }
+    case "@neg": return negate(v, typeof v === "bigint" ? -64 : 0, span);
+  }
+  fail(span, "SHK-R003", "missing trait method " + op);
+}
+// The canonical order of Map and Set keys of nominal types (hooks.rs).
+function structural(a, b) {
+  if (Array.isArray(a)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const c = structural(a[i], b[i]);
+      if (c) return c;
+    }
+    return a.length - b.length;
+  }
+  if (a !== null && typeof a === "object" && a.tag !== undefined)
+    return compare(shortName(a.tag), shortName(b.tag)) || structural(a.fields, b.fields);
+  if (a !== null && typeof a === "object" && a.fields !== undefined) {
+    const keys = Object.keys(a.fields).sort(compare), others = Object.keys(b.fields).sort(compare);
+    const c = compare(shortName(a.name), shortName(b.name));
+    if (c) return c;
+    for (let i = 0; i < Math.min(keys.length, others.length); i++) {
+      const d = compare(keys[i], others[i]) || structural(a.fields[keys[i]], b.fields[others[i]]);
+      if (d) return d;
+    }
+    return keys.length - others.length;
+  }
+  if (a === undefined) return 0;
+  return compare(a, b);
+}
+function keyCompare(a, b) { return nominal(a) ? structural(a, b) : compare(a, b); }
+function canonical(v) {
+  if (typeof v === "bigint") return "i" + v + ";";
+  if (typeof v === "boolean") return v ? "t;" : "f;";
+  if (typeof v === "string") return "s" + Array.from(v).length + ":" + v;
+  if (v === undefined) return "u;";
+  if (Array.isArray(v)) return "[" + v.map(canonical).join("") + "]";
+  if (v.tag !== undefined) return "v" + shortName(v.tag) + "(" + v.fields.map(canonical).join("") + ")";
+  if (v.fields !== undefined)
+    return "r" + shortName(v.name) + "{" + Object.keys(v.fields).sort(compare).map(k => k + "=" + canonical(v.fields[k])).join("") + "}";
+  return "?";
+}
+// Hash.hash: 64-bit FNV-1a of the canonical text, as a signed Int.
+function hashValue(v) {
+  let h = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(canonical(v))) h = ((h ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return BigInt.asIntN(64, h);
+}
+// Map and Set compare keys by identity: intern each nominal key by its
+// canonical text so that equal keys are the same object.
+const interned = new Map();
+const internedCleanup = typeof FinalizationRegistry === "function"
+  ? new FinalizationRegistry(text => { if (!interned.get(text)?.deref()) interned.delete(text); }) : undefined;
+function internKey(v) {
+  if (typeof v === "bigint") return "i" + v + ";";
+  if (typeof v === "boolean") return v ? "t;" : "f;";
+  if (typeof v === "string") return "s" + Array.from(v).length + ":" + v;
+  if (v === undefined) return "u;";
+  if (Array.isArray(v)) return "[" + v.map(internKey).join("") + "]";
+  if (v.tag !== undefined) return "v" + v.tag + "(" + v.fields.map(internKey).join("") + ")";
+  if (v.fields !== undefined)
+    return "r" + v.name + "{" + Object.keys(v.fields).sort(compare).map(k => k + "=" + internKey(v.fields[k])).join("") + "}";
+  return "?";
+}
+function keyOf(v) {
+  if (!nominal(v)) return v;
+  const text = internKey(v), known = interned.get(text)?.deref();
+  if (known) return known;
+  interned.set(text, typeof WeakRef === "function" ? new WeakRef(v) : { deref: () => v });
+  internedCleanup?.register(v, text);
+  return v;
+}
+const FIXED_BITS = { I8: -8, I16: -16, I32: -32, I128: -128, U8: 8, U16: 16, U32: 32, U64: 64, U128: 128 };
+function parseDescriptor(desc) {
+  const open = desc.indexOf("[");
+  if (open < 0) return [desc, []];
+  const inner = desc.slice(open + 1, -1), params = [];
+  let level = 0, start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === "[") level++;
+    else if (inner[i] === "]") level--;
+    else if (inner[i] === "," && level === 0) { params.push(inner.slice(start, i)); start = i + 1; }
+  }
+  params.push(inner.slice(start));
+  return [desc.slice(0, open), params];
+}
+function callStatic(ctx, span, head, params, member, args) {
+  const witnesses = params.filter(p => !/^[-0-9]/u.test(p));
+  const fn = HOOKS.get("static:" + head + "." + member);
+  if (!fn) fail(span, "SHK-R003", head + "." + member.slice(1) + " is not supported on the JavaScript target");
+  return fn(ctx, ...args, ...witnesses);
+}
+// T.default(), T.parse(s) and the built-in From/TryFrom conversions.
+function staticCall(ctx, span, desc, member, ...args) {
+  const [head, params] = parseDescriptor(desc);
+  const ok = x => variant("Ok", [x], span), err = m => variant("Err", [m], span);
+  switch (member) {
+    case "@default":
+      switch (head) {
+        case "Int": return 0n;
+        case "F64": case "F32": case "F16": case "BF16": return 0;
+        case "Bool": return false;
+        case "Char": return "\0";
+        case "String": return "";
+        case "Unit": return undefined;
+        case "Array": return array([], span);
+        case "Option": return variant("None", [], span);
+        case "Map": return aggregate(new Map(), [], span);
+        case "Set": return aggregate(new Set(), [], span);
+        case "@tuple": return variant("@tuple", params.map(p => staticCall(ctx, span, p, "@default")), span);
+      }
+      if (head in FIXED_BITS) return 0n;
+      return callStatic(ctx, span, head, params, member, args);
+    case "@parse": {
+      const s = args[0];
+      let parsed;
+      if (head === "Int" || head in FIXED_BITS) parsed = convertInteger(s, head === "Int" ? -64 : FIXED_BITS[head], span);
+      else if (["F64", "F32", "F16", "BF16"].includes(head)) {
+        parsed = method(ctx, s, "to_f64", [], 0, span);
+        if (parsed.tag === "Some" && head !== "F64") parsed = variant("Some", [rounded(head, parsed.fields[0])], span);
+      } else if (head === "Bool") parsed = s === "true" || s === "false" ? variant("Some", [s === "true"], span) : undefined;
+      else if (head === "Char") parsed = Array.from(s).length === 1 ? variant("Some", [s], span) : undefined;
+      else if (head === "String") parsed = variant("Some", [s], span);
+      else return callStatic(ctx, span, head, params, member, args);
+      return parsed?.tag === "Some" ? ok(parsed.fields[0]) : err("cannot parse '" + s + "' as " + head);
+    }
+    case "@from": return head === "F64" ? Number(args[0]) : args[0];
+    case "@try_from": {
+      const n = args[0], bits = head === "Int" ? -64 : FIXED_BITS[head];
+      return wrap(n, bits) === n ? ok(n) : err(n + " is out of range for " + head);
+    }
+  }
+  fail(span, "SHK-R003", "missing static method " + member);
+}
+// A lazy Iterator over a value implementing the standard Iterator trait.
+function iterateValue(state, span) {
+  return aggregate({ *iterate(ctx) {
+    for (let s = state; ;) {
+      const step = callHook(ctx, s, "@next", [], span);
+      if (step.tag !== "Some") return;
+      yield step.fields[0].fields[0];
+      s = step.fields[0].fields[1];
+    }
+  }}, [state], span);
 }
 function numberText(value) {
   if (Object.is(value, -0)) return "-0";
@@ -497,14 +695,14 @@ function relativePath(s) {
 }
 // Lazy callbacks execute in the consuming task and stack frame. A stored
 // pipeline can outlive the call that constructed it and be traversed again.
-function iterable(value, ctx) {
+function iterable(value, ctx = hookRoot, span = "0:0:0") {
   if (value.enumSet !== undefined) return enumSetItems(value, "");
   if (value.enumMap !== undefined) return value.variants.map(tag => variant(tag, [], ""));
-  if (value.queue === "BinaryHeap") return priorityOrder(value);
-  if (value.queue === "Deque") return queueItems(value);
+  if (value.queue === "BinaryHeap") return priorityOrder(value, ctx, span);
+  if (value.queue === "Deque") return queueItems(value, ctx, span);
   if (value.soa) return soaRows(value);
   if (value.iterate) return value.iterate(ctx);
-  if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(compare);
+  if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(keyCompare);
   return value;
 }
 // Match Cursor::poll: only opening a child input adds a level. Stages
@@ -536,7 +734,7 @@ function reduceNumbers(ctx, values, op, bits, dtype, span) {
 function bestOf(ctx, v, op, k, selector, span) {
   if (k < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
   const sign = op.startsWith("top") ? -1 : 1, heap = [];
-  const rank = (x, y) => sign * compare(x.key, y.key) || x.serial - y.serial;
+  const rank = (x, y) => sign * compare(x.key, y.key, ctx, span) || x.serial - y.serial;
   const swap = (i, j) => { [heap[i], heap[j]] = [heap[j], heap[i]]; };
   let serial = 0;
   if (k > 0n) for (const item of iterable(v, ctx)) {
@@ -847,12 +1045,12 @@ function method(ctx, v, op, args, bits, span) {
     case "len": return BigInt(typeof v === "string" ? Array.from(v).length : v.length ?? v.size);
     case "is_empty": return (v.length ?? v.size) === 0;
     case "get": {
-      if (v instanceof Map) return v.has(a) ? some(v.get(a)) : none();
+      if (v instanceof Map) return v.has(keyOf(a)) ? some(v.get(keyOf(a))) : none();
       const items = typeof v === "string" ? Array.from(v) : v;
       return a < 0n || a >= BigInt(items.length) ? none() : some(items[a]);
     }
-    case "contains_key": return v.has(a);
-    case "contains": return Array.isArray(v) ? v.some(x => equal(x, a)) : v instanceof Set ? v.has(a) : v.includes(a);
+    case "contains_key": return v.has(keyOf(a));
+    case "contains": return Array.isArray(v) ? v.some(x => equal(x, a)) : v instanceof Set ? v.has(keyOf(a)) : v.includes(a);
     case "index_of": {
       const i = v.findIndex(x => equal(x, a));
       return i < 0 ? none() : some(BigInt(i));
@@ -890,16 +1088,16 @@ function method(ctx, v, op, args, bits, span) {
     case "split": return array(a === "" ? ["", ...v, ""] : v.split(a), span);
     case "insert": case "remove": {
       const copy = v instanceof Map ? new Map(v) : new Set(v);
-      if (op === "remove") copy.delete(a);
-      else if (copy instanceof Map) copy.set(a, b);
-      else copy.add(a);
+      if (op === "remove") copy.delete(keyOf(a));
+      else if (copy instanceof Map) copy.set(keyOf(a), b);
+      else copy.add(keyOf(a));
       return aggregate(copy, copy.values(), span);
     }
     case "join": return v.join(a);
     case "sort_by": return stableSort(ctx, v, a, span);
     case "sort_by_key": {
       const pairs = v.map(x => [sortable(invoke(ctx, a, span, x)), x]);
-      return array(pairs.sort((x, y) => compare(x[0], y[0])).map(pair => pair[1]), span);
+      return array(pairs.sort((x, y) => compare(x[0], y[0], ctx, span)).map(pair => pair[1]), span);
     }
     case "binary_search": case "binary_search_by_key": {
       // Leftmost match or insertion point, probing the same midpoints as
@@ -908,7 +1106,7 @@ function method(ctx, v, op, args, bits, span) {
       let lo = 0, hi = v.length, hit = false;
       while (lo < hi) {
         const mid = lo + Math.floor((hi - lo) / 2);
-        const c = compare(sortable(b ? invoke(ctx, b, span, v[mid]) : v[mid]), target);
+        const c = compare(sortable(b ? invoke(ctx, b, span, v[mid]) : v[mid]), target, ctx, span);
         if (c < 0) lo = mid + 1;
         else { hi = mid; hit = c === 0; }
       }
@@ -954,7 +1152,7 @@ function method(ctx, v, op, args, bits, span) {
         result.push(array(v.slice(i, i + size), span));
       return array(result, span);
     }
-    case "sorted": return array(v.slice().sort((x, y) => compare(sortable(x), sortable(y))), span);
+    case "sorted": return array(v.slice().sort((x, y) => compare(sortable(x), sortable(y), ctx, span)), span);
     case "push": return array([...v, a], span);
     case "slice": return a < 0n || a > b || b > BigInt(v.length) ? none() :
       some(array(v.slice(Number(a), Number(b)), span));
@@ -966,7 +1164,7 @@ function method(ctx, v, op, args, bits, span) {
       const minimum = op.startsWith("min");
       for (const x of iterable(v, ctx)) {
         const key = sortable(a ? invoke(ctx, a, span, x) : x);
-        if (!found || (minimum ? compare(key, best) < 0 : compare(key, best) > 0)) {
+        if (!found || (minimum ? compare(key, best, ctx, span) < 0 : compare(key, best, ctx, span) > 0)) {
           found = true;
           best = key;
           answer = x;
@@ -998,7 +1196,7 @@ function method(ctx, v, op, args, bits, span) {
       *iterate(ctx) {
         // Rust implements entries as a zip of ordered keys and values.
         if (op === "entries" && v.size) childCursor(ctx, span);
-        for (const item of iterable(v))
+        for (const item of iterable(v, ctx, span))
           yield op === "entries" ? variant("@tuple", [item, v.get(item)], span) :
             op === "values" ? v.get(item) : item;
       }
@@ -1081,9 +1279,9 @@ function method(ctx, v, op, args, bits, span) {
     case "range": case "range_inclusive": {
       const values = [];
       for (const key of iterable(v)) {
-        const upper = compare(key, b);
+        const upper = keyCompare(key, b);
         if (upper > 0 || (upper === 0 && op === "range")) break;
-        if (compare(key, a) >= 0)
+        if (keyCompare(key, a) >= 0)
           values.push(v instanceof Map ? variant("@tuple", [key, v.get(key)], span) : key);
       }
       return method(ctx, array(values, span), "iter", [], 0, span);
