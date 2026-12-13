@@ -474,3 +474,29 @@ async fn main() effects { Async, Clock, Random, Console } {
         "Ok(01ARYZ6S410000000000000000 01ARYZ6S410000000000000000 01ARYZ6S410000000000000001 uuuuuuuuuuuuuuuuuuuuu)\nErr(permission denied: Random.bytes)\nfalse\n"
     );
 }
+
+#[test]
+fn crafted_blake3_state_cannot_overflow_total_bytes() {
+    // counter = (1<<54)-1, compressed = 15, block_len = 64 -> counter*1024 + 1024 = 2^64.
+    verify(
+        "",
+        r#"
+  let mut state: Array[Int] = [0x53, 1, 7]
+  // total = 0 (8 bytes LE)
+  for _ in 0..<8 { state = state.push(0) }
+  // cv (32 bytes)
+  for _ in 0..<32 { state = state.push(0) }
+  // counter = (1<<54) - 1 = 0x003fffffffffffff (LE)
+  for _ in 0..<6 { state = state.push(255) }
+  state = state.push(63)
+  state = state.push(0)
+  // compressed = 15, block_len = 64, 64 zero bytes, depth = 54, 54*32 zero bytes
+  state = state.push(15)
+  state = state.push(64)
+  for _ in 0..<64 { state = state.push(0) }
+  state = state.push(54)
+  for _ in 0..<(54 * 32) { state = state.push(0) }
+  assert Digest.finish(state) == Err("invalid hasher state")
+"#,
+    );
+}

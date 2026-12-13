@@ -1410,8 +1410,11 @@ impl Hasher {
                 if depth > B3_STACK || depth != h.counter.count_ones() as usize {
                     return Err(BAD_STATE.into());
                 }
-                let consumed = h.counter * B3_CHUNK as u64 + h.chunk_len() as u64;
-                if consumed != total {
+                let consumed = h
+                    .counter
+                    .checked_mul(B3_CHUNK as u64)
+                    .and_then(|n| n.checked_add(h.chunk_len() as u64));
+                if consumed != Some(total) || (h.counter > 0 && h.chunk_len() == 0) {
                     return Err(BAD_STATE.into());
                 }
                 for _ in 0..depth {
@@ -1528,7 +1531,8 @@ fn hmac(alg: Alg, key: &[u8], msg: &[u8]) -> Data<Vec<u8>> {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
 // ---------------------------------------------------------------------------
