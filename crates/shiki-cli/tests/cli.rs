@@ -112,3 +112,30 @@ fn commands() {
     );
     assert_eq!(shiki(&["run", "nonexistent.shiki"]).status.code(), Some(1));
 }
+
+#[test]
+fn synchronous_main_result_sets_the_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail = dir.path().join("fail.shiki");
+    let ok = dir.path().join("ok.shiki");
+    fs::write(
+        &fail,
+        "fn main() -> Result[Unit, String] effects { Console } {\n  println(\"before\")\n  Err(\"boom\")\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &ok,
+        "fn main() -> Result[Unit, String] effects { Console } { Ok(()) }\n",
+    )
+    .unwrap();
+    let out = shiki(&["run", fail.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stdout, b"before\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("error[SHK-R011]: boom"),
+        "{out:?}"
+    );
+    let out = shiki(&["run", ok.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}

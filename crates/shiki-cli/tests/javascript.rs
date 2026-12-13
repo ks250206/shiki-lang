@@ -316,6 +316,18 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "stderr.shiki", false);
+    fs::write(
+        dir.join("sync-exit.shiki"),
+        r#"fn main() -> Result[Unit, String] effects { Console } { println("ran"); Err("sync failure") }"#,
+    )
+    .unwrap();
+    compare(dir, "sync-exit.shiki", false);
+    fs::write(
+        dir.join("sync-ok.shiki"),
+        r#"fn main() -> Result[Unit, String] effects { Console } { println("ran"); Ok(()) }"#,
+    )
+    .unwrap();
+    compare(dir, "sync-ok.shiki", true);
     success(cli(dir, &["build", "exit.shiki", "--target", "js"]));
     node(
         dir,
@@ -323,6 +335,15 @@ fn main() effects { Console } {
 import assert from "node:assert/strict";
 import {main} from "./exit.js";
 assert.deepEqual(await main(), {tag:"Err",error:"oops \nnext \n"});
+"#,
+    );
+    success(cli(dir, &["build", "sync-exit.shiki", "--target", "js"]));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {main} from "./sync-exit.js";
+assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
 "#,
     );
     for expression in [

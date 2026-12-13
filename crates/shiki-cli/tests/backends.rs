@@ -839,3 +839,40 @@ fn option_result_and_power_preserve_traps_and_cleanup_across_targets() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn synchronous_main_result_sets_the_exit_status_on_every_target() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    let fixtures = [
+        (
+            "fn main() -> Result[Unit, String] effects { Console } {\n  defer { println(\"closed\") }\n  Err(\"boom\")\n}\n",
+            "closed\n",
+            Some(1),
+        ),
+        (
+            "fn main() -> Result[Unit, String] effects { Console } {\n  println(\"fine\")\n  Ok(())\n}\n",
+            "fine\n",
+            Some(0),
+        ),
+    ];
+    for (source, expected, code) in fixtures {
+        fs::write(&path, source).unwrap();
+        let reference = cli(&["run", path.to_str().unwrap(), "--target", "interpreter"]);
+        assert_eq!(reference.status.code(), code, "{reference:?}");
+        assert_eq!(reference.stdout, expected.as_bytes(), "{reference:?}");
+        let stderr = String::from_utf8_lossy(&reference.stderr);
+        if code == Some(1) {
+            assert!(stderr.contains("error[SHK-R011]: boom"), "{reference:?}");
+        } else {
+            assert!(stderr.is_empty(), "{reference:?}");
+        }
+        for target in ["native", "wasm", "js"] {
+            let out = cli(&["run", path.to_str().unwrap(), "--target", target]);
+            assert_eq!(out.status.code(), code, "{target}: {out:?}");
+            assert_eq!(out.stdout, reference.stdout, "{target}");
+            assert_eq!(out.stderr, reference.stderr, "{target}");
+        }
+    }
+}

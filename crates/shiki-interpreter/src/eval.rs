@@ -397,8 +397,7 @@ impl Checked<'_> {
 }
 
 fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible<()> {
-    if f.asynchronous
-        && matches!(result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
+    if matches!(result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
         && let Value::Variant(tag, fields, _) = value
         && tag == "Err"
     {

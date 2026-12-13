@@ -320,14 +320,17 @@ fn fail(d: Diagnostic) -> ! {
                 "fn main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
             )
             .unwrap();
-            if matches!(&sig.result, crate::Ty::Result(t,e) if **t==crate::Ty::Unit && **e==crate::Ty::String)
-            {
-                writeln!(out, r#"if variant(&value,"Err"){{fail(Diagnostic::new("SHK-R011",{:?},part(&value,0).to_string()))}}"#, sig.function.name.span).unwrap();
-            }
-            out.push_str("}\n");
         } else {
-            writeln!(out, "fn main(){{dispatch({main:?},vec![],0);}}").unwrap();
+            writeln!(out, "fn main(){{let value=dispatch({main:?},vec![],0);").unwrap();
         }
+        // Both entry kinds report an `Err` from `Result[Unit, String]` as SHK-R011.
+        if matches!(&sig.result, crate::Ty::Result(t,e) if **t==crate::Ty::Unit && **e==crate::Ty::String)
+        {
+            writeln!(out, r#"if variant(&value,"Err"){{fail(Diagnostic::new("SHK-R011",{:?},part(&value,0).to_string()))}}"#, sig.function.name.span).unwrap();
+        } else {
+            out.push_str("let _=value;");
+        }
+        out.push_str("}\n");
         Ok(out)
     }
 }
