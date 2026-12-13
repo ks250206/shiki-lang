@@ -180,6 +180,24 @@ fn verify(q: &vc::Query, ms: u32) -> io::Result<Value> {
     {
         return Ok(json!({"status":"proven","method":"ieee754-interval"}));
     }
+    // For queries with recursive ghost definitions, try E-matching without MBQI
+    // first: MBQI can diverge on recfun + quantified axioms in older Z3
+    // releases (such as 4.8.x). Only `unsat` is accepted from this pass; any
+    // other result falls through to the full solver.
+    if q.smt.contains("(define-funs-rec ")
+        && let Some(left) = budget.checked_sub(start.elapsed())
+        && left >= Duration::from_millis(50)
+        && solve(
+            &format!("(set-option :smt.mbqi false)\n{}", q.smt),
+            start,
+            budget - left + (left / 2).min(Duration::from_millis(1000)),
+        )?
+        .as_deref()
+        .map(str::trim)
+            == Some("unsat")
+    {
+        return Ok(json!({"status":"proven"}));
+    }
     let Some(output) = run(&q.smt)? else {
         return Ok(timeout());
     };
