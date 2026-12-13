@@ -23,9 +23,10 @@ fn ok_stdout(out: Output, context: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// Differential conformance across ALL 4 targets: interpreter, native, wasm, and js.
+/// Differential conformance across interpreter and native (the 4-target
+/// wasm/js matrix lives in `tests/backends.rs` under `#[ignore]`).
 #[test]
-fn enum_set_and_map_match_across_all_four_targets() {
+fn enum_set_and_map_match_interpreter_and_native() {
     let mut big_variants = Vec::new();
     for i in 0..70 {
         big_variants.push(format!("B{i:02}"));
@@ -115,44 +116,12 @@ fn main() effects {{ Console }} {{
         cli(dir.path(), &["run", path, "--target", "native"]),
         "native",
     );
-    let wasm = ok_stdout(cli(dir.path(), &["run", path, "--target", "wasm"]), "wasm");
-
-    let js_file = dir.path().join("enum_collections.mjs");
-    ok_stdout(
-        cli(
-            dir.path(),
-            &[
-                "build",
-                path,
-                "--target",
-                "js",
-                "-o",
-                js_file.to_str().unwrap(),
-            ],
-        ),
-        "build js",
-    );
-    let js = ok_stdout(
-        Command::new("node")
-            .current_dir(dir.path())
-            .args([
-                "--input-type=module",
-                "-e",
-                "import { main } from './enum_collections.mjs'; main();",
-            ])
-            .output()
-            .unwrap(),
-        "run js",
-    );
-
     assert_eq!(native, interp, "native vs interpreter mismatch");
-    assert_eq!(wasm, interp, "wasm vs interpreter mismatch");
-    assert_eq!(js, interp, "js vs interpreter mismatch");
 }
 
-/// Differential JSON and TOML codec checks across interpreter, native, and wasm.
+/// Differential JSON and TOML codec checks across interpreter and native.
 #[test]
-fn enum_set_and_map_codecs_match_across_interpreter_native_and_wasm() {
+fn enum_set_and_map_codecs_match_interpreter_and_native() {
     let source = r#"
 enum Perm { Read, Write, Exec }
 struct Config {
@@ -193,10 +162,5 @@ fn main() effects { Console } {
         cli(dir.path(), &["run", path, "--target", "native"]),
         "native codecs",
     );
-    let wasm = ok_stdout(
-        cli(dir.path(), &["run", path, "--target", "wasm"]),
-        "wasm codecs",
-    );
     assert_eq!(native, interp, "native vs interpreter codecs mismatch");
-    assert_eq!(wasm, interp, "wasm vs interpreter codecs mismatch");
 }

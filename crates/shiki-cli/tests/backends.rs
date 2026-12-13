@@ -1333,3 +1333,69 @@ fn synchronous_main_result_sets_the_exit_status_on_every_target() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn enum_collections_agree_on_every_target() {
+    let dir = tempdir().unwrap();
+    let big_variants: Vec<String> = (0..70).map(|i| format!("B{i:02}")).collect();
+    let core = format!(
+        r#"enum Stage {{ Init, Parse, TypeCheck, Emit, Done }}
+enum Big {{ {} }}
+fn main() effects {{ Console }} {{
+  let a = EnumSet.from_array([Stage.Done, Stage.Init, Stage.TypeCheck])
+  let b = EnumSet.single(Stage.Parse).insert(Stage.TypeCheck)
+  println(a.union(b).to_array())
+  println(a.intersection(b).to_array())
+  let big_all: EnumSet[Big] = EnumSet.all()
+  let big_sub = EnumSet.from_array([Big.B69, Big.B64, Big.B63, Big.B00])
+  println((big_all.len(), big_sub.to_array(), big_all.difference(big_sub).union(big_sub) == big_all))
+  let mut m: EnumMap[Stage, Int] = EnumMap {{ Done: 5, Init: 1, Emit: 4, Parse: 2, TypeCheck: 3 }}
+  let snap = m
+  m[Stage.Parse] = 20
+  m[Stage.Emit] += 10
+  println((snap[Stage.Parse], m[Stage.Parse], m[Stage.Emit], m.entries().collect()))
+}}"#,
+        big_variants.join(", ")
+    );
+    let path = dir.path().join("enum_collections.shiki");
+    fs::write(&path, &core).unwrap();
+    let reference = cli(&["run", path.to_str().unwrap(), "--target", "interpreter"]);
+    assert!(reference.status.success(), "{reference:?}");
+    for target in ["native", "wasm", "js"] {
+        let out = cli(&["run", path.to_str().unwrap(), "--target", target]);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, reference.stdout, "{target}");
+    }
+
+    let codecs = r#"enum Perm { Read, Write, Exec }
+struct Config { flags: EnumSet[Perm], quotas: EnumMap[Perm, Int] }
+fn main() effects { Console } {
+  let cfg = Config {
+    flags: EnumSet.from_array([Perm.Exec, Perm.Read]),
+    quotas: EnumMap { Read: 100, Write: 50, Exec: 10 },
+  }
+  let j = Json.encode(cfg).unwrap()
+  let cfg_j: Config = Json.decode(j).unwrap()
+  assert cfg_j == cfg
+  println(j)
+  let t = Toml.encode(cfg).unwrap()
+  let cfg_t: Config = Toml.decode(t).unwrap()
+  assert cfg_t == cfg
+  println(cfg_t == cfg)
+}"#;
+    let codec_path = dir.path().join("enum_codecs.shiki");
+    fs::write(&codec_path, codecs).unwrap();
+    let reference = cli(&[
+        "run",
+        codec_path.to_str().unwrap(),
+        "--target",
+        "interpreter",
+    ]);
+    assert!(reference.status.success(), "{reference:?}");
+    for target in ["native", "wasm"] {
+        let out = cli(&["run", codec_path.to_str().unwrap(), "--target", target]);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, reference.stdout, "{target}");
+    }
+}
