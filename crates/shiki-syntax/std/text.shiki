@@ -11,6 +11,14 @@ fn is_ascii_lower(c: Char) -> Bool { c >= 'a' && c <= 'z' }
 fn is_ascii_digit(c: Char) -> Bool { c >= '0' && c <= '9' }
 fn is_ascii_alnum(c: Char) -> Bool { is_ascii_upper(c) || is_ascii_lower(c) || is_ascii_digit(c) }
 
+fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
+  let mut parts: Array[String] = []
+  for i in start..<end {
+    parts = parts.push(cs[i].to_string())
+  }
+  parts.join("")
+}
+
 fn split_words(s: String) -> Array[String] {
   let cs = s.chars().collect()
   let mut words: Array[String] = []
@@ -19,7 +27,7 @@ fn split_words(s: String) -> Array[String] {
     let c = cs[i]
     if !is_ascii_alnum(c) {
       if start >= 0 {
-        words = words.push(s.substring(start, i).unwrap_or(""))
+        words = words.push(slice_chars(cs, start, i))
         start = -1
       }
     } else {
@@ -28,7 +36,7 @@ fn split_words(s: String) -> Array[String] {
         (i > 0 && is_ascii_upper(cs[i - 1]) && i + 1 < cs.len() && is_ascii_lower(cs[i + 1]))
       )
       if split_camel {
-        words = words.push(s.substring(start, i).unwrap_or(""))
+        words = words.push(slice_chars(cs, start, i))
         start = i
       } else if start < 0 {
         start = i
@@ -36,7 +44,7 @@ fn split_words(s: String) -> Array[String] {
     }
   }
   if start >= 0 {
-    words = words.push(s.substring(start, cs.len()).unwrap_or(""))
+    words = words.push(slice_chars(cs, start, cs.len()))
   }
   words
 }

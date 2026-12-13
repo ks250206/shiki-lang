@@ -4,7 +4,6 @@ use crate::{
     codec::Shape,
     value::Value as V,
 };
-use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use shiki_syntax::{Fallible, Literal as L, Span, TUPLE};
 use std::collections::BTreeMap;
 
@@ -37,159 +36,117 @@ fn charge(bytes: &mut usize, add: usize) -> Data<()> {
     Ok(())
 }
 
-fn validate_and_charge(shape: &Shape, value: &V, bytes: &mut usize) -> Data<()> {
-    match (shape, value) {
-        (Shape::Text, V::Lit(L::String(s))) => charge(bytes, s.len())?,
-        (Shape::Char, V::Lit(L::Char(c))) => charge(bytes, c.len_utf8())?,
-        (Shape::Bool, V::Lit(L::Bool(b))) => charge(bytes, if *b { 4 } else { 5 })?,
-        (Shape::Int, V::Lit(L::Int(n))) => charge(bytes, if *n < 0 { 2 } else { 1 })?,
+fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json::Value> {
+    use serde_json::{Map, Number, Value as J};
+    Ok(match (shape, value) {
+        (Shape::Text, V::Lit(L::String(s))) => {
+            charge(bytes, s.len())?;
+            J::String(s.clone())
+        }
+        (Shape::Char, V::Lit(L::Char(c))) => {
+            charge(bytes, c.len_utf8())?;
+            J::String(c.to_string())
+        }
+        (Shape::Bool, V::Lit(L::Bool(b))) => {
+            charge(bytes, if *b { 4 } else { 5 })?;
+            J::Bool(*b)
+        }
+        (Shape::Int, V::Lit(L::Int(n))) => {
+            charge(bytes, if *n < 0 { 2 } else { 1 })?;
+            J::Number((*n).into())
+        }
         (Shape::Float, V::Tracked(n, _)) => {
             crate::autodiff::unsupported();
             charge(bytes, 1)?;
-            if !n.is_finite() {
-                return Err("expected finite number or boolean".into());
-            }
+            J::Number(
+                Number::from_f64(*n)
+                    .ok_or_else(|| "expected finite number or boolean".to_string())?,
+            )
         }
         (Shape::Float, V::Lit(L::Float(n))) => {
             charge(bytes, 1)?;
-            if !n.is_finite() {
-                return Err("expected finite number or boolean".into());
-            }
+            J::Number(
+                Number::from_f64(*n)
+                    .ok_or_else(|| "expected finite number or boolean".to_string())?,
+            )
         }
         (Shape::Maybe(inner), V::Variant(_, fields, _)) => match fields.first() {
-            Some(v) => validate_and_charge(inner, v, bytes)?,
-            None => charge(bytes, 4)?,
-        },
-        (Shape::Array(item), V::Array(values, _)) => match (item.as_ref(), values) {
-            (Shape::Int, Buffer::Packed(p)) if p.kind == Kind::Int => {
-                charge(bytes, values.len().saturating_mul(2).max(2))?;
+            Some(v) => to_json_value(inner, v, bytes)?,
+            None => {
+                charge(bytes, 4)?;
+                J::Null
             }
-            (Shape::Float, Buffer::Packed(p)) if p.kind == Kind::Float => {
-                charge(bytes, values.len().saturating_mul(2).max(2))?;
-                for &w in &p.data {
-                    if !f64::from_bits(w).is_finite() {
-                        return Err("expected finite number or boolean".into());
+        },
+        (Shape::Array(item), V::Array(values, _)) => {
+            let out = match (item.as_ref(), values) {
+                (Shape::Int, Buffer::Packed(p)) if p.kind == Kind::Int => {
+                    charge(bytes, values.len().saturating_mul(2).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
+                    for &w in &p.data {
+                        out.push(J::Number((w as i64).into()));
                     }
+                    out
                 }
-            }
-            (Shape::Bool, Buffer::Packed(p)) if p.kind == Kind::Bool => {
-                charge(bytes, values.len().saturating_mul(5).max(2))?;
-            }
-            _ => {
-                charge(bytes, values.len().saturating_add(1).max(2))?;
-                for v in values.iter() {
-                    validate_and_charge(item, v, bytes)?;
+                (Shape::Float, Buffer::Packed(p)) if p.kind == Kind::Float => {
+                    charge(bytes, values.len().saturating_mul(2).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
+                    for &w in &p.data {
+                        let n = f64::from_bits(w);
+                        out.push(J::Number(Number::from_f64(n).ok_or_else(|| {
+                            "expected finite number or boolean".to_string()
+                        })?));
+                    }
+                    out
                 }
-            }
-        },
+                (Shape::Bool, Buffer::Packed(p)) if p.kind == Kind::Bool => {
+                    charge(bytes, values.len().saturating_mul(5).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
+                    for &w in &p.data {
+                        out.push(J::Bool(w != 0));
+                    }
+                    out
+                }
+                _ => {
+                    charge(bytes, values.len().saturating_add(1).max(2))?;
+                    let mut out = Vec::with_capacity(values.len());
+                    for v in values.iter() {
+                        out.push(to_json_value(item, v, bytes)?);
+                    }
+                    out
+                }
+            };
+            J::Array(out)
+        }
         (Shape::Tuple(fields), V::Variant(_, values, _)) => {
             charge(bytes, fields.len().saturating_add(1).max(2))?;
+            let mut out = Vec::with_capacity(fields.len());
             for (s, v) in fields.iter().zip(values.iter()) {
-                validate_and_charge(s, v, bytes)?;
+                out.push(to_json_value(s, v, bytes)?);
             }
+            J::Array(out)
         }
         (Shape::Record(_, fields, _), V::Record(_, values, _)) => {
             charge(bytes, 2)?;
+            let mut map = Map::with_capacity(fields.len());
             for ((k, field), v) in fields.iter().zip(values.values()) {
                 charge(bytes, k.len() + 2)?;
-                validate_and_charge(field, v, bytes)?;
+                map.insert(k.clone(), to_json_value(field, v, bytes)?);
             }
+            J::Object(map)
         }
         (Shape::Variants(tags), V::Variant(tag, values, _)) => {
             let short_tag = short(tag);
             charge(bytes, short_tag.len() + 2)?;
+            let mut arr = Vec::with_capacity(values.len());
             for (s, v) in tags[tag].iter().zip(values.iter()) {
-                validate_and_charge(s, v, bytes)?;
+                arr.push(to_json_value(s, v, bytes)?);
             }
+            let mut map = Map::with_capacity(1);
+            map.insert(short_tag.to_owned(), J::Array(arr));
+            J::Object(map)
         }
         _ => return Err("expected finite number or boolean".into()),
-    }
-    Ok(())
-}
-
-struct SerializeValue<'a>(&'a Shape, &'a V);
-
-struct SerializeVariantPayload<'a>(&'a [Shape], &'a [V]);
-
-impl Serialize for SerializeVariantPayload<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.1.len()))?;
-        for (s, v) in self.0.iter().zip(self.1.iter()) {
-            seq.serialize_element(&SerializeValue(s, v))?;
-        }
-        seq.end()
-    }
-}
-
-impl Serialize for SerializeValue<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match (self.0, self.1) {
-            (Shape::Text, V::Lit(L::String(s))) => serializer.serialize_str(s),
-            (Shape::Char, V::Lit(L::Char(c))) => {
-                let mut buf = [0u8; 4];
-                serializer.serialize_str(c.encode_utf8(&mut buf))
-            }
-            (Shape::Bool, V::Lit(L::Bool(b))) => serializer.serialize_bool(*b),
-            (Shape::Int, V::Lit(L::Int(n))) => serializer.serialize_i64(*n),
-            (Shape::Float, V::Tracked(n, _)) | (Shape::Float, V::Lit(L::Float(n))) => {
-                serializer.serialize_f64(*n)
-            }
-            (Shape::Maybe(inner), V::Variant(_, fields, _)) => match fields.first() {
-                Some(v) => SerializeValue(inner, v).serialize(serializer),
-                None => serializer.serialize_unit(),
-            },
-            (Shape::Array(item), V::Array(values, _)) => match (item.as_ref(), values) {
-                (Shape::Int, Buffer::Packed(p)) if p.kind == Kind::Int => {
-                    let mut seq = serializer.serialize_seq(Some(p.data.len()))?;
-                    for &w in &p.data {
-                        seq.serialize_element(&(w as i64))?;
-                    }
-                    seq.end()
-                }
-                (Shape::Float, Buffer::Packed(p)) if p.kind == Kind::Float => {
-                    let mut seq = serializer.serialize_seq(Some(p.data.len()))?;
-                    for &w in &p.data {
-                        seq.serialize_element(&f64::from_bits(w))?;
-                    }
-                    seq.end()
-                }
-                (Shape::Bool, Buffer::Packed(p)) if p.kind == Kind::Bool => {
-                    let mut seq = serializer.serialize_seq(Some(p.data.len()))?;
-                    for &w in &p.data {
-                        seq.serialize_element(&(w != 0))?;
-                    }
-                    seq.end()
-                }
-                _ => {
-                    let mut seq = serializer.serialize_seq(Some(values.len()))?;
-                    for v in values.iter() {
-                        seq.serialize_element(&SerializeValue(item, v))?;
-                    }
-                    seq.end()
-                }
-            },
-            (Shape::Tuple(fields), V::Variant(_, values, _)) => {
-                let mut seq = serializer.serialize_seq(Some(fields.len()))?;
-                for (s, v) in fields.iter().zip(values.iter()) {
-                    seq.serialize_element(&SerializeValue(s, v))?;
-                }
-                seq.end()
-            }
-            (Shape::Record(_, fields, _), V::Record(_, values, _)) => {
-                let mut map = serializer.serialize_map(Some(fields.len()))?;
-                for ((k, field), v) in fields.iter().zip(values.values()) {
-                    map.serialize_entry(k, &SerializeValue(field, v))?;
-                }
-                map.end()
-            }
-            (Shape::Variants(tags), V::Variant(tag, values, _)) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(short(tag), &SerializeVariantPayload(&tags[tag], values))?;
-                map.end()
-            }
-            _ => unreachable!("validated before serialization"),
-        }
-    }
+    })
 }
 
 fn from_json_value(shape: &Shape, value: serde_json::Value, remaining: &mut usize) -> Data<V> {
@@ -595,12 +552,11 @@ fn decode_direct(shape: &Shape, raw: &str, yaml: bool) -> Data<V> {
 
 fn encode_direct(shape: &Shape, input: &V, yaml: bool) -> Data<V> {
     let mut est_bytes = 0usize;
-    validate_and_charge(shape, input, &mut est_bytes)?;
-    let adapter = SerializeValue(shape, input);
+    let value = to_json_value(shape, input, &mut est_bytes)?;
     let out = if yaml {
-        serde_saphyr::to_string(&adapter).map_err(|e| e.to_string())?
+        serde_saphyr::to_string(&value).map_err(|e| e.to_string())?
     } else {
-        toml::to_string(&adapter).map_err(|e| e.to_string())?
+        toml::to_string(&value).map_err(|e| e.to_string())?
     };
     if out.len() > MAX_BYTES {
         return Err("encoded document exceeds 4 MiB".into());
