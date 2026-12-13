@@ -661,12 +661,20 @@ impl<'a> Vc<'a> {
                         }
                     }
                 }
-                Statement::Assign(n, index, op, rhs)
-                    if !self.in_spec && self.arrays.contains_key(&n.text) =>
+                Statement::Assign(n, path, op, rhs)
+                    if !self.in_spec
+                        && self.arrays.contains_key(&n.text)
+                        && let Some(index) = Place::element(path) =>
                 {
-                    self.assign_array(n, index.as_deref(), op, rhs)?;
+                    self.assign_array(n, index, op, rhs)?;
                 }
-                Statement::Assign(n, None, op, rhs) if !self.in_spec => {
+                // `xs[i] = v` keeps its own reason below.
+                Statement::Assign(n, path, op, rhs)
+                    if !self.in_spec && Place::element(path).is_none() =>
+                {
+                    self.assign_fields(n, path, op, rhs)?;
+                }
+                Statement::Assign(n, path, op, rhs) if !self.in_spec && path.is_empty() => {
                     let (old, b, m) = self.env.get(&n.text).cloned().ok_or("unbound assignment")?;
                     let mut new = self.expr(rhs)?;
                     if op != "=" {
@@ -1442,6 +1450,7 @@ impl<'a> Vc<'a> {
                 self.numeric_method(base, &name.text, args, e.span)
             }
             Struct(_, fields) => self.record(e.span, fields),
+            Update(_, fields, base) => self.update(e.span, fields, base),
             Match(base, arms) => self.alternatives(e.span, base, arms),
             Field(base, name) => self.projection(base, name),
             Method(base, name, args) if name.text == "unwrap_or" && args.len() == 1 => {

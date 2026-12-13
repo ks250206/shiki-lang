@@ -216,6 +216,11 @@ fn infer_program<'a>(
         types.insert(*span, ty.clone());
         definitions.insert(*span, *span);
     }
+    // Field declarations resolve to themselves, like functions, so editors
+    // can list their reads, writes and literal uses.
+    for span in globals.field_declarations() {
+        definitions.insert(span, span);
+    }
     let functions = program
         .functions
         .iter()
@@ -1064,7 +1069,7 @@ impl Checker<'_> {
                         actual
                     }
                 }
-                Statement::Assign(name, index, op, value) => {
+                Statement::Assign(name, path, op, value) => {
                     if self.contract {
                         return Err(Diagnostic::new(
                             "SHK-T005",
@@ -1080,16 +1085,23 @@ impl Checker<'_> {
                             format!("'{}' is immutable", name.text),
                         ));
                     }
+                    // Projections are checked left to right, matching the
+                    // order in which their indices are evaluated.
                     let mut diverges = false;
-                    let ty = if let Some(i) = index {
-                        diverges = self.expect(i, &Ty::Int)? == Ty::Never;
-                        let Ty::Array(elem) = ty else {
-                            return Err(invalid(name.span, "[]", &ty));
+                    let mut ty = ty;
+                    for step in path {
+                        ty = self.inf.resolve(&ty);
+                        ty = match step {
+                            Place::Index(i) => {
+                                diverges |= self.expect(i, &Ty::Int)? == Ty::Never;
+                                let Ty::Array(elem) = ty else {
+                                    return Err(invalid(name.span, "[]", &ty));
+                                };
+                                *elem
+                            }
+                            Place::Field(field) => self.assigned_field(&ty, field)?,
                         };
-                        *elem
-                    } else {
-                        ty
-                    };
+                    }
                     let actual = self.expect(value, &ty)?;
                     let resolved = self.inf.resolve(&ty);
                     if op != "=" && !resolved.numeric() {
@@ -2010,6 +2022,74 @@ impl Checker<'_> {
         Ok(self.globals.specialize(owner, ty))
     }
 
+    /// The type of `field` when a statement writes it. `p.f = v` means
+    /// `p = S { f: v, ..p }`, so it obeys the rules of that update: checked
+    /// records only change through `try_from`, affine records and records
+    /// with private fields only in their module. Tuples are rebuilt whole.
+    fn assigned_field(&mut self, owner: &Ty, field: &Name) -> Fallible<Ty> {
+        let Ty::Named(record, _) = owner else {
+            return Err(invalid(field.span, ".", owner));
+        };
+        if record == TUPLE {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                field.span,
+                "tuple elements cannot be assigned; build a new tuple",
+            ));
+        }
+        self.record_literal(record, field.span)?;
+        let ty = self.field_type(owner, field)?;
+        if let Some(hidden) = self.globals.records[record]
+            .keys()
+            .filter(|k| self.globals.private_field(record, k, field.span))
+            .min()
+        {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                field.span,
+                format!(
+                    "only the module of {} can assign its fields, because '{hidden}' is private",
+                    display_name(record)
+                ),
+            ));
+        }
+        self.field_reference(owner, field, &ty);
+        Ok(ty)
+    }
+
+    /// Literals, updates and field writes construct a value of `record`.
+    fn record_literal(&self, record: &str, site: Span) -> Fallible<()> {
+        if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                site,
+                "only the defining module can construct an affine record",
+            ));
+        }
+        if self.globals.guarded(record) {
+            return Err(Diagnostic::new(
+                "SHK-T012",
+                site,
+                format!(
+                    "use {}.try_from to validate the fields",
+                    display_name(record)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve a field name to its declaration and type for editors. A
+    /// field written by a statement has no enclosing expression of its own.
+    fn field_reference(&mut self, owner: &Ty, field: &Name, ty: &Ty) {
+        if let Ty::Named(record, _) = owner
+            && let Some(decl) = self.globals.field_declaration(record, &field.text)
+        {
+            self.definitions.insert(field.span, decl);
+            self.types.insert(field.span, ty.clone());
+        }
+    }
+
     fn handler_operation<'e>(&self, base: &'e Expr, name: &Name) -> Option<&'e Name> {
         if name.text == "handle"
             && let ExprKind::Var(op) = &base.kind
@@ -2657,26 +2737,59 @@ impl Checker<'_> {
                     _ => return Err(invalid(base.span, "[]", &ty)),
                 }
             }
-            Struct(n, _)
-                if self.globals.affine.contains(&n.text) && !self.globals.owns(&n.text, n.span) =>
-            {
-                return Err(Diagnostic::new(
-                    "SHK-N004",
-                    n.span,
-                    "only the defining module can construct an affine record",
-                ));
-            }
-            Struct(n, _) if self.globals.guarded(&n.text) => {
-                return Err(Diagnostic::new(
-                    "SHK-T012",
-                    n.span,
-                    format!(
-                        "use {}.try_from to validate the fields",
-                        display_name(&n.text)
-                    ),
-                ));
+            Update(n, fields, base) => {
+                self.record_literal(&n.text, n.span)?;
+                let record = self
+                    .globals
+                    .records
+                    .get(&n.text)
+                    .ok_or_else(|| unknown(n))?;
+                let owner = if n.type_args.is_empty() {
+                    self.globals.instantiate(&n.text, &mut self.inf)
+                } else {
+                    self.globals.ty(
+                        &Type::Named(n.name.clone(), n.type_args.clone()),
+                        self.scope,
+                    )?
+                };
+                // Same order as evaluation: the listed fields, then the base.
+                let mut seen = HashSet::new();
+                let mut diverges = false;
+                for (field, value) in fields {
+                    unique(&mut seen, field)?;
+                    let expected = self.field_type(&owner, field)?;
+                    self.field_reference(&owner, field, &expected);
+                    diverges |= self.expect(value, &expected)? == Ty::Never;
+                }
+                // The base supplies every other field, so this module must be
+                // allowed to spell each of them in a literal.
+                if let Some(hidden) = record
+                    .keys()
+                    .filter(|k| !seen.contains(*k))
+                    .filter(|k| self.globals.private_field(&n.text, k, base.span))
+                    .min()
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-N004",
+                        base.span,
+                        format!(
+                            "a struct update cannot copy the private field '{hidden}' of {}",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                diverges |= self.expect(base, &owner)? == Ty::Never;
+                if diverges {
+                    Ty::Never
+                } else {
+                    self.inf.resolve(&owner)
+                }
             }
             Struct(n, fields) | Validated(n, fields) => {
+                // Only a checked constructor emits Validated literals.
+                if matches!(expr.kind, Struct(..)) {
+                    self.record_literal(&n.text, n.span)?;
+                }
                 let record = self
                     .globals
                     .records
@@ -2697,6 +2810,7 @@ impl Checker<'_> {
                 for (field, value) in fields {
                     unique(&mut seen, field)?;
                     let expected = self.field_type(&owner, field)?;
+                    self.field_reference(&owner, field, &expected);
                     diverges |= self.expect(value, &expected)? == Ty::Never;
                 }
                 if let Some(missing) = record.keys().filter(|k| !seen.contains(*k)).min() {
@@ -2714,7 +2828,9 @@ impl Checker<'_> {
             }
             Field(base, field) => {
                 let ty = self.expr(base).map_err(|d| self.module_hint(d, expr))?;
-                self.field_type(&ty, field)?
+                let field_ty = self.field_type(&ty, field)?;
+                self.field_reference(&ty, field, &field_ty);
+                field_ty
             }
             Unary(op, v) if op == "yield" => {
                 let Some(expected) = item else {

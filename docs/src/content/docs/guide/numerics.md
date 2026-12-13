@@ -311,7 +311,7 @@ R² = 0.99974
 
 戻り値の `CurveFit` には `params`、標準誤差 `errors`、共分散行列 `covariance`、残差 `residuals`（`y - model`）、重み付きの残差平方和 `chi_square`、自由度で割った `reduced_chi_square`、決定係数 `r_squared`、反復回数 `iterations` があります。共分散は SciPy の `curve_fit` の既定と同じく `reduced_chi_square` で尺度を合わせます。
 
-`curve_fit_with(model, x, y, initial, options)` では範囲、固定するパラメーター、測定誤差を指定できます。`fit_options(count)` は範囲なし、全パラメーター可変、重み 1 の設定を返します。
+`curve_fit_with(model, x, y, initial, options)` では範囲、固定するパラメーター、測定誤差を指定できます。`fit_options(count)` は範囲なし、全パラメーター可変、重み 1 の設定を返します。変える項目だけを書き、残りは [`..base`](../data/#一部のフィールドだけ変えた値を作る) で既定値から写せます。
 
 ```shiki
 import std.numeric as num
@@ -329,9 +329,7 @@ fn main() -> Result[Unit, String] effects { Console } {
     lower: [0.0, 0.0, 0.1, base.lower[3]],
     upper: [10.0, 40.0, 2.0, base.upper[3]],
     vary: [true, true, true, false],
-    sigma: [],
-    max_iterations: 200,
-    tolerance: 1.0e-10,
+    ..base
   }
   let fit = num.curve_fit_with(peak, x, y, [2.0, 17.0, 1.5, 0.4], options)?
   println(format("height {:.3f}, center {:.3f}, width {:.3f}, base {:.3f}", fit.params[0], fit.params[1], fit.params[2], fit.params[3]))

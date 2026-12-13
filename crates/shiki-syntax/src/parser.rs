@@ -1041,6 +1041,36 @@ impl<'a> Parser<'a> {
         }
         Ok(items)
     }
+    /// The fields of a struct literal after its `{`, optionally ending in
+    /// `..base`. Kept out of the recursive expression parser so that each
+    /// level of nesting does not reserve stack space for these locals.
+    #[inline(never)]
+    fn struct_body(&mut self, constructor: Callee) -> Fallible<ExprKind> {
+        let mut fields = vec![];
+        let mut base = None;
+        while !self.eat("}") {
+            if base.is_some() {
+                return self.error("expected '}' after the struct update base");
+            }
+            if self.at("..") {
+                let spread = self.mark();
+                self.bump();
+                base = Some(Box::new(self.expr(0, true)?));
+                self.finish(spread, "Spread")?;
+            } else {
+                let field = self.name()?;
+                self.expect(":")?;
+                fields.push((field, self.expr(0, true)?));
+            }
+            if !self.separators() && !self.at("}") {
+                return self.error("expected separator or '}'");
+            }
+        }
+        Ok(match base {
+            Some(base) => ExprKind::Update(constructor, fields, base),
+            None => ExprKind::Struct(constructor, fields),
+        })
+    }
     fn name(&mut self) -> Fallible<Name> {
         if self.token().kind != Kind::Ident || RESERVED.contains(&self.text()) {
             return self.error("expected identifier");
@@ -1685,18 +1715,11 @@ impl<'a> Parser<'a> {
                 } else {
                     let value = p.expr(0, true)?;
                     if matches!(p.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
-                        let (name, index) = match value.kind {
-                            ExprKind::Var(n) => (n, None),
-                            ExprKind::Index(base, idx) => {
-                                let ExprKind::Var(n) = base.kind else {
-                                    return p.error("expected array variable");
-                                };
-                                (n, Some(idx))
-                            }
-                            _ => return p.error("expected variable or indexed variable"),
+                        let Some((name, path)) = place(value) else {
+                            return p.error("expected a variable, field or element to assign");
                         };
                         let op = p.bump().text(p.source).to_string();
-                        Statement::Assign(name, index, op, p.expr(0, true)?)
+                        Statement::Assign(name, path, op, p.expr(0, true)?)
                     } else {
                         let before = p.pos;
                         p.nl();
@@ -2032,12 +2055,7 @@ impl<'a> Parser<'a> {
                         constructor.type_args = param_types(params);
                     }
                     self.open_block()?;
-                    let fields = self.members(|p| {
-                        let field = p.name()?;
-                        p.expect(":")?;
-                        Ok((field, p.expr(0, true)?))
-                    })?;
-                    Struct(constructor, fields)
+                    self.struct_body(constructor)?
                 } else {
                     Var(name)
                 }
@@ -2426,6 +2444,29 @@ impl<'a> Parser<'a> {
             kind,
             span: self.span(start),
         })
+    }
+}
+
+/// Split an assignment target such as `p.items[i].x` into its variable and
+/// projections, outermost first. Anything else cannot be assigned.
+fn place(mut target: Expr) -> Option<(Name, Vec<Place>)> {
+    let mut path = vec![];
+    loop {
+        match target.kind {
+            ExprKind::Var(name) => {
+                path.reverse();
+                return Some((name, path));
+            }
+            ExprKind::Field(base, field) => {
+                path.push(Place::Field(field));
+                target = *base;
+            }
+            ExprKind::Index(base, index) => {
+                path.push(Place::Index(*index));
+                target = *base;
+            }
+            _ => return None,
+        }
     }
 }
 

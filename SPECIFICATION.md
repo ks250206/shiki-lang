@@ -112,6 +112,8 @@ block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
               | "ghost", "let", ident, "=", expr
               | "assert", expr | assignment | expr ;
+assignment    = ident, { ".", ident | "[", expr, "]" },
+                ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ), expr ;
 expr          = prefix_expr, { infix_op, prefix_expr } ;
 prefix_expr   = { "-" | "!" | "~" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
@@ -128,6 +130,8 @@ loop_expr     = "while", condition, { invariant | contract }, block
               | "for", pattern, "in", expr, { invariant | contract }, block
               | "loop", { invariant | contract }, block ;
 closure       = "fn", "(", [ params ], ")", [ "->", type ], block ;
+struct_literal = path, "{", { ident, ":", expr, sep },
+                 [ "..", expr, [ sep ] ], "}" ;
 args          = expr, { ",", expr }, [ "," ] ;
 sep           = ";" | NEWLINE | "," ;
 ~~~
@@ -280,7 +284,7 @@ fn main() effects { Console } {
 }
 ~~~
 
-- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
+- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
 - メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型、既定実装を段階導入する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
 - import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
@@ -299,7 +303,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 | 対象 | 規則 |
 | --- | --- |
 | 数値、struct、ADT、Array、Map、Set | 値セマンティクス。代入や引数渡しによる観測可能な共有変更なし |
-| let mut | 局所束縛の再代入・値更新。別束縛への波及なし |
+| let mut | 局所束縛の再代入・値更新（フィールドと要素への代入を含む）。別束縛への波及なし |
 | Ref[T]/Cell[T] | 明示的な共有状態、同一性あり。State effect |
 | Atomic/Mutex/Channel | 並行処理用の明示的共有 |
 | Slice/View | 寿命を GC で保持する読み取り専用ビューが既定 |

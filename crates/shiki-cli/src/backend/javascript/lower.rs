@@ -310,9 +310,9 @@ impl Lower<'_> {
                 let kind = if *mutable { "let" } else { "const" };
                 self.module.line(name.span, format!("{kind} {id} = {rhs};"));
             }
-            Statement::Assign(n, index, op, e) => {
+            Statement::Assign(n, path, op, e) if let Some(index) = Place::element(path) => {
                 let id = self.locals[&n.text].clone();
-                let idx = index.as_deref().map(|i| self.expr(i)).transpose()?;
+                let idx = index.map(|i| self.expr(i)).transpose()?;
                 let old = if let (Some(i), Some(idx)) = (index, &idx) {
                     self.temp(i.span, format!("at({id}, {idx}, {})", site(i.span)))
                 } else {
@@ -332,6 +332,49 @@ impl Lower<'_> {
                     rhs = format!("replace({id}, {i}, {rhs}, {})", site(expr.span));
                 }
                 self.module.line(n.span, format!("{id} = {rhs};"));
+            }
+            // Each index is checked against the current value as soon as it
+            // is evaluated; the old value, the RHS and the copying write follow.
+            Statement::Assign(n, path, op, e) => {
+                let id = self.locals[&n.text].clone();
+                let mut steps: Vec<String> = vec![];
+                for place in path {
+                    match place {
+                        Place::Field(field) => steps.push(quote(&field.text)),
+                        Place::Index(i) => {
+                            let idx = self.expr(i)?;
+                            self.module.line(
+                                i.span,
+                                format!(
+                                    "at(readPlace({id}, [{}]), {idx}, {});",
+                                    steps.join(", "),
+                                    site(i.span)
+                                ),
+                            );
+                            steps.push(format!("[{idx}, {}]", site(i.span)));
+                        }
+                    }
+                }
+                let place = self.temp(n.span, format!("[{}]", steps.join(", ")));
+                let old =
+                    (op != "=").then(|| self.temp(n.span, format!("readPlace({id}, {place})")));
+                let mut rhs = self.expr(e)?;
+                if let Some(old) = old {
+                    let bits = width(self.checked.type_at(e.span));
+                    let code = format!(
+                        "binary({old}, {}, {rhs}, {bits}, {})",
+                        quote(&op[..1]),
+                        site(n.span)
+                    );
+                    rhs = self.temp(n.span, self.round(e.span, code));
+                }
+                self.module.line(
+                    n.span,
+                    format!(
+                        "{id} = assignPlace({id}, {place}, {rhs}, {});",
+                        site(n.span)
+                    ),
+                );
             }
             Statement::Assert(e) if self.checked.ghost_clause(e) => {}
             // A failed comparison shows both operands, as the interpreter does.
@@ -748,6 +791,18 @@ impl Lower<'_> {
                     quote(&n.text),
                     parts.join(", ")
                 )
+            }
+            // Fields first, in source order, then the base. Hoist each field so
+            // a pure trapping expression (e.g. `1 / 0`) runs before `base`.
+            Update(_, fields, base) => {
+                let mut parts = vec![];
+                for (field, expr) in fields {
+                    let value = self.expr(expr)?;
+                    let temp = self.temp(expr.span, value);
+                    parts.push(format!("[{}]: {temp}", quote(&field.text)));
+                }
+                let base = self.expr(base)?;
+                format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "))
             }
             Field(v, n) => format!("{}.fields[{}]", self.expr(v)?, quote(&n.text)),
             Unary(op, v) if op == "yield" => {

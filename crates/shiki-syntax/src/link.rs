@@ -610,6 +610,16 @@ impl Scope<'_> {
                     self.expr(v)?;
                 }
             }
+            Update(n, fields, base) => {
+                self.resolve(&mut n.name, "type")?;
+                for ty in &mut n.type_args {
+                    self.ty(ty)?;
+                }
+                for (_, v) in fields {
+                    self.expr(v)?;
+                }
+                self.expr(base)?;
+            }
             Construct(_, v, _) | Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => {
                 self.expr(v)?
             }
@@ -677,9 +687,11 @@ impl Scope<'_> {
                             self.expr(value)?;
                             self.bind(name)?;
                         }
-                        Statement::Assign(_, index, _, v) => {
-                            if let Some(i) = index {
-                                self.expr(i)?;
+                        Statement::Assign(_, path, _, v) => {
+                            for step in path {
+                                if let Place::Index(i) = step {
+                                    self.expr(i)?;
+                                }
                             }
                             self.expr(v)?;
                         }

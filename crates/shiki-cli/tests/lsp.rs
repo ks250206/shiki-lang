@@ -494,3 +494,89 @@ fn imported_macro_completion_and_definition_use_overlays_even_after_constant_fol
         .unwrap();
     assert_eq!(diagnostics["params"]["diagnostics"], json!([]));
 }
+
+#[test]
+fn field_writes_and_updates_resolve_fields_and_rename_their_variables() {
+    let src = "struct P { x: Int, y: Int }\nfn main() {\n  let mut p = P { x: 1, y: 2 }\n  p.x += 1\n  let q = P { y: p.y, ..p }\n  assert q.x == 2\n}";
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"x += 1")}),
+            ),
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"y: p.y")}),
+            ),
+            (
+                "textDocument/definition",
+                json!({"position":loc(src,"p }")}),
+            ),
+            (
+                "textDocument/references",
+                json!({"position":loc(src,"x: Int"),"context":{"includeDeclaration":false}}),
+            ),
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"p.x"),"newName":"point"}),
+            ),
+            // A field is not a local: it is never renamed from a use site.
+            (
+                "textDocument/rename",
+                json!({"position":loc(src,"x += 1"),"newName":"z"}),
+            ),
+            ("textDocument/hover", json!({"position":loc(src,"x += 1")})),
+            // `..` spreads a base: complete values, not methods of `..`.
+            (
+                "textDocument/completion",
+                json!({"position":loc(src,"p }")}),
+            ),
+        ],
+    );
+    assert_eq!(result[1]["range"]["start"], loc(src, "x: Int"));
+    assert_eq!(result[2]["range"]["start"], loc(src, "y: Int"));
+    assert_eq!(result[3]["range"]["start"], loc(src, "p = P"));
+    let refs: Vec<_> = result[4]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["range"]["start"].clone())
+        .collect();
+    assert_eq!(
+        refs,
+        [loc(src, "x: 1"), loc(src, "x += 1"), loc(src, "x == 2")]
+    );
+    let edits = result[5]["changes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    let starts: Vec<_> = edits.iter().map(|e| e["range"]["start"].clone()).collect();
+    assert_eq!(
+        starts,
+        [
+            loc(src, "p = P"),
+            loc(src, "p.x"),
+            loc(src, "p.y"),
+            loc(src, "p }")
+        ]
+    );
+    assert!(result[6].is_null());
+    assert_eq!(result[7]["contents"]["value"], "x: Int");
+    let labels: Vec<_> = result[8]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect();
+    assert!(
+        labels.contains(&"true") && !labels.contains(&"len"),
+        "{labels:?}"
+    );
+}

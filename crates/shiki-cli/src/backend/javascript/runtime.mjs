@@ -84,6 +84,24 @@ function replace(values, index, value, span) {
 // Ordered keys (ADR 0091): sortable() turns a tuple into an array of its
 // fields and std.order.Reverse into a Descending wrapper.
 class Descending { constructor(key) { this.key = key; } }
+// A path is a list of field names and [index, site] pairs.
+function readPlace(value, path) {
+  for (const step of path) value = typeof step === "string" ? value.fields[step] : at(value, step[0], step[1]);
+  return value;
+}
+// Copy every container on the path: aliases and snapshots never change.
+function assignPlace(value, path, item, span) {
+  if (path.length === 0) return item;
+  const [step, rest] = [path[0], path.slice(1)];
+  if (typeof step === "string") {
+    return record(value.name, { ...value.fields, [step]: assignPlace(value.fields[step], rest, item, span) }, span);
+  }
+  const inner = assignPlace(at(value, step[0], step[1]), rest, item, span);
+  const copy = value.slice();
+  copy[step[0]] = inner;
+  return array(copy, span);
+}
+function updateRecord(base, fields, span) { return record(base.name, { ...base.fields, ...fields }, span); }
 function compare(a, b) {
   if (Array.isArray(a)) {
     for (let i = 0; i < Math.min(a.length, b.length); i++) {

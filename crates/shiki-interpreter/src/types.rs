@@ -432,6 +432,8 @@ pub struct Globals<'a> {
     layout: ModuleLayout,
     owners: HashMap<String, usize>,
     private_fields: HashMap<String, HashSet<String>>,
+    /// Source declarations of record fields, for editor navigation.
+    field_spans: HashMap<(String, String), Span>,
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
@@ -612,6 +614,10 @@ impl<'a> Globals<'a> {
                     ));
                 }
                 columns.push((field.text.as_str(), label));
+                if !field.text.starts_with('@') {
+                    g.field_spans
+                        .insert((s.name.text.clone(), field.text.clone()), field.span);
+                }
                 if !field.public {
                     g.private_fields
                         .entry(s.name.text.clone())
@@ -1102,13 +1108,27 @@ impl Globals<'_> {
         self.owners.get(record) == Some(&self.layout.module(site))
     }
 
-    pub fn field(&self, record: &str, field: &Name) -> Fallible<&Ty> {
-        if !self.owns(record, field.span)
+    /// A private field read or written outside its defining module.
+    pub fn private_field(&self, record: &str, field: &str, site: Span) -> bool {
+        !self.owns(record, site)
             && self
                 .private_fields
                 .get(record)
-                .is_some_and(|fields| fields.contains(&field.text))
-        {
+                .is_some_and(|fields| fields.contains(field))
+    }
+
+    pub fn field_declarations(&self) -> impl Iterator<Item = Span> + '_ {
+        self.field_spans.values().copied()
+    }
+
+    pub fn field_declaration(&self, record: &str, field: &str) -> Option<Span> {
+        self.field_spans
+            .get(&(record.to_owned(), field.to_owned()))
+            .copied()
+    }
+
+    pub fn field(&self, record: &str, field: &Name) -> Fallible<&Ty> {
+        if self.private_field(record, &field.text, field.span) {
             return Err(Diagnostic::new(
                 "SHK-N004",
                 field.span,

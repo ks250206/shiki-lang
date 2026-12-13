@@ -502,3 +502,158 @@ fn pattern_scopes_value_break_and_safe_integer_power() {
         assert_eq!(d.code, code, "{expr}: {d:?}");
     }
 }
+
+const RECORDS: &str = "
+struct Cell { v: Int, f: F64 }
+struct Grid { name: String, cells: Array[Cell], rows: Array[Array[Int]], origin: Cell }
+fn grid() -> Grid {
+    Grid { name: \"g\", cells: [Cell { v: 1, f: 0.5 }, Cell { v: 2, f: 1.5 }], rows: [[1, 2], [3]], origin: Cell { v: 0, f: 0.0 } }
+}
+fn at(label: String, i: Int) -> Int effects { Console } { println(label); i }
+";
+
+#[test]
+fn field_assignment_copies_on_write_and_updates_in_place() {
+    // Issue #114: a field write never reaches an alias, a snapshot, a value
+    // held by an array, an iterator over the old value or a callee argument.
+    let src = format!(
+        "{RECORDS}
+    fn bumped(g: Grid) -> Grid {{ let mut h = g; h.origin.v += 100; h }}
+    fn main() effects {{ Console }} {{
+        let mut g = grid()
+        let alias = g
+        let held = [g.origin]
+        g.origin.v = 5
+        g.origin.f *= 4.0
+        g.cells[1].v -= 7
+        g.rows[1][0] %= 2
+        g.rows[0] = [9]
+        for c in g.cells {{ g.cells[0].v += c.v }}
+        let other = bumped(g)
+        println(g)
+        println(alias)
+        println(held)
+        println(other.origin.v)
+        let renamed = Grid {{ name: \"h\", ..g }}
+        let same = Grid {{ ..renamed }}
+        println(renamed.name + g.name)
+        println(same == renamed)
+        println(Cell {{ f: 2.5, ..Cell {{ v: 3, f: 0.0 }} }})
+    }}"
+    );
+    assert_eq!(
+        run(&src).unwrap(),
+        "Grid { cells: [Cell { f: 0.5, v: -3 }, Cell { f: 1.5, v: -5 }], name: g, origin: Cell { f: 0, v: 5 }, rows: [[9], [1]] }
+Grid { cells: [Cell { f: 0.5, v: 1 }, Cell { f: 1.5, v: 2 }], name: g, origin: Cell { f: 0, v: 0 }, rows: [[1, 2], [3]] }
+[Cell { f: 0, v: 0 }]
+105
+hg
+true
+Cell { f: 2.5, v: 3 }
+"
+    );
+}
+
+#[test]
+fn field_assignment_evaluates_indices_then_the_old_value_then_the_rhs() {
+    let order = format!(
+        "{RECORDS}
+    fn main() effects {{ Console }} {{
+        let mut g = grid()
+        g.cells[at(\"index\", 1)].v += {{ println(\"rhs\"); 10 }}
+        let fields = Cell {{ v: at(\"v\", 4), ..{{ println(\"base\"); g.origin }} }}
+        println(g.cells[1].v)
+        println(fields.v)
+        g.cells[at(\"bad\", 2)].v = {{ println(\"never\"); 0 }}
+    }}"
+    );
+    let program = parse(&order).unwrap();
+    let mut out = vec![];
+    let d = check(&program).unwrap().run(&mut out).unwrap_err();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "index\nrhs\nv\nbase\n12\n4\nbad\n"
+    );
+    assert_eq!(d.code, "SHK-R007");
+    assert_eq!(&order[d.span.start..d.span.end], "at(\"bad\", 2)");
+    // A RHS that rebinds the variable is written into the new value, whose
+    // bounds are checked again before the write.
+    let rebind = format!(
+        "{RECORDS}
+    fn main() effects {{ Console }} {{
+        let mut g = grid()
+        g.cells[1].v = {{ g = Grid {{ cells: [], ..g }}; 1 }}
+    }}"
+    );
+    assert_eq!(run(&rebind).unwrap_err().code, "SHK-R007");
+    let overflow = format!(
+        "{RECORDS} fn main() {{ let mut g = grid(); g.origin.v += Int.MAX; g.origin.v += 1 }}"
+    );
+    let d = run(&overflow).unwrap_err();
+    assert_eq!(d.code, "SHK-R001");
+}
+
+#[test]
+fn field_assignment_and_updates_follow_literal_rules() {
+    let checked = "struct Interval { lo: Int, hi: Int, invariant lo <= hi }
+        struct Wrap { i: Interval, n: Int }
+        fn sample() -> Interval { match Interval.try_from(1, 2) { Ok(i) => i, Err(_) => sample() } }";
+    for (body, code) in [
+        ("let p = Cell { v: 1, f: 0.0 }; p.v = 2", "SHK-T004"),
+        ("let mut p = Cell { v: 1, f: 0.0 }; p.w = 2", "SHK-N001"),
+        ("let mut p = Cell { v: 1, f: 0.0 }; p.v = \"x\"", "SHK-T001"),
+        ("let mut p = grid(); p.name += \"x\"", "SHK-T001"),
+        ("let mut t = (1, 2); t.0 = 3", "SHK-T001"),
+        ("let mut x = 1; x.v = 2", "SHK-T001"),
+        (
+            "let mut p = grid(); let f = fn() { p.origin.v = 1 }",
+            "SHK-T006",
+        ),
+        ("let mut i = sample(); i.lo = 5", "SHK-T012"),
+        (
+            "let mut w = Wrap { i: sample(), n: 0 }; w.i.hi = -1",
+            "SHK-T012",
+        ),
+        ("let i = Interval { lo: 5, ..sample() }", "SHK-T012"),
+        ("let c = Cell { v: 1, v: 2, ..grid().origin }", "SHK-N002"),
+        ("let c = Cell { w: 1, ..grid().origin }", "SHK-N001"),
+        ("let c = Cell { v: 1, ..grid() }", "SHK-T001"),
+        ("let c: Grid = Cell { ..grid().origin }", "SHK-T001"),
+    ] {
+        let src = format!("{RECORDS}{checked}\nfn main() effects {{ Console }} {{ {body} }}");
+        assert_eq!(run(&src).unwrap_err().code, code, "{body}");
+    }
+    // Writing a checked record inside another record is fine as a whole.
+    let src = format!(
+        "{RECORDS}{checked}
+    fn main() effects {{ Console }} {{
+        let mut w = Wrap {{ i: sample(), n: 0 }}
+        w.n = 3
+        w.i = match Interval.try_from(4, 9) {{ Ok(i) => i, Err(_) => w.i }}
+        println(w.i.hi - w.i.lo + w.n)
+    }}"
+    );
+    assert_eq!(run(&src).unwrap(), "8\n");
+}
+
+#[test]
+fn generic_updates_keep_the_type_and_generators_assign_fields() {
+    let src = "struct Pair[A, B] { a: A, b: B }
+    generator fn counts() -> Iterator[Pair[Int, String]] {
+        let mut p = Pair { a: 0, b: \"n\" }
+        for i in 0..<3 {
+            p.a += i
+            yield p
+        }
+    }
+    fn main() effects { Console } {
+        let p = Pair { a: 1, b: \"x\" }
+        let q = Pair { b: \"y\", ..p }
+        println(q)
+        println(counts().map(fn(p: Pair[Int, String]) { p.a }).collect())
+    }";
+    assert_eq!(run(src).unwrap(), "Pair { a: 1, b: y }\n[0, 1, 3]\n");
+    let changed = "struct Pair[A, B] { a: A, b: B }
+    fn main() { let p = Pair { a: 1, b: \"x\" }; let q = Pair { b: 2, ..p } }";
+    assert_eq!(run(changed).unwrap_err().code, "SHK-T001");
+}

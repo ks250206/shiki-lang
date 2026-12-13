@@ -295,7 +295,7 @@ fn tougaard_shirley_and_linear_backgrounds() {
   let up = xps.Spectrum.try_from({e}, {y}, "Fe 2p")?
   let down = xps.Spectrum.try_from({de}, {dy}, "Fe 2p")?
   for v in xps.tougaard(up, xps.tougaard_options())? {{ println(v) }}
-  let matched = xps.TougaardOptions {{ b: 2866.0, c: 1643.0, match_end: true }}
+  let matched = xps.TougaardOptions {{ match_end: true, ..xps.tougaard_options() }}
   for v in xps.tougaard(down, matched)? {{ println(v) }}
   let line = xps.linear_background(down)
   println(line[0])
@@ -445,7 +445,7 @@ fn fit_options_link_widths_restrict_the_range_and_reject_bad_models() {
         r#"{DOUBLET}
   let a = xps.Component {{ center: 99.3, fwhm: 0.6, area: 400.0, shape: xps.Sum(0.3) }}
   let b = xps.Component {{ center: 100.1, fwhm: 1.2, area: 200.0, shape: xps.Sum(0.3) }}
-  let linked = xps.FitOptions {{ range: Some((97.99, 101.51)), link_fwhm: true, max_iterations: 200 }}
+  let linked = xps.FitOptions {{ range: Some((97.99, 101.51)), link_fwhm: true, ..xps.fit_options() }}
   let f = xps.fit(s, bg, [xps.Single(a), xps.Single(b)], linked)?
   println(f.peaks[0].fwhm.value == f.peaks[1].fwhm.value)
   println(f.energy.iter().all(fn(e: F64) {{ e >= 97.99 && e <= 101.51 }}))

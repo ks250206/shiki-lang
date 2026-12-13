@@ -377,3 +377,88 @@ fn bit_methods_use_the_two_complement_width() {
     assert_eq!(!Fixed::U8(0x0f), Fixed::U8(0xf0));
     assert_eq!(!Fixed::I128(5), Fixed::I128(-6));
 }
+
+#[test]
+fn field_paths_and_struct_updates_parse_format_and_recover() {
+    // Issue #114: assignment targets are a variable plus projections, and a
+    // literal may end with `..base`. The range operators keep their tokens.
+    let src = "import m\nfn f() {\n  p.a.xs[i+1].b += 2\n  xs[0].x = 1\n  q = m.S { x: 0..<n, ..base }\n  let r = S {\n    y: 1,\n    ..q\n  }\n}";
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let ExprKind::Block(stmts, None) = &program.functions[0].body.kind else {
+        panic!()
+    };
+    let Statement::Assign(name, path, op, _) = &stmts[0] else {
+        panic!()
+    };
+    assert_eq!((name.text.as_str(), op.as_str()), ("p", "+="));
+    let steps: Vec<_> = path
+        .iter()
+        .map(|step| match step {
+            Place::Field(n) => n.text.clone(),
+            Place::Index(i) => src[i.span.start..i.span.end].to_owned(),
+        })
+        .collect();
+    assert_eq!(steps, ["a", "xs", "i+1", "b"]);
+    assert!(Place::element(path).is_none());
+    let Statement::Assign(_, path, _, _) = &stmts[1] else {
+        panic!()
+    };
+    assert!(matches!(path.as_slice(), [Place::Index(_), Place::Field(x)] if x.text == "x"));
+    let Statement::Assign(_, path, _, value) = &stmts[2] else {
+        panic!()
+    };
+    assert!(path.is_empty());
+    let ExprKind::Update(callee, fields, base) = &value.kind else {
+        panic!("{value:?}")
+    };
+    assert_eq!(callee.text, "m::S");
+    assert!(matches!(&fields[0].1.kind, ExprKind::Binary(op, _, _) if op == "..<"));
+    assert!(matches!(&base.kind, ExprKind::Var(n) if n.text == "base"));
+    fn spread(node: &Cst) -> bool {
+        node.kind == "Spread"
+            || node
+                .children
+                .iter()
+                .any(|c| matches!(c, Element::Node(n) if spread(n)))
+    }
+    assert!(spread(&program.cst));
+    let formatted =
+        format_source("fn f(){\np . x+=1\nlet q=S{y:1,..  p}\nlet r=S{..q}\n}").unwrap();
+    assert_eq!(
+        formatted,
+        "fn f() {\n  p.x += 1\n  let q = S { y: 1, ..p }\n  let r = S { ..q }\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    for bad in [
+        "fn f() { p.len() = 1 }",
+        "fn f() { (a + b).x = 1 }",
+        "fn f() { let q = S { ..p, x: 1 } }",
+        "fn f() { let q = S { ..p ..r } }",
+        "fn f() { let q = S { x: 1 ..p } }",
+        "fn f() { let q = S { .. } }",
+        "fn f() { let r = 0..5 }",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    // Each broken update is reported where it goes wrong, and recovery
+    // reaches the following declaration.
+    let src = "fn f() {\n  let q = S { ..p, x: 1 }\n  p.x = 2\n}\nfn g() { let r = S { .. } }";
+    let (tree, errors) = parse_recovering(src, 0);
+    assert_eq!(tree.text(src), src);
+    let found: Vec<_> = errors
+        .iter()
+        .map(|d| (d.span.start, d.message.as_str()))
+        .collect();
+    assert!(
+        found.contains(&(
+            src.find("x: 1").unwrap(),
+            "expected '}' after the struct update base"
+        )),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&(src.rfind("} }").unwrap(), "expected identifier")),
+        "{found:?}"
+    );
+}

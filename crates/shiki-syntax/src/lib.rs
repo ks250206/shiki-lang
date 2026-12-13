@@ -389,8 +389,11 @@ impl Expr {
                     | Statement::Bind(_, _, value)
                     | Statement::Let { value, .. }
                     | Statement::Discard(value) => visit(value),
-                    Statement::Assign(_, i, _, v) => {
-                        i.as_deref().is_some_and(&mut visit) || visit(v)
+                    Statement::Assign(_, path, _, v) => {
+                        path.iter().any(|step| match step {
+                            Place::Index(i) => visit(i),
+                            Place::Field(_) => false,
+                        }) || visit(v)
                     }
                 }) || tail.as_deref().is_some_and(visit)
             }
@@ -408,6 +411,7 @@ impl Expr {
                         .any(|a| visit(&a.body) || a.guard.as_ref().is_some_and(&mut visit))
             }
             Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| visit(v)),
+            Update(_, fields, base) => fields.iter().any(|(_, v)| visit(v)) || visit(base),
             Call(_, a) | Array(a) => a.iter().any(visit),
             Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
             Index(x, y) | Binary(_, x, y) => visit(x) || visit(y),
@@ -463,6 +467,9 @@ pub enum ExprKind {
     Struct(Callee, Vec<(Name, Expr)>),
     /// Emitted only in the success branch of a checked constructor.
     Validated(Callee, Vec<(Name, Expr)>),
+    /// `S { f: v, ..base }`: a copy of `base` with the listed fields replaced.
+    /// The fields are evaluated in source order, then the base.
+    Update(Callee, Vec<(Name, Expr)>, Box<Expr>),
     Field(Box<Expr>, Name),
     /// Also used for await and for statement-only `yield` and `defer`.
     Unary(String, Box<Expr>),
@@ -489,9 +496,31 @@ pub enum Statement {
         annotation: Option<Type>,
         value: Expr,
     },
-    Assign(Name, Option<Box<Expr>>, String, Expr),
+    /// `x = v`, `xs[i] += v` or `p.items[i].x = v`: the target is a mutable
+    /// local with zero or more projections, applied left to right.
+    Assign(Name, Vec<Place>, String, Expr),
     Assert(Expr),
     Discard(Expr),
+}
+
+/// One projection of an assignment target. Writing through it replaces the
+/// projected part of a copy-on-write value, never storage shared by an alias.
+#[derive(Debug)]
+pub enum Place {
+    Field(Name),
+    Index(Expr),
+}
+
+impl Place {
+    /// `x = v` (no index) or `xs[i] = v`: the targets that predate field
+    /// assignment, which keep their specialized lowering in every backend.
+    pub fn element(path: &[Place]) -> Option<Option<&Expr>> {
+        match path {
+            [] => Some(None),
+            [Place::Index(i)] => Some(Some(i)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -153,9 +153,11 @@ impl<'a> Vm<'a> {
                     env.last_mut().unwrap().insert(name.text.clone(), v);
                 }
             }
-            Statement::Assign(name, None, op, value)
-                if op == "=" && self.async_mutate_in_place(name, value, env).await? => {}
-            Statement::Assign(name, index, op, value) => {
+            Statement::Assign(name, path, op, value)
+                if op == "="
+                    && path.is_empty()
+                    && self.async_mutate_in_place(name, value, env).await? => {}
+            Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
                 let index = if let Some(i) = index {
                     Some((self.suspend(i, env).await?.integer(), i.span))
                 } else {
@@ -187,6 +189,31 @@ impl<'a> Vm<'a> {
                 } else {
                     *slot = new;
                 }
+            }
+            // The same order as `Vm::statement`: indices, old value, RHS, write.
+            Statement::Assign(name, path, op, value) => {
+                let mut steps = Vec::with_capacity(path.len());
+                for place in path {
+                    match place {
+                        Place::Field(field) => steps.push(Step::Field(&field.text)),
+                        Place::Index(i) => {
+                            let index = self.suspend(i, env).await?.integer();
+                            steps.push(Step::Index(index, i.span));
+                            lookup(env, name).check_place(&steps)?;
+                        }
+                    }
+                }
+                let old = if op == "=" {
+                    None
+                } else {
+                    Some(lookup(env, name).read_place(&steps)?)
+                };
+                let rhs = self.suspend(value, env).await?;
+                let new = match old {
+                    Some(old) => crate::standard::exact::binary(old, &op[..1], rhs, name.span)?,
+                    None => rhs,
+                };
+                lookup(env, name).assign_place(&steps, new, name.span)?;
             }
             Statement::Assert(test) if self.globals.ghost_clause(test) => {}
             Statement::Assert(Expr {
@@ -339,6 +366,13 @@ impl<'a> Vm<'a> {
                         values.insert(name.text.clone(), self.suspend(e, env).await?);
                     }
                     Value::record(&n.text, values, span)?
+                }
+                Update(_, fields, base) => {
+                    let mut values = Vec::with_capacity(fields.len());
+                    for (name, e) in fields {
+                        values.push((name.text.clone(), self.suspend(e, env).await?));
+                    }
+                    self.suspend(base, env).await?.update_record(values, span)?
                 }
                 Field(base, n) => self.suspend(base, env).await?.field(&n.text),
                 Unary(op, v) if op == "await" => {

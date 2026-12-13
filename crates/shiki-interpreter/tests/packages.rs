@@ -223,3 +223,62 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[test]
+fn field_writes_and_updates_respect_module_privacy_and_invariants() {
+    let geo = "pub struct Point { pub x: Int, pub y: Int }
+pub struct Sealed { pub x: Int, secret: Int }
+pub fn sealed() -> Sealed { Sealed { x: 1, secret: 2 } }
+pub fn bump(s: Sealed) -> Sealed {
+    let mut t = s
+    t.secret += 10
+    Sealed { x: t.secret, ..t }
+}
+pub fn reveal(s: Sealed) -> Int { s.secret }";
+    let limit = "pub struct Range { pub lo: Int, pub hi: Int, invariant lo <= hi }";
+    let modules = [("geo", geo), ("rule", limit)];
+    let source = "import geo
+fn main() effects { Console } {
+    let mut p = geo.Point { x: 1, y: 2 }
+    p.x += 4
+    println(geo.Point { y: 9, ..p })
+    let s = geo.bump(geo.sealed())
+    println((s.x, geo.reveal(s)))
+}";
+    assert_eq!(
+        run(source, &modules).unwrap(),
+        "Point { x: 5, y: 9 }\n(12, 12)\n"
+    );
+    for (body, code, message) in [
+        (
+            "let mut s = geo.sealed(); s.x = 3",
+            "SHK-N004",
+            "only the module of geo.Sealed",
+        ),
+        (
+            "let mut s = geo.sealed(); s.secret = 3",
+            "SHK-N004",
+            "private",
+        ),
+        (
+            "let s = geo.Sealed { x: 3, ..geo.sealed() }",
+            "SHK-N004",
+            "cannot copy the private field",
+        ),
+        (
+            "let mut r = match rule.Range.try_from(0, 5) { Ok(r) => r, Err(_) => return }; r.lo = 9",
+            "SHK-T012",
+            "try_from",
+        ),
+        (
+            "let r = match rule.Range.try_from(0, 5) { Ok(r) => rule.Range { lo: 9, ..r }, Err(_) => return }",
+            "SHK-T012",
+            "try_from",
+        ),
+    ] {
+        let src = format!("import geo\nimport rule\nfn main() {{ {body} }}");
+        let d = run(&src, &modules).unwrap_err();
+        assert_eq!(d.code, code, "{body}");
+        assert!(d.message.contains(message), "{body}: {d:?}");
+    }
+}

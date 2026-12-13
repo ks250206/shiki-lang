@@ -11,7 +11,7 @@ fn significant<'a>(tokens: &'a [Token], source: &'a str) -> impl Iterator<Item =
 
 fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
     if prefix
-        || matches!(prev, "" | "(" | "[" | "." | "@" | "..<" | "..=")
+        || matches!(prev, "" | "(" | "[" | "." | "@" | ".." | "..<" | "..=")
         || matches!(
             current,
             ")" | "]" | "." | "," | ";" | ":" | "?" | "..<" | "..="

@@ -2,7 +2,7 @@ use crate::{
     Checked,
     operations::{Console, Operations},
     types::{Globals, tag},
-    value::Value,
+    value::{Step, Value},
 };
 use shiki_syntax::*;
 use std::{
@@ -791,9 +791,9 @@ impl Vm<'_> {
                     env.last_mut().unwrap().insert(name.text.clone(), v);
                 }
             }
-            Statement::Assign(name, None, op, value)
-                if op == "=" && self.mutate_in_place(name, value, env)? => {}
-            Statement::Assign(name, index, op, value) => {
+            Statement::Assign(name, path, op, value)
+                if op == "=" && path.is_empty() && self.mutate_in_place(name, value, env)? => {}
+            Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
                 let index = if let Some(i) = index {
                     Some((self.expr(i, env)?.integer(), i.span))
                 } else {
@@ -828,6 +828,29 @@ impl Vm<'_> {
                 } else {
                     *slot = new;
                 }
+            }
+            Statement::Assign(name, path, op, value) => {
+                let mut steps = Vec::with_capacity(path.len());
+                for place in path {
+                    match place {
+                        Place::Field(field) => steps.push(Step::Field(&field.text)),
+                        Place::Index(i) => {
+                            steps.push(Step::Index(self.expr(i, env)?.integer(), i.span));
+                            lookup(env, name).check_place(&steps)?;
+                        }
+                    }
+                }
+                let old = if op == "=" {
+                    None
+                } else {
+                    Some(lookup(env, name).read_place(&steps)?)
+                };
+                let rhs = self.expr(value, env)?;
+                let new = match old {
+                    Some(old) => crate::standard::exact::binary(old, &op[..1], rhs, name.span)?,
+                    None => rhs,
+                };
+                lookup(env, name).assign_place(&steps, new, name.span)?;
             }
             Statement::Assert(test) if self.globals.ghost_clause(test) => {}
             // Keep both operands of a comparison to show them on failure.
@@ -1162,6 +1185,13 @@ impl Vm<'_> {
                     values.insert(n.text.clone(), self.expr(e, env)?);
                 }
                 Value::record(&name.text, values, span)?
+            }
+            Update(_, fields, base) => {
+                let mut values = Vec::with_capacity(fields.len());
+                for (n, e) in fields {
+                    values.push((n.text.clone(), self.expr(e, env)?));
+                }
+                self.expr(base, env)?.update_record(values, span)?
             }
             Field(base, n) => {
                 #[cfg(not(target_family = "wasm"))]

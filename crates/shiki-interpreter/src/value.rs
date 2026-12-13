@@ -28,6 +28,14 @@ pub enum Value {
     Record(String, Arc<BTreeMap<String, Value>>, usize),
 }
 
+/// One evaluated projection of an assignment target: `p.items[i] = v`
+/// writes `p` through `[Field("items"), Index(i, span)]`.
+#[derive(Clone, Copy)]
+pub enum Step<'a> {
+    Field(&'a str),
+    Index(i64, Span),
+}
+
 // Only types with total equality are accepted by Ty::check_key.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
@@ -468,6 +476,107 @@ impl Value {
     pub fn array(items: Vec<Value>, span: Span) -> Fallible<Self> {
         let depth = Self::depth(items.iter(), span)?;
         Ok(Self::Array(items.into(), depth))
+    }
+
+    /// The part of this value reached through `path`, checking every index.
+    fn reach(&self, path: &[Step<'_>]) -> Fallible<&Value> {
+        let mut current = self;
+        for step in path {
+            current = match (step, current) {
+                (Step::Field(name), Self::Record(_, fields, _)) => &fields[*name],
+                (Step::Index(i, span), Self::Array(crate::array::Buffer::Values(xs), _)) => {
+                    &xs[crate::array::offset(*i, xs.len(), *span)?]
+                }
+                // Packed elements are scalars, which have no projections.
+                _ => unreachable!("checked place"),
+            };
+        }
+        Ok(current)
+    }
+
+    /// Trap if the last index of `path` is out of bounds. An assignment
+    /// checks each index as soon as it is evaluated, before the RHS runs.
+    pub fn check_place(&self, path: &[Step<'_>]) -> Fallible<()> {
+        if let Some((Step::Index(i, span), prefix)) = path.split_last() {
+            self.reach(prefix)?.array_bounds(*i, *span)?;
+        }
+        Ok(())
+    }
+
+    /// The current value at `path`, read by a compound assignment.
+    pub fn read_place(&self, path: &[Step<'_>]) -> Fallible<Value> {
+        let Some((last, prefix)) = path.split_last() else {
+            return Ok(self.clone());
+        };
+        let container = self.reach(prefix)?;
+        match last {
+            Step::Field(name) => Ok(container.field(name)),
+            Step::Index(i, span) => container.at(*i, *span),
+        }
+    }
+
+    /// Replace the part of this value at `path`. Each container on the way is
+    /// copied only if it is shared, so aliases and snapshots keep their
+    /// contents and a uniquely owned value is updated in place. Indices are
+    /// checked again, before the write, because the RHS may have replaced
+    /// the variable.
+    pub fn assign_place(&mut self, path: &[Step<'_>], item: Value, span: Span) -> Fallible<()> {
+        // The item gains one level per projection. Below this bound no
+        // container on the path can exceed the limit.
+        if item.shallow_depth() + path.len() > 512 {
+            return Err(Diagnostic::new(
+                "SHK-R005",
+                span,
+                "value depth limit exceeded",
+            ));
+        }
+        self.write_place(path, item, span)
+    }
+
+    fn write_place(&mut self, path: &[Step<'_>], item: Value, span: Span) -> Fallible<()> {
+        let Some((first, rest)) = path.split_first() else {
+            *self = item;
+            return Ok(());
+        };
+        match (first, self) {
+            (Step::Field(name), Self::Record(_, fields, depth)) => {
+                let fields = Arc::make_mut(fields);
+                let slot = fields.get_mut(*name).expect("checked field");
+                slot.write_place(rest, item, span)?;
+                *depth = Self::depth(fields.values(), span)?;
+            }
+            (Step::Index(i, at), this @ Self::Array(..)) if rest.is_empty() => {
+                this.replace_item(*i, item, *at)?;
+            }
+            (Step::Index(i, at), Self::Array(crate::array::Buffer::Values(xs), depth)) => {
+                let j = crate::array::offset(*i, xs.len(), *at)?;
+                let xs = Arc::make_mut(xs);
+                let before = xs[j].shallow_depth();
+                xs[j].write_place(rest, item, span)?;
+                let after = xs[j].shallow_depth();
+                if after >= *depth {
+                    *depth = after + 1;
+                } else if before + 1 == *depth {
+                    *depth = Self::depth(xs.iter(), span)?;
+                }
+            }
+            _ => unreachable!("checked place"),
+        }
+        Ok(())
+    }
+
+    /// `S { f: v, ..base }` on the evaluated base. A uniquely owned base is
+    /// updated in place; a shared one is copied once.
+    pub fn update_record(self, fields: Vec<(String, Value)>, span: Span) -> Fallible<Value> {
+        let Self::Record(name, mut map, _) = self else {
+            unreachable!("checked record")
+        };
+        let entries = Arc::make_mut(&mut map);
+        for (field, value) in fields {
+            entries.insert(field, value);
+        }
+        let depth = Self::depth(entries.values(), span)?;
+        Ok(Self::Record(name, map, depth))
     }
 
     pub fn pipeline(&self) -> (Arc<Pipeline>, usize) {

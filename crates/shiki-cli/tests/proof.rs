@@ -1200,3 +1200,63 @@ fn ghost_function_diagnostics_need_no_solver() {
             .contains("ghost functions are unsupported in proof terms")
     );
 }
+
+const RECORDS: &str = "struct Point { x: Int, y: Int }
+struct Segment { from: Point, to: Point, tag: Int }
+";
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn field_assignments_and_struct_updates_rebuild_the_record() {
+    for body in [
+        "fn f(p: Point, dx: Int) -> Point\nrequires dx > 0 && p.x < 1000 && dx < 1000\nensures result.x > p.x && result.y == p.y\n{let mut q = p\nq.x += dx\nq}",
+        "fn f(s: Segment) -> Segment\nrequires s.to.x < 100\nensures result.to.x == s.to.x + 1 && result.from == s.from && result.tag == 7\n{let mut t = s\nt.to.x = t.to.x + 1\nt.tag = 7\nt}",
+        "fn f(s: Segment, tag: Int) -> Segment\nensures result.tag == tag && result.from == s.from && result.to == s.to\n{Segment { tag: tag, ..s }}",
+        "fn f(p: Point) -> Int\nensures result == p.x\n{let mut q = p\nlet before = q\nq.x = 0\nbefore.x}",
+        "fn f() -> Int\nensures result == 2\n{let mut p = Point { x: 0, y: 1 }\np.x = { p.y = 2\n10 }\np.y}",
+    ] {
+        let src = format!("{RECORDS}{body}");
+        let out = run(&src, &["prove"], false);
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "proven", "{body} {row}");
+    }
+    for (body, kind) in [
+        (
+            "fn f(p: Point) -> Point\nensures result.y == p.y\n{let mut q = p\nq.y = 0\nq}",
+            "postcondition",
+        ),
+        (
+            "fn f(p: Point) -> Point\nensures result.x >= p.x\n{let mut q = p\nq.x += 1\nq}",
+            "overflow",
+        ),
+        (
+            "fn f(s: Segment) -> Segment\nensures result.from == s.from\n{Segment { from: s.to, ..s }}",
+            "postcondition",
+        ),
+        (
+            "fn f() -> Int\nensures result == 1\n{let mut p = Point { x: 0, y: 1 }\np.x = { p.y = 2\n10 }\np.y}",
+            "postcondition",
+        ),
+    ] {
+        let src = format!("{RECORDS}{body}");
+        let out = run(&src, &["prove"], false);
+        assert!(!out.status.success());
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "disproven", "{body} {row}");
+        assert_eq!(row["violations"][0]["kind"], kind, "{body} {row}");
+    }
+}
+
+#[test]
+fn element_paths_in_field_assignments_never_verify() {
+    for body in [
+        "struct Bag { xs: Array[Int], n: Int }\nfn f(b: Bag) -> Int\nrequires b.xs.len() > 0\nensures result == 1\n{let mut c = b\nc.xs[0] = 5\n1}",
+        "struct Item { v: Int }\nfn f(items: Array[Item]) -> Int\nrequires items.len() > 0\nensures result == 1\n{let mut ys = items\nys[0].v = 1\n1}",
+    ] {
+        let out = run(body, &["prove"], true);
+        assert!(!out.status.success());
+        let row = &result(&out)["functions"][0];
+        assert_eq!(row["status"], "unknown", "{body} {row}");
+        assert!(!row["reason"].as_str().unwrap().is_empty());
+    }
+}

@@ -138,6 +138,8 @@ pub(crate) fn lex_with(
                 if let Some(op) = [
                     "==>", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "|>", "+=", "-=", "*=",
                     "/=", "%=", "**", "<<", ">>", "..<", "..=", "::",
+                    // Only a struct update spreads its base with `..`.
+                    "..",
                 ]
                 .iter()
                 .find(|op| input.starts_with(**op))

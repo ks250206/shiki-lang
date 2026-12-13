@@ -582,8 +582,9 @@ impl Lower<'_> {
                 self.expr(e),
                 e.span
             ),
-            Statement::Assign(n, None, op, rhs)
+            Statement::Assign(n, path, op, rhs)
                 if op == "="
+                    && path.is_empty()
                     && let Some(kind) = crate::eval::self_mutate(n, rhs) =>
             {
                 let id = local(&n.text);
@@ -628,7 +629,7 @@ impl Lower<'_> {
                     }
                 }
             }
-            Statement::Assign(n, index, op, rhs) => {
+            Statement::Assign(n, path, op, rhs) if let Some(index) = Place::element(path) => {
                 let id = local(&n.text);
                 let mut body = String::from("{");
                 if let Some(i) = index {
@@ -665,6 +666,42 @@ impl Lower<'_> {
                     write!(body, "{id}=rhs;").unwrap();
                 }
                 body.push('}');
+                body
+            }
+            // Same order as the interpreter: each index is checked when it
+            // is evaluated, then the old value, the RHS and the write.
+            Statement::Assign(n, path, op, rhs) => {
+                let id = local(&n.text);
+                let mut body = String::from("{let mut steps=Vec::new();");
+                for place in path {
+                    match place {
+                        Place::Field(field) => {
+                            write!(body, "steps.push(value::Step::Field({:?}));", field.text)
+                                .unwrap();
+                        }
+                        Place::Index(i) => write!(
+                            body,
+                            "steps.push(value::Step::Index(({}).integer(),{:?}));{id}.check_place(&steps)?;",
+                            self.expr(i),
+                            i.span
+                        )
+                        .unwrap(),
+                    }
+                }
+                if op != "=" {
+                    write!(body, "let old={id}.read_place(&steps)?;").unwrap();
+                }
+                write!(body, "let rhs={};", self.expr(rhs)).unwrap();
+                if op != "=" {
+                    write!(
+                        body,
+                        "let rhs=old.binary({:?},rhs,{:?})?;",
+                        &op[..1],
+                        n.span
+                    )
+                    .unwrap();
+                }
+                write!(body, "{id}.assign_place(&steps,rhs,{:?})?;}}", n.span).unwrap();
                 body
             }
         }
@@ -817,6 +854,17 @@ impl Lower<'_> {
                     .collect::<Vec<_>>()
                     .join(",");
                 format!("V::record({:?},[{fs}].into(),{s:?})?", n.text)
+            }
+            Update(_, fields, base) => {
+                let fs = fields
+                    .iter()
+                    .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{{let fields:Vec<(String,V)>=vec![{fs}];({}).update_record(fields,{s:?})?}}",
+                    self.expr(base)
+                )
             }
             Field(v, n) => format!("field({},{:?})", self.expr(v), n.text),
             Unary(op, x) if op == "yield" => format!("sink.emit({}).await?", self.expr(x)),

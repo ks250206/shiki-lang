@@ -124,6 +124,11 @@ fn module_owns_transitions_and_rejects_stale_handles() {
             "let forged: device.Device[device.Connected] = device.Device { id: 1 }",
             "SHK-N004",
         ),
+        // A struct update is a literal too: it cannot change the state.
+        (
+            "let forged: device.Device[device.Measuring] = device.Device { ..ready }",
+            "SHK-N004",
+        ),
     ] {
         let d =
             execute(&entry.replace("  let (idle", &format!("  {line}\n  let (idle"))).unwrap_err();
@@ -242,4 +247,32 @@ fn pattern_loops_and_filter_do_not_duplicate_payloads() {
         assert_eq!(run(&source).unwrap_err().code, "SHK-T013", "{body}");
     }
     assert_eq!(run("fn main() effects {Console}{if let Some(a)=Some(issue()) {println(spend(a))}; println(Some(issue()).map(spend).unwrap())}").unwrap(),"1\n1\n");
+}
+
+#[test]
+fn struct_updates_move_affine_bases() {
+    let src = "
+    fn main() effects { Console } {
+        let t = issue()
+        let u = Ticket { n: 2, ..t }
+        let v = Ticket { ..u }
+        println(spend(v))
+    }";
+    assert_eq!(run(src).unwrap(), "2\n");
+    for body in [
+        "let t = issue(); let u = Ticket { n: 2, ..t }; let k = spend(t)",
+        "let t = issue(); let u = Ticket { n: spend(t), ..t }",
+        "let t = issue(); let u = Ticket { ..t }; let v = Ticket { ..t }",
+    ] {
+        let src = format!("fn main() {{ {body} }}");
+        assert_eq!(run(&src).unwrap_err().code, "SHK-T013", "{body}");
+    }
+    // Mutable bindings must hold copyable values, so affine records can never
+    // be assigned field by field.
+    let d = run("fn main() { let mut t = issue(); t.n = 2 }").unwrap_err();
+    assert_eq!(d.code, "SHK-T013");
+    assert!(
+        d.message.contains("mutable bindings must be copyable"),
+        "{d:?}"
+    );
 }
