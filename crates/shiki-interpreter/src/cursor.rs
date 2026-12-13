@@ -7,7 +7,7 @@ use crate::{
 };
 use shiki_syntax::{Literal, Span, TUPLE};
 use std::{
-    ops::Bound::{Excluded, Unbounded},
+    ops::Bound::{self, Excluded, Included, Unbounded},
     sync::Arc,
 };
 
@@ -92,6 +92,9 @@ impl<P> Cursor<P> {
                 "iterator depth limit exceeded",
             )
             .into());
+        }
+        if level == 0 && matches!(self.input, Input::Items(..)) {
+            return self.pull(vm, 1);
         }
         M::on_stack(|| self.pull(vm, level + 1))
     }
@@ -189,9 +192,16 @@ impl<P> Cursor<P> {
     }
 }
 
-// A suspended loop must own its input. Keep only the last map/set key or
-// array index even when the loop consumes just one element.
+fn make_entry_tuple(k: &Key, v: &Value) -> Value {
+    let d = 1 + v.shallow_depth();
+    Value::Variant(TUPLE.into(), Arc::from([k.value(), v.clone()]), d)
+}
+
+// A suspended loop must own its input. Pull small chunks from BTreeMap/BTreeSet
+// so we amortize root-to-leaf descents and key clones by 64x while keeping
+// memory bounded even when the caller consumes just one element.
 fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
+    const CHUNK: usize = 64;
     fn direction(
         it: impl DoubleEndedIterator<Item = Value> + 'static,
         rev: bool,
@@ -202,7 +212,6 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
             Box::new(it)
         }
     }
-    let mut previous = None::<Key>;
     match source.clone() {
         Source::Array(xs) => direction((0..xs.len()).map(move |i| xs.item(i)), rev),
         Source::Heap(q) => Box::new(q.priority_order()),
@@ -224,33 +233,127 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
         }
         Source::Range(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
         Source::Inclusive(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
-        Source::Keys(map) | Source::Values(map) => {
-            let keys = matches!(source, Source::Keys(_));
+        Source::Keys(map) | Source::Values(map) | Source::Entries(map) => {
+            let mode = match source {
+                Source::Keys(_) => 0u8,
+                Source::Values(_) => 1u8,
+                _ => 2u8,
+            };
+            let mut start: Bound<Key> = Unbounded;
+            let mut buf: Vec<Value> = Vec::new();
+            let mut done = false;
             Box::new(std::iter::from_fn(move || {
-                let start = previous.as_ref().map_or(Unbounded, Excluded);
-                let (k, v) = map.range((start, Unbounded)).next()?;
-                previous = Some(k.clone());
-                Some(if keys { k.value() } else { v.clone() })
+                if let Some(v) = buf.pop() {
+                    return Some(v);
+                }
+                if done {
+                    return None;
+                }
+                let mut last: Option<&Key> = None;
+                for (k, v) in map.range((start.as_ref(), Unbounded)).take(CHUNK) {
+                    buf.push(match mode {
+                        0 => k.value(),
+                        1 => v.clone(),
+                        _ => make_entry_tuple(k, v),
+                    });
+                    last = Some(k);
+                }
+                if buf.len() < CHUNK {
+                    done = true;
+                } else if let Some(k) = last {
+                    start = Excluded(k.clone());
+                }
+                buf.reverse();
+                buf.pop()
             }))
         }
-        Source::Set(set) => Box::new(std::iter::from_fn(move || {
-            let start = previous.as_ref().map_or(Unbounded, Excluded);
-            let key = set.range((start, Unbounded)).next()?;
-            previous = Some(key.clone());
-            Some(key.value())
-        })),
+        Source::MapRange(map, mut start, end) => {
+            let mut buf: Vec<Value> = Vec::new();
+            let mut done = false;
+            Box::new(std::iter::from_fn(move || {
+                if let Some(v) = buf.pop() {
+                    return Some(v);
+                }
+                if done {
+                    return None;
+                }
+                let mut last: Option<&Key> = None;
+                for (k, v) in map.range((start.as_ref(), end.as_ref())).take(CHUNK) {
+                    buf.push(make_entry_tuple(k, v));
+                    last = Some(k);
+                }
+                if buf.len() < CHUNK || matches!((last, &end), (Some(k), Included(e)) if k == e) {
+                    done = true;
+                } else if let Some(k) = last {
+                    start = Excluded(k.clone());
+                }
+                buf.reverse();
+                buf.pop()
+            }))
+        }
+        Source::Set(set) => {
+            let mut start: Bound<Key> = Unbounded;
+            let mut buf: Vec<Value> = Vec::new();
+            let mut done = false;
+            Box::new(std::iter::from_fn(move || {
+                if let Some(v) = buf.pop() {
+                    return Some(v);
+                }
+                if done {
+                    return None;
+                }
+                let mut last: Option<&Key> = None;
+                for k in set.range((start.as_ref(), Unbounded)).take(CHUNK) {
+                    buf.push(k.value());
+                    last = Some(k);
+                }
+                if buf.len() < CHUNK {
+                    done = true;
+                } else if let Some(k) = last {
+                    start = Excluded(k.clone());
+                }
+                buf.reverse();
+                buf.pop()
+            }))
+        }
+        Source::SetRange(set, mut start, end) => {
+            let mut buf: Vec<Value> = Vec::new();
+            let mut done = false;
+            Box::new(std::iter::from_fn(move || {
+                if let Some(v) = buf.pop() {
+                    return Some(v);
+                }
+                if done {
+                    return None;
+                }
+                let mut last: Option<&Key> = None;
+                for k in set.range((start.as_ref(), end.as_ref())).take(CHUNK) {
+                    buf.push(k.value());
+                    last = Some(k);
+                }
+                if buf.len() < CHUNK || matches!((last, &end), (Some(k), Included(e)) if k == e) {
+                    done = true;
+                } else if let Some(k) = last {
+                    start = Excluded(k.clone());
+                }
+                buf.reverse();
+                buf.pop()
+            }))
+        }
         _ => unreachable!("handled by Cursor"),
     }
 }
 
 // zip pulls left first. A known right-hand bound prevents even one extra
 // callback on the left. Use u128 because Int.MIN..=Int.MAX has 2^64 items.
-fn upper_bound(p: &Pipeline) -> Option<u128> {
+pub(crate) fn upper_bound(p: &Pipeline) -> Option<u128> {
     let initial = match &p.source {
         Source::Heap(q) => Some(q.len() as u128),
         Source::Array(xs) => Some(xs.len() as u128),
-        Source::Keys(m) | Source::Values(m) => Some(m.len() as u128),
-        Source::Set(s) => Some(s.len() as u128),
+        Source::Keys(m) | Source::Values(m) | Source::Entries(m) | Source::MapRange(m, ..) => {
+            Some(m.len() as u128)
+        }
+        Source::Set(s) | Source::SetRange(s, ..) => Some(s.len() as u128),
         Source::Range(r) => Some((i128::from(r.end) - i128::from(r.start)).max(0) as u128),
         Source::Inclusive(r) => {
             Some((i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128)
@@ -264,4 +367,34 @@ fn upper_bound(p: &Pipeline) -> Option<u128> {
         Stage::StepBy { step, .. } => limit.map(|len| len.div_ceil(u128::from(*step))),
         _ => limit,
     })
+}
+
+/// Exact element count for pipelines with no callbacks, generators or filters.
+pub(crate) fn exact_len(p: &Pipeline) -> Option<u128> {
+    let mut len = match &p.source {
+        Source::Heap(q) => q.len() as u128,
+        Source::Array(xs) => xs.len() as u128,
+        Source::Keys(m) | Source::Values(m) | Source::Entries(m) => m.len() as u128,
+        Source::Set(s) => s.len() as u128,
+        Source::Range(r) => (i128::from(r.end) - i128::from(r.start)).max(0) as u128,
+        Source::Inclusive(r) => (i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128,
+        Source::Reverse(before) => exact_len(before)?,
+        Source::Zip(a, b) => exact_len(a)?.min(exact_len(b)?),
+        Source::Chain(a, b) => exact_len(a)?.checked_add(exact_len(b)?)?,
+        _ => return None,
+    };
+    for stage in &p.stages {
+        match stage {
+            Stage::Take(n) => len = len.min(u128::from(*n)),
+            Stage::Skip(n) => len = len.saturating_sub(u128::from(*n)),
+            Stage::StepBy { step, remaining } => {
+                if *remaining != 0 {
+                    return None;
+                }
+                len = len.div_ceil(u128::from(*step));
+            }
+            _ => return None,
+        }
+    }
+    Some(len)
 }

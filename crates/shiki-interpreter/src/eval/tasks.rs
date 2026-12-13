@@ -339,6 +339,7 @@ impl Vm<'_> {
                 captures,
                 policy,
                 depth,
+                expr_depth: 0,
                 console: vec![],
                 handlers: handlers.clone(),
                 measures: measures.clone(),

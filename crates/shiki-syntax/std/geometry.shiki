@@ -249,30 +249,41 @@ pub fn segments_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Bool {
 
 // Andrew's monotone chain convex hull (returns vertices in counter-clockwise order).
 pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
-  if points.len() <= 1 { return points }
-  let sorted = points.sort_by(fn(a: Vec2, b: Vec2) {
-    if a.x < b.x { -1 } else if a.x > b.x { 1 } else if a.y < b.y { -1 } else if a.y > b.y { 1 } else { 0 }
-  })
+  let n = points.len()
+  if n <= 1 { return points }
+  let sorted = points.sort_by_key(fn(p: Vec2) { p.y + 0.0 }).sort_by_key(fn(p: Vec2) { p.x + 0.0 })
   let mut lower: Array[Vec2] = []
+  let mut lk = 0
   for p in sorted {
-    while lower.len() >= 2 && orient(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
-      lower = lower.slice(0, lower.len() - 1).unwrap_or([])
+    while lk >= 2 && orient(lower[lk - 2], lower[lk - 1], p) <= 0.0 {
+      lk -= 1
     }
-    lower = lower.push(p)
+    if lk < lower.len() {
+      lower[lk] = p
+    } else {
+      lower = lower.push(p)
+    }
+    lk += 1
   }
   let mut upper: Array[Vec2] = []
-  let mut i = sorted.len() - 1
+  let mut uk = 0
+  let mut i = n - 1
   while i >= 0 {
     let p = sorted[i]
-    while upper.len() >= 2 && orient(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
-      upper = upper.slice(0, upper.len() - 1).unwrap_or([])
+    while uk >= 2 && orient(upper[uk - 2], upper[uk - 1], p) <= 0.0 {
+      uk -= 1
     }
-    upper = upper.push(p)
+    if uk < upper.len() {
+      upper[uk] = p
+    } else {
+      upper = upper.push(p)
+    }
+    uk += 1
     i -= 1
   }
-  let mut hull = lower.slice(0, lower.len() - 1).unwrap_or([])
-  let upper_trim = upper.slice(0, upper.len() - 1).unwrap_or([])
-  for p in upper_trim { hull = hull.push(p) }
+  let mut hull: Array[Vec2] = []
+  for j in 0..<(lk - 1) { hull = hull.push(lower[j]) }
+  for j in 0..<(uk - 1) { hull = hull.push(upper[j]) }
   hull
 }
 
@@ -295,12 +306,25 @@ fn cell_coord(x: F64, cell_size: F64) -> Result[Int, String] {
 
 pub fn spatial_grid3d(points: Array[Vec3], cell_size: F64) -> Result[SpatialGrid3D, String] {
   if cell_size <= 0.0 { return Err("cell_size must be positive") }
-  let mut buckets: Map[String, Array[Int]] = Map.new()
-  for i in 0..<points.len() {
+  let n = points.len()
+  let mut keyed: Array[(String, Int)] = []
+  for i in 0..<n {
     let p = points[i]
     let key = cell_key(cell_coord(p.x, cell_size)?, cell_coord(p.y, cell_size)?, cell_coord(p.z, cell_size)?)
-    let cur = buckets.get(key).unwrap_or([])
-    buckets = buckets.insert(key, cur.push(i))
+    keyed = keyed.push((key, i))
+  }
+  let sorted = keyed.sort_by_key(fn(pair: (String, Int)) { pair.0 })
+  let mut buckets: Map[String, Array[Int]] = Map.new()
+  let mut i = 0
+  while i < n {
+    let key = sorted[i].0
+    let mut group: Array[Int] = [sorted[i].1]
+    i += 1
+    while i < n && sorted[i].0 == key {
+      group = group.push(sorted[i].1)
+      i += 1
+    }
+    buckets = buckets.insert(key, group)
   }
   SpatialGrid3D.try_from(cell_size, points, buckets)
 }

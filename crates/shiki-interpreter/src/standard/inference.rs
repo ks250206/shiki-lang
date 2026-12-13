@@ -1,10 +1,10 @@
 //! Last-state inference for the original single head and full-sequence attention for projected heads.
 //! The CPU and GPU paths share input checks, layout and signed quantization.
-use super::{Data, int, result};
+use super::{Data, result};
 use crate::value::Value as V;
 use shiki_syntax::{Fallible, Literal as L, Span, TUPLE};
 
-fn values(v: &V) -> &[V] {
+fn buffer(v: &V) -> &crate::array::Buffer {
     let V::Array(xs, _) = v else {
         unreachable!("checked array")
     };
@@ -23,47 +23,74 @@ fn float(x: f64) -> V {
     V::Lit(L::Float(x))
 }
 
-fn array(xs: Vec<V>) -> Data<V> {
-    V::array(xs, Span::default()).map_err(|d| d.message)
-}
-
-fn quantize(xs: &[V]) -> Data<V> {
+fn quantize(xs: &crate::array::Buffer) -> Data<V> {
     if !(1..=65_536).contains(&xs.len()) {
         return Err("expected 1..65536 weights".into());
     }
+    let vals: Vec<f64> = match xs {
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Float => {
+            let mut out = Vec::with_capacity(p.data.len());
+            for &w in &p.data {
+                let x = f64::from_bits(w);
+                if !x.is_finite() {
+                    return Err("non-finite model weight".into());
+                }
+                out.push(x);
+            }
+            out
+        }
+        _ => xs.iter().map(finite).collect::<Data<Vec<_>>>()?,
+    };
     let mut peak = 0.0_f64;
-    for v in xs {
-        peak = peak.max(finite(v)?.abs());
+    for &x in &vals {
+        peak = peak.max(x.abs());
     }
     let scale = if peak == 0.0 { 1.0 } else { peak / 127.0 };
     if scale == 0.0 || !(scale * 127.0).is_finite() {
         return Err("weight range cannot be represented by an INT8 scale".into());
     }
-    let mut words = Vec::with_capacity(xs.len().div_ceil(4));
-    for chunk in xs.chunks(4) {
+    let mut words = Vec::with_capacity(vals.len().div_ceil(4));
+    for chunk in vals.chunks(4) {
         let mut octets = [0; 4];
-        for (byte, v) in octets.iter_mut().zip(chunk) {
-            let q = (finite(v)? / scale).round().clamp(-127.0, 127.0);
+        for (byte, &x) in octets.iter_mut().zip(chunk) {
+            let q = (x / scale).round().clamp(-127.0, 127.0);
             *byte = q as i8 as u8;
         }
-        words.push(int(u32::from_le_bytes(octets).into()));
+        words.push(i64::from(u32::from_le_bytes(octets)));
     }
-    V::variant(TUPLE, vec![array(words)?, float(scale)], Span::default()).map_err(|d| d.message)
+    V::variant(
+        TUPLE,
+        vec![V::packed_ints(words), float(scale)],
+        Span::default(),
+    )
+    .map_err(|d| d.message)
 }
 
 enum Matrix<'a> {
+    DensePacked(&'a [u64]),
     Dense(&'a [V]),
+    PackedWords(&'a [u64], f64),
     Packed(&'a [V], f64),
 }
 
 impl<'a> Matrix<'a> {
     fn read(data: &'a V, len: usize, scale: Option<&V>) -> Data<Self> {
-        let xs = values(data);
+        let xs = buffer(data);
         let Some(scale) = scale else {
             if xs.len() != len {
                 return Err("model weight count mismatch".into());
             }
-            for v in xs {
+            if let crate::array::Buffer::Packed(p) = xs
+                && p.kind == crate::array::Kind::Float
+            {
+                for &w in &p.data {
+                    if !f64::from_bits(w).is_finite() {
+                        return Err("non-finite model weight".into());
+                    }
+                }
+                return Ok(Self::DensePacked(&p.data));
+            }
+            for v in xs.iter() {
                 finite(v)?;
             }
             return Ok(Self::Dense(xs));
@@ -71,6 +98,19 @@ impl<'a> Matrix<'a> {
         let scale = finite(scale)?;
         if scale <= 0.0 || !(scale * 127.0).is_finite() || xs.len() != len.div_ceil(4) {
             return Err("invalid INT8 scale or word count".into());
+        }
+        if let crate::array::Buffer::Packed(p) = xs
+            && p.kind == crate::array::Kind::Int
+        {
+            for (i, &word) in p.data.iter().enumerate() {
+                let word = u32::try_from(word as i64).map_err(|_| "invalid packed INT8 word")?;
+                for (lane, b) in word.to_le_bytes().into_iter().enumerate() {
+                    if b == 0x80 || (4 * i + lane >= len && b != 0) {
+                        return Err("invalid INT8 weight or padding".into());
+                    }
+                }
+            }
+            return Ok(Self::PackedWords(&p.data, scale));
         }
         for (i, word) in xs.iter().enumerate() {
             let word = u32::try_from(word.integer()).map_err(|_| "invalid packed INT8 word")?;
@@ -83,9 +123,15 @@ impl<'a> Matrix<'a> {
         Ok(Self::Packed(xs, scale))
     }
 
+    #[inline]
     fn at(&self, index: usize) -> f64 {
         match self {
+            Self::DensePacked(xs) => f64::from_bits(xs[index]),
             Self::Dense(xs) => xs[index].float().unwrap(),
+            Self::PackedWords(words, scale) => {
+                let byte = (words[index / 4] as i64) >> (8 * (index % 4));
+                (byte as i8) as f64 * scale
+            }
             Self::Packed(words, scale) => {
                 let byte = words[index / 4].integer() >> (8 * (index % 4));
                 (byte as i8) as f64 * scale
@@ -98,6 +144,18 @@ impl<'a> Matrix<'a> {
     #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
     fn upload(&self, buffer: &mut Vec<u8>) -> Data<(f32, f64)> {
         match self {
+            Self::DensePacked(xs) => {
+                let mut peak = 0.0_f64;
+                for &w in *xs {
+                    let x = f64::from_bits(w) as f32;
+                    if !x.is_finite() {
+                        return Err("weight outside GPU F32 range".into());
+                    }
+                    peak = peak.max(f64::from(x.abs()));
+                    buffer.extend(x.to_le_bytes());
+                }
+                Ok((1.0, peak))
+            }
             Self::Dense(xs) => {
                 let mut peak = 0.0_f64;
                 for v in *xs {
@@ -109,6 +167,16 @@ impl<'a> Matrix<'a> {
                     buffer.extend(x.to_le_bytes());
                 }
                 Ok((1.0, peak))
+            }
+            Self::PackedWords(words, scale) => {
+                let scale = *scale as f32;
+                if !scale.is_normal() || !(scale * 127.0).is_finite() {
+                    return Err("scale outside GPU F32 range".into());
+                }
+                for &w in *words {
+                    buffer.extend((w as u32).to_le_bytes());
+                }
+                Ok((scale, f64::from(scale) * 127.0))
             }
             Self::Packed(words, scale) => {
                 let scale = *scale as f32;
@@ -138,17 +206,30 @@ impl<'a> Input<'a> {
         if !(1..=1024).contains(&vocab) || !(1..=256).contains(&width) || vocab * width > 65_536 {
             return Err("invalid model dimensions".into());
         }
-        let tokens = values(&args[4]);
+        let tokens = buffer(&args[4]);
         if !(1..=128).contains(&tokens.len()) {
             return Err("expected 1..128 input tokens".into());
         }
         let mut ids = Vec::with_capacity(tokens.len());
-        for token in tokens {
-            let id = token.integer();
-            if !(0..vocab).contains(&id) {
-                return Err("token ID out of bounds".into());
+        match tokens {
+            crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+                for &w in &p.data {
+                    let id = w as i64;
+                    if !(0..vocab).contains(&id) {
+                        return Err("token ID out of bounds".into());
+                    }
+                    ids.push(id as usize);
+                }
             }
-            ids.push(id as usize);
+            _ => {
+                for token in tokens.iter() {
+                    let id = token.integer();
+                    if !(0..vocab).contains(&id) {
+                        return Err("token ID out of bounds".into());
+                    }
+                    ids.push(id as usize);
+                }
+            }
         }
         let len = (vocab * width) as usize;
         Ok(Self {
@@ -217,7 +298,10 @@ impl<'a> Input<'a> {
             split,
             es.to_bits(),
             ps.to_bits(),
-            u32::from(matches!(self.embedding, Matrix::Packed(..))),
+            u32::from(matches!(
+                self.embedding,
+                Matrix::Packed(..) | Matrix::PackedWords(..)
+            )),
         ];
         let params = header
             .into_iter()
@@ -241,13 +325,13 @@ fn predict(args: &[V]) -> Data<V> {
     if logits.iter().any(|x| !x.is_finite()) {
         return Err("non-finite logit".into());
     }
-    array(logits.into_iter().map(float).collect())
+    Ok(V::packed_floats(logits))
 }
 
 pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     let value = match name {
         "Ai.multi_head" => multi_head(args),
-        "Ai.quantize_i8" => quantize(values(&args[0])),
+        "Ai.quantize_i8" => quantize(buffer(&args[0])),
         "Ai.logits" | "Ai.logits_i8" => predict(args),
         _ => unreachable!("checked inference operation"),
     };
@@ -284,20 +368,25 @@ fn multi_head(args: &[V]) -> Data<V> {
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
         let values = crate::gpu::attention(&weights, &params, len, (rows * heads) as u32)?;
-        return array(values.into_iter().map(float).collect());
+        return Ok(V::packed_floats(values));
     }
     let mut out = vec![0.0; len];
+    let scale_denom = (size as f64).sqrt();
+    let mut scores = Vec::with_capacity(rows);
     for row in 0..rows {
         let count = if causal { row + 1 } else { rows };
+        let q_row = row * width;
         for head in 0..heads {
             let base = head * size;
-            let mut scores = Vec::with_capacity(count);
+            scores.clear();
             let mut high = f64::NEG_INFINITY;
             for j in 0..count {
-                let x = (base..base + size)
-                    .map(|i| q.at(row * width + i) * k.at(j * width + i))
-                    .sum::<f64>()
-                    / (size as f64).sqrt();
+                let k_row = j * width;
+                let mut dot = 0.0;
+                for i in base..base + size {
+                    dot += q.at(q_row + i) * k.at(k_row + i);
+                }
+                let x = dot / scale_denom;
                 if !x.is_finite() {
                     return Err("non-finite attention score".into());
                 }
@@ -309,9 +398,12 @@ fn multi_head(args: &[V]) -> Data<V> {
                 *score = (*score - high).exp();
                 total += *score;
             }
-            for (j, score) in scores.iter().enumerate() {
-                for i in base..base + size {
-                    out[row * width + i] += score / total * v.at(j * width + i);
+            let out_row = &mut out[q_row + base..q_row + base + size];
+            for (j, &score) in scores.iter().enumerate() {
+                let w = score / total;
+                let v_row = j * width + base;
+                for (i, dst) in out_row.iter_mut().enumerate().take(size) {
+                    *dst += w * v.at(v_row + i);
                 }
             }
         }
@@ -319,5 +411,5 @@ fn multi_head(args: &[V]) -> Data<V> {
     if out.iter().any(|v| !v.is_finite()) {
         return Err("non-finite attention output".into());
     }
-    array(out.into_iter().map(float).collect())
+    Ok(V::packed_floats(out))
 }

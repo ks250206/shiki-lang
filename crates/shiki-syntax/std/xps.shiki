@@ -198,22 +198,24 @@ pub fn from_vamas(text: String) -> Result[Array[Spectrum], String] {
     if i + total > lines.len() { return Err("VAMAS block " + block + " is truncated") }
     let first = i
     let points = total / columns
-    let values = (0..<points).map(fn(j: Int) { lines[first + j * columns].trim().to_f64() }).collect()
-    if values.iter().any(fn(v: Option[F64]) { v.is_none() }) {
-      return Err("VAMAS block " + block + " has a non-numeric ordinate")
-    }
-    i += total
     let kinetic = abscissa.starts_with("kinetic")
     if !kinetic && !abscissa.starts_with("binding") {
       return Err("VAMAS block " + block + " has an unsupported abscissa " + abscissa)
     }
-    let energy = (0..<points).map(fn(j: Int) {
+    let mut energy: Array[F64] = []
+    let mut counts: Array[F64] = []
+    for j in 0..<points {
+      let val = match lines[first + j * columns].trim().to_f64() {
+        Some(v) => v,
+        None => return Err("VAMAS block " + block + " has a non-numeric ordinate"),
+      }
+      counts = counts.push(val)
       let x = start + j.to_f64() * step
-      if kinetic { source_energy - x - work_function } else { x }
-    }).collect()
+      energy = energy.push(if kinetic { source_energy - x - work_function } else { x })
+    }
+    i += total
     let name = (species + " " + transition).trim()
     let label = if name.is_empty() { block } else { name }
-    let counts = values.iter().map(fn(v: Option[F64]) { v.unwrap_or(0.0) }).collect()
     spectra = spectra.push(Spectrum.try_from(energy, counts, label).map_err(fn(e: String) { "VAMAS block " + block + ": " + e })?)
   }
   Ok(spectra)
@@ -258,25 +260,41 @@ pub fn tougaard(s: Spectrum, options: TougaardOptions) -> Result[Array[F64], Str
     return Err("tougaard requires finite b > 0 and c > 0")
   }
   let rising = s.energy[1] > s.energy[0]
-  let order = (0..<n).map(fn(k: Int) { if rising { k } else { n - 1 - k } }).collect()
-  let e = order.iter().map(fn(k: Int) { s.energy[k] }).collect()
-  let y = order.iter().map(fn(k: Int) { s.counts[k] }).collect()
+  let e = if rising { s.energy } else { s.energy.reverse() }
+  let y = if rising { s.counts } else { s.counts.reverse() }
   let low = y[0]
   let b = options.b
   let c = options.c
-  let kernel = fn(t: F64) { b * t / ((c + t * t) * (c + t * t)) }
-  let loss = (0..<n).map(fn(i: Int) {
-    let mut sum = 0.0
-    for k in 0..<i {
-      let left = kernel(e[i] - e[k]) * (y[k] - low)
-      let right = kernel(e[i] - e[k + 1]) * (y[k + 1] - low)
-      sum += 0.5 * (left + right) * (e[k + 1] - e[k])
+  let mut dy: Array[F64] = []
+  let mut half_de: Array[F64] = []
+  for k in 0..<n {
+    dy = dy.push(y[k] - low)
+    if k + 1 < n {
+      half_de = half_de.push(0.5 * (e[k + 1] - e[k]))
     }
-    sum
-  }).collect()
+  }
+  let mut loss: Array[F64] = [0.0]
+  for i in 1..<n {
+    let ei = e[i]
+    let mut sum = 0.0
+    let t0 = ei - e[0]
+    let d0 = c + t0 * t0
+    let mut left = (b * t0 / (d0 * d0)) * dy[0]
+    for k in 0..<i {
+      let tk = ei - e[k + 1]
+      let dk = c + tk * tk
+      let right = (b * tk / (dk * dk)) * dy[k + 1]
+      sum += (left + right) * half_de[k]
+      left = right
+    }
+    loss = loss.push(sum)
+  }
   let scale = if options.match_end && loss[n - 1] != 0.0 { (y[n - 1] - low) / loss[n - 1] } else { 1.0 }
-  let sorted = loss.iter().map(fn(v: F64) { low + scale * v }).collect()
-  Ok(order.iter().map(fn(k: Int) { sorted[k] }).collect())
+  let mut sorted: Array[F64] = []
+  for i in 0..<n {
+    sorted = sorted.push(low + scale * loss[i])
+  }
+  Ok(if rising { sorted } else { sorted.reverse() })
 }
 
 // A straight line through the first and last points.
@@ -361,16 +379,38 @@ fn unit_area(shape: Shape) -> Result[F64, String] {
       if m == 0.0 { return Ok(gauss) }
       if m == 1.0 { return Ok(math.pi() / 2.0) }
       // The Gaussian/Lorentzian integral is pi/(2 sqrt(m)) * erfcx(b/sqrt(m)).
-      // Substitute t = sqrt(m) u in the integral for erfcx. The width now
-      // stays O(1) at both endpoints, with a tail below 1e-16 beyond 24.
       let b = (math.ln2() * (1.0 - m)).sqrt()
-      let f = fn(u: F64) { (-m * u * u - 2.0 * b * u).exp() }
-      Ok(math.pi().sqrt() * simpson(f, 0.0, 24.0, 2048))
+      let two_b = 2.0 * b
+      let h = 24.0 / 2048.0
+      let mut sum = 1.0 + (-m * 576.0 - two_b * 24.0).exp()
+      for k in 1..<2048 {
+        let u = k.to_f64() * h
+        let w = if k % 2 == 1 { 4.0 } else { 2.0 }
+        sum += w * (-m * u * u - two_b * u).exp()
+      }
+      Ok(math.pi().sqrt() * (sum * h / 3.0))
     },
     Tail(alpha) => {
       if !(alpha >= 0.0 && alpha < 1.0) { return Err("Doniach-Sunjic alpha must be in 0..<1") }
-      let f = fn(u: F64) { spec.doniach_sunjic(u, 1.0, 0.0, 1.0, alpha).unwrap_or(0.0) }
-      Ok(simpson(f, -10.0, 10.0, 8000))
+      let one_m = 1.0 - alpha
+      let half_pi_a = 0.5 * math.pi() * alpha
+      let half_one_m = 0.5 * one_m
+      let scale = (0.5).pow(one_m)
+      let h = 20.0 / 8000.0
+      let eval_ds = fn(u: F64) {
+        let r2 = u * u + 0.25
+        let phase = half_pi_a + one_m * (2.0 * u).atan()
+        scale * (phase.cos() / r2.pow(half_one_m))
+      }
+      let mut sum = eval_ds(-10.0) + eval_ds(10.0)
+      for k in 1..<8000 {
+        let u = -10.0 + k.to_f64() * h
+        let w = if k % 2 == 1 { 4.0 } else { 2.0 }
+        let r2 = u * u + 0.25
+        let phase = half_pi_a + one_m * (2.0 * u).atan()
+        sum += w * scale * (phase.cos() / r2.pow(half_one_m))
+      }
+      Ok(sum * h / 3.0)
     },
   }
 }

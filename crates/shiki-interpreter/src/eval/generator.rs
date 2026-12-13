@@ -41,7 +41,7 @@ enum Frame<'a> {
 impl<'a> Machine<'a> {
     pub(super) fn new(f: &'a Function, params: Scope) -> Self {
         Self {
-            env: vec![params],
+            env: vec![ScopeFrame::from_map(params)],
             frames: vec![Frame::Expr(&f.body)],
         }
     }
@@ -63,7 +63,7 @@ impl<'a> Machine<'a> {
         Ok(None)
     }
 
-    fn scope(&mut self, bindings: Scope) {
+    fn scope(&mut self, bindings: ScopeFrame) {
         self.frames.push(Frame::Scope(self.env.len()));
         self.env.push(bindings);
     }
@@ -111,7 +111,7 @@ impl<'a> Machine<'a> {
                 for (i, stmt) in stmts.iter().enumerate() {
                     if let Some(body) = deferred(stmt) {
                         self.frames.push(Frame::Defer(self.env.len(), body));
-                        self.env.push(Scope::new());
+                        self.env.push(ScopeFrame::new());
                     } else if let Statement::Discard(e) = stmt {
                         self.frames.push(Frame::Block(&stmts[i + 1..], tail));
                         self.frames.push(Frame::Expr(e));
@@ -134,7 +134,7 @@ impl<'a> Machine<'a> {
                         return vm.expr(value, &mut self.env).map(Some);
                     }
                     Block(stmts, tail) => {
-                        self.scope(Scope::new());
+                        self.scope(ScopeFrame::new());
                         self.frames.push(Frame::Block(stmts, tail.as_deref()));
                     }
                     If(condition, yes, no) => {
@@ -147,7 +147,7 @@ impl<'a> Machine<'a> {
                     Match(value, arms) => {
                         let value = vm.expr(value, &mut self.env)?;
                         for arm in arms {
-                            let mut bindings = Scope::new();
+                            let mut bindings = ScopeFrame::new();
                             if !matches_pattern(&arm.pattern, &value, &mut bindings) {
                                 continue;
                             }
@@ -200,7 +200,7 @@ impl<'a> Machine<'a> {
                     Ok(Some(value)) => value,
                     other => return cleaned(other, cursor.close(vm)),
                 };
-                let mut bindings = Scope::new();
+                let mut bindings = ScopeFrame::new();
                 assert!(matches_pattern(pattern, &value, &mut bindings));
                 let base = self.env.len();
                 self.env.push(bindings);

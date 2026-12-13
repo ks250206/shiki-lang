@@ -186,21 +186,17 @@ pub fn grid2d(xs: Array[F64], ys: Array[F64], zs: Array[F64]) -> Result[Grid2D, 
   Grid2D.try_from(xs, ys, zs)
 }
 
-// Cubic Hermite on [c[i], c[i + 1]] with finite-difference tangents taken
-// over the actual neighbor spacing (one-sided at the grid edges). On a
-// uniform grid this is Catmull-Rom; on a nonuniform grid a linear field stays
-// linear.
-fn hermite_at(c: Array[F64], v: Array[F64], i: Int, t: F64) -> F64 {
-  let n = c.len()
-  let h = c[i + 1] - c[i]
-  let slope = fn(k: Int) {
-    let lo = (k - 1).max(0)
-    let hi = (k + 1).min(n - 1)
-    (v[hi] - v[lo]) / (c[hi] - c[lo])
-  }
-  let t2 = t * t
-  let t3 = t2 * t
-  (2.0 * t3 - 3.0 * t2 + 1.0) * v[i] + (t3 - 2.0 * t2 + t) * h * slope(i) + (-2.0 * t3 + 3.0 * t2) * v[i + 1] + (t3 - t2) * h * slope(i + 1)
+fn hermite_row(xs: Array[F64], zs: Array[F64], row_off: Int, nx: Int, ix: Int, tx: F64) -> F64 {
+  let h = xs[ix + 1] - xs[ix]
+  let lo0 = if ix > 0 { ix - 1 } else { 0 }
+  let hi0 = ix + 1
+  let s0 = (zs[row_off + hi0] - zs[row_off + lo0]) / (xs[hi0] - xs[lo0])
+  let lo1 = ix
+  let hi1 = if ix + 2 < nx { ix + 2 } else { nx - 1 }
+  let s1 = (zs[row_off + hi1] - zs[row_off + lo1]) / (xs[hi1] - xs[lo1])
+  let t2 = tx * tx
+  let t3 = t2 * tx
+  (2.0 * t3 - 3.0 * t2 + 1.0) * zs[row_off + ix] + (t3 - 2.0 * t2 + tx) * h * s0 + (-2.0 * t3 + 3.0 * t2) * zs[row_off + ix + 1] + (t3 - t2) * h * s1
 }
 
 impl Grid2D {
@@ -220,22 +216,28 @@ impl Grid2D {
   }
 
   pub fn eval_bicubic(self: Self, x: F64, y: F64) -> Result[F64, String] {
-    let ix = find_interval(self.xs, x)?
-    let iy = find_interval(self.ys, y)?
-    let nx = self.xs.len()
-    let tx = (x - self.xs[ix]) / (self.xs[ix + 1] - self.xs[ix])
-    let ty = (y - self.ys[iy]) / (self.ys[iy + 1] - self.ys[iy])
-    // Only the 4 x 4 neighborhood enters the tangents at the cell corners.
-    let x0 = (ix - 1).max(0)
-    let x1 = (ix + 2).min(nx - 1)
-    let y0 = (iy - 1).max(0)
-    let y1 = (iy + 2).min(self.ys.len() - 1)
-    let sub_xs = self.xs.slice(x0, x1 + 1).unwrap()
-    let sub_ys = self.ys.slice(y0, y1 + 1).unwrap()
-    let column = (y0..=y1).map(fn(r: Int) {
-      hermite_at(sub_xs, self.zs.slice(r * nx + x0, r * nx + x1 + 1).unwrap(), ix - x0, tx)
-    }).collect()
-    Ok(hermite_at(sub_ys, column, iy - y0, ty))
+    let xs = self.xs
+    let ys = self.ys
+    let zs = self.zs
+    let ix = find_interval(xs, x)?
+    let iy = find_interval(ys, y)?
+    let nx = xs.len()
+    let ny = ys.len()
+    let tx = (x - xs[ix]) / (xs[ix + 1] - xs[ix])
+    let ty = (y - ys[iy]) / (ys[iy + 1] - ys[iy])
+    // Evaluate only the needed 2..4 rows without slicing sub-arrays.
+    let y0 = if iy > 0 { iy - 1 } else { 0 }
+    let y1 = if iy + 2 < ny { iy + 2 } else { ny - 1 }
+    let v_iy = hermite_row(xs, zs, iy * nx, nx, ix, tx)
+    let v_iy1 = hermite_row(xs, zs, (iy + 1) * nx, nx, ix, tx)
+    let v_lo0 = if y0 == iy { v_iy } else { hermite_row(xs, zs, y0 * nx, nx, ix, tx) }
+    let v_hi1 = if y1 == iy + 1 { v_iy1 } else { hermite_row(xs, zs, y1 * nx, nx, ix, tx) }
+    let hy = ys[iy + 1] - ys[iy]
+    let sy0 = (v_iy1 - v_lo0) / (ys[iy + 1] - ys[y0])
+    let sy1 = (v_hi1 - v_iy) / (ys[y1] - ys[iy])
+    let t2 = ty * ty
+    let t3 = t2 * ty
+    Ok((2.0 * t3 - 3.0 * t2 + 1.0) * v_iy + (t3 - 2.0 * t2 + ty) * hy * sy0 + (-2.0 * t3 + 3.0 * t2) * v_iy1 + (t3 - t2) * hy * sy1)
   }
 }
 // --- Chebyshev Polynomial Approximation on [a, b] ---
@@ -253,23 +255,45 @@ pub fn chebyshev_fit(f: fn(F64) -> F64, a: F64, b: F64, degree: Int) -> Result[C
   }
   let n = degree + 1
   let nf = n.to_f64()
+  let half_span = 0.5 * (b - a)
+  let mid = 0.5 * (a + b)
+  let pi_over_n = math.pi() / nf
   let mut vals: Array[F64] = []
+  let mut cos_t: Array[F64] = []
   for k in 0..<n {
-    let theta = math.pi() * (k.to_f64() + 0.5) / nf
-    let x = 0.5 * (b - a) * theta.cos() + 0.5 * (a + b)
-    let fx = f(x)
+    let ct = (pi_over_n * (k.to_f64() + 0.5)).cos()
+    let fx = f(half_span * ct + mid)
     if !fx.is_finite() { return Err("Chebyshev target function returned non-finite value") }
+    cos_t = cos_t.push(ct)
     vals = vals.push(fx)
   }
+  // Use Chebyshev recurrence T_j(cos(theta_k)) = 2*cos(theta_k)*T_{j-1} - T_{j-2}
+  // to avoid O(n^2) cos() evaluations.
+  let mut t_prev: Array[F64] = []
+  let mut t_curr: Array[F64] = []
+  for k in 0..<n {
+    t_prev = t_prev.push(1.0)
+    t_curr = t_curr.push(cos_t[k])
+  }
+  let scale = 2.0 / nf
   let mut coeffs: Array[F64] = []
   for j in 0..<n {
     let mut sum = 0.0
-    for k in 0..<n {
-      let theta = math.pi() * (k.to_f64() + 0.5) / nf
-      sum += vals[k] * (j.to_f64() * theta).cos()
+    if j == 0 {
+      for k in 0..<n { sum += vals[k] }
+      coeffs = coeffs.push(0.5 * scale * sum)
+    } else if j == 1 {
+      for k in 0..<n { sum += vals[k] * t_curr[k] }
+      coeffs = coeffs.push(scale * sum)
+    } else {
+      for k in 0..<n {
+        let tn = 2.0 * cos_t[k] * t_curr[k] - t_prev[k]
+        t_prev[k] = t_curr[k]
+        t_curr[k] = tn
+        sum += vals[k] * tn
+      }
+      coeffs = coeffs.push(scale * sum)
     }
-    let c = (2.0 / nf) * sum
-    coeffs = coeffs.push(if j == 0 { 0.5 * c } else { c })
   }
   Chebyshev.try_from(a, b, coeffs)
 }

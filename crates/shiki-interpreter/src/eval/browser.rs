@@ -27,6 +27,7 @@ impl Checked<'_> {
             captures: &self.captures,
             out: &mut Output,
             depth: 0,
+            expr_depth: 0,
             console: vec![],
             handlers: vec![],
             measures: vec![],
@@ -114,6 +115,7 @@ impl<'a> Vm<'a> {
                             globals,
                             captures,
                             depth,
+                            expr_depth: 0,
                             measures,
                             cells: None,
                             out: &mut Output,
@@ -149,23 +151,31 @@ impl<'a> Vm<'a> {
                     env.last_mut().unwrap().insert(name.text.clone(), v);
                 }
             }
+            Statement::Assign(name, None, op, value)
+                if op == "=" && self.async_mutate_in_place(name, value, env).await? => {}
             Statement::Assign(name, index, op, value) => {
                 let index = if let Some(i) = index {
                     Some((self.suspend(i, env).await?.integer(), i.span))
                 } else {
                     None
                 };
-                let old = lookup(env, name);
-                let old = if let Some((i, span)) = index {
-                    old.at(i, span)?
+                let old = if op == "=" {
+                    if let Some((i, span)) = index {
+                        lookup(env, name).array_bounds(i, span)?;
+                    }
+                    None
                 } else {
-                    old.clone()
+                    let slot = lookup(env, name);
+                    Some(if let Some((i, span)) = index {
+                        slot.at(i, span)?
+                    } else {
+                        slot.clone()
+                    })
                 };
                 let rhs = self.suspend(value, env).await?;
-                let new = if op == "=" {
-                    rhs
-                } else {
-                    old.binary(&op[..1], rhs, name.span)?
+                let new = match old {
+                    Some(old) if op != "=" => old.binary(&op[..1], rhs, name.span)?,
+                    _ => rhs,
                 };
                 let slot = lookup(env, name);
                 if let Some((i, span)) = index {
@@ -186,6 +196,59 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
+    async fn async_mutate_in_place(
+        &mut self,
+        name: &Name,
+        value: &Expr,
+        env: &mut Env,
+    ) -> Result<bool, Exit> {
+        let Some(kind) = self_mutate(name, value) else {
+            return Ok(false);
+        };
+        match kind {
+            SelfMut::StringAdd(rhs) => {
+                if !matches!(lookup(env, name), Value::Lit(Literal::String(_))) {
+                    return Ok(false);
+                }
+                let rhs = self.suspend(rhs, env).await?;
+                lookup(env, name).string_append_in_place(rhs);
+                Ok(true)
+            }
+            SelfMut::Method(op, args) => match (lookup(env, name), op, args.len()) {
+                (Value::Array(..), "push" | "concat" | "extend", 1) => {
+                    let arg = self.suspend(&args[0], env).await?;
+                    lookup(env, name).grow_in_place(op, arg, value.span)?;
+                    Ok(true)
+                }
+                (Value::Map(..), "insert", 2) => {
+                    let k = self.suspend(&args[0], env).await?;
+                    let v = self.suspend(&args[1], env).await?;
+                    lookup(env, name).map_insert_in_place(k, v, value.span)?;
+                    Ok(true)
+                }
+                (Value::Map(..), "remove", 1) => {
+                    let k = self.suspend(&args[0], env).await?;
+                    lookup(env, name).map_remove_in_place(k, value.span)?;
+                    Ok(true)
+                }
+                (Value::Set(_), "insert" | "remove", 1) => {
+                    let k = self.suspend(&args[0], env).await?;
+                    lookup(env, name).set_mutate_in_place(op, k);
+                    Ok(true)
+                }
+                (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
+                    let item = self.suspend(&args[0], env).await?;
+                    let mut q = std::mem::replace(lookup(env, name), UNIT);
+                    let res = q.queue_push_in_place(self, op, item, value.span);
+                    *lookup(env, name) = q;
+                    res?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+        }
+    }
+
     async fn async_block(
         &mut self,
         stmts: &[Statement],
@@ -193,13 +256,13 @@ impl<'a> Vm<'a> {
         env: &mut Env,
     ) -> Eval {
         let base = env.len();
-        env.push(Scope::new());
+        env.push(ScopeFrame::new());
         let mut stack = vec![];
         let mut result = async {
             for stmt in stmts {
                 if let Some(body) = deferred(stmt) {
                     stack.push((env.len(), body));
-                    env.push(Scope::new());
+                    env.push(ScopeFrame::new());
                 } else {
                     self.async_statement(stmt, env).await?;
                 }
@@ -288,7 +351,7 @@ impl<'a> Vm<'a> {
                 Match(value, arms) => {
                     let v = self.suspend(value, env).await?;
                     for arm in arms {
-                        let mut bindings = Scope::new();
+                        let mut bindings = ScopeFrame::new();
                         if !matches_pattern(&arm.pattern, &v, &mut bindings) {
                             continue;
                         }
@@ -334,7 +397,7 @@ impl<'a> Vm<'a> {
                         let mut previous = None;
                         while let Some(item) = cursor.next(self)? {
                             portable::checkpoint(span).await?;
-                            let mut bindings = Scope::new();
+                            let mut bindings = ScopeFrame::new();
                             assert!(matches_pattern(pattern, &item, &mut bindings));
                             env.push(bindings);
                             self.contract(&spec.invariants, env, "invariant")?;

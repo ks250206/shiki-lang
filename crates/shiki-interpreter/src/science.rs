@@ -44,11 +44,52 @@ pub(super) fn matmul(
     }
     let [m, k, n] = dims;
     let mut out = vec![0.; m * n];
-    for i in 0..m {
-        for t in 0..k {
-            for j in 0..n {
-                out[i * n + j] += a[i * k + t] * b[t * n + j];
+    if m == 0 || k == 0 || n == 0 {
+        return Ok(out);
+    }
+    const JB: usize = 64;
+    for j0 in (0..n).step_by(JB) {
+        let j1 = (j0 + JB).min(n);
+        let jlen = j1 - j0;
+        let mut i = 0;
+        while i + 4 <= m {
+            let (a0, rest) = a[i * k..(i + 4) * k].split_at(k);
+            let (a1, rest) = rest.split_at(k);
+            let (a2, a3) = rest.split_at(k);
+            let (o0, rest) = out[i * n..(i + 4) * n].split_at_mut(n);
+            let (o1, rest) = rest.split_at_mut(n);
+            let (o2, o3) = rest.split_at_mut(n);
+            let c0 = &mut o0[j0..j1];
+            let c1 = &mut o1[j0..j1];
+            let c2 = &mut o2[j0..j1];
+            let c3 = &mut o3[j0..j1];
+            for t in 0..k {
+                let bt = &b[t * n + j0..t * n + j1];
+                let x0 = a0[t];
+                let x1 = a1[t];
+                let x2 = a2[t];
+                let x3 = a3[t];
+                for j in 0..jlen {
+                    let bv = bt[j];
+                    c0[j] += x0 * bv;
+                    c1[j] += x1 * bv;
+                    c2[j] += x2 * bv;
+                    c3[j] += x3 * bv;
+                }
             }
+            i += 4;
+        }
+        while i < m {
+            let ai = &a[i * k..(i + 1) * k];
+            let ci = &mut out[i * n + j0..i * n + j1];
+            for t in 0..k {
+                let x = ai[t];
+                let bt = &b[t * n + j0..t * n + j1];
+                for j in 0..jlen {
+                    ci[j] += x * bt[j];
+                }
+            }
+            i += 1;
         }
     }
     Ok(out)
@@ -158,14 +199,20 @@ pub fn construct(spec: Numeric, input: V, csv: bool, s: Span) -> Fallible<V> {
             if xs.len() != shape.iter().product::<usize>() {
                 return Err(error(s, "tensor element count mismatch"));
             }
-            if xs.iter().any(|v| matches!(v, V::Tracked(..))) {
-                Ok(elements(spec, xs.iter().cloned()))
-            } else {
-                Ok(data(spec, xs.iter().map(scalar).collect()))
+            match &xs {
+                crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Float => Ok(data(
+                    spec,
+                    p.data.iter().map(|&w| f64::from_bits(w)).collect(),
+                )),
+                _ if xs.iter().any(|v| matches!(v, V::Tracked(..))) => {
+                    Ok(elements(spec, xs.iter().cloned()))
+                }
+                _ => Ok(data(spec, xs.iter().map(scalar).collect())),
             }
         }
     }
 }
+
 fn operation(op: &str, a: f64, b: f64) -> f64 {
     match op {
         "+" => a + b,
@@ -179,31 +226,28 @@ fn operation(op: &str, a: f64, b: f64) -> f64 {
 pub(crate) fn cpu(op: &str, a: &[f64], b: &[f64]) -> Vec<f64> {
     assert_eq!(a.len(), b.len());
     let mut out = vec![0.; a.len()];
-    let mut i = 0;
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::*;
-        // SAFETY: SSE2 is baseline on x86-64. Each unaligned load and store
-        // has two valid elements. The destination is separately allocated.
-        while i + 1 < a.len() {
-            unsafe {
-                let x = _mm_loadu_pd(a.as_ptr().add(i));
-                let y = _mm_loadu_pd(b.as_ptr().add(i));
-                let z = match op {
-                    "+" => _mm_add_pd(x, y),
-                    "-" => _mm_sub_pd(x, y),
-                    "*" => _mm_mul_pd(x, y),
-                    "/" => _mm_div_pd(x, y),
-                    _ => unreachable!(),
-                };
-                _mm_storeu_pd(out.as_mut_ptr().add(i), z);
+    match op {
+        "+" => {
+            for ((dst, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                *dst = x + y;
             }
-            i += 2;
         }
-    }
-    while i < a.len() {
-        out[i] = operation(op, a[i], b[i]);
-        i += 1;
+        "-" => {
+            for ((dst, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                *dst = x - y;
+            }
+        }
+        "*" => {
+            for ((dst, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                *dst = x * y;
+            }
+        }
+        "/" => {
+            for ((dst, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                *dst = x / y;
+            }
+        }
+        _ => unreachable!("checked operator"),
     }
     out
 }
@@ -433,15 +477,33 @@ impl Data {
             ad::unsupported();
         }
         Ok(match op {
-            "data" => V::array((0..v.len()).map(|i| self.element(i)).collect(), s)?,
+            "data" => {
+                if self.nodes.is_none() {
+                    V::packed_floats(v.clone())
+                } else {
+                    V::array((0..v.len()).map(|i| self.element(i)).collect(), s)?
+                }
+            }
             "stop_gradient" => data(self.spec.clone(), v.clone()),
             "add_bias" => {
                 let V::Data(b) = &args[0] else { unreachable!() };
-                elements(
-                    self.spec.clone(),
-                    (0..v.len())
-                        .map(|i| ad::binary("+", &self.element(i), &b.element(i % shape[1]))),
-                )
+                if self.nodes.is_none() && b.nodes.is_none() {
+                    let cols = shape[1];
+                    let bias = &b.values;
+                    let mut out = vec![0.0; v.len()];
+                    for (dst_row, src_row) in out.chunks_exact_mut(cols).zip(v.chunks_exact(cols)) {
+                        for ((d, &x), &bv) in dst_row.iter_mut().zip(src_row).zip(bias) {
+                            *d = x + bv;
+                        }
+                    }
+                    data(self.spec.clone(), out)
+                } else {
+                    elements(
+                        self.spec.clone(),
+                        (0..v.len())
+                            .map(|i| ad::binary("+", &self.element(i), &b.element(i % shape[1]))),
+                    )
+                }
             }
             "relu" => return self.kernel(Kernel::Relu, None, false, s),
             "tanh" => return self.kernel(Kernel::Tanh, None, false, s),
@@ -451,19 +513,24 @@ impl Data {
             "sum" | "row_sum" => return self.kernel(Kernel::Sum, None, op == "row_sum", s),
             "mean" | "row_mean" => return self.kernel(Kernel::Mean, None, op == "row_mean", s),
             "max" | "row_max" => return self.kernel(Kernel::Max, None, op == "row_max", s),
-            "shape" => V::array(
-                shape
-                    .iter()
-                    .map(|n| V::Lit(Literal::Int(*n as i64)))
-                    .collect(),
-                s,
-            )?,
-            "to_csv" => text(
-                v.chunks(shape[1])
-                    .map(|row| row.iter().map(f64::to_string).collect::<Vec<_>>().join(","))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
+            "shape" => V::packed_ints(shape.iter().map(|&n| n as i64).collect()),
+            "to_csv" => {
+                use std::fmt::Write;
+                let cols = shape[1];
+                let mut out = String::with_capacity(v.len().saturating_mul(12));
+                for (r, row) in v.chunks(cols).enumerate() {
+                    if r > 0 {
+                        out.push('\n');
+                    }
+                    for (c, x) in row.iter().enumerate() {
+                        if c > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "{x}");
+                    }
+                }
+                text(out)
+            }
             "transpose" => {
                 let (m, n) = (shape[0], shape[1]);
                 tracked(
@@ -564,24 +631,46 @@ fn radix2(xs: &mut [(f64, f64)], inverse: bool) {
     }
     let sign = if inverse { 1.0 } else { -1.0 };
     let scale = if inverse { 0.5 } else { 1.0 };
+    let half_n = n / 2;
+    let mut twiddles = Vec::with_capacity(half_n);
+    for j in 0..half_n {
+        let (sin, cos) = if j == 0 {
+            (0.0, 1.0)
+        } else if 4 * j == n {
+            (sign, 0.0)
+        } else {
+            (sign * std::f64::consts::TAU * j as f64 / n as f64).sin_cos()
+        };
+        twiddles.push((cos, sin));
+    }
     let mut width = 2;
     while width <= n {
         let half = width / 2;
-        for j in 0..half {
-            let (sin, cos) = if j == 0 {
-                (0.0, 1.0)
-            } else if 4 * j == width {
-                (sign, 0.0)
-            } else {
-                (sign * std::f64::consts::TAU * j as f64 / width as f64).sin_cos()
-            };
+        let stride = n / width;
+        if width >= 64 {
             for pair in xs.chunks_exact_mut(width) {
-                let (a, b) = pair[j];
-                let (c, d) = pair[j + half];
-                let (a, b, c, d) = (a * scale, b * scale, c * scale, d * scale);
-                let (re, im) = (cos * c - sin * d, sin * c + cos * d);
-                pair[j] = (a + re, b + im);
-                pair[j + half] = (a - re, b - im);
+                let (lo, hi) = pair.split_at_mut(half);
+                for j in 0..half {
+                    let (cos, sin) = twiddles[j * stride];
+                    let (a, b) = lo[j];
+                    let (c, d) = hi[j];
+                    let (a, b, c, d) = (a * scale, b * scale, c * scale, d * scale);
+                    let (re, im) = (cos * c - sin * d, sin * c + cos * d);
+                    lo[j] = (a + re, b + im);
+                    hi[j] = (a - re, b - im);
+                }
+            }
+        } else {
+            for j in 0..half {
+                let (cos, sin) = twiddles[j * stride];
+                for pair in xs.chunks_exact_mut(width) {
+                    let (a, b) = pair[j];
+                    let (c, d) = pair[j + half];
+                    let (a, b, c, d) = (a * scale, b * scale, c * scale, d * scale);
+                    let (re, im) = (cos * c - sin * d, sin * c + cos * d);
+                    pair[j] = (a + re, b + im);
+                    pair[j + half] = (a - re, b - im);
+                }
             }
         }
         width *= 2;
@@ -631,7 +720,7 @@ fn bluestein(xs: &mut [(f64, f64)], inverse: bool) {
     }
 }
 
-pub(crate) fn window(xs: &[V], kind: &str, span: Span) -> Fallible<V> {
+pub(crate) fn window(xs: &crate::array::Buffer, kind: &str, span: Span) -> Fallible<V> {
     let bad = |message: &str| V::variant("Err", vec![text(message.into())], span);
     let n = xs.len();
     if !(1..=65536).contains(&n) {
@@ -645,6 +734,25 @@ pub(crate) fn window(xs: &[V], kind: &str, span: Span) -> Fallible<V> {
         "blackman" => (0.42, 0.50, 0.08),
         _ => return bad("unknown window: expected rectangular, hann, hamming or blackman"),
     };
+    if let crate::array::Buffer::Packed(p) = xs
+        && p.kind == crate::array::Kind::Float
+    {
+        let mut out = Vec::with_capacity(n);
+        for (k, &w) in p.data.iter().enumerate() {
+            let v = f64::from_bits(w);
+            if !v.is_finite() {
+                return bad("non-finite window input");
+            }
+            let weight = if n == 1 {
+                1.
+            } else {
+                let phase = std::f64::consts::TAU * k as f64 / n as f64;
+                (a - b * phase.cos() + c * (2. * phase).cos()).clamp(0., 1.)
+            };
+            out.push(v * weight);
+        }
+        return V::variant("Ok", vec![V::packed_floats(out)], span);
+    }
     let mut values = Vec::with_capacity(n);
     for (k, x) in xs.iter().enumerate() {
         let phase = std::f64::consts::TAU * k as f64 / n as f64;
@@ -682,33 +790,47 @@ pub(crate) fn window(xs: &[V], kind: &str, span: Span) -> Fallible<V> {
     V::variant("Ok", vec![V::array(values, span)?], span)
 }
 
-pub(crate) fn fourier(xs: &[V], op: &str, span: Span) -> Fallible<V> {
+pub(crate) fn fourier(xs: &crate::array::Buffer, op: &str, span: Span) -> Fallible<V> {
     let inverse = op == "ifft";
     let bad = |msg: &str| V::variant("Err", vec![text(msg.into())], span);
     if !(1..=65536).contains(&xs.len()) {
         return bad("FFT length must be from 1 to 65536");
     }
-    let unit = match &xs[0] {
-        V::Lit(Literal::Narrow(..) | Literal::Float(_)) | V::Tracked(..) => None,
-        V::Data(d) => match d.spec {
-            Numeric::Complex(dim) => dim,
-            Numeric::Quantity(dim) => Some(dim),
-            _ => unreachable!("checked FFT input"),
-        },
-        _ => unreachable!("checked FFT input"),
-    };
     let mut buffer = Vec::with_capacity(xs.len());
-    for v in xs {
-        let (re, im) = match v {
-            V::Data(d) => (d.values[0], d.values.get(1).copied().unwrap_or(0.0)),
-            V::Lit(Literal::Narrow(_, v)) => (*v, 0.),
-            _ => (scalar(v), 0.0),
-        };
-        if !re.is_finite() || !im.is_finite() {
-            return bad("non-finite FFT input");
+    let unit = if let crate::array::Buffer::Packed(p) = xs
+        && p.kind == crate::array::Kind::Float
+    {
+        for &w in &p.data {
+            let re = f64::from_bits(w);
+            if !re.is_finite() {
+                return bad("non-finite FFT input");
+            }
+            buffer.push((re, 0.0));
         }
-        buffer.push((re, im));
-    }
+        None
+    } else {
+        let unit = match &xs[0] {
+            V::Lit(Literal::Narrow(..) | Literal::Float(_)) | V::Tracked(..) => None,
+            V::Data(d) => match d.spec {
+                Numeric::Complex(dim) => dim,
+                Numeric::Quantity(dim) => Some(dim),
+                _ => unreachable!("checked FFT input"),
+            },
+            _ => unreachable!("checked FFT input"),
+        };
+        for v in xs.iter() {
+            let (re, im) = match v {
+                V::Data(d) => (d.values[0], d.values.get(1).copied().unwrap_or(0.0)),
+                V::Lit(Literal::Narrow(_, v)) => (*v, 0.),
+                _ => (scalar(v), 0.0),
+            };
+            if !re.is_finite() || !im.is_finite() {
+                return bad("non-finite FFT input");
+            }
+            buffer.push((re, im));
+        }
+        unit
+    };
     if xs.len().is_power_of_two() {
         radix2(&mut buffer, inverse);
     } else {

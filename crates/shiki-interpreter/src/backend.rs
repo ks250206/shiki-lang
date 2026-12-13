@@ -340,8 +340,11 @@ impl Lower<'_> {
     }
     fn params(&mut self, params: &[(Name, Type)]) -> String {
         let mut s = String::new();
-        for (i, (n, _)) in params.iter().enumerate() {
-            writeln!(s, "let {}=args[{i}].clone();", self.bind(n)).unwrap();
+        if !params.is_empty() {
+            writeln!(s, "let mut _args=args.into_iter();").unwrap();
+            for (n, _) in params {
+                writeln!(s, "let {}=_args.next().unwrap();", self.bind(n)).unwrap();
+            }
         }
         s
     }
@@ -395,8 +398,8 @@ impl Lower<'_> {
         }
         if f.generator {
             let mut cap = String::new();
-            for (i, (n, _)) in f.params.iter().enumerate() {
-                write!(cap, "({:?}.into(),args[{i}].clone()),", n.text).unwrap();
+            for (n, _) in &f.params {
+                write!(cap, "({:?}.into(),{}.clone()),", n.text, local(&n.text)).unwrap();
             }
             writeln!(out, "let cap=Captures::from([{cap}]);let depth=V::depth(cap.values(),{:?})?;let answer=V::Iterator(value::Source::Generator({:?}.into(),Arc::new(cap)).pipeline(),depth);", f.name.span, f.name.text).unwrap();
         } else {
@@ -538,29 +541,71 @@ impl Lower<'_> {
             ),
             Statement::Assign(n, None, op, rhs)
                 if op == "="
-                    && let Some((method, arg)) = crate::eval::self_growth(n, rhs) =>
+                    && let Some(kind) = crate::eval::self_mutate(n, rhs) =>
             {
-                // Same in-place growth as the interpreter; other receivers
-                // (a record with its own push method) take the ordinary call.
                 let id = local(&n.text);
-                format!(
-                    "{{let arg={};if matches!({id},V::Array(..)){{{id}.grow_in_place({method:?},arg,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![arg],d,{:?})?;}}}}",
-                    self.expr(arg),
-                    rhs.span,
-                    rhs.span
-                )
+                match kind {
+                    crate::eval::SelfMut::StringAdd(arg) => format!(
+                        "{{let arg={};if matches!({id},V::Lit(Literal::String(_))){{{id}.string_append_in_place(arg);}}else{{{id}={id}.clone().binary(\"+\",arg,{:?})?;}}}}",
+                        self.expr(arg),
+                        rhs.span
+                    ),
+                    crate::eval::SelfMut::Method(method, args) if args.len() == 2 => format!(
+                        "{{let k={};let v={};if matches!({id},V::Map(..)){{{id}.map_insert_in_place(k,v,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}",
+                        self.expr(&args[0]),
+                        self.expr(&args[1]),
+                        rhs.span,
+                        rhs.span
+                    ),
+                    crate::eval::SelfMut::Method(method, args) => {
+                        let arg = self.expr(&args[0]);
+                        match method {
+                            "push" => format!(
+                                "{{let arg={arg};match &{id}{{V::Array(..)=>{{{id}.grow_in_place(\"push\",arg,{:?})?;}},V::Queue(..)=>{{{id}.queue_push_in_place(&mut Engine(d),\"push\",arg,{:?})?;}},_=>{{{id}=method({id}.clone(),\"push\",vec![arg],d,{:?})?;}}}}}}",
+                                rhs.span, rhs.span, rhs.span
+                            ),
+                            "concat" | "extend" => format!(
+                                "{{let arg={arg};if matches!({id},V::Array(..)){{{id}.grow_in_place({method:?},arg,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![arg],d,{:?})?;}}}}",
+                                rhs.span, rhs.span
+                            ),
+                            "push_front" | "push_back" => format!(
+                                "{{let arg={arg};if matches!({id},V::Queue(..)){{{id}.queue_push_in_place(&mut Engine(d),{method:?},arg,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![arg],d,{:?})?;}}}}",
+                                rhs.span, rhs.span
+                            ),
+                            "insert" => format!(
+                                "{{let arg={arg};if matches!({id},V::Set(_)){{{id}.set_mutate_in_place(\"insert\",arg);}}else{{{id}=method({id}.clone(),\"insert\",vec![arg],d,{:?})?;}}}}",
+                                rhs.span
+                            ),
+                            "remove" => format!(
+                                "{{let arg={arg};match &{id}{{V::Map(..)=>{{{id}.map_remove_in_place(arg,{:?})?;}},V::Set(_)=>{{{id}.set_mutate_in_place(\"remove\",arg);}},_=>{{{id}=method({id}.clone(),\"remove\",vec![arg],d,{:?})?;}}}}}}",
+                                rhs.span, rhs.span
+                            ),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
             }
             Statement::Assign(n, index, op, rhs) => {
                 let id = local(&n.text);
                 let mut body = String::from("{");
                 if let Some(i) = index {
-                    write!(
-                        body,
-                        "let idx=({}).integer();let old={id}.at(idx,{:?})?;",
-                        self.expr(i),
-                        i.span
-                    )
-                    .unwrap();
+                    if op == "=" {
+                        write!(
+                            body,
+                            "let idx=({}).integer();{id}.array_bounds(idx,{:?})?;",
+                            self.expr(i),
+                            i.span
+                        )
+                        .unwrap();
+                    } else {
+                        write!(
+                            body,
+                            "let idx=({}).integer();let old={id}.at(idx,{:?})?;",
+                            self.expr(i),
+                            i.span
+                        )
+                        .unwrap();
+                    }
                 } else if op != "=" {
                     // A plain `=` never reads the old value; cloning it would
                     // force a copy of a shared array in the right-hand side.

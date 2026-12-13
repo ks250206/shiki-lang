@@ -55,9 +55,13 @@ pub fn histogram(name: String, data: (String, Array[F64]), bins: Int) -> Result[
     edges = edges.push(right)
     centers = centers.push(left + (right - left) / 2.0)
   }
-  let mut counts = (0..<bins).map(fn(i: Int) { 0.0 }).collect()
+  let mut counts: Array[F64] = []
+  for _ in 0..<bins { counts = counts.push(0.0) }
+  let inv_w = 1.0 / width
   for v in values {
-    let mut i = 0
+    let mut i = ((v - lo) * inv_w).floor().to_int().unwrap_or(0)
+    if i < 0 { i = 0 } else if i >= bins { i = bins - 1 }
+    while i > 0 && v < edges[i] { i -= 1 }
     while i < bins - 1 && v >= edges[i + 1] { i += 1 }
     counts[i] += 1.0
   }
@@ -229,20 +233,26 @@ fn position(a: Axis, value: F64, log: Bool) -> F64 {
 }
 
 fn ticks(a: Axis, vertical: Bool, log: Bool) -> String {
-  (0..=a.intervals).map(fn(i: Int) {
-      let u = i.to_f64() / a.intervals.to_f64()
-      let digits = if (a.high - a.low).abs() < 0.1 { 3 } else { 1 }
-      let v = if i == 0 { a.low } else if i == a.intervals { a.high } else if log { (a.low.ln() + (a.high.ln() - a.low.ln()) * u).exp() } else { a.low + (a.high - a.low) * u }
-      let t = display(v, digits, log)
-      if vertical {
-        let k = 244.0 - 186.0 * u
-        let y = number(k)
-        "<path d='M78 " + y + "H770' stroke='#dedfdc'/><text x='58' y='" + number(k + 5.0) + "' text-anchor='end'>" + t + "</text>"
-      } else {
-        let x = number(94.0 + 652.0 * u)
-        "<text x='" + x + "' y='270' text-anchor='middle'>" + t + "</text>"
-      }
-    }).collect().join("")
+  let digits = if (a.high - a.low).abs() < 0.1 { 3 } else { 1 }
+  let inv_int = 1.0 / a.intervals.to_f64()
+  let lo_ln = if log { a.low.ln() } else { 0.0 }
+  let span_ln = if log { a.high.ln() - lo_ln } else { 0.0 }
+  let span = a.high - a.low
+  let mut parts: Array[String] = []
+  for i in 0..=a.intervals {
+    let u = i.to_f64() * inv_int
+    let v = if i == 0 { a.low } else if i == a.intervals { a.high } else if log { (lo_ln + span_ln * u).exp() } else { a.low + span * u }
+    let t = display(v, digits, log)
+    if vertical {
+      let k = 244.0 - 186.0 * u
+      let y = number(k)
+      parts = parts.push("<path d='M78 " + y + "H770' stroke='#dedfdc'/><text x='58' y='" + number(k + 5.0) + "' text-anchor='end'>" + t + "</text>")
+    } else {
+      let x = number(94.0 + 652.0 * u)
+      parts = parts.push("<text x='" + x + "' y='270' text-anchor='middle'>" + t + "</text>")
+    }
+  }
+  parts.join("")
 }
 
 fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
@@ -250,83 +260,114 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
     return Err("expected valid axes and one to twelve series")
   }
   let palette = ["#137578", "#c64a23", "#25364b", "#884599", "#8b6606", "#3266b1", "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#000000"]
-  let histograms = p.series.iter().filter(fn(s: Series) { s.kind == "histogram" }).count()
-  let bars = p.series.iter().filter(fn(s: Series) { s.kind == "bar" }).count()
+  let mut histograms = 0
+  let mut bars = 0
+  for s in p.series {
+    if s.kind == "histogram" { histograms += 1 }
+    if s.kind == "bar" { bars += 1 }
+  }
+  let x_lo = if p.log_x { p.x.low.ln() } else { p.x.low }
+  let x_inv = 1.0 / (if p.log_x { p.x.high.ln() - x_lo } else { p.x.high - x_lo })
+  let y_lo = if p.log_y { p.y.low.ln() } else { p.y.low }
+  let y_inv = 1.0 / (if p.log_y { p.y.high.ln() - y_lo } else { p.y.high - y_lo })
+  let bar_base = 244.0 - 186.0 * ((0.0 - p.y.low) / (p.y.high - p.y.low))
   let mut bin_index = 0
   let mut bar_index = 0
-  let mut svg = "<g transform='translate(0 " + (70 + offset).to_string() + ")'>"
-  svg = svg + "<text x='32' y='27' font-size='17' font-weight='700'>" + label(p.y.label) + "</text>"
-  svg = svg + ticks(p.y, true, p.log_y) + ticks(p.x, false, p.log_x)
-  svg = svg + "<text x='420' y='296' text-anchor='middle'>" + label(p.x.label) + "</text>"
-  for (j, s) in p.series.iter().enumerate() {
-    if s.x.is_empty() || s.x.len() != s.y.len() || s.x.len() > 1024 {
+  let mut parts: Array[String] = [
+    "<g transform='translate(0 " + (70 + offset).to_string() + ")'>",
+    "<text x='32' y='27' font-size='17' font-weight='700'>" + label(p.y.label) + "</text>",
+    ticks(p.y, true, p.log_y),
+    ticks(p.x, false, p.log_x),
+    "<text x='420' y='296' text-anchor='middle'>" + label(p.x.label) + "</text>",
+  ]
+  for j in 0..<p.series.len() {
+    let s = p.series[j]
+    let sn = s.x.len()
+    if sn == 0 || sn != s.y.len() || sn > 1024 {
       return Err("expected 1 to 1024 paired coordinates")
     }
-    if (s.kind == "bar" || s.kind == "histogram") && !inside(p.y, 0.0) {
+    let is_hist = s.kind == "histogram"
+    let is_bar = s.kind == "bar"
+    if (is_bar || is_hist) && !inside(p.y, 0.0) {
       return Err("bar axis must contain zero")
     }
     let color = palette[j]
     let id = index.to_string() + "-" + j.to_string()
     let anchor = (389 + j % 3 * 132).to_string()
     let row = (18 + j / 3 * 21 - if p.series.len() > 6 { 42 } else { 0 }).to_string()
-    svg = svg + "<g class='legend' data-key='" + id + "' transform='translate(" + anchor + " " + row + ")' fill='" + color + "'><circle r='5'/><text x='12' y='5' font-weight='600'>" + label(s.name) + "</text></g>"
+    let series_label = label(s.name)
+    parts = parts.push("<g class='legend' data-key='" + id + "' transform='translate(" + anchor + " " + row + ")' fill='" + color + "'><circle r='5'/><text x='12' y='5' font-weight='600'>" + series_label + "</text></g>")
+    let title_prefix = "<title>" + series_label + "  ·  "
+    let radius = if s.kind == "line" { "3.5" } else { "5.5" }
     let mut points: Array[String] = []
     let mut marks: Array[String] = []
-    for i in 0..<s.x.len() {
-      let x = position(p.x, s.x[i], p.log_x)
-      let y = position(p.y, s.y[i], p.log_y)
+    for i in 0..<sn {
+      let sxi = s.x[i]
+      let syi = s.y[i]
+      let x = ((if p.log_x { sxi.ln() } else { sxi }) - x_lo) * x_inv
+      let y = ((if p.log_y { syi.ln() } else { syi }) - y_lo) * y_inv
       if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 {
         return Err("coordinate outside axis limits")
       }
       let px = 94.0 + 652.0 * x
       let py = 244.0 - 186.0 * y
-      let title = "<title>" + label(s.name) + "  ·  " + display(s.x[i], 3, p.log_x) + "  /  " + display(s.y[i], 3, p.log_y) + "</title>"
-      if (s.kind == "bar" || s.kind == "histogram") {
-        let base = 244.0 - 186.0 * position(p.y, 0.0, false)
-        let (left, width) = if s.kind == "histogram" {
-          let lo = position(p.x, s.edges[i], p.log_x)
-          let hi = position(p.x, s.edges[i + 1], p.log_x)
+      let title = title_prefix + display(sxi, 3, p.log_x) + "  /  " + display(syi, 3, p.log_y) + "</title>"
+      if is_bar || is_hist {
+        let (left, width) = if is_hist {
+          let lo = ((if p.log_x { s.edges[i].ln() } else { s.edges[i] }) - x_lo) * x_inv
+          let hi = ((if p.log_x { s.edges[i + 1].ln() } else { s.edges[i + 1] }) - x_lo) * x_inv
           let step = 652.0 * (hi - lo) / histograms.to_f64()
           (94.0 + 652.0 * lo + bin_index.to_f64() * step, step)
         } else {
           let step = 16.0 / bars.to_f64()
           (px - 8.0 + bar_index.to_f64() * step, step - 1.0)
         }
-        let top = if py < base { py } else { base }
+        let top = if py < bar_base { py } else { bar_base }
         // A reversed x axis gives bins a negative extent; SVG needs a positive width.
         let (left, width) = if width < 0.0 { (left + width, -width) } else { (left, width) }
-        marks = marks.push("<rect x='" + number(left) + "' y='" + number(top) + "' width='" + number(width) + "' rx='2' height='" + number((py - base).abs()) + "'>" + title + "</rect>")
+        marks = marks.push("<rect x='" + number(left) + "' y='" + number(top) + "' width='" + number(width) + "' rx='2' height='" + number((py - bar_base).abs()) + "'>" + title + "</rect>")
       } else {
-        points = points.push(number(px) + "," + number(py))
-        let radius = if s.kind == "line" { "3.5" } else { "5.5" }
-        marks = marks.push("<circle cx='" + number(px) + "' cy='" + number(py) + "' r='" + radius + "' stroke='white' stroke-width='1.2'>" + title + "</circle>")
+        let px_s = number(px)
+        let py_s = number(py)
+        points = points.push(px_s + "," + py_s)
+        marks = marks.push("<circle cx='" + px_s + "' cy='" + py_s + "' r='" + radius + "' stroke='white' stroke-width='1.2'>" + title + "</circle>")
       }
     }
-    svg = svg + "<g class='series' id='data-" + id + "' fill='" + color + "'>"
+    parts = parts.push("<g class='series' id='data-" + id + "' fill='" + color + "'>")
     if s.kind == "line" {
       let dash = if j == 0 { "8 6" } else { "none" }
-      svg = svg + "<polyline fill='none' stroke='" + color + "' stroke-width='2.5' stroke-dasharray='" + dash + "' points='" + points.join(" ") + "'/>"
+      parts = parts.push("<polyline fill='none' stroke='" + color + "' stroke-width='2.5' stroke-dasharray='" + dash + "' points='" + points.join(" ") + "'/>")
     }
-    if s.kind == "bar" { bar_index += 1 }
-    if s.kind == "histogram" { bin_index += 1 }
-    svg = svg + marks.join("") + "</g>"
+    if is_bar { bar_index += 1 }
+    if is_hist { bin_index += 1 }
+    parts = parts.push(marks.join(""))
+    parts = parts.push("</g>")
   }
-  Ok(svg + "</g>")
+  parts = parts.push("</g>")
+  Ok(parts.join(""))
 }
 
 pub fn svg(title: String, panels: Array[Panel]) -> Result[String, String] {
   let chart = figure(title, panels)?
-  let extra = panels.iter().filter(fn(p: Panel) { p.series.len() > 6 }).count() * 42
+  let mut extra = 0
+  for p in panels {
+    if p.series.len() > 6 { extra += 42 }
+  }
   let h = (90 + 310 * panels.len() + extra).to_string()
-  let mut out = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 " + h + "' width='800' height='" + h + "' fill='#263548' font-family='system-ui,sans-serif' font-size='14'>"
-  out = out + "<title>" + label(chart.title) + "</title><rect width='100%' height='100%' fill='#fffefa'/><text x='32' y='47' font-size='24' font-weight='700'>" + label(chart.title) + "</text>"
+  let safe_title = label(chart.title)
+  let mut parts: Array[String] = [
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 " + h + "' width='800' height='" + h + "' fill='#263548' font-family='system-ui,sans-serif' font-size='14'>",
+    "<title>" + safe_title + "</title><rect width='100%' height='100%' fill='#fffefa'/><text x='32' y='47' font-size='24' font-weight='700'>" + safe_title + "</text>",
+  ]
   let mut offset = 0
-  for (i, p) in panels.iter().enumerate() {
+  for i in 0..<panels.len() {
+    let p = panels[i]
     if p.series.len() > 6 { offset += 42 }
-    out = out + render(p, i, offset)?
+    parts = parts.push(render(p, i, offset)?)
     offset += 310
   }
-  Ok(out + "</svg>")
+  parts = parts.push("</svg>")
+  Ok(parts.join(""))
 }
 
 pub struct Style {

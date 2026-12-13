@@ -212,6 +212,16 @@ impl Direct<'_> {
                     self.expr(yes)?
                 )
             }
+            Field(base, n) => {
+                let Some(Ty::Named(name, _)) = self.checked.type_at(base.span) else {
+                    return None;
+                };
+                if name != TUPLE {
+                    return None;
+                }
+                let idx: usize = n.text.parse().ok()?;
+                format!("(({}).{idx}.clone())", self.expr(base)?)
+            }
             While(c, spec, body) if plain(spec) => {
                 self.loops.set(true);
                 format!(
@@ -222,25 +232,30 @@ impl Direct<'_> {
             }
             For(p, items, spec, body) if plain(spec) => {
                 self.loops.set(true);
-                let Binary(op, a, b) = &items.kind else {
-                    return None;
-                };
-                let range = match op.as_str() {
-                    "..<" => "..",
-                    "..=" => "..=",
-                    _ => return None,
-                };
                 let name = match &p.kind {
                     PatKind::Bind(n) => local(&n.text),
                     PatKind::Wild => "_".into(),
                     _ => return None,
                 };
-                format!(
-                    "{{for {name} in ({}){range}({}) {{let _={};}}}}",
-                    self.expr(a)?,
-                    self.expr(b)?,
-                    self.expr(body)?
-                )
+                if let Binary(op, a, b) = &items.kind
+                    && matches!(op.as_str(), "..<" | "..=")
+                {
+                    let range = if op == "..<" { ".." } else { "..=" };
+                    format!(
+                        "{{for {name} in ({}){range}({}) {{let _={};}}}}",
+                        self.expr(a)?,
+                        self.expr(b)?,
+                        self.expr(body)?
+                    )
+                } else if matches!(self.checked.type_at(items.span), Some(Ty::Array(_))) {
+                    format!(
+                        "{{let _xs={};for {name} in _xs.iter().cloned() {{let _={};}}}}",
+                        self.expr(items)?,
+                        self.expr(body)?
+                    )
+                } else {
+                    return None;
+                }
             }
             Unary(op, x) if op == "-" && ty == &Ty::Int => {
                 format!("integer(({}).checked_neg(), {at})", self.expr(x)?)
@@ -276,9 +291,15 @@ impl Direct<'_> {
                     ("to_string", Ty::Int | Ty::F64 | Ty::Bool | Ty::Char) => {
                         format!("({}).to_string()", self.expr(a)?)
                     }
-                    ("abs", Ty::F64) => format!("({}).abs()", self.expr(a)?),
-                    // Same Rust functions as basics::number in the runtime.
-                    ("round" | "floor" | "ceil" | "trunc", Ty::F64) => {
+                    ("abs", Ty::Int) => {
+                        format!("integer(({}).checked_abs(), {at})", self.expr(a)?)
+                    }
+                    (
+                        "abs" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh"
+                        | "cosh" | "tanh" | "exp" | "ln" | "log2" | "log10" | "round" | "floor"
+                        | "ceil" | "trunc" | "signum" | "is_finite",
+                        Ty::F64,
+                    ) => {
                         format!("({}).{}()", self.expr(a)?, name.text)
                     }
                     ("len", Ty::Array(_)) => {
@@ -289,6 +310,55 @@ impl Direct<'_> {
                         };
                         format!("(({base}).len() as i64)")
                     }
+                    ("is_empty", Ty::Array(_)) => {
+                        let base = if let Var(n) = &a.kind {
+                            local(&n.text)
+                        } else {
+                            self.expr(a)?
+                        };
+                        format!("({base}).is_empty()")
+                    }
+                    _ => return None,
+                }
+            }
+            Method(a, name, args) if args.len() == 1 => {
+                let receiver = self.checked.type_at(a.span)?;
+                match (name.text.as_str(), receiver) {
+                    ("min", Ty::F64) => format!(
+                        "{{let x={};let y={};if x.is_nan()||y<x{{y}}else{{x}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("max", Ty::F64) => format!(
+                        "{{let x={};let y={};if x.is_nan()||y>x{{y}}else{{x}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("min" | "max", Ty::Int) => format!(
+                        "({}).{}({})",
+                        self.expr(a)?,
+                        name.text,
+                        self.expr(&args[0])?
+                    ),
+                    ("pow", Ty::F64) => {
+                        format!("({}).powf({})", self.expr(a)?, self.expr(&args[0])?)
+                    }
+                    ("atan2" | "hypot", Ty::F64) => format!(
+                        "({}).{}({})",
+                        self.expr(a)?,
+                        name.text,
+                        self.expr(&args[0])?
+                    ),
+                    ("push", Ty::Array(_)) => format!(
+                        "{{let mut out=(*({})).clone();out.push({});Rc::new(out)}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("concat" | "extend", Ty::Array(_)) => format!(
+                        "{{let mut out=(*({})).clone();out.extend_from_slice(&({}));Rc::new(out)}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
                     _ => return None,
                 }
             }
@@ -441,6 +511,33 @@ impl Direct<'_> {
                 // the RHS can change the length, so recheck before writing.
                 let id = local(&n.text);
                 if index.is_none() && op == "=" {
+                    if let Some(kind) = crate::eval::self_mutate(n, rhs) {
+                        let ty = self.checked.type_at(rhs.span)?;
+                        match (kind, ty) {
+                            (crate::eval::SelfMut::StringAdd(arg), Ty::String) => {
+                                return Some(format!(
+                                    "{{let arg={};{id}.push_str(&arg);}}",
+                                    self.expr(arg)?
+                                ));
+                            }
+                            (crate::eval::SelfMut::Method("push", args), Ty::Array(_)) => {
+                                return Some(format!(
+                                    "{{let arg={};Rc::make_mut(&mut {id}).push(arg);}}",
+                                    self.expr(&args[0])?
+                                ));
+                            }
+                            (
+                                crate::eval::SelfMut::Method("concat" | "extend", args),
+                                Ty::Array(_),
+                            ) => {
+                                return Some(format!(
+                                    "{{let arg={};Rc::make_mut(&mut {id}).extend_from_slice(&arg);}}",
+                                    self.expr(&args[0])?
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
                     return Some(format!("{id}={};", self.expr(rhs)?));
                 }
                 let (before, after) = if let Some(i) = index {
@@ -513,7 +610,24 @@ fn is_pure(e: &Expr, except: Option<&str>) -> bool {
         Unary(_, x) => pure_except(x, except),
         Method(x, n, args)
             if args.is_empty()
-                && matches!(n.text.as_str(), "abs" | "len" | "to_f64" | "to_string") =>
+                && matches!(
+                    n.text.as_str(),
+                    "abs"
+                        | "len"
+                        | "is_empty"
+                        | "to_f64"
+                        | "to_string"
+                        | "round"
+                        | "floor"
+                        | "ceil"
+                        | "trunc"
+                        | "sqrt"
+                        | "sin"
+                        | "cos"
+                        | "exp"
+                        | "ln"
+                        | "is_finite"
+                ) =>
         {
             pure_except(x, except)
         }
@@ -528,6 +642,9 @@ fn plain(spec: &LoopSpec) -> bool {
 fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
     let at = location(span);
     if ty == &Ty::Int {
+        if matches!(op, "&" | "|" | "^") {
+            return Some(format!("(({a}) {op} ({b}))"));
+        }
         let checked = match op {
             "+" => "checked_add",
             "-" => "checked_sub",

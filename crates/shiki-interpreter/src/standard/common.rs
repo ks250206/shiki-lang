@@ -88,9 +88,5 @@ pub(crate) fn array_slice(bytes: &[u8]) -> Data<V> {
     if bytes.len() > BYTE_LIMIT {
         return Err("byte limit exceeded".into());
     }
-    V::array(
-        bytes.iter().map(|&v| int(v.into())).collect(),
-        Span::default(),
-    )
-    .map_err(|e| e.message)
+    Ok(V::packed_bytes(bytes))
 }

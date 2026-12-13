@@ -38,6 +38,7 @@ impl Item {
 }
 
 type Tree = Option<Arc<Node>>;
+#[derive(Clone)]
 struct Node {
     item: Arc<Item>,
     left: Tree,
@@ -59,81 +60,116 @@ fn branch(item: Arc<Item>, left: Tree, right: Tree) -> Arc<Node> {
     })
 }
 
-fn append(tree: &Tree, i: usize, mut item: Arc<Item>, mode: Mode) -> Arc<Node> {
-    let Some(root) = tree else {
+fn append_mut(tree: &mut Tree, i: usize, mut item: Arc<Item>, mode: Mode) {
+    let Some(root_arc) = tree else {
         debug_assert_eq!(i, 0);
-        return branch(item, None, None);
+        *tree = Some(branch(item, None, None));
+        return;
     };
-    let mut head = root.item.clone();
-    if mode != Mode::Deque && item.before(&head, mode) {
-        std::mem::swap(&mut item, &mut head);
+    let root = Arc::make_mut(root_arc);
+    if mode != Mode::Deque && item.before(&root.item, mode) {
+        std::mem::swap(&mut item, &mut root.item);
     }
     if i % 2 == 1 {
-        branch(
-            head,
-            Some(append(&root.left, i / 2, item, mode)),
-            root.right.clone(),
-        )
+        append_mut(&mut root.left, i / 2, item, mode);
     } else {
-        branch(
-            head,
-            root.left.clone(),
-            Some(append(&root.right, (i - 1) / 2, item, mode)),
-        )
+        append_mut(&mut root.right, (i - 1) / 2, item, mode);
     }
+    root.depth = root
+        .item
+        .depth
+        .max(depth(&root.left))
+        .max(depth(&root.right));
 }
 
-fn remove_last(root: &Node, i: usize) -> (Arc<Item>, Tree) {
+fn remove_last_mut(tree: &mut Tree, i: usize) -> Arc<Item> {
     if i == 0 {
-        (root.item.clone(), None)
-    } else if i % 2 == 1 {
-        let (item, left) = remove_last(root.left.as_deref().unwrap(), i / 2);
-        (
-            item,
-            Some(branch(root.item.clone(), left, root.right.clone())),
-        )
-    } else {
-        let (item, right) = remove_last(root.right.as_deref().unwrap(), (i - 1) / 2);
-        (
-            item,
-            Some(branch(root.item.clone(), root.left.clone(), right)),
-        )
+        let root_arc = tree.take().unwrap();
+        return match Arc::try_unwrap(root_arc) {
+            Ok(node) => node.item,
+            Err(arc) => arc.item.clone(),
+        };
     }
+    let root = Arc::make_mut(tree.as_mut().unwrap());
+    let item = if i % 2 == 1 {
+        remove_last_mut(&mut root.left, i / 2)
+    } else {
+        remove_last_mut(&mut root.right, (i - 1) / 2)
+    };
+    root.depth = root
+        .item
+        .depth
+        .max(depth(&root.left))
+        .max(depth(&root.right));
+    item
 }
 
 // Incrementing all indices exchanges the odd and even subtrees. Only
-// the old even side (plus the old head) needs to be rebuilt.
-fn prepend(tree: &Tree, item: Arc<Item>) -> Arc<Node> {
+// the old even side (plus the old head) needs to be updated.
+fn prepend_mut(tree: &mut Tree, item: Arc<Item>) {
     match tree {
-        None => branch(item, None, None),
-        Some(n) => branch(
-            item,
-            Some(prepend(&n.right, n.item.clone())),
-            n.left.clone(),
-        ),
+        None => *tree = Some(branch(item, None, None)),
+        Some(n_arc) => {
+            let n = Arc::make_mut(n_arc);
+            let old_item = std::mem::replace(&mut n.item, item);
+            std::mem::swap(&mut n.left, &mut n.right);
+            prepend_mut(&mut n.left, old_item);
+            n.depth = n.item.depth.max(depth(&n.left)).max(depth(&n.right));
+        }
     }
 }
 
-fn remove_first(root: &Node) -> Tree {
-    root.left
-        .as_ref()
-        .map(|left| branch(left.item.clone(), root.right.clone(), remove_first(left)))
+fn remove_first_mut(tree: &mut Tree) {
+    let Some(root_arc) = tree else {
+        return;
+    };
+    if root_arc.left.is_none() {
+        *tree = None;
+        return;
+    }
+    let root = Arc::make_mut(root_arc);
+    let left_item = root.left.as_ref().unwrap().item.clone();
+    root.item = left_item;
+    std::mem::swap(&mut root.left, &mut root.right);
+    remove_first_mut(&mut root.right);
+    root.depth = root
+        .item
+        .depth
+        .max(depth(&root.left))
+        .max(depth(&root.right));
 }
 
-fn sift(root: &Node, item: Arc<Item>, mode: Mode) -> Arc<Node> {
-    let (left, right) = (&root.left, &root.right);
-    if let Some(a) = left
-        && a.item.before(&item, mode)
-        && right.as_ref().is_none_or(|b| a.item.before(&b.item, mode))
-    {
-        branch(a.item.clone(), Some(sift(a, item, mode)), right.clone())
-    } else if let Some(b) = right
-        && b.item.before(&item, mode)
-    {
-        branch(b.item.clone(), left.clone(), Some(sift(b, item, mode)))
+fn sift_mut(tree: &mut Tree, item: Arc<Item>, mode: Mode) {
+    let root = Arc::make_mut(tree.as_mut().unwrap());
+    let go_left = if let Some(a) = &root.left {
+        a.item.before(&item, mode)
+            && root
+                .right
+                .as_ref()
+                .is_none_or(|b| a.item.before(&b.item, mode))
     } else {
-        branch(item, left.clone(), right.clone())
+        false
+    };
+    if go_left {
+        let a_item = root.left.as_ref().unwrap().item.clone();
+        root.item = a_item;
+        sift_mut(&mut root.left, item, mode);
+    } else if root
+        .right
+        .as_ref()
+        .is_some_and(|b| b.item.before(&item, mode))
+    {
+        let b_item = root.right.as_ref().unwrap().item.clone();
+        root.item = b_item;
+        sift_mut(&mut root.right, item, mode);
+    } else {
+        root.item = item;
     }
+    root.depth = root
+        .item
+        .depth
+        .max(depth(&root.left))
+        .max(depth(&root.right));
 }
 
 #[derive(Clone)]
@@ -165,8 +201,12 @@ impl Queue {
         })
     }
 
+    pub(crate) fn depth(&self) -> usize {
+        self.selector_depth.max(depth(&self.tree))
+    }
+
     pub(crate) fn value(self) -> V {
-        let depth = self.selector_depth.max(depth(&self.tree));
+        let depth = self.depth();
         V::Queue(Arc::new(self), depth)
     }
 
@@ -181,11 +221,7 @@ impl Queue {
     // Each traversal removes only the requested items from a private copy.
     pub(crate) fn priority_order(&self) -> impl Iterator<Item = V> + use<> {
         let mut heap = self.clone();
-        std::iter::from_fn(move || {
-            let (value, next) = heap.pop(false)?;
-            heap = next;
-            Some(value)
-        })
+        std::iter::from_fn(move || heap.pop_mut(false))
     }
 
     fn get(&self, mut i: usize) -> Option<V> {
@@ -200,13 +236,13 @@ impl Queue {
         None
     }
 
-    pub(crate) fn push<M: Operations>(
-        &self,
+    pub(crate) fn push_in_place<M: Operations>(
+        &mut self,
         vm: &mut M,
         value: V,
         front: bool,
         span: Span,
-    ) -> Result<Self, M::Error> {
+    ) -> Result<(), M::Error> {
         let key = self
             .selector
             .as_ref()
@@ -223,38 +259,56 @@ impl Queue {
             serial,
             depth,
         });
-        let tree = if front {
-            prepend(&self.tree, item)
+        if front {
+            prepend_mut(&mut self.tree, item);
         } else {
-            append(&self.tree, self.len, item, self.mode)
+            append_mut(&mut self.tree, self.len, item, self.mode);
+        }
+        self.len += 1;
+        self.serial = serial;
+        Ok(())
+    }
+
+    pub(crate) fn push<M: Operations>(
+        &self,
+        vm: &mut M,
+        value: V,
+        front: bool,
+        span: Span,
+    ) -> Result<Self, M::Error> {
+        let mut next = self.clone();
+        next.push_in_place(vm, value, front, span)?;
+        Ok(next)
+    }
+
+    fn pop_mut(&mut self, back: bool) -> Option<V> {
+        self.tree.as_ref()?;
+        let len = self.len - 1;
+        let item = if back {
+            remove_last_mut(&mut self.tree, len)
+        } else if self.mode == Mode::Deque {
+            let head = self.tree.as_ref().unwrap().item.clone();
+            remove_first_mut(&mut self.tree);
+            head
+        } else {
+            let head = self.tree.as_ref().unwrap().item.clone();
+            let tail = remove_last_mut(&mut self.tree, len);
+            if self.tree.is_some() {
+                sift_mut(&mut self.tree, tail, self.mode);
+            }
+            head
         };
-        Ok(Self {
-            tree: Some(tree),
-            len: self.len + 1,
-            serial,
-            ..self.clone()
+        self.len = len;
+        Some(match Arc::try_unwrap(item) {
+            Ok(i) => i.value,
+            Err(arc) => arc.value.clone(),
         })
     }
 
     fn pop(&self, back: bool) -> Option<(V, Self)> {
-        let root = self.tree.as_ref()?;
-        let len = self.len - 1;
-        let (item, tree) = if back {
-            remove_last(root, len)
-        } else if self.mode == Mode::Deque {
-            (root.item.clone(), remove_first(root))
-        } else {
-            let (tail, rest) = remove_last(root, len);
-            (root.item.clone(), rest.map(|n| sift(&n, tail, self.mode)))
-        };
-        Some((
-            item.value.clone(),
-            Self {
-                tree,
-                len,
-                ..self.clone()
-            },
-        ))
+        let mut next = self.clone();
+        let item = next.pop_mut(back)?;
+        Some((item, next))
     }
 
     pub(crate) fn items(&self) -> Vec<V> {

@@ -85,26 +85,71 @@ fn convolve(image: &RgbImage, kernel: &V) -> Data<RgbImage> {
         }
     }
     let (w, h) = image.dimensions();
-    let mut output = RgbImage::new(w, h);
-    for (x, y, pixel) in output.enumerate_pixels_mut() {
-        let mut channels = [0.; 3];
-        for (i, weight) in k.iter().enumerate() {
-            let sx = x as i32 + 1 - (i % 3) as i32;
-            let sy = y as i32 + 1 - (i / 3) as i32;
-            if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
-                for (sum, value) in channels
-                    .iter_mut()
-                    .zip(image.get_pixel(sx as u32, sy as u32).0)
-                {
-                    *sum += value as f64 * weight;
+    let (wu, hu) = (w as usize, h as usize);
+    let src = image.as_raw();
+    let row_bytes = wu * 3;
+    let mut out_raw = vec![0u8; hu * row_bytes];
+    for y in 0..hu {
+        let dst_row = &mut out_raw[y * row_bytes..(y + 1) * row_bytes];
+        let interior_y = y > 0 && y + 1 < hu;
+        if interior_y && wu >= 3 {
+            let r_prev = &src[(y - 1) * row_bytes..y * row_bytes];
+            let r_curr = &src[y * row_bytes..(y + 1) * row_bytes];
+            let r_next = &src[(y + 1) * row_bytes..(y + 2) * row_bytes];
+            for x in 1..wu - 1 {
+                let p0 = (x - 1) * 3;
+                let p1 = x * 3;
+                let p2 = (x + 1) * 3;
+                let mut channels = [0.0f64; 3];
+                for c in 0..3 {
+                    // Preserve exact kernel tap order (i = 0..9: sy = y+1-(i/3), sx = x+1-(i%3))
+                    channels[c] = r_next[p2 + c] as f64 * k[0]
+                        + r_next[p1 + c] as f64 * k[1]
+                        + r_next[p0 + c] as f64 * k[2]
+                        + r_curr[p2 + c] as f64 * k[3]
+                        + r_curr[p1 + c] as f64 * k[4]
+                        + r_curr[p0 + c] as f64 * k[5]
+                        + r_prev[p2 + c] as f64 * k[6]
+                        + r_prev[p1 + c] as f64 * k[7]
+                        + r_prev[p0 + c] as f64 * k[8];
+                    if !channels[c].is_finite() {
+                        return Err("convolution overflow".into());
+                    }
+                    dst_row[p1 + c] = channels[c].round().clamp(0., 255.) as u8;
                 }
             }
         }
-        if !channels.iter().all(|c| c.is_finite()) {
-            return Err("convolution overflow".into());
+        let mut border = |x: usize| -> Data<()> {
+            let mut channels = [0.; 3];
+            for (i, &weight) in k.iter().enumerate() {
+                let sx = x as i32 + 1 - (i % 3) as i32;
+                let sy = y as i32 + 1 - (i / 3) as i32;
+                if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
+                    let off = sy as usize * row_bytes + sx as usize * 3;
+                    for c in 0..3 {
+                        channels[c] += src[off + c] as f64 * weight;
+                    }
+                }
+            }
+            if !channels.iter().all(|c| c.is_finite()) {
+                return Err("convolution overflow".into());
+            }
+            let off = x * 3;
+            for c in 0..3 {
+                dst_row[off + c] = channels[c].round().clamp(0., 255.) as u8;
+            }
+            Ok(())
+        };
+        if interior_y && wu >= 3 {
+            border(0)?;
+            border(wu - 1)?;
+        } else {
+            for x in 0..wu {
+                border(x)?;
+            }
         }
-        pixel.0 = channels.map(|v| v.round().clamp(0., 255.) as u8);
     }
+    let output = RgbImage::from_raw(w, h, out_raw).unwrap();
     Ok(output)
 }
 

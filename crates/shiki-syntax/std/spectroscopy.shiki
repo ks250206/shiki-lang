@@ -110,27 +110,31 @@ pub fn shirley_background(x: Array[F64], y: Array[F64], max_iter: Int, tol: F64)
   }
   let left = y[0]
   let right = y[n - 1]
+  let span = left - right
+  let mut half_dx: Array[F64] = [0.0]
+  for i in 1..<n {
+    half_dx = half_dx.push(0.5 * (x[i] - x[i - 1]).abs())
+  }
   let mut bg: Array[F64] = []
-  for _ in 0..<n { bg = bg.push(right) }
+  let mut cum: Array[F64] = []
+  for _ in 0..<n {
+    bg = bg.push(right)
+    cum = cum.push(0.0)
+  }
   for _ in 0..<max_iter {
-    // Cumulative trapezoidal integrals of (y - bg) using |dx| so either ascending or descending BE axes work.
-    let mut cum: Array[F64] = [0.0]
+    cum[0] = 0.0
     for i in 1..<n {
-      let dx = (x[i] - x[i - 1]).abs()
-      let area = 0.5 * ((y[i - 1] - bg[i - 1]) + (y[i] - bg[i])) * dx
-      cum = cum.push(cum[i - 1] + area)
+      cum[i] = cum[i - 1] + ((y[i - 1] - bg[i - 1]) + (y[i] - bg[i])) * half_dx[i]
     }
     let total = cum[n - 1]
     if total.abs() <= 1e-15 { return Ok(bg) }
-    let mut next_bg: Array[F64] = []
     let mut max_diff = 0.0
     for i in 0..<n {
-      let p = right + (left - right) * ((total - cum[i]) / total)
+      let p = right + span * ((total - cum[i]) / total)
       let diff = (p - bg[i]).abs()
       if diff > max_diff { max_diff = diff }
-      next_bg = next_bg.push(p)
+      bg[i] = p
     }
-    bg = next_bg
     if max_diff <= tol { return Ok(bg) }
   }
   Ok(bg)
@@ -177,18 +181,38 @@ pub fn generate_hkl(lat: Lattice, wavelength_angstrom: F64, max_two_theta_deg: F
   if wavelength_angstrom <= 0.0 || max_two_theta_deg <= 0.0 || max_two_theta_deg >= 180.0 || max_index < 1 || max_index > 12 {
     return Err("invalid hkl generation parameters")
   }
+  let ca = math.deg_to_rad(lat.alpha_deg).cos()
+  let cb = math.deg_to_rad(lat.beta_deg).cos()
+  let cg = math.deg_to_rad(lat.gamma_deg).cos()
+  let sa = math.deg_to_rad(lat.alpha_deg).sin()
+  let sb = math.deg_to_rad(lat.beta_deg).sin()
+  let sg = math.deg_to_rad(lat.gamma_deg).sin()
+  let vol_factor = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
+  if vol_factor <= 0.0 { return Err("degenerate crystal lattice angles") }
+  let s11 = sa * sa
+  let s22 = sb * sb
+  let s33 = sg * sg
+  let s12 = ca * cb - cg
+  let s23 = cb * cg - ca
+  let s13 = cg * ca - cb
   let mut out: Array[Reflection] = []
   for h in 0..=max_index {
+    let fh = h.to_f64() / lat.a
     for k in (-max_index)..=max_index {
+      let fk = k.to_f64() / lat.b
       for l in (-max_index)..=max_index {
         let canonical = h > 0 || (h == 0 && k > 0) || (h == 0 && k == 0 && l > 0)
         if canonical {
-          let d = d_spacing(lat, h, k, l)?
-          match bragg_two_theta(d, wavelength_angstrom)? {
-            Some(tt) if tt <= max_two_theta_deg => {
+          let fl = l.to_f64() / lat.c
+          let inv_d2 = (s11 * fh * fh + s22 * fk * fk + s33 * fl * fl + 2.0 * s12 * fh * fk + 2.0 * s23 * fk * fl + 2.0 * s13 * fl * fh) / vol_factor
+          if inv_d2 <= 0.0 { return Err("non-positive reciprocal spacing") }
+          let d = 1.0 / inv_d2.sqrt()
+          let s = wavelength_angstrom / (2.0 * d)
+          if s <= 1.0 {
+            let tt = 2.0 * math.rad_to_deg(s.asin())
+            if tt <= max_two_theta_deg {
               out = out.push(Reflection { h: h, k: k, l: l, d_angstrom: d, two_theta_deg: tt })
             }
-            _ => (),
           }
         }
       }

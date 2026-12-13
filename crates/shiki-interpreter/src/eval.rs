@@ -14,13 +14,175 @@ use std::{
 #[cfg(target_family = "wasm")]
 mod browser;
 mod generator;
-#[cfg(not(target_family = "wasm"))]
 mod numeric;
 
 type Scope = HashMap<String, Value>;
-type Env = Vec<Scope>;
+type Env = Vec<ScopeFrame>;
 type Eval = Result<Value, Exit>;
 const UNIT: Value = Value::Lit(Literal::Unit);
+
+const SMALL_SCOPE_LIMIT: usize = 8;
+
+pub(super) enum ScopeFrame {
+    Small(Vec<(String, Value)>),
+    Large(Scope),
+    Shared(Arc<Scope>),
+}
+
+impl ScopeFrame {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    #[inline]
+    pub(super) fn with_capacity(n: usize) -> Self {
+        if n <= SMALL_SCOPE_LIMIT {
+            Self::Small(Vec::with_capacity(n))
+        } else {
+            Self::Large(HashMap::with_capacity(n))
+        }
+    }
+
+    #[inline]
+    pub(super) fn shared(map: Arc<Scope>) -> Self {
+        Self::Shared(map)
+    }
+
+    #[inline]
+    pub(super) fn from_map(map: Scope) -> Self {
+        Self::Large(map)
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Small(v) => v.is_empty(),
+            Self::Large(m) => m.is_empty(),
+            Self::Shared(m) => m.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Self::Small(v) => v.iter().find_map(|(k, val)| (k == key).then_some(val)),
+            Self::Large(m) => m.get(key),
+            Self::Shared(m) => m.get(key),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        match self {
+            Self::Small(v) => v.iter_mut().find_map(|(k, val)| (k == key).then_some(val)),
+            Self::Large(m) => m.get_mut(key),
+            Self::Shared(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: String, value: Value) {
+        match self {
+            Self::Small(v) => {
+                for (k, slot) in v.iter_mut() {
+                    if k == &key {
+                        *slot = value;
+                        return;
+                    }
+                }
+                if v.len() < SMALL_SCOPE_LIMIT {
+                    v.push((key, value));
+                } else {
+                    let mut map = HashMap::with_capacity(v.len() + 2);
+                    for (k, val) in v.drain(..) {
+                        map.insert(k, val);
+                    }
+                    map.insert(key, value);
+                    *self = Self::Large(map);
+                }
+            }
+            Self::Large(m) => {
+                m.insert(key, value);
+            }
+            Self::Shared(_) => unreachable!("immutable shared capture frame"),
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Small(v) => v.clear(),
+            Self::Large(m) => m.clear(),
+            Self::Shared(_) => *self = Self::Small(Vec::new()),
+        }
+    }
+
+    pub(super) fn extend_from(&mut self, other: Self) {
+        match other {
+            Self::Small(v) => {
+                for (k, val) in v {
+                    self.insert(k, val);
+                }
+            }
+            Self::Large(m) => {
+                for (k, val) in m {
+                    self.insert(k, val);
+                }
+            }
+            Self::Shared(m) => {
+                for (k, val) in m.iter() {
+                    self.insert(k.clone(), val.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn to_map(&self) -> Scope {
+        match self {
+            Self::Small(v) => v.iter().cloned().collect(),
+            Self::Large(m) => m.clone(),
+            Self::Shared(m) => (**m).clone(),
+        }
+    }
+
+    pub(super) fn into_map(self) -> Scope {
+        match self {
+            Self::Small(v) => v.into_iter().collect(),
+            Self::Large(m) => m,
+            Self::Shared(m) => (*m).clone(),
+        }
+    }
+
+    pub(super) fn values_depth(&self, span: Span) -> Fallible<usize> {
+        match self {
+            Self::Small(v) => Value::depth(v.iter().map(|(_, val)| val), span),
+            Self::Large(m) => Value::depth(m.values(), span),
+            Self::Shared(m) => Value::depth(m.values(), span),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn for_each(&self, mut f: impl FnMut(&str, &Value)) {
+        match self {
+            Self::Small(v) => {
+                for (k, val) in v {
+                    f(k, val);
+                }
+            }
+            Self::Large(m) => {
+                for (k, val) in m {
+                    f(k, val);
+                }
+            }
+            Self::Shared(m) => {
+                for (k, val) in m.iter() {
+                    f(k, val);
+                }
+            }
+        }
+    }
+}
 
 enum Exit {
     Break(Value),
@@ -200,6 +362,7 @@ impl Checked<'_> {
             #[cfg(not(target_family = "wasm"))]
             policy,
             depth: 0,
+            expr_depth: 0,
             console: vec![],
             handlers: vec![],
             measures: vec![],
@@ -221,6 +384,7 @@ impl Checked<'_> {
                 #[cfg(not(target_family = "wasm"))]
                 policy: &crate::Policy::default(),
                 depth: 0,
+                expr_depth: 0,
                 console: vec![],
                 handlers: vec![],
                 measures: vec![],
@@ -257,6 +421,7 @@ struct Vm<'a> {
     captures: &'a HashMap<Span, HashSet<String>>,
     out: &'a mut dyn Write,
     depth: usize,
+    expr_depth: usize,
     measures: Vec<(Span, i64)>,
     console: Vec<Console>,
     handlers: Vec<(String, Value)>,
@@ -301,9 +466,9 @@ impl Vm<'_> {
             .map(|stats| (std::time::Instant::now(), (stats.totals)()));
         let mut env = self.parameters(f, args)?;
         let value = if f.generator {
-            let depth = Value::depth(env[0].values(), f.name.span)?;
+            let depth = env[0].values_depth(f.name.span)?;
             let source =
-                crate::value::Source::Generator(f.name.text.clone(), Arc::new(env[0].clone()));
+                crate::value::Source::Generator(f.name.text.clone(), Arc::new(env[0].to_map()));
             Value::Iterator(source.pipeline(), depth)
         } else {
             match self.expr(&f.body, &mut env) {
@@ -338,13 +503,12 @@ impl Vm<'_> {
 
     fn parameters(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Env> {
         self.depth += 1;
-        let params = f
-            .params
-            .iter()
-            .map(|(n, _)| n.text.clone())
-            .zip(args)
-            .collect();
-        let mut env = vec![params];
+        let mut params = ScopeFrame::with_capacity(f.params.len());
+        for ((n, _), v) in f.params.iter().zip(args) {
+            params.insert(n.text.clone(), v);
+        }
+        let mut env = Vec::with_capacity(4);
+        env.push(params);
         self.contract(&f.requires, &mut env, "precondition")?;
         if let Some(m) = &f.decreases {
             let previous = self
@@ -455,13 +619,15 @@ impl<'a> Operations for Vm<'a> {
                     );
                 }
                 self.depth += 1;
-                let params = c
-                    .params
-                    .iter()
-                    .map(|(n, _)| n.text.clone())
-                    .zip(args)
-                    .collect();
-                let mut env = vec![(**captures).clone(), params];
+                let mut params = ScopeFrame::with_capacity(c.params.len());
+                for ((n, _), v) in c.params.iter().zip(args) {
+                    params.insert(n.text.clone(), v);
+                }
+                let mut env = Vec::with_capacity(if captures.is_empty() { 2 } else { 3 });
+                if !captures.is_empty() {
+                    env.push(ScopeFrame::shared(Arc::clone(captures)));
+                }
+                env.push(params);
                 let result = self.expr(&c.body, &mut env);
                 self.depth -= 1;
                 match result {
@@ -526,7 +692,7 @@ impl Vm<'_> {
     }
 
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>, env: &mut Env) -> Eval {
-        env.push(Scope::new());
+        env.push(ScopeFrame::new());
         let result = self.region(stmts, tail, env, false);
         env.pop();
         result
@@ -547,7 +713,7 @@ impl Vm<'_> {
                     stack.push(body);
                     // A later declaration may shadow a name used by cleanup.
                     // Assignments to the original binding remain visible.
-                    env.push(Scope::new());
+                    env.push(ScopeFrame::new());
                 } else {
                     self.statement(stmt, env)?;
                 }
@@ -565,7 +731,7 @@ impl Vm<'_> {
         }
         // A REPL submission commits all bindings, including those after defer.
         for scope in saved.into_iter().rev() {
-            env.last_mut().unwrap().extend(scope);
+            env.last_mut().unwrap().extend_from(scope);
         }
         result
     }
@@ -596,7 +762,7 @@ impl Vm<'_> {
                 }
             }
             Statement::Assign(name, None, op, value)
-                if op == "=" && self.grow_in_place(name, value, env)? => {}
+                if op == "=" && self.mutate_in_place(name, value, env)? => {}
             Statement::Assign(name, index, op, value) => {
                 let index = if let Some(i) = index {
                     Some((self.expr(i, env)?.integer(), i.span))
@@ -605,7 +771,11 @@ impl Vm<'_> {
                 };
                 // A plain `=` never reads the old value; cloning it would keep a
                 // second reference alive and force copy-on-write in the RHS.
-                let old = if op == "=" && index.is_none() {
+                let old = if op == "=" {
+                    if let Some((i, span)) = index {
+                        // Validate bounds before evaluating RHS without cloning the old element.
+                        lookup(env, name).array_bounds(i, span)?;
+                    }
                     None
                 } else {
                     let slot = lookup(env, name);
@@ -644,15 +814,17 @@ impl Vm<'_> {
         self.check_cancelled(expr.span)?;
         if let Some(debugger) = &self.control.debugger {
             let mut locals = BTreeMap::new();
-            for (name, value) in env.iter().flatten() {
-                let summary = match value {
-                    Value::Lit(Literal::String(s)) => {
-                        format!("{:?}", s.chars().take(120).collect::<String>())
-                    }
-                    Value::Lit(_) => value.to_string(),
-                    _ => "<compound>".to_string(),
-                };
-                locals.insert(name.clone(), summary);
+            for frame in env {
+                frame.for_each(|name, value| {
+                    let summary = match value {
+                        Value::Lit(Literal::String(s)) => {
+                            format!("{:?}", s.chars().take(120).collect::<String>())
+                        }
+                        Value::Lit(_) => value.to_string(),
+                        _ => "<compound>".to_string(),
+                    };
+                    locals.insert(name.to_owned(), summary);
+                });
             }
             if !debugger(expr.span, self.depth, locals) {
                 return Err(
@@ -663,18 +835,54 @@ impl Vm<'_> {
         Ok(())
     }
 
-    /// `xs = xs.push(v)` and friends grow the variable's own storage instead
-    /// of copying the whole array per call (see [`self_growth`]).
-    fn grow_in_place(&mut self, name: &Name, value: &Expr, env: &mut Env) -> Result<bool, Exit> {
-        let Some((op, arg)) = self_growth(name, value) else {
+    /// Mutate `name` in place for `name = name.push/insert/remove(...)` and
+    /// `name = name + rhs` when uniquely owned (see [`self_mutate`]).
+    fn mutate_in_place(&mut self, name: &Name, value: &Expr, env: &mut Env) -> Result<bool, Exit> {
+        let Some(kind) = self_mutate(name, value) else {
             return Ok(false);
         };
-        if !matches!(lookup(env, name), Value::Array(..)) {
-            return Ok(false);
+        match kind {
+            SelfMut::StringAdd(rhs) => {
+                if !matches!(lookup(env, name), Value::Lit(Literal::String(_))) {
+                    return Ok(false);
+                }
+                let rhs = self.expr(rhs, env)?;
+                lookup(env, name).string_append_in_place(rhs);
+                Ok(true)
+            }
+            SelfMut::Method(op, args) => match (lookup(env, name), op, args.len()) {
+                (Value::Array(..), "push" | "concat" | "extend", 1) => {
+                    let arg = self.expr(&args[0], env)?;
+                    lookup(env, name).grow_in_place(op, arg, value.span)?;
+                    Ok(true)
+                }
+                (Value::Map(..), "insert", 2) => {
+                    let k = self.expr(&args[0], env)?;
+                    let v = self.expr(&args[1], env)?;
+                    lookup(env, name).map_insert_in_place(k, v, value.span)?;
+                    Ok(true)
+                }
+                (Value::Map(..), "remove", 1) => {
+                    let k = self.expr(&args[0], env)?;
+                    lookup(env, name).map_remove_in_place(k, value.span)?;
+                    Ok(true)
+                }
+                (Value::Set(_), "insert" | "remove", 1) => {
+                    let k = self.expr(&args[0], env)?;
+                    lookup(env, name).set_mutate_in_place(op, k);
+                    Ok(true)
+                }
+                (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
+                    let item = self.expr(&args[0], env)?;
+                    let mut q = std::mem::replace(lookup(env, name), UNIT);
+                    let res = q.queue_push_in_place(self, op, item, value.span);
+                    *lookup(env, name) = q;
+                    res?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
         }
-        let arg = self.expr(arg, env)?;
-        lookup(env, name).grow_in_place(op, arg, value.span)?;
-        Ok(true)
     }
 
     fn expr(&mut self, expr: &Expr, env: &mut Env) -> Eval {
@@ -682,7 +890,16 @@ impl Vm<'_> {
         self.visit(expr, env)?;
         #[cfg(target_family = "wasm")]
         crate::portable::check(expr.span)?;
-        stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
+        self.expr_depth += 1;
+        // Check on first entry (`expr_depth == 1`) and every 8 levels so
+        // small-stack worker threads grow immediately without overflowing.
+        let res = if (self.expr_depth & 7) == 1 {
+            stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
+        } else {
+            self.eval(expr, env)
+        };
+        self.expr_depth -= 1;
+        res
     }
 
     fn call(&mut self, n: &Name, local: Option<Value>, args: Vec<Value>, span: Span) -> Eval {
@@ -750,10 +967,13 @@ impl Vm<'_> {
         use ExprKind::*;
         let span = expr.span;
         #[cfg(not(target_family = "wasm"))]
-        if matches!(expr.kind, For(..) | While(..))
-            && self.control.debugger.is_none()
+        let fast_numeric = self.control.debugger.is_none()
             && self.control.deadlines.is_empty()
-            && self.control.groups.is_empty()
+            && self.control.groups.is_empty();
+        #[cfg(target_family = "wasm")]
+        let fast_numeric = true;
+        if matches!(expr.kind, For(..) | While(..))
+            && fast_numeric
             && let Some(result) = numeric::run(expr, env)
         {
             result?;
@@ -795,16 +1015,54 @@ impl Vm<'_> {
                 Value::array(values, span)?
             }
             Index(base, i) => {
-                let array = self.expr(base, env)?;
-                array.at(self.expr(i, env)?.integer(), i.span)?
+                #[cfg(not(target_family = "wasm"))]
+                let no_dbg = self.control.debugger.is_none();
+                #[cfg(target_family = "wasm")]
+                let no_dbg = true;
+                if no_dbg
+                    && let Var(n) = &base.kind
+                    && cannot_assign(i)
+                    && env.iter().rev().any(|s| s.get(&n.text).is_some())
+                {
+                    let idx = self.expr(i, env)?.integer();
+                    let array = env.iter().rev().find_map(|s| s.get(&n.text)).unwrap();
+                    array.at(idx, i.span)?
+                } else {
+                    let array = self.expr(base, env)?;
+                    array.at(self.expr(i, env)?.integer(), i.span)?
+                }
             }
             Method(base, name, args) => {
-                let receiver = self.expr(base, env)?;
-                let args = args
-                    .iter()
-                    .map(|arg| self.expr(arg, env))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.method(receiver, name, args, span)?
+                #[cfg(not(target_family = "wasm"))]
+                let no_dbg = self.control.debugger.is_none();
+                #[cfg(target_family = "wasm")]
+                let no_dbg = true;
+                if no_dbg
+                    && let Var(v) = &base.kind
+                    && args.iter().all(cannot_assign)
+                    && matches!(
+                        env.iter().rev().find_map(|s| s.get(&v.text)),
+                        Some(Value::Lit(Literal::String(_)))
+                    )
+                {
+                    let eval_args = args
+                        .iter()
+                        .map(|arg| self.expr(arg, env))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let Some(Value::Lit(Literal::String(s))) =
+                        env.iter().rev().find_map(|s| s.get(&v.text))
+                    else {
+                        unreachable!()
+                    };
+                    crate::operations::string_method(s, &name.text, &eval_args, span)?
+                } else {
+                    let receiver = self.expr(base, env)?;
+                    let args = args
+                        .iter()
+                        .map(|arg| self.expr(arg, env))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.method(receiver, name, args, span)?
+                }
             }
             Closure(c) => {
                 let mut captured = Scope::new();
@@ -846,7 +1104,20 @@ impl Vm<'_> {
                 }
                 Value::record(&name.text, values, span)?
             }
-            Field(base, n) => self.expr(base, env)?.field(&n.text),
+            Field(base, n) => {
+                #[cfg(not(target_family = "wasm"))]
+                let no_dbg = self.control.debugger.is_none();
+                #[cfg(target_family = "wasm")]
+                let no_dbg = true;
+                if no_dbg
+                    && let Var(v) = &base.kind
+                    && let Some(val) = env.iter().rev().find_map(|s| s.get(&v.text))
+                {
+                    val.field(&n.text)
+                } else {
+                    self.expr(base, env)?.field(&n.text)
+                }
+            }
             #[cfg(not(target_family = "wasm"))]
             Unary(op, v) if op == "await" => self.await_task(v, env)?,
             Unary(op, v) => self.expr(v, env)?.unary(op, span)?,
@@ -882,17 +1153,34 @@ impl Vm<'_> {
                 let outer = env.len();
                 let mut prev = None;
                 let (pipeline, _) = self.expr(items, env)?.pipeline();
+                let simple_bind = match &pattern.kind {
+                    PatKind::Bind(n) => Some(n.text.as_str()),
+                    _ => None,
+                };
+                let mut reusable = ScopeFrame::new();
+                if let Some(name) = simple_bind {
+                    reusable.insert(name.to_owned(), UNIT);
+                }
                 self.traverse(&pipeline, span, |vm, item| {
-                    let mut bindings = Scope::new();
-                    let matched = matches_pattern(pattern, &item, &mut bindings);
-                    debug_assert!(matched, "checked irrefutable pattern");
-                    env.push(bindings);
+                    if let Some(name) = simple_bind {
+                        if let Some(slot) = reusable.get_mut(name) {
+                            *slot = item;
+                        } else {
+                            reusable.insert(name.to_owned(), item);
+                        }
+                    } else {
+                        reusable.clear();
+                        let matched = matches_pattern(pattern, &item, &mut reusable);
+                        debug_assert!(matched, "checked irrefutable pattern");
+                    }
+                    env.push(std::mem::replace(&mut reusable, ScopeFrame::new()));
                     vm.contract(&spec.invariants, env, "invariant")?;
                     if let Some(m) = &spec.decreases {
                         prev = Some(vm.measure(m, env, prev)?);
                     }
                     let result = vm.expr(body, env);
-                    env.truncate(outer);
+                    env.truncate(outer + 1);
+                    reusable = env.pop().unwrap();
                     match result {
                         Ok(_) | Err(Exit::Continue) => Ok(false),
                         Err(Exit::Break(_)) => Ok(true),
@@ -926,20 +1214,28 @@ impl Vm<'_> {
             }
             Match(value, arms) => {
                 let v = self.expr(value, env)?;
+                let mut bindings = ScopeFrame::new();
                 for arm in arms {
-                    let mut bindings = Scope::new();
+                    bindings.clear();
                     if !matches_pattern(&arm.pattern, &v, &mut bindings) {
                         continue;
                     }
-                    env.push(bindings);
+                    let pushed = !bindings.is_empty();
+                    if pushed {
+                        env.push(std::mem::replace(&mut bindings, ScopeFrame::new()));
+                    }
                     if let Some(guard) = &arm.guard
                         && !self.expr(guard, env)?.truth()
                     {
-                        env.pop();
+                        if pushed {
+                            bindings = env.pop().unwrap();
+                        }
                         continue;
                     }
                     let result = self.expr(&arm.body, env);
-                    env.pop();
+                    if pushed {
+                        env.pop();
+                    }
                     return result;
                 }
                 unreachable!("checked exhaustive match")
@@ -973,7 +1269,7 @@ fn lookup<'a>(env: &'a mut Env, name: &Name) -> &'a mut Value {
         .expect("resolved assignment")
 }
 
-fn matches_pattern(p: &Pattern, v: &Value, scope: &mut Scope) -> bool {
+fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
     match (&p.kind, v) {
         (PatKind::Wild, _) => true,
         (PatKind::Bind(n), _) => {
@@ -1065,7 +1361,7 @@ impl Session {
         let ExprKind::Block(stmts, _) = &program.functions[0].body.kind else {
             unreachable!()
         };
-        let mut env = vec![self.scope.clone()];
+        let mut env = vec![ScopeFrame::from_map(self.scope.clone())];
         let mut vm = Vm {
             globals: &checked.globals,
             #[cfg(not(target_family = "wasm"))]
@@ -1076,6 +1372,7 @@ impl Session {
             captures: &checked.captures,
             out,
             depth: 0,
+            expr_depth: 0,
             console: vec![],
             handlers: vec![],
             measures: vec![],
@@ -1101,29 +1398,47 @@ impl Session {
         };
         // Commit bindings only after all the new statements succeed. Never
         // execute earlier statements again, even when a new definition arrives.
-        self.scope = env.remove(0);
+        self.scope = env.remove(0).into_map();
         self.inputs.push(input.to_owned());
         Ok((result != UNIT).then(|| result.to_string()))
     }
 }
 
-/// Recognize `name = name.push(arg)` (or concat/extend). The argument is then
-/// evaluated before the receiver, which is unobservable because only
-/// expressions that cannot assign to a local are accepted.
-pub(crate) fn self_growth<'a>(name: &Name, value: &'a Expr) -> Option<(&'static str, &'a Expr)> {
-    let ExprKind::Method(base, method, args) = &value.kind else {
-        return None;
-    };
-    let op = match method.text.as_str() {
-        "push" => "push",
-        "concat" => "concat",
-        "extend" => "extend",
-        _ => return None,
-    };
-    (args.len() == 1
-        && matches!(&base.kind, ExprKind::Var(v) if v.text == name.text)
-        && cannot_assign(&args[0]))
-    .then_some((op, &args[0]))
+pub(crate) enum SelfMut<'a> {
+    Method(&'static str, &'a [Expr]),
+    StringAdd(&'a Expr),
+}
+
+/// Recognize `name = name.push/insert/remove(...)` or `name = name + rhs`.
+/// Arguments are then evaluated before the receiver, which is unobservable
+/// because only expressions that cannot assign to a local are accepted.
+pub(crate) fn self_mutate<'a>(name: &Name, value: &'a Expr) -> Option<SelfMut<'a>> {
+    match &value.kind {
+        ExprKind::Method(base, method, args)
+            if matches!(&base.kind, ExprKind::Var(v) if v.text == name.text)
+                && args.iter().all(cannot_assign) =>
+        {
+            let op = match (method.text.as_str(), args.len()) {
+                ("push", 1) => "push",
+                ("concat", 1) => "concat",
+                ("extend", 1) => "extend",
+                ("push_front", 1) => "push_front",
+                ("push_back", 1) => "push_back",
+                ("insert", 1 | 2) => "insert",
+                ("remove", 1) => "remove",
+                _ => return None,
+            };
+            Some(SelfMut::Method(op, args))
+        }
+        ExprKind::Binary(op, lhs, rhs)
+            if op == "+"
+                && matches!(&lhs.kind, ExprKind::Var(v) if v.text == name.text)
+                && cannot_assign(rhs) =>
+        {
+            Some(SelfMut::StringAdd(rhs))
+        }
+        _ => None,
+    }
 }
 
 /// Expressions that cannot change a local variable while they are evaluated:

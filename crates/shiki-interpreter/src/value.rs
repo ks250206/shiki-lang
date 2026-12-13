@@ -49,6 +49,16 @@ impl Key {
             _ => unreachable!("checked key"),
         }
     }
+    pub fn into_key(value: Value) -> Self {
+        match value {
+            Value::Lit(Literal::Int(n)) => Self::Int(n),
+            Value::Lit(Literal::Fixed(n)) => Self::Fixed(n),
+            Value::Lit(Literal::Bool(b)) => Self::Bool(b),
+            Value::Lit(Literal::Char(c)) => Self::Char(c),
+            Value::Lit(Literal::String(s)) => Self::String(s),
+            _ => unreachable!("checked key"),
+        }
+    }
     pub(crate) fn value(&self) -> Value {
         Value::Lit(match self {
             Self::Int(n) => Literal::Int(*n),
@@ -73,7 +83,18 @@ pub enum Source {
     Heap(Arc<crate::queue::Queue>),
     Keys(Arc<BTreeMap<Key, Value>>),
     Values(Arc<BTreeMap<Key, Value>>),
+    Entries(Arc<BTreeMap<Key, Value>>),
+    MapRange(
+        Arc<BTreeMap<Key, Value>>,
+        std::ops::Bound<Key>,
+        std::ops::Bound<Key>,
+    ),
     Set(Arc<BTreeSet<Key>>),
+    SetRange(
+        Arc<BTreeSet<Key>>,
+        std::ops::Bound<Key>,
+        std::ops::Bound<Key>,
+    ),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
 }
@@ -235,23 +256,25 @@ fn overflow(span: Span) -> Diagnostic {
 }
 
 impl Value {
+    #[inline]
+    pub fn shallow_depth(&self) -> usize {
+        match self {
+            Self::Lit(_) | Self::Tracked(..) | Self::NamedFn(_) | Self::Data(_) => 0,
+            Self::Queue(_, d)
+            | Self::Array(_, d)
+            | Self::Closure(_, _, d)
+            | Self::Iterator(_, d) => *d,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Handle(..) => 0,
+            Self::Set(_) => 1,
+            Self::Map(_, d) | Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
+        }
+    }
+
     // Iterative Shiki code can construct arbitrarily deep values. Bound recursive
     // equality, formatting and drop independently of the function call stack.
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
-        let depth = 1 + children
-            .map(|v| match v {
-                Self::Lit(_) | Self::Tracked(..) | Self::NamedFn(_) | Self::Data(_) => 0,
-                Self::Queue(_, d)
-                | Self::Array(_, d)
-                | Self::Closure(_, _, d)
-                | Self::Iterator(_, d) => *d,
-                #[cfg(not(target_family = "wasm"))]
-                Self::Handle(..) => 0,
-                Self::Set(_) => 1,
-                Self::Map(_, d) | Self::Record(_, _, d) | Self::Variant(_, _, d) => *d,
-            })
-            .max()
-            .unwrap_or(0);
+        let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
         if depth > 512 {
             return Err(Diagnostic::new(
                 "SHK-R005",
@@ -262,8 +285,38 @@ impl Value {
         Ok(depth)
     }
 
-    /// The index can become invalid if the RHS replaces the array. When both
-    /// the old array and the inserted item are flat, its depth is still one.
+    pub fn packed_ints(values: Vec<i64>) -> Self {
+        let data = values.into_iter().map(|v| v as u64).collect();
+        Self::Array(
+            crate::array::Buffer::packed(crate::array::Kind::Int, data),
+            1,
+        )
+    }
+
+    pub fn packed_floats(values: Vec<f64>) -> Self {
+        let data = values.into_iter().map(f64::to_bits).collect();
+        Self::Array(
+            crate::array::Buffer::packed(crate::array::Kind::Float, data),
+            1,
+        )
+    }
+
+    pub fn packed_bytes(bytes: &[u8]) -> Self {
+        let data = bytes.iter().map(|&b| u64::from(b)).collect();
+        Self::Array(
+            crate::array::Buffer::packed(crate::array::Kind::Int, data),
+            1,
+        )
+    }
+
+    #[inline]
+    pub fn array_bounds(&self, i: i64, span: Span) -> Fallible<usize> {
+        let Self::Array(xs, _) = self else {
+            unreachable!("checked array")
+        };
+        crate::array::offset(i, xs.len(), span)
+    }
+
     /// `xs = xs.push(v)`, `xs.concat(ys)` or `xs.extend(ys)` on the variable's
     /// own storage: appends in place when the array is not shared, so building
     /// an array item by item is linear rather than quadratic.
@@ -287,18 +340,82 @@ impl Value {
         Ok(())
     }
 
+    pub fn map_insert_in_place(&mut self, key: Value, val: Value, span: Span) -> Fallible<()> {
+        let Self::Map(map, depth) = self else {
+            unreachable!("checked map")
+        };
+        let val_depth = Self::depth(std::iter::once(&val), span)?;
+        let prev = Arc::make_mut(map).insert(Key::into_key(key), val);
+        if *depth == 1 || val_depth >= *depth {
+            *depth = (*depth).max(val_depth);
+        } else if let Some(old) = prev
+            && 1 + old.shallow_depth() == *depth
+        {
+            *depth = Self::depth(map.values(), span)?;
+        }
+        Ok(())
+    }
+
+    pub fn map_remove_in_place(&mut self, key: Value, span: Span) -> Fallible<()> {
+        let Self::Map(map, depth) = self else {
+            unreachable!("checked map")
+        };
+        let k = Key::into_key(key);
+        if let Some(old) = Arc::make_mut(map).remove(&k)
+            && *depth > 1
+            && 1 + old.shallow_depth() == *depth
+        {
+            *depth = Self::depth(map.values(), span)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_mutate_in_place(&mut self, op: &str, key: Value) {
+        let Self::Set(set) = self else {
+            unreachable!("checked set")
+        };
+        let k = Key::into_key(key);
+        if op == "insert" {
+            Arc::make_mut(set).insert(k);
+        } else {
+            Arc::make_mut(set).remove(&k);
+        }
+    }
+
+    pub fn string_append_in_place(&mut self, rhs: Value) {
+        let (Self::Lit(Literal::String(dst)), Self::Lit(Literal::String(src))) = (self, rhs) else {
+            unreachable!("checked string")
+        };
+        dst.push_str(&src);
+    }
+
+    pub fn queue_push_in_place<M: crate::operations::Operations>(
+        &mut self,
+        vm: &mut M,
+        op: &str,
+        item: Value,
+        span: Span,
+    ) -> Result<(), M::Error> {
+        let Self::Queue(queue, depth) = self else {
+            unreachable!("checked queue")
+        };
+        let q = Arc::make_mut(queue);
+        q.push_in_place(vm, item, op == "push_front", span)?;
+        *depth = q.depth();
+        Ok(())
+    }
+
+    /// The index can become invalid if the RHS replaces the array.
     pub fn replace_item(&mut self, i: i64, item: Value, span: Span) -> Fallible<()> {
         let Self::Array(xs, depth) = self else {
             unreachable!("checked array")
         };
-        let flat = *depth == 1
-            && matches!(
-                item,
-                Self::Lit(_) | Self::Tracked(..) | Self::Data(_) | Self::NamedFn(_)
-            );
         let j = crate::array::offset(i, xs.len(), span)?;
-        xs.set(j, item);
-        if !flat {
+        let item_depth = Self::depth(std::iter::once(&item), span)?;
+        let old = xs.replace(j, item);
+        if *depth == 1 || item_depth >= *depth {
+            *depth = (*depth).max(item_depth);
+        } else if 1 + old.shallow_depth() == *depth {
             *depth = Self::depth(xs.iter(), span)?;
         }
         Ok(())

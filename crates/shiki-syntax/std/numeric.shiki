@@ -140,9 +140,14 @@ pub fn spline(x: Array[F64], y: Array[F64], at: F64) -> Result[F64, String] {
   if n < 2 || n > 65536 || y.len() != n || !at.is_finite() {
     return Err("invalid spline input")
   }
-  let mut h = (0..<n).map(fn(i: Int) { 0.0 }).collect()
-  let mut upper = h
-  let mut c = h
+  let mut h: Array[F64] = []
+  let mut upper: Array[F64] = []
+  let mut c: Array[F64] = []
+  for _ in 0..<n {
+    h = h.push(0.0)
+    upper = upper.push(0.0)
+    c = c.push(0.0)
+  }
   let mut j = 0
   for i in 0..<n {
     if !x[i].is_finite() || !y[i].is_finite() {
@@ -413,47 +418,58 @@ pub fn curve_fit(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64]
   curve_fit_with(model, x, y, initial, fit_options(initial.len()))
 }
 
-// Solve the symmetric system a·z = b by Gaussian elimination with partial
-// pivoting. Returns Err for a singular matrix.
-fn solve_dense(a: Array[Array[F64]], b: Array[F64]) -> Result[Array[F64], String] {
-  let n = b.len()
+// Solve a flat row-major n x n linear system a*z = b by Gaussian elimination
+// with partial pivoting. Preserves exact badly-scaled parameter behavior.
+fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
   let mut m = a
   let mut v = b
   for col in 0..<n {
     let mut pivot = col
+    let mut max_abs = m[col * n + col].abs()
     for r in (col + 1)..<n {
-      if m[r][col].abs() > m[pivot][col].abs() { pivot = r }
+      let cand = m[r * n + col].abs()
+      if cand > max_abs {
+        max_abs = cand
+        pivot = r
+      }
     }
-    if m[pivot][col] == 0.0 || !m[pivot][col].is_finite() {
+    let piv_val = m[pivot * n + col]
+    if piv_val == 0.0 || !piv_val.is_finite() {
       return Err("singular normal matrix")
     }
     if pivot != col {
-      let row = m[col]
-      m[col] = m[pivot]
-      m[pivot] = row
+      let r1 = col * n
+      let r2 = pivot * n
+      for c in col..<n {
+        let tmp = m[r1 + c]
+        m[r1 + c] = m[r2 + c]
+        m[r2 + c] = tmp
+      }
       let t = v[col]
       v[col] = v[pivot]
       v[pivot] = t
     }
+    let pbase = col * n
+    let diag = m[pbase + col]
     for r in (col + 1)..<n {
-      let f = m[r][col] / m[col][col]
+      let rbase = r * n
+      let f = m[rbase + col] / diag
       if f != 0.0 {
-        let mut row = m[r]
-        for c in col..<n { row[c] -= f * m[col][c] }
-        m[r] = row
+        for c in col..<n { m[rbase + c] -= f * m[pbase + c] }
         v[r] -= f * v[col]
       }
     }
   }
   let mut z = v
-  for k in 0..<n {
-    let r = n - 1 - k
+  for step in 0..<n {
+    let r = n - 1 - step
+    let rbase = r * n
     let mut s = v[r]
-    for c in (r + 1)..<n { s -= m[r][c] * z[c] }
-    z[r] = s / m[r][r]
+    for c in (r + 1)..<n { s -= m[rbase + c] * z[c] }
+    z[r] = s / m[rbase + r]
   }
-  for value in z {
-    if !value.is_finite() {
+  for i in 0..<n {
+    if !z[i].is_finite() {
       return Err("singular normal matrix")
     }
   }
@@ -461,48 +477,58 @@ fn solve_dense(a: Array[Array[F64]], b: Array[F64]) -> Result[Array[F64], String
 }
 
 fn clip(p: Array[F64], options: FitOptions) -> Array[F64] {
-  (0..<p.len()).map(fn(i: Int) { p[i].clamp(options.lower[i], options.upper[i]) }).collect()
+  let lo = options.lower
+  let hi = options.upper
+  let mut out: Array[F64] = []
+  for i in 0..<p.len() { out = out.push(p[i].clamp(lo[i], hi[i])) }
+  out
 }
 
-fn weighted_ssr(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], w: Array[F64], p: Array[F64]) -> F64 {
+fn weighted_residuals(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], w: Array[F64], p: Array[F64]) -> (F64, Array[F64], Array[F64]) {
   let mut s = 0.0
+  let mut wr: Array[F64] = []
+  let mut rr: Array[F64] = []
   for i in 0..<x.len() {
-    let r = (y[i] - model(x[i], p)) / w[i]
+    let raw = y[i] - model(x[i], p)
+    let r = raw / w[i]
     s += r * r
+    rr = rr.push(raw)
+    wr = wr.push(r)
   }
-  s
+  (s, wr, rr)
 }
 
-// Rows of the weighted Jacobian restricted to the free parameters.
-fn jacobian(model: fn(F64, Array[F64]) -> F64, x: Array[F64], w: Array[F64], p: Array[F64], free: Array[Int]) -> Result[Array[Array[F64]], String] {
-  let mut rows: Array[Array[F64]] = []
+// Rows of the weighted Jacobian restricted to the free parameters, stored flat (n x k).
+fn jacobian(model: fn(F64, Array[F64]) -> F64, x: Array[F64], w: Array[F64], p: Array[F64], free: Array[Int]) -> Result[Array[F64], String] {
+  let k = free.len()
+  let mut flat: Array[F64] = []
   for i in 0..<x.len() {
     let xi = x[i]
+    let wi = w[i]
     let g = p.grad(fn(q: Array[F64]) { model(xi, q) })?
-    rows = rows.push(free.iter().map(fn(j: Int) { g[j] / w[i] }).collect())
+    for u in 0..<k { flat = flat.push(g[free[u]] / wi) }
   }
-  Ok(rows)
+  Ok(flat)
 }
 
-fn normal(rows: Array[Array[F64]], x: Array[F64], y: Array[F64], w: Array[F64], model: fn(F64, Array[F64]) -> F64, p: Array[F64]) -> (Array[Array[F64]], Array[F64]) {
-  let k = if rows.is_empty() { 0 } else { rows[0].len() }
-  let mut a = (0..<k).map(fn(i: Int) { (0..<k).map(fn(j: Int) { 0.0 }).collect() }).collect()
-  let mut g = (0..<k).map(fn(i: Int) { 0.0 }).collect()
-  for i in 0..<rows.len() {
-    let r = (y[i] - model(x[i], p)) / w[i]
-    let row = rows[i]
+fn normal(jac: Array[F64], n: Int, k: Int, wr: Array[F64]) -> (Array[F64], Array[F64]) {
+  let mut a: Array[F64] = []
+  for _ in 0..<(k * k) { a = a.push(0.0) }
+  let mut g: Array[F64] = []
+  for _ in 0..<k { g = g.push(0.0) }
+  for i in 0..<n {
+    let r = wr[i]
+    let base = i * k
     for u in 0..<k {
-      g[u] += row[u] * r
-      let mut line = a[u]
-      for v in u..<k { line[v] += row[u] * row[v] }
-      a[u] = line
+      let ju = jac[base + u]
+      g[u] += ju * r
+      let row_u = u * k
+      for v in u..<k { a[row_u + v] += ju * jac[base + v] }
     }
   }
   for u in 0..<k {
     for v in 0..<u {
-      let mut line = a[u]
-      line[v] = a[v][u]
-      a[u] = line
+      a[u * k + v] = a[v * k + u]
     }
   }
   (a, g)
@@ -536,13 +562,19 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
       return Err("invalid initial value or bounds")
     }
   }
-  let w = if options.sigma.is_empty() { (0..<n).map(fn(i: Int) { 1.0 }).collect() } else { options.sigma }
+  let mut w: Array[F64] = options.sigma
+  if w.is_empty() {
+    for _ in 0..<n { w = w.push(1.0) }
+  }
   for s in w {
     if !(s > 0.0) || !s.is_finite() {
       return Err("sigma must be positive and finite")
     }
   }
-  let free = (0..<count).filter(fn(i: Int) { options.vary[i] }).collect()
+  let mut free: Array[Int] = []
+  for i in 0..<count {
+    if options.vary[i] { free = free.push(i) }
+  }
   let k = free.len()
   if k == 0 {
     return Err("no free parameters")
@@ -551,7 +583,10 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
     return Err("expected more samples than free parameters")
   }
   let mut p = clip(initial, options)
-  let mut ssr = weighted_ssr(model, x, y, w, p)
+  let (ssr0, wr0, rr0) = weighted_residuals(model, x, y, w, p)
+  let mut ssr = ssr0
+  let mut wr = wr0
+  let mut rr = rr0
   if !ssr.is_finite() {
     return Err("non-finite residual at the initial parameters")
   }
@@ -560,9 +595,13 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
   let mut lambda = 1.0e-3
   let mut iterations = 0
   let mut done = false
+  let mut last_a: Array[F64] = []
+  let mut has_normal = false
   while !done {
-    let rows = jacobian(model, x, w, p, free)?
-    let (a, g) = normal(rows, x, y, w, model, p)
+    let jac = jacobian(model, x, w, p, free)?
+    let (a, g) = normal(jac, n, k, wr)
+    last_a = a
+    has_normal = true
     let mut accepted = false
     while !accepted && !done {
       iterations += 1
@@ -577,31 +616,26 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
       for u in 0..<k {
         let j = free[u]
         let held = (p[j] <= options.lower[j] && g[u] < 0.0) || (p[j] >= options.upper[j] && g[u] > 0.0)
-        let mut line = damped[u]
         if held {
-          line = (0..<k).map(fn(v: Int) { 0.0 }).collect()
-          line[u] = 1.0
-          rhs[u] = 0.0
           for v in 0..<k {
-            if v != u {
-              let mut other = damped[v]
-              other[u] = 0.0
-              damped[v] = other
-            }
+            damped[u * k + v] = 0.0
+            damped[v * k + u] = 0.0
           }
+          damped[u * k + u] = 1.0
+          rhs[u] = 0.0
         } else {
-          line[u] = a[u][u] + lambda * if a[u][u] > 0.0 { a[u][u] } else { 1.0 }
+          let diag = a[u * k + u]
+          damped[u * k + u] = diag + lambda * if diag > 0.0 { diag } else { 1.0 }
         }
-        damped[u] = line
       }
-      let step = solve_dense(damped, rhs)
+      let step = solve_flat(k, damped, rhs)
       match step {
-        Err(e) => { lambda *= 10.0 },
+        Err(_e) => { lambda *= 10.0 },
         Ok(delta) => {
           let mut trial = p
           for u in 0..<k { trial[free[u]] = p[free[u]] + delta[u] }
           trial = clip(trial, options)
-          let next = weighted_ssr(model, x, y, w, trial)
+          let (next, next_wr, next_rr) = weighted_residuals(model, x, y, w, trial)
           if next.is_finite() && next <= ssr {
             let mut moved = 0.0
             for u in 0..<k {
@@ -611,6 +645,9 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
             let gain = ssr - next
             p = trial
             ssr = next
+            wr = next_wr
+            rr = next_rr
+            has_normal = false
             lambda = (lambda / 10.0).max(1.0e-15)
             accepted = true
             if gain <= options.tolerance * ssr || moved <= options.tolerance {
@@ -627,19 +664,29 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
       }
     }
   }
-  let rows = jacobian(model, x, w, p, free)?
-  let (a, g) = normal(rows, x, y, w, model, p)
+  if !has_normal {
+    let jac = jacobian(model, x, w, p, free)?
+    let (a, _g) = normal(jac, n, k, wr)
+    last_a = a
+  }
   let dof = (n - k).to_f64()
   let scale = ssr / dof
   // Columns of the inverse normal matrix give the covariance of free parameters.
-  let mut covariance = (0..<count).map(fn(i: Int) { (0..<count).map(fn(j: Int) { 0.0 }).collect() }).collect()
+  let mut covariance: Array[Array[F64]] = []
+  for _ in 0..<count {
+    let mut row: Array[F64] = []
+    for _ in 0..<count { row = row.push(0.0) }
+    covariance = covariance.push(row)
+  }
   for u in 0..<k {
-    let unit = (0..<k).map(fn(i: Int) { if i == u { 1.0 } else { 0.0 } }).collect()
-    let column = solve_dense(a, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
+    let mut unit: Array[F64] = []
+    for i in 0..<k { unit = unit.push(if i == u { 1.0 } else { 0.0 }) }
+    let column = solve_flat(k, last_a, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
     for v in 0..<k {
-      let mut line = covariance[free[v]]
+      let rv = free[v]
+      let mut line = covariance[rv]
       line[free[u]] = column[v] * scale
-      covariance[free[v]] = line
+      covariance[rv] = line
     }
   }
   // Rounding in the column solves leaves a tiny asymmetry; average it out.
@@ -654,10 +701,9 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
       covariance[j] = col
     }
   }
-  let cov = covariance
-  let best = p
-  let errors = (0..<count).map(fn(i: Int) { cov[i][i].max(0.0).sqrt() }).collect()
-  let residuals = (0..<n).map(fn(i: Int) { y[i] - model(x[i], best) }).collect()
+  let mut errors: Array[F64] = []
+  for i in 0..<count { errors = errors.push(covariance[i][i].max(0.0).sqrt()) }
+  let residuals = rr
   let mut mean = 0.0
   for i in 0..<n { mean += (y[i] - mean) / (i + 1).to_f64() }
   let mut total = 0.0
@@ -667,9 +713,9 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
     plain += residuals[i] * residuals[i]
   }
   Ok(CurveFit {
-      params: best,
+      params: p,
       errors: errors,
-      covariance: cov,
+      covariance: covariance,
       residuals: residuals,
       chi_square: ssr,
       reduced_chi_square: scale,
@@ -690,14 +736,17 @@ fn augmented(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Arra
   Ok(slope.push(1.0))
 }
 
-fn stiff_jacobian(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Array[Array[F64]], String] {
+fn stiff_jacobian(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Array[F64], String] {
   let n = z.len() - 1
-  let mut rows: Array[Array[F64]] = []
+  let m = n + 1
+  let mut flat: Array[F64] = []
   for i in 0..<n {
-    rows = rows.push(z.grad(fn(q: Array[F64]) { f(q[n], q.slice(0, n).unwrap_or([]))[i] })?)
+    let row = z.grad(fn(q: Array[F64]) { f(q[n], q.slice(0, n).unwrap_or([]))[i] })?
+    for j in 0..<m { flat = flat.push(row[j]) }
   }
   // The time row of an autonomous t' = 1 is zero.
-  Ok(rows.push((0..<(n + 1)).map(fn(j: Int) { 0.0 }).collect()))
+  for _ in 0..<m { flat = flat.push(0.0) }
+  Ok(flat)
 }
 
 pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], atol: F64, rtol: F64) -> Result[Array[F64], String] {
@@ -712,6 +761,7 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
   if a == b {
     return Ok(initial)
   }
+  let m_dim = n + 1
   let gamma = 1.0 + 1.0 / 2.0.sqrt()
   let direction = if b > a { 1.0 } else { -1.0 }
   let mut z = initial.push(a)
@@ -729,6 +779,11 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
   // Enlarge only the initial guess. A rejected minimum step must still fail.
   if h == 0.0 { h = b - a }
   while a + h == a { h *= 2.0 }
+  // Cache (fz, jac) across rejected trial steps at the same state z.
+  let mut fz = first
+  let mut jac: Array[F64] = []
+  let mut need_eval = false
+  let mut need_jac = true
   for step in 0..<200000 {
     let t = z[n]
     let target = if h.abs() >= (b - t).abs() { b } else { t + h }
@@ -737,37 +792,56 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
     }
     // Integrate over exactly the elapsed time represented by the endpoints.
     h = target - t
-    let here = z
-    let width = h
-    let fz = augmented(f, here)?
-    let jac = stiff_jacobian(f, here)?
+    if need_eval {
+      fz = augmented(f, z)?
+      need_eval = false
+    }
+    if need_jac {
+      jac = stiff_jacobian(f, z)?
+      need_jac = false
+    }
     // M = I - γ h J
-    let m = (0..<(n + 1)).map(fn(i: Int) {
-        (0..<(n + 1)).map(fn(j: Int) { (if i == j { 1.0 } else { 0.0 }) - gamma * width * jac[i][j] }).collect()
-      }).collect()
+    let gh = gamma * h
+    let mut mat: Array[F64] = []
+    for i in 0..<m_dim {
+      let base = i * m_dim
+      for j in 0..<m_dim {
+        mat = mat.push((if i == j { 1.0 } else { 0.0 }) - gh * jac[base + j])
+      }
+    }
     let mut accepted = false
     let mut shrink = 0.5
-    match solve_dense(m, fz) {
-      Err(e) => (),
+    match solve_flat(m_dim, mat, fz) {
+      Err(_e) => (),
       Ok(k1) => {
-        let mid = (0..<n).map(fn(i: Int) { here[i] + width * k1[i] }).collect().push(target)
+        let mut mid: Array[F64] = []
+        for i in 0..<n { mid = mid.push(z[i] + h * k1[i]) }
+        mid = mid.push(target)
         let f2 = augmented(f, mid)?
-        let rhs = (0..<(n + 1)).map(fn(i: Int) { f2[i] - 2.0 * k1[i] }).collect()
-        match solve_dense(m, rhs) {
-          Err(e) => (),
+        let mut rhs: Array[F64] = []
+        for i in 0..<m_dim { rhs = rhs.push(f2[i] - 2.0 * k1[i]) }
+        match solve_flat(m_dim, mat, rhs) {
+          Err(_e) => (),
           Ok(k2) => {
-            let next = (0..<n).map(fn(i: Int) { here[i] + width * (1.5 * k1[i] + 0.5 * k2[i]) }).collect().push(target)
+            let mut next: Array[F64] = []
+            let mut finite = true
             let mut error = 0.0
             for i in 0..<n {
-              let scale = number(atol + rtol * z[i].abs().max(next[i].abs()))?
+              let nv = z[i] + h * (1.5 * k1[i] + 0.5 * k2[i])
+              if !nv.is_finite() { finite = false }
+              next = next.push(nv)
+              let scale = number(atol + rtol * z[i].abs().max(nv.abs()))?
               let e = 0.5 * h * (k1[i] + k2[i]) / scale
               error += e * e
             }
+            next = next.push(target)
+            if !target.is_finite() { finite = false }
             error = (error / n.to_f64()).sqrt()
-            let finite = next.iter().all(fn(v: F64) { v.is_finite() })
             if finite && error.is_finite() && error <= 1.0 {
               z = next
               accepted = true
+              need_eval = true
+              need_jac = true
               if target == b {
                 return Ok(z.slice(0, n).unwrap_or([]))
               }

@@ -150,10 +150,20 @@ fn runs(s: &str) -> Vec<(String, i8)> {
     out
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn escape(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Validate the scene again at the export boundary. Return SVG and its
@@ -253,8 +263,13 @@ struct Rect {
     w: f64,
     h: f64,
 }
+fn write_rect(out: &mut String, x: f64, y: f64, w: f64, h: f64) {
+    let _ = write!(out, "M{x:.3} {y:.3}H{:.3}V{:.3}H{x:.3}Z", x + w, y + h);
+}
 fn rect(x: f64, y: f64, w: f64, h: f64) -> String {
-    format!("M{x:.3} {y:.3}H{:.3}V{:.3}H{x:.3}Z", x + w, y + h)
+    let mut s = String::with_capacity(48);
+    write_rect(&mut s, x, y, w, h);
+    s
 }
 fn round(n: f64) -> f64 {
     (n * 1000.).round() / 1000.
@@ -572,11 +587,11 @@ impl Chart<'_> {
                     (xi - self.size * 0.6, self.size * 1.2 / count)
                 };
                 xi = left + (slot + 0.5) * step;
-                marks.push_str(&rect(xi - step * 0.45, yi, step * 0.9, py(0.)? - yi));
+                write_rect(&mut marks, xi - step * 0.45, yi, step * 0.9, py(0.)? - yi);
             } else {
                 let op = if i == 0 { 'M' } else { 'L' };
                 write!(line, "{op}{xi:.3} {yi:.3}").unwrap();
-                marks.push_str(&marker(&t.marker, xi, yi, radius));
+                write_marker(&mut marks, &t.marker, xi, yi, radius);
             }
             if bounded {
                 if t.lower[i] > s.y[i] || t.upper[i] < s.y[i] {
@@ -612,18 +627,37 @@ impl Chart<'_> {
     }
 }
 
-fn marker(kind: &str, x: f64, y: f64, r: f64) -> String {
+fn write_marker(out: &mut String, kind: &str, x: f64, y: f64, r: f64) {
     let (a, b, u, v) = (x - r, x + r, y - r, y + r);
     match kind {
-        "circle" => format!(
-            "M{a:.3} {y:.3}A{r:.3} {r:.3} 0 1 0 {b:.3} {y:.3}A{r:.3} {r:.3} 0 1 0 {a:.3} {y:.3}Z"
-        ),
-        "triangle" => format!("M{x:.3} {u:.3}L{a:.3} {v:.3}H{b:.3}Z"),
-        "square" => rect(a, u, 2. * r, 2. * r),
-        "diamond" => format!("M{a:.3} {y:.3}L{x:.3} {u:.3}L{b:.3} {y:.3}L{x:.3} {v:.3}Z"),
-        "plus" => rect(a, y - r * 0.25, 2. * r, 0.5 * r) + &rect(x - r * 0.25, u, 0.5 * r, 2. * r),
-        _ => String::new(),
+        "circle" => {
+            let _ = write!(
+                out,
+                "M{a:.3} {y:.3}A{r:.3} {r:.3} 0 1 0 {b:.3} {y:.3}A{r:.3} {r:.3} 0 1 0 {a:.3} {y:.3}Z"
+            );
+        }
+        "triangle" => {
+            let _ = write!(out, "M{x:.3} {u:.3}L{a:.3} {v:.3}H{b:.3}Z");
+        }
+        "square" => write_rect(out, a, u, 2. * r, 2. * r),
+        "diamond" => {
+            let _ = write!(
+                out,
+                "M{a:.3} {y:.3}L{x:.3} {u:.3}L{b:.3} {y:.3}L{x:.3} {v:.3}Z"
+            );
+        }
+        "plus" => {
+            write_rect(out, a, y - r * 0.25, 2. * r, 0.5 * r);
+            write_rect(out, x - r * 0.25, u, 0.5 * r, 2. * r);
+        }
+        _ => {}
     }
+}
+
+fn marker(kind: &str, x: f64, y: f64, r: f64) -> String {
+    let mut s = String::new();
+    write_marker(&mut s, kind, x, y, r);
+    s
 }
 
 impl Field {
@@ -653,12 +687,13 @@ impl Field {
         if self.heat {
             let mut fills = vec![String::new(); n];
             for (i, z) in self.z.iter().enumerate() {
-                fills[bin(*z)].push_str(&rect(
+                write_rect(
+                    &mut fills[bin(*z)],
                     x + dx * (i % cols) as f64,
                     y + h - dy * (i / cols + 1) as f64,
                     dx,
                     dy,
-                ));
+                );
             }
             for (path, c) in fills.into_iter().zip(&self.colors) {
                 fig.fill("heat", path, c, 1.);

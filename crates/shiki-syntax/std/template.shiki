@@ -71,22 +71,26 @@ enum Token {
   EndFor,
 }
 
-fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
+fn slice_text(src: String, is_ascii: Bool, cs: Array[Char], start: Int, end: Int) -> String {
   if start >= end { return "" }
-  cs.slice(start, end).unwrap().iter().map(fn(c: Char) { c.to_string() }).collect().join("")
+  if is_ascii { return src.substring(start, end).unwrap_or("") }
+  let mut out = ""
+  for k in start..<end { out = out + cs[k].to_string() }
+  out
 }
 
 fn tokenize(src: String) -> Result[Array[Token], String] {
   if src.byte_len() > 65536 { return Err("template exceeds 64 KiB") }
+  let is_ascii = src.len() == src.byte_len()
   let cs = src.chars().collect()
   let n = cs.len()
   let mut pos = 0
   let mut lit_start = 0
-  let mut out: Deque[Token] = Deque.new()
+  let mut out: Array[Token] = []
   while pos < n {
     if cs[pos] == '{' && pos + 1 < n && (cs[pos + 1] == '{' || cs[pos + 1] == '%') {
       if pos > lit_start {
-        out = out.push_back(Lit(slice_chars(cs, lit_start, pos)))
+        out = out.push(Lit(slice_text(src, is_ascii, cs, lit_start, pos)))
       }
       let is_var = cs[pos + 1] == '{'
       let close0 = if is_var { '}' } else { '%' }
@@ -101,18 +105,18 @@ fn tokenize(src: String) -> Result[Array[Token], String] {
         j += 1
       }
       if found_end < 0 { return Err("unterminated template tag") }
-      let inner = slice_chars(cs, inner_start, found_end).trim()
+      let inner = slice_text(src, is_ascii, cs, inner_start, found_end).trim()
       pos = found_end + 2
       lit_start = pos
       if is_var {
         if inner.is_empty() { return Err("empty template expression") }
-        out = out.push_back(Var(inner))
+        out = out.push(Var(inner))
       } else if inner.starts_with("if ") {
-        out = out.push_back(IfStart(inner.substring(3, inner.len()).unwrap_or("").trim()))
+        out = out.push(IfStart(inner.substring(3, inner.len()).unwrap_or("").trim()))
       } else if inner == "else" {
-        out = out.push_back(ElseTag)
+        out = out.push(ElseTag)
       } else if inner == "endif" {
-        out = out.push_back(EndIf)
+        out = out.push(EndIf)
       } else if inner.starts_with("for ") {
         let body = inner.substring(4, inner.len()).unwrap_or("").trim()
         let in_pos = body.find(" in ").ok_or("expected 'for <var> in <expr>'")?
@@ -121,9 +125,9 @@ fn tokenize(src: String) -> Result[Array[Token], String] {
         if var_name.is_empty() || iter_expr.is_empty() {
           return Err("invalid for-loop template header")
         }
-        out = out.push_back(ForStart(var_name, iter_expr))
+        out = out.push(ForStart(var_name, iter_expr))
       } else if inner == "endfor" {
-        out = out.push_back(EndFor)
+        out = out.push(EndFor)
       } else {
         return Err("unknown template tag: " + inner)
       }
@@ -132,9 +136,9 @@ fn tokenize(src: String) -> Result[Array[Token], String] {
     }
   }
   if lit_start < n {
-    out = out.push_back(Lit(slice_chars(cs, lit_start, n)))
+    out = out.push(Lit(slice_text(src, is_ascii, cs, lit_start, n)))
   }
-  Ok(out.iter().collect())
+  Ok(out)
 }
 
 fn find_matching_if(tokens: Array[Token], start: Int) -> Result[(Option[Int], Int), String] {

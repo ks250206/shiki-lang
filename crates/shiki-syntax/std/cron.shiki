@@ -124,10 +124,9 @@ impl CronExpr {
         offset += 60 - parts.minute
       } else if !self.hours[parts.hour] {
         offset += 60 - parts.minute
+      } else if self.minutes[parts.minute] {
+        return Ok(Some(cand))
       } else {
-        if self.matches(cand, zone)? {
-          return Ok(Some(cand))
-        }
         offset += 1
       }
     }

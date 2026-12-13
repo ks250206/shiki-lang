@@ -68,18 +68,22 @@ fn is_digit(c: Char) -> Bool {
   c >= '0' && c <= '9'
 }
 
-fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
+fn slice_text(src: String, is_ascii: Bool, cs: Array[Char], start: Int, end: Int) -> String {
+  if start >= end { return "" }
+  if is_ascii { return src.substring(start, end).unwrap_or("") }
   let mut out = ""
-  for i in start..<end { out = out + cs[i].to_string() }
+  for k in start..<end { out = out + cs[k].to_string() }
   out
 }
 
 fn tokenize(source: String) -> Result[Array[Tok], String] {
   if source.byte_len() > 8192 { return Err("expression exceeds 8 KiB limit") }
+  let is_ascii = source.len() == source.byte_len()
   let cs = source.chars().collect()
+  let n = cs.len()
   let mut toks: Array[Tok] = []
   let mut i = 0
-  while i < cs.len() {
+  while i < n {
     if toks.len() >= 1024 { return Err("expression exceeds max 1024 tokens") }
     let c = cs[i]
     if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
@@ -90,25 +94,37 @@ fn tokenize(source: String) -> Result[Array[Tok], String] {
     } else if c == ')' {
       toks = toks.push(TRParen)
       i += 1
-    } else if c == '+' || c == '-' || c == '*' || c == '/' || c == '^' {
-      toks = toks.push(TOp(c.to_string()))
+    } else if c == '+' {
+      toks = toks.push(TOp("+"))
+      i += 1
+    } else if c == '-' {
+      toks = toks.push(TOp("-"))
+      i += 1
+    } else if c == '*' {
+      toks = toks.push(TOp("*"))
+      i += 1
+    } else if c == '/' {
+      toks = toks.push(TOp("/"))
+      i += 1
+    } else if c == '^' {
+      toks = toks.push(TOp("^"))
       i += 1
     } else if is_digit(c) || c == '.' {
       let start = i
-      while i < cs.len() && (is_digit(cs[i]) || cs[i] == '.') { i += 1 }
-      if i < cs.len() && (cs[i] == 'e' || cs[i] == 'E') {
+      while i < n && (is_digit(cs[i]) || cs[i] == '.') { i += 1 }
+      if i < n && (cs[i] == 'e' || cs[i] == 'E') {
         i += 1
-        if i < cs.len() && (cs[i] == '+' || cs[i] == '-') { i += 1 }
-        while i < cs.len() && is_digit(cs[i]) { i += 1 }
+        if i < n && (cs[i] == '+' || cs[i] == '-') { i += 1 }
+        while i < n && is_digit(cs[i]) { i += 1 }
       }
-      let raw = slice_chars(cs, start, i)
+      let raw = slice_text(source, is_ascii, cs, start, i)
       let v = raw.to_f64().ok_or("invalid number literal: " + raw)?
       if !v.is_finite() { return Err("non-finite number literal: " + raw) }
       toks = toks.push(TNum(v))
     } else if is_alpha(c) {
       let start = i
-      while i < cs.len() && (is_alpha(cs[i]) || is_digit(cs[i])) { i += 1 }
-      toks = toks.push(TIdent(slice_chars(cs, start, i)))
+      while i < n && (is_alpha(cs[i]) || is_digit(cs[i])) { i += 1 }
+      toks = toks.push(TIdent(slice_text(source, is_ascii, cs, start, i)))
     } else {
       return Err("unexpected character in expression: " + c.to_string())
     }
@@ -317,76 +333,71 @@ fn collect_vars_depth(node: Node, acc: Array[String], depth: Int) -> Array[Strin
   }
 }
 
-fn depends_on(node: Node, v: String, depth: Int) -> Bool {
-  if depth > max_tree_depth() { return true }
-  match node {
-    Num(_) => false,
-    Var(name) => name == v,
-    Neg(args) => depends_on(args[0], v, depth + 1),
-    Bin(_, args) => depends_on(args[0], v, depth + 1) || depends_on(args[1], v, depth + 1),
-    Call(_, args) => depends_on(args[0], v, depth + 1),
-  }
-}
-
-fn diff_node(node: Node, v: String, depth: Int) -> Result[Node, String] {
+// Single-pass O(N) bottom-up differentiation returning (derivative, depends_on_v).
+fn diff_with_dep(node: Node, v: String, depth: Int) -> Result[(Node, Bool), String] {
   if depth > max_tree_depth() { return Err("differentiation nesting depth exceeded") }
-  if !depends_on(node, v, 0) { return Ok(Num(0.0)) }
   match node {
-    Num(_) => Ok(Num(0.0)),
-    Var(name) => Ok(if name == v { Num(1.0) } else { Num(0.0) }),
-    Neg(args) => Ok(node_neg(diff_node(args[0], v, depth + 1)?)),
+    Num(_) => Ok((Num(0.0), false)),
+    Var(name) => if name == v { Ok((Num(1.0), true)) } else { Ok((Num(0.0), false)) },
+    Neg(args) => {
+      let (da, dep) = diff_with_dep(args[0], v, depth + 1)?
+      if !dep { Ok((Num(0.0), false)) } else { Ok((node_neg(da), true)) }
+    }
     Bin(op, args) => {
       let u = args[0]
       let w = args[1]
+      let (du, dep_u) = diff_with_dep(u, v, depth + 1)?
+      let (dw, dep_w) = diff_with_dep(w, v, depth + 1)?
+      if !dep_u && !dep_w { return Ok((Num(0.0), false)) }
       if op == "+" {
-        return Ok(node_bin("+", diff_node(u, v, depth + 1)?, diff_node(w, v, depth + 1)?))
+        return Ok((node_bin("+", du, dw), true))
       }
       if op == "-" {
-        return Ok(node_bin("-", diff_node(u, v, depth + 1)?, diff_node(w, v, depth + 1)?))
+        return Ok((node_bin("-", du, dw), true))
       }
       if op == "*" {
-        let du = diff_node(u, v, depth + 1)?
-        let dw = diff_node(w, v, depth + 1)?
-        return Ok(node_bin("+", node_bin("*", du, w), node_bin("*", u, dw)))
+        return Ok((node_bin("+", node_bin("*", du, w), node_bin("*", u, dw)), true))
       }
       if op == "/" {
-        let du = diff_node(u, v, depth + 1)?
-        let dw = diff_node(w, v, depth + 1)?
         let num = node_bin("-", node_bin("*", du, w), node_bin("*", u, dw))
         let den = node_bin("^", w, Num(2.0))
-        return Ok(node_bin("/", num, den))
+        return Ok((node_bin("/", num, den), true))
       }
       if op == "^" {
-        let du = diff_node(u, v, depth + 1)?
-        if !depends_on(w, v, 0) {
+        if !dep_w {
           // Constant exponent rule (handles x^-1, x^n without introducing ln(u)).
           let exp_minus_1 = simplify_node(node_bin("-", w, Num(1.0)), 0)
-          return Ok(node_bin("*", node_bin("*", w, node_bin("^", u, exp_minus_1)), du))
+          return Ok((node_bin("*", node_bin("*", w, node_bin("^", u, exp_minus_1)), du), true))
         }
-        let dw = diff_node(w, v, depth + 1)?
         let term1 = node_bin("*", dw, node_call("ln", u))
         let term2 = node_bin("/", node_bin("*", w, du), u)
-        return Ok(node_bin("*", node_bin("^", u, w), node_bin("+", term1, term2)))
+        return Ok((node_bin("*", node_bin("^", u, w), node_bin("+", term1, term2)), true))
       }
       Err("cannot differentiate operator: " + op)
     }
     Call(name, args) => {
       let u = args[0]
-      let du = diff_node(u, v, depth + 1)?
-      if name == "sin" { return Ok(node_bin("*", node_call("cos", u), du)) }
-      if name == "cos" { return Ok(node_bin("*", node_neg(node_call("sin", u)), du)) }
+      let (du, dep) = diff_with_dep(u, v, depth + 1)?
+      if !dep { return Ok((Num(0.0), false)) }
+      if name == "sin" { return Ok((node_bin("*", node_call("cos", u), du), true)) }
+      if name == "cos" { return Ok((node_bin("*", node_neg(node_call("sin", u)), du), true)) }
       if name == "tan" {
         let cos2 = node_bin("^", node_call("cos", u), Num(2.0))
-        return Ok(node_bin("/", du, cos2))
+        return Ok((node_bin("/", du, cos2), true))
       }
-      if name == "exp" { return Ok(node_bin("*", node_call("exp", u), du)) }
-      if name == "ln" { return Ok(node_bin("/", du, u)) }
+      if name == "exp" { return Ok((node_bin("*", node_call("exp", u), du), true)) }
+      if name == "ln" { return Ok((node_bin("/", du, u), true)) }
       if name == "sqrt" {
-        return Ok(node_bin("/", du, node_bin("*", Num(2.0), node_call("sqrt", u))))
+        return Ok((node_bin("/", du, node_bin("*", Num(2.0), node_call("sqrt", u))), true))
       }
       Err("cannot symbolically differentiate function: " + name)
     }
   }
+}
+
+fn diff_node(node: Node, v: String, depth: Int) -> Result[Node, String] {
+  let (d, _) = diff_with_dep(node, v, depth)?
+  Ok(d)
 }
 
 fn simplify_node(node: Node, depth: Int) -> Node {

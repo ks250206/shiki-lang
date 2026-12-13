@@ -1,8 +1,8 @@
 //! Compile a closed numeric loop nest once, avoiding repeated scope lookups,
 //! Value construction and recursive dispatch for each scalar operation. Any
 //! unsupported expression rejects the whole nest before touching the environment.
-//! Control flow with observable calls, contracts, cancellation, debugging and
-//! the browser's instruction budget stays in the ordinary evaluator.
+//! Control flow with observable calls, contracts, cancellation and debugging
+//! stays in the ordinary evaluator.
 use super::{Env, UNIT, Value};
 use crate::array::{Buffer, Kind, Packed, offset};
 use Kind::{Bool, Float, Int};
@@ -32,11 +32,53 @@ enum Op {
     Len(usize, usize),
     Load(usize, usize, usize, Span),
     Store(usize, usize, usize),
-    Math(usize, usize, usize, fn(u64, u64) -> u64),
-    Checked(usize, usize, usize, fn(i64, i64) -> Option<i64>, Span),
-    Nonzero(usize, Span),
+    Push(usize, usize),
+    IncI64(usize),
+    AddI64(usize, usize, usize, Span),
+    SubI64(usize, usize, usize, Span),
+    MulI64(usize, usize, usize, Span),
+    DivI64(usize, usize, usize, Span),
+    RemI64(usize, usize, usize, Span),
+    AbsI64(usize, usize, Span),
+    BitAnd(usize, usize, usize),
+    BitOr(usize, usize, usize),
+    BitXor(usize, usize, usize),
+    LtI64(usize, usize, usize),
+    LeI64(usize, usize, usize),
+    GtI64(usize, usize, usize),
+    GeI64(usize, usize, usize),
+    EqU64(usize, usize, usize),
+    NeU64(usize, usize, usize),
+    NotBool(usize, usize),
+    IntToF64(usize, usize),
+    AddF64(usize, usize, usize),
+    SubF64(usize, usize, usize),
+    MulF64(usize, usize, usize),
+    DivF64(usize, usize, usize),
+    RemF64(usize, usize, usize),
+    MinF64(usize, usize, usize),
+    MaxF64(usize, usize, usize),
+    LtF64(usize, usize, usize),
+    LeF64(usize, usize, usize),
+    GtF64(usize, usize, usize),
+    GeF64(usize, usize, usize),
+    EqF64(usize, usize, usize),
+    NeF64(usize, usize, usize),
+    NegF64(usize, usize),
+    AbsF64(usize, usize),
+    SqrtF64(usize, usize),
+    SinF64(usize, usize),
+    CosF64(usize, usize),
+    ExpF64(usize, usize),
+    LnF64(usize, usize),
+    TanhF64(usize, usize),
+    FloorF64(usize, usize),
+    CeilF64(usize, usize),
+    RoundF64(usize, usize),
+    TruncF64(usize, usize),
+    IsFiniteF64(usize, usize),
     Branch(usize, bool, usize),
-    Jump(usize),
+    Jump(usize, Span),
 }
 
 #[derive(Default)]
@@ -44,6 +86,16 @@ struct Frame {
     words: Vec<u64>,
     arrays: Vec<Option<Arc<Packed>>>,
     code: Vec<Op>,
+}
+
+#[inline]
+fn f(bits: u64) -> f64 {
+    f64::from_bits(bits)
+}
+
+#[inline]
+fn overflow(span: Span) -> Diagnostic {
+    Diagnostic::new("SHK-R001", span, "integer overflow")
 }
 
 impl Frame {
@@ -55,6 +107,8 @@ impl Frame {
             code,
         } = self;
         let mut pc = 0;
+        #[cfg(target_family = "wasm")]
+        let mut ticks: u8 = 0;
         while pc < code.len() {
             let op = code[pc];
             pc += 1;
@@ -68,18 +122,100 @@ impl Frame {
                     w[d] = xs[offset(w[i] as i64, xs.len(), span)?];
                 }
                 Store(d, i, s) => Packed::write(a[d].as_mut().unwrap(), w[i] as usize, w[s]),
-                Math(d, x, y, f) => w[d] = f(w[x], w[y]),
-                Checked(d, x, y, f, span) => {
-                    w[d] = f(w[x] as i64, w[y] as i64)
-                        .ok_or_else(|| Diagnostic::new("SHK-R001", span, "integer overflow"))?
-                        as u64
+                Push(d, s) => {
+                    let packed = Arc::make_mut(a[d].as_mut().unwrap());
+                    packed.push_word(w[s]);
                 }
-                Nonzero(i, span) if w[i] == 0 => {
-                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                IncI64(d) => w[d] = w[d].wrapping_add(1),
+                AddI64(d, x, y, span) => {
+                    w[d] = (w[x] as i64)
+                        .checked_add(w[y] as i64)
+                        .ok_or_else(|| overflow(span))? as u64;
                 }
+                SubI64(d, x, y, span) => {
+                    w[d] = (w[x] as i64)
+                        .checked_sub(w[y] as i64)
+                        .ok_or_else(|| overflow(span))? as u64;
+                }
+                MulI64(d, x, y, span) => {
+                    w[d] = (w[x] as i64)
+                        .checked_mul(w[y] as i64)
+                        .ok_or_else(|| overflow(span))? as u64;
+                }
+                DivI64(d, x, y, span) => {
+                    if w[y] == 0 {
+                        return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                    }
+                    w[d] = (w[x] as i64)
+                        .checked_div(w[y] as i64)
+                        .ok_or_else(|| overflow(span))? as u64;
+                }
+                RemI64(d, x, y, span) => {
+                    if w[y] == 0 {
+                        return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                    }
+                    w[d] = (w[x] as i64)
+                        .checked_rem(w[y] as i64)
+                        .ok_or_else(|| overflow(span))? as u64;
+                }
+                AbsI64(d, x, span) => {
+                    w[d] = (w[x] as i64).checked_abs().ok_or_else(|| overflow(span))? as u64;
+                }
+                BitAnd(d, x, y) => w[d] = w[x] & w[y],
+                BitOr(d, x, y) => w[d] = w[x] | w[y],
+                BitXor(d, x, y) => w[d] = w[x] ^ w[y],
+                LtI64(d, x, y) => w[d] = u64::from((w[x] as i64) < (w[y] as i64)),
+                LeI64(d, x, y) => w[d] = u64::from((w[x] as i64) <= (w[y] as i64)),
+                GtI64(d, x, y) => w[d] = u64::from((w[x] as i64) > (w[y] as i64)),
+                GeI64(d, x, y) => w[d] = u64::from((w[x] as i64) >= (w[y] as i64)),
+                EqU64(d, x, y) => w[d] = u64::from(w[x] == w[y]),
+                NeU64(d, x, y) => w[d] = u64::from(w[x] != w[y]),
+                NotBool(d, x) => w[d] = w[x] ^ 1,
+                IntToF64(d, x) => w[d] = (w[x] as i64 as f64).to_bits(),
+                AddF64(d, x, y) => w[d] = (f(w[x]) + f(w[y])).to_bits(),
+                SubF64(d, x, y) => w[d] = (f(w[x]) - f(w[y])).to_bits(),
+                MulF64(d, x, y) => w[d] = (f(w[x]) * f(w[y])).to_bits(),
+                DivF64(d, x, y) => w[d] = (f(w[x]) / f(w[y])).to_bits(),
+                RemF64(d, x, y) => w[d] = (f(w[x]) % f(w[y])).to_bits(),
+                MinF64(d, x, y) => {
+                    let (a, b) = (f(w[x]), f(w[y]));
+                    w[d] = (if a.is_nan() || b < a { b } else { a }).to_bits();
+                }
+                MaxF64(d, x, y) => {
+                    let (a, b) = (f(w[x]), f(w[y]));
+                    w[d] = (if a.is_nan() || b > a { b } else { a }).to_bits();
+                }
+                LtF64(d, x, y) => w[d] = u64::from(f(w[x]) < f(w[y])),
+                LeF64(d, x, y) => w[d] = u64::from(f(w[x]) <= f(w[y])),
+                GtF64(d, x, y) => w[d] = u64::from(f(w[x]) > f(w[y])),
+                GeF64(d, x, y) => w[d] = u64::from(f(w[x]) >= f(w[y])),
+                EqF64(d, x, y) => w[d] = u64::from(f(w[x]) == f(w[y])),
+                NeF64(d, x, y) => w[d] = u64::from(f(w[x]) != f(w[y])),
+                NegF64(d, x) => w[d] = (-f(w[x])).to_bits(),
+                AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
+                SqrtF64(d, x) => w[d] = f(w[x]).sqrt().to_bits(),
+                SinF64(d, x) => w[d] = f(w[x]).sin().to_bits(),
+                CosF64(d, x) => w[d] = f(w[x]).cos().to_bits(),
+                ExpF64(d, x) => w[d] = f(w[x]).exp().to_bits(),
+                LnF64(d, x) => w[d] = f(w[x]).ln().to_bits(),
+                TanhF64(d, x) => w[d] = f(w[x]).tanh().to_bits(),
+                FloorF64(d, x) => w[d] = f(w[x]).floor().to_bits(),
+                CeilF64(d, x) => w[d] = f(w[x]).ceil().to_bits(),
+                RoundF64(d, x) => w[d] = f(w[x]).round().to_bits(),
+                TruncF64(d, x) => w[d] = f(w[x]).trunc().to_bits(),
+                IsFiniteF64(d, x) => w[d] = u64::from(f(w[x]).is_finite()),
                 Branch(i, b, target) if (w[i] != 0) == b => pc = target,
-                Jump(target) => pc = target,
-                _ => {}
+                Branch(..) => {}
+                Jump(target, _span) => {
+                    #[cfg(target_family = "wasm")]
+                    if target < pc {
+                        ticks = ticks.wrapping_add(1);
+                        if ticks == 0 {
+                            crate::portable::check(_span)?;
+                        }
+                    }
+                    pc = target;
+                }
             }
         }
         Ok(())
@@ -93,10 +229,17 @@ struct Capture<'a> {
     reg: Reg,
 }
 
+struct LoopCtx {
+    local_depth: usize,
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
 struct Compiler<'a, 'e> {
     env: &'e Env,
     locals: Vec<(&'a str, Reg)>,
     captures: Vec<Capture<'a>>,
+    loops: Vec<LoopCtx>,
     frame: Frame,
 }
 
@@ -105,6 +248,7 @@ pub(super) fn run(expr: &Expr, env: &mut Env) -> Option<Fallible<()>> {
         env,
         locals: vec![],
         captures: vec![],
+        loops: vec![],
         frame: Frame::default(),
     };
     compiler.statement_expr(expr)?;
@@ -126,10 +270,12 @@ pub(super) fn run(expr: &Expr, env: &mut Env) -> Option<Fallible<()>> {
     }
     let result = frame.execute();
     for c in captures {
-        *env[c.scope].get_mut(c.name).unwrap() = match c.reg.ty {
-            Array(_) => Value::Array(Buffer::Packed(frame.arrays[c.reg.id].take().unwrap()), 1),
-            Scalar(k) => k.value(frame.words[c.reg.id]),
-        };
+        if let Some(slot) = env[c.scope].get_mut(c.name) {
+            *slot = match c.reg.ty {
+                Array(_) => Value::Array(Buffer::Packed(frame.arrays[c.reg.id].take().unwrap()), 1),
+                Scalar(k) => k.value(frame.words[c.reg.id]),
+            };
+        }
     }
     Some(result)
 }
@@ -144,7 +290,13 @@ impl<'a> Compiler<'a, '_> {
     fn patch(&mut self, at: usize) {
         let end = self.pc();
         match &mut self.frame.code[at] {
-            Op::Branch(_, _, target) | Op::Jump(target) => *target = end,
+            Op::Branch(_, _, target) | Op::Jump(target, _) => *target = end,
+            _ => unreachable!(),
+        }
+    }
+    fn patch_to(&mut self, at: usize, target_pc: usize) {
+        match &mut self.frame.code[at] {
+            Op::Branch(_, _, target) | Op::Jump(target, _) => *target = target_pc,
             _ => unreachable!(),
         }
     }
@@ -181,7 +333,13 @@ impl<'a> Compiler<'a, '_> {
             .rev()
             .find_map(|(i, s)| s.get(name).map(|v| (i, v)))?;
         let reg = match value {
-            Value::Array(Buffer::Packed(xs), 1) => self.reg(Array(xs.kind)),
+            Value::Array(Buffer::Packed(xs), 1) => {
+                // Only capture mutable arrays if their frame is writable (not Shared).
+                if matches!(self.env[scope], super::ScopeFrame::Shared(_)) {
+                    return None;
+                }
+                self.reg(Array(xs.kind))
+            }
             _ => {
                 let (k, w) = Kind::scalar(value)?;
                 self.constant(k, w)
@@ -215,16 +373,38 @@ impl<'a> Compiler<'a, '_> {
         self.emit(Op::Load(d.id, a.id, i.id, span));
         Some(d)
     }
+    fn release_since(&mut self, depth: usize) {
+        for i in (depth..self.locals.len()).rev() {
+            let r = self.locals[i].1;
+            if matches!(r.ty, Type::Array(_)) {
+                self.frame.code.push(Op::Release(r.id));
+            }
+        }
+    }
     fn statement(&mut self, stmt: &'a Statement) -> Option<()> {
         match stmt {
             Statement::Let { name, value, .. } => {
                 if name.text == "_" {
-                    // Evaluate traps, but don't retain an unused array alias.
                     self.expr(value)?;
                 } else {
                     let r = self.snapshot(value)?;
                     self.locals.push((&name.text, r));
                 }
+            }
+            Statement::Assign(n, None, op, rhs)
+                if op == "="
+                    && let ExprKind::Method(base, method, args) = &rhs.kind
+                    && method.text == "push"
+                    && args.len() == 1
+                    && matches!(&base.kind, ExprKind::Var(v) if v.text == n.text) =>
+            {
+                let d = self.lookup(n)?;
+                let Array(k) = d.ty else { return None };
+                let item = self.expr(&args[0])?;
+                if item.ty != Scalar(k) {
+                    return None;
+                }
+                self.emit(Op::Push(d.id, item.id));
             }
             Statement::Assign(n, index, op, rhs) => {
                 let d = self.lookup(n)?;
@@ -234,8 +414,6 @@ impl<'a> Compiler<'a, '_> {
                 } else {
                     (d, None)
                 };
-                // The index is checked before the RHS, which is side-effect
-                // free in this subset: neither index nor length can change.
                 let r = self.expr(rhs)?;
                 let value = if op == "=" {
                     r
@@ -276,13 +454,27 @@ impl<'a> Compiler<'a, '_> {
                 self.statement_expr(yes)?;
                 if let Some(no) = no {
                     let j = self.pc();
-                    self.emit(Op::Jump(0));
+                    self.emit(Op::Jump(0, e.span));
                     self.patch(branch);
                     self.statement_expr(no)?;
                     self.patch(j);
                 } else {
                     self.patch(branch);
                 }
+            }
+            Break(None) => {
+                let loop_depth = self.loops.last()?.local_depth;
+                self.release_since(loop_depth);
+                let j = self.pc();
+                self.emit(Op::Jump(0, e.span));
+                self.loops.last_mut().unwrap().breaks.push(j);
+            }
+            Continue => {
+                let loop_depth = self.loops.last()?.local_depth;
+                self.release_since(loop_depth);
+                let j = self.pc();
+                self.emit(Op::Jump(0, e.span));
+                self.loops.last_mut().unwrap().continues.push(j);
             }
             For(p, items, s, body)
                 if s.form == LoopForm::Ordinary
@@ -292,9 +484,10 @@ impl<'a> Compiler<'a, '_> {
                 let Binary(op, lo, hi) = &items.kind else {
                     return None;
                 };
-                if op != "..<" {
+                if op != "..<" && op != "..=" {
                     return None;
                 }
+                let inclusive = op == "..=";
                 let counter = self.snapshot(lo)?;
                 let limit = self.snapshot(hi)?;
                 if counter.ty != Scalar(Int) || limit.ty != Scalar(Int) {
@@ -305,28 +498,69 @@ impl<'a> Compiler<'a, '_> {
                     PatKind::Wild => {}
                     _ => return None,
                 }
+                let loop_local_depth = self.locals.len();
+                self.loops.push(LoopCtx {
+                    local_depth: loop_local_depth,
+                    breaks: vec![],
+                    continues: vec![],
+                });
                 let start = self.pc();
-                let test = self.binary("<", counter, limit, items.span)?;
+                let test = self.binary(
+                    if inclusive { "<=" } else { "<" },
+                    counter,
+                    limit,
+                    items.span,
+                )?;
                 let branch = self.pc();
                 self.emit(Op::Branch(test.id, false, 0));
                 self.statement_expr(body)?;
-                // Half-open ranges cannot increment past i64::MAX.
-                self.emit(Op::Math(counter.id, counter.id, counter.id, |x, _| {
-                    x.wrapping_add(1)
-                }));
-                self.emit(Op::Jump(start));
+                let cont_target = self.pc();
+                if inclusive {
+                    // Stop before incrementing when counter == limit (prevents i64::MAX wrap).
+                    let at_end = self.binary("==", counter, limit, items.span)?;
+                    let done_branch = self.pc();
+                    self.emit(Op::Branch(at_end.id, true, 0));
+                    self.emit(Op::IncI64(counter.id));
+                    self.emit(Op::Jump(start, e.span));
+                    self.patch(done_branch);
+                } else {
+                    self.emit(Op::IncI64(counter.id));
+                    self.emit(Op::Jump(start, e.span));
+                }
                 self.patch(branch);
+                let ctx = self.loops.pop().unwrap();
+                let end_pc = self.pc();
+                for b in ctx.breaks {
+                    self.patch_to(b, end_pc);
+                }
+                for c in ctx.continues {
+                    self.patch_to(c, cont_target);
+                }
             }
             While(c, s, body)
                 if s.form == LoopForm::Ordinary
                     && s.invariants.is_empty()
                     && s.decreases.is_none() =>
             {
+                let loop_local_depth = self.locals.len();
+                self.loops.push(LoopCtx {
+                    local_depth: loop_local_depth,
+                    breaks: vec![],
+                    continues: vec![],
+                });
                 let start = self.pc();
                 let branch = self.condition(c)?;
                 self.statement_expr(body)?;
-                self.emit(Op::Jump(start));
+                self.emit(Op::Jump(start, e.span));
                 self.patch(branch);
+                let ctx = self.loops.pop().unwrap();
+                let end_pc = self.pc();
+                for b in ctx.breaks {
+                    self.patch_to(b, end_pc);
+                }
+                for c_pc in ctx.continues {
+                    self.patch_to(c_pc, start);
+                }
             }
             Lit(Literal::Unit) => {}
             _ => {
@@ -369,6 +603,19 @@ impl<'a> Compiler<'a, '_> {
                 let i = self.expr(index)?;
                 self.load(a, i, index.span)
             }
+            If(c, yes, Some(no)) => {
+                let branch = self.condition(c)?;
+                let a = self.expr(yes)?;
+                let d = self.reg(a.ty);
+                self.assign(d, a)?;
+                let j = self.pc();
+                self.emit(Op::Jump(0, e.span));
+                self.patch(branch);
+                let b = self.expr(no)?;
+                self.assign(d, b)?;
+                self.patch(j);
+                Some(d)
+            }
             Binary(op, x, y) if matches!(op.as_str(), "&&" | "||") => {
                 let d = self.snapshot(x)?;
                 if d.ty != Scalar(Bool) {
@@ -394,11 +641,48 @@ impl<'a> Compiler<'a, '_> {
                         self.emit(Op::Len(d.id, x.id));
                         Some(d)
                     }
-                    (Scalar(Float), "abs") => {
-                        self.math(Float, x, x, |a, _| f64::from_bits(a).abs().to_bits())
-                    }
                     (Scalar(Int), "to_f64") => {
-                        self.math(Float, x, x, |a, _| (a as i64 as f64).to_bits())
+                        let d = self.reg(Scalar(Float));
+                        self.emit(Op::IntToF64(d.id, x.id));
+                        Some(d)
+                    }
+                    (Scalar(Int), "abs") => {
+                        let d = self.reg(Scalar(Int));
+                        self.emit(Op::AbsI64(d.id, x.id, e.span));
+                        Some(d)
+                    }
+                    (Scalar(Float), "abs") => self.un_f64(x, Op::AbsF64),
+                    (Scalar(Float), "sqrt") => self.un_f64(x, Op::SqrtF64),
+                    (Scalar(Float), "sin") => self.un_f64(x, Op::SinF64),
+                    (Scalar(Float), "cos") => self.un_f64(x, Op::CosF64),
+                    (Scalar(Float), "exp") => self.un_f64(x, Op::ExpF64),
+                    (Scalar(Float), "ln") => self.un_f64(x, Op::LnF64),
+                    (Scalar(Float), "tanh") => self.un_f64(x, Op::TanhF64),
+                    (Scalar(Float), "floor") => self.un_f64(x, Op::FloorF64),
+                    (Scalar(Float), "ceil") => self.un_f64(x, Op::CeilF64),
+                    (Scalar(Float), "round") => self.un_f64(x, Op::RoundF64),
+                    (Scalar(Float), "trunc") => self.un_f64(x, Op::TruncF64),
+                    (Scalar(Float), "is_finite") => {
+                        let d = self.reg(Scalar(Bool));
+                        self.emit(Op::IsFiniteF64(d.id, x.id));
+                        Some(d)
+                    }
+                    _ => None,
+                }
+            }
+            Method(x, n, args) if args.len() == 1 => {
+                let x = self.expr(x)?;
+                let y = self.expr(&args[0])?;
+                match (x.ty, y.ty, n.text.as_str()) {
+                    (Scalar(Float), Scalar(Float), "min") => {
+                        let d = self.reg(Scalar(Float));
+                        self.emit(Op::MinF64(d.id, x.id, y.id));
+                        Some(d)
+                    }
+                    (Scalar(Float), Scalar(Float), "max") => {
+                        let d = self.reg(Scalar(Float));
+                        self.emit(Op::MaxF64(d.id, x.id, y.id));
+                        Some(d)
                     }
                     _ => None,
                 }
@@ -406,10 +690,12 @@ impl<'a> Compiler<'a, '_> {
             Unary(op, x) => {
                 let x = self.expr(x)?;
                 match (x.ty, op.as_str()) {
-                    (Scalar(Float), "-") => {
-                        self.math(Float, x, x, |a, _| (-f64::from_bits(a)).to_bits())
+                    (Scalar(Float), "-") => self.un_f64(x, Op::NegF64),
+                    (Scalar(Bool), "!") => {
+                        let d = self.reg(Scalar(Bool));
+                        self.emit(Op::NotBool(d.id, x.id));
+                        Some(d)
                     }
-                    (Scalar(Bool), "!") => self.math(Bool, x, x, |a, _| a ^ 1),
                     (Scalar(Int), "-") => {
                         let zero = self.constant(Int, 0);
                         self.binary("-", zero, x, e.span)
@@ -420,53 +706,74 @@ impl<'a> Compiler<'a, '_> {
             _ => None,
         }
     }
-    fn math(&mut self, k: Kind, x: Reg, y: Reg, f: fn(u64, u64) -> u64) -> Option<Reg> {
-        let d = self.reg(Scalar(k));
-        self.emit(Op::Math(d.id, x.id, y.id, f));
+    fn un_f64(&mut self, x: Reg, ctor: fn(usize, usize) -> Op) -> Option<Reg> {
+        let d = self.reg(Scalar(Float));
+        self.emit(ctor(d.id, x.id));
         Some(d)
     }
     fn binary(&mut self, op: &str, x: Reg, y: Reg, span: Span) -> Option<Reg> {
-        fn float(bits: u64) -> f64 {
-            f64::from_bits(bits)
-        }
         if x.ty != y.ty {
             return None;
         }
         let Scalar(k) = x.ty else { return None };
-        match (k, op) {
-            (Int, "+" | "-" | "*" | "/" | "%") => {
-                if matches!(op, "/" | "%") {
-                    self.emit(Op::Nonzero(y.id, span));
-                }
-                let f = match op {
-                    "+" => i64::checked_add,
-                    "-" => i64::checked_sub,
-                    "*" => i64::checked_mul,
-                    "/" => i64::checked_div,
-                    _ => i64::checked_rem,
-                };
-                let d = self.reg(Scalar(Int));
-                self.emit(Op::Checked(d.id, x.id, y.id, f, span));
-                Some(d)
-            }
-            (Float, "+") => self.math(Float, x, y, |a, b| (float(a) + float(b)).to_bits()),
-            (Float, "-") => self.math(Float, x, y, |a, b| (float(a) - float(b)).to_bits()),
-            (Float, "*") => self.math(Float, x, y, |a, b| (float(a) * float(b)).to_bits()),
-            (Float, "/") => self.math(Float, x, y, |a, b| (float(a) / float(b)).to_bits()),
-            (Float, "%") => self.math(Float, x, y, |a, b| (float(a) % float(b)).to_bits()),
-            (Float, "<") => self.math(Bool, x, y, |a, b| u64::from(float(a) < float(b))),
-            (Float, "<=") => self.math(Bool, x, y, |a, b| u64::from(float(a) <= float(b))),
-            (Float, ">") => self.math(Bool, x, y, |a, b| u64::from(float(a) > float(b))),
-            (Float, ">=") => self.math(Bool, x, y, |a, b| u64::from(float(a) >= float(b))),
-            (Float, "==") => self.math(Bool, x, y, |a, b| u64::from(float(a) == float(b))),
-            (Float, "!=") => self.math(Bool, x, y, |a, b| u64::from(float(a) != float(b))),
-            (Int, "<") => self.math(Bool, x, y, |a, b| u64::from((a as i64) < b as i64)),
-            (Int, "<=") => self.math(Bool, x, y, |a, b| u64::from((a as i64) <= b as i64)),
-            (Int, ">") => self.math(Bool, x, y, |a, b| u64::from((a as i64) > b as i64)),
-            (Int, ">=") => self.math(Bool, x, y, |a, b| u64::from((a as i64) >= b as i64)),
-            (_, "==") => self.math(Bool, x, y, |a, b| u64::from(a == b)),
-            (_, "!=") => self.math(Bool, x, y, |a, b| u64::from(a != b)),
-            _ => None,
-        }
+        let (out_k, inst) = match (k, op) {
+            (Int, "+") => (Int, Op::AddI64(0, x.id, y.id, span)),
+            (Int, "-") => (Int, Op::SubI64(0, x.id, y.id, span)),
+            (Int, "*") => (Int, Op::MulI64(0, x.id, y.id, span)),
+            (Int, "/") => (Int, Op::DivI64(0, x.id, y.id, span)),
+            (Int, "%") => (Int, Op::RemI64(0, x.id, y.id, span)),
+            (Int, "&") => (Int, Op::BitAnd(0, x.id, y.id)),
+            (Int, "|") => (Int, Op::BitOr(0, x.id, y.id)),
+            (Int, "^") => (Int, Op::BitXor(0, x.id, y.id)),
+            (Int, "<") => (Bool, Op::LtI64(0, x.id, y.id)),
+            (Int, "<=") => (Bool, Op::LeI64(0, x.id, y.id)),
+            (Int, ">") => (Bool, Op::GtI64(0, x.id, y.id)),
+            (Int, ">=") => (Bool, Op::GeI64(0, x.id, y.id)),
+            (Float, "+") => (Float, Op::AddF64(0, x.id, y.id)),
+            (Float, "-") => (Float, Op::SubF64(0, x.id, y.id)),
+            (Float, "*") => (Float, Op::MulF64(0, x.id, y.id)),
+            (Float, "/") => (Float, Op::DivF64(0, x.id, y.id)),
+            (Float, "%") => (Float, Op::RemF64(0, x.id, y.id)),
+            (Float, "<") => (Bool, Op::LtF64(0, x.id, y.id)),
+            (Float, "<=") => (Bool, Op::LeF64(0, x.id, y.id)),
+            (Float, ">") => (Bool, Op::GtF64(0, x.id, y.id)),
+            (Float, ">=") => (Bool, Op::GeF64(0, x.id, y.id)),
+            (Float, "==") => (Bool, Op::EqF64(0, x.id, y.id)),
+            (Float, "!=") => (Bool, Op::NeF64(0, x.id, y.id)),
+            (_, "==") => (Bool, Op::EqU64(0, x.id, y.id)),
+            (_, "!=") => (Bool, Op::NeU64(0, x.id, y.id)),
+            _ => return None,
+        };
+        let d = self.reg(Scalar(out_k));
+        let inst = match inst {
+            Op::AddI64(_, a, b, s) => Op::AddI64(d.id, a, b, s),
+            Op::SubI64(_, a, b, s) => Op::SubI64(d.id, a, b, s),
+            Op::MulI64(_, a, b, s) => Op::MulI64(d.id, a, b, s),
+            Op::DivI64(_, a, b, s) => Op::DivI64(d.id, a, b, s),
+            Op::RemI64(_, a, b, s) => Op::RemI64(d.id, a, b, s),
+            Op::BitAnd(_, a, b) => Op::BitAnd(d.id, a, b),
+            Op::BitOr(_, a, b) => Op::BitOr(d.id, a, b),
+            Op::BitXor(_, a, b) => Op::BitXor(d.id, a, b),
+            Op::LtI64(_, a, b) => Op::LtI64(d.id, a, b),
+            Op::LeI64(_, a, b) => Op::LeI64(d.id, a, b),
+            Op::GtI64(_, a, b) => Op::GtI64(d.id, a, b),
+            Op::GeI64(_, a, b) => Op::GeI64(d.id, a, b),
+            Op::AddF64(_, a, b) => Op::AddF64(d.id, a, b),
+            Op::SubF64(_, a, b) => Op::SubF64(d.id, a, b),
+            Op::MulF64(_, a, b) => Op::MulF64(d.id, a, b),
+            Op::DivF64(_, a, b) => Op::DivF64(d.id, a, b),
+            Op::RemF64(_, a, b) => Op::RemF64(d.id, a, b),
+            Op::LtF64(_, a, b) => Op::LtF64(d.id, a, b),
+            Op::LeF64(_, a, b) => Op::LeF64(d.id, a, b),
+            Op::GtF64(_, a, b) => Op::GtF64(d.id, a, b),
+            Op::GeF64(_, a, b) => Op::GeF64(d.id, a, b),
+            Op::EqF64(_, a, b) => Op::EqF64(d.id, a, b),
+            Op::NeF64(_, a, b) => Op::NeF64(d.id, a, b),
+            Op::EqU64(_, a, b) => Op::EqU64(d.id, a, b),
+            Op::NeU64(_, a, b) => Op::NeU64(d.id, a, b),
+            _ => unreachable!(),
+        };
+        self.emit(inst);
+        Some(d)
     }
 }

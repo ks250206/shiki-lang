@@ -153,7 +153,7 @@ fn append(output: &mut String, part: &str) -> Option<()> {
 }
 
 #[inline]
-fn char_count(s: &str) -> usize {
+pub(crate) fn char_count(s: &str) -> usize {
     if s.is_ascii() {
         s.len()
     } else {

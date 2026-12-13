@@ -87,10 +87,32 @@ pub fn contiguous(a: NDArray) -> Bool {
 }
 
 pub fn values(a: NDArray) -> Array[F64] {
-  if a.size == a.storage.len() && contiguous(a) {
-    return a.storage
+  if a.size == 0 { return [] }
+  if contiguous(a) {
+    if a.offset == 0 && a.size == a.storage.len() {
+      return a.storage
+    }
+    return a.storage.slice(a.offset, a.offset + a.size).unwrap_or([])
   }
-  (0..<a.size).map(fn(i: Int) { read(a, i) }).collect()
+  let n = a.size
+  let sh = a.shape
+  let st = a.strides
+  let rank = sh.len()
+  let off = a.offset
+  let data = a.storage
+  let mut out: Array[F64] = []
+  for idx in 0..<n {
+    let mut k = idx
+    let mut pos = off
+    for i in 0..<rank {
+      let axis = rank - i - 1
+      let d = sh[axis]
+      pos += (k % d) * st[axis]
+      k = k / d
+    }
+    out = out.push(data[pos])
+  }
+  out
 }
 
 pub fn reshape(a: NDArray, shape: Array[Int]) -> Result[NDArray, String] {
@@ -190,19 +212,83 @@ pub fn zip_with(a: NDArray, b: NDArray, f: fn(F64, F64) -> F64) -> Result[NDArra
   let shape = broadcast_shape(a.shape, b.shape)?
   let x = broadcast_to(a, shape)?
   let y = broadcast_to(b, shape)?
-  array((0..<x.size).map(fn(i: Int) { f(read(x, i), read(y, i)) }).collect(), shape)
+  let mut out: Array[F64] = []
+  if contiguous(x) && contiguous(y) {
+    let xd = x.storage
+    let yd = y.storage
+    let xo = x.offset
+    let yo = y.offset
+    for i in 0..<x.size { out = out.push(f(xd[xo + i], yd[yo + i])) }
+  } else {
+    for i in 0..<x.size { out = out.push(f(read(x, i), read(y, i))) }
+  }
+  array(out, shape)
 }
 
 pub fn add(a: NDArray, b: NDArray) -> Result[NDArray, String] {
-  zip_with(a, b, fn(x: F64, y: F64) { x + y })
+  if a.shape == b.shape && contiguous(a) && contiguous(b) {
+    let ad = a.storage
+    let bd = b.storage
+    let ao = a.offset
+    let bo = b.offset
+    let n = a.size
+    let mut out: Array[F64] = []
+    for i in 0..<n { out = out.push(ad[ao + i] + bd[bo + i]) }
+    return array(out, a.shape)
+  }
+  let shape = broadcast_shape(a.shape, b.shape)?
+  let x = broadcast_to(a, shape)?
+  let y = broadcast_to(b, shape)?
+  let xv = values(x)
+  let yv = values(y)
+  let n = x.size
+  let mut out: Array[F64] = []
+  for i in 0..<n { out = out.push(xv[i] + yv[i]) }
+  array(out, shape)
 }
 
 pub fn subtract(a: NDArray, b: NDArray) -> Result[NDArray, String] {
-  zip_with(a, b, fn(x: F64, y: F64) { x - y })
+  if a.shape == b.shape && contiguous(a) && contiguous(b) {
+    let ad = a.storage
+    let bd = b.storage
+    let ao = a.offset
+    let bo = b.offset
+    let n = a.size
+    let mut out: Array[F64] = []
+    for i in 0..<n { out = out.push(ad[ao + i] - bd[bo + i]) }
+    return array(out, a.shape)
+  }
+  let shape = broadcast_shape(a.shape, b.shape)?
+  let x = broadcast_to(a, shape)?
+  let y = broadcast_to(b, shape)?
+  let xv = values(x)
+  let yv = values(y)
+  let n = x.size
+  let mut out: Array[F64] = []
+  for i in 0..<n { out = out.push(xv[i] - yv[i]) }
+  array(out, shape)
 }
 
 pub fn multiply(a: NDArray, b: NDArray) -> Result[NDArray, String] {
-  zip_with(a, b, fn(x: F64, y: F64) { x * y })
+  if a.shape == b.shape && contiguous(a) && contiguous(b) {
+    let ad = a.storage
+    let bd = b.storage
+    let ao = a.offset
+    let bo = b.offset
+    let n = a.size
+    let mut out: Array[F64] = []
+    for i in 0..<n { out = out.push(ad[ao + i] * bd[bo + i]) }
+    return array(out, a.shape)
+  }
+  let shape = broadcast_shape(a.shape, b.shape)?
+  let x = broadcast_to(a, shape)?
+  let y = broadcast_to(b, shape)?
+  let xv = values(x)
+  let yv = values(y)
+  let n = x.size
+  let mut out: Array[F64] = []
+  for i in 0..<n { out = out.push(xv[i] * yv[i]) }
+  array(out, shape)
 }
 
 fn checked(x: F64) -> Result[F64, String] {
@@ -216,15 +302,40 @@ pub fn map(a: NDArray, f: fn(F64) -> F64) -> Result[NDArray, String] {
 }
 
 pub fn exp(a: NDArray) -> Result[NDArray, String] {
-  map(a, fn(x: F64) { x.exp() })
+  let mut output = values(a)
+  let n = output.len()
+  for i in 0..<n {
+    let v = output[i]
+    if !v.is_finite() { return Err("non-finite element") }
+    let r = v.exp()
+    if !r.is_finite() { return Err("non-finite element") }
+    output[i] = r
+  }
+  array(output, a.shape)
 }
 
 pub fn sqrt(a: NDArray) -> Result[NDArray, String] {
-  map(a, fn(x: F64) { x.sqrt() })
+  let mut output = values(a)
+  let n = output.len()
+  for i in 0..<n {
+    let v = output[i]
+    if !v.is_finite() { return Err("non-finite element") }
+    let r = v.sqrt()
+    if !r.is_finite() { return Err("non-finite element") }
+    output[i] = r
+  }
+  array(output, a.shape)
 }
 
 pub fn abs(a: NDArray) -> Result[NDArray, String] {
-  map(a, fn(x: F64) { x.abs() })
+  let mut output = values(a)
+  let n = output.len()
+  for i in 0..<n {
+    let v = output[i]
+    if !v.is_finite() { return Err("non-finite element") }
+    output[i] = v.abs()
+  }
+  array(output, a.shape)
 }
 
 pub fn divide(a: NDArray, b: NDArray) -> Result[NDArray, String] {
@@ -232,12 +343,15 @@ pub fn divide(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   let x = broadcast_to(a, shape)?
   let y = broadcast_to(b, shape)?
   let mut output = values(x)
-  for i in 0..<x.size {
-    let d = checked(read(y, i))?
-    if d == 0.0 {
-      return Err("division by zero")
-    }
-    output[i] = checked(output[i] / d)?
+  let yv = values(y)
+  let n = x.size
+  for i in 0..<n {
+    let d = yv[i]
+    if !d.is_finite() { return Err("non-finite element") }
+    if d == 0.0 { return Err("division by zero") }
+    let q = output[i] / d
+    if !q.is_finite() { return Err("non-finite element") }
+    output[i] = q
   }
   array(output, shape)
 }
@@ -250,22 +364,36 @@ pub fn matmul(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   if r < 1 || r > 2 || s < 1 || s > 2 || a.shape[r - 1] != b.shape[0] {
     return Err("incompatible matrix dimensions")
   }
+  let rows = if r == 2 { a.shape[0] } else { 1 }
   let inner = b.shape[0]
-  let cols = b.shape.get(1).unwrap_or(1)
+  let cols = if s == 2 { b.shape[1] } else { 1 }
   let mut shape: Array[Int] = []
-  if r == 2 { shape = shape.push(a.shape[0]) }
+  if r == 2 { shape = shape.push(rows) }
   if s == 2 { shape = shape.push(cols) }
   let n = count(shape)?
-  let mut output = (0..<n).map(fn(i: Int) { 0.0 }).collect()
-  for idx in 0..<n {
-    let x = a.offset + (idx / cols) * a.strides[0]
-    let y = b.offset + (idx % cols) * b.strides.get(1).unwrap_or(0)
-    let mut v = 0.0
-    for k in 0..<inner {
-      v += a.storage[x + k * a.strides[r - 1]] * b.storage[y + k * b.strides[0]]
+  let ad = a.storage
+  let bd = b.storage
+  let a_off = a.offset
+  let b_off = b.offset
+  let a_row_st = if r == 2 { a.strides[0] } else { 0 }
+  let a_k_st = a.strides[r - 1]
+  let b_k_st = b.strides[0]
+  let b_col_st = if s == 2 { b.strides[1] } else { 0 }
+  let mut output: Array[F64] = []
+  let mut bad = false
+  for i in 0..<rows {
+    let x = a_off + i * a_row_st
+    for j in 0..<cols {
+      let y = b_off + j * b_col_st
+      let mut v = 0.0
+      for k in 0..<inner {
+        v += ad[x + k * a_k_st] * bd[y + k * b_k_st]
+      }
+      if !v.is_finite() { bad = true }
+      output = output.push(v)
     }
-    output[idx] = checked(v)?
   }
+  if bad { return Err("non-finite element") }
   array(output, shape)
 }
 
@@ -292,13 +420,14 @@ fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, Strin
   if width == 0 && n > 0 && op != Sum {
     return Err("empty reduction")
   }
-  let mut output = (0..<n).map(fn(i: Int) { 0.0 }).collect()
+  let vals = values(a)
+  let mut output: Array[F64] = []
   for j in 0..<n {
     let base = (j / stride) * width * stride + (j % stride)
     let mut value = 0.0
     let mut best = 0
     for k in 0..<width {
-      let x = checked(read(a, base + k * stride))?
+      let x = checked(vals[base + k * stride])?
       if op == Sum { value += x }
       else if op == Mean {
         let m = (k + 1).to_f64()
@@ -309,7 +438,7 @@ fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, Strin
         best = k
       }
     }
-    output[j] = if op == Argmax { best.to_f64() } else { checked(value)? }
+    output = output.push(if op == Argmax { best.to_f64() } else { checked(value)? })
   }
   array(output, shape)
 }

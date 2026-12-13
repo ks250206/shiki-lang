@@ -272,9 +272,23 @@ impl Scaled {
                 ..rhs
             };
         }
-        let exponent = self.exponent.max(rhs.exponent);
-        let align = |v: Self| v.fraction * 2.0_f64.powi((v.exponent - exponent).max(-60));
-        Self::new(align(self) - align(rhs), exponent)
+        #[inline]
+        fn exp2_neg(e: i32) -> f64 {
+            f64::from_bits(((1023 + e.max(-60)) as u64) << 52)
+        }
+        if self.exponent >= rhs.exponent {
+            let diff = rhs.exponent - self.exponent;
+            let b = if diff == 0 {
+                rhs.fraction
+            } else {
+                rhs.fraction * exp2_neg(diff)
+            };
+            Self::new(self.fraction - b, self.exponent)
+        } else {
+            let diff = self.exponent - rhs.exponent;
+            let a = self.fraction * exp2_neg(diff);
+            Self::new(a - rhs.fraction, rhs.exponent)
+        }
     }
 
     fn value(self) -> f64 {
@@ -481,19 +495,26 @@ fn svd(a: Vec<f64>, rows: usize, cols: usize, scale: f64) -> Result<Factors, &'s
     let mut b = if wide { a } else { columns(&a, m) };
     let mut vt = identity(n);
     let tol = f64::EPSILON * m as f64;
+    let mut norms: Vec<f64> = b.chunks_exact(m).map(|col| dot(col, col)).collect();
     for _ in 0..MAX_SWEEPS {
         let mut changed = false;
         for p in 0..n {
             for q in p + 1..n {
+                let (xx, yy) = (norms[p], norms[q]);
+                if xx.min(yy) <= tol * tol {
+                    continue;
+                }
                 let (left, right) = b.split_at_mut(q * m);
                 let (x, y) = (&mut left[p * m..(p + 1) * m], &mut right[..m]);
-                let (xx, yy, xy) = (dot(x, x), dot(y, y), dot(x, y));
-                if xx.min(yy) <= tol * tol || xy.abs() <= tol * (xx * yy).sqrt() {
+                let xy = dot(x, y);
+                if xy.abs() <= tol * (xx * yy).sqrt() {
                     continue;
                 }
                 changed = true;
                 let (c, s, _) = rotation(xx, yy, xy);
                 rotate(x, y, c, s);
+                norms[p] = dot(x, x);
+                norms[q] = dot(y, y);
                 let (left, right) = vt.split_at_mut(q * n);
                 rotate(&mut left[p * n..(p + 1) * n], &mut right[..n], c, s);
             }

@@ -259,6 +259,7 @@ impl Notebook {
                     policy: &policy,
                     cells: Some(&values),
                     depth: 0,
+                    expr_depth: 0,
                     console: vec![],
                     handlers: vec![],
                     measures: vec![],
