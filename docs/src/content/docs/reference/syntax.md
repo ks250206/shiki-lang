@@ -42,6 +42,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let x = a.least_squares(b)?` | [観測値に最もよく合う係数を求める](../../guide/linear/) |
 | `let bins = samples.fft()?` | [単位を保ったまま周波数に分解する](../../guide/fft/) |
 | `let rows: Array[Row] = Csv.decode(text)?` | [CSV と JSON の型付き変換](../../guide/data-exchange/) |
+| `let row: Row = Csv.decode_record(reader.header, cells, reader.options)?` | [CSV を 1 行ずつ読む](../../guide/data-exchange/) |
 | `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](../../next/functions/) |
 | `id[Int](3)` | 関数の型引数を明示する |
 | `Batch.try_from[Int]([1, 2])` | [総称型の不変条件を確かめる](../../guide/checked-records/) |

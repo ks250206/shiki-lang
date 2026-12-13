@@ -226,3 +226,184 @@ fn csv_host_records_keep_their_canonical_column_names_and_order() {
   assert Csv.encode(processes.unwrap_or([])) == Ok("code,stderr,stdout\r\n0,error,ok\r\n")
 }"#).unwrap();
 }
+
+#[test]
+fn json_attributes_rename_default_and_order_fields() {
+    run(r#"struct Row {
+  @json(rename = "row-id") id: Int,
+  @json(default = -1.5) x: F64,
+  @json(default = []) tags: Array[Int],
+  @json(default = "none") label: String,
+  @csv("Flag") @json(rename = "f", default = true) flag: Bool,
+  b: Option[Int],
+}
+struct Flat { @csv("F") @json(rename = "j") v: Int }
+fn read(s: String) -> Result[Row, String] { Json.decode(s) }
+fn main() {
+  let row = Row { id: 1, x: 2.0, tags: [3], label: "l", flag: false, b: Some(4) }
+  assert Json.encode(row) == Ok("{\"b\":4,\"f\":false,\"label\":\"l\",\"row-id\":1,\"tags\":[3],\"x\":2.0}")
+  assert Json.encode_declared(row) == Ok("{\"row-id\":1,\"x\":2.0,\"tags\":[3],\"label\":\"l\",\"f\":false,\"b\":4}")
+  assert read(Json.encode_declared(row).unwrap_or("")) == Ok(row)
+  assert read("{\"row-id\":9}") == Ok(Row { id: 9, x: -1.5, tags: [], label: "none", flag: true, b: None })
+  assert read("{\"row-id\":9,\"tags\":[]}") == read("{\"row-id\":9}")
+  for s in ["{\"id\":9}", "{\"row-id\":9,\"flag\":true}", "{\"row-id\":9,\"x\":null}", "{}"] {
+    assert read(s).is_err()
+  }
+  let flat = [Flat { v: 1 }]
+  assert Csv.encode(flat) == Ok("F\r\n1\r\n")
+  assert Json.encode(flat) == Ok("[{\"j\":1}]")
+  let nan = Row { id: 1, x: 0.0 / 0.0, tags: [], label: "", flag: true, b: None }
+  assert Json.encode_declared(nan).is_err()
+  assert Toml.encode(row).unwrap_or("").contains("flag = false")
+}"#)
+    .unwrap();
+}
+
+#[test]
+fn json_encode_keeps_edition_2026_lexical_order() {
+    run(r#"struct P { z: Int, a: Int, m: Option[String] }
+struct Q { p: P, b: Bool }
+fn main() {
+  let q = Q { p: P { z: 1, a: 2, m: None }, b: true }
+  assert Json.encode(q) == Ok("{\"b\":true,\"p\":{\"a\":2,\"m\":null,\"z\":1}}")
+  assert Json.encode_declared(q) == Ok("{\"p\":{\"z\":1,\"a\":2,\"m\":null},\"b\":true}")
+  assert Json.encode_declared([(q, 1)]) == Ok("[[{\"p\":{\"z\":1,\"a\":2,\"m\":null},\"b\":true},1]]")
+  let files: Result[Array[FileMetadata], String] = Json.decode("[{\"size\":1,\"modified_ms\":2,\"kind\":\"f\"}]")
+  assert Json.encode_declared(files.unwrap_or([])) == Ok("[{\"kind\":\"f\",\"modified_ms\":2,\"size\":1}]")
+}"#)
+    .unwrap();
+}
+
+#[test]
+fn lenient_json_skips_only_well_formed_bounded_values() {
+    let nested = |depth: usize| {
+        format!(
+            "{{\"a\":1,\"skip\":{}0{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    let nested_empty = |depth: usize| {
+        format!(
+            "{{\"a\":1,\"skip\":{}{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    let many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(262_140));
+    let too_many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(262_141));
+    let huge = format!("{{\"a\":1,\"skip\":\"{}\"}}", "x".repeat(4 * 1024 * 1024));
+    let source = format!(
+        r#"struct A {{ a: Int }}
+struct B {{ inner: A }}
+enum E {{ V(A) }}
+fn lenient(s: String) -> Result[A, String] {{ Json.decode_lenient(s) }}
+fn main() {{
+  assert lenient({ok:?}) == Ok(A {{ a: 1 }})
+  assert lenient({deep:?}) == Err("JSON byte 78: skip: ignored value nests too deeply")
+  assert lenient({ok_empty:?}) == Ok(A {{ a: 1 }})
+  assert lenient({deep_empty:?}) == Err("JSON byte 78: skip: ignored value nests too deeply")
+  assert lenient({many:?}) == Ok(A {{ a: 1 }})
+  assert lenient({too_many:?}) == Err("JSON byte 524297: skip: too many values")
+  assert lenient({huge:?}) == Err("input exceeds 4 MiB")
+  let strict: Result[A, String] = Json.decode("{{\"a\":1,\"b\":2}}")
+  assert strict == Err("JSON byte 10: unknown field \"b\"")
+  let nested: Result[B, String] = Json.decode_lenient("{{\"x\":{{}},\"inner\":{{\"y\":[],\"a\":3}}}}")
+  assert nested == Ok(B {{ inner: A {{ a: 3 }} }})
+  let variant: Result[E, String] = Json.decode_lenient("{{\"V\":[{{\"a\":1,\"z\":0}}]}}")
+  assert variant == Ok(V(A {{ a: 1 }}))
+  let tagged: Result[E, String] = Json.decode_lenient("{{\"V\":[{{\"a\":1}}],\"W\":0}}")
+  assert tagged.is_err()
+  for s in ["{{\"a\":1,\"s\":tru}}", "{{\"a\":1,\"s\":[1 2]}}", "{{\"a\":1,\"s\":{{1:2}}}}", "{{\"a\":1,\"s\":-}}", "{{\"a\":1,\"s\":\"\\ud800\"}}", "{{\"a\":1,\"s\":}}", "{{\"a\":1,\"s\":[]"] {{
+    assert lenient(s).is_err()
+  }}
+}}"#,
+        ok = nested(64),
+        deep = nested(65),
+        ok_empty = nested_empty(64),
+        deep_empty = nested_empty(65),
+    );
+    run(&source).unwrap();
+}
+
+#[test]
+fn json_attributes_are_checked_at_the_declaration() {
+    for (source, code) in [
+        (
+            "struct A { @json(rename = \"b\") a: Int, b: Int }",
+            "SHK-T011",
+        ),
+        ("struct A { @json(rename = \"\") a: Int }", "SHK-T011"),
+        (
+            "struct A { @json(rename = \"k\") a: Int, @json(rename = \"k\") b: Int }",
+            "SHK-T011",
+        ),
+        ("struct A { @json(default = 1) a: F64 }", "SHK-T011"),
+        ("struct A { @json(default = 1.0) a: Int }", "SHK-T011"),
+        ("struct A { @json(default = 1i32) a: Int }", "SHK-T011"),
+        ("struct A { @json(default = 1) a: Option[Int] }", "SHK-T011"),
+        ("struct A[T] { @json(default = 1) a: T }", "SHK-T011"),
+        ("struct A { @json(default = []) a: String }", "SHK-T011"),
+        ("struct A { @json(default = None) a: Int }", "SHK-P001"),
+        (
+            "struct A { @json(default = [1]) a: Array[Int] }",
+            "SHK-P001",
+        ),
+        ("struct A { @json(default = -\"x\") a: String }", "SHK-P001"),
+        ("struct A { @json() a: Int }", "SHK-P001"),
+        ("struct A { @json(other = \"x\") a: Int }", "SHK-P001"),
+        (
+            "struct A { @json(rename = \"x\", rename = \"y\") a: Int }",
+            "SHK-P001",
+        ),
+        (
+            "struct A { @json(rename = \"x\") @json(default = 1) a: Int }",
+            "SHK-P001",
+        ),
+        ("struct A { @csv(\"x\") @csv(\"y\") a: Int }", "SHK-P001"),
+        ("struct A { @other a: Int }", "SHK-P001"),
+    ] {
+        assert_eq!(run(source).unwrap_err().code, code, "{source}");
+    }
+    run(r#"struct Page[T] { @json(default = []) items: Array[T], @json(default = -9223372036854775808) n: Int }
+struct A { @json(rename = "b") a: Int, @json(rename = "a") b: Int }
+fn main() {
+  let page: Result[Page[(Int, Char)], String] = Json.decode("{}")
+  assert page == Ok(Page { items: [], n: Int.MIN })
+  assert Json.encode(A { a: 1, b: 2 }) == Ok("{\"a\":2,\"b\":1}")
+  assert Json.encode_declared(A { a: 1, b: 2 }) == Ok("{\"b\":1,\"a\":2}")
+  assert Json.decode("{\"a\":2,\"b\":1}") == Ok(A { a: 1, b: 2 })
+}"#)
+    .unwrap();
+}
+
+// ADR 0079: option-driven CSV keeps the Array[Row] schema rule and needs
+// std.csv.Options, which a program obtains by importing std.csv.
+#[test]
+fn csv_options_codecs_check_schema_options_and_arity() {
+    let std_only = |source: &str| {
+        let program = load(source, |_, _| Err(std::io::ErrorKind::NotFound.into()))?;
+        check(&program).map(|_| ())
+    };
+    for source in [
+        "import std.csv\nfn f() -> Result[Array[Int], String] { Csv.decode_options(\"x\", csv.options()) }",
+        "import std.csv\nstruct A { nested: Array[Int] } fn f(xs: Array[A]) -> Result[String, String] { Csv.encode_options(xs, csv.options()) }",
+        "import std.csv\nfn f() -> Result[Int, String] { Csv.decode_record([], [], csv.options()) }",
+        "import std.csv\nstruct A { x: Int } fn f() -> Result[Array[A], String] { Csv.decode_record([], [], csv.options()) }",
+        "import std.csv\nfn f[T]() -> Result[T, String] { Csv.decode_record([], [], csv.options()) }",
+    ] {
+        assert_eq!(std_only(source).unwrap_err().code, "SHK-T011", "{source}");
+    }
+    for source in [
+        "struct A { x: Int } fn f() -> Result[Array[A], String] { Csv.decode_options(\"x\", ',') }",
+        "import std.csv\nstruct A { x: Int } fn f() -> Result[Array[A], String] { Csv.decode_options(\"x\") }",
+        "import std.csv\nstruct A { x: Int } fn f() -> Result[A, String] { Csv.decode_record([\"x\"], [\"1\"], csv.options()) }",
+        "import std.csv\nfn f() -> Result[Array[Array[String]], String] { Csv.records(\"x\", csv.options()) }",
+    ] {
+        assert!(std_only(source).is_err(), "{source}");
+    }
+    std_only(
+        "import std.csv\nstruct A { x: Int, y: Option[String] }\nfn f(t: String) -> Result[Array[A], String] { Csv.decode_options(t, csv.tsv()) }\nfn g(xs: Array[A]) -> Result[String, String] { Csv.encode_options(xs, csv.options().with_bom(true)) }\nfn h(c: Array[Option[String]]) -> Result[A, String] { Csv.decode_record([\"x\", \"y\"], c, csv.options()) }\nfn r(t: String) -> Result[Array[Array[Option[String]]], String] { Csv.records(t, csv.options()) }",
+    )
+    .unwrap();
+}

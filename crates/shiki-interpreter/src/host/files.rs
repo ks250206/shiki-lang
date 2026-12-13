@@ -1,6 +1,7 @@
 //! Open roots relative to the trusted policy. Guest paths are resolved by
 //! cap-std from those directory handles, including during symlink traversal.
 use super::{Error, Literal, Result, Span, Value, int, string, text};
+use crate::codec::Dialect;
 use crate::standard::{self, TextEncoding};
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
@@ -125,6 +126,201 @@ impl Lines {
     }
 }
 
+// A CSV record ends at an LF outside quotes, so it may span lines. Records
+// share the cursor discipline of `Lines`: every alias sees one position and
+// the descriptor is dropped on EOF, explicit close or the first error.
+enum Records {
+    Open {
+        reader: BufReader<File>,
+        dialect: Dialect,
+        index: usize,
+    },
+    Eof,
+    Closed,
+}
+
+impl Records {
+    fn open(file: File, delimiter: &Value, quote: &Value) -> Result<Value> {
+        let (Value::Lit(Literal::Char(delimiter)), Value::Lit(Literal::Char(quote))) =
+            (delimiter, quote)
+        else {
+            unreachable!("checked CSV dialect")
+        };
+        let dialect = Dialect::new(*delimiter, *quote)?;
+        let records = Self::Open {
+            reader: BufReader::new(file),
+            dialect,
+            index: 0,
+        };
+        Ok(Value::Handle("CsvRecords", Arc::new(Mutex::new(records))))
+    }
+
+    fn next(&mut self, limit: usize) -> Result<Option<Value>> {
+        let (reader, dialect, index) = match self {
+            Self::Closed => return Err("file stream closed".into()),
+            Self::Eof => return Ok(None),
+            Self::Open {
+                reader,
+                dialect,
+                index,
+            } => (reader, *dialect, index),
+        };
+        // Track RFC 4180 field-start quoting so a stray quote inside an
+        // unquoted cell does not swallow following records.
+        #[derive(Clone, Copy)]
+        enum Scan {
+            FieldStart,
+            Unquoted,
+            Quoted,
+            QuotedEnd,
+        }
+        let quote = dialect.quote();
+        let mut delim_buf = [0u8; 4];
+        let delim = dialect.delimiter().encode_utf8(&mut delim_buf).as_bytes();
+        let mut state = Scan::FieldStart;
+        let mut delim_match = 0usize;
+        let mut step = |b: u8| -> bool {
+            match state {
+                Scan::FieldStart => {
+                    delim_match = 0;
+                    if b == quote {
+                        state = Scan::Quoted;
+                    } else if b == b'\n' {
+                        return true;
+                    } else if b == delim[0] {
+                        if delim.len() == 1 {
+                            state = Scan::FieldStart;
+                        } else {
+                            delim_match = 1;
+                            state = Scan::Unquoted;
+                        }
+                    } else {
+                        state = Scan::Unquoted;
+                    }
+                }
+                Scan::Unquoted => {
+                    if b == b'\n' {
+                        return true;
+                    }
+                    if delim.len() == 1 {
+                        if b == delim[0] {
+                            state = Scan::FieldStart;
+                        }
+                    } else if b == delim[delim_match] {
+                        delim_match += 1;
+                        if delim_match == delim.len() {
+                            delim_match = 0;
+                            state = Scan::FieldStart;
+                        }
+                    } else {
+                        delim_match = usize::from(b == delim[0]);
+                    }
+                }
+                Scan::Quoted => {
+                    if b == quote {
+                        state = Scan::QuotedEnd;
+                    }
+                }
+                Scan::QuotedEnd => {
+                    if b == quote {
+                        state = Scan::Quoted;
+                    } else if b == b'\n' {
+                        return true;
+                    } else if b == delim[0] {
+                        if delim.len() == 1 {
+                            state = Scan::FieldStart;
+                        } else {
+                            delim_match = 1;
+                            state = Scan::Unquoted;
+                        }
+                    } else {
+                        delim_match = 0;
+                        state = Scan::Unquoted;
+                    }
+                }
+            }
+            false
+        };
+        const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+        let mut bom = if *index == 0 { 0 } else { 3 };
+        let mut data = Vec::new();
+        loop {
+            let buffer = reader.fill_buf()?;
+            if buffer.is_empty() {
+                break;
+            }
+            let mut used = buffer.len();
+            let mut ended = false;
+            for (i, &b) in buffer.iter().enumerate() {
+                if bom < 3 {
+                    if b == BOM[bom] {
+                        bom += 1;
+                        continue;
+                    }
+                    let matched = bom;
+                    bom = 3;
+                    for &prev in &BOM[..matched] {
+                        let _ = step(prev);
+                    }
+                }
+                if step(b) {
+                    used = i + 1;
+                    ended = true;
+                    break;
+                }
+            }
+            // At most two further bytes belong to a CRLF terminator, and
+            // three more to a leading BOM in the first record.
+            let slack = if *index == 0 { 5 } else { 2 };
+            if data.len() + used > limit.saturating_add(slack) {
+                return Err(format!("CSV record {} exceeds {limit} bytes", *index + 1).into());
+            }
+            data.extend_from_slice(&buffer[..used]);
+            reader.consume(used);
+            if ended {
+                break;
+            }
+        }
+        if *index == 0 && data.starts_with("\u{feff}".as_bytes()) {
+            data.drain(..3);
+        }
+        if data.is_empty() {
+            *self = Self::Eof;
+            return Ok(None);
+        }
+        *index += 1;
+        let n = *index;
+        let body =
+            data.len() - usize::from(data.ends_with(b"\n")) - usize::from(data.ends_with(b"\r\n"));
+        if body > limit {
+            return Err(format!("CSV record {n} exceeds {limit} bytes").into());
+        }
+        let text = String::from_utf8(data).map_err(|_| format!("CSV record {n}: invalid UTF-8"))?;
+        let record = dialect
+            .record(&text)
+            .map_err(|e| format!("CSV record {n}: {e}"))?;
+        Ok(Some(record))
+    }
+
+    fn call(name: &str, stream: &Value, limit: usize) -> Result<Value> {
+        let cursor = super::sync::handle::<Mutex<Self>>(stream);
+        let mut records = cursor.try_lock().map_err(|_| "file stream busy")?;
+        if name == "Fs.close_records" {
+            *records = Self::Closed;
+            return Ok(Value::Lit(Literal::Unit));
+        }
+        let (tag, fields) = match records.next(limit) {
+            Ok(Some(record)) => ("Some", vec![record]),
+            Ok(None) => ("None", vec![]),
+            Err(error) => {
+                *records = Self::Closed;
+                return Err(error);
+            }
+        };
+        Value::variant(tag, fields, Span::default()).map_err(|e| e.message.into())
+    }
+}
+
 impl Files {
     pub(super) fn open(
         base: &Path,
@@ -151,7 +347,13 @@ impl Files {
                 "read" => 0,
                 "create" => 1,
                 "modify" => 2,
-                _ => return Err(format!("unknown file permission '{name}'").into()),
+                _ => {
+                    return Err(format!(
+                        "unknown file permission '{name}'; {}",
+                        shiki_syntax::suggest::unknown_value(name, &["read", "create", "modify"])
+                    )
+                    .into());
+                }
             };
             if std::mem::replace(&mut allowed[slot], true) {
                 return Err(format!("duplicate file permission '{name}'").into());
@@ -241,6 +443,9 @@ impl Files {
         if matches!(name, "Fs.next" | "Fs.close") {
             return Lines::call(name, &args[0], limit);
         }
+        if matches!(name, "Fs.next_record" | "Fs.close_records") {
+            return Records::call(name, &args[0], limit);
+        }
         if matches!(name, "Fs.replace_text" | "Fs.replace_bytes") {
             let path = relative(text(&args[0]))?;
             let contents = if name == "Fs.replace_text" {
@@ -257,7 +462,7 @@ impl Files {
             return Ok(Value::Lit(Literal::Unit));
         }
         let dir = match name {
-            "Fs.lines" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
+            "Fs.lines" | "Fs.csv" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
             | "Fs.metadata" => &self.read,
             "Fs.remove" | "Fs.rename" | "Fs.append_text" => &self.modify,
             "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" => &self.create,
@@ -337,7 +542,7 @@ impl Files {
                     }
                 }
             }
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" => {
+            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" => {
                 if !dir.symlink_metadata(path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
@@ -347,6 +552,9 @@ impl Files {
                 }
                 if name == "Fs.lines" {
                     return Lines::open(file, args.get(1));
+                }
+                if name == "Fs.csv" {
+                    return Records::open(file, &args[1], &args[2]);
                 }
                 if name == "Fs.read_bytes" {
                     let limit = limit.min(standard::BYTE_LIMIT);

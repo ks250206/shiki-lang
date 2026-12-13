@@ -114,6 +114,18 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
                 Ok(V::Lit(L::Bool(hmac::verify(&key, &msg, &*tag).is_ok())))
             }
         }
+        "Crypto.hmac_sha512" | "Crypto.hmac_sha512_verify" => {
+            let key = input(&a[0], 1, LIMIT)?;
+            let msg = input(&a[1], 0, LIMIT)?;
+            let key = hmac::Key::new(hmac::HMAC_SHA512, &key);
+            if name == "Crypto.hmac_sha512" {
+                output(hmac::sign(&key, &msg).as_ref())
+            } else {
+                let mut tag = Zeroizing::new([0u8; 64]);
+                fill_fixed(&a[2], &mut tag)?;
+                Ok(V::Lit(L::Bool(hmac::verify(&key, &msg, &*tag).is_ok())))
+            }
+        }
         "Crypto.hkdf_sha256" => {
             let ikm = input(&a[0], 1, LIMIT)?;
             let salt = input(&a[1], 0, LIMIT)?;

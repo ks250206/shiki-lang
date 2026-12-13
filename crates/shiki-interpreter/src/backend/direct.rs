@@ -508,6 +508,28 @@ impl Direct<'_> {
             }
             Statement::Discard(e) => format!("let _={};", self.expr(e)?),
             Statement::Assert(e) if self.checked.ghost_clause(e) => String::new(),
+            // Failed comparisons show both operands, rendered as println does.
+            Statement::Assert(
+                e @ Expr {
+                    kind: ExprKind::Binary(op, l, r),
+                    ..
+                },
+            ) if crate::value::is_comparison(op) => {
+                let shown = |ty: &Ty| match ty {
+                    Ty::Array(item) => scalar(item).is_some(),
+                    _ => scalar(ty).is_some(),
+                };
+                if !shown(self.checked.type_at(l.span)?) {
+                    return self.miss(e.span, "an assertion comparing compound values");
+                }
+                let test = binary(&Ty::Bool, op, "lhs", "rhs", e.span)?;
+                format!(
+                    "{{let lhs={};let rhs={};if !({test}){{trap({},\"SHK-R003\",assertion({op:?},&lhs,&rhs))}}}}",
+                    self.expr(l)?,
+                    self.expr(r)?,
+                    location(e.span)
+                )
+            }
             Statement::Assert(e) => format!(
                 "if !({}){{trap({},\"SHK-R003\",\"assertion failed\")}}",
                 self.expr(e)?,

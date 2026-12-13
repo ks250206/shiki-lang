@@ -1,0 +1,85 @@
+-- records
+[["a","b"],["c","d"]]
+[["a","b"],["c","d"]]
+[["a","b"],["c","d"],["e","f"]]
+[["a,b","c"]]
+[["say \"hi\"","\""]]
+[["line1\nline2","cr\r\nlf"],["next","row"]]
+[[null,"","x",null]]
+[["a","b"],["﻿c","d"]]
+[]
+[[null]]
+[["a"],[null],["b"]]
+[[" a "," b "]]
+[["日本","語"],["🍎","😀,"]]
+-- malformed
+Err: CSV record 1: unexpected end of input
+Err: CSV record 1: unexpected quote or data after closing quote
+Err: CSV record 1: unexpected quote or data after closing quote
+Err: CSV record 1: expected LF after CR
+Err: CSV record 2: unexpected quote or data after closing quote
+-- dialects
+[["a","b;c","it's"]]
+[["a","b"],["c\td","e"]]
+[["α","β","γ→"]]
+-- typed
+[{"count":2,"level":0.25,"mark":"x","note":"hello","ok":true,"time":1.5},{"count":-7,"level":null,"mark":"\"","note":null,"ok":false,"time":-300.0}]
+Err: CSV record 2, level: expected finite F64
+[{"count":1,"level":null,"mark":"z","note":null,"ok":false,"time":2.0}]
+Err: missing CSV column "time/s"
+Err: CSV record 2: expected 6 columns, found 7
+Err: unknown CSV header "extra"
+[{"count":2,"level":null,"mark":"x","note":"n","ok":true,"time":1.0}]
+Err: CSV headers must be nonempty and unique
+Err: CSV headers must be nonempty and unique
+Err: missing CSV header
+[]
+Err: CSV record 2, time/s: expected finite F64
+Err: CSV record 2, time/s: expected finite F64
+Err: CSV record 2, count: expected signed 64-bit integer
+[{"count":-9223372036854775808,"level":null,"mark":"x","note":null,"ok":true,"time":1.0}]
+Err: CSV record 2, count: expected signed 64-bit integer
+Err: CSV record 2, ok: expected true or false
+Err: CSV record 2, mark: expected one character
+Err: CSV record 2, level: expected finite F64
+[{"count":2,"level":-0.125,"mark":"x","note":null,"ok":true,"time":1.5}]
+Err: CSV record 2, time/s: expected decimal comma
+[{"count":3,"level":null,"mark":"q","note":"n","ok":true,"time":2.5}]
+Err: CSV record 1: expected 6 columns, found 7
+[{"count":3,"level":null,"mark":"q","note":"n","ok":true,"time":2.5}]
+Err: CSV record 1: expected 6 columns, found 4
+-- options
+Err: invalid CSV delimiter or decimal separator
+Err: invalid CSV delimiter or decimal separator
+Err: CSV quote must differ from the delimiter
+Err: CSV quote must be ASCII punctuation
+Err: CSV quote must differ from the decimal separator
+Err: invalid CSV delimiter
+[{"name":"a|b","value":1}]
+-- encode
+["name,value\r\nplain,1\r\n\"\",\r\n\"a,b\",-2\r\n\"say \"\"hi\"\"\",\r\n\"two\nlines\",3\r\n\"cr\r\nlf\",4\r\n\"﻿bom\",5\r\n spaced ,6\r\n"]
+["plain,1\r\n\"\",\r\n\"a,b\",-2\r\n\"say \"\"hi\"\"\",\r\n\"two\nlines\",3\r\n\"cr\r\nlf\",4\r\n\"﻿bom\",5\r\n spaced ,6\r\n"]
+["﻿name;value\r\nplain;1\r\n\"\";\r\na,b;-2\r\n\"say \"\"hi\"\"\";\r\n\"two\nlines\";3\r\n\"cr\r\nlf\";4\r\n\"﻿bom\";5\r\n spaced ;6\r\n"]
+["name,value\r\nplain,1\r\n'',\r\n'a,b',-2\r\nsay \"hi\",\r\n'two\nlines',3\r\n'cr\r\nlf',4\r\n'﻿bom',5\r\n spaced ,6\r\n"]
+["name,value\r\n'it''s',1\r\n"]
+["name,value\r\n"]
+[""]
+Err: invalid CSV delimiter or decimal separator
+["time/s;count;ok;mark;note;level\r\n0,1;1;true;,;\"\";-1e-7\r\n"]
+Err(expected finite number or boolean)
+-- record
+{"name":"x","value":7}
+{"name":"","value":null}
+{"name":"","value":null}
+Err: missing CSV column "name"
+Err: CSV record: expected 2 columns, found 1
+Err: CSV column value: expected signed 64-bit integer
+Err: CSV headers must be nonempty and unique
+Err: unknown CSV header "other"
+{"name":"x","value":null}
+Err: missing CSV header
+{"name":"x","value":2}
+Err: CSV record: expected 2 columns, found 1
+{"name":"a\r\nb","value":9}
+Err(CSV headers must be nonempty and unique)
+Err(CSV headers must be nonempty and unique)

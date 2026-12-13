@@ -87,6 +87,47 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 
 キュー全体の上限は型付きでも 64 KiB です。文字列は UTF-8 のバイト数、数値などのスカラーとハンドルは各8バイト、配列や構造体では中身に加えて要素やフィールドごとに1バイトを数えます。1件だけで上限を超えると `Err` を返します。チャネルや値を持つロックを入れ子にするときは、循環参照や深すぎる参照を作る操作も `Err` になります。
 
+## 件数が実行時に決まるタスクをまとめて待つ
+
+`Task.join` は書いた数だけタスクを受け取ります。配列の要素ごとに同じ処理を走らせる場合は `await Task.all(items, limit, worker)` を使います。`worker` は引数1個の名前付き `async fn` で、各要素を一度ずつ受け取ります。`limit` は同時に動かすタスクの上限で、1〜32を指定します。範囲外の値は実行時に `SHK-R005` で停止します。
+
+```shiki
+async fn fetch_size(id: Int) -> Result[Int, String] effects { Async, Clock } {
+  (await Task.sleep(5 * (4 - id)))?
+  if id == 2 { Err("not found") } else { Ok(id * 100) }
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let sizes = await Task.all([1, 2, 3], 2, fetch_size)
+  for size in sizes {
+    println(size)
+  }
+  println(await Task.all([], 4, fetch_size))
+}
+```
+
+```text title="実行結果"
+Ok(100)
+Err(not found)
+Ok(300)
+[]
+```
+
+`limit` 件ずつ組にして実行し、組がすべて終わってから次の組を始めます。完了の順序にかかわらず、戻り値と標準出力は入力の順に並びます。空の配列には空の配列を返します。
+
+- `Err` は通常の戻り値として集め、ほかの要素の処理は続けます。
+- アサーション違反などで1つが異常終了すると、ほかのタスクに中止を伝え、全体が同じ診断で終わります。
+- ワーカーの効果（上の例では `Clock`）は呼び出し元でも宣言します。
+- 全体に期限を付けるときは `await Task.timeout(5000, Task.all(ids, 4, fetch_size))` のように包みます。
+
+| 使い分け | 操作 |
+| --- | --- |
+| 異なる処理を決まった数だけ並べて待つ | `Task.join(f(), g())` |
+| 同じ処理を配列の要素ごとに、同時実行数を抑えて待つ | `Task.all(items, limit, worker)` |
+| 最初に終わった1件だけを使う | `Task.select(f(), g())` |
+
+[コマンドラインツール](../cli-tools/#件数が実行時に決まる処理) でも、ファイルの一覧を処理する例で `Task.all` を使います。
+
 ## 複数の入力から1つ選ぶ
 
 `Channel.select` は同じ型のチャネルを1〜32個受け取り、先頭から調べて受信できた1件だけを取り出します。たとえば `Array[Channel[Event]]` を渡すと、成功時に `(Int, Option[Event])` が得られます。先頭の整数は0から始まる位置です。閉じたチャネルの `None` を受け取ったら、次の候補から外してください。

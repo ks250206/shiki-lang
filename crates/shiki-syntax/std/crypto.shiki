@@ -8,6 +8,16 @@ pub fn hmac_sha256_verify(key: Array[Int], message: Array[Int], tag: Array[Int])
   Crypto.hmac_sha256_verify(key, message, tag)
 }
 
+// HMAC-SHA-512 (RFC 4231) with a 64-byte tag.
+pub fn hmac_sha512(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  Crypto.hmac_sha512(key, message)
+}
+
+// Constant-time check of the full 64-byte tag; Ok(false) on mismatch.
+pub fn hmac_sha512_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  Crypto.hmac_sha512_verify(key, message, tag)
+}
+
 pub fn hkdf_sha256(ikm: Array[Int], salt: Array[Int], info: Array[Int], length: Int) -> Result[Array[Int], String] {
   Crypto.hkdf_sha256(ikm, salt, info, length)
 }

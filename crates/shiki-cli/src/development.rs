@@ -68,7 +68,13 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             return usage();
         };
         let Some(advice) = explain(&code) else {
-            eprintln!("unknown diagnostic code {code}");
+            // Codes are SHK- plus a category letter and three digits.
+            let known: Vec<String> = ('A'..='Z')
+                .flat_map(|c| (1..=99).map(move |n| format!("SHK-{c}{n:03}")))
+                .filter(|c| explain(c).is_some())
+                .collect();
+            let hint = shiki_syntax::suggest::did_you_mean(&code, known.iter().map(String::as_str));
+            eprintln!("unknown diagnostic code {code}{hint}");
             return ExitCode::FAILURE;
         };
         if opts.json {

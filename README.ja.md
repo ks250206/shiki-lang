@@ -103,7 +103,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
 | [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | MIR、ネイティブ・WASI のジェネレーター、defer と単一スレッドのタスク、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
-| [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | CSV 列の別名、宣言順、区切りと小数点の指定、列の型推定と JSON 入出力 | 往復変換と壊れた入力の拒否を検査 |
+| [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | CSV 列の別名、宣言順、区切り・引用符・小数点の指定、見出しのないファイル、ファイルのレコード単位の逐次読み込み（`std.csv`）、列の型推定と JSON の別名・既定値・未知キーの読み飛ばし | 往復変換、RFC 4180 に反する入力の拒否、ターゲット間のレコードの一致を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI・組立単位、接頭辞と温度の換算、物理定数、複素数、形状検査付き CPU テンソル | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 物理寸法、複数パネル、誤差棒・帯・等高線とヒートマップ、SVG・PDF・EPS・PNG・TIFF 出力 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
@@ -128,6 +128,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | Send 制約付き型付きチャネルと選択、値を保護する Mutex、セマフォ、Int・Bool・F64 のアトミック変数 | 中止時の資源解放と加算の範囲を検査 |
 | [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | TLS 付き HTTP/1.1・HTTP/2、接続元の許可、非同期ハンドラー、フォーム、HTML エスケープ、署名付き Cookie、静的ファイルと WebSocket | 証明書・接続先の権限・時間切れからの復帰を検査 |
 | [汎用ライブラリ](crates/shiki-interpreter/tests/crypto.rs) | `supported` | 正規表現、UUID、Latin-1・Windows-1252・Shift_JIS 復号、行ストリーム、環境変数、シード付き乱数と OS 乱数、暗号 | 既知の値・入力上限・権限拒否を検査 |
+| [ハッシュと識別子](crates/shiki-interpreter/tests/hash_ids.rs) | `supported` | 依存クレートなしの MD5・SHA-1（互換性専用）、SHA-2、SHA-3、BLAKE3、XXH64、XXH3-128、SipHash-2-4、HMAC と逐次ハッシュ、UUID v3/v4/v5、単調な ULID、偏りのない nanoid | RFC・FIPS・BLAKE3・xxHash・SipHash の公式ベクトルをインタプリタ、ネイティブ、Wasm で検査 |
 | [高精度数値計算](crates/shiki-interpreter/tests/standard.rs) | `supported` | v1.26 サイズ上限付き多倍長整数・有理数・十進数・外向き丸めの F64 区間 | 負の中間値の丸め・非正規数の包含・ゼロを含む区間の除算を検査 |
 | [動的形状の配列](crates/shiki-interpreter/tests/data_science.rs) | `supported` | CPU の F64 配列・ストライド付きビュー・ブロードキャスト・除算・行列積・単項演算・軸別集計 | 形状変更・負のステップ・不正な形状の組を検査 |
 | [表形式のデータ](crates/shiki-cli/tests/data_science.rs) | `supported` | 欠損付き Series・安定ソート・列編集・グループ集計・内部結合と左外部結合・PyArrow IPC と Parquet | 欠損を含む Arrow と Parquet の実ファイルを往復 |

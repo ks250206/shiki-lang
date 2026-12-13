@@ -77,7 +77,7 @@ Ok(7)
 
 ## 装置の列名と小数点に合わせる
 
-`@csv("time/s")` を付けると、Shiki では `time` というフィールド名を使いながら、CSV では `time/s` という見出しを読み書きできます。ラベルは空にできず、別名のないフィールドも含めて列ごとに異なる名前が必要です。JSON では引き続き Shiki のフィールド名を使います。
+`@csv("time/s")` を付けると、Shiki では `time` というフィールド名を使いながら、CSV では `time/s` という見出しを読み書きできます。ラベルは空にできず、別名のないフィールドも含めて列ごとに異なる名前が必要です。JSON のキーは `@csv` の影響を受けません。JSON で別の名前を使うには [`@json(rename = ...)`](#外部の-json-に合わせる) を付けます。
 
 ```shiki title="examples/instrument-csv.shiki"
 import std.data as data
@@ -111,6 +111,96 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 公開する構造体では `@csv("time/s") pub time: F64` と書きます。別名を付けてもフィールドの公開範囲は変わりません。列名や型が事前に分からない場合は [`std.data.read_csv` で列を推定](../data-science/) できます。
 
+## オプションで方言と列の対応を指定する
+
+`import std.csv` の `csv.Options` は、区切り・引用符・小数点・見出しの有無・BOM・未知の列の扱いをまとめたオプションです。`csv.options()` が RFC 4180 の既定で、`with_delimiter(';')` などで 1 項目ずつ変えます。`Csv.decode_options(text, opts)` と `Csv.encode_options(rows, opts)` は、`Csv.decode` と同じく戻り値の型から構造体を決めます。
+
+```shiki
+import std.csv
+
+struct Sample {
+  @csv("time/s") time: F64,
+  current: Option[F64],
+  note: Option[String],
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let opts = csv.options().with_delimiter(';').with_decimal(',').with_ignore_unknown(true)
+  let text = "\u{feff}time/s;operator;note\r\n0,5;A;\"\"\r\n1,5;B;\"two\nlines\"\r\n"
+  let rows: Array[Sample] = Csv.decode_options(text, opts)?
+  println(rows[0].current)
+  println(rows[0].note)
+  println(rows[1].note == Some("two\nlines"))
+  let output = Csv.encode_options(rows, opts.with_header(false))?
+  println(output.replace("\r\n", "|"))
+  let back: Array[Sample] = Csv.decode_options(output, opts.with_header(false))?
+  assert back == rows
+  Ok(())
+}
+```
+
+```text title="実行結果"
+None
+Some()
+true
+0,5;;""|1,5;;"two
+lines"|
+```
+
+- `delimiter` と `decimal` の規則は `std.data.CsvOptions` と同じです。小数点は `'.'` か `','` で、区切りとは異なる文字にします。`quote` は区切りとも小数点とも異なる ASCII の記号です。`csv.tsv()` はタブ区切りの既定です。
+- 見出しにない `Option` フィールドは、`Json.decode` で省略したキーと同じく全行 `None` になります。上の `current` がこの例です。見出しにない必須フィールドは `missing CSV column "time/s"`、フィールドのない列は `unknown CSV header "operator"` で拒否します。`with_ignore_unknown(true)` ではそうした列を読み飛ばします。重複した見出し、空の見出し、列数の違う行は常に `Err` です。
+- `with_header(false)` では見出しを読み書きせず、セルを宣言順のフィールドに対応させます。
+- 引用符のない空のセルは `None`、`""` は `Some("")` です。`Option[Int]` や `Option[F64]` の `""` は数値でないため `Err` になります。`NaN`、`inf`、範囲外の `Int` も `Err` です。
+- 読み込みでは先頭の BOM を常に取り除きます。`with_bom(true)` は書き出しの先頭に BOM を付けます。表計算ソフトで UTF-8 として開かせたい場合に使います。
+
+型を決めずにセルだけを取り出すには `Csv.records(text, opts)` を使います。見出しを含む全レコードを `Array[Array[Option[String]]]` で返します。
+
+## 大きな CSV を 1 行ずつ読む
+
+`csv.open(path, opts)` はファイルを開いて見出しを読み、`csv.next(reader)` のたびに次のレコードのセルを返します。引用符の中の改行は 1 つのレコードに含まれ、CRLF と LF もそのまま残ります。`Csv.decode_record(reader.header, cells, reader.options)` で 1 レコードを構造体に変換できます。ファイル全体を文字列にしないため、4 MiB を超えるファイルも読めます。
+
+```shiki
+import std.csv
+
+struct Reading { @csv("time/s") time: F64, value: Option[F64] }
+
+async fn mean(path: String) -> Result[F64, String] effects { Async, FileSystem } {
+  let reader = (await csv.open(path, csv.options()))?
+  let mut sum = 0.0
+  let mut count = 0
+  loop {
+    match (await csv.next(reader))? {
+      Some(cells) => {
+        let row: Reading = Csv.decode_record(reader.header, cells, reader.options)?
+        sum += row.value.unwrap_or(0.0)
+        count += 1
+      }
+      None => break
+    }
+  }
+  if count == 0 { return Err("no records") }
+  Ok(sum / count.to_f64())
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await mean("readings.csv"))
+}
+```
+
+```sh
+printf 'time/s,value\r\n0,1.5\r\n1,\r\n2,4.5\r\n' > readings.csv
+shiki run mean.shiki --policy files.json
+```
+
+`files.json` に読み取りの権限があれば `Ok(2)` を表示します。
+
+- 権限と対象は `fs.open_lines` と同じです。`read` の権限があるルート内の通常ファイルだけを開けます。
+- 1 レコードの改行を除くバイト数の上限は `file_limit`（既定 4 MiB）で、引用符の中の改行も含めて数えます。1 レコードのセルは 65,536 個までです。
+- 構文の誤りは `CSV record 3: unexpected end of input` のように、見出しを 1 番とするレコード番号を返します。誤り、ファイルの終わり、`csv.close(reader)` のいずれでもファイルを閉じ、その後の `csv.next` は `Err` です。
+- 型の誤りは `CSV column value: expected finite F64` のように列名を返します。行番号が要る場合は呼び出し側で数えてください。
+- `csv.read_all(path, opts, limit)` は見出し以外の全レコードを、件数の上限付きで返します。
+- 下位の操作 `Fs.csv(path, delimiter, quote)`、`Fs.next_record(stream)`、`Fs.close_records(stream)` も使えます。見出しを含むすべてのレコードを返します。
+
 ## JSON で構造体を往復する
 
 `Json.encode(value)` は `Result[String, String]` を返します。`Json.decode(text)` は戻り値や変数の型から読み込む形を決めます。失敗の説明は `String` です。
@@ -132,10 +222,45 @@ fn main() effects { Console } {
 {"label":"電池B","note":null,"state":{"Ready":[3]}}
 ```
 
-構造体はオブジェクト、配列とタプルは配列、列挙型はバリアント名をキーとするオブジェクトです。引数のない `Pending` は `{"Pending":[]}` です。`Option` フィールドは省略または `null` なら `None` です。未知のキー、重複キー、必須項目の欠落、型の不一致は `Err` になります。
+構造体はオブジェクト、配列とタプルは配列、列挙型はバリアント名をキーとするオブジェクトです。引数のない `Pending` は `{"Pending":[]}` です。`Option` フィールドは省略または `null` なら `None` です。未知のキー、重複キー、必須項目の欠落、型の不一致は `Err` になります。`Json.encode` はキーを名前の昇順に並べます。
+
+## 外部の JSON に合わせる
+
+Web API の応答のように、キーの綴りや項目の数を自分で決められない JSON には、フィールドの `@json(...)` と 2 つの関数を使います（[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md)）。
+
+```shiki
+struct User {
+  @json(rename = "user-id") id: Int,
+  name: String,
+  @json(default = []) tags: Array[String],
+  @json(default = 0.0) score: F64,
+  email: Option[String],
+}
+
+fn main() effects { Console } {
+  let text = "{\"name\":\"式\",\"user-id\":7,\"created\":\"2026-01-01\"}"
+  let strict: Result[User, String] = Json.decode(text)
+  println(strict)
+  let user: Result[User, String] = Json.decode_lenient(text)
+  println(user)
+  println(Json.encode_declared(user.unwrap_or(User { id: 0, name: "", tags: [], score: 0.0, email: None })))
+}
+```
+
+```text title="実行結果"
+Err(JSON byte 35: unknown field "created")
+Ok(User { email: None, id: 7, name: 式, score: 0, tags: [] })
+Ok({"user-id":7,"name":"式","tags":[],"score":0.0,"email":null})
+```
+
+- `@json(rename = "user-id")` は JSON のキーだけを変えます。読み書きの両方で `user-id` を使い、元の `id` というキーは受け付けません。外部名は空にできず、構造体の中で一意である必要があります。
+- `@json(default = ...)` はキーが無いときの値です。`Int`、`F64`、`Bool`、`Char`、`String` のリテラルと、配列の `[]` を書けます。式は書けません。`null` は値なので、`Option` でないフィールドに `null` があれば `Err` です。`Option` のフィールドは省略すると `None` になるため、既定値を書けません。
+- `Json.decode_lenient(text)` は構造体の未知のキーを読み飛ばします。読み飛ばす値も JSON として正しい必要があり、入れ子は 64 段まで、値の数は読み込み全体の上限に含まれます。`Json.decode` は従来どおり未知のキーを拒否します。
+- `Json.encode_declared(value)` はキーをフィールドの宣言順に並べます。`Json.encode` は従来どおり（別名があれば別名の）昇順です。
+- `@csv` と `@json` は 1 つのフィールドに両方書けます。CSV の見出しは `@csv`、JSON のキーは `@json` で決まります。
 
 ## 対応範囲
 
-変換部分は Playground、CLI のインタプリタ、ネイティブと Wasm の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。
+変換部分は Playground、CLI のインタプリタ、ネイティブと Wasm の各ターゲットで共通です。JavaScript ターゲットは `Json` と `Csv` に対応していません。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。詳細は [ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md) と [ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
 
 入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。具体化済みの型を使ってください。再帰型、二重の `Option`、関数、`Map`、`newtype` や物理量の直接変換には対応していません。制約付きの型を作るときは基底型に読み込み、`try_from` を呼びます。

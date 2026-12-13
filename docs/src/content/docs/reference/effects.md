@@ -54,9 +54,10 @@ Err(permission denied: Uuid.v4)
 
 | 目的 | API | 使い方 |
 | --- | --- | --- |
-| バイト列のダイジェスト | [std.hash](../std/#std-hash) | `sha256`、`sha512` は小文字の 16 進文字列を返します。鍵は使いません。 |
+| バイト列のダイジェスト | [std.hash](../std/#std-hash) | `sha256`、`sha512`、`sha3_256`、`blake3` は小文字の 16 進文字列を返します。`digest(algorithm, data)` で方式を選び、`hasher` で分割して処理します。MD5・SHA-1 は互換性専用です。 |
 | UUID v4 の生成 | `await Uuid.v4()` | OS の乱数を用いて生成済みの UUID 文字列を返します。 |
-| UUID v7 の構築 | [std.uuid](../std/#std-uuid) | `v7` に Unix 時刻のミリ秒と 10 バイトを渡します。関数内では乱数を取得しません。 |
+| UUID v7 の構築 | [std.uuid](../std/#std-uuid) | `v7` に Unix 時刻のミリ秒と 10 バイトを渡します。関数内では乱数を取得しません。`v5`・`v3` は名前空間と名前から決まります。 |
+| ULID と nanoid | [std.ulid](../std/#std-ulid)、[std.nanoid](../std/#std-nanoid) | `ulid.from_parts` と `nanoid.from_random` は時刻と乱数を引数で受け取ります。`ulid.new()` は `Clock` と `Random`、`nanoid.new()` は `Random` の効果を使います。 |
 | 学習実験の再現 | [std.nn](../std/#std-nn) | `uniform(seed, count)` は Park–Miller 法を使います。同じシードなら結果も同じです。暗号用途には使えません。 |
 
 ```shiki

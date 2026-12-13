@@ -54,7 +54,14 @@ impl Checked<'_> {
             .filter(|&name| {
                 !matches!(
                     name,
-                    "discrete" | "cnn" | "eis" | "inference" | "random" | "crypto" | "webform"
+                    "discrete"
+                        | "cnn"
+                        | "eis"
+                        | "inference"
+                        | "random"
+                        | "digest"
+                        | "crypto"
+                        | "webform"
                 )
             })
             .collect()
@@ -200,6 +207,7 @@ impl Checked<'_> {
                     "eis" => include_str!("standard/eis.rs"),
                     "inference" => include_str!("standard/inference.rs"),
                     "random" => include_str!("standard/random.rs"),
+                    "digest" => include_str!("standard/digest.rs"),
                     _ => unreachable!(),
                 };
                 writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();
@@ -542,6 +550,14 @@ impl Lower<'_> {
             }
             Statement::Discard(e) => format!("let _={};", self.expr(e)),
             Statement::Assert(e) if self.checked.globals.ghost_clause(e) => String::new(),
+            Statement::Assert(Expr {
+                kind: ExprKind::Binary(op, l, r),
+                span,
+            }) if crate::value::is_comparison(op) => format!(
+                "assertion({op:?},{},{},{span:?})?;",
+                self.expr(l),
+                self.expr(r)
+            ),
             Statement::Assert(e) => format!(
                 "guard({},\"SHK-R003\",\"assertion failed\",{:?})?;",
                 self.expr(e),

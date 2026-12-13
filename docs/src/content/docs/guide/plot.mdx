@@ -11,6 +11,20 @@ import MeasurementPlot from '../../../MeasurementPlot.astro'
 
 [Playground で図のコードを開く](../../playground/?example=plot)
 
+## 用途に合わせて出力を選ぶ
+
+`std.plot` の図は、確認用と論文用の 2 系統に分かれます。系列と軸の作り方（`plot.Axis`、`plot.scatter`、`plot.line` など）は共通で、最後に呼ぶ関数で用途が決まります。
+
+| 関数 | 返す値 | 向いている用途 |
+| --- | --- | --- |
+| `plot.show(title, panels)` | 対話表示用の JSON | Playground と Notebook で拡大・凡例の切り替え・値の確認をしながらデータを調べる |
+| `plot.svg(title, panels)` | 画面用の SVG 文字列 | 同じ図をファイルや Web ページに保存する |
+| `plot.publication(title, style, tiles)` | 寸法と書体を固定した図の JSON | 投稿用の図を作り、`shiki plot` で SVG・PDF・EPS・PNG・TIFF に書き出す |
+
+- まず `plot.show` で形を確かめ、図が決まったら同じ系列を `plot.trace` または `plot.stroke` で包み、`plot.axes` と `plot.tile` を経て `plot.publication` に渡す、という順番が基本です。`plot.show` の段（`plot.panel`）と `plot.publication` のタイル（`plot.tile`）は別の型なので、そのまま差し替えることはできません。
+- `plot.show` の図は画面に合わせて伸縮し、印刷寸法を持ちません。mm やインチ単位の大きさ、書体、pt 数、線幅、マーカーを指定したいときは `plot.publication` を使います。
+- `shiki plot` が受け付けるのは `plot.publication` の図だけです。`plot.show` の JSON を渡すと `expected a plot.publication figure` で失敗します。`plot.show` の図を画像にするには、ブラウザの「PNG に保存」か `plot.svg` を使います。
+
 ## 同じデータを複数の系列に使う
 
 この図は `examples/plot/chart.shiki` をブラウザで実行した結果です。電流を `Quantity[F64, Ampere]`、電圧を `Quantity[F64, Volt]` で扱います。`coordinates()` は**単位名と数値配列**を返すので、軸に同じ単位を二度書かずに済みます。裸の F64 の配列では単位名は空文字列です。

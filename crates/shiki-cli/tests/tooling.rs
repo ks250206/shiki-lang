@@ -131,7 +131,10 @@ fn formatted_samples_keep_behavior() {
         let formatted = shiki_syntax::format_source(&source).unwrap();
         assert_eq!(shiki_syntax::format_source(&formatted).unwrap(), formatted);
         let mut output = vec![];
-        let program = shiki_syntax::parse(&formatted).unwrap();
+        // Fixtures may import standard modules but no local files.
+        let program =
+            shiki_syntax::load(&formatted, |_, _| Err(std::io::ErrorKind::NotFound.into()))
+                .unwrap();
         shiki_interpreter::check(&program)
             .unwrap()
             .run(&mut output)

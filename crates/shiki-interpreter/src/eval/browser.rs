@@ -184,8 +184,21 @@ impl<'a> Vm<'a> {
                     *slot = new;
                 }
             }
+            Statement::Assert(test) if self.globals.ghost_clause(test) => {}
+            Statement::Assert(Expr {
+                kind: ExprKind::Binary(op, l, r),
+                span,
+            }) if crate::value::is_comparison(op) => {
+                portable::check(*span)?;
+                let left = self.suspend(l, env).await?;
+                let right = self.suspend(r, env).await?;
+                if !left.compare(op, &right, *span)? {
+                    let message = crate::value::assertion_failed(op, &left, &right);
+                    return Err(Diagnostic::new("SHK-R003", *span, message).into());
+                }
+            }
             Statement::Assert(test) => {
-                if !self.globals.ghost_clause(test) && !self.suspend(test, env).await?.truth() {
+                if !self.suspend(test, env).await?.truth() {
                     return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
                 }
             }

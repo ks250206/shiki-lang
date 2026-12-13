@@ -124,6 +124,8 @@ shiki run count.shiki --policy access.json
 {"files":{"root":"input","allow":["read"]},"file_limit":16777216}
 ```
 
+引用符の中に改行を含む CSV を 1 レコードずつ読むには `std.csv` の `csv.open` を使います。権限とレコードごとの上限は `Fs.lines` と同じです（[CSV を 1 行ずつ読む](../data-exchange/)）。
+
 `Fs.lines` では、改行を除く各行の変換前のバイト数に上限を適用します。各行が短ければ、既定の設定でも 4 MiB を超えるファイルを処理できます。`Fs.read_bytes` と `Fs.write_bytes` の上限は `file_limit` と 512 KiB の小さい方です。設定を変えても、ディレクトリへのアクセス許可や CSV などの形式ごとの制限は変わりません。
 
 ## 既存のファイルを変更する

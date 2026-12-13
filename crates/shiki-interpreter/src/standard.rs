@@ -7,6 +7,7 @@ mod common;
 mod compress;
 #[cfg(not(target_family = "wasm"))]
 mod crypto;
+mod digest;
 mod discrete;
 mod eis;
 mod evolution;
@@ -91,6 +92,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Plot" => "plot",
         "Raster" => "raster",
         "Safetensors" => "safetensors",
+        "Digest" | "Ident" => "digest",
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Compress" => "compress",
         "Regex" => "pattern",
@@ -225,12 +227,34 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Random.fill_poisson" => (vec![Int, Int, F64], pair(Array(Box::new(Int)))),
         "Random.fill_weighted" => (vec![Int, Int, floats()], pair(Array(Box::new(Int)))),
         "Random.fill_sample_indices" => (vec![Int, Int, Int], pair(Array(Box::new(Int)))),
-        "Crypto.hmac_sha256" | "Crypto.ed25519_sign" | "Crypto.password_hash" => {
-            (vec![bytes(), bytes()], bytes())
-        }
-        "Crypto.hmac_sha256_verify" | "Crypto.ed25519_verify" | "Crypto.password_verify" => {
-            (vec![bytes(), bytes(), bytes()], Bool)
-        }
+        "Crypto.hmac_sha256"
+        | "Crypto.hmac_sha512"
+        | "Crypto.ed25519_sign"
+        | "Crypto.password_hash" => (vec![bytes(), bytes()], bytes()),
+        "Crypto.hmac_sha256_verify"
+        | "Crypto.hmac_sha512_verify"
+        | "Crypto.ed25519_verify"
+        | "Crypto.password_verify" => (vec![bytes(), bytes(), bytes()], Bool),
+        "Digest.hash" => (vec![Str, Int, bytes()], bytes()),
+        "Digest.init" => (vec![Str, Int], bytes()),
+        "Digest.update" => (vec![bytes(), bytes()], bytes()),
+        "Digest.finish" => (vec![bytes()], bytes()),
+        "Digest.algorithm" => (vec![bytes()], Str),
+        "Digest.length" => (vec![bytes()], Int),
+        "Digest.hmac" => (vec![Str, bytes(), bytes()], bytes()),
+        "Digest.hmac_verify" => (vec![Str, bytes(), bytes(), bytes()], Bool),
+        "Digest.siphash24" => (vec![bytes(), bytes()], Int),
+        "Digest.blake3_keyed" => (vec![bytes(), bytes()], bytes()),
+        "Digest.blake3_derive_key" => (vec![Str, bytes()], bytes()),
+        "Digest.blake3_xof" => (vec![bytes(), Int], bytes()),
+        "Ident.ulid_encode" => (vec![bytes()], Str),
+        "Ident.ulid_decode" => (vec![Str], bytes()),
+        "Ident.ulid_new" => (vec![Int, bytes()], Str),
+        "Ident.ulid_next" => (vec![Str, Int, bytes()], Str),
+        "Ident.uuid_stamp" => (vec![bytes(), Int], bytes()),
+        "Ident.uuid_name" => (vec![Int, bytes(), bytes()], bytes()),
+        "Ident.nanoid_step" => (vec![Str, Int], Int),
+        "Ident.nanoid" => (vec![Str, Int, bytes()], Ty::Option(Box::new(Str))),
         "Crypto.hkdf_sha256" => (vec![bytes(), bytes(), bytes(), Int], bytes()),
         "Crypto.aes256gcm_seal" | "Crypto.aes256gcm_open" => {
             (vec![bytes(), bytes(), bytes(), bytes()], bytes())
@@ -367,6 +391,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
             "std.crypto requires the native interpreter",
         )),
         "random" => random::call(name, args, span),
+        "digest" => digest::call(name, args, span),
         "discrete" => discrete::call(name, args, span),
         "cnn" => cnn::call(name, args, span),
         "eis" => eis::call(name, args, span),

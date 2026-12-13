@@ -1,3 +1,4 @@
+mod csv;
 pub(crate) mod effects;
 mod ghost;
 mod shared;
@@ -475,7 +476,9 @@ fn infer_program<'a>(
             };
             holes.truncate(previous);
             let span = d.span;
-            if d.code != "SHK-N001" || !recovery.omitted.contains(&d.message) {
+            // Ignore a close-name hint: the name itself was omitted.
+            let name = d.message.split(';').next().unwrap_or_default();
+            if d.code != "SHK-N001" || !recovery.omitted.contains(name) {
                 errors.push(d);
             }
             if !recovery.skip(&f.body, span) {
@@ -634,6 +637,151 @@ fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
 }
 
 impl Checker<'_> {
+    /// Append a close-name suggestion to an unknown-name diagnostic for `n`.
+    /// Other diagnostics pass through unchanged.
+    fn suggest_name(&self, d: Diagnostic, n: &Name) -> Diagnostic {
+        if d.code != "SHK-N001" || d.span != n.span || d.message.contains(';') {
+            return d;
+        }
+        let hint = self.name_hint(&display_name(&n.text));
+        Diagnostic {
+            message: d.message + &hint,
+            ..d
+        }
+    }
+
+    fn name_hint(&self, target: &str) -> String {
+        let declared = self
+            .globals
+            .functions
+            .keys()
+            .chain(self.globals.operations.keys())
+            .map(|k| display_name(k));
+        if let Some((owner, member)) = target.rsplit_once('.') {
+            let builtin = crate::prelude::namespace_members(owner);
+            let prefix = format!("{owner}.");
+            let mut members: Vec<String> = builtin.iter().map(|m| (*m).to_owned()).collect();
+            members.extend(declared.filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned)));
+            members.extend(
+                self.globals
+                    .variants
+                    .iter()
+                    .filter(|(_, (o, _))| display_name(o) == owner)
+                    .map(|(tag, _)| tag.clone()),
+            );
+            if let Some(c) =
+                shiki_syntax::suggest::closest(member, members.iter().map(String::as_str))
+            {
+                return format!("; did you mean '{owner}.{c}'?");
+            }
+            // A small built-in namespace is listed in full.
+            if !builtin.is_empty() && builtin.len() <= 8 && !builtin.contains(&member) {
+                let all: Vec<String> = builtin.iter().map(|m| format!("{owner}.{m}")).collect();
+                let all: Vec<&str> = all.iter().map(String::as_str).collect();
+                return format!("; {}", shiki_syntax::suggest::one_of(&all));
+            }
+            return String::new();
+        }
+        if target == "std" {
+            return "; import a standard module first, as in 'import std.stats as stats'".into();
+        }
+        let mut names: Vec<String> = self
+            .locals
+            .iter()
+            .flat_map(|scope| scope.keys().cloned())
+            .collect();
+        names.extend(declared.filter(|k| !k.contains('.')));
+        names.extend(self.globals.variants.keys().cloned());
+        // Internal bindings are never spelled in source.
+        names.retain(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+        names.extend(
+            ["print", "println", "eprintln", "format"]
+                .iter()
+                .map(|s| (*s).to_owned()),
+        );
+        shiki_syntax::suggest::did_you_mean(target, names.iter().map(String::as_str))
+    }
+
+    /// `std.stats.mean(...)` without an import fails on the root `std`.
+    /// Name the module to import when the path starts with one.
+    fn module_hint(&self, d: Diagnostic, expr: &Expr) -> Diagnostic {
+        let mut path = vec![];
+        let mut root = expr;
+        while let ExprKind::Field(base, n) | ExprKind::Method(base, n, _) = &root.kind {
+            path.push(n.text.as_str());
+            root = base;
+        }
+        let ExprKind::Var(n) = &root.kind else {
+            return d;
+        };
+        if d.code != "SHK-N001" || d.span != n.span || path.is_empty() {
+            return d;
+        }
+        // `F64.pi` or `Map.neww()` on a built-in namespace.
+        if n.text != "std" {
+            let Some(member) = path.last() else {
+                return d;
+            };
+            if crate::prelude::namespace_members(&n.text).is_empty() {
+                return d;
+            }
+            let target = format!("{}.{member}", n.text);
+            let hint = self.name_hint(&target);
+            return Diagnostic {
+                message: format!("unknown name '{target}'{hint}"),
+                ..d
+            };
+        }
+        path.push("std");
+        path.reverse();
+        let modules = shiki_syntax::STANDARD_MODULES.iter().map(|(m, _)| *m);
+        let found = (2..=path.len())
+            .rev()
+            .map(|len| path[..len].join("."))
+            .find(|p| shiki_syntax::standard_module(p).is_some())
+            .or_else(|| {
+                let guess = path[..2].join(".");
+                shiki_syntax::suggest::closest(&guess, modules).map(str::to_owned)
+            });
+        let Some(module) = found else {
+            return d;
+        };
+        let alias = module.rsplit('.').next().unwrap_or("std");
+        Diagnostic {
+            message: format!(
+                "unknown name 'std'; import the module first: 'import {module} as {alias}'"
+            ),
+            ..d
+        }
+    }
+
+    /// An undefined method, with the closest method the receiver has.
+    fn unknown_method(&self, name: &Name, ty: &Ty) -> Diagnostic {
+        let d = invalid(name.span, &name.text, ty);
+        if ty.ambiguous() {
+            return d;
+        }
+        let mut methods: Vec<&str> = crate::prelude::METHODS
+            .iter()
+            .copied()
+            .filter(|m| crate::prelude::signature(ty, m, |_| Ty::Unit).is_some())
+            .collect();
+        if let Ty::Named(record, _) = ty {
+            methods.extend(
+                self.globals
+                    .methods
+                    .get(record)
+                    .into_iter()
+                    .flat_map(|m| m.keys().map(String::as_str)),
+            );
+        }
+        let hint = shiki_syntax::suggest::did_you_mean(&name.text, methods);
+        Diagnostic {
+            message: d.message + &hint,
+            ..d
+        }
+    }
+
     fn bind(&mut self, name: &Name, ty: Ty, mutable: bool) {
         if mutable && !self.globals.affine.is_empty() {
             self.inf.copy_required.push((
@@ -1374,6 +1522,17 @@ impl Checker<'_> {
                 Ty::Option(Box::new(Str)),
             ),
             "Fs.close" => ("FileSystem", vec![Ty::Resource("FileLines")], Ty::Unit),
+            "Fs.csv" => (
+                "FileSystem",
+                vec![Str, Ty::Char, Ty::Char],
+                Ty::Resource("CsvRecords"),
+            ),
+            "Fs.next_record" => (
+                "FileSystem",
+                vec![Ty::Resource("CsvRecords")],
+                Ty::Option(Box::new(Ty::Array(Box::new(Ty::Option(Box::new(Str)))))),
+            ),
+            "Fs.close_records" => ("FileSystem", vec![Ty::Resource("CsvRecords")], Ty::Unit),
             "Fs.write_text" | "Fs.replace_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
@@ -1432,7 +1591,20 @@ impl Checker<'_> {
                 ("Unsafe", params, result)
             }
             "C.abs" | "Wit.apply" => ("Unsafe", vec![Int], Int),
-            _ => return Err(expected()),
+            // A misspelled host operation is an unknown name, not a
+            // misplaced synchronous call.
+            _ => {
+                return Err(match n.text.split_once('.') {
+                    Some((owner, member))
+                        if !crate::prelude::namespace_members(owner).contains(&member)
+                            && !crate::prelude::namespace_members(owner).is_empty()
+                            && crate::standard::signature(&n.text).is_none() =>
+                    {
+                        self.suggest_name(unknown(n), n)
+                    }
+                    _ => expected(),
+                });
+            }
         };
         if !handlers.iter().any(|name| {
             effects::substitutions(name)
@@ -1502,12 +1674,20 @@ impl Checker<'_> {
                 args,
             );
         }
+        if matches!(
+            name.text.as_str(),
+            "Csv.decode_options" | "Csv.encode_options" | "Csv.decode_record" | "Csv.records"
+        ) {
+            return self.csv_options(name, args);
+        }
         let structured = crate::standard::is_format(&name.text);
         if structured
             || matches!(
                 name.text.as_str(),
                 "Json.encode"
                     | "Json.decode"
+                    | "Json.encode_declared"
+                    | "Json.decode_lenient"
                     | "Csv.encode"
                     | "Csv.decode"
                     | "Csv.encode_sorted"
@@ -1522,7 +1702,10 @@ impl Checker<'_> {
             arity(name, if dialect { 3 } else { 1 }, args.len())?;
             let data = self.inf.fresh();
             let encode = name.text.ends_with(".encode")
-                || matches!(name.text.as_str(), "Csv.encode_with" | "Csv.encode_sorted");
+                || matches!(
+                    name.text.as_str(),
+                    "Csv.encode_with" | "Csv.encode_sorted" | "Json.encode_declared"
+                );
             let input = if encode { &data } else { &Ty::String };
             if self.expect(&args[0], input)? == Ty::Never {
                 return Ok(Ty::Never);
@@ -1629,7 +1812,10 @@ impl Checker<'_> {
             self.definitions.insert(name.span, sig.function.name.span);
             self.instantiate_call(name, sig)?
         } else {
-            let (result, params) = self.globals.constructor(name, &mut self.inf, args.len())?;
+            let (result, params) = self
+                .globals
+                .constructor(name, &mut self.inf, args.len())
+                .map_err(|d| self.suggest_name(d, name))?;
             self.globals.check_constructor(&result, name.span)?;
             Ty::pure_fn(params, Box::new(result))
         };
@@ -1649,9 +1835,22 @@ impl Checker<'_> {
                 .cloned()
                 .ok_or_else(|| unknown(field));
         }
-        Ok(self
-            .globals
-            .specialize(owner, self.globals.field(record, field)?))
+        let ty = self.globals.field(record, field).map_err(|d| {
+            let fields = self.globals.records.get(record).into_iter().flatten();
+            let hint = shiki_syntax::suggest::did_you_mean(
+                &field.text,
+                fields.map(|(name, _)| name.as_str()),
+            );
+            if d.code == "SHK-N001" {
+                Diagnostic {
+                    message: d.message + &hint,
+                    ..d
+                }
+            } else {
+                d
+            }
+        })?;
+        Ok(self.globals.specialize(owner, ty))
     }
 
     fn handler_operation<'e>(&self, base: &'e Expr, name: &Name) -> Option<&'e Name> {
@@ -1738,7 +1937,21 @@ impl Checker<'_> {
         if let Ty::Named(record, _) = &ty
             && record != TUPLE
         {
-            return self.apply(name, self.field_type(&ty, name)?, args);
+            let field = self.field_type(&ty, name).map_err(|d| {
+                if d.code != "SHK-N001" || d.message.contains(';') {
+                    return d;
+                }
+                let methods = self.globals.methods.get(record).into_iter().flatten();
+                let hint = shiki_syntax::suggest::did_you_mean(
+                    &name.text,
+                    methods.map(|(m, _)| m.as_str()),
+                );
+                Diagnostic {
+                    message: d.message + &hint,
+                    ..d
+                }
+            })?;
+            return self.apply(name, field, args);
         }
         if matches!(ty, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..))
             && matches!(name.text.as_str(), "solve" | "least_squares")
@@ -1918,7 +2131,7 @@ impl Checker<'_> {
                     }
                     fresh
                 })
-                .ok_or_else(|| invalid(name.span, &name.text, &ty))?;
+                .ok_or_else(|| self.unknown_method(name, &ty))?;
                 let result = self.apply(name, signature, args)?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
@@ -2196,7 +2409,10 @@ impl Checker<'_> {
                 None if matches!(n.text.as_str(), "F64.PI" | "F64.E") => Ty::F64,
                 None if let Some(x) = self.globals.fixed_limit(&n.text) => Ty::Fixed(x.width()),
                 None => {
-                    let (owner, fields) = self.globals.constructor(n, &mut self.inf, 0)?;
+                    let (owner, fields) = self
+                        .globals
+                        .constructor(n, &mut self.inf, 0)
+                        .map_err(|d| self.suggest_name(d, n))?;
                     self.globals.check_constructor(&owner, n.span)?;
                     arity(n, fields.len(), 0)?;
                     owner
@@ -2216,7 +2432,9 @@ impl Checker<'_> {
                     args,
                 )?
             }
-            Method(base, name, args) => self.method(base, name, args)?,
+            Method(base, name, args) => self
+                .method(base, name, args)
+                .map_err(|d| self.module_hint(d, expr))?,
             Array(items) => {
                 let element = self.inf.fresh();
                 let mut diverges = false;
@@ -2300,7 +2518,7 @@ impl Checker<'_> {
                 }
             }
             Field(base, field) => {
-                let ty = self.expr(base)?;
+                let ty = self.expr(base).map_err(|d| self.module_hint(d, expr))?;
                 self.field_type(&ty, field)?
             }
             Unary(op, v) if op == "yield" => {

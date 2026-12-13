@@ -1,0 +1,92 @@
+module std.ulid
+
+// Universally Unique Lexicographically Sortable Identifiers: a 48-bit Unix
+// millisecond timestamp followed by 80 random bits, written as 26 Crockford
+// Base32 characters. Text order equals time order. Parsing accepts either
+// case and rejects I, L, O, U and values above 7ZZZZZZZZZZZZZZZZZZZZZZZZZ.
+pub struct ULID {
+  text: String,
+}
+
+pub fn parse(text: String) -> Result[ULID, String] {
+  Ok(ULID { text: Ident.ulid_encode(Ident.ulid_decode(text)?)? })
+}
+
+// Canonical uppercase form.
+pub fn format(id: ULID) -> String {
+  id.text
+}
+
+// 16 big-endian bytes: 6 timestamp bytes then 10 random bytes.
+pub fn bytes(id: ULID) -> Result[Array[Int], String] {
+  Ident.ulid_decode(id.text)
+}
+
+pub fn from_bytes(data: Array[Int]) -> Result[ULID, String] {
+  Ok(ULID { text: Ident.ulid_encode(data)? })
+}
+
+// The caller supplies time and 10 random bytes so this constructor stays pure.
+pub fn from_parts(millis: Int, random: Array[Int]) -> Result[ULID, String] {
+  Ok(ULID { text: Ident.ulid_new(millis, random)? })
+}
+
+// Unix milliseconds encoded in the first 48 bits.
+pub fn timestamp_millis(id: ULID) -> Int {
+  let raw = bytes(id).unwrap_or([])
+  let mut millis = 0
+  for b in raw.slice(0, 6).unwrap_or([]) { millis = (millis << 8) | b }
+  millis
+}
+
+// The 80-bit random component as 10 bytes.
+pub fn random_bytes(id: ULID) -> Array[Int] {
+  bytes(id).unwrap_or([]).slice(6, 16).unwrap_or([])
+}
+
+// A new ULID from the current time and 10 bytes of OS entropy.
+pub async fn new() -> Result[ULID, String] effects { Async, Clock, Random } {
+  let millis = (await Clock.now_millis())?
+  let random = (await Random.bytes(10))?
+  from_parts(millis, random)
+}
+
+// Monotonic generator state. Within one millisecond, or when the clock
+// moves backwards, the next ULID keeps the previous timestamp and adds one
+// to the previous random bits, so successive ULIDs strictly increase. After
+// 2^80 ULIDs in one millisecond the next call returns Err instead of
+// wrapping around. The value is immutable: `next` returns the new state.
+pub struct Monotonic {
+  previous: Option[ULID],
+}
+
+pub fn monotonic() -> Monotonic {
+  Monotonic { previous: None }
+}
+
+impl Monotonic {
+  pub fn last(self: Self) -> Option[ULID] { self.previous }
+
+  // Pure step: `random` (10 bytes) is used only when `millis` is later than
+  // the previous timestamp.
+  pub fn next(self: Self, millis: Int, random: Array[Int]) -> Result[(ULID, Monotonic), String] {
+    let id = match self.previous {
+      Some(prev) => ULID { text: Ident.ulid_next(prev.text, millis, random)? },
+      None => from_parts(millis, random)?,
+    }
+    Ok((id, Monotonic { previous: Some(id) }))
+  }
+}
+
+// Reads the clock and OS entropy, then advances `generator`.
+pub async fn next_monotonic(generator: Monotonic) -> Result[(ULID, Monotonic), String] effects { Async, Clock, Random } {
+  let millis = (await Clock.now_millis())?
+  let random = (await Random.bytes(10))?
+  generator.next(millis, random)
+}
+
+impl ULID {
+  pub fn to_string(self: Self) -> String { self.text }
+  pub fn to_bytes(self: Self) -> Result[Array[Int], String] { bytes(self) }
+  pub fn timestamp_millis(self: Self) -> Int { timestamp_millis(self) }
+}

@@ -325,7 +325,7 @@ type Rules<'a> = BTreeMap<&'a str, Option<Vec<Value>>>;
 
 impl Tools {
     fn authorize(&self, name: &str, shape: &Shape) -> Option<Rules<'_>> {
-        let Shape::Record(_, fields) = shape else {
+        let Shape::Record(_, fields, _) = shape else {
             return None;
         };
         if !(1..=64).contains(&name.len())

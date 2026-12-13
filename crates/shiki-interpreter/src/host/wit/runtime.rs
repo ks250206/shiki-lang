@@ -239,7 +239,7 @@ impl Layout {
                 _ => return Err("invalid WIT option".into()),
             }
             .map_err(|e| e.message)?,
-            (Kind::Record(_, fields), Shape::Record(name, members)) => {
+            (Kind::Record(_, fields), Shape::Record(name, members, _)) => {
                 let mut values = BTreeMap::new();
                 for f in fields {
                     let v =

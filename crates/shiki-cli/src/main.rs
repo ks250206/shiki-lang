@@ -278,13 +278,11 @@ fn main() -> ExitCode {
             "--all" if !all => all = true,
             "--explain" if !explain => explain = true,
             "--profile" if profile.is_none() => {
-                let Some(value) = args
-                    .next()
-                    .filter(|s| matches!(s.as_str(), "typed" | "checked" | "verified" | "strict"))
-                else {
-                    return usage();
-                };
-                profile = Some(value);
+                const PROFILES: &[&str] = &["typed", "checked", "verified", "strict"];
+                match args.next() {
+                    Some(value) if PROFILES.contains(&value.as_str()) => profile = Some(value),
+                    value => return invalid_value("--profile", value.as_deref(), PROFILES),
+                }
             }
             "--proof-terms" if !proof.terms => proof.terms = true,
             "--emit-lean" if !proof.lean => proof.lean = true,
@@ -309,7 +307,10 @@ fn main() -> ExitCode {
                 let Some(o) = args.next() else { return usage() };
                 output = Some(o);
             }
-            "--format" if args.next().as_deref() == Some("json") => json = true,
+            "--format" => match args.next() {
+                Some(value) if value == "json" => json = true,
+                value => return invalid_value("--format", value.as_deref(), &["json"]),
+            },
             "--format=json" => json = true,
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -323,7 +324,14 @@ fn main() -> ExitCode {
             "--stdio" if positional == ["lsp"] => continue,
             #[cfg(not(target_family = "wasm"))]
             "--lib" | "--path" => positional.push(arg),
-            _ if arg.starts_with('-') => return usage(),
+            _ if arg.starts_with('-') => {
+                let hint = if OPTIONS.contains(&arg.as_str()) {
+                    String::new()
+                } else {
+                    shiki_syntax::suggest::did_you_mean(&arg, OPTIONS.iter().copied())
+                };
+                return usage_error(&format!("unexpected option '{arg}'{hint}"));
+            }
             _ => positional.push(arg),
         }
     }
@@ -520,7 +528,13 @@ fn main() -> ExitCode {
         rest @ ..,
     ] = args.as_slice()
     else {
-        return usage();
+        return match args.first() {
+            Some(cmd) if !COMMANDS.contains(cmd) => {
+                let hint = shiki_syntax::suggest::did_you_mean(cmd, COMMANDS.iter().copied());
+                usage_error(&format!("unknown command '{cmd}'{hint}"))
+            }
+            _ => usage(),
+        };
     };
     #[cfg(target_family = "wasm")]
     if *cmd == "profile" {
@@ -598,16 +612,17 @@ fn line_column(source: &str, byte: usize) -> (usize, usize) {
     (row + 1, prefix.chars().count() + 1)
 }
 
+fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
+    json!({
+        "schemaVersion":DIAGNOSTIC_SCHEMA,"code":d.code,"severity":"error","message":d.message,
+        "span":{"file":path,"startByte":d.span.start,"endByte":d.span.end},
+        "suggestedFixes":[]
+    })
+}
+
 fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
     if json {
-        eprintln!(
-            "{}",
-            json!({
-                "schemaVersion":DIAGNOSTIC_SCHEMA,"code":d.code,"severity":"error","message":d.message,
-                "span":{"file":path,"startByte":d.span.start,"endByte":d.span.end},
-                "suggestedFixes":[]
-            })
-        );
+        eprintln!("{}", diagnostic_json(path, &d));
     } else {
         let (line, column) = line_column(source, d.span.start);
         eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
@@ -652,6 +667,86 @@ fn explain_native(
 fn usage() -> ExitCode {
     eprintln!("{HELP}");
     ExitCode::from(2)
+}
+
+/// Commands and options named in HELP, for close-name suggestions.
+const COMMANDS: &[&str] = &[
+    "run",
+    "check",
+    "test",
+    "prove",
+    "build",
+    "plot",
+    "wit-bindings",
+    "science",
+    "lint",
+    "doc",
+    "bench",
+    "debug",
+    "fuzz",
+    "explain",
+    "update",
+    "new",
+    "init",
+    "add",
+    "remove",
+    "publish",
+    "mirror",
+    "lock",
+    "sbom",
+    "profile",
+    "runtime",
+    "abi",
+    "compat",
+    "fmt",
+    "kernel",
+    "model",
+    "inspect",
+    "patch",
+    "notebook",
+    "mcp",
+    "lsp",
+    "repl",
+    "doctor",
+];
+const OPTIONS: &[&str] = &[
+    "--stdin",
+    "--locked",
+    "--offline",
+    "--registry",
+    "--policy",
+    "--seed",
+    "--timeout-ms",
+    "--all",
+    "--explain",
+    "--profile",
+    "--proof-terms",
+    "--emit-lean",
+    "--emit-certificate",
+    "--certificate",
+    "--target",
+    "--bindings",
+    "--format",
+    "--help",
+    "--version",
+    "--lib",
+    "--path",
+];
+
+/// One specific line ahead of the usage text.
+fn usage_error(message: &str) -> ExitCode {
+    eprintln!("error: {message}");
+    usage()
+}
+
+fn invalid_value(option: &str, value: Option<&str>, values: &[&str]) -> ExitCode {
+    let expected = shiki_syntax::suggest::one_of(values);
+    match value {
+        Some(value) => usage_error(&format!(
+            "invalid value '{value}' for '{option}'; {expected}"
+        )),
+        None => usage_error(&format!("missing value for '{option}'; {expected}")),
+    }
 }
 
 // Share diagnostic collection between the CLI and LSP. Re-parse only the
@@ -893,12 +988,49 @@ fn execute(
             checked.run_with(&mut io::stdout().lock(), &policy)?;
         }
         "test" => {
-            let count = checked.tests(&mut io::stdout().lock())?;
-            if json {
-                eprintln!("{}", json!({"schemaVersion":1,"passed":count}));
-            } else {
-                eprintln!("{count} test(s) passed");
+            let results = checked.run_tests(&mut io::stdout().lock());
+            let count = results.len();
+            let failures: Vec<_> = results
+                .into_iter()
+                .filter_map(|(name, result)| result.err().map(|d| (name, d)))
+                .collect();
+            let passed = count - failures.len();
+            if failures.is_empty() {
+                if json {
+                    eprintln!("{}", json!({"schemaVersion":1,"passed":passed}));
+                } else {
+                    eprintln!("{passed} test(s) passed");
+                }
+                return Ok(ExitCode::SUCCESS);
             }
+            // Report every failure, then one summary line (JSON lines with
+            // --format json, as `check --all` reports several diagnostics).
+            for (name, d) in &failures {
+                let (path, source) = &sources[d.span.file];
+                if json {
+                    let mut value = diagnostic_json(path, d);
+                    value["test"] = json!(name);
+                    eprintln!("{value}");
+                } else {
+                    eprintln!("test '{name}' failed");
+                    let (line, column) = line_column(source, d.span.start);
+                    eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
+                }
+            }
+            let names: Vec<&str> = failures.iter().map(|(name, _)| name.as_str()).collect();
+            if json {
+                eprintln!(
+                    "{}",
+                    json!({"schemaVersion":1,"passed":passed,"failed":failures.len(),"failures":names})
+                );
+            } else {
+                eprintln!(
+                    "{passed} test(s) passed, {} failed: {}",
+                    failures.len(),
+                    names.join(", ")
+                );
+            }
+            return Ok(ExitCode::FAILURE);
         }
         _ => {}
     }

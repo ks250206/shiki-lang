@@ -275,7 +275,7 @@ impl Layout {
             (Kind::List(t), Shape::Array(elem)) | (Kind::Maybe(t), Shape::Maybe(elem)) => {
                 t.matches(elem)
             }
-            (Kind::Record(name, fields), Shape::Record(path, members)) => {
+            (Kind::Record(name, fields), Shape::Record(path, members, _)) => {
                 path.rsplit("::").next() == Some(name.as_str())
                     && fields.len() == members.len()
                     && fields

@@ -39,3 +39,188 @@ pub fn fnv1a_32(data: Array[Int]) -> Result[Int, String] {
   }
   Ok(h)
 }
+
+// Algorithms for the unified `digest` and streaming `Hasher` APIs. Every
+// digest is returned in its canonical byte order: big-endian for xxHash.
+// Md5 and Sha1 are broken for collision resistance and exist only to read
+// legacy formats and checksums; never use them for signatures, passwords
+// or new integrity checks. Xxh64 and Xxh3_128 are fast non-cryptographic
+// checksums for trusted data and hash tables.
+pub enum Algorithm {
+  Md5,
+  Sha1,
+  Sha256,
+  Sha512,
+  Sha3_256,
+  Sha3_512,
+  Blake3,
+  Xxh64,
+  Xxh3_128,
+}
+
+// Stable lowercase name, e.g. "sha3-256" or "xxh3-128".
+pub fn name(algorithm: Algorithm) -> String {
+  match algorithm {
+    Md5 => "md5",
+    Sha1 => "sha1",
+    Sha256 => "sha256",
+    Sha512 => "sha512",
+    Sha3_256 => "sha3-256",
+    Sha3_512 => "sha3-512",
+    Blake3 => "blake3",
+    Xxh64 => "xxh64",
+    Xxh3_128 => "xxh3-128",
+  }
+}
+
+// Inverse of `name`; Err for an unknown name.
+pub fn algorithm(text: String) -> Result[Algorithm, String] {
+  for candidate in [Md5, Sha1, Sha256, Sha512, Sha3_256, Sha3_512, Blake3, Xxh64, Xxh3_128] {
+    if name(candidate) == text {
+      return Ok(candidate)
+    }
+  }
+  Err("unknown hash algorithm: " + text)
+}
+
+// Digest size in bytes.
+pub fn output_len(algorithm: Algorithm) -> Int {
+  match algorithm {
+    Md5 => 16,
+    Sha1 => 20,
+    Sha256 => 32,
+    Sha512 => 64,
+    Sha3_256 => 32,
+    Sha3_512 => 64,
+    Blake3 => 32,
+    Xxh64 => 8,
+    Xxh3_128 => 16,
+  }
+}
+
+// One-shot digest of up to the per-call byte limit (512 KiB, 64 KiB in the
+// browser interpreter). Use `hasher` for longer inputs.
+pub fn digest(algorithm: Algorithm, data: Array[Int]) -> Result[Array[Int], String] {
+  Digest.hash(name(algorithm), 0, data)
+}
+
+pub fn digest_hex(algorithm: Algorithm, data: Array[Int]) -> Result[String, String] {
+  bytes.hex(digest(algorithm, data)?)
+}
+
+pub fn digest_text(algorithm: Algorithm, text: String) -> Result[String, String] {
+  digest_hex(algorithm, bytes.utf8(text)?)
+}
+
+// Legacy compatibility only (RFC 1321): collisions are practical.
+pub fn md5(data: Array[Int]) -> Result[String, String] {
+  digest_hex(Md5, data)
+}
+
+// Legacy compatibility only (FIPS 180-4): collisions are practical.
+pub fn sha1(data: Array[Int]) -> Result[String, String] {
+  digest_hex(Sha1, data)
+}
+
+pub fn sha3_256(data: Array[Int]) -> Result[String, String] {
+  digest_hex(Sha3_256, data)
+}
+
+pub fn sha3_512(data: Array[Int]) -> Result[String, String] {
+  digest_hex(Sha3_512, data)
+}
+
+pub fn blake3(data: Array[Int]) -> Result[String, String] {
+  digest_hex(Blake3, data)
+}
+
+// BLAKE3 keyed hash (a MAC) with a secret 32-byte key; returns 32 bytes.
+pub fn blake3_keyed(key: Array[Int], data: Array[Int]) -> Result[Array[Int], String] {
+  Digest.blake3_keyed(key, data)
+}
+
+// BLAKE3 key derivation. `context` must be a hardcoded, globally unique,
+// application-specific string; `material` is the secret input key material.
+pub fn blake3_derive_key(context: String, material: Array[Int]) -> Result[Array[Int], String] {
+  Digest.blake3_derive_key(context, material)
+}
+
+// BLAKE3 extendable output of 1..=65536 bytes; the first 32 equal `blake3`.
+pub fn blake3_xof(data: Array[Int], length: Int) -> Result[Array[Int], String] {
+  Digest.blake3_xof(data, length)
+}
+
+// XXH64 as the two's-complement bits of an Int (`seed` likewise).
+pub fn xxh64(data: Array[Int], seed: Int) -> Result[Int, String] {
+  let raw = Digest.hash("xxh64", seed, data)?
+  let mut value = 0
+  for b in raw { value = (value << 8) | b }
+  Ok(value)
+}
+
+// XXH3 128-bit digest as 32 lowercase hex digits (high 64 bits first).
+pub fn xxh3_128(data: Array[Int], seed: Int) -> Result[String, String] {
+  bytes.hex(Digest.hash("xxh3-128", seed, data)?)
+}
+
+// SipHash-2-4 with a secret 16-byte key, for hash tables exposed to
+// untrusted keys. The 64-bit result is returned as the bits of an Int.
+pub fn siphash24(key: Array[Int], data: Array[Int]) -> Result[Int, String] {
+  Digest.siphash24(key, data)
+}
+
+// HMAC (RFC 2104) with Md5, Sha1, Sha256, Sha512, Sha3_256 or Sha3_512.
+// HMAC-MD5 and HMAC-SHA1 are for legacy protocols only.
+pub fn hmac(algorithm: Algorithm, key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  Digest.hmac(name(algorithm), key, message)
+}
+
+// Constant-time comparison of a full-length tag; Ok(false) on mismatch.
+pub fn hmac_verify(algorithm: Algorithm, key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  Digest.hmac_verify(name(algorithm), key, message, tag)
+}
+
+pub fn hmac_sha512(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  hmac(Sha512, key, message)
+}
+
+// Immutable streaming hasher. `update` returns the advanced hasher and
+// leaves the receiver unchanged, so a prefix can be hashed once and reused.
+// Each chunk is limited like `digest`; the whole stream may reach 2^61 - 1
+// bytes. The state is validated on every call and is not a secret store.
+pub struct Hasher {
+  kind: Algorithm,
+  state: Array[Int],
+}
+
+pub fn hasher(algorithm: Algorithm) -> Hasher {
+  Hasher { kind: algorithm, state: Digest.init(name(algorithm), 0).unwrap() }
+}
+
+// Seeded streaming hasher; only Xxh64 and Xxh3_128 accept a non-zero seed.
+pub fn hasher_seeded(algorithm: Algorithm, seed: Int) -> Result[Hasher, String] {
+  Ok(Hasher { kind: algorithm, state: Digest.init(name(algorithm), seed)? })
+}
+
+impl Hasher {
+  pub fn algorithm(self: Self) -> Algorithm { self.kind }
+
+  // Bytes absorbed so far.
+  pub fn len(self: Self) -> Int { Digest.length(self.state).unwrap_or(0) }
+
+  pub fn update(self: Self, data: Array[Int]) -> Result[Hasher, String] {
+    Ok(Hasher { kind: self.kind, state: Digest.update(self.state, data)? })
+  }
+
+  pub fn update_text(self: Self, text: String) -> Result[Hasher, String] {
+    self.update(bytes.utf8(text)?)
+  }
+
+  pub fn finish(self: Self) -> Result[Array[Int], String] {
+    Digest.finish(self.state)
+  }
+
+  pub fn finish_hex(self: Self) -> Result[String, String] {
+    bytes.hex(Digest.finish(self.state)?)
+  }
+}

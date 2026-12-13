@@ -139,3 +139,107 @@ fn synchronous_main_result_sets_the_exit_status() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
 }
+
+#[test]
+fn test_reports_every_failure_and_a_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("t.shiki");
+    fs::write(
+        &file,
+        "@test\nfn adds() { assert 1 + 1 == 3 }\n@test\nfn passes() { assert true }\n@test\nfn divides() { let z = 0\n let _ = 1 / z }\n",
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let out = shiki(&["test", path]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "test 'adds' failed\n{path}:2:20: error[SHK-R003]: assertion failed: left == right; left: 2, right: 3\n\
+             test 'divides' failed\n{path}:7:10: error[SHK-R002]: division by zero\n\
+             1 test(s) passed, 2 failed: adds, divides\n"
+        )
+    );
+    let out = shiki(&["test", path, "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let lines: Vec<Value> = out
+        .stderr
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["test"], "adds");
+    assert_eq!(lines[0]["code"], "SHK-R003");
+    assert_eq!(lines[1]["test"], "divides");
+    assert_eq!(
+        lines[2],
+        serde_json::json!({"schemaVersion":1,"passed":1,"failed":2,"failures":["adds","divides"]})
+    );
+}
+
+#[test]
+fn usage_errors_name_the_problem() {
+    let stderr = |args: &[&str]| {
+        let out = shiki(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let text = String::from_utf8(out.stderr).unwrap();
+        text.lines().next().unwrap().to_owned()
+    };
+    assert_eq!(
+        stderr(&["chek", "examples/factorial.shiki"]),
+        "error: unknown command 'chek'; did you mean 'check'?"
+    );
+    assert_eq!(
+        stderr(&["check", "--profle", "typed", "examples/factorial.shiki"]),
+        "error: unexpected option '--profle'; did you mean '--profile'?"
+    );
+    assert_eq!(
+        stderr(&["check", "--profile", "strct", "examples/factorial.shiki"]),
+        "error: invalid value 'strct' for '--profile'; expected one of 'typed', 'checked', 'verified' or 'strict'"
+    );
+    assert_eq!(
+        stderr(&["check", "--format", "yaml", "examples/factorial.shiki"]),
+        "error: invalid value 'yaml' for '--format'; expected 'json'"
+    );
+    let out = shiki(&["explain", "shk-n001"]);
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "unknown diagnostic code shk-n001; did you mean 'SHK-N001'?\n"
+    );
+}
+
+#[test]
+fn policy_errors_list_valid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    let run = |text: &str| {
+        fs::write(&policy, text).unwrap();
+        let out = shiki(&[
+            "run",
+            "examples/factorial.shiki",
+            "--policy",
+            policy.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(
+        run(r#"{"files":{"root":".","allow":["write"]}}"#).ends_with(
+            "error[SHK-I005]: unknown file permission 'write'; expected one of 'read', 'create' or 'modify'\n"
+        )
+    );
+    assert!(
+        run(r#"{"redd_root":"."}"#).ends_with("; did you mean 'read_root'?\n"),
+        "unknown policy fields name the closest field"
+    );
+}
+
+#[test]
+fn plot_help_names_external_tools() {
+    let out = shiki(&["plot", "--help"]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("pdf, eps, png    Inkscape 1.x as `inkscape` on PATH."));
+    assert!(text.contains("plot.publication"));
+}

@@ -129,7 +129,7 @@ fn to_json_value(shape: &Shape, value: &V, bytes: &mut usize) -> Data<serde_json
             }
             J::Array(out)
         }
-        (Shape::Record(_, fields), V::Record(_, values, _)) => {
+        (Shape::Record(_, fields, _), V::Record(_, values, _)) => {
             charge(bytes, 2)?;
             let mut map = Map::with_capacity(fields.len());
             for ((k, field), v) in fields.iter().zip(values.values()) {
@@ -215,7 +215,7 @@ fn from_json_value(shape: &Shape, value: &serde_json::Value, remaining: &mut usi
             }
             _ => Err("expected tuple array".into()),
         },
-        Shape::Record(name, fields) => match value {
+        Shape::Record(name, fields, _) => match value {
             J::Object(map) => {
                 let mut values = BTreeMap::new();
                 for (k, v) in map {
@@ -270,7 +270,7 @@ fn from_toml_table(shape: &Shape, table: &toml::Table, remaining: &mut usize) ->
     }
     count(remaining)?;
     match shape {
-        Shape::Record(name, fields) => {
+        Shape::Record(name, fields, _) => {
             let mut values = BTreeMap::new();
             for (k, v) in table {
                 let field = fields.get(k).ok_or_else(|| unknown("field", k))?;

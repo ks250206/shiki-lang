@@ -6,7 +6,7 @@ pub use format::format_source;
 mod lexer;
 mod link;
 mod parser;
-pub use link::{load, load_package, standard_module, with_standard_module};
+pub use link::{STANDARD_MODULES, load, load_package, standard_module, with_standard_module};
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{
@@ -16,6 +16,7 @@ pub use parser::{
 pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
 
 mod core_types;
+pub mod suggest;
 pub use core_types::*;
 
 #[derive(Debug)]
@@ -300,6 +301,22 @@ pub struct Struct {
     pub fields: Vec<(Name, Type)>,
     /// Explicit CSV labels keyed by the local field name.
     pub csv_names: std::collections::BTreeMap<String, String>,
+    /// JSON wire attributes keyed by the local field name (ADR 0078).
+    pub json: std::collections::BTreeMap<String, JsonAttrs>,
+}
+
+/// `@json(rename = "key", default = literal)` on one record field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JsonAttrs {
+    pub rename: Option<String>,
+    pub default: Option<JsonDefault>,
+}
+
+/// A closed, side-effect-free default: a scalar literal or `[]`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonDefault {
+    Value(Literal),
+    EmptyArray,
 }
 
 #[derive(Debug)]

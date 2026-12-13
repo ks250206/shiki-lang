@@ -593,6 +593,8 @@ fn typed_services_are_opaque_and_require_both_effects() {
         r#"struct AiStream {} async fn f() effects { Async,Network,LLM } { let _ = await Ai.cancel(AiStream {}) }"#,
         r#"async fn f() -> Result[Int,String] effects {Async,LLM,Network} { await Ai.tool("t","q") }"#,
         r#"struct Args { stations: Array[Int] } async fn f() -> Result[Args,String] effects {Async,LLM,Network} { await Ai.tool("t","q") }"#,
+        r#"struct Args { @json(rename = "s") station: String } async fn f() -> Result[Args,String] effects {Async,LLM,Network} { await Ai.tool("t","q") }"#,
+        r#"struct Args { @json(default = "x") station: String } async fn f() -> Result[Args,String] effects {Async,LLM,Network} { await Ai.tool("t","q") }"#,
         r#"async fn f() effects {Async,LLM,Network} { let a = await Ai.tool("t","q") }"#,
     ] {
         let program = parse(source).unwrap();

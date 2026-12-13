@@ -30,7 +30,72 @@ pub async fn v4() -> Result[UUID, String] effects { Async, Random } {
   parse(value?)
 }
 
+// Version 4 from 16 caller-supplied random bytes (RFC 9562 section 5.4):
+// the version nibble becomes 4 and the variant bits 10, so 122 bits remain
+// random. Pass bytes from a cryptographically secure source such as
+// `await Random.bytes(16)`; `v4()` does that for you.
+pub fn v4_from(random: Array[Int]) -> Result[UUID, String] {
+  from_bytes(Ident.uuid_stamp(random, 4)?)
+}
+
+// Name-based version 5 (SHA-1, RFC 9562 section 5.5). The same namespace
+// and name always give the same UUID; it is not secret and not random.
+pub fn v5(namespace: UUID, name: Array[Int]) -> Result[UUID, String] {
+  from_bytes(Ident.uuid_name(5, Uuid.bytes(namespace.canonical)?, name)?)
+}
+
+// Name-based version 3 (MD5, RFC 9562 section 5.3). Prefer v5 for new
+// identifiers; v3 exists to reproduce identifiers issued by other systems.
+pub fn v3(namespace: UUID, name: Array[Int]) -> Result[UUID, String] {
+  from_bytes(Ident.uuid_name(3, Uuid.bytes(namespace.canonical)?, name)?)
+}
+
+// `name` is encoded as UTF-8, e.g. `v5(namespace_dns(), "example.com")`.
+pub fn v5_text(namespace: UUID, name: String) -> Result[UUID, String] {
+  v5(namespace, Bytes.utf8(name)?)
+}
+
+pub fn v3_text(namespace: UUID, name: String) -> Result[UUID, String] {
+  v3(namespace, Bytes.utf8(name)?)
+}
+
+// All 128 bits zero (RFC 9562 section 5.9).
+pub fn nil() -> UUID {
+  UUID { canonical: "00000000-0000-0000-0000-000000000000" }
+}
+
+// All 128 bits one (RFC 9562 section 5.10).
+pub fn max() -> UUID {
+  UUID { canonical: "ffffffff-ffff-ffff-ffff-ffffffffffff" }
+}
+
+// Predefined namespaces from RFC 9562 section 6.6.
+pub fn namespace_dns() -> UUID {
+  UUID { canonical: "6ba7b810-9dad-11d1-80b4-00c04fd430c8" }
+}
+
+pub fn namespace_url() -> UUID {
+  UUID { canonical: "6ba7b811-9dad-11d1-80b4-00c04fd430c8" }
+}
+
+pub fn namespace_oid() -> UUID {
+  UUID { canonical: "6ba7b812-9dad-11d1-80b4-00c04fd430c8" }
+}
+
+pub fn namespace_x500() -> UUID {
+  UUID { canonical: "6ba7b814-9dad-11d1-80b4-00c04fd430c8" }
+}
+
+// The version nibble: 0 for nil, 15 for max, otherwise 1..8.
+pub fn version(id: UUID) -> Int {
+  match id.canonical.get(14) {
+    Some(c) => c.to_digit(16).unwrap_or(0),
+    None => 0,
+  }
+}
+
 impl UUID {
   pub fn to_string(self: Self) -> String { self.canonical }
   pub fn to_bytes(self: Self) -> Result[Array[Int], String] { Uuid.bytes(self.canonical) }
+  pub fn version(self: Self) -> Int { version(self) }
 }

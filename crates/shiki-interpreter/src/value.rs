@@ -509,6 +509,29 @@ impl Value {
         }))
     }
 
+    /// A comparison by reference, so a failed assertion can still show
+    /// both operands. Equal to `binary(op, other).truth()`.
+    pub fn compare(&self, op: &str, other: &Value, span: Span) -> Fallible<bool> {
+        use Literal::*;
+        use Value::Lit;
+        let order = match (self, other) {
+            _ if op == "==" || op == "!=" => return Ok((self == other) == (op == "==")),
+            (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(b),
+            (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(b),
+            (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(b),
+            (Lit(Float(a)), Lit(Float(b))) => a.partial_cmp(b),
+            (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(b),
+            (Lit(String(a)), Lit(String(b))) => a.partial_cmp(b),
+            _ => return Ok(self.clone().binary(op, other.clone(), span)?.truth()),
+        };
+        Ok(order.is_some_and(|o| match op {
+            "<" => o.is_lt(),
+            "<=" => o.is_le(),
+            ">" => o.is_gt(),
+            _ => o.is_ge(),
+        }))
+    }
+
     pub fn binary(self, op: &str, other: Value, span: Span) -> Fallible<Value> {
         use Literal::*;
         use Value::Lit;
@@ -606,6 +629,59 @@ impl Value {
             _ => unreachable!("checked binary operator"),
         }))
     }
+}
+
+/// The comparisons whose failed assertion reports both operands.
+pub fn is_comparison(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
+}
+
+/// Characters of each operand shown by a failed assertion. Every backend
+/// renders operands as println does and cuts them at this length.
+pub const ASSERTION_PREVIEW: usize = 80;
+
+/// Stops formatting once the preview is full, so a large operand is never
+/// rendered in full.
+struct Preview {
+    text: String,
+    chars: usize,
+    cut: bool,
+}
+
+impl fmt::Write for Preview {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            if self.chars == ASSERTION_PREVIEW {
+                self.cut = true;
+                return Err(fmt::Error);
+            }
+            self.text.push(c);
+            self.chars += 1;
+        }
+        Ok(())
+    }
+}
+
+fn preview(value: &dyn fmt::Display) -> String {
+    let mut out = Preview {
+        text: String::new(),
+        chars: 0,
+        cut: false,
+    };
+    let _ = fmt::write(&mut out, format_args!("{value}"));
+    if out.cut {
+        out.text.push_str("...");
+    }
+    out.text
+}
+
+/// `assertion failed: left == right; left: 1, right: 2`.
+pub fn assertion_failed(op: &str, left: &dyn fmt::Display, right: &dyn fmt::Display) -> String {
+    format!(
+        "assertion failed: left {op} right; left: {}, right: {}",
+        preview(left),
+        preview(right)
+    )
 }
 
 #[cfg(test)]

@@ -53,4 +53,14 @@ fn zero_input() {
 shiki test arithmetic.shiki
 ```
 
-宣言順にテストが実行され、成功した数が標準エラーに表示されます。失敗するとその時点で停止し、該当する式の位置を報告します。
+宣言順にテストが実行され、成功した数が標準エラーに `2 test(s) passed` のように表示されます。失敗したテストがあっても残りのテストを続けて実行し、失敗ごとにテスト名と診断を、最後に件数と失敗したテスト名をまとめて表示します。終了コードは `1` です。次の出力は `zero_input` の期待値を `1` に書き換えた場合です。
+
+```text
+test 'zero_input' failed
+arithmetic.shiki:10:10: error[SHK-R003]: assertion failed: left == right; left: 0, right: 1
+1 test(s) passed, 1 failed: zero_input
+```
+
+`assert` の条件が `==`、`!=`、`<`、`<=`、`>`、`>=` の比較なら、診断に左辺と右辺の値を `println` と同じ形式で表示します。長い配列や文字列は各 80 文字で切り、`...` を付けます。比較以外の条件では従来どおり `assertion failed` だけを表示します。この表示はインタプリタ、ネイティブ、Wasm、JavaScript のどの実行先でも同じです。
+
+`--format json` では、失敗ごとに診断の JSON に `"test"` を加えた行を出力し、最後に `{"failed":1,"failures":["zero_input"],"passed":1,"schemaVersion":1}` のような要約を出力します。すべて成功した場合の出力は `{"passed":2,"schemaVersion":1}` です。

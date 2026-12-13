@@ -6,6 +6,51 @@ fn trap(at:&str, code:&str, message:impl Display)->! {
     eprintln!("{at}: error[{code}]: {message}");
     std::process::exit(1)
 }
+// Render assertion operands as println does, cut at the length the other
+// backends use (value::ASSERTION_PREVIEW).
+trait Show { fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result; }
+macro_rules! show { ($($t:ty),*) => {$(impl Show for $t {
+    fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { Display::fmt(self, f) }
+})*} }
+show!(i64, f64, bool, char, String);
+impl Show for () {
+    fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("()") }
+}
+impl<T:Show> Show for Rc<Vec<T>> {
+    fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("[")?;
+        for (i, x) in self.iter().enumerate() {
+            if i > 0 { f.write_str(", ")?; }
+            x.show(f)?;
+        }
+        f.write_str("]")
+    }
+}
+struct Shown<'a, T:Show>(&'a T);
+impl<T:Show> Display for Shown<'_, T> {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { self.0.show(f) }
+}
+struct Preview { text:String, chars:usize, cut:bool }
+impl std::fmt::Write for Preview {
+    fn write_str(&mut self, s:&str)->std::fmt::Result {
+        for c in s.chars() {
+            if self.chars == 80 { self.cut = true; return Err(std::fmt::Error); }
+            self.text.push(c);
+            self.chars += 1;
+        }
+        Ok(())
+    }
+}
+fn preview<T:Show>(value:&T)->String {
+    let mut out = Preview { text:String::new(), chars:0, cut:false };
+    let _ = std::fmt::write(&mut out, format_args!("{}", Shown(value)));
+    if out.cut { out.text.push_str("..."); }
+    out.text
+}
+#[cold]
+fn assertion<T:Show>(op:&str, l:&T, r:&T)->String {
+    format!("assertion failed: left {op} right; left: {}, right: {}", preview(l), preview(r))
+}
 fn enter(depth:usize, at:&str) {
     if depth >= 512 {
         trap(at,"SHK-R005","call depth limit exceeded")
