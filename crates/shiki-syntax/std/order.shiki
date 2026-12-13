@@ -1,0 +1,23 @@
+module std.order
+
+// Descending and multi-key ordering for sorted, sort_by_key, min_by_key,
+// max_by_key, binary_search_by_key, top_k_by_key and bottom_k_by_key.
+// An ordered key is a number, Bool, Char, String, a tuple of ordered keys
+// (compared field by field from the left) or a Reverse of an ordered key.
+
+// Compares the wrapped key in the opposite direction, so
+// `xs.sort_by_key(fn(p: Person) { (p.team, order.Reverse(p.score)) })`
+// sorts by team ascending, then by score descending. Equality is unchanged,
+// and NaN, which sorts after every other number, sorts first inside Reverse.
+pub enum Reverse[T] {
+  Reverse(T),
+}
+
+impl[T] Reverse[T] {
+  // The wrapped key.
+  pub fn value(self: Self) -> T {
+    match self {
+      Reverse(x) => x,
+    }
+  }
+}

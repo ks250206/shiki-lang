@@ -127,6 +127,10 @@ fn main() effects { Console } {
 | つなげる | `push(x)`、`concat(ys)`、`extend(ys)` | `chain(it)` |
 | 間引く | ― | `step_by(n)` |
 | 並べ替え | `sorted()`、`sort_by(f)`、`sort_by_key(f)` | ―（`collect()` してから） |
+| 整列済みの配列を探す | `binary_search(x)`、`binary_search_by_key(k, f)` | ―（`collect()` して並べ替えてから） |
+| 上位・下位 `k` 件 | `top_k(k)`、`bottom_k(k)`、`top_k_by_key(k, f)`、`bottom_k_by_key(k, f)` | 同じ名前（1回の走査で `k` 件だけ保持し、配列を返す） |
+| 条件で2つに分ける | `partition(p)` | `partition(p)`（走査して配列の組を返す） |
+| 連続する同じキーをまとめる | `group_by_key(f)` | `group_by_key(f)`（走査して配列を返す） |
 | 重複を除く | `dedup()`、`unique()` | ―（`collect()` してから） |
 | 部分配列に区切る | `windows(n)`、`chunks(n)` | ―（`collect()` してから） |
 | 探す | `contains(x)`、`index_of(x)` | `any`、`all`、`find`、`position`、`find_map` |
@@ -138,12 +142,64 @@ fn main() effects { Console } {
 ```text title="診断"
 method 'len' is not defined for Iterator[Int]; an Iterator has no stored length; use .count() to traverse it, or .collect() to materialize an Array
 method 'sort_by_key' is not defined for Iterator[Row]; sort_by_key needs every element at once; call .collect() first to materialize a finite Array explicitly
+method 'binary_search' is not defined for Iterator[Int]; binary_search needs random access to a sorted Array; call .collect() first, then sort it
 method 'map' is not defined for Array[Int]; map is a lazy Iterator method; call .iter() first, then .collect() for an Array
 method 'rev' is not defined for Array[Int]; use .reverse() for a reversed Array, or .iter().rev() to stay lazy
 indexing is not defined for Iterator[Int]; use .nth(i), or .collect() to materialize an Array
 ```
 
 変換を何段も重ねるときは `xs.iter()` から始めて最後に1回だけ `collect()` すると、途中の配列を作りません。結果を何度も使う、長さや添字が必要、並べ替える、といった場合は配列のまま扱います。
+
+## 並べ替えの補助
+
+`std.order` の `Reverse` でキーを包むと、その部分だけ逆順に並びます。タプルのキーは左の要素から順に比べるので、`(p.team, order.Reverse(p.score))` はチーム名の昇順、同じチームの中では点数の降順です。キーが等しい要素は元の順序を保ちます。
+
+```shiki
+import std.order
+
+struct Player { name: String, team: String, score: Int }
+
+fn names(ps: Array[Player]) -> Array[String] {
+  ps.iter().map(fn(p: Player) { p.name }).collect()
+}
+
+fn main() effects { Console } {
+  let ps = [
+    Player { name: "ana", team: "red", score: 7 },
+    Player { name: "bo", team: "blue", score: 9 },
+    Player { name: "cy", team: "red", score: 9 },
+    Player { name: "di", team: "blue", score: 7 },
+  ]
+  let key = fn(p: Player) { (p.team, order.Reverse(p.score)) }
+  let ranked = ps.sort_by_key(key)
+  println(names(ranked))
+  println(ranked.binary_search_by_key(("red", order.Reverse(7)), key))
+  println(names(ps.top_k_by_key(2, fn(p: Player) { p.score })))
+  let xs = [5, 1, 4, 1, 5, 9, 2, 6]
+  println((xs.top_k(3), xs.bottom_k(3)))
+  let sorted = xs.sorted()
+  println((sorted.binary_search(5), sorted.binary_search(3)))
+  println(xs.partition(fn(x: Int) { x % 2 == 0 }))
+  println(sorted.group_by_key(fn(x: Int) { x / 4 }))
+}
+```
+
+```text title="実行結果"
+[bo, di, cy, ana]
+Ok(3)
+[bo, cy]
+([9, 6, 5], [1, 1, 2])
+(Ok(4), Err(3))
+([4, 2, 6], [5, 1, 1, 5, 9])
+[(0, [1, 1, 2]), (1, [4, 5, 5, 6]), (2, [9])]
+```
+
+- 順序を持つキーは数値、`Bool`、`Char`、`String`、それらのタプル、`order.Reverse` で包んだキーです。`sorted`、`sort_by_key`、`min_by_key`、`max_by_key` と下の補助はすべてこの順序を使います。浮動小数点数は `-0.0` が `0.0` の前、NaN がすべての数の後ろです。`<` などの比較演算子は今までどおり数値・文字・文字列だけに使えます。
+- `binary_search(x)` は昇順に並んだ配列から `x` を探し、見つかれば `Ok(添字)`、なければ挿入すれば順序が保たれる位置を `Err(添字)` で返します。同じ値が複数あるときは最も左の添字です。`binary_search_by_key(k, f)` は `f` で取り出したキーで探し、`f` は調べる位置でだけ（最大で約 log2(長さ) 回）呼ばれます。配列が同じ順序で並んでいないときの結果は意味を持ちませんが、どの実行先でも同じ値になります。
+- `top_k(k)` は大きい順、`bottom_k(k)` は小さい順に最大 `k` 件を返します。等しい要素は元の順序を保つので、`xs.bottom_k(k) == xs.sorted().take(k)` です。全体を並べ替えず、`k` 件の二分ヒープで O(n log k) 時間、O(k) の記憶域で処理します。`k` が長さ以上なら全件、`k = 0` なら入力もキー関数も使わずに空の配列、負の `k` は `take` と同じく `SHK-R007` です。`_by_key` 版はキー関数を各要素に1回ずつ呼びます。
+- `partition(p)` は `p` が真になる要素と偽になる要素を、それぞれ元の順序のまま `(配列, 配列)` で返します。`group_by_key(f)` は隣り合う要素のうちキーが `==` で等しいものを `(キー, 配列)` にまとめます。離れた位置にある同じキーは別の組になるので、全体でまとめたいときは先に `sort_by_key(f)` で並べます。NaN のキーは自分自身とも等しくないため、それぞれ別の組になります。
+
+イテレータの `top_k`、`bottom_k`、`partition`、`group_by_key` は1回だけ走査して配列を返します。上位 `k` 件の場合は保持するのが `k` 件だけなので、長い列から少数を選ぶときは `collect()` せずにイテレータのまま呼び出します。`binary_search` は添字で要素を読むので配列だけにあります。
 
 ## 要素型を変換する
 

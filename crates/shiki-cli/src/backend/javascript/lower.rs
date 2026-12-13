@@ -572,6 +572,19 @@ impl Lower<'_> {
                     site(span)
                 ))
             }
+            // Sorting helpers (ADR 0088) share the runtime's method dispatch.
+            "binary_search"
+            | "binary_search_by_key"
+            | "partition"
+            | "group_by_key"
+            | "top_k"
+            | "bottom_k"
+            | "top_k_by_key"
+            | "bottom_k_by_key" => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
         }
     }

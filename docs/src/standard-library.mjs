@@ -27,7 +27,7 @@ export const CATEGORIES = [
 const MODULE_CATEGORY = {
   // core
   bytes: 'core', collections: 'core', compress: 'core', exact: 'core',
-  fsm: 'core', graph: 'core', regex: 'core', semver: 'core', text: 'core',
+  fsm: 'core', graph: 'core', order: 'core', regex: 'core', semver: 'core', text: 'core',
   // formats
   archive: 'formats', binary: 'formats', csv: 'formats', ini: 'formats',
   markdown: 'formats', schema: 'formats', serde: 'formats', xml: 'formats',
@@ -119,6 +119,7 @@ const descriptions = {
   crystal: ['crystal', 'CIF の読み込み、230 空間群の対称操作と原子位置の展開、周期境界を含む原子間距離、消滅則と多重度つきの反射、構造因子と粉末回折強度。'],
   text: ['text', 'ケース変換、東アジア表示幅、折り返し、Levenshtein 距離、行差分と自然順比較。'],
   collections: ['next/collections', 'Union-Find、BitSet、上限付き LRU キャッシュ、RingBuffer と前方一致集合。'],
+  order: ['next/arrays', 'sort_by_key・min_by_key・top_k_by_key などのキーを逆順にする Reverse。タプルと組み合わせて複数キー・降順に並べます。'],
   semver: ['next/packages', 'Semantic Versioning 2.0.0 のパース、順序比較、バージョン更新と範囲制約判定。'],
   archive: ['standard', 'パストラバーサルと展開サイズを検証する POSIX ustar TAR および tar.gz エンコード・デコード。'],
   binary: ['standard', '境界検査付きの不変バイナリカーソル Reader/Writer と RFC 8949 CBOR エンコード・デコード。'],

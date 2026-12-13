@@ -81,7 +81,18 @@ function replace(values, index, value, span) {
   copy[index] = value;
   return array(copy, span);
 }
+// Ordered keys (ADR 0088): sortable() turns a tuple into an array of its
+// fields and std.order.Reverse into a Descending wrapper.
+class Descending { constructor(key) { this.key = key; } }
 function compare(a, b) {
+  if (Array.isArray(a)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const c = compare(a[i], b[i]);
+      if (c) return c;
+    }
+    return a.length - b.length;
+  }
+  if (a instanceof Descending) return compare(b.key, a.key);
   if (typeof a === "string") {
     const left = Array.from(a), right = Array.from(b);
     for (let i = 0; i < Math.min(left.length, right.length); i++) {
@@ -342,6 +353,8 @@ function fixed(value, places) {
   return (bits >> 63n ? "-" : "") + (n ? digits.slice(0, -n) + "." + digits.slice(-n) : digits);
 }
 function sortable(value) {
+  if (value?.tag === "@tuple") return value.fields.map(sortable);
+  if (value?.tag === "std::order::Reverse") return new Descending(sortable(value.fields[0]));
   if (typeof value !== "number") return value;
   if (Number.isNaN(value)) return 1n << 64n;
   const bits = floatBits(value);
@@ -382,6 +395,35 @@ function reduceNumbers(ctx, values, op, bits, dtype, span) {
 }
 
 // Match the reference merge order, including which call traps first.
+// ADR 0088: the k best elements by the ranks of operations.rs (better key
+// first, then the earlier element). A max-heap of ranks keeps the worst kept
+// element at its root, so each element costs O(log k).
+function bestOf(ctx, v, op, k, selector, span) {
+  if (k < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+  const sign = op.startsWith("top") ? -1 : 1, heap = [];
+  const rank = (x, y) => sign * compare(x.key, y.key) || x.serial - y.serial;
+  const swap = (i, j) => { [heap[i], heap[j]] = [heap[j], heap[i]]; };
+  let serial = 0;
+  if (k > 0n) for (const item of iterable(v, ctx)) {
+    const entry = {key: sortable(selector ? invoke(ctx, selector, span, item) : item), serial: serial++, item};
+    if (BigInt(heap.length) < k) {
+      heap.push(entry);
+      for (let i = heap.length - 1; i > 0 && rank(heap[(i - 1) >> 1], heap[i]) < 0; i = (i - 1) >> 1)
+        swap(i, (i - 1) >> 1);
+    } else if (rank(entry, heap[0]) < 0) {
+      heap[0] = entry;
+      for (let i = 0; ;) {
+        let worst = i;
+        for (const child of [2 * i + 1, 2 * i + 2])
+          if (child < heap.length && rank(heap[worst], heap[child]) < 0) worst = child;
+        if (worst === i) break;
+        swap(i, worst);
+        i = worst;
+      }
+    }
+  }
+  return array(heap.sort(rank).map(entry => entry.item), span);
+}
 function stableSort(ctx, values, cmp, span) {
   let input = values.slice(), output = [];
   for (let width = 1; width < values.length; width *= 2) {
@@ -599,6 +641,35 @@ function method(ctx, v, op, args, bits, span) {
       const pairs = v.map(x => [sortable(invoke(ctx, a, span, x)), x]);
       return array(pairs.sort((x, y) => compare(x[0], y[0])).map(pair => pair[1]), span);
     }
+    case "binary_search": case "binary_search_by_key": {
+      // Leftmost match or insertion point, probing the same midpoints as
+      // operations.rs.
+      const target = sortable(a);
+      let lo = 0, hi = v.length, hit = false;
+      while (lo < hi) {
+        const mid = lo + Math.floor((hi - lo) / 2);
+        const c = compare(sortable(b ? invoke(ctx, b, span, v[mid]) : v[mid]), target);
+        if (c < 0) lo = mid + 1;
+        else { hi = mid; hit = c === 0; }
+      }
+      return variant(hit ? "Ok" : "Err", [BigInt(lo)], span);
+    }
+    case "partition": {
+      const yes = [], no = [];
+      for (const x of iterable(v, ctx)) (invoke(ctx, a, span, x) ? yes : no).push(x);
+      return variant("@tuple", [array(yes, span), array(no, span)], span);
+    }
+    case "group_by_key": {
+      const runs = [];
+      for (const x of iterable(v, ctx)) {
+        const key = invoke(ctx, a, span, x), last = runs.at(-1);
+        if (last && equal(last[0], key)) last[1].push(x);
+        else runs.push([key, [x]]);
+      }
+      return array(runs.map(([key, items]) => variant("@tuple", [key, array(items, span)], span)), span);
+    }
+    case "top_k": case "bottom_k": case "top_k_by_key": case "bottom_k_by_key":
+      return bestOf(ctx, v, op, a, b, span);
     case "dedup": return array(v.filter((x, i) => !i || !equal(v[i - 1], x)), span);
     case "unique": {
       const seen = new Set(), result = [];

@@ -1,0 +1,70 @@
+// Sorting helpers (ADR 0088): binary search, partition, consecutive groups,
+// top/bottom k with a bounded heap, and multi-key, descending ordered keys.
+import std.order
+
+struct Player { name: String, team: String, score: Int, time: F64 }
+
+generator fn naturals() -> Iterator[Int] {
+  let mut n = 0
+  loop {
+    yield n
+    n = n + 1
+  }
+}
+
+fn names(ps: Array[Player]) -> Array[String] {
+  ps.iter().map(fn(p: Player) { p.name }).collect()
+}
+
+fn main() effects { Console } {
+  // binary_search: Ok(leftmost match) or Err(insertion point).
+  let xs = [1, 2, 2, 2, 5, 8]
+  println((xs.binary_search(2), xs.binary_search(5), xs.binary_search(3), xs.binary_search(0), xs.binary_search(9)))
+  let none: Array[Int] = []
+  println((none.binary_search(1), ["ant", "bee", "cat"].binary_search("bee"), ['a', 'c'].binary_search('b')))
+  // Floats follow `sorted`: -0.0 before 0.0, NaN after every number.
+  let nan = 0.0 / 0.0
+  let fs = [nan, 1.5, 0.0, -0.0, -2.0].sorted()
+  println((fs, fs.binary_search(0.0), fs.binary_search(-0.0), fs.binary_search(nan), fs.binary_search(1.0)))
+  let ps = [
+    Player { name: "ana", team: "red", score: 7, time: 3.5 },
+    Player { name: "bo", team: "blue", score: 9, time: 2.0 },
+    Player { name: "cy", team: "red", score: 9, time: 4.0 },
+    Player { name: "di", team: "blue", score: 7, time: 1.0 },
+    Player { name: "ed", team: "red", score: 7, time: 2.5 },
+  ]
+  // Team ascending, then score descending; ties keep their input order.
+  let key = fn(p: Player) { (p.team, order.Reverse(p.score)) }
+  let ranked = ps.sort_by_key(key)
+  println(names(ranked))
+  println((ranked.binary_search_by_key(("red", order.Reverse(7)), key), ranked.binary_search_by_key(("red", order.Reverse(8)), key)))
+  println(names(ps.sort_by_key(fn(p: Player) { (order.Reverse(p.score), p.time) })))
+  println((ps.iter().min_by_key(key).unwrap().name, ps.iter().max_by_key(key).unwrap().name))
+  println([(2, "b"), (1, "z"), (2, "a")].sorted())
+  println(([order.Reverse(1), order.Reverse(3)].iter().max(), order.Reverse((1, "x")).value()))
+  println([3, 1, 2].sort_by_key(fn(x: Int) { order.Reverse(order.Reverse(x)) }))
+  // partition keeps the input order on both sides.
+  println((xs.partition(fn(x: Int) { x % 2 == 0 }), none.partition(fn(x: Int) { x > 0 })))
+  println(naturals().take(7).partition(fn(n: Int) { n % 3 == 0 }))
+  // group_by_key groups consecutive `==` keys, like dedup.
+  println(xs.group_by_key(fn(x: Int) { x / 2 }))
+  println(["apple", "avocado", "banana", "apricot"].group_by_key(fn(s: String) { s.get(0).unwrap() }))
+  println([nan, nan, -0.0, 0.0, 1.0].group_by_key(fn(x: F64) { x }))
+  println(naturals().take(6).group_by_key(fn(n: Int) { n / 4 }))
+  println(none.group_by_key(fn(x: Int) { x }))
+  // top_k: largest first; bottom_k: smallest first; ties by input order.
+  let ys = [5, 1, 4, 1, 5, 9, 2, 6]
+  println((ys.top_k(3), ys.bottom_k(3), ys.top_k(0), ys.bottom_k(Int.MAX), none.top_k(2)))
+  println((naturals().map(fn(n: Int) { (n * 7) % 10 }).take(10).top_k(4), naturals().take(5).bottom_k(0)))
+  println((fs.top_k(2), fs.bottom_k(2), [true, false, true].top_k(1), ['q', 'a', 'z'].bottom_k(2)))
+  println((names(ps.top_k_by_key(3, fn(p: Player) { p.score })), names(ps.bottom_k_by_key(2, fn(p: Player) { p.score }))))
+  println(names(ps.iter().top_k_by_key(2, fn(p: Player) { (p.score, order.Reverse(p.time)) })))
+  let widths: Array[U8] = [200, 7, 255, 0]
+  println((widths.top_k(2), widths.bottom_k(2)))
+  // Each result matches the sort it replaces.
+  assert ys.bottom_k(5) == ys.sorted().take(5)
+  assert ys.top_k(5) == ys.sort_by_key(fn(x: Int) { order.Reverse(x) }).take(5)
+  assert ys.top_k(3) == ys.iter().top_k(3)
+  let heap = ps.iter().to_min_heap_by_key(key)
+  println(heap.iter().map(fn(p: Player) { p.name }).collect())
+}

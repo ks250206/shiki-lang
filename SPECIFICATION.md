@@ -527,13 +527,14 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 ### 9.1 レイヤー
 
-Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
+Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。並べ替えの補助として、配列の `binary_search`・`binary_search_by_key`（最も左の一致か挿入位置を `Result[Int, Int]` で返す）、配列とイテレータの `partition`・`group_by_key`・`top_k`・`bottom_k`（二分ヒープで O(n log k)）とその `_by_key` 版を持つ。`sort_by_key` などのキーにはタプルと `std.order.Reverse` を使え、`(a, order.Reverse(b))` で複数キー・降順に並べる（[ADR 0088](specification/0088-sorting-helpers.md)）。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
 
 core/prelude は小さく、OS 非依存。std は公式汎用機能、science/AI/SQL/GPU 等の重量級機能は同じ公式エコシステムの feature-gated packages に置ける。API の有無は target capability に基づく。下記名前空間は公開 API の目標であり、すべてが単一バイナリに組み込まれるという意味ではない。
 
 | 名前空間 | 主な機能 |
 | --- | --- |
 | std.core, std.collections, std.iter | Option/Result、Array/Map/Set、iterator/generator |
+| std.order | 降順・複数キーの並べ替えに使う `Reverse`（[ADR 0088](specification/0088-sorting-helpers.md)） |
 | std.text, std.regex, std.bytes | Unicode、正規表現、バイナリ |
 | std.i18n | ロケール、翻訳リソース、複数形、数値・通貨・日時の表示 |
 | std.time, std.uuid, std.ulid, std.nanoid | Date、UTC Timestamp、Duration、timezone、UUID（v3/v4/v5/v7、nil/max）、ULID（単調生成）、nanoid |

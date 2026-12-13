@@ -162,8 +162,18 @@ impl Ty {
             }
         })))
     }
+    /// An ordered key (ADR 0088): a number, Char, Bool or String, a tuple of
+    /// ordered keys, or `std.order.Reverse` of one. `<` stays scalar-only.
     pub(crate) fn ordered(&self) -> bool {
-        self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String)
+        match self {
+            Self::Named(name, args) if name == shiki_syntax::TUPLE => {
+                !args.is_empty() && args.iter().all(Self::ordered)
+            }
+            Self::Named(name, args) if name == shiki_syntax::REVERSE => {
+                args.iter().all(Self::ordered)
+            }
+            _ => self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String),
+        }
     }
 
     pub fn numeric(&self) -> bool {

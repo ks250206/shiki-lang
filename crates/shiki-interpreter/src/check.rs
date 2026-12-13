@@ -674,6 +674,10 @@ fn missing_method(name: &Name, ty: &Ty) -> Option<Diagnostic> {
                      materialize a finite Array explicitly"
                 ))
             }
+            "binary_search" | "binary_search_by_key" => Some(format!(
+                "{method} needs random access to a sorted Array; call .collect() first, \
+                 then sort it"
+            )),
             _ if other(Ty::Array(t.clone())).is_some() => Some(format!(
                 "{method} is an Array method; call .collect() first to materialize an Array"
             )),
@@ -2269,10 +2273,13 @@ impl Checker<'_> {
                     };
                 }
                 let mut order_key = None;
+                let mut group_key = None;
                 let signature = crate::prelude::signature(&ty, &name.text, |param| {
                     let fresh = self.inf.fresh();
                     if param == "K" {
                         order_key = Some(fresh.clone());
+                    } else if param == "G" {
+                        group_key = Some(fresh.clone());
                     }
                     fresh
                 })
@@ -2284,6 +2291,18 @@ impl Checker<'_> {
                     let key = self.inf.resolve(&key);
                     if !key.ordered() {
                         return Err(invalid(name.span, &name.text, &key));
+                    }
+                }
+                if let Some(key) = group_key {
+                    self.comparisons.push((name.span, key));
+                }
+                // Element-ordered sorting helpers (ADR 0088), like `sorted`.
+                if let (Array(t) | Ty::Iterator(t), "binary_search" | "top_k" | "bottom_k") =
+                    (&ty, name.text.as_str())
+                {
+                    let element = self.inf.resolve(t);
+                    if !element.ambiguous() && !element.ordered() {
+                        return Err(invalid(name.span, &name.text, &element));
                     }
                 }
                 match (&ty, name.text.as_str()) {

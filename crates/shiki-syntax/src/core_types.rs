@@ -507,6 +507,10 @@ impl std::fmt::Display for Numeric {
 // Internal constructor shared by tuple expressions, patterns and types.
 pub const TUPLE: &str = "@tuple";
 
+// The linked name of `std.order.Reverse`, both its type and its variant.
+// Ordered keys compare a Reverse value in the opposite direction (ADR 0088).
+pub const REVERSE: &str = "std::order::Reverse";
+
 /// IEEE 754 rounding directions, shared by the evaluator and the portable
 /// runtime. The spelling is also the corresponding SMT-LIB constant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
