@@ -650,67 +650,15 @@ fn select_neighbors(g: Graph, sorted: Array[(F64, Int)], m: Int) -> Array[Int] {
   chosen
 }
 
-fn hnsw_insert(h: HnswIndex, id: String, v: Array[F64]) -> HnswIndex {
-  let node = h.labels.len()
-  let state = pm_next(h.state)
-  let level = draw_level(state, h.config.m)
-  let mut links = h.links
-  let mut base = h.base
-  base = base.push(links.len())
-  for _ in 0..=level { links = links.push([]) }
-  let levels = h.levels.push(level)
-  let mut vectors = h.vectors
-  for x in v { vectors = vectors.push(x) }
-  let ids = h.labels.push(id)
-  let deleted = h.deleted.push(false)
-  let rows = h.rows.insert(id, node)
-  if h.entry < 0 {
-    return HnswIndex {
-      dim: h.dim, metric: h.metric, config: h.config,
-      labels: ids, vectors: vectors, levels: levels, base: base, links: links,
-      deleted: deleted, rows: rows, entry: node, top: level, state: state, live: h.live + 1,
-    }
+fn dist_nodes_raw(l2: Bool, dim: Int, vectors: Array[F64], a: Int, b: Int) -> F64 {
+  let ao = a * dim
+  let bo = b * dim
+  if l2 {
+    return l2_between(vectors, ao, vectors, bo, dim)
   }
-  let mut g = Graph { l2: is_l2(h.metric), dim: h.dim, vectors: vectors, levels: levels, base: base, links: links }
-  let mut entries = [h.entry]
-  let mut layer = h.top
-  while layer > level {
-    let near = search_layer(g, v, entries, 1, layer)
-    if !near.is_empty() { entries = [near[0].1] }
-    layer -= 1
-  }
-  let mut l = if level < h.top { level } else { h.top }
-  while l >= 0 {
-    let found = search_layer(g, v, entries, h.config.ef_construction, l)
-    let chosen = select_neighbors(g, found, h.config.m)
-    let limit = if l == 0 { 2 * h.config.m } else { h.config.m }
-    links = g.links
-    links[base[node] + l] = chosen
-    for e in chosen {
-      let slot = base[e] + l
-      let mut list = links[slot].push(node)
-      if list.len() > limit {
-        // Overflowing lists keep their closest links: the full heuristic
-        // here would cost O(limit^2) distances per neighbour.
-        let mut scored: Array[(F64, Int)] = []
-        for x in list { scored = scored.push((dist_nodes(g, x, e), x)) }
-        list = scored.sort_by_key(fn(p: (F64, Int)) { p.0 }).slice(0, limit).unwrap_or([]).iter().map(fn(p: (F64, Int)) { p.1 }).collect()
-      }
-      links[slot] = list
-    }
-    g = Graph { l2: is_l2(h.metric), dim: h.dim, vectors: vectors, levels: levels, base: base, links: links }
-    entries = found.iter().map(fn(p: (F64, Int)) { p.1 }).collect()
-    l -= 1
-  }
-  let raise = level > h.top
-  HnswIndex {
-    dim: h.dim, metric: h.metric, config: h.config,
-    labels: ids, vectors: vectors, levels: levels, base: base, links: g.links,
-    deleted: deleted, rows: rows,
-    entry: if raise { node } else { h.entry },
-    top: if raise { level } else { h.top },
-    state: state, live: h.live + 1,
-  }
+  let mut s = 0.0
+  for i in 0..<dim { s -= vectors[ao + i] * vectors[bo + i] }
+  if s != s { 1.0 / 0.0 } else { s }
 }
 
 fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) -> Result[HnswIndex, String] {
@@ -718,19 +666,106 @@ fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) ->
     return Err("ids and vectors differ in length")
   }
   check_budget(h.labels.len() + ids.len(), h.dim)?
-  let mut seen = h.rows
+  let base_count = h.labels.len()
+  let mut rows = h.rows
   let mut prepared: Array[Array[F64]] = []
   for i in 0..<ids.len() {
     check_id(ids[i])?
-    if seen.contains_key(ids[i]) {
+    if rows.contains_key(ids[i]) {
       return Err("duplicate vector id: " + ids[i])
     }
-    seen = seen.insert(ids[i], i)
+    rows = rows.insert(ids[i], base_count + i)
     prepared = prepared.push(prepare(h.metric, h.dim, vectors[i])?)
   }
-  let mut out = h
-  for i in 0..<ids.len() { out = hnsw_insert(out, ids[i], prepared[i]) }
-  Ok(out)
+  let l2 = is_l2(h.metric)
+  let dim = h.dim
+  let m = h.config.m
+  let ef_c = h.config.ef_construction
+  let mut labels = h.labels
+  let mut flat_vecs = h.vectors
+  let mut levels = h.levels
+  let mut base = h.base
+  let mut links = h.links
+  let mut deleted = h.deleted
+  let mut entry = h.entry
+  let mut top = h.top
+  let mut state = h.state
+  let mut live = h.live
+  for i in 0..<ids.len() {
+    let id = ids[i]
+    let v = prepared[i]
+    let node = labels.len()
+    state = pm_next(state)
+    let level = draw_level(state, m)
+    base = base.push(links.len())
+    for _ in 0..=level { links = links.push([]) }
+    levels = levels.push(level)
+    for x in v { flat_vecs = flat_vecs.push(x) }
+    labels = labels.push(id)
+    deleted = deleted.push(false)
+    live += 1
+    if entry < 0 {
+      entry = node
+      top = level
+      continue
+    }
+    let mut entries = [entry]
+    let mut layer = top
+    if layer > level {
+      let g = Graph { l2: l2, dim: dim, vectors: flat_vecs, levels: levels, base: base, links: links }
+      while layer > level {
+        let near = search_layer(g, v, entries, 1, layer)
+        if !near.is_empty() { entries = [near[0].1] }
+        layer -= 1
+      }
+    }
+    let mut l = if level < top { level } else { top }
+    while l >= 0 {
+      let mut found: Array[(F64, Int)] = []
+      let mut chosen: Array[Int] = []
+      {
+        let g = Graph { l2: l2, dim: dim, vectors: flat_vecs, levels: levels, base: base, links: links }
+        found = search_layer(g, v, entries, ef_c, l)
+        chosen = select_neighbors(g, found, m)
+      }
+      let limit = if l == 0 { 2 * m } else { m }
+      links[base[node] + l] = chosen
+      for e in chosen {
+        let slot = base[e] + l
+        let mut list = links[slot].push(node)
+        if list.len() > limit {
+          // Overflowing lists keep their closest links: the full heuristic
+          // here would cost O(limit^2) distances per neighbour.
+          let mut scored: Array[(F64, Int)] = []
+          for x in list { scored = scored.push((dist_nodes_raw(l2, dim, flat_vecs, x, e), x)) }
+          list = scored.sort_by_key(fn(p: (F64, Int)) { p.0 }).slice(0, limit).unwrap_or([]).iter().map(fn(p: (F64, Int)) { p.1 }).collect()
+        }
+        links[slot] = list
+      }
+      entries = found.iter().map(fn(p: (F64, Int)) { p.1 }).collect()
+      l -= 1
+    }
+    if level > top {
+      entry = node
+      top = level
+    }
+  }
+  Ok(HnswIndex {
+      dim: h.dim,
+      metric: h.metric,
+      config: h.config,
+      labels: labels,
+      vectors: flat_vecs,
+      levels: levels,
+      base: base,
+      links: links,
+      deleted: deleted,
+      rows: rows,
+      entry: entry,
+      top: top,
+      state: state,
+      live: live,
+    })
 }
 
 fn graph_of(h: HnswIndex) -> Graph {
@@ -1386,7 +1421,10 @@ pub fn tokenize(text: String, analyzer: Analyzer) -> Array[String] {
       run = run.push(c.to_string())
     } else {
       if !run.is_empty() {
-        out = emit_cjk(out, run, bigram)
+        for i in 0..<run.len() {
+          out = out.push(run[i])
+          if bigram && i + 1 < run.len() { out = out.push(run[i] + run[i + 1]) }
+        }
         run = []
       }
       if is_separator(c) {
@@ -1400,7 +1438,12 @@ pub fn tokenize(text: String, analyzer: Analyzer) -> Array[String] {
     }
   }
   if !word.is_empty() { out = out.push(word.join("")) }
-  if !run.is_empty() { out = emit_cjk(out, run, bigram) }
+  if !run.is_empty() {
+    for i in 0..<run.len() {
+      out = out.push(run[i])
+      if bigram && i + 1 < run.len() { out = out.push(run[i] + run[i + 1]) }
+    }
+  }
   out
 }
 
@@ -1487,7 +1530,11 @@ fn bm25_add_all(ix: Bm25Index, ids: Array[String], texts: Array[String]) -> Resu
     let mut unique: Array[String] = []
     for (t, f) in tf.entries() {
       unique = unique.push(t)
-      postings = postings.insert(t, postings.get(t).unwrap_or([]).push(slot).push(f))
+      let mut list = postings.get(t).unwrap_or([])
+      postings = postings.remove(t)
+      list = list.push(slot)
+      list = list.push(f)
+      postings = postings.insert(t, list)
     }
     all_ids = all_ids.push(ids[i])
     lengths = lengths.push(tokens.len())
@@ -1574,10 +1621,17 @@ impl Bm25Index {
       let mut kept: Array[Int] = []
       let mut p = 0
       while p < list.len() {
-        if list[p] != slot { kept = kept.push(list[p]).push(list[p + 1]) }
+        if list[p] != slot {
+          kept = kept.push(list[p])
+          kept = kept.push(list[p + 1])
+        }
         p += 2
       }
-      postings = if kept.is_empty() { postings.remove(t) } else { postings.insert(t, kept) }
+      if kept.is_empty() {
+        postings = postings.remove(t)
+      } else {
+        postings = postings.insert(t, kept)
+      }
     }
     let mut terms = self.terms
     let mut live = self.live

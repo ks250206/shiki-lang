@@ -148,7 +148,22 @@ pub fn optimize_hyperparameters(x: Array[Array[F64]], y: Array[F64], kernel: Ker
     start = start.push(ln_noise)
   }
   let kind = kernel.kind
-  let objective = fn(p: Array[F64]) { lml_at(x, y, kind, p, noise) }
+  let kind_code = match kind {
+    Rbf => 0,
+    Matern32 => 1,
+    Matern52 => 2,
+  }
+  let n = x.len()
+  let mean = safe_mean(y)
+  let mut centered: Array[F64] = []
+  for v in y {
+    let c = v - mean
+    if !c.is_finite() { return Err("log marginal likelihood is not finite") }
+    centered = centered.push(c)
+  }
+  let centered_snap = centered
+  let dists = pairwise_dists(x)
+  let objective = fn(p: Array[F64]) { lml_from_dists(n, dists, centered_snap, kind_code, p, noise) }
   let mut best = start
   let mut best_value = objective(start)
   let mut evaluations = 1
@@ -320,16 +335,30 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
   let upper = [2.302585092994046, 4.605170185988091]
   for step in opts.initial_samples..<opts.evaluations {
     let ys = standardize(hist_y)
+    let n_step = hist_u.len()
+    let dists = pairwise_dists(hist_u)
+    let mean_y = safe_mean(ys)
+    let mut centered_y: Array[F64] = []
+    for v in ys {
+      let c = v - mean_y
+      if !c.is_finite() { return Err("targets are too widely spread to fit") }
+      centered_y = centered_y.push(c)
+    }
+    let centered_snap = centered_y
     if opts.tune {
       let kind = kern.kind
+      let kind_code = match kind {
+        Rbf => 0,
+        Matern32 => 1,
+        Matern52 => 2,
+      }
       let noise = opts.noise
-      let design_u = hist_u
-      let objective = fn(p: Array[F64]) { lml_at(design_u, ys, kind, p, noise) }
+      let objective = fn(p: Array[F64]) { lml_from_dists(n_step, dists, centered_snap, kind_code, p, noise) }
       let start = [kern.length_scale.ln().max(lower[0]).min(upper[0]), kern.variance.ln().max(lower[1]).min(upper[1])]
       let (p, value, _) = compass_maximize(objective, start, lower, upper, 0.5, 0.05, 40)
       if value > -1.0e300 { kern = Kernel.try_from(kind, p[0].exp(), p[1].exp())? }
     }
-    let model = fit_checked(hist_u, ys, kern, opts.noise)?
+    let model = fit_with_dists(hist_u, ys, dists, mean_y, centered_snap, kern, opts.noise)?
     let mut lowest = ys[0]
     for v in ys { lowest = lowest.min(v) }
     let best = lowest
@@ -510,9 +539,59 @@ fn check_acquisition(mean: F64, variance: F64, best: F64, param: F64) -> Result[
   Ok(())
 }
 
+fn pairwise_dists(x: Array[Array[F64]]) -> Array[F64] {
+  let n = x.len()
+  let mut dists: Array[F64] = []
+  for _ in 0..<(n * n) { dists = dists.push(0.0) }
+  for i in 0..<n {
+    let row_i = i * n
+    for j in 0..<i {
+      let d = dist(x[i], x[j])
+      dists[row_i + j] = d
+      dists[j * n + i] = d
+    }
+  }
+  dists
+}
+
+fn build_kernel_matrix(n: Int, dists: Array[F64], kind_code: Int, ls: F64, variance: F64) -> Array[F64] {
+  let mut base: Array[F64] = []
+  for _ in 0..<(n * n) { base = base.push(0.0) }
+  for i in 0..<n {
+    let row_i = i * n
+    base[row_i + i] = variance
+    for j in 0..<i {
+      let r = dists[row_i + j]
+      let mut v = variance
+      if r != 0.0 {
+        let u = r / ls
+        if kind_code == 0 {
+          v = variance * (-0.5 * u * u).exp()
+        } else if kind_code == 1 {
+          let s = 1.7320508075688772 * u
+          if !(s <= 1000.0) {
+            v = 0.0
+          } else {
+            v = variance * ((1.0 + s) * (-s).exp())
+          }
+        } else {
+          let s = 2.23606797749979 * u
+          if !(s <= 1000.0) {
+            v = 0.0
+          } else {
+            v = variance * ((1.0 + s + s * s / 3.0) * (-s).exp())
+          }
+        }
+      }
+      base[row_i + j] = v
+      base[j * n + i] = v
+    }
+  }
+  base
+}
+
 // Assumes validated data and noise.
 fn fit_checked(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
-  let n = x.len()
   let mean = safe_mean(y)
   let mut centered: Array[F64] = []
   for v in y {
@@ -520,23 +599,25 @@ fn fit_checked(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) 
     if !c.is_finite() { return Err("targets are too widely spread to fit") }
     centered = centered.push(c)
   }
-  let mut base: Array[F64] = []
-  for _ in 0..<(n * n) { base = base.push(0.0) }
-  for i in 0..<n {
-    base[i * n + i] = kernel.variance
-    for j in 0..<i {
-      let v = kernel_value(kernel, dist(x[i], x[j]))
-      base[i * n + j] = v
-      base[j * n + i] = v
-    }
+  let dists = pairwise_dists(x)
+  fit_with_dists(x, y, dists, mean, centered, kernel, noise)
+}
+
+fn fit_with_dists(x: Array[Array[F64]], y: Array[F64], dists: Array[F64], mean: F64, centered: Array[F64], kernel: Kernel, noise: F64) -> Result[GpModel, String] {
+  let n = x.len()
+  let kind_code = match kernel.kind {
+    Rbf => 0,
+    Matern32 => 1,
+    Matern52 => 2,
   }
+  let mut base = build_kernel_matrix(n, dists, kind_code, kernel.length_scale, kernel.variance)
   // The floor keeps the jitter positive when 1e-10 * variance underflows.
   let mut jitter = (1e-10 * kernel.variance).max(1e-300)
   for _ in 0..<5 {
     let diag = noise + jitter
-    let mut data = base
-    for i in 0..<n { data[i * n + i] = data[i * n + i] + diag }
-    match linalg.cholesky(linalg.from_flat(n, n, data)?) {
+    let diag_val = kernel.variance + diag
+    for i in 0..<n { base[i * n + i] = diag_val }
+    match linalg.cholesky(linalg.from_flat(n, n, base)?) {
       Ok(l) => {
         // A factor whose solve or likelihood overflows counts as a failed
         // attempt, so a larger jitter is tried next.
@@ -576,22 +657,49 @@ fn predict_checked(model: GpModel, x_star: Array[F64]) -> Result[(F64, F64), Str
   if !mean.is_finite() { return Err("posterior mean overflows") }
   let v = linalg.solve_lower(model.l, ks)?
   let mut explained = 0.0
-  for t in v { explained += t * t }
+  for i in 0..<v.len() { explained += v[i] * v[i] }
   Ok((mean, (model.kern.variance - explained).max(0.0)))
 }
 
-// Log marginal likelihood at log-parameters p = [ln l, ln variance, (ln noise)];
-// failures map to -1e300 so searches move away from them.
-fn lml_at(x: Array[Array[F64]], y: Array[F64], kind: KernelKind, p: Array[F64], noise: F64) -> F64 {
-  let k = match Kernel.try_from(kind, p[0].exp(), p[1].exp()) {
-    Ok(k) => k,
-    Err(_) => { return -1.0e300 },
+// Log marginal likelihood at log-parameters p = [ln l, ln variance, (ln noise)]
+// using precomputed pairwise distances and centered targets.
+fn lml_from_dists(n: Int, dists: Array[F64], centered: Array[F64], kind_code: Int, p: Array[F64], noise: F64) -> F64 {
+  let ls = p[0].exp()
+  let variance = p[1].exp()
+  if !(ls > 0.0) || !ls.is_finite() || !(variance > 0.0) || !variance.is_finite() {
+    return -1.0e300
   }
   let nz = if p.len() > 2 { p[2].exp() } else { noise }
-  match fit_checked(x, y, k, nz) {
-    Ok(m) => if m.lml.is_finite() { m.lml } else { -1.0e300 },
-    Err(_) => -1.0e300,
+  if !(nz >= 0.0) || !nz.is_finite() { return -1.0e300 }
+  let mut base = build_kernel_matrix(n, dists, kind_code, ls, variance)
+  let mut jitter = (1e-10 * variance).max(1e-300)
+  for _ in 0..<5 {
+    let diag = nz + jitter
+    let diag_val = variance + diag
+    for i in 0..<n { base[i * n + i] = diag_val }
+    match linalg.from_flat(n, n, base) {
+      Ok(mat) => match linalg.cholesky(mat) {
+        Ok(l) => match linalg.cholesky_solve(l, centered) {
+          Ok(alpha) => {
+            let ld = l.to_flat()
+            let mut fit_term = 0.0
+            let mut log_det = 0.0
+            for i in 0..<n {
+              fit_term += centered[i] * alpha[i]
+              log_det += ld[i * n + i].ln()
+            }
+            let lml = -0.5 * fit_term - log_det - 0.5 * n.to_f64() * 1.8378770664093453
+            if lml.is_finite() { return lml }
+          },
+          Err(_) => (),
+        },
+        Err(_) => (),
+      },
+      Err(_) => (),
+    }
+    jitter = jitter * 100.0
   }
+  -1.0e300
 }
 
 fn acquisition_value(model: GpModel, u: Array[F64], best: F64, acq: Acquisition, xi: F64, kappa: F64) -> F64 {

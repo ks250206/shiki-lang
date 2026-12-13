@@ -109,6 +109,50 @@ fn gcd(mut x: BigInt, mut y: BigInt) -> BigInt {
 /// and ordering here; every other operand keeps the scalar rules. Division
 /// by zero traps with SHK-R002, a result over the size cap with SHK-R001.
 pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
+    // Hot scalar fast path for plain Int/F64 arithmetic & comparisons.
+    match (&left, &right) {
+        (V::Lit(Literal::Int(a)), V::Lit(Literal::Int(b))) => match op.as_bytes() {
+            b"+" => {
+                return a
+                    .checked_add(*b)
+                    .map(|n| V::Lit(Literal::Int(n)))
+                    .ok_or_else(|| Diagnostic::new("SHK-R001", span, "integer overflow"));
+            }
+            b"-" => {
+                return a
+                    .checked_sub(*b)
+                    .map(|n| V::Lit(Literal::Int(n)))
+                    .ok_or_else(|| Diagnostic::new("SHK-R001", span, "integer overflow"));
+            }
+            b"*" => {
+                return a
+                    .checked_mul(*b)
+                    .map(|n| V::Lit(Literal::Int(n)))
+                    .ok_or_else(|| Diagnostic::new("SHK-R001", span, "integer overflow"));
+            }
+            b"<" => return Ok(V::Lit(Literal::Bool(a < b))),
+            b"<=" => return Ok(V::Lit(Literal::Bool(a <= b))),
+            b">" => return Ok(V::Lit(Literal::Bool(a > b))),
+            b">=" => return Ok(V::Lit(Literal::Bool(a >= b))),
+            b"==" => return Ok(V::Lit(Literal::Bool(a == b))),
+            b"!=" => return Ok(V::Lit(Literal::Bool(a != b))),
+            _ => return left.binary(op, right, span),
+        },
+        (V::Lit(Literal::Float(a)), V::Lit(Literal::Float(b))) => match op.as_bytes() {
+            b"+" => return Ok(V::Lit(Literal::Float(a + b))),
+            b"-" => return Ok(V::Lit(Literal::Float(a - b))),
+            b"*" => return Ok(V::Lit(Literal::Float(a * b))),
+            b"/" => return Ok(V::Lit(Literal::Float(a / b))),
+            b"<" => return Ok(V::Lit(Literal::Bool(a < b))),
+            b"<=" => return Ok(V::Lit(Literal::Bool(a <= b))),
+            b">" => return Ok(V::Lit(Literal::Bool(a > b))),
+            b">=" => return Ok(V::Lit(Literal::Bool(a >= b))),
+            b"==" => return Ok(V::Lit(Literal::Bool(a == b))),
+            b"!=" => return Ok(V::Lit(Literal::Bool(a != b))),
+            _ => return left.binary(op, right, span),
+        },
+        _ => {}
+    }
     let (V::Record(name, a, depth), V::Record(_, b, _)) = (&left, &right) else {
         return left.binary(op, right, span);
     };

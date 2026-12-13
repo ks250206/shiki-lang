@@ -587,3 +587,18 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn optimize_hyperparameters_extreme_spread_reports_non_finite_lml() {
+    verify(
+        r#"
+import std.gp
+
+fn main() {
+  let k = gp.rbf(1.0, 1.0).unwrap()
+  let res = gp.optimize_hyperparameters([[0.0], [1.0], [2.0]], [1.7e308, 1.7e308, -1.7e308], k, 0.01)
+  assert res == Err("log marginal likelihood is not finite")
+}
+"#,
+    );
+}

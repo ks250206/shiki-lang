@@ -346,6 +346,7 @@ impl Vm<'_> {
                 control: control.clone(),
                 cells: None,
                 out: &mut out,
+                numeric_cache: std::collections::HashMap::new(),
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.start(t)))
                 .unwrap_or_else(|_| Err(error()));

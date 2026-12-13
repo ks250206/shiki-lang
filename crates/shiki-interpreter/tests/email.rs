@@ -1025,3 +1025,17 @@ fn smtp_preserves_success_when_quit_hangs_past_timeout() {
     assert_eq!(out, "Ok(250 accepted)\n");
     worker.join().unwrap();
 }
+
+#[test]
+fn base64_decode_accepts_padded_intermediate_lines() {
+    verify(
+        r#"
+import std.email
+
+fn main() {
+  assert email.decode_base64("QQ==\nQg==") == Ok([65, 66])
+  assert email.decode_base64("QQ==\r\nQg==\r\nQw==") == Ok([65, 66, 67])
+}
+"#,
+    );
+}

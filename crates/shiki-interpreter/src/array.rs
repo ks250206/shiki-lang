@@ -54,6 +54,15 @@ impl Clone for Packed {
 
 impl Packed {
     #[inline]
+    pub fn empty(kind: Kind) -> Self {
+        Self {
+            kind,
+            data: Vec::new(),
+            view: OnceLock::new(),
+        }
+    }
+
+    #[inline]
     pub fn write(xs: &mut Arc<Self>, index: usize, word: u64) {
         let values = Arc::make_mut(xs);
         if values.view.get().is_some() {

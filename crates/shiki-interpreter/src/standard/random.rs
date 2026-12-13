@@ -84,50 +84,101 @@ impl SplitMix64 {
     }
 
     fn poisson(&mut self, lambda: f64) -> Data<i64> {
-        if lambda < 10.0 {
-            // Sequential inversion of the CDF with one uniform draw.
-            let u = self.unit();
-            let mut p = fdlibm::exp(-lambda);
-            let mut s = p;
-            let mut k = 0i64;
-            while u > s {
-                k += 1;
-                p *= lambda / k as f64;
-                s += p;
-                if p == 0.0 {
-                    break;
+        let params = PoissonParams::new(lambda);
+        self.poisson_with(&params)
+    }
+
+    fn poisson_with(&mut self, params: &PoissonParams) -> Data<i64> {
+        match *params {
+            PoissonParams::Small { lambda, exp_neg } => {
+                // Sequential inversion of the CDF with one uniform draw.
+                let u = self.unit();
+                let mut p = exp_neg;
+                let mut s = p;
+                let mut k = 0i64;
+                while u > s {
+                    k += 1;
+                    p *= lambda / k as f64;
+                    s += p;
+                    if p == 0.0 {
+                        break;
+                    }
                 }
+                Ok(k)
             }
-            return Ok(k);
+            PoissonParams::Large {
+                lambda,
+                loglam,
+                b,
+                a,
+                log_invalpha,
+                vr,
+            } => {
+                // Hörmann's PTRS transformed rejection (1993), two draws per attempt.
+                for _ in 0..REJECTIONS {
+                    let u = self.unit() - 0.5;
+                    let v = self.unit();
+                    let us = 0.5 - u.abs();
+                    let k = ((2.0 * a / us + b) * u + lambda + 0.43).floor();
+                    if !(0.0..=2.0 * POISSON_LIMIT).contains(&k) {
+                        continue;
+                    }
+                    if us >= 0.07 && v <= vr {
+                        return Ok(k as i64);
+                    }
+                    if us < 0.013 && v > us {
+                        continue;
+                    }
+                    if fdlibm::ln(v) + log_invalpha - fdlibm::ln(a / (us * us) + b)
+                        <= poisson_log_pmf(k, lambda, loglam)
+                    {
+                        return Ok(k as i64);
+                    }
+                }
+                Err("random rejection limit exceeded".into())
+            }
         }
-        // Hörmann's PTRS transformed rejection (1993), two draws per attempt.
-        let slam = lambda.sqrt();
-        let loglam = fdlibm::ln(lambda);
-        let b = 0.931 + 2.53 * slam;
-        let a = -0.059 + 0.02483 * b;
-        let invalpha = 1.1239 + 1.1328 / (b - 3.4);
-        let vr = 0.9277 - 3.6224 / (b - 2.0);
-        for _ in 0..REJECTIONS {
-            let u = self.unit() - 0.5;
-            let v = self.unit();
-            let us = 0.5 - u.abs();
-            let k = ((2.0 * a / us + b) * u + lambda + 0.43).floor();
-            if !(0.0..=2.0 * POISSON_LIMIT).contains(&k) {
-                continue;
+    }
+}
+
+enum PoissonParams {
+    Small {
+        lambda: f64,
+        exp_neg: f64,
+    },
+    Large {
+        lambda: f64,
+        loglam: f64,
+        b: f64,
+        a: f64,
+        log_invalpha: f64,
+        vr: f64,
+    },
+}
+
+impl PoissonParams {
+    fn new(lambda: f64) -> Self {
+        if lambda < 10.0 {
+            Self::Small {
+                lambda,
+                exp_neg: fdlibm::exp(-lambda),
             }
-            if us >= 0.07 && v <= vr {
-                return Ok(k as i64);
-            }
-            if us < 0.013 && v > us {
-                continue;
-            }
-            if fdlibm::ln(v) + fdlibm::ln(invalpha) - fdlibm::ln(a / (us * us) + b)
-                <= poisson_log_pmf(k, lambda, loglam)
-            {
-                return Ok(k as i64);
+        } else {
+            let slam = lambda.sqrt();
+            let loglam = fdlibm::ln(lambda);
+            let b = 0.931 + 2.53 * slam;
+            let a = -0.059 + 0.02483 * b;
+            let invalpha = 1.1239 + 1.1328 / (b - 3.4);
+            let vr = 0.9277 - 3.6224 / (b - 2.0);
+            Self::Large {
+                lambda,
+                loglam,
+                b,
+                a,
+                log_invalpha: fdlibm::ln(invalpha),
+                vr,
             }
         }
-        Err("random rejection limit exceeded".into())
     }
 }
 
@@ -417,7 +468,8 @@ fn fill(rng: &mut SplitMix64, kind: &str, n: usize, args: &[V]) -> Data<V> {
         }
         "poisson" => {
             let lambda = lambda(&args[0])?;
-            ints(n, || rng.poisson(lambda))
+            let params = PoissonParams::new(lambda);
+            ints(n, || rng.poisson_with(&params))
         }
         "weighted" => {
             let cumulative = cumulative(&args[0])?;
