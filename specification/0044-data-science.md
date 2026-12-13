@@ -27,6 +27,13 @@
 
 `to_json` と `from_json` は [ADR 0016](0016-data-exchange.md) の列挙型の表現で列の配列を変換する。例は `[{"Floats":[{"name":"x","nullable":true,"values":[1.0,null]}]}]`。読込時にも表の検査を通す。
 
+表の書き出し、表示、列の計算は純粋な Shiki で実装し、実行時の機能を追加しない（[ADR 0067](0067-stdlib-api.md) の命名に従う）。
+
+- `to_csv` と `to_csv_options` は `CsvOptions` を `read_csv_options` と同じ規則で検査し、RFC 4180 の引用と CRLF で書く。欠損は引用しない空欄、空文字列は `""`。F64 は最短の往復表記に小数点を補い、Int や Bool と区別できる表記にする。出力は読込上限と同じ 4 MiB 以下。値と列順は往復するが、型と欠損の可否は読込時に推定し直す。
+- `to_table(max_rows)` は ASCII のパイプ表を返す。幅は `std.text.display_width` に従い、東アジアの全角・広幅文字を 2 桁とする。`|`、CR、LF、タブを表示用に逃がし、40 桁を超えるセルと `max_rows` を超える行を省略して示す。`DataFrame.to_string()` は 10 行の表。
+- `int_values` などは欠損のない `Array[T]` を返し、欠損、型違い、未知の列を `Err` とする。`add`、`sub`、`mul`、`div` は Int と F64 の列を要素ごとに計算し、欠損を伝播する。Int の加減乗は検査付きで Int、除算と F64 を含む計算は F64。F64 に変換する Int は絶対値 2⁵³ 以下に限る。長さの不一致、0 除算、非有限の結果を拒否する。`map` と `zip_with` は任意の型の `Series` に同じ欠損の規則で関数を適用する。
+- `Groups.agg` は `(列名, Aggregate)` を 1〜63 個受け取り、`<列名>_<集計>` の列を指定順に並べる。名前の衝突は `frame` の検査で `Err` になる。
+
 `std.columnar` はネイティブのインタプリタで信頼できる小さなファイルを扱う。利用者が用意した Python と PyArrow、および [付属の変換スクリプト](../scripts/columnar.py) を使う。拡張子 `.arrow` は Arrow IPC ファイル、`.parquet` は Parquet ファイル。表をコピーし、列型、順序、欠損の可否を保つ。外部の任意のメタデータを保存する保証はない。
 
 - 読込には Async、Process、書込にはさらに FileSystem 効果が要る。`Process.run` は Python の絶対パスと全引数を許可リストで照合する。シェルを介さず `-I` で実行する。外部プロセスは OS の利用者権限を持つ。スクリプト、実行環境、入力元は利用者が信頼するものに限定する。
@@ -51,6 +58,7 @@
 ```sh
 cargo test --locked -p shiki-interpreter --test data_science
 cargo test --locked -p shiki-cli --test data_science
+cargo test --locked -p shiki-cli --test portable_standard portable_data_frame -- --ignored
 SHIKI_PYTHON="$PWD/.venv/bin/python" cargo test --locked -p shiki-cli --test data_science columnar_round_trip -- --ignored
 ```
 

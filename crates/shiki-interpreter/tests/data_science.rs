@@ -409,3 +409,232 @@ fn main() {{ assert verify().is_ok() }}
 "#
     ));
 }
+
+#[test]
+fn csv_writing_round_trips_values_nulls_quotes_and_floats() {
+    let program = load(
+        r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let df = d.frame([
+    d.Strings(d.nullable("名前, \"id\"", [Some("海"), Some("a,\"b\"\r\nc"), None, Some(""), Some("\u{feff}bom"), Some(" pad ")])),
+    d.Ints(d.series("n", [1, -2, 0, 9223372036854775807, -9223372036854775807 - 1, 42])),
+    d.Floats(d.nullable("x", [Some(1.0), Some(-0.0), None, Some(0.30000000000000004), Some(1.0e308), Some(5.0e-324)])),
+    d.Bools(d.nullable("ok", [Some(true), Some(false), None, Some(true), Some(false), Some(true)])),
+  ])?
+  let csv = df.to_csv()?
+  assert csv.starts_with("\"名前, \"\"id\"\"\",n,x,ok\r\n海,1,1.0,true\r\n\"a,\"\"b\"\"\r\nc\",-2,-0.0,false\r\n,0,,\r\n\"\",")
+  assert d.to_csv(df)? == csv
+  let back = d.read_csv(csv)?
+  assert back == df && back.schema == df.schema
+  assert d.float_values(d.head(back, 2)?, "x")?[1].to_string() == "-0"
+  for opts in [
+    d.CsvOptions { delimiter: ';', decimal: ',' },
+    d.CsvOptions { delimiter: '\t', decimal: ',' },
+    d.CsvOptions { delimiter: '、', decimal: '.' },
+    d.CsvOptions { delimiter: '-', decimal: '.' },
+  ] {
+    assert d.read_csv_options(df.to_csv_options(opts)?, opts)? == df
+  }
+  assert df.to_csv_options(d.CsvOptions { delimiter: ';', decimal: ',' })?.contains("\r\n海;1;1,0;true\r\n")
+  for opts in [
+    d.CsvOptions { delimiter: ',', decimal: ',' },
+    d.CsvOptions { delimiter: ';', decimal: ';' },
+    d.CsvOptions { delimiter: ';', decimal: '_' },
+    d.CsvOptions { delimiter: '"', decimal: '.' },
+    d.CsvOptions { delimiter: '\n', decimal: '.' },
+    d.CsvOptions { delimiter: '\u{feff}', decimal: '.' },
+  ] {
+    assert df.to_csv_options(opts).is_err()
+  }
+  // Whole F64 values keep their type; a header-only table stays readable.
+  let whole = d.frame([d.Floats(d.series("v", [1.0, 2.0e20]))])?
+  assert whole.to_csv()? == "v\r\n1.0\r\n200000000000000000000.0\r\n"
+  assert d.read_csv(whole.to_csv()?)? == whole
+  assert d.head(df, 0)?.to_csv()? == "\"名前, \"\"id\"\"\",n,x,ok\r\n"
+  let single = d.frame([d.Ints(d.nullable("k", [None, Some(1), None]))])?
+  assert single.to_csv()? == "k\r\n\r\n1\r\n\r\n" && d.read_csv(single.to_csv()?)? == single
+  // Inference does not see quoting: numeric-looking text is read as numbers.
+  let codes = d.frame([d.Strings(d.series("code", ["007", "8"]))])?
+  assert d.int_values(d.read_csv(codes.to_csv()?)?, "code")? == [7, 8]
+  let wide = d.frame([d.Strings(d.series("s", (0..<64).map(fn(i: Int) { "x".repeat(70000) }).collect()))])?
+  assert wide.to_csv() == Err("CSV output exceeds 4 MiB")
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#,
+        |_, _| Err(ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    let checked = check(&program).unwrap();
+    assert!(checked.runtime_features().is_empty());
+    checked.run(&mut vec![]).unwrap();
+}
+
+#[test]
+fn tables_align_wide_characters_escape_cells_and_truncate_rows() {
+    let out = run(r#"
+import std.data as d
+fn main() -> Result[Unit, String] effects { Console } {
+  let df = d.frame([
+    d.Strings(d.nullable("地点", [Some("海"), Some("a|b\nc"), None, Some("ｶﾅ")])),
+    d.Ints(d.series("n", [1, -20, 3, 4])),
+    d.Floats(d.nullable("温度", [Some(12.5), Some(-0.0), None, Some(3.0)])),
+    d.Bools(d.series("ok", [true, false, true, false])),
+  ])?
+  println(df.to_table(2)?)
+  println(d.to_table(d.select(df, ["n"])?, 4)?)
+  println(d.to_table(df, 0)?)
+  assert df.to_string() == df.to_table(10)?
+  assert df.to_table(-1).is_err()
+  let long = d.frame([d.Strings(d.series("s", ["漢".repeat(30), "y".repeat(41)]))])?
+  println(long.to_string())
+  Ok(())
+}
+"#);
+    assert_eq!(
+        out,
+        "\
+| 地点    |   n | 温度 | ok    |
+| :------ | --: | ---: | :---- |
+| 海      |   1 | 12.5 | true  |
+| a\\|b\\nc | -20 | -0.0 | false |
+| ...     | ... |  ... | ...   |
+(2 of 4 rows)
+|   n |
+| --: |
+|   1 |
+| -20 |
+|   3 |
+|   4 |
+| 地点 |   n | 温度 | ok  |
+| :--- | --: | ---: | :-- |
+| ...  | ... |  ... | ... |
+(0 of 4 rows)
+| s                                        |
+| :--------------------------------------- |
+| 漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢...  |
+| yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy... |
+"
+    );
+}
+
+#[test]
+fn typed_values_reject_missing_cells_and_wrong_types() {
+    run(r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let df = d.frame([
+    d.Strings(d.series("s", ["a", "b"])),
+    d.Ints(d.nullable("i", [Some(1), Some(2)])),
+    d.Floats(d.nullable("f", [Some(1.5), None])),
+    d.Bools(d.series("b", [true, false])),
+  ])?
+  assert df.string_values("s")? == ["a", "b"] && d.string_values(df, "s")? == ["a", "b"]
+  assert df.int_values("i")? == [1, 2] && d.int_values(df, "i")? == [1, 2]
+  assert df.bool_values("b")? == [true, false] && d.bool_values(df, "b")? == [true, false]
+  assert df.float_values("f") == Err("null in column: f")
+  assert d.float_values(df, "f").is_err()
+  assert df.float_values("i") == Err("expected F64 column: i")
+  assert df.int_values("missing") == Err("unknown column: missing")
+  assert df.string_values("b").is_err() && df.bool_values("s").is_err()
+  assert df.floats("f")?.to_values().is_err()
+  assert d.head(df, 0)?.int_values("i")?.is_empty()
+  assert d.float_values(d.head(df, 1)?, "f")? == [1.5]
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#);
+}
+
+#[test]
+fn elementwise_columns_propagate_nulls_and_check_lengths_and_overflow() {
+    run(r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let a = d.Ints(d.nullable("a", [Some(7), None, Some(-3), Some(0)]))
+  let b = d.Ints(d.series("b", [2, 5, 4, 0]))
+  let x = d.Floats(d.series("x", [0.5, 1.5, 2.0, 4.0]))
+  let s = d.Strings(d.series("s", ["p", "q", "r", "t"]))
+  assert a.name() == "a" && a.dtype() == "Int" && a.len() == 4 && x.dtype() == "F64"
+  let sum = d.add(a, b, "sum")?
+  assert sum == d.Ints(d.nullable("sum", [Some(9), None, Some(1), Some(0)]))
+  assert a.sub(b, "d")? == d.Ints(d.nullable("d", [Some(5), None, Some(-7), Some(0)]))
+  assert a.mul(b, "m")? == d.Ints(d.nullable("m", [Some(14), None, Some(-12), Some(0)]))
+  assert d.mul(b, x, "bx")? == d.Floats(d.series("bx", [1.0, 7.5, 8.0, 0.0]))
+  assert d.add(x, b, "xb")?.dtype() == "F64"
+  // Int division gives F64; a zero divisor fails unless the row is missing.
+  assert d.div(b, a, "q").is_err()
+  let a2 = d.Ints(d.nullable("a", [Some(7), None, Some(-3), None]))
+  assert d.div(a2, b, "q")? == d.Floats(d.nullable("q", [Some(3.5), None, Some(-0.75), None]))
+  assert d.div(x, d.Floats(d.series("z", [1.0, 1.0, -0.0, 1.0])), "q") == Err("division by zero: q")
+  let max = d.Ints(d.series("m", [9223372036854775807, 1, 1, 1]))
+  assert d.add(max, b, "o") == Err("integer overflow: o")
+  assert d.mul(max, b, "o").is_err() && d.sub(d.Ints(d.series("m", [-9223372036854775807 - 1, 0, 0, 0])), b, "o").is_err()
+  assert d.add(max, x, "o") == Err("Int value is not exact as F64: m")
+  let huge = d.Floats(d.series("h", [1.0e308, 1.0, 1.0, 1.0]))
+  assert d.mul(huge, x, "o").is_ok() && d.add(huge, huge, "o") == Err("non-finite result: o")
+  assert d.add(a, s, "o") == Err("expected Int or F64 column: s") && d.add(s, a, "o").is_err()
+  assert d.add(a, d.Ints(d.series("short", [1])), "o").is_err()
+  assert d.div(x, d.Floats(d.series("short", [1.0])), "o").is_err()
+  // Length is checked before the Int-to-F64 precision check.
+  let big_short = d.Ints(d.series("big", [9223372036854775807]))
+  assert d.add(big_short, x, "o") == Err("column length mismatch: big, x")
+  assert d.div(big_short, b, "o") == Err("column length mismatch: big, b")
+  assert d.mul(x, big_short, "o") == Err("column length mismatch: x, big")
+  // Generic helpers for any element type.
+  let labels = d.map(d.nullable("v", [Some(1), None, Some(3)]), "label", fn(v: Int) { "n" + v.to_string() })
+  assert labels.name == "label" && labels.nullable && labels.values == [Some("n1"), None, Some("n3")]
+  let pairs = d.zip_with(d.series("p", [1.0, 2.0, 3.0]), d.nullable("w", [Some(2), None, Some(1)]), "pw", fn(p: F64, w: Int) { p * w.to_f64() })?
+  assert pairs.values == [Some(2.0), None, Some(3.0)] && pairs.nullable
+  assert d.zip_with(d.series("p", [1]), d.series("w", [1, 2]), "o", fn(p: Int, w: Int) { p + w }).is_err()
+  let df = d.frame([a, b, x])?
+  let wider = df.with_column(d.add(df.column("a")?, df.column("x")?, "ax")?)?
+  assert wider.float_values("ax").is_err() && d.floats(wider, "ax")?.values == [Some(7.5), None, Some(-1.0), Some(4.0)]
+  let celsius = df.floats("x")?
+  let kelvin = d.Floats(d.map(celsius, "k", fn(c: F64) { c + 273.0 }))
+  assert df.with_column(kelvin)?.float_values("k")? == [273.5, 274.5, 275.0, 277.0]
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#);
+}
+
+#[test]
+fn groups_aggregate_several_measures_with_distinct_names() {
+    run(r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let df = d.frame([
+    d.Strings(d.nullable("store", [Some("東"), Some("西"), Some("東"), None, Some("西")])),
+    d.Ints(d.nullable("qty", [Some(3), Some(5), Some(4), Some(9), None])),
+    d.Floats(d.series("revenue", [30.0, 50.5, 41.0, 90.0, 7.5])),
+  ])?
+  let g = df.group_by("store")?
+  let out = g.agg([("revenue", d.Sum), ("revenue", d.Mean), ("qty", d.Count), ("qty", d.Max), ("qty", d.Min)])?
+  assert out.column_names() == ["store", "revenue_sum", "revenue_mean", "qty_count", "qty_max", "qty_min"]
+  assert out.string_values("store")? == ["東", "西"]
+  assert out.float_values("revenue_sum")? == [71.0, 58.0]
+  assert out.float_values("revenue_mean")? == [35.5, 29.0]
+  assert out.int_values("qty_count")? == [2, 1]
+  assert out.int_values("qty_max")? == [4, 5] && out.int_values("qty_min")? == [3, 5]
+  assert d.agg(g, [("qty", d.Mean)])?.float_values("qty_mean")? == [3.5, 5.0]
+  // Single-measure helpers keep the measure's own name.
+  assert d.sum(g, "qty")?.column_names() == ["store", "qty"]
+  assert g.agg([("qty", d.Sum), ("qty", d.Sum)]) == Err("duplicate column: qty_sum")
+  assert g.agg([]).is_err() && g.agg([("missing", d.Sum)]).is_err()
+  assert g.agg([("store", d.Count)]).is_err()
+  let clash = d.frame([d.Ints(d.series("v_sum", [1])), d.Ints(d.series("v", [2]))])?
+  assert clash.group_by("v_sum")?.agg([("v", d.Sum)]) == Err("duplicate column: v_sum")
+  let big = d.frame([d.Ints(d.series("k", [1, 1])), d.Ints(d.series("v", [9223372036854775807, 1]))])?
+  assert big.group_by("k")?.agg([("v", d.Count), ("v", d.Sum)]).is_err()
+  // The cell budget is checked before any aggregation pass.
+  let many = d.frame([d.Ints(d.series("k", (0..<2000).collect())), d.Ints(d.series("v", (0..<2000).collect()))])?.group_by("k")?
+  assert many.agg((0..<32).map(fn(i: Int) { ("v", d.Sum) }).collect()) == Err("aggregate exceeds 65536 cells")
+  assert many.agg([("v", d.Sum), ("v", d.Mean)])?.rows == 2000
+  assert d.Sum != d.Mean
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#);
+}
