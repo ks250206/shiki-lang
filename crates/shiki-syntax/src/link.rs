@@ -709,7 +709,15 @@ impl Scope<'_> {
                 for ty in &mut n.type_args {
                     self.ty(ty)?;
                 }
-                for (_, v) in fields {
+                let enum_map = n.name.text == "EnumMap";
+                for (field, v) in fields {
+                    if enum_map {
+                        if field.text.contains('.') || field.text.contains("::") {
+                            self.resolve(field, "value")?;
+                        } else if self.values.contains_key(&field.text) {
+                            field.text = with_prefix(&self.prefix, &field.text);
+                        }
+                    }
                     self.expr(v)?;
                 }
             }

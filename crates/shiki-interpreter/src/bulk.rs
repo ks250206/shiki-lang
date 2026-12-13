@@ -214,3 +214,61 @@ pub fn stencil2d<A: Floats + ?Sized, W: Floats + ?Sized, T>(
     }
     Ok(result)
 }
+
+/// The IEEE operation of an elementwise operator `+ - * /` (ADR 0107).
+#[inline(always)]
+pub fn arithmetic(op: &str) -> fn(f64, f64) -> f64 {
+    match op {
+        "+" => |x, y| x + y,
+        "-" => |x, y| x - y,
+        "*" => |x, y| x * y,
+        _ => |x, y| x / y,
+    }
+}
+
+/// The IEEE comparison of an elementwise ordering `< <= > >=`; a NaN
+/// operand compares false, as for scalars.
+#[inline(always)]
+pub fn ordering(op: &str) -> fn(f64, f64) -> bool {
+    match op {
+        "<" => |x, y| x < y,
+        "<=" => |x, y| x <= y,
+        ">" => |x, y| x > y,
+        _ => |x, y| x >= y,
+    }
+}
+
+/// `a op b` element by element, for arrays of equal length.
+pub fn pairwise<A: Floats + ?Sized, B: Floats + ?Sized, R, T>(
+    a: &A,
+    b: &B,
+    f: fn(f64, f64) -> R,
+    out: impl Fn(R) -> T,
+) -> Result<Vec<T>, String> {
+    let n = same(a, b)?;
+    Ok((0..n).map(|i| out(f(a.at(i), b.at(i)))).collect())
+}
+
+/// `a op k` (or `k op a` when `left`) for every element of `a`.
+pub fn broadcast<A: Floats + ?Sized, R, T>(
+    a: &A,
+    k: f64,
+    left: bool,
+    f: fn(f64, f64) -> R,
+    out: impl Fn(R) -> T,
+) -> Vec<T> {
+    (0..a.count())
+        .map(|i| out(if left { f(k, a.at(i)) } else { f(a.at(i), k) }))
+        .collect()
+}
+
+/// `v.dot(w)`: the products summed from the first, left to right.
+pub fn dot<A: Floats + ?Sized, B: Floats + ?Sized>(a: &A, b: &B) -> Result<f64, String> {
+    let n = same(a, b)?;
+    let mut sum = None::<f64>;
+    for i in 0..n {
+        let term = a.at(i) * b.at(i);
+        sum = Some(sum.map_or(term, |s| s + term));
+    }
+    Ok(sum.unwrap_or(0.0))
+}

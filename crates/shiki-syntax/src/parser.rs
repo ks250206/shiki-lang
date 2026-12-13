@@ -396,6 +396,8 @@ fn declarations(
                 p.separators();
                 return Ok(());
             }
+            // `@no_alloc` precedes `pub fn` or `fn` (ADR 0106).
+            let no_alloc = p.no_alloc_attribute()?;
             let (test, testing) = p.test_attributes(&[])?;
             let public = p.eat("pub");
             // `ghost` and `lemma` are reserved in Edition 2026, so no existing
@@ -428,6 +430,7 @@ fn declarations(
                 }
                 f.asynchronous = asynchronous;
                 f.generator = generator;
+                f.no_alloc = no_alloc;
                 f.testing = testing;
                 if asynchronous && !f.effects.labels.contains("Async") {
                     return Err(Diagnostic::new(
@@ -704,9 +707,12 @@ fn declarations(
                     if p.eat("type") {
                         associated.push(p.name()?);
                     } else {
+                        let no_alloc = p.no_alloc_attribute()?;
                         p.expect("fn")?;
                         let name = p.name()?;
-                        methods.push(p.prototype(name)?);
+                        let mut method = p.prototype(name)?;
+                        method.no_alloc = no_alloc;
+                        methods.push(method);
                     }
                     Ok(())
                 })?;
@@ -760,9 +766,11 @@ fn declarations(
                         }
                         continue;
                     }
+                    let no_alloc = p.no_alloc_attribute()?;
                     let public = p.eat("pub");
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
+                    method.no_alloc = no_alloc;
                     if !method.generics.is_empty() {
                         return Err(Diagnostic::new(
                             "SHK-T007",
@@ -1267,7 +1275,11 @@ impl<'a> Parser<'a> {
                 base = Some(Box::new(self.expr(0, true)?));
                 self.finish(spread, "Spread")?;
             } else {
-                let field = self.name()?;
+                let field = if constructor.text == "EnumMap" {
+                    self.path()?
+                } else {
+                    self.name()?
+                };
                 self.expect(":")?;
                 fields.push((field, self.expr(0, true)?));
             }
@@ -1337,6 +1349,26 @@ impl<'a> Parser<'a> {
         })?;
         self.nl();
         Ok(())
+    }
+    /// `@no_alloc` before a function, method or trait method (ADR 0106).
+    /// It must be followed by `fn` or `pub fn` on a later line or the same
+    /// one: async, generator, ghost, extern and test items always allocate
+    /// or never run, so they cannot carry it. Any other `@name` is left for
+    /// the item's own attributes.
+    fn no_alloc_attribute(&mut self) -> Fallible<bool> {
+        if !(self.at("@") && self.next_text() == "no_alloc") {
+            return Ok(false);
+        }
+        self.expect("@")?;
+        self.expect("no_alloc")?;
+        if self.at("(") {
+            return self.error("@no_alloc takes no arguments");
+        }
+        self.nl();
+        if !(self.at("fn") || self.at("pub") && self.next_text() == "fn") {
+            return self.error("@no_alloc expects a fn declaration");
+        }
+        Ok(true)
     }
     /// `@test`, `@test(...)`, `@before_each` or `@after_each` (ADR 0087).
     /// Returns whether a test item starts here and its non-default options.
@@ -2000,6 +2032,7 @@ impl<'a> Parser<'a> {
             params,
             result,
             effects,
+            no_alloc: false,
         })
     }
     fn generic_parameters(&mut self, bounds: &mut Vec<(Name, Name)>) -> Fallible<Vec<TypeParam>> {
@@ -2032,6 +2065,7 @@ impl<'a> Parser<'a> {
             params,
             result,
             effects,
+            ..
         } = self.prototype(name)?;
         let base = self.locals.len();
         self.locals
@@ -2076,6 +2110,7 @@ impl<'a> Parser<'a> {
             asynchronous: false,
             extern_c: false,
             generator: false,
+            no_alloc: false,
             generics,
             bounds,
             params,
@@ -2604,7 +2639,7 @@ impl<'a> Parser<'a> {
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
             _ => {
                 let name = self.qualified_name(true)?;
-                let type_args = self.call_types(&name);
+                let type_args = self.call_types(&name, allow_struct);
                 if self.eat("!") {
                     self.expect("(")?;
                     let args = self.list(")", |p| p.expr(0, true))?;
@@ -2624,7 +2659,7 @@ impl<'a> Parser<'a> {
                         self.list(")", |p| p.expr(0, true))?,
                     )
                 } else if allow_struct && self.at("{") {
-                    let mut constructor = Callee::from(name);
+                    let mut constructor = Callee { name, type_args };
                     if constructor.text == "Self"
                         && let Some((target, params)) = &self.self_type
                     {
@@ -2707,7 +2742,7 @@ impl<'a> Parser<'a> {
                 "|>" => {
                     self.nl();
                     let name = self.path()?;
-                    let type_args = self.call_types(&name);
+                    let type_args = self.call_types(&name, false);
                     let mut args = vec![lhs];
                     if self.eat("(") {
                         args.extend(self.list(")", |p| p.expr(0, true))?);
@@ -2837,17 +2872,25 @@ impl<'a> Parser<'a> {
 
     // A local always shadows a function, so fs[i](x) keeps indexing even
     // when i is also a type name. Only attempt a type list at a call site.
-    fn call_types(&mut self, name: &Name) -> Vec<Type> {
+    fn call_types(&mut self, name: &Name, allow_struct: bool) -> Vec<Type> {
         if !self.at("[") || self.locals.contains(&name.text) {
             return vec![];
         }
-        // Commit only to a complete [types](...) prefix. Restore both the
-        // token cursor and lossless tree for ordinary indices (x |> f[0]).
+        // Commit only to a complete [types](...) or Type[types]{...} prefix.
+        // Restore both the token cursor and lossless tree for ordinary indices (x |> f[0]).
         let (pos, mark, level) = (self.pos, self.mark(), self.delimiters.len());
         self.bump();
         if let Ok(types) = self.nested(|p| p.list("]", Self::ty))
             && !types.is_empty()
-            && self.at("(")
+            && (self.at("(")
+                || allow_struct
+                    && self.at("{")
+                    && name
+                        .text
+                        .rsplit("::")
+                        .next()
+                        .unwrap()
+                        .starts_with(char::is_uppercase))
         {
             return types;
         }
@@ -2982,6 +3025,8 @@ impl<'a> Parser<'a> {
                     && matches!(
                         (name.text.as_str(), self.next_text()),
                         ("Map" | "Set" | "SortedMap" | "SortedSet" | "Deque", "new")
+                            | ("EnumSet", "empty" | "all" | "single" | "from_array")
+                            | ("EnumMap", "from_fn" | "filled")
                             | ("Char", "from_int")
                             | (
                                 "BinaryHeap",
@@ -3225,6 +3270,7 @@ fn checked_record(
         asynchronous: false,
         extern_c: false,
         generator: false,
+        no_alloc: false,
         effects: EffectRow::default(),
         generics: generics.to_vec(),
         bounds: vec![],
@@ -3271,6 +3317,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         asynchronous: false,
         extern_c: false,
         generator: false,
+        no_alloc: false,
         generics: vec![],
         bounds: vec![],
         requires: vec![],
@@ -3364,6 +3411,7 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
         asynchronous: true,
         extern_c: true,
         generator: false,
+        no_alloc: false,
         generics: vec![],
         bounds: vec![],
         params: decl.params,

@@ -66,10 +66,13 @@ impl Globals<'_> {
                     }
                     Ty::Shared("Mutex", t)
                     | Ty::Map(_, t)
+                    | Ty::EnumMap(_, t)
                     | Ty::Deque(t)
                     | Ty::BinaryHeap(t)
                     | Ty::Set(t)
+                    | Ty::EnumSet(t)
                     | Ty::Array(t)
+                    | Ty::Sized(t, _)
                     | Ty::Iterator(t) => child(t, Context::Copy),
                     _ => {}
                 }
@@ -179,11 +182,14 @@ impl Globals<'_> {
             Ty::Named(_, args) => args.iter().try_for_each(reusable),
             Ty::Shared("Mutex", t)
             | Ty::Array(t)
+            | Ty::Sized(t, _)
             | Ty::Iterator(t)
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)
             | Ty::Set(t)
-            | Ty::Map(_, t) => reusable(t),
+            | Ty::EnumSet(t)
+            | Ty::Map(_, t)
+            | Ty::EnumMap(_, t) => reusable(t),
             Ty::Function(params, r, _) => {
                 for p in params {
                     self.storage(p, span)?;

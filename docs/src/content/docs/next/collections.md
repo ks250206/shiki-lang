@@ -240,6 +240,41 @@ Some([0, 2, 1])
 None
 ```
 
+## 列挙型の集合 `EnumSet` と全列挙子マップ `EnumMap`
+
+ペイロードを持たない（ユニット列挙子のみの）列挙型 `E` には、ビットセット表現の集合 `EnumSet[E]` と、全列挙子に必ず値を持つマップ `EnumMap[E, T]` を使えます（ADR 0110）。どちらも宣言順で反復でき、ペイロード付き列挙型や列挙型以外の型は型検査で拒否されます。
+
+```shiki
+enum Perm { Read, Write, Exec }
+
+fn main() effects { Console } {
+  let rw = EnumSet.from_array([Perm.Write, Perm.Read])
+  let full: EnumSet[Perm] = EnumSet.all()
+  println(rw.to_array())
+  println(full.difference(rw).to_array())
+
+  let mut labels: EnumMap[Perm, String] = EnumMap {
+    Read: "r",
+    Write: "w",
+    Exec: "x",
+  }
+  labels[Perm.Exec] = "X"
+  println(labels[Perm.Read])
+  println(labels[Perm.Exec])
+}
+```
+
+```text title="実行結果"
+[Read, Write]
+[Exec]
+r
+X
+```
+
+- `EnumSet[E]` は `empty()`・`all()`・`single(e)`・`from_array(xs)` で構築し、`insert`・`remove`・`contains`・`union`・`intersection`・`difference`・`symmetric_difference`・`is_subset`・`is_superset`・`len`・`is_empty`・`iter`・`to_array` を備えます。64 個を超える列挙子を持つ列挙型も複数語のビットセットで扱えます。
+- `EnumMap[E, T]` は `EnumMap { ... }`（コンパイル時に全列挙子の網羅性と重複を検査）・`EnumMap.from_fn(f)`・`EnumMap.filled(v)` で構築します。`m[e]` と `m.get(e)` は `Option[T]` ではなく `T` を直接返し、`m.set(e, v)`・`m.with(e, v)`・`m[e] = v` は値意味論（Copy-on-Write）で更新します。
+- `Json.encode`／`Json.decode` および `Toml.encode`／`Toml.decode` では、`EnumSet[E]` は列挙子名の配列、`EnumMap[E, T]` は全列挙子を必須キーとするオブジェクト／テーブルとして往復します。
+
 ## 計算量と測定方法
 
 以下はコレクションの操作ごとの計算量です。要素数を n、範囲に含まれる件数を k とします。キーの計算・比較と要素の複製にかかる時間は一定と仮定しています。

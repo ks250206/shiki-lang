@@ -163,19 +163,19 @@ impl<'a> Vm<'a> {
                     && self.async_mutate_in_place(name, value, env).await? => {}
             Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
                 let index = if let Some(i) = index {
-                    Some((self.suspend(i, env).await?.integer(), i.span))
+                    Some((self.suspend(i, env).await?, i.span))
                 } else {
                     None
                 };
                 let old = if op == "=" {
-                    if let Some((i, span)) = index {
-                        lookup(env, name).array_bounds(i, span)?;
+                    if let Some((ref i, span)) = index {
+                        lookup(env, name).check_index(i, span)?;
                     }
                     None
                 } else {
                     let slot = lookup(env, name);
-                    Some(if let Some((i, span)) = index {
-                        slot.at(i, span)?
+                    Some(if let Some((ref i, span)) = index {
+                        slot.index(i, span)?
                     } else {
                         slot.clone()
                     })
@@ -189,7 +189,7 @@ impl<'a> Vm<'a> {
                 };
                 let slot = lookup(env, name);
                 if let Some((i, span)) = index {
-                    slot.replace_item(i, new, span)?;
+                    slot.replace_index(i, new, span)?;
                 } else {
                     *slot = new;
                 }
@@ -201,8 +201,8 @@ impl<'a> Vm<'a> {
                     match place {
                         Place::Field(field) => steps.push(Step::Field(&field.text)),
                         Place::Index(i) => {
-                            let index = self.suspend(i, env).await?.integer();
-                            steps.push(Step::Index(index, i.span));
+                            let index = self.suspend(i, env).await?;
+                            steps.push(Step::from_index(index, i.span));
                             lookup(env, name).check_place(&steps)?;
                         }
                     }
@@ -282,6 +282,17 @@ impl<'a> Vm<'a> {
                 (Value::Set(_), "insert" | "remove", 1) => {
                     let k = self.suspend(&args[0], env).await?;
                     lookup(env, name).set_mutate_in_place(op, k);
+                    Ok(true)
+                }
+                (Value::EnumSet(_), "insert" | "remove", 1) => {
+                    let k = self.suspend(&args[0], env).await?;
+                    lookup(env, name).enum_set_mutate_in_place(op, k);
+                    Ok(true)
+                }
+                (Value::EnumMap(..), "set" | "with", 2) => {
+                    let k = self.suspend(&args[0], env).await?;
+                    let v = self.suspend(&args[1], env).await?;
+                    lookup(env, name).enum_map_set_in_place(k, v, value.span)?;
                     Ok(true)
                 }
                 (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
@@ -366,14 +377,24 @@ impl<'a> Vm<'a> {
                 Array(items) => Value::array(self.arguments(items, env).await?, span)?,
                 Index(base, i) => {
                     let a = self.suspend(base, env).await?;
-                    a.at(self.suspend(i, env).await?.integer(), i.span)?
+                    let idx = self.suspend(i, env).await?;
+                    a.index(&idx, i.span)?
                 }
                 Struct(n, fields) | Validated(n, fields) => {
-                    let mut values = BTreeMap::new();
-                    for (name, e) in fields {
-                        values.insert(name.text.clone(), self.suspend(e, env).await?);
+                    if let Some(slots) = self.globals.enum_map_slots.get(&n.span) {
+                        let layout = self.globals.enum_layouts[&n.span].clone();
+                        let mut values = vec![UNIT; layout.variants.len()];
+                        for ((_, e), &slot) in fields.iter().zip(slots) {
+                            values[slot] = self.suspend(e, env).await?;
+                        }
+                        Value::enum_map(layout, values, span)?
+                    } else {
+                        let mut values = BTreeMap::new();
+                        for (name, e) in fields {
+                            values.insert(name.text.clone(), self.suspend(e, env).await?);
+                        }
+                        Value::record(&n.text, values, span)?
                     }
-                    Value::record(&n.text, values, span)?
                 }
                 Update(_, fields, base) => {
                     let mut values = Vec::with_capacity(fields.len());

@@ -46,6 +46,14 @@ impl Globals<'_> {
             Ty::String => Shape::Text,
             Ty::Array(t) => Shape::Array(Box::new(child(t)?)),
             Ty::Option(t) if !matches!(**t, Ty::Option(_)) => Shape::Maybe(Box::new(child(t)?)),
+            Ty::EnumSet(e) => {
+                let (name, tags) = self.check_unit_enum(e, "EnumSet", span)?;
+                Shape::EnumSet(name.to_owned(), tags.to_vec())
+            }
+            Ty::EnumMap(e, v) => {
+                let (name, tags) = self.check_unit_enum(e, "EnumMap", span)?;
+                Shape::EnumMap(name.to_owned(), tags.to_vec(), Box::new(child(v)?))
+            }
             Ty::Named(name, args) if name == TUPLE => {
                 Shape::Tuple(args.iter().map(child).collect::<Fallible<_>>()?)
             }
@@ -119,12 +127,16 @@ fn bounded(ty: &Ty, budget: &mut usize) -> bool {
         Ty::Named(_, args) => args.iter().all(|t| bounded(t, budget)),
         Ty::Option(t)
         | Ty::Array(t)
+        | Ty::Sized(t, _)
         | Ty::Deque(t)
         | Ty::BinaryHeap(t)
         | Ty::Set(t)
+        | Ty::EnumSet(t)
         | Ty::Iterator(t)
         | Ty::Shared(_, t) => bounded(t, budget),
-        Ty::Map(a, b) | Ty::Result(a, b) => bounded(a, budget) && bounded(b, budget),
+        Ty::Map(a, b) | Ty::EnumMap(a, b) | Ty::Result(a, b) => {
+            bounded(a, budget) && bounded(b, budget)
+        }
         Ty::Function(args, r, _) => bounded(r, budget) && args.iter().all(|t| bounded(t, budget)),
         _ => true,
     }
@@ -220,6 +232,25 @@ impl Shape {
                 )
             }
             Self::Variants(v) => format!("Variants({})", map(v, |fields| list(fields))),
+            Self::EnumSet(name, variants) => {
+                let items = variants
+                    .iter()
+                    .map(|v| format!("{v:?}.into()"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("EnumSet({name:?}.into(),vec![{items}])")
+            }
+            Self::EnumMap(name, variants, value) => {
+                let items = variants
+                    .iter()
+                    .map(|v| format!("{v:?}.into()"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "EnumMap({name:?}.into(),vec![{items}],Box::new({}))",
+                    value.source()
+                )
+            }
         };
         format!("codec::Shape::{body}")
     }

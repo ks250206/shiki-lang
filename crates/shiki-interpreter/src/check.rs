@@ -1,6 +1,8 @@
 mod csv;
 pub(crate) mod effects;
+mod elementwise;
 mod ghost;
+mod no_alloc;
 mod shared;
 pub(crate) mod streams;
 use crate::{coverage, types::*};
@@ -46,6 +48,19 @@ impl Checked<'_> {
     /// evaluated to Unit without evaluating its arguments (ADR 0089).
     pub fn erased_call(&self, call: &Expr) -> bool {
         self.globals.erased_call(call)
+    }
+
+    /// Resolved enum metadata at an `EnumSet` / `EnumMap` construction site (ADR 0110).
+    pub fn enum_layout(&self, span: Span) -> Option<(&str, &[String])> {
+        self.globals
+            .enum_layouts
+            .get(&span)
+            .map(|l| (l.name.as_str(), l.variants.as_slice()))
+    }
+
+    /// Source-order variant ordinal indices for an `EnumMap { ... }` literal (ADR 0110).
+    pub fn enum_map_slots(&self, span: Span) -> Option<&[usize]> {
+        self.globals.enum_map_slots.get(&span).map(Vec::as_slice)
     }
 
     /// Find the tightest typed expression or resolved reference at a UTF-8 byte position.
@@ -228,10 +243,13 @@ fn infer_program<'a>(
     let mut imported_plot = HashSet::new();
     let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
+    let mut enum_layouts = HashMap::new();
+    let mut enum_map_slots = HashMap::new();
     let mut identities = HashMap::new();
     let mut literals = HashMap::new();
     let mut types = HashMap::with_capacity(program.functions.len() * 24 + 64);
     let mut trait_objects = HashSet::new();
+    let mut dyn_coercions = HashMap::new();
     let mut captures = HashMap::new();
     let mut definitions = HashMap::new();
     for (span, ty) in globals.operations.values() {
@@ -295,6 +313,8 @@ fn infer_program<'a>(
                 keys: vec![],
                 heap_keys: vec![],
                 ordered_keys: vec![],
+                enum_sites: vec![],
+                enum_map_slots: &mut enum_map_slots,
                 holes: vec![],
                 effects: f.effects.clone(),
                 asynchronous: f.asynchronous,
@@ -314,6 +334,7 @@ fn infer_program<'a>(
                 inf: Inference::default(),
                 types: Vec::with_capacity(32),
                 dyn_markers: vec![],
+                dyn_coercions: vec![],
                 erased: false,
             };
             let kind = if f.lemma { "lemma" } else { "ghost function" };
@@ -454,6 +475,11 @@ fn infer_program<'a>(
                     ));
                 }
             }
+            for (span, raw, target) in checker.dyn_coercions {
+                let source = checker.inf.resolve(&raw);
+                let target = checker.inf.resolve(&target);
+                dyn_coercions.insert(span, (source, target));
+            }
             for (span, operand) in checker.numeric_operands {
                 let ty = checker.inf.resolve(&operand);
                 if !ty.ambiguous() && !ty.negatable() {
@@ -481,6 +507,21 @@ fn infer_program<'a>(
                 if !key.ambiguous() {
                     key.check_key(span)?;
                 }
+            }
+            for (span, key, container) in checker.enum_sites {
+                let key = checker.inf.resolve(&key);
+                if key.ambiguous() {
+                    return Err(Diagnostic::new(
+                        "SHK-T003",
+                        span,
+                        format!("cannot infer enum type for {container}; add a type annotation"),
+                    ));
+                }
+                let (enum_name, variants) = globals.check_unit_enum(&key, container, span)?;
+                enum_layouts.insert(
+                    span,
+                    crate::value::EnumLayout::new(enum_name, variants.to_vec()),
+                );
             }
             for (span, ty) in checker.comparisons {
                 let ty = checker.inf.resolve(&ty);
@@ -648,14 +689,32 @@ fn infer_program<'a>(
     {
         runtime.insert("plot");
     }
-    if let Some(d) = recover.and_then(Vec::pop) {
+    if let Some(d) = recover.as_deref_mut().and_then(Vec::pop) {
         return Err(d);
     }
     ghost::recursion(program, &definitions)?;
     globals.ghost_clauses = ghost::clauses(program, &definitions, &types, &globals.enums);
     globals.lemma_calls = ghost::lemma_calls(program, &definitions);
+    // Allocation-free functions (ADR 0106). An editor sees every violation.
+    let mut allocations = no_alloc::check(
+        program,
+        &globals,
+        &types,
+        &definitions,
+        &captures,
+        &dyn_coercions,
+    )
+    .into_iter();
+    if let Some(first) = allocations.next() {
+        if let Some(errors) = recover {
+            errors.extend(allocations);
+        }
+        return Err(first);
+    }
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
+    globals.enum_layouts = enum_layouts;
+    globals.enum_map_slots = enum_map_slots;
     globals.identities = identities;
     globals.literals = literals
         .into_iter()
@@ -720,6 +779,8 @@ struct Checker<'a> {
     keys: Vec<(Span, Ty)>,
     heap_keys: Vec<(Span, Ty)>,
     ordered_keys: Vec<(Span, String, Ty)>,
+    enum_sites: Vec<(Span, Ty, &'static str)>,
+    enum_map_slots: &'a mut HashMap<Span, Vec<usize>>,
     holes: Vec<Hole>,
     effects: EffectRow,
     asynchronous: bool,
@@ -752,6 +813,8 @@ struct Checker<'a> {
     types: Vec<(Span, Ty)>,
     // Send and Sync promised by trait objects, checked after inference.
     dyn_markers: Vec<(Span, Ty, &'static str)>,
+    // Concrete-to-`dyn Trait` coercions recorded for `@no_alloc` (ADR 0106).
+    dyn_coercions: Vec<(Span, Ty, Ty)>,
     // Some expected type or coercion in this function mentioned a trait
     // object, even where no binding keeps it (`let _: dyn S = ...`).
     erased: bool,
@@ -763,6 +826,16 @@ fn builds(expected: &Ty, method: &str) -> bool {
         (expected, method),
         (Ty::Array(_), "push" | "concat" | "extend")
             | (Ty::Map(..) | Ty::Set(_), "insert")
+            | (
+                Ty::EnumSet(_),
+                "insert"
+                    | "remove"
+                    | "union"
+                    | "intersection"
+                    | "difference"
+                    | "symmetric_difference"
+            )
+            | (Ty::EnumMap(..), "set" | "with")
             | (Ty::Deque(_), "push_back" | "push_front")
     )
 }
@@ -777,7 +850,7 @@ struct Snapshot {
     loops: Vec<LoopFrame>,
     flags: [bool; 9],
     repeat_base: usize,
-    lengths: [usize; 12],
+    lengths: [usize; 14],
 }
 
 // A single value binds one parameter, Unit binds none. Each statement
@@ -835,6 +908,16 @@ fn arity(name: &Name, expected: usize, found: usize) -> Fallible<()> {
         ));
     }
     Ok(())
+}
+
+/// An element of a vector, or a row of a matrix (ADR 0107).
+fn sized_item(item: Ty, mut dims: Vec<Ty>) -> Ty {
+    if dims.len() > 1 {
+        dims.remove(0);
+        Ty::Sized(Box::new(item), dims)
+    } else {
+        item
+    }
 }
 
 fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
@@ -1187,7 +1270,8 @@ impl Checker<'_> {
         self.erased |= erased;
         // A function type lets a closure omit its parameter types (ADR 0099).
         let callback = self.callback_target(expected);
-        self.hint = (erased || callback || self.inf.literal_target_ref(expected))
+        let enum_coll = matches!(self.inf.follow(expected), Ty::EnumSet(_) | Ty::EnumMap(..));
+        self.hint = (erased || callback || enum_coll || self.inf.literal_target_ref(expected))
             .then(|| self.inf.resolve(expected));
     }
 
@@ -1258,6 +1342,8 @@ impl Checker<'_> {
                 self.inf
                     .obligations
                     .push((source.clone(), name.clone(), span));
+                self.dyn_coercions
+                    .push((span, source.clone(), target.clone()));
                 for (marker, promised) in [("Send", markers.send), ("Sync", markers.sync)] {
                     if promised {
                         self.dyn_markers.push((span, source.clone(), marker));
@@ -1364,8 +1450,10 @@ impl Checker<'_> {
                 self.keys.len(),
                 self.heap_keys.len(),
                 self.ordered_keys.len(),
+                self.enum_sites.len(),
                 self.holes.len(),
                 self.dyn_markers.len(),
+                self.dyn_coercions.len(),
                 self.types.len(),
             ],
         }
@@ -1402,8 +1490,10 @@ impl Checker<'_> {
             keys,
             heap,
             ordered,
+            enum_sites,
             holes,
             markers,
+            coercions,
             types_len,
         ] = s.lengths;
         self.closures.truncate(closures);
@@ -1415,8 +1505,10 @@ impl Checker<'_> {
         self.keys.truncate(keys);
         self.heap_keys.truncate(heap);
         self.ordered_keys.truncate(ordered);
+        self.enum_sites.truncate(enum_sites);
         self.holes.truncate(holes);
         self.dyn_markers.truncate(markers);
+        self.dyn_coercions.truncate(coercions);
         self.types.truncate(types_len);
         self.hint = None;
     }
@@ -1554,25 +1646,57 @@ impl Checker<'_> {
                     for step in path {
                         ty = self.inf.resolve(&ty);
                         ty = match step {
-                            Place::Index(i) => {
-                                diverges |= self.expect(i, &Ty::Int)? == Ty::Never;
-                                let Ty::Array(elem) = ty else {
+                            Place::Index(i) => match ty {
+                                Ty::Array(elem) => {
+                                    diverges |= self.expect(i, &Ty::Int)? == Ty::Never;
+                                    *elem
+                                }
+                                Ty::Sized(elem, dims) => {
+                                    diverges |= self.expect(i, &Ty::Int)? == Ty::Never;
+                                    sized_item(*elem, dims)
+                                }
+                                Ty::EnumMap(key, elem) => {
+                                    diverges |= self.expect(i, &key)? == Ty::Never;
+                                    *elem
+                                }
+                                _ => {
+                                    self.expect(i, &Ty::Int)?;
                                     return Err(invalid(name.span, "[]", &ty));
-                                };
-                                *elem
-                            }
+                                }
+                            },
                             Place::Field(field) => self.assigned_field(&ty, field)?,
                         };
                     }
-                    let actual = self.expect(value, &ty)?;
                     let resolved = self.inf.resolve(&ty);
-                    if op != "=" && !resolved.numeric() {
-                        match exact_operator(&op[..1], &resolved, name.span) {
-                            Some(result) => _ = result?,
-                            None => return Err(invalid(name.span, op, &ty)),
+                    // `xs += ys` and `xs *= k` combine element by element
+                    // and must keep the target's type (ADR 0107).
+                    if op != "=" && elementwise::container(&resolved) {
+                        // Code generators read the target's type here.
+                        self.types.push((name.span, resolved.clone()));
+                        let operator = &op[..op.len() - 1];
+                        if !matches!(operator, "+" | "-" | "*" | "/") {
+                            return Err(invalid(name.span, op, &ty));
                         }
+                        let rhs = self.shaped_operand(value, &resolved)?;
+                        if rhs != Ty::Never {
+                            let result = self.lift(operator, &resolved, &rhs, value.span)?;
+                            self.inf.unify(&resolved, &result, value.span)?;
+                        }
+                        if diverges || rhs == Ty::Never {
+                            Ty::Never
+                        } else {
+                            rhs
+                        }
+                    } else {
+                        let actual = self.expect(value, &ty)?;
+                        if op != "=" && !resolved.numeric() {
+                            match exact_operator(&op[..1], &resolved, name.span) {
+                                Some(result) => _ = result?,
+                                None => return Err(invalid(name.span, op, &ty)),
+                            }
+                        }
+                        if diverges { Ty::Never } else { actual }
                     }
-                    if diverges { Ty::Never } else { actual }
                 }
                 Statement::Assert(e) => {
                     // An assert that calls a ghost fn is a specification
@@ -2361,8 +2485,18 @@ impl Checker<'_> {
 
     fn call(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {
         let local = self.lookup(name)?;
+        let enum_builtin = matches!(
+            name.text.as_str(),
+            "EnumSet.empty"
+                | "EnumSet.all"
+                | "EnumSet.single"
+                | "EnumSet.from_array"
+                | "EnumMap.from_fn"
+                | "EnumMap.filled"
+        );
         if !name.type_args.is_empty()
-            && (local.is_some() || !self.globals.functions.contains_key(&name.text))
+            && (local.is_some()
+                || (!self.globals.functions.contains_key(&name.text) && !enum_builtin))
         {
             return Err(Diagnostic::new(
                 "SHK-T002",
@@ -2476,6 +2610,95 @@ impl Checker<'_> {
             } else {
                 Ty::Set(Box::new(key))
             });
+        }
+        if matches!(
+            name.text.as_str(),
+            "EnumSet.empty" | "EnumSet.all" | "EnumSet.single" | "EnumSet.from_array"
+        ) {
+            let key = match name.type_args.as_slice() {
+                [] => match hint {
+                    Some(Ty::EnumSet(e)) => *e.clone(),
+                    _ => self.inf.fresh(),
+                },
+                [e] => self.globals.ty(e, self.scope)?,
+                _ => {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        name.span,
+                        "EnumSet expects one enum type argument",
+                    ));
+                }
+            };
+            let result = Ty::EnumSet(Box::new(key.clone()));
+            self.enum_sites.push((name.span, key.clone(), "EnumSet"));
+            return match name.text.as_str() {
+                "EnumSet.empty" | "EnumSet.all" => {
+                    arity(name, 0, args.len())?;
+                    Ok(result)
+                }
+                "EnumSet.single" => {
+                    arity(name, 1, args.len())?;
+                    if self.expect(&args[0], &key)? == Ty::Never {
+                        return Ok(Ty::Never);
+                    }
+                    Ok(self.inf.resolve(&result))
+                }
+                "EnumSet.from_array" => {
+                    arity(name, 1, args.len())?;
+                    let arr = Ty::Array(Box::new(key));
+                    if self.expect(&args[0], &arr)? == Ty::Never {
+                        return Ok(Ty::Never);
+                    }
+                    Ok(self.inf.resolve(&result))
+                }
+                _ => unreachable!(),
+            };
+        }
+        if matches!(name.text.as_str(), "EnumMap.from_fn" | "EnumMap.filled") {
+            let (key, val) = match name.type_args.as_slice() {
+                [] => match hint {
+                    Some(Ty::EnumMap(e, v)) => (*e.clone(), *v.clone()),
+                    _ => (self.inf.fresh(), self.inf.fresh()),
+                },
+                [e] => (
+                    self.globals.ty(e, self.scope)?,
+                    match hint {
+                        Some(Ty::EnumMap(_, v)) => *v.clone(),
+                        _ => self.inf.fresh(),
+                    },
+                ),
+                [e, v] => (
+                    self.globals.ty(e, self.scope)?,
+                    self.globals.ty(v, self.scope)?,
+                ),
+                _ => {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        name.span,
+                        "EnumMap expects at most two type arguments",
+                    ));
+                }
+            };
+            let result = Ty::EnumMap(Box::new(key.clone()), Box::new(val.clone()));
+            self.enum_sites.push((name.span, key.clone(), "EnumMap"));
+            return match name.text.as_str() {
+                "EnumMap.from_fn" => {
+                    arity(name, 1, args.len())?;
+                    let callback = Ty::pure_fn(vec![key], Box::new(val));
+                    if self.expect(&args[0], &callback)? == Ty::Never {
+                        return Ok(Ty::Never);
+                    }
+                    Ok(self.inf.resolve(&result))
+                }
+                "EnumMap.filled" => {
+                    arity(name, 1, args.len())?;
+                    if self.expect(&args[0], &val)? == Ty::Never {
+                        return Ok(Ty::Never);
+                    }
+                    Ok(self.inf.resolve(&result))
+                }
+                _ => unreachable!(),
+            };
         }
         if self.globals.complex_constructor(&name.text) {
             arity(name, 2, args.len())?;
@@ -2824,6 +3047,9 @@ impl Checker<'_> {
             } else {
                 Ty::String
             });
+        }
+        if let Ty::Sized(item, dims) = self.inf.resolve(&ty) {
+            return self.sized_method(&ty, &item, &dims, name, args);
         }
         if name.text == "matmul"
             && let Some((dtype, shape)) = ty.shape()
@@ -3273,8 +3499,27 @@ impl Checker<'_> {
             self.expect(right, &Ty::Bool)?;
             return Ok(lhs);
         }
-        let a = self.expr(left)?;
-        let b = self.expr(right)?;
+        // An array literal operand takes the shape of a vector or matrix on
+        // the other side (`v + [1.0, 0.0]`, ADR 0107).
+        let literal = |e: &Expr| matches!(e.kind, ExprKind::Array(_));
+        let (a, b) = if literal(left) && !literal(right) {
+            let b = self.expr(right)?;
+            (self.shaped_operand(left, &b)?, b)
+        } else {
+            let a = self.expr(left)?;
+            let b = self.shaped_operand(right, &a)?;
+            (a, b)
+        };
+        // Arrays, vectors and matrices combine element by element (ADR 0107).
+        if elementwise::lifted(op) {
+            let (ra, rb) = (self.inf.resolve(&a), self.inf.resolve(&b));
+            if elementwise::container(&ra) || elementwise::container(&rb) {
+                if ra == Ty::Never || rb == Ty::Never {
+                    return Ok(Ty::Never);
+                }
+                return self.lift(op, &ra, &rb, right.span);
+            }
+        }
         if let Ty::Numeric(Numeric::Quantity(x)) = &a {
             if op == "**" {
                 return quantity_power(*x, right);
@@ -3467,6 +3712,9 @@ impl Checker<'_> {
             Method(base, name, args) => self
                 .method(base, name, args, hint.as_ref())
                 .map_err(|d| self.module_hint(d, expr))?,
+            Array(items) if let Some(Ty::Sized(item, dims)) = &hint => {
+                self.sized_literal(items, item, dims, span)?
+            }
             Array(items) => {
                 // Each element of `[Circle {..}, Rect {..}]` enters the
                 // expected element type on its own (ADR 0080).
@@ -3486,17 +3734,30 @@ impl Checker<'_> {
             }
             Index(base, index) => {
                 let ty = self.expr(base)?;
-                let idx = self.expect(index, &Ty::Int)?;
-                match ty {
+                match self.inf.resolve(&ty) {
+                    Ty::EnumMap(key, val) => {
+                        let idx = self.expect(index, &key)?;
+                        if idx == Ty::Never { Ty::Never } else { *val }
+                    }
                     Ty::Array(t) => {
+                        let idx = self.expect(index, &Ty::Int)?;
+                        if idx == Ty::Never { Ty::Never } else { *t }
+                    }
+                    Ty::Never => {
+                        self.expect(index, &Ty::Int)?;
+                        Ty::Never
+                    }
+                    // A matrix row is a vector (ADR 0107).
+                    Ty::Sized(t, dims) => {
+                        let idx = self.expect(index, &Ty::Int)?;
                         if idx == Ty::Never {
                             Ty::Never
                         } else {
-                            *t
+                            sized_item(*t, dims)
                         }
                     }
-                    Ty::Never => Ty::Never,
                     Ty::Iterator(_) => {
+                        self.expect(index, &Ty::Int)?;
                         return Err(Diagnostic::new(
                             "SHK-T001",
                             base.span,
@@ -3506,7 +3767,10 @@ impl Checker<'_> {
                             ),
                         ));
                     }
-                    _ => return Err(invalid(base.span, "[]", &ty)),
+                    _ => {
+                        self.expect(index, &Ty::Int)?;
+                        return Err(invalid(base.span, "[]", &ty));
+                    }
                 }
             }
             Update(n, fields, base) => {
@@ -3556,6 +3820,13 @@ impl Checker<'_> {
                 } else {
                     self.inf.resolve(&owner)
                 }
+            }
+            Struct(n, fields) | Validated(n, fields)
+                if matches!(expr.kind, Struct(..))
+                    && n.text == "EnumMap"
+                    && !self.globals.has_type_name(&n.text) =>
+            {
+                self.enum_map_literal(n, fields, span, hint.as_ref())?
             }
             Struct(n, fields) | Validated(n, fields) => {
                 // Only a checked constructor emits Validated literals.
@@ -3664,12 +3935,22 @@ impl Checker<'_> {
             }
             Unary(op, v) => {
                 let t = self.expr(v)?;
-                if op == "-" && matches!(t, Ty::Var(_)) {
-                    self.numeric_operands.push((span, t.clone()));
-                } else if !(t == Ty::Never || op == "-" && t.negatable()) {
-                    return Err(invalid(span, op, &t));
+                let resolved = self.inf.resolve(&t);
+                if op == "-" && elementwise::container(&resolved) {
+                    // Negation maps over the elements (ADR 0107).
+                    let item = elementwise::leaf(&resolved);
+                    if !elementwise::scalar(item) || !item.negatable() {
+                        return Err(invalid(span, op, &t));
+                    }
+                    resolved
+                } else {
+                    if op == "-" && matches!(t, Ty::Var(_)) {
+                        self.numeric_operands.push((span, t.clone()));
+                    } else if !(t == Ty::Never || op == "-" && t.negatable()) {
+                        return Err(invalid(span, op, &t));
+                    }
+                    t
                 }
-                t
             }
             Binary(op, l, r) => self.binary(op, l, r)?,
             Block(stmts, tail) => {
@@ -3753,13 +4034,20 @@ impl Checker<'_> {
                     ));
                 }
                 let source = self.expr(items)?;
+                let row;
                 let element = match &source {
+                    Ty::Sized(t, dims) => {
+                        row = sized_item(*t.clone(), dims.clone());
+                        &row
+                    }
                     Ty::Array(t)
                     | Ty::Iterator(t)
                     | Ty::Deque(t)
                     | Ty::BinaryHeap(t)
                     | Ty::Set(t)
-                    | Ty::Map(t, _) => t.as_ref(),
+                    | Ty::EnumSet(t)
+                    | Ty::Map(t, _)
+                    | Ty::EnumMap(t, _) => t.as_ref(),
                     Ty::Never => &Ty::Never,
                     _ => return Err(invalid(items.span, "for", &source)),
                 };
@@ -3921,6 +4209,168 @@ impl Checker<'_> {
         match hint {
             Some(target) => self.coerce(&target, ty, span),
             None => Ok(ty),
+        }
+    }
+
+    fn enum_map_literal(
+        &mut self,
+        n: &Callee,
+        fields: &[(Name, Expr)],
+        span: Span,
+        hint: Option<&Ty>,
+    ) -> Fallible<Ty> {
+        let (mut enum_ty, mut val_ty) = match n.type_args.as_slice() {
+            [e] => (
+                Some(self.globals.ty(e, self.scope)?),
+                match hint {
+                    Some(Ty::EnumMap(_, v)) => *v.clone(),
+                    _ => self.inf.fresh(),
+                },
+            ),
+            [e, v] => (
+                Some(self.globals.ty(e, self.scope)?),
+                self.globals.ty(v, self.scope)?,
+            ),
+            [] => match hint {
+                Some(Ty::EnumMap(e, v)) => {
+                    let e = self.inf.resolve(e);
+                    let inferred = if matches!(e, Ty::Var(_)) {
+                        None
+                    } else {
+                        Some(e)
+                    };
+                    (inferred, *v.clone())
+                }
+                _ => (None, self.inf.fresh()),
+            },
+            _ => {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    n.span,
+                    "EnumMap expects at most two type arguments",
+                ));
+            }
+        };
+        if enum_ty.is_none()
+            && let Some((first, _)) = fields.first()
+        {
+            if let Some((owner, _)) = first.text.split_once('.') {
+                if self.globals.enums.contains_key(owner) {
+                    enum_ty = Some(self.globals.instantiate(owner, &mut self.inf));
+                } else {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        first.span,
+                        format!("unknown enum '{}'", display_name(owner)),
+                    ));
+                }
+            } else if let Some((owner, _)) = self.globals.variants.get(&first.text) {
+                enum_ty = Some(self.globals.instantiate(owner, &mut self.inf));
+            }
+        }
+        let Some(enum_ty) = enum_ty else {
+            return Err(Diagnostic::new(
+                "SHK-T003",
+                span,
+                "cannot infer enum type for EnumMap; add a type annotation or EnumMap[E] { ... }",
+            ));
+        };
+        if let Some(Ty::EnumMap(he, hv)) = hint {
+            self.inf.try_unify(he, &enum_ty);
+            self.inf.try_unify(hv, &val_ty);
+            val_ty = self.inf.resolve(&val_ty);
+        }
+        let enum_ty = self.inf.resolve(&enum_ty);
+        let (enum_name, variants) = self.globals.check_unit_enum(&enum_ty, "EnumMap", n.span)?;
+        let enum_name = enum_name.to_owned();
+        let variants = variants.to_vec();
+        let mut seen = vec![false; variants.len()];
+        let mut entry_slots = Vec::with_capacity(fields.len());
+        let mut diverges = false;
+        for (key, value) in fields {
+            let ord = if let Some((owner, tag)) = key.text.split_once('.') {
+                if owner != enum_name {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        key.span,
+                        format!(
+                            "variant '{}' belongs to '{}', expected '{}'",
+                            display_name(tag),
+                            display_name(owner),
+                            display_name(&enum_name)
+                        ),
+                    ));
+                }
+                let tag_short = tag.rsplit("::").next().unwrap();
+                variants
+                    .iter()
+                    .position(|v| v == tag || v.rsplit("::").next().unwrap() == tag_short)
+            } else {
+                let key_short = key.text.rsplit("::").next().unwrap();
+                variants
+                    .iter()
+                    .position(|v| v == &key.text || v.rsplit("::").next().unwrap() == key_short)
+            };
+            let Some(ord) = ord else {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    key.span,
+                    format!(
+                        "unknown variant '{}' for enum '{}'",
+                        display_name(&key.text),
+                        display_name(&enum_name)
+                    ),
+                ));
+            };
+            if seen[ord] {
+                return Err(Diagnostic::new(
+                    "SHK-N002",
+                    key.span,
+                    format!(
+                        "duplicate variant '{}' in EnumMap",
+                        variants[ord].rsplit("::").next().unwrap()
+                    ),
+                ));
+            }
+            seen[ord] = true;
+            entry_slots.push(ord);
+            diverges |= self.expect(value, &val_ty)? == Ty::Never;
+        }
+        let missing: Vec<&str> = variants
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !seen[*i])
+            .map(|(_, v)| v.rsplit("::").next().unwrap())
+            .collect();
+        if !missing.is_empty() {
+            let list = missing
+                .iter()
+                .map(|m| format!("'{m}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let noun = if missing.len() == 1 {
+                "variant"
+            } else {
+                "variants"
+            };
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                span,
+                format!(
+                    "missing {noun} {list} in EnumMap for {}",
+                    display_name(&enum_name)
+                ),
+            ));
+        }
+        self.enum_sites.push((n.span, enum_ty.clone(), "EnumMap"));
+        self.enum_map_slots.insert(n.span, entry_slots);
+        if diverges {
+            Ok(Ty::Never)
+        } else {
+            Ok(Ty::EnumMap(
+                Box::new(enum_ty),
+                Box::new(self.inf.resolve(&val_ty)),
+            ))
         }
     }
 }

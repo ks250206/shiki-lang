@@ -103,5 +103,6 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `assert condition` | 実行中に条件を検査する |
 | `ghost fn sum_to(n: Int) -> Int` | [仕様だけで使う関数を定義する](../../guide/proof/) |
 | `lemma fn append_nil(xs: List)` | [補題を帰納法で証明して使う](../../guide/proof/) |
+| `@no_alloc fn dot(a: Array[F64], b: Array[F64]) -> F64` | [ヒープに割り当てないことを検査する](../../guide/no-alloc/) |
 
 [設計仕様書](https://github.com/ks250206/shiki-lang/blob/main/SPECIFICATION.md) には将来の機能も含まれます。利用可能な機能は [CLI](../../reference/cli/) の `shiki doctor` で確認してください。

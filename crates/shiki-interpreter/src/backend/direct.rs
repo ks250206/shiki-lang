@@ -23,6 +23,9 @@ fn scalar(ty: &Ty) -> Option<&'static str> {
 fn repr(ty: &Ty) -> Option<String> {
     match ty {
         Ty::Array(item) => Some(format!("Rc<Vec<{}>>", scalar(item)?)),
+        // A vector is an array of its length (ADR 0107). A matrix is an
+        // array of rows, outside the direct subset.
+        Ty::Sized(item, dims) if dims.len() == 1 => Some(format!("Rc<Vec<{}>>", scalar(item)?)),
         // Tuples of direct values are Rust tuples: returning several values
         // (an array and a scalar, say) no longer leaves the direct subset.
         Ty::Named(name, items) if name == TUPLE => {
@@ -412,7 +415,10 @@ impl Direct<'_> {
                         self.expr(b)?,
                         self.expr(body)?
                     )
-                } else if matches!(self.checked.type_at(items.span), Some(Ty::Array(_))) {
+                } else if matches!(
+                    self.checked.type_at(items.span),
+                    Some(Ty::Array(_) | Ty::Sized(..))
+                ) {
                     format!(
                         "{{let _xs={};for {name} in _xs.iter().cloned() {{let _={};}}}}",
                         self.expr(items)?,
@@ -422,6 +428,17 @@ impl Direct<'_> {
                     return None;
                 }
             }
+            Unary(op, x) if op == "-" && matches!(ty, Ty::Array(_) | Ty::Sized(..)) => {
+                let negate = match element(ty)? {
+                    Ty::F64 => "-x".to_owned(),
+                    Ty::Int => format!("integer(x.checked_neg(),{at})"),
+                    _ => return None,
+                };
+                format!(
+                    "{{let v={};Rc::new(v.iter().map(|&x|{negate}).collect::<Vec<_>>())}}",
+                    self.expr(x)?
+                )
+            }
             Unary(op, x) if op == "-" && ty == &Ty::Int => {
                 format!("integer(({}).checked_neg(), {at})", self.expr(x)?)
             }
@@ -430,6 +447,14 @@ impl Direct<'_> {
             }
             // Rust spells the bitwise complement of an integer `!`.
             Unary(op, x) if op == "~" && ty == &Ty::Int => format!("(!({}))", self.expr(x)?),
+            Binary(op, a, b)
+                if let (Some(l), Some(r)) =
+                    (self.checked.type_at(a.span), self.checked.type_at(b.span))
+                    && !matches!(op.as_str(), "==" | "!=")
+                    && (element(l).is_some() || element(r).is_some()) =>
+            {
+                elementwise(l, r, op, &self.expr(a)?, &self.expr(b)?, e.span)?
+            }
             Binary(op, a, b) => binary(ty, op, &self.expr(a)?, &self.expr(b)?, e.span)?,
             Array(items) => {
                 let elements = items
@@ -449,6 +474,11 @@ impl Direct<'_> {
                     self.expr(a)?
                 };
                 format!("read(&({base}), {}, {})", self.expr(i)?, location(i.span))
+            }
+            Method(a, name, args)
+                if matches!(self.checked.type_at(a.span), Some(Ty::Sized(..))) =>
+            {
+                self.vector_method(a, &name.text, args, &at)?
             }
             Method(a, name, args) if args.is_empty() => {
                 let receiver = self.checked.type_at(a.span)?;
@@ -578,6 +608,29 @@ impl Direct<'_> {
                     _ => return None,
                 }
             }
+            _ => return None,
+        })
+    }
+
+    /// Methods of `Vector[T, N]` (ADR 0107), with the interpreter's order:
+    /// sums start from the first element and run left to right.
+    fn vector_method(&self, a: &Expr, name: &str, args: &[Expr], at: &str) -> Option<String> {
+        let receiver = self.checked.type_at(a.span)?;
+        let item = element(receiver)?;
+        let v = self.expr(a)?;
+        Some(match (name, item) {
+            ("len", _) => format!("(({v}).len() as i64)"),
+            ("to_array", _) => v,
+            ("sum", Ty::F64) => {
+                format!("{{let v={v};let mut s=v[0];for x in &v[1..]{{s=s+x;}}s}}")
+            }
+            ("dot", Ty::F64) => format!(
+                "{{let a={v};let b={};bulk::dot(&a[..],&b[..]).unwrap_or_else(|m|trap({at},\"SHK-R007\",m))}}",
+                self.expr(&args[0])?
+            ),
+            ("norm", Ty::F64) => format!(
+                "{{let a={v};bulk::dot(&a[..],&a[..]).unwrap_or_else(|m|trap({at},\"SHK-R007\",m)).sqrt()}}"
+            ),
             _ => return None,
         })
     }
@@ -840,6 +893,12 @@ impl Direct<'_> {
                 };
                 let next = if op == "=" {
                     "rhs".into()
+                } else if let Some(target) = self.checked.type_at(n.span)
+                    && index.is_none()
+                    && element(target).is_some()
+                {
+                    let rhs_ty = self.checked.type_at(rhs.span)?;
+                    elementwise(target, rhs_ty, &op[..1], "old", "rhs", n.span)?
                 } else {
                     binary(
                         self.checked.type_at(rhs.span)?,
@@ -950,6 +1009,65 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
         | (Ty::F64, "+" | "-" | "*" | "/" | "%") => Some(format!("(({a}) {op} ({b}))")),
         _ => None,
     }
+}
+
+/// The element of an array or a vector, whose operators apply element by
+/// element (ADR 0107).
+fn element(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Array(item) => Some(item),
+        Ty::Sized(item, dims) if dims.len() == 1 => Some(item),
+        _ => None,
+    }
+}
+
+/// `a op b` with an array or vector operand (ADR 0107): F64 elements use the
+/// interpreter's bulk kernels, Int elements the checked scalar operators in
+/// order. Lengths that differ trap as in the interpreter.
+fn elementwise(l: &Ty, r: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
+    let at = location(span);
+    let ordering = matches!(op, "<" | "<=" | ">" | ">=");
+    let (x, y) = (element(l), element(r));
+    let item = x.or(y)?;
+    // Both operands share the element type, or one is a scalar of it.
+    if x.is_some_and(|t| t != item) || y.is_some_and(|t| t != item) {
+        return None;
+    }
+    if x.is_none() && l != item || y.is_none() && r != item {
+        return None;
+    }
+    let head = format!("{{let a={a};let b={b};");
+    if *item == Ty::F64 {
+        let f = if ordering {
+            format!("bulk::ordering({op:?})")
+        } else {
+            format!("bulk::arithmetic({op:?})")
+        };
+        return Some(match (x, y) {
+            (Some(_), Some(_)) => {
+                format!("{head}bulk_ok(bulk::pairwise(&a[..],&b[..],{f},|x|x),{at})}}")
+            }
+            (Some(_), None) => format!("{head}Rc::new(bulk::broadcast(&a[..],b,false,{f},|x|x))}}"),
+            _ => format!("{head}Rc::new(bulk::broadcast(&b[..],a,true,{f},|x|x))}}"),
+        });
+    }
+    if *item != Ty::Int {
+        return None;
+    }
+    let f = if ordering {
+        format!("(x {op} y)")
+    } else {
+        binary(&Ty::Int, op, "x", "y", span)?
+    };
+    Some(match (x, y) {
+        (Some(_), Some(_)) => format!(
+            "{head}if a.len()!=b.len(){{trap({at},\"SHK-R007\",format_args!(\"array lengths differ: {{}} and {{}}\",a.len(),b.len()))}}Rc::new(a.iter().zip(b.iter()).map(|(&x,&y)|{f}).collect::<Vec<_>>())}}"
+        ),
+        (Some(_), None) => {
+            format!("{head}Rc::new(a.iter().map(|&x|{{let y=b;{f}}}).collect::<Vec<_>>())}}")
+        }
+        _ => format!("{head}Rc::new(b.iter().map(|&y|{{let x=a;{f}}}).collect::<Vec<_>>())}}"),
+    })
 }
 
 /// A short description of an expression the direct subset rejected.

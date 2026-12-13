@@ -143,6 +143,52 @@ export const BUILTIN_META = {
       },
     ],
   },
+  EnumSet: {
+    category: 'collections',
+    guide: 'next/collections',
+    description: 'ユニット列挙型専用のビットセット集合。和・積・差・対称差・部分集合判定と宣言順の反復を提供します。',
+    examples: [
+      {
+        title: '権限フラグの集合演算',
+        code: `enum Perm { Read, Write, Exec }
+
+fn main() effects { Console } {
+  let rw = EnumSet.from_array([Perm.Write, Perm.Read])
+  let all: EnumSet[Perm] = EnumSet.all()
+  println(rw.to_array())
+  println(all.difference(rw).to_array())
+  println(rw.is_subset(all))
+}`,
+        output: `[Read, Write]\n[Exec]\ntrue`,
+        runnable: true,
+      },
+    ],
+  },
+  EnumMap: {
+    category: 'collections',
+    guide: 'next/collections',
+    description: 'ユニット列挙型の全列挙子を必ずキーに持つ密なマップ。構築時に網羅性を検査し、添字アクセスで直接 T を返します。',
+    examples: [
+      {
+        title: '全列挙子マップの構築と添字アクセス',
+        code: `enum Color { Red, Green, Blue }
+
+fn main() effects { Console } {
+  let mut weights: EnumMap[Color, Int] = EnumMap {
+    Red: 1,
+    Green: 2,
+    Blue: 3,
+  }
+  weights[Color.Green] = 20
+  println(weights[Color.Red])
+  println(weights[Color.Green])
+  println(weights.values().collect())
+}`,
+        output: `1\n20\n[1, 20, 3]`,
+        runnable: true,
+      },
+    ],
+  },
   Deque: {
     category: 'collections',
     guide: 'next/collections',

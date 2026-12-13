@@ -132,6 +132,191 @@ fn bulk(xs: &Buffer, op: &str, args: &[Value], span: Span) -> Result<Value, Diag
     Ok(Value::Array(Buffer::packed(Kind::Float, words), 1))
 }
 
+/// `a op b` when either operand is an array (ADR 0107): `+ - * /` and
+/// `< <= > >=` element by element, with a scalar operand broadcast. Packed
+/// F64 arrays use the bulk kernels; every other element (integers with
+/// their overflow checks, quantities, tracked floats, nested rows) goes
+/// through the scalar operator. Lengths that differ are `SHK-R007`.
+pub(crate) fn elementwise(a: Value, op: &str, b: Value, span: Span) -> Result<Value, Diagnostic> {
+    use crate::bulk as k;
+    let words = |r: Result<Vec<u64>, String>| {
+        r.map_err(|message| Diagnostic::new("SHK-R007", span, message))
+    };
+    let ordering = matches!(op, "<" | "<=" | ">" | ">=");
+    let pack = |data: Vec<u64>| {
+        let kind = if ordering { Kind::Bool } else { Kind::Float };
+        Value::Array(Buffer::packed(kind, data), 1)
+    };
+    let float_words = |x: &Buffer| match x {
+        Buffer::Packed(p) if p.kind == Kind::Float => Some(p.clone()),
+        _ => None,
+    };
+    match (&a, &b) {
+        (Value::Array(x, _), Value::Array(y, _)) => {
+            if let (Some(p), Some(q)) = (float_words(x), float_words(y)) {
+                let data = if ordering {
+                    words(k::pairwise(
+                        &p.data[..],
+                        &q.data[..],
+                        k::ordering(op),
+                        u64::from,
+                    ))?
+                } else {
+                    words(k::pairwise(
+                        &p.data[..],
+                        &q.data[..],
+                        k::arithmetic(op),
+                        f64::to_bits,
+                    ))?
+                };
+                return Ok(pack(data));
+            }
+            if x.len() != y.len() {
+                return Err(Diagnostic::new(
+                    "SHK-R007",
+                    span,
+                    format!("array lengths differ: {} and {}", x.len(), y.len()),
+                ));
+            }
+            let items = (0..x.len())
+                .map(|i| x.item(i).binary(op, y.item(i), span))
+                .collect::<Result<Vec<_>, Diagnostic>>()?;
+            Value::array(items, span)
+        }
+        (Value::Array(x, _), s) | (s, Value::Array(x, _)) => {
+            let left = matches!(b, Value::Array(..));
+            if let (Some(p), Value::Lit(Literal::Float(c))) = (float_words(x), s) {
+                let data = if ordering {
+                    k::broadcast(&p.data[..], *c, left, k::ordering(op), u64::from)
+                } else {
+                    k::broadcast(&p.data[..], *c, left, k::arithmetic(op), f64::to_bits)
+                };
+                return Ok(pack(data));
+            }
+            let items = (0..x.len())
+                .map(|i| {
+                    if left {
+                        s.clone().binary(op, x.item(i), span)
+                    } else {
+                        x.item(i).binary(op, s.clone(), span)
+                    }
+                })
+                .collect::<Result<Vec<_>, Diagnostic>>()?;
+            Value::array(items, span)
+        }
+        _ => unreachable!("checked elementwise operands"),
+    }
+}
+
+/// `-xs`: every element negated (ADR 0107).
+pub(crate) fn negate_all(xs: &Buffer, span: Span) -> Result<Value, Diagnostic> {
+    if let Buffer::Packed(p) = xs
+        && p.kind == Kind::Float
+    {
+        let data = p
+            .data
+            .iter()
+            .map(|w| (-f64::from_bits(*w)).to_bits())
+            .collect();
+        return Ok(Value::Array(Buffer::packed(Kind::Float, data), 1));
+    }
+    let items = (0..xs.len())
+        .map(|i| xs.item(i).unary("-", span))
+        .collect::<Result<Vec<_>, Diagnostic>>()?;
+    Value::array(items, span)
+}
+
+/// The rows of a matrix value (an array of row arrays).
+fn rows_of(xs: &Buffer) -> Vec<Buffer> {
+    (0..xs.len())
+        .map(|i| match xs.item(i) {
+            Value::Array(row, _) => row,
+            _ => unreachable!("checked matrix row"),
+        })
+        .collect()
+}
+
+/// `v.dot(w)` (ADR 0107): the products summed from the first, left to right.
+fn dot(xs: &Buffer, ys: &Buffer, span: Span) -> Result<Value, Diagnostic> {
+    if let (Buffer::Packed(p), Buffer::Packed(q)) = (xs, ys)
+        && p.kind == Kind::Float
+        && q.kind == Kind::Float
+    {
+        let sum = crate::bulk::dot(&p.data[..], &q.data[..])
+            .map_err(|message| Diagnostic::new("SHK-R007", span, message))?;
+        return Ok(Value::Lit(Literal::Float(sum)));
+    }
+    if xs.len() != ys.len() {
+        return Err(Diagnostic::new(
+            "SHK-R007",
+            span,
+            format!("array lengths differ: {} and {}", xs.len(), ys.len()),
+        ));
+    }
+    let mut sum: Option<Value> = None;
+    for i in 0..xs.len() {
+        let term = xs.item(i).binary("*", ys.item(i), span)?;
+        sum = Some(match sum {
+            None => term,
+            Some(s) => s.binary("+", term, span)?,
+        });
+    }
+    Ok(sum.unwrap_or(Value::Lit(Literal::Float(0.0))))
+}
+
+/// Methods of vectors and matrices (ADR 0107), whose values are arrays and
+/// arrays of rows. Shapes were checked at compile time.
+fn sized(xs: &Buffer, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
+    let int = |n: usize| Value::Lit(Literal::Int(n as i64));
+    Ok(match op {
+        "rows" => int(xs.len()),
+        "cols" => int(rows_of(xs).first().map_or(0, Buffer::len)),
+        "dot" => dot(xs, array_arg(&args[0]), span)?,
+        "sum" => {
+            let mut sum = xs.item(0);
+            for i in 1..xs.len() {
+                sum = sum.binary("+", xs.item(i), span)?;
+            }
+            sum
+        }
+        "transpose" => {
+            let rows = rows_of(xs);
+            let cols = rows.first().map_or(0, Buffer::len);
+            let out = (0..cols)
+                .map(|j| Value::array(rows.iter().map(|r| r.item(j)).collect(), span))
+                .collect::<Result<Vec<_>, Diagnostic>>()?;
+            Value::array(out, span)?
+        }
+        "mul_vec" => {
+            let v = array_arg(&args[0]);
+            let out = rows_of(xs)
+                .iter()
+                .map(|r| dot(r, v, span))
+                .collect::<Result<Vec<_>, Diagnostic>>()?;
+            Value::array(out, span)?
+        }
+        _ => {
+            // matmul: column j of the argument meets each row.
+            let other = rows_of(array_arg(&args[0]));
+            let cols = other.first().map_or(0, Buffer::len);
+            let columns = (0..cols)
+                .map(|j| Buffer::from(other.iter().map(|r| r.item(j)).collect::<Vec<_>>()))
+                .collect::<Vec<_>>();
+            let out = rows_of(xs)
+                .iter()
+                .map(|r| {
+                    let row = columns
+                        .iter()
+                        .map(|c| dot(r, c, span))
+                        .collect::<Result<Vec<_>, Diagnostic>>()?;
+                    Value::array(row, span)
+                })
+                .collect::<Result<Vec<_>, Diagnostic>>()?;
+            Value::array(out, span)?
+        }
+    })
+}
+
 /// `xs.is_permutation_of(ys)` (ADR 0083): equal lengths and a one-to-one
 /// pairing of elements that are `==`. An element that is not equal to
 /// itself (a NaN, or a value containing one) pairs with nothing.
@@ -871,6 +1056,8 @@ pub(crate) trait Operations: Sized {
             (Value::Array(xs, _), "is_empty") => Value::Lit(Literal::Bool(xs.is_empty())),
             (Value::Map(m, _), "is_empty") => Value::Lit(Literal::Bool(m.is_empty())),
             (Value::Set(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
+            (Value::EnumSet(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
+            (Value::EnumMap(m, _), "is_empty") => Value::Lit(Literal::Bool(m.values.is_empty())),
             (Value::Array(xs, _), "join") => {
                 let sep = text_arg(&args);
                 let mut cap = if xs.len() > 1 {
@@ -1091,6 +1278,16 @@ pub(crate) trait Operations: Sized {
                 "add" | "sub" | "mul" | "div" | "scale" | "add_scaled" | "shift" | "shift2d"
                 | "roll2d" | "stencil2d" | "select",
             ) => bulk(xs, op, &args, span)?,
+            // Vectors and matrices (ADR 0107).
+            (Value::Array(..), "to_array") => base.clone(),
+            (Value::Array(xs, _), "norm") => {
+                let squares = dot(xs, xs, span)?;
+                self.builtin(squares, "sqrt", vec![], span)?
+            }
+            (
+                Value::Array(xs, _),
+                "rows" | "cols" | "dot" | "sum" | "transpose" | "mul_vec" | "matmul",
+            ) => sized(xs, op, &args, span)?,
             (Value::Array(xs, _), "is_permutation_of") => {
                 let Value::Array(ys, _) = &args[0] else {
                     unreachable!("checked array argument")
@@ -1275,6 +1472,62 @@ pub(crate) trait Operations: Sized {
             }
             (Value::Map(m, _), "len") => Value::Lit(Literal::Int(m.len() as i64)),
             (Value::Set(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
+            (Value::EnumSet(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
+            (Value::EnumMap(m, _), "len") => Value::Lit(Literal::Int(m.values.len() as i64)),
+            (Value::EnumSet(s), "contains") => {
+                let Value::Variant(tag, _, _) = args.pop().unwrap() else {
+                    unreachable!("checked enum key")
+                };
+                Value::Lit(Literal::Bool(s.contains_tag(&tag)))
+            }
+            (Value::EnumSet(_), "insert" | "remove") => {
+                let mut out = base;
+                let key = args.pop().unwrap();
+                out.enum_set_mutate_in_place(op, key);
+                out
+            }
+            (
+                Value::EnumSet(a),
+                "union" | "intersection" | "difference" | "symmetric_difference",
+            ) => {
+                let Value::EnumSet(b) = args.pop().unwrap() else {
+                    unreachable!("checked enum set")
+                };
+                let out = match op {
+                    "union" => a.union(&b),
+                    "intersection" => a.intersection(&b),
+                    "difference" => a.difference(&b),
+                    "symmetric_difference" => a.symmetric_difference(&b),
+                    _ => unreachable!(),
+                };
+                Value::EnumSet(Arc::new(out))
+            }
+            (Value::EnumSet(a), "is_subset" | "is_superset") => {
+                let Value::EnumSet(b) = args.pop().unwrap() else {
+                    unreachable!("checked enum set")
+                };
+                let result = if op == "is_subset" {
+                    a.is_subset(&b)
+                } else {
+                    a.is_superset(&b)
+                };
+                Value::Lit(Literal::Bool(result))
+            }
+            (Value::EnumSet(s), "to_array") => Value::array(s.to_values(), span)?,
+            (Value::EnumMap(m, _), "get") => m.get_value(&args.pop().unwrap()),
+            (Value::EnumMap(..), "set" | "with") => {
+                let mut out = base;
+                let val = args.pop().unwrap();
+                let key = args.pop().unwrap();
+                out.enum_map_set_in_place(key, val, span)?;
+                out
+            }
+            (Value::EnumMap(m, d), "entries" | "iter") => {
+                Value::Iterator(Source::EnumMapEntries(m.clone()).pipeline(), *d)
+            }
+            (Value::EnumMap(m, d), "values") => {
+                Value::Iterator(Source::EnumMapValues(m.clone()).pipeline(), *d)
+            }
             (Value::Map(m, _), "contains_key") => {
                 let key = Key::into_key(args.pop().unwrap());
                 Value::Lit(Literal::Bool(m.contains_key(&key)))
@@ -1314,8 +1567,8 @@ pub(crate) trait Operations: Sized {
             (Value::Map(m, d), "values") => {
                 Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
             }
-            (Value::Array(..) | Value::Set(_) | Value::Queue(..), "iter")
-            | (Value::Map(..), "keys") => {
+            (Value::Array(..) | Value::Set(_) | Value::EnumSet(_) | Value::Queue(..), "iter")
+            | (Value::Map(..) | Value::EnumMap(..), "keys") => {
                 let (p, d) = base.pipeline();
                 Value::Iterator(p, d)
             }

@@ -1,0 +1,9 @@
+// SHK-T014
+fn helper(n: Int) -> Array[Int] { [n, n] }
+
+@no_alloc
+fn width(n: Int) -> Int { helper(n).len() }
+
+fn main() effects { Console } {
+  println(width(3))
+}

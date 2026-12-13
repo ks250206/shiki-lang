@@ -2896,3 +2896,57 @@ fn general_lean_export_emits_quantified_and_array_theorems_with_z3() {
         assert!(text.contains("Shiki obligation summary"), "{name}");
     }
 }
+
+#[test]
+#[ignore = "requires z3 (CI)"]
+fn proves_and_disproves_enum_set_and_enum_map_properties() {
+    let source = r#"
+enum Perm { Read, Write, Exec }
+
+fn union_contains(a: EnumSet[Perm], b: EnumSet[Perm], p: Perm) -> Bool
+  ensures result == (a.contains(p) || b.contains(p))
+{
+  a.union(b).contains(p)
+}
+
+fn insert_remove_diff(s: EnumSet[Perm], p: Perm) -> Bool
+  ensures result
+{
+  let empty: EnumSet[Perm] = EnumSet.empty()
+  let all: EnumSet[Perm] = EnumSet.all()
+  empty.is_subset(s) &&
+    s.is_subset(all) &&
+    s.insert(p).contains(p) &&
+    !s.remove(p).contains(p) &&
+    s.intersection(all) == s &&
+    s.difference(all).is_empty()
+}
+
+fn map_set_read(m: EnumMap[Perm, Int], k: Perm, v: Int) -> Int
+  ensures result == v
+{
+  let m2 = m.set(k, v)
+  m2[k]
+}
+
+fn map_other_unchanged(m: EnumMap[Perm, Int], v: Int) -> Int
+  ensures result == m[Perm.Write]
+{
+  let m2 = m.set(Perm.Read, v)
+  m2.get(Perm.Write)
+}
+
+fn bad_subset(a: EnumSet[Perm], b: EnumSet[Perm]) -> Bool
+  ensures result
+{
+  a.is_subset(b)
+}
+"#;
+    let out = run(source, &["prove"], false);
+    let report = result(&out);
+    assert_eq!(report["functions"][0]["status"], "proven", "{report}");
+    assert_eq!(report["functions"][1]["status"], "proven", "{report}");
+    assert_eq!(report["functions"][2]["status"], "proven", "{report}");
+    assert_eq!(report["functions"][3]["status"], "proven", "{report}");
+    assert_eq!(report["functions"][4]["status"], "disproven", "{report}");
+}

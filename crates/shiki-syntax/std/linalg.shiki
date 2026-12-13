@@ -74,7 +74,9 @@ pub fn diagonal(diag: Array[F64]) -> Result[Matrix, String] {
 }
 
 impl Matrix {
+  @no_alloc
   pub fn row_count(self: Self) -> Int { self.rows }
+  @no_alloc
   pub fn col_count(self: Self) -> Int { self.cols }
 
   pub fn get(self: Self, r: Int, c: Int) -> Option[F64] {
@@ -85,10 +87,12 @@ impl Matrix {
     }
   }
 
+  @no_alloc
   pub fn is_square(self: Self) -> Bool { self.rows == self.cols }
 
   // Row-major copy of every entry; `from_flat(m.row_count(), m.col_count(),
-  // m.to_flat())` rebuilds the same matrix.
+  // m.to_flat())` rebuilds the same matrix. The array is shared, not copied.
+  @no_alloc
   pub fn to_flat(self: Self) -> Array[F64] { self.data }
 
   pub fn row(self: Self, r: Int) -> Option[Array[F64]] {
@@ -205,6 +209,7 @@ impl Matrix {
     Ok(s)
   }
 
+  @no_alloc
   pub fn frobenius_norm(self: Self) -> F64 {
     let mut s = 0.0
     for x in self.data { s += x * x }
@@ -808,6 +813,8 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
   Eigen.try_from(sorted_vals, Matrix.try_from(n, n, sorted_vecs)?, used)
 }
 
+// Allocation-free kernels (ADR 0106): reads and scalar arithmetic only.
+@no_alloc
 fn max_abs(xs: Array[F64]) -> F64 {
   let mut m = 0.0
   for x in xs { m = m.max(x.abs()) }
@@ -816,10 +823,12 @@ fn max_abs(xs: Array[F64]) -> F64 {
 
 // Symmetry check that scales with the entries (relative 1e-10, absolute
 // 1e-300 near zero).
+@no_alloc
 fn nearly_equal(a: F64, b: F64) -> Bool {
   (a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1e-290)
 }
 
+@no_alloc
 fn off_diagonal_max(d: Array[F64], n: Int) -> F64 {
   let mut m = 0.0
   for i in 0..<n {

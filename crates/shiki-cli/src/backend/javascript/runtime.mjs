@@ -70,12 +70,53 @@ function aggregate(value, parts, span) {
 function array(values, span) { return aggregate(values, values, span); }
 function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
 function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
+function enumSet(name, variants, bits, span) { return aggregate({ enumSet: name, variants, bits }, [], span); }
+function enumSetAll(name, variants, span) {
+  return enumSet(name, variants, variants.length ? (1n << BigInt(variants.length)) - 1n : 0n, span);
+}
+function enumSetSingle(name, variants, item, span) {
+  return enumSet(name, variants, 1n << BigInt(variants.indexOf(item.tag)), span);
+}
+function enumSetFromArray(name, variants, items, span) {
+  let bits = 0n;
+  for (const item of items) bits |= 1n << BigInt(variants.indexOf(item.tag));
+  return enumSet(name, variants, bits, span);
+}
+function enumSetItems(s, span) {
+  const out = [];
+  for (let i = 0; i < s.variants.length; i++) {
+    if ((s.bits >> BigInt(i)) & 1n) out.push(variant(s.variants[i], [], span));
+  }
+  return out;
+}
+function enumSetLen(bits) {
+  let n = 0n;
+  for (let b = bits; b !== 0n; b &= b - 1n) n++;
+  return n;
+}
+function enumMap(name, variants, values, span) {
+  return aggregate({ enumMap: name, variants, values }, values, span);
+}
+function enumMapFilled(name, variants, value, span) {
+  return enumMap(name, variants, Array(variants.length).fill(value), span);
+}
+function enumMapFromFn(ctx, name, variants, fn, span) {
+  const values = variants.map(tag => invoke(ctx, fn, span, variant(tag, [], span)));
+  return enumMap(name, variants, values, span);
+}
 function at(values, index, span) {
+  if (values.enumMap !== undefined) return values.values[values.variants.indexOf(index.tag)];
   if (index < 0n || index >= BigInt(values.length))
     fail(span, "SHK-R007", "index " + index + " out of bounds for length " + values.length);
   return values[index];
 }
 function replace(values, index, value, span) {
+  if (values.enumMap !== undefined) {
+    const idx = values.variants.indexOf(index.tag);
+    const copy = values.values.slice();
+    copy[idx] = value;
+    return enumMap(values.enumMap, values.variants, copy, span);
+  }
   at(values, index, span);
   const copy = values.slice();
   copy[index] = value;
@@ -95,6 +136,13 @@ function assignPlace(value, path, item, span) {
   const [step, rest] = [path[0], path.slice(1)];
   if (typeof step === "string") {
     return record(value.name, { ...value.fields, [step]: assignPlace(value.fields[step], rest, item, span) }, span);
+  }
+  if (value.enumMap !== undefined) {
+    const idx = value.variants.indexOf(step[0].tag);
+    const inner = assignPlace(value.values[idx], rest, item, span);
+    const copy = value.values.slice();
+    copy[idx] = inner;
+    return enumMap(value.enumMap, value.variants, copy, span);
   }
   const inner = assignPlace(at(value, step[0], step[1]), rest, item, span);
   const copy = value.slice();
@@ -123,6 +171,8 @@ function compare(a, b) {
 function equal(a, b) {
   if (typeof a !== "object") return a === b;
   if (a.unit !== undefined) return a.unit === b.unit && a.value === b.value;
+  if (a.enumSet !== undefined) return b.enumSet === a.enumSet && a.bits === b.bits;
+  if (a.enumMap !== undefined) return b.enumMap === a.enumMap && equal(a.values, b.values);
   if (a.queue === "Deque") return b.queue === "Deque" && equal(queueItems(a), queueItems(b));
   if (a.dtype) return a.dtype === b.dtype && equal(a.shape, b.shape) && equal(a.data, b.data);
   if (a instanceof Map || a instanceof Set) {
@@ -187,6 +237,8 @@ function display(value) {
   if (typeof value === "number") return numberText(value);
   if (typeof value !== "object") return String(value);
   if (Array.isArray(value)) return "[" + value.map(display).join(", ") + "]";
+  if (value.enumSet !== undefined) return "EnumSet{" + enumSetItems(value, "").map(display).join(", ") + "}";
+  if (value.enumMap !== undefined) return "EnumMap{" + value.variants.map((t, i) => t.split("::").at(-1) + ": " + display(value.values[i])).join(", ") + "}";
   if (value.queue) return value.queue + display(queueItems(value));
   if (value instanceof Map || value instanceof Set) {
     const map = value instanceof Map;
@@ -285,12 +337,14 @@ function integer(a, op, b, bits) {
   return wrap(value, bits) === value ? value : null;
 }
 function negate(value, bits, span) {
+  if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
 }
-function binary(a, op, b, bits, span, unit) {
+function binary(a, op, b, bits, span, unit, dtype) {
   if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
+  if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
   if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") {
     const end = op === "..=" ? b + 1n : b;
@@ -319,6 +373,57 @@ function binary(a, op, b, bits, span, unit) {
     case "**": return a === 1 || (a === -1 && Math.abs(b) === Infinity) ? 1 : a ** b;
     case "/": return a / b;
     case "%": return a % b;
+    default: throw new Error("invalid operation");
+  }
+}
+
+// ADR 0107: `+ - * /` and `< <= > >=` element by element, broadcasting a
+// scalar operand, with the scalar rules for each pair (integer overflow,
+// units, narrow-float rounding). Lengths that differ are SHK-R007.
+function elementwise(a, op, b, bits, span, unit, dtype) {
+  const each = (x, y) => Array.isArray(x) || Array.isArray(y)
+    ? elementwise(x, op, y, bits, span, unit, dtype)
+    : narrowed(dtype, op, binary(x, op, y, bits, span, unit));
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) fail(span, "SHK-R007", "array lengths differ: " + a.length + " and " + b.length);
+    return array(a.map((x, i) => each(x, b[i])), span);
+  }
+  return array(Array.isArray(a) ? a.map(x => each(x, b)) : b.map(y => each(a, y)), span);
+}
+function narrowed(dtype, op, x) {
+  return dtype && dtype !== "F64" && "+-*/".includes(op) ? rounded(dtype, x) : x;
+}
+// Methods of Vector[T, N] and Matrix[T, M, N] (ADR 0107): arrays and arrays
+// of rows. Sums run from the first term, left to right, as on every target.
+function sizedMethod(v, op, [a], bits, span, unit, dtype) {
+  const mul = (x, y) => narrowed(dtype, "*", binary(x, "*", y, bits, span, unit));
+  const add = (x, y) => narrowed(dtype, "+", binary(x, "+", y, bits, span, unit));
+  const dot = (x, y) => {
+    if (x.length !== y.length) fail(span, "SHK-R007", "array lengths differ: " + x.length + " and " + y.length);
+    let sum;
+    for (let i = 0; i < x.length; i++) {
+      const term = mul(x[i], y[i]);
+      sum = i === 0 ? term : add(sum, term);
+    }
+    return sum ?? 0;
+  };
+  switch (op) {
+    case "to_array": return v;
+    case "rows": return BigInt(v.length);
+    case "cols": return BigInt(v.length ? v[0].length : 0);
+    case "sum": return v.reduce((s, x) => add(s, x));
+    case "dot": return dot(v, a);
+    case "norm": {
+      const squares = dot(v, v);
+      return squares?.unit !== undefined ? { unit, value: Math.sqrt(squares.value) } : Math.sqrt(squares);
+    }
+    case "transpose":
+      return array((v[0] ?? []).map((_, j) => array(v.map(row => row[j]), span)), span);
+    case "mul_vec": return array(v.map(row => dot(row, a)), span);
+    case "matmul": {
+      const columns = (a[0] ?? []).map((_, j) => a.map(row => row[j]));
+      return array(v.map(row => array(columns.map(c => dot(row, c)), span)), span);
+    }
     default: throw new Error("invalid operation");
   }
 }
@@ -387,6 +492,8 @@ function relativePath(s) {
 // Lazy callbacks execute in the consuming task and stack frame. A stored
 // pipeline can outlive the call that constructed it and be traversed again.
 function iterable(value, ctx) {
+  if (value.enumSet !== undefined) return enumSetItems(value, "");
+  if (value.enumMap !== undefined) return value.variants.map(tag => variant(tag, [], ""));
   if (value.queue === "BinaryHeap") return priorityOrder(value);
   if (value.queue === "Deque") return queueItems(value);
   if (value.iterate) return value.iterate(ctx);
@@ -574,6 +681,49 @@ function method(ctx, v, op, args, bits, span) {
   const some = x => variant("Some", [x], span);
   const none = () => variant("None", [], span);
   if (v?.queue && op !== "iter") return queueMethod(ctx, v, op, a, span, some, none);
+  if (v?.enumSet !== undefined) {
+    switch (op) {
+      case "len": return enumSetLen(v.bits);
+      case "is_empty": return v.bits === 0n;
+      case "contains": return ((v.bits >> BigInt(v.variants.indexOf(a.tag))) & 1n) !== 0n;
+      case "insert": return enumSet(v.enumSet, v.variants, v.bits | (1n << BigInt(v.variants.indexOf(a.tag))), span);
+      case "remove": return enumSet(v.enumSet, v.variants, v.bits & ~(1n << BigInt(v.variants.indexOf(a.tag))), span);
+      case "union": return enumSet(v.enumSet, v.variants, v.bits | a.bits, span);
+      case "intersection": return enumSet(v.enumSet, v.variants, v.bits & a.bits, span);
+      case "difference": return enumSet(v.enumSet, v.variants, v.bits & ~a.bits, span);
+      case "symmetric_difference": return enumSet(v.enumSet, v.variants, v.bits ^ a.bits, span);
+      case "is_subset": return (v.bits & ~a.bits) === 0n;
+      case "is_superset": return (a.bits & ~v.bits) === 0n;
+      case "to_array": return array(enumSetItems(v, span), span);
+      case "iter": {
+        const items = enumSetItems(v, span);
+        return { [depth]: 1, limit: BigInt(items.length), *iterate() { yield* items; }, *backward() { for (let i = items.length; i > 0;) yield items[--i]; } };
+      }
+    }
+  }
+  if (v?.enumMap !== undefined) {
+    switch (op) {
+      case "len": return BigInt(v.values.length);
+      case "is_empty": return v.values.length === 0;
+      case "get": return v.values[v.variants.indexOf(a.tag)];
+      case "set": case "with": return replace(v, a, b, span);
+      case "keys": return {
+        [depth]: 1, limit: BigInt(v.variants.length),
+        *iterate() { for (const t of v.variants) yield variant(t, [], span); },
+        *backward() { for (let i = v.variants.length; i > 0;) yield variant(v.variants[--i], [], span); }
+      };
+      case "values": return {
+        [depth]: v[depth], limit: BigInt(v.values.length),
+        *iterate() { yield* v.values; },
+        *backward() { for (let i = v.values.length; i > 0;) yield v.values[--i]; }
+      };
+      case "entries": case "iter": return {
+        [depth]: v[depth] + 1, limit: BigInt(v.values.length),
+        *iterate() { for (let i = 0; i < v.variants.length; i++) yield variant("@tuple", [variant(v.variants[i], [], span), v.values[i]], span); },
+        *backward() { for (let i = v.variants.length - 1; i >= 0; i--) yield variant("@tuple", [variant(v.variants[i], [], span), v.values[i]], span); }
+      };
+    }
+  }
   if (v?.queue === "Deque") v = array(queueItems(v), span);
   if (op === "iter" && v instanceof Map) op = "entries";
   if ((v instanceof Set || v instanceof Map) && ["min", "max", "min_key", "max_key"].includes(op)) {

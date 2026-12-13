@@ -3,8 +3,9 @@
 
 benchmarks/stencil holds two workloads, each written twice: with a closure
 that reads the grid (cavity, diffusion2d) and with whole-array operations
-(cavity_bulk, diffusion2d_bulk). Both forms evaluate the same IEEE operations
-in the same order, so all four targets and NumPy print the same bits.
+(cavity_bulk, diffusion2d_bulk). cavity_elementwise writes the bulk form with
+the elementwise operators of ADR 0107. Every form evaluates the same IEEE
+operations in the same order, so all four targets and NumPy print the same bits.
 
 --baseline CLI also runs the closure forms with an older CLI and reports the
 speedups. --reference runs the NumPy versions (and a pure Python loop for
@@ -31,6 +32,7 @@ DIFFUSION = "center 3.865297755944e-4 edge 1.945631296764e-4\n"
 CASES = {
     "cavity": (CAVITY, 8, 0.5),
     "cavity_bulk": (CAVITY, 1, 0.5),
+    "cavity_elementwise": (CAVITY, 1, 0.5),
     "diffusion2d": (DIFFUSION, 1.5, 0.25),
     "diffusion2d_bulk": (DIFFUSION, 0.5, 0.25),
 }
@@ -188,7 +190,8 @@ def main():
                     for target in ["interpreterNs", "nativeNs"]
                 }
                 for name in BASELINE
-                for case in [name, name + "_bulk"]
+                for case in [name, name + "_bulk", name + "_elementwise"]
+                if case in report["cases"]
             }
     if args.reference:
         report["referenceNs"] = reference(args.iterations)

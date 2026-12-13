@@ -176,6 +176,8 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 `lemma fn` は結果の型を持たない `ghost fn` で、`ensures` に書いた性質を本体（場合分け、`assert`、他の補題の呼び出し、帰納法の仮定としての再帰呼び出し）で証明する。補題は実行時の関数の本体と補題の本体から呼べ、呼び出しは `requires` を示したうえで `ensures` を仮定する証明の 1 歩になる。どのバックエンドでも補題の呼び出しは引数を評価せずに Unit となる。`decreases` には `Int` のほか列挙型の値を書け、再帰呼び出しのたびに構成子の数（同じ型の欄を通じて数える大きさ）が減ることを `shiki prove` が示す。列挙型の尺度は実行時には比べない（[ADR 0089](specification/0089-structural-induction-and-lemmas.md)）。
 
+`@no_alloc` を付けた関数・メソッド・トレイトのメソッドは、正常に戻るどの実行経路でも新しいヒープの値（文字列・配列・Map・Set・構造体・タプル・列挙型の値・クロージャー・関数値・反復子・タスク）を作らないことを型検査器が示す。既存の値の読み出しと受け渡し、スカラーの演算、範囲と配列の `for`、割り当てない関数の呼び出しだけを許し、属性のない呼び出し先は本体から推論する（再帰は最大不動点）。型の制約やトレイトオブジェクトを通した呼び出しはトレイトのメソッドが `@no_alloc` のときだけ許し、その実装にも属性を求める。クロージャーや関数値の呼び出し、ホスト呼び出し、トレイトオブジェクトへの変換は拒否する。トラップの診断を作る割り当ては対象外で、エラーの値を作る経路は検査する。違反は最初の操作または呼び出しの位置に理由を付けて `SHK-T014` とし、`check`・`run`・`build` で同じに扱う。`no_alloc` は予約語ではない（[ADR 0106](specification/0106-no-alloc.md)）。
+
 `x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
 `**` は同じ型の `Int` 同士または `F64` 同士に使える。単項の後で、乗除の前に右結合する。`-2 ** 2` は `(-2) ** 2`、`2 ** 3 ** 2` は `2 ** (3 ** 2)`。整数の指数は非負で、負なら `SHK-R007`、結果が範囲外なら `SHK-R001`。ゼロのゼロ乗は 1。`F64` は負の指数や小数の指数も受け取る。`^` は引き続きビット XOR。
@@ -225,7 +227,7 @@ fn main() effects { Console } {
 | 文字・バイト | Char, Byte, String, Bytes |
 | 基本積型 | Tuple, struct |
 | 基本和型 | enum, Option[T], Result[T,E] |
-| 集合・配列 | Array[T], Map[K,V], Set[T], Iterator[T], Stream[T] |
+| 集合・配列 | Array[T], Map[K,V], Set[T], EnumSet[E], EnumMap[E,T], Iterator[T], Stream[T] |
 | 時間・識別 | Date, Timestamp, Duration, UUID |
 | 論理 | Prop, Proof[P]（証明領域）、型レベル Nat |
 
@@ -398,7 +400,7 @@ v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各�
 
 `shiki prove` は、要素が `Int` と `Bool` の配列を作る・書き換えるコードも検証する。対象は配列リテラル、`push`、`concat`、`slice`、`let mut` の配列、`a[j] = v` である。配列は値で、仮引数は常に入力の値を表す。`a.is_permutation_of(b)` は、同じ要素が同じ個数ずつあることを表す述語で、実行時にも評価する。検証では多重集合を公理なしの 1 段の展開で扱う（[ADR 0083](specification/0083-prove-arrays.md)）。
 
-`shiki prove` は、文字列、`Map` と `Set`、固定幅整数とビット演算、invariant 付きの構造体と `newtype` も扱う。文字列は Unicode 文字列の理論で表し、`s.len()` は UTF-8 のバイト数ではなくスカラー値の個数として実行時と一致させる。`Map` と `Set` は表と長さの組で、長さはキーの有無が変わるときだけ変わる。固定幅整数はその幅のビットベクトルで、桁あふれ、ゼロ除算、範囲外のシフトを実行時と同じ検証条件にする。`S.try_from(...)` は不変条件が成り立つときだけ `Ok` になり、`unwrap` は `Some`／`Ok` であることを検証条件にする。反例は、入力の Map・Set を実在する有限の値に制限して確かめたものだけを報告する（[ADR 0092](specification/0092-prove-rich-types.md)）。
+`shiki prove` は、文字列、`Map` と `Set`、`EnumSet` と `EnumMap`、固定幅整数とビット演算、invariant 付きの構造体と `newtype` も扱う。文字列は Unicode 文字列の理論で表し、`s.len()` は UTF-8 のバイト数ではなくスカラー値の個数として実行時と一致させる。`Map` と `Set` は表と長さの組で、長さはキーの有無が変わるときだけ変わる。`EnumSet[E]` は列挙子数 `N` のビットベクトル `(_ BitVec N)` で、`EnumMap[E, T]` は有限定義域 `D_e` 上の配列 `(Array D_e V)` で正確に表し、`m[e]` は常にトラップしない。固定幅整数はその幅のビットベクトルで、桁あふれ、ゼロ除算、範囲外のシフトを実行時と同じ検証条件にする。`S.try_from(...)` は不変条件が成り立つときだけ `Ok` になり、`unwrap` は `Some`／`Ok` であることを検証条件にする。反例は、入力の Map・Set を実在する有限の値に制限して確かめたものだけを報告する（[ADR 0092](specification/0092-prove-rich-types.md)、[ADR 0110](specification/0110-enum-set-and-map.md)）。
 
 `shiki prove --proof-terms --trust checked|solver` は、線形整数のカーネルで閉じない VC（非線形算術、量化子、配列、列挙型、再帰関数）にも独立に検査した証拠を求める。関数ごとに `kernel`、`lean-checked`（出力した Lean 4 の定理をタクティクで閉じた）、`proof-tree-checked`（Z3 の証明木を Shiki が推論ごとに再検査した）、`solver-trusted`（`--solver z3|cvc5|z3,cvc5` の全ソルバーが unsat）の最も強い段階を報告し、スキーマ 3 の証明書に記録する。カーネル以外を `kernel_checked` と表示することはない。`--emit-lean` は一般の VC も Lean 4 の定理として出力し、閉じなかった定理だけを `sorry` にして数を報告する。`formal/Shiki/Semantics.lean` は純粋な整数・真偽値・分岐の核について、VC の妥当性から事後条件の成立を導く健全性定理を `sorry` なしで示す（[ADR 0095](specification/0095-proof-terms-and-lean4-export.md)）。
 
@@ -515,6 +517,7 @@ let power: Quantity[F64, Watt] = voltage * current
 - v1.12 開発版では静的形状のテンソル、行列積と勾配を扱う。規則と GPU 対応範囲は [ADR 0025](specification/0025-tensor-grad.md) を参照。
 - v1.13 開発版は純粋な Shiki の [標準モジュール](specification/0026-standard-modules.md) で学習、数値計算、回帰を提供する。
 - `Array[F64]` の一括演算（`add`、`sub`、`mul`、`div`、`scale`、`add_scaled`）、ずらした配列（`shift`、`shift2d`、`roll2d`）、マスクによる選択（`Array[Bool].select`）、行優先の 2 次元格子の 3 × 3 ステンシル（`stencil2d`）を提供する。各要素は決まった順の IEEE 754 演算で計算し、全バックエンドで同じビット列になる。変更しない値だけを捕捉するクロージャーは、インタプリタの数値高速経路で呼び出し先に展開し、ネイティブの direct 経路でも Rust のクロージャーとしてコンパイルする。`std.pde` は行列を組み立てないラプラシアン、一次風上差分の移流、非線形問題の陽的時間発展（Euler、SSP-RK2、SSP-RK3）を持つ。格子は 1,048,576 セル、組み立てた演算子と疎行列は 262,144 行・非零要素 2,097,152 個まで（[ADR 0090](specification/0090-fast-closures-and-stencils.md)）。
+- 配列とその入れ子、`Vector[T, N]`、`Matrix[T, M, N]` に要素ごとの `+ - * /`、単項の `-`、`< <= > >=`（結果は `Bool` の配列）を使える。片方がスカラーなら全要素に広げる。`==` と `!=` は値全体を比べて `Bool` を返す。`Vector` と `Matrix` の形状の違いは型エラー `SHK-T009`、`Array` の長さの違いは実行時エラー `SHK-R007` になる。`Quantity` の配列は要素ごとに次元を検査する。行列積は `@` ではなく `m.matmul(b)` と `m.mul_vec(v)` で書き、スウィズルは扱わない。`Vector` と `Matrix` は実行時には `Array[T]` と行の配列で、全ターゲットがクロージャーを使わない一括の経路で計算する（[ADR 0107](specification/0107-elementwise-vectors-matrices.md)）。
 - 自動微分: forward/reverse、純粋な関数を対象とし、不連続点、custom derivative、stop-gradient の意味を明示。GPU カーネルは制限された subset（GC allocation・任意 IO・動的 trait dispatch 等を禁止）。初期は CPU backend、WebGPU/CUDA/Metal を段階提供。同期、device transfer、in-place aliasing、mixed precision accumulation を明示。
 - 並列 reduction の演算順、FMA、アルゴリズム、backend、seed を記録可能にする。bitwise reproducibility は明示プロファイルで対応し、異種 GPU 間に無条件で保証しない。
 

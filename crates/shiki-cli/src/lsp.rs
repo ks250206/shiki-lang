@@ -467,6 +467,8 @@ impl Server {
                 "Set",
                 "SortedMap",
                 "SortedSet",
+                "EnumSet",
+                "EnumMap",
                 "Deque",
                 "BinaryHeap",
                 "Csv",

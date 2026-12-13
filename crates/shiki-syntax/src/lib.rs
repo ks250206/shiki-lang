@@ -255,6 +255,10 @@ pub struct Prototype {
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub effects: EffectRow,
+    /// `@no_alloc` on a trait method: every implementation must be a
+    /// verified `@no_alloc` method, so calls through a bound or a trait
+    /// object stay allocation-free (ADR 0106).
+    pub no_alloc: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -427,6 +431,9 @@ pub struct Function {
     /// A host-authorized C declaration has no Shiki implementation.
     pub extern_c: bool,
     pub generator: bool,
+    /// `@no_alloc`: the checker proves that no execution path of the body
+    /// allocates heap storage, transitively through its callees (ADR 0106).
+    pub no_alloc: bool,
     pub generics: Vec<TypeParam>,
     pub bounds: Vec<(Name, Name)>,
     pub params: Vec<(Name, Type)>,

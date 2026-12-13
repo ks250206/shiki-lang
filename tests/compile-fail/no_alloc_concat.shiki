@@ -1,0 +1,7 @@
+// SHK-T014
+@no_alloc
+fn label(name: String, n: Int) -> String { name + n.to_string() }
+
+fn main() effects { Console } {
+  println(label("n = ", 3))
+}

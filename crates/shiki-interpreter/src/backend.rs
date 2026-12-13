@@ -36,6 +36,15 @@ fn lit(l: &Literal) -> String {
     };
     format!("V::Lit(Literal::{value})")
 }
+fn enum_layout_expr(layout: &crate::value::EnumLayout) -> String {
+    let variants = layout
+        .variants
+        .iter()
+        .map(|v| format!("{v:?}.into()"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("value::EnumLayout::new({:?},vec![{variants}])", layout.name)
+}
 struct Lower<'a> {
     checked: &'a Checked<'a>,
     locals: HashSet<String>,
@@ -639,9 +648,10 @@ impl Lower<'_> {
                         self.binary(&format!("{id}.clone()"), "+", "arg", rhs.span)
                     ),
                     crate::eval::SelfMut::Method(method, args) if args.len() == 2 => format!(
-                        "{{let k={};let v={};if matches!({id},V::Map(..)){{{id}.map_insert_in_place(k,v,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}",
+                        "{{let k={};let v={};match &{id}{{V::Map(..)=>{{{id}.map_insert_in_place(k,v,{:?})?;}},V::EnumMap(..)=>{{{id}.enum_map_set_in_place(k,v,{:?})?;}},_=>{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}}}",
                         self.expr(&args[0]),
                         self.expr(&args[1]),
+                        rhs.span,
                         rhs.span,
                         rhs.span
                     ),
@@ -661,11 +671,11 @@ impl Lower<'_> {
                                 rhs.span, rhs.span
                             ),
                             "insert" => format!(
-                                "{{let arg={arg};if matches!({id},V::Set(_)){{{id}.set_mutate_in_place(\"insert\",arg);}}else{{{id}=method({id}.clone(),\"insert\",vec![arg],d,{:?})?;}}}}",
+                                "{{let arg={arg};match &{id}{{V::Set(_)=>{{{id}.set_mutate_in_place(\"insert\",arg);}},V::EnumSet(_)=>{{{id}.enum_set_mutate_in_place(\"insert\",arg);}},_=>{{{id}=method({id}.clone(),\"insert\",vec![arg],d,{:?})?;}}}}}}",
                                 rhs.span
                             ),
                             "remove" => format!(
-                                "{{let arg={arg};match &{id}{{V::Map(..)=>{{{id}.map_remove_in_place(arg,{:?})?;}},V::Set(_)=>{{{id}.set_mutate_in_place(\"remove\",arg);}},_=>{{{id}=method({id}.clone(),\"remove\",vec![arg],d,{:?})?;}}}}}}",
+                                "{{let arg={arg};match &{id}{{V::Map(..)=>{{{id}.map_remove_in_place(arg,{:?})?;}},V::Set(_)=>{{{id}.set_mutate_in_place(\"remove\",arg);}},V::EnumSet(_)=>{{{id}.enum_set_mutate_in_place(\"remove\",arg);}},_=>{{{id}=method({id}.clone(),\"remove\",vec![arg],d,{:?})?;}}}}}}",
                                 rhs.span, rhs.span
                             ),
                             _ => unreachable!(),
@@ -680,7 +690,7 @@ impl Lower<'_> {
                     if op == "=" {
                         write!(
                             body,
-                            "let idx=({}).integer();{id}.array_bounds(idx,{:?})?;",
+                            "let idx={};{id}.check_index(&idx,{:?})?;",
                             self.expr(i),
                             i.span
                         )
@@ -688,7 +698,7 @@ impl Lower<'_> {
                     } else {
                         write!(
                             body,
-                            "let idx=({}).integer();let old={id}.at(idx,{:?})?;",
+                            "let idx={};let old={id}.index(&idx,{:?})?;",
                             self.expr(i),
                             i.span
                         )
@@ -705,7 +715,7 @@ impl Lower<'_> {
                     write!(body, "let rhs={rhs};").unwrap();
                 }
                 if let Some(i) = index {
-                    write!(body, "{id}.replace_item(idx,rhs,{:?})?;", i.span).unwrap();
+                    write!(body, "{id}.replace_index(idx,rhs,{:?})?;", i.span).unwrap();
                 } else {
                     write!(body, "{id}=rhs;").unwrap();
                 }
@@ -725,7 +735,7 @@ impl Lower<'_> {
                         }
                         Place::Index(i) => write!(
                             body,
-                            "steps.push(value::Step::Index(({}).integer(),{:?}));{id}.check_place(&steps)?;",
+                            "steps.push(value::Step::from_index({},{:?}));{id}.check_place(&steps)?;",
                             self.expr(i),
                             i.span
                         )
@@ -823,6 +833,38 @@ impl Lower<'_> {
                     }
                     "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),
+                    "EnumSet.empty" => {
+                        let layout = enum_layout_expr(&self.checked.globals.enum_layouts[&n.span]);
+                        format!("V::EnumSet(Arc::new(value::EnumSet::empty({layout})))")
+                    }
+                    "EnumSet.all" => {
+                        let layout = enum_layout_expr(&self.checked.globals.enum_layouts[&n.span]);
+                        format!("V::EnumSet(Arc::new(value::EnumSet::all({layout})))")
+                    }
+                    "EnumSet.single" => {
+                        let layout = enum_layout_expr(&self.checked.globals.enum_layouts[&n.span]);
+                        format!(
+                            "{{let args={args};let V::Variant(tag,_,_)=&args[0] else{{unreachable!()}};V::EnumSet(Arc::new(value::EnumSet::single({layout},tag)))}}"
+                        )
+                    }
+                    "EnumSet.from_array" => {
+                        let layout = enum_layout_expr(&self.checked.globals.enum_layouts[&n.span]);
+                        format!(
+                            "{{let args={args};let V::Array(items,_)=&args[0] else{{unreachable!()}};let mut set=value::EnumSet::empty({layout});for item in items.iter(){{let V::Variant(tag,_,_)=item else{{unreachable!()}};let idx=set.layout.ordinal(tag);set.set_bit(idx);}}V::EnumSet(Arc::new(set))}}"
+                        )
+                    }
+                    "EnumMap.filled" => {
+                        let layout = enum_layout_expr(&self.checked.globals.enum_layouts[&n.span]);
+                        format!(
+                            "{{let layout={layout};let args={args};let values=vec![args[0].clone();layout.variants.len()];V::enum_map(layout,values,{s:?})?}}"
+                        )
+                    }
+                    "EnumMap.from_fn" => {
+                        let layout = enum_layout_expr(&self.checked.globals.enum_layouts[&n.span]);
+                        format!(
+                            "{{let layout={layout};let args={args};let f=&args[0];let mut values=Vec::with_capacity(layout.variants.len());for i in 0..layout.variants.len(){{let k=layout.variant_value(i);values.push(Engine(d).apply(f,vec![k],{s:?})?);}}V::enum_map(layout,values,{s:?})?}}"
+                        )
+                    }
                     "Deque.new"
                     | "BinaryHeap.new"
                     | "BinaryHeap.min"
@@ -873,7 +915,7 @@ impl Lower<'_> {
             }
             Array(items) => format!("V::array({},{s:?})?", self.args(items)),
             Index(a, i) => format!(
-                "({}).at(({}).integer(),{:?})?",
+                "({}).index(&({}),{:?})?",
                 self.expr(a),
                 self.expr(i),
                 i.span
@@ -889,12 +931,24 @@ impl Lower<'_> {
                 }
             ),
             Struct(n, fields) | Validated(n, fields) => {
-                let fs = fields
-                    .iter()
-                    .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("V::record({:?},[{fs}].into(),{s:?})?", n.text)
+                if let Some(slots) = self.checked.globals.enum_map_slots.get(&n.span) {
+                    let layout = enum_layout_expr(&self.checked.globals.enum_layouts[&n.span]);
+                    let mut code = format!(
+                        "{{let layout={layout};let mut values=vec![UNIT;layout.variants.len()];"
+                    );
+                    for ((_, v), &slot) in fields.iter().zip(slots) {
+                        write!(code, "values[{slot}]={};", self.expr(v)).unwrap();
+                    }
+                    write!(code, "V::enum_map(layout,values,{s:?})?}}").unwrap();
+                    code
+                } else {
+                    let fs = fields
+                        .iter()
+                        .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("V::record({:?},[{fs}].into(),{s:?})?", n.text)
+                }
             }
             Update(_, fields, base) => {
                 let fs = fields

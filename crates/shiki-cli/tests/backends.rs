@@ -404,6 +404,14 @@ fn native_lowering_requires_a_closed_checked_program() {
         explain(include_str!("../../../benchmarks/stencil/cavity.shiki")),
         None
     );
+    // Elementwise operators on F64 arrays use the bulk kernels (ADR 0107).
+    assert_eq!(
+        explain(include_str!(
+            "../../../benchmarks/stencil/cavity_elementwise.shiki"
+        )),
+        None
+    );
+    assert_eq!(explain(ELEMENTWISE_DIRECT), None);
     assert_eq!(
         explain(
             "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
@@ -523,6 +531,133 @@ fn array_take_and_skip_agree_on_every_target() {
         (TAKE_SKIP_DIRECT.replace("skip(99)", "skip(-1)"), false),
         (TAKE_SKIP_DIRECT.replace("take(0)", "take(Int.MIN)"), false),
         (full.replace("take(5)", "take(-5)"), false),
+    ] {
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        assert_eq!(reference.status.success(), ok, "{source}");
+        for target in ["native", "wasm", "js"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
+    }
+}
+
+/// Arrays and vectors of F64 and Int: the direct native subset.
+const ELEMENTWISE_DIRECT: &str = r#"fn show(xs: Array[F64]) effects { Console } {
+  for x in xs { print(format("{} ", x)) }
+  println("")
+}
+fn ints(xs: Array[Int]) effects { Console } {
+  for x in xs { print(format("{} ", x)) }
+  println("")
+}
+fn scaled(v: Vector[F64, 3], k: F64) -> Vector[F64, 3] { v * k }
+fn main() effects { Console } {
+  let a = [1.0, 2.0, 3.0]
+  let b = [0.5, 0.25, 4.0]
+  show(a + b)
+  show(a * 2.0 - b / 4.0)
+  show(10.0 - -a)
+  for x in a < b { print(x) }
+  for x in 2.0 >= a { print(x) }
+  println(a == b)
+  let xs = [1, 2, 3]
+  ints(xs * 3 + xs)
+  ints(10 / -xs)
+  for x in xs > 1 { print(x) }
+  let v: Vector[F64, 3] = [1.0, 2.0, 2.0]
+  let w: Vector[F64, 3] = [0.0, 1.0, 0.0]
+  show(scaled(v + w, 0.5).to_array())
+  println(format("{} {} {} {} {}", v.dot(w), v.norm(), v.sum(), v.len(), v[2]))
+  let mut acc = [0.0, 0.0, 0.0]
+  acc += a
+  acc *= 2.0
+  acc -= b
+  show(acc)
+  let mut q = v
+  q[0] = 5.0
+  q += w
+  show(q.to_array())
+  let mut n = [1, 2]
+  n *= 4
+  ints(n)
+  ints([1, 2] + [3])
+}"#;
+
+/// Matrices, quantities, narrow floats and nested arrays use the full
+/// runtime on native.
+const ELEMENTWISE_FULL: &str = r#"fn main() effects { Console } {
+  let m: Matrix[F64, 2, 3] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  let v: Vector[F64, 3] = [1.0, 2.0, 2.0]
+  println(m.matmul(m.transpose()))
+  println((m.mul_vec(v), m * 2.0 + m, -m, m < 3.0, m.rows(), m.cols()))
+  let ints: Matrix[Int, 2, 2] = [[1, 2], [3, 4]]
+  println(ints.matmul(ints) - ints)
+  let d = [Quantity[F64, Meter](1.0), Quantity[F64, Meter](3.0)]
+  let t = [Quantity[F64, Second](2.0), Quantity[F64, Second](4.0)]
+  println((d / t, d + d, 2.0 * d, d / Quantity[F64, Second](2.0)))
+  let r: Vector[Quantity[F64, Meter], 2] = [Quantity[F64, Meter](3.0), Quantity[F64, Meter](4.0)]
+  println((r.norm(), r.dot(r), r.sum()))
+  let f = [1.0f32, 3.0f32]
+  println((f / 3.0f32, f * f - f))
+  println([[1, 2], [3, 4]] * [[2, 2], [2, 2]])
+  println([1, Int.MAX] + 1)
+}"#;
+
+/// Elementwise operators and vector and matrix methods (ADR 0107) agree on
+/// the interpreter, native, WASM and JavaScript, including their traps.
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn elementwise_operators_agree_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("elementwise.shiki");
+    let file = file.to_str().unwrap();
+    for (source, ok) in [
+        (
+            ELEMENTWISE_DIRECT.replace("[1, 2] + [3]", "[1, 2] + [3, 4]"),
+            true,
+        ),
+        (ELEMENTWISE_DIRECT.to_owned(), false),
+        (
+            ELEMENTWISE_DIRECT.replace("10 / -xs", "10 / (xs - 2)"),
+            false,
+        ),
+        (
+            ELEMENTWISE_FULL.replace("[1, Int.MAX] + 1", "[1, 2] + 1"),
+            true,
+        ),
+        (ELEMENTWISE_FULL.to_owned(), false),
+        (
+            include_str!("../../../benchmarks/stencil/cavity_elementwise.shiki").to_owned(),
+            true,
+        ),
+        (
+            r#"struct Boxed { d: Array[Quantity[F64, Meter]] }
+fn main() effects { Console } {
+  let mut d = [Quantity[F64, Meter](2.0)]
+  d *= Quantity[F64, One](3.0)
+  println(d)
+  let mut t = [Quantity[F64, Kelvin](300.0)]
+  t += Quantity[F64, DeltaKelvin](10.0)
+  println(t)
+  let mut b = Boxed { d: [Quantity[F64, Meter](4.0)] }
+  b.d *= Quantity[F64, One](5.0)
+  println(b.d)
+  let mut v: Vector[F64, 2] = [1.0, 2.0]
+  v += [3.0, 4.0]
+  println(v)
+}
+"#
+            .to_owned(),
+            true,
+        ),
     ] {
         fs::write(file, &source).unwrap();
         let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
@@ -1196,5 +1331,71 @@ fn synchronous_main_result_sets_the_exit_status_on_every_target() {
             assert_eq!(out.stdout, reference.stdout, "{target}");
             assert_eq!(out.stderr, reference.stderr, "{target}");
         }
+    }
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn enum_collections_agree_on_every_target() {
+    let dir = tempdir().unwrap();
+    let big_variants: Vec<String> = (0..70).map(|i| format!("B{i:02}")).collect();
+    let core = format!(
+        r#"enum Stage {{ Init, Parse, TypeCheck, Emit, Done }}
+enum Big {{ {} }}
+fn main() effects {{ Console }} {{
+  let a = EnumSet.from_array([Stage.Done, Stage.Init, Stage.TypeCheck])
+  let b = EnumSet.single(Stage.Parse).insert(Stage.TypeCheck)
+  println(a.union(b).to_array())
+  println(a.intersection(b).to_array())
+  let big_all: EnumSet[Big] = EnumSet.all()
+  let big_sub = EnumSet.from_array([Big.B69, Big.B64, Big.B63, Big.B00])
+  println((big_all.len(), big_sub.to_array(), big_all.difference(big_sub).union(big_sub) == big_all))
+  let mut m: EnumMap[Stage, Int] = EnumMap {{ Done: 5, Init: 1, Emit: 4, Parse: 2, TypeCheck: 3 }}
+  let snap = m
+  m[Stage.Parse] = 20
+  m[Stage.Emit] += 10
+  println((snap[Stage.Parse], m[Stage.Parse], m[Stage.Emit], m.entries().collect()))
+}}"#,
+        big_variants.join(", ")
+    );
+    let path = dir.path().join("enum_collections.shiki");
+    fs::write(&path, &core).unwrap();
+    let reference = cli(&["run", path.to_str().unwrap(), "--target", "interpreter"]);
+    assert!(reference.status.success(), "{reference:?}");
+    for target in ["native", "wasm", "js"] {
+        let out = cli(&["run", path.to_str().unwrap(), "--target", target]);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, reference.stdout, "{target}");
+    }
+
+    let codecs = r#"enum Perm { Read, Write, Exec }
+struct Config { flags: EnumSet[Perm], quotas: EnumMap[Perm, Int] }
+fn main() effects { Console } {
+  let cfg = Config {
+    flags: EnumSet.from_array([Perm.Exec, Perm.Read]),
+    quotas: EnumMap { Read: 100, Write: 50, Exec: 10 },
+  }
+  let j = Json.encode(cfg).unwrap()
+  let cfg_j: Config = Json.decode(j).unwrap()
+  assert cfg_j == cfg
+  println(j)
+  let t = Toml.encode(cfg).unwrap()
+  let cfg_t: Config = Toml.decode(t).unwrap()
+  assert cfg_t == cfg
+  println(cfg_t == cfg)
+}"#;
+    let codec_path = dir.path().join("enum_codecs.shiki");
+    fs::write(&codec_path, codecs).unwrap();
+    let reference = cli(&[
+        "run",
+        codec_path.to_str().unwrap(),
+        "--target",
+        "interpreter",
+    ]);
+    assert!(reference.status.success(), "{reference:?}");
+    for target in ["native", "wasm"] {
+        let out = cli(&["run", codec_path.to_str().unwrap(), "--target", target]);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, reference.stdout, "{target}");
     }
 }

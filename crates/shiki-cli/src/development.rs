@@ -147,6 +147,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-T011" => "Check the field types accepted by this codec.",
         "SHK-T012" => "Use the checked constructor to enforce the record invariant.",
         "SHK-T013" => "An affine value can only be moved once.",
+        "SHK-T014" => {
+            "A @no_alloc function or one of its callees may allocate. Read the noted operation or call chain."
+        }
         "SHK-M001" | "SHK-M002" => {
             "Check pattern coverage, unreachable alternatives or model transitions."
         }
@@ -280,7 +283,8 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
     for (owner, f) in source_functions(p).filter(|(_, f)| !f.test) {
         let body = &src[f.name.span.start..f.body.span.start];
         let signature = format!(
-            "{}{}{}fn {}",
+            "{}{}{}{}fn {}",
+            if f.no_alloc { "@no_alloc " } else { "" },
             if f.name.public { "pub " } else { "" },
             if f.lemma {
                 "lemma "
@@ -304,6 +308,7 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
             .rev()
             .skip(1)
             .map(str::trim)
+            .skip_while(|s| s.starts_with('@'))
             .map_while(|s| s.strip_prefix("///").map(str::trim))
             .collect::<Vec<_>>();
         comments.reverse();

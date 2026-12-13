@@ -196,6 +196,13 @@ impl Vc<'_> {
         if data.table.is_some() || self.guard_of(i).is_some() {
             return true;
         }
+        if let Some(enums::EnumColl::Map {
+            value: Sort::Data(j),
+            ..
+        }) = data.enum_coll
+        {
+            return self.holds_table(j, seen);
+        }
         let fields: Vec<usize> = data
             .variants
             .iter()

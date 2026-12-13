@@ -331,7 +331,9 @@ fn basis(t: Array[F64], degree: Int) -> Result[Array[Polynomial], String] {
   Ok(modes)
 }
 
-// Evaluate the derivative of a polynomial by Horner's rule.
+// Evaluate the derivative of a polynomial by Horner's rule. It runs once
+// per mode and output sample, so it never allocates (ADR 0106).
+@no_alloc
 fn polynomial(powers: Array[F64], x: F64, order: Int) -> F64 {
   let mut value = 0.0
   for k in order..<powers.len() {

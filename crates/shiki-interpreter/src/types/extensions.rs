@@ -65,14 +65,37 @@ impl Ty {
                 Numeric::tensor(*dtype, dims.clone(), span)?;
             }
             Ty::Named(_, args) => args.iter().try_for_each(check)?,
+            Ty::Sized(t, dims) => {
+                // Small fixed-size values (ADR 0107): positive dimensions
+                // and at most 1048576 elements, as tensors.
+                let mut count = 1usize;
+                for d in dims {
+                    if let Ty::Nat(n) = d {
+                        count = count.saturating_mul(*n);
+                        if *n == 0 {
+                            count = 0;
+                            break;
+                        }
+                    }
+                }
+                if count == 0 || count > 1_048_576 {
+                    return Err(Diagnostic::new(
+                        "SHK-T009",
+                        span,
+                        "expected positive dimensions and at most 1048576 elements",
+                    ));
+                }
+                check(t)?;
+            }
             Ty::Shared(_, t)
             | Ty::Array(t)
             | Ty::Option(t)
             | Ty::Iterator(t)
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)
-            | Ty::Set(t) => check(t)?,
-            Ty::Result(a, b) | Ty::Map(a, b) => {
+            | Ty::Set(t)
+            | Ty::EnumSet(t) => check(t)?,
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::EnumMap(a, b) => {
                 check(a)?;
                 check(b)?;
             }
@@ -150,6 +173,35 @@ impl Inference {
 }
 
 impl Globals<'_> {
+    /// `Vector[T, N]` and `Matrix[T, M, N]` (ADR 0107), unless a user
+    /// declaration of the same name takes precedence.
+    pub(super) fn sized(
+        &self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+        scope: TypeScope<'_>,
+    ) -> Fallible<Ty> {
+        let dims = if name == "Vector" { 1 } else { 2 };
+        let Some((item, sizes)) = args.split_first().filter(|(_, d)| d.len() == dims) else {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                span,
+                if dims == 1 {
+                    "Vector expects an element type and a length: Vector[T, N]"
+                } else {
+                    "Matrix expects an element type, rows and columns: Matrix[T, M, N]"
+                },
+            ));
+        };
+        let item = self.ty(item, scope)?;
+        let sizes = sizes
+            .iter()
+            .map(|d| self.argument(d, true, scope))
+            .collect::<Fallible<Vec<_>>>()?;
+        Ok(Ty::Sized(Box::new(item), sizes))
+    }
+
     pub fn argument(&self, arg: &Type, constant: bool, scope: TypeScope<'_>) -> Fallible<Ty> {
         if !constant {
             return self.ty(arg, scope);
@@ -274,14 +326,16 @@ impl Globals<'_> {
                     .position(|p| p == n)
                     .is_none_or(|i| fits(&args[i], &[], &[], budget, depth + 1)),
                 Ty::Shape(_, fields) | Ty::Named(_, fields) => fields.iter().all(child),
+                Ty::Sized(t, dims) => child(t) && dims.iter().all(child),
                 Ty::Shared(_, t)
                 | Ty::Array(t)
                 | Ty::Iterator(t)
                 | Ty::Option(t)
                 | Ty::Deque(t)
                 | Ty::BinaryHeap(t)
-                | Ty::Set(t) => child(t),
-                Ty::Map(a, b) | Ty::Result(a, b) => child(a) && child(b),
+                | Ty::Set(t)
+                | Ty::EnumSet(t) => child(t),
+                Ty::Map(a, b) | Ty::EnumMap(a, b) | Ty::Result(a, b) => child(a) && child(b),
                 Ty::Function(parameters, result, _) => {
                     child(result) && parameters.iter().all(child)
                 }

@@ -69,11 +69,11 @@ fn main() effects { Console } {
 
 ## クロージャーと一括演算のステンシルを比較する
 
-`benchmarks/stencil` には 2 つの問題を 2 通りの書き方で置いています。名前に `_bulk` が付かない例は境界条件をクロージャーにまとめて格子を読み、`_bulk` の例は [配列の一括演算](../../next/arrays/) を使います。どちらも同じ演算を同じ順に行うので、出力は同じビット列です。
+`benchmarks/stencil` には 2 つの問題を複数の書き方で置いています。名前に `_bulk` が付かない例は境界条件をクロージャーにまとめて格子を読み、`_bulk` の例は [配列の一括演算](../../next/arrays/) のメソッドを、`cavity_elementwise` は要素ごとの演算子（`+ - * /`）を使います。どれも同じ演算を同じ順に行うので、出力は同じビット列です。
 
 | 名前 | 計算 | 確認する結果 |
 | --- | --- | --- |
-| `cavity`、`cavity_bulk` | 31 × 31 節点の lid-driven cavity（渦度と流れ関数、Re = 100）を 1,500 ステップ進める | `psi -5.950955997272e-2 w -9.485547127511e-1` |
+| `cavity`、`cavity_bulk`、`cavity_elementwise` | 31 × 31 節点の lid-driven cavity（渦度と流れ関数、Re = 100）を 1,500 ステップ進める | `psi -5.950955997272e-2 w -9.485547127511e-1` |
 | `diffusion2d`、`diffusion2d_bulk` | 64 × 64 格子の熱方程式を陽解法で 1,000 ステップ進める | `center 3.865297755944e-4 edge 1.945631296764e-4` |
 
 ```sh
@@ -81,7 +81,7 @@ cargo build --release --locked -p shiki-cli
 python3 scripts/bench_stencil.py --check --iterations 3
 ```
 
-`--baseline` に以前の CLI を渡すと、クロージャー版を以前の CLI でも測り、速度の比を表示します。`--reference` は同じ演算順の NumPy 版と、`diffusion2d` の Python の二重ループを測り、出力が一致することも確かめます。NumPy が入っていない場合は `uv run --with numpy python3 scripts/bench_stencil.py --reference` のように実行できます。Apple M シリーズでの結果は [ADR 0090](https://github.com/ks250206/shiki-lang/blob/main/specification/0090-fast-closures-and-stencils.md) にあります。
+`--baseline` に以前の CLI を渡すと、クロージャー版を以前の CLI でも測り、速度の比を表示します。`--reference` は同じ演算順の NumPy 版と、`diffusion2d` の Python の二重ループを測り、出力が一致することも確かめます。NumPy が入っていない場合は `uv run --with numpy python3 scripts/bench_stencil.py --reference` のように実行できます。Apple M シリーズでの結果は [ADR 0090](https://github.com/ks250206/shiki-lang/blob/main/specification/0090-fast-closures-and-stencils.md) と [ADR 0107](https://github.com/ks250206/shiki-lang/blob/main/specification/0107-elementwise-vectors-matrices.md) にあります。
 
 ## Map と Set の更新を比較する
 
