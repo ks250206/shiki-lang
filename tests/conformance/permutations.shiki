@@ -1,0 +1,26 @@
+// Array[T].is_permutation_of: the same elements with the same
+// multiplicities, where "the same" is `==` (ADR 0083).
+enum Reading { Missing, Value(Int) }
+
+fn main() effects { Console } {
+  let xs = [3, 1, 2, 1]
+  println(xs.is_permutation_of([1, 1, 2, 3]))
+  println(xs.is_permutation_of([1, 2, 2, 3]))
+  println(xs.is_permutation_of([1, 2, 3]))
+  let none: Array[Int] = []
+  println(none.is_permutation_of([]))
+  println([true, false, true].is_permutation_of([true, true, false]))
+  println([true].is_permutation_of([false]))
+  // -0.0 == 0.0, and NaN equals nothing, not even itself.
+  let nan = 0.0 / 0.0
+  println([0.0, 1.5].is_permutation_of([1.5, -0.0]))
+  println([nan].is_permutation_of([nan]))
+  println(["b", "a", "b"].is_permutation_of(["b", "b", "a"]))
+  println(["b", "a"].is_permutation_of(["a", "a"]))
+  println([[1], [2, 3]].is_permutation_of([[2, 3], [1]]))
+  println([(1, true), (2, false)].is_permutation_of([(2, false), (1, true)]))
+  println([Some(1), None].is_permutation_of([None, Some(1)]))
+  println([Reading.Value(2), Reading.Missing].is_permutation_of([Reading.Missing, Reading.Value(3)]))
+  let sorted = [1, 1, 2, 3]
+  assert xs.is_permutation_of(sorted) && sorted.is_permutation_of(xs)
+}

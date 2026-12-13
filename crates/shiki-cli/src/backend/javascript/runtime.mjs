@@ -107,6 +107,32 @@ function equal(a, b) {
   return a.tag === b.tag && a.name === b.name &&
     Object.keys(a.fields).every(k => equal(a.fields[k], b.fields[k]));
 }
+// ADR 0083: equal lengths and a one-to-one pairing of equal elements. A
+// NaN (or a value containing one) is not equal to itself and pairs with
+// nothing. Scalars are counted (+0 and -0 share a key); other values are
+// paired with an unused equal partner.
+function permutationOf(a, b) {
+  if (a.length !== b.length) return false;
+  const counts = new Map(), left = [], right = [];
+  for (const x of a) {
+    if (typeof x === "object") { left.push(x); continue; }
+    if (Number.isNaN(x)) return false;
+    const key = Object.is(x, -0) ? 0 : x;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const y of b) {
+    if (typeof y === "object") { right.push(y); continue; }
+    const key = Object.is(y, -0) ? 0 : y, n = counts.get(key);
+    if (!n) return false;
+    counts.set(key, n - 1);
+  }
+  for (const x of left) {
+    const i = right.findIndex(y => equal(x, y));
+    if (i < 0) return false;
+    right.splice(i, 1);
+  }
+  return right.length === 0;
+}
 function numberText(value) {
   if (Object.is(value, -0)) return "-0";
   if (value === Infinity) return "inf";
@@ -529,6 +555,7 @@ function method(ctx, v, op, args, bits, span) {
       const i = v.findIndex(x => equal(x, a));
       return i < 0 ? none() : some(BigInt(i));
     }
+    case "is_permutation_of": return permutationOf(v, a);
     case "starts_with": return v.startsWith(a);
     case "ends_with": return v.endsWith(a);
     case "byte_len": return BigInt(new TextEncoder().encode(v).length);

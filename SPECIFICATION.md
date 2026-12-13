@@ -375,6 +375,8 @@ async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn 
 
 v0.4 開発版は、`while` の入口・反復後の不変条件、`for` の各要素に対する条件、再帰とループの `decreases`、`newtype T = Int where ...` などの動的検査を提供する。`shiki prove` は純粋な整数・真偽値の関数を対象に、条件分岐・直接再帰・不変条件のある `while` から検証条件を生成する。[ADR 0007](specification/0007-verification.md) の対象外は未証明として扱う。
 
+`shiki prove` は、要素が `Int` と `Bool` の配列を作る・書き換えるコードも検証する。対象は配列リテラル、`push`、`concat`、`slice`、`let mut` の配列、`a[j] = v` である。配列は値で、仮引数は常に入力の値を表す。`a.is_permutation_of(b)` は、同じ要素が同じ個数ずつあることを表す述語で、実行時にも評価する。検証では多重集合を公理なしの 1 段の展開で扱う（[ADR 0083](specification/0083-prove-arrays.md)）。
+
 | 構文 | 意味 |
 | --- | --- |
 | requires P | 呼出時に P を成立させる |

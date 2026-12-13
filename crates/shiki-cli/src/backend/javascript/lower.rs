@@ -565,11 +565,13 @@ impl Lower<'_> {
             | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "rfind"
             | "splitn" | "replacen" | "is_ascii" | "eq_ignore_case" | "count_ones"
             | "count_zeros" | "leading_zeros" | "trailing_zeros" | "rotate_left"
-            | "rotate_right" | "swap_bytes" | "bit" | "with_bit" => Ok(format!(
-                "method($ctx, {v}, {}, [{args}], {bits}, {})",
-                quote(op),
-                site(span)
-            )),
+            | "rotate_right" | "swap_bytes" | "bit" | "with_bit" | "is_permutation_of" => {
+                Ok(format!(
+                    "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                    quote(op),
+                    site(span)
+                ))
+            }
             _ => Err(unsupported(name.span, format!("method '{op}'"))),
         }
     }

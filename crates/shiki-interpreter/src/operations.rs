@@ -55,6 +55,66 @@ fn relative_path(s: &str) -> bool {
     !s.contains(['\\', ':', '\0']) && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// `xs.is_permutation_of(ys)` (ADR 0083): equal lengths and a one-to-one
+/// pairing of elements that are `==`. An element that is not equal to
+/// itself (a NaN, or a value containing one) pairs with nothing.
+pub(crate) fn permutation(xs: &Buffer, ys: &Buffer) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    if let (Buffer::Packed(a), Buffer::Packed(b)) = (xs, ys)
+        && a.kind == b.kind
+    {
+        // Equal words are equal values, except that -0.0 == +0.0 and a NaN
+        // equals nothing.
+        let float = a.kind == Kind::Float;
+        let sorted = |words: &[u64]| {
+            let mut keys = Vec::with_capacity(words.len());
+            for &w in words {
+                if float {
+                    let x = f64::from_bits(w);
+                    if x.is_nan() {
+                        return None;
+                    }
+                    keys.push(if x == 0.0 { 0 } else { w });
+                } else {
+                    keys.push(w);
+                }
+            }
+            keys.sort_unstable();
+            Some(keys)
+        };
+        return matches!((sorted(&a.data), sorted(&b.data)), (Some(x), Some(y)) if x == y);
+    }
+    let text = |b: &Buffer| -> Option<Vec<String>> {
+        (0..b.len())
+            .map(|i| match b.item(i) {
+                Value::Lit(Literal::String(s)) => Some(s),
+                _ => None,
+            })
+            .collect()
+    };
+    if let (Some(mut a), Some(mut b)) = (text(xs), text(ys)) {
+        a.sort_unstable();
+        b.sort_unstable();
+        return a == b;
+    }
+    // Any other element type: pair each element with an unused equal one.
+    // `==` is an equivalence on the values equal to themselves, so the
+    // choice of partner never matters.
+    let mut unused: Vec<Value> = (0..ys.len()).map(|i| ys.item(i)).collect();
+    for i in 0..xs.len() {
+        let x = xs.item(i);
+        match unused.iter().position(|y| &x == y) {
+            Some(j) => {
+                unused.swap_remove(j);
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
 #[inline]
 fn cmp_f64(x: f64, y: f64) -> Ordering {
     if x.is_nan() || y.is_nan() {
@@ -782,6 +842,12 @@ pub(crate) trait Operations: Sized {
                 } else {
                     optional(pos.map(|i| Value::Lit(Literal::Int(i as i64))), span)?
                 }
+            }
+            (Value::Array(xs, _), "is_permutation_of") => {
+                let Value::Array(ys, _) = &args[0] else {
+                    unreachable!("checked array argument")
+                };
+                Value::Lit(Literal::Bool(permutation(xs, ys)))
             }
             (Value::Array(xs, _), "dedup") => match xs {
                 Buffer::Packed(p) => {

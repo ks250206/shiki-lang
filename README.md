@@ -121,6 +121,8 @@ Run `cargo run -- run examples/contracts.shiki` to call this function. The inter
 
 [Check a record invariant and prove array bounds](https://ks250206.github.io/shiki-lang/guide/checked-records/) with the bundled `examples/neutrality.shiki` and `examples/bounds.shiki`. Both run without Z3. Static verification requires Z3 on PATH.
 
+`shiki prove examples/prove-arrays.shiki` proves code that builds and updates arrays: a reverse function, and an insertion sort whose result is sorted and is a permutation of its input (`a.is_permutation_of(b)`). See [ADR 0083](specification/0083-prove-arrays.md).
+
 ## Call Shiki from other languages
 
 Generate [JavaScript and TypeScript](https://ks250206.github.io/shiki-lang/guide/javascript/) packages with ES modules, source maps and declarations. The [interop guide](https://ks250206.github.io/shiki-lang/guide/interop/) covers WIT, Wasm components, browser libraries and CPU tensor exchange for Python and Rust.
@@ -152,7 +154,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Runtime](crates/shiki-interpreter/src/graph.rs) | `supported` | Immutable sharing, checked arithmetic, declared effects and scoped cyclic graphs | Observe node and payload reclamation with weak pointers and stress a 65,536-node ring |
 | [Typestate](crates/shiki-interpreter/tests/affine.rs) | `supported` | Nominal types and branch-aware moves through affine generic structs, enums and built-in sum types | Reject duplicate moves through nested containers |
 | [Contracts](crates/shiki-interpreter/tests/generics.rs) | `supported` | Runtime assertions, requires, ensures, loop invariants, decreases, refinements and checked generic records | Check specialized constructors and reject invariant bypasses |
-| [Verification](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 verifies contracts, mutual recursion, bounds and algebraic data, with conservative interval reasoning for IEEE 754 quotients | Check guarded matches and recursion, counterexamples, unsupported types and timeouts |
+| [Verification](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 verifies contracts, mutual recursion, bounds, algebraic data, and code that builds, updates and permutes arrays, with conservative interval reasoning for IEEE 754 quotients | Check guarded matches and recursion, counterexamples, unsupported types and timeouts |
 | [Tooling](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI, typed arguments and completions, streaming stdin, exit codes, JSON diagnostics, fmt, REPL, LSP and VS Code | Report independent diagnostics while retaining fail-fast defaults |
 | [Generics](crates/shiki-interpreter/tests/generics.rs) | `supported` | Inferred and explicit arguments on direct calls, pure function types and immutable closures | Check arity, scope, indexing and pipeline calls |
 | [Array](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Packed Int/F64 arrays and copy-on-write updates, search, deduplication, windows, chunks and stable key or comparator sorting | Preserve snapshots and reject invalid indexing |

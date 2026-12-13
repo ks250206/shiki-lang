@@ -24,7 +24,7 @@ struct Formals {
     sorts: Vec<String>,
     names: Vec<String>,
     env: Env,
-    arrays: BTreeMap<String, ArrayTerm>,
+    arrays: Arrays,
     lengths: Vec<String>,
 }
 
@@ -66,17 +66,13 @@ impl<'a> Vc<'a> {
             sorts: vec![],
             names: vec![],
             env: Env::new(),
-            arrays: BTreeMap::new(),
+            arrays: Arrays::new(),
             lengths: vec![],
         };
         for (k, (n, _)) in g.params.iter().enumerate() {
             let name = format!("{symbol}_{k}");
-            if let Some(Ty::Array(element)) = self.checked.type_at(n.span) {
-                let sort = match element.as_ref() {
-                    Ty::Int => Sort::Int,
-                    Ty::Bool => Sort::Bool,
-                    _ => return Err("only immutable Int/Bool array parameters are supported"),
-                };
+            if let Some(sort) = self.array_sort(n.span) {
+                let sort = sort?;
                 let len = format!("{name}l");
                 let storage = format!("(Array Int {})", sort.name());
                 formals.binders.push(format!("({name} {storage})"));
@@ -86,14 +82,8 @@ impl<'a> Vc<'a> {
                 formals.names.push(name.clone());
                 formals.names.push(len.clone());
                 formals.lengths.push(format!("(>= {len} 0)"));
-                formals.arrays.insert(
-                    n.text.clone(),
-                    ArrayTerm {
-                        storage: name,
-                        len,
-                        sort,
-                    },
-                );
+                let array = self.parameter_array(sort, len, name, false);
+                formals.arrays.insert(n.text.clone(), (array, false));
             } else {
                 let sort = self.sort(n.span)?;
                 formals.binders.push(format!("({name} {})", sort.name()));
@@ -330,13 +320,13 @@ impl<'a> Vc<'a> {
         let output = self.result_sort(site)?;
         let mut actuals = vec![];
         let mut next = Env::new();
-        let mut arrays = BTreeMap::new();
+        let mut arrays = Arrays::new();
         for ((param, _), arg) in callee.params.iter().zip(args) {
             if matches!(self.checked.type_at(param.span), Some(Ty::Array(_))) {
                 let array = self.array(arg)?;
                 actuals.push(array.storage.clone());
                 actuals.push(array.len.clone());
-                arrays.insert(param.text.clone(), array);
+                arrays.insert(param.text.clone(), (array, false));
             } else {
                 let term = self.expr(arg)?;
                 actuals.push(term.clone());

@@ -2283,7 +2283,10 @@ impl Checker<'_> {
                     }
                 }
                 match (&ty, name.text.as_str()) {
-                    (Array(t), "dedup" | "unique" | "contains" | "index_of") => {
+                    (
+                        Array(t),
+                        "dedup" | "unique" | "contains" | "index_of" | "is_permutation_of",
+                    ) => {
                         self.comparisons.push((name.span, *t.clone()));
                     }
                     (Ty::Iterator(t), "to_min_heap" | "to_max_heap") => {

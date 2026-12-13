@@ -200,6 +200,7 @@ fn compare_execution_and_trap_spans() {
         "generic-contracts",
         "text",
         "bits",
+        "permutations",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -224,6 +225,7 @@ fn compare_execution_and_trap_spans() {
         "units",
         "numerics",
         "traits",
+        "prove-arrays",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }

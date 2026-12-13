@@ -90,7 +90,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
-| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
+| [静的検証](crates/shiki-cli/tests/proof.rs) | `supported` | Z3 で契約・相互再帰・境界・代数的データ・配列の構築と並べ替えを検証し、IEEE 754 の商を安全な区間で先に検査 | ガード付き分岐、再帰、反例、対象外の型、時間切れを検査 |
 | [開発ツール](crates/shiki-cli/tests/tooling.rs) | `supported` | CLI、型付き引数と補完、標準入力の逐次読み取り、終了コード、JSON 診断、整形、REPL、LSP と VS Code | 独立した診断をまとめて報告し、既定の動作も保持 |
 | [総称関数](crates/shiki-interpreter/tests/generics.rs) | `supported` | 型引数推論・直接呼び出しの明示型引数・純粋な関数型とクロージャ | 引数の個数・スコープ・添字との区別・パイプを検査 |
 | [配列](crates/shiki-interpreter/tests/semantics.rs) | `supported` | Int・F64 配列の連続格納と共有時のコピー、検索、重複除去、窓、分割、キーや比較関数の安定ソート | 更新前の値の保持と範囲外の拒否を検査 |
@@ -170,6 +170,7 @@ GPU 版は `cargo run --locked --features gpu -- run examples/curvature.shiki --
 ## 検証とホスト連携
 
 - [契約](https://ks250206.github.io/shiki-lang/guide/proof/)は実行時に検査します。Z3 を用意すると `shiki prove examples/verified.shiki` で整数ループの証明を試せます。[検証の前提](specification/0007-verification.md)も確認してください。
+- `shiki prove examples/prove-arrays.shiki` は配列を作る・書き換えるコードを証明します。反転と、結果が整列済みで入力の並べ替え（`a.is_permutation_of(b)`）になる挿入ソートが対象です（[ADR 0083](specification/0083-prove-arrays.md)）。
 - `shiki kernel examples/equality.shiki` は Z3 なしで自然数の等式を検査します。`shiki model examples/workflow.json` は有限グラフを探索します。
 - [開発支援](https://ks250206.github.io/shiki-lang/guide/assist/)では型付き穴や MCP を利用できます。[非同期処理](https://ks250206.github.io/shiki-lang/guide/async/)ではホストへのアクセスに権限を明示します。
 - `shiki new demo` でアプリ、`shiki new numbers --lib` でライブラリを作成できます。`demo` 内で `shiki add numbers --path ../numbers` を実行すると依存を追加できます。

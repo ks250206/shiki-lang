@@ -147,6 +147,7 @@
     "Array[T].get": "fn(Int) -> Option[T]",
     "Array[T].index_of": "fn(T) -> Option[Int]",
     "Array[T].is_empty": "fn() -> Bool",
+    "Array[T].is_permutation_of": "fn(Array[T]) -> Bool",
     "Array[T].iter": "fn() -> Iterator[T]",
     "Array[T].last": "fn() -> Option[T]",
     "Array[T].len": "fn() -> Int",
