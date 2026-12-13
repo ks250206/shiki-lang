@@ -129,6 +129,7 @@ struct Vc<'a> {
     terms: bool,
     // Parameters, for postconditions at an early return.
     params: Env,
+    param_arrays: Arrays,
     // Open quantifiers, innermost last; terms inside are inlined.
     frames: Vec<Frame>,
     // Environments and paths at each break of the enclosing loops.
@@ -222,6 +223,7 @@ pub fn generate(
         measure: None,
         in_spec: true,
         params: Env::new(),
+        param_arrays: Arrays::new(),
         frames: vec![],
         breaks: vec![],
         quantified: false,
@@ -304,6 +306,7 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
     let params = v.env.clone();
     let inputs = v.arrays.clone();
     v.params = params.clone();
+    v.param_arrays = inputs.clone();
     v.in_spec = false;
     let never = checked.type_at(f.body.span) == Some(&Ty::Never);
     let result = if never {
@@ -985,7 +988,7 @@ impl<'a> Vc<'a> {
             None => None,
         };
         let saved = std::mem::replace(&mut self.env, self.params.clone());
-        let arrays = self.arrays.clone();
+        let arrays = std::mem::replace(&mut self.arrays, self.param_arrays.clone());
         match v {
             Some((v, span)) => self.bind_result(v, span)?,
             None => {
