@@ -4,6 +4,7 @@ mod ai;
 mod c;
 mod cli;
 mod database;
+pub(crate) mod db;
 mod eventstore;
 mod files;
 mod gc;
@@ -99,6 +100,8 @@ pub struct Policy {
     sqlite: bool,
     event_store: Option<PathBuf>,
     database: Option<database::Database>,
+    /// Named databases, their drivers and approved statements (ADR 0102).
+    databases: std::collections::BTreeMap<String, db::Grant>,
     c_abs: bool,
     c_functions: std::collections::BTreeMap<String, c::Grant>,
     wit: Option<PathBuf>,
@@ -307,6 +310,9 @@ impl Policy {
         if let Some(db) = &mut policy.database {
             db.resolve(base).map_err(|e| e.to_string())?;
         }
+        for grant in policy.databases.values_mut() {
+            grant.resolve(base).map_err(|e| e.to_string())?;
+        }
         for identity in &mut policy.tls_listen {
             identity.resolve(base).map_err(|e| e.to_string())?;
         }
@@ -399,6 +405,7 @@ impl Policy {
                     | "Smtp"
                     | "Ai"
                     | "WebRtc"
+                    | "Db"
             )
         ) || tcp_stream_io(name, args)
         {
@@ -439,6 +446,9 @@ impl Policy {
             _ if name.starts_with("Gc.") => return gc::call(name, a),
             _ if name.starts_with("WebSocket.") && name != "WebSocket.exchange" => {
                 return self.websocket_op(ctrl, name, a);
+            }
+            _ if network::is_tcp_tls_op(name, a) => {
+                return self.tcp_tls_op(ctrl, name, a);
             }
             "Ai.stream" | "Ai.next" | "Ai.cancel" => return self.stream_op(ctrl, name, a),
             "Clock.now_millis" => {
@@ -548,6 +558,7 @@ impl Policy {
                     schema.expect("checked transaction result"),
                 );
             }
+            _ if name.starts_with("Db.") => return self.database_op(ctrl, name, a, schema),
             "Sql.query_int" | "Sql.query" | "Sql.query_params" => {
                 if !self.sqlite {
                     return Err(denied());

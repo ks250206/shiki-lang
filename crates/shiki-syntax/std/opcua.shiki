@@ -1,0 +1,1255 @@
+module std.opcua
+
+import std.binary
+import std.bytes
+import std.io
+
+// OPC UA Binary Protocol (Part 6) initial read-only client subset (ADR 0103).
+// Implements HEL/ACK/ERR, OPN/CLO SecureChannel (SecurityPolicy#None),
+// CreateSession/ActivateSession/CloseSession, ReadRequest/ReadResponse,
+// NodeId (Numeric/String), DataValue, Variant, StatusCode, strict loopback
+// default security boundary, mock server transport, algebraic effect handler,
+// and policy-enforced async TCP stream client.
+
+// ---------------------------------------------------------------- constants & security policy
+
+pub fn security_policy_none() -> String {
+  "http://opcfoundation.org/UA/SecurityPolicy#None"
+}
+
+pub fn default_max_message_bytes() -> Int { 65536 }
+fn hard_max_message_bytes() -> Int { 524288 }
+pub fn attr_value() -> Int { 13 }
+
+pub fn status_good() -> Int { 0 }
+pub fn status_bad_unexpected_error() -> Int { 2147549184 }
+pub fn status_bad_security_checks_failed() -> Int { 2148728832 }
+pub fn status_bad_node_id_unknown() -> Int { 2150891520 }
+pub fn status_bad_attribute_id_invalid() -> Int { 2150957056 }
+pub fn status_bad_not_readable() -> Int { 2151284736 }
+
+fn check_limit(limit: Int) -> Result[Int, String] {
+  if limit < 64 || limit > hard_max_message_bytes() {
+    Err("OPC UA max_message_bytes must be in 64..=524288")
+  } else {
+    Ok(limit)
+  }
+}
+
+fn is_ascii_digits(s: String) -> Bool {
+  if s.is_empty() { return false }
+  let raw = bytes.utf8(s).unwrap_or([])
+  if raw.is_empty() { return false }
+  for b in raw {
+    if b < 48 || b > 57 { return false }
+  }
+  true
+}
+
+fn parse_port(port_str: String) -> Result[Int, String] {
+  if !is_ascii_digits(port_str) || port_str.len() > 5 {
+    return Err("invalid OPC UA port: " + port_str)
+  }
+  if port_str.len() > 1 && port_str.starts_with("0") {
+    return Err("invalid OPC UA port with leading zero: " + port_str)
+  }
+  let p = match port_str.to_int() {
+    Some(n) => n,
+    None => return Err("invalid OPC UA port: " + port_str),
+  }
+  if p < 1 || p > 65535 {
+    return Err("OPC UA port must be in 1..=65535")
+  }
+  Ok(p)
+}
+
+fn is_ipv4_loopback(host: String) -> Bool {
+  let parts = host.split(".")
+  if parts.len() != 4 { return false }
+  for i in 0..<4 {
+    let p = parts[i]
+    if !is_ascii_digits(p) || p.len() > 3 { return false }
+    if p.len() > 1 && p.starts_with("0") { return false }
+    let octet = match p.to_int() {
+      Some(n) => n,
+      None => return false,
+    }
+    if octet < 0 || octet > 255 { return false }
+    if i == 0 && octet != 127 { return false }
+  }
+  true
+}
+
+fn is_loopback_host(host: String) -> Bool {
+  let lower = host.to_lower()
+  if lower == "localhost" || lower == "[::1]" || lower == "::1" {
+    return true
+  }
+  is_ipv4_loopback(lower)
+}
+
+fn validate_authority(authority: String, require_port: Bool, allow_remote_insecure: Bool) -> Result[String, String] {
+  if authority.is_empty() || authority.byte_len() > 512 {
+    return Err("OPC UA endpoint authority must be 1..=512 bytes")
+  }
+  for b in bytes.utf8(authority)? {
+    if b <= 32 || b > 126 {
+      return Err("OPC UA endpoint authority contains whitespace or control characters")
+    }
+    // Reject userinfo '@', query '?', fragment '#', and backslash '\'
+    if b == 64 || b == 63 || b == 35 || b == 92 {
+      return Err("OPC UA endpoint authority contains forbidden delimiter ('@', '?', '#', or '\\')")
+    }
+  }
+  let (host, has_port) = if authority.starts_with("[") {
+    match authority.split_once("]") {
+      Some(pair) => {
+        let inner = pair.0
+        let tail = pair.1
+        if inner.len() < 2 || inner.substring(1, inner.len()).unwrap_or("").contains("[") {
+          return Err("OPC UA endpoint has malformed IPv6 literal")
+        }
+        let port_present = if tail.is_empty() {
+          false
+        } else if tail.starts_with(":") {
+          let _ = parse_port(tail.substring(1, tail.len()).unwrap_or(""))?
+          true
+        } else {
+          return Err("OPC UA endpoint has unexpected trailing characters after IPv6 literal")
+        }
+        (inner + "]", port_present)
+      }
+      None => return Err("OPC UA endpoint has unclosed IPv6 literal"),
+    }
+  } else {
+    if authority.contains("[") || authority.contains("]") {
+      return Err("OPC UA endpoint has stray bracket in host")
+    }
+    match authority.split_once(":") {
+      Some(pair) => {
+        if pair.1.contains(":") {
+          return Err("OPC UA endpoint IPv6 address must be enclosed in brackets")
+        }
+        let _ = parse_port(pair.1)?
+        (pair.0, true)
+      }
+      None => (authority, false),
+    }
+  }
+  if host.is_empty() {
+    return Err("OPC UA endpoint missing host")
+  }
+  if require_port && !has_port {
+    return Err("OPC UA socket address requires :port")
+  }
+  if !allow_remote_insecure && !is_loopback_host(host) {
+    return Err("OPC UA SecurityPolicy#None is restricted to loopback endpoints unless allow_remote_insecure is true")
+  }
+  Ok(host)
+}
+
+// Enforces SecurityPolicy#None endpoint boundary: loopback-only by default unless
+// `allow_remote_insecure` is explicitly enabled (and Network policy still grants the IP:port).
+pub fn validate_endpoint_url(url: String, allow_remote_insecure: Bool) -> Result[String, String] {
+  if url.is_empty() || url.byte_len() > 1024 {
+    return Err("OPC UA endpoint_url must be 1..=1024 bytes")
+  }
+  for b in bytes.utf8(url)? {
+    if b <= 32 || b > 126 {
+      return Err("OPC UA endpoint_url contains whitespace or control characters")
+    }
+  }
+  if !url.starts_with("opc.tcp://") {
+    return Err("OPC UA endpoint_url must start with opc.tcp://")
+  }
+  let rest = url.substring(10, url.len()).unwrap_or("")
+  let authority = match rest.split_once("/") {
+    Some(pair) => pair.0,
+    None => rest,
+  }
+  let _ = validate_authority(authority, false, allow_remote_insecure)?
+  Ok(url)
+}
+
+// ---------------------------------------------------------------- StatusCode, NodeId, Variant, DataValue
+
+pub struct StatusCode {
+  pub code: Int,
+}
+
+impl StatusCode {
+  pub fn is_good(self: Self) -> Bool {
+    (self.code & 3221225472) == 0
+  }
+
+  pub fn is_uncertain(self: Self) -> Bool {
+    (self.code & 3221225472) == 1073741824
+  }
+
+  pub fn is_bad(self: Self) -> Bool {
+    (self.code & 2147483648) != 0
+  }
+}
+
+pub fn status_code(code: Int) -> StatusCode {
+  StatusCode { code: code }
+}
+
+pub fn status_name(code: Int) -> String {
+  if code == 0 { return "Good" }
+  if code == 2150891520 { return "BadNodeIdUnknown" }
+  if code == 2150957056 { return "BadAttributeIdInvalid" }
+  if code == 2151284736 { return "BadNotReadable" }
+  if code == 2148728832 { return "BadSecurityChecksFailed" }
+  if (code & 2147483648) != 0 { return "Bad(" + code.to_string() + ")" }
+  if (code & 3221225472) == 0 { return "Good(" + code.to_string() + ")" }
+  "Uncertain(" + code.to_string() + ")"
+}
+
+pub enum NodeId {
+  Numeric(Int, Int),
+  StringId(Int, String),
+}
+
+pub fn numeric_node(ns: Int, id: Int) -> Result[NodeId, String] {
+  if ns < 0 || ns > 65535 { return Err("NodeId namespace must be in 0..=65535") }
+  if id < 0 || id > 4294967295 { return Err("NodeId numeric identifier must be in 0..=4294967295") }
+  Ok(Numeric(ns, id))
+}
+
+pub fn string_node(ns: Int, id: String) -> Result[NodeId, String] {
+  if ns < 0 || ns > 65535 { return Err("NodeId namespace must be in 0..=65535") }
+  if id.byte_len() > 4096 { return Err("NodeId string identifier exceeds 4096 bytes") }
+  Ok(StringId(ns, id))
+}
+
+pub fn format_node_id(id: NodeId) -> String {
+  match id {
+    Numeric(ns, n) => if ns == 0 { "i=" + n.to_string() } else { "ns=" + ns.to_string() + ";i=" + n.to_string() },
+    StringId(ns, s) => if ns == 0 { "s=" + s } else { "ns=" + ns.to_string() + ";s=" + s },
+  }
+}
+
+pub fn parse_node_id(text: String) -> Result[NodeId, String] {
+  let t = text.trim()
+  let (ns, rest) = if t.starts_with("ns=") {
+    match t.substring(3, t.len()).unwrap_or("").split_once(";") {
+      Some(pair) => {
+        let n = match pair.0.to_int() {
+          Some(v) => v,
+          None => return Err("invalid NodeId namespace: " + pair.0),
+        }
+        (n, pair.1)
+      }
+      None => return Err("invalid NodeId format (missing ';'): " + text),
+    }
+  } else {
+    (0, t)
+  }
+  if rest.starts_with("i=") {
+    let raw = rest.substring(2, rest.len()).unwrap_or("")
+    let id = match raw.to_int() {
+      Some(v) => v,
+      None => return Err("invalid numeric NodeId: " + raw),
+    }
+    return numeric_node(ns, id)
+  }
+  if rest.starts_with("s=") {
+    let raw = rest.substring(2, rest.len()).unwrap_or("")
+    return string_node(ns, raw)
+  }
+  Err("unsupported NodeId syntax (expected i=<num> or s=<str>): " + text)
+}
+
+pub enum Variant {
+  Null,
+  Boolean(Bool),
+  Int32(Int),
+  UInt32(Int),
+  Int64(Int),
+  Float(F64),
+  Double(F64),
+  StringVal(String),
+  StatusVal(StatusCode),
+}
+
+pub struct DataValue {
+  pub value: Option[Variant],
+  pub status: StatusCode,
+  pub source_timestamp: Option[Int],
+  pub server_timestamp: Option[Int],
+}
+
+pub fn data_value(v: Variant) -> DataValue {
+  DataValue {
+    value: Some(v),
+    status: status_code(status_good()),
+    source_timestamp: None,
+    server_timestamp: None,
+  }
+}
+
+pub fn bad_data_value(code: Int) -> DataValue {
+  DataValue {
+    value: None,
+    status: status_code(code),
+    source_timestamp: None,
+    server_timestamp: None,
+  }
+}
+
+// ---------------------------------------------------------------- UA Binary primitive encoders / decoders
+
+fn write_ua_string(w: binary.Writer, s: Option[String]) -> Result[binary.Writer, String] {
+  match s {
+    None => w.write_i32_le(-1),
+    Some(text) => {
+      let raw = bytes.utf8(text)?
+      w.write_i32_le(raw.len())?.write_bytes(raw)
+    }
+  }
+}
+
+fn read_ua_string(r: binary.Reader, max_len: Int) -> Result[(Option[String], binary.Reader), String] {
+  let (n, r1) = r.read_i32_le()?
+  if n < -1 { return Err("invalid negative OPC UA string length") }
+  if n == -1 { return Ok((None, r1)) }
+  if n > max_len { return Err("OPC UA string exceeds limit") }
+  let (s, r2) = r1.read_utf8(n)?
+  Ok((Some(s), r2))
+}
+
+fn write_ua_bytestring(w: binary.Writer, b: Option[Array[Int]]) -> Result[binary.Writer, String] {
+  match b {
+    None => w.write_i32_le(-1),
+    Some(raw) => w.write_i32_le(raw.len())?.write_bytes(raw),
+  }
+}
+
+fn read_ua_bytestring(r: binary.Reader, max_len: Int) -> Result[(Option[Array[Int]], binary.Reader), String] {
+  let (n, r1) = r.read_i32_le()?
+  if n < -1 { return Err("invalid negative OPC UA ByteString length") }
+  if n == -1 { return Ok((None, r1)) }
+  if n > max_len { return Err("OPC UA ByteString exceeds limit") }
+  let (raw, r2) = r1.read_bytes(n)?
+  Ok((Some(raw), r2))
+}
+
+fn write_localized_text(w: binary.Writer, locale: Option[String], text: Option[String]) -> Result[binary.Writer, String] {
+  let mut mask = 0
+  if locale.is_some() { mask = mask | 1 }
+  if text.is_some() { mask = mask | 2 }
+  let mut out = w.write_u8(mask)?
+  if locale.is_some() { out = write_ua_string(out, locale)? }
+  if text.is_some() { out = write_ua_string(out, text)? }
+  Ok(out)
+}
+
+fn skip_localized_text(r: binary.Reader, max_len: Int) -> Result[binary.Reader, String] {
+  let (mask, c0) = r.read_u8()?
+  let mut cur = c0
+  if (mask & 1) != 0 {
+    let (_, next) = read_ua_string(cur, max_len)?
+    cur = next
+  }
+  if (mask & 2) != 0 {
+    let (_, next) = read_ua_string(cur, max_len)?
+    cur = next
+  }
+  Ok(cur)
+}
+
+pub fn encode_node_id(id: NodeId) -> Result[Array[Int], String] {
+  let w = write_node_id(binary.writer(), id)?
+  Ok(w.to_bytes())
+}
+
+fn write_node_id(w: binary.Writer, id: NodeId) -> Result[binary.Writer, String] {
+  match id {
+    Numeric(ns, n) => {
+      if ns < 0 || ns > 65535 || n < 0 || n > 4294967295 {
+        return Err("Numeric NodeId out of range")
+      }
+      if ns == 0 && n <= 255 {
+        w.write_u8(0)?.write_u8(n)
+      } else if ns <= 255 && n <= 65535 {
+        w.write_u8(1)?.write_u8(ns)?.write_u16_le(n)
+      } else {
+        w.write_u8(2)?.write_u16_le(ns)?.write_u32_le(n)
+      }
+    }
+    StringId(ns, s) => {
+      if ns < 0 || ns > 65535 { return Err("String NodeId namespace out of range") }
+      write_ua_string(w.write_u8(3)?.write_u16_le(ns)?, Some(s))
+    }
+  }
+}
+
+fn read_node_id(r: binary.Reader, max_len: Int) -> Result[(NodeId, binary.Reader), String] {
+  let (enc, r1) = r.read_u8()?
+  let kind = enc & 63
+  let has_uri = (enc & 128) != 0
+  let has_srv = (enc & 64) != 0
+  let (node, c0) = if kind == 0 {
+    let (id, r2) = r1.read_u8()?
+    (Numeric(0, id), r2)
+  } else if kind == 1 {
+    let (ns, r2) = r1.read_u8()?
+    let (id, r3) = r2.read_u16_le()?
+    (Numeric(ns, id), r3)
+  } else if kind == 2 {
+    let (ns, r2) = r1.read_u16_le()?
+    let (id, r3) = r2.read_u32_le()?
+    (Numeric(ns, id), r3)
+  } else if kind == 3 {
+    let (ns, r2) = r1.read_u16_le()?
+    let (s_opt, r3) = read_ua_string(r2, max_len)?
+    (StringId(ns, s_opt.unwrap_or("")), r3)
+  } else {
+    return Err("unsupported OPC UA NodeId encoding: " + kind.to_string())
+  }
+  let mut cur = c0
+  if has_uri {
+    let (_, next) = read_ua_string(cur, max_len)?
+    cur = next
+  }
+  if has_srv {
+    let (_, next) = cur.read_u32_le()?
+    cur = next
+  }
+  Ok((node, cur))
+}
+
+pub fn decode_node_id(data: Array[Int]) -> Result[(NodeId, Int), String] {
+  let r = binary.reader(data)?
+  let (node, next) = read_node_id(r, default_max_message_bytes())?
+  Ok((node, next.position()))
+}
+
+fn write_variant(w: binary.Writer, v: Variant) -> Result[binary.Writer, String] {
+  match v {
+    Null => w.write_u8(0),
+    Boolean(b) => w.write_u8(1)?.write_u8(if b { 1 } else { 0 }),
+    Int32(n) => w.write_u8(6)?.write_i32_le(n),
+    UInt32(n) => w.write_u8(7)?.write_u32_le(n),
+    Int64(n) => w.write_u8(8)?.write_i64_le(n),
+    Float(x) => w.write_u8(10)?.write_f32_le(x),
+    Double(x) => w.write_u8(11)?.write_f64_le(x),
+    StringVal(s) => write_ua_string(w.write_u8(12)?, Some(s)),
+    StatusVal(sc) => w.write_u8(19)?.write_u32_le(sc.code),
+  }
+}
+
+fn read_variant(r: binary.Reader, max_len: Int) -> Result[(Variant, binary.Reader), String] {
+  let (mask, r1) = r.read_u8()?
+  if (mask & 192) != 0 {
+    return Err("OPC UA array and ArrayDimensions Variants are not supported in the initial read-only subset")
+  }
+  let tid = mask & 63
+  if tid == 0 { return Ok((Null, r1)) }
+  if tid == 1 {
+    let (b, r2) = r1.read_u8()?
+    return Ok((Boolean(b != 0), r2))
+  }
+  if tid == 2 {
+    let (b, r2) = r1.read_u8()?
+    let s = if b >= 128 { b - 256 } else { b }
+    return Ok((Int32(s), r2))
+  }
+  if tid == 3 {
+    let (b, r2) = r1.read_u8()?
+    return Ok((UInt32(b), r2))
+  }
+  if tid == 4 {
+    let (u, r2) = r1.read_u16_le()?
+    let s = if u >= 32768 { u - 65536 } else { u }
+    return Ok((Int32(s), r2))
+  }
+  if tid == 5 {
+    let (u, r2) = r1.read_u16_le()?
+    return Ok((UInt32(u), r2))
+  }
+  if tid == 6 {
+    let (n, r2) = r1.read_i32_le()?
+    return Ok((Int32(n), r2))
+  }
+  if tid == 7 {
+    let (n, r2) = r1.read_u32_le()?
+    return Ok((UInt32(n), r2))
+  }
+  if tid == 8 {
+    let (n, r2) = r1.read_i64_le()?
+    return Ok((Int64(n), r2))
+  }
+  if tid == 10 {
+    let (x, r2) = r1.read_f32_le()?
+    return Ok((Float(x), r2))
+  }
+  if tid == 11 {
+    let (x, r2) = r1.read_f64_le()?
+    return Ok((Double(x), r2))
+  }
+  if tid == 12 {
+    let (s, r2) = read_ua_string(r1, max_len)?
+    return Ok((StringVal(s.unwrap_or("")), r2))
+  }
+  if tid == 19 {
+    let (c, r2) = r1.read_u32_le()?
+    return Ok((StatusVal(status_code(c)), r2))
+  }
+  Err("unsupported OPC UA Variant TypeId: " + tid.to_string())
+}
+
+pub fn encode_data_value(dv: DataValue) -> Result[Array[Int], String] {
+  Ok(write_data_value(binary.writer(), dv)?.to_bytes())
+}
+
+fn write_data_value(w: binary.Writer, dv: DataValue) -> Result[binary.Writer, String] {
+  let mut mask = 0
+  if dv.value.is_some() { mask = mask | 1 }
+  if dv.status.code != 0 { mask = mask | 2 }
+  if dv.source_timestamp.is_some() { mask = mask | 4 }
+  if dv.server_timestamp.is_some() { mask = mask | 8 }
+  let mut out = w.write_u8(mask)?
+  match dv.value {
+    Some(v) => { out = write_variant(out, v)? }
+    None => {}
+  }
+  if dv.status.code != 0 {
+    out = out.write_u32_le(dv.status.code)?
+  }
+  match dv.source_timestamp {
+    Some(ts) => { out = out.write_i64_le(ts)? }
+    None => {}
+  }
+  match dv.server_timestamp {
+    Some(ts) => { out = out.write_i64_le(ts)? }
+    None => {}
+  }
+  Ok(out)
+}
+
+fn read_data_value(r: binary.Reader, max_len: Int) -> Result[(DataValue, binary.Reader), String] {
+  let (mask, c0) = r.read_u8()?
+  let mut cur = c0
+  let value = if (mask & 1) != 0 {
+    let (v, next) = read_variant(cur, max_len)?
+    cur = next
+    Some(v)
+  } else {
+    None
+  }
+  let status = if (mask & 2) != 0 {
+    let (c, next) = cur.read_u32_le()?
+    cur = next
+    status_code(c)
+  } else {
+    status_code(status_good())
+  }
+  let source_timestamp = if (mask & 4) != 0 {
+    let (ts, next) = cur.read_i64_le()?
+    cur = next
+    Some(ts)
+  } else {
+    None
+  }
+  if (mask & 16) != 0 {
+    let (_, next) = cur.read_u16_le()?
+    cur = next
+  }
+  let server_timestamp = if (mask & 8) != 0 {
+    let (ts, next) = cur.read_i64_le()?
+    cur = next
+    Some(ts)
+  } else {
+    None
+  }
+  if (mask & 32) != 0 {
+    let (_, next) = cur.read_u16_le()?
+    cur = next
+  }
+  Ok((DataValue {
+    value: value,
+    status: status,
+    source_timestamp: source_timestamp,
+    server_timestamp: server_timestamp,
+  }, cur))
+}
+
+pub fn decode_data_value(data: Array[Int]) -> Result[(DataValue, Int), String] {
+  let r = binary.reader(data)?
+  let (dv, next) = read_data_value(r, default_max_message_bytes())?
+  Ok((dv, next.position()))
+}
+
+// ---------------------------------------------------------------- OPC UA chunk framing (HEL/ACK/ERR/OPN/CLO/MSG)
+
+pub struct Acknowledge {
+  pub protocol_version: Int,
+  pub receive_buffer_size: Int,
+  pub send_buffer_size: Int,
+  pub max_message_size: Int,
+  pub max_chunk_count: Int,
+}
+
+pub struct SecureChannel {
+  pub channel_id: Int,
+  pub token_id: Int,
+  pub revised_lifetime_ms: Int,
+}
+
+pub struct Session {
+  pub channel: SecureChannel,
+  pub session_id: NodeId,
+  pub auth_token: NodeId,
+  pub next_sequence: Int,
+  pub next_request_id: Int,
+  pub last_server_sequence: Int,
+}
+
+fn wrap_chunk(msg_type: String, chunk_type: Int, body: Array[Int], limit: Int) -> Result[Array[Int], String] {
+  let tag = bytes.utf8(msg_type)?
+  if tag.len() != 3 { return Err("OPC UA message type must be 3 ASCII bytes") }
+  let total = 8 + body.len()
+  if total > limit { return Err("OPC UA chunk exceeds max_message_bytes") }
+  let hdr = binary.writer().write_bytes(tag)?.write_u8(chunk_type)?.write_u32_le(total)?.to_bytes()
+  Ok(hdr.concat(body))
+}
+
+fn parse_chunk_header(frame: Array[Int], limit: Int) -> Result[(String, Int, binary.Reader), String] {
+  if frame.len() < 8 { return Err("truncated OPC UA chunk header") }
+  let r = binary.reader(frame)?
+  let (msg_type, r1) = r.read_utf8(3)?
+  let (chunk_type, r2) = r1.read_u8()?
+  let (size, r3) = r2.read_u32_le()?
+  if size < 8 || size > limit { return Err("invalid OPC UA chunk size") }
+  if frame.len() != size { return Err("OPC UA chunk size does not match frame length") }
+  if msg_type == "ERR" {
+    let (err_code, r4) = r3.read_u32_le()?
+    let (reason, _) = read_ua_string(r4, limit)?
+    return Err("OPC UA server error " + status_name(err_code) + ": " + reason.unwrap_or(""))
+  }
+  Ok((msg_type, chunk_type, r3))
+}
+
+// Writes a standard OPC UA RequestHeader (Part 4 §7.28).
+fn write_request_header(w: binary.Writer, auth_token: NodeId, request_handle: Int, timeout_ms: Int) -> Result[binary.Writer, String] {
+  let w1 = write_node_id(w, auth_token)?
+  // Timestamp(0), RequestHandle, ReturnDiagnostics(0), AuditEntryId(null), TimeoutHint, AdditionalHeader(null ExtObj)
+  let w2 = w1.write_i64_le(0)?.write_u32_le(request_handle)?.write_u32_le(0)?
+  let w3 = write_ua_string(w2, None)?.write_u32_le(timeout_ms)?
+  w3.write_u8(0)?.write_u8(0)?.write_u8(0)
+}
+
+// Reads a standard OPC UA ResponseHeader and validates RequestHandle, StringTable, and AdditionalHeader.
+fn read_response_header(r: binary.Reader, expected_handle: Int, max_len: Int) -> Result[(StatusCode, binary.Reader), String] {
+  let (_, r1) = r.read_i64_le()? // Timestamp
+  let (req_handle, r2) = r1.read_u32_le()? // RequestHandle
+  if req_handle != expected_handle {
+    return Err("OPC UA ResponseHeader RequestHandle mismatch")
+  }
+  let (service_result, r3) = r2.read_u32_le()? // ServiceResult
+  // ServiceDiagnostics (DiagnosticInfo: 1-byte mask; support mask==0 cleanly)
+  let (diag_mask, c0) = r3.read_u8()?
+  let mut cur = c0
+  if diag_mask != 0 {
+    return Err("non-empty OPC UA DiagnosticInfo not supported in initial subset")
+  }
+  // StringTable (Array of String; -1 = null, 0 = empty)
+  let (str_count, r4) = cur.read_i32_le()?
+  cur = r4
+  if str_count < -1 || str_count > 1024 {
+    return Err("invalid OPC UA ResponseHeader string table length")
+  }
+  if str_count > 0 {
+    for _ in 0..<str_count {
+      let (_, next) = read_ua_string(cur, max_len)?
+      cur = next
+    }
+  }
+  // AdditionalHeader (ExtensionObject)
+  let (_, r5) = read_node_id(cur, max_len)?
+  let (ext_enc, r6) = r5.read_u8()?
+  cur = r6
+  if ext_enc == 1 {
+    let (_, next) = read_ua_bytestring(cur, max_len)?
+    cur = next
+  } else if ext_enc != 0 {
+    return Err("unsupported OPC UA AdditionalHeader ExtensionObject encoding: " + ext_enc.to_string())
+  }
+  Ok((status_code(service_result), cur))
+}
+
+// --- HEL / ACK ---
+
+pub fn encode_hello(endpoint_url: String, max_buffer_size: Int) -> Result[Array[Int], String] {
+  let limit = check_limit(max_buffer_size)?
+  let w = binary.writer().write_u32_le(0)?.write_u32_le(limit)?.write_u32_le(limit)?.write_u32_le(limit)?.write_u32_le(1)?
+  let w2 = write_ua_string(w, Some(endpoint_url))?
+  wrap_chunk("HEL", 70, w2.to_bytes(), limit)
+}
+
+pub fn decode_ack(frame: Array[Int], max_message_bytes: Int) -> Result[Acknowledge, String] {
+  let limit = check_limit(max_message_bytes)?
+  let (msg_type, chunk_type, r) = parse_chunk_header(frame, limit)?
+  if msg_type != "ACK" || chunk_type != 70 {
+    return Err("expected OPC UA ACK/F chunk, got: " + msg_type)
+  }
+  let (pv, r1) = r.read_u32_le()?
+  let (rx, r2) = r1.read_u32_le()?
+  let (tx, r3) = r2.read_u32_le()?
+  let (mms, r4) = r3.read_u32_le()?
+  let (mcc, _) = r4.read_u32_le()?
+  Ok(Acknowledge {
+    protocol_version: pv,
+    receive_buffer_size: rx,
+    send_buffer_size: tx,
+    max_message_size: mms,
+    max_chunk_count: mcc,
+  })
+}
+
+// --- OPN / CLO ---
+
+pub fn encode_open_secure_channel(sequence_number: Int, request_id: Int, requested_lifetime_ms: Int) -> Result[Array[Int], String] {
+  if requested_lifetime_ms < 1000 || requested_lifetime_ms > 3600000 {
+    return Err("OPC UA requested_lifetime_ms must be in 1000..=3600000")
+  }
+  let mut w = binary.writer().write_u32_le(0)? // SecureChannelId = 0 on initial Issue
+  // AsymmetricSecurityHeader: SecurityPolicy#None, null cert, null thumbprint
+  w = write_ua_string(w, Some(security_policy_none()))?
+  w = write_ua_bytestring(w, None)?
+  w = write_ua_bytestring(w, None)?
+  // SequenceHeader
+  w = w.write_u32_le(sequence_number)?.write_u32_le(request_id)?
+  // OpenSecureChannelRequest TypeId (ns=0;i=446)
+  w = write_node_id(w, Numeric(0, 446))?
+  w = write_request_header(w, Numeric(0, 0), request_id, 5000)?
+  w = w.write_u32_le(0)? // ClientProtocolVersion
+  w = w.write_u32_le(0)? // RequestType = Issue (0)
+  w = w.write_u32_le(1)? // SecurityMode = None (1)
+  w = write_ua_bytestring(w, None)? // ClientNonce
+  w = w.write_u32_le(requested_lifetime_ms)?
+  wrap_chunk("OPN", 70, w.to_bytes(), default_max_message_bytes())
+}
+
+pub fn decode_open_secure_channel_response(frame: Array[Int], expected_request_id: Int, max_message_bytes: Int) -> Result[(SecureChannel, Int), String] {
+  let limit = check_limit(max_message_bytes)?
+  let (msg_type, chunk_type, r) = parse_chunk_header(frame, limit)?
+  if msg_type != "OPN" || chunk_type != 70 {
+    return Err("expected OPC UA OPN/F chunk, got: " + msg_type)
+  }
+  let (hdr_channel_id, r1) = r.read_u32_le()? // Header SecureChannelId
+  if hdr_channel_id == 0 {
+    return Err("OPC UA OpenSecureChannelResponse header SecureChannelId must be non-zero")
+  }
+  let (policy_opt, r2) = read_ua_string(r1, limit)?
+  let policy = policy_opt.unwrap_or("")
+  if policy != security_policy_none() {
+    return Err("unsupported OPC UA server SecurityPolicyUri: " + policy)
+  }
+  let (_, r3) = read_ua_bytestring(r2, limit)? // SenderCertificate
+  let (_, r4) = read_ua_bytestring(r3, limit)? // ReceiverCertificateThumbprint
+  let (srv_seq, r5) = r4.read_u32_le()? // SequenceNumber
+  let (req_id, r6) = r5.read_u32_le()? // RequestId
+  if req_id != expected_request_id {
+    return Err("OPC UA OpenSecureChannelResponse RequestId mismatch")
+  }
+  let (type_id, r7) = read_node_id(r6, limit)?
+  if type_id != Numeric(0, 449) {
+    return Err("expected OpenSecureChannelResponse (i=449), got: " + format_node_id(type_id))
+  }
+  let (sc, r8) = read_response_header(r7, expected_request_id, limit)?
+  if sc.is_bad() {
+    return Err("OpenSecureChannel failed: " + status_name(sc.code))
+  }
+  let (_, r9) = r8.read_u32_le()? // ServerProtocolVersion
+  let (channel_id, r10) = r9.read_u32_le()?
+  if channel_id == 0 || channel_id != hdr_channel_id {
+    return Err("OPC UA OpenSecureChannelResponse body SecureChannelId mismatch")
+  }
+  let (token_id, r11) = r10.read_u32_le()?
+  if token_id == 0 {
+    return Err("OPC UA OpenSecureChannelResponse TokenId must be non-zero")
+  }
+  let (_, r12) = r11.read_i64_le()? // CreatedAt
+  let (revised_lifetime, _) = r12.read_u32_le()?
+  Ok((SecureChannel {
+    channel_id: channel_id,
+    token_id: token_id,
+    revised_lifetime_ms: revised_lifetime,
+  }, srv_seq))
+}
+
+pub fn encode_close_secure_channel(channel: SecureChannel, sequence_number: Int, request_id: Int) -> Result[Array[Int], String] {
+  let mut w = binary.writer().write_u32_le(channel.channel_id)?.write_u32_le(channel.token_id)?.write_u32_le(sequence_number)?.write_u32_le(request_id)?
+  w = write_node_id(w, Numeric(0, 452))?
+  w = write_request_header(w, Numeric(0, 0), request_id, 5000)?
+  wrap_chunk("CLO", 70, w.to_bytes(), default_max_message_bytes())
+}
+
+// --- MSG wrapper helpers ---
+
+fn wrap_msg(channel: SecureChannel, sequence_number: Int, request_id: Int, body: Array[Int], limit: Int) -> Result[Array[Int], String] {
+  let hdr = binary.writer().write_u32_le(channel.channel_id)?.write_u32_le(channel.token_id)?.write_u32_le(sequence_number)?.write_u32_le(request_id)?.to_bytes()
+  wrap_chunk("MSG", 70, hdr.concat(body), limit)
+}
+
+fn unwrap_msg(frame: Array[Int], channel: SecureChannel, expected_request_id: Int, last_server_sequence: Int, limit: Int) -> Result[(NodeId, StatusCode, Int, binary.Reader), String] {
+  let (msg_type, chunk_type, r) = parse_chunk_header(frame, limit)?
+  if msg_type != "MSG" || chunk_type != 70 {
+    return Err("expected OPC UA MSG/F chunk, got: " + msg_type)
+  }
+  let (cid, r1) = r.read_u32_le()?
+  if cid != channel.channel_id {
+    return Err("OPC UA SecureChannelId mismatch")
+  }
+  let (tid, r2) = r1.read_u32_le()? // TokenId
+  if tid != channel.token_id {
+    return Err("OPC UA TokenId mismatch")
+  }
+  let (seq, r3) = r2.read_u32_le()? // SequenceNumber
+  if seq <= last_server_sequence {
+    return Err("OPC UA server SequenceNumber did not monotonically advance")
+  }
+  let (rid, r4) = r3.read_u32_le()? // RequestId
+  if rid != expected_request_id {
+    return Err("OPC UA RequestId mismatch")
+  }
+  let (type_id, r5) = read_node_id(r4, limit)?
+  let (status, r6) = read_response_header(r5, expected_request_id, limit)?
+  Ok((type_id, status, seq, r6))
+}
+
+// --- CreateSession / ActivateSession / CloseSession ---
+
+pub fn encode_create_session(channel: SecureChannel, endpoint_url: String, sequence_number: Int, request_id: Int) -> Result[Array[Int], String] {
+  let mut w = write_node_id(binary.writer(), Numeric(0, 461))?
+  w = write_request_header(w, Numeric(0, 0), request_id, 5000)?
+  // ClientDescription (ApplicationDescription)
+  w = write_ua_string(w, Some("urn:shiki:opcua:client"))? // ApplicationUri
+  w = write_ua_string(w, Some("urn:shiki:opcua"))?        // ProductUri
+  w = write_localized_text(w, None, Some("Shiki OPC UA Client"))?
+  w = w.write_u32_le(1)? // ApplicationType = Client (1)
+  w = write_ua_string(w, None)? // GatewayServerUri
+  w = write_ua_string(w, None)? // DiscoveryProfileUri
+  w = w.write_i32_le(-1)? // DiscoveryUrls (null array)
+  // ServerUri, EndpointUrl, SessionName, ClientNonce, ClientCertificate
+  w = write_ua_string(w, None)?
+  w = write_ua_string(w, Some(endpoint_url))?
+  w = write_ua_string(w, Some("shiki-session"))?
+  w = write_ua_bytestring(w, None)?
+  w = write_ua_bytestring(w, None)?
+  // RequestedSessionTimeout (Double ms), MaxResponseMessageSize (u32)
+  w = w.write_f64_le(60000.0)?.write_u32_le(default_max_message_bytes())?
+  wrap_msg(channel, sequence_number, request_id, w.to_bytes(), default_max_message_bytes())
+}
+
+pub fn decode_create_session_response(frame: Array[Int], channel: SecureChannel, expected_request_id: Int, last_server_sequence: Int, max_message_bytes: Int) -> Result[(NodeId, NodeId, Int), String] {
+  let limit = check_limit(max_message_bytes)?
+  let (type_id, status, srv_seq, r) = unwrap_msg(frame, channel, expected_request_id, last_server_sequence, limit)?
+  if type_id != Numeric(0, 464) {
+    return Err("expected CreateSessionResponse (i=464), got: " + format_node_id(type_id))
+  }
+  if status.is_bad() {
+    return Err("CreateSession failed: " + status_name(status.code))
+  }
+  let (session_id, r1) = read_node_id(r, limit)?
+  let (auth_token, _) = read_node_id(r1, limit)?
+  Ok((session_id, auth_token, srv_seq))
+}
+
+pub fn encode_activate_session(channel: SecureChannel, auth_token: NodeId, sequence_number: Int, request_id: Int) -> Result[Array[Int], String] {
+  let mut w = write_node_id(binary.writer(), Numeric(0, 467))?
+  w = write_request_header(w, auth_token, request_id, 5000)?
+  // ClientSignature (Algorithm=null, Signature=null)
+  w = write_ua_string(w, None)?
+  w = write_ua_bytestring(w, None)?
+  // ClientSoftwareCertificates (empty), LocaleIds (empty)
+  w = w.write_i32_le(0)?.write_i32_le(0)?
+  // UserIdentityToken = ExtensionObject(AnonymousIdentityToken i=321, ByteString body = UA String("anonymous"))
+  let anon_body = write_ua_string(binary.writer(), Some("anonymous"))?.to_bytes()
+  w = write_node_id(w, Numeric(0, 321))?.write_u8(1)?
+  w = write_ua_bytestring(w, Some(anon_body))?
+  // UserTokenSignature (null, null)
+  w = write_ua_string(w, None)?
+  w = write_ua_bytestring(w, None)?
+  wrap_msg(channel, sequence_number, request_id, w.to_bytes(), default_max_message_bytes())
+}
+
+pub fn decode_activate_session_response(frame: Array[Int], channel: SecureChannel, expected_request_id: Int, last_server_sequence: Int, max_message_bytes: Int) -> Result[Int, String] {
+  let limit = check_limit(max_message_bytes)?
+  let (type_id, status, srv_seq, _) = unwrap_msg(frame, channel, expected_request_id, last_server_sequence, limit)?
+  if type_id != Numeric(0, 470) {
+    return Err("expected ActivateSessionResponse (i=470), got: " + format_node_id(type_id))
+  }
+  if status.is_bad() {
+    return Err("ActivateSession failed: " + status_name(status.code))
+  }
+  Ok(srv_seq)
+}
+
+pub fn encode_close_session(session: Session) -> Result[Array[Int], String] {
+  let mut w = write_node_id(binary.writer(), Numeric(0, 473))?
+  w = write_request_header(w, session.auth_token, session.next_request_id, 5000)?
+  w = w.write_u8(1)? // DeleteSubscriptions = true
+  wrap_msg(session.channel, session.next_sequence, session.next_request_id, w.to_bytes(), default_max_message_bytes())
+}
+
+pub fn decode_close_session_response(frame: Array[Int], channel: SecureChannel, expected_request_id: Int, last_server_sequence: Int, max_message_bytes: Int) -> Result[Int, String] {
+  let limit = check_limit(max_message_bytes)?
+  let (type_id, status, srv_seq, _) = unwrap_msg(frame, channel, expected_request_id, last_server_sequence, limit)?
+  if type_id != Numeric(0, 476) {
+    return Err("expected CloseSessionResponse (i=476), got: " + format_node_id(type_id))
+  }
+  if status.is_bad() {
+    return Err("CloseSession failed: " + status_name(status.code))
+  }
+  Ok(srv_seq)
+}
+
+// --- ReadRequest / ReadResponse ---
+
+pub fn encode_read_request(session: Session, nodes: Array[NodeId]) -> Result[Array[Int], String] {
+  if nodes.is_empty() || nodes.len() > 1024 {
+    return Err("OPC UA ReadRequest requires 1..=1024 NodeIds")
+  }
+  let mut w = write_node_id(binary.writer(), Numeric(0, 631))?
+  w = write_request_header(w, session.auth_token, session.next_request_id, 5000)?
+  w = w.write_f64_le(0.0)? // MaxAge = 0
+  w = w.write_u32_le(2)?   // TimestampsToReturn = Both (2)
+  w = w.write_i32_le(nodes.len())?
+  for node in nodes {
+    w = write_node_id(w, node)?
+    w = w.write_u32_le(attr_value())? // AttributeId = Value (13)
+    w = write_ua_string(w, None)?     // IndexRange = null
+    w = w.write_u16_le(0)?            // DataEncoding QualifiedName ns=0
+    w = write_ua_string(w, None)?     // DataEncoding name=null
+  }
+  wrap_msg(session.channel, session.next_sequence, session.next_request_id, w.to_bytes(), default_max_message_bytes())
+}
+
+pub fn decode_read_response(frame: Array[Int], channel: SecureChannel, expected_request_id: Int, last_server_sequence: Int, expected_count: Int, max_message_bytes: Int) -> Result[(Array[DataValue], Int), String] {
+  let limit = check_limit(max_message_bytes)?
+  let (type_id, status, srv_seq, r) = unwrap_msg(frame, channel, expected_request_id, last_server_sequence, limit)?
+  if type_id != Numeric(0, 634) {
+    return Err("expected ReadResponse (i=634), got: " + format_node_id(type_id))
+  }
+  if status.is_bad() {
+    return Err("OPC UA Read failed: " + status_name(status.code))
+  }
+  let (count, c0) = r.read_i32_le()?
+  let mut cur = c0
+  if count < 0 || count > 1024 {
+    return Err("invalid OPC UA ReadResponse count")
+  }
+  if count != expected_count {
+    return Err("OPC UA ReadResponse result count mismatch")
+  }
+  let mut results: Array[DataValue] = []
+  for _ in 0..<count {
+    let (dv, next) = read_data_value(cur, limit)?
+    results = results.push(dv)
+    cur = next
+  }
+  Ok((results, srv_seq))
+}
+
+// ---------------------------------------------------------------- pluggable transport, effect & MockServer
+
+pub trait OpcUaTransport {
+  fn exchange(self: Self, frame: Array[Int]) -> Result[Array[Int], String]
+}
+
+pub effect OpcUaExchange(frame: Array[Int]) -> Result[Array[Int], String]
+
+pub struct MockServer {
+  pub endpoint_url: String,
+  pub nodes: Map[String, DataValue],
+}
+
+pub fn mock_server(endpoint_url: String, nodes: Map[String, DataValue]) -> MockServer {
+  MockServer { endpoint_url: endpoint_url, nodes: nodes }
+}
+
+fn write_response_header_ok(w: binary.Writer, request_handle: Int) -> Result[binary.Writer, String] {
+  // Timestamp(0), RequestHandle, ServiceResult(Good=0), ServiceDiagnostics(0), StringTable(0), AdditionalHeader(null)
+  w.write_i64_le(0)?.write_u32_le(request_handle)?.write_u32_le(0)?.write_u8(0)?.write_i32_le(0)?.write_u8(0)?.write_u8(0)?.write_u8(0)
+}
+
+fn skip_request_header(r: binary.Reader, limit: Int) -> Result[(Int, binary.Reader), String] {
+  let (_, r1) = read_node_id(r, limit)?
+  let (_, r2) = r1.read_i64_le()? // Timestamp
+  let (req_handle, r3) = r2.read_u32_le()?
+  let (_, r4) = r3.read_u32_le()? // ReturnDiagnostics
+  let (_, r5) = read_ua_string(r4, limit)? // AuditEntryId
+  let (_, r6) = r5.read_u32_le()? // TimeoutHint
+  let (_, r7) = read_node_id(r6, limit)? // AdditionalHeader TypeId
+  let (enc, c0) = r7.read_u8()?
+  let mut cur = c0
+  if enc == 1 {
+    let (_, next) = read_ua_bytestring(cur, limit)?
+    cur = next
+  } else if enc != 0 {
+    return Err("unsupported OPC UA RequestHeader AdditionalHeader encoding: " + enc.to_string())
+  }
+  Ok((req_handle, cur))
+}
+
+impl OpcUaTransport for MockServer {
+  fn exchange(self: Self, frame: Array[Int]) -> Result[Array[Int], String] {
+    let limit = default_max_message_bytes()
+    let (msg_type, chunk_type, r) = parse_chunk_header(frame, limit)?
+    if chunk_type != 70 { return Err("mock OPC UA server expects Final ('F') chunks") }
+    if msg_type == "HEL" {
+      let (pv, r1) = r.read_u32_le()?
+      let (rx, r2) = r1.read_u32_le()?
+      let (tx, r3) = r2.read_u32_le()?
+      let (mms, r4) = r3.read_u32_le()?
+      let (mcc, _) = r4.read_u32_le()?
+      let body = binary.writer().write_u32_le(pv)?.write_u32_le(rx)?.write_u32_le(tx)?.write_u32_le(mms)?.write_u32_le(mcc)?.to_bytes()
+      return wrap_chunk("ACK", 70, body, limit)
+    }
+    if msg_type == "OPN" {
+      let (_, r1) = r.read_u32_le()?
+      let (policy_opt, r2) = read_ua_string(r1, limit)?
+      if policy_opt.unwrap_or("") != security_policy_none() {
+        return Err("mock OPC UA server only accepts SecurityPolicy#None")
+      }
+      let (_, r3) = read_ua_bytestring(r2, limit)?
+      let (_, r4) = read_ua_bytestring(r3, limit)?
+      let (seq, r5) = r4.read_u32_le()?
+      let (rid, r6) = r5.read_u32_le()?
+      let (_, r7) = read_node_id(r6, limit)?
+      let (req_handle, _) = skip_request_header(r7, limit)?
+      let mut w = binary.writer().write_u32_le(100)?
+      w = write_ua_string(w, Some(security_policy_none()))?
+      w = write_ua_bytestring(w, None)?
+      w = write_ua_bytestring(w, None)?
+      w = w.write_u32_le(seq)?.write_u32_le(rid)?
+      w = write_node_id(w, Numeric(0, 449))?
+      w = write_response_header_ok(w, req_handle)?
+      w = w.write_u32_le(0)?.write_u32_le(100)?.write_u32_le(1)?.write_i64_le(0)?.write_u32_le(60000)?
+      w = write_ua_bytestring(w, None)?
+      return wrap_chunk("OPN", 70, w.to_bytes(), limit)
+    }
+    if msg_type == "CLO" {
+      return Ok([])
+    }
+    if msg_type == "MSG" {
+      let (cid, r1) = r.read_u32_le()?
+      let (tid, r2) = r1.read_u32_le()?
+      let (seq, r3) = r2.read_u32_le()?
+      let (rid, r4) = r3.read_u32_le()?
+      let (type_id, r5) = read_node_id(r4, limit)?
+      let (req_handle, r6) = skip_request_header(r5, limit)?
+      let ch = SecureChannel { channel_id: cid, token_id: tid, revised_lifetime_ms: 60000 }
+      if type_id == Numeric(0, 461) {
+        let mut w = write_node_id(binary.writer(), Numeric(0, 464))?
+        w = write_response_header_ok(w, req_handle)?
+        w = write_node_id(w, Numeric(1, 500))?
+        w = write_node_id(w, Numeric(1, 501))?
+        return wrap_msg(ch, seq, rid, w.to_bytes(), limit)
+      }
+      if type_id == Numeric(0, 467) {
+        let mut w = write_node_id(binary.writer(), Numeric(0, 470))?
+        w = write_response_header_ok(w, req_handle)?
+        w = write_ua_bytestring(w, None)?.write_i32_le(0)?.write_i32_le(0)?
+        return wrap_msg(ch, seq, rid, w.to_bytes(), limit)
+      }
+      if type_id == Numeric(0, 473) {
+        let mut w = write_node_id(binary.writer(), Numeric(0, 476))?
+        w = write_response_header_ok(w, req_handle)?
+        return wrap_msg(ch, seq, rid, w.to_bytes(), limit)
+      }
+      if type_id == Numeric(0, 631) {
+        let (_, r7) = r6.read_f64_le()? // MaxAge
+        let (_, r8) = r7.read_u32_le()? // TimestampsToReturn
+        let (count, c0) = r8.read_i32_le()?
+        let mut cur = c0
+        if count < 0 || count > 1024 { return Err("invalid ReadRequest count") }
+        let mut w = write_node_id(binary.writer(), Numeric(0, 634))?
+        w = write_response_header_ok(w, req_handle)?
+        w = w.write_i32_le(count)?
+        for _ in 0..<count {
+          let (nid, next1) = read_node_id(cur, limit)?
+          let (attr_id, next2) = next1.read_u32_le()?
+          let (_, next3) = read_ua_string(next2, limit)?
+          let (_, next4) = next3.read_u16_le()?
+          let (_, next5) = read_ua_string(next4, limit)?
+          cur = next5
+          let key = format_node_id(nid)
+          let dv = if attr_id != attr_value() {
+            bad_data_value(status_bad_attribute_id_invalid())
+          } else {
+            match self.nodes.get(key) {
+              Some(found) => found,
+              None => bad_data_value(status_bad_node_id_unknown()),
+            }
+          }
+          w = write_data_value(w, dv)?
+        }
+        w = w.write_i32_le(0)? // DiagnosticInfos
+        return wrap_msg(ch, seq, rid, w.to_bytes(), limit)
+      }
+      return Err("mock OPC UA server does not implement service: " + format_node_id(type_id))
+    }
+    Err("unexpected OPC UA message type: " + msg_type)
+  }
+}
+
+// ---------------------------------------------------------------- sync client over OpcUaTransport
+
+pub fn connect_transport[T: OpcUaTransport](t: T, endpoint_url: String, allow_remote_insecure: Bool) -> Result[Session, String] {
+  let url = validate_endpoint_url(endpoint_url, allow_remote_insecure)?
+  let limit = default_max_message_bytes()
+  let ack_raw = t.exchange(encode_hello(url, limit)?)?
+  let _ = decode_ack(ack_raw, limit)?
+  let opn_raw = t.exchange(encode_open_secure_channel(1, 1, 60000)?)?
+  let (channel, seq1) = decode_open_secure_channel_response(opn_raw, 1, limit)?
+  let cs_raw = t.exchange(encode_create_session(channel, url, 2, 2)?)?
+  let (session_id, auth_token, seq2) = decode_create_session_response(cs_raw, channel, 2, seq1, limit)?
+  let act_raw = t.exchange(encode_activate_session(channel, auth_token, 3, 3)?)?
+  let seq3 = decode_activate_session_response(act_raw, channel, 3, seq2, limit)?
+  Ok(Session {
+    channel: channel,
+    session_id: session_id,
+    auth_token: auth_token,
+    next_sequence: 4,
+    next_request_id: 4,
+    last_server_sequence: seq3,
+  })
+}
+
+pub fn read_nodes_transport[T: OpcUaTransport](t: T, session: Session, nodes: Array[NodeId]) -> Result[(Array[DataValue], Session), String] {
+  let req = encode_read_request(session, nodes)?
+  let resp = t.exchange(req)?
+  let (values, srv_seq) = decode_read_response(resp, session.channel, session.next_request_id, session.last_server_sequence, nodes.len(), default_max_message_bytes())?
+  let next = Session {
+    next_sequence: session.next_sequence + 1,
+    next_request_id: session.next_request_id + 1,
+    last_server_sequence: srv_seq,
+    ..session
+  }
+  Ok((values, next))
+}
+
+pub fn read_node_transport[T: OpcUaTransport](t: T, session: Session, node: NodeId) -> Result[(DataValue, Session), String] {
+  let (vals, next) = read_nodes_transport(t, session, [node])?
+  if vals.is_empty() { return Err("empty OPC UA ReadResponse") }
+  Ok((vals[0], next))
+}
+
+pub fn close_transport[T: OpcUaTransport](t: T, session: Session) -> Result[Unit, String] {
+  let limit = default_max_message_bytes()
+  let close_resp = t.exchange(encode_close_session(session)?)?
+  let _ = decode_close_session_response(close_resp, session.channel, session.next_request_id, session.last_server_sequence, limit)?
+  let _ = t.exchange(encode_close_secure_channel(session.channel, session.next_sequence + 1, session.next_request_id + 1)?)?
+  Ok(())
+}
+
+// ---------------------------------------------------------------- effectful client (OpcUaExchange)
+
+pub fn fx_read_nodes(session: Session, nodes: Array[NodeId]) -> Result[(Array[DataValue], Session), String] effects { OpcUaExchange } {
+  let req = encode_read_request(session, nodes)?
+  let resp = OpcUaExchange(req)?
+  let (values, srv_seq) = decode_read_response(resp, session.channel, session.next_request_id, session.last_server_sequence, nodes.len(), default_max_message_bytes())?
+  let next = Session {
+    next_sequence: session.next_sequence + 1,
+    next_request_id: session.next_request_id + 1,
+    last_server_sequence: srv_seq,
+    ..session
+  }
+  Ok((values, next))
+}
+
+// ---------------------------------------------------------------- async stream client (TCP / ByteBuffer)
+
+// Connects an OPC UA TCP socket enforcing the same loopback boundary as
+// `validate_endpoint_url`: remote addresses require `allow_remote_insecure = true`
+// AND an explicit `Policy.network` grant.
+pub async fn tcp_connect(address: String, allow_remote_insecure: Bool) -> Result[TcpStream, String] effects { Async, Network } {
+  let _ = validate_authority(address, true, allow_remote_insecure)?
+  await Tcp.connect(address)
+}
+
+async fn read_exact[R: Reader](r: R, n: Int) -> Result[Array[Int], String] effects { Async } {
+  if n == 0 { return Ok([]) }
+  let mut out: Array[Int] = []
+  while out.len() < n {
+    match (await Io.read(r, n - out.len()))? {
+      Some(chunk) => {
+        if chunk.is_empty() { return Err("unexpected EOF on OPC UA stream") }
+        out = out.concat(chunk)
+      }
+      None => return Err("unexpected EOF on OPC UA stream"),
+    }
+  }
+  Ok(out)
+}
+
+pub async fn write_chunk[W: Writer](w: W, chunk: Array[Int]) -> Result[Unit, String] effects { Async } {
+  (await Io.write(w, chunk))?
+  await Io.flush(w)
+}
+
+pub async fn read_chunk[R: Reader](r: R, max_message_bytes: Int) -> Result[Array[Int], String] effects { Async } {
+  let limit = check_limit(max_message_bytes)?
+  let hdr = (await read_exact(r, 8))?
+  let size = bytes.u32_from_le(bytes.slice(hdr, 4, 8)?)?
+  if size < 8 || size > limit {
+    return Err("OPC UA chunk size out of bounds")
+  }
+  let body = (await read_exact(r, size - 8))?
+  Ok(hdr.concat(body))
+}
+
+pub async fn connect_session[R: Reader, W: Writer](r: R, w: W, endpoint_url: String, allow_remote_insecure: Bool) -> Result[Session, String] effects { Async } {
+  let url = validate_endpoint_url(endpoint_url, allow_remote_insecure)?
+  let limit = default_max_message_bytes()
+  (await write_chunk(w, encode_hello(url, limit)?))?
+  let _ = decode_ack((await read_chunk(r, limit))?, limit)?
+  (await write_chunk(w, encode_open_secure_channel(1, 1, 60000)?))?
+  let (channel, seq1) = decode_open_secure_channel_response((await read_chunk(r, limit))?, 1, limit)?
+  (await write_chunk(w, encode_create_session(channel, url, 2, 2)?))?
+  let (session_id, auth_token, seq2) = decode_create_session_response((await read_chunk(r, limit))?, channel, 2, seq1, limit)?
+  (await write_chunk(w, encode_activate_session(channel, auth_token, 3, 3)?))?
+  let seq3 = decode_activate_session_response((await read_chunk(r, limit))?, channel, 3, seq2, limit)?
+  Ok(Session {
+    channel: channel,
+    session_id: session_id,
+    auth_token: auth_token,
+    next_sequence: 4,
+    next_request_id: 4,
+    last_server_sequence: seq3,
+  })
+}
+
+pub async fn read_nodes[R: Reader, W: Writer](r: R, w: W, session: Session, nodes: Array[NodeId]) -> Result[(Array[DataValue], Session), String] effects { Async } {
+  let limit = default_max_message_bytes()
+  (await write_chunk(w, encode_read_request(session, nodes)?))?
+  let resp = (await read_chunk(r, limit))?
+  let (values, srv_seq) = decode_read_response(resp, session.channel, session.next_request_id, session.last_server_sequence, nodes.len(), limit)?
+  let next = Session {
+    next_sequence: session.next_sequence + 1,
+    next_request_id: session.next_request_id + 1,
+    last_server_sequence: srv_seq,
+    ..session
+  }
+  Ok((values, next))
+}
+
+pub async fn read_node[R: Reader, W: Writer](r: R, w: W, session: Session, node: NodeId) -> Result[(DataValue, Session), String] effects { Async } {
+  let (vals, next) = (await read_nodes(r, w, session, [node]))?
+  if vals.is_empty() { return Err("empty OPC UA ReadResponse") }
+  Ok((vals[0], next))
+}
+
+pub async fn close_session[R: Reader, W: Writer](r: R, w: W, session: Session) -> Result[Unit, String] effects { Async } {
+  let limit = default_max_message_bytes()
+  (await write_chunk(w, encode_close_session(session)?))?
+  let close_resp = (await read_chunk(r, limit))?
+  let _ = decode_close_session_response(close_resp, session.channel, session.next_request_id, session.last_server_sequence, limit)?
+  (await write_chunk(w, encode_close_secure_channel(session.channel, session.next_sequence + 1, session.next_request_id + 1)?))?
+  Ok(())
+}

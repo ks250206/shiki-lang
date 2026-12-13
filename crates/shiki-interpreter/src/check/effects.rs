@@ -12,8 +12,16 @@ pub(crate) fn substitutions(name: &str) -> Option<&'static [&'static str]> {
         "Fs.handle_read_bytes" => &["Fs.read_bytes"],
         "Http.handle" => &["Http.get"],
         "Http.handle_request" => &["Http.request"],
+        // One callback answers every `Db.*` operation (ADR 0102).
+        "Db.handle" => &["Db"],
         _ => return None,
     })
+}
+
+/// Whether a handler installed for `operations` answers the host call `op`.
+pub(crate) fn handles(operations: &[&str], op: &str) -> bool {
+    operations.contains(&op)
+        || operations.contains(&"Db") && op.starts_with("Db.") && op != "Db.handle"
 }
 
 fn substitute_type(name: &str) -> Ty {
@@ -28,6 +36,18 @@ fn substitute_type(name: &str) -> Ty {
         "Fs.read_text" => (vec![Str], Str),
         "Fs.read_bytes" => (vec![Str], bytes()),
         "Http.get" => (vec![Str, Str], Str),
+        // (operation, database, statement, parameters in PostgreSQL text
+        // format) -> (affected rows, column names, rows of text cells).
+        "Db" => {
+            let cells = || Ty::Array(Box::new(Ty::Option(Box::new(Str))));
+            (
+                vec![Str, Str, Str, cells()],
+                Ty::Named(
+                    TUPLE.into(),
+                    vec![Int, Ty::Array(Box::new(Str)), Ty::Array(Box::new(cells()))],
+                ),
+            )
+        }
         "Http.request" => (
             vec![Str, Str, Str, headers(), bytes()],
             Ty::Named(TUPLE.into(), vec![Int, headers(), bytes()]),

@@ -555,6 +555,8 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
+ドライバーに依存しないデータベース操作 `Db.query`・`Db.execute`・`Db.begin`・`Db.query_in`・`Db.execute_in`・`Db.commit`・`Db.rollback` は [ADR 0102](specification/0102-database-trait-and-drivers.md) に従う。ゲストはポリシーの `databases` に登録したデータベースと文の名前、型付きの位置パラメータ（`Int`・`F64`・`Bool`・`String`・バイト列・`time.Timestamp`・`Option`）だけを渡し、どのドライバーにも任意の SQL を実行する経路はない。SQLite のファイルと、TLS・SCRAM-SHA-256・接続プールを備えた PostgreSQL v3 プロトコルのドライバーを提供し、`Db.handle` でサーバーなしに同じ型付きの変換を試験できる。
+
 ### 9.1 レイヤー
 
 Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。並べ替えの補助として、配列の `binary_search`・`binary_search_by_key`（最も左の一致か挿入位置を `Result[Int, Int]` で返す）、配列とイテレータの `partition`・`group_by_key`・`top_k`・`bottom_k`（二分ヒープで O(n log k)）とその `_by_key` 版を持つ。`sort_by_key` などのキーにはタプルと `std.order.Reverse` を使え、`(a, order.Reverse(b))` で複数キー・降順に並べる（[ADR 0091](specification/0091-sorting-helpers.md)）。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
@@ -575,9 +577,10 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.ui | Notebook のウィジェット（既定値を返す純粋関数）と表・画像・Markdown 出力（[ADR 0101](specification/0101-interactive-notebook.md)） |
 | std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |
 | std.async, std.sync | Task、Channel、Cancellation、同期 |
-| std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP（`StatusCode` enum を含む、ADR 0093）、WS クライアント/サーバー |
+| std.net, std.http, std.websocket | DNS、TCP/UDP、TLS（`Tcp.connect_tls` を含む）、HTTP（`StatusCode` enum を含む、ADR 0093）、WS クライアント/サーバー |
+| std.scpi, std.modbus, std.mqtt, std.opcua | 計測器・産業装置プロトコル（VISA/SCPI・USBTMC、Modbus TCP/RTU、MQTT 3.1.1、OPC UA 初期読み取り専用サブセット、[ADR 0103](specification/0103-instrument-protocols.md)） |
 | std.rpc | 型付き RPC、WIT、gRPC/protobuf（拡張） |
-| std.sql | typed parameters、transaction、SQLite/外部 DB driver |
+| std.sql, std.db | typed parameters、transaction、SQLite と PostgreSQL の driver、構造化した `DbError`（[ADR 0102](specification/0102-database-trait-and-drivers.md)） |
 | std.math, std.units, std.stats | 数値、単位（ファイルの単位文字列の解析と Quantity への変換、[ADR 0100](specification/0100-scientific-and-binary-formats.md)）、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.proof.int, std.proof.array | `shiki prove` が証明した整数と配列の補題・ghost fn（[ADR 0094](specification/0094-verified-stdlib-contracts.md)） |
 | std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |

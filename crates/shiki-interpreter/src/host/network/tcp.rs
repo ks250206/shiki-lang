@@ -1,5 +1,7 @@
-//! Keep a nonblocking OS socket between calls. Each task attaches a clone
-//! to its own reactor, so shutdown on any alias also wakes active readers.
+//! Keep a nonblocking OS socket between calls. Plain TCP attaches a clone to
+//! each task's reactor so shutdown on any alias wakes active readers. TLS TCP
+//! streams (opened with `Tcp.connect_tls`) own their reactor and rustls state,
+//! like `WebSocket`, and share the same `TcpStream` handle and `Io` semantics.
 use crate::host::{
     Control, LIMIT, Policy, Result, Value, array_len,
     io::{self, Scan},
@@ -13,15 +15,30 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    runtime::Runtime,
     sync::Mutex as AsyncMutex,
 };
+use tokio_rustls::client::TlsStream;
+
+struct TlsSession {
+    socket: TlsStream<TcpStream>,
+    runtime: Runtime,
+    reader: Reader,
+}
+
+enum Inner {
+    Plain {
+        socket: Mutex<Option<std::net::TcpStream>>,
+        reader: AsyncMutex<Reader>,
+        writer: AsyncMutex<()>,
+    },
+    Tls(Mutex<Option<Box<TlsSession>>>),
+}
 
 struct Stream {
-    socket: Mutex<Option<std::net::TcpStream>>,
-    reader: AsyncMutex<Reader>,
-    writer: AsyncMutex<()>,
+    inner: Inner,
 }
 
 struct Chunks {
@@ -39,9 +56,9 @@ struct Reader {
 }
 
 impl Reader {
-    async fn receive(
+    async fn receive<S: AsyncRead + Unpin>(
         &mut self,
-        socket: &mut TcpStream,
+        socket: &mut S,
         size: usize,
         utf8: bool,
     ) -> Result<Option<Vec<u8>>> {
@@ -86,9 +103,9 @@ impl Reader {
 
     // Through `delimiter` without returning more than `cap` bytes. Bytes
     // received past the delimiter stay pending for the next read.
-    async fn scan(
+    async fn scan<S: AsyncRead + Unpin>(
         &mut self,
-        socket: &mut TcpStream,
+        socket: &mut S,
         delimiter: u8,
         cap: usize,
         chunk: usize,
@@ -121,40 +138,115 @@ impl Reader {
     }
 }
 
+fn prepare_send_bytes(value: &Value) -> Result<Vec<u8>> {
+    let data = if let Value::Lit(Literal::String(s)) = value {
+        s.as_bytes().to_vec()
+    } else {
+        if array_len(value) > LIMIT {
+            return Err("write exceeds 64 KiB".into());
+        }
+        crate::standard::bytes(value)?
+    };
+    if data.len() > LIMIT {
+        return Err("write exceeds 64 KiB".into());
+    }
+    Ok(data)
+}
+
+fn format_read_result(op: &str, utf8: bool, data: Vec<u8>) -> Result<Value> {
+    if op == "Tcp.read" {
+        return Ok(crate::standard::array(data)?);
+    }
+    let (name, fields) = if data.is_empty() {
+        ("None", vec![])
+    } else if utf8 {
+        ("Some", vec![string(String::from_utf8(data)?)])
+    } else {
+        ("Some", vec![crate::standard::array(data)?])
+    };
+    Value::variant(name, fields, Span::default()).map_err(|d| d.message.into())
+}
+
+fn finish_scan(op: &str, limit: usize, cap: usize, scanned: Result<Scan>) -> Result<Option<Value>> {
+    let mut data = match scanned? {
+        Scan::Found(data) => data,
+        Scan::End(data) if data.is_empty() => return Ok(None),
+        Scan::End(data) => data,
+        Scan::Full if op == "Io.read_line" => {
+            return Err(format!("line exceeds {limit} bytes").into());
+        }
+        Scan::Full => return Err(format!("delimiter not found within {cap} bytes").into()),
+    };
+    if op != "Io.read_line" {
+        return Ok(Some(crate::standard::array(data)?));
+    }
+    if data.last() == Some(&b'\n') {
+        data.pop();
+        if data.last() == Some(&b'\r') {
+            data.pop();
+        }
+    }
+    if data.len() > limit {
+        return Err(format!("line exceeds {limit} bytes").into());
+    }
+    let text = String::from_utf8(data).map_err(|_| "invalid UTF-8 line")?;
+    Ok(Some(string(text)))
+}
+
 impl Stream {
+    fn is_tls(&self) -> bool {
+        matches!(self.inner, Inner::Tls(_))
+    }
+
+    fn plain_parts(
+        &self,
+    ) -> (
+        &Mutex<Option<std::net::TcpStream>>,
+        &AsyncMutex<Reader>,
+        &AsyncMutex<()>,
+    ) {
+        match &self.inner {
+            Inner::Plain {
+                socket,
+                reader,
+                writer,
+            } => (socket, reader, writer),
+            Inner::Tls(_) => unreachable!("TLS stream handled via tcp_tls_op"),
+        }
+    }
+
     fn socket(&self) -> Result<TcpStream> {
-        let socket = self.socket.lock().unwrap();
+        let (socket, _, _) = self.plain_parts();
+        let socket = socket.lock().unwrap();
         Ok(TcpStream::from_std(
             socket.as_ref().ok_or("stream closed")?.try_clone()?,
         )?)
     }
 
     fn close(&self) {
-        if let Some(socket) = self.socket.lock().unwrap().take() {
-            let _ = socket.shutdown(Shutdown::Both);
+        match &self.inner {
+            Inner::Plain { socket, .. } => {
+                if let Some(socket) = socket.lock().unwrap().take() {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+            }
+            Inner::Tls(slot) => {
+                if let Ok(mut guard) = slot.lock() {
+                    guard.take();
+                }
+            }
         }
     }
 
     async fn send(&self, ctrl: &Control, value: &Value) -> Result<Value> {
-        let owned;
-        let data = if let Value::Lit(Literal::String(s)) = value {
-            s.as_bytes()
-        } else {
-            if array_len(value) > LIMIT {
-                return Err("write exceeds 64 KiB".into());
-            }
-            owned = crate::standard::bytes(value)?;
-            &owned[..]
-        };
-        if data.len() > LIMIT {
-            return Err("write exceeds 64 KiB".into());
-        }
-        let _writer = self.writer.try_lock().map_err(|_| "TCP writer busy")?;
+        let data = prepare_send_bytes(value)?;
+        let (_, _, writer) = self.plain_parts();
+        let _writer = writer.try_lock().map_err(|_| "TCP writer busy")?;
         let mut socket = self.socket()?;
         let result: Result<()> = tokio::select! {
             biased;
             _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
-            result = socket.write_all(data) => result.map_err(Into::into),
+            result = socket.write_all(&data) => result.map_err(Into::into),
         };
         // An interrupted write may already have sent a prefix.
         if result.is_err() {
@@ -165,7 +257,8 @@ impl Stream {
     }
 
     async fn read(&self, ctrl: &Control, op: &str, size: usize) -> Result<Value> {
-        let mut reader = self.reader.try_lock().map_err(|_| "TCP reader busy")?;
+        let (_, reader, _) = self.plain_parts();
+        let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
         let mut socket = self.socket()?;
         let utf8 = op == "Tcp.recv_text";
         let data = tokio::select! {
@@ -186,21 +279,9 @@ impl Stream {
                 }
             },
         };
-        if op == "Tcp.read" {
-            return Ok(crate::standard::array(data)?);
-        }
-        let (name, fields) = if data.is_empty() {
-            ("None", vec![])
-        } else if utf8 {
-            ("Some", vec![string(String::from_utf8(data)?)])
-        } else {
-            ("Some", vec![crate::standard::array(data)?])
-        };
-        Value::variant(name, fields, Span::default()).map_err(|d| d.message.into())
+        format_read_result(op, utf8, data)
     }
-}
 
-impl Stream {
     // `Io.read_until` and `Io.read_line` (ADR 0082). Like the other reads,
     // a failure, timeout or cancellation closes the connection.
     async fn scan(&self, ctrl: &Control, op: &str, args: &[Value], limit: usize) -> Result<Value> {
@@ -209,39 +290,15 @@ impl Stream {
         } else {
             (io::delimiter(&args[1])?, io::read_size(&args[2], limit)?)
         };
-        let mut reader = self.reader.try_lock().map_err(|_| "TCP reader busy")?;
+        let (_, reader, _) = self.plain_parts();
+        let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
         let mut socket = self.socket()?;
         let scanned = tokio::select! {
             biased;
             _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
             result = reader.scan(&mut socket, delimiter, cap, limit) => result,
         };
-        let value = (|| -> Result<Option<Value>> {
-            let mut data = match scanned? {
-                Scan::Found(data) => data,
-                Scan::End(data) if data.is_empty() => return Ok(None),
-                Scan::End(data) => data,
-                Scan::Full if op == "Io.read_line" => {
-                    return Err(format!("line exceeds {limit} bytes").into());
-                }
-                Scan::Full => return Err(format!("delimiter not found within {cap} bytes").into()),
-            };
-            if op != "Io.read_line" {
-                return Ok(Some(crate::standard::array(data)?));
-            }
-            if data.last() == Some(&b'\n') {
-                data.pop();
-                if data.last() == Some(&b'\r') {
-                    data.pop();
-                }
-            }
-            if data.len() > limit {
-                return Err(format!("line exceeds {limit} bytes").into());
-            }
-            let text = String::from_utf8(data).map_err(|_| "invalid UTF-8 line")?;
-            Ok(Some(string(text)))
-        })();
-        match value {
+        match finish_scan(op, limit, cap, scanned) {
             Ok(value) => io::option(value),
             Err(error) => {
                 drop(reader);
@@ -250,9 +307,188 @@ impl Stream {
             }
         }
     }
+
+    fn tls_op(&self, ctrl: &Control, op: &str, args: &[Value], limit: usize) -> Result<Value> {
+        let Inner::Tls(slot) = &self.inner else {
+            unreachable!("plain stream routed to tls_op");
+        };
+        let mut guard = slot.try_lock().map_err(|_| "TCP stream busy")?;
+        if matches!(op, "Tcp.close" | "Io.close") {
+            guard.take();
+            return Ok(Value::Lit(Literal::Unit));
+        }
+        let session = guard.as_mut().ok_or("stream closed")?;
+        match op {
+            "Io.flush" => {
+                let res: Result<()> = session.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+                        r = session.socket.flush() => r.map_err(Into::into),
+                    }
+                });
+                if res.is_err() {
+                    guard.take();
+                }
+                res?;
+                Ok(io::unit())
+            }
+            "Tcp.write" | "Tcp.send" | "Tcp.send_text" | "Tcp.send_binary" | "Io.write" => {
+                let data = prepare_send_bytes(&args[1])?;
+                let res: Result<()> = session.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+                        r = async {
+                            session.socket.write_all(&data).await?;
+                            session.socket.flush().await
+                        } => r.map_err(Into::into),
+                    }
+                });
+                if res.is_err() {
+                    guard.take();
+                }
+                res?;
+                Ok(Value::Lit(Literal::Unit))
+            }
+            "Io.read_until" | "Io.read_line" => {
+                let (delimiter, cap) = if op == "Io.read_line" {
+                    (b'\n', limit + 2)
+                } else {
+                    (io::delimiter(&args[1])?, io::read_size(&args[2], limit)?)
+                };
+                let scanned = session.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+                        r = session.reader.scan(&mut session.socket, delimiter, cap, limit) => r,
+                    }
+                });
+                match finish_scan(op, limit, cap, scanned) {
+                    Ok(value) => io::option(value),
+                    Err(error) => {
+                        guard.take();
+                        Err(error)
+                    }
+                }
+            }
+            "Io.read" | "Tcp.read" | "Tcp.recv" | "Tcp.recv_text" | "Tcp.recv_binary"
+            | "Tcp.next" => {
+                let (effective_op, size) = if op == "Io.read" {
+                    ("Tcp.recv", io::read_cap(&args[1], limit)?)
+                } else if op == "Tcp.next" {
+                    let chunks = handle::<Chunks>(&args[0]);
+                    ("Tcp.recv", chunks.size)
+                } else {
+                    let size = args.get(1).map_or(limit as i64, Value::integer);
+                    let size = usize::try_from(size)
+                        .ok()
+                        .filter(|n| (1..=limit).contains(n))
+                        .ok_or_else(|| format!("expected a read size of 1..{limit}"))?;
+                    (op, size)
+                };
+                let utf8 = effective_op == "Tcp.recv_text";
+                let (interrupted, outcome) = session.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = ctrl.interrupt() => (true, Err("timeout or cancellation".into())),
+                        r = session.reader.receive(&mut session.socket, size, utf8) => (false, r),
+                    }
+                });
+                let data = match outcome {
+                    Ok(Some(data)) => data,
+                    Ok(None) => return Err("TCP read size too small for a UTF-8 character".into()),
+                    Err(error) => {
+                        if !interrupted || effective_op != "Tcp.read" {
+                            guard.take();
+                        }
+                        return Err(error);
+                    }
+                };
+                format_read_result(effective_op, utf8, data)
+            }
+            _ => unreachable!("checked TLS TCP operation"),
+        }
+    }
+}
+
+pub(in crate::host) fn is_tls_op(op: &str, args: &[Value]) -> bool {
+    if op == "Tcp.connect_tls" {
+        return true;
+    }
+    if op == "Tcp.next" {
+        return matches!(args.first(), Some(Value::Handle("TcpChunks", _)))
+            && handle::<Chunks>(&args[0]).stream.is_tls();
+    }
+    if (op.starts_with("Tcp.") && op != "Tcp.exchange" && op != "Tcp.connect")
+        || (op.starts_with("Io.") && matches!(args.first(), Some(Value::Handle("TcpStream", _))))
+    {
+        return matches!(args.first(), Some(Value::Handle("TcpStream", _)))
+            && handle::<Stream>(&args[0]).is_tls();
+    }
+    false
 }
 
 impl Policy {
+    pub(in crate::host) fn tcp_tls_op(
+        &self,
+        ctrl: &Control,
+        op: &str,
+        args: &[Value],
+    ) -> Result<Value> {
+        if op == "Tcp.connect_tls" {
+            let name = text(&args[0]);
+            let addr = text(&args[1]).parse::<SocketAddr>()?;
+            if !self.network.contains(&addr) {
+                return Err("permission denied: Tcp.connect_tls".into());
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let socket = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+                    result = self.tls_connect_raw(name, addr) => result,
+                }
+            })?;
+            return Ok(Value::Handle(
+                "TcpStream",
+                Arc::new(Stream {
+                    inner: Inner::Tls(Mutex::new(Some(Box::new(TlsSession {
+                        socket,
+                        runtime,
+                        reader: Reader::default(),
+                    })))),
+                }),
+            ));
+        }
+        let limit = self.receive_limit.0;
+        if op == "Tcp.chunks" {
+            let stream = handle::<Stream>(&args[0]);
+            let size = args.get(1).map_or(limit as i64, Value::integer);
+            let size = usize::try_from(size)
+                .ok()
+                .filter(|n| (1..=limit).contains(n))
+                .ok_or_else(|| format!("expected a read size of 1..{limit}"))?;
+            if let Inner::Tls(slot) = &stream.inner
+                && slot.try_lock().map_err(|_| "TCP stream busy")?.is_none()
+            {
+                return Err("stream closed".into());
+            }
+            return Ok(Value::Handle(
+                "TcpChunks",
+                Arc::new(Chunks { stream, size }),
+            ));
+        }
+        let stream = if op == "Tcp.next" {
+            handle::<Chunks>(&args[0]).stream.clone()
+        } else {
+            handle::<Stream>(&args[0])
+        };
+        stream.tls_op(ctrl, op, args, limit)
+    }
+
     pub(in crate::host) async fn tcp_op(
         &self,
         ctrl: &Control,
@@ -272,9 +508,11 @@ impl Policy {
             return Ok(Value::Handle(
                 "TcpStream",
                 Arc::new(Stream {
-                    socket: Mutex::new(Some(socket)),
-                    reader: AsyncMutex::default(),
-                    writer: AsyncMutex::default(),
+                    inner: Inner::Plain {
+                        socket: Mutex::new(Some(socket)),
+                        reader: AsyncMutex::default(),
+                        writer: AsyncMutex::default(),
+                    },
                 }),
             ));
         }
@@ -292,7 +530,8 @@ impl Policy {
             "Io.read_until" | "Io.read_line" => return stream.scan(ctrl, op, args, limit).await,
             "Io.write" => return stream.send(ctrl, &args[1]).await,
             "Io.flush" => {
-                if stream.socket.lock().unwrap().is_none() {
+                let (socket, _, _) = stream.plain_parts();
+                if socket.lock().unwrap().is_none() {
                     return Err("stream closed".into());
                 }
                 return Ok(io::unit());
@@ -315,7 +554,8 @@ impl Policy {
                     .filter(|n| (1..=limit).contains(n))
                     .ok_or_else(|| format!("expected a read size of 1..{limit}"))?;
                 if op == "Tcp.chunks" {
-                    if stream.socket.lock().unwrap().is_none() {
+                    let (socket, _, _) = stream.plain_parts();
+                    if socket.lock().unwrap().is_none() {
                         return Err("stream closed".into());
                     }
                     Ok(Value::Handle(

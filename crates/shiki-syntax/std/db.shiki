@@ -1,0 +1,135 @@
+module std.db
+
+// Driver-agnostic database helpers (ADR 0102). The host operations
+// Db.query, Db.execute, Db.begin, Db.query_in, Db.execute_in, Db.commit
+// and Db.rollback run statements named in the policy on SQLite or
+// PostgreSQL; Db.handle answers them in memory for tests. Their errors are
+// strings with a stable kind prefix, which DbError gives a structure.
+
+pub enum DbError {
+  // The policy grants no such database or statement.
+  Denied(String),
+  // The server is unreachable, closed the connection or refused TLS.
+  Connection(String),
+  // Authentication failed or the policy does not allow the method.
+  Auth(String),
+  // The statement failed: syntax, parameters, permissions, data.
+  Query(String),
+  // A constraint rejected the change (SQLSTATE class 23).
+  Constraint(String),
+  // Serialization failure, deadlock or a busy database (class 40); retryable.
+  Conflict(String),
+  // A column does not fit the declared row type.
+  Decode(String),
+  // The result exceeds the row or size limit of the policy.
+  Limit(String),
+  // The deadline passed or the task was cancelled.
+  Timeout(String),
+  // The transaction already ended or was aborted by an earlier error.
+  Transaction(String),
+  // The server broke the wire protocol.
+  Protocol(String),
+}
+
+fn detail(message: String, prefix: String) -> String {
+  message.strip_prefix(prefix).unwrap_or(message)
+}
+
+// Classify an error string returned by a Db.* operation.
+pub fn classify(message: String) -> DbError {
+  if message.starts_with("permission denied:") {
+    Denied(message)
+  } else if message.starts_with("connect: ") || message.starts_with("tls: ") {
+    Connection(message)
+  } else if message.starts_with("auth: ") {
+    Auth(detail(message, "auth: "))
+  } else if message.starts_with("constraint: ") {
+    Constraint(detail(message, "constraint: "))
+  } else if message.starts_with("conflict: ") {
+    Conflict(detail(message, "conflict: "))
+  } else if message.starts_with("decode: ") {
+    Decode(detail(message, "decode: "))
+  } else if message.starts_with("limit: ") {
+    Limit(detail(message, "limit: "))
+  } else if message.starts_with("timeout") {
+    Timeout(message)
+  } else if message.starts_with("transaction: ") {
+    Transaction(detail(message, "transaction: "))
+  } else if message.starts_with("protocol: ") {
+    Protocol(detail(message, "protocol: "))
+  } else {
+    Query(detail(message, "query: "))
+  }
+}
+
+// Convert a Db.* result, e.g. `db.check(await Db.query("app", "user", id))?`.
+pub fn check[T](result: Result[T, String]) -> Result[T, DbError] {
+  match result {
+    Ok(value) => Ok(value),
+    Err(message) => Err(classify(message)),
+  }
+}
+
+// The five-character SQLSTATE in a PostgreSQL error, if any.
+pub fn sqlstate(message: String) -> Option[String] {
+  match message.find("SQLSTATE ") {
+    Some(at) => message.substring(at + 9, at + 14),
+    None => None,
+  }
+}
+
+// Whether running the same operation again may succeed.
+pub fn retryable(error: DbError) -> Bool {
+  match error {
+    Conflict(_) => true,
+    Timeout(_) => true,
+    Connection(_) => true,
+    _ => false,
+  }
+}
+
+pub fn describe(error: DbError) -> String {
+  match error {
+    Denied(m) => "denied: " + m,
+    Connection(m) => "connection: " + m,
+    Auth(m) => "auth: " + m,
+    Query(m) => "query: " + m,
+    Constraint(m) => "constraint: " + m,
+    Conflict(m) => "conflict: " + m,
+    Decode(m) => "decode: " + m,
+    Limit(m) => "limit: " + m,
+    Timeout(m) => "timeout: " + m,
+    Transaction(m) => "transaction: " + m,
+    Protocol(m) => "protocol: " + m,
+  }
+}
+
+// The only row of a result that has at most one, as an Option.
+pub fn optional[T](rows: Array[T]) -> Result[Option[T], DbError] {
+  if rows.is_empty() {
+    Ok(None)
+  } else if rows.len() == 1 {
+    Ok(Some(rows[0]))
+  } else {
+    Err(Decode("expected at most 1 row, got " + rows.len().to_string()))
+  }
+}
+
+// The only row of a result that must have exactly one.
+pub fn single[T](rows: Array[T]) -> Result[T, DbError] {
+  if rows.len() == 1 {
+    Ok(rows[0])
+  } else {
+    Err(Decode("expected 1 row, got " + rows.len().to_string()))
+  }
+}
+
+// An in-memory Db.handle answer for statements that return rows.
+pub fn rows(columns: Array[String], cells: Array[Array[Option[String]]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  Ok((cells.len(), columns, cells))
+}
+
+// An in-memory Db.handle answer for statements that change `count` rows.
+pub fn affected(count: Int) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  Ok((count, [], []))
+}

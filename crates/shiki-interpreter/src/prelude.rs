@@ -969,6 +969,7 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
         "Tcp" => &[
             "exchange",
             "connect",
+            "connect_tls",
             "read",
             "write",
             "send",
@@ -1009,6 +1010,16 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "get",
             "keys",
             "remove",
+        ],
+        "Db" => &[
+            "query",
+            "execute",
+            "begin",
+            "query_in",
+            "execute_in",
+            "commit",
+            "rollback",
+            "handle",
         ],
         "Sql" => &[
             "query",

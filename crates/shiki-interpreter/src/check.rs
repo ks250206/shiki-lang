@@ -290,6 +290,8 @@ fn infer_program<'a>(
                 streams: vec![],
                 stream_calls: vec![],
                 sql_inputs: HashMap::new(),
+                db_inputs: vec![],
+                db_tables: HashSet::new(),
                 keys: vec![],
                 heap_keys: vec![],
                 ordered_keys: vec![],
@@ -574,6 +576,15 @@ fn infer_program<'a>(
                 }
                 cli_commands.insert(span, command);
             }
+            for (span, input) in &checker.db_inputs {
+                if !db_input(&checker.inf.resolve(input)) {
+                    return Err(Diagnostic::new(
+                        "SHK-T011",
+                        *span,
+                        "Db parameters are (), one value or a tuple of Int, F64, Bool, String, Array[Int] bytes, time.Timestamp or Option of these",
+                    ));
+                }
+            }
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
                 let shape = globals.codec(&ty, csv, span)?;
@@ -586,6 +597,13 @@ fn infer_program<'a>(
                             "SQL expects typed positional parameters and Array[Row] with scalar, byte array or optional fields",
                         ));
                     }
+                }
+                if checker.db_tables.contains(&span) && !shape.is_db_table() {
+                    return Err(Diagnostic::new(
+                        "SHK-T011",
+                        span,
+                        "Db.query expects Array[Row] with scalar, byte array, time.Timestamp or optional fields",
+                    ));
                 }
                 if checker.tool_args.contains(&span) && !shape.tool_arguments() {
                     return Err(Diagnostic::new(
@@ -696,6 +714,9 @@ struct Checker<'a> {
     // generic calls, with the effect row active at the call.
     stream_calls: Vec<(Ty, String, Span, EffectRow)>,
     sql_inputs: HashMap<Span, (Ty, bool)>,
+    // Parameter types of `Db.*` calls and the spans whose rows are decoded (ADR 0102).
+    db_inputs: Vec<(Span, Ty)>,
+    db_tables: HashSet<Span>,
     keys: Vec<(Span, Ty)>,
     heap_keys: Vec<(Span, Ty)>,
     ordered_keys: Vec<(Span, String, Ty)>,
@@ -761,6 +782,25 @@ struct Snapshot {
 
 // A single value binds one parameter, Unit binds none. Each statement
 // in a named transaction can use a distinct tuple of positional parameters.
+// `Db.*` parameters (ADR 0102): the SQL scalars plus `time.Timestamp`,
+// each optionally wrapped in Option, as one value, a tuple or `()`.
+fn db_input(ty: &Ty) -> bool {
+    fn scalar(t: &Ty) -> bool {
+        let t = if let Ty::Option(item) = t {
+            item.as_ref()
+        } else {
+            t
+        };
+        matches!(t, Ty::Int | Ty::F64 | Ty::Bool | Ty::String)
+            || matches!(t, Ty::Array(item) if **item == Ty::Int)
+            || matches!(t, Ty::Named(name, args) if name == crate::schema::TIMESTAMP && args.is_empty())
+    }
+    match ty {
+        Ty::Named(tag, items) if tag == TUPLE => items.iter().all(scalar),
+        _ => matches!(ty, Ty::Unit) || scalar(ty),
+    }
+}
+
 fn sql_input(ty: &Ty, transaction: bool) -> bool {
     fn scalar(t: &Ty) -> bool {
         let t = if let Ty::Option(item) = t {
@@ -1810,6 +1850,28 @@ impl Checker<'_> {
                 self.codecs.push((n.span, data.clone(), false));
                 ("Database", vec![Str, input], data)
             }
+            "Db.query" | "Db.query_in" | "Db.execute" | "Db.execute_in" => {
+                let input = self.inf.fresh();
+                self.db_inputs.push((n.span, input.clone()));
+                let target = if n.text.ends_with("_in") {
+                    Ty::Resource("DbTransaction")
+                } else {
+                    Str
+                };
+                let output = if n.text.starts_with("Db.query") {
+                    let data = self.inf.fresh();
+                    self.codecs.push((n.span, data.clone(), false));
+                    self.db_tables.insert(n.span);
+                    data
+                } else {
+                    Int
+                };
+                ("Database", vec![target, Str, input], output)
+            }
+            "Db.begin" => ("Database", vec![Str], Ty::Resource("DbTransaction")),
+            "Db.commit" | "Db.rollback" => {
+                ("Database", vec![Ty::Resource("DbTransaction")], Ty::Unit)
+            }
             "Rpc.call_json" => {
                 let input = self.inf.fresh();
                 let data = self.inf.fresh();
@@ -1973,6 +2035,7 @@ impl Checker<'_> {
             "Serial.write" => ("Serial", vec![Ty::Resource("SerialPort"), ints()], Ty::Unit),
             "Serial.close" => ("Serial", vec![Ty::Resource("SerialPort")], Ty::Unit),
             "Tcp.connect" => ("Network", vec![Str], Ty::Resource("TcpStream")),
+            "Tcp.connect_tls" => ("Network", vec![Str, Str], Ty::Resource("TcpStream")),
             "Tcp.read" => ("Network", vec![Ty::Resource("TcpStream"), Int], ints()),
             "Tcp.send" | "WebSocket.send" => {
                 arity(n, 2, args.len())?;
@@ -2265,7 +2328,7 @@ impl Checker<'_> {
         };
         if !handlers.iter().any(|name| {
             effects::substitutions(name)
-                .is_some_and(|operations| operations.contains(&n.text.as_str()))
+                .is_some_and(|operations| effects::handles(operations, &n.text))
         }) {
             self.require(effect, n.span)?;
         }

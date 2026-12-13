@@ -516,6 +516,8 @@ impl Server {
                 "Rpc",
                 "EventStore",
                 "Sql",
+                "Db",
+                "DbTransaction",
                 "Process",
                 "ProcessOutput",
                 "FileMetadata",

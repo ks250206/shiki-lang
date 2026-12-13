@@ -2964,6 +2964,20 @@ impl<'a> Parser<'a> {
                 || name.text == "Console"
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "capture" | "handle")
+                // Database operations of ADR 0102; other `Db.` names stay user paths.
+                || name.text == "Db"
+                    && !self.locals.contains(&name.text)
+                    && matches!(
+                        self.next_text(),
+                        "query"
+                            | "execute"
+                            | "begin"
+                            | "query_in"
+                            | "execute_in"
+                            | "commit"
+                            | "rollback"
+                            | "handle"
+                    )
                 || !self.locals.contains(&name.text)
                     && matches!(
                         (name.text.as_str(), self.next_text()),

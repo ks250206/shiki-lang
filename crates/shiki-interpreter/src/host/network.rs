@@ -17,6 +17,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
+pub(super) use tcp::is_tls_op as is_tcp_tls_op;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{
     TlsAcceptor, TlsConnector,
@@ -36,7 +37,7 @@ pub(super) struct Endpoint {
     ca_der: Option<Vec<u8>>,
 }
 
-fn dns_name(name: &str) -> Result<ServerName<'static>> {
+pub(super) fn dns_name(name: &str) -> Result<ServerName<'static>> {
     let id = ServerName::try_from(name.to_owned()).map_err(|_| "expected a DNS name")?;
     if !matches!(id, ServerName::DnsName(_)) {
         return Err("expected a DNS name".into());
@@ -44,21 +45,26 @@ fn dns_name(name: &str) -> Result<ServerName<'static>> {
     Ok(id)
 }
 
+/// A verifying TLS client: one pinned CA certificate, or the Web PKI roots.
+pub(super) fn client_config(ca_der: Option<&[u8]>) -> Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    if let Some(der) = ca_der {
+        roots.add(CertificateDer::from(der.to_vec()))?;
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let config = ClientConfig::builder_with_provider(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(config)
+}
+
 impl Endpoint {
     fn config(&self) -> Result<ClientConfig> {
-        let mut roots = RootCertStore::empty();
-        if let Some(der) = &self.ca_der {
-            roots.add(CertificateDer::from(der.clone()))?;
-        } else {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-        let config = ClientConfig::builder_with_provider(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        Ok(config)
+        client_config(self.ca_der.as_deref())
     }
 
     async fn get(&self, path: &str, limit: usize) -> Result<Value> {
@@ -292,6 +298,24 @@ impl Policy {
         socket: TcpStream,
     ) -> Result<tokio_rustls::server::TlsStream<TcpStream>> {
         Ok(self.tls_acceptor(addr, false)?.accept(socket).await?)
+    }
+
+    pub(super) async fn tls_connect_raw(
+        &self,
+        name: &str,
+        addr: SocketAddr,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let endpoint = self
+            .tls
+            .iter()
+            .find(|e| self.network.contains(&addr) && e.address == addr && e.name == name)
+            .ok_or("permission denied: Tcp.connect_tls")?;
+        let id = dns_name(name)?;
+        let config = endpoint.config()?;
+        let stream = TcpStream::connect(addr).await?;
+        Ok(TlsConnector::from(Arc::new(config))
+            .connect(id, stream)
+            .await?)
     }
 
     pub(super) async fn tls_connect(

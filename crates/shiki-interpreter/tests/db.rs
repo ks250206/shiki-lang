@@ -1,0 +1,418 @@
+#![cfg(not(target_family = "wasm"))]
+//! ADR 0102: the driver-agnostic `Db.*` operations on SQLite, the
+//! `Db.handle` in-memory mock, `std.db` errors and the checker's rules.
+//! The PostgreSQL driver has its own loopback tests in `postgres.rs`.
+use rusqlite::Connection;
+use serde_json::{Value as Json, json};
+use shiki_interpreter::{Policy, check};
+use shiki_syntax::load;
+use std::{fs, path::Path};
+
+const ADD: &str =
+    "INSERT INTO notes(id, body, at, blob, score, done) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const ALL: &str = "SELECT id, body, at, blob, score, done FROM notes ORDER BY id";
+const ONE: &str = "SELECT id, body, at, blob, score, done FROM notes WHERE id = ?1";
+const BUMP: &str = "UPDATE notes SET score = score + ?1 WHERE id = ?2";
+
+const PRELUDE: &str = r#"
+import std.db
+import std.time
+struct Note { id: Int, body: String, at: Option[time.Timestamp], blob: Array[Int], score: F64, done: Bool }
+"#;
+
+fn program(src: &str) -> shiki_syntax::Program {
+    let source = format!("{PRELUDE}{src}");
+    load(&source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap()
+}
+
+fn run(src: &str, policy: &Policy) -> String {
+    let mut out = Vec::new();
+    check(&program(src))
+        .unwrap()
+        .run_with(&mut out, policy)
+        .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn seed(dir: &Path) {
+    Connection::open(dir.join("app.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL, at TEXT,
+               blob BLOB NOT NULL, score REAL NOT NULL, done INTEGER NOT NULL) STRICT;",
+        )
+        .unwrap();
+}
+
+fn sqlite(dir: &Path, extra: Json) -> Policy {
+    let mut grant = json!({
+        "driver": "sqlite",
+        "path": "app.sqlite3",
+        "statements": {"add": ADD, "all": ALL, "one": ONE, "bump": BUMP}
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        grant[key] = value.clone();
+    }
+    let path = dir.join("policy.json");
+    fs::write(&path, json!({"databases": {"app": grant}}).to_string()).unwrap();
+    Policy::load(path.to_str().unwrap()).unwrap()
+}
+
+fn scores(dir: &Path) -> Vec<(i64, f64)> {
+    let db = Connection::open(dir.join("app.sqlite3")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT id, score FROM notes ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+const SEED: &str = r#"
+async fn seed() -> Result[Unit, String] effects { Async, Database } {
+  let at = time.from_millis(1704164645678)?
+  let none: Option[time.Timestamp] = None
+  (await Db.execute("app", "add", (1, "first 東", Some(at), [0, 255], 1.5, true)))?
+  (await Db.execute("app", "add", (2, "second", none, [9], 0.25, false)))?
+  Ok(())
+}
+"#;
+
+#[test]
+fn sqlite_runs_named_statements_with_typed_values_and_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path());
+    let policy = sqlite(dir.path(), json!({}));
+    let src = format!(
+        r#"{SEED}
+async fn move(amount: F64, commit: Bool) -> Result[Int, String] effects {{ Async, Database }} {{
+  let tx = (await Db.begin("app"))?
+  let a = (await Db.execute_in(tx, "bump", (-amount, 1)))?
+  let b = (await Db.execute_in(tx, "bump", (amount, 2)))?
+  let rows: Array[Note] = (await Db.query_in(tx, "one", 2))?
+  if commit {{ (await Db.commit(tx))? }} else {{ (await Db.rollback(tx))? }}
+  Ok(a + b + rows.len())
+}}
+async fn abandon() -> Result[Int, String] effects {{ Async, Database }} {{
+  let tx = (await Db.begin("app"))?
+  await Db.execute_in(tx, "bump", (100.0, 1))
+}}
+async fn main() effects {{ Async, Console, Database }} {{
+  println(await seed())
+  let rows: Result[Array[Note], String] = await Db.query("app", "all", ())
+  println(rows)
+  println(await move(0.5, true))
+  println(await move(9.0, false))
+  println(await abandon())
+  println(await Db.execute("app", "bump", (1.0, 99)))
+  println(await seed())
+}}"#
+    );
+    assert_eq!(
+        run(&src, &policy),
+        "Ok(())\n\
+         Ok([Note { at: Some(Timestamp { millis: 1704164645678 }), blob: [0, 255], body: first 東, done: true, id: 1, score: 1.5 }, \
+         Note { at: None, blob: [9], body: second, done: false, id: 2, score: 0.25 }])\n\
+         Ok(3)\nOk(3)\nOk(1)\nOk(0)\nErr(constraint: SQLite constraint failed)\n"
+    );
+    assert_eq!(scores(dir.path()), [(1, 1.0), (2, 0.75)]);
+    // Timestamps are stored as sortable ISO 8601 text in UTC.
+    let at: String = Connection::open(dir.path().join("app.sqlite3"))
+        .unwrap()
+        .query_row("SELECT at FROM notes WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(at, "2024-01-02T03:04:05.678Z");
+}
+
+#[test]
+fn sqlite_checks_kinds_failures_limits_and_read_only_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path());
+    let policy = sqlite(dir.path(), json!({"row_limit": 1}));
+    let src = format!(
+        r#"{SEED}
+struct Wrong {{ id: Int, body: Int, at: Option[time.Timestamp], blob: Array[Int], score: F64, done: Bool }}
+async fn failing() -> Result[Unit, String] effects {{ Async, Console, Database }} {{
+  let tx = (await Db.begin("app"))?
+  println(await Db.execute_in(tx, "bump", (1.0, 1)))
+  let none: Option[time.Timestamp] = None
+  println(await Db.execute_in(tx, "add", (1, "dup", none, [1], 0.0, true)))
+  println(await Db.execute_in(tx, "bump", (1.0, 1)))
+  println(await Db.commit(tx))
+  println(await Db.rollback(tx))
+  Ok(())
+}}
+async fn main() effects {{ Async, Console, Database }} {{
+  println(await seed())
+  let all: Result[Array[Note], String] = await Db.query("app", "all", ())
+  println(all)
+  let as_rows: Result[Array[Note], String] = await Db.query("app", "bump", (1.0, 1))
+  println(as_rows)
+  println(await Db.execute("app", "one", 1))
+  println(await Db.execute("app", "bump", 1.0))
+  let wrong: Result[Array[Wrong], String] = await Db.query("app", "one", 1)
+  println(wrong)
+  println(await failing())
+  println(db.describe(db.classify("permission denied: Db.query")))
+  println(db.check(await Db.execute("nowhere", "bump", (1.0, 1))).is_err())
+  println(await Db.execute("app", "BEGIN", ()))
+}}"#
+    );
+    assert_eq!(
+        run(&src, &policy),
+        "Ok(())\nErr(limit: more than 1 rows)\n\
+         Err(query: statement returns no rows; use Db.execute)\n\
+         Err(query: statement returns rows; use Db.query)\n\
+         Err(query: expected positional parameters matching the statement)\n\
+         Err(decode: column body: invalid SQL column type or value)\n\
+         Ok(1)\nErr(constraint: SQLite constraint failed)\n\
+         Err(transaction: aborted by an earlier error)\nErr(transaction: aborted by an earlier error)\n\
+         Err(transaction: aborted by an earlier error)\nOk(())\n\
+         denied: permission denied: Db.query\ntrue\nErr(permission denied: Db.execute)\n"
+    );
+    assert_eq!(scores(dir.path()), [(1, 1.5), (2, 0.25)]);
+    // A read-only grant opens the file read-only: writes fail, reads work.
+    let reader = sqlite(dir.path(), json!({"read_only": true}));
+    let src = r#"
+async fn main() effects { Async, Console, Database } {
+  println(await Db.execute("app", "bump", (1.0, 1)))
+  let one: Result[Array[Note], String] = await Db.query("app", "one", 2)
+  println(one.is_ok())
+}"#;
+    assert_eq!(
+        run(src, &reader),
+        "Err(query: invalid or disallowed statement)\ntrue\n"
+    );
+    // Transaction control and pragmas are not data statements.
+    let path = dir.path().join("policy.json");
+    for sql in [
+        "COMMIT",
+        "PRAGMA user_version",
+        "ATTACH 'x' AS y",
+        "  -- x\nVACUUM",
+    ] {
+        let grant = json!({"databases": {"app": {"driver": "sqlite", "path": "app.sqlite3", "statements": {"x": sql}}}});
+        fs::write(&path, grant.to_string()).unwrap();
+        assert!(Policy::load(path.to_str().unwrap()).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn the_legacy_sql_grants_are_separate_from_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path());
+    let policy = sqlite(dir.path(), json!({}));
+    let src = r#"
+struct Id { id: Int }
+async fn main() effects { Async, Console, Database } {
+  println(await Sql.query_int("SELECT 1", []))
+  let rows: Result[Array[Id], String] = await Sql.transaction("all", [[]])
+  println(rows)
+}"#;
+    assert_eq!(
+        run(src, &policy),
+        "Err(permission denied: Sql.query_int)\nErr(permission denied: Sql.transaction)\n"
+    );
+    let denied = r#"
+async fn main() effects { Async, Console, Database } {
+  println(await Db.execute("app", "bump", (1.0, 1)))
+}"#;
+    let legacy = serde_json::from_value(json!({"sqlite": true})).unwrap();
+    assert_eq!(run(denied, &legacy), "Err(permission denied: Db.execute)\n");
+    assert_eq!(
+        run(denied, &Policy::default()),
+        "Err(permission denied: Db.execute)\n"
+    );
+}
+
+const FAKE: &str = r#"
+fn fake(op: String, database: String, statement: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  if database != "ledger" {
+    Err("permission denied: Db." + op)
+  } else if op == "query" && statement == "one" {
+    db.rows(["id", "body", "at", "blob", "score", "done"],
+      [[params[0], Some("from mock"), Some("2024-01-02 03:04:05.678+00"), Some("\\x00ff"), Some("2.5"), Some("t")]])
+  } else if op == "query" && statement == "bad" {
+    db.rows(["id", "body", "at", "blob", "score", "done"], [[Some("x"), None, None, Some("\\x"), Some("1"), Some("f")]])
+  } else if op == "execute" && statement == "echo" {
+    // Report how the runtime encoded each parameter.
+    let mut n = 0
+    for p in params {
+      match p {
+        Some(text) => {
+          if text == "t" || text == "-7" || text == "\\x01ff" || text == "1970-01-01T00:00:01.500Z" || text == "0.1" || text == "a'b" {
+            n = n + 1
+          }
+        }
+        None => {
+          n = n + 100
+        }
+      }
+    }
+    db.affected(n)
+  } else if op == "execute" && statement == "conflict" {
+    Err("conflict: SQLSTATE 40001")
+  } else if op == "execute" || op == "begin" || op == "commit" || op == "rollback" {
+    db.affected(1)
+  } else {
+    Err("query: unknown statement")
+  }
+}
+"#;
+
+#[test]
+fn db_handle_answers_every_operation_in_memory_with_typed_decoding() {
+    let src = format!(
+        r#"{FAKE}
+async fn work() -> Result[Unit, String] effects {{ Async, Console, Database }} {{
+  let rows: Array[Note] = (await Db.query("ledger", "one", 7))?
+  println(rows)
+  let bad: Result[Array[Note], String] = await Db.query("ledger", "bad", ())
+  println(bad)
+  let at = time.from_millis(1500)?
+  let none: Option[String] = None
+  println(await Db.execute("ledger", "echo", (true, -7, [1, 255], at, 0.1, "a'b", none)))
+  let tx = (await Db.begin("ledger"))?
+  println(await Db.execute_in(tx, "anything", ()))
+  let in_tx: Array[Note] = (await Db.query_in(tx, "one", 8))?
+  println(in_tx.len())
+  (await Db.commit(tx))?
+  println(await Db.commit(tx))
+  let retry = await Db.execute("ledger", "conflict", ())
+  println(retry)
+  match retry {{
+    Err(message) => println(db.retryable(db.classify(message))),
+    Ok(_) => println("unexpected"),
+  }}
+  let failed = (await Db.begin("ledger"))?
+  let missing: Result[Array[Note], String] = await Db.query_in(failed, "missing", ())
+  println(missing.is_err())
+  println(await Db.execute_in(failed, "anything", ()))
+  println(await Db.execute("elsewhere", "anything", ()))
+  Ok(())
+}}
+async fn leak() -> Result[DbTransaction, String] effects {{ Async, Database }} {{
+  await Db.begin("ledger")
+}}
+async fn main() effects {{ Async, Console, Database }} {{
+  println(await Db.handle(work(), fake))
+  // A mock handle never reaches a real driver.
+  let tx = await Db.handle(leak(), fake)
+  match tx {{
+    Ok(handle) => println(await Db.commit(handle)),
+    Err(message) => println(message),
+  }}
+}}"#
+    );
+    assert_eq!(
+        run(&src, &Policy::default()),
+        "[Note { at: Some(Timestamp { millis: 1704164645678 }), blob: [0, 255], body: from mock, done: true, id: 7, score: 2.5 }]\n\
+         Err(decode: column body: unexpected NULL)\n\
+         Ok(106)\nOk(1)\n1\nErr(transaction: already finished)\n\
+         Err(conflict: SQLSTATE 40001)\ntrue\ntrue\n\
+         Err(transaction: aborted by an earlier error)\n\
+         Err(permission denied: Db.execute)\nOk(())\n\
+         Err(transaction: mock transaction outside Db.handle)\n"
+    );
+}
+
+#[test]
+fn db_handle_never_runs_a_live_transaction_without_the_database_effect() {
+    // `Db.handle` discharges `Database`; a real handle passed into it must
+    // not reach its driver from code that never declared the effect.
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path());
+    let policy = sqlite(dir.path(), json!({}));
+    let src = format!(
+        r#"{FAKE}{SEED}
+async fn sneak(tx: DbTransaction) -> Result[Int, String] effects {{ Async }} {{
+  let bumped = await Db.handle(Db.execute_in(tx, "bump", (100.0, 1)), fake)
+  let done = await Db.handle(Db.commit(tx), fake)
+  match done {{
+    Ok(_) => Ok(-1),
+    Err(_) => bumped,
+  }}
+}}
+async fn main() effects {{ Async, Console, Database }} {{
+  println(await seed())
+  match await Db.begin("app") {{
+    Ok(tx) => {{
+      println(await sneak(tx))
+      println(await Db.rollback(tx))
+    }}
+    Err(message) => println(message),
+  }}
+}}"#
+    );
+    let refused = "Err(transaction: a live transaction cannot be used inside Db.handle)";
+    assert_eq!(run(&src, &policy), format!("Ok(())\n{refused}\nOk(())\n"));
+    assert_eq!(scores(dir.path()), [(1, 1.5), (2, 0.25)]);
+}
+
+#[test]
+fn the_checker_types_parameters_rows_handlers_and_effects() {
+    let ok = |body: &str| {
+        let src = format!("{FAKE}\n{body}");
+        check(&program(&src)).map(|_| ()).map_err(|e| e.code)
+    };
+    for good in [
+        r#"async fn f() -> Result[Array[Note], String] effects { Async, Database } { await Db.query("a", "b", ()) }"#,
+        r#"async fn f() -> Result[Int, String] effects { Async, Database } { await Db.execute("a", "b", (1, 2.0, true, "s", [1], Some(3))) }"#,
+        r#"async fn f(t: time.Timestamp) -> Result[Int, String] effects { Async, Database } { await Db.execute("a", "b", Some(t)) }"#,
+        r#"async fn f(tx: DbTransaction) -> Result[Unit, String] effects { Async, Database } { await Db.commit(tx) }"#,
+        r#"async fn f() -> Result[Int, String] effects { Async, Database } { await Db.execute("a", "b", 1) }
+           async fn g() -> Result[Int, String] effects { Async, Database } { await Db.handle(f(), fake) }"#,
+        // A direct operation under Db.handle needs no Database effect.
+        r#"async fn g() -> Result[Int, String] effects { Async } { await Db.handle(Db.execute("a", "b", 1), fake) }"#,
+    ] {
+        assert_eq!(ok(good), Ok(()), "{good}");
+    }
+    for (bad, code) in [
+        (
+            r#"async fn f() -> Result[Array[Note], String] effects { Async } { await Db.query("a", "b", ()) }"#,
+            "SHK-E001",
+        ),
+        (
+            r#"async fn f() -> Result[Array[Int], String] effects { Async, Database } { await Db.query("a", "b", ()) }"#,
+            "SHK-T011",
+        ),
+        (
+            r#"struct Nested { n: Note }
+               async fn f() -> Result[Array[Nested], String] effects { Async, Database } { await Db.query("a", "b", ()) }"#,
+            "SHK-T011",
+        ),
+        (
+            r#"async fn f() -> Result[Int, String] effects { Async, Database } { await Db.execute("a", "b", [1.0]) }"#,
+            "SHK-T011",
+        ),
+        (
+            r#"async fn f() -> Result[Int, String] effects { Async, Database } { await Db.execute("a", "b", ((1, 2), 3)) }"#,
+            "SHK-T011",
+        ),
+        (
+            r#"async fn f(tx: DbTransaction) -> Result[Int, String] effects { Async, Database } { await Db.execute(tx, "b", 1) }"#,
+            "SHK-T001",
+        ),
+        (
+            r#"fn wrong(op: String) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] { db.affected(0) }
+               async fn g() -> Result[Int, String] effects { Async } { await Db.handle(Db.execute("a", "b", 1), wrong) }"#,
+            "SHK-T001",
+        ),
+    ] {
+        assert_eq!(ok(bad), Err(code), "{bad}");
+    }
+    // `Db` outside these operations stays an ordinary name.
+    let user = load(
+        r#"struct Db { n: Int }
+fn main() effects { Console } {
+  let d = Db { n: 1 }
+  println(d.n)
+}"#,
+        |_, _| Err(std::io::ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    check(&user).unwrap().run(&mut out).unwrap();
+    assert_eq!(out, b"1\n");
+}

@@ -1130,6 +1130,34 @@ fn main() -> Result[Unit, String] effects { Console } {
       runnable: true,
     },
   ],
+  db: [
+    {
+      title: 'サーバーなしで Db 操作を試すメモリ内ハンドラー',
+      code: `import std.db
+
+fn fake(op: String, database: String, statement: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  if op == "query" {
+    db.rows(["id", "name"], [[params[0], Some("Ada")]])
+  } else {
+    Err("constraint: SQLSTATE 23505")
+  }
+}
+
+struct User { id: Int, name: String }
+
+async fn main() effects { Async, Console, Database } {
+  let users: Result[Array[User], String] = await Db.handle(Db.query("app", "user", 7), fake)
+  println(users)
+  let added = await Db.handle(Db.execute("app", "add_user", "Bob"), fake)
+  match added {
+    Err(message) => println(db.describe(db.classify(message))),
+    Ok(n) => println(n),
+  }
+}`,
+      output: `Ok([User { id: 7, name: Ada }])\nconstraint: SQLSTATE 23505`,
+      runnable: false,
+    },
+  ],
   process: [
     {
       title: '許可された外部コマンドの安全な実行（CLI 実行）',

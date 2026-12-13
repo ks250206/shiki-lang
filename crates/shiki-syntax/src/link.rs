@@ -56,6 +56,7 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.net", include_str!("../std/net.shiki")),
     ("std.sync", include_str!("../std/sync.shiki")),
     ("std.sql", include_str!("../std/sql.shiki")),
+    ("std.db", include_str!("../std/db.shiki")),
     ("std.uncertain", include_str!("../std/uncertain.shiki")),
     ("std.optimize", include_str!("../std/optimize.shiki")),
     ("std.geometry", include_str!("../std/geometry.shiki")),
@@ -109,6 +110,10 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.protobuf", include_str!("../std/protobuf.shiki")),
     ("std.proof.int", include_str!("../std/proof/int.shiki")),
     ("std.proof.array", include_str!("../std/proof/array.shiki")),
+    ("std.scpi", include_str!("../std/scpi.shiki")),
+    ("std.modbus", include_str!("../std/modbus.shiki")),
+    ("std.mqtt", include_str!("../std/mqtt.shiki")),
+    ("std.opcua", include_str!("../std/opcua.shiki")),
 ];
 
 /// Provide the standard modules only when normal resolution found no

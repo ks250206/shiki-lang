@@ -155,3 +155,38 @@ async fn save() -> Result[Array[Sample], String] effects { Async, Database } {
 - ロック待ちや計算の途中で中止を検知したら未確定の変更を取り消します。確定直後に期限を迎えた場合、変更はすでに保存されている可能性があります。追加処理を再実行する前に記録を確認してください。
 - 登録した操作は、呼び出し側が異なる引数を選んで何度も実行できます。許可する文とテーブルの制約を確認してください。集計だけを許可する場合は `transactions` に `summary` だけを残します。
 - SQLite はデータベースと同じディレクトリにジャーナルなどを作ることがあります。信頼できる専用ディレクトリ内の既存ファイルを使ってください。シンボリックリンクは指定できません。
+
+## ドライバー共通の Db 操作（SQLite・PostgreSQL）
+
+`Db.query`、`Db.execute`、`Db.begin`、`Db.query_in`、`Db.execute_in`、`Db.commit`、`Db.rollback` は、ポリシーの `databases` に登録したデータベースと文名だけを受け付けます。ドライバーは SQLite と PostgreSQL です。どのドライバーでも任意の SQL 文字列は実行できません。パラメータには `Int`、`F64`、`Bool`、`String`、バイト列の `Array[Int]`、`std.time.Timestamp`、NULL を表す `Option[T]` を使えます。結果の行は構造体の各フィールドに列名で対応づけて復号します。PostgreSQL は TLS、SCRAM-SHA-256 認証、上限付きの接続プールを使います。ポリシーの書式は [ADR 0102](https://github.com/ks250206/shiki-lang/blob/main/specification/0102-database-trait-and-drivers.md) を参照してください。
+
+`Db.handle` を使うと、サーバーを用意せずにメモリ内のハンドラーが各操作に答えます。`std.db` の `classify` は、失敗を `DbError` の種類（`Constraint`、`Conflict` など）に分けます。
+
+```shiki
+import std.db
+
+fn fake(op: String, database: String, statement: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  if op == "query" {
+    db.rows(["id", "name"], [[params[0], Some("Ada")]])
+  } else {
+    Err("constraint: SQLSTATE 23505")
+  }
+}
+
+struct User { id: Int, name: String }
+
+async fn main() effects { Async, Console, Database } {
+  let users: Result[Array[User], String] = await Db.handle(Db.query("app", "user", 7), fake)
+  println(users)
+  let added = await Db.handle(Db.execute("app", "add_user", "Bob"), fake)
+  match added {
+    Err(message) => println(db.describe(db.classify(message))),
+    Ok(n) => println(n),
+  }
+}
+```
+
+```text title="実行結果"
+Ok([User { id: 7, name: Ada }])
+constraint: SQLSTATE 23505
+```

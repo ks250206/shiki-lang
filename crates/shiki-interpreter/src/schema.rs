@@ -3,6 +3,9 @@ use crate::{Ty, codec::Shape, types::Globals};
 use shiki_syntax::{Diagnostic, Fallible, Literal, Name, Span, TUPLE};
 use std::collections::BTreeMap;
 
+/// The record name of `std.time.Timestamp`, an instant in SQL (ADR 0102).
+pub(crate) const TIMESTAMP: &str = "std::time::Timestamp";
+
 impl Globals<'_> {
     // SQL and other codecs retain their existing field mappings. The CSV
     // adapter consumes these labels; JSON carries its own wire form.
@@ -153,6 +156,29 @@ impl Shape {
                     t,
                     Self::Int | Self::Float | Self::Bool | Self::Text | Self::Char
                 ) || blobs && matches!(t, Self::Array(item) if matches!(**item, Self::Int))
+            })
+    }
+
+    /// `Db.query` rows (ADR 0102): `is_table` plus `time.Timestamp` fields.
+    pub(crate) fn is_db_table(&self) -> bool {
+        let Self::Array(row) = self else {
+            return false;
+        };
+        let Self::Record(_, fields, _) = row.as_ref() else {
+            return false;
+        };
+        !fields.is_empty()
+            && fields.values().all(|ty| {
+                let t = if let Self::Maybe(t) = ty {
+                    t.as_ref()
+                } else {
+                    ty
+                };
+                matches!(
+                    t,
+                    Self::Int | Self::Float | Self::Bool | Self::Text | Self::Char
+                ) || matches!(t, Self::Array(item) if matches!(**item, Self::Int))
+                    || matches!(t, Self::Record(name, _, _) if name == TIMESTAMP)
             })
     }
 
