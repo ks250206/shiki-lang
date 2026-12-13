@@ -107,3 +107,108 @@ impl Solution {
     Ok(self.relative_residual <= tol)
   }
 }
+
+// --- Sparse direct solvers with fill-reducing ordering (ADR 0097) ---
+
+// Fill-reducing symmetric ordering for sparse direct factorizations.
+pub enum Ordering { Natural, Rcm, MinDegree }
+
+pub fn ordering_code(ordering: Ordering) -> Int {
+  match ordering {
+    Natural => 0,
+    Rcm => 1,
+    MinDegree => 2,
+  }
+}
+
+// Sparse Cholesky factorization P A P^T = L L^T for symmetric positive-definite matrices.
+pub struct CholeskyFactor {
+  pub l: CSR,
+  pub perm: Array[Int],
+  pub nnz_a: Int,
+  pub nnz_l: Int,
+}
+
+// Sparse LU factorization P_r A P_c = L U with partial pivoting.
+pub struct LuFactor {
+  pub l: CSR,
+  pub u: CSR,
+  pub row_perm: Array[Int],
+  pub col_perm: Array[Int],
+  pub nnz_a: Int,
+  pub nnz_lu: Int,
+}
+
+pub fn ordering_permutation(a: CSR, ordering: Ordering) -> Result[Array[Int], String] {
+  Linear.sparse_ordering(parts(a), ordering_code(ordering))
+}
+
+// Sparse Cholesky factorization with minimum-degree fill-reducing ordering.
+pub fn cholesky(a: CSR) -> Result[CholeskyFactor, String] {
+  cholesky_with(a, MinDegree)
+}
+
+pub fn cholesky_with(a: CSR, ordering: Ordering) -> Result[CholeskyFactor, String] {
+  let (p, j, x, perm) = Linear.sparse_cholesky(parts(a), ordering_code(ordering))?
+  let l = CSR { rows: a.rows, cols: a.cols, offsets: p, columns: j, values: x }
+  Ok(CholeskyFactor { l: l, perm: perm, nnz_a: a.values.len(), nnz_l: x.len() })
+}
+
+pub fn cholesky_solve(f: CholeskyFactor, b: Array[F64]) -> Result[Array[F64], String] {
+  Linear.sparse_cholesky_solve(parts(f.l), f.perm, b)
+}
+
+// One-shot direct solve for symmetric positive-definite sparse systems via sparse Cholesky.
+pub fn solve_spd(a: CSR, b: Array[F64]) -> Result[Array[F64], String] {
+  let f = cholesky(a)?
+  cholesky_solve(f, b)
+}
+
+// Sparse LU factorization with partial pivoting and minimum-degree fill-reducing ordering.
+pub fn lu(a: CSR) -> Result[LuFactor, String] {
+  lu_with(a, MinDegree)
+}
+
+pub fn lu_with(a: CSR, ordering: Ordering) -> Result[LuFactor, String] {
+  let (lp, lj, lx, up, uj, ux, rp, cp) = Linear.sparse_lu(parts(a), ordering_code(ordering))?
+  let l = CSR { rows: a.rows, cols: a.cols, offsets: lp, columns: lj, values: lx }
+  let u = CSR { rows: a.rows, cols: a.cols, offsets: up, columns: uj, values: ux }
+  Ok(LuFactor {
+    l: l,
+    u: u,
+    row_perm: rp,
+    col_perm: cp,
+    nnz_a: a.values.len(),
+    nnz_lu: lx.len() + ux.len(),
+  })
+}
+
+pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
+  Linear.sparse_lu_solve(parts(f.l), parts(f.u), f.row_perm, f.col_perm, b)
+}
+
+// One-shot direct solve for general square sparse systems via sparse LU with partial pivoting.
+pub fn solve(a: CSR, b: Array[F64]) -> Result[Array[F64], String] {
+  let f = lu(a)?
+  lu_solve(f, b)
+}
+
+impl CholeskyFactor {
+  pub fn solve(self: Self, b: Array[F64]) -> Result[Array[F64], String] {
+    cholesky_solve(self, b)
+  }
+
+  pub fn fill_ratio(self: Self) -> F64 {
+    if self.nnz_a == 0 { 0.0 } else { self.nnz_l.to_f64() / self.nnz_a.to_f64() }
+  }
+}
+
+impl LuFactor {
+  pub fn solve(self: Self, b: Array[F64]) -> Result[Array[F64], String] {
+    lu_solve(self, b)
+  }
+
+  pub fn fill_ratio(self: Self) -> F64 {
+    if self.nnz_a == 0 { 0.0 } else { self.nnz_lu.to_f64() / self.nnz_a.to_f64() }
+  }
+}

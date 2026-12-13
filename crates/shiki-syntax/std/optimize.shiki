@@ -508,3 +508,627 @@ pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Resu
   }
   Err("simplex iteration limit exceeded")
 }
+
+// --- Bound-constrained L-BFGS-B and Constrained Optimization (ADR 0097) ---
+
+pub struct LbfgsbOptions {
+  pub tol: F64,
+  pub max_iter: Int,
+  pub history: Int,
+  invariant tol > 0.0 && max_iter >= 1 && max_iter <= 50000 && history >= 1 && history <= 64
+}
+
+pub fn default_lbfgsb_options() -> LbfgsbOptions {
+  LbfgsbOptions.try_from(1e-8, 500, 10).unwrap()
+}
+
+pub struct ConstrainedOptions {
+  pub tol: F64,
+  pub constraint_tol: F64,
+  pub max_outer_iter: Int,
+  pub max_inner_iter: Int,
+  pub initial_penalty: F64,
+  pub penalty_growth: F64,
+  invariant tol > 0.0 && constraint_tol > 0.0 && max_outer_iter >= 1 && max_outer_iter <= 500 && max_inner_iter >= 1 && max_inner_iter <= 50000 && initial_penalty > 0.0 && penalty_growth > 1.0
+}
+
+pub fn default_constrained_options() -> ConstrainedOptions {
+  ConstrainedOptions.try_from(1e-7, 1e-7, 50, 300, 1.0, 5.0).unwrap()
+}
+
+pub struct ConstrainedResult {
+  pub x: Array[F64],
+  pub value: F64,
+  pub eq_multipliers: Array[F64],
+  pub ineq_multipliers: Array[F64],
+  pub max_violation: F64,
+  pub iterations: Int,
+  invariant iterations >= 0
+}
+
+fn project_box(x: Array[F64], lower: Array[F64], upper: Array[F64]) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for i in 0..<x.len() {
+    let v = x[i]
+    let lo = lower[i]
+    let hi = upper[i]
+    let clamped = if v < lo { lo } else if v > hi { hi } else { v }
+    out = out.push(clamped)
+  }
+  out
+}
+
+fn projected_grad_inf(x: Array[F64], g: Array[F64], lower: Array[F64], upper: Array[F64]) -> F64 {
+  let mut mx = 0.0
+  for i in 0..<x.len() {
+    let target = x[i] - g[i]
+    let lo = lower[i]
+    let hi = upper[i]
+    let proj = if target < lo { lo } else if target > hi { hi } else { target }
+    let diff = (proj - x[i]).abs()
+    if diff > mx { mx = diff }
+  }
+  mx
+}
+
+fn vec_dot_free(a: Array[F64], b: Array[F64], active: Array[Bool]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<a.len() {
+    if !active[i] { s += a[i] * b[i] }
+  }
+  s
+}
+
+fn vec_norm_free(a: Array[F64], active: Array[Bool]) -> F64 {
+  vec_dot_free(a, a, active).sqrt()
+}
+
+fn check_box_inputs(x0: Array[F64], lower: Array[F64], upper: Array[F64]) -> Result[Unit, String] {
+  let n = x0.len()
+  if n == 0 || n > 4096 {
+    return Err("optimization dimension must be in 1..=4096")
+  }
+  if lower.len() != n || upper.len() != n {
+    return Err("bounds must match initial point dimension")
+  }
+  for i in 0..<n {
+    let lo = lower[i]
+    let hi = upper[i]
+    if !x0[i].is_finite() || !(lo <= hi) || (lo > 0.0 && !lo.is_finite()) || (hi < 0.0 && !hi.is_finite()) {
+      return Err("invalid initial point or bounds")
+    }
+  }
+  Ok(())
+}
+
+// Core Bertsekas-projected two-loop L-BFGS-B solver.
+// Returns (x, fx, pg_inf, iterations, converged).
+fn lbfgsb_core(
+  eval_f: fn(Array[F64]) -> Result[F64, String],
+  eval_vg: fn(Array[F64]) -> Result[(F64, Array[F64]), String],
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  tol: F64,
+  max_iter: Int,
+  history: Int,
+) -> Result[(Array[F64], F64, F64, Int, Bool), String] {
+  check_box_inputs(x0, lower, upper)?
+  let n = x0.len()
+  let mut x = project_box(x0, lower, upper)
+  let (fx0, g0) = eval_vg(x)?
+  if !fx0.is_finite() || g0.len() != n {
+    return Err("non-finite objective or gradient dimension mismatch")
+  }
+  for gv in g0 {
+    if !gv.is_finite() { return Err("non-finite gradient") }
+  }
+  let mut fx = fx0
+  let mut g = g0
+  let mut s_hist: Array[Array[F64]] = []
+  let mut y_hist: Array[Array[F64]] = []
+  let mut used = 0
+
+  for iter in 1..=max_iter {
+    let pg = projected_grad_inf(x, g, lower, upper)
+    if pg <= tol {
+      return Ok((x, fx, pg, iter - 1, true))
+    }
+    used = iter
+
+    // Identify binding (active) box constraints at x (Bertsekas active-set margin).
+    let mut active: Array[Bool] = []
+    for i in 0..<n {
+      let eps_b = (1e-12 * (1.0 + x[i].abs())).min(pg)
+      let fixed = lower[i] == upper[i]
+      let at_lo = x[i] <= lower[i] + eps_b && g[i] > 0.0
+      let at_hi = x[i] >= upper[i] - eps_b && g[i] < 0.0
+      active = active.push(fixed || at_lo || at_hi)
+    }
+
+    // Two-loop L-BFGS recursion restricted to the free variables.
+    let m = s_hist.len()
+    let mut q: Array[F64] = []
+    for i in 0..<n {
+      q = q.push(if active[i] { 0.0 } else { g[i] })
+    }
+    let mut rhos: Array[F64] = []
+    let mut alphas: Array[F64] = []
+    for _ in 0..<m {
+      rhos = rhos.push(0.0)
+      alphas = alphas.push(0.0)
+    }
+    let mut gamma = 1.0
+    let mut has_gamma = false
+    let mut k = m - 1
+    while k >= 0 {
+      let sk = s_hist[k]
+      let yk = y_hist[k]
+      let sy = vec_dot_free(sk, yk, active)
+      let sn = vec_norm_free(sk, active)
+      let yn = vec_norm_free(yk, active)
+      if sy > 1e-14 * sn * yn && yn > 0.0 {
+        let rho = 1.0 / sy
+        rhos[k] = rho
+        let a = rho * vec_dot_free(sk, q, active)
+        alphas[k] = a
+        for i in 0..<n {
+          if !active[i] { q[i] -= a * yk[i] }
+        }
+        if !has_gamma {
+          gamma = (sy / (yn * yn)).clamp(1e-12, 1e12)
+          has_gamma = true
+        }
+      }
+      k -= 1
+    }
+    let mut r: Array[F64] = []
+    for i in 0..<n {
+      r = r.push(if active[i] { 0.0 } else { gamma * q[i] })
+    }
+    for j in 0..<m {
+      let rho = rhos[j]
+      if rho > 0.0 {
+        let sj = s_hist[j]
+        let yj = y_hist[j]
+        let b = rho * vec_dot_free(yj, r, active)
+        let coeff = alphas[j] - b
+        for i in 0..<n {
+          if !active[i] { r[i] += sj[i] * coeff }
+        }
+      }
+    }
+
+    let mut d: Array[F64] = []
+    for i in 0..<n {
+      d = d.push(if active[i] { 0.0 } else { -r[i] })
+    }
+    let mut used_lbfgs = m > 0
+    if vec_dot(g, d) >= 0.0 {
+      used_lbfgs = false
+      for i in 0..<n {
+        d[i] = if active[i] { 0.0 } else { -g[i] }
+      }
+    }
+
+    // Projected Armijo backtracking line search along x(alpha) = proj(x + alpha * d).
+    let mut accepted = false
+    let mut x_next = x
+    let mut f_next = fx
+    let mut accepted_alpha = 1.0
+    let mut hit_bound = false
+    for attempt in 0..<2 {
+      if attempt == 1 {
+        if !used_lbfgs { break }
+        // Reset L-BFGS memory and retry with projected steepest descent.
+        s_hist = []
+        y_hist = []
+        used_lbfgs = false
+        for i in 0..<n {
+          d[i] = if active[i] { 0.0 } else { -g[i] }
+        }
+      }
+      let mut alpha = 1.0
+      for _ls in 0..<60 {
+        let mut trial: Array[F64] = []
+        let mut clipped = false
+        for i in 0..<n {
+          let raw = x[i] + alpha * d[i]
+          let lo = lower[i]
+          let hi = upper[i]
+          let clamped = if raw < lo {
+            clipped = true
+            lo
+          } else if raw > hi {
+            clipped = true
+            hi
+          } else {
+            raw
+          }
+          trial = trial.push(clamped)
+        }
+        let mut g_dx = 0.0
+        for i in 0..<n { g_dx += g[i] * (trial[i] - x[i]) }
+        if g_dx < 0.0 {
+          match eval_f(trial) {
+            Ok(f_cand) => {
+              if f_cand.is_finite() && f_cand <= fx + 1e-4 * g_dx {
+                x_next = trial
+                f_next = f_cand
+                accepted_alpha = alpha
+                hit_bound = clipped
+                accepted = true
+                break
+              }
+            },
+            Err(_e) => (),
+          }
+        }
+        alpha *= 0.5
+        if alpha < 1e-16 { break }
+      }
+      if accepted { break }
+    }
+
+    if !accepted {
+      let pg_now = projected_grad_inf(x, g, lower, upper)
+      return Ok((x, fx, pg_now, iter, pg_now <= 10.0 * tol))
+    }
+
+    let (fn_val0, g_next0) = eval_vg(x_next)?
+    if !fn_val0.is_finite() || g_next0.len() != n {
+      return Err("non-finite objective or gradient dimension mismatch")
+    }
+    let mut fn_val = fn_val0
+    let mut g_next = g_next0
+    for gv in g_next {
+      if !gv.is_finite() { return Err("non-finite gradient") }
+    }
+
+    // Wolfe curvature expansion: if alpha == 1.0 stayed strictly interior and the
+    // directional slope is still strongly negative (typical in curved valleys when
+    // gamma came from a steep direction), expand alpha to satisfy weak Wolfe.
+    let slope0 = vec_dot(g, d)
+    if accepted_alpha == 1.0 && !hit_bound && slope0 < 0.0 && vec_dot(g_next, d) < 0.9 * slope0 {
+      let mut a_lo = 1.0
+      for _exp in 0..<16 {
+        let a_hi = a_lo * 2.0
+        let mut x_hi: Array[F64] = []
+        let mut clipped_hi = false
+        for i in 0..<n {
+          let raw = x[i] + a_hi * d[i]
+          let lo = lower[i]
+          let hi = upper[i]
+          let clamped = if raw < lo {
+            clipped_hi = true
+            lo
+          } else if raw > hi {
+            clipped_hi = true
+            hi
+          } else {
+            raw
+          }
+          x_hi = x_hi.push(clamped)
+        }
+        let mut g_dx_hi = 0.0
+        for i in 0..<n { g_dx_hi += g[i] * (x_hi[i] - x[i]) }
+        let f_hi_ok = match eval_f(x_hi) {
+          Ok(f_hi) => f_hi.is_finite() && g_dx_hi < 0.0 && f_hi <= fx + 1e-4 * g_dx_hi && f_hi < fn_val,
+          Err(_e) => false,
+        }
+        if !f_hi_ok {
+          // Bracket found: bisect [a_lo, a_hi] for a point satisfying Wolfe curvature.
+          let mut b_lo = a_lo
+          let mut b_hi = a_hi
+          for _z in 0..<12 {
+            let mid = 0.5 * (b_lo + b_hi)
+            let mut xm: Array[F64] = []
+            for i in 0..<n {
+              let raw = x[i] + mid * d[i]
+              let lo = lower[i]
+              let hi = upper[i]
+              let clamped = if raw < lo { lo } else if raw > hi { hi } else { raw }
+              xm = xm.push(clamped)
+            }
+            let mut g_dx_m = 0.0
+            for i in 0..<n { g_dx_m += g[i] * (xm[i] - x[i]) }
+            let fm_ok = match eval_f(xm) {
+              Ok(fm) => fm.is_finite() && g_dx_m < 0.0 && fm <= fx + 1e-4 * g_dx_m && fm < fn_val,
+              Err(_e) => false,
+            }
+            if !fm_ok {
+              b_hi = mid
+            } else {
+              match eval_vg(xm) {
+                Ok((fm_val, gm)) => {
+                  let mut gm_ok = fm_val.is_finite() && gm.len() == n
+                  for gv in gm { if !gv.is_finite() { gm_ok = false } }
+                  if !gm_ok {
+                    b_hi = mid
+                  } else {
+                    x_next = xm
+                    fn_val = fm_val
+                    g_next = gm
+                    b_lo = mid
+                    if vec_dot(g_next, d) >= 0.9 * slope0 { break }
+                  }
+                },
+                Err(_e) => { b_hi = mid },
+              }
+            }
+          }
+          break
+        }
+        match eval_vg(x_hi) {
+          Ok((fhi_val, ghi)) => {
+            let mut ghi_ok = fhi_val.is_finite() && ghi.len() == n
+            for gv in ghi { if !gv.is_finite() { ghi_ok = false } }
+            if !ghi_ok { break }
+            x_next = x_hi
+            fn_val = fhi_val
+            g_next = ghi
+            a_lo = a_hi
+            if clipped_hi || vec_dot(g_next, d) >= 0.9 * slope0 { break }
+          },
+          Err(_e) => { break },
+        }
+      }
+    }
+    let mut s_vec: Array[F64] = []
+    let mut y_vec: Array[F64] = []
+    for i in 0..<n {
+      s_vec = s_vec.push(x_next[i] - x[i])
+      y_vec = y_vec.push(g_next[i] - g[i])
+    }
+    let sy = vec_dot(s_vec, y_vec)
+    let sn = vec_norm(s_vec)
+    let yn = vec_norm(y_vec)
+    if sy > 1e-14 * sn * yn {
+      if s_hist.len() >= history {
+        s_hist = s_hist.slice(1, s_hist.len()).unwrap_or([])
+        y_hist = y_hist.slice(1, y_hist.len()).unwrap_or([])
+      }
+      s_hist = s_hist.push(s_vec)
+      y_hist = y_hist.push(y_vec)
+    }
+
+    x = x_next
+    fx = fn_val
+    g = g_next
+    let pg_next = projected_grad_inf(x, g, lower, upper)
+    if pg_next <= tol {
+      return Ok((x, fx, pg_next, iter, true))
+    }
+  }
+  let pg_final = projected_grad_inf(x, g, lower, upper)
+  Ok((x, fx, pg_final, used, pg_final <= tol))
+}
+
+// Bound-constrained L-BFGS-B minimization using Shiki reverse-mode automatic differentiation.
+pub fn lbfgsb(
+  f: fn(Array[F64]) -> F64,
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  opts: LbfgsbOptions,
+) -> Result[OptResult, String] {
+  let eval_f = fn(x: Array[F64]) -> Result[F64, String] { Ok(f(x)) }
+  let eval_vg = fn(x: Array[F64]) -> Result[(F64, Array[F64]), String] { x.value_and_grad(f) }
+  let (x, fx, _pg, iters, converged) = lbfgsb_core(
+    eval_f, eval_vg, x0, lower, upper, opts.tol, opts.max_iter, opts.history,
+  )?
+  if !converged {
+    return Err("lbfgsb did not converge within max_iter")
+  }
+  OptResult.try_from(x, fx, iters)
+}
+
+// Bound-constrained L-BFGS-B minimization with a user-supplied gradient function.
+pub fn lbfgsb_with_grad(
+  f: fn(Array[F64]) -> F64,
+  grad_f: fn(Array[F64]) -> Array[F64],
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  opts: LbfgsbOptions,
+) -> Result[OptResult, String] {
+  let eval_f = fn(x: Array[F64]) -> Result[F64, String] { Ok(f(x)) }
+  let eval_vg = fn(x: Array[F64]) -> Result[(F64, Array[F64]), String] {
+    let v = f(x)
+    let g = grad_f(x)
+    if g.len() != x.len() { return Err("gradient dimension mismatch") }
+    Ok((v, g))
+  }
+  let (x, fx, _pg, iters, converged) = lbfgsb_core(
+    eval_f, eval_vg, x0, lower, upper, opts.tol, opts.max_iter, opts.history,
+  )?
+  if !converged {
+    return Err("lbfgsb did not converge within max_iter")
+  }
+  OptResult.try_from(x, fx, iters)
+}
+
+fn constrained_core(
+  f: fn(Array[F64]) -> F64,
+  grad_f_eval: fn(Array[F64]) -> Result[(F64, Array[F64]), String],
+  eq: Array[fn(Array[F64]) -> F64],
+  eq_vg: Array[fn(Array[F64]) -> Result[(F64, Array[F64]), String]],
+  ineq: Array[fn(Array[F64]) -> F64],
+  ineq_vg: Array[fn(Array[F64]) -> Result[(F64, Array[F64]), String]],
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  opts: ConstrainedOptions,
+) -> Result[ConstrainedResult, String] {
+  check_box_inputs(x0, lower, upper)?
+  let n = x0.len()
+  let m_eq = eq.len()
+  let m_ineq = ineq.len()
+  if m_eq > 256 || m_ineq > 256 {
+    return Err("at most 256 equality and 256 inequality constraints are supported")
+  }
+  let mut x = project_box(x0, lower, upper)
+  let mut lam: Array[F64] = []
+  for _ in 0..<m_eq { lam = lam.push(0.0) }
+  let mut mu: Array[F64] = []
+  for _ in 0..<m_ineq { mu = mu.push(0.0) }
+  let mut rho = opts.initial_penalty
+  let mut prev_viol = 1.0e300
+  let mut total_iters = 0
+
+  for outer in 1..=opts.max_outer_iter {
+    let cur_lam = lam
+    let cur_mu = mu
+    let cur_rho = rho
+    let aug_f = fn(pt: Array[F64]) -> Result[F64, String] {
+      let mut val = f(pt)
+      if !val.is_finite() { return Err("non-finite objective") }
+      for j in 0..<m_eq {
+        let hj = eq[j](pt)
+        if !hj.is_finite() { return Err("non-finite equality constraint") }
+        val += cur_lam[j] * hj + 0.5 * cur_rho * hj * hj
+      }
+      for k in 0..<m_ineq {
+        let gk = ineq[k](pt)
+        if !gk.is_finite() { return Err("non-finite inequality constraint") }
+        let shifted = cur_mu[k] + cur_rho * gk
+        let pos = if shifted > 0.0 { shifted } else { 0.0 }
+        val += (pos * pos - cur_mu[k] * cur_mu[k]) / (2.0 * cur_rho)
+      }
+      Ok(val)
+    }
+    let aug_vg = fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] {
+      let (fv, gf) = grad_f_eval(pt)?
+      if !fv.is_finite() || gf.len() != n {
+        return Err("non-finite objective or gradient dimension mismatch")
+      }
+      let mut val = fv
+      let mut grad = gf
+      for j in 0..<m_eq {
+        let (hj, gh) = eq_vg[j](pt)?
+        if !hj.is_finite() || gh.len() != n {
+          return Err("non-finite equality constraint or gradient mismatch")
+        }
+        val += cur_lam[j] * hj + 0.5 * cur_rho * hj * hj
+        let w = cur_lam[j] + cur_rho * hj
+        for i in 0..<n { grad[i] += w * gh[i] }
+      }
+      for k in 0..<m_ineq {
+        let gk = ineq[k](pt)
+        if !gk.is_finite() { return Err("non-finite inequality constraint") }
+        let shifted = cur_mu[k] + cur_rho * gk
+        if shifted > 0.0 {
+          let (_gk2, gg) = ineq_vg[k](pt)?
+          if gg.len() != n { return Err("inequality constraint gradient dimension mismatch") }
+          val += (shifted * shifted - cur_mu[k] * cur_mu[k]) / (2.0 * cur_rho)
+          for i in 0..<n { grad[i] += shifted * gg[i] }
+        } else {
+          val -= (cur_mu[k] * cur_mu[k]) / (2.0 * cur_rho)
+        }
+      }
+      Ok((val, grad))
+    }
+
+    let inner_tol = if prev_viol <= 10.0 * opts.constraint_tol {
+      opts.tol
+    } else {
+      opts.tol.max(1e-2 / (cur_rho.sqrt() * outer.to_f64()))
+    }
+    let (x_next, _aug_val, pg_inf, iters, _conv) = lbfgsb_core(
+      aug_f, aug_vg, x, lower, upper, inner_tol, opts.max_inner_iter, 10,
+    )?
+    x = x_next
+    total_iters += iters
+
+    // Evaluate primal constraint violation, complementarity, and update PHR multipliers.
+    let mut viol = 0.0
+    for j in 0..<m_eq {
+      let hj = eq[j](x)
+      if !hj.is_finite() { return Err("non-finite equality constraint") }
+      if hj.abs() > viol { viol = hj.abs() }
+      lam[j] = (lam[j] + cur_rho * hj).clamp(-1e12, 1e12)
+    }
+    let mut compl = 0.0
+    let mut max_mu = 0.0
+    for k in 0..<m_ineq {
+      let gk = ineq[k](x)
+      if !gk.is_finite() { return Err("non-finite inequality constraint") }
+      if gk > viol { viol = gk }
+      let next_mu = (mu[k] + cur_rho * gk).max(0.0).min(1e12)
+      mu[k] = next_mu
+      if next_mu > max_mu { max_mu = next_mu }
+      let c = (next_mu * gk).abs()
+      if c > compl { compl = c }
+    }
+
+    if viol <= opts.constraint_tol && compl <= opts.constraint_tol * (1.0 + max_mu) && pg_inf <= opts.tol * 10.0 {
+      let obj_val = f(x)
+      if !obj_val.is_finite() { return Err("non-finite objective at solution") }
+      return ConstrainedResult.try_from(x, obj_val, lam, mu, viol, total_iters)
+    }
+
+    if viol > 0.25 * prev_viol && viol > opts.constraint_tol {
+      rho = (rho * opts.penalty_growth).min(1e12)
+    }
+    prev_viol = viol
+  }
+  Err("minimize_constrained did not converge within max_outer_iter")
+}
+
+// Equality/inequality + box constrained optimization via Powell-Hestenes-Rockafellar
+// Augmented Lagrangian solved over L-BFGS-B, using Shiki autodiff for all gradients.
+// Equality constraints satisfy `eq[j](x) == 0`; inequality constraints satisfy `ineq[k](x) <= 0`.
+pub fn minimize_constrained(
+  f: fn(Array[F64]) -> F64,
+  eq: Array[fn(Array[F64]) -> F64],
+  ineq: Array[fn(Array[F64]) -> F64],
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  opts: ConstrainedOptions,
+) -> Result[ConstrainedResult, String] {
+  let grad_f_eval = fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] { pt.value_and_grad(f) }
+  let mut eq_vg: Array[fn(Array[F64]) -> Result[(F64, Array[F64]), String]] = []
+  for h in eq {
+    let hf = h
+    eq_vg = eq_vg.push(fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] { pt.value_and_grad(hf) })
+  }
+  let mut ineq_vg: Array[fn(Array[F64]) -> Result[(F64, Array[F64]), String]] = []
+  for g in ineq {
+    let gf = g
+    ineq_vg = ineq_vg.push(fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] { pt.value_and_grad(gf) })
+  }
+  constrained_core(f, grad_f_eval, eq, eq_vg, ineq, ineq_vg, x0, lower, upper, opts)
+}
+
+// Equality/inequality + box constrained optimization with explicit user-supplied gradients.
+pub fn minimize_constrained_with_grad(
+  f: fn(Array[F64]) -> F64,
+  grad_f: fn(Array[F64]) -> Array[F64],
+  eq: Array[fn(Array[F64]) -> F64],
+  grad_eq: Array[fn(Array[F64]) -> Array[F64]],
+  ineq: Array[fn(Array[F64]) -> F64],
+  grad_ineq: Array[fn(Array[F64]) -> Array[F64]],
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  opts: ConstrainedOptions,
+) -> Result[ConstrainedResult, String] {
+  if grad_eq.len() != eq.len() || grad_ineq.len() != ineq.len() {
+    return Err("constraint gradient count must match constraint count")
+  }
+  let grad_f_eval = fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] { Ok((f(pt), grad_f(pt))) }
+  let mut eq_vg: Array[fn(Array[F64]) -> Result[(F64, Array[F64]), String]] = []
+  for j in 0..<eq.len() {
+    let hf = eq[j]
+    let gh = grad_eq[j]
+    eq_vg = eq_vg.push(fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] { Ok((hf(pt), gh(pt))) })
+  }
+  let mut ineq_vg: Array[fn(Array[F64]) -> Result[(F64, Array[F64]), String]] = []
+  for k in 0..<ineq.len() {
+    let gf = ineq[k]
+    let gg = grad_ineq[k]
+    ineq_vg = ineq_vg.push(fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] { Ok((gf(pt), gg(pt))) })
+  }
+  constrained_core(f, grad_f_eval, eq, eq_vg, ineq, ineq_vg, x0, lower, upper, opts)
+}

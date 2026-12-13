@@ -568,3 +568,846 @@ fn svd(a: Vec<f64>, rows: usize, cols: usize, scale: f64) -> Result<Factors, &'s
     }
     Err(CONVERGENCE)
 }
+
+#[allow(dead_code)]
+pub(super) struct ComplexEigen {
+    pub(super) values_re: Vec<f64>,
+    pub(super) values_im: Vec<f64>,
+    pub(super) vectors_re: Vec<f64>,
+    pub(super) vectors_im: Vec<f64>,
+}
+
+// Overflow-safe complex division (a + i b) / (c + i d) using Smith's formula.
+#[allow(dead_code)]
+fn cdiv(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    if c.abs() >= d.abs() {
+        let r = d / c;
+        let den = c + d * r;
+        ((a + b * r) / den, (b - a * r) / den)
+    } else {
+        let r = c / d;
+        let den = d + c * r;
+        ((a * r + b) / den, (b * r - a) / den)
+    }
+}
+
+// Canonicalize a 2x2 real block [a b; c d] via orthogonal similarity
+// G^T [a b; c d] G with G = [cs -sn; sn cs] (LAPACK DLANV2).
+// Returns (cs, sn, is_real_pair).
+#[allow(dead_code)]
+fn dlanv2(a: f64, b: f64, c: f64, d: f64) -> (f64, f64, bool) {
+    if c == 0.0 {
+        return (1.0, 0.0, true);
+    }
+    if b == 0.0 {
+        return (0.0, 1.0, true);
+    }
+    if a == d && (b >= 0.0) != (c >= 0.0) {
+        return (1.0, 0.0, false);
+    }
+    let temp = a - d;
+    let p = 0.5 * temp;
+    let bcmax = b.abs().max(c.abs());
+    let bcmis = b.abs().min(c.abs())
+        * (if b >= 0.0 { 1.0 } else { -1.0 })
+        * (if c >= 0.0 { 1.0 } else { -1.0 });
+    let scale = p.abs().max(bcmax);
+    let z = (p / scale) * p + (bcmax / scale) * bcmis;
+    if z >= 4.0 * f64::EPSILON {
+        let root = scale.sqrt() * z.sqrt();
+        let z1 = p + if p >= 0.0 { root } else { -root };
+        let tau = c.hypot(z1);
+        return (z1 / tau, c / tau, true);
+    }
+    let sigma = b + c;
+    let tau = sigma.hypot(temp);
+    let mut cs = (0.5 * (1.0 + sigma.abs() / tau)).sqrt();
+    let mut sn = -(p / (tau * cs)) * (if sigma >= 0.0 { 1.0 } else { -1.0 });
+    let aa = a * cs + b * sn;
+    let bb = -a * sn + b * cs;
+    let cc = c * cs + d * sn;
+    let dd = -c * sn + d * cs;
+    let b1 = bb * cs + dd * sn;
+    let c1 = -aa * sn + cc * cs;
+    if c1 != 0.0 && (b1 == 0.0 || (b1 > 0.0) == (c1 > 0.0)) {
+        // Real eigenvalues that nearly coalesced (or lower-triangular defective [m 0; c1 m]):
+        // triangularize [m b1; c1 m].
+        let (cs2, sn2) = if b1 == 0.0 {
+            (0.0, 1.0)
+        } else {
+            let ab = b1.abs();
+            let ac = c1.abs();
+            let denom = (ab + ac).sqrt();
+            (
+                ab.sqrt() / denom,
+                ac.sqrt() / denom * (if b1 >= 0.0 { 1.0 } else { -1.0 }),
+            )
+        };
+        let ncs = cs * cs2 - sn * sn2;
+        let nsn = sn * cs2 + cs * sn2;
+        cs = ncs;
+        sn = nsn;
+        return (cs, sn, true);
+    }
+    (cs, sn, c1 == 0.0)
+}
+
+#[allow(dead_code)]
+fn apply_givens_schur(
+    h: &mut [f64],
+    q: Option<&mut [f64]>,
+    n: usize,
+    lo: usize,
+    hi: usize,
+    cs: f64,
+    sn: f64,
+) {
+    // Left multiply rows lo, hi of H by G^T = [cs sn; -sn cs] for cols lo..n.
+    for j in lo..n {
+        let x = h[lo * n + j];
+        let y = h[hi * n + j];
+        h[lo * n + j] = cs * x + sn * y;
+        h[hi * n + j] = -sn * x + cs * y;
+    }
+    // Right multiply cols lo, hi of H by G = [cs -sn; sn cs] for rows 0..=hi.
+    for i in 0..=hi {
+        let x = h[i * n + lo];
+        let y = h[i * n + hi];
+        h[i * n + lo] = cs * x + sn * y;
+        h[i * n + hi] = -sn * x + cs * y;
+    }
+    if let Some(q) = q {
+        for i in 0..n {
+            let x = q[i * n + lo];
+            let y = q[i * n + hi];
+            q[i * n + lo] = cs * x + sn * y;
+            q[i * n + hi] = -sn * x + cs * y;
+        }
+    }
+}
+
+// General (non-symmetric) real eigenvalue decomposition via diagonal balancing,
+// Householder upper Hessenberg reduction, Francis implicit double-shift QR to
+// canonical real Schur form, and Schur backsubstitution for right eigenvectors.
+#[allow(dead_code)]
+pub(super) fn eig(
+    values: &[f64],
+    n: usize,
+    compute_vectors: bool,
+) -> Result<ComplexEigen, &'static str> {
+    if n == 0 || values.len() != n * n {
+        return Err("expected a square matrix");
+    }
+    if values.iter().any(|x| !x.is_finite()) {
+        return Err(NONFINITE);
+    }
+    if n == 1 {
+        return Ok(ComplexEigen {
+            values_re: vec![values[0]],
+            values_im: vec![0.0],
+            vectors_re: if compute_vectors { vec![1.0] } else { vec![] },
+            vectors_im: if compute_vectors { vec![0.0] } else { vec![] },
+        });
+    }
+    let max_abs = values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if max_abs == 0.0 {
+        let mut vre = if compute_vectors {
+            vec![0.0; n * n]
+        } else {
+            vec![]
+        };
+        if compute_vectors {
+            for i in 0..n {
+                vre[i * n + i] = 1.0;
+            }
+        }
+        return Ok(ComplexEigen {
+            values_re: vec![0.0; n],
+            values_im: vec![0.0; n],
+            vectors_re: vre,
+            vectors_im: if compute_vectors {
+                vec![0.0; n * n]
+            } else {
+                vec![]
+            },
+        });
+    }
+
+    let mut h: Vec<f64> = values.iter().map(|&v| v / max_abs).collect();
+
+    // 1. Parlett-Reinsch / Osborne diagonal similarity balancing by powers of 2.
+    let mut bal = vec![1.0; n];
+    for _ in 0..64 {
+        let mut changed = false;
+        for i in 0..n {
+            let mut c = 0.0;
+            let mut r = 0.0;
+            for j in 0..n {
+                if i != j {
+                    c += h[j * n + i].abs();
+                    r += h[i * n + j].abs();
+                }
+            }
+            if c == 0.0 || r == 0.0 {
+                continue;
+            }
+            let mut g = r * 0.5;
+            let mut f = 1.0;
+            let s = c + r;
+            let max_f = 2.0_f64.powi(256);
+            let min_f = 2.0_f64.powi(-256);
+            let max_bal = 2.0_f64.powi(512);
+            let min_bal = 2.0_f64.powi(-512);
+            while c < g && f < max_f && c < max_bal {
+                f *= 2.0;
+                c *= 4.0;
+            }
+            g = r * 2.0;
+            while c >= g && f > min_f && c > min_bal {
+                f *= 0.5;
+                c *= 0.25;
+            }
+            let next_bal = bal[i] * f;
+            if (c + r) / f < 0.95 * s
+                && next_bal.is_finite()
+                && next_bal > min_bal
+                && next_bal < max_bal
+            {
+                changed = true;
+                let inv_f = 1.0 / f;
+                bal[i] = next_bal;
+                for j in 0..n {
+                    if j != i {
+                        h[i * n + j] *= inv_f;
+                        h[j * n + i] *= f;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. Householder upper Hessenberg reduction: H_bal = Q * H * Q^T.
+    let mut q = if compute_vectors {
+        identity(n)
+    } else {
+        Vec::new()
+    };
+    let mut work_v = vec![0.0; n];
+    for k in 0..n.saturating_sub(2) {
+        let m = n - k - 1;
+        let mut col_norm = 0.0_f64;
+        let mut col_max = 0.0_f64;
+        for i in (k + 1)..n {
+            col_max = col_max.max(h[i * n + k].abs());
+        }
+        if col_max == 0.0 {
+            continue;
+        }
+        for i in (k + 1)..n {
+            let s = h[i * n + k] / col_max;
+            col_norm += s * s;
+        }
+        let sigma = col_max * col_norm.sqrt();
+        if sigma == 0.0 {
+            continue;
+        }
+        let x0 = h[(k + 1) * n + k];
+        let sign = if x0 >= 0.0 { 1.0 } else { -1.0 };
+        let u0 = x0 + sign * sigma;
+        work_v[0] = 1.0;
+        let mut v_sq = 1.0;
+        for i in 1..m {
+            let vi = h[(k + 1 + i) * n + k] / u0;
+            work_v[i] = vi;
+            v_sq += vi * vi;
+        }
+        let beta = 2.0 / v_sq;
+        // Left apply: H[k+1..n, k..n] -= beta * v * (v^T * H[k+1..n, k..n]).
+        for j in k..n {
+            let mut acc = 0.0;
+            for i in 0..m {
+                acc += work_v[i] * h[(k + 1 + i) * n + j];
+            }
+            let factor = beta * acc;
+            for i in 0..m {
+                h[(k + 1 + i) * n + j] -= factor * work_v[i];
+            }
+        }
+        for i in (k + 2)..n {
+            h[i * n + k] = 0.0;
+        }
+        // Right apply: H[0..n, k+1..n] -= beta * (H[0..n, k+1..n] * v) * v^T.
+        for i in 0..n {
+            let row = i * n + (k + 1);
+            let mut acc = 0.0;
+            for j in 0..m {
+                acc += h[row + j] * work_v[j];
+            }
+            let factor = beta * acc;
+            for j in 0..m {
+                h[row + j] -= factor * work_v[j];
+            }
+        }
+        if compute_vectors {
+            for i in 0..n {
+                let row = i * n + (k + 1);
+                let mut acc = 0.0;
+                for j in 0..m {
+                    acc += q[row + j] * work_v[j];
+                }
+                let factor = beta * acc;
+                for j in 0..m {
+                    q[row + j] -= factor * work_v[j];
+                }
+            }
+        }
+    }
+
+    // 3. Francis implicit double-shift QR iteration to canonical real Schur form.
+    let norm_h: f64 = h.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+    let mut hi = n - 1;
+    let mut iter_since_deflate = 0usize;
+    let mut total_iter = 0usize;
+    let max_iter = 60 * n.max(10);
+
+    while hi > 0 {
+        // Scan backwards for a negligible subdiagonal entry.
+        let mut lo = 0usize;
+        for l in (1..=hi).rev() {
+            let mut s = h[(l - 1) * n + (l - 1)].abs() + h[l * n + l].abs();
+            if s == 0.0 {
+                s = norm_h;
+            }
+            if h[l * n + (l - 1)].abs() <= f64::EPSILON * s {
+                h[l * n + (l - 1)] = 0.0;
+                lo = l;
+                break;
+            }
+        }
+
+        if lo == hi {
+            // 1x1 real block deflated.
+            hi -= 1;
+            iter_since_deflate = 0;
+            continue;
+        }
+
+        if lo == hi - 1 {
+            // 2x2 block deflated: put in canonical real Schur form.
+            let a = h[lo * n + lo];
+            let b = h[lo * n + hi];
+            let c = h[hi * n + lo];
+            let d = h[hi * n + hi];
+            let (cs, sn, is_real) = dlanv2(a, b, c, d);
+            if sn != 0.0 || cs != 1.0 {
+                let q_opt = if compute_vectors {
+                    Some(q.as_mut_slice())
+                } else {
+                    None
+                };
+                apply_givens_schur(&mut h, q_opt, n, lo, hi, cs, sn);
+            }
+            if is_real {
+                h[hi * n + lo] = 0.0;
+            } else {
+                // Equalize diagonals cleanly to enforce canonical 2x2 complex block.
+                let mid = 0.5 * (h[lo * n + lo] + h[hi * n + hi]);
+                h[lo * n + lo] = mid;
+                h[hi * n + hi] = mid;
+            }
+            if lo == 0 {
+                break;
+            }
+            hi = lo - 1;
+            iter_since_deflate = 0;
+            continue;
+        }
+
+        total_iter += 1;
+        iter_since_deflate += 1;
+        if total_iter > max_iter {
+            return Err("QR eigenvalue iteration did not converge");
+        }
+
+        // Compute double-shift trace (s) and determinant (t).
+        let (s, t) = if iter_since_deflate.is_multiple_of(10) {
+            let w = h[hi * n + (hi - 1)].abs() + h[(hi - 1) * n + (hi - 2)].abs();
+            let (c1, c2) = if (iter_since_deflate / 10) % 2 == 1 {
+                (0.75, -0.4375)
+            } else {
+                (0.964, -0.371)
+            };
+            let diag = c1 * w + h[hi * n + hi];
+            (2.0 * diag, diag * diag - c2 * w * w)
+        } else {
+            let a = h[(hi - 1) * n + (hi - 1)];
+            let b = h[(hi - 1) * n + hi];
+            let c = h[hi * n + (hi - 1)];
+            let d = h[hi * n + hi];
+            (a + d, a * d - b * c)
+        };
+
+        // Locate two consecutive small subdiagonals to start bulge chasing at m.
+        let mut m = hi - 2;
+        let mut p;
+        let mut qv;
+        let mut rv;
+        loop {
+            let h_mm = h[m * n + m];
+            let h_m1m = h[(m + 1) * n + m];
+            let h_mm1 = h[m * n + (m + 1)];
+            let h_m1m1 = h[(m + 1) * n + (m + 1)];
+            let h_m2m1 = h[(m + 2) * n + (m + 1)];
+            p = h_mm * (h_mm - s) + t + h_mm1 * h_m1m;
+            qv = h_m1m * (h_mm + h_m1m1 - s);
+            rv = h_m1m * h_m2m1;
+            let sc = p.abs() + qv.abs() + rv.abs();
+            if sc != 0.0 {
+                p /= sc;
+                qv /= sc;
+                rv /= sc;
+            }
+            if m == lo {
+                break;
+            }
+            let lhs = h[m * n + (m - 1)].abs() * (qv.abs() + rv.abs());
+            let rhs = f64::EPSILON
+                * p.abs()
+                * (h[(m - 1) * n + (m - 1)].abs() + h_mm.abs() + h_m1m1.abs());
+            if lhs <= rhs {
+                break;
+            }
+            m -= 1;
+        }
+
+        for i in (m + 2)..=hi {
+            h[i * n + (i - 2)] = 0.0;
+            if i > m + 2 {
+                h[i * n + (i - 3)] = 0.0;
+            }
+        }
+
+        // Bulge chasing with 3x3 (and trailing 2x2) Householder reflectors.
+        for k in m..hi {
+            let not_last = k != hi - 1;
+            if k > m {
+                p = h[k * n + (k - 1)];
+                qv = h[(k + 1) * n + (k - 1)];
+                rv = if not_last {
+                    h[(k + 2) * n + (k - 1)]
+                } else {
+                    0.0
+                };
+            }
+            let x = p.abs() + qv.abs() + rv.abs();
+            if x == 0.0 {
+                continue;
+            }
+            p /= x;
+            qv /= x;
+            rv /= x;
+            let mut s_norm = (p * p + qv * qv + rv * rv).sqrt();
+            if p < 0.0 {
+                s_norm = -s_norm;
+            }
+            if k > m {
+                h[k * n + (k - 1)] = -s_norm * x;
+                h[(k + 1) * n + (k - 1)] = 0.0;
+                if not_last {
+                    h[(k + 2) * n + (k - 1)] = 0.0;
+                }
+            } else if lo != m {
+                h[k * n + (k - 1)] = -h[k * n + (k - 1)];
+            }
+            p += s_norm;
+            let vp = p / s_norm;
+            let vq = qv / s_norm;
+            let vr = rv / s_norm;
+            let qq = qv / p;
+            let rr = rv / p;
+
+            // Row modification: cols k..n.
+            for j in k..n {
+                let mut t_val = h[k * n + j] + qq * h[(k + 1) * n + j];
+                if not_last {
+                    t_val += rr * h[(k + 2) * n + j];
+                    h[(k + 2) * n + j] -= t_val * vr;
+                }
+                h[k * n + j] -= t_val * vp;
+                h[(k + 1) * n + j] -= t_val * vq;
+            }
+            // Column modification: rows 0..=min(k+3, hi).
+            let r_end = (k + 3).min(hi);
+            for i in 0..=r_end {
+                let mut t_val = vp * h[i * n + k] + vq * h[i * n + (k + 1)];
+                if not_last {
+                    t_val += vr * h[i * n + (k + 2)];
+                    h[i * n + (k + 2)] -= t_val * rr;
+                }
+                h[i * n + k] -= t_val;
+                h[i * n + (k + 1)] -= t_val * qq;
+            }
+            if compute_vectors {
+                for i in 0..n {
+                    let mut t_val = vp * q[i * n + k] + vq * q[i * n + (k + 1)];
+                    if not_last {
+                        t_val += vr * q[i * n + (k + 2)];
+                        q[i * n + (k + 2)] -= t_val * rr;
+                    }
+                    q[i * n + k] -= t_val;
+                    q[i * n + (k + 1)] -= t_val * qq;
+                }
+            }
+        }
+    }
+
+    // 4. Extract eigenvalues (and optional right eigenvectors via Schur backsubstitution).
+    let mut vals_re = vec![0.0; n];
+    let mut vals_im = vec![0.0; n];
+    let mut is_pair_start = vec![false; n];
+    let mut idx = 0usize;
+    while idx < n {
+        if idx + 1 < n && h[(idx + 1) * n + idx] != 0.0 {
+            let a = h[idx * n + idx];
+            let b = h[idx * n + (idx + 1)];
+            let c = h[(idx + 1) * n + idx];
+            let d = h[(idx + 1) * n + (idx + 1)];
+            let mu = 0.5 * (a + d);
+            let disc = 0.25 * (a - d) * (a - d) + b * c;
+            if disc < 0.0 {
+                let nu = (-disc).sqrt();
+                vals_re[idx] = mu;
+                vals_im[idx] = nu;
+                vals_re[idx + 1] = mu;
+                vals_im[idx + 1] = -nu;
+                is_pair_start[idx] = true;
+            } else {
+                // Rotate the 2x2 real block into upper-triangular Schur form while preserving Q H Q^T.
+                let (cs, sn, _) = dlanv2(a, b, c, d);
+                if sn != 0.0 || cs != 1.0 {
+                    let q_opt = if compute_vectors {
+                        Some(q.as_mut_slice())
+                    } else {
+                        None
+                    };
+                    apply_givens_schur(&mut h, q_opt, n, idx, idx + 1, cs, sn);
+                }
+                h[(idx + 1) * n + idx] = 0.0;
+                vals_re[idx] = h[idx * n + idx];
+                vals_im[idx] = 0.0;
+                vals_re[idx + 1] = h[(idx + 1) * n + (idx + 1)];
+                vals_im[idx + 1] = 0.0;
+            }
+            idx += 2;
+        } else {
+            vals_re[idx] = h[idx * n + idx];
+            vals_im[idx] = 0.0;
+            idx += 1;
+        }
+    }
+
+    let mut vecs_re = if compute_vectors {
+        vec![0.0; n * n]
+    } else {
+        Vec::new()
+    };
+    let mut vecs_im = if compute_vectors {
+        vec![0.0; n * n]
+    } else {
+        Vec::new()
+    };
+
+    if compute_vectors {
+        let eps_norm = (f64::EPSILON * norm_h).max(f64::MIN_POSITIVE);
+        let mut y_re = vec![0.0; n];
+        let mut y_im = vec![0.0; n];
+        let mut k = 0usize;
+        while k < n {
+            if !is_pair_start[k] {
+                // Real eigenvalue lambda = vals_re[k].
+                let lam = vals_re[k];
+                y_re.fill(0.0);
+                y_re[k] = 1.0;
+                let mut i = k;
+                while i > 0 {
+                    i -= 1;
+                    if i > 0 && is_pair_start[i - 1] {
+                        // 2x2 real block (i-1, i).
+                        let m0 = i - 1;
+                        let m1 = i;
+                        let mut r0 = 0.0;
+                        let mut r1 = 0.0;
+                        for j in (m1 + 1)..=k {
+                            r0 -= h[m0 * n + j] * y_re[j];
+                            r1 -= h[m1 * n + j] * y_re[j];
+                        }
+                        let a00 = h[m0 * n + m0] - lam;
+                        let a01 = h[m0 * n + m1];
+                        let a10 = h[m1 * n + m0];
+                        let a11 = h[m1 * n + m1] - lam;
+                        let mut det = a00 * a11 - a01 * a10;
+                        if det.abs() < eps_norm * eps_norm {
+                            det = if det >= 0.0 {
+                                eps_norm * eps_norm
+                            } else {
+                                -eps_norm * eps_norm
+                            };
+                        }
+                        y_re[m0] = (a11 * r0 - a01 * r1) / det;
+                        y_re[m1] = (-a10 * r0 + a00 * r1) / det;
+                        let mx = y_re[m0].abs().max(y_re[m1].abs());
+                        if mx > 1e100 {
+                            let inv = 1.0 / mx;
+                            for v in &mut y_re[m0..=k] {
+                                *v *= inv;
+                            }
+                        }
+                        i = m0;
+                    } else {
+                        let mut rhs = 0.0;
+                        for j in (i + 1)..=k {
+                            rhs -= h[i * n + j] * y_re[j];
+                        }
+                        let mut denom = h[i * n + i] - lam;
+                        if denom.abs() < eps_norm {
+                            denom = eps_norm;
+                        }
+                        y_re[i] = rhs / denom;
+                        if y_re[i].abs() > 1e100 {
+                            let inv = 1.0 / y_re[i].abs();
+                            for v in &mut y_re[i..=k] {
+                                *v *= inv;
+                            }
+                        }
+                    }
+                }
+                // Back-transform v = D * Q * y_re and normalize.
+                let base = k * n;
+                for r in 0..n {
+                    let mut acc = 0.0;
+                    for j in 0..=k {
+                        acc += q[r * n + j] * y_re[j];
+                    }
+                    vecs_re[base + r] = acc * bal[r];
+                }
+                let vnorm = norm(&vecs_re[base..base + n]);
+                if vnorm > 0.0 {
+                    let mut best_r = 0;
+                    let mut best_a = 0.0;
+                    for r in 0..n {
+                        let a = vecs_re[base + r].abs();
+                        if a > best_a {
+                            best_a = a;
+                            best_r = r;
+                        }
+                    }
+                    let sign = if vecs_re[base + best_r] < 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let inv = sign / vnorm;
+                    for r in 0..n {
+                        vecs_re[base + r] *= inv;
+                    }
+                }
+                k += 1;
+            } else {
+                // Complex conjugate pair at (k, k+1): lambda = mu + i * nu (nu > 0).
+                let mu = vals_re[k];
+                let nu = vals_im[k];
+                let k1 = k + 1;
+                y_re.fill(0.0);
+                y_im.fill(0.0);
+                let b = h[k * n + k1];
+                let c = h[k1 * n + k];
+                if b.abs() >= c.abs() {
+                    y_re[k] = -b;
+                    y_im[k] = 0.0;
+                    y_re[k1] = h[k * n + k] - mu;
+                    y_im[k1] = -nu;
+                } else {
+                    y_re[k] = h[k1 * n + k1] - mu;
+                    y_im[k] = -nu;
+                    y_re[k1] = -c;
+                    y_im[k1] = 0.0;
+                }
+                let mut i = k;
+                while i > 0 {
+                    i -= 1;
+                    if i > 0 && is_pair_start[i - 1] {
+                        let m0 = i - 1;
+                        let m1 = i;
+                        let (mut r0_re, mut r0_im) = (0.0, 0.0);
+                        let (mut r1_re, mut r1_im) = (0.0, 0.0);
+                        for j in (m1 + 1)..=k1 {
+                            let h0 = h[m0 * n + j];
+                            let h1 = h[m1 * n + j];
+                            r0_re -= h0 * y_re[j];
+                            r0_im -= h0 * y_im[j];
+                            r1_re -= h1 * y_re[j];
+                            r1_im -= h1 * y_im[j];
+                        }
+                        // Solve 2x2 complex system (T_block - (mu+i*nu)I) z = r.
+                        let a00_re = h[m0 * n + m0] - mu;
+                        let a00_im = -nu;
+                        let a01_re = h[m0 * n + m1];
+                        let a10_re = h[m1 * n + m0];
+                        let a11_re = h[m1 * n + m1] - mu;
+                        let a11_im = -nu;
+                        // det = (a00_re + i*a00_im)*(a11_re + i*a11_im) - a01_re*a10_re
+                        let mut det_re = a00_re * a11_re - a00_im * a11_im - a01_re * a10_re;
+                        let mut det_im = a00_re * a11_im + a00_im * a11_re;
+                        if det_re.abs() + det_im.abs() < eps_norm * eps_norm {
+                            det_re = eps_norm * eps_norm;
+                            det_im = 0.0;
+                        }
+                        // num0 = a11 * r0 - a01 * r1
+                        let n0_re = a11_re * r0_re - a11_im * r0_im - a01_re * r1_re;
+                        let n0_im = a11_re * r0_im + a11_im * r0_re - a01_re * r1_im;
+                        // num1 = -a10 * r0 + a00 * r1
+                        let n1_re = -a10_re * r0_re + (a00_re * r1_re - a00_im * r1_im);
+                        let n1_im = -a10_re * r0_im + (a00_re * r1_im + a00_im * r1_re);
+                        let (z0_re, z0_im) = cdiv(n0_re, n0_im, det_re, det_im);
+                        let (z1_re, z1_im) = cdiv(n1_re, n1_im, det_re, det_im);
+                        y_re[m0] = z0_re;
+                        y_im[m0] = z0_im;
+                        y_re[m1] = z1_re;
+                        y_im[m1] = z1_im;
+                        let mx = z0_re
+                            .abs()
+                            .max(z0_im.abs())
+                            .max(z1_re.abs())
+                            .max(z1_im.abs());
+                        if mx > 1e100 {
+                            let inv = 1.0 / mx;
+                            for j in m0..=k1 {
+                                y_re[j] *= inv;
+                                y_im[j] *= inv;
+                            }
+                        }
+                        i = m0;
+                    } else {
+                        let (mut rhs_re, mut rhs_im) = (0.0, 0.0);
+                        for j in (i + 1)..=k1 {
+                            let hij = h[i * n + j];
+                            rhs_re -= hij * y_re[j];
+                            rhs_im -= hij * y_im[j];
+                        }
+                        let mut d_re = h[i * n + i] - mu;
+                        let d_im = -nu;
+                        if d_re.abs() + d_im.abs() < eps_norm {
+                            d_re = eps_norm;
+                        }
+                        let (zi_re, zi_im) = cdiv(rhs_re, rhs_im, d_re, d_im);
+                        y_re[i] = zi_re;
+                        y_im[i] = zi_im;
+                        let mx = zi_re.abs().max(zi_im.abs());
+                        if mx > 1e100 {
+                            let inv = 1.0 / mx;
+                            for j in i..=k1 {
+                                y_re[j] *= inv;
+                                y_im[j] *= inv;
+                            }
+                        }
+                    }
+                }
+                let base0 = k * n;
+                let base1 = k1 * n;
+                let mut max_elem = 0.0_f64;
+                let mut best_r = 0usize;
+                for r in 0..n {
+                    let mut ar = 0.0;
+                    let mut ai = 0.0;
+                    for j in 0..=k1 {
+                        let q_rj = q[r * n + j];
+                        ar += q_rj * y_re[j];
+                        ai += q_rj * y_im[j];
+                    }
+                    ar *= bal[r];
+                    ai *= bal[r];
+                    vecs_re[base0 + r] = ar;
+                    vecs_im[base0 + r] = ai;
+                    let mag = ar.hypot(ai);
+                    if mag > max_elem {
+                        max_elem = mag;
+                        best_r = r;
+                    }
+                }
+                // Normalize to unit complex 2-norm and rotate phase so largest entry is real positive.
+                if max_elem > 0.0 {
+                    let mut sum_sq = 0.0;
+                    for r in 0..n {
+                        let ar = vecs_re[base0 + r] / max_elem;
+                        let ai = vecs_im[base0 + r] / max_elem;
+                        sum_sq += ar * ar + ai * ai;
+                    }
+                    let inv_norm = 1.0 / (max_elem * sum_sq.sqrt());
+                    let br = vecs_re[base0 + best_r];
+                    let bi = vecs_im[base0 + best_r];
+                    let bmag = br.hypot(bi);
+                    let pr = (br / bmag) * inv_norm;
+                    let pi = (-bi / bmag) * inv_norm;
+                    for r in 0..n {
+                        let ar = vecs_re[base0 + r];
+                        let ai = vecs_im[base0 + r];
+                        let nr = ar * pr - ai * pi;
+                        let ni = ar * pi + ai * pr;
+                        vecs_re[base0 + r] = nr;
+                        vecs_im[base0 + r] = ni;
+                        vecs_re[base1 + r] = nr;
+                        vecs_im[base1 + r] = -ni;
+                    }
+                }
+                k += 2;
+            }
+        }
+    }
+
+    // Restore scale max_abs on eigenvalues and sort deterministically by (-|lambda|, -re, -im).
+    for i in 0..n {
+        vals_re[i] *= max_abs;
+        vals_im[i] *= max_abs;
+        if !vals_re[i].is_finite() || !vals_im[i].is_finite() {
+            return Err(NONFINITE);
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| {
+        let mi = vals_re[i].hypot(vals_im[i]);
+        let mj = vals_re[j].hypot(vals_im[j]);
+        mj.total_cmp(&mi)
+            .then_with(|| vals_re[j].total_cmp(&vals_re[i]))
+            .then_with(|| vals_im[j].total_cmp(&vals_im[i]))
+    });
+
+    let mut out_re = Vec::with_capacity(n);
+    let mut out_im = Vec::with_capacity(n);
+    let mut out_vre = if compute_vectors {
+        Vec::with_capacity(n * n)
+    } else {
+        Vec::new()
+    };
+    let mut out_vim = if compute_vectors {
+        Vec::with_capacity(n * n)
+    } else {
+        Vec::new()
+    };
+    for &i in &order {
+        out_re.push(vals_re[i]);
+        out_im.push(vals_im[i]);
+        if compute_vectors {
+            out_vre.extend_from_slice(&vecs_re[i * n..(i + 1) * n]);
+            out_vim.extend_from_slice(&vecs_im[i * n..(i + 1) * n]);
+        }
+    }
+    Ok(ComplexEigen {
+        values_re: out_re,
+        values_im: out_im,
+        vectors_re: out_vre,
+        vectors_im: out_vim,
+    })
+}

@@ -125,6 +125,14 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Linear.solve" | "Linear.least_squares" => {
             (vec![bytes(), floats(), bytes(), floats()], floats())
         }
+        "Linear.svd" => (
+            vec![Int, Int, floats()],
+            Ty::Named(TUPLE.into(), vec![floats(), floats(), floats()]),
+        ),
+        "Linear.eig" => (
+            vec![Int, floats(), Bool],
+            Ty::Named(TUPLE.into(), vec![floats(), floats(), floats(), floats()]),
+        ),
         "Linear.tridiagonal" => (vec![floats(), floats(), floats(), floats()], floats()),
         "Linear.banded" => (vec![Int, Int, floats(), floats()], floats()),
         "Linear.csr" | "Linear.coo" => (
@@ -136,6 +144,30 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             vec![csr(), floats(), F64, Int, Int],
             Ty::Named(TUPLE.into(), vec![floats(), Int, F64]),
         ),
+        "Linear.sparse_ordering" => (vec![csr(), Int], bytes()),
+        "Linear.sparse_cholesky" => (
+            vec![csr(), Int],
+            Ty::Named(TUPLE.into(), vec![bytes(), bytes(), floats(), bytes()]),
+        ),
+        "Linear.sparse_cholesky_solve" => (vec![csr(), bytes(), floats()], floats()),
+        "Linear.sparse_lu" => (
+            vec![csr(), Int],
+            Ty::Named(
+                TUPLE.into(),
+                vec![
+                    bytes(),
+                    bytes(),
+                    floats(),
+                    bytes(),
+                    bytes(),
+                    floats(),
+                    bytes(),
+                    bytes(),
+                ],
+            ),
+        ),
+        "Linear.sparse_lu_solve" => (vec![csr(), csr(), bytes(), bytes(), floats()], floats()),
+        "Linear.mean_zero_direct" => (vec![csr(), floats(), Int], floats()),
         "Linear.laplacian" => (
             vec![bytes(), floats(), bytes(), floats()],
             Ty::Named(TUPLE.into(), vec![bytes(), bytes(), floats(), floats()]),

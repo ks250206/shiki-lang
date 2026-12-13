@@ -113,6 +113,26 @@ pub fn poisson(op: Operator, f: Array[F64], tol: F64, max_iter: Int, pc: sp.Prec
   sp.cg(op.matrix, b, tol, max_iter, pc)
 }
 
+// Direct sparse Cholesky solver for elliptic Poisson systems (ADR 0097).
+// Uses fill-reducing ordering (`MinDegree` by default) and handles both
+// Dirichlet (SPD) and pure Neumann/Periodic (mean-zero) operators.
+pub fn poisson_direct(op: Operator, f: Array[F64]) -> Result[Array[F64], String] {
+  poisson_direct_with(op, f, sp.MinDegree)
+}
+
+pub fn poisson_direct_with(op: Operator, f: Array[F64], ordering: sp.Ordering) -> Result[Array[F64], String] {
+  if f.len() != op.load.len() || f.len() > 65536 {
+    return Err("source size mismatch")
+  }
+  let mut b = f
+  for i in 0..<b.len() { b[i] += op.load[i] }
+  if op.mean_zero {
+    return Linear.mean_zero_direct(sp.parts(op.matrix), b, sp.ordering_code(ordering))
+  }
+  let factor = sp.cholesky_with(op.matrix, ordering)?
+  sp.cholesky_solve(factor, b)
+}
+
 pub fn explicit_steps(op: Operator, u: Array[F64], k: F64, dt: F64, steps: Int) -> Result[Array[F64], String] {
   Linear.evolve(sp.parts(op.matrix), op.load, u, k, dt, steps, false, 0.0, 0, 0)
 }
@@ -184,6 +204,15 @@ impl Grid3D {
 impl Operator {
   pub fn solve_poisson(self: Self, f: Array[F64], opts: sp.SolveOptions) -> Result[sp.Solution, String] {
     poisson(self, f, opts.tol, opts.max_iter, opts.preconditioner)
+  }
+  pub fn solve_poisson_direct(self: Self, f: Array[F64]) -> Result[Array[F64], String] {
+    poisson_direct(self, f)
+  }
+  pub fn factor_cholesky(self: Self) -> Result[sp.CholeskyFactor, String] {
+    if self.mean_zero {
+      return Err("mean-zero operator is singular; use poisson_direct")
+    }
+    sp.cholesky(self.matrix)
   }
   pub fn explicit_steps_with(self: Self, u: Array[F64], opts: ExplicitOptions) -> Result[Array[F64], String] {
     explicit_steps(self, u, opts.diffusivity, opts.dt, opts.steps)

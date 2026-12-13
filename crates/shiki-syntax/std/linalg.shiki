@@ -827,3 +827,207 @@ fn off_diagonal_max(d: Array[F64], n: Int) -> F64 {
   }
   m
 }
+
+// --- General (non-symmetric) eigenvalue decomposition (ADR 0097) ---
+
+// Complex eigenvalues and right eigenvectors of a general real square matrix.
+// `vectors[k]` is the unit-norm eigenvector of length `n` corresponding to `values[k]`,
+// satisfying `A * vectors[k] = values[k] * vectors[k]`.
+pub struct ComplexEigen {
+  pub values: Array[Complex[F64]],
+  pub vectors: Array[Array[Complex[F64]]],
+}
+
+impl ComplexEigen {
+  pub fn len(self: Self) -> Int { self.values.len() }
+  pub fn value(self: Self, index: Int) -> Option[Complex[F64]] { self.values.get(index) }
+  pub fn vector(self: Self, index: Int) -> Option[Array[Complex[F64]]] { self.vectors.get(index) }
+}
+
+// Eigenvalues of a general (possibly non-symmetric) real square matrix via
+// diagonal balancing, Householder upper Hessenberg reduction, and Francis
+// implicit double-shift QR iteration.
+pub fn eigvals(a: Matrix) -> Result[Array[Complex[F64]], String] {
+  if a.rows != a.cols { return Err("eigvals requires a square matrix") }
+  let n = a.rows
+  let (re, im, _vr, _vi) = Linear.eig(n, a.data, false)?
+  let mut vals: Array[Complex[F64]] = []
+  for i in 0..<n {
+    vals = vals.push(Complex(re[i], im[i]))
+  }
+  Ok(vals)
+}
+
+// Eigenvalues and right eigenvectors of a general real square matrix.
+pub fn eig(a: Matrix) -> Result[ComplexEigen, String] {
+  if a.rows != a.cols { return Err("eig requires a square matrix") }
+  let n = a.rows
+  let (re, im, vr, vi) = Linear.eig(n, a.data, true)?
+  let mut vals: Array[Complex[F64]] = []
+  let mut vecs: Array[Array[Complex[F64]]] = []
+  for k in 0..<n {
+    vals = vals.push(Complex(re[k], im[k]))
+    let base = k * n
+    let mut v: Array[Complex[F64]] = []
+    for r in 0..<n {
+      v = v.push(Complex(vr[base + r], vi[base + r]))
+    }
+    vecs = vecs.push(v)
+  }
+  Ok(ComplexEigen { values: vals, vectors: vecs })
+}
+
+// --- Thin SVD and SVD-based matrix analysis (ADR 0097) ---
+
+// Thin singular value decomposition A = U * diag(s) * Vt for an m x n matrix
+// with k = min(m, n): U is m x k, s has length k (descending), Vt is k x n.
+pub struct SvdFactor {
+  pub u: Matrix,
+  pub s: Array[F64],
+  pub vt: Matrix,
+}
+
+// Explicit singular-value cutoff for SVD-based analysis (ADR 0067 / ADR 0097).
+// A singular value `sigma` is treated as zero when `sigma <= max(atol, rcond * s_max)`.
+pub struct SvdTolerance {
+  pub rcond: F64,
+  pub atol: F64,
+}
+
+pub fn rcond(value: F64) -> Result[SvdTolerance, String] {
+  if !value.is_finite() || value < 0.0 {
+    return Err("rcond must be finite and non-negative")
+  }
+  Ok(SvdTolerance { rcond: value, atol: 0.0 })
+}
+
+pub fn atol(value: F64) -> Result[SvdTolerance, String] {
+  if !value.is_finite() || value < 0.0 {
+    return Err("atol must be finite and non-negative")
+  }
+  Ok(SvdTolerance { rcond: 0.0, atol: value })
+}
+
+fn validate_svd_tolerance(tol: SvdTolerance) -> Result[Unit, String] {
+  if !tol.rcond.is_finite() || tol.rcond < 0.0 || !tol.atol.is_finite() || tol.atol < 0.0 {
+    return Err("SVD tolerances must be finite and non-negative")
+  }
+  Ok(())
+}
+
+pub fn svd(a: Matrix) -> Result[SvdFactor, String] {
+  let m = a.rows
+  let n = a.cols
+  let k = if m < n { m } else { n }
+  let (u_data, s, vt_data) = Linear.svd(m, n, a.data)?
+  Ok(SvdFactor {
+    u: Matrix.try_from(m, k, u_data)?,
+    s: s,
+    vt: Matrix.try_from(k, n, vt_data)?,
+  })
+}
+
+fn pinv_core(a: Matrix, cutoff_override: Option[SvdTolerance]) -> Result[Matrix, String] {
+  let m = a.rows
+  let n = a.cols
+  let k = if m < n { m } else { n }
+  let f = svd(a)?
+  let s = f.s
+  let s_max = s[0]
+  let cutoff = match cutoff_override {
+    None => (if m > n { m } else { n }).to_f64() * 2.220446049250313e-16 * s_max,
+    Some(tol) => {
+      validate_svd_tolerance(tol)?
+      tol.atol.max(tol.rcond * s_max)
+    },
+  }
+  let mut inv_s: Array[F64] = []
+  for r in 0..<k {
+    inv_s = inv_s.push(if s_max > 0.0 && s[r] > cutoff { 1.0 / s[r] } else { 0.0 })
+  }
+  // A^+ = V * diag(inv_s) * U^T (shape n x m).
+  let ud = f.u.data
+  let vtd = f.vt.data
+  let mut out: Array[F64] = []
+  for i in 0..<n {
+    for j in 0..<m {
+      let mut sum = 0.0
+      let u_row = j * k
+      for r in 0..<k {
+        let w = inv_s[r]
+        if w != 0.0 {
+          sum += vtd[r * n + i] * w * ud[u_row + r]
+        }
+      }
+      out = out.push(sum)
+    }
+  }
+  Matrix.try_from(n, m, out)
+}
+
+// Moore-Penrose pseudoinverse via thin SVD using default cutoff max(m, n) * eps * s_max.
+pub fn pinv(a: Matrix) -> Result[Matrix, String] {
+  pinv_core(a, None)
+}
+
+// Moore-Penrose pseudoinverse with explicit relative/absolute singular-value cutoff.
+pub fn pinv_with(a: Matrix, tol: SvdTolerance) -> Result[Matrix, String] {
+  pinv_core(a, Some(tol))
+}
+
+fn rank_core(a: Matrix, cutoff_override: Option[SvdTolerance]) -> Result[Int, String] {
+  let m = a.rows
+  let n = a.cols
+  let f = svd(a)?
+  let s = f.s
+  let s_max = s[0]
+  let cutoff = match cutoff_override {
+    None => (if m > n { m } else { n }).to_f64() * 2.220446049250313e-16 * s_max,
+    Some(tol) => {
+      validate_svd_tolerance(tol)?
+      tol.atol.max(tol.rcond * s_max)
+    },
+  }
+  if s_max == 0.0 { return Ok(0) }
+  let mut count = 0
+  for sv in s {
+    if sv > cutoff { count += 1 }
+  }
+  Ok(count)
+}
+
+// Numerical matrix rank via thin SVD using default cutoff max(m, n) * eps * s_max.
+pub fn rank(a: Matrix) -> Result[Int, String] {
+  rank_core(a, None)
+}
+
+// Numerical matrix rank with explicit relative/absolute singular-value cutoff.
+pub fn rank_with(a: Matrix, tol: SvdTolerance) -> Result[Int, String] {
+  rank_core(a, Some(tol))
+}
+
+// 2-norm condition number s_max / s_min via thin SVD (+inf for singular or zero matrices).
+pub fn cond(a: Matrix) -> Result[F64, String] {
+  let f = svd(a)?
+  let s = f.s
+  let s_max = s[0]
+  let s_min = s[s.len() - 1]
+  if s_max == 0.0 || s_min == 0.0 {
+    return Ok(1.0 / 0.0)
+  }
+  Ok(s_max / s_min)
+}
+
+// 2-norm condition number treating singular values <= max(atol, rcond * s_max) as zero (+inf).
+pub fn cond_with(a: Matrix, tol: SvdTolerance) -> Result[F64, String] {
+  validate_svd_tolerance(tol)?
+  let f = svd(a)?
+  let s = f.s
+  let s_max = s[0]
+  let s_min = s[s.len() - 1]
+  let cutoff = tol.atol.max(tol.rcond * s_max)
+  if s_max == 0.0 || s_min <= cutoff {
+    return Ok(1.0 / 0.0)
+  }
+  Ok(s_max / s_min)
+}
