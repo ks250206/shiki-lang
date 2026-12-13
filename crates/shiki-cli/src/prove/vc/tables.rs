@@ -257,22 +257,31 @@ impl Vc<'_> {
     }
 
     // `term` is a real map or set of at most WITNESS entries: distinct keys
-    // k0, k1, ... (machine values), the first `len` of them present.
+    // k0, k1, ... (machine values), the first `len` of them present. Using a
+    // chain of `store`s over `(as const ...)` keeps the witness quantifier-free
+    // across Z3 versions (including string-keyed maps on Z3 4.13+).
     fn witness(&mut self, term: &str, i: usize, table: &Table) -> String {
         let bound = if table.key == Sort::Bool { 2 } else { WITNESS };
         let prefix = format!("w{}", self.id);
         self.id += 1;
         let (t, n) = (format!("(s{i}_0_0 {term})"), format!("(s{i}_0_1 {term})"));
         let mut out = format!("(assert (<= {n} {bound}))\n");
-        let mut entries = self.absent(table.value);
+        let absent = self.absent(table.value);
+        let value_sort = table
+            .value
+            .map_or_else(|| "Bool".into(), |o| format!("D{o}"));
+        let mut entries = format!(
+            "((as const (Array {} {value_sort})) {absent})",
+            table.key.name()
+        );
         let mut keys = vec![];
-        for j in (0..bound).rev() {
+        for j in 0..bound {
             let key = format!("{prefix}.k{j}");
             writeln!(out, "(declare-const {key} {})", table.key.name()).unwrap();
             if let Some(test) = table.key.domain(&key) {
                 writeln!(out, "(assert {test})").unwrap();
             }
-            let element = match table.value {
+            let stored = match table.value {
                 Some(o) => {
                     let element = format!("{prefix}.e{j}");
                     let some = self.variant(o, "Some").unwrap_or(1);
@@ -281,22 +290,17 @@ impl Vc<'_> {
                         "(declare-const {element} D{o})\n(assert (and ((_ is c{o}_{some}) {element}) (valid{o} {element})))"
                     )
                     .unwrap();
-                    element
+                    format!("(ite (< {j} {n}) {element} {absent})")
                 }
-                None => "true".into(),
+                None => format!("(< {j} {n})"),
             };
-            entries = format!("(ite (and (< {j} {n}) (= x {key})) {element} {entries})");
+            entries = format!("(store {entries} {key} {stored})");
             keys.push(key);
         }
         if keys.len() > 1 {
             writeln!(out, "(assert (distinct {}))", keys.join(" ")).unwrap();
         }
-        writeln!(
-            out,
-            "(assert (= {t} (lambda ((x {})) {entries})))",
-            table.key.name()
-        )
-        .unwrap();
+        writeln!(out, "(assert (= {t} {entries}))").unwrap();
         out
     }
 }
@@ -360,10 +364,10 @@ mod tests {
             concrete.contains("(assert (<= (s1_0_1 v0) 8))"),
             "{concrete}"
         );
-        assert!(concrete.contains("(assert (distinct w1.k7 "), "{concrete}");
+        assert!(concrete.contains("(assert (distinct w1.k0 "), "{concrete}");
         assert!(concrete.contains("(assert (and ((_ is c0_1) w1.e0) (valid0 w1.e0)))"));
-        assert!(concrete.contains("(and (< 7 (s1_0_1 v0)) (= x w1.k7)) w1.e7 c0_0)"));
-        assert!(concrete.contains("(lambda ((x Int))"), "{concrete}");
+        assert!(concrete.contains("w1.k7 (ite (< 7 (s1_0_1 v0)) w1.e7 c0_0))"));
+        assert!(concrete.contains("(store "), "{concrete}");
         assert!(concrete.ends_with("(check-sat)\n"));
         assert!(!q.relaxed);
         // A map inside another value is never read as a counterexample.
@@ -635,7 +639,7 @@ mod tests {
             "f",
         );
         let concrete = q.admissible_concrete.as_deref().expect("witness");
-        assert!(concrete.contains("(lambda ((x Int))"), "{concrete}");
+        assert!(concrete.contains("(store "), "{concrete}");
         let q = strict(
             "fn f(o: Option[Set[Int]]) -> Int\nrequires o.is_some()\nensures false\n{ 0 }",
             "f",

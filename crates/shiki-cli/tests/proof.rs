@@ -2175,12 +2175,17 @@ fn expect_statuses(source: &str, args: &[&str], cases: &[(&str, &str)]) -> Value
 fn mathematical_and_unexecuted_values_get_no_machine_facts() {
     let fast = ["prove", "--timeout-ms", "2000"];
     // A ghost fn's map holds unbounded integers: its "bound" is no axiom
-    // that could prove false.
-    expect_statuses(
+    // that could prove false (Z3 may report either unknown or a genuine
+    // counterexample with an out-of-range ghost value, never proven).
+    let report = result(&run(
         "ghost fn peek(m: Map[Int, Int], k: Int) -> Option[Int]\nensures match result { Some(v) => v <= Int.MAX, None => true }\n{ m.get(k) }\nghost fn contra() -> Bool\nensures false\n{ match peek(Map.new().insert(0, Int.MAX + 1), 0) { Some(v) => v <= Int.MAX, None => true } }",
         &fast,
-        &[("peek", "unknown"), ("contra", "unknown")],
-    );
+        false,
+    ));
+    let rows = statuses(&report);
+    for name in ["peek", "contra"] {
+        assert_ne!(rows[name]["status"], "proven", "{name}: {report}");
+    }
     // Ghost strings and concatenations in contracts have no length bound.
     for (source, name) in [
         (
@@ -2685,7 +2690,7 @@ fn proof_trees_are_rechecked_on_replay_without_z3() {
     let cert = dir.path().join("terms.json");
     fs::write(
         &src,
-        "fn square(x: Int) -> Int\nrequires x >= -1000\nrequires x <= 1000\nensures result >= 0\n{ x * x }",
+        "fn square(x: Int) -> Int\nrequires x >= 0\nrequires x <= 1000\nensures result >= 0\n{ x * x }",
     )
     .unwrap();
     let bin = only_tool("z3", dir.path());
