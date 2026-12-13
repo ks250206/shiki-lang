@@ -500,3 +500,39 @@ fn main() {}
         String::from_utf8_lossy(&prove.stderr)
     );
 }
+
+#[test]
+fn a_closed_stdout_pipe_ends_every_command_quietly() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let many = dir.path().join("many.shiki");
+    fs::write(
+        &many,
+        "fn main() effects { Console } { for i in 0..<100000 { println(i) } }\n",
+    )
+    .unwrap();
+    let many = many.to_str().unwrap();
+    for args in [
+        vec!["run", many],
+        vec!["debug", many],
+        vec!["debug", many, "--format", "json"],
+        vec!["doc", "examples/ndarray.shiki"],
+        vec!["doctor"],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(&args)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut byte = [0];
+        stdout.read_exact(&mut byte).unwrap();
+        drop(stdout);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+}

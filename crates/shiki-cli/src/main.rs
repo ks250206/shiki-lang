@@ -235,7 +235,29 @@ struct ProofOptions {
     solvers: Option<Vec<String>>,
 }
 
+/// Whether an error message reports a reader that closed its end of the
+/// pipe, as `shiki doc FILE | head -1` does.
+fn broken_pipe(message: &str) -> bool {
+    message.contains("Broken pipe") || message.contains("os error 32") || message.contains("EPIPE")
+}
+
 fn main() -> ExitCode {
+    // Like other filters, stop quietly with status 0 once the reader of
+    // stdout goes away: `println!` panics on EPIPE because Rust ignores
+    // SIGPIPE, and every command prints through it.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if message.starts_with("failed printing to std") && broken_pipe(message) {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
     let mut args = env::args().skip(1).peekable();
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "plot") {
@@ -846,6 +868,10 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
 }
 
 fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
+    // The program's output went to a reader that stopped reading.
+    if d.code == "SHK-R006" && broken_pipe(&d.message) {
+        return ExitCode::SUCCESS;
+    }
     if json {
         eprintln!("{}", diagnostic_json(path, &d));
     } else if source.is_empty() && d.span == Span::default() {
