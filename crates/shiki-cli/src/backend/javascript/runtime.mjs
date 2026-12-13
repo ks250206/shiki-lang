@@ -452,7 +452,8 @@ function display(value) {
   if (value.unit !== undefined) {
     const x = value.value;
     const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
-    return (exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + " " + value.unit;
+    // A ratio of like quantities (unit One) is a plain number.
+    return (exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (value.unit === "One" ? "" : " " + value.unit);
   }
   if (value.dtype) return displayTensor(value);
   if (value.tag) {

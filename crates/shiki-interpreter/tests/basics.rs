@@ -227,6 +227,8 @@ fn string_trimming_splitting_and_searching() {
       assert "k=v=w".rsplit_once("=") == Some(("k=v", "w"))
       assert "abc".split_once("") == Some(("", "abc")) && "abc".rsplit_once("") == Some(("abc", ""))
       assert "abc".split_once("x") == None
+      assert "".split(",") == [""] && "".split(",").len() == 1 && "".split(",")[0].is_empty()
+      assert "a,,b,".split(",") == ["a", "", "b", ""] && ",".split(",").len() == 2
       let u = "式🍎ab🍎c"
       assert u.find("🍎") == Some(1) && u.rfind("🍎") == Some(4) && u.rfind("") == Some(6)
       assert u.rfind("x") == None

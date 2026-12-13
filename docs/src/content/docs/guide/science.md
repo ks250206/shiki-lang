@@ -33,6 +33,8 @@ fn main() effects { Console } {
 | 基本単位 | `Kilogram`、`Meter`、`Second`、`Ampere`、`Kelvin`、`Mole`、`Candela` |
 | 組立単位など | `One`、`Hertz`、`Newton`、`Joule`、`Watt`、`Volt`、`Ohm`、`MeterPerSecond` |
 
+同じ次元の量どうしの比のような無次元量（`One`）は、単位を付けずに数値だけを表示します。`Quantity[F64, Meter](3.0) / Quantity[F64, Meter](2.0)` は `1.5` と表示されます。
+
 ## 電池の比容量とイオン伝導度
 
 `Quantity[F64, Milli[Ampere]](2.5)` は 2.5 mA を表します。入力時に A に換算するため、`.value()` は `0.0025` を返します。型注釈の `Milli[Ampere]` と `Ampere` は同じ次元で、代入によって値が再度換算されることはありません。

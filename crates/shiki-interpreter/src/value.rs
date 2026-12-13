@@ -471,9 +471,15 @@ impl fmt::Display for Value {
                 shiki_syntax::Numeric::Quantity(unit) => {
                     let x = d.values[0];
                     if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
-                        write!(f, "{x:e} {unit}")
+                        write!(f, "{x:e}")?;
                     } else {
-                        write!(f, "{x} {unit}")
+                        write!(f, "{x}")?;
+                    }
+                    // A ratio of like quantities is a plain number.
+                    if unit.exponents == [0; 7] {
+                        Ok(())
+                    } else {
+                        write!(f, " {unit}")
                     }
                 }
                 shiki_syntax::Numeric::Tensor(dt, _) if *dt != shiki_syntax::Dtype::F64 => {

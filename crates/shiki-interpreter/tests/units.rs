@@ -152,3 +152,16 @@ fn main() {
 "#)
     .unwrap();
 }
+
+#[test]
+fn ratio_of_like_quantities_prints_as_a_plain_number() {
+    let src = r#"
+fn main() effects { Console } {
+  let ratio = Quantity[F64, Meter](3.0) / Quantity[F64, Meter](2.0)
+  println(ratio)
+  println([ratio, Quantity[F64, One](2.0e10)])
+  println(Quantity[F64, Hertz](2.0) * Quantity[F64, Second](4.0))
+}
+"#;
+    assert_eq!(run(src).unwrap(), "1.5\n[1.5, 2e10]\n8\n");
+}

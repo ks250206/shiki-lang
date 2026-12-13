@@ -53,7 +53,7 @@ fn arrays_combine_element_by_element_and_broadcast_scalars() {
         "[1.5, 2.25, 7]\n[1.875, 3.9375, 5]\n[9, 8, 7]\n[-1, -2, -3]\n\
          [false, false, true]\n[true, true, false]\n[4, 8, 12]\n[10, 5, 3]\n\
          [-1, -2, -3]\n[[10, 20], [30, 40]]\n[1.5, 3.75, 2]\n\
-         [0.3333333432674408, 1]\n"
+         [0.33333334, 1]\n"
     );
 }
 

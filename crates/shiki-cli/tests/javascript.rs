@@ -298,6 +298,9 @@ fn main() effects { Console } {
   println((r, Tensor[F16, 2]([0.1, 0.2])))
   let spec = "+08.3"
   println((1.5.format(spec), 255.format("+x"), 1.5.format("x"), 1.format(".2")))
+  println(((-0.0).total_cmp(0.0), 2.5.total_cmp(2.5), (1.0 / 0.0).total_cmp(1.0e308), 1.0f32.total_cmp(0.5f32)))
+  let ratio = Quantity[F64, Meter](3.0) / Quantity[F64, Meter](2.0)
+  println((ratio, [ratio, Quantity[F64, One](2.0e10)]))
 }
 "#,
     )
