@@ -366,16 +366,17 @@ impl Lower<'_> {
         {
             return None;
         }
-        let ok = match (
-            self.checked.type_at(base.span)?,
-            method.text.as_str(),
-            args.len(),
-        ) {
-            (Ty::Array(_), "push" | "concat" | "extend", 1) => true,
-            (Ty::Map(..), "insert", 2) | (Ty::Map(..) | Ty::Set(_), "remove", 1) => true,
-            (Ty::Set(_), "insert", 1) => true,
-            _ => false,
-        };
+        let ok = matches!(
+            (
+                self.checked.type_at(base.span)?,
+                method.text.as_str(),
+                args.len(),
+            ),
+            (Ty::Array(_), "push" | "concat" | "extend", 1)
+                | (Ty::Map(..), "insert", 2)
+                | (Ty::Map(..) | Ty::Set(_), "remove", 1)
+                | (Ty::Set(_), "insert", 1)
+        );
         ok.then_some((method.text.as_str(), args.as_slice()))
     }
 
