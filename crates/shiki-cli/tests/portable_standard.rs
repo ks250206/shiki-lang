@@ -1213,6 +1213,46 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
+fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
+    for (op, body) in [
+        ("Io.buffer", "println(await Io.buffer())"),
+        ("Udp.bind", "println(await Udp.bind(\"127.0.0.1:0\"))"),
+        (
+            "Fs.create_writer",
+            "println(await Fs.create_writer(\"out.txt\"))",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("main.shiki"),
+            format!(
+                "async fn main() effects {{ Console, Async, Network, FileSystem }} {{\n  {body}\n}}\n"
+            ),
+        )
+        .unwrap();
+        for args in [
+            &["run", "main.shiki", "--target", "native", "--format=json"][..],
+            &["run", "main.shiki", "--target", "wasm", "--format=json"],
+            &["build", "main.shiki", "--target", "js", "--format=json"],
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{op} {args:?}");
+            let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(diagnostic["code"], "SHK-B001", "{args:?}: {diagnostic}");
+            assert!(
+                diagnostic["message"].as_str().unwrap().contains(op),
+                "{diagnostic}"
+            );
+        }
+        assert!(!dir.path().join("main.js").exists());
+    }
+}
+
+#[test]
 #[ignore = "requires cached runtime dependencies, rustc and wasm32-wasip1"]
 fn portable_nn_regression_agrees_bit_for_bit() {
     // Issue #133: MSE training shares the CNN runtime, so a ReLU network trains
@@ -1264,6 +1304,58 @@ fn main() effects { Console } { println(run()) }
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "Ok(0.7428356572926678 0.02779489368362891 0.022830920242837727 0.0025843695439817576 1.416251556918016)\n",
+            "{target}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_brace_globs_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.path
+
+fn run() -> Result[String, String] {
+  let a = path.expand_braces("{src,tests/unit}/*.{rs,md}")?
+  let b = path.expand_braces("x{a,{b,c}}y{,.bak}")?
+  assert path.matches_glob_braces("src/**/*.{rs,md}", "src/a/b.md")?
+  assert !path.matches_glob_braces("src/**/*.{rs,md}", "src/a/b.txt")?
+  assert path.matches_glob("{a,b}", "{a,b}")
+  let wide = path.expand_braces("{a,b}".repeat(10))?
+  Ok(a.join(" ") + "|" + b.join(" ") + "|" + wide.len().to_string())
+}
+
+fn main() effects { Console } {
+  println(run())
+  println(path.expand_braces("x}a{"))
+  println(path.expand_braces("{a,b}".repeat(11)))
+  println(path.expand_braces("{".repeat(2000) + "}".repeat(2000)))
+  println(path.expand_braces("{a}".repeat(1300)))
+}
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "js", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "Ok(src/*.rs src/*.md tests/unit/*.rs tests/unit/*.md|xay xay.bak xby xby.bak xcy xcy.bak|1024)\n\
+             Err(unbalanced '}' in glob pattern)\n\
+             Err(glob brace expansion exceeds 1024 patterns)\n\
+             Err(glob braces nest deeper than 16 levels)\n\
+             Err(glob pattern has more than 64 brace groups)\n",
             "{target}"
         );
     }

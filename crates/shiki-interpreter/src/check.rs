@@ -2,6 +2,7 @@ mod csv;
 pub(crate) mod effects;
 mod ghost;
 mod shared;
+pub(crate) mod streams;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -276,6 +277,8 @@ fn infer_program<'a>(
                 literals: &mut literals,
                 hint: None,
                 tool_args: HashSet::new(),
+                streams: vec![],
+                stream_calls: vec![],
                 sql_inputs: HashMap::new(),
                 keys: vec![],
                 heap_keys: vec![],
@@ -389,6 +392,16 @@ fn infer_program<'a>(
                         format!("{ty} does not implement {}", display_name(bound)),
                     ));
                 }
+            }
+            // A generic stream function's I/O is attributed to the caller
+            // that chose the concrete handle (ADR 0082).
+            for (ty, bound, span, row) in &checker.stream_calls {
+                let ty = checker.inf.resolve(ty);
+                streams::require_effect(&ty, bound, row, *span)?;
+            }
+            for (ty, kind, span, row) in &checker.streams {
+                let ty = checker.inf.resolve(ty);
+                streams::check_handle(&globals, &ty, kind, &f.bounds, row, *span)?;
             }
             // Worker safety is intrinsic even if a source trait shadows Send or Sync.
             for (span, raw, argument) in checker.transfers {
@@ -613,6 +626,12 @@ struct Checker<'a> {
     // integer literal fixed-width. infer() always takes it first.
     hint: Option<Ty>,
     tool_args: HashSet<Span>,
+    // Handles passed to `Io` operations, the stream kind each needs and
+    // the effect row active at the call.
+    streams: Vec<(Ty, &'static str, Span, EffectRow)>,
+    // Type arguments chosen for `Reader` / `Writer` parameters of direct
+    // generic calls, with the effect row active at the call.
+    stream_calls: Vec<(Ty, String, Span, EffectRow)>,
     sql_inputs: HashMap<Span, (Ty, bool)>,
     keys: Vec<(Span, Ty)>,
     heap_keys: Vec<(Span, Ty)>,
@@ -1869,6 +1888,55 @@ impl Checker<'_> {
                 }
                 return Ok(fallible(Ty::Unit));
             }
+            "Io.write" | "Udp.send_to" => {
+                let udp = n.text == "Udp.send_to";
+                arity(n, if udp { 3 } else { 2 }, args.len())?;
+                self.require(if udp { "Network" } else { "Async" }, n.span)?;
+                let handle = if udp {
+                    Ty::Resource("UdpSocket")
+                } else {
+                    self.stream_arg(n, "Writer")
+                };
+                self.expect(&args[0], &handle)?;
+                if udp {
+                    self.expect(&args[1], &Str)?;
+                }
+                self.text_or_bytes(&args[args.len() - 1])?;
+                return Ok(fallible(Ty::Unit));
+            }
+            "Io.read" | "Io.read_until" => {
+                let mut params = vec![self.stream_arg(n, "Reader"), Int];
+                if n.text == "Io.read_until" {
+                    params.push(Int);
+                }
+                ("Async", params, Ty::Option(Box::new(ints())))
+            }
+            "Io.read_line" => (
+                "Async",
+                vec![self.stream_arg(n, "Reader")],
+                Ty::Option(Box::new(Str)),
+            ),
+            "Io.flush" => ("Async", vec![self.stream_arg(n, "Writer")], Ty::Unit),
+            "Io.close" => ("Async", vec![self.stream_arg(n, "Stream")], Ty::Unit),
+            "Io.stdin" => ("Console", vec![], Ty::Resource("Stdin")),
+            "Io.stdout" => ("Console", vec![], Ty::Resource("Stdout")),
+            "Io.stderr" => ("Console", vec![], Ty::Resource("Stderr")),
+            "Io.buffer" => ("Async", vec![], Ty::Resource("ByteBuffer")),
+            "Io.contents" => ("Async", vec![Ty::Resource("ByteBuffer")], ints()),
+            "Udp.bind" => ("Network", vec![Str], Ty::Resource("UdpSocket")),
+            "Udp.recv_from" => {
+                let mut params = vec![Ty::Resource("UdpSocket")];
+                if args.len() != 1 {
+                    params.push(Int);
+                }
+                (
+                    "Network",
+                    params,
+                    Ty::Named(TUPLE.into(), vec![Str, ints()]),
+                )
+            }
+            "Udp.local_address" => ("Network", vec![Ty::Resource("UdpSocket")], Str),
+            "Udp.close" => ("Network", vec![Ty::Resource("UdpSocket")], Ty::Unit),
             "Tcp.send_text" => ("Network", vec![Ty::Resource("TcpStream"), Str], Ty::Unit),
             "Tcp.chunks" => (
                 "Network",
@@ -1981,6 +2049,10 @@ impl Checker<'_> {
                 Ty::Named(FILE_METADATA.into(), vec![]),
             ),
             "Fs.read_text" => ("FileSystem", vec![Str], Str),
+            "Fs.open_reader" => ("FileSystem", vec![Str], Ty::Resource("FileReader")),
+            "Fs.create_writer" | "Fs.append_writer" => {
+                ("FileSystem", vec![Str], Ty::Resource("FileWriter"))
+            }
             "Fs.lines" => (
                 "FileSystem",
                 if args.len() == 1 {
@@ -2107,7 +2179,10 @@ impl Checker<'_> {
             .zip(&sig.function.generics)
             .map(|(t, param)| self.globals.argument(t, param.constant, self.scope))
             .collect::<Fallible<Vec<_>>>()?;
-        Ok(sig.instantiate(&mut self.inf, name.span, &explicit))
+        let start = self.inf.obligations.len();
+        let ty = sig.instantiate(&mut self.inf, name.span, &explicit);
+        self.stream_obligations(start);
+        Ok(ty)
     }
 
     fn call(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {

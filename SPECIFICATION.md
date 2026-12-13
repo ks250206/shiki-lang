@@ -516,7 +516,7 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 [開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
 
-v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。CSV の方言（引用符、見出しの有無、BOM、未知の列）を指定する型付き変換と、`FileSystem` 効果によるレコード単位の逐次読み込み（`std.csv`）は [ADR 0079](specification/0079-csv-stream.md) に従う。
+v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。CSV の方言（引用符、見出しの有無、BOM、未知の列）を指定する型付き変換と、`FileSystem` 効果によるレコード単位の逐次読み込み（`std.csv`）は [ADR 0079](specification/0079-csv-stream.md) に従う。ファイル・標準入出力・TCP・メモリ上のバッファに共通の組み込みトレイト `Reader` / `Writer`（効果はハンドルの型と総称関数の具体化で決まる）、バッファ付きのファイル書き込み、`{a,b}` を展開し走査中に枝刈りする `fs.glob` は [ADR 0082](specification/0082-io-udp-glob.md) に従う。
 
 v1.15 開発版の画像とファイルのバイト列操作は [ADR 0028](specification/0028-images.md) に従う。
 
@@ -528,7 +528,7 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 開発版の再現可能な乱数、OS 乱数および暗号処理は [ADR 0059](specification/0059-crypto.md) に従う。HTTP のメッセージ、接続、TLS 終端と HTTP/2 を [ADR 0061](specification/0061-http.md)、WebSocket のセッションを [ADR 0062](specification/0062-websocket.md) に定める。
 
-独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。
+独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
 ### 9.1 レイヤー
 
@@ -545,7 +545,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.time, std.uuid, std.ulid, std.nanoid | Date、UTC Timestamp、Duration、timezone、UUID（v3/v4/v5/v7、nil/max）、ULID（単調生成）、nanoid |
 | std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
-| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム |
+| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
 | std.async, std.sync | Task、Channel、Cancellation、同期 |
 | std.net, std.http, std.websocket | DNS、TCP/UDP、TLS、HTTP、WS クライアント/サーバー |

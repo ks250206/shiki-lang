@@ -171,3 +171,139 @@ pub async fn find_glob(root: String, pattern: String, max_entries: Int) -> Resul
   }
   Ok(matched)
 }
+
+// Matcher positions are (alternative, segment index) pairs. `glob_advance`
+// adds each position in `moves` and the positions after the `**` segments
+// that follow it, once each: a set of their numbers (alternative * width +
+// index) keeps a step linear in the number of positions, and the result is
+// built in place rather than copied per position (ADR 0082).
+fn glob_advance(patterns: Array[Array[String]], width: Int, moves: Array[(Int, Int)]) -> Array[(Int, Int)] {
+  let mut items: Array[(Int, Int)] = []
+  let mut seen: Set[Int] = Set.new()
+  for m in moves {
+    let segs = patterns[m.0]
+    let mut i = m.1
+    while i >= 0 {
+      let id = m.0 * width + i
+      // A position already present brought its `**` successors along.
+      if seen.contains(id) { break }
+      seen = seen.insert(id)
+      items = items.push((m.0, i))
+      if i < segs.len() && segs[i] == "**" { i += 1 } else { i = -1 }
+    }
+  }
+  items
+}
+
+// Positions after one more path segment named `name`.
+fn glob_step(patterns: Array[Array[String]], width: Int, states: Array[(Int, Int)], name: String) -> Array[(Int, Int)] {
+  let mut moves: Array[(Int, Int)] = []
+  for s in states {
+    let segs = patterns[s.0]
+    if s.1 < segs.len() {
+      if segs[s.1] == "**" {
+        moves = moves.push(s)
+      } else if path.matches_segment(segs[s.1], name) {
+        moves = moves.push((s.0, s.1 + 1))
+      }
+    }
+  }
+  glob_advance(patterns, width, moves)
+}
+
+// Match `pattern` (relative to the file root, with `{a,b}`, `*`, `?` and
+// `**`) while walking, and enter only directories whose remaining pattern can
+// still match (ADR 0082). Symlinks are never followed. At most 65,536 entries
+// are examined.
+pub async fn glob(pattern: String) -> Result[Array[String], String] effects { Async, FileSystem } {
+  await glob_limit(pattern, 65536)
+}
+
+fn glob_patterns(pattern: String) -> Result[Array[Array[String]], String] {
+  let mut patterns: Array[Array[String]] = []
+  let mut seen: Set[String] = Set.new()
+  for alt in path.expand_braces(pattern)? {
+    // `{a,a}` and similar repeat an alternative; match it once.
+    if seen.contains(alt) { continue }
+    seen = seen.insert(alt)
+    let parts = path.components(alt)
+    if path.is_absolute(alt) || parts.is_empty() || parts.contains("..") {
+      return Err("expected a relative glob pattern")
+    }
+    patterns = patterns.push(parts)
+  }
+  Ok(patterns)
+}
+
+pub async fn glob_limit(pattern: String, max_entries: Int) -> Result[Array[String], String] effects { Async, FileSystem } {
+  if max_entries <= 0 { return Err("max_entries must be positive") }
+  let patterns = glob_patterns(pattern)?
+  let mut width = 1
+  for p in patterns {
+    if p.len() + 1 > width { width = p.len() + 1 }
+  }
+  let mut origins: Array[(Int, Int)] = []
+  for a in 0..<patterns.len() { origins = origins.push((a, 0)) }
+  let start = glob_advance(patterns, width, origins)
+  let mut queue: Array[(String, Array[(Int, Int)])] = [("", start)]
+  let mut head = 0
+  let mut examined = 0
+  let mut found: Array[String] = []
+  while head < queue.len() {
+    let (dir, states) = queue[head]
+    head += 1
+    let pending = states.iter().filter(fn(s: (Int, Int)) { s.1 < patterns[s.0].len() }).collect()
+    if pending.is_empty() { continue }
+    // Literal next segments need no listing: probe each name directly.
+    let mut literal = pending.iter().all(fn(s: (Int, Int)) {
+      let seg = patterns[s.0][s.1]
+      seg != "**" && !path.has_wildcard(seg)
+    })
+    if literal {
+      // On a case-insensitive filesystem names that differ only in case
+      // probe the same entry; list the directory to see its real name.
+      let mut exact: Set[String] = Set.new()
+      let mut folded: Set[String] = Set.new()
+      for s in pending {
+        let name = patterns[s.0][s.1]
+        exact = exact.insert(name)
+        folded = folded.insert(name.to_lower())
+      }
+      if folded.len() != exact.len() { literal = false }
+    }
+    let mut names: Array[String] = []
+    if literal {
+      let mut probed: Set[String] = Set.new()
+      for s in pending {
+        let name = patterns[s.0][s.1]
+        if !probed.contains(name) {
+          probed = probed.insert(name)
+          examined += 1
+          if examined > max_entries { return Err("glob entry limit exceeded") }
+          let probe = if dir.is_empty() { name } else { path.join(dir, name) }
+          if (await Fs.exists(probe))? {
+            names = names.push(name)
+          }
+        }
+      }
+    } else {
+      names = (await Fs.list(if dir.is_empty() { "." } else { dir }))?
+      examined += names.len()
+      if examined > max_entries { return Err("glob entry limit exceeded") }
+    }
+    for name in names {
+      let full = if dir.is_empty() { name } else { path.join(dir, name) }
+      let next = glob_step(patterns, width, pending, name)
+      if next.iter().any(fn(s: (Int, Int)) { s.1 == patterns[s.0].len() }) {
+        found = found.push(full)
+      }
+      if next.iter().any(fn(s: (Int, Int)) { s.1 < patterns[s.0].len() }) {
+        let meta = (await Fs.metadata(full))?
+        if meta.kind == "directory" {
+          queue = queue.push((full, next))
+        }
+      }
+    }
+  }
+  Ok(found.sorted())
+}

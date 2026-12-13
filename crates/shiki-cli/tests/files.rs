@@ -125,6 +125,42 @@ fn directories_and_console_streams() {
 }
 
 #[test]
+fn stdio_handles_share_position_and_order_with_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"import std.io
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let input = (await io.stdin())?
+  let out = (await io.stdout())?
+  println(await Io.read(input, 3))
+  println(await Cli.read_line())
+  (await Io.write(out, "raw "))?
+  println("line")
+  println(await Io.read_until(input, 44, 10))
+  println(await io.read_lines(input, 10))
+  let err = (await io.stderr())?
+  (await io.write(err, "to stderr\n"))?
+  (await Io.close(input))?
+  println(await Io.read(input, 1))
+  Ok(())
+}"#;
+    let expected = "Ok(Some([104, 101, 108]))\nOk(Some(lo))\nraw line\n\
+                    Ok(Some([97, 44]))\nOk([b, last])\nErr(stream closed)\n";
+    for args in [&[][..], &["--stdin"]] {
+        let out = run(dir.path(), source, args, b"hello\na,b\nlast");
+        assert!(out.status.success(), "{args:?} {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{args:?}");
+        assert_eq!(out.stderr, b"to stderr\n", "{args:?}");
+    }
+    // JSON diagnostics own stderr, so the handle refuses to write there.
+    let out = run(dir.path(), source, &["--format=json"], b"hello\na,b\nlast");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("permission denied: Io.write")
+            || String::from_utf8_lossy(&out.stderr).contains("permission denied: Io.write"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn measurements_validate_csv_units_and_write_a_report() {
     const APP: &str = include_str!("../../../examples/measurements.shiki");
     let dir = tempfile::tempdir().unwrap();

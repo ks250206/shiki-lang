@@ -51,6 +51,7 @@
     ["Synchronization", "supported", "Send-constrained typed channels and select, value mutexes, semaphores and Int, Bool or F64 atomics"],
     ["Web servers", "supported", "HTTP/1.1 and HTTP/2 with TLS, client grants, async handlers, forms, escaped HTML, signed cookies, static files and WebSockets"],
     ["System utilities", "supported", "Regex, UUID, Latin-1, Windows-1252 and Shift_JIS decoding, file line streams, environment, seeded and OS randomness, cryptography"],
+    ["Streams and sockets", "supported", "Built-in Reader and Writer bounds over files, stdio, TCP and in-memory buffers with handle-typed effects, buffered file writers, policy-scoped UDP sockets and pruned brace globs"],
     ["Hashes and identifiers", "supported", "Dependency-free MD5/SHA-1 (legacy only), SHA-2, SHA-3, BLAKE3, XXH64, XXH3-128, SipHash-2-4 and HMAC with streaming hashers; UUID v3/v4/v5, ULID with a monotonic generator and unbiased nanoid"],
     ["Precision arithmetic", "supported", "v1.26 Bounded BigInt, Rational, Decimal and outward-rounded F64 intervals"],
     ["Dynamic arrays", "supported", "CPU F64 strided views, broadcasting, division, matrix products, unary maps and axis reductions"],

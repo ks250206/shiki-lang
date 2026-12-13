@@ -51,6 +51,7 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.log", include_str!("../std/log.shiki")),
     ("std.graph", include_str!("../std/graph.shiki")),
     ("std.fs", include_str!("../std/fs.shiki")),
+    ("std.io", include_str!("../std/io.shiki")),
     ("std.csv", include_str!("../std/csv.shiki")),
     ("std.net", include_str!("../std/net.shiki")),
     ("std.sync", include_str!("../std/sync.shiki")),

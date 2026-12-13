@@ -1,0 +1,159 @@
+module std.io
+
+// Common stream interface (ADR 0082). `Reader` and `Writer` are built-in
+// traits implemented by FileReader, FileWriter, TcpStream, Stdin, Stdout,
+// Stderr and ByteBuffer. The functions below only need `Async`; a caller that
+// picks a concrete handle also declares that handle's effect (FileSystem,
+// Network or Console). A ByteBuffer needs none, so tests can use memory.
+
+// Bytes requested from the stream per read in the helpers below.
+fn chunk() -> Int { 4096 }
+
+pub async fn stdin() -> Result[Stdin, String] effects { Async, Console } {
+  await Io.stdin()
+}
+
+pub async fn stdout() -> Result[Stdout, String] effects { Async, Console } {
+  await Io.stdout()
+}
+
+pub async fn stderr() -> Result[Stderr, String] effects { Async, Console } {
+  await Io.stderr()
+}
+
+// An empty first-in, first-out byte buffer: writes append, reads consume.
+pub async fn buffer() -> Result[ByteBuffer, String] effects { Async } {
+  await Io.buffer()
+}
+
+pub async fn from_text(text: String) -> Result[ByteBuffer, String] effects { Async } {
+  let buf = (await Io.buffer())?
+  (await Io.write(buf, text))?
+  Ok(buf)
+}
+
+pub async fn from_bytes(data: Array[Int]) -> Result[ByteBuffer, String] effects { Async } {
+  let buf = (await Io.buffer())?
+  (await Io.write(buf, data))?
+  Ok(buf)
+}
+
+// The unread bytes of a buffer, without consuming them.
+pub async fn contents(buf: ByteBuffer) -> Result[Array[Int], String] effects { Async } {
+  await Io.contents(buf)
+}
+
+pub async fn contents_text(buf: ByteBuffer) -> Result[String, String] effects { Async } {
+  let data = (await Io.contents(buf))?
+  Bytes.from_utf8(data)
+}
+
+pub async fn open_reader(p: String) -> Result[FileReader, String] effects { Async, FileSystem } {
+  await Fs.open_reader(p)
+}
+
+// A buffered writer for a new file (the `create` permission).
+pub async fn create_writer(p: String) -> Result[FileWriter, String] effects { Async, FileSystem } {
+  await Fs.create_writer(p)
+}
+
+// A buffered writer appending to an existing file (the `modify` permission).
+pub async fn append_writer(p: String) -> Result[FileWriter, String] effects { Async, FileSystem } {
+  await Fs.append_writer(p)
+}
+
+pub async fn read[R: Reader](r: R, max: Int) -> Result[Option[Array[Int]], String] effects { Async } {
+  await Io.read(r, max)
+}
+
+pub async fn read_until[R: Reader](r: R, delimiter: Int, limit: Int) -> Result[Option[Array[Int]], String] effects { Async } {
+  await Io.read_until(r, delimiter, limit)
+}
+
+pub async fn read_line[R: Reader](r: R) -> Result[Option[String], String] effects { Async } {
+  await Io.read_line(r)
+}
+
+// Every remaining byte, or Err once more than `limit` bytes arrive.
+pub async fn read_to_end[R: Reader](r: R, limit: Int) -> Result[Array[Int], String] effects { Async } {
+  if limit < 0 { return Err("negative read limit") }
+  let mut out: Array[Int] = []
+  loop {
+    match (await Io.read(r, chunk()))? {
+      Some(data) => {
+        if out.len() + data.len() > limit {
+          return Err("read limit exceeded")
+        }
+        out = out.concat(data)
+      }
+      None => return Ok(out),
+    }
+  }
+}
+
+// Every remaining line, or Err once more than `limit` lines arrive.
+pub async fn read_lines[R: Reader](r: R, limit: Int) -> Result[Array[String], String] effects { Async } {
+  if limit < 0 { return Err("negative line limit") }
+  let mut out: Array[String] = []
+  loop {
+    match (await Io.read_line(r))? {
+      Some(line) => {
+        if out.len() >= limit {
+          return Err("line limit exceeded")
+        }
+        out = out.push(line)
+      }
+      None => return Ok(out),
+    }
+  }
+}
+
+pub async fn write[W: Writer](w: W, text: String) -> Result[Unit, String] effects { Async } {
+  await Io.write(w, text)
+}
+
+pub async fn write_bytes[W: Writer](w: W, data: Array[Int]) -> Result[Unit, String] effects { Async } {
+  await Io.write(w, data)
+}
+
+pub async fn write_line[W: Writer](w: W, text: String) -> Result[Unit, String] effects { Async } {
+  await Io.write(w, text + "\n")
+}
+
+pub async fn write_lines[W: Writer](w: W, lines: Array[String]) -> Result[Unit, String] effects { Async } {
+  for line in lines {
+    (await Io.write(w, line + "\n"))?
+  }
+  Ok(())
+}
+
+pub async fn flush[W: Writer](w: W) -> Result[Unit, String] effects { Async } {
+  await Io.flush(w)
+}
+
+pub async fn close_reader[R: Reader](r: R) -> Result[Unit, String] effects { Async } {
+  await Io.close(r)
+}
+
+pub async fn close_writer[W: Writer](w: W) -> Result[Unit, String] effects { Async } {
+  await Io.close(w)
+}
+
+// Copy until the end of `r`, returning the byte count. Err once more than
+// `limit` bytes would be copied; the bytes before it are already written.
+pub async fn copy[R: Reader, W: Writer](r: R, w: W, limit: Int) -> Result[Int, String] effects { Async } {
+  if limit < 0 { return Err("negative copy limit") }
+  let mut total = 0
+  loop {
+    match (await Io.read(r, chunk()))? {
+      Some(data) => {
+        if total + data.len() > limit {
+          return Err("copy limit exceeded")
+        }
+        (await Io.write(w, data))?
+        total += data.len()
+      }
+      None => return Ok(total),
+    }
+  }
+}

@@ -463,9 +463,11 @@ impl Files {
         }
         let dir = match name {
             "Fs.lines" | "Fs.csv" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
-            | "Fs.metadata" => &self.read,
-            "Fs.remove" | "Fs.rename" | "Fs.append_text" => &self.modify,
-            "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" => &self.create,
+            | "Fs.metadata" | "Fs.open_reader" => &self.read,
+            "Fs.remove" | "Fs.rename" | "Fs.append_text" | "Fs.append_writer" => &self.modify,
+            "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" | "Fs.create_writer" => {
+                &self.create
+            }
             _ => unreachable!(),
         }
         .as_ref()
@@ -542,7 +544,25 @@ impl Files {
                     }
                 }
             }
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" => {
+            "Fs.append_writer" => {
+                if path.file_name().is_none() {
+                    return Err("cannot modify the granted root".into());
+                }
+                if !dir.symlink_metadata(path)?.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                let file = dir.open_with(path, OpenOptions::new().append(true))?;
+                let stat = file.metadata()?;
+                if !stat.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                return Ok(super::io::Writer::handle(file, true, limit));
+            }
+            "Fs.create_writer" => {
+                let file = dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
+                return Ok(super::io::Writer::handle(file, false, limit));
+            }
+            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" | "Fs.open_reader" => {
                 if !dir.symlink_metadata(path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
@@ -552,6 +572,9 @@ impl Files {
                 }
                 if name == "Fs.lines" {
                     return Lines::open(file, args.get(1));
+                }
+                if name == "Fs.open_reader" {
+                    return Ok(super::io::Reader::handle(file));
                 }
                 if name == "Fs.csv" {
                     return Records::open(file, &args[1], &args[2]);

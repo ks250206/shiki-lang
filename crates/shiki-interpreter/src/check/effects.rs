@@ -112,6 +112,7 @@ impl Checker<'_> {
                 .get(&n.text)
                 .filter(|sig| sig.function.asynchronous && sig.function.effects.tail.is_none())
                 .ok_or_else(expected)?;
+            self.reject_stream_value(sig.function, n.span)?;
             self.definitions.insert(n.span, sig.function.name.span);
             let mut ty = sig.instantiate(&mut self.inf, n.span, &[]);
             let Ty::Function(_, _, row) = &mut ty else {

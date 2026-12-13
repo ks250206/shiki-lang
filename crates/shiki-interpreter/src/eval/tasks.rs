@@ -231,6 +231,14 @@ impl Vm<'_> {
                         return Err(error);
                     }
                     crate::host::outcome(response, t.span)?
+                } else if callee.text.starts_with("Io.")
+                    && matches!(args.first(), Some(Value::Handle("Stdout", _)))
+                {
+                    // `Io` operations on Stdout share the sink of println
+                    // (ADR 0082). Other tasks, such as `Mutex.new(out)`,
+                    // only carry the handle.
+                    let result = crate::host::io_stdout(self.out, &callee.text, &args);
+                    crate::host::outcome(result, t.span)?
                 } else {
                     let schema = self.globals.codecs.get(&callee.span);
                     let result = self.policy.call(&self.control, &callee.text, &args, schema);

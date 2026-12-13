@@ -1074,6 +1074,13 @@ impl<'a> Globals<'a> {
                     "TcpChunks",
                     "FileLines",
                     "CsvRecords",
+                    "FileReader",
+                    "FileWriter",
+                    "Stdin",
+                    "Stdout",
+                    "Stderr",
+                    "ByteBuffer",
+                    "UdpSocket",
                     "HttpClient",
                     "HttpServer",
                     "HttpExchange",
@@ -1370,6 +1377,12 @@ impl<'a> Globals<'a> {
             if !visited.insert((std::ptr::from_ref(ty), required)) {
                 continue;
             }
+            if self.stream_bound(required) {
+                if !self.stream(ty, required, available) {
+                    return false;
+                }
+                continue;
+            }
             if self.intrinsic(required) {
                 if !self.transfer(ty, required, available) {
                     return false;
@@ -1414,7 +1427,7 @@ impl<'a> Globals<'a> {
 
     fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {
         let mut names = self.names.clone();
-        for name in transfer::MARKERS {
+        for name in transfer::MARKERS.into_iter().chain(transfer::STREAMS) {
             self.traits.insert(
                 name.into(),
                 Interface {
@@ -1516,6 +1529,12 @@ impl<'a> Globals<'a> {
                 ));
             }
             let interface = if let Some(n) = &i.interface {
+                if self.stream_bound(&n.text) {
+                    return Err(trait_error(
+                        n,
+                        "Reader and Writer are implemented only by built-in stream handles",
+                    ));
+                }
                 if self.intrinsic(&n.text) {
                     return Err(trait_error(
                         n,

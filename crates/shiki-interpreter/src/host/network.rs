@@ -4,6 +4,7 @@
 mod http3;
 mod smtp;
 mod tcp;
+mod udp;
 
 use super::{Control, Error, LIMIT, Policy, Result, Value, files, http, string, text};
 use serde::Deserialize;
@@ -24,6 +25,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, ServerName},
     },
 };
+pub(super) use udp::Grants as UdpGrants;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -2395,6 +2395,9 @@ impl<'a> Parser<'a> {
                 || name.text == "Json"
                     && !self.locals.contains(&name.text)
                     && matches!(self.next_text(), "encode_declared" | "decode_lenient")
+                || matches!(name.text.as_str(), "Io" | "Udp")
+                    && !self.locals.contains(&name.text)
+                    && self.next_text().starts_with(char::is_lowercase)
                 || matches!(
                     name.text.as_str(),
                     "Task"

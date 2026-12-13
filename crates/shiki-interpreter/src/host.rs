@@ -7,6 +7,8 @@ mod database;
 mod eventstore;
 mod files;
 mod gc;
+mod io;
+pub(crate) use io::stdout as io_stdout;
 mod network;
 mod process;
 mod serial;
@@ -65,6 +67,8 @@ pub struct Policy {
     http3: Vec<SocketAddr>,
     // Separate from network/listen: a grant covers exactly one ordered UDP pair.
     webrtc: Vec<[SocketAddr; 2]>,
+    /// UDP bind addresses and the peers each socket may use (ADR 0082).
+    udp: network::UdpGrants,
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
     http_clients: network::HttpClients,
@@ -206,6 +210,10 @@ pub(super) fn outcome(v: std::result::Result<Value, String>, span: Span) -> Fall
         Ok(v) => Value::variant("Ok", vec![v], span),
         Err(msg) => Value::variant("Err", vec![string(msg)], span),
     }
+}
+// An `Io` operation whose stream is a `TcpStream` (ADR 0082).
+fn tcp_stream_io(name: &str, args: &[Value]) -> bool {
+    name.starts_with("Io.") && matches!(args.first(), Some(Value::Handle("TcpStream", _)))
 }
 fn string(s: String) -> Value {
     Value::Lit(Literal::String(s))
@@ -352,6 +360,7 @@ impl Policy {
                     | "Http2"
                     | "Http3"
                     | "Tcp"
+                    | "Udp"
                     | "WebSocket"
                     | "Rpc"
                     | "Dns"
@@ -359,7 +368,8 @@ impl Policy {
                     | "Ai"
                     | "WebRtc"
             )
-        ) {
+        ) || tcp_stream_io(name, args)
+        {
             timed = Control {
                 host_timeout: Some(self.timeout()),
                 ..ctrl.clone()
@@ -483,8 +493,13 @@ impl Policy {
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
             | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
             | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" | "Fs.csv"
-            | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes" => {
+            | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes"
+            | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" => {
                 return self.files.call(name, a, self.file_limit.0);
+            }
+            // TCP streams read and write on the async runtime below.
+            _ if name.starts_with("Io.") && !tcp_stream_io(name, a) => {
+                return self.io_op(ctrl, name, a);
             }
             "Sql.transaction" | "Sql.transaction_params" => {
                 return self.database.as_ref().ok_or_else(denied)?.run(
@@ -538,8 +553,11 @@ impl Policy {
         a: &[Value],
         schema: Option<&Shape>,
     ) -> Result<Value> {
-        if name.starts_with("Tcp.") && name != "Tcp.exchange" {
+        if name.starts_with("Tcp.") && name != "Tcp.exchange" || tcp_stream_io(name, a) {
             return self.tcp_op(ctrl, name, a).await;
+        }
+        if name.starts_with("Udp.") {
+            return self.udp_op(ctrl, name, a).await;
         }
         if matches!(name, "Process.run" | "Process.spawn") {
             return self.process(ctrl, name, a).await;

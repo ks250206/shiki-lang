@@ -108,5 +108,17 @@ shiki run client.shiki --policy client.json
 | `Tcp.recv_text(stream, n)` | `Option[String]`。最大 `n` バイトの UTF-8 | 許可済みの接続 |
 | `Tcp.read(stream, n)` | 最大 `n` バイトの `Array[Int]`。空なら EOF | 許可済みの接続 |
 | `Tcp.write(stream, bytes)`、`Tcp.close(stream)` | `Unit` | 許可済みの接続 |
+| `Udp.bind(address)` | `UdpSocket` | `udp` の `bind` と完全に一致するアドレス |
+| `Udp.send_to(socket, address, data)` | `Unit`。1 データグラム 65,507 バイトまで | そのソケットの `peers` |
+| `Udp.recv_from(socket)`、`Udp.recv_from(socket, n)` | `(String, Array[Int])`。送信元とデータ | そのソケットの `peers` からのデータグラムだけを返す |
+| `Udp.local_address(socket)`、`Udp.close(socket)` | `String`、`Unit` | 許可済みのソケット |
+
+`TcpStream` は `Io.read`、`Io.read_until`、`Io.read_line`、`Io.write` でも読み書きできます（[入力の種類によらずに読み書きする](../../guide/files/)）。`read_until` と `read_line` が読み過ぎた分は、次の `Tcp.recv` などが先に返します。
+
+UDP は TCP の `network` とは別に、待受アドレスごとに通信相手を許可します。相手は数値の `IP:port` で書き、ポート 0 は待受アドレスにだけ使えます（OS が選んだポートは `Udp.local_address` で得られます）。相手には未指定（`0.0.0.0`、`::`）・マルチキャスト・ブロードキャストのアドレスを指定できず、IPv6 のスコープ（`%2` など）は別の相手として区別します。一覧にない相手への送信は `Err("permission denied: Udp.send_to")` になり、一覧にない送信元からのデータグラムは捨てられます。`n` バイトを超えるデータグラムは切り詰めずに `Err("datagram exceeds N bytes")` を返します。`timeout_ms` や `Task.timeout` で受信を打ち切ってもソケットはそのまま使えます。
+
+```json title="udp.json"
+{"udp":[{"bind":"127.0.0.1:0","peers":["127.0.0.1:9000"]}]}
+```
 
 `Https.get` は許可したアドレスへ直接接続し、`name` を証明書と照合します。DNS を使う場合も、名前解決だけでは新しい接続先は許可されません。[独自 CA と接続先を指定する例](../../guide/concurrency/)を参照してください。
