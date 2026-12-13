@@ -127,6 +127,33 @@ impl Vm<'_> {
         Ok(value)
     }
 
+    /// A `Db.*` call inside `Db.handle` (ADR 0102). The handler receives
+    /// text parameters and answers with text cells, which decode into the
+    /// declared row type exactly like a PostgreSQL reply.
+    fn database_mock(&mut self, callee: &Name, args: Vec<Value>, span: Span) -> Fallible<Value> {
+        use crate::host::db::{Mock, mock_reply, mock_request};
+        let globals = self.globals;
+        let schema = globals.codecs.get(&callee.span);
+        let request = match mock_request(&callee.text, &args) {
+            Mock::Fail(message) => return crate::host::outcome(Err(message), span),
+            Mock::Handler(request) => request,
+        };
+        let reply = match self.perform("Db", request, span) {
+            Ok(value) => value,
+            Err(Exit::Trap(error)) => return Err(error),
+            _ => unreachable!("checked database handler"),
+        };
+        let Value::Variant(tag, fields, _) = &reply else {
+            unreachable!("checked handler result")
+        };
+        let reply = match (tag.as_str(), &fields[0]) {
+            ("Ok", value) => Ok(value),
+            (_, Value::Lit(Literal::String(message))) => Err(message.clone()),
+            _ => unreachable!("checked handler error"),
+        };
+        crate::host::outcome(mock_reply(&callee.text, &args, reply, schema), span)
+    }
+
     fn start(&mut self, t: Task) -> Fallible<Value> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
@@ -172,6 +199,10 @@ impl Vm<'_> {
                     self.invoke(sig.function, args)?
                 } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {
                     self.substitute(&callee.text, args, t.span)?
+                } else if callee.text.starts_with("Db.")
+                    && self.handlers.iter().any(|(name, _)| name == "Db")
+                {
+                    self.database_mock(&callee, args, t.span)?
                 } else if callee.text == "Cli.parse" {
                     self.policy.cli_parse(
                         &self.control,

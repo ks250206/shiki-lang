@@ -35,36 +35,7 @@ impl Database {
     }
 
     fn open(&self, read_only: bool, control: &Control) -> Result<Connection> {
-        if !self.path.is_absolute() || !self.path.symlink_metadata()?.is_file() {
-            return Err("expected an existing regular SQLite database".into());
-        }
-        let mode = if read_only {
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-        } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-        };
-        // Do not inherit rusqlite's URI parsing or create-if-missing defaults.
-        let flags = mode
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
-        // Resolve aliases such as macOS /var in the trusted parent directory,
-        // leaving the final component for SQLite's no-follow check.
-        let parent = self.path.parent().ok_or("missing database directory")?;
-        let file = self.path.file_name().ok_or("missing database filename")?;
-        let mut db = Connection::open_with_flags(parent.canonicalize()?.join(file), flags)?;
-        interruptible(&mut db, control)?;
-        if read_only {
-            db.pragma_update(None, "query_only", true)?;
-        }
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
-        db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LIMIT as i32)?;
-        db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, LIMIT as i32)?;
-        db.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 256)?;
-        db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
-        Ok(db)
+        open(&self.path, read_only, control)
     }
 
     pub(super) fn run(
@@ -151,6 +122,41 @@ impl Database {
     }
 }
 
+/// Open an existing regular SQLite file without URI parsing, creation or
+/// following a final symlink, in SQLite's defensive mode (ADR 0055).
+pub(super) fn open(path: &Path, read_only: bool, control: &Control) -> Result<Connection> {
+    if !path.is_absolute() || !path.symlink_metadata()?.is_file() {
+        return Err("expected an existing regular SQLite database".into());
+    }
+    let mode = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    // Do not inherit rusqlite's URI parsing or create-if-missing defaults.
+    let flags = mode
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+    // Resolve aliases such as macOS /var in the trusted parent directory,
+    // leaving the final component for SQLite's no-follow check.
+    let parent = path.parent().ok_or("missing database directory")?;
+    let file = path.file_name().ok_or("missing database filename")?;
+    let mut db = Connection::open_with_flags(parent.canonicalize()?.join(file), flags)?;
+    interruptible(&mut db, control)?;
+    if read_only {
+        db.pragma_update(None, "query_only", true)?;
+    }
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LIMIT as i32)?;
+    db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, LIMIT as i32)?;
+    db.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 256)?;
+    db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+    Ok(db)
+}
+
 pub(super) fn interruptible(db: &mut Connection, control: &Control) -> Result<()> {
     // SQLite does not call the VM progress hook while waiting for a lock.
     let busy = control.clone();
@@ -175,7 +181,7 @@ pub(super) fn interruptible(db: &mut Connection, control: &Control) -> Result<()
     Ok(())
 }
 
-fn authorize(ctx: AuthContext<'_>, read_only: bool) -> Authorization {
+pub(super) fn authorize(ctx: AuthContext<'_>, read_only: bool) -> Authorization {
     if ctx.accessor.is_some() || ctx.database_name.is_some_and(|db| db != "main") {
         return Authorization::Deny;
     }

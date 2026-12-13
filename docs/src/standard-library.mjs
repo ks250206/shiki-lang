@@ -36,7 +36,7 @@ const MODULE_CATEGORY = {
   cache: 'web', email: 'web', html: 'web', http: 'web', ip: 'web',
   mime: 'web', net: 'web', session: 'web', template: 'web', url: 'web', web: 'web',
   // system
-  cli: 'system', cron: 'system', diag: 'system', env: 'system', eventstore: 'system',
+  cli: 'system', cron: 'system', db: 'system', diag: 'system', env: 'system', eventstore: 'system',
   fs: 'system', i18n: 'system', log: 'system', path: 'system', process: 'system',
   retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
   // crypto
@@ -54,7 +54,8 @@ const MODULE_CATEGORY = {
   // science
   audio: 'science', color: 'science', constants: 'science', crystal: 'science',
   dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
-  image: 'science', netcdf: 'science', pde: 'science', plot: 'science', signal: 'science',
+  image: 'science', modbus: 'science', mqtt: 'science', netcdf: 'science', opcua: 'science',
+  pde: 'science', plot: 'science', scpi: 'science', signal: 'science',
   spectroscopy: 'science', tiff: 'science', units: 'science', xps: 'science', zarr: 'science',
 }
 
@@ -110,6 +111,7 @@ const descriptions = {
   net: ['reference/http', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
   sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],
   sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
+  db: ['database', 'SQLite と PostgreSQL に共通の Db 操作の誤りを分類する DbError、SQLSTATE の取り出し、再試行の判定、Db.handle で使う模擬応答の組み立て。'],
   uncertain: ['numerics', 'GUM 準拠の標準不確かさと誤差伝播（独立・相関・自動微分・モンテカルロ）。'],
   optimize: ['numerics', '求根（二分法・Brent・Newton）、準ニュートン法 BFGS・範囲制約付き L-BFGS-B、等式・不等式制約付き最適化（拡張ラグランジュ法）、Nelder–Mead、差分進化と単体法。'],
   geometry: ['science', '2D/3D ベクトル、クォータニオン回転、境界ボックス、凸包、多角形判定と 3D 空間格子。'],
@@ -160,12 +162,17 @@ const descriptions = {
   'proof.int': ['proof', '`shiki prove` が証明した整数の補題。truncation の除算・剰余の範囲と恒等式、abs・min・max・clamp・sign・pow の ghost fn と、絶対値の三角不等式や乗算の単調性。実行時には何もしません。'],
   'proof.array': ['proof', '`shiki prove` が証明した Array[Int] の補題。先頭 n 要素の和・個数・最大・最小の ghost fn と、その範囲・単調性、ソート済み・置換・push・concat・slice の性質。実行時には何もしません。'],
   vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
+  scpi: ['science', 'VISA / SCPI 計測器制御（*IDN?・*RST・*OPC?・SYST:ERR?、IEEE 488.2 確定長バイナリブロック、USBTMC 1.0 フレーミング、Quantity 単位付き計測値、インジェクション防止、モック・エフェクト・TCP/シリアル対応）。'],
+  modbus: ['science', 'Modbus TCP（MBAP）および RTU（CRC-16/Modbus）のプロトコル符号化・復号（FC01〜FC06・FC15・FC16、例外応答、ビット・ワード補助、モックスレーブ、エフェクト、TCP/シリアル対応）。'],
+  mqtt: ['reference/http', 'MQTT 3.1.1 パケットコーデック（CONNECT〜DISCONNECT、残余長 varint、トピックワイルドカード照合）、ポリシー検証付き TCP/TLS 非同期クライアントと Channel 連携。'],
+  opcua: ['science', 'OPC UA バイナリプロトコル初期読み取り専用サブセット（HEL/ACK、OPN/CLO、Session、ReadRequest/ReadResponse、NodeId/Variant/DataValue/StatusCode、ループバック既定セキュリティ境界、モック対応）。'],
 }
 
 // Modules that rely on CLI-only host ops unavailable in browser WASM Playground.
 const CLI_ONLY_MODULES = new Set([
-  'web', 'columnar', 'hdf5', 'eventstore', 'process', 'fs', 'net', 'sql',
+  'web', 'columnar', 'hdf5', 'eventstore', 'process', 'fs', 'net', 'sql', 'db',
   'sync', 'crypto', 'session', 'jwt', 'env', 'cli', 'email',
+  'scpi', 'modbus', 'mqtt', 'opcua',
 ])
 
 const HOST_EFFECT_RE = /\b(Async|FileSystem|Network|Process|Database|Environment|Serial|Smtp|Ai|Llm|Random|Clock)\b/
@@ -174,7 +181,7 @@ function isPlaygroundRunnable(code) {
   if (!/\bfn\s+main\s*\(/.test(code)) return false
   if (/\basync\s+fn\s+main\b/.test(code)) return false
   if (HOST_EFFECT_RE.test(code)) return false
-  if (/\b(Fs|Http|Https|Http2|Http3|Tcp|Dns|WebSocket|WebRtc|Sql|Process|Env|Cli|Crypto|Smtp|Ai|Serial)\./.test(code)) {
+  if (/\b(Fs|Http|Https|Http2|Http3|Tcp|Dns|WebSocket|WebRtc|Sql|Db|Process|Env|Cli|Crypto|Smtp|Ai|Serial)\./.test(code)) {
     return false
   }
   const imports = [...code.matchAll(/^import\s+std\.([a-z0-9_]+(?:\.[a-z0-9_]+)*)/gm)].map(m => m[1])

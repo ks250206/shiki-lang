@@ -8,6 +8,10 @@ pub async fn tcp_connect(address: String) -> Result[TcpStream, String] effects {
   await Tcp.connect(address)
 }
 
+pub async fn tcp_connect_tls(name: String, address: String) -> Result[TcpStream, String] effects { Async, Network } {
+  await Tcp.connect_tls(name, address)
+}
+
 pub async fn tcp_send_text(stream: TcpStream, text: String) -> Result[Unit, String] effects { Async, Network } {
   await Tcp.send_text(stream, text)
 }

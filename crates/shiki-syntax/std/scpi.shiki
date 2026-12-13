@@ -1,0 +1,788 @@
+module std.scpi
+
+import std.bytes
+import std.io
+
+// Typed VISA / SCPI lab-instrument layer (ADR 0103).
+// Provides strict SCPI command validation (preventing newline/control injection),
+// IEEE 488.2 common commands (*IDN?, *RST, *OPC?, SYST:ERR?), definite-length
+// binary blocks (#<d><len><bytes>), USBTMC 1.0 framing, unit-annotated Quantity
+// measurements, pluggable transport traits, algebraic effect handlers, and
+// policy-enforced TCP/Serial async transports.
+
+// ---------------------------------------------------------------- constants & validation
+
+fn max_command_bytes() -> Int { 4096 }
+fn max_block_bytes() -> Int { 524288 }
+fn max_error_drain() -> Int { 256 }
+
+pub struct Options {
+  pub terminator: String,
+  pub max_response_bytes: Int,
+  pub timeout_ms: Int,
+}
+
+pub fn default_options() -> Options {
+  Options { terminator: "\n", max_response_bytes: 65536, timeout_ms: 5000 }
+}
+
+pub fn validate_terminator(term: String) -> Result[String, String] {
+  if term == "\n" || term == "\r\n" || term == "\r" {
+    Ok(term)
+  } else {
+    Err("SCPI terminator must be LF, CRLF, or CR")
+  }
+}
+
+pub fn validate_options(opts: Options) -> Result[Options, String] {
+  validate_terminator(opts.terminator)?
+  if opts.max_response_bytes < 1 || opts.max_response_bytes > max_block_bytes() {
+    return Err("SCPI max_response_bytes must be in 1..=524288")
+  }
+  if opts.timeout_ms < 1 || opts.timeout_ms > 600000 {
+    return Err("SCPI timeout_ms must be in 1..=600000")
+  }
+  Ok(opts)
+}
+
+// Rejects empty commands, non-ASCII bytes, and all ASCII control characters
+// (including CR, LF, NUL, ESC) to prevent SCPI command injection.
+pub fn validate_command(command: String) -> Result[String, String] {
+  let trimmed = command.trim()
+  if trimmed.is_empty() {
+    return Err("SCPI command must not be empty")
+  }
+  if command.byte_len() > max_command_bytes() {
+    return Err("SCPI command exceeds 4096 bytes")
+  }
+  let raw = bytes.utf8(command)?
+  for b in raw {
+    if b < 32 || b > 126 {
+      return Err("SCPI command contains forbidden control or non-ASCII byte")
+    }
+  }
+  Ok(trimmed)
+}
+
+// ---------------------------------------------------------------- typed models
+
+pub struct Identity {
+  pub manufacturer: String,
+  pub model: String,
+  pub serial: String,
+  pub firmware: String,
+}
+
+pub struct ScpiError {
+  pub code: Int,
+  pub message: String,
+}
+
+impl ScpiError {
+  pub fn is_ok(self: Self) -> Bool {
+    self.code == 0
+  }
+}
+
+pub fn parse_identity(response: String) -> Result[Identity, String] {
+  let trimmed = response.trim()
+  let parts = trimmed.split(",")
+  if parts.len() < 4 {
+    return Err("invalid *IDN? response: expected 4 comma-separated fields")
+  }
+  let manufacturer = parts[0].trim()
+  let model = parts[1].trim()
+  let serial = parts[2].trim()
+  let mut fw_parts: Array[String] = []
+  for i in 3..<parts.len() {
+    fw_parts = fw_parts.push(parts[i].trim())
+  }
+  let firmware = fw_parts.join(",")
+  if manufacturer.is_empty() || model.is_empty() {
+    return Err("invalid *IDN? response: empty manufacturer or model")
+  }
+  Ok(Identity {
+    manufacturer: manufacturer,
+    model: model,
+    serial: serial,
+    firmware: firmware,
+  })
+}
+
+pub fn parse_error(response: String) -> Result[ScpiError, String] {
+  let trimmed = response.trim()
+  let (code_raw, msg_raw) = match trimmed.split_once(",") {
+    Some(pair) => pair,
+    None => return Err("invalid SYST:ERR? response: expected code,\"message\""),
+  }
+  let code_str = code_raw.trim()
+  let code_bytes = bytes.utf8(code_str)?
+  if code_bytes.is_empty() {
+    return Err("invalid SYST:ERR? code: " + code_str)
+  }
+  let start_idx = if code_bytes[0] == 43 || code_bytes[0] == 45 { 1 } else { 0 }
+  if start_idx >= code_bytes.len() {
+    return Err("invalid SYST:ERR? code: " + code_str)
+  }
+  for i in start_idx..<code_bytes.len() {
+    if code_bytes[i] < 48 || code_bytes[i] > 57 {
+      return Err("invalid SYST:ERR? code: " + code_str)
+    }
+  }
+  let clean_code = if code_bytes[0] == 43 {
+    code_str.substring(1, code_str.len()).unwrap_or("")
+  } else {
+    code_str
+  }
+  let code = match clean_code.to_int() {
+    Some(n) => n,
+    None => return Err("invalid SYST:ERR? code: " + code_str),
+  }
+  let m = msg_raw.trim()
+  let message = if m.len() >= 2 && m.starts_with("\"") && m.ends_with("\"") {
+    m.substring(1, m.len() - 1).unwrap_or("")
+  } else {
+    m
+  }
+  Ok(ScpiError { code: code, message: message })
+}
+
+pub fn parse_opc(response: String) -> Result[Bool, String] {
+  let trimmed = response.trim()
+  if trimmed == "1" || trimmed == "+1" || trimmed == "1.0" {
+    return Ok(true)
+  }
+  if trimmed == "0" || trimmed == "+0" || trimmed == "0.0" {
+    return Ok(false)
+  }
+  Err("invalid *OPC? response: " + trimmed)
+}
+
+pub fn parse_f64(response: String) -> Result[F64, String] {
+  let trimmed = response.trim()
+  if trimmed.is_empty() {
+    return Err("empty numeric SCPI response")
+  }
+  let v = match trimmed.to_f64() {
+    Some(x) => x,
+    None => return Err("invalid numeric SCPI response: " + trimmed),
+  }
+  if !v.is_finite() {
+    return Err("non-finite numeric SCPI response")
+  }
+  Ok(v)
+}
+
+pub fn parse_array(response: String) -> Result[Array[F64], String] {
+  let trimmed = response.trim()
+  if trimmed.is_empty() {
+    return Ok([])
+  }
+  let parts = trimmed.split(",")
+  if parts.len() > 65536 {
+    return Err("SCPI numeric array exceeds 65536 elements")
+  }
+  let mut out: Array[F64] = []
+  for part in parts {
+    out = out.push(parse_f64(part)?)
+  }
+  Ok(out)
+}
+
+// ---------------------------------------------------------------- unit-annotated measurements
+
+pub fn parse_voltage(response: String) -> Result[Quantity[F64, Volt], String] {
+  Ok(Quantity[F64, Volt](parse_f64(response)?))
+}
+
+pub fn parse_current(response: String) -> Result[Quantity[F64, Ampere], String] {
+  Ok(Quantity[F64, Ampere](parse_f64(response)?))
+}
+
+pub fn parse_resistance(response: String) -> Result[Quantity[F64, Ohm], String] {
+  Ok(Quantity[F64, Ohm](parse_f64(response)?))
+}
+
+pub fn parse_frequency(response: String) -> Result[Quantity[F64, Hz], String] {
+  Ok(Quantity[F64, Hz](parse_f64(response)?))
+}
+
+pub fn parse_temperature_c(response: String) -> Result[Quantity[F64, Celsius], String] {
+  Ok(Quantity[F64, Celsius](parse_f64(response)?))
+}
+
+pub fn parse_temperature_k(response: String) -> Result[Quantity[F64, Kelvin], String] {
+  Ok(Quantity[F64, Kelvin](parse_f64(response)?))
+}
+
+pub fn parse_power(response: String) -> Result[Quantity[F64, Watt], String] {
+  Ok(Quantity[F64, Watt](parse_f64(response)?))
+}
+
+// ---------------------------------------------------------------- IEEE 488.2 definite-length binary block
+
+fn parse_ascii_digits(data: Array[Int], start: Int, count: Int) -> Result[Int, String] {
+  let mut acc = 0
+  for i in 0..<count {
+    let b = data[start + i]
+    if b < 48 || b > 57 {
+      return Err("invalid ASCII digit in IEEE 488.2 binary block header")
+    }
+    acc = acc * 10 + (b - 48)
+    if acc > max_block_bytes() {
+      return Err("IEEE 488.2 binary block exceeds 524288 bytes")
+    }
+  }
+  Ok(acc)
+}
+
+pub fn encode_binary_block(payload: Array[Int]) -> Result[Array[Int], String] {
+  if payload.len() > max_block_bytes() {
+    return Err("IEEE 488.2 binary block exceeds 524288 bytes")
+  }
+  for b in payload {
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  let len_str = payload.len().to_string()
+  let d = len_str.len()
+  if d > 9 {
+    return Err("IEEE 488.2 binary block length header exceeds 9 digits")
+  }
+  let head = bytes.utf8("#" + d.to_string() + len_str)?
+  Ok(head.concat(payload))
+}
+
+pub fn parse_binary_block(data: Array[Int]) -> Result[Array[Int], String] {
+  if data.len() < 2 {
+    return Err("truncated IEEE 488.2 binary block header")
+  }
+  if data[0] != 35 {
+    return Err("IEEE 488.2 binary block must start with '#'")
+  }
+  let digit_byte = data[1]
+  if digit_byte == 48 {
+    return Err("indefinite-length IEEE 488.2 block (#0) is not supported")
+  }
+  if digit_byte < 49 || digit_byte > 57 {
+    return Err("invalid IEEE 488.2 header length digit")
+  }
+  let d = digit_byte - 48
+  if data.len() < 2 + d {
+    return Err("truncated IEEE 488.2 binary block length digits")
+  }
+  let payload_len = parse_ascii_digits(data, 2, d)?
+  let body_start = 2 + d
+  let body_end = body_start + payload_len
+  if data.len() < body_end {
+    return Err("truncated IEEE 488.2 binary block payload")
+  }
+  // Allow only optional CR/LF terminator after payload.
+  let mut idx = body_end
+  while idx < data.len() {
+    let b = data[idx]
+    if b != 10 && b != 13 {
+      return Err("unexpected trailing bytes after IEEE 488.2 binary block")
+    }
+    idx += 1
+  }
+  let payload = bytes.slice(data, body_start, body_end)?
+  for b in payload {
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  Ok(payload)
+}
+
+// ---------------------------------------------------------------- USBTMC 1.0 framing abstraction
+
+pub struct UsbtmcHeader {
+  pub msg_id: Int,
+  pub btag: Int,
+  pub transfer_size: Int,
+  pub eom: Bool,
+}
+
+// Encodes a USBTMC 1.0 DEV_DEP_MSG_OUT (MsgID = 1) bulk-OUT transfer with 4-byte alignment padding.
+pub fn usbtmc_encode_dev_dep_msg_out(btag: Int, payload: Array[Int], eom: Bool) -> Result[Array[Int], String] {
+  if btag < 1 || btag > 255 {
+    return Err("USBTMC bTag must be in 1..=255")
+  }
+  if payload.len() > max_block_bytes() {
+    return Err("USBTMC payload exceeds 524288 bytes")
+  }
+  for b in payload {
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  let size_le = bytes.u32_to_le(payload.len())?
+  let attrs = if eom { 1 } else { 0 }
+  let header = [1, btag, 255 - btag, 0, size_le[0], size_le[1], size_le[2], size_le[3], attrs, 0, 0, 0]
+  let rem = payload.len() % 4
+  let pad_len = if rem == 0 { 0 } else { 4 - rem }
+  let mut pad: Array[Int] = []
+  for _ in 0..<pad_len {
+    pad = pad.push(0)
+  }
+  Ok(header.concat(payload).concat(pad))
+}
+
+// Encodes a USBTMC 1.0 REQUEST_DEV_DEP_MSG_IN (MsgID = 2) bulk-OUT request header (12 bytes).
+pub fn usbtmc_encode_request_dev_dep_msg_in(btag: Int, max_size: Int, term_char: Option[Int]) -> Result[Array[Int], String] {
+  if btag < 1 || btag > 255 {
+    return Err("USBTMC bTag must be in 1..=255")
+  }
+  if max_size < 1 || max_size > max_block_bytes() {
+    return Err("USBTMC max_size must be in 1..=524288")
+  }
+  let size_le = bytes.u32_to_le(max_size)?
+  let (attrs, tc) = match term_char {
+    Some(c) => {
+      if c < 0 || c > 255 { return Err("USBTMC term_char must be in 0..=255") }
+      (2, c)
+    }
+    None => (0, 0),
+  }
+  Ok([2, btag, 255 - btag, 0, size_le[0], size_le[1], size_le[2], size_le[3], attrs, tc, 0, 0])
+}
+
+// Decodes a USBTMC 1.0 DEV_DEP_MSG_IN (MsgID = 2) bulk-IN frame, validating bTag and length.
+pub fn usbtmc_decode_dev_dep_msg_in(frame: Array[Int], expected_btag: Int) -> Result[(Array[Int], UsbtmcHeader), String] {
+  if expected_btag < 1 || expected_btag > 255 {
+    return Err("USBTMC expected_btag must be in 1..=255")
+  }
+  if frame.len() < 12 {
+    return Err("truncated USBTMC header")
+  }
+  for b in frame {
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  let msg_id = frame[0]
+  let btag = frame[1]
+  let btag_inv = frame[2]
+  if msg_id != 2 {
+    return Err("unexpected USBTMC MsgID")
+  }
+  if btag != expected_btag || btag_inv != 255 - btag {
+    return Err("USBTMC bTag mismatch")
+  }
+  let size = bytes.u32_from_le(bytes.slice(frame, 4, 8)?)?
+  if size > max_block_bytes() {
+    return Err("USBTMC TransferSize exceeds limit")
+  }
+  let rem = size % 4
+  let pad = if rem == 0 { 0 } else { 4 - rem }
+  let expected_len = 12 + size + pad
+  if frame.len() < 12 + size {
+    return Err("truncated USBTMC payload")
+  }
+  if frame.len() != expected_len {
+    return Err("USBTMC frame length does not match 4-byte alignment padding")
+  }
+  let eom = (frame[8] & 1) != 0
+  let payload = bytes.slice(frame, 12, 12 + size)?
+  let hdr = UsbtmcHeader { msg_id: msg_id, btag: btag, transfer_size: size, eom: eom }
+  Ok((payload, hdr))
+}
+
+// ---------------------------------------------------------------- pluggable transport trait & mock device
+
+pub trait ScpiTransport {
+  fn write_line(self: Self, line: String) -> Result[Unit, String]
+  fn query_line(self: Self, command: String) -> Result[String, String]
+  fn query_binary(self: Self, command: String) -> Result[Array[Int], String]
+}
+
+// Pure in-memory mock instrument for hardware-free tests.
+pub struct MockDevice {
+  pub replies: Map[String, String],
+  pub binary_replies: Map[String, Array[Int]],
+}
+
+pub fn mock_device(replies: Map[String, String]) -> MockDevice {
+  MockDevice { replies: replies, binary_replies: Map.new() }
+}
+
+impl MockDevice {
+  pub fn with_binary(self: Self, command: String, block: Array[Int]) -> MockDevice {
+    MockDevice {
+      replies: self.replies,
+      binary_replies: self.binary_replies.insert(command, block),
+    }
+  }
+}
+
+impl ScpiTransport for MockDevice {
+  fn write_line(self: Self, line: String) -> Result[Unit, String] {
+    let _ = validate_command(line)?
+    Ok(())
+  }
+
+  fn query_line(self: Self, command: String) -> Result[String, String] {
+    let cmd = validate_command(command)?
+    match self.replies.get(cmd) {
+      Some(resp) => Ok(resp),
+      None => Err("mock SCPI device has no reply for: " + cmd),
+    }
+  }
+
+  fn query_binary(self: Self, command: String) -> Result[Array[Int], String] {
+    let cmd = validate_command(command)?
+    match self.binary_replies.get(cmd) {
+      Some(raw) => Ok(raw),
+      None => Err("mock SCPI device has no binary reply for: " + cmd),
+    }
+  }
+}
+
+// Typed helpers over any `ScpiTransport`.
+pub fn write[T: ScpiTransport](t: T, command: String) -> Result[Unit, String] {
+  let cmd = validate_command(command)?
+  t.write_line(cmd)
+}
+
+pub fn query[T: ScpiTransport](t: T, command: String) -> Result[String, String] {
+  let cmd = validate_command(command)?
+  t.query_line(cmd)
+}
+
+pub fn idn[T: ScpiTransport](t: T) -> Result[Identity, String] {
+  parse_identity(t.query_line("*IDN?")?)
+}
+
+pub fn reset[T: ScpiTransport](t: T) -> Result[Unit, String] {
+  t.write_line("*RST")
+}
+
+pub fn opc[T: ScpiTransport](t: T) -> Result[Bool, String] {
+  parse_opc(t.query_line("*OPC?")?)
+}
+
+pub fn next_error[T: ScpiTransport](t: T) -> Result[ScpiError, String] {
+  parse_error(t.query_line("SYST:ERR?")?)
+}
+
+pub fn drain_errors[T: ScpiTransport](t: T, max_count: Int) -> Result[Array[ScpiError], String] {
+  if max_count < 1 || max_count > max_error_drain() {
+    return Err("drain_errors max_count must be in 1..=256")
+  }
+  let mut errors: Array[ScpiError] = []
+  for _ in 0..<max_count {
+    let e = next_error(t)?
+    if e.is_ok() {
+      return Ok(errors)
+    }
+    errors = errors.push(e)
+  }
+  Err("SCPI error queue did not drain within limit")
+}
+
+pub fn query_f64[T: ScpiTransport](t: T, command: String) -> Result[F64, String] {
+  parse_f64(query(t, command)?)
+}
+
+pub fn query_array[T: ScpiTransport](t: T, command: String) -> Result[Array[F64], String] {
+  parse_array(query(t, command)?)
+}
+
+pub fn query_binary[T: ScpiTransport](t: T, command: String) -> Result[Array[Int], String] {
+  let cmd = validate_command(command)?
+  parse_binary_block(t.query_binary(cmd)?)
+}
+
+pub fn query_quantity[T: ScpiTransport, Q](t: T, command: String, convert: fn(F64) -> Q) -> Result[Q, String] {
+  Ok(convert(query_f64(t, command)?))
+}
+
+pub fn query_voltage[T: ScpiTransport](t: T, command: String) -> Result[Quantity[F64, Volt], String] {
+  parse_voltage(query(t, command)?)
+}
+
+pub fn query_current[T: ScpiTransport](t: T, command: String) -> Result[Quantity[F64, Ampere], String] {
+  parse_current(query(t, command)?)
+}
+
+pub fn query_resistance[T: ScpiTransport](t: T, command: String) -> Result[Quantity[F64, Ohm], String] {
+  parse_resistance(query(t, command)?)
+}
+
+pub fn query_frequency[T: ScpiTransport](t: T, command: String) -> Result[Quantity[F64, Hz], String] {
+  parse_frequency(query(t, command)?)
+}
+
+pub fn query_temperature_c[T: ScpiTransport](t: T, command: String) -> Result[Quantity[F64, Celsius], String] {
+  parse_temperature_c(query(t, command)?)
+}
+
+pub fn query_power[T: ScpiTransport](t: T, command: String) -> Result[Quantity[F64, Watt], String] {
+  parse_power(query(t, command)?)
+}
+
+// ---------------------------------------------------------------- algebraic effect handlers
+
+pub effect ScpiWrite(command: String) -> Result[Unit, String]
+pub effect ScpiQuery(command: String) -> Result[String, String]
+pub effect ScpiQueryBytes(command: String) -> Result[Array[Int], String]
+
+pub fn fx_write(command: String) -> Result[Unit, String] effects { ScpiWrite } {
+  ScpiWrite(validate_command(command)?)
+}
+
+pub fn fx_query(command: String) -> Result[String, String] effects { ScpiQuery } {
+  ScpiQuery(validate_command(command)?)
+}
+
+pub fn fx_idn() -> Result[Identity, String] effects { ScpiQuery } {
+  parse_identity(ScpiQuery("*IDN?")?)
+}
+
+pub fn fx_reset() -> Result[Unit, String] effects { ScpiWrite } {
+  ScpiWrite("*RST")
+}
+
+pub fn fx_opc() -> Result[Bool, String] effects { ScpiQuery } {
+  parse_opc(ScpiQuery("*OPC?")?)
+}
+
+pub fn fx_next_error() -> Result[ScpiError, String] effects { ScpiQuery } {
+  parse_error(ScpiQuery("SYST:ERR?")?)
+}
+
+pub fn fx_drain_errors(max_count: Int) -> Result[Array[ScpiError], String] effects { ScpiQuery } {
+  if max_count < 1 || max_count > max_error_drain() {
+    return Err("drain_errors max_count must be in 1..=256")
+  }
+  let mut errors: Array[ScpiError] = []
+  for _ in 0..<max_count {
+    let e = fx_next_error()?
+    if e.is_ok() {
+      return Ok(errors)
+    }
+    errors = errors.push(e)
+  }
+  Err("SCPI error queue did not drain within limit")
+}
+
+pub fn fx_query_f64(command: String) -> Result[F64, String] effects { ScpiQuery } {
+  parse_f64(fx_query(command)?)
+}
+
+pub fn fx_query_array(command: String) -> Result[Array[F64], String] effects { ScpiQuery } {
+  parse_array(fx_query(command)?)
+}
+
+pub fn fx_query_binary(command: String) -> Result[Array[Int], String] effects { ScpiQueryBytes } {
+  parse_binary_block(ScpiQueryBytes(validate_command(command)?)?)
+}
+
+pub fn fx_query_quantity[Q](command: String, convert: fn(F64) -> Q) -> Result[Q, String] effects { ScpiQuery } {
+  Ok(convert(fx_query_f64(command)?))
+}
+
+// ---------------------------------------------------------------- async stream transport (TCP / ByteBuffer)
+
+pub async fn tcp_connect(address: String) -> Result[TcpStream, String] effects { Async, Network } {
+  await Tcp.connect(address)
+}
+
+async fn read_exact[R: Reader](r: R, n: Int) -> Result[Array[Int], String] effects { Async } {
+  if n == 0 { return Ok([]) }
+  let mut out: Array[Int] = []
+  while out.len() < n {
+    let want = n - out.len()
+    match (await Io.read(r, want))? {
+      Some(chunk) => {
+        if chunk.is_empty() {
+          return Err("unexpected end of SCPI stream")
+        }
+        out = out.concat(chunk)
+      }
+      None => return Err("unexpected end of SCPI stream"),
+    }
+  }
+  Ok(out)
+}
+
+pub async fn stream_write[W: Writer](w: W, command: String, opts: Options) -> Result[Unit, String] effects { Async } {
+  let o = validate_options(opts)?
+  let cmd = validate_command(command)?
+  (await Io.write(w, cmd + o.terminator))?
+  await Io.flush(w)
+}
+
+pub async fn stream_query[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[String, String] effects { Async } {
+  let o = validate_options(opts)?
+  let cmd = validate_command(command)?
+  (await Io.write(w, cmd + o.terminator))?
+  (await Io.flush(w))?
+  let delim = if o.terminator == "\r" { 13 } else { 10 }
+  let raw = match (await Io.read_until(r, delim, o.max_response_bytes))? {
+    Some(data) => data,
+    None => return Err("SCPI stream closed before response"),
+  }
+  let mut end = raw.len()
+  if end > 0 && raw[end - 1] == 10 { end -= 1 }
+  if end > 0 && raw[end - 1] == 13 { end -= 1 }
+  bytes.from_utf8(bytes.slice(raw, 0, end)?)
+}
+
+pub async fn stream_query_binary[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Array[Int], String] effects { Async } {
+  let o = validate_options(opts)?
+  let cmd = validate_command(command)?
+  (await Io.write(w, cmd + o.terminator))?
+  (await Io.flush(w))?
+  let prefix = (await read_exact(r, 2))?
+  if prefix[0] != 35 {
+    return Err("IEEE 488.2 binary block must start with '#'")
+  }
+  let digit_byte = prefix[1]
+  if digit_byte == 48 {
+    return Err("indefinite-length IEEE 488.2 block (#0) is not supported")
+  }
+  if digit_byte < 49 || digit_byte > 57 {
+    return Err("invalid IEEE 488.2 header length digit")
+  }
+  let d = digit_byte - 48
+  let len_bytes = (await read_exact(r, d))?
+  let payload_len = parse_ascii_digits(len_bytes, 0, d)?
+  if payload_len > o.max_response_bytes {
+    return Err("SCPI binary block exceeds max_response_bytes")
+  }
+  let payload = (await read_exact(r, payload_len))?
+  // Consume trailing terminator cleanly when present (without leaving stray bytes).
+  match (await Io.read(r, 1))? {
+    Some(b) => {
+      if b.len() == 1 {
+        if b[0] == 13 {
+          if o.terminator == "\r\n" || o.terminator == "\n" {
+            let lf = (await read_exact(r, 1))?
+            if lf[0] != 10 {
+              return Err("expected LF after CR terminator after IEEE 488.2 binary block")
+            }
+          }
+        } else if b[0] == 10 {
+          if o.terminator == "\r\n" {
+            return Err("expected CRLF terminator after IEEE 488.2 binary block")
+          }
+          if o.terminator == "\r" {
+            return Err("expected CR terminator after IEEE 488.2 binary block")
+          }
+        } else {
+          return Err("unexpected trailing byte after IEEE 488.2 binary block")
+        }
+      }
+    }
+    None => {}
+  }
+  Ok(payload)
+}
+
+pub async fn stream_idn[R: Reader, W: Writer](r: R, w: W, opts: Options) -> Result[Identity, String] effects { Async } {
+  parse_identity((await stream_query(r, w, "*IDN?", opts))?)
+}
+
+pub async fn stream_reset[W: Writer](w: W, opts: Options) -> Result[Unit, String] effects { Async } {
+  await stream_write(w, "*RST", opts)
+}
+
+pub async fn stream_opc[R: Reader, W: Writer](r: R, w: W, opts: Options) -> Result[Bool, String] effects { Async } {
+  parse_opc((await stream_query(r, w, "*OPC?", opts))?)
+}
+
+pub async fn stream_next_error[R: Reader, W: Writer](r: R, w: W, opts: Options) -> Result[ScpiError, String] effects { Async } {
+  parse_error((await stream_query(r, w, "SYST:ERR?", opts))?)
+}
+
+pub async fn stream_drain_errors[R: Reader, W: Writer](r: R, w: W, opts: Options, max_count: Int) -> Result[Array[ScpiError], String] effects { Async } {
+  if max_count < 1 || max_count > max_error_drain() {
+    return Err("drain_errors max_count must be in 1..=256")
+  }
+  let mut errors: Array[ScpiError] = []
+  for _ in 0..<max_count {
+    let e = (await stream_next_error(r, w, opts))?
+    if e.is_ok() {
+      return Ok(errors)
+    }
+    errors = errors.push(e)
+  }
+  Err("SCPI error queue did not drain within limit")
+}
+
+pub async fn stream_query_f64[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[F64, String] effects { Async } {
+  parse_f64((await stream_query(r, w, command, opts))?)
+}
+
+pub async fn stream_query_array[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Array[F64], String] effects { Async } {
+  parse_array((await stream_query(r, w, command, opts))?)
+}
+
+pub async fn stream_query_quantity[R: Reader, W: Writer, Q](r: R, w: W, command: String, opts: Options, convert: fn(F64) -> Q) -> Result[Q, String] effects { Async } {
+  Ok(convert((await stream_query_f64(r, w, command, opts))?))
+}
+
+pub async fn stream_query_voltage[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Volt], String] effects { Async } {
+  parse_voltage((await stream_query(r, w, command, opts))?)
+}
+
+pub async fn stream_query_current[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Ampere], String] effects { Async } {
+  parse_current((await stream_query(r, w, command, opts))?)
+}
+
+pub async fn stream_query_resistance[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Ohm], String] effects { Async } {
+  parse_resistance((await stream_query(r, w, command, opts))?)
+}
+
+pub async fn stream_query_frequency[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Hz], String] effects { Async } {
+  parse_frequency((await stream_query(r, w, command, opts))?)
+}
+
+pub async fn stream_query_temperature_c[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Celsius], String] effects { Async } {
+  parse_temperature_c((await stream_query(r, w, command, opts))?)
+}
+
+// ---------------------------------------------------------------- async Serial transport (policy-enforced)
+
+pub async fn serial_open(path: String, baud: Int, timeout_ms: Int) -> Result[SerialPort, String] effects { Async, Serial } {
+  await Serial.open(path, baud, timeout_ms)
+}
+
+pub async fn serial_open_with(path: String, baud: Int, data_bits: Int, parity: String, stop_bits: Int, timeout_ms: Int) -> Result[SerialPort, String] effects { Async, Serial } {
+  await Serial.open_with(path, baud, data_bits, parity, stop_bits, timeout_ms)
+}
+
+pub async fn serial_close(port: SerialPort) -> Result[Unit, String] effects { Async, Serial } {
+  await Serial.close(port)
+}
+
+pub async fn serial_write(port: SerialPort, command: String, opts: Options) -> Result[Unit, String] effects { Async, Serial } {
+  let o = validate_options(opts)?
+  let cmd = validate_command(command)?
+  let payload = bytes.utf8(cmd + o.terminator)?
+  await Serial.write(port, payload)
+}
+
+pub async fn serial_query(port: SerialPort, command: String, opts: Options) -> Result[String, String] effects { Async, Serial } {
+  let o = validate_options(opts)?
+  (await serial_write(port, command, o))?
+  let delim = if o.terminator == "\r" { 13 } else { 10 }
+  let mut buf: Array[Int] = []
+  while buf.len() < o.max_response_bytes {
+    let chunk = (await Serial.read(port, 1))?
+    if chunk.is_empty() {
+      return Err("serial port closed before SCPI response terminator")
+    }
+    let b = chunk[0]
+    if b == delim {
+      let mut end = buf.len()
+      if end > 0 && buf[end - 1] == 13 { end -= 1 }
+      return bytes.from_utf8(bytes.slice(buf, 0, end)?)
+    }
+    buf = buf.push(b)
+  }
+  Err("SCPI serial response exceeded max_response_bytes")
+}

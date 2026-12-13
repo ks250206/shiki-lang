@@ -72,6 +72,7 @@
     ["Exact operators and quadrature", "supported", "Operators and numeric display for BigInt, Rational and Decimal, overflow-free modular arithmetic, factorization, sieving and adaptive Gauss\u2013Kronrod integration over finite and infinite intervals"],
     ["Signal data", "supported", "Time series, Savitzky\u2013Golay filters, peaks, baselines, HDF5 exchange and policy-scoped serial ports"],
     ["Database transactions", "supported", "Typed SQLite transactions, append-only versioned events, snapshots, ordered subscriptions, projections and document storage"],
+    ["Database drivers", "supported", "Policy-named statements on SQLite and PostgreSQL (v3 protocol, TLS, SCRAM-SHA-256, pooling) through one Db API, typed parameters and rows, transactions and an in-memory Db.handle mock"],
     ["AI services", "supported", "v1.42 Embeddings, reranking, streamed text and typed tool requests on an approved loopback endpoint"],
     ["Accelerated inference", "supported", "WebGPU F32 multi-head attention and single-head inference with F32 or packed INT8 weights"],
     ["C# bindings", "supported", ".NET 8 native bindings with records, tagged variants, arrays, Option and Result"]
