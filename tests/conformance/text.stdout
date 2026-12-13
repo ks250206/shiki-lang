@@ -1,0 +1,106 @@
+97 true true false false true false true
+true true false false false true true true
+[A] [a] 10 -
+90 true true false true false false true
+true true false false true false false false
+[Z] [z] 35 -
+55 false true false false false true true
+false true true false false false true true
+[7] [7] 7 7
+32 false false true false false false true
+false false false true false false false false
+[ ] [ ] - -
+12288 false false true false false false false
+false false false false false false false false
+[　] [　] - -
+233 true true false false true false false
+false false false false false false false false
+[É] [é] - -
+223 true true false false true false false
+false false false false false false false false
+[SS] [ß] - -
+931 true true false true false false false
+false false false false false false false false
+[Σ] [σ] - -
+189 false true false false false true false
+false false false false false false false false
+[½] [½] - -
+8555 true true false true false true false
+false false false false false false false false
+[Ⅻ] [ⅻ] - -
+1635 false true false false false true false
+false false false false false false false false
+[٣] [٣] - -
+24335 true true false false false false false
+false false false false false false false false
+[式] [式] - -
+127822 false false false false false false false
+false false false false false false false false
+[🍎] [🍎] - -
+95 false false false false false false true
+false false false false false false false false
+[_] [_] - -
+70 true true false true false false true
+true true false false true false true true
+[F] [f] 15 -
+103 true true false false true false true
+true true false false false true false false
+[G] [g] 16 -
+11 true false
+12 true true
+133 true false
+Some(A)
+Some(🍎)
+None
+None
+None
+true
+None
+None
+[式 a 🍎 　] [ 	 式 a 🍎] [式 a 🍎]
+abc
+a
+abc
+
+Some(abc)
+None
+Some(式🍎a)
+Some(abc)
+Some((k, v=w))
+Some((k=v, w))
+Some((, abc))
+Some((abc, ))
+None
+Some((🍎, 式))
+Some(1)
+Some(4)
+Some(2)
+Some(0)
+None
+[a, b,c,d]
+[]
+[a,b,c,d]
+[a, b, c, d]
+[, 式, 🍎c]
+[, 式, 🍎, c, ]
+[, ]
+[]
+bbaa
+式式
+-式-🍎
+-式-🍎-
+abc
+c🍎式
+
+true
+false
+true
+true
+true
+false
+false
+true
+true
+[a, b]
+Some((a, b))
+true

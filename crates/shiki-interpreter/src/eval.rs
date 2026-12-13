@@ -920,6 +920,7 @@ impl Vm<'_> {
         }
         Ok(match n.text.as_str() {
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
+            "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,
             "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),
             "Set.new" | "SortedSet.new" => Value::Set(Default::default()),
             "Deque.new"

@@ -197,6 +197,7 @@ fn compare_execution_and_trap_spans() {
         "tuples",
         "formatting",
         "generic-contracts",
+        "text",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -356,6 +357,10 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "U8.MAX + 1u8",
         "U128.MAX + 1u128",
         "[42][-1]",
+        "'a'.to_digit(37)",
+        "'a'.is_digit(1)",
+        "\"a,b\".splitn(-1, \",\")",
+        "\"aa\".replacen(\"a\", \"b\", -1)",
         "{ assert false; 1 }",
         "bad_pre(0)",
         "bad_post(1)",

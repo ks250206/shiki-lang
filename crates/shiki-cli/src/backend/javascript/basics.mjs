@@ -102,3 +102,88 @@ function formatValues([template, ...args], span) {
   if (index !== args.length) invalid();
   return result;
 }
+
+// Non-overlapping matches from the left, as UTF-16 offsets. Like Rust, the
+// empty pattern matches at every scalar boundary, including both ends.
+function* matchOffsets(s, pat) {
+  if (pat === "") {
+    for (let i = 0; i <= s.length; i += s.codePointAt(i) > 0xffff ? 2 : 1) yield i;
+    return;
+  }
+  for (let i = s.indexOf(pat); i >= 0; i = s.indexOf(pat, i + pat.length)) yield i;
+}
+// A non-negative count; anything beyond 2^53 behaves as unbounded.
+function countLimit(n, op, span) {
+  if (n < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+  return n > 9007199254740991n ? Infinity : Number(n);
+}
+function splitText(s, pat, n) {
+  const parts = [];
+  if (n === 0) return parts;
+  let start = 0;
+  for (const i of matchOffsets(s, pat)) {
+    if (parts.length + 1 >= n) break;
+    parts.push(s.slice(start, i));
+    start = i + pat.length;
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+function replaceText(s, from, to, n, span) {
+  const parts = splitText(s, from, n === Infinity ? Infinity : n + 1);
+  if ((parts.length - 1) * textSize(to) > textLimit)
+    fail(span, "SHK-R007", "invalid string count or output exceeds 1 MiB");
+  return checkedText(parts.join(to), span);
+}
+function trimMatches(s, set) {
+  const chars = Array.from(s), drop = new Set(set);
+  let start = 0, end = chars.length;
+  while (start < end && drop.has(chars[start])) start++;
+  while (end > start && drop.has(chars[end - 1])) end--;
+  return chars.slice(start, end).join("");
+}
+// Char is a one-scalar string. Classification follows the Unicode
+// properties used by Rust's char methods.
+function charFromInt(n, span) {
+  const ok = n >= 0n && n <= 0x10ffffn && !(n >= 0xd800n && n <= 0xdfffn);
+  return variant(ok ? "Some" : "None", ok ? [String.fromCodePoint(Number(n))] : [], span);
+}
+function charRadix(r, span) {
+  if (r < 2n || r > 36n) fail(span, "SHK-R007", "invalid radix: expected 2..=36");
+  return Number(r);
+}
+function charDigit(c, radix) {
+  const code = c.codePointAt(0);
+  const d = code >= 48 && code <= 57 ? code - 48
+    : code >= 97 && code <= 122 ? code - 87
+    : code >= 65 && code <= 90 ? code - 55 : 99;
+  return d < radix ? d : -1;
+}
+function charMethod(c, op, [a], span) {
+  const code = c.codePointAt(0);
+  switch (op) {
+    case "is_alphabetic": return /\p{Alphabetic}/u.test(c);
+    case "is_alphanumeric": return /[\p{Alphabetic}\p{N}]/u.test(c);
+    case "is_whitespace": return /\p{White_Space}/u.test(c);
+    case "is_uppercase": return /\p{Uppercase}/u.test(c);
+    case "is_lowercase": return /\p{Lowercase}/u.test(c);
+    case "is_numeric": return /\p{N}/u.test(c);
+    case "is_ascii": return code < 128;
+    case "is_ascii_alphabetic": return /^[A-Za-z]$/u.test(c);
+    case "is_ascii_alphanumeric": return /^[0-9A-Za-z]$/u.test(c);
+    case "is_ascii_digit": return /^[0-9]$/u.test(c);
+    case "is_ascii_whitespace": return /^[\t\n\f\r ]$/u.test(c);
+    case "is_ascii_uppercase": return /^[A-Z]$/u.test(c);
+    case "is_ascii_lowercase": return /^[a-z]$/u.test(c);
+    case "is_ascii_hexdigit": return /^[0-9A-Fa-f]$/u.test(c);
+    case "is_digit": return charDigit(c, charRadix(a, span)) >= 0;
+    case "to_digit": {
+      const d = charDigit(c, charRadix(a, span));
+      return d < 0 ? variant("None", [], span) : variant("Some", [BigInt(d)], span);
+    }
+    case "to_int": return BigInt(code);
+    case "to_upper": return c.toUpperCase();
+    case "to_lower": return c.toLowerCase();
+  }
+  fail(span, "SHK-B001", "unsupported Char method " + op);
+}

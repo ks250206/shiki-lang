@@ -1,0 +1,76 @@
+// Char classification and String trimming/splitting (Unicode scalar indices).
+fn show_digit(c: Char, r: Int) -> String {
+  match c.to_digit(r) {
+    Some(d) => d.to_string(),
+    None => "-",
+  }
+}
+
+fn main() effects { Console } {
+  let cs = ['a', 'Z', '7', ' ', '\u{3000}', 'é', 'ß', 'Σ', '½', 'Ⅻ', '٣', '式', '🍎', '_', 'F', 'g']
+  for c in cs {
+    println(format("{} {} {} {} {} {} {} {}", c.to_int(), c.is_alphabetic(), c.is_alphanumeric(), c.is_whitespace(), c.is_uppercase(), c.is_lowercase(), c.is_numeric(), c.is_ascii()))
+    println(format("{} {} {} {} {} {} {} {}", c.is_ascii_alphabetic(), c.is_ascii_alphanumeric(), c.is_ascii_digit(), c.is_ascii_whitespace(), c.is_ascii_uppercase(), c.is_ascii_lowercase(), c.is_ascii_hexdigit(), c.is_digit(16)))
+    println(format("[{}] [{}] {} {}", c.to_upper(), c.to_lower(), show_digit(c, 36), show_digit(c, 10)))
+  }
+  for c in ['\u{0B}', '\u{0C}', '\u{85}'] {
+    println(format("{} {} {}", c.to_int(), c.is_whitespace(), c.is_ascii_whitespace()))
+  }
+  println(Char.from_int(65))
+  println(Char.from_int(127822))
+  println(Char.from_int(-1))
+  println(Char.from_int(55296))
+  println(Char.from_int(57343))
+  println(Char.from_int(1114111).is_some())
+  println(Char.from_int(1114112))
+  println(Char.from_int(4294967361))
+  let s = " \t 式 a 🍎 \u{3000}"
+  println(format("[{}] [{}] [{}]", s.trim_start(), s.trim_end(), s.trim()))
+  println("xx--yx--abc--xy".trim_matches("xy-"))
+  println("🍎🍎a🍎".trim_matches("🍎"))
+  println("abc".trim_matches(""))
+  println("".trim_matches("a"))
+  println("式🍎abc".strip_prefix("式🍎"))
+  println("式🍎abc".strip_prefix("x"))
+  println("式🍎abc".strip_suffix("bc"))
+  println("abc".strip_prefix(""))
+  println("k=v=w".split_once("="))
+  println("k=v=w".rsplit_once("="))
+  println("abc".split_once(""))
+  println("abc".rsplit_once(""))
+  println("abc".split_once("x"))
+  println("🍎=式".split_once("="))
+  println("式🍎ab🍎c".find("🍎"))
+  println("式🍎ab🍎c".rfind("🍎"))
+  println("式🍎".rfind(""))
+  println("式🍎".find(""))
+  println("abc".rfind("x"))
+  println("a,b,c,d".splitn(2, ","))
+  println("a,b,c,d".splitn(0, ","))
+  println("a,b,c,d".splitn(1, ","))
+  println("a,b,c,d".splitn(9223372036854775807, ","))
+  println("式🍎c".splitn(3, ""))
+  println("式🍎c".splitn(10, ""))
+  println("".splitn(3, ""))
+  println("".splitn(3, ","))
+  println("aaaa".replacen("a", "b", 2))
+  println("aaaa".replacen("aa", "式", 9223372036854775807))
+  println("式🍎".replacen("", "-", 2))
+  println("式🍎".replacen("", "-", 100))
+  println("abc".replacen("b", "x", 0))
+  println("式🍎c".reverse())
+  println("".reverse())
+  println("abc".is_ascii())
+  println("abç".is_ascii())
+  println("".is_ascii())
+  println("Hello".eq_ignore_case("hELLO"))
+  println("ΑΣ".eq_ignore_case("ας"))
+  println("ß".eq_ignore_case("SS"))
+  println("Straße".eq_ignore_case("STRASSE"))
+  println("İ".eq_ignore_case("i̇"))
+  println("K".eq_ignore_case("\u{212A}"))
+  let v = "a b"
+  println(v.splitn(2, " "))
+  println(v.rsplit_once(" "))
+  println(v.eq_ignore_case("A B"))
+}

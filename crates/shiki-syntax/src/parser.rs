@@ -2207,6 +2207,7 @@ impl<'a> Parser<'a> {
                     && matches!(
                         (name.text.as_str(), self.next_text()),
                         ("Map" | "Set" | "SortedMap" | "SortedSet" | "Deque", "new")
+                            | ("Char", "from_int")
                             | (
                                 "BinaryHeap",
                                 "new" | "min" | "max" | "min_by_key" | "max_by_key"

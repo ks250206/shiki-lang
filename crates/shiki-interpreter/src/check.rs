@@ -1480,6 +1480,10 @@ impl Checker<'_> {
             let result = if encode { Ty::String } else { data };
             return Ok(Ty::Result(Box::new(result), Box::new(Ty::String)));
         }
+        if name.text == "Char.from_int" {
+            let sig = Ty::pure_fn(vec![Ty::Int], Box::new(Ty::Option(Box::new(Ty::Char))));
+            return self.apply(name, sig, args);
+        }
         if name.text == "Deque.new" {
             arity(name, 0, args.len())?;
             return Ok(Ty::Deque(Box::new(self.inf.fresh())));

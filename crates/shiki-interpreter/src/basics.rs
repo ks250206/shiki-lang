@@ -323,11 +323,16 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
         }
         "to_upper" => s.to_uppercase(),
         "to_lower" => s.to_lowercase(),
-        "replace" => {
+        "replace" | "replacen" => {
             let (from, to) = (text_arg(args), text_arg(&args[1..]));
+            let limit = if op == "replacen" {
+                count_limit(args[2].integer(), op, span)?
+            } else {
+                usize::MAX
+            };
             let mut out = String::with_capacity(s.len().min(LIMIT));
             let mut end = 0;
-            for (i, part) in s.match_indices(from) {
+            for (i, part) in s.match_indices(from).take(limit) {
                 append(&mut out, &s[end..i]).ok_or_else(too_long)?;
                 append(&mut out, to).ok_or_else(too_long)?;
                 end = i + part.len();
@@ -406,4 +411,70 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
         return Err(too_long());
     }
     Ok(text(result))
+}
+
+/// A non-negative count; values beyond the address space saturate, so
+/// 32-bit and 64-bit targets agree.
+pub(super) fn count_limit(n: i64, op: &str, span: Span) -> Fallible<usize> {
+    if n < 0 {
+        return Err(invalid(span, &format!("invalid {op} count")));
+    }
+    Ok(usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+/// A Unicode scalar value: negatives, surrogates and values above
+/// U+10FFFF are `None`.
+pub(crate) fn char_from_int(n: i64, span: Span) -> Fallible<V> {
+    let c = u32::try_from(n).ok().and_then(char::from_u32);
+    optional(c.map(|c| V::Lit(L::Char(c))), span)
+}
+
+fn radix(args: &[V], span: Span) -> Fallible<u32> {
+    let r = args[0].integer();
+    if !(2..=36).contains(&r) {
+        return Err(invalid(span, "invalid radix: expected 2..=36"));
+    }
+    Ok(r as u32)
+}
+
+pub(super) fn char_method(c: char, op: &str, args: &[V], span: Span) -> Fallible<V> {
+    let flag = |b: bool| Ok(V::Lit(L::Bool(b)));
+    match op {
+        "is_alphabetic" => flag(c.is_alphabetic()),
+        "is_alphanumeric" => flag(c.is_alphanumeric()),
+        "is_whitespace" => flag(c.is_whitespace()),
+        "is_uppercase" => flag(c.is_uppercase()),
+        "is_lowercase" => flag(c.is_lowercase()),
+        "is_numeric" => flag(c.is_numeric()),
+        "is_ascii" => flag(c.is_ascii()),
+        "is_ascii_alphabetic" => flag(c.is_ascii_alphabetic()),
+        "is_ascii_alphanumeric" => flag(c.is_ascii_alphanumeric()),
+        "is_ascii_digit" => flag(c.is_ascii_digit()),
+        "is_ascii_whitespace" => flag(c.is_ascii_whitespace()),
+        "is_ascii_uppercase" => flag(c.is_ascii_uppercase()),
+        "is_ascii_lowercase" => flag(c.is_ascii_lowercase()),
+        "is_ascii_hexdigit" => flag(c.is_ascii_hexdigit()),
+        "is_digit" => flag(c.is_digit(radix(args, span)?)),
+        "to_digit" => optional(
+            c.to_digit(radix(args, span)?)
+                .map(|d| V::Lit(L::Int(i64::from(d)))),
+            span,
+        ),
+        "to_int" => Ok(V::Lit(L::Int(i64::from(u32::from(c))))),
+        // Full case mappings may expand one scalar into several ('ß' → "SS").
+        // Use the same string mapping as String.to_upper/to_lower.
+        "to_upper" => Ok(text(c.encode_utf8(&mut [0; 4]).to_uppercase())),
+        "to_lower" => Ok(text(c.encode_utf8(&mut [0; 4]).to_lowercase())),
+        _ => unreachable!("checked Char method"),
+    }
+}
+
+/// Unicode default lowercase mapping of both sides, i.e. the same result
+/// as `a.to_lower() == b.to_lower()`.
+pub(super) fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
 }

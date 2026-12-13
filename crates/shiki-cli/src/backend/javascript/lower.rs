@@ -476,6 +476,13 @@ impl Lower<'_> {
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
             };
         }
+        if matches!(ty, Some(Ty::Char)) && op != "to_string" {
+            return Ok(format!(
+                "charMethod({v}, {}, [{args}], {})",
+                quote(op),
+                site(span)
+            ));
+        }
         if let Some(dtype) = Dtype::conversion(op) {
             return Ok(format!("rounded('{dtype:?}', {v})"));
         }
@@ -524,7 +531,9 @@ impl Lower<'_> {
             | "push_back" | "min_key" | "max_key" | "range" | "range_inclusive" | "to_deque"
             | "to_sorted_map" | "to_sorted_set" | "to_min_heap" | "to_max_heap"
             | "to_min_heap_by_key" | "to_max_heap_by_key" | "min_by_key" | "max_by_key" | "rev"
-            | "chain" | "flat_map" | "step_by" => Ok(format!(
+            | "chain" | "flat_map" | "step_by" | "trim_start" | "trim_end" | "trim_matches"
+            | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "rfind"
+            | "splitn" | "replacen" | "is_ascii" | "eq_ignore_case" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
@@ -633,6 +642,7 @@ impl Lower<'_> {
                         | "BinaryHeap.max_by_key" => {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
+                        "Char.from_int" => format!("charFromInt({a}, {pos})"),
                         "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" | "SortedSet.new" => format!("aggregate(new Set(), [], {pos})"),
                         _ => return Err(unsupported(s, name)),

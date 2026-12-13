@@ -705,6 +705,9 @@ impl Lower<'_> {
                     _ if self.checked.globals.complex_constructor(id) => {
                         format!("science::complex(&{args})")
                     }
+                    "Char.from_int" => {
+                        format!("basics::char_from_int(({args})[0].integer(),{s:?})?")
+                    }
                     "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),
                     "Deque.new"

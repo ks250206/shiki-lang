@@ -144,6 +144,61 @@ pub(crate) fn string_method(
         "starts_with" => Value::Lit(Literal::Bool(s.starts_with(text_arg(args)))),
         "ends_with" => Value::Lit(Literal::Bool(s.ends_with(text_arg(args)))),
         "trim" => Value::Lit(Literal::String(s.trim().into())),
+        "trim_start" => Value::Lit(Literal::String(s.trim_start().into())),
+        "trim_end" => Value::Lit(Literal::String(s.trim_end().into())),
+        "trim_matches" => {
+            let set = text_arg(args);
+            Value::Lit(Literal::String(s.trim_matches(|c| set.contains(c)).into()))
+        }
+        "reverse" => Value::Lit(Literal::String(s.chars().rev().collect())),
+        "is_ascii" => Value::Lit(Literal::Bool(s.is_ascii())),
+        "eq_ignore_case" => Value::Lit(Literal::Bool(crate::basics::eq_ignore_case(
+            s,
+            text_arg(args),
+        ))),
+        "strip_prefix" | "strip_suffix" => {
+            let rest = if op == "strip_prefix" {
+                s.strip_prefix(text_arg(args))
+            } else {
+                s.strip_suffix(text_arg(args))
+            };
+            optional(rest.map(|r| Value::Lit(Literal::String(r.into()))), span)?
+        }
+        "split_once" | "rsplit_once" => {
+            let parts = if op == "split_once" {
+                s.split_once(text_arg(args))
+            } else {
+                s.rsplit_once(text_arg(args))
+            };
+            match parts {
+                Some((a, b)) => optional(
+                    Some(Value::variant(
+                        shiki_syntax::TUPLE,
+                        vec![
+                            Value::Lit(Literal::String(a.into())),
+                            Value::Lit(Literal::String(b.into())),
+                        ],
+                        span,
+                    )?),
+                    span,
+                )?,
+                None => optional(None, span)?,
+            }
+        }
+        "rfind" => optional(
+            s.rfind(text_arg(args))
+                .map(|i| Value::Lit(Literal::Int(crate::basics::char_count(&s[..i]) as i64))),
+            span,
+        )?,
+        "splitn" => {
+            let n = crate::basics::count_limit(args[0].integer(), op, span)?;
+            Value::array(
+                s.splitn(n, text_arg(&args[1..]))
+                    .map(|v| Value::Lit(Literal::String(v.into())))
+                    .collect(),
+                span,
+            )?
+        }
         "split" => Value::array(
             s.split(text_arg(args))
                 .map(|v| Value::Lit(Literal::String(v.into())))
@@ -494,6 +549,7 @@ pub(crate) trait Operations: Sized {
                 optional(result.map(|v| Value::Lit(Literal::Int(v))), span)?
             }
             (Value::Lit(Literal::String(s)), op) => string_method(s, op, &args, span)?,
+            (Value::Lit(Literal::Char(c)), op) => crate::basics::char_method(*c, op, &args, span)?,
             (Value::Variant(tag, fields, _), op) => {
                 let success = matches!(tag.as_str(), "Ok" | "Some");
                 match op {
