@@ -1,4 +1,4 @@
-//! std.audio (ADR 0074): the Audio buffer, WAV decoding and encoding, and the
+//! std.audio (ADR 0075): the Audio buffer, WAV decoding and encoding, and the
 //! connection to std.dsp and std.plot. WAV files are built here byte by byte
 //! and expected samples are computed independently of the module.
 use shiki_interpreter::check;
@@ -202,6 +202,30 @@ fn decodes_wave_format_extensible_pcm_and_float() {
         chunk(b"data", &pcm_data(16, &[0])),
     ]);
     assert!(decode_error(&bad).contains("subformat"));
+    // valid = 0 means the whole container is significant.
+    let whole = riff(&[
+        chunk(b"fmt ", &extensible_body(1, 1, 8000, 16, 0)),
+        chunk(b"data", &pcm_data(16, &[16385, -1])),
+    ]);
+    assert_eq!(
+        decode_samples(&whole),
+        vec![16385.0 / 32768.0, -1.0 / 32768.0]
+    );
+    // 24 valid bits left-justified in a 32-bit container: the low padding
+    // byte is cleared even when a writer leaves garbage in it.
+    let padded = riff(&[
+        chunk(b"fmt ", &extensible_body(1, 1, 48000, 32, 24)),
+        chunk(
+            b"data",
+            &pcm_data(32, &[(4194304 << 8) | 0x7F, (-8388608 << 8) | 0xFF, 0xFF]),
+        ),
+    ]);
+    assert_eq!(decode_samples(&padded), vec![0.5, -1.0, 0.0]);
+    let narrow_float = riff(&[
+        chunk(b"fmt ", &extensible_body(3, 1, 8000, 32, 24)),
+        chunk(b"data", &[0, 0, 0, 0]),
+    ]);
+    assert!(decode_error(&narrow_float).contains("valid bit depth"));
 }
 
 #[test]
@@ -434,6 +458,7 @@ fn audio_values_keep_their_invariant_and_helpers_work() {
   println(a.gain(2.0)?.peak())
   println(a.gain(0.0 / 0.0).is_err())
   println(audio.mono(1, [3.0, -3.0])?.rms())
+  println(audio.mono(1, [1.0e200, -1.0e200])?.rms() == 1.0e200)
   println(a.map_channels(fn(x: Array[F64]) { x.reverse() })?.channel(0)?)
   println(a.map_channels(fn(x: Array[F64]) { [0.0] }).is_err())
   println(a.try_map_channels(fn(x: Array[F64]) { dsp.moving_average(x, 7) }).is_err())
@@ -459,6 +484,7 @@ fn audio_values_keep_their_invariant_and_helpers_work() {
             "2",
             "true",
             "3",
+            "true",
             "[0.25, -1, -0.5, 0, 0.5, 1]",
             "true",
             "true",
