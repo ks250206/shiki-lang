@@ -592,3 +592,72 @@ Ok(done)
 "
     );
 }
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_audio_wav_and_dsp_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.audio
+import std.bytes
+import std.dsp
+
+fn run() -> Result[String, String] {
+  let a = audio.from_channels(8000, [[0.0, 0.5, -0.5, 1.0, -1.0, 0.3], [0.25, -0.25, 0.125, 1.5, -2.0, -0.7]])?
+  let mut sizes: Array[Int] = []
+  let mut digest = ""
+  for f in [audio.Pcm8, audio.Pcm16, audio.Pcm24, audio.Pcm32, audio.Float32] {
+    let w = a.to_wav(f)?
+    sizes = sizes.push(w.len())
+    digest = digest + bytes.hex(w.slice(w.len() - 4, w.len()).unwrap_or([]))? + ","
+    let b = audio.decode_wav(w)?
+    assert b.channels == 2 && b.frame_count() == 6
+    assert b.channel(0)?[1] == 0.5
+  }
+  let junk = [74, 85, 78, 75, 3, 0, 0, 0, 1, 2, 3, 0]
+  let w = audio.mono(16000, [0.5, -0.5])?.to_wav(audio.Pcm16)?
+  let mut spliced = w.slice(0, 12).unwrap_or([])
+  for b in junk { spliced = spliced.push(b) }
+  for b in w.slice(12, w.len()).unwrap_or([]) { spliced = spliced.push(b) }
+  spliced[4] = spliced[4] + junk.len()
+  assert audio.decode_wav(spliced)?.samples == [0.5, -0.5]
+  assert audio.decode_wav(w.slice(0, 40).unwrap_or([])).is_err()
+  let s = audio.sine(8000, 500.0, 0.125, 0.5)?
+  let bq = dsp.butterworth_lowpass(1000.0, 8000.0)?
+  let y = s.map_channels(fn(x: Array[F64]) { dsp.filter_iir(x, bq) })?
+  let psd = dsp.welch_psd(audio.decode_wav(y.to_wav(audio.Float32)?)?.samples, 8000.0, dsp.default_welch_options(256)?)?
+  let mut best = 0
+  for k in 0..<psd.power.len() { if psd.power[k] > psd.power[best] { best = k } }
+  let mut size_text = ""
+  for n in sizes { size_text = size_text + n.to_string() + "," }
+  Ok(size_text + " " + digest + " " + psd.frequencies[best].to_string())
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut first: Option<Vec<u8>> = None;
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        match &first {
+            None => first = Some(output.stdout),
+            Some(expected) => assert_eq!(&output.stdout, expected, "{target}"),
+        }
+    }
+    assert_eq!(
+        first.unwrap(),
+        b"Ok(56,68,80,92,106, 0000a626,662666a6,266666a6,666666a6,333333bf, 500)\n".to_vec()
+    );
+}

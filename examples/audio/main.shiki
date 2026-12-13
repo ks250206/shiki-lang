@@ -1,0 +1,54 @@
+// WAV を読み（なければ 440 Hz と 3 kHz の合成音を作り）、std.dsp で 1 kHz の
+// 低域通過フィルタをかけ、Welch 法のパワースペクトル密度を std.plot で描きます。
+//   shiki run examples/audio/main.shiki --policy examples/audio/access.json [-- input.wav]
+// ファイルの場所は access.json の files.root（examples/audio/work）が基準です。
+// filtered.wav（16 ビット PCM）と spectrum.svg を書き出します（既存なら上書き）。
+import std.audio
+import std.dsp
+import std.fs
+import std.plot
+
+fn tones() -> Result[audio.Audio, String] {
+  let low = audio.sine(16000, 440.0, 1.0, 0.5)?
+  let high = audio.sine(16000, 3000.0, 1.0, 0.25)?
+  let mut mix: Array[F64] = []
+  for i in 0..<low.frame_count() {
+    let x = low.samples[i] + high.samples[i]
+    mix = mix.push(x)
+  }
+  audio.mono(16000, mix)
+}
+
+fn decibels(power: Array[F64]) -> Array[F64] {
+  let mut db: Array[F64] = []
+  for p in power {
+    let x = 10.0 * (p + 1.0e-20).log10()
+    db = db.push(x)
+  }
+  db
+}
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let args = (await Cli.args())?
+  let input = match args.get(0) {
+    Some(path) => audio.decode_wav((await fs.read_bytes(path))?)?,
+    None => tones()?,
+  }
+  let rate = input.rate.to_f64()
+  println(input.channels.to_string() + " ch, " + input.rate.to_string() + " Hz, " + input.duration_secs().to_fixed(2).unwrap_or("?") + " s")
+
+  let lowpass = dsp.butterworth_lowpass(1000.0, rate)?
+  let filtered = input.map_channels(fn(x: Array[F64]) { dsp.filtfilt(x, lowpass) })?
+  (await fs.replace_bytes("filtered.wav", filtered.to_wav(audio.Pcm16)?))?
+
+  let opts = dsp.default_welch_options(512)?
+  let before = dsp.welch_psd(input.to_mono()?.samples, rate, opts)?
+  let after = dsp.welch_psd(filtered.to_mono()?.samples, rate, opts)?
+  let panel = plot.auto_panel("周波数", "PSD", [
+    plot.line("入力", ("Hz", before.frequencies), ("dB", decibels(before.power))),
+    plot.line("1 kHz 低域通過", ("Hz", after.frequencies), ("dB", decibels(after.power))),
+  ], false, false)?
+  (await fs.replace_text("spectrum.svg", plot.svg("Welch PSD", [panel])?))?
+  println("RMS " + input.rms().to_fixed(3).unwrap_or("?") + " → " + filtered.rms().to_fixed(3).unwrap_or("?"))
+  Ok(())
+}
