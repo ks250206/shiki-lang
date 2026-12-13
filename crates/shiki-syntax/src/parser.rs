@@ -1,10 +1,13 @@
 use super::*;
-mod layout;
 mod derive;
+mod layout;
 mod units;
 pub use derive::{DERIVABLE, STATIC_BOUNDS};
 
 pub const EDITION: &str = "2026";
+/// A layout record's value is its bits (ADR 0108); derived comparisons,
+/// hashing and defaults (ADR 0104) would see the fields instead.
+const LAYOUT_DERIVE: &str = "@derive cannot be combined with @bitfield or @packet";
 pub const RESERVED: &[&str] = &[
     "as",
     "assert",
@@ -406,6 +409,9 @@ fn declarations(
             let mut layout = None;
             if p.at("@") && matches!(p.next_text(), "bitfield" | "packet") {
                 layout = Some(p.layout_attribute()?);
+                if p.at("@") && p.next_text() == "derive" {
+                    return p.error(LAYOUT_DERIVE);
+                }
                 if !(p.at("struct") || p.at("pub") && p.next_text() == "struct") {
                     return p.error("@bitfield and @packet expect a struct");
                 }
@@ -450,6 +456,9 @@ fn declarations(
                     derives.push(name);
                 }
                 p.nl();
+            }
+            if !derives.is_empty() && p.at("@") && matches!(p.next_text(), "bitfield" | "packet") {
+                return p.error(LAYOUT_DERIVE);
             }
             if !derives.is_empty()
                 && !(p.at("struct")
@@ -701,6 +710,13 @@ fn declarations(
                         public = public || p.eat("pub");
                     }
                     let (mut field, ty) = p.parameter()?;
+                    // A bitfield is built only by its checked conversions
+                    // (ADR 0108), never by a literal that could use defaults.
+                    if p.at("=") && matches!(layout, Some(layout::Attr::Bitfield { .. })) {
+                        return p.error(
+                            "a @bitfield record cannot declare default field values; build it with from_bits",
+                        );
+                    }
                     if p.eat("=") {
                         let default_expr = p.expr(0, true)?;
                         if !field_defaults.contains_key(&field.text) {

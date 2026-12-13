@@ -507,3 +507,31 @@ fn newtypes_dyn_coercions_effect_values_and_source_order_are_checked() {
     .unwrap();
     check(&vec_loop_ok).unwrap();
 }
+
+#[test]
+fn standard_traits_and_default_literals_are_checked() {
+    // Scalars keep their built-in operators (ADR 0104).
+    let ok = "@no_alloc\nfn f(a: Int, b: Int) -> Bool { a < b && -a < b }\nfn main() effects { Console } { println(f(1, 2)) }";
+    assert_eq!(run(ok).unwrap(), "true\n");
+    // A user operator runs a hook the analysis does not follow.
+    let (why, at) = rejected(
+        "@derive(Eq, Ord)\nstruct M { v: Int }\n@no_alloc\nfn f(a: M, b: M) -> Bool { a < b }\nfn main() {}",
+    );
+    assert!(why.contains("standard-trait operation"), "{why}");
+    assert_eq!(at, "a < b");
+    // Even when its output is a scalar.
+    let (why, at) = rejected(
+        "struct N { v: Int }\nimpl Neg for N { type Output = Int\n  fn neg(self: N) -> Int { -self.v } }\n@no_alloc\nfn f(n: N) -> Int { -n }\nfn main() {}",
+    );
+    assert!(why.contains("standard-trait operation"), "{why}");
+    assert_eq!(at, "-n");
+    // `S { .. }` builds a record (ADR 0111).
+    let (why, at) = rejected(
+        "struct O { a: Int = 1 }\n@no_alloc\nfn f() -> Int {\n  let o = O { .. }\n  o.a\n}\nfn main() {}",
+    );
+    assert!(
+        why.contains("constructing the record 'O' allocates"),
+        "{why}"
+    );
+    assert_eq!(at, "O { .. }");
+}

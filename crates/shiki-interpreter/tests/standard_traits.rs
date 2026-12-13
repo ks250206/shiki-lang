@@ -957,3 +957,29 @@ fn main() effects { Console } {
 "#;
     assert_eq!(output(container_default), "(0, true)\n");
 }
+
+#[test]
+fn derives_cover_vector_soa_and_enum_collection_fields() {
+    // Vectors (ADR 0107), structs of arrays (ADR 0109) and enum-indexed
+    // collections (ADR 0110) compare and print structurally.
+    let src = r#"enum C { A, B }
+@derive(Eq, Display)
+struct R { x: Int }
+@derive(Eq, Display)
+struct P { v: Vector[Int, 2], tags: EnumSet[C], m: EnumMap[C, Int], rows: Soa[R] }
+fn main() effects { Console } {
+  let p = P { v: [1, 2], tags: EnumSet.single(C.A), m: EnumMap { A: 1, B: 2 }, rows: Soa.new().push(R { x: 1 }) }
+  let q = P { v: [1, 3], ..p }
+  println((p == q, p == p, q))
+}"#;
+    assert_eq!(
+        output(src),
+        "(false, true, P { m: EnumMap{A: 1, B: 2}, rows: Soa[R { x: 1 }], tags: EnumSet{A}, v: [1, 3] })\n"
+    );
+    // They are not hashed collection keys.
+    reject(
+        "enum C { A }\n@derive(Eq, Hash)\nstruct P { tags: EnumSet[C] }\nfn main() {}",
+        "SHK-T007",
+        "EnumSet[C], which does not implement Hash",
+    );
+}

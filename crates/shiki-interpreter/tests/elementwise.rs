@@ -261,3 +261,25 @@ fn review_regressions_norm_units_compound_literals_and_symbolic_shapes() {
         assert_eq!(err.code, "SHK-T009", "{src}: {err:?}");
     }
 }
+
+#[test]
+fn operator_traits_leave_elementwise_operators_unchanged() {
+    // ADR 0104 operator traits apply to user types only (ADR 0107).
+    let src = r#"struct W { x: F64 }
+impl Add for W { type Output = W
+  fn add(self: W, other: W) -> W { W { x: self.x + other.x } } }
+impl Neg for W { type Output = W
+  fn neg(self: W) -> W { W { x: -self.x } } }
+fn main() effects { Console } {
+  let a: Vector[F64, 2] = [1.0, 2.0]
+  println((a + [3.0, 4.0], -a, a * 2.0, [1, 2] + [10, 20], -[1, 2]))
+  let m: Matrix[Int, 2, 2] = [[1, 2], [3, 4]]
+  println((m - m, -m))
+  let w = W { x: 1.5 } + W { x: 2.0 }
+  println((w.x, (-w).x))
+}"#;
+    assert_eq!(
+        run(src).unwrap(),
+        "([4, 6], [-1, -2], [2, 4], [11, 22], [-1, -2])\n([[0, 0], [0, 0]], [[-1, -2], [-3, -4]])\n(3.5, -3.5)\n"
+    );
+}

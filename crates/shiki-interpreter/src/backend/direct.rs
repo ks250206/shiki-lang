@@ -210,13 +210,13 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
     let mut code = String::from(include_str!("direct.rs.in"));
     // The bulk Array[F64] kernels are the interpreter's own (ADR 0090).
     writeln!(code, "mod bulk {{\n{}\n}}", include_str!("../bulk.rs")).unwrap();
-    let reachable = reachable(program, &direct.functions, direct.functions[entry]);
+    let reachable = reachable(checked, &direct.functions, direct.functions[entry]);
     // Ghost fns are never executed (ADR 0074).
     for (i, f) in program
         .functions
         .iter()
         .enumerate()
-        .filter(|&(i, f)| !f.ghost && reachable[i] && !f.name.text.contains("@default$"))
+        .filter(|&(i, f)| !f.ghost && reachable[i])
     {
         if f.generator || f.asynchronous {
             return Err((f.name.span, "generators and async functions".into()));
@@ -268,7 +268,10 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
 }
 
 /// Functions the entry can call or name, directly or through other functions.
-fn reachable(program: &Program, functions: &HashMap<&str, usize>, entry: usize) -> Vec<bool> {
+/// A struct literal with defaults (ADR 0111) calls the helper of each
+/// omitted field.
+fn reachable(checked: &Checked<'_>, functions: &HashMap<&str, usize>, entry: usize) -> Vec<bool> {
+    let program = checked.program;
     let mut seen = vec![false; program.functions.len()];
     let mut pending = vec![entry];
     seen[entry] = true;
@@ -279,6 +282,23 @@ fn reachable(program: &Program, functions: &HashMap<&str, usize>, entry: usize) 
             let name = match &e.kind {
                 ExprKind::Call(n, _) => Some(n.text.as_str()),
                 ExprKind::Var(n) => Some(n.text.as_str()),
+                ExprKind::DefaultStruct(..) => {
+                    if let Some(Expr {
+                        kind: ExprKind::Struct(_, fields),
+                        ..
+                    }) = checked.rewrite(e)
+                    {
+                        for (_, v) in fields {
+                            if let ExprKind::Call(helper, _) = &v.kind
+                                && helper.text.contains("@default$")
+                                && let Some(&j) = functions.get(helper.text.as_str())
+                            {
+                                found.push(j);
+                            }
+                        }
+                    }
+                    None
+                }
                 _ => None,
             };
             if let Some(&j) = name.and_then(|n| functions.get(n)) {
@@ -497,6 +517,36 @@ impl Direct<'_> {
                     };
                     format!("({base}.{idx}.clone())")
                 }
+            }
+            DefaultStruct(_, given) => {
+                // `S { a: e, .. }` (ADR 0111): the given fields in source
+                // order, then each omitted one from its `S@default$f` helper,
+                // as the checker's elaboration orders them.
+                let Some(Expr {
+                    kind: Struct(_, all),
+                    ..
+                }) = self.checked.rewrite(e)
+                else {
+                    return None;
+                };
+                let order = flat(ty)?;
+                let mut code = String::from("{");
+                for (field, value) in all {
+                    let k = order.iter().position(|(f, _)| *f == field.text)?;
+                    let value = match given.iter().find(|(g, _)| g.text == field.text) {
+                        Some((_, v)) => self.expr(v)?,
+                        None => {
+                            let Call(helper, _) = &value.kind else {
+                                return None;
+                            };
+                            format!("f{}(d+1)", self.functions.get(helper.text.as_str())?)
+                        }
+                    };
+                    write!(code, "let a{k}={value};").unwrap();
+                }
+                let items: Vec<_> = (0..order.len()).map(|k| format!("a{k}")).collect();
+                write!(code, "({},)}}", items.join(",")).unwrap();
+                code
             }
             Struct(_, fields) => {
                 // Fields run in source order; the tuple is in field order.

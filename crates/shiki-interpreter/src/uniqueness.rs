@@ -101,8 +101,24 @@ fn runtime_functions(program: &Program) -> impl Iterator<Item = &Function> {
     program
         .functions
         .iter()
-        .chain(program.impls.iter().flat_map(|i| &i.methods))
-        .filter(|f| !f.ghost && !f.extern_c && !f.name.span.is_synthetic())
+        .chain(
+            program
+                .impls
+                .iter()
+                .filter(|i| !i.derived)
+                .flat_map(|i| &i.methods),
+        )
+        .filter(|f| !f.ghost && !f.extern_c && !generated(f))
+}
+
+/// Code the parser writes rather than the programmer: layout conversions
+/// (synthetic spans), `@derive` bodies, whose every node shares the span of
+/// the attribute argument (ADR 0104), and the helpers that evaluate struct
+/// default field values (ADR 0111). A move inferred from a span shared by
+/// several reads would move at the first one, and `build --explain` must
+/// not point at them, so they keep every binding.
+fn generated(f: &Function) -> bool {
+    f.name.span.is_synthetic() || f.name.text.contains("@default$")
 }
 
 /// Every name read or written in `e`, including closure bodies, contracts
@@ -876,6 +892,18 @@ pub(crate) fn report(
         .iter()
         .chain(program.impls.iter().flat_map(|i| &i.methods))
         .collect();
+    // Indexes stay aligned with `method`, which counts every impl method.
+    let derived: Vec<bool> = program
+        .functions
+        .iter()
+        .map(|_| false)
+        .chain(
+            program
+                .impls
+                .iter()
+                .flat_map(|i| i.methods.iter().map(|_| i.derived)),
+        )
+        .collect();
     let functions: HashMap<&str, usize> = program
         .functions
         .iter()
@@ -885,7 +913,7 @@ pub(crate) fn report(
     let mut notes = HashMap::new();
     let mut facts: HashMap<(usize, usize), Vec<Fact>> = HashMap::new();
     for (index, f) in all.iter().enumerate() {
-        if f.ghost || f.extern_c || f.name.text == "@session" || f.name.span.is_synthetic() {
+        if f.ghost || f.extern_c || f.name.text == "@session" || derived[index] || generated(f) {
             continue;
         }
         let mut pass = Liveness::new(definitions, f, true);

@@ -503,3 +503,30 @@ fn main() effects { Console } {
     assert_eq!(notes[0].1, "xs.push(..)");
     assert_eq!(notes[0].2, "argument");
 }
+
+#[test]
+fn derived_impls_and_default_helpers_report_no_copies() {
+    // `@derive` bodies share the attribute's span and default helpers are
+    // generated (ADR 0104, ADR 0111): neither moves nor shows in --explain.
+    let src = r#"@derive(Eq, Ord, Default, Display)
+struct K { a: String, b: String = "z" }
+struct O { xs: Array[Int] = [1, 2] }
+fn main() effects { Console } {
+  let x = K { a: "s", b: "p" }
+  let y = K { a: "s", .. }
+  let o = O { .. }
+  let mut ys = o.xs
+  ys = ys.push(3)
+  println((x < y, x.cmp(y), y > x, x, K.default(), ys))
+}
+"#;
+    assert_eq!(
+        run(src),
+        "(true, -1, true, K { a: s, b: p }, K { a: , b: z }, [1, 2, 3])\n"
+    );
+    assert!(
+        copies(src).iter().all(|(line, ..)| *line > 3),
+        "{:?}",
+        copies(src)
+    );
+}

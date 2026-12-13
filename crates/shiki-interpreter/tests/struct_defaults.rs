@@ -715,10 +715,11 @@ fn main() {}
 
 #[test]
 fn direct_lowering_explains_default_struct_as_struct_value() {
-    // Regression test for P2-9: `Opts { .. }` without standard traits reports
-    // the exact same struct fallback reason as `Opts { x: 1 }`, never
-    // "standard traits" or "impl blocks", and an unused defaulted struct does
-    // not kick `main` out of direct lowering.
+    // Regression test for P2-9: `Opts { .. }` takes the same path as
+    // `Opts { x: 1 }`, never "standard traits" or "impl blocks". The direct
+    // subset lowers flat struct literals (ADR 0105), so both lower directly,
+    // the omitted field through its default helper; an unused defaulted
+    // struct does not kick `main` out of direct lowering.
     let bound_struct = r#"
 struct Opts {
   pub x: Int = 1,
@@ -739,10 +740,22 @@ fn main() {
     let c_def = check(&p_def).unwrap();
     let p_plain = parse(plain_struct).unwrap();
     let c_plain = check(&p_plain).unwrap();
-    let reason_def = c_def.explain_native().unwrap().unwrap().1;
-    let reason_plain = c_plain.explain_native().unwrap().unwrap().1;
+    assert_eq!(c_def.explain_native().unwrap(), None);
+    assert_eq!(c_plain.explain_native().unwrap(), None);
+    // A struct the direct subset cannot flatten reports the same reason
+    // with and without defaults.
+    let nested = |literal: &str| {
+        format!(
+            "struct Opts {{\n  pub name: String = \"a\",\n  pub xs: Array[Int] = [1],\n}}\nfn main() {{\n  let _ = {literal}\n}}\n"
+        )
+    };
+    let p_def = parse(&nested("Opts { .. }")).unwrap();
+    let c_def = check(&p_def).unwrap();
+    let p_plain = parse(&nested("Opts { name: \"a\", xs: [1] }")).unwrap();
+    let c_plain = check(&p_plain).unwrap();
+    let reason_def = c_def.explain_native().unwrap().map(|(_, r)| r);
+    let reason_plain = c_plain.explain_native().unwrap().map(|(_, r)| r);
     assert_eq!(reason_def, reason_plain);
-    assert_eq!(reason_def, "a value of type Opts");
 
     let unused_struct = r#"
 struct Opts {

@@ -343,6 +343,14 @@ impl Globals<'_> {
                 _ => false,
             },
             Ty::Deque(t) => matches!(required, "Eq" | "Display") && all(&[t]),
+            // Vectors and matrices (ADR 0107), structs of arrays (ADR 0109)
+            // and enum-indexed collections (ADR 0110) compare and print
+            // structurally, so a derived Eq or Display covers a field of
+            // these types. They are not hashed keys and have no Default.
+            Ty::Sized(t, _) | Ty::Soa(t) | Ty::EnumMap(_, t) => {
+                matches!(required, "Eq" | "Display") && all(&[t])
+            }
+            Ty::EnumSet(_) => matches!(required, "Eq" | "Display"),
             // Quantities and complex numbers keep their built-in operators
             // (ADR 0017); units are checked statically.
             Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_)) => {

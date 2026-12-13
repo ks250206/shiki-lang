@@ -778,6 +778,7 @@ fn infer_program<'a>(
         &definitions,
         &captures,
         &dyn_coercions,
+        &rewrites,
     )
     .into_iter();
     if let Some(first) = allocations.next() {
