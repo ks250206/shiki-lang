@@ -1,0 +1,141 @@
+module std.csv
+
+// CSV dialect and column mapping (ADR 0076). Pass these options to the
+// typed codecs `Csv.decode_options`, `Csv.encode_options`,
+// `Csv.decode_record` and `Csv.records`, or to `open` for a file stream.
+//
+// - `delimiter` and `decimal` follow std.data.CsvOptions: the decimal mark
+//   is '.' or ',' and differs from the delimiter.
+// - `quote` is ASCII punctuation other than the delimiter and decimal mark.
+// - `header` reads and writes a header row. Without one, cells map to fields
+//   in declaration order.
+// - `bom` writes a UTF-8 byte order mark. Readers always accept one.
+// - `ignore_unknown` skips columns without a field (or trailing cells when
+//   there is no header) instead of rejecting them.
+pub struct Options {
+  pub delimiter: Char,
+  pub quote: Char,
+  pub decimal: Char,
+  pub header: Bool,
+  pub bom: Bool,
+  pub ignore_unknown: Bool,
+}
+
+// RFC 4180: comma, double quote, decimal point and a header row.
+pub fn options() -> Options {
+  Options { delimiter: ',', quote: '"', decimal: '.', header: true, bom: false, ignore_unknown: false }
+}
+
+// Tab-separated values with a header row.
+pub fn tsv() -> Options {
+  options().with_delimiter('\t')
+}
+
+impl Options {
+  pub fn with_delimiter(self: Self, delimiter: Char) -> Self {
+    Options { delimiter: delimiter, quote: self.quote, decimal: self.decimal, header: self.header, bom: self.bom, ignore_unknown: self.ignore_unknown }
+  }
+
+  pub fn with_quote(self: Self, quote: Char) -> Self {
+    Options { delimiter: self.delimiter, quote: quote, decimal: self.decimal, header: self.header, bom: self.bom, ignore_unknown: self.ignore_unknown }
+  }
+
+  pub fn with_decimal(self: Self, decimal: Char) -> Self {
+    Options { delimiter: self.delimiter, quote: self.quote, decimal: decimal, header: self.header, bom: self.bom, ignore_unknown: self.ignore_unknown }
+  }
+
+  pub fn with_header(self: Self, header: Bool) -> Self {
+    Options { delimiter: self.delimiter, quote: self.quote, decimal: self.decimal, header: header, bom: self.bom, ignore_unknown: self.ignore_unknown }
+  }
+
+  pub fn with_bom(self: Self, bom: Bool) -> Self {
+    Options { delimiter: self.delimiter, quote: self.quote, decimal: self.decimal, header: self.header, bom: bom, ignore_unknown: self.ignore_unknown }
+  }
+
+  pub fn with_ignore_unknown(self: Self, ignore_unknown: Bool) -> Self {
+    Options { delimiter: self.delimiter, quote: self.quote, decimal: self.decimal, header: self.header, bom: self.bom, ignore_unknown: ignore_unknown }
+  }
+}
+
+// Header cells must be present, nonempty and unique.
+pub fn header_names(cells: Array[Option[String]]) -> Result[Array[String], String] {
+  let mut names: Array[String] = []
+  let mut seen: Set[String] = Set.new()
+  for cell in cells {
+    let name = cell.unwrap_or("")
+    if name.is_empty() || seen.contains(name) {
+      return Err("CSV headers must be nonempty and unique")
+    }
+    seen = seen.insert(name)
+    names = names.push(name)
+  }
+  Ok(names)
+}
+
+// A file read one record at a time. Records may span lines inside quotes.
+// `header` is empty when the options have no header row.
+pub struct Reader {
+  records: CsvRecords,
+  pub header: Array[String],
+  pub options: Options,
+}
+
+// Open a file under the read grant and read its header row, if any. The
+// stream accepts a leading UTF-8 BOM. Each record, without its line end, is
+// limited like a line of `fs.open_lines`.
+pub async fn open(path: String, opts: Options) -> Result[Reader, String] effects { Async, FileSystem } {
+  let records = (await Fs.csv(path, opts.delimiter, opts.quote))?
+  if !opts.header {
+    return Ok(Reader { records: records, header: [], options: opts })
+  }
+  match await Fs.next_record(records) {
+    Ok(Some(cells)) => {
+      match header_names(cells) {
+        Ok(names) => Ok(Reader { records: records, header: names, options: opts }),
+        Err(e) => {
+          let _ = await Fs.close_records(records)
+          Err(e)
+        }
+      }
+    }
+    Ok(None) => {
+      let _ = await Fs.close_records(records)
+      Err("missing CSV header")
+    }
+    Err(e) => Err(e),
+  }
+}
+
+// The cells of the next record, or None at the end of the file. An
+// unquoted empty cell is None and a quoted one is Some(""). Decode a record
+// with `Csv.decode_record(reader.header, cells, reader.options)`.
+pub async fn next(reader: Reader) -> Result[Option[Array[Option[String]]], String] effects { Async, FileSystem } {
+  await Fs.next_record(reader.records)
+}
+
+// Release the file. Later reads return Err. Errors and EOF close it too.
+pub async fn close(reader: Reader) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.close_records(reader.records)
+}
+
+// Every record after the header, rejecting files with more than `limit`.
+pub async fn read_all(path: String, opts: Options, limit: Int) -> Result[Array[Array[Option[String]]], String] effects { Async, FileSystem } {
+  if limit < 0 {
+    return Err("negative record limit")
+  }
+  let reader = (await open(path, opts))?
+  let mut out: Array[Array[Option[String]]] = []
+  loop {
+    match await Fs.next_record(reader.records) {
+      Ok(Some(cells)) => {
+        if out.len() >= limit {
+          let _ = await Fs.close_records(reader.records)
+          return Err("record limit exceeded")
+        }
+        out = out.push(cells)
+      }
+      Ok(None) => return Ok(out),
+      Err(e) => return Err(e),
+    }
+  }
+}

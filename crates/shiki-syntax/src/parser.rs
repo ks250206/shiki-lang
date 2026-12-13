@@ -2286,7 +2286,14 @@ impl<'a> Parser<'a> {
                     && !self.locals.contains(&name.text)
                     && matches!(
                         self.next_text(),
-                        "encode_with" | "decode_with" | "encode_sorted" | "columns"
+                        "encode_with"
+                            | "decode_with"
+                            | "encode_sorted"
+                            | "columns"
+                            | "encode_options"
+                            | "decode_options"
+                            | "decode_record"
+                            | "records"
                     )
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")

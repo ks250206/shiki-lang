@@ -8,4 +8,6 @@
 - Reject open parameters, recursive schemas, nested Option, opaque refinements and other unsupported types with SHK-T011. Inaccessible fields retain SHK-N004. Read refinements through their base type and explicit constructor. A schema has at most 24 levels, 2,048 nodes and a 2,048-node bound on intermediate type arguments.
 - Runtime errors return Err. Input and output are limited to 4 MiB per operation. Decoding visits at most 262,144 JSON values (including optional wrappers and absent fields) or CSV cells (including headers). CSV record indices start at 1 for the header. JSON offsets count UTF-8 bytes from zero.
 
+Option-driven dialects (quote character, header-less files, unknown and missing columns), raw records and the streaming file reader are specified in [ADR 0076](0076-csv-stream.md); the operations above keep their behaviour.
+
 See [the example](../examples/measurements.shiki) and [the guide](../docs/src/content/docs/guide/data-exchange.md).

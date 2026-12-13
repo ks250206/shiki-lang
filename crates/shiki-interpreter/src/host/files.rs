@@ -1,6 +1,7 @@
 //! Open roots relative to the trusted policy. Guest paths are resolved by
 //! cap-std from those directory handles, including during symlink traversal.
 use super::{Error, Literal, Result, Span, Value, int, string, text};
+use crate::codec::Dialect;
 use crate::standard::{self, TextEncoding};
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::{
@@ -125,6 +126,118 @@ impl Lines {
     }
 }
 
+// A CSV record ends at an LF outside quotes, so it may span lines. Records
+// share the cursor discipline of `Lines`: every alias sees one position and
+// the descriptor is dropped on EOF, explicit close or the first error.
+enum Records {
+    Open {
+        reader: BufReader<File>,
+        dialect: Dialect,
+        index: usize,
+    },
+    Eof,
+    Closed,
+}
+
+impl Records {
+    fn open(file: File, delimiter: &Value, quote: &Value) -> Result<Value> {
+        let (Value::Lit(Literal::Char(delimiter)), Value::Lit(Literal::Char(quote))) =
+            (delimiter, quote)
+        else {
+            unreachable!("checked CSV dialect")
+        };
+        let dialect = Dialect::new(*delimiter, *quote)?;
+        let records = Self::Open {
+            reader: BufReader::new(file),
+            dialect,
+            index: 0,
+        };
+        Ok(Value::Handle("CsvRecords", Arc::new(Mutex::new(records))))
+    }
+
+    fn next(&mut self, limit: usize) -> Result<Option<Value>> {
+        let (reader, dialect, index) = match self {
+            Self::Closed => return Err("file stream closed".into()),
+            Self::Eof => return Ok(None),
+            Self::Open {
+                reader,
+                dialect,
+                index,
+            } => (reader, *dialect, index),
+        };
+        // Quotes toggle at the byte level. UTF-8 never reuses an ASCII byte
+        // inside a multibyte scalar, and a doubled quote toggles twice.
+        let quote = dialect.quote();
+        let mut data = Vec::new();
+        let mut quoted = false;
+        loop {
+            let buffer = reader.fill_buf()?;
+            if buffer.is_empty() {
+                break;
+            }
+            let mut used = buffer.len();
+            let mut ended = false;
+            for (i, &b) in buffer.iter().enumerate() {
+                if b == quote {
+                    quoted = !quoted;
+                } else if b == b'\n' && !quoted {
+                    used = i + 1;
+                    ended = true;
+                    break;
+                }
+            }
+            // At most two further bytes belong to a CRLF terminator, and
+            // three more to a leading BOM in the first record.
+            let slack = if *index == 0 { 5 } else { 2 };
+            if data.len() + used > limit.saturating_add(slack) {
+                return Err(format!("CSV record {} exceeds {limit} bytes", *index + 1).into());
+            }
+            data.extend_from_slice(&buffer[..used]);
+            reader.consume(used);
+            if ended {
+                break;
+            }
+        }
+        if *index == 0 && data.starts_with("\u{feff}".as_bytes()) {
+            data.drain(..3);
+        }
+        if data.is_empty() {
+            *self = Self::Eof;
+            return Ok(None);
+        }
+        *index += 1;
+        let n = *index;
+        let body =
+            data.len() - usize::from(data.ends_with(b"\n")) - usize::from(data.ends_with(b"\r\n"));
+        if body > limit {
+            return Err(format!("CSV record {n} exceeds {limit} bytes").into());
+        }
+        let text = String::from_utf8(data).map_err(|_| format!("CSV record {n}: invalid UTF-8"))?;
+        let record = dialect
+            .record(&text)
+            .map_err(|e| format!("CSV record {n}: {e}"))?;
+        Ok(Some(record))
+    }
+
+    fn call(name: &str, stream: &Value, limit: usize) -> Result<Value> {
+        let cursor = super::sync::handle::<Mutex<Self>>(stream);
+        let mut records = cursor.try_lock().map_err(|_| "file stream busy")?;
+        if name == "Fs.close_records" {
+            *records = Self::Closed;
+            return Ok(Value::Lit(Literal::Unit));
+        }
+        let (tag, fields) = match records.next(limit) {
+            Ok(Some(record)) => ("Some", vec![record]),
+            Ok(None) => ("None", vec![]),
+            Err(error) => {
+                *records = Self::Closed;
+                return Err(error);
+            }
+        };
+        Value::variant(tag, fields, Span::default()).map_err(|e| e.message.into())
+    }
+}
+
 impl Files {
     pub(super) fn open(
         base: &Path,
@@ -241,6 +354,9 @@ impl Files {
         if matches!(name, "Fs.next" | "Fs.close") {
             return Lines::call(name, &args[0], limit);
         }
+        if matches!(name, "Fs.next_record" | "Fs.close_records") {
+            return Records::call(name, &args[0], limit);
+        }
         if matches!(name, "Fs.replace_text" | "Fs.replace_bytes") {
             let path = relative(text(&args[0]))?;
             let contents = if name == "Fs.replace_text" {
@@ -257,7 +373,7 @@ impl Files {
             return Ok(Value::Lit(Literal::Unit));
         }
         let dir = match name {
-            "Fs.lines" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
+            "Fs.lines" | "Fs.csv" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
             | "Fs.metadata" => &self.read,
             "Fs.remove" | "Fs.rename" | "Fs.append_text" => &self.modify,
             "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" => &self.create,
@@ -337,7 +453,7 @@ impl Files {
                     }
                 }
             }
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" => {
+            "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" => {
                 if !dir.symlink_metadata(path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
@@ -347,6 +463,9 @@ impl Files {
                 }
                 if name == "Fs.lines" {
                     return Lines::open(file, args.get(1));
+                }
+                if name == "Fs.csv" {
+                    return Records::open(file, &args[1], &args[2]);
                 }
                 if name == "Fs.read_bytes" {
                     let limit = limit.min(standard::BYTE_LIMIT);

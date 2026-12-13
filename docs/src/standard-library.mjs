@@ -45,6 +45,7 @@ const descriptions = {
   test: ['development', '等値・浮動小数点誤差・Option/Result 検証と、シード指定で再現できるプロパティテスト支援。'],
   log: ['effects', 'ログレベル、テキストと JSON の構造化書式化、エフェクト多相な出力先差し替え。'],
   graph: ['next/collections', '有向・無向グラフの BFS、DFS、最短路（Dijkstra）、トポロジカルソート、連結成分と最小全域木。'],
+  csv: ['data-exchange', 'CSV の方言（区切り・引用符・小数点・見出し・BOM・未知の列）のオプションと、引用符内の改行を含むレコードを 1 件ずつ読むファイルリーダー。Csv.decode_options などの型付き変換に渡します。'],
   fs: ['files', '権限付き Fs 操作の標準ラッパーに加え、再帰探索、glob 検索、行一括読込とファイル複製を提供します。'],
   net: ['reference/http', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
   sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],

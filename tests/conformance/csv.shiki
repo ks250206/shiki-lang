@@ -1,0 +1,168 @@
+// RFC 4180 records and option-driven typed CSV (ADR 0076).
+import std.csv
+
+struct Sample {
+  @csv("time/s") time: F64,
+  count: Int,
+  ok: Bool,
+  mark: Char,
+  note: Option[String],
+  level: Option[F64],
+}
+
+struct Pair { name: String, value: Option[Int] }
+
+fn records(text: String) -> String {
+  raw(text, csv.options())
+}
+
+fn raw(text: String, opts: csv.Options) -> String {
+  match Csv.records(text, opts) {
+    Ok(rows) => Json.encode(rows).unwrap_or("?"),
+    Err(e) => "Err: " + e,
+  }
+}
+
+fn samples(text: String, opts: csv.Options) -> String {
+  let rows: Result[Array[Sample], String] = Csv.decode_options(text, opts)
+  match rows {
+    Ok(rows) => Json.encode(rows).unwrap_or("?"),
+    Err(e) => "Err: " + e,
+  }
+}
+
+fn pairs(text: String, opts: csv.Options) -> String {
+  let rows: Result[Array[Pair], String] = Csv.decode_options(text, opts)
+  match rows {
+    Ok(rows) => Json.encode(rows).unwrap_or("?"),
+    Err(e) => "Err: " + e,
+  }
+}
+
+fn encoded(rows: Array[Pair], opts: csv.Options) -> String {
+  match Csv.encode_options(rows, opts) {
+    Ok(text) => Json.encode([text]).unwrap_or("?"),
+    Err(e) => "Err: " + e,
+  }
+}
+
+fn record(header: Array[String], cells: Array[Option[String]], opts: csv.Options) -> String {
+  let row: Result[Pair, String] = Csv.decode_record(header, cells, opts)
+  match row {
+    Ok(row) => Json.encode(row).unwrap_or("?"),
+    Err(e) => "Err: " + e,
+  }
+}
+
+fn main() effects { Console } {
+  let o = csv.options()
+  println("-- records")
+  println(records("a,b\r\nc,d\r\n"))
+  println(records("a,b\nc,d"))
+  println(records("a,b\r\nc,d\ne,f"))
+  println(records("\"a,b\",c"))
+  println(records("\"say \"\"hi\"\"\",\"\"\"\""))
+  println(records("\"line1\nline2\",\"cr\r\nlf\"\r\nnext,row"))
+  println(records(",\"\",x,"))
+  println(records("\u{feff}a,b\n\u{feff}c,d"))
+  println(records(""))
+  println(records("\n"))
+  println(records("a\n\nb"))
+  println(records(" a , b "))
+  println(records("日本,語\n🍎,\"😀,\""))
+  println("-- malformed")
+  println(records("\"unclosed,a\nb"))
+  println(records("a\"b,c"))
+  println(records("\"a\"b,c"))
+  println(records("a,b\rc,d"))
+  println(records("a,b\n\"c\" ,d"))
+  println("-- dialects")
+  println(raw("a;'b;c';'it''s'", o.with_delimiter(';').with_quote('\'')))
+  println(raw("a\tb\n\"c\td\"\te", csv.tsv()))
+  println(raw("α→β→\"γ→\"", o.with_delimiter('→')))
+  println("-- typed")
+  let header = "time/s,count,ok,mark,note,level\r\n"
+  println(samples(header + "1.5,2,true,x,hello,0.25\r\n-3e2,-7,false,\"\"\"\",,\r\n", o))
+  println(samples(header + "0,0,true,y,\"\",\"\"", o))
+  println(samples("note,ok,count,mark,time/s\n,false,1,z,2", o))
+  println(samples("level,ok,count,mark\n1,false,1,z", o))
+  println(samples(header + "1,2,true,x,a,b,extra", o))
+  println(samples("time/s,count,ok,mark,extra,note\n1,2,true,x,skip,n", o))
+  println(samples("time/s,count,ok,mark,extra,note\n1,2,true,x,skip,n", o.with_ignore_unknown(true)))
+  println(samples("time/s,count,ok,time/s\n1,2,true,3", o))
+  println(samples("time/s,,ok\n1,2,true", o))
+  println(samples("", o))
+  println(samples("\u{feff}time/s,count,ok,mark\n", o))
+  println(samples(header + "NaN,1,true,x,,", o))
+  println(samples(header + "inf,1,true,x,,", o))
+  println(samples(header + "1,9223372036854775808,true,x,,", o))
+  println(samples(header + "1,-9223372036854775808,true,x,,", o))
+  println(samples(header + "1,1.0,true,x,,", o))
+  println(samples(header + "1,1,yes,x,,", o))
+  println(samples(header + "1,1,true,xy,,", o))
+  println(samples(header + "1,1,true,x,,1e400", o))
+  println(samples("time/s;count;ok;mark;level\n1,5;2;true;x;-0,125", o.with_delimiter(';').with_decimal(',')))
+  println(samples("time/s;count;ok;mark;level\n1.5;2;true;x;", o.with_delimiter(';').with_decimal(',')))
+  println(samples("2.5,3,true,q,n,\n", o.with_header(false)))
+  println(samples("2.5,3,true,q,n,,tail\n", o.with_header(false)))
+  println(samples("2.5,3,true,q,n,,tail\n", o.with_header(false).with_ignore_unknown(true)))
+  println(samples("2.5,3,true,q\n", o.with_header(false).with_ignore_unknown(true)))
+  println("-- options")
+  println(pairs("name,value\na,1", o.with_decimal(';')))
+  println(pairs("name,value\na,1", o.with_delimiter('.')))
+  println(pairs("name,value\na,1", o.with_quote(',')))
+  println(pairs("name,value\na,1", o.with_quote('a')))
+  println(pairs("name,value\na,1", o.with_quote('.')))
+  println(pairs("name,value\na,1", o.with_delimiter('\n')))
+  println(pairs("name|value\n'a|b'|1", o.with_delimiter('|').with_quote('\'')))
+  println("-- encode")
+  let rows = [
+    Pair { name: "plain", value: Some(1) },
+    Pair { name: "", value: None },
+    Pair { name: "a,b", value: Some(-2) },
+    Pair { name: "say \"hi\"", value: None },
+    Pair { name: "two\nlines", value: Some(3) },
+    Pair { name: "cr\r\nlf", value: Some(4) },
+    Pair { name: "\u{feff}bom", value: Some(5) },
+    Pair { name: " spaced ", value: Some(6) },
+  ]
+  println(encoded(rows, o))
+  println(encoded(rows, o.with_header(false)))
+  println(encoded(rows, o.with_bom(true).with_delimiter(';')))
+  println(encoded(rows, o.with_quote('\'')))
+  println(encoded([Pair { name: "it's", value: Some(1) }], o.with_quote('\'')))
+  println(encoded([], o))
+  println(encoded([], o.with_header(false)))
+  println(encoded(rows, o.with_delimiter(',').with_decimal(',')))
+  for opts in [o, o.with_header(false), o.with_bom(true), o.with_quote('\'').with_delimiter('\t'), o.with_delimiter(';').with_decimal(',')] {
+    let text = Csv.encode_options(rows, opts).unwrap_or("")
+    let back: Result[Array[Pair], String] = Csv.decode_options(text, opts)
+    assert back == Ok(rows)
+  }
+  let floats = [Sample { time: 0.1, count: 1, ok: true, mark: ',', note: Some(""), level: Some(-1e-7) }]
+  let decimal = o.with_delimiter(';').with_decimal(',')
+  let text = Csv.encode_options(floats, decimal).unwrap_or("")
+  println(Json.encode([text]).unwrap_or("?"))
+  let back: Result[Array[Sample], String] = Csv.decode_options(text, decimal)
+  assert back == Ok(floats)
+  let nan = [Sample { time: 0.0 / 0.0, count: 1, ok: true, mark: 'x', note: None, level: None }]
+  println(Csv.encode_options(nan, o))
+  println("-- record")
+  println(record(["value", "name"], [Some("7"), Some("x")], o))
+  println(record(["name"], [None], o))
+  println(record(["name"], [Some("")], o))
+  println(record(["value"], [Some("1")], o))
+  println(record(["name", "value"], [Some("x")], o))
+  println(record(["name", "value"], [Some("x"), Some("")], o))
+  println(record(["name", "name"], [Some("x"), Some("y")], o))
+  println(record(["name", "other"], [Some("x"), Some("y")], o))
+  println(record(["name", "other"], [Some("x"), Some("y")], o.with_ignore_unknown(true)))
+  println(record([], [Some("x"), Some("2")], o))
+  println(record([], [Some("x"), Some("2")], o.with_header(false)))
+  println(record([], [Some("x")], o.with_header(false)))
+  let parsed = Csv.records("name,value\r\n\"a\r\nb\",9\r\n", o).unwrap_or([])
+  let names = csv.header_names(parsed[0]).unwrap_or([])
+  println(record(names, parsed[1], o))
+  println(csv.header_names([Some("a"), None]))
+  println(csv.header_names([Some("a"), Some("a")]))
+}

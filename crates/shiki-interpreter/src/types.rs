@@ -926,6 +926,7 @@ impl<'a> Globals<'a> {
                     "TcpStream",
                     "TcpChunks",
                     "FileLines",
+                    "CsvRecords",
                     "HttpClient",
                     "HttpServer",
                     "HttpExchange",

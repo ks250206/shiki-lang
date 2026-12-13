@@ -376,3 +376,34 @@ fn main() {
 }"#)
     .unwrap();
 }
+
+// ADR 0076: option-driven CSV keeps the Array[Row] schema rule and needs
+// std.csv.Options, which a program obtains by importing std.csv.
+#[test]
+fn csv_options_codecs_check_schema_options_and_arity() {
+    let std_only = |source: &str| {
+        let program = load(source, |_, _| Err(std::io::ErrorKind::NotFound.into()))?;
+        check(&program).map(|_| ())
+    };
+    for source in [
+        "import std.csv\nfn f() -> Result[Array[Int], String] { Csv.decode_options(\"x\", csv.options()) }",
+        "import std.csv\nstruct A { nested: Array[Int] } fn f(xs: Array[A]) -> Result[String, String] { Csv.encode_options(xs, csv.options()) }",
+        "import std.csv\nfn f() -> Result[Int, String] { Csv.decode_record([], [], csv.options()) }",
+        "import std.csv\nstruct A { x: Int } fn f() -> Result[Array[A], String] { Csv.decode_record([], [], csv.options()) }",
+        "import std.csv\nfn f[T]() -> Result[T, String] { Csv.decode_record([], [], csv.options()) }",
+    ] {
+        assert_eq!(std_only(source).unwrap_err().code, "SHK-T011", "{source}");
+    }
+    for source in [
+        "struct A { x: Int } fn f() -> Result[Array[A], String] { Csv.decode_options(\"x\", ',') }",
+        "import std.csv\nstruct A { x: Int } fn f() -> Result[Array[A], String] { Csv.decode_options(\"x\") }",
+        "import std.csv\nstruct A { x: Int } fn f() -> Result[A, String] { Csv.decode_record([\"x\"], [\"1\"], csv.options()) }",
+        "import std.csv\nfn f() -> Result[Array[Array[String]], String] { Csv.records(\"x\", csv.options()) }",
+    ] {
+        assert!(std_only(source).is_err(), "{source}");
+    }
+    std_only(
+        "import std.csv\nstruct A { x: Int, y: Option[String] }\nfn f(t: String) -> Result[Array[A], String] { Csv.decode_options(t, csv.tsv()) }\nfn g(xs: Array[A]) -> Result[String, String] { Csv.encode_options(xs, csv.options().with_bom(true)) }\nfn h(c: Array[Option[String]]) -> Result[A, String] { Csv.decode_record([\"x\", \"y\"], c, csv.options()) }\nfn r(t: String) -> Result[Array[Array[Option[String]]], String] { Csv.records(t, csv.options()) }",
+    )
+    .unwrap();
+}

@@ -461,8 +461,8 @@ impl Policy {
             }
             "Fs.read_bytes" | "Fs.write_bytes" | "Fs.read_text" | "Fs.write_text"
             | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
-            | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close"
-            | "Fs.replace_text" | "Fs.replace_bytes" => {
+            | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" | "Fs.csv"
+            | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes" => {
                 return self.files.call(name, a, self.file_limit.0);
             }
             "Sql.transaction" | "Sql.transaction_params" => {

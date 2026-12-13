@@ -1,3 +1,4 @@
+mod csv;
 pub(crate) mod effects;
 mod ghost;
 mod shared;
@@ -1374,6 +1375,17 @@ impl Checker<'_> {
                 Ty::Option(Box::new(Str)),
             ),
             "Fs.close" => ("FileSystem", vec![Ty::Resource("FileLines")], Ty::Unit),
+            "Fs.csv" => (
+                "FileSystem",
+                vec![Str, Ty::Char, Ty::Char],
+                Ty::Resource("CsvRecords"),
+            ),
+            "Fs.next_record" => (
+                "FileSystem",
+                vec![Ty::Resource("CsvRecords")],
+                Ty::Option(Box::new(Ty::Array(Box::new(Ty::Option(Box::new(Str)))))),
+            ),
+            "Fs.close_records" => ("FileSystem", vec![Ty::Resource("CsvRecords")], Ty::Unit),
             "Fs.write_text" | "Fs.replace_text" => ("FileSystem", vec![Str, Str], Ty::Unit),
             "Fs.list" => ("FileSystem", vec![Str], Ty::Array(Box::new(Str))),
             "Fs.create_dir" => ("FileSystem", vec![Str], Ty::Unit),
@@ -1501,6 +1513,12 @@ impl Checker<'_> {
                 Ty::pure_fn(vec![Ty::String, Ty::Char], Box::new(result)),
                 args,
             );
+        }
+        if matches!(
+            name.text.as_str(),
+            "Csv.decode_options" | "Csv.encode_options" | "Csv.decode_record" | "Csv.records"
+        ) {
+            return self.csv_options(name, args);
         }
         let structured = crate::standard::is_format(&name.text);
         if structured

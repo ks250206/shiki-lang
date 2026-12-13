@@ -103,7 +103,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
 | [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | MIR、ネイティブ・WASI のジェネレーター、defer と単一スレッドのタスク、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
-| [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | CSV 列の別名、宣言順、区切りと小数点の指定、列の型推定と JSON の別名・既定値・未知キーの読み飛ばし | 往復変換と壊れた入力の拒否を検査 |
+| [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | CSV 列の別名、宣言順、区切り・引用符・小数点の指定、見出しのないファイル、ファイルのレコード単位の逐次読み込み（`std.csv`）、列の型推定と JSON の別名・既定値・未知キーの読み飛ばし | 往復変換、RFC 4180 に反する入力の拒否、ターゲット間のレコードの一致を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI・組立単位、接頭辞と温度の換算、物理定数、複素数、形状検査付き CPU テンソル | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |
 | [可視化](docs/scripts/plot.test.mjs) | `supported` | 物理寸法、複数パネル、誤差棒・帯・等高線とヒートマップ、SVG・PDF・EPS・PNG・TIFF 出力 | Chromiumで拡大・移動・リセットと2段のPNG出力を検査 |
